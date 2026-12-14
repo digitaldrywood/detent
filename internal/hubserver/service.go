@@ -2,6 +2,7 @@ package hubserver
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,8 +20,20 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent"
+	"github.com/digitaldrywood/detent/internal/activation"
+	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/chat"
+	"github.com/digitaldrywood/detent/internal/hubmaintenance"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/boardops"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/mcp"
 	"github.com/digitaldrywood/detent/internal/operatoradmin"
 	"github.com/digitaldrywood/detent/internal/releasenotes"
@@ -33,83 +46,154 @@ const (
 )
 
 type Service struct {
-	dashboard               *dashboardDelivery
-	releaseNotes            []releasenotes.Build
-	activityDurations       activityDurationCache
-	issuePages              nativeIssuePageCache
-	writerStatsAt           atomic.Int64
-	writerWaits             atomic.Int64
-	writerWaited            atomic.Int64
-	readerWaits             atomic.Int64
-	readerWaited            atomic.Int64
-	requestMetrics          *tenantRequestMetrics
-	runnerPublishedReleases sync.Map
-	tokenUse                sync.Map
-	tokenUseWork            sync.WaitGroup
-	mcpHTTP                 *mcp.HTTPHandler
-	operatorChat            *chat.Service
-	administration          *operatoradmin.Executor
-	billing                 *hostedBillingWorker
-	healthDetector          *healthDetector
-	issueMailer             *issueMailer
-	hostedMutationMu        sync.Mutex
-	sourceVerification      chan struct{}
-	runtimeMu               sync.Mutex
-	hostedAuthLogger        *slog.Logger
-	hostedSessions          *auth.Service
-	echo                    *echo.Echo
-	database                *database
-	tracker                 tracker.Tracker
-	config                  Config
-	outbox                  *outboxWorker
-	ready                   atomic.Bool
-	wakeSpriteRunnersAfter  func(nativeScope, json.RawMessage)
-	startSpriteLifecycle    func(nativeScope, string)
-	startSpritePoolForQueue func(nativeScope)
-	spriteWakeMu            sync.Mutex
-	spriteWakes             map[spriteWakeKey]*spriteLifecyclePass
-	spriteWakeWork          sync.WaitGroup
-	secretRewrapOnce        sync.Once
-	secretRewrapReady       chan struct{}
-	secretRewrapDone        chan struct{}
-	workerCancel            context.CancelFunc
-	workerDone              chan struct{}
-	boardRefresh            chan struct{}
-	boardRefreshCursor      string
-	boardRetentionScope     nativeScope
-	lastNativeCleanup       time.Time
-	githubBatchCursor       tracker.ProjectID
-	workerStopOnce          sync.Once
-	reconcileCancel         context.CancelFunc
-	reconcileDone           chan struct{}
-	reconcileStopOnce       sync.Once
-	pullRequests            *pullRequestCache
-	notifications           *notificationBroker
-	conversations           *conversationService
-	closeOnce               sync.Once
-	closeErr                error
-	clientBuild             appClientBuild
-	localOrganization       string
-	workspaces              *workspaceService
+	archiveEncoder             attachment.ArchiveEncoder
+	changeColumnAfter          any
+	dashboard                  *dashboardDelivery
+	releaseNotes               []releasenotes.Build
+	boardAccess                boardops.AccessCache
+	writerStatsAt              atomic.Int64
+	writerWaits                atomic.Int64
+	writerWaited               atomic.Int64
+	requestMetrics             *tenantRequestMetrics
+	largeBodies                largeBodyAdmission
+	maintenance                *hubmaintenance.Scheduler
+	runnerPublishedReleases    sync.Map
+	tokenUseWork               sync.WaitGroup
+	mcpHTTP                    *mcp.HTTPHandler
+	operatorChat               *chat.Service
+	administration             *operatoradmin.Executor
+	billing                    *hostedBillingWorker
+	issueMailer                *issueMailer
+	sourceVerification         chan struct{}
+	runtimeMu                  sync.Mutex
+	hostedAuthLogger           *slog.Logger
+	hostedSessions             *auth.Service
+	echo                       *echo.Echo
+	database                   *database
+	config                     Config
+	outbox                     *outboxWorker
+	ready                      atomic.Bool
+	wakeSpriteRunnersAfter     func(context.Context, hubscope.NativeScope, json.RawMessage)
+	startSpriteLifecycle       func(context.Context, hubscope.NativeScope, string)
+	startSpritePoolForQueue    func(context.Context, hubscope.NativeScope)
+	wakePausedSpriteRunner     func(context.Context, hubscope.NativeScope, string)
+	wakeSpritesForUrgentUpdate func(context.Context, tracker.OrganizationID)
+	spriteWakeMu               sync.Mutex
+	spriteWakes                map[spriteWakeKey]*spriteLifecyclePass
+	spriteWakeWork             sync.WaitGroup
+	secretRewrapOnce           sync.Once
+	secretRewrapReady          chan struct{}
+	secretRewrapDone           chan struct{}
+	workerCancel               context.CancelFunc
+	workerDone                 chan struct{}
+	boardRefresh               chan struct{}
+	cleanupPollCursors         sync.Map
+	boardRefreshCursor         string
+	boardRetentionScope        hubscope.NativeScope
+	workerStopOnce             sync.Once
+	pullRequests               *pullRequestCache
+	notifications              *notificationBroker
+	conversations              *conversationService
+	closeOnce                  sync.Once
+	closeErr                   error
+	clientBuild                appClientBuild
+	localOrganization          string
+	workspaces                 *workspaceService
 }
 
 type healthResponse struct {
-	Status        string                  `json:"status"`
-	SchemaVersion int64                   `json:"schema_version,omitempty"`
-	Version       string                  `json:"version,omitempty"`
-	Outbox        OutboxHealth            `json:"outbox"`
-	Repositories  RepositoryHealthSummary `json:"repositories"`
+	Status                   string                  `json:"status"`
+	MigrationsRunning        bool                    `json:"migrations_running"`
+	SchemaVersion            int64                   `json:"schema_version,omitempty"`
+	SchemaFingerprint        string                  `json:"schema_fingerprint,omitempty"`
+	HubSchemaApplicable      bool                    `json:"hub_schema_applicable"`
+	RegistrySchemaVersion    int64                   `json:"registry_schema_version"`
+	RegistrySchemaApplicable bool                    `json:"registry_schema_applicable"`
+	AuthSchemaVersion        int64                   `json:"auth_schema_version"`
+	AuthSchemaApplicable     bool                    `json:"auth_schema_applicable"`
+	PlatformSchemaVersion    int64                   `json:"platform_schema_version"`
+	PlatformSchemaApplicable bool                    `json:"platform_schema_applicable"`
+	SchemaFactsComplete      bool                    `json:"schema_facts_complete"`
+	Version                  string                  `json:"version,omitempty"`
+	Commit                   string                  `json:"commit,omitempty"`
+	Repositories             RepositoryHealthSummary `json:"repositories"`
+}
+
+func resolveLocalOrganization(ctx context.Context, repository *postgres.Repository, cfg Config) (tracker.OrganizationID, error) {
+	organization, err := repository.DesignatedLocalOrganization(ctx)
+	if errors.Is(err, corestore.ErrNotFound) {
+		token := strings.TrimSpace(string(cfg.InitialAdminToken))
+		if token == "" {
+			return "", err
+		}
+		organization, err = bootstrapLocalOrganization(ctx, repository, cfg, token)
+		if err != nil {
+			return "", fmt.Errorf("bootstrap local organization: %w", err)
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	err = repository.ReadTenant(ctx, organization, corestore.Serving, func(reader tenantstore.Reader) error {
+		row, err := reader.AccessOrganization(ctx)
+		if err != nil {
+			return err
+		}
+		if row.OrganizationID != organization || !row.Local {
+			return corestore.ErrTenantMismatch
+		}
+		identity, err := reader.HubIdentity(ctx)
+		if err != nil {
+			return fmt.Errorf("read local Hub identity: %w", err)
+		}
+		if identity.OrganizationID != organization || identity.ID == "" || len(identity.CursorKey) != 32 {
+			return corestore.ErrTenantMismatch
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return organization, nil
+}
+
+func bootstrapLocalOrganization(ctx context.Context, repository *postgres.Repository, cfg Config, token string) (tracker.OrganizationID, error) {
+	organization := tracker.OrganizationID(hubapi.NewID("org"))
+	now := cfg.Clock().UTC()
+	hash := apikey.HashToken(token)
+	cursorKey := make([]byte, 32)
+	if _, err := rand.Read(cursorKey); err != nil {
+		return "", fmt.Errorf("generate Hub identity: %w", err)
+	}
+	secret, audit, err := newNativeCursorSecret(cfg, organization)
+	if err != nil {
+		return "", err
+	}
+	return repository.BootstrapLocalOrganization(ctx,
+		accessstore.Organization{OrganizationID: organization, Name: "Local organization", Slug: "local-organization", Local: true, CreatedAt: now},
+		accessstore.Credential{
+			OrganizationID: organization, ID: bootstrapTokenID, Name: "Bootstrap administrator",
+			Hash: hash, Fingerprint: hubapi.TokenFingerprint(hash), Scope: string(hubapi.APIScopeAdmin),
+			KeyScope: "admin", ProjectAccess: "all", Kind: "service", CreatedAt: now, UpdatedAt: now,
+		},
+		accessstore.HubIdentity{OrganizationID: organization, ID: hubapi.NewID("hub"), CursorKey: cursorKey},
+		secret, audit,
+	)
 }
 
 func Open(ctx context.Context, cfg Config) (*Service, error) {
+	return openService(ctx, cfg, nil)
+}
+
+func openService(ctx context.Context, cfg Config, startup *startupHealth) (*Service, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	cfg = cfg.normalized()
+	cfg = cfg.Normalized()
 	if err := validateCredentialMaintenance(cfg); err != nil {
 		return nil, err
 	}
-	if err := cfg.Hosted.validate(); err != nil {
+	if err := hostedplans.ValidateHostedConfig(cfg.Hosted); err != nil {
 		return nil, err
 	}
 	notes, err := releasenotes.Read(detent.StaticFS())
@@ -124,21 +208,58 @@ func Open(ctx context.Context, cfg Config) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	if startup != nil {
+		startup.schema.Store(&MigrationHealth{SchemaVersion: database.schemaVersion, SchemaFingerprint: database.schemaFingerprint})
+	}
+	database.now = cfg.Clock
+	database.newLeaseID = cfg.Deps().NewLeaseID
+	var localOrganization tracker.OrganizationID
+	if database.postgres != nil {
+		database.logger = cfg.Logger
+		cfg.TenantRepository = database.postgres
+		cfg.AccessRepository = database.postgres
+		cfg.BillingRepository = database.postgres
+		database.billingRepository = database.postgres
+		if cfg.Hosted != nil {
+			database.hostedOrganization = tracker.OrganizationID(cfg.Hosted.OrganizationID)
+			database.linkedSourceBase = cfg.Hosted.PublicURL
+			if cfg.Hosted.SharedEntry != nil {
+				database.linkedSourceBase += "/organizations/" + cfg.Hosted.OrganizationID
+			}
+			database.runtimeBilling = cfg.Hosted.Billing
+			if cfg.Hosted.EmailSender != nil {
+				return nil, errors.Join(hubapi.ErrPostgresFeatureUnavailable, database.Close())
+			}
+		} else {
+			localOrganization, err = resolveLocalOrganization(ctx, database.postgres, cfg)
+			if err != nil {
+				return nil, errors.Join(fmt.Errorf("resolve local organization: %w", err), database.Close())
+			}
+			database.hostedOrganization = localOrganization
+			if database.detailObjects = database.postgres.DetailStore(cfg.Clock); cfg.RunDetails == nil {
+				cfg.RunDetails = database.detailObjects
+			}
+		}
+		cfg = cfg.Normalized()
+	}
 	ctx = database.policyContext(ctx)
-	database.configureRuntimePublication(cfg)
-	if err := database.checkProjectSecretKeys(ctx, cfg.SecretKeys); err != nil {
+	if database.postgres != nil && cfg.Hosted != nil {
+		if err := (&Service{config: cfg}).validateAccessHostedBinding(ctx); err != nil {
+			return nil, errors.Join(err, database.Close())
+		}
+	}
+	if err := (&Service{config: cfg, localOrganization: string(localOrganization)}).checkAccessSecretKeys(ctx); err != nil {
 		return nil, errors.Join(err, database.Close())
 	}
-	if !cfg.CredentialMaintenance {
-		if err := database.ensureInitialAdminToken(ctx, cfg.InitialAdminToken); err != nil {
+	if database.postgres != nil && cfg.Hosted != nil && !cfg.CredentialMaintenance {
+		if err := hubapi.FromFeatureError(database.plansService().ConfigurePlans(ctx, hostedplans.PlansInput(cfg.Hosted))); err != nil {
+			return nil, errors.Join(err, database.Close())
+		}
+		if err := hubapi.FromFeatureError(database.plansService().ConfigureBilling(ctx, hostedplans.PlansInput(cfg.Hosted))); err != nil {
 			return nil, errors.Join(err, database.Close())
 		}
 	}
 	cfg.InitialAdminToken = nil
-	workTracker, err := tracker.NewStore(database)
-	if err != nil {
-		return nil, errors.Join(err, database.Close())
-	}
 
 	e := echo.New()
 	e.HideBanner = true
@@ -146,7 +267,6 @@ func Open(ctx context.Context, cfg Config) (*Service, error) {
 	e.Server.ReadHeaderTimeout = defaultHTTPReadHeaderTimeout
 	e.Server.IdleTimeout = defaultHTTPIdleTimeout
 	workerContext, workerCancel := context.WithCancel(context.Background())
-	reconcileContext, reconcileCancel := context.WithCancel(context.Background())
 	service := &Service{
 		releaseNotes:       notes,
 		echo:               e,
@@ -154,79 +274,76 @@ func Open(ctx context.Context, cfg Config) (*Service, error) {
 		hostedAuthLogger:   hostedAuthLogger,
 		database:           database,
 		sourceVerification: make(chan struct{}, 1),
-		tracker:            workTracker,
 		config:             cfg,
+		localOrganization:  string(localOrganization),
 		spriteWakes:        make(map[spriteWakeKey]*spriteLifecyclePass),
 		workerCancel:       workerCancel,
 		workerDone:         make(chan struct{}),
 		secretRewrapReady:  make(chan struct{}),
 		secretRewrapDone:   make(chan struct{}),
 		boardRefresh:       make(chan struct{}, 1),
-		reconcileCancel:    reconcileCancel,
-		reconcileDone:      make(chan struct{}),
-		clientBuild:        conversationClientIdentity(conversationClientFS, cfg.Version, cfg.now()),
+		clientBuild:        conversationClientIdentity(staticFiles(cfg.StaticFS), cfg.Version, cfg.Clock()),
 		pullRequests:       newPullRequestCache(),
 	}
-	workerContext = service.contentContext(workerContext)
-	reconcileContext = service.contentContext(reconcileContext)
-	if cfg.Hosted == nil {
-		if err := database.reader.QueryRowContext(ctx, "SELECT id FROM organizations WHERE local=1").Scan(&service.localOrganization); err != nil {
+	if database.postgres != nil && !cfg.CredentialMaintenance {
+		service.maintenance, err = service.newReadModelMaintenance()
+		if err != nil {
 			workerCancel()
-			reconcileCancel()
 			return nil, errors.Join(err, database.Close())
 		}
 	}
-	service.wakeSpriteRunnersAfter = func(scope nativeScope, result json.RawMessage) {
-		service.scheduleSpriteWake(workerContext, scope, result)
+	if service.config.NativeRunEvents == nil && service.config.TenantRepository != nil {
+		service.config.NativeRunEvents = tenantNativeRunEventParticipant{service: service}
 	}
-	service.startSpriteLifecycle = func(scope nativeScope, state string) {
-		service.scheduleSpriteLifecycle(workerContext, scope, state)
+	if service.config.ConversationDispatch == nil && service.config.TenantRepository != nil {
+		service.config.ConversationDispatch = tenantNativeRunEventParticipant{service: service}
 	}
-	service.startSpritePoolForQueue = func(scope nativeScope) {
-		service.scheduleSpritePoolForQueue(workerContext, scope)
+	if service.config.ProjectParticipants == nil && service.config.TenantRepository != nil && service.config.AccessRepository != nil {
+		service.config.ProjectParticipants = tenantProjectParticipants{service: service}
 	}
-	service.outbox = newOutboxWorker(service)
+	service.configureSpriteLifecycle(workerContext)
+	if database.postgres == nil || cfg.OutboxBackend != nil {
+		service.outbox = newOutboxWorker(service)
+	}
 	if cfg.Hosted != nil {
 		service.hostedSessions, err = auth.NewSessionService(auth.SessionConfig{SessionTTL: 30 * 24 * time.Hour, PublicURL: cfg.Hosted.PublicURL}, service)
 		if err != nil {
 			workerCancel()
-			reconcileCancel()
 			return nil, errors.Join(err, database.Close())
 		}
 	}
 	if cfg.Conversation != nil && cfg.Conversation.Enabled && !cfg.CredentialMaintenance {
-		service.conversations = newConversationService(service, cfg.Conversation.normalized())
+		service.conversations = newConversationService(service, cfg.Conversation.Normalized())
+	}
+	closeStartupDatabase := func(err error) error {
+		if service.conversations != nil {
+			service.conversations.Stop()
+		}
+		return errors.Join(err, database.Close())
 	}
 	if cfg.Workspace != nil && cfg.Workspace.Enabled && !cfg.CredentialMaintenance {
-		if err := cfg.Workspace.validate(); err != nil {
+		if err := cfg.Workspace.Validate(); err != nil {
 			workerCancel()
-			reconcileCancel()
-			return nil, errors.Join(err, database.Close())
+			return nil, closeStartupDatabase(err)
 		}
 		service.workspaces = newWorkspaceService(service, *cfg.Workspace)
 		if err := service.workspaces.start(ctx); err != nil {
 			workerCancel()
-			reconcileCancel()
-			return nil, errors.Join(err, database.Close())
+			return nil, closeStartupDatabase(err)
 		}
 	}
-	e.Use(service.measureRequests, service.policyCacheMiddleware, service.changeContentMiddleware, service.runDetailMiddleware)
+	e.Use(service.measureRequests, service.policyCacheMiddleware, service.changeContentMiddleware, service.runDetailMiddleware, service.requestDeadline)
 	service.registerRoutes(e)
 	if service.conversations != nil {
-		if err := service.conversations.start(ctx); err != nil {
+		if err := service.conversations.Start(ctx); err != nil {
 			workerCancel()
-			reconcileCancel()
-			return nil, errors.Join(err, database.Close())
+			return nil, closeStartupDatabase(err)
 		}
 	}
 	if cfg.Hosted != nil && !cfg.CredentialMaintenance {
-		service.requestMetrics, err = openRequestMetrics(ctx, database.path+".metrics.sqlite", tracker.OrganizationID(cfg.Hosted.OrganizationID))
+		service.requestMetrics, err = database.openRequestMetrics(ctx, tracker.OrganizationID(cfg.Hosted.OrganizationID))
 		if err != nil {
 			workerCancel()
-			reconcileCancel()
-			if service.conversations != nil {
-				service.conversations.stop()
-			}
 			if service.workspaces != nil {
 				service.workspaces.StopContext(ctx)
 			}
@@ -234,7 +351,7 @@ func Open(ctx context.Context, cfg Config) (*Service, error) {
 			if service.mcpHTTP != nil {
 				mcpErr = service.mcpHTTP.Shutdown(ctx)
 			}
-			return nil, errors.Join(err, mcpErr, database.Close())
+			return nil, closeStartupDatabase(errors.Join(err, mcpErr))
 		}
 	}
 	if cfg.SecretKeys != nil && !cfg.CredentialMaintenance {
@@ -244,46 +361,39 @@ func Open(ctx context.Context, cfg Config) (*Service, error) {
 	}
 	if cfg.CredentialMaintenance {
 		workerCancel()
-		reconcileCancel()
 		close(service.workerDone)
-		close(service.reconcileDone)
 		service.ready.Store(true)
+		if startup != nil {
+			startup.auth.Store(service)
+		}
 		return service, nil
 	}
-	service.maintainGitHubWebhooks(ctx)
-	go service.runGitHubWebhookMaintenance(workerContext)
-	go service.runGitHubReconciliation(reconcileContext)
+	go service.runPostgresMaintenance(service.runDetailContext(workerContext))
 	service.ready.Store(true)
 	if service.outbox != nil {
 		service.outbox.start(ctx)
 	}
 	service.startHostedBilling()
-	service.startHealthDetector()
 	service.startIssueMailer()
 	service.dashboard = newDashboardDelivery(service)
 	service.dashboard.start()
+	if startup != nil {
+		startup.auth.Store(service)
+	}
 	return service, nil
-}
-
-func (s *Service) Tracker() tracker.Tracker {
-	return s.tracker
 }
 
 func Run(ctx context.Context, cfg Config) (resultErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	cfg = cfg.normalized()
+	cfg = cfg.Normalized()
 	if err := validateListenerSecurity(cfg); err != nil {
 		return err
 	}
-	service, err := Open(ctx, cfg)
-	if err != nil {
+	if err := validateCredentialMaintenance(cfg); err != nil {
 		return err
 	}
-	defer func() {
-		resultErr = errors.Join(resultErr, service.Close())
-	}()
 
 	network, address := "tcp", cfg.ListenAddress
 	if path, ok := listenerUnixPath(cfg.ListenAddress); ok {
@@ -292,38 +402,85 @@ func Run(ctx context.Context, cfg Config) (resultErr error) {
 		}
 		network, address = "unix", path
 	}
-	listener, err := cfg.listen(ctx, network, address)
+	listener, err := activation.Listen(ctx, network, address, cfg.Deps().Listen)
 	if err != nil {
 		return fmt.Errorf("listen for hub requests: %w", err)
+	}
+	if cfg.CredentialMaintenance && !hubapi.ListenerAddressLoopback(listener.Addr().String()) {
+		return errors.Join(ErrInsecureListener, listener.Close())
 	}
 	if network == "unix" {
 		if err := os.Chmod(address, 0o600); err != nil {
 			return errors.Join(fmt.Errorf("restrict hub socket: %w", err), listener.Close())
 		}
 	}
-	cfg.Logger.Info("hub serving", "address", listener.Addr().String())
-
-	serveResult := make(chan error, 1)
+	if err := hostedplans.ValidateHostedConfig(cfg.Hosted); err != nil {
+		return errors.Join(err, listener.Close())
+	}
+	progress := &startupHealth{config: cfg}
+	if cfg.Hosted != nil && cfg.Hosted.SharedEntry != nil {
+		progress.verifier = cfg.Hosted.SharedEntry.Verifier()
+	}
+	if cfg.Postgres != nil {
+		postgresConfig := *cfg.Postgres
+		postgresConfig.ObserveSchemaValidation = progress.running.Store
+		cfg.Postgres = &postgresConfig
+	}
+	var service *Service
+	server := &http.Server{Handler: progress, ReadHeaderTimeout: defaultHTTPReadHeaderTimeout, IdleTimeout: defaultHTTPIdleTimeout}
+	serveDone := make(chan struct{})
+	var serveErr error
+	ctx, cancelStartup := context.WithCancel(ctx)
+	defer cancelStartup()
 	go func() {
+		defer close(serveDone)
+		defer cancelStartup()
 		if cfg.TLSCertFile != "" {
-			serveResult <- service.ServeTLS(listener, cfg.TLSCertFile, cfg.TLSKeyFile)
+			serveErr = server.ServeTLS(listener, cfg.TLSCertFile, cfg.TLSKeyFile)
 			return
 		}
-		serveResult <- service.Serve(listener)
+		serveErr = server.Serve(listener)
 	}()
-
-	select {
-	case err := <-serveResult:
-		return err
-	case <-ctx.Done():
-		shutdownContext, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
-		shutdownErr := service.Shutdown(shutdownContext)
-		cancel()
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.ShutdownTimeout)
+		defer cancel()
+		shutdownErr := server.Shutdown(cleanup)
 		if shutdownErr != nil {
-			shutdownErr = errors.Join(shutdownErr, service.Close())
+			shutdownErr = errors.Join(shutdownErr, server.Close())
 		}
-		return errors.Join(shutdownErr, <-serveResult)
+		<-serveDone
+		err := serveErr
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		resultErr = errors.Join(resultErr, shutdownErr, err)
+		if service != nil {
+			resultErr = errors.Join(resultErr, service.CloseContext(cleanup))
+		}
+	}()
+	service, err = openService(ctx, cfg, progress)
+	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return nil
+		}
+		return err
 	}
+	progress.service.Store(service)
+	service.signalSecretRewrap()
+	cfg.Logger.Info("hub serving", "address", listener.Addr().String())
+	select {
+	case <-ctx.Done():
+	case <-serveDone:
+	}
+	shutdownContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.ShutdownTimeout)
+	defer cancel()
+	return shutdownServiceAndServer(shutdownContext, service.Shutdown, server.Shutdown)
+}
+
+func shutdownServiceAndServer(ctx context.Context, shutdownService, shutdownServer func(context.Context) error) error {
+	serviceErr := shutdownService(ctx)
+	serverErr := shutdownServer(ctx)
+	return errors.Join(serviceErr, serverErr)
 }
 
 func validateListenerSecurity(cfg Config) error {
@@ -332,7 +489,7 @@ func validateListenerSecurity(cfg Config) error {
 	if (certFile == "") != (keyFile == "") {
 		return errors.New("hub TLS certificate and key must be configured together")
 	}
-	if _, unix := listenerUnixPath(cfg.ListenAddress); unix || listenerAddressLoopback(cfg.ListenAddress) || certFile != "" || cfg.TrustedProxy {
+	if _, unix := listenerUnixPath(cfg.ListenAddress); unix || hubapi.ListenerAddressLoopback(cfg.ListenAddress) || certFile != "" || cfg.TrustedProxy {
 		return nil
 	}
 	return fmt.Errorf("%w: %s", ErrInsecureListener, cfg.ListenAddress)
@@ -366,19 +523,6 @@ func prepareUnixListener(ctx context.Context, path string) error {
 	return os.Remove(path)
 }
 
-func listenerAddressLoopback(address string) bool {
-	host, _, err := net.SplitHostPort(strings.TrimSpace(address))
-	if err != nil {
-		return false
-	}
-	host = strings.Trim(strings.TrimSpace(host), "[]")
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
 func (s *Service) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.signalSecretRewrap()
@@ -387,7 +531,7 @@ func (s *Service) Handler() http.Handler {
 }
 
 func (s *Service) Serve(listener net.Listener) error {
-	if s.config.CredentialMaintenance && listener != nil && !listenerAddressLoopback(listener.Addr().String()) {
+	if s.config.CredentialMaintenance && listener != nil && !hubapi.ListenerAddressLoopback(listener.Addr().String()) {
 		return ErrInsecureListener
 	}
 	if listener == nil {
@@ -404,7 +548,7 @@ func (s *Service) Serve(listener net.Listener) error {
 }
 
 func (s *Service) ServeTLS(listener net.Listener, certificateFile string, keyFile string) error {
-	if s.config.CredentialMaintenance && listener != nil && !listenerAddressLoopback(listener.Addr().String()) {
+	if s.config.CredentialMaintenance && listener != nil && !hubapi.ListenerAddressLoopback(listener.Addr().String()) {
 		return ErrInsecureListener
 	}
 	if listener == nil {
@@ -426,9 +570,11 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	}
 	s.ready.Store(false)
 	s.notifications.closeAll()
-	s.dashboard.stop()
+	if s.dashboard != nil {
+		s.dashboard.stop()
+	}
 	if s.conversations != nil {
-		s.conversations.stop()
+		s.conversations.Stop()
 	}
 	var mcpErr error
 	if s.mcpHTTP != nil {
@@ -443,15 +589,7 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	}
 	s.stopSpriteRunners()
 	s.stopHostedBilling()
-	s.stopHealthDetector()
-	return errors.Join(mcpErr, httpErr, s.stopGitHubWebhookMaintenance(), s.stopGitHubReconciliation())
-}
-
-func (s *Service) Backup(ctx context.Context, destination string) error {
-	if !s.ready.Load() {
-		return ErrNotReady
-	}
-	return s.database.backup(ctx, destination)
+	return errors.Join(mcpErr, httpErr, s.stopGitHubWebhookMaintenance())
 }
 
 func (s *Service) Close() error {
@@ -465,7 +603,9 @@ func (s *Service) CloseContext(ctx context.Context) error {
 	s.closeOnce.Do(func() {
 		s.ready.Store(false)
 		s.notifications.closeAll()
-		s.dashboard.stop()
+		if s.dashboard != nil {
+			s.dashboard.stop()
+		}
 		var mcpErr error
 		if s.mcpHTTP != nil {
 			mcpErr = s.mcpHTTP.Shutdown(ctx)
@@ -476,15 +616,13 @@ func (s *Service) CloseContext(ctx context.Context) error {
 		}
 		s.stopSpriteRunners()
 		webhookErr := s.stopGitHubWebhookMaintenance()
-		reconcileErr := s.stopGitHubReconciliation()
 		s.stopHostedBilling()
-		s.stopHealthDetector()
 		s.stopIssueMailer()
 		if s.outbox != nil {
 			s.outbox.stop()
 		}
 		if s.conversations != nil {
-			s.conversations.stop()
+			s.conversations.Stop()
 		}
 		if s.workspaces != nil {
 			s.workspaces.StopContext(ctx)
@@ -492,71 +630,141 @@ func (s *Service) CloseContext(ctx context.Context) error {
 		s.tokenUseWork.Wait()
 		var metricsErr error
 		if s.requestMetrics != nil {
-			metricsErr = errors.Join(s.requestMetrics.flush(ctx, s.config.now()), s.requestMetrics.db.Close())
+			metricsErr = errors.Join(s.requestMetrics.Drain(ctx, s.config.Clock()), s.requestMetrics.Close())
 		}
-		s.closeErr = errors.Join(mcpErr, httpErr, webhookErr, reconcileErr, metricsErr, s.database.Close())
+		s.closeErr = errors.Join(mcpErr, httpErr, webhookErr, metricsErr, s.database.Close())
 	})
 	return s.closeErr
 }
 
-func (s *Service) runGitHubWebhookMaintenance(ctx context.Context) {
+type hostedMaintenanceTenant struct{ hubmaintenance.Tenant }
+
+func (t hostedMaintenanceTenant) Page(ctx context.Context, after string, limit int) ([]hubmaintenance.Tenant, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if limit <= 0 || t.Organization <= after {
+		return nil, nil
+	}
+	return []hubmaintenance.Tenant{t.Tenant}, nil
+}
+
+func (s *Service) newReadModelMaintenance() (*hubmaintenance.Scheduler, error) {
+	return hubmaintenance.NewScoped(hostedMaintenanceTenant{s.MaintenanceTenant()}, s.ReadModelMaintenanceFeatures(), s.database.postgres.WithProjectWorkflows, s.config.WebhookMaintenanceInterval)
+}
+
+func (s *Service) MaintenanceTenant() hubmaintenance.Tenant {
+	tenant := hubmaintenance.Tenant{Organization: s.appOrganizationID(), Generation: 1}
+	if s.config.Hosted != nil && s.config.Hosted.SharedEntry != nil {
+		tenant.Generation = s.config.Hosted.SharedEntry.Generation
+	}
+	return tenant
+}
+
+func (s *Service) ReadModelMaintenanceFeatures() []hubmaintenance.Feature {
+	return []hubmaintenance.Feature{
+		s.boardFeature("board-dirty", hubmaintenance.ByteLimit/hubmaintenance.TenantLimit, true),
+		s.WorkItemPageMaintenanceFeature(),
+		s.IntegrationPageMaintenanceFeature(),
+		s.OnboardingPageMaintenanceFeature(),
+		s.HealthPageMaintenanceFeature(),
+		s.runnerUpdateService().MaintenanceFeature(),
+		s.ProjectPageMaintenanceFeature(),
+		s.UsageMaintenanceFeature(),
+		s.ReportRollupMaintenanceFeature(),
+		{Name: "github-intake", Bytes: 64 << 20, Step: func(ctx context.Context, selected hubmaintenance.Tenant, _ hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+			if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
+				return hubmaintenance.Outcome{}, err
+			}
+			return hubmaintenance.Outcome{Progress: s.config.ImportBackend != nil, Items: 1}, s.githubImportService().MaintainBatches(ctx)
+		}},
+		s.GitHubReconciliationMaintenanceFeature(),
+		{Name: "github-webhooks", Bytes: 4 << 20, Step: func(ctx context.Context, selected hubmaintenance.Tenant, _ hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+			if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
+				return hubmaintenance.Outcome{}, err
+			}
+			return hubmaintenance.Outcome{Progress: true, Items: 1}, s.maintainGitHubWebhookRecords(ctx)
+		}},
+		s.boardFeature("board", BoardMaintenanceBytes, false),
+	}
+}
+
+func (s *Service) runPostgresMaintenance(ctx context.Context) {
 	defer close(s.workerDone)
-	s.maintainNativeBoard(ctx)
-	ticker := time.NewTicker(s.config.WebhookMaintenanceInterval)
+	var maintenance sync.WaitGroup
+	maintenance.Go(func() {
+		if err := s.config.Deps().RunMaintenance(ctx, s.maintenance, func(err error) {
+			s.config.Logger.WarnContext(ctx, "maintain hosted read models", "error", err)
+		}); err != nil && !errors.Is(err, context.Canceled) {
+			s.config.Logger.WarnContext(ctx, "stop hosted read-model maintenance", "error", err)
+		}
+	})
+	defer maintenance.Wait()
+	interval := s.config.WebhookMaintenanceInterval
+	passBudget := max(interval, backgroundStorageBudget)
+	runPass := func(run func(context.Context)) {
+		passCtx, cancel := context.WithTimeout(ctx, passBudget)
+		defer cancel()
+		run(passCtx)
+	}
+	runPass(s.refreshPostgresProjections)
+	searchRefresh := s.searchRefreshTimer()
+	defer searchRefresh.Stop()
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	lastOptimize := s.config.now()
-	var lastAnalyticsRetry time.Time
+	lastCleanup := s.config.Clock()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-s.boardRefresh:
-			s.maintainNativeBoard(ctx)
+			runPass(s.refreshPostgresProjections)
+		case <-searchRefresh.C:
+			runPass(s.maintainNativeSearch)
+			searchRefresh.Reset(interval)
 		case <-ticker.C:
-			s.maintainNativeBoard(ctx)
-			s.maintainChangeSources(ctx)
-			now := s.config.now()
-			retryAnalytics := now.Sub(lastAnalyticsRetry) >= time.Hour
-			s.maintainAnalyticsRollups(ctx, now, retryAnalytics)
-			if retryAnalytics {
-				lastAnalyticsRetry = now
-			}
-			if now.Sub(lastOptimize) >= time.Hour {
-				if err := s.database.optimize(ctx, "PRAGMA optimize"); err != nil && !errors.Is(err, context.Canceled) {
-					s.config.Logger.Warn("optimize hub database", "error", err)
-				}
-				lastOptimize = now
-			}
-			if err := s.convertLegacyStorage(ctx, now); err != nil && !errors.Is(err, context.Canceled) {
-				s.config.Logger.Warn("convert legacy storage", "error", err)
-			}
-			s.maintainGitHubWebhooks(ctx)
-			if err := s.maintainGitHubBatches(ctx); err != nil && !errors.Is(err, context.Canceled) {
-				s.config.Logger.Error("process GitHub intake batches", "error", err)
-			}
+			runPass(func(passCtx context.Context) {
+				lastCleanup = s.runPostgresMaintenanceTick(passCtx, ctx, lastCleanup)
+			})
 		}
 	}
 }
 
-func (s *Service) maintainGitHubWebhooks(ctx context.Context) {
-	now := s.config.now().UTC()
-	if err := s.processPendingWebhooks(ctx, now); err != nil && !errors.Is(err, context.Canceled) {
-		s.config.Logger.Error("process pending GitHub webhooks", "error", err)
+func (s *Service) refreshPostgresProjections(ctx context.Context) {
+	if err := s.maintainTeamUnread(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		s.config.Logger.ErrorContext(ctx, "refresh team unread summary", "error", err)
 	}
-	if _, err := s.database.purgeWebhookPayloads(ctx, now, s.config.WebhookPayloadRetention); err != nil && !errors.Is(err, context.Canceled) {
-		s.config.Logger.Warn("purge GitHub webhook payloads", "error", err)
+	if err := s.populateChangeColumns(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		s.config.Logger.WarnContext(ctx, "populate PostgreSQL current Change reviews", "error", err)
 	}
-	s.maintainSpritePools(ctx)
-	var retentionErr error
-	if s.lastNativeCleanup.IsZero() || now.Sub(s.lastNativeCleanup) >= nativeCleanupInterval {
-		s.lastNativeCleanup = now
-		retentionErr = s.maintainNativeRetention(ctx, now)
-	} else {
-		retentionErr = s.maintainNativeBackfills(ctx)
+}
+
+func (s *Service) runPostgresMaintenanceTick(ctx, retentionCtx context.Context, lastCleanup time.Time) time.Time {
+	s.refreshPostgresProjections(ctx)
+	now := s.config.Clock()
+	if err := s.expireGoTestReceipts(ctx, now, s.config.Clock); err != nil && !errors.Is(err, context.Canceled) {
+		s.config.Logger.Warn("expire PostgreSQL Go test receipts", "error", err)
 	}
-	if retentionErr != nil && !errors.Is(retentionErr, context.Canceled) {
-		s.config.Logger.Warn("maintain native retention", "error", retentionErr)
+	if err := s.expireRequestMetrics(ctx, now); err != nil && !errors.Is(err, context.Canceled) {
+		s.config.Logger.Warn("expire PostgreSQL request metrics", "error", err)
 	}
+	if s.database != nil && s.database.postgres != nil {
+		if err := s.expireHostValidationSessions(ctx, now); err != nil && !errors.Is(err, context.Canceled) {
+			s.config.Logger.WarnContext(ctx, "expire PostgreSQL host validation sessions", "error", err)
+		}
+	}
+	if s.requestMetrics != nil {
+		if err := s.requestMetrics.Flush(ctx, s.config.Clock()); err != nil && !errors.Is(err, context.Canceled) {
+			s.config.Logger.WarnContext(ctx, "flush tenant request metrics", "error", err)
+		}
+	}
+	if ctx.Err() == nil && now.Sub(lastCleanup) >= nativeCleanupInterval {
+		if err := s.maintainNativeRetention(retentionCtx, now); err != nil && !errors.Is(err, context.Canceled) {
+			s.config.Logger.WarnContext(retentionCtx, "maintain PostgreSQL native retention", "error", err)
+		}
+		return now
+	}
+	return lastCleanup
 }
 
 func (s *Service) stopGitHubWebhookMaintenance() error {
@@ -580,23 +788,13 @@ func (s *Service) readInstanceHealth(ctx context.Context) (healthResponse, int) 
 	if !s.ready.Load() || s.database.health(ctx) != nil {
 		return healthResponse{Status: "unavailable"}, http.StatusServiceUnavailable
 	}
-	outbox, err := s.OutboxHealth(ctx)
-	if err != nil {
-		return healthResponse{Status: "unavailable"}, http.StatusServiceUnavailable
-	}
-	repositories, err := s.database.repositoryFreshness(ctx, s.config.now().UTC(), s.config.ReconcileInterval)
-	if err != nil {
-		return healthResponse{Status: "unavailable"}, http.StatusServiceUnavailable
-	}
-	status := "ok"
-	if repositories.Summary.Stale > 0 || repositories.Summary.Error > 0 {
-		status = "degraded"
-	}
 	return healthResponse{
-		Status:        status,
-		SchemaVersion: s.database.schemaVersion,
-		Version:       s.config.Version,
-		Outbox:        outbox,
-		Repositories:  repositories.Summary,
+		Status:              "ok",
+		SchemaVersion:       s.database.schemaVersion,
+		SchemaFingerprint:   s.database.schemaFingerprint,
+		HubSchemaApplicable: true,
+		SchemaFactsComplete: true,
+		Version:             s.config.Version,
+		Commit:              s.config.Commit,
 	}, http.StatusOK
 }

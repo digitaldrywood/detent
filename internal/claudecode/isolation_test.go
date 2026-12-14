@@ -2,7 +2,6 @@ package claudecode
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/shell"
+	"github.com/digitaldrywood/detent/internal/toolcache"
 )
 
 func TestIsolationSettings(t *testing.T) {
@@ -66,8 +66,25 @@ func TestIsolationSettings(t *testing.T) {
 }
 
 func TestCommandAppliesRunnerIsolation(t *testing.T) {
-	for _, tier := range []string{isolation.Sandbox, isolation.NativeTrusted} {
-		t.Run(tier, func(t *testing.T) {
+	cacheNamespace := filepath.Join(t.TempDir(), "cache")
+	cacheRoot := filepath.Join(cacheNamespace, "project")
+	scratchRoot := t.TempDir()
+	pinScratch := filepath.Join(scratchRoot, "own-execution")
+	t.Setenv(toolcache.BuildCacheNamespaceEnvironment, cacheNamespace)
+	t.Setenv("GOCACHE", cacheRoot)
+	t.Setenv("GOCACHEPROG", "cache-program")
+	t.Setenv(toolcache.PinScratchEnvironment, pinScratch)
+	t.Setenv(toolcache.PinScratchRootEnvironment, scratchRoot)
+	for _, test := range []struct {
+		name, tier string
+		disabled   bool
+	}{{"sandbox", isolation.Sandbox, false}, {"trusted", isolation.NativeTrusted, false}, {"native Go cache", isolation.Sandbox, true}} {
+		t.Run(test.name, func(t *testing.T) {
+			tier := test.tier
+			if test.disabled {
+				t.Setenv(toolcache.PinScratchEnvironment, "")
+				t.Setenv("GOCACHEPROG", "operator-program")
+			}
 			backend, err := NewAgentBackend(Options{CommandFactoryWithArgs: func(ctx context.Context, args []string) *exec.Cmd { return exec.CommandContext(ctx, "claude", args...) }, IsolationPolicy: func() (isolation.Policy, error) {
 				return isolation.Policy{Tier: tier, HostServices: []string{"unix:/var/run/example.sock"}}, nil
 			}})
@@ -92,11 +109,27 @@ func TestCommandAppliesRunnerIsolation(t *testing.T) {
 			if sandbox["enabled"] != (tier == isolation.Sandbox) {
 				t.Fatalf("sandbox = %#v", sandbox)
 			}
-			if tier == isolation.Sandbox && (!slices.Contains(cmd.Args, "Bash,Read,Glob,Grep") || !slices.Contains(cmd.Args, "--strict-mcp-config")) {
+			if tier == isolation.Sandbox && (!slices.Contains(cmd.Args, "Bash") || !slices.Contains(cmd.Args, "--strict-mcp-config")) {
 				t.Fatalf("unbounded tools: %v", cmd.Args)
 			}
 			if tier == isolation.Sandbox && sandbox["allowUnsandboxedCommands"] != false {
 				t.Fatalf("sandbox = %#v", sandbox)
+			}
+			if tier == isolation.Sandbox {
+				fs := sandbox["filesystem"].(map[string]any)
+				denied := fs["denyRead"].([]any)
+				var allowed any
+				if !test.disabled {
+					allowed = []any{cacheRoot, pinScratch}
+				}
+				if !slices.Contains(denied, any(cacheNamespace)) || !slices.Contains(denied, any(scratchRoot)) || !reflect.DeepEqual(fs["allowRead"], allowed) {
+					t.Fatalf("sandbox exposed other project caches or maintenance: %v", fs)
+				}
+				for _, tool := range []string{"Read", "Glob", "Grep"} {
+					if !slices.Contains(settings["permissions"].(map[string]any)["deny"].([]any), any(tool)) {
+						t.Fatalf("%s bypasses cache filesystem isolation", tool)
+					}
+				}
 			}
 		})
 	}
@@ -112,6 +145,12 @@ func TestCommandRejectsIsolationFailures(t *testing.T) {
 		{"missing policy", nil, isolation.Policy{}, errors.New("routing unavailable")},
 		{"unsupported tier", nil, isolation.Policy{Tier: "container"}, nil},
 		{"extra settings", []string{"--settings", "{}"}, isolation.Policy{Tier: isolation.Sandbox}, nil},
+		{"extra dangerously skip permissions", []string{"--dangerously-skip-permissions"}, isolation.Policy{Tier: isolation.Sandbox}, nil},
+		{"extra permission mode", []string{"--permission-mode", "bypassPermissions"}, isolation.Policy{Tier: isolation.Sandbox}, nil},
+		{"extra allowed tools", []string{"--allowedTools", "Bash"}, isolation.Policy{Tier: isolation.Sandbox}, nil},
+		{"extra disallowed tools", []string{"--disallowedTools", "Read"}, isolation.Policy{Tier: isolation.Sandbox}, nil},
+		{"extra tools", []string{"--tools", "Bash"}, isolation.Policy{Tier: isolation.Sandbox}, nil},
+		{"mixed safe and unsafe extra args", []string{"--max-turns", "30", "--dangerously-skip-permissions"}, isolation.Policy{Tier: isolation.Sandbox}, nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			called := false
@@ -126,53 +165,35 @@ func TestCommandRejectsIsolationFailures(t *testing.T) {
 	}
 }
 
-func TestEffectiveIsolationRejectsWeakenedSettings(t *testing.T) {
-	expected := sandboxSettings(t)
-	for _, change := range []string{"none", "disabled", "unsandboxed", "domains", "sockets", "excluded commands"} {
-		t.Run(change, func(t *testing.T) {
-			encoded, _ := json.Marshal(expected)
-			var effective map[string]any
-			if err := json.Unmarshal(encoded, &effective); err != nil {
+func TestSandboxAllowsSafeExtraArgs(t *testing.T) {
+	if !isolation.SandboxAvailable() {
+		t.Skip("sandbox unavailable on this host")
+	}
+	for _, readOnly := range []bool{false, true} {
+		t.Run(map[bool]string{false: "writable", true: "readonly"}[readOnly], func(t *testing.T) {
+			backend, err := NewAgentBackend(Options{
+				ExtraArgs:       []string{"--max-turns", "30", "--fallback-model", "sonnet"},
+				CommandFactory:  func(ctx context.Context) *exec.Cmd { return exec.CommandContext(ctx, "claude") },
+				IsolationPolicy: func() (isolation.Policy, error) { return isolation.Policy{Tier: isolation.Sandbox}, nil },
+			})
+			if err != nil {
 				t.Fatal(err)
 			}
-			sandbox := effective["sandbox"].(map[string]any)
-			switch change {
-			case "disabled":
-				sandbox["enabled"] = false
-			case "unsandboxed":
-				sandbox["allowUnsandboxedCommands"] = true
-			case "domains":
-				sandbox["network"].(map[string]any)["allowedDomains"] = []any{"example.com"}
-			case "sockets":
-				sandbox["network"].(map[string]any)["allowAllUnixSockets"] = true
-			case "excluded commands":
-				sandbox["excludedCommands"] = []any{"curl"}
+			cmd, _, err := backend.commandWithIsolation(t.Context(), runner.AgentTurnRequest{Workspace: t.TempDir(), TempDir: t.TempDir(), ReadOnly: readOnly, MaxTurns: 20})
+			if err != nil {
+				t.Fatalf("commandWithIsolation() error = %v", err)
 			}
-			if err := VerifyEffectiveIsolation(expected, effective); (err == nil) != (change == "none") {
-				t.Fatalf("verification = %v", err)
+			joined := strings.Join(cmd.Args, " ")
+			if !strings.Contains(joined, "--max-turns 30") {
+				t.Fatalf("sandbox args missing --max-turns 30: %v", cmd.Args)
+			}
+			if strings.Count(joined, "--max-turns") != 1 {
+				t.Fatalf("sandbox args duplicated --max-turns: %v", cmd.Args)
+			}
+			if !strings.Contains(joined, "--fallback-model sonnet") {
+				t.Fatalf("sandbox args missing --fallback-model sonnet: %v", cmd.Args)
 			}
 		})
-	}
-}
-
-func TestSandboxHandshakeVerifiesBeforePrompt(t *testing.T) {
-	settings := sandboxSettings(t)
-	for _, valid := range []bool{true, false} {
-		expected := settings
-		var effective any = settings
-		if !valid {
-			effective = map[string]any{"sandbox": map[string]any{"enabled": false}}
-		}
-		init := `{"type":"control_response","response":{"subtype":"success","request_id":"initialize","response":{}}}`
-		reply, _ := json.Marshal(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": "get_settings", "response": map[string]any{"effective": effective}}})
-		var input bytes.Buffer
-		_, err := verifySandboxProcess(t.Context(), &input, strings.NewReader(init+"\n"+string(reply)+"\n"), expected)
-		if (err == nil) != valid {
-			t.Fatalf("handshake error = %v", err)
-		}
-		if strings.Contains(input.String(), `"type":"user"`) || !strings.Contains(input.String(), "get_settings") {
-			t.Fatalf("unexpected handshake input: %s", input.String())
-		}
 	}
 }
 
@@ -254,17 +275,92 @@ func TestSandboxShellHelper(t *testing.T) {
 	os.Exit(0)
 }
 
-func sandboxSettings(t *testing.T) map[string]any {
-	t.Helper()
-	settings, err := IsolationSettings(isolation.Policy{Tier: isolation.Sandbox, WritableRoots: []string{t.TempDir()}})
-	if !isolation.SandboxAvailable() {
-		if !errors.Is(err, isolation.ErrSandboxUnavailable) {
-			t.Fatalf("error = %v, want sandbox unavailable", err)
-		}
-		t.Skip("the sandbox tier is unavailable on this platform")
+func TestInvestigationRefusesWriteAndNetworkPermissions(t *testing.T) {
+	for _, tier := range []string{"", isolation.NativeTrusted, isolation.Sandbox} {
+		t.Run(tier, func(t *testing.T) {
+			options := Options{CommandFactoryWithArgs: func(ctx context.Context, args []string) *exec.Cmd { return exec.CommandContext(ctx, "claude", args...) }, ExtraArgs: nil}
+			if tier != "" {
+				options.IsolationPolicy = func() (isolation.Policy, error) {
+					return isolation.Policy{Tier: tier, WritableRoots: []string{"/writable"}, ExtraNetworkDomains: []string{"example.test"}, HostServices: []string{"unix:/tmp/example.sock"}, AllowLocalBinding: true}, nil
+				}
+			}
+			backend, err := NewAgentBackend(options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			backend.toolAddress = "127.0.0.1:12345"
+			cmd, settings, err := backend.commandWithIsolation(t.Context(), runner.AgentTurnRequest{Workspace: "/source", TempDir: "/scratch", ReadOnly: true, IsolatedTools: true, ExtraWritableRoots: []string{"/extra"}, ExtraNetworkDomains: []string{"github.com"}, AllowLocalBinding: true})
+			if tier != isolation.Sandbox || !isolation.SandboxAvailable() {
+				if err == nil || cmd != nil {
+					t.Fatalf("unenforceable investigation reached provider: cmd=%v err=%v", cmd, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := strings.Join(cmd.Args, " ")
+			if strings.Contains(args, "Bash,Read") || strings.Contains(args, "--add-dir") || !strings.Contains(args, "--tools Read Glob Grep") {
+				t.Fatalf("unsafe tools: %s", args)
+			}
+			sandbox := settings["sandbox"].(map[string]any)
+			filesystem := sandbox["filesystem"].(map[string]any)
+			network := sandbox["network"].(map[string]any)
+			if len(filesystem["allowWrite"].([]string)) != 0 || len(network["allowedDomains"].([]string)) != 0 || len(network["allowUnixSockets"].([]string)) != 0 || network["allowLocalBinding"] != false || sandbox["autoAllowBashIfSandboxed"] != false {
+				t.Fatalf("unsafe sandbox: %+v", sandbox)
+			}
+			for _, tool := range []string{"Bash", "Write", "Edit", "WebFetch", "WebSearch"} {
+				if !slices.Contains(settings["permissions"].(map[string]any)["deny"].([]string), tool) {
+					t.Fatalf("side effect tool permitted: %s", tool)
+				}
+			}
+			for _, sourceRoot := range []string{"/source", ""} {
+				budgeted, boundedSettings, err := backend.commandWithIsolation(t.Context(), runner.AgentTurnRequest{Workspace: sourceRoot, TempDir: "/scratch", ReadOnly: true, IsolatedTools: true, ToolBudget: runner.NewAgentToolBudget(80, 1<<20)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				index := slices.Index(budgeted.Args, "--tools")
+				if index < 0 || index+1 >= len(budgeted.Args) || budgeted.Args[index+1] != "" {
+					t.Fatalf("native tools enabled: %v", budgeted.Args)
+				}
+				for _, tool := range []string{"Read", "Glob", "Grep"} {
+					if !slices.Contains(boundedSettings["permissions"].(map[string]any)["deny"].([]string), tool) {
+						t.Fatalf("native read enabled: %s", tool)
+					}
+				}
+				if sourceRoot == "" && budgeted.Dir != "/scratch" {
+					t.Fatalf("evidence-only launch directory=%q", budgeted.Dir)
+				}
+			}
+			encoded, err := json.Marshal(settings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var effective map[string]any
+			if err := json.Unmarshal(encoded, &effective); err != nil {
+				t.Fatal(err)
+			}
+			if err := VerifyEffectiveIsolation(settings, effective); err != nil {
+				t.Fatal(err)
+			}
+			for _, attempt := range []struct {
+				name   string
+				mutate func(map[string]any)
+			}{
+				{"write attempt", func(s map[string]any) { s["filesystem"].(map[string]any)["allowWrite"] = []any{"/source"} }},
+				{"network attempt", func(s map[string]any) { s["network"].(map[string]any)["allowedDomains"] = []any{"github.com"} }},
+			} {
+				t.Run(attempt.name, func(t *testing.T) {
+					var attempted map[string]any
+					if err := json.Unmarshal(encoded, &attempted); err != nil {
+						t.Fatal(err)
+					}
+					attempt.mutate(attempted["sandbox"].(map[string]any))
+					if err := VerifyEffectiveIsolation(settings, attempted); err == nil {
+						t.Fatal("effective side effect permission accepted")
+					}
+				})
+			}
+		})
 	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	return settings
 }

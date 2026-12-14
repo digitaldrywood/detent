@@ -1,22 +1,21 @@
 package orchestrator
 
 import (
-	"math"
-	"slices"
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/budget"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/orchestrator/dispatchplan"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
-	"github.com/digitaldrywood/detent/internal/workpad"
 )
 
 // Limit expensive candidate evaluation to current capacity plus a small
@@ -24,12 +23,14 @@ import (
 const dispatchCandidateLookahead = 8
 
 type dispatchPlanner struct {
-	nativeLandingBatch   *nativeLandingDispatchBatch
 	nativeWorkflow       bool
 	boundedAdmission     bool
+	durableWorkAttempts  bool
+	headOnlyMerge        bool
 	workerHostAvailable  func(string) bool
 	operatorRejectedHead func(connector.Issue) (bool, error)
-	recordedBlockers     func(connector.Issue, *State, time.Time) (recordedBlockerEvaluation, error)
+	humanAction          func(connector.Issue) string
+	capacityScope        func(*State, connector.Issue) backendcapacity.Scope
 	cfg                  Config
 	now                  time.Time
 }
@@ -56,6 +57,13 @@ type dispatchAction struct {
 	modelPermitRequired bool
 	allowMergeControl   bool
 	retryState          *Retry
+}
+
+func (p dispatchPlanner) issueCapacityScope(state *State, issue connector.Issue) backendcapacity.Scope {
+	if p.capacityScope == nil {
+		return backendcapacity.Scope{}
+	}
+	return p.capacityScope(state, issue)
 }
 
 type dispatchPlanDecision struct {
@@ -101,22 +109,12 @@ func (p dispatchPlanner) plan(
 		p.cfg.PrioritizeUnblockers,
 	)
 	clearBlockedUnblockerCounts(plannedCandidates, state.Blocked)
-	sortIssuesForDispatch(plannedCandidates, p.cfg.DispatchPriorityByState, p.cfg.DispatchPriorityByLabel, p.cfg.PrioritizeUnblockers)
-	if p.nativeWorkflow && !p.cfg.Policy.Gates.GitHubPullRequest {
-		slices.SortStableFunc(plannedCandidates, func(a, b connector.Issue) int {
-			am, bm := mergeWorkerIssue(a), mergeWorkerIssue(b)
-			if am && bm {
-				return mergeQueueEnteredAt(a, now).Compare(mergeQueueEnteredAt(b, now))
-			}
-			if am {
-				return -1
-			}
-			if bm {
-				return 1
-			}
-			return 0
-		})
-	}
+	dispatchplan.OrderCandidates(plannedCandidates, dispatchCandidateOrder{
+		StatePriority:        p.cfg.DispatchPriorityByState,
+		LabelPriority:        p.cfg.DispatchPriorityByLabel,
+		PrioritizeUnblockers: p.cfg.PrioritizeUnblockers,
+	})
+
 	dueRetries := dueRetriesByIssue(state, now)
 	retryIssues := plannedCandidates
 	if p.boundedAdmission {
@@ -124,21 +122,15 @@ func (p dispatchPlanner) plan(
 	}
 	p.releaseInvalidDueRetries(state, retryIssues, dueRetries, hooks)
 	dueRetries = dueRetriesByIssue(state, now)
-	mergePriority := prioritizeReadyMergingIssues(plannedCandidates, state, now, p.cfg)
+	var mergePriority mergingIssuePriority
+	if !p.nativeWorkflow {
+		mergePriority = prioritizeReadyMergingIssues(plannedCandidates, state, now, p.cfg)
+	}
 	knownWaits := make(map[string]bool, len(plannedCandidates))
 	for _, issue := range plannedCandidates {
 		knownWaits[issue.ID] = knownDispatchWait(issue, state, dueRetries, p.cfg.TerminalStates)
 	}
-	slices.SortStableFunc(plannedCandidates, func(a, b connector.Issue) int {
-		waitingA, waitingB := knownWaits[a.ID], knownWaits[b.ID]
-		if waitingA == waitingB {
-			return 0
-		}
-		if waitingA {
-			return 1
-		}
-		return -1
-	})
+	dispatchplan.DeferKnownWaits(plannedCandidates, knownWaits)
 	logDecision := func(decision dispatchPlanDecision) {
 		decision.SelectionReason = mergePriority.reasons[strings.TrimSpace(decision.Issue.ID)]
 		p.logDecision(hooks, decision)
@@ -152,9 +144,6 @@ func (p dispatchPlanner) plan(
 	evaluated := 0
 	for index, issue := range plannedCandidates {
 		queuePosition := index + 1
-		if correctableDispatchEscalated(state, issue.ID, dispatchSkipOwnershipAssigneeRequired) {
-			continue
-		}
 		if !mergeControlAvailable && p.hardAvailableSlots(state) == 0 && p.readyMergeControlCandidate(state, issue) {
 			logDecision(dispatchPlanDecision{Issue: issue, QueuePosition: queuePosition, SkipReason: dispatchSkipMergeControlLimit})
 			continue
@@ -174,11 +163,11 @@ func (p dispatchPlanner) plan(
 			logDecision(decision)
 			continue
 		}
-		if _, retryDue := dueRetries[issue.ID]; !retryDue && !p.joinsNativeLandingBatch(issue) && p.hardAvailableSlots(state) == 0 && !p.readyMergeControlCandidate(state, issue) {
+		if _, retryDue := dueRetries[issue.ID]; !retryDue && p.hardAvailableSlots(state) == 0 && !p.readyMergeControlCandidate(state, issue) {
 			logDecision(dispatchPlanDecision{Issue: issue, QueuePosition: queuePosition, SkipReason: dispatchSkipProjectCapacityFull})
 			continue
 		}
-		if evaluated >= evaluationLimit && !p.joinsNativeLandingBatch(issue) {
+		if evaluated >= evaluationLimit {
 			break
 		}
 		evaluated++
@@ -311,33 +300,11 @@ func knownDispatchWait(issue connector.Issue, state *State, dueRetries map[strin
 }
 
 func knownDispatchWaitReason(issue connector.Issue, state *State, dueRetries map[string]Retry, terminalStates []string) string {
-	if _, retryDue := dueRetries[issue.ID]; retryDue {
-		return ""
-	}
-	if _, running := state.Running[issue.ID]; running {
-		return dispatchSkipAlreadyRunning
-	}
-	if _, retry := state.Retry[issue.ID]; retry {
-		return dispatchSkipRetryPending
-	}
-	if _, claimed := state.Claimed[issue.ID]; claimed {
-		return dispatchSkipAlreadyClaimed
-	}
-	if blocked, parked := state.Blocked[issue.ID]; parked && !blockedFromDependency(blocked) {
-		return dispatchSkipBlocked
-	}
-	if issue.DependencySource == connector.BlockedRefSourceNative && issueBlockedByNonTerminal(issue, terminalStates) {
-		return dispatchSkipBlockedByDependency
-	}
-	return ""
+	return dispatchplan.KnownWaitReason(issue, dispatchWaitStateForIssue(issue.ID, state, dueRetries), terminalStates, issueBlockedByNonTerminal)
 }
 
 func clearBlockedUnblockerCounts(issues []connector.Issue, blocked map[string]Blocked) {
-	for index := range issues {
-		if _, ok := blocked[issues[index].ID]; ok {
-			issues[index].UnblockerCount = 0
-		}
-	}
+	dispatchplan.ClearBlockedUnblockerCounts(issues, blocked)
 }
 
 func (p dispatchPlanner) logDecision(hooks dispatchPlanHooks, decision dispatchPlanDecision) {
@@ -377,9 +344,6 @@ func (p dispatchPlanner) retryAction(
 	if retry.CompletionDeferred {
 		return dispatchAction{}, false, dispatchSkipCompletionDeferred
 	}
-	if activeCIUnavailable(state) && (ciDependentDispatch(issue) || retry.CIUnavailable) {
-		return dispatchAction{}, false, dispatchSkipCIUnavailable
-	}
 	if p.forgeAvailabilityBlocks(state, issue, retry, now) {
 		return dispatchAction{}, false, dispatchSkipForgeUnavailable
 	}
@@ -390,7 +354,7 @@ func (p dispatchPlanner) retryAction(
 		}
 		return dispatchAction{}, false, dispatchSkipGitHubRESTCapacity
 	}
-	if reason := dispatchRecoveryBlockReason(state, now); reason != "" {
+	if reason := dispatchRecoveryBlockReasonForScope(state, p.issueCapacityScope(state, issue), now); reason != "" {
 		return dispatchAction{}, false, reason
 	}
 	forgeProbeReserved := false
@@ -417,23 +381,12 @@ func (p dispatchPlanner) retryAction(
 		if forgeProbeReserved {
 			releaseForgeAvailabilityProbe(state, issue.ID, "deferred", decision.reason, now)
 		}
-		if decision.reason == dispatchSkipCurrentHeadCIWait || decision.reason == dispatchSkipBlockedByDependency || decision.reason == dispatchSkipTrackerUnavailable {
-			state.Retry[retry.Issue.ID] = retry
-			return dispatchAction{skipDetail: decision.detail}, false, decision.reason
-		}
-		if decision.reason == dispatchSkipProjectFailureBreaker {
-			if retry.DueAt.Before(state.FailureBreaker.ResumeAt) {
-				retry.DueAt = state.FailureBreaker.ResumeAt
-			}
+		if decision.reason == dispatchSkipCurrentHeadCIWait || decision.reason == dispatchSkipBlockedByDependency || decision.reason == dispatchSkipTrackerUnavailable || decision.reason == dispatchSkipBlocked {
 			state.Retry[retry.Issue.ID] = retry
 			return dispatchAction{skipDetail: decision.detail}, false, decision.reason
 		}
 		if reason := p.budgetRefusalWaitReason(state, issue.ID, now); reason != "" {
-			if reason == dispatchSkipBudgetCooldown {
-				p.rescheduleRetry(state, retry, now, "budget cooldown active", false)
-			} else {
-				p.parkBudgetHardHold(state, issue.ID)
-			}
+			p.rescheduleRetry(state, retry, now, reason, false)
 			return dispatchAction{skipDetail: decision.detail}, false, decision.reason
 		}
 		if !p.slotsAvailableForModelRequirement(issue, state, retry.WorkerHost, modelPermitRequired) {
@@ -491,9 +444,6 @@ func (p dispatchPlanner) newDispatchAction(
 ) (dispatchAction, bool) {
 	allowMergeControl := !modelPermitRequired && p.readyMergeControlCandidate(state, issue)
 	workerHost, ok := p.selectWorkerHost(state, preferredWorkerHost)
-	if p.joinsNativeLandingBatch(issue) {
-		workerHost, ok = p.nativeLandingBatch.host, true
-	}
 	if !ok && !allowMergeControl {
 		return dispatchAction{}, false
 	}
@@ -739,8 +689,6 @@ const (
 	dispatchSkipTrackerUnavailable        = scheduler.DecisionReasonTrackerUnavailable
 	dispatchSkipCompletionDeferred        = scheduler.DecisionReasonCompletionDeferred
 	dispatchSkipForgeUnavailable          = scheduler.DecisionReasonForgeUnavailable
-	dispatchSkipCIUnavailable             = scheduler.DecisionReasonCIUnavailable
-	dispatchSkipProjectFailureBreaker     = scheduler.DecisionReasonProjectFailureBreakerPaused
 	dispatchSkipRateWindowBackpressure    = scheduler.DecisionReasonProviderRateWindowBackpressure
 	dispatchSkipCurrentHeadCIWait         = scheduler.DecisionReasonCurrentHeadCIWait
 	dispatchSkipWorkspaceBranchHeld       = scheduler.DecisionReasonWorkspaceBranchHeld
@@ -805,11 +753,16 @@ func (p dispatchPlanner) dispatchableIssueDecisionForModelRequirement(
 	if !validCandidate(issue) {
 		return dispatchableDecision{reason: dispatchSkipInvalidCandidate}
 	}
-	if !stateIn(issue.State, p.cfg.ActiveStates) {
+	legacyPlanStop := p.boundedAdmission && p.nativeWorkflow && strings.EqualFold(p.cfg.Plan.Stop, issue.State)
+	landingRecovery := p.nativeWorkflow && issue.NativeLandingHeadSHA != ""
+	if !legacyPlanStop && !landingRecovery && (!stateIn(issue.State, p.cfg.ActiveStates) || p.nativeWorkflow && normalizeState(issue.State) == normalizeState(autoPromoteMergingState)) {
 		return dispatchableDecision{reason: dispatchSkipInactiveState}
 	}
 	if stateIn(issue.State, p.cfg.TerminalStates) {
 		return dispatchableDecision{reason: dispatchSkipTerminalState}
+	}
+	if !p.nativeWorkflow && mergeWorkerIssue(issue) && mergeWorkerProgrammaticMergeReady(issue, p.cfg) && !p.allowsDirectPullRequestMerge() {
+		return dispatchableDecision{reason: dispatchSkipAwaitingGate, detail: nativeMergeRequired}
 	}
 	if activeTrackerUnavailable(state) && trackerDependentDispatch(issue) {
 		return dispatchableDecision{reason: dispatchSkipTrackerUnavailable}
@@ -817,42 +770,30 @@ func (p dispatchPlanner) dispatchableIssueDecisionForModelRequirement(
 	if p.forgeAvailabilityBlocks(state, issue, Retry{}, now) {
 		return dispatchableDecision{reason: dispatchSkipForgeUnavailable}
 	}
-	if activeCIUnavailable(state) && ciDependentDispatch(issue) {
-		return dispatchableDecision{reason: dispatchSkipCIUnavailable}
-	}
 	if _, paused := activeGitHubRESTCapacityOutage(state, now); paused && p.githubRESTDependent(issue) {
 		return dispatchableDecision{reason: dispatchSkipGitHubRESTCapacity}
 	}
-	if reason := dispatchRecoveryBlockReason(state, now); reason != "" {
+	if reason := dispatchRecoveryBlockReasonForScope(state, p.issueCapacityScope(state, issue), now); reason != "" {
 		return dispatchableDecision{reason: reason}
 	}
 	if pullRequestHydrationBlocksDispatch(issue) {
 		return dispatchableDecision{reason: dispatchSkipPullRequestHydration}
 	}
-	if (normalizeState(issue.State) == normalizeState(p.cfg.AutoPromote.ReworkState) ||
-		(normalizeState(issue.State) == "todo" && issue.PullRequest.HasMissingLocalStatus(gate.Effective(p.cfg.AutoPromote.Gate).LocalStatus))) && issue.PullRequest != nil &&
-		!stateIn(issue.PullRequest.State, []string{"closed", "merged"}) &&
-		(currentHeadCIStatusPending(issue.PullRequest.CIStatus) || len(mergeWorkerCurrentHeadCIPendingChecks(issue, gate.Effective(p.cfg.AutoPromote.Gate).LocalStatus)) > 0) {
-		return dispatchableDecision{reason: dispatchSkipCurrentHeadCIWait}
-	}
 	if artifactGateWaitStatusBlocksDispatch(issue, p.cfg.AutoPromote.Gate) {
 		return dispatchableDecision{reason: dispatchSkipArtifactGateWaitStatus}
 	}
-	rejected := false
-	if p.operatorRejectedHead != nil {
-		var err error
-		rejected, err = p.operatorRejectedHead(issue)
-		if err != nil {
+	if autoPromoteActiveGatePendingIssue(issue, state, p.cfg, p.cfg.AutoPromote) {
+		if p.operatorRejectedHead == nil {
 			return dispatchableDecision{reason: dispatchSkipAwaitingGate}
 		}
-	}
-	if autoPromoteActiveGatePendingIssue(issue, state, p.cfg, p.cfg.AutoPromote) && !rejected {
-		return dispatchableDecision{reason: dispatchSkipAwaitingGate}
+		if rejected, err := p.operatorRejectedHead(issue); err != nil || !rejected {
+			return dispatchableDecision{reason: dispatchSkipAwaitingGate}
+		}
 	}
 	if mergedPullRequestReconciliationPending(issue, p.cfg) {
 		return dispatchableDecision{reason: dispatchSkipMergedPullRequest}
 	}
-	if p.duplicatePullRequestWork(issue) {
+	if duplicatePullRequestWork(issue) {
 		return dispatchableDecision{reason: dispatchSkipDuplicatePullRequest}
 	}
 	if authorization := p.authorizationDecision(issue); !authorization.Matched {
@@ -877,147 +818,59 @@ func (p dispatchPlanner) dispatchableIssueDecisionForModelRequirement(
 	if _, ok := state.Claimed[issue.ID]; ok && !allowClaimed {
 		return dispatchableDecision{reason: dispatchSkipAlreadyClaimed}
 	}
-	if blocked, ok := state.Blocked[issue.ID]; ok {
-		detail := strings.TrimSpace(blocked.Reason)
-		if recovery := strings.TrimSpace(blocked.RecoveryReason); recovery != "" {
-			if detail != "" {
-				detail += ": "
-			}
-			detail += recovery
-		}
-		return dispatchableDecision{reason: dispatchSkipBlocked, detail: detail}
+	if blocked := state.Blocked[issue.ID]; blocked.Source == BlockedSourceOperatorStop && blockedEntryMatchesCurrent(issue, blocked.BlockedAt) {
+		return dispatchableDecision{reason: dispatchSkipBlocked, detail: "issue was explicitly stopped"}
 	}
+	humanAction := p.humanAction
+	if humanAction == nil {
+		humanAction = explicitHumanAction
+	}
+	if action := humanAction(issue); action != "" {
+		return dispatchableDecision{reason: dispatchSkipBlocked, detail: action}
+	}
+
 	if reason := p.budgetRefusalWaitReason(state, issue.ID, now); reason != "" {
 		return dispatchableDecision{reason: reason}
 	}
 	mergeControl := !modelPermitRequired && p.readyMergeControlCandidate(state, issue)
-	if !p.joinsNativeLandingBatch(issue) && !mergeControl && p.hardAvailableSlots(state) == 0 {
+	if !mergeControl && p.hardAvailableSlots(state) == 0 {
 		return dispatchableDecision{reason: dispatchSkipProjectCapacityFull}
 	}
 	if modelPermitRequired && p.availableSlots(state) == 0 {
-		if p.rateWindowBackpressureActive(state) {
-			return dispatchableDecision{reason: dispatchSkipRateWindowBackpressure}
-		}
 		return dispatchableDecision{reason: dispatchSkipProjectCapacityFull}
 	}
 	if !p.stateSlotsAvailable(issue, state) {
 		return dispatchableDecision{reason: dispatchSkipLocalSlotUnavailable}
 	}
-	if !p.joinsNativeLandingBatch(issue) && !mergeControl && !p.workerSlotsAvailable(state, preferredWorkerHost) {
+	if !mergeControl && !p.workerSlotsAvailable(state, preferredWorkerHost) {
 		return dispatchableDecision{reason: dispatchSkipWorkerHostUnavailable}
 	}
-	if !projectFailureBreakerAllowsDispatch(state, now) {
-		return dispatchableDecision{reason: dispatchSkipProjectFailureBreaker}
-	}
-	if p.recordedBlockers != nil {
-		evaluation, err := p.recordedBlockers(issue, state, now)
-		if err != nil {
-			return dispatchableDecision{reason: dispatchSkipTrackerUnavailable}
-		}
-		// Instance reports are diagnostic evidence, not issue dispatch vetoes.
-		// Existing instance controls own infrastructure eligibility.
-		if evaluation.Holds || evaluation.Unverifiable || evaluation.HumanOwned {
-			parts := make([]string, 0, len(evaluation.Evidence))
-			for _, evidence := range evaluation.Evidence {
-				if evidence.Owner != workpad.BlockerOwnerInstance && evidence.Status != blockerEvidenceStatusCleared {
-					parts = append(parts, strings.TrimSpace(evidence.Owner+": "+evidence.Reference+" "+evidence.Reason))
-				}
-			}
-			if len(parts) > 0 {
-				return dispatchableDecision{reason: dispatchSkipBlockedByDependency, detail: strings.Join(parts, "; ")}
-			}
-		}
-	}
+
 	return dispatchableDecision{dispatchable: true}
 }
 
 func pullRequestHydrationBlocksDispatch(issue connector.Issue) bool {
-	pullRequest := issue.PullRequest
-	if !pullRequestHydrationBlocksProgress(pullRequest) {
-		return false
-	}
-	if normalizeState(issue.State) != "todo" {
-		return true
-	}
-	return pullRequest.Number > 0 ||
-		strings.TrimSpace(pullRequest.URL) != "" ||
-		strings.TrimSpace(pullRequest.BranchName) != "" ||
-		normalizePullRequestState(pullRequest.State) != ""
+	return mergeWorkerIssue(issue) && pullRequestHydrationBlocksProgress(issue.PullRequest)
 }
 
 func artifactGateWaitStatusBlocksDispatch(issue connector.Issue, cfg gate.Config) bool {
-	cfg = gate.Effective(cfg)
-	if cfg.Kind != gate.KindArtifact {
-		return false
-	}
-	status := normalizeArtifactGateStatus(artifactStatusFromIssue(issue, cfg.Artifact.StatusField))
-	if status == "" {
-		return false
-	}
-	for _, waitStatus := range cfg.Artifact.WaitStatuses {
-		if status == normalizeArtifactGateStatus(waitStatus) {
-			return artifactGateWaitStatusIsCurrent(issue, cfg.Artifact.StatusField)
-		}
-	}
-	return false
-}
-
-func artifactGateWaitStatusIsCurrent(issue connector.Issue, statusField string) bool {
-	for field, updatedAt := range issue.FieldUpdatedAt {
-		if strings.EqualFold(strings.TrimSpace(field), strings.TrimSpace(statusField)) &&
-			issue.StageUpdatedAt != nil && !issue.StageUpdatedAt.IsZero() && !updatedAt.IsZero() {
-			return updatedAt.After(*issue.StageUpdatedAt)
-		}
-	}
-	if issue.StageUpdatedAt == nil || issue.StageUpdatedAt.IsZero() || issue.UpdatedAt == nil || issue.UpdatedAt.IsZero() {
-		return true
-	}
-	return !issue.StageUpdatedAt.Equal(*issue.UpdatedAt)
-}
-
-func normalizeArtifactGateStatus(value string) string {
-	return strings.ToLower(strings.TrimSpace(value))
+	return dispatchplan.ArtifactGateWaitStatusBlocksDispatch(issue, cfg, artifactStatusFromIssue(issue, gate.Effective(cfg).Artifact.StatusField))
 }
 
 func (p dispatchPlanner) authorized(issue connector.Issue) bool {
-	if !p.cfg.Authorization.Configured() {
-		return true
-	}
-	return selector.Match(issue, p.cfg.Authorization, p.cfg.SelectorContext)
+	return p.eligibility().Authorized(issue)
 }
 
 func (p dispatchPlanner) authorizationDecision(issue connector.Issue) selector.Decision {
-	return selector.Decide(issue, p.cfg.Authorization, p.cfg.SelectorContext)
+	return p.eligibility().AuthorizationDecision(issue)
 }
 
 func (p dispatchPlanner) needsAssignee(issue connector.Issue) bool {
-	return p.cfg.Claiming.AssigneeRequired && p.assigneeEligibilityApplies(issue)
-}
-
-func (p dispatchPlanner) assigneeEligibilityApplies(issue connector.Issue) bool {
-	if !p.cfg.Claiming.OwnershipSet || p.cfg.Claiming.OwnershipMode != workflowconfig.IdentityOwnershipAssignee {
-		return false
-	}
-	if strings.TrimSpace(issue.AssigneeID) != "" {
-		return false
-	}
-	for _, assignee := range issue.Assignees {
-		if strings.TrimSpace(assignee) != "" {
-			return false
-		}
-	}
-	return true
+	return p.eligibility().NeedsAssignee(issue)
 }
 
 func (p dispatchPlanner) assigneeEligibilityCandidates(issues []connector.Issue) []connector.Issue {
-	candidates := make([]connector.Issue, 0)
-	for _, issue := range issues {
-		if strings.TrimSpace(issue.ID) == "" || !validCandidate(issue) || !stateIn(issue.State, p.cfg.ActiveStates) || stateIn(issue.State, p.cfg.TerminalStates) || !p.authorized(issue) || !p.assigneeEligibilityApplies(issue) {
-			continue
-		}
-		candidates = append(candidates, cloneIssue(issue))
-	}
-	return candidates
+	return p.eligibility().AssigneeEligibilityCandidates(issues)
 }
 
 func (p dispatchPlanner) trackOwnershipAttentionCandidates(state *State, issues []connector.Issue, now time.Time) {
@@ -1059,9 +912,6 @@ func (p dispatchPlanner) slotsAvailableForModelRequirement(
 	preferredWorkerHost string,
 	modelPermitRequired bool,
 ) bool {
-	if p.joinsNativeLandingBatch(issue) {
-		return true
-	}
 	if !modelPermitRequired && p.readyMergeControlCandidate(state, issue) {
 		return p.stateSlotsAvailable(issue, state)
 	}
@@ -1090,30 +940,7 @@ func (p dispatchPlanner) providerModelPermitSlots(state *State) int {
 	if state == nil {
 		return 0
 	}
-	// A depleted rate window is intentionally floored to one permit, serializing project dispatch instead of stopping it.
-	evaluation := evaluateProviderRateWindowPacing(
-		p.cfg.BillingMode,
-		p.cfg.RateWindowPacing,
-		state.MaxConcurrentAgents,
-		state.RateLimits,
-		p.now,
-	)
-	available := evaluation.permitCeiling - modelPermitsUsed(state)
-	return max(0, available)
-}
-
-func (p dispatchPlanner) rateWindowBackpressureActive(state *State) bool {
-	if state == nil {
-		return false
-	}
-	evaluation := evaluateProviderRateWindowPacing(
-		p.cfg.BillingMode,
-		p.cfg.RateWindowPacing,
-		state.MaxConcurrentAgents,
-		state.RateLimits,
-		p.now,
-	)
-	return evaluation.scalingApplied && p.hardAvailableSlots(state) > 0 && p.providerModelPermitSlots(state) == 0
+	return max(0, state.MaxConcurrentAgents-modelPermitsUsed(state))
 }
 
 func (p dispatchPlanner) modelPermitRequiredAtDispatch(issue connector.Issue) bool {
@@ -1121,7 +948,10 @@ func (p dispatchPlanner) modelPermitRequiredAtDispatch(issue connector.Issue) bo
 }
 
 func (p dispatchPlanner) mechanicalMergeAdmission(issue connector.Issue) bool {
-	return (p.nativeWorkflow && !p.cfg.Policy.Gates.GitHubPullRequest || p.cfg.MergeFastPathEnabled) && normalizeState(issue.State) == normalizeState(autoPromoteMergingState)
+	if p.nativeWorkflow {
+		return issue.NativeLandingHeadSHA != "" && !p.cfg.Policy.Gates.GitHubPullRequest
+	}
+	return p.cfg.MergeFastPathEnabled && normalizeState(issue.State) == normalizeState(autoPromoteMergingState)
 }
 
 func modelPermitsUsed(state *State) int {
@@ -1167,15 +997,7 @@ func evaluateProviderRateWindowPacing(
 	evaluation.bucketStatus = status
 	evaluation.observedRemainingPercent = remaining
 	evaluation.observedAt = observedAt
-	evaluation.applicable = !strings.EqualFold(strings.TrimSpace(billingMode), workflowconfig.BillingModeMetered) && pacing.Mode != workflowconfig.RateWindowPacingOff
-	if !evaluation.applicable || status != telemetry.RateWindowBucketFresh || remaining == nil || maxConcurrent <= 0 {
-		return evaluation
-	}
-	if pacing.Mode == workflowconfig.RateWindowPacingFloor && *remaining >= pacing.FloorPercent {
-		return evaluation
-	}
-	evaluation.permitCeiling = max(1, int(math.Ceil(float64(maxConcurrent)*(*remaining)/100)))
-	evaluation.scalingApplied = evaluation.permitCeiling < maxConcurrent
+
 	return evaluation
 }
 
@@ -1221,16 +1043,6 @@ func providerRateWindowObservation(
 }
 
 func (p dispatchPlanner) stateSlotsAvailable(issue connector.Issue, state *State) bool {
-	if p.joinsNativeLandingBatch(issue) {
-		return true
-	}
-	if p.nativeWorkflow && !p.cfg.Policy.Gates.GitHubPullRequest && mergeWorkerIssue(issue) {
-		for _, running := range state.Running {
-			if mergeWorkerIssue(running.Issue) {
-				return false
-			}
-		}
-	}
 	limit := p.cfg.MaxConcurrentAgents
 	if stateLimit, ok := p.cfg.MaxConcurrentAgentsByState[normalizeState(issue.State)]; ok {
 		limit = stateLimit
@@ -1253,47 +1065,11 @@ func (p dispatchPlanner) workerSlotsAvailable(state *State, preferredWorkerHost 
 }
 
 func (p dispatchPlanner) selectWorkerHost(state *State, preferredWorkerHost string) (string, bool) {
-	if len(p.cfg.WorkerHosts) == 0 {
-		return "", true
-	}
-
-	availableHosts := make([]string, 0, len(p.cfg.WorkerHosts))
-	for _, host := range p.cfg.WorkerHosts {
-		if p.workerHostSlotsAvailable(state, host) && (p.workerHostAvailable == nil || p.workerHostAvailable(host)) {
-			availableHosts = append(availableHosts, host)
-		}
-	}
-	if len(availableHosts) == 0 {
-		return "", false
-	}
-
-	preferredWorkerHost = strings.TrimSpace(preferredWorkerHost)
-	if p.cfg.WorkerHostSelection == "preference" {
-		return availableHosts[0], true
-	}
-	if preferredWorkerHost != "" {
-		if slices.Contains(availableHosts, preferredWorkerHost) {
-			return preferredWorkerHost, true
-		}
-	}
-
-	return leastLoadedWorkerHost(state, availableHosts), true
-}
-
-func (p dispatchPlanner) workerHostSlotsAvailable(state *State, workerHost string) bool {
-	capacity := p.cfg.workerHostCapacity(workerHost)
-	if capacity <= 0 {
-		return true
-	}
-
-	return runningWorkerHostCount(state, workerHost) < capacity
+	return dispatchplan.NewHostSelector(dispatchHostConfig(p.cfg), p.workerHostAvailable).Select(workerHostCounts{state}.count, preferredWorkerHost)
 }
 
 func (c Config) workerHostCapacity(host string) int {
-	if capacity := c.WorkerHostCaps[host]; capacity > 0 {
-		return capacity
-	}
-	return c.MaxConcurrentAgentsPerHost
+	return dispatchHostConfig(c).Capacity(host)
 }
 
 func (p dispatchPlanner) scheduleRetry(
@@ -1384,13 +1160,6 @@ func (p dispatchPlanner) releaseIssue(state *State, issueID string) {
 	delete(state.BudgetRefusals, issueID)
 }
 
-func (p dispatchPlanner) parkBudgetHardHold(state *State, issueID string) {
-	cancelRunning(state, issueID, "dispatch_planner.budget_hard_hold")
-	delete(state.Running, issueID)
-	delete(state.Claimed, issueID)
-	delete(state.Retry, issueID)
-}
-
 func (p dispatchPlanner) releaseClaim(state *State, issueID string) {
 	cancelRunning(state, issueID, "dispatch_planner.release_claim")
 	delete(state.Running, issueID)
@@ -1400,19 +1169,9 @@ func (p dispatchPlanner) releaseClaim(state *State, issueID string) {
 }
 
 func (p dispatchPlanner) githubRESTDependent(issue connector.Issue) bool {
-	return !p.nativeWorkflow || normalizeState(issue.State) == normalizeState(autoPromoteMergingState) && p.cfg.Policy.Gates.GitHubPullRequest
+	return !p.nativeWorkflow || issue.NativeLandingHeadSHA != "" && p.cfg.Policy.Gates.GitHubPullRequest
 }
 
-// dispatchLabelSelector projects authorization onto labels. Other predicates
-// remain unknown until hydration; an OR branch without labels therefore matches
-// here and leaves the full decision to dispatch eligibility.
 func dispatchLabelSelector(auth selector.Selector) selector.Selector {
-	labels := selector.Selector{Labels: auth.Labels}
-	for _, child := range auth.And {
-		labels.And = append(labels.And, dispatchLabelSelector(child))
-	}
-	for _, child := range auth.Or {
-		labels.Or = append(labels.Or, dispatchLabelSelector(child))
-	}
-	return labels
+	return dispatchplan.LabelSelector(auth)
 }

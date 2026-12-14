@@ -9,6 +9,8 @@ state_dir="${DETENT_STATE_DIR:-"$HOME/.detent"}"
 lock_path="${DETENT_INSTALL_LOCK:-"$state_dir/install.lock"}"
 source_binary="${DETENT_INSTALL_SOURCE:-}"
 install_mode="${DETENT_INSTALL_MODE:-auto}"
+install_macos_menu_mode="${DETENT_INSTALL_MACOS_MENU:-auto}"
+macos_menu_app_source=""
 
 abort() {
 	printf '%s\n' "$1" >&2
@@ -336,6 +338,9 @@ install_release() {
 		abort "Release archive $asset_name did not contain detent"
 	fi
 	cp "$tmp_dir/release/detent" "$tmp_dir/detent"
+	if [ "$os" = "darwin" ] && [ -d "$tmp_dir/release/Detent Runner.app" ]; then
+		macos_menu_app_source="$tmp_dir/release/Detent Runner.app"
+	fi
 }
 
 install_source() {
@@ -373,6 +378,14 @@ install_local() {
 		ldflags="-X main.version=$build_version -X main.commit=$build_commit -X main.date=$build_date"
 	fi
 	(cd "$dir" && go build -ldflags "$ldflags" -o "$tmp_dir/detent" ./cmd/detent)
+	if [ "$target_os" = "darwin" ] && [ -x "$dir/macos/DetentRunnerMenu/build.sh" ]; then
+		case "$install_macos_menu_mode" in
+			1|true|yes)
+				"$dir/macos/DetentRunnerMenu/build.sh" "$tmp_dir/macos-menu"
+				macos_menu_app_source="$tmp_dir/macos-menu/Detent Runner.app"
+				;;
+		esac
+	fi
 }
 
 copy_source() {
@@ -474,7 +487,68 @@ else
 	abort "Unknown DETENT_INSTALL_MODE: $install_mode"
 fi
 
+xml_escape() {
+	printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+install_macos_menu() {
+	if [ "$target_os" != "darwin" ]; then
+		return
+	fi
+	case "$install_macos_menu_mode" in
+		0|false|no)
+			return
+			;;
+	esac
+	if [ -z "$macos_menu_app_source" ] || [ ! -d "$macos_menu_app_source" ]; then
+		return
+	fi
+	menu_app_dir="${DETENT_MACOS_APP_DIR:-"$HOME/Applications"}"
+	menu_app_dest="$menu_app_dir/Detent Runner.app"
+	mkdir -p "$menu_app_dir"
+	rm -rf "$menu_app_dest"
+	cp -R "$macos_menu_app_source" "$menu_app_dest"
+	printf 'Installed macOS menu bar app at %s\n' "$menu_app_dest"
+	if [ "${DETENT_MACOS_MENU_LAUNCH_AGENT:-1}" != "0" ]; then
+		launch_agents_dir="${DETENT_LAUNCH_AGENTS_DIR:-"$HOME/Library/LaunchAgents"}"
+		menu_label="com.digitaldrywood.detent.runner-menu"
+		menu_plist="$launch_agents_dir/$menu_label.plist"
+		menu_exec_escaped="$(xml_escape "$menu_app_dest/Contents/MacOS/DetentRunnerMenu")"
+		mkdir -p "$launch_agents_dir"
+		cat > "$menu_plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>$menu_label</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$menu_exec_escaped</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+</dict>
+</plist>
+EOF
+		if [ "${DETENT_INSTALL_SKIP_LAUNCHCTL:-0}" != "1" ] && command -v launchctl >/dev/null 2>&1 && command -v id >/dev/null 2>&1; then
+			menu_domain="gui/$(id -u)"
+			menu_target="$menu_domain/$menu_label"
+			launchctl bootout "$menu_target" >/dev/null 2>&1 || true
+			launchctl enable "$menu_target" >/dev/null 2>&1 || true
+			launchctl bootstrap "$menu_domain" "$menu_plist" >/dev/null 2>&1 || true
+		fi
+		printf 'Installed macOS menu bar LaunchAgent at %s\n' "$menu_plist"
+		printf 'Enable or disable per computer with launchctl enable/disable gui/%s/%s\n' "$(id -u)" "$menu_label"
+	fi
+}
+
 install_binary
+install_macos_menu
 
 {
 	printf 'binary=%s\n' "$target"

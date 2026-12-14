@@ -3,7 +3,12 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -297,6 +302,128 @@ func TestHTTPTransportShutdownCancelsCallsAndRejectsSessions(t *testing.T) {
 	newSession := performMCPRequest(t, handler, http.MethodPost, initializeRequest, "", "read-key", nil)
 	if newSession.Code != http.StatusServiceUnavailable {
 		t.Fatalf("post-shutdown initialize status = %d, want %d", newSession.Code, http.StatusServiceUnavailable)
+	}
+}
+
+func TestHTTPTransportImageContentBlocks(t *testing.T) {
+	t.Parallel()
+
+	pngImg := image.NewNRGBA(image.Rect(0, 0, 512, 512))
+	for y := range 512 {
+		for x := range 512 {
+			pngImg.SetNRGBA(x, y, color.NRGBA{R: uint8((x*7 + y) % 256), G: uint8((y*13 + x) % 256), B: uint8((x ^ y) % 256), A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := (&png.Encoder{CompressionLevel: png.NoCompression}).Encode(&pngBuf, pngImg); err != nil {
+		t.Fatalf("encode large test PNG: %v", err)
+	}
+	largeBase64 := base64.StdEncoding.EncodeToString(pngBuf.Bytes())
+	if len(largeBase64) <= MaxHTTPResponseBytes {
+		t.Fatalf("large PNG base64 size = %d, want > %d", len(largeBase64), MaxHTTPResponseBytes)
+	}
+	jpegImg := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	var jpegBuf bytes.Buffer
+	if err := jpeg.Encode(&jpegBuf, jpegImg, nil); err != nil {
+		t.Fatalf("encode test JPEG: %v", err)
+	}
+	jpegBase64 := base64.StdEncoding.EncodeToString(jpegBuf.Bytes())
+	receiptJSON := json.RawMessage(`{"metadata":{"id":"att_0123456789abcdef0123456789abcdef"},"read_receipt":{"receipt_id":"attachment:att_0123456789abcdef0123456789abcdef:sha"}}`)
+	tests := []struct {
+		name          string
+		images        []operatortool.ImageContent
+		wantToolError bool
+		wantMIME      string
+		wantData      string
+		wantWidth     int
+		wantHeight    int
+	}{
+		{
+			name:       "large png image exceeds default text HTTP envelope",
+			images:     []operatortool.ImageContent{{Data: largeBase64, MIMEType: "image/png"}},
+			wantMIME:   "image/png",
+			wantData:   largeBase64,
+			wantWidth:  512,
+			wantHeight: 512,
+		},
+		{
+			name:       "jpeg image content block",
+			images:     []operatortool.ImageContent{{Data: jpegBase64, MIMEType: "image/jpeg"}},
+			wantMIME:   "image/jpeg",
+			wantData:   jpegBase64,
+			wantWidth:  16,
+			wantHeight: 16,
+		},
+		{
+			name:          "unsupported svg mime rejected",
+			images:        []operatortool.ImageContent{{Data: "AAAA", MIMEType: "image/svg+xml"}},
+			wantToolError: true,
+		},
+		{
+			name:          "oversized image rejected",
+			images:        []operatortool.ImageContent{{Data: strings.Repeat("A", operatortool.MaxImageResultBytes+1), MIMEType: "image/png"}},
+			wantToolError: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			executor, err := NewConnectionExecutor([]operatortool.Definition{{Name: operatortool.ReadAttachment, Description: "Read attachment", InputSchema: json.RawMessage(`{"type":"object"}`)}}, func(context.Context, operatortool.Call) (operatortool.Result, error) {
+				return operatortool.Result{Content: receiptJSON, Images: test.images}, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			handler := newTestHTTPHandler(executor)
+			initialize := performMCPRequest(t, handler, http.MethodPost, initializeRequest, "", "read-key", nil)
+			sessionID := initialize.Header().Get(httpSessionHeader)
+			performMCPRequest(t, handler, http.MethodPost, initializedNotice, sessionID, "read-key", nil)
+			call := performMCPRequest(t, handler, http.MethodPost, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_attachment","arguments":{"project_id":"prj_example","attachment_id":"att_0123456789abcdef0123456789abcdef"}}}`, sessionID, "read-key", nil)
+			if call.Code != http.StatusOK {
+				t.Fatalf("call status = %d, want 200", call.Code)
+			}
+			var response rpcResponse
+			if err := json.Unmarshal(call.Body.Bytes(), &response); err != nil {
+				t.Fatalf("decode call response: %v", err)
+			}
+			var result toolCallResult
+			decodeResult(t, response, &result)
+			if result.IsError != test.wantToolError {
+				t.Fatalf("IsError = %v, want %v: %#v", result.IsError, test.wantToolError, result)
+			}
+			if test.wantToolError {
+				return
+			}
+			if len(result.Content) != 2 {
+				t.Fatalf("content blocks = %d, want 2", len(result.Content))
+			}
+			if result.Content[0].Type != "text" || result.Content[0].Text != string(receiptJSON) {
+				t.Fatalf("text block = %#v", result.Content[0])
+			}
+			if result.Content[1].Type != "image" || result.Content[1].MIMEType != test.wantMIME || result.Content[1].Data != test.wantData {
+				t.Fatalf("image block type=%q mime=%q data_len=%d, want mime=%q data_len=%d", result.Content[1].Type, result.Content[1].MIMEType, len(result.Content[1].Data), test.wantMIME, len(test.wantData))
+			}
+			rawImage, err := base64.StdEncoding.DecodeString(result.Content[1].Data)
+			if err != nil {
+				t.Fatalf("decode image block base64: %v", err)
+			}
+			var decoded image.Image
+			switch test.wantMIME {
+			case "image/png":
+				decoded, err = png.Decode(bytes.NewReader(rawImage))
+			case "image/jpeg":
+				decoded, err = jpeg.Decode(bytes.NewReader(rawImage))
+			}
+			if err != nil {
+				t.Fatalf("decode %s image block: %v", test.wantMIME, err)
+			}
+			if decoded.Bounds().Dx() != test.wantWidth || decoded.Bounds().Dy() != test.wantHeight {
+				t.Fatalf("decoded %s bounds = %v, want %dx%d", test.wantMIME, decoded.Bounds(), test.wantWidth, test.wantHeight)
+			}
+			if string(result.StructuredContent) != string(receiptJSON) {
+				t.Fatalf("structuredContent = %s, want %s", result.StructuredContent, receiptJSON)
+			}
+		})
 	}
 }
 

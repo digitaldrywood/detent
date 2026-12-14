@@ -45,10 +45,7 @@ func TestHubSchedulingCycle(t *testing.T) {
 		wantDegrade  bool
 		native       bool
 		restPause    bool
-		expired      bool
-		gitLanding   bool
 		interrupted  bool
-		mergeOnly    bool
 		slots        int
 		batchSize    int
 		empty        bool
@@ -58,9 +55,6 @@ func TestHubSchedulingCycle(t *testing.T) {
 		{name: "Hub dispatches without connector reads", githubPause: true, wantRunning: true},
 		{name: "Hub outage degrades without spending work budgets", fetchError: errors.Join(ErrSchedulingUnavailable, errors.New("Hub unavailable")), wantDegrade: true},
 		{name: "native REST-held 137 leaves one-candidate boundary for 138", native: true, restPause: true, wantRunning: true},
-		{name: "native merge-only REST wait makes zero claims", native: true, restPause: true, mergeOnly: true},
-		{name: "expired REST wait restores native merging", native: true, restPause: true, expired: true, mergeOnly: true, wantRunning: true},
-		{name: "native Git landing stays eligible during REST wait", native: true, restPause: true, gitLanding: true, mergeOnly: true, wantRunning: true},
 		{name: "non-native REST safety stays active", restPause: true},
 		{name: "one refresh starts six scheduled candidates", slots: 6, batchSize: 6, wantRunning: true},
 		{name: "unselected batch claims are released", slots: 2, batchSize: 6, wantRunning: true},
@@ -68,13 +62,12 @@ func TestHubSchedulingCycle(t *testing.T) {
 		{name: "partial capacity batch stays healthy", slots: 6, batchSize: 2, wantRunning: true, repeats: 4},
 		{name: "native interrupted Code claim without local retry", native: true, interrupted: true, wantRunning: true},
 		{name: "native backend pause makes zero claims", native: true, capacityWait: "paused"},
-		{name: "native backend pause refuses merging before claim", native: true, capacityWait: "paused", mergeOnly: true},
 		{name: "native HTTP outage reset admits a canary", native: true, capacityWait: "reset", wantRunning: true},
 		{name: "native HTTP outage probe admits a canary before reset", native: true, capacityWait: "probe", wantRunning: true},
 		{name: "native backend running canary makes zero claims", native: true, capacityWait: "running"},
-		{name: "quota recovery dispatches on subsequent scheduler pass", native: true, capacityWait: "quota-recovered", wantRunning: true},
-		{name: "quota polling without eligible work", native: true, capacityWait: "quota-idle", empty: true},
-		{name: "unknown quota blocks claims", native: true, capacityWait: "quota-unknown"},
+		{name: "legacy quota hold dispatches immediately", native: true, capacityWait: "quota-recovered", wantRunning: true},
+		{name: "quota never polled without eligible work", native: true, capacityWait: "quota-idle", empty: true},
+		{name: "unknown quota permits claims", native: true, capacityWait: "quota-unknown", wantRunning: true},
 		{name: "native other backend stays eligible", native: true, capacityWait: "other", wantRunning: true},
 	}
 	for _, test := range tests {
@@ -94,7 +87,9 @@ func TestHubSchedulingCycle(t *testing.T) {
 			var backend connector.Connector = trackerBackend
 			if test.native {
 				backend = &nativeHubSchedulingConnector{trackerBackend}
-				merge := dispatchTestIssue("wi_137", "Merging")
+				scheduling.filterReady = test.restPause
+				merge := dispatchTestIssue("wi_137", "In Progress")
+				merge.NativeLandingHeadSHA = "reviewed-head"
 				merge.Fields["detent_hub_work_item_id"] = "137"
 				merge.Priority = new(1)
 				coding := cloneIssue(issue)
@@ -102,9 +97,6 @@ func TestHubSchedulingCycle(t *testing.T) {
 				coding.Priority = new(2)
 				scheduling.issues = []connector.Issue{merge, coding}
 				selected = coding
-				if test.mergeOnly {
-					selected = merge
-				}
 			}
 			runner := &hubSchedulingRunner{started: make(chan struct{}, 1)}
 			if test.interrupted {
@@ -119,13 +111,10 @@ func TestHubSchedulingCycle(t *testing.T) {
 				Project: schedulerProjectCandidate("widgets"), SchedulingRepository: "acme/widgets",
 			})
 			if test.native {
-				cfg.Policy = policy.Descriptor{Gates: policy.Gates{GitHubPullRequest: !test.gitLanding}}
+				cfg.Policy = policy.Descriptor{Gates: policy.Gates{GitHubPullRequest: true}}
 			}
 			if test.interrupted {
 				cfg.ActiveStates = []string{"Todo", "In Progress", "Merging"}
-			}
-			if test.mergeOnly {
-				cfg.ActiveStates = []string{"Merging"}
 			}
 			if test.empty {
 				scheduling.issues = []connector.Issue{}
@@ -146,16 +135,14 @@ func TestHubSchedulingCycle(t *testing.T) {
 					backendCapacityTestController: backendCapacityTestController{scope: scope},
 					observe: func(request runpkg.RunRequest) {
 						wantMode := runpkg.RunModeImplement
-						if test.mergeOnly {
-							wantMode = runpkg.RunModeMerge
-						}
 						if request.Mode != wantMode || request.Issue.ID != selected.ID || request.SelectorContext.Persona != "capacity-admission" {
 							t.Errorf("capacity admission lost dispatch request: mode=%q issue=%q selector=%+v", request.Mode, request.Issue.ID, request.SelectorContext)
 						}
 					},
 				}
-				outage := BackendOutage{Scope: scope, ResumeAt: now.Add(time.Hour), NextProbeAt: now.Add(time.Minute)}
+				outage := BackendOutage{Scope: scope, Kind: "http_503", ResumeAt: now.Add(time.Hour), NextProbeAt: now.Add(time.Minute)}
 				if strings.HasPrefix(test.capacityWait, "quota-") {
+					outage.Kind = "subscription_window_exhausted"
 					orch.capacityReader = backendCapacityTestController{read: func(ctx context.Context, got backendcapacity.Scope, _ time.Time) (runpkg.CapacityObservation, error) {
 						if got != scope {
 							t.Fatalf("read scope=%#v", got)
@@ -185,9 +172,6 @@ func TestHubSchedulingCycle(t *testing.T) {
 			}
 			if test.restPause {
 				resume := time.Date(2026, 10, 2, 1, 53, 59, 0, time.UTC)
-				if test.expired {
-					resume = now
-				}
 				state.BackendOutages["github"] = BackendOutage{Kind: githubRESTCapacityKind, ResumeAt: resume}
 			}
 			if test.githubPause {
@@ -195,22 +179,10 @@ func TestHubSchedulingCycle(t *testing.T) {
 				state.RateLimits = &telemetry.RateLimits{GitHubGraphQL: &telemetry.RateLimitBucket{Remaining: 0, Limit: 5000, Used: 5000, ResetAt: &resetAt}}
 			}
 			state.Retry["preserved"] = Retry{Attempt: 3, DueAt: now.Add(time.Hour)}
-			state.FailureBreaker.Failures["existing"] = []ProjectFailure{{IssueID: "preserved", At: now.Add(-time.Minute)}}
 			beforeRetry := state.Retry["preserved"]
-			beforeBreaker := cloneProjectFailureBreaker(state.FailureBreaker)
 
-			if test.capacityWait == "quota-recovered" {
-				held := state.BackendOutages[backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}.Key()]
-				held.NextProbeAt = now.Add(cfg.PollInterval)
-				state.BackendOutages[held.Scope.Key()] = held
-				orch.tick(t.Context(), &state, now)
-				if scheduling.claims != 0 || capacityReads != 0 {
-					t.Fatal("paused quota claimed work or read before poll")
-				}
-				now = now.Add(cfg.PollInterval)
-			}
 			orch.tick(t.Context(), &state, now)
-			if strings.HasPrefix(test.capacityWait, "quota-") && capacityReads != 1 {
+			if strings.HasPrefix(test.capacityWait, "quota-") && capacityReads != 0 {
 				t.Fatalf("status reads=%d", capacityReads)
 			}
 			if test.interrupted {
@@ -219,7 +191,7 @@ func TestHubSchedulingCycle(t *testing.T) {
 					if admitted.Execution != scheduling.execution || admitted.RetryMode != "" || admitted.ResumeState != (store.AgentResumeState{}) || admitted.Issue.ID != selected.ID {
 						t.Fatalf("native claim lost recovery owner or seeded local continuation: %+v", admitted)
 					}
-				case <-time.After(5 * time.Second):
+				case <-t.Context().Done():
 					t.Fatal("interrupted Code did not reach its native execution owner")
 				}
 			}
@@ -255,14 +227,8 @@ func TestHubSchedulingCycle(t *testing.T) {
 				}
 			}
 			candidateLimit := cfg.MaxConcurrentAgents + 8
-			if test.native && test.gitLanding {
-				candidateLimit = max(candidateLimit, 100)
-			}
 			if scheduling.fetches != 0 && (!reflect.DeepEqual(request.DispatchPriorityByState, cfg.DispatchPriorityByState) || !reflect.DeepEqual(request.DispatchPriorityByLabel, cfg.DispatchPriorityByLabel) || !request.PrioritizeUnblockers || request.CandidateLimit != candidateLimit || request.AdmissionLimit != cfg.MaxConcurrentAgents || request.CandidateReady == nil || request.CandidateAdmitted == nil) {
 				t.Fatalf("scheduling request lost configured ranking/readiness: %+v", request)
-			}
-			if test.native && test.mergeOnly && test.restPause && !test.expired && !test.gitLanding && scheduling.fetches != 0 {
-				t.Fatal("all states held still requested a native claim")
 			}
 			if test.wantRunning && request.CandidateReady(t.Context(), selected) {
 				t.Fatal("running work remained ready for a new native claim")
@@ -281,14 +247,11 @@ func TestHubSchedulingCycle(t *testing.T) {
 				}
 			}
 			wantFetches := 1 + test.repeats
-			if test.capacityWait == "quota-recovered" {
-				wantFetches++
-			}
 			if test.wantRunning && (scheduling.fetches != wantFetches || scheduling.adoptions != wantAdoptions || scheduling.releases != wantReleases) {
 				t.Fatalf("Hub scheduling calls = fetch %d adopt %d release %d", scheduling.fetches, scheduling.adoptions, scheduling.releases)
 			}
-			if test.native && test.restPause && !test.expired && !test.gitLanding {
-				if stateIn("Merging", request.WorkflowStates) || scheduling.issues[0].State != "Merging" || *scheduling.issues[0].Priority != 1 {
+			if test.native && test.restPause {
+				if stateIn("Merging", request.WorkflowStates) || scheduling.issues[0].NativeLandingHeadSHA != "reviewed-head" || *scheduling.issues[0].Priority != 1 {
 					t.Fatal("REST wait changed native head authority or left it eligible upstream")
 				}
 			}
@@ -299,8 +262,8 @@ func TestHubSchedulingCycle(t *testing.T) {
 				if !strings.Contains(state.LastRefreshError, "Hub unavailable") || !state.Snapshot(now).Refresh.Degraded() {
 					t.Fatalf("refresh = %#v", state.Snapshot(now).Refresh)
 				}
-				if !reflect.DeepEqual(state.Retry["preserved"], beforeRetry) || !reflect.DeepEqual(state.FailureBreaker, beforeBreaker) {
-					t.Fatalf("unexpected state after completion: retry=%+v blocked=%+v breaker=%+v", state.Retry, state.Blocked, state.FailureBreaker)
+				if !reflect.DeepEqual(state.Retry["preserved"], beforeRetry) {
+					t.Fatalf("unexpected state after completion: retry=%+v blocked=%+v", state.Retry, state.Blocked)
 				}
 				if state.PollInterval <= cfg.PollInterval {
 					t.Fatalf("outage poll interval = %s, want backoff above %s", state.PollInterval, cfg.PollInterval)
@@ -423,7 +386,7 @@ func TestHubSchedulingPreservesOverloadRetryAcrossAdmissions(t *testing.T) {
 				t.Fatalf("retry retained=%t claimed=%t, want released=%t", retained, claimed, test.wantReleased)
 			}
 			if len(state.BackendOutages) != 0 {
-				t.Fatalf("unexpected state after completion: retry=%+v blocked=%+v breaker=%+v", state.Retry, state.Blocked, state.FailureBreaker)
+				t.Fatalf("unexpected state after completion: retry=%+v blocked=%+v", state.Retry, state.Blocked)
 			}
 			if test.wantReleased {
 				return
@@ -504,6 +467,43 @@ func TestHubSchedulingHeartbeatPreservesClaimedIssue(t *testing.T) {
 	}
 }
 
+func TestNativeWorkerFailureSettlesBeforeOverloadRetry(t *testing.T) {
+	now := time.Now().UTC()
+	issue := dispatchTestIssue("wi_example", "In Progress")
+	source := &hubSchedulingSource{}
+	o, err := New(normalizeConfig(Config{
+		MaxConcurrentAgents: 1,
+		ActiveStates:        []string{"In Progress"},
+		TerminalStates:      []string{"Done"},
+	}), Dependencies{
+		Connector:  &nativeHubSchedulingConnector{&hubSchedulingConnector{}},
+		Scheduling: source,
+		Runner:     &hubSchedulingRunner{requests: make(chan RunRequest, 1)},
+		Now:        func() time.Time { return now },
+		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := newState(o.cfg)
+	running := Running{Issue: issue, Mode: runpkg.RunModeImplement, Attempt: 1, TurnCount: 1, StartedAt: now.Add(-time.Second)}
+	state.Running[issue.ID] = running
+	state.Claimed[issue.ID] = Claimed{Issue: issue, ClaimedAt: running.StartedAt}
+	fault := backendcapacity.NewError(backendcapacity.Scope{BackendID: "ssh:local"},
+		backendcapacity.Details{Type: backendcapacity.ErrorTypeTransientOverload}, io.ErrUnexpectedEOF)
+	o.handleRunResult(t.Context(), &state, runpkg.Completion{
+		IssueID: issue.ID, Request: RunRequest{Issue: issue, Mode: runpkg.RunModeImplement}, CompletedAt: now,
+		Err:       runpkg.RestoreFailureDecision(fault, tracker.FailureAttribution{Outcome: "instance"}),
+		Retryable: true, RetryDelay: time.Second,
+	})
+	if source.releases != 1 {
+		t.Fatalf("settled executions = %d, want 1 before retry", source.releases)
+	}
+	if retry, ok := state.Retry[issue.ID]; !ok || retry.Issue.State != issue.State || len(state.Blocked) != 0 {
+		t.Fatalf("retry = %+v, exists = %t, blocked = %d", retry, ok, len(state.Blocked))
+	}
+}
+
 type hubSchedulingSource struct {
 	repository      string
 	admission       tracker.NativeAdmissionContext
@@ -529,6 +529,25 @@ type admissionCapacityController struct {
 func (c admissionCapacityController) CapacityScope(request runpkg.RunRequest) (backendcapacity.Scope, bool) {
 	c.observe(request)
 	return c.backendCapacityTestController.CapacityScope(request)
+}
+
+func TestTickAdmissionWaitsForRetryDueAtDispatchTime(t *testing.T) {
+	tickAt := time.Now()
+	dueAt := tickAt.Add(time.Second)
+	issue := dispatchTestIssue("retry-candidate", "In Progress")
+	source := &hubSchedulingSource{issue: issue, filterKnownWait: true}
+	cfg := normalizeConfig(Config{MaxConcurrentAgents: 1, ActiveStates: []string{"In Progress"}, TerminalStates: []string{"Done"}, Project: schedulerProjectCandidate("widgets"), SchedulingRepository: "acme/widgets"})
+	o := Orchestrator{cfg: cfg, connector: &nativeHubSchedulingConnector{&hubSchedulingConnector{}}, scheduling: source, now: func() time.Time { return dueAt }}
+	state := newState(cfg)
+	state.Retry[issue.ID] = Retry{Issue: issue, DueAt: dueAt, Attempt: 2}
+	fetched, ok := o.fetchTickIssues(t.Context(), &state, tickAt, githubBudgetReserveDecision{}, nil)
+	if !ok || len(fetched.candidates) != 0 {
+		t.Fatalf("candidate fetched before the dispatch clock reached the retry due time: %v, %t", fetched.candidates, ok)
+	}
+	fetched, ok = o.fetchTickIssues(t.Context(), &state, dueAt, githubBudgetReserveDecision{}, nil)
+	if !ok || len(fetched.candidates) != 1 {
+		t.Fatalf("candidate was not fetched when the retry became due: %v, %t", fetched.candidates, ok)
+	}
 }
 
 func (s *hubSchedulingSource) ObserveNativeAdmission(_ string, current tracker.NativeAdmissionContext) {
@@ -744,10 +763,10 @@ func TestHubSchedulingReadinessBeforeClaim(t *testing.T) {
 			prior.State = "Blocked"
 			s.Blocked[issue.ID] = Blocked{Issue: prior, Source: BlockedSourceMergeDuration, Reason: "prior landing refused"}
 		}},
-		{name: "fresh Rework preserves same lane hold", state: "Rework", native: true, filterKnownWait: true, knownWait: dispatchSkipBlocked, setup: func(s *State, issue connector.Issue) {
+		{name: "fresh Rework ignores old landing wait", state: "Rework", native: true, filterKnownWait: true, want: true, setup: func(s *State, issue connector.Issue) {
 			s.Blocked[issue.ID] = Blocked{Issue: issue, Source: BlockedSourceMergeDuration, Reason: "current landing wait"}
 		}},
-		{name: "fresh Rework preserves ownership hold", state: "Rework", native: true, filterKnownWait: true, knownWait: dispatchSkipBlocked, setup: func(s *State, issue connector.Issue) {
+		{name: "fresh Rework rechecks ownership", state: "Rework", native: true, filterKnownWait: true, want: true, setup: func(s *State, issue connector.Issue) {
 			prior := cloneIssue(issue)
 			prior.State = "Blocked"
 			s.Blocked[issue.ID] = Blocked{Issue: prior, Source: BlockedSourceOwnership}
@@ -819,6 +838,9 @@ func TestHubSchedulingReadinessBeforeClaim(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := normalizeConfig(Config{MaxConcurrentAgents: 2, MaxConcurrentAgentsByState: map[string]int{"Merging": 1}, ActiveStates: []string{"Merging", "Rework", "Todo"}, TerminalStates: []string{"Done"}, Project: schedulerProjectCandidate("widgets"), SchedulingRepository: "acme/widgets"})
 			issue := dispatchTestIssue("candidate", test.state)
+			if test.native && test.state == "Merging" {
+				issue.NativeLandingHeadSHA = "reviewed-head"
+			}
 			issue.DependencySource = connector.BlockedRefSourceNative
 			if test.dependency {
 				issue.BlockedBy = []connector.BlockedRef{{ID: "dependency", Identifier: "acme/widgets#2", State: "In Progress", Source: connector.BlockedRefSourceNative}}
@@ -846,7 +868,7 @@ func TestHubSchedulingReadinessBeforeClaim(t *testing.T) {
 			beforeRetry, hadRetry := state.Retry[issue.ID]
 			beforeBlocked, hadBlocked := state.Blocked[issue.ID]
 			beforeRunning := len(state.Running)
-			candidates, err := o.fetchCandidateIssuesForTick(t.Context(), &state)
+			candidates, err := o.fetchCandidateIssuesForTick(t.Context(), &state, now)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -855,9 +877,6 @@ func TestHubSchedulingReadinessBeforeClaim(t *testing.T) {
 			}
 			available := o.dispatchPlanner().hardAvailableSlots(&state)
 			candidateLimit := available + dispatchCandidateLookahead
-			if test.native && !test.githubPR {
-				candidateLimit = max(candidateLimit, 100)
-			}
 			if source.request.CandidateLimit != candidateLimit || source.request.AdmissionLimit != max(1, available) {
 				t.Fatalf("readiness lost bounded lookahead: %+v", source.request)
 			}
@@ -896,18 +915,6 @@ func TestHubSchedulingReadinessBeforeClaim(t *testing.T) {
 				refusal := state.ProjectDiagnostics(nil, now).Admissions
 				if len(refusal) != 1 || refusal[0].Result != "skipped" || refusal[0].Predicate != "hub_claim.provider_capacity" || refusal[0].ProviderRequirement == nil || *refusal[0].ProviderRequirement != requirement {
 					t.Fatalf("claim refusal lost readiness/model boundary: %+v", refusal)
-				}
-			}
-			if test.want && test.native && test.state == "Merging" {
-				source.request.CandidateAdmitted(issue)
-				next := cloneIssue(issue)
-				next.ID = "next-merge"
-				if ready := source.request.CandidateReady(t.Context(), next); ready == test.githubPR {
-					t.Fatalf("next merge readiness = %t, native batch = %t", ready, !test.githubPR)
-				}
-				next.ID, next.State = "independent", "Todo"
-				if !source.request.CandidateReady(t.Context(), next) {
-					t.Fatal("selected merge starved independent coding")
 				}
 			}
 			afterRetry, hasRetry := state.Retry[issue.ID]
@@ -971,38 +978,94 @@ func TestHubSchedulingReadinessBeforeClaim(t *testing.T) {
 	}
 }
 
-func TestNativeLandingBatchDispatch(t *testing.T) {
-	now := time.Now()
-	cfg := normalizeConfig(Config{ActiveStates: []string{"Merging"}, TerminalStates: []string{"Done"}, MaxConcurrentAgents: 1, MaxConcurrentAgentsByState: map[string]int{"merging": 1}, WorkerHosts: []string{"local"}})
-	backend := &nativeHubSchedulingConnector{&hubSchedulingConnector{}}
-	runner := &hubSchedulingRunner{requests: make(chan RunRequest, 10)}
-	admission := &countingProjectDispatchGate{}
-	orch, err := New(cfg, Dependencies{Connector: backend, Runner: runner, GlobalDispatchGate: admission})
-	if err != nil {
-		t.Fatal(err)
+func TestNativeCapacityAndAvailabilityCompletionsReleaseClaim(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 15, 0, 0, 0, time.UTC)
+	scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "backend capacity outage",
+			err:  backendcapacity.NewError(scope, backendcapacity.Details{Type: backendcapacity.ErrorTypeProviderOutage, Kind: "provider_outage", ResetAt: new(now.Add(time.Hour))}, errors.New("provider outage")),
+		},
+		{
+			name: "transient overload without instance attribution",
+			err:  backendcapacity.NewError(scope, backendcapacity.Details{Type: backendcapacity.ErrorTypeTransientOverload}, errors.New("provider overloaded")),
+		},
+		{
+			name: "ci unavailable",
+			err:  runpkg.ErrCIUnavailable,
+		},
+		{
+			name: "tracker unavailable",
+			err:  trackerAvailabilityTestError("issue_lookup", connector.TrackerAvailabilityClassTimeout),
+		},
+		{
+			name: "model permit deferred",
+			err:  runpkg.ErrModelPermitUnavailable,
+		},
 	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	state := newState(cfg)
-	state.BackendOutages["github"] = BackendOutage{Kind: githubRESTCapacityKind, ResumeAt: now.Add(time.Hour)}
-	issues := make([]connector.Issue, 10)
-	for i := range issues {
-		issues[i] = dispatchTestIssue(fmt.Sprintf("wi_%d", i), "Merging")
-		issues[i].Fields["detent_hub_work_item_id"] = strconv.Itoa(i + 1)
-		issues[i].CreatedAt = new(now.Add(time.Duration(10-i) * time.Second))
-	}
-	orch.dispatchReadyIssues(ctx, &state, issues, now)
-	if len(state.Running) != 10 || admission.tryAcquireCalls != 1 {
-		t.Fatalf("running %d, merge acquisitions %d", len(state.Running), admission.tryAcquireCalls)
-	}
-	for range issues {
-		select {
-		case request := <-runner.requests:
-			if request.LandingBatch == nil || request.Mode != runpkg.RunModeMerge {
-				t.Fatalf("unbatched native request: %#v", request)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			issue := dispatchTestIssue("wi-stale-claim", "In Progress")
+			source := &hubSchedulingSource{}
+			cfg := normalizeConfig(Config{
+				Project:             schedulerProjectCandidate("widgets"),
+				MaxConcurrentAgents: 1,
+				ActiveStates:        []string{"Todo", "In Progress"},
+				TerminalStates:      []string{"Done"},
+			})
+			o, err := New(cfg, Dependencies{
+				Connector:  &nativeHubSchedulingConnector{&hubSchedulingConnector{}},
+				Scheduling: source,
+				Runner:     &hubSchedulingRunner{requests: make(chan RunRequest, 1)},
+				Now:        func() time.Time { return now },
+				Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+			})
+			if err != nil {
+				t.Fatal(err)
 			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("batch member not started")
-		}
+			state := newState(o.cfg)
+			running := Running{
+				Issue:     issue,
+				Mode:      runpkg.RunModeImplement,
+				Attempt:   1,
+				TurnCount: 1,
+				StartedAt: now.Add(-time.Minute),
+			}
+			state.Running[issue.ID] = running
+			state.Claimed[issue.ID] = Claimed{Issue: issue, ClaimedAt: running.StartedAt}
+
+			o.handleRunResult(t.Context(), &state, runpkg.Completion{
+				IssueID:     issue.ID,
+				Request:     RunRequest{Issue: issue, Mode: runpkg.RunModeImplement, Attempt: 1},
+				CompletedAt: now,
+				Err:         tt.err,
+				Retryable:   true,
+				RetryDelay:  30 * time.Second,
+			})
+
+			if len(state.Running) != 0 {
+				t.Fatalf("len(state.Running) = %d, want 0", len(state.Running))
+			}
+			if _, ok := state.Claimed[issue.ID]; ok {
+				t.Fatalf("Claimed[%q] retained after %s completion", issue.ID, tt.name)
+			}
+			if got := state.UnsettledWork(); got != 0 {
+				t.Fatalf("UnsettledWork() = %d, want 0", got)
+			}
+			if source.releases != 1 {
+				t.Fatalf("scheduling releases = %d, want 1", source.releases)
+			}
+			if _, ok := state.Retry[issue.ID]; !ok {
+				t.Fatalf("Retry[%q] missing after %s completion", issue.ID, tt.name)
+			}
+		})
 	}
 }

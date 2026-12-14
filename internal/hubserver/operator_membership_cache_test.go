@@ -15,6 +15,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/auth"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 )
 
@@ -32,6 +33,7 @@ type operatorMembershipTransport func(*http.Request) (*http.Response, error)
 func (f operatorMembershipTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestOperatorMembershipProviderAvailability(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name       string
 		cached     bool
@@ -47,21 +49,23 @@ func TestOperatorMembershipProviderAvailability(t *testing.T) {
 		{name: "revoked key with cached membership", cached: true, outage: true, revokedKey: true, wantError: operatortool.ErrAccessDenied, wantStatus: http.StatusUnauthorized},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f := newHostedSecurityFixture(t)
+			f := newOperatorSecurityFixture(t)
 			user := f.user(t, "operator", "owner", "operator@example.test", "write", "")
 			credential, _, err := f.service.hostedSessionCredential(t.Context(), auth.Session{Identity: user.identity.Hosted, Email: user.identity.Email}, apikey.HashToken(user.token))
 			if err != nil {
 				t.Fatal(err)
 			}
 			expiry := time.Now().Add(time.Hour)
-			key, err := f.service.createAPITokenFor(t.Context(), tokenRequest{Name: "example-client", Scope: apiScopeAdmin, Issuer: &credential, KeyScope: apikey.ScopeAdmin, ExpiresAt: &expiry, ProjectAccess: hostedProjectsAll})
+			key, err := f.service.createAPITokenFor(t.Context(), hubapi.TokenRequest{Name: "example-client", Scope: hubapi.APIScopeAdmin, Issuer: &credential, KeyScope: apikey.ScopeAdmin, ExpiresAt: &expiry, ProjectAccess: hubapi.HostedProjectsAll})
 			if err != nil {
 				t.Fatal(err)
 			}
+			provider := &operatorMembershipProvider{HostedProvider: f.provider, remote: f.provider}
+			f.service.config.Hosted.Provider = provider
 			captured := make(chan context.Context, 4)
 			const route = "/api/v2/organizations/org_security/membership-authority-test"
 			f.service.echo.GET(route, func(c echo.Context) error {
-				captured <- c.Request().Context()
+				captured <- context.WithoutCancel(c.Request().Context())
 				return c.NoContent(http.StatusOK)
 			}, f.service.operatorAuthority)
 			serve := func(path string) *httptest.ResponseRecorder {
@@ -98,7 +102,7 @@ func TestOperatorMembershipProviderAvailability(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			f.service.config.Hosted.Provider = operatorMembershipProvider{HostedProvider: f.provider, remote: remote}
+			provider.remote = remote
 			if test.cached {
 				if _, err := f.service.hostedMembership(t.Context(), user.identity.Hosted); err != nil {
 					t.Fatal(err)
@@ -106,7 +110,7 @@ func TestOperatorMembershipProviderAvailability(t *testing.T) {
 			}
 			outage = test.outage
 			if test.revokedKey {
-				operatorSQL(t, f, "UPDATE api_tokens SET revoked_at=? WHERE token_hash=?", formatHubTime(time.Now()), apikey.HashToken(key.Token))
+				operatorPostgresSQL(t, f, "UPDATE api_tokens SET revoked_at=$1 WHERE token_hash=$2", hubapi.FormatHubTime(time.Now()), apikey.HashToken(key.Token))
 			}
 			for _, scope := range []apikey.Scope{apikey.ScopeRead, apikey.ScopeWrite, apikey.ScopeAdmin} {
 				_, err := operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: scope, ProjectID: string(f.project)})

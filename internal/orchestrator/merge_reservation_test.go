@@ -25,7 +25,7 @@ func TestMergeIdleHeadDoesNotReserveSlot(t *testing.T) {
 	for _, kind := range []string{"waiting", "retrying", "unready", "running", "running other base", "running case-distinct base", "ready"} {
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()
-			for _, path := range []string{"planner", "fresh", "native"} {
+			for _, path := range []string{"planner", "fresh"} {
 				t.Run(path, func(t *testing.T) {
 					t.Parallel()
 					now := time.Date(2026, 9, 14, 12, 0, 0, 0, time.UTC)
@@ -53,8 +53,7 @@ func TestMergeIdleHeadDoesNotReserveSlot(t *testing.T) {
 						}
 						state.Running[head.ID] = Running{Issue: head, Mode: runpkg.RunModeMerge}
 					}
-					tracker := &nativeMergeQueueConnector{autoPromoteTickMergeConnector: &autoPromoteTickMergeConnector{autoPromoteTickConnector: &autoPromoteTickConnector{}}}
-					orch := Orchestrator{cfg: cfg, connector: tracker}
+					orch := Orchestrator{cfg: cfg}
 					issues := []connector.Issue{other, head}
 					var got []string
 					switch path {
@@ -66,16 +65,10 @@ func TestMergeIdleHeadDoesNotReserveSlot(t *testing.T) {
 						for _, issue := range orch.mergeWorkerDispatchCandidates(&state, issues, now) {
 							got = append(got, issue.ID)
 						}
-					case "native":
-						orch.delegateNativeMergeQueueIssues(t.Context(), &state, issues, now)
-						got = tracker.enqueued
 					}
 					want := []string{other.ID}
 					if kind == "ready" {
 						want = []string{head.ID, other.ID}
-					}
-					if kind == "running" && path == "native" {
-						want = nil
 					}
 					if !reflect.DeepEqual(got, want) {
 						t.Fatalf("started = %v, want %v", got, want)
@@ -122,7 +115,7 @@ func TestPushedMergeHeadRequeuesWithoutHoldingSlot(t *testing.T) {
 				IssueID: waiting.ID, CompletedAt: now,
 				Request: runpkg.RunRequest{Mode: runpkg.RunModeMerge},
 				Result: runpkg.RunResult{FinalState: runpkg.FinalStateCompleted, Output: tt.output,
-					PullRequestHeadPushed: true, CITriggerLabelReapplied: true},
+					PullRequestHeadPushed: true},
 			})
 			if _, running := state.Running[waiting.ID]; running {
 				t.Fatal("pushed head retained Merging worker")
@@ -620,12 +613,11 @@ func TestMergeReservationPersistsAndRestoresWait(t *testing.T) {
 			if tt.refresh {
 				issue.PullRequest.CIStatus = "success"
 				issue.PullRequest.MergeableState = "behind"
+				event.Result = runpkg.RunResult{FinalState: runpkg.FinalStateCompleted, Output: runpkg.RunOutputMergeFastPathCheckedHead}
 				if tt.apiRefusal {
 					issue.PullRequest.MergeableState = "clean"
-					tracker.err = connector.ErrPullRequestBaseOutOfDate
-				}
-				event.Result = runpkg.RunResult{FinalState: runpkg.FinalStateCompleted, Output: runpkg.RunOutputMergeFastPathCheckedHead}
-				if !orch.completeProgrammaticMergeWorkerResult(t.Context(), &state, event, running, issue) {
+					orch.refreshMergeWorkerBase(t.Context(), &state, event, running, issue, "merge_api_rejected_out_of_date_base")
+				} else if !orch.completeProgrammaticMergeWorkerResult(t.Context(), &state, event, running, issue) {
 					t.Fatal("base refusal was not handled")
 				}
 			} else {
@@ -786,22 +778,22 @@ type mergeTrainConnector struct {
 	pending map[string]int
 }
 
-func (c *mergeTrainConnector) MergePullRequest(ctx context.Context, repository string, number int, headSHA, method string) error {
+func (c *mergeTrainConnector) MergePullRequestToBase(ctx context.Context, target connector.PullRequestMergeTarget, method string) error {
 	for _, issue := range c.stateIssues {
-		if pullRequestNumber(issue) != number {
+		if pullRequestNumber(issue) != target.Number {
 			continue
 		}
-		if issue.PullRequest.HeadSHA != headSHA || !mergeWorkerCIGreen(issue.PullRequest.CIStatus) || len(issue.PullRequest.RequiredCheckFailures) > 0 {
+		if issue.PullRequest.HeadSHA != target.HeadSHA || !mergeWorkerCIGreen(issue.PullRequest.CIStatus) || len(issue.PullRequest.RequiredCheckFailures) > 0 {
 			return errors.New("unsafe merge attempted")
 		}
 		if c.strict && issue.PullRequest.BaseSHA != c.base {
 			return connector.ErrPullRequestBaseOutOfDate
 		}
-		if err := c.autoPromoteTickMergeConnector.MergePullRequest(ctx, repository, number, headSHA, method); err != nil {
+		if err := c.autoPromoteTickMergeConnector.MergePullRequestToBase(ctx, target, method); err != nil {
 			return err
 		}
-		c.merged = append(c.merged, number)
-		c.base = fmt.Sprintf("merged-%d", number)
+		c.merged = append(c.merged, target.Number)
+		c.base = fmt.Sprintf("merged-%d", target.Number)
 		return nil
 	}
 	return errors.New("pull request missing")

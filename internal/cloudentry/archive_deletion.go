@@ -10,28 +10,28 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 )
 
-func (s *Service) recordArchiveDeletion(ctx context.Context, organization, binding string, receipt attachment.DeletionReceipt, started bool) error {
+func (s *Service) recordArchiveDeletion(ctx context.Context, organization, binding string, receipt attachment.DeletionReceipt, started bool) (resultErr error) {
 	tx, err := s.registry.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO archive_deletion_receipts(organization_id,binding_id,complete,truncated,attempts,updated_at) VALUES(?,?,?,?,1,?)
-ON CONFLICT(organization_id,binding_id) DO UPDATE SET complete=excluded.complete,truncated=excluded.truncated,attempts=attempts+?,updated_at=excluded.updated_at`, organization, binding, receipt.Complete, receipt.Truncated, formatTime(s.config.now()), started); err != nil {
+	defer tx.cleanup(ctx, &resultErr)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO platform.archive_deletion_receipts(organization_id,binding_id,complete,truncated,attempts,updated_at) VALUES($1,$2,$3,$4,1,$5)
+ON CONFLICT(organization_id,binding_id) DO UPDATE SET complete=excluded.complete,truncated=excluded.truncated,attempts=platform.archive_deletion_receipts.attempts+CASE WHEN $6 THEN 1 ELSE 0 END,updated_at=excluded.updated_at`, organization, binding, receipt.Complete, receipt.Truncated, formatTime(s.config.Now()), started); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM archive_deletion_failures WHERE organization_id=? AND binding_id=?`, organization, binding); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM platform.archive_deletion_failures WHERE organization_id=$1 AND binding_id=$2`, organization, binding); err != nil {
 		return err
 	}
 	for index, failure := range receipt.Remaining {
 		if index >= attachment.DeletionReceiptLimit {
 			break
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO archive_deletion_failures(organization_id,binding_id,ordinal,object_key,version_id,error_code) VALUES(?,?,?,?,?,?)`, organization, binding, index, failure.Key, failure.VersionID, failure.Code); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO platform.archive_deletion_failures(organization_id,binding_id,ordinal,object_key,version_id,error_code) VALUES($1,$2,$3,$4,$5,$6)`, organization, binding, index, failure.Key, failure.VersionID, failure.Code); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return tx.Commit(ctx)
 }
 
 func (s *Service) eraseBinding(ctx context.Context, organization string, b attachment.StorageBinding) error {
@@ -61,15 +61,15 @@ func (s *Service) eraseBinding(ctx context.Context, organization string, b attac
 	return err
 }
 
-func (s *Service) eraseOrganizationStorage(ctx context.Context, organization string) error {
+func (s *Service) eraseOrganizationStorage(ctx context.Context, organization string) (resultErr error) {
 	if err := s.ensureLegacyArchiveBinding(ctx, organization); err != nil {
 		return err
 	}
-	rows, err := s.registry.store.reader.QueryContext(ctx, archiveBindingSelect+` WHERE organization_id=? ORDER BY revision`, organization)
+	rows, err := s.registry.store.reader.QueryContext(ctx, archiveBindingSelect+` WHERE organization_id=$1 ORDER BY revision`, organization)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer closeEntryRows(rows, &resultErr)
 	var bindings []attachment.StorageBinding
 	for rows.Next() {
 		b, err := scanArchiveBinding(rows)
@@ -101,18 +101,30 @@ func (s *Service) eraseOrganizationStorage(ctx context.Context, organization str
 	return nil
 }
 
-func (s *Service) archiveDeletionReceipt(c echo.Context) error {
+func (s *Service) archiveDeletionReceipt(c echo.Context) (resultErr error) {
 	ctx := c.Request().Context()
 	session, err := s.session(c)
 	if err != nil {
+		if entryAuthStatus(err, http.StatusNotFound) == http.StatusServiceUnavailable {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
 		return readableNotFound(c)
 	}
 	organization, err := s.registry.Organization(ctx, c.Param("organization"))
-	if err != nil || session.Identity.SupportActor != "" {
+	if err != nil {
+		if entryAuthStatus(err, http.StatusNotFound) == http.StatusServiceUnavailable {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
+		return readableNotFound(c)
+	}
+	if session.Identity.SupportActor != "" {
 		return readableNotFound(c)
 	}
 	members, err := s.config.Provider.Memberships(ctx, session.Subject, organization.ProviderID)
 	if err != nil {
+		if entryAuthStatus(err, http.StatusNotFound) == http.StatusServiceUnavailable {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
 		return readableNotFound(c)
 	}
 	owner := false
@@ -124,11 +136,11 @@ func (s *Service) archiveDeletionReceipt(c echo.Context) error {
 	if !owner {
 		return readableNotFound(c)
 	}
-	rows, err := s.registry.store.reader.QueryContext(ctx, `SELECT r.binding_id,r.complete,r.truncated,r.attempts,r.updated_at,coalesce(f.object_key,''),coalesce(f.version_id,''),coalesce(f.error_code,''),coalesce(b.backend,''),coalesce(b.endpoint,''),coalesce(b.bucket,''),coalesce(b.prefix,'') FROM archive_deletion_receipts r LEFT JOIN archive_storage_bindings b ON b.organization_id=r.organization_id AND b.id=r.binding_id LEFT JOIN archive_deletion_failures f ON f.organization_id=r.organization_id AND f.binding_id=r.binding_id WHERE r.organization_id=? ORDER BY r.binding_id,f.ordinal`, organization.ID)
+	rows, err := s.registry.store.reader.QueryContext(ctx, `SELECT r.binding_id,r.complete,r.truncated,r.attempts,r.updated_at,coalesce(f.object_key,''),coalesce(f.version_id,''),coalesce(f.error_code,''),coalesce(b.backend,''),coalesce(b.endpoint,''),coalesce(b.bucket,''),coalesce(b.prefix,'') FROM platform.archive_deletion_receipts r LEFT JOIN platform.archive_storage_bindings b ON b.organization_id=r.organization_id AND b.id=r.binding_id LEFT JOIN platform.archive_deletion_failures f ON f.organization_id=r.organization_id AND f.binding_id=r.binding_id WHERE r.organization_id=$1 ORDER BY r.binding_id,f.ordinal`, organization.ID)
 	if err != nil {
 		return attachmentError(c, http.StatusServiceUnavailable, "receipt_unavailable", "Deletion receipt is unavailable")
 	}
-	defer rows.Close()
+	defer closeEntryRows(rows, &resultErr)
 	type record struct {
 		Binding   string `json:"binding_id"`
 		Backend   string `json:"backend"`

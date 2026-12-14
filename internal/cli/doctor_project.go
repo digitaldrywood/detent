@@ -57,7 +57,7 @@ func checkDoctorProjects(ctx context.Context, cfg globalconfig.Config, deps doct
 		project.GlobalBudget = cfg.Global.Budget
 		project.GlobalWorker = cfg.Global.Worker
 		project.Identity = cfg.Global.Identity
-		checks = append(checks, checkDoctorProjectWithStore(ctx, project, doctorRuntimeStorePath(cfg.Path), deps, githubToken, allowWriteProbes)...)
+		checks = append(checks, checkDoctorProject(ctx, project, deps, githubToken, allowWriteProbes)...)
 		if cfg.Client.Configured() {
 			checks = append(checks, checkDoctorHubPolicy(ctx, cfg, project, deps))
 			if check, ok := checkDoctorNativeHumanReviewLane(ctx, cfg, project, deps); ok {
@@ -251,7 +251,7 @@ func doctorProjectCheckJobs(cfg globalconfig.Config, deps doctorDeps, githubToke
 			Progress: progress.Updates(),
 			Run: func(jobCtx context.Context) []doctorCheck {
 				jobCtx = connector.WithProgressReporter(jobCtx, progress.Pulse)
-				checks := checkDoctorProjectWithProgress(jobCtx, project, doctorRuntimeStorePath(cfg.Path), deps, githubToken, allowWriteProbes, workflowTokenThreshold, progress.Set)
+				checks := checkDoctorProjectWithProgress(jobCtx, project, deps, githubToken, allowWriteProbes, workflowTokenThreshold, progress.Set)
 				if cfg.Client.Configured() {
 					checks = append(checks, checkDoctorHubPolicy(jobCtx, cfg, project, deps))
 				}
@@ -263,17 +263,12 @@ func doctorProjectCheckJobs(cfg globalconfig.Config, deps doctorDeps, githubToke
 }
 
 func checkDoctorProject(ctx context.Context, project globalconfig.Project, deps doctorDeps, githubToken RuntimeSecret, allowWriteProbes bool) []doctorCheck {
-	return checkDoctorProjectWithStore(ctx, project, "", deps, githubToken, allowWriteProbes)
-}
-
-func checkDoctorProjectWithStore(ctx context.Context, project globalconfig.Project, storePath string, deps doctorDeps, githubToken RuntimeSecret, allowWriteProbes bool) []doctorCheck {
-	return checkDoctorProjectWithProgress(ctx, project, storePath, deps, githubToken, allowWriteProbes, doctorWorkflowDefaultTokenThreshold, nil)
+	return checkDoctorProjectWithProgress(ctx, project, deps, githubToken, allowWriteProbes, doctorWorkflowDefaultTokenThreshold, nil)
 }
 
 func checkDoctorProjectWithProgress(
 	ctx context.Context,
 	project globalconfig.Project,
-	storePath string,
 	deps doctorDeps,
 	githubToken RuntimeSecret,
 	allowWriteProbes bool,
@@ -414,8 +409,18 @@ func checkDoctorProjectWithProgress(
 	checks = append(checks, checkDoctorInstructionBudget(id, files, instructionProblems))
 	checks = append(checks, checkDoctorGateInstructionConflict(id, workflow.Config.Gate.Run, files, instructionProblems))
 	setDoctorCurrentCheck("Project " + id + " model_policy")
-	checks = append(checks, checkDoctorModelPolicy(ctx, id, storePath, workflow.Config, deps))
-	checks = append(checks, checkDoctorTokenAccounting(ctx, id, storePath, deps))
+	checks = append(checks, checkDoctorModelPolicy(id, workflow.Config))
+	setDoctorCurrentCheck("Project " + id + " harness_hygiene")
+	checks = append(checks, checkDoctorHarnessHygiene(id, workflow.Config, files))
+	setDoctorCurrentCheck("Project " + id + " idiom_alignment")
+	checks = append(checks, checkDoctorProjectIdiomAlignment(ctx, id, project, workflow, files))
+	if deps.aiHarnessAudit != nil {
+		setDoctorCurrentCheck("Project " + id + " ai_harness_audit")
+		dir := projectSourceRoot(project, workflow.Config)
+		checks = append(checks, checkDoctorAIHarnessAudit(ctx, id, workflow.Config, files, func(ctx context.Context, prompt string) (string, error) {
+			return deps.aiHarnessAudit(ctx, dir, prompt)
+		}))
+	}
 	setDoctorCurrentCheck("Project " + id + " ci_trigger_shape")
 	checks = append(checks, checkDoctorCITriggerShape(ctx, id, workflow.Config, deps))
 	setDoctorCurrentCheck("Project " + id + " capabilities")
@@ -444,23 +449,15 @@ func checkDoctorProjectWithProgress(
 		checks = append(checks, workerGitHubCheck)
 	}
 	checks = append(checks, checkDoctorCodexInstructions(id, workflow.Config, deps.lookupEnv)...)
-	if deps.codexStorage != nil {
-		setDoctorCurrentCheck("Project " + id + " Codex storage")
-		checks = append(checks, deps.codexStorage(ctx, id, workflow.Config, deps.lookupEnv)...)
-	}
 	if deps.modelCatalogProbe != nil {
 		setDoctorCurrentCheck("Project " + id + " backend model catalogs")
 		checks = append(checks, checkDoctorBackendModelCatalogs(ctx, id, workflow.Config, deps)...)
 	}
-	if strings.TrimSpace(storePath) != "" {
-		setDoctorCurrentCheck("Project " + id + " historical throughput")
-		checks = append(checks, checkDoctorHistoricalThroughput(ctx, id, storePath, workflow.Config.Agent.MaxConcurrentAgents, deps)...)
-	}
 	setDoctorCurrentCheck("Project " + id + " workflow lint")
-	checks = append(checks, checkDoctorWorkflowLint(ctx, id, project, workflow.Config, workflow.Prompt, workflowTokenThreshold, storePath, deps)...)
+	checks = append(checks, checkDoctorWorkflowLint(ctx, id, project, workflow.Config, workflow.Prompt, workflowTokenThreshold, deps)...)
 	if workflow.Config.BacklogAdmission.Enabled {
 		setDoctorCurrentCheck("Project " + id + " backlog admission")
-		checks = append(checks, checkDoctorAdmission(ctx, id, workflow, storePath, deps))
+		checks = append(checks, checkDoctorAdmission(ctx, id, workflow, deps))
 	}
 	setDoctorCurrentCheck("Project " + id + " out-of-scope follow-up guidance")
 	checks = append(checks, checkDoctorFollowupGuidance(id, workflow.Config.Agent.Followups, workflow.Prompt))
@@ -488,10 +485,6 @@ func checkDoctorProjectWithProgress(
 	if workflow.Config.Agent.AutoPromote.Enabled {
 		setDoctorCurrentCheck("Project " + id + " auto-promote")
 		checks = append(checks, checkDoctorAutoPromote(ctx, id, workflow.Config, deps, time.Now()))
-		if workflow.Config.Gate.Validator.Enabled {
-			setDoctorCurrentCheck("Project " + id + " validator health")
-			checks = append(checks, checkDoctorValidatorHealth(ctx, id, storePath, deps, time.Now()))
-		}
 	}
 	if !workflow.Config.Review.Human && workflow.Config.Tracker.Kind != workflowconfig.TrackerHubNative {
 		setDoctorCurrentCheck("Project " + id + " Human Review policy")
@@ -501,8 +494,8 @@ func checkDoctorProjectWithProgress(
 		setDoctorCurrentCheck("Project " + id + " repository merge policy")
 		checks = append(checks, checkDoctorRepositoryMergePolicy(ctx, id, project, workflow.Config, deps))
 	}
-	setDoctorCurrentCheck("Project " + id + " invariant evidence")
-	checks = append(checks, checkDoctorInvariantEvidence(ctx, id, project, workflow.Config, storePath, deps)...)
+	setDoctorCurrentCheck("Project " + id + " branch policy")
+	checks = append(checks, checkDoctorBranchPolicy(ctx, id, project, workflow.Config, deps)...)
 	if doctorTrackerUsesGitHubReads(workflow.Config.Tracker.Kind) {
 		if workflow.Config.Tracker.GitHubStatusSource == workflowconfig.GitHubStatusSourceLabel {
 			setDoctorCurrentCheck("Project " + id + " label status drift")
@@ -511,7 +504,7 @@ func checkDoctorProjectWithProgress(
 		setDoctorCurrentCheck("Project " + id + " dependency auto-unblock")
 		checks = append(checks, checkDoctorDependencyAutoUnblock(ctx, id, workflow.Config, deps))
 		setDoctorCurrentCheck("Project " + id + " blocked recovery")
-		checks = append(checks, checkDoctorBlockedRecovery(ctx, id, workflow.Config, storePath, deps))
+		checks = append(checks, checkDoctorBlockedRecovery(ctx, id, workflow.Config, deps))
 	}
 
 	setDoctorCurrentCheck("Project " + id + " legacy toolchain caches")
@@ -576,8 +569,6 @@ func checkDoctorProjectWithProgress(
 		setDoctorCurrentCheck("Project " + id + " external branch worktrees")
 		checks = append(checks, checkDoctorExternalBranchWorktrees(ctx, id, expandedSourceRoot, workflow.Config.Workspace.Root, deps))
 	}
-	setDoctorCurrentCheck("Project " + id + " invariants")
-	checks = append(checks, checkDoctorInvariants(ctx, id, expandedSourceRoot, runDoctorInvariants)...)
 	setDoctorCurrentCheck("Project " + id + " issue effort guidance")
 	checks = append(checks, checkDoctorIssueEffortGuidance(id, expandedSourceRoot))
 	setDoctorCurrentCheck("Project " + id + " skills")
@@ -1122,30 +1113,6 @@ func validationWarningsWithPrefix(warnings []string, prefix string) []string {
 		}
 	}
 	return filtered
-}
-
-func checkDoctorDisabledBudgetCaps(id string, cfg workflowconfig.Budget) (doctorCheck, bool) {
-	if cfg.Enabled {
-		return doctorCheck{}, false
-	}
-
-	caps := make([]string, 0, 2)
-	if cfg.PerDayMaxUSDConfigured() && cfg.PerDayMaxUSD > 0 {
-		caps = append(caps, fmt.Sprintf("budget.per_day_max_usd=%g", cfg.PerDayMaxUSD))
-	}
-	if cfg.PerIssueMaxUSDConfigured() && cfg.PerIssueMaxUSD > 0 {
-		caps = append(caps, fmt.Sprintf("budget.per_issue_max_usd=%g", cfg.PerIssueMaxUSD))
-	}
-	if len(caps) == 0 {
-		return doctorCheck{}, false
-	}
-
-	return doctorCheck{
-		Name:   "Project " + id + " budget",
-		Status: doctorWarn,
-		Detail: "budget.enabled=false disables configured caps: " + strings.Join(caps, ", "),
-		Hint:   "Add this exact line under budget: in WORKFLOW.md:\n  enabled: true",
-	}, true
 }
 
 func checkDoctorIssueEffortGuidanceForSource(id string, project globalconfig.Project, cfg workflowconfig.Config) doctorCheck {
@@ -1695,14 +1662,6 @@ func doctorIssueAgentRouter(cfg workflowconfig.Config) (*runnerpkg.Router, error
 	return runnerpkg.NewRouter(doctorRoutes)
 }
 
-func doctorProjectID(project globalconfig.Project) string {
-	id := strings.TrimSpace(project.ID)
-	if id == "" {
-		return "project"
-	}
-	return id
-}
-
 func doctorWorkflowDetail(path string, project globalconfig.Project, cfg workflowconfig.Config) string {
 	details := []string{path + " is valid"}
 	if cfg.Identity.Configured() {
@@ -1739,10 +1698,6 @@ func doctorWorkflowModelChoiceDetail(cfg workflowconfig.Config) string {
 }
 
 func doctorWorkflowSessionGuardDetail(cfg workflowconfig.Config) string {
-	maxTurns := "disabled"
-	if cfg.Agent.MaxTurns > 0 {
-		maxTurns = strconv.Itoa(cfg.Agent.MaxTurns)
-	}
 	turnDuration := "disabled"
 	if cfg.Agent.MaxTurnDurationMS > 0 {
 		turnDuration = strconv.Itoa(cfg.Agent.MaxTurnDurationMS)
@@ -1764,8 +1719,7 @@ func doctorWorkflowSessionGuardDetail(cfg workflowconfig.Config) string {
 		multiplier = strconv.FormatFloat(cfg.Agent.MaxSessionContextMultiplier, 'g', -1, 64)
 	}
 	return fmt.Sprintf(
-		"session-guard=max_turns=%s, max_turn_duration_ms=%s, max_session_duration_ms=%s, merge_worker_max_duration_ms=%s, max_session_tokens=%s, max_session_context_multiplier=%s",
-		maxTurns,
+		"session-guard=max_turn_duration_ms=%s, max_session_duration_ms=%s, merge_worker_max_duration_ms=%s, max_session_tokens=%s, max_session_context_multiplier=%s",
 		turnDuration,
 		sessionDuration,
 		mergeDuration,
@@ -1816,19 +1770,6 @@ func doctorAuthorizationDetail(project globalconfig.Project, cfg workflowconfig.
 	default:
 		return "authorization allows all issues"
 	}
-}
-
-func projectSourceRoot(project globalconfig.Project, cfg workflowconfig.Config) string {
-	if sourceRoot := strings.TrimSpace(cfg.Workspace.SourceRoot); sourceRoot != "" {
-		return sourceRoot
-	}
-	if workdir := strings.TrimSpace(project.Workdir); workdir != "" {
-		return workdir
-	}
-	if root := strings.TrimSpace(cfg.Workspace.Root); root != "" {
-		return root
-	}
-	return ""
 }
 
 func loadDoctorProjectWorkflow(ctx context.Context, project globalconfig.Project, deps doctorDeps) (workflowconfig.Workflow, error) {

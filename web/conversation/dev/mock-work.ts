@@ -1,3 +1,5 @@
+import type { WorkViewState } from "../src/app/work/lib/viewState.ts";
+import type { WorkItemPage } from "../src/contracts/work.ts";
 // In-memory mock of the hub's native work API.
 //
 // A sibling of `mock-hub.ts` rather than more of it: the conversation mock is
@@ -1074,6 +1076,49 @@ export function createWorkMock(options: {
     },
     async handle({ response, url, method, readBody }) {
       const path = url.pathname;
+      if (path === `${options.apiBase}/work-board` && method === "GET") {
+        const ids = url.searchParams.getAll("project");
+        const state = JSON.parse(url.searchParams.get("state") ?? "null") as WorkViewState;
+        if (!Array.isArray(ids) || ids.length === 0 || ids.length > 100 || ids.some((id) => project(id) === null)) {
+          json(response, 422, { code: "invalid_request", message: "Invalid working set" });
+          return true;
+        }
+        if (state.view !== "board" || state.q || state.completedFrom || state.completedTo) {
+          json(response, 422, { code: "invalid_request", message: "Invalid board view" });
+          return true;
+        }
+        let refused: { status: number; payload: unknown } | undefined;
+        const readPage = async (target: URL): Promise<WorkItemPage> => {
+          let payload: unknown;
+          let status = 200;
+          const capture = { writeHead(value: number) { status = value; return capture; }, end(body: string) { payload = JSON.parse(body); } };
+          await this.handle({ response: capture as unknown as ServerResponse, url: target, method: "GET", readBody });
+          if (status !== 200) refused ??= { status, payload };
+          return payload as WorkItemPage;
+        };
+        const items = new Set(url.searchParams.getAll("item"));
+        const projects = [];
+        const cards = [];
+        for (const id of ids) {
+          const target = new URL(`${base}/${id}/work-items`, url);
+          target.searchParams.set("include", "board");
+          target.searchParams.set("limit", "2000");
+          if (items.size === 0) target.searchParams.set("open", "true");
+          if (state.archived) target.searchParams.set("archived", "true");
+          const page = await readPage(target);
+          if (refused !== undefined) break;
+          projects.push({ project: project(id)!, sequence: page.change_sequence ?? page.sequence ?? 0, projection_pending: page.projection_pending === true,
+            ...(page.work === undefined || page.projection_pending === true ? {} : { work: { ...page.work, items: [] } }) });
+          const pageCards = page.cards ?? page.items.map((issue) => ({ issue, attempt: null, change: null }));
+          cards.push(...pageCards.filter((card) => items.size === 0 || items.has(card.issue.work_item_id)));
+        }
+        if (refused !== undefined) {
+          json(response, refused.status, refused.payload);
+          return true;
+        }
+        json(response, 200, { projects, cards, lanes: [], grant_version: "mock" });
+        return true;
+      }
       const viewsBase = `${options.apiBase}/work-views`;
       if (path === viewsBase || path.startsWith(`${viewsBase}/`)) {
         const [id, action] = path.slice(viewsBase.length + 1).split("/");

@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -21,11 +22,16 @@ import (
 	"sync"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/workspace/hookproc"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/workpath"
+
 	"github.com/google/uuid"
 
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace/phasegit"
 )
 
 const (
@@ -35,17 +41,13 @@ const (
 
 const defaultHookTimeout = time.Minute
 const failedWorkspacePreservationTimeout = time.Minute
-const workspaceCommandWaitDelay = time.Second
-const hookOutputTailBytes = 16 * 1024
-const workerScratchRelativePath = ".detent/worker-tmp"
-const workerScratchBaseName = "detent-worker-scratch"
-const quarantineTimestampFormat = "20060102T150405.000000000Z"
-const quarantineAccumulationWarningThreshold = 5
+
+const workerScratchRelativePath = workpath.LegacyScratchRelativePath
 
 var (
 	ErrHookFailed         = errors.New("workspace hook failed")
-	ErrMissingWorkspace   = errors.New("workspace missing")
-	ErrUnsafePath         = errors.New("unsafe workspace path")
+	ErrMissingWorkspace   = model.ErrMissingWorkspace
+	ErrUnsafePath         = workpath.ErrUnsafePath
 	ErrUnsupportedBackend = errors.New("unsupported workspace backend")
 	ErrWorktreeInvariant  = errors.New("workspace worktree invariant failed")
 )
@@ -89,25 +91,6 @@ var sourceOperationLocks = struct {
 
 type sourceOperationLock struct {
 	permit chan struct{}
-}
-
-type workspaceProcessScanner func(context.Context, string) ([]int, error)
-
-func scanOwnedWorkspaceProcessIDs(ctx context.Context, path string, scan workspaceProcessScanner) ([]int, error) {
-	pids, err := scan(ctx, path)
-	owned := make([]int, 0, len(pids))
-	seen := make(map[int]struct{}, len(pids))
-	for _, pid := range pids {
-		if pid <= 0 || pid == os.Getpid() {
-			continue
-		}
-		if _, ok := seen[pid]; ok {
-			continue
-		}
-		seen[pid] = struct{}{}
-		owned = append(owned, pid)
-	}
-	return owned, err
 }
 
 type Backend interface {
@@ -154,6 +137,7 @@ type RecoveryState struct {
 	UntrackedPaths                 []string
 	CommitsNotInPullRequest        []string
 	PullRequestComparisonAvailable bool
+	RebaseInProgress               bool
 }
 
 type ArtifactEvidence struct {
@@ -162,18 +146,10 @@ type ArtifactEvidence struct {
 	Fingerprint string
 }
 
-type DeliverableState struct {
-	CommitsAhead       int
-	Remote             string
-	RemoteRef          string
-	LocalHeadSHA       string
-	RemoteHeadSHA      string
-	RemoteBranchExists bool
-}
+type DeliverableState = model.DeliverableState
 
 type ReworkPreparer interface {
 	PrepareRework(context.Context, Info, Issue, MergePrepareOptions, func(context.Context) error) (MergePrepareResult, error)
-	VerifyReworkRecovery(context.Context, Info, Issue, string, string, RecoveryState) (bool, error)
 }
 
 type NativeWorkFinalizer interface {
@@ -250,15 +226,33 @@ type ResidualReconciler interface {
 }
 
 type Issue struct {
+	AttemptWorkspace           AttemptWorkspace
+	RecoveryAttemptWorkspace   AttemptWorkspace
+	LocalCheckpoint            *tracker.NativeCheckpoint
+	cleanupScope               string
+	preparedValidationPath     string
+	hookOwner                  *hookproc.Owner
 	CleanupInUse               bool
 	cleanupPublishedReviewHead string
 
+	IsolateReviewCommands   bool
 	ReviewVersionID         string
 	ReleaseDelivery         *tracker.ReleaseDelivery
 	Source                  *ChangeSource
 	Checkpoint              *CheckpointRef
+	RetainedCheckpoint      *CheckpointRef
+	RequireCheckpoint       bool
+	RetainedLanding         bool
+	finalizationBranch      string
+	PhaseSource             *tracker.NativePhaseReceipt
+	VerifyPhaseBranch       bool
+	RetainPhaseCheckout     bool
+	PublishedChangeHeadSHA  string
+	PinStartHead            bool
 	Landing                 *LandOptions
+	NoChangeNeeded          bool
 	NativeRework            bool
+	RequireCurrentBase      bool
 	FreshCheckout           bool
 	ProjectID               string
 	ID                      string
@@ -270,6 +264,8 @@ type Issue struct {
 	BaseRef                 string
 	ProgressBaseRef         string
 	PullRequestHeadSHA      string
+	PublicationRepository   string
+	ExpectedPhaseRemoteHead string
 	PullRequestRepository   string
 	PullRequestNumber       int
 	PullRequestBranch       string
@@ -278,14 +274,6 @@ type Issue struct {
 	// commit, not one an attempt commits into. It takes its own branch
 	// namespace so cleanup can tell the two apart.
 	WorkspaceSession bool
-}
-
-type Info struct {
-	Path         string
-	Key          string
-	Branch       string
-	ReviewBranch string
-	Created      bool
 }
 
 type Hooks struct {
@@ -299,6 +287,7 @@ type Hooks struct {
 }
 
 type LocalGitOptions struct {
+	ProcessSource  ProcessSource
 	CommitIdentity CommitIdentity
 	Root           string
 	SourceRoot     string
@@ -311,31 +300,25 @@ type LocalGitOptions struct {
 type LocalGit struct {
 	cleanupInventory *cleanupInventoryScanner
 
-	commits            commitPolicy
-	uses               *workspaceUses
-	root               string
-	sourceRoot         string
-	autoBranch         bool
-	hooks              Hooks
-	logger             *slog.Logger
-	createMu           *sync.Mutex
-	removeOwnedPath    func(string, string) error
-	scanWorkspacePaths workspaceProcessScanner
+	commits                      commitPolicy
+	uses                         *workspaceUses
+	root                         string
+	sourceRoot                   string
+	autoBranch                   bool
+	hooks                        Hooks
+	logger                       *slog.Logger
+	createMu                     *sync.Mutex
+	removeOwnedPath              func(string, string) error
+	scanWorkspacePaths           workspaceProcessScanner
+	retentionCursorMu            sync.Mutex
+	attemptCheckoutCursor        string
+	attemptExecCursor            string
+	reworkAfterResetHook         func(context.Context) error
+	reworkBeforeBranchUpdateHook func(context.Context) error
+	reworkAfterRebaseHook        func(context.Context) error
 }
 
-type PathError struct {
-	Path   string
-	Root   string
-	Reason string
-}
-
-func (e *PathError) Error() string {
-	return fmt.Sprintf("%s: %s is not safe under %s: %s", ErrUnsafePath, e.Path, e.Root, e.Reason)
-}
-
-func (e *PathError) Unwrap() error {
-	return ErrUnsafePath
-}
+type PathError = workpath.PathError
 
 type HookError struct {
 	Hook     string
@@ -348,34 +331,7 @@ type HookError struct {
 }
 
 func (e *HookError) Error() string {
-	parts := []string{}
-	if e.Command != "" {
-		parts = append(parts, fmt.Sprintf("command %q", e.Command))
-	}
-	if e.Dir != "" {
-		parts = append(parts, fmt.Sprintf("working directory %q", e.Dir))
-	}
-	if e.ExitCode >= 0 {
-		parts = append(parts, fmt.Sprintf("exit status %d", e.ExitCode))
-	}
-	if e.LogPath != "" {
-		parts = append(parts, fmt.Sprintf("hook log %q", e.LogPath))
-	}
-
-	detail := ""
-	if len(parts) > 0 {
-		detail = " (" + strings.Join(parts, "; ") + ")"
-	}
-
-	output := hookOutputTail(e.Output, hookOutputTailBytes)
-	if output != "" {
-		detail += fmt.Sprintf("\noutput (last %d KiB):\n%s", hookOutputTailBytes/1024, output)
-	}
-
-	if e.Err != nil {
-		return fmt.Sprintf("%s: %s: %v%s", ErrHookFailed, e.Hook, e.Err, detail)
-	}
-	return fmt.Sprintf("%s: %s exited with status %d%s", ErrHookFailed, e.Hook, e.ExitCode, detail)
+	return fmt.Sprintf("%s: %s (exit status %d)", ErrHookFailed, e.Hook, e.ExitCode)
 }
 
 func (e *HookError) Unwrap() error {
@@ -387,14 +343,6 @@ func (e *HookError) Unwrap() error {
 
 func (e *HookError) Is(target error) bool {
 	return target == ErrHookFailed
-}
-
-type CommandError struct {
-	Command  string
-	Args     []string
-	ExitCode int
-	Output   string
-	Err      error
 }
 
 type workspaceRemovalError struct {
@@ -441,14 +389,6 @@ func (e *workspaceRemovalError) WorkspacePath() string {
 
 func (e *workspaceRemovalError) Remediation() string {
 	return e.remediation
-}
-
-func (e *CommandError) Error() string {
-	return fmt.Sprintf("%s %s failed: %v", e.Command, strings.Join(e.Args, " "), e.Err)
-}
-
-func (e *CommandError) Unwrap() error {
-	return e.Err
 }
 
 func IsMissingWorkspaceError(err error) bool {
@@ -571,7 +511,11 @@ func newLocalGitContext(ctx context.Context, opts LocalGitOptions, policy *commi
 			return nil, err
 		}
 	}
-	logger.Info("runner commit policy", "identity", commits.report.Identity, "signing", commits.report.Signing)
+	logger.Info("runner commit policy", "identity", commits.Report.Identity, "signing", commits.Report.Signing)
+	scan := workspaceProcessIDs
+	if opts.ProcessSource != nil {
+		scan = workspaceProcessScanner(opts.ProcessSource)
+	}
 	return &LocalGit{
 		uses:               &workspaceUses{},
 		cleanupInventory:   &cleanupInventoryScanner{},
@@ -583,7 +527,7 @@ func newLocalGitContext(ctx context.Context, opts LocalGitOptions, policy *commi
 		hooks:              hooks,
 		logger:             logger,
 		removeOwnedPath:    removeWorkspacePath,
-		scanWorkspacePaths: workspaceProcessIDs,
+		scanWorkspacePaths: scan,
 	}, nil
 }
 
@@ -594,7 +538,7 @@ func newSourceOperationLock() *sourceOperationLock {
 }
 
 func ResolveRetainedRoot(ctx context.Context, sourceRoot, fallback string) (string, error) {
-	output, err := runGitAt(ctx, sourceRoot, "worktree", "list", "--porcelain", "-z")
+	output, err := readGitAt(ctx, sourceRoot, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return "", withCommandOutput(err)
 	}
@@ -651,16 +595,129 @@ func (l *sourceOperationLock) acquire(ctx context.Context) (func(), error) {
 	}
 }
 
+func (l *LocalGit) ProjectSourcePath() string {
+	return l.sourceRoot
+}
+
 func (l *LocalGit) acquireSourceOperation(ctx context.Context) (func(), error) {
-	key := l.sourceRoot
-	if key != "" {
-		commonDir, err := gitCommonDir(ctx, key)
-		if err != nil {
-			return nil, fmt.Errorf("source git common dir: %w", err)
-		}
-		key = commonDir
+	if l.sourceRoot == "" {
+		return sourceOperationLockFor("").acquire(ctx)
 	}
-	return sourceOperationLockFor(key).acquire(ctx)
+	return AcquireGitCommonDirLock(ctx, l.sourceRoot)
+}
+
+func AcquireGitCommonDirLock(ctx context.Context, dir string) (func(), error) {
+	commonDir, err := gitCommonDir(ctx, dir)
+	if err != nil {
+		return nil, fmt.Errorf("source git common dir: %w", err)
+	}
+	return sourceOperationLockFor(commonDir).acquire(ctx)
+}
+
+func AcquireGitCommonDirLockForPath(ctx context.Context, commonDir string) (func(), error) {
+	resolved, err := canonicalExistingPath(commonDir)
+	if err != nil {
+		return nil, fmt.Errorf("source git common dir: %w", err)
+	}
+	return sourceOperationLockFor(resolved).acquire(ctx)
+}
+
+type worktreeOperationLock struct {
+	permit chan struct{}
+	refs   int
+}
+
+var worktreeOperationLocks = struct {
+	sync.Mutex
+	byPath map[string]*worktreeOperationLock
+}{byPath: map[string]*worktreeOperationLock{}}
+
+type worktreeOperationHeldKey string
+
+func withHeldWorktreeOperation(ctx context.Context, path string) context.Context {
+	return context.WithValue(ctx, worktreeOperationHeldKey(worktreeOperationKey(path)), struct{}{})
+}
+
+func worktreeOperationHeld(ctx context.Context, path string) bool {
+	return ctx != nil && ctx.Value(worktreeOperationHeldKey(worktreeOperationKey(path))) != nil
+}
+
+func worktreeOperationKey(path string) string {
+	cleaned := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return filepath.Clean(resolved)
+	}
+	if parent, err := filepath.EvalSymlinks(filepath.Dir(cleaned)); err == nil {
+		return filepath.Join(filepath.Clean(parent), filepath.Base(cleaned))
+	}
+	return cleaned
+}
+
+func acquireWorktreeOperation(ctx context.Context, path string) (func(), error) {
+	key := worktreeOperationKey(path)
+	worktreeOperationLocks.Lock()
+	lock, ok := worktreeOperationLocks.byPath[key]
+	if !ok {
+		lock = &worktreeOperationLock{permit: make(chan struct{}, 1)}
+		lock.permit <- struct{}{}
+		worktreeOperationLocks.byPath[key] = lock
+	}
+	lock.refs++
+	worktreeOperationLocks.Unlock()
+
+	releaseRef := func() {
+		worktreeOperationLocks.Lock()
+		lock.refs--
+		if lock.refs == 0 && worktreeOperationLocks.byPath[key] == lock {
+			delete(worktreeOperationLocks.byPath, key)
+		}
+		worktreeOperationLocks.Unlock()
+	}
+
+	select {
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
+	case <-lock.permit:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				lock.permit <- struct{}{}
+				releaseRef()
+			})
+		}, nil
+	}
+}
+
+func tryAcquireWorktreeOperation(path string) (func(), bool) {
+	key := worktreeOperationKey(path)
+	worktreeOperationLocks.Lock()
+	lock, ok := worktreeOperationLocks.byPath[key]
+	if !ok {
+		lock = &worktreeOperationLock{permit: make(chan struct{}, 1)}
+		lock.permit <- struct{}{}
+		worktreeOperationLocks.byPath[key] = lock
+	}
+	select {
+	case <-lock.permit:
+		lock.refs++
+		worktreeOperationLocks.Unlock()
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				lock.permit <- struct{}{}
+				worktreeOperationLocks.Lock()
+				lock.refs--
+				if lock.refs == 0 && worktreeOperationLocks.byPath[key] == lock {
+					delete(worktreeOperationLocks.byPath, key)
+				}
+				worktreeOperationLocks.Unlock()
+			})
+		}, true
+	default:
+		worktreeOperationLocks.Unlock()
+		return nil, false
+	}
 }
 
 func SafeKey(identifier string) string {
@@ -712,14 +769,80 @@ func (l *LocalGit) Create(ctx context.Context, issue Issue) (result Info, return
 	if err != nil {
 		return Info{}, err
 	}
-	if issue.Source != nil {
-		release, err := l.acquireSourceOperation(ctx)
+	releaseWorktree, err := acquireWorktreeOperation(ctx, info.Path)
+	if err != nil {
+		return Info{}, err
+	}
+	worktreeReleased := false
+	releaseWorktreeNow := func() {
+		if !worktreeReleased {
+			worktreeReleased = true
+			releaseWorktree()
+		}
+	}
+	defer releaseWorktreeNow()
+	if retry, err := l.uses.CheckWorkspaceSetup(l.root, info.Path); err != nil {
+		if retry {
+			err = l.preserveFailedWorkspace(ctx, info.Path, err)
+		}
+		return Info{}, err
+	}
+	if issue.Landing != nil && issue.RetainedLanding {
+		target := *issue.Landing
+		if target.Repository == "" || !validLandingHead(target.HeadSHA) {
+			return Info{}, refuse(LandRefusalMissingHead, "retained landing requires an exact repository and head")
+		}
+		if err := l.verifyLandingWorktree(ctx, info, issue, target); err != nil {
+			return Info{}, err
+		}
+		head, err := l.Head(ctx, info, issue)
 		if err != nil {
 			return Info{}, err
 		}
-		err = l.importChangeSource(ctx, issue.Source)
-		release()
-		if err != nil {
+		if head != target.HeadSHA {
+			return Info{}, refuse(LandRefusalHeadMoved, "the retained item worktree differs from the reviewed head")
+		}
+		return info, nil
+	}
+	if issue.VerifyPhaseBranch {
+		if issue.RetainPhaseCheckout {
+			_, err := l.Existing(issue)
+			switch {
+			case err == nil:
+				if err := l.verifyRetainedItemPhaseCheckout(ctx, info, issue); err != nil {
+					return Info{}, err
+				}
+				if receipt := issue.PhaseSource; receipt != nil {
+					if !validItemPhaseReceipt(info, receipt) {
+						return Info{}, ErrItemPhaseSource
+					}
+					info.PhaseRemoteHead = &receipt.HeadSHA
+				}
+				return info, l.recordCleanupOwnership(ctx, info, issue, true)
+			case !errors.Is(err, ErrMissingWorkspace):
+				return Info{}, err
+			}
+		}
+		if err := l.recoverItemPhaseBranch(ctx, &info, issue); err != nil {
+			return Info{}, err
+		}
+		issue.FreshCheckout = true
+	}
+
+	localHead, err := l.verifiedLocalCheckpointHead(ctx, info, issue)
+	if err != nil {
+		return Info{}, err
+	}
+	if localHead != "" && issue.VerifyPhaseBranch && info.RecoveredPhase.HeadSHA == "" {
+		_, err := l.Existing(issue)
+		if err == nil {
+			issue.FreshCheckout = false
+		} else if !errors.Is(err, ErrMissingWorkspace) {
+			return Info{}, err
+		}
+	}
+	if issue.Source != nil {
+		if err := l.importWorkspaceChangeSource(ctx, issue); err != nil {
 			return Info{}, err
 		}
 	}
@@ -735,30 +858,37 @@ func (l *LocalGit) Create(ctx context.Context, issue Issue) (result Info, return
 			return Info{}, err
 		}
 	}
-	if issue.Checkpoint != nil {
-		checkpoint := *issue.Checkpoint
+	if ref := cmp.Or(issue.Checkpoint, issue.RetainedCheckpoint); ref != nil {
+		checkpoint := *ref
+		if issue.AttemptWorkspace.Key() != "" && !ownsCheckpointRef(issue, checkpoint.Ref) {
+			return Info{}, fmt.Errorf("%w: checkpoint belongs to another attempt", ErrCheckpointUnsafe)
+		}
 		release, err := l.acquireSourceOperation(ctx)
 		if err != nil {
 			return Info{}, err
 		}
 		err = l.fetchCheckpointRef(ctx, &checkpoint)
 		release()
+		if err == nil && issue.Source != nil && checkpoint.HeadSHA != issue.Source.Version.HeadSHA {
+			err = fmt.Errorf("%w: checkpoint differs from the selected Change head", ErrCheckpointUnsafe)
+		}
 		if err != nil {
-			return Info{}, err
-		}
-		if err := l.bindCheckpointBranch(issue, info, &checkpoint); err != nil {
-			return Info{}, err
-		}
-		issue.Checkpoint, issue.FreshCheckout = &checkpoint, true
-		exists, isDir, err := pathExists(info.Path)
-		if err != nil {
-			return Info{}, err
-		}
-		if exists && isDir && l.isSourceWorktree(ctx, info.Path) && checkpointMatches(ctx, info.Path, &checkpoint) {
-			issue.Checkpoint, issue.FreshCheckout = nil, false
+			if issue.RequireCheckpoint || ctx.Err() != nil {
+				return Info{}, err
+			}
+			issue.Checkpoint, issue.FreshCheckout = nil, true
+		} else {
+			retainProgress := issue.Checkpoint == nil
+			if _, isDir, err := pathExists(info.Path); err != nil {
+				return Info{}, err
+			} else if !issue.FreshCheckout && isDir && l.isSourceWorktree(ctx, info.Path) && (retainProgress || checkpointMatches(ctx, info.Path, &checkpoint)) {
+				issue.Checkpoint = nil
+			} else {
+				issue.Checkpoint, issue.FreshCheckout = &checkpoint, true
+			}
 		}
 	}
-	if issue.NativeRework && !issue.FreshCheckout {
+	if issue.NativeRework && !issue.FreshCheckout && issue.PhaseSource == nil {
 		exists, isDir, err := pathExists(info.Path)
 		if err != nil {
 			return Info{}, err
@@ -769,17 +899,31 @@ func (l *LocalGit) Create(ctx context.Context, issue Issue) (result Info, return
 				return Info{}, err
 			}
 			_, err = l.verifyReworkBranch(ctx, info, issue)
+			if err == nil && issue.PinStartHead {
+				ref := "HEAD"
+				if issue.Source != nil {
+					ref = issue.Source.Version.HeadSHA
+				} else if issue.VerifyPhaseBranch {
+					ref, err = l.newBranchBaseRef(ctx)
+				} else if info.PublicationBranch != "" {
+					ref, err = l.newBranchStartRef(ctx, info.PublishBranch())
+				}
+				if err == nil {
+					info.StartHeadSHA, err = l.resolveWorktreeStartHead(ctx, ref)
+				}
+			}
 			release()
 			if err != nil {
 				return Info{}, err
 			}
+			releaseWorktreeNow()
 			created, err := l.prepareChangeSourceWorktree(ctx, info, issue)
 			if err != nil {
 				return Info{}, err
 			}
 			info.Created = created
 			if created {
-				if err := l.runHook(ctx, "after_create", l.hooks.AfterCreate, info, issue); err != nil {
+				if err := l.runAfterCreate(ctx, info, issue); err != nil {
 					return Info{}, l.preserveFailedWorkspace(ctx, info.Path, err)
 				}
 			}
@@ -804,11 +948,25 @@ func (l *LocalGit) Create(ctx context.Context, issue Issue) (result Info, return
 		if issue.Checkpoint != nil {
 			head = issue.Checkpoint.HeadSHA
 		}
-		created, err = l.createWorktree(ctx, info.Path, info.Branch, issue.FreshCheckout, head)
+		if localHead != "" {
+			head = localHead
+		}
+		if receipt := issue.PhaseSource; receipt != nil {
+			if !issue.VerifyPhaseBranch {
+				if err := l.fetchItemPhase(ctx, info, issue, PhaseSource{Branch: receipt.Branch, HeadSHA: receipt.HeadSHA, TreeSHA: receipt.TreeSHA}); err != nil {
+					return Info{}, err
+				}
+			}
+			head = receipt.HeadSHA
+		}
+		head = cmp.Or(info.RecoveredPhase.HeadSHA, head)
+		created, err = l.createWorktree(ctx, &info, issue, head)
 	}
+	preservationAttempted := false
 	if issue.Landing != nil && created {
 		defer func() {
-			if returnErr != nil {
+			if returnErr != nil && !preservationAttempted {
+				l.uses.SetSetupFailed(info.Path, true)
 				returnErr = errors.Join(returnErr, l.CleanupLanding(context.WithoutCancel(ctx), info, issue))
 			}
 		}()
@@ -821,33 +979,46 @@ func (l *LocalGit) Create(ctx context.Context, issue Issue) (result Info, return
 		return Info{}, err
 	}
 	info.Created = created
+	if source := itemPhaseCheckoutSource(info, issue.PhaseSource); source.HeadSHA != "" {
+		if err := phasegit.VerifyCheckout(ctx, info.Path, source.HeadSHA, source.TreeSHA); err != nil {
+			return Info{}, err
+		}
+	}
 	if created {
 		if err := l.validateCreatedWorktree(ctx, info.Path); err != nil {
+			preservationAttempted = true
 			return Info{}, l.preserveFailedWorkspace(ctx, info.Path, err)
 		}
 	}
 	if issue.Checkpoint != nil {
-		observed, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
+		observed, err := readGitAt(ctx, info.Path, "rev-parse", "HEAD")
 		if err != nil || strings.TrimSpace(observed) != issue.Checkpoint.HeadSHA {
 			return Info{}, errors.Join(fmt.Errorf("restored worktree head differs from checkpoint %s", issue.Checkpoint.Ref), err)
 		}
 		if err := restoreCheckpointTree(ctx, info.Path, issue.Checkpoint); err != nil {
 			return Info{}, err
 		}
+		releaseWorktreeNow()
 	} else {
+		releaseWorktreeNow()
 		restored, err := l.prepareChangeSourceWorktree(ctx, info, issue)
 		if err != nil {
 			return Info{}, err
 		}
-		created = created || restored
-		info.Created = created
+		info.Created = created || restored
+	}
+	if issue.LocalCheckpoint != nil {
+		if err := l.verifyLocalCheckpoint(ctx, info, issue); err != nil {
+			return Info{}, err
+		}
 	}
 	if err := l.recordCleanupOwnership(ctx, info, issue, true); err != nil {
 		return Info{}, err
 	}
 
-	if created {
-		if err := l.runHook(ctx, "after_create", l.hooks.AfterCreate, info, issue); err != nil {
+	if info.Created {
+		if err := l.runAfterCreate(ctx, info, issue); err != nil {
+			preservationAttempted = true
 			return Info{}, l.preserveFailedWorkspace(ctx, info.Path, err)
 		}
 	}
@@ -855,33 +1026,59 @@ func (l *LocalGit) Create(ctx context.Context, issue Issue) (result Info, return
 	return info, nil
 }
 
-func (l *LocalGit) createWorktree(ctx context.Context, path string, branch string, fresh bool, sourceHead ...string) (bool, error) {
+func (l *LocalGit) runAfterCreate(ctx context.Context, info Info, issue Issue) error {
+	return hookproc.RunWorkspaceSetup(ctx, l.root, info.Path, l.hooks.AfterCreate, func(ctx context.Context) error {
+		return l.runHook(ctx, "after_create", l.hooks.AfterCreate, info, issue)
+	})
+}
+
+func (l *LocalGit) createWorktree(ctx context.Context, info *Info, issue Issue, baseRef string) (bool, error) {
 	l.createMu.Lock()
 	defer l.createMu.Unlock()
-	baseRef := "HEAD"
-	if len(sourceHead) > 0 {
-		baseRef = sourceHead[0]
-	}
 	release, err := l.acquireSourceOperation(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer release()
-	if fresh {
-		if err := l.releaseBranchHolders(ctx, branch, path); err != nil {
-			return false, err
+	path, branch := info.Path, info.Branch
+	exists, _, err := pathExists(path)
+	if err != nil {
+		return false, err
+	}
+	if baseRef == "HEAD" {
+		switch {
+		case issue.VerifyPhaseBranch || issue.FreshCheckout && issue.PinStartHead:
+			baseRef, err = l.newBranchBaseRef(ctx)
+			if err == nil {
+				baseRef, err = l.resolveWorktreeStartHead(ctx, baseRef)
+			}
+		case issue.FreshCheckout || (!exists || issue.PinStartHead) && info.PublicationBranch != "":
+			baseRef, err = l.newBranchStartRef(ctx, info.PublishBranch())
 		}
-		base, err := l.newBranchStartRef(ctx, branch)
 		if err != nil {
 			return false, err
 		}
-		if baseRef == "HEAD" {
-			baseRef = base
-		}
-		if exists, _, err := pathExists(path); err != nil {
+	}
+	if issue.PinStartHead {
+		info.StartHeadSHA, err = l.resolveWorktreeStartHead(ctx, baseRef)
+		if err != nil {
 			return false, err
-		} else if exists {
-			if _, err := l.quarantineWorktree(ctx, path); err != nil {
+		}
+		baseRef = info.StartHeadSHA
+	}
+	if issue.FreshCheckout {
+		if scope, _ := splitCheckoutIssueKey(info.Key); scope == "" {
+			if err := l.releaseBranchHolders(ctx, branch, path); err != nil {
+				return false, err
+			}
+		}
+		if exists {
+			if issue.AttemptWorkspace.Key() != "" {
+				if err := l.checkWorkspaceCleanup(ctx, *info, issue); err != nil {
+					return false, err
+				}
+			}
+			if err := l.removeWorktreeForce(ctx, path); err != nil {
 				return false, err
 			}
 		}
@@ -894,12 +1091,27 @@ func (l *LocalGit) createWorktree(ctx context.Context, path string, branch strin
 	return l.ensureWorktree(ctx, path, branch, baseRef)
 }
 
+func (l *LocalGit) resolveWorktreeStartHead(ctx context.Context, ref string) (string, error) {
+	head, err := readGitAt(ctx, l.sourceRoot, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace start commit: %w", withCommandOutput(err))
+	}
+	return strings.TrimSpace(head), nil
+}
+
 func (l *LocalGit) Cleanup(ctx context.Context, identifier string) error {
 	_, err := l.CleanupIssue(ctx, Issue{Identifier: identifier})
 	return err
 }
 
 func (l *LocalGit) CleanupIssue(ctx context.Context, issue Issue) (CleanupResult, error) {
+	scope := issue.AttemptWorkspace.Key()
+	if issue.AttemptWorkspace != (AttemptWorkspace{}) && scope == "" {
+		return CleanupResult{}, fmt.Errorf("%w: cleanup requires an exact attempt", ErrWorkspacePreserved)
+	}
+	if nativeProjectID(issue) != "" && scope == "" && !issue.WorkspaceSession {
+		return CleanupResult{}, nil
+	}
 	info, err := l.infoForIssue(issue)
 	if err != nil {
 		return CleanupResult{}, err
@@ -915,7 +1127,16 @@ func (l *LocalGit) CleanupIssue(ctx context.Context, issue Issue) (CleanupResult
 	}
 	for _, record := range inventory.records {
 		review := record.issue()
-		if review.ReviewVersionID == "" || review.ID != "" && review.ID != issue.ID || review.Identifier != issue.Identifier || nativeProjectID(issue) == "" && review.ProjectID != issue.ProjectID {
+		if record.requiresAttemptOwner() {
+			var matched bool
+			review, matched = record.attemptIssue(issue)
+			if !matched {
+				continue
+			}
+		} else if scope != "" || review.ProjectID != issue.ProjectID || review.ID != "" && review.ID != issue.ID {
+			continue
+		}
+		if review.ReviewVersionID == "" || review.Identifier != issue.Identifier {
 			continue
 		}
 		review.Terminal = issue.Terminal
@@ -932,7 +1153,7 @@ func (l *LocalGit) CleanupIssue(ctx context.Context, issue Issue) (CleanupResult
 
 func (l *LocalGit) cleanupWorkspace(ctx context.Context, info Info, issue Issue) (CleanupResult, error) {
 	result := CleanupResult{Path: info.Path}
-	release, ok := l.uses.cleanup(info.Path)
+	release, ok := l.uses.TryCleanup(info.Path)
 	if !ok {
 		return result, fmt.Errorf("%w: workspace in use", ErrWorkspacePreserved)
 	}
@@ -959,6 +1180,9 @@ func (l *LocalGit) cleanupWorkspace(ctx context.Context, info Info, issue Issue)
 		return result, err
 	}
 	if !exists {
+		if err := l.uses.Stop(ctx, info.Path); err != nil {
+			return result, err
+		}
 		_, pruneErr := l.runGit(ctx, "worktree", "prune")
 		if pruneErr != nil {
 			return result, pruneErr
@@ -974,15 +1198,21 @@ func (l *LocalGit) cleanupWorkspace(ctx context.Context, info Info, issue Issue)
 			return result, err
 		}
 		l.deleteCheckpointRef(ctx, issue)
-		return result, nil
+		l.uses.SetSetupFailed(info.Path, false)
+		return result, hookproc.ClearWorkspaceSetupPending(l.root, info.Path)
 	}
-	result.Processes = reapWorkspaceProcesses(ctx, info.Path, l.logger)
+	if err := errors.Join(l.uses.CheckRemoval(ctx, info.Path), l.uses.CheckWorkspaceSetupRemoval(l.root, info.Path)); err != nil {
+		return result, err
+	}
+	var hookErr error
 	if isDir && l.isSourceWorktree(ctx, info.Path) {
-		if err := l.runHook(ctx, "before_remove", l.hooks.BeforeRemove, info, issue); err != nil {
-			l.logger.Warn("workspace before_remove hook failed", slog.String("path", info.Path), slog.Any("error", err))
-		}
+		hookErr = l.runHook(ctx, "before_remove", l.hooks.BeforeRemove, info, issue)
 	}
 
+	result.Processes, err = l.uses.Reap(ctx, info.Path)
+	if hookErr != nil || err != nil {
+		return result, errors.Join(hookErr, err)
+	}
 	if err := l.beginWorkspaceCleanup(ctx, info, issue, isDir); err != nil {
 		return result, err
 	}
@@ -1004,7 +1234,8 @@ func (l *LocalGit) cleanupWorkspace(ctx context.Context, info Info, issue Issue)
 		return result, err
 	}
 	l.deleteCheckpointRef(ctx, issue)
-	return result, nil
+	l.uses.SetSetupFailed(info.Path, false)
+	return result, hookproc.ClearWorkspaceSetupPending(l.root, info.Path)
 }
 
 func (l *LocalGit) BeforeRun(ctx context.Context, info Info, issue Issue) error {
@@ -1027,12 +1258,18 @@ func (l *LocalGit) AfterRun(ctx context.Context, info Info, issue Issue) {
 }
 
 func (l *LocalGit) infoForIssue(issue Issue) (Info, error) {
-	key := issueKey(issue)
+	if issue.AttemptWorkspace != (AttemptWorkspace{}) && issue.AttemptWorkspace.Key() == "" {
+		return Info{}, errors.New("workspace requires an exact attempt")
+	}
+	key := workspaceIssueKey(issue)
+	if !issue.AttemptWorkspace.permitsCheckout(key) {
+		return Info{}, ErrMissingWorkspace
+	}
 	path, err := l.workspacePathForIssue(issue, key)
 	if err != nil {
 		return Info{}, err
 	}
-	return Info{Path: path, Key: key, Branch: l.branchName(issue, key)}, nil
+	return Info{Path: path, Key: key, Branch: l.branchName(issue, key), PublicationBranch: l.publicationBranch(issue, key)}, nil
 }
 
 // Existing reports the worktree this backend keeps for issue without creating
@@ -1081,9 +1318,28 @@ func (l *LocalGit) BranchHold(ctx context.Context, issue Issue) (BranchHold, boo
 }
 
 func (l *LocalGit) normalizeInfo(info Info, issue Issue) (Info, error) {
+	if !issue.AttemptWorkspace.permitsCheckout(info.Key) || !issue.AttemptWorkspace.permitsCheckout(filepath.Base(info.Path)) {
+		return Info{}, ErrMissingWorkspace
+	}
+	if issue.AttemptWorkspace != (AttemptWorkspace{}) {
+		expected, err := l.infoForIssue(issue)
+		if err != nil {
+			return Info{}, err
+		}
+		if info.Key != "" && info.Key != expected.Key || info.Path != "" && info.Path != expected.Path && info.Path != issue.preparedValidationPath {
+			return Info{}, ErrMissingWorkspace
+		}
+		if info.Branch != "" && info.Branch != expected.Branch || info.PublicationBranch != "" && info.PublicationBranch != expected.PublicationBranch {
+			return Info{}, ErrMissingWorkspace
+		}
+	}
 	key := info.Key
 	if key == "" {
-		key = issueKey(issue)
+		defaultInfo, err := l.infoForIssue(issue)
+		if err != nil {
+			return Info{}, err
+		}
+		key = defaultInfo.Key
 	}
 	path := info.Path
 	if path == "" {
@@ -1107,6 +1363,9 @@ func (l *LocalGit) normalizeInfo(info Info, issue Issue) (Info, error) {
 	info.Path = path
 	info.Key = key
 	info.Branch = branch
+	if info.PublicationBranch == "" {
+		info.PublicationBranch = l.publicationBranch(issue, key)
+	}
 	return info, nil
 }
 
@@ -1114,8 +1373,12 @@ func (l *LocalGit) workspacePath(key string) (string, error) {
 	return validateWorkspacePath(l.root, filepath.Join(l.root, key))
 }
 
+func (issue Issue) usesVersionLandingCheckout() bool {
+	return issue.Landing != nil && !issue.RetainedLanding && (!issue.Landing.Native || issue.AttemptWorkspace.Key() == "")
+}
+
 func (l *LocalGit) workspacePathForIssue(issue Issue, key string) (string, error) {
-	if issue.Landing == nil {
+	if !issue.usesVersionLandingCheckout() {
 		return l.workspacePath(key)
 	}
 	if !validLandingHead(issue.Landing.HeadSHA) {
@@ -1128,7 +1391,7 @@ func (l *LocalGit) branchName(issue Issue, key string) string {
 	if !l.autoBranch {
 		return ""
 	}
-	if issue.Landing != nil {
+	if issue.usesVersionLandingCheckout() {
 		return autoBranchPrefix + "landing/" + strings.ToLower(key) + "/" + issue.Landing.HeadSHA
 	}
 	if issue.WorkspaceSession {
@@ -1138,10 +1401,21 @@ func (l *LocalGit) branchName(issue Issue, key string) string {
 		digest := sha256.Sum256([]byte(l.root))
 		return fmt.Sprintf("%s%s-%x", autoBranchPrefix, strings.ToLower(key), digest[:6])
 	}
-	if strings.TrimSpace(issue.BranchName) != "" {
+	if scope, _ := splitCheckoutIssueKey(key); scope == "" && strings.TrimSpace(issue.BranchName) != "" {
 		return strings.TrimSpace(issue.BranchName)
 	}
 	return autoBranchPrefix + strings.ToLower(key)
+}
+
+func (l *LocalGit) publicationBranch(issue Issue, key string) string {
+	if issue.finalizationBranch != "" {
+		return issue.finalizationBranch
+	}
+	scope, _ := splitCheckoutIssueKey(key)
+	if scope == "" || !l.autoBranch || issue.usesVersionLandingCheckout() || issue.WorkspaceSession || issue.ReviewVersionID != "" {
+		return ""
+	}
+	return l.branchName(issue, issueKey(issue))
 }
 
 func (l *LocalGit) ensureWorktree(ctx context.Context, path string, branch string, baseRef string) (bool, error) {
@@ -1182,15 +1456,23 @@ func (l *LocalGit) ensureWorktree(ctx context.Context, path string, branch strin
 			}
 		}
 		if exists {
+			if err := l.uses.Stop(ctx, path); err != nil {
+				return false, err
+			}
 			if err := removeWorkspacePath(l.root, path); err != nil {
 				return false, fmt.Errorf("remove stale workspace path: %w", err)
 			}
 		}
+	} else if err := l.uses.Stop(ctx, path); err != nil {
+		return false, err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return false, fmt.Errorf("create workspace parent: %w", err)
 	}
 
+	if err := hookproc.MarkWorkspaceSetupPending(l.root, path, l.hooks.AfterCreate); err != nil {
+		return false, err
+	}
 	if l.autoBranch {
 		if err := l.addBranchedWorktree(ctx, path, branch, baseRef); err != nil {
 			return false, &worktreeCreationError{err: err}
@@ -1239,7 +1521,7 @@ func (l *LocalGit) validateCreatedWorktree(ctx context.Context, path string) err
 }
 
 func (l *LocalGit) sourceWorktreeRegistered(ctx context.Context, path string) (bool, error) {
-	output, err := l.runGit(ctx, "worktree", "list", "--porcelain", "-z")
+	output, err := readGitAt(ctx, l.sourceRoot, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return false, withCommandOutput(err)
 	}
@@ -1286,12 +1568,15 @@ func (l *LocalGit) addBranchedWorktree(ctx context.Context, path string, branch 
 			return err
 		}
 
-		baseRef, err := l.newBranchStartRef(ctx, branch)
-		if err != nil {
-			return err
-		}
-		if len(sourceHead) > 0 && sourceHead[0] != "HEAD" {
+		baseRef := "HEAD"
+		if len(sourceHead) > 0 {
 			baseRef = sourceHead[0]
+		}
+		if baseRef == "HEAD" {
+			baseRef, err = l.newBranchStartRef(ctx, branch)
+			if err != nil {
+				return err
+			}
 		}
 		_, err = l.runGit(ctx, "worktree", "add", "-b", branch, path, baseRef)
 		return err
@@ -1299,7 +1584,7 @@ func (l *LocalGit) addBranchedWorktree(ctx context.Context, path string, branch 
 }
 
 func (l *LocalGit) branchWorktreePath(ctx context.Context, branch string, targetPath string) (string, bool, error) {
-	output, err := l.runGit(ctx, "worktree", "list", "--porcelain", "-z")
+	output, err := readGitAt(ctx, l.sourceRoot, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return "", false, withCommandOutput(err)
 	}
@@ -1323,7 +1608,7 @@ func (l *LocalGit) releaseBranchHolders(ctx context.Context, branch string, targ
 	if _, err := l.runGit(ctx, "worktree", "prune"); err != nil {
 		return fmt.Errorf("prune worktrees before releasing %s: %w", branch, withCommandOutput(err))
 	}
-	output, err := l.runGit(ctx, "worktree", "list", "--porcelain", "-z")
+	output, err := readGitAt(ctx, l.sourceRoot, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return withCommandOutput(err)
 	}
@@ -1351,23 +1636,33 @@ func (l *LocalGit) releaseBranchHolders(ctx context.Context, branch string, targ
 		}
 	}
 	for _, h := range holders {
+		if !h.rebasing && !h.attached {
+			continue
+		}
+		releaseHolder, ok := tryAcquireWorktreeOperation(h.path)
+		if !ok {
+			return fmt.Errorf("%w: branch %s is actively in use at %s", ErrMergeResolutionInvalid, branch, h.path)
+		}
 		if h.rebasing {
 			if _, err := runGitAt(ctx, h.path, "rebase", "--quit"); err != nil {
+				releaseHolder()
 				return fmt.Errorf("release %s from interrupted rebase at %s: %w", branch, h.path, withCommandOutput(err))
 			}
 		}
 		if h.attached {
 			if _, err := runGitAt(ctx, h.path, "checkout", "--detach", "--quiet"); err != nil {
+				releaseHolder()
 				return fmt.Errorf("release %s from worktree %s: %w", branch, h.path, withCommandOutput(err))
 			}
 		}
+		releaseHolder()
 	}
 	return nil
 }
 
 func worktreeRebasingRef(ctx context.Context, path string) string {
 	for _, state := range []string{"rebase-merge/head-name", "rebase-apply/head-name"} {
-		location, err := runGitAt(ctx, path, "rev-parse", "--git-path", state)
+		location, err := readGitAt(ctx, path, "rev-parse", "--git-path", state)
 		if err != nil {
 			return ""
 		}
@@ -1467,7 +1762,7 @@ func (l *LocalGit) newBranchBaseRef(ctx context.Context) (string, error) {
 }
 
 func (l *LocalGit) gitRemotes(ctx context.Context) (string, error) {
-	return runGitAtWithEnvCapture(ctx, l.sourceRoot, nil, true, "remote")
+	return readGitAt(ctx, l.sourceRoot, "remote")
 }
 
 func stringListContains(list string, want string) bool {
@@ -1485,7 +1780,7 @@ func (l *LocalGit) workspaceOnExpectedBranch(ctx context.Context, path string, b
 		return true, "", nil
 	}
 
-	output, err := runGitAt(ctx, path, "branch", "--show-current")
+	output, err := readGitAt(ctx, path, "branch", "--show-current")
 	if err != nil {
 		return false, "", fmt.Errorf("inspect workspace branch: %w", err)
 	}
@@ -1494,275 +1789,97 @@ func (l *LocalGit) workspaceOnExpectedBranch(ctx context.Context, path string, b
 }
 
 func (l *LocalGit) recoverStaleSourceWorktree(ctx context.Context, path string, currentBranch string, expectedBranch string) error {
-	dirty, err := l.worktreeHasChanges(ctx, path)
-	if err != nil {
-		return fmt.Errorf("inspect stale workspace changes for branch %q, want %q: %w", currentBranch, expectedBranch, err)
-	}
-	unreferencedDetachedHead, err := l.unreferencedDetachedHead(ctx, path, currentBranch)
-	if err != nil {
-		return fmt.Errorf("inspect detached workspace HEAD for branch %q, want %q: %w", currentBranch, expectedBranch, err)
-	}
-	if dirty || unreferencedDetachedHead {
-		quarantinePath, err := l.quarantineWorktree(ctx, path)
-		if err != nil {
-			reason := "has uncommitted changes"
-			if unreferencedDetachedHead {
-				reason = "has a detached HEAD commit that is not reachable from a ref"
-			}
-			return fmt.Errorf("workspace path is on branch %q, want %q and %s; preserve it by moving or cleaning %s: %w", currentBranch, expectedBranch, reason, path, err)
-		}
-		quarantineCount, countErr := l.quarantineWorkspaceCount(path)
-		if countErr != nil {
-			l.logger.Warn(
-				"workspace quarantine count failed",
-				slog.String("path", path),
-				slog.String("quarantine_path", quarantinePath),
-				slog.Any("error", countErr),
-			)
-		}
-		l.logger.Warn(
-			"quarantined stale workspace",
-			slog.String("path", path),
-			slog.String("quarantine_path", quarantinePath),
-			slog.Int("quarantine_count", quarantineCount),
-			slog.String("current_branch", currentBranch),
-			slog.String("expected_branch", expectedBranch),
-			slog.Bool("dirty", dirty),
-			slog.Bool("unreferenced_detached_head", unreferencedDetachedHead),
-		)
-		if quarantineCount > quarantineAccumulationWarningThreshold {
-			l.logger.Error(
-				"workspace quarantine accumulation exceeded threshold",
-				slog.String("path", path),
-				slog.String("quarantine_path", quarantinePath),
-				slog.Int("quarantine_count", quarantineCount),
-				slog.Int("threshold", quarantineAccumulationWarningThreshold),
-			)
-		}
-		return nil
-	}
-
-	if err := l.removeCleanWorktree(ctx, path); err != nil {
-		return fmt.Errorf("recover stale clean workspace on branch %q, want %q: %w", currentBranch, expectedBranch, err)
+	if err := l.removeWorktreeForce(ctx, path); err != nil {
+		return fmt.Errorf("recover stale workspace on branch %q, want %q: %w", currentBranch, expectedBranch, err)
 	}
 	l.logger.Info(
-		"removed stale clean workspace",
+		"removed stale workspace",
 		slog.String("path", path),
 		slog.String("current_branch", currentBranch),
 		slog.String("expected_branch", expectedBranch),
-		slog.Bool("dirty", false),
 	)
 	return nil
 }
 
 func (l *LocalGit) worktreeHasChanges(ctx context.Context, path string) (bool, error) {
-	output, err := runGitAt(ctx, path, "status", "--porcelain", "--untracked-files=all")
+	output, err := readGitAt(ctx, path, "status", "--porcelain", "--untracked-files=all")
 	if err != nil {
 		return false, fmt.Errorf("inspect workspace status: %w", err)
 	}
 	return strings.TrimSpace(output) != "", nil
 }
 
-func (l *LocalGit) unreferencedDetachedHead(ctx context.Context, path string, currentBranch string) (bool, error) {
-	if strings.TrimSpace(currentBranch) != "" {
-		return false, nil
-	}
-	output, err := runGitAt(ctx, path, "for-each-ref", "--contains", "HEAD", "--format=%(refname)")
+func (l *LocalGit) removeWorktreeForce(ctx context.Context, path string) error {
+	path, err := validateWorkspacePath(l.root, path)
 	if err != nil {
-		return false, fmt.Errorf("inspect refs containing HEAD: %w", err)
+		return err
 	}
-	return strings.TrimSpace(output) == "", nil
-}
-
-func (l *LocalGit) removeCleanWorktree(ctx context.Context, path string) error {
-	_, err := l.runGit(ctx, "worktree", "remove", path)
-	if err == nil {
-		return nil
-	}
-	removeErr := fmt.Errorf("remove stale clean worktree: %w", err)
-	if cleanupErr := removeWorkspacePath(l.root, path); cleanupErr != nil {
-		return errors.Join(removeErr, fmt.Errorf("remove partially recovered workspace: %w", cleanupErr))
-	}
-	if _, pruneErr := l.runGit(ctx, "worktree", "prune"); pruneErr != nil {
-		return errors.Join(removeErr, fmt.Errorf("prune partially recovered workspace registration: %w", withCommandOutput(pruneErr)))
-	}
-	l.logger.Warn("removed partially recovered clean workspace", slog.String("path", path), slog.Any("git_remove_error", err))
-	return nil
-}
-
-func (l *LocalGit) quarantineWorktree(ctx context.Context, path string) (string, error) {
-	metadata, err := inspectGitMetadata(ctx, path)
-	if err != nil {
-		return "", fmt.Errorf("inspect stale worktree before quarantine: %w", err)
-	}
-	sourceCommon, err := gitCommonDir(ctx, l.sourceRoot)
-	if err != nil {
-		return "", fmt.Errorf("inspect source before quarantine: %w", err)
-	}
-	if metadata.commonDir != sourceCommon {
-		return "", fmt.Errorf("refusing to quarantine worktree not managed by source: %s", path)
-	}
-	quarantinePath, err := l.nextQuarantinePath(path)
-	if err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(filepath.Dir(quarantinePath), 0o700); err != nil {
-		return "", fmt.Errorf("create quarantine parent: %w", err)
-	}
-	if _, err := l.runGit(ctx, "worktree", "move", path, quarantinePath); err != nil {
-		return "", fmt.Errorf("move stale worktree to quarantine: %w", err)
-	}
-	if err := relocateWorktreeAdmin(metadata, quarantinePath); err != nil {
-		if _, rollbackErr := l.runGit(ctx, "worktree", "move", quarantinePath, path); rollbackErr != nil {
-			return "", errors.Join(fmt.Errorf("release quarantined worktree admin name: %w", err), fmt.Errorf("restore stale worktree path: %w", rollbackErr))
+	if !contextHoldsWorkspaceUse(ctx, path) {
+		releaseUse, ok := l.uses.TryCleanup(filepath.Clean(path))
+		if !ok {
+			return fmt.Errorf("%w: workspace %s is in use", ErrWorkspacePreserved, path)
 		}
-		return "", fmt.Errorf("release quarantined worktree admin name: %w", err)
+		defer releaseUse()
 	}
-	if err := detachWorktreeHead(ctx, quarantinePath); err != nil {
-		return quarantinePath, fmt.Errorf("workspace quarantined at %q: %w", quarantinePath, err)
+	releaseSession, ok := openSessions.TryCleanup(filepath.Clean(path))
+	if !ok {
+		return fmt.Errorf("%w: workspace %s has an open session", ErrWorkspacePreserved, path)
 	}
-	return quarantinePath, nil
+	defer releaseSession()
+	exists, isDir, err := pathExists(path)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		if err := l.uses.StopBounded(ctx, path); err != nil {
+			return err
+		}
+		l.uses.SetSetupFailed(path, false)
+		return hookproc.ClearWorkspaceSetupPending(l.root, path)
+	}
+	if !isDir {
+		return fmt.Errorf("%w: refusing to remove non-directory path: %s", ErrWorkspacePreserved, path)
+	}
+	gitDir, linkedWorktree, err := readLinkedWorktreeGitDir(path)
+	if err != nil {
+		return fmt.Errorf("inspect worktree linkage: %w", err)
+	}
+	if !linkedWorktree || !l.isSourceWorktree(ctx, path) {
+		return fmt.Errorf("%w: refusing to remove worktree not managed by source: %s", ErrWorkspacePreserved, path)
+	}
+	if err := l.uses.CheckWorkspaceSetupRemoval(l.root, path); err != nil {
+		return err
+	}
+	if err := l.uses.StopBounded(ctx, path); err != nil {
+		return err
+	}
+	if err := hookproc.MarkWorkspaceSetupRetired(l.root, path); err != nil {
+		return err
+	}
+	if _, err := l.runGit(ctx, "worktree", "remove", "--force", path); err != nil {
+		if _, lockErr := os.Stat(filepath.Join(gitDir, "locked")); lockErr == nil {
+			return fmt.Errorf("remove worktree: %w", err)
+		}
+		if cleanupErr := removeWorkspacePath(l.root, path); cleanupErr != nil {
+			return errors.Join(fmt.Errorf("remove worktree: %w", err), cleanupErr)
+		}
+		if _, pruneErr := l.runGit(ctx, "worktree", "prune"); pruneErr != nil {
+			return errors.Join(fmt.Errorf("remove worktree: %w", err), fmt.Errorf("prune worktree registration: %w", withCommandOutput(pruneErr)))
+		}
+	}
+	l.uses.SetSetupFailed(path, false)
+	return hookproc.ClearWorkspaceSetupPending(l.root, path)
 }
 
 func (l *LocalGit) preserveFailedWorkspace(ctx context.Context, path string, cause error) error {
-	preservationCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedWorkspacePreservationTimeout)
+	l.uses.SetSetupFailed(path, true)
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-
-	quarantinePath, preserved, err := l.quarantineFailedWorkspace(preservationCtx, path)
-	if err != nil {
-		l.logger.Warn(
-			"failed to quarantine workspace failure state",
-			slog.String("path", path),
-			slog.String("quarantine_path", quarantinePath),
-			slog.Bool("preserved", preserved),
-			slog.Any("cause", cause),
-			slog.Any("error", err),
-		)
-		if preserved {
-			return errors.Join(cause, fmt.Errorf("workspace quarantined at %q but failed to release its branch: %w", quarantinePath, err))
-		}
-		return errors.Join(cause, fmt.Errorf("quarantine failed workspace %q: %w", path, err))
+	if err := l.removeWorktreeForce(cleanupCtx, path); err != nil {
+		l.logger.Warn("failed to clean up failed workspace", slog.String("path", path), slog.Any("cause", cause), slog.Any("error", err))
+		return fmt.Errorf("%w; cleanup failed workspace %q: %s", cause, path, err.Error())
 	}
-	if !preserved {
-		return cause
-	}
-
-	quarantineCount, countErr := l.quarantineWorkspaceCount(path)
-	if countErr != nil {
-		l.logger.Warn(
-			"workspace quarantine count failed",
-			slog.String("path", path),
-			slog.String("quarantine_path", quarantinePath),
-			slog.Any("error", countErr),
-		)
-	}
-	l.logger.Warn(
-		"quarantined failed workspace",
-		slog.String("path", path),
-		slog.String("quarantine_path", quarantinePath),
-		slog.Int("quarantine_count", quarantineCount),
-		slog.Any("cause", cause),
-	)
-	if quarantineCount > quarantineAccumulationWarningThreshold {
-		l.logger.Error(
-			"workspace quarantine accumulation exceeded threshold",
-			slog.String("path", path),
-			slog.String("quarantine_path", quarantinePath),
-			slog.Int("quarantine_count", quarantineCount),
-			slog.Int("threshold", quarantineAccumulationWarningThreshold),
-		)
-	}
-	return fmt.Errorf("%w; workspace quarantined at %q", cause, quarantinePath)
-}
-
-func (l *LocalGit) quarantineFailedWorkspace(ctx context.Context, path string) (string, bool, error) {
-	exists, isDir, err := pathExists(path)
-	if err != nil || !exists {
-		return "", false, err
-	}
-	linkedWorktree := false
-	if isDir {
-		_, linkedWorktree, err = readLinkedWorktreeGitDir(path)
-		if err != nil {
-			return "", false, fmt.Errorf("inspect failed workspace linkage: %w", err)
-		}
-	}
-	if isDir && linkedWorktree {
-		quarantinePath, err := l.quarantineWorktree(ctx, path)
-		return quarantinePath, quarantinePath != "", err
-	}
-
-	path, err = validateWorkspacePath(l.root, path)
-	if err != nil {
-		return "", false, err
-	}
-	quarantinePath, err := l.nextQuarantinePath(path)
-	if err != nil {
-		return "", false, err
-	}
-	if err := os.MkdirAll(filepath.Dir(quarantinePath), 0o700); err != nil {
-		return "", false, fmt.Errorf("create quarantine parent: %w", err)
-	}
-	if err := os.Rename(path, quarantinePath); err != nil {
-		return "", false, fmt.Errorf("move failed workspace to quarantine: %w", err)
-	}
-	return quarantinePath, true, nil
-}
-
-func detachWorktreeHead(ctx context.Context, path string) error {
-	// Quit operations rather than aborting them: quarantine must retain the
-	// working files and conflicted index, but rebase metadata holds the branch
-	// even when HEAD is detached.
-	rebasing, err := rebaseInProgress(ctx, path)
-	if err != nil {
-		return fmt.Errorf("inspect quarantined worktree rebase: %w", err)
-	}
-	if rebasing {
-		command := "rebase"
-		// git am shares rebase-apply, but requires its own quit command.
-		applying, err := gitPathFor(ctx, path, "rebase-apply/applying")
-		if err != nil {
-			return fmt.Errorf("inspect quarantined worktree am: %w", err)
-		}
-		if _, err := os.Stat(applying); err == nil {
-			command = "am"
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("inspect quarantined worktree am: %w", err)
-		}
-		if _, err := runGitAt(ctx, path, command, "--quit"); err != nil {
-			return fmt.Errorf("quit quarantined worktree %s: %w", command, withCommandOutput(err))
-		}
-	}
-	for _, operation := range []struct{ marker, command string }{
-		{"MERGE_HEAD", "merge"},
-		{"CHERRY_PICK_HEAD", "cherry-pick"},
-	} {
-		marker, err := gitPathFor(ctx, path, operation.marker)
-		if err != nil {
-			return fmt.Errorf("inspect quarantined worktree operation: %w", err)
-		}
-		if _, err := os.Stat(marker); errors.Is(err, os.ErrNotExist) {
-			continue
-		} else if err != nil {
-			return fmt.Errorf("inspect quarantined worktree operation: %w", err)
-		}
-		if _, err := runGitAt(ctx, path, operation.command, "--quit"); err != nil {
-			return fmt.Errorf("quit quarantined worktree %s: %w", operation.command, withCommandOutput(err))
-		}
-	}
-
-	output, err := runGitAt(ctx, path, "rev-parse", "--verify", "HEAD")
-	if err != nil {
-		return fmt.Errorf("resolve quarantined worktree HEAD: %w", withCommandOutput(err))
-	}
-	head := strings.TrimSpace(output)
-	if head == "" {
-		return errors.New("resolve quarantined worktree HEAD: empty revision")
-	}
-	if _, err := runGitAt(ctx, path, "update-ref", "--no-deref", "HEAD", head); err != nil {
-		return fmt.Errorf("detach quarantined worktree HEAD: %w", withCommandOutput(err))
-	}
-	return nil
+	return cause
 }
 
 func (l *LocalGit) checkDanglingSourceWorktree(ctx context.Context, path string) error {
@@ -1788,63 +1905,17 @@ func (l *LocalGit) checkDanglingSourceWorktree(ctx context.Context, path string)
 	return fmt.Errorf("%w at %s: linked worktree admin metadata is unavailable; surviving files retained, source and index cannot be verified", ErrWorkspacePreserved, path)
 }
 
-func relocateWorktreeAdmin(metadata gitMetadata, workspacePath string) error {
-	adminRoot := filepath.Join(metadata.commonDir, "worktrees")
-	if filepath.Dir(metadata.gitDir) != adminRoot {
-		return fmt.Errorf("worktree admin directory %s is not directly under %s", metadata.gitDir, adminRoot)
-	}
-	info, err := os.Lstat(metadata.gitDir)
-	if err != nil {
-		return fmt.Errorf("inspect worktree admin directory: %w", err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("worktree admin path is not a directory: %s", metadata.gitDir)
-	}
-
-	newGitDir, err := nextWorktreeAdminPath(adminRoot, filepath.Base(workspacePath))
-	if err != nil {
-		return err
-	}
-	gitFilePath := filepath.Join(workspacePath, ".git")
-	linkedGitDir, ok, err := readLinkedWorktreeGitDir(workspacePath)
-	if err != nil {
-		return err
-	}
-	if !ok || linkedGitDir != metadata.gitDir {
-		return fmt.Errorf("worktree gitdir pointer changed during quarantine: got %s, want %s", linkedGitDir, metadata.gitDir)
-	}
-	if err := os.Rename(metadata.gitDir, newGitDir); err != nil {
-		return fmt.Errorf("rename worktree admin directory: %w", err)
-	}
-	if err := writeLinkedWorktreeGitDir(gitFilePath, newGitDir); err != nil {
-		if rollbackErr := os.Rename(newGitDir, metadata.gitDir); rollbackErr != nil {
-			return errors.Join(err, fmt.Errorf("restore worktree admin directory: %w", rollbackErr))
-		}
-		return err
-	}
-	return nil
-}
-
-func nextWorktreeAdminPath(adminRoot string, workspaceBase string) (string, error) {
-	base := SafeKey(workspaceBase)
-	for i := range 100 {
-		name := base
-		if i > 0 {
-			name += strconv.Itoa(i)
-		}
-		candidate := filepath.Join(adminRoot, name)
-		exists, _, err := pathExists(candidate)
-		if err != nil {
-			return "", err
-		}
-		if !exists {
-			return candidate, nil
-		}
-	}
-	return "", errors.New("exhausted worktree admin path attempts")
-}
-
 func readLinkedWorktreeGitDir(workspacePath string) (string, bool, error) {
+	wsInfo, err := os.Lstat(workspacePath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("inspect linked worktree path: %w", err)
+	}
+	if !wsInfo.IsDir() {
+		return "", false, nil
+	}
 	path := filepath.Join(workspacePath, ".git")
 	info, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -1869,105 +1940,6 @@ func readLinkedWorktreeGitDir(workspacePath string) (string, bool, error) {
 		gitDir = filepath.Join(workspacePath, gitDir)
 	}
 	return filepath.Clean(gitDir), true, nil
-}
-
-func writeLinkedWorktreeGitDir(path string, gitDir string) (err error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("inspect linked worktree gitdir file: %w", err)
-	}
-	temp, err := os.CreateTemp(filepath.Dir(path), ".git.detent-*")
-	if err != nil {
-		return fmt.Errorf("create linked worktree gitdir file: %w", err)
-	}
-	tempPath := temp.Name()
-	closed := false
-	defer func() {
-		if !closed {
-			err = errors.Join(err, temp.Close())
-		}
-		if cleanupErr := os.Remove(tempPath); cleanupErr != nil && !errors.Is(cleanupErr, fs.ErrNotExist) {
-			err = errors.Join(err, cleanupErr)
-		}
-	}()
-	if err := temp.Chmod(info.Mode().Perm()); err != nil {
-		return fmt.Errorf("set linked worktree gitdir file mode: %w", err)
-	}
-	if _, err := fmt.Fprintf(temp, "gitdir: %s\n", gitDir); err != nil {
-		return fmt.Errorf("write linked worktree gitdir file: %w", err)
-	}
-	if err := temp.Close(); err != nil {
-		return fmt.Errorf("close linked worktree gitdir file: %w", err)
-	}
-	closed = true
-	if err := os.Rename(tempPath, path); err != nil {
-		return fmt.Errorf("replace linked worktree gitdir file: %w", err)
-	}
-	return nil
-}
-
-func (l *LocalGit) nextQuarantinePath(path string) (string, error) {
-	parent := filepath.Join(l.root, ".detent", "quarantine")
-	base := SafeKey(filepath.Base(path))
-	stamp := time.Now().UTC().Format(quarantineTimestampFormat)
-	for i := range 100 {
-		name := base + "-" + stamp
-		if i > 0 {
-			name += fmt.Sprintf("-%d", i)
-		}
-		candidate, err := validateWorkspacePath(l.root, filepath.Join(parent, name))
-		if err != nil {
-			return "", err
-		}
-		exists, _, err := pathExists(candidate)
-		if err != nil {
-			return "", err
-		}
-		if !exists {
-			return candidate, nil
-		}
-	}
-	return "", errors.New("exhausted quarantine workspace path attempts")
-}
-
-func (l *LocalGit) quarantineWorkspaceCount(path string) (int, error) {
-	parent := filepath.Join(l.root, ".detent", "quarantine")
-	entries, err := os.ReadDir(parent)
-	if errors.Is(err, fs.ErrNotExist) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, fmt.Errorf("read quarantine directory: %w", err)
-	}
-	base := SafeKey(filepath.Base(path))
-	count := 0
-	for _, entry := range entries {
-		if entry.IsDir() && quarantineEntryMatchesWorkspace(base, entry.Name()) {
-			count++
-		}
-	}
-	return count, nil
-}
-
-func quarantineEntryMatchesWorkspace(base string, name string) bool {
-	suffix, ok := strings.CutPrefix(name, base+"-")
-	if !ok {
-		return false
-	}
-	stampEnd := strings.IndexByte(suffix, 'Z')
-	if stampEnd < 0 {
-		return false
-	}
-	stampEnd++
-	if _, err := time.Parse(quarantineTimestampFormat, suffix[:stampEnd]); err != nil {
-		return false
-	}
-	collision := suffix[stampEnd:]
-	if collision == "" {
-		return true
-	}
-	value, err := strconv.Atoi(strings.TrimPrefix(collision, "-"))
-	return err == nil && strings.HasPrefix(collision, "-") && value > 0
 }
 
 func (l *LocalGit) branchExists(ctx context.Context, branch string) (bool, error) {
@@ -2003,7 +1975,7 @@ func (l *LocalGit) deleteBranch(ctx context.Context, branch string, session bool
 }
 
 func (l *LocalGit) isGitWorkspace(ctx context.Context, path string) bool {
-	output, err := runGitAtWithEnv(ctx, path, gitDiscoveryBoundary(path), "rev-parse", "--is-inside-work-tree")
+	output, err := readGitAtWithEnv(ctx, path, gitDiscoveryBoundary(path), "rev-parse", "--is-inside-work-tree")
 	return err == nil && strings.TrimSpace(output) == "true"
 }
 
@@ -2020,6 +1992,9 @@ func (l *LocalGit) isSourceWorktree(ctx context.Context, path string) bool {
 }
 
 func (l *LocalGit) removePath(ctx context.Context, path string) error {
+	if err := l.uses.Stop(ctx, path); err != nil {
+		return err
+	}
 	exists, _, err := pathExists(path)
 	if err != nil {
 		return err
@@ -2130,6 +2105,10 @@ func removeWorkspacePath(root string, path string) error {
 }
 
 func PrepareWorkerScratch(ctx context.Context, workspacePath string) (scratchPath string, err error) {
+	return prepareWorkerScratch(ctx, workspacePath, "")
+}
+
+func prepareWorkerScratch(ctx context.Context, workspacePath, validationBase string) (scratchPath string, err error) {
 	workspacePath, err = canonicalExistingPath(workspacePath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", fmt.Errorf("%w: resolve worker workspace: %w", ErrMissingWorkspace, err)
@@ -2137,12 +2116,30 @@ func PrepareWorkerScratch(ctx context.Context, workspacePath string) (scratchPat
 	if err != nil {
 		return "", fmt.Errorf("resolve worker workspace: %w", err)
 	}
-	scratchRoot := WorkerScratchRoot(workspacePath)
-	scratchPath = filepath.Join(scratchRoot, "attempt-"+uuid.NewString())
-	if err := ensurePrivateDirectories(workerScratchBase(), scratchRoot); err != nil {
+	base, scratchRoot := workerScratchBase(), WorkerScratchRoot(workspacePath)
+	if validationBase != "" {
+		group := workerScratchGroupIn(validationBase, filepath.Dir(workspacePath))
+		release, useErr := executionUses.Use(ctx, group)
+		if useErr != nil {
+			return "", fmt.Errorf("create worker scratch: %w", useErr)
+		}
+		defer release()
+		base, scratchRoot = validationBase, validationScratchRoot(validationBase, workspacePath)
+	}
+	key := AttemptWorkspaceFromContext(ctx).Key()
+	if key != "" {
+		scratchRoot = filepath.Join(scratchRoot, key)
+	}
+	if err := ensurePrivateDirectories(base, scratchRoot); err != nil {
 		return "", fmt.Errorf("create worker scratch: %w", err)
 	}
-	if err := os.Mkdir(scratchPath, 0o700); err != nil {
+	if key == "" {
+		scratchPath = filepath.Join(scratchRoot, "attempt-"+uuid.NewString())
+		err = os.Mkdir(scratchPath, 0o700)
+	} else {
+		scratchPath, err = os.MkdirTemp(scratchRoot, "scratch-")
+	}
+	if err != nil {
 		return "", fmt.Errorf("create worker scratch: %w", err)
 	}
 	return scratchPath, nil
@@ -2155,87 +2152,18 @@ func RemoveWorkerScratchRoot(workspacePath string) error {
 	if err := os.RemoveAll(WorkerScratchRoot(workspacePath)); err != nil {
 		return fmt.Errorf("remove worker scratch root: %w", err)
 	}
+	if base, err := ExistingExecutionScratchRoot(); err == nil && base != "" {
+		root := validationScratchRoot(base, bestEffortCanonicalPath(workspacePath))
+		if err := removeReleasedScratch(context.Background(), base, root); err != nil {
+			return fmt.Errorf("remove validation scratch root: %w", err)
+		}
+	}
 	return nil
-}
-
-// WorkerScratchRoot is the per-workspace parent of attempt scratch. It lives
-// under the OS temp root rather than the workspace so that compiler and test
-// churn never lands in a file-watched home tree. Workspaces are grouped by
-// their parent directory so retention can sweep scratch of removed workspaces.
-func WorkerScratchRoot(workspacePath string) string {
-	workspacePath = bestEffortCanonicalPath(workspacePath)
-	return filepath.Join(workerScratchGroup(filepath.Dir(workspacePath)), filepath.Base(workspacePath))
 }
 
 // ensurePrivateDirectories creates base and every directory down to path, and
 // refuses any component that is a symlink or writable by others, because the
 // OS temp root may be shared between users.
-func ensurePrivateDirectories(base string, path string) error {
-	if !pathWithin(base, path) {
-		return &PathError{Path: path, Root: base, Reason: "directory escapes root"}
-	}
-	rel, err := filepath.Rel(base, path)
-	if err != nil {
-		return err
-	}
-	current := base
-	components := []string{current}
-	if rel != "." {
-		for _, part := range strings.Split(rel, string(filepath.Separator)) {
-			current = filepath.Join(current, part)
-			components = append(components, current)
-		}
-	}
-	for _, component := range components {
-		if err := os.Mkdir(component, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
-			return err
-		}
-		info, err := os.Lstat(component)
-		if err != nil {
-			return err
-		}
-		if !info.IsDir() {
-			return &PathError{Path: component, Root: base, Reason: "scratch directory is not a directory"}
-		}
-		if runtime.GOOS != "windows" && info.Mode().Perm()&0o022 != 0 {
-			return &PathError{Path: component, Root: base, Reason: "scratch directory is writable by others"}
-		}
-	}
-	return nil
-}
-
-func workerScratchGroup(workspaceParent string) string {
-	sum := sha256.Sum256([]byte(bestEffortCanonicalPath(workspaceParent)))
-	return filepath.Join(workerScratchBase(), hex.EncodeToString(sum[:8]))
-}
-
-func workerScratchBase() string {
-	return filepath.Join(bestEffortCanonicalPath(os.TempDir()), workerScratchBaseName)
-}
-
-func bestEffortCanonicalPath(path string) string {
-	if canonical, err := canonicalExistingPath(path); err == nil {
-		return canonical
-	}
-	if abs, err := filepath.Abs(path); err == nil {
-		return filepath.Clean(abs)
-	}
-	return filepath.Clean(path)
-}
-
-// workerScratchParent returns the directory that owns scratchPath: the
-// external scratch root, or the legacy in-workspace scratch directory for
-// attempts started before scratch moved out of the workspace.
-func workerScratchParent(workspacePath string, scratchPath string) (string, bool) {
-	scratchPath = filepath.Clean(scratchPath)
-	for _, parent := range []string{WorkerScratchRoot(workspacePath), filepath.Join(workspacePath, filepath.FromSlash(workerScratchRelativePath))} {
-		if scratchPath == parent || pathWithin(parent, scratchPath) {
-			return parent, true
-		}
-	}
-	return "", false
-}
-
 func WorkerArtifactCleanupRoot(workspacePath, cleanupPath string) (string, error) {
 	if strings.TrimSpace(workspacePath) == "" || strings.TrimSpace(cleanupPath) == "" {
 		return workspacePath, nil
@@ -2253,7 +2181,7 @@ func WorkerArtifactCleanupRoot(workspacePath, cleanupPath string) (string, error
 	return root, nil
 }
 
-func CleanupWorkerScratch(workspacePath string, scratchPath string) error {
+func CleanupWorkerScratch(ctx context.Context, workspacePath, scratchPath string) error {
 	if strings.TrimSpace(scratchPath) == "" {
 		return nil
 	}
@@ -2265,21 +2193,24 @@ func CleanupWorkerScratch(workspacePath string, scratchPath string) error {
 	if _, err := os.Lstat(scratchRoot); errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
-	if err := removeWorkspacePath(scratchRoot, scratchPath); err != nil {
+	if err := removeReleasedScratch(ctx, scratchRoot, scratchPath); err != nil {
 		return fmt.Errorf("remove worker scratch: %w", err)
 	}
 	return nil
 }
 
-func CleanupOwnedPath(root string, path string) error {
+func CleanupOwnedPath(ctx context.Context, root, path string) error {
 	if strings.TrimSpace(root) == "" || strings.TrimSpace(path) == "" {
 		return nil
 	}
-	if scratchRoot := WorkerScratchRoot(root); pathWithin(scratchRoot, filepath.Clean(path)) {
+	for _, scratchRoot := range workerScratchRoots(root) {
+		if !pathWithin(scratchRoot, filepath.Clean(path)) {
+			continue
+		}
 		if _, err := os.Lstat(scratchRoot); errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
-		if err := removeWorkspacePath(scratchRoot, path); err != nil {
+		if err := removeReleasedScratch(ctx, scratchRoot, path); err != nil {
 			return fmt.Errorf("remove owned path: %w", err)
 		}
 		return nil
@@ -2291,10 +2222,36 @@ func CleanupOwnedPath(root string, path string) error {
 	if err != nil {
 		return fmt.Errorf("resolve cleanup root: %w", err)
 	}
-	if err := removeWorkspacePath(root, path); err != nil {
+	if err := removeReleasedScratch(ctx, root, path); err != nil {
 		return fmt.Errorf("remove owned path: %w", err)
 	}
 	return nil
+}
+
+func removeReleasedScratch(ctx context.Context, root, path string) error {
+	if runtime.GOOS == "darwin" {
+		checked, err := validateWorkspacePath(root, path)
+		if err != nil {
+			return err
+		}
+		if err := detachScratchVolumes(ctx, checked); err != nil {
+			return err
+		}
+	}
+	err := removeWorkspacePath(root, path)
+	if !errors.Is(err, fs.ErrPermission) || runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		return err
+	}
+	path, checkErr := validateWorkspacePath(root, path)
+	if checkErr != nil {
+		return errors.Join(err, checkErr)
+	}
+	ctx, cancel := context.WithTimeout(ctx, failedWorkspacePreservationTimeout)
+	defer cancel()
+	if reclaimErr := toolcache.ReclaimReleasedScratch(ctx, path); reclaimErr != nil {
+		return errors.Join(err, reclaimErr)
+	}
+	return removeWorkspacePath(root, path)
 }
 
 func ReapWorkerArtifactPathProcesses(ctx context.Context, root string, path string, grace time.Duration) (int, error) {
@@ -2316,7 +2273,10 @@ func ReapWorkerArtifactProcesses(ctx context.Context, root string, path string, 
 	if strings.TrimSpace(root) == "" || strings.TrimSpace(path) == "" {
 		return 0, nil
 	}
-	if scratchRoot := WorkerScratchRoot(root); pathWithin(scratchRoot, filepath.Clean(path)) {
+	for _, scratchRoot := range workerScratchRoots(root) {
+		if !pathWithin(scratchRoot, filepath.Clean(path)) {
+			continue
+		}
 		if _, err := os.Lstat(root); errors.Is(err, fs.ErrNotExist) {
 			return ReapProcesses(ctx, filepath.Clean(path), grace)
 		}
@@ -2329,14 +2289,11 @@ func ReapWorkerArtifactProcesses(ctx context.Context, root string, path string, 
 		return 0, err
 	}
 	if _, ok := workerScratchParent(root, path); ok {
-		return ReapProcesses(ctx, root, grace)
+		return ReapProcesses(ctx, path, grace)
 	}
 	path, err = validateWorkspacePath(root, path)
 	if err != nil {
 		return 0, err
-	}
-	if path == filepath.Join(root, ".detent", "tmp") {
-		path = root
 	}
 	return ReapProcesses(ctx, path, grace)
 }
@@ -2362,13 +2319,10 @@ func makeWorkspaceTreeRemovable(path string) error {
 			return fmt.Errorf("inspect %s: %w", path, err)
 		}
 		mode := info.Mode().Perm()
-		switch {
-		case entry.IsDir():
+		if entry.IsDir() {
 			mode |= 0o700
-		case runtime.GOOS == "windows":
+		} else {
 			mode |= 0o600
-		default:
-			return nil
 		}
 		if err := os.Chmod(path, mode); err != nil { // #nosec G122 -- the path is confined by validateWorkspacePath and symlinks are skipped before chmod.
 			return fmt.Errorf("chmod %s: %w", path, err)
@@ -2412,6 +2366,11 @@ func (l *LocalGit) executeHook(ctx context.Context, name string, command string,
 		slog.String("command", command),
 	)
 
+	owner, _, ownerErr := l.uses.Start(ctx, info.Path)
+	if ownerErr != nil {
+		return ownerErr
+	}
+	issue.hookOwner = owner
 	var output []byte
 	var err error
 	exitCode := -1
@@ -2424,13 +2383,13 @@ func (l *LocalGit) executeHook(ctx context.Context, name string, command string,
 	} else {
 		output, err = runHookCommand(hookCtx, command, l.hooks, info, issue)
 	}
-	if err == nil {
-		return nil
-	}
-
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
 		exitCode = exitErr.ExitCode()
+	}
+	err = errors.Join(err, owner.CommandFinished(ctx, err))
+	if err == nil {
+		return nil
 	}
 
 	logPath, logErr := l.writeHookLog(name, command, info, exitCode, err, output)
@@ -2459,8 +2418,6 @@ func (l *LocalGit) executeHook(ctx context.Context, name string, command string,
 		slog.String("command", command),
 		slog.Int("exit_code", exitCode),
 		slog.String("log_path", logPath),
-		slog.String("output_tail", hookOutputTail(string(output), hookOutputTailBytes)),
-		slog.Any("error", err),
 	)
 	return hookErr
 }
@@ -2510,98 +2467,8 @@ func hookLogFileName(name string, at time.Time, pid int) string {
 	return at.Format("20060102T150405.000000000Z") + "-" + SafeKey(name) + fmt.Sprintf("-%d.log", pid)
 }
 
-func hookOutputTail(output string, limit int) string {
-	if limit <= 0 || output == "" {
-		return ""
-	}
-	if len(output) <= limit {
-		return output
-	}
-	return "[truncated to last " + strconv.Itoa(limit/1024) + " KiB]\n" + output[len(output)-limit:]
-}
-
 func (l *LocalGit) runGit(ctx context.Context, args ...string) (string, error) {
 	return runGitAt(ctx, l.sourceRoot, args...)
-}
-
-func runGitAt(ctx context.Context, dir string, args ...string) (string, error) {
-	return runGitAtWithEnv(ctx, dir, nil, args...)
-}
-
-func runGitAtWithEnv(ctx context.Context, dir string, env []string, args ...string) (string, error) {
-	fileOutput := len(args) >= 2 && args[0] == "worktree" && args[1] == "add"
-	return runGitAtWithEnvCapture(ctx, dir, env, fileOutput, args...)
-}
-
-func runGitAtWithEnvCapture(ctx context.Context, dir string, env []string, fileOutput bool, args ...string) (string, error) {
-	return runGitAtWithInput(ctx, dir, env, fileOutput, "", args...)
-}
-
-func runGitAtWithInput(ctx context.Context, dir string, env []string, fileOutput bool, input string, args ...string) (string, error) {
-	gitArgs := append([]string{"git", "-C", dir}, args...)
-	cmd := exec.CommandContext(ctx, "git")
-	cmd.Args = gitArgs
-	if input != "" {
-		cmd.Stdin = strings.NewReader(input)
-	}
-	cmd.WaitDelay = workspaceCommandWaitDelay
-	if len(env) > 0 {
-		cmd.Env = append(os.Environ(), env...)
-	}
-	var output []byte
-	var err error
-	if fileOutput {
-		file, createErr := os.CreateTemp("", "detent-git-output-*")
-		if createErr != nil {
-			return "", fmt.Errorf("create git output file: %w", createErr)
-		}
-		cmd.Stdout = file
-		cmd.Stderr = file
-		err = cmd.Run()
-		_, seekErr := file.Seek(0, io.SeekStart)
-		var readErr error
-		if seekErr == nil {
-			output, readErr = io.ReadAll(file)
-		}
-		closeErr := file.Close()
-		removeErr := os.Remove(file.Name())
-		if seekErr != nil {
-			return "", fmt.Errorf("rewind git output file: %w", seekErr)
-		}
-		if readErr != nil {
-			return "", fmt.Errorf("read git output file: %w", readErr)
-		}
-		if closeErr != nil {
-			return "", fmt.Errorf("close git output file: %w", closeErr)
-		}
-		if removeErr != nil {
-			// On Windows a descendant can retain this handle without delete sharing.
-			// Report the leftover file without invalidating a successful query.
-			slog.Warn("remove git output file", slog.String("path", file.Name()), slog.Any("error", removeErr))
-		}
-	} else {
-		output, err = cmd.CombinedOutput()
-	}
-	if err == nil {
-		return string(output), nil
-	}
-
-	exitCode := -1
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		exitCode = exitErr.ExitCode()
-	}
-	if ctx.Err() != nil {
-		err = ctx.Err()
-	}
-
-	return "", &CommandError{
-		Command:  "git",
-		Args:     gitArgs[1:],
-		ExitCode: exitCode,
-		Output:   string(output),
-		Err:      err,
-	}
 }
 
 func gitDiscoveryBoundary(dir string) []string {
@@ -2617,7 +2484,7 @@ func gitCommonDirWithinRoot(ctx context.Context, dir string) (string, error) {
 }
 
 func gitCommonDirWithEnv(ctx context.Context, dir string, env []string) (string, error) {
-	output, err := runGitAtWithEnvCapture(ctx, dir, env, true, "rev-parse", "--git-common-dir")
+	output, err := readGitAtWithEnv(ctx, dir, env, "rev-parse", "--git-common-dir")
 	if err != nil {
 		return "", err
 	}
@@ -2685,7 +2552,7 @@ type gitMetadata struct {
 }
 
 func inspectGitMetadata(ctx context.Context, dir string) (gitMetadata, error) {
-	output, err := runGitAtWithEnv(
+	output, err := readGitAtWithEnv(
 		ctx,
 		dir,
 		gitDiscoveryBoundary(dir),
@@ -2747,22 +2614,21 @@ func canonicalGitMetadataPath(path string) (string, error) {
 	}
 }
 
-func pathWithin(root string, path string) bool {
-	rel, err := filepath.Rel(root, path)
-	if err != nil {
-		return false
-	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel))
+func hookEnv(info Info, issue Issue, stripGitHubTokens bool) []string {
+	return workspaceCommandEnvironment(os.Environ(), info, issue, stripGitHubTokens)
 }
 
-func hookEnv(info Info, issue Issue, stripGitHubTokens bool) []string {
-	env := make([]string, 0, len(os.Environ())+len(workspaceEnvironmentKeys))
-	for _, entry := range os.Environ() {
+func workspaceCommandEnvironment(inherited []string, info Info, issue Issue, stripGitHubTokens bool) []string {
+	env := make([]string, 0, len(inherited)+len(workspaceEnvironmentKeys))
+	for _, entry := range inherited {
 		key, _, _ := strings.Cut(entry, "=")
-		if stripGitHubTokens && isGitHubTokenKey(key) {
+		if key == hookproc.HookOwnerKey || stripGitHubTokens && isGitHubTokenKey(key) {
 			continue
 		}
 		env = append(env, entry)
+	}
+	if issue.hookOwner != nil {
+		env = append(env, hookproc.HookOwnerKey+"="+issue.hookOwner.Token())
 	}
 	variables := EnvironmentVariables(info, issue)
 	for _, key := range workspaceEnvironmentKeys {
@@ -2824,43 +2690,6 @@ func prepareRoot(path string) (string, error) {
 	return canonicalExistingPath(expanded)
 }
 
-func canonicalExistingPath(path string) (string, error) {
-	expanded, err := expandPath(path)
-	if err != nil {
-		return "", err
-	}
-	if strings.TrimSpace(expanded) == "" {
-		return "", errors.New("path is required")
-	}
-	abs, err := filepath.Abs(expanded)
-	if err != nil {
-		return "", fmt.Errorf("absolute path: %w", err)
-	}
-	canonical, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		return "", &os.PathError{Op: "canonicalize", Path: abs, Err: err}
-	}
-	return filepath.Clean(canonical), nil
-}
-
-func expandPath(path string) (string, error) {
-	if path == "~" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", fmt.Errorf("resolve home directory: %w", err)
-		}
-		return home, nil
-	}
-	if strings.HasPrefix(path, "~/") {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", fmt.Errorf("resolve home directory: %w", err)
-		}
-		return filepath.Join(home, strings.TrimPrefix(path, "~/")), nil
-	}
-	return path, nil
-}
-
 func validateWorkspacePath(root string, path string) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -2896,21 +2725,5 @@ func validateWorkspacePath(root string, path string) (string, error) {
 	return clean, nil
 }
 
-func pathExists(path string) (bool, bool, error) {
-	info, err := os.Lstat(path)
-	if err == nil {
-		return true, info.IsDir(), nil
-	}
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, false, nil
-	}
-	return false, false, fmt.Errorf("inspect path: %w", err)
-}
-
-func dirIsEmpty(path string) (bool, error) {
-	entries, err := os.ReadDir(path)
-	if err != nil {
-		return false, fmt.Errorf("read workspace directory: %w", err)
-	}
-	return len(entries) == 0, nil
-}
+type Info = model.Info
+type PhaseSource = model.PhaseSource

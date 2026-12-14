@@ -3,9 +3,9 @@ package cloudentry
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -56,10 +56,11 @@ func TestArchiveContentSecurityBounds(t *testing.T) {
 		{name: "origin bytes", origins: 15, suffix: strings.Repeat(strings.Repeat("a", 60)+".", 4) + "test:443"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f := newEntryFixture(t)
 			browser := newBrowser(t, f.service.Handler())
 			for _, organization := range []string{"org_alpha", "org_beta"} {
-				browser.login("/organizations/"+organization+"/organization", "user_alice:p"+organization)
+				browser.Login("/organizations/"+organization+"/organization", "user_alice:p"+organization)
 				binding := attachment.StorageBinding{Organization: organization, Backend: "s3", Region: "region", Bucket: "private", CredentialReference: "reference"}
 				var first attachment.StorageBinding
 				for index := range test.origins {
@@ -82,9 +83,9 @@ func TestArchiveContentSecurityBounds(t *testing.T) {
 						t.Fatalf("same origin could not be reused: %v", err)
 					}
 				}
-				if _, err := f.service.registry.store.db.ExecContext(t.Context(), `INSERT INTO archive_storage_bindings
- SELECT organization_id,?,?,backend,upper(endpoint),region,bucket,prefix,credential_reference,versioned
- FROM archive_storage_bindings WHERE organization_id=? AND id=?`, "legacy_case", test.origins+3, organization, first.ID); err != nil {
+				if _, err := f.service.registry.store.db.ExecContext(t.Context(), `INSERT INTO platform.archive_storage_bindings
+ SELECT organization_id,$1,$2,backend,upper(endpoint),region,bucket,prefix,credential_reference,versioned
+ FROM platform.archive_storage_bindings WHERE organization_id=$3 AND id=$4`, "legacy_case", test.origins+3, organization, first.ID); err != nil {
 					t.Fatal(err)
 				}
 				anonymous := newBrowser(t, f.service.Handler())
@@ -110,7 +111,7 @@ func TestArchiveContentSecurityBounds(t *testing.T) {
 				f.service.config.ArchiveCredentials = func(context.Context, string, string) (attachment.Credentials, error) {
 					return attachment.Credentials{AccessKeyID: "fixture-access", SecretAccessKey: "fixture-secret"}, nil
 				}
-				f.service.config.attachmentTransport = newSpacesFixture(t, false).transport
+				f.service.config.AttachmentTransport = newSpacesFixture(t, false).Transport
 				storage, err := f.service.archiveStorageForReference(t.Context(), organization, ref)
 				if err != nil {
 					t.Fatal(err)
@@ -119,8 +120,8 @@ func TestArchiveContentSecurityBounds(t *testing.T) {
 				if err != nil || !strings.HasPrefix(read.URL, first.Endpoint+"/") {
 					t.Fatalf("historical reference moved: %v", err)
 				}
-				if _, err := f.service.registry.store.db.ExecContext(t.Context(), `INSERT INTO archive_storage_bindings(organization_id,id,revision,backend,endpoint,region,bucket,prefix,credential_reference)
- VALUES(?,?,?,'s3',?,'region','private','','reference')`, organization, "legacy_overflow", test.origins+4, "https://overflow."+test.suffix); err != nil {
+				if _, err := f.service.registry.store.db.ExecContext(t.Context(), `INSERT INTO platform.archive_storage_bindings(organization_id,id,revision,backend,endpoint,region,bucket,prefix,credential_reference)
+ VALUES($1,$2,$3,'s3',$4,'region','private','','reference')`, organization, "legacy_overflow", test.origins+4, "https://overflow."+test.suffix); err != nil {
 					t.Fatal(err)
 				}
 				response = attachmentRequest(t, browser, http.MethodGet, "/organizations/"+organization+"/organization", nil, nil)
@@ -144,20 +145,21 @@ func TestArchiveBindingValidationIsolation(t *testing.T) {
 		{name: "binding replaced during discovery", stage: "versioning", mutation: "rebind", status: http.StatusConflict, bindings: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f := newEntryFixture(t)
 			store := newSpacesFixture(t, false)
 			f.service.config.Allocation = &AllocationConfig{Launcher: &silentLauncher{running: map[string]bool{}}}
 			f.service.config.ArchiveCredentials = func(context.Context, string, string) (attachment.Credentials, error) {
-				return attachment.Credentials{AccessKeyID: store.config().AccessKeyID, SecretAccessKey: store.config().SecretAccessKey}, nil
+				return attachment.Credentials{AccessKeyID: store.Config().AccessKeyID, SecretAccessKey: store.Config().SecretAccessKey}, nil
 			}
 			alice := newBrowser(t, f.service.Handler())
-			alice.login("/organizations/org_alpha/organization", "user_alice:porg_alpha")
-			_, page := alice.get("/organizations/org_alpha/organization")
-			if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE organizations SET state='deleting' WHERE id='org_beta'"); err != nil {
+			alice.Login("/organizations/org_alpha/organization", "user_alice:porg_alpha")
+			_, page := alice.Get("/organizations/org_alpha/app/bootstrap")
+			if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE platform.organizations SET state='deleting' WHERE id='org_beta'"); err != nil {
 				t.Fatal(err)
 			}
 			checks := 0
-			f.service.config.attachmentTransport = archiveValidationTransport{next: store.transport, check: func(r *http.Request) error {
+			f.service.config.AttachmentTransport = archiveValidationTransport{next: store.Transport, check: func(r *http.Request) error {
 				if !r.URL.Query().Has(test.stage) {
 					return nil
 				}
@@ -167,7 +169,7 @@ func TestArchiveBindingValidationIsolation(t *testing.T) {
 				}
 				switch test.mutation {
 				case "deleting":
-					_, err := f.service.registry.store.db.ExecContext(r.Context(), "UPDATE organizations SET state='deleting' WHERE id='org_alpha'")
+					_, err := f.service.registry.store.db.ExecContext(r.Context(), "UPDATE platform.organizations SET state='deleting' WHERE id='org_alpha'")
 					return err
 				case "rebind":
 					_, err := f.service.saveArchiveBinding(r.Context(), attachment.StorageBinding{Organization: "org_alpha", Backend: "s3", Endpoint: "https://8.8.8.8", Region: "region", Bucket: "private", Prefix: "winner/", CredentialReference: "reference"}, 0)
@@ -185,7 +187,7 @@ func TestArchiveBindingValidationIsolation(t *testing.T) {
 				t.Fatalf("other organization deletion stalled: organization=%+v error=%v", organization, err)
 			}
 			var bindings int
-			if err := f.service.registry.store.reader.QueryRowContext(t.Context(), "SELECT count(*) FROM archive_storage_bindings WHERE organization_id='org_alpha'").Scan(&bindings); err != nil || bindings != test.bindings {
+			if err := f.service.registry.store.reader.QueryRowContext(t.Context(), "SELECT count(*) FROM platform.archive_storage_bindings WHERE organization_id='org_alpha' AND backend='s3'").Scan(&bindings); err != nil || bindings != test.bindings {
 				t.Fatalf("bindings=%d error=%v", bindings, err)
 			}
 			if test.mutation == "rebind" {
@@ -210,24 +212,25 @@ func TestArchiveDeletionIsolation(t *testing.T) {
 		{name: "ready organization is fenced", ready: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f := newEntryFixture(t)
 			store := newSpacesFixture(t, false)
 			f.service.config.Allocation = &AllocationConfig{Launcher: &silentLauncher{running: map[string]bool{}}}
 			f.service.config.ArchiveCredentials = func(context.Context, string, string) (attachment.Credentials, error) {
-				return attachment.Credentials{AccessKeyID: store.config().AccessKeyID, SecretAccessKey: store.config().SecretAccessKey}, nil
+				return attachment.Credentials{AccessKeyID: store.Config().AccessKeyID, SecretAccessKey: store.Config().SecretAccessKey}, nil
 			}
 			if _, err := f.service.saveArchiveBinding(t.Context(), attachment.StorageBinding{Organization: "org_alpha", Backend: "s3", Endpoint: "https://1.1.1.1", Region: "region", Bucket: "private", CredentialReference: "reference"}, 0); err != nil {
 				t.Fatal(err)
 			}
 			key := "orgs/org_alpha/blobs/sha256/aa/object"
-			store.objects[key] = spacesObject{content: []byte("archive"), created: time.Now()}
+			store.Objects[key] = spacesObject{Content: []byte("archive"), Created: time.Now()}
 			if !test.ready {
-				if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE organizations SET state='deleting' WHERE id IN ('org_alpha','org_beta')"); err != nil {
+				if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE platform.organizations SET state='deleting' WHERE id IN ('org_alpha','org_beta')"); err != nil {
 					t.Fatal(err)
 				}
 			}
 			checks := 0
-			f.service.config.attachmentTransport = archiveValidationTransport{next: store.transport, check: func(r *http.Request) error {
+			f.service.config.AttachmentTransport = archiveValidationTransport{next: store.Transport, check: func(r *http.Request) error {
 				if test.ready {
 					t.Error("ready organization contacted object storage")
 					return errors.New("organization still ready")
@@ -246,7 +249,7 @@ func TestArchiveDeletionIsolation(t *testing.T) {
 				if err == nil {
 					t.Fatal("ready organization deletion succeeded")
 				}
-				if _, exists := store.objects[key]; !exists {
+				if _, exists := store.Objects[key]; !exists {
 					t.Fatal("ready organization archive was removed")
 				}
 				return
@@ -260,7 +263,7 @@ func TestArchiveDeletionIsolation(t *testing.T) {
 					t.Fatalf("organization=%+v error=%v", organization, err)
 				}
 			}
-			if _, exists := store.objects[key]; exists {
+			if _, exists := store.Objects[key]; exists {
 				t.Fatal("archive was not erased")
 			}
 		})
@@ -271,18 +274,19 @@ func TestArchiveUploadIsolation(t *testing.T) {
 	t.Parallel()
 	for _, stage := range []string{"initial read", "upload", "verification"} {
 		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
 			f := newEntryFixture(t)
 			store := newSpacesFixture(t, false)
 			f.service.config.Allocation = &AllocationConfig{Launcher: &silentLauncher{running: map[string]bool{}}}
 			f.service.config.ArchiveCredentials = func(context.Context, string, string) (attachment.Credentials, error) {
-				return attachment.Credentials{AccessKeyID: store.config().AccessKeyID, SecretAccessKey: store.config().SecretAccessKey}, nil
+				return attachment.Credentials{AccessKeyID: store.Config().AccessKeyID, SecretAccessKey: store.Config().SecretAccessKey}, nil
 			}
 			if _, err := f.service.saveArchiveBinding(t.Context(), attachment.StorageBinding{Organization: "org_alpha", Backend: "s3", Endpoint: "https://1.1.1.1", Region: "region", Bucket: "private", CredentialReference: "reference"}, 0); err != nil {
 				t.Fatal(err)
 			}
 			alice := newBrowser(t, f.service.Handler())
-			alice.login("/organizations/org_alpha/organization", "user_alice:porg_alpha")
-			_, page := alice.get("/organizations/org_alpha/organization")
+			alice.Login("/organizations/org_alpha/organization", "user_alice:porg_alpha")
+			_, page := alice.Get("/organizations/org_alpha/app/bootstrap")
 			project := attachmentProject(t, alice, "org_alpha")
 			base := "/api/v2/organizations/org_alpha/projects/" + project
 			headers := map[string]string{"Content-Type": "application/json", "X-CSRF-Token": csrfFrom(t, page), "X-Detent-Archive-Schema": "1"}
@@ -298,7 +302,7 @@ func TestArchiveUploadIsolation(t *testing.T) {
 			entered, release := make(chan struct{}), make(chan struct{})
 			releaseUpload := sync.OnceFunc(func() { close(release) })
 			reads := 0
-			f.service.config.attachmentTransport = archiveValidationTransport{next: store.transport, check: func(r *http.Request) error {
+			f.service.config.AttachmentTransport = archiveValidationTransport{next: store.Transport, check: func(r *http.Request) error {
 				if !strings.Contains(r.URL.Path, "/orgs/org_alpha/blobs/") {
 					return nil
 				}
@@ -331,7 +335,7 @@ func TestArchiveUploadIsolation(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("upload did not reach storage")
 			}
-			if _, err := f.service.registry.store.db.ExecContext(ctx, "UPDATE organizations SET state='deleting' WHERE id IN ('org_alpha','org_beta')"); err != nil {
+			if _, err := f.service.registry.store.db.ExecContext(ctx, "UPDATE platform.organizations SET state='deleting' WHERE id IN ('org_alpha','org_beta')"); err != nil {
 				t.Fatal(err)
 			}
 			alphaFinished, betaFinished := make(chan struct{}), make(chan struct{})
@@ -361,9 +365,9 @@ func TestArchiveUploadIsolation(t *testing.T) {
 			if uploadStatus != http.StatusCreated || alphaError != nil {
 				t.Fatalf("upload=%d deletion error=%v", uploadStatus, alphaError)
 			}
-			store.mu.Lock()
-			defer store.mu.Unlock()
-			for key := range store.objects {
+			store.Mu.Lock()
+			defer store.Mu.Unlock()
+			for key := range store.Objects {
 				if strings.HasPrefix(key, "orgs/org_alpha/") {
 					t.Fatalf("deletion retained completed upload %s", key)
 				}
@@ -376,9 +380,9 @@ func TestArchiveLegacyBindingSnapshot(t *testing.T) {
 	t.Parallel()
 	f := newEntryFixture(t)
 	store := newSpacesFixture(t, false)
-	f.service.config.attachmentTransport = store.transport
+	f.service.config.AttachmentTransport = store.Transport
 	for _, organization := range []string{"org_alpha", "org_beta"} {
-		cfg := store.config()
+		cfg := store.Config()
 		cfg.Endpoint = "https://1.1.1.1"
 		f.service.config.Attachments = &cfg
 		initial, err := f.service.currentArchiveBinding(t.Context(), organization)
@@ -397,7 +401,7 @@ func TestArchiveLegacyBindingSnapshot(t *testing.T) {
 		if _, err := f.service.archiveStorageForReference(t.Context(), organization, ref); !errors.Is(err, artifact.ErrStorage) {
 			t.Fatalf("mismatched legacy binding error=%v", err)
 		}
-		storage, err := attachment.NewStorage(t.Context(), cfg, store.transport)
+		storage, err := attachment.NewStorage(t.Context(), cfg, store.Transport)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -425,11 +429,14 @@ func TestArchiveLegacyBindingSnapshot(t *testing.T) {
 func TestArchiveRoutesLifecycle(t *testing.T) {
 	t.Parallel()
 	var logs bytes.Buffer
-	f := newEntryFixtureWithLogger(t, slog.New(slog.NewTextHandler(&logs, nil)))
+	f := newSeparateDatabaseEntryFixture(t, slog.New(slog.NewTextHandler(&logs, nil)))
+	if err := f.service.closeAllocator(); err != nil {
+		t.Fatal(err)
+	}
 	store := newSpacesFixture(t, false)
-	storageConfig := store.config()
+	storageConfig := store.Config()
 	storageConfig.Endpoint = "https://objects.example.test"
-	storage, err := attachment.NewStorage(t.Context(), storageConfig, store.transport)
+	storage, err := attachment.NewStorage(t.Context(), storageConfig, store.Transport)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -438,7 +445,7 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 	if policy := f.service.contentSecurity(); !strings.Contains(policy, "connect-src 'self' "+storageConfig.Endpoint+" ") || strings.Contains(policy, "connect-src *") {
 		t.Fatal("archive CSP does not restrict storage to its configured endpoint")
 	}
-	f.service.config.attachmentTransport = store.transport
+	f.service.config.AttachmentTransport = store.Transport
 	revoked := false
 	f.service.config.ArchiveCredentials = func(_ context.Context, org, reference string) (attachment.Credentials, error) {
 		if revoked && org == "org_alpha" {
@@ -447,7 +454,7 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 		if reference != "fixture-reference-secret" {
 			return attachment.Credentials{}, errors.New("unexpected reference")
 		}
-		return attachment.Credentials{AccessKeyID: store.config().AccessKeyID, SecretAccessKey: store.config().SecretAccessKey}, nil
+		return attachment.Credentials{AccessKeyID: store.Config().AccessKeyID, SecretAccessKey: store.Config().SecretAccessKey}, nil
 	}
 
 	alice := newBrowser(t, f.service.Handler())
@@ -455,8 +462,8 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 	var alphaArchiveAccess string
 	var previous attachment.ArchiveReference
 	for _, org := range []string{"org_alpha", "org_beta"} {
-		alice.login("/organizations/"+org+"/organization", "user_alice:p"+org)
-		_, page := alice.get("/organizations/" + org + "/organization")
+		alice.Login("/organizations/"+org+"/organization", "user_alice:p"+org)
+		_, page := alice.Get("/organizations/" + org + "/app/bootstrap")
 		csrf := csrfFrom(t, page)
 		project := attachmentProject(t, alice, org)
 		base := "/api/v2/organizations/" + org + "/projects/" + project
@@ -476,19 +483,11 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		db, err := sql.Open("sqlite", f.fixtures[org].path+"?_pragma=foreign_keys(1)")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			if err := db.Close(); err != nil {
-				t.Error(err)
-			}
-		})
+		db := f.fixtures[org].Database
 		usage := func() int64 {
 			t.Helper()
 			var used int64
-			if err := db.QueryRowContext(t.Context(), "SELECT value FROM hosted_usage_counters WHERE name='collaboration_bytes'").Scan(&used); err != nil {
+			if err := db.QueryRowContext(t.Context(), "SELECT value FROM hosted_usage_counters WHERE organization_id=$1 AND name='collaboration_bytes'", org).Scan(&used); err != nil {
 				t.Fatal(err)
 			}
 			return used
@@ -503,12 +502,12 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 		}
 		storedBytes := func() int64 {
 			t.Helper()
-			store.mu.Lock()
-			defer store.mu.Unlock()
+			store.Mu.Lock()
+			defer store.Mu.Unlock()
 			var total int64
-			for key, object := range store.objects {
+			for key, object := range store.Objects {
 				if strings.HasPrefix(key, "orgs/"+org+"/blobs/") {
-					total += int64(len(object.content))
+					total += int64(len(object.Content))
 				}
 			}
 			return total
@@ -522,19 +521,19 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 		}
 		target := base + "/work-items/" + string(items[0].WorkItemID) + "/archives"
 		if org == "org_alpha" {
-			store.mu.Lock()
-			store.failPutResponse = true
-			store.mu.Unlock()
+			store.Mu.Lock()
+			store.FailPutResponse = true
+			store.Mu.Unlock()
 			response := attachmentRequest(t, alice, http.MethodPost, target, strings.NewReader(content), headers)
 			if response.Code != http.StatusBadGateway || count("SELECT count(*) FROM attachment_archive_references") != 0 || storedBytes() == 0 || usage()-before != storedBytes() {
 				t.Fatalf("unpublished archive escaped quota accounting: status=%d charged=%d stored=%d %s", response.Code, usage()-before, storedBytes(), response.Body.String())
 			}
-			store.mu.Lock()
-			store.failPutResponse = false
-			store.mu.Unlock()
-			original := f.service.config.transport
+			store.Mu.Lock()
+			store.FailPutResponse = false
+			store.Mu.Unlock()
+			original := f.service.config.Transport
 			metadataPath := base + "/attachment-metadata/archives/" + string(items[0].WorkItemID)
-			f.service.config.transport = func(o Organization) (http.RoundTripper, error) {
+			f.service.config.Transport = func(o Organization) (http.RoundTripper, error) {
 				next, err := original(o)
 				return archiveFailureTransport{next: next, path: metadataPath}, err
 			}
@@ -542,15 +541,15 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 			if response.Code != http.StatusBadGateway || count("SELECT count(*) FROM attachment_archive_references") != 0 || usage()-before != storedBytes() {
 				t.Fatalf("precommit interruption lost accounting or published a reference: %d %s", response.Code, response.Body.String())
 			}
-			f.service.config.transport = original
-			storage, err = attachment.NewStorage(t.Context(), store.config(), store.transport)
+			f.service.config.Transport = original
+			storage, err = attachment.NewStorage(t.Context(), store.Config(), store.Transport)
 			if err != nil {
 				t.Fatal(err)
 			}
 			f.service.attachments = storage
 		}
 		puts := 0
-		for _, request := range store.requests() {
+		for _, request := range store.Requests() {
 			if strings.HasPrefix(request, "PUT orgs/") {
 				puts++
 			}
@@ -571,6 +570,7 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 			}
 			owner := tenantDetailStore{service: f.service, allocation: allocation}
 			stored, err := owner.StoreDetail(t.Context(), org, []byte(content))
+			puts++
 			if err != nil || stored != ref {
 				t.Fatalf("tenant detail owner upload: %v", err)
 			}
@@ -603,7 +603,7 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 			if err := json.Unmarshal(read.Body.Bytes(), &access); err != nil || access.ArchiveReference != ref || access.URL == "" || time.Until(access.ExpiresAt) > attachment.ArchiveReadLifetime || time.Until(access.ExpiresAt) < attachment.ArchiveReadLifetime-time.Minute {
 				t.Fatal("invalid archive access")
 			}
-			if strings.Contains(read.Body.String(), "fixture-content-secret") || strings.Contains(read.Body.String(), store.config().SecretAccessKey) {
+			if strings.Contains(read.Body.String(), "fixture-content-secret") || strings.Contains(read.Body.String(), store.Config().SecretAccessKey) {
 				t.Fatal("archive response leaked secret")
 			}
 		}
@@ -611,7 +611,7 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 			t.Fatal("archive bytes were not metered once per organization")
 		}
 		if org == "org_alpha" {
-			for _, request := range store.requests() {
+			for _, request := range store.Requests() {
 				if strings.HasPrefix(request, "PUT orgs/") {
 					puts--
 				}
@@ -625,7 +625,7 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 			t.Fatalf("missing item read=%d", missing.Code)
 		}
 		var archiveID string
-		if err := db.QueryRowContext(t.Context(), "SELECT id FROM attachments WHERE kind='archive'").Scan(&archiveID); err != nil {
+		if err := db.QueryRowContext(t.Context(), "SELECT id FROM attachments WHERE organization_id=$1 AND kind='archive'", org).Scan(&archiveID); err != nil {
 			t.Fatal(err)
 		}
 		for _, method := range []string{http.MethodGet, http.MethodDelete} {
@@ -634,7 +634,7 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 				t.Fatalf("archive reachable through attachment %s: %d", method, response.Code)
 			}
 		}
-		if _, err := db.ExecContext(t.Context(), "UPDATE attachments SET size=size+1 WHERE id=?", archiveID); err == nil {
+		if _, err := db.ExecContext(t.Context(), "UPDATE attachments SET size=size+1 WHERE organization_id=$1 AND id=$2", org, archiveID); err == nil {
 			t.Fatal("archive metadata is mutable")
 		}
 		if org == "org_alpha" {
@@ -655,7 +655,7 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 			}
 		}
 		for _, item := range items {
-			if _, err := db.ExecContext(t.Context(), `INSERT INTO issue_archive_sections(organization_id,project_id,work_item_id,archive_revision,section_id,attachment_id) SELECT organization_id,project_id,work_item_id,?, ?,attachment_id FROM attachment_archive_references WHERE organization_id=? AND project_id=? AND work_item_id=? AND attachment_id=?`, 1, "issue", org, project, item.WorkItemID, archiveID); err != nil {
+			if _, err := db.ExecContext(t.Context(), `INSERT INTO issue_archive_sections(organization_id,project_id,work_item_id,archive_revision,section_id,attachment_id,kind,subject_id,first_sequence,last_sequence,retirement_complete) SELECT organization_id,project_id,work_item_id,$1,$2,attachment_id,'revision',work_item_id,1,1,true FROM attachment_archive_references WHERE organization_id=$3 AND project_id=$4 AND work_item_id=$5 AND attachment_id=$6`, 1, "issue", org, project, item.WorkItemID, archiveID); err != nil {
 				t.Fatal(err)
 			}
 			access := base + "/work-items/" + string(item.WorkItemID) + "/archives/" + ref.SHA256 + "/access"
@@ -676,7 +676,7 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 				}
 			}
 		}
-		if _, err := db.ExecContext(t.Context(), "DELETE FROM attachment_archive_references WHERE work_item_id=?", items[0].WorkItemID); err != nil {
+		if _, err := db.ExecContext(t.Context(), "DELETE FROM attachment_archive_references WHERE organization_id=$1 AND work_item_id=$2", org, items[0].WorkItemID); err != nil {
 			t.Fatal(err)
 		}
 		organization, err := f.service.readyOrganization(t.Context(), org)
@@ -696,42 +696,42 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		store.mu.Lock()
+		store.Mu.Lock()
 		for _, archive := range []attachment.ArchiveReference{ref, orphan, retried} {
-			object := store.objects[archive.Key]
-			object.created = time.Now().Add(-2 * attachment.OrphanTTL)
-			store.objects[archive.Key] = object
+			object := store.Objects[archive.Key]
+			object.Created = time.Now().Add(-2 * attachment.OrphanTTL)
+			store.Objects[archive.Key] = object
 		}
-		store.mu.Unlock()
+		store.Mu.Unlock()
 		if _, err := owner.StoreDetail(t.Context(), org, []byte("retried detail")); err != nil {
 			t.Fatal(err)
 		}
 		if err := f.service.sweepOrganizationAttachments(t.Context(), organization); err != nil {
 			t.Fatal(err)
 		}
-		store.mu.Lock()
-		_, exists := store.objects[ref.Key]
-		_, orphanExists := store.objects[orphan.Key]
-		_, retriedExists := store.objects[retried.Key]
-		_, freshExists := store.objects[fresh.Key]
-		store.mu.Unlock()
+		store.Mu.Lock()
+		_, exists := store.Objects[ref.Key]
+		_, orphanExists := store.Objects[orphan.Key]
+		_, retriedExists := store.Objects[retried.Key]
+		_, freshExists := store.Objects[fresh.Key]
+		store.Mu.Unlock()
 		if !exists || orphanExists || !retriedExists || !freshExists {
 			t.Fatalf("archive retention: committed=%v orphan=%v retried=%v in-flight=%v", exists, orphanExists, retriedExists, freshExists)
 		}
-		store.mu.Lock()
+		store.Mu.Lock()
 		for _, archive := range []attachment.ArchiveReference{retried, fresh} {
-			object := store.objects[archive.Key]
-			object.created = time.Now().Add(-2 * attachment.OrphanTTL)
-			store.objects[archive.Key] = object
+			object := store.Objects[archive.Key]
+			object.Created = time.Now().Add(-2 * attachment.OrphanTTL)
+			store.Objects[archive.Key] = object
 		}
-		store.mu.Unlock()
+		store.Mu.Unlock()
 		if err := f.service.sweepOrganizationAttachments(t.Context(), organization); err != nil {
 			t.Fatal(err)
 		}
-		store.mu.Lock()
-		_, retriedExists = store.objects[retried.Key]
-		_, freshExists = store.objects[fresh.Key]
-		store.mu.Unlock()
+		store.Mu.Lock()
+		_, retriedExists = store.Objects[retried.Key]
+		_, freshExists = store.Objects[fresh.Key]
+		store.Mu.Unlock()
 		if retriedExists || freshExists {
 			t.Fatal("uncommitted detail survived orphan retention")
 		}
@@ -754,7 +754,7 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 			if bound.Code != http.StatusOK || json.Unmarshal(bound.Body.Bytes(), &binding) != nil || binding.Revision != int64(revision+1) || binding.Organization != org {
 				t.Fatalf("bind=%d %s", bound.Code, bound.Body.String())
 			}
-			if strings.Contains(bound.Body.String(), "fixture-reference-secret") || strings.Contains(bound.Body.String(), store.config().SecretAccessKey) {
+			if strings.Contains(bound.Body.String(), "fixture-reference-secret") || strings.Contains(bound.Body.String(), store.Config().SecretAccessKey) {
 				t.Fatal("binding response leaked credentials")
 			}
 			stale := attachmentRequest(t, alice, http.MethodPut, bindingTarget, bytes.NewReader(raw), headers)
@@ -790,9 +790,9 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 				if index > 0 && parsed.Scheme+"://"+parsed.Host != []string{"https://1.1.1.1", "https://8.8.8.8"}[index-1] {
 					t.Fatal("old reference moved endpoint")
 				}
-				store.mu.Lock()
-				_, exists := store.objects[prefix+old.Key]
-				store.mu.Unlock()
+				store.Mu.Lock()
+				_, exists := store.Objects[prefix+old.Key]
+				store.Mu.Unlock()
 				if !exists {
 					t.Fatal("bound object is missing")
 				}
@@ -806,13 +806,13 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 			}
 		}
 	}
-	store.mu.Lock()
-	n := len(store.objects)
-	store.mu.Unlock()
+	store.Mu.Lock()
+	n := len(store.Objects)
+	store.Mu.Unlock()
 	if n != 7 {
 		t.Fatalf("stored blobs=%d, want seven tenant-scoped blobs", n)
 	}
-	for _, secret := range []string{"fixture-content-secret", "fixture-transport-secret", "fixture-reference-secret", "fixture-revoked-secret", "X-Amz-Signature", store.config().SecretAccessKey} {
+	for _, secret := range []string{"fixture-content-secret", "fixture-transport-secret", "fixture-reference-secret", "fixture-revoked-secret", "X-Amz-Signature", store.Config().SecretAccessKey} {
 		if strings.Contains(logs.String(), secret) {
 			t.Fatalf("secret leaked into logs: %s", secret)
 		}
@@ -824,7 +824,7 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 	}
 	revoked = false
 	f.service.config.Allocation = &AllocationConfig{Launcher: &silentLauncher{running: map[string]bool{}}}
-	if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE organizations SET state='deleting' WHERE id='org_alpha'"); err != nil {
+	if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE platform.organizations SET state='deleting' WHERE id='org_alpha'"); err != nil {
 		t.Fatal(err)
 	}
 	revoked = true
@@ -836,7 +836,7 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 		t.Fatal("failed deletion lost pending state")
 	}
 	var pending int
-	if err := f.service.registry.store.reader.QueryRowContext(t.Context(), "SELECT count(*) FROM archive_deletion_failures WHERE organization_id='org_alpha' AND error_code='credentials_or_endpoint_unavailable'").Scan(&pending); err != nil || pending != 2 {
+	if err := f.service.registry.store.reader.QueryRowContext(t.Context(), "SELECT count(*) FROM platform.archive_deletion_failures WHERE organization_id='org_alpha' AND error_code='credentials_or_endpoint_unavailable'").Scan(&pending); err != nil || pending != 2 {
 		t.Fatalf("revoked receipts=%d error=%v", pending, err)
 	}
 	receipt := attachmentRequest(t, alice, http.MethodGet, "/api/cloud/organizations/org_alpha/archive-deletion", nil, nil)
@@ -847,12 +847,12 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 	if err := f.service.finishDeletion(t.Context(), "org_alpha"); err != nil {
 		t.Fatal(err)
 	}
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	if len(store.objects) != 3 {
+	store.Mu.Lock()
+	defer store.Mu.Unlock()
+	if len(store.Objects) != 3 {
 		t.Fatal("organization deletion failed to remove its archive prefix")
 	}
-	for key := range store.objects {
+	for key := range store.Objects {
 		if !strings.HasPrefix(key, "orgs/org_beta/") && !strings.HasPrefix(key, "revision_1/orgs/org_beta/") && !strings.HasPrefix(key, "revision_2/orgs/org_beta/") {
 			t.Fatal("organization deletion crossed tenant boundary")
 		}
@@ -860,16 +860,17 @@ func TestArchiveRoutesLifecycle(t *testing.T) {
 }
 
 func TestTenantArchiveSectionReader(t *testing.T) {
+	t.Parallel()
 	f := newEntryFixture(t)
 	store := newSpacesFixture(t, false)
-	storage, err := attachment.NewStorage(t.Context(), store.config(), store.transport)
+	storage, err := attachment.NewStorage(t.Context(), store.Config(), store.Transport)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.service.attachments = storage
-	f.service.config.attachmentTransport = store.transport
+	f.service.config.AttachmentTransport = store.Transport
 	f.service.config.ArchiveCredentials = func(context.Context, string, string) (attachment.Credentials, error) {
-		return attachment.Credentials{AccessKeyID: store.config().AccessKeyID, SecretAccessKey: store.config().SecretAccessKey}, nil
+		return attachment.Credentials{AccessKeyID: store.Config().AccessKeyID, SecretAccessKey: store.Config().SecretAccessKey}, nil
 	}
 	organization, err := f.service.readyOrganization(t.Context(), "org_alpha")
 	if err != nil {
@@ -943,17 +944,18 @@ func TestTenantContentStorage(t *testing.T) {
 	t.Parallel()
 	f := newEntryFixture(t)
 	spaces := newSpacesFixture(t, false)
-	cfg := spaces.config()
+	cfg := spaces.Config()
 	cfg.Endpoint = "https://10.136.255.254"
+	f.service.config.AttachmentTransport = nil
 	f.service.config.Attachments = &cfg
-	storage, err := attachment.NewStorage(t.Context(), cfg, spaces.transport)
+	storage, err := attachment.NewStorage(t.Context(), cfg, spaces.Transport)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.service.attachments = storage
-	f.service.config.attachmentTransport = spaces.transport
+	f.service.config.AttachmentTransport = spaces.Transport
 	f.service.config.ArchiveCredentials = func(context.Context, string, string) (attachment.Credentials, error) {
-		return attachment.Credentials{AccessKeyID: spaces.config().AccessKeyID, SecretAccessKey: spaces.config().SecretAccessKey}, nil
+		return attachment.Credentials{AccessKeyID: spaces.Config().AccessKeyID, SecretAccessKey: spaces.Config().SecretAccessKey}, nil
 	}
 	content := strings.Repeat("immutable source and review output\n", 10000)
 	for _, org := range []string{"org_alpha", "org_beta"} {
@@ -976,9 +978,9 @@ func TestTenantContentStorage(t *testing.T) {
 			references = append(references, bound)
 		}
 		for index, ref := range references {
-			f.service.config.attachmentTransport = nil
+			f.service.config.AttachmentTransport = nil
 			if index > 0 {
-				f.service.config.attachmentTransport = spaces.transport
+				f.service.config.AttachmentTransport = spaces.Transport
 			}
 			request := entryauthority.ContentRequest{Organization: org, Reference: ref, Write: true, Data: data}
 			for range 2 {
@@ -996,9 +998,9 @@ func TestTenantContentStorage(t *testing.T) {
 			if index > 0 {
 				prefix = "revision_" + strconv.Itoa(index) + "/"
 			}
-			spaces.mu.Lock()
-			_, exists := spaces.objects[prefix+ref.Key]
-			spaces.mu.Unlock()
+			spaces.Mu.Lock()
+			_, exists := spaces.Objects[prefix+ref.Key]
+			spaces.Mu.Unlock()
 			if !exists {
 				t.Fatal("tenant content was written to another binding")
 			}
@@ -1014,11 +1016,98 @@ func TestTenantContentStorage(t *testing.T) {
 			}
 		}
 	}
-	spaces.mu.Lock()
-	defer spaces.mu.Unlock()
-	if len(spaces.objects) != 6 {
-		t.Fatalf("stored %d objects, want three bindings per org", len(spaces.objects))
+	spaces.Mu.Lock()
+	defer spaces.Mu.Unlock()
+	if len(spaces.Objects) != 6 {
+		t.Fatalf("stored %d objects, want three bindings per org", len(spaces.Objects))
 	}
+}
+
+func TestTenantContentReadsReleaseAttachmentLock(t *testing.T) {
+	t.Parallel()
+	for _, path := range []string{"archive content", "run detail"} {
+		t.Run(path, func(t *testing.T) {
+			f := newEntryFixture(t)
+			ctx := t.Context()
+			organization, err := f.service.readyOrganization(ctx, "org_alpha")
+			if err != nil {
+				t.Fatal(err)
+			}
+			content := []byte("immutable detail")
+			ref, compressed, err := attachment.PrepareArchive(organization.ID, 1, bytes.NewReader(content))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			storage := &pausedArchiveRead{
+				entered: make(chan struct{}),
+				release: make(chan struct{}),
+				data:    compressed,
+			}
+			f.service.attachments = storage
+			done := make(chan error, 1)
+			go func() {
+				var got, want []byte
+				var err error
+				if path == "archive content" {
+					want = compressed
+					got, err = f.service.tenantContent(ctx, organization, entryauthority.ContentRequest{Organization: organization.ID, Reference: ref})
+				} else {
+					want = content
+					store := tenantDetailStore{service: f.service, allocation: organization}
+					got, err = store.ReadDetail(ctx, organization.ID, ref)
+				}
+				if err == nil && !bytes.Equal(got, want) {
+					err = errors.New("read returned different content")
+				}
+				done <- err
+			}()
+			select {
+			case <-storage.entered:
+			case err := <-done:
+				t.Fatalf("read completed before opening storage: %v", err)
+			}
+
+			locks := &f.service.attachmentLocks
+			locks.mu.Lock()
+			entry := locks.entries[attachmentLockKey(organization.ID, attachmentNamespaceBlobs)]
+			locks.mu.Unlock()
+			switch {
+			case entry == nil:
+				unlock := locks.lock(organization.ID, true)
+				unlock()
+			case entry.TryLock():
+				entry.Unlock()
+			default:
+				t.Error("writer could not acquire the attachment lock during the object read")
+			}
+			close(storage.release)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+type pausedArchiveRead struct {
+	attachment.ArchiveStorage
+	entered chan struct{}
+	release chan struct{}
+	data    []byte
+}
+
+func (s *pausedArchiveRead) Open(ctx context.Context, _ string) (io.ReadCloser, error) {
+	close(s.entered)
+	select {
+	case <-s.release:
+		return io.NopCloser(bytes.NewReader(s.data)), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (*pausedArchiveRead) Walk(context.Context, string, func(attachment.Object) error) error {
+	return nil
 }
 
 func TestHostedArchiveBindingStorage(t *testing.T) {
@@ -1036,12 +1125,14 @@ func TestHostedArchiveBindingStorage(t *testing.T) {
 		{name: "prefix mismatch", mutate: func(b *attachment.StorageBinding) { b.Prefix = "other/" }, want: artifact.ErrStorage},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f := newEntryFixture(t)
 			store := newSpacesFixture(t, false)
-			cfg := store.config()
+			cfg := store.Config()
 			cfg.Endpoint = "https://10.136.255.254"
+			f.service.config.AttachmentTransport = nil
 			f.service.config.Attachments = &cfg
-			storage, err := attachment.NewStorage(t.Context(), cfg, store.transport)
+			storage, err := attachment.NewStorage(t.Context(), cfg, store.Transport)
 			if err != nil {
 				t.Fatal(err)
 			}

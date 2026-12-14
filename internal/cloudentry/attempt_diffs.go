@@ -5,12 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
+	"sync"
 
 	"github.com/labstack/echo/v4"
 
@@ -36,6 +35,8 @@ func diffUploadRequest(r *http.Request) bool {
 	return r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/attempts/") && strings.HasSuffix(r.URL.Path, "/diff")
 }
 
+const diffBodyConcurrency = 16
+
 func (s *Service) storeDiffBody(ctx context.Context, organization, project string, ref diffbody.Reference, patch string) error {
 	if s.attachments == nil {
 		return errors.New("diff object storage unavailable")
@@ -47,6 +48,9 @@ func (s *Service) storeDiffBody(ctx context.Context, organization, project strin
 		return errors.New("diff body integrity mismatch")
 	}
 	putErr := s.attachments.Put(ctx, ref.Key, strings.NewReader(patch), ref.Bytes, "text/plain; charset=utf-8", ref.SHA256)
+	if putErr == nil {
+		return nil
+	}
 	stored, err := s.readDiffBody(ctx, organization, project, ref)
 	if err != nil {
 		return errors.Join(putErr, err)
@@ -55,6 +59,48 @@ func (s *Service) storeDiffBody(ctx context.Context, organization, project strin
 		return errors.New("stored diff body integrity mismatch")
 	}
 	return nil
+}
+
+func runDiffBodyBatch(ctx context.Context, count int, fn func(context.Context, int) error) error {
+	if count == 0 {
+		return nil
+	}
+	batchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sem := make(chan struct{}, min(count, diffBodyConcurrency))
+	var (
+		wg       sync.WaitGroup
+		firstErr error
+		errOnce  sync.Once
+	)
+loop:
+	for i := range count {
+		select {
+		case <-batchCtx.Done():
+			break loop
+		case sem <- struct{}{}:
+		}
+		if batchCtx.Err() != nil {
+			<-sem
+			break loop
+		}
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := fn(batchCtx, idx); err != nil {
+				errOnce.Do(func() {
+					firstErr = err
+					cancel()
+				})
+			}
+		}(i)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 func (s *Service) readDiffBody(ctx context.Context, organization, project string, ref diffbody.Reference) (string, error) {
@@ -136,15 +182,22 @@ func (s *Service) uploadAttemptDiff(c echo.Context, organization Organization, c
 	if err != nil || status != http.StatusNoContent {
 		return nil, status, result, err
 	}
-	unlock := s.attachmentLocks.lock(organization.ID, false)
-	defer unlock()
-	for i, file := range files {
-		if file.PatchBody == nil {
-			continue
+	project := diffProject(c.Request().URL.Path)
+	if err := runDiffBodyBatch(c.Request().Context(), len(files), func(ctx context.Context, i int) error {
+		if files[i].PatchBody == nil {
+			return nil
 		}
-		if err := s.storeDiffBody(c.Request().Context(), organization.ID, diffProject(c.Request().URL.Path), *file.PatchBody, patches[i]); err != nil {
-			return nil, http.StatusBadGateway, nil, err
+		unlock := s.attachmentLocks.lockNamespace(organization.ID, attachmentNamespaceDiffs, false)
+		defer unlock()
+		if s.registry != nil {
+			current, err := s.readyOrganization(ctx, organization.ID)
+			if err != nil || current.Generation != organization.Generation {
+				return ErrOrganizationConflict
+			}
 		}
+		return s.storeDiffBody(ctx, organization.ID, project, *files[i].PatchBody, patches[i])
+	}); err != nil {
+		return nil, http.StatusBadGateway, nil, err
 	}
 	return body, 0, nil, nil
 }
@@ -153,19 +206,21 @@ func (s *Service) hydrateAttemptDiff(ctx context.Context, organization, project 
 	if diff == nil {
 		return nil
 	}
-	for i := range diff.Files {
+	return runDiffBodyBatch(ctx, len(diff.Files), func(ctx context.Context, i int) error {
 		file := &diff.Files[i]
 		if file.PatchBody == nil {
-			continue
+			return nil
 		}
+		unlock := s.attachmentLocks.lockNamespace(organization, attachmentNamespaceDiffs, false)
 		patch, err := s.readDiffBody(ctx, organization, project, *file.PatchBody)
+		unlock()
 		if err != nil {
 			return err
 		}
 		file.Patch = patch
 		file.PatchBody = nil
-	}
-	return nil
+		return nil
+	})
 }
 
 func replaceDiffResponse(response *http.Response, raw []byte) {
@@ -194,8 +249,6 @@ func (s *Service) attemptDiffResponse(c echo.Context, organization Organization,
 	if err = errors.Join(err, response.Body.Close()); err != nil {
 		return err
 	}
-	unlock := s.attachmentLocks.lock(organization.ID, false)
-	defer unlock()
 	if isMCP {
 		var frame map[string]json.RawMessage
 		var result struct {
@@ -280,72 +333,4 @@ func pageHydratedDiff(diff *tracker.AttemptDiff, args operatortool.ChangeArgumen
 		next = &position
 	}
 	return value, next
-}
-
-func (s *Service) maintainAttemptDiffBodies(ctx context.Context, organization Organization) (bool, error) {
-	status, raw, err := s.serviceCall(ctx, organization, "/internal/v1/diff-bodies/batch", struct{}{}, nil)
-	if err != nil {
-		return false, err
-	}
-	if status != http.StatusOK {
-		return false, fmt.Errorf("diff body batch refused: %d", status)
-	}
-	var batch diffbody.Batch
-	if err := json.Unmarshal(raw, &batch); err != nil {
-		return false, err
-	}
-	unlock := s.attachmentLocks.lock(organization.ID, false)
-	defer unlock()
-	for _, file := range batch.Files {
-		if file.Organization != organization.ID {
-			return false, errors.New("diff body batch organization mismatch")
-		}
-		if err := file.Body.Validate(organization.ID, file.Project, tracker.MaxDiffPatchBytes); err != nil {
-			return false, err
-		}
-		path := "/internal/v1/diff-bodies/deleted"
-		var payload any = map[string]string{"key": file.Body.Key}
-		if file.Patch != "" {
-			if err := s.storeDiffBody(ctx, organization.ID, file.Project, file.Body, file.Patch); err != nil {
-				return false, err
-			}
-			file.Patch = ""
-			path, payload = "/internal/v1/diff-bodies/stored", file
-		} else if err := s.attachments.Delete(ctx, file.Body.Key); err != nil {
-			return false, err
-		}
-		status, err := s.serviceRequest(ctx, organization, path, payload, nil)
-		if err != nil {
-			return false, err
-		}
-		if status != http.StatusNoContent {
-			return false, fmt.Errorf("diff body acknowledgment refused: %d", status)
-		}
-	}
-	return len(batch.Files) > 0, nil
-}
-
-func (s *Service) maintainOrganizationDiffBodies(ctx context.Context) {
-	if s.attachments == nil || s.config.now().Before(s.diffBodySweepAt) {
-		return
-	}
-	organizations, err := s.registry.List(ctx)
-	if err != nil {
-		s.config.Logger.WarnContext(ctx, "diff body registry unavailable", "error", err)
-		return
-	}
-	pending := false
-	for _, organization := range organizations {
-		if organization.State != "ready" {
-			continue
-		}
-		active, err := s.maintainAttemptDiffBodies(ctx, organization)
-		pending = pending || active || err != nil
-		if err != nil && !errors.Is(err, context.Canceled) {
-			s.config.Logger.WarnContext(ctx, "diff body maintenance failed", "organization", organization.ID, "error", err)
-		}
-	}
-	if !pending {
-		s.diffBodySweepAt = s.config.now().Add(time.Hour)
-	}
 }

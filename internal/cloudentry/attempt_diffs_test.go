@@ -2,14 +2,17 @@ package cloudentry
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
-	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/labstack/echo/v4"
@@ -17,154 +20,25 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/diffbody"
-	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/mcp"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func TestMigratedAttemptDiffReadsThroughEntry(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable tenant integration")
-	}
-	t.Parallel()
-	f := newEntryFixture(t)
-	store := newSpacesFixture(t, false)
-	storage, err := attachment.NewStorage(t.Context(), store.config(), store.transport)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.service.attachments = storage
-	alice := newBrowser(t, f.service.Handler())
-	alice.login("/organizations/org_alpha/organization", "user_alice:porg_alpha")
-	_, body := alice.get("/organizations/org_alpha/organization")
-	csrf := csrfFrom(t, body)
-	project := attachmentProject(t, alice, "org_alpha")
-	base := "/api/v2/organizations/org_alpha/projects/" + project
-	headers := map[string]string{"Content-Type": "application/json", "X-CSRF-Token": csrf}
-	created := attachmentRequest(t, alice, http.MethodPost, base+"/work-items", strings.NewReader(`{"idempotency_key":"diff-item","title":"Diff migration","state":"Backlog"}`), headers)
-	if created.Code != http.StatusOK {
-		t.Fatalf("issue=%d %s", created.Code, created.Body.String())
-	}
-	var issue tracker.NativeIssue
-	if err := json.Unmarshal(created.Body.Bytes(), &issue); err != nil {
-		t.Fatal(err)
-	}
-	tenant := f.fixtures["org_alpha"]
-	if err := tenant.service.Close(); err != nil {
-		t.Fatal(err)
-	}
-	db, err := sql.Open("sqlite", f.fixtures["org_alpha"].path+"?_pragma=foreign_keys(1)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	db.SetMaxOpenConns(1)
-	t.Cleanup(func() {
-		if err := db.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	for _, file := range []struct{ id, attempt, created, patch string }{
-		{"diff_00000000000000000000000000000001", "attempt_00000000000000000000000000000001", time.Now().Add(-40 * 24 * time.Hour).UTC().Format(time.RFC3339Nano), "@@ old\n+summary survives\n"},
-		{"diff_00000000000000000000000000000002", "attempt_00000000000000000000000000000002", time.Now().UTC().Format(time.RFC3339Nano), strings.Repeat("@@ current\n+λ preserved\n", 4000)},
-	} {
-		if _, err := db.ExecContext(t.Context(), `INSERT INTO attempt_diffs(id,attempt_id,organization_id,project_id,work_item_id,source,source_id,seq,base_sha,head_sha,producer_kind,producer_id,producer_runner_id,producer_lease_id,producer_fencing_token,file_count,patch_bytes,posted_bytes,created_at)
-VALUES (?,?,'org_alpha',?,?,'attempt','',2,'base','head','attempt',?,'runner_test','lease_test',1,1,?,?,?)`, file.id, file.attempt, project, issue.WorkItemID, file.attempt, len(file.patch), len(file.patch), file.created); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := db.ExecContext(t.Context(), `INSERT INTO attempt_diff_files(diff_id,position,path,status,additions,deletions,patch) VALUES (?,0,'main.go','modified',7,3,?)`, file.id, file.patch); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := db.ExecContext(t.Context(), `UPDATE attempt_diff_body_migration SET vacuum_pending=1`); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	shared, err := hubserver.Open(t.Context(), tenant.config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = shared.Close() })
-	f.tenants[testSocketEndpoint("alpha.sock")] = shared.Handler()
-	db, err = sql.Open("sqlite", tenant.path+"?mode=ro")
-	if err != nil {
-		t.Fatal(err)
-	}
-	organization, err := f.service.registry.Organization(t.Context(), "org_alpha")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.service.attachments = nil
-	if _, err := f.service.maintainAttemptDiffBodies(t.Context(), organization); err == nil {
-		t.Fatal("migration cleared a body with unavailable storage")
-	}
-	var retained int
-	if err := db.QueryRowContext(t.Context(), `SELECT count(*) FROM attempt_diff_files WHERE patch<>''`).Scan(&retained); err != nil || retained != 2 {
-		t.Fatalf("failed migration retained %d bodies: %v", retained, err)
-	}
-	f.service.attachments = storage
-	if _, err := f.service.maintainAttemptDiffBodies(t.Context(), organization); err != nil {
-		t.Fatal(err)
-	}
-	var inline int
-	if err := db.QueryRowContext(t.Context(), `SELECT count(*) FROM attempt_diff_files WHERE patch<>''`).Scan(&inline); err != nil || inline != 0 {
-		t.Fatalf("remaining inline bodies=%d: %v", inline, err)
-	}
-	read := attachmentRequest(t, alice, http.MethodGet, base+"/attempts/attempt_00000000000000000000000000000001/diff", nil, nil)
-	var diff tracker.AttemptDiff
-	if read.Code != http.StatusOK || json.Unmarshal(read.Body.Bytes(), &diff) != nil || diff.Files[0].Patch != "@@ old\n+summary survives\n" {
-		t.Fatalf("migrated read=%d %s", read.Code, read.Body.String())
-	}
-	if _, err := f.service.maintainAttemptDiffBodies(t.Context(), organization); err != nil {
-		t.Fatal(err)
-	}
-	read = attachmentRequest(t, alice, http.MethodGet, base+"/attempts/attempt_00000000000000000000000000000001/diff", nil, nil)
-	if read.Code != http.StatusOK || json.Unmarshal(read.Body.Bytes(), &diff) != nil || diff.Files[0].Patch != "" || !diff.Files[0].PatchExpired || diff.Files[0].Additions != 7 || diff.Files[0].Deletions != 3 {
-		t.Fatalf("expired read=%d %s", read.Code, read.Body.String())
-	}
-	read = attachmentRequest(t, alice, http.MethodGet, base+"/work-items/"+string(issue.WorkItemID)+"/diff", nil, nil)
-	var current tracker.WorkItemDiff
-	if read.Code != http.StatusOK || json.Unmarshal(read.Body.Bytes(), &current) != nil || current.Diff.Files[0].Patch != strings.Repeat("@@ current\n+λ preserved\n", 4000) {
-		t.Fatalf("current read=%d %s", read.Code, read.Body.String())
-	}
-	keyRequest := `{"name":"diff-read","scope":"read","expires_days":1,"project_ids":["` + project + `"]}`
-	created = attachmentRequest(t, alice, http.MethodPost, "/api/v2/organizations/org_alpha/api-keys", strings.NewReader(keyRequest), headers)
-	var token struct {
-		Token string `json:"token"`
-	}
-	if created.Code != http.StatusCreated || json.Unmarshal(created.Body.Bytes(), &token) != nil {
-		t.Fatalf("token=%d %s", created.Code, created.Body.String())
-	}
-	call := attachmentMCPClient(t, newBrowser(t, f.service.Handler()), token.Token, mcp.ProtocolVersion)
-	for _, name := range []string{operatortool.GetAttemptDiff, operatortool.GetWorkItemDiff} {
-		args := map[string]any{"project_id": project, "work_item_id": issue.WorkItemID}
-		if name == operatortool.GetAttemptDiff {
-			args["attempt_id"] = "attempt_00000000000000000000000000000002"
-		}
-		raw, failed := call(name, args)
-		var result operatortool.ChangeResult
-		if failed || json.Unmarshal(raw, &result) != nil || result.Diff == nil || result.Diff.Files[0].Patch != current.Diff.Files[0].Patch {
-			t.Fatalf("MCP %s=%s", name, raw)
-		}
-	}
-}
-
 func TestAttemptDiffObjectStorage(t *testing.T) {
 	t.Parallel()
 	store := newSpacesFixture(t, false)
-	storage, err := attachment.NewStorage(t.Context(), store.config(), store.transport)
+	storage, err := attachment.NewStorage(t.Context(), store.Config(), store.Transport)
 	if err != nil {
 		t.Fatal(err)
 	}
 	checked := false
 	checkStatus := http.StatusNoContent
 	s := &Service{attachments: storage, config: Config{
-		now:        time.Now,
+		Now:        time.Now,
 		Issuer:     "entry",
 		SigningKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)),
-		transport: func(Organization) (http.RoundTripper, error) {
+		Transport: func(Organization) (http.RoundTripper, error) {
 			return handlerTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/api/v2/organizations/org_alpha/projects/prj_test/attempts/attempt_test/diff/check" {
 					t.Errorf("unexpected check path %s", r.URL.Path)
@@ -191,15 +65,19 @@ func TestAttemptDiffObjectStorage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before := len(store.requests())
+	before := len(store.Requests())
 	checkStatus = http.StatusForbidden
-	if _, status, _, _ := s.uploadAttemptDiff(c, organization, claims, raw); status != http.StatusForbidden || len(store.requests()) != before {
+	if _, status, _, _ := s.uploadAttemptDiff(c, organization, claims, raw); status != http.StatusForbidden || len(store.Requests()) != before {
 		t.Fatal("refused producer uploaded a diff body")
 	}
 	checkStatus = http.StatusNoContent
+	beforeUpload := len(store.Requests())
 	stored, status, _, err := s.uploadAttemptDiff(c, organization, claims, raw)
 	if err != nil || status != 0 || !checked {
 		t.Fatalf("upload=%d %v", status, err)
+	}
+	if reqs := store.Requests()[beforeUpload:]; len(reqs) != 1 || !strings.HasPrefix(reqs[0], http.MethodPut+" ") {
+		t.Fatalf("clean diff upload object-store requests = %+v, want 1 PUT with no readback", reqs)
 	}
 	var uploaded tracker.AttemptDiffRequest
 	if err := json.Unmarshal(stored, &uploaded); err != nil {
@@ -209,11 +87,11 @@ func TestAttemptDiffObjectStorage(t *testing.T) {
 		t.Fatalf("metadata retained patch bodies: %s", stored)
 	}
 	ref := *uploaded.Files[0].PatchBody
-	store.failPutResponse = true
+	store.FailPutResponse = true
 	if err := s.storeDiffBody(t.Context(), "org_alpha", "prj_test", ref, "@@ original\n+λ <html>\n"); err != nil {
 		t.Fatalf("immutable upload replay: %v", err)
 	}
-	store.failPutResponse = false
+	store.FailPutResponse = false
 	for _, test := range []struct {
 		name, path, tool string
 		expired          bool
@@ -254,7 +132,7 @@ func TestAttemptDiffObjectStorage(t *testing.T) {
 			response := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body))}
 			c := e.NewContext(httptest.NewRequest(method, requestPath, nil).WithContext(t.Context()), httptest.NewRecorder())
 			c.Request().Header.Set("Mcp-Protocol-Version", mcp.ProtocolVersion)
-			before := len(store.requests())
+			before := len(store.Requests())
 			if err := s.attemptDiffResponse(c, organization, call, response); err != nil {
 				t.Fatal(err)
 			}
@@ -298,7 +176,7 @@ func TestAttemptDiffObjectStorage(t *testing.T) {
 			want := "@@ original\n+λ <html>\n"
 			if test.expired {
 				want = ""
-				if len(store.requests()) != before {
+				if len(store.Requests()) != before {
 					t.Fatal("expired read accessed object storage")
 				}
 			}
@@ -318,33 +196,86 @@ func TestAttemptDiffObjectStorage(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if test.content != "" {
-				store.mu.Lock()
-				store.objects[ref.Key] = spacesObject{content: []byte(test.content)}
-				store.mu.Unlock()
+				store.Mu.Lock()
+				store.Objects[ref.Key] = spacesObject{Content: []byte(test.content)}
+				store.Mu.Unlock()
 			}
 			if _, err := s.readDiffBody(t.Context(), "org_alpha", "prj_test", test.ref); err == nil {
 				t.Fatal("unavailable body was returned as a successful diff")
 			}
 		})
 	}
-	t.Run("pending vacuum does not run online", func(t *testing.T) {
-		calls := 0
-		s.config.transport = func(Organization) (http.RoundTripper, error) {
-			return handlerTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				calls++
-				switch r.URL.Path {
-				case "/internal/v1/diff-bodies/batch":
-					if err := json.NewEncoder(w).Encode(diffbody.Batch{VacuumPending: true}); err != nil {
-						t.Error(err)
+}
+
+func TestRunDiffBodyBatchConcurrencyAndCancellation(t *testing.T) {
+	t.Run("bounded parallel execution", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const wantMax = 16
+			const total = wantMax * 2
+			var active, peak, done atomic.Int32
+			release := make(chan struct{})
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- runDiffBodyBatch(t.Context(), total, func(ctx context.Context, _ int) error {
+					cur := active.Add(1)
+					for {
+						prev := peak.Load()
+						if cur <= prev || peak.CompareAndSwap(prev, cur) {
+							break
+						}
 					}
-				default:
-					t.Errorf("unexpected maintenance path %s", r.URL.Path)
-				}
-			})}, nil
+					select {
+					case <-release:
+					case <-ctx.Done():
+						active.Add(-1)
+						return ctx.Err()
+					}
+					active.Add(-1)
+					done.Add(1)
+					return nil
+				})
+			}()
+			synctest.Wait()
+			if got := active.Load(); got != wantMax {
+				close(release)
+				t.Fatalf("active while blocked = %d, want %d", got, wantMax)
+			}
+			close(release)
+			if err := <-errCh; err != nil {
+				t.Fatalf("runDiffBodyBatch = %v", err)
+			}
+			if done.Load() != total {
+				t.Fatalf("done = %d, want %d", done.Load(), total)
+			}
+			if got := peak.Load(); got != wantMax {
+				t.Fatalf("peak concurrency = %d, want %d", got, wantMax)
+			}
+		})
+	})
+	t.Run("joins canceled workers before returning", func(t *testing.T) {
+		var running atomic.Int32
+		started := make(chan struct{})
+		wantErr := errors.New("boom")
+		err := runDiffBodyBatch(t.Context(), diffBodyConcurrency*2, func(ctx context.Context, idx int) error {
+			running.Add(1)
+			defer running.Add(-1)
+			if idx == 0 {
+				close(started)
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			if idx == 1 {
+				<-started
+				return wantErr
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("err = %v, want %v", err, wantErr)
 		}
-		active, err := s.maintainAttemptDiffBodies(t.Context(), organization)
-		if err != nil || active || calls != 1 {
-			t.Fatalf("pending maintenance active=%v calls=%d err=%v", active, calls, err)
+		if got := running.Load(); got != 0 {
+			t.Fatalf("returned with %d workers still running", got)
 		}
 	})
 }

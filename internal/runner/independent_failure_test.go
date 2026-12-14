@@ -10,6 +10,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/failureattribution"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/progresscheck"
+	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
+	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
+	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -28,6 +32,16 @@ func (e *independentReviewExecution) Step(ctx context.Context, binding tracker.N
 }
 
 func TestIndependentFailureReviewResume(t *testing.T) {
+	repo := initRunnerSourceRepo(t)
+	base := strings.TrimSpace(runRunnerGit(t, repo, "rev-parse", "HEAD"))
+	attemptDiffFile(t, repo, "example.txt", "candidate\n")
+	runRunnerGit(t, repo, "add", "example.txt")
+	runRunnerGit(t, repo, "commit", "-m", "Candidate")
+	head := strings.TrimSpace(runRunnerGit(t, repo, "rev-parse", "HEAD"))
+	capture, err := workspace.CaptureChangeSource(t.Context(), repo, base, head)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, test := range []struct {
 		name                                                                   string
 		pending, unknown, refused, changedSource, changedPolicy, humanFeedback bool
@@ -42,16 +56,6 @@ func TestIndependentFailureReviewResume(t *testing.T) {
 		{name: "new human feedback requires implementation", humanFeedback: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			repo := initRunnerSourceRepo(t)
-			base := strings.TrimSpace(runRunnerGit(t, repo, "rev-parse", "HEAD"))
-			attemptDiffFile(t, repo, "example.txt", "candidate\n")
-			runRunnerGit(t, repo, "add", "example.txt")
-			runRunnerGit(t, repo, "commit", "-m", "Candidate")
-			head := strings.TrimSpace(runRunnerGit(t, repo, "rev-parse", "HEAD"))
-			capture, err := workspace.CaptureChangeSource(t.Context(), repo, base, head)
-			if err != nil {
-				t.Fatal(err)
-			}
 			now := time.Date(2026, 10, 27, 7, 0, 0, 0, time.UTC)
 			version := tracker.ChangeVersion{ID: "version_example", ChangeID: "change_example", ChangeVersionInput: tracker.ChangeVersionInput{BaseSHA: base, HeadSHA: head, RunID: "run_example", AttemptID: "attempt_example", PolicyID: "policy_example", Source: &capture.Source, Repository: "https://github.com/example-org/example-project"}}
 			version.Policy.ID = version.PolicyID
@@ -74,7 +78,6 @@ func TestIndependentFailureReviewResume(t *testing.T) {
 				review.RepairRefusal = "Dependencies cannot form a cycle"
 			}
 			recovery.ChangeDetail.Reviews = append(recovery.ChangeDetail.Reviews, review)
-			recovery.ChangeDetail.Summary.NativeReview = "changes_requested"
 			if test.humanFeedback {
 				recovery.Discussion = []tracker.NativeComment{{ID: "feedback", Actor: tracker.Actor{Kind: "human", PrincipalID: "human_example"}, Body: "Revise the implementation", CreatedAt: now, UpdatedAt: now}}
 			}
@@ -94,7 +97,7 @@ func TestIndependentFailureReviewResume(t *testing.T) {
 				current.Version.HeadSHA = strings.Repeat("d", 40)
 				local.HeadSHA = current.Version.HeadSHA
 			}
-			if nativeReviewResumeMatches(recovery, local, current) != test.want {
+			if phaserecovery.ReviewMatches(recovery, local, current) != test.want {
 				t.Fatalf("source binding reused changed source=%v", test.changedSource)
 			}
 			if !test.changedSource && tracker.NativeStepReviewState(recovery) != originalState {
@@ -109,10 +112,18 @@ func TestIndependentFailureReviewResume(t *testing.T) {
 			owner := &independentReviewExecution{
 				reworkReviewExecution: &reworkReviewExecution{
 					reworkArtifactsExecution: reworkArtifactsExecution{base: base, testExecution: testExecution{recovery: recovery}},
-					source:                   *current,
 				},
 				receipts: retryStepExecution{finalizingTestExecution: &finalizingTestExecution{}},
 			}
+			criteriaRev, revErr := progresscheck.CriteriaRevision(nil)
+			if revErr != nil {
+				t.Fatal(revErr)
+			}
+			owner.latestVerdict = &progresscheck.RoundVerdict{
+				RoundInput: progresscheck.RoundInput{CriteriaRevision: criteriaRev, HeadSHA: head},
+				AttemptID:  version.AttemptID,
+			}
+			owner.Source = *current
 			input := NativeValidation{Version: &version, Diff: &connector.ValidationDiff{Repository: version.Repository, BaseSHA: base, HeadSHA: head, Digest: "fixture-diff"}}
 			receipt, err := validationStepBinding(owner, input, "review")
 			if err != nil {
@@ -130,7 +141,16 @@ func TestIndependentFailureReviewResume(t *testing.T) {
 			}
 			agent := &resolvingReworkAgent{t: t, reviewVerdict: "pass"}
 			cfg := config.Config{Tracker: config.Tracker{Kind: config.TrackerHubNative}, Gate: gate.Config{Run: "check-input", AutomatedReview: gate.AutomatedReviewRequired}}
-			r, err := NewRunner(Dependencies{Workflow: config.Workflow{Config: cfg, Prompt: "Complete the source"}, Workspace: backend, AgentBackend: agent})
+			sessions := &fakeSessionStore{sessionID: 73}
+			if err := sessions.ReconcileSessionFinalization(t.Context(), prior.ImplementationReview.SessionID, &sessionmodel.Finalization{
+				SessionID: prior.ImplementationReview.SessionID,
+				Finish:    store.SessionFinish{CompletedAt: prior.CreatedAt, FinalState: FinalStateCompleted},
+				Usage:     store.UsageEvent{SessionID: prior.ImplementationReview.SessionID, IssueID: "native", Identifier: "native#1", StartedAt: prior.CreatedAt, FinishedAt: prior.CreatedAt, Outcome: FinalStateCompleted},
+				Phase:     &store.WorkflowPhaseEvent{SessionID: prior.ImplementationReview.SessionID, IssueID: "native", Identifier: "native#1", PhaseType: store.WorkflowPhaseTypeAgentSession, PhaseName: "agent_active", Status: FinalStateCompleted, StartedAt: prior.CreatedAt, FinishedAt: prior.CreatedAt},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Store: sessions, Workflow: config.Workflow{Config: cfg, Prompt: "Complete the source"}, Workspace: backend, AgentBackend: agent})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -138,6 +158,9 @@ func TestIndependentFailureReviewResume(t *testing.T) {
 			result, err := r.Run(t.Context(), RunRequest{Mode: RunModeImplement, Issue: connector.Issue{ID: "native", Identifier: "native#1", State: "Rework"}, Execution: owner})
 			if err != nil {
 				t.Fatal(err)
+			}
+			if sessions.startCalls != 1 || sessions.finishCalls != 2 || sessions.usageCalls != 2 || sessions.usage.SessionID != 73 || sessions.phase.SessionID != 73 || sessions.finished.Turns != 0 || sessions.finished.FinalState != FinalStateCompleted {
+				t.Fatal("repair retry lost its bookkeeping-only session")
 			}
 			if result.TurnStarted || agent.calls != 0 || agent.reviewCalls != 0 || backend.validationCalls != 1 || backend.finalizationCalls != 1 {
 				t.Fatalf("repair retry repeated valid work or reused a failed gate: turn=%v coding=%d reviews=%d gates=%d finalizations=%d", result.TurnStarted, agent.calls, agent.reviewCalls, backend.validationCalls, backend.finalizationCalls)

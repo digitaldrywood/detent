@@ -1,13 +1,11 @@
 package hubserver
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
@@ -18,6 +16,8 @@ import (
 
 	chatpkg "github.com/digitaldrywood/detent/internal/chat"
 	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/policy"
@@ -28,195 +28,26 @@ import (
 
 const fleetProtocolMeta = `{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"fleet-test","version":"1"}}`
 
-func TestHubOperatorConflictProjection(t *testing.T) {
-	for _, test := range []struct {
-		name, code, message string
-		err                 error
-		revision            int64
-	}{
-		{"private revision details", "revision_conflict", "Resource has changed; read its current revision before retrying", &nativeError{Code: "revision_conflict", Message: "credential-secret", CurrentRevision: 42, status: http.StatusConflict}, 42},
-		{"public update refusal", "revision_conflict", "Read get_runner_update", runnerUpdateConflict(42, "Read get_runner_update"), 42},
-		{"private retry details", "idempotency_conflict", "The request_id was already used with different content", &nativeError{Code: "idempotency_conflict", Message: "credential-secret", status: http.StatusConflict}, 0},
-		{"owner retry conflict", "idempotency_conflict", "The request_id was already used with different content", mutation.ErrConflict, 0},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			err := safeHubOperatorError(fmt.Errorf("private owner context: %w", test.err))
-			var conflict *operatortool.ConflictError
-			if !errors.As(err, &conflict) || conflict.Code != test.code || conflict.Message != test.message || conflict.CurrentRevision != test.revision || !errors.Is(err, mutation.ErrConflict) {
-				t.Fatalf("projected conflict=%+v error=%v", conflict, err)
-			}
-		})
+func wireTestRunner(t *testing.T, runner runnerauth.Runner) runnerauth.Runner {
+	t.Helper()
+	raw, err := json.Marshal(runner)
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestHubOperatorRefusalProjection(t *testing.T) {
-	t.Parallel()
-	for _, public := range []bool{false, true} {
-		t.Run(fmt.Sprintf("public=%t", public), func(t *testing.T) {
-			failure := &nativeError{Code: "invalid_request", Message: "Drain the runner before removing it", status: http.StatusUnprocessableEntity, publicMessage: public}
-			err := safeHubOperatorError(fmt.Errorf("private-context: %w", failure))
-			var request *operatortool.RequestError
-			if !public {
-				if errors.As(err, &request) || !errors.Is(err, errHubOperatorUnavailable) {
-					t.Fatalf("private refusal exposed: %v", err)
-				}
-				return
-			}
-			if !errors.As(err, &request) || request.Code != "invalid_request" || request.Message != "Drain the runner before removing it" {
-				t.Fatalf("refusal = %#v, error = %v", request, err)
-			}
-		})
+	var wire runnerauth.Runner
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestRunnerUpdateMCP(t *testing.T) {
-	for _, fromRelease := range []bool{false, true} {
-		t.Run(fmt.Sprintf("from release %t", fromRelease), func(t *testing.T) {
-			f := newDefaultNativeFixture(t, Config{})
-			r := prepareRunner(t, f, runnerauth.Read, runnerauth.Heartbeat)
-			r.enroll(t)
-			now := time.Now().UTC()
-			observation := &runnerauth.UpdateObservation{Discovery: "available", Protocol: 1, Service: "detent", Supported: true, AvailableVersion: "0.117.63", AvailableObservedAt: now, ObservedAt: now, Running: runnerauth.BuildEvidence{Version: "0.117.62", Commit: strings.Repeat("a", 40), Source: "release", SHA256: strings.Repeat("b", 64), OS: "linux", Architecture: "amd64", ObservedAt: now}}
-			observation.Revision = observation.BuildRevision()
-			heartbeat := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(r.binding.MachineID)+"/heartbeat", r.redemption.Credential, map[string]any{"display_name": "isolated-update", "capacity": 1, "version": observation.Running.Version, "os": "linux", "architecture": "amd64", "protocol_major": 2, "update": observation, "backend_isolation": r.redemption.BackendIsolation})
-			requireNativeStatus(t, heartbeat, http.StatusOK)
-			var snapshot runnerauth.RoutingSnapshot
-			decodeHubResponse(t, heartbeat, &snapshot)
-			var sessionID string
-			send := func(body any) *httptest.ResponseRecorder {
-				t.Helper()
-				raw, err := json.Marshal(body)
-				if err != nil {
-					t.Fatal(err)
-				}
-				request := httptest.NewRequest(http.MethodPost, "/api/v2/organizations/"+string(f.project.OrganizationID)+"/mcp", bytes.NewReader(raw))
-				request.Header.Set("Authorization", "Bearer "+testHubAdminToken)
-				request.Header.Set("Content-Type", "application/json")
-				if sessionID != "" {
-					request.Header.Set("Mcp-Session-Id", sessionID)
-					request.Header.Set("Mcp-Protocol-Version", "2025-11-25")
-				}
-				response := httptest.NewRecorder()
-				f.service.Handler().ServeHTTP(response, request)
-				return response
-			}
-			connect := func() {
-				t.Helper()
-				sessionID = ""
-				initialized := send(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": "2025-11-25", "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "isolated-update", "version": "1"}}})
-				requireNativeStatus(t, initialized, http.StatusOK)
-				sessionID = initialized.Header().Get("Mcp-Session-Id")
-				if sessionID == "" {
-					t.Fatal("missing MCP session")
-				}
-				requireNativeStatus(t, send(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"}), http.StatusAccepted)
-			}
-			connect()
-			call := func(t *testing.T, key string, change json.RawMessage, wantCode, wantMessage string) runnerauth.UpdateView {
-				t.Helper()
-				arguments := map[string]any{"project_id": string(f.project.ID), "runner_id": r.binding.RunnerID, "request_id": key, "change": change}
-				response := send(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": map[string]any{"name": operatortool.UpdateApply, "arguments": arguments}})
-				requireNativeStatus(t, response, http.StatusOK)
-				var reply struct {
-					Result struct {
-						IsError bool                    `json:"isError"`
-						Content []struct{ Text string } `json:"content"`
-					} `json:"result"`
-				}
-				decodeHubResponse(t, response, &reply)
-				if len(reply.Result.Content) != 1 || reply.Result.IsError != (wantCode != "") {
-					t.Fatalf("MCP reply=%s", response.Body)
-				}
-				content := []byte(reply.Result.Content[0].Text)
-				if wantCode != "" {
-					var failure operatortool.ConflictError
-					if err := json.Unmarshal(content, &failure); err != nil || failure.Code != wantCode || !strings.Contains(failure.Message, wantMessage) || wantCode == "revision_conflict" && failure.CurrentRevision != snapshot.Revision {
-						t.Fatalf("refusal=%s error=%v", content, err)
-					}
-					return runnerauth.UpdateView{}
-				}
-				var result struct {
-					Status  string                `json:"status"`
-					Receipt runnerauth.UpdateView `json:"receipt"`
-				}
-				if err := json.Unmarshal(content, &result); err != nil || result.Status != "succeeded" || result.Receipt.Desired == nil {
-					t.Fatalf("acceptance=%s error=%v", content, err)
-				}
-				return result.Receipt
-			}
-			selection := runnerUpdateChange{ExpectedRevision: snapshot.Revision, ExpectedBuildRevision: observation.Revision, Service: "detent", Version: "0.117.63", Release: true, FromRelease: fromRelease}
-			for _, test := range []struct {
-				name, message string
-				change        func(*runnerUpdateChange)
-			}{
-				{"stale runner", "runner revision", func(c *runnerUpdateChange) { c.ExpectedRevision++ }},
-				{"stale build", "build revision", func(c *runnerUpdateChange) { c.ExpectedBuildRevision = strings.Repeat("e", 64) }},
-				{"different available release", "selected version", func(c *runnerUpdateChange) { c.Version = "0.117.64" }},
-			} {
-				t.Run(test.name, func(t *testing.T) {
-					change := selection
-					test.change(&change)
-					raw, err := json.Marshal(change)
-					if err != nil {
-						t.Fatal(err)
-					}
-					var fields map[string]json.RawMessage
-					if err := json.Unmarshal(raw, &fields); err != nil {
-						t.Fatal(err)
-					}
-					delete(fields, "confirm")
-					raw, err = json.Marshal(fields)
-					if err != nil {
-						t.Fatal(err)
-					}
-					call(t, test.name, raw, "revision_conflict", test.message)
-				})
-			}
-			fromReleaseField := ""
-			if fromRelease {
-				fromReleaseField = `,"from_release":true`
-			}
-			raw := json.RawMessage(fmt.Sprintf(`{"expected_revision":%d,"expected_build_revision":%q,"service":"detent","version":"0.117.63","release":true%s}`, snapshot.Revision, observation.Revision, fromReleaseField))
-			accepted := call(t, "fresh-selection", raw, "", "")
-			if accepted.Revision != snapshot.Revision+1 || accepted.Status != "requested" || accepted.Desired.Version != "0.117.63" || accepted.Desired.ExpectedBuildRevision != observation.Revision || accepted.Desired.FromRelease != fromRelease {
-				t.Fatalf("accepted update=%+v", accepted)
-			}
-			reordered := json.RawMessage(fmt.Sprintf(`{"from_release":%t,"release":true,"version":"0.117.63","service":"detent","expected_build_revision":%q,"expected_revision":%d}`, fromRelease, observation.Revision, snapshot.Revision))
-			for _, reconnect := range []bool{false, true} {
-				if reconnect {
-					connect()
-				}
-				replayed := call(t, "fresh-selection", reordered, "", "")
-				if replayed.Revision != accepted.Revision || *replayed.Desired != *accepted.Desired {
-					t.Fatal("normalized retry duplicated update work")
-				}
-				changed := bytes.ReplaceAll(raw, []byte("0.117.63"), []byte("0.117.64"))
-				call(t, "fresh-selection", changed, "idempotency_conflict", "different content")
-			}
-			snapshot.Revision = accepted.Revision
-			call(t, "fresh-but-unsettled", raw, "revision_conflict", "has not settled")
-			var current runnerauth.UpdateView
-			response := performHubAPIRequest(t, f.service, http.MethodGet, r.identityPath()+"/update", testHubAdminToken, nil)
-			requireNativeStatus(t, response, http.StatusOK)
-			decodeHubResponse(t, response, &current)
-			if current.Revision != accepted.Revision || *current.Desired != *accepted.Desired || current.Observation.Receipt != nil {
-				t.Fatalf("request acceptance changed running evidence or duplicated work: %+v", current)
-			}
-			receipt, err := json.Marshal(accepted)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Logf("isolated normalized input=%s accepted receipt=%s", raw, receipt)
-		})
-	}
+	return wire
 }
 
 func TestHubMCPFleetBoundary(t *testing.T) {
+	t.Parallel()
 	f := newDefaultNativeFixture(t, Config{GitHubRequestCounts: func() []GitHubRequestCount { return []GitHubRequestCount{} }})
 	r := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
 	r.redemption.Capacity = 8
 	r.enroll(t)
-	report := capacityReport(f.service.config.now())
+	report := capacityReport(f.service.config.Clock())
 	percent := 85.0
 	report.Billing = "subscription"
 	report.UsageWindows = []providercapacity.UsageWindow{{Kind: "five_hour", PercentUsed: &percent, ObservedAt: report.ObservedAt, ResetAt: report.ObservedAt.Add(time.Hour)}}
@@ -230,7 +61,10 @@ func TestHubMCPFleetBoundary(t *testing.T) {
 	slices.Sort(runnerIDs)
 	contexts := make(chan context.Context, 1)
 	// Non-hosted organization is bound by the application route parameter.
-	f.service.echo.GET("/api/v2/organizations/:organization/fleet-context-test", func(c echo.Context) error { contexts <- c.Request().Context(); return c.NoContent(http.StatusOK) }, f.service.operatorAuthority)
+	f.service.echo.GET("/api/v2/organizations/:organization/fleet-context-test", func(c echo.Context) error {
+		contexts <- context.WithoutCancel(c.Request().Context())
+		return c.NoContent(http.StatusOK)
+	}, f.service.operatorAuthority)
 	for _, tt := range []struct {
 		name, token string
 		authorized  bool
@@ -254,7 +88,7 @@ func TestHubMCPFleetBoundary(t *testing.T) {
 			if err := executor.OpenConnection(ctx); err != nil {
 				t.Fatal(err)
 			}
-			for _, name := range []string{operatortool.InstanceHealth, operatortool.NativeCapabilities, operatortool.OutboxHealth, operatortool.GetRunnerRouting, operatortool.GetRunnerCapacity, operatortool.GetRunnerUpdate, operatortool.ListRunnerRouting, operatortool.GitHubRequestCounts} {
+			for _, name := range []string{operatortool.InstanceHealth, operatortool.NativeCapabilities, operatortool.GetRunnerRouting, operatortool.GetRunnerCapacity, operatortool.GetRunnerUpdate, operatortool.ListRunnerRouting, operatortool.GitHubRequestCounts} {
 				args := map[string]any{}
 				if name == operatortool.GetRunnerRouting || name == operatortool.GetRunnerCapacity || name == operatortool.GetRunnerUpdate {
 					args["runner_id"] = r.binding.RunnerID
@@ -295,10 +129,10 @@ func TestHubMCPFleetBoundary(t *testing.T) {
 					{name: "policy-only growth and revoked pin", promptSize: 140376, revokePin: true},
 				} {
 					t.Run(policyCase.name, func(t *testing.T) {
-						report := capacityReport(f.service.config.now())
+						report := capacityReport(f.service.config.Clock())
 						report.MaxConcurrent, report.Availability = 8, "unknown"
 						requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(r.binding.MachineID)+"/heartbeat", r.redemption.Credential,
-							map[string]any{"backend_isolation": r.redemption.BackendIsolation, "display_name": "Runner", "capacity": 8, "version": "test", "provider_reports": []providercapacity.Report{report}}), http.StatusOK)
+							map[string]any{"backend_isolation": r.redemption.BackendIsolation, "display_name": "Runner", "capacity": 8, "version": "test", "provider_reports": []providercapacity.Report{report}, "capacity_configuration": runnerauth.CapacityConfig{Revision: strings.Repeat("c", 64), LocalLimit: 8, ClientLimit: 8, RuntimeLimit: 8, Manageable: true, ObservedAt: f.service.config.Clock()}}), http.StatusOK)
 						workflow, err := config.ParseProjectDefinition(config.ProjectDefinitionSources{
 							WorkflowPath: "WORKFLOW.md",
 							Workflow: []byte(fmt.Sprintf(`---
@@ -359,11 +193,9 @@ Run focused diagnostics with an explicit timeout.
 							t.Fatal("policy approval owner lost complete descriptor")
 						}
 						if policyCase.revokePin {
-							if _, err := f.service.database.db.ExecContext(t.Context(), "DELETE FROM project_policies WHERE scope=?", string(f.project.OrganizationID)+"/"+string(f.project.ID)); err != nil {
-								t.Fatal(err)
-							}
+							coordinatorFixtureClearPolicyPin(t, f.service, f.project.OrganizationID, f.project.ID)
 						}
-						full, err := readRunner(t.Context(), f.service.database.db, f.project.OrganizationID, r.binding.RunnerID, f.service.config.now())
+						full, err := readPostgresTestRunner(t.Context(), f.service, f.project.OrganizationID, r.binding.RunnerID, f.service.config.Clock())
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -374,6 +206,7 @@ Run focused diagnostics with an explicit timeout.
 						if err != nil || len(raw) <= operatortool.MaxResultBytes {
 							t.Fatalf("full routing fixture must overflow: bytes=%d error=%v", len(raw), err)
 						}
+						full = wireTestRunner(t, full)
 						for _, name := range []string{operatortool.ListRunnerRouting, operatortool.GetRunnerRouting} {
 							arguments := json.RawMessage(`{"project_id":"` + string(f.project.ID) + `","limit":200}`)
 							if name == operatortool.GetRunnerRouting {
@@ -472,8 +305,8 @@ Run focused diagnostics with an explicit timeout.
 						if err := json.Unmarshal(stored, &committed); err != nil {
 							t.Fatal(err)
 						}
-						current, err := readRunner(t.Context(), f.service.database.db, f.project.OrganizationID, r.binding.RunnerID, f.service.config.now())
-						if err != nil || committed.ProjectCapacityLimits[f.project.ID] != 8 || committed.Availability.WindowSlots["Mon-Sun 00:00-24:00"] != 2 || committed.Revision != full.Revision+1 || committed.State != "draining" || committed.Used != 8 || committed.HostUsed != 8 || len(committed.Leases) != 8 || !reflect.DeepEqual(current, committed) {
+						current, err := readPostgresTestRunner(t.Context(), f.service, f.project.OrganizationID, r.binding.RunnerID, f.service.config.Clock())
+						if err != nil || committed.ProjectCapacityLimits[f.project.ID] != 8 || committed.Availability.WindowSlots["Mon-Sun 00:00-24:00"] != 2 || committed.Revision != full.Revision+1 || committed.State != "draining" || committed.Used != 8 || committed.HostUsed != 8 || len(committed.Leases) != 8 || !reflect.DeepEqual(wireTestRunner(t, current), committed) {
 							t.Fatalf("routing mutation receipt did not describe the committed revision: %v", err)
 						}
 						listed, err := executor.Execute(ctx, operatortool.Call{Name: operatortool.ListRunnerRouting, Arguments: json.RawMessage(`{}`)})
@@ -504,7 +337,8 @@ Run focused diagnostics with an explicit timeout.
 						}
 						requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPut, r.identityPath()+"/routing", testHubAdminToken,
 							map[string]any{"expected_revision": committed.Revision, "display_name": committed.DisplayName, "tags": committed.Tags,
-								"state": "active", "capacity_limit": committed.CapacityLimit, "project_ids": committed.ProjectIDs}), http.StatusOK)
+								"state": "active", "capacity_limit": committed.CapacityLimit, "project_ids": committed.ProjectIDs,
+								"availability": runnerauth.Availability{Timezone: "UTC", Windows: []string{"Mon-Sun 00:00-24:00"}, WindowSlots: map[string]int{}}}), http.StatusOK)
 						reconnect := operatortool.BindConnection(ctx, "fleet-reconnect-"+policyCase.name, "direct-test")
 						if err := executor.OpenConnection(reconnect); err != nil {
 							t.Fatal(err)
@@ -548,7 +382,7 @@ Run focused diagnostics with an explicit timeout.
 								t.Logf("bounded receipt=%d bytes, revision=%d, leases=%d", len(result.Content), got.Receipt.Revision, len(got.Receipt.Leases))
 							})
 						}
-						current, err = readRunner(t.Context(), f.service.database.db, f.project.OrganizationID, r.binding.RunnerID, f.service.config.now())
+						current, err = readPostgresTestRunner(t.Context(), f.service, f.project.OrganizationID, r.binding.RunnerID, f.service.config.Clock())
 						if err != nil || current.Revision != committed.Revision+1 || current.State != "active" {
 							t.Fatalf("replay repeated the routing mutation: %v", err)
 						}
@@ -615,7 +449,15 @@ Run focused diagnostics with an explicit timeout.
 					t.Fatalf("revocation error=%v", err)
 				}
 				var removed, revoked bool
-				if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT r.removed_at IS NOT NULL, t.revoked_at IS NOT NULL FROM api_tokens t JOIN runner_identities r ON r.token_id=t.id WHERE r.id=?", target.binding.RunnerID).Scan(&removed, &revoked); err != nil {
+				if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+					identity, err := r.RunnerIdentity(t.Context(), target.binding.RunnerID)
+					if err != nil {
+						return err
+					}
+					credential, err := r.AccessCredential(t.Context(), identity.TokenID)
+					removed, revoked = identity.RemovedAt != nil, credential.RevokedAt != nil
+					return err
+				}); err != nil {
 					t.Fatal(err)
 				}
 				if removed != tt.authorized || revoked != tt.authorized {

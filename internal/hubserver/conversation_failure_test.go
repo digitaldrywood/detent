@@ -1,16 +1,22 @@
 package hubserver
 
 import (
-	"database/sql"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/conversation"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -26,29 +32,17 @@ import (
 // test can act as a human actor and then revoke that actor.
 func conversationOperatorToken(t *testing.T, f nativeFixture, name string) (token string, principal string) {
 	t.Helper()
-	response := performHubAPIRequest(t, f.service, http.MethodPost, "/api/v1/tokens", testHubAdminToken, map[string]any{"name": name, "scope": "operator"})
-	requireNativeStatus(t, response, http.StatusCreated)
-	var created tokenResponse
-	decodeHubResponse(t, response, &created)
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, "/api/v2/tokens/"+created.ID+"/grants", testHubAdminToken, map[string]any{"organization_id": f.project.OrganizationID, "project_id": f.project.ID}), http.StatusNoContent)
+	created := conversationFixturePrincipal(t, f, name)
 	return created.Token, created.ID
-}
-
-// conversationTokenID resolves the principal id of a token by its name.
-func conversationTokenID(t *testing.T, service *Service, name string) string {
-	t.Helper()
-	var id string
-	if err := service.database.db.QueryRowContext(t.Context(), "SELECT id FROM api_tokens WHERE name = ?", name).Scan(&id); err != nil {
-		t.Fatalf("read token %q: %v", name, err)
-	}
-	return id
 }
 
 // conversationRevokeToken revokes a principal the way an operator removing
 // an actor does: the row stays, the credential stops authenticating.
 func conversationRevokeToken(t *testing.T, service *Service, principal string) {
 	t.Helper()
-	if _, err := service.database.db.ExecContext(t.Context(), "UPDATE api_tokens SET revoked_at = ? WHERE id = ?", testTimestamp, principal); err != nil {
+	if err := service.config.TenantRepository.WriteTenant(t.Context(), service.database.hostedOrganization, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.RevokeAccessCredential(t.Context(), principal, service.config.Clock())
+	}); err != nil {
 		t.Fatalf("revoke token %q: %v", principal, err)
 	}
 }
@@ -81,15 +75,11 @@ func (f *conversationWorkerFixture) as(generation conversationGeneration, body f
 	body()
 }
 
-// restart closes the hub and opens a new one on the same database file, the
-// way a process restart does, and points the fixture at the new service.
 func (f *conversationWorkerFixture) restart(t *testing.T) {
 	t.Helper()
-	config := Config{DatabasePath: f.service.config.DatabasePath, Conversation: &ConversationConfig{Enabled: true, QuestionTimeout: time.Hour}, now: f.service.config.now}
-	if err := f.service.Close(); err != nil {
-		t.Fatalf("Close() error = %v", err)
-	}
-	service := openTestService(t, config)
+	service := tfConvReopenConversationService(t, f.service, func(cfg *Config) {
+		cfg.Conversation = &ConversationConfig{Enabled: true, QuestionTimeout: time.Hour, ArchiveContents: f.chat.Store.Contents}
+	})
 	f.service = service
 	f.chat = service.conversations
 	if f.chat == nil {
@@ -239,7 +229,7 @@ func TestConversationRevokedActorMidFlight(t *testing.T) {
 			t.Fatalf("a denied command emitted events: %d -> %d", before.EventSeq, after.EventSeq)
 		}
 		var commands int
-		if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM conversation_commands WHERE conversation_id = ? AND key = 'op-2'", f.record.ID).Scan(&commands); err != nil {
+		if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM conversation_commands WHERE organization_id=$1 AND conversation_id=$2 AND key = 'op-2'", f.project.OrganizationID, f.record.ID).Scan(&commands); err != nil {
 			t.Fatal(err)
 		}
 		if commands != 0 {
@@ -267,7 +257,7 @@ func TestConversationRevokedWorkerToken(t *testing.T) {
 	text := f.queue(t, conversation.MessageText, "text-1", "Later", nil)
 	requireNativeStatus(t, f.controls(t, 0, 0), http.StatusOK)
 
-	conversationRevokeToken(t, f.service, conversationTokenID(t, f.service, "conversation-worker"))
+	conversationRevokeToken(t, f.service, f.runner.binding.RunnerID)
 
 	t.Run("worker endpoints stop accepting the credential", func(t *testing.T) {
 		before := f.load(t)
@@ -284,7 +274,7 @@ func TestConversationRevokedWorkerToken(t *testing.T) {
 		// A revoked worker cannot renew, so the lease runs out and the hub
 		// settles the execution without the worker's cooperation.
 		f.advance(11 * time.Minute)
-		if err := f.chat.reconcileExecutions(t.Context()); err != nil {
+		if err := f.chat.ReconcileExecutions(t.Context()); err != nil {
 			t.Fatalf("reconcileExecutions() error = %v", err)
 		}
 		record := f.load(t)
@@ -315,28 +305,18 @@ func newConversationQuestionFixture(t *testing.T, status conversation.QuestionSt
 	f := newConversationAPIFixture(t, nil)
 	record := f.create(t, f.token, map[string]any{"title": "Questions"}).Conversation
 	requireNativeStatus(t, f.link(t, f.token, record.ID, "link", true, "Ask me"), http.StatusOK)
-	ctx := t.Context()
-	service := f.service.conversations
 	questionID := conversation.NewQuestionID()
-	err := service.transact(ctx, func(tx *sql.Tx, now time.Time) error {
-		linked, err := service.store.readConversation(ctx, tx, f.project.OrganizationID, f.project.ID, record.ID)
-		if err != nil {
-			return err
-		}
-		execution := conversation.Execution{Status: conversation.ExecutionWaitingInput, Owner: conversation.Owner{AttemptID: "att_1", RunID: "run_1", TurnID: "turn_1"}, Capabilities: conversation.Capabilities{Answer: true}}
-		if err := service.updateExecution(ctx, tx, &linked, execution, now); err != nil {
-			return err
-		}
-		return service.store.upsertQuestion(ctx, tx, conversationQuestionRecord{Question: conversation.Question{
-			ID: questionID, ConversationID: record.ID, Status: status, Owner: execution.Owner,
-			Prompts:   []conversation.Prompt{{ID: "color", Question: "Which color?", Options: []conversation.Option{{Label: "red"}, {Label: "blue"}}}},
-			CreatedAt: now, UpdatedAt: now,
-		}})
-	})
-	if err != nil {
-		t.Fatalf("seed question: %v", err)
+	execution := conversation.Execution{Status: conversation.ExecutionWaitingInput, Owner: conversation.Owner{AttemptID: "att_1", RunID: "run_1", TurnID: "turn_1"}, Capabilities: conversation.Capabilities{Answer: true}}
+	f.setExecution(t, record.ID, execution)
+	now := f.service.config.Clock()
+	question := conversation.Question{ID: questionID, ConversationID: record.ID, Status: status, Owner: execution.Owner, Prompts: []conversation.Prompt{{ID: "color", Question: "Which color?", Options: []conversation.Option{{Label: "red"}, {Label: "blue"}}}}, CreatedAt: now, UpdatedAt: now}
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
+		return writer.UpsertQuestion(t.Context(), conversationstore.Question{OrganizationID: f.project.OrganizationID, ConversationID: record.ID, Question: question})
+	}); err != nil {
+		t.Fatal(err)
 	}
 	return conversationQuestionFixture{conversationAPIFixture: f, conversationID: record.ID, questionID: questionID}
+
 }
 
 func (f conversationQuestionFixture) answer(t *testing.T, key, value string) *httptest.ResponseRecorder {
@@ -347,7 +327,7 @@ func (f conversationQuestionFixture) answer(t *testing.T, key, value string) *ht
 func (f conversationQuestionFixture) questionStatus(t *testing.T) conversation.QuestionStatus {
 	t.Helper()
 	var status string
-	if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT status FROM conversation_questions WHERE id = ?", f.questionID).Scan(&status); err != nil {
+	if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT status FROM conversation_questions WHERE organization_id=$1 AND id=$2", f.project.OrganizationID, f.questionID).Scan(&status); err != nil {
 		t.Fatal(err)
 	}
 	return conversation.QuestionStatus(status)
@@ -370,7 +350,7 @@ func TestConversationDuplicateAnswers(t *testing.T) {
 			t.Fatalf("replay = %s, want %s", replay.Body.String(), first.Body.String())
 		}
 		var answers int
-		if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM conversation_messages WHERE conversation_id = ? AND kind = ?", f.conversationID, conversation.MessageAnswer).Scan(&answers); err != nil {
+		if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM conversation_messages WHERE organization_id=$1 AND conversation_id=$2 AND kind=$3", f.project.OrganizationID, f.conversationID, conversation.MessageAnswer).Scan(&answers); err != nil {
 			t.Fatal(err)
 		}
 		if answers != 1 {
@@ -378,52 +358,88 @@ func TestConversationDuplicateAnswers(t *testing.T) {
 		}
 	})
 
-	t.Run("two keys race and exactly one wins", func(t *testing.T) {
-		t.Parallel()
-		f := newConversationQuestionFixture(t, conversation.QuestionPending)
-		var wg sync.WaitGroup
-		results := make([]*httptest.ResponseRecorder, 2)
-		for index, value := range []string{"red", "blue"} {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				results[index] = f.answer(t, "race-"+strconv.Itoa(index), value)
-			}()
-		}
-		wg.Wait()
-		accepted, refused := 0, 0
-		for _, response := range results {
-			switch response.Code {
-			case http.StatusOK:
-				accepted++
-				var receipt conversation.Receipt
-				decodeHubResponse(t, response, &receipt)
-				if receipt.Status != conversation.DeliveryQueued || receipt.QuestionID != f.questionID {
-					t.Fatalf("winning receipt = %#v", receipt)
+	for _, test := range []struct {
+		name     string
+		sameKey  bool
+		accepted int
+	}{
+		{name: "two keys race and exactly one wins", accepted: 1},
+		{name: "one key races and replays one receipt", sameKey: true, accepted: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			f := newConversationQuestionFixture(t, conversation.QuestionPending)
+			var wg sync.WaitGroup
+			arrived, release := make(chan struct{}, 2), make(chan struct{})
+			var calls atomic.Int64
+			var releaseOnce sync.Once
+			closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+			f.service.conversations.Store.Contents.(*conversationContentFixture).onIO = func() error {
+				if calls.Add(1) <= 2 {
+					arrived <- struct{}{}
+					<-release
 				}
-			case http.StatusConflict:
-				refused++
-				if code := decodeNativeError(t, response).Code; code != "question_already_answered" {
-					t.Fatalf("loser code = %q, want question_already_answered", code)
-				}
-			default:
-				t.Fatalf("unexpected status %d: %s", response.Code, response.Body.String())
+				return nil
 			}
-		}
-		if accepted != 1 || refused != 1 {
-			t.Fatalf("accepted %d refused %d, want exactly one winner", accepted, refused)
-		}
-		var answers int
-		if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM conversation_messages WHERE conversation_id = ? AND kind = ?", f.conversationID, conversation.MessageAnswer).Scan(&answers); err != nil {
-			t.Fatal(err)
-		}
-		if answers != 1 {
-			t.Fatalf("answer messages = %d, want exactly one", answers)
-		}
-		if got := f.questionStatus(t); got != conversation.QuestionSending {
-			t.Fatalf("question status = %q, want sending", got)
-		}
-	})
+			t.Cleanup(func() { closeRelease(); wg.Wait() })
+			results := make([]*httptest.ResponseRecorder, 2)
+			for index, value := range []string{"red", "blue"} {
+				key := "race-" + strconv.Itoa(index)
+				if test.sameKey {
+					key, value = "race-shared", "red"
+				}
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					results[index] = f.answer(t, key, value)
+				}()
+			}
+			for range 2 {
+				select {
+				case <-arrived:
+				case <-testenv.WaitContext(t, t.Context()).Done():
+					t.Fatal("both answers did not reach publication")
+				}
+			}
+			closeRelease()
+			wg.Wait()
+			accepted, refused := 0, 0
+			for _, response := range results {
+				switch response.Code {
+				case http.StatusOK:
+					accepted++
+					var receipt conversation.Receipt
+					decodeHubResponse(t, response, &receipt)
+					if receipt.Status != conversation.DeliveryQueued || receipt.QuestionID != f.questionID {
+						t.Fatalf("winning receipt = %#v", receipt)
+					}
+				case http.StatusConflict:
+					refused++
+					if code := decodeNativeError(t, response).Code; code != "question_already_answered" {
+						t.Fatalf("loser code = %q, want question_already_answered", code)
+					}
+				default:
+					t.Fatalf("unexpected status %d: %s", response.Code, response.Body.String())
+				}
+			}
+			if accepted != test.accepted || refused != 2-test.accepted {
+				t.Fatalf("accepted %d refused %d, want %d and %d", accepted, refused, test.accepted, 2-test.accepted)
+			}
+			if test.sameKey && results[0].Body.String() != results[1].Body.String() {
+				t.Fatal("concurrent replay changed the stored receipt")
+			}
+			var answers int
+			if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM conversation_messages WHERE organization_id=$1 AND conversation_id=$2 AND kind=$3", f.project.OrganizationID, f.conversationID, conversation.MessageAnswer).Scan(&answers); err != nil {
+				t.Fatal(err)
+			}
+			if answers != 1 {
+				t.Fatalf("answer messages = %d, want exactly one", answers)
+			}
+			if got := f.questionStatus(t); got != conversation.QuestionSending {
+				t.Fatalf("question status = %q, want sending", got)
+			}
+		})
+	}
 
 	t.Run("an expired question is stale", func(t *testing.T) {
 		t.Parallel()
@@ -433,7 +449,7 @@ func TestConversationDuplicateAnswers(t *testing.T) {
 			t.Fatalf("question status = %q, want expired", got)
 		}
 		var answers int
-		if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM conversation_messages WHERE conversation_id = ? AND kind = ?", f.conversationID, conversation.MessageAnswer).Scan(&answers); err != nil {
+		if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM conversation_messages WHERE organization_id=$1 AND conversation_id=$2 AND kind=$3", f.project.OrganizationID, f.conversationID, conversation.MessageAnswer).Scan(&answers); err != nil {
 			t.Fatal(err)
 		}
 		if answers != 0 {
@@ -447,42 +463,41 @@ func TestConversationDuplicateAnswers(t *testing.T) {
 // It returns the sequence of event ids the burst produced.
 func conversationBurstDeltas(t *testing.T, f streamFixture, id string, count int) []string {
 	t.Helper()
-	ctx := t.Context()
-	service := f.service.conversations
-	var message conversationMessageRecord
+	message := conversationstore.Message{OrganizationID: f.project.OrganizationID, ConversationID: id, ID: conversation.NewMessageID(), Role: conversation.RoleAssistant, Kind: conversation.MessageText, Delivery: conversation.DeliveryResponding, Actor: conversation.Actor{Kind: conversation.ActorRunner, PrincipalID: "runner"}, CreatedAt: f.service.config.Clock(), UpdatedAt: f.service.config.Clock()}
 	ids := make([]string, 0, count+1)
-	emit := func(apply func(tx *sql.Tx, record *conversationRecord, now time.Time) error) {
-		t.Helper()
-		err := service.transact(ctx, func(tx *sql.Tx, now time.Time) error {
-			record, err := service.store.readConversation(ctx, tx, f.project.OrganizationID, f.project.ID, id)
+	for index := range count + 1 {
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
+			var err error
+			if index == 0 {
+				message, err = writer.CreateMessage(t.Context(), message)
+				if err != nil {
+					return err
+				}
+				err = appendPGConversationEvent(t.Context(), writer, f.project.OrganizationID, id, conversation.EventMessageAccepted, projectMessage(conversationMessageFromStore(message)), f.service.config.Clock())
+			} else {
+				text := "d" + strconv.Itoa(index-1)
+				message.Text += text
+				message, err = writer.UpdateMessage(t.Context(), message, message.Revision)
+				if err != nil {
+					return err
+				}
+				err = appendPGConversationEvent(t.Context(), writer, f.project.OrganizationID, id, conversation.EventMessageDelta, conversationDeltaBody(message.ID, int64(index-1), text), f.service.config.Clock())
+			}
 			if err != nil {
 				return err
 			}
-			if err := apply(tx, &record, now); err != nil {
-				return err
+			record, err := writer.Conversation(t.Context(), f.project.ID, id)
+			if err == nil {
+				ids = append(ids, strconv.FormatInt(record.EventSequence, 10))
 			}
-			return tx.QueryRowContext(ctx, "SELECT event_seq FROM conversations WHERE id = ?", id).Scan(&record.EventSeq)
-		})
-		if err != nil {
-			t.Fatalf("emit: %v", err)
+			return err
+		}); err != nil {
+			t.Fatal(err)
 		}
-		service.broker.notify(id)
-	}
-	emit(func(tx *sql.Tx, record *conversationRecord, now time.Time) error {
-		message = conversationMessageRecord{
-			Role: conversation.RoleAssistant, Kind: conversation.MessageText, Delivery: conversation.DeliveryResponding,
-			Actor: conversation.Actor{Kind: conversation.ActorRunner, PrincipalID: "runner"},
-		}
-		return service.appendMessage(ctx, tx, record, &message, now)
-	})
-	ids = append(ids, "1")
-	for i := range count {
-		emit(func(tx *sql.Tx, _ *conversationRecord, now time.Time) error {
-			return service.appendDelta(ctx, tx, &message, "d"+strconv.Itoa(i), now)
-		})
-		ids = append(ids, strconv.Itoa(i+2))
+		f.service.conversations.Broker.Notify(id)
 	}
 	return ids
+
 }
 
 // TestConversationTwoTabsShareOneOrderedLog covers two tabs on one
@@ -490,6 +505,7 @@ func conversationBurstDeltas(t *testing.T, f streamFixture, id string, count int
 // reconnects with a stale cursor receives exactly the gap, never a
 // duplicate and never a hole.
 func TestConversationTwoTabsShareOneOrderedLog(t *testing.T) {
+	t.Parallel()
 	f := newStreamFixture(t)
 	id := f.create(t, f.token, map[string]any{"title": "Two tabs"}).Conversation.ID
 	first := f.open(t, f.token, id, 0)
@@ -586,7 +602,8 @@ func TestConversationRejectsReorderedWorkerReports(t *testing.T) {
 // written, and the same key succeeds once the queue drains.
 func TestConversationQueueOverflowPersistsNothing(t *testing.T) {
 	t.Parallel()
-	f := newConversationAPIFixture(t, &ConversationConfig{Enabled: true, ControlQueueSize: 3})
+	objects := &conversationContentFixture{}
+	f := newConversationAPIFixture(t, &ConversationConfig{Enabled: true, ControlQueueSize: 3, ArchiveContents: objects})
 	record := f.create(t, f.token, map[string]any{"title": "Bounded"}).Conversation
 	requireNativeStatus(t, f.link(t, f.token, record.ID, "link", true, "Bound the queue"), http.StatusOK)
 	for _, key := range []string{"q1", "q2", "q3"} {
@@ -602,24 +619,58 @@ func TestConversationQueueOverflowPersistsNothing(t *testing.T) {
 	count := func(query string, args ...any) int {
 		t.Helper()
 		var total int
-		if err := f.service.database.db.QueryRowContext(t.Context(), query, args...).Scan(&total); err != nil {
+		if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), query, append([]any{f.project.OrganizationID}, args...)...).Scan(&total); err != nil {
 			t.Fatal(err)
 		}
 		return total
 	}
-	before := count("SELECT count(*) FROM conversation_messages WHERE conversation_id = ?", record.ID)
+	collaborationBytes := func() int64 {
+		t.Helper()
+		var used int64
+		if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			used, err = r.CollaborationBytes(t.Context())
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return used
+	}
+	before := count("SELECT count(*) FROM conversation_messages WHERE organization_id=$1 AND conversation_id=$2", record.ID)
+	beforePublications := objects.publications
+	beforeBytes := collaborationBytes()
 	overflow := conversation.Command{Key: "q4", Kind: conversation.CommandMessage, Text: "Too many"}
 	requireNativeError(t, f.command(t, f.token, record.ID, overflow), http.StatusServiceUnavailable, "queue_full")
-	if got := count("SELECT count(*) FROM conversation_messages WHERE conversation_id = ?", record.ID); got != before {
+	if got := objects.publications; got != beforePublications {
+		t.Fatalf("queue_full uploaded %d objects; want 0", got-beforePublications)
+	}
+	if got := collaborationBytes(); got != beforeBytes {
+		t.Fatalf("queue_full changed collaboration_bytes from %d to %d", beforeBytes, got)
+	}
+	if got := count("SELECT count(*) FROM conversation_messages WHERE organization_id=$1 AND conversation_id=$2", record.ID); got != before {
 		t.Fatalf("messages = %d, want %d (queue_full must not append)", got, before)
 	}
-	if got := count("SELECT count(*) FROM conversation_commands WHERE conversation_id = ? AND key = 'q4'", record.ID); got != 0 {
+	if got := count("SELECT count(*) FROM conversation_commands WHERE organization_id=$1 AND conversation_id=$2 AND key = 'q4'", record.ID); got != 0 {
 		t.Fatal("queue_full must not reserve the key or store a receipt")
 	}
 
 	// Drain the queue the way a bound worker's poll does, then retry the key
 	// that was rejected: it must be accepted as a first use, not replayed.
-	if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE conversation_messages SET delivery = ? WHERE conversation_id = ? AND delivery = ?", conversation.DeliverySent, record.ID, conversation.DeliveryQueued); err != nil {
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		messages, err := w.FilteredMessages(t.Context(), conversationstore.MessageFilter{ConversationID: record.ID, Limit: 200, Oldest: true})
+		if err != nil {
+			return err
+		}
+		for _, message := range messages.Items {
+			if message.Delivery == conversation.DeliveryQueued {
+				message.Delivery = conversation.DeliverySent
+				if _, err := w.UpdateMessage(t.Context(), message, message.Revision); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	response := f.command(t, f.token, record.ID, overflow)
@@ -629,7 +680,7 @@ func TestConversationQueueOverflowPersistsNothing(t *testing.T) {
 	if receipt.Status != conversation.DeliveryQueued || receipt.MessageID == "" {
 		t.Fatalf("retry receipt = %#v", receipt)
 	}
-	if got := count("SELECT count(*) FROM conversation_messages WHERE conversation_id = ? AND command_key = 'q4'", record.ID); got != 1 {
+	if got := count("SELECT count(*) FROM conversation_messages WHERE organization_id=$1 AND conversation_id=$2 AND command_key = 'q4'", record.ID); got != 1 {
 		t.Fatalf("messages for the retried key = %d, want exactly 1", got)
 	}
 }
@@ -688,7 +739,10 @@ func TestConversationLostAcknowledgementStaysUnknown(t *testing.T) {
 	if retained.ID != lost.ID || retained.Text != "Did this arrive?" || retained.Delivery != conversation.DeliveryUnknown || retained.AttemptID == nil || *retained.AttemptID != f.attempt || retained.TurnID == nil || *retained.TurnID != "turn-1" {
 		t.Fatalf("unknown steering lost its content or owner: %#v", retained)
 	}
+}
 
+func TestConversationSteerWithoutProviderTurnIdentity(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name   string
 		events []map[string]any
@@ -700,6 +754,7 @@ func TestConversationLostAcknowledgementStaysUnknown(t *testing.T) {
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f := newConversationWorkerFixture(t)
 			requireNativeStatus(t, f.bind(t, nil), http.StatusOK)
 			requireNativeStatus(t, f.turnEvents(t, test.events...), http.StatusAccepted)
@@ -718,7 +773,7 @@ func TestConversationLostAcknowledgementStaysUnknown(t *testing.T) {
 				t.Fatal("refused steering must not persist a message or change the conversation")
 			}
 			var reserved int
-			if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM conversation_commands WHERE conversation_id = ? AND key = ?", f.record.ID, command.Key).Scan(&reserved); err != nil {
+			if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT COUNT(*) FROM conversation_commands WHERE organization_id=$1 AND conversation_id=$2 AND key=$3", f.project.OrganizationID, f.record.ID, command.Key).Scan(&reserved); err != nil {
 				t.Fatal(err)
 			}
 			if reserved != 0 {
@@ -846,18 +901,19 @@ func TestConversationLostAcknowledgementStaysUnknown(t *testing.T) {
 func TestConversationHubRestartRecovery(t *testing.T) {
 	t.Parallel()
 	t.Run("restart reconciles owners", func(t *testing.T) {
+		t.Parallel()
 		for _, test := range []struct {
 			name         string
 			query        string
 			retainsOwner bool
 		}{
-			{name: "removed policy preserves owner", query: "DELETE FROM project_policies WHERE scope = (SELECT scope FROM lease_policies WHERE lease_id = ?)", retainsOwner: true},
-			{name: "released lease", query: "UPDATE leases SET released_at = acquired_at WHERE lease_id = ?"},
-			{name: "terminal attempt", query: "UPDATE native_attempts SET status = 'succeeded' WHERE lease_id = ?"},
-			{name: "foreign attempt", query: "UPDATE conversations SET execution_json = json_set(execution_json, '$.attempt_id', 'foreign-attempt') WHERE json_extract(execution_json, '$.lease_id') = ?"},
-			{name: "foreign work item", query: "UPDATE native_attempts SET work_item_id = (SELECT native_id FROM issues WHERE title = 'foreign-worker-issue') WHERE lease_id = ?"},
-			{name: "foreign run", query: "UPDATE native_attempts SET run_id = 'foreign-run' WHERE lease_id = ?"},
-			{name: "wrong fence", query: "UPDATE native_attempts SET fencing_token = fencing_token + 1 WHERE lease_id = ?"},
+			{name: "removed policy preserves owner", query: "DELETE FROM project_policies WHERE organization_id=$1 AND project_id=$2", retainsOwner: true},
+			{name: "released lease", query: "UPDATE leases SET released_at=acquired_at WHERE organization_id=$1 AND lease_id=$2"},
+			{name: "terminal attempt", query: "UPDATE native_attempts SET status='succeeded' WHERE organization_id=$1 AND lease_id=$2"},
+			{name: "foreign attempt"},
+			{name: "foreign work item"},
+			{name: "foreign run"},
+			{name: "wrong fence"},
 		} {
 			t.Run(test.name, func(t *testing.T) {
 				t.Parallel()
@@ -869,13 +925,41 @@ func TestConversationHubRestartRecovery(t *testing.T) {
 				if test.retainsOwner {
 					wantStatus, wantCapabilities = conversation.ExecutionRunning, original.Capabilities
 				}
-				if test.name == "foreign work item" {
-					f.create(t, "foreign-worker-issue")
+				if test.query != "" {
+					target := any(f.lease.ID)
+					if test.retainsOwner {
+						target = f.project.ID
+					}
+					if _, err := conversationTestAdmin(t, f.service).ExecContext(t.Context(), test.query, f.project.OrganizationID, target); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					foreignItem := tracker.NativeWorkItemID("")
+					if test.name == "foreign work item" {
+						foreignItem = f.create(t, "foreign-worker-issue").WorkItemID
+					}
+					f.writeTenant(t, func(w tenantstore.Writer) error {
+						row, err := w.Conversation(t.Context(), f.project.ID, f.record.ID)
+						if err != nil {
+							return err
+						}
+						switch test.name {
+						case "foreign attempt":
+							row.Execution.Owner.AttemptID = "foreign-attempt"
+						case "foreign work item":
+							row.WorkItemID = string(foreignItem)
+						case "foreign run":
+							row.Execution.Owner.RunID = "foreign-run"
+						case "wrong fence":
+							row.Execution.Owner.FencingToken++
+						default:
+							return fmt.Errorf("unknown owner mismatch %q", test.name)
+						}
+						_, err = w.UpdateConversation(t.Context(), row, row.Revision)
+						return err
+					})
 				}
-				if _, err := f.service.database.db.ExecContext(t.Context(), test.query, f.lease.ID); err != nil {
-					t.Fatal(err)
-				}
-				if err := f.chat.reconcileExecutions(t.Context()); err != nil {
+				if err := f.chat.ReconcileExecutions(t.Context()); err != nil {
 					t.Fatal(err)
 				}
 				if execution := f.load(t).Execution; execution.Status != wantStatus {
@@ -941,22 +1025,25 @@ func TestConversationHubRestartRecovery(t *testing.T) {
 	}
 
 	t.Run("a replayed command key returns the stored receipt", func(t *testing.T) {
-		tx := f.tx(t)
-		stored, conflict, err := f.chat.store.reserveCommand(t.Context(), tx, f.record.ID, "restart-handed", conversation.CommandMessage, "hash-restart-handed", f.service.config.now())
-		if err != nil || stored == nil || conflict {
-			t.Fatalf("reserveCommand() = %#v, %v, %v", stored, conflict, err)
-		}
-		if stored.Status != conversation.DeliverySending || stored.MessageID != handed.ID {
-			t.Fatalf("stored receipt = %#v", stored)
-		}
+		f.writeTenant(t, func(w tenantstore.Writer) error {
+			now := f.service.config.Clock()
+			stored, inserted, err := w.ReserveCommand(t.Context(), conversationstore.Command{OrganizationID: f.project.OrganizationID, ConversationID: f.record.ID, Key: "restart-handed", Kind: conversation.CommandMessage, RequestHash: "hash-restart-handed", Receipt: conversation.Receipt{Key: "restart-handed", Kind: conversation.CommandMessage, Status: conversation.DeliverySaved, UpdatedAt: now}, CreatedAt: now, UpdatedAt: now})
+			if err != nil || inserted {
+				t.Fatalf("ReserveCommand() = %#v, inserted=%v, %v", stored, inserted, err)
+			}
+			if stored.Receipt.Status != conversation.DeliverySending || stored.Receipt.MessageID != handed.ID {
+				t.Fatalf("stored receipt = %#v", stored.Receipt)
+			}
+			return nil
+		})
 	})
 
 	t.Run("pending work is woken again", func(t *testing.T) {
-		router := f.chat.controls
+		router := f.chat.Controls
 		recorder := &recordingWaker{}
-		f.chat.controls = recorder
-		defer func() { f.chat.controls = router }()
-		if err := f.chat.wakePending(t.Context()); err != nil {
+		f.chat.Controls = recorder
+		defer func() { f.chat.Controls = router }()
+		if err := f.chat.WakePending(t.Context()); err != nil {
 			t.Fatalf("wakePending() error = %v", err)
 		}
 		if len(recorder.woken) != 1 || recorder.woken[0] != f.record.ID {
@@ -1021,6 +1108,8 @@ func TestConversationWorkerRestartDeliversQueuedControlOnce(t *testing.T) {
 	before := len(f.messages(t))
 
 	f.release(t)
+	f.runner = conversationWorkerRunner(t, f.nativeFixture)
+	f.worker = f.runner.redemption.Credential
 	f.claim(t)
 	response := f.bind(t, nil)
 	requireNativeStatus(t, response, http.StatusOK)
@@ -1089,15 +1178,40 @@ func TestConversationRetryReQueuesOneMessage(t *testing.T) {
 	requireNativeStatus(t, f.unbind(t, "interrupted"), http.StatusOK)
 	requireConversationDelivery(t, f, lost, "lost-1", conversation.DeliveryUnknown)
 	before := len(f.messages(t))
+	var dispatchBefore tenantstore.DispatchState
+	f.readTenant(t, func(reader tenantstore.Reader) error {
+		var err error
+		dispatchBefore, err = reader.(tenantstore.DispatchReader).IssueDispatchState(t.Context(), f.project.ID, f.issue.WorkItemID)
+		return err
+	})
 
 	retry := conversation.Command{Key: "retry-1", Kind: conversation.CommandRetry, MessageID: lost.ID}
-	response := f.command(t, f.token, retry)
+	operator, principal := conversationOperatorToken(t, f.nativeFixture, "retry-operator")
+	response := f.command(t, operator, retry)
 	requireNativeStatus(t, response, http.StatusOK)
 	var receipt conversation.Receipt
 	decodeHubResponse(t, response, &receipt)
 	if receipt.Status != conversation.DeliveryQueued || receipt.MessageID != lost.ID || receipt.Kind != conversation.CommandRetry {
 		t.Fatalf("retry receipt = %#v, want queued for %s", receipt, lost.ID)
 	}
+	assertQueuedDispatch := func() {
+		t.Helper()
+		f.readTenant(t, func(reader tenantstore.Reader) error {
+			state, err := reader.(tenantstore.DispatchReader).IssueDispatchState(t.Context(), f.project.ID, f.issue.WorkItemID)
+			if err != nil {
+				return err
+			}
+			if state.Generation != dispatchBefore.Generation+1 || state.RequestedAt == nil {
+				t.Fatalf("queued retry dispatch = %+v, previous generation=%d", state, dispatchBefore.Generation)
+			}
+			lease, err := reader.Lease(t.Context(), string(f.lease.ID))
+			if err == nil && (lease.ReleasedAt != nil || lease.FencingToken != int64(f.lease.FencingToken)) {
+				t.Fatalf("retry changed the live lease: %+v", lease)
+			}
+			return err
+		})
+	}
+	assertQueuedDispatch()
 	stored := f.messages(t)[lost.ID]
 	if stored.Delivery != conversation.DeliveryQueued || stored.AttemptID != "" || stored.TurnID != "" {
 		t.Fatalf("retried message = %#v, want queued and unowned", stored)
@@ -1113,13 +1227,29 @@ func TestConversationRetryReQueuesOneMessage(t *testing.T) {
 	}
 
 	t.Run("the retry key replays its own receipt", func(t *testing.T) {
-		replay := f.command(t, f.token, retry)
+		replay := f.command(t, operator, retry)
 		requireNativeStatus(t, replay, http.StatusOK)
 		var again conversation.Receipt
 		decodeHubResponse(t, replay, &again)
 		if again.Key != receipt.Key || again.Status != receipt.Status || again.MessageID != receipt.MessageID {
 			t.Fatalf("replayed receipt = %#v, want %#v", again, receipt)
 		}
+		assertQueuedDispatch()
+	})
+	t.Run("a revoked actor cannot change the queued intent", func(t *testing.T) {
+		conversationRevokeToken(t, f.service, principal)
+		requireConversationErrorCode(t, f.command(t, operator, retry), http.StatusUnauthorized, "unauthorized")
+		denied := retry
+		denied.Key = "retry-revoked"
+		requireConversationErrorCode(t, f.command(t, operator, denied), http.StatusUnauthorized, "unauthorized")
+		assertQueuedDispatch()
+		f.readTenant(t, func(reader tenantstore.Reader) error {
+			_, found, err := reader.Command(t.Context(), f.record.ID, denied.Key)
+			if found {
+				t.Fatal("revoked actor reserved a new command")
+			}
+			return err
+		})
 	})
 
 	t.Run("the next attempt is handed the message once", func(t *testing.T) {
@@ -1182,11 +1312,34 @@ func TestConversationRetryReQueuesOneMessage(t *testing.T) {
 // log carries a message.updated frame naming the message.
 func conversationEmittedMessageUpdate(t *testing.T, f *conversationWorkerFixture, messageID string) bool {
 	t.Helper()
-	var count int
-	if err := f.service.database.db.QueryRowContext(t.Context(),
-		"SELECT count(*) FROM conversation_events WHERE conversation_id = ? AND type = ? AND json_extract(body_json, '$.id') = ?",
-		f.record.ID, conversation.EventMessageUpdated, messageID).Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	return count > 0
+	found := false
+	f.readTenant(t, func(reader tenantstore.Reader) error {
+		var after int64
+		for {
+			page, err := reader.ConversationEvents(t.Context(), f.record.ID, after, corestore.MaxPageSize)
+			if err != nil {
+				return err
+			}
+			for _, event := range page.Items {
+				if event.Type != conversation.EventMessageUpdated {
+					continue
+				}
+				var message struct {
+					ID string `json:"id"`
+				}
+				if err := json.Unmarshal(event.Data, &message); err != nil {
+					return err
+				}
+				if message.ID == messageID {
+					found = true
+					return nil
+				}
+			}
+			if page.Next == 0 {
+				return nil
+			}
+			after = page.Next
+		}
+	})
+	return found
 }

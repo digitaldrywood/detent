@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
@@ -35,6 +36,7 @@ import (
 // These are private binary transport modes, not operator CLI commands.
 const SSHWorkerArgument = "--internal-ssh-worker"
 const SSHProbeArgument = "--internal-ssh-probe"
+const SSHCacheIsolationCapability = "go-cache-isolation-v1"
 
 func sshScratchRoot() string {
 	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
@@ -66,6 +68,7 @@ type sshRunner struct {
 	projectID      string
 	memory         globalconfig.Memory
 	goBuildSlots   int
+	goJobSlots     atomic.Int64
 	connection     serviceapi.Connection
 	logger         *slog.Logger
 	command        func(context.Context, string, string) *exec.Cmd
@@ -91,15 +94,25 @@ type sshBootstrap struct {
 	Repository      string
 	Memory          globalconfig.Memory
 	GoBuildSlots    int
+	GoJobSlots      int
 	Connection      serviceapi.Connection
 	BudgetChecker   bool
 	BudgetEstimator bool
+	GoTestReceipts  bool
+	RemoteChecks    bool
 	Run             runnerpkg.SSHRunRequest
+
+	CombinedSessionProtocol int `json:",omitempty"`
 }
 
 func sshCommand(ctx context.Context, host, command string) *exec.Cmd {
 	// #nosec G204 -- host is a validated operator-configured SSH destination; callers supply only fixed Detent protocol commands.
 	return exec.CommandContext(ctx, "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2", "-o", "ForwardAgent=no", "--", host, command)
+}
+
+func (r *sshRunner) SetGoJobSlots(jobs int) {
+	r.goJobSlots.Store(int64(jobs))
+	r.Runner.SetGoJobSlots(jobs)
 }
 
 func (r *sshRunner) WorkerHostAvailable(ctx context.Context, host string) bool {
@@ -128,11 +141,18 @@ func (r *sshRunner) WorkerHostAvailable(ctx context.Context, host string) bool {
 }
 
 func (r *sshRunner) Run(ctx context.Context, request runnerpkg.RunRequest) (result runnerpkg.RunResult, runErr error) {
+	_, native := request.Execution.(runnerpkg.AttemptWorkerExecution)
 	if request.WorkerHost == "" || request.WorkerHost == "local" {
 		if r.artifacts != nil {
 			return r.runLocalWorker(ctx, request)
 		}
+		if native {
+			return result, runnerpkg.ErrExecutionAuthorityUnavailable
+		}
 		return r.Runner.Run(ctx, request)
+	}
+	if native {
+		return result, runnerpkg.ErrExecutionAuthorityUnavailable
 	}
 	if request.Execution != nil {
 		guarded, stop, err := request.Execution.Guard(ctx)
@@ -142,6 +162,9 @@ func (r *sshRunner) Run(ctx context.Context, request runnerpkg.RunRequest) (resu
 		defer stop()
 		ctx = guarded
 		defer func() {
+			if runnerpkg.UnretiredProviderSession(runErr) {
+				return
+			}
 			var reviewErr *runnerpkg.NativeImplementationReviewError
 			reviewFailed := errors.As(runErr, &reviewErr)
 			outcome := "succeeded"
@@ -173,6 +196,9 @@ func (r *sshRunner) Run(ctx context.Context, request runnerpkg.RunRequest) (resu
 	if err := r.callSSH(ctx, request, "run", &response, nil); err != nil {
 		return response.Result, err
 	}
+	if responseErr := response.Err(); runnerpkg.StopProviderSupervision(request.Execution, responseErr) {
+		return response.Result, responseErr
+	}
 	if errors.Is(response.Err(), runnerpkg.ErrWorkspacePreparation) {
 		return response.Result, r.hostFailure(request.WorkerHost, response.Err())
 	}
@@ -197,7 +223,7 @@ func (r *sshRunner) callSSH(ctx context.Context, request runnerpkg.RunRequest, m
 	if source == "" {
 		source = r.workdir
 	}
-	bootstrap := sshBootstrap{Issues: issues, Version: runnerpkg.SSHProtocolVersion, Workflow: workflow, Policy: workflow.Config.Policy, ProjectID: r.projectID, Workdir: r.workdir, Home: home, Repository: workspace.RepositoryURL(ctx, source), Memory: r.memory, GoBuildSlots: r.goBuildSlots, Connection: r.connection, BudgetChecker: checker, BudgetEstimator: estimator, Run: runnerpkg.NewSSHRunRequest(request)}
+	bootstrap := sshBootstrap{Issues: issues, Version: runnerpkg.SSHProtocolVersion, Workflow: workflow, Policy: workflow.Config.Policy, ProjectID: r.projectID, Workdir: r.workdir, Home: home, Repository: workspace.RepositoryURL(ctx, source), Memory: r.memory, GoBuildSlots: r.goBuildSlots, GoJobSlots: int(r.goJobSlots.Load()), Connection: r.connection, BudgetChecker: checker, BudgetEstimator: estimator, GoTestReceipts: r.GoTestReceiptsEnabled(), RemoteChecks: r.RemoteChecksEnabled(), Run: runnerpkg.NewSSHRunRequest(request)}
 	command := "detent " + SSHWorkerArgument
 	cmd := r.command(ctx, request.WorkerHost, command)
 	cmd.WaitDelay = time.Second
@@ -259,6 +285,9 @@ func (r *sshRunner) hostFailure(host string, err error) error {
 // RunSSHWorker serves one run and cancels the existing lifecycle when its SSH
 // input closes. It does not open the orchestrator database or start a board.
 func RunSSHWorker(ctx context.Context, input io.Reader, output io.Writer, logger *slog.Logger) error {
+	if err := toolcache.RetainInheritedConsumerLock(); err != nil {
+		return fmt.Errorf("isolate cache consumer lock: %w", err)
+	}
 	ctx, stopSignals := withSSHWorkerSignals(ctx)
 	defer stopSignals()
 	var peer *runnerpkg.SSHPeer
@@ -290,11 +319,15 @@ func RunSSHWorker(ctx context.Context, input io.Reader, output io.Writer, logger
 		if bootstrap.Version != runnerpkg.SSHProtocolVersion {
 			return nil, errors.New("incompatible SSH worker protocol")
 		}
+		if (bootstrap.Run.AttemptWorker || bootstrap.Run.Request.AttemptWorkspace.Key() != "") &&
+			(!bootstrap.Local || bootstrap.Run.Request.AttemptWorkspace.Key() == "") {
+			return nil, runnerpkg.ErrExecutionAuthorityUnavailable
+		}
 		bootstrap.Run.Sources = sources
 		result, err := runSSHBootstrap(ctx, peer, bootstrap, logger, method, func(cleanup func() error) { cleanups = append(cleanups, cleanup) })
 		if method == "run" {
 			if err != nil {
-				outcome := runnerpkg.RunResult{}
+				outcome := runnerpkg.RunResult{TurnStartRefused: true}
 				if response, ok := result.(runnerpkg.SSHRunResponse); ok {
 					outcome = response.Result
 					err = errors.Join(response.Err(), err)
@@ -325,7 +358,19 @@ func RunSSHWorker(ctx context.Context, input io.Reader, output io.Writer, logger
 	return errors.Join(failures...)
 }
 
+func (boot sshBootstrap) sessionStore(peer *runnerpkg.SSHPeer) runnerpkg.SessionStore {
+	sessions := runnerpkg.SSHSessionStore{Peer: peer}
+	if boot.Local {
+		return runnerpkg.LocalSessionStore{SSHSessionStore: sessions,
+			Combined: boot.Version == runnerpkg.SSHProtocolVersion && boot.CombinedSessionProtocol == boot.Version,
+		}
+	}
+	return sessions
+}
+
 func runSSHBootstrap(ctx context.Context, peer *runnerpkg.SSHPeer, boot sshBootstrap, logger *slog.Logger, operation string, retainCleanup func(func() error)) (result any, runErr error) {
+	sessions := boot.sessionStore(peer)
+	ctx = boot.Run.Sources.BindWorkerProcesses(ctx, boot.ProjectID, sessions, boot.Run.Request)
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
@@ -340,7 +385,7 @@ func runSSHBootstrap(ctx context.Context, peer *runnerpkg.SSHPeer, boot sshBoots
 	if err != nil {
 		return nil, err
 	}
-	goBudget := hostGoBudget(boot.GoBuildSlots)
+	goBudget := hostGoBudget(boot.GoBuildSlots, boot.GoJobSlots)
 	// Bootstrap credentials have no durable owner. Remove them after the
 	// lifecycle has joined; retained work is never a retained credential.
 	cleanup := func() error {
@@ -381,10 +426,7 @@ func runSSHBootstrap(ctx context.Context, peer *runnerpkg.SSHPeer, boot sshBoots
 		defer closeProxy()
 		connection.Address = address
 	}
-	var sessions runnerpkg.SessionStore = runnerpkg.SSHSessionStore{Peer: peer}
-	if boot.Local {
-		sessions = runnerpkg.LocalSessionStore{SSHSessionStore: runnerpkg.SSHSessionStore{Peer: peer}}
-	}
+
 	var isolationPolicies []func() (isolation.Policy, error)
 	if claimPolicy := boot.Run.IsolationPolicy; claimPolicy != nil {
 		isolationPolicies = append(isolationPolicies, func() (isolation.Policy, error) {
@@ -396,6 +438,12 @@ func runSSHBootstrap(ctx context.Context, peer *runnerpkg.SSHPeer, boot sshBoots
 		return nil, fmt.Errorf("%w: %w", runnerpkg.ErrWorkspacePreparation, err)
 	}
 	deps.GoBudget = goBudget
+	if boot.GoTestReceipts {
+		deps.GoTestReceipts = goTestReceiptConfig(runnerpkg.SSHGoTestReceipts{Peer: peer}, boot.ProjectID, logger)
+	}
+	if boot.RemoteChecks {
+		deps.RemoteCheckClient = runnerpkg.SSHRemoteCheckClient{Peer: peer}
+	}
 	deps.BudgetGuardBuilder = func(config.Budget) (runnerpkg.BudgetChecker, runnerpkg.DispatchEstimator, error) {
 		var checker runnerpkg.BudgetChecker
 		var estimator runnerpkg.DispatchEstimator

@@ -50,7 +50,11 @@ func TestTrackerLaneEntrySupersedesStaleWorkpadHold(t *testing.T) {
 			if tt.action == "" {
 				body = "## Codex Workpad\n\n```detent-status\nschema: 1\nstatus: blocked\nblockers:\n  - reason: Approve the hardware check.\n    owner: human\nhuman_action: null\n```"
 			}
-			issue.Comments = []connector.IssueComment{{Body: body, CreatedAt: &recorded}}
+			issue.Comments = []connector.IssueComment{{Body: body, CreatedAt: &recorded, AuthorAuthorized: true}}
+			if tt.action != "" {
+				malformed := recorded.Add(time.Minute)
+				issue.Comments = append(issue.Comments, connector.IssueComment{Body: "## Codex Workpad\n\n```detent-status\nhuman_action: [\n```", CreatedAt: &malformed})
+			}
 			base := &implementProgressConnector{refreshed: issue, hydrated: issue}
 			var tracker connector.Connector = base
 			if tt.laneReader {
@@ -65,15 +69,15 @@ func TestTrackerLaneEntrySupersedesStaleWorkpadHold(t *testing.T) {
 			})
 			orch := &Orchestrator{cfg: cfg, connector: tracker}
 			state := newState(cfg)
-			decision := orch.liveDispatchPlanner(t.Context(), nil).dispatchableIssueDecision(issue, &state, false, now, "")
+			decision := orch.liveDispatchPlanner(t.Context()).dispatchableIssueDecision(issue, &state, false, now, "")
 			if tt.wantDispatch {
 				if !decision.dispatchable {
 					t.Fatalf("decision = %+v, want dispatchable after the tracker lane move", decision)
 				}
 				return
 			}
-			if decision.dispatchable || decision.reason != dispatchSkipBlockedByDependency {
-				t.Fatalf("decision = %+v, want %q", decision, dispatchSkipBlockedByDependency)
+			if decision.dispatchable || decision.reason != dispatchSkipBlocked {
+				t.Fatalf("decision = %+v, want %q", decision, dispatchSkipBlocked)
 			}
 		})
 	}

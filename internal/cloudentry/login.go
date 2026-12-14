@@ -16,12 +16,19 @@ import (
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/readableurl"
 	"github.com/digitaldrywood/detent/internal/web/templates"
 )
 
 func validReturnPath(path, organization string) bool {
 	if path == "" {
 		return true
+	}
+	if organization == "" && path == devicePath {
+		return true
+	}
+	if code, found := strings.CutPrefix(path, devicePath+"?user_code="); organization == "" && found {
+		return path == deviceEntryPath(code)
 	}
 	if len(path) > 512 || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || strings.ContainsAny(path, "\\?#") {
 		return false
@@ -31,10 +38,15 @@ func validReturnPath(path, organization string) bool {
 		return false
 	}
 	if organization == "" {
-		return path == "/organizations" || path == platformPath || strings.HasPrefix(path, "/oauth/consent/") && safeID(strings.TrimPrefix(path, "/oauth/consent/"))
+		return path == "/organizations" || path == platformPath || strings.HasPrefix(path, "/oauth/consent/") && safeID(strings.TrimPrefix(path, "/oauth/consent/")) || readableReturnPath(path)
 	}
 	prefix := "/organizations/" + organization
 	return (path == prefix || strings.HasPrefix(path, prefix+"/")) && !strings.HasSuffix(path, "/logout")
+}
+
+func readableReturnPath(path string) bool {
+	first := strings.Split(strings.Trim(path, "/"), "/")[0]
+	return readableurl.Validate(first) == nil && first != "oauth" && first != "mcp" && !strings.HasSuffix(path, "/logout")
 }
 
 func (s *Service) readyOrganization(ctx context.Context, id string) (Organization, error) {
@@ -49,7 +61,7 @@ func (s *Service) readyOrganization(ctx context.Context, id string) (Organizatio
 }
 
 func (s *Service) beginLogin(c echo.Context, transaction loginTransaction, providerOrganization, screenHint string) error {
-	token, err := s.config.generateToken()
+	token, err := s.config.GenerateToken()
 	if err != nil {
 		return err
 	}
@@ -57,11 +69,11 @@ func (s *Service) beginLogin(c echo.Context, transaction loginTransaction, provi
 	if err != nil {
 		return err
 	}
-	random, err := s.config.generateToken()
+	random, err := s.config.GenerateToken()
 	if err != nil {
 		return err
 	}
-	verifier, err := s.config.generateToken()
+	verifier, err := s.config.GenerateToken()
 	if err != nil {
 		return err
 	}
@@ -70,7 +82,7 @@ func (s *Service) beginLogin(c echo.Context, transaction loginTransaction, provi
 		return err
 	}
 	s.expireLegacyLoginCookies(c)
-	s.setCookie(c, "login", token, s.config.now().Add(10*time.Minute))
+	s.setCookie(c, "login", token, s.config.Now().Add(10*time.Minute))
 	if transaction.InvitationToken != "" {
 		invitation, err := s.config.Provider.Invitation(c.Request().Context(), transaction.InvitationToken)
 		if err != nil {
@@ -103,7 +115,7 @@ func (s *Service) startLogin(c echo.Context) error {
 	if organizationID != "" {
 		organization, err := s.readyOrganization(c.Request().Context(), organizationID)
 		if err != nil {
-			return s.loginDenied(c, http.StatusNotFound, "This organization is unavailable", auth.HostedDenial{Flow: "login_start", Reason: "organization_unavailable"})
+			return s.loginDenied(c, http.StatusNotFound, "This organization is unavailable", auth.HostedDenial{Flow: "login_start", Reason: "organization_unavailable", Err: err})
 		}
 		providerOrganization = organization.ProviderID
 	}
@@ -136,6 +148,7 @@ func (s *Service) completeLogin(c echo.Context) error {
 		return s.loginDenied(c, http.StatusUnauthorized, invalidLink, callback)
 	}
 	transaction, err := s.auth.consumeTransaction(ctx, apikey.HashToken(cookie.Value), id)
+	callback.Err = err
 	if err == nil {
 		s.setCookie(c, "login", "", time.Unix(1, 0))
 	}
@@ -152,9 +165,10 @@ func (s *Service) completeLogin(c echo.Context) error {
 	if callback.Reason != "" {
 		if callback.Reason == "provider_error" && transaction.InvitationToken != "" {
 			invitation, err := s.config.Provider.Invitation(ctx, transaction.InvitationToken)
+			callback.Err = err
 			message := auth.InvitationUnavailable
 			if err == nil {
-				if problem := auth.InvitationProblem(invitation, "", "", s.config.now()); problem != "" {
+				if problem := auth.InvitationProblem(invitation, "", "", s.config.Now()); problem != "" {
 					message = problem
 				}
 			}
@@ -174,7 +188,7 @@ func (s *Service) completeLogin(c echo.Context) error {
 		callback.Reason = auth.HostedReasonSubjectMismatch
 	case identity.Hosted.SupportActor != "":
 		callback.Reason = "support_actor_unexpected"
-	case !identity.Hosted.ExpiresAt.After(s.config.now()):
+	case !identity.Hosted.ExpiresAt.After(s.config.Now()):
 		callback.Reason = auth.HostedReasonSessionExpired
 	}
 	if err != nil || callback.Reason != "" {
@@ -186,7 +200,7 @@ func (s *Service) completeLogin(c echo.Context) error {
 	if transaction.Organization != "" {
 		organization, err = s.readyOrganization(ctx, transaction.Organization)
 		if err != nil {
-			callback.Reason = "organization_unavailable"
+			callback.Reason, callback.Err = "organization_unavailable", err
 		} else if identity.Hosted.OrganizationID != organization.ProviderID {
 			callback.Reason = auth.HostedReasonOrganizationMismatch
 		}
@@ -226,7 +240,7 @@ func (s *Service) completeLogin(c echo.Context) error {
 		invitation, invitationErr := s.config.Provider.Invitation(ctx, transaction.InvitationToken)
 		message := auth.InvitationUnavailable
 		if invitationErr == nil {
-			message = auth.InvitationProblem(invitation, identity.Subject, identity.Email, s.config.now())
+			message = auth.InvitationProblem(invitation, identity.Subject, identity.Email, s.config.Now())
 		}
 		if invitationErr != nil || message != "" {
 			callback.Reason, callback.Err = "invitation_invalid", invitationErr
@@ -298,7 +312,7 @@ func (s *Service) establishSession(c echo.Context, identity auth.Identity) (acco
 	if cookie, err := c.Cookie(s.cookieName("session")); err == nil && len(cookie.Value) <= 256 {
 		hash := apikey.HashToken(cookie.Value)
 		if existing, err := s.auth.session(ctx, hash); err == nil {
-			revoked, err := s.auth.revokeSession(ctx, hash)
+			revoked, err := s.auth.postgresRevokeSession(ctx, hash, existing.Subject == identity.Subject)
 			if err != nil {
 				return accountSession{}, err
 			}
@@ -306,15 +320,17 @@ func (s *Service) establishSession(c echo.Context, identity auth.Identity) (acco
 			if existing.Subject == identity.Subject {
 				carried, csrfSecret = revoked, existing.CSRFSecret
 			}
+		} else if entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable {
+			return accountSession{}, err
 		}
 	}
-	token, err := s.config.generateToken()
+	token, err := s.config.GenerateToken()
 	if err != nil {
 		return accountSession{}, err
 	}
 	hash := apikey.HashToken(token)
 	if csrfSecret == "" {
-		secret, err := s.config.generateToken()
+		secret, err := s.config.GenerateToken()
 		if err != nil {
 			return accountSession{}, err
 		}
@@ -326,16 +342,16 @@ func (s *Service) establishSession(c echo.Context, identity auth.Identity) (acco
 	if err := s.auth.createSession(ctx, hash, csrfSecret, stored); err != nil {
 		return accountSession{}, err
 	}
-	if _, err := s.auth.store.db.ExecContext(ctx, "UPDATE sessions SET expires_at = ? WHERE token_hash = ?", formatTime(s.config.now().Add(sessionLifetime)), hash); err != nil {
+	if _, err := s.auth.store.db.ExecContext(ctx, "UPDATE platform.sessions SET expires_at = $1 WHERE token_hash = $2", formatTime(s.config.Now().Add(sessionLifetime)), hash); err != nil {
 		return accountSession{}, err
 	}
 	if err := s.recordSignIn(ctx, identity); err != nil {
 		return accountSession{}, err
 	}
-	s.setCookie(c, "session", token, s.config.now().Add(sessionLifetime))
+	s.setCookie(c, "session", token, s.config.Now().Add(sessionLifetime))
 	session := accountSession{Hash: hash, CSRFSecret: csrfSecret, Subject: identity.Subject, Email: identity.Email, Identity: hosted}
 	for _, previous := range carried {
-		if !previous.Support && previous.Identity.ExpiresAt.After(s.config.now()) {
+		if !previous.Support && previous.Identity.ExpiresAt.After(s.config.Now()) {
 			tokens, err := s.auth.tokens(previous)
 			if err != nil {
 				continue
@@ -357,6 +373,9 @@ func (s *Service) logout(c echo.Context) error {
 	// Logout revokes stored sessions even after their local expiry.
 	session, _, err := s.auth.storedSession(ctx, apikey.HashToken(cookie.Value))
 	if err != nil {
+		if entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
 		s.setCookie(c, "session", "", time.Unix(1, 0))
 		return c.Redirect(http.StatusSeeOther, "https://detent.build")
 	}
@@ -410,6 +429,9 @@ func (s *Service) organizationChoices(ctx context.Context, session accountSessio
 func (s *Service) chooser(c echo.Context) error {
 	session, err := s.session(c)
 	if err != nil {
+		if entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
 		return c.Redirect(http.StatusSeeOther, "/auth/oidc/start?return=%2Forganizations")
 	}
 	if served, err := s.clientShell(c); served || err != nil {
@@ -441,6 +463,9 @@ func (s *Service) chooser(c echo.Context) error {
 func (s *Service) sessionJSON(c echo.Context) error {
 	session, err := s.session(c)
 	if err != nil {
+		if entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
 		return c.JSON(http.StatusUnauthorized, map[string]string{"code": "unauthenticated", "message": "Sign in to continue"})
 	}
 	account, err := s.accountContextFor(c.Request().Context(), session)
@@ -461,6 +486,9 @@ func (s *Service) sessionJSON(c echo.Context) error {
 func (s *Service) organizationsJSON(c echo.Context) error {
 	session, err := s.session(c)
 	if err != nil {
+		if entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
 		return c.JSON(http.StatusUnauthorized, map[string]string{"code": "unauthenticated", "message": "Sign in to continue"})
 	}
 	choices, err := s.organizationChoices(c.Request().Context(), session)
@@ -491,6 +519,9 @@ func (s *Service) organizationsJSON(c echo.Context) error {
 }
 
 func (s *Service) invitationDenied(c echo.Context, message string, denial auth.HostedDenial) error {
+	if denial.Err != nil && entryAuthStatus(denial.Err, http.StatusForbidden) == http.StatusServiceUnavailable {
+		return s.loginDenied(c, http.StatusServiceUnavailable, "Sign-in is temporarily unavailable", denial)
+	}
 	denial.Status = http.StatusForbidden
 	auth.LogHostedDenial(s.config.Logger, c.Response(), c.Request(), denial)
 	c.Response().Header().Set(echo.HeaderContentType, echo.MIMETextHTMLCharsetUTF8)
@@ -513,11 +544,12 @@ func (s *Service) startInvitation(c echo.Context) error {
 		denial.Err = err
 		return s.invitationDenied(c, auth.InvitationUnavailable, denial)
 	}
-	if problem := auth.InvitationProblem(invitation, "", "", s.config.now()); problem != "" {
+	if problem := auth.InvitationProblem(invitation, "", "", s.config.Now()); problem != "" {
 		return s.invitationDenied(c, problem, denial)
 	}
 	organization, err := s.registry.ByProvider(ctx, invitation.OrganizationID)
 	if err != nil || organization.State != "ready" {
+		denial.Err = err
 		return s.invitationDenied(c, auth.InvitationUnavailable, denial)
 	}
 	if err := s.beginLogin(c, loginTransaction{InvitationToken: token, InvitationOrganization: organization.ID}, "", ""); err != nil {

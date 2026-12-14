@@ -274,10 +274,6 @@ func TestWorkOSOrganizationScopedReauthenticationReusesSession(t *testing.T) {
 }
 
 func TestWorkOSConfiguredIssuer(t *testing.T) {
-	if testing.Short() {
-		t.Skip("network listener integration")
-	}
-
 	t.Parallel()
 	for _, tt := range []struct {
 		name    string
@@ -382,8 +378,9 @@ func TestWorkOSDenialReasons(t *testing.T) {
 		{mode: "support-wrong-act", want: auth.HostedReasonSupportActorInvalid},
 		{mode: "session-missing", verifier: "verifier", want: auth.HostedReasonSessionNotFound},
 		{mode: "session-revoked", verifier: "verifier", want: auth.HostedReasonSessionInvalid},
-		{mode: "http-error", verifier: "verifier", want: auth.HostedReasonExchangeFailed},
-		{mode: "malformed", verifier: "verifier", want: auth.HostedReasonExchangeFailed},
+		{mode: "http-error", verifier: "verifier", want: auth.HostedReasonProviderUnavailable},
+		{mode: "http-timeout", verifier: "verifier", want: auth.HostedReasonProviderUnavailable},
+		{mode: "malformed", verifier: "verifier", want: auth.HostedReasonProviderInvalid},
 	} {
 		t.Run(tt.mode, func(t *testing.T) {
 			f.mode.Store(tt.mode)
@@ -559,10 +556,6 @@ func TestWorkOSCreationRecoversCommittedProviderWrites(t *testing.T) {
 }
 
 func TestWorkOSInvitationAccountLookup(t *testing.T) {
-	if testing.Short() {
-		t.Skip("network listener integration")
-	}
-
 	t.Parallel()
 	f := newWorkOSFixture(t)
 	p := f.provider(t)
@@ -698,10 +691,6 @@ func (t workosFixtureTransport) RoundTrip(request *http.Request) (*http.Response
 }
 
 func TestWorkOSInvalidArgumentsAndRedirects(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 	f := newWorkOSFixture(t)
 	p := f.provider(t)
@@ -826,6 +815,9 @@ func (f *workosFixture) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	switch mode {
 	case "http-error":
 		http.Error(w, "private customer content fixture-secret", http.StatusBadGateway)
+		return
+	case "http-timeout":
+		w.WriteHeader(http.StatusRequestTimeout)
 		return
 	case "malformed":
 		f.writeJSON(w, "private customer content fixture-secret")

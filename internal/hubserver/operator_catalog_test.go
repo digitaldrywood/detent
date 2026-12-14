@@ -11,6 +11,8 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/auth"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/operatoradmin"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 )
@@ -41,6 +43,7 @@ func (a *catalogCountingApplication) Authorize(ctx context.Context, name string,
 }
 
 func TestHubCatalogProviderCalls(t *testing.T) {
+	t.Parallel()
 	for _, deployment := range []string{"dedicated", "shared"} {
 		for _, test := range []struct {
 			name    string
@@ -60,7 +63,7 @@ func TestHubCatalogProviderCalls(t *testing.T) {
 			{"viewer browser", "", "viewer", false},
 		} {
 			t.Run(deployment+"/"+test.name, func(t *testing.T) {
-				f, mcpCtx := newHostedKeyMCPFixture(t, deployment, test.role)
+				f, mcpCtx := newOperatorKeyFixture(t, deployment, test.role)
 				ctx := mcpCtx
 				credential, err := currentHubOperator(ctx)
 				if err != nil {
@@ -70,12 +73,12 @@ func TestHubCatalogProviderCalls(t *testing.T) {
 					f.grant(t, f.user, true, true)
 				}
 				if test.scope != "" {
-					scope := apiScopeOperator
+					scope := hubapi.APIScopeOperator
 					if test.scope == apikey.ScopeAdmin {
-						scope = apiScopeAdmin
+						scope = hubapi.APIScopeAdmin
 					}
 					expiry := time.Now().Add(time.Hour)
-					key, err := f.service.createAPITokenFor(t.Context(), tokenRequest{Name: "catalog-test", Scope: scope, Issuer: &credential, KeyScope: test.scope, ExpiresAt: &expiry, ProjectIDs: []string{string(f.project)}})
+					key, err := f.service.createAPITokenFor(t.Context(), hubapi.TokenRequest{Name: "catalog-test", Scope: scope, Issuer: &credential, KeyScope: test.scope, ExpiresAt: &expiry, ProjectIDs: []string{string(f.project)}})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -84,7 +87,7 @@ func TestHubCatalogProviderCalls(t *testing.T) {
 						t.Fatal(err)
 					}
 					connection := operatortool.CurrentConnection(ctx)
-					connection.Identity = operatorIdentity(credential, "org_security")
+					connection.Identity = hubscope.OperatorIdentity(credential, "org_security")
 					connection.Resolve = func(ctx context.Context) (operatortool.Authority, error) {
 						current, _, err := f.service.authenticateAPIToken(ctx, key.Token, "", "")
 						if err != nil {
@@ -93,7 +96,7 @@ func TestHubCatalogProviderCalls(t *testing.T) {
 						return f.service.operatorCurrentAuthority(ctx, current, "org_security")
 					}
 					ctx = operatortool.WithConnection(ctx, connection)
-					resolveCredential := func(ctx context.Context) (apiCredential, error) {
+					resolveCredential := func(ctx context.Context) (hubapi.APICredential, error) {
 						current, _, err := f.service.authenticateAPIToken(ctx, key.Token, "", "")
 						return current, err
 					}
@@ -118,7 +121,7 @@ func TestHubCatalogProviderCalls(t *testing.T) {
 					list func(context.Context) ([]operatortool.Definition, error)
 				}{
 					{"hosted context", func(ctx context.Context) ([]operatortool.Definition, error) {
-						return (hostedContextExecutor{f.service}).listTools(ctx), nil
+						return (hostedContextExecutor{f.service}).listTools(ctx)
 					}},
 					{"work", (nativeOperatorExecutor{f.service}).ListTools},
 					{"projects", (hubProjectExecutor{f.service}).ListTools},
@@ -193,11 +196,11 @@ func TestHubCatalogProviderCalls(t *testing.T) {
 				if test.role == "member" || test.role == "viewer" {
 					for index, scenario := range []string{"current project access", "removed project grant", "revoked principal"} {
 						if index == 1 {
-							operatorSQL(t, f.hostedSecurityFixture, "DELETE FROM hosted_project_grants WHERE user_id=?", f.user.identity.Subject)
+							operatorPostgresSQL(t, f.operatorSecurityFixture, "DELETE FROM hosted_project_grants WHERE user_id=$1", f.user.identity.Subject)
 						}
 						if index == 2 {
 							f.grant(t, f.user, true, false)
-							operatorSQL(t, f.hostedSecurityFixture, "UPDATE api_tokens SET revoked_at=? WHERE id=?", formatHubTime(time.Now()), credential.ID)
+							operatorPostgresSQL(t, f.operatorSecurityFixture, "UPDATE api_tokens SET revoked_at=$1 WHERE id=$2", hubapi.FormatHubTime(time.Now()), credential.ID)
 						}
 						arguments, err := json.Marshal(map[string]any{"project_id": string(f.project), "request_id": "catalog-parity-" + strconv.Itoa(index), "title": "Project member write", "description": "Current authority fixture" + issueContractTestSections, "state": "Todo"})
 						if err != nil {
@@ -216,5 +219,35 @@ func TestHubCatalogProviderCalls(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestPostgresOperatorCatalogBootstrapAuthority(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		organization string
+		allocated    bool
+	}{
+		{organization: "org_first"},
+		{organization: "org_second", allocated: true},
+	} {
+		t.Run(test.organization, func(t *testing.T) {
+			f := newPostgresBrowserHostedOrganizationFixture(t, test.allocated, test.organization)
+			cookie := f.cookies["owner"]
+			session, err := f.service.hostedSessions.Authenticate(t.Context(), cookie.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			role := "account"
+			if test.allocated {
+				role = "owner"
+			}
+			credential := hubapi.APICredential{Scope: hubapi.APIScopeOperator, NativeOnly: true, Hosted: session.Identity, HostedRole: role, SessionHash: apikey.HashToken(cookie.Value)}
+			ctx := f.service.withOperatorCatalog(t.Context(), credential, test.organization)
+			catalog := ctx.Value(operatorCatalogKey{}).(operatorCatalogAuthority)
+			if catalog.createOrganization != !test.allocated || catalog.support {
+				t.Fatalf("bootstrap catalog create=%t support=%t allocated=%t", catalog.createOrganization, catalog.support, test.allocated)
+			}
+		})
 	}
 }

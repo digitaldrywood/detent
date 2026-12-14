@@ -14,12 +14,10 @@ import type {
   IssueProposal,
   IssueResult,
   Message,
-  PreferenceChoices,
   Question,
   TurnPreferences,
 } from "../contracts/index.ts";
 import {
-  AUTO_PREFERENCE,
   DEFAULT_TURN_PREFERENCES,
   HUB_ENVIRONMENT_ID,
   projectCoordinatorAvailable,
@@ -63,37 +61,10 @@ import { runNarrowComposerTransition } from "./lib/draftHeroTransition.ts";
 import { expectedOwner, isActive } from "./lib/execution.ts";
 import { hubPath } from "../runtime/basePath.ts";
 import { usePageTitle } from "./pageTitle.ts";
+import { generalChatChoices, generalChatPreferences, linkedChatChoices } from "./lib/lunaChat.ts";
 
 import { useShell } from "./App.tsx";
 
-function hasLunaCoordinator(choices: PreferenceChoices | undefined): boolean {
-  return choices?.models.some((choice) => choice.id === "gpt-6-luna" && choice.provider === "openai") ?? false;
-}
-
-function generalChatChoices(choices: PreferenceChoices | undefined): PreferenceChoices | undefined {
-  if (choices === undefined || !hasLunaCoordinator(choices)) return choices;
-  return {
-    ...choices,
-    models: choices.models.filter((choice) => choice.id === AUTO_PREFERENCE || choice.id === "gpt-6-luna"),
-    efforts: choices.efforts.filter((choice) => [AUTO_PREFERENCE, "low", "medium"].includes(choice.id)),
-  };
-}
-
-function linkedChatChoices(choices: PreferenceChoices | undefined): PreferenceChoices | undefined {
-  if (choices === undefined || !hasLunaCoordinator(choices)) return choices;
-  return { ...choices, models: choices.models.filter((choice) => choice.id !== "gpt-6-luna") };
-}
-
-function generalChatPreferences(preferences: TurnPreferences, choices: PreferenceChoices | undefined): TurnPreferences {
-  if (!hasLunaCoordinator(choices)) return preferences;
-  return {
-    ...preferences,
-    model: [AUTO_PREFERENCE, "gpt-6-luna"].includes(preferences.model) ? preferences.model : AUTO_PREFERENCE,
-    reasoning_effort: [AUTO_PREFERENCE, "low", "medium"].includes(preferences.reasoning_effort)
-      ? preferences.reasoning_effort
-      : AUTO_PREFERENCE,
-  };
-}
 export function NewChat({ projectId }: { projectId?: string }): React.ReactElement {
   const speech = useConversationSpeech("draft");
   const client = useClient();
@@ -259,8 +230,8 @@ export function NewChat({ projectId }: { projectId?: string }): React.ReactEleme
       onNewThreadInProject={() => void navigate({ to: "/chat" })}
     >
 
-      <div className="dc-hero dc-chat-composer flex min-h-0 flex-1 flex-col items-center justify-end px-3 pt-8 pb-3 md:justify-center md:overflow-y-auto md:px-5 md:py-8">
-        <div className="flex min-h-0 w-full max-w-3xl flex-1 flex-col md:flex-none">
+      <div className="dc-hero dc-chat-composer flex min-h-0 flex-1 flex-col items-center justify-end px-3 pt-8 pb-3 md:justify-start md:overflow-y-auto md:px-5 md:py-8">
+        <div className="flex min-h-0 w-full max-w-3xl flex-1 flex-col md:my-auto md:flex-none">
           <div className="min-h-0 flex-1 overflow-y-auto pb-8 md:flex-none md:overflow-visible">
             <DraftHeroHeadline
               projects={client.bootstrap.projects}
@@ -291,6 +262,7 @@ export function NewChat({ projectId }: { projectId?: string }): React.ReactEleme
             autoFocus
             label="Message"
             placeholder="Ask for changes, send follow-ups, or describe the work"
+            promptClassName="max-h-[max(12.5rem,calc(100dvh-24rem))]"
             promptContext={removedContext || project === undefined || (subjectId !== null && subject === null) ? undefined : (
               <ComposerContextAttachment
                 label={subject === null ? project.name : `#${subject.number}`}

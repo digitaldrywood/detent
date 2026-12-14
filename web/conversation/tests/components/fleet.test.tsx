@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
+import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { RunnerProblems } from "../../src/app/fleet/RunnerProblems.tsx";
@@ -8,20 +10,22 @@ import { RunnerDetailPage } from "../../src/app/fleet/RunnerDetailPage.tsx";
 import { CapacityPanel } from "../../src/app/fleet/CapacityPanel.tsx";
 import { ProviderSummary } from "../../src/app/usage/ProviderSummary.tsx";
 import { RunnersSectionView as RunnersList } from "../../src/app/fleet/RunnersSection.tsx";
-import { spriteBootstrapPin } from "../../src/app/fleet/EnrollRunner.tsx";
+import { antigravitySwitchAccountCommand, type SpritePoolMember } from "../../src/app/fleet/runnerPresentation.ts";
+import { RunnerSetupSteps, spriteBootstrapPin } from "../../src/app/fleet/EnrollRunner.tsx";
 import type { FleetResponse, RunnerRouting } from "../../src/contracts/account.ts";
 import { decodeFleet, type SuggestedLimit } from "../../src/contracts/account.ts";
 import { useRunnerSuggestions } from "../../src/app/fleet/runnerSuggestions.ts";
 import { AccountError, makeAccountApi } from "../../src/app/account/api.ts";
 import { ClientContext } from "../../src/app/client.ts";
-import { resetRunnerNamesForTests, runnerDisplay, useRunnerNames } from "../../src/app/work/lib/runnerNames.ts";
+import { refreshRunnerNames, resetRunnerNamesForTests, runnerDisplay, useRunnerNames } from "../../src/app/work/lib/runnerNames.ts";
 import { parseRunnerWindow, serializeRunnerWindow } from "../../src/app/fleet/runnerSchedule.ts";
+import { ToastProvider } from "../../src/components/ui/toast";
 import emptyFixture from "../../src/contracts/fixtures/account-fleet-empty.json";
 import fleetFixture from "../../src/contracts/fixtures/account-fleet.json";
 import capacityFixture from "../../src/contracts/fixtures/account-runner-capacity.json";
 import bootstrapFixture from "../../src/contracts/fixtures/account-bootstrap.json";
 
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); resetRunnerNamesForTests(); window.history.replaceState(null, "", "/"); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); resetRunnerNamesForTests(); window.history.replaceState(null, "", "/"); });
 
 const FLEET = fleetFixture as unknown as FleetResponse;
 const EMPTY = emptyFixture as unknown as FleetResponse;
@@ -34,6 +38,21 @@ const ROUTING: RunnerRouting = {
 };
 const RUNNER = { can_edit_projects: true, ...FLEET.runners[0]!, editable: true, claim_refusal_reason: "", routing: ROUTING, revision: 7 };
 const PROJECTS = [{ id: "prj_known", name: "Known project" }, { id: "prj_second", name: "Second project" }];
+
+it.each([false, true])("shows remote browser approval instructions (project-only: %s)", (projectOnly) => {
+  render(<RunnerSetupSteps projectOnly={projectOnly} hubUrl="https://hub.example.test" projectName="example-project" />);
+  const connect = screen.getByText("Connect the machine").closest("li");
+  expect(connect?.textContent).toContain('--name "<name>"');
+  expect(connect?.textContent).toContain("host name");
+  const approval = screen.getByText("Approve in the browser").closest("li");
+  expect(approval?.textContent).toContain("runner’s page");
+  expect(approval?.textContent).toContain("--remote");
+  expect(approval?.textContent).toContain("detent connect --help");
+  expect(approval?.textContent).toContain("sign in, enter the code and confirm the computer");
+  expect(approval?.textContent).toContain("Approve within 10 minutes");
+  expect(approval?.textContent).toContain("Leave the command running until it reports connected");
+  expect(approval?.textContent).not.toContain("127.0.0.1");
+});
 
 function RunnersSectionView(props: React.ComponentProps<typeof RunnersList> & {
   onSaveRouting?: React.ComponentProps<typeof RunnerDetailPage>["onSave"];
@@ -91,7 +110,7 @@ describe("runner rows", () => {
     expect(screen.queryByRole("list", { name: `${capacity.backend} subscription usage` })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: `Manage ${RUNNER.display_name}` }));
     const row = within(screen.getByRole("list", { name: `${capacity.backend} subscription usage` }));
-    expect(row.getByText(percent === undefined ? /Usage unknown/ : new RegExp(`${percent}% used`))).toBeTruthy();
+    expect(row.getByText(percent === undefined ? /Usage unknown/ : new RegExp(`${Math.round(percent)}% used`))).toBeTruthy();
     expect(row.getByText(/Resets/)).toBeTruthy();
     expect(row.getByText(age === undefined ? "Observation unknown" : /Observed/)).toBeTruthy();
     if (status) expect(row.getByText(status)).toBeTruthy();
@@ -170,14 +189,19 @@ describe("runner rows", () => {
     expect(fetch).toHaveBeenCalledWith("https://hub.test/api/v2/organizations/org_test/fleet?include=names", expect.objectContaining({ method: "GET", credentials: "same-origin" }));
     const shared = renderHook(() => useRunnerNames(), { wrapper: ({ children }) => <ClientContext.Provider value={client}>{children}</ClientContext.Provider> });
     expect(fetch).toHaveBeenCalledTimes(1);
-    names[active.id]!.display_name = "Renamed host";
-    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    names[active.id]!.display_name = "Build host";
+    await act(async () => { refreshRunnerNames(client!); });
     expect(fetch).toHaveBeenCalledTimes(2);
-    expect(runnerDisplay(result.current, active.id)).toBe("Renamed host");
-    expect(runnerDisplay(shared.result.current, active.id)).toBe("Renamed host");
+    expect(runnerDisplay(result.current, active.id)).toBe("Build host");
+    expect(runnerDisplay(shared.result.current, active.id)).toBe("Build host");
+    names[active.id]!.display_name = "Test host";
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(runnerDisplay(result.current, active.id)).toBe("Test host");
+    expect(runnerDisplay(shared.result.current, active.id)).toBe("Test host");
     fetch.mockImplementation(async () => new Response("", { status: 403 }));
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
-    expect(runnerDisplay(result.current, active.id)).toBe("Renamed host");
+    expect(runnerDisplay(result.current, active.id)).toBe("Test host");
     shared.unmount();
     cleanup();
     const otherClient = { ...client!, bootstrap: { ...bootstrapFixture, actor: { ...bootstrapFixture.actor, principal_id: "other-account" } } };
@@ -324,6 +348,358 @@ describe("runner rows", () => {
     expect(screen.queryByTestId("runner-capacity")).toBeNull();
     expect(screen.queryAllByRole("heading", { level: 1 })).toHaveLength(0);
   });
+
+  it("groups local runners and Fly Sprites with counts, status badges, project allocation, and Sprites token link", () => {
+    const localRunner = { ...RUNNER, id: "rnr_local", display_name: "Studio Mac", sprite: undefined };
+    const onlineSprite = {
+      ...RUNNER,
+      id: "rnr_sprite_online",
+      display_name: "sprite-online",
+      state: "enrolled",
+      health: "online",
+      connection_health: "online",
+      routing: { ...ROUTING, scope: "organization" as const, project_ids: ["prj_known", "prj_second"] },
+      sprite: { name: "sprite-online", status: "running", can_wake: true, wake_failed: false },
+    };
+    const matchedOnlineMember = {
+      name: "sprite-online",
+      allocation_project_id: "prj_known",
+      state: "active",
+      status: "ready",
+      bootstrap_log: "",
+      runner_id: "rnr_sprite_online",
+      idle_since: "",
+    };
+    const sleepingSprite = {
+      ...RUNNER,
+      id: "rnr_sprite_sleep",
+      display_name: "sprite-sleep",
+      health: "asleep",
+      connection_health: "offline",
+      routing: undefined,
+      sprite: { name: "sprite-sleep", status: "warm", can_wake: true, wake_failed: false },
+    };
+    const awaitingLoginMember = {
+      name: "sprite-login",
+      allocation_project_id: "prj_second",
+      state: "enrolled",
+      status: "awaiting_login",
+      bootstrap_log: "",
+      runner_id: "",
+      idle_since: "",
+    };
+    const matchedSleepMember = {
+      name: "sprite-sleep",
+      allocation_project_id: "prj_known",
+      state: "enrolled",
+      status: "sleeping",
+      bootstrap_log: "",
+      runner_id: "rnr_sprite_sleep",
+      idle_since: "",
+    };
+    const onOpenSpritesToken = vi.fn();
+    render(
+      <RunnersList
+        fleet={{ ...FLEET, runners: [localRunner, onlineSprite, sleepingSprite] }}
+        projects={PROJECTS}
+        spritePoolMembers={[matchedOnlineMember, matchedSleepMember, awaitingLoginMember]}
+        spritesTokenHref="/example-org/settings/integrations#sprites"
+        onOpenSpritesToken={onOpenSpritesToken}
+      />,
+    );
+
+    expect(screen.getByRole("link", { name: "All 4" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Needs attention 1" })).toBeTruthy();
+
+    const localSection = within(screen.getByTestId("local-runners-section"));
+    expect(localSection.getByRole("heading", { name: /Local runners\s*1/ })).toBeTruthy();
+    expect(localSection.getAllByTestId("host-card")).toHaveLength(1);
+    expect(localSection.getByRole("heading", { name: "Studio Mac" })).toBeTruthy();
+
+    const spritesSection = within(screen.getByTestId("fly-sprites-section"));
+    expect(spritesSection.getByRole("heading", { name: /Fly Sprites\s*3/ })).toBeTruthy();
+    const spriteCards = spritesSection.getAllByTestId("host-card");
+    expect(spriteCards).toHaveLength(2);
+    const onlineCard = within(spriteCards[0]!);
+    const onlineDot = onlineCard.getByRole("img", { name: "Online" });
+    expect(onlineDot.querySelector("span")?.className).toContain("bg-success");
+    expect(onlineCard.queryByRole("img", { name: "Offline" })).toBeNull();
+    expect(onlineCard.getByText("Allocated to Known project")).toBeTruthy();
+    expect(onlineCard.getByText(/Known project:.*in use/)).toBeTruthy();
+    expect(onlineCard.getByText(/Second project:.*in use/)).toBeTruthy();
+    expect(onlineCard.queryByText("Allocated to Second project")).toBeNull();
+    const sleepingCard = within(spriteCards[1]!);
+    expect(sleepingCard.getByRole("img", { name: "Sleeping" }).querySelector("span")?.className).toContain("bg-muted-foreground");
+    expect(spritesSection.getAllByTestId("sprite-member-row")).toHaveLength(1);
+    expect(spritesSection.getByText("Online")).toBeTruthy();
+    expect(spritesSection.getByText("Sleeping")).toBeTruthy();
+    expect(spritesSection.getByText("Awaiting login")).toBeTruthy();
+    expect(spritesSection.getByText("Second project")).toBeTruthy();
+    expect(spritesSection.getAllByText(/Known project/).length).toBeGreaterThanOrEqual(2);
+
+    const tokenLink = spritesSection.getByRole("link", { name: "Sprites token" });
+    expect(tokenLink.getAttribute("href")).toBe("/example-org/settings/integrations#sprites");
+    fireEvent.click(tokenLink);
+    expect(onOpenSpritesToken).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("link", { name: "Needs attention 1" }));
+    expect(localSection.getByText("No local runners need attention.")).toBeTruthy();
+    expect(spritesSection.queryAllByTestId("host-card")).toHaveLength(0);
+    expect(spritesSection.getAllByTestId("sprite-member-row")).toHaveLength(1);
+    expect(spritesSection.getByText("Awaiting login")).toBeTruthy();
+  });
+
+  it("renders clear empty states for local-only, sprites-only, and empty fleets", () => {
+    const localOnly = { ...FLEET, runners: [{ ...RUNNER, sprite: undefined }] };
+    const spriteOnly = {
+      ...FLEET,
+      runners: [{ ...RUNNER, id: "rnr_sprite", display_name: "sprite-1", sprite: { name: "sprite-1", status: "running", can_wake: true, wake_failed: false } }],
+    };
+
+    const { rerender } = render(<RunnersList fleet={localOnly} projects={PROJECTS} />);
+    expect(within(screen.getByTestId("local-runners-section")).getAllByTestId("host-card")).toHaveLength(1);
+    expect(within(screen.getByTestId("fly-sprites-section")).getByText("No Fly Sprites running yet.")).toBeTruthy();
+
+    rerender(<RunnersList fleet={spriteOnly} projects={PROJECTS} />);
+    expect(within(screen.getByTestId("local-runners-section")).getByText(/No local runners enrolled/)).toBeTruthy();
+    expect(within(screen.getByTestId("fly-sprites-section")).getAllByTestId("host-card")).toHaveLength(1);
+
+    rerender(<RunnersList fleet={EMPTY} projects={PROJECTS} />);
+    expect(screen.getByText("No runners yet. Add a runner manually or get help setting one up in chat.")).toBeTruthy();
+    expect(within(screen.getByTestId("fly-sprites-section")).getByText("No Fly Sprites running yet.")).toBeTruthy();
+  });
+
+  it("shows Awaiting login on matched Sprite HostCards and Offline for enrolled pool members absent from fleet", () => {
+    const matchedRunner = {
+      ...RUNNER,
+      id: "rnr_sprite_auth",
+      display_name: "sprite-auth",
+      health: "healthy",
+      connection_health: "online",
+      sprite: { name: "sprite-auth", status: "running", can_wake: true, wake_failed: false },
+    };
+    const matchedAwaitingLogin = {
+      name: "sprite-auth",
+      allocation_project_id: "prj_known",
+      state: "enrolled",
+      status: "awaiting_login",
+      bootstrap_log: "",
+      runner_id: "rnr_sprite_auth",
+      idle_since: "",
+    };
+    const absentEnrolledMember = {
+      name: "sprite-absent",
+      allocation_project_id: "",
+      state: "enrolled",
+      status: "enrolled",
+      bootstrap_log: "",
+      runner_id: "rnr_absent",
+      idle_since: "",
+    };
+
+    const matchedWarningRunner = {
+      ...RUNNER,
+      id: "rnr_sprite_warn",
+      display_name: "sprite-warn",
+      state: "active",
+      health: "needs_attention",
+      connection_health: "online",
+      problems: [{ code: "backend_probe_failed", message: "Backend probe failed", fix_hint: "Check backend", first_seen: "2026-09-10T12:00:00Z" }],
+      sprite: { name: "sprite-warn", status: "running", can_wake: true, wake_failed: false },
+    };
+    const matchedReadyWarningMember = {
+      name: "sprite-warn",
+      allocation_project_id: "prj_known",
+      state: "active",
+      status: "ready",
+      bootstrap_log: "",
+      runner_id: "rnr_sprite_warn",
+      idle_since: "",
+    };
+
+    render(
+      <RunnersList
+        fleet={{ ...FLEET, runners: [matchedRunner, matchedWarningRunner] }}
+        projects={PROJECTS}
+        spritePoolMembers={[matchedAwaitingLogin, matchedReadyWarningMember, absentEnrolledMember]}
+      />,
+    );
+
+    const spritesSection = within(screen.getByTestId("fly-sprites-section"));
+    const spriteCards = spritesSection.getAllByTestId("host-card");
+    const matchedCard = within(spriteCards[0]!);
+    expect(matchedCard.getByText("Awaiting login")).toBeTruthy();
+    expect(matchedCard.getByRole("img", { name: "Awaiting login" })).toBeTruthy();
+    expect(matchedCard.queryByRole("img", { name: "Healthy" })).toBeNull();
+    const warningCard = within(spriteCards[1]!);
+    expect(warningCard.getByRole("img", { name: "Needs attention" }).querySelector("span")?.className).toContain("bg-warning");
+    expect(warningCard.queryByRole("img", { name: "Online" })).toBeNull();
+    const absentRow = within(spritesSection.getByTestId("sprite-member-row"));
+    expect(absentRow.getByText("Offline")).toBeTruthy();
+    expect(absentRow.queryByText("Online")).toBeNull();
+
+    fireEvent.click(screen.getByRole("link", { name: "Needs attention 2" }));
+    expect(spritesSection.getAllByTestId("host-card")).toHaveLength(2);
+    expect(spritesSection.queryAllByTestId("sprite-member-row")).toHaveLength(0);
+  });
+
+  it("matches a Sprite pool member by runner ID before partitioning when runner.sprite is omitted", () => {
+    const onOpenRunner = vi.fn();
+    const runnerWithoutSpriteField = {
+      ...RUNNER,
+      id: "rnr_pool_only_id",
+      display_name: "sprite-no-metadata",
+      health: "healthy",
+      connection_health: "online",
+      routing: undefined,
+      sprite: undefined,
+    };
+    const activeMember = {
+      name: "sprite-no-metadata",
+      allocation_project_id: "prj_known",
+      state: "active",
+      status: "ready",
+      bootstrap_log: "",
+      runner_id: "rnr_pool_only_id",
+      idle_since: "",
+    };
+
+    render(
+      <RunnersList
+        fleet={{ ...FLEET, runners: [runnerWithoutSpriteField] }}
+        projects={PROJECTS}
+        spritePoolMembers={[activeMember]}
+        onOpenRunner={onOpenRunner}
+      />,
+    );
+
+    expect(screen.getByRole("link", { name: "All 1" })).toBeTruthy();
+
+    const localSection = within(screen.getByTestId("local-runners-section"));
+    expect(localSection.getByRole("heading", { name: /Local runners\s*0/ })).toBeTruthy();
+    expect(localSection.queryAllByTestId("host-card")).toHaveLength(0);
+
+    const spritesSection = within(screen.getByTestId("fly-sprites-section"));
+    expect(spritesSection.getByRole("heading", { name: /Fly Sprites\s*1/ })).toBeTruthy();
+    expect(spritesSection.queryAllByTestId("sprite-member-row")).toHaveLength(0);
+    const spriteCards = spritesSection.getAllByTestId("host-card");
+    expect(spriteCards).toHaveLength(1);
+    const card = within(spriteCards[0]!);
+    expect(card.getByText("Online")).toBeTruthy();
+    expect(card.getByText("Allocated to Known project")).toBeTruthy();
+    fireEvent.click(card.getByRole("button", { name: "Manage sprite-no-metadata" }));
+    expect(onOpenRunner).toHaveBeenCalledWith(runnerWithoutSpriteField);
+  });
+
+  it("gives explicit offline connection health precedence over running Fly machine status", () => {
+    const disconnectedSprite = {
+      ...RUNNER,
+      id: "rnr_sprite_disconnected",
+      display_name: "sprite-disconnected",
+      health: "healthy",
+      connection_health: "offline",
+      sprite: { name: "sprite-disconnected", status: "running", can_wake: true, wake_failed: false },
+    };
+
+    render(<RunnersList fleet={{ ...FLEET, runners: [disconnectedSprite] }} projects={PROJECTS} />);
+
+    const spritesSection = within(screen.getByTestId("fly-sprites-section"));
+    const card = within(spritesSection.getByTestId("host-card"));
+    expect(card.getByRole("img", { name: "Offline" })).toBeTruthy();
+    expect(card.getAllByText("Offline").length).toBeGreaterThanOrEqual(1);
+    expect(card.queryByText("Online")).toBeNull();
+  });
+
+  it.each<{ readonly name: string; readonly spritePoolMembers: readonly SpritePoolMember[] }>([
+    {
+      name: "without a pool member",
+      spritePoolMembers: [],
+    },
+    {
+      name: "with a matching sleeping pool member",
+      spritePoolMembers: [
+        {
+          name: "sprite-leased-warm",
+          allocation_project_id: "prj_known",
+          state: "active",
+          status: "sleeping",
+          bootstrap_log: "",
+          runner_id: "rnr_sprite_leased_warm",
+          idle_since: "2026-09-10T11:50:00Z",
+        },
+      ],
+    },
+  ])("shows Needs attention instead of Sleeping for an offline warm Sprite with an outstanding lease ($name)", ({ spritePoolMembers }) => {
+    const leasedWarmSprite = {
+      ...RUNNER,
+      id: "rnr_sprite_leased_warm",
+      display_name: "sprite-leased-warm",
+      state: "active",
+      health: "needs_attention",
+      connection_health: "offline",
+      leases: [
+        {
+          lease_id: "lease_sprite_active",
+          work_item_id: "wi_sprite_active",
+          title: "Active Sprite lease",
+          project_id: "prj_known",
+          expires_at: "2026-09-10T12:10:00Z",
+        },
+      ],
+      sprite: { name: "sprite-leased-warm", status: "warm", can_wake: true, wake_failed: false },
+    };
+
+    render(<RunnersList fleet={{ ...FLEET, runners: [leasedWarmSprite] }} projects={PROJECTS} spritePoolMembers={spritePoolMembers} />);
+
+    fireEvent.click(screen.getByRole("link", { name: "Needs attention 1" }));
+    const spritesSection = within(screen.getByTestId("fly-sprites-section"));
+    const card = within(spritesSection.getByTestId("host-card"));
+    const badge = card.getByText("Needs attention");
+    expect(badge.getAttribute("data-slot")).toBe("badge");
+    expect(badge.className).toContain("text-warning-foreground");
+    expect(card.getByRole("img", { name: "Needs attention" }).querySelector("span")?.className).toContain("bg-warning");
+    expect(card.queryByText("Sleeping")).toBeNull();
+  });
+
+  it.each([
+    {
+      name: "signed-out provider check",
+      problem: { code: "backend_missing", check: "provider sign-in", message: "not signed in", fix_hint: "Sign in on this runner.", fix_command: "codex login --device-auth", first_seen: "2026-09-10T12:00:00Z" },
+      wantBadge: "Awaiting login",
+      forbidAwaitingLogin: false,
+    },
+    {
+      name: "signed-out readiness probe",
+      problem: { code: "backend_missing", check: "codex login status", message: "not signed in", fix_hint: "Sign in on this runner.", fix_command: "codex login --device-auth", first_seen: "2026-09-10T12:00:00Z" },
+      wantBadge: "Awaiting login",
+      forbidAwaitingLogin: false,
+    },
+    {
+      name: "missing executable on PATH",
+      problem: { code: "backend_missing", check: "codex --version", message: "The backend prerequisite bubblewrap (bwrap) is missing from PATH.", fix_hint: "Install bubblewrap.", fix_command: "sudo apt-get install bubblewrap socat", first_seen: "2026-09-10T12:00:00Z" },
+      wantBadge: "Needs attention",
+      forbidAwaitingLogin: true,
+    },
+  ])("badges fleet Sprites without pool status accurately for $name", ({ problem, wantBadge, forbidAwaitingLogin }) => {
+    const spriteRunner = {
+      ...RUNNER,
+      id: "rnr_sprite_problem",
+      display_name: "sprite-problem",
+      health: "needs_attention",
+      connection_health: "online",
+      problems: [problem],
+      sprite: { name: "sprite-problem", status: "running", can_wake: true, wake_failed: false },
+    };
+
+    render(<RunnersList fleet={{ ...FLEET, runners: [spriteRunner] }} projects={PROJECTS} />);
+
+    const spritesSection = within(screen.getByTestId("fly-sprites-section"));
+    const card = within(spritesSection.getByTestId("host-card"));
+    expect(card.getByText(wantBadge)).toBeTruthy();
+    if (forbidAwaitingLogin) {
+      expect(card.queryByText("Awaiting login")).toBeNull();
+    }
+  });
 });
 
 describe("shared host capacity", () => {
@@ -418,6 +794,269 @@ describe("shared host capacity", () => {
     expect(screen.getAllByTestId("runner-capacity")).toHaveLength(2);
     expect(screen.getByText("2 of 16 slots occupied")).toBeTruthy();
   });
+
+  it.each([
+    ["check_only flag while asleep", { check_only: true, health: "asleep", connection_health: "offline", reported_capacity: 0, routing: { ...ROUTING, tags: [] } }],
+    ["remote_check tag while online", { check_only: undefined, health: "online", connection_health: "online", reported_capacity: 0, routing: { ...ROUTING, tags: ["remote_check"] } }],
+    ["check-worker tag while asleep", { check_only: undefined, health: "asleep", connection_health: "offline", reported_capacity: 2, routing: { ...ROUTING, tags: ["check-worker"] } }],
+  ])("excludes CI-only runner slots from unavailable agent slot warnings (%s)", (_label, ciOverrides) => {
+    const ciRunner = {
+      ...active,
+      id: "runner_ci",
+      machine_id: "machine_ci",
+      display_name: "ci-sprite",
+      host_capacity: 2,
+      host_used: 0,
+      capacity_limit: 2,
+      leases: [],
+      provider_capacity: [],
+      problems: [],
+      ...ciOverrides,
+    };
+    const agentRunner = {
+      ...active,
+      capacity_limit: 4,
+      reported_capacity: 4,
+    };
+    const decoded = decodeFleet({ ...FLEET, runners: [agentRunner, ciRunner] });
+    renderCapacity(decoded);
+    expect(screen.getByText("1 of 4 slots occupied")).toBeTruthy();
+    expect(screen.getByText("3 free")).toBeTruthy();
+    expect(screen.queryByText(/slots can't take work/)).toBeNull();
+    expect(document.querySelectorAll('[data-slot-state="unavailable"]')).toHaveLength(0);
+  });
+
+  it("excludes CI-only runner leases from agent used and free slots on a mixed host", () => {
+    const idleAgent = {
+      ...active,
+      id: "runner_mixed_agent",
+      machine_id: "machine_mixed",
+      host_capacity: 4,
+      host_used: 1,
+      capacity_limit: 2,
+      reported_capacity: 2,
+      leases: [],
+    };
+    const busyCI = {
+      ...active,
+      id: "runner_mixed_ci",
+      machine_id: "machine_mixed",
+      check_only: true,
+      host_capacity: 4,
+      host_used: 1,
+      capacity_limit: 2,
+      reported_capacity: 2,
+      provider_capacity: [],
+      leases: [{ ...lease, lease_id: "lease_ci_only" }],
+    };
+    renderCapacity(decodeFleet({ ...FLEET, runners: [idleAgent, busyCI] }));
+    const host = screen.getByTestId("runner-capacity");
+    expect(screen.getByText("0 of 2 slots occupied")).toBeTruthy();
+    expect(screen.getByText("2 free")).toBeTruthy();
+    expect(screen.queryByText(/slots can't take work/)).toBeNull();
+    expect(host.querySelectorAll('[data-slot-state="running"]')).toHaveLength(0);
+    expect(host.querySelectorAll('[data-slot-state="free"]')).toHaveLength(2);
+    expect(host.querySelectorAll('[data-slot-state="unavailable"]')).toHaveLength(0);
+  });
+
+  it("caps free agent slots by physical host headroom when a CI lease occupies a slot on a 2-slot host", () => {
+    const idleAgent = {
+      ...active,
+      id: "runner_tight_agent",
+      machine_id: "machine_tight",
+      host_capacity: 2,
+      host_used: 1,
+      capacity_limit: 2,
+      reported_capacity: 2,
+      leases: [],
+    };
+    const busyCI = {
+      ...active,
+      id: "runner_tight_ci",
+      machine_id: "machine_tight",
+      check_only: true,
+      host_capacity: 2,
+      host_used: 1,
+      capacity_limit: 2,
+      reported_capacity: 2,
+      provider_capacity: [],
+      leases: [{ ...lease, lease_id: "lease_tight_ci" }],
+    };
+    renderCapacity(decodeFleet({ ...FLEET, runners: [idleAgent, busyCI] }));
+    const host = screen.getByTestId("runner-capacity");
+    expect(screen.getByText("0 of 1 slots occupied")).toBeTruthy();
+    expect(screen.getByText("1 free")).toBeTruthy();
+    expect(screen.queryByText(/slots can't take work/)).toBeNull();
+    expect(host.querySelectorAll('[data-slot-state="running"]')).toHaveLength(0);
+    expect(host.querySelectorAll('[data-slot-state="free"]')).toHaveLength(1);
+    expect(host.querySelectorAll('[data-slot-state="unavailable"]')).toHaveLength(0);
+  });
+
+  it("renders dynamic provider columns per host, deduplicates backend aliases, and shows stacked bars with hover details", async () => {
+    const now = Date.parse("2026-10-15T12:00:00Z");
+    const observed = new Date(now - 30_000).toISOString();
+    const reset = new Date(now + 3_600_000).toISOString();
+    const reset5hMid = new Date(now + 2.5 * 3_600_000).toISOString();
+    const resetWeeklyEarly = new Date(now + 5 * 24 * 3_600_000).toISOString();
+    const runner = {
+      ...active,
+      provider_capacity: [
+        {
+          ...FLEET.runners[0]!.provider_capacity[0]!,
+          provider: "anthropic",
+          backend: "claude-alt",
+          account_alias: "default",
+          account_label: "owner@example.com",
+          billing: "subscription" as const,
+          usage_windows: [{ kind: "weekly", percent_used: 35, observed_at: observed, reset_at: reset }],
+        },
+        {
+          ...FLEET.runners[0]!.provider_capacity[0]!,
+          provider: "anthropic",
+          backend: "claude",
+          account_alias: "default",
+          account_label: "owner@example.com",
+          billing: "unknown" as const,
+          usage_windows: [{ kind: "five_hour", percent_used: 20, observed_at: observed, reset_at: reset }],
+        },
+        {
+          ...FLEET.runners[0]!.provider_capacity[0]!,
+          provider: "openai",
+          backend: "codex",
+          account_alias: "default",
+          account_label: "builder@example.com",
+          billing: "subscription" as const,
+          usage_windows: [{ kind: "five_hour", percent_used: 60, observed_at: observed, reset_at: reset5hMid }],
+        },
+      ],
+    };
+    const siblingHost = {
+      ...active,
+      id: "runner_other_host",
+      machine_id: "machine_other_host",
+      display_name: "Other host",
+      provider_capacity: [
+        {
+          ...FLEET.runners[0]!.provider_capacity[0]!,
+          provider: "openai",
+          backend: "codex",
+          account_alias: "default",
+          account_label: "second@example.com",
+          billing: "subscription" as const,
+          usage_windows: [{ kind: "weekly", percent_used: 90, observed_at: observed, reset_at: resetWeeklyEarly }],
+        },
+      ],
+    };
+    render(<CapacityPanel runners={[runner, siblingHost]} onOpen={vi.fn()} now={now} />);
+    const table = screen.getByRole("table");
+    expect(table.className).toContain("w-full");
+    expect(screen.getByRole("columnheader", { name: "claude" })).toBeTruthy();
+    expect(screen.getByRole("columnheader", { name: "codex" })).toBeTruthy();
+    expect(screen.queryByRole("columnheader", { name: "claude-alt" })).toBeNull();
+    const rows = screen.getAllByTestId("runner-capacity");
+    expect(rows).toHaveLength(2);
+
+    const firstRowItems = within(rows[0]!).getAllByTestId("provider-capacity-item");
+    expect(firstRowItems).toHaveLength(2);
+    expect(firstRowItems[0]!.getAttribute("aria-label")).toBe("claude · Subscription · owner@example.com · Alias: claude-alt");
+    expect(within(firstRowItems[0]!).getByText("5h")).toBeTruthy();
+    expect(within(firstRowItems[0]!).getByText("20%")).toBeTruthy();
+    expect(within(firstRowItems[0]!).getByText("Wk")).toBeTruthy();
+    expect(within(firstRowItems[0]!).getByText("35%")).toBeTruthy();
+    expect(within(firstRowItems[0]!).getAllByRole("meter").map((m) => m.getAttribute("data-usage-tone"))).toEqual(["green", "green"]);
+
+    expect(firstRowItems[1]!.getAttribute("aria-label")).toBe("codex · Subscription · builder@example.com");
+    expect(within(firstRowItems[1]!).getByRole("meter").getAttribute("data-usage-tone")).toBe("yellow");
+
+    const secondRowCells = within(rows[1]!).getAllByRole("cell");
+    expect(within(secondRowCells[2]!).getByLabelText("Not configured")).toBeTruthy();
+    const secondRowItems = within(rows[1]!).getAllByTestId("provider-capacity-item");
+    expect(secondRowItems).toHaveLength(1);
+    expect(within(secondRowItems[0]!).getByRole("meter").getAttribute("data-usage-tone")).toBe("red");
+
+    fireEvent.focus(firstRowItems[0]!);
+    const popup = await screen.findByText("owner@example.com");
+    expect(popup).toBeTruthy();
+    expect(screen.getByText("Alias: claude-alt")).toBeTruthy();
+    expect(screen.getByText(/20% used/)).toBeTruthy();
+    expect(screen.getByText(/35% used/)).toBeTruthy();
+  });
+
+  it("stacks providers in one column once a fourth provider would not fit", () => {
+    const now = Date.parse("2026-10-15T12:00:00Z");
+    const observed = new Date(now - 30_000).toISOString();
+    const reset = new Date(now + 3_600_000).toISOString();
+    const capacityFor = (backend: string) => ({
+      ...FLEET.runners[0]!.provider_capacity[0]!,
+      provider: backend,
+      backend,
+      account_alias: "default",
+      billing: "subscription" as const,
+      usage_windows: [{ kind: "weekly", percent_used: 35, observed_at: observed, reset_at: reset }],
+    });
+    const backends = ["antigravity", "claude", "codex", "opencode"];
+    const full = { ...active, provider_capacity: backends.map(capacityFor) };
+    const partial = { ...active, id: "runner_other_host", machine_id: "machine_other_host", display_name: "Other host", provider_capacity: backends.slice(0, 2).map(capacityFor) };
+    const bare = { ...active, id: "runner_bare_host", machine_id: "machine_bare_host", display_name: "Bare host", provider_capacity: [] };
+    const columns = render(<CapacityPanel runners={[{ ...active, provider_capacity: backends.slice(0, 3).map(capacityFor) }]} onOpen={vi.fn()} now={now} />);
+    expect(screen.getAllByRole("columnheader").map((header) => header.textContent)).toEqual(["Runner", "Slots", ...backends.slice(0, 3)]);
+    columns.unmount();
+    render(<CapacityPanel runners={[full, partial, bare]} onOpen={vi.fn()} now={now} />);
+    expect(screen.getAllByRole("columnheader").map((header) => header.textContent)).toEqual(["Runner", "Slots", "Providers"]);
+    const rows = screen.getAllByTestId("runner-capacity");
+    expect(within(rows[0]!).getAllByRole("group").map((group) => group.getAttribute("aria-label"))).toEqual(backends);
+    expect(within(within(rows[0]!).getByRole("group", { name: "opencode" })).getAllByTestId("provider-capacity-item")).toHaveLength(1);
+    expect(within(rows[1]!).getAllByRole("group").map((group) => group.getAttribute("aria-label"))).toEqual(["antigravity", "claude"]);
+    expect(within(rows[2]!).queryByRole("group")).toBeNull();
+    expect(within(rows[2]!).getByLabelText("Not configured")).toBeTruthy();
+  });
+
+  it.each([
+    ["check_only flag", { check_only: true }],
+    ["remote_check tag", { tags: ["remote_check"] }],
+    ["remote-check routing tag", { routing: { ...ROUTING, tags: ["remote-check"] } }],
+    ["check_worker tag", { tags: ["check_worker"] }],
+    ["check-worker routing tag", { routing: { ...ROUTING, tags: ["check-worker"] } }],
+  ])("shows a quiet CI checks only indicator without LLM providers for %s", (_name, overrides) => {
+    const runner = {
+      ...active,
+      ...overrides,
+      provider_capacity: [FLEET.runners[0]!.provider_capacity[0]!],
+    };
+    render(<CapacityPanel runners={[runner]} onOpen={vi.fn()} />);
+    const row = screen.getByTestId("runner-capacity");
+    expect(within(row).getByText("CI checks only")).toBeTruthy();
+    expect(within(row).queryByTestId("provider-capacity-item")).toBeNull();
+    expect(within(row).queryByText("codex")).toBeNull();
+  });
+
+  it("scopes the CI checks only badge to the CI runner on a mixed host and keeps agent providers", () => {
+    const agentRunner = {
+      ...active,
+      id: "runner_agent",
+      display_name: "Agent runner",
+      provider_capacity: [FLEET.runners[0]!.provider_capacity[0]!],
+    };
+    const ciRunner = {
+      ...active,
+      id: "runner_ci",
+      display_name: "CI runner",
+      check_only: true,
+      provider_capacity: [FLEET.runners[0]!.provider_capacity[1]!],
+    };
+    render(<CapacityPanel runners={[agentRunner, ciRunner]} onOpen={vi.fn()} />);
+    const row = screen.getByTestId("runner-capacity");
+    const cells = within(row).getAllByRole("cell");
+    const runnerCell = cells[0]!;
+    const providersCell = cells[2]!;
+    expect(screen.getByRole("columnheader", { name: "codex" })).toBeTruthy();
+    expect(screen.queryByRole("columnheader", { name: "claude_code" })).toBeNull();
+    expect(within(runnerCell).getAllByText("CI checks only")).toHaveLength(1);
+    expect(within(providersCell).queryByText("CI checks only")).toBeNull();
+    expect(within(providersCell).getAllByTestId("provider-capacity-item")).toHaveLength(1);
+    expect(within(providersCell).getByLabelText("codex · Billing unknown")).toBeTruthy();
+    expect(within(providersCell).queryByText("claude_code")).toBeNull();
+  });
 });
 
 describe("providers", () => {
@@ -434,7 +1073,7 @@ describe("providers", () => {
   it("invites enrollment and omits capacity when the fleet is empty", () => {
     renderSection(EMPTY);
 
-    expect(screen.getByText("No runners yet. Add a runner manually or let Luna help you set one up.")).toBeTruthy();
+    expect(screen.getByText("No runners yet. Add a runner manually or get help setting one up in chat.")).toBeTruthy();
     expect(screen.queryAllByTestId("host-card")).toHaveLength(0);
     expect(screen.queryByRole("heading", { name: "Capacity right now" })).toBeNull();
   });
@@ -452,6 +1091,74 @@ describe("runner details", () => {
     render(<RunnerDetailPage runner={{ ...RUNNER, version }} currentVersion={currentVersion} projects={PROJECTS} editable onSave={vi.fn()} onClose={vi.fn()} />);
     expect(screen.getByText(label!)).toBeTruthy();
     expect(screen.getByText(`Shared machine: ${RUNNER.host_used} of ${RUNNER.host_capacity} slots in use across runner identities`)).toBeTruthy();
+  });
+
+  it.each(["menu", "detail", "detail with a capacity edit"])("checks the name and saves from the %s", async (surface) => {
+    const user = userEvent.setup();
+    let runner = { ...RUNNER, display_name: "Build host", routing: { ...ROUTING, display_name: "Build host" } };
+    const save = vi.fn(async (_runner, routing: Partial<RunnerRouting>) => {
+      if (routing.display_name === undefined) return;
+      runner = { ...runner, display_name: routing.display_name, revision: 8, routing: { ...runner.routing, ...routing } };
+      rerender(view());
+    });
+    const view = () => <RunnersSectionView fleet={{ ...FLEET, runners: [runner] }} projects={PROJECTS} onSaveRouting={save} />;
+    const { rerender } = render(view());
+    if (surface === "menu") {
+      await user.click(screen.getByRole("button", { name: "More actions for Build host" }));
+      await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
+    } else {
+      await user.click(screen.getByRole("button", { name: "Manage Build host" }));
+    }
+    const form = within(screen.getByRole(surface === "menu" ? "dialog" : "article"));
+    const name = form.getByRole("textbox", { name: "Name" }) as HTMLInputElement;
+    const submit = form.getByRole("button", { name: surface === "menu" ? "Save name" : "Save runner" });
+    expect(name.value).toBe("Build host");
+    for (const invalid of [" ", "é".repeat(101), "Build\thost", "Build host\t"]) {
+      fireEvent.change(name, { target: { value: invalid } });
+      await user.click(submit);
+      expect(form.getByRole("alert").textContent).toContain("Enter a name");
+      expect(save).not.toHaveBeenCalled();
+    }
+    fireEvent.change(name, { target: { value: " Test host " } });
+    if (surface === "detail with a capacity edit") {
+      fireEvent.change(form.getByRole("spinbutton", { name: "Total runner slots" }), { target: { value: "3" } });
+    }
+    await user.click(submit);
+    const expected = surface === "detail with a capacity edit" ? { ...ROUTING, display_name: "Test host", capacity_limit: 3 } : { display_name: "Test host" };
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ revision: 7 }), expected);
+    expect(await screen.findByRole("heading", { name: /Test host$/ })).toBeTruthy();
+  });
+
+  it.each(["Build\thost", ""])("saves unrelated routing with the legacy name %j", async (displayName) => {
+    const routing = { ...ROUTING, display_name: displayName };
+    const runner = { ...RUNNER, display_name: displayName, routing };
+    const save = vi.fn(async () => {});
+    render(<RunnerDetailPage runner={runner} projects={PROJECTS} editable onSave={save} onClose={vi.fn()} />);
+
+    fireEvent.change(screen.getByRole("spinbutton", { name: "Total runner slots" }), { target: { value: "3" } });
+    await userEvent.click(screen.getByRole("button", { name: "Save runner" }));
+    expect(save).toHaveBeenCalledWith(runner, { ...routing, capacity_limit: 3 });
+  });
+
+  it("reloads a conflicting rename and requires the manager to review the saved name", async () => {
+    const user = userEvent.setup();
+    let runner = { ...RUNNER, display_name: "Build host", routing: { ...ROUTING, display_name: "Build host" } };
+    const save = vi.fn().mockRejectedValue(new AccountError({ status: 409, code: "conflict", message: "Runner changed" }));
+    const reload = vi.fn(async () => {
+      runner = { ...runner, display_name: "Test host", revision: 8, routing: { ...runner.routing, display_name: "Test host" } };
+      rerender(view());
+    });
+    const view = () => <RunnersSectionView fleet={{ ...FLEET, runners: [runner] }} projects={PROJECTS} onSaveRouting={save} onReloadRunner={reload} />;
+    const { rerender } = render(view());
+    await user.click(screen.getByRole("button", { name: "More actions for Build host" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Rename runner" }));
+    fireEvent.change(dialog.getByRole("textbox", { name: "Name" }), { target: { value: "Release host" } });
+    await user.click(dialog.getByRole("button", { name: "Save name" }));
+    expect((await dialog.findByRole("alert")).textContent).toContain("Review");
+    expect((dialog.getByRole("textbox", { name: "Name" }) as HTMLInputElement).value).toBe("Test host");
+    expect(reload).toHaveBeenCalledOnce();
+    expect(save).toHaveBeenCalledOnce();
   });
 
   it("fills only the draft from the suggestion until Save runner", async () => {
@@ -678,20 +1385,40 @@ describe("runner details", () => {
     await waitFor(() => expect(save).toHaveBeenLastCalledWith(fresh, fresh.routing));
   });
 
-  it("opens every problem from attention and cancels without saving", () => {
+  it("copies a fix command from Needs attention and cancels without saving", async () => {
     const save = vi.fn();
+    const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("Clipboard denied"));
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    const command = "example-agent auth login";
     const problems = [
       { code: "sandbox", message: "Sandbox unavailable", fix_hint: "Repair sandbox", first_seen: "2026-09-10T12:00:00Z" },
-      { code: "provider", message: "Provider unavailable", fix_hint: "Sign in", first_seen: "2026-09-10T12:01:00Z" },
+      { code: "provider", message: "Provider unavailable", fix_command: command, fix_hint: "Sign in", first_seen: "2026-09-10T12:01:00Z" },
     ];
-    render(<RunnersSectionView fleet={{ ...FLEET, editable: true, runners: [{ ...RUNNER, health: "needs_attention", problems }] }} projects={PROJECTS} onSaveRouting={save} />);
+    const routeTree = createRootRoute({
+      component: () => (
+        <ToastProvider>
+          <RunnersSectionView fleet={{ ...FLEET, editable: true, runners: [{ ...RUNNER, health: "needs_attention", problems }] }} projects={PROJECTS} onSaveRouting={save} />
+        </ToastProvider>
+      ),
+    });
+    const router = createRouter({ routeTree, history: createMemoryHistory() });
+    await router.load();
+    render(<RouterProvider router={router} />);
     fireEvent.click(screen.getByRole("button", { name: "Manage Example laptop" }));
     const sheet = screen.getByRole("article");
     expect(within(sheet).getAllByRole("alert")).toHaveLength(2);
     expect(sheet.textContent).not.toContain("raw stack trace");
+    const row = within(within(sheet).getAllByRole("alert")[1]!);
+    const copy = row.getByRole("button", { name: "Copy fix command" });
+    await act(async () => { fireEvent.click(copy); });
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(command);
+    expect(screen.getByText("Copied", { selector: "[data-slot=toast-title]" }).closest("[data-slot=toast-viewport-anchored]")).toBeTruthy();
+    await act(async () => { fireEvent.click(copy); });
+    expect(writeText.mock.calls).toEqual([[command], [command]]);
+    expect(screen.getByText("Copy failed", { selector: "[data-slot=toast-title]" }).closest("[data-slot=toast-viewport-anchored]")).toBeTruthy();
     fireEvent.click(within(sheet).getByRole("button", { name: "Back to Runners" }));
     expect(save).not.toHaveBeenCalled();
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("button", { name: "Manage Example laptop" })).toBeTruthy();
   });
 
 
@@ -706,12 +1433,12 @@ describe("runner details", () => {
 describe("runner problem reports", () => {
   it("shows each problem with its fix action and excludes raw diagnostics", () => {
     render(<RunnerProblems runner={{ ...RUNNER, problems: [
-      { code: "backend_missing", message: "raw error message", check: "raw probe", error_output: "raw stack trace", fix_command: "codex login --device-auth", fix_hint: "Sign in", first_seen: "2026-09-10T12:00:00Z", subject: "codex" },
+      { code: "backend_missing", message: "raw error message", check: "raw probe", error_output: "raw stack trace", fix_command: "example-agent auth login", fix_hint: "Sign in", first_seen: "2026-09-10T12:00:00Z", subject: "example-agent" },
       { code: "policy_mismatch", project_id: "prj_second", message: "raw policy digest", fix_hint: "Approve the project policy", first_seen: "2026-09-10T12:00:00Z" },
     ] }} />);
     expect(screen.getByText("Provider sign-in or setup needed")).toBeTruthy();
     expect(screen.getByText("Project policy needs approval")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Copy codex login --device-auth" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Copy fix command" })).toBeTruthy();
     expect(screen.getByText("Approve the project policy")).toBeTruthy();
     expect(screen.queryByText(/raw/)).toBeNull();
   });
@@ -852,6 +1579,17 @@ describe("runner slot settings", () => {
     expect(row.queryByText("Effective total: 8 slots")).toBeNull();
   });
 
+  it("sends only the name and revision for a name-only routing update", async () => {
+    const fetch = vi.fn(async () => new Response("{}", { status: 200 }));
+    const api = makeAccountApi({ origin: "https://hub.test", apiBase: "/api/v2/organizations/org_test", csrfToken: "test", fetch });
+    await api.setRunnerRouting({ runner: runner.id, revision: 7, displayName: "Build host" });
+    expect(fetch).toHaveBeenCalledOnce();
+    const [url, request] = fetch.mock.calls[0]! as unknown as [string, RequestInit];
+    expect(url).toBe(`https://hub.test/api/v2/organizations/org_test/runners/${runner.id}/routing`);
+    expect(request.method).toBe("PUT");
+    expect(JSON.parse(request.body as string)).toEqual({ expected_revision: 7, display_name: "Build host" });
+  });
+
   it("sends maxima and total to routing with revision and idempotency, preserving unrelated settings", async () => {
     const fetch = vi.fn(async () => new Response("{}", { status: 200 }));
     const api = makeAccountApi({ origin: "https://hub.test", apiBase: "/api/v2/organizations/org_test", csrfToken: "test", fetch });
@@ -861,5 +1599,45 @@ describe("runner slot settings", () => {
     expect(url).toBe(`https://hub.test/api/v2/organizations/org_test/runners/${runner.id}/routing`);
     expect(request.method).toBe("PUT");
     expect(JSON.parse(request.body as string)).toEqual({ expected_revision: 7, display_name: runner.display_name, tags: routing.tags, state: "draining", capacity_limit: 8, project_ids: routing.project_ids, project_capacity_limits: { prj_known: 4, prj_second: 0 }, project_ranks: routing.project_ranks, availability: routing.availability, isolation_tier: routing.isolation_tier, host_services: routing.host_services, idempotency_key: expect.any(String) });
+  });
+});
+
+describe("Antigravity isolated home configuration", () => {
+  it.each([
+    ["/srv/example-agy-home", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=/srv/example-agy-home agy"],
+    ["/Users/example user/agy home", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME='/Users/example user/agy home' agy"],
+    ["/srv/it's-agy", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME='/srv/it'\\''s-agy' agy"],
+    ["", ""],
+    ["   ", ""],
+  ])("formats switch-account command for %j", (home, expected) => {
+    expect(antigravitySwitchAccountCommand(home)).toBe(expected);
+  });
+
+  it("shows Antigravity isolated home path and copies switch-account command", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const home = "/srv/example-agy-home";
+    const decoded = decodeFleet({ ...FLEET, runners: [{ ...RUNNER, antigravity_home: home }] });
+    render(<RunnersSectionView fleet={decoded} projects={PROJECTS} now={NOW} />);
+    fireEvent.click(screen.getByRole("button", { name: `Manage ${RUNNER.display_name}` }));
+
+    const detail = within(screen.getByRole("article"));
+    expect(detail.getByText("Antigravity isolated home")).toBeTruthy();
+    expect(detail.getByText(home)).toBeTruthy();
+    const expectedCommand = `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=${home} agy`;
+    expect(detail.getByText(expectedCommand)).toBeTruthy();
+
+    fireEvent.click(detail.getByRole("button", { name: "Copy switch-account command" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(expectedCommand));
+    expect(detail.getByRole("button", { name: "Copy switch-account command" }).textContent).toBe("Copied");
+  });
+
+  it("omits Antigravity isolated home section when unset", () => {
+    const decoded = decodeFleet({ ...FLEET, runners: [RUNNER] });
+    render(<RunnersSectionView fleet={decoded} projects={PROJECTS} now={NOW} />);
+    fireEvent.click(screen.getByRole("button", { name: `Manage ${RUNNER.display_name}` }));
+    const detail = within(screen.getByRole("article"));
+    expect(detail.queryByText("Antigravity isolated home")).toBeNull();
+    expect(detail.queryByRole("button", { name: /Antigravity switch-account command/ })).toBeNull();
   });
 });

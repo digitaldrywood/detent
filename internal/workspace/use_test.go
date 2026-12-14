@@ -12,6 +12,7 @@ import (
 )
 
 func TestWorkspaceUseAndCleanup(t *testing.T) {
+	t.Parallel()
 	for _, workerFirst := range []bool{false, true} {
 		name := "cleanup first"
 		if workerFirst {
@@ -21,32 +22,32 @@ func TestWorkspaceUseAndCleanup(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var uses workspaceUses
 				if workerFirst {
-					release, err := uses.use(t.Context(), "same")
+					release, err := uses.Use(t.Context(), "same")
 					if err != nil {
 						t.Fatal(err)
 					}
-					if _, ok := uses.cleanup("same"); ok {
+					if _, ok := uses.TryCleanup("same"); ok {
 						t.Fatal("cleanup acquired an active workspace")
 					}
-					other, ok := uses.cleanup("other")
+					other, ok := uses.TryCleanup("other")
 					if !ok {
 						t.Fatal("unrelated workspace was blocked")
 					}
 					other()
 					release()
-					cleanup, ok := uses.cleanup("same")
+					cleanup, ok := uses.TryCleanup("same")
 					if !ok {
 						t.Fatal("completed workspace remains in use")
 					}
 					cleanup()
 				} else {
-					release, ok := uses.cleanup("same")
+					release, ok := uses.TryCleanup("same")
 					if !ok {
 						t.Fatal("cleanup acquisition failed")
 					}
 					started := make(chan struct{})
 					go func() {
-						done, err := uses.use(t.Context(), "same")
+						done, err := uses.Use(t.Context(), "same")
 						if err != nil {
 							t.Error(err)
 							return
@@ -74,12 +75,13 @@ func TestWorkspaceUseAndCleanup(t *testing.T) {
 }
 
 func TestWorkspaceUseCancellation(t *testing.T) {
+	t.Parallel()
 	var uses workspaceUses
-	release, _ := uses.cleanup("path")
+	release, _ := uses.TryCleanup("path")
 	defer release()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := uses.use(ctx, "path"); !errors.Is(err, context.Canceled) {
+	if _, err := uses.Use(ctx, "path"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("err=%v", err)
 	}
 }
@@ -133,6 +135,7 @@ func TestFilesystemCleanupProtectsWorker(t *testing.T) {
 }
 
 func TestFilesystemCleanupBatch(t *testing.T) {
+	t.Parallel()
 	for _, count := range []int{0, 1, 10, 11, 50} {
 		t.Run(strconv.Itoa(count), func(t *testing.T) {
 			backend, err := NewFilesystem(FilesystemOptions{Root: t.TempDir()})

@@ -35,6 +35,7 @@ type FileWatcher[T any] struct {
 	retryInterval time.Duration
 	pollInterval  time.Duration
 	loader        FileLoader[T]
+	readStampFile func(string) ([]byte, error)
 	logger        *slog.Logger
 	newWatcher    fileWatcherFactory
 	newTimer      fileTimerFactory
@@ -47,6 +48,7 @@ type fileOptions struct {
 	pollInterval  time.Duration
 	logger        *slog.Logger
 	watchPaths    []string
+	readStampFile func(string) ([]byte, error)
 	newWatcher    fileWatcherFactory
 	newTimer      fileTimerFactory
 	newTicker     fileTickerFactory
@@ -133,6 +135,7 @@ func NewFile[T any](path string, loader FileLoader[T], opts ...FileOption) (*Fil
 		debounce:      defaultDebounce,
 		retryInterval: defaultFileWatchRetryInterval,
 		pollInterval:  defaultFilePollInterval,
+		readStampFile: os.ReadFile,
 		logger:        slog.Default(),
 		newWatcher:    newFileEventWatcher,
 		newTimer: func(duration time.Duration) fileTimer {
@@ -193,6 +196,7 @@ func NewFile[T any](path string, loader FileLoader[T], opts ...FileOption) (*Fil
 		retryInterval: cfg.retryInterval,
 		pollInterval:  cfg.pollInterval,
 		loader:        loader,
+		readStampFile: cfg.readStampFile,
 		logger:        cfg.logger,
 		newWatcher:    cfg.newWatcher,
 		newTimer:      cfg.newTimer,
@@ -302,6 +306,14 @@ func WithFileWatchPaths(paths ...string) FileOption {
 	}
 }
 
+func WithFileStampReader(readFile func(string) ([]byte, error)) FileOption {
+	return func(opts *fileOptions) {
+		if readFile != nil {
+			opts.readStampFile = readFile
+		}
+	}
+}
+
 func (w *FileWatcher[T]) Watch(ctx context.Context) (<-chan FileUpdate[T], error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -318,7 +330,7 @@ func (w *FileWatcher[T]) Watch(ctx context.Context) (<-chan FileUpdate[T], error
 		closeErr := fsWatcher.Close()
 		return nil, errors.Join(err, closeErr)
 	}
-	state.stamps = state.captureStamps()
+	state.stamps = state.captureStamps(w.readStampFile)
 
 	updates := make(chan FileUpdate[T], 1)
 	go w.run(ctx, fsWatcher, state, pending, updates)
@@ -374,7 +386,7 @@ func (w *FileWatcher[T]) run(
 			w.logger.Warn("watch config directory failed; retrying", "path", w.path, "error", err)
 		}
 		setRetry(needsRetry)
-		stamps := state.captureStamps()
+		stamps := state.captureStamps(w.readStampFile)
 		if slices.Equal(stamps, state.stamps) {
 			return
 		}
@@ -467,7 +479,7 @@ func watchDirsForFiles(files []watchedFile) []string {
 	return watchDirs(paths...)
 }
 
-func (s *fileWatchState) captureStamps() []fileStamp {
+func (s *fileWatchState) captureStamps(readFile func(string) ([]byte, error)) []fileStamp {
 	stamps := make([]fileStamp, 0, len(s.files))
 	for _, file := range s.files {
 		stamp := fileStamp{target: file.target}
@@ -479,7 +491,7 @@ func (s *fileWatchState) captureStamps() []fileStamp {
 			stamp.size = info.Size()
 			stamp.mode = info.Mode()
 			if info.Mode().IsRegular() {
-				content, readErr := os.ReadFile(file.path)
+				content, readErr := readFile(file.path)
 				if readErr != nil {
 					stamp.err = readErr.Error()
 				} else {

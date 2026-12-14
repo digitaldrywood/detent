@@ -2,7 +2,6 @@
 
 # Detent
 
-[![CI](https://github.com/digitaldrywood/detent/actions/workflows/ci.yml/badge.svg)](https://github.com/digitaldrywood/detent/actions/workflows/ci.yml)
 [![License: FSL-1.1-ALv2](https://img.shields.io/badge/license-FSL--1.1--ALv2-blue)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/digitaldrywood/detent?include_prereleases&sort=semver)](https://github.com/digitaldrywood/detent/releases)
 
@@ -25,7 +24,7 @@ First ask whether I am using Detent Cloud (https://cloud.detent.build) or a self
 
 Then inspect this repository (language, build and test commands, CI workflows, existing AGENTS.md or CLAUDE.md) and draft two files for my review:
 - detent.yaml: tracker.kind hub_native, the lanes I want, and a gate whose command is this repository's real check command.
-- WORKFLOW.md: the agent instructions for working in this repository. Do not include GitHub pull request or comment steps; native projects land through Detent.
+- WORKFLOW.md: the agent instructions for working in this repository. Do not include pull request, review-comment or GitHub CI steps; native projects land through Detent native Changes.
 
 After I approve the files, walk me through: creating the project in the Hub, enrolling the runner (Settings > Providers & runners > Enroll a runner, then the detent hub runner register command it shows), letting the runner clone the linked repository under its workspace_root, signing in to Codex or Claude Code on the runner, and letting the runner report the repository configuration.
 
@@ -139,7 +138,7 @@ Linux `.deb` and `.rpm` packages, Windows builds, and checksums are attached to 
 
 Update a release install with `detent update` (add `--yes` for automation). On a runner, `detent update --yes` drains running work before it restarts. Upgrade Homebrew and native package installs through their package manager.
 
-To build from source, download `detent_<version>_source.tar.gz` from a release, verify it against that release's checksums, and run `go build -trimpath -ldflags "$(cat BUILD_LDFLAGS)" -o detent ./cmd/detent` inside it. It needs only Go 1.26. Raw git checkouts need Node 24 and `make build`; see [CONTRIBUTING.md](CONTRIBUTING.md).
+To build from source, download `detent_<version>_source.tar.gz` from a release, verify it against that release's checksums, and run `go build -trimpath -ldflags "$(cat BUILD_LDFLAGS)" -o detent ./cmd/detent` inside it. It needs only Go 1.27.3. Raw git checkouts need Node 24 and `make build`; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Documentation
 
@@ -147,6 +146,8 @@ Set up:
 
 - [Cloud onboarding](docs/cloud-onboarding.md): organizations, projects, workflow definitions, runner enrollment, and GitHub.
 - [Project delivery](docs/project-delivery.md): reliable validation, test ownership, capacity and releases as agent concurrency grows.
+- [Cross-model work and review](docs/cross-model-review.md): pair one backend/model for coding with another for in-session (`request_review`) and independent review.
+- [Remote check jobs](docs/remote-check-jobs.md): offload heavy tests and gates from local AI runners to warm Sprite or compute runners via the Hub.
 - [Self-hosted Hub operations](docs/hub-self-hosting.md): install, authentication, backup, and recovery.
 - [Local board migration](docs/hub-local-migration.md): preserve the old board, move a pilot project to a local Hub, verify, and roll back.
 - [Sprite runners](docs/sprite-runners.md): runners on Fly Sprites that wake when work arrives.
@@ -167,6 +168,7 @@ Reference and contribute:
 - [CLI reference](docs/cli.md).
 - [AGENTS.md](AGENTS.md) (agent rules), [WORKFLOW.md](WORKFLOW.md) (this project's process), and the [contribution guide](CONTRIBUTING.md).
 - [Repository invariants](docs/invariants.md).
+- [Multi-tenancy architecture](docs/architecture/multi-tenancy.md): how one Hub serves every organization, and the rules that keep it that way.
 
 ## License
 

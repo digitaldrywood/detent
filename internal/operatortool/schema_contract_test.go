@@ -41,6 +41,8 @@ type contractSchema struct {
 func TestCatalogDecoderContract(t *testing.T) {
 	targets := map[string]reflect.Type{
 		BoardState:       reflect.TypeFor[boardStateArguments](),
+		WorkBoard:        reflect.TypeFor[WorkBoardArguments](),
+		WaitForChanges:   reflect.TypeFor[WaitForChangesArguments](),
 		FleetHealth:      reflect.TypeFor[struct{}](),
 		TelemetryUsage:   reflect.TypeFor[telemetryUsageArguments](),
 		RecentActivity:   reflect.TypeFor[recentActivityArguments](),
@@ -52,31 +54,33 @@ func TestCatalogDecoderContract(t *testing.T) {
 	}
 	definitions := Registry()
 	for name, target := range map[string]reflect.Type{
-		StopRun:               reflect.TypeFor[StopRunArguments](),
-		ActionResult:          reflect.TypeFor[ActionResultArguments](),
-		ConnectionInfo:        reflect.TypeFor[struct{}](),
-		OAuthGrantList:        reflect.TypeFor[OAuthGrantListArguments](),
-		OAuthGrantRevoke:      reflect.TypeFor[OAuthGrantArguments](),
-		AppBootstrapPayload:   reflect.TypeFor[struct{}](),
-		AppUpdates:            reflect.TypeFor[struct{}](),
-		ReleaseNotes:          reflect.TypeFor[ReleaseNotesArguments](),
-		HostedEvents:          reflect.TypeFor[HostedEventArguments](),
-		"get_operator_chat":   reflect.TypeFor[OperatorChatReadArguments](),
-		"post_operator_chat":  reflect.TypeFor[OperatorChatArguments](),
-		"monthly_usage_costs": reflect.TypeFor[MonthlyUsageArguments](),
-		BillingStatus:         reflect.TypeFor[BillingStatusArguments](),
-		BillingUsage:          reflect.TypeFor[struct{}](),
-		BillingExport:         reflect.TypeFor[struct{}](),
-		HostedPlan:            reflect.TypeFor[struct{}](),
-		HostedUsage:           reflect.TypeFor[HostedUsageArguments](),
-		BillingCheckout:       reflect.TypeFor[CheckoutArguments](),
-		CreditCheckout:        reflect.TypeFor[CheckoutArguments](),
-		CreditAutoFund:        reflect.TypeFor[AutoFundArguments](),
-		BillingPortal:         reflect.TypeFor[PortalArguments](),
-		BudgetOverrideSet:     reflect.TypeFor[BudgetArguments](),
-		BudgetOverrideClear:   reflect.TypeFor[BudgetArguments](),
-		UsageReport:           reflect.TypeFor[UsageArguments](),
-		IssueExplanation:      reflect.TypeFor[explainItemArguments](),
+		StopRun:                 reflect.TypeFor[StopRunArguments](),
+		ActionResult:            reflect.TypeFor[ActionResultArguments](),
+		ConnectionInfo:          reflect.TypeFor[struct{}](),
+		OAuthGrantList:          reflect.TypeFor[OAuthGrantListArguments](),
+		OAuthGrantRevoke:        reflect.TypeFor[OAuthGrantArguments](),
+		AppBootstrapPayload:     reflect.TypeFor[struct{}](),
+		AppUpdates:              reflect.TypeFor[struct{}](),
+		ReleaseNotes:            reflect.TypeFor[ReleaseNotesArguments](),
+		HostedEvents:            reflect.TypeFor[HostedEventArguments](),
+		"get_operator_chat":     reflect.TypeFor[OperatorChatReadArguments](),
+		"post_operator_chat":    reflect.TypeFor[OperatorChatArguments](),
+		"monthly_usage_costs":   reflect.TypeFor[MonthlyUsageArguments](),
+		"sprite_usage_costs":    reflect.TypeFor[SpriteUsageCostsArguments](),
+		GetProjectSpriteMetrics: reflect.TypeFor[ProjectSpriteMetricsArguments](),
+		BillingStatus:           reflect.TypeFor[BillingStatusArguments](),
+		BillingUsage:            reflect.TypeFor[struct{}](),
+		BillingExport:           reflect.TypeFor[struct{}](),
+		HostedPlan:              reflect.TypeFor[struct{}](),
+		HostedUsage:             reflect.TypeFor[HostedUsageArguments](),
+		BillingCheckout:         reflect.TypeFor[CheckoutArguments](),
+		CreditCheckout:          reflect.TypeFor[CheckoutArguments](),
+		CreditAutoFund:          reflect.TypeFor[AutoFundArguments](),
+		BillingPortal:           reflect.TypeFor[PortalArguments](),
+		BudgetOverrideSet:       reflect.TypeFor[BudgetArguments](),
+		BudgetOverrideClear:     reflect.TypeFor[BudgetArguments](),
+		UsageReport:             reflect.TypeFor[UsageArguments](),
+		IssueExplanation:        reflect.TypeFor[explainItemArguments](),
 	} {
 		targets[name] = target
 	}
@@ -132,7 +136,7 @@ func TestCatalogDecoderContract(t *testing.T) {
 	for _, name := range []string{AnalyticsDashboard, TimeSeries, Reports} {
 		targets[name] = reflect.TypeFor[AnalyticsRequest]()
 	}
-	for _, name := range []string{InstanceHealth, NativeCapabilities, OutboxHealth, GetRunnerUpdate, GetUrgentRunnerUpdate, MarkUrgentRunnerUpdate, GetRunnerRouting, ListRunnerRouting, GetRunnerCapacity, UpdateRunnerCapacity, UpdateRunnerRouting, UpdateRunnerHost, UpdateApply, HostedFleet, GitHubRequestCounts, CreateRunnerEnrollment, RevokeRunnerEnrollment, RevokeRunnerIdentity} {
+	for _, name := range []string{InstanceHealth, NativeCapabilities, GetRunnerUpdate, GetUrgentRunnerUpdate, MarkUrgentRunnerUpdate, GetRunnerRouting, ListRunnerRouting, GetRunnerCapacity, UpdateRunnerCapacity, UpdateRunnerRouting, UpdateRunnerHost, UpdateApply, HostedFleet, GitHubRequestCounts, CreateRunnerEnrollment, RevokeRunnerEnrollment, RevokeRunnerIdentity} {
 		targets[name] = reflect.TypeFor[HubFleetArguments]()
 	}
 	for _, definition := range definitions {

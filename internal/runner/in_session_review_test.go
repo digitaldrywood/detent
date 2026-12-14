@@ -1,0 +1,516 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
+	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
+
+	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/connector"
+)
+
+type captureReviewBackend struct {
+	req               AgentTurnRequest
+	seenModifiedFile  string
+	seenUntrackedFile string
+	hasGitDir         bool
+	response          string
+}
+
+func (b *captureReviewBackend) RunTurn(_ context.Context, req AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
+	b.req = req
+	if data, err := os.ReadFile(filepath.Join(req.Workspace, "hello.txt")); err == nil {
+		b.seenModifiedFile = string(data)
+	}
+	if data, err := os.ReadFile(filepath.Join(req.Workspace, "new_file.txt")); err == nil {
+		b.seenUntrackedFile = string(data)
+	}
+	if _, err := os.Stat(filepath.Join(req.Workspace, ".git")); err == nil {
+		b.hasGitDir = true
+	}
+	if update != nil {
+		_ = update(AgentUpdate{Type: AgentUpdateMessageDelta, ItemID: "msg-1", Delta: b.response})
+	}
+	return AgentTurnResult{}, nil
+}
+
+func TestInSessionRequestReviewSnapshotsWorkingTreeWithoutGitDir(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	if err := os.WriteFile(filepath.Join(repo, "hello.txt"), []byte("v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "hello.txt")
+	runGit("commit", "-m", "init")
+	// Uncommitted edit, brand-new untracked file, and a symlink that must NOT be copied.
+	if err := os.WriteFile(filepath.Join(repo, "hello.txt"), []byte("v2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "new_file.txt"), []byte("brand new\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/hosts", filepath.Join(repo, "escape_link")); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.Agents.Backends = []config.AgentBackend{
+		{ID: "codex-main", Kind: config.AgentBackendCodex},
+		{ID: "agy-review", Kind: config.AgentBackendAntigravity},
+	}
+	cfg.Agents.Routes = []config.AgentRoute{
+		{Name: "default", Role: RoleCode, Backend: "codex-main", Default: true},
+	}
+	cfg.Agents.ModelSelection = config.ResolveModelSelection(config.ModelSelection{
+		Enabled: new(true),
+		Stages: map[string]config.ModelSelectionStage{
+			RoleReview: {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon")},
+		},
+	}, config.ModelSelection{})
+
+	agy := &captureReviewBackend{response: "Approved: clean change."}
+	r, err := NewRunner(Dependencies{
+		Workflow:  config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+		Workspace: &fakeWorkspaceBackend{},
+		AgentBackends: map[string]AgentBackend{
+			"codex-main": &nonCatalogTestBackend{},
+			"agy-review": agy,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner() error = %v", err)
+	}
+
+	activePath := &atomic.Pointer[string]{}
+	activePath.Store(&repo)
+	req := RunRequest{
+		Mode:                RunModeImplement,
+		Issue:               connector.Issue{Identifier: "example#1", Title: "Update greeting", Description: "Change hello.txt to v2"},
+		activeWorkspacePath: activePath,
+	}
+	tools, handler := r.inSessionReviewTools(&req)
+	if len(tools) != 1 || tools[0].Name != requestReviewToolName {
+		t.Fatalf("unexpected tools: %+v", tools)
+	}
+
+	res, err := handler(t.Context(), AgentToolCall{
+		Name:      requestReviewToolName,
+		Arguments: json.RawMessage(`{"summary":"Updated hello.txt to v2","focus":"Check content"}`),
+	})
+	if err != nil {
+		t.Fatalf("handler() error = %v", err)
+	}
+	if !res.Success {
+		t.Fatalf("handler() failed: %s", res.Content)
+	}
+	if agy.req.ReadOnly {
+		t.Fatalf("expected antigravity review to run with ReadOnly=false in standalone snapshot")
+	}
+	if agy.req.MaxTurns != cfg.Agent.MaxTurns {
+		t.Fatalf("review turn MaxTurns = %d, want %d", agy.req.MaxTurns, cfg.Agent.MaxTurns)
+	}
+	if agy.hasGitDir {
+		t.Fatalf("expected standalone snapshot to have no .git directory")
+	}
+	if agy.seenModifiedFile != "v2\n" {
+		t.Fatalf("reviewer saw modified file %q, want %q", agy.seenModifiedFile, "v2\n")
+	}
+	if agy.seenUntrackedFile != "brand new\n" {
+		t.Fatalf("reviewer saw untracked file %q, want %q", agy.seenUntrackedFile, "brand new\n")
+	}
+	if agy.req.Workspace == "" || agy.req.Workspace == repo {
+		t.Fatalf("expected distinct snapshot dir, got %q (repo=%q)", agy.req.Workspace, repo)
+	}
+	if _, statErr := os.Stat(agy.req.Workspace); !os.IsNotExist(statErr) {
+		t.Fatalf("expected snapshot dir %q to be cleaned up", agy.req.Workspace)
+	}
+	if !strings.Contains(agy.req.Prompt, "+v2") || !strings.Contains(agy.req.Prompt, "new_file.txt") {
+		t.Fatalf("review prompt missing diff or untracked file:\n%s", agy.req.Prompt)
+	}
+	var decoded requestReviewResponse
+	if err := json.Unmarshal([]byte(res.Content), &decoded); err != nil {
+		t.Fatalf("decode response: %v (%s)", err, res.Content)
+	}
+	if decoded.BackendID != "agy-review" || decoded.BackendKind != config.AgentBackendAntigravity || decoded.Model != "gemini-4-neon" || decoded.Review != "Approved: clean change." {
+		t.Fatalf("unexpected decoded response: %+v", decoded)
+	}
+}
+
+func TestInSessionRequestReviewNotOfferedWithoutReviewStage(t *testing.T) {
+	t.Parallel()
+	cfg := config.Default()
+	cfg.Agents.Backends = []config.AgentBackend{{ID: "codex-main", Kind: config.AgentBackendCodex}}
+	cfg.Agents.Routes = []config.AgentRoute{{Name: "default", Role: RoleCode, Backend: "codex-main", Default: true}}
+
+	r, err := NewRunner(Dependencies{
+		Workflow:      config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+		Workspace:     &fakeWorkspaceBackend{},
+		AgentBackends: map[string]AgentBackend{"codex-main": &nonCatalogTestBackend{}},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner() error = %v", err)
+	}
+	tools, handler := r.inSessionReviewTools(&RunRequest{Mode: RunModeImplement})
+	if len(tools) != 0 || handler != nil {
+		t.Fatalf("expected no request_review tool when no review stage/route is configured, got %+v", tools)
+	}
+}
+
+type stubRemoteCheckClient struct {
+	lastSubmit tracker.RemoteCheckJobSubmitRequest
+	result     tracker.RemoteCheckJob
+}
+
+func (s *stubRemoteCheckClient) SubmitRemoteCheckJob(_ context.Context, req tracker.RemoteCheckJobSubmitRequest) (tracker.RemoteCheckJob, error) {
+	s.lastSubmit = req
+	out := s.result
+	out.HeadSHA = req.HeadSHA
+	out.Command = req.Command
+	return out, nil
+}
+
+func (s *stubRemoteCheckClient) GetRemoteCheckJob(_ context.Context, _ string) (tracker.RemoteCheckJob, error) {
+	return s.result, nil
+}
+
+func (s *stubRemoteCheckClient) ClaimNextRemoteCheckJob(_ context.Context, _ tracker.RemoteCheckJobClaimRequest) (tracker.RemoteCheckJob, bool, error) {
+	return tracker.RemoteCheckJob{}, false, nil
+}
+
+func (s *stubRemoteCheckClient) RenewRemoteCheckJobLease(_ context.Context, _ string, _ tracker.RemoteCheckJobRenewRequest) (tracker.RemoteCheckJobRenewResponse, error) {
+	return tracker.RemoteCheckJobRenewResponse{}, nil
+}
+
+func (s *stubRemoteCheckClient) CompleteRemoteCheckJob(_ context.Context, _ string, _ tracker.RemoteCheckJobCompleteRequest) (tracker.RemoteCheckJob, error) {
+	return s.result, nil
+}
+
+func (s *stubRemoteCheckClient) CancelRemoteCheckJob(_ context.Context, _ string) (tracker.RemoteCheckJob, error) {
+	return s.result, nil
+}
+
+func TestInSessionRemoteCheckToolSubmitsCleanAndDirtySnapshots(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	bare := filepath.Join(root, "remote.git")
+	work := filepath.Join(root, "work")
+	run := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+	}
+	run(root, "init", "--bare", bare)
+	run(root, "clone", bare, work)
+	run(work, "config", "user.name", "Test")
+	run(work, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(work, "a.go"), []byte("package a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run(work, "add", ".")
+	run(work, "commit", "-m", "init")
+	run(work, "push", "origin", "HEAD:refs/heads/main")
+
+	exitZero := 0
+	client := &stubRemoteCheckClient{
+		result: tracker.RemoteCheckJob{
+			JobID:         "chk_ok",
+			Status:        tracker.RemoteCheckJobStatusCompleted,
+			ExitCode:      &exitZero,
+			RunnerOS:      "linux",
+			RunnerArch:    "amd64",
+			GoVersion:     "go1.27.0",
+			OutputSummary: "ok",
+		},
+	}
+	r := &Runner{remoteCheckClient: client}
+	activePath := &atomic.Pointer[string]{}
+	activePath.Store(&work)
+	req := &RunRequest{
+		Mode:                RunModeImplement,
+		Issue:               connector.Issue{ID: "item_1", Identifier: "example#42"},
+		activeWorkspacePath: activePath,
+	}
+
+	tools, handler := r.inSessionRemoteCheckTools(req)
+	if len(tools) != 1 || tools[0].Name != runRemoteCheckToolName {
+		t.Fatalf("unexpected tools: %+v", tools)
+	}
+
+	// Clean tree with explicit OS + arch allows receipt reuse and keys ref by SHA.
+	res, err := handler(t.Context(), AgentToolCall{
+		Name:      runRemoteCheckToolName,
+		Arguments: json.RawMessage(`{"command":"go test ./...","required_os":"linux","required_arch":"amd64","required_capability":"gate"}`),
+	})
+	if err != nil || !res.Success {
+		t.Fatalf("clean run_remote_check = (%+v, %v)", res, err)
+	}
+	wantRef := "refs/detent/checks/example-42-" + client.lastSubmit.HeadSHA[:12]
+	if !client.lastSubmit.AllowReceiptReuse || client.lastSubmit.GitRef != wantRef {
+		t.Fatalf("unexpected clean submit: %+v (want ref %q)", client.lastSubmit, wantRef)
+	}
+
+	// Clean tree without explicit OS + arch disables receipt reuse (INV-5).
+	resNoPlatform, err := handler(t.Context(), AgentToolCall{
+		Name:      runRemoteCheckToolName,
+		Arguments: json.RawMessage(`{"command":"go test ./..."}`),
+	})
+	if err != nil || !resNoPlatform.Success {
+		t.Fatalf("no-platform run_remote_check = (%+v, %v)", resNoPlatform, err)
+	}
+	if client.lastSubmit.AllowReceiptReuse {
+		t.Fatalf("clean submit without OS+arch must not allow receipt reuse: %+v", client.lastSubmit)
+	}
+
+	// Dirty tree disables receipt reuse (INV-5).
+	if err := os.WriteFile(filepath.Join(work, "a.go"), []byte("package a\n// dirty\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resDirty, err := handler(t.Context(), AgentToolCall{
+		Name:      runRemoteCheckToolName,
+		Arguments: json.RawMessage(`{"command":"go test ./...","required_os":"linux","required_arch":"amd64"}`),
+	})
+	if err != nil || !resDirty.Success {
+		t.Fatalf("dirty run_remote_check = (%+v, %v)", resDirty, err)
+	}
+	if client.lastSubmit.AllowReceiptReuse {
+		t.Fatalf("dirty snapshot must not allow receipt reuse: %+v", client.lastSubmit)
+	}
+
+	headSHA := client.lastSubmit.HeadSHA
+	for _, tc := range []struct {
+		name      string
+		job       tracker.RemoteCheckJob
+		wantCode  int
+		wantError bool
+	}{
+		{
+			name: "passing gate",
+			job: tracker.RemoteCheckJob{
+				JobID:             "chk_gate_ok",
+				Status:            tracker.RemoteCheckJobStatusCompleted,
+				ClaimedByRunnerID: "runner_sprite_1",
+				ExitCode:          &exitZero,
+				OutputSummary:     "PASS",
+			},
+			wantCode: 0,
+		},
+		{
+			name: "source failure returns nonzero receipt without instance error",
+			job: tracker.RemoteCheckJob{
+				JobID:              "chk_gate_src",
+				Status:             tracker.RemoteCheckJobStatusFailed,
+				ClaimedByRunnerID:  "runner_sprite_1",
+				ExitCode:           new(1),
+				FailureAttribution: tracker.RemoteCheckFailureSource,
+				OutputSummary:      "FAIL TestFoo",
+			},
+			wantCode: 1,
+		},
+		{
+			name: "non-enrolled runner verdict is rejected",
+			job: tracker.RemoteCheckJob{
+				JobID:             "chk_gate_forged",
+				Status:            tracker.RemoteCheckJobStatusCompleted,
+				ClaimedByRunnerID: "key_standalone",
+				ExitCode:          &exitZero,
+				OutputSummary:     "PASS",
+			},
+			wantError: true,
+		},
+		{
+			name: "instance failure returns error",
+			job: tracker.RemoteCheckJob{
+				JobID:              "chk_gate_inst",
+				Status:             tracker.RemoteCheckJobStatusFailed,
+				ClaimedByRunnerID:  "runner_sprite_1",
+				ExitCode:           new(1),
+				FailureAttribution: tracker.RemoteCheckFailureInstance,
+				OutputSummary:      "read-only file system",
+			},
+			wantError: true,
+		},
+		{
+			name: "inverted and zero timestamps plus out-of-range exit code stay valid for Hub evidence",
+			job: tracker.RemoteCheckJob{
+				JobID:              "chk_gate_bounds",
+				Status:             tracker.RemoteCheckJobStatusFailed,
+				ClaimedByRunnerID:  "runner_sprite_1",
+				ExitCode:           new(-1),
+				FailureAttribution: tracker.RemoteCheckFailureSource,
+				OutputSummary:      "signal killed",
+				StartedAt:          new(time.Date(2026, 12, 6, 18, 5, 0, 0, time.UTC)),
+				FinishedAt:         new(time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)),
+			},
+			wantCode: 1,
+		},
+		{
+			name: "multi-byte UTF-8 output exceeding 64KiB truncates cleanly on pass",
+			job: tracker.RemoteCheckJob{
+				JobID:             "chk_gate_utf8",
+				Status:            tracker.RemoteCheckJobStatusCompleted,
+				ClaimedByRunnerID: "runner_sprite_1",
+				ExitCode:          &exitZero,
+				OutputSummary:     strings.Repeat("é", 40000),
+				StartedAt:         new(time.Time{}),
+			},
+			wantCode: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client.result = tc.job
+			receipt, runErr := r.runRemoteValidationCommand(t.Context(), req, workspace.Info{Path: work}, workspace.Issue{
+				ID:                 "item_1",
+				Identifier:         "example#42",
+				PullRequestHeadSHA: headSHA,
+			}, "make pr-gate")
+			if tc.wantError {
+				if runErr == nil {
+					t.Fatalf("expected error, got receipt %+v", receipt)
+				}
+				if !errors.Is(runErr, ErrRemoteValidationInfrastructure) {
+					t.Fatalf("error = %v, want ErrRemoteValidationInfrastructure", runErr)
+				}
+				decision, ok := FailureDecision(runErr)
+				if !ok || decision.Outcome != "instance" {
+					t.Fatalf("FailureDecision(%v) = (%+v, %t), want instance", runErr, decision, ok)
+				}
+				return
+			}
+			if runErr != nil {
+				t.Fatalf("unexpected error: %v", runErr)
+			}
+			wantTree, treeErr := remotecheck.ResolveTreeSHA(t.Context(), work, " "+headSHA+" ")
+			if treeErr != nil {
+				t.Fatalf("ResolveTreeSHA: %v", treeErr)
+			}
+			if !utf8.ValidString(receipt.Output) {
+				t.Fatalf("receipt output is not valid UTF-8")
+			}
+			if receipt.ExitCode == 0 && len(receipt.Output) > 64*1024 {
+				t.Fatalf("passing receipt output len=%d exceeds 64KiB", len(receipt.Output))
+			}
+			if !receipt.ValidPipeline("finalization") || !receipt.Evidence.Valid() {
+				t.Fatalf("receipt failed Hub pipeline/evidence validation: %+v", receipt)
+			}
+			if receipt.ExitCode != tc.wantCode || receipt.HeadSHA != headSHA || receipt.TreeSHA != wantTree || receipt.DurationNS <= 0 || receipt.Stage != gate.StageSourceFinalization || !client.lastSubmit.AllowReceiptReuse || client.lastSubmit.RequiredCapability != "gate" {
+				t.Fatalf("unexpected receipt=%+v wantTree=%s submit=%+v", receipt, wantTree, client.lastSubmit)
+			}
+		})
+	}
+	for _, bad := range []string{"", "   ", "--flag", "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"} {
+		if _, err := remotecheck.ResolveTreeSHA(t.Context(), work, bad); err == nil {
+			t.Fatalf("ResolveTreeSHA(%q) succeeded, want error", bad)
+		}
+	}
+}
+
+type recordingHeartbeatExecution struct {
+	testExecution
+	observed []tracker.NativeRuntimeObservation
+	err      error
+}
+
+func (e *recordingHeartbeatExecution) ObserveRuntime(_ context.Context, obs tracker.NativeRuntimeObservation) error {
+	e.observed = append(e.observed, obs)
+	return e.err
+}
+
+func TestRemoteCheckPollHeartbeat(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 6, 22, 0, 0, 0, time.UTC)
+	now := base
+	r := &Runner{now: func() time.Time { return now }}
+
+	exec := &recordingHeartbeatExecution{}
+	req := &RunRequest{WorkAttemptID: 42, Generation: 3, Execution: exec}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+
+	onPoll := r.remoteCheckPollHeartbeat(ctx, cancel, req, "validation")
+	if onPoll == nil {
+		t.Fatal("expected non-nil OnPoll callback")
+	}
+	if len(exec.observed) != 1 || exec.observed[0].Phase != "validation" || !exec.observed[0].HeartbeatAt.Equal(base) || exec.observed[0].LocalAttemptID != 42 || exec.observed[0].Generation != 3 {
+		t.Fatalf("unexpected initial observation: %+v", exec.observed)
+	}
+
+	now = base.Add(remoteCheckHeartbeatInterval - time.Second)
+	onPoll(ctx, tracker.RemoteCheckJob{Status: tracker.RemoteCheckJobStatusRunning})
+	if len(exec.observed) != 1 {
+		t.Fatalf("heartbeat emitted before interval elapsed: %+v", exec.observed)
+	}
+
+	now = base.Add(remoteCheckHeartbeatInterval)
+	onPoll(ctx, tracker.RemoteCheckJob{Status: tracker.RemoteCheckJobStatusRunning})
+	if len(exec.observed) != 2 || !exec.observed[1].HeartbeatAt.Equal(now) {
+		t.Fatalf("expected heartbeat after interval, got %+v", exec.observed)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("context cancelled unexpectedly: %v", ctx.Err())
+	}
+
+	exec.err = ErrExecutionAuthorityUnavailable
+	now = now.Add(remoteCheckHeartbeatInterval)
+	onPoll(ctx, tracker.RemoteCheckJob{Status: tracker.RemoteCheckJobStatusRunning})
+	if !errors.Is(context.Cause(ctx), ErrExecutionAuthorityUnavailable) {
+		t.Fatalf("context.Cause(ctx) = %v, want ErrExecutionAuthorityUnavailable", context.Cause(ctx))
+	}
+}
+
+func TestSourceFinalizationTimeoutCoversRemoteChecks(t *testing.T) {
+	t.Parallel()
+	cfgWithGate := config.Config{
+		Agent: config.Agent{MaxTurnDurationMS: int((15 * time.Minute) / time.Millisecond)},
+	}
+	cfgWithGate.Gate.Run = "make check-landing"
+	cfgWithoutGate := config.Config{
+		Agent: config.Agent{MaxTurnDurationMS: int((15 * time.Minute) / time.Millisecond)},
+	}
+	cfgWithoutGate.Gate.Kind = "artifact"
+	backend := config.AgentBackend{Kind: config.AgentBackendCodex}
+
+	localRunner := &Runner{afterRunTimeout: time.Minute}
+	if got := localRunner.sourceFinalizationTimeout(cfgWithGate, backend); got != 15*time.Minute {
+		t.Fatalf("local sourceFinalizationTimeout() = %s, want 15m", got)
+	}
+
+	remoteRunner := &Runner{afterRunTimeout: time.Minute, remoteCheckClient: &stubRemoteCheckClient{}}
+	if got := remoteRunner.sourceFinalizationTimeout(cfgWithoutGate, backend); got != 15*time.Minute {
+		t.Fatalf("remote without gate sourceFinalizationTimeout() = %s, want 15m", got)
+	}
+	wantRemote := runRemoteCheckDefaultAttempts*(runRemoteCheckQueueTimeout+runRemoteCheckExecutionTimeout) + time.Minute
+	if got := remoteRunner.sourceFinalizationTimeout(cfgWithGate, backend); got != wantRemote {
+		t.Fatalf("remote sourceFinalizationTimeout() = %s, want %s", got, wantRemote)
+	}
+}

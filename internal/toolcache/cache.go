@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -14,20 +15,26 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	commandshell "github.com/digitaldrywood/detent/internal/shell"
 )
 
 // Paths are resolved by Go, including operator environment and GOENV settings.
 type Paths struct {
 	Build   string `json:"GOCACHE"`
 	Modules string `json:"GOMODCACHE"`
+	Program string `json:"GOCACHEPROG"`
 }
 
 // Resolve discovers the daemon's host caches once, independently of any worker
 // module or cancellation. Discovery failure never prevents a worker from starting.
 func Resolve(ctx context.Context) (Paths, error) {
 	paths, err := hostPaths()
-	if root := ManagedBuildFromContext(ctx); root != "" {
+	if root := WorkerBuildCache(ctx); root != "" {
 		paths.Build = root
+		if modules := managedModuleCache(root); modules != "" {
+			paths.Modules = modules
+		}
 	}
 	return paths, err
 }
@@ -42,15 +49,29 @@ var hostPaths = sync.OnceValues(func() (Paths, error) {
 	return paths, err
 })
 
+const BuildCacheNamespaceEnvironment = "DETENT_GO_BUILD_CACHE_NAMESPACE"
+
+func ProjectBuildCacheNamespace() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve project cache home: %w", err)
+	}
+	home, err = filepath.EvalSymlinks(home)
+	if err != nil {
+		return "", fmt.Errorf("resolve project cache home path: %w", err)
+	}
+	return filepath.Join(home, ".detent", "project-go-cache"), nil
+}
+
 func resolve(ctx context.Context) (Paths, error) {
-	paths := Paths{Build: os.Getenv("GOCACHE"), Modules: os.Getenv("GOMODCACHE")}
-	if paths.Build != "" && paths.Modules != "" {
+	paths := Paths{Build: os.Getenv("GOCACHE"), Modules: os.Getenv("GOMODCACHE"), Program: os.Getenv("GOCACHEPROG")}
+	if paths.Build != "" && paths.Modules != "" && (paths.Program != "" || os.Getenv("GOENV") == "off") {
 		return paths, nil
 	}
-	cmd := exec.CommandContext(ctx, "go", "env", "-json", "GOCACHE", "GOMODCACHE")
+	cmd := exec.CommandContext(ctx, "go", "env", "-json", "GOCACHE", "GOMODCACHE", "GOCACHEPROG")
 	cmd.Dir = os.TempDir()
 	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local")
-	if output, err := cmd.Output(); err == nil {
+	if output, err := commandshell.CommandOutput(ctx, cmd, false); err == nil {
 		var discovered Paths
 		if json.Unmarshal(output, &discovered) == nil {
 			if paths.Build == "" {
@@ -58,6 +79,9 @@ func resolve(ctx context.Context) (Paths, error) {
 			}
 			if paths.Modules == "" {
 				paths.Modules = discovered.Modules
+			}
+			if paths.Program == "" {
+				paths.Program = discovered.Program
 			}
 		}
 	}
@@ -236,7 +260,7 @@ func inspect(ctx context.Context, resolvePaths func(context.Context) (Paths, err
 func ReadTrimReport(root string) Report {
 	report := Report{BuildPath: root}
 	if root != "" && root != "off" {
-		data, readErr := os.ReadFile(filepath.Join(root, "detent-trim.txt"))
+		data, readErr := readTrimMarker(root)
 		if readErr == nil {
 			stamp, counts, _ := strings.Cut(strings.TrimSpace(string(data)), "\n")
 			at, parseErr := time.Parse(time.RFC3339Nano, stamp)
@@ -253,6 +277,23 @@ func ReadTrimReport(root string) Report {
 		}
 	}
 	return report
+}
+
+func readTrimMarker(root string) ([]byte, error) {
+	const maxBytes = 4096
+	file, err := openCacheFile(filepath.Join(root, trimMarkerName), os.O_RDONLY)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, errors.Join(errors.New("cache trim marker must be a regular file"), err, file.Close())
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
+	if len(data) > maxBytes {
+		err = errors.Join(err, errors.New("cache trim marker exceeds size limit"))
+	}
+	return data, errors.Join(err, file.Close())
 }
 
 func (r Report) String() string {

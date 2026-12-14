@@ -50,6 +50,7 @@ type DispatchRequest struct {
 	Model      string
 	Now        time.Time
 	Estimate   TokenEstimate
+	Pricing    PricingTable
 }
 
 type TokenEstimate struct {
@@ -159,8 +160,13 @@ func (c *Checker) CheckDispatch(ctx context.Context, req DispatchRequest) (Decis
 		return Decision{Allowed: true}, nil
 	}
 
+	pricing := req.Pricing
+	if pricing == nil {
+		pricing = c.pricing
+	}
+
 	model := normalizeModel(req.Model)
-	modelPricing, ok := c.pricing.Lookup(model)
+	modelPricing, ok := pricing.Lookup(model)
 	if !ok {
 		return Decision{Allowed: true}, nil
 	}
@@ -185,7 +191,7 @@ func (c *Checker) CheckDispatch(ctx context.Context, req DispatchRequest) (Decis
 		if err != nil {
 			return Decision{}, fmt.Errorf("daily token spend: %w", err)
 		}
-		currentSpend := SpendUSD(dailySpend, c.pricing)
+		currentSpend := SpendUSD(dailySpend, pricing)
 		if currentSpend+projectedCost > effective.PerDayMaxUSD {
 			return Decision{
 				Refusal:    c.refusal(ReasonPerDayMaxUSD, req, now, currentSpend, projectedCost, effective.PerDayMaxUSD, nextDailyReset(now)),
@@ -210,7 +216,7 @@ func (c *Checker) CheckDispatch(ctx context.Context, req DispatchRequest) (Decis
 			if err != nil {
 				return Decision{}, fmt.Errorf("issue token spend: %w", err)
 			}
-			currentSpend = SpendUSD(issueSpend, c.pricing)
+			currentSpend = SpendUSD(issueSpend, pricing)
 		}
 		if currentSpend+projectedCost > effective.PerIssueMaxUSD {
 			return Decision{
@@ -280,12 +286,17 @@ func SpendUSD(spend store.TokenSpend, pricing PricingTable) float64 {
 	total := 0.0
 	for _, row := range spend.ByModel {
 		modelPricing, ok := pricing.Lookup(row.Model)
+		cachedInputTokens := row.CachedInputTokens
+		if row.Model == store.OverflowTokenModel {
+			modelPricing, ok = pricing.upperBound()
+			cachedInputTokens = 0
+		}
 		if !ok {
 			continue
 		}
 		total += tokenCostUSD(TokenEstimate{
 			InputTokens:       row.InputTokens,
-			CachedInputTokens: row.CachedInputTokens,
+			CachedInputTokens: cachedInputTokens,
 			OutputTokens:      row.OutputTokens,
 			TotalTokens:       row.TotalTokens,
 			Sessions:          row.Sessions,

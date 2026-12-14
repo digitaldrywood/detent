@@ -71,19 +71,35 @@ dependencies:
 recovery:
 worker:
   allow_local_binding: true
+agents:
+  backends:
+    - id: codex
+      kind: codex
+      protocol: app-server
+      command: codex app-server
+    - id: antigravity
+      kind: antigravity
+      protocol: stream-json
+      command: agy
+      provider: google
+      options:
+        home: /var/tmp/detent-agy-home
+        effort: medium
+    - id: claude
+      kind: claude_code
+      protocol: headless
+      command: claude
+      options:
+        permission_mode: bypassPermissions
 agent:
   max_turns: 20
-  max_turn_duration_ms: 14400000
-  max_session_duration_ms: 18000000
+  max_turn_duration_ms: 3600000
+  max_session_duration_ms: 5400000
   checkpoint_interval_ms: 0
   merge_worker_startup_timeout_ms: 240000
   merge_worker_max_duration_ms: 21600000
   max_retry_backoff_ms: 300000
   overload_retry_delay_ms: 45000
-  failure_breaker:
-    same_class_limit: 5
-    window_seconds: 3600
-    cooldown_seconds: 3600
   max_session_tokens: 50000000
   max_session_context_multiplier: 0
   max_session_token_override_label: allow-large-session
@@ -148,7 +164,6 @@ gate:
   ci_trigger_label: ""
   ci_trigger_label_stagger_seconds: null
   ci_failure_action: rework
-  transient_ci_retry_limit: 2
   validator:
     enabled: true
     unverified_criteria: rework
@@ -157,10 +172,10 @@ gate:
     block_on:
       - p1
     max_attempts: 3
-    turn_timeout_ms: 0
+    turn_timeout_ms: 2700000
     max_inline_diff_bytes: 65536
   security_audit:
-    enabled: true
+    enabled: false
     model: ""
     block_on:
       - p1

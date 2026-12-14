@@ -6,12 +6,19 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/billing"
 	"github.com/digitaldrywood/detent/internal/chat"
+	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 )
@@ -28,26 +35,30 @@ func (s *Service) operatorDashboardURL() string {
 	return strings.TrimRight(s.config.Hosted.PublicURL, "/")
 }
 
-func (s *Service) operatorBillingCredential(ctx context.Context, kind string, write bool) (apiCredential, error) {
+func billingRequirement(kind string, write bool) operatortool.Requirement {
 	scope := apikey.ScopeRead
 	if write {
 		scope = apikey.ScopeWrite
 	}
-	if _, err := operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: scope, ResourceKind: kind}); err != nil {
-		return apiCredential{}, err
+	return operatortool.Requirement{Scope: scope, ResourceKind: kind, OrganizationWide: kind == "billing" || kind == "plan"}
+}
+
+func (s *Service) operatorBillingCredential(ctx context.Context, kind string, write bool) (hubapi.APICredential, error) {
+	if _, err := operatortool.AuthorizeCurrent(ctx, billingRequirement(kind, write)); err != nil {
+		return hubapi.APICredential{}, err
 	}
 	resolve, ok := ctx.Value(operatorCredentialKey{}).(billingAuthorization)
 	if !ok || s.config.Hosted == nil {
-		return apiCredential{}, operatortool.ErrAccessDenied
+		return hubapi.APICredential{}, operatortool.ErrAccessDenied
 	}
 	credential, err := resolve(ctx)
-	if err != nil || operatorIdentity(credential, s.config.Hosted.OrganizationID) != operatortool.ConnectionIdentity(ctx) {
-		return apiCredential{}, operatortool.ErrAccessDenied
+	if err != nil || hubscope.OperatorIdentity(credential, s.config.Hosted.OrganizationID) != operatortool.ConnectionIdentity(ctx) {
+		return hubapi.APICredential{}, operatortool.ErrAccessDenied
 	}
 	// The resolver and the application's role predicates are evaluated together;
 	// generic organization write authority never implies owner billing authority.
 	if credential.Hosted == nil || kind == "billing" && (credential.HostedRole != "owner" || credential.Hosted.SupportActor != "") || kind == "plan" && credential.HostedRole != "owner" && credential.HostedRole != "admin" {
-		return apiCredential{}, operatortool.ErrAccessDenied
+		return hubapi.APICredential{}, operatortool.ErrAccessDenied
 	}
 	return credential, nil
 }
@@ -60,6 +71,9 @@ func (e hostedOperatorExecutor) OpenConnection(ctx context.Context) error {
 }
 
 func (e hostedOperatorExecutor) ListTools(ctx context.Context) ([]operatortool.Definition, error) {
+	if e.service.database.postgres != nil {
+		return e.service.entryKeyTools(ctx)
+	}
 	definitions, err := nativeOperatorExecutor(e).ListTools(ctx)
 	if err != nil {
 		return nil, err
@@ -119,7 +133,11 @@ func (e hostedOperatorExecutor) ListTools(ctx context.Context) ([]operatortool.D
 	if e.service.config.Hosted == nil {
 		return definitions, nil
 	}
-	definitions = append(definitions, (hostedContextExecutor(e)).listTools(ctx)...)
+	contextTools, err := (hostedContextExecutor(e)).listTools(ctx)
+	if err != nil {
+		return nil, err
+	}
+	definitions = append(definitions, contextTools...)
 	for _, definition := range operatortool.BillingCatalog() {
 		kind := "billing"
 		switch definition.Name {
@@ -181,7 +199,7 @@ func (e hostedOperatorExecutor) Execute(ctx context.Context, call operatortool.C
 			result, err = e.service.canonicalToolResult(ctx, result, call.Name)
 		}
 	}()
-	if call.Name == operatortool.BoardState || call.Name == operatortool.Dashboard {
+	if call.Name == operatortool.BoardState || call.Name == operatortool.Dashboard || call.Name == operatortool.WorkBoard || call.Name == operatortool.WaitForChanges {
 		return nativeOperatorExecutor(e).Execute(ctx, call)
 	}
 	if operatortool.IsHostedContext(call.Name) {
@@ -317,7 +335,7 @@ func (e hostedOperatorExecutor) Execute(ctx context.Context, call operatortool.C
 		if _, err := operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: apikey.ScopeRead, ProjectID: request.ProjectID, ResourceKind: kind}); err != nil {
 			return result, err
 		}
-		now := s.config.now().UTC()
+		now := s.config.Clock().UTC()
 		switch call.Name {
 		case operatortool.HostedUsage:
 			data, err := s.readHostedUsage(ctx, credential, request.Range, request.ProjectID)
@@ -333,26 +351,22 @@ func (e hostedOperatorExecutor) Execute(ctx context.Context, call operatortool.C
 				Report      usageReport `json:"report"`
 			}{now, data})
 		case operatortool.HostedPlan:
-			data, err := s.database.hostedPlanUsage(ctx, now)
+			data, err := hubapi.FeatureResult(s.database.plansService().PlanUsage(ctx, now))
 			if err != nil {
 				return result, err
 			}
 			return billingResult(struct {
-				GeneratedAt time.Time         `json:"generated_at"`
-				Plan        HostedEntitlement `json:"plan"`
+				GeneratedAt time.Time                     `json:"generated_at"`
+				Plan        hostedplans.HostedEntitlement `json:"plan"`
 			}{now, data})
 		case operatortool.BillingUsage:
-			metadata, err := s.database.hostedMetadata(ctx)
-			if err != nil {
-				return result, err
-			}
-			data, err := s.hostedUsage(ctx, metadata)
+			data, err := s.operatorBillingUsage(ctx, now)
 			if err != nil {
 				return result, err
 			}
 			return billingResult(struct {
-				GeneratedAt time.Time         `json:"generated_at"`
-				Usage       hostedUsageReport `json:"usage"`
+				GeneratedAt time.Time                  `json:"generated_at"`
+				Usage       operatorBillingUsageReport `json:"usage"`
 			}{now, data})
 		case operatortool.BillingExport:
 			data, err := s.hostedBillingReport(ctx)
@@ -487,7 +501,7 @@ func (e hostedOperatorExecutor) submitBilling(ctx context.Context, call operator
 		return operatortool.Result{}, err
 	}
 	identity := operatortool.ConnectionIdentity(ctx)
-	m := mutation.Metadata{PrincipalID: identity.PrincipalID, OrganizationID: identity.OrganizationID, Action: call.Name, Source: "mcp", CorrelationID: s.config.newLeaseID()}
+	m := mutation.Metadata{PrincipalID: identity.PrincipalID, OrganizationID: identity.OrganizationID, Action: call.Name, Source: "mcp", CorrelationID: s.config.Deps().NewLeaseID()}
 	m, err = m.Bind(request.RequestID, json.RawMessage(arguments))
 	if err != nil {
 		return operatortool.Result{}, err
@@ -512,16 +526,14 @@ func (s *Service) billingActionBinding(price string) string {
 	}
 	raw, _ := json.Marshal(struct { //nolint:errcheck // The binding contains only strings and concrete plan references.
 		Account, Mode, Portal, Return string
-		Prices                        []HostedBillingPrice
+		Prices                        []hostedplans.HostedBillingPrice
 		Price                         string
-	}{cfg.AccountID, cfg.mode(), cfg.PortalConfigurationID, s.hostedBillingReturn(true), cfg.Prices, price})
+	}{cfg.AccountID, cfg.CreditMode(), cfg.PortalConfigurationID, s.hostedBillingReturn(true), cfg.Prices, price})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }
 
 func (s *Service) billingRequestBinding(ctx context.Context, name string, request billingActionRequest) (string, string, error) {
-	readCtx, cancelRead := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancelRead()
 	if name != operatortool.CreditCheckout && name != operatortool.CreditAutoFund {
 		return s.billingActionBinding(request.Price), "", nil
 	}
@@ -531,10 +543,10 @@ func (s *Service) billingRequestBinding(ctx context.Context, name string, reques
 	}
 	pack, _ := s.creditPack(request.Price)
 	material := struct {
-		Organization string           `json:"organization_id"`
-		Pack         HostedCreditPack `json:"credit_pack"`
-		Enabled      *bool            `json:"enabled,omitempty"`
-		Threshold    *int64           `json:"threshold_cents,omitempty"`
+		Organization string                       `json:"organization_id"`
+		Pack         hostedplans.HostedCreditPack `json:"credit_pack"`
+		Enabled      *bool                        `json:"enabled,omitempty"`
+		Threshold    *int64                       `json:"threshold_cents,omitempty"`
 	}{s.config.Hosted.OrganizationID, pack, request.Enabled, request.Threshold}
 	preview, err := json.Marshal(material)
 	if err != nil {
@@ -544,14 +556,24 @@ func (s *Service) billingRequestBinding(ctx context.Context, name string, reques
 		Account, Mode, Return, Customer, Method, SavedMethod, Price string
 		Disabled, Enabled                                           bool
 		Threshold                                                   int64
-		Pack                                                        HostedCreditPack
-	}{Account: cfg.AccountID, Mode: cfg.mode(), Return: s.hostedBillingReturn(true), Customer: cfg.CustomerID, Disabled: cfg.CheckoutDisabled, Pack: pack}
+		Pack                                                        hostedplans.HostedCreditPack
+	}{Account: cfg.AccountID, Mode: cfg.CreditMode(), Return: s.hostedBillingReturn(true), Customer: cfg.CustomerID, Disabled: cfg.CheckoutDisabled, Pack: pack}
 	if name == operatortool.CreditAutoFund {
-		if err := s.database.reader.QueryRowContext(readCtx, "SELECT auto_enabled,threshold_cents,price_id,payment_method FROM ai_credit_accounts WHERE organization_id=? AND mode=?", s.database.hostedOrganization, s.database.aiCreditMode).Scan(&state.Enabled, &state.Threshold, &state.Price, &state.Method); err != nil {
-			return "", "", err
+		{
+			err := hubapi.FromFeatureError(s.database.plansService().ReadBillingTenant(ctx, func(reader tenantstore.Reader) error {
+				account, err := reader.BillingCreditAccount(ctx, s.database.aiCreditMode)
+				if err != nil {
+					return err
+				}
+				state.Enabled, state.Threshold, state.Price, state.Method = account.AutoEnabled, account.ThresholdCents, account.PriceID, account.PaymentMethod
+				return nil
+			}))
+			if err != nil {
+				return "", "", err
+			}
 		}
 		if *request.Enabled {
-			binding, err := s.database.hostedBillingBinding(ctx, cfg)
+			binding, err := hubapi.FeatureResult(s.database.plansService().BillingBinding(ctx, cfg))
 			if err != nil {
 				return "", "", errBillingUnavailable
 			}
@@ -623,7 +645,7 @@ func (e hostedOperatorExecutor) ExecuteAction(ctx context.Context, action chat.A
 		return execution, operatortool.ErrAccessDenied
 	}
 	ctx = mutation.WithContext(ctx, m)
-	authorize := func(ctx context.Context) (apiCredential, error) {
+	authorize := func(ctx context.Context) (hubapi.APICredential, error) {
 		credential, err := s.operatorBillingCredential(ctx, "billing", true)
 		if err == nil {
 			current, _, bindingErr := s.billingRequestBinding(ctx, string(action.Kind), request)
@@ -715,4 +737,158 @@ func (s *Service) billingActionResult(action chat.Action) (operatortool.Result, 
 		CorrelationID string              `json:"correlation_id"`
 		Settings      *creditFundingInput `json:"settings,omitempty"`
 	}{action, action.ID, action.Status, action.IssueID, action.ResourceURL, operatortool.ActionResult, action.Mutation.CorrelationID, settings})
+}
+
+type billingIssuePopulationReader interface {
+	BillingIssuePopulation(context.Context) (int64, int64, bool, error)
+}
+
+type operatorBillingUsageReport struct {
+	Members      *int64     `json:"members"`
+	Projects     *int64     `json:"projects"`
+	Runners      *int64     `json:"runners"`
+	Events       *int64     `json:"events"`
+	LastActivity *time.Time `json:"last_activity"`
+	hostedBillingReport
+	ProviderOrganizationID string                      `json:"provider_organization_id"`
+	CostDrivers            operatorBillingUsageDrivers `json:"cost_drivers"`
+	PlanID                 string                      `json:"plan_id"`
+	StorageQuotaBytes      int64                       `json:"storage_quota_bytes,omitempty"`
+	EventQuota             int64                       `json:"event_quota,omitempty"`
+}
+
+type operatorBillingUsageDrivers struct {
+	ActiveIssues          *int64           `json:"active_issues"`
+	ArchivedIssues        *int64           `json:"archived_issues"`
+	Requests              *int64           `json:"requests"`
+	RequestBytes          *int64           `json:"request_bytes"`
+	ResponseBytes         *int64           `json:"response_bytes"`
+	ArtifactRetainedBytes *int64           `json:"artifact_retained_bytes"`
+	ArtifactReservedBytes *int64           `json:"artifact_reserved_bytes"`
+	RelayBytes            *int64           `json:"relay_bytes"`
+	WindowEndsAt          time.Time        `json:"window_ends_at"`
+	OperatorAI            chatUsageSummary `json:"operator_ai"`
+	OperatorAICostUSD     *float64         `json:"operator_ai_cost_usd"`
+}
+
+func (s *Service) operatorBillingUsage(ctx context.Context, now time.Time) (operatorBillingUsageReport, error) {
+	report, err := s.hostedBillingReport(ctx)
+	if err != nil {
+		return operatorBillingUsageReport{}, err
+	}
+	out := operatorBillingUsageReport{hostedBillingReport: report, PlanID: report.Entitlement.EffectiveBase.ID, StorageQuotaBytes: report.Entitlement.Allowances["collaboration_bytes"], EventQuota: report.Entitlement.Allowances["ingested_events"]}
+	out.CostDrivers.WindowEndsAt, out.CostDrivers.OperatorAI = report.Entitlement.WindowEndsAt, report.ChatUsage
+	if report.ChatUsage.UnpricedTurns == 0 {
+		out.CostDrivers.OperatorAICostUSD = &out.ChatUsage.CostUSD
+	}
+	window, err := hubapi.FeatureResult(s.database.plansService().Consumption(ctx, nil, now, "usage_windows"))
+	if err != nil {
+		return operatorBillingUsageReport{}, err
+	}
+	if requests, known := window["http_requests"]; known {
+		out.CostDrivers.Requests = &requests
+		response := window["http_response_bytes"]
+		out.CostDrivers.ResponseBytes = &response
+		if window["http_request_bytes_known"] == requests {
+			bytes := window["http_request_bytes"]
+			out.CostDrivers.RequestBytes = &bytes
+		}
+	}
+	if relay, known := window["relay_bytes"]; known {
+		out.CostDrivers.RelayBytes = &relay
+	}
+	for _, metric := range []struct {
+		name  string
+		value **int64
+	}{
+		{"artifact_retained_bytes", &out.CostDrivers.ArtifactRetainedBytes},
+		{"artifact_reserved_bytes", &out.CostDrivers.ArtifactReservedBytes},
+	} {
+		if used, known := report.Entitlement.Usage[metric.name]; known && !slices.Contains(report.UnavailableUsage, metric.name) {
+			*metric.value = &used
+		}
+	}
+	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	if !ok {
+		return operatorBillingUsageReport{}, hostedplans.ErrBillingUsageUnavailable
+	}
+	err = repository.ReadTenantSnapshot(ctx, s.accessOrganization(), corestore.Serving, func(reader tenantstore.Reader) error {
+		tenant, err := reader.AccessTenant(ctx)
+		if err != nil {
+			return err
+		}
+		out.ProviderOrganizationID = tenant.ProviderID
+		owner, ok := reader.(billingIssuePopulationReader)
+		if !ok {
+			return hostedplans.ErrBillingUsageUnavailable
+		}
+		active, archived, known, err := owner.BillingIssuePopulation(ctx)
+		if err != nil {
+			return err
+		}
+		if known {
+			out.CostDrivers.ActiveIssues, out.CostDrivers.ArchivedIssues = &active, &archived
+		} else {
+			out.UnavailableUsage = append(out.UnavailableUsage, "active_issues", "archived_issues")
+		}
+		populations, ok := reader.(billingstore.PopulationReader)
+		if !ok {
+			return hostedplans.ErrBillingUsageUnavailable
+		}
+		for _, field := range []struct {
+			name   string
+			metric string
+			value  **int64
+			reuse  bool
+		}{
+			{"members", "active_members", &out.Members, false},
+			{"projects", "projects", &out.Projects, true},
+			{"runners", "unremoved_runners", &out.Runners, false},
+		} {
+			if field.reuse {
+				if slices.Contains(report.UnavailableUsage, field.metric) {
+					continue
+				}
+				if used, known := report.Entitlement.Usage[field.metric]; known {
+					*field.value = &used
+					continue
+				}
+			}
+			count, known, err := populations.BillingPopulation(ctx, field.metric, now, 0)
+			if err != nil {
+				return err
+			}
+			if known {
+				*field.value = &count
+			} else if !slices.Contains(out.UnavailableUsage, field.name) {
+				out.UnavailableUsage = append(out.UnavailableUsage, field.name)
+			}
+		}
+
+		count, known, err := populations.BillingPopulation(ctx, "retained_collaboration_events", now, 0)
+		if err != nil {
+			return err
+		}
+		if known {
+			out.Events = &count
+		} else if !slices.Contains(out.UnavailableUsage, "events") {
+			out.UnavailableUsage = append(out.UnavailableUsage, "events")
+		}
+		eventAt, err := reader.LatestEventRecordedAt(ctx)
+		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+			return err
+		}
+		sessionAt, err := reader.LatestAccessSessionCreatedAt(ctx)
+		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+			return err
+		}
+		out.LastActivity = eventAt
+		if sessionAt != nil && (out.LastActivity == nil || sessionAt.After(*out.LastActivity)) {
+			out.LastActivity = sessionAt
+		}
+
+		return nil
+	})
+	slices.Sort(out.UnavailableUsage)
+	return out, err
 }

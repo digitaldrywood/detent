@@ -37,6 +37,9 @@ func TestMain(m *testing.M) {
 	if err := testenv.ClearGitEnvironment(); err != nil {
 		panic(err)
 	}
+	if err := os.Setenv("GIT_CEILING_DIRECTORIES", os.TempDir()); err != nil {
+		panic(err)
+	}
 	switch os.Getenv(workflowGitHelperModeEnv) {
 	case "git":
 		os.Exit(runWorkflowGitParentHelper())
@@ -50,10 +53,6 @@ func TestMain(m *testing.M) {
 }
 
 func TestRunWorkflowGitBoundsInheritedOutputPipe(t *testing.T) {
-	if testing.Short() {
-		t.Skip("network listener integration")
-	}
-
 	binDir := installWorkflowGitHelper(t)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(workflowGitHelperModeEnv, "git")
@@ -166,8 +165,11 @@ func TestRunWorkflowGitBoundsInheritedOutputPipe(t *testing.T) {
 					t.Fatalf("runWorkflowGit() error = %v, want exit code %d", got.err, tt.exitCode)
 				}
 			}
-			if !strings.Contains(got.err.Error(), "workflow git stdout") || !strings.Contains(got.err.Error(), "workflow git stderr") {
-				t.Fatalf("runWorkflowGit() error = %q, want captured stdout and stderr", got.err)
+			if !strings.Contains(got.err.Error(), "not a git repository") || !strings.Contains(got.err.Error(), "could not read from remote repository") {
+				t.Fatalf("runWorkflowGit() error = %q, want classified stdout and stderr diagnostics", got.err)
+			}
+			if strings.Contains(got.err.Error(), "unlabeled-helper-secret-9") {
+				t.Fatalf("runWorkflowGit() error = %q, leaked unlabeled output", got.err)
 			}
 			if got.output != nil {
 				t.Fatalf("runWorkflowGit() output = %q, want nil on error", got.output)
@@ -217,10 +219,6 @@ func TestLoadWorkflowRejectsRelativeWorkflowWhenWorkflowRefUnset(t *testing.T) {
 }
 
 func TestLoadWorkflowUsesConfiguredGitRef(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	repo := initWorkflowSourceRepo(t)
@@ -244,10 +242,6 @@ func TestLoadWorkflowUsesConfiguredGitRef(t *testing.T) {
 }
 
 func TestLoadWorkflowUsesSplitDefinitionFromConfiguredGitRef(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	repo := initWorkflowSourceRepo(t)
@@ -287,10 +281,6 @@ func TestLoadWorkflowUsesSplitDefinitionFromConfiguredGitRef(t *testing.T) {
 }
 
 func TestLoadWorkflowUsesLocalOverlayWithConfiguredGitRef(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	repo := initWorkflowSourceRepo(t)
@@ -322,10 +312,6 @@ func TestLoadWorkflowUsesLocalOverlayWithConfiguredGitRef(t *testing.T) {
 }
 
 func TestLoadWorkflowUsesAbsolutePathUnderWorkdirWithConfiguredGitRef(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	repo := initWorkflowSourceRepo(t)
@@ -363,10 +349,6 @@ func TestLoadWorkflowRejectsRefPathOutsideWorkdir(t *testing.T) {
 }
 
 func TestGitRefWorkflowWatcherReloadsWhenRefAdvances(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	repo := initWorkflowSourceRepo(t)
@@ -417,10 +399,6 @@ func TestGitRefWorkflowWatcherReloadsWhenRefAdvances(t *testing.T) {
 }
 
 func TestWorkflowWatchersUseReloadedHostBackends(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	for _, ref := range []string{"", "origin/main"} {
 		t.Run("ref="+ref, func(t *testing.T) {
 			repo := initWorkflowSourceRepo(t)
@@ -473,10 +451,6 @@ func TestWorkflowWatchersUseReloadedHostBackends(t *testing.T) {
 }
 
 func TestGitRefWorkflowWatcherReloadsLocalOverlayLifecycle(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	repo := initWorkflowSourceRepo(t)
@@ -509,25 +483,19 @@ func TestGitRefWorkflowWatcherReloadsLocalOverlayLifecycle(t *testing.T) {
 		t.Fatalf("create Prompt = %q, want shared and local", created.Workflow.Prompt)
 	}
 
-	removeDeadline := time.NewTimer(5 * time.Second)
-	defer removeDeadline.Stop()
-	removeRetry := time.NewTicker(10 * time.Millisecond)
-	defer removeRetry.Stop()
-	for {
+	removeCtx, cancelRemove := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelRemove()
+	testenv.WaitUntil(t, removeCtx, func() error {
 		err := os.Remove(localPath)
 		if err == nil {
-			break
+			return nil
 		}
 		const windowsSharingViolation syscall.Errno = 32
 		if runtime.GOOS != "windows" || !errors.Is(err, windowsSharingViolation) {
 			t.Fatalf("Remove() error = %v", err)
 		}
-		select {
-		case <-removeDeadline.C:
-			t.Fatalf("Remove() still failing after retry deadline: %v", err)
-		case <-removeRetry.C:
-		}
-	}
+		return fmt.Errorf("Remove() still failing: %w", err)
+	})
 	deleted := readWorkflowSourceUpdate(t, updates)
 	if deleted.Err != nil {
 		t.Fatalf("delete update error = %v", deleted.Err)
@@ -685,8 +653,9 @@ func runWorkflowGitParentHelper() int {
 		_ = procgroup.TerminateTree(cmd, procgroup.GroupID(cmd))
 		return 4
 	}
-	fmt.Fprintln(os.Stdout, "workflow git stdout")
-	fmt.Fprintln(os.Stderr, "workflow git stderr")
+	fmt.Fprintln(os.Stdout, "fatal: not a git repository")
+	fmt.Fprintln(os.Stderr, "unlabeled-helper-secret-9")
+	fmt.Fprintln(os.Stderr, "fatal: Could not read from remote repository.")
 	exitCode, err := strconv.Atoi(os.Getenv(workflowGitHelperExitCodeEnv))
 	if err != nil {
 		return 5
@@ -857,10 +826,6 @@ func TestReadOptionalWorkflowSourceFileReconcilesPermission(t *testing.T) {
 }
 
 func TestGitRefWorkflowWatcherReconcilesOverlayDeletion(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	for _, operation := range []string{"seed", "poll"} {
@@ -937,10 +902,6 @@ func TestGitRefWorkflowWatcherReconcilesOverlayDeletion(t *testing.T) {
 }
 
 func TestWorkflowLoadFailureClassification(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	for _, tt := range []struct {
 		name           string
 		ref            string

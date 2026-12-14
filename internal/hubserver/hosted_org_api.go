@@ -2,14 +2,11 @@ package hubserver
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
 	"strings"
 	"time"
 
@@ -18,10 +15,15 @@ import (
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessops"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/onboarding"
-	"github.com/digitaldrywood/detent/internal/operatoradmin"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/tenantauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -29,66 +31,32 @@ import (
 // organization, member and fleet screens read and write. requireAPIScope cannot carry these routes:
 // in hosted mode it rejects session credentials outside the native project
 // base, so each handler authenticates the hosted session itself. The shared
-// hosted boundary still supplies the CSRF check, the write lock and the
-// organization path check.
+// hosted boundary still supplies the CSRF check and the organization path
+// check.
 
 const hostedOrganizationBase = "/api/v2/organizations/:organization"
 
 func (s *Service) registerHostedOrganizationRoutes(e *echo.Echo) {
 	session := s.hostedSessionOnly
-	e.POST(hostedOrganizationBase+"/widget-token", s.hostedWidgetToken, session)
-	e.GET(hostedOrganizationBase+"/release-notes", s.releaseNotesAPI, session)
-	e.PUT(hostedOrganizationBase+"/release-notes/seen", s.releaseNotesAPI, session)
+	s.registerHostedAccountPreferenceRoutes(e)
+	s.registerHostedMemberAndSecretRoutes(e)
 	administration := s.hostedAdministrationSession
-	e.GET(hostedOrganizationBase+"/issue-notification-preference", s.issueNotificationPreference, session)
-	e.PUT(hostedOrganizationBase+"/issue-notification-preference", s.issueNotificationPreference, session)
-	e.GET(hostedOrganizationBase+"/daily-summary-preference", s.dailySummaryPreference, session)
-	e.PUT(hostedOrganizationBase+"/daily-summary-preference", s.dailySummaryPreference, session)
-	e.GET(hostedOrganizationBase+"/name", s.hostedOrganizationName, session)
-	e.PUT(hostedOrganizationBase+"/name", s.renameHostedOrganization, session)
+	s.registerOrganizationVisibleRoutes(e)
 	e.GET(hostedOrganizationBase+"/logo", s.getOrganizationLogo, session)
 	e.PUT(hostedOrganizationBase+"/logo", s.setOrganizationLogo, administration)
 	e.GET(hostedOrganizationBase+"/attachment-metadata/:attachment", s.getOrganizationLogoAttachment, session)
 	e.GET(hostedOrganizationBase+"/logo-metadata", s.getCurrentOrganizationLogoAttachment, session)
-	e.GET(hostedOrganizationBase+"/secrets/:kind", s.organizationSpritesScope(s.projectSecretMetadata), session)
-	e.PUT(hostedOrganizationBase+"/secrets/:kind", s.organizationSpritesScope(s.setProjectSecret), administration)
-	e.DELETE(hostedOrganizationBase+"/secrets/:kind", s.organizationSpritesScope(s.removeProjectSecret), administration)
 	e.GET(hostedOrganizationBase+"/sprite-pool", s.organizationSpritesScope(s.getSpritePool), session)
 	e.PUT(hostedOrganizationBase+"/sprite-pool", s.organizationSpritesScope(s.setSpritePool), administration)
 
-	for _, path := range []string{hostedOrganizationBase + "/slug", hostedOrganizationBase + "/projects/:project/slug"} {
-		e.GET(path, s.slugSettings, session)
-		e.PUT(path, s.slugSettings, session)
-	}
-	for _, path := range []string{hostedOrganizationBase + "/work-view-preference", hostedOrganizationBase + "/projects/:project/work-view-preference"} {
-		e.GET(path, s.workViewPreference, session)
-		e.PUT(path, s.workViewPreference, session)
-		e.DELETE(path, s.workViewPreference, session)
-	}
-	e.GET(hostedOrganizationBase+"/work-views", s.savedWorkViews, session)
-	e.POST(hostedOrganizationBase+"/work-views", s.savedWorkViews, session)
-	e.GET(hostedOrganizationBase+"/work-views/:view", s.savedWorkViews, session)
-	e.PUT(hostedOrganizationBase+"/work-views/:view", s.savedWorkViews, session)
-	e.DELETE(hostedOrganizationBase+"/work-views/:view", s.savedWorkViews, session)
-	e.PUT(hostedOrganizationBase+"/work-views/:view/favorite", s.savedWorkViews, session)
+	s.registerOrganizationSettingsRecordRoutes(e)
+	s.registerWorkViewRoutes(e)
 	e.GET(hostedOrganizationBase+"/integrations/slack", s.getSlackIntegration, session)
 	e.PUT(hostedOrganizationBase+"/integrations/slack", s.setSlackIntegration, administration)
 	e.POST(hostedOrganizationBase+"/integrations/slack/test", s.testSlackIntegration, administration)
-	e.GET(hostedOrganizationBase+"/monthly-budget", s.organizationMonthlyBudgetScope, session)
+	s.registerOrganizationBudgetReadRoutes(e)
 	e.PUT(hostedOrganizationBase+"/monthly-budget", s.organizationMonthlyBudgetScope, administration)
-	e.GET(hostedOrganizationBase+"/model-selection", s.getOrganizationModelSelection, session)
-	e.PUT(hostedOrganizationBase+"/model-selection", s.updateOrganizationModelSelection, administration)
-	e.GET(hostedOrganizationBase+"/members", s.listHostedMembers, session)
-	e.POST(hostedOrganizationBase+"/members/invitations", s.inviteHostedMemberJSON, administration)
-	e.PUT(hostedOrganizationBase+"/members/invitations/:invitation", s.editHostedInvitationJSON, administration)
-	e.DELETE(hostedOrganizationBase+"/members/invitations/:invitation", s.revokeHostedInvitationJSON, administration)
-	e.POST(hostedOrganizationBase+"/members/invitations/:invitation/resend", s.resendHostedInvitationJSON, administration)
-	e.DELETE(hostedOrganizationBase+"/members/:member", s.revokeHostedMemberJSON, administration)
-	e.PUT(hostedOrganizationBase+"/members/:member/role", s.changeHostedRoleJSON, administration)
-	e.PUT(hostedOrganizationBase+"/members/:member/grants", s.changeHostedGrantJSON, administration)
 	e.GET(hostedOrganizationBase+"/projects", s.listHostedProjects, session)
-	e.GET(hostedOrganizationBase+"/project-rank", s.hostedProjectRank, session)
-	e.PUT(hostedOrganizationBase+"/project-rank", s.updateHostedProjectRank, administration)
 	e.GET(hostedOrganizationBase+"/fleet", s.hostedFleet, session)
 	e.GET(hostedOrganizationBase+"/plan", s.hostedPlanJSON, session)
 	e.POST(hostedOrganizationBase+"/switch", s.switchHostedOrganizationJSON, session)
@@ -96,12 +64,65 @@ func (s *Service) registerHostedOrganizationRoutes(e *echo.Echo) {
 	e.POST(hostedOrganizationBase+"/support/start", s.startHostedSupportJSON, session)
 }
 
+func (s *Service) registerHostedMemberAndSecretRoutes(e *echo.Echo) {
+	administration := s.hostedAdministrationSession
+	e.POST(hostedOrganizationBase+"/members/invitations", s.inviteHostedMemberJSON, administration)
+	e.PUT(hostedOrganizationBase+"/members/invitations/:invitation", s.editHostedInvitationJSON, administration)
+	e.DELETE(hostedOrganizationBase+"/members/invitations/:invitation", s.revokeHostedInvitationJSON, administration)
+	e.POST(hostedOrganizationBase+"/members/invitations/:invitation/resend", s.resendHostedInvitationJSON, administration)
+	e.DELETE(hostedOrganizationBase+"/members/:member", s.revokeHostedMemberJSON, administration)
+	e.PUT(hostedOrganizationBase+"/members/:member/role", s.changeHostedRoleJSON, administration)
+	e.PUT(hostedOrganizationBase+"/members/:member/grants", s.changeHostedGrantJSON, administration)
+	e.GET(hostedOrganizationBase+"/members", s.listHostedMembers, s.hostedSessionOnly)
+	e.GET(hostedOrganizationBase+"/secrets/:kind", s.organizationSpritesScope(s.projectSecretMetadata), s.hostedSessionOnly)
+	e.PUT(hostedOrganizationBase+"/secrets/:kind", s.organizationSpritesScope(s.setProjectSecret), s.hostedAdministrationSession)
+	e.DELETE(hostedOrganizationBase+"/secrets/:kind", s.organizationSpritesScope(s.removeProjectSecret), s.hostedAdministrationSession)
+}
+
+func (s *Service) registerHostedAccountPreferenceRoutes(e *echo.Echo) {
+	session := s.hostedSessionOnly
+	e.POST(hostedOrganizationBase+"/widget-token", s.hostedWidgetToken, session)
+	e.GET(hostedOrganizationBase+"/release-notes", s.releaseNotesAPI, session)
+	e.PUT(hostedOrganizationBase+"/release-notes/seen", s.releaseNotesAPI, session)
+	e.GET(hostedOrganizationBase+"/issue-notification-preference", s.issueNotificationPreference, session)
+	e.PUT(hostedOrganizationBase+"/issue-notification-preference", s.issueNotificationPreference, session)
+	s.registerDailySummaryPreferenceRoutes(e)
+}
+
+func (s *Service) registerOrganizationSettingsRecordRoutes(e *echo.Echo) {
+	for _, path := range []string{hostedOrganizationBase + "/slug", hostedOrganizationBase + "/projects/:project/slug"} {
+		e.GET(path, s.slugSettings, s.hostedSessionOnly)
+		e.PUT(path, s.slugSettings, s.hostedSessionOnly)
+	}
+	e.GET(hostedOrganizationBase+"/model-selection", s.getOrganizationModelSelection, s.hostedSessionOnly)
+	e.PUT(hostedOrganizationBase+"/model-selection", s.updateOrganizationModelSelection, s.hostedAdministrationSession)
+}
+
+func (s *Service) registerWorkViewRoutes(e *echo.Echo) {
+	session := s.hostedSessionOnly
+	if s.config.Hosted == nil {
+		session = s.localAppOnly
+	}
+	for _, path := range []string{hostedOrganizationBase + "/work-view-preference", hostedOrganizationBase + "/projects/:project/work-view-preference"} {
+		e.GET(path, s.workViewPreference, session)
+		e.PUT(path, s.workViewPreference, session)
+		e.DELETE(path, s.workViewPreference, session)
+	}
+	e.GET(hostedOrganizationBase+"/work-board", s.workBoard, s.requireAPIScope(hubapi.APIScopeOperator))
+	e.GET(hostedOrganizationBase+"/work-views", s.savedWorkViews, session)
+	e.POST(hostedOrganizationBase+"/work-views", s.savedWorkViews, session)
+	e.GET(hostedOrganizationBase+"/work-views/:view", s.savedWorkViews, session)
+	e.PUT(hostedOrganizationBase+"/work-views/:view", s.savedWorkViews, session)
+	e.DELETE(hostedOrganizationBase+"/work-views/:view", s.savedWorkViews, session)
+	e.PUT(hostedOrganizationBase+"/work-views/:view/favorite", s.savedWorkViews, session)
+}
+
 func (s *Service) hostedAdministrationSession(next echo.HandlerFunc) echo.HandlerFunc {
 	session := s.hostedSessionOnly(next)
 	return func(c echo.Context) error {
 		credential, _, err := s.authenticateAPIRequest(c)
 		if err == nil && credential.HostedRole == "reporter" {
-			return s.nativeAPIError(c, operatortool.ErrAccessDenied)
+			return s.NativeAPIError(c, operatortool.ErrAccessDenied)
 		}
 		return session(c)
 	}
@@ -116,7 +137,7 @@ func (s *Service) hostedSessionOnly(next echo.HandlerFunc) echo.HandlerFunc {
 			if c.Path() == hostedOrganizationBase+"/projects" && c.Request().Method == http.MethodGet {
 				return s.entryKeyProjects(c)
 			}
-			return s.refusedAPIError(c, http.StatusForbidden, "session_required", "This endpoint requires a hosted browser session", apikey.Refusal{Code: "session_required", Message: "This endpoint requires a hosted browser session"})
+			return s.RefusedAPIError(c, http.StatusForbidden, "session_required", "This endpoint requires a hosted browser session", apikey.Refusal{Code: "session_required", Message: "This endpoint requires a hosted browser session"})
 		}
 		if c.Request().Header.Get(echo.HeaderAuthorization) != "" {
 			return s.hostedJSONError(c, http.StatusForbidden, "This endpoint authenticates a hosted session")
@@ -135,28 +156,20 @@ func (r hostedIdempotent) validate(required bool) error {
 	key := strings.TrimSpace(r.IdempotencyKey)
 	if key == "" {
 		if required {
-			return nativePublicInvalid("An idempotency key of at most 128 bytes is required")
+			return hubapi.NativePublicInvalid("An idempotency key of at most 128 bytes is required")
 		}
 		return nil
 	}
 	if len(r.IdempotencyKey) > 128 {
-		return nativePublicInvalid("An idempotency key of at most 128 bytes is required")
+		return hubapi.NativePublicInvalid("An idempotency key of at most 128 bytes is required")
 	}
 	return nil
 }
 
-type hostedMemberGrant = operatoradmin.ProjectGrant
-
-type hostedMemberView struct {
-	ID            string              `json:"id"`
-	UserID        string              `json:"user_id"`
-	Email         string              `json:"email"`
-	Name          string              `json:"name,omitempty"`
-	NeverSignedIn bool                `json:"never_signed_in"`
-	Role          string              `json:"role"`
-	Status        string              `json:"status"`
-	Grants        []hostedMemberGrant `json:"grants"`
-}
+type hostedMemberGrant = accessops.MemberGrant
+type hostedMemberView = accessops.MemberView
+type hostedInvitationView = accessops.InvitationView
+type hostedMembersResponse = accessops.MembersResponse
 
 func (s *Service) hostedMemberIdentity(ctx context.Context, member auth.Membership, emails map[string]string) (hostedMemberView, error) {
 	email, signedIn := emails[member.UserID]
@@ -166,59 +179,11 @@ func (s *Service) hostedMemberIdentity(ctx context.Context, member auth.Membersh
 		if err != nil {
 			return view, fmt.Errorf("read hosted member identity: %w", err)
 		}
-		view.Email, view.Name = user.Email, user.Name
+		view.Email, view.Name, view.ProfilePictureURL = user.Email, user.Name, user.ProfilePictureURL
+	} else if user, err := auth.LookupHostedUser(ctx, s.config.Hosted.Provider, member.UserID); err == nil {
+		view.Name, view.ProfilePictureURL = user.Name, user.ProfilePictureURL
 	}
 	return view, nil
-}
-
-type hostedInvitationView struct {
-	ID        string              `json:"id"`
-	Email     string              `json:"email"`
-	Role      string              `json:"role"`
-	CreatedAt string              `json:"created_at"`
-	ExpiresAt string              `json:"expires_at"`
-	Grants    []hostedMemberGrant `json:"grants"`
-}
-
-type hostedMembersResponse struct {
-	Roles       []auth.OrganizationRole `json:"roles"`
-	MemberCount int                     `json:"member_count"`
-	Members     []hostedMemberView      `json:"members"`
-	Invitations []hostedInvitationView  `json:"invitations"`
-}
-
-// hostedMemberRank orders the roles the members list groups by: the people who
-// can change the organization come first, then everybody else.
-func hostedMemberRank(role string) int {
-	switch role {
-	case "owner":
-		return 0
-	case "admin":
-		return 1
-	default:
-		return 2
-	}
-}
-
-// sortHostedMembers puts the members list in one order and keeps it there.
-//
-// The provider answers Memberships from a map, so its order is Go's randomized
-// map order: the same organization came back owner-first on one read and
-// viewer-first on the next, and the client renders the rows in response order,
-// so the table reshuffled under the reader between refreshes. Owners and admins
-// first, then by email, with the membership id breaking a tie so two members
-// who share an address still have a fixed order.
-func sortHostedMembers(members []hostedMemberView) {
-	sort.Slice(members, func(i, j int) bool {
-		left, right := members[i], members[j]
-		if rank, other := hostedMemberRank(left.Role), hostedMemberRank(right.Role); rank != other {
-			return rank < other
-		}
-		if left.Email != right.Email {
-			return left.Email < right.Email
-		}
-		return left.ID < right.ID
-	})
 }
 
 // listHostedMembers answers GET /members. Owners and admins see the whole
@@ -231,83 +196,27 @@ func (s *Service) listHostedMembers(c echo.Context) error {
 	}
 	response, err := s.hostedMembersFor(c.Request().Context(), credential)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if err := s.hostedAudit(c.Request().Context(), credential.Hosted, "action", "GET "+c.Path(), "", http.StatusOK); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, response)
 }
 
 func (s *Service) hostedMemberEmails(ctx context.Context) (map[string]string, error) {
-	ctx, cancel := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancel()
-	emails := map[string]string{}
-	rows, err := s.database.reader.QueryContext(ctx, "SELECT user_id, email FROM hosted_members WHERE active = 1")
-	if err != nil {
-		return nil, fmt.Errorf("read hosted members: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var user, email string
-		if err := rows.Scan(&user, &email); err != nil {
-			return nil, fmt.Errorf("scan hosted member: %w", err)
-		}
-		emails[user] = email
-	}
-	return emails, errors.Join(rows.Err(), rows.Close())
+
+	return s.accessMemberEmails(ctx)
 }
 
 func (s *Service) hostedMemberGrants(ctx context.Context) (map[string][]hostedMemberGrant, error) {
-	ctx, cancel := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancel()
-	grants := map[string][]hostedMemberGrant{}
-	rows, err := s.database.reader.QueryContext(ctx, "SELECT user_id, project_id, can_write, manage_runner FROM hosted_project_grants WHERE organization_id = ? ORDER BY user_id, project_id", s.config.Hosted.OrganizationID)
-	if err != nil {
-		return nil, fmt.Errorf("read hosted project grants: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var user string
-		var grant hostedMemberGrant
-		if err := rows.Scan(&user, &grant.ProjectID, &grant.Write, &grant.Runner); err != nil {
-			return nil, fmt.Errorf("scan hosted project grant: %w", err)
-		}
-		grants[user] = append(grants[user], grant)
-	}
-	return grants, errors.Join(rows.Err(), rows.Close())
+
+	return s.accessMemberGrants(ctx)
 }
 
 func (s *Service) hostedPendingInvitations(ctx context.Context) ([]hostedInvitationView, error) {
-	ctx, cancel := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancel()
-	invitations := []hostedInvitationView{}
-	rows, err := s.database.reader.QueryContext(ctx, `SELECT id, email, role, created_at, expires_at, grants_json
-FROM hosted_invitations
-WHERE organization_id = ? AND accepted_user_id = '' ORDER BY rowid DESC`, s.config.Hosted.OrganizationID)
-	if err != nil {
-		return nil, fmt.Errorf("read hosted invitations: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var view hostedInvitationView
-		var grants string
-		if err := rows.Scan(&view.ID, &view.Email, &view.Role, &view.CreatedAt, &view.ExpiresAt, &grants); err != nil {
-			return nil, fmt.Errorf("scan hosted invitation: %w", err)
-		}
-		if err := json.Unmarshal([]byte(grants), &view.Grants); err != nil {
-			return nil, err
-		}
-		if view.ExpiresAt == "" {
-			invitation, err := auth.LookupInvitationID(ctx, s.config.Hosted.Provider, view.ID)
-			if err != nil {
-				return nil, fmt.Errorf("read hosted invitation expiry: %w", err)
-			}
-			view.ExpiresAt = formatHubTime(invitation.ExpiresAt)
-		}
-		invitations = append(invitations, view)
-	}
-	return invitations, errors.Join(rows.Err(), rows.Close())
+
+	return s.accessPendingInvitations(ctx)
 }
 
 // hostedMemberResponse reads one membership back so a role or grant change
@@ -322,6 +231,9 @@ func (s *Service) hostedMemberResponse(ctx context.Context, member auth.Membersh
 		if current.ID == member.ID {
 			member = current
 		}
+	}
+	if s.config.AccessRepository != nil {
+		return s.accessMemberResponse(ctx, member)
 	}
 	emails, err := s.hostedMemberEmails(ctx)
 	if err != nil {
@@ -346,18 +258,21 @@ func (s *Service) editHostedInvitationJSON(c echo.Context) error {
 		hostedIdempotent
 		Grants []hostedMemberGrant `json:"grants"`
 	}
-	if err := decodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
+		return s.InvalidAPIRequest(c, err)
 	}
 	if err := request.validate(false); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	credential, err := s.hostedAdministrator(c)
+	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+	}
 	if err != nil {
 		return s.hostedJSONError(c, http.StatusForbidden, "You cannot edit invitations")
 	}
 	if err := s.editHostedInvitationFor(c.Request().Context(), credential, c.Param("invitation"), request.Grants); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.NoContent(http.StatusNoContent)
 }
@@ -370,31 +285,40 @@ func (s *Service) inviteHostedMemberJSON(c echo.Context) error {
 		Role   string              `json:"role"`
 		Grants []hostedMemberGrant `json:"grants"`
 	}
-	if err := decodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
+		return s.InvalidAPIRequest(c, err)
 	}
 	if err := request.validate(true); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	credential, err := s.hostedAdministrator(c)
+	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+	}
 	if err != nil || !auth.ValidOrganizationRole(request.Role) || request.Role == "owner" && credential.HostedRole != "owner" {
 		return s.hostedJSONError(c, http.StatusForbidden, "You cannot invite a member with this role")
 	}
 	view, err := s.inviteHostedMemberFor(c.Request().Context(), credential, request.Email, request.Role, request.IdempotencyKey, request.Grants)
 	if err != nil {
-		var application *nativeError
-		var limit *hostedLimitError
+		var application *hubapi.NativeError
+		var limit *hostedplans.LimitError
 		switch {
+		case errors.Is(err, tenantauth.ErrUnavailable):
+			return s.NativeAPIError(c, err)
+		case errors.Is(err, mutation.ErrUncertain) && errors.As(err, &application) && application.Status == http.StatusServiceUnavailable:
+			return s.hostedJSONError(c, http.StatusServiceUnavailable, "The invitation could not be sent")
 		case errors.As(err, &application):
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		case errors.Is(err, mutation.ErrConflict):
-			return s.nativeAPIError(c, &nativeError{Code: "idempotency_conflict", Message: mutation.ErrConflict.Error(), status: http.StatusConflict})
+			return s.NativeAPIError(c, &hubapi.NativeError{Code: "idempotency_conflict", Message: mutation.ErrConflict.Error(), Status: http.StatusConflict})
 		case errors.Is(err, mutation.ErrUncertain):
-			return s.refusedAPIError(c, http.StatusConflict, "idempotency_in_progress", mutation.ErrUncertain.Error(), apiErrorResponse{Code: "idempotency_in_progress", Message: mutation.ErrUncertain.Error()})
+			return s.RefusedAPIError(c, http.StatusConflict, "idempotency_in_progress", mutation.ErrUncertain.Error(), hubapi.APIErrorResponse{Code: "idempotency_in_progress", Message: mutation.ErrUncertain.Error()})
 		case errors.Is(err, operatortool.ErrInvalidArguments):
 			return s.hostedJSONError(c, http.StatusUnprocessableEntity, "Enter the customer's email address")
 		case errors.As(err, &limit):
 			return s.hostedJSONError(c, http.StatusTooManyRequests, limit.Error())
+		case errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied):
+			return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 		default:
 			return s.hostedJSONError(c, http.StatusServiceUnavailable, "The invitation could not be sent")
 		}
@@ -412,111 +336,21 @@ type hostedCommand struct {
 	input                 any
 }
 
-func (command hostedCommand) hash() (string, error) {
-	encoded, err := json.Marshal(command.input)
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256(encoded)
-	return hex.EncodeToString(sum[:]), nil
-}
-
-// hostedPendingCommand is the response a claimed key holds until its
-// mutation completes. No real response has this shape.
-const hostedPendingCommand = `{"detent_pending_command":true}`
-
-// claimHostedCommand takes the key before the mutation runs. The insert is the
-// claim: the primary key on native_commands lets exactly one request own a
-// key. It reports true when the caller owns the key and should perform the
-// mutation. Otherwise it has already answered: the stored response for a
-// completed key, a conflict for a key used with different content, and a
-// safe conflict for a key whose outcome is still pending or uncertain.
-// A pending invitation is never taken over; inspect provider/application
-// records before choosing a new key.
-// claimHostedOperation is the application receipt path shared by adapters.
-// Authorization must precede each call, including a replay.
-func (s *Service) claimHostedOperation(ctx context.Context, command hostedCommand) (claimed bool, response json.RawMessage, err error) {
-	command = command.forContext(ctx)
-	hash, err := command.hash()
-	if err != nil {
-		return false, nil, err
-	}
-	result, err := s.database.db.ExecContext(ctx, `INSERT INTO native_commands (organization_id,actor_id,operation,command_key,request_hash,response_json,created_at,response_pending,response_request_id) VALUES(?,?,?,?,?,?,?,1,'') ON CONFLICT DO NOTHING`, s.commandOrganization(ctx, command), command.actor, command.operation, command.key, hash, hostedPendingCommand, formatHubTime(s.config.now()))
-	if err != nil {
-		return false, nil, err
-	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return false, nil, err
-	}
-	if count == 1 {
-		return true, nil, nil
-	}
-	// Read back the idempotent command inserted by this request on the writer.
-	var storedHash, raw string
-	if err := s.database.db.QueryRowContext(ctx, `SELECT request_hash,response_json FROM native_commands WHERE organization_id=? AND actor_id=? AND operation=? AND command_key=?`, s.commandOrganization(ctx, command), command.actor, command.operation, command.key).Scan(&storedHash, &raw); err != nil {
-		return false, nil, err
-	}
-	if storedHash != hash {
-		return false, nil, mutation.ErrConflict
-	}
-	if raw == hostedPendingCommand {
-		return false, nil, mutation.ErrUncertain
-	}
-	return false, json.RawMessage(raw), nil
-}
-
-func (s *Service) claimHostedCommand(c echo.Context, command hostedCommand, status int) (bool, error) {
-	claimed, response, err := s.claimHostedOperation(c.Request().Context(), command)
-	if errors.Is(err, mutation.ErrConflict) {
-		return false, s.nativeAPIError(c, &nativeError{Code: "idempotency_conflict", Message: mutation.ErrConflict.Error(), status: http.StatusConflict})
-	}
-	if errors.Is(err, mutation.ErrUncertain) {
-		return false, s.refusedAPIError(c, http.StatusConflict, "idempotency_in_progress", mutation.ErrUncertain.Error(), apiErrorResponse{Code: "idempotency_in_progress", Message: mutation.ErrUncertain.Error()})
-	}
-	if err != nil {
-		return false, s.nativeAPIError(c, err)
-	}
-	if !claimed {
-		return false, c.JSONBlob(status, response)
-	}
-	return true, nil
+func (s *Service) claimHostedOperation(ctx context.Context, command hostedCommand) (bool, json.RawMessage, error) {
+	return s.claimHostedOperationRecord(ctx, command.forContext(ctx))
 }
 
 func (s *Service) completeHostedOperation(ctx context.Context, command hostedCommand, value any) (json.RawMessage, error) {
-	command = command.forContext(ctx)
-	response, err := marshalNative(value)
-	if err != nil {
-		return nil, err
-	}
-	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-	defer cancel()
-	pending, request, err := commandResponseFacts(response)
-	if err != nil {
-		return nil, err
-	}
-	result, err := s.database.db.ExecContext(persistCtx, `UPDATE native_commands SET response_json=?,response_pending=?,response_request_id=? WHERE organization_id=? AND actor_id=? AND operation=? AND command_key=? AND response_json=?`, response, pending, request, s.commandOrganization(ctx, command), command.actor, command.operation, command.key, hostedPendingCommand)
-	if err != nil {
-		return nil, err
-	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return nil, err
-	}
-	if count != 1 {
-		return nil, mutation.ErrUncertain
-	}
-	return json.RawMessage(response), nil
+	return s.completeHostedOperationRecord(ctx, command.forContext(ctx), value)
 }
 
 // abandonHostedOperation gives back a claim whose mutation did not happen, so
 // the same key can be retried.
 func (s *Service) abandonHostedOperation(parent context.Context, command hostedCommand) {
-	command = command.forContext(parent)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 2*time.Second)
 	defer cancel()
-	if _, err := s.database.db.ExecContext(ctx, `DELETE FROM native_commands WHERE organization_id=? AND actor_id=? AND operation=? AND command_key=? AND response_json=?`, s.commandOrganization(ctx, command), command.actor, command.operation, command.key, hostedPendingCommand); err != nil {
-		s.config.Logger.Warn("hosted command claim could not be released")
+	if err := s.abandonHostedOperationRecord(ctx, command.forContext(parent)); err != nil {
+		s.config.Logger.Warn("hosted command claim could not be released", "error", err)
 	}
 }
 
@@ -524,10 +358,16 @@ func (s *Service) abandonHostedOperation(parent context.Context, command hostedC
 // keeps an owner.
 func (s *Service) revokeHostedMemberJSON(c echo.Context) error {
 	credential, err := s.hostedAdministrator(c)
+	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+	}
 	if err != nil {
 		return s.hostedJSONError(c, http.StatusForbidden, "You cannot remove organization members")
 	}
 	if err := s.removeHostedMemberFor(c.Request().Context(), credential, c.Param("member")); err != nil {
+		if !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
+			return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+		}
 		return s.hostedJSONError(c, http.StatusForbidden, "This member could not be removed; the organization must retain an owner")
 	}
 	return c.NoContent(http.StatusNoContent)
@@ -539,18 +379,27 @@ func (s *Service) changeHostedRoleJSON(c echo.Context) error {
 		hostedIdempotent
 		Role string `json:"role"`
 	}
-	if err := decodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
+		return s.InvalidAPIRequest(c, err)
 	}
 	if err := request.validate(false); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	credential, err := s.hostedAdministrator(c)
+	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+	}
 	if err != nil || !auth.ValidOrganizationRole(request.Role) || request.Role == "owner" && credential.HostedRole != "owner" {
 		return s.hostedJSONError(c, http.StatusForbidden, "You cannot assign this organization role")
 	}
 	view, err := s.changeHostedRoleFor(c.Request().Context(), credential, c.Param("member"), request.Role)
+	if errors.Is(err, mutation.ErrUncertain) {
+		return s.NativeAPIError(c, err)
+	}
 	if err != nil {
+		if !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
+			return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+		}
 		return s.hostedJSONError(c, http.StatusForbidden, "This role could not be changed")
 	}
 	return c.JSON(http.StatusOK, view)
@@ -567,28 +416,31 @@ func (s *Service) changeHostedGrantJSON(c echo.Context) error {
 		Runner    bool   `json:"runner"`
 		Revoke    bool   `json:"revoke"`
 	}
-	if err := decodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
+		return s.InvalidAPIRequest(c, err)
 	}
 	if err := request.validate(false); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	credential, err := s.hostedAdministrator(c)
+	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+	}
 	if err != nil {
 		return s.hostedJSONError(c, http.StatusForbidden, "You cannot manage project grants")
 	}
 	view, err := s.changeHostedGrantFor(c.Request().Context(), credential, c.Param("member"), request.ProjectID, request.Write, request.Runner, request.Revoke)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, view)
 }
 
 // hostedMemberByID resolves one active membership of this organization.
-func (s *Service) hostedMemberByID(ctx context.Context, credential apiCredential, id string) (auth.Membership, error) {
+func (s *Service) hostedMemberByID(ctx context.Context, credential hubapi.APICredential, id string) (auth.Membership, error) {
 	memberships, err := s.config.Hosted.Provider.Memberships(ctx, "", credential.Hosted.OrganizationID)
 	if err != nil {
-		return auth.Membership{}, auth.ErrHostedIdentity
+		return auth.Membership{}, errors.Join(tenantauth.ErrUnavailable, err)
 	}
 	for _, member := range memberships {
 		if member.ID == id && member.OrganizationID == credential.Hosted.OrganizationID && member.Status == "active" {
@@ -608,11 +460,11 @@ func (s *Service) listHostedProjects(c echo.Context) error {
 	ctx := c.Request().Context()
 	readable, err := s.hostedReadableProjects(ctx, credential)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	setups, err := s.projectOnboardingBatch(ctx, tracker.OrganizationID(s.appOrganizationID()), readable)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	projects := make([]hostedProjectView, 0, len(readable))
 	for _, project := range readable {
@@ -625,7 +477,7 @@ func (s *Service) listHostedProjects(c echo.Context) error {
 		projects = append(projects, view)
 	}
 	if err := s.hostedAudit(ctx, credential.Hosted, "action", "GET "+c.Path(), "", http.StatusOK); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, projects)
 }
@@ -650,67 +502,66 @@ func (s *Service) createHostedProjectJSON(c echo.Context) error {
 		GrantAccess bool                  `json:"grant_access"`
 		States      []tracker.NativeState `json:"states,omitempty"`
 	}
-	if err := decodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
+		return s.InvalidAPIRequest(c, err)
 	}
 	if err := request.validate(true); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
-	credential, ok := c.Get("hub_api_credential").(apiCredential)
+	credential, ok := c.Get("hub_api_credential").(hubapi.APICredential)
 	if !ok || credential.Hosted == nil {
-		return s.nativeAPIError(c, nativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	name := strings.TrimSpace(request.Name)
 	if name == "" || len(name) > 120 || !request.GrantAccess {
 		return s.hostedJSONError(c, http.StatusUnprocessableEntity, "Enter a project name and explicitly grant yourself project access")
 	}
 	if request.States != nil {
-		if err := validateNativeStates(request.States); err != nil {
-			return s.nativeAPIError(c, err)
+		if err := hubrecords.ValidateNativeStates(request.States); err != nil {
+			return s.NativeAPIError(c, err)
 		}
 	}
-	project, err := s.createHostedProjectRecord(c.Request().Context(), credential, name, request.States)
-	if err != nil {
-		var application *nativeError
-		if errors.As(err, &application) {
-			return s.nativeAPIError(c, err)
-		}
-		var limit *hostedLimitError
-		if errors.As(err, &limit) {
-			return s.hostedJSONError(c, http.StatusTooManyRequests, limit.Error())
-		}
-		return s.hostedJSONError(c, http.StatusConflict, "The project could not be created; check that its name is unique")
+
+	states := request.States
+	if states == nil {
+		states = HostedProjectStates()
 	}
-	scope := nativeScope{organization: tracker.OrganizationID(s.config.Hosted.OrganizationID), project: tracker.ProjectID(project), credential: credential}
-	// Read the project just created by this request on the writer.
-	record, err := readNativeProject(c.Request().Context(), s.database.db, scope)
-	if err != nil {
-		return s.nativeAPIError(c, err)
-	}
-	return c.JSON(http.StatusCreated, record)
+	command := createNativeProjectRequest{Mutation: tracker.Mutation{IdempotencyKey: request.IdempotencyKey}, Name: name, States: states}
+	c.Set("native_scope", hubscope.NativeScope{Organization: tracker.OrganizationID(s.config.Hosted.OrganizationID), Credential: credential, RequireHostedAdmin: true})
+	return s.nativeMutationStatus(c, http.StatusCreated, command.Mutation, command, nil)
 }
 
 // hostedJSONError answers a hosted API failure with the native error shape.
 func (s *Service) hostedJSONError(c echo.Context, status int, message string) error {
-	return s.refusedAPIError(c, status, hostedErrorCode(status), message, apiErrorResponse{Code: hostedErrorCode(status), Message: message})
+	return s.RefusedAPIError(c, status, hostedErrorCode(status), message, hubapi.APIErrorResponse{Code: hostedErrorCode(status), Message: message})
 }
 
 func (s *Service) revokeHostedInvitationJSON(c echo.Context) error {
 	var request hostedIdempotent
 	if c.Request().ContentLength != 0 {
-		if err := decodeAPIJSON(c, &request); err != nil {
-			return s.invalidAPIRequest(c, err)
+		if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
+			return s.InvalidAPIRequest(c, err)
 		}
 	}
 	if err := request.validate(false); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
-	if _, err := s.hostedAdministrator(c); err != nil {
+	credential, err := s.hostedAdministrator(c)
+	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+	}
+	if err != nil {
 		return s.hostedJSONError(c, http.StatusForbidden, "You cannot revoke invitations")
 	}
-	if err := s.revokeHostedInvitationFor(c.Request().Context(), c.Param("invitation")); err != nil {
+	if err := s.revokeHostedInvitationFor(c.Request().Context(), credential, c.Param("invitation")); err != nil {
+		if errors.Is(err, tenantauth.ErrUnavailable) {
+			return s.NativeAPIError(c, err)
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			return s.hostedJSONError(c, http.StatusNotFound, "This invitation is no longer pending")
+		}
+		if errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
+			return s.hostedJSONError(c, http.StatusForbidden, "You cannot revoke invitations")
 		}
 		return s.hostedJSONError(c, http.StatusServiceUnavailable, "The invitation could not be revoked. Try again.")
 	}
@@ -719,23 +570,32 @@ func (s *Service) revokeHostedInvitationJSON(c echo.Context) error {
 
 func (s *Service) resendHostedInvitationJSON(c echo.Context) error {
 	var request hostedIdempotent
-	if err := decodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
+		return s.InvalidAPIRequest(c, err)
 	}
 	if err := request.validate(false); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	credential, err := s.hostedAdministrator(c)
+	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+	}
 	if err != nil {
 		return s.hostedJSONError(c, http.StatusForbidden, "You cannot resend invitations")
 	}
 	if err := s.resendHostedInvitationFor(c.Request().Context(), credential, c.Param("invitation")); err != nil {
-		var targetError *nativeError
+		if errors.Is(err, tenantauth.ErrUnavailable) {
+			return s.NativeAPIError(c, err)
+		}
+		var targetError *hubapi.NativeError
 		if errors.As(err, &targetError) {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 		if errors.Is(err, sql.ErrNoRows) {
 			return s.hostedJSONError(c, http.StatusNotFound, "This invitation is no longer pending")
+		}
+		if errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
+			return s.hostedJSONError(c, http.StatusForbidden, "You cannot resend invitations")
 		}
 		return s.hostedJSONError(c, http.StatusServiceUnavailable, "The invitation could not be resent. Try again.")
 	}
@@ -744,16 +604,19 @@ func (s *Service) resendHostedInvitationJSON(c echo.Context) error {
 
 // hostedAPIError maps a credential failure onto the hosted JSON API error shape.
 func (s *Service) hostedAPIError(c echo.Context, err error) error {
+	if !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+	}
 	if errors.Is(err, auth.ErrInvalidSession) {
-		return c.JSON(http.StatusUnauthorized, apiErrorResponse{Code: "unauthorized", Message: "A hosted session is required"})
+		return c.JSON(http.StatusUnauthorized, hubapi.APIErrorResponse{Code: "unauthorized", Message: "A hosted session is required"})
 	}
 	if errors.Is(err, auth.ErrHostedIdentity) {
-		return s.refusedAPIError(c, http.StatusForbidden, "forbidden", "This account has no access to this organization", apiErrorResponse{Code: "forbidden", Message: "This account has no access to this organization"})
+		return s.RefusedAPIError(c, http.StatusForbidden, "forbidden", "This account has no access to this organization", hubapi.APIErrorResponse{Code: "forbidden", Message: "This account has no access to this organization"})
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		return s.nativeAPIError(c, nativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
-	return s.nativeAPIError(c, err)
+	return s.NativeAPIError(c, err)
 }
 
 func hostedErrorCode(status int) string {
@@ -799,26 +662,18 @@ func (s *Service) commandOrganization(ctx context.Context, command hostedCommand
 // readHostedOperation is the read-only application receipt lookup. It never
 // claims a missing command; action_result must remain a read operation.
 func (s *Service) readHostedOperation(ctx context.Context, command hostedCommand) (json.RawMessage, bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancel()
-	command = command.forContext(ctx)
-	hash, err := command.hash()
-	if err != nil {
-		return nil, false, err
-	}
-	var storedHash, raw string
-	err = s.database.reader.QueryRowContext(ctx, `SELECT request_hash,response_json FROM native_commands WHERE organization_id=? AND actor_id=? AND operation=? AND command_key=?`, s.commandOrganization(ctx, command), command.actor, command.operation, command.key).Scan(&storedHash, &raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	if storedHash != hash {
-		return nil, true, mutation.ErrConflict
-	}
-	if raw == hostedPendingCommand {
-		return nil, true, mutation.ErrUncertain
-	}
-	return json.RawMessage(raw), true, nil
+	return s.readHostedOperationRecord(ctx, command.forContext(ctx))
+}
+
+func (s *Service) registerOrganizationVisibleRoutes(e *echo.Echo) {
+	session := s.hostedSessionOnly
+	administration := s.hostedAdministrationSession
+	e.GET(hostedOrganizationBase+"/name", s.hostedOrganizationName, session)
+	e.PUT(hostedOrganizationBase+"/name", s.renameHostedOrganization, session)
+	e.GET(hostedOrganizationBase+"/project-rank", s.hostedProjectRank, session)
+	e.PUT(hostedOrganizationBase+"/project-rank", s.updateHostedProjectRank, administration)
+}
+
+func (s *Service) registerOrganizationBudgetReadRoutes(e *echo.Echo) {
+	e.GET(hostedOrganizationBase+"/monthly-budget", s.organizationMonthlyBudgetScope, s.hostedSessionOnly)
 }

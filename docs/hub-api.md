@@ -1,6 +1,6 @@
 # Detent Hub API
 
-Detent Hub owns its SQLite database and exposes fleet coordination through an authenticated HTTP API. Clients must never open or copy the live database files.
+Detent Hub owns durable application state in PostgreSQL and exposes fleet coordination through an authenticated HTTP API. Clients and runners use authenticated Hub APIs.
 
 This page documents implemented behavior, including native collaboration, Changes, durable artifacts and scoped runner enrollment through `/api/v2`. See [self-hosted operations](hub-self-hosting.md) for deployment, export/import and recovery, and [Durable artifacts](#durable-artifacts) below for the independent artifact service. Monthly organization and project budgets constrain detected USD costs before capacity acquisition; organization exhaustion takes precedence over project headroom.
 
@@ -9,6 +9,23 @@ Cloud members get one scoped key for direct API and MCP access from
 [API & MCP setup](api-mcp-setup.md) for organization URLs, tested requests,
 private credential handling, agent prompts and the browser approval contract.
 Cloud keys do not authorize compatibility, worker, runner or instance-admin routes.
+
+## Command response retention
+
+Completed command responses have a 24-hour replay horizon, measured from receipt
+completion. Exact retries within that horizon return the original response.
+Responses are stored by object reference; background retention converts legacy
+inline bodies and clears expired bodies across HTTP, MCP, conversation and runner
+operations. Cleanup processes bounded batches, so physical removal can lag the
+horizon. After cleanup, an exact retry returns `410 idempotency_expired` instead
+of executing the command again. A changed request with the same key still
+returns an idempotency conflict.
+
+The typed idempotency tombstone retains organization, actor, operation, key,
+request hash and expiry state. Pending and uncertain external-write receipts
+keep their reservation and response until reconciliation; their age never
+authorizes a second external effect. Reconciliation starts the completed
+response's replay horizon.
 
 ## Team threads
 
@@ -87,6 +104,35 @@ explicit; an unreported decision is not an observed refusal. The normal release
 owner deploys the supported service and reporting runner builds before live
 operator acceptance. This API does not install a build or recover an attempt.
 
+## Go test receipts
+
+`POST /api/v2/organizations/{organization}/projects/{project}/go-test-receipts/attestations`
+opens a receipt session and returns its `id` and the project's `digest_key`. Only
+a runner identity or an operator credential may open one or record receipts; other
+worker credentials are refused, leased or not. A session expires after 12 hours.
+
+`GET /api/v2/organizations/{organization}/projects/{project}/go-test-receipts?key={key}`
+returns up to eight recorded `candidates` for one test binary key, newest first.
+`POST` to the same path records a receipt with `attestation`, `key`, `package`,
+`inputs` and `digest`. The Hub refuses a receipt unless its attestation is live,
+belongs to the project and was opened by the same credential, and lookups return
+only attested receipts. Runner identities read with `read` and attest and record
+with `events`.
+
+The key is the SHA-256 of the test binary, its test flags, its package directory
+relative to the checkout and the Go runtime environment variables. `inputs` lists the
+environment variables and files the test read, as recorded by Go's test log and by
+inspecting the package code that runs before the log starts, plus `environ` when
+the package lists the whole environment, with
+files inside the checkout stored relative to the checkout root, files under the
+toolchain's GOROOT stored relative to GOROOT, and files that predate the test in a
+temporary directory stored relative to that directory with a token naming which
+temporary root it was; a receipt naming any other absolute path is refused. `digest` is an HMAC of their
+values keyed by the project's digest key, which the Hub derives from its secret
+keyring, so values cannot be guessed offline from a receipt. A receipt holds names
+and hashes only, never test output, build cache entries or file contents, is
+limited to 96 KiB of input names and expires after 30 days.
+
 ## Work view preferences
 
 Hosted sessions expose `GET`, `PUT`, and `DELETE` at
@@ -103,6 +149,26 @@ serialized view query of at most 8192 bytes. `DELETE` restores defaults and is
 safe to repeat. Explicit URL parameters override the saved preference without
 writing it; user changes save after a debounce. Browser storage caches only
 confirmed Hub values under an account, organization, and view scope key.
+
+## Work board
+
+`GET /api/v2/organizations/{organization}/work-board` returns the organization's native board from one database statement. Browser sessions, hosted API keys of any permission, shared-entry keys and self-hosted operator or admin tokens may call it; worker and runner credentials are refused. Reporters see only items they filed.
+
+Access is a prefilter. Repeat `project` to name projects; with none, the board covers every project the credential can read, up to 500. The Hub intersects the named projects with the credential's readable set and omits the rest; when nothing readable remains the response is `404`. Cross-project dependencies are shown when the credential can read the linked project, whether or not it was named.
+
+Lane selection uses the project's workflow flags, not state names:
+
+| Parameter | Meaning |
+| --- | --- |
+| `lanes=open` | Every non-terminal lane (default) |
+| `lanes=active` | Dispatchable lanes |
+| `lanes=all` | Every lane; each terminal lane returns its newest 20 cards per project with a continuation cursor |
+| `lane` | Repeatable; only the named lanes (the default preset becomes `all`) |
+| `exclude_lane` | Repeatable; removes the named lanes |
+
+A lane name that no selected project defines returns `422`. Counts for every lane, selected or not, are always present. `state` optionally carries a saved board view state (`archived`, `completedWindow`); `item` reads named items for live updates.
+
+`format=compact` returns the audit form that the `work_board` MCP tool returns: `projects[]` with every lane's `total`, `running`, `returned` and `selected` flag and shipped counts per window, `unavailable_projects`, `continuations[]` and `cards[]`. Each card carries `identifier`, `number`, `title`, `state`, `created_by` (`kind`, `principal_id`, `display_name`, `agent`), `type`, `priority`, `labels`, `assignees`, `live`, `attempt` (`count`, `status`, `started_at`, `model`), `execution` (`running`, `stage`, `started_at`), `dependency_ready`, `blocked_by`, `open_blockers`, `unblocks`, `change` (`id`, `status`) and its timestamps. A compact result stays within the 256 KiB tool-result limit: cards are taken from each selected lane in turn, `truncated` is true when any lane was cut, and a lane's `next_cursor` continues it with `lane=<state>&cursor=<next_cursor>` and the same `project` and `state` parameters. A board whose project and lane metadata alone exceeds the limit returns `422`; name fewer projects.
 
 ## Saved Work views
 
@@ -229,9 +295,7 @@ references return not found, including for previously granted credentials.
 Deletion is an atomic tombstone, with no restore action. Project secrets and
 project access grants (member, API token, runner and unconsumed enrollment)
 are deleted. Issues, comments, runs, Changes, conversations, artifacts and
-attachment bytes, and audit and billing history are retained in storage but
-are no longer accessible through the project. The deleted project's name
-remains reserved. Retained storage remains subject to existing accounting.
+attachment bytes, and audit and billing history are retained in storage but are no longer accessible through the project. The current retention tick removes audit events older than 30 days across organizations in two maintenance stages of at most 5,000 events each per hourly tick, with events exactly at the cutoff retained. The effective cutoff is the earlier of the application cutoff and PostgreSQL transaction time minus 720 hours; an earlier application clock retains events longer. Successful ordinary reads without a mutation or support actor are not recorded; existing ordinary-read audit rows without stored mutation evidence are cleaned up separately. Billing history is retained independently and is not deleted by audit retention. The deleted project's name remains reserved. Retained storage remains subject to existing accounting.
 The connected GitHub repository, its issues and PRs, other projects,
 organization settings and shared runners are unchanged.
 
@@ -249,7 +313,10 @@ Hosted organizations expose `GET` and `PUT`
 There is one pool for all current and future projects; writes require owner/admin authority and the current
 `revision` (zero for initial configuration). Settings are `min_runners` (default
 zero), `max_runners` (default zero, disabled; at least the floor), `idle_seconds` (default
-300; range 30–86400), and `bootstrap`. Enabling requires nonempty customer
+300; range 30–86400), `bootstrap`, and optional `template_sprite` and `source_checkpoint_id`
+for Sprites 2 checkpoint forking (`source_checkpoint_id` requires `template_sprite`;
+omitting them on updates preserves saved values, and setting `template_sprite` to `""`
+clears both and restores from-scratch provisioning). Enabling requires nonempty customer
 bootstrap steps, hosted configuration and the organization secret store.
 The response includes current settings, every active member and the most recent
 20 deleted members, with lifecycle state, ordinary runner ID and last safe
@@ -526,29 +593,20 @@ Set a high-entropy bootstrap administrator token, then start the service on its 
 
 ```sh
 export DETENT_HUB_ADMIN_TOKEN="$(openssl rand -hex 32)"
-detent hub serve --database /var/lib/detent/hub.db
+detent hub serve --hosted-config /etc/detent/hub.yaml
 ```
 
 The bootstrap token is inserted only when the Hub database has no bootstrap credential. Later restarts do not replace a token that was rotated or revoked through the API.
 
 The default listener is `127.0.0.1:7777`. A non-loopback `--listen` value is rejected unless either `--tls-cert` and `--tls-key` are both set or `--trusted-proxy` explicitly declares that a trusted reverse proxy terminates TLS. The proxy or host firewall must prevent clients from bypassing that proxy.
 
-Self-hosted instance administrators can call `POST /api/v2/admin/backup` with
-`{"output":"/private/backups/snapshot.db"}` to create an online SQLite snapshot
-on the Hub host. Success returns an empty `204` response. Output paths must be
-new, files are private (`0600`), and response bodies never contain the path or
-snapshot bytes. Project-scoped credentials cannot call it, and hosted Cloud
-Hubs do not expose it. See [backup and export](hub-self-hosting.md#backup-and-export)
-for snapshot consistency, offline maintenance and restore instructions.
+Full-instance backup and restore use verified PostgreSQL backups and separately
+preserved object storage. See [backup and export](hub-self-hosting.md#backup-and-export)
+for custody, restore isolation and traffic cutover requirements.
 
 ## Local board migration
 
-The local board is retired. An operator can import a read-only copy of a
-retired `local_sqlite` or `github_local` store into an existing native project
-using `detent hub issue import-local` (supports `--dry-run`, a stable
-`--store-id`, and item-level transactions that replay safely). See
-[Hub local migration](hub-local-migration.md). The scoped command endpoint is
-`POST /api/v2/organizations/{organization}/projects/{project}/local-board-import`.
+To recover a preserved `local_sqlite` or `github_local` store, use the historical import client built from Detent v0.185.7 (source commit `4a23d118fbc876c8ae26b117fa78e16f4a67b9a0`). The client sends records to `POST /api/v2/organizations/{organization}/projects/{project}/local-board-import` with an operator credential for the target native project. The Hub imports each item in its own transaction and supports replay with the same source identity. See [Hub local migration](hub-local-migration.md#5-import-open-work-without-dispatching-it).
 
 ## Authentication
 
@@ -775,7 +833,12 @@ Project overrides use `GET`/`PUT`
 `get_project_model_selection` / `update_project_model_selection`.
 Partial project settings override the organization default; a null project
 `selection` restores inheritance. Runners receive the effective selection from
-the Hub.
+the Hub. Each stage entry under `stages` (`plan`, `code`, `rework`, `review`,
+`merge`, `validator`, `routine`, `security_audit`) accepts an optional `backend`
+alongside `model` and `effort`, allowing separate work and review backends;
+setting a non-blank `backend` or `model` on `stages.review` also enables the
+runner's in-session `request_review` tool automatically (see
+[cross-model work and review](cross-model-review.md)).
 
 With no settings configured, every organization, including on a self-hosted
 Hub, uses the seeded Codex selection: Sol (`gpt-6.1-sol`) at `high` for normal
@@ -846,7 +909,7 @@ once. The steps below bind the IDs up front instead.
 | `collaborate` | Create/edit issues and comments, transition workflow and edit dependencies within authorized projects |
 
 Grants must explicitly list at least one project and operation. No empty list
-means “all.” Enrolled runners cannot use v1, global health/outbox APIs, tenant
+means “all.” Enrolled runners cannot use v1, global health APIs, tenant
 administration or token-management endpoints. Administrators may replace project
 access through runner routing settings; operation grants require fresh enrollment.
 Generic token grants cannot widen runner authority. Claims, lease mutations and
@@ -984,6 +1047,38 @@ at the next pre-start/renewal check. Work already executing on a disconnected ho
 cannot be remotely undone; loss of renewal authority cancels the local attempt.
 Routing state, project access, host capacity and individual lease ownership survive
 Hub restart. The schema migration preserves existing identities and lease history.
+
+## Runner lifecycle and update targets
+
+An enrolled runner reports process transitions to
+`POST /api/v2/organizations/{org}/runners/{runner}/lifecycle`. Update drain and
+activation reports name the selected `update_request_id` and `target_version`.
+The Hub checks the active offer again when accepting activation. An update
+shutdown refers to that accepted activation. Replaying the same process
+sequence and report returns its recorded outcome while its receipt remains in
+the bounded retention window (64 accepted transitions and 64 refusals per
+runner; adjacent identical accepted reports coalesce). Once an accepted receipt
+has been evicted from that window, a late replay returns HTTP 409 without
+changing the current process or history.
+
+Administrators read and change the target using GET and PUT on
+`/api/v2/organizations/{org}/runners/{runner}/update/target` or
+`/api/v2/organizations/{org}/runner-update/target`. A PUT contains a release
+`version` and the current `revision`, which starts at zero. An organization
+hold takes precedence over individual runner holds. Set `version` to the
+empty string to clear a hold.
+
+Runner processes report transitions with their enrolled runner credential.
+After a Hub-authorized update shutdown, the Hub pauses organization-wide
+offers for the target release when the runner reaches three consecutive
+failed starts on that release. A ready report on the same release from that
+runner clears its contribution to the pause. A different release reaching
+ready leaves the pause in effect.
+
+An administrator can reset a pause by submitting the current organization
+target with its current revision, including an empty version when there is
+no organization hold. The update advances the policy revision and keeps
+past runner reports in lifecycle history.
 
 ## Runner renewal, rotation and revocation
 
@@ -1209,35 +1304,12 @@ can continue using their legacy configuration until their native cutover.
 
 | Endpoint | Minimum scope | Purpose |
 | --- | --- | --- |
-| `GET /health` | any scoped token | Service, schema, repository, and outbox health |
-| `GET /api/v1/work-items` | any scoped token | Filtered, sorted work-item page |
-| `GET /api/v1/work-items/{id}` | any scoped token | Normalized item, graph, PRs, lease, workpad, and event timeline |
-| `POST /api/v1/claims` | worker | Atomically claim a requested item or the next compatible item |
-| `POST /api/v1/leases/{id}/renew` | worker | Renew with the exact fencing token |
-| `POST /api/v1/leases/{id}/release` | worker | Release with the exact fencing token |
-| `POST /api/v1/work-items/{id}/events` | worker | Append a session event with the exact fencing token |
-| `POST /api/v1/machines/register` | worker | Register or refresh a machine |
-| `POST /api/v1/machines/{id}/heartbeat` | worker | Update heartbeat, capacity, version, or capabilities |
-| `POST /api/v1/work-items/{id}/workflow` | operator | Change workflow state and enqueue its managed GitHub label |
-| `POST /api/v1/work-items/{id}/dependencies` | operator | Add or remove a Hub-authoritative dependency |
-| `POST /api/v1/work-items/{id}/priority` | operator | Change priority and enqueue its managed GitHub label |
-| `POST /api/v1/work-items/{id}/order` | operator | Change Hub-authoritative queue rank |
+| `GET /health` | any scoped token | Service, schema and repository health |
 | `GET /api/v1/repositories/freshness` | any scoped token | Repository synchronization health page |
-| `GET /api/v1/outbox/health` | any scoped token | Outbox counts and operator-action page |
 
 Worker events and operator mutations expose typed state changes only. They do not provide a generic GitHub request or arbitrary mutation surface.
 
-The legacy event upload accepts `kind: progress` with an optional typed `payload.step`: `plan`, `implement`, `test`, `review`, or `complete`. Unknown payload fields and event kinds are rejected. Existing locally recorded v1 history remains readable; it is not copied into native event payloads. New integrations should use the versioned v2 schemas below.
-
-## Work-item queries and cursors
-
-`GET /api/v1/work-items` accepts repeatable or comma-separated filters: `repository`, `workflow_state`, `readiness`, `priority`, `label`, `assignee`, `machine`, `lease`, `pr`, and `sync_health`.
-
-Supported sort values are `priority`, `created`, `updated`, `identifier`, and `workflow_state`; `order` is `asc` or `desc`. The default priority order uses priority, queue-rank presence, queue rank, creation time, repository owner/name, issue number, and internal ID. Every other sort also ends with repository owner/name, issue number, and internal ID, giving every page a stable total order.
-
-List responses contain an opaque `next_cursor`. Pass it back with the same sort and order. `limit` defaults to 50 and may not exceed 200. Repository freshness and outbox health use the same `limit` and opaque `cursor` convention. Work-item detail timelines use `timeline_limit` and `timeline_cursor`.
-
-Omit `work_item_id` from `POST /api/v1/claims` to claim next. Candidate selection and lease creation execute in one SQLite transaction; clients must not list candidates and then attempt a separate specific claim. Renew, release, and event requests must carry the positive `fencing_token` returned by the claim.
+The SQLite-only generic tracker API for numeric work items, claims, leases and machines has been removed. Runners use the organization- and project-scoped native APIs below. Runner projects must be mapped to Hub-native projects or discovered from the enrolled identity.
 
 ## Issue archive
 
@@ -1403,7 +1475,7 @@ events require worker scope. Instance administrators can perform these operation
 | `GET /` | Project profile, states, transitions and readiness policy |
 | `POST /work-items` | `idempotency_key`, `title`, full `body`, configured `state`, optional `type` (`bug` or `change_request`), `report_context` (`url`, `app_build`, `browser`, `os`, `viewport`, `captured_at`; bounded single-line strings, unknown keys refused), `priority`, `labels`, `assignees`, import `provenance` |
 | `POST /work-items` (scheduled reporter evidence) | `idempotency_key`, `scheduled_validation` with `repository`, `run_id`, `run_attempt`, canonical `run_url`, pinned `head_sha`, and `conclusion: success`, `failure`, or `skipped`; no issue fields |
-| `GET /work-items` | Paged issues; optional exact `type` (`bug` or `change_request`); repeatable exact `state`, `label`, `assignee`, `priority` filters (OR within a dimension, AND across dimensions; at most 32 values and 4096 bytes per dimension). `q` matches title, project name or ID plus `#number`, and labels; without `include=work`, it also matches body. `include=work` adds compact body-free items, bounded current open selection, and complete-filter lane/running totals independent of cursor. `include=board` reads indexed lane pages with attempt/change card summaries and maintained scope totals; `include=summary` provides the byte-bounded MCP list projection with explicit detail omissions and continuation; it cannot be combined with `work` |
+| `GET /work-items` | Paged issues with complete bodies within a 256 KiB page budget; an item that cannot fit alone keeps `body` in `omitted_fields`, and `linked_source`, `external_references` and `change` are left to the item read; optional exact `type` (`bug` or `change_request`); repeatable exact `state`, `label`, `assignee`, `priority` filters (OR within a dimension, AND across dimensions; at most 32 values and 4096 bytes per dimension; a `label` or `assignee` value over 512 bytes is refused with `invalid_request`). `q` matches title, project name or ID plus `#number`, and labels; without `include=work`, it also matches body. `include=work` adds compact body-free items, bounded current open selection, and complete-filter lane/running totals independent of cursor. `include=board` reads indexed lane pages with attempt/change card summaries and maintained scope totals; `include=summary` provides the byte-bounded MCP list projection with explicit detail omissions and continuation; it cannot be combined with `work` |
 | `GET /work-items/export` | Full stored work items and comments; repeatable `state` and `label` filters, `open`, `archived`, signed `cursor` and `limit` (default/max 500). OR within state/label, AND across dimensions, default excludes archived items. A 16 MiB page budget preserves full item content; `total`, `truncated`, `next_cursor`, `generated_at` and `freshness` report continuation and observation. Uses existing read scope and project grants; never refreshes linked sources |
 | `GET /work-items/{id}` | Full content, immutable scope, revision, authenticated author, import provenance, dependencies and optional external references |
 | `PATCH /work-items/{id}` | `idempotency_key`, `expected_revision`, supplied `type`, `title`, `body`, `priority`, `labels` or `assignees` |
@@ -1440,9 +1512,10 @@ reviews the returned candidates, using supported reads such as `work_item` and
 `work_comments` when needed, and explicitly decides whether they concern the
 same problem. When filing is already authorized and the evidence clearly
 establishes a distinct problem, proceed without another human question: repeat
-`file_issue` with the same `request_id` and unchanged content, the
-`challenge_token`, and `not_duplicate_of` containing the challenged issue
-numbers. The new issue links those matches as related. For an existing problem,
+`file_issue` with the same `request_id`, unchanged content and the
+`challenge_token`, optionally passing `not_duplicate_of` for dismissed
+candidate numbers (which creates no link) and `related_to` only for specific
+challenged candidates to link as related. For an existing problem,
 use the existing issue and comment on its returned `work_item_id` within the
 caller's authorization instead of creating a duplicate. Ask the human only
 when overlap is genuinely ambiguous, a product decision is needed, or the
@@ -1507,24 +1580,42 @@ are generated from names, unique within their scope, and editable by owners
 and admins in settings; earlier slugs remain reserved. The same links are
 returned by MCP, which accepts readable issue URLs as scoped issue references.
 Non-hosted Hubs have no configured public URL
-or conversation app and return an empty string. Replayed mutations and historical
-work-item versions project the link using the serving Hub's current configuration;
-the URL is not immutable content.
+or conversation app and return an empty string. Native issue mutation receipts
+retain the link in their returned representation; identical retries replay those
+bytes. Current issue reads and historical work-item versions project the link
+using the serving Hub's current configuration. The URL does not establish source
+identity.
 
 Collaboration mutations return the committed representation with status 200,
-including identical retries. Idempotency keys are scoped to the authenticated
+including identical retries. Native issue mutation responses declare
+`dependencies`, `blockers`, `dependents`, `related`, `dependency_ready`,
+`blocked_reason` and `unblocks_reason` in `omitted_fields`; their empty arrays,
+absent related list and zero-value readiness/reasons are omitted context, not
+authoritative relationship facts. Read authorized issue relationships for those
+facts. The canonical issue version and relationship mutation remain complete.
+Idempotency keys are scoped to the authenticated
 principal, organization and operation/resource. Reusing a key with different
 content returns 409 `idempotency_conflict`. REST mutation receipts outside
-conversation routes are retained for 24 hours; a retry with the same key after
-that is processed as a new request. Concurrent edits return 409
+conversation routes retain response payloads for 24 hours. An expired or unsafe
+legacy issue response returns 410 `idempotency_expired`: the command completed,
+its stored response is unavailable, and the command will not be repeated.
+Its committed result, original receipt bytes and request hash remain intact.
+Fact-empty legacy issue responses may replay unchanged without omission metadata
+when their typed issue identity and shape validate, all relationship collections
+are empty or absent, readiness is false or absent, and both reasons are empty or
+absent. Unknown, malformed, contradictory or relationship-bearing legacy issue
+responses fail closed after current authorization and input-hash checks. Comment
+and duplicate-challenge replay contracts are unchanged. Concurrent edits return 409
 `revision_conflict` with `current_revision`. Revisions, event sequences and fencing
 tokens are decimal strings on the wire. Mutations, their saved content versions,
-history and retry result commit in one SQLite transaction. Ordinary clients cannot
+history and retry result commit in one PostgreSQL transaction. Ordinary clients cannot
 update or delete history.
 
 Titles are limited to 500 bytes, bodies to 256 KiB, comments to 64 KiB, and requests
 to 1 MiB. There are at most 100 labels and 100 assignees, each at most 200 bytes;
-priority ranges from 0 (urgent) to 3 (low). Empty label/assignee arrays clear them.
+the byte limit applies to values a write adds, so an edit may keep a longer label
+stored before the limit. Labels and assignees over 512 bytes stay on the item but
+are not indexed for filtering. Priority ranges from 0 (urgent) to 3 (low). Empty label/assignee arrays clear them.
 Unknown request fields and unsupported query parameters fail validation.
 Workflow reasons are `user_requested`, `worker_progress`, `validator_rework` and
 `dependency_ready`.
@@ -1534,13 +1625,7 @@ forward the lane ledger's reason as readable text through this field.
 Release reasons are `completed`, `cancelled`, `failed`, `released`,
 `work_item_hydration_failed` and `work_item_identity_missing`.
 
-Ordinary native work-item lists accept `q` (`query` on MCP `work_list`) for ranked
-full-text search of titles, bodies and comments. Search terms use stemming and
-prefix matching and combine with OR. Documents matching more distinct query
-terms rank first, followed by BM25 relevance and the ordinary
-list order. Legacy substring matches of titles, bodies, labels and identifiers
-remain included. Each search hit includes a short `snippet`; full-text matches are marked
-by brackets. Search composes with the existing exact filters.
+Ordinary native work-item lists accept `q` (`query` on MCP `work_list`) for full-text search of issue titles and descriptions, open and closed. Search words use English stemming and prefix matching and combine with OR; comments, labels and substrings inside words are not searched. An exact issue number (`42` or `project#42`) is listed first, then matches by relevance (title words weigh more and count each occurrence; a description word counts once), then newest issue first. A search that does not finish within the server's search budget answers `503 service_unavailable` with `Retry-After`; retry the request. One request covers every issue of a project up to a safety ceiling of 2,500 issues, above every current project. Only beyond the ceiling does a page end early, with a `next_cursor` that continues with the next 2,500 older issues; keep following `next_cursor` until it is absent. Each search hit includes a short `snippet`; matches are marked by brackets. Search composes with the existing exact filters. `fingerprint` is an exact lookup across every issue in the project: an issue matches when its description, or one of its comments, carries a `detent-origin` stamp with that fingerprint or is a stamped report whose defect evidence (failing test, migration collision or Go diagnostic) has that fingerprint. With `q`, it narrows the text matches.
 
 `created_after` and `updated_after` are inclusive RFC3339 timestamp bounds;
 `created_before` is exclusive. Combine created bounds to select one day. Offsets
@@ -1559,11 +1644,13 @@ group items in configured workflow state order. Within nonterminal states,
 priority sorts first, then `last_activity_at` newest first; terminal states use
 activity alone. Missing priorities and activity sort last, and identifiers break
 ties. The first page retains matching item identities and SQL sort keys for the
-cursor's lifetime, including relevance scores and matched snippets for searches,
+cursor's lifetime, including the search window position for searches,
 so concurrent changes to state, priority, activity or filters
 cannot skip or repeat those items. New items appear in a fresh query. Each page
 loads current item details, so this is not a transactional export snapshot;
 a consistent export still requires a quiescent owner backup.
+
+For GitHub-compatible project work lists, the final authorization snapshot omits items that changed, were deleted or archived, or are no longer visible during content hydration. The response sets `partial` when it omits these items. The cursor has already advanced past them, so continuing the same list does not revisit them. Restart the list or fetch a known item directly to obtain its current state.
 
 MCP `work_list` accepts `include: ["summary"]` for a compact lane scan. Each
 item contains exactly `identifier`, `number`, `state`, `priority`, `title`,
@@ -1674,7 +1761,10 @@ They accept `state=open|resolved` (default `open`), an RFC3339 `since`, and
 `cursor`/`limit` paging (at most 100 findings). `since` includes findings seen
 or resolved at or after that time. The response includes `items`, an optional
 `next_cursor`, and the tenant detector's `last_tick_at` (null before its first
-successful evaluation).
+successful evaluation). Pages examine a bounded sequence window before applying
+filters, so a page may contain fewer than `limit` findings or no findings and
+still have a `next_cursor`. Continue until `next_cursor` is absent to exhaust
+the matching findings.
 The HTTP endpoint additionally accepts `state=all`: open findings are always
 included, while `since` filters only resolved findings. Live consumers can share
 one read for open findings and recent resolutions.
@@ -1726,7 +1816,13 @@ With `native_runtime_evidence`, `GET /work-items/{item}/runtime` selects the
 latest fenced attempt or an exact `native_attempt_id` (typed native ID) or
 positive `attempt_id` (recorded local attempt ID). Selectors are mutually
 exclusive and ownership is scoped to the item and current project grant;
-ambiguous local IDs require the native selector. An absent selected attempt
+ambiguous local IDs require the native selector. The Hub records the local
+correlation from an accepted authenticated runtime observation, or from a
+verified execution import. Receipts expose this optional `local_attempt_id`
+independently of their latest runtime observation. Use `native_attempt_id` for
+attempts whose correlation was not recorded. Numeric absence or uniqueness is
+reported only when all retained attempts for the item have recorded correlation
+coverage; unknown historical coverage returns native-selector guidance. An absent selected attempt
 returns not found. An item with no recorded attempt returns explicit unavailable
 evidence. Older deployments return unsupported availability separately from
 grant denial.
@@ -1837,6 +1933,13 @@ inventory page. `work.lanes` contains state, total and observed running counts
 for the same authorized project and server filters, independent of the cursor.
 Running counts require a recorded running attempt with a current unreleased
 lease; In Progress membership is not evidence of a live worker.
+Lane counts are returned for unfiltered requests and for every combination of
+`state`, `label`, `assignee`, `type`, `priority`, `verification`, `created_by`,
+`open`, `archived` and the `created_after`, `created_before`, `updated_after`,
+`completed_from` and `completed_to` bounds; they equal the per-state totals of the unpaged filtered list under the
+viewer's visibility. `work.lanes` is `null` while the board projection is pending
+and for full-text search (`q`) or `fingerprint` requests, whose matches are
+answered only within the search budget; unknown counts are never reported as zero.
 `work.as_of` is the server observation time. `work.items` selects at most the
 requested page limit of nonterminal items, ordered by live attempt, dispatchable
 state and descending issue number. `work.truncated` marks additional open items;
@@ -1908,10 +2011,9 @@ and Echo route template, with IDs and query strings removed. Each row includes
 estimates from merged power-of-two microsecond histograms, bounded by the
 observed maximum; they are not averages of minute percentiles.
 
-Each tenant Hub aggregates requests in memory and flushes every minute to
-`<tenant-database-path>.metrics.sqlite`, using a separate SQLite connection and
-Goose schema. Minute rows retain caller, route, status class and latency for
-14 days. Neither the shared entry nor the host aggregates tenant metrics.
+The Hub aggregates requests in memory and flushes bounded batches to the shared
+PostgreSQL request-metrics owner. Tenant-scoped minute rows retain caller,
+route, status class and latency for 14 days.
 
 The same flush folds requests into hourly rows per route template and status
 class, retained for 90 days. With `window=<duration>` (1h to 2160h) the
@@ -1970,6 +2072,8 @@ project; Cloud Reports uses the same project read. Windows are half-open and
 population reads are bounded to 1,000 records per source. Clipping sets
 `quality.partial`, lists `quality_complete_population`, and leaves percentages
 null. A zero denominator also yields null rather than a measured zero.
+
+`GET /api/v2/organizations/{organization}/reports/options` answers `422` with code `report_population_too_large` and no options when the selected projects and range exceed the bounded report population or facet limit; narrow the range or projects instead of retrying, while storage failures remain `503`.
 
 `rework_percent` counts unique work items returned before landing by a review
 request or a Rework transition, divided by unique items worked in the window.
@@ -2226,7 +2330,7 @@ workspace paths, provider session state, manifest contents, source, diffs, raw
 transcripts, storage credentials, signed URLs or artifact bytes through handoffs.
 
 A `git_ref` checkpoint names work the runner pushed to the project's own Git
-remote (INV-17): a commit whose parent is the item branch head and whose tree
+remote: a commit whose parent is the item branch head and whose tree
 holds every uncommitted change, force-pushed with plain `git push` to
 `refs/detent/checkpoints/<work_item_id>`. The item branch is never rewritten,
 the ref raises no branch push event, and Hub stores only the reference. Runners
@@ -2254,11 +2358,15 @@ recovery blocker rather than Human Review readiness.
 current immutable version, retained-source availability, execution quiescence,
 selected destination and eligible destination runners. Runtime and explanation
 reads, including MCP `explain_item`, include the same recovery facts.
+Destination candidates are scoped to the project and read in pages of at most
+32 runners. When `destinations_next` is present, pass it as `destinations_after`
+on the next GET; continue even if a page has no eligible destinations. An absent
+cursor ends the list. Source identity and revision must still match across pages.
 `POST /work-items/{item}/source-recovery` and MCP `transfer_item` require work-write
 and runner-administration authority, a command request identity, the expected
 issue revision and exact `version_id`. The selected `destination_runner_id` is
 recorded and audited but no longer routes claims: any eligible runner restores
-the source. The command and its read are retired with INV-17 source transfer.
+the source. The [INV-17 migration](invariants.md#inv-17--hub-owned-assignment-and-retained-item-worktrees) retires the command and its read.
 The command records an issue edit and reuses dispatch generation without changing
 workflow lanes, human/delivery holds, Change versions, validation or reviews.
 
@@ -2678,6 +2786,10 @@ than trusting a stale worker checkpoint to identify the current version.
 
 ### Publish a prepared release-pick PR
 
+These endpoints serve only projects whose release delivery is configured as
+GitHub pull requests. Projects without pull requests, this repository
+included, release-pick with `scripts/release-pick.sh` as signed direct pushes.
+
 `POST /work-items/{delivery}/release-pick/publication`, native client
 `PublishReleasePick`, and operator MCP `publish_release_pick` publish through the
 project's configured GitHub transport. They use the same project write and
@@ -2829,9 +2941,9 @@ fetches, proxies or stores artifact bytes.
 
 `detent artifacts --artifact-config service.json serve` runs the portable
 authorization and download service. It runs independently of execution runners,
-behind a TLS reverse proxy on a configured loopback port, with a private SQLite
-catalog under single-owner instance locking. Never put the catalog on NFS/SMB or
-open it from two processes. Example [service configuration](examples/artifacts/service.json),
+behind a TLS reverse proxy on a configured loopback port. Its authenticated
+Hub-backed catalog owns reservations, retention, deletion and history in
+PostgreSQL. Example [service configuration](examples/artifacts/service.json),
 [systemd unit](examples/artifacts/detent-artifacts.service) and
 [Caddy configuration](examples/artifacts/Caddyfile) describe a Linux
 installation using an existing private bucket; their numeric values are finite
@@ -3062,7 +3174,7 @@ the issue, attempt, Change, diff, conversation and revision endpoints return
 contains organization, project and work-item identities, a decimal-string
 `revision`, `section_id`, compressed SHA-256, compressed and uncompressed byte
 sizes, `codec`, `schema_version` and an authorized same-origin `access_path`.
-`current` contains the current SQLite metadata. Hot reads retain their existing
+`current` contains the current PostgreSQL metadata. Hot reads retain their existing
 response shape. Agent reads without this header retain their existing contract.
 
 The archive producer publishes a complete revision in `issue_archive_sections`
@@ -3079,7 +3191,7 @@ section includes `attempts`, an array of timeline run summaries using the
 attempt schema, without full runtime detail. The issue and issue-revision
 sections never contain dependencies, blockers, dependents, related issues or
 viewer-filtered reason fields. Those fields come only from current authorized
-SQLite reads. Comments and timeline events also remain SQLite reads.
+PostgreSQL reads. Comments and timeline events also remain PostgreSQL reads.
 
 Section access requires the descriptor's `section` and `revision` query
 parameters. A digest-only request cannot access an object published in this
@@ -3146,41 +3258,13 @@ nonterminal-to-terminal transition time; terminal-to-terminal moves and late
 comments do not restart the clock, and reopening clears it. Work without a
 trustworthy terminal time stays live.
 
-The sweep uploads bounded, single-member gzip sections and publishes an immutable
-issue root last, then rechecks the issue revision and conversation sequence before
-committing its archive pointer. Detail retirement resumes in transactions of at
-most 500 rows. The issue, comments, factual timeline, replay receipts and recovery
-identities remain in SQLite. Viewer-filtered issue revisions and private
-conversations also remain in SQLite. Shared message ranges and historical comment
-revisions load through the bounded archive reader, with existing content objects
-referenced without downloading their payloads. Active leases, unfinished
-executions, queued messages, pending questions and unresolved Changes prevent
-archival. A reopened issue is never retired by an earlier publication.
+The sweep uploads bounded, single-member gzip sections and publishes an immutable issue root last, then rechecks the issue revision and conversation sequence before committing its archive pointer. Detail retirement resumes in transactions of at most 500 rows. The issue, comments, factual timeline, replay receipts and recovery identities remain in PostgreSQL. Viewer-filtered issue revisions and private conversations also remain in PostgreSQL. Shared message ranges and historical comment revisions load through the bounded archive reader, with existing content objects referenced without downloading their payloads. Active leases, unfinished executions, queued messages, pending questions and unresolved Changes prevent archival. A reopened issue is never retired by an earlier publication.
 
-Closed-work event compaction requires a committed archive; the board visibility
-flag and a separate age cutoff do not authorize it. Standalone conversations
-retain their 30-day settled-event policy. Live streaming deltas and completed turn
-batch receipts retain their existing compaction behavior. Original archived run
-events remain retrievable while browser timelines read their retained SQLite
-facts, independently of object storage availability.
+Work-item history remains immutable in PostgreSQL. History pages omit activity spans on every read and include the `activity_spans_omitted_read_with_board_session_history` coverage note; authorized callers retrieve those spans through board session history. Canonical archived run payloads remain unchanged. Work-item history pages do not carry a `compaction` summary, and their cursors do not expire because of compaction. Ordinary collaboration updates and deletions remain rejected.
 
-History pages and conversation snapshots carry an optional `compaction` summary
-with removed event counts by type, retained event count, removed payload bytes,
-last removed sequence, compacted activity event count and compaction time. Existing history cursors invalidate
-when their aggregate is compacted and instruct the reader to restart. Conversation
-SSE cursors behind a removed event receive `closed` with `cursor_expired`; clients
-fetch the current snapshot and resume from its cursor. Open work streams retain
-all events and their existing cursors. Ordinary collaboration updates and
-deletions remain rejected; retention replaces and restores the deletion and update
-triggers within its transaction, so a failed batch rolls back rows and enforcement.
+Standalone conversation snapshots retain their optional `compaction` summary and the 30-day settled-event policy. The summary records removed event counts by type, retained event count, removed payload bytes, last removed sequence and compaction time. Live streaming deltas remain protected. A conversation SSE cursor behind a removed event receives `closed` with `cursor_expired`; clients fetch the current snapshot and resume from its cursor. Conversation compaction prepares archive content outside the write transaction, then rechecks current metadata and atomically commits the summary, archive references and event removal. A failed write rolls back that publication and removal.
 
-The first compaction records database and event-table sizes in the existing
-maintenance record and marks space reclamation pending. The online diff-body
-owner never invokes VACUUM: a quiet hour does not make VACUUM safe for tenant
-health checks. Reclaim space through offline operator maintenance after the
-first compaction has finished, with the tenant Hub quiesced and the database
-ownership lock held. Later compaction frees pages for reuse without requesting another first-pass
-VACUUM.
+There is no SQLite database-size baseline or offline VACUUM step in the PostgreSQL retention workflow.
 
 Privileged scoped purge is not a supported operation.
 The supported full-instance restore revokes copied credentials and releases leases;
@@ -3438,6 +3522,10 @@ transaction; any later explicit source action keeps its own write authorization.
 
 ### Trusted scheduled CI imports
 
+This import serves only projects that run CI in GitHub Actions. Projects that
+validate locally, this repository included, run no CI in Actions and report
+through Detent's direct scheduled reporter.
+
 A native project's approved repository workflow may delegate admission of new
 GitHub Actions repair reports through its existing **Scheduled CI repair
 contract**. Before its five required subsections, the section must contain this
@@ -3514,7 +3602,7 @@ automatic recovery requires both plus the approved project policy.
 
 ### Archived detail sections
 
-Deep API and MCP reads use one Hub section resolver. SQLite selects an
+Deep API and MCP reads use one Hub section resolver. The PostgreSQL owner selects an
 organization/project/work-item reference from `native_archive_sections` and the
 attachment catalog; a caller cannot supply an object key or download URL. The
 Hub reads through the tenant's inherited Cloud Entry channel. Entry owns storage
@@ -3526,14 +3614,12 @@ explicit `archive` availability result instead of an empty successful history.
 
 A schema-1 section has `schema_version`, `organization_id`, `project_id`,
 `work_item_id`, `section_id` and `tables`. Each table has `name`, `columns` and
-`rows`. Columns start with `rowid`, followed by the current SQLite columns in
-schema order, including generated columns. Rows contain JSON scalar SQL values.
-Only the run, Change, revision, history or conversation tables permitted for that section
-are accepted; organization, project, item and parent identities must match the
-catalog. The resolver overlays these records on a read-only SQLite snapshot.
-Primary keys identify payload stubs; original row IDs remain ordering anchors.
+`rows`. Historical sections retain their source column names and scalar values
+as verified import data. Serving reads use typed PostgreSQL history owners and
+object references. Only tables permitted for the section are accepted;
+organization, project, item and parent identities must match the catalog.
 Current issue visibility, relationship filtering and conversation authorization
-continue to use live SQLite records.
+come from PostgreSQL.
 
 The archive publisher retains run identities, diff headers, Change version and
 evidence identities, and conversation/message identities needed by existing
@@ -3554,13 +3640,10 @@ owner/admin browser session. Filtered principals
 receive the normal authorized fields without a raw section URL. URL presentation
 does not change a native pagination cursor's scope.
 
-Issue lists, run summaries, comments and factual timeline projections stay in SQLite.
+Issue lists, run summaries, comments and factual timeline projections stay in PostgreSQL.
 Full history pages can resolve a history section using the original event sequences;
 continuations cross section boundaries without returning retired payload stubs.
-Issue/comment search retains its existing FTS index and bounded matched snippets;
-its external-content view reads canonical issue and comment bodies. The document
-identity table contains no second body copy. Archived tool output and logs are
-not indexed.
+Work search reads a generated full-text column on the per-issue page projection; there is no separate text index or body copy. Comments, archived tool output and logs are not text-indexed; fingerprints carried by stamped issues and comments are kept as hashed keys in a small typed table.
 
 ## AI credit transaction reads
 

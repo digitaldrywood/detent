@@ -24,6 +24,45 @@ if [ -z "$previous" ]; then
 fi
 base="$(git merge-base "refs/remotes/origin/$previous" "$sha")"
 repository="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
+scope=full
+creators="${DETENT_RELEASE_STATUS_CREATORS_JSON:-$(gh variable get DETENT_RELEASE_STATUS_CREATORS_JSON --repo "$repository" 2>/dev/null || true)}"
+if [ -n "${DETENT_AUDIT_BASE:-}" ]; then
+  override="$(git rev-parse --verify "${DETENT_AUDIT_BASE}^{commit}")"
+  if ! git merge-base --is-ancestor "$base" "$override" || ! git merge-base --is-ancestor "$override" "$sha" || [ "$override" = "$sha" ]; then
+    echo "DETENT_AUDIT_BASE must be a strict ancestor of $branch inside the series." >&2
+    exit 1
+  fi
+  if ! gh api "repos/$repository/commits/$override/statuses?per_page=100" |
+    jq -e --argjson creators "${creators:-[]}" 'any(.[]; .context == "release-security-audit" and (.creator.login as $login | $creators | index($login)) != null)' > /dev/null; then
+    echo "DETENT_AUDIT_BASE $override has no release-security-audit status from an allowlisted creator." >&2
+    exit 1
+  fi
+  base="$override"
+  scope=delta
+elif [ -n "$creators" ] && [ "$sha" != "$base" ]; then
+  for candidate in $(git rev-list --first-parent --max-count=100 "$sha^" "^$base"); do
+    if gh api "repos/$repository/commits/$candidate/statuses?per_page=100" |
+      jq -e --argjson creators "$creators" 'any(.[]; .context == "release-security-audit" and (.creator.login as $login | $creators | index($login)) != null)' > /dev/null; then
+      base="$candidate"
+      scope=delta
+      break
+    fi
+  done
+fi
+filed=""
+if [ "$scope" = delta ]; then
+  base_state="$(gh api "repos/$repository/commits/$base/statuses?per_page=100" |
+    jq -r --argjson creators "${creators:-[]}" '[.[] | select(.context == "release-security-audit" and (.creator.login as $login | $creators | index($login)) != null)] | max_by(.id) | .state')"
+  if [ "$base_state" != success ]; then
+    filed="${DETENT_AUDIT_FILED:-}"
+    if [[ ! "$filed" =~ ^#?[0-9]+(,#?[0-9]+)*$ ]]; then
+      echo "The audit base ${base:0:7} failed its audit; set DETENT_AUDIT_FILED to the issues that track its unresolved findings (for example #1939,#1959)." >&2
+      exit 1
+    fi
+  fi
+fi
+echo "Audit scope: $scope ${base:0:7}..${sha:0:7}${filed:+; base findings filed in $filed}"
+backend="${DETENT_AUDIT_BACKEND:-claude}"
 mkdir -p "$root/tmp"
 output_dir="$(mktemp -d "$root/tmp/release-audit.XXXXXX")"
 worktree="$output_dir/source"
@@ -37,12 +76,67 @@ git worktree add --detach "$worktree" "$sha"
 prompt="$(cat "$script_dir/release-audit-prompt.md")"
 prompt="${prompt//\{BASE\}/$base}"
 prompt="${prompt//\{HEAD\}/$sha}"
-echo "Audit output: $output_dir/codex.log"
+echo "Audit backend: $backend"
 echo "Audit findings: $findings"
-if ! codex exec --sandbox read-only -C "$worktree" -o "$last_message" "$prompt" < /dev/null > "$output_dir/codex.log" 2>&1; then
-  echo "Codex failed; no audit status posted. See $output_dir/codex.log" >&2
-  exit 1
-fi
+case "$backend" in
+  claude)
+    model="${DETENT_AUDIT_MODEL:-opus}"
+    events="$output_dir/claude-result.json"
+    schema='{"type":"object","additionalProperties":false,"required":["verdict","findings"],"properties":{"verdict":{"type":"string","enum":["pass","fail"]},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["file","line","severity","summary"],"properties":{"file":{"type":"string","minLength":1},"line":{"type":"integer","minimum":1},"severity":{"type":"string","enum":["p1","p2","p3"]},"summary":{"type":"string","minLength":1}}}}}}'
+    echo "Audit output: $output_dir/claude.log"
+    echo "Audit result: $events"
+    if ! (cd "$worktree" && claude -p --model "$model" --effort max --permission-mode dontAsk --allowedTools "Read,Grep,Glob,Bash(git:*),Bash(rg:*),Bash(sed:*),Bash(awk:*),Bash(wc:*),Bash(ls:*),Bash(head:*),Bash(tail:*),Bash(find:*)" --disallowedTools "Edit,Write,NotebookEdit" --output-format json --json-schema "$schema" "$prompt" < /dev/null > "$events" 2> "$output_dir/claude.log"); then
+      echo "Claude failed; no audit status posted. See $output_dir/claude.log" >&2
+      exit 1
+    fi
+    if ! jq -er '
+      if type != "object" or .type != "result" or .subtype != "success" or (.is_error == true) then
+        error("failed audit")
+      elif (.structured_output | type) == "object" then
+        .structured_output
+      else
+        error("missing structured_output")
+      end
+    ' "$events" > "$last_message"; then
+      echo "Invalid Claude audit result; no audit status posted. See $events" >&2
+      exit 1
+    fi
+    ;;
+  codex)
+    model="${DETENT_AUDIT_MODEL:-gpt-6.1-terra}"
+    events="$output_dir/codex-events.jsonl"
+    echo "Audit output: $output_dir/codex.log"
+    echo "Audit events: $events"
+    if ! codex exec -m "$model" -c model_reasoning_effort="max" --sandbox read-only -C "$worktree" --json -o "$output_dir/codex-last-message.json" "$prompt" < /dev/null > "$events" 2> "$output_dir/codex.log"; then
+      echo "Codex failed; no audit status posted. See $output_dir/codex.log" >&2
+      exit 1
+    fi
+    if ! jq -ner '
+      reduce inputs as $event (
+        {started: false, completed: false, message: null};
+        if ($event | type) != "object" then error("invalid event")
+        elif $event.type == "turn.started" then
+          if .started then error("multiple turns") else .started = true end
+        elif $event.type == "turn.failed" or $event.type == "error" then error("failed audit")
+        elif $event.type == "turn.completed" then
+          if .started and (.completed | not) then .completed = true else error("unexpected completion") end
+        elif $event.type == "item.completed" and $event.item.type == "agent_message" then
+          if (.started | not) or .completed or ($event.item.text | type) != "string" then error("invalid agent message")
+          elif ($event.item.text | test("\\S")) then .message = $event.item.text
+          else . end
+        else . end
+      )
+      | if .completed and .message != null then .message else error("missing completed audit message") end
+    ' "$events" > "$last_message"; then
+      echo "Invalid audit event stream; no audit status posted. See $events" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "Unsupported DETENT_AUDIT_BACKEND=$backend (expected claude or codex)." >&2
+    exit 1
+    ;;
+esac
 if ! jq -se '
   length == 1 and (.[0] |
     type == "object" and (keys == ["findings", "verdict"]) and
@@ -62,10 +156,10 @@ fi
 jq . "$last_message" > "$findings"
 count="$(jq '[.findings[] | select(.severity == "p1" or .severity == "p2")] | length' "$findings")"
 state=success
-description="No P1/P2 findings (${base:0:7}..${sha:0:7})"
+description="No P1/P2 findings in $scope audit ${base:0:7}..${sha:0:7}${filed:+; base findings filed in $filed}"
 if [ "$count" -gt 0 ]; then
   state=failure
-  description="$count P1/P2 findings"
+  description="$count P1/P2 findings in $scope audit ${base:0:7}..${sha:0:7}"
 fi
 gh api -X POST "repos/$repository/statuses/$sha" -f context=release-security-audit -f state="$state" -f description="$description" > /dev/null
 echo "Posted release-security-audit=$state on $sha."
@@ -78,18 +172,8 @@ if ! gh api --paginate --slurp "repos/$repository/commits/$sha/status?per_page=1
     ([.[].statuses[] | select(.context == "scheduled-full-ci")] | max_by(.id) |
       .state == "success" and (.id | type == "number") and .id > 0)
   ' > /dev/null; then
-  echo "Waiting for the suite: no current scheduled-full-ci success on $sha; no finalize rerun."
+  echo "Waiting for local validation: no current scheduled-full-ci success on $sha; run scripts/release-validate-local.sh $branch."
   exit 0
 fi
-run_id="$(gh api "repos/$repository/actions/workflows/ci.yml/runs?branch=$branch&head_sha=$sha&status=completed&per_page=1" --jq '.workflow_runs[0].id // empty')"
-if [ -z "$run_id" ]; then
-  echo "No completed CI run for $branch at $sha; the next completed suite can tag."
-  exit 0
-fi
-job_id="$(gh api --paginate "repos/$repository/actions/runs/$run_id/jobs?filter=latest&per_page=100" --jq '.jobs[] | select(.name == "Finalize scheduled validation") | .id')"
-if [ -z "$job_id" ]; then
-  echo "CI run $run_id has no Finalize scheduled validation job; no job rerun."
-  exit 0
-fi
-gh run rerun "$run_id" --job "$job_id" --repo "$repository"
-echo "Reran Finalize scheduled validation job $job_id in CI run $run_id."
+gh workflow run release-finalize.yml --repo "$repository" --ref "$branch"
+echo "Dispatched release-finalize.yml on $branch."

@@ -2,10 +2,10 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,13 +15,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
-	configwatcher "github.com/digitaldrywood/detent/internal/config/watcher"
 	"github.com/digitaldrywood/detent/internal/instancelock"
-	"github.com/digitaldrywood/detent/internal/projectsettings"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
-	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -135,81 +131,59 @@ func TestLocalConfigurationEnrolledStartupRenewsCredentials(t *testing.T) {
 	}
 }
 
-func TestLocalConfigurationStartupAndReload(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "global.yaml")
-	workflow := filepath.Join(dir, "detent.yaml")
-	if err := os.WriteFile(workflow, []byte("workflow fixture"), 0600); err != nil {
-		t.Fatal(err)
+func TestProjectAdminCommandsRejectMissingProject(t *testing.T) {
+	t.Parallel()
+
+	configPath := "global.yaml"
+	read := withProjectCommandReadFixture(globalconfig.Config{Projects: []globalconfig.Project{{ID: "api"}, {ID: "web"}, {ID: "infra"}}})
+
+	var stderr bytes.Buffer
+	cmd := NewRootCommand(t.Context(), read, WithSignalFunc(func(context.Context, Signal) error {
+		t.Fatal("signal should not be emitted")
+		return nil
+	}))
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&stderr)
+	cmd.SetArgs([]string{"--config", configPath, "promote", "ap", "--priority", "1"})
+
+	err := cmd.Execute()
+	if err == nil {
+		t.Fatal("Execute() error = nil, want error")
 	}
-	cfg, err := globalconfig.DefaultAt(path)
-	if err != nil {
-		t.Fatal(err)
+	if !errors.Is(err, ErrProjectNotFound) {
+		t.Fatalf("Execute() error = %v, want %v", err, ErrProjectNotFound)
 	}
-	cfg.Projects = []globalconfig.Project{{ID: "one", Workflow: workflow, Workdir: dir, Weight: 4, Priority: 1}, {ID: "two", Workflow: workflow, Workdir: dir, Weight: 8, Priority: 2}}
-	if err := globalconfig.Write(path, cfg); err != nil {
-		t.Fatal(err)
+	if err.Error() != `project "ap" not found` {
+		t.Fatalf("error message = %q, want project not found", err.Error())
 	}
-	backend, err := store.Open(t.Context(), store.Config{Path: filepath.Join(dir, "detent.db")})
-	if err != nil {
-		t.Fatal(err)
+	hint, commands, ok := HintFor(err)
+	wantHint := "available: api, web, infra\ndid you mean \"api\"? see `detent config path`, then retry"
+	if !ok || hint != wantHint || !reflect.DeepEqual(commands, []string{"detent config path"}) {
+		t.Fatalf("project hint = %q, commands = %#v, present = %t", hint, commands, ok)
 	}
-	defer backend.Close()
-	initialSelection := config.ModelSelection{Preset: new("sol_first"), NormalModel: new("legacy-model")}
-	if _, err := backend.InitializeLocalConfiguration(t.Context(), cfg, &initialSelection); err != nil {
-		t.Fatal(err)
+
+	for _, want := range []string{"Hint: available: api, web, infra", "did you mean \"api\"? see `detent config path`, then retry"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("stderr missing %q:\n%s", want, stderr.String())
+		}
 	}
-	db := backend
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	first, err := initializeLocalConfiguration(t.Context(), db, cfg, logger)
-	if err != nil || len(first.Projects) != 2 || first.Projects[0].ID != "two" || first.Projects[0].ModelSelection.Model("normal") != "legacy-model" {
-		t.Fatalf("initial=%+v,%v", first.Projects, err)
-	}
-	rank, err := db.LocalProjectRank(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.LocalProjectRank(t.Context(), &projectsettings.RankChange{ExpectedRevision: rank.Revision, ProjectIDs: []tracker.ProjectID{"one", "two"}}); err != nil {
-		t.Fatal(err)
-	}
-	model, err := db.LocalModelSelection(t.Context(), "", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if model.Selection == nil {
-		t.Fatal("organization model selection is missing")
-	}
-	selection := *model.Selection
-	selection.NormalModel = new("db-model")
-	if _, err := db.LocalModelSelection(t.Context(), "", &projectsettings.ModelSelectionChange{ExpectedRevision: model.Revision, Selection: &selection}); err != nil {
-		t.Fatal(err)
-	}
-	restart, err := readLocalConfigurationFile(t.Context(), path)
-	if err != nil || len(restart.Projects) != 2 || restart.Projects[0].ID != "one" || restart.Projects[0].ModelSelection.Model("normal") != "db-model" {
-		t.Fatalf("restart=%+v,%v", restart.Projects, err)
-	}
-	manager := &globalReloadManager{}
-	reloader := &globalConfigReloader{current: first, manager: manager, settings: db, logger: logger}
-	reloader.handle(t.Context(), configwatcher.FileUpdate[globalconfig.Config]{Path: path})
-	if manager.calls != 1 || !reflect.DeepEqual(globalProjectIDs(reloader.current.Projects), []string{"one", "two"}) || manager.config.Projects[0].GlobalAgents.ModelSelection.Model("normal") != "db-model" {
-		t.Fatalf("reload=%+v,calls=%d", reloader.current.Projects, manager.calls)
-	}
-	if err := writeLocalConfigurationFile(path, restart); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(raw), "projects:") || strings.Contains(string(raw), "model_selection:") {
-		t.Fatalf("machine YAML contains project settings: %s", raw)
-	}
-	saved, err := readLocalConfigurationFile(t.Context(), path)
-	if err != nil || len(saved.Projects) != 2 || saved.Global.Agents.ModelSelection.Model("normal") != "db-model" {
-		t.Fatalf("saved=%+v,%v", saved.Projects, err)
-	}
-	candidate := globalProjectCandidates(saved.Projects)
-	if candidate[0].Rank != 0 || candidate[1].Rank != 1 {
-		t.Fatalf("ranks=%+v", candidate)
+}
+
+func withProjectCommandReadFixture(cfg globalconfig.Config) Option {
+	return func(opts *options) {
+		opts.resolvePath = func(string) (globalconfig.PathResolution, error) {
+			return globalconfig.PathResolution{Path: "global.yaml", Rule: globalconfig.PathRuleFlag}, nil
+		}
+		opts.readOrDefault = func(string) (globalconfig.Config, error) {
+			current := cfg
+			current.Projects = append([]globalconfig.Project(nil), cfg.Projects...)
+			return current, nil
+		}
+		opts.write = func(string, globalconfig.Config) error {
+			return errors.New("validation command attempted a configuration write")
+		}
+		opts.signal = func(context.Context, Signal) error {
+			return errors.New("validation command attempted a runtime signal")
+		}
 	}
 }

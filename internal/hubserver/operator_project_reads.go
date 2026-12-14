@@ -2,25 +2,57 @@ package hubserver
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/artifact"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 func (e hubProjectExecutor) read(ctx context.Context, call operatortool.Call) (operatortool.Result, error) {
-	ctx, cancel := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancel()
 	if operatortool.IsModelSelection(call.Name) {
 		return e.readModelSelection(ctx, call)
+	}
+	if call.Name == operatortool.GetProjectSpriteMetrics {
+		var args operatortool.ProjectSpriteMetricsArguments
+		if operatortool.DecodeProjectArguments(call.Arguments, &args) != nil || args.ProjectID == "" {
+			return operatortool.Result{}, operatortool.ErrInvalidArguments
+		}
+		ctx, err := operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: apikey.ScopeRead, ProjectID: args.ProjectID})
+		if err != nil {
+			return operatortool.Result{}, err
+		}
+		scope, err := e.projectScope(ctx)
+		if err != nil {
+			return operatortool.Result{}, err
+		}
+		scope.Project = tracker.ProjectID(args.ProjectID)
+		value, err := e.service.projectSpriteOps().ReadProjectSpriteMetrics(ctx, scope, args.Window)
+		if err != nil {
+			return operatortool.Result{}, projectToolError(err)
+		}
+		page := struct {
+			OrganizationID tracker.OrganizationID `json:"organization_id"`
+			ProjectID      tracker.ProjectID      `json:"project_id,omitempty"`
+			ObservedAt     time.Time              `json:"observed_at"`
+			Data           any                    `json:"data"`
+		}{scope.Organization, scope.Project, e.service.config.Clock().UTC(), value}
+		return hubProjectResult(page)
 	}
 	var r operatortool.ProjectReadRequest
 	if operatortool.DecodeProjectArguments(call.Arguments, &r) != nil {
@@ -37,41 +69,43 @@ func (e hubProjectExecutor) read(ctx context.Context, call operatortool.Call) (o
 	if err != nil {
 		return operatortool.Result{}, err
 	}
-	scope.project = tracker.ProjectID(r.ProjectID)
+	scope.Project = tracker.ProjectID(r.ProjectID)
 	s := e.service
 	var value any
 	switch call.Name {
 	case "list_projects":
 		value, err = s.operatorProjectList(ctx, scope, r)
 	case "get_native_project":
-		value, err = readNativeProject(ctx, s.database.reader, scope)
+		var record projectstore.Record
+		record, err = readHostedProject(ctx, s, scope, tenantstore.Reader.ProjectRecord)
+		if err == nil {
+			value, err = s.projectRecordNative(ctx, record)
+		}
 	case operatortool.GetSpritePool:
-		value, err = s.spritePoolResponse(ctx, scope)
+		value, err = s.projectSpriteOps().SpritePoolResponse(ctx, scope)
 	case operatortool.GetProjectSpriteAllocation:
-		value, err = readProjectSpriteAllocation(ctx, s.database.reader, scope)
+		value, err = s.projectSpriteOps().ReadProjectSpriteAllocation(ctx, scope)
 	case "get_onboarding":
 		value, err = s.projectOnboarding(ctx, scope)
 	case "get_git_hub_batch":
 		var view githubBatchView
-		view, err = s.projectGitHubBatch(ctx, scope)
+		view, err = s.githubImportService().ProjectBatch(ctx, scope)
 		if err == nil {
 			value, err = boundedProjectBatch(view, r)
 		}
 	case "get_project_integration":
-		value, err = s.projectIntegration(ctx, s.database.reader, scope)
+		value, err = s.projectIntegration(ctx, scope)
 	case "get_cutover_receipt":
 		value, err = s.readCutoverReceipt(ctx, scope)
-		if errors.Is(err, sql.ErrNoRows) {
-			if _, err = readNativeProject(ctx, s.database.reader, scope); err == nil {
-				err = &operatortool.RequestError{Code: "not_found", Message: "No cutover receipt exists for this project"}
-			}
+		if errors.Is(err, corestore.ErrNotFound) {
+			err = &operatortool.RequestError{Code: "not_found", Message: "No cutover receipt exists for this project"}
 		}
 	case "get_git_hub_import":
 		if r.ImportID == "" {
 			return operatortool.Result{}, operatortool.ErrInvalidArguments
 		}
 		var job GitHubImport
-		job, err = readGitHubImport(ctx, s.database.reader, scope, r.ImportID)
+		job, err = s.githubImportService().ReadImportRecord(ctx, scope, r.ImportID)
 		if job.LastError != "" {
 			job.LastError = "Import transport is unavailable"
 		}
@@ -79,18 +113,21 @@ func (e hubProjectExecutor) read(ctx context.Context, call operatortool.Call) (o
 	case "list_git_hub_import_records":
 		value, err = s.readProjectImportRecords(ctx, scope, r)
 	case "get_project_policy":
-		var policyScope string
-		policyScope, err = operatorPolicyScope(ctx, s.database.reader, scope, r.RepositoryPolicy)
+		var record projectstore.Metadata
+		record, err = readHostedProject(ctx, s, scope, tenantstore.Reader.ProjectMetadata)
+		if err == nil && r.RepositoryPolicy && (record.Core.Profile != "native" || record.Settings.CheckoutRepository == "") {
+			err = &operatortool.RequestError{Code: "invalid_request", Message: "Project has no linked repository policy; use repository_policy:false for its project policy"}
+		}
 		if err == nil {
 			var approval policy.Approval
-			approval, err = readProjectPolicyHistory(ctx, s.database.reader, policyScope, r.Limit, r.After, false)
+			approval, err = s.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)
 			if err == nil {
-				value, err = s.projectPolicyRead(ctx, s.database.reader, policyScope, approval, true)
+				value, err = s.tenantProjectPolicyRead(ctx, scope.Organization, scope.Project, approval, r.Limit, r.After)
 			}
 		}
 	case "project_secret_metadata":
 		var status projectSecretStatus
-		status, err = readSecretStatus(ctx, s.database.reader, scope)
+		status, err = s.readAccessSecretStatus(ctx, scope)
 		value = struct {
 			Metadata projectSecretStatus `json:"metadata"`
 			SetupURL string              `json:"setup_url"`
@@ -99,7 +136,7 @@ func (e hubProjectExecutor) read(ctx context.Context, call operatortool.Call) (o
 		value, err = s.projectRepositoryFreshness(ctx, scope)
 	case "project_setup":
 		if s.config.Hosted == nil {
-			return operatortool.Result{}, errProjectServiceUnavailable
+			return operatortool.Result{}, hubapi.ErrProjectServiceUnavailable
 		}
 		url := s.hostedPath("/settings/projects")
 		steps := []string{"Create or select a project", "Configure repository, provider credentials and runner in the authenticated browser", "Inspect onboarding and approve its exact policy"}
@@ -112,7 +149,7 @@ func (e hubProjectExecutor) read(ctx context.Context, call operatortool.Call) (o
 			Credentials string   `json:"credentials"`
 		}{url, steps, "Configure credentials in the existing browser setup form; tools never accept or return secret values"}
 	default:
-		return operatortool.Result{}, errProjectServiceUnavailable
+		return operatortool.Result{}, hubapi.ErrProjectServiceUnavailable
 	}
 	if err != nil {
 		return operatortool.Result{}, projectToolError(err)
@@ -124,11 +161,11 @@ func (e hubProjectExecutor) read(ctx context.Context, call operatortool.Call) (o
 		ProjectID      tracker.ProjectID      `json:"project_id,omitempty"`
 		ObservedAt     time.Time              `json:"observed_at"`
 		Data           any                    `json:"data"`
-	}{scope.organization, scope.project, s.config.now().UTC(), value}
+	}{scope.Organization, scope.Project, s.config.Clock().UTC(), value}
 	if call.Name == "get_project_policy" {
 		view, ok := value.(projectPolicyRead)
 		if !ok {
-			return operatortool.Result{}, errProjectServiceUnavailable
+			return operatortool.Result{}, hubapi.ErrProjectServiceUnavailable
 		}
 		page.Data = json.RawMessage(`{}`)
 		envelope, err := json.Marshal(page)
@@ -192,7 +229,7 @@ func boundedProjectPolicyHistory(approval projectPolicyRead, budget int) (projec
 		}
 	}
 	if len(raw) > budget {
-		return approval, errProjectServiceUnavailable
+		return approval, hubapi.ErrProjectServiceUnavailable
 	}
 	approval.History, approval.HistoryNext = nil, ""
 	for i, entry := range history {
@@ -209,7 +246,7 @@ func boundedProjectPolicyHistory(approval projectPolicyRead, budget int) (projec
 		}
 		if len(raw) > budget {
 			if i == 0 {
-				return approval, errProjectServiceUnavailable
+				return approval, hubapi.ErrProjectServiceUnavailable
 			}
 			approval.History = approval.History[:i]
 			approval.HistoryNext = previousNext
@@ -294,76 +331,156 @@ func boundedProjectBatch(view githubBatchView, request operatortool.ProjectReadR
 	return page, nil
 }
 
-func (s *Service) operatorProjectList(ctx context.Context, scope nativeScope, r operatortool.ProjectReadRequest) (operatorProjectPage, error) {
-	ctx, cancel := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancel()
-	ids := []string{}
-	if s.config.Hosted != nil {
-		projects, err := s.hostedReadableProjects(ctx, scope.credential)
-		if err != nil {
-			return operatorProjectPage{}, err
-		}
-		for _, project := range projects {
-			ids = append(ids, project.ID)
-		}
-		slices.Sort(ids)
-	} else {
-		rows, err := s.database.reader.QueryContext(ctx, "SELECT id FROM projects WHERE deleted_at IS NULL AND organization_id=? ORDER BY id", scope.organization)
-		if err != nil {
-			return operatorProjectPage{}, err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				return operatorProjectPage{}, err
-			}
-			ids = append(ids, id)
-		}
-		err = rows.Err()
-		if closeErr := rows.Close(); err == nil {
-			err = closeErr
-		}
-		if err != nil {
-			return operatorProjectPage{}, err
-		}
+func (s *Service) operatorProjectList(ctx context.Context, scope hubscope.NativeScope, r operatortool.ProjectReadRequest) (operatorProjectPage, error) {
+	if s.config.TenantRepository == nil {
+		return operatorProjectPage{}, operatortool.ErrServiceUnavailable
 	}
-	limit := r.Limit
+	return s.operatorProjectListHosted(ctx, scope, r)
+}
+
+func projectAccessFilter(credential hubapi.APICredential, project tracker.ProjectID, after tracker.ProjectID, limit int) accessstore.ProjectAccessFilter {
+	return hubauth.ProjectFilter(hubscope.AuthCredential(credential), project, after, limit)
+}
+
+func (s *Service) grantedAccessProjects(ctx context.Context, r accessstore.Reader, organization tracker.OrganizationID, credential hubapi.APICredential, projects []accessstore.ProjectAccess) ([]accessstore.ProjectAccess, error) {
+	if credential.EntryKey != nil || credential.HostedKeyKind != "service" {
+		return projects, nil
+	}
+	granted := make([]accessstore.ProjectAccess, 0, len(projects))
+	for _, project := range projects {
+		err := s.AuthorizeAccessScope(ctx, r, hubscope.NativeScope{Organization: organization, Project: project.ProjectID, Credential: credential}, false)
+		if errors.Is(err, accessstore.ErrDenied) || hubapi.IsNativeNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		granted = append(granted, project)
+	}
+	return granted, nil
+}
+
+func hostedSubject(credential hubapi.APICredential) string {
+	if credential.Hosted == nil || credential.EntryKey != nil && credential.EntryKey.Kind == "service" {
+		return ""
+	}
+	return credential.Hosted.Subject
+}
+
+func (s *Service) operatorProjectListHosted(ctx context.Context, scope hubscope.NativeScope, request operatortool.ProjectReadRequest) (operatorProjectPage, error) {
+	limit := request.Limit
 	if limit == 0 {
 		limit = 100
 	}
-	page := operatorProjectPage{Projects: []tracker.NativeProject{}}
-	for _, id := range ids {
-		if r.ProjectID != "" && id != r.ProjectID || id <= r.After {
-			continue
+	if limit < 1 || limit > 1000 {
+		return operatorProjectPage{}, corestore.ErrInvalidPage
+	}
+	filter := projectAccessFilter(scope.Credential, "", tracker.ProjectID(request.After), limit)
+	if request.ProjectID != "" {
+		filter.Only = tracker.ProjectID(request.ProjectID)
+	}
+	var rows []accessstore.ProjectAccess
+	var records []projectstore.Record
+	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
+		pageReader, ok := reader.(accessstore.ProjectAccessPageReader)
+		if !ok {
+			return hubapi.ErrProjectParticipants
 		}
-		if _, err := operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: apikey.ScopeRead, ProjectID: id}); err != nil {
-			continue
-		}
-		if len(page.Projects) == limit {
-			page.NextCursor = string(page.Projects[len(page.Projects)-1].ID)
-			break
-		}
-		scope.project = tracker.ProjectID(id)
-		p, err := readNativeProject(ctx, s.database.reader, scope)
+		var err error
+		rows, err = pageReader.ProjectAccessPage(ctx, filter)
 		if err != nil {
-			return page, err
+			return err
 		}
-		page.Projects = append(page.Projects, p)
+		count := len(rows)
+		if count > limit {
+			count = limit
+		}
+		records = make([]projectstore.Record, 0, count)
+		for _, row := range rows[:count] {
+			record, err := reader.ProjectRecord(ctx, row.ProjectID)
+			if err != nil {
+				return err
+			}
+			records = append(records, record)
+		}
+		return nil
+	})
+	if err != nil {
+		return operatorProjectPage{}, err
+	}
+	page := operatorProjectPage{Projects: make([]tracker.NativeProject, 0, len(records))}
+	for _, record := range records {
+		project, err := s.projectRecordNative(ctx, record)
+		if err != nil {
+			return operatorProjectPage{}, err
+		}
+		page.Projects = append(page.Projects, project)
+	}
+	if len(rows) > limit && len(page.Projects) > 0 {
+		page.NextCursor = string(page.Projects[len(page.Projects)-1].ID)
 	}
 	return page, nil
 }
-func (s *Service) readCutoverReceipt(ctx context.Context, scope nativeScope) (CutoverReceipt, error) {
-	ctx, cancel := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancel()
-	var raw string
-	var result CutoverReceipt
-	err := s.database.reader.QueryRowContext(ctx, "SELECT c.receipt_json FROM github_cutovers c JOIN projects p ON p.id=c.project_id WHERE p.organization_id=? AND p.id=?", scope.organization, scope.project).Scan(&raw)
-	if err != nil {
-		return result, err
+
+func readHostedProject[T any](ctx context.Context, s *Service, scope hubscope.NativeScope, read func(tenantstore.Reader, context.Context, tracker.ProjectID) (T, error)) (T, error) {
+	var record T
+	if s.config.TenantRepository == nil {
+		return record, operatortool.ErrServiceUnavailable
 	}
-	err = json.Unmarshal([]byte(raw), &result)
-	return result, err
+	filter := projectAccessFilter(scope.Credential, scope.Project, "", 1)
+	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
+		pageReader, ok := reader.(accessstore.ProjectAccessPageReader)
+		if !ok {
+			return hubapi.ErrProjectParticipants
+		}
+		rows, err := pageReader.ProjectAccessPage(ctx, filter)
+		if err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return corestore.ErrNotFound
+		}
+		record, err = read(reader, ctx, scope.Project)
+		return err
+	})
+	return record, hubapi.ProjectRecordError(err)
+}
+
+func (s *Service) readCutoverReceipt(ctx context.Context, scope hubscope.NativeScope) (CutoverReceipt, error) {
+	if s.config.TenantRepository == nil {
+		return CutoverReceipt{}, operatortool.ErrServiceUnavailable
+	}
+	var row postgres.CutoverReceipt
+	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
+			return err
+		}
+		if _, err := r.ProjectVersion(ctx, scope.Project); err != nil {
+			return hubapi.ProjectRecordError(err)
+		}
+		reader, ok := r.(postgres.CutoverReader)
+		if !ok {
+			return operatortool.ErrServiceUnavailable
+		}
+		var err error
+		row, err = reader.LatestProjectCutoverReceipt(ctx, postgres.LatestProjectCutoverReceiptInput{OrganizationID: scope.Organization, ProjectID: scope.Project})
+		return err
+	})
+	if err != nil {
+		return CutoverReceipt{}, err
+	}
+	raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization, PayloadObjectKey: row.ReceiptObjectKey, PayloadSHA256: row.ReceiptSha256, PayloadBytes: row.ReceiptBytes, PayloadContentBytes: row.ReceiptContentBytes})
+	if err != nil {
+		return CutoverReceipt{}, err
+	}
+	var result CutoverReceipt
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return CutoverReceipt{}, err
+	}
+	if row.OrganizationID != scope.Organization || row.ProjectID != scope.Project || result.Checkpoint != row.Checkpoint {
+		return CutoverReceipt{}, artifact.ErrIntegrity
+	}
+	return result, nil
 }
 
 type projectImportRecordPage struct {
@@ -371,14 +488,12 @@ type projectImportRecordPage struct {
 	NextCursor string               `json:"next_cursor,omitempty"`
 }
 
-func (s *Service) readProjectImportRecords(ctx context.Context, scope nativeScope, r operatortool.ProjectReadRequest) (projectImportRecordPage, error) {
-	ctx, cancel := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancel()
+func (s *Service) readProjectImportRecords(ctx context.Context, scope hubscope.NativeScope, r operatortool.ProjectReadRequest) (projectImportRecordPage, error) {
 	result := projectImportRecordPage{Records: []GitHubImportRecord{}}
 	if r.ImportID == "" {
 		return result, operatortool.ErrInvalidArguments
 	}
-	if _, err := readGitHubImport(ctx, s.database.reader, scope, r.ImportID); err != nil {
+	if _, err := s.githubImportService().ReadImportRecord(ctx, scope, r.ImportID); err != nil {
 		return result, err
 	}
 	after := int64(0)
@@ -393,81 +508,32 @@ func (s *Service) readProjectImportRecords(ctx context.Context, scope nativeScop
 	if limit == 0 {
 		limit = 100
 	}
-	rows, err := s.database.reader.QueryContext(ctx, "SELECT sequence,record_json,current_dependency FROM github_import_records WHERE import_id=? AND sequence>? ORDER BY sequence LIMIT ?", r.ImportID, after, limit+1)
+	rows, err := s.githubImportService().ListImportRecords(ctx, scope, r.ImportID, after, limit)
 	if err != nil {
 		return result, err
 	}
-	defer rows.Close()
 	var last int64
-	for rows.Next() {
-		var sequence int64
-		var raw string
-		var current bool
-		if err := rows.Scan(&sequence, &raw, &current); err != nil {
-			return result, err
-		}
-		if len(result.Records) == limit {
+	for index, row := range rows {
+		if index == limit {
 			result.NextCursor = strconv.FormatInt(last, 10)
 			break
 		}
-		var record GitHubImportRecord
-		if err := json.Unmarshal([]byte(raw), &record); err != nil {
+		record, err := s.githubImportService().DecodeImportRecord(ctx, row)
+		if err != nil {
 			return result, err
 		}
-		if record.Kind == "dependency" {
-			record.CurrentDependency = &current
-		}
 		result.Records = append(result.Records, record)
-		last = sequence
-	}
-	return result, rows.Err()
-}
-func (s *Service) projectRepositoryFreshness(ctx context.Context, scope nativeScope) (repositoryFreshnessResponse, error) {
-	integration, err := readProjectIntegration(ctx, s.database.reader, scope)
-	if err != nil {
-		return repositoryFreshnessResponse{}, err
-	}
-	result, err := s.database.repositoryFreshness(ctx, s.config.now(), s.config.ReconcileInterval)
-	if err != nil {
-		return result, err
-	}
-	result.Repositories = slices.DeleteFunc(result.Repositories, func(r RepositoryFreshness) bool { return r.ID != integration.RepositoryID })
-	result.Summary = RepositoryHealthSummary{Total: len(result.Repositories)}
-	for i := range result.Repositories {
-		r := &result.Repositories[i]
-		switch r.Status {
-		case "fresh":
-			result.Summary.Fresh++
-		case "stale":
-			result.Summary.Stale++
-		default:
-			result.Summary.Error++
-		}
-		if r.LastWebhookError != nil {
-			r.LastWebhookError.Message = "Repository sync is unavailable"
-		}
-		if r.LastReconcileError != nil {
-			r.LastReconcileError.Message = "Repository sync is unavailable"
-		}
+		last = row.Sequence
 	}
 	return result, nil
 }
-
-// Resolve legacy policy ownership through the authorized project binding, never
-// through a caller-selected owner/repository pair in the compatibility API.
-func operatorPolicyScope(ctx context.Context, query nativeQueryer, scope nativeScope, repository bool) (string, error) {
-	if !repository {
-		return string(scope.organization) + "/" + string(scope.project), nil
-	}
-	integration, err := readProjectIntegration(ctx, query, scope)
+func (s *Service) projectRepositoryFreshness(ctx context.Context, scope hubscope.NativeScope) (repositoryFreshnessResponse, error) {
+	record, err := s.ReadProjectMetadata(ctx, scope)
 	if err != nil {
-		return "", err
+		return repositoryFreshnessResponse{}, err
 	}
-	if integration.Profile == "native" && integration.RepositoryID == 0 && integration.CheckoutRepository != "" {
-		return string(scope.organization) + "/" + string(scope.project), nil
+	if record.Settings.Repository == "" && record.Settings.CheckoutRepository == "" {
+		return repositoryFreshnessResponse{Repositories: []RepositoryFreshness{}}, nil
 	}
-	if integration.RepositoryID == 0 || integration.Repository == "" {
-		return "", &operatortool.RequestError{Code: "invalid_request", Message: "Project has no linked repository policy; use repository_policy:false for its project policy"}
-	}
-	return "repository:" + strings.ToLower(integration.Repository), nil
+	return repositoryFreshnessResponse{}, operatortool.ErrServiceUnavailable
 }

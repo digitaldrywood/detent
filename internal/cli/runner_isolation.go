@@ -15,7 +15,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/antigravity"
 	"github.com/digitaldrywood/detent/internal/claudecode"
+	"github.com/digitaldrywood/detent/internal/cli/codexprofile"
 	"github.com/digitaldrywood/detent/internal/codex"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
@@ -62,6 +64,9 @@ func probeRunnerIsolation(ctx context.Context, cfg globalconfig.Config) (isolati
 			continue
 		}
 		for _, backend := range workflow.Config.AgentBackendConfigs() {
+			if backend.Disabled {
+				continue
+			}
 			key := configured.ID + "/" + backend.ID
 			var unavailable error
 			report[key], _ = probeBackendTiers(ctx, backend, isolation.Policy{Tier: tier, WritableRoots: []string{configured.Workdir}, HostServices: services, AllowLocalBinding: workflow.Config.Worker.EffectiveAllowLocalBinding(), ExtraNetworkDomains: workflow.Config.Worker.ExtraNetworkDomains}, sprite, func(ctx context.Context, backend workflowconfig.AgentBackend, policy isolation.Policy) error {
@@ -70,9 +75,6 @@ func probeRunnerIsolation(ctx context.Context, cfg globalconfig.Config) (isolati
 				}
 				err := probeBackendIsolation(ctx, backend, policy)
 				if policy.Tier == isolation.NativeTrusted {
-					if err == nil {
-						err = probeBackendSignIn(ctx, backend)
-					}
 					unavailable = err
 				}
 				if err != nil && (policy.Tier == isolation.NativeTrusted || policy.Tier == tier) {
@@ -144,6 +146,11 @@ func probeBackendIsolation(ctx context.Context, backend workflowconfig.AgentBack
 			return isolation.ErrSandboxUnavailable
 		}
 		shell = backend.OpenCodeOptions().Shell
+	case workflowconfig.AgentBackendAntigravity:
+		if policy.Tier != isolation.NativeTrusted {
+			return isolation.ErrSandboxUnavailable
+		}
+		shell = backend.AntigravityOptions().Shell
 	case workflowconfig.AgentBackendPiAgent:
 		if policy.Tier != isolation.NativeTrusted {
 			return isolation.ErrSandboxUnavailable
@@ -224,7 +231,7 @@ func probeBackendIsolation(ctx context.Context, backend workflowconfig.AgentBack
 		return &backendCheckError{Check: command + " " + strings.Join(args, " "), Err: err}
 	}
 	host := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny file-write*)", "/usr/bin/true")
-	if err := host.Run(); err != nil {
+	if err := commandshell.RunCommand(ctx, host); err != nil {
 		return &backendCheckError{Check: strings.Join(host.Args, " "), Err: err}
 	}
 	return nil
@@ -270,11 +277,12 @@ func runBackendProbe(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 	var output boundedProbeOutput
 	cmd.Stdout = &output
 	cmd.Stderr = &output
-	if err := procgroup.Start(cmd); err != nil {
+	wait, err := commandshell.StartCommand(ctx, cmd)
+	if err != nil {
 		return nil, err
 	}
 	groupID := procgroup.GroupID(cmd)
-	err := cmd.Wait()
+	err = wait()
 	err = errors.Join(err, ctx.Err(), procgroup.Cleanup(groupID))
 	if err != nil {
 		err = fmt.Errorf("%w: %s", err, output.data)
@@ -342,6 +350,11 @@ func backendReadinessProblem(subject, kind, tier, goos string, err error) runner
 			if check != nil && check.SignedOut {
 				p.FixCommand = "claude auth login"
 			}
+		case workflowconfig.AgentBackendAntigravity:
+			if check != nil && check.SignedOut {
+				p.FixCommand = "agy"
+				p.FixHint = "Run agy once and sign in (with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=<options.home> agy if options.home is configured), then wait for the runner's next heartbeat."
+			}
 		}
 		if code == "tier_unavailable" && (check == nil || !strings.HasSuffix(check.Check, " --version")) {
 			p.FixCommand = ""
@@ -384,7 +397,7 @@ func probeBackendSignIn(ctx context.Context, backend workflowconfig.AgentBackend
 	var environment map[string]string
 	switch backend.Kind {
 	case workflowconfig.AgentBackendCodex:
-		prepared, err := prepareCodexCommandForRuntime(command)
+		prepared, err := codexprofile.PrepareCommandForRuntime(command)
 		if err != nil {
 			return &backendCheckError{Check: "prepare isolated Codex home", Err: err}
 		}
@@ -395,6 +408,16 @@ func probeBackendSignIn(ctx context.Context, backend workflowconfig.AgentBackend
 	case workflowconfig.AgentBackendClaudeCode:
 		shell = backend.ClaudeCodeOptions().Shell
 		args = []string{"auth", "status", "--json"}
+	case workflowconfig.AgentBackendAntigravity:
+		options := backend.AntigravityOptions()
+		shell = options.Shell
+		args = []string{"models"}
+		if options.Home != "" {
+			environment = map[string]string{
+				"HOME":                               options.Home,
+				antigravity.ForceFileTokenStorageEnv: "1",
+			}
+		}
 	default:
 		return nil
 	}
@@ -412,7 +435,7 @@ func probeBackendSignIn(ctx context.Context, backend workflowconfig.AgentBackend
 		}
 	}
 	if err != nil {
-		return &backendCheckError{Check: command + " " + strings.Join(args, " "), Err: err, SignedOut: strings.Contains(strings.ToLower(string(output)), "not logged in") || strings.Contains(strings.ToLower(string(output)), "not signed in") || strings.Contains(string(output), `"loggedIn":false`) || strings.Contains(string(output), `"loggedIn": false`)}
+		return &backendCheckError{Check: command + " " + strings.Join(args, " "), Err: err, SignedOut: strings.Contains(strings.ToLower(string(output)), "not logged in") || strings.Contains(strings.ToLower(string(output)), "not signed in") || strings.Contains(strings.ToLower(string(output)), "please sign in") || strings.Contains(string(output), `"loggedIn":false`) || strings.Contains(string(output), `"loggedIn": false`)}
 	}
 	return nil
 }

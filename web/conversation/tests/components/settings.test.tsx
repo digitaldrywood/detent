@@ -22,6 +22,7 @@ import { OrganizationMembersProvider } from "../../src/app/account/OrganizationM
 import { accountRoutes } from "../../src/app/routes.account.tsx";
 import { SettingsSidebarNav } from "../../src/components/settings/SettingsSidebarNav.tsx";
 import { SidebarProvider } from "../../src/components/ui/sidebar.tsx";
+import { SidebarUtilityMenu } from "../../src/components/sidebar/SidebarChrome.tsx";
 import { ClientContext } from "../../src/app/client.ts";
 import type { ConversationClient } from "../../src/runtime/bootstrap.ts";
 import {
@@ -154,6 +155,7 @@ describe("which sections an actor gets", () => {
       "Models",
       "Projects",
       "Runners",
+      "Priority & runners",
       "Integrations",
       "API keys & MCP",
       "Plan & usage",
@@ -500,9 +502,10 @@ describe("MCP setup", () => {
     expect(document.body.textContent).not.toContain("private-csrf-credential");
     expect(document.body.textContent).not.toContain("private-api-credential");
     if (expected) {
-      fireEvent.click(screen.getByRole("button", { name: "Copy MCP endpoint" }));
-      await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(expected));
-      expect(screen.getByRole("status", { name: "MCP endpoint copy status" }).textContent).toContain("copied");
+      const copyEndpoint = screen.getByRole("button", { name: "Copy MCP endpoint" });
+      await act(async () => { fireEvent.click(copyEndpoint); });
+      expect(writeText).toHaveBeenLastCalledWith(expected);
+      expect(copyEndpoint.querySelector(".lucide-check")).toBeTruthy();
       await waitFor(() => expect(screen.getByRole("button", { name: "Copy Direct API setup prompt" })).toBeTruthy());
       for (const label of ["Direct API setup prompt", "MCP setup prompt"]) {
         fireEvent.click(screen.getByRole("button", { name: `Copy ${label}` }));
@@ -560,8 +563,19 @@ describe("MCP setup", () => {
     await waitFor(() => expect(screen.getByLabelText("New API key")).toBeTruthy());
     expect(screen.getByLabelText("New API key").getAttribute("type")).toBe("password");
     expect(document.body.textContent).not.toContain(secret);
-    fireEvent.click(screen.getByRole("button", { name: "Copy key privately" }));
-    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(secret));
+    const copy = screen.getByRole("button", { name: "Copy key privately" });
+    const clipboardError = "Could not copy the key. Check clipboard permissions before closing this dialog.";
+    if (mode === "all") {
+      writeText.mockRejectedValueOnce(new DOMException("Clipboard denied", "NotAllowedError"));
+      await act(async () => { fireEvent.click(copy); });
+      expect(within(screen.getByRole("dialog")).getByText(clipboardError)).toBeTruthy();
+      expect(screen.getByLabelText("New API key")).toHaveProperty("type", "password");
+      writeText.mockClear();
+    }
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Copy key privately" })); });
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(secret);
+    expect(screen.queryByText(clipboardError)).toBeNull();
+    expect(copy.textContent).toBe("Copied");
     const post = fetch.mock.calls.find((call) => call[1]?.method === "POST")!;
     expect(post[0]).toBe(`${account.api_base}/api-keys`);
     expect(post[1]?.headers).toMatchObject({ "X-CSRF-Token": "browser-csrf" });
@@ -662,11 +676,10 @@ describe("MCP setup", () => {
 
   it("offers manual copying when clipboard access fails", async () => {
     vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText: vi.fn().mockRejectedValue(new Error("denied")) } });
-    vi.spyOn(console, "error").mockImplementation(() => {});
     renderSidebarNav("/settings/mcp", { http: { origin: "", apiBase: "/api/v2/organizations/org_example", csrfToken: account.csrf_token }, account, bootstrap: { organization: account.organization } }, <SettingsRoute section="mcp" />);
     await waitFor(() => expect(screen.getByRole("button", { name: "Copy MCP endpoint" })).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: "Copy MCP endpoint" }));
-    await waitFor(() => expect(screen.getByRole("status", { name: "MCP endpoint copy status" }).textContent).toContain("Select the text"));
+    expect(await screen.findByText("Select the text and copy it manually.")).toBeTruthy();
   });
 });
 
@@ -1171,6 +1184,7 @@ describe("the settings navigation in the sidebar", () => {
       "Models",
       "Projects",
       "Runners",
+      "Priority & runners",
       "Integrations",
       "API keys & MCP",
       "Plan & usage",
@@ -1256,6 +1270,30 @@ describe("the settings navigation in the sidebar", () => {
   it("keeps the way back out of settings", async () => {
     renderSidebarNav();
     await waitFor(() => expect(screen.getByRole("button", { name: "Back" })).toBeTruthy());
+  });
+
+  it("returns to the board it left, however many settings tabs were opened since", async () => {
+    const root = createRootRoute({ component: () => <SidebarProvider><SidebarUtilityMenu /><Outlet /></SidebarProvider> });
+    const router = createRouter({
+      routeTree: root.addChildren([
+        createRoute({ getParentRoute: () => root, path: "/work/p/$projectId" }),
+        createRoute({ getParentRoute: () => root, path: "/settings/$section" }),
+        createRoute({ getParentRoute: () => root, path: "/settings/projects/$project/$tab" }),
+      ]),
+      history: createMemoryHistory({ initialEntries: ["/work/p/proj_alpha?view=board"] }),
+    });
+    render(
+      <ClientContext.Provider value={OWNER_ACCOUNT as ConversationClient}>
+        <RouterProvider router={router as never} />
+      </ClientContext.Provider>,
+    );
+    await waitFor(() => expect(screen.getByRole("button", { name: "Settings" })).toBeTruthy());
+    for (const to of ["/settings/projects", "/settings/projects/example-project/workflow", "/settings/projects/example-project/repository"]) {
+      await act(() => router.navigate({ to } as never));
+    }
+    fireEvent.click(await screen.findByRole("button", { name: "Back" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/work/p/proj_alpha"));
+    expect(router.state.location.search).toEqual({ view: "board" });
   });
 
   it("renders the brand row exactly once — it is not in this component", async () => {
@@ -1458,6 +1496,13 @@ function mockPlanUsage(usage: BillingUsageReport = usageFixture, plan: PlanRepor
 }
 
 describe("plan usage meters", () => {
+  it("shows unavailable usage without fabricating an empty population", async () => {
+    mockPlanUsage(usageFixture, { ...planFixture, allowances: { projects: 100 }, usage: {}, unavailable: ["projects"] });
+    renderSidebarNav("/settings/plan", OWNER_ACCOUNT, <PlanSettings />);
+    await screen.findByText("Usage unavailable");
+    expect(screen.queryByRole("meter", { name: "Projects" })).toBeNull();
+  });
+
   it.each([
     [79, false],
     [80, true],
@@ -1740,7 +1785,7 @@ describe("organization settings pages", () => {
       if (input.endsWith("/members")) return Response.json({ roles: membersFixture.roles, member_count: removed ? 2 : 3, members: options.removableMember && !removed ? [{ id: "mem_example", user_id: "user_example", email: "member@example.test", role: "member", status: "active", grants: [] }] : [], invitations: [] });
       if (input.endsWith("/members/mem_example") && init?.method === "DELETE") { removed = true; return Response.json({}); }
       if (input.endsWith("/slug")) return Response.json({ slug: "example-team" });
-      if (input.endsWith("/model-selection")) return Response.json({ revision: "1", selection: null, effective: { enabled: true, normal_model: "gpt-6.1-sol" } });
+      if (input.endsWith("/model-selection")) return Response.json({ revision: "1", selection: null, effective: { enabled: true, stages: { code: { model: "gpt-6.1-sol", effort: "high" } } } });
       if (input.endsWith("/name")) { renameAttempts++; return options.renameRetry && renameAttempts === 1 ? Response.json({ code: "unavailable", message: "Try again" }, { status: 503 }) : Response.json({ name: "Renamed team" }); }
       if (input.endsWith("/switch")) return Response.json({ next: "/auth/oidc/start?organization=org_second" });
       if (input.endsWith("/api/v2/organizations") && init?.method === "POST") return Response.json({ organization: { id: "org_new", name: "New team", public_url: "" }, next: "/auth/oidc/start?organization=org_new" });

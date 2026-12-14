@@ -2,9 +2,11 @@ package codex
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"strings"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/telemetry"
+	"github.com/digitaldrywood/detent/internal/toolcache"
 )
 
 var ErrMissingAppServer = errors.New("codex app-server is required")
@@ -30,6 +33,8 @@ type AgentBackend struct {
 
 var _ runner.AgentResumeVerifier = (*AgentBackend)(nil)
 var _ runner.AgentToolBackend = (*AgentBackend)(nil)
+
+func (*AgentBackend) SupportsReadOnlyInvestigation() bool { return true }
 
 func NewAgentBackend(client *AppServer, options Options) (*AgentBackend, error) {
 	if client == nil {
@@ -60,6 +65,7 @@ func (b *AgentBackend) RunTurnWithTools(
 	toolHandler runner.AgentToolHandler,
 	onUpdate runner.AgentUpdateHandler,
 ) (runner.AgentTurnResult, error) {
+	toolHandler = req.ToolBudget.Handler(tools, toolHandler)
 	dynamicTools := make([]DynamicTool, 0, len(tools))
 	for _, tool := range tools {
 		dynamicTools = append(dynamicTools, DynamicTool{
@@ -67,6 +73,7 @@ func (b *AgentBackend) RunTurnWithTools(
 			Name:        tool.Name,
 			Description: tool.Description,
 			InputSchema: tool.InputSchema,
+			Concurrent:  tool.Concurrent && req.ToolBudget == nil,
 		})
 	}
 	var dynamicHandler DynamicToolHandler
@@ -86,6 +93,9 @@ func (b *AgentBackend) runTurn(
 	toolHandler DynamicToolHandler,
 	onUpdate runner.AgentUpdateHandler,
 ) (runner.AgentTurnResult, error) {
+	if req.IsolatedTools && !req.ReadOnly {
+		return runner.AgentTurnResult{}, errors.New("isolated tools require a read-only turn")
+	}
 	if req.TextOnly {
 		if len(tools) > 0 || req.Resume != (runner.AgentResume{}) || len(req.Attachments) > 0 || req.ConversationControl != nil {
 			return runner.AgentTurnResult{}, errors.New("text-only turns require a fresh prompt without tools or attachments")
@@ -99,6 +109,8 @@ func (b *AgentBackend) runTurn(
 	runtimeRoots := isolationRuntimeRoots(options.PermissionProfile, req)
 	var settings map[string]any
 	var err error
+	cacheRoot := toolcache.WorkerBuildCache(ctx)
+	cachePolicy := isolation.Policy{BuildCache: cacheRoot, BuildCacheNamespace: os.Getenv(toolcache.BuildCacheNamespaceEnvironment), PinScratchRoot: os.Getenv(toolcache.PinScratchRootEnvironment), PinScratch: os.Getenv(toolcache.PinScratchEnvironment)}
 	if options.IsolationPolicy != nil {
 		policy, pinned := isolation.FromContext(ctx)
 		var policyErr error
@@ -112,11 +124,20 @@ func (b *AgentBackend) runTurn(
 		policy.ExtraNetworkDomains = req.ExtraNetworkDomains
 		policy.WritableRoots = append([]string{req.Workspace, req.TempDir}, req.ExtraWritableRoots...)
 		policy.WritableRoots = appendUniqueStrings(nil, policy.WritableRoots...)
+		policy.BuildCache = cacheRoot
+		policy.BuildCacheNamespace = cachePolicy.BuildCacheNamespace
+		policy.PinScratchRoot = cachePolicy.PinScratchRoot
+		policy.PinScratch = cachePolicy.PinScratch
 		cacheOptions := Options{ThreadSandbox: "workspace-write", TurnSandboxPolicy: map[string]any{"type": "workspaceWrite"}}
 		if policy.Tier == isolation.Sandbox {
-			policy.WritableRoots, err = hostCacheWritableRoots(ctx, cacheOptions, policy.WritableRoots, restricted)
+			roots, err := hostCacheWritableRoots(ctx, cacheOptions, nil, restricted)
 			if err != nil {
 				return runner.AgentTurnResult{}, err
+			}
+			for _, root := range roots {
+				if policy.AllowsGoCacheRoot(root) {
+					policy.WritableRoots = append(policy.WritableRoots, root)
+				}
 			}
 		}
 		mapped, config, mapErr := IsolationSettings(policy)
@@ -138,7 +159,8 @@ func (b *AgentBackend) runTurn(
 				if !ok {
 					return runner.AgentTurnResult{}, errors.New("codex isolation profile is unavailable")
 				}
-				profile["filesystem"] = map[string]any{"/": "read", ":workspace_roots": "read"}
+				policy.WritableRoots = []string{req.Workspace, req.TempDir}
+				profile["filesystem"] = sandboxFilesystem(policy, "read")
 				profile["network"] = map[string]any{"enabled": false}
 				settings["features.network_proxy"] = false
 			}
@@ -156,19 +178,49 @@ func (b *AgentBackend) runTurn(
 		settings = textOnlySettings(req.Workspace)
 		runtimeRoots = []string{req.Workspace}
 	}
+	if req.IsolatedTools && !req.TextOnly {
+		options.PermissionProfile = "detent-investigation"
+		options.ThreadSandbox, options.TurnSandboxPolicy = "", nil
+		cachePolicy.WritableRoots = []string{req.Workspace}
+		settings = investigationSettings(req.Workspace, cachePolicy)
+		if req.ToolBudget != nil || req.Workspace == "" {
+			settings = textOnlySettings(req.Workspace)
+			settings["default_permissions"] = "detent-investigation"
+			settings["permissions"] = map[string]any{"detent-investigation": map[string]any{
+				"filesystem":      map[string]any{"/": "deny", ":workspace_roots": "deny"},
+				"workspace_roots": map[string]any{},
+				"network":         map[string]any{"enabled": false},
+			}}
+		}
+		runtimeRoots = []string{req.Workspace}
+		if req.Workspace == "" {
+			runtimeRoots = nil
+		}
+	}
+	if req.Workspace == "" && req.IsolatedTools {
+		req.Workspace = req.TempDir
+	}
 	instructionTools := tools
 	if req.SupplementalTools {
 		instructionTools = nil
 	}
-	stallTimeout := b.options.StallTimeout
 	var terminalTimeout time.Duration
 	if len(instructionTools) == 0 {
-		stallTimeout = 0
 		terminalTimeout = terminalWaitTimeout
 	}
+	var finalText strings.Builder
+	lastItem := ""
 	result, err := b.client.RunTurn(ctx, RunTurnRequest{
+		FinalPrompt: func() string {
+			if req.ToolBudget.Exhausted() && !json.Valid([]byte(finalText.String())) {
+				return req.ToolBudget.FinalPrompt(ctx)
+			}
+			return ""
+		},
 		ConversationControl:     req.ConversationControl,
 		TextOnly:                req.TextOnly,
+		IsolatedTools:           req.IsolatedTools,
+		DisableMCP:              req.DisableMCP,
 		Workspace:               req.Workspace,
 		Prompt:                  req.Prompt,
 		Attachments:             req.Attachments,
@@ -187,12 +239,22 @@ func (b *AgentBackend) runTurn(
 		ServiceTier:             req.ServiceTier,
 		ReasoningEffort:         req.ReasoningEffort,
 		TurnTimeout:             req.TurnTimeout,
-		StallTimeout:            stallTimeout,
+		StallTimeout:            b.options.StallTimeout,
 		TerminalWaitTimeout:     terminalTimeout,
 		DynamicTools:            tools,
 		ToolHandler:             toolHandler,
 		RequireSubscriptionAuth: req.RequireSubscriptionAuth,
 	}, func(update Update) error {
+		if req.ToolBudget != nil && update.Type == UpdateAgentMessageDelta {
+			if update.ItemID != lastItem {
+				finalText.Reset()
+				lastItem = update.ItemID
+			}
+			finalText.WriteString(update.Delta)
+		}
+		if err := req.ToolBudget.Observe(agentUpdateFromCodex(update)); err != nil && !errors.Is(err, runner.ErrInvestigationBudget) {
+			return err
+		}
 		if onUpdate == nil {
 			return nil
 		}
@@ -217,12 +279,13 @@ func (b *AgentBackend) runTurn(
 		}
 		return runner.AgentTurnResult{}, err
 	}
+
 	return runner.AgentTurnResult{
 		ThreadID:           result.ThreadID,
 		TurnID:             result.TurnID,
 		SessionID:          result.SessionID,
 		AuthenticationMode: result.AuthenticationMode,
-	}, nil
+	}, err
 }
 
 func approvalPolicy(configured any, restricted bool) any {
@@ -272,12 +335,14 @@ func (b *AgentBackend) VerifyResume(ctx context.Context, process runner.AgentPro
 	if strings.TrimSpace(resume.ThreadID) == "" {
 		return runner.ErrAgentResumeUnsupported
 	}
-	return b.client.VerifyThread(withAgentProcess(ctx, process), resume.ThreadID)
+	launch, finish := process.OwnProviderLaunch(ctx)
+	return finish(b.client.VerifyThread(withAgentProcess(launch, process), resume.ThreadID))
 }
 
 func (b *AgentBackend) ListModels(ctx context.Context, process runner.AgentProcessRequest) ([]runner.AgentModel, error) {
-	models, err := b.client.ListModels(withAgentProcess(ctx, process))
-	if err != nil {
+	launch, finish := process.OwnProviderLaunch(ctx)
+	models, err := b.client.ListModels(withAgentProcess(launch, process))
+	if err := finish(err); err != nil {
 		return nil, err
 	}
 	out := make([]runner.AgentModel, 0, len(models))
@@ -294,7 +359,9 @@ func (b *AgentBackend) ListModels(ctx context.Context, process runner.AgentProce
 }
 
 func (b *AgentBackend) DefaultModel(ctx context.Context, process runner.AgentProcessRequest) (string, error) {
-	return b.client.DefaultModel(withAgentProcess(ctx, process), process.Workspace)
+	launch, finish := process.OwnProviderLaunch(ctx)
+	model, err := b.client.DefaultModel(withAgentProcess(launch, process), process.Workspace)
+	return model, finish(err)
 }
 
 func withAgentProcess(ctx context.Context, process runner.AgentProcessRequest) context.Context {
@@ -327,6 +394,7 @@ func agentUpdateFromCodex(update Update) runner.AgentUpdate {
 		ThreadID:            update.ThreadID,
 		TurnID:              update.TurnID,
 		AuxiliaryTurn:       update.AuxiliaryTurn,
+		NonActivity:         update.NonActivity,
 		ProviderSessionID:   providerSessionID,
 		ItemID:              update.ItemID,
 		Tool:                update.Tool,
@@ -445,10 +513,24 @@ func creditsBucketFromCodex(credits *CreditsSnapshot) *telemetry.RateLimitBucket
 	}
 }
 
+var _ runner.AgentBillingProvider = (*AgentBackend)(nil)
+var _ runner.AgentAccountProvider = (*AgentBackend)(nil)
+
 func (b *AgentBackend) BillingBasis(ctx context.Context, process runner.AgentProcessRequest) (string, error) {
-	account, err := b.client.Account(withAgentProcess(ctx, process))
+	info, err := b.AccountInfo(ctx, process)
+	return info.Billing, err
+}
+
+func (b *AgentBackend) AccountInfo(ctx context.Context, process runner.AgentProcessRequest) (runner.AgentAccountInfo, error) {
+	launch, finish := process.OwnProviderLaunch(ctx)
+	account, err := b.client.Account(withAgentProcess(launch, process))
+	err = finish(err)
 	if err != nil {
-		return "unknown", err
+		return runner.AgentAccountInfo{Billing: "unknown"}, err
 	}
-	return account.BillingBasis(), nil
+	return runner.AgentAccountInfo{
+		Billing:      account.BillingBasis(),
+		AccountLabel: account.Email,
+		AccountKnown: true,
+	}, nil
 }

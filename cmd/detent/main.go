@@ -13,14 +13,22 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/cli"
 	"github.com/digitaldrywood/detent/internal/gobudget"
+	"github.com/digitaldrywood/detent/internal/gotestreceipt"
 	runnerpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/service"
 	"github.com/digitaldrywood/detent/internal/toolcache"
 )
 
 func main() {
+	if len(os.Args) >= 3 && os.Args[1] == toolcache.ProgramArgument && os.Args[2] == toolcache.ValidationProgramMode {
+		code, err := toolcache.RunValidationWithPinMaintenance(os.Args[3:])
+		if err != nil {
+			slog.Error("managed validation cache program failed", "error", err)
+		}
+		os.Exit(code)
+	}
 	if len(os.Args) == 2 && os.Args[1] == toolcache.ProgramArgument {
-		if err := toolcache.RunProgram(os.Getenv("GOCACHE"), os.TempDir(), os.Stdin, os.Stdout); err != nil {
+		if err := toolcache.RunProgramFromEnvironment(os.Stdin, os.Stdout); err != nil {
 			slog.Error("managed Go cache program failed", "error", err)
 			os.Exit(1)
 		}
@@ -28,6 +36,10 @@ func main() {
 	}
 	if len(os.Args) == 2 && os.Args[1] == cli.SSHProbeArgument {
 		fmt.Fprintln(os.Stdout, runnerpkg.SSHProtocolVersion)
+		return
+	}
+	if len(os.Args) == 3 && os.Args[1] == cli.SSHProbeArgument && os.Args[2] == cli.SSHCacheIsolationCapability {
+		fmt.Fprintln(os.Stdout, cli.SSHCacheIsolationCapability)
 		return
 	}
 	if len(os.Args) == 2 && os.Args[1] == cli.SSHWorkerArgument {
@@ -39,6 +51,9 @@ func main() {
 	}
 	if gobudget.IsWrapperInvocation(os.Args[0]) {
 		os.Exit(gobudget.RunWrapper(os.Args[1:], os.Getenv, os.Stdin, os.Stdout, os.Stderr))
+	}
+	if gotestreceipt.IsWrapperInvocation(os.Args[0]) {
+		os.Exit(gotestreceipt.RunWrapper(os.Args[1:], os.Getenv, os.Stdin, os.Stdout, os.Stderr))
 	}
 	exitCode, restartBinary := runCLIResultWithRestart(context.Background(), os.Args[1:], os.Stdout, os.Stderr, automaticRestartRequest())
 	manager := service.ManagerFromProcessEnvironment(runtime.GOOS, os.LookupEnv)
@@ -88,10 +103,12 @@ func runCLIResultWithRestart(ctx context.Context, args []string, stdout io.Write
 	if err := cmd.ExecuteContext(ctx); err != nil {
 		if errors.Is(err, context.Canceled) {
 			slog.Info("shutdown requested")
+			stopSignals()
 			return cli.ExitSuccess, restartRequest.Binary()
 		}
 		return renderCommandError(cmd, err, stderr, format, formatErr), ""
 	}
+	stopSignals()
 	return cli.ExitSuccess, restartRequest.Binary()
 }
 

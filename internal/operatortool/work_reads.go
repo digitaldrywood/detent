@@ -125,7 +125,7 @@ func EncodeResult(value any) (Result, error) { return encodeResult(value) }
 func WorkReadCatalog() []Definition {
 	var definitions []Definition
 	for _, spec := range []struct{ name, description, fields string }{
-		{WorkList, "List or search work items in one authorized project. Native projects support ranked stemmed/prefix OR search with matched snippets, RFC3339 created_after (inclusive), created_before (exclusive), updated_after (inclusive), type (bug or change_request), verification (pending lists Done issues awaiting the filer's verify_fix; verified lists confirmed fixes), created_by (principal ID or me for a human caller), archived selection, OR selections within each filter, and workspace/work projections. Explicit include=[\"summary\"] returns only lane-scan fields and the latest transition reason. Combine created_by=me with verification=pending for the caller's issues to verify. GitHub snapshots refuse unsupported native selectors.", "query created_after created_before updated_after fingerprint open type verification state label states labels created_by assignee assignees priority priorities archived include cursor offset limit"},
+		{WorkList, "List or search work items in one authorized project. Native projects support stemmed word-prefix OR search of titles and descriptions, exact number first then by relevance, with matched snippets; one request covers up to 2,500 issues of a project, and beyond that a short page still carries next_cursor, so follow it until absent; RFC3339 created_after (inclusive), created_before (exclusive), updated_after (inclusive), type (bug or change_request), verification (pending lists Done issues awaiting the filer's verify_fix; verified lists confirmed fixes), created_by (principal ID or me for a human caller), archived selection, OR selections within each filter, and workspace/work projections. Explicit include=[\"summary\"] returns only lane-scan fields and the latest transition reason. Combine created_by=me with verification=pending for the caller's issues to verify. GitHub snapshots refuse unsupported native selectors.", "query created_after created_before updated_after fingerprint open type verification state label states labels created_by assignee assignees priority priorities archived include cursor offset limit"},
 		{HealthFindings, "Read project-scoped health findings and the detector last tick, with bounded pagination.", "state since cursor limit"},
 		{WorkConfig, "Read configured project lanes, priorities, available labels and effective Reporter filing templates by issue type.", ""},
 		{WorkItem, "Read a work item's detail and source freshness. For native retained evidence use view=recovery, then follow data.next_cursor with the same view and reference. Each response contains one base64 JSON record fragment with section, record_id, original version_id, byte offset, total_bytes and SHA-256; section=complete ends traversal. This includes full review text, command output, frozen historical policy and discussion omitted from bounded recovery or get_change. Decode fragments individually; do not assemble the whole history.", "reference view cursor"},
@@ -133,16 +133,16 @@ func WorkReadCatalog() []Definition {
 		{WorkPRComments, "Read a bounded page of the work item's linked PR discussion through the existing forge reader. The application selects the repository and PR; deployments without a PR discussion reader are unavailable.", "reference offset limit"},
 		{WorkHistory, "Read durable application history, identifying the tracker or workflow source; separate from recent_activity's live snapshot.", "reference cursor offset limit"},
 		{WorkVersion, "Read a saved native issue or comment revision.", "reference comment_id revision"},
-		{WorkRelationships, "Read authorized dependencies, relationships and external references.", "reference"},
+		{WorkRelationships, "Read authorized dependencies, relationships and external references. Follow data.next_cursor with the same reference until absent.", "reference cursor"},
 		{WorkRuns, "Read bounded work-item run summaries. Full native runtime detail is available through work_attempt_receipt, explain_item and board_session_history.", "reference cursor offset limit"},
 		{WorkReferences, "Read PR, change, diff and artifact identifiers and links; detail is owned by the review/artifact tools.", "reference cursor offset limit"},
-		{WorkBulkExport, "Export complete stored work items and comments in one authorized native project. Cursor pages default to 500 items with a 16 MiB byte budget; total and truncated describe continuation. Reads never refresh linked sources.", "states open labels archived cursor limit"},
+		{WorkBulkExport, "Export complete stored work items and comments in one authorized native project. Cursor pages default to 500 items with a 16 MiB byte budget; total and truncated describe continuation. Passing an item's comments_next_cursor or a work_comments cursor continues that item's comments within the 16 MiB budget. Reads never refresh linked sources.", "states open labels archived cursor limit"},
 		{WorkExport, "Export the native work-item application resource as JSON.", "reference"},
 		{BoardActivity, "Read the board activity model, with durable and live event provenance.", "reference cursor limit"},
 		{BoardReceipt, "Read a work item's recorded receipt and runtime evidence; efficiency requires its application owner.", "reference"},
 		{BoardSession, "Read the current or latest work-item session.", "reference"},
 		{BoardSessionHistory, "Read a bounded page of the work item's persisted session rollout or native instruction activity, including coverage limits.", "reference attempt_id native_attempt_id offset limit"},
-		{WorkAttemptReceipt, "Read an attempt receipt and bounded local/scheduled check comparisons owned by this work item; select a local attempt_id or a native_attempt_id.", "reference attempt_id native_attempt_id"},
+		{WorkAttemptReceipt, "Read an attempt receipt and bounded local/scheduled check comparisons owned by this work item; select a local attempt_id or a native_attempt_id. For another page of upload descriptors use native_attempt_id and the returned evidence cursor.", "reference attempt_id native_attempt_id cursor"},
 		{GitHubScopeTimings, "Read bounded recorded GitHub HTTP and inclusive token timings for one native runner attempt. Reads make no upstream requests; HTTP sums may exceed wall and token time can contain installation HTTP. Unknown boundaries remain unavailable.", "reference native_attempt_id runner_id"},
 	} {
 		properties := map[string]any{"project_id": map[string]any{"type": "string", "minLength": 1, "maxLength": 256}}
@@ -334,6 +334,9 @@ func DecodeWorkRead(name string, raw json.RawMessage) (WorkReadRequest, error) {
 	if len(request.NativeAttemptID) > 128 || request.NativeAttemptID != "" && !strings.HasPrefix(request.NativeAttemptID, "attempt_") || request.AttemptID != 0 && request.NativeAttemptID != "" || name == WorkAttemptReceipt && request.AttemptID <= 0 && request.NativeAttemptID == "" {
 		return request, invalidWorkRead("give exactly one of attempt_id or native_attempt_id; native_attempt_id starts with attempt_")
 	}
+	if name == WorkAttemptReceipt && request.Cursor != "" && (request.NativeAttemptID == "" || request.Cursor != "start" && (len(request.Cursor) != 36 || !strings.HasPrefix(request.Cursor, "att_"))) {
+		return request, invalidWorkRead("attempt evidence requires a native attempt and a returned cursor")
+	}
 	return request, nil
 }
 
@@ -500,7 +503,11 @@ type NativeItem struct {
 }
 
 func NativeItemView(projectID string, issue tracker.NativeIssue) NativeItem {
-	return NativeItem{NativeIssue: issue, Identifier: string(issue.ProjectID) + "#" + strconv.Itoa(issue.Number), URL: WorkItemURL(projectID, string(issue.WorkItemID))}
+	link := issue.WebURL
+	if link == "" {
+		link = WorkItemURL(projectID, string(issue.WorkItemID))
+	}
+	return NativeItem{NativeIssue: issue, Identifier: string(issue.ProjectID) + "#" + strconv.Itoa(issue.Number), URL: link}
 }
 func NativeItemPage(projectID string, page tracker.Page[tracker.NativeIssue]) tracker.Page[NativeItem] {
 	out := tracker.Page[NativeItem]{Items: []NativeItem{}, NextCursor: page.NextCursor}
@@ -514,7 +521,7 @@ func NativeListIssue(issue tracker.NativeIssue) tracker.NativeIssue {
 	issue.Body = ""
 	issue.LinkedSource = nil
 	issue.Provenance = nil
-	issue.ExternalReferences = nil
+	issue.ExternalReferences = []tracker.ExternalReference{}
 	issue.Change = nil
 	issue.OmittedFields = slices.Clone(issue.OmittedFields)
 	for _, field := range []string{"body", "linked_source", "provenance", "external_references", "change"} {
@@ -526,6 +533,10 @@ func NativeListIssue(issue tracker.NativeIssue) tracker.NativeIssue {
 }
 
 func BoundNativeListIssue(issue tracker.NativeIssue) (tracker.NativeIssue, error) {
+	return BoundNativeListIssueBytes(issue, WorkListPageBytes)
+}
+
+func BoundNativeListIssueBytes(issue tracker.NativeIssue, maximum int) (tracker.NativeIssue, error) {
 	issue = NativeListIssue(issue)
 	raw, err := json.Marshal(issue)
 	if err != nil {
@@ -556,7 +567,7 @@ func BoundNativeListIssue(issue tracker.NativeIssue) (tracker.NativeIssue, error
 		if err != nil {
 			return tracker.NativeIssue{}, err
 		}
-		if len(raw) <= WorkListPageBytes/4 {
+		if len(raw) <= maximum/4 {
 			var bounded tracker.NativeIssue
 			if err := json.Unmarshal(raw, &bounded); err != nil {
 				return tracker.NativeIssue{}, err

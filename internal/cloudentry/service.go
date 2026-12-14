@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,14 +21,22 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent"
+	"github.com/digitaldrywood/detent/internal/activation"
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/buildinfo"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/cloudentry/internal/keylock"
+	"github.com/digitaldrywood/detent/internal/cloudentry/notifications"
+	"github.com/digitaldrywood/detent/internal/cloudentry/origin"
+	"github.com/digitaldrywood/detent/internal/cloudentry/tenantcall"
+	"github.com/digitaldrywood/detent/internal/cloudentry/webhooks"
 	"github.com/digitaldrywood/detent/internal/connector/github"
+	"github.com/digitaldrywood/detent/internal/httpratelimit"
 	"github.com/digitaldrywood/detent/internal/hubsecrets"
-	"github.com/digitaldrywood/detent/internal/hubserver"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/requestmetrics"
 	"github.com/digitaldrywood/detent/internal/mcp"
 	"github.com/digitaldrywood/detent/internal/operatoradmin"
 	"github.com/digitaldrywood/detent/internal/staticasset"
@@ -37,12 +44,13 @@ import (
 )
 
 const (
-	assertionLifetime = 20 * time.Second
+	assertionLifetime = tenantcall.AssertionLifetime
 	sessionLifetime   = 30 * 24 * time.Hour
-	contentSecurity   = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: https://workoscdn.com; font-src 'self'; connect-src 'self' https://huggingface.co https://us.aws.cdn.hf.co https://api.workos.com; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://checkout.stripe.com https://billing.stripe.com https://detent.build"
+	contentSecurity   = origin.ContentSecurity
 )
 
 type Config struct {
+	Storage                   StorageConfig
 	Build                     buildinfo.Info
 	PublicURL                 string
 	Issuer                    string
@@ -60,8 +68,8 @@ type Config struct {
 	Billing                   *BillingConfig
 	ConfigPath                string
 	Reload                    func() (Config, error)
-	ConfigureRuntime          func(hubserver.HostedRuntimeUpdate) func(TenantSpec) ([]byte, error)
-	Runtime                   *hubserver.HostedRuntimeUpdate
+	ConfigureRuntime          func(hostedplans.HostedRuntimeUpdate) func(TenantSpec) ([]byte, error)
+	Runtime                   *hostedplans.HostedRuntimeUpdate
 	RestartSettings           []byte
 	ArchiveCredentials        func(context.Context, string, string) (attachment.Credentials, error)
 	Attachments               *attachment.Config
@@ -70,21 +78,28 @@ type Config struct {
 	GitHubUserClientID        string
 	GitHubUserClientSecret    string
 
-	now                 func() time.Time
-	generateToken       func() (string, error)
-	transport           func(Organization) (http.RoundTripper, error)
-	clientFS            fs.FS
-	attachmentTransport http.RoundTripper
+	Now                 func() time.Time
+	GenerateToken       func() (string, error)
+	Transport           func(Organization) (http.RoundTripper, error)
+	ClientFS            fs.FS
+	AttachmentTransport http.RoundTripper
 	platformEmailSender auth.EmailSender
 
-	tenantStartTimeout time.Duration
-	platformDeadline   time.Duration
-	reloadSignals      <-chan os.Signal
+	tenantStartTimeout  time.Duration
+	tenantRequestBudget time.Duration
+	platformDeadline    time.Duration
+	reloadSignals       <-chan os.Signal
 }
 
 func ValidateConfig(c Config) error { return c.validate() }
 
 func (c Config) validate() error {
+	if err := c.Storage.validate(); err != nil {
+		return err
+	}
+	if c.Storage.Backend == "postgres" && c.Attachments == nil {
+		return errors.New("PostgreSQL entry storage requires immutable object storage")
+	}
 	u, err := url.Parse(c.PublicURL)
 	if err != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return errors.New("shared entry public URL must be an origin without a path")
@@ -126,12 +141,14 @@ type Service struct {
 	transports        sync.Map
 	mutationMu        sync.Mutex
 	verified          sessionVerifications
-	refreshes         refreshLocks
+	refreshes         keylock.Mutex
 	attachments       attachment.Storage
 	attachmentLocks   attachmentLocks
+	largeBodies       requestmetrics.LargeBodyAdmission
 	attachmentSweepAt time.Time
-	diffBodySweepAt   time.Time
-	githubRoutes      githubRoutes
+	diffSweepCursor   string
+	githubWebhooks    *webhooks.Service
+	deviceCodeLimiter *httpratelimit.Limiter
 
 	stopAuthReseal    context.CancelFunc
 	authResealDone    chan struct{}
@@ -142,7 +159,6 @@ type Service struct {
 	wake              chan struct{}
 	stopBilling       context.CancelFunc
 	billingDone       chan struct{}
-	closeDevelopState func() error
 	closePlatformMCP  func() error
 }
 
@@ -163,28 +179,19 @@ func Open(ctx context.Context, cfg Config) (result *Service, resultErr error) {
 	if keys == nil {
 		cfg.Logger.Warn("Cloud entry uses legacy sealing: DETENT_HUB_SECRET_KEYS and DETENT_HUB_SECRET_KEY_VERSION are not configured")
 	}
-	if cfg.now == nil {
-		cfg.now = time.Now
+	if cfg.Now == nil {
+		cfg.Now = time.Now
 	}
 	if cfg.tenantStartTimeout == 0 {
 		cfg.tenantStartTimeout = 30 * time.Second
 	}
-	if cfg.generateToken == nil {
-		cfg.generateToken = apikey.GenerateToken
+	if cfg.GenerateToken == nil {
+		cfg.GenerateToken = apikey.GenerateToken
 	}
-	cfg, closeDevelopState, err := prepareDevelopState(ctx, cfg)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if resultErr != nil && closeDevelopState != nil {
-			resultErr = errors.Join(resultErr, closeDevelopState())
-		}
-	}()
 	var attachments attachment.Storage
 	if cfg.Attachments != nil {
 		var err error
-		attachments, err = attachment.NewStorage(ctx, *cfg.Attachments, cfg.attachmentTransport)
+		attachments, err = attachment.NewStorage(ctx, *cfg.Attachments, cfg.AttachmentTransport)
 		if err != nil {
 			return nil, fmt.Errorf("configure attachments: %w", err)
 		}
@@ -196,39 +203,45 @@ func Open(ctx context.Context, cfg Config) (result *Service, resultErr error) {
 			cfg.Logger.Error("archive reads unavailable", "error", fmt.Errorf("configure archives: %w", err))
 		}
 	}
-	registry, err := OpenRegistry(ctx, filepath.Join(cfg.StateDir, "registry.db"))
+	registry, authStorage, err := openEntryStores(ctx, cfg, keys)
 	if err != nil {
 		return nil, err
 	}
-	registry.now = cfg.now
+	registry.now = cfg.Now
 	if err := registry.seedPlatformMembers(ctx, cfg); err != nil {
-		return nil, errors.Join(err, registry.Close())
+		return nil, errors.Join(err, authStorage.Close(), registry.Close())
 	}
 	if len(cfg.StaffEmails)+len(cfg.SupportActors)+len(cfg.EntitlementAdministrators) > 0 {
 		cfg.Logger.Warn("legacy platform email lists are deprecated and used only to seed an empty registry")
-	}
-	authStorage, err := openStore(ctx, filepath.Join(cfg.StateDir, "auth.db"), authApplicationID, "auth")
-	if err != nil {
-		return nil, errors.Join(err, registry.Close())
 	}
 	seal, err := newTokenSeal(cfg.SigningKey)
 	if err != nil {
 		return nil, errors.Join(err, authStorage.Close(), registry.Close())
 	}
-	service := &Service{config: cfg, registry: registry, auth: &authStore{store: authStorage, now: cfg.now, seal: seal, keys: keys}, secure: strings.HasPrefix(cfg.PublicURL, "https://"), closeDevelopState: closeDevelopState}
-	service.configureRuntimeLauncher()
+	service := &Service{config: cfg, registry: registry, auth: &authStore{store: authStorage, now: cfg.Now, seal: seal, keys: keys}, secure: strings.HasPrefix(cfg.PublicURL, "https://")}
 	service.attachments = attachments
-	if cfg.transport == nil {
-		service.config.transport = service.tenantTransport
+	if _, err := service.loadRuntime(ctx); err != nil {
+		return nil, errors.Join(err, authStorage.Close(), registry.Close())
 	}
+	service.configureRuntimeLauncher(ctx)
+	if cfg.Transport == nil {
+		service.config.Transport = service.tenantTransport
+	}
+	service.githubWebhooks = webhooks.New(webhooks.Deps{
+		Secret: service.config.GitHubWebhookSecret, Logger: service.config.Logger,
+		List: service.registry.List, ReadyOrganization: service.readyOrganization,
+		StartManaged: service.config.Allocation != nil,
+		StartTenant: func(ctx context.Context, organization *Organization) error {
+			return service.runStep(ctx, organization, "tenant_start")
+		},
+		ServiceCall: service.serviceCall, Claims: service.claims, SignedCall: service.signedCall,
+		OrganizationNotFound: ErrOrganizationNotFound,
+	})
 	service.echo = echo.New()
 	service.echo.HideBanner, service.echo.HidePort = true, true
 	service.echo.Server.ReadHeaderTimeout = 5 * time.Second
 	service.routes()
 	service.registerPlatformCredits(ctx)
-	if err := service.routeDevelopTenants(ctx); err != nil {
-		return nil, errors.Join(err, service.CloseContext(ctx))
-	}
 	service.startAllocator(ctx)
 	if err := service.initializeGitHubRoutes(ctx); err != nil {
 		return nil, errors.Join(err, service.CloseContext(ctx))
@@ -276,9 +289,6 @@ func (s *Service) CloseContext(ctx context.Context) error {
 		mcpErr = s.closePlatformMCP()
 	}
 	err := errors.Join(keyErr, mcpErr, s.closeAllocator(), s.registry.Close(), s.auth.store.Close())
-	if s.closeDevelopState != nil {
-		err = errors.Join(err, s.closeDevelopState())
-	}
 	return err
 }
 
@@ -291,11 +301,20 @@ func Run(ctx context.Context, cfg Config) (resultErr error) {
 		resultErr = errors.Join(resultErr, service.CloseContext(ctx))
 	}()
 	var listenConfig net.ListenConfig
-	listener, err := listenConfig.Listen(ctx, "tcp", cfg.ListenAddress)
+	return service.serveAfterTenantReadiness(ctx, func(ctx context.Context) (net.Listener, error) {
+		return activation.Listen(ctx, "tcp", cfg.ListenAddress, listenConfig.Listen)
+	})
+}
+
+func (s *Service) serveAfterTenantReadiness(ctx context.Context, listen func(context.Context) (net.Listener, error)) error {
+	if err := s.waitForTenantReadiness(ctx); err != nil {
+		return fmt.Errorf("wait for tenant Hubs before serving entry requests: %w", err)
+	}
+	listener, err := listen(ctx)
 	if err != nil {
 		return fmt.Errorf("listen for shared entry requests: %w", err)
 	}
-	return service.serve(ctx, listener)
+	return s.serve(ctx, listener)
 }
 
 func (s *Service) serve(ctx context.Context, listener net.Listener) error {
@@ -393,7 +412,7 @@ func (s *Service) routes() {
 	e.GET("/support", s.supportPage)
 	e.POST("/support/start", s.startSupport)
 	e.POST("/webhooks/stripe/:mode", s.stripeWebhook)
-	e.POST("/api/v1/webhooks/github", s.githubWebhook)
+	e.POST("/api/v1/webhooks/github", s.githubWebhooks.Webhook)
 	e.GET("/invite", s.startInvitation)
 	s.registerAttachmentRoutes(e)
 	e.GET("/api/cloud/organizations/:organization/archive-storage", s.archiveStorageBinding)
@@ -403,37 +422,9 @@ func (s *Service) routes() {
 	e.PUT("/api/cloud/organizations/:organization/slug", s.organizationSlug)
 	e.Any("/*", s.readableProxy)
 	e.Any("/organizations/:organization", s.proxy)
-	e.GET("/organizations/:organization/issue-notifications/unsubscribe", s.unsubscribeIssueEmail)
-	e.GET("/organizations/:organization/daily-summary/unsubscribe", s.unsubscribeDailySummary)
+	notifications.New(notifications.Deps{ReadyOrganization: s.readyOrganization, ServiceRequest: s.serviceRequest}).Register(e)
 	e.Any("/organizations/:organization/*", s.proxy)
 	e.Any("/api/v2/organizations/:organization/*", s.proxy)
-}
-
-func (s *Service) boundary(next echo.HandlerFunc) echo.HandlerFunc {
-	return func(c echo.Context) error {
-		header := c.Response().Header()
-		header.Set("Cache-Control", "no-store")
-		header.Set("Referrer-Policy", "no-referrer")
-		header.Set("X-Content-Type-Options", "nosniff")
-		header.Set("Content-Security-Policy", contentSecurity)
-		if s.secure {
-			header.Set("Strict-Transport-Security", "max-age=31536000")
-		}
-		if !cloudassert.CanonicalPath(c.Request().URL) {
-			return c.JSON(http.StatusNotFound, map[string]string{"code": "not_found", "message": "Resource was not found"})
-		}
-		if s.redirectLegacyNavigation(c) {
-			return c.Redirect(http.StatusTemporaryRedirect, s.config.PublicURL+c.Request().URL.RequestURI())
-		}
-		return next(c)
-	}
-}
-
-func (s *Service) cookieName(name string) string {
-	if s.secure {
-		return "__Host-detent_" + name
-	}
-	return "detent_entry_" + name
 }
 
 func (s *Service) setCookie(c echo.Context, name, value string, expires time.Time) {
@@ -454,7 +445,7 @@ func (s *Service) setCookie(c echo.Context, name, value string, expires time.Tim
 func (s *Service) storedSession(c echo.Context) (accountSession, error) {
 	cookie, err := c.Cookie(s.cookieName("session"))
 	if err != nil || cookie.Value == "" || len(cookie.Value) > 256 {
-		return accountSession{}, errNoSession
+		return accountSession{}, ErrNoSession
 	}
 	return s.auth.session(c.Request().Context(), apikey.HashToken(cookie.Value))
 }
@@ -464,11 +455,15 @@ func (s *Service) session(c echo.Context) (accountSession, error) {
 	if err != nil {
 		return accountSession{}, err
 	}
-	now := s.config.now()
+	now := s.config.Now()
 	method := c.Request().Method
 	// Staff and support sessions reach across organizations, so they are
 	// re-verified on every request rather than trusted for the recheck window.
-	cacheable := s.platformRole(c.Request().Context(), session.Email) == "" && session.Identity.SupportActor == ""
+	role, err := s.readPlatformRole(c.Request().Context(), session.Email)
+	if err != nil {
+		return accountSession{}, err
+	}
+	cacheable := role == "" && session.Identity.SupportActor == ""
 	if cacheable && (method == http.MethodGet || method == http.MethodHead) && session.Identity.ExpiresAt.After(now) && s.verified.fresh(session.Hash, now) {
 		return session, nil
 	}
@@ -480,7 +475,10 @@ func (s *Service) session(c echo.Context) (accountSession, error) {
 			reason = auth.HostedReasonSessionInvalid
 		}
 		s.config.Logger.InfoContext(c.Request().Context(), "hosted session revalidation failed", "reason", reason, "request_id", auth.HostedRequestID(c.Response(), c.Request()))
-		return accountSession{}, errNoSession
+		if err != nil && entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable {
+			return accountSession{}, err
+		}
+		return accountSession{}, ErrNoSession
 	}
 	s.verified.record(session.Hash, now)
 	return session, nil
@@ -542,6 +540,12 @@ func (s *Service) browserUnavailable(c echo.Context, status int) error {
 }
 
 func (s *Service) loginDenied(c echo.Context, status int, message string, denial auth.HostedDenial) error {
+	if status >= http.StatusBadRequest && status < http.StatusInternalServerError && denial.Err != nil {
+		status = entryAuthStatus(denial.Err, status)
+		if status == http.StatusServiceUnavailable {
+			message = "Sign-in is temporarily unavailable"
+		}
+	}
 	denial.Status = status
 	auth.LogHostedDenial(s.config.Logger, c.Response(), c.Request(), denial)
 	return s.denied(c, status, message)
@@ -550,21 +554,13 @@ func (s *Service) loginDenied(c echo.Context, status int, message string, denial
 func (s *Service) home(c echo.Context) error {
 	if session, err := s.session(c); err == nil {
 		return c.Redirect(http.StatusSeeOther, s.landing(c.Request().Context(), session.Email, session.Identity))
+	} else if entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable {
+		return c.NoContent(http.StatusServiceUnavailable)
 	}
 	if served, err := s.clientShell(c); served || err != nil {
 		return err
 	}
 	return s.render(c, http.StatusOK, templates.HostedPageData{Mode: "login", Title: "Sign in"})
-}
-
-func (s *Service) sameOrigin(c echo.Context) bool {
-	header := c.Request().Header
-	origin := header.Get("Origin")
-	if origin == "null" {
-		return header.Get("Sec-Fetch-Site") == "same-origin"
-	}
-	return origin != "" && (origin == strings.TrimRight(s.config.PublicURL, "/") ||
-		s.legacyHostedRequest(c.Request()) && origin == "https://"+c.Request().Host)
 }
 
 func (s *Service) csrfValid(c echo.Context, session accountSession, organization string) bool {
@@ -584,4 +580,12 @@ func (s *Service) contentSecurity() string {
 		return contentSecurity
 	}
 	return strings.Replace(contentSecurity, "connect-src 'self'", "connect-src 'self' "+strings.TrimRight(s.config.Attachments.Endpoint, "/"), 1)
+}
+
+func (s *Service) ForgetSessionVerifications() {
+	s.verified.reset()
+}
+
+func (s *Service) OAuthBackfillDone() <-chan struct{} {
+	return s.oauthBackfillDone
 }

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -27,22 +28,30 @@ import (
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/hubserver"
+	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/testenv"
 )
 
 const provisioningFixtureTimeout = 2 * time.Minute
 
 type processLauncher struct {
-	databaseTemplate string
-	billing          func() *hubserver.HostedBillingConfig
-	plans            *hubserver.HostedPlansConfig
-	provider         *fakeProvider
-	key              ed25519.PrivateKey
-	mu               sync.Mutex
-	running          map[string]func()
-	failures         map[string]error
-	transports       map[string]*http.Transport
-	useUnix          bool
-	starts           int
+	clientFS          fs.FS
+	configureDatabase func(*hubserver.Config)
+	databases         map[string]*sql.DB
+	billing           func() *hostedplans.HostedBillingConfig
+	plans             *hostedplans.HostedPlansConfig
+	provider          *fakeProvider
+	key               ed25519.PrivateKey
+	mu                sync.Mutex
+	running           map[string]func()
+	failures          map[string]error
+	transports        map[string]*http.Transport
+	useUnix           bool
+	starts            int
+	checks            map[string]func(context.Context) error
 }
 
 func (l *processLauncher) Start(_ context.Context, spec TenantSpec) error {
@@ -55,27 +64,29 @@ func (l *processLauncher) Start(_ context.Context, spec TenantSpec) error {
 	if err != nil {
 		return err
 	}
-	if err := copyTenantDatabaseTemplate(l.databaseTemplate, filepath.Join(spec.Directory, "hub.db")); err != nil {
-		return err
-	}
 	config := hubserver.Config{
-		DatabasePath: filepath.Join(spec.Directory, "hub.db"), GitHubDisabled: true,
+		StaticFS:          l.clientFS,
 		InitialAdminToken: []byte(testAdminKey), Logger: slog.New(slog.DiscardHandler),
-		Hosted: &hubserver.HostedConfig{
+		Hosted: &hostedplans.HostedConfig{
 			OrganizationID: spec.Organization.ID, WorkOSOrganizationID: spec.Organization.ProviderID, PublicURL: spec.PublicURL, Provider: l.provider,
 			StaffEmails: []string{"staff@example.test", "support@example.test"}, SupportActors: []string{"support@example.test"},
-			SharedEntry: &hubserver.HostedSharedEntry{Issuer: spec.Issuer, PublicKeys: []ed25519.PublicKey{public}, Generation: spec.Organization.Generation},
+			SharedEntry: &hostedplans.HostedSharedEntry{Issuer: spec.Issuer, PublicKeys: []ed25519.PublicKey{public}, Generation: spec.Organization.Generation, ResolveKey: spec.ResolveKey, ArchiveContents: spec.ArchiveContents, Content: spec.Content, RunDetails: spec.RunDetails, Icons: spec.Icons, ReadArchive: spec.ReadArchive},
 			Plans:       l.plans,
 		},
 	}
 	if spec.Organization.CheckoutPrice != "" {
-		config.Hosted.Plans = hubserver.CheckoutHostedPlans(config.Hosted.Plans)
+		config.Hosted.Plans = hostedplans.CheckoutHostedPlans(config.Hosted.Plans)
 	}
 	if l.billing != nil {
 		config.Hosted.Billing = l.billing()
 	}
 	id := spec.Organization.ID
 	delete(l.failures, id)
+	if l.checks == nil {
+		l.checks = make(map[string]func(context.Context) error)
+	}
+	l.checks[id] = spec.Check
+	l.configureDatabase(&config)
 	if l.useUnix {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
@@ -126,6 +137,28 @@ func (l *processLauncher) transport(organization Organization) (http.RoundTrippe
 	return transport, nil
 }
 
+func (l *processLauncher) WaitReady(ctx context.Context, id string) error {
+	l.mu.Lock()
+	check := l.checks[id]
+	running := l.running[id] != nil
+	l.mu.Unlock()
+	if !running || check == nil {
+		return errors.New("tenant fixture is not running")
+	}
+	for {
+		if err := check(ctx); err == nil {
+			return nil
+		}
+		timer := time.NewTimer(tenantProbeInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 func (l *processLauncher) Failure(id string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -137,6 +170,7 @@ func (l *processLauncher) Stop(id string) error {
 	stop, ok := l.running[id]
 	delete(l.running, id)
 	delete(l.transports, id)
+	delete(l.checks, id)
 	l.mu.Unlock()
 	if ok {
 		stop()
@@ -158,15 +192,17 @@ func (l *processLauncher) Close() error {
 }
 
 type provisioningFixture struct {
-	billing  *BillingConfig
-	service  *Service
-	provider *fakeProvider
-	launcher *processLauncher
-	state    string
-	roots    [2]string
-	key      ed25519.PrivateKey
-	timeout  time.Duration
-	now      func() time.Time
+	configureEntry []func(*Config)
+	objects        *spacesFixture
+	billing        *BillingConfig
+	service        *Service
+	provider       *fakeProvider
+	launcher       *processLauncher
+	state          string
+	roots          [2]string
+	key            ed25519.PrivateKey
+	timeout        time.Duration
+	now            func() time.Time
 }
 
 func shortTempDir(t *testing.T) string {
@@ -184,27 +220,26 @@ func socketFixtureFits(root string) bool {
 	return len(path) < len(syscall.RawSockaddrUnix{}.Path)
 }
 
-func newProvisioningFixture(t *testing.T, maxTenants int, mutate func(*AllocationConfig)) *provisioningFixture {
-	return newProvisioningFixtureWith(t, maxTenants, mutate, nil)
+func newProvisioningFixture(t *testing.T, maxTenants int, mutate func(*AllocationConfig), configureEntry ...func(*Config)) *provisioningFixture {
+	return newProvisioningFixtureWith(t, maxTenants, mutate, nil, configureEntry...)
 }
 
-func newProvisioningFixtureWith(t *testing.T, maxTenants int, mutate func(*AllocationConfig), configure func(*provisioningFixture)) *provisioningFixture {
+func newProvisioningFixtureWith(t *testing.T, maxTenants int, mutate func(*AllocationConfig), configure func(*provisioningFixture), configureEntry ...func(*Config)) *provisioningFixture {
 	t.Helper()
-	if testing.Short() {
-		t.Skip("SQLite tenant provisioning integration")
-	}
-
 	seed := make([]byte, ed25519.SeedSize)
 	seed[1] = 7
 	root := shortTempDir(t)
 	f := &provisioningFixture{provider: newFakeProvider(), state: t.TempDir(), roots: [2]string{filepath.Join(root, "t"), filepath.Join(root, "s")}, key: ed25519.NewKeyFromSeed(seed), timeout: provisioningFixtureTimeout}
 	for _, user := range []string{"member", "eve", "fay"} {
-		f.provider.users["user_"+user] = user + "@example.test"
+		f.provider.Users["user_"+user] = user + "@example.test"
 	}
-	f.launcher = &processLauncher{databaseTemplate: hubDatabasePath(t), provider: f.provider, key: f.key, plans: capacityPlans(), running: map[string]func(){}, transports: map[string]*http.Transport{}, useUnix: socketFixtureFits(root)}
+	databases := make(map[string]*sql.DB)
+	f.launcher = &processLauncher{configureDatabase: configurePostgresTenants(t, databases), databases: databases, provider: f.provider, key: f.key, plans: capacityPlans(), running: map[string]func(){}, transports: map[string]*http.Transport{}, useUnix: socketFixtureFits(root)}
 	if configure != nil {
 		configure(f)
 	}
+	f.objects = newSpacesFixture(t, false)
+	f.configureEntry = append([]func(*Config){entryPostgresConfig(t)}, configureEntry...)
 	f.open(t, maxTenants, mutate)
 	return f
 }
@@ -216,9 +251,15 @@ func (f *provisioningFixture) open(t *testing.T, maxTenants int, mutate func(*Al
 		mutate(allocation)
 	}
 	config := Config{Platform: PlatformConfig{BootstrapAdminEmail: "bootstrap@example.test"}, PublicURL: testPublicURL, ListenAddress: "127.0.0.1:0", Issuer: "entry", SigningKey: f.key, Provider: f.provider,
-		StaffEmails: []string{"staff@example.test"}, StateDir: f.state, Logger: slog.New(slog.DiscardHandler), clientFS: fstest.MapFS{}, Allocation: allocation, Billing: f.billing, tenantStartTimeout: f.timeout, now: f.now}
+		StaffEmails: []string{"staff@example.test"}, StateDir: f.state, Logger: slog.New(slog.DiscardHandler), ClientFS: fstest.MapFS{}, Allocation: allocation, Billing: f.billing, tenantStartTimeout: f.timeout, Now: f.now}
 	if !f.launcher.useUnix {
-		config.transport = f.launcher.transport
+		config.Transport = f.launcher.transport
+	}
+	storage := f.objects.Config()
+	storage.Endpoint = "https://storage.example.test"
+	config.Attachments, config.AttachmentTransport = &storage, f.objects.Transport
+	for _, configure := range f.configureEntry {
+		configure(&config)
 	}
 	service, err := Open(t.Context(), config)
 	if err != nil {
@@ -230,32 +271,32 @@ func (f *provisioningFixture) open(t *testing.T, maxTenants int, mutate func(*Al
 
 func (f *provisioningFixture) create(t *testing.T, b *browser, name string) page {
 	t.Helper()
-	response, body := b.get("/organizations/new")
+	response, body := b.Get("/organizations/new")
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("new organization page = %d", response.StatusCode)
 	}
 	_, rest, _ := strings.Cut(body, `name="creation_key" value="`)
 	key, _, _ := strings.Cut(rest, `"`)
-	return b.do(http.MethodPost, "/organizations", url.Values{"name": {name}, "creation_key": {key}, "csrf": {csrfFrom(t, body)}}, nil)
+	return b.Do(http.MethodPost, "/organizations", url.Values{"name": {name}, "creation_key": {key}, "csrf": {csrfFrom(t, body)}}, nil)
 }
 
 func (f *provisioningFixture) waitState(t *testing.T, id string, states ...string) Organization {
 	t.Helper()
-	deadline := time.Now().Add(provisioningFixtureTimeout)
-	for {
-		organization, err := f.service.registry.Organization(t.Context(), id)
-		if err == nil {
-			for _, state := range states {
-				if organization.State == state {
-					return organization
-				}
+	var organization Organization
+	testenv.WaitUntil(t, t.Context(), func() error {
+		var err error
+		organization, err = f.service.registry.Organization(t.Context(), id)
+		if err != nil {
+			return err
+		}
+		for _, state := range states {
+			if organization.State == state {
+				return nil
 			}
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("organization %s state = %+v, want %v (%v)", id, organization, states, err)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+		return fmt.Errorf("organization state = %s, want %v", organization.State, states)
+	})
+	return organization
 }
 
 func organizationFromLocation(t *testing.T, location string) string {
@@ -269,111 +310,151 @@ func organizationFromLocation(t *testing.T, location string) string {
 }
 
 func TestProvisioningSelfServiceJourney(t *testing.T) {
-	if testing.Short() {
-		t.Skip("live service integration")
-	}
-
 	t.Parallel()
-	f := newProvisioningFixture(t, 3, nil)
+	for _, backend := range []string{"postgres"} {
+		t.Run(backend, func(t *testing.T) { testProvisioningSelfServiceJourney(t, entryBackendConfig(t, backend)) })
+	}
+}
+
+func TestTenantRequestBudget(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		budget    time.Duration
+		wantHub   time.Duration
+		wantProxy time.Duration
+	}{
+		{name: "default with long poll headroom", wantHub: 30 * time.Second, wantProxy: 40 * time.Second},
+		{name: "configured budget", budget: 53 * time.Second, wantHub: 53 * time.Second, wantProxy: 53 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			service := &Service{config: Config{
+				Allocation:          &AllocationConfig{TenantRoot: root},
+				SigningKey:          ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)),
+				tenantRequestBudget: tc.budget,
+			}}
+			organization := Organization{ID: "org_example", Endpoint: "unix:" + filepath.Join(root, "hub.sock")}
+			if got := service.tenantSpec(organization).RequestBudget; got != tc.wantHub {
+				t.Errorf("tenant launch budget = %s, want %s", got, tc.wantHub)
+			}
+			transport, err := service.tenantTransport(organization)
+			if err != nil {
+				t.Fatal(err)
+			}
+			proxy, ok := transport.(*http.Transport)
+			if !ok || proxy.ResponseHeaderTimeout != tc.wantProxy {
+				t.Fatalf("unexpected proxy transport %+v, want %s response header budget", transport, tc.wantProxy)
+			}
+		})
+	}
+}
+
+func testProvisioningSelfServiceJourney(t *testing.T, configureStorage func(*Config)) {
+	t.Parallel()
+	f := newProvisioningFixture(t, 3, nil, configureStorage)
 	member := newBrowser(t, f.service.Handler())
-	member.login("/auth/oidc/start", "user_member:")
-	_, chooser := member.get("/organizations")
+	member.Login("/auth/oidc/start", "user_member:")
+	_, chooser := member.Get("/organizations")
 	if !strings.Contains(chooser, `href="/organizations/new"`) {
 		t.Fatal("chooser does not offer organization creation")
 	}
-	response, body := member.get("/organizations/new")
+	response, body := member.Get("/organizations/new")
 	_, rest, _ := strings.Cut(body, `name="creation_key" value="`)
 	key, _, _ := strings.Cut(rest, `"`)
 	form := url.Values{"name": {"Delta"}, "creation_key": {key}, "csrf": {csrfFrom(t, body)}}
-	first := member.do(http.MethodPost, "/organizations", form, nil)
+	first := member.Do(http.MethodPost, "/organizations", form, nil)
 	if response.StatusCode != http.StatusOK || first.StatusCode != http.StatusSeeOther {
 		t.Fatalf("create = %d: %s", first.StatusCode, first.Body)
 	}
 	id := organizationFromLocation(t, first.Header.Get("Location"))
-	if again := member.do(http.MethodPost, "/organizations", form, nil); again.Header.Get("Location") != first.Header.Get("Location") {
+	if again := member.Do(http.MethodPost, "/organizations", form, nil); again.Header.Get("Location") != first.Header.Get("Location") {
 		t.Fatalf("retried intent created %q, want %q", again.Header.Get("Location"), first.Header.Get("Location"))
 	}
 	changed := url.Values{"name": {"Other"}, "creation_key": {key}, "csrf": form["csrf"]}
-	if conflict := member.do(http.MethodPost, "/organizations", changed, nil); conflict.StatusCode != http.StatusConflict {
+	if conflict := member.Do(http.MethodPost, "/organizations", changed, nil); conflict.StatusCode != http.StatusConflict {
 		t.Fatalf("changed intent status = %d", conflict.StatusCode)
 	}
 	ready := f.waitState(t, id, "ready")
-	if f.provider.creates != 1 || ready.ProviderID != "porg_"+id || ready.Generation != 1 {
-		t.Fatalf("provider creates = %d, organization = %+v", f.provider.creates, ready)
+	if f.provider.Creates != 1 || ready.ProviderID != "porg_"+id || ready.Generation != 1 {
+		t.Fatalf("provider creates = %d, organization = %+v", f.provider.Creates, ready)
 	}
-	if status, _ := member.get("/organizations/" + id + "/provisioning"); status.StatusCode != http.StatusSeeOther {
+	if status, _ := member.Get("/organizations/" + id + "/provisioning"); status.StatusCode != http.StatusSeeOther {
 		t.Fatalf("ready provisioning page = %d", status.StatusCode)
 	}
-	member.login("/organizations/"+id+"/organization", "user_member:porg_"+id)
-	response, body = member.get("/organizations/" + id + "/organization")
-	if response.StatusCode != http.StatusOK || !strings.Contains(body, "Delta") || !strings.Contains(body, `/organizations/`+id+`/delete`) {
+	member.Login("/organizations/"+id+"/organization", "user_member:porg_"+id)
+	response, body = member.Get("/organizations/" + id + "/app/bootstrap")
+	if response.StatusCode == http.StatusPermanentRedirect {
+		response, body = member.Get(response.Header.Get("Location"))
+	}
+	if response.StatusCode != http.StatusOK {
 		t.Fatalf("owner page = %d %s", response.StatusCode, body)
 	}
 	if quota := f.create(t, member, "Second"); quota.StatusCode != http.StatusUnprocessableEntity {
 		t.Fatalf("second organization without a paid plan status = %d", quota.StatusCode)
 	}
 	eve := newBrowser(t, f.service.Handler())
-	eve.login("/auth/oidc/start", "user_eve:")
-	if peek, _ := eve.get("/organizations/" + id + "/provisioning"); peek.StatusCode != http.StatusNotFound {
+	eve.Login("/auth/oidc/start", "user_eve:")
+	if peek, _ := eve.Get("/organizations/" + id + "/provisioning"); peek.StatusCode != http.StatusNotFound {
 		t.Fatalf("another user saw provisioning status: %d", peek.StatusCode)
 	}
-	if denied, _ := eve.get("/organizations/" + id + "/delete"); denied.StatusCode != http.StatusForbidden {
+	if denied, _ := eve.Get("/organizations/" + id + "/delete"); denied.StatusCode != http.StatusForbidden {
 		t.Fatalf("non-owner delete page = %d", denied.StatusCode)
 	}
-	_, deletePage := member.get("/organizations/" + id + "/delete")
-	if wrong := member.do(http.MethodPost, "/organizations/"+id+"/delete", url.Values{"confirm": {"delta"}, "csrf": {csrfFrom(t, deletePage)}}, nil); wrong.StatusCode != http.StatusUnprocessableEntity {
+	_, deletePage := member.Get("/organizations/" + id + "/delete")
+	if !strings.Contains(deletePage, "Delta") {
+		t.Fatal("delete confirmation does not identify the organization")
+	}
+	if wrong := member.Do(http.MethodPost, "/organizations/"+id+"/delete", url.Values{"confirm": {"delta"}, "csrf": {csrfFrom(t, deletePage)}}, nil); wrong.StatusCode != http.StatusUnprocessableEntity {
 		t.Fatalf("unconfirmed delete = %d", wrong.StatusCode)
 	}
-	deleted := member.do(http.MethodPost, "/organizations/"+id+"/delete", url.Values{"confirm": {"Delta"}, "csrf": {csrfFrom(t, deletePage)}}, nil)
+	deleted := member.Do(http.MethodPost, "/organizations/"+id+"/delete", url.Values{"confirm": {"Delta"}, "csrf": {csrfFrom(t, deletePage)}}, nil)
 	if deleted.StatusCode != http.StatusSeeOther {
 		t.Fatalf("delete = %d: %s", deleted.StatusCode, deleted.Body)
 	}
 	f.waitState(t, id, "deleted")
-	if gone, _ := member.get("/organizations/" + id + "/organization"); gone.StatusCode != http.StatusNotFound {
+	if gone, _ := member.Get("/organizations/" + id + "/app/bootstrap"); gone.StatusCode != http.StatusNotFound {
 		t.Fatalf("deleted organization still routes: %d", gone.StatusCode)
 	}
-	if _, err := os.Stat(filepath.Join(f.roots[0], id, "hub.db")); err != nil {
-		t.Fatalf("deletion removed tenant data: %v", err)
+	var retained int
+	if err := f.launcher.databases[id].QueryRowContext(t.Context(), "SELECT count(*) FROM public.organizations WHERE organization_id=$1", id).Scan(&retained); err != nil || retained != 1 {
+		t.Fatalf("deletion retained tenant data = %d, %v", retained, err)
 	}
-	if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE organizations SET state = 'ready' WHERE id = ?", id); err == nil {
+	if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE platform.organizations SET state = 'ready' WHERE id = $1", id); err == nil {
 		t.Fatal("a deleted organization was resurrected")
 	}
 }
 
 func TestProvisioningCapacityAndRecovery(t *testing.T) {
-	if testing.Short() {
-		t.Skip("live service integration")
-	}
-
 	t.Parallel()
 	f := newProvisioningFixture(t, 1, func(a *AllocationConfig) { a.RetryLimit = 1 })
 	member := newBrowser(t, f.service.Handler())
-	member.login("/auth/oidc/start", "user_member:")
-	f.provider.mu.Lock()
-	f.provider.createFailures = 1
-	f.provider.mu.Unlock()
+	member.Login("/auth/oidc/start", "user_member:")
+	f.provider.Mu.Lock()
+	f.provider.CreateFailures = 1
+	f.provider.Mu.Unlock()
 	created := f.create(t, member, "Delta")
 	id := organizationFromLocation(t, created.Header.Get("Location"))
 	failed := f.waitState(t, id, "failed")
 	if failed.ErrorCode != "provider_organization_failed" {
 		t.Fatalf("failure = %+v", failed)
 	}
-	_, status := member.get("/organizations/" + id + "/provisioning")
+	_, status := member.Get("/organizations/" + id + "/provisioning")
 	if !strings.Contains(status, "Resume setup") {
 		t.Fatalf("failed status page = %s", status)
 	}
-	if resumed := member.do(http.MethodPost, "/organizations/"+id+"/provisioning/resume", url.Values{"csrf": {csrfFrom(t, status)}}, nil); resumed.StatusCode != http.StatusSeeOther {
+	if resumed := member.Do(http.MethodPost, "/organizations/"+id+"/provisioning/resume", url.Values{"csrf": {csrfFrom(t, status)}}, nil); resumed.StatusCode != http.StatusSeeOther {
 		t.Fatalf("resume = %d", resumed.StatusCode)
 	}
 	f.waitState(t, id, "ready")
 	eve := newBrowser(t, f.service.Handler())
-	eve.login("/auth/oidc/start", "user_eve:")
+	eve.Login("/auth/oidc/start", "user_eve:")
 	blocked := organizationFromLocation(t, f.create(t, eve, "Echo").Header.Get("Location"))
 	capacity := f.waitState(t, blocked, "failed")
 	if capacity.ErrorCode != "capacity" || capacity.ProviderID != "" {
 		t.Fatalf("capacity failure = %+v", capacity)
 	}
-	if response, _ := member.get("/organizations/" + id + "/organization"); response.StatusCode == http.StatusNotFound {
+	if response, _ := member.Get("/organizations/" + id + "/app/bootstrap"); response.StatusCode == http.StatusNotFound {
 		t.Fatal("capacity refusal disturbed a ready organization")
 	}
 	if err := f.service.Close(); err != nil {
@@ -384,9 +465,9 @@ func TestProvisioningCapacityAndRecovery(t *testing.T) {
 		t.Fatalf("restart did not relaunch ready tenants: %d starts", f.launcher.starts)
 	}
 	eveAgain := newBrowser(t, f.service.Handler())
-	eveAgain.login("/auth/oidc/start", "user_eve:")
-	_, status = eveAgain.get("/organizations/" + blocked + "/provisioning")
-	eveAgain.do(http.MethodPost, "/organizations/"+blocked+"/provisioning/resume", url.Values{"csrf": {csrfFrom(t, status)}}, nil)
+	eveAgain.Login("/auth/oidc/start", "user_eve:")
+	_, status = eveAgain.Get("/organizations/" + blocked + "/provisioning")
+	eveAgain.Do(http.MethodPost, "/organizations/"+blocked+"/provisioning/resume", url.Values{"csrf": {csrfFrom(t, status)}}, nil)
 	f.waitState(t, blocked, "ready")
 }
 
@@ -400,8 +481,8 @@ func TestProvisioningTenantStartKeepsSlowChild(t *testing.T) {
 				launcher := &silentLauncher{running: map[string]bool{}}
 				service := &Service{config: Config{
 					Allocation: &AllocationConfig{Launcher: launcher}, tenantStartTimeout: 30 * time.Second,
-					SigningKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), now: time.Now,
-					transport: func(Organization) (http.RoundTripper, error) {
+					SigningKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), Now: time.Now,
+					Transport: func(Organization) (http.RoundTripper, error) {
 						return handlerTransport{http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 							if time.Since(started) < readyAfter {
 								w.WriteHeader(http.StatusServiceUnavailable)
@@ -431,10 +512,6 @@ func TestProvisioningTenantStartKeepsSlowChild(t *testing.T) {
 }
 
 func TestProvisioningTenantStartFailure(t *testing.T) {
-	if testing.Short() {
-		t.Skip("real-time lifecycle and timeout integration")
-	}
-
 	t.Parallel()
 	for _, tc := range []struct {
 		name         string
@@ -455,13 +532,13 @@ func TestProvisioningTenantStartFailure(t *testing.T) {
 				f.timeout = 100 * time.Millisecond
 			})
 			member := newBrowser(t, f.service.Handler())
-			member.login("/auth/oidc/start", "user_member:")
+			member.Login("/auth/oidc/start", "user_member:")
 			id := organizationFromLocation(t, f.create(t, member, "Delta").Header.Get("Location"))
 			failed := f.waitState(t, id, "failed")
 			if failed.ErrorCode != "tenant_start_failed" || failed.Step != "tenant_files" || failed.ErrorDetail != tc.wantDetail || failed.Attempts != tc.retryLimit && tc.failure == nil || tc.failure != nil && failed.Attempts != 1 {
 				t.Fatalf("failure = %+v", failed)
 			}
-			status := member.do(http.MethodGet, "/api/cloud/organizations/"+id+"/provisioning", nil, map[string]string{"Accept": "application/json"})
+			status := member.Do(http.MethodGet, "/api/cloud/organizations/"+id+"/provisioning", nil, map[string]string{"Accept": "application/json"})
 			var body struct {
 				State     string `json:"state"`
 				Error     string `json:"error"`
@@ -476,8 +553,8 @@ func TestProvisioningTenantStartFailure(t *testing.T) {
 			launcher.mu.Lock()
 			launcher.err = nil
 			launcher.mu.Unlock()
-			_, page := member.get("/organizations/" + id + "/provisioning")
-			if resumed := member.do(http.MethodPost, "/organizations/"+id+"/provisioning/resume", url.Values{"csrf": {csrfFrom(t, page)}}, nil); resumed.StatusCode != http.StatusSeeOther {
+			_, page := member.Get("/organizations/" + id + "/provisioning")
+			if resumed := member.Do(http.MethodPost, "/organizations/"+id+"/provisioning/resume", url.Values{"csrf": {csrfFrom(t, page)}}, nil); resumed.StatusCode != http.StatusSeeOther {
 				t.Fatalf("resume = %d", resumed.StatusCode)
 			}
 			f.waitState(t, id, "failed")
@@ -489,10 +566,6 @@ func TestProvisioningTenantStartFailure(t *testing.T) {
 }
 
 func TestTenantStartKeepsSlowReadyTenantSupervised(t *testing.T) {
-	if testing.Short() {
-		t.Skip("real-time lifecycle and timeout integration")
-	}
-
 	t.Parallel()
 	for _, tc := range []struct {
 		name        string
@@ -509,7 +582,7 @@ func TestTenantStartKeepsSlowReadyTenantSupervised(t *testing.T) {
 				f.timeout = 100 * time.Millisecond
 			})
 			member := newBrowser(t, f.service.Handler())
-			member.login("/auth/oidc/start", "user_member:")
+			member.Login("/auth/oidc/start", "user_member:")
 			organization := f.waitState(t, organizationFromLocation(t, f.create(t, member, "Delta").Header.Get("Location")), "failed")
 			organization.State = tc.state
 			err := f.service.runStep(t.Context(), &organization, "tenant_start")
@@ -524,24 +597,20 @@ func TestTenantStartKeepsSlowReadyTenantSupervised(t *testing.T) {
 }
 
 func TestProvisioningFailsWhenTenantExitsEveryStart(t *testing.T) {
-	if testing.Short() {
-		t.Skip("live service integration")
-	}
-
 	t.Parallel()
 	launcher := &ExecLauncher{Binary: "/usr/bin/false", RestartLimit: 2, Logger: slog.New(slog.DiscardHandler), Configure: func(TenantSpec) ([]byte, error) { return []byte("{}\n"), nil }}
 	f := newProvisioningFixtureWith(t, 3, func(a *AllocationConfig) { a.RetryLimit = 2; a.Launcher = launcher }, func(f *provisioningFixture) {
 		f.timeout = 20 * time.Second
 	})
 	member := newBrowser(t, f.service.Handler())
-	member.login("/auth/oidc/start", "user_member:")
+	member.Login("/auth/oidc/start", "user_member:")
 	id := organizationFromLocation(t, f.create(t, member, "Delta").Header.Get("Location"))
 	failed := f.waitState(t, id, "failed")
 	want := "the tenant Hub exited 2 times in a row without staying up (last: exit status 1)"
 	if failed.ErrorCode != "tenant_start_failed" || failed.ErrorDetail != want || failed.Attempts > 2 {
 		t.Fatalf("failure = %+v", failed)
 	}
-	status := member.do(http.MethodGet, "/api/cloud/organizations/"+id+"/provisioning", nil, map[string]string{"Accept": "application/json"})
+	status := member.Do(http.MethodGet, "/api/cloud/organizations/"+id+"/provisioning", nil, map[string]string{"Accept": "application/json"})
 	var body struct {
 		State     string `json:"state"`
 		Error     string `json:"error"`
@@ -550,9 +619,7 @@ func TestProvisioningFailsWhenTenantExitsEveryStart(t *testing.T) {
 	if err := json.Unmarshal([]byte(status.Body), &body); err != nil || body.State != "failed" || !body.CanResume || !strings.Contains(body.Error, want) {
 		t.Fatalf("failed provisioning JSON = %s %v", status.Body, err)
 	}
-	launcher.mu.Lock()
-	running := len(launcher.running)
-	launcher.mu.Unlock()
+	running := launcher.Supervised()
 	if running != 0 {
 		t.Fatal("a tenant that never stays up is still supervised after provisioning failed")
 	}
@@ -582,10 +649,6 @@ func TestProvisioningStatusShowsFailureReason(t *testing.T) {
 }
 
 func TestProvisioningPollsReuseProviderSessionVerification(t *testing.T) {
-	if testing.Short() {
-		t.Skip("real-time lifecycle and timeout integration")
-	}
-
 	t.Parallel()
 	for _, tc := range []struct {
 		name      string
@@ -615,36 +678,36 @@ func TestProvisioningPollsReuseProviderSessionVerification(t *testing.T) {
 			launcher := &silentLauncher{err: errors.New("no tenant in this test"), running: map[string]bool{}}
 			f := newProvisioningFixtureWith(t, 3, func(a *AllocationConfig) { a.RetryLimit = 1; a.Launcher = launcher }, func(f *provisioningFixture) { f.now = now })
 			member := newBrowser(t, f.service.Handler())
-			member.login("/auth/oidc/start", "user_member:")
+			member.Login("/auth/oidc/start", "user_member:")
 			id := organizationFromLocation(t, f.create(t, member, "Delta").Header.Get("Location"))
 			poll := func() page {
-				return member.do(http.MethodGet, "/api/cloud/organizations/"+id+"/provisioning", nil, map[string]string{"Accept": "application/json"})
+				return member.Do(http.MethodGet, "/api/cloud/organizations/"+id+"/provisioning", nil, map[string]string{"Accept": "application/json"})
 			}
 			if first := poll(); first.StatusCode != http.StatusOK {
 				t.Fatalf("first poll = %d", first.StatusCode)
 			}
-			f.provider.mu.Lock()
-			before := f.provider.verifications
-			f.provider.mu.Unlock()
+			f.provider.Mu.Lock()
+			before := f.provider.Verifications
+			f.provider.Mu.Unlock()
 			if tc.revoke {
-				f.provider.mu.Lock()
-				clear(f.provider.sessions)
-				f.provider.mu.Unlock()
+				f.provider.Mu.Lock()
+				clear(f.provider.Sessions)
+				f.provider.Mu.Unlock()
 			}
 			mu.Lock()
 			clock = clock.Add(tc.advance)
 			mu.Unlock()
 			if tc.mutate {
-				_, body := member.get("/organizations/" + id + "/provisioning")
-				member.do(http.MethodPost, "/organizations/"+id+"/provisioning/resume", url.Values{"csrf": {csrfFrom(t, body)}}, nil)
+				_, body := member.Get("/organizations/" + id + "/provisioning")
+				member.Do(http.MethodPost, "/organizations/"+id+"/provisioning/resume", url.Values{"csrf": {csrfFrom(t, body)}}, nil)
 			}
 			last := page{}
 			for range tc.polls {
 				last = poll()
 			}
-			f.provider.mu.Lock()
-			calls := f.provider.verifications - before
-			f.provider.mu.Unlock()
+			f.provider.Mu.Lock()
+			calls := f.provider.Verifications - before
+			f.provider.Mu.Unlock()
 			if calls != tc.wantCalls-1 {
 				t.Fatalf("provider verifications after the first poll = %d, want %d", calls, tc.wantCalls-1)
 			}
@@ -656,14 +719,10 @@ func TestProvisioningPollsReuseProviderSessionVerification(t *testing.T) {
 }
 
 func TestProvisioningRejectsIneligibleCreators(t *testing.T) {
-	if testing.Short() {
-		t.Skip("SQLite tenant provisioning integration")
-	}
-
 	t.Parallel()
 	f := newProvisioningFixture(t, 3, func(a *AllocationConfig) { a.AllowedDomains = []string{"allowed.test"} })
 	member := newBrowser(t, f.service.Handler())
-	member.login("/auth/oidc/start", "user_member:")
+	member.Login("/auth/oidc/start", "user_member:")
 	if response := f.create(t, member, "Delta"); response.StatusCode != http.StatusForbidden {
 		t.Fatalf("ineligible create = %d", response.StatusCode)
 	}
@@ -679,17 +738,13 @@ func TestProvisioningRejectsIneligibleCreators(t *testing.T) {
 }
 
 func TestProvisioningResumesInterruptedDeletionAndMemoryFloor(t *testing.T) {
-	if testing.Short() {
-		t.Skip("live service integration")
-	}
-
 	t.Parallel()
 	f := newProvisioningFixture(t, 3, nil)
 	member := newBrowser(t, f.service.Handler())
-	member.login("/auth/oidc/start", "user_member:")
+	member.Login("/auth/oidc/start", "user_member:")
 	id := organizationFromLocation(t, f.create(t, member, "Delta").Header.Get("Location"))
 	f.waitState(t, id, "ready")
-	if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE organizations SET state = 'deleting' WHERE id = ?", id); err != nil {
+	if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE platform.organizations SET state = 'deleting' WHERE id = $1", id); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.service.Close(); err != nil {
@@ -699,7 +754,7 @@ func TestProvisioningResumesInterruptedDeletionAndMemoryFloor(t *testing.T) {
 	f.service.wakeAllocator()
 	f.waitState(t, id, "deleted")
 	eve := newBrowser(t, f.service.Handler())
-	eve.login("/auth/oidc/start", "user_eve:")
+	eve.Login("/auth/oidc/start", "user_eve:")
 	blocked := organizationFromLocation(t, f.create(t, eve, "Echo").Header.Get("Location"))
 	if failed := f.waitState(t, blocked, "failed"); failed.ErrorCode != "capacity" {
 		t.Fatalf("memory floor admission = %+v", failed)
@@ -707,34 +762,30 @@ func TestProvisioningResumesInterruptedDeletionAndMemoryFloor(t *testing.T) {
 }
 
 func TestEntryServesClientAndJSON(t *testing.T) {
-	if testing.Short() {
-		t.Skip("live service integration")
-	}
-
 	t.Parallel()
 	f := newProvisioningFixture(t, 3, func(a *AllocationConfig) {
-		a.Prices = []hubserver.HostedBillingPrice{{PriceID: "price_starter", Label: "Starter", Plan: hubserver.PlanReference{ID: "starter", Version: 1}}}
+		a.Prices = []hostedplans.HostedBillingPrice{{PriceID: "price_starter", Label: "Starter", Plan: hostedplans.PlanReference{ID: "starter", Version: 1}}}
 	})
 	f.service.config.Billing = &BillingConfig{}
-	f.service.config.clientFS = fstest.MapFS{"app/conversation/index.html": {Data: []byte(`<html><head><script src="/static/app/conversation/app.js"></script></head><body><div id="root"></div></body></html>`)}}
+	f.service.config.ClientFS = fstest.MapFS{"app/conversation/index.html": {Data: []byte(`<html><head><script src="/static/app/conversation/app.js"></script></head><body><div id="root"></div></body></html>`)}}
 	stranger := newBrowser(t, f.service.Handler())
-	if response, body := stranger.get("/"); response.StatusCode != http.StatusOK || !strings.Contains(body, `<meta name="detent-surface" content="entry">`) || !strings.Contains(body, `content=""`) {
+	if response, body := stranger.Get("/"); response.StatusCode != http.StatusOK || !strings.Contains(body, `<meta name="detent-surface" content="entry">`) || !strings.Contains(body, `content=""`) {
 		t.Fatalf("sign-in shell = %d %s", response.StatusCode, body)
 	}
-	if response, _ := stranger.get("/organizations"); response.StatusCode != http.StatusSeeOther {
+	if response, _ := stranger.Get("/organizations"); response.StatusCode != http.StatusSeeOther {
 		t.Fatalf("chooser without a session = %d", response.StatusCode)
 	}
-	if response := stranger.do(http.MethodGet, "/api/cloud/organizations", nil, map[string]string{"Accept": "application/json"}); response.StatusCode != http.StatusUnauthorized {
+	if response := stranger.Do(http.MethodGet, "/api/cloud/organizations", nil, map[string]string{"Accept": "application/json"}); response.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("organizations JSON without a session = %d", response.StatusCode)
 	}
 	member := newBrowser(t, f.service.Handler())
-	member.login("/auth/oidc/start", "user_member:")
+	member.Login("/auth/oidc/start", "user_member:")
 	for _, path := range []string{"/organizations", "/organizations/new"} {
-		if response, body := member.get(path); response.StatusCode != http.StatusOK || !strings.Contains(body, "detent-surface") {
+		if response, body := member.Get(path); response.StatusCode != http.StatusOK || !strings.Contains(body, "detent-surface") {
 			t.Fatalf("%s shell = %d", path, response.StatusCode)
 		}
 	}
-	listing := member.do(http.MethodGet, "/api/cloud/organizations", nil, map[string]string{"Accept": "application/json"})
+	listing := member.Do(http.MethodGet, "/api/cloud/organizations", nil, map[string]string{"Accept": "application/json"})
 	var chooser struct {
 		CSRF      string               `json:"csrf"`
 		CanCreate bool                 `json:"can_create"`
@@ -744,7 +795,7 @@ func TestEntryServesClientAndJSON(t *testing.T) {
 		t.Fatalf("organizations JSON = %s %v", listing.Body, err)
 	}
 	jsonHeaders := map[string]string{"Accept": "application/json", "X-CSRF-Token": chooser.CSRF}
-	created := member.do(http.MethodPost, "/organizations", url.Values{"name": {"Delta"}, "creation_key": {"key_0123456789abcdef"}}, jsonHeaders)
+	created := member.Do(http.MethodPost, "/organizations", url.Values{"name": {"Delta"}, "creation_key": {"key_0123456789abcdef"}}, jsonHeaders)
 	var result struct {
 		Next         string            `json:"next"`
 		Organization map[string]string `json:"organization"`
@@ -762,7 +813,7 @@ func TestEntryServesClientAndJSON(t *testing.T) {
 				Label string `json:"label"`
 			} `json:"creation_prices"`
 		}
-		response := member.do(http.MethodGet, path, nil, map[string]string{"Accept": "application/json"})
+		response := member.Do(http.MethodGet, path, nil, map[string]string{"Accept": "application/json"})
 		if err := json.Unmarshal([]byte(response.Body), &limited); err != nil || !limited.CanCreate {
 			t.Fatalf("%s with a used Free slot = %s %v", path, response.Body, err)
 		}
@@ -770,33 +821,34 @@ func TestEntryServesClientAndJSON(t *testing.T) {
 			t.Fatalf("creation plans JSON = %s", response.Body)
 		}
 	}
-	if response, body := member.get("/organizations/" + id + "/provisioning"); response.StatusCode == http.StatusOK && !strings.Contains(body, "detent-surface") {
+	if response, body := member.Get("/organizations/" + id + "/provisioning"); response.StatusCode == http.StatusOK && !strings.Contains(body, "detent-surface") {
 		t.Fatalf("provisioning shell = %s", body)
 	}
-	quota := member.do(http.MethodPost, "/organizations", url.Values{"name": {"Echo"}, "creation_key": {"key_fedcba9876543210"}}, jsonHeaders)
+	quota := member.Do(http.MethodPost, "/organizations", url.Values{"name": {"Echo"}, "creation_key": {"key_fedcba9876543210"}}, jsonHeaders)
 	if quota.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(quota.Body, `"code":"paid_plan_required"`) {
 		t.Fatalf("JSON paid plan required = %d %s", quota.StatusCode, quota.Body)
 	}
-	missing := member.do(http.MethodPost, "/organizations", url.Values{"name": {"Echo"}, "creation_key": {"key_fedcba9876543210"}}, map[string]string{"Accept": "application/json"})
+	missing := member.Do(http.MethodPost, "/organizations", url.Values{"name": {"Echo"}, "creation_key": {"key_fedcba9876543210"}}, map[string]string{"Accept": "application/json"})
 	if missing.StatusCode != http.StatusForbidden || !strings.Contains(missing.Body, `"code":"invalid_csrf"`) {
 		t.Fatalf("JSON missing CSRF = %d %s", missing.StatusCode, missing.Body)
 	}
 	f.waitState(t, id, "ready")
-	status := member.do(http.MethodGet, "/api/cloud/organizations/"+id+"/provisioning", nil, map[string]string{"Accept": "application/json"})
+	status := member.Do(http.MethodGet, "/api/cloud/organizations/"+id+"/provisioning", nil, map[string]string{"Accept": "application/json"})
 	if !strings.Contains(status.Body, `"next":"/delta/work"`) {
 		t.Fatalf("ready provisioning JSON = %s", status.Body)
 	}
-	session := member.do(http.MethodGet, "/api/cloud/session", nil, map[string]string{"Accept": "application/json"})
+	session := member.Do(http.MethodGet, "/api/cloud/session", nil, map[string]string{"Accept": "application/json"})
 	if session.StatusCode != http.StatusOK || !strings.Contains(session.Body, `"csrf":"`+chooser.CSRF+`"`) {
 		t.Fatalf("session JSON = %d %s", session.StatusCode, session.Body)
 	}
-	ready := member.do(http.MethodGet, "/api/cloud/organizations", nil, map[string]string{"Accept": "application/json"})
+	ready := member.Do(http.MethodGet, "/api/cloud/organizations", nil, map[string]string{"Accept": "application/json"})
 	if !strings.Contains(ready.Body, `"id":"`+id+`"`) || !strings.Contains(ready.Body, `"role":"owner"`) {
 		t.Fatalf("ready organizations JSON = %s", ready.Body)
 	}
 }
 
 func TestCanCreateOrganizations(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name       string
 		allocation bool
@@ -823,6 +875,7 @@ func TestCanCreateOrganizations(t *testing.T) {
 }
 
 func TestOwnerFreeAllowance(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name, subject, base, role, price                             string
 		subscribed, grant, expired, featureOnly, deleted, concurrent bool
@@ -846,61 +899,58 @@ func TestOwnerFreeAllowance(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			f := newEntryFixture(t)
-			plans := hubserver.CheckoutHostedPlans(nil)
-			db, err := sql.Open("sqlite", storeDSN(f.fixtures["org_alpha"].path))
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = db.Close() })
-			for _, plan := range plans.Plans {
-				if plan.ID != "free" && plan.ID != "starter" {
-					continue
+			plans := hostedplans.CheckoutHostedPlans(nil)
+			repository := tenantPostgresRepository(t, f.fixtures["org_alpha"])
+			if err := repository.WriteTenant(t.Context(), "org_alpha", corestore.Serving, func(w tenantstore.Writer) error {
+				for _, plan := range plans.Plans {
+					if plan.ID != "free" && plan.ID != "starter" {
+						continue
+					}
+					if err := w.CreateBillingPlan(t.Context(), billingstore.Plan{OrganizationID: "org_alpha", PlanReference: billingstore.PlanReference{ID: plan.ID, Version: plan.Version}, Name: plan.Name, Allowances: plan.Allowances, Features: plan.Features}); err != nil {
+						return err
+					}
 				}
-				raw, err := json.Marshal(plan)
+				assignment, err := w.BillingAssignment(t.Context())
 				if err != nil {
-					t.Fatal(err)
+					return err
 				}
-				if _, err := db.ExecContext(t.Context(), "INSERT INTO hosted_plans(id,version,record_json) VALUES(?,?,?)", plan.ID, plan.Version, string(raw)); err != nil {
-					t.Fatal(err)
+				revision := assignment.Revision
+				assignment.Base = billingstore.PlanReference{ID: test.base, Version: 1}
+				if test.subscribed {
+					assignment.Subscription = &billingstore.PlanReference{ID: "starter", Version: 1}
+					expiry := time.Now().Add(time.Hour)
+					assignment.ExpiresAt = &expiry
 				}
-			}
-			if _, err := db.ExecContext(t.Context(), "UPDATE hosted_plan_assignments SET base_id=?,base_version=1", test.base); err != nil {
+				if err := w.SetBillingAssignment(t.Context(), assignment, revision); err != nil {
+					return err
+				}
+				if test.grant {
+					grant := billingstore.Grant{OrganizationID: "org_alpha", ID: "comp_starter", Plan: billingstore.PlanReference{ID: "starter", Version: 1}, Scope: []string{"projects", "native_execution"}, StartsAt: time.Now().Add(-time.Hour)}
+					if test.expired {
+						expiry := time.Now().Add(-time.Minute)
+						grant.ExpiresAt = &expiry
+					}
+					if test.featureOnly {
+						grant.Scope = []string{"model_choice"}
+					}
+					return w.CreateBillingGrant(t.Context(), grant)
+				}
+				return nil
+			}); err != nil {
 				t.Fatal(err)
-			}
-			if test.subscribed {
-				if _, err := db.ExecContext(t.Context(), "UPDATE hosted_plan_assignments SET subscription_id='starter',subscription_version=1,subscription_expires_at=?", formatTime(time.Now().Add(time.Hour))); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if test.grant {
-				grant := hubserver.HostedGrant{ID: "comp_starter", Plan: hubserver.PlanReference{ID: "starter", Version: 1}, Scope: []string{"projects", "native_execution"}, StartsAt: time.Now().Add(-time.Hour)}
-				if test.expired {
-					expiry := time.Now().Add(-time.Minute)
-					grant.ExpiresAt = &expiry
-				}
-				if test.featureOnly {
-					grant.Scope = []string{"model_choice"}
-				}
-				raw, err := json.Marshal(grant)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := db.ExecContext(t.Context(), "INSERT INTO hosted_complimentary_grants(id,record_json) VALUES(?,?)", grant.ID, string(raw)); err != nil {
-					t.Fatal(err)
-				}
 			}
 			if test.deleted {
-				if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE organizations SET state='deleted' WHERE id='org_alpha'"); err != nil {
+				if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE platform.organizations SET state='deleted' WHERE id='org_alpha'"); err != nil {
 					t.Fatal(err)
 				}
 			}
-			email := f.provider.users[test.subject]
+			email := f.provider.Users[test.subject]
 			if test.role != "" {
-				if _, err := f.service.registry.store.db.ExecContext(t.Context(), "INSERT INTO platform_members(email,role,added_by,added_at,updated_at) VALUES(?,?,'test',?,?)", email, test.role, formatTime(time.Now()), formatTime(time.Now())); err != nil {
+				if _, err := f.service.registry.store.db.ExecContext(t.Context(), "INSERT INTO platform.platform_members(email,role,added_by,added_at,updated_at) VALUES($1,$2,'test',$3,$4)", email, test.role, formatTime(time.Now()), formatTime(time.Now())); err != nil {
 					t.Fatal(err)
 				}
 			}
-			f.service.config.Allocation = &AllocationConfig{SocketRoot: filepath.Join(t.TempDir(), "s"), Prices: []hubserver.HostedBillingPrice{{PriceID: "price_starter", Label: "Starter", Plan: hubserver.PlanReference{ID: "starter", Version: 1}}}}
+			f.service.config.Allocation = &AllocationConfig{SocketRoot: filepath.Join(t.TempDir(), "s"), Prices: []hostedplans.HostedBillingPrice{{PriceID: "price_starter", Label: "Starter", Plan: hostedplans.PlanReference{ID: "starter", Version: 1}}}}
 			f.service.config.Billing = &BillingConfig{}
 			session := accountSession{Subject: test.subject, Email: email}
 			attempts := 1
@@ -945,5 +995,19 @@ func TestOwnerFreeAllowance(t *testing.T) {
 				t.Fatalf("created=%d, paid selection required=%d; want %d, %d", succeeded, paid, attempts-wantPaid, wantPaid)
 			}
 		})
+	}
+}
+
+func TestAllocatorShutdownMissingLauncher(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	close(done)
+	s := &Service{config: Config{Allocation: &AllocationConfig{}}, stopAllocator: cancel, allocatorDone: done}
+	if err := s.closeAllocator(); err == nil {
+		t.Fatal("shutdown accepted an allocation without a launcher")
+	}
+	if ctx.Err() == nil {
+		t.Fatal("shutdown did not cancel allocator work")
 	}
 }

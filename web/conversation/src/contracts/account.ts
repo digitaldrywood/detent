@@ -234,6 +234,7 @@ export const Member = Schema.Struct({
   user_id: Schema.String,
   email: Schema.String,
   name: Schema.optional(Schema.String),
+  profile_picture_url: Schema.optional(Schema.String),
   never_signed_in: Schema.optional(Schema.Boolean),
   role: Schema.String,
   /** `active` for a member who can sign in; anything else is disabled. */
@@ -471,12 +472,11 @@ export const OnboardingStep = Schema.Struct({
 });
 export type OnboardingStep = typeof OnboardingStep.Type;
 
-/** The four steps `Evaluate()` emits, in its order. */
+/** The three steps `Evaluate()` emits, in its order. */
 export const ONBOARDING_STEPS = [
   "Runner",
   "Repository",
   "Checkout",
-  "Run files",
 ] as const;
 
 export const ArtifactBinding = Schema.Struct({
@@ -506,6 +506,8 @@ export const RunnerLocalChecks = Schema.Struct({
   checkout_message: Schema.optional(Schema.String),
   checkout_fix: Schema.optional(Schema.String),
   checkout_at: Schema.optional(Schema.String),
+  configuration_message: Schema.optional(Schema.String),
+  configuration_fix: Schema.optional(Schema.String),
   configuration_at: Schema.optional(Schema.String),
   doctor_at: Schema.optional(Schema.String),
   provider_at: Schema.optional(Schema.String),
@@ -547,6 +549,7 @@ export type RunnerEligibility = typeof RunnerEligibility.Type;
 
 /** `GET {nativeBase}/onboarding` (`onboarding.Project`). */
 export const Onboarding = Schema.Struct({
+  repository_binding_reason: Schema.optional(Schema.Struct({ code: Schema.String, message: Schema.String })),
   repository: Schema.optional(Schema.String),
   latest_run: Schema.optional(Schema.String),
   progress: OnboardingProgress,
@@ -610,6 +613,7 @@ export const ProviderCapacity = Schema.Struct({
   provider: Schema.String,
   backend: Schema.String,
   account_alias: Schema.String,
+  account_label: Schema.optional(Schema.String),
   shared_account_alias: Schema.optional(Schema.String),
   models: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
   max_concurrent: Schema.optional(Schema.Number),
@@ -719,12 +723,15 @@ export const FleetRunner = Schema.Struct({
   state: Schema.String,
   os: Schema.String,
   architecture: Schema.String,
+  antigravity_home: Schema.optional(Schema.String),
   version: Schema.optional(Schema.String),
   host_capacity: Schema.Number,
   host_used: Schema.Number,
   capacity_limit: Schema.Number,
   reported_capacity: Schema.Number,
   provider_capacity: Schema.Array(ProviderCapacity),
+  check_only: Schema.optional(Schema.Boolean),
+  tags: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
   has_heartbeat: Schema.optional(Schema.Boolean),
   last_heartbeat_at: Schema.String,
   leases: Schema.Array(RunnerLease),
@@ -779,6 +786,7 @@ export const Allowance = Schema.Struct({
 export type Allowance = typeof Allowance.Type;
 
 export const FleetUsage = Schema.Struct({
+  unavailable: Schema.optional(Schema.Array(Schema.String)),
   window_ends_at: Schema.String,
   allowances: Schema.Record(Schema.String, Allowance),
 });
@@ -847,6 +855,7 @@ export type PlanGrant = typeof PlanGrant.Type;
 
 /** `GET /plan`: `hubserver.HostedEntitlement`, verbatim. */
 export const PlanReport = Schema.Struct({
+  unavailable: Schema.optional(Schema.Array(Schema.String)),
   name: Schema.optional(Schema.String),
   monthly_usd_cents: Schema.optional(Schema.NullOr(Schema.Number)),
   included_ai_credit_micros: Schema.optional(Schema.NullOr(Schema.Number)),
@@ -1039,6 +1048,39 @@ export const ProjectSpriteAllocation = Schema.Struct({
   revision: Schema.String,
 });
 
+export const ProjectSpriteMetrics = Schema.Struct({
+  project_id: Schema.String,
+  window: Schema.String,
+  window_start: Schema.String,
+  window_end: Schema.String,
+  sample_truncated: Schema.optional(Schema.Boolean),
+  total_jobs: Schema.Number,
+  queued_jobs: Schema.Number,
+  running_jobs: Schema.Number,
+  succeeded_jobs: Schema.Number,
+  failed_jobs: Schema.Number,
+  cancelled_jobs: Schema.Number,
+  failure_attribution: Schema.Struct({
+    source: Schema.Number,
+    instance: Schema.Number,
+    unattributed: Schema.Number,
+  }),
+  claimed_jobs: Schema.Number,
+  finished_jobs: Schema.Number,
+  queue_wait_p50_seconds: Schema.Number,
+  queue_wait_p90_seconds: Schema.Number,
+  run_duration_p50_seconds: Schema.Number,
+  run_duration_p90_seconds: Schema.Number,
+  sprite_active_minutes: Schema.Number,
+  offload: Schema.Struct({
+    remote_jobs_total: Schema.Number,
+    remote_jobs_succeeded: Schema.Number,
+    remote_jobs_failed: Schema.Number,
+    remote_jobs_in_flight: Schema.Number,
+  }),
+});
+export type ProjectSpriteMetrics = typeof ProjectSpriteMetrics.Type;
+
 /** Provider secret presence; credentials are write-only. */
 export const ProjectSecretStatus = Schema.Struct({
  kind: Schema.String,
@@ -1068,44 +1110,14 @@ export const OperatorAPIKeys = Schema.Struct({ keys: Schema.Array(OperatorAPIKey
 export const CreatedOperatorAPIKey = Schema.Struct({ token: Schema.String, project_access: OperatorProjectAccess, project_ids: Schema.Array(Schema.String) });
 export type CreatedOperatorAPIKey = typeof CreatedOperatorAPIKey.Type;
 
-type SelectionSelector = {
-  readonly assignee_in?: readonly string[];
-  readonly author_in?: readonly string[];
-  readonly priority_in?: readonly number[];
-  readonly labels?: { readonly include?: readonly string[]; readonly exclude?: readonly string[] };
-  readonly fields?: readonly { readonly name: string; readonly value: string }[];
-  readonly and?: readonly SelectionSelector[];
-  readonly or?: readonly SelectionSelector[];
-};
-const SelectionSelector: Schema.Codec<SelectionSelector> = Schema.Struct({
-  assignee_in: Schema.optional(Schema.Array(Schema.String)),
-  author_in: Schema.optional(Schema.Array(Schema.String)),
-  priority_in: Schema.optional(Schema.Array(Schema.Number)),
-  labels: Schema.optional(Schema.Struct({ include: Schema.optional(Schema.Array(Schema.String)), exclude: Schema.optional(Schema.Array(Schema.String)) })),
-  fields: Schema.optional(Schema.Array(Schema.Struct({ name: Schema.String, value: Schema.String }))),
-  and: Schema.optional(Schema.Array(Schema.suspend(() => SelectionSelector))),
-  or: Schema.optional(Schema.Array(Schema.suspend(() => SelectionSelector))),
-});
-const SelectionLevel = Schema.Struct({
-  model: Schema.optional(Schema.String), effort: Schema.optional(Schema.String),
-  max_session_duration_ms: Schema.optional(Schema.Number), max_session_tokens: Schema.optional(Schema.Number),
-});
 const SelectionStage = Schema.Struct({
-  model: Schema.optional(Schema.String), effort: Schema.optional(Schema.String),
-  level: Schema.optional(Schema.String), issue_complexity: Schema.optional(Schema.Boolean),
+  backend: Schema.optional(Schema.String),
+  model: Schema.optional(Schema.String),
+  effort: Schema.optional(Schema.String),
 });
 export const CloudSelection = Schema.Struct({
-  enabled: Schema.optional(Schema.Boolean), preset: Schema.optional(Schema.String),
-  normal_model: Schema.optional(Schema.String), complex_model: Schema.optional(Schema.String),
-  backend_kinds: Schema.optional(Schema.Array(Schema.String)), default_level: Schema.optional(Schema.String),
-  levels: Schema.optional(Schema.Record(Schema.String, SelectionLevel)),
+  enabled: Schema.optional(Schema.Boolean),
   stages: Schema.optional(Schema.Record(Schema.String, SelectionStage)),
-  rules: Schema.optional(Schema.Array(Schema.Struct({
-    name: Schema.String, level: Schema.String, disabled: Schema.optional(Schema.Boolean),
-    roles: Schema.optional(Schema.Array(Schema.String)), efforts: Schema.optional(Schema.Array(Schema.String)),
-    selector: Schema.optional(SelectionSelector),
-  }))),
-  unavailable: Schema.optional(Schema.String), fallback_order: Schema.optional(Schema.Array(Schema.String)),
 });
 export type CloudSelection = typeof CloudSelection.Type;
 export const CloudModelSelection = Schema.Struct({

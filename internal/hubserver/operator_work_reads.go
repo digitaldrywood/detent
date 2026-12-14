@@ -2,18 +2,28 @@ package hubserver
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/explain"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubcontent"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -37,12 +47,10 @@ type nativeWorkScheduledRepair struct {
 // These are the same reads used by the native HTTP application, not a proxy.
 type operatorWorkReads struct {
 	service *Service
-	scope   nativeScope
+	scope   hubscope.NativeScope
 }
 
 func (r operatorWorkReads) ReadWork(ctx context.Context, name string, request operatortool.WorkReadRequest) (result operatortool.Result, resultErr error) {
-	ctx, cancel := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancel()
 	defer func() {
 		if resultErr != nil {
 			resultErr = fmt.Errorf("%s: %w", strings.ReplaceAll(name, "_", " "), resultErr)
@@ -50,7 +58,7 @@ func (r operatorWorkReads) ReadWork(ctx context.Context, name string, request op
 	}()
 	s := r.service
 	scope := r.scope
-	scope.project = tracker.ProjectID(request.ProjectID)
+	scope.Project = tracker.ProjectID(request.ProjectID)
 	ctx = s.archiveContext(ctx, scope, request.ArchiveURL)
 	defer func() {
 		if resultErr == nil && len(result.Content) > 0 {
@@ -77,7 +85,7 @@ func (r operatorWorkReads) ReadWork(ctx context.Context, name string, request op
 		params.Del("include")
 		page, err := s.readBulkExport(ctx, scope, params)
 		if err != nil {
-			return operatortool.Result{}, safeWorkReadError(err)
+			return operatortool.Result{}, hubapi.SafeWorkReadError(err)
 		}
 		return operatortool.EncodeBulkExport(page)
 	}
@@ -94,36 +102,42 @@ func (r operatorWorkReads) ReadWork(ctx context.Context, name string, request op
 		return hubWorkResult(r, request, operatortool.NativeWorkPageView(request.ProjectID, page), err)
 	}
 	if name == operatortool.WorkConfig {
-		project, err := readNativeProject(ctx, s.database.reader, scope)
-		if err != nil {
-			return operatortool.Result{}, safeWorkReadError(err)
+		if err := s.authorizeProjectRecord(ctx, scope, false); err != nil {
+			return operatortool.Result{}, hubapi.SafeWorkReadError(err)
 		}
-		contract, err := nativeIssueContract(ctx, s.database.reader, scope)
+		record, err := s.ReadProjectRecord(ctx, scope)
 		if err != nil {
-			return operatortool.Result{}, safeWorkReadError(err)
+			return operatortool.Result{}, hubapi.SafeWorkReadError(err)
+		}
+		project, err := s.projectRecordNative(ctx, record)
+		if err != nil {
+			return operatortool.Result{}, hubapi.SafeWorkReadError(err)
+		}
+		approval, err := s.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)
+		if err != nil {
+			return operatortool.Result{}, hubapi.SafeWorkReadError(err)
+		}
+		contract, err := approvedProjectIssueContract(ctx, scope.Organization, scope.Project, approval)
+		if err != nil {
+			return operatortool.Result{}, hubapi.SafeWorkReadError(err)
 		}
 		templates, err := config.ResolveReporterContracts(contract.Context)
 		if err != nil {
-			return operatortool.Result{}, safeWorkReadError(err)
+			return operatortool.Result{}, hubapi.SafeWorkReadError(err)
 		}
 		issueContract := nativeWorkIssueContract{RequiredSections: contract.Sections}
-		delivery, err := readReleaseDeliveryDelegation(ctx, s.database.reader, scope)
-		if err != nil {
-			return operatortool.Result{}, safeWorkReadError(err)
-		}
-		if delivery.Body != "" {
-			issueContract.ReleaseDelivery = &delivery
-		}
-		approval, found, approvalErr := readProjectPolicy(ctx, s.database.reader, string(scope.organization)+"/"+string(scope.project))
-		if approvalErr == nil && found && approval.Policy.Authored != nil {
+		if approval.Policy.Authored != nil {
 			repairContract, err := config.ResolvePolicyIssueContract(approval.Policy)
 			if err != nil {
-				return operatortool.Result{}, safeWorkReadError(err)
+				return operatortool.Result{}, hubapi.SafeWorkReadError(err)
+			}
+			if body := repairContract.ReleaseDeliveryBody(); body != "" {
+				issueContract.ReleaseDelivery = &nativeReleaseDeliveryDelegation{PolicyID: approval.Policy.ID, Body: body}
 			}
 			if workflow, branch, priority, authorized := repairContract.ScheduledRepairWorkflow(); authorized {
-				repository, err := policyRepository(ctx, s.database.reader, string(scope.organization)+"/"+string(scope.project))
-				if err != nil {
-					return operatortool.Result{}, safeWorkReadError(err)
+				repository := record.Settings.CheckoutRepository
+				if repository == "" {
+					repository = record.Settings.Repository
 				}
 				branches := []string{branch}
 				if branch == "" {
@@ -132,7 +146,12 @@ func (r operatorWorkReads) ReadWork(ctx context.Context, name string, request op
 				issueContract.ScheduledRepair = &nativeWorkScheduledRepair{PolicyID: approval.Policy.ID, Repository: repository, Workflow: workflow, Branches: branches, Body: repairContract.ScheduledRepairBody(), EvidenceSchema: 1, Priority: priority}
 			}
 		}
-		labels, err := readNativeLabels(ctx, s.database.reader, scope)
+		labels, err := s.readNativeLabels(ctx, scope)
+		if err == nil {
+			err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+				return s.authorizeBulkExportItem(ctx, r, scope, "")
+			})
+		}
 		return hubWorkResult(r, request, struct {
 			Project           tracker.NativeProject    `json:"project"`
 			Priorities        []int                    `json:"priorities"`
@@ -141,15 +160,23 @@ func (r operatorWorkReads) ReadWork(ctx context.Context, name string, request op
 			IssueContract     nativeWorkIssueContract  `json:"issue_contract"`
 		}{project, []int{0, 1, 2, 3}, labels, templates, issueContract}, err)
 	}
-	item, err := s.resolveOperatorNativeReadItem(ctx, s.database.reader, scope, request.Reference)
+	includeChangeSequence := name == operatortool.WorkItem || name == operatortool.WorkExport
+	item, err := s.resolveOperatorRecordReadItemWithSequence(ctx, scope, request.Reference, includeChangeSequence)
 	if err != nil {
-		return operatortool.Result{}, safeWorkReadError(err)
+		return operatortool.Result{}, hubapi.SafeWorkReadError(err)
 	}
 	request.Reference = string(item.WorkItemID)
 	switch name {
 	case operatortool.BoardReceipt, operatortool.BoardSession, operatortool.BoardSessionHistory, operatortool.WorkAttemptReceipt, operatortool.GitHubScopeTimings:
-		if name == operatortool.GitHubScopeTimings && scope.credential.Runner.RunnerID != "" && scope.credential.Runner.RunnerID != request.RunnerID {
+		if name == operatortool.GitHubScopeTimings && scope.Credential.Runner.RunnerID != "" && scope.Credential.Runner.RunnerID != request.RunnerID {
 			return operatortool.Result{}, explain.ErrNotFound
+		}
+		if name == operatortool.WorkAttemptReceipt && request.Cursor != "" {
+			evidence, _, _, err := s.readSelectedNativeRuntimeTenant(ctx, scope, string(item.WorkItemID), runtimeAttemptSelector{attemptID: request.NativeAttemptID, evidenceAfter: request.Cursor})
+			if err != nil {
+				return operatortool.Result{}, hubapi.SafeWorkReadError(err)
+			}
+			return operatortool.NativeRuntimeResult(name, request, evidence)
 		}
 		if request.Cursor != "" {
 			return operatortool.Result{}, operatortool.ErrInvalidArguments
@@ -158,41 +185,38 @@ func (r operatorWorkReads) ReadWork(ctx context.Context, name string, request op
 		if request.AttemptID > 0 {
 			selector = strconv.FormatInt(request.AttemptID, 10)
 		}
-		evidence, err := s.readNativeRuntime(ctx, scope, request.Reference, selector)
+		evidence, err := s.ReadNativeRuntime(ctx, scope, request.Reference, selector)
 		if err != nil {
-			return operatortool.Result{}, safeWorkReadError(err)
+			return operatortool.Result{}, hubapi.SafeWorkReadError(err)
 		}
 		if name == operatortool.WorkAttemptReceipt && evidence.Attempt != nil {
-			evidence.ValidationAudit, err = readValidationAudit(ctx, s.database.reader, scope, "", request.Reference, "", evidence.Attempt.AttemptID)
+			evidence.ValidationAudit, err = s.readValidationAuditRecord(ctx, scope, item, evidence.Attempt)
 			if err != nil {
-				return operatortool.Result{}, safeWorkReadError(err)
+				return operatortool.Result{}, hubapi.SafeWorkReadError(err)
 			}
 		}
 		return operatortool.NativeRuntimeResult(name, request, evidence)
+	}
+	switch name {
 	case operatortool.WorkItem:
 		if request.View == "recovery" {
 			params := url.Values{"view": {"recovery"}, "limit": {"1"}, "cursor": {request.Cursor}}
-			recovery, err := s.readNativeRecoveryPage(ctx, scope, request.Reference, "/api/v2/organizations/"+url.PathEscape(string(scope.organization))+"/projects/"+url.PathEscape(string(scope.project))+"/work-items/"+url.PathEscape(request.Reference), params)
+			recovery, err := s.readNativeRecoveryPageTenant(ctx, scope, request.Reference, "/api/v2/organizations/"+url.PathEscape(string(scope.Organization))+"/projects/"+url.PathEscape(string(scope.Project))+"/work-items/"+url.PathEscape(request.Reference), params)
 			return hubWorkResult(r, request, recovery.Continuation, err)
 		}
 		view := operatortool.NativeItemView(request.ProjectID, item)
 		if strings.Contains(item.Body, "detent-checks") {
-			view.ValidationAudit, err = readValidationAudit(ctx, s.database.reader, scope, request.Reference, "", "", "")
+			view.ValidationAudit, err = s.readValidationAuditRecord(ctx, scope, item, nil)
 		}
 		return hubWorkResult(r, request, view, err)
 	case operatortool.WorkExport:
 		return hubWorkResult(r, request, item, nil)
 	case operatortool.WorkRelationships:
-		related, err := readNativeRelated(ctx, s.database.reader, scope, item.WorkItemID)
+		related, err := s.readWorkItemRelationshipPage(ctx, scope, request, item)
 		if err != nil {
-			return operatortool.Result{}, safeWorkReadError(err)
+			return operatortool.Result{}, hubapi.SafeWorkReadError(err)
 		}
-		return hubWorkResult(r, request, struct {
-			Dependencies []tracker.NativeWorkItemID  `json:"dependencies"`
-			Blockers     []tracker.NativeDependency  `json:"blockers"`
-			References   []tracker.ExternalReference `json:"references"`
-			Related      []tracker.NativeDependency  `json:"related"`
-		}{item.Dependencies, item.Blockers, item.ExternalReferences, related}, nil)
+		return hubWorkResult(r, request, related, nil)
 	case operatortool.WorkComments:
 		page, err := s.readComments(ctx, scope, request.Reference, params)
 		return hubWorkResult(r, request, page, err)
@@ -211,7 +235,7 @@ func (r operatorWorkReads) ReadWork(ctx context.Context, name string, request op
 		// The review/artifacts child owns those application detail operations.
 		changes, err := s.readChanges(ctx, scope, request.Reference)
 		if err != nil {
-			return operatortool.Result{}, safeWorkReadError(err)
+			return operatortool.Result{}, hubapi.SafeWorkReadError(err)
 		}
 		refs := make([]operatortool.WorkReference, 0, len(changes))
 		for _, change := range changes {
@@ -220,7 +244,7 @@ func (r operatorWorkReads) ReadWork(ctx context.Context, name string, request op
 		if request.Cursor != "" {
 			return operatortool.Result{}, operatortool.ErrInvalidArguments
 		}
-		artifacts, err := s.readArtifactReferences(ctx, scope, request.Reference)
+		artifacts, err := s.readArtifactReferences(ctx, scope, request.Reference, "")
 		if err != nil {
 			return operatortool.Result{}, err
 		}
@@ -245,97 +269,25 @@ func (r operatorWorkReads) ReadWork(ctx context.Context, name string, request op
 
 func hubWorkResult[T any](r operatorWorkReads, request operatortool.WorkReadRequest, data T, err error) (operatortool.Result, error) {
 	if err != nil {
-		return operatortool.Result{}, safeWorkReadError(err)
+		return operatortool.Result{}, hubapi.SafeWorkReadError(err)
 	}
-	view := operatortool.WorkReadResult[T]{ProjectID: request.ProjectID, Reference: request.Reference, URL: operatortool.WorkItemURL(request.ProjectID, request.Reference), GeneratedAt: r.service.config.now(), Freshness: explain.SourceAvailable, Data: data}
+	view := operatortool.WorkReadResult[T]{ProjectID: request.ProjectID, Reference: request.Reference, URL: operatortool.WorkItemURL(request.ProjectID, request.Reference), GeneratedAt: r.service.config.Clock(), Freshness: explain.SourceAvailable, Data: data}
 	if _, ok := any(data).(operatortool.NativeItem); ok {
 		return operatortool.EncodeWorkItemResult(view)
 	}
 	return operatortool.EncodeResult(view)
 }
 
-func safeWorkReadError(err error) error {
-	var export *operatortool.WorkBulkExportItemError
-	if errors.As(err, &export) {
-		return err
-	}
-	var ambiguous *explain.AmbiguousIdentityError
-	if errors.Is(err, explain.ErrNotFound) || errors.Is(err, operatortool.ErrProjectScopeRequired) || errors.Is(err, operatortool.ErrAccessDenied) || errors.Is(err, operatortool.ErrInvalidArguments) || errors.As(err, &ambiguous) {
-		return err
-	}
-	if errors.Is(err, sql.ErrNoRows) || isNativeNotFound(err) {
-		return explain.ErrNotFound
-	}
-	if archive := nativeArchiveReadError(err); archive != nil {
-		return archive
-	}
-	var native *nativeError
-	if errors.As(err, &native) && native.status == 422 {
-		return &operatortool.RequestError{Code: native.Code, Message: native.Message}
-	}
-	return &operatortool.ReadUnavailableError{Err: err}
+func (s *Service) resolveOperatorNativeReadItem(ctx context.Context, _ hubapi.NativeQueryer, scope hubscope.NativeScope, reference string) (tracker.NativeIssue, error) {
+	return s.resolveOperatorRecordReadItem(ctx, scope, reference)
 }
 
-func (s *Service) resolveOperatorNativeReadItem(ctx context.Context, query nativeQueryer, scope nativeScope, reference string) (tracker.NativeIssue, error) {
-	item, err := s.resolveOperatorNativeItem(ctx, query, scope, reference)
-	if scope.credential.HostedRole == "reporter" || !errors.Is(err, sql.ErrNoRows) || !strings.HasPrefix(reference, "wi_") {
-		return item, err
+func (s *Service) resolveOperatorNativeItem(ctx context.Context, _ hubapi.NativeQueryer, scope hubscope.NativeScope, reference string) (tracker.NativeIssue, error) {
+	item, err := s.resolveOperatorRecordReadItem(ctx, scope, reference)
+	if errors.Is(err, explain.ErrNotFound) || errors.Is(err, operatortool.ErrProjectScopeRequired) {
+		return tracker.NativeIssue{}, hubapi.NativeNotFound()
 	}
-	var project string
-	lookupErr := query.QueryRowContext(ctx, "SELECT project_id FROM issues WHERE organization_id=? AND native_id=?", scope.organization, reference).Scan(&project)
-	if errors.Is(lookupErr, sql.ErrNoRows) {
-		return tracker.NativeIssue{}, explain.ErrNotFound
-	}
-	if lookupErr != nil {
-		return tracker.NativeIssue{}, lookupErr
-	}
-	if project == string(scope.project) {
-		return tracker.NativeIssue{}, err
-	}
-	otherScope := scope
-	otherScope.project = tracker.ProjectID(project)
-	authErr := s.requireHostedProject(ctx, query, otherScope, false)
-	if authErr == nil {
-		authErr = authorizeNativeProject(ctx, query, otherScope)
-	}
-	if isNativeNotFound(authErr) || errors.Is(authErr, operatortool.ErrAccessDenied) {
-		return tracker.NativeIssue{}, operatortool.ErrProjectScopeRequired
-	}
-	if authErr != nil {
-		return tracker.NativeIssue{}, authErr
-	}
-	return tracker.NativeIssue{}, explain.ErrNotFound
-}
-
-func (s *Service) resolveOperatorNativeItem(ctx context.Context, query nativeQueryer, scope nativeScope, reference string) (tracker.NativeIssue, error) {
-	if strings.Contains(reference, "/") {
-		id, err := s.readableReference(ctx, query, scope, reference)
-		if err != nil {
-			return tracker.NativeIssue{}, err
-		}
-		reference = id
-	}
-	if strings.HasPrefix(reference, "wi_") {
-		item, _, err := readNativeIssue(ctx, query, scope, reference)
-		return s.nativeIssueResponse(item), err
-	}
-	value := reference
-	if prefix, number, ok := strings.Cut(reference, "#"); ok {
-		if prefix != "" && prefix != string(scope.project) {
-			return tracker.NativeIssue{}, explain.ErrNotFound
-		}
-		value = number
-	}
-	number, err := strconv.Atoi(value)
-	if err != nil || number <= 0 {
-		return tracker.NativeIssue{}, explain.ErrNotFound
-	}
-	var id string
-	if err := query.QueryRowContext(ctx, "SELECT native_id FROM issues WHERE organization_id=? AND project_id=? AND number=?", scope.organization, scope.project, number).Scan(&id); err != nil {
-		return tracker.NativeIssue{}, err
-	}
-	item, _, err := readNativeIssue(ctx, query, scope, id)
-	return s.nativeIssueResponse(item), err
+	return item, err
 }
 
 func (operatorWorkReads) WorkReadNames(context.Context) []string {
@@ -343,30 +295,230 @@ func (operatorWorkReads) WorkReadNames(context.Context) []string {
 }
 
 func (r operatorWorkReads) Explain(ctx context.Context, query explain.Query) (explain.IssueExplanation, error) {
-	ctx = context.WithValue(ctx, explanationReadKey{}, true)
-	ctx, cancel := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancel()
+	ctx = r.service.withRequestDetails(context.WithValue(ctx, hubcontent.ExplanationReadKey{}, true))
 	ctx, err := operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: apikey.ScopeRead, ProjectID: query.ProjectID})
 	if err != nil {
 		return explain.IssueExplanation{}, err
 	}
 	scope := r.scope
-	scope.project = tracker.ProjectID(query.ProjectID)
-	issue, err := r.service.resolveOperatorNativeReadItem(ctx, r.service.database.reader, scope, query.Reference)
+	scope.Project = tracker.ProjectID(query.ProjectID)
+	issue, err := r.service.resolveOperatorRecordReadItem(ctx, scope, query.Reference)
 	if err != nil {
-		return explain.IssueExplanation{}, safeWorkReadError(err)
+		return explain.IssueExplanation{}, hubapi.SafeWorkReadError(err)
 	}
-	evidence, err := r.service.readNativeRuntime(ctx, scope, string(issue.WorkItemID), "")
+	evidence, failures, partial, err := r.service.readOperatorExplanation(ctx, scope, issue)
 	if err != nil {
-		return explain.IssueExplanation{}, safeWorkReadError(err)
+		return explain.IssueExplanation{}, hubapi.SafeWorkReadError(err)
 	}
-	failures, partial, err := readExplanationFailures(ctx, r.service.database.reader, scope, string(issue.WorkItemID))
-	if err != nil {
-		return explain.IssueExplanation{}, safeWorkReadError(err)
+	if err := r.service.readRuntimeAdmissionTenant(ctx, scope, issue, &evidence, nil); err != nil {
+		return explain.IssueExplanation{}, hubapi.SafeWorkReadError(err)
 	}
 	out, err := boundedNativeExplanation(evidence, latestNativeFailureSignature(failures, partial))
 	if err != nil {
-		return explain.IssueExplanation{}, safeWorkReadError(err)
+		return explain.IssueExplanation{}, hubapi.SafeWorkReadError(err)
 	}
 	return out, nil
+}
+
+func (s *Service) readOperatorExplanation(ctx context.Context, scope hubscope.NativeScope, issue tracker.NativeIssue) (tracker.NativeRuntimeEvidence, []nativeFailure, bool, error) {
+	return s.readOperatorEvidence(ctx, scope, issue, true)
+}
+
+func (s *Service) readOperatorEvidence(ctx context.Context, scope hubscope.NativeScope, issue tracker.NativeIssue, withFailures bool) (tracker.NativeRuntimeEvidence, []nativeFailure, bool, error) {
+	ctx = s.withRequestDetails(s.runDetailContext(ctx))
+	item := string(issue.WorkItemID)
+	now := s.config.Clock().UTC()
+	evidence := tracker.NativeRuntimeEvidence{Issue: issue.RuntimeReference(), Selection: "latest", ObservedAt: now,
+		Unavailable: []string{"efficiency_receipt", "scheduler_history_projection", "runner_capacity_projection", "native_admission_projection"}, Capacity: []tracker.NativeRuntimeCapacity{},
+		Scheduling: tracker.NativeSchedulerDecision{Source: "native_claim_eligibility", Outcome: "unknown", At: now, WorkItemRevision: issue.Revision, Reason: "Runner capacity and admission projection are not available from this typed read"}}
+	selector := runtimeAttemptSelector{latest: true}
+	if withFailures {
+		selector.failures = &runtimeFailureRows{}
+	}
+	var partial bool
+	latest, sequence, found, err := s.readSelectedNativeRuntimeTenant(ctx, scope, item, selector)
+	if err != nil {
+		if hubcontent.ExplanationRead(ctx) && hubrecords.IsPermanentArtifactCorruption(err) {
+			found = false
+			partial = true
+		} else {
+			return evidence, nil, false, err
+		}
+	}
+	if found {
+		evidence = latest
+		evidence.Selection = "latest"
+	} else {
+		evidence.ChangeSequence, evidence.Issue.ChangeSequence = sequence, sequence
+		evidence.Unavailable = append(evidence.Unavailable, "native_attempt")
+		detail, ok, err := s.readExplanationCurrentChange(ctx, scope, issue.WorkItemID, now)
+		if err != nil {
+			return evidence, nil, false, err
+		}
+		if ok {
+			attachRuntimeChangeDetail(&evidence, *detail)
+		}
+	}
+	var failures []nativeFailure
+	if withFailures && found {
+		var failurePartial bool
+		failures, failurePartial, err = s.operatorFailures(ctx, item, *selector.failures, now)
+		if err != nil {
+			return evidence, nil, false, err
+		}
+		partial = partial || failurePartial
+	}
+	var decisions eventstore.SchedulerDecisionRows
+	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if err := s.authorizeBulkExportItem(ctx, r, scope, issue.WorkItemID); err != nil {
+			return err
+		}
+		reader, ok := r.(eventstore.SchedulerDecisionReader)
+		if !ok {
+			return hubapi.NativeRunEventStorageUnavailable()
+		}
+		var err error
+		decisions, err = reader.SchedulerDecisions(ctx, scope.Project, issue.WorkItemID)
+		return err
+	})
+	if err == nil {
+		evidence, err = s.hydrateSchedulerDecisionRows(ctx, scope, issue.WorkItemID, evidence, decisions)
+	}
+	return evidence, failures, partial, err
+}
+
+func (s *Service) operatorFailures(ctx context.Context, item string, history runtimeFailureRows, now time.Time) ([]nativeFailure, bool, error) {
+	partial := len(history.rows) > runtimeFailureHistory
+	rows := history.rows[:min(len(history.rows), runtimeFailureHistory)]
+	failures := make([]nativeFailure, 0, len(rows))
+	for _, row := range rows {
+		failure := nativeFailure{AttemptID: row.AttemptID, WorkItem: item, At: row.UpdatedAt, Started: row.StartedAt, Finished: row.UpdatedAt, Example: row.Failure.Example, Class: row.Failure.Class}
+		if row.Failure.LandingObservedAt != nil {
+			failure.At = *row.Failure.LandingObservedAt
+		}
+		if !row.Recorded {
+			snapshot, ok := history.legacy[row.AttemptID]
+			if !ok {
+				continue
+			}
+			attempt, err := s.hydrateNativeAttemptTenant(ctx, snapshot, now)
+			if err != nil {
+				if hubrecords.IsPermanentArtifactCorruption(err) {
+					partial = true
+					continue
+				}
+				return nil, false, err
+			}
+			failure.Example, failure.Class = failureFromAttempt(attempt.NativeRunData, snapshot.Attempt.Status)
+			failure.AttemptID, failure.At, failure.Started, failure.Finished = attempt.AttemptID, attempt.UpdatedAt, attempt.StartedAt, attempt.UpdatedAt
+			if attempt.Runtime != nil && attempt.Runtime.Landing != nil && !attempt.Runtime.Landing.ObservedAt.IsZero() {
+				failure.At = attempt.Runtime.Landing.ObservedAt
+			}
+		}
+		if failure.Example != "" {
+			failures = append(failures, failure)
+		}
+	}
+	return failures, partial, nil
+}
+
+func (s *Service) readOperatorAttemptSnapshots(ctx context.Context, scope hubscope.NativeScope, item string) ([]hubrecords.TenantAttemptSnapshot, int64, bool, error) {
+	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	if !ok {
+		return nil, 0, false, hubapi.NativeRunEventStorageUnavailable()
+	}
+	var snapshots []hubrecords.TenantAttemptSnapshot
+	var sequence int64
+	var partial bool
+	err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
+			return err
+		}
+		project, err := r.Project(ctx, scope.Project)
+		if err != nil {
+			return err
+		}
+		if project.DeletedAt != nil {
+			return corestore.ErrNotFound
+		}
+		work, err := r.WorkItem(ctx, scope.Project, tracker.NativeWorkItemID(item))
+		if err != nil {
+			return err
+		}
+		if !scope.ReporterOwns(tracker.Actor{Kind: hubapi.StringValue(work.ActorKind), PrincipalID: hubapi.StringValue(work.ActorPrincipalID)}) {
+			return hubapi.NativeNotFound()
+		}
+		board, err := r.BoardSequence(ctx, scope.Project)
+		if err != nil {
+			return err
+		}
+		sequence = board.Sequence
+		page, err := r.AttemptPage(ctx, work.ID, leasestore.AttemptCursor{}, 64)
+		if err != nil {
+			return err
+		}
+		partial = page.Next != (leasestore.AttemptCursor{})
+		for _, attempt := range page.Items {
+			if attempt.OrganizationID != scope.Organization || attempt.IssueID != work.ID {
+				return corestore.ErrNotFound
+			}
+			lease, err := r.LeaseSnapshot(ctx, attempt.LeaseID)
+			if err != nil {
+				return err
+			}
+			if lease.OrganizationID != scope.Organization || lease.IssueID != work.ID || lease.FencingToken != attempt.FencingToken {
+				return corestore.ErrNotFound
+			}
+			event, err := r.LatestRunEvent(ctx, scope.Project, attempt.ID)
+			if err != nil {
+				return err
+			}
+			if event.OrganizationID != scope.Organization || event.ProjectID != scope.Project || event.WorkItemID != work.NativeID || event.AttemptID != attempt.ID {
+				return corestore.ErrNotFound
+			}
+			snapshot := hubrecords.TenantAttemptSnapshot{Attempt: attempt, Lease: lease.Lease, LeaseObservation: lease.LeaseObservation, Event: event}
+			if err := hubrecords.ReadTenantAttemptPayload(ctx, r, &snapshot); err != nil {
+				return err
+			}
+			snapshots = append(snapshots, snapshot)
+		}
+		return nil
+	})
+	return snapshots, sequence, partial, err
+}
+
+func approvedProjectIssueContract(ctx context.Context, organization tracker.OrganizationID, project tracker.ProjectID, approval policy.Approval) (config.IssueContract, error) {
+	if approval.Policy.Authored != nil && len(approval.Policy.Authored.Files) > 0 {
+		workflow, err := hubrecords.ProjectPolicyWorkflow(ctx, string(organization)+"/"+string(project), approval.Policy)
+		if err != nil {
+			return config.IssueContract{}, err
+		}
+		return config.ResolveIssueContract(workflow.SharedPrompt)
+	}
+	return config.ResolvePolicyIssueContract(approval.Policy)
+}
+
+func (s *Service) projectReporterTemplates(ctx context.Context, scope hubscope.NativeScope, page *projectstore.Page) (config.ReporterContracts, error) {
+	if page != nil {
+		templates := config.DefaultReporterContracts()
+		for kind, sections := range page.ReporterTemplates {
+			if len(sections) > 0 {
+				templates[kind] = sections
+			}
+		}
+		return templates, nil
+	}
+	approval, err := s.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)
+	if err != nil {
+		return nil, err
+	}
+	return approvedReporterTemplates(ctx, scope.Organization, scope.Project, approval)
+}
+
+func approvedReporterTemplates(ctx context.Context, organization tracker.OrganizationID, project tracker.ProjectID, approval policy.Approval) (config.ReporterContracts, error) {
+	contract, err := approvedProjectIssueContract(ctx, organization, project, approval)
+	if err != nil {
+		return nil, err
+	}
+	return config.ResolveReporterContracts(contract.Context)
 }

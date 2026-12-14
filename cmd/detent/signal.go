@@ -31,15 +31,24 @@ func notifyShutdownRequests(controller *cli.ShutdownController, cancelRoot conte
 	if controller == nil {
 		return func() {}
 	}
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, shutdownSignals()...)
+	return notifyShutdownRequestsOnChannel(signals, func() { signal.Stop(signals) }, controller, cancelRoot, noticeOut, hardExit)
+}
+
+func notifyShutdownRequestsOnChannel(signals <-chan os.Signal, stopNotify func(), controller shutdownInterruptRequester, cancelRoot context.CancelFunc, noticeOut io.Writer, hardExit func(int)) func() {
+	if controller == nil {
+		return func() {}
+	}
 
 	stop := make(chan struct{})
 	done := make(chan struct{})
-	signals := make(chan os.Signal, 2)
-	signal.Notify(signals, shutdownSignals()...)
 
 	go func() {
 		defer close(done)
-		defer signal.Stop(signals)
+		if stopNotify != nil {
+			defer stopNotify()
+		}
 		var forceExitTimer *time.Timer
 		defer func() {
 			if forceExitTimer != nil {
@@ -49,8 +58,21 @@ func notifyShutdownRequests(controller *cli.ShutdownController, cancelRoot conte
 		for {
 			select {
 			case <-stop:
-				return
-			case <-signals:
+				for {
+					select {
+					case _, ok := <-signals:
+						if !ok {
+							return
+						}
+						handleShutdownSignal(controller, cancelRoot, noticeOut)
+					default:
+						return
+					}
+				}
+			case _, ok := <-signals:
+				if !ok {
+					return
+				}
 				request, stopLoop := handleShutdownSignal(controller, cancelRoot, noticeOut)
 				if request == cli.ShutdownRequestForce {
 					if forceExitTimer == nil {
@@ -72,8 +94,10 @@ func notifyShutdownRequests(controller *cli.ShutdownController, cancelRoot conte
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			if stopNotify != nil {
+				stopNotify()
+			}
 			close(stop)
-			signal.Stop(signals)
 			<-done
 		})
 	}

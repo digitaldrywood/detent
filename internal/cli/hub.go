@@ -25,7 +25,7 @@ type hubRunFunc func(context.Context, hubserver.Config) error
 func newHubCommand(opts options) *cobra.Command {
 	run := func(ctx context.Context, cfg hubserver.Config) error {
 		slog.SetDefault(cfg.Logger)
-		if cfg.GitHubDisabled {
+		if cfg.CredentialMaintenance {
 			return hubserver.Run(ctx, cfg)
 		}
 		var transport *hubgithub.Transport
@@ -35,7 +35,7 @@ func newHubCommand(opts options) *cobra.Command {
 			cfg.GitHubAppInstallation = transport.AppInstallation
 		} else {
 			if cfg.Hosted != nil {
-				return errors.New("hosted GitHub intake requires the product GitHub App credentials")
+				return hubserver.Run(ctx, cfg)
 			}
 			token, err := opts.ghAuthToken(ctx)
 			if err != nil {
@@ -53,8 +53,7 @@ func newHubCommand(opts options) *cobra.Command {
 		cfg.GitHubRequestCounts = transport.Counts
 		return hubserver.Run(ctx, cfg)
 	}
-	cmd := newHubCommandWithRun(opts.version, opts.lookupEnv, run)
-	cmd.AddCommand(newCITriggerLabelCommand(opts))
+	cmd := newHubCommandWithRun(opts.version, opts.lookupEnv, run, opts.build.Commit)
 	for _, child := range cmd.Commands() {
 		if child.Name() == "runner" {
 			child.AddCommand(newHubRunnerRegisterCommand(opts.version, opts.lookupEnv, runnerServiceStarterFor(opts)))
@@ -89,31 +88,32 @@ func runnerServiceStarterForOS(opts options, goos string) runnerServiceStarter {
 	}
 }
 
-func newHubCommandWithRun(version string, lookupEnv func(string) string, run hubRunFunc) *cobra.Command {
+func newHubCommandWithRun(version string, lookupEnv func(string) string, run hubRunFunc, buildCommit ...string) *cobra.Command {
 	if lookupEnv == nil {
 		lookupEnv = os.Getenv
+	}
+	commit := ""
+	if len(buildCommit) != 0 {
+		commit = buildCommit[0]
 	}
 	cmd := &cobra.Command{
 		Use:     "hub",
 		Short:   "Run the shared Detent Hub service",
-		Example: "detent hub serve --database /var/lib/detent/hub.db",
+		Example: "detent hub serve --hosted-config /etc/detent/hub.yaml",
 		Args:    NoArgs,
 	}
-	cmd.AddCommand(newHubServeCommand(version, lookupEnv, run))
+	cmd.AddCommand(newHubServeCommand(version, commit, lookupEnv, run))
 	cmd.AddCommand(newHubRunnerCommand(version, lookupEnv))
 	cmd.AddCommand(newHubPolicyCommand(lookupEnv))
 	cmd.AddCommand(newHubIssueCommand(lookupEnv))
-	cmd.AddCommand(newHubRecoveryCommands(lookupEnv)...)
-	cmd.AddCommand(newHubSharedMigrationCommand(lookupEnv))
-	cmd.AddCommand(newHubSecretsCommand(lookupEnv))
+	cmd.AddCommand(newHubPostgresMigrationCommand(lookupEnv, hubserver.MigratePostgres))
+	cmd.AddCommand(newHubSecretsCommand())
 	return cmd
 }
 
-func newHubServeCommand(version string, lookupEnv func(string) string, run hubRunFunc) *cobra.Command {
+func newHubServeCommand(version, commit string, lookupEnv func(string) string, run hubRunFunc) *cobra.Command {
 	var hostedConfigPath string
 	var credentialMaintenance bool
-	var githubDisabled bool
-	var databasePath string
 	var listenAddress string
 	var tlsCertificateFile string
 	var tlsKeyFile string
@@ -130,7 +130,7 @@ func newHubServeCommand(version string, lookupEnv func(string) string, run hubRu
 	cmd := &cobra.Command{
 		Use:          "serve",
 		Short:        "Serve the Detent Hub API",
-		Example:      "detent hub serve --database /var/lib/detent/hub.db --listen 127.0.0.1:7777",
+		Example:      "detent hub serve --hosted-config /etc/detent/hub.yaml --listen 127.0.0.1:7777",
 		Args:         NoArgs,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -141,19 +141,8 @@ func newHubServeCommand(version string, lookupEnv func(string) string, run hubRu
 			if err != nil {
 				return err
 			}
-			if strings.TrimSpace(databasePath) == "" {
-				return NewValidationError("hub database path is required", "Run detent hub serve --database /path/to/hub.db.", nil)
-			}
 			if strings.TrimSpace(listenAddress) == "" {
 				return NewValidationError("hub listen address is required", "Use --listen 127.0.0.1:7777 or another explicit address.", nil)
-			}
-			adminTokenEnv = strings.TrimSpace(adminTokenEnv)
-			if !validEnvName(adminTokenEnv) {
-				return NewValidationError("Hub administrator token environment variable name is invalid", "Use an environment variable name such as DETENT_HUB_ADMIN_TOKEN.", nil)
-			}
-			adminToken := strings.TrimSpace(lookupEnv(adminTokenEnv))
-			if adminToken == "" {
-				return NewValidationError("Hub administrator token is required", "Set "+adminTokenEnv+" to a high-entropy API token.", nil)
 			}
 			githubWebhookSecretEnv = strings.TrimSpace(githubWebhookSecretEnv)
 			if githubWebhookSecretEnv != "" && !validEnvName(githubWebhookSecretEnv) {
@@ -163,10 +152,29 @@ func newHubServeCommand(version string, lookupEnv func(string) string, run hubRu
 			if err != nil {
 				return err
 			}
-			hosted, _, err := readHostedConfig(hostedConfigPath, lookupEnv)
+			hosted, postgresConfig, err := readHubServeConfig(hostedConfigPath, lookupEnv)
 			if err != nil {
 				return err
 			}
+			if postgresConfig == nil {
+				return NewValidationError("PostgreSQL Hub configuration is required", "Set postgres in the file passed to --hosted-config.", nil)
+			}
+			var requestBudget time.Duration
+			if value := lookupEnv(entryauthority.RequestBudgetEnvironment); value != "" {
+				requestBudget, err = time.ParseDuration(value)
+				if err != nil || requestBudget <= 0 {
+					return errors.New("invalid entry request budget")
+				}
+			}
+			var adminToken string
+			if hosted == nil {
+				adminTokenEnv = strings.TrimSpace(adminTokenEnv)
+				if !validEnvName(adminTokenEnv) {
+					return NewValidationError("Hub administrator token environment variable name is invalid", "Use an environment variable name such as DETENT_HUB_ADMIN_TOKEN.", nil)
+				}
+				adminToken = strings.TrimSpace(lookupEnv(adminTokenEnv))
+			}
+
 			marker := os.Getenv(entryauthority.BootstrapEnvironment)
 			if marker != "" {
 				if err := os.Unsetenv(entryauthority.BootstrapEnvironment); err != nil {
@@ -201,7 +209,10 @@ func newHubServeCommand(version string, lookupEnv func(string) string, run hubRu
 					conversation = &conversationConfig
 				}
 				if conversation != nil && conversation.Backend != nil {
-					for _, path := range []string{databasePath, hostedConfigPath} {
+					for _, path := range []string{hostedConfigPath} {
+						if path == "" {
+							continue
+						}
 						if workspaceHoldsPath(conversation.Workspace, path) {
 							return NewValidationError("Conversation workspace contains Hub state", "Point conversation.workspace at a dedicated directory that holds no Hub database or configuration.", nil)
 						}
@@ -228,7 +239,7 @@ func newHubServeCommand(version string, lookupEnv func(string) string, run hubRu
 					workspaces = &workspaceConfig
 				}
 			}
-			closeProfiling := startHubProfiling(cmd, lookupEnv, hostedConfigPath, databasePath, logger)
+			closeProfiling := startHubProfiling(cmd, lookupEnv, hostedConfigPath, "", logger)
 			defer closeProfiling()
 			return run(cmd.Context(), hubserver.Config{
 				Hosted:                     hosted,
@@ -236,8 +247,6 @@ func newHubServeCommand(version string, lookupEnv func(string) string, run hubRu
 				Usage:                      usage,
 				Workspace:                  workspaces,
 				CredentialMaintenance:      credentialMaintenance,
-				GitHubDisabled:             githubDisabled || hosted != nil && (lookupEnv("DETENT_HUB_GITHUB_APP_ID") == "" || lookupEnv("DETENT_HUB_GITHUB_APP_PRIVATE_KEY") == ""),
-				DatabasePath:               databasePath,
 				ListenAddress:              listenAddress,
 				TLSCertFile:                strings.TrimSpace(tlsCertificateFile),
 				TLSKeyFile:                 strings.TrimSpace(tlsKeyFile),
@@ -245,27 +254,29 @@ func newHubServeCommand(version string, lookupEnv func(string) string, run hubRu
 				InitialAdminToken:          []byte(adminToken),
 				SecretKeys:                 secretKeys,
 				BusyTimeout:                busyTimeout,
+				RequestBudget:              requestBudget,
 				ShutdownTimeout:            shutdownTimeout,
 				GitHubWebhookSecret:        []byte(strings.TrimSpace(lookupEnv(githubWebhookSecretEnv))),
+				DatabaseBackend:            hubserver.DatabasePostgres,
+				Postgres:                   postgresConfig,
 				WebhookPayloadRetention:    webhookPayloadRetention,
 				WebhookMaintenanceInterval: webhookMaintenanceInterval,
 				ReconcileInterval:          reconcileInterval,
 				FullRepairInterval:         fullRepairInterval,
 				Logger:                     logger,
 				Version:                    version,
+				Commit:                     commit,
 			})
 		},
 	}
 	cmd.Flags().BoolVar(&credentialMaintenance, "credential-maintenance", false, "serve only authenticated credential administration for the bound hosted tenant on private loopback")
-	cmd.Flags().StringVar(&databasePath, "database", "", "local filesystem path to the Hub SQLite database")
-	cmd.Flags().StringVar(&hostedConfigPath, "hosted-config", "", "hosted organization and WorkOS configuration file")
-	cmd.Flags().BoolVar(&githubDisabled, "github-disabled", false, "serve native collaboration without GitHub credentials or transport")
+	cmd.Flags().StringVar(&hostedConfigPath, "hosted-config", "", "PostgreSQL Hub configuration file with hosted identity settings when applicable")
 	cmd.Flags().StringVar(&listenAddress, "listen", hubserver.DefaultListenAddress, "Hub listen address: host:port, or unix:/absolute/path in a private directory")
 	cmd.Flags().StringVar(&tlsCertificateFile, "tls-cert", "", "TLS certificate file")
 	cmd.Flags().StringVar(&tlsKeyFile, "tls-key", "", "TLS private key file")
 	cmd.Flags().BoolVar(&trustedProxy, "trusted-proxy", false, "declare that a trusted reverse proxy terminates TLS")
 	cmd.Flags().StringVar(&adminTokenEnv, "admin-token-env", "DETENT_HUB_ADMIN_TOKEN", "environment variable containing the initial Hub administrator token")
-	cmd.Flags().DurationVar(&busyTimeout, "busy-timeout", 5*time.Second, "SQLite busy timeout")
+	cmd.Flags().DurationVar(&busyTimeout, "busy-timeout", 5*time.Second, "Hub operation cleanup timeout")
 	cmd.Flags().DurationVar(&shutdownTimeout, "shutdown-timeout", 5*time.Second, "graceful HTTP shutdown timeout")
 	cmd.Flags().StringVar(&githubWebhookSecretEnv, "github-webhook-secret-env", "DETENT_HUB_GITHUB_WEBHOOK_SECRET", "environment variable containing the GitHub webhook secret")
 	cmd.Flags().DurationVar(&webhookPayloadRetention, "webhook-payload-retention", hubserver.DefaultWebhookPayloadRetention, "retention period for raw GitHub webhook payloads")

@@ -3,7 +3,6 @@ package securityaudit
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -126,6 +125,19 @@ type Disposition struct {
 	RecordedAt      time.Time `json:"recorded_at"`
 }
 
+type DispositionCommand struct {
+	RequestID string `json:"request_id"`
+	Key       Key    `json:"key"`
+	FindingID string `json:"finding_id"`
+	Evidence  string `json:"evidence"`
+	Confirm   bool   `json:"confirm"`
+}
+
+type Evidence struct {
+	Run          Run           `json:"run"`
+	Dispositions []Disposition `json:"dispositions"`
+}
+
 type Evaluation struct {
 	AllFindings  []Finding
 	Running      bool
@@ -139,7 +151,7 @@ type Evaluation struct {
 }
 
 func ReviewerDigest() string {
-	return reviewerDigest(trustedReviewerInstructions+"\x00"+chunkInstructions, trustedToolInstructions)
+	return reviewerDigest(trustedReviewerInstructions+"\x00"+trustedCheckoutInstructions+"\x00"+chunkInstructions, trustedToolInstructions+"\x00"+trustedCheckoutToolInstructions)
 }
 
 func ServiceIdentity(projectID string) string {
@@ -167,6 +179,9 @@ func Evaluate(run Run, dispositions []Disposition, key Key, serviceIdentity stri
 
 func EvaluateLandedSource(run Run, key Key) Evaluation {
 	if run.ReviewerVersion == "2" && run.ReviewerDigest == "18feae8d1c5b5a50cbcfdd9feb1280302a3c888881b7facf4200d6af3c3ee761" {
+		return evaluate(run, nil, key, "", []string{"p1", "p2"}, run.ReviewerVersion, run.ReviewerDigest)
+	}
+	if run.ReviewerVersion == "3" && run.ReviewerDigest == "a787e62910e1313879b866070b718f1e472101b1e7694f4345d4cf0a18814c5c" {
 		return evaluate(run, nil, key, "", []string{"p1", "p2"}, run.ReviewerVersion, run.ReviewerDigest)
 	}
 	return Evaluate(run, nil, key, "", []string{"p1", "p2"})
@@ -353,36 +368,20 @@ func (result Result) NeedsVerification() bool {
 	return false
 }
 
-func (run Run) HumanAction() string {
-	if !(Result{Findings: run.Findings}).NeedsVerification() {
-		return ""
-	}
-	var leads []string
+func (run Run) RepairEvidence() string {
+	detail := []string{run.Summary}
 	for _, finding := range run.Findings {
-		if finding.Certainty != CertaintyUndetermined {
+		if finding.Status == "resolved" || finding.Status == "rejected" || finding.Certainty == CertaintyDisproved {
 			continue
 		}
-		first := CertaintyUndetermined
-		if run.Verification != nil {
-			for _, initial := range run.Verification.Initial.Findings {
-				if initial.ID == finding.ID {
-					first = initial.Certainty
-				}
-			}
+		location := ""
+		if finding.Path != "" {
+			location = fmt.Sprintf(" %s:%d", finding.Path, finding.Line)
 		}
-		leads = append(leads, fmt.Sprintf("%s: first verdict %s; higher-model verdict %s; unresolved fact: %s", finding.ID, first, finding.Certainty, finding.UnresolvedFact))
+		detail = append(detail, fmt.Sprintf("%s %s%s: %s", finding.ID, finding.Severity, location, finding.Body))
+		if finding.UnresolvedFact != "" {
+			detail = append(detail, "Gather evidence to resolve: "+finding.UnresolvedFact)
+		}
 	}
-	return "Decide the security audit leads from the supplied evidence: " + strings.Join(leads, "; ")
-}
-
-func (run Run) CompletionMessage(message string) string {
-	action := run.HumanAction()
-	if action == "" {
-		return message
-	}
-	encoded, err := json.Marshal(action)
-	if err != nil {
-		return message
-	}
-	return action + "\n\n" + message + "\n\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: " + string(encoded) + "\n```"
+	return strings.TrimSpace(strings.Join(detail, "\n"))
 }

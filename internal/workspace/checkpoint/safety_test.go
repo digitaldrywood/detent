@@ -1,0 +1,375 @@
+package checkpoint
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
+)
+
+func TestCheckpointGitReadFailures(t *testing.T) {
+	t.Parallel()
+	synthetic := []string{"ghp_" + "abcdefghijklmnopqrstuvwxyz123456789", "AKIA" + "1234567890123456", "AKIA" + "1234567890ABCDEF"}
+	for _, scenario := range []string{"missing blob", "unreadable entry", "unreadable blob", "symlink history", "invalid entry", "unmerged index entry", "empty remote", "invalid remote", "unreadable remote", "unrelated base", "unreadable history", "unreadable diff", "empty commit", "synthetic fixtures", "bare private key header", "altered synthetic", "altered email aws fixture", "altered slack aws fixture", "synthetic and credential", "credential before synthetic", "private key", "encrypted private key", "yaml indented private key", "go concat private key", "short wrapped private key", "json unicode escaped private key", "github token", "github fine grained token", "aws key", "project key"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			failure := errors.New("git unavailable")
+			git := func(_ context.Context, args ...string) (string, error) {
+				switch args[0] {
+				case "ls-tree", "ls-files":
+					switch scenario {
+					case "missing blob":
+						return "", nil
+					case "unreadable entry":
+						return "", failure
+					case "symlink history":
+						return "120000 blob hash\tfile.go\x00", nil
+					case "invalid entry":
+						return "invalid", nil
+					case "unmerged index entry":
+						return "100644 hash 2\tfile.go\x00", nil
+					}
+					return "100644 blob hash\tfile.go\x00", nil
+				case "cat-file":
+					if scenario == "unmerged index entry" {
+						t.Fatal("unmerged index entry must not call cat-file")
+					}
+					if len(args) != 3 || args[1] != "blob" || args[2] != "hash" {
+						t.Fatalf("unexpected cat-file args %v", args)
+					}
+					switch scenario {
+					case "synthetic fixtures":
+						return strings.Join(synthetic, "\n"), nil
+					case "altered synthetic":
+						return synthetic[0] + "Z", nil
+					case "altered email aws fixture":
+						return synthetic[1][:len(synthetic[1])-1] + "Z", nil
+					case "altered slack aws fixture":
+						return synthetic[2][:len(synthetic[2])-1] + "Z", nil
+					case "synthetic and credential":
+						return strings.Join(synthetic, "\n") + "\nghp_" + strings.Repeat("Z", 36), nil
+					case "credential before synthetic":
+						return "ghp_" + strings.Repeat("Z", 36) + "\n" + strings.Join(synthetic, "\n"), nil
+					case "bare private key header":
+						return "write(t, root, \"secret.pem\", \"-----BEGIN " + "PRIVATE KEY-----\\n\")\nwrite(t, root, \"docs/README.md\", \"# Docs\\n\")\n", nil
+					case "private key":
+						return "-----BEGIN " + "PRIVATE KEY-----\n" + strings.Repeat("A", 32) + "\n", nil
+					case "encrypted private key":
+						return "-----BEGIN ENCRYPTED " + "PRIVATE KEY-----\n" + strings.Repeat("B", 32) + "\n", nil
+					case "yaml indented private key":
+						return "  key: |\n    -----BEGIN RSA " + "PRIVATE KEY-----\n    " + strings.Repeat("C", 32) + "\n", nil
+					case "go concat private key":
+						return "\"-----BEGIN " + "PRIVATE KEY-----\\n\" +\n\t\"" + strings.Repeat("D", 32) + "\\n\"", nil
+					case "short wrapped private key":
+						return "-----BEGIN " + "PRIVATE KEY-----\nMIIE\nvQIB\nADAN\n-----END PRIVATE KEY-----\n", nil
+					case "json unicode escaped private key":
+						return `{"key":"-----BEGIN ` + `PRIVATE KEY-----\u000a` + strings.Repeat("E", 32) + `\u000a"}`, nil
+					case "github token":
+						return "ghp_" + strings.Repeat("Z", 36), nil
+					case "github fine grained token":
+						return "github_pat_" + strings.Repeat("Z", 36), nil
+					case "aws key":
+						return "AKIA" + strings.Repeat("Z", 16), nil
+					case "project key":
+						return "sk-proj-" + strings.Repeat("Z", 36), nil
+					}
+					return "", failure
+				case "ls-remote":
+					if scenario == "empty remote" {
+						return "", nil
+					}
+					if scenario == "invalid remote" {
+						return "unexpected ref", nil
+					}
+					return "", failure
+				case "merge-base":
+					if scenario == "unrelated base" {
+						return "", failure
+					}
+					return "", nil
+				case "rev-list":
+					if scenario == "unreadable history" {
+						return "", failure
+					}
+					return "commit", nil
+				case "diff-tree":
+					if scenario == "unreadable diff" {
+						return "", failure
+					}
+					return "", nil
+				}
+				t.Fatalf("unexpected git command %v", args)
+				return "", failure
+			}
+			var err error
+			switch scenario {
+			case "empty remote", "invalid remote", "unreadable remote":
+				_, err = RemoteHead(t.Context(), git, Plan{Info: model.Info{Branch: "owned"}, RemoteURL: "remote"})
+			case "unrelated base", "unreadable history", "unreadable diff", "empty commit":
+				err = History(t.Context(), git, "base", "head", []string{"file.go"})
+			case "unmerged index entry":
+				err = Blob(t.Context(), git, ":", "file.go")
+			default:
+				err = Blob(t.Context(), git, "commit:", "file.go")
+			}
+			if scenario == "unmerged index entry" && !errors.Is(err, ErrUnsafe) {
+				t.Fatalf("unmerged index entry error = %v, want ErrUnsafe", err)
+			}
+			wantOK := scenario == "missing blob" || scenario == "empty remote" || scenario == "empty commit" || scenario == "synthetic fixtures" || scenario == "bare private key header"
+			if (err == nil) != wantOK {
+				t.Fatalf("Git failure handling = %v", err)
+			}
+		})
+	}
+}
+
+func TestHistoryDeduplicatesBlobsAndValidatesRawModes(t *testing.T) {
+	t.Parallel()
+	const blobOID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const zeroOID = "0000000000000000000000000000000000000000"
+	tests := []struct {
+		name         string
+		commits      string
+		diffByCommit map[string]string
+		wantErr      error
+		wantCatFiles int
+	}{
+		{
+			name:    "deduplicates identical blob across commits",
+			commits: "c1\nc2\n",
+			diffByCommit: map[string]string{
+				"c1": ":000000 100644 " + zeroOID + " " + blobOID + " A\x00file.go\x00",
+				"c2": ":100644 100644 " + blobOID + " " + blobOID + " M\x00file.go\x00",
+			},
+			wantCatFiles: 1,
+		},
+		{
+			name:    "deleted file skips blob scan",
+			commits: "c1\n",
+			diffByCommit: map[string]string{
+				"c1": ":100644 000000 " + blobOID + " " + zeroOID + " D\x00file.go\x00",
+			},
+			wantCatFiles: 0,
+		},
+		{
+			name:    "symlink mode rejected without reading blob",
+			commits: "c1\n",
+			diffByCommit: map[string]string{
+				"c1": ":000000 120000 " + zeroOID + " " + blobOID + " A\x00file.go\x00",
+			},
+			wantErr:      ErrUnsafe,
+			wantCatFiles: 0,
+		},
+		{
+			name:    "malformed raw output rejected",
+			commits: "c1\n",
+			diffByCommit: map[string]string{
+				"c1": "not-a-raw-header\x00file.go\x00",
+			},
+			wantErr:      ErrUnsafe,
+			wantCatFiles: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			catFiles := 0
+			git := func(_ context.Context, args ...string) (string, error) {
+				switch args[0] {
+				case "merge-base":
+					return "", nil
+				case "rev-list":
+					return tt.commits, nil
+				case "diff-tree":
+					return tt.diffByCommit[args[len(args)-1]], nil
+				case "cat-file":
+					catFiles++
+					return "package example\n", nil
+				default:
+					t.Fatalf("unexpected git command %v", args)
+					return "", nil
+				}
+			}
+			err := History(t.Context(), git, "base", "head", []string{"file.go"})
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("History() error = %v, want %v", err, tt.wantErr)
+			}
+			if catFiles != tt.wantCatFiles {
+				t.Fatalf("cat-file calls = %d, want %d", catFiles, tt.wantCatFiles)
+			}
+		})
+	}
+}
+
+func TestBlobEncodedPEMPrivateKeys(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		content string
+		wantErr error
+	}{
+		{
+			name:    "xml decimal lf entity",
+			content: "<config><key>-----BEGIN " + "PRIVATE KEY-----&#10;" + strings.Repeat("F", 32) + "&#10;-----END PRIVATE KEY-----</key></config>",
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "xml hex lf entity",
+			content: `<config key="-----BEGIN RSA ` + `PRIVATE KEY-----&#x0a;` + strings.Repeat("G", 32) + `&#x0a;-----END RSA PRIVATE KEY-----"/>`,
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "xml uppercase hex entity",
+			content: `<config key="-----BEGIN EC ` + `PRIVATE KEY-----&#xA;` + strings.Repeat("H", 32) + `&#xD;&#xA;-----END EC PRIVATE KEY-----"/>`,
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "xml decimal crlf entities",
+			content: "<config><key>-----BEGIN " + "PRIVATE KEY-----&#13;&#10;" + strings.Repeat("I", 32) + "&#13;&#10;-----END PRIVATE KEY-----</key></config>",
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "xml encrypted pem header entities",
+			content: "<config><key>-----BEGIN RSA " + "PRIVATE KEY-----&#10;Proc-Type: 4,ENCRYPTED&#10;DEK-Info: AES-128-CBC,0123456789ABCDEF&#10;&#10;" + strings.Repeat("J", 32) + "&#10;</key></config>",
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "url encoded line breaks",
+			content: "key=-----BEGIN " + "PRIVATE KEY-----%0a" + strings.Repeat("K", 32) + "%0D%0A",
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "js escaped newline with backslash line continuation",
+			content: "const key = \"-----BEGIN " + "PRIVATE KEY-----\\n\\\n" + strings.Repeat("L", 32) + "\\n\\\n-----END PRIVATE KEY-----\";",
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "js crlf backslash line continuation",
+			content: "const key = '-----BEGIN RSA " + "PRIVATE KEY-----\\r\\n\\\r\n  " + strings.Repeat("M", 32) + "\\r\\n';",
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "js leading plus multiline string concatenation",
+			content: "const key = \"-----BEGIN " + "PRIVATE KEY-----\\n\"\n  + \"" + strings.Repeat("N", 32) + "\\n\";",
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "adjacent multiline string literals",
+			content: "key = (\n    \"-----BEGIN EC " + "PRIVATE KEY-----\\n\"\n    \"" + strings.Repeat("P", 32) + "\\n\"\n)\n",
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "dot concatenated multiline string literals",
+			content: "$key = \"-----BEGIN " + "PRIVATE KEY-----\\n\" .\n  \"" + strings.Repeat("Q", 32) + "\\n\";\n",
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "double escaped json in json lf",
+			content: `{"payload":"{\"key\":\"-----BEGIN ` + `PRIVATE KEY-----\\n` + strings.Repeat("R", 32) + `\\n-----END PRIVATE KEY-----\"}"}`,
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "double escaped json in json crlf",
+			content: `{"payload":"{\"key\":\"-----BEGIN RSA ` + `PRIVATE KEY-----\\r\\n` + strings.Repeat("S", 32) + `\\r\\n\"}"}`,
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "double escaped json in json unicode",
+			content: `{"payload":"{\"key\":\"-----BEGIN EC ` + `PRIVATE KEY-----\\u000a` + strings.Repeat("T", 32) + `\\u000a\"}"}`,
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "json ec private key with escaped slash in first 16 chars",
+			content: `{"key":"-----BEGIN EC ` + `PRIVATE KEY-----\nMHcCAQEE` + `\/` + `abc1234567890\n-----END EC PRIVATE KEY-----\n"}`,
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "truncated json private key with escaped base64 punctuation",
+			content: `{"key":"-----BEGIN EC ` + `PRIVATE KEY-----\nMHc` + `\/` + `AQE\u002b` + `abc12345\u003d\u003d\n"}`,
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "complete pem block with arbitrary body escaping",
+			content: `{"key":"-----BEGIN ` + `PRIVATE KEY-----\n\x4d\x49\x49\x45\n-----END PRIVATE KEY-----\n"}`,
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "bare pem header with xml entity",
+			content: "<config><key>-----BEGIN " + "PRIVATE KEY-----&#10;</key></config>",
+			wantErr: nil,
+		},
+		{
+			name:    "bare pem header with js backslash continuation",
+			content: "const header = \"-----BEGIN " + "PRIVATE KEY-----\\n\\\n\";",
+			wantErr: nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			git := func(_ context.Context, args ...string) (string, error) {
+				switch args[0] {
+				case "ls-tree":
+					return "100644 blob hash\tconfig.xml\x00", nil
+				case "cat-file":
+					return tt.content, nil
+				default:
+					t.Fatalf("unexpected git command %v", args)
+					return "", nil
+				}
+			}
+			err := Blob(t.Context(), git, "commit:", "config.xml")
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("Blob() error = %v, want %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestPathAllowed(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		path string
+		want bool
+	}{
+		{name: "ordinary source file", path: "internal/workspace/change_source.go", want: true},
+		{name: "tracked skill document", path: ".detent/skills/refresh-openapi-consumers.md", want: true},
+		{name: "nested skill document", path: ".detent/skills/nested/guide.md", want: true},
+		{name: "skill env example", path: ".detent/skills/.env.example", want: true},
+		{name: "detent root", path: ".detent", want: false},
+		{name: "detent environment", path: ".detent/environment.md", want: false},
+		{name: "detent environment uppercase", path: ".DETENT/ENVIRONMENT.MD", want: false},
+		{name: "detent tmp", path: ".detent/tmp/scratch.txt", want: false},
+		{name: "detent worker tmp", path: ".detent/worker-tmp/attempt/scratch.txt", want: false},
+		{name: "detent notes", path: ".detent/notes.md", want: false},
+		{name: "detent lessons", path: ".detent/lessons.md", want: false},
+		{name: "detent quarantine", path: ".detent/quarantine/old/file.txt", want: false},
+		{name: "detent hook logs", path: ".detent/hook-logs/run.log", want: false},
+		{name: "detent validation", path: ".detent/validation/1/test.png", want: false},
+		{name: "skill env secret", path: ".detent/skills/.env", want: false},
+		{name: "skill env local", path: ".detent/skills/.env.local", want: false},
+		{name: "skill ssh key", path: ".detent/skills/id_rsa", want: false},
+		{name: "skill pem", path: ".detent/skills/cert.pem", want: false},
+		{name: "skill key", path: ".detent/skills/tls.key", want: false},
+		{name: "skill p12", path: ".detent/skills/store.p12", want: false},
+		{name: "skill tmp", path: ".detent/skills/tmp/scratch.md", want: false},
+		{name: "skill node_modules", path: ".detent/skills/node_modules/pkg/index.js", want: false},
+		{name: "skill git", path: ".detent/skills/.git/config", want: false},
+		{name: "skill ssh dir", path: ".detent/skills/.ssh/config", want: false},
+		{name: "skill secrets dir", path: ".detent/skills/secrets/token.txt", want: false},
+		{name: "skill credentials", path: ".detent/skills/credentials.json", want: false},
+		{name: "skill traversal", path: ".detent/skills/../environment.md", want: false},
+		{name: "parent traversal", path: "../.detent/skills/foo.md", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := PathAllowed(tt.path); got != tt.want {
+				t.Fatalf("PathAllowed(%q) = %v, want %v", tt.path, got, tt.want)
+			}
+		})
+	}
+}

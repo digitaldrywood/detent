@@ -8,12 +8,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
-	"github.com/digitaldrywood/detent/internal/testenv"
-
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/testenv"
 )
 
 func TestSupervisorConvertsPanicToRetryableCompletion(t *testing.T) {
@@ -312,6 +312,46 @@ func TestSupervisorPropagatesCancellationCause(t *testing.T) {
 	}
 }
 
+func TestSupervisorDistinguishesValidationAndParentDeadlines(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name          string
+		parentTimeout time.Duration
+		wantSource    string
+	}{
+		{name: "validation scan expires", parentTimeout: time.Hour},
+		{name: "parent expires", wantSource: "orchestrator.parent_context"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), tt.parentTimeout)
+			defer cancel()
+			scanCtx, stopScan := context.WithTimeout(ctx, 0)
+			defer stopScan()
+			scanErr := fmt.Errorf("scan workspace processes: %w", scanCtx.Err())
+			validationErr := failedStep("validation", scanErr)
+			supervisor, err := NewSupervisor(staticBackend{err: validationErr}, SupervisorConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			completion := supervisor.Run(ctx, RunRequest{Issue: connector.Issue{ID: "issue-validation"}})
+			if !errors.Is(completion.Err, validationErr) || !errors.Is(completion.Err, context.DeadlineExceeded) || !completion.Retryable {
+				t.Fatalf("completion lost the retryable validation failure: %+v", completion)
+			}
+			var cause *CancellationCause
+			if tt.wantSource == "" {
+				if errors.As(completion.Err, &cause) {
+					t.Fatalf("validation scan deadline attributed to attempt cancellation: %v", cause)
+				}
+			} else if !errors.As(completion.Err, &cause) || cause.Source != tt.wantSource || cause.Reason != "deadline_exceeded" {
+				t.Fatalf("cancellation = %v, want deadline_exceeded from %s", cause, tt.wantSource)
+			}
+		})
+	}
+}
+
 func TestSupervisorUsesFlatSameAttemptRetryForTransientOverload(t *testing.T) {
 	t.Parallel()
 
@@ -492,6 +532,27 @@ func TestSupervisorUpdateConfigChangesRetryDelay(t *testing.T) {
 	}
 }
 
+func TestSupervisorWaitJoinsCompletionDelivery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		supervisor, err := NewSupervisor(staticBackend{}, SupervisorConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		completions := make(chan Completion)
+		<-supervisor.Dispatch(t.Context(), RunRequest{}, completions)
+		joined := make(chan struct{})
+		go func() { supervisor.Wait(); close(joined) }()
+		synctest.Wait()
+		select {
+		case <-joined:
+			t.Error("supervisor joined before completion delivery exited")
+		default:
+		}
+		<-completions
+		<-joined
+	})
+}
+
 func TestSupervisorDispatchSendsCompletion(t *testing.T) {
 	t.Parallel()
 
@@ -567,10 +628,6 @@ func TestSupervisorDispatchDeliversCompletionAfterContextCancellation(t *testing
 }
 
 func TestSupervisorDispatchStopsBlockedSendAfterCancellation(t *testing.T) {
-	if testing.Short() {
-		t.Skip("real-time lifecycle and timeout integration")
-	}
-
 	t.Parallel()
 
 	returned := make(chan struct{})
@@ -768,13 +825,14 @@ func (e backendError) BackendErrorMessage() string {
 type staticBackend struct {
 	result   RunResult
 	returned chan struct{}
+	err      error
 }
 
 func (b staticBackend) Run(context.Context, RunRequest) (RunResult, error) {
 	if b.returned != nil {
 		close(b.returned)
 	}
-	return b.result, nil
+	return b.result, b.err
 }
 
 type cancelCompletionBackend struct {
@@ -787,4 +845,41 @@ func (b *cancelCompletionBackend) Run(ctx context.Context, _ RunRequest) (RunRes
 	close(b.returning)
 	<-b.release
 	return RunResult{}, ctx.Err()
+}
+
+func TestSupervisorPacesNormalDispatchBeforeRunningWorker(t *testing.T) {
+	t.Parallel()
+
+	var order []string
+	supervisor, err := NewSupervisor(orderRecordingBackend{order: &order}, SupervisorConfig{
+		DispatchPacer: orderRecordingPacer{order: &order},
+	})
+	if err != nil {
+		t.Fatalf("NewSupervisor() error = %v", err)
+	}
+	completion := supervisor.Run(t.Context(), RunRequest{})
+	if completion.Err != nil {
+		t.Fatalf("Run() error = %v", completion.Err)
+	}
+	if len(order) != 2 || order[0] != "pace" || order[1] != "run" {
+		t.Fatalf("order = %v, want [pace run]", order)
+	}
+}
+
+type orderRecordingPacer struct {
+	order *[]string
+}
+
+func (p orderRecordingPacer) Wait(context.Context) error {
+	*p.order = append(*p.order, "pace")
+	return nil
+}
+
+type orderRecordingBackend struct {
+	order *[]string
+}
+
+func (b orderRecordingBackend) Run(context.Context, RunRequest) (RunResult, error) {
+	*b.order = append(*b.order, "run")
+	return RunResult{}, nil
 }

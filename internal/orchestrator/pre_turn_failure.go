@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
@@ -14,32 +13,21 @@ import (
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
-	"github.com/digitaldrywood/detent/internal/workspace"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func workspaceDiskExhausted(err error) bool {
-	if !errors.Is(err, runpkg.ErrWorkspacePreparation) {
+func (o *Orchestrator) handleWorkspaceResourceExhaustion(ctx context.Context, state *State, event runpkg.Completion, running Running) bool {
+	if decision, ok := runpkg.FailureDecision(event.Err); ok && decision.Outcome != "instance" {
 		return false
 	}
-	if errors.Is(err, syscall.ENOSPC) || strings.Contains(strings.ToLower(err.Error()), "no space left on device") {
-		return true
-	}
-	var commandErr *workspace.CommandError
-	if errors.As(err, &commandErr) && strings.Contains(strings.ToLower(commandErr.Output), "no space left on device") {
-		return true
-	}
-	var hookErr *workspace.HookError
-	return errors.As(err, &hookErr) && strings.Contains(strings.ToLower(hookErr.Output), "no space left on device")
-}
-
-func (o *Orchestrator) handleWorkspaceDiskExhaustion(ctx context.Context, state *State, event runpkg.Completion, running Running) bool {
-	if !workspaceDiskExhausted(event.Err) || event.Result.TurnStarted || running.TurnCount > 0 || running.WorkProductPushed || running.Tokens.TotalTokens > 0 || event.Result.Tokens.TotalTokens > 0 {
+	reason := tracker.WorkspaceResourceMessage(runpkg.WorkspaceResourceClass(event.Err))
+	if reason == "" || event.Result.TurnStarted || running.TurnCount > 0 || running.WorkProductPushed || running.Tokens.TotalTokens > 0 || event.Result.Tokens.TotalTokens > 0 {
 		return false
 	}
 	o.finishForgeAvailabilityProbe(state, event, running)
 	complete := func() {
 		o.completeDurableWorkAttempt(ctx, state, running, event.CompletedAt, store.WorkAttemptTerminalCapacity,
-			workAttemptErrorWorkspace, event.Err.Error(), "waiting", telemetry.WorkspaceDiskExhaustionMessage)
+			workAttemptErrorWorkspace, reason, "waiting", reason)
 		releaseBackendCapacityProbe(state, running)
 	}
 	if !o.nativeWorkflow() {
@@ -54,59 +42,62 @@ func (o *Orchestrator) handleWorkspaceDiskExhaustion(ctx context.Context, state 
 		complete()
 	}
 	attempt := nextAttempt(running.Attempt)
-	if err := o.retryMachineFailure(ctx, state, issue, attempt, event.CompletedAt, telemetry.WorkspaceDiskExhaustionMessage, running.WorkerHost); err != nil {
+	if err := o.retryMachineFailureWithReceipt(ctx, state, issue, attempt, event.CompletedAt, reason, running.WorkerHost, event.Request.Execution); err != nil {
 		o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
 		return true
 	}
-	o.deferProjectFailureBreakerCanary(state, running.Issue.ID, event.CompletedAt, o.retryDelay(attempt, false))
-	recordStateEvent(state, telemetry.ActivityEvent{At: event.CompletedAt, Event: "workspace_host_disk_full", Message: telemetry.WorkspaceDiskExhaustionMessage + "; retrying " + issueLabel(running.Issue)})
+	eventName := "workspace_host_resource_exhausted"
+	if reason == telemetry.WorkspaceDiskExhaustionMessage {
+		eventName = "workspace_host_disk_full"
+	}
+	recordStateEvent(state, telemetry.ActivityEvent{At: event.CompletedAt, Event: eventName, Message: reason + "; retrying " + issueLabel(running.Issue)})
 	if o.logger != nil {
-		o.logger.Log(ctx, slog.LevelWarn, "workspace preparation waiting for host disk space", "issue_id", running.Issue.ID, "worker_host", running.WorkerHost, "retry_at", state.Retry[running.Issue.ID].DueAt, "error", event.Err)
+		o.logger.Log(ctx, slog.LevelWarn, "workspace preparation waiting for host capacity", "reason", reason, "issue_id", running.Issue.ID, "worker_host", running.WorkerHost, "retry_at", state.Retry[running.Issue.ID].DueAt)
 	}
 	return true
 }
 
 func preTurnFailureClass(event runpkg.Completion, running Running) string {
-	if (errors.Is(event.Err, runpkg.ErrValidatorInfrastructure) || errors.Is(event.Err, runpkg.ErrReviewConversationsUnavailable)) && running.Cancellation == nil && !errors.Is(event.Err, context.Canceled) {
-		return workAttemptErrorRunner
-	}
-
-	if (errors.Is(event.Err, runpkg.ErrWorkerProcessReap) || errors.Is(event.Err, runpkg.ErrWorkspacePreparation)) && !errors.Is(event.Err, context.Canceled) && running.Cancellation == nil && !issueConfigurationFailure(event.Err, "", "") {
-		return workAttemptErrorWorkspace
-	}
-	nativeRecovery := errors.Is(event.Err, runpkg.ErrNativeRecoveryRequired)
-	if nativeRecovery && errors.Is(event.Err, runpkg.ErrExecutionAuthorityUnavailable) {
+	if errors.Is(event.Err, runpkg.ErrExecutionAuthorityUnavailable) {
 		return ""
 	}
-	if issueConfigurationFailure(event.Err, "", "") || event.Err == nil || event.Result.TurnStarted || running.TurnCount > 0 || running.WorkProductPushed || running.Tokens.TotalTokens > 0 || event.Result.Tokens.TotalTokens > 0 {
-		return ""
-	}
-	if capacityErr, ok := backendcapacity.As(event.Err); ok {
-		switch capacityErr.Details.Kind {
-		case backendcapacity.StartupTimeoutKind:
+	preProvider := !event.Result.TurnStarted && running.TurnCount == 0 && !running.WorkProductPushed && running.Tokens.TotalTokens == 0 && event.Result.Tokens.TotalTokens == 0
+	if preProvider {
+		if errors.Is(event.Err, runpkg.ErrMergeWorkerStartupTimeout) {
 			return backendcapacity.StartupTimeoutErrorClass
-		case backendcapacity.StartupFailureKind:
-			return backendcapacity.StartupFailureErrorClass
-		default:
-			return ""
+		}
+		if capacity, ok := backendcapacity.As(event.Err); ok {
+			switch capacity.Details.Kind {
+			case backendcapacity.StartupTimeoutKind:
+				return backendcapacity.StartupTimeoutErrorClass
+			case backendcapacity.StartupFailureKind:
+				return backendcapacity.StartupFailureErrorClass
+			}
 		}
 	}
-	if errors.Is(event.Err, runpkg.ErrMergeWorkerStartupTimeout) {
-		return backendcapacity.StartupTimeoutErrorClass
-	}
-	if errors.Is(event.Err, context.Canceled) || running.Cancellation != nil {
+	if running.Cancellation != nil {
 		return ""
 	}
-	var deliverableErr *runpkg.DeliverableCommandError
-	var recoveryErr *runpkg.DeliverableRecoveryError
-	if errors.As(event.Err, &deliverableErr) || errors.As(event.Err, &recoveryErr) || runpkg.IsDeliverableConfigurationError(event.Err) || errors.Is(event.Err, runpkg.ErrSessionTokenCeilingExceeded) || isGitHubRESTBudgetHeadroomError(event.Err) {
-		return ""
-	}
-	if nativeRecovery {
+	if errors.Is(event.Err, runpkg.ErrSessionMemoryCeilingExceeded) || errors.Is(event.Err, runpkg.ErrSessionDurationExceeded) {
 		return workAttemptErrorWorkspace
 	}
-	if runnerWorkAttemptErrorClass(event.Err) == workAttemptErrorRunner {
-		return workAttemptErrorRunner
+	if errors.Is(event.Err, context.Canceled) {
+		return ""
+	}
+	if capacity, ok := backendcapacity.As(event.Err); ok {
+		if capacity.Details.Kind == backendcapacity.StartupFailureKind {
+			return backendcapacity.StartupFailureErrorClass
+		}
+		return ""
+	}
+	if decision, ok := runpkg.FailureDecision(event.Err); ok {
+		if decision.Outcome == "instance" {
+			return workAttemptErrorWorkspace
+		}
+		return ""
+	}
+	if (preProvider || errors.Is(event.Err, runpkg.ErrWorkspacePreparation)) && errors.Is(event.Err, runpkg.ErrNativeRecoveryRequired) {
+		return workAttemptErrorWorkspace
 	}
 	return ""
 }
@@ -117,8 +108,11 @@ func (o *Orchestrator) handlePreTurnFailure(ctx context.Context, state *State, e
 		return false
 	}
 	terminal := store.WorkAttemptTerminalFailure
-	if class == backendcapacity.StartupTimeoutErrorClass {
+	switch {
+	case class == backendcapacity.StartupTimeoutErrorClass, errors.Is(event.Err, runpkg.ErrSessionDurationExceeded):
 		terminal = store.WorkAttemptTerminalTimedOut
+	case errors.Is(event.Err, runpkg.ErrSessionMemoryCeilingExceeded):
+		terminal = store.WorkAttemptTerminalMemoryCeiling
 	}
 	metadata := map[string]any{"dispatch_source_state": running.DispatchSourceState}
 	if capacityErr, ok := backendcapacity.As(event.Err); ok {
@@ -131,7 +125,7 @@ func (o *Orchestrator) handlePreTurnFailure(ctx context.Context, state *State, e
 	if !o.nativeWorkflow() {
 		complete()
 	}
-	if err := o.retryInstanceFailure(ctx, state, running, event.CompletedAt, event.Err.Error()); err != nil {
+	if err := o.retryInstanceFailure(ctx, state, running, event.CompletedAt, event.Err.Error(), event.Request.Execution); err != nil {
 		o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
 		return true
 	}
@@ -144,7 +138,7 @@ func (o *Orchestrator) handlePreTurnFailure(ctx context.Context, state *State, e
 // retryInstanceFailure attributes a failure to the instance: the issue keeps
 // its dispatch lane and retries with backoff, and neither the issue nor the
 // project is parked.
-func (o *Orchestrator) retryInstanceFailure(ctx context.Context, state *State, running Running, at time.Time, message string) error {
+func (o *Orchestrator) retryInstanceFailure(ctx context.Context, state *State, running Running, at time.Time, message string, execution runpkg.Execution) error {
 	issue, _, err := o.restorePreTurnIssue(ctx, state, running, at)
 	if err != nil {
 		return err
@@ -153,7 +147,7 @@ func (o *Orchestrator) retryInstanceFailure(ctx context.Context, state *State, r
 		o.releaseTerminalAttemptClaim(ctx, state, issue, at)
 		return nil
 	}
-	if err := o.retryMachineFailure(ctx, state, issue, nextAttempt(running.Attempt), at, message, running.WorkerHost); err != nil {
+	if err := o.retryMachineFailureWithReceipt(ctx, state, issue, nextAttempt(running.Attempt), at, message, running.WorkerHost, execution); err != nil {
 		return err
 	}
 	recordStateEvent(state, telemetry.ActivityEvent{At: at, Event: "instance_failure_retry", Message: "instance failure for " + issueLabel(issue) + "; retrying without parking the issue or pausing the project"})
@@ -189,6 +183,9 @@ func (o *Orchestrator) restorePreTurnIssue(ctx context.Context, state *State, ru
 		target = terminalAttemptTodoState(o.cfg.ActiveStates)
 	}
 	reader, native := o.connector.(connector.WorkflowStateReader)
+	if native && running.Mode == runpkg.RunModeMerge && running.CompletionLane == "" {
+		target = issue.State
+	}
 	if native && running.CompletionLane == "" && (running.DispatchTargetState == "" || normalizeState(issue.State) == normalizeState(running.DispatchTargetState)) {
 		states, err := reader.WorkflowStates(ctx)
 		if err != nil {
@@ -200,11 +197,14 @@ func (o *Orchestrator) restorePreTurnIssue(ctx context.Context, state *State, ru
 				target = normalizeAutoPromoteConfig(o.cfg.AutoPromote).ReworkState
 			}
 		}
-		var allowed bool
-		target, allowed = nativeRetryLane(states, issue.State, target)
+		lane, allowed := nativeRetryLane(states, issue.State, target)
+		if !allowed {
+			lane, allowed = nativeRetryLane(states, issue.State, issue.State)
+		}
 		if !allowed {
 			return issue, false, errors.New("native workflow allows no instance retry from " + issue.State)
 		}
+		target = lane
 	}
 	if o.connector != nil && target != "" && normalizeState(issue.State) != normalizeState(target) && (running.DispatchTargetState == "" || normalizeState(issue.State) == normalizeState(running.DispatchTargetState)) {
 		var err error
@@ -222,4 +222,9 @@ func (o *Orchestrator) restorePreTurnIssue(ctx context.Context, state *State, ru
 	delete(state.Retry, issue.ID)
 	delete(state.PriorAttempts, issue.ID)
 	return issue, changed, nil
+}
+
+func failureUsesIssueRetry(err error) bool {
+	decision, ok := runpkg.FailureDecision(err)
+	return ok && decision.Outcome != "instance"
 }

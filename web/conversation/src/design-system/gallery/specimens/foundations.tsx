@@ -530,15 +530,16 @@ const elevation: GalleryDoc = {
 
 // --- Layers ---------------------------------------------------------------------
 
-const LAYERS: readonly [string, string][] = [
+const LAYERS: readonly [string, string, string?][] = [
   ["z-10", "In-flow overlays; the fixed desktop sidebar"],
   ["z-20", "Sidebar resize rail"],
   ["z-30", "Marks overlaid on an icon (provider badge)"],
   ["z-40", "Drop overlays, docked composer, minimap"],
-  ["z-(--z-sheet) · 46", "Sheets (sidebar, right panel)"],
+  ["z-(--z-sheet)", "Sheets (sidebar, right panel)", "--z-sheet"],
   ["z-50", "Dialog and alert-dialog backdrop and popup; command palette"],
   ["z-[60]", "Media viewer over a dialog"],
-  ["z-100", "Toasts"],
+  ["z-(--z-toast)", "Toast stack", "--z-toast"],
+  ["z-(--z-anchored-toast)", "Anchored toast feedback", "--z-anchored-toast"],
   ["z-[130]", "Menu, select, combobox, autocomplete and popover positioners"],
   ["z-[140]", "Tooltip and preview-card positioners"],
 ];
@@ -553,10 +554,10 @@ const layers: GalleryDoc = {
       render: () => (
         <Table
           head={["Layer", "Surface", "Token value"]}
-          rows={LAYERS.map(([layer, surface]) => [
+          rows={LAYERS.map(([layer, surface, token]) => [
             mono(layer),
             surface,
-            layer.includes("--z-sheet") ? displayValue(rootTokensNamed("--z-sheet")[0]?.light ?? null) : "",
+            token ? displayValue(rootTokensNamed(token)[0]?.light ?? null) : "",
           ])}
         />
       ),

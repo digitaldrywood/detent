@@ -2,18 +2,13 @@ package hubserver
 
 import (
 	"bufio"
-	"bytes"
 	"context"
-	"database/sql"
-	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -22,7 +17,18 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
+	"github.com/digitaldrywood/detent/internal/apikey"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/internal/hubdeps"
+	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
+	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -30,43 +36,6 @@ import (
 
 func TestNativeBoardResumedExecution(t *testing.T) {
 	t.Parallel()
-	now := time.Date(2026, 10, 16, 20, 0, 0, 0, time.UTC)
-	service := openTestService(t, Config{DatabasePath: filepath.Join(t.TempDir(), "hub.db"), now: func() time.Time { return now }})
-	if err := service.stopGitHubWebhookMaintenance(); err != nil {
-		t.Fatal(err)
-	}
-	type currentWork struct {
-		fixture     nativeFixture
-		runner      runnerFixture
-		issue       tracker.NativeIssue
-		worker      string
-		lease       tracker.NativeLease
-		event       tracker.NativeRunEvent
-		completedAt time.Time
-	}
-	var work []currentWork
-	for _, name := range []string{"example-project", "example-library"} {
-		f := newNativeFixture(t, service, "", name)
-		approveHubTestPolicy(t, service, f.base+"/policy", hubTestPolicy())
-		issue := f.create(t, "Resume existing work")
-		r := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
-		r.enroll(t)
-		worker := f.worker(t, name+"-worker")
-		lease := claimNativeAttempt(t, f, worker, name+"-machine", name+"-previous", issue.WorkItemID)
-		start := nativeStartedEvent(lease)
-		path := f.base + "/work-items/" + string(issue.WorkItemID) + "/events"
-		requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path, worker, start), http.StatusOK)
-		finish := start
-		finish.Type, finish.IdempotencyKey, finish.Data.Sequence, finish.Data.Outcome = "run.finished", "previous-finish", 2, "succeeded"
-		requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path, worker, finish), http.StatusOK)
-		requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", worker, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "released"}), http.StatusNoContent)
-		now = now.Add(time.Second)
-		lease = claimNativeAttempt(t, f, worker, name+"-machine", name+"-current", issue.WorkItemID)
-		if _, err := service.database.db.ExecContext(t.Context(), "INSERT INTO lease_runners(lease_id,runner_id) VALUES(?,?)", lease.ID, r.binding.RunnerID); err != nil {
-			t.Fatal(err)
-		}
-		work = append(work, currentWork{fixture: f, runner: r, issue: issue, worker: worker, lease: lease})
-	}
 	for _, test := range []struct {
 		name, stage string
 		live        bool
@@ -79,6 +48,7 @@ func TestNativeBoardResumedExecution(t *testing.T) {
 		{"wrong project", "", false},
 		{"finalizing", "Finalizing", false},
 		{"claim only", "", false},
+		{"truncated diagnostics", "", false},
 		{"native running", "Implementing", true},
 		{"diagnostic completion", "Finalizing", false},
 		{"stale completion runtime", "", false},
@@ -88,29 +58,71 @@ func TestNativeBoardResumedExecution(t *testing.T) {
 		{"released", "", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			now = now.Add(time.Second)
-			if test.name == "stale completion runtime" {
-				now = now.Add(runnerauth.HeartbeatTimeout + time.Second)
+			clock := &leaseTestClock{value: time.Now().UTC().Truncate(time.Second).Add(-5 * time.Second)}
+			service := newClockedPostgresNativeService(t, Config{Clock: clock.Now})
+			if err := service.stopGitHubWebhookMaintenance(); err != nil {
+				t.Fatal(err)
 			}
-			for index, w := range work {
-				f, r, issue, lease := w.fixture, w.runner, w.issue, w.lease
-				if test.name == "native running" {
+			type currentWork struct {
+				fixture nativeFixture
+				runner  runnerFixture
+				issue   tracker.NativeIssue
+				worker  string
+				lease   tracker.NativeLease
+				event   tracker.NativeRunEvent
+			}
+			var work []currentWork
+			for _, name := range []string{"example-project", "example-library"} {
+				f := newNativeFixture(t, service, "", name)
+				approveHubTestPolicy(t, service, f.base+"/policy", hubTestPolicy())
+				issue := f.create(t, "Resume existing work")
+				r := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+				r.redemption.BackendIsolation = isolation.Report{"codex": {isolation.Sandbox, isolation.NativeTrusted}}
+				r.enroll(t)
+				worker := r.redemption.Credential
+				lease := claimNativeAttempt(t, f, worker, name+"-machine", name+"-previous", issue.WorkItemID)
+				start := nativeStartedEvent(lease)
+				path := f.base + "/work-items/" + string(issue.WorkItemID) + "/events"
+				requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path, worker, start), http.StatusOK)
+				finish := start
+				finish.Type, finish.IdempotencyKey, finish.Data.Sequence, finish.Data.Outcome = "run.finished", "previous-finish", 2, "succeeded"
+				requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path, worker, finish), http.StatusOK)
+				requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", worker, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "released"}), http.StatusNoContent)
+				clock.Advance(time.Second)
+				lease = claimNativeAttempt(t, f, worker, name+"-machine", name+"-current", issue.WorkItemID)
+				renewed := performHubAPIRequest(t, service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/renew", worker, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, TTLSeconds: 600})
+				requireNativeStatus(t, renewed, http.StatusOK)
+				decodeHubResponse(t, renewed, &lease)
+				w := currentWork{fixture: f, runner: r, issue: issue, worker: worker, lease: lease}
+				switch test.name {
+				case "native running", "diagnostic completion", "stale completion runtime", "stale completion snapshot", "provider completed", "native completed", "released":
 					w.event = nativeStartedEvent(lease)
 					w.event.IdempotencyKey = "current-start"
-					requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/events", w.worker, w.event), http.StatusOK)
-					work[index].event = w.event
+					requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path, worker, w.event), http.StatusOK)
 				}
-				local := runnerauth.DiagnosticAttempt{Key: "local:42", IssueID: string(issue.WorkItemID), LocalAttemptID: 42, Generation: 3, Stage: "implementing", Membership: []string{"running", "durable_active", "claimed"}, LeaseRenewedAt: lease.RenewedAt, LeaseExpiresAt: lease.ExpiresAt}
+				work = append(work, w)
+			}
+			now := time.Now().UTC().Truncate(time.Second)
+			if delta := now.Sub(clock.Now()); delta > 0 {
+				clock.Advance(delta)
+			}
+			completedAt := now.Add(-time.Second)
+			if test.name == "stale completion runtime" || test.name == "stale completion snapshot" {
+				completedAt = now.Add(-(runnerauth.HeartbeatTimeout + 2*time.Second))
+			}
+			for _, w := range work {
+				f, r, issue, lease := w.fixture, w.runner, w.issue, w.lease
+				if _, err := usagePostgresAdmin(t, service).ExecContext(t.Context(), "UPDATE leases SET acquired_at=$1, renewed_at=$2 WHERE organization_id=$3 AND lease_id=$4", completedAt.Add(-time.Second), now, f.project.OrganizationID, lease.ID); err != nil {
+					t.Fatal(err)
+				}
+				local := runnerauth.DiagnosticAttempt{Key: "local:42", IssueID: string(issue.WorkItemID), LocalAttemptID: 42, Generation: 3, Stage: "implementing", Membership: []string{"running", "durable_active", "claimed"}, LeaseRenewedAt: now, LeaseExpiresAt: lease.ExpiresAt}
 				claim := runnerauth.DiagnosticAttempt{Key: "native:attempt_current", IssueID: string(issue.WorkItemID), NativeAttemptID: "attempt_current_" + string(f.project.ID), Fence: uint64(lease.FencingToken), Membership: []string{"native_claim"}}
 				if w.event.Data.AttemptID != "" {
 					claim.NativeAttemptID = w.event.Data.AttemptID
 				}
-				if test.name == "diagnostic completion" {
-					w.completedAt = now
-					work[index].completedAt = now
-				}
-				if test.name == "diagnostic completion" || test.name == "stale completion runtime" || test.name == "stale completion snapshot" {
-					claim.ProviderCompletedAt, claim.HostOperation, claim.OperationPending = w.completedAt, "workspace.finalize_native_work", true
+				switch test.name {
+				case "diagnostic completion", "stale completion runtime", "stale completion snapshot":
+					claim.ProviderCompletedAt, claim.HostOperation, claim.OperationPending = completedAt, "workspace.finalize_native_work", true
 				}
 				if test.name == "unknown stage" {
 					local.Stage = "unreported"
@@ -129,52 +141,77 @@ func TestNativeBoardResumedExecution(t *testing.T) {
 				if test.name == "stale runtime" {
 					view.Diagnostics.RuntimeObservedAt = now.Add(-10 * time.Minute)
 				}
+				if test.name == "truncated diagnostics" {
+					view.Diagnostics.Truncated = true
+				}
 				if test.name == "stale completion runtime" || test.name == "stale completion snapshot" {
-					view.Diagnostics.RuntimeObservedAt = w.completedAt
+					view.Diagnostics.RuntimeObservedAt = completedAt
 				}
 				if test.name == "stale completion snapshot" {
-					view.Diagnostics.ObservedAt, view.ObservedAt = w.completedAt, w.completedAt
+					view.Diagnostics.ObservedAt, view.ObservedAt = completedAt, completedAt
+				}
+				if test.name == "typed heartbeat" {
+					view.ObservedAt = now.Add(-2 * runnerauth.HeartbeatTimeout)
 				}
 				if test.name == "wrong project" {
 					view.ProjectID = "prj_other"
 				}
-				if _, err := service.database.db.ExecContext(t.Context(), "DELETE FROM runner_project_observations WHERE runner_id = ?", r.binding.RunnerID); err != nil {
-					t.Fatal(err)
-				}
-				if test.name == "typed heartbeat" {
-					view.ObservedAt = now.Add(-2 * runnerauth.HeartbeatTimeout)
-					view.Diagnostics.ObservedAt, view.Diagnostics.RuntimeObservedAt = view.ObservedAt, view.ObservedAt
-				}
-				raw, err := json.Marshal(map[string]runnerauth.ProjectConfiguration{string(f.project.ID): view})
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := service.database.db.ExecContext(t.Context(), "UPDATE runner_identities SET project_configuration_json=? WHERE id=?", string(raw), r.binding.RunnerID); err != nil {
-					t.Fatal(err)
-				}
-				if test.name == "typed heartbeat" {
-					view.Diagnostics.ObservedAt, view.Diagnostics.RuntimeObservedAt = now, now
-					request := newHubAPIRequest(t, http.MethodPost, f.base+"/machines/"+string(r.binding.MachineID)+"/heartbeat", r.redemption.Credential, map[string]any{"display_name": "runner", "capacity": 2, "version": "test", "protocol_major": 2, "backend_isolation": r.redemption.BackendIsolation, "project_configuration": view})
-					response := httptest.NewRecorder()
-					timing := &requestTiming{trace: func(query string, _ []driver.NamedValue) {
-						if strings.HasPrefix(query, "UPDATE runner_identities") && strings.Contains(query, "project_configuration_json") {
-							t.Errorf("unchanged legacy snapshot updated configuration: %s", query)
-						}
-					}}
-					service.Handler().ServeHTTP(response, request.WithContext(withRequestTiming(request.Context(), timing)))
-					requireNativeStatus(t, response, http.StatusOK)
-				}
-				if test.name == "provider completed" || test.name == "native completed" {
-					path := f.base + "/work-items/" + string(issue.WorkItemID) + "/events"
-					event := w.event
-					if test.name == "provider completed" {
-						event.Type, event.IdempotencyKey, event.Data.Sequence = "run.observed", "provider-completed", 2
-						event.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "completed", HeartbeatAt: now}
-					} else {
-						event.Type, event.IdempotencyKey, event.Data.Sequence, event.Data.Outcome = "run.finished", "current-finish", 3, "succeeded"
+				request := newHubAPIRequest(t, http.MethodPost, f.base+"/machines/"+string(r.binding.MachineID)+"/heartbeat", r.redemption.Credential, map[string]any{"display_name": "runner", "capacity": 2, "version": "test", "protocol_major": 2, "backend_isolation": r.redemption.BackendIsolation, "project_configuration": view})
+				response := httptest.NewRecorder()
+				statements := 0
+				traced := postgres.WithTransactionTiming(request.Context(), nil, func(_ time.Time, query string) {
+					statements++
+					if strings.HasPrefix(query, "UPDATE runner_identities") && strings.Contains(query, "project_configuration_json") {
+						t.Errorf("unchanged legacy snapshot updated configuration: %s", query)
 					}
+				})
+				service.Handler().ServeHTTP(response, request.WithContext(traced))
+				if test.name == "wrong project" {
+					requireNativeError(t, response, http.StatusUnprocessableEntity, "invalid_request")
+				} else {
+					requireNativeStatus(t, response, http.StatusOK)
+					if statements == 0 {
+						t.Fatal("heartbeat did not capture actual PostgreSQL statements")
+					}
+				}
+				if test.name == "wrong project" {
+					if err := service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+						_, _, err := reader.RunnerProjectObservation(t.Context(), r.binding.RunnerID, f.project.ID, string(issue.WorkItemID))
+						if err == nil {
+							return errors.New("wrong-project heartbeat stored selected-project observations")
+						}
+						if !errors.Is(err, corestore.ErrNotFound) {
+							return err
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if test.name != "wrong project" {
+					if err := service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+						observation, _, err := reader.RunnerProjectObservation(t.Context(), r.binding.RunnerID, f.project.ID, string(issue.WorkItemID))
+						if err != nil {
+							return err
+						}
+						if observation.Diagnostics == nil || !observation.Diagnostics.ObservedAt.Equal(view.Diagnostics.ObservedAt) || !observation.Diagnostics.RuntimeObservedAt.Equal(view.Diagnostics.RuntimeObservedAt) || !reflect.DeepEqual(observation.Diagnostics.Records, records) {
+							t.Fatalf("typed diagnostic projection changed: %+v", observation)
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if test.name == "provider completed" || test.name == "native completed" || test.name == "released" {
+					event := w.event
+					event.Type, event.IdempotencyKey, event.Data.Sequence = "run.observed", "provider-completed", 2
+					event.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "completed", HeartbeatAt: now}
+					path := f.base + "/work-items/" + string(issue.WorkItemID) + "/events"
 					requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path, w.worker, event), http.StatusOK)
-					work[index].event = event
+					if test.name != "provider completed" {
+						event.Type, event.IdempotencyKey, event.Data.Sequence, event.Data.Outcome = "run.finished", "current-finish", 3, "succeeded"
+						requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path, w.worker, event), http.StatusOK)
+					}
 				}
 				mutation := tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, TTLSeconds: 600, Reason: "released"}
 				endpoint, status := "/renew", http.StatusOK
@@ -182,37 +219,24 @@ func TestNativeBoardResumedExecution(t *testing.T) {
 					endpoint, status = "/release", http.StatusNoContent
 				}
 				requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+endpoint, w.worker, mutation), status)
-				if test.name != "typed heartbeat" && test.name != "wrong project" {
-					scope := nativeScope{organization: f.project.OrganizationID, project: f.project.ID}
-					legacy, legacyErr := readNativeBoardExecution(t.Context(), service.database.reader, scope, string(issue.WorkItemID), nil, now)
-					tx, err := service.database.db.BeginTx(t.Context(), nil)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if _, err := tx.ExecContext(t.Context(), `INSERT INTO runner_project_observations(organization_id,runner_id,project_id,observed_at,diagnostics_observed_at,runtime_observed_at,snapshot_digest) VALUES(?,?,?,?,?,?,?)`, scope.organization, r.binding.RunnerID, scope.project, formatHubTime(view.ObservedAt), formatHubTime(view.Diagnostics.ObservedAt), formatHubTime(view.Diagnostics.RuntimeObservedAt), "board-fixture-"+string(f.project.ID)); err != nil {
-						tx.Rollback()
-						t.Fatal(err)
-					}
-					if err := storeRunnerBoardProjection(t.Context(), tx, scope, r.binding.RunnerID, view); err != nil {
-						tx.Rollback()
-						t.Fatal(err)
-					}
-					if err := tx.Commit(); err != nil {
-						t.Fatal(err)
-					}
-					projected, projectedErr := readNativeBoardExecution(t.Context(), service.database.reader, scope, string(issue.WorkItemID), nil, now)
-					if !reflect.DeepEqual(legacy, projected) || !errors.Is(projectedErr, legacyErr) {
-						t.Fatalf("legacy execution=%+v err=%v; projected=%+v err=%v", legacy, legacyErr, projected, projectedErr)
-					}
+				if err := service.maintainBoardRecords(t.Context()); err != nil {
+					t.Fatal(err)
 				}
 				drainTestNativeBoard(t, service)
-				var rawCard string
-				if err := service.database.reader.QueryRowContext(t.Context(), "SELECT record_json FROM native_board_items WHERE work_item_id=?", issue.WorkItemID).Scan(&rawCard); err != nil {
+				var stored viewstore.BoardRecord
+				if err := service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+					var err error
+					stored, err = reader.BoardItem(t.Context(), f.project.ID, issue.WorkItemID)
+					return err
+				}); err != nil {
 					t.Fatal(err)
 				}
-				var card tracker.NativeBoardCard
-				if err := json.Unmarshal([]byte(rawCard), &card); err != nil {
+				card, err := viewstore.NewContent(service.RunDetailStore()).BoardRecord(t.Context(), stored)
+				if err != nil {
 					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(card.Execution, stored.Display.Execution) || card.StatusLine != stored.Display.StatusLine {
+					t.Fatalf("canonical and typed execution differ: card=%+v display=%+v", card, stored.Display)
 				}
 				live := card.Execution != nil && card.Execution.Running
 				if live != test.live || card.StatusLine != test.stage {
@@ -228,9 +252,13 @@ func TestNativeBoardResumedExecution(t *testing.T) {
 				if card.Attempt == nil || card.Attempt.Status != wantAttemptStatus {
 					t.Fatalf("historical attempt=%+v", card.Attempt)
 				}
-				summary, err := readNativeBoardSummary(t.Context(), service.database.reader, nativeScope{organization: f.project.OrganizationID, project: f.project.ID, credential: apiCredential{Scope: apiScopeAdmin}}, url.Values{}, now)
-				if err != nil {
-					t.Fatal(err)
+				credential, status, err := service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(f.token), "", "")
+				if err != nil || status != http.StatusOK {
+					t.Fatalf("fixture credential=%d %v", status, err)
+				}
+				summary := testBoardWork(readTestWorkBoard(t, t.Context(), service, hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential}, savedWorkState{View: "board", CompletedWindow: "24h"}))
+				if summary == nil {
+					t.Fatal("board omitted running summary")
 				}
 				count := 0
 				for _, lane := range summary.Lanes {
@@ -244,8 +272,9 @@ func TestNativeBoardResumedExecution(t *testing.T) {
 					t.Fatalf("project %s: live=%d want %d", f.project.ID, count, want)
 				}
 			}
+			admin := nativeAttemptTestDatabase(t, work[0].fixture)
 			var live int
-			if err := service.database.reader.QueryRowContext(t.Context(), "SELECT sum(running) FROM native_board_items").Scan(&live); err != nil {
+			if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM native_board_items WHERE organization_id=$1 AND running", work[0].fixture.project.OrganizationID).Scan(&live); err != nil {
 				t.Fatal(err)
 			}
 			want := 0
@@ -256,7 +285,7 @@ func TestNativeBoardResumedExecution(t *testing.T) {
 				t.Fatalf("combined live=%d want %d", live, want)
 			}
 			var occupied int
-			if err := service.database.reader.QueryRowContext(t.Context(), "SELECT count(*) FROM leases WHERE released_at IS NULL AND julianday(expires_at)>julianday(?)", formatHubTime(now)).Scan(&occupied); err != nil {
+			if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM leases WHERE organization_id=$1 AND released_at IS NULL AND expires_at>$2", work[0].fixture.project.OrganizationID, now).Scan(&occupied); err != nil {
 				t.Fatal(err)
 			}
 			wantOccupied := 2
@@ -272,6 +301,7 @@ func TestNativeBoardResumedExecution(t *testing.T) {
 
 func TestNativeBoardProjectionAndReplay(t *testing.T) {
 	t.Parallel()
+	t.Run("source snapshot cannot suppress a later projection", testDashboardProjectionAfterSourceSnapshot)
 	t.Run("dashboard change log", testDashboardChangeLog)
 	f := newDefaultNativeFixture(t, Config{})
 	if err := f.service.stopGitHubWebhookMaintenance(); err != nil {
@@ -280,7 +310,7 @@ func TestNativeBoardProjectionAndReplay(t *testing.T) {
 	approveHubTestPolicy(t, f.service, f.base+"/policy", hubTestPolicy())
 	issue := f.create(t, "Pushed card")
 	other := f.create(t, "Unchanged card")
-	scope := nativeScope{organization: f.project.OrganizationID, project: f.project.ID, credential: apiCredential{Scope: apiScopeAdmin}}
+	scope := nativeBoardFixtureScope(t, f)
 	read := func() tracker.NativeIssuePage {
 		t.Helper()
 		drainTestNativeBoard(t, f.service)
@@ -319,15 +349,7 @@ func TestNativeBoardProjectionAndReplay(t *testing.T) {
 				t.Fatalf("%s: %d %s", test.name, response.Code, response.Body.String())
 			}
 			drainTestNativeBoard(t, f.service)
-			tx, err := f.service.database.reader.BeginTx(t.Context(), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer tx.Rollback()
-			frame, err := readNativeBoardFrame(t.Context(), tx, scope, since)
-			if err != nil {
-				t.Fatal(err)
-			}
+			frame := readTestBoardRecordFrame(t, f.service, scope, since)
 			if frame.Gap || len(frame.Deltas) != 1 || frame.Deltas[0].Current == nil || frame.Deltas[0].Current.Issue.WorkItemID != issue.WorkItemID {
 				t.Fatalf("frame = %#v", frame)
 			}
@@ -335,84 +357,77 @@ func TestNativeBoardProjectionAndReplay(t *testing.T) {
 				t.Fatal("unchanged card was emitted")
 			}
 			since = frame.Sequence
-			summary, err := readNativeBoardSummary(t.Context(), tx, scope, url.Values{}, f.service.config.now())
-			if err != nil {
-				t.Fatal(err)
+			response = performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/board/counts", f.token, nil)
+			requireNativeStatus(t, response, http.StatusOK)
+			var summary viewstore.BoardSummaryPage
+			decodeHubResponse(t, response, &summary)
+			if summary.ProjectionPending {
+				t.Fatal("settled board summary is pending")
 			}
 			recount := map[string]tracker.NativeWorkLane{}
-			rows, err := tx.QueryContext(t.Context(), "SELECT ws.detent_state,count(*),0 FROM issues i JOIN workflow_states ws ON ws.id=i.workflow_state_id WHERE i.project_id=? AND i.archived=0 GROUP BY ws.detent_state", scope.project)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer rows.Close()
-			for rows.Next() {
-				var lane tracker.NativeWorkLane
-				if err := rows.Scan(&lane.State, &lane.Total, &lane.Running); err != nil {
-					t.Fatal(err)
+			completed := int64(0)
+			for _, id := range []tracker.NativeWorkItemID{issue.WorkItemID, other.WorkItemID} {
+				response = performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/work-items/"+string(id), f.token, nil)
+				requireNativeStatus(t, response, http.StatusOK)
+				var current tracker.NativeIssue
+				decodeHubResponse(t, response, &current)
+				if current.Archived {
+					continue
 				}
-				recount[lane.State] = lane
+				lane := recount[current.State]
+				lane.State = current.State
+				lane.Total++
+				recount[current.State] = lane
+				if current.Terminal && current.ClosedAt != nil {
+					completed++
+				}
 			}
-			if err := rows.Err(); err != nil {
-				t.Fatal(err)
-			}
-			rows.Close()
 			actual := map[string]tracker.NativeWorkLane{}
-			for _, lane := range summary.Lanes {
-				actual[lane.State] = lane
+			var shipped int64
+			for _, row := range summary.Rows {
+				switch row.Kind {
+				case "lane":
+					if row.Total != 0 || row.Running != 0 {
+						actual[row.State] = tracker.NativeWorkLane{State: row.State, Total: int(row.Total), Running: int(row.Running)}
+					}
+				case "total":
+					shipped = row.Shipped24h
+				}
 			}
 			if !reflect.DeepEqual(actual, recount) {
 				t.Fatalf("counts=%v recount=%v", actual, recount)
 			}
-			full, err := readNativeWorkSummary(t.Context(), tx, scope, "SELECT i.native_id FROM issues i JOIN workflow_states ws ON ws.id=i.workflow_state_id WHERE i.organization_id=? AND i.project_id=? AND i.archived=0", []any{scope.organization, scope.project}, 50, f.service.config.now(), "48h", "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if summary.Completed != full.Completed {
-				t.Fatalf("completed=%d recount=%d", summary.Completed, full.Completed)
+			if shipped != completed {
+				t.Fatalf("completed=%d recount=%d", shipped, completed)
 			}
 		})
 	}
-	frame, err := readNativeBoardFrame(t.Context(), f.service.database.reader, scope, initial.Sequence)
-	if err != nil {
-		t.Fatal(err)
-	}
+	frame := readTestBoardRecordFrame(t, f.service, scope, initial.Sequence)
 	if frame.Gap || len(frame.Deltas) != 7 {
 		t.Fatalf("missed deltas = %#v", frame)
 	}
-	unchanged, err := readNativeBoardFrame(t.Context(), f.service.database.reader, scope, frame.Sequence)
-	if err != nil || unchanged.Gap || len(unchanged.Deltas) != 0 {
-		t.Fatalf("unchanged=%#v err=%v", unchanged, err)
+	unchanged := readTestBoardRecordFrame(t, f.service, scope, frame.Sequence)
+	if unchanged.Gap || len(unchanged.Deltas) != 0 || unchanged.Sequence != frame.Sequence {
+		t.Fatalf("unchanged=%#v", unchanged)
 	}
-	tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(t.Context(), `WITH RECURSIVE retained(n) AS (
-SELECT 1 UNION ALL SELECT n+1 FROM retained WHERE n<?)
-INSERT INTO native_board_deltas(organization_id,project_id,previous_json,current_json)
-SELECT ?,?,NULL,NULL FROM retained`, nativeBoardReplayLimit, scope.organization, scope.project); err != nil {
-		t.Fatal(err)
-	}
-	var beforeReset int64
-	if err := tx.QueryRowContext(t.Context(), "SELECT MAX(sequence) FROM native_board_deltas WHERE organization_id=? AND project_id=?", scope.organization, scope.project).Scan(&beforeReset); err != nil {
-		t.Fatal(err)
-	}
-	if err := resetNativeBoardPolicy(t.Context(), tx, string(scope.organization)+"/"+string(scope.project)); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.service.database.commit(t.Context(), tx); err != nil {
-		t.Fatal(err)
-	}
-	f.create(t, "Card after policy reset")
-	gap, err := readNativeBoardFrame(t.Context(), f.service.database.reader, scope, beforeReset)
-	if err != nil || !gap.Gap {
-		t.Fatalf("gap=%#v err=%v", gap, err)
-	}
+	descriptor := hubTestPolicy()
+	t.Run("policy reset", func(t *testing.T) {
+		beforeReset := frame.Sequence
+		changed := descriptor
+		changed.SourceDigest = policy.Digest([]byte("updated board policy instructions"))
+		changed = changed.WithID()
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPut, f.base+"/policy", testHubAdminToken, policy.Change{ExpectedID: descriptor.ID, Policy: changed}), http.StatusOK)
+		descriptor = changed
+		f.create(t, "Card after policy reset")
+		drainTestNativeBoard(t, f.service)
+		gap := readTestBoardRecordFrame(t, f.service, scope, beforeReset)
+		if !gap.Gap {
+			t.Fatalf("gap=%#v", gap)
+		}
+	})
 	history := f.create(t, "Historical workflow card")
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(history.WorkItemID)+"/workflow", f.token, tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "historical-done"}, ExpectedRevision: history.Revision, State: "Done", Reason: "user_requested"}), http.StatusOK)
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(other.WorkItemID)+"/dependencies", f.token, tracker.DependencyMutation{Mutation: tracker.Mutation{IdempotencyKey: "historical-blocker"}, ExpectedRevision: 1, RelatedWorkItemID: history.WorkItemID, Operation: "add"}), http.StatusOK)
-	descriptor := hubTestPolicy()
 	for _, test := range []struct {
 		name     string
 		states   []tracker.NativeState
@@ -430,21 +445,20 @@ SELECT ?,?,NULL,NULL FROM retained`, nativeBoardReplayLimit, scope.organization,
 			descriptor = changed
 			drainTestNativeBoard(t, f.service)
 			for _, id := range []tracker.NativeWorkItemID{history.WorkItemID, other.WorkItemID} {
-				var raw string
-				var rank int
-				if err := f.service.database.reader.QueryRowContext(t.Context(), "SELECT record_json,lane_rank FROM native_board_items WHERE work_item_id=?", id).Scan(&raw, &rank); err != nil {
-					t.Fatal(err)
-				}
-				var card tracker.NativeBoardCard
-				if err := json.Unmarshal([]byte(raw), &card); err != nil {
+				var row viewstore.BoardRecord
+				if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+					var err error
+					row, err = r.BoardItem(t.Context(), scope.Project, id)
+					return err
+				}); err != nil {
 					t.Fatal(err)
 				}
 				if id == history.WorkItemID {
-					if card.Issue.Terminal != test.terminal || rank != test.wantRank {
-						t.Fatalf("historical card terminal=%v rank=%d", card.Issue.Terminal, rank)
+					if row.Terminal != test.terminal || row.Position.Lane != test.wantRank {
+						t.Fatalf("historical card terminal=%v rank=%d", row.Terminal, row.Position.Lane)
 					}
-				} else if len(card.Issue.Blockers) != 1 || card.Issue.Blockers[0].Terminal != test.terminal {
-					t.Fatalf("dependent card blockers=%+v", card.Issue.Blockers)
+				} else if row.PageIssue == nil || len(row.PageIssue.Blockers) != 1 || row.PageIssue.Blockers[0].Terminal != test.terminal {
+					t.Fatalf("dependent card projection=%+v", row.PageIssue)
 				}
 			}
 		})
@@ -454,17 +468,23 @@ SELECT ?,?,NULL,NULL FROM retained`, nativeBoardReplayLimit, scope.organization,
 
 func TestNativeBoardAttemptAndChangeDeltas(t *testing.T) {
 	t.Parallel()
-	now := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
-	f := newChangeFixture(t, openTestService(t, Config{DatabasePath: filepath.Join(t.TempDir(), "hub.db"), now: func() time.Time { return now }}))
+	clock := &leaseTestClock{value: time.Now().UTC().Truncate(time.Second)}
+	now := clock.Now()
+	f := newChangeFixture(t, newClockedPostgresNativeService(t, Config{Clock: clock.Now}))
 	if err := f.service.stopGitHubWebhookMaintenance(); err != nil {
 		t.Fatal(err)
 	}
-	scope := nativeScope{organization: f.project.OrganizationID, project: f.project.ID, credential: apiCredential{Scope: apiScopeAdmin}}
+	scope := nativeBoardFixtureScope(t, f.nativeFixture)
 	drainTestNativeBoard(t, f.service)
-	var since int64
-	if err := f.service.database.reader.QueryRowContext(t.Context(), "SELECT sequence FROM native_board_sequences WHERE project_id=?", scope.project).Scan(&since); err != nil {
+	var sequence viewstore.BoardSequence
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		sequence, err = r.BoardSequence(t.Context(), scope.Project)
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
+	since := sequence.Sequence
 	var version tracker.ChangeVersion
 	var lease tracker.NativeLease
 	var start tracker.NativeRunEvent
@@ -474,16 +494,13 @@ func TestNativeBoardAttemptAndChangeDeltas(t *testing.T) {
 	assertDelta := func(t *testing.T, status string, count int, reset ...bool) {
 		t.Helper()
 		drainTestNativeBoard(t, f.service)
-		frame, err := readNativeBoardFrame(t.Context(), f.service.database.reader, scope, since)
-		if err != nil {
-			t.Fatal(err)
-		}
+		frame := readTestBoardRecordFrame(t, f.service, scope, since)
 		var card *tracker.NativeBoardCard
 		if len(reset) > 0 && reset[0] {
 			if !frame.Gap || len(frame.Deltas) != 0 {
 				t.Fatalf("policy reset frame=%#v", frame)
 			}
-			page, err := f.service.readBoardIssues(t.Context(), scope, url.Values{"include": {"board"}})
+			page, err := f.service.readBoardRecords(f.service.runDetailContext(t.Context()), scope, url.Values{"include": {"board"}})
 			if err != nil || len(page.Cards) != 1 {
 				t.Fatalf("reset page=%#v, error=%v", page, err)
 			}
@@ -521,18 +538,23 @@ func TestNativeBoardAttemptAndChangeDeltas(t *testing.T) {
 			if effort != "" && (latest.Runtime == nil || latest.Runtime.Identity.ReasoningEffort.Value != effort) {
 				t.Fatalf("runtime identity differs from projection: %#v", latest.Runtime)
 			}
-			record, err := readNativeAttemptRecord(t.Context(), f.service.database.reader, scope, string(f.issue.WorkItemID), latest.AttemptID, now)
+			record, err := f.service.readNativeAttemptTenant(t.Context(), scope, string(f.issue.WorkItemID), latest.AttemptID)
 			if err != nil || record.Identity == nil || record.Identity.Model != "test-model" || record.Identity.ReasoningEffort != "" {
 				t.Fatalf("display projection changed execution identity=%#v, error=%v", record.Identity, err)
 			}
 		}
-		summary, err := readNativeBoardSummary(t.Context(), f.service.database.reader, scope, url.Values{}, f.service.config.now())
-		if err != nil {
-			t.Fatal(err)
+		response := performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/board/counts", f.token, nil)
+		requireNativeStatus(t, response, http.StatusOK)
+		var summary viewstore.BoardSummaryPage
+		decodeHubResponse(t, response, &summary)
+		if summary.ProjectionPending {
+			t.Fatal("settled board summary is pending")
 		}
 		running := 0
-		for _, lane := range summary.Lanes {
-			running += lane.Running
+		for _, row := range summary.Rows {
+			if row.Kind == "lane" {
+				running += int(row.Running)
+			}
 		}
 		expected := 0
 		if status == "running" {
@@ -560,7 +582,7 @@ func TestNativeBoardAttemptAndChangeDeltas(t *testing.T) {
 			event.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", HeartbeatAt: now, Identity: agentidentity.RuntimeUpdate(model, "", effort, "", now)}
 			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(f.issue.WorkItemID)+"/events", worker, event), http.StatusOK)
 		}},
-		{"release", "interrupted", 1, func(t *testing.T) {
+		{"release", "cancelled", 1, func(t *testing.T) {
 			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", worker, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "released"}), http.StatusNoContent)
 		}},
 		{"new attempt", "running", 2, func(t *testing.T) {
@@ -571,11 +593,15 @@ func TestNativeBoardAttemptAndChangeDeltas(t *testing.T) {
 			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(f.issue.WorkItemID)+"/events", worker, start), http.StatusOK)
 		}},
 		{"expiry", "interrupted", 2, func(t *testing.T) {
-			now = now.Add(91 * time.Second)
-			if err := f.service.maintainNativeRetention(t.Context(), now); err != nil {
+			clock.Advance(91 * time.Second)
+			now = clock.Now()
+			if _, err := usagePostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE leases SET acquired_at=clock_timestamp()-interval '3 minutes',renewed_at=clock_timestamp()-interval '2 minutes',expires_at=clock_timestamp()-interval '1 minute' WHERE organization_id=$1 AND lease_id=$2", scope.Organization, lease.ID); err != nil {
 				t.Fatal(err)
 			}
-			f.service.maintainNativeBoard(t.Context())
+			if err := f.service.maintainNativeRetention(f.service.runDetailContext(t.Context()), now); err != nil {
+				t.Fatal(err)
+			}
+			f.service.maintainNativeBoard(f.service.runDetailContext(t.Context()))
 		}},
 		{"version", "", 2, func(t *testing.T) { version = f.publish(t, "board-version", "") }},
 		{"review", "", 2, func(t *testing.T) {
@@ -616,50 +642,73 @@ func TestNativeBoardAttemptAndChangeDeltas(t *testing.T) {
 			}
 			response := performHubAPIRequest(t, f.service, http.MethodPut, f.base+"/policy", testHubAdminToken, policy.Change{ExpectedID: hubTestPolicy().ID, Policy: descriptor})
 			requireNativeStatus(t, response, http.StatusUnprocessableEntity)
+			content := eventstore.NewContent(f.service.RunDetailStore())
 			raw, err := json.Marshal(descriptor)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO policy_revisions(scope,policy_id,metadata_json,approved_by,approved_at) VALUES(?,?,?,?,?)", string(scope.organization)+"/"+string(scope.project), descriptor.ID, string(raw), "historical-owner", formatHubTime(now)); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := f.service.database.db.ExecContext(t.Context(), "DROP TRIGGER change_versions_immutable"); err != nil {
-				t.Fatal(err)
-			}
-			version = f.detail(t).Versions[0]
-			original, err := compactChangeVersion(version)
+			payload, err := content.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: scope.Organization}, raw)
 			if err != nil {
 				t.Fatal(err)
 			}
-			originalPolicyID := version.PolicyID
-			ctx := t.Context()
-			t.Cleanup(func() {
-				version.PolicyID = originalPolicyID
-				if _, err := f.service.database.db.ExecContext(context.WithoutCancel(ctx), "UPDATE change_versions SET policy_revision_id=?,record_json=? WHERE id=?", originalPolicyID, original, version.ID); err != nil {
-					t.Fatal(err)
+			policyRow := policystore.Revision{
+				OrganizationID: scope.Organization, ProjectID: scope.Project, PolicyID: descriptor.ID,
+				ApprovedBy: "historical-owner", ApprovedAt: now, GitHubPullRequest: new(descriptor.Gates.GitHubPullRequest),
+				PayloadObjectKey: payload.PayloadObjectKey, PayloadSHA256: payload.PayloadSHA256,
+				PayloadBytes: payload.PayloadBytes, PayloadContentBytes: payload.PayloadContentBytes,
+			}
+			originalVersion := f.detail(t).Change.CurrentVersion
+			version = f.detail(t).Versions[0]
+			version.ID, version.Number = hubapi.NewID("version"), version.Number+1
+			version.PolicyID, version.Policy = descriptor.ID, descriptor
+			raw, err = json.Marshal(version)
+			if err != nil {
+				t.Fatal(err)
+			}
+			versionRow, err := content.PrepareVersion(t.Context(), scope.Organization, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+				if err := w.ImportProjectPolicyRevision(t.Context(), policyRow, false); err != nil {
+					return err
 				}
-				if _, err := f.service.database.db.ExecContext(context.WithoutCancel(ctx), "INSERT OR IGNORE INTO native_board_dirty(work_item_id) VALUES(?)", f.issue.WorkItemID); err != nil {
-					t.Fatal(err)
+				if _, err := w.CreateVersion(t.Context(), versionRow); err != nil {
+					return err
+				}
+				change, err := w.LockChange(t.Context(), f.change.ID)
+				if err != nil {
+					return err
+				}
+				change.CurrentVersionID, change.UpdatedAt = new(version.ID), now
+				_, err = w.UpdateChange(t.Context(), change)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), hubapi.DefaultCleanupBudget)
+				defer cancel()
+				if err := f.service.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+					change, err := w.LockChange(ctx, f.change.ID)
+					if err != nil {
+						return err
+					}
+					change.CurrentVersionID = new(originalVersion)
+					_, err = w.UpdateChange(ctx, change)
+					return err
+				}); err != nil {
+					t.Error(err)
 				}
 			})
-			version.PolicyID = descriptor.ID
-			record, err := compactChangeVersion(version)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE change_versions SET policy_revision_id=?,record_json=? WHERE id=?", descriptor.ID, record, version.ID); err != nil {
-				t.Fatal(err)
-			}
-			if got := f.detail(t).Versions[0].Policy; !reflect.DeepEqual(got, descriptor) {
+			if versions := f.detail(t).Versions; versions[len(versions)-1].ID != version.ID || !reflect.DeepEqual(versions[len(versions)-1].Policy, descriptor) {
 				t.Fatal("historical policy changed during hydration")
-			}
-			if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT OR IGNORE INTO native_board_dirty(work_item_id) VALUES(?)", f.issue.WorkItemID); err != nil {
-				t.Fatal(err)
 			}
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			now = now.Add(time.Second)
+			clock.Advance(time.Second)
+			now = clock.Now()
 			test.mutate(t)
 			assertDelta(t, test.status, test.count, test.name == "review policy requirement" || test.name == "restored review requirement")
 		})
@@ -675,13 +724,52 @@ func TestNativeBoardAttemptAndChangeDeltas(t *testing.T) {
 	decodeHubResponse(t, response, &historicalChange)
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/"+historicalChange.ID+"/versions", f.token, tracker.PublishChangeVersion{Mutation: tracker.Mutation{IdempotencyKey: "historical-version"}, ChangeVersionInput: changeTestInput()}), http.StatusOK)
 	drainTestNativeBoard(t, f.service)
-	for _, statement := range []string{
-		"CREATE TABLE policy_dirty_cards(work_item_id TEXT PRIMARY KEY)",
-		"CREATE TRIGGER count_change_policy_cards AFTER INSERT ON native_board_dirty BEGIN INSERT OR IGNORE INTO policy_dirty_cards VALUES(NEW.work_item_id); END",
-	} {
-		if _, err := f.service.database.db.ExecContext(t.Context(), statement); err != nil {
+	readStoredCards := func(t *testing.T) map[tracker.NativeWorkItemID]viewstore.BoardRecord {
+		t.Helper()
+		cards := make(map[tracker.NativeWorkItemID]viewstore.BoardRecord)
+		if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+			for _, id := range []tracker.NativeWorkItemID{f.issue.WorkItemID, unaffected.WorkItemID, historical.WorkItemID} {
+				row, err := r.BoardItem(t.Context(), scope.Project, id)
+				if err != nil {
+					return err
+				}
+				cards[id] = row
+			}
+			return nil
+		}); err != nil {
 			t.Fatal(err)
 		}
+		return cards
+	}
+	readCandidates := func(t *testing.T) []viewstore.BoardCandidate {
+		t.Helper()
+		remaining := map[tracker.NativeWorkItemID]bool{f.issue.WorkItemID: true, unaffected.WorkItemID: true, historical.WorkItemID: true}
+		var candidates []viewstore.BoardCandidate
+		var seen []tracker.NativeWorkItemID
+		if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+			for range 4 {
+				candidate, err := r.NextBoardCandidate(t.Context(), "", seen...)
+				if errors.Is(err, corestore.ErrNotFound) {
+					if len(remaining) != 0 {
+						t.Fatalf("candidate walk omitted known items: %v", remaining)
+					}
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if !remaining[candidate.WorkItemID] || candidate.ProjectID != scope.Project || candidate.Required || candidate.QueuedAt != nil {
+					t.Fatalf("unexpected/queued board candidate: %+v", candidate)
+				}
+				delete(remaining, candidate.WorkItemID)
+				seen = append(seen, candidate.WorkItemID)
+				candidates = append(candidates, candidate)
+			}
+			return errors.New("candidate walk did not end after the three known items")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return candidates
 	}
 	instructions := hubTestPolicy()
 	instructions.SourceDigest = policy.Digest([]byte("changed instructions"))
@@ -699,22 +787,23 @@ func TestNativeBoardAttemptAndChangeDeltas(t *testing.T) {
 		{"restored policy", http.MethodPut, policy.Change{ExpectedID: changed.ID, Policy: hubTestPolicy()}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if _, err := f.service.database.db.ExecContext(t.Context(), "DELETE FROM policy_dirty_cards"); err != nil {
-				t.Fatal(err)
-			}
+			before := readStoredCards(t)
+			beforeCandidates := readCandidates(t)
 			requireNativeStatus(t, performHubAPIRequest(t, f.service, test.method, f.base+"/policy", testHubAdminToken, test.body), map[string]int{http.MethodPut: http.StatusOK, http.MethodDelete: http.StatusNoContent}[test.method])
-			ids, err := nativePageIDs(t.Context(), f.service.database.reader, "SELECT work_item_id FROM policy_dirty_cards ORDER BY work_item_id")
 			want := []string{string(f.issue.WorkItemID), string(historical.WorkItemID)}
 			slices.Sort(want)
-			if err != nil || len(ids) != 0 {
-				t.Fatalf("approval rebuilt historical cards=%v err=%v", ids, err)
+			if after := readStoredCards(t); !reflect.DeepEqual(before, after) {
+				t.Fatalf("approval rebuilt historical cards: before=%+v after=%+v", before, after)
 			}
-			frame, err := readNativeBoardFrame(t.Context(), f.service.database.reader, scope, since)
-			if err != nil || !frame.Gap {
-				t.Fatalf("policy did not invalidate old replay=%+v, error=%v", frame, err)
+			if after := readCandidates(t); !reflect.DeepEqual(beforeCandidates, after) {
+				t.Fatalf("approval changed candidate tuples: before=%+v after=%+v", beforeCandidates, after)
+			}
+			frame := readTestBoardRecordFrame(t, f.service, scope, since)
+			if !frame.Gap {
+				t.Fatalf("policy did not invalidate old replay=%+v", frame)
 			}
 			since = frame.Sequence
-			page, err := f.service.readBoardIssues(t.Context(), scope, url.Values{"include": {"board"}})
+			page, err := f.service.readBoardRecords(f.service.runDetailContext(t.Context()), scope, url.Values{"include": {"board"}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -752,23 +841,32 @@ func TestHostedBoardStreamReplay(t *testing.T) {
 	item := f.seedIssue(t, 1)
 	private := f
 	private.project = "prj_board_blocker"
-	if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO projects(id,organization_id,name,profile,states_json,created_at,github_repository_enabled) SELECT ?,organization_id,'Board blocker',profile,states_json,created_at,0 FROM projects WHERE id=?", private.project, f.project); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO workflow_states(project_id,source_name,detent_state,terminal,dispatchable,created_at,updated_at) SELECT ?,source_name,detent_state,terminal,dispatchable,created_at,updated_at FROM workflow_states WHERE project_id=?", private.project, f.project); err != nil {
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(w tenantstore.Writer) error {
+		source, err := w.ProjectRecord(t.Context(), f.project)
+		if err != nil {
+			return err
+		}
+		source.Core.ID, source.Core.Name, source.Core.Slug = private.project, "Board blocker", ""
+		source.Settings.ProjectID = private.project
+		source.Settings.RepositoryEnabled = false
+		_, err = w.CreateProjectRecord(t.Context(), source)
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	blocker := private.seedIssue(t, 1)
 	related := f.seedIssue(t, 2)
-	for _, id := range []tracker.NativeWorkItemID{related, blocker} {
-		if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO issue_relationships(first_issue_id,second_issue_id,relationship_type,created_at) SELECT min(a.id,b.id),max(a.id,b.id),'related',? FROM issues a,issues b WHERE a.native_id=? AND b.native_id=?", formatHubTime(time.Now()), item, id); err != nil {
-			t.Fatal(err)
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(w tenantstore.Writer) error {
+		for _, target := range []struct {
+			project tracker.ProjectID
+			item    tracker.NativeWorkItemID
+		}{{f.project, related}, {private.project, blocker}} {
+			if err := w.SetRelationship(t.Context(), corestore.Relationship{OrganizationID: f.service.accessOrganization(), ProjectID: f.project, WorkItemID: item, RelatedProjectID: target.project, RelatedWorkItemID: target.item, Type: "related"}, "add", f.service.config.Clock()); err != nil {
+				return err
+			}
 		}
-	}
-	if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO issue_dependencies(blocker_issue_id,dependent_issue_id,provenance,created_at,updated_at) SELECT b.id,d.id,'native',?,? FROM issues b,issues d WHERE b.native_id=? AND d.native_id=?", formatHubTime(time.Now()), formatHubTime(time.Now()), blocker, item); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.service.hubTransact(t.Context(), func(*sql.Tx, time.Time) error { return nil }); err != nil {
+		return w.SetRelationship(t.Context(), corestore.Relationship{OrganizationID: f.service.accessOrganization(), ProjectID: f.project, WorkItemID: item, RelatedProjectID: private.project, RelatedWorkItemID: blocker, Type: "dependency", Provenance: "native"}, "add", f.service.config.Clock())
+	}); err != nil {
 		t.Fatal(err)
 	}
 	assertRelated := func(t *testing.T, issue tracker.NativeIssue, granted bool) {
@@ -791,15 +889,21 @@ func TestHostedBoardStreamReplay(t *testing.T) {
 		}
 	}
 	drainTestNativeBoard(t, f.service)
-	var stored tracker.NativeBoardCard
-	var raw string
-	if err := f.service.database.reader.QueryRowContext(t.Context(), "SELECT record_json FROM native_board_items WHERE work_item_id=?", item).Scan(&raw); err != nil {
+	var stored tracker.NativeIssue
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(r tenantstore.Reader) error {
+		row, err := r.BoardItem(t.Context(), f.project, item)
+		if err != nil {
+			return err
+		}
+		if row.PageIssue == nil {
+			return errors.New("stored board issue is unavailable")
+		}
+		stored = *row.PageIssue
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
-		t.Fatal(err)
-	}
-	assertRelated(t, stored.Issue, true)
+	assertRelated(t, stored, true)
 	var page tracker.NativeIssuePage
 	response := f.request(t, user, http.MethodGet, f.base+"/work-items?include=board", nil)
 	requireNativeStatus(t, response, http.StatusOK)
@@ -812,7 +916,7 @@ func TestHostedBoardStreamReplay(t *testing.T) {
 	stream := openHostedTestStream(t, f, user, "?board=true&since="+strconv.FormatInt(page.Sequence, 10))
 	readFrame := func(scanner *bufio.Reader) tracker.NativeBoardFrame { return readHostedBoardFrame(t, scanner) }
 	initial := readFrame(stream)
-	if initial.Gap || len(initial.Deltas) != 0 || initial.Work == nil || initial.GrantVersion == "" || initial.GrantVersion != page.GrantVersion {
+	if initial.Gap || len(initial.Deltas) != 0 || !initial.CountsIndependent || initial.Work != nil || initial.GrantVersion == "" || initial.GrantVersion != page.GrantVersion {
 		t.Fatalf("initial=%#v", initial)
 	}
 	for index := range 2 {
@@ -844,7 +948,9 @@ func TestHostedBoardStreamReplay(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			if test.grant {
 				private.grant(t, user, false, false)
-			} else if _, err := f.service.database.db.ExecContext(t.Context(), "DELETE FROM hosted_project_grants WHERE user_id=? AND project_id=?", user.identity.Subject, private.project); err != nil {
+			} else if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(w tenantstore.Writer) error {
+				return w.DeleteAccessProjectGrant(t.Context(), user.identity.Subject, private.project)
+			}); err != nil {
 				t.Fatal(err)
 			}
 			var changed tracker.NativeBoardFrame
@@ -896,86 +1002,7 @@ func TestHostedBoardStreamReplay(t *testing.T) {
 			}
 		})
 	}
-	requireNativeStatus(t, f.request(t, user, http.MethodGet, "/projects/prj_ungranted/events?board=true&since=0", nil), http.StatusForbidden)
-}
-
-func TestNativeBoardPolicyRefreshIsolatesProjects(t *testing.T) {
-	t.Parallel()
-	service := openTestService(t, Config{DatabasePath: filepath.Join(t.TempDir(), "hub.db")})
-	type projectCards struct {
-		fixture nativeFixture
-		policy  policy.Descriptor
-		items   []tracker.NativeIssue
-		changes []tracker.ChangeRequest
-		want    string
-	}
-	projects := []projectCards{}
-	for index, name := range []string{"changed-audit", "unchanged-gates"} {
-		f := newNativeFixture(t, service, "", name)
-		descriptor := hubTestPolicy()
-		approveHubTestPolicy(t, service, f.base+"/policy", descriptor)
-		cards := projectCards{fixture: f, policy: descriptor, want: "reviewed"}
-		for _, state := range []string{"Todo", "Done"} {
-			response := performHubAPIRequest(t, service, http.MethodPost, f.base+"/work-items", f.token, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: state}, Title: name + " " + state, Body: issueContractTestSections, State: state})
-			requireNativeStatus(t, response, http.StatusOK)
-			var issue tracker.NativeIssue
-			decodeHubResponse(t, response, &issue)
-			path := f.base + "/work-items/" + string(issue.WorkItemID) + "/changes"
-			response = performHubAPIRequest(t, service, http.MethodPost, path, f.token, tracker.CreateChange{Mutation: tracker.Mutation{IdempotencyKey: "change"}, Title: name + " " + state})
-			requireNativeStatus(t, response, http.StatusOK)
-			var change tracker.ChangeRequest
-			decodeHubResponse(t, response, &change)
-			response = performHubAPIRequest(t, service, http.MethodPost, path+"/"+change.ID+"/versions", f.token, tracker.PublishChangeVersion{Mutation: tracker.Mutation{IdempotencyKey: "version"}, ChangeVersionInput: changeTestInput()})
-			requireNativeStatus(t, response, http.StatusOK)
-			cards.items = append(cards.items, issue)
-			cards.changes = append(cards.changes, change)
-		}
-		cards.policy.SourceDigest = policy.Digest([]byte(name))
-		if index == 0 {
-			cards.policy.Gates.SecurityAudit = true
-			cards.want = "stale_policy"
-		}
-		cards.policy = cards.policy.WithID()
-		projects = append(projects, cards)
-	}
-	tx, err := service.database.db.BeginTx(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	for _, project := range projects {
-		scope := string(project.fixture.project.OrganizationID) + "/" + string(project.fixture.project.ID)
-		if _, err := service.database.approvePolicyInTx(t.Context(), tx, scope, "test-owner", policy.Change{ExpectedID: hubTestPolicy().ID, Policy: project.policy}, policyLanding{}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := service.database.commit(t.Context(), tx); err != nil {
-		t.Fatal(err)
-	}
-	drainTestNativeBoard(t, service)
-	for _, project := range projects {
-		scope := nativeScope{organization: project.fixture.project.OrganizationID, project: project.fixture.project.ID, credential: apiCredential{Scope: apiScopeAdmin}}
-		page, err := service.readBoardIssues(t.Context(), scope, url.Values{"include": {"board"}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for index, issue := range project.items {
-			var card tracker.NativeBoardCard
-			for _, candidate := range page.Cards {
-				if candidate.Issue.WorkItemID == issue.WorkItemID {
-					card = candidate
-					break
-				}
-			}
-			if card.Issue.State != issue.State || card.Change == nil || card.Change.Status != project.want {
-				t.Fatalf("project %s card lane = %s, Change = %+v, want unchanged lane and %s", project.fixture.project.ID, card.Issue.State, card.Change, project.want)
-			}
-			detail, err := readChangeDetail(t.Context(), service.database.reader, scope, string(issue.WorkItemID), project.changes[index].ID, service.config.now())
-			if err != nil || detail.Summary.Status != card.Change.Status {
-				t.Fatalf("card status differs from durable detail: %+v, error %v", detail.Summary, err)
-			}
-		}
-	}
+	requireNativeStatus(t, f.request(t, user, http.MethodGet, "/projects/prj_ungranted/events?board=true&since=0", nil), http.StatusNotFound)
 }
 
 func TestNativeBoardDependentChangesReachBlockerStream(t *testing.T) {
@@ -997,6 +1024,7 @@ func TestNativeBoardDependentChangesReachBlockerStream(t *testing.T) {
 	decodeHubResponse(t, response, &page)
 	stream := openHostedTestStream(t, f, user, "?board=true&since="+strconv.FormatInt(page.Sequence, 10))
 	readHostedBoardFrame(t, stream)
+	since := page.Sequence
 	for _, test := range []struct {
 		name, path string
 		body       any
@@ -1011,6 +1039,17 @@ func TestNativeBoardDependentChangesReachBlockerStream(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			requireNativeStatus(t, f.request(t, user, http.MethodPost, f.base+"/work-items/"+string(dependent)+test.path, test.body), http.StatusOK)
 			drainTestNativeBoard(t, f.service)
+			var published []viewstore.BoardDelta
+			if err := f.service.config.TenantRepository.ReadTenant(t.Context(), tracker.OrganizationID(f.service.appOrganizationID()), corestore.Serving, func(r tenantstore.Reader) error {
+				var err error
+				published, err = r.BoardDeltas(t.Context(), f.project, since, 200)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.ContainsFunc(published, func(delta viewstore.BoardDelta) bool { return delta.WorkItemID == blocker }) {
+				t.Fatal("dependency mutation did not publish a blocker board delta")
+			}
 			for {
 				frame := readHostedBoardFrame(t, stream)
 				if frame.Gap {
@@ -1027,11 +1066,220 @@ func TestNativeBoardDependentChangesReachBlockerStream(t *testing.T) {
 					if len(links) > 0 && (links[0].ID != dependent || links[0].State != test.state || links[0].Terminal != (test.state == "Done")) {
 						t.Fatalf("blocker retained stale dependent state: %+v", links)
 					}
+					since = frame.Sequence
 					return
 				}
 			}
 		})
 	}
+}
+
+func TestHostedBoardStreamHidesHiddenNeighborRefresh(t *testing.T) {
+	t.Parallel()
+	f := newHostedSecurityFixture(t)
+	viewer := f.user(t, "partial-viewer", "member", "partial@example.test", "write", "")
+	full := f.user(t, "full-viewer", "member", "full@example.test", "write", "")
+	linked, unlinked := f.seedIssue(t, 1), f.seedIssue(t, 2)
+	private := f
+	private.project = "prj_hidden_blocker"
+	private.base = strings.Replace(f.base, string(f.project), string(private.project), 1)
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(w tenantstore.Writer) error {
+		source, err := w.ProjectRecord(t.Context(), f.project)
+		if err != nil {
+			return err
+		}
+		source.Core.ID, source.Core.Name, source.Core.Slug = private.project, "Hidden blocker", ""
+		source.Settings.ProjectID = private.project
+		source.Settings.RepositoryEnabled = false
+		_, err = w.CreateProjectRecord(t.Context(), source)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	private.grant(t, full, true, false)
+	hidden := private.seedIssue(t, 1)
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(w tenantstore.Writer) error {
+		return w.SetRelationship(t.Context(), corestore.Relationship{OrganizationID: f.service.accessOrganization(), ProjectID: f.project, WorkItemID: linked, RelatedProjectID: private.project, RelatedWorkItemID: hidden, Type: "dependency", Provenance: "native"}, "add", f.service.config.Clock())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	drainTestNativeBoard(t, f.service)
+	since := map[string]int64{}
+	for name, user := range map[string]hostedSecurityUser{"partial": viewer, "full": full} {
+		var page tracker.NativeIssuePage
+		response := f.request(t, user, http.MethodGet, f.base+"/work-items?include=board", nil)
+		requireNativeStatus(t, response, http.StatusOK)
+		decodeHubResponse(t, response, &page)
+		since[name] = page.Sequence
+	}
+	title := "Renamed hidden blocker"
+	for _, test := range []struct {
+		name, method, path string
+		body               func(tracker.Revision) any
+		want               func(tracker.NativeDependency) bool
+	}{
+		{"done", http.MethodPost, "/workflow", func(revision tracker.Revision) any {
+			return tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "hidden-done"}, ExpectedRevision: revision, State: "Done", Reason: "user_requested"}
+		}, func(link tracker.NativeDependency) bool { return link.State == "Done" && link.Terminal }},
+		{"title", http.MethodPatch, "", func(revision tracker.Revision) any {
+			return tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "hidden-title"}, ExpectedRevision: revision, Title: &title}
+		}, func(link tracker.NativeDependency) bool { return link.Title == title }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			read := f.request(t, full, http.MethodGet, private.base+"/work-items/"+string(hidden), nil)
+			requireNativeStatus(t, read, http.StatusOK)
+			var current tracker.NativeIssue
+			decodeHubResponse(t, read, &current)
+			requireNativeStatus(t, f.request(t, full, test.method, private.base+"/work-items/"+string(hidden)+test.path, test.body(current.Revision)), http.StatusOK)
+			drainTestNativeBoard(t, f.service)
+			partial := readHostedBoardFrame(t, openHostedTestStream(t, f, viewer, "?board=true&since="+strconv.FormatInt(since["partial"], 10)))
+			if partial.Gap || partial.Sequence <= since["partial"] {
+				t.Fatalf("partial viewer frame did not advance: %#v", partial)
+			}
+			for _, delta := range partial.Deltas {
+				for _, card := range []*tracker.NativeBoardCard{delta.Previous, delta.Current} {
+					if card != nil && (card.Issue.WorkItemID == linked || card.Issue.WorkItemID == unlinked) {
+						t.Fatalf("partial viewer received a card delta for %s when only the hidden blocker changed", card.Issue.WorkItemID)
+					}
+				}
+			}
+			since["partial"] = partial.Sequence
+			visible := readHostedBoardFrame(t, openHostedTestStream(t, f, full, "?board=true&since="+strconv.FormatInt(since["full"], 10)))
+			refreshed := slices.ContainsFunc(visible.Deltas, func(delta tracker.NativeBoardDelta) bool {
+				return delta.Current != nil && delta.Current.Issue.WorkItemID == linked && len(delta.Current.Issue.Blockers) == 1 && delta.Current.Issue.Blockers[0].ID == hidden && test.want(delta.Current.Issue.Blockers[0])
+			})
+			if visible.Gap || !refreshed {
+				t.Fatalf("full viewer did not receive the refreshed blocker chip: %#v", visible)
+			}
+			since["full"] = visible.Sequence
+		})
+	}
+}
+
+func TestHostedProjectStreamOmitsNeighborRefresh(t *testing.T) {
+	t.Parallel()
+	f := newHostedSecurityFixture(t)
+	viewer := f.user(t, "partial-viewer", "member", "partial@example.test", "write", "")
+	full := f.user(t, "full-viewer", "member", "full@example.test", "write", "")
+	hiddenDependent, visibleDependent, visibleBlocker := f.seedIssue(t, 1), f.seedIssue(t, 2), f.seedIssue(t, 3)
+	private := f
+	private.project = "prj_hidden_blocker"
+	private.base = strings.Replace(f.base, string(f.project), string(private.project), 1)
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(w tenantstore.Writer) error {
+		source, err := w.ProjectRecord(t.Context(), f.project)
+		if err != nil {
+			return err
+		}
+		source.Core.ID, source.Core.Name, source.Core.Slug = private.project, "Hidden blocker", ""
+		source.Settings.ProjectID = private.project
+		source.Settings.RepositoryEnabled = false
+		_, err = w.CreateProjectRecord(t.Context(), source)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	private.grant(t, full, true, false)
+	hiddenBlocker := private.seedIssue(t, 1)
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(w tenantstore.Writer) error {
+		for _, edge := range []struct {
+			dependent tracker.NativeWorkItemID
+			project   tracker.ProjectID
+			blocker   tracker.NativeWorkItemID
+		}{{hiddenDependent, private.project, hiddenBlocker}, {visibleDependent, f.project, visibleBlocker}} {
+			if err := w.SetRelationship(t.Context(), corestore.Relationship{OrganizationID: f.service.accessOrganization(), ProjectID: f.project, WorkItemID: edge.dependent, RelatedProjectID: edge.project, RelatedWorkItemID: edge.blocker, Type: "dependency", Provenance: "native"}, "add", f.service.config.Clock()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	drainTestNativeBoard(t, f.service)
+	head := func(t *testing.T) int64 {
+		t.Helper()
+		var sequence int64
+		if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(r tenantstore.Reader) error {
+			watermark, err := r.BoardSequence(t.Context(), f.project)
+			sequence = watermark.Sequence
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return sequence
+	}
+	workItemEvents := func(t *testing.T, query string, since, until int64) []string {
+		t.Helper()
+		stream := openHostedTestStream(t, f, viewer, query+"&since="+strconv.FormatInt(since, 10))
+		var named []string
+		for {
+			frame, err := readSSEFrame(stream)
+			if err != nil {
+				t.Fatalf("read project stream: %v", err)
+			}
+			if frame.ID == "" {
+				continue
+			}
+			if frame.Event == "work_item" {
+				named = append(named, projectEventEntity(t, frame.Data))
+			}
+			sequence, err := strconv.ParseInt(frame.ID, 10, 64)
+			if err != nil {
+				t.Fatalf("frame id %q: %v", frame.ID, err)
+			}
+			if sequence >= until {
+				return named
+			}
+		}
+	}
+	since := head(t)
+	for _, test := range []struct {
+		name      string
+		base      string
+		blocker   tracker.NativeWorkItemID
+		dependent tracker.NativeWorkItemID
+		own       []string
+	}{
+		{"hidden neighbor", private.base, hiddenBlocker, hiddenDependent, nil},
+		{"visible neighbor", f.base, visibleBlocker, visibleDependent, []string{string(visibleBlocker)}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			read := f.request(t, full, http.MethodGet, test.base+"/work-items/"+string(test.blocker), nil)
+			requireNativeStatus(t, read, http.StatusOK)
+			var current tracker.NativeIssue
+			decodeHubResponse(t, read, &current)
+			transition := tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "done-" + test.name}, ExpectedRevision: current.Revision, State: "Done", Reason: "user_requested"}
+			requireNativeStatus(t, f.request(t, full, http.MethodPost, test.base+"/work-items/"+string(test.blocker)+"/workflow", transition), http.StatusOK)
+			drainTestNativeBoard(t, f.service)
+			until := head(t)
+			if until <= since {
+				t.Fatalf("neighbor refresh did not advance the project sequence: %d -> %d", since, until)
+			}
+			got := workItemEvents(t, "?", since, until)
+			if slices.Contains(got, string(test.dependent)) {
+				t.Errorf("project stream named the dependent after only its neighbor changed: %v", got)
+			}
+			for _, own := range test.own {
+				if !slices.Contains(got, own) {
+					t.Errorf("project stream lost the changed item's own work_item event: %v, want %s", got, own)
+				}
+			}
+			if got := workItemEvents(t, "?work_item="+string(test.dependent), since, until); len(got) != 0 {
+				t.Errorf("dependent stream work_item events=%v, want none", got)
+			}
+			since = until
+		})
+	}
+}
+
+func projectEventEntity(t *testing.T, data string) string {
+	t.Helper()
+	var event struct {
+		EntityID string `json:"entity_id"`
+	}
+	if err := json.Unmarshal([]byte(data), &event); err != nil {
+		t.Fatalf("decode work_item event %q: %v", data, err)
+	}
+	return event.EntityID
 }
 
 func normalizeTestDashboardWatermark(t *testing.T, before, after map[string]any) {
@@ -1057,16 +1305,91 @@ func normalizeTestDashboardWatermark(t *testing.T, before, after map[string]any)
 
 func drainTestNativeBoard(t *testing.T, service *Service) {
 	t.Helper()
-	var cursor string
+	organization := tracker.OrganizationID(service.appOrganizationID())
+	var current []tracker.NativeWorkItemID
 	for {
-		more, id, err := service.database.drainNativeBoardDirtyAfter(t.Context(), service.config.now(), cursor)
+		var candidate viewstore.BoardCandidate
+		var pending bool
+		err := service.config.TenantRepository.ReadTenant(t.Context(), organization, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			candidate, err = r.NextBoardCandidate(t.Context(), "", current...)
+			if errors.Is(err, corestore.ErrNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			item, err := r.WorkItem(t.Context(), candidate.ProjectID, candidate.WorkItemID)
+			if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+				return err
+			}
+			expected := err == nil
+			project, err := r.ProjectRecord(t.Context(), candidate.ProjectID)
+			if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+				return err
+			}
+			expected = expected && err == nil && project.Core.DeletedAt == nil && project.Core.Profile == "native"
+			row, err := r.BoardItem(t.Context(), candidate.ProjectID, candidate.WorkItemID)
+			if errors.Is(err, corestore.ErrNotFound) {
+				pending = expected || candidate.Required
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			state := slices.IndexFunc(project.States, func(state tracker.NativeState) bool { return state.Name == row.Position.State })
+			pending = !expected || candidate.Required || !row.Display.Ready || row.PageIssue == nil || row.ListIssue == nil ||
+				row.SourceRevision != item.Revision || row.SourceEventSequence != item.EventSequence || state >= 0 && (project.States[state].Terminal != row.Terminal || state != row.Position.Lane) ||
+				row.SourceProjectRevision != project.Core.ContentSettingsRevision || row.RefreshAfter != nil && !row.RefreshAfter.After(service.config.Clock())
+			return nil
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !more {
+		if candidate.WorkItemID == "" {
 			return
 		}
-		cursor = id
+		if !pending {
+			current = append(current, candidate.WorkItemID)
+			continue
+		}
+		if err := service.maintainBoardRecords(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		current = current[:0]
+	}
+}
+
+func nativeBoardFixtureScope(t *testing.T, f nativeFixture) hubscope.NativeScope {
+	t.Helper()
+	credential, status, err := f.service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(f.token), "", "")
+	if err != nil {
+		t.Fatalf("board fixture credential status=%d: %v", status, err)
+	}
+	return hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential}
+}
+
+func readTestBoardRecordFrame(t *testing.T, service *Service, scope hubscope.NativeScope, since int64) tracker.NativeBoardFrame {
+	t.Helper()
+	sub := &dashboardSubscription{initial: true, sequence: since, frames: make(chan dashboardFrame, 1), done: make(chan struct{})}
+	delivery := &dashboardDelivery{config: hubdeps.DashboardDelivery{PageSize: corestore.MaxPageSize}}
+	more, err := service.dashboardBoardRecordPage(t.Context(), delivery, sub, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if more {
+		t.Fatal("board fixture exceeded one replay page")
+	}
+	select {
+	case queued := <-sub.frames:
+		var frame tracker.NativeBoardFrame
+		if err := json.Unmarshal([]byte(queued.data), &frame); err != nil {
+			t.Fatal(err)
+		}
+		return frame
+	default:
+		t.Fatal("missing board frame")
+		return tracker.NativeBoardFrame{}
 	}
 }
 
@@ -1082,295 +1405,5 @@ func readHostedBoardFrame(t *testing.T, scanner *bufio.Reader) tracker.NativeBoa
 			t.Fatal(err)
 		}
 		return frame
-	}
-}
-
-func TestNativeBoardRefreshSkipsFailingCard(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name            string
-		failures        int
-		nonexpired      int
-		attemptsPerTick int
-		source          string
-	}{
-		{"65 failing cards", 65, 0, 100, "dirty"},
-		{"dirty across ticks", 7, 0, 3, "dirty"},
-		{"expired across ticks", 7, 0, 3, "expired"},
-		{"mixed across ticks", 7, 0, 3, "mixed"},
-		{"nonexpired ahead of dirty", 0, 128, 3, "dirty"},
-		{"nonexpired ahead of expired", 0, 128, 3, "expired"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			f := newDefaultNativeFixture(t, Config{})
-			if err := f.service.stopGitHubWebhookMaintenance(); err != nil {
-				t.Fatal(err)
-			}
-			issues := []tracker.NativeWorkItemID{f.create(t, "First").WorkItemID, f.create(t, "Second").WorkItemID, f.create(t, "Third").WorkItemID}
-			slices.Sort(issues)
-			drainTestNativeBoard(t, f.service)
-			broken, healthy := issues[0], issues[1:]
-			db := f.service.database.db
-			now := f.service.config.now()
-			expired := now.Add(-time.Hour).UTC().Format("2006-01-02T15:04:05.000000000Z")
-			if _, err := db.ExecContext(t.Context(), "UPDATE native_board_items SET record_json='[1]' WHERE work_item_id=?", broken); err != nil {
-				t.Fatal(err)
-			}
-			for i := range test.nonexpired {
-				expiry := ""
-				if i%2 != 0 {
-					expiry = now.Add(24 * time.Hour).UTC().Format("2006-01-02T15:04:05.000000000Z")
-				}
-				if _, err := db.ExecContext(t.Context(), `INSERT INTO native_board_items(work_item_id,organization_id,project_id,state,archived,terminal,running,lane_rank,priority_rank,activity_missing,activity_at,identifier,closed_at,expires_at,record_json) SELECT ?,organization_id,project_id,state,archived,terminal,running,lane_rank,priority_rank,activity_missing,activity_at,identifier,closed_at,?,record_json FROM native_board_items WHERE work_item_id=?`, fmt.Sprintf("wi_!%06d", i), expiry, broken); err != nil {
-					t.Fatal(err)
-				}
-			}
-			for i := range test.failures {
-				id := fmt.Sprintf("wi_00000000000000000000000000000%03d", i)
-				if _, err := db.ExecContext(t.Context(), `INSERT INTO native_board_items(work_item_id,organization_id,project_id,state,archived,terminal,running,lane_rank,priority_rank,activity_missing,activity_at,identifier,closed_at,expires_at,record_json) SELECT ?,organization_id,project_id,state,archived,terminal,running,lane_rank,priority_rank,activity_missing,activity_at,identifier,closed_at,expires_at,record_json FROM native_board_items WHERE work_item_id=?`, id, broken); err != nil {
-					t.Fatal(err)
-				}
-				if test.source == "expired" || (test.source == "mixed" && i%2 == 0) {
-					if _, err := db.ExecContext(t.Context(), "UPDATE native_board_items SET expires_at=? WHERE work_item_id=?", expired, id); err != nil {
-						t.Fatal(err)
-					}
-				} else if _, err := db.ExecContext(t.Context(), "INSERT INTO native_board_dirty(work_item_id) VALUES(?)", id); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if _, err := db.ExecContext(t.Context(), "UPDATE native_board_items SET record_json='null' WHERE work_item_id=?", broken); err != nil {
-				t.Fatal(err)
-			}
-			healthyExpiry := expired
-			if test.nonexpired > 0 && test.source == "dirty" {
-				healthyExpiry = ""
-			}
-			for _, id := range healthy {
-				if _, err := db.ExecContext(t.Context(), "UPDATE native_board_items SET record_json='null',expires_at=? WHERE work_item_id=?", healthyExpiry, id); err != nil {
-					t.Fatal(err)
-				}
-				if test.source != "expired" {
-					if _, err := db.ExecContext(t.Context(), "INSERT INTO native_board_dirty(work_item_id) VALUES(?)", id); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-			var logs bytes.Buffer
-			f.service.config.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
-			step := analyticsBackfillBudget / time.Duration(test.attemptsPerTick+1)
-			f.service.config.now = func() time.Time {
-				result := now
-				now = now.Add(step)
-				return result
-			}
-			var statements []string
-			ctx := withRequestTiming(t.Context(), &requestTiming{trace: func(query string, _ []driver.NamedValue) {
-				if query != nativeBoardRetentionCandidateQuery {
-					statements = append(statements, query)
-				}
-			}})
-			ticks := (test.failures+test.nonexpired+len(issues)+test.attemptsPerTick-1)/test.attemptsPerTick + 2
-			for tick := range ticks {
-				logs.Reset()
-				statements = nil
-				f.service.maintainNativeBoard(ctx)
-				if tick == 0 && test.nonexpired > 0 {
-					if f.service.boardRefreshCursor != "wi_!000002" || len(statements) != test.attemptsPerTick+1 {
-						t.Fatalf("nonexpired discovery did not resume after three read-only steps: cursor=%q statements=%v", f.service.boardRefreshCursor, statements)
-					}
-					for _, statement := range statements {
-						if statement != nativeBoardCandidateQuery && statement != "SELECT id,organization_id,principal_id,requested_revision,scan_revision,after_thread,through_thread,partial_count FROM team_thread_unread_summaries WHERE requested_revision>completed_revision ORDER BY turn,id LIMIT 1" {
-							t.Fatalf("nonexpired discovery performed refresh work: %s", statement)
-						}
-					}
-				}
-				seen := map[string]bool{}
-				for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
-					if len(line) == 0 {
-						continue
-					}
-					var record struct {
-						Message string `json:"msg"`
-						ID      string `json:"work_item_id"`
-						Error   string `json:"error"`
-					}
-					if err := json.Unmarshal(line, &record); err != nil {
-						t.Fatal(err)
-					}
-					if record.Message != "refresh native board card" || record.ID == "" || record.Error == "" || seen[record.ID] {
-						t.Fatalf("failure was not logged once with its identity and error: %s", line)
-					}
-					seen[record.ID] = true
-				}
-				if (tick == 0 || tick == ticks-1) && len(seen) != min(test.failures, test.attemptsPerTick) {
-					t.Fatalf("tick %d attempted %d failures, want %d after resuming or wrapping", tick, len(seen), min(test.failures, test.attemptsPerTick))
-				}
-			}
-			for _, id := range healthy {
-				var raw, expiry string
-				var dirty bool
-				if err := db.QueryRowContext(t.Context(), `SELECT record_json,expires_at,EXISTS(SELECT 1 FROM native_board_dirty WHERE work_item_id=?) FROM native_board_items WHERE work_item_id=?`, id, id).Scan(&raw, &expiry, &dirty); err != nil {
-					t.Fatal(err)
-				}
-				var card *tracker.NativeBoardCard
-				if err := json.Unmarshal([]byte(raw), &card); err != nil || card == nil || card.Issue.WorkItemID != id || expiry != "" || dirty {
-					t.Errorf("healthy card %s starved after %d ticks: card=%+v expiry=%q dirty=%v err=%v", id, ticks, card, expiry, dirty, err)
-				}
-			}
-		})
-	}
-}
-
-func TestNativeBoardCandidateQueryBounded(t *testing.T) {
-	t.Parallel()
-	type candidate struct {
-		id      string
-		refresh bool
-	}
-	for _, count := range []int{2, 65, 256} {
-		t.Run(strconv.Itoa(count), func(t *testing.T) {
-			f := newDefaultNativeFixture(t, Config{})
-			if err := f.service.stopGitHubWebhookMaintenance(); err != nil {
-				t.Fatal(err)
-			}
-			issue := f.create(t, "Candidate")
-			drainTestNativeBoard(t, f.service)
-			now := f.service.config.now()
-			expired := now.Add(-time.Hour).UTC().Format("2006-01-02T15:04:05.000000000Z")
-			future := now.Add(24 * time.Hour).UTC().Format("2006-01-02T15:04:05.000000000Z")
-			tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer tx.Rollback()
-			for i := range count * 2 {
-				id := fmt.Sprintf("wi_%06d", i)
-				if _, err := tx.ExecContext(t.Context(), `INSERT INTO native_board_items(work_item_id,organization_id,project_id,state,archived,terminal,running,lane_rank,priority_rank,activity_missing,activity_at,identifier,closed_at,expires_at,record_json) SELECT ?,organization_id,project_id,state,archived,terminal,running,lane_rank,priority_rank,activity_missing,activity_at,identifier,closed_at,expires_at,record_json FROM native_board_items WHERE work_item_id=?`, id, issue.WorkItemID); err != nil {
-					t.Fatal(err)
-				}
-				if i%2 == 0 {
-					if _, err := tx.ExecContext(t.Context(), "INSERT INTO native_board_dirty(work_item_id) VALUES(?)", id); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-			if _, err := tx.ExecContext(t.Context(), "DELETE FROM native_board_items WHERE work_item_id=?", issue.WorkItemID); err != nil {
-				t.Fatal(err)
-			}
-			if err := tx.Commit(); err != nil {
-				t.Fatal(err)
-			}
-			last := fmt.Sprintf("wi_%06d", count*2-1)
-			for _, expiry := range []struct {
-				name, value  string
-				due, tailDue bool
-			}{
-				{"absent", "", false, false},
-				{"future", future, false, false},
-				{"sparse", "", false, true},
-				{"expired", expired, true, true},
-			} {
-				t.Run(expiry.name, func(t *testing.T) {
-					if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE native_board_items SET expires_at=?", expiry.value); err != nil {
-						t.Fatal(err)
-					}
-					if expiry.tailDue {
-						if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE native_board_items SET expires_at=? WHERE work_item_id=?", expired, last); err != nil {
-							t.Fatal(err)
-						}
-					}
-					for _, test := range []struct {
-						cursor string
-						want   []candidate
-						next   candidate
-					}{
-						{"", []candidate{{"wi_000000", true}, {"wi_000000", expiry.due}}, candidate{"wi_000000", true}},
-						{"wi_000000", []candidate{{"wi_000002", true}, {"wi_000001", expiry.due}}, candidate{"wi_000001", expiry.due}},
-						{"wi_000001", []candidate{{"wi_000002", true}, {"wi_000002", expiry.due}}, candidate{"wi_000002", true}},
-						{fmt.Sprintf("wi_%06d", count*2-2), []candidate{{last, expiry.tailDue}}, candidate{last, expiry.tailDue}},
-						{"wi_999999", nil, candidate{}},
-					} {
-						rows, err := f.service.database.reader.QueryContext(t.Context(), nativeBoardCandidateQuery, test.cursor, now.UTC().Format("2006-01-02T15:04:05.000000000Z"), test.cursor)
-						if err != nil {
-							t.Fatal(err)
-						}
-						defer rows.Close()
-						var got []candidate
-						for rows.Next() {
-							var row candidate
-							if err := rows.Scan(&row.id, &row.refresh); err != nil {
-								t.Fatal(err)
-							}
-							got = append(got, row)
-						}
-						if err := rows.Err(); err != nil {
-							t.Fatal(err)
-						}
-						if !slices.Equal(got, test.want) {
-							t.Fatalf("cursor %q: candidates=%v want=%v", test.cursor, got, test.want)
-						}
-						id, refresh, err := f.service.database.nextNativeBoardCandidate(t.Context(), now, test.cursor)
-						if err != nil || id != test.next.id || refresh != test.next.refresh {
-							t.Fatalf("cursor %q: next candidate=%q refresh=%v want=%+v err=%v", test.cursor, id, refresh, test.next, err)
-						}
-					}
-				})
-			}
-		})
-	}
-}
-
-func TestNativeBoardDirtyWriterBound(t *testing.T) {
-	f := newDefaultNativeFixture(t, Config{})
-	if err := f.service.stopGitHubWebhookMaintenance(); err != nil {
-		t.Fatal(err)
-	}
-	for i := range 3 {
-		f.create(t, fmt.Sprintf("Bounded board %d", i))
-	}
-	d := f.service.database
-	if _, err := d.db.ExecContext(t.Context(), "UPDATE issues SET title=title||' refreshed' WHERE organization_id=? AND project_id=?", f.project.OrganizationID, f.project.ID); err != nil {
-		t.Fatal(err)
-	}
-	var reads int
-	ctx := withRequestTiming(t.Context(), &requestTiming{trace: func(query string, _ []driver.NamedValue) {
-		if strings.Contains(query, "SELECT record_json FROM native_board_items") {
-			reads++
-			if d.db.Stats().InUse != 0 {
-				t.Error("board projection reads while holding the writer")
-			}
-		}
-	}})
-	var cursor string
-	for remaining := 3; remaining > 0; remaining-- {
-		var before, after int
-		if err := d.reader.QueryRowContext(t.Context(), "SELECT count(*) FROM native_board_deltas").Scan(&before); err != nil {
-			t.Fatal(err)
-		}
-		timingCtx, timing := withWriterTiming(ctx)
-		more, id, err := d.drainNativeBoardDirtyAfter(timingCtx, f.service.config.now(), cursor)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !more || id == "" || timing.txs.Load() != 1 {
-			t.Fatalf("drain more=%t id=%q transactions=%d", more, id, timing.txs.Load())
-		}
-		var dirty int
-		if err := d.reader.QueryRowContext(t.Context(), "SELECT count(*) FROM native_board_dirty").Scan(&dirty); err != nil {
-			t.Fatal(err)
-		}
-		if dirty != remaining-1 {
-			t.Fatalf("dirty=%d want=%d: each transaction must refresh one card", dirty, remaining-1)
-		}
-		if err := d.reader.QueryRowContext(t.Context(), "SELECT count(*) FROM native_board_deltas").Scan(&after); err != nil {
-			t.Fatal(err)
-		}
-		if after-before != 1 {
-			t.Fatalf("one board transaction published %d deltas; want one", after-before)
-		}
-		cursor = id
-	}
-	if reads != 3 {
-		t.Fatalf("projection reads=%d want=3", reads)
 	}
 }

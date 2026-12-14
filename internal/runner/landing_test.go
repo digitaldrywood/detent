@@ -16,7 +16,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/config"
@@ -25,6 +27,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/forgeavailability"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/gobudget"
+	"github.com/digitaldrywood/detent/internal/progresscheck"
+	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -92,6 +98,8 @@ func (s *landingStub) RecordLanding(_ context.Context, landing NativeLanding) er
 	return s.recordErr
 }
 
+var nextLandingTestToken atomic.Int64
+
 func TestRunnerResolvesLandingBeforeWorkspace(t *testing.T) {
 	originalClient := http.DefaultClient
 	reset := time.Now().Add(time.Hour).Truncate(time.Second)
@@ -129,6 +137,8 @@ func TestRunnerResolvesLandingBeforeWorkspace(t *testing.T) {
 		{name: "landing reuses published source without replaying interrupted provider recovery", interrupted: true, github: true, created: true, createErr: errors.New("stop at creation")},
 		{name: "approved external source", github: true, created: true, createErr: errors.New("stop at creation")},
 		{name: "unreviewed source", github: true, targetErr: ErrLandingNotReviewed},
+		{name: "unavailable project destination", github: true, targetErr: errors.New("landing requires a configured project repository")},
+		{name: "different project repository", github: true, targetErr: errors.New("reviewed GitHub repository differs from the configured project repository")},
 		{name: "current policy disables PR landing"},
 		{name: "hydration refusal", github: true, created: true, createErr: &workspace.LandRefusal{Kind: workspace.LandRefusalHeadMoved, Reason: "external PR moved"}},
 		{name: "hydration quota retains reviewed identity and metrics", github: true, created: true, quota: true},
@@ -149,16 +159,22 @@ func TestRunnerResolvesLandingBeforeWorkspace(t *testing.T) {
 			}
 			cfg := config.Config{}
 			cfg.Gate.Run = "true"
-			cfg.Worker.GitHubToken = test.name
+			cfg.Worker.GitHubToken = fmt.Sprintf("%s-%d", test.name, nextLandingTestToken.Add(1))
 			cfg.Tracker.Kind = config.TrackerGitHub
 			cfg.Tracker.Endpoint = "https://native-prepare.test/graphql"
-			r, err := NewRunner(Dependencies{Workflow: config.Workflow{Config: cfg}, Workspace: &landingBackend{Backend: backend, preparationRequest: test.quota}, AgentBackend: &fakeCodexClient{}})
+			r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: cfg}, Workspace: &landingBackend{Backend: backend, preparationRequest: test.quota}, AgentBackend: &fakeCodexClient{}})
 			if err != nil {
 				t.Fatal(err)
 			}
 			result, err := r.Run(t.Context(), RunRequest{Mode: RunModeMerge, Execution: execution, Issue: connector.Issue{ID: "native", Identifier: "native#98"}})
 			if backend.created != test.created || len(execution.recorded) != 0 {
 				t.Fatalf("workspace created = %v, receipts = %#v", backend.created, execution.recorded)
+			}
+			if test.targetErr != nil && !errors.Is(test.targetErr, ErrLandingNotReviewed) {
+				if !errors.Is(err, test.targetErr) || execution.started || len(execution.landingObservations) != 0 {
+					t.Fatalf("missing target: landing started = %t, landing observations = %d, error = %v", execution.started, len(execution.landingObservations), err)
+				}
+				return
 			}
 			if test.created {
 				options := backend.createIssue.Landing
@@ -197,11 +213,8 @@ func TestRunnerResolvesLandingBeforeWorkspace(t *testing.T) {
 
 func TestRunnerLandingPreservesCodeAndOperatorOwners(t *testing.T) {
 	if testing.Short() {
-		t.Skip("git subprocess integration")
+		t.Skip("skipping slow runner landing test in -short mode")
 	}
-
-	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
-	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	for _, mode := range []string{"native", "pull-request", "external"} {
 		t.Run(mode, func(t *testing.T) {
 			external := mode == "external"
@@ -210,15 +223,15 @@ func TestRunnerLandingPreservesCodeAndOperatorOwners(t *testing.T) {
 			remote := filepath.Join(t.TempDir(), "origin.git")
 			runRunnerGit(t, source, "init", "--bare", "-b", "main", remote)
 			repository := "https://github.com/example/repo"
-			runRunnerGit(t, source, "config", "url.file://"+remote+".insteadOf", repository+".git")
-			runRunnerGit(t, source, "remote", "add", "origin", repository+".git")
+			runRunnerGit(t, source, "remote", "add", "origin", remote)
+			testenv.UseGitHubFixtureRemote(t, source, remote, repository)
 			runRunnerGit(t, source, "push", "-u", "origin", "main")
-			backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
+			backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{ProcessSource: emptyProcessSource, Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
 			if err != nil {
 				t.Fatal(err)
 			}
 			issue := connector.Issue{ID: "native", Identifier: "native#170"}
-			code, err := backend.Create(t.Context(), workspaceIssue("project", issue))
+			code, err := backend.Create(t.Context(), runworkspace.Issue("project", issue))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -238,7 +251,7 @@ func TestRunnerLandingPreservesCodeAndOperatorOwners(t *testing.T) {
 			runRunnerGit(t, recovery, "add", "feature.txt")
 			runRunnerGit(t, recovery, "commit", "-m", "finish preserved source")
 			head := strings.TrimSpace(runRunnerGit(t, recovery, "rev-parse", "HEAD"))
-			target := NativeLandingTarget{ChangeID: "change_1", VersionID: "version_1", HeadSHA: head, Repository: repository, Method: "merge", GitHubPullRequest: !native}
+			target := NativeLandingTarget{ChangeID: "change_1", VersionID: "version_1", HeadSHA: head, Repository: repository, PublicationRepository: remote, Method: "merge", GitHubPullRequest: !native}
 			if native {
 				target.Validation = &gate.CommandResult{Command: "true", HeadSHA: head, TreeSHA: strings.TrimSpace(runRunnerGit(t, recovery, "rev-parse", "HEAD^{tree}")), DurationNS: int64(time.Second)}
 			}
@@ -326,7 +339,7 @@ func TestRunnerLandingPreservesCodeAndOperatorOwners(t *testing.T) {
 			cfg.Tracker.Kind = config.TrackerGitHub
 			cfg.Tracker.Endpoint = "https://native-landing.test/graphql"
 			provider := &fakeCodexClient{}
-			runner, err := NewRunner(Dependencies{ProjectID: "project", Workflow: config.Workflow{Config: cfg}, Workspace: backend, AgentBackend: provider, GoBudget: gobudget.New(8, filepath.Join(t.TempDir(), "budget"), "/opt/example/detent")})
+			runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, ProjectID: "project", Workflow: config.Workflow{Config: cfg}, Workspace: backend, AgentBackend: provider, GoBudget: gobudget.New(8, filepath.Join(t.TempDir(), "budget"), "/opt/example/detent")})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -390,10 +403,6 @@ func TestRunnerLandingPreservesCodeAndOperatorOwners(t *testing.T) {
 }
 
 func TestLandNativeChange(t *testing.T) {
-	if testing.Short() {
-		t.Skip("real-time lifecycle and timeout integration")
-	}
-
 	t.Parallel()
 	head := strings.Repeat("c", 40)
 	merge := strings.Repeat("e", 40)
@@ -421,6 +430,8 @@ func TestLandNativeChange(t *testing.T) {
 		wantErr             string
 		wantRecorded        int
 		wantRefusal         string
+		wantPath            string
+		wantBaseSHA         string
 		wantGitHub          bool
 		quota               bool
 		prepared            *NativeLandingTarget
@@ -445,6 +456,8 @@ func TestLandNativeChange(t *testing.T) {
 		{name: "CI waiting retains reviewed identity without recording a merge", stub: landingStub{target: githubTarget}, backend: landingBackend{result: workspace.LandResult{CI: &tracker.NativeLandingCIReceipt{HeadSHA: head, PullRequest: 7, State: "pending", TriggerLabel: "run-full-ci", Triggered: true}}}, wantOutput: RunOutputNativeLandingRefused, wantGitHub: true},
 		{name: "a refusal is reported, not recorded", stub: landingStub{target: target}, backend: landingBackend{err: &workspace.LandRefusal{Kind: workspace.LandRefusalProtected, Reason: "the base branch main refused the push"}},
 			wantOutput: RunOutputNativeLandingRefused, wantRefusal: workspace.LandRefusalProtected},
+		{name: "a native rebase conflict with files requests merge resolution", stub: landingStub{target: target}, backend: landingBackend{result: workspace.LandResult{BaseBefore: strings.Repeat("b", 40)}, err: &workspace.LandRefusal{Kind: workspace.LandRefusalConflict, Reason: "rebasing the reviewed head conflicts", ConflictFiles: []string{"feature.txt"}}},
+			wantOutput: RunOutputNativeLandingRefused, wantRefusal: workspace.LandRefusalConflict, wantPath: "merge_resolution_pending", wantBaseSHA: strings.Repeat("b", 40)},
 		{name: "a GitHub conflict retains reviewed identity without a landing receipt", stub: landingStub{target: NativeLandingTarget{ChangeID: target.ChangeID, VersionID: target.VersionID, HeadSHA: head, Method: "merge", Repository: "https://github.com/example/repo", GitHubPullRequest: true}}, backend: landingBackend{err: &workspace.LandRefusal{Kind: workspace.LandRefusalConflict, Reason: "Pull Request is not mergeable (HTTP 405)"}},
 			wantOutput: RunOutputNativeLandingRefused, wantRefusal: workspace.LandRefusalConflict, wantGitHub: true},
 		{name: "an atomic GitHub head refusal retains reviewed identity without a receipt", stub: landingStub{target: NativeLandingTarget{ChangeID: target.ChangeID, VersionID: target.VersionID, HeadSHA: head, Method: "merge", Repository: "https://github.com/example/repo", GitHubPullRequest: true}}, backend: landingBackend{err: &workspace.LandRefusal{Kind: workspace.LandRefusalHeadMoved, Reason: "Head branch was modified (HTTP 409)"}},
@@ -473,7 +486,7 @@ func TestLandNativeChange(t *testing.T) {
 			r := &Runner{workflow: config.Workflow{Config: config.Config{Gate: gate.Config{RequiredStatusChecks: []string{"Full CI"}, CITriggerLabel: "run-full-ci"}}}}
 			stub, backend := test.stub, test.backend
 			reset := time.Now().Add(time.Hour).Truncate(time.Second)
-			policy := workerGitHubPolicy{Token: test.name, HTTPClient: workerGitHubHTTPClientFunc(func(*http.Request) (*http.Response, error) {
+			policy := workergithub.Policy{Token: fmt.Sprintf("%s-%d", test.name, nextLandingTestToken.Add(1)), HTTPClient: workerGitHubHTTPClientFunc(func(*http.Request) (*http.Response, error) {
 				headers := make(http.Header)
 				headers.Set("X-RateLimit-Remaining", "0")
 				headers.Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))
@@ -575,6 +588,9 @@ func TestLandNativeChange(t *testing.T) {
 			if result.NativeLanding.RefusalKind != test.wantRefusal || result.NativeLanding.Landed != (test.wantRefusal == "" && !test.gateFailure && backend.result.CI == nil) {
 				t.Fatalf("landing = %#v", result.NativeLanding)
 			}
+			if test.wantPath != "" && result.NativeLanding.Path != test.wantPath || test.wantBaseSHA != "" && result.NativeLanding.BaseSHA != test.wantBaseSHA {
+				t.Fatalf("landing path/base = (%q, %q), want (%q, %q)", result.NativeLanding.Path, result.NativeLanding.BaseSHA, test.wantPath, test.wantBaseSHA)
+			}
 			if result.NativeLanding.ChangeID != target.ChangeID || result.NativeLanding.VersionID != target.VersionID || result.NativeLanding.HeadSHA != head || test.wantRefusal != "" && result.NativeLanding.MergeSHA != "" {
 				t.Fatalf("landing lost exact reviewed identity or invented a merge: %#v", result.NativeLanding)
 			}
@@ -601,11 +617,9 @@ func TestLandNativeChange(t *testing.T) {
 
 func TestLandNativeChangeKeepsAnUnreportedLanding(t *testing.T) {
 	if testing.Short() {
-		t.Skip("git subprocess integration")
+		t.Skip("skipping slow unreported landing test in -short mode")
 	}
-
-	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
-	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Parallel()
 	for _, test := range []struct {
 		name          string
 		cleanupStatus int
@@ -616,12 +630,13 @@ func TestLandNativeChangeKeepsAnUnreportedLanding(t *testing.T) {
 		{name: "reports the kept landing after cleanup 502 and a Hub outage", cleanupStatus: http.StatusBadGateway, reportFailure: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			source := initRunnerSourceRepo(t)
 			remote := filepath.Join(t.TempDir(), "origin.git")
 			runRunnerGit(t, source, "init", "--bare", "-b", "main", remote)
 			repository := "https://github.com/example/repo"
-			runRunnerGit(t, source, "config", "url.file://"+remote+".insteadOf", repository+".git")
-			runRunnerGit(t, source, "remote", "add", "origin", repository+".git")
+			runRunnerGit(t, source, "remote", "add", "origin", remote)
+			testenv.UseGitHubFixtureRemote(t, source, remote, repository)
 			runRunnerGit(t, source, "push", "-u", "origin", "main")
 			base := strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD"))
 			if err := os.WriteFile(filepath.Join(source, "feature.txt"), []byte("reviewed source\n"), 0o600); err != nil {
@@ -630,7 +645,7 @@ func TestLandNativeChangeKeepsAnUnreportedLanding(t *testing.T) {
 			runRunnerGit(t, source, "add", "feature.txt")
 			runRunnerGit(t, source, "commit", "-m", "reviewed source")
 			head := strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD"))
-			backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
+			backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{ProcessSource: emptyProcessSource, Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -700,14 +715,14 @@ func TestLandNativeChangeKeepsAnUnreportedLanding(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			target := NativeLandingTarget{ChangeID: "change_1", VersionID: "version_1", HeadSHA: head, Method: "squash", Repository: repository, GitHubPullRequest: true}
+			target := NativeLandingTarget{ChangeID: "change_1", VersionID: "version_1", HeadSHA: head, Method: "squash", Repository: repository, PublicationRepository: remote, GitHubPullRequest: true}
 			stub := landingStub{target: target}
 			if test.reportFailure {
 				stub.recordErr = errors.New("hub unavailable")
 			}
 			var logs bytes.Buffer
 			r := &Runner{workflow: config.Workflow{Config: config.Config{Gate: gate.Config{Run: "git status --porcelain"}}}, logger: slog.New(slog.NewTextHandler(&logs, nil))}
-			result, err := r.landNativeChange(t.Context(), RunRequest{Execution: &testExecution{}}, &stub, backend, info, issue, workerGitHubPolicy{}, nil)
+			result, err := r.landNativeChange(t.Context(), RunRequest{Execution: &testExecution{}}, &stub, backend, info, issue, workergithub.Policy{}, nil)
 			if cleanupErr := backend.CleanupLanding(t.Context(), info, issue); cleanupErr != nil {
 				t.Fatal(cleanupErr)
 			}
@@ -731,7 +746,7 @@ func TestLandNativeChangeKeepsAnUnreportedLanding(t *testing.T) {
 					t.Fatal(err)
 				}
 				previousRequests := requests
-				result, err = r.landNativeChange(t.Context(), RunRequest{Execution: &testExecution{}}, &stub, backend, info, issue, workerGitHubPolicy{}, nil)
+				result, err = r.landNativeChange(t.Context(), RunRequest{Execution: &testExecution{}}, &stub, backend, info, issue, workergithub.Policy{}, nil)
 				if requests != previousRequests {
 					t.Fatalf("second landing called the forge: requests=%d want=%d", requests, previousRequests)
 				}
@@ -1028,7 +1043,7 @@ func TestNativeLandingAdmissionAndQuotaOutcomes(t *testing.T) {
 				token := "gh" + "p_" + strings.Repeat("x", 36)
 				backend.err = fmt.Errorf("%w: %w", &workspace.LandRefusal{Kind: test.pushRefusal, Reason: "the base branch refused the push"}, &workspace.CommandError{Command: "git", Args: []string{"push", "origin", "HEAD:refs/heads/develop"}, Err: errors.New("exit status 128"), Output: "Permission denied token=" + token})
 			}
-			r, err := NewRunner(Dependencies{Workflow: config.Workflow{Config: cfg}, Workspace: backend, AgentBackend: &fakeCodexClient{}})
+			r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: cfg}, Workspace: backend, AgentBackend: &fakeCodexClient{}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1061,8 +1076,147 @@ type validationLandingBackend struct {
 	landingBackend
 }
 
+type directLandingCleanupBackend struct {
+	landingBackend
+	cleanupErr   error
+	cleanupCalls int
+}
+
+func (b *directLandingCleanupBackend) CleanupLanding(context.Context, workspace.Info, workspace.Issue) error {
+	b.cleanupCalls++
+	return b.cleanupErr
+}
+
+func TestDirectNativeLandingReportsCleanup(t *testing.T) {
+	head, merged := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	for _, test := range []struct {
+		name       string
+		cleanupErr error
+	}{
+		{name: "verified cleanup"},
+		{name: "failed cleanup", cleanupErr: errors.New("worktree is busy")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			backend := &directLandingCleanupBackend{
+				landingBackend: landingBackend{
+					Backend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}},
+					result:  workspace.LandResult{MergeSHA: merged, BaseRef: "main"},
+				},
+				cleanupErr: test.cleanupErr,
+			}
+			execution := &landingRunExecution{landingStub: landingStub{target: NativeLandingTarget{
+				ChangeID: "change_example", VersionID: "version_example", HeadSHA: head,
+				BaseRef: "main", Method: "squash", Repository: "https://github.com/example-org/example-project",
+			}}}
+			r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Workspace: backend, AgentBackend: &fakeCodexClient{}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := r.Run(t.Context(), RunRequest{Issue: connector.Issue{ID: "example", State: "Merging"}, Mode: RunModeMerge, Execution: execution, DeferExecutionFinish: true})
+			wantRetired := test.cleanupErr == nil
+			if err != nil || result.NativeLanding == nil || !result.NativeLanding.Landed || backend.cleanupCalls != 1 || result.NativeLanding.WorkspaceRetired != wantRetired {
+				t.Fatalf("result cleanup: landing=%+v calls=%d error=%v", result.NativeLanding, backend.cleanupCalls, err)
+			}
+			if len(execution.landingObservations) != 1 || execution.landingObservations[0].WorkspaceRetired != wantRetired {
+				t.Fatalf("cleanup observation = %+v, want retired=%t", execution.landingObservations, wantRetired)
+			}
+		})
+	}
+}
+
 func (b *validationLandingBackend) RecoveryState(ctx context.Context, info workspace.Info, issue workspace.Issue) (workspace.RecoveryState, error) {
 	return b.Backend.(workspace.RecoveryStateProvider).RecoveryState(ctx, info, issue)
+}
+
+type landingReceiptBackend struct {
+	landingBackend
+	head string
+}
+
+func (b *landingReceiptBackend) RecoveryState(ctx context.Context, info workspace.Info, issue workspace.Issue) (workspace.RecoveryState, error) {
+	return b.Backend.(workspace.RecoveryStateProvider).RecoveryState(ctx, info, issue)
+}
+
+func (b *landingReceiptBackend) ItemPhaseHead(context.Context, workspace.Info, workspace.Issue) (string, string, error) {
+	return b.head, strings.Repeat("c", 40), nil
+}
+
+func (b *landingReceiptBackend) PushItemPhase(ctx context.Context, info workspace.Info, issue workspace.Issue, authorize func(context.Context) error) (string, string, string, error) {
+	if err := authorize(ctx); err != nil {
+		return "", "", "", err
+	}
+	head, tree, err := b.ItemPhaseHead(ctx, info, issue)
+	return "detent/example", head, tree, err
+}
+
+type landingReceiptExecution struct {
+	landingRunExecution
+	phaseErr, verdictErr error
+	phases               []string
+	verdicts             []progresscheck.RoundInput
+}
+
+func (e *landingReceiptExecution) PhaseReceipts(context.Context, string) (*tracker.NativePhaseContinuation, error) {
+	return nil, nil
+}
+
+func (e *landingReceiptExecution) VerifyPhaseAuthority(context.Context) error {
+	return nil
+}
+
+func (e *landingReceiptExecution) RecordPhaseReceipt(_ context.Context, phase, _, _, _, _ string) error {
+	e.phases = append(e.phases, phase)
+	return e.phaseErr
+}
+
+func (e *landingReceiptExecution) LatestRoundVerdict(context.Context) (*progresscheck.RoundVerdict, error) {
+	return nil, errors.New("latest advisory verdict is unavailable")
+}
+
+func (e *landingReceiptExecution) RecordRoundVerdict(_ context.Context, input progresscheck.RoundInput) error {
+	e.verdicts = append(e.verdicts, input)
+	return e.verdictErr
+}
+
+func TestLandingUsesFencedReceiptsWithoutAnAvailableReviewer(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name                 string
+		phaseErr, verdictErr error
+	}{
+		{name: "already landed head has no reviewer configured", verdictErr: errors.New("advisory write unavailable")},
+		{name: "phase receipt rejects the stale writer", phaseErr: ErrExecutionAuthorityUnavailable},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			head, merged := strings.Repeat("a", 40), strings.Repeat("b", 40)
+			target := NativeLandingTarget{ChangeID: "change_example", VersionID: "version_example", HeadSHA: head, BaseRef: "main", Method: "squash"}
+			execution := &landingReceiptExecution{
+				landingRunExecution: landingRunExecution{landingStub: landingStub{target: target}},
+				phaseErr:            test.phaseErr, verdictErr: test.verdictErr,
+			}
+			backend := &landingReceiptBackend{head: head, landingBackend: landingBackend{
+				Backend: &retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{recoveryStates: []workspace.RecoveryState{{HeadSHA: head, WorkspaceFingerprint: "reviewed-source"}}}},
+				result:  workspace.LandResult{MergeSHA: merged, BaseRef: "main", Path: "already_landed"},
+			}}
+			r := &Runner{now: time.Now, logger: slog.New(slog.DiscardHandler), afterRunTimeout: time.Second, finalizationContext: context.WithTimeoutCause}
+			run := &runnerRun{r: r, info: workspace.Info{Path: t.TempDir()}, runWorkspace: backend, landing: execution, landingTarget: target, retainedLanding: true,
+				req: RunRequest{Mode: RunModeMerge, Execution: execution, phaseReceipts: true}}
+			result, err := run.executeNativeLanding(t.Context())
+			if !errors.Is(err, test.phaseErr) || result.NativeLanding == nil || !result.NativeLanding.Landed || len(execution.recorded) != 1 || !slices.Equal(execution.phases, []string{"merge"}) {
+				t.Fatalf("landing = %+v, err = %v, durable = %+v, phases = %v", result.NativeLanding, err, execution.recorded, execution.phases)
+			}
+			if test.phaseErr != nil {
+				if len(execution.verdicts) != 0 || execution.checkpoint != nil {
+					t.Fatalf("stale writer continued executing: verdicts = %+v, checkpoint = %+v", execution.verdicts, execution.checkpoint)
+				}
+				return
+			}
+			if len(execution.verdicts) != 1 || execution.verdicts[0].Action != progresscheck.RoundDone || execution.verdicts[0].HeadSHA != head {
+				t.Fatalf("reconciled landing lacked factual verdict: %+v", execution.verdicts)
+			}
+		})
+	}
 }
 
 type validationLandingExecution struct {
@@ -1091,7 +1245,7 @@ func TestNativeLandingDoesNotRepublishValidationEvidence(t *testing.T) {
 	execution := &validationLandingExecution{landingRunExecution: landingRunExecution{landingStub: landingStub{target: NativeLandingTarget{ChangeID: "change_1", VersionID: "version_1", HeadSHA: head, Method: "squash"}}}}
 	workspaceBackend := &fakeWorkspaceBackend{info: workspace.Info{Path: directory}, recoveryStates: []workspace.RecoveryState{{HeadSHA: head}}}
 	backend := &validationLandingBackend{landingBackend{Backend: workspaceBackend, result: workspace.LandResult{MergeSHA: merge, Method: "squash"}}}
-	r, err := NewRunner(Dependencies{Workflow: config.Workflow{Config: config.Config{}}, Workspace: backend, AgentBackend: &fakeCodexClient{}})
+	r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: config.Config{}}, Workspace: backend, AgentBackend: &fakeCodexClient{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1101,5 +1255,82 @@ func TestNativeLandingDoesNotRepublishValidationEvidence(t *testing.T) {
 	}
 	if len(execution.recorded) != 1 || execution.validationCalls != 0 || execution.checkpoint == nil || !workspaceBackend.afterRun {
 		t.Fatalf("landing epilogue: receipts=%d screenshot calls=%d checkpoint=%#v cleanup=%t", len(execution.recorded), execution.validationCalls, execution.checkpoint, workspaceBackend.afterRun)
+	}
+}
+
+type retainedLandingSetupExecution struct {
+	completionLandingExecution
+	loseFence bool
+	checks    int
+}
+
+func (*retainedLandingSetupExecution) PhaseReceipts(context.Context, string) (*tracker.NativePhaseContinuation, error) {
+	return &tracker.NativePhaseContinuation{}, nil
+}
+
+func (e *retainedLandingSetupExecution) VerifyPhaseAuthority(context.Context) error {
+	e.checks++
+	if e.loseFence {
+		return ErrExecutionAuthorityUnavailable
+	}
+	return nil
+}
+
+func (*retainedLandingSetupExecution) RecordPhaseReceipt(context.Context, string, string, string, string, string) error {
+	return errors.New("a refused landing cannot publish a phase")
+}
+
+type retainedLandingSetupWorkspace struct {
+	deadlineRoundWorkspace
+	targets []string
+}
+
+func (w *retainedLandingSetupWorkspace) Create(_ context.Context, issue workspace.Issue) (workspace.Info, error) {
+	w.targets = append(w.targets, issue.Landing.HeadSHA)
+	if len(w.targets) == 1 {
+		return workspace.Info{}, errors.New("temporary setup failure")
+	}
+	return workspace.Info{}, &workspace.LandRefusal{Kind: workspace.LandRefusalProtected, Reason: "base protection"}
+}
+
+func TestRetainedLandingSetupRetriesTheReviewedHead(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		loseFence bool
+	}{
+		{name: "same head"},
+		{name: "lost fence stops retry", loseFence: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				head := strings.Repeat("a", 40)
+				target := NativeLandingTarget{ChangeID: "change_1", VersionID: "version_1", HeadSHA: head, Repository: "https://github.com/example/repo", Method: "squash"}
+				execution := &retainedLandingSetupExecution{
+					completionLandingExecution: completionLandingExecution{landingRunExecution: landingRunExecution{landingStub: landingStub{target: target}}},
+					loseFence:                  test.loseFence,
+				}
+				backend := &retainedLandingSetupWorkspace{}
+				runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Workspace: backend, AgentBackend: &fakeCodexClient{}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				runner.sleepInhibitor = nil
+				result, err := runner.Run(t.Context(), RunRequest{
+					Issue: connector.Issue{ID: "native", State: "Merging"}, Mode: RunModeMerge, Execution: execution,
+					RetainItemWorkspace: true, DeferExecutionFinish: true,
+				})
+				if test.loseFence {
+					if !errors.Is(err, ErrExecutionAuthorityUnavailable) || len(backend.targets) != 1 {
+						t.Fatalf("lost authority: err=%v setup heads=%v", err, backend.targets)
+					}
+				} else if err != nil || result.NativeLanding == nil || result.NativeLanding.HeadSHA != head ||
+					result.NativeLanding.VersionID != target.VersionID || !slices.Equal(backend.targets, []string{head, head}) {
+					t.Fatalf("err=%v landing=%+v setup heads=%v", err, result.NativeLanding, backend.targets)
+				}
+				if execution.checks != 1 || execution.finish != "" {
+					t.Fatalf("authority checks=%d finish=%q", execution.checks, execution.finish)
+				}
+			})
+		})
 	}
 }

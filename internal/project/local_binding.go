@@ -21,6 +21,7 @@ func localBindingWorkflow(ctx context.Context, cfg globalconfig.Project, enabled
 		return workflowconfig.Workflow{}, "", nil, errors.New("a configured split project definition is required")
 	}
 	path := current.Definition.LocalConfigPath
+	readFile := os.ReadFile
 	var source workflowGitRefSource
 	if cfg.WorkflowRef != "" {
 		source, err = newWorkflowGitRefSource(cfg)
@@ -28,8 +29,9 @@ func localBindingWorkflow(ctx context.Context, cfg globalconfig.Project, enabled
 			return workflowconfig.Workflow{}, "", nil, err
 		}
 		path = source.localConfigPath()
+		readFile = source.readLocalFile
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := readFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return workflowconfig.Workflow{}, "", nil, err
 	}
@@ -83,7 +85,7 @@ func localBindingWorkflow(ctx context.Context, cfg globalconfig.Project, enabled
 		if selected == path {
 			return updated, nil
 		}
-		return os.ReadFile(selected)
+		return readFile(selected)
 	}
 	candidate, _, err := source.load(ctx)
 	return candidate, path, updated, err

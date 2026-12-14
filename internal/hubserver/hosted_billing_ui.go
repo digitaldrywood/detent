@@ -2,7 +2,6 @@ package hubserver
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,35 +13,43 @@ import (
 
 	"github.com/labstack/echo/v4"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/web/templates"
 )
 
 type hostedBillingReport struct {
-	ChargedAIMicros int64                          `json:"charged_ai_micros"`
-	AICredits       *aiCreditView                  `json:"ai_credits,omitempty"`
-	ChatUsage       chatUsageSummary               `json:"chat_usage"`
-	OrganizationID  string                         `json:"organization_id"`
-	State           hostedBillingState             `json:"state"`
-	Entitlement     HostedEntitlement              `json:"entitlement"`
-	ReconciledAt    string                         `json:"reconciled_at"`
-	PendingEvents   int64                          `json:"pending_events"`
-	Audit           []templates.HostedBillingAudit `json:"recent_audit"`
+	UnavailableUsage []string                       `json:"unavailable_usage,omitempty"`
+	ChargedAIMicros  int64                          `json:"charged_ai_micros"`
+	AICredits        *aiCreditView                  `json:"ai_credits,omitempty"`
+	ChatUsage        chatUsageSummary               `json:"chat_usage"`
+	OrganizationID   string                         `json:"organization_id"`
+	State            hostedplans.BillingState       `json:"state"`
+	Entitlement      hostedplans.HostedEntitlement  `json:"entitlement"`
+	ReconciledAt     string                         `json:"reconciled_at"`
+	PendingEvents    int64                          `json:"pending_events"`
+	Audit            []templates.HostedBillingAudit `json:"recent_audit"`
 }
 
 func (s *Service) hostedBillingReport(ctx context.Context, pages ...creditPageRequest) (hostedBillingReport, error) {
-	ctx, cancel := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancel()
+	if s.config.Hosted == nil || s.config.TenantRepository == nil || s.database == nil || s.database.billingRepository == nil {
+		return hostedBillingReport{}, hostedplans.ErrBillingUsageUnavailable
+	}
 	report := hostedBillingReport{OrganizationID: s.config.Hosted.OrganizationID, Audit: []templates.HostedBillingAudit{}}
 	var err error
-	report.State, err = s.database.readHostedBilling(ctx)
+	report.State, err = hubapi.FeatureResult(s.database.plansService().ReadBilling(ctx))
 	if err != nil {
 		return report, err
 	}
-	report.Entitlement, err = s.database.hostedPlanUsage(ctx, s.config.now())
+	report.Entitlement, err = s.hostedPlanUsageTenant(ctx)
+	report.UnavailableUsage = report.Entitlement.Unavailable
 	if err != nil {
 		return report, err
 	}
-	report.ChatUsage, err = s.database.chatUsageSummary(ctx, s.database.hostedOrganization, chatBillingWindow(s.config.now(), report.State.Snapshot), nil)
+	report.ChatUsage, err = s.database.chatUsageSummary(ctx, s.database.hostedOrganization, chatBillingWindow(s.config.Clock(), report.State.Snapshot), nil)
 	if err != nil {
 		return report, err
 	}
@@ -55,56 +62,74 @@ func (s *Service) hostedBillingReport(ctx context.Context, pages ...creditPageRe
 		if err != nil {
 			return report, err
 		}
-		window := report.ChatUsage.Range
-		if err := s.database.reader.QueryRowContext(ctx, `SELECT coalesce(-sum(amount_micros),0) FROM ai_credit_transactions
- WHERE organization_id=? AND mode=? AND kind='usage' AND recorded_at>=? AND recorded_at<?`, s.database.hostedOrganization, s.database.aiCreditMode, window.From.UnixMicro(), window.To.UnixMicro()).Scan(&report.ChargedAIMicros); err != nil {
+		{
+			err = hubapi.FromFeatureError(s.database.plansService().ReadBillingTenant(ctx, func(reader tenantstore.Reader) error {
+				var err error
+				report.ChargedAIMicros, err = reader.BillingCreditUsage(ctx, s.database.aiCreditMode, report.ChatUsage.Range.From, report.ChatUsage.Range.To)
+				return err
+			}))
+		}
+		if err != nil {
 			return report, err
 		}
 	}
-	var checked sql.NullString
-	err = s.database.reader.QueryRowContext(ctx, "SELECT reconciled_at FROM hosted_billing_accounts WHERE organization_id=?", s.config.Hosted.OrganizationID).Scan(&checked)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return report, err
+
+	if s.database.billingAuditStore == nil {
+		return report, errors.New("hosted billing audit storage is unavailable")
 	}
-	report.ReconciledAt = checked.String
-	if err := s.database.reader.QueryRowContext(ctx, "SELECT count(*) FROM hosted_billing_events WHERE processed_at IS NULL").Scan(&report.PendingEvents); err != nil {
-		return report, err
-	}
-	rows, err := s.database.reader.QueryContext(ctx, "SELECT actor_id,action,record_json,recorded_at FROM hosted_billing_audit WHERE organization_id=? ORDER BY id DESC LIMIT 50", s.config.Hosted.OrganizationID)
+	var account billingstore.Account
+	var pending []billingstore.Event
+	var audits []billingstore.Audit
+	err = hubapi.FromFeatureError(s.database.plansService().ReadBillingTenant(ctx, func(reader tenantstore.Reader) error {
+		var err error
+		account, err = reader.BillingAccount(ctx)
+		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+			return err
+		}
+		pending, err = reader.BillingEvents(ctx, 0, int64(^uint64(0)>>1), 1)
+		if err != nil {
+			return err
+		}
+		audits, err = reader.BillingAudits(ctx, int64(^uint64(0)>>1), 50)
+		return err
+	}))
 	if err != nil {
 		return report, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var entry templates.HostedBillingAudit
-		var raw string
-		if err := rows.Scan(&entry.Actor, &entry.Action, &raw, &entry.At); err != nil {
+	if account.ReconciledAt != nil {
+		report.ReconciledAt = account.ReconciledAt.UTC().Format(time.RFC3339Nano)
+	}
+	if len(pending) > 0 {
+		report.PendingEvents = 1
+	}
+	for _, audit := range audits {
+		raw, err := s.database.billingAuditStore.ReadDetail(ctx, string(s.database.hostedOrganization), audit.Reference.ArchiveReference())
+		if err != nil {
 			return report, err
 		}
 		var summary struct {
 			Status  string `json:"status"`
 			PriceID string `json:"price_id"`
 		}
-		if err := json.Unmarshal([]byte(raw), &summary); err != nil {
+		if err := json.Unmarshal(raw, &summary); err != nil {
 			return report, err
 		}
-		entry.Summary = strings.TrimSpace(summary.Status + " " + summary.PriceID)
-		report.Audit = append(report.Audit, entry)
+		report.Audit = append(report.Audit, templates.HostedBillingAudit{Actor: audit.ActorID, Action: audit.Action, Summary: strings.TrimSpace(summary.Status + " " + summary.PriceID), At: audit.RecordedAt.UTC().Format(time.RFC3339Nano)})
 	}
-	return report, rows.Err()
+	return report, nil
 }
 
 func (s *Service) hostedBillingExport(c echo.Context) error {
 	credential, err := s.hostedBillingOwner(c.Request().Context(), c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if err := s.hostedAudit(c.Request().Context(), credential.Hosted, "billing_exported", c.Path(), "", http.StatusOK); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	report, err := s.hostedBillingReport(c.Request().Context())
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, report)
 }
@@ -115,16 +140,16 @@ func (s *Service) hostedBillingPage(c echo.Context) error {
 		return s.hostedError(c, http.StatusForbidden, "Billing requires an organization owner without support impersonation")
 	}
 	if err := s.hostedAudit(c.Request().Context(), credential.Hosted, "billing_viewed", c.Path(), "", http.StatusOK); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	report, err := s.hostedBillingReport(c.Request().Context())
 	if err != nil {
 		return s.hostedError(c, http.StatusServiceUnavailable, "Billing information is temporarily unavailable")
 	}
-	now := s.config.now()
+	now := s.config.Clock()
 	data := templates.HostedPageData{Mode: "billing", Title: "Organization billing", CanManage: true, CanManageOwnership: true}
 	data.PlanName = report.Entitlement.Name
-	data.PlanPrice = hostedPlanPrice(report.Entitlement.MonthlyUSDCents)
+	data.PlanPrice = hostedplans.PlanPrice(report.Entitlement.MonthlyUSDCents)
 	for _, row := range [][2]string{{"concurrent_work", "concurrent work"}, {"unarchived_issues", "open issues"}} {
 		name, label := row[0], row[1]
 		limit, limited := report.Entitlement.Allowances[name]
@@ -189,7 +214,7 @@ func (s *Service) hostedBillingPage(c echo.Context) error {
 	return s.renderHosted(c, http.StatusOK, data)
 }
 
-func hostedBillingMessage(state hostedBillingState, now time.Time) (string, string) {
+func hostedBillingMessage(state hostedplans.BillingState, now time.Time) (string, string) {
 	if !state.AccessUntil.IsZero() && !state.AccessUntil.After(now) {
 		return "Subscription access ended", "The base plan and valid complimentary grants apply. Update your subscription in the portal to recover paid allowances."
 	}
@@ -236,28 +261,28 @@ type hostedBillingView struct {
 
 type hostedComparisonPlan struct {
 	IncludedAICreditMicros *int64 `json:"included_ai_credit_micros"`
-	HostedPlan
+	hostedplans.HostedPlan
 	PriceID string `json:"price_id"`
 }
 
 type hostedBillingUsageView struct {
-	IncludedAICreditMicros *int64                 `json:"included_ai_credit_micros"`
-	OrganizationID         string                 `json:"organization_id"`
-	EffectiveBase          PlanReference          `json:"effective_base"`
-	Name                   string                 `json:"name"`
-	MonthlyUSDCents        *int64                 `json:"monthly_usd_cents"`
-	Complimentary          bool                   `json:"complimentary"`
-	ExpiresAt              *time.Time             `json:"expires_at"`
-	RenewsAt               *time.Time             `json:"renews_at"`
-	CancelsAt              *time.Time             `json:"cancels_at"`
-	ChatUsage              chatUsageSummary       `json:"chat_usage"`
-	ChargedAIMicros        int64                  `json:"charged_ai_micros"`
-	AICredits              *aiCreditView          `json:"ai_credits,omitempty"`
-	ComparisonPlans        []hostedComparisonPlan `json:"comparison_plans"`
-	CanCheckout            bool                   `json:"can_checkout"`
-	CanManage              bool                   `json:"can_manage"`
-	CanBuyCredits          bool                   `json:"can_buy_credits"`
-	CheckoutPending        bool                   `json:"checkout_pending"`
+	IncludedAICreditMicros *int64                    `json:"included_ai_credit_micros"`
+	OrganizationID         string                    `json:"organization_id"`
+	EffectiveBase          hostedplans.PlanReference `json:"effective_base"`
+	Name                   string                    `json:"name"`
+	MonthlyUSDCents        *int64                    `json:"monthly_usd_cents"`
+	Complimentary          bool                      `json:"complimentary"`
+	ExpiresAt              *time.Time                `json:"expires_at"`
+	RenewsAt               *time.Time                `json:"renews_at"`
+	CancelsAt              *time.Time                `json:"cancels_at"`
+	ChatUsage              chatUsageSummary          `json:"chat_usage"`
+	ChargedAIMicros        int64                     `json:"charged_ai_micros"`
+	AICredits              *aiCreditView             `json:"ai_credits,omitempty"`
+	ComparisonPlans        []hostedComparisonPlan    `json:"comparison_plans"`
+	CanCheckout            bool                      `json:"can_checkout"`
+	CanManage              bool                      `json:"can_manage"`
+	CanBuyCredits          bool                      `json:"can_buy_credits"`
+	CheckoutPending        bool                      `json:"checkout_pending"`
 }
 
 func (s *Service) hostedBillingJSON(c echo.Context) error {
@@ -266,15 +291,15 @@ func (s *Service) hostedBillingJSON(c echo.Context) error {
 	}
 	credential, err := s.hostedBillingOwner(c.Request().Context(), c)
 	if err != nil {
-		return s.refusedAPIError(c, http.StatusForbidden, "forbidden", "Billing requires an organization owner without support impersonation", apiErrorResponse{Code: "forbidden", Message: "Billing requires an organization owner without support impersonation"})
+		return s.RefusedAPIError(c, http.StatusForbidden, "forbidden", "Billing requires an organization owner without support impersonation", hubapi.APIErrorResponse{Code: "forbidden", Message: "Billing requires an organization owner without support impersonation"})
 	}
 	ctx := c.Request().Context()
 	if err := s.hostedAudit(ctx, credential.Hosted, "billing_viewed", c.Path(), "", http.StatusOK); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	view, err := s.readBillingView(ctx)
 	if err != nil {
-		return c.JSON(http.StatusServiceUnavailable, apiErrorResponse{Code: "billing_unavailable", Message: "Billing information is temporarily unavailable"})
+		return c.JSON(http.StatusServiceUnavailable, hubapi.APIErrorResponse{Code: "billing_unavailable", Message: "Billing information is temporarily unavailable"})
 	}
 
 	return c.JSON(http.StatusOK, view)
@@ -284,11 +309,11 @@ func (s *Service) hostedBillingUsageJSON(c echo.Context) error {
 	cfg := s.hostedBillingConfig()
 	credential, err := s.hostedAdministrator(c)
 	if err != nil {
-		return s.refusedAPIError(c, http.StatusForbidden, "forbidden", "Plan and usage require owner or admin access", apiErrorResponse{Code: "forbidden", Message: "Plan and usage require owner or admin access"})
+		return s.RefusedAPIError(c, http.StatusForbidden, "forbidden", "Plan and usage require owner or admin access", hubapi.APIErrorResponse{Code: "forbidden", Message: "Plan and usage require owner or admin access"})
 	}
 	view, err := s.readBillingView(c.Request().Context())
 	if err != nil {
-		return c.JSON(http.StatusServiceUnavailable, apiErrorResponse{Code: "billing_unavailable", Message: "Billing usage is temporarily unavailable"})
+		return c.JSON(http.StatusServiceUnavailable, hubapi.APIErrorResponse{Code: "billing_unavailable", Message: "Billing usage is temporarily unavailable"})
 	}
 	canBill := credential.HostedRole == "owner" && credential.Hosted.SupportActor == ""
 	if view.AICredits != nil {
@@ -297,7 +322,7 @@ func (s *Service) hostedBillingUsageJSON(c echo.Context) error {
 	}
 	plan, complimentary, expiresAt, err := s.billingUsagePlan(c.Request().Context(), view.Entitlement)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	var renewsAt, cancelsAt *time.Time
 	subscription := view.State.Snapshot
@@ -324,10 +349,10 @@ func (s *Service) hostedBillingUsageJSON(c echo.Context) error {
 	})
 }
 
-func (s *Service) billingUsagePlan(ctx context.Context, entitlement HostedEntitlement) (HostedPlan, bool, *time.Time, error) {
-	plan, err := s.database.readHostedPlan(ctx, s.database.reader, entitlement.EffectiveBase)
+func (s *Service) billingUsagePlan(ctx context.Context, entitlement hostedplans.HostedEntitlement) (hostedplans.HostedPlan, bool, *time.Time, error) {
+	plan, err := hubapi.FeatureResult(s.database.plansService().ReadPlan(ctx, nil, entitlement.EffectiveBase))
 	if err != nil {
-		return HostedPlan{}, false, nil, err
+		return hostedplans.HostedPlan{}, false, nil, err
 	}
 	if plan.Name == "" {
 		plan.Name = "Current plan"
@@ -335,16 +360,16 @@ func (s *Service) billingUsagePlan(ctx context.Context, entitlement HostedEntitl
 	complimentary := entitlement.Source != "subscription" && slices.Contains([]string{"pilot_free", "comp_team"}, plan.ID)
 	var expiry *time.Time
 	matched := false
-	now := s.config.now()
+	now := s.config.Clock()
 	for _, grant := range entitlement.Grants {
 		if grant.RevokedAt != nil || grant.StartsAt.After(now) || grant.ExpiresAt != nil && !grant.ExpiresAt.After(now) {
 			continue
 		}
-		candidate, err := s.database.readHostedPlan(ctx, s.database.reader, grant.Plan)
+		candidate, err := hubapi.FeatureResult(s.database.plansService().ReadPlan(ctx, nil, grant.Plan))
 		if err != nil {
-			return HostedPlan{}, false, nil, err
+			return hostedplans.HostedPlan{}, false, nil, err
 		}
-		if hostedCapacityPlan(grant.Plan) && candidate.Allowances["concurrent_work"] > plan.Allowances["concurrent_work"] {
+		if hostedplans.CapacityPlan(grant.Plan) && candidate.Allowances["concurrent_work"] > plan.Allowances["concurrent_work"] {
 			plan, complimentary, expiry, matched = candidate, true, grant.ExpiresAt, true
 		} else if grant.Plan == plan.PlanReference && (entitlement.Source != "subscription" || matched) {
 			if !matched || expiry != nil && (grant.ExpiresAt == nil || grant.ExpiresAt.After(*expiry)) {
@@ -356,17 +381,15 @@ func (s *Service) billingUsagePlan(ctx context.Context, entitlement HostedEntitl
 	return plan, complimentary, expiry, nil
 }
 
-func (s *Service) hostedPriceLabel(ctx context.Context, price HostedBillingPrice) string {
-	plan, err := s.database.readHostedPlan(ctx, s.database.reader, price.Plan)
+func (s *Service) hostedPriceLabel(ctx context.Context, price hostedplans.HostedBillingPrice) string {
+	plan, err := hubapi.FeatureResult(s.database.plansService().ReadPlan(ctx, nil, price.Plan))
 	if err != nil || plan.MonthlyUSDCents == nil {
 		return price.Label
 	}
-	return plan.Name + " · " + hostedPlanPrice(plan.MonthlyUSDCents)
+	return plan.Name + " · " + hostedplans.PlanPrice(plan.MonthlyUSDCents)
 }
 
 func (s *Service) readBillingView(ctx context.Context, pages ...creditPageRequest) (hostedBillingView, error) {
-	ctx, cancel := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancel()
 	report, err := s.hostedBillingReport(ctx, pages...)
 	if err != nil {
 		return hostedBillingView{}, err
@@ -374,16 +397,16 @@ func (s *Service) readBillingView(ctx context.Context, pages ...creditPageReques
 
 	view := hostedBillingView{hostedBillingReport: report, Prices: []hostedBillingPriceView{}}
 	view.ComparisonPlans = []hostedComparisonPlan{}
-	if runtimePlans := s.database.plans(); runtimePlans != nil {
-		for _, tier := range hostedTiers() {
-			if !tier.offered || !slices.ContainsFunc(runtimePlans.Plans, func(plan HostedPlan) bool { return plan.PlanReference == tier.PlanReference }) {
+	if runtimePlans := s.database.plansService().Plans(); runtimePlans != nil {
+		for _, tier := range hostedplans.Tiers() {
+			if !tier.Offered || !slices.ContainsFunc(runtimePlans.Plans, func(plan hostedplans.HostedPlan) bool { return plan.PlanReference == tier.PlanReference }) {
 				continue
 			}
-			plan, err := s.database.readHostedPlan(ctx, s.database.reader, tier.PlanReference)
+			plan, err := hubapi.FeatureResult(s.database.plansService().ReadPlan(ctx, nil, tier.PlanReference))
 			if err != nil {
 				return hostedBillingView{}, err
 			}
-			comparison := hostedComparisonPlan{HostedPlan: plan, IncludedAICreditMicros: plan.includedAICreditMicros()}
+			comparison := hostedComparisonPlan{HostedPlan: plan, IncludedAICreditMicros: plan.IncludedAICreditMicros()}
 			if cfg := s.hostedBillingConfig(); cfg != nil {
 				for _, price := range cfg.Prices {
 					if price.Plan == plan.PlanReference {
@@ -400,13 +423,22 @@ func (s *Service) readBillingView(ctx context.Context, pages ...creditPageReques
 			view.Prices = append(view.Prices, hostedBillingPriceView{ID: price.PriceID, Label: s.hostedPriceLabel(ctx, price)})
 		}
 		view.CanCheckout = !cfg.CheckoutDisabled && report.State.Snapshot.SubscriptionID == "" && report.State.Status != "multiple_subscriptions"
-		if _, err := s.database.hostedBillingBinding(ctx, cfg); err == nil {
+		if _, err := hubapi.FeatureResult(s.database.plansService().BillingBinding(ctx, cfg)); err == nil {
 			view.CanManage = true
 		}
-		var raw string
-		if err := s.database.reader.QueryRowContext(ctx, "SELECT checkout_json FROM hosted_billing_accounts WHERE organization_id=?", s.config.Hosted.OrganizationID).Scan(&raw); err == nil {
-			var checkout hostedCheckout
-			view.CheckoutPending = json.Unmarshal([]byte(raw), &checkout) == nil && checkout.ExpiresAt.After(s.config.now())
+		{
+			var account billingstore.Account
+			if err := hubapi.FromFeatureError(s.database.plansService().ReadBillingTenant(ctx, func(reader tenantstore.Reader) error {
+				var err error
+				account, err = reader.BillingAccount(ctx)
+				if errors.Is(err, corestore.ErrNotFound) {
+					return nil
+				}
+				return err
+			})); err != nil {
+				return hostedBillingView{}, err
+			}
+			view.CheckoutPending = account.Checkout.ExpiresAt.After(s.config.Clock())
 		}
 	}
 	if view.Audit == nil {

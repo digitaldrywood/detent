@@ -3,119 +3,42 @@ package hubserver
 import (
 	"bytes"
 	"context"
-	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/labstack/echo/v4"
 
-	"github.com/digitaldrywood/detent/internal/explain"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubclient"
-	"github.com/digitaldrywood/detent/internal/isolation"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workflowmetrics"
 )
 
-func TestRunnerAdmissionPublishesNativeDecision(t *testing.T) {
-	t.Parallel()
-	f := newNativeFixture(t, nil, "", "admission-history")
-	r := prepareRunner(t, f, runnerauth.Read, runnerauth.Heartbeat, runnerauth.Claim)
-	r.enroll(t)
-	first, second := f.create(t, "First delivery"), f.create(t, "Second delivery")
-	foreign := newNativeFixture(t, f.service, "", "foreign-admission")
-	foreignIssue := foreign.create(t, "Foreign delivery")
-	now := f.service.config.now()
-	view := runnerauth.ProjectConfiguration{ProjectID: string(f.project.ID), Authority: "local_global_configuration", Source: "cloud_workflow", ObservedAt: now, Diagnostics: &runnerauth.ProjectDiagnostics{
-		ObservedAt: now, Source: "runner_runtime_and_durable_attempt_owners", Counts: map[string]int{}, Unavailable: map[string]string{},
-		Admissions: []runnerauth.DiagnosticAdmission{
-			{IssueID: string(first.WorkItemID), WorkItemRevision: int64(first.Revision), ObservedAt: now, Result: "skipped", Predicate: "duplicate_pull_request_work"},
-			{IssueID: string(second.WorkItemID), WorkItemRevision: int64(second.Revision), ObservedAt: now, Result: "skipped", Predicate: "current_head_ci_wait"},
-			{IssueID: string(foreignIssue.WorkItemID), WorkItemRevision: int64(foreignIssue.Revision), ObservedAt: now, Result: "skipped", Predicate: "duplicate_pull_request_work"},
-		},
-	}}
-	post := func() {
-		t.Helper()
-		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(r.binding.MachineID)+"/heartbeat", r.redemption.Credential, map[string]any{"display_name": "runner", "capacity": 2, "version": "test", "protocol_major": 2, "backend_isolation": r.redemption.BackendIsolation, "project_configuration": view}), http.StatusOK)
-	}
-	post()
-	post()
-	call := hostedContextProtocol(t, f.service, changeOperatorContext(t, f.service, f.token, string(f.project.OrganizationID)), "http")
-	for i, issue := range []tracker.NativeIssue{first, second} {
-		var data tracker.CollaborationData
-		var raw, eventID string
-		if err := f.service.database.reader.QueryRowContext(t.Context(), "SELECT id, data_json FROM collaboration_events WHERE work_item_id=? AND type='scheduler.decision'", issue.WorkItemID).Scan(&eventID, &raw); err != nil {
-			t.Fatal(err)
-		}
-		if err := json.Unmarshal([]byte(raw), &data); err != nil {
-			t.Fatal(err)
-		}
-		want := view.Diagnostics.Admissions[i].Predicate
-		if data.Decision == nil || data.Decision.Reason != want || data.Decision.Outcome != "skipped" || data.Decision.RunnerID != r.binding.RunnerID || data.Decision.WorkItemRevision != issue.Revision || !data.Decision.At.Equal(now) {
-			t.Fatalf("persisted decision = %+v", data.Decision)
-		}
-		payload := hostedContextData(t, call("tools/call", operatortool.ExplainItem, map[string]any{"project_id": string(f.project.ID), "reference": strconv.Itoa(issue.Number)}), false)
-		var explanation explain.IssueExplanation
-		if err := json.Unmarshal(payload, &explanation); err != nil {
-			t.Fatal(err)
-		}
-		if latest := explanation.Eligibility.Latest; latest == nil || latest.Reason != want || latest.EvidenceID != eventID || latest.Outcome != "skipped" {
-			t.Fatalf("explain_item lost refusal: %s", payload)
-		}
-	}
-	view.Diagnostics.Admissions[0].Predicate = "project_capacity_full"
-	view.Diagnostics.Admissions[0].WorkItemRevision++
-	view.Diagnostics.Admissions[1].IssueID = "wi_unknown"
-	post()
-	view.Diagnostics.Admissions[0].WorkItemRevision = int64(first.Revision)
-	view.Diagnostics.Admissions[0].ObservedAt = now.Add(-time.Second)
-	post()
-	var count int
-	if err := f.service.database.reader.QueryRowContext(t.Context(), "SELECT count(*) FROM collaboration_events WHERE type='scheduler.decision'").Scan(&count); err != nil || count != 2 {
-		t.Fatalf("repeated or mismatched observations changed history: count=%d error=%v", count, err)
-	}
-	scope := nativeScope{organization: f.project.OrganizationID, project: f.project.ID}
-	for _, stage := range []string{"legacy", "converted"} {
-		if stage == "legacy" {
-			if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE collaboration_events SET analytics_projection_version=NULL,scheduler_outcome=NULL,scheduler_reason='',scheduler_source='',scheduler_runner_id='' WHERE organization_id=? AND project_id=? AND type='scheduler.decision'`, scope.organization, scope.project); err != nil {
-				t.Fatal(err)
-			}
-		} else if err := f.service.convertSchedulerDecisions(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		for _, issue := range []tracker.NativeIssue{first, second} {
-			event, err := latestNativeRuntimeEvent(t.Context(), f.service.database.reader, scope, string(issue.WorkItemID), "scheduler.decision", "skipped")
-			if err != nil || event.Data.Decision == nil || event.Data.Decision.RunnerID != r.binding.RunnerID {
-				t.Fatalf("%s scheduler selection: %+v %v", stage, event, err)
-			}
-			raw, err := previousSchedulingDecision(t.Context(), f.service.database.reader, scope, string(issue.WorkItemID), *event.Data.Decision)
-			if err != nil || raw == "" {
-				t.Fatalf("%s scheduler deduplication: %s %v", stage, raw, err)
-			}
-			newer, err := hasNewerRunnerDecision(t.Context(), f.service.database.reader, scope, string(issue.WorkItemID), r.binding.RunnerID, now.Add(-time.Second))
-			if err != nil || !newer {
-				t.Fatalf("%s newer decision: %v %v", stage, newer, err)
-			}
-		}
-	}
-
-}
-
 func TestRunnerProjectDiagnosticOwner(t *testing.T) {
+	t.Parallel()
 	var logs bytes.Buffer
-	f := newDefaultNativeFixture(t, Config{Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	var clock atomic.Int64
+	clock.Store(time.Now().UTC().Truncate(time.Microsecond).UnixNano())
+	f := newDefaultNativeFixture(t, Config{Logger: slog.New(slog.NewTextHandler(&logs, nil)), Clock: func() time.Time { return time.Unix(0, clock.Load()).UTC() }})
 	r := prepareRunner(t, f, runnerauth.Read, runnerauth.Heartbeat, runnerauth.Claim, runnerauth.Events)
 	r.enroll(t)
-	now := f.service.config.now()
+	now := f.service.config.Clock()
 	issue := f.create(t, "rejected observation")
 	event := nativeStartedEvent(tracker.NativeLease{ID: "lease_unknown", FencingToken: 1, PolicyID: hubTestPolicy().ID})
 	event.Type = "run.observed"
@@ -164,13 +87,17 @@ func TestRunnerProjectDiagnosticOwner(t *testing.T) {
 	}
 
 	var accepted int
-	if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM collaboration_events WHERE type LIKE 'run.%'").Scan(&accepted); err != nil || accepted != 0 {
+	if err := usagePostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM collaboration_events WHERE type LIKE 'run.%'").Scan(&accepted); err != nil || accepted != 0 {
 		t.Fatalf("rejected event fabricated history: %d %v", accepted, err)
 	}
 
 	view := runnerauth.ProjectConfiguration{ProjectID: string(f.project.ID), Authority: "local_global_configuration", Source: "cloud_workflow", ObservedAt: now, Diagnostics: &runnerauth.ProjectDiagnostics{ObservedAt: now, Source: "runner_runtime_and_durable_attempt_owners", Records: []runnerauth.DiagnosticAttempt{{Key: "local:5", IssueID: "wi_unmatched", LocalAttemptID: 5, Membership: []string{"durable_active"}, NativeAttemptID: event.Data.AttemptID, HostOperation: "append.run.observed", OperationPending: true, OperationObservedAt: now, LatestErrorCode: "invalid_request", LatestError: rejection.Rejection.DiagnosticError(), Unavailable: map[string]string{"native_attempt_id": "unrecorded"}}}, Admissions: []runnerauth.DiagnosticAdmission{{IssueID: "wi_ready", ObservedAt: now, Result: "skipped", Predicate: "project_capacity_full", Unavailable: map[string]string{}}}, Counts: map[string]int{"durable_active": 1}, Unavailable: map[string]string{"running_build": "unavailable"}}}
 	post := func() {
 		t.Helper()
+		clock.Add(int64(time.Second))
+		if view.Diagnostics != nil {
+			view.Diagnostics.ObservedAt = view.Diagnostics.ObservedAt.Add(time.Second)
+		}
 		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(r.binding.MachineID)+"/heartbeat", r.redemption.Credential, map[string]any{"display_name": "runner", "capacity": 2, "version": "rolling.current", "protocol_major": 2, "backend_isolation": r.redemption.BackendIsolation, "project_configuration": view}), http.StatusOK)
 	}
 	view.ObservedAt = now.Add(-10 * time.Second)
@@ -182,66 +109,117 @@ func TestRunnerProjectDiagnosticOwner(t *testing.T) {
 		})
 	}
 	post()
-	var stored runnerauth.ProjectConfiguration
-	var storedJSON string
-	if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT json_extract(project_configuration_json, ?) FROM runner_identities WHERE id = ?", "$."+jsonPathKey(view.ProjectID), r.binding.RunnerID).Scan(&storedJSON); err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal([]byte(storedJSON), &stored); err != nil || len(stored.Diagnostics.Records) != 1 {
-		t.Fatalf("stored diagnostics retained historical records: %s, %v", storedJSON, err)
+	storedState, stored := readDiagnosticFixtureState(t, f, r.binding.RunnerID)
+	if stored.Diagnostics == nil || len(stored.Diagnostics.Records) != 1 {
+		t.Fatalf("stored diagnostics retained historical records: %+v", stored)
 	}
 	t.Run("expires after preparation", func(t *testing.T) {
-		originalClock := f.service.database.now
-		defer func() { f.service.database.now = originalClock }()
-		received := now
-		f.service.database.now = func() time.Time { return received }
-		view.Diagnostics.Records[1].LeaseExpiresAt = now.Add(time.Second)
+		preparedAt := f.service.config.Clock()
+		view.Diagnostics.ObservedAt = view.Diagnostics.ObservedAt.Add(time.Second)
+		view.Diagnostics.Records[1].LeaseExpiresAt = preparedAt.Add(time.Second)
 		defer func() { view.Diagnostics.Records[1].LeaseExpiresAt = now.Add(-time.Hour) }()
 		view.Paused = true
-		advanced := false
-		timing := &requestTiming{trace: func(query string, _ []driver.NamedValue) {
-			if strings.HasPrefix(query, "SELECT r.routing_facts_ready,CASE WHEN r.routing_facts_ready IS NULL OR c.runner_id IS NOT NULL THEN r.routing_settings_json END") {
-				received = now.Add(3 * time.Second)
-				advanced = true
-			}
-		}}
+		var prepared, advanced atomic.Bool
+		timed := func(ctx context.Context) context.Context {
+			return postgres.WithTransactionTiming(ctx, nil, func(_ time.Time, query string) {
+				if strings.HasPrefix(query, "SELECT request_id,request_operation,") {
+					prepared.Store(true)
+				}
+				if query == "COMMIT" && prepared.Load() && advanced.CompareAndSwap(false, true) {
+					clock.Store(preparedAt.Add(3 * time.Second).UnixNano())
+				}
+			})
+		}
 		request := newHubAPIRequest(t, http.MethodPost, f.base+"/machines/"+string(r.binding.MachineID)+"/heartbeat", r.redemption.Credential, map[string]any{"display_name": "runner", "capacity": 2, "version": "rolling.current", "protocol_major": 2, "backend_isolation": r.redemption.BackendIsolation, "project_configuration": view})
 		response := httptest.NewRecorder()
-		f.service.Handler().ServeHTTP(response, request.WithContext(withRequestTiming(request.Context(), timing)))
+		f.service.Handler().ServeHTTP(response, request.WithContext(timed(request.Context())))
 		requireNativeStatus(t, response, http.StatusOK)
-		if !advanced {
+		if !advanced.Load() {
 			t.Fatal("clock did not advance after preparation")
 		}
-		var raw, digest string
-		if err := f.service.database.reader.QueryRowContext(t.Context(), `SELECT json_extract(r.project_configuration_json, ?), o.snapshot_digest
-FROM runner_identities r JOIN runner_project_observations o ON o.runner_id = r.id AND o.organization_id = r.organization_id
-WHERE r.id = ? AND o.project_id = ?`, "$."+jsonPathKey(view.ProjectID), r.binding.RunnerID, view.ProjectID).Scan(&raw, &digest); err != nil {
-			t.Fatal(err)
-		}
-		var snapshot runnerauth.ProjectConfiguration
-		if err := json.Unmarshal([]byte(raw), &snapshot); err != nil {
-			t.Fatal(err)
-		}
+		state, snapshot := readDiagnosticFixtureState(t, f, r.binding.RunnerID)
 		if snapshot.Diagnostics == nil || len(snapshot.Diagnostics.Records) != 1 || snapshot.Diagnostics.Records[0].Key != "local:5" {
-			t.Fatalf("stored diagnostics retained expired record: %s", raw)
+			t.Fatalf("stored diagnostics retained expired record: %+v", snapshot)
 		}
 		if !snapshot.Paused {
 			t.Fatal("stored configuration lost simultaneous pause change")
 		}
-		projected, err := readRunnerBoardProjection(t.Context(), f.service.database.reader, nativeScope{organization: f.project.OrganizationID, project: f.project.ID}, r.binding.RunnerID, "wi_unmatched")
-		if err != nil || projected.Diagnostics == nil || len(projected.Diagnostics.Records) != 1 || projected.Diagnostics.Records[0].Key != "local:5" {
-			t.Fatalf("typed diagnostics disagree with stored snapshot: %+v %v", projected.Diagnostics, err)
+		response = performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/runner-diagnostics?runner_id="+r.binding.RunnerID+"&issue_id=wi_unmatched", r.redemption.Credential, nil)
+		requireNativeStatus(t, response, http.StatusOK)
+		var projected runnerauth.DiagnosticPage
+		decodeHubResponse(t, response, &projected)
+		if len(projected.Records) != 1 || projected.Records[0].Key != "local:5" {
+			t.Fatalf("typed diagnostics disagree with stored snapshot: %+v", projected)
 		}
-		var expired int
-		if err := f.service.database.reader.QueryRowContext(t.Context(), `SELECT count(*) FROM runner_project_diagnostic_attempts WHERE organization_id=? AND runner_id=? AND project_id=? AND record_key<>?`, f.project.OrganizationID, r.binding.RunnerID, f.project.ID, "local:5").Scan(&expired); err != nil || expired != 0 {
-			t.Fatalf("typed diagnostics retained expired records: %d %v", expired, err)
+		if len(state.Attempts) != 1 || state.Attempts[0].RecordKey != "local:5" {
+			t.Fatalf("typed diagnostics retained expired records: %+v", state.Attempts)
 		}
+		digest := state.Observation.SnapshotDigest
 		wantDigest, err := projectConfigurationDigest(snapshot)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if digest != wantDigest {
 			t.Fatalf("stored digest = %s, want pruned snapshot digest %s", digest, wantDigest)
+		}
+	})
+	t.Run("same-time conflicting report keeps the stored observation", func(t *testing.T) {
+		other := newNativeFixture(t, f.service, f.project.OrganizationID+"_second", "second diagnostics")
+		otherRunner := prepareRunner(t, other, runnerauth.Read, runnerauth.Heartbeat)
+		otherRunner.enroll(t)
+		heartbeat := func(runner runnerFixture, base string, report runnerauth.ProjectConfiguration) *httptest.ResponseRecorder {
+			return performHubAPIRequest(t, f.service, http.MethodPost, base+"/machines/"+string(runner.binding.MachineID)+"/heartbeat", runner.redemption.Credential, map[string]any{"display_name": "runner", "capacity": 2, "version": "rolling.current", "protocol_major": 2, "backend_isolation": runner.redemption.BackendIsolation, "project_configuration": report})
+		}
+		clone := func(report runnerauth.ProjectConfiguration) runnerauth.ProjectConfiguration {
+			raw, err := json.Marshal(report)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var copied runnerauth.ProjectConfiguration
+			if err := json.Unmarshal(raw, &copied); err != nil {
+				t.Fatal(err)
+			}
+			return copied
+		}
+		otherView := clone(view)
+		otherView.ProjectID = string(other.project.ID)
+		requireNativeStatus(t, heartbeat(otherRunner, other.base, otherView), http.StatusOK)
+		beforeState, before := readDiagnosticFixtureState(t, f, r.binding.RunnerID)
+		otherBefore, _ := readDiagnosticFixtureState(t, other, otherRunner.binding.RunnerID)
+		conflicting := clone(view)
+		conflicting.Diagnostics.Admissions[0].Predicate = "conflicting_same_time"
+		clock.Add(int64(time.Second))
+		otherView.Diagnostics.ObservedAt = otherView.Diagnostics.ObservedAt.Add(time.Second)
+		responses := make(chan *httptest.ResponseRecorder, 3)
+		var reports sync.WaitGroup
+		for range 2 {
+			reports.Go(func() { responses <- heartbeat(r, f.base, conflicting) })
+		}
+		reports.Go(func() { responses <- heartbeat(otherRunner, other.base, otherView) })
+		reports.Wait()
+		close(responses)
+		conflicts := 0
+		for response := range responses {
+			if response.Code == http.StatusConflict && strings.Contains(response.Body.String(), `"code":"revision_conflict"`) {
+				conflicts++
+				continue
+			}
+			requireNativeStatus(t, response, http.StatusOK)
+		}
+		if conflicts != 2 {
+			t.Fatalf("same-time conflicting reports answered %d typed conflicts, want 2", conflicts)
+		}
+		afterState, after := readDiagnosticFixtureState(t, f, r.binding.RunnerID)
+		if !reflect.DeepEqual(afterState.Observation, beforeState.Observation) || !reflect.DeepEqual(afterState.Attempts, beforeState.Attempts) || afterState.Command.Observation != beforeState.Command.Observation || !reflect.DeepEqual(after.Diagnostics, before.Diagnostics) {
+			t.Fatalf("conflicting report changed the stored observation: before=%+v after=%+v", beforeState.Observation, afterState.Observation)
+		}
+		if otherAfter, _ := readDiagnosticFixtureState(t, other, otherRunner.binding.RunnerID); otherAfter.Observation.DiagnosticsAt == nil || otherBefore.Observation.DiagnosticsAt == nil || !otherAfter.Observation.DiagnosticsAt.After(*otherBefore.Observation.DiagnosticsAt) || !otherAfter.Observation.ObservedAt.After(otherBefore.Observation.ObservedAt) {
+			t.Fatalf("other organization's newer report was not stored: before=%+v after=%+v", otherBefore.Observation, otherAfter.Observation)
+		}
+		clock.Add(int64(time.Second))
+		requireNativeStatus(t, heartbeat(r, f.base, view), http.StatusOK)
+		if replayState, _ := readDiagnosticFixtureState(t, f, r.binding.RunnerID); replayState.Observation.SnapshotDigest != beforeState.Observation.SnapshotDigest {
+			t.Fatalf("identical replay changed the snapshot digest: before=%s after=%s", beforeState.Observation.SnapshotDigest, replayState.Observation.SnapshotDigest)
 		}
 	})
 	for _, runtimeFresh := range []bool{true, true, false} {
@@ -251,29 +229,39 @@ WHERE r.id = ? AND o.project_id = ?`, "$."+jsonPathKey(view.ProjectID), r.bindin
 		if runtimeFresh {
 			view.Diagnostics.RuntimeObservedAt = view.Diagnostics.ObservedAt
 		}
-		received := f.service.config.now()
-		updates := 0
-		timing := &requestTiming{trace: func(query string, _ []driver.NamedValue) {
-			if strings.HasPrefix(query, "UPDATE runner_identities") && strings.Contains(query, "project_configuration_json") {
-				updates++
-			}
-		}}
+		clock.Add(int64(time.Second))
+		received := f.service.config.Clock()
+		beforeState, _ := readDiagnosticFixtureState(t, f, r.binding.RunnerID)
+		var traceMu sync.Mutex
+		statements, payloadUpdates := 0, 0
+		timed := func(ctx context.Context) context.Context {
+			return postgres.WithTransactionTiming(ctx, nil, func(_ time.Time, query string) {
+				traceMu.Lock()
+				defer traceMu.Unlock()
+				statements++
+				query = strings.ToUpper(strings.TrimSpace(query))
+				for strings.HasPrefix(query, "--") {
+					_, query, _ = strings.Cut(query, "\n")
+					query = strings.TrimSpace(query)
+				}
+				if strings.HasPrefix(query, "UPDATE RUNNER_PROJECT_CONFIGURATIONS") && strings.Contains(strings.SplitN(query, "WHERE", 2)[0], "PAYLOAD_OBJECT_KEY=") {
+					payloadUpdates++
+				}
+			})
+		}
 		request := newHubAPIRequest(t, http.MethodPost, f.base+"/machines/"+string(r.binding.MachineID)+"/heartbeat", r.redemption.Credential, map[string]any{"display_name": "runner", "capacity": 2, "version": "rolling.current", "protocol_major": 2, "backend_isolation": r.redemption.BackendIsolation, "project_configuration": view})
 		response := httptest.NewRecorder()
-		f.service.Handler().ServeHTTP(response, request.WithContext(withRequestTiming(request.Context(), timing)))
+		f.service.Handler().ServeHTTP(response, request.WithContext(timed(request.Context())))
 		requireNativeStatus(t, response, http.StatusOK)
-		if updates != 0 {
-			t.Fatalf("configuration updates = %d, want 0", updates)
+		traceMu.Lock()
+		observedStatements, observedPayloadUpdates := statements, payloadUpdates
+		traceMu.Unlock()
+		if observedStatements == 0 || observedPayloadUpdates != 0 {
+			t.Fatalf("configuration trace: statements=%d, payload updates=%d, want observed statements and 0 payload updates", observedStatements, observedPayloadUpdates)
 		}
-		if err := f.service.database.reader.QueryRowContext(t.Context(), "SELECT json_extract(project_configuration_json, ?) FROM runner_identities WHERE id = ?", "$."+jsonPathKey(view.ProjectID), r.binding.RunnerID).Scan(&storedJSON); err != nil {
-			t.Fatal(err)
-		}
-		stored = runnerauth.ProjectConfiguration{}
-		if err := json.Unmarshal([]byte(storedJSON), &stored); err != nil {
-			t.Fatal(err)
-		}
-		if err := overlayProjectConfigurationObservation(t.Context(), f.service.database.reader, nativeScope{organization: f.project.OrganizationID, project: f.project.ID}, r.binding.RunnerID, &stored); err != nil {
-			t.Fatal(err)
+		storedState, stored = readDiagnosticFixtureState(t, f, r.binding.RunnerID)
+		if storedState.Configuration.PayloadObjectKey != beforeState.Configuration.PayloadObjectKey || storedState.Configuration.PayloadSHA256 != beforeState.Configuration.PayloadSHA256 || storedState.Command.Observation != beforeState.Command.Observation {
+			t.Fatal("telemetry-only heartbeat rewrote configuration payload")
 		}
 		if stored.ObservedAt.Before(received) || !stored.Diagnostics.ObservedAt.Equal(view.Diagnostics.ObservedAt) || !stored.Diagnostics.RuntimeObservedAt.Equal(view.Diagnostics.RuntimeObservedAt) {
 			t.Fatalf("stored freshness = %+v", stored)
@@ -287,7 +275,10 @@ WHERE r.id = ? AND o.project_id = ?`, "$."+jsonPathKey(view.ProjectID), r.bindin
 		}
 	}
 	contexts := make(chan context.Context, 1)
-	f.service.echo.GET("/api/v2/organizations/:organization/diagnostic-context-test", func(c echo.Context) error { contexts <- c.Request().Context(); return c.NoContent(http.StatusOK) }, f.service.operatorAuthority)
+	f.service.echo.GET("/api/v2/organizations/:organization/diagnostic-context-test", func(c echo.Context) error {
+		contexts <- context.WithoutCancel(c.Request().Context())
+		return c.NoContent(http.StatusOK)
+	}, f.service.operatorAuthority)
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, r.base+"/diagnostic-context-test", testHubAdminToken, nil), http.StatusOK)
 	ctx := operatortool.BindConnection(<-contexts, "diagnostic-test", "fixture")
 	executor := hubProjectExecutor{f.service}
@@ -336,6 +327,7 @@ WHERE r.id = ? AND o.project_id = ?`, "$."+jsonPathKey(view.ProjectID), r.bindin
 	post()
 	second := prepareRunner(t, f, runnerauth.Read, runnerauth.Heartbeat, runnerauth.Claim)
 	second.enroll(t)
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(second.binding.MachineID)+"/heartbeat", second.redemption.Credential, map[string]any{"display_name": "runner", "capacity": 2, "version": "rolling.current", "protocol_major": 2, "backend_isolation": second.redemption.BackendIsolation, "project_configuration": view}), http.StatusOK)
 	ambiguous := performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/runner-diagnostics?issue_id=wi_unmatched&limit=20", r.redemption.Credential, nil)
 	failure := requireNativeCode(t, ambiguous, http.StatusUnprocessableEntity, "invalid_request")
 	if failure.Message != "Multiple runners report this project; select runner_id" {
@@ -430,10 +422,10 @@ WHERE r.id = ? AND o.project_id = ?`, "$."+jsonPathKey(view.ProjectID), r.bindin
 		})
 	}
 	var versions, published int
-	if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM change_versions WHERE change_id=?", change.ID).Scan(&versions); err != nil || versions != 0 {
+	if err := usagePostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM change_versions WHERE change_id=$1", change.ID).Scan(&versions); err != nil || versions != 0 {
 		t.Fatalf("rejected version was accepted: %d %v", versions, err)
 	}
-	if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM collaboration_events WHERE work_item_id=? AND type='change.version_published'", issue.WorkItemID).Scan(&published); err != nil || published != 0 {
+	if err := usagePostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM collaboration_events WHERE work_item_id=$1 AND type='change.version_published'", issue.WorkItemID).Scan(&published); err != nil || published != 0 {
 		t.Fatalf("rejected version fabricated history: %d %v", published, err)
 	}
 	response = performHubAPIRequest(t, f.service, http.MethodGet, changePath+"/"+change.ID, f.token, nil)
@@ -445,10 +437,7 @@ WHERE r.id = ? AND o.project_id = ?`, "$."+jsonPathKey(view.ProjectID), r.bindin
 	}
 	view.Diagnostics.Records[0] = original
 	post()
-	var before string
-	if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT project_configuration_json || routing_settings_json || cast(revision AS TEXT) || last_heartbeat_at FROM runner_identities WHERE id = ?", r.binding.RunnerID).Scan(&before); err != nil {
-		t.Fatal(err)
-	}
+	before, _ := readDiagnosticFixtureState(t, f, r.binding.RunnerID)
 	for range 2 {
 		page, err := call(ctx, args)
 		if err != nil || page.Status != "available" || len(page.Admissions) != 1 || page.NextCursor == "" {
@@ -461,9 +450,9 @@ WHERE r.id = ? AND o.project_id = ?`, "$."+jsonPathKey(view.ProjectID), r.bindin
 			t.Fatalf("next=%+v err=%v", page, err)
 		}
 	}
-	var after string
-	if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT project_configuration_json || routing_settings_json || cast(revision AS TEXT) || last_heartbeat_at FROM runner_identities WHERE id = ?", r.binding.RunnerID).Scan(&after); err != nil || before != after {
-		t.Fatalf("read mutated runner: %v", err)
+	after, _ := readDiagnosticFixtureState(t, f, r.binding.RunnerID)
+	if !reflect.DeepEqual(before, after) {
+		t.Fatal("read mutated runner configuration, identity or diagnostics")
 	}
 	connection := operatortool.CurrentConnection(ctx)
 	resolve := connection.Resolve
@@ -486,7 +475,7 @@ WHERE r.id = ? AND o.project_id = ?`, "$."+jsonPathKey(view.ProjectID), r.bindin
 	if err != nil || len(unknown.Records) != 1 || unknown.Records[0].LatestError != "[private error text omitted]" || unknown.Records[0].Unavailable["publication_rejection"] != "unavailable" {
 		t.Fatalf("unclassified rejection=%+v %v", unknown, err)
 	}
-	view.Diagnostics.ObservedAt = now.Add(-runnerauth.HeartbeatTimeout - time.Second)
+	clock.Add(int64(runnerauth.HeartbeatTimeout + time.Second))
 	post()
 	page, err := call(ctx, args)
 	if err != nil || page.Status != "stale" {
@@ -495,10 +484,19 @@ WHERE r.id = ? AND o.project_id = ?`, "$."+jsonPathKey(view.ProjectID), r.bindin
 	view.Diagnostics = nil
 	post()
 	page, err = call(ctx, args)
+	if err != nil || page.Status != "stale" || len(page.Admissions) != 1 {
+		t.Fatalf("report without diagnostics replaced the stored snapshot=%+v %v", page, err)
+	}
+	older := prepareRunner(t, f, runnerauth.Read, runnerauth.Heartbeat)
+	older.enroll(t)
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(older.binding.MachineID)+"/heartbeat", older.redemption.Credential, map[string]any{"display_name": "runner", "capacity": 2, "version": "rolling.current", "protocol_major": 2, "backend_isolation": older.redemption.BackendIsolation, "project_configuration": view}), http.StatusOK)
+	olderArgs := args
+	olderArgs.RunnerID = older.binding.RunnerID
+	page, err = call(ctx, olderArgs)
 	if err != nil || page.Status != "unavailable" || page.Unavailable["snapshot"] == "" {
 		t.Fatalf("older=%+v %v", page, err)
 	}
-	if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE runner_identities SET last_heartbeat_at = ? WHERE id = ?", formatHubTime(now.Add(-runnerauth.HeartbeatTimeout-time.Minute)), r.binding.RunnerID); err != nil {
+	if _, err := usagePostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE runner_identities SET last_heartbeat_at = $1 WHERE runner_id = $2 AND organization_id=$3", now.Add(-runnerauth.HeartbeatTimeout-time.Minute), r.binding.RunnerID, f.project.OrganizationID); err != nil {
 		t.Fatal(err)
 	}
 	page, err = call(ctx, args)
@@ -508,7 +506,7 @@ WHERE r.id = ? AND o.project_id = ?`, "$."+jsonPathKey(view.ProjectID), r.bindin
 	foreign := newNativeFixture(t, f.service, f.project.OrganizationID, "foreign-diagnostics")
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, foreign.base+"/runner-diagnostics", foreign.token, nil), http.StatusOK)
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, foreign.base+"/runner-diagnostics", r.redemption.Credential, nil), http.StatusNotFound)
-	if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE api_tokens SET revoked_at = ? WHERE id = ?", formatHubTime(now), r.binding.RunnerID); err != nil {
+	if _, err := usagePostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE api_tokens SET revoked_at = $1 WHERE id = (SELECT token_id FROM runner_identities WHERE runner_id=$2 AND organization_id=$3)", now, r.binding.RunnerID, f.project.OrganizationID); err != nil {
 		t.Fatal(err)
 	}
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/runner-diagnostics?runner_id="+r.binding.RunnerID, r.redemption.Credential, nil), http.StatusUnauthorized)
@@ -517,50 +515,45 @@ WHERE r.id = ? AND o.project_id = ?`, "$."+jsonPathKey(view.ProjectID), r.bindin
 	}
 }
 
-func TestRunnerProjectDiagnosticsIsolationPlatform(t *testing.T) {
-	for _, test := range []struct {
-		name, goos, tier string
-		unsupported      bool
-		misreported      bool
-	}{
-		{"windows sandbox", "windows", isolation.Sandbox, true, false},
-		{"windows sandbox misreported", "windows", isolation.Sandbox, true, true},
-		{"windows full access", "windows", isolation.NativeTrusted, false, false},
-		{"darwin sandbox", "darwin", isolation.Sandbox, false, false},
-		{"linux sandbox", "linux", isolation.Sandbox, false, false},
-		{"legacy unspecified platform", "", isolation.Sandbox, false, false},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			f := newDefaultNativeFixture(t, Config{})
-			r := prepareRunner(t, f, runnerauth.Read, runnerauth.Heartbeat, runnerauth.Claim)
-			r.redemption.IsolationTier = test.tier
-			r.redemption.OS = test.goos
-			if test.goos == "windows" {
-				r.redemption.BackendIsolation = isolation.Report{"codex": {isolation.NativeTrusted}}
-			}
-			if test.misreported {
-				r.redemption.BackendIsolation = isolation.Report{"codex": {isolation.NativeTrusted, isolation.Sandbox}}
-			}
-			r.enroll(t)
-			response := performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/runner-diagnostics?runner_id="+r.binding.RunnerID, r.redemption.Credential, nil)
-			requireNativeStatus(t, response, http.StatusOK)
-			var page runnerauth.DiagnosticPage
-			decodeHubResponse(t, response, &page)
-			reason := page.Unavailable["isolation_tier"]
-			if test.unsupported {
-				if !strings.Contains(reason, "sandbox is unavailable on this platform") || !strings.Contains(reason, "native-trusted") {
-					t.Fatalf("diagnostics omitted platform reason: %+v", page)
-				}
-			} else if reason != "" {
-				t.Fatalf("supported platform tier reported unavailable: %+v", page)
-			}
-			issue := f.create(t, "queued")
-			claim := tracker.NativeClaim{PolicyID: hubTestPolicy().ID, WorkItemID: issue.WorkItemID, MachineID: r.binding.MachineID, SessionID: "claim", TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration"}}
-			want := http.StatusOK
-			if test.unsupported {
-				want = http.StatusConflict
-			}
-			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, claim), want)
-		})
+type diagnosticFixtureState struct {
+	Identity      runnerstore.Identity
+	Configuration postgres.ConfigurationProject
+	Command       postgres.ConfigurationCommand
+	Observation   runnerstore.ProjectObservation
+	Attempts      []runnerstore.ProjectDiagnosticAttempt
+}
+
+func readDiagnosticFixtureState(t *testing.T, f nativeFixture, runnerID string) (diagnosticFixtureState, runnerauth.ProjectConfiguration) {
+	t.Helper()
+	var state diagnosticFixtureState
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+		var err error
+		state.Identity, err = reader.RunnerIdentity(t.Context(), runnerID)
+		if err != nil {
+			return err
+		}
+		owner := reader.(postgres.ConfigurationReader)
+		state.Configuration, err = owner.ConfigurationProject(t.Context(), runnerID, f.project.ID)
+		if err != nil {
+			return err
+		}
+		state.Command, err = owner.ConfigurationCommand(t.Context(), runnerID, f.project.ID)
+		if err != nil {
+			return err
+		}
+		state.Observation, state.Attempts, err = reader.RunnerProjectObservation(t.Context(), runnerID, f.project.ID, "")
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
+	var reported runnerauth.ProjectConfiguration
+	if state.Command.Observation.Key == "" {
+		t.Fatal("runner configuration observation payload missing")
+	}
+	if err := f.service.readConfigurationPayload(t.Context(), f.project.OrganizationID, state.Command.Observation, &reported); err != nil {
+		t.Fatal(err)
+	}
+	reported.ObservedAt = state.Observation.ObservedAt
+	reported.Diagnostics = state.Observation.Diagnostics
+	return state, reported
 }

@@ -33,16 +33,16 @@ func TestInitBillingObservation(t *testing.T) {
 func TestNativeClaudeBilling(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name, raw, want string
-		fails           bool
+		name, raw, want, wantLabel string
+		fails                      bool
 	}{
-		{"subscription", `{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"none","email":"private@example.com"}`, "subscription", false},
-		{"oauth token", `{"loggedIn":true,"authMethod":"oauth_token"}`, "subscription", false},
-		{"key overrides login", `{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"ANTHROPIC_API_KEY"}`, "api_key", false},
-		{"third party", `{"loggedIn":true,"authMethod":"third_party"}`, "api_key", false},
-		{"not signed in", `{"loggedIn":false,"authMethod":"none"}`, "unknown", false},
-		{"old client", `{}`, "unknown", false},
-		{"invalid", `private@example.com`, "unknown", true},
+		{"subscription", `{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"none","email":"private@example.com"}`, "subscription", "private@example.com", false},
+		{"oauth token", `{"loggedIn":true,"authMethod":"oauth_token"}`, "subscription", "", false},
+		{"key overrides login", `{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"ANTHROPIC_API_KEY","email":"operator@example.com"}`, "api_key", "operator@example.com", false},
+		{"third party", `{"loggedIn":true,"authMethod":"third_party"}`, "api_key", "", false},
+		{"not signed in", `{"loggedIn":false,"authMethod":"none","email":"private@example.com"}`, "unknown", "", false},
+		{"old client", `{}`, "unknown", "", false},
+		{"invalid", `private@example.com`, "unknown", "", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "status.json")
@@ -56,6 +56,10 @@ func TestNativeClaudeBilling(t *testing.T) {
 			got, err := backend.BillingBasis(t.Context(), runner.AgentProcessRequest{})
 			if got != test.want || (err != nil) != test.fails {
 				t.Fatalf("billing = %q, err = %v, want %q", got, err, test.want)
+			}
+			info, err := backend.AccountInfo(t.Context(), runner.AgentProcessRequest{})
+			if info.Billing != test.want || info.AccountLabel != test.wantLabel || (err != nil) != test.fails {
+				t.Fatalf("account info = %+v, err = %v, want (%q, %q)", info, err, test.want, test.wantLabel)
 			}
 			if err != nil && strings.Contains(err.Error(), "private@example.com") {
 				t.Fatal("native content leaked into error")

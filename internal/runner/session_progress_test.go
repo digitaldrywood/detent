@@ -3,7 +3,6 @@ package runner
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -12,65 +11,50 @@ import (
 )
 
 func TestSessionProgressResume(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 	at := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
-	path := filepath.Join(t.TempDir(), "progress.db")
-	db, err := store.Open(t.Context(), store.Config{Path: path})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	sessionID, err := db.StartSession(t.Context(), store.SessionStart{StartedAt: at})
+	owner := newNativeSessionOwner(runnerTestPolicy())
+	sessions := owner.client("attempt_first")
+	sessionID, err := sessions.StartSession(t.Context(), store.SessionStart{StartedAt: at})
 	if err != nil {
 		t.Fatal(err)
 	}
 	snapshot := sessionProgressSnapshot{LocalProgress: &workspace.LocalProgress{HeadSHA: "first", CommitFingerprint: "first-patch"}}
-	runner := &Runner{store: db}
-	controller := &sessionBrakeController{lastProgressAt: at, journal: runner.sessionProgressJournal(sessionID, 0)}
-	if err := controller.observeSnapshotLocked(t.Context(), snapshot, at); err != nil {
+	runner := &Runner{store: sessions}
+	controller := &sessionProgressRecorder{lastProgressAt: at, journal: runner.sessionProgressJournal(sessionID, 0)}
+	if err := controller.observeSnapshot(t.Context(), snapshot, at); err != nil {
 		t.Fatal(err)
 	}
 	snapshot.LocalProgress = &workspace.LocalProgress{HeadSHA: "second", CommitFingerprint: "second-patch"}
-	if err := controller.observeSnapshotLocked(t.Context(), snapshot, at.Add(time.Minute)); err != nil {
+	if err := controller.observeSnapshot(t.Context(), snapshot, at.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	db, err = store.Open(t.Context(), store.Config{Path: path})
-	if err != nil {
-		t.Fatal(err)
-	}
-	runner.store = db
+	sessions = owner.client("attempt_restarted")
+	runner.store = sessions
 	for _, name := range []string{"restart same session", "resume new session", "resume again"} {
 		t.Run(name, func(t *testing.T) {
 			resumeID := int64(0)
 			if name != "restart same session" {
 				resumeID = sessionID
-				sessionID, err = db.StartSession(t.Context(), store.SessionStart{StartedAt: at.Add(2 * time.Minute), ResumedFromSessionID: resumeID})
+				sessionID, err = sessions.StartSession(t.Context(), store.SessionStart{StartedAt: at.Add(2 * time.Minute), ResumedFromSessionID: resumeID})
 				if err != nil {
 					t.Fatal(err)
 				}
 			}
-			ctx, cancel := context.WithCancelCause(t.Context())
-			defer cancel(nil)
-			controller = &sessionBrakeController{
-				startedAt: at.Add(2 * time.Minute), lastProgressAt: at.Add(2 * time.Minute),
-				journal: runner.sessionProgressJournal(sessionID, resumeID), cancelSession: cancel,
-				probe: func(context.Context) (sessionProgressSnapshot, error) { return snapshot, nil },
-				now:   func() time.Time { return at.Add(2 * time.Minute) },
+
+			controller = &sessionProgressRecorder{
+				lastProgressAt: at.Add(2 * time.Minute),
+				journal:        runner.sessionProgressJournal(sessionID, resumeID),
+				probe:          func(context.Context) (sessionProgressSnapshot, error) { return snapshot, nil },
+				now:            func() time.Time { return at.Add(2 * time.Minute) },
 			}
-			controller.refreshSnapshot(ctx)
-			if controller.breach != nil || !controller.lastProgressAt.Equal(at.Add(time.Minute)) {
-				t.Fatalf("restart recredited same head: last=%v breach=%v", controller.lastProgressAt, controller.breach)
+			controller.refreshSnapshot(t.Context())
+			if !controller.lastProgressAt.Equal(at.Add(time.Minute)) {
+				t.Fatalf("restart recredited same head: last=%v", controller.lastProgressAt)
 			}
-			got, err := db.(store.SessionProgressStore).SessionProgress(t.Context(), sessionID)
+			got, err := sessions.SessionProgress(t.Context(), sessionID)
 			if err != nil || got.HeadSHA != "second" || !got.LastProgressAt.Equal(at.Add(time.Minute)) {
-				t.Fatalf("durable progress = %+v, %v", got, err)
+				t.Fatalf("Hub session progress = %+v, %v", got, err)
 			}
 		})
 	}
@@ -99,16 +83,15 @@ func TestSessionProgressObservationFailures(t *testing.T) {
 				observation := sessionProgressObservation(initial, at)
 				memory.progress = &observation
 			}
-			ctx, cancel := context.WithCancelCause(t.Context())
-			defer cancel(nil)
-			controller := &sessionBrakeController{
-				startedAt: at, lastProgressAt: at, cancelSession: cancel,
-				journal: &sessionProgressJournal{store: memory, sessionID: 1},
-				probe:   func(context.Context) (sessionProgressSnapshot, error) { return changed, tt.probeErr },
-				now:     func() time.Time { return at.Add(time.Minute) },
+
+			controller := &sessionProgressRecorder{
+				lastProgressAt: at,
+				journal:        &sessionProgressJournal{store: memory, sessionID: 1},
+				probe:          func(context.Context) (sessionProgressSnapshot, error) { return changed, tt.probeErr },
+				now:            func() time.Time { return at.Add(time.Minute) },
 			}
-			controller.refreshSnapshot(ctx)
-			if controller.breach != nil || !controller.lastProgressAt.Equal(at) {
+			controller.refreshSnapshot(t.Context())
+			if !controller.lastProgressAt.Equal(at) {
 				t.Fatalf("failed read/write extended clock or canceled session: %+v", controller)
 			}
 		})

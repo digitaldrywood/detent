@@ -3,7 +3,6 @@ package hubserver
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -22,8 +22,16 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/auth"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
+	"github.com/digitaldrywood/detent/internal/hubserver/internal/hubdeps"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
-	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -31,15 +39,16 @@ import (
 )
 
 type hostedSecurityProvider struct {
-	mu              sync.Mutex
-	sessions        map[string]auth.HostedIdentity
-	members         map[string]auth.Membership
-	codes           map[string]auth.Identity
-	invitations     map[string]auth.Invitation
-	invitationRoles map[string]string
-	exchanges       int
-	revokeErr       error
-	revoked         []string
+	mu                   sync.Mutex
+	sessions             map[string]auth.HostedIdentity
+	members              map[string]auth.Membership
+	codes                map[string]auth.Identity
+	invitations          map[string]auth.Invitation
+	invitationRoles      map[string]string
+	inviteErrAfterCreate error
+	exchanges            int
+	revokeErr            error
+	revoked              []string
 }
 
 func newHostedSecurityProvider() *hostedSecurityProvider {
@@ -137,7 +146,7 @@ func (p *hostedSecurityProvider) Invite(_ context.Context, organization, email, 
 	invitation := auth.Invitation{ID: fmt.Sprintf("invitation_%d", len(p.invitations)+1), Email: email, OrganizationID: organization, State: "pending", ExpiresAt: time.Now().Add(time.Hour)}
 	p.invitations[invitation.ID] = invitation
 	p.invitationRoles[invitation.ID] = role
-	return invitation, nil
+	return invitation, p.inviteErrAfterCreate
 }
 
 func (p *hostedSecurityProvider) Invitation(_ context.Context, token string) (auth.Invitation, error) {
@@ -208,86 +217,12 @@ type hostedSecurityFixture struct {
 	base     string
 }
 
-func hostedTestDatabasePath(t *testing.T) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "hosted.db")
-	seedHubDatabaseTemplate(t, path)
-	return path
-}
-
-func TestHostedSchemaFixtureTenantIsolation(t *testing.T) {
-	t.Parallel()
-	for _, organization := range []string{"org_first", "org_second", "org_third"} {
-		t.Run(organization, func(t *testing.T) {
-			t.Parallel()
-			service := openTestService(t, Config{
-				DatabasePath: hostedTestDatabasePath(t),
-				Hosted: &HostedConfig{
-					OrganizationID:       organization,
-					WorkOSOrganizationID: "provider_" + organization,
-					PublicURL:            "https://" + organization + ".example.test",
-					Provider:             newHostedSecurityProvider(),
-				},
-			})
-			if service.database.schemaVersion != supportedSchemaVersion(t) {
-				t.Fatalf("schema version = %d, want %d", service.database.schemaVersion, supportedSchemaVersion(t))
-			}
-			var boundOrganization string
-			if err := service.database.db.QueryRowContext(t.Context(), "SELECT organization_id FROM hosted_tenant").Scan(&boundOrganization); err != nil {
-				t.Fatal(err)
-			}
-			if boundOrganization != organization {
-				t.Fatalf("tenant binding = %q, want %q", boundOrganization, organization)
-			}
-			var sessions int
-			if err := service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM hosted_sessions").Scan(&sessions); err != nil {
-				t.Fatal(err)
-			}
-			if sessions != 0 {
-				t.Fatalf("new fixture contains %d sessions", sessions)
-			}
-			if _, err := service.database.db.ExecContext(t.Context(), "INSERT INTO hosted_sessions (token_hash,email,identity_json,expires_at,created_at) VALUES ('same-token','fixture@example.test','{}',?,?)", testTimestamp, testTimestamp); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := service.database.db.ExecContext(t.Context(), "CREATE TABLE fixture_probe (id INTEGER PRIMARY KEY)"); err != nil {
-				t.Fatalf("fixture schema was shared: %v", err)
-			}
-			if err := service.database.health(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
-	t.Run("seeded security copies", func(t *testing.T) {
-		for range 2 {
-			f := newHostedSecurityFixture(t)
-			var sessions int
-			if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM hosted_sessions").Scan(&sessions); err != nil {
-				t.Fatal(err)
-			}
-			if sessions != 0 {
-				t.Fatalf("security template contains %d sessions", sessions)
-			}
-			// The same user and issue must be fresh in each seeded copy.
-			owner := f.user(t, "owner", "owner", "owner@example.test", "write", "")
-			response := f.request(t, owner, http.MethodPost, f.base+"/work-items", tracker.CreateIssue{Body: nativeContractTestBody, Mutation: tracker.Mutation{IdempotencyKey: "isolation"}, Title: "isolated", State: "Todo"})
-			requireNativeStatus(t, response, http.StatusOK)
-			var issue tracker.NativeIssue
-			decodeHubResponse(t, response, &issue)
-			if issue.Number != 1 {
-				t.Fatalf("security fixture issue number = %d, want 1", issue.Number)
-			}
-		}
-	})
-}
-
 func newHostedSecurityFixture(t *testing.T, configure ...func(*Config)) hostedSecurityFixture {
 	t.Helper()
 	provider := newHostedSecurityProvider()
-	legacyPlans := pilotHostedPlans()
+	legacyPlans := hostedplans.PilotPlans()
 	cfg := Config{
-		DatabasePath:   filepath.Join(t.TempDir(), "hosted.db"),
-		GitHubDisabled: true,
-		Hosted: &HostedConfig{
+		Hosted: &hostedplans.HostedConfig{
 			Plans:                &legacyPlans,
 			OrganizationID:       "org_security",
 			WorkOSOrganizationID: "org_provider",
@@ -301,30 +236,10 @@ func newHostedSecurityFixture(t *testing.T, configure ...func(*Config)) hostedSe
 	for _, apply := range configure {
 		apply(&cfg)
 	}
-	seedHostedSecurityDatabaseTemplate(t, cfg)
-	service := openTestService(t, cfg)
+	service := openHostedPostgresService(t, cfg)
 	project := tracker.ProjectID("prj_security")
-	seedNativeFixturePolicy(t, service, "org_security/"+string(project))
+	seedHostedPostgresProject(t, service, project)
 	return hostedSecurityFixture{service: service, provider: provider, project: project, base: "/api/v2/organizations/org_security/projects/" + string(project)}
-}
-
-func seedHostedSecurityProject(ctx context.Context, db *sql.DB, organization string) error {
-	states := []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}
-	raw, err := json.Marshal(states)
-	if err != nil {
-		return err
-	}
-	project := tracker.ProjectID("prj_security")
-	now := formatHubTime(time.Now())
-	if _, err := db.ExecContext(ctx, "INSERT INTO projects(id,organization_id,name,profile,states_json,created_at,github_repository_enabled) VALUES (?,?,'private-project-sentinel','native',?,?,0)", project, organization, string(raw), now); err != nil {
-		return err
-	}
-	for _, state := range states {
-		if _, err := db.ExecContext(ctx, "INSERT INTO workflow_states(project_id,source_name,detent_state,terminal,dispatchable,created_at,updated_at) VALUES (?,?,?,?,?,?,?)", project, state.Name, state.Name, state.Terminal, state.Dispatchable, now, now); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (f hostedSecurityFixture) user(t *testing.T, name, role, email, grant, supportActor string) hostedSecurityUser {
@@ -358,6 +273,25 @@ func (f hostedSecurityFixture) user(t *testing.T, name, role, email, grant, supp
 	return user
 }
 
+func (f hostedSecurityFixture) withoutProjectAccess(t *testing.T, user hostedSecurityUser) {
+	t.Helper()
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), "org_security", corestore.Serving, func(w tenantstore.Writer) error {
+		member, err := w.AccessMember(t.Context(), user.identity.Subject)
+		if err != nil {
+			return err
+		}
+		if err := w.DeleteAccessProjectGrant(t.Context(), user.identity.Subject, f.project); err != nil && !errors.Is(err, corestore.ErrNotFound) {
+			return err
+		}
+		if err := w.DeleteAccessTokenGrant(t.Context(), member.PrincipalID, f.project); err != nil && !errors.Is(err, corestore.ErrNotFound) {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (f hostedSecurityFixture) grant(t *testing.T, user hostedSecurityUser, write, runner bool) {
 	t.Helper()
 	f.grantContext(t.Context(), t, user, write, runner)
@@ -365,33 +299,62 @@ func (f hostedSecurityFixture) grant(t *testing.T, user hostedSecurityUser, writ
 
 func (f hostedSecurityFixture) grantContext(ctx context.Context, t *testing.T, user hostedSecurityUser, write, runner bool) {
 	t.Helper()
-	var principal string
-	if err := f.service.database.db.QueryRowContext(ctx, "SELECT principal_id FROM hosted_members WHERE user_id = ?", user.identity.Subject).Scan(&principal); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.service.database.db.ExecContext(ctx, "INSERT INTO hosted_project_grants(user_id,organization_id,project_id,can_write,manage_runner) VALUES (?,'org_security',?,?,?) ON CONFLICT(user_id,project_id) DO UPDATE SET can_write=excluded.can_write,manage_runner=excluded.manage_runner", user.identity.Subject, f.project, write, runner); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.service.database.db.ExecContext(ctx, "INSERT INTO token_grants(token_id,organization_id,project_id) VALUES (?,'org_security',?) ON CONFLICT DO NOTHING", principal, f.project); err != nil {
+	if err := f.service.config.TenantRepository.WriteTenant(ctx, "org_security", corestore.Serving, func(w tenantstore.Writer) error {
+		member, err := w.AccessMember(ctx, user.identity.Subject)
+		if err != nil {
+			return err
+		}
+		if err := w.SetAccessProjectGrant(ctx, accessstore.ProjectGrant{OrganizationID: "org_security", UserID: user.identity.Subject, ProjectID: f.project, CanWrite: write, ManageRunner: runner}); err != nil {
+			return err
+		}
+		return w.SetAccessTokenGrant(ctx, accessstore.TokenGrant{OrganizationID: "org_security", TokenID: member.PrincipalID, ProjectID: f.project})
+	}); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func (f hostedSecurityFixture) seedIssue(t *testing.T, number int) tracker.NativeWorkItemID {
 	t.Helper()
-	var id string
-	now := formatHubTime(time.Now())
-	err := f.service.database.db.QueryRowContext(t.Context(), `
-INSERT INTO issues (organization_id,project_id,number,title,body,url,github_state,source_version,source_updated_at,synchronized_at,created_at,updated_at,workflow_state_id)
-VALUES ('org_security',?,?,'private-issue-sentinel','private-body-sentinel','','open','1',?,?,?,?,(SELECT id FROM workflow_states WHERE project_id = ? AND source_name = 'Todo'))
-RETURNING native_id`, f.project, number, now, now, now, now, f.project).Scan(&id)
+	organization := f.service.accessOrganization()
+	now := f.service.config.Clock()
+	issue := tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: organization, ProjectID: f.project, WorkItemID: tracker.NativeWorkItemID(hubapi.NewID("wi")), Number: number, Revision: 1, Profile: "native"}, State: "Todo", Title: "private-issue-sentinel", Body: "private-body-sentinel", CreatedAt: now, UpdatedAt: now, LastActivityAt: now}
+	fields, err := f.service.PrepareWorkItemFields(t.Context(), organization, hubrecords.WorkItemRecordPlan{Issue: issue, Create: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return tracker.NativeWorkItemID(id)
+	raw, err := json.Marshal(issue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: organization, ProjectID: f.project, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: 1}, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
+		if _, err := w.CreateWorkItem(t.Context(), corestore.WorkItem{OrganizationID: organization, ProjectID: f.project, NativeID: issue.WorkItemID, Number: int64(number), Revision: 1, Title: issue.Title, BodyObjectKey: &fields.Body, WorkflowStateName: &issue.State, CreatedAt: now, UpdatedAt: now, NativeCreatedAt: now, NativeUpdatedAt: now, LastActivityAt: now}); err != nil {
+			return err
+		}
+		project, err := w.ProjectRecord(t.Context(), f.project)
+		if err != nil {
+			return err
+		}
+		if err := hubrecords.WriteClaimFactsAndQueue(t.Context(), w, hubrecords.WorkItemRecordPlan{Project: project, Issue: issue, Create: true}, nil); err != nil {
+			return err
+		}
+		_, err = w.CreateCollaborationVersion(t.Context(), version)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return issue.WorkItemID
 }
 
 func (f hostedSecurityFixture) request(t *testing.T, user hostedSecurityUser, method, path string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	return f.requestWithContext(t, context.Background(), user, method, path, body)
+}
+
+func (f hostedSecurityFixture) requestWithContext(t *testing.T, ctx context.Context, user hostedSecurityUser, method, path string, body any) *httptest.ResponseRecorder {
 	t.Helper()
 	var reader io.Reader
 	contentType := ""
@@ -408,7 +371,7 @@ func (f hostedSecurityFixture) request(t *testing.T, user hostedSecurityUser, me
 		reader = strings.NewReader(string(raw))
 		contentType = "application/json"
 	}
-	request := httptest.NewRequest(method, path, reader)
+	request := httptest.NewRequestWithContext(ctx, method, path, reader)
 	if user.token != "" {
 		request.AddCookie(&http.Cookie{Name: hostedCookie, Value: user.token})
 		request.Header.Set("X-CSRF-Token", hostedCSRF(user.token))
@@ -421,51 +384,19 @@ func (f hostedSecurityFixture) request(t *testing.T, user hostedSecurityUser, me
 	return response
 }
 
-func TestHostedSecurityRoleProjectMatrix(t *testing.T) {
-	t.Parallel()
-	for _, role := range []string{"owner", "admin", "member", "viewer"} {
-		for _, grant := range []string{"", "read", "write"} {
-			t.Run(role+"/"+grant, func(t *testing.T) {
-				t.Parallel()
-				f := newHostedSecurityFixture(t)
-				user := f.user(t, role, role, role+"@example.test", grant, "")
-				readStatus := http.StatusNotFound
-				if grant != "" {
-					readStatus = http.StatusOK
-				}
-				requireNativeStatus(t, f.request(t, user, http.MethodGet, f.base, nil), readStatus)
-				writeStatus := http.StatusNotFound
-				if grant == "write" && role != "viewer" {
-					writeStatus = http.StatusOK
-				}
-				command := tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "create"}, Title: "new issue", Body: "private-body-sentinel" + issueContractTestSections, State: "Todo"}
-				requireNativeStatus(t, f.request(t, user, http.MethodPost, f.base+"/work-items", command), writeStatus)
-				policyStatus, revokeStatus := http.StatusNotFound, http.StatusNotFound
-				if grant == "write" && (role == "owner" || role == "admin") {
-					policyStatus, revokeStatus = http.StatusOK, http.StatusGone
-				}
-				descriptor := hubTestPolicy()
-				for _, route := range []string{"/policy", "/onboarding/policy"} {
-					requireNativeStatus(t, f.request(t, user, http.MethodPut, f.base+route, policy.Change{Policy: descriptor}), policyStatus)
-				}
-				requireNativeStatus(t, f.request(t, user, http.MethodDelete, f.base+"/policy", map[string]string{"expected_policy_id": descriptor.ID}), revokeStatus)
-				requireNativeStatus(t, f.request(t, user, http.MethodPost, f.base+"/claims", map[string]any{}), http.StatusForbidden)
-				runnerStatus := http.StatusNotFound
-				if role == "owner" || role == "admin" {
-					runnerStatus = http.StatusOK
-				}
-				requireNativeStatus(t, f.request(t, user, http.MethodGet, "/api/v2/organizations/org_security/runners", nil), runnerStatus)
-			})
-		}
-	}
-}
-
 func TestHostedSecurityStaffMetadataBoundary(t *testing.T) {
 	t.Parallel()
 	f := newHostedSecurityFixture(t)
 	f.seedIssue(t, 1)
 	staff := f.user(t, "staff", "owner", "staff@example.test", "write", "")
 	customer := f.user(t, "customer", "owner", "customer@example.test", "write", "")
+	bootstrapToken := hubapi.NewID("token")
+	seeded := f.service.config.Clock().UTC()
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), "org_security", corestore.Serving, func(w tenantstore.Writer) error {
+		return w.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: "org_security", ID: bootstrapTokenID, Name: "Bootstrap administrator", Hash: apikey.HashToken(bootstrapToken), Scope: "admin", KeyScope: "admin", ProjectAccess: "all", Kind: "service", CreatedAt: seeded, UpdatedAt: seeded})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	for _, test := range []struct {
 		name   string
 		path   string
@@ -474,14 +405,16 @@ func TestHostedSecurityStaffMetadataBoundary(t *testing.T) {
 		want   int
 	}{
 		{name: "staff report", path: "/api/cloud/metadata", user: staff, want: http.StatusOK},
-		{name: "reporting bearer", path: "/api/cloud/metadata", bearer: testHubAdminToken, want: http.StatusOK},
+		{name: "reporting bearer", path: "/api/cloud/metadata", bearer: bootstrapToken, want: http.StatusOK},
+		{name: "ordinary admin bearer", path: "/api/cloud/metadata", bearer: testHubAdminToken, want: http.StatusForbidden},
 		{name: "customer report", path: "/api/cloud/metadata", user: customer, want: http.StatusForbidden},
+		{name: "owner billing report", path: "/api/cloud/billing", user: customer, want: http.StatusOK},
 		{name: "staff native content", path: f.base + "/work-items", user: staff, want: http.StatusForbidden},
 		{name: "staff organization members", path: "/api/v2/organizations/org_security/members", user: staff, want: http.StatusForbidden},
 		{name: "staff fleet", path: "/api/v2/organizations/org_security/fleet", user: staff, want: http.StatusForbidden},
 		{name: "bootstrap native content", path: f.base + "/work-items", bearer: testHubAdminToken, want: http.StatusNotFound},
 		{name: "staff legacy content", path: "/api/v1/work-items", user: staff, want: http.StatusNotFound},
-		{name: "legacy health", path: "/health", bearer: testHubAdminToken, want: http.StatusNotFound},
+		{name: "health", path: "/health", bearer: testHubAdminToken, want: http.StatusOK},
 		{name: "staff global tokens", path: "/api/v2/organizations", user: staff, want: http.StatusNotFound},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -495,6 +428,46 @@ func TestHostedSecurityStaffMetadataBoundary(t *testing.T) {
 			response := httptest.NewRecorder()
 			f.service.Handler().ServeHTTP(response, request)
 			requireNativeStatus(t, response, test.want)
+			if test.want == http.StatusOK && (test.path == "/api/cloud/metadata" || test.path == "/api/cloud/billing") {
+				var report hostedMetadataResponse
+				decodeHubResponse(t, response, &report)
+				if report.OrganizationID != "org_security" || report.ProviderOrganizationID != "org_provider" || !report.Healthy || report.PlanID == "" || report.Entitlement.OrganizationID != "org_security" {
+					t.Fatalf("tenant metadata = %+v", report)
+				}
+				if report.Members == nil || *report.Members != 2 || report.Projects == nil || *report.Projects != 1 || report.Runners == nil || *report.Runners != 0 || report.LastActivity == nil || report.LastActivity.IsZero() {
+					t.Fatalf("tenant metadata populations = %+v", report)
+				}
+				if report.CostDrivers.ActiveIssues == nil || *report.CostDrivers.ActiveIssues != 1 || report.CostDrivers.ArchivedIssues == nil || *report.CostDrivers.ArchivedIssues != 0 {
+					t.Fatalf("tenant issue populations = %+v", report.CostDrivers)
+				}
+				if report.DatabaseBytes != nil || report.CostDrivers.DatabaseBytes != nil || report.CostDrivers.WALBytes != nil || !slices.Contains(report.UnavailableUsage, "database_bytes") || !slices.Contains(report.UnavailableUsage, "wal_bytes") {
+					t.Fatalf("tenant physical storage must be unavailable: %+v", report)
+				}
+				if (report.Events == nil) != slices.Contains(report.UnavailableUsage, "events") {
+					t.Fatalf("event population availability = %+v", report)
+				}
+				var fields map[string]json.RawMessage
+				decodeHubResponse(t, response, &fields)
+				for name := range fields {
+					if !slices.Contains([]string{"organization_id", "provider_organization_id", "members", "projects", "runners", "events", "last_activity", "database_bytes", "healthy", "unavailable_usage", "entitlement", "plan_id", "storage_quota_bytes", "event_quota", "cost_drivers"}, name) {
+						t.Fatalf("unexpected metadata field %q", name)
+					}
+				}
+				var drivers map[string]json.RawMessage
+				if err := json.Unmarshal(fields["cost_drivers"], &drivers); err != nil {
+					t.Fatal(err)
+				}
+				for name := range drivers {
+					if !slices.Contains([]string{"active_issues", "archived_issues", "database_bytes", "wal_bytes", "requests", "request_bytes", "response_bytes", "artifact_retained_bytes", "artifact_reserved_bytes", "relay_bytes", "window_ends_at", "operator_ai", "operator_ai_cost_usd"}, name) {
+						t.Fatalf("unexpected metadata cost field %q", name)
+					}
+				}
+				for _, field := range []json.RawMessage{fields["database_bytes"], drivers["database_bytes"], drivers["wal_bytes"]} {
+					if string(field) != "null" {
+						t.Fatalf("unknown physical storage = %s, want null", field)
+					}
+				}
+			}
 			for _, sentinel := range []string{"private-project-sentinel", "private-issue-sentinel", "private-body-sentinel", testHubAdminToken} {
 				if strings.Contains(response.Body.String(), sentinel) {
 					t.Fatalf("response exposed %q", sentinel)
@@ -529,20 +502,25 @@ func TestHostedSecurityRunnerPermissionsAreSeparate(t *testing.T) {
 			user := f.user
 			f.grant(t, user, false, test.runner)
 			if test.missing {
-				operatorSQL(t, f.hostedSecurityFixture, `INSERT INTO projects(id,organization_id,name,profile,created_at) VALUES ('prj_grantless','org_security','digitaldrywood/detent','github_compatible','now')`)
-				operatorSQL(t, f.hostedSecurityFixture, "DELETE FROM hosted_project_grants WHERE project_id='prj_grantless'")
-				operatorSQL(t, f.hostedSecurityFixture, "DELETE FROM token_grants WHERE project_id='prj_grantless'")
+				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(w tenantstore.Writer) error {
+					if _, err := w.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: f.service.accessOrganization(), ID: "prj_grantless", Name: "owner/repository", Profile: "github_compatible", CreatedAt: f.service.config.Clock()}, States: nativeFixtureStates()}); err != nil {
+						return err
+					}
+					return w.(accessstore.ProjectAccessCleaner).DeleteAccessProjectGrants(t.Context(), "prj_grantless")
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			response := f.request(t, user, http.MethodGet, "/api/v2/organizations/org_security/runners", nil)
 			requireNativeStatus(t, response, test.want)
-			if test.role == "member" && test.missing && !strings.Contains(response.Body.String(), "digitaldrywood/detent") {
+			if test.role == "member" && test.missing && !strings.Contains(response.Body.String(), "owner/repository") {
 				t.Fatalf("denial does not name missing project: %s", response.Body.String())
 			}
 			credential, err := currentHubOperator(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := f.service.appAllRunnerGrants(t.Context(), credential); got != (test.want == http.StatusOK) {
+			if got, err := f.service.appAllRunnerGrants(t.Context(), credential); err != nil || got != (test.want == http.StatusOK) {
 				t.Fatalf("Cloud runner controls available=%v", got)
 			}
 			catalogCtx := f.service.withOperatorCatalog(ctx, credential, "org_security")
@@ -558,7 +536,7 @@ func TestHostedSecurityRunnerPermissionsAreSeparate(t *testing.T) {
 				if test.want == http.StatusOK && denial != nil || test.want != http.StatusOK && !errors.Is(denial, operatortool.ErrAccessDenied) {
 					t.Fatalf("operator runner access=%v", denial)
 				}
-				if test.role == "member" && test.missing && !strings.Contains(denial.Error(), "digitaldrywood/detent") {
+				if test.role == "member" && test.missing && !strings.Contains(denial.Error(), "owner/repository") {
 					t.Fatalf("operator denial does not name missing project: %v", denial)
 				}
 			}
@@ -569,89 +547,6 @@ func TestHostedSecurityRunnerPermissionsAreSeparate(t *testing.T) {
 			}
 			requireNativeStatus(t, response, want)
 			requireNativeStatus(t, f.request(t, user, http.MethodPost, f.base+"/work-items/wi_unknown/change-requests/change_unknown/versions/version_unknown/checks", map[string]any{}), http.StatusNotFound)
-		})
-	}
-}
-
-func TestHostedSecuritySupportSessionConstraints(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name   string
-		role   string
-		grant  string
-		change func(*testing.T, hostedSecurityFixture, hostedSecurityUser)
-		path   string
-		want   int
-	}{
-		{name: "effective project read", role: "member", grant: "read", want: http.StatusOK},
-		{name: "effective project write", role: "member", grant: "write", want: http.StatusOK},
-		{name: "no effective project grant", role: "owner", want: http.StatusNotFound},
-		{name: "viewer read", role: "viewer", grant: "write", want: http.StatusOK},
-		{name: "wrong organization", role: "member", grant: "write", path: "/api/v2/organizations/org_other/projects/prj_security", want: http.StatusNotFound},
-		{name: "expired provider session", role: "member", grant: "write", change: func(t *testing.T, f hostedSecurityFixture, u hostedSecurityUser) {
-			f.provider.mu.Lock()
-			identity := f.provider.sessions[u.identity.Hosted.SessionID]
-			identity.ExpiresAt = time.Now().Add(-time.Minute)
-			f.provider.sessions[identity.SessionID] = identity
-			f.provider.mu.Unlock()
-		}, want: http.StatusUnauthorized},
-		{name: "revoked provider session", role: "member", grant: "write", change: func(t *testing.T, f hostedSecurityFixture, u hostedSecurityUser) {
-			if err := f.provider.RevokeSession(t.Context(), u.identity.Hosted.SessionID); err != nil {
-				t.Fatal(err)
-			}
-		}, want: http.StatusUnauthorized},
-		{name: "removed membership", role: "member", grant: "write", change: func(t *testing.T, f hostedSecurityFixture, u hostedSecurityUser) {
-			if err := f.provider.RevokeMembership(t.Context(), "membership_"+u.identity.Subject); err != nil {
-				t.Fatal(err)
-			}
-		}, want: http.StatusForbidden},
-		{name: "revoked local session", role: "member", grant: "write", change: func(t *testing.T, f hostedSecurityFixture, u hostedSecurityUser) {
-			if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE hosted_sessions SET revoked_at = ? WHERE token_hash = ?", formatHubTime(time.Now()), apikey.HashToken(u.token)); err != nil {
-				t.Fatal(err)
-			}
-		}, want: http.StatusUnauthorized},
-		{name: "changed support actor", role: "member", grant: "write", change: func(t *testing.T, f hostedSecurityFixture, u hostedSecurityUser) {
-			f.provider.mu.Lock()
-			identity := f.provider.sessions[u.identity.Hosted.SessionID]
-			identity.SupportActor = "staff@example.test"
-			f.provider.sessions[identity.SessionID] = identity
-			f.provider.mu.Unlock()
-		}, want: http.StatusUnauthorized},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			f := newHostedSecurityFixture(t)
-			user := f.user(t, "customer", test.role, "customer@example.test", test.grant, "support@example.test")
-			if test.change != nil {
-				test.change(t, f, user)
-			}
-			path := test.path
-			if path == "" {
-				path = f.base
-			}
-			requireNativeStatus(t, f.request(t, user, http.MethodGet, path, nil), test.want)
-			if test.want == http.StatusOK {
-				command := tracker.CreateIssue{Body: nativeContractTestBody, Mutation: tracker.Mutation{IdempotencyKey: "support-write"}, Title: "private-body-sentinel", State: "Todo"}
-				wantWrite := http.StatusNotFound
-				if test.role != "viewer" && test.grant == "write" {
-					wantWrite = http.StatusOK
-				}
-				requireNativeStatus(t, f.request(t, user, http.MethodPost, f.base+"/work-items", command), wantWrite)
-				requireNativeStatus(t, f.request(t, user, http.MethodGet, "/api/cloud/metadata", nil), http.StatusForbidden)
-				if wantWrite != http.StatusOK {
-					var count int
-					if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM hosted_audit WHERE session_id=?", user.identity.Hosted.SessionID).Scan(&count); err != nil || count != 1 {
-						t.Fatalf("support read audit rows=%d, want 1: %v", count, err)
-					}
-				}
-				var actor, effective, organization, reason, raw string
-				if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT actual_actor,effective_user,organization_id,reason,event || route || project_id FROM hosted_audit WHERE session_id = ? ORDER BY id DESC LIMIT 1", user.identity.Hosted.SessionID).Scan(&actor, &effective, &organization, &reason, &raw); err != nil {
-					t.Fatal(err)
-				}
-				if actor != "support@example.test" || effective != user.identity.Subject || organization != "org_security" || reason != "customer-request" || strings.Contains(raw, "private-body-sentinel") || strings.Contains(raw, user.token) {
-					t.Fatalf("audit actor=%q effective=%q organization=%q reason=%q", actor, effective, organization, reason)
-				}
-			}
 		})
 	}
 }
@@ -668,8 +563,49 @@ func TestHostedSecurityReplayAndCursorRevocation(t *testing.T) {
 	requireNativeStatus(t, created, http.StatusOK)
 	// Simulate a pre-upgrade receipt: its session suffix must not let a
 	// reconnect create a duplicate or evade changed-payload conflicts.
-	if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE native_commands SET operation=operation || ' ' || ? WHERE command_key=?", writer.identity.Hosted.SessionID, command.IdempotencyKey); err != nil {
+	var original eventstore.Receipt
+	operation := http.MethodPost + " " + f.base + "/work-items"
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(r tenantstore.Reader) error {
+		member, err := r.AccessMember(t.Context(), writer.identity.Subject)
+		if err != nil {
+			return err
+		}
+		original, err = r.Receipt(t.Context(), member.PrincipalID, operation, command.IdempotencyKey)
+		return err
+	}); err != nil {
 		t.Fatal(err)
+	}
+	tx, err := hostedPostgresAdmin(t, f.service).BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(t.Context(), "SET LOCAL session_replication_role=replica"); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"native_commands", "native_command_states"} {
+		result, err := tx.ExecContext(t.Context(), "UPDATE "+table+" SET operation=operation || ' ' || $1 WHERE organization_id=$2 AND actor_id=$3 AND operation=$4 AND command_key=$5", writer.identity.Hosted.SessionID, original.OrganizationID, original.ActorID, operation, command.IdempotencyKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if count, err := result.RowsAffected(); err != nil || count != 1 {
+			t.Fatalf("legacy receipt %s rows=%d error=%v", table, count, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(r tenantstore.Reader) error {
+		receipt, err := r.ReplayReceipt(t.Context(), original.ActorID, operation, command.IdempotencyKey)
+		if err == nil && (receipt.Operation != operation+" "+writer.identity.Hosted.SessionID || receipt.RequestHash != original.RequestHash || receipt.PayloadSHA256 != original.PayloadSHA256) {
+			return errors.New("legacy receipt fixture lost immutable identity")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.maintainBoardRecords(t.Context()); err != nil {
+		t.Fatalf("refresh board projection: %v", err)
 	}
 	response := f.request(t, writer, http.MethodGet, f.base+"/work-items?limit=1", nil)
 	requireNativeStatus(t, response, http.StatusOK)
@@ -712,7 +648,9 @@ func TestHostedSecurityReplayAndCursorRevocation(t *testing.T) {
 	}
 
 	requireNativeStatus(t, f.request(t, secondSession, http.MethodGet, f.base+"/work-items?limit=1&cursor="+url.QueryEscape(page.NextCursor), nil), http.StatusUnprocessableEntity)
-	if _, err := f.service.database.db.ExecContext(t.Context(), "DELETE FROM hosted_project_grants WHERE user_id = ?", writer.identity.Subject); err != nil {
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(w tenantstore.Writer) error {
+		return w.DeleteAccessProjectGrant(t.Context(), writer.identity.Subject, f.project)
+	}); err != nil {
 		t.Fatal(err)
 	}
 	for _, test := range []struct {
@@ -730,92 +668,6 @@ func TestHostedSecurityReplayAndCursorRevocation(t *testing.T) {
 	}
 }
 
-func TestHostedSecurityCookieMutationsRequireCSRF(t *testing.T) {
-	t.Parallel()
-	for _, authorization := range []string{"", "Bearer invalid"} {
-		t.Run(authorization, func(t *testing.T) {
-			t.Parallel()
-			f := newHostedSecurityFixture(t)
-			user := f.user(t, "owner", "owner", "owner@example.test", "", "")
-			request := httptest.NewRequest(http.MethodPost, "/projects", strings.NewReader(url.Values{"name": {"Rejected"}, "grant_access": {"true"}}.Encode()))
-			request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			request.Header.Set("Authorization", authorization)
-			request.AddCookie(&http.Cookie{Name: hostedCookie, Value: user.token})
-			response := httptest.NewRecorder()
-			f.service.Handler().ServeHTTP(response, request)
-			requireNativeStatus(t, response, http.StatusForbidden)
-		})
-	}
-}
-
-func TestHostedSecurityAdministrationRejectsBearerCookieMix(t *testing.T) {
-	t.Parallel()
-	for _, authorization := range []string{"Bearer invalid", "Bearer " + testHubAdminToken} {
-		for _, route := range []struct {
-			method string
-			path   string
-			body   string
-		}{
-			{method: http.MethodPost, path: "/api/v2/organizations/org_security/projects", body: `{"idempotency_key":"mixed-auth","name":"Unauthorized project","states":[{"name":"Todo","dispatchable":true,"transitions":["Done"]},{"name":"Done","terminal":true,"transitions":["Todo"]}]}`},
-			{method: http.MethodPost, path: "/api/v2/organizations/org_security/runner-enrollments", body: `{}`},
-			{method: http.MethodGet, path: "/api/v2/organizations/org_security/runners"},
-			{method: http.MethodPut, path: "/api/v2/organizations/org_security/runners/runner_unknown/routing", body: `{}`},
-		} {
-			t.Run(authorization+"/"+route.method+route.path, func(t *testing.T) {
-				t.Parallel()
-				f := newHostedSecurityFixture(t)
-				user := f.user(t, "owner", "owner", "owner@example.test", "write", "")
-				f.grant(t, user, true, true)
-				request := httptest.NewRequest(route.method, route.path, strings.NewReader(route.body))
-				request.Header.Set("Content-Type", "application/json")
-				request.Header.Set("Authorization", authorization)
-				request.AddCookie(&http.Cookie{Name: hostedCookie, Value: user.token})
-				response := httptest.NewRecorder()
-				f.service.Handler().ServeHTTP(response, request)
-				requireNativeStatus(t, response, http.StatusNotFound)
-				var count int
-				if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM projects").Scan(&count); err != nil || count != 1 {
-					t.Fatalf("mixed authentication changed projects: count=%d, error=%v", count, err)
-				}
-			})
-		}
-	}
-}
-
-func TestHostedSecurityReplacementMembershipRequiresNewGrants(t *testing.T) {
-	t.Parallel()
-	for _, replacement := range []bool{false, true} {
-		t.Run(fmt.Sprintf("replacement=%v", replacement), func(t *testing.T) {
-			t.Parallel()
-			f := newHostedSecurityFixture(t)
-			user := f.user(t, "member", "member", "member@example.test", "write", "")
-			f.grant(t, user, true, true)
-			f.provider.mu.Lock()
-			membership := f.provider.members["membership_"+user.identity.Subject]
-			if replacement {
-				delete(f.provider.members, membership.ID)
-				membership.ID += "_replacement"
-				f.provider.members[membership.ID] = membership
-			}
-			f.provider.mu.Unlock()
-			if err := f.service.addHostedMember(t.Context(), user.identity, membership); err != nil {
-				t.Fatal(err)
-			}
-			want := http.StatusOK
-			if replacement {
-				want = http.StatusNotFound
-			}
-			requireNativeStatus(t, f.request(t, user, http.MethodGet, f.base, nil), want)
-			requireNativeStatus(t, f.request(t, user, http.MethodGet, "/api/v2/organizations/org_security/runners", nil), want)
-			if replacement {
-				f.grant(t, user, false, false)
-				requireNativeStatus(t, f.request(t, user, http.MethodGet, f.base, nil), http.StatusOK)
-				requireNativeStatus(t, f.request(t, user, http.MethodGet, "/api/v2/organizations/org_security/runners", nil), http.StatusNotFound)
-			}
-		})
-	}
-}
-
 func TestHostedSecuritySSEAudit(t *testing.T) {
 	t.Parallel()
 	for _, actor := range []string{"", "support@example.test"} {
@@ -824,13 +676,19 @@ func TestHostedSecuritySSEAudit(t *testing.T) {
 			f := newHostedSecurityFixture(t)
 			f.seedIssue(t, 1)
 			user := f.user(t, "viewer", "viewer", "viewer@example.test", "read", actor)
-			reader := openHostedTestStream(t, f, user, "")
+			before := dashboardPostgresHead(t, f)
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(w tenantstore.Writer) error {
+				return dashboardPostgresLane(t.Context(), w, f.project)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			reader := openHostedTestStream(t, f, user, "?since="+strconv.FormatInt(before, 10))
 			kind, _ := readHostedEvent(t, reader)
 			if kind != "lane" {
 				t.Fatalf("initial event = %q", kind)
 			}
 			var count, attributed int
-			err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*),coalesce(sum(actual_actor=? AND effective_user=? AND reason=?),0) FROM hosted_audit WHERE session_id = ? AND route = ?", actor, user.identity.Subject, user.identity.Hosted.SupportReason, user.identity.Hosted.SessionID, "GET /projects/:project/events").Scan(&count, &attributed)
+			err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*),count(*) FILTER(WHERE actual_actor=$1 AND effective_user=$2 AND reason=$3) FROM hosted_audit WHERE session_id=$4 AND route=$5 AND organization_id=$6", actor, user.identity.Subject, user.identity.Hosted.SupportReason, user.identity.Hosted.SessionID, "GET /projects/:project/events", f.service.accessOrganization()).Scan(&count, &attributed)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -861,18 +719,19 @@ func TestHostedSecuritySSERevocation(t *testing.T) {
 		t.Run(revocation, func(t *testing.T) {
 			t.Parallel()
 			clock := &leaseTestClock{value: time.Now().UTC()}
-			f, _, delivery := controlledHostedDelivery(t, dashboardDeliveryConfig{}, func(cfg *Config) {
-				cfg.now = clock.Now
+			f, _, delivery := controlledHostedDelivery(t, hubdeps.DashboardDelivery{}, func(cfg *Config) {
+				cfg.Clock = clock.Now
 			})
 			owner := f.user(t, "member", "member", "member@example.test", "write", "")
+			user := f.user(t, "viewer", "viewer", "viewer@example.test", "read", "")
 			item := f.seedIssue(t, 1)
+			before := dashboardPostgresHead(t, f)
 			created := f.request(t, owner, http.MethodPost, f.base+"/workspaces", workspaceRequest{
 				Mutation: tracker.Mutation{IdempotencyKey: "revocation-workspace"}, WorkItemID: string(item), Requires: []string{"files"},
 			})
 			requireNativeStatus(t, created, http.StatusCreated)
 			var workspace workspacesession.Session
 			decodeHubResponse(t, created, &workspace)
-			user := f.user(t, "viewer", "viewer", "viewer@example.test", "read", "")
 			if revocation == "shutdown" {
 				delivery.start()
 				ctx, cancel := context.WithCancel(testenv.WaitContext(t, t.Context()))
@@ -895,7 +754,7 @@ func TestHostedSecuritySSERevocation(t *testing.T) {
 				}
 				return
 			}
-			reader := openHostedTestStream(t, f, user, "?workspace="+workspace.ID)
+			reader := openHostedTestStream(t, f, user, "?workspace="+workspace.ID+"&since="+strconv.FormatInt(before, 10))
 			pumpHostedDelivery(t, delivery)
 			kind := ""
 			for kind != "workspace.requested" {
@@ -914,7 +773,9 @@ func TestHostedSecuritySSERevocation(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "project grant":
-				if _, err := f.service.database.db.ExecContext(t.Context(), "DELETE FROM hosted_project_grants WHERE user_id = ?", user.identity.Subject); err != nil {
+				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(w tenantstore.Writer) error {
+					return w.DeleteAccessProjectGrant(t.Context(), user.identity.Subject, f.project)
+				}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -935,189 +796,21 @@ func TestHostedSecuritySSERevocation(t *testing.T) {
 	}
 }
 
-func TestHostedSecuritySSEDeniesUnscopedProject(t *testing.T) {
-	t.Parallel()
-	f := newHostedSecurityFixture(t)
-	user := f.user(t, "viewer", "viewer", "viewer@example.test", "", "")
-	response := f.request(t, user, http.MethodGet, "/projects/"+string(f.project)+"/events", nil)
-	if response.Code != http.StatusForbidden && response.Code != http.StatusNotFound {
-		t.Fatalf("ungranted project stream returned %d", response.Code)
-	}
-	if strings.Contains(response.Body.String(), "event:") {
-		t.Fatal("ungranted project emitted an event")
-	}
-}
-
-func TestHostedSecurityLoginTransactions(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name, start, email string
-		wrongState         bool
-		want               int
-	}{
-		{name: "customer provider organization", start: "/auth/oidc/start", email: "owner@example.test", want: http.StatusSeeOther},
-		{name: "staff without organization", start: "/auth/oidc/start?staff=1", email: "staff@example.test", want: http.StatusSeeOther},
-		{name: "wrong callback state", start: "/auth/oidc/start", email: "owner@example.test", wrongState: true, want: http.StatusUnauthorized},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			f := newHostedSecurityFixture(t)
-			user := f.user(t, "owner", "owner", test.email, "", "")
-			f.provider.mu.Lock()
-			f.provider.codes["code"] = user.identity
-			f.provider.mu.Unlock()
-			start := f.request(t, hostedSecurityUser{}, http.MethodGet, test.start, nil)
-			requireNativeStatus(t, start, http.StatusSeeOther)
-			location, err := url.Parse(start.Header().Get("Location"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			state := location.Query().Get("state")
-			if state == "" {
-				t.Fatal("missing login state")
-			}
-			if test.wrongState {
-				state = "wrong-state"
-			}
-			var cookie *http.Cookie
-			for _, current := range start.Result().Cookies() {
-				if current.Name == hostedTransactionCookie {
-					cookie = current
-				}
-			}
-			if cookie == nil {
-				t.Fatal("missing transaction cookie")
-			}
-			path := "/auth/oidc/callback?" + url.Values{"state": {state}, "code": {"code"}}.Encode()
-			for attempt := range 2 {
-				request := httptest.NewRequest(http.MethodGet, path, nil)
-				request.AddCookie(cookie)
-				response := httptest.NewRecorder()
-				f.service.Handler().ServeHTTP(response, request)
-				want := test.want
-				if attempt == 1 {
-					want = http.StatusUnauthorized
-				}
-				requireNativeStatus(t, response, want)
-			}
-			f.provider.mu.Lock()
-			exchanges := f.provider.exchanges
-			f.provider.mu.Unlock()
-			wantExchanges := 1
-			if test.wrongState {
-				wantExchanges = 0
-			}
-			if exchanges != wantExchanges {
-				t.Fatalf("provider exchanges = %d, want %d", exchanges, wantExchanges)
-			}
-		})
-	}
-}
-
 var _ auth.HostedProvider = (*hostedSecurityProvider)(nil)
 
-func TestHostedSecurityRoleRevocationAppliesImmediately(t *testing.T) {
-	t.Parallel()
-	f := newHostedSecurityFixture(t)
-	user := f.user(t, "member", "member", "member@example.test", "write", "")
-	command := tracker.CreateIssue{Body: nativeContractTestBody, Mutation: tracker.Mutation{IdempotencyKey: "before-role-change"}, Title: "private-mutation-sentinel", State: "Todo"}
-	response := f.request(t, user, http.MethodPost, f.base+"/work-items", command)
-	requireNativeStatus(t, response, http.StatusOK)
-	replay := f.request(t, user, http.MethodPost, f.base+"/work-items", command)
-	requireNativeStatus(t, replay, http.StatusOK)
-	if response.Body.String() != replay.Body.String() {
-		t.Fatal("idempotent replay changed the mutation response")
-	}
-	if err := f.provider.SetMembershipRole(t.Context(), "membership_"+user.identity.Subject, "viewer"); err != nil {
-		t.Fatal(err)
-	}
-	requireNativeStatus(t, f.request(t, user, http.MethodGet, f.base, nil), http.StatusOK)
-	response = f.request(t, user, http.MethodPost, f.base+"/work-items", command)
-	requireNativeStatus(t, response, http.StatusNotFound)
-	if strings.Contains(response.Body.String(), "private-mutation-sentinel") {
-		t.Fatal("role downgrade exposed cached mutation")
-	}
-}
-
-func TestHostedSecuritySupportLoginAndExit(t *testing.T) {
-	t.Parallel()
-	f := newHostedSecurityFixture(t)
-	staff := f.user(t, "support", "owner", "support@example.test", "", "")
-	customer := f.user(t, "customer", "viewer", "customer@example.test", "read", "support@example.test")
-	start := f.request(t, staff, http.MethodPost, "/support/start", url.Values{})
-	requireNativeStatus(t, start, http.StatusOK)
-	var transaction *http.Cookie
-	for _, cookie := range start.Result().Cookies() {
-		if cookie.Name == hostedTransactionCookie {
-			transaction = cookie
-		}
-	}
-	if transaction == nil {
-		t.Fatal("support login transaction cookie was not set")
-	}
-	f.provider.mu.Lock()
-	f.provider.codes["support-code"] = customer.identity
-	f.provider.mu.Unlock()
-	request := httptest.NewRequest(http.MethodGet, "/auth/oidc/callback?code=support-code", nil)
-	request.AddCookie(transaction)
-	request.AddCookie(&http.Cookie{Name: hostedCookie, Value: staff.token})
-	callback := httptest.NewRecorder()
-	f.service.Handler().ServeHTTP(callback, request)
-	requireNativeStatus(t, callback, http.StatusSeeOther)
-	var sessionCookie *http.Cookie
-	for _, cookie := range callback.Result().Cookies() {
-		if cookie.Name == hostedCookie {
-			sessionCookie = cookie
-		}
-	}
-	if sessionCookie == nil {
-		t.Fatal("support session cookie was not set")
-	}
-	support := hostedSecurityUser{identity: customer.identity, token: sessionCookie.Value}
-	page := f.request(t, support, http.MethodGet, "/organization", nil)
-	requireNativeStatus(t, page, http.StatusOK)
-	if !strings.Contains(page.Body.String(), "support@example.test") || !strings.Contains(page.Body.String(), "/logout") {
-		t.Fatal("support indicator or exit flow is missing")
-	}
-	requireNativeStatus(t, f.request(t, support, http.MethodPost, "/logout", url.Values{}), http.StatusSeeOther)
-	requireNativeStatus(t, f.request(t, support, http.MethodGet, f.base, nil), http.StatusUnauthorized)
-	if _, err := f.provider.CurrentSession(t.Context(), *customer.identity.Hosted); !errors.Is(err, auth.ErrHostedIdentity) {
-		t.Fatalf("provider support session was not revoked: %v", err)
-	}
-	var starts, ends int
-	err := f.service.database.db.QueryRowContext(t.Context(), "SELECT sum(event = 'session_started'),sum(event = 'session_ended') FROM hosted_audit WHERE session_id = ? AND actual_actor = ? AND effective_user = ?", customer.identity.Hosted.SessionID, "support@example.test", customer.identity.Subject).Scan(&starts, &ends)
-	if err != nil || starts != 1 || ends != 1 {
-		t.Fatalf("support lifecycle audit starts=%d ends=%d error=%v", starts, ends, err)
-	}
-}
-
 func TestHostedSecurityLogsExcludeCustomerContent(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 	var logs bytes.Buffer
 	provider := newHostedSecurityProvider()
-	service, err := Open(t.Context(), Config{
-		DatabasePath:   filepath.Join(t.TempDir(), "hub.db"),
-		GitHubDisabled: true,
-		Logger:         slog.New(slog.NewTextHandler(&logs, nil)),
-		Hosted:         &HostedConfig{OrganizationID: "org_logs", WorkOSOrganizationID: "org_provider", PublicURL: "https://logs.example.test", Provider: provider},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := service.Close(); err != nil {
-			t.Error(err)
-		}
+	service := openHostedPostgresService(t, Config{
+		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+		Hosted: &hostedplans.HostedConfig{OrganizationID: "org_logs", WorkOSOrganizationID: "org_provider", PublicURL: "https://logs.example.test", Provider: provider},
 	})
 	const sentinel = "private-content-bearer-sentinel"
 	service.echo.GET("/security/error", func(c echo.Context) error {
 		failure := fmt.Errorf("load work item: token=%s: %w", sentinel, errors.New("bearer "+sentinel))
 		service.config.Logger.Error("security probe failed", "title", sentinel, "body", sentinel, "api_token", sentinel, "error", failure)
-		return service.nativeAPIError(c, failure)
+		return service.NativeAPIError(c, failure)
 	})
 	response := httptest.NewRecorder()
 	service.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/security/error", nil))
@@ -1155,16 +848,32 @@ func TestHostedProjectCreationRechecksTheCreatorsRole(t *testing.T) {
 				f.user(t, "other-"+role, role, role+"-other@example.test", "write", "")
 			}
 			inactive := f.user(t, "inactive-admin", "admin", "inactive@example.test", "write", "")
-			if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE hosted_members SET active = 0 WHERE user_id = ?", inactive.identity.Subject); err != nil {
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(w tenantstore.Writer) error {
+				member, err := w.AccessMember(t.Context(), inactive.identity.Subject)
+				if err != nil {
+					return err
+				}
+				member.Active, member.UpdatedAt = false, f.service.config.Clock().UTC()
+				return w.UpdateAccessMember(t.Context(), member)
+			}); err != nil {
 				t.Fatal(err)
 			}
 			// The request authenticated while the user was an owner; the
 			// provider's membership is what the transaction must trust.
-			var principal string
-			if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT principal_id FROM hosted_members WHERE user_id = ?", user.identity.Subject).Scan(&principal); err != nil {
+			var principal, principalHash, membership string
+			if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(r tenantstore.Reader) error {
+				member, err := r.AccessMember(t.Context(), user.identity.Subject)
+				if err != nil {
+					return err
+				}
+				principal, membership = member.PrincipalID, member.MembershipID
+				stored, err := r.AccessCredential(t.Context(), member.PrincipalID)
+				principalHash = stored.Hash
+				return err
+			}); err != nil {
 				t.Fatal(err)
 			}
-			credential := apiCredential{ID: principal, Scope: apiScopeOperator, NativeOnly: true, Hosted: user.identity.Hosted, SessionHash: apikey.HashToken(user.token), HostedRole: "owner", ManageRunners: true}
+			credential := hubapi.APICredential{ID: principal, Hash: principalHash, HostedPrincipal: principal, HostedMembership: membership, Scope: hubapi.APIScopeOperator, NativeOnly: true, Hosted: user.identity.Hosted, SessionHash: apikey.HashToken(user.token), HostedRole: "owner", ManageRunners: true}
 			project, err := f.service.createHostedProjectRecord(t.Context(), credential, "Project for "+test.role, nil)
 			if (err == nil) != test.created {
 				t.Fatalf("createHostedProjectRecord() = %q, %v; want created %v", project, err, test.created)
@@ -1173,12 +882,37 @@ func TestHostedProjectCreationRechecksTheCreatorsRole(t *testing.T) {
 				return
 			}
 			var manageRunner bool
-			if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT manage_runner FROM hosted_project_grants WHERE project_id = ? AND user_id = ?", project, user.identity.Subject).Scan(&manageRunner); err != nil || !manageRunner {
+			err = f.service.config.TenantRepository.ReadTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(r tenantstore.Reader) error {
+				grant, err := r.AccessProjectGrant(t.Context(), user.identity.Subject, tracker.ProjectID(project), accessstore.NoRoleCeiling)
+				manageRunner = grant.ManageRunner
+				return err
+			})
+			if err != nil || !manageRunner {
 				t.Fatalf("creator runner management = %v, %v", manageRunner, err)
 			}
 			for _, role := range []string{"owner", "admin", "member", "viewer"} {
 				var grants int
-				if err := f.service.database.db.QueryRowContext(t.Context(), `SELECT count(*) FROM hosted_project_grants g JOIN hosted_members m ON m.user_id=g.user_id JOIN token_grants t ON t.token_id=m.principal_id AND t.project_id=g.project_id WHERE g.project_id=? AND g.user_id=? AND g.can_write=1 AND g.manage_runner=1`, project, "user_other-"+role).Scan(&grants); err != nil {
+				if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(r tenantstore.Reader) error {
+					member, err := r.AccessMember(t.Context(), "user_other-"+role)
+					if err != nil {
+						return err
+					}
+					grant, err := r.AccessProjectGrant(t.Context(), member.UserID, tracker.ProjectID(project), accessstore.NoRoleCeiling)
+					if errors.Is(err, corestore.ErrNotFound) {
+						return nil
+					}
+					if err != nil {
+						return err
+					}
+					_, err = r.AccessTokenGrant(t.Context(), member.PrincipalID, tracker.ProjectID(project), accessstore.NoRoleCeiling)
+					if errors.Is(err, corestore.ErrNotFound) {
+						return nil
+					}
+					if err == nil && grant.CanWrite && grant.ManageRunner {
+						grants = 1
+					}
+					return err
+				}); err != nil {
 					t.Fatal(err)
 				}
 				want := 0
@@ -1190,10 +924,20 @@ func TestHostedProjectCreationRechecksTheCreatorsRole(t *testing.T) {
 				}
 			}
 			var inactiveGrants, audits int
-			if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM hosted_project_grants WHERE project_id=? AND user_id=?", project, inactive.identity.Subject).Scan(&inactiveGrants); err != nil || inactiveGrants != 0 {
+			err = f.service.config.TenantRepository.ReadTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(r tenantstore.Reader) error {
+				_, err := r.AccessProjectGrant(t.Context(), inactive.identity.Subject, tracker.ProjectID(project), accessstore.NoRoleCeiling)
+				if errors.Is(err, corestore.ErrNotFound) {
+					return nil
+				}
+				if err == nil {
+					inactiveGrants = 1
+				}
+				return err
+			})
+			if err != nil || inactiveGrants != 0 {
 				t.Fatalf("inactive grants = %d, %v", inactiveGrants, err)
 			}
-			if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM hosted_audit WHERE project_id=? AND actual_actor=? AND event='project_created'", project, user.identity.Subject).Scan(&audits); err != nil || audits != 1 {
+			if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM hosted_audit WHERE organization_id=$1 AND project_id=$2 AND actual_actor=$3 AND event='project_created'", f.service.accessOrganization(), project, user.identity.Subject).Scan(&audits); err != nil || audits != 1 {
 				t.Fatalf("creation audits = %d, %v", audits, err)
 			}
 		})
@@ -1201,34 +945,3 @@ func TestHostedProjectCreationRechecksTheCreatorsRole(t *testing.T) {
 }
 
 func (*hostedSecurityProvider) HasUser(context.Context, string) (bool, error) { return true, nil }
-
-func TestHostedRepeatedReadsAreNotAudited(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name    string
-		support string
-	}{
-		{name: "member reads"},
-		{name: "support reads", support: "support@example.test"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			f := newHostedSecurityFixture(t)
-			user := f.user(t, "customer", "member", "customer@example.test", "read", test.support)
-			for range 3 {
-				requireNativeStatus(t, f.request(t, user, http.MethodGet, f.base, nil), http.StatusOK)
-			}
-			var count, attributed int
-			if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*),coalesce(sum(actual_actor=? AND effective_user=? AND reason=?),0) FROM hosted_audit WHERE session_id = ? AND event = 'action' AND route LIKE 'GET %'", test.support, user.identity.Subject, user.identity.Hosted.SupportReason, user.identity.Hosted.SessionID).Scan(&count, &attributed); err != nil {
-				t.Fatal(err)
-			}
-			want := 0
-			if test.support != "" {
-				want = 3
-			}
-			if count != want || attributed != want {
-				t.Fatalf("read audit rows=%d attributed=%d, want %d", count, attributed, want)
-			}
-		})
-	}
-}

@@ -50,6 +50,7 @@ type ChangeLanding struct {
 // with its own git credentials: the merge commit now on the base branch. The
 // Hub records it and finishes the primary issue in the same transaction.
 type LandChangeVersion struct {
+	IncorporationObjects []byte `json:"incorporation_objects,omitempty"`
 	Mutation
 	Receipt  *NativeLandingReceipt `json:"receipt,omitempty"`
 	Rebased  bool                  `json:"rebased,omitempty"`
@@ -63,6 +64,12 @@ type ChangeArtifact struct {
 	URI          string `json:"uri"`
 	SHA256       string `json:"sha256"`
 	Availability string `json:"availability"`
+}
+
+type ChangeEvidenceCapture struct {
+	AttachmentID string `json:"attachment_id"`
+	AttemptID    string `json:"attempt_id"`
+	Caption      string `json:"caption"`
 }
 
 type ChangeExternalReference struct {
@@ -101,6 +108,7 @@ type ReviewDisposition struct {
 }
 
 type ChangeVersionInput struct {
+	Outcome            string                   `json:"outcome,omitempty"`
 	ReviewDispositions []ReviewDisposition      `json:"review_dispositions,omitempty"`
 	Validation         *gate.CommandResult      `json:"validation,omitempty"`
 	BaseSHA            string                   `json:"base_sha"`
@@ -122,7 +130,8 @@ type ChangeCheckExpectation struct {
 }
 
 type ChangeVersion struct {
-	LandingQuality *LandingQualitySnapshot `json:"landing_quality,omitempty"`
+	EvidenceCaptures []ChangeEvidenceCapture `json:"evidence_captures,omitempty"`
+	LandingQuality   *LandingQualitySnapshot `json:"landing_quality,omitempty"`
 	ChangeVersionInput
 	Landing      *NativeLandingReceipt    `json:"landing,omitempty"`
 	ID           string                   `json:"version_id"`
@@ -144,8 +153,9 @@ type CreateChange struct {
 
 type PublishChangeVersion struct {
 	Mutation
-	ExpectedVersionID string `json:"expected_version_id"`
-	SourceBundle      []byte `json:"source_bundle,omitempty"`
+	EvidenceAttachmentIDs []string `json:"evidence_attachment_ids,omitempty"`
+	ExpectedVersionID     string   `json:"expected_version_id"`
+	SourceBundle          []byte   `json:"source_bundle,omitempty"`
 	ChangeVersionInput
 }
 
@@ -274,6 +284,7 @@ type ChangePublicationPush struct {
 }
 
 type ChangeSummary struct {
+	SecurityAudit  string   `json:"security_audit,omitempty"`
 	NativeReview   string   `json:"native_review"`
 	ExternalReview string   `json:"external_review"`
 	Checks         string   `json:"checks"`

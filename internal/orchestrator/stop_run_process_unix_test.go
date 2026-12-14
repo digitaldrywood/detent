@@ -23,10 +23,7 @@ import (
 )
 
 func TestStopRunReapsDescendantThatSurvivesParentCancellation(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
+	t.Parallel()
 	descendantInput, releaseDescendant, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -164,10 +161,7 @@ func TestOperatorStopProcessStateRunning(t *testing.T) {
 }
 
 func TestStopRunRefusesStalePersistedProcessIdentity(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
+	t.Parallel()
 	cmd := exec.CommandContext(context.Background(), "sleep", "30")
 	procgroup.Configure(t.Context(), cmd)
 	if err := cmd.Start(); err != nil {

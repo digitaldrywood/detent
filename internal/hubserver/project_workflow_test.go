@@ -1,17 +1,26 @@
 package hubserver
 
 import (
-	"database/sql"
-	"errors"
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/attachment"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -33,6 +42,7 @@ func migrationWorkflow() []tracker.NativeState {
 func TestHostedProjectWorkflowConfiguration(t *testing.T) {
 	t.Parallel()
 	f := newHostedSecurityFixture(t)
+	admin := hostedPostgresAdmin(t, f.service)
 	owner := f.user(t, "owner", "owner", "owner@example.test", "write", "")
 	viewer := f.user(t, "viewer", "viewer", "viewer@example.test", "read", "")
 	member := f.user(t, "member", "member", "member@example.test", "write", "")
@@ -51,7 +61,11 @@ func TestHostedProjectWorkflowConfiguration(t *testing.T) {
 	f.grant(t, member, true, false)
 	base := organizationBase + "/projects/" + string(f.project)
 	seedNativeFixturePolicy(t, f.service, "org_security/"+string(f.project))
-	operatorSQL(t, f, "UPDATE projects SET duplicate_challenge=0 WHERE id=?", f.project)
+	if result, err := admin.ExecContext(t.Context(), "UPDATE project_settings SET duplicate_challenge=false WHERE organization_id=$1 AND project_id=$2", created.OrganizationID, created.ID); err != nil {
+		t.Fatal(err)
+	} else if affected, err := result.RowsAffected(); err != nil || affected != 1 {
+		t.Fatalf("duplicate-challenge fixture affected=%d error=%v", affected, err)
+	}
 	api(t, "owner", http.MethodPost, base+"/work-items", tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "current-task"}, Title: "Preserve project workflow", Body: nativeContractTestBody, State: "Todo"}, http.StatusOK)
 	var otherProject tracker.NativeProject
 	browserHostedDecode(t, api(t, "owner", http.MethodPost, organizationBase+"/projects", map[string]any{"idempotency_key": "other-project", "name": "Other project", "grant_access": true}, http.StatusCreated), &otherProject)
@@ -60,6 +74,7 @@ func TestHostedProjectWorkflowConfiguration(t *testing.T) {
 	if !reflect.DeepEqual(original.States, HostedProjectStates()) {
 		t.Fatalf("reported initial workflow = %#v", original.States)
 	}
+	drainTestNativeBoard(t, f.service)
 	var items tracker.Page[tracker.NativeIssue]
 	browserHostedDecode(t, api(t, "owner", http.MethodGet, base+"/work-items", nil, http.StatusOK), &items)
 	if len(items.Items) != 1 || items.Items[0].State != "Todo" {
@@ -71,7 +86,9 @@ func TestHostedProjectWorkflowConfiguration(t *testing.T) {
 	var blocker tracker.NativeIssue
 	browserHostedDecode(t, api(t, "owner", http.MethodPost, base+"/work-items", tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "blocker"}, Title: "Retain prerequisite", Body: nativeContractTestBody, State: "Todo"}, http.StatusOK), &blocker)
 	api(t, "owner", http.MethodPost, base+"/work-items/"+string(currentItem.WorkItemID)+"/dependencies", tracker.DependencyMutation{Mutation: tracker.Mutation{IdempotencyKey: "dependency"}, ExpectedRevision: currentItem.Revision, RelatedWorkItemID: blocker.WorkItemID, Operation: "add"}, http.StatusOK)
-	browserHostedDecode(t, api(t, "owner", http.MethodGet, base+"/work-items/"+string(currentItem.WorkItemID), nil, http.StatusOK), &currentItem)
+	var detail tracker.NativeIssue
+	browserHostedDecode(t, api(t, "owner", http.MethodGet, base+"/work-items/"+string(currentItem.WorkItemID), nil, http.StatusOK), &detail)
+	currentItem = detail
 	var integration ProjectIntegration
 	browserHostedDecode(t, api(t, "owner", http.MethodGet, base+"/integration", nil, http.StatusOK), &integration)
 	states := migrationWorkflow()
@@ -104,7 +121,7 @@ func TestHostedProjectWorkflowConfiguration(t *testing.T) {
 	}
 	for _, state := range states {
 		var terminal, dispatchable bool
-		if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT terminal,dispatchable FROM workflow_states WHERE project_id=? AND detent_state=?", f.project, state.Name).Scan(&terminal, &dispatchable); err != nil {
+		if err := admin.QueryRowContext(t.Context(), "SELECT terminal,dispatchable FROM project_workflow_states WHERE organization_id=$1 AND project_id=$2 AND name=$3", created.OrganizationID, f.project, state.Name).Scan(&terminal, &dispatchable); err != nil {
 			t.Fatal(err)
 		}
 		if terminal != state.Terminal || dispatchable != state.Dispatchable {
@@ -133,8 +150,8 @@ func TestHostedProjectWorkflowConfiguration(t *testing.T) {
 		{"terminal dispatch", []tracker.NativeState{{Name: "Todo", Terminal: true, Dispatchable: true}}, "2", "owner", http.StatusUnprocessableEntity},
 		{"occupied state", []tracker.NativeState{{Name: "Backlog"}}, "2", "owner", http.StatusUnprocessableEntity},
 		{"stale settings", states, "1", "owner", http.StatusConflict},
-		{"viewer", states, "2", "viewer", http.StatusNotFound},
-		{"member with write grant", states, "2", "member", http.StatusNotFound},
+		{"viewer", states, "2", "viewer", http.StatusForbidden},
+		{"member with write grant", states, "2", "member", http.StatusForbidden},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			payload := map[string]any{"idempotency_key": test.name, "expected_revision": test.revision, "intake": "disabled", "projection": "disabled", "repository_enabled": false, "states": test.states}
@@ -148,21 +165,22 @@ func TestHostedProjectWorkflowConfiguration(t *testing.T) {
 	}
 	t.Run("saved transition ownership", func(t *testing.T) {
 		api(t, "owner", http.MethodPost, base+"/work-items/"+string(blocker.WorkItemID)+"/workflow", tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "invalid-transition"}, ExpectedRevision: blocker.Revision, State: "Rework", Reason: "user_requested"}, http.StatusUnprocessableEntity)
-		worker := nativeScope{organization: project.OrganizationID, project: project.ID, credential: apiCredential{ID: "test-worker", Scope: apiScopeWorker}}
-		request := tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "worker-backlog"}, Title: "Unapproved admission", State: "Backlog"}
-		tx, err := f.service.database.db.BeginTx(t.Context(), nil)
+		binding := runnerauth.NewBinding()
+		var enrollment runnerauth.Enrollment
+		browserHostedDecode(t, api(t, "owner", http.MethodPost, organizationBase+"/runner-enrollments", runnerauth.EnrollmentRequest{Scope: "projects", Binding: binding, ProjectIDs: []tracker.ProjectID{project.ID}, Operations: []string{runnerauth.Read, runnerauth.Collaborate}, TTLSeconds: 60}, http.StatusCreated), &enrollment)
+		credential, err := apikey.GenerateToken()
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() {
-			if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
-				t.Error(err)
-			}
-		})
-		_, err = createNativeFixtureIssueTx(t.Context(), tx, worker, request, f.service.config.now())
-		var failure *nativeError
-		if !errors.As(err, &failure) || failure.Message != "Workflow target requires an operator" {
-			t.Fatalf("worker operator-only admission = %v", err)
+		redemption := runnerauth.Redemption{Binding: binding, Credential: credential, Hostname: "example", DisplayName: "Example runner", Capacity: 2, Version: "test", BackendIsolation: isolation.Report{"test": {isolation.Sandbox, isolation.NativeTrusted}}}
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, organizationBase+"/runner-enrollments/redeem", enrollment.Token, redemption), http.StatusCreated)
+		request := tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "worker-backlog"}, Title: "Unapproved admission", Body: issueContractTestSections, State: "Backlog"}
+		response := performHubAPIRequest(t, f.service, http.MethodPost, base+"/work-items", credential, request)
+		requireNativeStatus(t, response, http.StatusUnprocessableEntity)
+		var failure hubapi.APIErrorResponse
+		decodeHubResponse(t, response, &failure)
+		if failure.Message != "Workflow target requires an operator" {
+			t.Fatalf("worker operator-only admission = %v", failure)
 		}
 	})
 	t.Run("archived items still retain their state", func(t *testing.T) {
@@ -189,13 +207,21 @@ func TestHostedProjectWorkflowConfiguration(t *testing.T) {
 		api(t, "owner", http.MethodPut, newBase+"/onboarding/integration", map[string]any{"idempotency_key": "simplify", "expected_revision": "1", "intake": "disabled", "projection": "disabled", "states": []tracker.NativeState{{Name: "Backlog"}}}, http.StatusOK)
 		browserHostedDecode(t, api(t, "owner", http.MethodGet, newBase+"/integration", nil, http.StatusOK), &simplified)
 		var remaining int
-		if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM workflow_states WHERE project_id=?", created.ID).Scan(&remaining); err != nil {
+		if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM project_workflow_states WHERE organization_id=$1 AND project_id=$2", created.OrganizationID, created.ID).Scan(&remaining); err != nil {
 			t.Fatal(err)
 		}
-		if !reflect.DeepEqual(simplified.States, []tracker.NativeState{{Name: "Triage", Transitions: []string{"Backlog"}}, {Name: "Backlog"}}) || remaining != 2 {
+		if !reflect.DeepEqual(simplified.States, []tracker.NativeState{{Name: "Triage", Transitions: []string{"Backlog"}}, {Name: "Backlog", Transitions: []string{}}}) || remaining != 2 {
 			t.Fatalf("unused states were not removed: %#v, rows=%d", simplified.States, remaining)
 		}
-		if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE projects SET profile='github_compatible' WHERE id=?", created.ID); err != nil {
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), created.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+			record, err := w.Project(t.Context(), created.ID)
+			if err != nil {
+				return err
+			}
+			record.Profile = "github_compatible"
+			_, err = w.UpdateProject(t.Context(), record)
+			return err
+		}); err != nil {
 			t.Fatal(err)
 		}
 		api(t, "owner", http.MethodPut, newBase+"/onboarding/integration", map[string]any{"idempotency_key": "source-owned", "expected_revision": "2", "intake": "disabled", "projection": "disabled", "states": states}, http.StatusUnprocessableEntity)
@@ -250,13 +276,9 @@ func TestHostedProjectWorkflowConfiguration(t *testing.T) {
 			t.Fatal(err)
 		}
 		api(t, "owner", http.MethodPut, base+"/onboarding/policy", policy.Change{ExpectedID: approved.Policy.ID, Policy: approved.Policy}, http.StatusConflict)
-		tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, claimErr := validateClaimPolicy(t.Context(), tx, claimCandidateQuery{NativeScope: &nativeScope{organization: created.OrganizationID, project: created.ID}, PolicyID: approved.Policy.ID}, "machine_stale")
-		if err := tx.Rollback(); err != nil {
-			t.Fatal(err)
+		claimPolicy, claimErr := f.service.ReadTenantProjectPolicy(t.Context(), created.OrganizationID, created.ID)
+		if claimErr == nil {
+			claimErr = claimPolicy.Policy.Requirements.Match("", "machine_stale", nil)
 		}
 		if claimErr != nil {
 			t.Fatalf("configuration change refused claim: %v", claimErr)
@@ -268,9 +290,81 @@ func TestHostedProjectWorkflowConfiguration(t *testing.T) {
 			t.Fatal(err)
 		}
 		browserHostedDecode(t, api(t, "owner", http.MethodPut, base+"/onboarding/policy", policy.Change{ExpectedID: approved.Policy.ID, Policy: cloudPolicy}, http.StatusOK), &approved)
-		if err := validateWorkflowPolicy(t.Context(), f.service.database.db, string(created.OrganizationID)+"/"+string(created.ID), approved.Policy); err != nil {
+		var currentProject projectstore.Record
+		if err := f.service.config.TenantRepository.ReadTenant(t.Context(), created.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			currentProject, err = r.ProjectRecord(t.Context(), created.ID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateNativeWorkflowPolicy(currentProject, approved.Policy, true); err != nil {
 			t.Fatalf("current Cloud workflow approval = %v", err)
 		}
+		t.Run("Cloud workflow edited between reapproval preparation and write", func(t *testing.T) {
+			edited := strings.Replace(markdown, "Complete the issue.", "Complete the concurrently edited issue.", 1)
+			var integrationBefore ProjectIntegration
+			browserHostedDecode(t, api(t, "owner", http.MethodGet, base+"/integration", nil, http.StatusOK), &integrationBefore)
+			policyBefore := api(t, "owner", http.MethodGet, base+"/policy", nil, http.StatusOK).Body.String()
+			reviewBefore, err := f.service.changeReviewPolicyRecord(t.Context(), hubscope.NativeScope{Organization: created.OrganizationID, Project: created.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			counts := func(t *testing.T) (usage, receipts int) {
+				t.Helper()
+				if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM hosted_usage_receipts WHERE organization_id=$1 AND metric='api_mutations' AND receipt_id LIKE 'project-command/%/policy/%'", created.OrganizationID).Scan(&usage); err != nil {
+					t.Fatal(err)
+				}
+				if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM native_commands WHERE organization_id=$1", created.OrganizationID).Scan(&receipts); err != nil {
+					t.Fatal(err)
+				}
+				return usage, receipts
+			}
+			original := f.service.RunDetailStore()
+			interleave := &workflowEditInterleave{DetailStore: original, key: currentProject.Settings.WorkflowKey}
+			interleave.edit = func() {
+				api(t, "owner", http.MethodPut, base+"/onboarding/integration", map[string]any{"idempotency_key": "concurrent-markdown", "expected_revision": fmt.Sprint(integrationBefore.Revision), "intake": "disabled", "projection": "disabled", "workflow_markdown": edited}, http.StatusOK)
+			}
+			interleave.armed.Store(true)
+			f.service.config.RunDetails = interleave
+			t.Cleanup(func() { f.service.config.RunDetails = original })
+			usageBefore, receiptsBefore := counts(t)
+			response := api(t, "owner", http.MethodPut, base+"/onboarding/policy", policy.Change{ExpectedID: approved.Policy.ID, Policy: approved.Policy}, http.StatusConflict)
+			f.service.config.RunDetails = original
+			if interleave.armed.Load() || !interleave.fired.Load() {
+				t.Fatal("workflow edit did not run between reapproval preparation and write")
+			}
+			var failure hubapi.APIErrorResponse
+			browserHostedDecode(t, response, &failure)
+			if failure.Code != "revision_conflict" {
+				t.Fatalf("interleaved reapproval=%s", response.Body.String())
+			}
+			if after := api(t, "owner", http.MethodGet, base+"/policy", nil, http.StatusOK).Body.String(); after != policyBefore {
+				t.Fatalf("interleaved reapproval changed policy: %s", after)
+			}
+			var integrationAfter ProjectIntegration
+			browserHostedDecode(t, api(t, "owner", http.MethodGet, base+"/integration", nil, http.StatusOK), &integrationAfter)
+			if integrationAfter.WorkflowMarkdown != edited || integrationAfter.Authority["workflow"] != "detent" || integrationAfter.Revision != integrationBefore.Revision+1 {
+				t.Fatalf("interleaved reapproval rewrote the concurrent workflow edit: %#v", integrationAfter)
+			}
+			reviewAfter, err := f.service.changeReviewPolicyRecord(t.Context(), hubscope.NativeScope{Organization: created.OrganizationID, Project: created.ID})
+			if err != nil || !reflect.DeepEqual(reviewAfter, reviewBefore) {
+				t.Fatalf("interleaved reapproval changed review defaults=%+v err=%v", reviewAfter, err)
+			}
+			if usage, receipts := counts(t); usage != usageBefore || receipts != receiptsBefore+1 {
+				t.Fatalf("interleaved reapproval usage=%d->%d receipts=%d->%d (only the concurrent edit records one)", usageBefore, usage, receiptsBefore, receipts)
+			}
+			api(t, "owner", http.MethodPut, base+"/onboarding/integration", map[string]any{"idempotency_key": "restore-markdown", "expected_revision": fmt.Sprint(integrationAfter.Revision), "intake": "disabled", "projection": "disabled", "workflow_markdown": markdown}, http.StatusOK)
+			api(t, "owner", http.MethodPut, base+"/onboarding/policy", policy.Change{ExpectedID: approved.Policy.ID, Policy: approved.Policy}, http.StatusOK)
+			if usage, _ := counts(t); usage != usageBefore+1 {
+				t.Fatalf("accepted reapproval usage=%d want %d", usage, usageBefore+1)
+			}
+			integration = ProjectIntegration{}
+			browserHostedDecode(t, api(t, "owner", http.MethodGet, base+"/integration", nil, http.StatusOK), &integration)
+			if integration.WorkflowMarkdown != markdown {
+				t.Fatalf("restored Cloud workflow = %#v", integration)
+			}
+		})
 		resolveRepositoryPolicy := func(markdown, revision string) policy.Descriptor {
 			t.Helper()
 			workflow, err := workflowconfig.ParseProjectDefinition(workflowconfig.ProjectDefinitionSources{WorkflowPath: "WORKFLOW.md", Workflow: []byte(markdown)})
@@ -286,7 +380,7 @@ func TestHostedProjectWorkflowConfiguration(t *testing.T) {
 		}
 		repositoryMarkdown := strings.Replace(markdown, "Complete the issue.", "Complete the repository-defined issue.", 1)
 		descriptor := resolveRepositoryPolicy(repositoryMarkdown, strings.Repeat("b", 40))
-		api(t, "member", http.MethodPut, base+"/onboarding/policy", policy.Change{ExpectedID: approved.Policy.ID, Policy: descriptor}, http.StatusNotFound)
+		api(t, "member", http.MethodPut, base+"/onboarding/policy", policy.Change{ExpectedID: approved.Policy.ID, Policy: descriptor}, http.StatusForbidden)
 		api(t, "owner", http.MethodPut, base+"/onboarding/policy", policy.Change{ExpectedID: approved.Policy.ID, Policy: descriptor}, http.StatusOK)
 		integration = ProjectIntegration{}
 		browserHostedDecode(t, api(t, "owner", http.MethodGet, base+"/integration", nil, http.StatusOK), &integration)
@@ -343,4 +437,21 @@ func TestHostedProjectWorkflowConfiguration(t *testing.T) {
 			t.Fatalf("reopen lost repository authority: %#v", integration)
 		}
 	})
+}
+
+type workflowEditInterleave struct {
+	attachment.DetailStore
+	key   string
+	edit  func()
+	armed atomic.Bool
+	fired atomic.Bool
+}
+
+func (w *workflowEditInterleave) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
+	raw, err := w.DetailStore.ReadDetail(ctx, organization, ref)
+	if ref.Key == w.key && w.armed.CompareAndSwap(true, false) {
+		w.edit()
+		w.fired.Store(true)
+	}
+	return raw, err
 }

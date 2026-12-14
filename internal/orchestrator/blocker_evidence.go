@@ -5,13 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/gate"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
@@ -147,11 +145,11 @@ func (o *Orchestrator) workpadHoldSupersededByLaneEntry(ctx context.Context, iss
 	if !ok {
 		return false
 	}
-	signal, _ := rawIssueWorkpadSignal(issue)
-	if signal == nil || strings.TrimSpace(signal.Status) != workpad.StatusBlocked {
+	if issue.IssueContract != nil && strings.TrimSpace(issue.IssueContract.HumanAction) != "" {
 		return false
 	}
-	if signal.RecordedAt == nil || signal.RecordedAt.IsZero() {
+	recordedAt, known := workpadSignalCommentTime(issue, currentWorkpadHumanAction(issue))
+	if !known {
 		return false
 	}
 	entry, found, err := reader.CurrentLaneEntry(ctx, issue)
@@ -161,7 +159,7 @@ func (o *Orchestrator) workpadHoldSupersededByLaneEntry(ctx context.Context, iss
 		}
 		return false
 	}
-	return found && entry.EnteredAt.After(*signal.RecordedAt)
+	return found && entry.EnteredAt.After(recordedAt)
 }
 
 // recordedHumanActionEvidence is shared by dispatch evaluation and the Needs-you snapshot.
@@ -202,7 +200,7 @@ func clearedHumanActionRecordedAt(issue connector.Issue, parkedAt time.Time, pre
 	}
 	comments := issue.Comments
 	if !preserveCompleted {
-		index := currentWorkpadCommentIndex(comments)
+		index := latestWorkpadCommentIndex(comments, true)
 		if index < 0 {
 			return nil
 		}
@@ -663,16 +661,19 @@ func backendCapacityOutageMatches(outages map[string]BackendOutage, resource str
 }
 
 func evaluateConfigFingerprintPredicate(
-	ctx context.Context,
+	_ context.Context,
 	o *Orchestrator,
-	predicateContext *blockerPredicateContext,
+	_ *blockerPredicateContext,
 	predicate workpad.Predicate,
 ) (string, string) {
-	signals := o.blockedCauseSignals(ctx, predicateContext.issue, RunModeImplement, predicateContext.issue.State, DiffStats{})
-	if strings.TrimSpace(signals.ConfigFingerprint) == "" {
+	if o.recoveryInspector == nil {
 		return blockerEvidenceStatusUnverifiable, "live config fingerprint is unavailable"
 	}
-	if strings.TrimSpace(signals.ConfigFingerprint) == strings.TrimSpace(predicate.Fingerprint) {
+	fingerprint := strings.TrimSpace(o.recoveryInspector.BlockedRecoveryConfigFingerprint())
+	if fingerprint == "" {
+		return blockerEvidenceStatusUnverifiable, "live config fingerprint is unavailable"
+	}
+	if fingerprint == strings.TrimSpace(predicate.Fingerprint) {
 		return blockerEvidenceStatusHolds, "config fingerprint is unchanged"
 	}
 	return blockerEvidenceStatusCleared, "config fingerprint changed"
@@ -686,19 +687,6 @@ func tokenInList(value string, values []string) bool {
 		}
 	}
 	return false
-}
-
-func setBlockedEvidence(state *State, issueID string, evidence []telemetry.BlockerEvidence) {
-	if state == nil {
-		return
-	}
-	issueID = strings.TrimSpace(issueID)
-	entry, ok := state.Blocked[issueID]
-	if !ok {
-		return
-	}
-	entry.BlockerEvidence = cloneBlockerEvidence(evidence)
-	state.Blocked[issueID] = entry
 }
 
 func (o *Orchestrator) applyRecordedBlockerRecovery(
@@ -803,7 +791,7 @@ func recordedBlockerRecoveryComment(
 }
 
 func (o *Orchestrator) completeRecordedInstanceBlockers(ctx context.Context, state *State, event runpkg.Completion, running Running, reports ...*workpad.Signal) bool {
-	if event.Err != nil || running.Mode == runpkg.RunModePlan || event.Result.FinalState != "" && event.Result.FinalState != FinalStateCompleted {
+	if event.Err != nil || event.Result.FinalState != "" && event.Result.FinalState != FinalStateCompleted {
 		return false
 	}
 	issue := running.Issue
@@ -834,10 +822,8 @@ func (o *Orchestrator) completeRecordedInstanceBlockers(ctx context.Context, sta
 		return false
 	}
 	instance := false
-	unverifiable := len(signal.Blockers) > 0 && signal.HumanAction == ""
 	for _, blocker := range signal.Blockers {
 		instance = instance || blocker.Owner == workpad.BlockerOwnerInstance
-		unverifiable = unverifiable && blocker.Owner == workpad.BlockerOwnerInstance && blocker.Unverifiable
 	}
 	if !instance {
 		return false
@@ -846,38 +832,13 @@ func (o *Orchestrator) completeRecordedInstanceBlockers(ctx context.Context, sta
 	if diffStatsPresent(event.Result.DiffStats) {
 		running.DiffStats = event.Result.DiffStats
 	}
-	if signature := unverifiableInstanceBlockerSignature(evidence.Evidence); unverifiable && signature != "" && o.workAttempts != nil {
-		attempts, err := o.workAttempts.ListRecentTerminalWorkAttempts(ctx, store.WorkAttemptHistoryQuery{
-			ProjectID: strings.TrimSpace(o.cfg.Project.ID), IssueID: issue.ID, Identifier: issue.Identifier,
-			IssueURL: issue.URL, WorkerType: workAttemptWorkerType(issue, running.Mode), Limit: 1,
-		})
-		if err != nil {
-			o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
-			return true
-		}
-		if len(attempts) > 0 && attempts[0].ID != running.WorkAttemptID && attempts[0].TerminalState == store.WorkAttemptTerminalSuccess {
-			var previous struct {
-				Evidence []telemetry.BlockerEvidence `json:"blocker_evidence"`
-			}
-			progress, found := implementProgressRecordFromAnyAttempt(attempts[0])
-			if json.Unmarshal([]byte(attempts[0].WorkerMetadataJSON), &previous) == nil && found &&
-				sameInstanceBlockerSource(progress.WorkspaceDiffStats, running.DiffStats) &&
-				unverifiableInstanceBlockerSignature(previous.Evidence) == signature {
-				action := "Resolve the instance prerequisite or supply the missing evidence before resuming: " + workpad.Reason(signal)
-				return o.parkPermissionWait(ctx, state, event, running, permissionWaitRecord{Question: action, Kind: "approval_or_input", Source: "terminal_detent_status"})
-			}
-		}
-	}
-	if event.Result.PullRequestHeadPushed && !event.Result.CITriggerLabelReapplied {
-		o.scheduleCITriggerLabel(ctx, issue, gate.Effective(o.cfg.AutoPromote.Gate).RequiredStatusChecks, running.Attempt, true, false)
-	}
 	running.Issue = issue
 	running.DispatchSourceState = issue.State
 	if _, native := o.connector.(connector.WorkflowStateReader); !native {
 		running.CompletionLane = issue.State
 	}
 	detail := workpad.Reason(signal)
-	if err := o.retryInstanceFailure(ctx, state, running, event.CompletedAt, detail); err != nil {
+	if err := o.retryInstanceFailure(ctx, state, running, event.CompletedAt, detail, event.Request.Execution); err != nil {
 		o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
 		return true
 	}
@@ -892,29 +853,4 @@ func (o *Orchestrator) completeRecordedInstanceBlockers(ctx context.Context, sta
 	o.completeDurableWorkAttemptWithMetadata(ctx, state, running, event.CompletedAt, store.WorkAttemptTerminalSuccess, "", "", "completed", detail, metadata)
 	delete(state.mergeReservations, issue.ID)
 	return true
-}
-
-func unverifiableInstanceBlockerSignature(evidence []telemetry.BlockerEvidence) string {
-	if len(evidence) == 0 {
-		return ""
-	}
-	items := make([]string, 0, len(evidence))
-	for _, item := range evidence {
-		if item.Owner != workpad.BlockerOwnerInstance || !item.Unverifiable || strings.TrimSpace(item.Reason) == "" {
-			return ""
-		}
-		item.AgeSeconds = 0
-		item.RecordedAt = nil
-		items = append(items, marshalWorkAttemptJSON(item))
-	}
-	slices.Sort(items)
-	return marshalWorkAttemptJSON(items)
-}
-
-func sameInstanceBlockerSource(previous implementProgressDiffStats, current DiffStats) bool {
-	if current.HeadSHA == "" || current.Status != "clean" && (current.TreeSHA == "" || current.Fingerprint == "") {
-		return false
-	}
-	return previous.HeadSHA == current.HeadSHA && previous.TreeSHA == current.TreeSHA &&
-		previous.Fingerprint == current.Fingerprint && previous.Status == current.Status
 }

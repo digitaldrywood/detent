@@ -75,6 +75,24 @@ const SETTINGS_INDEX: readonly IndexEntry[] = [
     keywords: "fleet agent capacity busy host",
   },
   {
+    section: "runners",
+    title: "Fly Sprites",
+    targetId: "settings-sprites",
+    keywords: "sprite pool cloud runner",
+  },
+  {
+    section: "priority",
+    title: "Project scheduling priority",
+    targetId: "settings-priority-order",
+    keywords: "priority order rank reorder dispatch scheduling",
+  },
+  {
+    section: "priority",
+    title: "Runner assignments",
+    targetId: "settings-runner-assignments",
+    keywords: "runner assignment dedicated failover capacity limit override",
+  },
+  {
     section: "plan",
     title: "Allowances",
     targetId: "settings-plan",

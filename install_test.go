@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -25,8 +26,10 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/fstest"
 	"time"
 
+	"github.com/digitaldrywood/detent"
 	"github.com/digitaldrywood/detent/internal/testenv"
 )
 
@@ -195,10 +198,6 @@ func TestInstallScriptExistingInstall(t *testing.T) {
 }
 
 func TestInstallScriptDetectsSupportedTargets(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	root, err := os.Getwd()
@@ -252,10 +251,6 @@ func TestInstallScriptDetectsSupportedTargets(t *testing.T) {
 }
 
 func TestInstallScriptInstallsReleaseArchive(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	root, err := os.Getwd()
@@ -305,10 +300,6 @@ func TestInstallScriptInstallsReleaseArchive(t *testing.T) {
 }
 
 func TestInstallScriptAuthenticatesLatestReleaseRequest(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	root, err := os.Getwd()
@@ -378,10 +369,6 @@ func TestInstallScriptAuthenticatesLatestReleaseRequest(t *testing.T) {
 }
 
 func TestInstallScriptDoesNotForwardTokenAcrossLatestReleaseRedirect(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	root, err := os.Getwd()
@@ -456,10 +443,6 @@ func TestInstallScriptDoesNotForwardTokenAcrossLatestReleaseRedirect(t *testing.
 }
 
 func TestInstallScriptReportsPathGuidanceWhenInstallDirIsMissingFromPath(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	root, err := os.Getwd()
@@ -495,10 +478,6 @@ func TestInstallScriptReportsPathGuidanceWhenInstallDirIsMissingFromPath(t *test
 }
 
 func TestInstallScriptReportsActiveServiceRestartGuidance(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	root, err := os.Getwd()
@@ -548,10 +527,6 @@ func TestInstallScriptReportsActiveServiceRestartGuidance(t *testing.T) {
 }
 
 func TestInstallScriptAbortsOnChecksumMismatch(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	root, err := os.Getwd()
@@ -592,10 +567,6 @@ func TestInstallScriptAbortsOnChecksumMismatch(t *testing.T) {
 }
 
 func TestInstallScriptBuildsPreparedSourceWhenReleaseAssetMissing(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	root, err := os.Getwd()
@@ -690,10 +661,6 @@ chmod 755 "$5"
 }
 
 func TestFreshInstallExposesRunnerEnrollment(t *testing.T) {
-	if testing.Short() {
-		t.Skip("git subprocess integration")
-	}
-
 	root, err := os.Getwd()
 	if err != nil {
 		t.Fatalf("Getwd() error = %v", err)
@@ -701,9 +668,19 @@ func TestFreshInstallExposesRunnerEnrollment(t *testing.T) {
 
 	tmp := t.TempDir()
 	root = isolatedInstallCheckout(t, root, filepath.Join(tmp, "checkout"))
+	version, versionOK := gitOutput(t, root, "describe", "--tags", "--always")
+	commit, commitOK := gitOutput(t, root, "rev-parse", "HEAD")
+	if !versionOK || !commitOK {
+		t.Fatal("prepared checkout lacks build identity")
+	}
+	flags := fmt.Sprintf("-X main.version=%s -X main.commit=%s -X main.date=2000-01-01T00:00:00Z", version, commit)
+	if err := writeInstallFixture(root, detent.StaticFS(), flags); err != nil {
+		t.Fatal(err)
+	}
 	installDir := filepath.Join(tmp, "bin")
 	stateDir := filepath.Join(tmp, "state")
 	env := append(os.Environ(),
+		"DETENT_INSTALL_MODE=local",
 		"DETENT_INSTALL_DIR="+installDir,
 		"DETENT_STATE_DIR="+stateDir,
 		"DETENT_INSTALL_LOCK="+filepath.Join(stateDir, "install.lock"),
@@ -729,14 +706,103 @@ func TestFreshInstallExposesRunnerEnrollment(t *testing.T) {
 	assertInstalledEnrollmentCommand(t, binary, tmp, serverEnv)
 }
 
+func writeInstallFixture(checkout string, assets fs.FS, flags string) error {
+	root, err := os.OpenRoot(checkout)
+	if err != nil {
+		return fmt.Errorf("open install checkout: %w", err)
+	}
+	defer root.Close()
+
+	file, err := root.OpenFile("BUILD_LDFLAGS", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("create build flags: %w", err)
+	}
+	_, writeErr := file.WriteString(flags)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return fmt.Errorf("write build flags: %w", err)
+	}
+
+	if err := fs.WalkDir(assets, ".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		target := filepath.Join("static", filepath.FromSlash(path))
+		if entry.IsDir() {
+			return root.MkdirAll(target, 0o755)
+		}
+		content, err := fs.ReadFile(assets, path)
+		if err != nil {
+			return err
+		}
+		return root.WriteFile(target, content, 0o644)
+	}); err != nil {
+		return fmt.Errorf("populate static assets: %w", err)
+	}
+	return nil
+}
+
+func TestWriteInstallFixtureContainsGeneratedFiles(t *testing.T) {
+	assets := fstest.MapFS{"app/index.html": {Data: []byte("fixture page")}}
+
+	for _, tt := range []struct {
+		name string
+		link bool
+	}{
+		{name: "existing build flags"},
+		{name: "linked build flags", link: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			checkout := t.TempDir()
+			name := "BUILD_LDFLAGS"
+			if tt.link {
+				name = "existing-flags"
+				if err := os.Symlink(name, filepath.Join(checkout, "BUILD_LDFLAGS")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			flags := filepath.Join(checkout, name)
+			if err := os.WriteFile(flags, []byte("existing flags"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeInstallFixture(checkout, assets, "new flags"); !errors.Is(err, fs.ErrExist) {
+				t.Fatalf("writeInstallFixture error = %v, want already exists", err)
+			}
+			content, err := os.ReadFile(flags)
+			if err != nil || string(content) != "existing flags" {
+				t.Fatalf("build flags = %q, error = %v", content, err)
+			}
+		})
+	}
+
+	t.Run("linked asset directory", func(t *testing.T) {
+		checkout := t.TempDir()
+		neighbor := t.TempDir()
+		static := filepath.Join(checkout, "static")
+		if err := os.Mkdir(static, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(neighbor, filepath.Join(static, "app")); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeInstallFixture(checkout, assets, "fixture flags"); err == nil {
+			t.Fatal("writeInstallFixture accepted a linked asset directory outside its root")
+		}
+		entries, err := os.ReadDir(neighbor)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("neighbor directory entries = %v, error = %v", entries, err)
+		}
+	})
+}
+
 func isolatedInstallCheckout(t *testing.T, source string, checkout string) string {
 	t.Helper()
 
-	clone := exec.CommandContext(t.Context(), "git", "clone", "--shared", "--no-checkout", "--", source, checkout)
+	clone := exec.CommandContext(t.Context(), "git", "clone", "--local", "--shared", "--no-checkout", "--", source, checkout)
+	clone.Env = append(clone.Environ(), "GIT_ALLOW_PROTOCOL=file")
 	if output, err := clone.CombinedOutput(); err != nil {
 		t.Fatalf("clone install checkout: %v\n%s", err, output)
 	}
-	files := exec.CommandContext(t.Context(), "git", "ls-files", "-z")
+	files := exec.CommandContext(t.Context(), "git", "ls-files", "--cached", "--others", "--exclude-standard", "-z")
 	files.Dir = source
 	output, err := files.Output()
 	if err != nil {
@@ -888,20 +954,15 @@ func (t installerDeadlineTest) Deadline() (time.Time, bool) {
 }
 
 func TestInstallCommandDeadlines(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	tests := []struct {
 		name    string
 		cli     bool
 		expired bool
-		silence time.Duration
 	}{
-		{name: "installer quiet build", silence: 2*time.Minute + 2*installerProcessEvidenceGuard},
-		{name: "installed CLI quiet work", cli: true, silence: testenv.SubprocessWaitTimeout + 2*installerProcessEvidenceGuard},
+		{name: "installer quiet build"},
+		{name: "installed CLI quiet work", cli: true},
 		{name: "installer expired deadline", expired: true},
 		{name: "installed CLI expired deadline", cli: true, expired: true},
 	}
@@ -965,12 +1026,17 @@ func TestInstallCommandDeadlines(t *testing.T) {
 				t.Fatal("command did not become ready")
 			}
 
-			silence := time.NewTimer(tt.silence)
-			defer silence.Stop()
+			commandContext, cancel := installerCommandContext(commandTest)
+			defer cancel()
+			deadline, ok := commandContext.Deadline()
+			parentDeadline, parentOK := t.Deadline()
+			if !ok || !parentOK || !deadline.Equal(parentDeadline.Add(-2*installerProcessEvidenceGuard)) {
+				t.Fatalf("quiet command deadline = %v, want parent deadline %v minus evidence guard", deadline, parentDeadline)
+			}
 			select {
 			case result := <-done:
 				t.Fatalf("command finished during the quiet work interval: %v\nstdout: %q\nstderr: %q", result.err, result.stdout, result.stderr)
-			case <-silence.C:
+			default:
 			}
 			finish()
 			select {
@@ -986,10 +1052,6 @@ func TestInstallCommandDeadlines(t *testing.T) {
 }
 
 func TestRunInstallerCommand(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	t.Parallel()
 
 	tests := []struct {
@@ -1443,11 +1505,11 @@ func assertInstalledVersionMetadata(t *testing.T, binary string, root string, en
 
 	wantVersion, ok := gitOutput(t, root, "describe", "--tags", "--always")
 	if !ok {
-		t.Skip("git metadata unavailable")
+		t.Fatal("git metadata unavailable")
 	}
 	wantCommit, ok := gitOutput(t, root, "rev-parse", "HEAD")
 	if !ok {
-		t.Skip("git metadata unavailable")
+		t.Fatal("git metadata unavailable")
 	}
 
 	stdout, stderr, err := runDetentCommandOutput(t, binary, root, env, "--version")

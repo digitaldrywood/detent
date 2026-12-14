@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +19,7 @@ const (
 	NativePolicyCanonicalizationVersion = 3
 )
 
-func nativeAuthoredSources(sources ProjectDefinitionSources, version int) (ProjectDefinitionSources, error) {
+func nativeAuthoredSources(sources ProjectDefinitionSources, version int, compareLocal bool) (ProjectDefinitionSources, error) {
 	for _, input := range []struct {
 		raw      *[]byte
 		markdown bool
@@ -53,15 +54,19 @@ func nativeAuthoredSources(sources ProjectDefinitionSources, version int) (Proje
 				return sources, err
 			}
 			node = *expanded
+			if input.present != nil {
+				clearAuthoredComments(&node)
+			}
 			root := node.Content[0]
 			retainAuthoredKeys(root, "schema", "review", "runners", "workpad", "deliverable", "dependencies", "recovery", "agent", "gate", "plan", "budget", "release", "retro", "operator", "backlog_admission", "tracker", "server", "worker")
 			retainAuthoredPath(root, []string{"tracker"}, "kind", "repository", "lanes", "active_states", "observed_states", "terminal_states", "state_map", "priority_map", "dependency_auto_unblock", "blocked_recovery", "blocker_auto_promote")
 			retainAuthoredPath(root, []string{"worker"}, "extra_network_domains", "allow_local_binding")
 			retainAuthoredPath(root, []string{"server"}, "kanban")
 			retainAuthoredPath(root, []string{"server", "kanban"}, "allowed_transitions")
-			for _, path := range []string{"deliverable.output_root", "deliverable.review_url", "agent.max_concurrent_agents", "agent.max_concurrent_agents_by_state", "agent.rate_window_pacing", "agent.shutdown", "agent.lessons.path", "agent.knowledge.sources", "agent.skills.path", "agent.budget.pricing_path", "budget.pricing_path"} {
+			for _, path := range []string{"deliverable.output_root", "deliverable.review_url", "agent.max_concurrent_agents", "agent.max_concurrent_agents_by_state", "agent.rate_window_pacing", "agent.shutdown"} {
 				removeAuthoredPath(root, strings.Split(path, "."))
 			}
+			normalizeAuthoredInputIdentities(root, compareLocal && input.present != nil)
 			empty = emptyAuthoredOverlay(root)
 			sortAuthoredMappings(&node)
 			raw, err = yaml.Marshal(&node)
@@ -74,15 +79,47 @@ func nativeAuthoredSources(sources ProjectDefinitionSources, version int) (Proje
 			*input.raw = []byte{}
 			continue
 		}
+		if input.raw == &sources.LocalWorkflow && empty && strings.TrimSpace(string(document.prompt)) != "" {
+			document.hasFrontmatter = false
+		}
+		prompt := strings.TrimSpace(string(normalizeProjectDefinitionPrompt(document.prompt)))
+		if input.raw == &sources.LocalWorkflow && prompt != "" {
+			if sources.localDigestOnly {
+				if err := validateLocalWorkflowDigest(prompt); err != nil {
+					return sources, err
+				}
+			} else {
+				prompt = "sha256:" + policy.Digest([]byte(prompt))
+			}
+		}
 		if input.markdown && document.hasFrontmatter {
-			*input.raw = append(append(append([]byte("---\n"), raw...), []byte("---\n")...), []byte(strings.TrimSpace(string(normalizeProjectDefinitionPrompt(document.prompt))))...)
+			*input.raw = append(append(append([]byte("---\n"), raw...), []byte("---\n")...), []byte(prompt)...)
 		} else if input.markdown {
-			*input.raw = []byte(strings.TrimSpace(string(normalizeProjectDefinitionPrompt(document.prompt))))
+			*input.raw = []byte(prompt)
 		} else {
 			*input.raw = raw
 		}
 	}
+	sources.localDigestOnly = true
 	return sources, nil
+}
+
+func clearAuthoredComments(node *yaml.Node) {
+	node.HeadComment, node.LineComment, node.FootComment = "", "", ""
+	for _, child := range node.Content {
+		clearAuthoredComments(child)
+	}
+}
+
+func validateLocalWorkflowDigest(value string) error {
+	digest, ok := strings.CutPrefix(value, "sha256:")
+	if !ok || len(digest) != 64 || digest != strings.ToLower(digest) {
+		return errors.New("policy_mismatch: invalid local workflow digest")
+	}
+	if _, err := hex.DecodeString(digest); err != nil {
+		return errors.New("policy_mismatch: invalid local workflow digest")
+	}
+	return nil
 }
 
 func emptyAuthoredOverlay(node *yaml.Node) bool {
@@ -186,6 +223,110 @@ func removeAuthoredPath(node *yaml.Node, path []string) {
 	}
 }
 
+func normalizeAuthoredInputIdentities(root *yaml.Node, exclude bool) {
+	for _, field := range []string{"agent.lessons.path", "agent.skills.path", "agent.budget.pricing_path", "budget.pricing_path"} {
+		path := strings.Split(field, ".")
+		if exclude {
+			removeAuthoredPath(root, path)
+		} else {
+			sanitizeAuthoredRepoPath(root, path)
+		}
+	}
+	if exclude {
+		removeAuthoredPath(root, []string{"agent", "knowledge", "sources"})
+	} else {
+		sanitizeAuthoredKnowledgeSources(root)
+	}
+}
+
+func clearAuthoredPathAncestorComments(root *yaml.Node, path []string) {
+	node := root
+	for _, segment := range path {
+		if node == nil || node.Kind != yaml.MappingNode {
+			return
+		}
+		index := mappingKeyIndex(node, segment)
+		if index < 0 {
+			return
+		}
+		keyNode := node.Content[index]
+		valueNode := node.Content[index+1]
+		keyNode.HeadComment, keyNode.LineComment, keyNode.FootComment = "", "", ""
+		valueNode.HeadComment, valueNode.LineComment, valueNode.FootComment = "", "", ""
+		node = valueNode
+	}
+}
+
+func sanitizeAuthoredRepoPath(root *yaml.Node, path []string) {
+	if root == nil || len(path) == 0 {
+		return
+	}
+	parent := root
+	for _, segment := range path[:len(path)-1] {
+		parent = mappingValue(parent, segment)
+		if parent == nil {
+			return
+		}
+	}
+	key := path[len(path)-1]
+	index := mappingKeyIndex(parent, key)
+	if index < 0 {
+		return
+	}
+	clearAuthoredPathAncestorComments(root, path[:len(path)-1])
+	val := parent.Content[index+1]
+	if val != nil && val.Kind == yaml.ScalarNode {
+		if cleaned, ok := sanitizeNativeRepoPath(val.Value); ok {
+			parent.Content[index] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}
+			parent.Content[index+1] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: cleaned}
+			return
+		}
+	}
+	removeAuthoredPath(root, path)
+}
+
+func sanitizeAuthoredKnowledgeSources(root *yaml.Node) {
+	knowledge := mappingValue(mappingValue(root, "agent"), "knowledge")
+	if knowledge == nil || knowledge.Kind != yaml.MappingNode {
+		return
+	}
+	index := mappingKeyIndex(knowledge, "sources")
+	if index < 0 {
+		return
+	}
+	sources := knowledge.Content[index+1]
+	if sources.Kind != yaml.SequenceNode {
+		removeAuthoredPath(root, []string{"agent", "knowledge", "sources"})
+		return
+	}
+	filtered := make([]*yaml.Node, 0, len(sources.Content))
+	for _, item := range sources.Content {
+		if item == nil || item.Kind != yaml.MappingNode {
+			continue
+		}
+		pathNode := mappingValue(item, "path")
+		if pathNode == nil || pathNode.Kind != yaml.ScalarNode {
+			continue
+		}
+		cleaned, ok := sanitizeNativeRepoPath(pathNode.Value)
+		if !ok {
+			continue
+		}
+		pathNode.Value = cleaned
+		pathNode.Tag = "!!str"
+		retainAuthoredKeys(item, "name", "path")
+		clearAuthoredComments(item)
+		filtered = append(filtered, item)
+	}
+	clearAuthoredPathAncestorComments(root, []string{"agent", "knowledge"})
+	if len(filtered) == 0 {
+		removeAuthoredPath(root, []string{"agent", "knowledge", "sources"})
+		return
+	}
+	knowledge.Content[index] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "sources"}
+	knowledge.Content[index+1] = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq", Content: filtered}
+}
+
 func authoredSourceFiles(sources ProjectDefinitionSources) map[string]string {
 	files := map[string]string{"WORKFLOW.md": string(sources.Workflow)}
 	if sources.HasConfig {
@@ -204,7 +345,7 @@ func authoredSourceFiles(sources ProjectDefinitionSources) map[string]string {
 }
 
 func sourcesFromAuthoredFiles(files map[string]string) ProjectDefinitionSources {
-	sources := ProjectDefinitionSources{Workflow: []byte(files["WORKFLOW.md"]), WorkflowPath: "WORKFLOW.md", ConfigPath: "detent.yaml"}
+	sources := ProjectDefinitionSources{localDigestOnly: true, Workflow: []byte(files["WORKFLOW.md"]), WorkflowPath: "WORKFLOW.md", ConfigPath: "detent.yaml"}
 	value, present := files["detent.yaml"]
 	sources.Config, sources.HasConfig = []byte(value), present
 	value, present = files["WORKFLOW.local.md"]

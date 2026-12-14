@@ -3,7 +3,6 @@ package hubserver
 import (
 	"bufio"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,6 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspacesession"
@@ -27,26 +32,33 @@ func TestHostedEventsWorkspace(t *testing.T) {
 	})
 	user := f.user(t, "member", "member", "member@example.test", "write", "")
 	item := f.seedIssue(t, 1)
+	before := dashboardPostgresHead(t, f)
 	response := f.request(t, user, http.MethodPost, f.base+"/workspaces", workspaceRequest{
 		Mutation: tracker.Mutation{IdempotencyKey: "stream-workspace"}, WorkItemID: string(item), Requires: []string{"files"},
 	})
 	requireNativeStatus(t, response, http.StatusCreated)
 	var session workspacesession.Session
 	decodeHubResponse(t, response, &session)
-	scanner := openHostedTestStream(t, f, user, "?workspace="+session.ID)
+	scanner := openHostedTestStream(t, f, user, "?workspace="+session.ID+"&since="+strconv.FormatInt(before, 10))
 	for _, state := range []string{"requested", "starting", "ready", "idle", "closed"} {
 		if !t.Run(state, func(t *testing.T) {
 			if state == workspacesession.StateClosed {
 				requireNativeStatus(t, f.request(t, user, http.MethodDelete, f.base+"/workspaces/"+session.ID, nil), http.StatusNoContent)
 			} else if state != workspacesession.StateRequested {
-				err := f.service.hubTransact(t.Context(), func(tx *sql.Tx, now time.Time) error {
-					record, err := readWorkspaceByID(t.Context(), tx, session.ID)
+				err := f.service.config.TenantRepository.WriteTenant(t.Context(), "org_security", corestore.Serving, func(writer tenantstore.Writer) error {
+					owner := writer.(postgres.WorkspaceWriter)
+					record, err := owner.WorkspaceSession(t.Context(), f.project, session.ID)
 					if err != nil {
 						return err
 					}
-					record.Capabilities = &workspacesession.Capabilities{Files: true}
+					expected := record
+					record.Capabilities = []string{"files"}
 					record.ReadOnly = true
-					_, err = f.service.workspaces.transition(t.Context(), tx, record, state, "", now)
+					now := f.service.config.Clock()
+					if state == workspacesession.StateReady && record.OpenedAt == nil {
+						record.OpenedAt = &now
+					}
+					_, err = updateWorkspaceState(t.Context(), owner, record, expected, state, "", now)
 					return err
 				})
 				if err != nil {
@@ -77,11 +89,42 @@ func TestHostedEventsWorkspace(t *testing.T) {
 				}
 				break
 			}
+			if state == workspacesession.StateReady {
+				response := f.request(t, user, http.MethodPost, f.base+"/actions", projectActionRequest{Mutation: tracker.Mutation{IdempotencyKey: "stream-action"}, Name: "Example action", Command: "true"})
+				requireNativeStatus(t, response, http.StatusCreated)
+				var action workspacesession.Action
+				decodeHubResponse(t, response, &action)
+				runID := hubapi.NewID("run")
+				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(w tenantstore.Writer) error {
+					_, err := w.(postgres.RelayActionWriter).CreateActionRun(t.Context(), postgres.CreateActionRunInput{ID: runID, OrganizationID: f.service.accessOrganization(), ProjectID: f.project, ActionID: action.ID, WorkspaceID: session.ID, CreatedBy: user.identity.Subject, CreatedAt: f.service.config.Clock()})
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				for {
+					kind, data := readHostedEvent(t, scanner)
+					if !strings.HasPrefix(kind, "action_run.") {
+						continue
+					}
+					var actual workspacesession.Run
+					if err := json.Unmarshal([]byte(data), &actual); err != nil {
+						t.Fatal(err)
+					}
+					response := f.request(t, user, http.MethodGet, f.base+"/actions/"+action.ID+"/runs/"+runID, nil)
+					requireNativeStatus(t, response, http.StatusOK)
+					var expected workspacesession.Run
+					decodeHubResponse(t, response, &expected)
+					if kind != "action_run.queued" || actual.ID != runID || actual.WorkspaceID != session.ID || actual.Command != "true" || !reflect.DeepEqual(actual, expected) {
+						t.Fatalf("action event=%q resource=%#v API=%#v", kind, actual, expected)
+					}
+					break
+				}
+			}
 		}) {
 			return
 		}
 	}
-	reconnect := openHostedTestStream(t, f, user, "?workspace="+session.ID)
+	reconnect := openHostedTestStream(t, f, user, "?workspace="+session.ID+"&since="+strconv.FormatInt(before, 10))
 	var kind, data string
 	for kind != "workspace.closed" {
 		kind, data = readHostedEvent(t, reconnect)
@@ -91,7 +134,17 @@ func TestHostedEventsWorkspace(t *testing.T) {
 		t.Fatalf("reconnected resource = %q %#v: %v", kind, resumed, err)
 	}
 	var open int
-	if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM workspace_items WHERE workspace_id = ? AND closed_at IS NULL", session.ID).Scan(&open); err != nil || open != 0 {
+	err := f.service.config.TenantRepository.ReadTenant(t.Context(), "org_security", corestore.Serving, func(reader tenantstore.Reader) error {
+		item, err := reader.(postgres.WorkspaceReader).WorkspaceDispatchItem(t.Context(), f.project, session.ID)
+		if err != nil {
+			return err
+		}
+		if item.ClosedAt == nil {
+			open++
+		}
+		return nil
+	})
+	if err != nil || open != 0 {
 		t.Fatalf("dispatch association still open = %d: %v", open, err)
 	}
 	requireNativeStatus(t, f.request(t, user, http.MethodPost, f.base+"/workspaces", workspaceRequest{
@@ -99,8 +152,10 @@ func TestHostedEventsWorkspace(t *testing.T) {
 	}), http.StatusForbidden)
 	other := f
 	other.project = "prj_other"
-	if _, err := f.service.database.db.ExecContext(t.Context(), `INSERT INTO projects(id, organization_id, name, profile, states_json, created_at, github_repository_enabled)
-VALUES (?, 'org_security', 'Other project', 'native', '[]', ?, 0)`, other.project, formatHubTime(time.Now())); err != nil {
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), "org_security", corestore.Serving, func(writer tenantstore.Writer) error {
+		_, err := writer.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: "org_security", ID: other.project, Name: "Other project", Profile: "native"}, States: nativeFixtureStates()})
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	other.grant(t, user, false, false)
@@ -112,7 +167,7 @@ VALUES (?, 'org_security', 'Other project', 'native', '[]', ?, 0)`, other.projec
 	}{
 		{"invalid workspace", string(f.project), "invalid", http.StatusNotFound},
 		{"missing workspace", string(f.project), workspacesession.NewID(), http.StatusNotFound},
-		{"ungranted project", "prj_ungranted", session.ID, http.StatusForbidden},
+		{"ungranted project", "prj_ungranted", session.ID, http.StatusNotFound},
 		{"workspace from another project", string(other.project), session.ID, http.StatusNotFound},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -126,20 +181,20 @@ func TestHostedEventsActivityIncludesChangesBelowIssueMaximum(t *testing.T) {
 	f := newHostedSecurityFixture(t)
 	user := f.user(t, "viewer", "viewer", "viewer@example.test", "read", "")
 	high, low := f.seedIssue(t, 1), f.seedIssue(t, 2)
-	scope := nativeScope{organization: "org_security", project: f.project, credential: apiCredential{ID: "fixture", Scope: apiScopeAdmin}}
+	scope := hubscope.NativeScope{Organization: "org_security", Project: f.project, Credential: hubapi.APICredential{ID: "fixture", Scope: hubapi.APIScopeAdmin}}
 	appendEvent := func(item tracker.NativeWorkItemID, kind string, data tracker.CollaborationData) {
 		t.Helper()
-		if err := f.service.hubTransact(t.Context(), func(tx *sql.Tx, now time.Time) error {
-			return appendNativeHistory(t.Context(), tx, scope, string(item), kind, data, now)
-		}); err != nil {
-			t.Fatal(err)
-		}
+		appendAnalyticsTestEvent(t, f.service, scope, item, kind, data, f.service.config.Clock())
 	}
 	for range 10 {
 		appendEvent(high, "issue.edited", tracker.CollaborationData{})
 	}
-	previous, _, err := readDashboardWatermark(t.Context(), f.service.database.reader, scope)
-	if err != nil {
+	var previous int64
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		watermark, err := r.BoardSequence(t.Context(), scope.Project)
+		previous = watermark.Sequence
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	scanner := openHostedTestStream(t, f, user, "?since="+strconv.FormatInt(previous, 10))
@@ -158,28 +213,25 @@ func TestHostedEventsHealthFinding(t *testing.T) {
 	user := f.user(t, "member", "member", "member@example.test", "read", "")
 	now := time.Date(2026, 10, 6, 18, 0, 0, 0, time.UTC)
 	finding := newHealthFinding("dead_man", "flow", "project", string(f.project), "No landings", "Check admission", []string{string(f.project)}, healthEvidence{})
-	scope := nativeScope{organization: "org_security", project: f.project}
+	scope := hubscope.NativeScope{Organization: "org_security", Project: f.project}
 	write := func(at time.Time, findings []healthFinding) int64 {
 		t.Helper()
-		previous, _, err := readDashboardWatermark(t.Context(), f.service.database.reader, scope)
+		var previous int64
+		err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+			watermark, err := r.BoardSequence(t.Context(), scope.Project)
+			previous = watermark.Sequence
+			return err
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer tx.Rollback()
-		if _, err := writeHealthEvaluation(t.Context(), tx, "org_security", at, findings); err != nil {
-			t.Fatal(err)
-		}
-		if err := tx.Commit(); err != nil {
+		if err := f.service.publishHealthEvaluation(t.Context(), scope.Organization, at, findings); err != nil {
 			t.Fatal(err)
 		}
 		return previous
 	}
 	previous := write(now, []healthFinding{finding})
-	scanner := openHostedTestStream(t, f, user, "")
+	scanner := openHostedTestStream(t, f, user, "?since="+strconv.FormatInt(previous, 10))
 	var findingID string
 	for _, state := range []struct {
 		at     time.Time
@@ -210,7 +262,7 @@ func TestHostedEventsHealthFinding(t *testing.T) {
 			break
 		}
 	}
-	page, err := f.service.readHealthFindings(t.Context(), nativeScope{organization: "org_security", project: f.project, credential: apiCredential{Scope: apiScopeAdmin}}, "open", "", "", 100)
+	page, err := f.service.readHealthFindings(t.Context(), hubscope.NativeScope{Organization: "org_security", Project: f.project, Credential: hubapi.APICredential{Scope: hubapi.APIScopeAdmin}}, "open", "", "", 100)
 	if err != nil || len(page.Items) != 0 {
 		t.Fatalf("resolved findings = %#v: %v", page, err)
 	}
@@ -221,9 +273,13 @@ func TestHostedEventsIssue(t *testing.T) {
 	f := newHostedSecurityFixture(t)
 	user := f.user(t, "viewer", "viewer", "viewer@example.test", "read", "")
 	item, unrelated := f.seedIssue(t, 1), f.seedIssue(t, 2)
-	scope := nativeScope{organization: "org_security", project: f.project, credential: apiCredential{ID: "fixture", Scope: apiScopeAdmin}}
-	previous, _, err := readDashboardWatermark(t.Context(), f.service.database.reader, scope)
-	if err != nil {
+	scope := hubscope.NativeScope{Organization: "org_security", Project: f.project, Credential: hubapi.APICredential{ID: "fixture", Scope: hubapi.APIScopeAdmin}}
+	var previous int64
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		watermark, err := r.BoardSequence(t.Context(), scope.Project)
+		previous = watermark.Sequence
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	scanner := openHostedTestStream(t, f, user, "?work_item="+string(item)+"&since="+strconv.FormatInt(previous, 10))
@@ -239,11 +295,7 @@ func TestHostedEventsIssue(t *testing.T) {
 		{"selected change", item, "change.version_published", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if err := f.service.hubTransact(t.Context(), func(tx *sql.Tx, now time.Time) error {
-				return appendNativeHistory(t.Context(), tx, scope, string(test.item), test.kind, tracker.CollaborationData{}, now)
-			}); err != nil {
-				t.Fatal(err)
-			}
+			appendAnalyticsTestEvent(t, f.service, scope, test.item, test.kind, tracker.CollaborationData{}, f.service.config.Clock())
 			next := previous
 			for {
 				kind, data := readHostedEvent(t, scanner)
@@ -271,31 +323,22 @@ func TestHostedEventsIssue(t *testing.T) {
 	for _, query := range []string{"?work_item=invalid", "?work_item=wi_missing"} {
 		requireNativeStatus(t, f.request(t, user, http.MethodGet, "/projects/"+string(f.project)+"/events"+query, nil), http.StatusNotFound)
 	}
-	rows, err := f.service.database.db.QueryContext(t.Context(), "EXPLAIN QUERY PLAN SELECT event_sequence FROM issues WHERE organization_id = ? AND project_id = ? AND native_id = ?", scope.organization, scope.project, item)
-	if err != nil {
+	ctx := t.Context()
+	if err := f.service.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		row, err := r.WorkItem(ctx, scope.Project, item)
+		if err == nil && (row.NativeID != item || row.EventSequence < 1) {
+			return errors.New("selected issue observation did not return current evidence")
+		}
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
-	var plan []string
-	for rows.Next() {
-		var id, parent, unused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
-			t.Fatal(err)
-		}
-		plan = append(plan, detail)
-		if !strings.Contains(detail, "SEARCH issues USING INDEX") {
-			t.Fatalf("unbounded issue observation query: %s", detail)
-		}
-	}
-	if err := rows.Err(); err != nil || len(plan) == 0 {
-		t.Fatalf("query plan=%v err=%v", plan, err)
-	}
-	t.Logf("selected issue observation query plan: %v", plan)
-	if _, err := f.service.database.db.ExecContext(t.Context(), "DELETE FROM hosted_project_grants WHERE user_id = ?", user.identity.Subject); err != nil {
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.DeleteAccessProjectGrant(t.Context(), user.identity.Subject, scope.Project)
+	}); err != nil {
 		t.Fatal(err)
 	}
-	requireNativeStatus(t, f.request(t, user, http.MethodGet, "/projects/"+string(f.project)+"/events?work_item="+string(item), nil), http.StatusForbidden)
+	requireNativeStatus(t, f.request(t, user, http.MethodGet, "/projects/"+string(f.project)+"/events?work_item="+string(item), nil), http.StatusNotFound)
 }
 
 type hostedStreamWriter struct {

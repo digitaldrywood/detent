@@ -6,19 +6,14 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/provenance"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
-	"github.com/digitaldrywood/detent/internal/staleness"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 )
 
 func (o *Orchestrator) schedulerObservedStates() []string {
 	states := append([]string{blockedStatusState}, autoPromoteFetchStates(o.cfg.AutoPromote)...)
-	if cfg := gate.EffectivePlan(o.cfg.Plan); cfg.Enabled {
-		states = append(states, cfg.Stop)
-	}
 	cfg := normalizeDependencyAutoUnblockConfig(o.cfg.DependencyAutoUnblock)
 	if cfg.Enabled {
 		states = append(states, cfg.SourceStates...)
@@ -305,20 +300,16 @@ func (o *Orchestrator) reconcileRunningIssues(ctx context.Context, state *State,
 
 		running := state.Running[id]
 		refreshed := o.hydrateRunningIssueComments(ctx, mergeIssueTrackerFields(running.Issue, issue))
-		if _, _, err := o.observeLane(ctx, state, refreshed, now); err != nil && o.logger != nil {
-			o.logger.Warn("running lane observation failed", "issue_id", id, "error", err)
+		if _, _, err := o.observeLane(ctx, state, refreshed, now); err != nil {
+			if o.logger != nil {
+				o.logger.Warn("running lane observation failed", "issue_id", id, "error", err)
+			}
+			continue
 		}
 		if normalizeState(running.Issue.State) != normalizeState(refreshed.State) {
 			running.CompletionLane = refreshed.State
 		}
 		running.Issue = refreshed
-		if (running.Mode == runpkg.RunModeMerge || running.Mode == "" && running.CompletionLane == "" && mergeWorkerIssue(running.Issue)) && normalizeState(refreshed.State) == normalizeState(autoPromoteMergingState) {
-			var revoked bool
-			running, revoked = o.revokeRunningMergeIfIneligible(ctx, state, running, now)
-			if revoked {
-				continue
-			}
-		}
 		state.Running[id] = running
 
 		if claimed, ok := state.Claimed[id]; ok {
@@ -440,6 +431,9 @@ func mergeIssueTrackerFields(current, refreshed connector.Issue) connector.Issue
 	if refreshed.StageUpdatedAt != nil {
 		merged.StageUpdatedAt = refreshed.StageUpdatedAt
 		merged.StageUpdatedActor = refreshed.StageUpdatedActor
+	} else if normalizeState(merged.State) != normalizeState(current.State) || refreshed.Metadata["hub_revision"] != "" && refreshed.Metadata["hub_revision"] != current.Metadata["hub_revision"] {
+		merged.StageUpdatedAt = nil
+		merged.StageUpdatedActor = connector.IssueActor{}
 	} else if strings.TrimSpace(refreshed.StageUpdatedActor.Login) != "" || strings.TrimSpace(refreshed.StageUpdatedActor.Kind) != "" {
 		merged.StageUpdatedActor = refreshed.StageUpdatedActor
 	}
@@ -485,7 +479,6 @@ func (o *Orchestrator) finishRefresh(state *State, now time.Time, captureREST bo
 	}
 	o.syncGitHubRESTCapacityOutage(state, now)
 	if o.scheduling == nil {
-		o.finalizeGitHubLookupProviderProbe(state, now)
 		o.syncGitHubLookupBackoff(state, now)
 	}
 
@@ -660,6 +653,13 @@ func blockedStatusRuntimeCause(state *State, issue connector.Issue) string {
 	return ""
 }
 
+func blockedRecoveryMetadataCause(recovery *workflowLaneBlockedRecoveryMetadata) string {
+	if recovery == nil {
+		return ""
+	}
+	return firstNonBlank(strings.TrimSpace(recovery.Cause), strings.TrimSpace(recovery.HoldReason))
+}
+
 func blockedStatusTimelineCause(issue connector.Issue, events []store.WorkflowPhaseEvent) string {
 	entry, ok := latestCurrentLaneEntry(events, blockedStatusState)
 	if !ok || !workflowLaneEntryMatchesCurrent(issue, entry) {
@@ -738,11 +738,16 @@ func blockedStatusCauseRecorded(reason string) bool {
 	return !blockedStatusReasonUnknown(reason)
 }
 
+const (
+	reasonBlockedCauseUnrecorded = "blocked, cause unrecorded"
+	reasonBlockedOutsideDetent   = "blocked outside Detent; no cause recorded by the tracker"
+)
+
 func blockedStatusReasonUnknown(reason string) bool {
 	reason = strings.TrimSpace(reason)
 	return reason == "" ||
-		strings.EqualFold(reason, staleness.ReasonBlockedCauseUnrecorded) ||
-		strings.EqualFold(reason, staleness.ReasonBlockedOutsideDetent)
+		strings.EqualFold(reason, reasonBlockedCauseUnrecorded) ||
+		strings.EqualFold(reason, reasonBlockedOutsideDetent)
 }
 
 // blockedStatusReason applies the operator-facing cause precedence: Detent's
@@ -760,5 +765,5 @@ func blockedStatusReason(issue connector.Issue, terminalStates []string, detentC
 	if blockedRefsUnresolved(issue.BlockedBy, terminalStates) {
 		return blockedReasonDependency
 	}
-	return staleness.ReasonBlockedOutsideDetent
+	return reasonBlockedOutsideDetent
 }

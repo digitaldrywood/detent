@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -39,23 +38,15 @@ func TestPlatformMemberSeeding(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			registry, err := OpenRegistry(t.Context(), filepath.Join(t.TempDir(), "registry.db"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				if err := registry.Close(); err != nil {
-					t.Error(err)
-				}
-			})
+			registry := openTestRegistry(t)
 			for email, role := range test.existing {
-				if _, err := registry.store.db.ExecContext(t.Context(), "INSERT INTO platform_members VALUES(?,?, 'existing','time','time')", email, role); err != nil {
+				if _, err := registry.store.db.ExecContext(t.Context(), "INSERT INTO platform.platform_members VALUES($1,$2, 'existing',$3,$4)", email, role, time.Now(), time.Now()); err != nil {
 					t.Fatal(err)
 				}
 			}
-			test.config.now = time.Now
+			test.config.Now = time.Now
 			test.config.Logger = slog.New(slog.DiscardHandler)
-			err = registry.seedPlatformMembers(t.Context(), test.config)
+			err := registry.seedPlatformMembers(t.Context(), test.config)
 			if (err != nil) != test.fail {
 				t.Fatalf("seed = %v", err)
 			}
@@ -73,7 +64,7 @@ func TestPlatformMemberSeeding(t *testing.T) {
 				}
 			}
 			var seeded int
-			if err := registry.store.db.QueryRowContext(t.Context(), "SELECT count(*) FROM platform_member_changes WHERE action='seeded' AND actor_email='bootstrap' AND reason!=''").Scan(&seeded); err != nil || int64(seeded) != listing.Revision {
+			if err := registry.store.db.QueryRowContext(t.Context(), "SELECT count(*) FROM platform.platform_member_changes WHERE action='seeded' AND actor_email='bootstrap' AND reason!=''").Scan(&seeded); err != nil || int64(seeded) != listing.Revision {
 				t.Fatalf("seeded = %d, revision = %d, %v", seeded, listing.Revision, err)
 			}
 			if err := registry.seedPlatformMembers(t.Context(), test.config); err != nil {
@@ -84,7 +75,7 @@ func TestPlatformMemberSeeding(t *testing.T) {
 				t.Fatalf("startup replay = %+v, %v", again, err)
 			}
 			if listing.Revision > 0 {
-				for _, statement := range []string{"DELETE FROM platform_member_changes", "UPDATE platform_member_changes SET role='viewer'"} {
+				for _, statement := range []string{"DELETE FROM platform.platform_member_changes", "UPDATE platform.platform_member_changes SET role='viewer'"} {
 					if _, err := registry.store.db.ExecContext(t.Context(), statement); err == nil {
 						t.Fatalf("audit mutation allowed: %s", statement)
 					}
@@ -96,7 +87,7 @@ func TestPlatformMemberSeeding(t *testing.T) {
 
 func memberRequest(t *testing.T, b *browser, method, email string, body map[string]any, csrf bool) (int, []byte) {
 	t.Helper()
-	_, sessionBody := b.get("/api/cloud/session")
+	_, sessionBody := b.Get("/api/cloud/session")
 	var session struct {
 		CSRF string `json:"csrf"`
 	}
@@ -119,43 +110,46 @@ func memberRequest(t *testing.T, b *browser, method, email string, body map[stri
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, cookie := range b.jar.Cookies(base) {
+	for _, cookie := range b.Jar.Cookies(base) {
 		request.AddCookie(cookie)
 	}
 	recorder := httptest.NewRecorder()
-	b.entry.ServeHTTP(recorder, request)
+	b.Entry.ServeHTTP(recorder, request)
 	return recorder.Code, recorder.Body.Bytes()
 }
 
 func TestPlatformMembersAPI(t *testing.T) {
 	t.Parallel()
-	f := newEntryFixture(t)
+	for _, backend := range []string{"postgres"} {
+		t.Run(backend, func(t *testing.T) { testPlatformMembersAPI(t, entryBackendConfig(t, backend)) })
+	}
+}
+
+func testPlatformMembersAPI(t *testing.T, configureStorage func(*Config)) {
+	t.Parallel()
+	f := newEntryFixture(t, configureStorage)
 	for email, role := range map[string]string{"admin@example.test": "admin", "supporter@example.test": "support", "billing@example.test": "billing", "viewer@example.test": "viewer"} {
-		if _, err := f.service.registry.store.db.ExecContext(t.Context(), "INSERT INTO platform_members VALUES(?,?, 'fixture','time','time')", email, role); err != nil {
+		if _, err := f.service.registry.store.db.ExecContext(t.Context(), "INSERT INTO platform.platform_members VALUES($1,$2, 'fixture',$3,$4)", email, role, formatTime(f.service.config.Now()), formatTime(f.service.config.Now())); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, role := range []string{"admin", "support", "billing", "viewer", "customer", "impersonation"} {
 		t.Run(role, func(t *testing.T) {
 			email := map[string]string{"admin": "admin@example.test", "support": "supporter@example.test", "billing": "billing@example.test", "viewer": "viewer@example.test", "customer": "customer@example.test", "impersonation": "admin@example.test"}[role]
-			f.provider.users["user_"+role] = email
+			f.provider.Users["user_"+role] = email
 			b := newBrowser(t, f.service.Handler())
-			b.login("/auth/oidc/start", "user_"+role+":")
+			b.Login("/auth/oidc/start", "user_"+role+":")
 			if role == "impersonation" {
 				session, err := f.service.auth.session(t.Context(), apikey.HashToken(sessionCookie(t, b, f.service)))
 				if err != nil {
 					t.Fatal(err)
 				}
 				session.Identity.SupportActor = "admin@example.test"
-				identityRaw, err := json.Marshal(session.Identity)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := f.service.auth.store.db.ExecContext(t.Context(), "UPDATE sessions SET identity_json=? WHERE token_hash=?", string(identityRaw), session.Hash); err != nil {
+				if _, err := f.service.auth.store.db.ExecContext(t.Context(), "UPDATE platform.sessions SET support_actor=$1 WHERE token_hash=$2", session.Identity.SupportActor, session.Hash); err != nil {
 					t.Fatal(err)
 				}
 			}
-			response, raw := b.get("/api/cloud/platform/members")
+			response, raw := b.Get("/api/cloud/platform/members")
 			want := http.StatusOK
 			if role == "customer" || role == "impersonation" {
 				want = http.StatusForbidden
@@ -170,7 +164,7 @@ func TestPlatformMembersAPI(t *testing.T) {
 					t.Fatalf("member listing = %+v", listing)
 				}
 			}
-			_, sessionRaw := b.get("/api/cloud/session")
+			_, sessionRaw := b.Get("/api/cloud/session")
 			var account struct {
 				PlatformRole string `json:"platform_role"`
 			}
@@ -182,7 +176,7 @@ func TestPlatformMembersAPI(t *testing.T) {
 			if account.PlatformRole != wantRole {
 				t.Fatalf("session role = %q, want %q", account.PlatformRole, wantRole)
 			}
-			_, listingRaw := b.get("/api/cloud/organizations")
+			_, listingRaw := b.Get("/api/cloud/organizations")
 			var listing struct {
 				CanGrant bool `json:"can_grant"`
 			}
@@ -206,9 +200,9 @@ func TestPlatformMembersAPI(t *testing.T) {
 		})
 	}
 	admin := newBrowser(t, f.service.Handler())
-	admin.login("/auth/oidc/start", "user_admin:")
+	admin.Login("/auth/oidc/start", "user_admin:")
 	read := func() platformMembersResult {
-		_, raw := admin.get("/api/cloud/platform/members")
+		_, raw := admin.Get("/api/cloud/platform/members")
 		var result platformMembersResult
 		decodeJSON(t, raw, &result)
 		return result
@@ -283,7 +277,7 @@ func TestPlatformMembersAPI(t *testing.T) {
 		})
 	}
 	var changes int
-	if err := f.service.registry.store.db.QueryRowContext(t.Context(), "SELECT count(*) FROM platform_member_changes WHERE actor_subject='user_admin' AND actor_email='admin@example.test' AND reason!='' AND action IN ('added','role_changed','removed')").Scan(&changes); err != nil || changes != 3 {
+	if err := f.service.registry.store.db.QueryRowContext(t.Context(), "SELECT count(*) FROM platform.platform_member_changes WHERE actor_subject='user_admin' AND actor_email='admin@example.test' AND reason!='' AND action IN ('added','role_changed','removed')").Scan(&changes); err != nil || changes != 3 {
 		t.Fatalf("changes = %d %v", changes, err)
 	}
 	for _, event := range []string{platformMemberList, platformMemberAdd, platformMemberChange, platformMemberRemove} {
@@ -291,7 +285,7 @@ func TestPlatformMembersAPI(t *testing.T) {
 			t.Fatalf("missing audit %s", event)
 		}
 	}
-	if _, err := f.service.registry.store.db.ExecContext(t.Context(), "DELETE FROM platform_members WHERE email='bootstrap@example.test'"); err != nil {
+	if _, err := f.service.registry.store.db.ExecContext(t.Context(), "DELETE FROM platform.platform_members WHERE email='bootstrap@example.test'"); err != nil {
 		t.Fatal(err)
 	}
 	for _, method := range []string{http.MethodPatch, http.MethodDelete} {
@@ -311,7 +305,7 @@ func sessionCookie(t *testing.T, b *browser, s *Service) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, cookie := range b.jar.Cookies(base) {
+	for _, cookie := range b.Jar.Cookies(base) {
 		if cookie.Name == s.cookieName("session") {
 			return cookie.Value
 		}

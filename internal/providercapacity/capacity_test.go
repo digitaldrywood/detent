@@ -2,9 +2,11 @@ package providercapacity
 
 import (
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -51,6 +53,9 @@ func TestReportValidation(t *testing.T) {
 		{"provider", func(r *Report) { r.Provider = "account@example.com" }},
 		{"backend", func(r *Report) { r.Backend = "two words" }},
 		{"account", func(r *Report) { r.AccountAlias = "email@example.com" }},
+		{"account label too long", func(r *Report) { r.AccountLabel = strings.Repeat("a", 129) }},
+		{"account label with newline", func(r *Report) { r.AccountLabel = "user@example.com\n" }},
+		{"account label with leading space", func(r *Report) { r.AccountLabel = " user@example.com" }},
 		{"shared account", func(r *Report) { r.SharedAccountAlias = strings.Repeat("a", 65) }},
 		{"negative concurrency", func(r *Report) { r.MaxConcurrent = -1 }},
 		{"oversized concurrency", func(r *Report) { r.MaxConcurrent = 10001 }},
@@ -220,8 +225,8 @@ func TestLoadReports(t *testing.T) {
 			}
 		})
 	}
-	if _, err := Load(filepath.Join(t.TempDir(), "missing")); err == nil {
-		t.Fatal("missing file accepted")
+	if _, err := Load(filepath.Join(t.TempDir(), "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing file err = %v, want os.ErrNotExist", err)
 	}
 }
 
@@ -229,17 +234,25 @@ func TestProviderCompatibility(t *testing.T) {
 	t.Parallel()
 	r := testReport()
 	for _, test := range []struct {
+		name             string
+		report           Report
 		requirement      Requirement
 		valid, supported bool
 	}{
-		{Requirement{Role: "code", Backend: "codex", Model: "sol"}, true, true},
-		{Requirement{Role: "plan", Backend: "codex", Model: "astra"}, true, false},
-		{Requirement{Role: "code", Backend: "claude", Model: "sol"}, true, false},
-		{Requirement{Role: "code", Backend: "codex", Model: ""}, false, false},
+		{"listed model on same backend", r, Requirement{Role: "code", Backend: "codex", Model: "sol"}, true, true},
+		{"unlisted model on same backend", r, Requirement{Role: "plan", Backend: "codex", Model: "astra"}, true, true},
+		{"non-catalog stage model on antigravity report", Report{Provider: "antigravity", Backend: "antigravity", AccountAlias: "work", Models: []string{"provider_default"}, Availability: "unknown", ObservedAt: r.ObservedAt}, Requirement{Role: "code", Backend: "antigravity", Model: "gemini-4-neon-medium"}, true, true},
+		{"non-catalog stage model on claude report", Report{Provider: "anthropic", Backend: "claude", AccountAlias: "work", Models: []string{"provider_default"}, Availability: "unknown", ObservedAt: r.ObservedAt}, Requirement{Role: "plan", Backend: "claude", Model: "claude-fable-5-2"}, true, true},
+		{"different backend", r, Requirement{Role: "code", Backend: "claude", Model: "sol"}, true, false},
+		{"empty requirement backend", r, Requirement{Role: "code", Backend: "", Model: "sol"}, false, false},
+		{"empty report backend", Report{}, Requirement{Role: "code", Backend: "", Model: "sol"}, false, false},
+		{"empty requirement model fails validation", r, Requirement{Role: "code", Backend: "codex", Model: ""}, false, true},
 	} {
-		if (test.requirement.Validate() == nil) != test.valid || r.Supports(test.requirement) != test.supported {
-			t.Fatalf("invalid compatibility: %+v", test)
-		}
+		t.Run(test.name, func(t *testing.T) {
+			if (test.requirement.Validate() == nil) != test.valid || test.report.Supports(test.requirement) != test.supported {
+				t.Fatalf("invalid compatibility: %+v", test)
+			}
+		})
 	}
 	if r.Pool() != "openai/shared/team" {
 		t.Fatal(r.Pool())
@@ -294,6 +307,7 @@ func TestReportBilling(t *testing.T) {
 		t.Run(billing, func(t *testing.T) {
 			report := testReport()
 			report.Billing = billing
+			report.AccountLabel = "operator@example.com"
 			if err := Validate([]Report{report}); err != nil {
 				t.Fatal(err)
 			}
@@ -305,5 +319,53 @@ func TestReportBilling(t *testing.T) {
 				t.Fatalf("billing = %q, want %q", got, want)
 			}
 		})
+	}
+}
+
+func TestDeclarationValidationAndApply(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name  string
+		decls []Declaration
+		valid bool
+	}{
+		{"empty", nil, true},
+		{"valid declaration", []Declaration{{Provider: "openai", Backend: "codex", AccountAlias: "team-a", SharedAccountAlias: "shared-a", MaxConcurrent: 2}}, true},
+		{"optional aliases and zero limit", []Declaration{{Provider: "openai", Backend: "codex"}}, true},
+		{"invalid provider", []Declaration{{Provider: "bad provider", Backend: "codex"}}, false},
+		{"invalid backend", []Declaration{{Provider: "openai", Backend: ""}}, false},
+		{"invalid account alias", []Declaration{{Provider: "openai", Backend: "codex", AccountAlias: "user@example.com"}}, false},
+		{"invalid shared alias", []Declaration{{Provider: "openai", Backend: "codex", SharedAccountAlias: strings.Repeat("a", 65)}}, false},
+		{"negative limit", []Declaration{{Provider: "openai", Backend: "codex", MaxConcurrent: -1}}, false},
+		{"oversized limit", []Declaration{{Provider: "openai", Backend: "codex", MaxConcurrent: 10001}}, false},
+		{"duplicate backend", []Declaration{{Provider: "openai", Backend: "codex"}, {Provider: "openai", Backend: "codex"}}, false},
+		{"too many declarations", make([]Declaration, 33), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if err := ValidateDeclarations(test.decls); (err == nil) != test.valid {
+				t.Fatalf("ValidateDeclarations() = %v, valid = %t", err, test.valid)
+			}
+		})
+	}
+
+	now := time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)
+	live := []Report{
+		{Provider: "openai", Backend: "codex", AccountAlias: "runner-2", Models: []string{"sol", "provider_default"}, Availability: "unknown", ObservedAt: now},
+		{Provider: "anthropic", Backend: "claude", AccountAlias: "runner-2", Models: []string{"opus", "provider_default"}, Availability: "unknown", ObservedAt: now},
+	}
+	decls := []Declaration{
+		{Provider: "openai", Backend: "codex", AccountAlias: "team-codex", SharedAccountAlias: "shared-openai", MaxConcurrent: 3},
+		{Provider: "openai", Backend: "claude", AccountAlias: "wrong-provider", SharedAccountAlias: "wrong", MaxConcurrent: 1},
+		{Provider: "google", Backend: "antigravity", AccountAlias: "absent-live", SharedAccountAlias: "shared-google", MaxConcurrent: 2},
+	}
+	got := ApplyDeclarations(live, decls)
+	if len(got) != 2 {
+		t.Fatalf("ApplyDeclarations fabricated or dropped reports: %+v", got)
+	}
+	if got[0].AccountAlias != "team-codex" || got[0].SharedAccountAlias != "shared-openai" || got[0].MaxConcurrent != 3 || !reflect.DeepEqual(got[0].Models, live[0].Models) {
+		t.Fatalf("matching declaration not applied: %+v", got[0])
+	}
+	if got[1].AccountAlias != "runner-2" || got[1].SharedAccountAlias != "" || got[1].MaxConcurrent != 0 {
+		t.Fatalf("mismatched provider declaration modified report: %+v", got[1])
 	}
 }

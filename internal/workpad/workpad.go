@@ -33,6 +33,8 @@ const (
 	FieldCompletionGeneration            = "completion_generation"
 	FieldCompletionCleanlinessResolution = "completion_cleanliness_resolution"
 	CompletionOperational                = "operational"
+	CompletionNoChange                   = "no_change_needed"
+	FieldCompletionVerifiedSHA           = "completion_verified_sha"
 
 	BlockerOwnerOrchestrator = "orchestrator"
 	BlockerOwnerHuman        = "human"
@@ -56,7 +58,8 @@ type ReviewDisposition struct {
 }
 
 type Signal struct {
-	ReviewDispositions []ReviewDisposition `json:"review_dispositions,omitempty" yaml:"review_dispositions,omitempty"`
+	ExplicitHumanBlocker bool                `json:"-" yaml:"-"`
+	ReviewDispositions   []ReviewDisposition `json:"review_dispositions,omitempty" yaml:"review_dispositions,omitempty"`
 	// UnknownKeys records ignored YAML field paths for diagnostics only.
 	UnknownKeys []string          `json:"unknown_keys,omitempty" yaml:"unknown_keys,omitempty"`
 	Source      string            `json:"source,omitempty" yaml:"source,omitempty"`
@@ -197,12 +200,16 @@ func SignalFromWorkpad(body, url, repo string) (*Signal, bool) {
 
 const MaxFinalSummaryBytes = 8 << 10
 
-func FinalSummary(body string) string {
+func PlainSummary(body string) string {
 	_, _, start := lastStatusBlock(body)
 	if start >= 0 {
 		body = body[:start]
 	}
-	body = strings.TrimSpace(body)
+	return strings.TrimSpace(body)
+}
+
+func FinalSummary(body string) string {
+	body = PlainSummary(body)
 	if len(body) > MaxFinalSummaryBytes {
 		body = body[:MaxFinalSummaryBytes-len("…")]
 		for !utf8.ValidString(body) {
@@ -211,6 +218,34 @@ func FinalSummary(body string) string {
 		body += "…"
 	}
 	return body
+}
+
+func BlockedDetail(summary, humanAction string) string {
+	if signal, ok := SignalFromComment(summary, "", ""); ok && signal.Invalid == nil && signal.Status == StatusBlocked && strings.TrimSpace(signal.HumanAction) != "" {
+		return summary
+	}
+	return QuestionDetail(summary, humanAction)
+}
+
+func QuestionDetail(summary, humanAction string) string {
+	status := fmt.Sprintf("```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: %q\n```", humanAction)
+	summary = FinalSummary(summary)
+	room := MaxFinalSummaryBytes - len(status) - len("\n\n")
+	if summary == "" || room <= len("…") {
+		return status
+	}
+	if len(summary) > room {
+		summary = summary[:room-len("…")]
+		for !utf8.ValidString(summary) {
+			summary = summary[:len(summary)-1]
+		}
+		summary += "…"
+	}
+	return summary + "\n\n" + status
+}
+
+func IsSymbolicRef(ref string) bool {
+	return symbolicRefPattern.MatchString(ref)
 }
 
 func LastStatusBlock(body string) (string, bool) {
@@ -254,6 +289,9 @@ func lastStatusBlock(body string) (string, bool, int) {
 		lines = append(lines, line)
 	}
 
+	if inFence {
+		lastStart = start
+	}
 	return last, found, lastStart
 }
 
@@ -350,12 +388,18 @@ func ParseStatusBlock(content string, repo string) (*Signal, error) {
 	}
 	raw.Status = strings.TrimSpace(raw.Status)
 	switch raw.Status {
+	case CompletionNoChange, "no change needed":
+		raw.Status = StatusComplete
+		if raw.Fields == nil {
+			raw.Fields = make(map[string]string)
+		}
+		raw.Fields[FieldCompletionKind] = CompletionNoChange
 	case StatusInProgress, StatusBlocked, StatusComplete:
 	default:
 		if raw.Status == "" {
-			problems = append(problems, "status must be one of in_progress, blocked, complete")
+			problems = append(problems, "status must be one of in_progress, blocked, complete, no_change_needed")
 		} else {
-			problems = append(problems, fmt.Sprintf("status %q must be one of in_progress, blocked, complete", raw.Status))
+			problems = append(problems, fmt.Sprintf("status %q must be one of in_progress, blocked, complete, no_change_needed", raw.Status))
 		}
 	}
 
@@ -365,6 +409,7 @@ func ParseStatusBlock(content string, repo string) (*Signal, error) {
 	}
 	reasonCode := normalizeReasonCode(raw.ReasonCode)
 	blockers := make([]Blocker, 0, len(raw.Blockers))
+	explicitHumanBlocker := false
 	for index, blocker := range raw.Blockers {
 		for key := range blocker.Unknown {
 			unknownKeys = append(unknownKeys, fmt.Sprintf("blockers[%d].%s", index, key))
@@ -386,7 +431,7 @@ func ParseStatusBlock(content string, repo string) (*Signal, error) {
 			problems = append(problems, fmt.Sprintf("blockers[%d].%s", index, problem))
 		}
 		identifier := ""
-		if ref != "" && !symbolicRefPattern.MatchString(ref) {
+		if ref != "" && !IsSymbolicRef(ref) {
 			parsed, err := ParseRef(ref, repo)
 			if err != nil {
 				problems = append(problems, fmt.Sprintf("blockers[%d].ref %q must be #N or owner/repo#N", index, ref))
@@ -395,7 +440,7 @@ func ParseStatusBlock(content string, repo string) (*Signal, error) {
 				identifier = parsed
 			}
 		}
-		symbolic := symbolicRefPattern.MatchString(ref) || predicate != nil && symbolicRefPattern.MatchString(predicate.Ref)
+		symbolic := IsSymbolicRef(ref) || predicate != nil && IsSymbolicRef(predicate.Ref)
 		if symbolic {
 			if ref == "" {
 				ref = predicate.Ref
@@ -424,6 +469,7 @@ func ParseStatusBlock(content string, repo string) (*Signal, error) {
 		if predicate == nil && reason == "" && !symbolic {
 			problems = append(problems, fmt.Sprintf("blockers[%d] requires a ref, predicate, or reason", index))
 		}
+		explicitHumanBlocker = explicitHumanBlocker || owner == BlockerOwnerHuman && strings.EqualFold(strings.TrimSpace(blocker.Owner), BlockerOwnerHuman)
 		blockers = append(blockers, Blocker{
 			Ref:             ref,
 			Identifier:      identifier,
@@ -482,14 +528,15 @@ func ParseStatusBlock(content string, repo string) (*Signal, error) {
 	}
 	sort.Strings(unknownKeys)
 	signal := &Signal{
-		ReviewDispositions: raw.ReviewDispositions,
-		UnknownKeys:        unknownKeys,
-		Source:             SourceStructured,
-		Status:             raw.Status,
-		ReasonCode:         reasonCode,
-		Blockers:           blockers,
-		HumanAction:        humanAction,
-		Fields:             fields,
+		ExplicitHumanBlocker: explicitHumanBlocker,
+		ReviewDispositions:   raw.ReviewDispositions,
+		UnknownKeys:          unknownKeys,
+		Source:               SourceStructured,
+		Status:               raw.Status,
+		ReasonCode:           reasonCode,
+		Blockers:             blockers,
+		HumanAction:          humanAction,
+		Fields:               fields,
 	}
 	if refProblems > 0 {
 		return signal, errors.New(strings.Join(problems, "; "))
@@ -516,7 +563,7 @@ func normalizePredicate(raw *predicateYAML, blockerRef string, repo string) (*Pr
 		ref = strings.TrimSpace(blockerRef)
 	}
 	identifier := ""
-	if ref != "" && !symbolicRefPattern.MatchString(ref) {
+	if ref != "" && !IsSymbolicRef(ref) {
 		parsed, err := ParseRef(ref, repo)
 		if err != nil {
 			problems = append(problems, fmt.Sprintf("predicate.ref %q must be #N or owner/repo#N", ref))
@@ -549,7 +596,7 @@ func normalizePredicate(raw *predicateYAML, blockerRef string, repo string) (*Pr
 	}
 	switch predicate.Type {
 	case PredicateIssueState:
-		if predicate.Identifier == "" && !symbolicRefPattern.MatchString(ref) {
+		if predicate.Identifier == "" && !IsSymbolicRef(ref) {
 			problems = append(problems, "predicate.ref is required for issue_state")
 			// An inherited malformed ref already explains the missing identifier.
 			if inheritedRef && ref != "" {
@@ -882,4 +929,13 @@ func statusFenceClosing(line string, char byte, length int) bool {
 		index++
 	}
 	return index >= length && strings.TrimSpace(line[index:]) == ""
+}
+
+func NoChangeCompletion(signal *Signal) (string, string, bool) {
+	if signal == nil || signal.Invalid != nil || signal.Source != SourceStructured || signal.Status != StatusComplete || signal.HumanAction != "" || len(signal.Blockers) != 0 || signal.ReasonCode != "" || signal.Fields[FieldCompletionKind] != CompletionNoChange {
+		return "", "", false
+	}
+	sha := strings.TrimSpace(signal.Fields[FieldCompletionVerifiedSHA])
+	evidence := strings.TrimSpace(signal.Fields[FieldCompletionEvidence])
+	return sha, evidence, sha != "" && evidence != ""
 }

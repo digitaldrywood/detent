@@ -1,5 +1,5 @@
 import { SavedViewControls } from "./SavedViews.tsx";
-import type { SavedView } from "./lib/savedViews.tsx";
+import { useSavedViews, type SavedView } from "./lib/savedViews.tsx";
 // Moving a card is optimistic and conflict-aware. The card lands in the new
 // lane immediately, the transition goes to the hub with the revision the card
 // was rendered from, and a `409` puts the card back where it was, reloads, and
@@ -8,7 +8,7 @@ import type { SavedView } from "./lib/savedViews.tsx";
 // into a silent overwrite.
 import React from "react";
 import { useNavigate } from "@tanstack/react-router";
-import { ChevronDownIcon, HistoryIcon, LoaderCircleIcon, PlusIcon, SparklesIcon } from "lucide-react";
+import { ChevronDownIcon, DownloadIcon, HistoryIcon, LoaderCircleIcon, PlusIcon, SparklesIcon } from "lucide-react";
 
 import { ToggleGroup, ToggleGroupItem } from "../../components/ui/toggle-group.tsx";
 import { Button, InlineButton, SplitButton } from "../../components/ui/button.tsx";
@@ -40,12 +40,14 @@ import { WorkList } from "./components/WorkList.tsx";
 import { WorkToolbar } from "./components/WorkToolbar.tsx";
 import { WorkTopBar } from "./components/WorkTopBar.tsx";
 import { useShell } from "../App.tsx";
-import { usePublishProjectCounts, useWorkSidebarSearch } from "../adapters/sidebarData.tsx";
+import { useWorkSidebarSearch } from "../adapters/sidebarData.tsx";
 import { boardConnectionChip } from "./lib/freshness.ts";
 import { allProjectsLabel } from "../lib/projectScope.ts";
 import { useUiStateStore } from "../../uiStateStore.ts";
 import { sidebarProjectScopeKey } from "../adapters/shell.ts";
 import { prefetchIssue } from "./lib/issueQuery.ts";
+import { useQuery } from "../lib/queryCache.ts";
+import { actorToMemberOption, memberToMemberOption, mergeMemberOptions, type MemberOption } from "./lib/issuePickers.ts";
 
 const HOVER_INTENT_MS = 150;
 
@@ -103,12 +105,16 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
   const workingProjects = React.useMemo(() => client.bootstrap.projects
     .filter((entry) => workingSetKeys.includes(sidebarProjectScopeKey(entry)))
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" })), [client.bootstrap.projects, workingSetKeys]);
-  const workingIds = React.useMemo(() => savedView === undefined && workingProjects.length > 0 &&
+  const workingIds = React.useMemo(() => workingProjects.length > 0 &&
     (projectId === null || workingProjects.some((entry) => entry.id === projectId))
-    ? workingProjects.map((entry) => entry.id) : undefined, [workingProjects, projectId, savedView]);
+    ? workingProjects.map((entry) => entry.id) : undefined, [workingProjects, projectId]);
   const [view, setView] = useViewState(workingIds === undefined ? projectId : null, savedView);
-  const board = useBoard(projectId, view, workingIds);
-  usePublishProjectCounts(board.projectCounts);
+  const board = useBoard(projectId, view, workingIds, savedView !== undefined);
+  const setCurrentSetup = useSavedViews()?.setCurrentSetup;
+  React.useLayoutEffect(() => {
+    setCurrentSetup?.({ project_id: projectId, project_ids: workingIds ?? (projectId === null ? [] : [projectId]), state: view });
+  }, [setCurrentSetup, projectId, workingIds, view]);
+  React.useEffect(() => () => setCurrentSetup?.(null), [setCurrentSetup]);
   const currentView = React.useRef(view);
   currentView.current = view;
   const setQuery = React.useCallback((q: string) => setView({ ...currentView.current, q }), [setView]);
@@ -279,6 +285,22 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
       : (board.project?.name ?? projects.get(projectId) ?? projectId);
   const laneNames = board.lanes.map((lane) => lane.name);
   const visible = board.lanes.filter((lane) => laneVisible(view, lane));
+  const viewerMember = React.useMemo(
+    () => actorToMemberOption(accountBootstrap?.actor),
+    [accountBootstrap?.actor],
+  );
+  const membersQuery = useQuery<readonly MemberOption[]>(
+    accountBootstrap?.organization.id ? ["work-members", accountBootstrap.organization.id] : null,
+    async () =>
+      (await accountApi.members()).members
+        .filter((member) => member.status === "active" && member.email.trim().length > 0)
+        .map(memberToMemberOption),
+    { staleTime: 60_000 },
+  );
+  const members = React.useMemo(
+    () => mergeMemberOptions(viewerMember, membersQuery.data ?? []),
+    [viewerMember, membersQuery.data],
+  );
   const noProjects = client.bootstrap.projects.length === 0;
   // A project board creates into its own project only; the all-projects board
   // into any project the reader can write to.
@@ -288,10 +310,11 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
     accountBootstrap?.actor.role,
   );
   const canCreateHere = newIssue.canCreate && creatable.length > 0;
+  const importTarget = projectId !== null && canCreateHere ? projectId : null;
   const firstRun =
     noProjects ||
     (board.resolved && board.error === null && board.items.length === 0 && !narrowed(view) &&
-      !board.hasMore && !board.backlogHasMore && (board.totals?.total ?? 0) === 0);
+      !board.hasMore && (board.totals?.total ?? 0) === 0);
   const [importProject, setImportProject] = React.useState<string | null>(null);
   const firstRunPanel = firstRun ? (
     <FirstRunPanel projectId={projectId} issues={board.items.length} onIssueCreated={board.reload} onImport={setImportProject} />
@@ -304,13 +327,13 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
 
   const topBar = (
     <WorkTopBar
-      context="Work"
-      title={savedView?.name ?? scopeName}
+      context={savedView?.name ?? "Work"}
+      title={scopeName}
       titleTooltip={projectId === null && workingIds !== undefined ? workingProjects.map((entry) => entry.name).join(", ") : scopeName}
       scopeGroup={projectId === null && workingIds !== undefined}
       completed={noProjects ? null : (
         <div className="flex shrink-0 items-center gap-1">
-          <LiveCounter count={board.resolved ? stats.running : null} loading={board.loading} />
+          <LiveCounter count={board.resolved ? (board.totals?.running ?? stats.running) : null} loading={board.loading} />
           <CompletedCounter
             count={board.totals?.completed ?? null}
             cancelled={board.totals?.cancelled ?? null}
@@ -323,18 +346,34 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
       )}
       connection={chip}
       actions={noProjects ? null : (
-        <Button
-          size="sm"
-          className="hidden md:inline-flex"
-          data-testid="board-new-issue"
-          aria-keyshortcuts={NEW_ISSUE_KEYSHORTCUTS}
-          disabled={!canCreateHere}
-          title={canCreateHere ? "New issue (C)" : ISSUE_CREATION_NEEDS_WRITE}
-          onClick={() => newIssue.openNewIssue({ projectId })}
-        >
-          <PlusIcon />
-          New issue
-        </Button>
+        <>
+          {projectId === null ? null : (
+            <Button
+              size="sm"
+              variant="outline"
+              className="hidden md:inline-flex"
+              data-testid="board-import-issues"
+              disabled={importTarget === null}
+              title={importTarget === null ? ISSUE_CREATION_NEEDS_WRITE : "Import issues"}
+              onClick={() => { if (importTarget !== null) setImportProject(importTarget); }}
+            >
+              <DownloadIcon />
+              Import issues
+            </Button>
+          )}
+          <Button
+            size="sm"
+            className="hidden md:inline-flex"
+            data-testid="board-new-issue"
+            aria-keyshortcuts={NEW_ISSUE_KEYSHORTCUTS}
+            disabled={!canCreateHere}
+            title={canCreateHere ? "New issue (C)" : ISSUE_CREATION_NEEDS_WRITE}
+            onClick={() => newIssue.openNewIssue({ projectId })}
+          >
+            <PlusIcon />
+            New issue
+          </Button>
+        </>
       )}
       mobileActions={
         <SplitButton className="md:hidden" aria-label="Work actions">
@@ -363,6 +402,16 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
                 New issue
                 <MenuShortcut>C</MenuShortcut>
               </MenuItem>
+              {projectId === null ? null : (
+                <MenuItem
+                  className="min-h-11 sm:min-h-11"
+                  disabled={importTarget === null}
+                  onClick={() => { if (importTarget !== null) setImportProject(importTarget); }}
+                >
+                  <DownloadIcon />
+                  Import issues
+                </MenuItem>
+              )}
               <MenuSeparator />
               <MenuItem className="min-h-11 sm:min-h-11" onClick={() => setOpenMobile(true)}>
                 <HistoryIcon />
@@ -401,7 +450,7 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
       {board.workflows.length > 0 ? <WorkToolbar
         view={view}
         savedViewActive={savedView !== undefined}
-        savedControls={<SavedViewControls state={view} projectId={projectId} active={savedView} onChange={setView} />}
+        savedControls={<SavedViewControls state={view} projectId={projectId} lanes={board.lanes} active={savedView} onChange={setView} />}
         onChange={setView}
         lanes={board.lanes}
         totals={board.totals?.lanes}
@@ -456,6 +505,7 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
             loading={board.loading}
             onLoadMore={board.loadMore}
             showProject={projectId === null}
+            members={members}
             onOpen={open}
             onIntent={intent}
             onIntentEnd={intentEnd}
@@ -477,9 +527,8 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
                   onToggleCollapsed={() => setView(toggleCollapsed(view, lane.name))}
                   items={items.filter((item) => item.state === lane.name)}
                   total={lane.name.toLowerCase() === "backlog" ? board.backlogTotal : board.totals?.lanes[lane.name] ?? (board.totals === null ? undefined : 0)}
-                  onShowMore={lane.name.toLowerCase() === "backlog" && board.backlogHasMore ? board.loadBacklog : null}
-                  loadingMore={board.backlogLoading}
                   showProject={projectId === null}
+                  members={members}
                   onOpen={open}
                   onIntent={intent}
                   onIntentEnd={intentEnd}

@@ -1,21 +1,173 @@
 package hubserver
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/digitaldrywood/detent/internal/budget"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/conversation"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/coordinator"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/pgtransport"
 	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspacesession"
 )
+
+func monthlyBudgetRunner(t *testing.T, f nativeFixture, name, account string, sprite bool, capacity int, models ...string) runnerFixture {
+	t.Helper()
+	r := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+	r.redemption.Hostname, r.redemption.Capacity = name, capacity
+	if sprite {
+		r.redemption.SpriteName = name
+	}
+	r.enroll(t)
+	report := capacityReport(f.service.config.Clock())
+	report.Models, report.MaxConcurrent, report.SharedAccountAlias = models, capacity, account
+	publishCapacity(t, f, r, report)
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.UpdateRunnerCapacityConfig(t.Context(), r.binding.RunnerID, runnerauth.CapacityConfig{Revision: strings.Repeat("c", 64), LocalLimit: capacity, ClientLimit: capacity, RuntimeLimit: capacity, Manageable: true, ObservedAt: f.service.config.Clock()})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func monthlyBudgetAdmission(t *testing.T, f nativeFixture, item tracker.NativeWorkItemID) bool {
+	t.Helper()
+	var admitted bool
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+		row, err := r.WorkItem(t.Context(), f.project.ID, item)
+		if err != nil {
+			return err
+		}
+		_, err = r.BillingMonthlyAdmission(t.Context(), tracker.WorkItemID(row.ID))
+		if errors.Is(err, corestore.ErrNotFound) {
+			return nil
+		}
+		admitted = err == nil
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return admitted
+}
+
+func monthlyBudgetQueuePriority(t *testing.T, f nativeFixture, item tracker.NativeWorkItemID) {
+	t.Helper()
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		row, err := w.QueueEntry(t.Context(), f.project.ID, item, string(f.project.ID))
+		if err != nil {
+			return err
+		}
+		row.Priority = new(int64)
+		return w.PutQueueEntry(t.Context(), row)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func monthlyBudgetState(t *testing.T, f nativeFixture, item tracker.NativeWorkItemID, state string) tracker.NativeIssue {
+	t.Helper()
+	snapshot := readWorkItem(t, f, item, "")
+	var updated corestore.WorkItem
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		current, err := w.WorkItem(t.Context(), f.project.ID, item)
+		if err != nil {
+			return err
+		}
+		current.WorkflowStateName = &state
+		updated, err = w.UpdateWorkItem(t.Context(), current)
+		if err != nil {
+			return err
+		}
+		queue, err := w.QueueEntry(t.Context(), f.project.ID, item, string(f.project.ID))
+		if err != nil {
+			return err
+		}
+		queue.State = state
+		return w.PutQueueEntry(t.Context(), queue)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot.State, snapshot.Revision, snapshot.UpdatedAt, snapshot.LastActivityAt = state, tracker.Revision(updated.Revision), updated.NativeUpdatedAt, updated.LastActivityAt
+	raw, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: item, RecordID: string(item), Revision: updated.Revision}, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		_, err := w.CreateCollaborationVersion(t.Context(), version)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
+func monthlyBudgetDrainPolicy(t *testing.T, f nativeFixture) policy.Descriptor {
+	t.Helper()
+	var states []tracker.NativeState
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		project, err := w.ProjectRecord(t.Context(), f.project.ID)
+		if err != nil {
+			return err
+		}
+		for _, name := range []string{"In Review", "Rework", "Merging", "Blocked", "Backlog"} {
+			exists := false
+			for _, state := range project.States {
+				exists = exists || strings.EqualFold(state.Name, name)
+			}
+			if !exists {
+				project.States = append(project.States, tracker.NativeState{Name: name, Dispatchable: name != "Blocked" && name != "Backlog"})
+			}
+		}
+		for i := range project.States {
+			project.States[i].Transitions = nil
+			for _, target := range project.States {
+				if target.Name != project.States[i].Name {
+					project.States[i].Transitions = append(project.States[i].Transitions, target.Name)
+				}
+			}
+		}
+		project, err = w.UpdateProjectRecord(t.Context(), project)
+		states = project.States
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	descriptor := hubTestPolicy()
+	descriptor.Workflow = &policy.Workflow{Source: "WORKFLOW.md", Revision: descriptor.SourceRevision, States: states}
+	descriptor = descriptor.WithID()
+	approveHubTestPolicy(t, f.service, f.base+"/policy", descriptor)
+	return descriptor
+}
 
 func setMonthlyBudgetFixture(t *testing.T, f nativeFixture, organization bool, p budget.MonthlyPolicy) {
 	t.Helper()
@@ -29,6 +181,40 @@ func setMonthlyBudgetFixture(t *testing.T, f nativeFixture, organization bool, p
 	decodeHubResponse(t, response, &current)
 	request := monthlyBudgetRequest{Mutation: tracker.Mutation{IdempotencyKey: fmt.Sprintf("budget-%t-%d", organization, current.Revision)}, ExpectedRevision: current.Revision, Policy: p}
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPut, path, testHubAdminToken, request), http.StatusOK)
+}
+
+func TestSelectedBillingLeaseAllowsDisabledPolicyAndFailsClosedWhenEnabled(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	f := newDefaultNativeFixture(t, Config{Clock: func() time.Time { return now }})
+	f.service.registerCostUsageRoutes(f.service.echo)
+	r := monthlyBudgetRunner(t, f, "selected-budget", "budget", true, 2, "test-model", "gpt-6.1-sol")
+	issue := f.create(t, "selected-budget")
+	response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, providerClaim(r, issue, "selected-budget"))
+	requireNativeStatus(t, response, http.StatusOK)
+	var lease tracker.NativeLease
+	decodeHubResponse(t, response, &lease)
+	result, err := usagePostgresAdmin(t, f.service).ExecContext(t.Context(), `DELETE FROM monthly_budget_leases WHERE organization_id=$1 AND lease_id=$2`, f.project.OrganizationID, lease.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count, err := result.RowsAffected(); err != nil || count != 1 {
+		t.Fatalf("missing exposure fixture removed=%d error=%v", count, err)
+	}
+	check := func() error {
+		return f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+			return checkMonthlyLeasePG(t.Context(), r, f.project.ID, string(lease.ID), now)
+		})
+	}
+	if err := check(); err != nil {
+		t.Fatalf("disabled selected policy refused existing lease: %v", err)
+	}
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/renew", r.redemption.Credential, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, TTLSeconds: 90}), http.StatusOK)
+	setMonthlyBudgetFixture(t, f, true, budget.MonthlyPolicy{Enabled: true, Mode: budget.HardStop, TotalMicros: new(int64(1000))})
+	if err := check(); !errors.Is(err, ErrBillingBudgetUnavailable) {
+		t.Fatalf("enabled selected policy error = %v", err)
+	}
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/renew", r.redemption.Credential, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, TTLSeconds: 90}), http.StatusServiceUnavailable)
 }
 
 func monthlyPolicyFixture(t *testing.T, f nativeFixture, subscription bool) policy.Descriptor {
@@ -56,7 +242,6 @@ func TestMonthlyBudgetAdmission(t *testing.T) {
 		policy                             budget.MonthlyPolicy
 		allowed                            bool
 		directBeforePolicy                 bool
-		legacySprite                       bool
 	}{
 		{name: "org Sprite blocks Sprite", organization: true, sprite: true, policy: budget.MonthlyPolicy{Enabled: true, SpriteMicros: new(int64)}},
 		{name: "project Sprite allows local subscription", subscription: true, policy: budget.MonthlyPolicy{Enabled: true, SpriteMicros: new(int64)}, allowed: true},
@@ -68,64 +253,88 @@ func TestMonthlyBudgetAdmission(t *testing.T) {
 		{name: "existing direct subscription remains free", directBeforePolicy: true, subscription: true, policy: budget.MonthlyPolicy{Enabled: true, Mode: budget.HardStop, RunnerMicros: new(int64), TotalMicros: new(int64)}, allowed: true},
 		{name: "existing direct paid API is stopped", directBeforePolicy: true, policy: budget.MonthlyPolicy{Enabled: true, Mode: budget.HardStop, RunnerMicros: new(int64)}},
 		{name: "existing direct Sprite is stopped", directBeforePolicy: true, sprite: true, policy: budget.MonthlyPolicy{Enabled: true, Mode: budget.HardStop, SpriteMicros: new(int64)}},
-		{name: "unknown Sprite fact retains infrastructure refusal", sprite: true, legacySprite: true, policy: budget.MonthlyPolicy{Enabled: true, SpriteMicros: new(int64)}},
-		{name: "unknown local fact preserves subscription admission", subscription: true, legacySprite: true, policy: budget.MonthlyPolicy{Enabled: true, SpriteMicros: new(int64)}, allowed: true},
+		{name: "project Sprite blocks Sprite", sprite: true, policy: budget.MonthlyPolicy{Enabled: true, SpriteMicros: new(int64)}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f := newDefaultNativeFixture(t, Config{})
+			f := newDefaultNativeFixture(t, Config{Workspace: &WorkspaceConfig{Enabled: true}})
+			f.service.registerCostUsageRoutes(f.service.echo)
 			if err := f.service.stopGitHubWebhookMaintenance(); err != nil {
 				t.Fatal(err)
 			}
 			descriptor := monthlyPolicyFixture(t, f, test.subscription)
-			r := placementFixtureRunner(t, f, "budget-runner", "budget", test.sprite, 2, "test-model", "gpt-6.1-sol")
-			if test.legacySprite {
-				if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE machines SET sprite_name=NULL,machine_facts_ready=NULL WHERE id=?`, r.binding.MachineID); err != nil {
-					t.Fatal(err)
+			r := monthlyBudgetRunner(t, f, "budget-runner", "budget", test.sprite, 2, "test-model", "gpt-6.1-sol")
+			if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+				machine, err := reader.Machine(t.Context(), string(r.binding.MachineID))
+				if err != nil {
+					return err
 				}
-			}
-			tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer tx.Rollback()
-			if !test.legacySprite {
-				opaque := ""
-				if !test.sprite {
-					if err := tx.QueryRowContext(t.Context(), `SELECT hostname FROM machines WHERE id=?`, r.binding.MachineID).Scan(&opaque); err != nil {
-						t.Fatal(err)
+				runnerAPI := true
+				if descriptor.Configuration != nil {
+					workflow, err := hubrecords.ProjectPolicyWorkflow(t.Context(), string(f.project.OrganizationID)+"/"+string(f.project.ID), descriptor)
+					if err != nil {
+						return err
+					}
+					runnerAPI = workflow.Config.Budget.EffectiveBillingMode() == config.BillingModeMetered
+				}
+				for _, workspace := range []bool{false, true} {
+					exposure := monthlyCostExposure(machine, workspace, runnerAPI)
+					if exposure.SpriteInfrastructure != test.sprite || exposure.RunnerAPI != (!workspace && !test.subscription) {
+						t.Fatalf("workspace=%v exposure=%+v", workspace, exposure)
 					}
 				}
-				if _, err := tx.ExecContext(t.Context(), `UPDATE machines SET capabilities_json=json_set(capabilities_json,'$.sprite_name',?) WHERE id=?`, opaque, r.binding.MachineID); err != nil {
-					t.Fatal(err)
-				}
-			}
-			for _, workspace := range []bool{false, true} {
-				exposure, err := monthlyClaimExposure(t.Context(), tx, nativeScope{organization: f.project.OrganizationID, project: f.project.ID}, r.binding.MachineID, workspace)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if exposure.SpriteInfrastructure != test.sprite || exposure.RunnerAPI != (!workspace && !test.subscription) {
-					t.Fatalf("workspace=%v legacy=%v exposure=%+v", workspace, test.legacySprite, exposure)
-				}
-			}
-			if _, err := monthlyClaimExposure(t.Context(), tx, nativeScope{organization: "other-organization", project: f.project.ID}, r.binding.MachineID, true); err == nil {
-				t.Fatal("cross-organization machine exposed budget facts")
-			}
-			if err := tx.Rollback(); err != nil {
+				return nil
+			}); err != nil {
 				t.Fatal(err)
 			}
-			setPlacementFixture(t, f, policy.Placement{Mode: "blended"}, 2)
+			if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID+"_second", corestore.Serving, func(reader tenantstore.Reader) error {
+				_, err := reader.Machine(t.Context(), string(r.binding.MachineID))
+				return err
+			}); !errors.Is(err, corestore.ErrNotFound) {
+				t.Fatalf("cross-organization machine exposed budget facts: %v", err)
+			}
+			workspace := f.createIndependent(t, "monthly workspace exposure")
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
+				now := f.service.config.Clock()
+				id := workspacesession.NewID()
+				if _, err := writer.(postgres.WorkspaceWriter).CreateWorkspaceSession(t.Context(), postgres.WorkspaceCreate{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, ID: id, SubjectWorkItemID: string(workspace.WorkItemID), Ref: "refs/heads/example", Requires: []string{workspacesession.CapabilityFiles}, IdleTimeoutSeconds: 300, ExpiresAt: now.Add(time.Hour), RequestedExpiresAt: now.Add(time.Hour), CreatedBy: "test_hub_admin", CreatedAt: now}); err != nil {
+					return err
+				}
+				if err := writer.ReplaceRunnerWorkspaceReport(t.Context(), r.binding.RunnerID, workspacesession.Capabilities{Files: true}, ""); err != nil {
+					return err
+				}
+				return writer.PutWorkspaceItem(t.Context(), claimstore.WorkspaceItem{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: workspace.WorkItemID, WorkspaceID: id, CreatedAt: now})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			workspaceRequest := providerClaim(r, workspace, "workspace-exposure")
+			workspaceRequest.PolicyID, workspaceRequest.ProviderCandidates = descriptor.ID, nil
+			workspaceRequest.Capabilities = []string{"native_issues", "scoped_collaboration", tracker.NativeWorkspaceCapability}
+			workspaceResponse := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, workspaceRequest)
+			requireNativeStatus(t, workspaceResponse, http.StatusOK)
+			var workspaceLease tracker.NativeLease
+			decodeHubResponse(t, workspaceResponse, &workspaceLease)
+			if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+				exposure, err := reader.BillingMonthlyLease(t.Context(), workspaceLease.ID)
+				if err != nil {
+					return err
+				}
+				if exposure.RunnerAPI || exposure.LunaAPI || exposure.SpriteInfrastructure != test.sprite {
+					t.Fatalf("persisted workspace exposure=%+v", exposure)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(workspaceLease.ID)+"/release", r.redemption.Credential, tracker.NativeLeaseMutation{FencingToken: workspaceLease.FencingToken, Reason: "completed"}), http.StatusNoContent)
+			monthlyBudgetState(t, f, workspace.WorkItemID, "Done")
 			issue := f.create(t, "budget issue")
-			var directLease tracker.Lease
+			var directLease tracker.NativeLease
 			if test.directBeforePolicy {
-				_, id, err := readNativeIssue(t.Context(), f.service.database.db, nativeScope{organization: f.project.OrganizationID, project: f.project.ID}, string(issue.WorkItemID))
-				if err != nil {
-					t.Fatal(err)
-				}
-				directLease, err = f.service.database.Claim(t.Context(), tracker.ClaimRequest{WorkItemID: id, MachineID: r.binding.MachineID, SessionID: "direct-before-budget", TTL: time.Minute})
-				if err != nil {
-					t.Fatal(err)
-				}
+				request := providerClaim(r, issue, "direct-before-budget")
+				request.PolicyID = descriptor.ID
+				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, request)
+				requireNativeStatus(t, response, http.StatusOK)
+				decodeHubResponse(t, response, &directLease)
 			}
 			setMonthlyBudgetFixture(t, f, test.organization, test.policy)
 			if test.organization {
@@ -137,17 +346,34 @@ func TestMonthlyBudgetAdmission(t *testing.T) {
 			if test.allowed {
 				status = http.StatusOK
 			}
+			var claimed tracker.NativeLease
 			if test.directBeforePolicy {
-				_, err := f.service.database.Renew(t.Context(), tracker.RenewRequest{LeaseID: directLease.ID, FencingToken: directLease.FencingToken, TTL: 90 * time.Second})
-				if test.allowed && err != nil || !test.allowed && !errors.Is(err, tracker.ErrLeaseConflict) {
-					t.Fatalf("direct renewal allowed=%t err=%v", test.allowed, err)
-				}
+				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(directLease.ID)+"/renew", r.redemption.Credential, tracker.NativeLeaseMutation{FencingToken: directLease.FencingToken, TTLSeconds: 90})
+				requireNativeStatus(t, response, status)
+				claimed = directLease
 			} else {
 				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, request)
 				requireNativeStatus(t, response, status)
+				if test.allowed {
+					decodeHubResponse(t, response, &claimed)
+				}
+			}
+			if claimed.ID != "" {
+				if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+					exposure, err := reader.BillingMonthlyLease(t.Context(), claimed.ID)
+					if err != nil {
+						return err
+					}
+					if exposure.SpriteInfrastructure != test.sprite || exposure.RunnerAPI != !test.subscription || exposure.LunaAPI {
+						t.Fatalf("persisted claim exposure=%+v", exposure)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			var admissions int
-			if err := f.service.database.db.QueryRowContext(t.Context(), `SELECT count(*) FROM monthly_budget_admissions`).Scan(&admissions); err != nil {
+			if err := usagePostgresAdmin(t, f.service).QueryRowContext(t.Context(), `SELECT count(*) FROM monthly_budget_admissions WHERE organization_id=$1`, f.project.OrganizationID).Scan(&admissions); err != nil {
 				t.Fatal(err)
 			}
 			want := 0
@@ -161,6 +387,108 @@ func TestMonthlyBudgetAdmission(t *testing.T) {
 	}
 }
 
+func TestMonthlyBudgetHistoricalAdmissionsCannotFundNewClaims(t *testing.T) {
+	t.Parallel()
+	for _, organization := range []bool{true, false} {
+		for _, archived := range []bool{false, true} {
+			t.Run(fmt.Sprintf("organization=%t/archived=%t", organization, archived), func(t *testing.T) {
+				now := time.Date(2026, 11, 7, 12, 0, 0, 0, time.UTC)
+				first := newDefaultNativeFixture(t, Config{Clock: func() time.Time { return now }})
+				first.service.registerCostUsageRoutes(first.service.echo)
+				second := newNativeFixture(t, first.service, first.project.OrganizationID+"_second", "Example second project")
+				for i, f := range []nativeFixture{first, second} {
+					t.Run(fmt.Sprint("tenant-", i), func(t *testing.T) {
+						monthlyPolicyFixture(t, f, false)
+						r := monthlyBudgetRunner(t, f, fmt.Sprint("example-budget-", i), "budget", true, 2, "test-model", "gpt-6.1-sol")
+						if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+							return w.UpdateRunnerCapacityConfig(t.Context(), r.binding.RunnerID, runnerauth.CapacityConfig{Revision: strings.Repeat("c", 64), LocalLimit: 2, ClientLimit: 2, RuntimeLimit: 2, Manageable: true, ObservedAt: now})
+						}); err != nil {
+							t.Fatal(err)
+						}
+						setMonthlyBudgetFixture(t, f, organization, budget.MonthlyPolicy{Enabled: true, SpriteMicros: new(int64(20000))})
+						claim := func(issue tracker.NativeIssue, session string) tracker.NativeLease {
+							t.Helper()
+							response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, providerClaim(r, issue, session+fmt.Sprint(i)))
+							requireNativeStatus(t, response, http.StatusOK)
+							var lease tracker.NativeLease
+							decodeHubResponse(t, response, &lease)
+							return lease
+						}
+						release := func(lease tracker.NativeLease) {
+							t.Helper()
+							requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", r.redemption.Credential, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "completed"}), http.StatusNoContent)
+						}
+						issue := f.create(t, "Example completed work")
+						lease := claim(issue, "first")
+						active := f.createIndependent(t, "Example ongoing work")
+						activeLease := claim(active, "active")
+						observation := costTestObservation("cpu", now.Add(-time.Hour), now)
+						observation.AmountMicros, observation.Quantity = new(int64(30000)), new(3.0)
+						if _, err := recordPostgresTestCost(t, f.service.database, string(f.project.OrganizationID), string(f.project.ID), observation, now); err != nil {
+							t.Fatal(err)
+						}
+						if replay := claim(active, "active"); replay.ID != activeLease.ID || replay.FencingToken != activeLease.FencingToken {
+							t.Fatalf("drain replay changed lease: got %+v, want %+v", replay, activeLease)
+						}
+						release(lease)
+						for _, state := range []string{"Done", "Todo"} {
+							path := f.base + "/work-items/" + string(issue.WorkItemID)
+							var request any = tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "move-" + state}, ExpectedRevision: issue.Revision, State: state, Reason: "user_requested"}
+							path += "/workflow"
+							if archived {
+								action := "archive"
+								if state == "Todo" {
+									action = "restore"
+								}
+								path = f.base + "/work-items/" + string(issue.WorkItemID) + "/" + action
+								request = archiveRequest(issue, action)
+							}
+							response := performHubAPIRequest(t, f.service, http.MethodPost, path, f.token, request)
+							requireNativeStatus(t, response, http.StatusOK)
+							decodeHubResponse(t, response, &issue)
+						}
+						release(activeLease)
+						continued := claim(active, "continue")
+						if continued.ID == activeLease.ID || continued.FencingToken <= activeLease.FencingToken {
+							t.Fatalf("active continuation lost fencing: before=%+v after=%+v", activeLease, continued)
+						}
+						release(continued)
+						response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, providerClaim(r, issue, "reopened"+fmt.Sprint(i)))
+						requireNativeStatus(t, response, http.StatusConflict)
+						var refusal struct {
+							hubapi.APIErrorResponse
+							Details struct {
+								Budget budget.MonthlyDecision `json:"monthly_budget"`
+							} `json:"details"`
+						}
+						decodeHubResponse(t, response, &refusal)
+						if refusal.Code != "provider_capacity" || refusal.Details.Budget.Allowed || len(refusal.Details.Budget.Exhausted) != 1 {
+							t.Fatalf("budget refusal=%+v", refusal)
+						}
+						wantScope := "project"
+						if organization {
+							wantScope = "organization"
+						}
+						exhausted := refusal.Details.Budget.Exhausted[0]
+						if exhausted.Scope != wantScope || exhausted.Bucket != budget.SpriteInfrastructure || exhausted.CurrentMicros != 30000 || exhausted.CapMicros != 20000 {
+							t.Fatalf("budget exhaustion=%+v", exhausted)
+						}
+						var leases, admissions int
+						if err := usagePostgresAdmin(t, f.service).QueryRowContext(t.Context(), `SELECT (SELECT count(*) FROM leases WHERE organization_id=$1),(SELECT count(*) FROM monthly_budget_admissions WHERE organization_id=$1)`, f.project.OrganizationID).Scan(&leases, &admissions); err != nil {
+							t.Fatal(err)
+						}
+						if leases != 3 || admissions != 1 {
+							t.Fatalf("refused claim changed lifecycle: leases=%d admissions=%d, want 3 and 1", leases, admissions)
+						}
+						setMonthlyBudgetFixture(t, f, organization, budget.MonthlyPolicy{Enabled: true, SpriteMicros: new(int64(30001))})
+						release(claim(issue, "recovered"))
+					})
+				}
+			})
+		}
+	}
+}
+
 func TestMonthlyBudgetDrainLifecycle(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC)
@@ -170,18 +498,18 @@ func TestMonthlyBudgetDrainLifecycle(t *testing.T) {
 			t.Logf("server logs:\n%s", logs.String())
 		}
 	})
-	f := newDefaultNativeFixture(t, Config{now: func() time.Time { return now }, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
-	monthlyPolicyFixture(t, f, false)
-	for _, state := range []string{"In Review", "Rework", "Merging", "Blocked", "Backlog"} {
-		dispatchable := state != "Blocked" && state != "Backlog"
-		if _, err := f.service.database.db.ExecContext(t.Context(), `INSERT INTO workflow_states(project_id,source_name,detent_state,terminal,dispatchable,created_at,updated_at) VALUES(?,?,?,0,?,?,?)`, f.project.ID, state, state, dispatchable, formatHubTime(f.service.config.now()), formatHubTime(f.service.config.now())); err != nil {
-			t.Fatal(err)
-		}
+	f := newDefaultNativeFixture(t, Config{Clock: func() time.Time { return now }, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	f.service.registerCostUsageRoutes(f.service.echo)
+	descriptor := monthlyBudgetDrainPolicy(t, f)
+	claimRequest := func(r runnerFixture, issue tracker.NativeIssue, session string) tracker.NativeClaim {
+		request := providerClaim(r, issue, session)
+		request.PolicyID = descriptor.ID
+		return request
 	}
-	r := placementFixtureRunner(t, f, "sprite-budget", "budget", true, 2, "test-model", "gpt-6.1-sol")
-	scope := setPlacementFixture(t, f, policy.Placement{Mode: "blended"}, 2)
+	r := monthlyBudgetRunner(t, f, "sprite-budget", "budget", true, 2, "test-model", "gpt-6.1-sol")
+	scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID}
 	admitted := f.create(t, "admitted")
-	request := providerClaim(r, admitted, "first-admission")
+	request := claimRequest(r, admitted, "first-admission")
 	var lease tracker.NativeLease
 	response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, request)
 	requireNativeStatus(t, response, http.StatusOK)
@@ -192,26 +520,20 @@ func TestMonthlyBudgetDrainLifecycle(t *testing.T) {
 		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", r.redemption.Credential, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "completed"}), http.StatusNoContent)
 	}
 	release()
-	restartConfig := f.service.config
 	if err := f.service.Close(); err != nil {
 		t.Fatal(err)
 	}
-	f.service = openTestService(t, restartConfig)
-	var persistent int
-	if err := f.service.database.db.QueryRowContext(t.Context(), `SELECT count(*) FROM monthly_budget_admissions WHERE issue_id=(SELECT id FROM issues WHERE native_id=?)`, admitted.WorkItemID).Scan(&persistent); err != nil {
-		t.Fatal(err)
-	}
-	if persistent != 1 {
-		t.Fatalf("restart lost cohort: %d", persistent)
+	f.service = reopenPostgresNativeService(t, f.service)
+	f.service.registerCostUsageRoutes(f.service.echo)
+	if !monthlyBudgetAdmission(t, f, admitted.WorkItemID) {
+		t.Fatal("restart lost cohort")
 	}
 	fresh := f.create(t, "new Todo")
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, providerClaim(r, fresh, "fresh")), http.StatusConflict)
-	if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE queue_entries SET priority_override=0 WHERE issue_id=(SELECT id FROM issues WHERE native_id=?)`, fresh.WorkItemID); err != nil {
-		t.Fatal(err)
-	}
-	request = providerClaim(r, admitted, "ranked-drain")
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, claimRequest(r, fresh, "fresh")), http.StatusConflict)
+	monthlyBudgetQueuePriority(t, f, fresh.WorkItemID)
+	request = claimRequest(r, admitted, "ranked-drain")
 	request.WorkItemID = ""
-	request.ProviderCandidates = append(request.ProviderCandidates, providerClaim(r, fresh, "fresh-candidate").ProviderCandidates...)
+	request.ProviderCandidates = append(request.ProviderCandidates, claimRequest(r, fresh, "fresh-candidate").ProviderCandidates...)
 	response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, request)
 	requireNativeStatus(t, response, http.StatusOK)
 	decodeHubResponse(t, response, &lease)
@@ -220,74 +542,49 @@ func TestMonthlyBudgetDrainLifecycle(t *testing.T) {
 	}
 	release()
 	for i := range 100 {
-		f.create(t, fmt.Sprintf("closed admission %d", i))
+		item := f.create(t, fmt.Sprintf("closed admission %d", i))
+		monthlyBudgetQueuePriority(t, f, item.WorkItemID)
 	}
-	if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE queue_entries SET priority_override=0 WHERE issue_id IN (SELECT id FROM issues WHERE project_id=? AND native_id<>?)`, f.project.ID, admitted.WorkItemID); err != nil {
-		t.Fatal(err)
-	}
-	allowed, err := monthlySpriteAllowed(t.Context(), f.service.database.db, scope, f.service.config.now())
+	allowed, err := monthlySpriteAllowed(t.Context(), nil, scope, f.service.config.Clock(), f.service.config.TenantRepository)
 	if err != nil || !allowed {
 		t.Fatalf("ranked cohort beyond first page lost Sprite continuation: %t %v", allowed, err)
 	}
-	allowed, err = monthlySpriteAllowed(t.Context(), f.service.database.db, nativeScope{organization: scope.organization}, f.service.config.now())
+	allowed, err = monthlySpriteAllowed(t.Context(), nil, hubscope.NativeScope{Organization: scope.Organization}, f.service.config.Clock(), f.service.config.TenantRepository)
 	if err != nil || !allowed {
 		t.Fatalf("organization Sprite lifecycle lost the admitted cohort: %t %v", allowed, err)
 	}
 	backlog := f.create(t, "untouched Backlog")
-	if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE issues SET workflow_state_id=(SELECT id FROM workflow_states WHERE project_id=? AND detent_state='Backlog') WHERE native_id=?`, f.project.ID, backlog.WorkItemID); err != nil {
-		t.Fatal(err)
-	}
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, providerClaim(r, backlog, "backlog")), http.StatusConflict)
-	savedBacklog, _, err := readNativeIssue(t.Context(), f.service.database.db, scope, string(backlog.WorkItemID))
-	if err != nil {
-		t.Fatal(err)
-	}
+	backlog = monthlyBudgetState(t, f, backlog.WorkItemID, "Backlog")
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, claimRequest(r, backlog, "backlog")), http.StatusConflict)
+	savedBacklog := readWorkItem(t, f, backlog.WorkItemID, "")
 	if savedBacklog.State != "Backlog" {
 		t.Fatal("budget promoted Backlog")
 	}
 	for _, state := range []string{"In Progress", "In Review", "Rework", "Merging"} {
-		if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE issues SET workflow_state_id=(SELECT id FROM workflow_states WHERE project_id=? AND detent_state=?),revision=revision+1 WHERE native_id=?`, f.project.ID, state, admitted.WorkItemID); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE queue_entries SET state=? WHERE issue_id=(SELECT id FROM issues WHERE native_id=?)`, state, admitted.WorkItemID); err != nil {
-			t.Fatal(err)
-		}
-		var id tracker.WorkItemID
-		var err error
-		admitted, id, err = readNativeIssue(t.Context(), f.service.database.db, scope, string(admitted.WorkItemID))
-		if err != nil {
-			t.Fatal(err)
-		}
-		retained, err := monthlyBudgetRetainsRunner(t.Context(), f.service.database.db, scope, r.binding.MachineID)
+		admitted = monthlyBudgetState(t, f, admitted.WorkItemID, state)
+		retained, err := monthlyBudgetRetainsRunner(t.Context(), nil, scope, r.binding.MachineID, f.service.config.TenantRepository)
 		if err != nil || !retained {
 			t.Fatalf("%s lost retained Sprite workspace: %t %v", state, retained, err)
 		}
 		if state == "Merging" {
-			retained, err := monthlyIssueAdmitted(t.Context(), f.service.database.db, id)
-			if err != nil || !retained {
-				t.Fatalf("merge cohort=%t err=%v", retained, err)
+			if !monthlyBudgetAdmission(t, f, admitted.WorkItemID) {
+				t.Fatal("merge cohort was lost")
 			}
-			decision, _, err := checkMonthlyClaim(t.Context(), f.service.database.db, scope, r.binding.MachineID, id, false, f.service.config.now())
+			decision, err := checkMonthlyBudget(t.Context(), nil, scope, budget.CostExposure{SpriteInfrastructure: true, RunnerAPI: true}, true, f.service.config.Clock(), f.service.config.TenantRepository)
 			if err != nil || !decision.Allowed {
 				t.Fatalf("merge drain=%+v err=%v", decision, err)
 			}
 			continue
 		}
-		request = providerClaim(r, admitted, "continue-"+state)
+		request = claimRequest(r, admitted, "continue-"+state)
 		response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, request)
 		requireNativeStatus(t, response, http.StatusOK)
 		decodeHubResponse(t, response, &lease)
 		release()
 	}
 	for _, state := range []string{"Blocked", "Done"} {
-		if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE issues SET workflow_state_id=(SELECT id FROM workflow_states WHERE project_id=? AND detent_state=?) WHERE native_id=?`, f.project.ID, state, admitted.WorkItemID); err != nil {
-			t.Fatal(err)
-		}
-		var count int
-		if err := f.service.database.db.QueryRowContext(t.Context(), `SELECT count(*) FROM monthly_budget_admissions WHERE issue_id=(SELECT id FROM issues WHERE native_id=?)`, admitted.WorkItemID).Scan(&count); err != nil {
-			t.Fatal(err)
-		}
-		if count != 0 {
+		admitted = monthlyBudgetState(t, f, admitted.WorkItemID, state)
+		if monthlyBudgetAdmission(t, f, admitted.WorkItemID) {
 			t.Fatalf("%s retained admission", state)
 		}
 	}
@@ -296,33 +593,34 @@ func TestMonthlyBudgetDrainLifecycle(t *testing.T) {
 func TestMonthlyBudgetConcurrentAndDirectClaims(t *testing.T) {
 	t.Parallel()
 	f := newDefaultNativeFixture(t, Config{})
+	f.service.registerCostUsageRoutes(f.service.echo)
 	monthlyPolicyFixture(t, f, false)
-	r := placementFixtureRunner(t, f, "concurrent-budget", "budget", false, 8, "test-model", "gpt-6.1-sol")
+	r := monthlyBudgetRunner(t, f, "concurrent-budget", "budget", false, 8, "test-model", "gpt-6.1-sol")
 	setMonthlyBudgetFixture(t, f, true, budget.MonthlyPolicy{Enabled: true, RunnerMicros: new(int64)})
 	issue := f.create(t, "concurrent")
-	scope := nativeScope{organization: f.project.OrganizationID, project: f.project.ID}
-	_, id, err := readNativeIssue(t.Context(), f.service.database.db, scope, string(issue.WorkItemID))
-	if err != nil {
-		t.Fatal(err)
+	requests := make([]*http.Request, 8)
+	for i := range requests {
+		input := providerClaim(r, issue, fmt.Sprint("direct-", i))
+		input.ProviderCandidates = nil
+		requests[i] = newHubAPIRequest(t, http.MethodPost, f.base+"/claims", r.redemption.Credential, input)
 	}
 	var wg sync.WaitGroup
-	outcomes := make(chan error, 8)
-	for i := range 8 {
+	outcomes := make(chan *httptest.ResponseRecorder, len(requests))
+	for _, request := range requests {
 		wg.Go(func() {
-			_, err := f.service.database.Claim(t.Context(), tracker.ClaimRequest{WorkItemID: id, MachineID: r.binding.MachineID, SessionID: fmt.Sprint("direct-", i), TTL: time.Minute})
-			outcomes <- err
+			response := httptest.NewRecorder()
+			f.service.Handler().ServeHTTP(response, request)
+			outcomes <- response
 		})
 	}
 	wg.Wait()
 	close(outcomes)
-	for err := range outcomes {
-		if !isProviderWait(err) {
-			t.Fatalf("direct bypass error=%v", err)
-		}
+	for response := range outcomes {
+		requireNativeCode(t, response, http.StatusConflict, "provider_capacity")
 	}
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, providerClaim(r, issue, "native-next")), http.StatusConflict)
+	requireNativeCode(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, providerClaim(r, issue, "native-next")), http.StatusConflict, "provider_capacity")
 	var count int
-	if err := f.service.database.db.QueryRowContext(t.Context(), `SELECT count(*) FROM leases`).Scan(&count); err != nil {
+	if err := usagePostgresAdmin(t, f.service).QueryRowContext(t.Context(), `SELECT count(*) FROM leases WHERE organization_id=$1`, f.project.OrganizationID).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
 	if count != 0 {
@@ -333,10 +631,11 @@ func TestMonthlyBudgetConcurrentAndDirectClaims(t *testing.T) {
 func TestMonthlyBudgetHardStopAndRecovery(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC)
-	f := newDefaultNativeFixture(t, Config{now: func() time.Time { return now }})
+	f := newDefaultNativeFixture(t, Config{Clock: func() time.Time { return now }})
+	f.service.registerCostUsageRoutes(f.service.echo)
 	monthlyPolicyFixture(t, f, false)
-	r := placementFixtureRunner(t, f, "hard-budget", "budget", true, 2, "test-model", "gpt-6.1-sol")
-	scope := setPlacementFixture(t, f, policy.Placement{Mode: "blended"}, 2)
+	r := monthlyBudgetRunner(t, f, "hard-budget", "budget", true, 2, "test-model", "gpt-6.1-sol")
+	scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID}
 	issue := f.create(t, "hard-stop")
 	var lease tracker.NativeLease
 	response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, providerClaim(r, issue, "hard-first"))
@@ -349,21 +648,15 @@ func TestMonthlyBudgetHardStopAndRecovery(t *testing.T) {
 	}
 	renewal(http.StatusOK)
 	o := costTestObservation("cpu", now.Add(-time.Hour), now)
-	if _, err := recordTestCost(t, f.service.database.db, string(scope.organization), string(scope.project), o, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.service.database.db.ExecContext(t.Context(), `DELETE FROM monthly_budget_leases WHERE lease_id=?`, lease.ID); err != nil {
+	if _, err := recordPostgresTestCost(t, f.service.database, string(scope.Organization), string(scope.Project), o, now); err != nil {
 		t.Fatal(err)
 	}
 	renewal(http.StatusConflict)
-	allowed, err := monthlySpriteAllowed(t.Context(), f.service.database.db, scope, now)
+	allowed, err := monthlySpriteAllowed(t.Context(), nil, scope, now, f.service.config.TenantRepository)
 	if err != nil || allowed {
 		t.Fatalf("hard-stop wake=%t err=%v", allowed, err)
 	}
-	current, _, err := readNativeIssue(t.Context(), f.service.database.db, scope, string(issue.WorkItemID))
-	if err != nil {
-		t.Fatal(err)
-	}
+	current := readWorkItem(t, f, issue.WorkItemID, "")
 	if current.State != issue.State || current.Revision != issue.Revision || current.Body != issue.Body {
 		t.Fatal("hard stop changed issue evidence")
 	}
@@ -372,68 +665,213 @@ func TestMonthlyBudgetHardStopAndRecovery(t *testing.T) {
 	setMonthlyBudgetFixture(t, f, true, budget.MonthlyPolicy{Enabled: true, Mode: budget.HardStop, SpriteMicros: new(int64(20000))})
 	renewal(http.StatusConflict)
 	next := now.AddDate(0, 1, 0)
-	tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	record, found, err := readLeaseByID(t.Context(), tx, lease.ID)
-	if err != nil || !found {
-		t.Fatalf("lease=%t err=%v", found, err)
-	}
-	if err := checkMonthlyLease(t.Context(), tx, record, next); err != nil {
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
+		return checkMonthlyLeasePG(t.Context(), reader, scope.Project, string(lease.ID), next)
+	}); err != nil {
 		t.Fatalf("rollover did not recover: %v", err)
 	}
 }
 
 func TestMonthlyBudgetCorrectionsAndSettingsAuthority(t *testing.T) {
 	t.Parallel()
-	f := newDefaultNativeFixture(t, Config{})
-	scope := nativeScope{organization: f.project.OrganizationID, project: f.project.ID}
-	now := f.service.config.now().UTC()
+	now := time.Date(2026, time.April, 15, 12, 0, 0, 0, time.UTC)
+	f := newDefaultNativeFixture(t, Config{Clock: func() time.Time { return now }})
+	f.service.registerCostUsageRoutes(f.service.echo)
+	scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID}
 	o := costTestObservation("cpu", now.Add(-time.Hour), now)
-	if _, err := recordTestCost(t, f.service.database.db, string(scope.organization), string(scope.project), o, now); err != nil {
+	if _, err := recordPostgresTestCost(t, f.service.database, string(scope.Organization), string(scope.Project), o, now); err != nil {
 		t.Fatal(err)
 	}
 	setMonthlyBudgetFixture(t, f, true, budget.MonthlyPolicy{Enabled: true, SpriteMicros: new(int64(20000)), TotalMicros: new(int64(20001))})
-	decision, err := checkMonthlyBudget(t.Context(), f.service.database.db, scope, budget.CostExposure{SpriteInfrastructure: true}, false, now)
-	if err != nil || decision.Allowed || len(decision.Exhausted) != 1 {
-		t.Fatalf("decision=%+v err=%v", decision, err)
-	}
+	t.Run("spend exhaustion", func(t *testing.T) {
+		decision, err := checkMonthlyBudget(t.Context(), nil, scope, budget.CostExposure{SpriteInfrastructure: true}, false, now, f.service.config.TenantRepository)
+		if err != nil || decision.Allowed || len(decision.Exhausted) != 1 {
+			t.Fatalf("PostgreSQL monthly budget must evaluate recorded spend: decision=%+v err=%v", decision, err)
+		}
+	})
 	o.Revision = 2
 	o.AmountMicros = nil
 	o.Quantity = new(1.0)
-	if _, err := recordTestCost(t, f.service.database.db, string(scope.organization), string(scope.project), o, now); err != nil {
+	if _, err := recordPostgresTestCost(t, f.service.database, string(scope.Organization), string(scope.Project), o, now); err != nil {
 		t.Fatal(err)
 	}
-	decision, err = checkMonthlyBudget(t.Context(), f.service.database.db, scope, budget.CostExposure{SpriteInfrastructure: true}, false, now)
-	if err != nil || !decision.Allowed {
-		t.Fatalf("correction=%+v err=%v", decision, err)
-	}
+	t.Run("corrected spend", func(t *testing.T) {
+		decision, err := checkMonthlyBudget(t.Context(), nil, scope, budget.CostExposure{SpriteInfrastructure: true}, false, now, f.service.config.TenantRepository)
+		if err != nil || !decision.Allowed {
+			t.Fatalf("PostgreSQL monthly budget must apply the recorded correction: decision=%+v err=%v", decision, err)
+		}
+	})
 	request := monthlyBudgetRequest{Mutation: tracker.Mutation{IdempotencyKey: "worker-settings"}, Policy: budget.MonthlyPolicy{Enabled: true}}
-	worker := f.worker(t, "budget-reader")
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPut, f.base+"/monthly-budget", worker, request), http.StatusForbidden)
-	request.ExpectedRevision = 0
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPut, "/api/v2/organizations/"+string(scope.organization)+"/monthly-budget", testHubAdminToken, request), http.StatusConflict)
-	var versions int
-	if err := f.service.database.db.QueryRowContext(t.Context(), `SELECT count(*) FROM monthly_budget_policies`).Scan(&versions); err != nil {
-		t.Fatal(err)
-	}
-	if versions != 1 {
-		t.Fatalf("settings audit has %d versions", versions)
-	}
-	tx, err := f.service.database.db.BeginTx(t.Context(), nil)
+	t.Run("worker cannot change settings", func(t *testing.T) {
+		runner := prepareRunner(t, f, "read")
+		runner.enroll(t)
+		worker := runner.redemption.Credential
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPut, f.base+"/monthly-budget", worker, request), http.StatusForbidden)
+	})
+	t.Run("stale revision is rejected", func(t *testing.T) {
+		request.ExpectedRevision = 0
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPut, "/api/v2/organizations/"+string(scope.Organization)+"/monthly-budget", testHubAdminToken, request), http.StatusConflict)
+	})
+	t.Run("rejected writes preserve audit count", func(t *testing.T) {
+		var versions int
+		if err := usagePostgresAdmin(t, f.service).QueryRowContext(t.Context(), `SELECT count(*) FROM monthly_budget_policies WHERE organization_id=$1`, scope.Organization).Scan(&versions); err != nil {
+			t.Fatal(err)
+		}
+		if versions != 1 {
+			t.Fatalf("settings audit has %d versions", versions)
+		}
+	})
+	t.Run("negative cap is rejected", func(t *testing.T) {
+		request := monthlyBudgetRequest{Mutation: tracker.Mutation{IdempotencyKey: "negative-cap"}, ExpectedRevision: 1, Policy: budget.MonthlyPolicy{Enabled: true, RunnerMicros: new(int64(-1))}}
+		requireNativeCode(t, performHubAPIRequest(t, f.service, http.MethodPut, "/api/v2/organizations/"+string(scope.Organization)+"/monthly-budget", testHubAdminToken, request), http.StatusUnprocessableEntity, "invalid_request")
+	})
+}
+
+func TestMonthlyBudgetClaimsApplyCorrectionsAcrossTenants(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, time.April, 15, 12, 0, 0, 0, time.UTC)
+	var logs bytes.Buffer
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Log(logs.String())
+		}
+	})
+	first := newDefaultNativeFixture(t, Config{Clock: func() time.Time { return now }, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	first.service.registerCostUsageRoutes(first.service.echo)
+	second := newNativeFixture(t, first.service, first.project.OrganizationID+"_second", "Example second project")
+	admin := usagePostgresAdmin(t, first.service)
+	poolConfig, err := first.service.config.Postgres.Connection.PoolConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback()
-	settingsErr := func() error {
-		_, err := updateMonthlyBudgetOperation(monthlyBudgetRequest{ExpectedRevision: 1, Policy: budget.MonthlyPolicy{Enabled: true, RunnerMicros: new(int64(-1))}})(context.Background(), tx, nativeScope{organization: scope.organization}, now)
-		return err
-	}()
-	var invalid *nativeError
-	if !errors.As(settingsErr, &invalid) || invalid.Code != "invalid_request" {
-		t.Fatalf("negative cap=%v", settingsErr)
+	pgtransport.Configure(poolConfig)
+	poolConfig.MaxConns = 3
+	pool, err := pgxpool.NewWithConfig(t.Context(), poolConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	measured, err := postgres.NewRepository(t.Context(), pool, postgres.PoolConfig{MaxConnections: 3, ServingConnections: 1, BackgroundConnections: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.service.config.TenantRepository, first.service.config.AccessRepository = measured, measured
+	first.service.database.billingRepository = measured
+	projectRecordDatabases.Store(measured, admin)
+	t.Cleanup(func() { projectRecordDatabases.Delete(measured) })
+	fixtures := []nativeFixture{first, second}
+	runners := make([]runnerFixture, len(fixtures))
+	issues := make([][]tracker.NativeIssue, len(fixtures))
+	for i, f := range fixtures {
+		monthlyPolicyFixture(t, f, false)
+		runners[i] = monthlyBudgetRunner(t, f, fmt.Sprint("example-budget-", i), "budget", true, 8, "test-model", "gpt-6.1-sol")
+		if err := measured.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+			return w.UpdateRunnerCapacityConfig(t.Context(), runners[i].binding.RunnerID, runnerauth.CapacityConfig{Revision: strings.Repeat("c", 64), LocalLimit: 8, ClientLimit: 8, RuntimeLimit: 8, Manageable: true, ObservedAt: now})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for number := range 6 {
+			issue := tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: tracker.NativeWorkItemID(hubapi.NewID("wi")), Number: number + 1, Revision: 1, Profile: "native"}, Title: fmt.Sprint("Example issue ", number), Body: workItemRecordBody, State: "Todo", Actor: tracker.Actor{Kind: "human", PrincipalID: "test_hub_admin"}, CreatedAt: now, UpdatedAt: now}
+			raw, err := json.Marshal(issue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			version, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: 1}, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := measured.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+				if _, err := w.CreateWorkItemWithClaimFacts(t.Context(), corestore.WorkItem{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, NativeID: issue.WorkItemID, Number: int64(issue.Number), Revision: 1, Title: issue.Title, WorkflowStateName: &issue.State, ActorKind: &issue.Actor.Kind, ActorPrincipalID: &issue.Actor.PrincipalID, CreatedAt: now, UpdatedAt: now, NativeCreatedAt: now, NativeUpdatedAt: now}, nil, claimstore.WorkItemFacts{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: issue.WorkItemID, Author: issue.Actor.PrincipalID, DispatchWaitSince: &now}, claimstore.QueueEntry{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: issue.WorkItemID, Scope: string(f.project.ID), State: issue.State, Rank: string(issue.WorkItemID), CreatedAt: now, UpdatedAt: now}); err != nil {
+					return err
+				}
+				_, err := w.CreateCollaborationVersion(t.Context(), version)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			issues[i] = append(issues[i], issue)
+		}
+		setMonthlyBudgetFixture(t, f, i == 0, budget.MonthlyPolicy{Enabled: true, SpriteMicros: new(int64(20000))})
+	}
+	check := func(t *testing.T, i int, allowed bool) {
+		t.Helper()
+		f, runner := fixtures[i], runners[i]
+		issue := issues[i][0]
+		issues[i] = issues[i][1:]
+		request := newHubAPIRequest(t, http.MethodPost, f.base+"/claims", runner.redemption.Credential, providerClaim(runner, issue, hubapi.NewID("session")))
+		request = request.WithContext(t.Context())
+		response := httptest.NewRecorder()
+		f.service.Handler().ServeHTTP(response, request)
+		if allowed {
+			requireNativeStatus(t, response, http.StatusOK)
+			var lease tracker.NativeLease
+			decodeHubResponse(t, response, &lease)
+			var admitted, runnerAPI, sprite bool
+			if err := admin.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM monthly_budget_admissions a JOIN issues i ON i.organization_id=a.organization_id AND i.id=a.issue_id WHERE i.organization_id=$1 AND i.native_id=$2),b.runner_api,b.sprite_infrastructure FROM monthly_budget_leases b WHERE b.organization_id=$1 AND b.lease_id=$3`, f.project.OrganizationID, issue.WorkItemID, lease.ID).Scan(&admitted, &runnerAPI, &sprite); err != nil {
+				t.Fatal(err)
+			}
+			if !admitted || !runnerAPI || !sprite {
+				t.Fatalf("claim budget facts admitted=%t runner_api=%t sprite=%t", admitted, runnerAPI, sprite)
+			}
+			return
+		}
+		requireNativeStatus(t, response, http.StatusConflict)
+		var refusal struct {
+			hubapi.APIErrorResponse
+			Details struct {
+				Budget budget.MonthlyDecision `json:"monthly_budget"`
+			} `json:"details"`
+		}
+		decodeHubResponse(t, response, &refusal)
+		wantScope := "project"
+		if i == 0 {
+			wantScope = "organization"
+		}
+		if refusal.Code != "provider_capacity" || refusal.Details.Budget.Allowed || len(refusal.Details.Budget.Exhausted) != 1 {
+			t.Fatalf("budget refusal=%+v", refusal)
+		}
+		exhausted := refusal.Details.Budget.Exhausted[0]
+		if exhausted.Scope != wantScope || exhausted.Bucket != budget.SpriteInfrastructure || exhausted.CurrentMicros != 30000 || exhausted.CapMicros != 20000 {
+			t.Fatalf("budget exhaustion=%+v", exhausted)
+		}
+		var leases, admissions int
+		if err := usagePostgresAdmin(t, f.service).QueryRowContext(t.Context(), `SELECT (SELECT count(*) FROM leases l JOIN issues i ON i.id=l.issue_id WHERE i.organization_id=$1 AND i.native_id=$2),(SELECT count(*) FROM monthly_budget_admissions a JOIN issues i ON i.id=a.issue_id WHERE i.organization_id=$1 AND i.native_id=$2)`, f.project.OrganizationID, issue.WorkItemID).Scan(&leases, &admissions); err != nil {
+			t.Fatal(err)
+		}
+		if leases != 0 || admissions != 0 {
+			t.Fatalf("refused claim persisted leases=%d admissions=%d", leases, admissions)
+		}
+	}
+	observations := make([]costObservation, len(fixtures))
+	for i, f := range fixtures {
+		observations[i] = costTestObservation("cpu", now.Add(-time.Hour), now)
+		observations[i].AmountMicros = new(int64(10000))
+		observations[i].Quantity = new(1.0)
+		if _, err := recordPostgresTestCost(t, f.service.database, string(f.project.OrganizationID), string(f.project.ID), observations[i], now); err != nil {
+			t.Fatal(err)
+		}
+		t.Run(fmt.Sprint("below budget tenant ", i), func(t *testing.T) { check(t, i, true) })
+	}
+	for i, f := range fixtures {
+		observations[i].Revision++
+		observations[i].AmountMicros = new(int64(30000))
+		observations[i].Quantity = new(3.0)
+		if _, err := recordPostgresTestCost(t, f.service.database, string(f.project.OrganizationID), string(f.project.ID), observations[i], now); err != nil {
+			t.Fatal(err)
+		}
+		t.Run(fmt.Sprint("above budget tenant ", i), func(t *testing.T) { check(t, i, false) })
+		if i == 0 {
+			t.Run("other tenant remains below budget", func(t *testing.T) { check(t, 1, true) })
+		}
+	}
+	for i, f := range fixtures {
+		observations[i].Revision++
+		observations[i].AmountMicros = nil
+		observations[i].Quantity = new(1.0)
+		if _, err := recordPostgresTestCost(t, f.service.database, string(f.project.OrganizationID), string(f.project.ID), observations[i], now); err != nil {
+			t.Fatal(err)
+		}
+		t.Run(fmt.Sprint("corrected tenant ", i), func(t *testing.T) { check(t, i, true) })
 	}
 }
 
@@ -443,10 +881,18 @@ func TestMonthlyBudgetLunaQueueAndHardStop(t *testing.T) {
 		t.Run(fmt.Sprint("hard-stop-", hardStop), func(t *testing.T) {
 			f := newCoordinatorFixture(t, fmt.Sprint("monthly-luna-", hardStop))
 			record := f.seed(t, "budget Luna", nil)
+			setBudget := func(policy budget.MonthlyPolicy) {
+				key := claimapi.DispatchNotificationKey(f.organization)
+				before := f.service.notifications.Cursor(key)
+				setMonthlyBudgetFixture(t, f.nativeFixture, false, policy)
+				if after := f.service.notifications.Cursor(key); after == before {
+					t.Fatal("budget update did not notify dispatch")
+				}
+			}
 			if !hardStop {
-				setMonthlyBudgetFixture(t, f.nativeFixture, false, budget.MonthlyPolicy{Enabled: true, LunaMicros: new(int64)})
+				setBudget(budget.MonthlyPolicy{Enabled: true, LunaMicros: new(int64)})
 				f.history(t, &record, conversation.RoleUser, "wait for budget", conversation.DeliverySaved)
-				ran, err := f.coordinator().(*conversationTurnCoordinator).pass(record.ID)
+				ran, err := f.coordinator().(*coordinator.Coordinator).Pass(record.ID)
 				if err != nil || ran {
 					t.Fatalf("exhausted Luna started=%t err=%v", ran, err)
 				}
@@ -454,12 +900,21 @@ func TestMonthlyBudgetLunaQueueAndHardStop(t *testing.T) {
 				if len(messages) != 1 || messages[0].Delivery != conversation.DeliverySaved {
 					t.Fatalf("queued evidence=%+v", messages)
 				}
-				setMonthlyBudgetFixture(t, f.nativeFixture, false, budget.MonthlyPolicy{Enabled: true, LunaMicros: new(int64(1))})
+				setBudget(budget.MonthlyPolicy{Enabled: true, LunaMicros: new(int64(1))})
 				f.backend.waitStarted(t)
 				f.waitAssistant(t, record.ID, conversation.DeliveryCompleted)
 				return
 			}
 			release := make(chan struct{})
+			t.Cleanup(func() {
+				if t.Failed() {
+					select {
+					case <-release:
+					default:
+						close(release)
+					}
+				}
+			})
 			f.backend.setRun(blockingRun(release, "partial answer"))
 			f.say(t, &record, "finish when eligible")
 			f.backend.waitStarted(t)
@@ -468,10 +923,13 @@ func TestMonthlyBudgetLunaQueueAndHardStop(t *testing.T) {
 				return ok && reply.Text == "partial answer"
 			})
 			other := newNativeFixture(t, f.service, f.organization, "unaffected-Luna")
+			f.write(t, func(w tenantstore.Writer) error {
+				return w.SetAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: f.organization, TokenID: f.owner, ProjectID: other.project.ID})
+			})
 			unrelated := f.seed(t, "other project", func(r *conversationRecord) { r.ProjectID = other.project.ID })
 			f.say(t, &unrelated, "unrelated turn")
 			f.backend.waitStarted(t)
-			setMonthlyBudgetFixture(t, f.nativeFixture, false, budget.MonthlyPolicy{Enabled: true, Mode: budget.HardStop, LunaMicros: new(int64)})
+			setBudget(budget.MonthlyPolicy{Enabled: true, Mode: budget.HardStop, LunaMicros: new(int64)})
 			stopped := f.waitAssistant(t, record.ID, conversation.DeliveryInterrupted)
 			if stopped.Text != "partial answer" {
 				t.Fatal("lost partial answer")
@@ -482,7 +940,7 @@ func TestMonthlyBudgetLunaQueueAndHardStop(t *testing.T) {
 			}
 			f.waitAssistant(t, unrelated.ID, conversation.DeliveryInterrupted)
 			close(release)
-			setMonthlyBudgetFixture(t, f.nativeFixture, false, budget.MonthlyPolicy{Enabled: true, Mode: budget.HardStop, LunaMicros: new(int64(1000000))})
+			setBudget(budget.MonthlyPolicy{Enabled: true, Mode: budget.HardStop, LunaMicros: new(int64(1000000))})
 			f.backend.waitStarted(t)
 			f.waitAssistant(t, record.ID, conversation.DeliveryCompleted)
 		})
@@ -492,12 +950,13 @@ func TestMonthlyBudgetLunaQueueAndHardStop(t *testing.T) {
 func TestMonthlyBudgetStopsSpriteLifecycleByScope(t *testing.T) {
 	t.Parallel()
 	f := newDefaultNativeFixture(t, Config{})
-	scope := nativeScope{organization: f.project.OrganizationID, project: f.project.ID}
+	f.service.registerCostUsageRoutes(f.service.echo)
+	scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	otherCtx, otherCancel := context.WithCancel(t.Context())
 	defer otherCancel()
-	key := spriteWakeKey{organization: scope.organization}
+	key := spriteWakeKey{organization: scope.Organization}
 	otherKey := spriteWakeKey{organization: "org_other"}
 	f.service.spriteWakeMu.Lock()
 	f.service.spriteWakes[key] = &spriteLifecyclePass{cancel: cancel, pendingState: "Todo"}

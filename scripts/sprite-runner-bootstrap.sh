@@ -205,10 +205,9 @@ prepare_setup_cache() {
 }
 
 prepare_setup_revision() {
-    local docker_state=unavailable manifest="$lib_dir/setup-manifest.json" candidate="$scratch/setup-manifest.json" differences
+    local manifest="$lib_dir/setup-manifest.json" candidate="$scratch/setup-manifest.json" differences
     local go_build go_modules go_build_state go_modules_state npm_cache npm_state distribution=unknown gopath_default node_version npm_version
     local -a customizations=()
-    [[ $docker_status == skipped:* ]] || docker_state=$docker_package_version
     if [[ -r /etc/os-release ]]; then
         distribution=$(. /etc/os-release && printf '%s-%s' "${ID:-linux}" "${VERSION_ID:-rolling}")
     fi
@@ -457,6 +456,98 @@ as_root() {
     if [[ $(id -u) == 0 ]]; then "$@"; else sudo "$@"; fi
 }
 
+docker_local() {
+    local deadline=$1
+    shift
+    timeout --kill-after=5s "$deadline" env -u DOCKER_CONTEXT docker --host "$docker_endpoint" "$@"
+}
+
+print_docker_launcher() {
+    local dockerd_path=$1
+    printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+    if [[ $(id -u) != 0 ]]; then printf 'exec sudo '; else printf 'exec '; fi
+    printf '%q --data-root %q --group %q --init\n' "$dockerd_path" "$docker_root" "$(id -gn)"
+}
+
+verify_docker_snapshot() {
+    local container_id=$1 pid options upperdir
+    pid=$(docker_local 5s inspect --format '{{.State.Pid}}' "$container_id") ||
+        die 'cannot inspect the Docker probe container'
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || die 'the Docker probe container has no running PID'
+    options=$(as_root findmnt -n -o FS-OPTIONS --task "$pid" --mountpoint /) ||
+        die 'cannot read the Docker probe container root mount'
+    [[ ,$options, =~ ,upperdir=([^,]+), ]] || die 'the Docker probe container root mount has no OverlayFS upperdir'
+    upperdir=${BASH_REMATCH[1]}
+    [[ $upperdir == "$docker_root"/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/*/fs ]] ||
+        die 'the Docker probe snapshot upperdir is outside /var/lib/docker/containerd/daemon overlayfs storage'
+    [[ $(as_root findmnt -n -o FSTYPE -T "$upperdir") == ext4 ]] ||
+        die 'the Docker probe snapshot upperdir is not on ext4'
+}
+
+verify_docker_runtime() (
+    cidfile=$scratch/docker-probe.cid
+    probe_id=$(node -p 'require("node:crypto").randomUUID()') || die 'could not generate a Docker probe identity'
+    probe_name=detent-postgres-probe-$probe_id
+    probe_label=build.detent.sprite-probe=$probe_id
+    cleanup_docker_probe() {
+        local container_id=
+        if [[ -s $cidfile ]]; then
+            container_id=$(<"$cidfile")
+        fi
+        if [[ ! $container_id =~ ^[a-f0-9]{64}$ ]]; then
+            if ! container_id=$(docker_local 5s ps --all --no-trunc \
+                --filter "name=^/$probe_name\$" --filter "label=$probe_label" --format '{{.ID}}') ||
+                [[ -n $container_id && ! $container_id =~ ^[a-f0-9]{64}$ ]]; then
+                printf 'sprite bootstrap: could not reconcile Docker probe container %s\n' "$probe_name" >&2
+                return
+            fi
+        fi
+        [[ -n $container_id ]] || return 0
+        docker_local 15s rm --volumes --force "$container_id" >/dev/null ||
+            printf 'sprite bootstrap: could not remove Docker probe container %s\n' "$container_id" >&2
+    }
+    trap cleanup_docker_probe EXIT
+    probe_image=docker.io/library/postgres@sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b
+    docker_local 120s create --cidfile "$cidfile" --name "$probe_name" --label "$probe_label" --network none \
+        --tmpfs /var/lib/postgresql/data --env POSTGRES_HOST_AUTH_METHOD=trust "$probe_image" >/dev/null ||
+        die 'Docker could not create the isolated PostgreSQL probe container'
+    container_id=$(<"$cidfile")
+    [[ $container_id =~ ^[a-f0-9]{64}$ ]] || die 'Docker did not return a probe container ID'
+    docker_local 30s start "$container_id" >/dev/null || die 'Docker could not start the isolated PostgreSQL probe container'
+    if [[ $docker_managed == true ]]; then
+        verify_docker_snapshot "$container_id"
+    fi
+    ready_deadline=$((SECONDS + 30))
+    until readiness=$(docker_local 5s exec "$container_id" sh -c '
+        pg_isready -h 127.0.0.1 -t 2
+        status=$?
+        case $status in
+            1|2) exit 42 ;;
+            *) exit "$status" ;;
+        esac
+    ' 2>&1); do
+        exec_status=$?
+        if [[ $exec_status != 42 || $SECONDS -ge $ready_deadline ]]; then
+            printf '%s\n' "$readiness" >&2
+            [[ $exec_status != 42 ]] || die 'Docker PostgreSQL readiness timed out'
+            die 'Docker exec failed in the isolated PostgreSQL probe container'
+        fi
+        sleep 1
+    done
+    if [[ $docker_managed == true ]]; then
+        docker_local 5s exec "$container_id" sh -ec '
+            read -r name </proc/1/comm
+            [ "$name" = docker-init ]
+            awk '\''$1 == "Uid:" { exit ($2 != 0) }'\'' /proc/1/status
+        ' || die 'Docker must start PostgreSQL with root docker-init as PID 1'
+    fi
+    docker_local 15s stop --timeout 10 "$container_id" >/dev/null || die 'Docker could not stop the PostgreSQL probe container'
+    [[ $(docker_local 5s inspect --format '{{.State.ExitCode}}' "$container_id") == 0 ]] ||
+        die 'the Docker PostgreSQL probe container did not shut down cleanly'
+    docker_local 15s rm --volumes "$container_id" >/dev/null || die 'Docker could not remove the PostgreSQL probe container'
+    trap - EXIT
+)
+
 apt_updated=false
 apt_update() {
     if [[ $apt_updated == false ]]; then
@@ -487,25 +578,71 @@ for tool in bwrap socat; do
     "$tool" "$tool_version_flag" >/dev/null 2>&1 || die "Codex sandbox prerequisite $tool cannot run"
 done
 psql_package_version=
+pg_server_package_version=
 for psql_major in 18 17; do
     psql_package="postgresql-client-$psql_major"
+    pg_server_package="postgresql-$psql_major"
     psql_package_version=$(LC_ALL=C apt-cache policy "$psql_package" | awk '$1 == "Candidate:" && !found++ {print $2}')
-    [[ -z $psql_package_version || $psql_package_version == '(none)' ]] || break
+    pg_server_package_version=$(LC_ALL=C apt-cache policy "$pg_server_package" | awk '$1 == "Candidate:" && !found++ {print $2}')
+    if [[ -n $psql_package_version && $psql_package_version != '(none)' && -n $pg_server_package_version && $pg_server_package_version != '(none)' ]]; then
+        break
+    fi
+    psql_package_version=
+    pg_server_package_version=
 done
-[[ $psql_package_version =~ ^[0-9][a-zA-Z0-9.+:~_-]*$ ]] ||
-    die "configured APT repositories provide no supported PostgreSQL client (18 or 17); configure repositories matching this distribution"
+[[ $psql_package_version =~ ^[0-9][a-zA-Z0-9.+:~_-]*$ && $pg_server_package_version =~ ^[0-9][a-zA-Z0-9.+:~_-]*$ ]] ||
+    die "configured APT repositories provide no supported PostgreSQL client and server (18 or 17); configure repositories matching this distribution"
 
-docker_package_version=
+docker_root=/var/lib/docker
+docker_launcher="$lib_dir/start-docker"
+docker_default_endpoint=unix:///var/run/docker.sock
+docker_endpoint=${DOCKER_HOST:-$docker_default_endpoint}
+docker_state=unavailable
 docker_status='skipped: mount/network/PID namespaces or writable cgroups unavailable'
-if command -v unshare >/dev/null && as_root unshare --mount --net --pid --fork true >/dev/null 2>&1 &&
+docker_managed=false
+docker_install=false
+if [[ -n ${DOCKER_CONTEXT:-} || -z ${DOCKER_HOST:-} ]] && command -v docker >/dev/null; then
+    docker_endpoint=$(timeout 5s docker context inspect --format '{{.Endpoints.docker.Host}}') ||
+        die 'cannot resolve the active Docker endpoint'
+fi
+if [[ $docker_endpoint != unix:///* ]]; then
+    docker_status='skipped: Docker endpoint is not a local Unix socket'
+elif command -v docker >/dev/null && docker_local 5s info >/dev/null 2>&1; then
+    docker_package=$(dpkg-query -W -f='${Status} ${Version}' docker.io 2>/dev/null || true)
+    docker_state=external
+    if [[ $docker_package == 'install ok installed '* ]]; then
+        docker_state=${docker_package#install ok installed }
+    fi
+    if [[ $docker_endpoint == "$docker_default_endpoint" && -f $docker_launcher && ! -L $docker_launcher ]] &&
+        dockerd_path=$(command -v dockerd) &&
+        cmp -s "$docker_launcher" <(print_docker_launcher "$dockerd_path") &&
+        sprite-env services get detent-docker >/dev/null 2>&1; then
+        docker_managed=true
+    fi
+elif command -v unshare >/dev/null && as_root unshare --mount --net --pid --fork true >/dev/null 2>&1 &&
     as_root test -w /sys/fs/cgroup; then
-    docker_package_version=$(LC_ALL=C apt-cache policy docker.io | awk '$1 == "Candidate:" && !found++ {print $2}')
-    [[ $docker_package_version =~ ^[0-9][a-zA-Z0-9.+:~_-]*$ ]] ||
-        die "configured APT repositories provide no Docker package; configure repositories matching this distribution"
+    if [[ $docker_endpoint != "$docker_default_endpoint" || -n ${DOCKER_CONTEXT:-} ||
+        -e $docker_launcher || -L $docker_launcher ||
+        -e $HOME/.local/share/detent-runner/docker ||
+        -L $HOME/.local/share/detent-runner/docker ]] ||
+        as_root test -S /var/run/docker.sock || as_root test -e /etc/docker/daemon.json ||
+        sprite-env services get detent-docker >/dev/null 2>&1; then
+        die 'existing Docker installation is unavailable; inspect its service and storage before rerunning'
+    fi
+    [[ $(as_root findmnt -n -o FSTYPE --mountpoint "$docker_root") == ext4 ]] ||
+        die 'managed Docker requires an ext4 mount at /var/lib/docker'
+    docker_root_entry=$(as_root find "$docker_root" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit) ||
+        die 'cannot inspect /var/lib/docker for existing Docker data'
+    [[ -z $docker_root_entry ]] || die 'existing Docker installation is unavailable; /var/lib/docker already contains data'
+    docker_state=$(LC_ALL=C apt-cache policy docker.io | awk '$1 == "Candidate:" && !found++ {print $2}')
+    [[ $docker_state =~ ^[0-9][a-zA-Z0-9.+:~_-]*$ ]] ||
+        die 'configured APT repositories provide no Docker package; configure repositories matching this distribution'
+    docker_managed=true
+    docker_install=true
 fi
 last_completed='distribution package candidates checked'
-printf 'Package compatibility checked: %s=%s; Docker: %s\n' \
-    "$psql_package" "$psql_package_version" "${docker_package_version:-$docker_status}"
+printf 'Package compatibility checked: %s=%s, %s=%s; Docker: %s\n' \
+    "$psql_package" "$psql_package_version" "$pg_server_package" "$pg_server_package_version" "$docker_state"
 
 if [[ -n $source_root ]]; then
     source_root=$(cd -- "$source_root" && pwd)
@@ -600,7 +737,26 @@ psql_path=$(dpkg-query -L "$psql_package" | awk '/\/bin\/psql$/ && !found++ {pri
 [[ $psql_path == /* && -x $psql_path ]] || die "$psql_package did not install an executable psql"
 [[ $("$psql_path" --version) == "psql (PostgreSQL) $psql_major."* ]] || die "$psql_package installed an incompatible psql"
 ln -sfn -- "$psql_path" "$bin_dir/psql"
-last_completed='PostgreSQL client installed and executable verified'
+
+pg_server_bin_dir="/usr/lib/postgresql/$psql_major/bin"
+initdb_path=$(dpkg-query -L "$pg_server_package" 2>/dev/null | awk '/\/bin\/initdb$/ && !found++ {print}' || true)
+postgres_path=$(dpkg-query -L "$pg_server_package" 2>/dev/null | awk '/\/bin\/postgres$/ && !found++ {print}' || true)
+if [[ $(dpkg-query -W -f='${Status} ${Version}' "$pg_server_package" 2>/dev/null || true) != "install ok installed $pg_server_package_version" || ! -x $initdb_path || ! -x $postgres_path ]]; then
+    printf 'Installing PostgreSQL server %s\n' "$pg_server_package_version"
+    apt_install --reinstall "$pg_server_package=$pg_server_package_version"
+fi
+initdb_path=$(dpkg-query -L "$pg_server_package" | awk '/\/bin\/initdb$/ && !found++ {print}')
+postgres_path=$(dpkg-query -L "$pg_server_package" | awk '/\/bin\/postgres$/ && !found++ {print}')
+[[ $initdb_path == "$pg_server_bin_dir/initdb" || $initdb_path == /*"$pg_server_bin_dir/initdb" ]] || die "$pg_server_package did not install initdb under $pg_server_bin_dir"
+[[ -x $initdb_path ]] || die "$pg_server_package did not install an executable initdb"
+[[ $("$initdb_path" --version) == "initdb (PostgreSQL) $psql_major."* ]] || die "$pg_server_package installed an incompatible initdb"
+[[ $postgres_path == "$pg_server_bin_dir/postgres" || $postgres_path == /*"$pg_server_bin_dir/postgres" ]] || die "$pg_server_package did not install postgres under $pg_server_bin_dir"
+[[ -x $postgres_path ]] || die "$pg_server_package did not install an executable postgres"
+case ":$PATH:" in
+    *:"$pg_server_bin_dir":*) ;;
+    *) export PATH="$pg_server_bin_dir:$PATH" ;;
+esac
+last_completed='PostgreSQL client and server installed and executables verified'
 
 npm_prefix="$HOME/.local/share/detent-runner/npm"
 codex_version=0.160.0
@@ -653,24 +809,36 @@ fi
 
 last_completed='Chromium headless screenshot verified'
 
-if [[ -n $docker_package_version ]]; then
-    if [[ $(dpkg-query -W -f='${Status} ${Version}' docker.io 2>/dev/null || true) != "install ok installed $docker_package_version" ]]; then
-        printf 'Installing Docker %s\n' "$docker_package_version"
-        apt_install "docker.io=$docker_package_version"
+if [[ $docker_install == true ]]; then
+    if [[ $(dpkg-query -W -f='${Status} ${Version}' docker.io 2>/dev/null || true) != "install ok installed $docker_state" ]]; then
+        printf 'Installing Docker %s\n' "$docker_state"
+        apt_install "docker.io=$docker_state"
     fi
-    if ! docker info >/dev/null 2>&1; then
-        docker_launcher="$lib_dir/start-docker"
-        {
-            printf '#!/usr/bin/env bash\nset -euo pipefail\n'
-            if [[ $(id -u) != 0 ]]; then printf 'exec sudo '; else printf 'exec '; fi
-            printf '%q --data-root %q --group %q\n' "$(command -v dockerd)" "$HOME/.local/share/detent-runner/docker" "$(id -gn)"
-        } > "$docker_launcher"
+    if ! docker_local 5s info >/dev/null 2>&1; then
+        dockerd_path=$(command -v dockerd) || die 'dockerd is missing after package installation'
+        (
+            set -o noclobber
+            print_docker_launcher "$dockerd_path" > "$docker_launcher"
+        ) || die 'could not create the Docker launcher; inspect the existing service'
         chmod 700 "$docker_launcher"
         sprite-env services create detent-docker --cmd "$docker_launcher" --dir "$HOME" --no-stream
     fi
-    docker_status=$(docker --version)
-else
-    printf 'Docker %s\n' "$docker_status"
+fi
+if [[ $docker_managed == true ]]; then
+    docker_deadline=$((SECONDS + 30))
+    until docker_layout=$(docker_local 5s info --format '{{.DockerRootDir}} {{.Driver}}' 2>&1); do
+        if [[ $SECONDS -ge $docker_deadline ]]; then
+            printf '%s\n' "$docker_layout" >&2
+            die 'the Docker daemon did not become responsive; inspect the detent-docker service'
+        fi
+        sleep 1
+    done
+    [[ $docker_layout == "$docker_root overlayfs" ]] ||
+        die 'managed Docker requires /var/lib/docker and the containerd overlayfs snapshotter'
+fi
+if [[ $docker_state != unavailable ]]; then
+    verify_docker_runtime
+    docker_status="$(docker_local 5s --version); container start, PostgreSQL exec and graceful stop verified"
 fi
 
 last_completed='Docker installation checked (see capability result)'
@@ -813,6 +981,9 @@ launcher="$lib_dir/start"
     printf ' %q' "$workspace_root/.tmp" "$launch_dir" "${local_caches[@]}"
     printf '\n'
     printf 'cd -- %q\n' "$launch_dir"
+    printf 'if command -v setpriv >/dev/null 2>&1 && setpriv --inh-caps=-dac_override,-dac_read_search --ambient-caps=-dac_override,-dac_read_search --bounding-set=-dac_override,-dac_read_search -- true >/dev/null 2>&1; then\n'
+    printf '    exec setpriv --inh-caps=-dac_override,-dac_read_search --ambient-caps=-dac_override,-dac_read_search --bounding-set=-dac_override,-dac_read_search -- %q --config %q --headless\n' "$bin_dir/detent" "$config_path"
+    printf 'fi\n'
     printf 'exec %q --config %q --headless\n' "$bin_dir/detent" "$config_path"
 } > "$launcher"
 chmod 700 "$launcher"

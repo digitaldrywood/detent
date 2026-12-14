@@ -52,7 +52,6 @@ type HubFleetArguments struct {
 	Enrollment   runnerauth.EnrollmentRequest `json:"enrollment,omitempty"`
 	Change       json.RawMessage              `json:"change,omitempty"`
 	Limit        int                          `json:"limit,omitempty"`
-	Cursor       string                       `json:"cursor,omitempty"`
 	Offset       int                          `json:"offset,omitempty"`
 }
 
@@ -120,6 +119,12 @@ type MonthlyUsageArguments struct {
 	ProjectID string `json:"project_id,omitempty"`
 	Month     string `json:"month,omitempty"`
 	Scope     string `json:"scope,omitempty"`
+}
+
+type SpriteUsageCostsArguments struct {
+	ProjectID string `json:"project_id,omitempty"`
+	Scope     string `json:"scope,omitempty"`
+	Window    string `json:"window,omitempty"`
 }
 
 type UsageArguments struct {

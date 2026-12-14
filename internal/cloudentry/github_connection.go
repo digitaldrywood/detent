@@ -75,7 +75,7 @@ func (s *Service) githubOAuthConfig() oauth2.Config {
 func (s *Service) connectGitHub(c echo.Context) error {
 	session, err := s.accountKeySession(c)
 	if err != nil {
-		return c.NoContent(http.StatusUnauthorized)
+		return c.NoContent(entryAuthStatus(err, http.StatusUnauthorized))
 	}
 	if !s.githubConnectionAvailable() {
 		return c.NoContent(http.StatusNotFound)
@@ -102,11 +102,11 @@ func (s *Service) connectGitHub(c echo.Context) error {
 	if err := s.githubUserGET(ctx, token, "/app", &app); err != nil || !safeID(app.Slug) {
 		return oauthError(c, http.StatusServiceUnavailable, "github_unavailable")
 	}
-	nonce, err := s.config.generateToken()
+	nonce, err := s.config.GenerateToken()
 	if err != nil {
 		return oauthError(c, 503, "server_error")
 	}
-	state := githubConnectionState{Session: session.Hash, Nonce: nonce, ReturnTo: input.ReturnTo, Phase: "install", Expires: s.config.now().Add(10 * time.Minute)}
+	state := githubConnectionState{Session: session.Hash, Nonce: nonce, ReturnTo: input.ReturnTo, Phase: "install", Expires: s.config.Now().Add(10 * time.Minute)}
 	if err := s.saveGitHubState(c, state); err != nil {
 		return oauthError(c, 503, "server_error")
 	}
@@ -133,7 +133,7 @@ func (s *Service) saveGitHubState(c echo.Context, state githubConnectionState) e
 func (s *Service) completeGitHubConnection(c echo.Context) error {
 	session, err := s.accountKeySession(c)
 	if err != nil {
-		return c.NoContent(http.StatusUnauthorized)
+		return c.NoContent(entryAuthStatus(err, http.StatusUnauthorized))
 	}
 	cookie, err := c.Cookie(s.cookieName("github-connect"))
 	if err != nil && c.QueryParam("installation_id") != "" {
@@ -143,7 +143,7 @@ func (s *Service) completeGitHubConnection(c echo.Context) error {
 		return oauthError(c, 400, "invalid_request")
 	}
 	var state githubConnectionState
-	if s.openOAuth("github-connect", cookie.Value, &state) != nil || state.Session != session.Hash || !state.Expires.After(s.config.now()) || subtle.ConstantTimeCompare([]byte(state.Nonce), []byte(c.QueryParam("state"))) != 1 {
+	if s.openOAuth("github-connect", cookie.Value, &state) != nil || state.Session != session.Hash || !state.Expires.After(s.config.Now()) || subtle.ConstantTimeCompare([]byte(state.Nonce), []byte(c.QueryParam("state"))) != 1 {
 		return oauthError(c, 400, "invalid_request")
 	}
 	s.setCookie(c, "github-connect", "", time.Unix(1, 0))
@@ -152,7 +152,7 @@ func (s *Service) completeGitHubConnection(c echo.Context) error {
 			return c.Redirect(http.StatusSeeOther, state.ReturnTo)
 		}
 		state.Phase, state.Verifier = "authorize", oauth2.GenerateVerifier()
-		state.Nonce, err = s.config.generateToken()
+		state.Nonce, err = s.config.GenerateToken()
 		if err != nil {
 			return oauthError(c, 503, "server_error")
 		}
@@ -183,7 +183,7 @@ func (s *Service) saveGitHubConnection(ctx context.Context, owner string, token 
 	if err != nil {
 		return err
 	}
-	id, err := s.config.generateToken()
+	id, err := s.config.GenerateToken()
 	if err != nil {
 		return err
 	}
@@ -192,14 +192,14 @@ func (s *Service) saveGitHubConnection(ctx context.Context, owner string, token 
 		value := formatTime(token.Expiry)
 		expires = &value
 	}
-	_, err = s.auth.store.db.ExecContext(ctx, `INSERT INTO github_user_connections(owner_subject,id,access_token,expires_at,created_at) VALUES(?,?,?,?,?) ON CONFLICT(owner_subject) DO UPDATE SET access_token=excluded.access_token,expires_at=excluded.expires_at,created_at=excluded.created_at,revoked_at=NULL`, owner, "github_"+id, sealed, expires, formatTime(s.config.now()))
+	_, err = s.auth.store.db.ExecContext(ctx, `INSERT INTO platform.github_user_connections(owner_subject,id,access_token,expires_at,created_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(owner_subject) DO UPDATE SET access_token=excluded.access_token,expires_at=excluded.expires_at,created_at=excluded.created_at,revoked_at=NULL`, owner, "github_"+id, sealed, expires, formatTime(s.config.Now()))
 	return err
 }
 
 func (s *Service) githubRepositories(c echo.Context) error {
 	session, err := s.accountKeySession(c)
 	if err != nil {
-		return c.NoContent(http.StatusUnauthorized)
+		return c.NoContent(entryAuthStatus(err, http.StatusUnauthorized))
 	}
 	c.Response().Header().Set("Cache-Control", "no-store")
 	result := githubRepositoryList{Available: s.githubConnectionAvailable(), Repositories: []runnerauth.Repository{}}
@@ -210,7 +210,7 @@ func (s *Service) githubRepositories(c echo.Context) error {
 	defer cancel()
 	var sealed string
 	var expires, revoked sql.NullString
-	err = s.auth.store.reader.QueryRowContext(ctx, `SELECT access_token,expires_at,revoked_at FROM github_user_connections WHERE owner_subject=?`, session.Subject).Scan(&sealed, &expires, &revoked)
+	err = s.auth.store.reader.QueryRowContext(ctx, `SELECT access_token,expires_at,revoked_at FROM platform.github_user_connections WHERE owner_subject=$1`, session.Subject).Scan(&sealed, &expires, &revoked)
 	if errors.Is(err, sql.ErrNoRows) {
 		return c.JSON(http.StatusOK, result)
 	}
@@ -223,7 +223,7 @@ func (s *Service) githubRepositories(c echo.Context) error {
 	}
 	if expires.Valid {
 		expiry, err := time.Parse(time.RFC3339Nano, expires.String)
-		if err != nil || !expiry.After(s.config.now()) {
+		if err != nil || !expiry.After(s.config.Now()) {
 			return c.JSON(http.StatusOK, result)
 		}
 	}
@@ -234,7 +234,7 @@ func (s *Service) githubRepositories(c echo.Context) error {
 	repos, err := s.listGitHubUserRepositories(ctx, token)
 	if err != nil {
 		if errors.Is(err, errGitHubUserRevoked) {
-			if _, err := s.auth.store.db.ExecContext(ctx, `UPDATE github_user_connections SET revoked_at=?,access_token='' WHERE owner_subject=? AND access_token=? AND revoked_at IS NULL`, formatTime(s.config.now()), session.Subject, sealed); err != nil {
+			if _, err := s.auth.store.db.ExecContext(ctx, `UPDATE platform.github_user_connections SET revoked_at=$1,access_token='' WHERE owner_subject=$2 AND access_token=$3 AND revoked_at IS NULL`, formatTime(s.config.Now()), session.Subject, sealed); err != nil {
 				return oauthError(c, 503, "server_error")
 			}
 		}

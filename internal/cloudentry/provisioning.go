@@ -16,7 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/entryauthority"
-	"github.com/digitaldrywood/detent/internal/hubserver"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/operatoradmin"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/web/templates"
@@ -27,7 +27,7 @@ type AllocationConfig struct {
 	SocketRoot              string
 	MaxTenants              int
 	MaxConcurrent           int
-	Prices                  []hubserver.HostedBillingPrice
+	Prices                  []hostedplans.HostedBillingPrice
 	RetryLimit              int
 	MinFreeDiskBytes        uint64
 	MinAvailableMemoryBytes uint64
@@ -94,19 +94,19 @@ func nextStep(completed string) string {
 
 func (s *Service) startAllocator(parent context.Context) {
 	allocation := s.config.Allocation
-	if allocation == nil && s.attachments == nil {
-		return
-	}
 	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
+	ctx = entryBackground(ctx)
 	s.stopAllocator = cancel
 	s.allocatorDone = make(chan struct{})
 	s.wake = make(chan struct{}, 1)
-	organizations, err := s.registry.List(ctx)
-	if err == nil {
-		for _, organization := range organizations {
-			if allocation != nil && organization.Managed && organization.State == "ready" {
-				if err := allocation.Launcher.Start(ctx, s.tenantSpec(organization)); err != nil {
-					s.config.Logger.Warn("tenant Hub could not start", "organization", organization.ID)
+	if allocation != nil {
+		organizations, err := s.registry.List(ctx)
+		if err == nil {
+			for _, organization := range organizations {
+				if organization.Managed && organization.State == "ready" {
+					if err := allocation.Launcher.Start(ctx, s.tenantSpec(organization)); err != nil {
+						s.config.Logger.Warn("tenant Hub could not start", "organization", organization.ID)
+					}
 				}
 			}
 		}
@@ -120,12 +120,14 @@ func (s *Service) startAllocator(parent context.Context) {
 				s.resumeDeletions(ctx)
 				s.provisionDue(ctx)
 			}
-			s.maintainOrganizationDiffBodies(ctx)
-			s.sweepAttachments(ctx)
+			if allocation != nil || s.attachments != nil {
+				s.sweepAttachments(ctx)
+			}
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				s.cleanupExpiredOAuthDevices(ctx)
 			case <-s.wake:
 			}
 		}
@@ -140,6 +142,9 @@ func (s *Service) closeAllocator() error {
 	<-s.allocatorDone
 	if s.config.Allocation == nil {
 		return nil
+	}
+	if s.config.Allocation.Launcher == nil {
+		return errors.New("allocation launcher is unavailable during shutdown")
 	}
 	return s.config.Allocation.Launcher.Close()
 }
@@ -157,7 +162,8 @@ func (s *Service) tenantSpec(organization Organization) TenantSpec {
 		ArchiveContents: attachment.ArchiveContents{Storage: archiveStorage(s.attachments)},
 		Organization:    organization, Directory: filepath.Join(s.config.Allocation.TenantRoot, organization.ID),
 		Socket: strings.TrimPrefix(organization.Endpoint, "unix:"), PublicURL: s.config.PublicURL, Issuer: s.config.Issuer,
-		PublicKey: cloudassert.PublicKeyOf(s.config.SigningKey),
+		PublicKey:     cloudassert.PublicKeyOf(s.config.SigningKey),
+		RequestBudget: s.tenantRequestBudget(),
 		Content: func(ctx context.Context, request entryauthority.ContentRequest) ([]byte, error) {
 			return s.tenantContent(ctx, organization, request)
 		},
@@ -177,7 +183,7 @@ func (s *Service) provisionDue(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	now := s.config.now()
+	now := s.config.Now()
 	for _, organization := range due {
 		if organization.NextAttemptAt != "" {
 			if next, err := parseTime(organization.NextAttemptAt); err == nil && next.After(now) {
@@ -188,12 +194,12 @@ func (s *Service) provisionDue(ctx context.Context) {
 	}
 }
 
-func (s *Service) dueOrganizations(ctx context.Context) ([]Organization, error) {
-	rows, err := s.registry.store.db.QueryContext(ctx, organizationSelect+" WHERE managed = 1 AND state IN ('requested','allocating') ORDER BY created_at")
+func (s *Service) dueOrganizations(ctx context.Context) (_ []Organization, resultErr error) {
+	rows, err := s.registry.store.db.QueryContext(ctx, organizationSelect+" WHERE managed = true AND state IN ('requested','allocating') ORDER BY created_at")
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer closeEntryRows(rows, &resultErr)
 	var due []Organization
 	for rows.Next() {
 		organization, err := scanOrganization(rows)
@@ -224,8 +230,8 @@ func (s *Service) provision(ctx context.Context, organization Organization) {
 		if step == "publish" {
 			organization.State = "ready"
 		}
-		if _, err := s.registry.store.db.ExecContext(ctx, "UPDATE organizations SET state = ?, provider_id = ?, step = ?, attempts = 0, next_attempt_at = '', error_code = '', error_detail = '', updated_at = ? WHERE id = ?",
-			organization.State, organization.ProviderID, step, formatTime(s.config.now()), organization.ID); err != nil {
+		if _, err := s.registry.store.db.ExecContext(ctx, "UPDATE platform.organizations SET state = $1, provider_id = $2, step = $3, attempts = 0, next_attempt_at = NULL, error_code = '', error_detail = '', updated_at = $4 WHERE id = $5",
+			organization.State, organization.ProviderID, step, formatTime(s.config.Now()), organization.ID); err != nil {
 			return
 		}
 	}
@@ -234,7 +240,7 @@ func (s *Service) provision(ctx context.Context, organization Organization) {
 func (s *Service) recordFailure(ctx context.Context, organization Organization, step string, cause error) {
 	var terminal terminalError
 	attempts := organization.Attempts + 1
-	state, code, next := organization.State, "", formatTime(s.config.now().Add(min(time.Duration(1<<min(attempts, 6))*5*time.Second, 5*time.Minute)))
+	state, code, next := organization.State, "", formatTime(s.config.Now().Add(min(time.Duration(1<<min(attempts, 6))*5*time.Second, 5*time.Minute)))
 	switch {
 	case errors.Is(cause, errCapacity):
 		state, code, next = "failed", "capacity", ""
@@ -248,8 +254,8 @@ func (s *Service) recordFailure(ctx context.Context, organization Organization, 
 	}
 	detail := failureDetail(cause)
 	s.config.Logger.Warn("organization provisioning step failed", "organization", organization.ID, "step", step, "attempt", attempts, "retry_limit", s.config.Allocation.RetryLimit, "state", state, "detail", detail)
-	if _, err := s.registry.store.db.ExecContext(ctx, "UPDATE organizations SET state = ?, attempts = ?, next_attempt_at = ?, error_code = ?, error_detail = ?, updated_at = ? WHERE id = ?",
-		state, attempts, next, code, detail, formatTime(s.config.now()), organization.ID); err != nil {
+	if _, err := s.registry.store.db.ExecContext(ctx, "UPDATE platform.organizations SET state = $1, attempts = $2, next_attempt_at = NULLIF($3, '')::timestamptz, error_code = $4, error_detail = $5, updated_at = $6 WHERE id = $7",
+		state, attempts, next, code, detail, formatTime(s.config.Now()), organization.ID); err != nil {
 		s.config.Logger.Warn("organization provisioning state could not be recorded", "organization", organization.ID)
 	}
 }
@@ -308,8 +314,8 @@ func (s *Service) runStep(ctx context.Context, organization *Organization, step 
 		}
 		deadline := time.Now().Add(s.config.tenantStartTimeout)
 		for {
-			status, err := s.serviceRequest(ctx, *organization, "/internal/v1/health", map[string]string{}, nil)
-			if err == nil && status == http.StatusNoContent {
+			err := s.checkTenant(ctx, *organization)
+			if err == nil {
 				return s.refreshGitHubRoutes(ctx, *organization)
 			}
 			if failure := allocation.Launcher.Failure(organization.ID); failure != nil {
@@ -350,8 +356,8 @@ func (s *Service) runStep(ctx context.Context, organization *Organization, step 
 
 func (s *Service) admissionLoad(ctx context.Context, id string) (holding, allocating int, err error) {
 	err = s.registry.store.db.QueryRowContext(ctx, `SELECT
-  (SELECT count(*) FROM organizations WHERE managed = 1 AND id != ? AND (state IN ('allocating','ready','disabled','deleting') OR state = 'failed' AND step NOT IN ('', 'admission'))),
-  (SELECT count(*) FROM organizations WHERE managed = 1 AND id != ? AND state = 'allocating')`, id, id).Scan(&holding, &allocating)
+  (SELECT count(*) FROM platform.organizations WHERE managed = true AND id != $1 AND (state IN ('allocating','ready','disabled','deleting') OR state = 'failed' AND step NOT IN ('', 'admission'))),
+  (SELECT count(*) FROM platform.organizations WHERE managed = true AND id != $2 AND state = 'allocating')`, id, id).Scan(&holding, &allocating)
 	return holding, allocating, err
 }
 
@@ -413,6 +419,9 @@ func (s *Service) newOrganizationPage(c echo.Context) error {
 	}
 	session, err := s.session(c)
 	if err != nil {
+		if entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
 		return c.Redirect(http.StatusSeeOther, "/auth/oidc/start?return=%2Forganizations")
 	}
 	key, err := cloudassert.NewID()
@@ -436,6 +445,9 @@ func (s *Service) createOrganization(c echo.Context) error {
 	wantJSON := wantsJSON(c)
 	session, err := s.session(c)
 	if err != nil {
+		if entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
 		return s.refuse(c, http.StatusUnauthorized, "unauthenticated", "Sign in to create an organization")
 	}
 	if !s.csrfValid(c, session, "") {
@@ -471,21 +483,24 @@ var (
 	errPaidPlanRequired = errors.New("paid plan required")
 )
 
-func (s *Service) recordIntent(ctx context.Context, session accountSession, key, fingerprint, name, price string) (string, error) {
+func (s *Service) recordIntent(ctx context.Context, session accountSession, key, fingerprint, name, price string) (_ string, resultErr error) {
 	s.mutationMu.Lock()
 	defer s.mutationMu.Unlock()
-	bypass := s.entitlementAdministrator(ctx, session)
+	bypass, err := s.readEntitlementAdministrator(ctx, session)
+	if err != nil {
+		return "", err
+	}
 	plan := ""
 	if s.notifications != nil {
-		plan = s.platformNotificationPlan(price)
+		plan = s.platformNotificationPlan(ctx, price)
 	}
 	tx, err := s.registry.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", err
 	}
-	defer tx.Rollback()
+	defer tx.cleanup(ctx, &resultErr)
 	var existing, existingFingerprint string
-	err = tx.QueryRowContext(ctx, "SELECT organization_id, fingerprint FROM organization_intents WHERE subject = ? AND idempotency_key = ?", session.Subject, key).Scan(&existing, &existingFingerprint)
+	err = tx.QueryRowContext(ctx, "SELECT organization_id, fingerprint FROM platform.organization_intents WHERE subject = $1 AND idempotency_key = $2", session.Subject, key).Scan(&existing, &existingFingerprint)
 	if err == nil {
 		if existingFingerprint != fingerprint {
 			return "", errIntentConflict
@@ -509,12 +524,12 @@ func (s *Service) recordIntent(ctx context.Context, session accountSession, key,
 		return "", err
 	}
 	id := "org_" + random[:20]
-	now := formatTime(s.config.now())
-	if _, err := tx.ExecContext(ctx, "INSERT INTO organizations(id,provider_id,name,state,endpoint,generation,managed,creator_subject,creator_email,checkout_price,created_at,updated_at) VALUES (?,'',?,'requested',?,1,1,?,?,?,?,?)",
+	now := formatTime(s.config.Now())
+	if _, err := tx.ExecContext(ctx, "INSERT INTO platform.organizations(id,provider_id,name,state,endpoint,generation,managed,creator_subject,creator_email,checkout_price,created_at,updated_at) VALUES ($1,'',$2,'requested',$3,1,true,$4,$5,$6,$7,$8)",
 		id, name, "unix:"+filepath.Join(s.config.Allocation.SocketRoot, id+".sock"), session.Subject, strings.ToLower(session.Email), price, now, now); err != nil {
 		return "", err
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO organization_intents(subject,idempotency_key,fingerprint,organization_id,created_at) VALUES (?,?,?,?,?)", session.Subject, key, fingerprint, id, now); err != nil {
+	if _, err := tx.ExecContext(ctx, "INSERT INTO platform.organization_intents(subject,idempotency_key,fingerprint,organization_id,created_at) VALUES ($1,$2,$3,$4,$5)", session.Subject, key, fingerprint, id, now); err != nil {
 		return "", err
 	}
 	if s.notifications != nil {
@@ -522,7 +537,7 @@ func (s *Service) recordIntent(ctx context.Context, session accountSession, key,
 			return "", err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := tx.Commit(ctx); err != nil {
 		return "", err
 	}
 	s.wakePlatformNotifications()
@@ -547,7 +562,10 @@ func (s *Service) creatorOrganizationFor(ctx context.Context, session accountSes
 		return Organization{}, operatoradmin.ErrUnavailable
 	}
 	organization, err := s.registry.Organization(ctx, id)
-	if err != nil || !organization.Managed || organization.CreatorSubject != session.Subject || organization.State == "deleted" {
+	if err != nil {
+		return Organization{}, err
+	}
+	if !organization.Managed || organization.CreatorSubject != session.Subject || organization.State == "deleted" {
 		return Organization{}, operatortool.ErrAccessDenied
 	}
 	return organization, nil
@@ -591,7 +609,7 @@ func (s *Service) resumeOrganization(ctx context.Context, organization Organizat
 	if organization.Step == "" {
 		state = "requested"
 	}
-	if _, err := s.registry.store.db.ExecContext(ctx, "UPDATE organizations SET state = ?, attempts = 0, next_attempt_at = '', error_code = '', error_detail = '', updated_at = ? WHERE id = ? AND state = 'failed'", state, formatTime(s.config.now()), organization.ID); err != nil {
+	if _, err := s.registry.store.db.ExecContext(ctx, "UPDATE platform.organizations SET state = $1, attempts = 0, next_attempt_at = NULL, error_code = '', error_detail = '', updated_at = $2 WHERE id = $3 AND state = 'failed'", state, formatTime(s.config.Now()), organization.ID); err != nil {
 		return Organization{}, err
 	}
 	s.wakeAllocator()
@@ -629,6 +647,9 @@ func provisioningStatus(organization Organization, retryLimit int) templates.Hos
 func (s *Service) provisioningPage(c echo.Context) error {
 	session, organization, err := s.creatorOrganization(c)
 	if err != nil {
+		if entryAuthStatus(err, http.StatusNotFound) == http.StatusServiceUnavailable {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
 		return s.denied(c, http.StatusNotFound, "This organization is unavailable")
 	}
 	if organization.State == "ready" {
@@ -643,6 +664,9 @@ func (s *Service) provisioningPage(c echo.Context) error {
 func (s *Service) provisioningJSON(c echo.Context) error {
 	_, organization, err := s.creatorOrganization(c)
 	if err != nil {
+		if entryAuthStatus(err, http.StatusNotFound) == http.StatusServiceUnavailable {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
 		return c.JSON(http.StatusNotFound, map[string]string{"code": "not_found", "message": "Resource was not found"})
 	}
 	status := provisioningStatus(organization, s.retryLimit())
@@ -659,6 +683,9 @@ func (s *Service) provisioningJSON(c echo.Context) error {
 func (s *Service) resumeProvisioning(c echo.Context) error {
 	session, organization, err := s.creatorOrganization(c)
 	if err != nil {
+		if entryAuthStatus(err, http.StatusNotFound) == http.StatusServiceUnavailable {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
 		return s.refuse(c, http.StatusNotFound, "not_found", "This organization is unavailable")
 	}
 	if !s.csrfValid(c, session, "") {
@@ -670,12 +697,12 @@ func (s *Service) resumeProvisioning(c echo.Context) error {
 	return s.next(c, http.StatusOK, "/organizations/"+organization.ID+"/provisioning", nil)
 }
 
-func (s *Service) pendingOrganizations(ctx context.Context, subject string) ([]templates.HostedOrganizationChoice, error) {
-	rows, err := s.registry.store.db.QueryContext(ctx, organizationSelect+" WHERE managed = 1 AND creator_subject = ? AND state IN ('requested','allocating','failed') ORDER BY created_at", subject)
+func (s *Service) pendingOrganizations(ctx context.Context, subject string) (_ []templates.HostedOrganizationChoice, resultErr error) {
+	rows, err := s.registry.store.db.QueryContext(ctx, organizationSelect+" WHERE managed = true AND creator_subject = $1 AND state IN ('requested','allocating','failed') ORDER BY created_at", subject)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer closeEntryRows(rows, &resultErr)
 	var result []templates.HostedOrganizationChoice
 	for rows.Next() {
 		organization, err := scanOrganization(rows)
@@ -690,6 +717,9 @@ func (s *Service) pendingOrganizations(ctx context.Context, subject string) ([]t
 func (s *Service) deleteOrganizationPage(c echo.Context) error {
 	session, organization, err := s.ownerOrganization(c)
 	if err != nil {
+		if entryAuthStatus(err, http.StatusForbidden) == http.StatusServiceUnavailable {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
 		return s.denied(c, http.StatusForbidden, "Only a current owner can delete this organization")
 	}
 	return s.render(c, http.StatusOK, templates.HostedPageData{Mode: "delete", Title: "Delete " + organization.Name, Email: session.Email, CSRF: cloudassert.CSRFToken(session.CSRFSecret, organization.ID),
@@ -710,6 +740,9 @@ func (s *Service) deleteOrganization(c echo.Context) error {
 	ctx := c.Request().Context()
 	session, organization, err := s.ownerOrganization(c)
 	if err != nil {
+		if entryAuthStatus(err, http.StatusForbidden) == http.StatusServiceUnavailable {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
 		return s.denied(c, http.StatusForbidden, "Only a current owner can delete this organization")
 	}
 	if !s.csrfValid(c, session, organization.ID) || c.FormValue("confirm") != organization.Name {
@@ -747,16 +780,16 @@ func (s *Service) finishDeletion(ctx context.Context, id string) error {
 	if err := s.config.Allocation.Launcher.Stop(id); err != nil {
 		return err
 	}
-	_, err = s.registry.store.db.ExecContext(ctx, "UPDATE organizations SET state = 'deleted', updated_at = ? WHERE id = ? AND state = 'deleting'", formatTime(s.config.now()), id)
+	_, err = s.registry.store.db.ExecContext(ctx, "UPDATE platform.organizations SET state = 'deleted', updated_at = $1 WHERE id = $2 AND state = 'deleting'", formatTime(s.config.Now()), id)
 	return err
 }
 
-func (s *Service) deletingOrganizations(ctx context.Context) ([]string, error) {
-	rows, err := s.registry.store.db.QueryContext(ctx, "SELECT id FROM organizations WHERE managed = 1 AND state = 'deleting'")
+func (s *Service) deletingOrganizations(ctx context.Context) (_ []string, resultErr error) {
+	rows, err := s.registry.store.db.QueryContext(ctx, "SELECT id FROM platform.organizations WHERE managed = true AND state = 'deleting'")
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer closeEntryRows(rows, &resultErr)
 	var ids []string
 	for rows.Next() {
 		var id string
@@ -780,18 +813,18 @@ func (s *Service) resumeDeletions(ctx context.Context) {
 	}
 }
 
-func (a *authStore) revokeOrganization(ctx context.Context, organization string) ([]authorization, error) {
+func (a *authStore) revokeOrganization(ctx context.Context, organization string) (_ []authorization, resultErr error) {
 	tx, err := a.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
-	items, err := activeAuthorizations(ctx, tx, "organization_id = ? AND revoked_at IS NULL", organization)
+	defer tx.cleanup(ctx, &resultErr)
+	items, err := postgresAuthorizations(ctx, tx, authorizationSelector{Kind: lookupOrganization, Organization: organization})
 	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE authorizations SET revoked_at = ? WHERE organization_id = ? AND revoked_at IS NULL", formatTime(a.now()), organization); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE platform.authorizations SET revoked_at = $1 WHERE organization_id = $2 AND revoked_at IS NULL", formatTime(a.now()), organization); err != nil {
 		return nil, err
 	}
-	return items, tx.Commit()
+	return items, tx.Commit(ctx)
 }

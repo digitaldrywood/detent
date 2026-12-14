@@ -5,7 +5,6 @@ package procgroup
 import (
 	"context"
 	"errors"
-	"os"
 	"os/exec"
 	"time"
 )
@@ -14,6 +13,10 @@ func Configure(_ context.Context, cmd *exec.Cmd) {
 	cmd.Cancel = func() error {
 		return TerminateTree(cmd, 0)
 	}
+}
+
+func WaitOwned(_ context.Context, cmd *exec.Cmd, _ Identity) (error, error) {
+	return Wait(cmd), nil
 }
 
 func GroupID(*exec.Cmd) int {
@@ -64,3 +67,9 @@ func Terminate(_ context.Context, identity Identity, _ time.Duration) (Terminati
 	}
 	return "", errors.New("validated worker process termination is unsupported on this platform")
 }
+
+func startAcknowledged(*exec.Cmd, func(Identity) error) error {
+	return errors.New("acknowledged process launch is unavailable on this platform")
+}
+
+func reapedProcessGroupEmpty(int) bool { return false }

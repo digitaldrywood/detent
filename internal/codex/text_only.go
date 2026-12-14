@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
+	"github.com/digitaldrywood/detent/internal/isolation"
 )
 
 func textOnlySettings(workspace string) map[string]any {
@@ -28,11 +30,25 @@ func textOnlySettings(workspace string) map[string]any {
 	return settings
 }
 
+func investigationSettings(workspace string, policy isolation.Policy) map[string]any {
+	settings := textOnlySettings(workspace)
+	settings["default_permissions"] = "detent-investigation"
+	settings["permissions"] = map[string]any{"detent-investigation": map[string]any{
+		"filesystem":      sandboxFilesystem(policy, "read"),
+		"workspace_roots": map[string]any{workspace: true},
+		"network":         map[string]any{"enabled": false},
+	}}
+	for _, feature := range []string{"shell_tool", "unified_exec"} {
+		settings["features."+feature] = true
+	}
+	return settings
+}
+
 func (s *AppServer) disableTextOnlyMCP(ctx context.Context, transport Transport, req *RunTurnRequest) error {
 	if err := sendRequest(ctx, transport, configReadRequestID, "config/read", map[string]any{"cwd": req.Workspace, "includeLayers": false}); err != nil {
 		return err
 	}
-	raw, err := s.awaitResponse(ctx, transport, configReadRequestID, nil, nil, nil)
+	raw, err := s.awaitResponse(ctx, transport, configReadRequestID, "", nil, nil, nil)
 	if err != nil {
 		return fmt.Errorf("read text-only tool configuration: %w", err)
 	}
@@ -56,6 +72,9 @@ func (s *AppServer) disableTextOnlyMCP(ctx context.Context, transport Transport,
 		disabled[name] = map[string]any{"enabled": false}
 	}
 	if len(disabled) > 0 {
+		if req.Config == nil {
+			req.Config = make(map[string]any, 1)
+		}
 		req.Config["mcp_servers"] = disabled
 	}
 	return nil

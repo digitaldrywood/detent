@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/config"
@@ -16,6 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -29,8 +33,14 @@ type nativeSecurityAuditTestExecution struct {
 	workspace      func() string
 	submitErr      error
 	publicationErr error
+	cleanWorkspace bool
 	evidence       []ValidationEvidence
 	diff           string
+	reservation    *providercapacity.Reservation
+}
+
+func (e *nativeSecurityAuditTestExecution) ProviderCapacity() *providercapacity.Reservation {
+	return e.reservation
 }
 
 type nativeSecurityAuditIsolationBackend struct {
@@ -64,6 +74,11 @@ func (e *nativeSecurityAuditTestExecution) RecordSecurityAudit(_ context.Context
 		return errors.New("audit workspace disappeared before submission")
 	}
 	if e.submitErr != nil {
+		if e.cleanWorkspace {
+			if err := os.RemoveAll(e.workspace()); err != nil {
+				return err
+			}
+		}
 		return e.submitErr
 	}
 	// Match the Hub admission boundary: local runner configuration is not
@@ -94,6 +109,7 @@ func TestNativeSecurityAuditStage(t *testing.T) {
 		nonNative                   bool
 		processClockOffset          time.Duration
 		rejected, publicationFailed bool
+		cleanedWorkspace            bool
 		missingProcess              bool
 		severity                    string
 		localProjectID              string
@@ -112,6 +128,7 @@ func TestNativeSecurityAuditStage(t *testing.T) {
 		{name: "blocking p2 finding", blocking: true, severity: "p2"},
 		{name: "incomplete process identity publishes diagnostics", missingProcess: true, failed: true},
 		{name: "Hub rejection publishes diagnostics", rejected: true, failed: true},
+		{name: "Hub rejection after worker cleanup publishes diagnostics", rejected: true, cleanedWorkspace: true, failed: true},
 		{name: "landing Hub rejection publishes diagnostics", rejected: true, failed: true, landing: true},
 		{name: "publication failure retains diagnostics", rejected: true, publicationFailed: true, failed: true},
 		{name: "landing publication failure retains diagnostics", rejected: true, publicationFailed: true, failed: true, landing: true},
@@ -129,6 +146,7 @@ func TestNativeSecurityAuditStage(t *testing.T) {
 		{name: "standalone audit prefers explicit claim isolation", landing: true, claimPolicy: true, ambientPolicy: true, nonNative: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			now := time.Now().UTC()
 			kind, authentication := test.kind, test.authentication
 			if kind == "" {
@@ -179,7 +197,7 @@ func TestNativeSecurityAuditStage(t *testing.T) {
 			if localProjectID == "" {
 				localProjectID = "prj_example"
 			}
-			runner, err := NewRunner(Dependencies{ProjectID: localProjectID, Workflow: config.Workflow{Config: cfg}, Workspace: &fakeWorkspaceBackend{}, AgentBackends: map[string]AgentBackend{"audit": configuredBackend}, SecurityAuditRoot: t.TempDir(), Store: &fakeSessionStore{sessionID: 73}, Now: func() time.Time { return now.Add(time.Second) }})
+			runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, ProjectID: localProjectID, Workflow: config.Workflow{Config: cfg}, Workspace: &fakeWorkspaceBackend{}, AgentBackends: map[string]AgentBackend{"audit": configuredBackend}, SecurityAuditRoot: t.TempDir(), Store: &fakeSessionStore{sessionID: 73}, Now: func() time.Time { return now.Add(time.Second) }})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -196,6 +214,8 @@ func TestNativeSecurityAuditStage(t *testing.T) {
 			if test.publicationFailed {
 				execution.publicationErr = errors.New("Hub artifact unavailable")
 			}
+			execution.cleanWorkspace = test.cleanedWorkspace
+
 			patch := "+change"
 			if test.large {
 				patch = "diff --git a/file.go b/file.go\n@@ -0,0 +1 @@\n" + strings.Repeat("+record\n", 80000)
@@ -221,6 +241,7 @@ func TestNativeSecurityAuditStage(t *testing.T) {
 			} else {
 				approved, err = runner.auditNativeChange(ctx, req)
 			}
+
 			if (err != nil) != test.failed {
 				t.Fatalf("audit error = %v", err)
 			}
@@ -288,6 +309,124 @@ func TestNativeSecurityAuditStage(t *testing.T) {
 	}
 }
 
+type landingAuditDeadlineBackend struct {
+	started bool
+}
+
+func (b *landingAuditDeadlineBackend) RunTurn(ctx context.Context, _ AgentTurnRequest, _ AgentUpdateHandler) (AgentTurnResult, error) {
+	b.started = true
+	<-ctx.Done()
+	return AgentTurnResult{}, ctx.Err()
+}
+
+func TestLandingAuditKeepsClaimProvider(t *testing.T) {
+	for _, test := range []struct {
+		name, held, alternate string
+		expires, verify       bool
+	}{
+		{name: "first landing with opposite audit route", held: "first", alternate: "second"},
+		{name: "second landing verifies on its held account", held: "second", alternate: "first", verify: true},
+		{name: "deadline leaves no host acquisition to wake", held: "first", alternate: "second", expires: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				lease := tracker.NativeLease{ID: tracker.LeaseID("lease_" + test.held), FencingToken: 7}
+				reserved := providercapacity.Requirement{Role: RoleMerge, Backend: test.held, Model: "reserved-model"}
+				owner := &nativeSecurityAuditTestExecution{reservation: &providercapacity.Reservation{
+					Requirement: reserved, Report: providercapacity.Report{Backend: test.held, SharedAccountAlias: test.held, MaxConcurrent: 1},
+				}}
+				owner.recovery.Lease = lease
+				request := RunRequest{Execution: owner}
+				wire := NewSSHRunRequest(request)
+				wire.Native = true
+				left, right := net.Pipe()
+				t.Cleanup(func() { left.Close(); right.Close() })
+				release := make(chan struct{})
+				var acquisitions, late atomic.Int32
+				callback := NewSSHCallbackHandler(request, nil, nil, nil)
+				hostCtx, stopHost := context.WithCancel(t.Context())
+				defer stopHost()
+				host := NewSSHPeer(hostCtx, left, left, func(ctx context.Context, method string, arguments []json.RawMessage) (any, error) {
+					if method != "execution.SetPhaseProvider" {
+						return callback(ctx, method, arguments)
+					}
+					acquisitions.Add(1)
+					if !test.expires {
+						return nil, errors.New("the opposite landing holds the only slot")
+					}
+					select {
+					case <-release:
+						late.Add(1)
+						return nil, nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				})
+				t.Cleanup(host.Close)
+				worker := NewSSHPeer(t.Context(), right, right, nil)
+				t.Cleanup(worker.Close)
+				execution := wire.Bind(t.Context(), worker).Execution
+
+				cfg := config.Default()
+				cfg.Gate.SecurityAudit.TurnTimeoutMS = 250
+				cfg.Agents.ModelSelection.Enabled = new(false)
+				cfg.Agents.Backends = []config.AgentBackend{
+					{ID: test.held, Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "test-held"},
+					{ID: test.alternate, Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "test-alternate"},
+				}
+				cfg.Agents.Routes = []config.AgentRoute{{Name: "audit", Role: RoleSecurityAudit, Backend: test.alternate, Model: "other-model", Default: true}}
+				success := &fakeCodexClient{updates: []AgentUpdate{{Type: AgentUpdateMessageDelta, Delta: `{"verdict":"pass","summary":"No findings","findings":[]}`}}}
+				alternate := &fakeCodexClient{}
+				deadline := &landingAuditDeadlineBackend{}
+				verification := &verificationAuditBackend{t: t, outputs: []string{
+					`{"verdict":"undetermined","summary":"Potential authorization issue","findings":[{"id":"auth","certainty":"undetermined","body":"Requires caller context","unresolved_fact":"Whether the caller checks access","status":"unresolved"}]}`,
+					`{"verdict":"pass","summary":"Lead disproved","findings":[{"id":"auth","certainty":"disproved","body":"The caller checks access","status":"rejected"}]}`,
+				}}
+				var held AgentBackend = success
+				var sessions SessionStore = &fakeSessionStore{sessionID: 73}
+				switch {
+				case test.expires:
+					held = deadline
+				case test.verify:
+					held = verification
+					sessions = &verificationAuditSessionStore{fakeSessionStore: &fakeSessionStore{sessionID: 73}}
+				}
+				r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: cfg}, Workspace: &fakeWorkspaceBackend{},
+					AgentBackends:     map[string]AgentBackend{test.held: held, test.alternate: alternate},
+					SecurityAuditRoot: t.TempDir(), Store: sessions,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, err := r.Audit(t.Context(), SecurityAuditRequest{landing: true, usageExecution: execution, Snapshot: securityaudit.Snapshot{
+					ProjectID: "prj_example", IssueID: "wi_example", Repository: "owner/repository", BaseSHA: "base", HeadSHA: "head", Diff: "+change",
+				}})
+				close(release)
+				synctest.Wait()
+				if acquisitions.Load() != 0 || late.Load() != 0 {
+					t.Fatalf("audit requested another slot: acquisitions=%d after deadline=%d, error=%v", acquisitions.Load(), late.Load(), err)
+				}
+				if test.expires {
+					if !errors.Is(err, context.DeadlineExceeded) || !deadline.started {
+						t.Fatalf("audit deadline did not stop a turn on the held backend: started=%t error=%v", deadline.started, err)
+					}
+				} else if test.verify {
+					if err != nil || result.Verification == nil || len(verification.requests) != 2 || verification.requests[0].Model != reserved.Model || verification.requests[1].Model != reserved.Model || result.RuntimeIdentity.BackendID != reserved.Backend {
+						t.Fatalf("verification left the held backend/model: turns=%d identity=%+v error=%v", len(verification.requests), result.RuntimeIdentity, err)
+					}
+				} else if err != nil || success.calls != 1 || success.request.Model != reserved.Model || result.RuntimeIdentity.BackendID != reserved.Backend {
+					t.Fatalf("audit missed its held backend/model: calls=%d model=%q identity=%+v error=%v", success.calls, success.request.Model, result.RuntimeIdentity, err)
+				}
+				current := execution.Recovery().Lease
+				reservation := execution.(ProviderCapacityExecution).ProviderCapacity()
+				if alternate.calls != 0 || current.ID != lease.ID || current.FencingToken != lease.FencingToken || reservation == nil || reservation.Requirement != reserved {
+					t.Fatalf("audit changed its execution authority: alternate calls=%d lease=%s/%d reservation=%+v", alternate.calls, current.ID, current.FencingToken, reservation)
+				}
+			})
+		})
+	}
+}
+
 type verificationAuditSessionStore struct{ *fakeSessionStore }
 
 func (s *verificationAuditSessionStore) StartSession(ctx context.Context, attrs store.SessionStart) (int64, error) {
@@ -339,43 +478,28 @@ func TestNativeSecurityAuditVerification(t *testing.T) {
 	for _, tt := range []struct {
 		name, initial, final, verdict string
 		failed                        bool
-		unavailable, alreadyComplex   bool
-		catalogFailure                bool
 	}{
 		{name: "confirmed first session", initial: confirmed, verdict: "rework"},
-		{name: "higher model confirms p2", initial: undetermined, final: strings.ReplaceAll(confirmed, "p1", "p2"), verdict: "rework"},
-		{name: "higher model rejects", initial: undetermined, final: disproved, verdict: "pass"},
-		{name: "higher model cannot decide", initial: undetermined, final: undetermined, verdict: "wait"},
+		{name: "fresh verification confirms p2", initial: undetermined, final: strings.ReplaceAll(confirmed, "p1", "p2"), verdict: "rework"},
+		{name: "fresh verification rejects", initial: undetermined, final: disproved, verdict: "pass"},
+		{name: "fresh verification returns unresolved facts to implementation", initial: undetermined, final: undetermined, verdict: "rework"},
 		{name: "verifier failure stays instance owned", initial: undetermined, final: undetermined, failed: true},
 		{name: "verifier omission stays instance owned", initial: undetermined, final: `{"verdict":"pass","summary":"Safe","findings":[]}`, failed: true},
-		{name: "complex model unavailable", initial: undetermined, failed: true, unavailable: true},
-		{name: "complex catalog unavailable", initial: undetermined, failed: true, catalogFailure: true},
-		{name: "already complex still gets fresh verification", initial: undetermined, final: undetermined, verdict: "wait", alreadyComplex: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			backend := &verificationAuditBackend{t: t, outputs: []string{tt.initial}, failVerification: tt.failed && tt.name == "verifier failure stays instance owned"}
 			if tt.final != "" {
 				backend.outputs = append(backend.outputs, tt.final)
 			}
-			backend.models = []AgentModel{{ID: "complex-model", Model: "complex-model", SupportedReasoningEfforts: []string{"low", "medium", "high"}}}
-			if tt.unavailable {
-				backend.models = nil
-			}
-			if tt.catalogFailure {
-				backend.catalogErr = errors.New("catalog unavailable")
-			}
+			backend.models = []AgentModel{{ID: "audit-model", Model: "audit-model", SupportedReasoningEfforts: []string{"low", "medium", "high"}}}
 			cfg := config.Default()
 			cfg.Agents.ModelSelection.Enabled = new(false)
-			cfg.Agents.ModelSelection.ComplexModel = new("complex-model")
 			cfg.Agents.Backends = []config.AgentBackend{{ID: "audit", Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "test-audit"}}
 			cfg.Agents.Routes = []config.AgentRoute{{Name: "audit", Role: RoleSecurityAudit, Backend: "audit", Model: "audit-model", Default: true}}
 			initialModel := "audit-model"
-			if tt.alreadyComplex {
-				initialModel = "complex-model"
-				cfg.Agents.Routes[0].Model = initialModel
-			}
 			sessions := &verificationAuditSessionStore{fakeSessionStore: &fakeSessionStore{sessionID: 73}}
-			runner, err := NewRunner(Dependencies{ProjectID: "prj_example", Workflow: config.Workflow{Config: cfg}, Workspace: &fakeWorkspaceBackend{}, AgentBackends: map[string]AgentBackend{"audit": backend}, SecurityAuditRoot: t.TempDir(), Store: sessions})
+			runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, ProjectID: "prj_example", Workflow: config.Workflow{Config: cfg}, Workspace: &fakeWorkspaceBackend{}, AgentBackends: map[string]AgentBackend{"audit": backend}, SecurityAuditRoot: t.TempDir(), Store: sessions})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -386,9 +510,6 @@ func TestNativeSecurityAuditVerification(t *testing.T) {
 			if tt.failed {
 				if !errors.Is(err, ErrValidatorInfrastructure) || execution.audit != nil || approved {
 					t.Fatalf("verification failure became a result: %+v, %v", execution.audit, err)
-				}
-				if (tt.unavailable || tt.catalogFailure) && (len(backend.requests) != 1 || sessions.startCalls != 1) {
-					t.Fatal("unavailable complex model started a fallback session")
 				}
 				return
 			}
@@ -406,8 +527,8 @@ func TestNativeSecurityAuditVerification(t *testing.T) {
 				t.Fatal("verification reused the original Detent session")
 			}
 			if calls == 2 {
-				if backend.requests[0].Model != initialModel || backend.requests[1].Model != "complex-model" || backend.requests[0].Workspace == backend.requests[1].Workspace {
-					t.Fatal("verification did not select the configured higher model in a new session")
+				if backend.requests[0].Model != initialModel || backend.requests[1].Model != initialModel || backend.requests[0].Workspace == backend.requests[1].Workspace {
+					t.Fatal("verification did not run in a fresh workspace with the configured audit model")
 				}
 				if execution.audit.Run.Verification == nil || execution.audit.Run.Verification.Initial.Findings[0].Certainty != securityaudit.CertaintyUndetermined {
 					t.Fatal("initial verdict was not retained on the Change")
@@ -416,15 +537,11 @@ func TestNativeSecurityAuditVerification(t *testing.T) {
 			if tt.verdict == "pass" && (execution.audit.Run.Findings[0].Status != "rejected" || execution.audit.Run.Findings[0].Body == "") {
 				t.Fatal("rejected lead or reasoning was discarded")
 			}
-			action := execution.audit.Run.HumanAction()
-			if tt.verdict == "wait" {
-				for _, part := range []string{"auth", "first verdict undetermined", "higher-model verdict undetermined", "Whether the caller enforces tenant authorization"} {
-					if !strings.Contains(action, part) {
-						t.Fatalf("human action missing %q: %s", part, action)
-					}
+			if execution.audit.Run.Verdict == securityaudit.VerdictUndetermined {
+				feedback := execution.audit.Run.RepairEvidence()
+				if execution.audit.Verdict != "rework" || !strings.Contains(feedback, "Whether the caller enforces tenant authorization") {
+					t.Fatalf("undetermined lead did not return evidence to Rework: %q", feedback)
 				}
-			} else if action != "" {
-				t.Fatalf("unexpected human action: %s", action)
 			}
 			if sessions.finished.TotalTokens != 10 {
 				t.Fatalf("session accounting double-counted verification: %+v", sessions.finished)

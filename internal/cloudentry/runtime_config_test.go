@@ -9,11 +9,11 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 )
 
 type configurationLog struct{ records chan slog.Record }
@@ -40,12 +41,12 @@ func (h configurationLog) Handle(_ context.Context, record slog.Record) error {
 func entitlementFixture(t *testing.T, f entryFixture, token string) {
 	t.Helper()
 	for id, tenant := range f.fixtures {
-		if err := tenant.service.Close(); err != nil {
+		if err := tenant.Service.Close(); err != nil {
 			t.Fatal(err)
 		}
-		tenant.config.Hosted.EntitlementAdministrator = "test-operator"
-		tenant.config.Hosted.EntitlementAdminToken = []byte(token)
-		service, err := hubserver.Open(t.Context(), tenant.config)
+		tenant.Config.Hosted.EntitlementAdministrator = "test-operator"
+		tenant.Config.Hosted.EntitlementAdminToken = []byte(token)
+		service, err := hubserver.Open(t.Context(), tenant.Config)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -59,23 +60,24 @@ func entitlementFixture(t *testing.T, f entryFixture, token string) {
 }
 
 func TestCloudReloadSignupAllowlist(t *testing.T) {
+	t.Parallel()
 	f := newEntryFixture(t)
 	launcher := &silentLauncher{running: map[string]bool{"org_alpha": true, "org_beta": true}}
 	f.service.config.Allocation = &AllocationConfig{
 		TenantRoot: t.TempDir(), SocketRoot: t.TempDir(), MaxTenants: 2, MaxConcurrent: 1, RetryLimit: 5,
 		Launcher: launcher, AllowedEmails: []string{"alice@example.test"},
 	}
-	f.service.config.ConfigureRuntime = func(update hubserver.HostedRuntimeUpdate) func(TenantSpec) ([]byte, error) {
+	f.service.config.ConfigureRuntime = func(update hostedplans.HostedRuntimeUpdate) func(TenantSpec) ([]byte, error) {
 		return func(TenantSpec) ([]byte, error) { return json.Marshal(update) }
 	}
 	next := f.service.config
-	next.Runtime = &hubserver.HostedRuntimeUpdate{}
+	next.Runtime = &hostedplans.HostedRuntimeUpdate{}
 	f.service.config.Reload = func() (Config, error) { return next, nil }
-	f.provider.users["user_staff"] = "staff@example.test"
+	f.provider.Users["user_staff"] = "staff@example.test"
 	staff := newBrowser(t, f.service.Handler())
-	staff.login("/auth/oidc/start", "user_staff:")
+	staff.Login("/auth/oidc/start", "user_staff:")
 	alice := newBrowser(t, f.service.Handler())
-	alice.login("/organizations/org_alpha/organization", "user_alice:porg_alpha")
+	alice.Login("/organizations/org_alpha/organization", "user_alice:porg_alpha")
 
 	check := func(t *testing.T, emails, domains []string, allowed []bool) {
 		t.Helper()
@@ -85,7 +87,7 @@ func TestCloudReloadSignupAllowlist(t *testing.T) {
 				t.Errorf("canCreate(%s) = %v, %v; want %v", email, got, err, allowed[i])
 			}
 		}
-		response, body := staff.get("/api/cloud/platform/allowlist")
+		response, body := staff.Get("/api/cloud/platform/allowlist")
 		var result struct {
 			SelfService    bool     `json:"self_service"`
 			Open           bool     `json:"open"`
@@ -113,7 +115,7 @@ func TestCloudReloadSignupAllowlist(t *testing.T) {
 						t.Error(err)
 					}
 					if reader == 1 {
-						response, _ := staff.get("/api/cloud/platform/allowlist")
+						response, _ := staff.Get("/api/cloud/platform/allowlist")
 						if response.StatusCode != http.StatusOK {
 							t.Errorf("concurrent allowlist read = %d", response.StatusCode)
 							return
@@ -162,7 +164,7 @@ func TestCloudReloadSignupAllowlist(t *testing.T) {
 			if launches, stops, running := launcher.counts(); launches != 0 || stops != 0 || running != 2 {
 				t.Errorf("reload changed tenant processes: launches=%d stops=%d running=%d", launches, stops, running)
 			}
-			response, body := alice.get("/organizations/org_alpha/organization")
+			response, body := alice.Get("/organizations/org_alpha/app/bootstrap")
 			if response.StatusCode != http.StatusOK || !strings.Contains(body, "Alpha secret project") {
 				t.Errorf("existing organization session = %d %s", response.StatusCode, body)
 			}
@@ -171,27 +173,23 @@ func TestCloudReloadSignupAllowlist(t *testing.T) {
 }
 
 func TestCloudSIGHUPRetainsInvalidAndAppliesValidRuntime(t *testing.T) {
-	f := newEntryFixture(t)
+	t.Parallel()
+	f, admin := runtimePublicationFixture(t)
 	const token = "runtime-entitlement-admin-0123456789abcdef"
 	for id, tenant := range f.fixtures {
-		tenant.config.Hosted.Billing = &hubserver.HostedBillingConfig{
+		tenant.Config.Hosted.Billing = &hostedplans.HostedBillingConfig{
 			Mode: "test", AccountID: "acct_runtime", CustomerID: "cus_" + id, PortalConfigurationID: "bpc_runtime",
 			WebhookSecret: []byte(testWebhookSecret), GraceSeconds: 3600, ReconcileSeconds: 60, Provider: &fakeBilling{},
-			Prices: []hubserver.HostedBillingPrice{{PriceID: "price_initial", Label: "Initial plan", Plan: tenant.config.Hosted.Plans.Plans[1].PlanReference}},
+			Prices: []hostedplans.HostedBillingPrice{{PriceID: "price_initial", Label: "Initial plan", Plan: tenant.Config.Hosted.Plans.Plans[1].PlanReference}},
 		}
 	}
 	entitlementFixture(t, f, token)
-	for _, tenant := range f.fixtures {
-		if err := f.service.linkRuntimePublication(filepath.Dir(tenant.config.DatabasePath)); err != nil {
-			t.Fatal(err)
-		}
-	}
 	allocation := &AllocationConfig{TenantRoot: t.TempDir(), SocketRoot: t.TempDir(), MaxTenants: 2, MaxConcurrent: 1, RetryLimit: 5, Launcher: &ExecLauncher{}, EntitlementAdminToken: []byte(token)}
 	f.service.config.Allocation = allocation
-	f.service.config.ConfigureRuntime = func(update hubserver.HostedRuntimeUpdate) func(TenantSpec) ([]byte, error) {
+	f.service.config.ConfigureRuntime = func(update hostedplans.HostedRuntimeUpdate) func(TenantSpec) ([]byte, error) {
 		return func(TenantSpec) ([]byte, error) { return json.Marshal(update) }
 	}
-	if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE organizations SET managed=1"); err != nil {
+	if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE platform.organizations SET managed=true"); err != nil {
 		t.Fatal(err)
 	}
 	type reading struct {
@@ -222,6 +220,7 @@ func TestCloudSIGHUPRetainsInvalidAndAppliesValidRuntime(t *testing.T) {
 		select {
 		case record := <-logs.records:
 			if !strings.Contains(record.Message, want) {
+				record.Attrs(func(a slog.Attr) bool { t.Log(a.Key, a.Value); return true })
 				t.Fatalf("reload log=%s", record.Message)
 			}
 		case <-time.After(10 * time.Second):
@@ -234,13 +233,17 @@ func TestCloudSIGHUPRetainsInvalidAndAppliesValidRuntime(t *testing.T) {
 	if f.service.runtime.Load() != nil {
 		t.Fatal("invalid file replaced runtime")
 	}
-	plans := *f.fixtures["org_alpha"].config.Hosted.Plans
+	plans := *f.fixtures["org_alpha"].Config.Hosted.Plans
+	plans.Plans = append([]hostedplans.HostedPlan(nil), plans.Plans...)
+	plans.Plans[0].Allowances = maps.Clone(plans.Plans[0].Allowances)
+	plans.Plans[0].Allowances["api_mutations"] = 123456
+	plans.Plans[0].Allowances["ingested_events"] = 234567
 	plan := plans.Plans[1]
 	plan.Version++
 	plans.Plans = append(plans.Plans, plan)
 	next := f.service.config
 	next.PublicURL = "https://changed.example.test"
-	next.Runtime = &hubserver.HostedRuntimeUpdate{Plans: &plans, Prices: f.fixtures["org_alpha"].config.Hosted.Billing.Prices}
+	next.Runtime = &hostedplans.HostedRuntimeUpdate{Plans: &plans, Prices: f.fixtures["org_alpha"].Config.Hosted.Billing.Prices}
 	readings <- reading{config: next}
 	signals <- syscall.SIGHUP
 	awaitLog("configuration reloaded")
@@ -258,20 +261,23 @@ func TestCloudSIGHUPRetainsInvalidAndAppliesValidRuntime(t *testing.T) {
 		}
 		found := false
 		for _, p := range report.Plans {
+			if p.ID == plans.Base.ID && p.Version == plans.Base.Version && (p.Allowances["api_mutations"] != 123456 || p.Allowances["ingested_events"] != 234567) {
+				t.Fatalf("%s retained old configured allowances: %+v", id, p.Allowances)
+			}
 			found = found || p.ID == plan.ID && p.Version == plan.Version
 		}
 		if !found {
 			t.Fatalf("%s did not receive reloaded plan", id)
 		}
 	}
-	readRuntime := func(id string) hubserver.HostedRuntimeUpdate {
+	readRuntime := func(id string) hostedplans.HostedRuntimeUpdate {
 		t.Helper()
 		organization, err := f.service.registry.Organization(t.Context(), id)
 		if err != nil {
 			t.Fatal(err)
 		}
 		status, body, err := f.service.machineCall(t.Context(), organization, http.MethodGet, tenantEntitlementsPath(id)+"/runtime", nil, token)
-		var result hubserver.HostedRuntimeUpdate
+		var result hostedplans.HostedRuntimeUpdate
 		if err != nil || status != http.StatusOK {
 			t.Fatalf("read runtime: %d %v", status, err)
 		}
@@ -280,6 +286,37 @@ func TestCloudSIGHUPRetainsInvalidAndAppliesValidRuntime(t *testing.T) {
 		}
 		return result
 	}
+	restartRuntime := func(id string) {
+		t.Helper()
+		before := readRuntime(id)
+		fixture := f.fixtures[id]
+		endpoint := testSocketEndpoint(strings.TrimPrefix(id, "org_") + ".sock")
+		previous := f.tenants[endpoint]
+		restartConfig := fixture.Config
+		hosted := *restartConfig.Hosted
+		hosted.Plans = before.Plans
+		if hosted.Billing != nil {
+			billing := *hosted.Billing
+			billing.Prices = before.Prices
+			hosted.Billing = &billing
+		}
+		restartConfig.Hosted = &hosted
+		restarted, err := hubserver.Open(t.Context(), restartConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			f.tenants[endpoint] = previous
+			if err := restarted.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		f.tenants[endpoint] = restarted.Handler()
+		if after := readRuntime(id); !reflect.DeepEqual(after, before) {
+			t.Fatalf("%s lost published runtime after restart", id)
+		}
+	}
+
 	beta, err := f.service.registry.Organization(t.Context(), "org_beta")
 	if err != nil {
 		t.Fatal(err)
@@ -290,35 +327,35 @@ func TestCloudSIGHUPRetainsInvalidAndAppliesValidRuntime(t *testing.T) {
 	if err := f.service.changeTenantRuntime(t.Context(), beta, &priorBeta); err != nil {
 		t.Fatal(err)
 	}
-	for _, failure := range []string{"later tenant refused", "reply lost after commit", "request canceled after commit", "persistent outage after prepare", "publication file refused"} {
+	for _, failure := range []string{"later tenant refused", "reply lost after commit", "request canceled after commit", "persistent outage after prepare", "publication transaction refused"} {
 		t.Run(failure, func(t *testing.T) {
-			before := map[string]hubserver.HostedRuntimeUpdate{"org_alpha": readRuntime("org_alpha"), "org_beta": readRuntime("org_beta")}
+			before := map[string]hostedplans.HostedRuntimeUpdate{"org_alpha": readRuntime("org_alpha"), "org_beta": readRuntime("org_beta")}
 			entryBefore := f.service.runtime.Load()
 			candidate := *next.Runtime.Plans
-			candidate.Plans = append([]hubserver.HostedPlan(nil), candidate.Plans...)
+			candidate.Plans = append([]hostedplans.HostedPlan(nil), candidate.Plans...)
 			stagedPlan := candidate.Plans[1]
 			stagedPlan.Version += 10
 			candidate.Plans = append(candidate.Plans, stagedPlan)
 			candidate.WindowSeconds = 240
 			attempt := next
-			attempt.Runtime = &hubserver.HostedRuntimeUpdate{Plans: &candidate, Prices: next.Runtime.Prices}
+			attempt.Runtime = &hostedplans.HostedRuntimeUpdate{Plans: &candidate, Prices: next.Runtime.Prices}
 			attemptCtx, cancelAttempt := context.WithCancel(t.Context())
 			defer cancelAttempt()
-			original := f.service.config.transport
-			defer func() { f.service.config.transport = original }()
+			original := f.service.config.Transport
+			defer func() { f.service.config.Transport = original }()
 			failed := false
-			if failure == "publication file refused" {
-				path := f.service.runtimePublicationPath() + ".tmp"
-				if err := os.Mkdir(path, 0o700); err != nil {
+			if failure == "publication transaction refused" {
+				if _, err := admin.ExecContext(t.Context(), "REVOKE INSERT ON hosted_runtime_publications FROM detent_platform_v2"); err != nil {
 					t.Fatal(err)
 				}
 				t.Cleanup(func() {
-					if err := os.Remove(path); err != nil {
+					if _, err := admin.ExecContext(context.WithoutCancel(t.Context()), "GRANT INSERT ON hosted_runtime_publications TO detent_platform_v2"); err != nil {
 						t.Error(err)
 					}
 				})
 			}
-			f.service.config.transport = func(organization Organization) (http.RoundTripper, error) {
+
+			f.service.config.Transport = func(organization Organization) (http.RoundTripper, error) {
 				transport, err := original(organization)
 				if err != nil || organization.ID != "org_beta" {
 					return transport, err
@@ -335,8 +372,8 @@ func TestCloudSIGHUPRetainsInvalidAndAppliesValidRuntime(t *testing.T) {
 						return nil, err
 					}
 					r.Body = io.NopCloser(bytes.NewReader(body))
-					var update hubserver.HostedRuntimeUpdate
-					if json.Unmarshal(body, &update) == nil && !update.ValidateOnly && !failed && failure != "publication file refused" {
+					var update hostedplans.HostedRuntimeUpdate
+					if json.Unmarshal(body, &update) == nil && !update.ValidateOnly && !failed && failure != "publication transaction refused" {
 						failed = true
 						if applied := readRuntime("org_alpha"); applied.Plans.WindowSeconds != before["org_alpha"].Plans.WindowSeconds {
 							t.Errorf("prepared tenant exposed unpublished settings: window=%d", applied.Plans.WindowSeconds)
@@ -364,7 +401,7 @@ func TestCloudSIGHUPRetainsInvalidAndAppliesValidRuntime(t *testing.T) {
 			readings <- reading{config: attempt}
 			err := f.service.reloadConfiguration(attemptCtx)
 			wantError := "tenant org_beta runtime reload"
-			if failure == "publication file refused" {
+			if failure == "publication transaction refused" {
 				wantError = "publish runtime settings"
 			} else if !failed {
 				t.Fatal("tenant preparation failure was not injected")
@@ -372,8 +409,8 @@ func TestCloudSIGHUPRetainsInvalidAndAppliesValidRuntime(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), wantError) {
 				t.Fatalf("reload failure was not reported: %v", err)
 			}
-			f.service.config.transport = original
-			if f.service.currentRuntime() != entryBefore {
+			f.service.config.Transport = original
+			if f.service.currentRuntime(t.Context()) != entryBefore {
 				t.Fatal("failed reload published new tenant launch settings")
 			}
 			for _, id := range []string{"org_alpha", "org_beta"} {
@@ -390,6 +427,9 @@ func TestCloudSIGHUPRetainsInvalidAndAppliesValidRuntime(t *testing.T) {
 						t.Fatal("failed reload exposed a prepared plan")
 					}
 				}
+				if failure == "publication transaction refused" {
+					restartRuntime(id)
+				}
 				if after := readRuntime(id); !reflect.DeepEqual(after, before[id]) {
 					t.Fatalf("%s kept a partial reload: window=%d, want %d", id, after.Plans.WindowSeconds, before[id].Plans.WindowSeconds)
 				}
@@ -398,12 +438,12 @@ func TestCloudSIGHUPRetainsInvalidAndAppliesValidRuntime(t *testing.T) {
 	}
 	retry := next
 	candidate := *next.Runtime.Plans
-	candidate.Plans = append([]hubserver.HostedPlan(nil), candidate.Plans...)
+	candidate.Plans = append([]hostedplans.HostedPlan(nil), candidate.Plans...)
 	stagedPlan := candidate.Plans[1]
 	stagedPlan.Version += 10
 	candidate.Plans = append(candidate.Plans, stagedPlan)
 	candidate.WindowSeconds = 240
-	retry.Runtime = &hubserver.HostedRuntimeUpdate{Plans: &candidate, Prices: next.Runtime.Prices}
+	retry.Runtime = &hostedplans.HostedRuntimeUpdate{Plans: &candidate, Prices: next.Runtime.Prices}
 	readings <- reading{config: retry}
 	if err := f.service.reloadConfiguration(t.Context()); err != nil {
 		t.Fatal(err)
@@ -440,7 +480,7 @@ func TestCloudSIGHUPRetainsInvalidAndAppliesValidRuntime(t *testing.T) {
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			before := readRuntime("org_beta")
-			if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE organizations SET state='allocating', step=? WHERE id='org_beta'", scenario.step); err != nil {
+			if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE platform.organizations SET state='allocating', step=$1 WHERE id='org_beta'", scenario.step); err != nil {
 				t.Fatal(err)
 			}
 			organization, err := f.service.registry.Organization(t.Context(), "org_beta")
@@ -449,11 +489,11 @@ func TestCloudSIGHUPRetainsInvalidAndAppliesValidRuntime(t *testing.T) {
 			}
 			organization.CreatorSubject, organization.CreatorEmail = "user_alice", "alice@example.test"
 			allocation.Launcher = &silentLauncher{running: map[string]bool{}}
-			original := f.service.config.transport
+			original := f.service.config.Transport
 			paused, resume, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			var pauseOnce, resumeOnce sync.Once
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-			f.service.config.transport = func(org Organization) (http.RoundTripper, error) {
+			f.service.config.Transport = func(org Organization) (http.RoundTripper, error) {
 				transport, err := original(org)
 				if err != nil || org.ID != "org_beta" {
 					return transport, err
@@ -484,7 +524,7 @@ func TestCloudSIGHUPRetainsInvalidAndAppliesValidRuntime(t *testing.T) {
 				cancel()
 				resumeOnce.Do(func() { close(resume) })
 				<-finished
-				f.service.config.transport = original
+				f.service.config.Transport = original
 			})
 			select {
 			case <-paused:
@@ -492,14 +532,14 @@ func TestCloudSIGHUPRetainsInvalidAndAppliesValidRuntime(t *testing.T) {
 				t.Fatal(ctx.Err())
 			}
 			candidate := *retry.Runtime.Plans
-			candidate.Plans = append([]hubserver.HostedPlan(nil), candidate.Plans...)
+			candidate.Plans = append([]hostedplans.HostedPlan(nil), candidate.Plans...)
 			plan := stagedPlan
 			plan.Version += 20 + int64(index)
 			candidate.Plans = append(candidate.Plans, plan)
 			candidate.WindowSeconds = before.Plans.WindowSeconds + 120
 			attempt := next
-			price := hubserver.HostedBillingPrice{PriceID: "price_join_" + strconv.FormatInt(plan.Version, 10), Label: "Published plan", Plan: plan.PlanReference}
-			attempt.Runtime = &hubserver.HostedRuntimeUpdate{Plans: &candidate, Prices: append(append([]hubserver.HostedBillingPrice(nil), next.Runtime.Prices...), price)}
+			price := hostedplans.HostedBillingPrice{PriceID: "price_join_" + strconv.FormatInt(plan.Version, 10), Label: "Published plan", Plan: plan.PlanReference}
+			attempt.Runtime = &hostedplans.HostedRuntimeUpdate{Plans: &candidate, Prices: append(append([]hostedplans.HostedBillingPrice(nil), next.Runtime.Prices...), price)}
 			readings <- reading{config: attempt}
 			if err := f.service.reloadConfiguration(t.Context()); err != nil {
 				t.Fatal(err)
@@ -511,12 +551,12 @@ func TestCloudSIGHUPRetainsInvalidAndAppliesValidRuntime(t *testing.T) {
 			if state := readRuntime("org_beta"); state.Plans.WindowSeconds != before.Plans.WindowSeconds || !reflect.DeepEqual(state.Prices, before.Prices) {
 				t.Fatal("starting tenant exposed settings before preparation")
 			}
-			publicationTemp := f.service.runtimePublicationPath() + ".tmp"
 			if scenario.publishFailure {
-				if err := os.Mkdir(publicationTemp, 0o700); err != nil {
+				if _, err := admin.ExecContext(t.Context(), "REVOKE INSERT ON hosted_runtime_publications FROM detent_platform_v2"); err != nil {
 					t.Fatal(err)
 				}
 			}
+
 			resumeOnce.Do(func() { close(resume) })
 			select {
 			case <-finished:
@@ -541,11 +581,11 @@ func TestCloudSIGHUPRetainsInvalidAndAppliesValidRuntime(t *testing.T) {
 					}
 				}
 				if scenario.publishFailure {
-					if err := os.Remove(publicationTemp); err != nil {
+					if _, err := admin.ExecContext(context.WithoutCancel(t.Context()), "GRANT INSERT ON hosted_runtime_publications TO detent_platform_v2"); err != nil {
 						t.Fatal(err)
 					}
 				}
-				f.service.config.transport = original
+				f.service.config.Transport = original
 				f.service.provision(t.Context(), organization)
 			}
 			for _, id := range []string{"org_alpha", "org_beta"} {
@@ -571,16 +611,28 @@ func TestCloudSIGHUPRetainsInvalidAndAppliesValidRuntime(t *testing.T) {
 		})
 	}
 
+	for _, id := range []string{"org_alpha", "org_beta"} {
+		restartRuntime(id)
+	}
+
+	before := f.service.currentRuntime(t.Context())
+	f.service.runtime.Store(nil)
+	f.service.config.StateDir = t.TempDir()
+	if restored, err := f.service.loadRuntime(t.Context()); err != nil || restored == nil || restored.Revision != before.Revision || !reflect.DeepEqual(restored.Update, before.Update) {
+		t.Fatalf("entry lost published runtime after cache reset: %v", err)
+	}
+
 }
 
 func TestPlatformEntitlementsRESTAndMCPWithoutRestart(t *testing.T) {
+	t.Parallel()
 	for _, transport := range []string{"REST", "MCP"} {
 		t.Run(transport, func(t *testing.T) {
 			t.Parallel()
 			f := newEntryFixture(t)
 			const token = "runtime-entitlement-admin-0123456789abcdef"
 			entitlementFixture(t, f, token)
-			f.service.config.Allocation = &AllocationConfig{EntitlementAdminToken: []byte(token)}
+			f.service.config.Allocation = &AllocationConfig{EntitlementAdminToken: []byte(token), Launcher: &silentLauncher{running: map[string]bool{}}}
 			organization, err := f.service.registry.Organization(t.Context(), "org_alpha")
 			if err != nil {
 				t.Fatal(err)
@@ -671,7 +723,7 @@ func TestPlatformEntitlementsRESTAndMCPWithoutRestart(t *testing.T) {
 				}
 			}
 			var audits int
-			if err := f.service.registry.store.db.QueryRowContext(t.Context(), "SELECT count(*) FROM entitlement_changes WHERE reason='capacity adjustment' AND staff_email='entitlement-administrator'").Scan(&audits); err != nil || audits != 5 {
+			if err := f.service.registry.store.db.QueryRowContext(t.Context(), "SELECT count(*) FROM platform.entitlement_changes WHERE reason='capacity adjustment' AND staff_email='entitlement-administrator'").Scan(&audits); err != nil || audits != 5 {
 				t.Fatalf("entry audit=%d %v", audits, err)
 			}
 		})

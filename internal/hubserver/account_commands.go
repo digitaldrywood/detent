@@ -2,11 +2,13 @@ package hubserver
 
 import (
 	"context"
-	"database/sql"
-	"encoding/json"
-	"errors"
 	"strings"
-	"time"
+
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedaccounts"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/mutation"
@@ -16,26 +18,28 @@ import (
 
 // A dedicated bootstrap/staff account may not yet have customer membership.
 // This identity can use account setup only; it carries no project/admin role.
-func (s *Service) hostedAccountCredential(ctx context.Context, hash string) (apiCredential, error) {
-	session, err := s.WebSession(ctx, hash, s.config.now())
+func (s *Service) hostedAccountCredential(ctx context.Context, hash string) (hubapi.APICredential, error) {
+	session, err := s.WebSession(ctx, hash, s.config.Clock())
 	if err != nil || session.Identity == nil || session.Identity.SupportActor != "" {
-		return apiCredential{}, operatortool.ErrAccessDenied
+		return hubapi.APICredential{}, operatortool.ErrAccessDenied
 	}
-	return apiCredential{ID: "account:" + session.Identity.Subject, Hash: hash, SessionHash: hash, Scope: apiScopeOperator, NativeOnly: true, Hosted: session.Identity, HostedRole: "account"}, nil
+	return hubapi.APICredential{ID: "account:" + session.Identity.Subject, Hash: hash, SessionHash: hash, Scope: hubapi.APIScopeOperator, NativeOnly: true, Hosted: session.Identity, HostedRole: "account"}, nil
 }
 
-func (s *Service) createHostedOrganizationFor(ctx context.Context, credential apiCredential, name string) (string, error) {
-	readCtx, cancelRead := context.WithTimeout(ctx, hubReadTimeout)
-	defer cancelRead()
+func (s *Service) createHostedOrganizationFor(ctx context.Context, credential hubapi.APICredential, name string) (string, error) {
 	if credential.Hosted == nil || credential.Hosted.SupportActor != "" || credential.Hosted.Subject != s.config.Hosted.BootstrapSubject {
 		return "", operatortool.ErrAccessDenied
 	}
-	session, err := s.storedWebSession(ctx, credential.SessionHash, s.config.now())
-	if err != nil || hostedEmailListed(s.config.Hosted.StaffEmails, session.Email) {
+	session, err := s.storedWebSession(ctx, credential.SessionHash, s.config.Clock())
+	if err != nil || hostedplans.EmailListed(s.config.Hosted.StaffEmails, session.Email) {
 		return "", operatortool.ErrAccessDenied
 	}
-	var members int
-	if err := s.database.reader.QueryRowContext(readCtx, "SELECT count(*) FROM hosted_members").Scan(&members); err != nil || members != 0 {
+	var members []accessstore.Member
+	if err := s.AccessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
+		var err error
+		members, err = r.AccessMembers(ctx, "", 1)
+		return err
+	}); err != nil || len(members) != 0 {
 		return "", operatortool.ErrAccessDenied
 	}
 	name = strings.TrimSpace(name)
@@ -48,11 +52,11 @@ func (s *Service) createHostedOrganizationFor(ctx context.Context, credential ap
 	}
 	if providerID == "" {
 		organization, err := s.config.Hosted.Provider.CreateOrganization(ctx, s.config.Hosted.OrganizationID, name)
-		if err != nil || organization.ExternalID != s.config.Hosted.OrganizationID || !hostedSafeID(organization.ID) {
+		if err != nil || organization.ExternalID != s.config.Hosted.OrganizationID || !hostedplans.SafeID(organization.ID) {
 			return "", auth.ErrHostedIdentity
 		}
 		providerID = organization.ID
-		if _, err := s.database.db.ExecContext(ctx, "UPDATE hosted_tenant SET provider_id=? WHERE singleton=1 AND provider_id=''", providerID); err != nil {
+		if err := s.accessWrite(ctx, s.accessOrganization(), func(w tenantstore.Writer) error { return w.BindAccessTenantProvider(ctx, providerID) }); err != nil {
 			return "", err
 		}
 	}
@@ -66,76 +70,18 @@ func (s *Service) createHostedOrganizationFor(ctx context.Context, credential ap
 	return s.config.Hosted.OrganizationID, nil
 }
 
-type accountReceipt struct {
-	Kind    string               `json:"kind"`
-	Retry   string               `json:"retry"`
-	Hash    string               `json:"hash"`
-	Outcome string               `json:"outcome"`
-	Output  operatoradmin.Output `json:"output"`
-}
+type accountReceipt = hostedaccounts.Receipt
 
-// Account setup has no customer token row. Its receipts therefore reuse the
-// existing hosted audit ledger and dashboard mutation serialization.
-func (s *Service) executeHostedAccountFor(ctx context.Context, credential apiCredential, name string, in operatoradmin.Input, m mutation.Metadata) (operatoradmin.Output, error) {
-	if locked, ok := ctx.Value(hostedMutationContext{}).(bool); !ok || !locked {
-		s.hostedMutationMu.Lock()
-		defer s.hostedMutationMu.Unlock()
-	}
-	raw, err := readAccountReceipt(ctx, s.database.reader, s.config.Hosted.OrganizationID, credential.Hosted.Subject, m.RetryIdentity)
-	if err == nil {
-		var receipt accountReceipt
-		if json.Unmarshal([]byte(raw), &receipt) != nil {
-			return operatoradmin.Output{}, operatoradmin.ErrUnavailable
-		}
-		if receipt.Hash != m.InputHash {
-			return operatoradmin.Output{}, mutation.ErrConflict
-		}
-		if receipt.Outcome != "succeeded" {
-			return operatoradmin.Output{}, mutation.ErrUncertain
-		}
-		return receipt.Output, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return operatoradmin.Output{}, err
-	}
-	record := func(recordCtx context.Context, outcome string, out operatoradmin.Output) error {
-		raw, err := json.Marshal(accountReceipt{Kind: "account_administration", Retry: m.RetryIdentity, Hash: m.InputHash, Outcome: outcome, Output: out})
-		if err != nil {
-			return err
-		}
-		return s.hostedAudit(recordCtx, credential.Hosted, string(raw), "mcp/account", "", 0)
-	}
-	if err := record(ctx, "pending", operatoradmin.Output{}); err != nil {
-		return operatoradmin.Output{}, err
-	}
-	output := operatoradmin.Output{Reconnect: true}
-	err = nil
-	switch name {
-	case operatortool.OrganizationCreate:
-		output.ResourceID, err = s.createHostedOrganizationFor(ctx, credential, in.Name)
-		output.URL = s.config.Hosted.PublicURL + "/auth/oidc/start"
-	case operatortool.InvitationAccept:
-		session, sessionErr := s.storedWebSession(ctx, credential.SessionHash, s.config.now())
-		if sessionErr != nil {
-			return operatoradmin.Output{}, sessionErr
-		}
-		err = s.acceptHostedInvitationIDFor(ctx, auth.Identity{Subject: session.Identity.Subject, Email: session.Email, EmailVerified: true, Hosted: session.Identity}, in.InvitationID)
-		output.ResourceID = in.InvitationID
-		output.URL = s.config.Hosted.PublicURL + "/auth/oidc/start"
-	case operatortool.SupportStart:
-		output.ResourceID = s.config.Hosted.OrganizationID
-		output.URL = s.config.Hosted.PublicURL + "/support"
-		output.Data = json.RawMessage(`{"interactive_required":true}`)
-	default:
-		return operatoradmin.Output{}, operatoradmin.ErrUnavailable
-	}
-	if err != nil {
-		return operatoradmin.Output{}, err
-	}
-	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-	defer cancel()
-	if err := record(persist, "succeeded", output); err != nil {
-		return operatoradmin.Output{}, mutation.ErrUncertain
-	}
-	return output, nil
+func (s *Service) executeHostedAccountFor(ctx context.Context, credential hubapi.APICredential, name string, in operatoradmin.Input, metadata mutation.Metadata) (operatoradmin.Output, error) {
+	service := hostedaccounts.New(hostedaccounts.Deps{
+		Now:                s.config.Clock,
+		HostedOrganization: s.config.Hosted.OrganizationID,
+		PublicURL:          s.config.Hosted.PublicURL,
+		ReadReceipt:        s.readAccessAccountReceipt,
+		StoreReceipt:       s.storeAccessAccountReceipt,
+		CreateOrganization: s.createHostedOrganizationFor,
+		StoredSession:      s.storedWebSession,
+		AcceptInvitation:   s.acceptHostedInvitationIDFor,
+	})
+	return service.Execute(ctx, credential, name, in, metadata)
 }

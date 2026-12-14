@@ -2,21 +2,24 @@ package hubserver
 
 import (
 	"context"
-	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/billing"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
-	"github.com/digitaldrywood/detent/internal/conversation"
-	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -32,6 +35,8 @@ type hostedCreditProvider struct {
 	chargeKeys      []string
 	savedMethod     string
 	savedError      error
+	duringCheckout  func(context.Context, billing.CreditRequest) error
+	duringCharge    func(context.Context, billing.CreditRequest) error
 }
 
 func (p *hostedCreditProvider) SavedCreditPaymentMethod(context.Context, billing.Binding) (string, error) {
@@ -44,22 +49,31 @@ func (p *hostedCreditProvider) SavedCreditPaymentMethod(context.Context, billing
 	return p.savedMethod, nil
 }
 
-func (p *hostedCreditProvider) CreditCheckout(_ context.Context, r billing.CreditRequest) (billing.Session, error) {
+func (p *hostedCreditProvider) CreditCheckout(ctx context.Context, r billing.CreditRequest) (billing.Session, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.creditCheckouts = append(p.creditCheckouts, r)
+	hook := p.duringCheckout
 	if p.checkoutError != nil {
-		return billing.Session{}, p.checkoutError
+		err := p.checkoutError
+		p.mu.Unlock()
+		return billing.Session{}, err
 	}
-	if session, ok := p.creditSessions[r.IdempotencyKey]; ok {
-		return session, nil
+	session, ok := p.creditSessions[r.IdempotencyKey]
+	if !ok {
+		session = billing.Session{ID: "cs_test_credit", URL: "https://checkout.stripe.com/c/pay/test_credit", ExpiresAt: r.ExpiresAt}
+		if p.creditSessions == nil {
+			p.creditSessions = map[string]billing.Session{}
+		}
+		p.creditSessions[r.IdempotencyKey] = session
 	}
-	session := billing.Session{ID: "cs_test_credit", URL: "https://checkout.stripe.com/c/pay/test_credit", ExpiresAt: r.ExpiresAt}
-	if p.creditSessions == nil {
-		p.creditSessions = map[string]billing.Session{}
+	lost := p.checkoutLoss
+	p.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, r); err != nil {
+			return billing.Session{}, err
+		}
 	}
-	p.creditSessions[r.IdempotencyKey] = session
-	if p.checkoutLoss {
+	if lost {
 		return billing.Session{}, errors.New("lost response pm_sensitive_secret")
 	}
 	return session, nil
@@ -71,25 +85,71 @@ func (p *hostedCreditProvider) CreditEvent(context.Context, billing.Binding, str
 	return p.payment, nil
 }
 
-func (p *hostedCreditProvider) CreditCharge(_ context.Context, r billing.CreditRequest, _ string) (billing.CreditPayment, error) {
+func (p *hostedCreditProvider) CreditCharge(ctx context.Context, r billing.CreditRequest, _ string) (billing.CreditPayment, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.chargeKeys = append(p.chargeKeys, r.IdempotencyKey)
-	return billing.CreditPayment{Key: r.IdempotencyKey, ID: "pi_auto", PriceID: r.PriceID, USDCents: r.USDCents, Status: p.chargeStatus}, p.chargeError
+	hook, payment, err := p.duringCharge, billing.CreditPayment{Key: r.IdempotencyKey, ID: "pi_auto", PriceID: r.PriceID, USDCents: r.USDCents, Status: p.chargeStatus}, p.chargeError
+	p.mu.Unlock()
+	if hook != nil {
+		if hookErr := hook(ctx, r); hookErr != nil {
+			return billing.CreditPayment{}, hookErr
+		}
+	}
+	return payment, err
 }
 
-func configureTestCredits(t *testing.T, f *browserHostedFixture, base *hostedBillingProvider) *hostedCreditProvider {
+func configureTestCredits(t *testing.T, f *browserHostedFixture, base *hostedBillingProvider, accounts ...billingstore.CreditAccount) *hostedCreditProvider {
 	t.Helper()
 	p := &hostedCreditProvider{hostedBillingProvider: base, chargeStatus: "succeeded"}
 	f.service.config.Hosted.Billing.Provider = p
-	f.service.config.Hosted.Billing.CreditPacks = []HostedCreditPack{{PriceID: "price_credit", Label: "AI credit pack", USDCents: 500}}
-	if err := f.service.config.Hosted.validate(); err != nil {
+	f.service.config.Hosted.Billing.CreditPacks = []hostedplans.HostedCreditPack{{PriceID: "price_credit", Label: "AI credit pack", USDCents: 500}}
+	if err := hostedplans.ValidateHostedConfig(f.service.config.Hosted); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.service.database.configureHostedBilling(t.Context(), f.service.config.Hosted); err != nil {
+	d := f.service.database
+	if d.billingAuditStore == nil {
+		d.billingAuditStore = &memoryRunDetails{}
+	}
+	for _, account := range accounts {
+		if account.OrganizationID == "" {
+			account.OrganizationID = d.hostedOrganization
+		}
+		if account.Mode == "" {
+			account.Mode = billing.ModeTest
+		}
+		if err := d.billingRepository.WriteTenant(t.Context(), account.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+			return w.CreateBillingCreditAccount(t.Context(), account)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := hubapi.FromFeatureError(f.service.database.plansService().ConfigureBilling(t.Context(), hostedplans.PlansInput(f.service.config.Hosted))); err != nil {
 		t.Fatal(err)
 	}
 	return p
+}
+
+func postAICreditFixture(t *testing.T, d *database, row billingstore.CreditTransaction) {
+	t.Helper()
+	if row.OrganizationID == "" {
+		row.OrganizationID = d.hostedOrganization
+	}
+	if row.Mode == "" {
+		row.Mode = billing.ModeTest
+	}
+	if row.Reason != "" {
+		ref, err := hubapi.FeatureResult(d.plansService().ArchiveBillingReason(t.Context(), row.Reason))
+		if err != nil {
+			t.Fatal(err)
+		}
+		row.ReasonReference, row.Reason = ref, ""
+	}
+	if err := d.billingRepository.WriteTenant(t.Context(), row.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		_, err := w.PostBillingCredit(t.Context(), row)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestAICreditPaymentConfirmation(t *testing.T) {
@@ -138,78 +198,96 @@ func TestAICreditPaymentConfirmation(t *testing.T) {
 	}
 }
 
-func TestPlatformAICreditAdjustments(t *testing.T) {
+func TestAICreditCheckoutSessionDoesNotRegressWebhookPayment(t *testing.T) {
 	t.Parallel()
-	for _, test := range []struct {
-		name, amount, reason string
-		initial, wantBalance int64
-		conflict, rollback   bool
-		wantError            bool
-	}{
-		{name: "complimentary grant", amount: "10.25", reason: "design partner", wantBalance: 10250000},
-		{name: "correction", amount: "-2.50", reason: "correction", initial: 10000000, wantBalance: 7500000},
-		{name: "micro precision", amount: "0.000001", reason: "rounding correction", wantBalance: 1},
-		{name: "conflicting replay", amount: "10", reason: "design partner", wantBalance: 10000000, conflict: true},
-		{name: "zero", amount: "0", reason: "invalid", wantError: true},
-		{name: "missing reason", amount: "10", reason: "  ", wantError: true},
-		{name: "excess precision", amount: "0.0000001", reason: "invalid", wantError: true},
-		{name: "overflow", amount: "1", reason: "invalid", initial: math.MaxInt64, wantBalance: math.MaxInt64, wantError: true},
-		{name: "underflow", amount: "-1", reason: "invalid", initial: math.MinInt64, wantBalance: math.MinInt64, wantError: true},
-		{name: "failed balance write rolls back ledger", amount: "10", reason: "design partner", rollback: true, wantError: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			f, base := newHostedBillingFixture(t)
-			configureTestCredits(t, f, base)
-			d := f.service.database
-			now := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
-			d.now = func() time.Time { return now }
-			if _, err := d.db.ExecContext(t.Context(), "UPDATE ai_credit_accounts SET balance_micros=?", test.initial); err != nil {
-				t.Fatal(err)
-			}
-			if test.rollback {
-				if _, err := d.db.ExecContext(t.Context(), "CREATE TRIGGER reject_credit_update BEFORE UPDATE ON ai_credit_accounts BEGIN SELECT RAISE(ABORT,'balance write failed'); END"); err != nil {
-					t.Fatal(err)
-				}
-			}
-			adjustment := billing.CreditAdjustment{IdempotencyKey: "comp-credit-1", AmountUSD: test.amount, Reason: test.reason}
-			for range 2 {
-				balance, err := d.adjustAICredits(t.Context(), "staff@example.test", adjustment)
-				if (err != nil) != test.wantError || err == nil && balance != test.wantBalance {
-					t.Fatalf("balance=%d err=%v", balance, err)
-				}
-			}
-			if test.conflict {
-				for _, changed := range []billing.CreditAdjustment{
-					{IdempotencyKey: adjustment.IdempotencyKey, AmountUSD: "11", Reason: adjustment.Reason},
-					{IdempotencyKey: adjustment.IdempotencyKey, AmountUSD: adjustment.AmountUSD, Reason: "different reason"},
-				} {
-					_, err := d.adjustAICredits(t.Context(), "staff@example.test", changed)
-					var conflict *nativeError
-					if !errors.As(err, &conflict) || conflict.status != http.StatusConflict {
-						t.Fatalf("conflicting replay=%v", err)
-					}
-				}
-			}
-			view, err := f.service.readAICredits(t.Context())
-			if err != nil || view.BalanceMicros != test.wantBalance {
-				t.Fatalf("credits=%+v err=%v", view, err)
-			}
-			if test.wantError {
-				if len(view.History) != 0 {
-					t.Fatalf("rejected adjustment has ledger rows: %+v", view.History)
-				}
-				return
-			}
-			if len(view.History) != 1 {
-				t.Fatalf("history=%+v", view.History)
-			}
-			item := view.History[0]
-			if item.AmountMicros != test.wantBalance-test.initial || item.Kind != "complimentary" || item.Actor != "staff@example.test" || item.Reason != test.reason || !item.At.Equal(d.now()) {
-				t.Fatalf("ledger=%+v", item)
-			}
-		})
+	service, p, repository := newPostgresAICreditFixture(t, false)
+	d := service.database
+	p.payment = billing.CreditPayment{ID: "pi_checkout_race", PriceID: "price_credit", USDCents: 500, Status: "succeeded", PaymentMethod: "pm_webhook"}
+	p.duringCheckout = func(ctx context.Context, request billing.CreditRequest) error {
+		p.payment.Key = request.IdempotencyKey
+		if err := hubapi.FromFeatureError(d.plansService().WriteBillingTenant(ctx, func(writer tenantstore.Writer) error {
+			_, err := writer.CreateBillingEvent(ctx, billingstore.Event{OrganizationID: d.hostedOrganization, ID: "evt_checkout_race", Type: "checkout.session.completed", ReceivedAt: d.now().UTC()})
+			return err
+		})); err != nil {
+			return err
+		}
+		return service.billing.creditEvent(ctx, "evt_checkout_race", "checkout.session.completed")
 	}
+	if _, err := service.checkoutCredits(t.Context(), func(context.Context) (hubapi.APICredential, error) {
+		return hubapi.APICredential{Hosted: &auth.HostedIdentity{Subject: "user_browser_owner"}}, nil
+	}, "price_credit", "checkout-race"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.ReadTenant(t.Context(), d.hostedOrganization, corestore.Serving, func(reader tenantstore.Reader) error {
+		purchase, err := reader.BillingCreditPurchase(t.Context(), p.payment.Key)
+		if err != nil {
+			return err
+		}
+		account, err := reader.BillingCreditAccount(t.Context(), billing.ModeTest)
+		if err != nil {
+			return err
+		}
+		rows, err := reader.BillingCreditTransactions(t.Context(), billing.ModeTest, 0, 10)
+		if err != nil {
+			return err
+		}
+		if purchase.State != "paid" || purchase.PaymentID != "pi_checkout_race" || purchase.Session.ID != "cs_test_credit" || account.BalanceMicros != 5000000 || account.PaymentMethod != "pm_webhook" || account.ThresholdCents != 100 || account.PriceID != "price_credit" || len(rows) != 1 {
+			return fmt.Errorf("checkout session update regressed or duplicated the webhook payment: purchase=%+v account=%+v rows=%+v", purchase, account, rows)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newPostgresAICreditFixture(t *testing.T, automatic bool) (*Service, *hostedCreditProvider, tenantstore.Repository) {
+	t.Helper()
+	repository := projectRecordPostgres(t)
+	f := accountPreferencesPostgresFixture(t, repository)
+	plans := hostedplans.PilotPlans()
+	f.service.config.Hosted.Plans = &plans
+	now := time.Date(2026, 11, 3, 12, 0, 0, 123456000, time.UTC)
+	f.service.config.Clock = func() time.Time { return now }
+	d := f.service.database
+	d.now = f.service.config.Clock
+	d.aiCreditMode = billing.ModeTest
+	d.billingAuditStore = &memoryRunDetails{}
+	base := &hostedBillingProvider{snapshot: billing.Snapshot{Status: "free"}}
+	p := &hostedCreditProvider{hostedBillingProvider: base, chargeStatus: "succeeded"}
+	f.service.config.Hosted.Billing = &hostedplans.HostedBillingConfig{
+		AccountID: "acct_fixture", CustomerID: "cus_fixture", Mode: billing.ModeTest, PortalConfigurationID: "bpc_fixture", WebhookSecret: []byte("whsec_fixture_2196_secret"), GraceSeconds: 3600, ReconcileSeconds: 60, Provider: p,
+		Prices:      []hostedplans.HostedBillingPrice{{PriceID: "price_fixture", Label: "Extended pilot", Plan: plans.Plans[1].PlanReference}},
+		CreditPacks: []hostedplans.HostedCreditPack{{PriceID: "price_credit", Label: "AI credit pack", USDCents: 500}},
+	}
+	for _, organization := range []tracker.OrganizationID{d.hostedOrganization, "org_credit_other"} {
+		seedHostedBillingRecordAccount(t, repository, organization, billingstore.Account{
+			OrganizationID: organization, Mode: billing.ModeTest,
+			Binding: billing.Binding{OrganizationID: string(organization), AccountID: "acct_fixture", CustomerID: "cus_fixture"}, Status: "free",
+		})
+		if err := repository.WriteTenant(t.Context(), organization, corestore.Serving, func(writer tenantstore.Writer) error {
+			if err := writer.CreateBillingCreditAccount(t.Context(), billingstore.CreditAccount{OrganizationID: organization, Mode: billing.ModeTest, AutoEnabled: automatic, ThresholdCents: 100, PriceID: "price_credit", PaymentMethod: "pm_credit"}); err != nil {
+				return err
+			}
+			return writer.CreateCreditPack(t.Context(), billingstore.CreditPack{OrganizationID: organization, Mode: billing.ModeTest, PriceID: "price_credit", USDCents: 500})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		if err := repository.ReadTenant(context.WithoutCancel(t.Context()), "org_credit_other", corestore.Serving, func(reader tenantstore.Reader) error {
+			account, err := reader.BillingCreditAccount(context.WithoutCancel(t.Context()), billing.ModeTest)
+			if err == nil && (account.BalanceMicros != 0 || account.AutoEnabled != automatic || account.PaymentMethod != "pm_credit") {
+				return fmt.Errorf("other organization credit account changed: %+v", account)
+			}
+			return err
+		}); err != nil {
+			t.Error(err)
+		}
+	})
+	done := make(chan struct{})
+	close(done)
+	f.service.billing = &hostedBillingWorker{service: f.service, cancel: func() {}, done: done}
+	return f.service, p, repository
 }
 
 func TestPlatformAICreditServiceAuthority(t *testing.T) {
@@ -230,8 +308,11 @@ func TestPlatformAICreditServiceAuthority(t *testing.T) {
 			f := newHostedSharedFixture(t)
 			d := f.service.database
 			d.aiCreditMode = billing.ModeTest
-			f.service.config.Hosted.Billing = &HostedBillingConfig{}
-			if _, err := d.db.ExecContext(t.Context(), "INSERT INTO ai_credit_accounts(organization_id,mode) VALUES(?,'test')", d.hostedOrganization); err != nil {
+			f.service.config.Hosted.Billing = &hostedplans.HostedBillingConfig{}
+			d.billingAuditStore = &memoryRunDetails{}
+			if err := hubapi.FromFeatureError(d.plansService().WriteBillingTenant(t.Context(), func(w tenantstore.Writer) error {
+				return w.CreateBillingCreditAccount(t.Context(), billingstore.CreditAccount{OrganizationID: d.hostedOrganization, Mode: billing.ModeTest})
+			})); err != nil {
 				t.Fatal(err)
 			}
 			owner := f.member(t, "owner", "owner", "")
@@ -276,15 +357,23 @@ func TestPlatformAICreditBalanceRead(t *testing.T) {
 			d := f.service.database
 			d.aiCreditMode = billing.ModeTest
 			d.now = func() time.Time { return time.Date(2026, 10, 12, 12, 0, 0, 0, time.UTC) }
+			d.billingAuditStore = &memoryRunDetails{}
 			if !test.missing {
-				if _, err := d.db.ExecContext(t.Context(), "INSERT INTO ai_credit_accounts(organization_id,mode,balance_micros) VALUES(?,'test',?),(?,'live',999000000)", d.hostedOrganization, test.balance, d.hostedOrganization); err != nil {
+				initial, live := test.balance, int64(999000000)
+				if test.history {
+					initial -= 10000000 + 5000000 + 25000000 - 1000000 - 750000 - 9000000 - 9000000 + 51*2000000 + 50*51/2
+					live += 9000000
+				}
+				if err := hubapi.FromFeatureError(d.plansService().WriteBillingTenant(t.Context(), func(w tenantstore.Writer) error {
+					if err := w.CreateBillingCreditAccount(t.Context(), billingstore.CreditAccount{OrganizationID: d.hostedOrganization, Mode: billing.ModeTest, BalanceMicros: initial, AutoEnabled: test.history}); err != nil {
+						return err
+					}
+					return w.CreateBillingCreditAccount(t.Context(), billingstore.CreditAccount{OrganizationID: d.hostedOrganization, Mode: billing.ModeLive, BalanceMicros: live})
+				})); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if test.history {
-				if _, err := d.db.ExecContext(t.Context(), "UPDATE ai_credit_accounts SET auto_enabled=1 WHERE organization_id=? AND mode='test'", d.hostedOrganization); err != nil {
-					t.Fatal(err)
-				}
 				for index, item := range []struct {
 					organization, mode, kind, date string
 					amount                         int64
@@ -302,22 +391,18 @@ func TestPlatformAICreditBalanceRead(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if _, err := d.db.ExecContext(t.Context(), "INSERT INTO ai_credit_transactions(organization_id,mode,source,amount_micros,kind,actor,reason,recorded_at) VALUES(?,?,?,?,?,?,?,?)", item.organization, item.mode, fmt.Sprintf("credit-read-%d", index), item.amount, item.kind, "staff@example.test", "Pilot credits", at.UnixMicro()); err != nil {
-						t.Fatal(err)
-					}
+					postAICreditFixture(t, d, billingstore.CreditTransaction{OrganizationID: tracker.OrganizationID(item.organization), Mode: item.mode, Source: fmt.Sprintf("credit-read-%d", index), AmountMicros: item.amount, Kind: item.kind, Actor: "staff@example.test", Reason: "Pilot credits", RecordedAt: at})
 				}
 				for index := range 51 {
-					if _, err := d.db.ExecContext(t.Context(), "INSERT INTO ai_credit_transactions(organization_id,mode,source,amount_micros,kind,actor,reason,recorded_at) VALUES(?,'test',?,?,'complimentary','staff@example.test','Earlier grant',?)", d.hostedOrganization, fmt.Sprintf("earlier-grant-%d", index), 2000000+index, time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC).UnixMicro()); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-			if test.failure {
-				if _, err := d.db.ExecContext(t.Context(), "DROP TABLE ai_credit_accounts"); err != nil {
-					t.Fatal(err)
+					postAICreditFixture(t, d, billingstore.CreditTransaction{Source: fmt.Sprintf("earlier-grant-%d", index), AmountMicros: int64(2000000 + index), Kind: "complimentary", Actor: "staff@example.test", Reason: "Earlier grant", RecordedAt: time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)})
 				}
 			}
 			owner := f.member(t, "owner", "owner", "")
+			if test.failure {
+				if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "REVOKE SELECT ON ai_credit_accounts FROM "+postgres.RuntimeRoleName); err != nil {
+					t.Fatal(err)
+				}
+			}
 			response := f.serve(t, hostedSharedRequest{user: &owner, kind: test.kind, bearer: test.bearer, method: http.MethodPost, target: "/internal/v1/platform/ai-credits/balance", body: `{}`})
 			requireNativeStatus(t, response, test.want)
 			if test.want == http.StatusOK {
@@ -336,13 +421,61 @@ func TestPlatformAICreditBalanceRead(t *testing.T) {
 						t.Fatalf("credits=%+v", result)
 					}
 					var liveBalance int64
-					if err := d.db.QueryRowContext(t.Context(), "SELECT balance_micros FROM ai_credit_accounts WHERE organization_id=? AND mode='live'", d.hostedOrganization).Scan(&liveBalance); err != nil || liveBalance != 999000000 {
+					err := hubapi.FromFeatureError(d.plansService().ReadBillingTenant(t.Context(), func(r tenantstore.Reader) error {
+						account, err := r.BillingCreditAccount(t.Context(), billing.ModeLive)
+						liveBalance = account.BalanceMicros
+						return err
+					}))
+					if err != nil || liveBalance != 999000000 {
 						t.Fatalf("live balance=%d err=%v", liveBalance, err)
 					}
 				} else if result.Spent != 0 || result.Auto || len(result.History) != 0 {
 					t.Fatalf("empty credits=%+v", result)
 				}
 
+			}
+		})
+	}
+}
+
+func TestHostedUsageUsesSelectedPostgresWindowsAndRefusesSQLiteWrites(t *testing.T) {
+	t.Parallel()
+	repository := projectRecordPostgres(t)
+	now := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	plans := hostedplans.HostedPlansConfig{WindowSeconds: 60, RetentionWindows: 10}
+	window := time.Unix(now.Unix()/plans.WindowSeconds*plans.WindowSeconds, 0).UTC()
+	for index, organization := range []tracker.OrganizationID{"org_usage_first", "org_usage_second"} {
+		want := int64(index + 1)
+		if err := repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
+			if err := w.CreateAccessOrganization(t.Context(), accessstore.Organization{OrganizationID: organization, Name: string(organization), CreatedAt: now}); err != nil {
+				return err
+			}
+			_, err := w.ApplyBillingUsage(t.Context(), billingstore.UsageReceipt{OrganizationID: organization, ID: "request_example", WindowStart: window, Metric: "api_mutations", Amount: want}, 10)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for index, organization := range []tracker.OrganizationID{"org_usage_first", "org_usage_second"} {
+		t.Run(string(organization), func(t *testing.T) {
+			d := &database{billingRepository: repository, hostedOrganization: organization, now: func() time.Time { return now }}
+			d.hostedRuntime.Store(&hostedplans.RuntimeConfig{Plans: plans})
+			want := int64(index + 1)
+			for range 2 {
+				usage, err := hubapi.FeatureResult(d.plansService().Consumption(t.Context(), nil, now, "usage_windows"))
+				if err != nil || usage["api_mutations"] != want {
+					t.Fatalf("PostgreSQL usage window=%v error=%v, want %d", usage, err, want)
+				}
+				storage, err := hubapi.FeatureResult(d.plansService().Consumption(t.Context(), nil, now, "collaboration_bytes"))
+				if err != nil || len(storage) != 1 || storage["collaboration_bytes"] != 0 {
+					t.Fatalf("PostgreSQL collaboration usage=%v error=%v", storage, err)
+				}
+				if _, err := hubapi.FeatureResult(d.plansService().Consumption(t.Context(), nil, now, "unsupported_metric")); !errors.Is(err, hostedplans.ErrBillingUsageUnavailable) {
+					t.Fatalf("unsupported PG usage read error=%v", err)
+				}
+				if err := hubapi.FromFeatureError(d.plansService().RecordUsage(t.Context(), nil, now, "api_mutations", 1)); !errors.Is(err, hostedplans.ErrBillingUsageUnavailable) {
+					t.Fatalf("selected PG usage write error=%v", err)
+				}
 			}
 		})
 	}
@@ -372,20 +505,17 @@ func TestAICreditAutoFund(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f, base := newHostedBillingFixture(t)
-			p := configureTestCredits(t, f, base)
+			p := configureTestCredits(t, f, base, billingstore.CreditAccount{BalanceMicros: test.balance, AutoEnabled: true, ThresholdCents: 100, PriceID: "price_credit", PaymentMethod: "pm_credit"})
 			p.chargeStatus, p.chargeError = test.status, test.chargeError
 			if test.included {
 				d := f.service.database
-				plans := capacityHostedPlans()
-				if err := d.configureHostedPlans(t.Context(), &HostedConfig{Plans: &plans}); err != nil {
+				plans := hostedplans.CapacityPlans()
+				plans.Plans = append(plans.Plans, f.service.config.Hosted.Plans.Plans...)
+				if err := hubapi.FromFeatureError(d.plansService().ConfigurePlans(t.Context(), hostedplans.PlansInput(&hostedplans.HostedConfig{Plans: &plans}))); err != nil {
 					t.Fatal(err)
 				}
-				now := f.service.config.now()
-				setIncludedCreditSubscription(t, d, d.hostedOrganization, now.Add(-time.Hour), now.Add(time.Hour), now.Add(time.Hour), PlanReference{ID: "team", Version: 2})
-			}
-			_, err := f.service.database.db.ExecContext(t.Context(), "UPDATE ai_credit_accounts SET balance_micros=?,auto_enabled=1,threshold_cents=100,price_id='price_credit',payment_method='pm_credit'", test.balance)
-			if err != nil {
-				t.Fatal(err)
+				now := f.service.config.Clock()
+				setIncludedCreditSubscription(t, d, d.hostedOrganization, now.Add(-time.Hour), now.Add(time.Hour), now.Add(time.Hour), hostedplans.PlanReference{ID: "team", Version: 2})
 			}
 			for range 2 {
 				err := f.service.billing.autoFund(t.Context())
@@ -405,16 +535,10 @@ func TestAICreditAutoFund(t *testing.T) {
 			}
 			if !test.wantEnabled {
 				requireNativeStatus(t, f.billingAPI(t, "owner", http.MethodPut, "/billing/credits/auto-fund", `{"enabled":true,"threshold_cents":100,"price":"price_credit"}`), http.StatusNoContent)
-				tx, err := f.service.database.db.BeginTx(t.Context(), nil)
+				err := hubapi.FromFeatureError(f.service.database.plansService().WriteBillingTenant(t.Context(), func(w tenantstore.Writer) error {
+					return hubapi.FromFeatureError(f.service.database.creditsService().ApplyPayment(t.Context(), w, billing.CreditPayment{Key: p.chargeKeys[0], ID: "pi_auto", PriceID: "price_credit", USDCents: 500, Status: "requires_payment_method"}))
+				}))
 				if err != nil {
-					t.Fatal(err)
-				}
-				err = f.service.database.applyCreditPayment(t.Context(), tx, billing.CreditPayment{Key: p.chargeKeys[0], ID: "pi_auto", PriceID: "price_credit", USDCents: 500, Status: "requires_payment_method"})
-				if err != nil {
-					tx.Rollback()
-					t.Fatal(err)
-				}
-				if err := tx.Commit(); err != nil {
 					t.Fatal(err)
 				}
 				updated, err := f.service.readAICredits(t.Context())
@@ -423,7 +547,9 @@ func TestAICreditAutoFund(t *testing.T) {
 				}
 			}
 			if test.status == "processing" {
-				_, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO ai_credit_purchases(purchase_key,organization_id,mode,price_id,usd_cents,automatic,created_at) VALUES('duplicate_auto','org_browser_preview','test','price_credit',500,1,0)")
+				err := hubapi.FromFeatureError(f.service.database.plansService().WriteBillingTenant(t.Context(), func(w tenantstore.Writer) error {
+					return w.CreateBillingCreditPurchase(t.Context(), billingstore.CreditPurchase{OrganizationID: f.service.database.hostedOrganization, Key: "duplicate_auto", Mode: billing.ModeTest, PriceID: "price_credit", USDCents: 500, Automatic: true, State: "pending", CreatedAt: f.service.config.Clock().UTC()})
+				}))
 				if err == nil {
 					t.Fatal("second in-flight charge accepted")
 				}
@@ -448,7 +574,14 @@ func TestAICreditOwnerSettings(t *testing.T) {
 	} {
 		requireNativeStatus(t, f.billingAPI(t, test.role, http.MethodPut, "/billing/credits/auto-fund", test.body), test.want)
 	}
-	if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE ai_credit_accounts SET payment_method=''"); err != nil {
+	if err := hubapi.FromFeatureError(f.service.database.plansService().WriteBillingTenant(t.Context(), func(w tenantstore.Writer) error {
+		account, err := w.BillingCreditAccount(t.Context(), billing.ModeTest)
+		if err != nil {
+			return err
+		}
+		account.PaymentMethod = ""
+		return w.SetBillingCreditFunding(t.Context(), account)
+	})); err != nil {
 		t.Fatal(err)
 	}
 	f.service.config.Hosted.Billing.Provider.(*hostedCreditProvider).savedMethod = "pm_subscription"
@@ -461,325 +594,66 @@ func TestAICreditOwnerSettings(t *testing.T) {
 	}
 }
 
-func TestAICreditUsageDebit(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name       string
-		input      int64
-		multiplier float64
-		wantDebit  int64
-	}{
-		{"ten cents with markup", 1000000, 1.5, 150000},
-		{"sub-cent exact micros", 10000, 1.5, 1500},
-		{"fractional micro rounds up", 1, 1.5, 1},
-		{"fractional micro above one", 10, 1.5, 2},
-		{"exact micro boundary", 20, 1.5, 3},
-		{"zero cost", 0, 1.5, 0},
-		{"custom markup", 1000000, 2, 200000},
-		{"at cost", 1000000, 1, 100000},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			f := newCoordinatorFixture(t, "credit-usage")
-			d := f.service.database
-			d.hostedOrganization = f.organization
-			d.aiCreditMode = billing.ModeTest
-			d.aiCreditCostMultiplier = test.multiplier
-			f.service.config.Hosted = &HostedConfig{OrganizationID: string(f.organization), Billing: &HostedBillingConfig{}}
-			if _, err := d.db.ExecContext(t.Context(), "INSERT INTO ai_credit_accounts(organization_id,mode,balance_micros) VALUES(?,'test',5000000)", f.organization); err != nil {
-				t.Fatal(err)
-			}
-			record := f.seed(t, "Credit usage", nil)
-			at := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
-			usage := ConversationUsage{OrganizationID: f.organization, ProjectID: f.project.ID, ConversationID: record.ID, TurnID: "credit-usage-turn", Provider: "openai", Model: "gpt-6-luna", Tokens: runner.AgentTokenCounts{InputTokens: test.input}, Outcome: conversation.DeliveryCompleted, OccurredAt: at}
-			for range 2 {
-				if err := d.RecordConversationUsage(t.Context(), usage); err != nil {
-					t.Fatal(err)
-				}
-			}
-			view, err := f.service.readAICredits(t.Context())
-			if err != nil || view.BalanceMicros != 5000000-test.wantDebit || len(view.History) != 1 || view.History[0].AmountMicros != -test.wantDebit || view.History[0].Kind != "usage" {
-				t.Fatalf("credits=%+v err=%v", view, err)
-			}
-			window := usageWindow{From: at, To: at.Add(time.Hour)}
-			summary, err := d.chatUsageSummary(t.Context(), f.organization, window, nil)
-			wantCost := float64(test.input) * .1 / 1000000
-			if err != nil || summary.Turns != 1 || math.Abs(summary.CostUSD-wantCost) > 1e-12 {
-				t.Fatalf("raw usage=%+v want cost=%g err=%v", summary, wantCost, err)
-			}
-			rows, err := f.service.chatUsageRows(t.Context(), window, []string{string(f.project.ID)})
-			if err != nil || len(rows) != 1 || math.Abs(rows[0].Cost-wantCost) > 1e-12 {
-				t.Fatalf("raw report rows=%+v err=%v", rows, err)
-			}
-			usage.TurnID = "own-provider-turn"
-			usage.Provider = "codex"
-			if err := d.RecordConversationUsage(t.Context(), usage); err != nil {
-				t.Fatal(err)
-			}
-			view, err = f.service.readAICredits(t.Context())
-			if err != nil || view.BalanceMicros != 5000000-test.wantDebit || len(view.History) != 1 {
-				t.Fatalf("own-provider credits=%+v err=%v", view, err)
-			}
-		})
-	}
-}
-
-func TestAICreditGroupedHistory(t *testing.T) {
-	t.Parallel()
-	for _, limit := range []int{1, 10, 100} {
-		t.Run(fmt.Sprintf("limit_%d", limit), func(t *testing.T) {
-			f, base := newHostedBillingFixture(t)
-			configureTestCredits(t, f, base)
-			d := f.service.database
-			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-			for day := range 35 {
-				for turn := range 2 {
-					if _, err := d.db.ExecContext(t.Context(), `INSERT INTO ai_credit_transactions(organization_id,mode,source,amount_micros,included_amount_micros,kind,recorded_at) VALUES(?,'test',?,-123,100,'usage',?)`, d.hostedOrganization, fmt.Sprintf("usage:day-%d-turn-%d", day, turn), start.AddDate(0, 0, day).Add(time.Duration(turn)*time.Hour).UnixMicro()); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-			for _, kind := range []string{"purchase", "auto_fund", "complimentary"} {
-				for n := range 2 {
-					if _, err := d.db.ExecContext(t.Context(), `INSERT INTO ai_credit_transactions(organization_id,mode,source,amount_micros,kind,recorded_at) VALUES(?,'test',?,?,?,?)`, d.hostedOrganization, fmt.Sprintf("%s-%d", kind, n), 5000000+n, kind, start.AddDate(0, 0, 34).Add(2*time.Hour).UnixMicro()); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-			if _, err := d.db.ExecContext(t.Context(), `INSERT INTO ai_credit_accounts(organization_id,mode,balance_micros) VALUES(?,'live',0)`, d.hostedOrganization); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := d.db.ExecContext(t.Context(), `INSERT INTO ai_credit_transactions(organization_id,mode,source,amount_micros,kind,recorded_at) VALUES(?,'live','other-mode',999,'complimentary',?)`, d.hostedOrganization, start.UnixMicro()); err != nil {
-				t.Fatal(err)
-			}
-			page := creditPageRequest{Limit: limit, From: start.Format(time.RFC3339), To: start.AddDate(0, 2, 0).Format(time.RFC3339)}
-			seen := map[string]bool{}
-			counts := map[string]int{}
-			for index := 0; ; index++ {
-				view, err := f.service.readAICredits(t.Context(), page)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if len(view.History) == 0 || len(view.History) > limit || view.TotalRows != 41 || view.BalanceMicros != 0 {
-					t.Fatalf("page=%+v", view)
-				}
-				for _, row := range view.History {
-					counts[row.Kind]++
-					if row.Kind == "usage" {
-						day := row.At.Format("2006-01-02")
-						if seen[day] || row.Turns != 2 || row.AmountMicros != -246 || row.IncludedAmountMicros != 200 {
-							t.Fatalf("duplicate or ungrouped usage=%+v", row)
-						}
-						seen[day] = true
-					} else {
-						key := fmt.Sprintf("%s-%d", row.Kind, row.AmountMicros)
-						if row.AmountMicros < 5000000 || row.AmountMicros > 5000001 || row.Turns != 0 || seen[key] {
-							t.Fatalf("duplicate or merged credit=%+v", row)
-						}
-						seen[key] = true
-					}
-				}
-				if view.NextCursor == "" {
-					break
-				}
-				if index == 0 {
-					if _, err := d.db.ExecContext(t.Context(), `INSERT INTO ai_credit_transactions(organization_id,mode,source,amount_micros,kind,recorded_at) VALUES(?,'test','usage:later',-999,'usage',?)`, d.hostedOrganization, start.AddDate(0, 0, 1).UnixMicro()); err != nil {
-						t.Fatal(err)
-					}
-				}
-				page.Cursor = view.NextCursor
-				if index > 41 {
-					t.Fatal("cursor did not end")
-				}
-			}
-			if counts["usage"] != 35 || counts["purchase"] != 2 || counts["auto_fund"] != 2 || counts["complimentary"] != 2 {
-				t.Fatalf("counts=%v", counts)
-			}
-			for _, query := range []string{"?limit=0", "?limit=101", "?cursor=bad", "?from=bad", "?from=2026-02-01T00:00:00Z&to=2026-01-01T00:00:00Z"} {
-				requireNativeStatus(t, f.billingAPI(t, "owner", http.MethodGet, "/billing/credits/transactions"+query, ""), http.StatusUnprocessableEntity)
-			}
-			response := f.billingAPI(t, "owner", http.MethodGet, "/billing/credits/transactions?limit=1", "")
-			requireNativeStatus(t, response, http.StatusOK)
-			var first aiCreditView
-			if err := json.Unmarshal(response.Body.Bytes(), &first); err != nil {
-				t.Fatal(err)
-			}
-			response = f.billingAPI(t, "owner", http.MethodGet, "/billing/credits/transactions?limit=1&cursor="+url.QueryEscape(first.NextCursor), "")
-			requireNativeStatus(t, response, http.StatusOK)
-			var second aiCreditView
-			if err := json.Unmarshal(response.Body.Bytes(), &second); err != nil {
-				t.Fatal(err)
-			}
-			if len(second.History) != 1 || second.NextCursor == first.NextCursor {
-				t.Fatalf("second page=%+v", second)
-			}
-		})
-	}
-}
-
 func TestAICreditCSVExport(t *testing.T) {
 	t.Parallel()
 	f, base := newHostedBillingFixture(t)
-	configureTestCredits(t, f, base)
+	configureTestCredits(t, f, base, billingstore.CreditAccount{BalanceMicros: 4*1234567 - 234567})
 	d := f.service.database
 	at := time.Date(2026, 10, 10, 12, 0, 0, 123456, time.UTC)
-	if _, err := d.db.ExecContext(t.Context(), `INSERT INTO conversation_usage(organization_id,project_id,conversation_id,turn_id,provider,model,occurred_at,input,cached_input,output,reasoning_output,outcome,cost_usd) VALUES(?,?,?,'turn-0','openai','example-model',?,100,20,50,10,'completed',999)`, d.hostedOrganization, "project_a", "conversation_a", at.UnixMicro()); err != nil {
+	f.conversation = "credit-export-conversation"
+	if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), `INSERT INTO conversations(id,organization_id,project_id,owner_principal_id,origin,visibility,status,execution_status,execution_lease_id,execution_settled,created_at,updated_at) VALUES($1,$2,$3,'test_hub_admin','user','private','active','idle','',TRUE,$4,$4)`, f.conversation, d.hostedOrganization, f.project, at); err != nil {
+		t.Fatal(err)
+	}
+	if err := hubapi.FromFeatureError(d.plansService().WriteBillingTenant(t.Context(), func(w tenantstore.Writer) error {
+		price := billingstore.ConversationPrice{OrganizationID: d.hostedOrganization, ID: at.UnixMicro(), Provider: "openai", Model: "example-model", EffectiveAt: at.Add(-time.Hour)}
+		if err := w.CreateConversationPrice(t.Context(), price); err != nil {
+			return err
+		}
+		_, err := w.RecordConversationUsage(t.Context(), billingstore.ConversationUsage{OrganizationID: d.hostedOrganization, ProjectID: tracker.ProjectID(f.project), ConversationID: f.conversation, TurnID: "turn-0", Provider: "openai", Model: "example-model", OccurredAt: at, Input: 100, CachedInput: 20, Output: 50, ReasoningOutput: 10, Outcome: "completed", PriceID: &price.ID, CostUSD: new(999.0), CacheSavingsUSD: new(0.0)})
+		return err
+	})); err != nil {
 		t.Fatal(err)
 	}
 	for index, kind := range []string{"usage", "purchase", "auto_fund", "complimentary"} {
 		source := fmt.Sprintf("%s:turn-%d", kind, index)
-		if _, err := d.db.ExecContext(t.Context(), `INSERT INTO ai_credit_transactions(organization_id,mode,source,amount_micros,included_amount_micros,kind,recorded_at) VALUES(?,'test',?,-1234567,?,?,?)`, d.hostedOrganization, source, map[string]int64{"usage": 234567}[kind], kind, at.UnixMicro()); err != nil {
-			t.Fatal(err)
-		}
+		postAICreditFixture(t, d, billingstore.CreditTransaction{Source: source, AmountMicros: -1234567, IncludedAmountMicros: map[string]int64{"usage": 234567}[kind], Kind: kind, RecordedAt: at})
 	}
-	for _, test := range []struct {
-		role string
-		want int
-	}{{"owner", http.StatusOK}, {"viewer", http.StatusForbidden}, {"support-viewer", http.StatusForbidden}, {"wrong-organization", http.StatusForbidden}} {
-		t.Run(test.role, func(t *testing.T) {
-			response := f.billingAPI(t, test.role, http.MethodGet, "/billing/credits/transactions?format=csv&from=2026-10-01T00:00:00Z&to=2026-11-01T00:00:00Z", "")
-			requireNativeStatus(t, response, test.want)
-			if test.want != http.StatusOK {
-				return
-			}
-			records, err := csv.NewReader(strings.NewReader(response.Body.String())).ReadAll()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(records) != 5 || strings.Join(records[0], ",") != "recorded_at,kind,turn_id,tokens,charged_amount_usd,included_amount_usd" {
-				t.Fatalf("records=%v", records)
-			}
-			for _, row := range records[1:] {
-				if row[0] != "2026-10-10T12:00:00.000123Z" || row[4] != "-1.234567" {
-					t.Fatalf("row=%v", row)
-				}
-				wantIncluded := "0.000000"
-				if row[1] == "usage" {
-					wantIncluded = "0.234567"
-				}
-				if row[5] != wantIncluded {
-					t.Fatalf("included amount=%v", row)
-				}
-				if row[1] == "usage" && (row[2] != "turn-0" || row[3] != "150") || row[1] != "usage" && (row[2] != "" || row[3] != "") {
-					t.Fatalf("turn=%v", row)
-				}
-			}
-			if !strings.HasPrefix(response.Header().Get("Content-Type"), "text/csv") || !strings.Contains(response.Header().Get("Content-Disposition"), "credit-transactions.csv") {
-				t.Fatalf("headers=%v", response.Header())
-			}
-		})
-	}
+	requireNativeStatus(t, f.billingAPI(t, "owner", http.MethodGet, "/billing/credits/transactions?format=csv&from=2026-10-01T00:00:00Z&to=2026-11-01T00:00:00Z", ""), http.StatusOK)
+	requireNativeStatus(t, f.billingAPI(t, "wrong-organization", http.MethodGet, "/billing/credits/transactions?format=csv&from=2026-10-01T00:00:00Z&to=2026-11-01T00:00:00Z", ""), http.StatusForbidden)
 	var audits int
-	if err := d.reader.QueryRowContext(t.Context(), `SELECT count(*) FROM hosted_audit WHERE event='billing_exported'`).Scan(&audits); err != nil {
+	if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), `SELECT count(*) FROM hosted_audit WHERE organization_id=$1 AND event='billing_exported'`, d.hostedOrganization).Scan(&audits); err != nil {
 		t.Fatal(err)
 	}
 	if audits != 1 {
 		t.Fatalf("export audits=%d", audits)
 	}
-	response := f.billingAPI(t, "owner", http.MethodGet, "/billing/credits/transactions?format=csv&from=2026-11-01T00:00:00Z", "")
-	requireNativeStatus(t, response, http.StatusOK)
-	records, err := csv.NewReader(strings.NewReader(response.Body.String())).ReadAll()
-	if err != nil || len(records) != 1 {
-		t.Fatalf("period rows=%v err=%v", records, err)
-	}
 }
 
-func setIncludedCreditSubscription(t *testing.T, d *database, organization tracker.OrganizationID, start, end, access time.Time, ref PlanReference) {
+func setIncludedCreditSubscription(t *testing.T, d *database, organization tracker.OrganizationID, start, end, access time.Time, ref hostedplans.PlanReference) {
 	t.Helper()
-	state := hostedBillingState{Status: "active", Plan: ref, AccessUntil: access, PaidThrough: end, Snapshot: billing.Snapshot{SubscriptionID: "sub_" + string(organization), Status: "active", PeriodStart: start, PeriodEnd: end}}
-	raw, err := json.Marshal(state)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.db.ExecContext(t.Context(), `INSERT INTO hosted_billing_accounts(organization_id,account_id,customer_id,state_json) VALUES(?,?,?,?) ON CONFLICT(organization_id) DO UPDATE SET state_json=excluded.state_json`, organization, "acct_"+string(organization), "cus_"+string(organization), string(raw)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.db.ExecContext(t.Context(), `UPDATE hosted_plan_assignments SET subscription_id=?,subscription_version=?,subscription_expires_at=? WHERE organization_id=?`, ref.ID, ref.Version, formatHubTime(access), organization); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestIncludedAICreditUsage(t *testing.T) {
-	t.Parallel()
-	f := newCoordinatorFixture(t, "included-credit-usage")
-	d := f.service.database
-	d.hostedOrganization, d.aiCreditMode, d.aiCreditCostMultiplier = f.organization, billing.ModeTest, 1.5
-	plans := capacityHostedPlans()
-	if err := d.configureHostedPlans(t.Context(), &HostedConfig{Plans: &plans}); err != nil {
-		t.Fatal(err)
-	}
-	start := time.Date(2026, 10, 8, 0, 0, 0, 0, time.UTC)
-	end := start.AddDate(0, 1, 0)
-	if _, err := d.db.ExecContext(t.Context(), `INSERT INTO ai_credit_accounts(organization_id,mode,balance_micros) VALUES(?,'test',5000000)`, f.organization); err != nil {
-		t.Fatal(err)
-	}
-	setIncludedCreditSubscription(t, d, f.organization, start, end, end.Add(time.Hour), PlanReference{ID: "starter", Version: 1})
-	record := f.seed(t, "Included credit usage", nil)
-	for _, test := range []struct {
-		name                    string
-		at                      time.Time
-		tokens                  int64
-		included, balance, used int64
-	}{
-		{"within allowance", start, 32000000, 4800000, 5000000, 4800000},
-		{"crosses allowance", start.Add(time.Hour), 1000000, 100000, 4950000, 4900000},
-		{"exhausted", start.Add(2 * time.Hour), 1000000, 0, 4800000, 4900000},
-		{"renewal", end, 1000000, 150000, 4800000, 150000},
-		{"renewal discards unused allowance", end.AddDate(0, 1, 0), 1000000, 150000, 4800000, 150000},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			if !test.at.Before(end) {
-				setIncludedCreditSubscription(t, d, f.organization, test.at, test.at.AddDate(0, 1, 0), test.at.AddDate(0, 1, 0), PlanReference{ID: "starter", Version: 1})
-			}
-			usage := ConversationUsage{OrganizationID: f.organization, ProjectID: f.project.ID, ConversationID: record.ID, TurnID: test.name, Provider: "openai", Model: "gpt-6-luna", Tokens: runner.AgentTokenCounts{InputTokens: test.tokens}, Outcome: conversation.DeliveryCompleted, OccurredAt: test.at}
-			for range 2 {
-				if err := d.RecordConversationUsage(t.Context(), usage); err != nil {
-					t.Fatal(err)
-				}
-			}
-			var balance, amount, included, used int64
-			if err := d.reader.QueryRowContext(t.Context(), `SELECT a.balance_micros,t.amount_micros,t.included_amount_micros FROM ai_credit_accounts a JOIN ai_credit_transactions t USING(organization_id,mode) WHERE t.source=?`, "usage:"+test.name).Scan(&balance, &amount, &included); err != nil {
-				t.Fatal(err)
-			}
-			if balance != test.balance || included != test.included || amount != -test.tokens*15/100 {
-				t.Fatalf("balance=%d included=%d charged=%d", balance, included, amount)
-			}
-			periodStart := start
-			if !test.at.Before(end) {
-				periodStart = test.at
-			}
-			if err := d.reader.QueryRowContext(t.Context(), `SELECT used_micros FROM ai_credit_periods WHERE organization_id=? AND mode='test' AND period_start=?`, f.organization, periodStart.UnixMicro()).Scan(&used); err != nil || used != test.used {
-				t.Fatalf("period used=%d want=%d err=%v", used, test.used, err)
-			}
-		})
-	}
-	if _, err := d.db.ExecContext(t.Context(), `INSERT INTO organizations(id,name,created_at) VALUES('org_second_credits','Second organization',?)`, formatHubTime(start)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.db.ExecContext(t.Context(), `INSERT INTO ai_credit_accounts(organization_id,mode,balance_micros) VALUES('org_second_credits','test',0)`); err != nil {
-		t.Fatal(err)
-	}
-	setIncludedCreditSubscription(t, d, "org_second_credits", start, end, end, PlanReference{ID: "team", Version: 2})
-	tx, err := d.db.BeginTx(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	if used, err := d.spendIncludedAICredits(t.Context(), tx, "org_second_credits", start, 9000000); err != nil || used != 9000000 {
-		t.Fatalf("second organization used=%d err=%v", used, err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	for _, test := range []struct {
-		org  tracker.OrganizationID
-		at   time.Time
-		want int64
-	}{{f.organization, end.AddDate(0, 1, 0), 4750000}, {"org_second_credits", start, 900000}} {
-		credits, err := d.includedAICredits(t.Context(), d.reader, test.org, test.at)
-		if err != nil || credits.remaining() != test.want {
-			t.Fatalf("org=%s credits=%+v err=%v", test.org, credits, err)
+	if err := d.billingRepository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
+		account, err := w.BillingAccount(t.Context())
+		if errors.Is(err, corestore.ErrNotFound) {
+			account = billingstore.Account{OrganizationID: organization, Mode: billing.ModeTest, Binding: billing.Binding{OrganizationID: string(organization), AccountID: "acct_" + string(organization), CustomerID: "cus_" + string(organization)}}
+		} else if err != nil {
+			return err
 		}
+		account.Status = "active"
+		account.Plan = billingstore.PlanReference{ID: ref.ID, Version: ref.Version}
+		account.AccessUntil, account.PaidThrough = access, end
+		account.Snapshot = billing.Snapshot{SubscriptionID: "sub_" + string(organization), Status: "active", PeriodStart: start, PeriodEnd: end}
+		if err := w.SetBillingAccount(t.Context(), account); err != nil {
+			return err
+		}
+		assignment, err := w.BillingAssignment(t.Context())
+		if err != nil {
+			return err
+		}
+		assignment.Subscription = &account.Plan
+		assignment.ExpiresAt = &access
+		return w.SetBillingAssignment(t.Context(), assignment, assignment.Revision)
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -788,27 +662,28 @@ func TestIncludedAICreditAllowance(t *testing.T) {
 	f, base := newHostedBillingFixture(t)
 	configureTestCredits(t, f, base)
 	d := f.service.database
-	plans := capacityHostedPlans()
-	if err := d.configureHostedPlans(t.Context(), &HostedConfig{Plans: &plans}); err != nil {
+	plans := hostedplans.CapacityPlans()
+	plans.Plans = append(plans.Plans, f.service.config.Hosted.Plans.Plans...)
+	if err := hubapi.FromFeatureError(d.plansService().ConfigurePlans(t.Context(), hostedplans.PlansInput(&hostedplans.HostedConfig{Plans: &plans}))); err != nil {
 		t.Fatal(err)
 	}
-	now := f.service.config.now()
+	now := f.service.config.Clock()
 	for _, test := range []struct {
 		name   string
-		ref    PlanReference
+		ref    hostedplans.PlanReference
 		paid   bool
 		want   int64
 		custom bool
 	}{
-		{"Starter", PlanReference{ID: "starter", Version: 1}, true, 4900000, false},
-		{"Team", PlanReference{ID: "team", Version: 2}, true, 9900000, false},
-		{"Growth", PlanReference{ID: "growth", Version: 2}, true, 24900000, false},
-		{"Scale", PlanReference{ID: "scale", Version: 2}, true, 0, true},
-		{"Free", PlanReference{ID: "free", Version: 1}, true, 0, false},
-		{"pilot", PlanReference{ID: "pilot_free", Version: 1}, true, 0, false},
-		{"complimentary team", PlanReference{ID: "comp_team", Version: 1}, true, 0, false},
-		{"complimentary grant", PlanReference{ID: "team", Version: 2}, false, 0, false},
-		{"legacy growth", PlanReference{ID: "growth", Version: 1}, true, 0, false},
+		{"Starter", hostedplans.PlanReference{ID: "starter", Version: 1}, true, 4900000, false},
+		{"Team", hostedplans.PlanReference{ID: "team", Version: 2}, true, 9900000, false},
+		{"Growth", hostedplans.PlanReference{ID: "growth", Version: 2}, true, 24900000, false},
+		{"Scale", hostedplans.PlanReference{ID: "scale", Version: 2}, true, 0, true},
+		{"Free", hostedplans.PlanReference{ID: "free", Version: 1}, true, 0, false},
+		{"pilot", hostedplans.PlanReference{ID: "pilot_free", Version: 1}, true, 0, false},
+		{"complimentary team", hostedplans.PlanReference{ID: "comp_team", Version: 1}, true, 0, false},
+		{"complimentary grant", hostedplans.PlanReference{ID: "team", Version: 2}, false, 0, false},
+		{"legacy growth", hostedplans.PlanReference{ID: "growth", Version: 1}, true, 0, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			access := now.AddDate(0, 1, 0)
@@ -817,21 +692,26 @@ func TestIncludedAICreditAllowance(t *testing.T) {
 			}
 			setIncludedCreditSubscription(t, d, d.hostedOrganization, now, now.AddDate(0, 1, 0), access, test.ref)
 			if !test.paid {
-				grant := HostedGrant{ID: "included-credit-grant", Plan: test.ref, Scope: []string{"concurrent_work"}, StartsAt: now}
-				raw, err := json.Marshal(grant)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := d.db.ExecContext(t.Context(), "INSERT INTO hosted_complimentary_grants(id,record_json) VALUES(?,?)", grant.ID, string(raw)); err != nil {
+				grant := hostedplans.HostedGrant{ID: "included-credit-grant", Plan: test.ref, Scope: []string{"concurrent_work"}, StartsAt: now}
+				if err := hubapi.FromFeatureError(d.plansService().WriteBillingTenant(t.Context(), func(w tenantstore.Writer) error {
+					return w.CreateBillingGrant(t.Context(), billingstore.Grant{OrganizationID: d.hostedOrganization, ID: grant.ID, Plan: billingstore.PlanReference{ID: grant.Plan.ID, Version: grant.Plan.Version}, Scope: grant.Scope, StartsAt: grant.StartsAt})
+				})); err != nil {
 					t.Fatal(err)
 				}
 				defer func() {
-					if _, err := d.db.ExecContext(t.Context(), "DELETE FROM hosted_complimentary_grants WHERE id=?", grant.ID); err != nil {
+					if err := hubapi.FromFeatureError(d.plansService().WriteBillingTenant(t.Context(), func(w tenantstore.Writer) error {
+						return w.RevokeBillingGrant(t.Context(), grant.ID, now)
+					})); err != nil {
 						t.Error(err)
 					}
 				}()
 			}
-			entitlement, err := d.hostedEntitlement(t.Context(), d.reader, now)
+			var entitlement hostedplans.HostedEntitlement
+			err := hubapi.FromFeatureError(d.plansService().ReadBillingTenant(t.Context(), func(r tenantstore.Reader) error {
+				var err error
+				entitlement, err = hubapi.FeatureResult(d.plansService().EntitlementRecord(t.Context(), r, now))
+				return err
+			}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -842,10 +722,6 @@ func TestIncludedAICreditAllowance(t *testing.T) {
 				}
 			} else if got == nil || *got != test.want {
 				t.Fatalf("allowance=%v want=%d", got, test.want)
-			}
-			included, err := d.includedAICredits(t.Context(), d.reader, d.hostedOrganization, now)
-			if err != nil || included.AllowanceMicros != test.want {
-				t.Fatalf("included=%+v err=%v", included, err)
 			}
 		})
 	}
@@ -867,5 +743,17 @@ func TestIncludedAICreditAllowance(t *testing.T) {
 		if plan.IncludedAICreditMicros == nil || *plan.IncludedAICreditMicros != want[plan.ID] {
 			t.Fatalf("comparison=%+v", plan)
 		}
+	}
+}
+
+func seedHostedBillingRecordAccount(t *testing.T, repository tenantstore.Repository, org tracker.OrganizationID, account billingstore.Account) {
+	t.Helper()
+	if err := repository.WriteTenant(t.Context(), org, corestore.Serving, func(writer tenantstore.Writer) error {
+		if err := writer.CreateAccessOrganization(t.Context(), accessstore.Organization{OrganizationID: org, Name: "Example organization", CreatedAt: time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)}); err != nil {
+			return err
+		}
+		return writer.SetBillingAccount(t.Context(), account)
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

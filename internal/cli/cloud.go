@@ -20,17 +20,26 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/digitaldrywood/detent/internal/buildinfo"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/billing"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/cloudentry"
+	"github.com/digitaldrywood/detent/internal/cloudentry/platformstore"
 	connectorgithub "github.com/digitaldrywood/detent/internal/connector/github"
-	"github.com/digitaldrywood/detent/internal/hubserver"
 )
 
 type cloudFileConfig struct {
+	Storage struct {
+		Backend               string `yaml:"backend"`
+		PostgresDSNEnv        string `yaml:"postgres_dsn_env"`
+		MaxConnections        int    `yaml:"max_connections"`
+		ServingConnections    int    `yaml:"serving_connections"`
+		BackgroundConnections int    `yaml:"background_connections"`
+	} `yaml:"storage"`
+	TenantPostgres            *hubPostgresFileConfig    `yaml:"tenant_postgres"`
 	PublicURL                 string                    `yaml:"public_url"`
 	Listen                    string                    `yaml:"listen"`
 	StateDirectory            string                    `yaml:"state_directory"`
@@ -73,24 +82,27 @@ func (b *cloudBillingFileConfig) defaults() {
 }
 
 type cloudAllocationFileConfig struct {
-	TenantRoot               string                       `yaml:"tenant_root"`
-	SocketRoot               string                       `yaml:"socket_root"`
-	Binary                   string                       `yaml:"binary"`
-	MaxTenants               int                          `yaml:"max_tenants"`
-	MaxConcurrentProvisions  int                          `yaml:"max_concurrent_provisions"`
-	RetryLimit               int                          `yaml:"retry_limit"`
-	MinFreeDiskBytes         uint64                       `yaml:"min_free_disk_bytes"`
-	MinAvailableMemoryBytes  uint64                       `yaml:"min_available_memory_bytes"`
-	AllowedEmails            []string                     `yaml:"allowed_emails"`
-	AllowedDomains           []string                     `yaml:"allowed_domains"`
-	Entitlements             *hubserver.HostedPlansConfig `yaml:"entitlements"`
-	Billing                  *hostedBillingFileConfig     `yaml:"billing"`
-	EntitlementAdministrator string                       `yaml:"entitlement_administrator"`
-	EntitlementAdminTokenEnv string                       `yaml:"entitlement_admin_token_env"`
+	TenantRoot               string                         `yaml:"tenant_root"`
+	SocketRoot               string                         `yaml:"socket_root"`
+	Binary                   string                         `yaml:"binary"`
+	MaxTenants               int                            `yaml:"max_tenants"`
+	MaxConcurrentProvisions  int                            `yaml:"max_concurrent_provisions"`
+	RetryLimit               int                            `yaml:"retry_limit"`
+	MinFreeDiskBytes         uint64                         `yaml:"min_free_disk_bytes"`
+	MinAvailableMemoryBytes  uint64                         `yaml:"min_available_memory_bytes"`
+	AllowedEmails            []string                       `yaml:"allowed_emails"`
+	AllowedDomains           []string                       `yaml:"allowed_domains"`
+	Entitlements             *hostedplans.HostedPlansConfig `yaml:"entitlements"`
+	Billing                  *hostedBillingFileConfig       `yaml:"billing"`
+	EntitlementAdministrator string                         `yaml:"entitlement_administrator"`
+	EntitlementAdminTokenEnv string                         `yaml:"entitlement_admin_token_env"`
 }
 
 func tenantEnvironment(config cloudFileConfig, lookupEnv func(string) string) []string {
 	names := []string{config.WorkOS.APIKeyEnv}
+	if config.TenantPostgres != nil {
+		names = append(names, config.TenantPostgres.PasswordEnv)
+	}
 	for _, name := range []string{"DETENT_HUB_GITHUB_APP_ID", "DETENT_HUB_GITHUB_APP_PRIVATE_KEY", "DETENT_HUB_GITHUB_WEBHOOK_SECRET"} {
 		if lookupEnv(name) != "" {
 			names = append(names, name)
@@ -135,9 +147,10 @@ func tenantConfiguration(config cloudFileConfig) func(cloudentry.TenantSpec) ([]
 			Workspaces:               preserved.Workspaces,
 			EntitlementAdministrator: config.Allocation.EntitlementAdministrator, EntitlementAdminTokenEnv: config.Allocation.EntitlementAdminTokenEnv,
 			SharedEntry: &hostedSharedEntryFileConfig{Issuer: spec.Issuer, PublicKeys: []string{spec.PublicKey}, AllocationGeneration: spec.Organization.Generation},
+			Postgres:    config.TenantPostgres,
 		}
 		if spec.Organization.CheckoutPrice != "" {
-			tenant.Plans = hubserver.CheckoutHostedPlans(tenant.Plans)
+			tenant.Plans = hostedplans.CheckoutHostedPlans(tenant.Plans)
 		}
 		tenant.WorkOS.ClientID, tenant.WorkOS.APIKeyEnv, tenant.WorkOS.APIURL, tenant.WorkOS.IssuerURL = config.WorkOS.ClientID, config.WorkOS.APIKeyEnv, config.WorkOS.APIURL, config.WorkOS.IssuerURL
 		return yaml.Marshal(tenant)
@@ -188,7 +201,7 @@ func validateTenantConfiguration(config cloudFileConfig, key ed25519.PrivateKey,
 	}
 	tenant, err := parseHostedConfig(bytes.NewReader(raw), func(name string) string { return environment[name] })
 	if err == nil {
-		err = hubserver.ValidateHostedConfig(tenant)
+		err = hostedplans.ValidateHostedConfig(tenant)
 	}
 	if err != nil {
 		return fmt.Errorf("allocated tenant configuration is invalid; every tenant Hub would refuse to start: %w", err)
@@ -273,7 +286,27 @@ func readCloudConfig(path string, lookupEnv func(string) string) (cloudentry.Con
 			config.Allocation.Billing.Mode = billing.ModeTest
 		}
 	}
+	if config.Storage.MaxConnections == 0 && config.Storage.ServingConnections == 0 && config.Storage.BackgroundConnections == 0 {
+		config.Storage.MaxConnections = 6
+		config.Storage.ServingConnections = 4
+		config.Storage.BackgroundConnections = 1
+	}
+	if config.Storage.PostgresDSNEnv != "" && !validEnvName(config.Storage.PostgresDSNEnv) {
+		return cloudentry.Config{}, errors.New("entry PostgreSQL DSN environment variable name is invalid")
+	}
+	if config.TenantPostgres != nil && config.Storage.Backend != "postgres" {
+		return cloudentry.Config{}, errors.New("tenant PostgreSQL requires PostgreSQL platform storage")
+	}
+	if config.Allocation != nil && config.Storage.Backend == "postgres" && config.TenantPostgres == nil {
+		return cloudentry.Config{}, errors.New("PostgreSQL tenant runtime is required when allocating PostgreSQL tenants")
+	}
+	if config.TenantPostgres != nil {
+		if _, err := config.TenantPostgres.runtime(lookupEnv); err != nil {
+			return cloudentry.Config{}, err
+		}
+	}
 	result := cloudentry.Config{
+		Storage:                cloudentry.StorageConfig{Backend: config.Storage.Backend, PostgresDSN: lookupEnv(config.Storage.PostgresDSNEnv), Pool: platformstore.PoolConfig{MaxConnections: config.Storage.MaxConnections, ServingConnections: config.Storage.ServingConnections, BackgroundConnections: config.Storage.BackgroundConnections}},
 		LookupEnv:              lookupEnv,
 		GitHubUserClientID:     lookupEnv("DETENT_HUB_GITHUB_APP_CLIENT_ID"),
 		GitHubUserClientSecret: lookupEnv("DETENT_HUB_GITHUB_APP_CLIENT_SECRET"),
@@ -357,7 +390,7 @@ func readCloudConfig(path string, lookupEnv func(string) string) (cloudentry.Con
 	}
 	if config.Allocation != nil {
 		initial := config
-		result.ConfigureRuntime = func(update hubserver.HostedRuntimeUpdate) func(cloudentry.TenantSpec) ([]byte, error) {
+		result.ConfigureRuntime = func(update hostedplans.HostedRuntimeUpdate) func(cloudentry.TenantSpec) ([]byte, error) {
 			next := initial
 			allocation := *initial.Allocation
 			allocation.Entitlements = update.Plans
@@ -369,7 +402,7 @@ func readCloudConfig(path string, lookupEnv func(string) string) (cloudentry.Con
 			next.Allocation = &allocation
 			return tenantConfiguration(next)
 		}
-		result.Runtime = &hubserver.HostedRuntimeUpdate{Plans: config.Allocation.Entitlements}
+		result.Runtime = &hostedplans.HostedRuntimeUpdate{Plans: config.Allocation.Entitlements}
 		if config.Allocation.Billing != nil {
 			result.Runtime.Prices = config.Allocation.Billing.Prices
 		}
@@ -407,7 +440,7 @@ func newCloudCommand(opts options) *cobra.Command {
 		Long:    "Opt-in operator-hosted functionality: one shared public origin for sign-in, organization selection and authenticated routing to dedicated tenant Hubs. Self-hosted Detent never needs it.",
 		Args:    NoArgs,
 	}
-	cmd.AddCommand(newCloudServeCommand(lookupEnv, opts.build), newCloudRegistryCommand(), newCloudAssertionKeyCommand(lookupEnv))
+	cmd.AddCommand(newCloudServeCommand(lookupEnv, opts.build), newCloudAssertionKeyCommand(lookupEnv))
 	return cmd
 }
 
@@ -449,69 +482,6 @@ func newCloudServeCommand(lookupEnv func(string) string, build buildinfo.Info) *
 	if err := cmd.MarkFlagRequired("entry-config"); err != nil {
 		panic(err)
 	}
-	return cmd
-}
-
-func newCloudRegistryCommand() *cobra.Command {
-	var registryPath string
-	var organization cloudentry.Organization
-	var disabled bool
-	cmd := &cobra.Command{
-		Use:     "registry",
-		Short:   "Administer the stopped shared entry's organization registry",
-		Example: "detent cloud registry list --registry /var/lib/detent/cloud/registry.db",
-		Args:    NoArgs,
-	}
-	cmd.PersistentFlags().StringVar(&registryPath, "registry", "", "registry database (STATE_DIRECTORY/registry.db); the shared entry must be stopped")
-	add := &cobra.Command{
-		Use:          "register",
-		Short:        "Register or update an organization allocation idempotently",
-		Example:      "detent cloud registry register --registry /var/lib/detent/cloud/registry.db --organization org_example --provider-organization org_workos --name Example --endpoint unix:/run/detent/tenants/org_example.sock --generation 1",
-		Args:         NoArgs,
-		SilenceUsage: true,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			registry, err := cloudentry.OpenRegistry(cmd.Context(), registryPath)
-			if err != nil {
-				return err
-			}
-			if disabled {
-				organization.State = "disabled"
-			}
-			changed, registerErr := registry.Register(cmd.Context(), organization)
-			if err := errors.Join(registerErr, registry.Close()); err != nil {
-				return err
-			}
-			return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"organization": organization.ID, "changed": changed})
-		},
-	}
-	add.Flags().StringVar(&organization.ID, "organization", "", "immutable Detent organization ID (org_...)")
-	add.Flags().StringVar(&organization.ProviderID, "provider-organization", "", "WorkOS organization ID")
-	add.Flags().StringVar(&organization.Name, "name", "", "organization name shown in the chooser")
-	add.Flags().StringVar(&organization.Endpoint, "endpoint", "", "private tenant endpoint: unix:/absolute/socket in a directory private to the service user")
-	add.Flags().Int64Var(&organization.Generation, "generation", 0, "allocation generation matching the tenant's shared_entry configuration")
-	add.Flags().BoolVar(&disabled, "disabled", false, "register the organization without routing traffic to it")
-	list := &cobra.Command{
-		Use:          "list",
-		Short:        "List registered organizations",
-		Example:      "detent cloud registry list --registry /var/lib/detent/cloud/registry.db",
-		Args:         NoArgs,
-		SilenceUsage: true,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			registry, err := cloudentry.OpenRegistry(cmd.Context(), registryPath)
-			if err != nil {
-				return err
-			}
-			organizations, listErr := registry.List(cmd.Context())
-			if err := errors.Join(listErr, registry.Close()); err != nil {
-				return err
-			}
-			if organizations == nil {
-				organizations = []cloudentry.Organization{}
-			}
-			return json.NewEncoder(cmd.OutOrStdout()).Encode(organizations)
-		},
-	}
-	cmd.AddCommand(add, list)
 	return cmd
 }
 

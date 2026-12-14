@@ -57,9 +57,13 @@ func (s *Service) platformCreditAuthority(next echo.HandlerFunc) echo.HandlerFun
 		} else {
 			session, err := s.session(c)
 			if err != nil {
-				return c.NoContent(http.StatusUnauthorized)
+				return c.NoContent(entryAuthStatus(err, http.StatusUnauthorized))
 			}
-			if !s.entitlementAdministrator(ctx, session) || !s.csrfValid(c, session, "") {
+			administrator, err := s.readEntitlementAdministrator(ctx, session)
+			if err != nil {
+				return c.NoContent(http.StatusServiceUnavailable)
+			}
+			if !administrator || !s.csrfValid(c, session, "") {
 				return c.NoContent(http.StatusForbidden)
 			}
 			identity = operatortool.Identity{PrincipalID: session.Subject, OrganizationID: "account:" + session.Subject, CredentialID: session.Hash, SessionID: session.Hash}
@@ -79,7 +83,17 @@ func (a platformCredits) actor(ctx context.Context) (string, error) {
 		return id.PrincipalID, nil
 	}
 	session, err := s.currentAdministrationSession(ctx, id)
-	if err != nil || !s.entitlementAdministrator(ctx, session) {
+	if err != nil {
+		if entryAuthStatus(err, http.StatusForbidden) != http.StatusServiceUnavailable {
+			return "", operatortool.ErrAccessDenied
+		}
+		return "", err
+	}
+	administrator, err := s.readEntitlementAdministrator(ctx, session)
+	if err != nil {
+		return "", err
+	}
+	if !administrator {
 		return "", operatortool.ErrAccessDenied
 	}
 	return session.Email, nil
@@ -127,20 +141,9 @@ func (a platformCredits) adjust(ctx context.Context, input operatortool.Platform
 	if status != http.StatusOK {
 		return operatortool.Result{}, &platformCreditFailure{status: status, body: body}
 	}
-	event, err := json.Marshal(struct {
-		Kind   string `json:"kind"`
-		Key    string `json:"idempotency_key"`
-		Amount string `json:"amount_usd"`
-		Reason string `json:"reason"`
-	}{"ai_credits_adjusted", input.IdempotencyKey, input.AmountUSD, strings.TrimSpace(input.Reason)})
-	if err != nil {
-		return operatortool.Result{}, err
-	}
 	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	_, err = a.service.auth.store.db.ExecContext(recordCtx, `INSERT INTO audit(subject,organization_id,event,recorded_at)
- SELECT ?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM audit WHERE organization_id=? AND subject=?
- AND CASE WHEN json_valid(event) THEN json_extract(event,'$.kind')='ai_credits_adjusted' AND json_extract(event,'$.idempotency_key')=? ELSE 0 END)`, actor, organization.ID, string(event), formatTime(a.service.config.now()), organization.ID, actor, input.IdempotencyKey)
+	err = a.service.postgresCreditAudit(recordCtx, actor, organization.ID, input.IdempotencyKey, input.AmountUSD, strings.TrimSpace(input.Reason))
 	if err != nil {
 		return operatortool.Result{}, err
 	}

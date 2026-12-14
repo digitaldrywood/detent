@@ -2,18 +2,18 @@ package hubserver
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"net/http"
 	"slices"
-	"strconv"
-	"strings"
 
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/attachment"
-	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/entryauthority"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubcontent"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -21,7 +21,7 @@ type nativeArchiveContextKey struct{}
 
 type nativeArchiveRead struct {
 	service     *Service
-	scope       nativeScope
+	scope       hubscope.NativeScope
 	presign     bool
 	webResponse bool
 	descriptor  *tracker.ArchiveDescriptor
@@ -31,20 +31,14 @@ type nativeArchiveRead struct {
 	err         error
 }
 
-type nativeArchiveError struct {
-	Archive *tracker.ArchiveDescriptor `json:"archive"`
-}
-
-func (e *nativeArchiveError) Error() string { return "archive section " + e.Archive.Availability }
-
-func (s *Service) archiveContext(ctx context.Context, scope nativeScope, presign bool) context.Context {
+func (s *Service) archiveContext(ctx context.Context, scope hubscope.NativeScope, presign bool) context.Context {
 	if ctx.Value(nativeArchiveContextKey{}) != nil {
 		return ctx
 	}
 	return context.WithValue(ctx, nativeArchiveContextKey{}, &nativeArchiveRead{service: s, scope: scope, presign: presign})
 }
 
-func (s *Service) archiveRequestContext(c echo.Context, scope nativeScope) context.Context {
+func (s *Service) archiveRequestContext(c echo.Context, scope hubscope.NativeScope) context.Context {
 	ctx := s.archiveContext(c.Request().Context(), scope, c.QueryParam("archive_url") == "true")
 	if state, ok := ctx.Value(nativeArchiveContextKey{}).(*nativeArchiveRead); ok {
 		state.webResponse = c.Request().Header.Get("X-Detent-Archive-Read") == "1"
@@ -84,65 +78,38 @@ func nativeArchiveJSON(c echo.Context, status int, value any) error {
 	if err != nil {
 		return err
 	}
+	if result, ok := value.(tracker.NativeRuntimeEvidence); ok && len(raw) > 1<<20 {
+		if !c.QueryParams().Has("evidence_after") || c.QueryParam("evidence_after") != "" || result.Attempt == nil || len(result.Attempt.Evidence) == 0 {
+			return c.JSON(http.StatusUnprocessableEntity, hubapi.APIErrorResponse{Code: "invalid_request", Message: "Complete runtime input exceeds the 1048576-byte response limit"})
+		}
+		result.Attempt.Evidence = nil
+		result.Attempt.NextEvidenceAfter = "start"
+		if !slices.Contains(result.Attempt.Unavailable, "evidence") {
+			result.Attempt.Unavailable = append(result.Attempt.Unavailable, "evidence")
+		}
+		return nativeArchiveJSON(c, status, result)
+	}
 	return c.JSONBlob(status, raw)
 }
 
-func archiveQuery(ctx context.Context, query nativeQueryer, item, kind, subject string, sequence int64) (nativeQueryer, error) {
-	if explanationRead(ctx) {
-		return query, nil
-	}
-	state, ok := ctx.Value(nativeArchiveContextKey{}).(*nativeArchiveRead)
-	if !ok || kind == "history" && state.webResponse {
-		return query, nil
-	}
-	if _, ok := query.(*nativeArchiveQuery); ok {
-		return query, nil
-	}
-	section, found, err := state.resolve(ctx, query, item, kind, subject, sequence)
-	if err != nil || !found {
-		return query, err
-	}
-	return newNativeArchiveQuery(ctx, query, &section, subject, state.first, state.last)
-}
-
-func (r *nativeArchiveRead) resolve(ctx context.Context, query nativeQueryer, item, kind, subject string, sequence int64) (attachment.ArchiveSection, bool, error) {
+func (r *nativeArchiveRead) load(ctx context.Context, item, kind, subject string, sequence int64, id string, first, last int64, ref attachment.ArchiveReference) (attachment.ArchiveSection, bool, error) {
 	s, scope := r.service, r.scope
-	if _, _, err := readNativeIssue(ctx, query, scope, item); err != nil {
-		return attachment.ArchiveSection{}, false, err
-	}
-	var id string
-	var first, last int64
-	ref, err := scanNativeArchiveSection(query.QueryRowContext(ctx, `SELECT n.section_id,n.first_sequence,n.last_sequence,
-	coalesce(a.object_key,''),coalesce(a.sha256,''),coalesce(a.size,0),coalesce(a.uncompressed_size,0),coalesce(a.codec,''),coalesce(a.schema_version,0),coalesce(a.kind,''),coalesce(a.retention_class,'')
-FROM native_archive_sections n LEFT JOIN attachments a ON a.id=n.attachment_id AND a.organization_id=n.organization_id
-AND EXISTS (SELECT 1 FROM attachment_archive_references ar WHERE ar.attachment_id=a.id AND ar.organization_id=n.organization_id AND ar.project_id=n.project_id AND ar.work_item_id=n.work_item_id)
-WHERE n.organization_id=? AND n.project_id=? AND n.work_item_id=? AND n.kind=? AND n.subject_id=?
-AND (?=0 OR n.first_sequence<=?) ORDER BY n.first_sequence DESC LIMIT 1`, scope.organization, scope.project, item, kind, subject, sequence, sequence), &id, &first, &last)
-	if errors.Is(err, sql.ErrNoRows) {
-		return attachment.ArchiveSection{}, false, nil
-	}
-	if err != nil {
-		return attachment.ArchiveSection{}, false, err
-	}
-	if (kind == "revision" || kind == "history") && sequence > last {
-		return attachment.ArchiveSection{}, false, nil
-	}
 	if r.descriptor != nil {
-		if r.section == nil || r.section.SectionID != id || r.section.WorkItemID != item || r.section.ProjectID != string(scope.project) || r.section.OrganizationID != string(scope.organization) || r.descriptor.SHA256 != ref.SHA256 {
+		if r.section == nil || r.section.SectionID != id || r.section.WorkItemID != item || r.section.ProjectID != string(scope.Project) || r.section.OrganizationID != string(scope.Organization) || r.descriptor.SHA256 != ref.SHA256 {
 			if r.err != nil {
 				return attachment.ArchiveSection{}, false, r.err
 			}
-			return attachment.ArchiveSection{}, false, &nativeArchiveError{Archive: &tracker.ArchiveDescriptor{Availability: "section_required", SectionIDs: []string{id}}}
+			return attachment.ArchiveSection{}, false, &hubapi.NativeArchiveError{Archive: &tracker.ArchiveDescriptor{Availability: "section_required", SectionIDs: []string{id}}}
 		}
 		return *r.section, true, r.err
 	}
 	r.descriptor = &tracker.ArchiveDescriptor{Availability: "unavailable", SectionIDs: []string{id}, SHA256: ref.SHA256}
 	fail := func(availability string) (attachment.ArchiveSection, bool, error) {
 		r.descriptor.Availability = availability
-		r.err = &nativeArchiveError{Archive: r.descriptor}
+		r.err = &hubapi.NativeArchiveError{Archive: r.descriptor}
 		return attachment.ArchiveSection{}, false, r.err
 	}
-	if ref.Validate(string(scope.organization)) != nil || ref.UncompressedSize > attachment.MaxSectionBytes || ref.SchemaVersion != 1 || id == "" || (sequence > 0 && kind != "conversation" && sequence > last) {
+	if ref.Validate(string(scope.Organization)) != nil || ref.UncompressedSize > attachment.MaxSectionBytes || ref.SchemaVersion != 1 || id == "" || (sequence > 0 && kind != "conversation" && sequence > last) {
 		return fail("invalid")
 	}
 	reader := s.config.ArchiveReader
@@ -152,15 +119,22 @@ AND (?=0 OR n.first_sequence<=?) ORDER BY n.first_sequence DESC LIMIT 1`, scope.
 	if reader == nil {
 		return fail("unavailable")
 	}
-	unrestricted := scope.credential.Scope == apiScopeAdmin && !scope.credential.NativeOnly && scope.credential.Hosted == nil
-	unrestricted = unrestricted || scope.credential.Hosted != nil && scope.credential.EntryKey == nil && scope.credential.HostedKeyScope == "" && (scope.credential.HostedRole == "owner" || scope.credential.HostedRole == "admin")
+	unrestricted := scope.Credential.Scope == hubapi.APIScopeAdmin && !scope.Credential.NativeOnly && scope.Credential.Hosted == nil
+	unrestricted = unrestricted || scope.Credential.Hosted != nil && scope.Credential.EntryKey == nil && scope.Credential.HostedKeyScope == "" && (scope.Credential.HostedRole == "owner" || scope.Credential.HostedRole == "admin")
 	presign := r.presign && unrestricted
-	response, err := reader(ctx, ref, presign)
+	response, err := hubcontent.ReadRuntimeObject(ctx, hubcontent.NativeRuntimeObjectKey{Kind: "archive", Organization: string(scope.Organization), Reference: ref, Presign: presign}, func() (entryauthority.ArchiveResponse, error) {
+		return reader(ctx, ref, presign)
+	})
+	var hydration *hubcontent.NativeRuntimeHydration
+	if errors.As(err, &hydration) {
+		r.descriptor = nil
+		return attachment.ArchiveSection{}, false, err
+	}
 	if err != nil {
 		return fail("unavailable")
 	}
-	section, err := attachment.DecodeArchiveSection(string(scope.organization), ref, response.Data)
-	if err != nil || section.ProjectID != string(scope.project) || section.WorkItemID != item || section.SectionID != id {
+	section, err := attachment.DecodeArchiveSection(string(scope.Organization), ref, response.Data)
+	if err != nil || section.ProjectID != string(scope.Project) || section.WorkItemID != item || section.SectionID != id {
 		return fail("invalid")
 	}
 	if err := validateNativeArchiveSection(section, kind, subject, first, last); err != nil {
@@ -170,16 +144,10 @@ AND (?=0 OR n.first_sequence<=?) ORDER BY n.first_sequence DESC LIMIT 1`, scope.
 	r.first = first
 	r.last = last
 	r.descriptor.Availability = "available"
-	if presign && response.Access != nil && response.Access.ArchiveReference == ref && response.Access.ExpiresAt.After(s.config.now()) && !response.Access.ExpiresAt.After(s.config.now().Add(attachment.ArchiveReadLifetime)) {
+	if presign && response.Access != nil && response.Access.ArchiveReference == ref && response.Access.ExpiresAt.After(s.config.Clock()) && !response.Access.ExpiresAt.After(s.config.Clock().Add(attachment.ArchiveReadLifetime)) {
 		r.descriptor.URL, r.descriptor.ExpiresAt = response.Access.URL, &response.Access.ExpiresAt
 	}
 	return *r.section, true, nil
-}
-
-func scanNativeArchiveSection(row interface{ Scan(...any) error }, id *string, first, last *int64) (attachment.ArchiveReference, error) {
-	var ref attachment.ArchiveReference
-	err := row.Scan(id, first, last, &ref.Key, &ref.SHA256, &ref.CompressedSize, &ref.UncompressedSize, &ref.Codec, &ref.SchemaVersion, &ref.Kind, &ref.Retention)
-	return ref, err
 }
 
 func nativeArchiveTables(kind string) []string {
@@ -296,213 +264,4 @@ func validateNativeArchiveSection(section attachment.ArchiveSection, kind, subje
 		}
 	}
 	return nil
-}
-
-type nativeArchiveQuery struct {
-	nativeQueryer
-	ctes   string
-	values []any
-}
-
-func nativeArchiveColumns(ctx context.Context, query nativeQueryer, table string) ([]string, []int, error) {
-	rows, err := query.QueryContext(ctx, "PRAGMA table_xinfo("+table+")")
-	if err != nil {
-		return nil, nil, err
-	}
-	defer rows.Close()
-	columns := []string{"rowid"}
-	var primaryColumns []int
-	for rows.Next() {
-		var index, notNull, primary, hidden int
-		var name, kind string
-		var defaultValue sql.NullString
-		if err := rows.Scan(&index, &name, &kind, &notNull, &defaultValue, &primary, &hidden); err != nil {
-			return nil, nil, err
-		}
-		columns = append(columns, name)
-		if primary > 0 {
-			primaryColumns = append(primaryColumns, len(columns)-1)
-		}
-	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return nil, nil, err
-	}
-	return columns, primaryColumns, nil
-}
-
-func newNativeArchiveQuery(ctx context.Context, query nativeQueryer, section *attachment.ArchiveSection, subject string, first, last int64) (*nativeArchiveQuery, error) {
-	result := &nativeArchiveQuery{nativeQueryer: query}
-	var ctes []string
-	for _, table := range section.Tables {
-		columns, primaryColumns, err := nativeArchiveColumns(ctx, query, table.Name)
-		if err != nil {
-			return nil, err
-		}
-		flat := make([]json.RawMessage, 0, len(table.Rows)*len(columns))
-		for _, column := range table.Columns {
-			if !slices.Contains(columns, column) {
-				return nil, attachment.ErrInvalid
-			}
-		}
-		indexes := make([]int, len(columns))
-		for i, column := range columns {
-			indexes[i] = slices.Index(table.Columns, column)
-			if indexes[i] < 0 && !archiveProjectionColumn(table.Name, column) {
-				return nil, &nativeArchiveError{Archive: &tracker.ArchiveDescriptor{Availability: "incompatible", SectionIDs: []string{section.SectionID}}}
-			}
-		}
-		for _, row := range table.Rows {
-			if len(row) != len(table.Columns) {
-				return nil, attachment.ErrInvalid
-			}
-			for _, index := range indexes {
-				if index < 0 {
-					flat = append(flat, json.RawMessage("null"))
-				} else {
-					flat = append(flat, row[index])
-				}
-			}
-		}
-
-		var projection []string
-		width := strconv.Itoa(len(columns))
-		for index := range columns {
-			projection = append(projection, "max(CASE WHEN key%"+width+"="+strconv.Itoa(index)+" THEN atom END)")
-		}
-		quoted := make([]string, len(columns))
-		liveProjection := make([]string, len(columns))
-		for i, column := range columns {
-			quoted[i] = `"` + strings.ReplaceAll(column, `"`, `""`) + `"`
-			liveProjection[i] = "live." + quoted[i]
-		}
-		raw, err := json.Marshal(flat)
-		if err != nil {
-			return nil, err
-		}
-		name := table.Name
-		if len(primaryColumns) == 0 {
-			return nil, attachment.ErrInvalid
-		}
-		var liveIdentity, archivedIdentity []string
-		for _, index := range primaryColumns {
-			liveIdentity = append(liveIdentity, "live."+quoted[index])
-			archivedIdentity = append(archivedIdentity, quoted[index])
-		}
-		result.values = append(result.values, string(raw))
-		conditions := []string{"(" + strings.Join(liveIdentity, ",") + ") NOT IN (SELECT " + strings.Join(archivedIdentity, ",") + " FROM archive_" + name + ")"}
-		for _, field := range []struct{ column, value string }{
-			{"organization_id", section.OrganizationID},
-			{"project_id", section.ProjectID},
-			{"work_item_id", section.WorkItemID},
-		} {
-			if slices.Contains(columns, field.column) {
-				conditions = append(conditions, "live."+field.column+"=?")
-				result.values = append(result.values, field.value)
-			}
-		}
-		var subjectColumn string
-		switch name {
-		case "native_attempts":
-			subjectColumn = "id"
-		case "native_attempt_events", "attempt_diffs":
-			subjectColumn = "attempt_id"
-		case "change_versions", "change_evidence":
-			subjectColumn = "change_id"
-		case "collaboration_versions":
-			subjectColumn = "record_id"
-		case "conversation_messages", "conversation_events":
-			subjectColumn = "conversation_id"
-		case "collaboration_events":
-			subjectColumn = "work_item_id"
-		case "attempt_diff_files":
-			conditions = append(conditions, "live.diff_id IN (SELECT id FROM main.attempt_diffs WHERE organization_id=? AND project_id=? AND work_item_id=? AND attempt_id=?)")
-			result.values = append(result.values, section.OrganizationID, section.ProjectID, section.WorkItemID, subject)
-		default:
-			return nil, attachment.ErrInvalid
-		}
-		if subjectColumn != "" {
-			conditions = append(conditions, "live."+subjectColumn+"=?")
-			result.values = append(result.values, subject)
-		}
-		if name == "conversation_messages" && first > 0 {
-			conditions = append(conditions, "live.seq>=?")
-			result.values = append(result.values, first)
-		}
-		if name == "collaboration_events" && last > 0 {
-			var next sql.NullInt64
-			if err := query.QueryRowContext(ctx, `SELECT min(first_sequence) FROM native_archive_sections WHERE organization_id=? AND project_id=? AND work_item_id=? AND kind='history' AND subject_id=? AND first_sequence>?`, section.OrganizationID, section.ProjectID, section.WorkItemID, subject, last).Scan(&next); err != nil {
-				return nil, err
-			}
-			conditions = append(conditions, "live.sequence>=?")
-			result.values = append(result.values, first)
-			if next.Valid {
-				conditions = append(conditions, "live.sequence<?")
-				result.values = append(result.values, next.Int64)
-			}
-		}
-		ctes = append(ctes, fmt.Sprintf(`archive_%s(%s) AS MATERIALIZED (SELECT %s FROM json_each(?) GROUP BY CAST(key/%s AS INTEGER)),
-%s AS NOT MATERIALIZED (SELECT * FROM archive_%s UNION ALL SELECT %s FROM main.%s AS live WHERE %s)`, name, strings.Join(quoted, ","), strings.Join(projection, ","), width, name, name, strings.Join(liveProjection, ","), name, strings.Join(conditions, " AND ")))
-	}
-	result.ctes = strings.Join(ctes, ",")
-	return result, nil
-}
-
-func (q *nativeArchiveQuery) statement(statement string, args []any) (string, []any) {
-	if q.ctes == "" {
-		return statement, args
-	}
-	statement = strings.TrimSpace(statement)
-	if len(statement) >= 5 && strings.EqualFold(statement[:5], "WITH ") {
-		statement = statement[5:]
-		return "WITH " + q.ctes + "," + statement, append(slices.Clone(q.values), args...)
-	}
-	return "WITH " + q.ctes + " " + statement, append(slices.Clone(q.values), args...)
-}
-
-func (q *nativeArchiveQuery) QueryContext(ctx context.Context, statement string, args ...any) (*sql.Rows, error) {
-	statement, args = q.statement(statement, args)
-	return q.nativeQueryer.QueryContext(ctx, statement, args...)
-}
-
-func (q *nativeArchiveQuery) QueryRowContext(ctx context.Context, statement string, args ...any) *sql.Row {
-	statement, args = q.statement(statement, args)
-	return q.nativeQueryer.QueryRowContext(ctx, statement, args...)
-}
-
-func nativeArchiveReadError(err error) *operatortool.RequestError {
-	var unavailable *nativeArchiveError
-	if !errors.As(err, &unavailable) {
-		return nil
-	}
-	return &operatortool.RequestError{Code: "archive_" + unavailable.Archive.Availability, Message: unavailable.Error(), Archive: unavailable.Archive}
-}
-
-func archiveConversationQuery(ctx context.Context, query nativeQueryer, id string, before int64) (nativeQueryer, error) {
-	state, ok := ctx.Value(nativeArchiveContextKey{}).(*nativeArchiveRead)
-	if !ok {
-		return query, nil
-	}
-	record, err := state.service.conversations.loadConversation(ctx, query, state.scope, id)
-	if err != nil {
-		return nil, err
-	}
-	if record.WorkItemID == "" || record.Visibility != "shared" {
-		return query, nil
-	}
-	if before == 1 {
-		return query, nil
-	}
-	if before > 0 {
-		before--
-	}
-	return archiveQuery(ctx, query, record.WorkItemID, "conversation", id, before)
-}
-
-func archiveProjectionColumn(table, column string) bool {
-	switch table {
-	case "collaboration_events":
-		return slices.Contains([]string{"archive_operation", "archive_from_state", "archive_to_state", "archive_attempt_id", "archive_outcome", "archive_landed_commit"}, column)
-	default:
-		return false
-	}
 }

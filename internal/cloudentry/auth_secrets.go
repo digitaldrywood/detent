@@ -70,6 +70,7 @@ func (a *authStore) resealToken(purpose, binding, value string) (string, error) 
 
 func (s *Service) startAuthReseal(parent context.Context) {
 	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
+	ctx = entryBackground(ctx)
 	s.stopAuthReseal = cancel
 	s.authResealDone = make(chan struct{})
 	go func() {
@@ -87,7 +88,7 @@ func (s *Service) resealAuthorizations(ctx context.Context) error {
 	var after string
 	for {
 		var item authorization
-		err := s.auth.store.reader.QueryRowContext(ctx, `SELECT binding,access_token,refresh_token FROM authorizations WHERE binding>? AND revoked_at IS NULL AND (access_token<>'' OR refresh_token<>'') ORDER BY binding LIMIT 1`, after).Scan(&item.Binding, &item.sealedAccess, &item.sealedRefresh)
+		err := s.auth.store.reader.QueryRowContext(ctx, `SELECT binding,access_token,refresh_token FROM platform.authorizations WHERE binding>$1 AND revoked_at IS NULL AND (access_token<>'' OR refresh_token<>'') ORDER BY binding LIMIT 1`, after).Scan(&item.Binding, &item.sealedAccess, &item.sealedRefresh)
 		if errors.Is(err, sql.ErrNoRows) {
 			return s.resealGitHubConnections(ctx)
 		}
@@ -97,7 +98,7 @@ func (s *Service) resealAuthorizations(ctx context.Context) error {
 		after = item.Binding
 		if err := s.auth.resealAuthorization(ctx, item); err != nil && ctx.Err() == nil {
 			hash := sha256.Sum256([]byte(item.Binding))
-			s.config.Logger.ErrorContext(ctx, "reseal authorization failed", "error", errNoSession, "binding_hash", hex.EncodeToString(hash[:6]))
+			s.config.Logger.ErrorContext(ctx, "reseal authorization failed", "error", ErrNoSession, "binding_hash", hex.EncodeToString(hash[:6]))
 		}
 	}
 }
@@ -114,7 +115,7 @@ func (a *authStore) resealAuthorization(ctx context.Context, item authorization)
 	if access == item.sealedAccess && refresh == item.sealedRefresh {
 		return nil
 	}
-	_, err = a.store.db.ExecContext(ctx, `UPDATE authorizations SET access_token=?,refresh_token=? WHERE binding=? AND access_token=? AND refresh_token=? AND revoked_at IS NULL`, access, refresh, item.Binding, item.sealedAccess, item.sealedRefresh)
+	_, err = a.store.db.ExecContext(ctx, `UPDATE platform.authorizations SET access_token=$1,refresh_token=$2 WHERE binding=$3 AND access_token=$4 AND refresh_token=$5 AND revoked_at IS NULL`, access, refresh, item.Binding, item.sealedAccess, item.sealedRefresh)
 	return err
 }
 
@@ -122,7 +123,7 @@ func (s *Service) resealGitHubConnections(ctx context.Context) error {
 	var after string
 	for {
 		var owner, sealed string
-		err := s.auth.store.reader.QueryRowContext(ctx, `SELECT owner_subject,access_token FROM github_user_connections WHERE owner_subject>? AND revoked_at IS NULL AND access_token<>'' ORDER BY owner_subject LIMIT 1`, after).Scan(&owner, &sealed)
+		err := s.auth.store.reader.QueryRowContext(ctx, `SELECT owner_subject,access_token FROM platform.github_user_connections WHERE owner_subject>$1 AND revoked_at IS NULL AND access_token<>'' ORDER BY owner_subject LIMIT 1`, after).Scan(&owner, &sealed)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -132,10 +133,10 @@ func (s *Service) resealGitHubConnections(ctx context.Context) error {
 		after = owner
 		resealed, err := s.auth.resealToken("github-user-access", owner, sealed)
 		if err != nil {
-			return errNoSession
+			return ErrNoSession
 		}
 		if sealed != resealed {
-			if _, err := s.auth.store.db.ExecContext(ctx, `UPDATE github_user_connections SET access_token=? WHERE owner_subject=? AND access_token=? AND revoked_at IS NULL`, resealed, owner, sealed); err != nil {
+			if _, err := s.auth.store.db.ExecContext(ctx, `UPDATE platform.github_user_connections SET access_token=$1 WHERE owner_subject=$2 AND access_token=$3 AND revoked_at IS NULL`, resealed, owner, sealed); err != nil {
 				return err
 			}
 		}

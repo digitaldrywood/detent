@@ -3,11 +3,24 @@ package tracker
 import (
 	"slices"
 	"strings"
+	"time"
 )
 
 type PublicationRejection struct {
-	Category string `json:"category"`
-	Field    string `json:"field,omitempty"`
+	Category string        `json:"category"`
+	Field    string        `json:"field,omitempty"`
+	Overlap  *UsageOverlap `json:"overlap,omitempty"`
+}
+
+// UsageOverlap names the provider, model and the two usage periods the Hub
+// refused to record as separate sources.
+type UsageOverlap struct {
+	Provider         string    `json:"provider"`
+	Model            string    `json:"model"`
+	PeriodStart      time.Time `json:"period_start"`
+	PeriodEnd        time.Time `json:"period_end"`
+	OtherPeriodStart time.Time `json:"other_period_start,omitzero"`
+	OtherPeriodEnd   time.Time `json:"other_period_end,omitzero"`
 }
 
 func (r PublicationRejection) Valid() bool {
@@ -21,7 +34,7 @@ func (r PublicationRejection) Valid() bool {
 	case "runtime_validation":
 		return slices.Contains([]string{"data.runtime", "data.runtime.worker_launch", "data.runtime.pipeline", "data.runtime.validation", "data.runtime.completion", "data.runtime.phases", "data.runtime.identity", "data.runtime.activity", "data.runtime.landing", "data.runtime.rest", "data.runtime.github"}, r.Field)
 	case "execution_validation":
-		return slices.Contains([]string{"data", "data.runtime.worker_launch.policy_id", "data.terminal_failure", "data.finalization", "data.evidence", "data.completion_body", "data.disposition", "data.identity", "data.handoff"}, r.Field)
+		return slices.Contains([]string{"data", "data.sequence", "data.runtime.worker_launch.policy_id", "data.terminal_failure", "data.finalization", "data.evidence", "data.completion_body", "data.disposition", "data.identity", "data.handoff"}, r.Field)
 	case "usage_validation":
 		return r.Field == "data.usage"
 	case "owner_validation":

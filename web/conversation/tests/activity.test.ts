@@ -47,9 +47,9 @@ describe("activity read", () => {
       signals.push(init?.signal);
       return Response.json(url.endsWith("/fleet") ? fleet : report);
     } });
-    const got = await api.activity({ project_id: "prj_fixture", runner_id: "runner/fixture", limit: 2 }, controller.signal);
+    const got = await api.activity({ project_id: "prj_fixture", runner_id: "runner/fixture", limit: 2, view: "issues" }, controller.signal);
     expect(got).toEqual(report);
-    expect(requests).toEqual(["/api/v2/organizations/org_fixture/activity?project_id=prj_fixture&runner_id=runner%2Ffixture&limit=2"]);
+    expect(requests).toEqual(["/api/v2/organizations/org_fixture/activity?project_id=prj_fixture&runner_id=runner%2Ffixture&limit=2&view=issues"]);
     expect(signals).toEqual([controller.signal]);
     await api.fleet(controller.signal);
     expect(signals).toEqual([controller.signal, controller.signal]);

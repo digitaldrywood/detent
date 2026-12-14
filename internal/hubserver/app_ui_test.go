@@ -1,13 +1,14 @@
 package hubserver
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,6 +19,17 @@ import (
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspacesession"
@@ -29,17 +41,15 @@ func appShellWant(base, signIn string) string {
 	return `<!doctype html><html><head><meta name="detent-base-path" content="` + base + `"><meta name="detent-sign-in-path" content="` + signIn + `"><link rel="icon" href="` + base + `/static/app/conversation/favicon.svg"><script type="module" crossorigin src="` + base + `/static/app/conversation/app.js"></script><link rel="stylesheet" crossorigin href="` + base + `/static/app/conversation/app.css"></head><body><div id="root"></div></body></html>`
 }
 
-func useAppClientFS(t *testing.T, fsys fs.FS) {
-	t.Helper()
-	restore := conversationClientFS
-	conversationClientFS = fsys
-	t.Cleanup(func() { conversationClientFS = restore })
+func withAppClientFS(fsys fs.FS) func(*Config) {
+	return func(cfg *Config) { cfg.StaticFS = fsys }
 }
 
 func appClientBundle() fstest.MapFS {
 	return fstest.MapFS{
-		conversationClientShell: &fstest.MapFile{Data: []byte(appShellTestBody)},
-		conversationClientEntry: &fstest.MapFile{Data: []byte("console.log(1)")},
+		conversationClientShell:      &fstest.MapFile{Data: []byte(appShellTestBody)},
+		conversationClientEntry:      &fstest.MapFile{Data: []byte("console.log(1)")},
+		"fonts/Geist-Variable.woff2": &fstest.MapFile{Data: []byte("example-font")},
 	}
 }
 
@@ -57,10 +67,14 @@ func (f *browserHostedFixture) appRequest(t *testing.T, account, method, path st
 }
 
 func TestAppShellServing(t *testing.T) {
-	useAppClientFS(t, appClientBundle())
-	f := newBrowserHostedFixture(t, true)
+	t.Parallel()
+	f := newPostgresBrowserHostedOrganizationFixture(t, true, "org_browser_preview", withAppClientFS(appClientBundle()))
 	var projectSlug string
-	if err := f.service.database.reader.QueryRowContext(t.Context(), "SELECT slug FROM projects WHERE id=?", f.project).Scan(&projectSlug); err != nil {
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), tracker.OrganizationID(f.service.config.Hosted.OrganizationID), corestore.Serving, func(r tenantstore.Reader) error {
+		project, err := r.ProjectRecord(t.Context(), tracker.ProjectID(f.project))
+		projectSlug = project.Core.Slug
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	for _, test := range []struct {
@@ -79,9 +93,13 @@ func TestAppShellServing(t *testing.T) {
 		{name: "organization members", account: "owner", path: "/organization/members", status: http.StatusOK, shell: true},
 		{name: "settings", account: "owner", path: "/settings/integration", status: http.StatusOK, shell: true},
 		{name: "activity", account: "owner", path: "/activity", status: http.StatusOK, shell: true},
+		{name: "thread", account: "owner", path: "/threads/th_any", status: http.StatusOK, shell: true},
 		{name: "fleet", account: "owner", path: "/fleet", status: http.StatusOK, shell: true},
 		{name: "diagnostics", account: "viewer", path: "/diagnostics", status: http.StatusOK, shell: true},
 		{name: "chat", account: "owner", path: "/chat", status: http.StatusOK, shell: true},
+		{name: "reporter landing", account: "owner", path: "/reporter", status: http.StatusOK, shell: true},
+		{name: "my issues", account: "owner", path: "/my-issues", status: http.StatusOK, shell: true},
+		{name: "connect ai", account: "owner", path: "/connect-ai", status: http.StatusOK, shell: true},
 		{name: "viewer", account: "viewer", path: "/work", status: http.StatusOK, shell: true},
 		{name: "head", account: "owner", method: http.MethodHead, path: "/work", status: http.StatusOK, shell: true},
 		{name: "root", account: "owner", path: "/", status: http.StatusOK, shell: true},
@@ -95,7 +113,7 @@ func TestAppShellServing(t *testing.T) {
 		{name: "project issue change", account: "owner", path: "/projects/" + f.project + "/issues/wi_any/changes/chg_any", status: http.StatusNotFound},
 		{name: "project changes", account: "owner", path: "/projects/" + f.project + "/changes", status: http.StatusOK, shell: true},
 		{name: "unknown project", account: "owner", path: "/projects/prj_any", status: http.StatusNotFound},
-		{name: "ungranted project events stay with the hub", account: "viewer", path: "/projects/prj_any/events", status: http.StatusForbidden},
+		{name: "ungranted project events stay with the hub", account: "viewer", path: "/projects/prj_any/events", status: http.StatusNotFound},
 		{name: "anonymous project", path: "/projects/prj_any", status: http.StatusSeeOther, location: "/login"},
 		{name: "templ organization keeps its page", account: "owner", path: "/organization", status: http.StatusOK},
 		{name: "staff root keeps the organization page", account: "staff", path: "/", status: http.StatusOK},
@@ -145,10 +163,10 @@ func TestAppShellServing(t *testing.T) {
 		})
 	}
 	t.Run("missing client bundle", func(t *testing.T) {
-		useAppClientFS(t, fstest.MapFS{})
+		f.service.config.StaticFS = fstest.MapFS{}
 		response := f.appRequest(t, "owner", http.MethodGet, "/work")
 		browserHostedStatus(t, response, http.StatusServiceUnavailable)
-		var failure apiErrorResponse
+		var failure hubapi.APIErrorResponse
 		decodeHubResponse(t, response, &failure)
 		if failure.Code != "client_unavailable" {
 			t.Fatalf("code = %q", failure.Code)
@@ -181,8 +199,8 @@ func TestConversationClientShellFor(t *testing.T) {
 }
 
 func TestAppSharedEntry(t *testing.T) {
-	useAppClientFS(t, appClientBundle())
-	f := newHostedSharedFixture(t)
+	t.Parallel()
+	f := newOperatorSharedFixture(t, withAppClientFS(appClientBundle())).shared
 	owner := f.member(t, "owner", "owner", "write")
 	member := f.member(t, "member", "member", "write")
 	viewer := f.member(t, "viewer", "viewer", "read")
@@ -203,21 +221,25 @@ func TestAppSharedEntry(t *testing.T) {
 		location    string
 		shell       bool
 		contentType string
+		body        string
 	}{
 		{name: "revoked work", user: &revoked, target: prefix + "/work", status: http.StatusSeeOther, location: "/organizations?switch=1"},
 		{name: "revoked chat", user: &revoked, target: prefix + "/chat/c/conv_1", status: http.StatusSeeOther, location: "/organizations?switch=1"},
-		{name: "work", user: &owner, target: prefix + "/work", status: http.StatusPermanentRedirect, location: "/local-organization/work"},
-		{name: "chat", user: &owner, target: prefix + "/chat?view=all", status: http.StatusPermanentRedirect, location: "/local-organization/chat?view=all"},
-		{name: "viewer settings", user: &viewer, target: prefix + "/settings/general", status: http.StatusPermanentRedirect, location: "/local-organization/settings/general"},
+		{name: "work", user: &owner, target: prefix + "/work", status: http.StatusPermanentRedirect, location: "/org-security/work"},
+		{name: "chat", user: &owner, target: prefix + "/chat?view=all", status: http.StatusPermanentRedirect, location: "/org-security/chat?view=all"},
+		{name: "viewer settings", user: &viewer, target: prefix + "/settings/general", status: http.StatusPermanentRedirect, location: "/org-security/settings/general"},
 		{name: "unscoped client route", user: &owner, target: "/work", status: http.StatusNotFound},
 		{name: "unscoped bootstrap", user: &owner, target: "/app/bootstrap", status: http.StatusNotFound},
 		{name: "unscoped static", user: &owner, target: "/static/app/conversation/app.js", status: http.StatusNotFound},
-		{name: "scoped font", user: &owner, target: prefix + "/static/fonts/Geist-Variable.woff2", status: http.StatusOK, contentType: "font/woff2"},
+		{name: "scoped font", user: &owner, target: prefix + "/static/fonts/Geist-Variable.woff2", status: http.StatusOK, contentType: "font/woff2", body: "example-font"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			response := f.serve(t, hostedSharedRequest{user: test.user, target: test.target})
 			if response.Code != test.status {
 				t.Fatalf("status = %d, want %d: %s", response.Code, test.status, response.Body.String())
+			}
+			if test.body != "" && response.Body.String() != test.body {
+				t.Fatalf("body = %q, want %q", response.Body.String(), test.body)
 			}
 			if got := response.Header().Get("Location"); got != test.location {
 				t.Fatalf("location = %q, want %q", got, test.location)
@@ -288,8 +310,12 @@ func TestAppSharedEntry(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			grants := `[{"project_id":"` + string(f.project) + `","write":true,"runner":false}]`
-			if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO hosted_invitations(id,email,organization_id,role,created_at,expires_at,grants_json) VALUES (?,?,'org_security','admin',?,?,?)", id, email, formatHubTime(now), now.Add(time.Hour).Format(time.RFC3339), grants); err != nil {
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), "org_security", corestore.Serving, func(w tenantstore.Writer) error {
+				if err := w.CreateAccessInvitation(t.Context(), accessstore.Invitation{OrganizationID: "org_security", ID: id, Email: email, Role: "admin", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+					return err
+				}
+				return w.CreateAccessInvitationGrant(t.Context(), accessstore.InvitationGrant{OrganizationID: "org_security", InvitationID: id, ProjectID: f.project, CanWrite: true})
+			}); err != nil {
 				t.Fatal(err)
 			}
 			response := f.serve(t, hostedSharedRequest{user: &joiner, target: prefix + "/app/bootstrap"})
@@ -297,10 +323,20 @@ func TestAppSharedEntry(t *testing.T) {
 				t.Fatalf("status = %d, want %d: %s", response.Code, test.status, response.Body.String())
 			}
 			var members, accepted int
-			if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM hosted_members WHERE user_id = ? AND active = 1 AND role = 'admin'", subject).Scan(&members); err != nil {
-				t.Fatal(err)
-			}
-			if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM hosted_invitations WHERE id = ? AND accepted_user_id = ?", id, subject).Scan(&accepted); err != nil {
+			if err := f.service.config.TenantRepository.ReadTenant(t.Context(), "org_security", corestore.Serving, func(r tenantstore.Reader) error {
+				member, err := r.AccessMember(t.Context(), subject)
+				if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+					return err
+				}
+				if member.Active && member.Role == "admin" {
+					members++
+				}
+				invitation, err := r.AccessInvitation(t.Context(), id)
+				if invitation.AcceptedUserID == subject {
+					accepted++
+				}
+				return err
+			}); err != nil {
 				t.Fatal(err)
 			}
 			want := 0
@@ -444,7 +480,6 @@ func TestAppBootstrapPayload(t *testing.T) {
 		}
 	})
 	t.Run("runner grants", func(t *testing.T) {
-		grantAppRunners(t, f)
 		response := f.appRequest(t, "owner", http.MethodGet, "/app/bootstrap")
 		browserHostedStatus(t, response, http.StatusOK)
 		var payload appBootstrap
@@ -498,6 +533,7 @@ func TestRunnerBehind(t *testing.T) {
 		name     string
 		current  string
 		reported string
+		minimum  string
 		want     bool
 		refused  bool
 	}{
@@ -510,6 +546,9 @@ func TestRunnerBehind(t *testing.T) {
 		{name: "older supported release", current: "v0.117.60", reported: "v0.117.57", want: true},
 		{name: "below supported minimum", current: "v0.117.60", reported: "v0.117.55", want: true, refused: true},
 		{name: "unprefixed below supported minimum", current: "0.117.60", reported: "0.117.55", want: true, refused: true},
+		{name: "prerelease below supported minimum", current: "v0.117.60", reported: "v0.117.56-rc.1", want: true, refused: true},
+		{name: "build metadata at minimum", current: "v0.117.60", reported: "v0.117.56+local", want: true},
+		{name: "hub predates supported minimum", current: "v0.117.50", reported: "v0.117.49", minimum: "v0.117.50", want: true, refused: true},
 		{name: "not a release version", current: "v1.2.3", reported: "abc123"},
 		{name: "runner never reported", current: "v1.2.3", reported: ""},
 		{name: "runner on a development build", current: "v1.2.3", reported: "dev"},
@@ -520,6 +559,9 @@ func TestRunnerBehind(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			minimum := minimumRunnerVersion(test.current)
+			if test.minimum != "" && minimum != test.minimum {
+				t.Fatalf("published minimum = %q, want %q", minimum, test.minimum)
+			}
 			wantReason := ""
 			if test.refused {
 				wantReason = "Too old to take work, needs " + minimum
@@ -535,8 +577,8 @@ func TestRunnerBehind(t *testing.T) {
 }
 
 func TestAppUpdates(t *testing.T) {
-	useAppClientFS(t, appClientBundle())
-	f := newBrowserHostedFixture(t, true)
+	t.Parallel()
+	f := newPostgresBrowserHostedOrganizationFixture(t, true, "org_browser_preview", withAppClientFS(appClientBundle()))
 	read := func(t *testing.T, account string) appUpdates {
 		t.Helper()
 		response := f.appRequest(t, account, http.MethodGet, "/app/updates")
@@ -556,11 +598,11 @@ func TestAppUpdates(t *testing.T) {
 		{account: "viewer", status: http.StatusNotFound},
 	} {
 		t.Run("denied "+test.account, func(t *testing.T) {
-			browserHostedStatus(t, f.appRequest(t, test.account, http.MethodGet, "/app/updates"), test.status)
+			response := f.appRequest(t, test.account, http.MethodGet, "/app/updates")
+			browserHostedStatus(t, response, test.status)
 		})
 	}
 	browserHostedStatus(t, f.appRequest(t, "owner", http.MethodGet, "/app/updates"), http.StatusOK)
-	grantAppRunners(t, f)
 	browserHostedStatus(t, f.appRequest(t, "viewer", http.MethodGet, "/app/updates"), http.StatusNotFound)
 	payload := read(t, "owner")
 	if payload.Source != "hub" || payload.Current != strings.TrimSpace(f.service.config.Version) {
@@ -579,11 +621,21 @@ func TestAppUpdates(t *testing.T) {
 	revoked := enrollAppRunner(t, f, "Delhi", "v0.110.0")
 	up := enrollAppRunner(t, f, "Dublin", "v0.117.60")
 	ahead := enrollAppRunner(t, f, "Essen", "v0.118.0")
-	stale := formatHubTime(f.service.config.now().Add(-2 * runnerauth.HeartbeatTimeout))
-	if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE runner_identities SET last_heartbeat_at = ? WHERE id = ?", stale, offline.RunnerID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE api_tokens SET revoked_at = ? WHERE id = (SELECT token_id FROM runner_identities WHERE id = ?)", formatHubTime(f.service.config.now()), revoked.RunnerID); err != nil {
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(writer tenantstore.Writer) error {
+		identity, err := writer.RunnerIdentity(t.Context(), string(offline.RunnerID))
+		if err != nil {
+			return err
+		}
+		identity.LastHeartbeatAt = f.service.config.Clock().Add(-2 * runnerauth.HeartbeatTimeout)
+		if err := writer.UpdateRunnerIdentity(t.Context(), identity); err != nil {
+			return err
+		}
+		identity, err = writer.RunnerIdentity(t.Context(), string(revoked.RunnerID))
+		if err != nil {
+			return err
+		}
+		return writer.RevokeAccessCredential(t.Context(), identity.TokenID, f.service.config.Clock())
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -633,16 +685,90 @@ func TestAppUpdates(t *testing.T) {
 	}
 }
 
+func TestAppUpdatesPostgresProjectionAndFreshAuthorization(t *testing.T) {
+	t.Parallel()
+	repository := projectRecordPostgres(t)
+	now := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+	expires := now.Add(time.Hour)
+	organization := tracker.OrganizationID("org_app_updates")
+	if err := repository.WriteTenant(t.Context(), organization, corestore.Serving, func(writer tenantstore.Writer) error {
+		if err := writer.CreateAccessOrganization(t.Context(), accessstore.Organization{OrganizationID: organization, Name: "Example", CreatedAt: now}); err != nil {
+			return err
+		}
+		if err := writer.CreateAccessTenant(t.Context(), accessstore.Tenant{OrganizationID: organization, ProviderID: "provider_example"}); err != nil {
+			return err
+		}
+		if _, err := writer.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: organization, ID: "project_example", Name: "Example", Profile: "native"}, States: []tracker.NativeState{{Name: "Todo", Dispatchable: true}}}); err != nil {
+			return err
+		}
+		if err := writer.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: organization, ID: "runner_token", Name: "Runner", Hash: apikey.HashToken("example-runner-token"), Scope: "worker", NativeOnly: true, CreatedAt: now, UpdatedAt: now, ExpiresAt: &expires, ProjectAccess: "selected", Kind: "service"}); err != nil {
+			return err
+		}
+		if err := writer.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: organization, ID: "runner_token_second", Name: "Second runner", Hash: apikey.HashToken("example-runner-token-second"), Scope: "worker", NativeOnly: true, CreatedAt: now, UpdatedAt: now, ExpiresAt: &expires, ProjectAccess: "selected", Kind: "service"}); err != nil {
+			return err
+		}
+		if err := writer.RegisterMachine(t.Context(), leasestore.Machine{OrganizationID: organization, ID: "machine_example", Hostname: "example", DisplayName: "Example runner", Capacity: 1, Version: "v1.2.4"}); err != nil {
+			return err
+		}
+		if err := writer.RegisterMachine(t.Context(), leasestore.Machine{OrganizationID: organization, ID: "machine_second", Hostname: "second.example", DisplayName: "Second runner", Capacity: 1, Version: "v1.2.4"}); err != nil {
+			return err
+		}
+		if err := writer.CreateRunnerEnrollment(t.Context(), runnerstore.Enrollment{OrganizationID: organization, ID: "enrollment_example", RunnerID: "runner_example", MachineID: "machine_example", TokenHash: apikey.HashToken("example-enrollment-token"), Scope: "projects", Operations: []string{"read"}, CreatedAt: now, ExpiresAt: now.Add(time.Hour), CreatedBy: "example"}); err != nil {
+			return err
+		}
+		if err := writer.CreateRunnerEnrollment(t.Context(), runnerstore.Enrollment{OrganizationID: organization, ID: "enrollment_second", RunnerID: "runner_second", MachineID: "machine_second", TokenHash: apikey.HashToken("second-enrollment-token"), Scope: "projects", Operations: []string{"read"}, CreatedAt: now, ExpiresAt: now.Add(time.Hour), CreatedBy: "example"}); err != nil {
+			return err
+		}
+		if err := writer.CreateRunnerIdentity(t.Context(), runnerstore.Identity{OrganizationID: organization, RunnerID: "runner_example", MachineID: "machine_example", TokenID: "runner_token", EnrollmentID: "enrollment_example", Scope: "projects", Operations: []string{"read"}, DisplayName: "Example runner", CapacityLimit: 1, ReportedCapacity: 1, CreatedAt: now, ExpiresAt: now.Add(time.Hour), LastHeartbeatAt: now}); err != nil {
+			return err
+		}
+		return writer.CreateRunnerIdentity(t.Context(), runnerstore.Identity{OrganizationID: organization, RunnerID: "runner_second", MachineID: "machine_second", TokenID: "runner_token_second", EnrollmentID: "enrollment_second", Scope: "projects", Operations: []string{"read"}, DisplayName: "Second runner", CapacityLimit: 1, ReportedCapacity: 1, CreatedAt: now, ExpiresAt: now.Add(time.Hour), LastHeartbeatAt: now})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{database: &database{}, config: Config{TenantRepository: repository, Hosted: &hostedplans.HostedConfig{OrganizationID: string(organization)}, Version: "v1.2.4", Clock: func() time.Time { return now }}}
+	credential := hubapi.APICredential{ID: "operator_example", Hash: "example-hash", Scope: hubapi.APIScopeOperator, Hosted: &auth.HostedIdentity{Subject: "user_example", OrganizationID: "provider_example"}, HostedRole: "owner"}
+	updates, err := service.readAppUpdates(t.Context(), credential)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(updates.Runners) != 2 || updates.Runners[0].RunnerID != "runner_example" || updates.Runners[0].DisplayName != "Example runner" || updates.Runners[0].Version != "v1.2.4" || !updates.Runners[0].Online || updates.Runners[0].Behind || updates.Runners[1].RunnerID != "runner_second" || updates.Runners[1].DisplayName != "Second runner" || updates.Runners[1].Version != "v1.2.4" || !updates.Runners[1].Online || updates.Runners[1].Behind {
+		t.Fatalf("updates=%+v", updates)
+	}
+	member := credential
+	member.HostedRole = "member"
+	if _, err := service.readAppUpdates(t.Context(), member); err == nil {
+		t.Fatal("member without manage_runner grants read runner updates")
+	}
+	revoked := false
+	resolve := func(context.Context) (hubapi.APICredential, error) {
+		if revoked {
+			return hubapi.APICredential{}, operatortool.ErrAccessDenied
+		}
+		return credential, nil
+	}
+	identity := hubscope.OperatorIdentity(credential, string(organization))
+	ctx := context.WithValue(t.Context(), hubOperatorResolverKey{}, resolve)
+	ctx = operatortool.WithConnection(ctx, operatortool.Connection{Identity: identity, Resolve: func(ctx context.Context) (operatortool.Authority, error) {
+		current, err := resolve(ctx)
+		if err != nil {
+			return operatortool.Authority{}, err
+		}
+		return operatortool.Authority{Identity: hubscope.OperatorIdentity(current, string(organization)), Check: func(context.Context, operatortool.Requirement) error { return nil }}, nil
+	}})
+	executor := hostedContextExecutor{service: service}
+	if _, _, err := executor.credential(ctx, operatortool.AppUpdates, ""); err != nil {
+		t.Fatalf("current credential authorization failed: %v", err)
+	}
+	revoked = true
+	if _, _, err := executor.credential(ctx, operatortool.AppUpdates, ""); err == nil {
+		t.Fatal("revoked current credential remained authorized")
+	}
+}
+
 type appTestRunner struct {
 	runnerauth.Binding
 	Credential string
-}
-
-func grantAppRunners(t *testing.T, f *browserHostedFixture) {
-	t.Helper()
-	for _, project := range []string{f.project, f.privateProject} {
-		browserHostedStatus(t, f.form(t, "owner", "/organization/grants", url.Values{"user": {"user_browser_owner"}, "project": {project}, "write": {"true"}, "runner": {"true"}}), http.StatusSeeOther)
-	}
 }
 
 func enrollAppRunner(t *testing.T, f *browserHostedFixture, name string, version string, operations ...string) appTestRunner {
@@ -665,10 +791,7 @@ func enrollAppRunner(t *testing.T, f *browserHostedFixture, name string, version
 }
 
 func TestAppBootstrapWorkspaceAvailability(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
+	t.Parallel()
 	for _, test := range []struct {
 		name                         string
 		service, terminal            bool
@@ -680,35 +803,84 @@ func TestAppBootstrapWorkspaceAvailability(t *testing.T) {
 		{name: "supported terminal", service: true, terminal: true, isolation: "container", wantFiles: true, wantTerminal: true},
 		{name: "Mac user under sandbox policy", service: true, terminal: true, isolation: "user", wantFiles: true},
 		{name: "viewer", service: true, terminal: true, isolation: "container", account: "viewer"},
-		{name: "stale report", service: true, terminal: true, isolation: "container", mutation: "UPDATE runner_identities SET last_heartbeat_at = '2000-01-01T00:00:00Z'"},
-		{name: "revoked runner", service: true, terminal: true, isolation: "container", mutation: "UPDATE api_tokens SET revoked_at = created_at WHERE id IN (SELECT token_id FROM runner_identities)"},
-		{name: "missing project grant", service: true, terminal: true, isolation: "container", mutation: "DELETE FROM token_grants WHERE token_id IN (SELECT token_id FROM runner_identities)"},
-		{name: "disabled runner", service: true, terminal: true, isolation: "container", mutation: "UPDATE runner_identities SET state = 'disabled'"},
-		{name: "missing claim operation", service: true, terminal: true, isolation: "container", mutation: `UPDATE runner_identities SET operations_json = '["read","heartbeat"]'`},
-		{name: "missing runner grant", service: true, terminal: true, isolation: "container", mutation: "UPDATE hosted_project_grants SET manage_runner = 0", wantFiles: true},
-		{name: "missing write grant", service: true, terminal: true, isolation: "container", mutation: "UPDATE hosted_project_grants SET can_write = 0"},
-		{name: "split capabilities", service: true, terminal: true, isolation: "container", mutation: `UPDATE runner_identities SET workspace_capabilities_json = '{"files":true,"exec":false,"terminal":true}'`},
+		{name: "stale report", service: true, terminal: true, isolation: "container", mutation: "stale report"},
+		{name: "revoked runner", service: true, terminal: true, isolation: "container", mutation: "revoked runner"},
+		{name: "missing project grant", service: true, terminal: true, isolation: "container", mutation: "missing project grant"},
+		{name: "disabled runner", service: true, terminal: true, isolation: "container", mutation: "disabled runner"},
+		{name: "missing claim operation", service: true, terminal: true, isolation: "container", mutation: "missing claim operation"},
+		{name: "missing runner grant", service: true, terminal: true, isolation: "container", mutation: "missing runner grant", wantFiles: true},
+		{name: "missing write grant", service: true, terminal: true, isolation: "container", mutation: "missing write grant"},
+		{name: "split capabilities", service: true, terminal: true, isolation: "container", mutation: "split capabilities"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f := newBrowserHostedFixtureServing(t, true, "org_browser_preview", false, func(config *Config) {
+			f := newPostgresBrowserHostedFixtureServing(t, true, "org_browser_preview", false, func(config *Config) {
 				if test.service {
 					config.Workspace = &WorkspaceConfig{Enabled: true, Terminal: WorkspaceTerminalConfig{Enabled: test.terminal}}
 				}
 			})
-			grantAppRunners(t, f)
-			runner := enrollAppRunner(t, f, "Workspace", "test", runnerauth.Claim)
-			capabilities, err := json.Marshal(workspacesession.Capabilities{Files: true, Exec: true, Terminal: true})
-			if err != nil {
-				t.Fatal(err)
+			operations := []string{runnerauth.Claim}
+			if test.mutation == "missing claim operation" {
+				operations = nil
 			}
-			if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE runner_identities SET workspace_capabilities_json = ?, workspace_isolation = ? WHERE id = ?", string(capabilities), test.isolation, runner.RunnerID); err != nil {
-				t.Fatal(err)
-			}
-			if test.mutation != "" {
-				if _, err := f.service.database.db.ExecContext(t.Context(), test.mutation); err != nil {
-					t.Fatal(err)
+			runner := enrollAppRunner(t, f, "Workspace", "test", operations...)
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(writer tenantstore.Writer) error {
+				identity, err := writer.RunnerIdentity(t.Context(), string(runner.RunnerID))
+				if err != nil {
+					return err
 				}
+				capabilities := workspacesession.Capabilities{Files: true, Exec: true, Terminal: true}
+				switch test.mutation {
+				case "stale report":
+					identity.LastHeartbeatAt = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+				case "revoked runner":
+					if err := writer.RevokeAccessCredential(t.Context(), identity.TokenID, f.service.config.Clock()); err != nil {
+						return err
+					}
+				case "missing project grant":
+					for _, project := range []tracker.ProjectID{tracker.ProjectID(f.project), tracker.ProjectID(f.privateProject)} {
+						if err := writer.DeleteAccessTokenGrant(t.Context(), identity.TokenID, project); err != nil {
+							return err
+						}
+					}
+				case "disabled runner":
+					identity.State = "disabled"
+					if err := writer.UpdateRunnerRouting(t.Context(), identity.Revision, identity); err != nil {
+						return err
+					}
+				case "missing runner grant", "missing write grant":
+					owner, err := writer.AccessMember(t.Context(), "user_browser_owner")
+					if err != nil {
+						return err
+					}
+					owner.Role = "member"
+					if err := writer.UpdateAccessMember(t.Context(), owner); err != nil {
+						return err
+					}
+					for _, project := range []string{f.project, f.privateProject} {
+						grant := accessstore.ProjectGrant{OrganizationID: f.service.accessOrganization(), UserID: owner.UserID, ProjectID: tracker.ProjectID(project), CanWrite: true, ManageRunner: true}
+						if test.mutation == "missing runner grant" {
+							grant.ManageRunner = false
+						} else {
+							grant.CanWrite = false
+						}
+						if err := writer.SetAccessProjectGrant(t.Context(), grant); err != nil {
+							return err
+						}
+						if err := writer.SetAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: grant.OrganizationID, TokenID: owner.PrincipalID, ProjectID: grant.ProjectID}); err != nil {
+							return err
+						}
+					}
+				case "split capabilities":
+					capabilities.Exec = false
+				}
+				if err := writer.UpdateRunnerIdentity(t.Context(), identity); err != nil {
+					return err
+				}
+				return writer.ReplaceRunnerWorkspaceReport(t.Context(), string(runner.RunnerID), capabilities, test.isolation)
+			}); err != nil {
+				t.Fatal(err)
 			}
+
 			account := test.account
 			if account == "" {
 				account = "owner"
@@ -770,7 +942,7 @@ func TestAppBootstrapPreferenceChoices(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			service := openTestService(t, Config{DatabasePath: t.TempDir() + "/hub.db", Conversation: test.conversation})
+			service := openTestService(t, Config{Conversation: test.conversation})
 			preferences, err := service.appBootstrapPreferences(t.Context(), "org", []appBootstrapProject{})
 			if err != nil {
 				t.Fatal(err)
@@ -801,12 +973,32 @@ func TestAppBootstrapPreferenceChoices(t *testing.T) {
 					t.Fatalf("%s defaults = %v, want [%s]", check.name, defaults, check.lead)
 				}
 			}
-			coordinator := service.conversations != nil && service.conversations.coordinator.Available()
+			coordinator := service.conversations != nil && service.conversations.Coordinator.Available()
 			if coordinator != test.wantCoordinator {
 				t.Fatalf("coordinator available = %t, want %t", coordinator, test.wantCoordinator)
 			}
 		})
 	}
+	t.Run("reported details preserve provider order and clone efforts", func(t *testing.T) {
+		report := providercapacity.Report{Provider: "example", ModelDetails: []providercapacity.ModelDetail{{ID: "z-model", Label: "Example model", Provider: "model-provider", ReasoningEfforts: []string{"medium", "max"}, DefaultReasoningEffort: "max", Legacy: true, Default: true}}}
+		models := []conversationModel{conversationModelFromReport(report, "z-model"), conversationModelFromReport(report, "a-model")}
+		choices := appBootstrapModelChoices(models, "a-model")
+		if len(choices) != 3 || choices[0].ID != "auto" || choices[0].Default || choices[1].ID != "z-model" || choices[2].ID != "a-model" || !choices[2].Default {
+			t.Fatalf("model ordering/defaults = %+v", choices)
+		}
+		choice := choices[1]
+		if choice.Label != "Example model" || choice.Provider != "model-provider" || choice.Default || !choice.BackendDefault || !choice.Legacy || choice.DefaultEffort != "max" || !slices.Equal(choice.Efforts, []string{"medium", "max"}) {
+			t.Fatalf("model detail = %+v", choice)
+		}
+		if choices[2].Label != "a-model" || choices[2].Provider != "example" || len(choices[2].Efforts) != 0 {
+			t.Fatalf("identifier-only model = %+v", choices[2])
+		}
+		report.ModelDetails[0].ReasoningEfforts[0] = "changed"
+		if !slices.Equal(choices[1].Efforts, []string{"medium", "max"}) {
+			t.Fatal("published effort ladder aliases the source report")
+		}
+	})
+
 }
 
 func TestConversationChoiceLabel(t *testing.T) {

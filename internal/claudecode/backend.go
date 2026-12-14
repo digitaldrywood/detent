@@ -3,24 +3,34 @@ package claudecode
 import (
 	"context"
 	"errors"
+	"net/http"
 	"os/exec"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 )
 
 const (
-	defaultMaxScanTokenSize = 10 * 1024 * 1024
-	defaultStderrTailBytes  = 64 * 1024
+	defaultMaxScanTokenSize    = 10 * 1024 * 1024
+	defaultStderrTailBytes     = 64 * 1024
+	defaultVerifyResumeTimeout = 15 * time.Second
 )
 
+type resumeUnavailableError struct{}
+
+func (resumeUnavailableError) Error() string { return "claude resume session unavailable" }
+
+func (resumeUnavailableError) Unwrap() error { return runner.ErrAgentResumeUnavailable }
+
 var (
-	ErrNilCommand     = errors.New("claude command factory returned nil command")
-	ErrMissingResult  = errors.New("claude result event missing")
-	ErrStreamStalled  = errors.New("claude stream stalled")
-	ErrTurnFailed     = errors.New("claude turn failed")
-	ErrUpdateRejected = errors.New("claude update rejected")
+	ErrNilCommand              = errors.New("claude command factory returned nil command")
+	ErrMissingResult           = errors.New("claude result event missing")
+	ErrResumeUnavailable error = resumeUnavailableError{}
+	ErrStreamStalled           = sessiontimeout.ErrIdle
+	ErrTurnFailed              = errors.New("claude turn failed")
+	ErrUpdateRejected          = errors.New("claude update rejected")
 )
 
 type CommandFactory func(context.Context) *exec.Cmd
@@ -41,18 +51,25 @@ type Options struct {
 	StallTimeout           time.Duration
 	MaxScanTokenSize       int
 	StderrTailBytes        int
+	ConfigDir              string
+	UsageURL               string
+	HTTPClient             *http.Client
+	ReadKeychain           func(ctx context.Context, service string) ([]byte, error)
+	Now                    func() time.Time
 }
 
 type AgentBackend struct {
-	options     Options
-	toolConfig  string
-	toolAddress string
-	toolNames   []string
+	options        Options
+	toolConfig     string
+	toolAddress    string
+	toolNames      []string
+	waitAndCleanup func(context.Context, *exec.Cmd, int, time.Time) error
 }
 
 var _ runner.AgentBackend = (*AgentBackend)(nil)
 var _ runner.AgentToolBackend = (*AgentBackend)(nil)
 var _ runner.AgentResumeVerifier = (*AgentBackend)(nil)
+var _ runner.AgentCapacityReader = (*AgentBackend)(nil)
 
 func NewAgentBackend(options Options) (*AgentBackend, error) {
 	if options.CommandFactory == nil && options.CommandFactoryWithArgs == nil {
@@ -71,11 +88,8 @@ func defaultCommandFactory(ctx context.Context) *exec.Cmd {
 	return exec.CommandContext(contextOrBackground(ctx), "claude")
 }
 
-func (*AgentBackend) VerifyResume(_ context.Context, _ runner.AgentProcessRequest, resume runner.AgentResume) error {
-	if resume.SessionID == "" {
-		return runner.ErrAgentResumeUnsupported
-	}
-	return nil
+func (b *AgentBackend) VerifyResume(ctx context.Context, process runner.AgentProcessRequest, resume runner.AgentResume) error {
+	return b.verifyResume(ctx, process, resume)
 }
 
 func contextOrBackground(ctx context.Context) context.Context {

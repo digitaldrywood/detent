@@ -547,7 +547,7 @@
       },
       "states": ["loading", "success", "error", "info", "warning", "expanded"],
       "keyboard": "Toasts are announced politely; action and close buttons are focusable; the stacked thread toast expands with its toggle button.",
-      "use": "Transient feedback about an action's outcome, scoped to a thread where relevant; anchored copy toasts confirm a copy next to its button.",
+      "use": "Transient feedback about an action's outcome, scoped to a thread where relevant. Anchored copy feedback appears next to its button and above the toast stack.",
       "avoid": "Errors the user must fix in place (use Alert or field errors) and progress that needs a persistent surface.",
       "related": ["alert", "spinner"]
     },
@@ -1450,21 +1450,18 @@
       "related": ["diff-stat-label", "file-entry-icon", "messages-timeline", "diff-surface"]
     },
     {
-      "id": "message-copy-button",
-      "name": "Message copy button",
+      "id": "copy-button",
+      "name": "Copy button",
       "kind": "composition",
       "group": "Conversation",
       "status": "available",
-      "source": "src/components/chat/MessageCopyButton.tsx",
-      "exports": ["MessageCopyButton"],
-      "variants": {
-        "size": ["xs", "icon-xs"],
-        "variant": ["outline", "ghost"]
-      },
-      "states": ["hover", "focus-visible", "copied"],
-      "keyboard": "A button; Enter or Space copies, then it is disabled while the check shows.",
-      "use": "Copying a message or snippet with the anchored copy toast and a check confirmation.",
-      "avoid": "Copy actions that need a label or menu; use a Button with showAnchoredCopySuccessToast.",
+      "source": "src/components/CopyButton.tsx",
+      "exports": ["CopyButton"],
+      "variants": {},
+      "states": ["hover", "pressed", "focus-visible", "disabled", "copied", "copy failed"],
+      "keyboard": "Enter or Space copies. The button keeps its accessible name and focus while a polite live region announces the result.",
+      "use": "Copy text with an icon button or set buttonText for an inline label. Pass an accessible action name that describes the value without including it. The visible result clears when the value changes.",
+      "avoid": "Use a menu item with the copy hook when the action belongs in a menu.",
       "related": ["button", "toast", "messages-timeline"]
     },
     {
@@ -1793,8 +1790,8 @@
       "group": "Settings",
       "status": "available",
       "source": "src/app/settings/Settings.tsx",
-      "files": ["src/app/settings/WhatsNewSettings.tsx"],
-      "exports": ["SettingsRoute", "GeneralSettings", "ProjectsSettings", "IntegrationsSettings", "PlanSettings", "BillingSettings", "KeybindingsSettings", "WhatsNewSettings", "AboutSettings"],
+      "files": ["src/app/settings/WhatsNewSettings.tsx", "src/app/settings/PrioritySettings.tsx"],
+      "exports": ["SettingsRoute", "GeneralSettings", "ProjectsSettings", "PrioritySettings", "IntegrationsSettings", "PlanSettings", "BillingSettings", "KeybindingsSettings", "WhatsNewSettings", "AboutSettings"],
       "variants": {},
       "states": ["loading", "error", "empty"],
       "keyboard": "As the settings layout. What's new uses Tab and arrow keys for its category filter; release and pull request links are focusable. Mark-seen retries retain focus while pending and on failure, announce their result, and return focus to the selected filter on success.",

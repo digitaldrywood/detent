@@ -2,6 +2,7 @@ import { projectSettingsPath } from "../settings/projectSettings.ts";
 import { KeyRoundIcon } from "lucide-react";
 import React from "react";
 
+import { CopyButton } from "../../components/CopyButton.tsx";
 import { Alert, AlertDescription, AlertTitle } from "../../components/ui/alert.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { Checkbox } from "../../components/ui/checkbox.tsx";
@@ -141,6 +142,133 @@ export function installAndRegisterCommand(command: string, platform: RunnerInsta
   return `${INSTALL_DETENT_COMMAND} && export PATH="$HOME/.local/bin:/usr/local/bin:$PATH" && ${command}`;
 }
 
+export function cloudOriginFromHubUrl(hubUrl: string): string {
+  const trimmed = hubUrl.trim().replace(/\/+$/, "");
+  const index = trimmed.indexOf("/organizations/");
+  if (index >= 0) return trimmed.slice(0, index).replace(/\/+$/, "");
+  return trimmed;
+}
+
+export function quickConnectCommand(hubUrl: string, platform: RunnerInstallPlatform = "macos"): string {
+  const origin = cloudOriginFromHubUrl(hubUrl);
+  const argument = platform === "windows" ? powerShellArgument : shellArgument;
+  const connect = origin && origin !== "https://cloud.detent.build"
+    ? `detent connect --url ${argument(origin)}`
+    : "detent connect";
+  if (platform === "macos") return `${BREW_INSTALL_DETENT_COMMAND} && ${connect}`;
+  return installAndRegisterCommand(connect, platform);
+}
+
+export function quickConnectOnlyCommand(hubUrl: string, platform: RunnerInstallPlatform = "macos"): string {
+  const origin = cloudOriginFromHubUrl(hubUrl);
+  const argument = platform === "windows" ? powerShellArgument : shellArgument;
+  return origin && origin !== "https://cloud.detent.build"
+    ? `detent connect --url ${argument(origin)}`
+    : "detent connect";
+}
+
+const CODING_CLI_CHECK = "Check which supported Detent coding CLIs are installed and signed in and check GitHub access (`gh auth status` for private repos). Only one signed-in coding CLI is needed: if one is ready, use it; if more than one is available, ask me which one to use; if none are signed in, tell me which login command to run.";
+
+const runnerNameCommand = '--name "<name>"';
+const runnerNameApprovalHint = "You can edit the name on the approval page and later from the runner’s page.";
+
+function connectBrowserStep(connect: string, location = ""): string {
+  return `3. Ask me what I want this computer called in Detent (default to its host name), and replace "<name>" with my answer as a quoted shell argument. Ask me whether the browser I will approve in is on this same computer. Wait for my answer before running connect.${location}\n   If it is on the same computer, run:\n   \`\`\`sh\n   ${connect} ${runnerNameCommand}\n   \`\`\`\n   If it is on a different computer, check \`detent connect --help\` first. If it does not list \`--remote\`, ask me before updating detent, then update it before continuing. Run:\n   \`\`\`sh\n   ${connect} ${runnerNameCommand} --remote\n   \`\`\`\n   Show me the link and code exactly as printed. Tell me to open the link, sign in, enter the code, confirm the computer, choose the projects and approve within 10 minutes. Leave the command running until it reports connected. Do not rerun it while I am approving. ${runnerNameApprovalHint}`;
+}
+
+export function aiSetupPrompt(hubUrl: string, platform: RunnerInstallPlatform = "macos", minimumVersion = ""): string {
+  const install = platform === "macos"
+    ? `\`${BREW_INSTALL_DETENT_COMMAND}\` (or \`${INSTALL_DETENT_COMMAND}\`)`
+    : platform === "windows"
+      ? `\`${WINDOWS_INSTALL_DETENT_COMMAND}\``
+      : `\`${INSTALL_DETENT_COMMAND}\``;
+  const detect = platform === "windows"
+    ? "`Get-Command detent` and `detent version`"
+    : "`command -v detent` and `detent version`";
+  const updateMethods = platform === "macos"
+    ? "`brew upgrade digitaldrywood/tap/detent` if installed via Homebrew (`brew list digitaldrywood/tap/detent`), or `detent update --yes --from-release` for standalone installs"
+    : "`detent update --yes --from-release`";
+  const versionHint = minimumVersion ? ` (this Hub requires ${minimumVersion} or newer)` : "";
+  const connect = quickConnectOnlyCommand(hubUrl, platform);
+  return [
+    "Help me connect this computer and repository to Detent Cloud:",
+    `1. Check if \`detent\` is already installed using ${detect}. If not installed, install it with ${install}. If already installed, detect how it was installed and check whether it is out of date${versionHint}; if an update is needed, ask me before updating using the matching method (${updateMethods}).`,
+    `2. ${CODING_CLI_CHECK}`,
+    connectBrowserStep(connect, " Run the connect command from the root of this repository so it can offer to link the repository."),
+    "4. If this repository does not have `detent.yaml` and `WORKFLOW.md` yet, help me create starter files and run `detent doctor` to confirm everything is ready.",
+  ].join("\n");
+}
+
+interface RunnerAssistInput {
+  readonly projectOnly: boolean;
+  readonly projectName?: string;
+  readonly hubUrl: string;
+  readonly minimumVersion?: string;
+}
+
+function selectedProject(input: RunnerAssistInput): string {
+  return input.projectName ? `the project "${input.projectName}"` : "this project";
+}
+
+function runnerMachineSteps(input: RunnerAssistInput): readonly string[] {
+  const versionHint = input.minimumVersion ? ` (this Hub requires ${input.minimumVersion} or newer)` : "";
+  const connect = quickConnectOnlyCommand(input.hubUrl);
+  return [
+    `1. Check if \`detent\` is already installed using \`command -v detent\` and \`detent version\` (\`Get-Command detent\` on Windows). If not installed, install it with:\n   \`\`\`sh\n   ${INSTALL_DETENT_COMMAND}\n   \`\`\`\n   (on macOS also offer \`${BREW_INSTALL_DETENT_COMMAND}\`; on Windows use \`${WINDOWS_INSTALL_DETENT_COMMAND}\`). If already installed, detect how it was installed and check whether it is out of date${versionHint}; if an update is needed, ask me before updating using the matching method (\`brew upgrade digitaldrywood/tap/detent\` if installed via Homebrew, or \`detent update --yes --from-release\` for standalone installs).`,
+    `2. ${CODING_CLI_CHECK}`,
+    `${connectBrowserStep(connect)} ${input.projectOnly ? `On the approval page I should choose "Only the projects I select" and tick ${selectedProject(input)}. If the page offers no project choice after I pick the workspace, I must not approve: tell me to cancel, then check whether \`detent\` needs an update before trying again, and stop if it is already current.` : "On the approval page I should choose \"All current and future projects\"."} If this computer is already a runner in this organization, \`detent connect\` keeps it when its project access matches what I approve and re-registers it when it differs. From the root of a Git repository it also offers to link that repository as a project; \`--no-project\` skips that.`,
+    `4. Confirm the runner shows as connected and serves ${input.projectOnly ? `only ${selectedProject(input)}` : "all current and future projects in this organization"} before we finish. If it serves anything else, tell me what it serves and ask me how to proceed.`,
+  ];
+}
+
+function runnerServes(input: RunnerAssistInput): string {
+  return input.projectOnly ? `${selectedProject(input)} only` : "all current and future projects in this organization";
+}
+
+export function runnerAssistPrompt(input: RunnerAssistInput): string {
+  return [
+    `Help me add a runner for ${runnerServes(input)}. Ask whether I want a Fly Sprite or a machine I run.${input.projectOnly ? "" : " Configure one organization Sprite pool if I choose Sprites."}`,
+    "For a machine I run, walk me through these steps on that machine:",
+    ...runnerMachineSteps(input),
+  ].join("\n");
+}
+
+export function runnerMachinePrompt(input: RunnerAssistInput): string {
+  return [
+    `Help me add this computer as a Detent runner for ${runnerServes(input)}. Work through these steps on this computer:`,
+    ...runnerMachineSteps(input),
+  ].join("\n");
+}
+
+export function RunnerSetupSteps({ projectOnly, projectName, hubUrl, minimumVersion }: RunnerAssistInput): React.ReactElement {
+  const approval = projectOnly ? `Pick the workspace, choose "Only the projects I select" and tick ${projectName ? `"${projectName}"` : "this project"}. If the page offers no project choice, cancel and update detent first.` : 'Pick the workspace and choose "All current and future projects".';
+  const steps = [
+    { title: "Install or update detent", detail: minimumVersion ? `This Hub needs ${minimumVersion} or newer. Run detent version to check what is installed.` : "Run detent version to check what is installed.", command: INSTALL_DETENT_COMMAND, label: "install command", windows: WINDOWS_INSTALL_DETENT_COMMAND },
+    { title: "Connect the machine", detail: "Choose a name for this computer in Detent (default to its host name). Replace <name> with that name and run this on the computer you want to enroll.", command: `${quickConnectOnlyCommand(hubUrl)} ${runnerNameCommand}`, label: "connect command", windows: "" },
+    { title: "Approve in the browser", detail: `If your browser is on another computer, add --remote to the connect command. If detent connect --help does not list --remote, update detent before connecting. Have your assistant ask before it updates. For remote approval, open the printed link, sign in, enter the code and confirm the computer. ${approval} ${runnerNameApprovalHint} Approve within 10 minutes. Leave the command running until it reports connected.`, command: "", label: "", windows: "" },
+  ];
+  return (
+    <ol aria-label="Setup steps" className="grid gap-4">
+      {steps.map((step, index) => (
+        <li key={step.title} className="flex gap-3">
+          <span aria-hidden="true" className="flex size-6 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted font-medium text-xs tabular-nums">{index + 1}</span>
+          <div className="grid min-w-0 flex-1 gap-1.5">
+            <p className="font-medium text-sm">{step.title}</p>
+            <p className="text-[13px] text-muted-foreground">{step.detail}</p>
+            {step.command === "" ? null : <CopyableCommand value={step.command} label={step.label} />}
+            {step.windows === "" ? null : (
+              <>
+                <p className="text-[13px] text-muted-foreground">On Windows, use PowerShell:</p>
+                <CopyableCommand value={step.windows} label={`Windows ${step.label}`} />
+              </>
+            )}
+          </div>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
 export function spriteBootstrapPin(version: string): { ref: string; release: string | null } {
   if (/^v?\d+\.\d+\.\d+$/.test(version)) {
     const release = `v${version.replace(/^v/, "")}`;
@@ -155,8 +283,12 @@ const LATEST_RELEASE_COMMAND = 'detent_release_url=$(curl -fsSL -o /dev/null -w 
 /** The Hub limits a runner's display name to 200 bytes of UTF-8. */
 export const MAX_RUNNER_NAME_BYTES = 200;
 
+export function trimRunnerName(name: string): string {
+  return name.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+}
+
 export function runnerNameFits(name: string): boolean {
-  return new TextEncoder().encode(name.trim()).length <= MAX_RUNNER_NAME_BYTES;
+  return new TextEncoder().encode(trimRunnerName(name)).length <= MAX_RUNNER_NAME_BYTES;
 }
 
 /** A monospace value with the copy affordance, sized for a command line. */
@@ -169,27 +301,10 @@ export function CopyableCommand({
   readonly displayValue?: string;
   readonly label: string;
 }): React.ReactElement {
-  const [copied, setCopied] = React.useState(false);
-  React.useEffect(() => {
-    if (!copied) return;
-    const timer = globalThis.setTimeout(() => setCopied(false), 2_000);
-    return () => globalThis.clearTimeout(timer);
-  }, [copied]);
   return (
     <div className="flex items-start gap-2 rounded-lg border border-border/60 bg-muted px-3 py-2">
       <code className="min-w-0 flex-1 break-all font-mono text-xs text-foreground">{displayValue}</code>
-      <Button
-        size="xs"
-        variant="outline"
-        className="shrink-0"
-        aria-label={copied ? `Copied ${label}` : `Copy ${label}`}
-        onClick={() => {
-          void globalThis.navigator?.clipboard?.writeText(value).catch(() => undefined);
-          setCopied(true);
-        }}
-      >
-        {copied ? "Copied" : "Copy"}
-      </Button>
+      <CopyButton value={value} label={`Copy ${label}`} buttonText="Copy" size="xs" variant="outline" />
     </div>
   );
 }
@@ -238,6 +353,8 @@ export function EnrollRunnerDialog({
     [projectIds, projects],
   );
 
+  const [mode, setMode] = React.useState<"quick" | "manual">("quick");
+  const [quickBaselineIds, setQuickBaselineIds] = React.useState<readonly string[] | null>(null);
   const [name, setName] = React.useState(initialName);
   React.useEffect(() => {
     if (open) setName(initialName);
@@ -245,7 +362,7 @@ export function EnrollRunnerDialog({
   const [location, setLocation] = React.useState<"machine" | "sprite">("machine");
   const [platform, setPlatform] = React.useState(runnerInstallPlatform);
   const [capacityText, setCapacityText] = React.useState("1");
-  const [machineIsolationTier, setMachineIsolationTier] = React.useState<RunnerAccessTier | null>(null);
+  const [machineIsolationTier, setMachineIsolationTier] = React.useState<RunnerAccessTier | null>("sandbox");
   const sandboxUnavailableReason = location === "sprite"
     ? spriteSandboxUnavailableReason
     : platform === "windows" ? "Sandbox is unavailable on native Windows. Use WSL2 for Sandbox." : null;
@@ -298,9 +415,11 @@ export function EnrollRunnerDialog({
   React.useEffect(() => {
     if (open) return;
     generation.current += 1;
+    setMode("quick");
+    setQuickBaselineIds(null);
     setName(initialName);
     setCapacityText("1");
-    setMachineIsolationTier(null);
+    setMachineIsolationTier("sandbox");
     setService(true);
     setLocation("machine");
     setPlatform(runnerInstallPlatform());
@@ -312,6 +431,34 @@ export function EnrollRunnerDialog({
     setSelected(initialSelection());
     setScope(projectIds === undefined ? "organization" : "projects");
   }, [open, initialSelection, initialName]);
+
+  React.useEffect(() => {
+    if (!open || mode !== "quick" || connected !== null || fleet.value === undefined) return;
+    if (quickBaselineIds === null) {
+      setQuickBaselineIds(fleet.value.runners.map((entry) => entry.id));
+      return;
+    }
+    const runner = fleet.value.runners.find((entry) => !quickBaselineIds.includes(entry.id) && entry.has_heartbeat === true);
+    if (runner === undefined) return;
+    setConnected(runner);
+    setStep(2);
+    onConnected?.({ id: runner.id, expiresAt: "", name: runner.display_name });
+  }, [open, mode, connected, fleet.value, quickBaselineIds, onConnected]);
+
+  React.useEffect(() => {
+    if (!open || mode !== "quick" || connected !== null) return;
+    let stopped = false;
+    let timer: ReturnType<typeof globalThis.setTimeout>;
+    const refresh = async () => {
+      await fleet.refresh();
+      if (!stopped) timer = globalThis.setTimeout(() => void refresh(), 2_000);
+    };
+    timer = globalThis.setTimeout(() => void refresh(), 2_000);
+    return () => {
+      stopped = true;
+      globalThis.clearTimeout(timer);
+    };
+  }, [open, mode, connected, fleet.refresh]);
 
   React.useEffect(() => {
     if (!open || enrollment === null || connected !== null) return;
@@ -404,17 +551,19 @@ export function EnrollRunnerDialog({
 
   const content = (
     <div className="flex flex-col gap-4">
-          <ol aria-label="Runner enrollment steps" className="flex gap-3 text-xs sm:gap-6">
-            {["Set it up", "Run the command", "Connected"].map((label, index) => (
-              <li
-                key={label}
-                aria-current={step === index ? "step" : undefined}
-                className={step === index ? "font-medium text-foreground" : "text-muted-foreground"}
-              >
-                <span aria-hidden="true">{index + 1}. </span>{label}
-              </li>
-            ))}
-          </ol>
+          {mode === "manual" ? (
+            <ol aria-label="Runner enrollment steps" className="flex gap-3 text-xs sm:gap-6">
+              {["Set it up", "Run the command", "Connected"].map((label, index) => (
+                <li
+                  key={label}
+                  aria-current={step === index ? "step" : undefined}
+                  className={step === index ? "font-medium text-foreground" : "text-muted-foreground"}
+                >
+                  <span aria-hidden="true">{index + 1}. </span>{label}
+                </li>
+              ))}
+            </ol>
+          ) : null}
           {step === 2 && connected !== null ? (
             <section className="flex flex-col gap-3" aria-labelledby="enroll-connected">
               <h3 id="enroll-connected" role="status" className="text-sm font-medium">
@@ -436,6 +585,63 @@ export function EnrollRunnerDialog({
                   </AlertDescription>
                 </Alert>
               ) : null}
+            </section>
+          ) : mode === "quick" ? (
+            <section className="flex flex-col gap-3" aria-labelledby="quick-connect-title">
+              <div className="flex flex-col gap-2 rounded-xl border border-border/60 bg-muted px-4 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <h3 className="text-sm font-medium">Hand this to your AI</h3>
+                    <p className="text-xs text-muted-foreground">
+                      Paste into Claude Code, Codex, or Cursor in your repo. It installs Detent, checks logins, and runs connect—you approve in your browser, with no tokens in chat.
+                    </p>
+                  </div>
+                  <CopyButton
+                    key={platform}
+                    value={aiSetupPrompt(hubUrl, platform, minimumVersion)}
+                    label="Copy prompt for your AI"
+                    buttonText="Copy prompt for your AI"
+                    size="sm"
+                  />
+                </div>
+                <details className="text-xs text-muted-foreground">
+                  <summary className="cursor-pointer select-none hover:text-foreground">Preview prompt</summary>
+                  <pre className="mt-2 whitespace-pre-wrap break-words rounded-lg border border-border/60 bg-background p-2.5 font-mono text-[11px] text-foreground">
+                    {aiSetupPrompt(hubUrl, platform, minimumVersion)}
+                  </pre>
+                </details>
+              </div>
+              <h3 id="quick-connect-title" className="text-sm font-medium">Or connect from your terminal</h3>
+              <p className="text-xs text-muted-foreground">
+                Before running, make sure at least one supported coding CLI and GitHub (<code>gh auth status</code> for private repos) are signed in on this computer.
+              </p>
+              <fieldset className="flex flex-col gap-2 text-[13px]">
+                <legend className="pb-1 font-medium">Operating system</legend>
+                <div className="flex gap-4">
+                  {([["macos", "macOS"], ["linux", "Linux"], ["windows", "Windows"]] as const).map(([value, label]) => (
+                    <label key={value} className="flex items-center gap-2">
+                      <input type="radio" name="quick-runner-platform" value={value} checked={platform === value} onChange={() => setPlatform(value)} />
+                      {label}
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
+              <div className="flex flex-col gap-1.5">
+                <p className="text-xs text-muted-foreground">Install and connect:</p>
+                <CopyableCommand value={quickConnectCommand(hubUrl, platform)} label="the install and connect command" />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <p className="text-xs text-muted-foreground">Already have Detent installed?</p>
+                <CopyableCommand value={quickConnectOnlyCommand(hubUrl, platform)} label="the connect command" />
+              </div>
+              <p role="status" className="text-xs text-muted-foreground">
+                Waiting for a runner to connect…
+              </p>
+              <div className="pt-1">
+                <Button size="xs" variant="link" className="px-0 text-muted-foreground" onClick={() => setMode("manual")}>
+                  Need manual token, custom concurrency, or a Fly Sprite?
+                </Button>
+              </div>
             </section>
           ) : step === 0 ? (
             <fieldset disabled={enrollment !== null} className="flex flex-col gap-4">
@@ -615,7 +821,6 @@ export function EnrollRunnerDialog({
                   </ol>
                 </>
               ) : <>
-              {installInstructions}
               <h3 id="enroll-run-command" className="text-[13px] font-medium">
                 Run this on the machine that will take the work.
               </h3>
@@ -662,8 +867,9 @@ export function EnrollRunnerDialog({
           ) : null}
     </div>
   );
-  const actions = (
+  const actions = mode === "quick" ? null : (
     <>
+          {step === 0 ? <Button variant="outline" onClick={() => setMode("quick")}>Back to quick connect</Button> : null}
           {step > 0 ? <Button variant="outline" onClick={() => setStep((current) => current - 1)}>Back</Button> : null}
           {enrollment !== null && step < 2 ? (
             <Button disabled={step === 1 && connected === null} onClick={() => setStep((current) => current + 1)}>Next</Button>

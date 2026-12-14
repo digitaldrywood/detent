@@ -21,14 +21,13 @@ func (o *Orchestrator) handleModelPermitDeferred(
 	}
 	releaseBackendCapacityProbe(state, running)
 	releaseDispatchRecoveryAdmission(state, event.IssueID)
-	releaseProjectFailureBreakerCanary(state, event.IssueID)
 	o.completeDurableWorkAttempt(
 		ctx,
 		state,
 		running,
 		event.CompletedAt,
 		store.WorkAttemptTerminalCapacity,
-		dispatchSkipRateWindowBackpressure,
+		dispatchSkipProjectCapacityFull,
 		event.Err.Error(),
 		"deferred",
 		"merge fallback waiting for provider model capacity",
@@ -41,11 +40,12 @@ func (o *Orchestrator) handleModelPermitDeferred(
 	if completedAt.IsZero() {
 		completedAt = time.Now()
 	}
+	o.releaseTerminalAttemptClaim(ctx, state, running.Issue, completedAt)
 	state.Retry[event.IssueID] = Retry{
 		Issue:         cloneIssue(running.Issue),
 		Attempt:       max(1, running.Attempt),
 		DueAt:         completedAt.Add(delay),
-		Error:         dispatchSkipRateWindowBackpressure,
+		Error:         dispatchSkipProjectCapacityFull,
 		WorkerHost:    running.WorkerHost,
 		RetryMode:     event.Request.RetryMode,
 		ResumeState:   event.Request.ResumeState,

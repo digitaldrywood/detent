@@ -144,19 +144,10 @@ func (o *Orchestrator) escalateCorrectableDispatchDecision(state *State, now tim
 	if state == nil {
 		return false
 	}
-	threshold := o.cfg.Staleness.RepeatedDecisionCount
-	if threshold <= 0 {
-		threshold = defaultCorrectableDispatchDecisionThreshold
-	}
+	threshold := defaultCorrectableDispatchDecisionThreshold
 	incidentStartedAt := time.Time{}
 	if blocked, ok := state.Blocked[issue.ID]; ok && blocked.Source == BlockedSourceOwnership {
 		incidentStartedAt = blocked.BlockedAt
-	}
-	if window := o.cfg.Staleness.RepeatedDecisionWindow; window > 0 {
-		windowStartedAt := now.Add(-window)
-		if incidentStartedAt.Before(windowStartedAt) {
-			incidentStartedAt = windowStartedAt
-		}
 	}
 	count := 0
 	for _, decision := range state.SchedulerDecisions {

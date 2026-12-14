@@ -1,6 +1,8 @@
 package tracker
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"slices"
 	"strings"
@@ -14,7 +16,11 @@ import (
 
 const NativeExecutionCapability = "fenced_run_history"
 
+const NativePreStartConversationBindingCapability = "native_pre_start_conversation_binding"
+
 const NativeRuntimeEvidenceCapability = "native_runtime_evidence"
+const NativeAttemptEvidencePageCapability = "native_attempt_evidence_page"
+const NativeValidatorReceiptCapability = "native_validator_receipt"
 const NativePreProviderFailureCapability = "native_pre_provider_failure"
 const NativeAdmissionEvidenceCapability = "native_admission_evidence"
 const NativeAdmissionObservationCapability = "native_admission_observation"
@@ -24,6 +30,10 @@ type NativeExecutionIdentity struct {
 	Backend         string `json:"backend"`
 	Model           string `json:"model"`
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+}
+
+func WorkerBootstrapIdentity() NativeExecutionIdentity {
+	return NativeExecutionIdentity{Role: "worker", Backend: "local_worker", Model: "pending"}
 }
 
 type NativeCheckpoint struct {
@@ -57,22 +67,42 @@ type NativeChangeReference struct {
 	HeadSHA   string `json:"head_sha"`
 }
 
+type NativeAttemptEvidenceCursor struct {
+	AttemptID string `json:"native_attempt_id"`
+	After     string `json:"cursor"`
+}
+
+type NativeRetryReceipt struct {
+	Attempt         int       `json:"attempt"`
+	RetryEligibleAt time.Time `json:"retry_eligible_at"`
+	Signature       string    `json:"signature,omitempty"`
+}
+
+type NativeRunEventResponse struct {
+	Accepted bool                `json:"accepted"`
+	Retry    *NativeRetryReceipt `json:"retry,omitempty"`
+}
+
 type NativeAttempt struct {
 	NativeRunData
-	Unavailable                 []string          `json:"unavailable,omitempty"`
-	TerminalFailureAvailability string            `json:"terminal_failure_availability"`
-	FinalizationAvailability    string            `json:"finalization_availability"`
-	ClaimReleasedAt             *time.Time        `json:"claim_released_at,omitempty"`
-	Status                      string            `json:"status"`
-	StartedAt                   time.Time         `json:"started_at"`
-	UpdatedAt                   time.Time         `json:"updated_at"`
-	Checkpoint                  *NativeCheckpoint `json:"checkpoint,omitempty"`
-	WorkItemRevision            Revision          `json:"work_item_revision,string"`
-	DispatchGeneration          int64             `json:"dispatch_generation,string"`
-	LeaseRenewedAt              time.Time         `json:"lease_renewed_at"`
-	LeaseExpiresAt              time.Time         `json:"lease_expires_at"`
-	Current                     bool              `json:"current"`
-	RuntimeFreshness            string            `json:"runtime_freshness"`
+	Retry                       *NativeRetryReceipt `json:"retry,omitempty"`
+	NextEvidenceAfter           string              `json:"next_evidence_after,omitempty"`
+	LocalAttemptID              int64               `json:"local_attempt_id,omitempty"`
+	Unavailable                 []string            `json:"unavailable,omitempty"`
+	TerminalFailureAvailability string              `json:"terminal_failure_availability"`
+	FinalizationAvailability    string              `json:"finalization_availability"`
+	ClaimReleasedAt             *time.Time          `json:"claim_released_at,omitempty"`
+	CleanupAcknowledgedAt       *time.Time          `json:"cleanup_acknowledged_at,omitempty"`
+	Status                      string              `json:"status"`
+	StartedAt                   time.Time           `json:"started_at"`
+	UpdatedAt                   time.Time           `json:"updated_at"`
+	Checkpoint                  *NativeCheckpoint   `json:"checkpoint,omitempty"`
+	WorkItemRevision            Revision            `json:"work_item_revision,string"`
+	DispatchGeneration          int64               `json:"dispatch_generation,string"`
+	LeaseRenewedAt              time.Time           `json:"lease_renewed_at"`
+	LeaseExpiresAt              time.Time           `json:"lease_expires_at"`
+	Current                     bool                `json:"current"`
+	RuntimeFreshness            string              `json:"runtime_freshness"`
 }
 
 type NativePhase struct {
@@ -103,9 +133,12 @@ type NativeRuntimeObservation struct {
 }
 
 type NativeWorkerLaunch struct {
+	Bootstrap        bool      `json:"bootstrap,omitempty"`
+	HubVersion       string    `json:"hub_version,omitempty"`
 	PID              int       `json:"pid"`
 	GroupID          int       `json:"pgid"`
 	ProcessStart     time.Time `json:"process_start"`
+	ScratchRoot      string    `json:"scratch_root,omitempty"`
 	ExecutionVersion string    `json:"execution_version"`
 	ExecutionCommit  string    `json:"execution_commit"`
 	ExecutionSHA256  string    `json:"execution_sha256"`
@@ -128,27 +161,38 @@ type NativeCompletionObservation struct {
 	ObservedAt         time.Time `json:"observed_at"`
 }
 
+type NativeNoChangeCompletion struct {
+	Repository  string              `json:"repository"`
+	BaseRef     string              `json:"base_ref,omitempty"`
+	Validation  *gate.CommandResult `json:"validation,omitempty"`
+	ReportedSHA string              `json:"reported_sha"`
+	VerifiedSHA string              `json:"verified_sha"`
+	Evidence    string              `json:"evidence"`
+	PolicyID    string              `json:"policy_id"`
+}
+
 type NativeFinalization struct {
-	Publication     *NativePRPublication   `json:"publication,omitempty"`
-	Unavailable     []string               `json:"unavailable"`
-	ObservedAt      time.Time              `json:"observed_at"`
-	Source          string                 `json:"source"`
-	Coverage        string                 `json:"coverage"`
-	Settled         bool                   `json:"settled"`
-	Changed         bool                   `json:"changed"`
-	Files           int                    `json:"files"`
-	ChangeID        string                 `json:"change_id,omitempty"`
-	VersionID       string                 `json:"version_id,omitempty"`
-	BaseSHA         string                 `json:"base_sha,omitempty"`
-	HeadSHA         string                 `json:"head_sha,omitempty"`
-	Reviewed        bool                   `json:"reviewed"`
-	VersionError    string                 `json:"version_error,omitempty"`
-	VersionCode     string                 `json:"version_code,omitempty"`
-	Error           string                 `json:"error,omitempty"`
-	TextTruncated   bool                   `json:"text_truncated"`
-	TextRedacted    bool                   `json:"text_redacted"`
-	SourceVersion   *NativeChangeReference `json:"source_version,omitempty"`
-	SourceAttemptID string                 `json:"source_attempt_id,omitempty"`
+	NoChange        *NativeNoChangeCompletion `json:"no_change,omitempty"`
+	Publication     *NativePRPublication      `json:"publication,omitempty"`
+	Unavailable     []string                  `json:"unavailable"`
+	ObservedAt      time.Time                 `json:"observed_at"`
+	Source          string                    `json:"source"`
+	Coverage        string                    `json:"coverage"`
+	Settled         bool                      `json:"settled"`
+	Changed         bool                      `json:"changed"`
+	Files           int                       `json:"files"`
+	ChangeID        string                    `json:"change_id,omitempty"`
+	VersionID       string                    `json:"version_id,omitempty"`
+	BaseSHA         string                    `json:"base_sha,omitempty"`
+	HeadSHA         string                    `json:"head_sha,omitempty"`
+	Reviewed        bool                      `json:"reviewed"`
+	VersionError    string                    `json:"version_error,omitempty"`
+	VersionCode     string                    `json:"version_code,omitempty"`
+	Error           string                    `json:"error,omitempty"`
+	TextTruncated   bool                      `json:"text_truncated"`
+	TextRedacted    bool                      `json:"text_redacted"`
+	SourceVersion   *NativeChangeReference    `json:"source_version,omitempty"`
+	SourceAttemptID string                    `json:"source_attempt_id,omitempty"`
 }
 
 type NativePRPublication struct {
@@ -196,7 +240,17 @@ type NativeLandingCIReceipt struct {
 	Triggered      bool     `json:"triggered,omitempty"`
 }
 
+type LandingIncorporation struct {
+	Objects       []byte `json:"-"`
+	SourceBaseSHA string `json:"source_base_sha"`
+	SourceHeadSHA string `json:"source_head_sha"`
+	TargetHeadSHA string `json:"target_head_sha"`
+	TargetTreeSHA string `json:"target_tree_sha"`
+	MergeTreeSHA  string `json:"merge_tree_sha"`
+}
+
 type NativeLandingReceipt struct {
+	Incorporation   *LandingIncorporation   `json:"incorporation,omitempty"`
 	ConflictFiles   []string                `json:"conflict_files,omitempty"`
 	SecurityAudit   *SecurityAuditReview    `json:"security_audit,omitempty"`
 	Pipeline        []gate.PipelineTiming   `json:"pipeline,omitempty"`
@@ -221,6 +275,15 @@ type NativeLandingReceipt struct {
 	Method          string                  `json:"method,omitempty"`
 	RefusalKind     string                  `json:"refusal_kind,omitempty"`
 	ObservedAt      time.Time               `json:"observed_at"`
+
+	WorkspaceRetired bool `json:"workspace_retired,omitempty"`
+}
+
+func NativeLandingPendingWait(landed, waiting bool, refusalKind, ciState string) bool {
+	if landed || refusalKind == "conflict" {
+		return false
+	}
+	return waiting || refusalKind == "base_moved" || refusalKind == "" && ciState == "pending"
 }
 
 type NativeRESTEvidence struct {
@@ -334,6 +397,7 @@ type NativeRuntimeAdmission struct {
 }
 
 type NativeRuntimeEvidence struct {
+	Checklist                *ExecutionChecklist          `json:"checklist,omitempty"`
 	ChangeSequence           int64                        `json:"change_sequence"`
 	CurrentVersion           *NativeChangeVersionEvidence `json:"current_version,omitempty"`
 	SourceRecovery           *NativeSourceRecovery        `json:"source_recovery,omitempty"`
@@ -342,6 +406,7 @@ type NativeRuntimeEvidence struct {
 	CurrentLease             *NativeLease                 `json:"current_lease,omitempty"`
 	Issue                    NativeIssue                  `json:"issue"`
 	Attempt                  *NativeAttempt               `json:"attempt,omitempty"`
+	StartRefusals            []NativeStartRefusalReceipt  `json:"start_refusals,omitempty"`
 	Selection                string                       `json:"selection"`
 	LatestTransition         *CollaborationEvent          `json:"latest_transition,omitempty"`
 	LatestDecision           *CollaborationEvent          `json:"latest_decision,omitempty"`
@@ -404,17 +469,21 @@ type NativeRecoveryBodyRead struct {
 }
 
 type NativeRecovery struct {
-	Read            *NativeRecoveryRead    `json:"read,omitempty"`
-	Continuation    *NativeRecoveryPage    `json:"continuation,omitempty"`
-	SourceAttemptID string                 `json:"source_attempt_id,omitempty"`
-	SourceVersionID string                 `json:"source_version_id,omitempty"`
-	Lease           NativeLease            `json:"lease"`
-	Issue           NativeIssue            `json:"issue"`
-	Discussion      []NativeComment        `json:"discussion"`
-	History         []CollaborationEvent   `json:"history"`
-	Attempts        []NativeAttempt        `json:"attempts"`
-	Change          *NativeChangeReference `json:"change,omitempty"`
-	ChangeDetail    *ChangeDetail          `json:"change_detail,omitempty"`
+	HumanDiscussionSequence int64                       `json:"human_discussion_sequence,omitempty"`
+	ContinuationEligible    *bool                       `json:"continuation_eligible,omitempty"`
+	InstanceSuccesses       []FailureStepSuccess        `json:"instance_successes,omitempty"`
+	Read                    *NativeRecoveryRead         `json:"read,omitempty"`
+	Continuation            *NativeRecoveryPage         `json:"continuation,omitempty"`
+	SourceAttemptID         string                      `json:"source_attempt_id,omitempty"`
+	SourceVersionID         string                      `json:"source_version_id,omitempty"`
+	Lease                   NativeLease                 `json:"lease"`
+	Issue                   NativeIssue                 `json:"issue"`
+	Discussion              []NativeComment             `json:"discussion"`
+	History                 []CollaborationEvent        `json:"history"`
+	Attempts                []NativeAttempt             `json:"attempts"`
+	StartRefusals           []NativeStartRefusalReceipt `json:"start_refusals,omitempty"`
+	Change                  *NativeChangeReference      `json:"change,omitempty"`
+	ChangeDetail            *ChangeDetail               `json:"change_detail,omitempty"`
 }
 
 func (c *NativeCheckpoint) PreservesSource() bool {
@@ -444,6 +513,7 @@ func (r NativeRecovery) SourceAttempt() *NativeAttempt {
 
 type NativeSourceRecovery struct {
 	Destinations        []NativeSourceRecoveryRunner `json:"destinations"`
+	DestinationsNext    string                       `json:"destinations_next,omitempty"`
 	WorkItemID          NativeWorkItemID             `json:"work_item_id"`
 	Revision            Revision                     `json:"revision,string"`
 	SourceMachineID     MachineID                    `json:"source_machine_id"`
@@ -462,4 +532,9 @@ type NativeSourceRecovery struct {
 type NativeSourceRecoveryRunner struct {
 	ID   string `json:"runner_id"`
 	Name string `json:"name"`
+}
+
+func (n NativeNoChangeCompletion) VersionID() string {
+	key := sha256.Sum256([]byte(n.PolicyID + ":" + n.Repository + ":" + n.VerifiedSHA + ":" + n.ReportedSHA + ":" + n.Evidence))
+	return "version_" + hex.EncodeToString(key[:16])
 }

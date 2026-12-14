@@ -5,9 +5,36 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 )
 
+const (
+	WorkspaceDiskFull                 = "workspace_disk_full"
+	WorkspaceSharedMemoryExhausted    = "workspace_shared_memory_exhausted"
+	WorkspaceFileDescriptorsExhausted = "workspace_file_descriptors_exhausted"
+	WorkspacePortUnavailable          = "workspace_port_unavailable"
+	WorkspaceDiskExhaustionMessage    = "host disk full: no space left on device"
+)
+
+func WorkspaceResourceMessage(class string) string {
+	switch class {
+	case WorkspaceDiskFull:
+		return WorkspaceDiskExhaustionMessage
+	case WorkspaceSharedMemoryExhausted:
+		return "host shared memory exhausted"
+	case WorkspaceFileDescriptorsExhausted:
+		return "host file descriptors exhausted"
+	case WorkspacePortUnavailable:
+		return "host port unavailable"
+	default:
+		return ""
+	}
+}
+
 type NativeTerminalFailure struct {
+	Publication      *PublicationFailure   `json:"publication,omitempty"`
+	Decision         *FailureAttribution   `json:"decision,omitempty"`
 	Rejection        *PublicationRejection `json:"rejection,omitempty"`
 	Error            string                `json:"error,omitempty"`
 	Stage            string                `json:"stage,omitempty"`
@@ -31,18 +58,34 @@ var nativeFailureAssignment = regexp.MustCompile(`[a-zA-Z_][a-zA-Z0-9_]*\s*=\s*(
 
 func (f NativeTerminalFailure) Public() NativeTerminalFailure {
 	text := NativeFinalization{}
+	if f.Publication != nil {
+		publication := *f.Publication
+		if publication.Valid() {
+			f.Publication = &publication
+			f.Stage, f.ErrorClass = "security_audit_publication", "security_audit_publication"
+			f.Error = "Security audit publication failed; private error output omitted"
+		} else {
+			f.Publication = nil
+		}
+	}
 	if f.ErrorClass == "git_push" {
 		f.Error, _ = publicGateOutput(f.Error)
 	}
 	first, _, _ := strings.Cut(f.Error, "\n")
 	f.Error = text.publicText(nativeFailureAssignment.ReplaceAllString(strings.TrimSpace(first), "[redacted]"))
 	switch f.ErrorClass {
-	case "backend_startup", "protocol", "workspace_hook", "issue_configuration", "source_recovery", "acceptance_publication", "security_audit_publication", "event_publication", "finalization", "lease_released", "git_push", "commit", "validation", "checkpoint_recovery", "publication", "review", "review_publication", "validator", "validator_publication", "security_audit", "landing":
+	case string(sessiontimeout.Idle), string(sessiontimeout.CommandDeadline), string(sessiontimeout.TurnDeadline), "tool_error", "provider_refusal", "backend_startup", "protocol", "workspace_hook", "issue_configuration", "source_recovery", "acceptance_publication", "security_audit_publication", "event_publication", "finalization", "lease_released", "git_push", "commit", "validation", "checkpoint_recovery", "publication", "review", "review_publication", "validator", "validator_publication", "security_audit", "landing",
+		"provider_identity_mismatch", "provider_identity_mismatch_role", "provider_identity_mismatch_backend", "provider_identity_mismatch_model", "provider_identity_mismatch_role_backend", "provider_identity_mismatch_role_model", "provider_identity_mismatch_backend_model", "provider_identity_mismatch_role_backend_model",
+		"provider_report_source_missing", "provider_reservation_missing", "provider_capacity_decreased", "provider_capability_changed", "provider_phase_reservation_mismatch", "provider_reservation_refused":
 	default:
-		f.ErrorClass = ""
+		if reason := WorkspaceResourceMessage(f.ErrorClass); reason != "" {
+			f.Error = reason
+		} else {
+			f.ErrorClass = ""
+		}
 	}
 	switch f.Stage {
-	case "pre_provider", "workspace_preparation", "acceptance_publication", "security_audit_publication", "event_publication", "finalization", "lease_release", "commit", "validation", "checkpoint_recovery", "publication", "review", "review_publication", "validator", "validator_publication", "security_audit", "landing":
+	case "provider_session", "pre_provider", "workspace_preparation", "acceptance_publication", "security_audit_publication", "event_publication", "finalization", "lease_release", "commit", "validation", "checkpoint_recovery", "publication", "review", "review_publication", "validator", "validator_publication", "security_audit", "landing":
 	default:
 		f.Stage = ""
 	}
@@ -55,17 +98,25 @@ func (f NativeTerminalFailure) Public() NativeTerminalFailure {
 		f.Rejection = nil
 	}
 	f.Attribution = ""
-	switch f.ErrorClass {
-	case "backend_startup", "protocol", "workspace_hook", "acceptance_publication", "security_audit_publication", "event_publication", "commit", "checkpoint_recovery", "publication", "review", "review_publication", "validator", "validator_publication", "security_audit", "landing":
-		f.Attribution = "instance"
-	case "issue_configuration", "validation":
-		f.Attribution = "issue"
-	case "source_recovery":
-		f.Attribution = "issue"
-		if f.Stage == "pre_provider" || f.Stage == "workspace_preparation" {
-			f.Attribution = "instance"
+	if decision := f.InfrastructureDecision(); decision != nil {
+		f.Decision = decision
+	}
+	if f.Decision != nil {
+		decision := *f.Decision
+		switch decision.Outcome {
+		case "instance", "issue", "unknown":
+			if decision.Valid() {
+				decision.Reason = text.publicText(decision.Reason)
+				decision.Evidence = decision.Evidence.Public()
+				f.Decision = &decision
+				f.Attribution = decision.Outcome
+			}
+		}
+		if f.Attribution == "" {
+			f.Decision = nil
 		}
 	}
+
 	f.Source = "host_runner_completion"
 	f.Coverage = "recorded_execution_error_only; not_change_publication_or_issue_acceptance_or_lease_release; historical_metadata_not_backfilled"
 	diagnostic := f.Summary
@@ -91,11 +142,14 @@ func (f NativeTerminalFailure) Public() NativeTerminalFailure {
 	} else {
 		f.Summary = "Codex provider request failed; private error output omitted"
 	}
-	if !slices.Contains([]string{"initialize", "account/read", "config/read", "thread/read", "thread/start", "thread/resume", "turn/start", "turn/steer", "turn/completed", "model/list"}, f.Operation) {
+	if !slices.Contains([]string{"initialize", "account/read", "config/read", "thread/read", "thread/start", "thread/resume", "turn/start", "turn/steer", "turn/completed", "item/tool/call", "model/list"}, f.Operation) {
 		f.Operation = ""
 	}
-	if f.ProviderCode != "input_too_large" {
+	if f.ProviderCode != "input_too_large" && f.ProviderCode != CodexErrorCode(f.ProviderCode) {
 		f.ProviderCode = ""
+	}
+	if f.ErrorClass == "provider_refusal" {
+		f.Error = "Codex provider refused turn: " + f.ProviderCode
 	}
 	if f.MaxChars != nil && *f.MaxChars < 0 {
 		f.MaxChars = nil

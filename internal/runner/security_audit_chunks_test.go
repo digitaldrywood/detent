@@ -17,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
 	"github.com/digitaldrywood/detent/internal/store"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 type chunkAuditBackend struct {
@@ -84,7 +85,18 @@ func (b *chunkAuditBackend) RunTurn(ctx context.Context, req AgentTurnRequest, u
 			return result, err
 		}
 	}
+	if strings.Contains(b.mode, "zero") {
+		if b.mode == "refused zero after started" && input.Chunk.Index > 0 {
+			return result, errors.New("provider start refused")
+		}
+		if err := update(AgentUpdate{Type: AgentUpdateTurnStarted, TurnID: "audit-turn", AuxiliaryTurn: b.mode == "auxiliary zero usage"}); err != nil {
+			return result, err
+		}
+	}
 	tokens := AgentTokenUsage{TotalTokens: 10}
+	if strings.Contains(b.mode, "zero") {
+		tokens = AgentTokenUsage{}
+	}
 	if b.mode == "reported cost" {
 		if err := update(AgentUpdate{Type: AgentUpdateTokenUsage, Tokens: AgentTokenUsage{InputTokens: 4, OutputTokens: 1, TotalTokens: 5}}); err != nil {
 			return result, err
@@ -103,8 +115,8 @@ func (b *chunkAuditBackend) RunTurn(ctx context.Context, req AgentTurnRequest, u
 			output = `{"verdict":"undetermined","summary":"Potential p2","findings":[{"id":"lead","certainty":"undetermined","body":"Potential cross-file bypass","path":"a.go","unresolved_fact":"Whether caller authenticates"}]}`
 		}
 		if input.Verification != nil {
-			if input.Chunk.Index == 0 && (!agentResumeEmpty(req.Resume) || req.Model != "complex-model") {
-				b.t.Fatal("chunked verification resumed lower-model conversation")
+			if input.Chunk.Index == 0 && (!agentResumeEmpty(req.Resume) || req.Model != "audit-model") {
+				b.t.Fatal("chunked verification resumed initial conversation or changed model")
 			}
 			result := securityaudit.Result{Verdict: securityaudit.VerdictPass, Summary: "Caller enforces authorization", Findings: append([]securityaudit.Finding(nil), input.Verification.Findings...)}
 			for index := range result.Findings {
@@ -166,8 +178,9 @@ func (b *chunkAuditBackend) RunTurn(ctx context.Context, req AgentTurnRequest, u
 
 func TestRunnerChunkedAudit(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"pass", "chunked verification", "chunked verification late confirmation", "chunked verification late rejection", "chunked verification early confirmation", "chunked verification early rejection", "cumulative usage", "reported cost", "early finding", "late finding", "provider failure", "malformed", "mismatched conversation", "missing conversation", "missing process", "tool use", "cancelled", "usage budget", "resume unavailable", "timeout", "process reap failure", "artifact reap failure"} {
+	for _, mode := range []string{"pass", "zero usage", "auxiliary zero usage", "refused zero after started", "chunked verification", "chunked verification late confirmation", "chunked verification late rejection", "chunked verification early confirmation", "chunked verification early rejection", "cumulative usage", "reported cost", "early finding", "late finding", "provider failure", "malformed", "mismatched conversation", "missing conversation", "missing process", "tool use", "cancelled", "usage budget", "resume unavailable", "timeout", "process reap failure", "artifact reap failure"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			run := func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
@@ -178,15 +191,14 @@ func TestRunnerChunkedAudit(t *testing.T) {
 				cfg := config.Default()
 				cfg.Agents.ModelSelection.Enabled = new(false)
 				if strings.HasPrefix(mode, "chunked verification") {
-					cfg.Agents.ModelSelection.ComplexModel = new("complex-model")
-					backend.models = []AgentModel{{ID: "complex-model", Model: "complex-model", SupportedReasoningEfforts: []string{"low", "medium", "high"}}}
+					backend.models = []AgentModel{{ID: "audit-model", Model: "audit-model", SupportedReasoningEfforts: []string{"low", "medium", "high"}}}
 				}
 				cfg.Agents.Backends = []config.AgentBackend{{ID: "audit", Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "test-audit"}}
 				cfg.Agents.Routes = []config.AgentRoute{{Name: "audit", Role: RoleSecurityAudit, Backend: "audit", Model: "audit-model", Default: true}}
 				sessionStore := &scratchReapSessionStore{fakeSessionStore: &fakeSessionStore{sessionID: 73}, process: store.WorkerProcess{SessionID: 73}}
 				reapFailure := errors.New("audit process reap failed")
 				auditRoot := t.TempDir()
-				runner, err := NewRunner(Dependencies{ProjectID: "project", Workflow: config.Workflow{Config: cfg}, Workspace: &fakeWorkspaceBackend{}, AgentBackends: map[string]AgentBackend{"audit": backend}, SecurityAuditRoot: auditRoot, Store: sessionStore, ReapWorkerProcess: func(_ context.Context, identity procgroup.Identity, _ time.Duration) (procgroup.TerminationOutcome, error) {
+				runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, ProjectID: "project", Workflow: config.Workflow{Config: cfg}, Workspace: &fakeWorkspaceBackend{}, AgentBackends: map[string]AgentBackend{"audit": backend}, SecurityAuditRoot: auditRoot, Store: sessionStore, ReapWorkerProcess: func(_ context.Context, identity procgroup.Identity, _ time.Duration) (procgroup.TerminationOutcome, error) {
 					request := backend.requests[len(backend.requests)-1]
 					if mode != "missing process" && identity.PID != 4242 {
 						t.Fatalf("reaped the wrong audit worker: %+v", identity)
@@ -228,7 +240,24 @@ func TestRunnerChunkedAudit(t *testing.T) {
 					}
 					return nil
 				}})
-				wantError := !strings.HasPrefix(mode, "chunked verification") && mode != "pass" && mode != "early finding" && mode != "late finding" && mode != "cumulative usage" && mode != "reported cost"
+				if strings.Contains(mode, "zero") {
+					want := len(backend.requests)
+					if mode == "auxiliary zero usage" {
+						want = 0
+					}
+					if mode == "refused zero after started" {
+						want = 1
+					}
+					if len(usageExecution.entries) != want {
+						t.Fatalf("witnessed audit usage = %+v, want %d sessions", usageExecution.entries, want)
+					}
+					for _, entry := range usageExecution.entries {
+						if entry.SourceID == "" || entry.Input != 0 || entry.CachedInput != 0 || entry.Output != 0 || entry.ReportedCostMicros != nil {
+							t.Fatalf("zero session fabricated consumption: %+v", entry)
+						}
+					}
+				}
+				wantError := !strings.HasPrefix(mode, "chunked verification") && mode != "pass" && mode != "early finding" && mode != "late finding" && mode != "cumulative usage" && mode != "reported cost" && mode != "zero usage" && mode != "auxiliary zero usage"
 				if (err != nil) != wantError {
 					t.Fatalf("audit error = %v", err)
 				}
@@ -263,12 +292,23 @@ func TestRunnerChunkedAudit(t *testing.T) {
 				if backend.covered.String() != snapshot.Diff || sessionStore.finished.Turns != int64(len(backend.requests)-backend.sequenceStart) || execution.SessionID != 73 || execution.InvocationID == "" || execution.ProviderThreadID != "audit-thread" {
 					t.Fatal("aggregate lost complete source or runtime attribution")
 				}
-				if sessionStore.finished.TotalTokens != int64(10*(len(backend.requests)-backend.sequenceStart)) {
+				wantTokens := int64(10 * (len(backend.requests) - backend.sequenceStart))
+				if strings.Contains(mode, "zero") {
+					wantTokens = 0
+				}
+				if sessionStore.finished.TotalTokens != wantTokens {
 					t.Fatalf("usage was reset across chunks: %d", sessionStore.finished.TotalTokens)
 				}
 				if mode == "reported cost" {
 					var input, output, cost, reports int64
+					latest := make(map[string]tracker.NativeUsage)
 					for _, entry := range usageExecution.entries {
+						if entry.SourceID == "" || entry.Revision <= latest[entry.SourceID].Revision {
+							t.Fatalf("audit usage lost source identity or revision ordering: %+v", entry)
+						}
+						latest[entry.SourceID] = entry
+					}
+					for _, entry := range latest {
 						input += entry.Input
 						output += entry.Output
 						if entry.ReportedCostMicros != nil {

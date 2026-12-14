@@ -9,11 +9,15 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/billing"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 func TestHostedBillingResultLimits(t *testing.T) {
@@ -30,11 +34,16 @@ func TestHostedBillingResultLimits(t *testing.T) {
 			t.Run(deployment+"/"+test.name, func(t *testing.T) {
 				t.Parallel()
 				f, ctx := newHostedKeyMCPFixture(t, deployment, "owner")
-				now := f.service.config.now().UTC()
-				operatorSQL(t, f.hostedSecurityFixture, `INSERT INTO attempt_usage
- (attempt_id, organization_id, project_id, period, provider, model, input, currency, updated_at)
- VALUES ('attempt_usage_fixture', ?, ?, ?, 'example-provider', ?, 100, 'USD', ?)`,
-					f.service.config.Hosted.OrganizationID, f.project, usagePeriod(now), test.model, formatHubTime(now))
+				now := f.service.config.Clock().UTC()
+				db := hostedPostgresAdmin(t, f.service)
+				organization := tracker.OrganizationID(f.service.config.Hosted.OrganizationID)
+				issue := seedAnalyticsTestWorkItem(t, f.service, organization, f.project, "billing-usage", 1, "Usage fixture", "Todo", now.Add(-time.Minute))
+				seedAnalyticsTestAttempt(t, db, f.service, hubscope.NativeScope{Organization: organization, Project: f.project}, issue.WorkItemID, "attempt_usage_fixture", "succeeded", now.Add(-time.Minute), now, tracker.NativeRunData{})
+				if _, err := db.ExecContext(t.Context(), `INSERT INTO attempt_usage
+ (attempt_id, organization_id, project_id, period, provider, model, input, cached_input, output, cost_estimate, currency, updated_at)
+ SELECT 'attempt_usage_fixture', $1, $2, $3, 'example-provider', CASE WHEN $6 THEN n::text || '-' || substr($4, n*512+1, 512) ELSE $4 END, 100, 0, 0, 0, 'USD', $5 FROM generate_series(0, CASE WHEN $6 THEN (length($4)-1)/512 ELSE 0 END) n`, organization, f.project, usagePeriod(now), test.model, now, test.oversized); err != nil {
+					t.Fatal(err)
+				}
 				result, err := (hostedOperatorExecutor{f.service}).Execute(ctx, operatortool.Call{
 					Name: operatortool.HostedUsage, Arguments: json.RawMessage(`{"range":"24h"}`),
 				})
@@ -72,14 +81,14 @@ func TestBillingCommandResponseLoss(t *testing.T) {
 	f, provider := newHostedCustomerFixture(t)
 	loss := &billingResponseLossProvider{hostedCustomerProvider: provider, sessions: make(map[string]billing.Session)}
 	f.service.config.Hosted.Billing.Provider = loss
-	var credential apiCredential
+	var credential hubapi.APICredential
 	f.service.echo.GET("/billing-command-fixture", func(c echo.Context) error {
 		var err error
 		credential, err = f.service.hostedBillingOwner(c.Request().Context(), c)
 		return err
 	})
 	requireNativeStatus(t, f.page(t, "owner", "/billing-command-fixture"), http.StatusOK)
-	authorize := func(context.Context) (apiCredential, error) { return credential, nil }
+	authorize := func(context.Context) (hubapi.APICredential, error) { return credential, nil }
 	if _, err := f.service.checkoutBilling(t.Context(), authorize, "price_fixture", "lost-response"); err == nil {
 		t.Fatal("fixture did not lose response")
 	}
@@ -122,14 +131,14 @@ func TestBillingStatusCreditCursor(t *testing.T) {
 	t.Parallel()
 	for _, deployment := range []string{"shared", "dedicated"} {
 		t.Run(deployment, func(t *testing.T) {
-			f, ctx := newHostedKeyMCPFixture(t, deployment, "owner")
+			f, ctx := newOperatorKeyFixture(t, deployment, "owner")
 			d := f.service.database
 			d.aiCreditMode = billing.ModeTest
-			if _, err := d.db.ExecContext(t.Context(), `INSERT INTO ai_credit_accounts(organization_id,mode,balance_micros) VALUES(?,'test',123)`, d.hostedOrganization); err != nil {
+			if _, err := f.admin.ExecContext(t.Context(), `INSERT INTO ai_credit_accounts(organization_id,mode,balance_micros) VALUES($1,'test',123)`, d.hostedOrganization); err != nil {
 				t.Fatal(err)
 			}
 			for index := range 3 {
-				if _, err := d.db.ExecContext(t.Context(), `INSERT INTO ai_credit_transactions(organization_id,mode,source,amount_micros,kind,recorded_at) VALUES(?,'test',?,123,'purchase',?)`, d.hostedOrganization, fmt.Sprintf("purchase-%d", index), int64(index+1)); err != nil {
+				if _, err := f.admin.ExecContext(t.Context(), `INSERT INTO ai_credit_transactions(organization_id,mode,source,amount_micros,kind,recorded_at) VALUES($1,'test',$2,123,'purchase',$3)`, d.hostedOrganization, fmt.Sprintf("purchase-%d", index), time.UnixMicro(int64(index+1)).UTC()); err != nil {
 					t.Fatal(err)
 				}
 			}

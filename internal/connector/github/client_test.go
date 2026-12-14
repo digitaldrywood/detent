@@ -24,10 +24,6 @@ import (
 )
 
 func TestClientGraphQLSendsBearerRequest(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	requests := make(chan map[string]any, 1)
@@ -98,10 +94,6 @@ func TestClientGraphQLSendsBearerRequest(t *testing.T) {
 }
 
 func TestClientGraphQLStopsLookupsAfterRateLimitResponse(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	tests := []struct {
@@ -289,10 +281,6 @@ func TestClientGraphQLPrimaryExhaustionExpires(t *testing.T) {
 }
 
 func TestClientStopsLookupsAfterHeaderlessForbiddenRateLimitResponse(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	tests := []struct {
@@ -349,10 +337,6 @@ func TestClientStopsLookupsAfterHeaderlessForbiddenRateLimitResponse(t *testing.
 }
 
 func TestClientGraphQLSecondaryBackoffExpires(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	tests := []struct {
@@ -454,10 +438,6 @@ func TestClientGraphQLSecondaryBackoffExpires(t *testing.T) {
 }
 
 func TestConnectorRateLimitProbesRequireFreshResponse(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	tests := []struct {
@@ -550,10 +530,6 @@ func TestConnectorRateLimitProbesRequireFreshResponse(t *testing.T) {
 }
 
 func TestClientGraphQLSuccessfulMutationClearsRateLimitResponse(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	var calls atomic.Int64
@@ -599,10 +575,6 @@ func TestClientGraphQLSuccessfulMutationClearsRateLimitResponse(t *testing.T) {
 }
 
 func TestConnectorProbeRESTRateLimitPreservesRetryAfter(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	var calls atomic.Int64
@@ -707,10 +679,6 @@ func TestClientTrackerAvailabilityClassification(t *testing.T) {
 }
 
 func TestClientReportsResponseProgress(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	tests := []struct {
@@ -791,10 +759,6 @@ func TestClientReportsResponseProgress(t *testing.T) {
 }
 
 func TestClientGraphQLClassifiesFailures(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	tests := []struct {
@@ -918,10 +882,6 @@ func TestClassifyStatusMapsCommentCapToResourceExhaustion(t *testing.T) {
 }
 
 func TestClientGraphQLRefreshesTokenAfterAuthFailure(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	source := newRefreshingTokenTestSource("stale-token", "fresh-token")
@@ -991,10 +951,6 @@ func TestClientGraphQLRefreshesTokenAfterAuthFailure(t *testing.T) {
 }
 
 func TestClientRESTRefreshesTokenAfterAuthFailure(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	source := newRefreshingTokenTestSource("stale-token", "fresh-token")
@@ -1260,10 +1216,6 @@ func TestClientRESTLogsUnexpectedFailuresByDefault(t *testing.T) {
 }
 
 func TestClientRESTAggregatesUsageAndBacksOffAfterRateLimit(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	resetAt := time.Date(2026, 6, 1, 13, 0, 0, 0, time.UTC)
@@ -1357,10 +1309,6 @@ func TestClientRESTAggregatesUsageAndBacksOffAfterRateLimit(t *testing.T) {
 }
 
 func TestClientRESTDoesNotGloballyBackOffAfterSecondaryFanoutThrottle(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	resetAt := time.Date(2026, 6, 1, 13, 0, 0, 0, time.UTC)
@@ -1436,10 +1384,6 @@ func TestClientRESTDoesNotGloballyBackOffAfterSecondaryFanoutThrottle(t *testing
 }
 
 func TestClientRESTStopsFanoutAtRequestCap(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	var calls atomic.Int64
@@ -1569,10 +1513,6 @@ func TestNewClientLogsEffectiveRESTFanoutCap(t *testing.T) {
 }
 
 func TestClientRESTFanoutBudgetsIsolateProjectOperations(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	var calls atomic.Int64
@@ -1666,10 +1606,6 @@ func TestSortedRESTEndpointUsagesUsesBudgetTieBreakers(t *testing.T) {
 }
 
 func TestClientRESTCountsRepositoryIssuesAsFanout(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	var calls atomic.Int64
@@ -1733,6 +1669,9 @@ func TestRESTFanoutEndpointFamilyIncludesBulkHydrationReads(t *testing.T) {
 		{name: "issue dependencies", path: "/repos/digitaldrywood/detent/issues/1384/dependencies/blocked_by?per_page=100", wantFamily: "issue dependencies"},
 		{name: "issue field values", path: "/repos/digitaldrywood/detent/issues/1384/issue-field-values?per_page=100", wantFamily: "issue field values"},
 		{name: "workflow run", path: "/repos/digitaldrywood/detent/actions/runs/8001", wantFamily: "workflow runs"},
+		{name: "workflow run attempt", path: "/repos/digitaldrywood/detent/actions/runs/8001/attempts/1", wantFamily: "workflow runs"},
+		{name: "workflow run attempt jobs", path: "/repos/digitaldrywood/detent/actions/runs/8001/attempts/1/jobs?per_page=100", wantFamily: "workflow runs"},
+		{name: "workflow job", path: "/repos/digitaldrywood/detent/actions/jobs/9001", wantFamily: "workflow runs"},
 		{name: "check run annotations", path: "/repos/digitaldrywood/detent/check-runs/9001/annotations?per_page=100", wantFamily: "check run annotations"},
 	}
 
@@ -1752,10 +1691,6 @@ func TestRESTFanoutEndpointFamilyIncludesBulkHydrationReads(t *testing.T) {
 }
 
 func TestClientRESTStopsEndpointFamilyFanoutBelowReserve(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	resetAt := time.Now().UTC().Add(time.Hour)
@@ -1822,10 +1757,6 @@ func TestClientRESTStopsEndpointFamilyFanoutBelowReserve(t *testing.T) {
 }
 
 func TestClientRESTAllowsFanoutAfterReserveSnapshotReset(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	resetAt := time.Now().UTC().Add(-time.Minute)
@@ -1877,10 +1808,6 @@ func TestClientRESTAllowsFanoutAfterReserveSnapshotReset(t *testing.T) {
 }
 
 func TestClientRESTAllowsCoreFanoutAfterSearchPoolBelowReserve(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	var calls atomic.Int64
@@ -1972,10 +1899,6 @@ func TestClientFlushRESTRateLimitUsagePrefersCoreBudget(t *testing.T) {
 }
 
 func TestClientFlushRESTRateLimitUsageAttributesEndpointBudgets(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	now := time.Now().UTC().Truncate(time.Second)
@@ -2084,10 +2007,6 @@ func TestClientRESTCredentialIdentityStaysStableAcrossInstallationTokenRotation(
 }
 
 func TestClientDoesNotWarnOnExpectedSharedRESTBudgetUsage(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	tests := []struct {
@@ -2141,10 +2060,6 @@ func TestClientDoesNotWarnOnExpectedSharedRESTBudgetUsage(t *testing.T) {
 }
 
 func TestClientCoalescesExpectedSharedRESTBudgetDivergence(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	resetAt := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
@@ -2317,10 +2232,6 @@ func mustAtoi(t *testing.T, value string) int {
 }
 
 func TestClientRESTBackoffAppliesAcrossClientsWithSharedToken(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	token := StaticTokenSource(t.TempDir())
@@ -2450,10 +2361,6 @@ func TestClientRESTBackoffLifetimeAcrossRecreatedClients(t *testing.T) {
 }
 
 func TestClientReportsStaleAuthWhenRefreshFails(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	source := newRefreshingTokenTestSource("stale-token", "")
@@ -2511,10 +2418,6 @@ func restEndpointUsage(usages []connector.RESTEndpointUsage, family string) conn
 }
 
 func TestClientGraphQLCapturesRateLimitSnapshot(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	resetAt := time.Date(2026, 6, 1, 13, 0, 0, 0, time.UTC)
@@ -2556,10 +2459,6 @@ func TestClientGraphQLCapturesRateLimitSnapshot(t *testing.T) {
 }
 
 func TestClientGraphQLAggregatesRateLimitCostsByQueryType(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	responses := make(chan string, 3)
@@ -2647,10 +2546,6 @@ func TestClientGraphQLAggregatesRateLimitCostsByQueryType(t *testing.T) {
 }
 
 func TestClientGraphQLRecordsRateLimitStatusWithoutSnapshot(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -2690,10 +2585,6 @@ func TestClientGraphQLRecordsRateLimitStatusWithoutSnapshot(t *testing.T) {
 }
 
 func TestClientGraphQLRateLimitFailureDoesNotPublishStaleSnapshot(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	resetAt := time.Date(2026, 6, 1, 13, 0, 0, 0, time.UTC)
@@ -2742,10 +2633,6 @@ func TestClientGraphQLRateLimitFailureDoesNotPublishStaleSnapshot(t *testing.T) 
 }
 
 func TestClientGraphQLInfersMutationCostsFromHeaders(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	resetAt := time.Date(2026, 6, 1, 13, 0, 0, 0, time.UTC)
@@ -2915,10 +2802,6 @@ func TestClientGraphQLCountsStaleHeaderInferredMutation(t *testing.T) {
 }
 
 func TestClientGraphQLCapturesRetryAfterRateLimit(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -2955,10 +2838,6 @@ func TestClientGraphQLCapturesRetryAfterRateLimit(t *testing.T) {
 }
 
 func TestClientGraphQLClearsRetryAfterOnHeaderRefresh(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	responses := make(chan func(http.ResponseWriter), 2)
@@ -3036,10 +2915,6 @@ func TestClientGraphQLClearsRetryAfterOnHeaderRefresh(t *testing.T) {
 }
 
 func TestClientGraphQLRejectsInvalidPayloads(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 
 	tests := []struct {
@@ -3201,18 +3076,25 @@ func TestClientRESTResourceReserveAdmission(t *testing.T) {
 	tests := []struct {
 		name            string
 		path            string
+		coreLimit       int64
 		coreRemaining   int64
 		searchRemaining int64
+		policyReserve   int64
+		contextReserve  int64
 		conditional     bool
 		expired         bool
 		want            error
 	}{
-		{name: "healthy search with reserved core", path: "/search/issues", coreRemaining: 900, searchRemaining: 29},
-		{name: "last search request", path: "/search/issues", coreRemaining: 4900, searchRemaining: 1},
-		{name: "core at reserve", path: "/repos/o/r/pulls", coreRemaining: 1000, searchRemaining: 29, want: ErrRESTBudgetReserved},
-		{name: "core above reserve with empty search", path: "/repos/o/r/pulls", coreRemaining: 1001, searchRemaining: 0},
-		{name: "conditional core at reserve", path: "/repos/o/r/pulls", coreRemaining: 1000, conditional: true},
-		{name: "expired core reserve", path: "/repos/o/r/pulls", coreRemaining: 900, expired: true},
+		{name: "healthy search with reserved core", path: "/search/issues", coreLimit: 5000, coreRemaining: 900, searchRemaining: 29, policyReserve: 1000},
+		{name: "last search request", path: "/search/issues", coreLimit: 5000, coreRemaining: 4900, searchRemaining: 1, policyReserve: 1000},
+		{name: "core at reserve", path: "/repos/o/r/pulls", coreLimit: 5000, coreRemaining: 1000, searchRemaining: 29, policyReserve: 1000, want: ErrRESTBudgetReserved},
+		{name: "core above reserve with empty search", path: "/repos/o/r/pulls", coreLimit: 5000, coreRemaining: 1001, searchRemaining: 0, policyReserve: 1000},
+		{name: "conditional core at reserve", path: "/repos/o/r/pulls", coreLimit: 5000, coreRemaining: 1000, policyReserve: 1000, conditional: true},
+		{name: "expired core reserve", path: "/repos/o/r/pulls", coreLimit: 5000, coreRemaining: 900, policyReserve: 1000, expired: true},
+		{name: "context reserve refuses workflow job at reserve", path: "/repos/o/r/actions/jobs/456", coreLimit: 5000, coreRemaining: 1000, contextReserve: 1000, want: ErrRESTBudgetReserved},
+		{name: "context reserve allows workflow job above reserve", path: "/repos/o/r/actions/jobs/456", coreLimit: 5000, coreRemaining: 1001, contextReserve: 1000},
+		{name: "context reserve scales for smaller configured quota", path: "/repos/o/r/actions/runs/123/attempts/1", coreLimit: 1000, coreRemaining: 1000, contextReserve: 1000},
+		{name: "context reserve protects scaled floor on smaller quota", path: "/repos/o/r/actions/runs/123/attempts/1", coreLimit: 1000, coreRemaining: 200, contextReserve: 1000, want: ErrRESTBudgetReserved},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -3224,14 +3106,14 @@ func TestClientRESTResourceReserveAdmission(t *testing.T) {
 			family := restEndpointFamily(http.MethodGet, tt.path)
 			resource := restEndpointRateLimitResource(family)
 			remaining := tt.coreRemaining
-			limit := int64(5000)
+			limit := tt.coreLimit
 			if resource == "search" {
 				remaining = tt.searchRemaining
 				limit = 30
 			}
 			client := &Client{
 				logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-				restPolicy: RESTBudgetPolicy{MinRemainingReserve: 1000},
+				restPolicy: RESTBudgetPolicy{MinRemainingReserve: tt.policyReserve},
 				restBudgets: map[string]connector.RESTRateLimitBudget{
 					restCredentialFamilyKey("test", family): {
 						CredentialIdentity: "test",
@@ -3242,7 +3124,11 @@ func TestClientRESTResourceReserveAdmission(t *testing.T) {
 					},
 				},
 			}
-			err := client.restBudgetPolicyError(context.Background(), "test", http.MethodGet, tt.path, tt.conditional, now)
+			ctx := context.Background()
+			if tt.contextReserve > 0 {
+				ctx = WithRESTCoreReserve(ctx, tt.contextReserve)
+			}
+			err := client.restBudgetPolicyError(ctx, "test", http.MethodGet, tt.path, tt.conditional, now)
 			if !errors.Is(err, tt.want) {
 				t.Fatalf("admission error = %v, want %v", err, tt.want)
 			}
@@ -3470,10 +3356,6 @@ func TestClientRESTResourceReserveAdmissionUsesEndpointFamilyWindow(t *testing.T
 }
 
 func TestConnectorRESTResourceReserveRecovery(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 	tests := []struct {
 		name      string
@@ -3562,10 +3444,6 @@ func TestClientGraphQLSecondaryRepeatedFailures(t *testing.T) {
 }
 
 func TestClientGraphQLSecondarySharedAcrossProjects(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 	for _, sameCredential := range []bool{true, false} {
 		t.Run(strconv.FormatBool(sameCredential), func(t *testing.T) {

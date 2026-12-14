@@ -6,17 +6,33 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"path/filepath"
+	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/labstack/echo/v4"
+
+	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/chat"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 type importFixtureBackend struct {
+	issueComment   bool
 	incompleteBody bool
 	failPage       bool
 	omitDependency bool
@@ -40,7 +56,11 @@ func (b *importFixtureBackend) FetchImportPage(_ context.Context, request GitHub
 		if b.incompleteBody && request.IssueNumber == 2 {
 			body = "## Roadmap Summary\nRepair the failed build."
 		}
-		return GitHubImportPage{Issue: &IssueSource{NodeID: id, Number: request.IssueNumber, Title: "Imported issue", Body: body, URL: fmt.Sprintf("https://github.com/digitaldrywood/detent/issues/%d", request.IssueNumber), State: "open", AuthorID: "author", Labels: []string{"Todo"}, Assignees: []string{}, CreatedAt: now.Add(-time.Hour), UpdatedAt: now}, Records: []GitHubImportRecord{{SourceKey: "issue:" + id, Kind: "issue", Data: json.RawMessage(`{"id":"` + id + `"}`)}}, Gaps: []string{"Deleted comments and edit revisions are unavailable"}}, nil
+		page := GitHubImportPage{Issue: &IssueSource{NodeID: id, Number: request.IssueNumber, Title: "Imported issue", Body: body, URL: fmt.Sprintf("https://github.com/%s/issues/%d", request.Repository, request.IssueNumber), State: "open", AuthorID: "author", Labels: []string{"Todo"}, Assignees: []string{}, CreatedAt: now.Add(-time.Hour), UpdatedAt: now}, Records: []GitHubImportRecord{{SourceKey: "issue:" + id, Kind: "issue", Data: json.RawMessage(`{"id":"` + id + `"}`)}}, Gaps: []string{"Deleted comments and edit revisions are unavailable"}}
+		if b.issueComment {
+			page.Records = append(page.Records, comment)
+		}
+		return page, nil
 	case "comments":
 		if request.Cursor == "" {
 			return GitHubImportPage{Records: []GitHubImportRecord{comment}, NextCursor: "page2"}, nil
@@ -67,281 +87,24 @@ func (b *importFixtureBackend) FetchImportPage(_ context.Context, request GitHub
 	}
 }
 
-func TestProjectIntegrationGitHubAppInstallation(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name       string
-		profile    string
-		repository string
-		installed  bool
-		disabled   bool
-		fail       bool
-		wantRead   bool
-	}{
-		{"installed", "native", "acme/orders", true, false, false, true},
-		{"not installed", "native", "acme/orders", false, false, false, true},
-		{"lookup failure", "native", "acme/orders", false, false, true, true},
-		{"unassociated", "native", "", false, false, false, false},
-		{"compatibility", "github_compatible", "acme/orders", false, false, false, false},
-		{"transport disabled", "native", "acme/orders", false, true, false, false},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			reads := 0
-			service := openTestService(t, Config{
-				DatabasePath:     filepath.Join(t.TempDir(), "hub.db"),
-				GitHubDisabled:   test.disabled,
-				ReconcileBackend: &scriptedReconcileBackend{},
-				GitHubAppInstallation: func(_ context.Context, repository string) (GitHubAppInstallation, error) {
-					reads++
-					if repository != test.repository {
-						t.Errorf("repository = %q", repository)
-					}
-					if test.fail {
-						return GitHubAppInstallation{}, errors.New("App lookup unavailable")
-					}
-					return GitHubAppInstallation{Slug: "detent-cloud", InstallURL: "https://github.com/apps/detent-cloud/installations/new", Installed: test.installed}, nil
-				},
-			})
-			f := newNativeFixture(t, service, "", "app-installation")
-			if _, err := service.database.db.ExecContext(t.Context(), "UPDATE projects SET profile=?, checkout_repository=? WHERE id=?", test.profile, test.repository, f.project.ID); err != nil {
-				t.Fatal(err)
-			}
-			r := performHubAPIRequest(t, service, http.MethodGet, f.base+"/integration", testHubAdminToken, nil)
-			if test.fail {
-				requireNativeStatus(t, r, http.StatusInternalServerError)
-			} else {
-				requireNativeStatus(t, r, http.StatusOK)
-				var integration ProjectIntegration
-				decodeHubResponse(t, r, &integration)
-				if test.wantRead {
-					if integration.GitHubAppInstalled == nil || *integration.GitHubAppInstalled != test.installed || integration.GitHubAppSlug != "detent-cloud" || integration.GitHubAppInstallURL != "https://github.com/apps/detent-cloud/installations/new" {
-						t.Fatalf("installation = %+v", integration)
-					}
-				} else if integration.GitHubAppInstalled != nil || integration.GitHubAppSlug != "" || integration.GitHubAppInstallURL != "" {
-					t.Fatalf("unexpected installation = %+v", integration)
-				}
-			}
-			if (reads == 1) != test.wantRead {
-				t.Fatalf("installation reads = %d", reads)
-			}
-		})
-	}
-}
-
-func TestProjectIntegrationManualImport(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name       string
-		profile    string
-		bound      bool
-		checkout   string
-		stored     string
-		intake     string
-		want       int
-		wantStored string
-	}{
-		{"native bound disabled", "native", true, "", "disabled", "", http.StatusOK, "disabled"},
-		{"native bound manual", "native", true, "", "manual", "", http.StatusOK, "manual"},
-		{"native checkout disabled", "native", false, "acme/orders", "disabled", "", http.StatusOK, "disabled"},
-		{"native checkout manual", "native", false, "acme/orders", "manual", "", http.StatusOK, "manual"},
-		{"native unbound", "native", false, "", "disabled", "", http.StatusUnprocessableEntity, "disabled"},
-		{"compatibility omitted", "github_compatible", true, "", "manual", "", http.StatusUnprocessableEntity, "manual"},
-		{"automatic disabled rejected", "native", true, "", "disabled", "automatic", http.StatusUnprocessableEntity, "disabled"},
-		{"automatic manual rejected", "native", true, "", "manual", "automatic", http.StatusUnprocessableEntity, "manual"},
-		{"automatic checkout rejected", "native", false, "acme/orders", "disabled", "automatic", http.StatusUnprocessableEntity, "disabled"},
-		{"enable manual import", "native", true, "", "disabled", "manual", http.StatusOK, "manual"},
-		{"enable checkout import", "native", false, "acme/orders", "disabled", "manual", http.StatusOK, "manual"},
-		{"disable manual import", "native", true, "", "manual", "disabled", http.StatusOK, "disabled"},
-		{"unchanged disabled", "native", true, "", "disabled", "disabled", http.StatusOK, "disabled"},
-		{"unchanged manual", "native", true, "", "manual", "manual", http.StatusOK, "manual"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			f := newIntegrationFixture(t, &importFixtureBackend{})
-			job := startImportFixture(t, f, 3, false, 0)
-			if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE projects SET profile = ?, checkout_repository = ?, github_intake = ?, repository_id = CASE WHEN ? THEN repository_id ELSE NULL END WHERE id = ?`, test.profile, test.checkout, test.stored, test.bound, f.project.ID); err != nil {
-				t.Fatal(err)
-			}
-			request := map[string]any{"idempotency_key": "preserve-intake", "expected_revision": "2", "projection": "disabled", "repository_enabled": false, "archive_completed_after_days": 30}
-			if test.intake != "" {
-				request["intake"] = test.intake
-			}
-			response := performHubAPIRequest(t, f.service, http.MethodPut, f.base+"/integration", f.token, request)
-			requireNativeStatus(t, response, test.want)
-			if test.want == http.StatusOK {
-				var saved ProjectIntegration
-				decodeHubResponse(t, response, &saved)
-				if saved.Intake != "automatic" || saved.Revision != 3 || saved.ManualImportEnabled != (test.wantStored == "manual") {
-					t.Fatalf("saved integration = %+v", saved)
-				}
-			}
-			var stored string
-			var revision tracker.Revision
-			if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT github_intake, integration_revision FROM projects WHERE id = ?", f.project.ID).Scan(&stored, &revision); err != nil {
-				t.Fatal(err)
-			}
-			if stored != test.wantStored || (test.want != http.StatusOK && revision != 2) {
-				t.Fatalf("stored intake = %q, want %q; revision = %d", stored, test.wantStored, revision)
-			}
-			if test.profile == "native" && test.bound {
-				wantImport := http.StatusOK
-				if test.wantStored == "disabled" {
-					wantImport = http.StatusUnprocessableEntity
-					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/imports/"+job.ID+"/advance", f.token, map[string]any{"expected_revision": fmt.Sprint(job.Revision)}), wantImport)
-				}
-				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/imports", f.token, map[string]any{"idempotency_key": "import-after-save", "issue_number": 4}), wantImport)
-			}
-		})
-	}
-}
-
-func TestNativeProjectRepositoryBindingAndIntake(t *testing.T) {
-	t.Parallel()
-	backend := &scriptedReconcileBackend{steps: []reconcileStep{{snapshot: ReconcileSnapshot{Repository: RepositorySource{NodeID: "R_repo", Owner: "digitaldrywood", Name: "detent", UpdatedAt: time.Now().UTC()}}}}}
-	imports := &importFixtureBackend{}
-	service := openTestService(t, Config{DatabasePath: filepath.Join(t.TempDir(), "hub.db"), ReconcileBackend: backend, ImportBackend: imports})
-	f := newNativeFixture(t, service, "", "native-bind")
-	existing := f.create(t, "existing-native")
-	r := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/integration/repository", testHubAdminToken, map[string]any{"idempotency_key": "bind", "expected_revision": "1", "repository": "digitaldrywood/detent"})
-	requireNativeStatus(t, r, http.StatusOK)
-	var integration ProjectIntegration
-	decodeHubResponse(t, r, &integration)
-	if integration.Profile != "native" || integration.Repository != "digitaldrywood/detent" || integration.Intake != "automatic" {
-		t.Fatalf("binding = %+v", integration)
-	}
-	projectResponse := performHubAPIRequest(t, f.service, http.MethodGet, f.base, testHubAdminToken, nil)
-	requireNativeStatus(t, projectResponse, http.StatusOK)
-	var definition tracker.NativeProject
-	if err := json.Unmarshal(projectResponse.Body.Bytes(), &definition); err != nil || definition.CloneURL != "https://github.com/digitaldrywood/detent.git" || definition.Repository != "digitaldrywood/detent" {
-		t.Fatalf("bound repository metadata: %+v, %v", definition, err)
-	}
-	// A replay must consult its receipt before current-revision/provider checks.
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/integration/repository", testHubAdminToken, map[string]any{"idempotency_key": "bind", "expected_revision": "1", "repository": "digitaldrywood/detent"}), http.StatusOK)
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/integration/repository", testHubAdminToken, map[string]any{"idempotency_key": "bind", "expected_revision": "2", "repository": "digitaldrywood/detent"}), http.StatusConflict)
-	requests := backend.Requests()
-	if len(requests) != 1 || !requests[0].SkipIssues || !requests[0].SkipRepository {
-		t.Fatalf("binding fetched issue or PR data: %+v", requests)
-	}
-	r = performHubAPIRequest(t, f.service, http.MethodPut, f.base+"/integration", testHubAdminToken, map[string]any{"idempotency_key": "intake", "expected_revision": fmt.Sprint(integration.Revision), "intake": "manual", "projection": "disabled", "repository_enabled": false})
-	requireNativeStatus(t, r, http.StatusOK)
-	job := advanceImportFixture(t, f, startImportFixture(t, f, 3, false, 0))
-	if !job.IntakePending || job.WorkItemID == string(existing.WorkItemID) {
-		t.Fatalf("new native intake = %+v", job)
-	}
-	scope := nativeScope{organization: f.project.OrganizationID, project: f.project.ID, credential: apiCredential{ID: bootstrapTokenID, Scope: apiScopeAdmin}}
-	for _, pending := range []bool{true, false} {
-		if !pending {
-			job = finishImportFixture(t, f, job)
-		}
-		tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ids, err := claimCandidateIDs(t.Context(), tx, claimCandidateQuery{NativeScope: &scope, Scope: string(f.project.ID)}, nil, nil, nil, nil, nil, nil, nil, nil)
-		if err != nil {
-			tx.Rollback()
-			t.Fatal(err)
-		}
-		tx.Rollback()
-		want := 1
-		if !pending {
-			want = 2
-		}
-		if len(ids) != want {
-			t.Fatalf("claim candidates during intake=%t: %+v", pending, ids)
-		}
-	}
-	if job.IntakePending {
-		t.Fatal("completed intake still prevents scheduling")
-	}
-	finishImportFixture(t, f, startImportFixture(t, f, 2, false, 0))
-	job = startImportFixture(t, f, 1, false, 0)
-	for range 20 {
-		job = advanceImportFixture(t, f, job)
-		if job.Stage == "edits" {
-			break
-		}
-	}
-	if job.Stage != "edits" || !job.IntakePending {
-		t.Fatalf("pending dependency intake = %+v", job)
-	}
-	var sequence int64
-	if err := f.service.database.reader.QueryRowContext(t.Context(), `SELECT sequence FROM github_import_records WHERE import_id=? AND kind='comment' ORDER BY sequence LIMIT 1`, job.ID).Scan(&sequence); err != nil {
-		t.Fatal(err)
-	}
-	job.EditSequence = sequence - 1
-	for _, entry := range []struct {
-		external any
-		want     string
-	}{{"typed-source-node", "typed-source-node"}, {nil, "C_I_issue"}} {
-		if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE github_import_records SET provenance_external_id=? WHERE sequence=?`, entry.external, sequence); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.service.fetchImportPage(t.Context(), integration, job); err != nil {
-			t.Fatal(err)
-		}
-		if got := imports.requests[len(imports.requests)-1].SourceID; got != entry.want {
-			t.Fatalf("edit source=%s want=%s", got, entry.want)
-		}
-	}
-	imports.omitDependency = true
-	job = finishImportFixture(t, f, startImportFixture(t, f, 1, true, job.Revision))
-	r = performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/work-items/"+job.WorkItemID, f.token, nil)
-	var issue tracker.NativeIssue
-	decodeHubResponse(t, r, &issue)
-	if job.IntakePending || len(issue.Dependencies) != 0 {
-		t.Fatalf("restarted intake kept removed dependency: %+v, %+v", job, issue.Dependencies)
-	}
-	for i, triage := range []bool{false, true} {
-		t.Run(fmt.Sprintf("default-with-triage-%t", triage), func(t *testing.T) {
-			states := append([]tracker.NativeState{{Name: "Backlog", Transitions: []string{"Todo"}}}, nativeFixtureStates()...)
-			if triage {
-				states = nativeTriageStates(states)
-			}
-			tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer tx.Rollback()
-			if !triage {
-				if _, err := tx.ExecContext(t.Context(), "UPDATE projects SET repository_id=NULL WHERE id=?", f.project.ID); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := applyNativeProjectStates(t.Context(), tx, scope, states, time.Now()); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := tx.ExecContext(t.Context(), "UPDATE projects SET repository_id=(SELECT id FROM repositories WHERE github_node_id='R_repo') WHERE id=?", f.project.ID); err != nil {
-				t.Fatal(err)
-			}
-			if err := tx.Commit(); err != nil {
-				t.Fatal(err)
-			}
-			job := advanceImportFixture(t, f, startImportFixture(t, f, i+4, false, 0))
-			issue := readWorkItem(t, f, tracker.NativeWorkItemID(job.WorkItemID), "")
-			if issue.State != "Backlog" || issue.LinkedSource != nil {
-				t.Fatalf("imported issue=%+v", issue)
-			}
-		})
-	}
-}
-
 func newIntegrationFixture(t *testing.T, backend ImportBackend) nativeFixture {
 	t.Helper()
-	s := openTestService(t, Config{DatabasePath: filepath.Join(t.TempDir(), "hub.db"), ImportBackend: backend})
-	repository, _ := seedProjection(t, s.database.db)
-	var project tracker.NativeProject
-	if err := s.database.db.QueryRowContext(t.Context(), "SELECT id, organization_id FROM projects WHERE repository_id = ?", repository).Scan(&project.ID, &project.OrganizationID); err != nil {
+	s := newPostgresNativeService(t, Config{ImportBackend: backend})
+	f := newNativeFixture(t, s, "", "import")
+	f.token = testHubAdminToken
+	if err := s.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		project, err := w.ProjectRecord(t.Context(), f.project.ID)
+		if err != nil {
+			return err
+		}
+		project.Settings.Repository, project.Settings.CheckoutRepository = "example-org/example-project", "example-org/example-project"
+		project.Settings.Intake, project.Settings.DuplicateChallenge = "manual", false
+		project.States = hubrecords.NativeTriageStates(project.States)
+		_, err = w.UpdateProjectRecord(t.Context(), project)
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
-	f := nativeFixture{service: s, project: project, base: "/api/v2/organizations/" + string(project.OrganizationID) + "/projects/" + string(project.ID), token: testHubAdminToken}
-	seedNativeFixturePolicy(t, s, string(project.OrganizationID)+"/"+string(project.ID))
-	if _, err := s.database.db.ExecContext(t.Context(), "UPDATE projects SET duplicate_challenge=0 WHERE id=?", project.ID); err != nil {
-		t.Fatal(err)
-	}
-	r := performHubAPIRequest(t, s, http.MethodPut, f.base+"/integration", f.token, map[string]any{"idempotency_key": "enable-import", "expected_revision": "1", "intake": "manual", "projection": "disabled", "repository_enabled": false})
-	requireNativeStatus(t, r, http.StatusOK)
 	return f
 }
 
@@ -383,18 +146,44 @@ func cutoverFixture(t *testing.T, f nativeFixture, request CutoverRequest) Cutov
 	return result
 }
 
+func newCutoverIntegrationFixture(t *testing.T, backend ImportBackend) nativeFixture {
+	t.Helper()
+	f := newIntegrationFixture(t, backend)
+	tx, err := hostedPostgresAdmin(t, f.service).BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for _, query := range []string{
+		"DELETE FROM project_workflow_transitions WHERE organization_id=$1 AND project_id=$2",
+		"DELETE FROM project_workflow_states WHERE organization_id=$1 AND project_id=$2",
+		"UPDATE projects SET profile='github_compatible' WHERE organization_id=$1 AND id=$2",
+	} {
+		if _, err := tx.ExecContext(t.Context(), query, f.project.OrganizationID, f.project.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	f.project.Profile, f.project.States = "github_compatible", nil
+	return f
+}
+
 func TestGitHubImportCheckpointCutoverAndNativeIsolation(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name       string
-		partial    bool
-		incomplete bool
-		initial    string
-		noPolicy   bool
-		refused    bool
-		legacy     bool
+		name         string
+		partial      bool
+		incomplete   bool
+		initial      string
+		noPolicy     bool
+		refused      bool
+		issueComment bool
+		legacy       bool
 	}{
 		{name: "complete", initial: "Todo"},
+		{name: "issue page discussion", initial: "Todo", issueComment: true},
 		{name: "unknown dependency fields", initial: "Todo", legacy: true},
 		{name: "partial history", partial: true, initial: "Todo"},
 		{name: "incomplete Todo", incomplete: true, initial: "Todo", refused: true},
@@ -403,8 +192,8 @@ func TestGitHubImportCheckpointCutoverAndNativeIsolation(t *testing.T) {
 		{name: "incomplete default contract without policy", incomplete: true, initial: "Todo", noPolicy: true, refused: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			backend := &importFixtureBackend{failPage: test.partial, incompleteBody: test.incomplete}
-			f := newIntegrationFixture(t, backend)
+			backend := &importFixtureBackend{failPage: test.partial, incompleteBody: test.incomplete, issueComment: test.issueComment}
+			f := newCutoverIntegrationFixture(t, backend)
 			job := startImportFixture(t, f, 1, false, 0)
 			job = advanceImportFixture(t, f, job)
 			job = advanceImportFixture(t, f, job)
@@ -421,7 +210,7 @@ func TestGitHubImportCheckpointCutoverAndNativeIsolation(t *testing.T) {
 				if throttled.ID != job.ID || throttled.Revision != job.Revision || throttled.RetryAfter == nil {
 					t.Fatalf("throttled import receipt = %+v", throttled)
 				}
-				if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE github_imports SET retry_after = NULL WHERE id = ?", job.ID); err != nil {
+				if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE github_imports SET retry_after = NULL WHERE organization_id=$1 AND project_id=$2 AND id=$3", f.project.OrganizationID, f.project.ID, job.ID); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -432,7 +221,7 @@ func TestGitHubImportCheckpointCutoverAndNativeIsolation(t *testing.T) {
 				t.Fatalf("retrieval must retain limitations: %+v", job)
 			}
 			if test.legacy {
-				if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE github_import_records SET dependency_id=NULL,provenance_external_id=NULL`); err != nil {
+				if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), `UPDATE github_import_records SET dependency_id='',provenance_external_id='' WHERE organization_id=$1 AND project_id=$2`, f.project.OrganizationID, f.project.ID); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -443,7 +232,7 @@ func TestGitHubImportCheckpointCutoverAndNativeIsolation(t *testing.T) {
 			}
 			second := finishImportFixture(t, f, startImportFixture(t, f, 2, false, 0))
 			if test.initial == "Backlog" {
-				if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE issues SET workflow_state_id=NULL WHERE project_id=?", f.project.ID); err != nil {
+				if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE issues SET workflow_state_name=NULL WHERE organization_id=$1 AND project_id=$2", f.project.OrganizationID, f.project.ID); err != nil {
 					t.Fatal(err)
 				}
 				request.States = append(request.States, tracker.NativeState{Name: "Backlog", Transitions: []string{"Todo"}})
@@ -478,13 +267,13 @@ func TestGitHubImportCheckpointCutoverAndNativeIsolation(t *testing.T) {
 					}
 				}
 				for _, query := range []string{
-					"SELECT count(*) FROM workflow_states WHERE project_id=?",
-					"SELECT count(*) FROM queue_entries WHERE scope=?",
-					"SELECT count(*) FROM github_cutovers WHERE project_id=?",
-					"SELECT count(*) FROM collaboration_events WHERE project_id=? AND type='issue.cutover'",
+					"SELECT count(*) FROM project_workflow_states WHERE organization_id=$1 AND project_id=$2",
+					"SELECT count(*) FROM queue_entries WHERE organization_id=$1 AND project_id=$2",
+					"SELECT count(*) FROM github_cutovers WHERE organization_id=$1 AND project_id=$2",
+					"SELECT count(*) FROM collaboration_events WHERE organization_id=$1 AND project_id=$2 AND type='issue.cutover'",
 				} {
 					var count int
-					if err := f.service.database.db.QueryRowContext(t.Context(), query, f.project.ID).Scan(&count); err != nil || count != 0 {
+					if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), query, f.project.OrganizationID, f.project.ID).Scan(&count); err != nil || count != 0 {
 						t.Fatalf("refused cutover persisted rows for %q: %d, %v", query, count, err)
 					}
 				}
@@ -510,7 +299,7 @@ func TestGitHubImportCheckpointCutoverAndNativeIsolation(t *testing.T) {
 			if len(issue.Body) < 1000 || len(issue.Dependencies) != 1 {
 				t.Fatalf("imported content/dependencies = %+v", issue)
 			}
-			if tracker.AppendGitHubIssueClosingReferences("Landing", issue.ExternalReferences) != "Landing\n\nCloses digitaldrywood/detent#1" {
+			if tracker.AppendGitHubIssueClosingReferences("Landing", issue.ExternalReferences) != "Landing\n\nCloses example-org/example-project#1" {
 				t.Fatalf("imported issue lost closing identity: %+v", issue.ExternalReferences)
 			}
 			body := "Native body" + issueContractTestSections
@@ -520,12 +309,15 @@ func TestGitHubImportCheckpointCutoverAndNativeIsolation(t *testing.T) {
 			r = performHubAPIRequest(t, f.service, http.MethodPost, path+"/comments", f.token, tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: "native-comment"}, Body: "Native discussion"})
 			requireNativeStatus(t, r, http.StatusOK)
 			var count int
-			if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM github_outbox").Scan(&count); err != nil || count != 0 {
+			if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM github_outbound").Scan(&count); err != nil || count != 0 {
 				t.Fatalf("native writes queued GitHub mutations: %d, %v", count, err)
 			}
-			targets, err := f.service.database.reconcileTargets(t.Context())
-			if err != nil || len(targets) != 0 {
-				t.Fatalf("native idle polling targets = %+v, %v", targets, err)
+			err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+				_, err := r.(projectstore.GitHubIntakeReader).NextGitHubIntake(t.Context(), f.service.config.Clock())
+				return err
+			})
+			if !errors.Is(err, corestore.ErrNotFound) {
+				t.Fatalf("native idle polling target = %v", err)
 			}
 			r = performHubAPIRequest(t, f.service, http.MethodGet, "/api/v1/work-items/1", f.token, nil)
 			requireNativeStatus(t, r, http.StatusNotFound)
@@ -543,6 +335,20 @@ func TestGitHubImportCheckpointCutoverAndNativeIsolation(t *testing.T) {
 			if len(comments.Items) != 3 {
 				t.Fatalf("reimport duplicated comments: %+v", comments)
 			}
+			if test.issueComment {
+				found := false
+				for _, comment := range comments.Items {
+					if comment.Provenance != nil && comment.Provenance.ExternalID == "C_I_issue" {
+						found = true
+						if comment.Sequence != 2 {
+							t.Fatalf("issue-page comment sequence = %d, want 2", comment.Sequence)
+						}
+					}
+				}
+				if !found {
+					t.Fatal("issue-page discussion was not retained")
+				}
+			}
 			r = performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/imports/"+job.ID+"/records?limit=2", f.token, nil)
 			var records tracker.Page[GitHubImportRecord]
 			decodeHubResponse(t, r, &records)
@@ -558,9 +364,9 @@ func TestGitHubReimportDependencySnapshot(t *testing.T) {
 	for _, retained := range []bool{false, true} {
 		t.Run(fmt.Sprintf("retained-%t", retained), func(t *testing.T) {
 			backend := &importFixtureBackend{}
-			f := newIntegrationFixture(t, backend)
+			f := newCutoverIntegrationFixture(t, backend)
 			job := finishImportFixture(t, f, startImportFixture(t, f, 1, false, 0))
-			if _, err := f.service.database.db.ExecContext(t.Context(), `UPDATE github_import_records SET current_dependency=0,dependency_id=NULL,provenance_external_id=NULL WHERE import_id=? AND kind='dependency'`, job.ID); err != nil {
+			if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), `UPDATE github_import_records SET current_dependency=false,dependency_id='',provenance_external_id='' WHERE organization_id=$1 AND project_id=$2 AND import_id=$3 AND kind='dependency'`, f.project.OrganizationID, f.project.ID, job.ID); err != nil {
 				t.Fatal(err)
 			}
 			backend.omitDependency = !retained
@@ -586,7 +392,7 @@ func TestGitHubReimportDependencySnapshot(t *testing.T) {
 				t.Fatalf("cutover dependencies = %+v, want %d", issue.Dependencies, want)
 			}
 			var records int
-			if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM github_import_records WHERE import_id = ? AND kind = 'dependency'", job.ID).Scan(&records); err != nil || records != 1 {
+			if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM github_import_records WHERE organization_id=$1 AND project_id=$2 AND import_id=$3 AND kind='dependency'", f.project.OrganizationID, f.project.ID, job.ID).Scan(&records); err != nil || records != 1 {
 				t.Fatalf("retained dependency history = %d, %v", records, err)
 			}
 			r = performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/imports/"+job.ID+"/records", f.token, nil)
@@ -610,63 +416,34 @@ func TestGitHubReimportDependencySnapshot(t *testing.T) {
 	}
 }
 
-func TestNativeProfileRejectsGitHubMutationAndRepair(t *testing.T) {
-	t.Parallel()
-	for _, repositoryEnabled := range []bool{false, true} {
-		t.Run(strconv.FormatBool(repositoryEnabled), func(t *testing.T) {
-			f := newIntegrationFixture(t, &importFixtureBackend{})
-			if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE projects SET profile = 'native', github_repository_enabled = ? WHERE id = ?", repositoryEnabled, f.project.ID); err != nil {
-				t.Fatal(err)
-			}
-			tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer tx.Rollback()
-			now := time.Now().UTC()
-			result, err := applyIssueProjection(t.Context(), tx, 1, normalizedIssue{NodeID: "I_issue", Number: 1, Title: "Source overwrite", State: "closed"}, sourceStamp{UpdatedAt: now, Version: "changed"}, now, true)
-			if err != nil || result.Changed {
-				t.Fatalf("native projection accepted: %+v, %v", result, err)
-			}
-			if err := tx.Commit(); err != nil {
-				t.Fatal(err)
-			}
-			_, err = f.service.ChangeWorkflowState(t.Context(), WorkflowStateChange{IssueID: 1, WorkflowStateID: 1, Mutation: WorkflowLabelMutation{IdempotencyKey: "legacy-write", RepositoryID: 1, IssueID: 1, Label: "detent:done"}})
-			if err == nil {
-				t.Fatal("native project accepted a legacy workflow label write")
-			}
-			targets, err := f.service.database.reconcileTargets(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
-			want := 0
-			if repositoryEnabled {
-				want = 1
-			}
-			if len(targets) != want {
-				t.Fatalf("targets = %+v", targets)
-			}
-			snapshot := ReconcileSnapshot{Repository: RepositorySource{NodeID: "R_repo", Owner: "digitaldrywood", Name: "detent", UpdatedAt: now}}
-			if err := f.service.database.applyReconcileSnapshot(t.Context(), reconcileTarget{RepositoryTarget: RepositoryTarget{ID: 1}}, ReconcileFullRepair, now, now, snapshot); err != nil {
-				t.Fatal(err)
-			}
-			var title, state string
-			if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT title, github_state FROM issues WHERE id = 1").Scan(&title, &state); err != nil {
-				t.Fatal(err)
-			}
-			if title != "Issue" || state != "open" {
-				t.Fatalf("full repair mutated native data: %q %q", title, state)
-			}
-		})
+type cutoverStepBackend struct{ recordingOutboxBackend }
+
+func (b *cutoverStepBackend) Step(ctx context.Context, item OutboxItem) (OutboxStepResult, error) {
+	result := OutboxStepResult{Progress: item.Progress}
+	if item.Uncertain {
+		b.mu.Lock()
+		b.verifyCalls++
+		_, committed := b.seen[item.IdempotencyKey]
+		b.mu.Unlock()
+		if committed {
+			result.Done = true
+			return result, nil
+		}
 	}
+	if err := item.BeforeWrite(ctx); err != nil {
+		return result, err
+	}
+	err := b.Execute(ctx, item)
+	result.Done = err == nil
+	return result, err
 }
 
 func TestCutoverSourceClosureAndProjectionCoalescing(t *testing.T) {
 	t.Parallel()
 	for _, closeSource := range []bool{false, true} {
 		t.Run(strconv.FormatBool(closeSource), func(t *testing.T) {
-			f := newIntegrationFixture(t, &importFixtureBackend{})
-			backend := &recordingOutboxBackend{}
+			f := newCutoverIntegrationFixture(t, &importFixtureBackend{})
+			backend := &cutoverStepBackend{}
 			f.service.outbox.stop()
 			f.service.config.OutboxBackend = backend
 			job := finishImportFixture(t, f, startImportFixture(t, f, 1, false, 0))
@@ -676,7 +453,7 @@ func TestCutoverSourceClosureAndProjectionCoalescing(t *testing.T) {
 			request.IdempotencyKey, request.DryRun, request.Checkpoint = "apply", false, receipt.Checkpoint
 			receipt = cutoverFixture(t, f, request)
 			var count int
-			if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM github_outbox WHERE status = 'pending'").Scan(&count); err != nil {
+			if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM github_outbound WHERE status = 'pending'").Scan(&count); err != nil {
 				t.Fatal(err)
 			}
 			want := 0
@@ -697,14 +474,14 @@ func TestCutoverSourceClosureAndProjectionCoalescing(t *testing.T) {
 				r = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+job.WorkItemID+"/projection", f.token, map[string]any{"idempotency_key": key, "body": key + " summary"})
 				requireNativeStatus(t, r, http.StatusOK)
 			}
-			if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM github_outbox WHERE status = 'pending'").Scan(&count); err != nil || count != 1 {
+			if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM github_outbound WHERE status = 'pending'").Scan(&count); err != nil || count != 1 {
 				t.Fatalf("coalesced count = %d: %v", count, err)
 			}
 			backend.failures = []error{errors.New("temporary outage")}
 			if _, err := f.service.ProcessOutbox(t.Context()); err == nil {
 				t.Fatal("missing projection failure")
 			}
-			if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE github_outbox SET next_retry_at = NULL WHERE status = 'retrying'"); err != nil {
+			if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE github_outbound SET next_attempt_at = CURRENT_TIMESTAMP - interval '1 second' WHERE status = 'retrying'"); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := f.service.ProcessOutbox(t.Context()); err != nil {
@@ -713,6 +490,391 @@ func TestCutoverSourceClosureAndProjectionCoalescing(t *testing.T) {
 			if backend.effects != want+1 {
 				t.Fatalf("projection effects = %d", backend.effects)
 			}
+			r = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+job.WorkItemID+"/projection", f.token, map[string]any{"idempotency_key": "uncertain", "body": "Uncertain prior summary"})
+			requireNativeStatus(t, r, http.StatusOK)
+			backend.failures = []error{errors.New("publication outcome is unknown")}
+			if _, err := f.service.ProcessOutbox(t.Context()); err == nil {
+				t.Fatal("missing uncertain projection failure")
+			}
+			r = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+job.WorkItemID+"/projection", f.token, map[string]any{"idempotency_key": "newest", "body": "Newest summary"})
+			requireNativeStatus(t, r, http.StatusOK)
+			if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM github_outbound WHERE organization_id=$1 AND project_id=$2 AND status='retrying' AND outcome='uncertain'", f.project.OrganizationID, f.project.ID).Scan(&count); err != nil || count != 1 {
+				t.Fatalf("uncertain publication custody = %d, %v", count, err)
+			}
+			if worked, err := f.service.ProcessOutbox(t.Context()); err != nil || worked {
+				t.Fatalf("newer summary passed uncertain prior publication: %t, %v", worked, err)
+			}
+			if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE github_outbound SET next_attempt_at=$3 WHERE organization_id=$1 AND project_id=$2 AND status='retrying'", f.project.OrganizationID, f.project.ID, f.service.config.Clock().Add(-time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if worked, err := f.service.ProcessOutbox(t.Context()); err != nil || !worked {
+					t.Fatalf("summary reconciliation did not progress: %t, %v", worked, err)
+				}
+			}
+			if backend.effects != want+3 {
+				t.Fatalf("reconciled summary effects = %d, want %d", backend.effects, want+3)
+			}
+			keys := backend.keys()
+			if len(keys) < 2 || !strings.HasSuffix(keys[len(keys)-1], ":newest") || !strings.HasSuffix(keys[len(keys)-2], ":uncertain") {
+				t.Fatalf("summary publication order = %v", keys)
+			}
+			_, secondToken := cutoverCredentialFixture(t, f)
+			for _, command := range []struct{ token, body string }{{f.token, "First operator summary"}, {secondToken, "Second operator summary"}, {secondToken, "Second operator summary"}} {
+				r = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+job.WorkItemID+"/projection", command.token, map[string]any{"idempotency_key": "shared-key", "body": command.body})
+				requireNativeStatus(t, r, http.StatusOK)
+			}
+			var pending projectstore.GitHubOutbound
+			var pendingKey string
+			if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT command_key FROM github_outbound WHERE organization_id=$1 AND project_id=$2 AND status='pending'", f.project.OrganizationID, f.project.ID).Scan(&pendingKey); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+				var err error
+				pending, err = r.(projectstore.GitHubOutboxWriter).GitHubOutbound(t.Context(), pendingKey)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := eventstore.NewContent(f.service.RunDetailStore()).Receipt(t.Context(), pending.Payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(raw), "Second operator summary") || strings.Contains(string(raw), "First operator summary") {
+				t.Fatalf("second credential summary was lost: %s", raw)
+			}
+			if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM github_outbound WHERE organization_id=$1 AND project_id=$2 AND coalesce_key=$3 AND status IN ('pending','retrying','processing')", f.project.OrganizationID, f.project.ID, pending.CoalesceKey).Scan(&count); err != nil || count != 1 {
+				t.Fatalf("two-credential summary publication count = %d, %v", count, err)
+			}
+			if worked, err := f.service.ProcessOutbox(t.Context()); err != nil || !worked {
+				t.Fatalf("second credential summary was not published: %t, %v", worked, err)
+			}
+			if backend.effects != want+4 {
+				t.Fatalf("second credential publication effects = %d, want %d", backend.effects, want+4)
+			}
 		})
+	}
+}
+
+func cutoverCredentialFixture(t *testing.T, f nativeFixture) (string, string) {
+	t.Helper()
+	id, token := hubapi.NewID("credential"), hubapi.NewID("token")
+	now := f.service.config.Clock()
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := w.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: f.project.OrganizationID, ID: id, Name: "Example scoped administrator", Hash: apikey.HashToken(token), Scope: "admin", KeyScope: "admin", NativeOnly: true, ProjectAccess: "selected", Kind: "service", CreatedAt: now, UpdatedAt: now}); err != nil {
+			return err
+		}
+		return w.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: f.project.OrganizationID, TokenID: id, ProjectID: f.project.ID})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return id, token
+}
+
+func cutoverOwnedRows(t *testing.T, f nativeFixture) map[string][]string {
+	t.Helper()
+	result := map[string][]string{}
+	for _, table := range []string{"projects", "project_settings", "project_workflow_states", "project_workflow_transitions", "project_policies", "issues", "issue_claim_facts", "queue_entries", "issue_dependencies", "collaboration_versions", "collaboration_events", "github_cutovers", "github_outbound", "native_commands", "native_command_states", "native_board_sequences", "native_board_deltas", "native_board_dirty"} {
+		rows, err := hostedPostgresAdmin(t, f.service).QueryContext(t.Context(), "SELECT * FROM "+table+" WHERE organization_id=$1", f.project.OrganizationID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		columns, err := rows.Columns()
+		if err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		values, pointers := make([]any, len(columns)), make([]any, len(columns))
+		for i := range values {
+			pointers[i] = &values[i]
+		}
+		records := []string{}
+		for rows.Next() {
+			if err := rows.Scan(pointers...); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(values)
+			if err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			records = append(records, string(raw))
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(records)
+		result[table] = records
+	}
+	return result
+}
+
+func TestCutoverRefusesChangedAuthoritySourcesAndRollsBack(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"foreign project", "foreign organization", "revoked replay", "changed checkpoint", "changed policy", "changed source", "uncertain compatibility write", "ambiguous queue positions", "partial dependency history", "mid-commit fault"} {
+		t.Run(name, func(t *testing.T) {
+			f := newCutoverIntegrationFixture(t, &importFixtureBackend{})
+			first := finishImportFixture(t, f, startImportFixture(t, f, 1, false, 0))
+			finishImportFixture(t, f, startImportFixture(t, f, 2, false, 0))
+			id, token := cutoverCredentialFixture(t, f)
+			f.token = token
+			request := CutoverRequest{Mutation: tracker.Mutation{IdempotencyKey: "reviewed-preview"}, DryRun: true, InitialState: "Todo", States: []tracker.NativeState{{Name: "Todo", Dispatchable: true}}}
+			reviewed := cutoverFixture(t, f, request)
+			target := f.base + "/integration/cutover"
+			status := http.StatusConflict
+			if name != "revoked replay" {
+				request.IdempotencyKey, request.DryRun, request.Checkpoint = "apply-reviewed", false, reviewed.Checkpoint
+			}
+			switch name {
+			case "foreign project":
+				other := newNativeFixture(t, f.service, f.project.OrganizationID, "Other project")
+				target, status = other.base+"/integration/cutover", http.StatusNotFound
+			case "foreign organization":
+				other := newNativeFixture(t, f.service, f.project.OrganizationID+"_second", "Other organization")
+				target, status = other.base+"/integration/cutover", http.StatusUnauthorized
+			case "revoked replay":
+				if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE api_tokens SET revoked_at=$3 WHERE organization_id=$1 AND id=$2", f.project.OrganizationID, id, f.service.config.Clock()); err != nil {
+					t.Fatal(err)
+				}
+				status = http.StatusUnauthorized
+			case "changed checkpoint":
+				request.Checkpoint = strings.Repeat("a", 64)
+				status = http.StatusUnprocessableEntity
+			case "changed policy":
+				clearNativeFixturePolicy(t, f)
+				status = http.StatusUnprocessableEntity
+			case "changed source":
+				finishImportFixture(t, f, startImportFixture(t, f, 1, true, first.Revision))
+				status = http.StatusUnprocessableEntity
+			case "uncertain compatibility write":
+				payload, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: f.project.OrganizationID}, []byte(`{"state":"Todo"}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+					owner := w.(projectstore.GitHubOutboxWriter)
+					now := f.service.config.Clock()
+					if err := owner.EnqueueGitHubOutbound(t.Context(), projectstore.GitHubOutbound{ProjectID: f.project.ID, WorkItemID: tracker.NativeWorkItemID(first.WorkItemID), Key: "uncertain-source", Repository: "example-org/example-project", IssueNumber: 1, Kind: string(MutationWorkflowLabel), CreatedAt: now, Payload: payload}); err != nil {
+						return err
+					}
+					row, err := owner.ClaimGitHubOutbound(t.Context(), now, now.Add(time.Minute), "uncertain-source-lease")
+					if err != nil {
+						return err
+					}
+					if err := owner.RenewGitHubOutbound(t.Context(), row.ID, row.LeaseID, now, now.Add(time.Minute), true); err != nil {
+						return err
+					}
+					row.Status, row.Outcome, row.NextAttemptAt = "retrying", "uncertain", now.Add(time.Minute)
+					return owner.FinishGitHubOutbound(t.Context(), row, now)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				status = http.StatusUnprocessableEntity
+			case "ambiguous queue positions":
+				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+					for _, scope := range []string{"source-first", "source-second"} {
+						if err := w.PutQueueEntry(t.Context(), claimstore.QueueEntry{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: tracker.NativeWorkItemID(first.WorkItemID), Scope: scope, State: "Todo", Rank: scope, CreatedAt: f.service.config.Clock(), UpdatedAt: f.service.config.Clock()}); err != nil {
+							return err
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				status = http.StatusUnprocessableEntity
+			case "partial dependency history":
+				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+					owner := w.(projectstore.GitHubImportWriter)
+					row, err := owner.GitHubImport(t.Context(), f.project.ID, first.ID)
+					if err != nil {
+						return err
+					}
+					row.Stage, row.Status, row.Cursor = "dependencies", "partial", "more-dependencies"
+					_, err = owner.UpdateGitHubImport(t.Context(), row)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				request.DryRun, request.AcceptPartial, request.IdempotencyKey, request.Checkpoint = true, true, "partial-dependency-preview", ""
+				partial := cutoverFixture(t, f, request)
+				if len(partial.Blockers) == 0 {
+					t.Fatal("partial history acceptance omitted incomplete dependency pages")
+				}
+				request.DryRun, request.IdempotencyKey, request.Checkpoint = false, "apply-partial-dependencies", partial.Checkpoint
+				status = http.StatusUnprocessableEntity
+			case "mid-commit fault":
+				if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "CREATE SEQUENCE test_cutover_fault_seen"); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "GRANT USAGE ON SEQUENCE test_cutover_fault_seen TO PUBLIC"); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), `CREATE FUNCTION test_cutover_event_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.type='issue.cutover' THEN PERFORM nextval('test_cutover_fault_seen'); RAISE EXCEPTION 'cutover event fault'; END IF; RETURN NEW; END $$`); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), `CREATE TRIGGER test_cutover_event_failure BEFORE INSERT ON collaboration_events FOR EACH ROW EXECUTE FUNCTION test_cutover_event_failure()`); err != nil {
+					t.Fatal(err)
+				}
+				status = http.StatusInternalServerError
+			}
+			before := cutoverOwnedRows(t, f)
+			response := performHubAPIRequest(t, f.service, http.MethodPost, target, token, request)
+			requireNativeStatus(t, response, status)
+			if strings.HasPrefix(name, "changed ") && !strings.Contains(response.Body.String(), `"code":"invalid_request","message":"Cutover checkpoint changed; repeat the dry run and review its receipt"`) {
+				t.Fatalf("changed cutover authority refusal = %s", response.Body.String())
+			}
+			after := cutoverOwnedRows(t, f)
+			for table, original := range before {
+				if !reflect.DeepEqual(after[table], original) {
+					t.Errorf("refused cutover changed %s rows", table)
+				}
+			}
+			if name == "mid-commit fault" {
+				var reached bool
+				if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT is_called FROM test_cutover_fault_seen").Scan(&reached); err != nil || !reached {
+					t.Fatalf("cutover fault was not reached: %t, %v", reached, err)
+				}
+				if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "DROP TRIGGER test_cutover_event_failure ON collaboration_events"); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "DROP FUNCTION test_cutover_event_failure()"); err != nil {
+					t.Fatal(err)
+				}
+				if retried := cutoverFixture(t, f, request); !retried.Applied {
+					t.Fatal("rolled-back command could not be retried")
+				}
+			}
+		})
+	}
+}
+
+type integrationRevokingRepository struct {
+	*postgres.Repository
+	revoke atomic.Pointer[func(context.Context) error]
+}
+
+type integrationProjectReadSpy struct {
+	tenantstore.Reader
+	read *bool
+}
+
+func (r integrationProjectReadSpy) ProjectVersion(ctx context.Context, project tracker.ProjectID) (projectstore.Version, error) {
+	*r.read = true
+	return r.Reader.ProjectVersion(ctx, project)
+}
+
+func (r *integrationRevokingRepository) ReadTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, read func(tenantstore.Reader) error) error {
+	if r.revoke.Load() == nil {
+		return r.Repository.ReadTenant(ctx, organization, workload, read)
+	}
+	var projectRead bool
+	err := r.Repository.ReadTenant(ctx, organization, workload, func(reader tenantstore.Reader) error {
+		return read(integrationProjectReadSpy{Reader: reader, read: &projectRead})
+	})
+	if err == nil && projectRead {
+		if revoke := r.revoke.Swap(nil); revoke != nil {
+			err = (*revoke)(ctx)
+		}
+	}
+	return err
+}
+
+func TestProjectIntegrationToolRechecksAuthorityBeforeLiveRead(t *testing.T) {
+	t.Parallel()
+	postgresRepository, _ := projectRecordPostgresWithAdmin(t, 3)
+	repository := &integrationRevokingRepository{Repository: postgresRepository}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	var live atomic.Int32
+	service := &Service{echo: echo.New(), database: &database{postgres: postgresRepository}, secretRewrapReady: make(chan struct{}), config: Config{Logger: discardLogger(), TenantRepository: repository, AccessRepository: postgresRepository, RunDetails: &memoryRunDetails{}, Clock: func() time.Time { return now },
+		ReconcileBackend: &gitHubRepairFixture{},
+		GitHubAppInstallation: func(context.Context, string) (GitHubAppInstallation, error) {
+			live.Add(1)
+			return GitHubAppInstallation{Slug: "example-app", Installed: true}, nil
+		}}}
+	service.registerNativeRoutes(service.echo)
+	service.registerOperatorTools(service.echo)
+	service.operatorChat = chat.NewService(nil, nil, hostedOperatorExecutor{service}, chat.WithClock(service.config.Clock))
+	organizations := []tracker.OrganizationID{"org_first", "org_second"}
+	for _, org := range organizations {
+		seedStartupOrganization(t, repository, org)
+		if err := repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+			if err := w.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: org, ID: "reader_" + string(org), Name: "Example reader", Hash: apikey.HashToken(string(org)), Scope: "operator", KeyScope: "read", ProjectAccess: "selected", Kind: "service", CreatedAt: now, UpdatedAt: now}); err != nil {
+				return err
+			}
+			created, err := w.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: org, ID: tracker.ProjectID("project_" + string(org)), Name: "Example", Profile: "native", CreatedAt: now}, States: nativeFixtureStates()})
+			if err != nil {
+				return err
+			}
+			created.Settings.Repository = "example-org/example-project"
+			if _, err := w.UpdateProjectRecord(t.Context(), created); err != nil {
+				return err
+			}
+			return w.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: org, TokenID: "reader_" + string(org), ProjectID: tracker.ProjectID("project_" + string(org))})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	call := func(org tracker.OrganizationID, project string) *httptest.ResponseRecorder {
+		service.localOrganization = string(org)
+		body := map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "get_project_integration", "arguments": map[string]any{"project_id": project}, "_meta": json.RawMessage(fleetProtocolMeta)}}
+		return performHubWorkCall(t, service, "/api/v2/organizations/"+string(org)+"/mcp", string(org), "get_project_integration", body)
+	}
+	type toolResult struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Data    struct {
+				Integration ProjectIntegration `json:"data"`
+			} `json:"structuredContent"`
+		} `json:"result"`
+	}
+	for _, org := range organizations {
+		requireNativeStatus(t, call(org, "project_"+string(org)), http.StatusOK)
+	}
+	if calls := live.Load(); calls != int32(len(organizations)) {
+		t.Fatalf("authorized live callback calls = %d, want %d", calls, len(organizations))
+	}
+	revoked, other := organizations[0], organizations[1]
+	project := "project_" + string(revoked)
+	live.Store(0)
+	revoke := func(ctx context.Context) error {
+		return postgresRepository.WriteTenant(context.WithoutCancel(ctx), revoked, corestore.Serving, func(w tenantstore.Writer) error {
+			return w.DeleteAccessTokenGrant(ctx, "reader_"+string(revoked), tracker.ProjectID(project))
+		})
+	}
+	repository.revoke.Store(&revoke)
+	response := call(revoked, project)
+	if repository.revoke.Load() != nil {
+		t.Fatal("authority was not revoked between the project read and the live read")
+	}
+	if calls := live.Load(); calls != 0 {
+		t.Fatalf("live callback ran %d times for a revoked caller: %s", calls, response.Body.String())
+	}
+	var revokedResult toolResult
+	decodeHubResponse(t, response, &revokedResult)
+	if !revokedResult.Result.IsError && response.Code == http.StatusOK {
+		t.Fatalf("revoked caller received the integration: %s", response.Body.String())
+	}
+	fresh := call(revoked, project)
+	missing := call(revoked, "project_missing")
+	for name, answer := range map[string]*httptest.ResponseRecorder{"fresh hidden project": fresh, "missing project": missing} {
+		if answer.Code != response.Code || answer.Body.String() != response.Body.String() {
+			t.Errorf("revoked live read answer %d %s differs from the %s answer %d %s", response.Code, response.Body.String(), name, answer.Code, answer.Body.String())
+		}
+	}
+	if calls := live.Load(); calls != 0 {
+		t.Fatalf("live callback ran %d times for a hidden project", calls)
+	}
+	authorized := call(other, "project_"+string(other))
+	requireNativeStatus(t, authorized, http.StatusOK)
+	var result toolResult
+	decodeHubResponse(t, authorized, &result)
+	if result.Result.IsError || result.Result.Data.Integration.GitHubAppInstalled == nil || !*result.Result.Data.Integration.GitHubAppInstalled {
+		t.Fatalf("authorized tenant integration = %s", authorized.Body.String())
+	}
+	if calls := live.Load(); calls != 1 {
+		t.Fatalf("authorized tenant %s live callback calls = %d, want 1", other, calls)
 	}
 }

@@ -12,6 +12,7 @@ import {
   toggleFavouriteModel,
   writeFavouriteModels,
 } from "../../src/app/lib/preferences.ts";
+import { generalChatChoices, generalChatPreferences, linkedChatChoices } from "../../src/app/lib/lunaChat.ts";
 import { providerMark, providerName } from "../../src/app/adapters/providerMark.tsx";
 import { selectIssuePullRequest } from "../../src/app/adapters/issuePullRequest.ts";
 import type { WorkItemPullRequest } from "../../src/contracts/work.ts";
@@ -357,5 +358,42 @@ describe("the linked issue's pull request", () => {
   it("has nothing to show for a change with neither", () => {
     expect(selectIssuePullRequest([row({})])).toBeNull();
     expect(selectIssuePullRequest([])).toBeNull();
+  });
+});
+
+describe("the Luna general-chat scope", () => {
+  const luna = { id: "gpt-6-luna", label: "GPT-6-Luna", default: false, provider: "openai" };
+  const astra = { id: "gpt-6-astra", label: "GPT-6-Astra", default: true, provider: "openai" };
+  const choices: PreferenceChoices = {
+    models: [{ id: AUTO_PREFERENCE, label: "Auto", default: false }, luna, astra],
+    efforts: [AUTO_PREFERENCE, "low", "medium", "high"].map((id) => ({ id, label: id, default: id === "low" })),
+    access: [{ id: AUTO_PREFERENCE, label: "Auto", default: true }],
+  };
+  const ids = (list: readonly { id: string }[] | undefined) => list?.map((choice) => choice.id);
+
+  it("limits a general chat to Auto and Luna with low and medium effort", () => {
+    const scoped = generalChatChoices(choices);
+    expect(ids(scoped?.models)).toEqual([AUTO_PREFERENCE, "gpt-6-luna"]);
+    expect(ids(scoped?.efforts)).toEqual([AUTO_PREFERENCE, "low", "medium"]);
+  });
+
+  it("withholds Luna from a linked chat and keeps the rest", () => {
+    expect(ids(linkedChatChoices(choices)?.models)).toEqual([AUTO_PREFERENCE, "gpt-6-astra"]);
+    expect(linkedChatChoices(choices)?.efforts).toEqual(choices.efforts);
+  });
+
+  it("leaves choices alone when the hub offers no Luna coordinator", () => {
+    const without = { ...choices, models: [astra] };
+    expect(generalChatChoices(without)).toBe(without);
+    expect(linkedChatChoices(without)).toBe(without);
+    expect(generalChatChoices(undefined)).toBeUndefined();
+  });
+
+  it.each([
+    { model: "gpt-6-astra", effort: "high", want: [AUTO_PREFERENCE, AUTO_PREFERENCE] },
+    { model: "gpt-6-luna", effort: "medium", want: ["gpt-6-luna", "medium"] },
+  ])("resets a general chat's $model/$effort preference to $want", ({ model, effort, want }) => {
+    const preferences = generalChatPreferences({ model, reasoning_effort: effort, access: AUTO_PREFERENCE }, choices);
+    expect([preferences.model, preferences.reasoning_effort]).toEqual(want);
   });
 });

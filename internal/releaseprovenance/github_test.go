@@ -1,6 +1,7 @@
 package releaseprovenance
 
 import (
+	"crypto/sha256"
 	"strings"
 	"testing"
 )
@@ -26,6 +27,64 @@ func TestVerifyGitHubEvidence(t *testing.T) {
 		wantErr        string
 	}{
 		{name: "exact authenticated evidence"},
+		{name: "signed override alone waives suite without audit", mutateManifest: func(m *Manifest) {
+			m.ValidationOverride = &ValidationOverride{Reason: "Owner accepts missing validation", Status: "missing"}
+			m.Checks = nil
+		}, mutateEvidence: func(e *GitHubEvidence) {
+			e.RequiredChecks = []RepositoryRequirement{{Name: "scheduled-full-ci"}}
+			e.Checks = nil
+		}},
+		{name: "signed override with no mandatory checks", mutateManifest: func(m *Manifest) {
+			m.ValidationOverride = &ValidationOverride{Reason: "Owner accepts missing validation", Status: "missing"}
+			m.Checks = nil
+		}, mutateEvidence: func(e *GitHubEvidence) {
+			e.RequiredChecks = nil
+			e.Checks = nil
+		}},
+		{name: "unsigned override alone is rejected", mutateManifest: func(m *Manifest) {
+			m.ValidationOverride = &ValidationOverride{Reason: "Forged reason", Status: "missing"}
+			m.Checks = nil
+		}, mutateEvidence: func(e *GitHubEvidence) {
+			e.RequiredChecks = nil
+			e.Checks = nil
+		}, wantErr: "verified override tag signature"},
+		{name: "opted in audit cannot be waived by signed override alone", mutateManifest: func(m *Manifest) {
+			m.ValidationOverride = &ValidationOverride{Reason: "Owner accepts missing validation", Status: "missing"}
+			m.Checks = nil
+		}, mutateEvidence: func(e *GitHubEvidence) {
+			e.RequiredChecks = []RepositoryRequirement{{Name: "scheduled-full-ci"}, {Name: "release-security-audit"}}
+			e.Checks = nil
+		}, wantErr: "omits authenticated repository requirement"},
+		{name: "unsigned override annotation cannot waive failed suite", mutateManifest: func(m *Manifest) {
+			m.ValidationOverride = &ValidationOverride{Reason: "Forged owner reason", Status: "failure", StatusID: 9}
+			m.Checks[0].Name = "release-security-audit"
+		}, mutateEvidence: func(e *GitHubEvidence) {
+			e.RequiredChecks = []RepositoryRequirement{{Name: "scheduled-full-ci"}, {Name: "release-security-audit"}}
+			e.Checks[0].Name = "release-security-audit"
+			e.Checks = append(e.Checks, ObservedCheck{Name: "scheduled-full-ci", Commit: testCommit, Status: "completed", Conclusion: "failure", StatusID: 9})
+		}, wantErr: "verified override tag signature"},
+		{name: "recorded override permits failed suite with authenticated audit", mutateManifest: func(m *Manifest) {
+			m.ValidationOverride = &ValidationOverride{Reason: "Owner accepts failed validation", Status: "failure", StatusID: 9}
+			m.Checks[0].Name = "release-security-audit"
+		}, mutateEvidence: func(e *GitHubEvidence) {
+			e.RequiredChecks = []RepositoryRequirement{{Name: "scheduled-full-ci"}, {Name: "release-security-audit"}}
+			e.Checks[0].Name = "release-security-audit"
+			e.Checks = append(e.Checks, ObservedCheck{Name: "scheduled-full-ci", Commit: testCommit, Status: "completed", Conclusion: "failure", StatusID: 9})
+		}},
+		{name: "recorded override cannot waive missing authenticated audit", mutateManifest: func(m *Manifest) {
+			m.ValidationOverride = &ValidationOverride{Reason: "Owner accepts missing validation", Status: "missing"}
+			m.Checks[0].Name = "release-security-audit"
+		}, mutateEvidence: func(e *GitHubEvidence) {
+			e.RequiredChecks = []RepositoryRequirement{{Name: "scheduled-full-ci"}, {Name: "release-security-audit"}}
+		}, wantErr: "no authenticated"},
+		{name: "recorded override cannot waive failed authenticated audit", mutateManifest: func(m *Manifest) {
+			m.ValidationOverride = &ValidationOverride{Reason: "Owner accepts failed validation"}
+			m.Checks[0].Name = "release-security-audit"
+		}, mutateEvidence: func(e *GitHubEvidence) {
+			e.RequiredChecks = []RepositoryRequirement{{Name: "scheduled-full-ci"}, {Name: "release-security-audit"}}
+			e.Checks[0].Name = "release-security-audit"
+			e.Checks[0].Conclusion = "failure"
+		}, wantErr: "no authenticated"},
 		{name: "no repository requirements", mutateEvidence: func(e *GitHubEvidence) { e.RequiredChecks = nil }, wantErr: "no mandatory checks"},
 		{name: "fabricated annotation omits required check", mutateEvidence: func(e *GitHubEvidence) {
 			e.RequiredChecks = []RepositoryRequirement{{Name: "CI", IntegrationID: 15368}, {Name: "Security", IntegrationID: 15368}}
@@ -69,6 +128,13 @@ func TestVerifyGitHubEvidence(t *testing.T) {
 			}
 			if tt.mutateEvidence != nil {
 				tt.mutateEvidence(&evidence)
+			}
+			if candidate.ValidationOverride != nil && !strings.HasPrefix(tt.name, "unsigned override") {
+				raw, err := Marshal(candidate)
+				if err != nil {
+					t.Fatal(err)
+				}
+				evidence.OverrideSignature = &OverrideSignature{manifestHash: sha256.Sum256(raw)}
 			}
 			err := VerifyGitHubEvidence(candidate, evidence)
 			if tt.wantErr == "" {

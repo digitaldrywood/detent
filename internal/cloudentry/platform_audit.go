@@ -3,7 +3,6 @@ package cloudentry
 import (
 	"cmp"
 	"context"
-	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -104,36 +103,19 @@ func parseAuditFilter(query url.Values) (platformAuditFilter, error) {
 }
 
 const (
-	auditRecordedKey = "substr(replace(recorded_at,'Z','') || CASE WHEN instr(recorded_at,'.')=0 THEN '.' ELSE '' END || '000000000',1,29)"
-	auditPagePrefix  = `WITH events AS (`
-	auditPageSuffix  = `), keyed AS (SELECT *,` + auditRecordedKey + ` AS at FROM events)
-SELECT id,recorded_at,organization_id,actor,event,detail FROM keyed
-WHERE (?='' OR organization_id=?) AND (?='' OR instr(lower(actor),lower(?))>0)
-AND (?='' OR event=?) AND (?='' OR at>=?) AND (?='' OR at<=?)
-AND (?='' OR (at,?,id)<(?,?,?)) ORDER BY at DESC,id DESC LIMIT ?`
-	authAuditEvents = `SELECT CAST(id AS TEXT) AS id,recorded_at,organization_id,
-COALESCE((SELECT email FROM sessions WHERE subject=a.subject ORDER BY created_at DESC,token_hash DESC LIMIT 1),subject) AS actor,
-CASE WHEN json_valid(event) THEN json_extract(event,'$.kind')
-WHEN event LIKE 'support_requested:%' OR event LIKE 'support_started:%' THEN substr(event,1,instr(event,':')-1) ELSE event END AS event,
-CASE WHEN json_valid(event) THEN '$' || json_extract(event,'$.amount_usd') || ' · ' || json_extract(event,'$.reason')
-WHEN event LIKE 'support_requested:%' OR event LIKE 'support_started:%' THEN substr(event,instr(event,':')+1) ELSE '' END AS detail FROM audit a
-WHERE CASE WHEN json_valid(event) THEN json_extract(event,'$.kind')='ai_credits_adjusted' ELSE 1 END`
-
-	entitlementAuditEvents = `SELECT CAST(rowid AS TEXT) AS id,recorded_at,organization_id,staff_email AS actor,
-CASE action WHEN 'grant' THEN 'plan_granted' WHEN 'create_plan' THEN 'plan_created' WHEN 'base' THEN 'plan_base_changed' WHEN 'subscription' THEN 'plan_subscription_changed' WHEN 'end_subscription' THEN 'plan_subscription_ended' ELSE 'plan_revoked' END AS event,
-plan_id || ' v' || plan_version || CASE WHEN expires_at='' THEN '' ELSE ' until ' || expires_at END || ' · ' || reason AS detail FROM entitlement_changes`
-	organizationAuditEvents = `SELECT CAST(id AS TEXT) AS id,recorded_at,organization_id,'system' AS actor,'organization_' || event AS event,'generation ' || generation AS detail FROM organization_events`
+	auditPagePrefix         = `WITH events AS (`
+	organizationAuditEvents = `SELECT CAST(id AS TEXT) AS id,recorded_at,organization_id,'system' AS actor,'organization_' || event AS event,'generation ' || generation AS detail FROM platform.organization_events`
 	memberAuditEvents       = `SELECT CAST(id AS TEXT) AS id,recorded_at,'' AS organization_id,actor_email AS actor,'member_' || action AS event,
-email || CASE WHEN action='role_changed' THEN ' from ' || previous_role || ' to ' || role WHEN role!='' THEN ' as ' || role ELSE '' END || ' · ' || reason AS detail FROM platform_member_changes`
+email || CASE WHEN action='role_changed' THEN ' from ' || previous_role || ' to ' || role WHEN role!='' THEN ' as ' || role ELSE '' END || ' · ' || reason AS detail FROM platform.platform_member_changes`
 )
 
-func readAuditRows(ctx context.Context, db *sql.DB, query, source string, f platformAuditFilter) ([]platformAuditRow, error) {
+func readAuditRows(ctx context.Context, db *entryDatabase, query, source string, f platformAuditFilter) (_ []platformAuditRow, resultErr error) {
 	rows, err := db.QueryContext(ctx, query, f.Tenant, f.Tenant, f.Actor, f.Actor, f.Event, f.Event, f.From, f.From, f.To, f.To,
 		f.Cursor.At, source, f.Cursor.At, f.Cursor.Source, f.Cursor.ID, f.Limit+1)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer closeEntryRows(rows, &resultErr)
 	result := []platformAuditRow{}
 	for rows.Next() {
 		row := platformAuditRow{Source: source}
@@ -150,12 +132,12 @@ func readAuditRows(ctx context.Context, db *sql.DB, query, source string, f plat
 	return result, rows.Err()
 }
 
-func readAuditEvents(ctx context.Context, db *sql.DB, query string) ([]string, error) {
+func readAuditEvents(ctx context.Context, db *entryDatabase, query string) (_ []string, resultErr error) {
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer closeEntryRows(rows, &resultErr)
 	result := []string{}
 	for rows.Next() {
 		var event string
@@ -167,17 +149,17 @@ func readAuditEvents(ctx context.Context, db *sql.DB, query string) ([]string, e
 	return result, rows.Err()
 }
 
-func (s *Service) readPlatformAudit(ctx context.Context, f platformAuditFilter) (platformAuditResult, error) {
+func (s *Service) readPlatformAudit(ctx context.Context, f platformAuditFilter) (_ platformAuditResult, resultErr error) {
 	result := platformAuditResult{Rows: []platformAuditRow{}, Events: []string{}, Tenants: []platformAuditTenant{}}
 	sources := []struct {
 		name                   string
-		db                     *sql.DB
+		db                     *entryDatabase
 		pageQuery, eventsQuery string
 	}{
-		{"audit", s.auth.store.db, auditPagePrefix + authAuditEvents + auditPageSuffix, "SELECT DISTINCT event FROM (" + authAuditEvents + ")"},
-		{"entitlement_changes", s.registry.store.db, auditPagePrefix + entitlementAuditEvents + auditPageSuffix, "SELECT DISTINCT event FROM (" + entitlementAuditEvents + ")"},
-		{"organization_events", s.registry.store.db, auditPagePrefix + organizationAuditEvents + auditPageSuffix, "SELECT DISTINCT event FROM (" + organizationAuditEvents + ")"},
-		{"platform_member_changes", s.registry.store.db, auditPagePrefix + memberAuditEvents + auditPageSuffix, "SELECT DISTINCT event FROM (" + memberAuditEvents + ")"},
+		{"audit", s.auth.store.db, auditPagePrefix + postgresAuthAuditEvents + postgresAuditPageSuffix, "SELECT DISTINCT event FROM (" + postgresAuthAuditEvents + ") AS events"},
+		{"entitlement_changes", s.registry.store.db, auditPagePrefix + postgresEntitlementAuditEvents + postgresAuditPageSuffix, "SELECT DISTINCT event FROM (" + postgresEntitlementAuditEvents + ") AS events"},
+		{"organization_events", s.registry.store.db, auditPagePrefix + organizationAuditEvents + postgresAuditPageSuffix, "SELECT DISTINCT event FROM (" + organizationAuditEvents + ") AS events"},
+		{"platform_member_changes", s.registry.store.db, auditPagePrefix + memberAuditEvents + postgresAuditPageSuffix, "SELECT DISTINCT event FROM (" + memberAuditEvents + ") AS events"},
 	}
 	events := map[string]bool{}
 	for _, source := range sources {
@@ -219,11 +201,11 @@ func (s *Service) readPlatformAudit(ctx context.Context, f platformAuditFilter) 
 		result.Events = append(result.Events, event)
 	}
 	slices.Sort(result.Events)
-	rows, err := s.registry.store.db.QueryContext(ctx, "SELECT id,name,state='deleted' FROM organizations ORDER BY name,id")
+	rows, err := s.registry.store.db.QueryContext(ctx, "SELECT id,name,state='deleted' FROM platform.organizations ORDER BY name,id")
 	if err != nil {
 		return result, err
 	}
-	defer rows.Close()
+	defer closeEntryRows(rows, &resultErr)
 	tenants := map[string]platformAuditTenant{}
 	for rows.Next() {
 		var tenant platformAuditTenant
@@ -259,3 +241,17 @@ func (s *Service) platformAuditJSON(c echo.Context) error {
 	}
 	return c.JSON(http.StatusOK, result)
 }
+
+const postgresAuditPageSuffix = `), keyed AS (SELECT *,to_char(recorded_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US') || '000' AS at FROM events)
+SELECT id,recorded_at,organization_id,actor,event,detail FROM keyed
+WHERE ($1='' OR organization_id=$2) AND ($3='' OR strpos(lower(actor),lower($4))>0)
+AND ($5='' OR event=$6) AND ($7='' OR at>=$8) AND ($9='' OR at<=$10)
+AND ($11='' OR (at,$12::text,id)<($13,$14,$15)) ORDER BY at DESC,id DESC LIMIT $16`
+const postgresAuthAuditEvents = `SELECT CAST(id AS TEXT) AS id,recorded_at,organization_id,
+COALESCE((SELECT email FROM platform.sessions WHERE subject=a.subject ORDER BY created_at DESC,token_hash DESC LIMIT 1),subject) AS actor,
+CASE WHEN event LIKE 'support_requested:%' OR event LIKE 'support_started:%' THEN split_part(event,':',1) ELSE event END AS event,
+CASE WHEN event='support_requested' THEN coalesce(reason,'') WHEN event='ai_credits_adjusted' THEN '$' || amount_usd::text || ' · ' || coalesce(reason,'') WHEN event LIKE 'support_requested:%' OR event LIKE 'support_started:%' THEN substr(event,strpos(event,':')+1) ELSE '' END AS detail FROM platform.audit a
+WHERE event<>'operator_administration'`
+const postgresEntitlementAuditEvents = `SELECT organization_id || ':' || idempotency_key AS id,recorded_at,organization_id,staff_email AS actor,
+CASE action WHEN 'grant' THEN 'plan_granted' WHEN 'create_plan' THEN 'plan_created' WHEN 'base' THEN 'plan_base_changed' WHEN 'subscription' THEN 'plan_subscription_changed' WHEN 'end_subscription' THEN 'plan_subscription_ended' ELSE 'plan_revoked' END AS event,
+plan_id || ' v' || plan_version || CASE WHEN expires_at IS NULL THEN '' ELSE ' until ' || rtrim(rtrim(to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US'), '0'), '.') || 'Z' END || ' · ' || reason AS detail FROM platform.entitlement_changes`

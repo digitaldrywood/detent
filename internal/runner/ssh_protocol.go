@@ -11,19 +11,22 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/connector"
 	githubconnector "github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/forgeavailability"
+	"github.com/digitaldrywood/detent/internal/progresscheck"
+	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
-const SSHProtocolVersion = 6
+const SSHProtocolVersion = 8
 
 // SSHPeer multiplexes worker callbacks and their replies over the authenticated
 // SSH channel. Neither endpoint needs a listening socket or an on-disk request.
@@ -32,7 +35,7 @@ type SSHPeer struct {
 	cancel   context.CancelFunc
 	decoder  *json.Decoder
 	encoder  *json.Encoder
-	writeMu  sync.Mutex
+	writer   chan struct{}
 	mu       sync.Mutex
 	pending  map[uint64]chan sshMessage
 	sequence atomic.Uint64
@@ -45,23 +48,40 @@ type sshMessage struct {
 	Arguments []json.RawMessage `json:",omitempty"`
 	Result    json.RawMessage   `json:",omitempty"`
 	Error     *sshError         `json:",omitempty"`
+	Deadline  time.Time         `json:",omitzero"`
 }
 
 func NewSSHPeer(ctx context.Context, input io.Reader, output io.Writer, handle func(context.Context, string, []json.RawMessage) (any, error)) *SSHPeer {
 	ctx, cancel := context.WithCancel(ctx)
-	p := &SSHPeer{ctx: ctx, cancel: cancel, decoder: json.NewDecoder(input), encoder: json.NewEncoder(output), pending: make(map[uint64]chan sshMessage), handle: handle}
-	go p.read()
+	p := &SSHPeer{
+		ctx: ctx, cancel: cancel,
+		decoder: json.NewDecoder(input), encoder: json.NewEncoder(output),
+		writer: make(chan struct{}, 1), pending: make(map[uint64]chan sshMessage), handle: handle,
+	}
+	go p.read(ctx)
 	return p
 }
 
 func (p *SSHPeer) Context() context.Context { return p.ctx }
 func (p *SSHPeer) Close()                   { p.cancel() }
 
-func (p *SSHPeer) send(message sshMessage) error {
-	p.writeMu.Lock()
-	defer p.writeMu.Unlock()
+func (p *SSHPeer) send(ctx context.Context, message sshMessage) error {
+	select {
+	case <-p.ctx.Done():
+		return io.ErrUnexpectedEOF
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case p.writer <- struct{}{}:
+	}
+	defer func() { <-p.writer }()
 	if p.ctx.Err() != nil {
 		return io.ErrUnexpectedEOF
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if !message.Deadline.IsZero() && !time.Now().Before(message.Deadline) {
+		return context.DeadlineExceeded
 	}
 	return p.encoder.Encode(message)
 }
@@ -80,7 +100,11 @@ func (p *SSHPeer) Call(ctx context.Context, method string, result any, args ...a
 	p.pending[message.ID] = reply
 	p.mu.Unlock()
 	defer func() { p.mu.Lock(); delete(p.pending, message.ID); p.mu.Unlock() }()
-	if err := p.send(message); err != nil {
+	switch method {
+	case "execution.Validate", "execution.Checkpoint", "execution.ObserveRuntime", "source.diff", "source.change":
+		message.Deadline, _ = ctx.Deadline()
+	}
+	if err := p.send(ctx, message); err != nil {
 		return err
 	}
 	select {
@@ -99,7 +123,7 @@ func (p *SSHPeer) Call(ctx context.Context, method string, result any, args ...a
 	}
 }
 
-func (p *SSHPeer) read() {
+func (p *SSHPeer) read(ctx context.Context) {
 	defer p.cancel()
 	for {
 		var message sshMessage
@@ -117,23 +141,31 @@ func (p *SSHPeer) read() {
 		}
 		// Callbacks may issue another call in the opposite direction. A separate
 		// handler keeps the read loop available for that nested response.
-		go func() {
+		go func(peerCtx context.Context) {
+			ctx := peerCtx
+			if !message.Deadline.IsZero() {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, message.Deadline)
+				defer cancel()
+			}
 			var result any
-			var err error
-			if p.handle == nil {
-				err = fmt.Errorf("unsupported SSH method %q", message.Method)
-			} else {
-				result, err = p.handle(p.ctx, message.Method, message.Arguments)
+			err := context.Cause(ctx)
+			if err == nil {
+				if p.handle == nil {
+					err = fmt.Errorf("unsupported SSH method %q", message.Method)
+				} else {
+					result, err = p.handle(ctx, message.Method, message.Arguments)
+				}
 			}
 			response := sshMessage{ID: message.ID, Error: encodeSSHError(err)}
 			if err == nil {
 				response.Result, err = json.Marshal(result)
 				response.Error = encodeSSHError(err)
 			}
-			if p.send(response) != nil {
+			if p.send(peerCtx, response) != nil {
 				p.cancel()
 			}
-		}()
+		}(ctx)
 	}
 }
 
@@ -199,25 +231,26 @@ type sshError struct {
 	Kind     string
 	Data     json.RawMessage
 	Children []*sshError
+	Decision *tracker.FailureAttribution    `json:",omitempty"`
 	Failure  *tracker.NativeTerminalFailure `json:",omitempty"`
 }
 
 func sshErrorTypes() []error {
-	return []error{&backendcapacity.Error{}, &WorkerGitHubTokenResolutionError{}, &WorkerGitHubBudgetMonitorError{}, &DeliverableCommandError{}, &DeliverableRecoveryError{}, &SessionBrakeError{}, &WorkspaceBranchHeldError{}, &IssueConfigurationError{}, &SessionTokenCeilingError{}, &SessionBudgetProjectionError{}, &SessionMemoryCeilingError{}, &AgentTurnCleanupError{}, &NativeImplementationReviewError{}, &forgeavailability.Error{}, &connector.TrackerAvailabilityError{}, &githubconnector.StatusError{}, &githubconnector.RESTFanoutDeferralError{}, &workspace.LandRefusal{}, &workspace.ValidationError{}, &workspace.HookError{}, &shell.UnavailableError{}, &workspace.CommandError{}, &os.PathError{}, &os.LinkError{}, &os.SyscallError{}}
+	return []error{&CancellationCause{}, &sessiontimeout.Error{}, &backendcapacity.Error{}, &WorkerGitHubTokenResolutionError{}, &WorkerGitHubBudgetMonitorError{}, &DeliverableCommandError{}, &DeliverableRecoveryError{}, &WorkspaceBranchHeldError{}, &IssueConfigurationError{}, &SessionTokenCeilingError{}, &SessionBudgetProjectionError{}, &SessionMemoryCeilingError{}, &AgentTurnCleanupError{}, &NativeImplementationReviewError{}, &forgeavailability.Error{}, &connector.TrackerAvailabilityError{}, &githubconnector.StatusError{}, &githubconnector.RESTFanoutDeferralError{}, &workspace.LandRefusal{}, &workspace.ValidationError{}, &workspace.HookError{}, &shell.UnavailableError{}, &workspace.CommandError{}, &os.PathError{}, &os.LinkError{}, &os.SyscallError{}}
 }
 
 func sshSentinels() []error {
 	return []error{githubconnector.ErrRateLimited, githubconnector.ErrAuthenticationFailed, githubconnector.ErrUnexpectedStatus, context.Canceled, context.DeadlineExceeded, store.ErrNotFound, syscall.ENOSPC, os.ErrNotExist, os.ErrPermission,
 		artifact.ErrInvalid, artifact.ErrIntegrity, artifact.ErrMissing, artifact.ErrStorage, artifact.ErrUnsupported,
 		artifact.ErrConflict, artifact.ErrQuota, artifact.ErrExpired, artifact.ErrDenied, artifact.ErrAuthorization,
-		ErrWorkspacePreparation, ErrWorkspaceBranchHeld, ErrAgentResumeUnsupported,
+		ErrWorkspacePreparation, ErrWorkspaceBranchHeld, ErrAgentResumeUnsupported, ErrAgentResumeUnavailable, ErrReadOnlyUnsupported,
 		ErrWorkerGitHubTokenResolution, ErrWorkerGitHubBudgetMonitor, ErrWorkerGitHubRESTReserved,
 		ErrSessionTokenCeilingExceeded, ErrSessionBudgetProjectionExceeded, ErrSessionMemoryCeilingExceeded,
 		ErrSessionDurationExceeded, ErrTurnDurationExceeded, ErrSessionTurnLimitExceeded,
 		ErrOperatorStopped, ErrMergeRevoked, ErrLaneRevoked, ErrCIUnavailable, ErrModelPermitUnavailable,
-		ErrMergeWorkerStartupTimeout, ErrMergeWorkerDurationExceeded, ErrAgentTurnCleanup, ErrWorkerProcessReap, ErrLandingNotReviewed, ErrValidatorInfrastructure,
-		ErrDeliverableRecoveryExhausted, ErrSubscriptionAuthRequired, ErrExecutionAuthorityUnavailable, ErrNativeRecoveryRequired,
-		ErrChangeSourceVersionSuperseded}
+		ErrMergeWorkerStartupTimeout, ErrMergeWorkerDurationExceeded, ErrAgentTurnCleanup, ErrWorkerProcessReap, ErrProviderSessionUnretired, ErrLandingNotReviewed, ErrValidatorInfrastructure,
+		ErrDeliverableRecoveryExhausted, ErrSubscriptionAuthRequired, ErrHubUnavailable, ErrExecutionAuthorityUnavailable, ErrNativeRecoveryRequired, ErrWorkerSessionStartUncertain,
+		ErrChangeSourceVersionSuperseded, ErrPhaseReceiptsUnsupported, progresscheck.ErrRoundVerdictRejected}
 }
 
 func encodeSSHError(err error) *sshError {
@@ -225,6 +258,12 @@ func encodeSSHError(err error) *sshError {
 		return nil
 	}
 	wire := &sshError{Message: err.Error()}
+	if carrier, ok := err.(interface {
+		FailureAttribution() tracker.FailureAttribution
+	}); ok {
+		decision := carrier.FailureAttribution()
+		wire.Decision = &decision
+	}
 	if provider, ok := err.(interface {
 		NativeTerminalFailure() tracker.NativeTerminalFailure
 	}); ok {
@@ -298,6 +337,9 @@ func (wire *sshError) err() error {
 		}
 	}
 	wrapped := &sshWrappedError{message: wire.Message, children: children}
+	if wire.Decision != nil {
+		return &attributedFailure{err: wrapped, decision: *wire.Decision}
+	}
 	if wire.Failure != nil {
 		return &sshTerminalError{sshWrappedError: wrapped, failure: wire.Failure.Public()}
 	}

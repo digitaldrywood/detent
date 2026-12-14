@@ -28,8 +28,29 @@ type Call struct {
 	Arguments json.RawMessage
 }
 
+type ImageContent struct {
+	Data     string
+	MIMEType string
+}
+
+func ParseDataImageURL(raw string) (ImageContent, error) {
+	rest, ok := strings.CutPrefix(raw, "data:")
+	if !ok {
+		return ImageContent{}, errors.New("unsupported image attachment encoding")
+	}
+	mimeType, data, ok := strings.Cut(rest, ";base64,")
+	if !ok || data == "" || (mimeType != "image/png" && mimeType != "image/jpeg") {
+		return ImageContent{}, errors.New("unsupported image attachment MIME type")
+	}
+	if len(data) > MaxImageResultBytes {
+		return ImageContent{}, errors.New("image attachment exceeds size limit")
+	}
+	return ImageContent{Data: data, MIMEType: mimeType}, nil
+}
+
 type Result struct {
 	Content json.RawMessage
+	Images  []ImageContent
 }
 
 type ResultTooLargeError struct {
@@ -154,7 +175,6 @@ func (e *Executor) fleetHealth(ctx context.Context, raw json.RawMessage) (Result
 		TrackerUnavailable: boundedClone(snapshot.TrackerUnavailable, MaxItemLimit),
 		ForgeUnavailable:   boundedClone(snapshot.ForgeUnavailable, MaxItemLimit),
 		BackendOutages:     boundedClone(snapshot.BackendOutages, MaxItemLimit),
-		FailureBreakers:    boundedClone(snapshot.FailureBreakers, MaxItemLimit),
 		DispatchRecoveries: boundedClone(snapshot.DispatchRecoveries, MaxItemLimit),
 	})
 }
@@ -463,7 +483,6 @@ type FleetHealthResult struct {
 	TrackerUnavailable []telemetry.TrackerCondition `json:"tracker_unavailable"`
 	ForgeUnavailable   []telemetry.ForgeCondition   `json:"forge_unavailable"`
 	BackendOutages     []telemetry.BackendOutage    `json:"backend_outages"`
-	FailureBreakers    []telemetry.FailureBreaker   `json:"failure_breakers"`
 	DispatchRecoveries []telemetry.DispatchRecovery `json:"dispatch_recoveries"`
 }
 

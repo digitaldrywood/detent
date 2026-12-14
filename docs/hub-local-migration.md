@@ -28,35 +28,26 @@ The migration inventory covers every configured project and its tracker, includi
 | Service configuration | launchd plist or systemd unit/drop-ins, environment file, executable path and enablement state |
 | Credentials | Separate private backup of provider/Git sign-ins and secret configuration; secrets never belong in issue exports |
 
-Copies of SQLite stores are coherent only when taken from a stopped owner, with any WAL/SHM sidecars as one set. Active attempts and landing operations finish before the old board stops; an old board that still runs can pause projects with `detent --config <old-config> pause <project> --reason "Hub migration"`.
+Copies of SQLite stores are coherent only when taken from a stopped owner, with any WAL/SHM sidecars as one set. Active attempts and landing operations finish before the old board stops.
 
 ## 2. Start a Hub and connect MCP
 
-The Hub uses its own private durable paths; it never opens the old `detent.db` or a tracker database. A single-machine loopback example:
+The Hub stores its state in PostgreSQL. Keep the old `detent.db` and tracker databases as migration sources. For a single-machine setup, prepare a private `hub.yaml` with the Hub's `postgres` configuration and start the Hub on loopback.
 
 ```sh
 umask 077
 export HUB_URL=http://127.0.0.1:7777
-export HUB_DIR="$HOME/.local/share/detent-hub"
-mkdir -p "$HUB_DIR/backups"
 export DETENT_HUB_ADMIN_TOKEN="$(openssl rand -hex 32)"
-detent hub serve --database "$HUB_DIR/hub.db" --listen 127.0.0.1:7777 --github-disabled
+detent hub serve --hosted-config ./hub.yaml --listen 127.0.0.1:7777
 ```
+
+This unhosted command requires the Hub process's existing `gh` login or GitHub App credentials; see [GitHub modes](hub-self-hosting.md#github-modes). A hosted Hub can run without GitHub transport when App credentials are absent.
 
 `DETENT_HUB_ADMIN_TOKEN` is the bootstrap administrator credential. Keep the generated value in a secret manager and load the same value for subsequent starts. Startup inserts it once; a different environment value later does not rotate it (see [authentication, projects and runners](hub-self-hosting.md#authentication-projects-and-runners)). The web app is at `$HUB_URL/work`, using `operator` as the HTTP authentication username and the administrator token as the password.
 
 An authenticated `GET $HUB_URL/health` confirms the Hub is up, and `GET $HUB_URL/api/v2/organizations` returns the local organization ID. A Streamable HTTP MCP client connects to `$HUB_URL/api/v2/organizations/ORG_ID/mcp` with an `Authorization: Bearer` header; see [API & MCP setup](api-mcp-setup.md) and [capability availability](mcp-capabilities.md), since tools backed only by hosted services are unavailable on an unhosted Hub.
 
-A running self-hosted Hub writes online snapshots through `POST /api/v2/admin/backup`; the offline `detent hub backup` and `detent hub verify` commands require a stopped Hub. See [backup and export](hub-self-hosting.md#backup-and-export).
-
-Take the first backup before creating projects or enrolling runners. Stop this Hub and wait for exit, then run:
-
-```sh
-detent hub backup --database "$HUB_DIR/hub.db" --output "$HUB_DIR/backups/initial.db"
-detent hub verify --database "$HUB_DIR/backups/initial.db"
-```
-
-The destination must not exist. Restart with the same serve command and token. Keep completed snapshots in encrypted backup storage with the binary version and separate secret backups. Subsequent backups can use the online snapshot API while the Hub runs.
+Before creating projects or enrolling runners, back up the Hub's PostgreSQL database and verify the backup by restoring it into an isolated database. Follow [backup and export](hub-self-hosting.md#backup-and-export) for backup custody and retention.
 
 ## 3. Create the native project
 
@@ -93,7 +84,7 @@ Confirm the binding, checkout and source revision on readback; follow [headless 
 
 Imports keep original source identities and provenance.
 
-- **`local_sqlite` or `github_local` stores:** `detent hub issue import-local <sqlite-copy> --project <project_id> --kind local_sqlite|github_local --store-id <stable-name>` imports a copy of the retired store. `--dry-run` reports without writing, `--lane-map Source=Target` maps lanes, and `--terminal-state` names source terminal lanes, which are imported only when needed as prerequisites. Each item is its own transaction and replays safely with the same `--store-id`. Preview with `--dry-run` before applying with the same store identity and lane mappings. During reconciliation, map dispatchable source lanes to Backlog, for example `--lane-map Todo=Backlog`. For `github_local`, complete GitHub intake into Triage first so the importer matches original issue numbers without duplicates. The scoped endpoint is `POST /api/v2/organizations/{organization}/projects/{project}/local-board-import`.
+- **`local_sqlite` or `github_local` stores:** For recovery, keep the original store untouched and use a preserved copy with the historical import client built from Detent v0.185.7 (source commit `4a23d118fbc876c8ae26b117fa78e16f4a67b9a0`). Verify the client build before use. The client submits items to `POST /api/v2/organizations/{organization}/projects/{project}/local-board-import`. Preview before writing and reuse the same store identity and lane mappings when applying or replaying the import. Map dispatchable source lanes to Backlog during reconciliation. The historical client includes terminal items when they are prerequisites. For `github_local`, complete GitHub intake into Triage first so the importer matches the original issue numbers without creating duplicates.
 - **GitHub issues with label lanes:** [selective onboarding intake](hub-api.md#selective-onboarding-issue-intake) discovers, previews and applies selected issues with explicit label mappings. Apply into Backlog and keep `allow_dispatch` disabled during import. Follow all pages and inspect failed, skipped and partial results; import dependencies and preserve holds and unresolved references.
 - **GitHub ProjectV2 status lanes:** the same intake accepts a `project_v2` source with `status_lanes`; ProjectV2 Status then takes precedence over label routing. Map Status values to nondispatchable lanes; inspect `project_status` in previews and `unmapped_project_status` in results. Missing or unmapped Status uses the intake destination.
 
@@ -133,7 +124,7 @@ Hub projects have exactly one authority profile. Repository aliases created from
 
 An administrator updates settings with `PUT /integration` using `idempotency_key`, `expected_revision` (a decimal string), `intake` (`disabled` or `manual`), `projection` (`disabled` or `summary`) and `repository_enabled` (boolean). Bound native projects always report `intake: automatic`; omitting `intake` preserves the stored value. Compatibility projects cannot enable native summary projection. Profile changes happen only through cutover. Disabling repository integration does not authorize bypassing GitHub merge gates.
 
-`detent hub serve --github-disabled` runs a Hub with no GitHub credential; pure native projects need no GitHub repository. `POST /integration/repository` with `repository: "owner/name"`, `idempotency_key` and `expected_revision` attaches a repository to an existing native project, verifying repository metadata without fetching issues. A repository belongs to at most one project and bindings are immutable; a repository already bound to a compatibility project is migrated by importing and cutting over that project.
+Pure native projects need no GitHub repository. A Hub started with `--hosted-config` and without GitHub App credentials runs without Hub GitHub transport; an unhosted Hub requires CLI or App credentials. `POST /integration/repository` with `repository: "owner/name"`, `idempotency_key` and `expected_revision` attaches a repository to an existing native project, verifying repository metadata without fetching issues. A repository belongs to at most one project and bindings are immutable; a repository already bound to a compatibility project is migrated by importing and cutting over that project.
 
 ### Native GitHub intake
 

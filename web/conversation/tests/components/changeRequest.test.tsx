@@ -5,7 +5,7 @@
 import { webcrypto } from "node:crypto";
 import { archiveFixture } from "../archiveFixture.ts";
 import { decodeArchive } from "../../src/runtime/archiveDecode.ts";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -272,4 +272,55 @@ describe("the round's diff", () => {
     await userEvent.type(screen.getByLabelText("Review comment"), "Too late for this round.");
     expect((screen.getByTestId("change-request-changes") as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it.each(["available", "unavailable", "wrong head", "empty files"] as const)(
+    "falls back to the latest work-item diff when attempt diff is %s",
+    async (source) => {
+      const { useRoundDiff } = await import("../../src/app/work/lib/roundDiff.ts");
+      const version = { ...currentVersion(CHANGE)!, head_sha: ATTEMPT_DIFF.head_sha, attempt_id: ATTEMPT_DIFF.attempt_id };
+      const http = {
+        getAttemptDiff: vi.fn(async () => {
+          if (source === "unavailable") throw new Error("No stored diff");
+          if (source === "wrong head") return { ...ATTEMPT_DIFF, head_sha: "another-head" };
+          if (source === "empty files") return { ...ATTEMPT_DIFF, files: [] };
+          return ATTEMPT_DIFF;
+        }),
+        getWorkItemDiff: vi.fn(async () => ({ diff: ATTEMPT_DIFF })),
+      } as unknown as Parameters<typeof useRoundDiff>[0];
+      let result!: ReturnType<typeof useRoundDiff>;
+      function Probe() {
+        result = useRoundDiff(http, "proj_alpha", CHANGE.change.work_item_id, version);
+        return null;
+      }
+      render(<Probe />);
+      await waitFor(() => expect(result.loading).toBe(false));
+      expect(result.diff).toEqual(ATTEMPT_DIFF);
+      expect(result.error).toBeNull();
+    },
+  );
+
+  it.each([null, "wrong head"] as const)(
+    "withholds an unrelated or missing fallback (%s)",
+    async (latest) => {
+      const { useRoundDiff } = await import("../../src/app/work/lib/roundDiff.ts");
+      const version = { ...currentVersion(CHANGE)!, head_sha: ATTEMPT_DIFF.head_sha, attempt_id: ATTEMPT_DIFF.attempt_id };
+      const http = {
+        getAttemptDiff: vi.fn(async () => {
+          throw new Error("No stored diff");
+        }),
+        getWorkItemDiff: vi.fn(async () => ({
+          diff: latest === null ? null : { ...ATTEMPT_DIFF, head_sha: "another-head" },
+        })),
+      } as unknown as Parameters<typeof useRoundDiff>[0];
+      let result!: ReturnType<typeof useRoundDiff>;
+      function Probe() {
+        result = useRoundDiff(http, "proj_alpha", CHANGE.change.work_item_id, version);
+        return null;
+      }
+      render(<Probe />);
+      await waitFor(() => expect(result.loading).toBe(false));
+      expect(result.diff).toBeNull();
+      expect(result.error).toBeNull();
+    },
+  );
 });

@@ -11,9 +11,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/cli/codexprofile"
 	"github.com/digitaldrywood/detent/internal/codex"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	runnerpkg "github.com/digitaldrywood/detent/internal/runner"
+	commandshell "github.com/digitaldrywood/detent/internal/shell"
 )
 
 const (
@@ -55,7 +57,7 @@ type coordinatorCodexLaunch struct {
 // home: no config.toml, MCP servers, skills or instructions from the
 // operator's own Codex home are loaded.
 func prepareCoordinatorCodex(command, workspace string, lookupEnv func(string) (string, bool), userHomeDir func() (string, error), goos string) (coordinatorCodexLaunch, error) {
-	credential, err := codexCredentialPath(command, lookupEnv, userHomeDir)
+	credential, err := codexprofile.CredentialPath(command, lookupEnv, userHomeDir)
 	if err != nil {
 		return coordinatorCodexLaunch{}, err
 	}
@@ -72,7 +74,7 @@ func prepareCoordinatorCodex(command, workspace string, lookupEnv func(string) (
 		return coordinatorCodexLaunch{}, err
 	}
 	return coordinatorCodexLaunch{
-		Command:   replaceCodexHomeAssignment(command, codexHome) + coordinatorCodexToolFlags(),
+		Command:   codexprofile.ReplaceCodexHomeAssignment(command, codexHome) + coordinatorCodexToolFlags(),
 		Workspace: workspace,
 		Env:       coordinatorCodexEnvironment(lookupEnv, home, codexHome, temp, goos),
 	}, nil
@@ -127,7 +129,7 @@ type codexFeatureLister func(ctx context.Context, binary string, env []string) (
 func listCodexFeatures(ctx context.Context, binary string, env []string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, binary, "features", "list") // #nosec G204 -- the binary is the operator-configured coordinator command.
 	cmd.Env = env
-	return cmd.Output()
+	return commandshell.CommandOutput(ctx, cmd, false)
 }
 
 // verifyCoordinatorCodexFeatures fails closed when the installed Codex does

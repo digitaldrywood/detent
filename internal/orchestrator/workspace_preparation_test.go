@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -24,38 +26,13 @@ func TestWorkspacePreparationRetriesIssueWithoutPausingProject(t *testing.T) {
 		err      error
 		postTurn bool
 	}{
-		{
-			name:     "owned process cleanup deadline",
-			err:      errors.Join(runpkg.ErrWorkerProcessReap, context.DeadlineExceeded),
-			postTurn: true,
-		},
-		{
-			name:     "owned process signal failure",
-			err:      errors.Join(runpkg.ErrWorkerProcessReap, errors.New("owned process remained alive")),
-			postTurn: true,
-		},
-		{
-			name: "dangling gitdir",
-			err:  fmt.Errorf("%w: create workspace: dangling gitdir", runpkg.ErrWorkspacePreparation),
-		},
-		{
-			name: "stale clean recovery",
-			err:  fmt.Errorf("%w: create workspace: recover stale clean workspace", runpkg.ErrWorkspacePreparation),
-		},
-		{
-			name: "after_create database timeout",
-			err:  fmt.Errorf("%w: create workspace: after_create: workspace db: postgresql://127.0.0.1:5432: timeout: context deadline exceeded", runpkg.ErrWorkspacePreparation),
-		},
-		{
-			name:     "native rebase metadata after resolution",
-			err:      fmt.Errorf("%w: finalize native rework: packed-refs.lock: operation not permitted", runpkg.ErrWorkspacePreparation),
-			postTurn: true,
-		},
-		{
-			name:     "native rebase signer infrastructure",
-			err:      fmt.Errorf("%w: finalize native rework: gpg failed to sign the data", runpkg.ErrWorkspacePreparation),
-			postTurn: true,
-		},
+		{"owned process cleanup deadline", errors.Join(runpkg.ErrWorkerProcessReap, context.DeadlineExceeded), true},
+		{"owned process signal failure", errors.Join(runpkg.ErrWorkerProcessReap, errors.New("owned process remained alive")), true},
+		{"dangling gitdir", fmt.Errorf("%w: create workspace: dangling gitdir", runpkg.ErrWorkspacePreparation), false},
+		{"stale clean recovery", fmt.Errorf("%w: create workspace: recover stale clean workspace", runpkg.ErrWorkspacePreparation), false},
+		{"after_create database timeout", fmt.Errorf("%w: create workspace: after_create: workspace db: postgresql://127.0.0.1:5432: timeout: context deadline exceeded", runpkg.ErrWorkspacePreparation), false},
+		{"native rebase metadata after resolution", fmt.Errorf("%w: finalize native rework: packed-refs.lock: operation not permitted", runpkg.ErrWorkspacePreparation), true},
+		{"native rebase signer infrastructure", fmt.Errorf("%w: finalize native rework: gpg failed to sign the data", runpkg.ErrWorkspacePreparation), true},
 	}
 
 	for _, tt := range tests {
@@ -73,11 +50,6 @@ func TestWorkspacePreparationRetriesIssueWithoutPausingProject(t *testing.T) {
 				ActiveStates:          []string{"Todo", "In Progress", "Rework"},
 				ObservedStates:        []string{"Blocked"},
 				TerminalStates:        []string{"Done"},
-				FailureBreaker: FailureBreakerConfig{
-					SameClassLimit: 5,
-					Window:         time.Hour,
-					Cooldown:       time.Hour,
-				},
 			})
 			scheduling := &hubSchedulingSource{}
 			orch := &Orchestrator{cfg: cfg, connector: tracker, workAttempts: attempts, scheduling: scheduling}
@@ -131,15 +103,9 @@ func TestWorkspacePreparationRetriesIssueWithoutPausingProject(t *testing.T) {
 				if tt.postTurn && tracker.issues[issue.ID].State != "Rework" {
 					t.Fatal("instance finalization failure changed the issue lane")
 				}
-				if !projectFailureBreakerAllowsDispatch(&state, completedAt) {
-					t.Fatal("Git infrastructure failure excluded other runnable work")
-				}
 				if !allowanceInfrastructureAttempt(store.WorkAttempt{ErrorClass: runnerWorkAttemptErrorClass(tt.err), MetricsJSON: `{"turns":1,"total_tokens":10}`}) {
 					t.Fatal("Git infrastructure consumed the issue allowance")
 				}
-			}
-			if state.FailureBreaker.Active() || len(state.FailureBreaker.Failures) != 0 {
-				t.Fatalf("instance failures reached the project breaker: %#v", state.FailureBreaker)
 			}
 
 		})
@@ -189,7 +155,7 @@ func TestWorkspaceSSHRefusalDoesNotTripProjectBreaker(t *testing.T) {
 	t.Parallel()
 	issue := connector.Issue{ID: "ssh-refusal", State: "In Progress"}
 	tracker := &terminalRetryConnector{issues: map[string]connector.Issue{issue.ID: issue}}
-	cfg := normalizeConfig(Config{ActiveStates: []string{"In Progress"}, FailureBreaker: FailureBreakerConfig{SameClassLimit: 3, Window: time.Hour, Cooldown: time.Hour}})
+	cfg := normalizeConfig(Config{ActiveStates: []string{"In Progress"}})
 	attempts := &terminalRetryWorkAttemptStore{}
 	orch := &Orchestrator{cfg: cfg, connector: tracker, workAttempts: attempts}
 	state := newState(cfg)
@@ -200,9 +166,6 @@ func TestWorkspaceSSHRefusalDoesNotTripProjectBreaker(t *testing.T) {
 		hook := &workspace.HookError{Hook: "after_create", Command: "git -C /source ls-remote --symref origin HEAD", Output: "git@github.com: Permission denied (publickey).", Err: errors.New("exit status 128")}
 		err := fmt.Errorf("%w: create workspace: %w", runpkg.ErrWorkspacePreparation, hook)
 		orch.handleRunResult(t.Context(), &state, runpkg.Completion{IssueID: issue.ID, Err: err, CompletedAt: at})
-		if state.FailureBreaker.Active() || len(state.FailureBreaker.Failures[workAttemptErrorWorkspace]) != 0 {
-			t.Fatalf("attempt %d counted SSH refusal toward project breaker: %#v", attempt, state.FailureBreaker)
-		}
 		if len(state.ForgeUnavailable) != 1 || !state.Retry[issue.ID].ForgeUnavailable || !state.Retry[issue.ID].DueAt.After(at) {
 			t.Fatalf("attempt %d forge condition = %#v retry = %#v", attempt, state.ForgeUnavailable, state.Retry[issue.ID])
 		}
@@ -216,33 +179,42 @@ func TestWorkspaceDiskExhaustionRetriesWithoutProjectBreaker(t *testing.T) {
 	t.Parallel()
 	issue := connector.Issue{ID: "disk-full", State: "In Progress"}
 	tracker := &terminalRetryConnector{issues: map[string]connector.Issue{issue.ID: issue}}
-	cfg := normalizeConfig(Config{ActiveStates: []string{"In Progress"}, FailureBreaker: FailureBreakerConfig{SameClassLimit: 3, Window: time.Hour, Cooldown: time.Hour}})
+	cfg := normalizeConfig(Config{ActiveStates: []string{"In Progress"}})
 	attempts := &terminalRetryWorkAttemptStore{}
 	orch := &Orchestrator{cfg: cfg, connector: tracker, workAttempts: attempts}
 	state := newState(cfg)
 	base := time.Date(2026, 9, 24, 18, 12, 0, 0, time.UTC)
-	for attempt := 1; attempt <= 3; attempt++ {
+	hook := func(output string) error {
+		return &workspace.HookError{Hook: "after_create", Command: "make setup", Output: output, Err: errors.New("exit status 1")}
+	}
+	for index, test := range []struct {
+		err    error
+		reason string
+	}{
+		{&workspace.CommandError{Command: "git", Args: []string{"write-tree"}, Output: "write temporary git index: no space left on device", Err: errors.New("exit status 128")}, telemetry.WorkspaceDiskExhaustionMessage},
+		{hook("after_create: no space left on device"), telemetry.WorkspaceDiskExhaustionMessage},
+		{hook("could not create shared memory segment: No space left on device"), "host shared memory exhausted"},
+		{&workspace.HookError{Hook: "after_create", Err: os.NewSyscallError("shmget", syscall.ENOSPC)}, "host shared memory exhausted"},
+		{hook("open: too many open files"), "host file descriptors exhausted"},
+		{hook("bind: address already in use"), "host port unavailable"},
+	} {
+		attempt := index + 1
 		at := base.Add(time.Duration(attempt) * time.Minute)
 		state.Running[issue.ID] = Running{Issue: issue, Attempt: attempt, WorkAttemptID: int64(attempt), StartedAt: at.Add(-time.Second)}
-		var cause error
-		if attempt == 1 {
-			cause = &workspace.CommandError{Command: "git", Args: []string{"write-tree"}, Output: "write temporary git index: no space left on device", Err: errors.New("exit status 128")}
-		} else {
-			cause = &workspace.HookError{Hook: "after_create", Command: "make setup", Output: "after_create: no space left on device", Err: errors.New("exit status 1")}
-		}
-		err := fmt.Errorf("%w: create workspace: %w", runpkg.ErrWorkspacePreparation, cause)
+		err := fmt.Errorf("%w: create workspace: %w", runpkg.ErrWorkspacePreparation, test.err)
 		orch.handleRunResult(t.Context(), &state, runpkg.Completion{IssueID: issue.ID, Err: err, CompletedAt: at})
-		if state.FailureBreaker.Active() || len(state.FailureBreaker.Failures[workAttemptErrorWorkspace]) != 0 {
-			t.Fatalf("attempt %d charged disk exhaustion to project breaker: %#v", attempt, state.FailureBreaker)
-		}
-		maximum := 10 * time.Second << attempt
-		if retry, ok := state.Retry[issue.ID]; !ok || retry.DueAt.Before(at.Add(maximum-maximum/8)) || retry.DueAt.After(at.Add(maximum)) || retry.Error != telemetry.WorkspaceDiskExhaustionMessage {
+		maximum := min(5*time.Minute, 10*time.Second<<attempt)
+		if retry, ok := state.Retry[issue.ID]; !ok || retry.DueAt.Before(at.Add(maximum-maximum/8)) || retry.DueAt.After(at.Add(maximum)) || retry.Error != test.reason {
 			t.Fatalf("attempt %d did not use infrastructure backoff: %#v", attempt, state.Retry)
 		}
 		if len(state.ForgeUnavailable) != 0 || len(state.Blocked) != 0 || len(tracker.comments) != 0 {
 			t.Fatalf("attempt %d charged issue or forge: forge=%#v blocked=%#v comments=%#v", attempt, state.ForgeUnavailable, state.Blocked, tracker.comments)
 		}
-		if got := attempts.completions[len(attempts.completions)-1].TerminalState; got != store.WorkAttemptTerminalCapacity {
+		completion := attempts.completions[len(attempts.completions)-1]
+		if completion.ErrorMessage != test.reason {
+			t.Fatalf("durable error = %q, want %q", completion.ErrorMessage, test.reason)
+		}
+		if got := completion.TerminalState; got != store.WorkAttemptTerminalCapacity {
 			t.Fatalf("attempt %d terminal state = %q, want capacity", attempt, got)
 		}
 	}

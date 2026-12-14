@@ -218,6 +218,9 @@ func (p *workosProvider) Exchange(ctx context.Context, code string, verifier str
 	}{"authorization_code", p.clientID, p.apiKey, code, verifier}
 	var response workosAuthentication
 	if err := p.request(ctx, http.MethodPost, "/user_management/authenticate", request, &response); err != nil {
+		if HostedIdentityReason(err) == HostedReasonProviderUnavailable || HostedIdentityReason(err) == HostedReasonProviderInvalid {
+			return Identity{}, err
+		}
 		return Identity{}, hostedDenialWrap(HostedReasonExchangeFailed, err)
 	}
 	identity, err := p.verifyToken(ctx, response.AccessToken, response.Impersonator)
@@ -867,7 +870,7 @@ func (p *workosProvider) request(ctx context.Context, method string, path string
 	p.log().DebugContext(ctx, "workos request", "method", method, "path", logPath, "status", response.StatusCode)
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		reason := HostedReasonProviderRejected
-		if response.StatusCode >= http.StatusInternalServerError || response.StatusCode == http.StatusTooManyRequests {
+		if response.StatusCode >= http.StatusInternalServerError || response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusRequestTimeout {
 			reason = HostedReasonProviderUnavailable
 		}
 		return &HostedIdentityError{Reason: reason, Status: response.StatusCode}

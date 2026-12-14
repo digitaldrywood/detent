@@ -3,12 +3,23 @@ package hubserver
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/digitaldrywood/detent/internal/billing"
+	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 func (f *browserHostedFixture) billingAPI(t *testing.T, account, method, path, body string) *httptest.ResponseRecorder {
@@ -42,8 +53,8 @@ func (f *browserHostedFixture) billingAPI(t *testing.T, account, method, path, b
 }
 
 func TestHostedBillingJSONForTheClient(t *testing.T) {
-	useAppClientFS(t, appClientBundle())
-	f, provider := newHostedCustomerFixture(t)
+	t.Parallel()
+	f, provider := newHostedCustomerFixtureWithService(t, withAppClientFS(appClientBundle()))
 	report := f.billingAPI(t, "owner", http.MethodGet, "/billing", "")
 	if report.Code != http.StatusOK {
 		t.Fatalf("billing report = %d %s", report.Code, report.Body.String())
@@ -102,7 +113,7 @@ func TestHostedBillingJSONForTheClient(t *testing.T) {
 	}
 	// Both choices are approved, so changed content reaches the receipt conflict.
 	cfg := f.service.config.Hosted.Billing
-	cfg.Prices = append(cfg.Prices, HostedBillingPrice{PriceID: "price_changed", Plan: cfg.Prices[0].Plan})
+	cfg.Prices = append(cfg.Prices, hostedplans.HostedBillingPrice{PriceID: "price_changed", Plan: cfg.Prices[0].Plan})
 	requireNativeStatus(t, f.billingAPI(t, "owner", http.MethodPost, "/billing/checkout", `{"price":"price_changed","idempotency_key":"k2"}`), http.StatusConflict)
 	previousMode := cfg.Mode
 	cfg.Mode = "live"
@@ -121,7 +132,7 @@ func TestHostedBillingJSONForTheClient(t *testing.T) {
 	if recorder.Code != http.StatusForbidden {
 		t.Fatalf("checkout without CSRF = %d", recorder.Code)
 	}
-	now := f.service.config.now()
+	now := f.service.config.Clock()
 	for _, test := range []struct {
 		name       string
 		expiresAt  time.Time
@@ -174,19 +185,17 @@ func TestHostedBillingJSONSubscriptionRestrictions(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			f, _ := newHostedCustomerFixture(t)
-			state := hostedBillingState{Status: test.status}
+			state := hostedplans.BillingState{Status: test.status}
 			if test.status == "active" {
-				state.Snapshot = activeBillingSnapshot(f.service.config.now())
+				state.Snapshot = activeBillingSnapshot(f.service.config.Clock().UTC().Truncate(time.Microsecond))
 				state.Snapshot.CancelAtPeriodEnd = test.cancel
 				if test.cancelAt {
 					state.Snapshot.CancelAt = state.Snapshot.PeriodEnd.Add(-time.Minute)
 				}
 			}
-			raw, err := json.Marshal(state)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO hosted_billing_accounts(organization_id,account_id,customer_id,mode,state_json) VALUES ('org_browser_preview','acct_fixture','cus_fixture','test',?)", string(raw)); err != nil {
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(w tenantstore.Writer) error {
+				return w.SetBillingAccount(t.Context(), billingstore.Account{OrganizationID: f.service.accessOrganization(), Binding: billing.Binding{OrganizationID: string(f.service.accessOrganization()), AccountID: "acct_fixture", CustomerID: "cus_fixture"}, Mode: billing.ModeTest, Status: state.Status, Snapshot: state.Snapshot, Plan: billingstore.PlanReference(state.Plan), PaidThrough: state.PaidThrough, AccessUntil: state.AccessUntil, GraceUntil: state.GraceUntil})
+			}); err != nil {
 				t.Fatal(err)
 			}
 			report := f.billingAPI(t, "owner", http.MethodGet, "/billing", "")
@@ -216,24 +225,23 @@ func TestHostedBillingJSONSubscriptionRestrictions(t *testing.T) {
 func TestHostedBillingUsageJSON(t *testing.T) {
 	t.Parallel()
 	f, provider := newHostedBillingFixture(t)
-	configureTestCredits(t, f, provider)
+	configureTestCredits(t, f, provider, billingstore.CreditAccount{Mode: billing.ModeLive})
 	cfg := f.service.config.Hosted
-	cfg.Plans.Plans = append(cfg.Plans.Plans, capacityHostedPlans().Plans...)
-	cfg.Billing.Prices = append(cfg.Billing.Prices, HostedBillingPrice{PriceID: "price_growth", Plan: PlanReference{ID: "growth", Version: 2}})
-	if err := f.service.database.configureHostedPlans(t.Context(), cfg); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE hosted_plans SET record_json=json_set(record_json,'$.allowances.history_records',31) WHERE id='growth' AND version=2"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO ai_credit_accounts(organization_id,mode,balance_micros) VALUES(?,'live',0)", cfg.OrganizationID); err != nil {
-		t.Fatal(err)
-	}
-	window := chatBillingWindow(f.service.config.now(), hostedBillingState{}.Snapshot)
-	for index := range 60 {
-		if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO ai_credit_transactions(organization_id,mode,source,amount_micros,kind,recorded_at) VALUES(?,'test',?,-1500,'usage',?)", cfg.OrganizationID, fmt.Sprintf("period-%d", index), window.From.Add(time.Duration(index)*time.Minute).UnixMicro()); err != nil {
-			t.Fatal(err)
+	cfg.Plans.Plans = append(cfg.Plans.Plans, hostedplans.CapacityPlans().Plans...)
+	for index := range cfg.Plans.Plans {
+		plan := &cfg.Plans.Plans[index]
+		if plan.ID == "growth" && plan.Version == 2 {
+			plan.Allowances = maps.Clone(plan.Allowances)
+			plan.Allowances["history_records"] = 31
 		}
+	}
+	cfg.Billing.Prices = append(cfg.Billing.Prices, hostedplans.HostedBillingPrice{PriceID: "price_growth", Label: "Growth", Plan: hostedplans.PlanReference{ID: "growth", Version: 2}})
+	if err := hubapi.FromFeatureError(f.service.database.plansService().ConfigurePlans(t.Context(), hostedplans.PlansInput(cfg))); err != nil {
+		t.Fatal(err)
+	}
+	window := chatBillingWindow(f.service.config.Clock(), hostedplans.BillingState{}.Snapshot)
+	for index := range 60 {
+		postAICreditFixture(t, f.service.database, billingstore.CreditTransaction{Mode: billing.ModeTest, Source: fmt.Sprintf("period-%d", index), AmountMicros: -1500, Kind: "usage", RecordedAt: window.From.Add(time.Duration(index) * time.Minute)})
 	}
 	for index, entry := range []struct {
 		organization, mode, kind string
@@ -245,9 +253,7 @@ func TestHostedBillingUsageJSON(t *testing.T) {
 		{cfg.OrganizationID, "test", "usage", window.To, -8000000},
 		{cfg.OrganizationID, "live", "usage", window.From, -9000000},
 	} {
-		if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO ai_credit_transactions(organization_id,mode,source,amount_micros,kind,recorded_at) VALUES(?,?,?,?,?,?)", entry.organization, entry.mode, fmt.Sprintf("excluded-%d", index), entry.amount, entry.kind, entry.at.UnixMicro()); err != nil {
-			t.Fatal(err)
-		}
+		postAICreditFixture(t, f.service.database, billingstore.CreditTransaction{OrganizationID: tracker.OrganizationID(entry.organization), Mode: entry.mode, Source: fmt.Sprintf("excluded-%d", index), AmountMicros: entry.amount, Kind: entry.kind, RecordedAt: entry.at})
 	}
 	for _, role := range []string{"owner", "admin", "member"} {
 		t.Run(role, func(t *testing.T) {
@@ -305,13 +311,13 @@ func TestHostedBillingUsageComplimentaryPlan(t *testing.T) {
 			t.Parallel()
 			f, _ := newHostedBillingFixture(t)
 			cfg := f.service.config.Hosted
-			cfg.Plans.Plans = append(cfg.Plans.Plans, capacityHostedPlans().Plans...)
-			if err := f.service.database.configureHostedPlans(t.Context(), cfg); err != nil {
+			cfg.Plans.Plans = append(cfg.Plans.Plans, hostedplans.CapacityPlans().Plans...)
+			if err := hubapi.FromFeatureError(f.service.database.plansService().ConfigurePlans(t.Context(), hostedplans.PlansInput(cfg))); err != nil {
 				t.Fatal(err)
 			}
-			now := f.service.config.now()
+			now := f.service.config.Clock().UTC().Truncate(time.Microsecond)
 			end := now.Add(30 * 24 * time.Hour)
-			grant := HostedGrant{ID: "grant_example", Plan: PlanReference{ID: "team", Version: 2}, Scope: []string{"native_execution"}, StartsAt: now.Add(-time.Hour), ExpiresAt: &end}
+			grant := hostedplans.HostedGrant{ID: "grant_example", Plan: hostedplans.PlanReference{ID: "team", Version: 2}, Scope: []string{"native_execution"}, StartsAt: now.Add(-time.Hour), ExpiresAt: &end}
 			if test.noEnd {
 				grant.ExpiresAt = nil
 			}
@@ -324,11 +330,9 @@ func TestHostedBillingUsageComplimentaryPlan(t *testing.T) {
 			if test.future {
 				grant.StartsAt = now.Add(time.Hour)
 			}
-			raw, err := json.Marshal(grant)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO hosted_complimentary_grants(id,record_json) VALUES(?,?)", grant.ID, string(raw)); err != nil {
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(w tenantstore.Writer) error {
+				return w.CreateBillingGrant(t.Context(), billingstore.Grant{OrganizationID: f.service.accessOrganization(), ID: grant.ID, Plan: billingstore.PlanReference(grant.Plan), Scope: grant.Scope, StartsAt: grant.StartsAt, ExpiresAt: grant.ExpiresAt, RevokedAt: grant.RevokedAt})
+			}); err != nil {
 				t.Fatal(err)
 			}
 			response := f.billingAPI(t, "owner", http.MethodGet, "/billing?view=usage", "")
@@ -349,5 +353,96 @@ func TestHostedBillingUsageComplimentaryPlan(t *testing.T) {
 				t.Fatalf("unexpected expiry: %s", response.Body.String())
 			}
 		})
+	}
+}
+
+func TestHostedBillingChatUsageAutoFundAndViewerAccess(t *testing.T) {
+	t.Parallel()
+	f, provider := newHostedBillingFixtureWithService(t, browserPreviewConfig)
+	f.seedConversation(t)
+	configureTestCredits(t, f, provider, billingstore.CreditAccount{
+		PaymentMethod: "pm_credit",
+		Failure:       "automatic payment failed; update the saved payment method",
+	})
+	postAICreditFixture(t, f.service.database, billingstore.CreditTransaction{
+		Mode:         billing.ModeTest,
+		Source:       "fixture-purchase",
+		AmountMicros: 1_250_000,
+		Kind:         "purchase",
+		RecordedAt:   f.service.config.Clock().UTC(),
+	})
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), "org_browser_preview", corestore.Serving, func(w tenantstore.Writer) error {
+		return w.CreateConversationPrice(t.Context(), billingstore.ConversationPrice{OrganizationID: "org_browser_preview", ID: 1, Provider: "openai", Model: "gpt-6-luna", EffectiveAt: time.Unix(0, 0).UTC(), Input: .1, CachedInput: .01, Output: .5})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.database.RecordConversationUsage(t.Context(), ConversationUsage{
+		OrganizationID: "org_browser_preview",
+		ProjectID:      tracker.ProjectID(f.project),
+		ConversationID: f.conversation,
+		TurnID:         "billing-chat-usage",
+		Provider:       "openai",
+		Model:          "gpt-6-luna",
+		Tokens:         runner.AgentTokenCounts{InputTokens: 1_000_000, CachedInputTokens: 400_000, OutputTokens: 100_000, ReasoningOutputTokens: 30_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, test := range []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{"viewer GET /billing", http.MethodGet, "/billing", ""},
+		{"viewer POST /billing/checkout", http.MethodPost, "/billing/checkout", `{"price":"price_fixture","idempotency_key":"viewer-checkout"}`},
+		{"viewer PUT /billing/credits/auto-fund", http.MethodPut, "/billing/credits/auto-fund", `{"enabled":true,"threshold_cents":100,"price":"price_credit"}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			requireNativeStatus(t, f.billingAPI(t, "viewer", test.method, test.path, test.body), http.StatusForbidden)
+		})
+	}
+
+	report := f.billingAPI(t, "owner", http.MethodGet, "/billing", "")
+	requireNativeStatus(t, report, http.StatusOK)
+	var before struct {
+		ChatUsage struct {
+			Tokens  int64   `json:"tokens"`
+			CostUSD float64 `json:"cost_usd"`
+			Turns   int64   `json:"turns"`
+		} `json:"chat_usage"`
+		AICredits struct {
+			AutoEnabled    bool   `json:"auto_enabled"`
+			ThresholdCents int64  `json:"threshold_cents"`
+			PriceID        string `json:"price_id"`
+			Failure        string `json:"failure"`
+		} `json:"ai_credits"`
+	}
+	if err := json.Unmarshal(report.Body.Bytes(), &before); err != nil {
+		t.Fatal(err)
+	}
+	if before.ChatUsage.Tokens != 1_100_000 || before.ChatUsage.Turns != 1 || math.Abs(before.ChatUsage.CostUSD-0.114) > 1e-8 {
+		t.Fatalf("chat_usage = %+v", before.ChatUsage)
+	}
+	if before.AICredits.AutoEnabled || before.AICredits.Failure == "" {
+		t.Fatalf("initial ai_credits = %+v", before.AICredits)
+	}
+
+	requireNativeStatus(t, f.billingAPI(t, "owner", http.MethodPut, "/billing/credits/auto-fund", `{"enabled":true,"threshold_cents":100,"price":"price_credit"}`), http.StatusNoContent)
+	afterReport := f.billingAPI(t, "owner", http.MethodGet, "/billing", "")
+	requireNativeStatus(t, afterReport, http.StatusOK)
+	var after struct {
+		AICredits struct {
+			AutoEnabled    bool   `json:"auto_enabled"`
+			ThresholdCents int64  `json:"threshold_cents"`
+			PriceID        string `json:"price_id"`
+			Failure        string `json:"failure"`
+		} `json:"ai_credits"`
+	}
+	if err := json.Unmarshal(afterReport.Body.Bytes(), &after); err != nil {
+		t.Fatal(err)
+	}
+	if !after.AICredits.AutoEnabled || after.AICredits.ThresholdCents != 100 || after.AICredits.PriceID != "price_credit" || after.AICredits.Failure != "" {
+		t.Fatalf("persisted ai_credits = %+v", after.AICredits)
 	}
 }

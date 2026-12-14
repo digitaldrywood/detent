@@ -120,6 +120,13 @@ func (c Config) WithWorkerDefaults(instance WorkerDefaults) Config {
 	return c
 }
 
+func (c Config) WithAllowLocalBinding(allow bool) Config {
+	value := allow
+	c.Worker.AllowLocalBinding = &value
+	c.Worker.localDefaults = &WorkerDefaults{AllowLocalBinding: &value}
+	return c
+}
+
 func (w Worker) EffectiveAllowLocalBinding() bool {
 	return w.AllowLocalBinding != nil && *w.AllowLocalBinding
 }

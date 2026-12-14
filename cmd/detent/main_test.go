@@ -20,29 +20,36 @@ import (
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	runnerpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/service"
-	"github.com/digitaldrywood/detent/internal/store"
 )
 
 func TestProtocolProbeWithoutScratch(t *testing.T) {
-	if os.Getenv("DETENT_TEST_PROTOCOL_PROBE") == "1" {
+	const probe = "DETENT_TEST_PROTOCOL_PROBE"
+	if mode := os.Getenv(probe); mode != "" {
 		os.Args = []string{os.Args[0], cli.SSHProbeArgument}
+		if mode == "isolation" {
+			os.Args = append(os.Args, cli.SSHCacheIsolationCapability)
+		}
 		main()
 		os.Exit(0)
 	}
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestProtocolProbeWithoutScratch$")
-	for _, entry := range os.Environ() {
-		key, _, _ := strings.Cut(entry, "=")
-		if key != "TMPDIR" && key != "TMP" && key != "TEMP" && key != "DETENT_TEST_PROTOCOL_PROBE" {
-			cmd.Env = append(cmd.Env, entry)
-		}
-	}
-	cmd.Env = append(cmd.Env, "DETENT_TEST_PROTOCOL_PROBE=1")
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("protocol probe without scratch: %v: %s", err, output)
-	}
-	if want := fmt.Sprintln(runnerpkg.SSHProtocolVersion); string(output) != want {
-		t.Fatalf("protocol output = %q, want %q", output, want)
+	for _, test := range []struct{ name, output string }{
+		{"protocol", fmt.Sprintln(runnerpkg.SSHProtocolVersion)},
+		{"isolation", cli.SSHCacheIsolationCapability + "\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestProtocolProbeWithoutScratch$")
+			for _, entry := range os.Environ() {
+				key, _, _ := strings.Cut(entry, "=")
+				if key != "TMPDIR" && key != "TMP" && key != "TEMP" && key != "GOCOVERDIR" && key != probe {
+					cmd.Env = append(cmd.Env, entry)
+				}
+			}
+			cmd.Env = append(cmd.Env, probe+"="+test.name, "GOCOVERDIR="+t.TempDir())
+			output, err := cmd.CombinedOutput()
+			if err != nil || string(output) != test.output {
+				t.Fatalf("probe without scratch = %q, %v, want %q", output, err, test.output)
+			}
+		})
 	}
 }
 
@@ -96,20 +103,19 @@ func TestRootCommandHelpCatalogJSON(t *testing.T) {
 	}
 
 	wantCommands := map[string]bool{
-		"detent":               false,
-		"config path":          false,
-		"config migrate":       false,
-		"fix workflow-layout":  false,
-		"hub serve":            false,
-		"hub ci-trigger-label": false,
-		"hub runner register":  false,
-		"cloud":                false,
-		"artifacts":            false,
-		"dev-runtime":          false,
-		"doctor":               false,
-		"logs":                 false,
-		"update":               false,
-		"version":              false,
+		"detent":              false,
+		"config path":         false,
+		"config migrate":      false,
+		"fix workflow-layout": false,
+		"hub serve":           false,
+		"hub runner register": false,
+		"cloud":               false,
+		"artifacts":           false,
+		"dev-runtime":         false,
+		"doctor":              false,
+		"logs":                false,
+		"update":              false,
+		"version":             false,
 	}
 	for _, command := range got.Commands {
 		for _, removed := range []string{"init", "add-project", "remove-project", "refresh-project", "onboarding", "work-item", "github-local", "start", "status", "auth", "key", "ci-trigger-label", "shadow-run"} {
@@ -144,7 +150,7 @@ func TestRegisteredCommandsHaveExamples(t *testing.T) {
 }
 
 func TestRunCLIWritesProblemJSONForUnknownCommand(t *testing.T) {
-	for _, command := range []string{"paues", "init", "add-project", "remove-project", "refresh-project", "onboarding", "work-item", "github-local", "start", "status", "auth", "key", "ci-trigger-label", "shadow-run"} {
+	for _, command := range []string{"promtoe", "pause", "unpause", "resume", "state", "issue", "report", "mcp", "capacity", "init", "add-project", "remove-project", "refresh-project", "onboarding", "work-item", "github-local", "start", "status", "auth", "key", "ci-trigger-label", "shadow-run"} {
 		t.Run(command, func(t *testing.T) {
 			var stdout bytes.Buffer
 			var stderr bytes.Buffer
@@ -181,12 +187,12 @@ func TestRunCLIWritesProblemJSONForUnknownCommand(t *testing.T) {
 			if !strings.Contains(got.Detail, command) {
 				t.Fatalf("detail = %q, want command", got.Detail)
 			}
-			if command == "paues" {
-				if len(got.DidYouMean) != 1 || got.DidYouMean[0] != "pause" {
-					t.Fatalf("did_you_mean = %#v, want pause", got.DidYouMean)
+			if command == "promtoe" {
+				if len(got.DidYouMean) != 1 || got.DidYouMean[0] != "promote" {
+					t.Fatalf("did_you_mean = %#v, want promote", got.DidYouMean)
 				}
-				if !strings.Contains(got.SuggestedFix, "detent pause") {
-					t.Fatalf("suggested_fix = %q, want detent pause", got.SuggestedFix)
+				if !strings.Contains(got.SuggestedFix, "detent promote") {
+					t.Fatalf("suggested_fix = %q, want detent promote", got.SuggestedFix)
 				}
 			}
 		})
@@ -227,39 +233,22 @@ func TestRunCLIWritesProblemJSONForUnknownFlag(t *testing.T) {
 func TestRunCLIWritesProblemJSONForProjectNotFound(t *testing.T) {
 	t.Setenv("LOG_LEVEL", "error")
 	root := t.TempDir()
-	workflowPath := filepath.Join(root, "WORKFLOW.md")
-	workdirPath := filepath.Join(root, "repo")
 	configPath := filepath.Join(root, "global.yaml")
-	if err := os.Mkdir(workdirPath, 0o755); err != nil {
-		t.Fatalf("Mkdir() error = %v", err)
+	cfg := globalconfig.Config{
+		Path:       configPath,
+		APIVersion: globalconfig.APIVersion,
+		Kind:       globalconfig.Kind,
+		Global:     globalconfig.Settings{MaxConcurrentAgents: 1, Scheduling: globalconfig.SchedulingWeighted},
+		Projects:   []globalconfig.Project{},
 	}
-	if err := os.WriteFile(workflowPath, []byte("name: test\n"), 0o644); err != nil {
-		t.Fatalf("WriteFile(workflow) error = %v", err)
-	}
-	config := "apiVersion: detent/v1\nkind: GlobalConfig\nglobal:\n  max_concurrent_agents: 1\n  scheduling: weighted\n"
-	backend, err := store.Open(t.Context(), store.Config{Path: filepath.Join(root, "detent.db")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg := globalconfig.Config{Projects: []globalconfig.Project{
-		{ID: "api", Workflow: workflowPath, Workdir: workdirPath, Weight: 1},
-		{ID: "web", Workflow: workflowPath, Workdir: workdirPath, Weight: 1},
-		{ID: "infra", Workflow: workflowPath, Workdir: workdirPath, Weight: 1},
-	}}
-	if _, err := backend.InitializeLocalConfiguration(t.Context(), cfg, nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := backend.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(configPath, []byte(config), 0o644); err != nil {
-		t.Fatalf("WriteFile(config) error = %v", err)
+	if err := globalconfig.Write(configPath, cfg); err != nil {
+		t.Fatalf("Write(config) error = %v", err)
 	}
 
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 
-	code := runCLI(context.Background(), []string{"--config", configPath, "--format", "json", "pause", "ap", "--reason", "integration test"}, &stdout, &stderr)
+	code := runCLI(context.Background(), []string{"--config", configPath, "--format", "json", "promote", "ap", "--priority", "1"}, &stdout, &stderr)
 	if code != cli.ExitNotFoundOrConfig {
 		t.Fatalf("exit code = %d, want %d\nstderr:\n%s", code, cli.ExitNotFoundOrConfig, stderr.String())
 	}
@@ -295,13 +284,11 @@ func TestRunCLIWritesProblemJSONForProjectNotFound(t *testing.T) {
 	if got.ExitCode != code {
 		t.Fatalf("exit_code = %d, want %d", got.ExitCode, code)
 	}
-	for _, want := range []string{"available: api, web, infra", `did you mean "api"?`} {
-		if !strings.Contains(got.SuggestedFix, want) {
-			t.Fatalf("suggested_fix missing %q:\n%s", want, got.SuggestedFix)
-		}
+	if !strings.Contains(got.SuggestedFix, "no projects are configured; run detent hub runner register to enroll this runner") {
+		t.Fatalf("suggested_fix = %q, want enrollment guidance", got.SuggestedFix)
 	}
-	if len(got.DidYouMean) != 1 || got.DidYouMean[0] != "api" {
-		t.Fatalf("did_you_mean = %#v, want api", got.DidYouMean)
+	if len(got.DidYouMean) != 0 {
+		t.Fatalf("did_you_mean = %#v, want none without Hub projects", got.DidYouMean)
 	}
 	if got.DocsURL != "https://detent.dev/docs/cli#project-not-found" {
 		t.Fatalf("docs_url = %q, want project-not-found docs", got.DocsURL)
@@ -312,11 +299,11 @@ func TestRunCLIPrettyUnknownCommandPrintsHint(t *testing.T) {
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 
-	code := runCLI(context.Background(), []string{"paues", "--format", "pretty"}, &stdout, &stderr)
+	code := runCLI(context.Background(), []string{"promtoe", "--format", "pretty"}, &stdout, &stderr)
 	if code != 3 {
 		t.Fatalf("exit code = %d, want 3\nstderr:\n%s", code, stderr.String())
 	}
-	for _, want := range []string{"Error: unknown command", "Hint: Run detent pause instead."} {
+	for _, want := range []string{"Error: unknown command", "Hint: Run detent promote instead."} {
 		if !strings.Contains(stderr.String(), want) {
 			t.Fatalf("stderr missing %q:\n%s", want, stderr.String())
 		}
@@ -352,7 +339,7 @@ func TestCommandErrorsUseSemanticExitCodes(t *testing.T) {
 		cmd := newRootCommand(context.Background())
 		cmd.SetOut(&bytes.Buffer{})
 		cmd.SetErr(&bytes.Buffer{})
-		cmd.SetArgs([]string{"pause"})
+		cmd.SetArgs([]string{"promote"})
 
 		err := cmd.Execute()
 		if err == nil {
@@ -377,7 +364,7 @@ global:
 		cmd := newRootCommand(context.Background())
 		cmd.SetOut(&bytes.Buffer{})
 		cmd.SetErr(&bytes.Buffer{})
-		cmd.SetArgs([]string{"--config", configPath, "pause", "missing", "--reason", "integration test"})
+		cmd.SetArgs([]string{"--config", configPath, "promote", "missing", "--priority", "1"})
 
 		err := cmd.Execute()
 		if err == nil {
@@ -589,8 +576,13 @@ func TestFinishCLIUpdateRestart(t *testing.T) {
 		{name: "launchd", manager: service.ManagerLaunchd, binary: "detent", wantCalls: 1},
 		{name: "systemd", manager: service.ManagerSystemd, binary: "detent", wantCalls: 1},
 		{name: "manual", manager: service.ManagerManual, binary: "detent", wantCalls: 1},
+		{name: "launchd restart failure", manager: service.ManagerLaunchd, binary: "detent", restartErr: errors.New("exec failed"), wantCode: cli.ExitGeneral, wantCalls: 1},
+		{name: "systemd restart failure", manager: service.ManagerSystemd, binary: "detent", restartErr: errors.New("exec failed"), wantCode: cli.ExitGeneral, wantCalls: 1},
 		{name: "manual restart failure", binary: "detent", restartErr: errors.New("exec failed"), wantCode: cli.ExitGeneral, wantCalls: 1},
 		{name: "ordinary shutdown", manager: service.ManagerScheduledTask},
+		{name: "launchd operator shutdown", manager: service.ManagerLaunchd},
+		{name: "systemd operator shutdown", manager: service.ManagerSystemd},
+		{name: "manual operator shutdown", manager: service.ManagerManual},
 		{name: "failed command", manager: service.ManagerScheduledTask, code: cli.ExitValidation, binary: "detent.exe", wantCode: cli.ExitValidation},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -607,5 +599,19 @@ func TestFinishCLIUpdateRestart(t *testing.T) {
 				t.Fatalf("exit=%d restart calls=%d, want %d/%d", got, calls, test.wantCode, test.wantCalls)
 			}
 		})
+	}
+}
+
+func TestNotifyShutdownRequestsDrainsQueuedSignalOnStop(t *testing.T) {
+	t.Parallel()
+	for range 50 {
+		signals := make(chan os.Signal, 2)
+		signals <- os.Interrupt
+		stub := &shutdownInterruptStub{requests: []cli.ShutdownRequest{cli.ShutdownRequestDrain}}
+		stop := notifyShutdownRequestsOnChannel(signals, nil, stub, func() {}, io.Discard, func(int) {})
+		stop()
+		if stub.calls != 1 {
+			t.Fatalf("queued signal dropped before stop: calls = %d, want 1", stub.calls)
+		}
 	}
 }

@@ -15,12 +15,15 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/explain"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/receiptstore"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-type nativeOperatorScopeKey struct{}
 type nativeOperatorExecutor struct{ service *Service }
 
 func (e nativeOperatorExecutor) ListTools(ctx context.Context) ([]operatortool.Definition, error) {
@@ -41,7 +44,7 @@ func (e nativeOperatorExecutor) ListTools(ctx context.Context) ([]operatortool.D
 		}
 		definition, _ := operatortool.Lookup(operatortool.ExplainItem)
 		definitions = append(definitions, definition)
-		for _, name := range []string{operatortool.BoardState, operatortool.Dashboard} {
+		for _, name := range []string{operatortool.BoardState, operatortool.Dashboard, operatortool.WorkBoard, operatortool.WaitForChanges} {
 			definition, _ := operatortool.Lookup(name)
 			definitions = append(definitions, definition)
 		}
@@ -76,6 +79,12 @@ func (e nativeOperatorExecutor) Execute(ctx context.Context, call operatortool.C
 	if call.Name == operatortool.BoardState || call.Name == operatortool.Dashboard {
 		return e.service.executeBoardRead(ctx, call)
 	}
+	if call.Name == operatortool.WorkBoard {
+		return e.service.executeWorkBoard(ctx, call)
+	}
+	if call.Name == operatortool.WaitForChanges {
+		return e.service.executeWaitForChanges(ctx, call)
+	}
 	if operatortool.IsAttachmentTool(call.Name) && call.Name != operatortool.UploadAttachment {
 		return e.attachmentOperation(ctx, call)
 	}
@@ -92,7 +101,7 @@ func (e nativeOperatorExecutor) Execute(ctx context.Context, call operatortool.C
 	if !ok {
 		return operatortool.Result{}, operatortool.ErrUnknownTool
 	}
-	resolver, ok := ctx.Value(nativeOperatorScopeKey{}).(func(context.Context) (nativeScope, error))
+	resolver, ok := ctx.Value(hubscope.NativeOperatorScopeKey{}).(func(context.Context) (hubscope.NativeScope, error))
 	if !ok {
 		return operatortool.Result{}, operatortool.ErrAccessDenied
 	}
@@ -130,10 +139,10 @@ func (e nativeOperatorExecutor) Execute(ctx context.Context, call operatortool.C
 		outcome = "denied"
 		return operatortool.Result{}, operatortool.ErrAccessDenied
 	}
-	scope.project = tracker.ProjectID(selector.ProjectID)
-	metadata.ActorKind = scope.actor().Kind
-	metadata.ViaKey = scope.actor().ViaKey
-	scope.action = call.Name
+	scope.Project = tracker.ProjectID(selector.ProjectID)
+	metadata.ActorKind = scope.Actor().Kind
+	metadata.ViaKey = scope.Actor().ViaKey
+	scope.Action = call.Name
 	if call.Name == operatortool.UploadAttachment {
 		if !e.service.hostedShared() {
 			return operatortool.Result{}, operatortool.ErrAccessDenied
@@ -176,13 +185,19 @@ func (e nativeOperatorExecutor) Execute(ctx context.Context, call operatortool.C
 		}
 		if request.Target != "pr" {
 			resolve := e.service.resolveOperatorNativeItem
-			if definition.Annotations.ReadOnly {
+			if definition.Annotations.ReadOnly || call.Name == operatortool.AddComment {
 				resolve = e.service.resolveOperatorNativeReadItem
 			}
-			item, resolveErr := resolve(ctx, e.service.database.reader, scope, request.Identifier)
+			item, resolveErr := resolve(ctx, nil, scope, request.Identifier)
 			if resolveErr != nil {
-				if definition.Annotations.ReadOnly || scope.credential.HostedRole == "reporter" {
-					return operatortool.Result{}, safeWorkReadError(resolveErr)
+				if call.Name == operatortool.AddComment {
+					if errors.Is(resolveErr, explain.ErrNotFound) {
+						return operatortool.Result{}, operatortool.ErrAccessDenied
+					}
+					return operatortool.Result{}, hubSafeChangeError(resolveErr)
+				}
+				if definition.Annotations.ReadOnly || scope.Credential.HostedRole == "reporter" {
+					return operatortool.Result{}, hubapi.SafeWorkReadError(resolveErr)
 				}
 				return operatortool.Result{}, hubSafeChangeError(resolveErr)
 			}
@@ -192,7 +207,7 @@ func (e nativeOperatorExecutor) Execute(ctx context.Context, call operatortool.C
 				return operatortool.Result{}, operatortool.ErrInvalidArguments
 			}
 			if request.Related != "" && !strings.HasPrefix(request.Related, "wi_") {
-				related, resolveErr := e.service.resolveOperatorNativeItem(ctx, e.service.database.reader, scope, request.Related)
+				related, resolveErr := e.service.resolveOperatorNativeItem(ctx, nil, scope, request.Related)
 				if resolveErr != nil {
 					return operatortool.Result{}, hubSafeChangeError(resolveErr)
 				}
@@ -230,7 +245,7 @@ func (e nativeOperatorExecutor) Execute(ctx context.Context, call operatortool.C
 			}
 			priority = &level
 		}
-		raw, err = e.service.operatorCreateNativeWork(ctx, scope, tracker.CreateIssue{Mutation: tracker.MutationForContext(ctx, ""), GitHubIssueURL: create.GitHubIssueURL, ChallengeToken: create.ChallengeToken, NotDuplicateOf: create.NotDuplicateOf, Type: create.Type, ReportContext: create.ReportContext, Title: create.Title, Body: create.Description, State: create.State, Labels: create.Labels, Priority: priority})
+		raw, err = e.service.operatorCreateNativeWork(ctx, scope, tracker.CreateIssue{Mutation: tracker.MutationForContext(ctx, ""), GitHubIssueURL: create.GitHubIssueURL, ChallengeToken: create.ChallengeToken, NotDuplicateOf: create.NotDuplicateOf, RelatedTo: create.RelatedTo, Type: create.Type, ReportContext: create.ReportContext, Title: create.Title, Body: create.Description, State: create.State, Labels: create.Labels, Assignees: create.Assignees, Priority: priority})
 	} else if operatortool.IsWorkTool(call.Name) {
 		metadata.ResourceID = request.Identifier
 		if definition.Annotations.ReadOnly {
@@ -242,7 +257,7 @@ func (e nativeOperatorExecutor) Execute(ctx context.Context, call operatortool.C
 			}
 			page, readErr := e.service.nativeWorkComments(ctx, scope, request.Identifier, request.Limit, request.Cursor)
 			if readErr != nil {
-				return operatortool.Result{}, safeWorkReadError(readErr)
+				return operatortool.Result{}, hubapi.SafeWorkReadError(readErr)
 			}
 			raw, err = json.Marshal(page)
 		} else {
@@ -252,6 +267,9 @@ func (e nativeOperatorExecutor) Execute(ctx context.Context, call operatortool.C
 		return operatortool.Result{}, operatortool.ErrSnapshotUnavailable
 	}
 	if err != nil {
+		if call.Name == operatortool.AddComment {
+			return operatortool.Result{}, hubSafeChangeError(err)
+		}
 		return operatortool.Result{}, safeNativeWorkError(fmt.Errorf("execute work command: %w", err))
 	}
 	outcome = "succeeded"
@@ -273,7 +291,7 @@ func (e nativeOperatorExecutor) Execute(ctx context.Context, call operatortool.C
 	if resourceID == "" {
 		resourceID = request.Identifier
 	}
-	resourceURL := "/api/v2/organizations/" + url.PathEscape(string(scope.organization)) + "/projects/" + url.PathEscape(string(scope.project)) + "/work-items/" + url.PathEscape(resourceID)
+	resourceURL := "/api/v2/organizations/" + url.PathEscape(string(scope.Organization)) + "/projects/" + url.PathEscape(string(scope.Project)) + "/work-items/" + url.PathEscape(resourceID)
 	if resource.ID != "" {
 		resourceURL += "/comments#" + url.PathEscape(resource.ID)
 	}
@@ -285,7 +303,7 @@ func (e nativeOperatorExecutor) Execute(ctx context.Context, call operatortool.C
 		Revision      tracker.Revision `json:"revision,omitempty,string"`
 		CommentID     string           `json:"comment_id,omitempty"`
 		Data          json.RawMessage  `json:"data"`
-	}{metadata.CorrelationID, e.service.config.now(), resourceID, resourceURL, resource.Revision, resource.ID, raw})
+	}{metadata.CorrelationID, e.service.config.Clock(), resourceID, resourceURL, resource.Revision, resource.ID, raw})
 	if err != nil {
 		return operatortool.Result{}, operatortool.ErrSnapshotUnavailable
 	}
@@ -300,8 +318,8 @@ func operatorNativeConflict(err error) error {
 	if errors.As(err, &projected) {
 		return projected
 	}
-	var failure *nativeError
-	if !errors.As(err, &failure) || failure.status != http.StatusConflict {
+	var failure *hubapi.NativeError
+	if !errors.As(err, &failure) || failure.Status != http.StatusConflict {
 		return nil
 	}
 	switch failure.Code {
@@ -321,8 +339,11 @@ func safeNativeWorkError(err error) error {
 	if conflict := operatorNativeConflict(err); conflict != nil {
 		return conflict
 	}
-	var refusal *nativeError
-	if errors.As(err, &refusal) && refusal.publicMessage {
+	if errors.Is(err, receiptstore.ErrExpired) {
+		err = commandResponseExpired()
+	}
+	var refusal *hubapi.NativeError
+	if errors.As(err, &refusal) && refusal.PublicMessage {
 		return &operatortool.RequestError{Code: refusal.Code, Message: refusal.Message}
 	}
 	if safe := hubSafeChangeError(err); !errors.Is(safe, operatortool.ErrServiceUnavailable) {

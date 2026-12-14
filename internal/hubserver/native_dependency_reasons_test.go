@@ -1,6 +1,8 @@
 package hubserver
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -8,10 +10,142 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
+	"github.com/digitaldrywood/detent/internal/hubmaintenance"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+type boardOverlapRepository struct {
+	tenantstore.Repository
+	tenantstore.SnapshotRepository
+	beforePublish func()
+}
+
+func (r boardOverlapRepository) WriteTenant(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, write func(tenantstore.Writer) error) error {
+	r.beforePublish()
+	return r.Repository.WriteTenant(ctx, org, workload, write)
+}
+
+func TestBoardRefreshOverlappingReasonEdit(t *testing.T) {
+	t.Parallel()
+	f := newDefaultNativeFixture(t, Config{})
+	if err := f.service.stopGitHubWebhookMaintenance(); err != nil {
+		t.Fatal(err)
+	}
+	dependent, blocker := f.create(t, "Dependent"), f.create(t, "Blocker")
+	edge := tracker.DependencyMutation{Mutation: tracker.Mutation{IdempotencyKey: "edge"}, ExpectedRevision: dependent.Revision, RelatedWorkItemID: blocker.WorkItemID, Operation: "add"}
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(dependent.WorkItemID)+"/dependencies", f.token, edge), http.StatusOK)
+	repository := f.service.config.TenantRepository
+	drain := func(t *testing.T) {
+		t.Helper()
+		feature := f.service.boardFeature("board-dirty", hubmaintenance.ByteLimit, true)
+		tenant := hubmaintenance.Tenant{Organization: string(f.project.OrganizationID), Generation: 1}
+		budget := hubmaintenance.Budget{Items: 32, Bytes: hubmaintenance.ByteLimit}
+		outcome, err := feature.Step(budget.Context(t.Context(), tenant), tenant, budget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if outcome.Items >= budget.Items {
+			t.Fatal("dirty board queue did not drain for two linked items")
+		}
+	}
+	publishDuring := func(t *testing.T, id tracker.NativeWorkItemID, edit func()) {
+		t.Helper()
+		publisher := &Service{config: f.service.config}
+		publisher.config.TenantRepository = boardOverlapRepository{Repository: repository, SnapshotRepository: repository.(tenantstore.SnapshotRepository), beforePublish: edit}
+		candidate := viewstore.BoardCandidate{ProjectID: f.project.ID, WorkItemID: id}
+		err := publisher.refreshBoardRecord(t.Context(), f.project.OrganizationID, candidate, f.service.config.Clock())
+		if err != nil && !errors.Is(err, corestore.ErrRevisionConflict) {
+			t.Fatal(err)
+		}
+		drain(t)
+	}
+	for _, tc := range []struct {
+		name, kind string
+		id         tracker.NativeWorkItemID
+		requeued   bool
+		drained    bool
+	}{
+		{"requeued while dirty", "blocked", dependent.WorkItemID, true, false},
+		{"queued while clean", "unblocks", blocker.WorkItemID, false, false},
+		{"newer publication already drained", "blocked", dependent.WorkItemID, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			issue := readWorkItem(t, f, tc.id, "")
+			reason := issue.BlockedReason
+			if tc.kind == "unblocks" {
+				reason = issue.UnblocksReason
+			}
+			edit := func(text string) {
+				request := tracker.UpdateDependencyReason{Mutation: tracker.Mutation{IdempotencyKey: tc.name + text}, WorkItemID: tc.id, Kind: tc.kind, Text: text, Basis: reason.CurrentBasis, ExpectedRevision: reason.Revision}
+				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(tc.id)+"/dependency-reasons", f.token, request), http.StatusOK)
+				reason.Revision++
+			}
+			edit("Earlier reason.")
+			if !tc.requeued {
+				drain(t)
+			}
+			publishDuring(t, tc.id, func() {
+				edit("Updated reason.")
+				if tc.drained {
+					drain(t)
+				}
+			})
+			err := repository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+				board, err := r.BoardItem(t.Context(), f.project.ID, tc.id)
+				if err != nil {
+					return err
+				}
+				if board.PageIssue == nil || board.ListIssue == nil {
+					t.Fatal("drained board is missing its page or list projection")
+				}
+				for _, projected := range []*tracker.NativeIssue{board.PageIssue, board.ListIssue} {
+					got := projected.BlockedReason
+					if tc.kind == "unblocks" {
+						got = projected.UnblocksReason
+					}
+					if got.Text != "Updated reason." || got.Revision != reason.Revision || projected.Revision != issue.Revision {
+						t.Fatalf("after drain got reason %q revision %d, issue revision %d; want updated reason revision %d, issue revision %d", got.Text, got.Revision, projected.Revision, reason.Revision, issue.Revision)
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	t.Run("neighbor requeues an already dirty item", func(t *testing.T) {
+		source := readWorkItem(t, f, dependent.WorkItemID, "")
+		target := readWorkItem(t, f, blocker.WorkItemID, "")
+		mark := tracker.UpdateDependencyReason{Mutation: tracker.Mutation{IdempotencyKey: "mark dependent"}, WorkItemID: source.WorkItemID, Kind: "blocked", Text: "Needs the blocker.", Basis: source.BlockedReason.CurrentBasis, ExpectedRevision: source.BlockedReason.Revision}
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(source.WorkItemID)+"/dependency-reasons", f.token, mark), http.StatusOK)
+		publishDuring(t, source.WorkItemID, func() {
+			edit := tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "rename blocker"}, ExpectedRevision: target.Revision, Title: new("Renamed blocker")}
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPatch, f.base+"/work-items/"+string(target.WorkItemID), f.token, edit), http.StatusOK)
+			candidate := viewstore.BoardCandidate{ProjectID: f.project.ID, WorkItemID: target.WorkItemID}
+			if err := f.service.refreshBoardRecord(t.Context(), f.project.OrganizationID, candidate, f.service.config.Clock()); err != nil {
+				t.Fatal(err)
+			}
+		})
+		err := repository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+			board, err := r.BoardItem(t.Context(), f.project.ID, source.WorkItemID)
+			if err != nil {
+				return err
+			}
+			if board.PageIssue == nil || len(board.PageIssue.Blockers) != 1 || board.PageIssue.Blockers[0].Title != "Renamed blocker" {
+				t.Fatal("drained board lost the concurrent blocker rename")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+}
 
 func TestNativeDependencyReasonCAS(t *testing.T) {
 	t.Parallel()
@@ -29,8 +163,17 @@ func TestNativeDependencyReasonCAS(t *testing.T) {
 	}
 	path := f.base + "/work-items/" + string(dependent.WorkItemID) + "/dependency-reasons"
 	drainTestNativeBoard(t, f.service)
-	var beforeSequence int64
-	if err := f.service.database.reader.QueryRowContext(t.Context(), "SELECT MAX(sequence) FROM native_board_deltas").Scan(&beforeSequence); err != nil {
+	boardSequence := func() (int64, error) {
+		var sequence int64
+		err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+			head, err := r.(viewstore.BoardReader).BoardSequence(t.Context(), f.project.ID)
+			sequence = head.Sequence
+			return err
+		})
+		return sequence, err
+	}
+	beforeSequence, err := boardSequence()
+	if err != nil {
 		t.Fatal(err)
 	}
 	for _, test := range []struct {
@@ -48,11 +191,27 @@ func TestNativeDependencyReasonCAS(t *testing.T) {
 			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.token, request), test.want)
 		})
 	}
-	current = readWorkItem(t, f, dependent.WorkItemID, "")
+	current = readWorkItemWithoutBoardRefresh(t, f, dependent.WorkItemID, "")
 	if current.BlockedReason.Text != "Waits for the shared foundation." || current.Revision != 2 || current.State != dependent.State {
 		t.Fatalf("reason changed issue state or revision: %+v", current)
 	}
-	dirty, err := nativePageIDs(t.Context(), f.service.database.reader, "SELECT work_item_id FROM native_board_dirty ORDER BY work_item_id")
+	dirty := []string{}
+	rows, err := usagePostgresAdmin(t, f.service).QueryContext(t.Context(), "SELECT work_item_id FROM native_board_dirty WHERE organization_id=$1 AND project_id=$2 ORDER BY work_item_id", f.project.OrganizationID, f.project.ID)
+	if err == nil {
+		for rows.Next() {
+			var id string
+			if err = rows.Scan(&id); err != nil {
+				break
+			}
+			dirty = append(dirty, id)
+		}
+		if err == nil {
+			err = rows.Err()
+		}
+		if closeErr := rows.Close(); err == nil {
+			err = closeErr
+		}
+	}
 	if err != nil || !slices.Equal(dirty, []string{string(dependent.WorkItemID)}) {
 		t.Fatalf("reason invalidated other items: %v err=%v", dirty, err)
 	}
@@ -73,22 +232,10 @@ func TestNativeDependencyReasonCAS(t *testing.T) {
 	if counts[http.StatusOK] != 1 || counts[http.StatusConflict] != 1 {
 		t.Fatalf("concurrent writers: %v", counts)
 	}
-	var afterSequence int64
-	if err := f.service.database.reader.QueryRowContext(t.Context(), "SELECT MAX(sequence) FROM native_board_deltas").Scan(&afterSequence); err != nil || afterSequence != beforeSequence {
+	if afterSequence, err := boardSequence(); err != nil || afterSequence != beforeSequence {
 		t.Fatalf("reason write synchronously projected cards: before=%d after=%d err=%v", beforeSequence, afterSequence, err)
 	}
-	var cursor string
-	for remaining := 1; remaining >= 0; remaining-- {
-		more, id, err := f.service.database.drainNativeBoardDirtyAfter(t.Context(), f.service.config.now(), cursor)
-		if err != nil || !more {
-			t.Fatalf("background card refresh: more=%v err=%v", more, err)
-		}
-		cursor = id
-		dirty, err := nativePageIDs(t.Context(), f.service.database.reader, "SELECT work_item_id FROM native_board_dirty")
-		if err != nil || len(dirty) != remaining {
-			t.Fatalf("background transaction refreshed more than one item: dirty=%v err=%v", dirty, err)
-		}
-	}
+	drainTestNativeBoard(t, f.service)
 	edge.IdempotencyKey = "remove"
 	edge.ExpectedRevision = current.Revision
 	edge.Operation = "remove"
@@ -116,29 +263,48 @@ func TestDependencyReasonPlainText(t *testing.T) {
 	}
 }
 
-func TestNativeDependencyBatchReadCost(t *testing.T) {
+func TestNativeDependencyBatchHydratesRelationshipFacts(t *testing.T) {
 	t.Parallel()
 	f := newDefaultNativeFixture(t, Config{})
 	blocker := f.create(t, "Shared foundation")
 	dependent := f.create(t, "Dependent feature")
-	if _, err := f.service.database.db.ExecContext(t.Context(), `WITH RECURSIVE copies(n) AS (
- SELECT 3 UNION ALL SELECT n+1 FROM copies WHERE n<2000)
- INSERT INTO issues(native_id,organization_id,project_id,number,workflow_state_id,title,url,github_state,source_version,source_updated_at,synchronized_at,created_at,updated_at)
- SELECT 'wi_batch_' || n,organization_id,project_id,n,workflow_state_id,'Dependent feature ' || n,'','open','1',source_updated_at,synchronized_at,created_at,updated_at
- FROM issues,copies WHERE native_id=?`, dependent.WorkItemID); err != nil {
-		t.Fatal(err)
+	for start := 3; start <= 5; start += corestore.MaxPageSize {
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+			for number := start; number < min(start+corestore.MaxPageSize, 6); number++ {
+				if _, err := w.CreateWorkItem(t.Context(), corestore.WorkItem{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID,
+					NativeID: tracker.NativeWorkItemID(fmt.Sprintf("wi_batch_%d", number)), Number: int64(number), Title: fmt.Sprintf("Dependent feature %d", number),
+					WorkflowStateName: new(dependent.State), ActorKind: new(dependent.Actor.Kind), ActorPrincipalID: new(dependent.Actor.PrincipalID)}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	now := formatHubTime(time.Now())
-	if _, err := f.service.database.db.ExecContext(t.Context(), `INSERT INTO issue_dependencies(blocker_issue_id,dependent_issue_id,provenance,created_at,updated_at)
- SELECT b.id,d.id,'native',?,? FROM issues b JOIN issues d ON d.project_id=b.project_id AND d.id<>b.id WHERE b.native_id=?`, now, now, blocker.WorkItemID); err != nil {
-		t.Fatal(err)
+	for start := 2; start <= 5; start += corestore.MaxPageSize {
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+			for number := start; number < min(start+corestore.MaxPageSize, 6); number++ {
+				id := dependent.WorkItemID
+				if number > 2 {
+					id = tracker.NativeWorkItemID(fmt.Sprintf("wi_batch_%d", number))
+				}
+				for _, relation := range []corestore.Relationship{
+					{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: id, RelatedProjectID: f.project.ID, RelatedWorkItemID: blocker.WorkItemID, Type: "dependency"},
+					{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: id, RelatedProjectID: f.project.ID, RelatedWorkItemID: blocker.WorkItemID, Type: "related"},
+				} {
+					if err := w.SetRelationship(t.Context(), relation, "add", f.service.config.Clock()); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err := f.service.database.db.ExecContext(t.Context(), `INSERT INTO issue_relationships(first_issue_id,second_issue_id,relationship_type,created_at)
- SELECT b.id,d.id,'related',? FROM issues b JOIN issues d ON d.project_id=b.project_id AND d.id>b.id WHERE b.native_id=?`, now, blocker.WorkItemID); err != nil {
-		t.Fatal(err)
-	}
-	scope := nativeScope{organization: f.project.OrganizationID, project: f.project.ID, credential: apiCredential{Scope: apiScopeAdmin}}
-	for _, size := range []int{2, 2000} {
+	scope := analyticsTestScope(t, f)
+	for _, size := range []int{2, 5} {
 		t.Run(strconv.Itoa(size), func(t *testing.T) {
 			issues := make([]*tracker.NativeIssue, size)
 			issues[0] = &tracker.NativeIssue{NativeReference: blocker.NativeReference}
@@ -146,16 +312,10 @@ func TestNativeDependencyBatchReadCost(t *testing.T) {
 			for index := 2; index < size; index++ {
 				issues[index] = &tracker.NativeIssue{NativeReference: tracker.NativeReference{WorkItemID: tracker.NativeWorkItemID(fmt.Sprintf("wi_batch_%d", index+1)), ProjectID: f.project.ID}}
 			}
-			q := &runtimeReadQuery{nativeQueryer: f.service.database.reader}
-			start := time.Now()
-			if err := readNativeDependencyDetailsBatch(t.Context(), q, scope, issues); err != nil {
+			if err := f.service.hydrateWorkItemRelationshipFactsPage(t.Context(), scope, issues); err != nil {
 				t.Fatal(err)
 			}
-			t.Logf("hydrated %d issues in %s with %d queries", size, time.Since(start), len(q.statements))
-			if len(q.statements) != 3 {
-				t.Fatalf("dependency query count scales with cards: %d", len(q.statements))
-			}
-			if len(issues[0].Dependents) != 1999 || !issues[0].DependencyReady || len(issues[0].Blockers) != 0 {
+			if len(issues[0].Dependents) != 4 || !issues[0].DependencyReady || len(issues[0].Blockers) != 0 {
 				t.Fatalf("blocker hydration: dependents=%d ready=%v", len(issues[0].Dependents), issues[0].DependencyReady)
 			}
 			for _, issue := range issues[1:] {

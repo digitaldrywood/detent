@@ -9,6 +9,8 @@ import (
 	"os"
 	"strings"
 
+	"github.com/digitaldrywood/detent/internal/cloudentry/platformstore"
+
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/emailtemplate"
 )
@@ -38,6 +40,7 @@ func (s *Service) startPlatformNotifications(parent context.Context) error {
 		}
 	}
 	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
+	ctx = entryBackground(ctx)
 	n := &platformNotifications{sender: sender, wake: make(chan struct{}, 1), cancel: cancel, done: make(chan struct{})}
 	s.notifications = n
 	go func() {
@@ -70,22 +73,20 @@ func (s *Service) wakePlatformNotifications() {
 	}
 }
 
-func enqueuePlatformNotification(ctx context.Context, tx *sql.Tx, event, id, email, name, plan, at string) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO platform_notifications(event,entity_id,email,name,plan,occurred_at)
-VALUES(?,?,?,?,?,?) ON CONFLICT(event,entity_id) DO NOTHING`, event, id, email, name, plan, at)
-	return err
+func enqueuePlatformNotification(ctx context.Context, tx *entryTransaction, event, id, email, name, plan, at string) error {
+	return tx.postgres.EnqueueNotification(ctx, tx.owner.auth, platformstore.Notification{Event: event, ID: id, Email: email, Name: name, Plan: plan, OccurredAt: at})
 }
 
-func (s *Service) recordSignIn(ctx context.Context, identity auth.Identity) error {
+func (s *Service) recordSignIn(ctx context.Context, identity auth.Identity) (resultErr error) {
 	tx, err := s.auth.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	at := formatTime(s.config.now())
+	defer tx.cleanup(ctx, &resultErr)
+	at := formatTime(s.config.Now())
 	if s.notifications != nil && identity.Hosted.SupportActor == "" {
 		var earlier bool
-		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM audit WHERE subject=? AND event='session_started')", identity.Subject).Scan(&earlier); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM platform.audit WHERE subject=$1 AND event='session_started')", identity.Subject).Scan(&earlier); err != nil {
 			return err
 		}
 		if !earlier {
@@ -94,10 +95,10 @@ func (s *Service) recordSignIn(ctx context.Context, identity auth.Identity) erro
 			}
 		}
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO audit(subject,organization_id,event,recorded_at) VALUES (?,?,'session_started',?)", identity.Subject, "", at); err != nil {
+	if _, err := tx.ExecContext(ctx, "INSERT INTO platform.audit(subject,organization_id,event,recorded_at) VALUES ($1,$2,'session_started',$3)", identity.Subject, "", at); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
 	s.wakePlatformNotifications()
@@ -107,10 +108,8 @@ func (s *Service) recordSignIn(ctx context.Context, identity auth.Identity) erro
 func (s *Service) deliverPlatformNotifications(ctx context.Context) {
 	for _, source := range []*store{s.auth.store, s.registry.store} {
 		for ctx.Err() == nil {
-			var event, id, email, name, plan, at string
-			err := source.db.QueryRowContext(ctx, `UPDATE platform_notifications SET attempted_at=?
-WHERE (event,entity_id)=(SELECT event,entity_id FROM platform_notifications WHERE attempted_at IS NULL ORDER BY occurred_at LIMIT 1)
-RETURNING event,entity_id,email,name,plan,occurred_at`, formatTime(s.config.now())).Scan(&event, &id, &email, &name, &plan, &at)
+			value, err := source.db.postgres.ClaimNotification(ctx, entryWorkload(ctx), source.db.auth, formatTime(s.config.Now()))
+			event, id, email, name, plan, at := value.Event, value.ID, value.Email, value.Name, value.Plan, value.OccurredAt
 			if errors.Is(err, sql.ErrNoRows) {
 				break
 			}
@@ -168,12 +167,12 @@ func (s *Service) platformNotificationMessage(event, id, email, name, plan, at s
 	return message, nil
 }
 
-func (s *Service) sendPlatformNotification(ctx context.Context, message auth.EmailMessage) error {
-	rows, err := s.registry.store.reader.QueryContext(ctx, "SELECT email FROM platform_members WHERE role='admin' ORDER BY email")
+func (s *Service) sendPlatformNotification(ctx context.Context, message auth.EmailMessage) (resultErr error) {
+	rows, err := s.registry.store.reader.QueryContext(ctx, "SELECT email FROM platform.platform_members WHERE role='admin' ORDER BY email")
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer closeEntryRows(rows, &resultErr)
 	var recipients []string
 	for rows.Next() {
 		var email string
@@ -197,16 +196,16 @@ func notificationLine(value string) string {
 	return strings.Join(strings.Fields(value), " ")
 }
 
-func (s *Service) platformNotificationPlan(price string) string {
+func (s *Service) platformNotificationPlan(ctx context.Context, price string) string {
 	plan := "free"
 	runtime := s.config.Runtime
-	if current := s.currentRuntime(); current != nil {
+	if current := s.currentRuntime(ctx); current != nil {
 		runtime = &current.Update
 	}
 	if runtime != nil && runtime.Plans != nil && runtime.Plans.Base.ID != "" {
 		plan = runtime.Plans.Base.ID
 	}
-	for _, configured := range s.allocationPrices() {
+	for _, configured := range s.allocationPrices(ctx) {
 		if configured.PriceID == price {
 			return configured.Plan.ID
 		}

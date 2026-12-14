@@ -13,6 +13,8 @@ import (
 	"golang.org/x/mod/semver"
 )
 
+const UpdateTargetNotApplicableReason = "Requested update target is not applicable to the observed runner state"
+
 var updateCommit = regexp.MustCompile(`^[a-fA-F0-9]{7,64}$`)
 
 var updateIdentifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:+-]{0,127}$`)
@@ -57,6 +59,10 @@ type UpdateRequest struct {
 	FromRelease           bool      `json:"from_release"`
 	Urgent                bool      `json:"urgent,omitempty"`
 	FollowHub             bool      `json:"follow_hub,omitempty"`
+}
+
+func (r UpdateRequest) Matches(other UpdateRequest) bool {
+	return r.RequestedAt.Equal(other.RequestedAt) && r.ID == other.ID && r.Service == other.Service && r.ExpectedBuildRevision == other.ExpectedBuildRevision && r.Version == other.Version && r.Release == other.Release && r.FromRelease == other.FromRelease && r.Urgent == other.Urgent && r.FollowHub == other.FollowHub
 }
 
 func (r UpdateRequest) Validate() error {
@@ -185,15 +191,19 @@ func (b BuildEvidence) Matches(other BuildEvidence) bool {
 }
 
 type UpdateView struct {
-	RunnerID    string             `json:"runner_id"`
-	Revision    int64              `json:"revision"`
-	Status      string             `json:"status"`
-	Desired     *UpdateRequest     `json:"desired"`
-	Observation *UpdateObservation `json:"observation"`
+	Lifecycle     *Lifecycle         `json:"lifecycle,omitempty"`
+	Health        string             `json:"health"`
+	TargetVersion string             `json:"target_version"`
+	TargetHeld    bool               `json:"target_held"`
+	RunnerID      string             `json:"runner_id"`
+	Revision      int64              `json:"revision"`
+	Status        string             `json:"status"`
+	Desired       *UpdateRequest     `json:"desired"`
+	Observation   *UpdateObservation `json:"observation"`
 }
 
 func (r Runner) UpdateView(now time.Time) UpdateView {
-	view := UpdateView{RunnerID: r.RunnerID, Revision: r.Revision, Status: "unavailable", Desired: r.UpdateRequest, Observation: r.Update}
+	view := UpdateView{Lifecycle: r.Lifecycle, Health: r.Health, TargetVersion: r.UpdateTargetVersion, TargetHeld: r.UpdateTargetHeld, RunnerID: r.RunnerID, Revision: r.Revision, Status: "unavailable", Desired: r.UpdateRequest, Observation: r.Update}
 	if r.Update == nil || r.Health == "revoked" || r.Health == "expired" || r.ConnectionHealth != "online" || now.Before(r.LastHeartbeatAt) || !now.Before(r.LastHeartbeatAt.Add(HeartbeatTimeout)) || now.Before(r.Update.ReceivedAt) || !now.Before(r.Update.ReceivedAt.Add(HeartbeatTimeout)) {
 		return view
 	}
@@ -203,9 +213,10 @@ func (r Runner) UpdateView(now time.Time) UpdateView {
 	view.Status = "ready"
 	if r.UpdateRequest != nil {
 		view.Status = "requested"
-		if r.Update.Receipt != nil && r.Update.Receipt.Request == *r.UpdateRequest {
+		if r.Update.Receipt != nil && r.Update.Receipt.Request.Matches(*r.UpdateRequest) {
 			view.Status = r.Update.Receipt.Status
-			if view.Status == "refused" && r.Update.Running.VerifiedRelease && strings.TrimPrefix(r.Update.Running.Version, "v") == strings.TrimPrefix(r.UpdateRequest.Version, "v") {
+			staleTargetRefusal := r.Update.Discovery == "up_to_date" && r.Update.Receipt.FailureReason == UpdateTargetNotApplicableReason
+			if view.Status == "refused" && (r.Update.Running.VerifiedRelease || staleTargetRefusal) && strings.TrimPrefix(r.Update.Running.Version, "v") == strings.TrimPrefix(r.UpdateRequest.Version, "v") {
 				view.Status = "running"
 			}
 			if r.Update.Receipt.Running != nil && !r.Update.Running.Matches(*r.Update.Receipt.Running) {

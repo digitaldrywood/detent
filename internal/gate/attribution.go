@@ -6,6 +6,34 @@ import (
 	"github.com/digitaldrywood/detent/internal/failureattribution"
 )
 
+const TemporaryFailureExitCode = 75
+
+const InstanceAttribution = "instance"
+
+func (result CommandResult) InstanceFailure() bool {
+	return result.ExitCode != 0 && result.Attribution == InstanceAttribution
+}
+
+func (result ValidatorResult) InstanceFailure() bool {
+	if result.Attribution == InstanceAttribution {
+		return true
+	}
+	var instanceFailure bool
+	for _, command := range result.Commands {
+		if command.ExitCode != 0 && !command.InstanceFailure() {
+			return false
+		}
+		instanceFailure = instanceFailure || command.InstanceFailure()
+	}
+	for _, finding := range result.Findings {
+		if finding.Attribution != InstanceAttribution {
+			return false
+		}
+		instanceFailure = true
+	}
+	return instanceFailure
+}
+
 func CommandObservation(result CommandResult) failureattribution.Observation {
 	return failureattribution.Observation{Command: result.Command, HeadSHA: result.HeadSHA, ExitCode: result.ExitCode, Output: result.Output, Complete: !result.OutputTruncated && !result.FinishedAt.IsZero()}
 }
@@ -49,6 +77,10 @@ func NormalizeAttribution(result *ValidatorResult) {
 }
 
 func NormalizeCommandAttribution(base, head string, result *CommandResult) {
+	if result.ExitCode == TemporaryFailureExitCode {
+		result.Attribution = InstanceAttribution
+		return
+	}
 	if len(result.Findings) == 0 && result.ExitCode != 0 {
 		diagnostic := ""
 		if result.BaseReproduction != nil && result.BaseReproduction.Complete && !result.OutputTruncated {

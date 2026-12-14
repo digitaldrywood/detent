@@ -2,8 +2,8 @@ package hubserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -12,7 +12,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/digitaldrywood/detent/internal/billing"
+	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -33,11 +40,11 @@ func TestHostedBillingDowngradePreservesGrantsAndData(t *testing.T) {
 			}
 			project := f.createProject(t, "Paid project")
 			if test.grant {
-				entitlement, err := f.service.database.hostedPlanUsage(t.Context(), time.Now())
+				entitlement, err := hubapi.FeatureResult(f.service.database.plansService().PlanUsage(t.Context(), time.Now()))
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := f.service.database.applyHostedPlanCommand(t.Context(), "operator_fixture", hostedPlanCommand{ID: "grant_fixture", GrantID: "complimentary_fixture", Action: "grant", ExpectedRevision: entitlement.Revision, Plan: PlanReference{ID: "test_paid", Version: 1}, Scope: []string{"projects"}, Reason: "Approved complimentary pilot access"}); err != nil {
+				if err := hubapi.FromFeatureError(f.service.database.plansService().ApplyPlanCommand(t.Context(), "operator_fixture", hostedplans.PlanCommand{ID: "grant_fixture", GrantID: "complimentary_fixture", Action: "grant", ExpectedRevision: entitlement.Revision, Plan: hostedplans.PlanReference{ID: "test_paid", Version: 1}, Scope: []string{"projects"}, Reason: "Approved complimentary pilot access"})); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -62,15 +69,43 @@ func TestHostedBillingDowngradePreservesGrantsAndData(t *testing.T) {
 			if test.grant && !strings.Contains(page, "Complimentary access") {
 				t.Fatal("billing hid the independent grant")
 			}
-			var projects int
-			if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM projects").Scan(&projects); err != nil || projects < 3 {
-				t.Fatalf("downgrade removed project data: %d %v", projects, err)
+			var projects int64
+			var complete bool
+			if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(r tenantstore.Reader) error {
+				reader, ok := r.(billingstore.PopulationReader)
+				if !ok {
+					return hostedplans.ErrBillingUsageUnavailable
+				}
+				var err error
+				projects, complete, err = reader.BillingPopulation(t.Context(), "projects", f.service.config.Clock(), time.Minute)
+				if err != nil {
+					return err
+				}
+				retained, err := r.Project(t.Context(), tracker.ProjectID(project))
+				if err != nil {
+					return err
+				}
+				if retained.DeletedAt != nil {
+					return fmt.Errorf("paid project was deleted during downgrade")
+				}
+				if test.grant {
+					grant, err := r.BillingGrant(t.Context(), "complimentary_fixture")
+					if err != nil {
+						return err
+					}
+					if grant.RevokedAt != nil || grant.Plan != (billingstore.PlanReference{ID: "test_paid", Version: 1}) || !slices.Equal(grant.Scope, []string{"projects"}) {
+						return fmt.Errorf("downgrade changed independent complimentary grant")
+					}
+				}
+				return nil
+			}); err != nil || !complete || projects < 3 {
+				t.Fatalf("downgrade removed project data: %d complete=%t error=%v", projects, complete, err)
 			}
-			entitlement, err := f.service.database.hostedPlanUsage(t.Context(), time.Now())
+			entitlement, err := hubapi.FeatureResult(f.service.database.plansService().PlanUsage(t.Context(), time.Now()))
 			if err != nil || entitlement.Source != "base" {
 				t.Fatalf("fallback=%+v %v", entitlement, err)
 			}
-			if err := f.service.database.applyHostedPlanCommand(t.Context(), "operator_fixture", hostedPlanCommand{ID: "override", Action: "subscription", ExpectedRevision: entitlement.Revision, Reason: "Attempted bypass"}); err == nil {
+			if err := hubapi.FromFeatureError(f.service.database.plansService().ApplyPlanCommand(t.Context(), "operator_fixture", hostedplans.PlanCommand{ID: "override", Action: "subscription", ExpectedRevision: entitlement.Revision, Reason: "Attempted bypass"})); err == nil {
 				t.Fatal("manual subscription override bypassed Stripe")
 			}
 		})
@@ -81,135 +116,65 @@ func TestHostedBillingPreservesRunningLease(t *testing.T) {
 	t.Parallel()
 	f := newHostedSecurityFixture(t)
 	plans := hostedTestPlans(t, f.service, nil)
-	plans.Plans[0].Version++
-	plans.Plans[0].Features = slices.DeleteFunc(slices.Clone(plans.Plans[0].Features), func(feature string) bool { return feature == "native_execution" })
-	plans.Base = plans.Plans[0].PlanReference
+	free := plans.Plans[0]
+	free.Version++
+	free.Features = slices.DeleteFunc(slices.Clone(free.Features), func(feature string) bool { return feature == "native_execution" })
+	plans.Plans = append(plans.Plans, free)
+	plans.Base = free.PlanReference
 	hosted := *f.service.config.Hosted
 	hosted.Plans = &plans
-	if err := f.service.database.configureHostedPlans(t.Context(), &hosted); err != nil {
+	if err := hubapi.FromFeatureError(f.service.database.plansService().ConfigurePlans(t.Context(), hostedplans.PlansInput(&hosted))); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.service.database.applyHostedPlanCommand(t.Context(), bootstrapTokenID, hostedPlanCommand{ID: "free-base", Action: "base", ExpectedRevision: 1, Plan: plans.Base, Reason: "Free has no execution"}); err != nil {
+	if err := hubapi.FromFeatureError(f.service.database.plansService().ApplyPlanCommand(t.Context(), bootstrapTokenID, hostedplans.PlanCommand{ID: "free-base", Action: "base", ExpectedRevision: 1, Plan: plans.Base, Reason: "Free has no execution"})); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
 	f.service.config.Hosted.Plans = &plans
-	cfg := &HostedBillingConfig{Prices: []HostedBillingPrice{{PriceID: "price_fixture", Plan: plans.Plans[1].PlanReference}}, AccountID: "acct_fixture", CustomerID: "cus_fixture"}
+	cfg := &hostedplans.HostedBillingConfig{Prices: []hostedplans.HostedBillingPrice{{PriceID: "price_fixture", Plan: plans.Plans[1].PlanReference}}, AccountID: "acct_fixture", CustomerID: "cus_fixture"}
 	f.service.config.Hosted.Billing = cfg
-	if err := f.service.database.configureHostedBilling(t.Context(), f.service.config.Hosted); err != nil {
+	if err := hubapi.FromFeatureError(f.service.database.plansService().ConfigureBilling(t.Context(), hostedplans.PlansInput(f.service.config.Hosted))); err != nil {
 		t.Fatal(err)
 	}
-	paid := resolveHostedBilling(cfg, hostedBillingState{}, activeBillingSnapshot(now), now)
-	if err := f.service.database.commitHostedBilling(t.Context(), paid, 0, now); err != nil {
+	paid := hostedplans.ResolveBilling(cfg, hostedplans.BillingState{}, activeBillingSnapshot(now), now)
+	if err := hubapi.FromFeatureError(f.service.database.plansService().CommitBilling(t.Context(), paid, 0, nil, now)); err != nil {
 		t.Fatal(err)
 	}
-	requests := make([]tracker.ClaimRequest, 2)
+	work := newNativeFixture(t, f.service, f.service.accessOrganization(), "billing-lease-work")
+	requests := make([]tracker.NativeClaim, 2)
+	tokens := make([]string, 2)
 	for i := range 2 {
-		item := f.seedIssue(t, i+1)
-		var id tracker.WorkItemID
-		if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT id FROM issues WHERE native_id=?", item).Scan(&id); err != nil {
-			t.Fatal(err)
-		}
-		machine := tracker.MachineID(fmt.Sprintf("billing_machine_%d", i))
-		if _, err := f.service.database.db.ExecContext(t.Context(), `INSERT INTO machines(id,hostname,display_name,capacity,version,last_heartbeat_at,registered_at,updated_at,organization_id,token_id) VALUES(?,?,?,1,'test',?,?,?,'org_security','bootstrap-admin')`, machine, machine, machine, formatHubTime(now), formatHubTime(now), formatHubTime(now)); err != nil {
-			t.Fatal(err)
-		}
-		requests[i] = tracker.ClaimRequest{WorkItemID: id, MachineID: machine, SessionID: fmt.Sprintf("billing_session_%d", i), TTL: time.Minute}
+		issue := work.create(t, fmt.Sprintf("Billing work %d", i))
+		tokens[i], requests[i] = hostedPlanWorkRequest(t, work, issue, fmt.Sprintf("billing_session_%d", i))
 	}
-	lease, err := f.service.Tracker().Claim(t.Context(), requests[0])
+	lease, err := claimHostedPlanWork(t, work, tokens[0], requests[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	canceled := resolveHostedBilling(cfg, paid, billing.Snapshot{Status: "canceled"}, now)
-	if err := f.service.database.commitHostedBilling(t.Context(), canceled, 0, now); err != nil {
+	canceled := hostedplans.ResolveBilling(cfg, paid, billing.Snapshot{Status: "canceled"}, now)
+	if err := hubapi.FromFeatureError(f.service.database.plansService().CommitBilling(t.Context(), canceled, 0, nil, now)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.service.Tracker().Renew(t.Context(), tracker.RenewRequest{LeaseID: lease.ID, FencingToken: lease.FencingToken, TTL: time.Minute}); err != nil {
-		t.Fatalf("billing cancellation blocked running work: %v", err)
+	replay, err := claimHostedPlanWork(t, work, tokens[0], requests[0])
+	if err != nil || replay.ID != lease.ID || replay.FencingToken != lease.FencingToken {
+		t.Fatalf("billing cancellation blocked owned claim replay: %+v %v", replay, err)
 	}
-	if _, err := f.service.Tracker().Claim(t.Context(), requests[1]); err == nil {
-		t.Fatal("new excess dispatch bypassed cancellation")
+	response := performHubAPIRequest(t, f.service, http.MethodPost, work.base+"/leases/"+string(lease.ID)+"/renew", tokens[0], tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, TTLSeconds: 60})
+	if response.Code != http.StatusOK {
+		t.Fatalf("billing cancellation blocked running work: %d %s", response.Code, response.Body.String())
 	}
-	if err := f.service.Tracker().Release(t.Context(), tracker.ReleaseRequest{LeaseID: lease.ID, FencingToken: lease.FencingToken, Reason: "completed"}); err != nil {
-		t.Fatalf("safe release failed: %v", err)
+	response = performHubAPIRequest(t, f.service, http.MethodPost, work.base+"/claims", tokens[1], requests[1])
+	requireNativeCode(t, response, http.StatusTooManyRequests, "allowance_exhausted")
+	var refused struct {
+		Resource string `json:"resource"`
 	}
-}
-
-func TestHostedBillingConfiguration(t *testing.T) {
-	t.Parallel()
-	f, _ := newHostedBillingFixture(t)
-	for _, test := range []struct {
-		name string
-		edit func(*HostedBillingConfig)
-	}{
-		{"missing provider", func(c *HostedBillingConfig) { c.Provider = nil }},
-		{"missing account", func(c *HostedBillingConfig) { c.AccountID = "" }},
-		{"missing customer", func(c *HostedBillingConfig) { c.CustomerID = "" }},
-		{"missing portal", func(c *HostedBillingConfig) { c.PortalConfigurationID = "" }},
-		{"missing secret", func(c *HostedBillingConfig) { c.WebhookSecret = nil }},
-		{"negative multiplier", func(c *HostedBillingConfig) { c.CreditCostMultiplier = -1 }},
-		{"NaN multiplier", func(c *HostedBillingConfig) { c.CreditCostMultiplier = math.NaN() }},
-		{"infinite multiplier", func(c *HostedBillingConfig) { c.CreditCostMultiplier = math.Inf(1) }},
-		{"negative grace", func(c *HostedBillingConfig) { c.GraceSeconds = -1 }},
-		{"excess grace", func(c *HostedBillingConfig) { c.GraceSeconds = 8 * 86400 }},
-		{"unbounded polling", func(c *HostedBillingConfig) { c.ReconcileSeconds = 1 }},
-		{"unknown plan", func(c *HostedBillingConfig) { c.Prices[0].Plan.ID = "unknown" }},
-		{"base plan purchase", func(c *HostedBillingConfig) { c.Prices[0].Plan.ID = "test_free" }},
-		{"duplicate price", func(c *HostedBillingConfig) { c.Prices = append(c.Prices, c.Prices[0]) }},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			config := *f.service.config.Hosted.Billing
-			config.Prices = slices.Clone(config.Prices)
-			test.edit(&config)
-			if err := config.validate(f.service.config.Hosted.Plans); err == nil {
-				t.Fatal("invalid billing configuration accepted")
-			}
-		})
+	decodeHubResponse(t, response, &refused)
+	if refused.Resource != "native_execution" {
+		t.Fatalf("new dispatch refused for unrelated reason: %s", response.Body.String())
 	}
-	for _, test := range []struct {
-		name             string
-		multiplier, want float64
-	}{
-		{"default multiplier", 0, 1.5},
-		{"custom multiplier", 2, 2},
-		{"at cost", 1, 1},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			f, _ := newHostedBillingFixture(t)
-			config := *f.service.config.Hosted
-			changed := *config.Billing
-			config.Billing = &changed
-			changed.CreditCostMultiplier = test.multiplier
-			changed.Provider = &hostedCreditProvider{hostedBillingProvider: &hostedBillingProvider{}}
-			changed.CreditPacks = []HostedCreditPack{{PriceID: "price_credit", Label: "AI credit pack", USDCents: 500}}
-			if err := changed.validate(config.Plans); err != nil {
-				t.Fatal(err)
-			}
-			if err := f.service.database.configureHostedBilling(t.Context(), &config); err != nil {
-				t.Fatal(err)
-			}
-			if changed.CreditCostMultiplier != test.want || f.service.database.aiCreditCostMultiplier != test.want {
-				t.Fatalf("configured multiplier=%g database multiplier=%g want=%g", changed.CreditCostMultiplier, f.service.database.aiCreditCostMultiplier, test.want)
-			}
-		})
-	}
-	config := *f.service.config.Hosted
-	changed := *config.Billing
-	config.Billing = &changed
-	changed.CustomerID = "cus_other"
-	if err := f.service.database.configureHostedBilling(t.Context(), &config); err == nil {
-		t.Fatal("customer binding changed")
-	}
-	changed.CustomerID = "cus_fixture"
-	changed.Prices = slices.Clone(changed.Prices)
-	changed.Prices[0].Plan.ID = "test_free"
-	if err := f.service.database.configureHostedBilling(t.Context(), &config); err == nil {
-		t.Fatal("price was repointed to another plan")
-	}
-	if err := f.service.database.configureHostedBilling(t.Context(), f.service.config.Hosted); err != nil {
-		t.Fatalf("same configuration could not reopen: %v", err)
+	response = performHubAPIRequest(t, f.service, http.MethodPost, work.base+"/leases/"+string(lease.ID)+"/release", tokens[0], tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "completed"})
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("safe release failed: %d %s", response.Code, response.Body.String())
 	}
 }
 
@@ -217,24 +182,43 @@ func TestHostedBillingCommitIsAtomic(t *testing.T) {
 	t.Parallel()
 	f, p := newHostedBillingFixture(t)
 	requireNativeStatus(t, postBillingEvent(t, f, "evt_atomic", "invoice.paid", true), http.StatusOK)
-	if _, err := f.service.database.db.ExecContext(t.Context(), `CREATE TRIGGER reject_billing_ack BEFORE UPDATE ON hosted_billing_events BEGIN SELECT RAISE(ABORT,'fixture acknowledgment failure'); END`); err != nil {
+	admin := hostedPostgresAdmin(t, f.service)
+	if _, err := admin.ExecContext(t.Context(), `CREATE FUNCTION reject_billing_ack() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.organization_id=TG_ARGV[0] AND OLD.event_id=TG_ARGV[1] THEN RAISE EXCEPTION 'fixture acknowledgment failure' USING ERRCODE='23514'; END IF; RETURN NEW; END $$`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(t.Context(), `CREATE TRIGGER reject_billing_ack BEFORE UPDATE OF processed_at ON hosted_billing_events FOR EACH ROW EXECUTE FUNCTION reject_billing_ack('org_browser_preview','evt_atomic')`); err != nil {
 		t.Fatal(err)
 	}
 	p.snapshot = activeBillingSnapshot(time.Now())
-	if err := f.service.billing.reconcile(t.Context()); err == nil {
-		t.Fatal("failed acknowledgment committed")
+	var acknowledgment *pgconn.PgError
+	if err := f.service.billing.reconcile(t.Context()); !errors.As(err, &acknowledgment) || acknowledgment.Code != "23514" || acknowledgment.Message != "fixture acknowledgment failure" {
+		t.Fatalf("failed acknowledgment committed or fault was not reached: %v", err)
 	}
-	state, err := f.service.database.readHostedBilling(t.Context())
+	state, err := hubapi.FeatureResult(f.service.database.plansService().ReadBilling(t.Context()))
 	if err != nil || state.Status != "free" {
 		t.Fatalf("state partially committed: %+v %v", state, err)
 	}
-	entitlement, err := f.service.database.hostedPlanUsage(t.Context(), time.Now())
+	entitlement, err := hubapi.FeatureResult(f.service.database.plansService().PlanUsage(t.Context(), time.Now()))
 	if err != nil || entitlement.Source != "base" {
 		t.Fatal("entitlement partially committed")
 	}
-	var count int
-	if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT count(*) FROM hosted_billing_audit").Scan(&count); err != nil || count != 0 {
-		t.Fatalf("audit partially committed: %d %v", count, err)
+	var audits []billingstore.Audit
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		audits, err = r.BillingAudits(t.Context(), 0, 1)
+		if err != nil {
+			return err
+		}
+		event, err := r.BillingEvent(t.Context(), "evt_atomic")
+		if err != nil {
+			return err
+		}
+		if event.ProcessedAt != nil {
+			return fmt.Errorf("failed acknowledgment marked event processed")
+		}
+		return nil
+	}); err != nil || len(audits) != 0 {
+		t.Fatalf("audit partially committed: %d %v", len(audits), err)
 	}
 }
 
@@ -257,6 +241,7 @@ func TestHostedBillingWorkerShutdown(t *testing.T) {
 	}
 	p := &blockingHostedBillingProvider{started: make(chan struct{})}
 	cfg := f.service.config
+	cfg.TenantRepository, cfg.AccessRepository, cfg.BillingRepository = nil, nil, nil
 	cfg.Hosted.Billing.Provider = p
 	service, err := Open(t.Context(), cfg)
 	if err != nil {
@@ -312,7 +297,14 @@ func TestHostedBillingPageStates(t *testing.T) {
 			}
 			if test.name == "complimentary base" {
 				price := f.service.config.Hosted.Billing.Prices[0]
-				if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE hosted_plans SET record_json=json_set(record_json,'$.monthly_usd_cents',1200) WHERE id=? AND version=?", price.Plan.ID, price.Plan.Version); err != nil {
+				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(w tenantstore.Writer) error {
+					plan, err := w.BillingPlan(t.Context(), billingstore.PlanReference{ID: price.Plan.ID, Version: price.Plan.Version})
+					if err != nil {
+						return err
+					}
+					plan.MonthlyUSDCents = new(int64(1200))
+					return w.ReplaceBillingPlan(t.Context(), plan)
+				}); err != nil {
 					t.Fatal(err)
 				}
 				if label := f.service.hostedPriceLabel(t.Context(), price); label == price.Label {
@@ -326,43 +318,6 @@ func TestHostedBillingPageStates(t *testing.T) {
 			}
 			if strings.Contains(response.Body.String(), "card-sentinel") {
 				t.Fatal("webhook private data reached the page")
-			}
-		})
-	}
-}
-
-func TestHostedBillingRenewalAndPlanChange(t *testing.T) {
-	t.Parallel()
-	now := time.Now().UTC()
-	config := &HostedBillingConfig{GraceSeconds: 3600, Prices: []HostedBillingPrice{
-		{PriceID: "price_fixture", Plan: PlanReference{ID: "extended", Version: 1}},
-		{PriceID: "price_lower", Plan: PlanReference{ID: "limited", Version: 1}},
-	}}
-	paid := resolveHostedBilling(config, hostedBillingState{}, activeBillingSnapshot(now), now)
-	for _, test := range []struct {
-		name, price, invoice string
-		end                  time.Time
-		wantPlan             string
-		wantEnd              time.Time
-	}{
-		{"renewal", "price_fixture", "paid", now.Add(31 * 24 * time.Hour), "extended", now.Add(31*24*time.Hour + time.Hour)},
-		{"three-year approved price", "price_fixture", "paid", now.AddDate(3, 0, 0), "extended", now.AddDate(3, 0, 0).Add(time.Hour)},
-		{"paid downgrade", "price_lower", "paid", now.Add(31 * 24 * time.Hour), "limited", now.Add(31*24*time.Hour + time.Hour)},
-		{"unpaid plan change", "price_lower", "open", now.Add(31 * 24 * time.Hour), "extended", paid.AccessUntil},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			snapshot := activeBillingSnapshot(now)
-			snapshot.PriceID, snapshot.InvoiceStatus, snapshot.PeriodEnd = test.price, test.invoice, test.end
-			snapshot.InvoiceID = "in_renewal"
-			state := resolveHostedBilling(config, paid, snapshot, now)
-			if state.Plan.ID != test.wantPlan || !state.AccessUntil.Equal(test.wantEnd) {
-				t.Fatalf("state=%+v", state)
-			}
-			if test.invoice == "open" {
-				later := resolveHostedBilling(config, state, snapshot, now.Add(4*time.Hour))
-				if !later.AccessUntil.Equal(state.AccessUntil) {
-					t.Fatal("retry restarted grace")
-				}
 			}
 		})
 	}

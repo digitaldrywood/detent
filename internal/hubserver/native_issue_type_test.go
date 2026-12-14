@@ -2,7 +2,6 @@ package hubserver
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -11,20 +10,31 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"testing/fstest"
+	"time"
 
 	"github.com/labstack/echo/v4"
-	"github.com/pressly/goose/v3"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/hubserver/coreimport"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/neutralimport"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/issueorigin"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 func TestNativeIssueTypes(t *testing.T) {
+	t.Parallel()
 	f := newNativeFixture(t, nil, "", "issue-types")
 	contexts := make(chan context.Context, 1)
 	f.service.echo.POST("/api/v2/organizations/:organization/issue-types-test", func(c echo.Context) error {
-		contexts <- operatortool.BindConnection(c.Request().Context(), "issue-types", "test")
+		contexts <- operatortool.BindConnection(context.WithoutCancel(c.Request().Context()), "issue-types", "test")
 		return c.NoContent(http.StatusOK)
 	}, f.service.operatorAuthority)
 	response := performHubAPIRequest(t, f.service, http.MethodPost, "/api/v2/organizations/"+string(f.project.OrganizationID)+"/issue-types-test", f.token, map[string]any{})
@@ -102,10 +112,56 @@ func TestNativeIssueTypes(t *testing.T) {
 	}) {
 		t.Fatalf("type edit missing from history: %#v", history)
 	}
-	for _, test := range []struct{ name, token string }{{"member", f.token}, {"worker", f.worker(t, "issue-types-worker")}} {
+	actors := []struct{ name, token string }{{"member", f.token}, {"worker", f.worker(t, "issue-types-worker")}, {"other-worker", f.worker(t, "issue-types-other-worker")}}
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		project, err := w.ProjectRecord(t.Context(), f.project.ID)
+		if err != nil {
+			return err
+		}
+		project.States = append(project.States, tracker.NativeState{Name: "Backlog", Transitions: []string{"Todo"}})
+		_, err = w.UpdateProjectRecord(t.Context(), project)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range actors {
+		var lease leasestore.Lease
+		if test.name != "member" {
+			item := f.create(t, "Classification source "+test.name)
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+				credential, err := w.CredentialByHash(t.Context(), apikey.HashToken(test.token))
+				if err != nil {
+					return err
+				}
+				runner, err := w.RunnerIdentityByCredential(t.Context(), credential.ID)
+				if err != nil {
+					return err
+				}
+				row, err := w.WorkItem(t.Context(), f.project.ID, item.WorkItemID)
+				if err != nil {
+					return err
+				}
+				lease, err = w.Claim(t.Context(), leasestore.Claim{IssueID: row.ID, ExpectedRevision: row.Revision, MachineID: string(runner.MachineID), SessionID: test.name + "-session", LeaseID: hubapi.NewID("lease"), TTL: time.Minute})
+				if err != nil {
+					return err
+				}
+				if err := w.AssignRunnerLease(t.Context(), runnerstore.LeaseAssignment{OrganizationID: f.project.OrganizationID, LeaseID: lease.LeaseID, RunnerID: runner.RunnerID, AssignedAt: lease.AcquiredAt}); err != nil {
+					return err
+				}
+				return w.BindLeasePolicy(t.Context(), policystore.LeasePolicy{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, LeaseID: tracker.LeaseID(lease.LeaseID), PolicyID: hubTestPolicy().ID, BoundAt: lease.AcquiredAt})
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
 		for _, issueType := range []string{"", "bug", "change_request", "question"} {
 			t.Run(test.name+"/"+issueType, func(t *testing.T) {
-				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", test.token, tracker.CreateIssue{Body: nativeContractTestBody, Mutation: tracker.Mutation{IdempotencyKey: test.name + "-" + issueType}, Type: issueType, Title: "API classification"})
+				request := tracker.CreateIssue{Body: nativeContractTestBody, Mutation: tracker.Mutation{IdempotencyKey: test.name + "-" + issueType}, Type: issueType, Title: "API classification"}
+				if lease.LeaseID != "" {
+					request.Body = issueorigin.Stamp(request.Body, issueorigin.Origin{Kind: "worker", Fingerprint: test.name + "-" + issueType})
+					request.State = "Backlog"
+					request.LeaseID, request.FencingToken = tracker.LeaseID(lease.LeaseID), tracker.FencingToken(lease.FencingToken)
+				}
+				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", test.token, request)
 				if issueType == "question" {
 					requireNativeStatus(t, response, http.StatusUnprocessableEntity)
 					return
@@ -113,13 +169,22 @@ func TestNativeIssueTypes(t *testing.T) {
 				requireNativeStatus(t, response, http.StatusOK)
 				var created tracker.NativeIssue
 				decodeHubResponse(t, response, &created)
-				decodeHubResponse(t, performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/work-items/"+string(created.WorkItemID), test.token, nil), &created)
+				response = performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/work-items/"+string(created.WorkItemID), test.token, nil)
+				requireNativeStatus(t, response, http.StatusOK)
+				decodeHubResponse(t, response, &created)
 				if created.Type != issueType {
 					t.Fatalf("type=%q, want %q", created.Type, issueType)
 				}
 			})
 		}
 	}
+	other := newNativeFixture(t, f.service, f.project.OrganizationID, "ungranted-worker-project")
+	for _, test := range actors[1:] {
+		t.Run(test.name+"/project isolation", func(t *testing.T) {
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, other.base+"/work-items", test.token, nil), http.StatusNotFound)
+		})
+	}
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/work-items", actors[1].token+"invalid", nil), http.StatusUnauthorized)
 	for _, target := range []string{f.base + "/work-items?type=question", path} {
 		method, body := http.MethodGet, any(nil)
 		if target == path {
@@ -130,43 +195,75 @@ func TestNativeIssueTypes(t *testing.T) {
 }
 
 func TestNativeIssueTypeMigration(t *testing.T) {
+	t.Parallel()
 	f := newNativeFixture(t, nil, "", "issue-type-migration")
-	first, second := f.create(t, "Existing bug label"), f.create(t, "Existing enhancement label")
-	if _, err := f.service.database.db.ExecContext(t.Context(), "ALTER TABLE issues DROP COLUMN issue_type"); err != nil {
-		t.Fatal(err)
-	}
-	for _, test := range []struct {
+	fixture := coreWorkItemNeutralFixture(t, f.project.OrganizationID, f.project.ID, false)
+	cases := []struct {
 		id    tracker.NativeWorkItemID
 		label string
-	}{{first.WorkItemID, "bug"}, {second.WorkItemID, "enhancement"}} {
-		if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE issues SET labels_json=? WHERE native_id=?", "[\""+test.label+"\"]", test.id); err != nil {
+	}{{"wi_core_import", "bug"}, {"wi_core_import_second", "enhancement"}}
+	for _, test := range cases {
+		labels, err := json.Marshal([]string{test.label})
+		if err != nil {
 			t.Fatal(err)
 		}
-		syncNativeIssueFixtureFacts(t, f.service.database.db, test.id)
-	}
-	data, err := migrationFiles.ReadFile("migrations/20261013150500_issue_type.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	provider, err := goose.NewProvider(goose.DialectSQLite3, f.service.database.db, fstest.MapFS{"20261013150500_issue_type.sql": &fstest.MapFile{Data: data}}, goose.WithDisableGlobalRegistry(true), goose.WithTableName("issue_type_migration_test"), goose.WithSlog(discardLogger()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := provider.Up(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	for _, test := range []struct {
-		id    tracker.NativeWorkItemID
-		label string
-	}{{first.WorkItemID, "bug"}, {second.WorkItemID, "enhancement"}} {
-		var stored sql.NullString
-		if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT issue_type FROM issues WHERE native_id=?", test.id).Scan(&stored); err != nil {
+		fixture.Set("issues", map[string]string{"native_id": string(test.id)}, map[string]any{"issue_type": nil, "labels_json": string(labels)})
+		var base, patch []byte
+		for _, row := range fixture.Records["collaboration_versions"] {
+			var id, raw string
+			var revision int64
+			if err := row.Decode(map[string]any{"record_id": &id, "revision": &revision, "record_json": &raw}); err != nil {
+				t.Fatal(err)
+			}
+			if id != string(test.id) {
+				continue
+			}
+			if revision == 1 {
+				base = []byte(raw)
+			} else {
+				patch = []byte(raw)
+			}
+		}
+		current, err := neutralimport.ApplyVersionPatch(base, patch)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if stored.Valid {
-			t.Fatalf("existing type=%v", stored)
+		for _, raw := range []*[]byte{&base, &current} {
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(*raw, &fields); err != nil {
+				t.Fatal(err)
+			}
+			fields["labels"], fields["type"] = labels, json.RawMessage("null")
+			*raw, err = json.Marshal(fields)
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
-		page, err := f.service.readIssues(t.Context(), nativeScope{organization: f.project.OrganizationID, project: f.project.ID}, url.Values{"label": {test.label}})
+		fixture.Set("collaboration_versions", map[string]string{"record_id": string(test.id), "revision": "1"}, map[string]any{"encoding": "snapshot", "record_json": string(base)})
+		patch, encoding, err := neutralimport.EncodeVersion(base, "snapshot", current, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fixture.Set("collaboration_versions", map[string]string{"record_id": string(test.id), "revision": "2"}, map[string]any{"encoding": encoding, "record_json": string(patch)})
+	}
+	source := coreimport.CoreWorkItemImportSource{BundlePath: fixture.Write(), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, Objects: f.service.RunDetailStore()}
+	if count, err := coreimport.ImportCoreWorkItems(t.Context(), f.service.config.TenantRepository.(*postgres.Repository), source); err != nil || count != 2 {
+		t.Fatalf("historical issue import count=%d error=%v", count, err)
+	}
+	drainTestNativeBoard(t, f.service)
+	for _, test := range cases {
+		var stored corestore.WorkItem
+		if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			stored, err = r.WorkItem(t.Context(), f.project.ID, test.id)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if stored.IssueType != "" {
+			t.Fatalf("existing type=%v", stored.IssueType)
+		}
+		page, err := f.service.readIssues(t.Context(), nativeBoardFixtureScope(t, f), url.Values{"label": {test.label}})
 		if err != nil || len(page.Items) != 1 || page.Items[0].WorkItemID != test.id || page.Items[0].Type != "" {
 			t.Fatalf("existing issue page=%#v err=%v", page, err)
 		}
@@ -174,10 +271,11 @@ func TestNativeIssueTypeMigration(t *testing.T) {
 }
 
 func TestNativeIssueReportContext(t *testing.T) {
+	t.Parallel()
 	f := newNativeFixture(t, nil, "", "report-context")
 	contexts := make(chan context.Context, 1)
 	f.service.echo.POST("/api/v2/organizations/:organization/report-context-test", func(c echo.Context) error {
-		contexts <- operatortool.BindConnection(c.Request().Context(), "report-context", "test")
+		contexts <- operatortool.BindConnection(context.WithoutCancel(c.Request().Context()), "report-context", "test")
 		return c.NoContent(http.StatusOK)
 	}, f.service.operatorAuthority)
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, "/api/v2/organizations/"+string(f.project.OrganizationID)+"/report-context-test", f.token, map[string]any{}), http.StatusOK)
@@ -257,7 +355,7 @@ func TestNativeIssueReportContext(t *testing.T) {
 			response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", f.token, body)
 			requireNativeStatus(t, response, test.status)
 			if test.status != http.StatusOK {
-				var failure apiErrorResponse
+				var failure hubapi.APIErrorResponse
 				decodeHubResponse(t, response, &failure)
 				if failure.Code != "invalid_request" || strings.Contains(failure.Message, "secret") {
 					t.Fatalf("failure=%#v", failure)

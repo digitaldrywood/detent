@@ -73,15 +73,19 @@ func TestSharedEntryGitHubStartupReplay(t *testing.T) {
 			t.Parallel()
 			done := make(chan slog.Record, 1)
 			var receiptIDs []string
-			service, err := Open(t.Context(), Config{
+			cfg := Config{
 				Platform:  PlatformConfig{BootstrapAdminEmail: "bootstrap@example.test"},
 				PublicURL: testPublicURL, ListenAddress: "127.0.0.1:0", Issuer: "entry",
 				SigningKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), Provider: newFakeProvider(),
-				StateDir: t.TempDir(), clientFS: fstest.MapFS{},
+				StateDir: t.TempDir(), ClientFS: fstest.MapFS{},
 				Logger:              slog.New(replayTestHandler{Handler: slog.DiscardHandler, done: done}),
-				GitHubWebhookSecret: []byte("secret"), now: func() time.Time { return before },
-				transport: func(organization Organization) (http.RoundTripper, error) {
+				GitHubWebhookSecret: []byte("secret"), Now: func() time.Time { return before },
+				Transport: func(organization Organization) (http.RoundTripper, error) {
 					return handlerTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if strings.HasPrefix(r.URL.Path, "/internal/v1/attachments/") || r.URL.Path == "/internal/v1/diff-bodies/prune" {
+							w.WriteHeader(http.StatusServiceUnavailable)
+							return
+						}
 						if r.URL.Path != "/internal/v1/github/receipt" {
 							t.Errorf("unexpected tenant request %s", r.URL.Path)
 							w.WriteHeader(http.StatusNotFound)
@@ -108,7 +112,9 @@ func TestSharedEntryGitHubStartupReplay(t *testing.T) {
 						}
 					})}, nil
 				},
-			})
+			}
+			entryPostgresConfig(t)(&cfg)
+			service, err := Open(t.Context(), cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -196,7 +202,7 @@ func TestSharedEntryGitHubStartupReplay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			served := make(chan error, 1)
 			go func() { served <- service.serve(ctx, listener) }()
@@ -206,20 +212,16 @@ func TestSharedEntryGitHubStartupReplay(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			select {
-			case record := <-done:
-				var requested int64
-				record.Attrs(func(attr slog.Attr) bool {
-					if attr.Key == "requested" {
-						requested = attr.Value.Int64()
-					}
-					return true
-				})
-				if requested != test.wantRequested || (record.Level == slog.LevelWarn) != test.wantWarning {
-					t.Fatalf("replay requested = %d, level = %s", requested, record.Level)
+			record := <-done
+			var requested int64
+			record.Attrs(func(attr slog.Attr) bool {
+				if attr.Key == "requested" {
+					requested = attr.Value.Int64()
 				}
-			case <-ctx.Done():
-				t.Fatal("startup replay did not finish")
+				return true
+			})
+			if requested != test.wantRequested || (record.Level == slog.LevelWarn) != test.wantWarning {
+				t.Fatalf("replay requested = %d, level = %s", requested, record.Level)
 			}
 			if !test.receiptError {
 				slices.Sort(receiptIDs)
@@ -227,9 +229,14 @@ func TestSharedEntryGitHubStartupReplay(t *testing.T) {
 					t.Fatalf("tenant receipt requests = %v", receiptIDs)
 				}
 			}
-			client := &http.Client{Timeout: time.Second}
+			client := &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone()}
+			t.Cleanup(client.CloseIdleConnections)
 			for range 3 {
-				response, err := client.Get("http://" + listener.Addr().String() + "/")
+				request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+listener.Addr().String()+"/", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				response, err := client.Do(request)
 				if err != nil {
 					t.Fatal(err)
 				}

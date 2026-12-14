@@ -10,6 +10,11 @@ import (
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/changerequest"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/onboarding"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -24,17 +29,23 @@ func TestHostedChangeReviewRequiresAdminAndWriteGrant(t *testing.T) {
 		{"owner", "owner", "write", http.StatusUnprocessableEntity},
 		{"admin", "admin", "write", http.StatusUnprocessableEntity},
 		{"member with write grant", "member", "write", http.StatusNotFound},
-		{"viewer with write grant", "viewer", "write", http.StatusNotFound},
-		{"owner with read grant", "owner", "read", http.StatusNotFound},
-		{"admin without grant", "admin", "", http.StatusNotFound},
+		{"viewer with write grant", "viewer", "write", http.StatusForbidden},
+		{"owner with read grant", "owner", "read", http.StatusUnprocessableEntity},
+		{"admin without grant", "admin", "", http.StatusUnprocessableEntity},
+		{"member with read grant", "member", "read", http.StatusForbidden},
+		{"member without grant", "member", "", http.StatusNotFound},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			f := newHostedSecurityFixture(t)
 			user := f.user(t, "reviewer", test.role, "reviewer@example.test", test.grant, "")
+			if test.grant == "" {
+				f.withoutProjectAccess(t, user)
+			}
+			item := f.seedIssue(t, 1)
 			// An empty body is rejected by JSON decoding after authorization.
 			// Unauthorized reviewers never reach that handler.
-			response := f.request(t, user, http.MethodPost, f.base+"/work-items/wi_example/changes/change_example/versions/version_example/reviews", nil)
+			response := f.request(t, user, http.MethodPost, f.base+"/work-items/"+string(item)+"/changes/change_example/versions/version_example/reviews", nil)
 			requireNativeStatus(t, response, test.want)
 		})
 	}
@@ -50,10 +61,12 @@ func TestHostedChangePolicyAuthorization(t *testing.T) {
 		{"owner", "owner", "write", "owner@example.test", true, http.StatusOK},
 		{"admin without runner grants", "admin", "write", "admin@example.test", false, http.StatusOK},
 		{"owner without runner grants", "owner", "write", "owner@example.test", false, http.StatusOK},
-		{"member", "member", "write", "member@example.test", true, http.StatusNotFound},
-		{"viewer", "viewer", "write", "viewer@example.test", true, http.StatusNotFound},
-		{"read only owner", "owner", "read", "owner@example.test", true, http.StatusNotFound},
-		{"ungranted owner", "owner", "", "owner@example.test", false, http.StatusNotFound},
+		{"member", "member", "write", "member@example.test", true, http.StatusForbidden},
+		{"viewer", "viewer", "write", "viewer@example.test", true, http.StatusForbidden},
+		{"read only owner", "owner", "read", "owner@example.test", true, http.StatusOK},
+		{"ungranted owner", "owner", "", "owner@example.test", false, http.StatusOK},
+		{"read only member", "member", "read", "member@example.test", true, http.StatusForbidden},
+		{"ungranted member", "member", "", "member@example.test", false, http.StatusNotFound},
 		{"staff owner", "owner", "write", "staff@example.test", true, http.StatusForbidden},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -67,15 +80,26 @@ func TestHostedChangePolicyAuthorization(t *testing.T) {
 			user := f.user(t, "approver", test.role, test.email, test.grant, "")
 			if test.grant != "" {
 				f.grant(t, user, test.grant == "write", test.runner)
+			} else {
+				f.withoutProjectAccess(t, user)
 			}
 			request := tracker.ApproveChangeReviewPolicy{Mutation: tracker.Mutation{IdempotencyKey: "approve"}, ExpectedID: seeded.ID, Policy: tracker.ChangeReviewPolicy{PolicyID: hubTestPolicy().ID, RequireReview: false}}
-			requireNativeStatus(t, f.request(t, user, http.MethodPut, f.base+"/change-review-policy", request), test.want)
-			var stored tracker.ChangeReviewPolicy
-			var raw string
-			if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT policy_json FROM change_review_policies").Scan(&raw); err != nil {
+			response := f.request(t, user, http.MethodPut, f.base+"/change-review-policy", request)
+			if test.role == "member" && test.grant != "" {
+				requireNativeError(t, response, test.want, "access_denied")
+			} else {
+				requireNativeStatus(t, response, test.want)
+			}
+			var record eventstore.ReviewPolicy
+			if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(r tenantstore.Reader) error {
+				var err error
+				record, err = r.ReviewPolicy(t.Context(), f.project)
+				return err
+			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := json.Unmarshal([]byte(raw), &stored); err != nil {
+			stored, err := eventstore.NewContent(f.service.RunDetailStore()).ReviewPolicy(t.Context(), record)
+			if err != nil {
 				t.Fatal(err)
 			}
 			want := seeded.ID
@@ -92,11 +116,10 @@ func TestHostedChangePolicyAuthorization(t *testing.T) {
 func TestHostedChangePolicyJourney(t *testing.T) {
 	t.Parallel()
 	f := newBrowserHostedFixture(t, true)
-	seedHubAPIToken(t, f.service, "ungranted-ci", "ungranted-ci-token", apiScopeOperator)
+	seedHubAPIToken(t, f.service, "ungranted-ci", "ungranted-ci-token", hubapi.APIScopeOperator)
 	for _, project := range []string{f.project, f.privateProject} {
 		t.Run(project, func(t *testing.T) {
 			base := "/api/v2/organizations/org_browser_preview/projects/" + project
-			requireNativeStatus(t, f.form(t, "owner", "/organization/grants", url.Values{"user": {"user_browser_owner"}, "project": {project}, "write": {"true"}, "runner": {"true"}}), http.StatusSeeOther)
 			requireNativeStatus(t, f.setupRequest(t, "owner", http.MethodPut, base+"/onboarding", map[string]any{"idempotency_key": "setup", "progress": onboarding.Progress{Repository: "existing"}}), http.StatusOK)
 			descriptor := hubTestPolicy()
 			descriptor.ConfigDigest = policy.Digest([]byte(project))
@@ -105,26 +128,29 @@ func TestHostedChangePolicyJourney(t *testing.T) {
 			descriptor = descriptor.WithID()
 			requireNativeStatus(t, f.setupRequest(t, "owner", http.MethodPut, base+"/onboarding/policy", policy.Change{ExpectedID: hubTestPolicy().ID, Policy: descriptor}), http.StatusOK)
 			principal := "ci-" + project
-			seedHubAPIToken(t, f.service, principal, "credential-"+project, apiScopeOperator)
-			if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO token_grants(token_id,organization_id,project_id) VALUES (?,'org_browser_preview',?)", principal, project); err != nil {
+			seedHubAPIToken(t, f.service, principal, "credential-"+project, hubapi.APIScopeOperator)
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(w tenantstore.Writer) error {
+				return w.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: f.service.accessOrganization(), TokenID: principal, ProjectID: tracker.ProjectID(project)})
+			}); err != nil {
 				t.Fatal(err)
 			}
 			rules := tracker.ChangeReviewPolicy{PolicyID: descriptor.ID, RequireReview: true, RequiredChecks: []tracker.ChangeCheckSpec{{Name: "test", PrincipalID: principal, WorkflowID: "ci.yml", WorkflowSHA256: policy.Digest([]byte("trusted CI")), Source: "independent", MaxAgeSeconds: 3600}}}
 			for _, test := range []struct {
-				name string
-				edit func(*tracker.ChangeReviewPolicy)
+				name   string
+				edit   func(*tracker.ChangeReviewPolicy)
+				status int
 			}{
-				{"review floor", func(p *tracker.ChangeReviewPolicy) { p.RequireReview = false }},
-				{"check floor", func(p *tracker.ChangeReviewPolicy) { p.RequiredChecks = nil }},
-				{"unpinned workflow", func(p *tracker.ChangeReviewPolicy) { p.RequiredChecks[0].WorkflowSHA256 = "" }},
-				{"ungranted principal", func(p *tracker.ChangeReviewPolicy) { p.RequiredChecks[0].PrincipalID = "ungranted-ci" }},
-				{"stale repository policy", func(p *tracker.ChangeReviewPolicy) { p.PolicyID = hubTestPolicy().ID }},
+				{"review floor", func(p *tracker.ChangeReviewPolicy) { p.RequireReview = false }, http.StatusUnprocessableEntity},
+				{"check floor", func(p *tracker.ChangeReviewPolicy) { p.RequiredChecks = nil }, http.StatusUnprocessableEntity},
+				{"unpinned workflow", func(p *tracker.ChangeReviewPolicy) { p.RequiredChecks[0].WorkflowSHA256 = "" }, http.StatusUnprocessableEntity},
+				{"ungranted principal", func(p *tracker.ChangeReviewPolicy) { p.RequiredChecks[0].PrincipalID = "ungranted-ci" }, http.StatusUnprocessableEntity},
+				{"stale repository policy", func(p *tracker.ChangeReviewPolicy) { p.PolicyID = hubTestPolicy().ID }, http.StatusConflict},
 			} {
 				t.Run(test.name, func(t *testing.T) {
 					invalid := rules
 					invalid.RequiredChecks = append([]tracker.ChangeCheckSpec(nil), rules.RequiredChecks...)
 					test.edit(&invalid)
-					requireNativeStatus(t, f.setupRequest(t, "owner", http.MethodPut, base+"/change-review-policy", tracker.ApproveChangeReviewPolicy{Mutation: tracker.Mutation{IdempotencyKey: test.name}, Policy: invalid}), http.StatusUnprocessableEntity)
+					requireNativeStatus(t, f.setupRequest(t, "owner", http.MethodPut, base+"/change-review-policy", tracker.ApproveChangeReviewPolicy{Mutation: tracker.Mutation{IdempotencyKey: test.name}, Policy: invalid}), test.status)
 				})
 			}
 			approve := tracker.ApproveChangeReviewPolicy{Mutation: tracker.Mutation{IdempotencyKey: "approve"}, Policy: rules}
@@ -184,8 +210,14 @@ func TestHostedChangePolicyJourney(t *testing.T) {
 			requireNativeStatus(t, f.setupRequest(t, "owner", http.MethodPut, base+"/onboarding/policy", policy.Change{ExpectedID: descriptor.ID, Policy: updated}), http.StatusOK)
 			publish.IdempotencyKey, publish.ExpectedVersionID = "reported-configuration", version.ID
 			response = f.setupRequest(t, "owner", http.MethodPost, path+"/versions", publish)
+			requireNativeStatus(t, response, http.StatusConflict)
+			response = f.setupRequest(t, "owner", http.MethodGet, base+"/change-review-policy", nil)
 			requireNativeStatus(t, response, http.StatusOK)
-			decodeHubResponse(t, response, &version)
+			var retained tracker.ChangeReviewPolicy
+			decodeHubResponse(t, response, &retained)
+			rebind := tracker.ApproveChangeReviewPolicy{Mutation: tracker.Mutation{IdempotencyKey: "rebind"}, ExpectedID: retained.ID, Policy: retained}
+			rebind.Policy.PolicyID = updated.ID
+			requireNativeStatus(t, f.setupRequest(t, "owner", http.MethodPut, base+"/change-review-policy", rebind), http.StatusOK)
 			publish.ExpectedVersionID = version.ID
 			publish.IdempotencyKey, publish.PolicyID = "reported-review-configuration", updated.ID
 			response = f.setupRequest(t, "owner", http.MethodPost, path+"/versions", publish)
@@ -202,10 +234,10 @@ func TestHostedChangePolicyJourney(t *testing.T) {
 	requireNativeStatus(t, response, http.StatusOK)
 	var secondPolicy tracker.ChangeReviewPolicy
 	decodeHubResponse(t, response, &secondPolicy)
-	requireNativeStatus(t, f.form(t, "owner", "/organization/grants", url.Values{"user": {"user_browser_owner"}, "project": {f.project}, "revoke": {"true"}}), http.StatusSeeOther)
+	requireNativeStatus(t, f.form(t, "owner", "/organization/grants", url.Values{"user": {"user_browser_owner"}, "project": {f.project}, "revoke": {"true"}}), http.StatusConflict)
 	for _, method := range []string{http.MethodGet, http.MethodPut} {
-		t.Run("revoked project/"+method, func(t *testing.T) {
-			requireNativeStatus(t, f.setupRequest(t, "owner", method, first+"/change-review-policy", tracker.ApproveChangeReviewPolicy{Mutation: tracker.Mutation{IdempotencyKey: "cross-project"}, Policy: secondPolicy}), http.StatusNotFound)
+		t.Run("role-held project/"+method, func(t *testing.T) {
+			requireNativeStatus(t, f.setupRequest(t, "owner", method, first+"/change-review-policy", tracker.ApproveChangeReviewPolicy{Mutation: tracker.Mutation{IdempotencyKey: "cross-project"}, Policy: secondPolicy}), map[string]int{http.MethodGet: http.StatusOK, http.MethodPut: http.StatusConflict}[method])
 		})
 	}
 	response = f.setupRequest(t, "owner", http.MethodGet, second+"/change-review-policy", nil)
@@ -231,11 +263,11 @@ func TestHostedChangePolicyCIPrincipals(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name    string
-		role    apiScope
+		role    hubapi.APIScope
 		revoked bool
 	}{
-		{"independent worker", apiScopeWorker, false},
-		{"revoked operator", apiScopeOperator, true},
+		{"independent worker", hubapi.APIScopeWorker, false},
+		{"revoked operator", hubapi.APIScopeOperator, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -243,13 +275,16 @@ func TestHostedChangePolicyCIPrincipals(t *testing.T) {
 			owner := f.user(t, "owner", "owner", "owner@example.test", "write", "")
 			requireNativeStatus(t, f.request(t, owner, http.MethodPut, f.base+"/onboarding/policy", policy.Change{Policy: hubTestPolicy()}), http.StatusOK)
 			seedHubAPIToken(t, f.service, "ci", "ci-token", test.role)
-			if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO token_grants(token_id,organization_id,project_id) VALUES ('ci','org_security',?)", f.project); err != nil {
-				t.Fatal(err)
-			}
-			if test.revoked {
-				if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE api_tokens SET revoked_at = ? WHERE id = 'ci'", testTimestamp); err != nil {
-					t.Fatal(err)
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(w tenantstore.Writer) error {
+				if err := w.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: f.service.accessOrganization(), TokenID: "ci", ProjectID: f.project}); err != nil {
+					return err
 				}
+				if test.revoked {
+					return w.RevokeAccessCredential(t.Context(), "ci", f.service.config.Clock())
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
 			command := tracker.ApproveChangeReviewPolicy{Mutation: tracker.Mutation{IdempotencyKey: "approve"}, Policy: tracker.ChangeReviewPolicy{PolicyID: hubTestPolicy().ID, RequiredChecks: []tracker.ChangeCheckSpec{{Name: "test", PrincipalID: "ci", WorkflowID: "ci.yml", WorkflowSHA256: policy.Digest([]byte("trusted CI")), Source: "independent", MaxAgeSeconds: 3600}}}}
 			requireNativeStatus(t, f.request(t, owner, http.MethodPut, f.base+"/change-review-policy", command), http.StatusUnprocessableEntity)
@@ -261,7 +296,7 @@ func TestHostedChangePolicyBoundaries(t *testing.T) {
 	t.Parallel()
 	f := newHostedSecurityFixture(t)
 	owner := f.user(t, "owner", "owner", "owner@example.test", "write", "")
-	seedHubAPIToken(t, f.service, "admin", "admin-bearer", apiScopeAdmin)
+	seedHubAPIToken(t, f.service, "admin", "admin-bearer", hubapi.APIScopeAdmin)
 	for _, test := range []struct {
 		name, path, csrf, bearer string
 		want                     int
@@ -286,7 +321,7 @@ func TestHostedChangePolicyBoundaries(t *testing.T) {
 			requireNativeStatus(t, response, test.want)
 		})
 	}
-	for _, role := range []apiScope{apiScopeWorker, apiScopeOperator, apiScopeAdmin} {
+	for _, role := range []hubapi.APIScope{hubapi.APIScopeWorker, hubapi.APIScopeOperator, hubapi.APIScopeAdmin} {
 		t.Run("bearer only/"+string(role), func(t *testing.T) {
 			seedHubAPIToken(t, f.service, "bearer-"+string(role), string(role)+"-token", role)
 			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPut, f.base+"/change-review-policy", string(role)+"-token", tracker.ApproveChangeReviewPolicy{}), http.StatusNotFound)
@@ -331,9 +366,9 @@ func TestHostedChangePolicyRevocation(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
-		{"write grant", func(t *testing.T, f hostedSecurityFixture, user hostedSecurityUser) {
+		{"local role", func(t *testing.T, f hostedSecurityFixture, user hostedSecurityUser) {
 			t.Helper()
-			f.grant(t, user, false, true)
+			f.user(t, "owner", "member", "owner@example.test", "write", "")
 		}},
 		{"local membership", func(t *testing.T, f hostedSecurityFixture, user hostedSecurityUser) {
 			t.Helper()
@@ -371,12 +406,16 @@ func TestHostedChangePolicyRevocation(t *testing.T) {
 				}
 				// The repository approval seeded the default; only the
 				// replayed approval had already replaced it.
-				var storedRaw string
-				if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT policy_json FROM change_review_policies").Scan(&storedRaw); err != nil {
+				var record eventstore.ReviewPolicy
+				if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(r tenantstore.Reader) error {
+					var err error
+					record, err = r.ReviewPolicy(t.Context(), f.project)
+					return err
+				}); err != nil {
 					t.Fatal(err)
 				}
-				var stored tracker.ChangeReviewPolicy
-				if err := json.Unmarshal([]byte(storedRaw), &stored); err != nil {
+				stored, err := eventstore.NewContent(f.service.RunDetailStore()).ReviewPolicy(t.Context(), record)
+				if err != nil {
 					t.Fatal(err)
 				}
 				if want := map[bool]string{false: defaultChangeReviewPolicy(hubTestPolicy()).ID, true: changerequest.PolicyID(command.Policy)}[replay]; stored.ID != want {

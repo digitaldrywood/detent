@@ -2,76 +2,120 @@ package runner
 
 import (
 	"context"
-	"errors"
 	"slices"
-	"strings"
 
+	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
+	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 )
 
 type ProviderCapacityResolver interface {
 	DispatchCapacity(context.Context, RunRequest) (providercapacity.Requirement, error)
 }
 
+func (req RunRequest) executionRole() string {
+	role := runworkspace.RunRole(req.Mode, req.Issue)
+	if runworkspace.NormalizeRunMode(req.Mode) != RunModeImplement || !isImplementationRole(role) {
+		return role
+	}
+	if execution, ok := req.Execution.(ProviderCapacityExecution); ok {
+		if reservation := execution.ProviderCapacity(); reservation != nil && isImplementationRole(reservation.Role) {
+			return reservation.Role
+		}
+	}
+	return role
+}
+
+func isImplementationRole(role string) bool {
+	return role == RoleCode || role == RoleRework
+}
+
 func (r *Runner) DispatchCapacity(_ context.Context, req RunRequest) (providercapacity.Requirement, error) {
 	workflow, runtime, _, _ := r.runtimeSnapshot()
-	role := runRole(req.Mode, req.Issue)
-	selection, backend, backendConfig, err := runtime.selectRequestBackend(req, selectorContext(req.SelectorContext, workflow), role)
+	role := req.executionRole()
+	var (
+		selection     agentselect.RouteSelection
+		backend       AgentBackend
+		backendConfig config.AgentBackend
+		err           error
+	)
+	if runworkspace.NormalizeRunMode(req.Mode) == RunModeTriage {
+		role, selection, backend, backendConfig, err = agentselect.SelectReadOnlyBackend(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), role)
+	} else {
+		selection, backend, backendConfig, err = agentselect.SelectRequestBackend(runtime.backendSet(), req.selectionRequest(), runworkspace.SelectorContext(req.SelectorContext, workflow), role)
+	}
 	if err != nil {
 		return providercapacity.Requirement{}, err
 	}
-	baseModel := effectiveModel("", selection.Model, runtime.defaultModelForRole(role))
+	baseModel := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, role, selection))
 	model := baseModel
 	// Capacity is resolved before a claim or workspace exists. Use the same
 	// configured selection as the worker and the provider's advertised models;
 	// catalog discovery belongs to the attempt, after workspace preparation.
 	policy := workflow.Config.EffectiveModelSelection()
-	automatic := policy.Active() && policy.BackendKinds != nil && slices.Contains(*policy.BackendKinds, backendConfig.Kind)
-	override, _, overrideErr := selectionIssueOverride(req.Issue, role)
+	automatic := agentselect.ModelSelectionAppliesToBackend(policy, role, backendConfig.Kind)
+	override, _, overrideErr := agentselect.SelectionIssueOverride(req.Issue, role)
 	explicitModel, _ := override.ModelForRole(role)
 	var models []string
+	found := false
+	wantIdentity := config.ProviderIdentity(backendConfig)
 	for _, report := range req.ProviderReports {
-		if report.Backend == selection.BackendID {
-			models = report.Models
+		if report.Backend != selection.BackendID {
+			continue
+		}
+		if len(report.LocalBackends) > 0 {
+			for _, local := range report.LocalBackends {
+				if local.Identity == wantIdentity {
+					found = true
+					models = local.Models
+					break
+				}
+			}
 			break
 		}
+		found = true
+		models = report.Models
+		break
 	}
-	if !hasResumeIdentity(req) {
+	if !found {
+		return providercapacity.Requirement{}, providercapacity.ErrBackendAbsent
+	}
+	if !agentselect.HasResumeIdentity(req.RetryMode == RetryModeResume, req.ResumeState) {
+		_, hasCatalog := backend.(AgentModelCatalogProvider)
 		if automatic {
-			if _, ok := backend.(AgentModelCatalogProvider); !ok {
-				return providercapacity.Requirement{}, errors.New("automatic model selection requires a backend model catalog; configure an eligible backend or disable the policy")
+			cfgReq := agentselect.ConfiguredRequest{Issue: req.Issue, BaseModel: baseModel, Role: role, Config: workflow.Config, BackendConfig: backendConfig}
+			if !hasCatalog && overrideErr == nil {
+				for explicitModel != "" {
+					_, field := override.ModelForRole(role)
+					override = agentselect.ClearAgentOverrideField(override, field)
+					explicitModel, _ = override.ModelForRole(role)
+				}
+				cfgReq.Override = &override
 			}
-			requested := configuredAutomaticSelection(req.Issue, baseModel, role, workflow.Config, backendConfig)
+			requested := agentselect.ConfiguredSelection(cfgReq)
 			if requested.Err != nil {
 				return providercapacity.Requirement{}, requested.Err
 			}
-			// Remove unavailable issue models using the existing provider report;
-			// the attempt publishes the rejection after catalog validation.
-			for models != nil && explicitModel != "" && !slices.Contains(models, explicitModel) {
-				_, field := override.ModelForRole(role)
-				override = clearAgentOverrideField(override, field)
-				explicitModel, _ = override.ModelForRole(role)
-				requested = configuredOverrideSelection(req.Issue, baseModel, role, workflow.Config, backendConfig, override)
-			}
-			model = requested.Model
-			if models != nil && !slices.Contains(models, model) && baseModel == "" && explicitModel == "" && policy.Unavailable != nil && *policy.Unavailable == "fallback" && policy.FallbackOrder != nil {
-				for _, candidate := range *policy.FallbackOrder {
-					if fallback := policy.Model(candidate); slices.Contains(models, fallback) {
-						model = fallback
-						break
-					}
+			if hasCatalog {
+				// Remove unavailable issue models using the existing provider report;
+				// the attempt publishes the rejection after catalog validation.
+				for models != nil && explicitModel != "" && !slices.Contains(models, explicitModel) {
+					_, field := override.ModelForRole(role)
+					override = agentselect.ClearAgentOverrideField(override, field)
+					explicitModel, _ = override.ModelForRole(role)
+					cfgReq.Override = &override
+					requested = agentselect.ConfiguredSelection(cfgReq)
 				}
 			}
+			model = requested.Model
 		} else if overrideErr == nil && explicitModel != "" && (models == nil || slices.Contains(models, explicitModel)) {
-			if _, ok := backend.(AgentModelCatalogProvider); ok {
+			if hasCatalog {
 				model = explicitModel
 			}
 		}
 	}
-	model = strings.TrimSpace(model)
-	if model == "" {
-		model = "provider_default"
-	}
+	model = agentselect.ProviderCapacityModel(model)
 	result := providercapacity.Requirement{Role: role, Backend: selection.BackendID, Model: model}
 	return result, result.Validate()
 }
@@ -82,47 +126,17 @@ type ProviderCapacityExecution interface {
 	ProviderCapacity() *providercapacity.Reservation
 }
 
-func capacitySelectionBackend(req RunRequest, backend AgentBackend) AgentBackend {
-	execution, ok := req.Execution.(ProviderCapacityExecution)
-	if !ok {
-		return backend
+func landingProviderReservation(execution Execution) *providercapacity.Reservation {
+	if owner, ok := execution.(ProviderCapacityExecution); ok {
+		return owner.ProviderCapacity()
 	}
-	reservation := execution.ProviderCapacity()
-	if reservation == nil {
-		return backend
-	}
-	provider, ok := backend.(AgentModelCatalogProvider)
-	if !ok {
-		return backend
-	}
-	catalog := &capacityModelCatalog{AgentBackend: backend, provider: provider, models: reservation.Report.Models}
-	if defaults, ok := backend.(AgentDefaultModelProvider); ok {
-		return &capacityDefaultModelCatalog{capacityModelCatalog: catalog, AgentDefaultModelProvider: defaults}
-	}
-	return catalog
+	return nil
 }
 
-type capacityModelCatalog struct {
-	AgentBackend
-	provider AgentModelCatalogProvider
-	models   []string
-}
-
-func (c *capacityModelCatalog) ListModels(ctx context.Context, process AgentProcessRequest) ([]AgentModel, error) {
-	models, err := c.provider.ListModels(ctx, process)
-	if err != nil {
-		return nil, err
+func (r agentRuntime) selectReservedLandingBackend(reservation *providercapacity.Reservation) (agentselect.RouteSelection, AgentBackend, config.AgentBackend, error) {
+	model := reservation.Model
+	if model == "provider_default" {
+		model = ""
 	}
-	available := make([]AgentModel, 0, len(models))
-	for _, model := range models {
-		if slices.Contains(c.models, canonicalAgentModel(model, model.ID)) {
-			available = append(available, model)
-		}
-	}
-	return available, nil
-}
-
-type capacityDefaultModelCatalog struct {
-	*capacityModelCatalog
-	AgentDefaultModelProvider
+	return agentselect.BackendForSelection(r.backendSet(), agentselect.RouteSelection{BackendID: reservation.Backend, Model: model})
 }

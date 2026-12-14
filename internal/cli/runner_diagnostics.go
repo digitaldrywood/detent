@@ -4,20 +4,25 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/cli/codexprofile"
+	"github.com/digitaldrywood/detent/internal/codex"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/hubclient"
 	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/project"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
-	commandshell "github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -56,6 +61,13 @@ func collectRunnerLocalChecks(ctx context.Context, cfg globalconfig.Config, name
 	checks.ConfigurationAt = time.Now().UTC()
 	if err != nil {
 		checks.Configuration = "failed"
+		checks.ConfigurationMessage = strings.Join(strings.Fields(regexp.MustCompile("\x60[^\x60]*\x60|\x22[^\x22]*\x22|\x27[^\x27]*\x27").ReplaceAllString(err.Error(), "[value]")), " ")
+		if len(checks.ConfigurationMessage) > 8000 {
+			checks.ConfigurationMessage = checks.ConfigurationMessage[:8000]
+		}
+		if strings.Contains(checks.ConfigurationMessage, "retired configuration key") {
+			checks.ConfigurationFix = "Run detent config migrate detent.yaml in the repository, review and commit the changes, then retry."
+		}
 		if errors.Is(err, workflowconfig.ErrNoProjectDefinition) || errors.Is(err, os.ErrNotExist) {
 			checks.Configuration = "missing"
 		}
@@ -79,55 +91,79 @@ func collectRunnerLocalChecks(ctx context.Context, cfg globalconfig.Config, name
 	checks.DoctorAt = time.Now().UTC()
 	checks.Provider = "running"
 	publish()
+	collectRunnerProviderChecks(ctx, workflow.Config, auth, &checks)
+	return checks
+}
+
+func collectRunnerProviderChecks(ctx context.Context, cfg workflowconfig.Config, auth func(context.Context, workflowconfig.AgentBackend) bool, checks *runnerauth.LocalChecks) {
 	checks.Provider = "passed"
-	routes := workflow.Config.AgentRouteConfigs()
-	for _, backend := range workflow.Config.AgentBackendConfigs() {
-		if backend.Disabled || !slices.ContainsFunc(routes, func(route workflowconfig.AgentRoute) bool { return route.Backend == backend.ID }) {
+	checks.ProviderKinds, checks.BackendSignIn = nil, nil
+	for _, backend := range cfg.AgentBackendConfigs() {
+		if backend.Disabled {
 			continue
 		}
 		if !slices.Contains(checks.ProviderKinds, backend.Kind) {
 			checks.ProviderKinds = append(checks.ProviderKinds, backend.Kind)
 		}
-		if backend.Kind == workflowconfig.AgentBackendPiAgent || backend.Kind == workflowconfig.AgentBackendOpenCode {
-			// These protocols have no authentication-status contract. Keep this unknown
-			// instead of reporting credentials as failed or authenticated.
+		result := runnerauth.BackendSignIn{ID: backend.ID, Kind: backend.Kind, Status: runnerauth.BackendSignInUnknown}
+		switch backend.Kind {
+		case workflowconfig.AgentBackendCodex, workflowconfig.AgentBackendClaudeCode, workflowconfig.AgentBackendAntigravity:
+			probeCtx, cancel := context.WithTimeout(ctx, doctorCheckTimeout)
+			signedIn := auth(probeCtx, backend)
+			switch {
+			case signedIn:
+				result.Status = runnerauth.BackendSignedIn
+			case probeCtx.Err() == nil:
+				result.Status = runnerauth.BackendSignInFailed
+			}
+			cancel()
+		}
+		checks.BackendSignIn = append(checks.BackendSignIn, result)
+		switch result.Status {
+		case runnerauth.BackendSignInFailed:
+			checks.Provider = "failed"
+		case runnerauth.BackendSignInUnknown:
 			if checks.Provider == "passed" {
 				checks.Provider = "pending"
 			}
-			continue
-		}
-		probeCtx, cancel := context.WithTimeout(ctx, doctorCheckTimeout)
-		signedIn := auth(probeCtx, backend)
-		cancel()
-		if !signedIn {
-			checks.Provider = "failed"
 		}
 	}
 	if len(checks.ProviderKinds) == 0 {
 		checks.Provider = "pending"
 	}
 	checks.ProviderAt = time.Now().UTC()
-	return checks
 }
 
 func probeRunnerProviderAuth(ctx context.Context, backend workflowconfig.AgentBackend) bool {
 	switch backend.Kind {
 	case workflowconfig.AgentBackendCodex:
-		account, err := probeDoctorCodexAccount(ctx, backend, nil)
+		factory, _, err := newCodexTransportFactory(backend.Command, backend.CodexOptions().Shell, codexprofile.PrepareCommandForRuntime)
+		if err != nil {
+			return false
+		}
+		server, err := codex.NewAppServer(factory)
+		if err != nil {
+			return false
+		}
+		account, err := server.Account(ctx)
 		return err == nil && strings.TrimSpace(account.Type) != ""
 	case workflowconfig.AgentBackendClaudeCode:
 		// Run auth status under the configured command's shell and environment.
 		// The response may contain account information; only loggedIn leaves here.
-		cmd := commandshell.Command(ctx, backend.Command+" auth status --json", backend.ClaudeCodeOptions().Shell)
+		cmd := backendProbeCommand(ctx, backend.Command, backend.ClaudeCodeOptions().Shell, []string{"auth", "status", "--json"})
 		cmd.Env = os.Environ()
-		output, err := cmd.Output()
-		if err != nil {
+		var output boundedProbeOutput
+		cmd.Stdout = &output
+		runErr, cleanupErr := procgroup.RunOwned(ctx, cmd)
+		if runErr != nil || cleanupErr != nil {
 			return false
 		}
 		var status struct {
 			LoggedIn bool `json:"loggedIn"`
 		}
-		return json.Unmarshal(output, &status) == nil && status.LoggedIn
+		return json.Unmarshal(output.data, &status) == nil && status.LoggedIn
+	case workflowconfig.AgentBackendAntigravity:
+		return probeBackendSignIn(ctx, backend) == nil
 	default:
 		return false
 	}
@@ -168,7 +204,7 @@ func reportRunnerSetup(ctx context.Context, cfg globalconfig.Config, version str
 		if err != nil {
 			return err
 		}
-		if err := native.HeartbeatMachine(ctx, hubclient.Machine{ID: file.Identity.MachineID, DisplayName: cfg.Client.DisplayName, Capacity: cfg.Client.Capacity, Version: firstNonBlankString(version, "dev"), LocalChecks: &checks, Problems: report.Problems()}); err != nil {
+		if err := native.HeartbeatMachine(ctx, hubclient.Machine{ID: file.Identity.MachineID, DisplayName: cfg.Client.DisplayName, Capacity: cfg.Client.Capacity, Version: firstNonBlankString(version, "dev"), AntigravityHome: globalAntigravityHome(cfg), LocalChecks: &checks, Problems: report.Problems()}); err != nil {
 			return err
 		}
 	}
@@ -177,15 +213,21 @@ func reportRunnerSetup(ctx context.Context, cfg globalconfig.Config, version str
 
 // collectRunnerSetupReports preserves real startup observations without sending
 // a second startup heartbeat or repeating local probes at each heartbeat tick.
-func collectRunnerSetupReports(ctx context.Context, cfg globalconfig.Config, client *hubclient.Client) (map[string]runnerauth.LocalChecks, error) {
-	if cfg.Client.IdentityFile == "" || cfg.Path == "" {
-		return map[string]runnerauth.LocalChecks{}, nil
+func collectRunnerSetupReports(ctx context.Context, cfg globalconfig.Config, client *hubclient.Client, report ...func(string, runnerauth.LocalChecks, error)) (map[string]runnerauth.LocalChecks, error) {
+	reports := make(map[string]runnerauth.LocalChecks)
+	if cfg.Client.IdentityFile == "" {
+		for name := range cfg.Client.NativeProjects {
+			reports[name] = runnerProjectLocalChecks(ctx, cfg, name)
+		}
+		return reports, nil
+	}
+	if cfg.Path == "" {
+		return reports, nil
 	}
 	file, err := runnerauth.Load(cfg.Client.IdentityFile)
 	if err != nil {
 		return nil, err
 	}
-	reports := make(map[string]runnerauth.LocalChecks)
 	for name, id := range cfg.Client.NativeProjects {
 		native, err := client.Native(file.Identity.OrganizationID, tracker.ProjectID(id))
 		if err != nil {
@@ -194,14 +236,27 @@ func collectRunnerSetupReports(ctx context.Context, cfg globalconfig.Config, cli
 		checks := collectRunnerLocalChecks(ctx, cfg, name, func(ctx context.Context, cfg doctorConfig) doctorReport {
 			return runDoctorStartupPreflight(ctx, cfg, options{}, doctorDeps{})
 		}, probeRunnerProviderAuth)
-		if checks.Checkout == "passed" {
-			_, _, descriptor, err := resolveRunnerProjectPolicy(ctx, cfg, name)
-			if err != nil {
-				return nil, err
+		var setupErr error
+		switch checks.Configuration {
+		case "passed":
+			var descriptor policy.Descriptor
+			_, _, descriptor, setupErr = resolveRunnerProjectPolicy(ctx, cfg, name)
+			if setupErr == nil {
+				setupErr = native.ReportObservedPolicy(ctx, descriptor)
 			}
-			if err := native.ReportObservedPolicy(ctx, descriptor); err != nil {
-				return nil, err
+			if setupErr != nil {
+				var apiErr *hubclient.APIError
+				if ctx.Err() != nil || errors.As(setupErr, &apiErr) && (apiErr.Status == http.StatusUnauthorized || apiErr.Status == http.StatusForbidden) {
+					return nil, setupErr
+				}
+				checks.Configuration, checks.ConfigurationAt = "failed", time.Now().UTC()
+				checks.ConfigurationMessage = "Project policy could not be resolved or reported."
 			}
+		case "failed":
+			setupErr = errors.New(checks.ConfigurationMessage)
+		}
+		for _, emit := range report {
+			emit(name, checks, setupErr)
 		}
 		reports[name] = checks
 	}
@@ -229,6 +284,19 @@ func resolveRunnerProjectPolicy(ctx context.Context, cfg globalconfig.Config, na
 	workflow, err := project.LoadWorkflowContext(ctx, selected)
 	if err != nil {
 		return cfg, workflow, policy.Descriptor{}, err
+	}
+	enabled := 0
+	for _, backend := range workflow.Config.AgentBackendConfigs() {
+		if backend.Disabled {
+			continue
+		}
+		if len(backend.ID) > runnerauth.MaxBackendIDBytes || strings.ContainsRune(backend.ID, 0) {
+			return cfg, workflow, policy.Descriptor{}, fmt.Errorf("enabled backend IDs must be at most %d bytes and contain no NUL characters", runnerauth.MaxBackendIDBytes)
+		}
+		enabled++
+		if enabled > runnerauth.MaxBackendSignIns {
+			return cfg, workflow, policy.Descriptor{}, fmt.Errorf("runner configuration permits at most %d enabled backends", runnerauth.MaxBackendSignIns)
+		}
 	}
 	descriptor, err := project.ResolvePolicy(selected, workflow)
 	return cfg, workflow, descriptor, err

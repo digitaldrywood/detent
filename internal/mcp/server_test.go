@@ -9,12 +9,15 @@ import (
 	"io"
 	"log/slog"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/digitaldrywood/detent/internal/explain"
 	"github.com/digitaldrywood/detent/internal/mutation"
@@ -708,11 +711,6 @@ func nativeMoveArgumentError() error {
 	return err
 }
 
-type codedTestError struct{ code int }
-
-func (e codedTestError) Error() string { return "coded" }
-func (e codedTestError) Code() int     { return e.code }
-
 func TestErrorClass(t *testing.T) {
 	sentinel := errors.New("sentinel")
 	for _, tt := range []struct {
@@ -723,11 +721,100 @@ func TestErrorClass(t *testing.T) {
 		{"plain", errors.New("tenant text"), "*errors.errorString"},
 		{"deadline", fmt.Errorf("query: %w", context.DeadlineExceeded), "deadline_exceeded"},
 		{"canceled", fmt.Errorf("query: %w", context.Canceled), "canceled"},
-		{"sqlite code", fmt.Errorf("insert: %w", codedTestError{5}), "sqlite_5"},
+		{"postgres error", fmt.Errorf("insert: %w", &pgconn.PgError{Code: "23505", Message: "tenant text"}), "*pgconn.PgError"},
 		{"multi wrap reaches the cause", fmt.Errorf("%w: %w", sentinel, &json.SyntaxError{}), "*json.SyntaxError"},
 	} {
 		if got := ErrorClass(tt.err); got != tt.want {
 			t.Errorf("%s: ErrorClass = %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
+type organizationSelectorExecutor struct {
+	tools []operatortool.Definition
+}
+
+func (e organizationSelectorExecutor) OrganizationSelectors() bool { return true }
+
+func (e organizationSelectorExecutor) ListTools(context.Context) ([]operatortool.Definition, error) {
+	return e.tools, nil
+}
+
+func (e organizationSelectorExecutor) Execute(context.Context, operatortool.Call) (operatortool.Result, error) {
+	return operatortool.Result{}, operatortool.ErrUnknownTool
+}
+
+func TestCatalogOrganizationSelectorContract(t *testing.T) {
+	wanted := []string{
+		operatortool.OrganizationList,
+		operatortool.ConnectionInfo,
+		operatortool.OAuthGrantList,
+		operatortool.OAuthGrantRevoke,
+		operatortool.OrganizationSession,
+		operatortool.WorkList,
+		operatortool.WorkItem,
+		operatortool.WorkComments,
+		operatortool.WorkRuns,
+		operatortool.ListChanges,
+		operatortool.GetChange,
+		operatortool.ReadAttachment,
+	}
+	tools := make([]operatortool.Definition, 0, len(wanted))
+	for _, name := range wanted {
+		def, ok := operatortool.Lookup(name)
+		if !ok {
+			t.Fatalf("missing tool %s in registry", name)
+		}
+		tools = append(tools, def)
+	}
+	client := startLiveServer(t, organizationSelectorExecutor{tools: tools})
+	defer client.close()
+
+	client.write(initializeRequest)
+	client.read()
+	client.write(initializedNotice)
+	client.write(`{"jsonrpc":"2.0","id":"list","method":"tools/list","params":{}}`)
+
+	reply := client.read()
+	if reply.Error != nil {
+		t.Fatalf("tools/list error = %+v", reply.Error)
+	}
+	var listed struct {
+		Tools []operatortool.Definition `json:"tools"`
+	}
+	if err := json.Unmarshal(reply.Result, &listed); err != nil {
+		t.Fatalf("decode tools/list: %v", err)
+	}
+	if len(listed.Tools) != len(wanted) {
+		t.Fatalf("tools/list count = %d, want %d", len(listed.Tools), len(wanted))
+	}
+	accountScoped := map[string]bool{
+		operatortool.OrganizationList: true,
+		operatortool.ConnectionInfo:   true,
+		operatortool.OAuthGrantList:   true,
+		operatortool.OAuthGrantRevoke: true,
+	}
+	for _, tool := range listed.Tools {
+		var schema struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+			Required   []string                   `json:"required"`
+		}
+		if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
+			t.Fatalf("decode schema for %s: %v", tool.Name, err)
+		}
+		_, hasProp := schema.Properties["organization_id"]
+		hasReq := slices.Contains(schema.Required, "organization_id")
+		if accountScoped[tool.Name] {
+			if hasProp || hasReq {
+				t.Errorf("%s unexpectedly advertised organization_id (prop=%v req=%v)", tool.Name, hasProp, hasReq)
+			}
+			continue
+		}
+		if !hasProp || !hasReq {
+			t.Errorf("%s missing organization_id selector (prop=%v req=%v)", tool.Name, hasProp, hasReq)
+		}
+		if tool.Name == operatortool.OrganizationSession && !strings.Contains(tool.Description, "requires organization_id") {
+			t.Errorf("organization_session description = %q, want stateless per-call organization_id guidance", tool.Description)
 		}
 	}
 }

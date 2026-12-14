@@ -454,7 +454,11 @@ func (s *session) startToolCall(parent context.Context, key string, message requ
 			}
 			return
 		}
-		if writeErr := s.writeVersionResult(message.ID, protocolVersion, message.Method, NewToolCallResult(protocolVersion, result.Content, false), 3*operatortool.ResultByteLimit(call.Name)+64*1024); writeErr != nil {
+		responseLimit := 3*operatortool.ResultByteLimit(call.Name) + 64*1024
+		for _, image := range result.Images {
+			responseLimit += len(image.Data) + 4*1024
+		}
+		if writeErr := s.writeVersionResult(message.ID, protocolVersion, message.Method, NewToolCallResult(protocolVersion, result.Content, false, result.Images...), responseLimit); writeErr != nil {
 			return
 		}
 	}()
@@ -476,7 +480,26 @@ func (s *session) execute(ctx context.Context, call operatortool.Call) (operator
 	if !isJSONObject(result.Content) {
 		return operatortool.Result{}, errors.New("operator tool result is not a JSON object")
 	}
+	if len(result.Images) > 0 {
+		if err := validateResultImages(result.Images); err != nil {
+			return operatortool.Result{}, err
+		}
+	}
 	return result, nil
+}
+
+func validateResultImages(images []operatortool.ImageContent) error {
+	total := 0
+	for _, image := range images {
+		if image.Data == "" || (image.MIMEType != "image/png" && image.MIMEType != "image/jpeg") {
+			return errors.New("operator tool image result is invalid")
+		}
+		if len(image.Data) > operatortool.MaxImageResultBytes-total {
+			return &operatortool.ResultTooLargeError{SizeBytes: total + len(image.Data), LimitBytes: operatortool.MaxImageResultBytes}
+		}
+		total += len(image.Data)
+	}
+	return nil
 }
 
 type toolCallResult struct {
@@ -488,12 +511,23 @@ type toolCallResult struct {
 }
 
 type textContent struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	Data     string `json:"data,omitempty"`
+	MIMEType string `json:"mimeType,omitempty"`
 }
 
-func NewToolCallResult(protocolVersion string, content json.RawMessage, isError bool) toolCallResult {
-	result := toolCallResult{Content: []textContent{{Type: "text", Text: string(content)}}, IsError: isError}
+func NewToolCallResult(protocolVersion string, content json.RawMessage, isError bool, images ...operatortool.ImageContent) toolCallResult {
+	blocks := make([]textContent, 0, 1+len(images))
+	blocks = append(blocks, textContent{Type: "text", Text: string(content)})
+	if !isError {
+		for _, image := range images {
+			if image.Data != "" && image.MIMEType != "" {
+				blocks = append(blocks, textContent{Type: "image", Data: image.Data, MIMEType: image.MIMEType})
+			}
+		}
+	}
+	result := toolCallResult{Content: blocks, IsError: isError}
 	if protocolVersion == ProtocolVersion {
 		result.ResultType = "complete"
 	}

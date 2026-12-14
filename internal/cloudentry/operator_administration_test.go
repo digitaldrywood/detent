@@ -14,48 +14,19 @@ import (
 
 	"github.com/labstack/echo/v4"
 
-	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/chat"
 	"github.com/digitaldrywood/detent/internal/mcp"
 	"github.com/digitaldrywood/detent/internal/operatoradmin"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 )
 
-func (p *fakeProvider) InvitationByID(_ context.Context, id string) (auth.Invitation, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, invitation := range p.invitations {
-		if invitation.ID == id {
-			return invitation, nil
-		}
-	}
-	return auth.Invitation{}, auth.ErrHostedIdentity
-}
-func (p *fakeProvider) AcceptInvitationByID(ctx context.Context, id, user string) error {
-	p.mu.Lock()
-	reference := ""
-	for token, invitation := range p.invitations {
-		if invitation.ID == id {
-			reference = token
-			break
-		}
-	}
-	p.mu.Unlock()
-	if reference == "" {
-		return auth.ErrHostedIdentity
-	}
-	return p.AcceptInvitation(ctx, reference, user)
-}
-
 // Catches account context switching retaining grants, cross-account selection,
 // staff privilege leakage, and revoked membership/session receipt replay.
 func TestEntryAdministrationContext(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
+	t.Parallel()
 	for _, scenario := range []string{"transport", "key boundary", "switch", "foreign organization", "revoked membership", "revoked session", "support denied", "support actor", "logout direct", "logout provider failure", "logout revoked session", "logout revoked provider"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			f := newEntryFixture(t)
 			b := newBrowser(t, f.service.Handler())
 			user := "user_alice"
@@ -66,16 +37,16 @@ func TestEntryAdministrationContext(t *testing.T) {
 				user = "user_support"
 			}
 			if strings.HasPrefix(scenario, "logout") {
-				b.login("/organizations/org_alpha/organization", user+":porg_alpha")
+				b.Login("/organizations/org_alpha/organization", user+":porg_alpha")
 			} else {
-				b.login("/organizations", user+":")
+				b.Login("/organizations", user+":")
 			}
 			ctxs := make(chan context.Context, 1)
 			f.service.echo.POST("/administration-test", func(c echo.Context) error {
 				ctxs <- operatortool.BindConnection(c.Request().Context(), "entry-test", "fixture")
 				return c.NoContent(http.StatusOK)
 			}, f.service.administrationAuthority)
-			if response := b.do(http.MethodPost, "/administration-test", nil, nil); response.StatusCode != http.StatusOK {
+			if response := b.Do(http.MethodPost, "/administration-test", nil, nil); response.StatusCode != http.StatusOK {
 				t.Fatalf("entry=%d %s", response.StatusCode, response.Body)
 			}
 			ctx := <-ctxs
@@ -160,10 +131,10 @@ func TestEntryAdministrationContext(t *testing.T) {
 				t.Fatalf("context lacks fresh destination: %s", result.Content)
 			}
 			if scenario == "revoked membership" {
-				f.provider.removeMember(user, "porg_alpha")
+				f.provider.RemoveMember(user, "porg_alpha")
 			}
 			if scenario == "revoked session" {
-				if _, err := f.service.auth.store.db.ExecContext(t.Context(), "UPDATE sessions SET revoked_at='revoked'"); err != nil {
+				if _, err := f.service.auth.store.db.ExecContext(t.Context(), "UPDATE platform.sessions SET revoked_at=$1", f.service.config.Now()); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -203,7 +174,7 @@ func testEntrySessionLogout(t *testing.T, f entryFixture, b *browser, ctx contex
 		}
 	}
 	if scenario == "logout provider failure" {
-		f.provider.revokeErr = errors.New("provider-secret-sentinel")
+		f.provider.RevokeErr = errors.New("provider-secret-sentinel")
 	}
 	if scenario == "logout revoked session" {
 		if _, err := f.service.auth.revokeSession(ctx, session.Hash); err != nil {
@@ -211,13 +182,13 @@ func testEntrySessionLogout(t *testing.T, f entryFixture, b *browser, ctx contex
 		}
 	}
 	if scenario == "logout revoked provider" {
-		f.provider.mu.Lock()
-		delete(f.provider.sessions, session.Identity.SessionID)
-		f.provider.mu.Unlock()
+		f.provider.Mu.Lock()
+		delete(f.provider.Sessions, session.Identity.SessionID)
+		f.provider.Mu.Unlock()
 	}
 	result, err := e.Execute(ctx, call)
 	if scenario == "logout revoked session" || scenario == "logout revoked provider" {
-		if !errors.Is(err, operatortool.ErrAccessDenied) || len(f.provider.revoked) != 0 {
+		if !errors.Is(err, operatortool.ErrAccessDenied) || len(f.provider.Revoked) != 0 {
 			t.Fatalf("revoked signout=%v", err)
 		}
 		return
@@ -239,13 +210,13 @@ func testEntrySessionLogout(t *testing.T, f entryFixture, b *browser, ctx contex
 			t.Fatalf("access after logout=%v", err)
 		}
 	}
-	if _, err := f.service.auth.authorization(ctx, session, "org_alpha"); !errors.Is(err, errNoSession) {
+	if _, err := f.service.auth.authorization(ctx, session, "org_alpha"); !errors.Is(err, ErrNoSession) {
 		t.Fatalf("tenant authorization survived=%v", err)
 	}
 	if scenario != "logout provider failure" {
 		for _, providerID := range []string{session.Identity.SessionID, authorization.Identity.SessionID} {
 			found := false
-			for _, revoked := range f.provider.revoked {
+			for _, revoked := range f.provider.Revoked {
 				found = found || revoked == providerID
 			}
 			if !found {
@@ -352,7 +323,7 @@ func testEntrySessionTransports(t *testing.T, f entryFixture, ctx context.Contex
 					t.Fatalf("transport bypassed approval=%s", response.Result.Structured)
 				}
 			}
-			if len(f.provider.revoked) != 0 {
+			if len(f.provider.Revoked) != 0 {
 				t.Fatal("transport self-approved sign-out")
 			}
 		})

@@ -75,7 +75,8 @@ Provider email changes do not transfer ownership. A failed signup does not erase
 
 Validation commands, review requirements and release policy are project
 choices; see [how Detent delivers a change](project-delivery.md) for the stages
-they control.
+they control and [cross-model work and review](cross-model-review.md) to pair
+separate backends and models for implementation and review.
 
 The customer checkout and its `detent.yaml` / `WORKFLOW.md` stay on the customer
 host. Cloud does not write repository files. A supplied repository definition owns the native workflow;

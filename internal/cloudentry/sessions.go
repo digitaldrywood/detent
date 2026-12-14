@@ -8,20 +8,18 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/auth"
-	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/cloudentry/platformstore"
 	"github.com/digitaldrywood/detent/internal/hubsecrets"
 )
 
-var errNoSession = errors.New("shared session is missing, expired or revoked")
+var ErrNoSession = errors.New("shared session is missing, expired or revoked")
 
 // providerSessionRecheck bounds how long a read-only request trusts the last
 // successful provider verification of a stored session, so polling screens do
@@ -118,21 +116,24 @@ func (a *authStore) openToken(purpose, binding, sealed string) (string, error) {
 	if strings.HasPrefix(sealed, "hk1.") {
 		envelope, err := decodeEntrySecret(sealed)
 		if err != nil {
-			return "", errNoSession
+			return "", ErrNoSession
 		}
 		plain, err := a.keys.Open(envelope, entrySecretAAD(purpose, binding))
+		if errors.Is(err, hubsecrets.ErrUnavailable) {
+			return "", err
+		}
 		if err != nil {
-			return "", errNoSession
+			return "", ErrNoSession
 		}
 		return string(plain), nil
 	}
 	raw, err := base64.RawStdEncoding.DecodeString(sealed)
 	if err != nil || len(raw) <= a.seal.NonceSize() {
-		return "", errNoSession
+		return "", ErrNoSession
 	}
 	plain, err := a.seal.Open(nil, raw[:a.seal.NonceSize()], raw[a.seal.NonceSize():], []byte(binding))
 	if err != nil {
-		return "", errNoSession
+		return "", ErrNoSession
 	}
 	return string(plain), nil
 }
@@ -151,202 +152,70 @@ func (a *authStore) tokens(item authorization) (auth.HostedTokens, error) {
 	return auth.HostedTokens{AccessToken: access, RefreshToken: refresh}, nil
 }
 
-func (a *authStore) storeTokens(ctx context.Context, binding string, tokens auth.HostedTokens) error {
-	access, err := a.sealToken("provider-access", binding, tokens.AccessToken)
-	if err != nil {
-		return err
-	}
-	refresh, err := a.sealToken("provider-refresh", binding, tokens.RefreshToken)
-	if err != nil {
-		return err
-	}
-	result, err := a.store.db.ExecContext(ctx, "UPDATE authorizations SET access_token = ?, refresh_token = ? WHERE binding = ? AND revoked_at IS NULL", access, refresh, binding)
-	if err != nil {
-		return err
-	}
-	if rows, err := result.RowsAffected(); err != nil || rows != 1 {
-		return errNoSession
-	}
-	return nil
+func (a *authStore) storeTokens(ctx context.Context, binding string, tokens auth.HostedTokens, previous ...auth.HostedTokens) error {
+	return a.postgresStoreTokens(ctx, binding, tokens, previous...)
 }
 
 func (a *authStore) authorizationByBinding(ctx context.Context, binding string) (authorization, error) {
-	items, err := activeAuthorizations(ctx, a.store.db, "binding = ? AND revoked_at IS NULL", binding)
-	if err != nil || len(items) != 1 {
-		return authorization{}, errNoSession
+	items, err := postgresAuthorizations(ctx, a.store.db, authorizationSelector{Binding: binding, Kind: lookupBinding})
+	if err != nil {
+		return authorization{}, err
+	}
+	if len(items) != 1 {
+		return authorization{}, ErrNoSession
 	}
 	return items[0], nil
 }
 
-// refreshLocks serializes provider token refreshes per authorization: a
-// WorkOS refresh token is single use, so two concurrent refreshes of the
-// same session would revoke it.
-type refreshLocks struct {
-	mu    sync.Mutex
-	locks map[string]*refreshLock
-}
-
-type refreshLock struct {
-	sync.Mutex
-	users int
-}
-
-func (r *refreshLocks) lock(key string) func() {
-	r.mu.Lock()
-	if r.locks == nil {
-		r.locks = make(map[string]*refreshLock)
-	}
-	entry := r.locks[key]
-	if entry == nil {
-		entry = &refreshLock{}
-		r.locks[key] = entry
-	}
-	entry.users++
-	r.mu.Unlock()
-	entry.Lock()
-	return func() {
-		entry.Unlock()
-		r.mu.Lock()
-		entry.users--
-		if entry.users == 0 {
-			delete(r.locks, key)
-		}
-		r.mu.Unlock()
-	}
-}
-
 func (a *authStore) createSession(ctx context.Context, hash, csrfSecret string, identity auth.Identity) error {
-	encoded, err := json.Marshal(identity.Hosted)
-	if err != nil {
-		return err
-	}
-	_, err = a.store.db.ExecContext(ctx, "INSERT INTO sessions(token_hash,subject,email,csrf_secret,identity_json,created_at,expires_at) VALUES (?,?,?,?,?,?,?)",
-		hash, identity.Subject, identity.Email, csrfSecret, string(encoded), formatTime(a.now()), formatTime(identity.Hosted.ExpiresAt))
-	return err
+	return a.store.db.postgres.CreateSession(ctx, platformstore.Session{Hash: hash, Subject: identity.Subject, Email: identity.Email, CSRFSecret: csrfSecret, Identity: *identity.Hosted})
 }
 
 func (a *authStore) session(ctx context.Context, hash string) (accountSession, error) {
 	session, expiry, err := a.storedSession(ctx, hash)
-	if err != nil || !expiry.After(a.now()) {
-		return accountSession{}, errNoSession
+	if err != nil {
+		return accountSession{}, err
+	}
+	if !expiry.After(a.now()) {
+		return accountSession{}, ErrNoSession
 	}
 	return session, nil
 }
 
 func (a *authStore) storedSession(ctx context.Context, hash string) (accountSession, time.Time, error) {
-	var session accountSession
-	var encoded, expires string
-	var revoked sql.NullString
-	err := a.store.db.QueryRowContext(ctx, "SELECT token_hash,subject,email,csrf_secret,identity_json,expires_at,revoked_at FROM sessions WHERE token_hash = ?", hash).
-		Scan(&session.Hash, &session.Subject, &session.Email, &session.CSRFSecret, &encoded, &expires, &revoked)
-	if err != nil || revoked.Valid {
-		return accountSession{}, time.Time{}, errNoSession
-	}
-	expiry, err := parseTime(expires)
-	if err != nil || json.Unmarshal([]byte(encoded), &session.Identity) != nil || session.Identity.Subject != session.Subject {
-		return accountSession{}, time.Time{}, errNoSession
-	}
-	return session, expiry, nil
+	return a.postgresSession(ctx, hash)
 }
 
-func (a *authStore) authorize(ctx context.Context, session accountSession, organization string, identity auth.HostedIdentity, tokens auth.HostedTokens, effectiveEmail string) (authorization, []authorization, error) {
-	encoded, err := json.Marshal(identity)
-	if err != nil {
-		return authorization{}, nil, err
-	}
-	result := authorization{Binding: cloudassert.AuthorizationBinding(session.Hash, organization, identity.SessionID), Organization: organization, Identity: identity, Support: identity.SupportActor != "", EffectiveEmail: effectiveEmail}
-	if result.sealedAccess, err = a.sealToken("provider-access", result.Binding, tokens.AccessToken); err != nil {
-		return authorization{}, nil, err
-	}
-	if result.sealedRefresh, err = a.sealToken("provider-refresh", result.Binding, tokens.RefreshToken); err != nil {
-		return authorization{}, nil, err
-	}
-	tx, err := a.store.db.BeginTx(ctx, nil)
-	if err != nil {
-		return authorization{}, nil, err
-	}
-	defer tx.Rollback()
-	replaced, err := activeAuthorizations(ctx, tx, "session_hash = ? AND organization_id = ? AND revoked_at IS NULL", session.Hash, organization)
-	if err != nil {
-		return authorization{}, nil, err
-	}
-	now := formatTime(a.now())
-	if _, err := tx.ExecContext(ctx, "UPDATE authorizations SET revoked_at = ? WHERE session_hash = ? AND organization_id = ? AND revoked_at IS NULL", now, session.Hash, organization); err != nil {
-		return authorization{}, nil, err
-	}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO authorizations(binding,session_hash,organization_id,identity_json,created_at,expires_at,support,effective_email,access_token,refresh_token) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(binding) DO UPDATE SET identity_json = excluded.identity_json, expires_at = excluded.expires_at, support = excluded.support, effective_email = excluded.effective_email, access_token = excluded.access_token, refresh_token = excluded.refresh_token, revoked_at = NULL",
-		result.Binding, session.Hash, organization, string(encoded), now, formatTime(identity.ExpiresAt), result.Support, effectiveEmail, result.sealedAccess, result.sealedRefresh); err != nil {
-		return authorization{}, nil, err
-	}
-	var stale []authorization
-	for _, previous := range replaced {
-		if previous.Binding != result.Binding {
-			stale = append(stale, previous)
-		}
-	}
-	return result, stale, tx.Commit()
+func (a *authStore) authorize(ctx context.Context, session accountSession, organization string, identity auth.HostedIdentity, tokens auth.HostedTokens, effectiveEmail string) (_ authorization, _ []authorization, resultErr error) {
+	return a.postgresAuthorize(ctx, session, organization, identity, tokens, effectiveEmail)
 }
 
 type queryer interface {
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}
-
-func activeAuthorizations(ctx context.Context, query queryer, where string, args ...any) ([]authorization, error) {
-	rows, err := query.QueryContext(ctx, "SELECT binding,organization_id,identity_json,expires_at,support,effective_email,access_token,refresh_token FROM authorizations WHERE "+where, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var result []authorization
-	for rows.Next() {
-		var item authorization
-		var encoded, expires string
-		if err := rows.Scan(&item.Binding, &item.Organization, &encoded, &expires, &item.Support, &item.EffectiveEmail, &item.sealedAccess, &item.sealedRefresh); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal([]byte(encoded), &item.Identity); err != nil {
-			return nil, err
-		}
-		result = append(result, item)
-	}
-	return result, rows.Err()
+	QueryContext(context.Context, string, ...any) (entryRows, error)
 }
 
 func (a *authStore) authorization(ctx context.Context, session accountSession, organization string) (authorization, error) {
-	items, err := activeAuthorizations(ctx, a.store.db, "session_hash = ? AND organization_id = ? AND revoked_at IS NULL", session.Hash, organization)
-	if err != nil || len(items) != 1 || !items[0].Identity.ExpiresAt.After(a.now()) {
-		return authorization{}, errNoSession
+	items, err := postgresAuthorizations(ctx, a.store.db, authorizationSelector{Kind: lookupSessionOrganization, SessionHash: session.Hash, Organization: organization})
+	if err != nil {
+		return authorization{}, err
+	}
+	if len(items) != 1 || !items[0].Identity.ExpiresAt.After(a.now()) {
+		return authorization{}, ErrNoSession
 	}
 	item := items[0]
 	if item.Support != (item.Identity.SupportActor != "") || item.Support && !strings.EqualFold(item.Identity.SupportActor, session.Email) || !item.Support && item.Identity.Subject != session.Subject {
-		return authorization{}, errNoSession
+		return authorization{}, ErrNoSession
 	}
 	return items[0], nil
 }
 
 func (a *authStore) revokeAuthorization(ctx context.Context, binding string) error {
-	_, err := a.store.db.ExecContext(ctx, "UPDATE authorizations SET revoked_at = ? WHERE binding = ? AND revoked_at IS NULL", formatTime(a.now()), binding)
+	_, err := a.store.db.ExecContext(ctx, "UPDATE platform.authorizations SET revoked_at = $1 WHERE binding = $2 AND revoked_at IS NULL", formatTime(a.now()), binding)
 	return err
 }
 
-func (a *authStore) revokeSession(ctx context.Context, hash string) ([]authorization, error) {
-	tx, err := a.store.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	items, err := activeAuthorizations(ctx, tx, "session_hash = ? AND revoked_at IS NULL", hash)
-	if err != nil {
-		return nil, err
-	}
-	now := formatTime(a.now())
-	if _, err := tx.ExecContext(ctx, "UPDATE authorizations SET revoked_at = ? WHERE session_hash = ? AND revoked_at IS NULL", now, hash); err != nil {
-		return nil, err
-	}
-	if _, err := tx.ExecContext(ctx, "UPDATE sessions SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL", now, hash); err != nil {
-		return nil, err
-	}
-	return items, tx.Commit()
+func (a *authStore) revokeSession(ctx context.Context, hash string) (_ []authorization, resultErr error) {
+	return a.postgresRevokeSession(ctx, hash, false)
 }
 
 type loginTransaction struct {
@@ -363,39 +232,23 @@ type loginTransaction struct {
 }
 
 func (a *authStore) createTransaction(ctx context.Context, hash string, transaction loginTransaction) error {
-	_, err := a.store.db.ExecContext(ctx, "INSERT INTO transactions(token_hash,transaction_id,state,verifier,organization_id,return_path,invitation_token,invitation_organization,support_actor,support_session,support_reason,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-		hash, transaction.ID, transaction.State, transaction.Verifier, transaction.Organization, transaction.ReturnPath, transaction.InvitationToken, transaction.InvitationOrganization, transaction.SupportActor, transaction.SupportSession, transaction.SupportReason, formatTime(a.now().Add(10*time.Minute)))
-	return err
+	return a.postgresLogin(ctx, hash, transaction)
 }
 
-func (a *authStore) consumeTransaction(ctx context.Context, hash, id string) (loginTransaction, error) {
-	tx, err := a.store.db.BeginTx(ctx, nil)
-	if err != nil {
-		return loginTransaction{}, err
-	}
-	defer tx.Rollback()
-	var result loginTransaction
-	var expires string
-	var consumed sql.NullString
-	err = tx.QueryRowContext(ctx, "SELECT transaction_id,state,verifier,organization_id,return_path,invitation_token,invitation_organization,support_actor,support_session,expires_at,consumed_at FROM transactions WHERE token_hash = ? AND transaction_id = ?", hash, id).
-		Scan(&result.ID, &result.State, &result.Verifier, &result.Organization, &result.ReturnPath, &result.InvitationToken, &result.InvitationOrganization, &result.SupportActor, &result.SupportSession, &expires, &consumed)
-	if err != nil || consumed.Valid {
-		return loginTransaction{}, errNoSession
-	}
-	expiry, err := parseTime(expires)
-	if err != nil || !expiry.After(a.now()) {
-		return loginTransaction{}, errNoSession
-	}
-	if _, err := tx.ExecContext(ctx, "UPDATE transactions SET consumed_at = ?, invitation_token = '' WHERE token_hash = ?", formatTime(a.now()), hash); err != nil {
-		return loginTransaction{}, err
-	}
-	return result, tx.Commit()
+func (a *authStore) consumeTransaction(ctx context.Context, hash, id string) (_ loginTransaction, resultErr error) {
+	return a.postgresConsumeLogin(ctx, hash, id)
 }
 
 func (a *authStore) audit(ctx context.Context, subject, organization, event string) error {
 	if event == "attachment_read" || event == "platform_opened" || event == "platform_users_searched" || strings.HasPrefix(event, "platform_") && strings.HasSuffix(event, "_viewed") {
 		return nil
 	}
-	_, err := a.store.db.ExecContext(ctx, "INSERT INTO audit(subject,organization_id,event,recorded_at) VALUES (?,?,?,?)", subject, organization, event, formatTime(a.now()))
+	_, err := a.store.db.ExecContext(ctx, "INSERT INTO platform.audit(subject,organization_id,event,recorded_at) VALUES ($1,$2,$3,$4)", subject, organization, event, formatTime(a.now()))
 	return err
+}
+
+func (v *sessionVerifications) reset() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.verified = make(map[string]time.Time)
 }

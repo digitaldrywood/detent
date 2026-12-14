@@ -8,25 +8,31 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/artifact"
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/auth"
-	"github.com/digitaldrywood/detent/internal/billing"
+	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/genkitbackend"
-	"github.com/digitaldrywood/detent/internal/isolation"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/attachmentstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/runner"
-	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -45,6 +51,7 @@ type browserHostedProvider struct {
 	users              map[string]auth.HostedUser
 	sequence           int
 	invitationDelivery func(context.Context, string, string) error
+	inviteBarrier      func()
 }
 
 func (p *browserHostedProvider) RevokeInvitation(ctx context.Context, id string) error {
@@ -171,9 +178,15 @@ func (p *browserHostedProvider) RevokeMembership(_ context.Context, id string) e
 
 func (p *browserHostedProvider) Invite(_ context.Context, organization, email, role, _ string) (auth.Invitation, error) {
 	p.mu.Lock()
+	barrier := p.inviteBarrier
+	p.mu.Unlock()
+	if barrier != nil {
+		barrier()
+	}
+	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.sequence++
-	invitation := auth.Invitation{ID: fmt.Sprintf("invitation_browser_%d", p.sequence), Email: email, OrganizationID: organization, State: "pending", ExpiresAt: time.Now().Add(time.Hour)}
+	invitation := auth.Invitation{ID: fmt.Sprintf("invitation_browser_%d", p.sequence), Email: email, OrganizationID: organization, State: "pending", ExpiresAt: time.Now().UTC().Truncate(time.Microsecond).Add(time.Hour)}
 	p.invitations[invitation.ID], p.inviteRoles[invitation.ID] = invitation, role
 	return invitation, nil
 }
@@ -246,6 +259,7 @@ type browserHostedFixture struct {
 	workItem       string
 	workerChat     string
 	workerItem     string
+	chatOrigin     bool
 	stop           chan struct{}
 	stopOnce       sync.Once
 }
@@ -254,6 +268,90 @@ type browserHostedFixture struct {
 // stopped. It outlasts the browser job so a long serial spec ends through
 // POST /__preview/stop, not this timer.
 const browserHostedPreviewLifetime = 20 * time.Minute
+
+func browserHostedSession(t *testing.T, service *Service, identity auth.Identity) (string, auth.Session) {
+	t.Helper()
+	if identity.Hosted.OrganizationID == service.config.Hosted.WorkOSOrganizationID {
+		token, session, err := service.hostedSessions.CreateIdentitySession(t.Context(), identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token, session
+	}
+	token, err := apikey.GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hosted := identity.Hosted
+	session := auth.Session{Email: identity.Email, Identity: hosted, ExpiresAt: hosted.ExpiresAt}
+	organization := service.accessOrganization()
+	if err := service.config.TenantRepository.WriteTenant(t.Context(), organization, corestore.Serving, func(writer tenantstore.Writer) error {
+		return writer.CreateAccessSession(t.Context(), accessstore.Session{OrganizationID: organization, Hash: apikey.HashToken(token), Email: identity.Email, Subject: hosted.Subject, ProviderOrganizationID: hosted.OrganizationID, SessionID: hosted.SessionID, IdentityCreatedAt: hosted.CreatedAt, IdentityExpiresAt: hosted.ExpiresAt, SupportActor: hosted.SupportActor, SupportReason: hosted.SupportReason, CreatedAt: service.config.Clock(), ExpiresAt: session.ExpiresAt})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return token, session
+}
+
+func hostedPostgresConfig(t *testing.T, cfg Config) Config {
+	t.Helper()
+	if cfg.Postgres != nil || cfg.TenantRepository != nil {
+		return cfg
+	}
+	if cfg.SecretKeys == nil {
+		cfg.SecretKeys = secretTestKeys(t, "1", "1")
+	}
+	admin := postgresStartupTemplate.Database(t)
+	cfg.DatabaseBackend = DatabasePostgres
+
+	defaults := startupConfig(startupConnection(t, admin, "detent_runtime_v2", ""))
+	cfg.Postgres = defaults.Postgres
+	if len(cfg.InitialAdminToken) == 0 {
+		cfg.InitialAdminToken = []byte(testHubAdminToken)
+	}
+	normalized := cfg.Normalized()
+	now := normalized.Clock()
+	store, err := openDatabase(t.Context(), normalized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository := store.postgres
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	projectRecordDatabases.Store(cfg.Postgres.Connection.Database, admin)
+	t.Cleanup(func() { projectRecordDatabases.Delete(cfg.Postgres.Connection.Database) })
+	organization := tracker.OrganizationID(cfg.Hosted.OrganizationID)
+	deployment, generation := cfg.Hosted.Deployment()
+	cursorKey := []byte(strings.Repeat("k", 32))
+	cursorEnvelope, err := cfg.SecretKeys.Seal(cursorKey, accessstore.SecretAAD(organization, "", accessstore.NativeCursorKeyKind))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := w.CreateAccessOrganization(t.Context(), accessstore.Organization{OrganizationID: organization, Name: "Example organization", Slug: "local-organization", CreatedAt: now}); err != nil {
+			return err
+		}
+		if err := w.AddAccessOrganizationSlug(t.Context(), "local-organization"); err != nil {
+			return err
+		}
+		if err := w.CreateAccessTenant(t.Context(), accessstore.Tenant{OrganizationID: organization, ProviderID: cfg.Hosted.WorkOSOrganizationID, BootstrapSubject: cfg.Hosted.BootstrapSubject, Deployment: deployment, PublicURL: cfg.Hosted.PublicURL, AllocationGeneration: generation}); err != nil {
+			return err
+		}
+		if err := w.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: organization, ID: "test_hub_admin", Name: "Example administrator", Hash: apikey.HashToken(string(cfg.InitialAdminToken)), Scope: "admin", CreatedAt: now, UpdatedAt: now, KeyScope: "admin", ProjectAccess: "all", Kind: "service"}); err != nil {
+			return err
+		}
+		if err := w.CreateHubIdentity(t.Context(), accessstore.HubIdentity{OrganizationID: organization, ID: hubapi.NewID("hub"), CursorKey: cursorKey}); err != nil {
+			return err
+		}
+		return w.StoreAccessSecret(t.Context(), accessstore.Secret{OrganizationID: organization, Kind: accessstore.NativeCursorKeyKind, Envelope: cursorEnvelope, UpdatedAt: now}, accessstore.SecretAudit{OrganizationID: organization, Kind: accessstore.NativeCursorKeyKind, Actor: "fixture", Event: "create", KeyVersion: cursorEnvelope.Version, RecordedAt: now})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
 
 func newBrowserHostedFixture(t *testing.T, allocated bool) *browserHostedFixture {
 	t.Helper()
@@ -265,7 +363,32 @@ func newBrowserHostedOrganizationFixture(t *testing.T, allocated bool, organizat
 	return newBrowserHostedFixtureServing(t, allocated, organization, true, configure...)
 }
 
+func newPostgresBrowserHostedFixture(t *testing.T, allocated bool) *browserHostedFixture {
+	t.Helper()
+	return newPostgresBrowserHostedOrganizationFixture(t, allocated, "org_browser_preview")
+}
+
+func newPostgresBrowserHostedOrganizationFixture(t *testing.T, allocated bool, organization string, configure ...func(*Config)) *browserHostedFixture {
+	t.Helper()
+	return newPostgresBrowserHostedFixtureServing(t, allocated, organization, true, configure...)
+}
+
+func newPostgresBrowserHostedFixtureServing(t *testing.T, allocated bool, organization string, listen bool, configure ...func(*Config)) *browserHostedFixture {
+	t.Helper()
+	return newBrowserHostedFixtureBackend(t, allocated, organization, listen, configure...)
+}
+
 func newBrowserHostedFixtureServing(t *testing.T, allocated bool, organization string, listen bool, configure ...func(*Config)) *browserHostedFixture {
+	t.Helper()
+	return newBrowserHostedFixtureBackend(t, allocated, organization, listen, configure...)
+}
+
+func newBrowserHostedFixtureBackend(t *testing.T, allocated bool, organization string, listen bool, configure ...func(*Config)) *browserHostedFixture {
+	t.Helper()
+	return newBrowserHostedFixtureBackendWithService(t, allocated, organization, listen, openHostedPostgresService, configure...)
+}
+
+func newBrowserHostedFixtureBackendWithService(t *testing.T, allocated bool, organization string, listen bool, open func(*testing.T, Config) *Service, configure ...func(*Config)) *browserHostedFixture {
 	t.Helper()
 	server := &httptest.Server{URL: "https://browser.example.test"}
 	base := server.URL
@@ -277,11 +400,11 @@ func newBrowserHostedFixtureServing(t *testing.T, allocated bool, organization s
 		base: base, organization: auth.Organization{ID: "org_browser_provider", ExternalID: organization, Name: "Browser organization"},
 		members: make(map[string]auth.Membership), sessions: make(map[string]auth.HostedIdentity), invitations: make(map[string]auth.Invitation), inviteRoles: make(map[string]string), authorizations: make(map[string]string), codes: make(map[string]auth.Identity),
 	}
-	legacyPlans := pilotHostedPlans()
-	cfg := Config{InitialAdminToken: []byte(testHubAdminToken), DatabasePath: filepath.Join(t.TempDir(), "hosted-browser.db"), GitHubDisabled: true, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Hosted: &HostedConfig{
+	legacyPlans := hostedplans.PilotPlans()
+	cfg := Config{Content: (&changeObjectFixture{}).call, InitialAdminToken: []byte(testHubAdminToken), Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Hosted: &hostedplans.HostedConfig{
 		Plans: &legacyPlans, OrganizationID: organization, BootstrapSubject: "user_browser_owner", PublicURL: base, Provider: provider,
 		StaffEmails: []string{"staff@example.test", "support@example.test"}, SupportActors: []string{"support@example.test"},
-		Directory: []HostedDestination{{OrganizationID: organization, WorkOSOrganizationID: "org_browser_provider", PublicURL: base}},
+		Directory: []hostedplans.HostedDestination{{OrganizationID: organization, WorkOSOrganizationID: "org_browser_provider", PublicURL: base}},
 	}}
 	if allocated {
 		cfg.Hosted.WorkOSOrganizationID = provider.organization.ID
@@ -289,23 +412,13 @@ func newBrowserHostedFixtureServing(t *testing.T, allocated bool, organization s
 	for _, apply := range configure {
 		apply(&cfg)
 	}
-	seedHubDatabaseTemplate(t, cfg.DatabasePath)
-	service, err := Open(t.Context(), cfg)
-	if err != nil {
-		if listen {
-			server.Close()
-		}
-		t.Fatal(err)
-	}
+	service := open(t, cfg)
 	fixture := &browserHostedFixture{service: service, server: server, provider: provider, cookies: make(map[string]*http.Cookie), stop: make(chan struct{})}
 	accounts := make(map[string]auth.Identity)
 	t.Cleanup(func() {
 		if listen {
 			fixture.server.CloseClientConnections()
 			fixture.server.Close()
-		}
-		if err := fixture.service.CloseContext(context.WithoutCancel(t.Context())); err != nil {
-			t.Error(err)
 		}
 	})
 	for _, account := range []struct {
@@ -321,7 +434,7 @@ func newBrowserHostedFixtureServing(t *testing.T, allocated bool, organization s
 		{name: "revoked", user: "user_browser_viewer", email: "viewer@example.test"},
 		{name: "expired", user: "user_browser_viewer", email: "viewer@example.test"},
 	} {
-		organization := ""
+		organization := service.config.Hosted.WorkOSOrganizationID
 		if allocated && (account.role != "" || account.support != "" || account.name == "revoked" || account.name == "expired") {
 			organization = provider.organization.ID
 		}
@@ -350,9 +463,12 @@ func newBrowserHostedFixtureServing(t *testing.T, allocated bool, organization s
 				t.Fatal(err)
 			}
 		}
-		token, session, err := service.hostedSessions.CreateIdentitySession(t.Context(), identity)
-		if err != nil {
-			t.Fatal(err)
+		token, session := browserHostedSession(t, service, identity)
+		if account.name == "wrong-organization" {
+			verified, err := service.hostedSessions.Authenticate(t.Context(), token)
+			if err != nil || verified.Identity == nil || verified.Identity.OrganizationID != organization {
+				t.Fatalf("foreign organization session identity=%+v error=%v", verified.Identity, err)
+			}
 		}
 		fixture.cookies[account.name] = &http.Cookie{Name: hostedCookie, Value: token, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, Expires: session.ExpiresAt}
 		if account.name == "revoked" {
@@ -403,6 +519,38 @@ func newBrowserHostedFixtureServing(t *testing.T, allocated bool, organization s
 		fixture.stopOnce.Do(func() { close(fixture.stop) })
 		w.WriteHeader(http.StatusNoContent)
 	})
+	mux.HandleFunc("POST /__preview/attachments", func(w http.ResponseWriter, r *http.Request) {
+		var metadata attachment.Metadata
+		if err := json.NewDecoder(r.Body).Decode(&metadata); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if metadata.SHA256 == "" {
+			metadata.SHA256 = strings.TrimPrefix(artifact.Digest([]byte(metadata.ID)), "sha256:")
+		}
+		if metadata.CreatedAt.IsZero() {
+			metadata.CreatedAt = service.config.Clock().UTC()
+		}
+		if err := service.config.TenantRepository.WriteTenant(r.Context(), service.accessOrganization(), corestore.Serving, func(tx tenantstore.Writer) error {
+			if metadata.Uploader == "" {
+				members, err := tx.AccessMembers(r.Context(), "", 20)
+				if err != nil {
+					return err
+				}
+				for _, member := range members {
+					if member.UserID == accounts["owner"].Subject && member.PrincipalID != "" {
+						metadata.Uploader = member.PrincipalID
+						break
+					}
+				}
+			}
+			return tx.CreateAttachment(r.Context(), attachmentstore.Record{OrganizationID: service.accessOrganization(), Kind: "attachment", Metadata: metadata})
+		}); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+	})
 	mux.HandleFunc("GET /__preview/invitations", func(w http.ResponseWriter, _ *http.Request) {
 		provider.mu.Lock()
 		defer provider.mu.Unlock()
@@ -430,7 +578,9 @@ func newBrowserHostedFixtureServing(t *testing.T, allocated bool, organization s
 		}
 		provider.invitations[invitation.ID] = invitation
 		provider.mu.Unlock()
-		if _, err := service.database.db.ExecContext(r.Context(), "INSERT INTO hosted_invitations(id,email,organization_id,role,created_at) VALUES (?,?,?,?,?)", invitation.ID, invited.Email, service.config.Hosted.OrganizationID, "member", formatHubTime(time.Now())); err != nil {
+		if err := service.config.TenantRepository.WriteTenant(r.Context(), service.accessOrganization(), corestore.Serving, func(w tenantstore.Writer) error {
+			return w.CreateAccessInvitation(r.Context(), accessstore.Invitation{OrganizationID: service.accessOrganization(), ID: invitation.ID, Email: invited.Email, Role: "member", CreatedAt: service.config.Clock(), ExpiresAt: invitation.ExpiresAt})
+		}); err != nil {
 			t.Error(err)
 			w.WriteHeader(http.StatusInternalServerError)
 			return
@@ -509,9 +659,18 @@ func (f *browserHostedFixture) createProject(t *testing.T, name string) string {
 		t.Fatal("project form returned an invalid project location")
 	}
 	seedNativeFixturePolicy(t, f.service, f.service.config.Hosted.OrganizationID+"/"+project)
-	if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE projects SET duplicate_challenge=0 WHERE id=?", project); err != nil {
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), tracker.OrganizationID(f.service.config.Hosted.OrganizationID), corestore.Serving, func(w tenantstore.Writer) error {
+		record, err := w.ProjectRecord(t.Context(), tracker.ProjectID(project))
+		if err != nil {
+			return err
+		}
+		record.Settings.DuplicateChallenge = false
+		_, err = w.UpdateProjectRecord(t.Context(), record)
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
+
 	return project
 }
 
@@ -523,8 +682,8 @@ func browserHostedStatus(t *testing.T, response *httptest.ResponseRecorder, stat
 }
 
 func TestHostedBrowserHTTPPages(t *testing.T) {
-	useAppClientFS(t, appClientBundle())
-	f := newBrowserHostedFixture(t, true)
+	t.Parallel()
+	f := newBrowserHostedOrganizationFixture(t, true, "org_browser_preview", withAppClientFS(appClientBundle()))
 	tests := []struct {
 		name, account, path, contains, excludes string
 		status                                  int
@@ -602,10 +761,15 @@ func TestHostedBrowserFirstOrganization(t *testing.T) {
 	response = f.form(t, "owner", "/organization/create", url.Values{"name": {"New browser organization"}})
 	browserHostedStatus(t, response, http.StatusSeeOther)
 	var organization, role string
-	if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT provider_id FROM hosted_tenant").Scan(&organization); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.service.database.db.QueryRowContext(t.Context(), "SELECT role FROM hosted_members WHERE user_id = 'user_browser_owner'").Scan(&role); err != nil {
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(r tenantstore.Reader) error {
+		tenant, err := r.AccessTenant(t.Context())
+		if err != nil {
+			return err
+		}
+		member, err := r.AccessMember(t.Context(), "user_browser_owner")
+		organization, role = tenant.ProviderID, member.Role
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if organization != "org_browser_provider" || role != "owner" || response.Header().Get("Location") != "/auth/oidc/start" {
@@ -707,18 +871,17 @@ func TestHostedBrowserProviderAccountSelection(t *testing.T) {
 	}
 }
 
-const browserHostedOwnerEmail = "owner@example.test"
-
 func browserPreviewConfig(cfg *Config) {
+	cfg.Content = (&changeObjectFixture{}).call
 	if os.Getenv("DETENT_HOSTED_BROWSER_RUNNER_CAPACITY") != "" {
-		plans := pilotHostedPlans()
+		plans := hostedplans.PilotPlans()
 		plan := plans.Plans[0]
 		plan.ID = "browser_capacity"
 		plan.Allowances["concurrent_work"] = 16
-		plans.Plans, plans.Base = []HostedPlan{plan}, plan.PlanReference
+		plans.Plans, plans.Base = []hostedplans.HostedPlan{plan}, plan.PlanReference
 		cfg.Hosted.Plans = &plans
 	}
-	cfg.Conversation = &ConversationConfig{Enabled: true, Backend: newFakeCoordinatorBackend(), Model: genkitbackend.Model, ReasoningEffort: "low"}
+	cfg.Conversation = &ConversationConfig{Enabled: true, Backend: newFakeCoordinatorBackend(), Model: genkitbackend.Model, ReasoningEffort: "low", ArchiveContents: &conversationContentFixture{}}
 	cfg.Usage = &UsageConfig{Currency: "USD", Prices: map[string]UsagePrice{
 		"gpt-6-astra":   {Input: 1.25, CachedInput: 0.125, Output: 10},
 		"claude-opus-5": {Input: 5, CachedInput: 0.5, Output: 25},
@@ -733,11 +896,6 @@ func (f *browserHostedFixture) seedPreview(t *testing.T) {
 		if _, err := f.provider.CreateMembership(t.Context(), user.ID, f.provider.organization.ID, "member"); err != nil {
 			t.Fatal(err)
 		}
-	}
-	for _, project := range []string{f.project, f.privateProject} {
-		f.api(t, "owner", http.MethodPut, browserHostedOrganizationBase+"/members/membership_user_browser_owner/grants", map[string]any{
-			"idempotency_key": "preview-owner-runner-" + project, "project_id": project, "write": true, "runner": true,
-		}, http.StatusOK)
 	}
 	f.seedConversation(t)
 }
@@ -778,28 +936,87 @@ func (f *browserHostedFixture) seedConversation(t *testing.T) {
 	f.api(t, "owner", http.MethodPost, base+"/conversations/"+f.conversation+"/commands", map[string]any{
 		"key": "browser-preview-message", "kind": "message", "text": "Why does the lease lapse under load?",
 	}, http.StatusOK)
-	if os.Getenv("DETENT_HOSTED_BROWSER_CHAT_ORIGIN") == "" {
+	if !f.chatOrigin && os.Getenv("DETENT_HOSTED_BROWSER_CHAT_ORIGIN") == "" {
 		return
 	}
 	var issue tracker.NativeIssue
 	browserHostedDecode(t, f.api(t, "owner", http.MethodPost, base+"/work-items", tracker.CreateIssue{Body: nativeContractTestBody,
 		Mutation: tracker.Mutation{IdempotencyKey: "browser-worker-issue"}, Title: "Runner session isolation", State: "Todo",
 	}, http.StatusOK), &issue)
-	store := f.service.conversations.store
-	owner, err := store.readConversationByID(t.Context(), f.service.database.db, f.conversation)
-	if err != nil {
+	var owner, existing conversationstore.Conversation
+	principal := ""
+	found := false
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.service.accessOrganization(), corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		owner, err = r.Conversation(t.Context(), tracker.ProjectID(f.project), f.conversation)
+		if err != nil {
+			return err
+		}
+		principal = owner.OwnerPrincipalID
+		if issue.Actor.PrincipalID != "" {
+			actor, err := r.AccessCredential(t.Context(), issue.Actor.PrincipalID)
+			if err == nil {
+				principal = actor.ID
+			} else if !errors.Is(err, corestore.ErrNotFound) {
+				return err
+			}
+		}
+		existing, err = r.ConversationByWorkItem(t.Context(), owner.ProjectID, string(issue.WorkItemID))
+		found = err == nil
+		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+			return err
+		}
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
-	tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-	if err != nil {
+	if found {
+		f.workerChat, f.workerItem = existing.ID, existing.WorkItemID
+		return
+	}
+	now := f.service.config.Clock().UTC().Truncate(time.Microsecond)
+	worker := conversationRecord{
+		ID: conversation.NewConversationID(), OrganizationID: owner.OrganizationID, ProjectID: owner.ProjectID,
+		OwnerPrincipalID: principal, Title: deriveConversationTitle(issue.Title), Origin: conversationOriginWorker,
+		Visibility: conversation.VisibilityShared, Status: conversation.StatusActive, WorkItemID: string(issue.WorkItemID), LinkedAt: &now,
+		Execution:   conversation.Execution{Status: conversation.ExecutionWaitingForRunner, UpdatedAt: now},
+		Preferences: conversation.DefaultPreferences(), Revision: 1, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := validateConversationRecord(&worker); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = tx.Rollback() })
-	worker, err := f.service.conversations.ensureWorkerConversation(t.Context(), tx, nativeScope{organization: owner.OrganizationID, project: owner.ProjectID, credential: apiCredential{ID: owner.OwnerPrincipalID}}, string(issue.WorkItemID), f.service.config.now())
-	if err != nil {
-		t.Fatal(err)
+	ctx := prepareTestConversationRecord(t, f.service.conversations.Store, worker)
+	prepared, _ := ctx.Value(conversationContentsKey{}).(preparedConversationContents)
+	if len(prepared) != 1 {
+		t.Fatalf("worker conversation content objects=%d, want 1", len(prepared))
 	}
-	if err := f.service.database.commit(t.Context(), tx); err != nil {
+	for _, reference := range prepared {
+		worker.ContentID = contentArchiveID(string(owner.OrganizationID), reference)
+	}
+	if err := f.service.config.TenantRepository.WriteTenant(ctx, owner.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := w.LockWorkItemProject(ctx, owner.ProjectID); err != nil {
+			return err
+		}
+		if _, err := w.LockWorkItem(ctx, owner.ProjectID, issue.WorkItemID); err != nil {
+			return err
+		}
+		existing, err := w.ConversationByWorkItem(ctx, owner.ProjectID, string(issue.WorkItemID))
+		if err == nil {
+			worker = conversationRecordFromStore(existing)
+			return nil
+		}
+		if !errors.Is(err, corestore.ErrNotFound) {
+			return err
+		}
+		if err := registerPreparedConversationObjects(ctx, w, owner.OrganizationID, prepared, now); err != nil {
+			return err
+		}
+		stored, err := w.CreateConversation(ctx, conversationRecordToStore(worker))
+		if err == nil {
+			worker = conversationRecordFromStore(stored)
+		}
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	f.workerChat, f.workerItem = worker.ID, worker.WorkItemID
@@ -830,8 +1047,14 @@ func (f *browserHostedFixture) sessionRefreshHandler(t *testing.T, next http.Han
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if _, err := f.service.database.db.ExecContext(r.Context(), "UPDATE hosted_sessions SET expires_at = ? WHERE token_hash = ?", formatHubTime(time.Now().Add(-time.Second)), apikey.HashToken(cookie.Value)); err != nil {
+			result, err := hostedPostgresAdmin(t, f.service).ExecContext(r.Context(), "UPDATE hosted_sessions SET expires_at=$1 WHERE organization_id=$2 AND token_hash=$3", f.service.config.Clock().Add(-time.Second), f.service.accessOrganization(), apikey.HashToken(cookie.Value))
+			if err != nil {
 				t.Error(err)
+				http.Error(w, "session expiry failed", http.StatusInternalServerError)
+				return
+			}
+			if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+				t.Errorf("session expiry rows=%d, want 1: %v", changed, err)
 				http.Error(w, "session expiry failed", http.StatusInternalServerError)
 				return
 			}
@@ -862,6 +1085,7 @@ func (f *browserHostedFixture) sessionRefreshHandler(t *testing.T, next http.Han
 func TestHostedBrowserPreviewSeed(t *testing.T) {
 	t.Parallel()
 	f := newBrowserHostedOrganizationFixture(t, true, "org_browser_preview", browserPreviewConfig)
+	f.chatOrigin = true
 
 	f.seedPreview(t)
 	if os.Getenv("DETENT_HOSTED_BROWSER_ISSUE_ASK") != "" {
@@ -883,6 +1107,7 @@ func TestHostedBrowserPreviewSeed(t *testing.T) {
 		{name: "owner lists project conversations", account: "owner", path: base + "/conversations", status: http.StatusOK, contains: f.conversation},
 		{name: "viewer reads the shared transcript", account: "viewer", path: base + "/conversations/" + f.conversation, status: http.StatusOK, contains: "Why does the lease lapse under load?"},
 		{name: "viewer lists the shared conversation", account: "viewer", path: base + "/conversations", status: http.StatusOK, contains: f.conversation},
+		{name: "owner reads the worker conversation", account: "owner", path: base + "/conversations/" + f.workerChat, status: http.StatusOK, contains: f.workerItem},
 		{name: "viewer reads the linked work item", account: "viewer", path: base + "/work-items/" + f.workItem, status: http.StatusOK, contains: "Renew the lease"},
 		{name: "owner reads runner updates", account: "owner", path: "/app/updates", status: http.StatusOK, contains: `"runners":[]`},
 	}
@@ -893,245 +1118,6 @@ func TestHostedBrowserPreviewSeed(t *testing.T) {
 				t.Errorf("response missing %q: %s", tt.contains, response.Body.String())
 			}
 		})
-	}
-}
-
-func TestHostedBrowserPreview(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
-	if os.Getenv("DETENT_HOSTED_BROWSER_PREVIEW") == "" {
-		t.Skip("set DETENT_HOSTED_BROWSER_PREVIEW=1 to run the isolated browser preview")
-	}
-	f := newBrowserHostedOrganizationFixture(t, true, "org_browser_preview", browserPreviewConfig)
-	f.server.Config.Handler = f.sessionRefreshHandler(t, f.server.Config.Handler)
-	if os.Getenv("DETENT_HOSTED_BROWSER_SPRITES") != "" {
-		f.service.config.SecretKeys = secretTestKeys(t, "1", "1")
-		f.service.config.SpritesHTTPClient = &http.Client{Transport: spritesTestTransport(func(request *http.Request) (*http.Response, error) {
-			if request.Header.Get("Authorization") != "Bearer "+spritesSecretSentinel {
-				return spritesTestResponse("", http.StatusUnauthorized), nil
-			}
-			return spritesTestResponse(`{"sprites":[]}`, http.StatusOK), nil
-		})}
-	}
-	f.seedPreview(t)
-	if os.Getenv("DETENT_HOSTED_BROWSER_BOARD_DEFAULTS") != "" {
-		f.seedBoardDefaults(t)
-	}
-	if os.Getenv("DETENT_HOSTED_BROWSER_GITHUB_TRIAGE") != "" {
-		f.seedGitHubTriage(t)
-	}
-	if os.Getenv("DETENT_HOSTED_BROWSER_WORKFLOW_REVISIONS") != "" {
-		f.seedWorkflowRevisions(t, f.project)
-		f.seedWorkflowRevisions(t, f.privateProject)
-	}
-	if os.Getenv("DETENT_HOSTED_BROWSER_ISSUE_ASK") != "" {
-		f.seedIssueAsk(t)
-	}
-	if os.Getenv("DETENT_HOSTED_BROWSER_CHAT_ACTIONS") != "" {
-		f.seedCoordinatorActions(t)
-	}
-	if os.Getenv("DETENT_HOSTED_BROWSER_CHAT_WORKFLOW") != "" {
-		f.seedCoordinatorWorkflow(t)
-	}
-	if os.Getenv("DETENT_HOSTED_BROWSER_CAPACITY") != "" {
-		plans := capacityHostedPlans()
-		if err := f.service.database.configureHostedPlans(t.Context(), &HostedConfig{Plans: &plans}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE hosted_plan_assignments SET base_id='starter',base_version=1"); err != nil {
-			t.Fatal(err)
-		}
-		provider := &hostedBillingProvider{snapshot: billing.Snapshot{Status: "free"}}
-		cfg := f.service.config.Hosted
-		cfg.Billing = &HostedBillingConfig{Mode: billing.ModeTest, AccountID: "acct_fixture", CustomerID: "cus_fixture", PortalConfigurationID: "bpc_fixture", WebhookSecret: []byte("whsec_fixture_browser_capacity"), GraceSeconds: 3600, ReconcileSeconds: 60, Provider: provider}
-		for _, id := range []string{"starter", "growth", "scale"} {
-			cfg.Billing.Prices = append(cfg.Billing.Prices, HostedBillingPrice{PriceID: "price_" + id + "_test", Label: id, Plan: PlanReference{ID: id, Version: 1}})
-		}
-		if err := f.service.database.configureHostedBilling(t.Context(), cfg); err != nil {
-			t.Fatal(err)
-		}
-		done := make(chan struct{})
-		close(done)
-		f.service.billing = &hostedBillingWorker{service: f.service, cancel: func() {}, done: done}
-	}
-	if os.Getenv("DETENT_HOSTED_BROWSER_AI_CREDITS") != "" {
-		plans := hostedTestPlans(t, f.service, map[string]int64{"projects": 2})
-		base := &hostedBillingProvider{snapshot: billing.Snapshot{Status: "free"}}
-		cfg := f.service.config.Hosted
-		cfg.Plans = &plans
-		cfg.Billing = &HostedBillingConfig{AccountID: "acct_fixture", CustomerID: "cus_fixture", PortalConfigurationID: "bpc_fixture", WebhookSecret: []byte("whsec_fixture_credits_browser"), GraceSeconds: 3600, ReconcileSeconds: 60, Provider: base, Prices: []HostedBillingPrice{{PriceID: "price_fixture", Label: "Extended pilot", Plan: plans.Plans[1].PlanReference}}}
-		configureTestCredits(t, f, base)
-		if _, err := f.service.database.db.ExecContext(t.Context(), "UPDATE ai_credit_accounts SET balance_micros=1250000,payment_method='pm_credit',failure='automatic payment failed; update the saved payment method'"); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO ai_credit_transactions(organization_id,mode,source,amount_micros,kind,recorded_at) VALUES('org_browser_preview','test','fixture-purchase',1250000,'purchase',?)", f.service.config.now().UnixMicro()); err != nil {
-			t.Fatal(err)
-		}
-		done := make(chan struct{})
-		close(done)
-		f.service.billing = &hostedBillingWorker{service: f.service, cancel: func() {}, done: done}
-	}
-
-	if os.Getenv("DETENT_HOSTED_BROWSER_CHAT_USAGE") != "" {
-		err := f.service.database.RecordConversationUsage(t.Context(), ConversationUsage{OrganizationID: "org_browser_preview", ProjectID: tracker.ProjectID(f.project), ConversationID: f.conversation, TurnID: "preview-chat-usage", Provider: "openai", Model: "gpt-6-luna", Tokens: runner.AgentTokenCounts{InputTokens: 1_000_000, CachedInputTokens: 400_000, OutputTokens: 100_000, ReasoningOutputTokens: 30_000}})
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	var problemRunner runnerauth.Binding
-	var problemCredential string
-	type capacityRunner struct {
-		runnerauth.Binding
-		Credential string `json:"credential"`
-	}
-	var capacityRunners []capacityRunner
-	if os.Getenv("DETENT_HOSTED_BROWSER_RUNNER") != "" {
-		base := browserHostedOrganizationBase
-		for _, project := range []string{f.project, f.privateProject} {
-			f.api(t, "owner", http.MethodPut, base+"/members/membership_user_browser_owner/grants", map[string]any{
-				"project_id": project, "write": true, "runner": true, "idempotency_key": "preview-runner-" + project,
-			}, http.StatusOK)
-		}
-		names := []string{"Settings runner"}
-		if os.Getenv("DETENT_HOSTED_BROWSER_RUNNER_CAPACITY") != "" {
-			names = append(names, "Second settings runner")
-		}
-		if os.Getenv("DETENT_HOSTED_BROWSER_RUNNER_PROBLEMS") != "" {
-			names = append(names, "Healthy runner")
-		}
-		for _, name := range names {
-			binding := runnerauth.NewBinding()
-			request := runnerauth.EnrollmentRequest{Binding: binding, ProjectIDs: []tracker.ProjectID{tracker.ProjectID(f.project), tracker.ProjectID(f.privateProject)}, Operations: []string{runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat}, TTLSeconds: 900}
-			response := f.api(t, "owner", http.MethodPost, base+"/runner-enrollments", request, http.StatusCreated)
-			var enrollment runnerauth.Enrollment
-			decodeHubResponse(t, response, &enrollment)
-			credential, err := apikey.GenerateToken()
-			if err != nil {
-				t.Fatal(err)
-			}
-			redemption := runnerauth.Redemption{BackendIsolation: isolation.Report{"test": {isolation.Sandbox, isolation.NativeTrusted}}, Binding: binding, Credential: credential, Hostname: "test-host", DisplayName: name, Capacity: 2, Version: "test", OS: "linux", Architecture: "arm64"}
-			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, base+"/runner-enrollments/redeem", enrollment.Token, redemption), http.StatusCreated)
-			if os.Getenv("DETENT_HOSTED_BROWSER_RUNNER_CAPACITY") != "" {
-				capacityRunners = append(capacityRunners, capacityRunner{Binding: binding, Credential: credential})
-				stored := f.api(t, "owner", http.MethodGet, base+"/runners/"+binding.RunnerID+"/routing", nil, http.StatusOK)
-				var routing runnerauth.Runner
-				decodeHubResponse(t, stored, &routing)
-				f.api(t, "owner", http.MethodPut, base+"/machines/"+string(binding.MachineID)+"/routing", runnerauth.HostChange{ExpectedRevision: routing.HostRevision, DisplayName: name, Capacity: 8}, http.StatusOK)
-				provider := capacityReport(f.service.config.now())
-				provider.MaxConcurrent = 8
-				heartbeat := map[string]any{"display_name": name, "capacity": 2, "version": "test", "backend_isolation": redemption.BackendIsolation, "provider_reports": []any{provider}, "capacity_configuration": runnerauth.CapacityConfig{Revision: strings.Repeat("a", 64), LocalLimit: 2, ClientLimit: 2, RuntimeLimit: 2, Manageable: true, ObservedAt: f.service.config.now()}}
-				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, base+"/projects/"+f.project+"/machines/"+string(binding.MachineID)+"/heartbeat", credential, heartbeat), http.StatusOK)
-			}
-			if name == "Settings runner" && os.Getenv("DETENT_HOSTED_BROWSER_RUNNER_PROBLEMS") != "" {
-				problemRunner, problemCredential = binding, credential
-				problem := runnerauth.NewProblem("backend_missing")
-				problem.Subject = "codex"
-				problem.Message = "not signed in"
-				problem.FixHint = "Sign in on this runner, then wait for its next heartbeat."
-				problem.Check = "codex login status"
-				problem.ErrorOutput = "exit status 1: Not logged in"
-				problem.FixCommand = "codex login --device-auth"
-				heartbeat := map[string]any{"display_name": name, "capacity": 2, "version": "test", "backend_isolation": redemption.BackendIsolation, "problems": []runnerauth.Problem{problem}}
-				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, base+"/projects/"+f.project+"/machines/"+string(binding.MachineID)+"/heartbeat", credential, heartbeat), http.StatusOK)
-			}
-		}
-	}
-	var restartURL string
-	if os.Getenv("DETENT_HOSTED_BROWSER_RESTART") != "" {
-		controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodPost {
-				w.WriteHeader(http.StatusMethodNotAllowed)
-				return
-			}
-			if r.URL.Path == "/block" {
-				backend := f.service.conversations.config.Backend.(*fakeCoordinatorBackend)
-				backend.setRun(blockingRun(make(chan struct{}), "Working before restart"))
-				w.WriteHeader(http.StatusNoContent)
-				return
-			}
-			cfg := f.service.config
-			handler := f.server.Config.Handler
-			address := f.server.Listener.Addr().String()
-			ctx := testenv.WaitContext(t, r.Context())
-			if err := f.shutdownForRestart(ctx); err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			cfg.Conversation.Backend = newFakeCoordinatorBackend()
-			service, err := Open(t.Context(), cfg)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			f.service = service
-			var lc net.ListenConfig
-			listener, err := lc.Listen(r.Context(), "tcp", address)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			server := httptest.NewUnstartedServer(handler)
-			_ = server.Listener.Close()
-			server.Listener = listener
-			f.server = server
-			server.Start()
-			w.WriteHeader(http.StatusNoContent)
-		}))
-		t.Cleanup(controller.Close)
-		restartURL = controller.URL
-	}
-	accounts := make(map[string]string, len(f.cookies))
-	for account := range f.cookies {
-		accounts[account] = f.server.URL + "/__preview/account/" + account
-	}
-	fixture := struct {
-		URL               string             `json:"url"`
-		Login             string             `json:"login"`
-		Organization      string             `json:"organization"`
-		Project           string             `json:"project"`
-		PrivateProject    string             `json:"private_project"`
-		Chat              string             `json:"chat"`
-		ProjectID         string             `json:"project_id"`
-		Conversation      string             `json:"conversation"`
-		WorkItem          string             `json:"work_item"`
-		WorkerChat        string             `json:"worker_conversation"`
-		WorkerItem        string             `json:"worker_work_item"`
-		OwnerEmail        string             `json:"owner_email"`
-		Accounts          map[string]string  `json:"accounts"`
-		Stop              string             `json:"stop"`
-		Restart           string             `json:"restart,omitempty"`
-		Expires           time.Time          `json:"expires"`
-		ProblemRunner     runnerauth.Binding `json:"problem_runner"`
-		ProblemCredential string             `json:"problem_credential,omitempty"`
-		CapacityRunners   []capacityRunner   `json:"capacity_runners,omitempty"`
-		PolicyID          string             `json:"policy_id"`
-	}{
-		URL: f.server.URL, Login: f.server.URL + "/login", Organization: f.server.URL + "/organization",
-		Project: f.server.URL + "/projects/" + f.project, PrivateProject: f.server.URL + "/projects/" + f.privateProject,
-		Chat: f.server.URL + "/chat", ProjectID: f.project, Conversation: f.conversation, WorkItem: f.workItem,
-		WorkerChat: f.workerChat, WorkerItem: f.workerItem,
-		OwnerEmail: browserHostedOwnerEmail, Accounts: accounts, Stop: f.server.URL + "/__preview/stop", Expires: time.Now().Add(browserHostedPreviewLifetime),
-		ProblemRunner: problemRunner, ProblemCredential: problemCredential, Restart: restartURL,
-		CapacityRunners: capacityRunners, PolicyID: hubTestPolicy().ID,
-	}
-	encoded, err := json.MarshalIndent(fixture, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(t.TempDir(), "hosted-browser-preview.json")
-	if err := os.WriteFile(path, encoded, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("Hosted browser fixture: %s", path)
-	t.Logf("Hosted browser URL: %s", f.server.URL)
-	timer := time.NewTimer(browserHostedPreviewLifetime)
-	defer timer.Stop()
-	select {
-	case <-f.stop:
-	case <-timer.C:
-	case <-t.Context().Done():
 	}
 }
 
@@ -1168,10 +1154,8 @@ func (w browserShutdownFrameWriter) Flush() {
 }
 
 func TestHostedBrowserPreviewRestartDrainsStreams(t *testing.T) {
-	heartbeat := conversationStreamHeartbeat
-	conversationStreamHeartbeat = time.Millisecond
-	t.Cleanup(func() { conversationStreamHeartbeat = heartbeat })
-	f := newBrowserHostedOrganizationFixture(t, true, "org_browser_preview", browserPreviewConfig)
+	t.Parallel()
+	f := newBrowserHostedOrganizationFixture(t, true, "org_browser_preview", browserPreviewConfig, func(cfg *Config) { cfg.Deps().ConversationStreamHeartbeat = time.Millisecond })
 	f.seedConversation(t)
 	draining := make(chan struct{})
 	f.server.Config.RegisterOnShutdown(func() { close(draining) })
@@ -1281,53 +1265,74 @@ func (p *browserHostedProvider) HasUser(_ context.Context, email string) (bool, 
 	return p.emails[email], nil
 }
 
-func (f *browserHostedFixture) seedBoardDefaults(t *testing.T) {
+func (f *browserHostedFixture) seedIssueAsk(t *testing.T) {
 	t.Helper()
-	now := f.service.config.now()
-	states := []tracker.NativeState{
-		{Name: "Backlog", Transitions: []string{"Todo"}},
-		{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}},
-		{Name: "In Progress", Dispatchable: true, Transitions: []string{"Done"}},
-		{Name: "Rework", Dispatchable: true, Transitions: []string{"In Progress"}},
-		{Name: "Merging", Transitions: []string{"Done"}},
-		{Name: "Blocked", Transitions: []string{"Todo"}},
-		{Name: "Human Review", Transitions: []string{"Todo"}},
-		{Name: "Triage", Transitions: []string{"Todo"}},
-		{Name: "Done", Terminal: true},
-		{Name: "Cancelled", Terminal: true},
+	next := f.server.Config.Handler
+	f.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+		next.ServeHTTP(w, r)
+	})
+	base := browserHostedOrganizationBase + "/projects/" + f.project + "/work-items/" + f.workItem
+	var issue tracker.NativeIssue
+	browserHostedDecode(t, f.api(t, "owner", http.MethodGet, base, nil, http.StatusOK), &issue)
+	if issue.State == "Todo" {
+		browserHostedDecode(t, f.api(t, "owner", http.MethodPost, base+"/workflow", tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "ask-in-progress"}, ExpectedRevision: issue.Revision, State: "In Progress", Reason: "user_requested"}, http.StatusOK), &issue)
 	}
-	for _, project := range []string{f.project, f.privateProject} {
-		scope := nativeScope{organization: tracker.OrganizationID(f.service.config.Hosted.OrganizationID), project: tracker.ProjectID(project)}
-		tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := applyNativeProjectStates(t.Context(), tx, scope, states, now); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.service.database.commit(t.Context(), tx); err != nil {
-			t.Fatal(err)
-		}
-		seedArchiveIssues(t, f.service, scope, 130, "Backlog")
-		for _, seed := range []struct {
-			state string
-			age   time.Duration
-		}{
-			{"Done", 30 * time.Minute}, {"Done", 5 * time.Hour}, {"Done", 60 * time.Hour}, {"Cancelled", 30 * time.Minute},
-		} {
-			issue := seedArchiveIssues(t, f.service, scope, 1, seed.state)[0]
-			tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := appendNativeHistory(t.Context(), tx, scope, string(issue.WorkItemID), "workflow.transitioned", tracker.CollaborationData{FromState: "Todo", ToState: seed.state}, now.Add(-seed.age)); err != nil {
-				t.Fatal(err)
-			}
-			if err := f.service.database.commit(t.Context(), tx); err != nil {
-				t.Fatal(err)
-			}
-		}
+	if issue.State != "Blocked" {
+		browserHostedDecode(t, f.api(t, "owner", http.MethodPost, base+"/workflow", tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "ask-blocked"}, ExpectedRevision: issue.Revision, State: "Blocked", Reason: "user_requested"}, http.StatusOK), &issue)
 	}
-	drainTestNativeClosedTimes(t, f.service)
 	drainTestNativeBoard(t, f.service)
+	backend := f.service.conversations.Config.Backend.(*fakeCoordinatorBackend)
+	backend.setRun(func(ctx context.Context, turn int, handle runner.AgentToolHandler, update runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
+		request := backend.request(t, turn-1)
+		if !strings.Contains(request.Prompt, "<issue_context>") {
+			return runner.AgentTurnResult{}, update(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: "This is a project-wide chat."})
+		}
+		if !strings.Contains(request.Prompt, f.workItem) {
+			return runner.AgentTurnResult{}, errors.New("issue subject missing")
+		}
+		prompt, _, _ := strings.Cut(request.Prompt, "\n\n## Available skills")
+		if strings.HasSuffix(prompt, "Use the split-issue skill to break this issue into smaller issues that can each land on their own. Wire up the dependencies so independent pieces can run in parallel, and show me the whole split as one proposal so I can confirm it once.") {
+			result, err := f.proposeBrowserIssueSplit(ctx, handle, false, false, "Blocked")
+			if err != nil {
+				return runner.AgentTurnResult{}, err
+			}
+			if !result.Success {
+				return runner.AgentTurnResult{}, errors.New(result.Content)
+			}
+			return runner.AgentTurnResult{}, update(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: fmt.Sprintf("All 3 children will be created in Blocked, matching #%d.", issue.Number)})
+		}
+		if strings.HasSuffix(prompt, "Post answer as comment") {
+			raw, err := json.Marshal(map[string]string{"work_item_id": f.workItem, "body": "The issue was blocked for the recorded reason: user_requested."})
+			if err != nil {
+				return runner.AgentTurnResult{}, err
+			}
+			result, err := handle(ctx, runner.AgentToolCall{Name: "add_comment", Arguments: raw})
+			if err != nil {
+				return runner.AgentTurnResult{}, err
+			}
+			if !result.Success {
+				return runner.AgentTurnResult{}, errors.New(result.Content)
+			}
+			return runner.AgentTurnResult{}, update(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: "Review the comment and approve it to post."})
+		}
+		result, err := handle(ctx, runner.AgentToolCall{Name: "read_issue_history", Arguments: json.RawMessage(`{"section":"work_history","limit":200}`)})
+		if err != nil {
+			return runner.AgentTurnResult{}, err
+		}
+		if !result.Success {
+			return runner.AgentTurnResult{}, errors.New(result.Content)
+		}
+		var records operatortool.WorkReadResult[tracker.Page[tracker.CollaborationEvent]]
+		if err := json.Unmarshal([]byte(result.Content), &records); err != nil {
+			return runner.AgentTurnResult{}, err
+		}
+		for _, event := range records.Data.Items {
+			if event.Type == "workflow.transitioned" && event.Data.ToState == "Blocked" {
+				text := fmt.Sprintf("The issue is Blocked because the lane history records **%s**. [Lane history · %s](#issue-history-%s)", event.Data.Reason, event.RecordedAt.Format(time.RFC3339), event.ID)
+				return runner.AgentTurnResult{}, update(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: text})
+			}
+		}
+		return runner.AgentTurnResult{}, errors.New("blocked history not found")
+	})
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
@@ -16,9 +17,18 @@ import (
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
+	"github.com/digitaldrywood/detent/internal/runner/dispatchctl"
+	"github.com/digitaldrywood/detent/internal/runner/internal/runobserve"
+	"github.com/digitaldrywood/detent/internal/runner/prompt"
+	"github.com/digitaldrywood/detent/internal/runner/runprogress"
+	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
+	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/selector"
+	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -35,22 +45,26 @@ const (
 	FinalStateMergeRevoked             = "merge_revoked"
 	FinalStateLaneRevoked              = "lane_revoked"
 	FinalStateCIUnavailable            = "ci_unavailable"
+	FinalStateSessionDurationExceeded  = "session_duration_exceeded"
+	FinalStateTurnLimitExceeded        = "turn_limit_exceeded"
+	FinalStateNoProgress               = "no_progress"
 	FinalStateMergeDurationExceeded    = "merge_duration_exceeded"
 	FinalStateNeedsHumanAttention      = "needs_human_attention"
 	TokenCeilingSourceAbsolute         = "max_session_tokens"
 	TokenCeilingSourceContextWindow    = "max_session_context_multiplier"
 
-	RunModeImplement = "implement"
-	RunModePlan      = "plan"
-	RunModeMerge     = "merge"
-	RunModeRoutine   = "routine"
-	RunModeTriage    = "triage"
+	RunModeImplement = runworkspace.RunModeImplement
+	RunModePlan      = runworkspace.RunModePlan
+	RunModeMerge     = runworkspace.RunModeMerge
+	RunModeRoutine   = runworkspace.RunModeRoutine
+	RunModeTriage    = runworkspace.RunModeTriage
 
 	RunOutputMergeFastPathClean       = "merge_fast_path_clean"
 	RunOutputMergeFastPathCheckedHead = "merge_fast_path_checked_head"
 	RunOutputMergeFallbackDeferred    = "merge_fallback_deferred"
 	RunOutputMergeFallbackResolved    = "merge_fallback_resolved"
 	RunOutputMergeFallbackRework      = "merge_fallback_rework"
+	RunOutputPlanApprovalWait         = "plan_approval_wait"
 	RunOutputNativeLanded             = "native_landed"
 	RunOutputNativeLandingRefused     = "native_landing_refused"
 )
@@ -60,6 +74,7 @@ var (
 	ErrSessionBudgetProjectionExceeded = errors.New("session budget projection exceeded")
 	ErrSessionMemoryCeilingExceeded    = errors.New("session memory ceiling exceeded")
 	ErrTurnDurationExceeded            = errors.New("agent turn duration exceeded")
+	ErrSessionTurnLimitExceeded        = errors.New("agent session turn limit exceeded")
 	ErrSessionDurationExceeded         = errors.New("agent session duration exceeded")
 	ErrOperatorStopped                 = errors.New("operator stopped run")
 	ErrMergeRevoked                    = errors.New("merge eligibility revoked")
@@ -69,10 +84,13 @@ var (
 	ErrMergeWorkerDurationExceeded     = errors.New("merge worker duration exceeded")
 	ErrModelPermitUnavailable          = errors.New("provider model permit unavailable")
 	ErrAgentTurnCleanup                = errors.New("agent turn cleanup failed")
-	ErrWorkerProcessReap               = errors.New("worker process reap failed")
+	ErrWorkerProcessReap               = runworkspace.ErrWorkerProcessReap
+	ErrProviderSessionUnretired        = fmt.Errorf("provider session still retiring: %w", ErrWorkerProcessReap)
 	ErrWorkspacePreparation            = errors.New("workspace preparation failed")
 	ErrWorkspaceBranchHeld             = errors.New("workspace branch held by worktree")
 	ErrAgentResumeUnsupported          = errors.New("agent backend does not support resume verification")
+	ErrAgentResumeUnavailable          = errors.New("agent resume session unavailable")
+	ErrReadOnlyUnsupported             = errors.New("backend cannot enforce read-only execution")
 	ErrDeliverableRecoveryExhausted    = errors.New("deliverable recovery exhausted")
 	ErrSubscriptionAuthRequired        = errors.New("ChatGPT subscription authentication is required")
 	ErrSecurityAuditToolUse            = errors.New("security audit attempted to use a tool")
@@ -110,93 +128,9 @@ type WorkspaceBranchHoldInspector interface {
 	InspectWorkspaceBranchHold(context.Context, connector.Issue) (WorkspaceBranchHold, error)
 }
 
-type DeliverableCommandError struct {
-	OperationClass string
-	Operation      string
-	Arguments      string
-	ItemID         string
-	Command        string
-	Status         string
-	ExitCode       *int
-	Message        string
-	Body           string
-	ApprovalDenied bool
-	TargetRef      *DeliverableTargetRefEvidence
-}
-
-type DeliverableTargetRefEvidence struct {
-	Remote                     string `json:"remote"`
-	Ref                        string `json:"ref"`
-	InitialRemoteHeadSHA       string `json:"initial_remote_head_sha,omitempty"`
-	PostCommandLocalHeadSHA    string `json:"post_command_local_head_sha,omitempty"`
-	PostCommandRemoteHeadSHA   string `json:"post_command_remote_head_sha,omitempty"`
-	FinalLocalHeadSHA          string `json:"final_local_head_sha,omitempty"`
-	FinalRemoteHeadSHA         string `json:"final_remote_head_sha,omitempty"`
-	InitialRemoteRefExists     bool   `json:"initial_remote_ref_exists"`
-	PostCommandRemoteRefExists bool   `json:"post_command_remote_ref_exists"`
-	FinalRemoteRefExists       bool   `json:"final_remote_ref_exists"`
-	InitialObserved            bool   `json:"initial_observed"`
-	PostCommandObserved        bool   `json:"post_command_observed"`
-	FinalObserved              bool   `json:"final_observed"`
-	AdvancedToLocalHead        bool   `json:"advanced_to_local_head"`
-	CheckError                 string `json:"check_error,omitempty"`
-}
-
-type DeliverableCommandEvidence struct {
-	ItemID         string                        `json:"item_id,omitempty"`
-	OperationClass string                        `json:"operation_class"`
-	Operation      string                        `json:"operation"`
-	Command        string                        `json:"command,omitempty"`
-	Status         string                        `json:"status,omitempty"`
-	ExitCode       *int                          `json:"exit_code,omitempty"`
-	Outcome        string                        `json:"outcome"`
-	ApprovalDenied bool                          `json:"approval_denied,omitempty"`
-	TargetRef      *DeliverableTargetRefEvidence `json:"target_ref,omitempty"`
-}
-
-func (e *DeliverableCommandError) Error() string {
-	if e == nil {
-		return "deliverable command failed: no error detail returned"
-	}
-	operation := strings.TrimSpace(e.Operation)
-	if operation == "" {
-		operation = "unknown"
-	}
-	parts := []string{"deliverable command failed (" + operation + ")"}
-	if status := strings.TrimSpace(e.Status); status != "" {
-		parts = append(parts, "status="+status)
-	}
-	if arguments := strings.TrimSpace(e.Arguments); arguments != "" && !strings.EqualFold(arguments, "null") {
-		parts = append(parts, "arguments="+arguments)
-	}
-	if e.ExitCode != nil {
-		parts = append(parts, fmt.Sprintf("exit_code=%d", *e.ExitCode))
-	}
-	if message := strings.TrimSpace(e.Message); message != "" && !strings.EqualFold(message, "null") {
-		parts = append(parts, "message="+message)
-	}
-	if body := strings.TrimSpace(e.Body); body != "" && !strings.EqualFold(body, "null") && body != strings.TrimSpace(e.Message) {
-		parts = append(parts, "response="+body)
-	}
-	if len(parts) == 1 {
-		parts = append(parts, "detail=no error detail returned")
-	}
-	return strings.Join(parts, ": ")
-}
-
-func (e *DeliverableCommandError) BackendErrorBody() string {
-	if e == nil {
-		return ""
-	}
-	return strings.TrimSpace(e.Body)
-}
-
-func (e *DeliverableCommandError) BackendErrorMessage() string {
-	if e == nil {
-		return ""
-	}
-	return strings.TrimSpace(e.Message)
-}
+type DeliverableCommandError = runprogress.DeliverableCommandError
+type DeliverableTargetRefEvidence = runprogress.DeliverableTargetRefEvidence
+type DeliverableCommandEvidence = runprogress.DeliverableCommandEvidence
 
 type DeliverableRecoveryError struct {
 	Branch string
@@ -237,29 +171,12 @@ type WorkerHostChecker interface {
 }
 
 type BlockedRecoveryInspector interface {
-	BlockedRecoverySnapshot(context.Context, RunRequest) BlockedRecoverySnapshot
+	BlockedRecoveryWorkspace(context.Context, RunRequest) (present, changed bool)
+	BlockedRecoveryConfigFingerprint() string
 }
 
 type GitHubRESTBudgetProber interface {
 	ProbeGitHubRESTBudget(context.Context, connector.Issue) (telemetry.RESTBudget, bool, error)
-}
-
-type BlockedRecoverySnapshot struct {
-	ConfigFingerprint              string
-	ToolingFingerprint             string
-	BaseFingerprint                string
-	HeadSHA                        string
-	WorkspaceFingerprint           string
-	WorkspaceStatus                string
-	WorkspacePresent               bool
-	WorkspaceFiles                 int
-	UnpushedCommits                int
-	UnpushedCommitRefs             []string
-	TrackedPaths                   []string
-	UntrackedPaths                 []string
-	CommitsNotInPullRequest        []string
-	PullRequestComparisonAvailable bool
-	Health                         string
 }
 
 type Validator interface {
@@ -334,6 +251,7 @@ type AgentTool struct {
 	Name        string
 	Description string
 	InputSchema json.RawMessage
+	Concurrent  bool
 }
 
 type AgentToolCall struct {
@@ -353,17 +271,23 @@ type AgentResumeVerifier interface {
 	VerifyResume(context.Context, AgentProcessRequest, AgentResume) error
 }
 
-type AgentModelCatalogProvider interface {
-	ListModels(context.Context, AgentProcessRequest) ([]AgentModel, error)
-}
+type AgentModelCatalogProvider = agentselect.ModelCatalogProvider[AgentProcessRequest]
 
 type AgentBillingProvider interface {
 	BillingBasis(context.Context, AgentProcessRequest) (string, error)
 }
 
-type AgentDefaultModelProvider interface {
-	DefaultModel(context.Context, AgentProcessRequest) (string, error)
+type AgentAccountInfo struct {
+	Billing      string
+	AccountLabel string
+	AccountKnown bool
 }
+
+type AgentAccountProvider interface {
+	AccountInfo(context.Context, AgentProcessRequest) (AgentAccountInfo, error)
+}
+
+type AgentDefaultModelProvider = agentselect.DefaultModelProvider[AgentProcessRequest]
 
 type AgentProcessRequest struct {
 	Workspace   string
@@ -371,15 +295,10 @@ type AgentProcessRequest struct {
 	Environment procgroup.Environment
 }
 
-type AgentModel struct {
-	ID                        string
-	Model                     string
-	Default                   bool
-	Upgrade                   string
-	SupportedReasoningEfforts []string
-}
+type AgentModel = agentselect.AgentModel
 
 type AgentTurnRequest struct {
+	acknowledgeProcess  func(context.Context, procgroup.Identity, string) error
 	ExtraNetworkDomains []string
 	AllowLocalBinding   bool
 	// ConversationControl, when set, connects a live conversation to the turn on
@@ -396,6 +315,9 @@ type AgentTurnRequest struct {
 	SupplementalTools       bool
 	ReadOnly                bool
 	TextOnly                bool
+	IsolatedTools           bool
+	DisableMCP              bool
+	ToolBudget              *AgentToolBudget
 	RequireSubscriptionAuth bool
 	Model                   string
 	ModelProvider           string
@@ -412,7 +334,7 @@ type AgentTurnRequest struct {
 	Environment             procgroup.Environment
 	MaxRSSBytes             uint64
 	RSSPollInterval         time.Duration
-	workerGitHub            workerGitHubPolicy
+	workerGitHub            workergithub.Policy
 	processRSS              func(context.Context, procgroup.Identity) (uint64, error)
 	reserveScratch          func(context.Context, string) error
 }
@@ -423,6 +345,7 @@ type AgentResume struct {
 }
 
 type AgentTurnResult struct {
+	workerScratchPath  string
 	ReportedCostMicros *int64
 	CostSource         string
 	ThreadID           string
@@ -440,6 +363,13 @@ func NewAgentTurnCleanupError(err error) error {
 		return nil
 	}
 	return &AgentTurnCleanupError{Err: err}
+}
+
+func NewAgentProcessCleanupError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return NewAgentTurnCleanupError(errors.Join(ErrWorkerProcessReap, err))
 }
 
 func (e *AgentTurnCleanupError) Error() string {
@@ -500,6 +430,7 @@ type AgentUpdate struct {
 	ThreadID            string
 	TurnID              string
 	AuxiliaryTurn       bool
+	NonActivity         bool
 	ProviderSessionID   string
 	ItemID              string
 	Tool                string
@@ -519,24 +450,8 @@ type AgentUpdate struct {
 	RSSCeilingBytes     uint64
 }
 
-type AgentTokenUsage struct {
-	InputTokens           int64
-	CachedInputTokens     int64
-	OutputTokens          int64
-	ReasoningOutputTokens int64
-	TotalTokens           int64
-	ThreadTotal           *AgentTokenCounts
-	Last                  *AgentTokenCounts
-	ModelContextWindow    *int64
-}
-
-type AgentTokenCounts struct {
-	InputTokens           int64
-	CachedInputTokens     int64
-	OutputTokens          int64
-	ReasoningOutputTokens int64
-	TotalTokens           int64
-}
+type AgentTokenUsage = runobserve.AgentTokenUsage
+type AgentTokenCounts = runobserve.AgentTokenCounts
 
 type SessionTokenCeilingError struct {
 	TotalTokens        int64
@@ -619,14 +534,29 @@ func (e *agentDurationLimitError) Is(target error) bool {
 	return target == e.limit || target == context.DeadlineExceeded
 }
 
+func (e *agentDurationLimitError) Unwrap() error {
+	if errors.Is(e.limit, ErrTurnDurationExceeded) {
+		return &sessiontimeout.Error{Kind: sessiontimeout.TurnDeadline, Limit: e.duration}
+	}
+	return nil
+}
+
+type sourceArtifactSpool struct {
+	chunks    int
+	directory string
+}
+
 type RunRequest struct {
-	workspacePrepared bool
-	workspaceBackend  workspace.Backend
-	LandingBatch      *workspace.LandingBatchTicket `json:"-"`
+	activeWorkspacePath *atomic.Pointer[string]
+	AttemptWorkspace    workspace.AttemptWorkspace               `json:",omitzero"`
+	PrepareRun          func(context.Context, *RunRequest) error `json:"-"`
+	workspaceBackend    workspace.Backend
+	RetainItemWorkspace bool
 	// DeferExecutionFinish leaves terminal publication with the claim owner so
 	// native collaboration and lane writes finish under the execution lease.
 	DeferExecutionFinish     bool
 	NativeReviewContinuation *NativeReviewContinuation
+	NativeLandingRework      *tracker.NativeChangeReference
 	TriageContext            string
 
 	// ProviderReports supplies the scheduling snapshot; dispatch never starts an agent.
@@ -648,8 +578,11 @@ type RunRequest struct {
 	RecoveryAttemptID         int64 // Existing operator retry intent; automatic host spillover has none.
 	ResumeState               store.AgentResumeState
 	SelectorContext           selector.Context
-	OnUsageUpdate             UsageUpdateHandler            `json:"-"`
-	OnActivityUpdate          AgentActivityUpdateHandler    `json:"-"`
+	OnUsageUpdate             UsageUpdateHandler         `json:"-"`
+	OnActivityUpdate          AgentActivityUpdateHandler `json:"-"`
+	observationPeer           *SSHPeer
+	turnUsageUpdate           func(UsageUpdate, bool) error
+	artifactSpool             *sourceArtifactSpool
 	OnOverrideRejected        AgentOverrideRejectionHandler `json:"-"`
 	ProgressProbe             SessionProgressProbe          `json:"-"`
 	CheckpointValidate        func(context.Context) error   `json:"-"`
@@ -661,21 +594,26 @@ type RunRequest struct {
 	MergePrecheck             *MergePrecheck
 	MergeRefreshHeadSHA       string
 	ForgeRetry                *ForgeRetry
-	sessionBrake              *sessionBrakeController
 	activityProfile           *activityRecorder
 	workerGitHubActor         connector.IssueActor
 	deliverableRecoveryBranch string
 	sessionTurnOffset         int
 	sessionTokenOffset        int64
+	sessionUsageTurn          int
+	sessionPriorTokens        TokenTotals
+	resumedThreadBaseline     *AgentTokenCounts
 	retainCheckpoint          bool
 	finalizeNativeWork        bool
 	reviewOnly                bool
 	repairResume              bool
-	checkpointRefs            *checkpointRefs
 	executionCancellation     func() error
-	attemptDiffSource         AttemptDiffSource
+	attemptDiffBase           string
 	validationEvidenceSource  AttemptDiffSource
-	reviewSource              func(context.Context, *RunResult) (string, error)
+	reviewSource              func(context.Context, *RunResult, *retainedReviewWorkspace) (string, error)
+	retainedReview            *retainedReviewWorkspace
+	phaseReceipts             bool
+	phaseContinuation         *tracker.NativePhaseContinuation
+	publishedPhaseSource      *workspace.PhaseSource
 }
 
 type NativeReviewContinuation struct {
@@ -705,62 +643,31 @@ type MergePrecheck struct {
 	HeadChanged          bool
 }
 
-type RoutineRequest struct {
-	Name     string
-	Schedule string
-	Prompt   string
-}
+type RoutineRequest = prompt.RoutineRequest
 
-type AdmissionRequest struct {
-	Schedule        string
-	TargetState     string
-	CriteriaSection string
-	CriteriaText    string
-	Dimensions      []AdmissionDimension
-	EffortSection   string
-	EffortText      string
-	AllowedEfforts  []string
-	Candidates      []AdmissionCandidate
-}
+type AdmissionRequest = prompt.AdmissionRequest
 
-type AdmissionDimension struct {
-	Name string `json:"name"`
-	Text string `json:"text"`
-}
+type AdmissionDimension = prompt.AdmissionDimension
 
-type AdmissionCandidate struct {
-	Dependencies *AdmissionDependencies `json:"dependencies,omitempty"`
-	ID           string                 `json:"id"`
-	Identifier   string                 `json:"identifier"`
-	Title        string                 `json:"title"`
-	Description  string                 `json:"description"`
-	State        string                 `json:"state"`
-	AuthorID     string                 `json:"author_id,omitempty"`
-	Labels       []string               `json:"labels,omitempty"`
-}
+type AdmissionCandidate = prompt.AdmissionCandidate
 
-type AdmissionDependencies struct {
-	ObservedAt time.Time             `json:"observed_at"`
-	Readiness  string                `json:"readiness"`
-	Ready      bool                  `json:"ready"`
-	References []AdmissionDependency `json:"references"`
-}
+type AdmissionDependencies = prompt.AdmissionDependencies
 
-type AdmissionDependency struct {
-	Identifier       string `json:"identifier"`
-	State            string `json:"state,omitempty"`
-	Closed           bool   `json:"closed"`
-	PullRequestState string `json:"pull_request_state,omitempty"`
-	Ready            bool   `json:"ready"`
-	Error            string `json:"error,omitempty"`
-}
+type AdmissionDependency = prompt.AdmissionDependency
 
 type AgentOverrideRejectionHandler func([]AgentOverrideRejection) error
 
-type AgentOverrideRejection struct {
-	Field  string
-	Value  string
-	Reason string
+type AgentOverrideRejection = agentselect.AgentOverrideRejection
+
+type IssueConfigurationError = agentselect.IssueConfigurationError
+
+func (req RunRequest) selectionRequest() agentselect.SelectionRequest {
+	return agentselect.SelectionRequest{
+		Issue:       req.Issue,
+		Execution:   req.Execution,
+		Resume:      req.RetryMode == RetryModeResume,
+		ResumeState: req.ResumeState,
+	}
 }
 
 type RetryMode string
@@ -770,12 +677,22 @@ const (
 	RetryModeResume RetryMode = "resume"
 )
 
+type retainedReviewWorkspace struct {
+	backend    workspace.Backend
+	info       workspace.Info
+	issue      workspace.Issue
+	validation *gate.CommandResult
+	message    string
+}
+
 type ValidatorRequest struct {
+	retainedReview       *retainedReviewWorkspace
 	usageExecution       Execution
-	source               ChangeSourceExecution
-	workspacePrepared    bool
+	observationPeer      *SSHPeer
+	complete             func(context.Context, gate.ValidatorResult, *sessionmodel.Finalization) (gate.ValidatorResult, error)
 	SecurityAudit        *NativeSecurityAuditEvidence
 	Discussion           NativeReviewDiscussion
+	EvidenceContinuation *tracker.NativeAttemptEvidenceCursor
 	Evidence             []tracker.NativeEvidence
 	Commands             []gate.CommandResult
 	implementationReview bool
@@ -791,12 +708,16 @@ type ValidatorRequest struct {
 }
 
 type SecurityAuditRequest struct {
+	landing         bool
 	usageExecution  Execution
+	workAttemptID   int64
+	generation      uint64
 	complete        func(context.Context, SecurityAuditExecution) error
 	evidence        ValidationEvidenceExecution
 	OnUsageUpdate   UsageUpdateHandler
 	Issue           connector.Issue
 	Snapshot        securityaudit.Snapshot
+	WorkspacePath   string
 	StartedAt       time.Time
 	SelectorContext selector.Context
 }
@@ -817,6 +738,8 @@ type SecurityAuditExecution struct {
 }
 
 type RunResult struct {
+	retainedReview             *retainedReviewWorkspace
+	sourceReviewed             bool
 	BillingMode                string
 	ReportedCostMicros         *int64
 	CostSource                 string
@@ -842,7 +765,6 @@ type RunResult struct {
 	BudgetRefusal              *BudgetRefusal
 	PullRequestUpdated         bool
 	PullRequestHeadPushed      bool
-	CITriggerLabelReapplied    bool
 	ForgeWriteCompleted        bool
 	DeliverableCommands        []DeliverableCommandEvidence
 	WorkspaceBranch            string
@@ -864,40 +786,41 @@ type RunResult struct {
 	budgetProjection           *dispatchBudgetProjection
 	terminalFailure            *tracker.NativeTerminalFailure
 	reusedDispositionAttemptID string
-	landingCleanup             func(context.Context) error
 }
 
 // NativeLandingTarget is the reviewed version a landing run puts on the
 // base branch: the Change Request, the version, its head, and the merge
 // method the approved policy names.
 type NativeLandingTarget struct {
-	ConflictFiles      []string
-	ReviewDispositions []tracker.ReviewDisposition
-	ReviewPending      bool
-	SourceMergeSHA     string
-	BaseRef            string
-	BaseSHA            string
-	SecurityAudit      bool
-	Validation         *gate.CommandResult
-	RebaseRequired     bool
-	MergeResolution    bool
-	CI                 *tracker.NativeLandingCIReceipt
-	SourceIssues       []tracker.ExternalReference
-	External           *tracker.ChangeExternalReference
-	ChangeID           string
-	VersionID          string
-	HeadSHA            string
-	Method             string
-	Repository         string
-	GitHubPullRequest  bool
-	Title              string
-	Number             int64
+	PublicationRepository string
+	ConflictFiles         []string
+	ReviewDispositions    []tracker.ReviewDisposition
+	ReviewPending         bool
+	SourceMergeSHA        string
+	BaseRef               string
+	BaseSHA               string
+	SecurityAudit         bool
+	Validation            *gate.CommandResult
+	RebaseRequired        bool
+	MergeResolution       bool
+	CI                    *tracker.NativeLandingCIReceipt
+	SourceIssues          []tracker.ExternalReference
+	External              *tracker.ChangeExternalReference
+	ChangeID              string
+	VersionID             string
+	HeadSHA               string
+	Method                string
+	Repository            string
+	GitHubPullRequest     bool
+	Title                 string
+	Number                int64
 }
 
 // NativeLanding reports a landing run's outcome. A landed version names the
 // commit the base branch advanced to; a refused one carries the refusal kind
 // and the reason, and the base branch is unchanged.
 type NativeLanding struct {
+	Incorporation   *tracker.LandingIncorporation
 	ConflictFiles   []string
 	SecurityAudit   *tracker.SecurityAuditReview
 	Pipeline        []gate.PipelineTiming `json:"pipeline,omitempty"`
@@ -919,16 +842,27 @@ type NativeLanding struct {
 	Method          string
 	RefusalKind     string
 	Refusal         string
+
+	WorkspaceRetired bool
 }
 
 func (l NativeLanding) RequiresRework() bool {
-	return !l.Landed && (l.CI != nil && l.CI.State == "failure" || l.GateFailed || l.RefusalKind == workspace.LandRefusalConflict || l.RefusalKind == workspace.LandRefusalHeadMoved || l.RefusalKind == workspace.LandRefusalProtected && workspace.ReviewConversationsRefusal(l.Refusal))
+	if l.Landed {
+		return false
+	}
+	switch l.RefusalKind {
+	case workspace.LandRefusalConflict, workspace.LandRefusalHeadMoved, workspace.LandRefusalChecksFailed, workspace.LandRefusalHook, workspace.LandRefusalSecurityAudit:
+		return true
+	}
+	return l.CI != nil && l.CI.State == "failure" || l.GateFailed ||
+		l.RefusalKind == workspace.LandRefusalProtected && workspace.ReviewConversationsRefusal(l.Refusal)
 }
 
 // NativeChange describes a successful hub-native work run's change. A hub
 // native item has no pull request; the runner opens the Change Request under
 // the run's lease and reports it here, and the orchestrator moves the item.
 type NativeChange struct {
+	NoChange                   *tracker.NativeNoChangeCompletion
 	MergeResolution            bool
 	ReusedDispositionAttemptID string
 	SecurityAudit              *tracker.SecurityAuditReview
@@ -995,6 +929,7 @@ type AgentActivityUpdate struct {
 }
 
 type UsageUpdate struct {
+	ProviderThreadID      string `json:",omitempty"`
 	LastCommand           string
 	DetentSessionID       int64
 	SessionID             string
@@ -1037,26 +972,7 @@ type BudgetRefusal struct {
 	RefusedAt        time.Time
 }
 
-type DiffStats struct {
-	FilesChanged                   int
-	AddedLines                     int
-	RemovedLines                   int
-	UnpushedCommits                int
-	UnpushedCommitRefs             []string
-	TrackedPaths                   []string
-	UntrackedPaths                 []string
-	CommitsNotInPullRequest        []string
-	PullRequestComparisonAvailable bool
-	RecoveryStateExpected          bool
-	RecoveryStateAvailable         bool
-	CommitsAhead                   int
-	RemoteBranchExists             bool
-	DeliveryStateChecked           bool
-	TreeSHA                        string
-	HeadSHA                        string
-	Fingerprint                    string
-	Status                         string
-}
+type DiffStats = runobserve.DiffStats
 
 type TokenTotals struct {
 	InputTokens           int64
@@ -1069,14 +985,61 @@ type TokenTotals struct {
 	RuntimeSeconds        float64
 }
 
-type PriorAttempt struct {
-	Source    string
-	Reason    string
-	Validator gate.ValidatorResult
-}
+type PriorAttempt = prompt.PriorAttempt
 
 type FakeRunner struct{}
 
 func (FakeRunner) Run(context.Context, RunRequest) (RunResult, error) {
 	return RunResult{FinalState: FinalStateCompleted}, nil
 }
+
+type (
+	DispatchPacer                 = dispatchctl.DispatchPacer
+	StartupDispatchPacerConfig    = dispatchctl.StartupDispatchPacerConfig
+	StartupDispatchPacer          = dispatchctl.StartupDispatchPacer
+	Route                         = dispatchctl.Route
+	RouteSelection                = dispatchctl.RouteSelection
+	Router                        = dispatchctl.Router
+	admissionWorkspaceLeakTracker = dispatchctl.AdmissionWorkspaceLeakTracker
+	startupObservation            = dispatchctl.StartupObservation
+	startupCensus                 = dispatchctl.StartupCensus
+)
+
+const (
+	RoleCode          = dispatchctl.RoleCode
+	RolePlan          = dispatchctl.RolePlan
+	RoleRework        = dispatchctl.RoleRework
+	RoleMerge         = dispatchctl.RoleMerge
+	RoleRoutine       = dispatchctl.RoleRoutine
+	RoleReview        = dispatchctl.RoleReview
+	RoleValidator     = dispatchctl.RoleValidator
+	RoleSecurityAudit = dispatchctl.RoleSecurityAudit
+)
+
+var (
+	ErrMissingAgentRoutes   = dispatchctl.ErrMissingAgentRoutes
+	ErrNoMatchingRoute      = dispatchctl.ErrNoMatchingRoute
+	CatalogErrorDiagnostic  = agentselect.CatalogErrorDiagnostic
+	NewStartupDispatchPacer = dispatchctl.NewStartupDispatchPacer
+	NewRouter               = dispatchctl.NewRouter
+	SpriteSocketPresent     = dispatchctl.SpriteSocketPresent
+	HoldSpriteTask          = dispatchctl.HoldSpriteTask
+	spriteSocketPresent     = dispatchctl.SpriteSocketPresent
+	holdSpriteTask          = dispatchctl.HoldSpriteTask
+	issueFieldValue         = dispatchctl.IssueFieldValue
+	removePathWithRetry     = dispatchctl.RemovePathWithRetry
+	waitForPathRemovalRetry = dispatchctl.WaitForPathRemovalRetry
+
+	ErrWorkerGitHubSharedReserve       = workergithub.ErrSharedReserve
+	ErrWorkerGitHubRESTReserved        = workergithub.ErrRESTReserved
+	ErrWorkerGitHubBudgetMonitor       = workergithub.ErrBudgetMonitor
+	ErrWorkerGitHubTokenResolution     = workergithub.ErrTokenResolution
+	AsWorkerGitHubTokenResolutionError = workergithub.AsTokenResolutionError
+	AsWorkerGitHubBudgetMonitorError   = workergithub.AsBudgetMonitorError
+	PrepareSSHSource                   = workergithub.PrepareSSHSource
+)
+
+type (
+	WorkerGitHubTokenResolutionError = workergithub.TokenResolutionError
+	WorkerGitHubBudgetMonitorError   = workergithub.BudgetMonitorError
+)

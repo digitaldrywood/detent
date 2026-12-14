@@ -2,8 +2,11 @@ package artifact
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
+	"fmt"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"slices"
@@ -41,6 +44,7 @@ func NewHTTPServer(service *Service, authorizer Authorizer) (*HTTPServer, error)
 	h.echo.Use(h.boundary)
 	h.echo.GET("/healthz", func(c echo.Context) error { return c.NoContent(http.StatusNoContent) })
 	h.echo.POST("/v1/uploads", h.reserve)
+	h.echo.GET("/v1/uploads/:artifact/objects", h.objects)
 	h.echo.PUT("/v1/uploads/:artifact/parts", h.append)
 	h.echo.POST("/v1/uploads/:artifact/finalize", h.finalize)
 	h.echo.GET("/v1/artifacts/:artifact/manifests/:revision", h.manifest)
@@ -113,7 +117,7 @@ func (h *HTTPServer) upload(c echo.Context) (Upload, error) {
 	if err != nil {
 		return Upload{}, err
 	}
-	u, err := h.service.loadUpload(c.Request().Context(), c.Param("artifact"))
+	u, err := h.service.Upload(c.Request().Context(), c.Param("artifact"))
 	if err != nil {
 		return Upload{}, ErrDenied
 	}
@@ -121,6 +125,18 @@ func (h *HTTPServer) upload(c echo.Context) (Upload, error) {
 		return Upload{}, err
 	}
 	return u, nil
+}
+
+func (h *HTTPServer) objects(c echo.Context) error {
+	u, err := h.upload(c)
+	if err != nil {
+		return err
+	}
+	objects, err := h.service.Objects(c.Request().Context(), u.ArtifactID)
+	if err != nil {
+		return err
+	}
+	return c.JSON(http.StatusOK, objects)
 }
 
 func (h *HTTPServer) append(c echo.Context) error {
@@ -145,13 +161,19 @@ func (h *HTTPServer) finalize(c echo.Context) error {
 		return err
 	}
 	var request struct {
-		State   string   `json:"state"`
-		Capture *Capture `json:"capture,omitempty"`
+		State   string          `json:"state"`
+		Capture *Capture        `json:"capture,omitempty"`
+		Prefix  *FinalizePrefix `json:"prefix,omitempty"`
 	}
 	if err := Decode(c.Request().Body, &request, MaxManifestBytes); err != nil {
 		return err
 	}
-	ref, err := h.service.Finalize(c.Request().Context(), u.ArtifactID, request.State, request.Capture)
+	var ref Reference
+	if request.Prefix != nil {
+		ref, err = h.service.FinalizeWithPrefix(c.Request().Context(), u.ArtifactID, request.State, request.Capture, *request.Prefix)
+	} else {
+		ref, err = h.service.Finalize(c.Request().Context(), u.ArtifactID, request.State, request.Capture)
+	}
 	if err != nil {
 		return err
 	}
@@ -167,11 +189,11 @@ func (h *HTTPServer) read(c echo.Context) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	var projectID string
-	if err := h.service.catalog.db.QueryRowContext(c.Request().Context(), "SELECT project_id FROM uploads WHERE id=?", c.Param("artifact")).Scan(&projectID); err != nil {
+	upload, err := h.service.Upload(c.Request().Context(), c.Param("artifact"))
+	if err != nil {
 		return 0, ErrDenied
 	}
-	if err := h.authorizer.Read(c.Request().Context(), ReadAuthorization{ProjectID: projectID, Token: token, ArtifactID: c.Param("artifact"), Revision: revision}); err != nil {
+	if err := h.authorizer.Read(c.Request().Context(), ReadAuthorization{ProjectID: upload.ProjectID, Token: token, ArtifactID: c.Param("artifact"), Revision: revision}); err != nil {
 		return 0, err
 	}
 	return revision, nil
@@ -221,10 +243,14 @@ func (h *HTTPServer) failure(c echo.Context, err error) error {
 }
 
 func (h *HTTPServer) Serve(ctx context.Context, listener net.Listener, publisher Publisher) error {
+	jitter, err := rand.Int(rand.Reader, big.NewInt(int64(10*time.Second)))
+	if err != nil {
+		return fmt.Errorf("choose maintenance interval: %w", err)
+	}
 	server := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 45 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	finished := make(chan error, 1)
 	go func() { finished <- server.Serve(listener) }()
-	ticker := time.NewTicker(10 * time.Second)
+	ticker := time.NewTicker(5*time.Second + time.Duration(jitter.Int64()))
 	defer ticker.Stop()
 	for {
 		select {
@@ -234,13 +260,7 @@ func (h *HTTPServer) Serve(ctx context.Context, listener net.Listener, publisher
 			}
 			return err
 		case <-ticker.C:
-			maintenanceCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			err := h.service.Maintain(maintenanceCtx)
-			err = errors.Join(err, h.service.ReportHostedUsage(maintenanceCtx))
-			if err == nil && publisher != nil {
-				err = h.service.PublishPending(maintenanceCtx, publisher)
-			}
-			cancel()
+			err := h.maintain(ctx, publisher)
 			if err != nil && ctx.Err() == nil {
 				slog.Warn("artifact maintenance or publication deferred")
 				continue
@@ -259,4 +279,22 @@ func (h *HTTPServer) Serve(ctx context.Context, listener net.Listener, publisher
 			return errors.Join(err, serveErr)
 		}
 	}
+}
+
+func (h *HTTPServer) maintain(ctx context.Context, publisher Publisher) error {
+	operations := []func(context.Context) error{h.service.Maintain, h.service.ReportHostedUsage}
+	if publisher != nil {
+		operations = append(operations, func(ctx context.Context) error { return h.service.PublishPending(ctx, publisher) })
+	}
+	var failures []error
+	for _, operation := range operations {
+		operationCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		err := operation(operationCtx)
+		cancel()
+		failures = append(failures, err)
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return errors.Join(failures...)
 }

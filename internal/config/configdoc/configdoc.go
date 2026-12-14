@@ -290,7 +290,6 @@ func expandable(typ reflect.Type) bool {
 		path == "github.com/digitaldrywood/detent/internal/connector" ||
 		path == "github.com/digitaldrywood/detent/internal/gate" ||
 		path == "github.com/digitaldrywood/detent/internal/issuefiling" ||
-		path == "github.com/digitaldrywood/detent/internal/scheduleowner" ||
 		path == "github.com/digitaldrywood/detent/internal/selector"
 }
 
@@ -486,6 +485,7 @@ func optionDefault(path string) (string, string) {
 		{"Claude Code", claude},
 		{"Pi", (config.AgentBackend{Kind: config.AgentBackendPiAgent}).PiAgentOptions()},
 		{"OpenCode", (config.AgentBackend{Kind: config.AgentBackendOpenCode}).OpenCodeOptions()},
+		{"Antigravity", (config.AgentBackend{Kind: config.AgentBackendAntigravity}).AntigravityOptions()},
 	}
 	descriptions := make([]string, 0, len(variants))
 	names := make([]string, 0, len(variants))
@@ -860,7 +860,7 @@ func candidates(typ reflect.Type) []reflect.Value {
 	case reflect.String:
 		values := []string{
 			"", " ", "\n", "__invalid__", "github", "github_local", "linear",
-			"local_sqlite", "memory", "command", "artifact", "codex", "claude_code", "pi_agent", "opencode",
+			"local_sqlite", "memory", "command", "artifact", "codex", "claude_code", "pi_agent", "opencode", "antigravity",
 			"plan", "invalid/value/extra", "0 0",
 		}
 		out := make([]reflect.Value, 0, len(values))

@@ -176,11 +176,11 @@ func TestDeferredDependencyUnblockRevalidatesEvidence(t *testing.T) {
 				human.Identifier = base.blockers[0].Identifier
 				base.blockers[0] = human
 			case "workpad hold":
-				tracker.currentComments = []connector.IssueComment{{Body: "## Codex Workpad\n\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: wait for approval\n```"}}
+				tracker.currentComments = []connector.IssueComment{{AuthorAuthorized: true, Body: "## Codex Workpad\n\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: wait for approval\n```"}}
 			case "operator stop":
 				state.Blocked[base.stateIssues[0].ID] = Blocked{Issue: base.stateIssues[0], Source: BlockedSourceOperatorStop, Reason: "operator stop"}
 			case "new dependency":
-				base.hydratedIssues[0].Description = "Depends on: #200"
+				base.hydratedIssues[0].BlockedBy = append(base.hydratedIssues[0].BlockedBy, connector.BlockedRef{Identifier: "digitaldrywood/detent#200", Source: connector.BlockedRefSourceNative})
 			case "new comment dependency", "native-only comment":
 				tracker.currentComments = []connector.IssueComment{{Body: "Depends on: #200"}}
 				if name == "native-only comment" {
@@ -238,10 +238,6 @@ func TestDependencyUnblockScanFairness(t *testing.T) {
 }
 
 func TestDeferredDependencyUnblockPreservesProviderLimits(t *testing.T) {
-	if testing.Short() {
-		t.Skip("loopback network listener integration")
-	}
-
 	t.Parallel()
 	for _, tc := range []struct {
 		name      string
@@ -299,7 +295,7 @@ func TestDependencyAutoUnblockRefreshesCommentsWithoutIdentifier(t *testing.T) {
 			base.stateIssues[0].Identifier = ""
 			tracker := &dependencyBudgetCommentConnector{dependencyBudgetConnector: base}
 			if hold {
-				tracker.currentComments = []connector.IssueComment{{Body: "## Codex Workpad\n\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: wait for approval\n```"}}
+				tracker.currentComments = []connector.IssueComment{{AuthorAuthorized: true, Body: "## Codex Workpad\n\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: wait for approval\n```"}}
 			}
 			orch := dependencyAutoUnblockOrchestrator(base.dependencyAutoUnblockConnector, DependencyAutoUnblockConfig{Enabled: true})
 			orch.connector = tracker

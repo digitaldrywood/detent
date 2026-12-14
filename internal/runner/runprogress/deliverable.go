@@ -1,0 +1,355 @@
+package runprogress
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+type DeliverableCommandError struct {
+	OperationClass string
+	Operation      string
+	Arguments      string
+	ItemID         string
+	Command        string
+	Status         string
+	ExitCode       *int
+	Message        string
+	Body           string
+	ApprovalDenied bool
+	TargetRef      *DeliverableTargetRefEvidence
+}
+
+type DeliverableTargetRefEvidence struct {
+	Remote                     string `json:"remote"`
+	Ref                        string `json:"ref"`
+	InitialRemoteHeadSHA       string `json:"initial_remote_head_sha,omitempty"`
+	PostCommandLocalHeadSHA    string `json:"post_command_local_head_sha,omitempty"`
+	PostCommandRemoteHeadSHA   string `json:"post_command_remote_head_sha,omitempty"`
+	FinalLocalHeadSHA          string `json:"final_local_head_sha,omitempty"`
+	FinalRemoteHeadSHA         string `json:"final_remote_head_sha,omitempty"`
+	InitialRemoteRefExists     bool   `json:"initial_remote_ref_exists"`
+	PostCommandRemoteRefExists bool   `json:"post_command_remote_ref_exists"`
+	FinalRemoteRefExists       bool   `json:"final_remote_ref_exists"`
+	InitialObserved            bool   `json:"initial_observed"`
+	PostCommandObserved        bool   `json:"post_command_observed"`
+	FinalObserved              bool   `json:"final_observed"`
+	AdvancedToLocalHead        bool   `json:"advanced_to_local_head"`
+	CheckError                 string `json:"check_error,omitempty"`
+}
+
+type DeliverableCommandEvidence struct {
+	ItemID         string                        `json:"item_id,omitempty"`
+	OperationClass string                        `json:"operation_class"`
+	Operation      string                        `json:"operation"`
+	Command        string                        `json:"command,omitempty"`
+	Status         string                        `json:"status,omitempty"`
+	ExitCode       *int                          `json:"exit_code,omitempty"`
+	Outcome        string                        `json:"outcome"`
+	ApprovalDenied bool                          `json:"approval_denied,omitempty"`
+	TargetRef      *DeliverableTargetRefEvidence `json:"target_ref,omitempty"`
+}
+
+func (e *DeliverableCommandError) Error() string {
+	if e == nil {
+		return "deliverable command failed: no error detail returned"
+	}
+	operation := strings.TrimSpace(e.Operation)
+	if operation == "" {
+		operation = "unknown"
+	}
+	parts := []string{"deliverable command failed (" + operation + ")"}
+	if status := strings.TrimSpace(e.Status); status != "" {
+		parts = append(parts, "status="+status)
+	}
+	if arguments := strings.TrimSpace(e.Arguments); arguments != "" && !strings.EqualFold(arguments, "null") {
+		parts = append(parts, "arguments="+arguments)
+	}
+	if e.ExitCode != nil {
+		parts = append(parts, fmt.Sprintf("exit_code=%d", *e.ExitCode))
+	}
+	if message := strings.TrimSpace(e.Message); message != "" && !strings.EqualFold(message, "null") {
+		parts = append(parts, "message="+message)
+	}
+	if body := strings.TrimSpace(e.Body); body != "" && !strings.EqualFold(body, "null") && body != strings.TrimSpace(e.Message) {
+		parts = append(parts, "response="+body)
+	}
+	if len(parts) == 1 {
+		parts = append(parts, "detail=no error detail returned")
+	}
+	return strings.Join(parts, ": ")
+}
+
+func (e *DeliverableCommandError) BackendErrorBody() string {
+	if e == nil {
+		return ""
+	}
+	return strings.TrimSpace(e.Body)
+}
+
+func (e *DeliverableCommandError) BackendErrorMessage() string {
+	if e == nil {
+		return ""
+	}
+	return strings.TrimSpace(e.Message)
+}
+
+func PullRequestDeliverableFailure(err error) (*DeliverableCommandError, bool) {
+	errorsFound, onlyDeliverableErrors := DeliverableCommandErrors(err)
+	if !onlyDeliverableErrors || len(errorsFound) == 0 {
+		return nil, false
+	}
+	for _, deliverableErr := range errorsFound {
+		if deliverableErr == nil || deliverableErr.OperationClass != "pull_request" {
+			return nil, false
+		}
+	}
+	return errorsFound[0], true
+}
+
+func DeliverableCommandErrors(err error) ([]*DeliverableCommandError, bool) {
+	if err == nil {
+		return nil, true
+	}
+	var result []*DeliverableCommandError
+	var visit func(error) bool
+	visit = func(current error) bool {
+		if current == nil {
+			return true
+		}
+		if joined, ok := current.(interface{ Unwrap() []error }); ok {
+			for _, nested := range joined.Unwrap() {
+				if !visit(nested) {
+					return false
+				}
+			}
+			return true
+		}
+		if wrapped := errors.Unwrap(current); wrapped != nil {
+			return visit(wrapped)
+		}
+		var deliverableErr *DeliverableCommandError
+		if errors.As(current, &deliverableErr) {
+			result = append(result, deliverableErr)
+			return true
+		}
+		return false
+	}
+	return result, visit(err)
+}
+
+func DeliverableRecoveryPrompt(branch string, repository string, deliverableErr *DeliverableCommandError) string {
+	branch = strings.TrimSpace(branch)
+	repository = strings.TrimSpace(repository)
+	operation := "pull request creation"
+	arguments := "{}"
+	if deliverableErr != nil {
+		if value := strings.TrimSpace(deliverableErr.Operation); value != "" {
+			operation = value
+		}
+		if value := strings.TrimSpace(deliverableErr.Arguments); value != "" {
+			arguments = value
+		}
+	}
+	var prompt strings.Builder
+	prompt.WriteString("The implementation is complete and the branch is already pushed. Recover only the pull request deliverable.\n\n")
+	prompt.WriteString("Search first for an existing open pull request whose head branch is exactly `")
+	prompt.WriteString(branch)
+	prompt.WriteString("`")
+	if repository != "" {
+		prompt.WriteString(" in `")
+		prompt.WriteString(repository)
+		prompt.WriteString("`")
+	}
+	prompt.WriteString(". Adopt it only after a tool result explicitly reports that exact head branch; if a search result omits the head, inspect the pull request before adopting it. If no exact-head pull request exists, retry `")
+	prompt.WriteString(operation)
+	prompt.WriteString("` with these attempted arguments:\n\n")
+	prompt.WriteString(arguments)
+	prompt.WriteString("\n\nDo not edit files, change commits, push the branch, rerun implementation, or perform unrelated work.")
+	return prompt.String()
+}
+
+type deliverableToolInvocation struct {
+	class          string
+	command        string
+	tool           string
+	output         string
+	approvalDenied bool
+}
+
+func infrastructureApprovalDecline(detail string) bool {
+	var reason string
+	for field := range strings.FieldsSeq(detail) {
+		if value, ok := strings.CutPrefix(field, "reason="); ok {
+			reason = strings.TrimSpace(value)
+			break
+		}
+	}
+	switch reason {
+	case "invalid_request",
+		"unsupported_server",
+		"unsupported_mode",
+		"invalid_metadata",
+		"unsupported_approval_kind",
+		"unsupported_schema",
+		"missing_correlation",
+		"ambiguous_correlation",
+		"tool_not_allowlisted":
+		return true
+	default:
+		return false
+	}
+}
+
+func deliverableToolKey(update Update) string {
+	if itemID := strings.TrimSpace(update.ItemID); itemID != "" {
+		return itemID
+	}
+	return strings.TrimSpace(update.TurnID) + "\x00" + strings.TrimSpace(update.Tool)
+}
+
+func deliverableOperationClass(tool string, command string, _ string) string {
+	lowerTool := strings.ToLower(strings.TrimSpace(tool))
+	lowerCommand := strings.ToLower(strings.TrimSpace(command))
+	if GitPushCommand(lowerCommand) {
+		return "push"
+	}
+	if pullRequestCommand(lowerCommand) ||
+		(strings.Contains(lowerTool, "pull_request") &&
+			(strings.Contains(lowerTool, "create") || strings.Contains(lowerTool, "update") || strings.Contains(lowerTool, "edit"))) {
+		return "pull_request"
+	}
+	return ""
+}
+
+func newDeliverableToolInvocation(tool string, command string, deliverableRecoveryBranch string) deliverableToolInvocation {
+	command = strings.TrimSpace(command)
+	return deliverableToolInvocation{
+		class:   deliverableOperationClass(tool, command, deliverableRecoveryBranch),
+		command: command,
+		tool:    strings.TrimSpace(tool),
+	}
+}
+
+func deliverableInvocationOperation(invocation deliverableToolInvocation) string {
+	tool := strings.TrimSpace(invocation.tool)
+	lowerTool := strings.ToLower(tool)
+	if strings.Contains(lowerTool, "pull_request") {
+		return tool
+	}
+	lowerCommand := strings.ToLower(invocation.command)
+	for _, operation := range []string{"gh pr create", "gh pr edit", "gh pr ready", "git push"} {
+		if strings.Contains(lowerCommand, operation) {
+			return operation
+		}
+	}
+	if tool != "" {
+		return tool
+	}
+	return "unknown"
+}
+
+func MeaningfulDeliverableDetail(value string) string {
+	value = strings.TrimSpace(value)
+	if strings.EqualFold(value, "null") {
+		return ""
+	}
+	return value
+}
+
+func TruncateDeliverableDetail(value string) string {
+	value = MeaningfulDeliverableDetail(value)
+	if len(value) > 4096 {
+		return value[len(value)-4096:]
+	}
+	return value
+}
+
+func appendDeliverableDetail(current string, delta string) string {
+	return TruncateDeliverableDetail(current + delta)
+}
+
+func deliverableInvocationArguments(invocation deliverableToolInvocation) string {
+	command := strings.TrimSpace(invocation.command)
+	if json.Valid([]byte(command)) {
+		return TruncateDeliverableDetail(command)
+	}
+	return deliverableInvocationOperation(invocation)
+}
+
+func gitPushChanged(update Update, command string, streamedOutput string) bool {
+	if gitPushCommandCount(command) != 1 {
+		return true
+	}
+	output := strings.ToLower(strings.Join([]string{streamedOutput, update.Delta, update.BackendErrorMessage, update.BackendErrorBody}, " "))
+	return !strings.Contains(output, "everything up-to-date") && !strings.Contains(output, "everything up to date")
+}
+
+func GitPushCommand(command string) bool {
+	return gitPushCommandCount(command) > 0
+}
+
+func gitPushCommandCount(command string) int {
+	return len(gitPushCommandIndexes(command))
+}
+
+func gitPushCommandIndexes(command string) []int {
+	fields := strings.Fields(command)
+	indexes := make([]int, 0, 1)
+	for index, field := range fields {
+		field = strings.Trim(field, "'\";()")
+		if field != "git" {
+			continue
+		}
+		for candidateIndex, candidate := range fields[index+1:] {
+			candidate = strings.Trim(candidate, "'\";()")
+			if candidate == "push" {
+				indexes = append(indexes, index+candidateIndex+1)
+				break
+			}
+			if candidate == "git" || strings.ContainsAny(candidate, "|&") {
+				break
+			}
+		}
+	}
+	return indexes
+}
+
+func pullRequestCommand(command string) bool {
+	for _, operation := range []string{"gh pr create", "gh pr edit", "gh pr ready"} {
+		if strings.Contains(command, operation) {
+			return true
+		}
+	}
+	return strings.Contains(command, "gh api") &&
+		strings.Contains(command, "/pulls") &&
+		(strings.Contains(command, "--method post") || strings.Contains(command, "--method patch") ||
+			strings.Contains(command, "-x post") || strings.Contains(command, "-x patch"))
+}
+
+func deliverableToolStatusSucceeded(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "completed", "success", "succeeded":
+		return true
+	default:
+		return false
+	}
+}
+
+func deliverableToolStatusFailed(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "failed", "error", "cancelled", "canceled", "timed_out":
+		return true
+	default:
+		return false
+	}
+}
+
+func cloneIntPointer(value *int) *int {
+	if value == nil {
+		return nil
+	}
+	clone := *value
+	return &clone
+}

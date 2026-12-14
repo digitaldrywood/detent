@@ -1,13 +1,13 @@
 package orchestrator
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -23,6 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
+	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workpad"
 )
 
@@ -47,8 +48,10 @@ func TestHandleRunResultRoutesTerminalRetryByWorkProduct(t *testing.T) {
 		wantState       string
 		wantTransitions []string
 	}{
-		{name: "distinct backend bodies retry", issue: terminalRetryTestIssue("distinct-backend"), runError: failureBreakerBackendError{body: secondBackendBody}, wantState: "Todo", wantTransitions: []string{"Todo"}},
-		{name: "identical backend bodies retry", issue: terminalRetryTestIssue("identical-backend"), runError: failureBreakerBackendError{body: firstBackendBody}, wantState: "Todo", wantTransitions: []string{"Todo"}},
+		{name: "distinct backend bodies retry", issue: terminalRetryTestIssue("distinct-backend"), runError: outageBackendError{body: secondBackendBody}, wantState: "Todo", wantTransitions: []string{"Todo"}},
+		{name: "identical backend bodies retry", issue: terminalRetryTestIssue("identical-backend"), runError: outageBackendError{body: firstBackendBody}, wantState: "Todo", wantTransitions: []string{"Todo"}},
+		{name: "issue attributed startup failure", issue: terminalRetryTestIssue("issue-startup"), runError: decidedTestFailure{backendcapacity.NewError(scope, backendcapacity.Details{Type: backendcapacity.ErrorTypeTransientOverload, Kind: backendcapacity.StartupFailureKind}, errors.New("configuration failed")), "issue"}, wantState: "Todo", wantTransitions: []string{"Todo"}},
+		{name: "unknown startup failure", issue: terminalRetryTestIssue("unknown-startup"), runError: decidedTestFailure{backendcapacity.NewError(scope, backendcapacity.Details{Type: backendcapacity.ErrorTypeTransientOverload, Kind: backendcapacity.StartupFailureKind}, errors.New("unclassified failure")), "unknown"}, wantState: "Todo", wantTransitions: []string{"Todo"}},
 		{name: "zero parks failed persistence", limit: new(0), issue: terminalRetryTestIssue("zero-store-error"), runError: errors.New("runner failed"), completionErr: true, wantState: "Todo", wantTransitions: []string{"Todo"}},
 		{name: "zero parks missing store", limit: new(0), issue: terminalRetryTestIssue("zero-no-store"), runError: errors.New("runner failed"), noStore: true, wantState: "Todo", wantTransitions: []string{"Todo"}},
 		{name: "zero parks missing attempt ID", limit: new(0), issue: terminalRetryTestIssue("zero-no-id"), runError: errors.New("runner failed"), noAttemptID: true, wantState: "Todo", wantTransitions: []string{"Todo"}},
@@ -298,558 +301,6 @@ func TestHandleRunResultPersistsPublishedPushCommandEvidence(t *testing.T) {
 	if persisted.Command != command || persisted.ExitCode == nil || *persisted.ExitCode != exitCode || persisted.TargetRef == nil || !persisted.TargetRef.AdvancedToLocalHead {
 		t.Fatalf("persisted command evidence = %#v", persisted)
 	}
-	// Post-push command evidence belongs to the deliverable owner; it must
-	// not become a project-wide outage that stops unrelated work.
-	if len(state.FailureBreaker.Failures) != 0 || state.FailureBreaker.Active() {
-		t.Fatalf("published command failure paused unrelated work: %#v", state.FailureBreaker)
-	}
-}
-
-func TestHandleRunResultReconcilesDeliverableRecoveryExactHead(t *testing.T) {
-	t.Parallel()
-
-	const (
-		branch  = "detent/acme_widgets_18"
-		headSHA = "current-head"
-	)
-	tests := []struct {
-		name                string
-		cached              *connector.PullRequest
-		lookup              *connector.PullRequest
-		created             *connector.PullRequest
-		createErr           error
-		lookupErrors        []error
-		lookupFoundAfter    int
-		wantBlocked         bool
-		wantReason          string
-		wantLookupCalls     int
-		wantCreateCalls     int
-		wantPRNumber        int
-		wantTransitions     []string
-		wantRetry           bool
-		wantActive          bool
-		wantMergedReason    bool
-		wantReasonCode      string
-		wantForgeWait       bool
-		wantDeferred        bool
-		wantInstanceFailure bool
-		withoutCreator      bool
-		errorMessage        string
-		commitsAhead        int
-		remoteBranch        bool
-		joinedErr           error
-	}{
-		{
-			name: "open pull request on exact current head reconciles",
-			lookup: &connector.PullRequest{
-				Number: 18, BranchName: branch, State: "OPEN", HeadSHA: headSHA,
-			},
-			wantLookupCalls: 1,
-			wantPRNumber:    18,
-			commitsAhead:    1,
-			remoteBranch:    true,
-		},
-		{
-			name:                "recovery preserves joined workspace failure",
-			lookup:              &connector.PullRequest{Number: 18, BranchName: branch, State: "OPEN", HeadSHA: headSHA},
-			joinedErr:           runpkg.ErrWorkspacePreparation,
-			wantInstanceFailure: true, commitsAhead: 1, remoteBranch: true,
-		},
-		{
-			name:      "recovery preserves joined checkpoint failure",
-			lookup:    &connector.PullRequest{Number: 18, BranchName: branch, State: "OPEN", HeadSHA: headSHA},
-			joinedErr: errors.New("checkpoint persistence failed"),
-			wantRetry: true, commitsAhead: 1, remoteBranch: true,
-		},
-		{
-			name:      "recovery preserves joined lease failure",
-			lookup:    &connector.PullRequest{Number: 18, BranchName: branch, State: "OPEN", HeadSHA: headSHA},
-			joinedErr: errors.New("native execution lease lost"),
-			wantRetry: true, commitsAhead: 1, remoteBranch: true,
-		},
-		{
-			name:      "recovery preserves joined session failure",
-			lookup:    &connector.PullRequest{Number: 18, BranchName: branch, State: "OPEN", HeadSHA: headSHA},
-			joinedErr: errors.New("session persistence failed"),
-			wantRetry: true, commitsAhead: 1, remoteBranch: true,
-		},
-		{
-			name: "no pull request opens draft",
-			created: &connector.PullRequest{
-				Number: 19, BranchName: branch, State: "OPEN", HeadSHA: headSHA, Draft: true,
-			},
-			wantLookupCalls: 3,
-			wantCreateCalls: 1,
-			wantPRNumber:    19,
-			wantTransitions: []string{},
-			wantActive:      true,
-			commitsAhead:    1,
-			remoteBranch:    true,
-		},
-		{
-			name:            "draft creation outage waits on forge",
-			createErr:       errors.New("HTTP 503: unavailable"),
-			wantLookupCalls: 3,
-			wantCreateCalls: 1,
-			wantForgeWait:   true,
-			commitsAhead:    1,
-			remoteBranch:    true,
-		},
-		{
-			name:            "draft creation rate limit waits on forge",
-			createErr:       connector.NewRetryableError("github rate limited"),
-			wantLookupCalls: 3,
-			wantCreateCalls: 1,
-			wantDeferred:    true,
-			commitsAhead:    1,
-			remoteBranch:    true,
-		},
-		{
-			name:            "draft creation credentials wait on forge",
-			createErr:       errors.New("github authentication failed"),
-			wantLookupCalls: 3,
-			wantCreateCalls: 1,
-			wantForgeWait:   true,
-			commitsAhead:    1,
-			remoteBranch:    true,
-		},
-		{
-			name:            "unsupported draft creation does not retry",
-			withoutCreator:  true,
-			wantBlocked:     true,
-			wantReason:      "draft pull request creation unavailable",
-			wantLookupCalls: 3,
-			commitsAhead:    1,
-			remoteBranch:    true,
-		},
-		{
-			name: "credential failure still reconciles existing pull request",
-			lookup: &connector.PullRequest{
-				Number: 18, BranchName: branch, State: "OPEN", HeadSHA: headSHA,
-			},
-			errorMessage:    "GitHub credentials are unavailable",
-			wantLookupCalls: 1,
-			wantPRNumber:    18,
-			commitsAhead:    1,
-			remoteBranch:    true,
-		},
-		{
-			name:            "zero commits ahead parks without pull request lookup",
-			wantBlocked:     true,
-			wantReason:      "no_commits_to_deliver",
-			wantReasonCode:  noCommitsToDeliverReason,
-			wantLookupCalls: 0,
-		},
-		{
-			name:            "deleted remote branch returns to Rework",
-			wantLookupCalls: 0,
-			wantTransitions: []string{autoPromoteReworkState},
-			wantRetry:       true,
-			commitsAhead:    1,
-		},
-		{
-			name: "transient not found retries then reconciles",
-			lookup: &connector.PullRequest{
-				Number: 18, BranchName: branch, State: "OPEN", HeadSHA: headSHA,
-			},
-			lookupFoundAfter: 3,
-			wantLookupCalls:  3,
-			wantPRNumber:     18,
-			commitsAhead:     1,
-			remoteBranch:     true,
-		},
-		{
-			name: "merged pull request routes to merged deliverable reconciliation",
-			lookup: &connector.PullRequest{
-				Number: 18, BranchName: branch, State: "MERGED", HeadSHA: headSHA,
-				CIStatus: "success", CheckRunCount: 1,
-			},
-			wantLookupCalls:  1,
-			wantPRNumber:     18,
-			wantMergedReason: true,
-			commitsAhead:     1,
-			remoteBranch:     true,
-		},
-		{
-			name: "closed unmerged pull request parks accurately",
-			lookup: &connector.PullRequest{
-				Number: 18, BranchName: branch, State: "CLOSED", HeadSHA: headSHA,
-			},
-			wantBlocked:     true,
-			wantReason:      "closed without merge",
-			wantLookupCalls: 1,
-			commitsAhead:    1,
-			remoteBranch:    true,
-		},
-		{
-			name: "lookup unavailable retries then parks",
-			lookupErrors: []error{
-				errors.New("lookup unavailable 1"),
-				errors.New("lookup unavailable 2"),
-				errors.New("lookup unavailable 3"),
-			},
-			wantBlocked:     true,
-			wantReason:      "PR lookup unavailable",
-			wantLookupCalls: 3,
-			commitsAhead:    1,
-			remoteBranch:    true,
-		},
-		{
-			name: "stale cached hydration is not trusted",
-			cached: &connector.PullRequest{
-				Number: 18, BranchName: branch, State: "OPEN", HeadSHA: headSHA,
-			},
-			wantLookupCalls: 3,
-			wantCreateCalls: 1,
-			wantRetry:       true,
-			commitsAhead:    1,
-			remoteBranch:    true,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			now := time.Date(2026, 8, 12, 18, 0, 0, 0, time.UTC)
-			issue := terminalRetryTestIssue(tt.name)
-			issue.BranchName = branch
-			issue.PRRepository = "acme/widgets"
-			issue.PullRequest = tt.cached
-			issue.Comments = []connector.IssueComment{{
-				Body: "## Codex Workpad\n\n```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```",
-			}}
-			tracker := &terminalRetryConnector{
-				issues:           map[string]connector.Issue{issue.ID: cloneIssue(issue)},
-				lookup:           tt.lookup,
-				created:          tt.created,
-				createErr:        tt.createErr,
-				lookupErrors:     append([]error(nil), tt.lookupErrors...),
-				lookupFoundAfter: tt.lookupFoundAfter,
-			}
-			attempts := &terminalRetryWorkAttemptStore{}
-			cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress", "Rework"}, TerminalStates: []string{"Done"}})
-			var recoveryConnector connector.Connector = tracker
-			if tt.withoutCreator {
-				recoveryConnector = struct {
-					connector.Connector
-					connector.PullRequestHeadLookup
-				}{Connector: tracker, PullRequestHeadLookup: tracker}
-			}
-			o := &Orchestrator{
-				cfg: cfg, connector: recoveryConnector, workAttempts: attempts,
-				recoveryInspector:       staticBlockedRecoveryInspector{snapshot: runpkg.BlockedRecoverySnapshot{HeadSHA: headSHA, WorkspacePresent: true, WorkspaceStatus: "present", Health: "ready"}},
-				deliverableRecoveryWait: func(context.Context, time.Duration) bool { return true },
-			}
-			state := newState(cfg)
-			state.Running[issue.ID] = Running{
-				Issue: issue, Attempt: 1, WorkAttemptID: 42, Mode: runpkg.RunModeImplement,
-				StartedAt: now.Add(-time.Minute), WorkProductPushed: true, WorkspacePath: "/work/" + branch,
-				DiffStats: DiffStats{
-					Status: "clean", HeadSHA: headSHA,
-					DeliveryStateChecked: true, CommitsAhead: tt.commitsAhead, RemoteBranchExists: tt.remoteBranch,
-				},
-			}
-			state.Claimed[issue.ID] = Claimed{Issue: issue, ClaimedAt: now.Add(-time.Minute)}
-			errorMessage := tt.errorMessage
-			if errorMessage == "" {
-				errorMessage = "HTTP 503: unavailable"
-			}
-			commandErr := &runpkg.DeliverableCommandError{
-				OperationClass: "pull_request", Operation: "codex_apps/github.create_pull_request", Arguments: `{"head":"` + branch + `"}`,
-				Status: "failed", Message: errorMessage,
-			}
-
-			runErr := errors.Join(&runpkg.DeliverableRecoveryError{Branch: branch, Err: commandErr}, tt.joinedErr)
-
-			o.handleRunResult(t.Context(), &state, runpkg.Completion{
-				IssueID: issue.ID,
-				Result: runpkg.RunResult{
-					FinalState: runpkg.FinalStateNeedsHumanAttention, PullRequestHeadPushed: true,
-					DiffStats: runpkg.DiffStats{
-						Status: "clean", HeadSHA: headSHA,
-						DeliveryStateChecked: true, CommitsAhead: tt.commitsAhead, RemoteBranchExists: tt.remoteBranch,
-					},
-				},
-				Err:         runErr,
-				CompletedAt: now,
-			})
-
-			if tracker.lookupCalls != tt.wantLookupCalls {
-				t.Fatalf("lookup calls = %d, want %d", tracker.lookupCalls, tt.wantLookupCalls)
-			}
-			if tt.wantLookupCalls > 0 && (tracker.lookupRepository != "acme/widgets" || tracker.lookupBranch != branch || tracker.lookupHeadSHA != headSHA) {
-				t.Fatalf(
-					"lookup target = %q/%q@%q, want acme/widgets/%s@%s",
-					tracker.lookupRepository,
-					tracker.lookupBranch,
-					tracker.lookupHeadSHA,
-					branch,
-					headSHA,
-				)
-			}
-			if tracker.createCalls != tt.wantCreateCalls {
-				t.Fatalf("create calls = %d, want %d", tracker.createCalls, tt.wantCreateCalls)
-			}
-			if tt.wantCreateCalls > 0 {
-				if tracker.createRepository != "acme/widgets" || tracker.createBranch != branch || tracker.createTitle != issue.Title {
-					t.Fatalf("create target = (%q, %q, %q), want (%q, %q, %q)", tracker.createRepository, tracker.createBranch, tracker.createTitle, "acme/widgets", branch, issue.Title)
-				}
-				if !strings.Contains(tracker.createBody, "Fixes digitaldrywood/detent#1432-") || !strings.Contains(tracker.createBody, "```detent-origin") {
-					t.Fatalf("create body = %q, want issue reference and provenance stamp", tracker.createBody)
-				}
-			}
-			blocked, ok := state.Blocked[issue.ID]
-			if ok {
-				t.Fatalf("machine failure entered Blocked: %#v", blocked)
-			}
-			if tt.wantBlocked {
-				if _, ok := state.Retry[issue.ID]; !ok || len(state.Blocked) != 0 || slices.Contains(tracker.transitionStates(), blockedStatusState) {
-					t.Fatal("delivery failure did not remain retryable")
-				}
-				return
-			}
-			if tt.wantTransitions != nil && !slices.Equal(tracker.transitionStates(), tt.wantTransitions) {
-				t.Fatalf("state transitions = %v, want %v", tracker.transitionStates(), tt.wantTransitions)
-			}
-			if tt.wantForgeWait {
-				retry, retrying := state.Retry[issue.ID]
-				if !retrying || !retry.ForgeUnavailable || retry.Attempt != 1 || retry.ForgeRetry == nil {
-					t.Fatalf("Retry[%q] = %#v, want same-attempt forge wait", issue.ID, retry)
-				}
-				if retry.ForgeRetry.Branch != branch || !retry.ForgeRetry.WorkProductPushed {
-					t.Fatalf("ForgeRetry = %#v, want pushed branch %q preserved", retry.ForgeRetry, branch)
-				}
-				if len(attempts.completions) != 1 || attempts.completions[0].TerminalState != store.WorkAttemptTerminalCapacity || attempts.completions[0].ErrorClass != forgeUnavailableErrorClass {
-					t.Fatalf("work attempt completions = %#v, want forge capacity wait", attempts.completions)
-				}
-				return
-			}
-			if tt.wantDeferred {
-				if _, deferred := state.deferredCompletions[issue.ID]; !deferred {
-					t.Fatalf("deferredCompletions[%q] missing after infrastructure failure", issue.ID)
-				}
-				if retry := state.Retry[issue.ID]; !retry.CompletionDeferred || retry.Attempt != 1 {
-					t.Fatalf("Retry[%q] = %#v, want same-attempt durable completion deferral", issue.ID, retry)
-				}
-				if len(attempts.completions) != 0 {
-					t.Fatalf("work attempt completions = %#v, want active deferred attempt", attempts.completions)
-				}
-				return
-			}
-			if tt.joinedErr != nil {
-				if len(attempts.completions) != 1 || attempts.completions[0].TerminalState != store.WorkAttemptTerminalFailure || !strings.Contains(attempts.completions[0].ErrorMessage, tt.joinedErr.Error()) || attempts.completions[0].ErrorClass == permissionWaitReason {
-					t.Fatalf("joined failure outcome = %#v", attempts.completions)
-				}
-			}
-			if tt.wantInstanceFailure {
-				completion := attempts.completions[0]
-				if completion.ErrorClass != workAttemptErrorWorkspace || state.FailureBreaker.Active() || len(state.FailureBreaker.Failures) != 0 {
-					t.Fatalf("workspace failure lost its instance owner: completion=%#v breaker=%#v", completion, state.FailureBreaker)
-				}
-				var metadata struct {
-					WorkProductPushed bool `json:"work_product_pushed"`
-				}
-				if err := json.Unmarshal([]byte(completion.WorkerMetadataJSON), &metadata); err != nil || !metadata.WorkProductPushed {
-					t.Fatalf("workspace failure lost pushed work evidence: metadata=%s error=%v", completion.WorkerMetadataJSON, err)
-				}
-				if _, retried := state.Retry[issue.ID]; !retried || len(state.PriorAttempts) != 0 || len(state.Claimed) != 0 || len(state.Completed) != 0 || len(tracker.transitionStates()) != 0 {
-					t.Fatalf("unexpected state after completion: retry=%+v blocked=%+v breaker=%+v", state.Retry, state.Blocked, state.FailureBreaker)
-				}
-				return
-			}
-			if tt.wantRetry {
-				if _, retrying := state.Retry[issue.ID]; !retrying {
-					t.Fatalf("Retry[%q] missing after machine-recoverable delivery failure", issue.ID)
-				}
-				if len(attempts.completions) != 1 || attempts.completions[0].ErrorClass == deliverableRecoveryNeedsHumanReason {
-					t.Fatalf("work attempt completions = %#v, want non-human recovery failure", attempts.completions)
-				}
-				if _, completed := state.Completed[issue.ID]; completed {
-					t.Fatalf("Completed[%q] present during delivery recovery retry", issue.ID)
-				}
-				return
-			}
-			if tt.wantActive {
-				if _, retrying := state.Retry[issue.ID]; !retrying {
-					t.Fatalf("Retry[%q] missing after draft recovery continuation", issue.ID)
-				}
-			}
-			if len(attempts.completions) != 1 || attempts.completions[0].TerminalState != store.WorkAttemptTerminalSuccess {
-				t.Fatalf("work attempt completions = %#v, want successful reconciliation", attempts.completions)
-			}
-			if tt.wantMergedReason {
-				record := implementProgressRecordFromCompletion(t, attempts.completions[0])
-				if record.Reason != implementMergedCompletionReason {
-					t.Fatalf("completion reason = %q, want %q", record.Reason, implementMergedCompletionReason)
-				}
-				if got := tracker.transitionStates(); !slices.Equal(got, []string{"Done"}) || len(state.Retry) != 0 || len(state.Claimed) != 0 || len(state.Completed) != 0 {
-					t.Fatalf("merged recovery: transitions=%v retry=%d claimed=%d completed=%d, want Done without continuation", got, len(state.Retry), len(state.Claimed), len(state.Completed))
-				}
-				return
-			}
-			completed := state.Completed[issue.ID]
-			if completed.Issue.PullRequest == nil || completed.Issue.PullRequest.Number != tt.wantPRNumber {
-				t.Fatalf("Completed[%q].Issue.PullRequest = %#v, want reconciled PR %d", issue.ID, completed.Issue.PullRequest, tt.wantPRNumber)
-			}
-			if tt.wantActive && completed.FinalState != issue.State {
-				t.Fatalf("Completed[%q].FinalState = %q, want active state %q", issue.ID, completed.FinalState, issue.State)
-			}
-		})
-	}
-}
-
-func TestDeliverableRecoveryCompletionDeferralSurvivesRestart(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
-	t.Parallel()
-
-	const (
-		branch  = "detent/acme_widgets_19"
-		headSHA = "deferred-head"
-	)
-	now := time.Date(2026, 9, 13, 16, 0, 0, 0, time.UTC)
-	issue := terminalRetryTestIssue("deferred-recovery")
-	issue.BranchName = branch
-	issue.PRRepository = "acme/widgets"
-	tracker := &terminalRetryConnector{
-		issues:    map[string]connector.Issue{issue.ID: cloneIssue(issue)},
-		createErr: connector.NewRetryableError("github rate limited"),
-	}
-	cfg := completionDeferralConfig()
-	path := filepath.Join(t.TempDir(), "attempts.db")
-	runtimeStore := openCompletionDeferralStoreWithoutCleanup(t, path)
-	attemptID := startCompletionDeferralAttempt(t, runtimeStore, issue, now)
-	orch := &Orchestrator{
-		cfg: cfg, connector: tracker, workAttempts: runtimeStore, now: func() time.Time { return now },
-		deliverableRecoveryWait: func(context.Context, time.Duration) bool { return true },
-	}
-	state := newState(cfg)
-	running := completionDeferralRunning(issue, attemptID, now)
-	running.WorkProductPushed = true
-	running.DiffStats = DiffStats{Status: "clean", HeadSHA: headSHA, DeliveryStateChecked: true, CommitsAhead: 1, RemoteBranchExists: true}
-	state.Running[issue.ID] = running
-	state.Claimed[issue.ID] = Claimed{Issue: cloneIssue(issue), ClaimedAt: now.Add(-time.Minute)}
-	event := completionDeferralEvent(issue, attemptID, now)
-	event.Result.FinalState = runpkg.FinalStateNeedsHumanAttention
-	event.Result.PullRequestHeadPushed = true
-	event.Result.DiffStats = running.DiffStats
-	event.Err = &runpkg.DeliverableRecoveryError{Branch: branch, Err: &runpkg.DeliverableCommandError{OperationClass: "pull_request", Operation: "gh pr create", Message: "gh pr create failed"}}
-	for _, test := range []struct {
-		name         string
-		joinedErr    error
-		legacy       bool
-		legacyTyped  bool
-		invalidClass bool
-		invalidScope bool
-		wantPure     bool
-	}{
-		{name: "pure typed receipt", wantPure: true},
-		{name: "legacy v35 typed receipt", legacyTyped: true},
-		{name: "unknown availability class", invalidClass: true},
-		{name: "nonempty availability without class", invalidScope: true},
-		{name: "workspace join", joinedErr: runpkg.ErrWorkspacePreparation},
-		{name: "wrapped workspace join", joinedErr: fmt.Errorf("prepare checkout: %w", runpkg.ErrWorkspacePreparation)},
-		{name: "checkpoint join", joinedErr: errors.New("checkpoint persistence failed")},
-		{name: "lease join", joinedErr: errors.New("native execution lease lost")},
-		{name: "session join", joinedErr: errors.New("session persistence failed")},
-		{name: "legacy plain receipt", legacy: true},
-		{name: "legacy mixed receipt", joinedErr: runpkg.ErrWorkspacePreparation, legacy: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			input := event
-			input.Err = errors.Join(event.Err, test.joinedErr)
-			record := newDeferredCompletion(input, running, tracker.createErr, now)
-			if test.legacy {
-				record.DeliverableRecovery = &deferredDeliverableRecovery{Branch: branch, Cause: "gh pr create failed"}
-			}
-			if test.legacy || test.legacyTyped {
-				record.ForgeAvailability = nil
-			}
-			if test.invalidClass {
-				record.ForgeAvailability.ErrorClass = "unknown"
-			}
-			if test.invalidScope {
-				record.ForgeAvailability.Host = "forge.example.test"
-			}
-			data, err := json.Marshal(record)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var decoded deferredCompletion
-			if err := json.Unmarshal(data, &decoded); err != nil {
-				t.Fatal(err)
-			}
-			replayed := decoded.completion()
-			if _, pure := runpkg.PullRequestDeliverableFailure(replayed.Err); pure != test.wantPure {
-				t.Fatalf("replayed pure delivery = %v, want %v", pure, test.wantPure)
-			}
-			if test.wantPure && (decoded.ForgeAvailability == nil || *decoded.ForgeAvailability != (forgeWaitMetadata{})) {
-				t.Fatal("new bare delivery receipt lost explicit availability absence")
-			}
-			if decoded.Error != input.Err.Error() {
-				t.Fatalf("stored full error = %q, want %q", decoded.Error, input.Err.Error())
-			}
-			if !test.wantPure && replayed.Err.Error() != input.Err.Error() {
-				t.Fatalf("replayed full error = %q, want %q", replayed.Err.Error(), input.Err.Error())
-			}
-			if got, want := errors.Is(replayed.Err, runpkg.ErrWorkspacePreparation), errors.Is(input.Err, runpkg.ErrWorkspacePreparation); got != want {
-				t.Fatalf("replayed workspace preparation = %v, want %v", got, want)
-			}
-			if test.joinedErr != nil && !test.legacy && decoded.DeliverableRecovery != nil {
-				t.Fatal("mixed error acquired a typed recovery receipt")
-			}
-		})
-	}
-
-	orch.handleRunResult(t.Context(), &state, event)
-	if _, deferred := state.deferredCompletions[issue.ID]; !deferred {
-		t.Fatal("draft creation rate limit did not defer completion")
-	}
-	if err := runtimeStore.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	runtimeStore = openCompletionDeferralStoreWithoutCleanup(t, path)
-	t.Cleanup(func() {
-		if err := runtimeStore.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	tracker.createErr = nil
-	tracker.created = &connector.PullRequest{Number: 19, BranchName: branch, State: "OPEN", HeadSHA: headSHA, Draft: true}
-	restartedAt := now.Add(time.Second)
-	restarted := &Orchestrator{
-		cfg: cfg, connector: tracker, workAttempts: runtimeStore, now: func() time.Time { return restartedAt },
-		deliverableRecoveryWait: func(context.Context, time.Duration) bool { return true },
-	}
-	recovered := newState(cfg)
-	restarted.recoverDurableWorkAttempts(t.Context(), &recovered, restartedAt)
-	record, deferred := recovered.deferredCompletions[issue.ID]
-	if !deferred {
-		t.Fatal("deliverable recovery completion deferral was not restored")
-	}
-	var restoredRecovery *runpkg.DeliverableRecoveryError
-	if _, pure := runpkg.PullRequestDeliverableFailure(record.completion().Err); !pure {
-		t.Fatal("restored completion lost pure typed delivery authority")
-	}
-	if !errors.As(record.completion().Err, &restoredRecovery) || restoredRecovery == nil || restoredRecovery.Branch != branch {
-		t.Fatalf("restored completion error = %#v, want deliverable recovery for %q", record.completion().Err, branch)
-	}
-	if !restarted.retryDeferredCompletions(t.Context(), &recovered, now.Add(cfg.PollInterval)) {
-		t.Fatal("restored deliverable recovery remained deferred after forge recovery")
-	}
-	if tracker.createCalls != 2 {
-		t.Fatalf("draft creation calls = %d, want failed call before restart and successful retry", tracker.createCalls)
-	}
-	attempt, err := runtimeStore.WorkAttempt(t.Context(), attemptID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if attempt.Status != store.WorkAttemptStatusTerminal || attempt.TerminalState != store.WorkAttemptTerminalSuccess {
-		t.Fatalf("restored work attempt = %#v, want successful terminal reconciliation", attempt)
-	}
 }
 
 func TestReconcileTerminalAttemptRetryStatesDemotesRecoveredEmptyAttempt(t *testing.T) {
@@ -909,7 +360,13 @@ func TestReconcileTerminalAttemptRetryStatesDemotesRecoveredEmptyAttempt(t *test
 		},
 	}
 
-	transitions := o.reconcileTerminalAttemptRetryStates(t.Context(), &state, []connector.Issue{pushed, empty, planned, successfulPlan, resumedRework}, now)
+	issues := []connector.Issue{pushed, empty, planned, successfulPlan, resumedRework}
+	native := &Orchestrator{cfg: cfg, connector: &nativeWorkflowConnector{autoPromoteTickConnector: &autoPromoteTickConnector{}}, scheduling: &hubSchedulingSource{}}
+	if transitions := native.reconcileTerminalAttemptRetryStates(t.Context(), &state, issues, now); len(transitions) != 0 {
+		t.Fatalf("native terminal attempts moved lanes without a claim: %+v", transitions)
+	}
+
+	transitions := o.reconcileTerminalAttemptRetryStates(t.Context(), &state, issues, now)
 
 	if len(transitions) != 2 || transitions[0].ID != empty.ID || transitions[0].State != "Todo" || transitions[1].ID != resumedRework.ID || transitions[1].State != "Rework" {
 		t.Fatalf("transitions = %#v, want empty legacy attempt in Todo and recorded source restored to Rework", transitions)
@@ -1276,10 +733,6 @@ func terminalRetryMetadataPushed(raw string) bool {
 }
 
 func TestStartupDoesNotReclaimLiveWorkAttempts(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 	for _, count := range []int{1, 2} {
 		t.Run(strconv.Itoa(count), func(t *testing.T) {
@@ -1313,10 +766,6 @@ func TestStartupDoesNotReclaimLiveWorkAttempts(t *testing.T) {
 }
 
 func TestRetainedWorkAttemptsExpireOnTick(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 	for _, tt := range []struct {
 		name         string
@@ -1410,14 +859,11 @@ func TestRetainedWorkAttemptsExpireOnTick(t *testing.T) {
 func TestTerminalRetryTransitionFailures(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
-		name       string
-		limit      *int
-		failState  string
-		wantState  string
-		wantParked bool
+		name      string
+		failState string
+		wantState string
 	}{
-		{name: "zero holds locally when tracker park fails", limit: new(0), failState: "Blocked", wantState: "Todo", wantParked: false},
-		{name: "default preserves retry when tracker park fails", failState: "Blocked", wantState: "Todo"},
+		{name: "retry ignores a blocked-lane write failure", failState: "Blocked", wantState: "Todo"},
 		{name: "retry transition failure retains original lane", failState: "Todo", wantState: "In Progress"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1435,9 +881,9 @@ func TestTerminalRetryTransitionFailures(t *testing.T) {
 			for i := 1; i <= count; i++ {
 				state.WorkAttempts = append(state.WorkAttempts, telemetry.WorkAttempt{AttemptID: int64(i), IssueID: issue.ID, Status: string(store.WorkAttemptStatusTerminal), TerminalState: string(store.WorkAttemptTerminalFailure), ErrorClass: workAttemptErrorRunner})
 			}
-			updated, _, parked := o.demoteTerminalAttemptRetry(t.Context(), &state, issue, false, workAttemptErrorRunner, true, RunModeImplement, DiffStats{}, now)
-			if updated.State != tt.wantState || parked != tt.wantParked {
-				t.Fatalf("state/parked = %s/%t, want %s/%t", updated.State, parked, tt.wantState, tt.wantParked)
+			updated, _ := o.demoteTerminalAttemptRetry(t.Context(), &state, issue, false, now)
+			if updated.State != tt.wantState {
+				t.Fatalf("state = %s, want %s", updated.State, tt.wantState)
 			}
 			if len(state.Blocked) != 0 {
 				t.Fatal("retry transition created a park")
@@ -1463,10 +909,11 @@ func TestBlockedRecoveryRecomputesDispatchWithoutDerivedHolds(t *testing.T) {
 		{name: "unavailable source", wantRetry: true, condition: "source"},
 		{name: "capacity", wantRetry: true, condition: "capacity"},
 		{name: "spend", wantRetry: true, condition: "spend"},
-		{name: "unresolved native dependency", dependency: true, wantRetry: true},
+		{name: "unresolved native dependency", dependency: true},
 		{name: "untyped machine blocker", signal: &workpad.Signal{Status: workpad.StatusBlocked}, wantRetry: true},
 		{name: "typed human action", signal: &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, HumanAction: "May the requested scope include publishing?"}},
 		{name: "operator stop", operator: true},
+		{name: "stop reason without a decision", condition: "reason", wantRetry: true},
 		{name: "expired human judgment", condition: "human-expired", signal: &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, HumanAction: "Approve requested scope"}},
 		{name: "changed human revision", condition: "human-revision", signal: &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, HumanAction: "Approve requested scope"}},
 	} {
@@ -1479,7 +926,7 @@ func TestBlockedRecoveryRecomputesDispatchWithoutDerivedHolds(t *testing.T) {
 				}
 				tracker := &terminalRetryConnector{issues: map[string]connector.Issue{issue.ID: issue}}
 				cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "Rework"}, TerminalStates: []string{"Done"}, FailureRetryBaseDelay: time.Second, MaxRetryBackoff: time.Minute})
-				db := openWorkAttemptRecoveryStore(t, t.Context())
+				db := &autoPromoteWorkflowMetricsRecorder{}
 				o := &Orchestrator{cfg: cfg, connector: tracker, workflowMetrics: db}
 				state := newState(cfg)
 				hold := workflowLaneBlockedRecoveryMetadata{Owner: blockedRecoveryOwnerOrchestrator, Cause: workAttemptErrorRunner, SourceRevision: holdSourceRevision(issue), ExpiresAt: now.Add(time.Hour)}
@@ -1494,8 +941,12 @@ func TestBlockedRecoveryRecomputesDispatchWithoutDerivedHolds(t *testing.T) {
 					metadata.BlockedRecovery = &hold
 				}
 				reason := "machine_failure"
-				if tt.operator {
+				if tt.operator || tt.condition == "reason" {
 					reason = string(store.WorkAttemptTerminalOperatorStopped)
+				}
+				if tt.operator {
+					metadata.HumanAction = "Resume after the operator stop"
+					metadata.ReasonDetail = workpad.BlockedDetail("", metadata.HumanAction)
 				}
 				if tt.signal != nil && tt.signal.HumanAction != "" {
 					metadata.ReasonDetail = "```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: " + tt.signal.HumanAction + "\n```"
@@ -1547,10 +998,10 @@ func TestBlockedRecoveryRecomputesDispatchWithoutDerivedHolds(t *testing.T) {
 				}
 				decision := o.dispatchPlanner().dispatchableIssueDecisionForModelRequirement(issue, &state, false, now.Add(cfg.MaxRetryBackoff), "", false)
 				decisions = append(decisions, decision)
-				if tt.wantRetry && !tt.dependency && (tt.condition == "" || tt.condition == "expired" || tt.condition == "revision") && decision.reason != "" {
+				if tt.wantRetry && !tt.dependency && (tt.condition == "" || tt.condition == "expired" || tt.condition == "revision" || tt.condition == "source") && decision.reason != "" {
 					t.Fatalf("retry not dispatchable: %#v", decision)
 				}
-				if (!tt.wantRetry || tt.dependency || tt.condition == "lease" || tt.condition == "source" || tt.condition == "capacity" || tt.condition == "spend") && decision.reason == "" {
+				if (!tt.wantRetry || tt.dependency || tt.condition == "lease" || tt.condition == "capacity" || tt.condition == "spend") && decision.reason == "" {
 					t.Fatal("human intent became dispatchable")
 				}
 			}
@@ -1707,7 +1158,7 @@ func TestMachineFailuresUseRetryOwner(t *testing.T) {
 			o.handleRunResult(t.Context(), s, event)
 		}},
 		{"merge exhaustion", func(o *Orchestrator, s *State, r Running) {
-			o.blockExhaustedMergeWorker(t.Context(), s, r, runpkg.Completion{IssueID: r.Issue.ID, CompletedAt: now}, mergeWorkerRetryExhaustedReason, 50, errors.New("merge failed"))
+			o.retryMachineCompletion(t.Context(), s, runpkg.Completion{IssueID: r.Issue.ID, CompletedAt: now}, r, 50, "merge failed")
 		}},
 		{"merge duration", func(o *Orchestrator, s *State, r Running) {
 			o.parkMergeWorkerDurationExceeded(t.Context(), s, r, runpkg.Completion{IssueID: r.Issue.ID, CompletedAt: now}, time.Hour, "progress")
@@ -1733,11 +1184,7 @@ func TestMachineFailuresUseRetryOwner(t *testing.T) {
 			issue.PullRequest = &connector.PullRequest{Number: 1, HeadSHA: "head"}
 			tracker := &terminalRetryConnector{issues: map[string]connector.Issue{issue.ID: issue}}
 			cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress", "Rework"}, MaxRetryBackoff: time.Minute, FailureRetryBaseDelay: time.Second})
-			metrics, err := store.Open(t.Context(), store.Config{Backend: store.BackendSQLite, Path: filepath.Join(t.TempDir(), "retry.db")})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = metrics.Close() })
+			metrics := &autoPromoteWorkflowMetricsRecorder{}
 			scheduling := &hubSchedulingSource{}
 			o := &Orchestrator{cfg: cfg, connector: tracker, workflowMetrics: metrics, scheduling: scheduling}
 			state := newState(cfg)
@@ -1807,11 +1254,7 @@ func TestMachineFailuresUseRetryOwner(t *testing.T) {
 
 func TestMachineRetrySurvivesStoreRestart(t *testing.T) {
 	ctx := t.Context()
-	dbConfig := store.Config{Backend: store.BackendSQLite, Path: filepath.Join(t.TempDir(), "retry.db")}
-	db, err := store.Open(ctx, dbConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := newRuntimeFixture()
 	issue := terminalRetryTestIssue("durable-retry")
 	cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress", "Rework"}, FailureRetryBaseDelay: time.Second, MaxRetryBackoff: time.Minute, OutputTruncationMaxBytes: 100})
 	tracker := &terminalRetryConnector{issues: map[string]connector.Issue{issue.ID: issue}}
@@ -1826,13 +1269,6 @@ func TestMachineRetrySurvivesStoreRestart(t *testing.T) {
 		if len(want.Error) > cfg.OutputTruncationMaxBytes || !utf8.ValidString(want.Error) || want.Error == "" {
 			t.Fatalf("invalid bounded error: %q", want.Error)
 		}
-		if err := db.Close(); err != nil {
-			t.Fatal(err)
-		}
-		db, err = store.Open(ctx, dbConfig)
-		if err != nil {
-			t.Fatal(err)
-		}
 		o = &Orchestrator{cfg: cfg, connector: tracker, workflowMetrics: db, workAttempts: db}
 		state = newState(cfg)
 		o.restoreWorkAttemptRetryIntents(ctx, &state, []connector.Issue{issue}, now)
@@ -1845,7 +1281,115 @@ func TestMachineRetrySurvivesStoreRestart(t *testing.T) {
 		}
 		now = got.DueAt
 	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
+}
+
+type stubRetryReceiptExecution struct {
+	runpkg.Execution
+	receipt *tracker.NativeRetryReceipt
+}
+
+func (e stubRetryReceiptExecution) RetryReceipt() *tracker.NativeRetryReceipt {
+	if e.receipt == nil {
+		return nil
 	}
+	copyReceipt := *e.receipt
+	return &copyReceipt
+}
+
+func TestExecutionRetryReceiptSurvivesOrchestratorRestart(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 4, 14, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name      string
+		attempt   int
+		delay     time.Duration
+		reject    bool
+		wantEvent string
+	}{
+		{name: "retry machine failure persists hub receipt", attempt: 3, delay: 36 * time.Second},
+		{name: "reject unavailable completion persists hub receipt", attempt: 4, delay: 72 * time.Second, reject: true, wantEvent: "pre_provider_retry_scheduled"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			db := newRuntimeFixture()
+			issue := terminalRetryTestIssue("receipt-restart")
+			cfg := normalizeConfig(Config{
+				ActiveStates:          []string{"Todo", "In Progress", "Rework"},
+				FailureRetryBaseDelay: time.Second,
+				MaxRetryBackoff:       5 * time.Minute,
+			})
+			conn := &terminalRetryConnector{issues: map[string]connector.Issue{issue.ID: issue}}
+			var logs bytes.Buffer
+			o := &Orchestrator{
+				cfg:             cfg,
+				connector:       conn,
+				workflowMetrics: db,
+				workAttempts:    db,
+				logger:          slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+			}
+			state := newState(cfg)
+			completedAt := now.Add(time.Second)
+			wantDueAt := completedAt.Add(tt.delay)
+			exec := stubRetryReceiptExecution{
+				receipt: &tracker.NativeRetryReceipt{
+					Attempt:         tt.attempt,
+					RetryEligibleAt: wantDueAt,
+					Signature:       "pre_provider:provider_identity_mismatch_model",
+				},
+			}
+			running := Running{
+				Issue:      issue,
+				Attempt:    1,
+				StartedAt:  now,
+				WorkerHost: "studio",
+			}
+			event := runpkg.Completion{
+				IssueID:     issue.ID,
+				CompletedAt: completedAt,
+				Err:         runpkg.ErrExecutionAuthorityUnavailable,
+				Request:     runpkg.RunRequest{Issue: issue, Execution: exec},
+			}
+			if tt.reject {
+				o.rejectUnavailableCompletion(ctx, &state, event, running, runpkg.ErrExecutionAuthorityUnavailable, false)
+			} else {
+				o.retryMachineCompletion(ctx, &state, event, running, 1, "pre-provider refusal")
+			}
+			inMemory, ok := state.Retry[issue.ID]
+			if !ok || inMemory.Attempt != tt.attempt || !inMemory.DueAt.Equal(wantDueAt) {
+				t.Fatalf("in-memory retry = %+v (ok=%t), want attempt %d due %s", inMemory, ok, tt.attempt, wantDueAt)
+			}
+			if tt.wantEvent != "" {
+				logOutput := logs.String()
+				for _, want := range []string{
+					tt.wantEvent,
+					fmt.Sprintf("retry_attempt=%d", tt.attempt),
+					fmt.Sprintf("retry_delay_seconds=%d", int64(tt.delay/time.Second)),
+				} {
+					if !strings.Contains(logOutput, want) {
+						t.Fatalf("logs missing %q:\n%s", want, logOutput)
+					}
+				}
+			}
+
+			restarted := &Orchestrator{cfg: cfg, connector: conn, workflowMetrics: db, workAttempts: db}
+			restored := newState(cfg)
+			restarted.restoreWorkAttemptRetryIntents(ctx, &restored, []connector.Issue{issue}, completedAt)
+			got, ok := restored.Retry[issue.ID]
+			if !ok || got.Attempt != tt.attempt || !got.DueAt.Equal(wantDueAt) || got.WorkerHost != running.WorkerHost {
+				t.Fatalf("restored retry after restart = %+v (ok=%t), want attempt %d due %s host %q", got, ok, tt.attempt, wantDueAt, running.WorkerHost)
+			}
+		})
+	}
+}
+
+type outageBackendError struct{ body string }
+
+func (outageBackendError) Error() string { return "backend protocol unavailable" }
+func (e outageBackendError) BackendErrorBody() string {
+	if e.body != "" {
+		return e.body
+	}
+	return `{"error":"protocol unavailable"}`
 }

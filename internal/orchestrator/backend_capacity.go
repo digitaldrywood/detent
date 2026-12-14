@@ -62,7 +62,7 @@ func (o *Orchestrator) handleBackendCapacityError(
 ) {
 	running = o.restoreBackendCapacityIssueState(ctx, state, running, event.CompletedAt)
 	outage := o.registerBackendOutage(state, capacityErr, event.CompletedAt, running.CapacityProbe)
-	attemptCompleted := o.completeDurableWorkAttemptWithMetadata(
+	o.completeDurableWorkAttemptWithMetadata(
 		ctx,
 		state,
 		running,
@@ -75,24 +75,12 @@ func (o *Orchestrator) handleBackendCapacityError(
 		nil,
 	)
 	if workspaceIssueTerminal(running.Issue, o.cfg.TerminalStates) {
+		o.releaseTerminalAttemptClaim(ctx, state, running.Issue, event.CompletedAt)
 		o.releaseClaim(state, running.Issue.ID)
 		return
 	}
-	var parked bool
-	running.Issue, _, parked = o.demoteTerminalAttemptRetry(
-		ctx,
-		state,
-		running.Issue,
-		running.WorkProductPushed,
-		workAttemptErrorRunner,
-		attemptCompleted,
-		running.Mode,
-		running.DiffStats,
-		event.CompletedAt,
-	)
-	if parked {
-		return
-	}
+	running.Issue, _ = o.demoteTerminalAttemptRetry(ctx, state, running.Issue, running.WorkProductPushed, event.CompletedAt)
+	o.releaseTerminalAttemptClaim(ctx, state, running.Issue, event.CompletedAt)
 	o.scheduleBackendCapacityRetry(state, running, outage)
 	recordStateEvent(state, telemetry.ActivityEvent{
 		At:      event.CompletedAt,
@@ -120,7 +108,7 @@ func (o *Orchestrator) registerBackendOutage(
 	observedAt time.Time,
 	capacityProbe bool,
 ) BackendOutage {
-	if capacityErr == nil || capacityErr.Details.Type == backendcapacity.ErrorTypeTransientOverload {
+	if capacityErr == nil || capacityErr.Details.Type == backendcapacity.ErrorTypeTransientOverload || o.cfg.subscriptionBilling() && capacityErr.Details.Type == backendcapacity.ErrorTypeUsageLimit {
 		return BackendOutage{}
 	}
 	if observedAt.IsZero() {
@@ -174,17 +162,52 @@ func backendCapacityProviderOutage(outage BackendOutage) bool {
 	return outage.Kind == "http_404" || (len(outage.Kind) == len("http_500") && strings.HasPrefix(outage.Kind, "http_5"))
 }
 
+func (o *Orchestrator) subscriptionQuotaOutage(outage BackendOutage) bool {
+	switch outage.Scope.BackendKind {
+	case workflowconfig.AgentBackendCodex, workflowconfig.AgentBackendClaudeCode, workflowconfig.AgentBackendPiAgent, workflowconfig.AgentBackendOpenCode, workflowconfig.AgentBackendAntigravity:
+		return o.cfg.subscriptionBilling() && outage.Scope.Hosted() && !backendCapacityProviderOutage(outage)
+	default:
+		return false
+	}
+}
+
 func backendCapacityCanary(outage BackendOutage) bool {
 	return backendCapacityProviderOutage(outage) || outage.QuotaReadUnsupported
 }
 
 func (o *Orchestrator) refreshBackendCapacity(ctx context.Context, state *State, now time.Time) {
+	if o.cfg.subscriptionBilling() {
+		clearedQuota := false
+		for key, outage := range state.BackendOutages {
+			if o.subscriptionQuotaOutage(outage) {
+				clearedQuota = true
+				delete(state.BackendOutages, key)
+				delete(state.DispatchRecoveries, dispatchRecoveryBackendCapacity+":"+outage.Scope.Key())
+				releaseBackendCapacityRetries(state, outage.Scope, now)
+			}
+		}
+		for key, recovery := range state.BackendRecoveries {
+			if o.subscriptionQuotaOutage(recovery.Outage) {
+				clearedQuota = true
+				delete(state.BackendRecoveries, key)
+				delete(state.DispatchRecoveries, dispatchRecoveryBackendCapacity+":"+recovery.Outage.Scope.Key())
+				releaseBackendCapacityRetries(state, recovery.Outage.Scope, now)
+			}
+		}
+		if clearedQuota {
+			if key, outage, held := githubLookupBackoff(state.BackendOutages); held && outage.Trigger == githubLookupTriggerProvider {
+				delete(state.BackendOutages, key)
+				delete(state.DispatchRecoveries, dispatchRecoveryGitHubLookup)
+			}
+		}
+		return
+	}
 	if o.capacityReader == nil {
 		return
 	}
 	for _, key := range sortedKeys(state.BackendOutages) {
 		outage := state.BackendOutages[key]
-		if outage.Scope.BackendKind != workflowconfig.AgentBackendCodex && outage.Scope.BackendKind != workflowconfig.AgentBackendClaudeCode && outage.Scope.BackendKind != workflowconfig.AgentBackendPiAgent && outage.Scope.BackendKind != workflowconfig.AgentBackendOpenCode {
+		if outage.Scope.BackendKind != workflowconfig.AgentBackendCodex && outage.Scope.BackendKind != workflowconfig.AgentBackendClaudeCode && outage.Scope.BackendKind != workflowconfig.AgentBackendPiAgent && outage.Scope.BackendKind != workflowconfig.AgentBackendOpenCode && outage.Scope.BackendKind != workflowconfig.AgentBackendAntigravity {
 			continue
 		}
 		if backendCapacityProviderOutage(outage) || !outage.Scope.Hosted() || outage.ProbeIssueID != "" ||
@@ -325,7 +348,7 @@ func (o *Orchestrator) backendCapacityDispatch(
 		return backendcapacity.Scope{}, "", false
 	}
 	key, outage, ok := matchingBackendOutage(state.BackendOutages, scope)
-	if !ok {
+	if !ok || o.subscriptionQuotaOutage(outage) {
 		return scope, "", false
 	}
 	if !backendCapacityCanary(outage) {
@@ -365,7 +388,7 @@ func (o *Orchestrator) validatorCapacityDispatch(
 		return backendcapacity.Scope{}, "", false
 	}
 	key, outage, ok := matchingBackendOutage(state.BackendOutages, scope)
-	if !ok {
+	if !ok || o.subscriptionQuotaOutage(outage) {
 		return scope, "", false
 	}
 	if !backendCapacityCanary(outage) {
@@ -394,6 +417,9 @@ func (o *Orchestrator) publishValidatorCapacityEvent(ctx context.Context, event 
 
 func (o *Orchestrator) handleValidatorCapacityEvent(state *State, event validatorCapacityEvent) {
 	if event.CapacityErr != nil {
+		if o.cfg.subscriptionBilling() && event.CapacityErr.Details.Type == backendcapacity.ErrorTypeUsageLimit {
+			return
+		}
 		if event.CapacityErr.Details.Type == backendcapacity.ErrorTypeTransientOverload {
 			if event.CapacityProbe {
 				releaseBackendCapacityProbe(state, Running{CapacityScope: event.Scope, CapacityProbe: true})
@@ -505,7 +531,7 @@ func (o *Orchestrator) recoverBackendCapacityFromStatus(
 	rateLimits *telemetry.RateLimits,
 	observedAt time.Time,
 ) {
-	if o.capacityStatus == nil || rateLimits == nil || !running.CapacityScope.Hosted() {
+	if o.cfg.subscriptionBilling() || o.capacityStatus == nil || rateLimits == nil || !running.CapacityScope.Hosted() {
 		return
 	}
 	status, ok := o.capacityStatus.BackendCapacityStatus(running.CapacityScope, rateLimits)
@@ -595,7 +621,7 @@ func (o *Orchestrator) completeBackendCapacityRecovery(
 		state.BackendRecoveries = map[string]BackendRecovery{}
 	}
 	state.BackendRecoveries[key] = BackendRecovery{Outage: outage, RecoveredAt: recoveredAt}
-	o.activateBackendDispatchRecovery(state, outage, recoveredAt)
+	delete(state.DispatchRecoveries, dispatchRecoveryBackendCapacity+":"+outage.Scope.Key())
 	releaseBackendCapacityRetries(state, outage.Scope, recoveredAt)
 	recordStateEvent(state, telemetry.ActivityEvent{
 		At:      recoveredAt,

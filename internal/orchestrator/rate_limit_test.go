@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
+	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/scheduler"
@@ -780,7 +781,6 @@ func TestWorkerGitHubRESTHeadroomCompletionDefersWithoutBreakerStrike(t *testing
 		StartedAt: now.Add(-42 * time.Second), DiffStats: DiffStats{Status: "clean"},
 	}
 	state.Claimed[issue.ID] = Claimed{Issue: issue, ClaimedAt: now.Add(-42 * time.Second)}
-	state.FailureBreaker.Failures["existing"] = []ProjectFailure{{IssueID: "other", At: now.Add(-time.Minute)}}
 	headroomErr := errors.New("run agent turn: worker github REST budget reached reserved headroom: consumer=shared_pool credential_identity=github-rest:worker remaining=1009 reserve=1250 reset_at=2026-08-16T00:00:00Z")
 	workerBudget := telemetry.RESTBudget{
 		Consumer: telemetry.RESTConsumerSharedPool, CredentialIdentity: "github-rest:worker",
@@ -809,9 +809,6 @@ func TestWorkerGitHubRESTHeadroomCompletionDefersWithoutBreakerStrike(t *testing
 	wantRetryAt := resetAt.Add(backendCapacityResetJitter)
 	if !ok || retry.Attempt != 4 || !retry.DueAt.Equal(wantRetryAt) {
 		t.Fatalf("Retry[%q] = %#v, want same-attempt retry at %s", issue.ID, retry, wantRetryAt)
-	}
-	if got := len(state.FailureBreaker.Failures["existing"]); got != 1 || state.FailureBreaker.Active() {
-		t.Fatalf("FailureBreaker = %#v, want existing evidence unchanged and inactive", state.FailureBreaker)
 	}
 	if _, blocked := state.Blocked[issue.ID]; blocked {
 		t.Fatalf("Blocked[%q] present after capacity deferral", issue.ID)
@@ -1628,10 +1625,9 @@ func TestGitHubLookupBackoffAllowsDispatch(t *testing.T) {
 
 	providerScope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
 	tests := []struct {
-		name             string
-		state            *State
-		capacityProbeKey string
-		want             bool
+		name  string
+		state *State
+		want  bool
 	}{
 		{name: "no state", want: true},
 		{name: "no outage", state: &State{}, want: true},
@@ -1652,7 +1648,6 @@ func TestGitHubLookupBackoffAllowsDispatch(t *testing.T) {
 					LastProbeResult: githubLookupProbeResultBackingOff,
 				},
 			}},
-			capacityProbeKey: "codex",
 		},
 		{
 			name: "provider canary due",
@@ -1661,11 +1656,10 @@ func TestGitHubLookupBackoffAllowsDispatch(t *testing.T) {
 					Scope:           githubLookupBackoffScope,
 					Kind:            githubLookupBackoffKind,
 					Trigger:         githubLookupTriggerProvider,
-					LastProbeResult: githubLookupProbeResultProviderDue,
+					LastProbeResult: "provider_probe_due",
 				},
 			}},
-			capacityProbeKey: "codex",
-			want:             true,
+			want: true,
 		},
 		{
 			name: "ordinary attempt while provider canary due",
@@ -1674,9 +1668,10 @@ func TestGitHubLookupBackoffAllowsDispatch(t *testing.T) {
 					Scope:           githubLookupBackoffScope,
 					Kind:            githubLookupBackoffKind,
 					Trigger:         githubLookupTriggerProvider,
-					LastProbeResult: githubLookupProbeResultProviderDue,
+					LastProbeResult: "provider_probe_due",
 				},
 			}},
+			want: true,
 		},
 	}
 
@@ -1684,14 +1679,14 @@ func TestGitHubLookupBackoffAllowsDispatch(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := githubLookupBackoffAllowsDispatch(tt.state, tt.capacityProbeKey); got != tt.want {
+			if got := githubLookupBackoffAllowsDispatch(tt.state); got != tt.want {
 				t.Fatalf("githubLookupBackoffAllowsDispatch() = %v, want %v", got, tt.want)
 			}
 		})
 	}
 }
 
-func TestGitHubLookupBackoffProbesAndRecoversGradually(t *testing.T) {
+func TestGitHubLookupBackoffProbesAndResumes(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, 7, 17, 9, 0, 0, 0, time.UTC)
@@ -1740,9 +1735,8 @@ func TestGitHubLookupBackoffProbesAndRecoversGradually(t *testing.T) {
 	if _, _, active := githubLookupBackoff(state.BackendOutages); active {
 		t.Fatalf("BackendOutages = %#v, want lookup backoff cleared", state.BackendOutages)
 	}
-	recovery := state.DispatchRecoveries[dispatchRecoveryGitHubLookup]
-	if recovery.Status != dispatchRecoveryStatusRamping || recovery.Limit != 1 {
-		t.Fatalf("DispatchRecoveries[%q] = %#v, want one-at-a-time ramp", dispatchRecoveryGitHubLookup, recovery)
+	if recovery, held := state.DispatchRecoveries[dispatchRecoveryGitHubLookup]; held {
+		t.Fatalf("recovered lookup still limits dispatch: %+v", recovery)
 	}
 	for _, want := range []string{"github lookup backoff scheduled", "trigger=github_graphql_rate_limit", "delay=", "next_probe_at="} {
 		if !strings.Contains(logs.String(), want) {
@@ -1829,7 +1823,7 @@ func TestGitHubRESTFanoutDeferralDoesNotStartLookupBackoff(t *testing.T) {
 	}
 }
 
-func TestTickBacksOffGitHubLookupsDuringProviderOutage(t *testing.T) {
+func TestTickContinuesGitHubLookupsDuringProviderOutage(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, 7, 17, 9, 0, 0, 0, time.UTC)
@@ -1844,7 +1838,7 @@ func TestTickBacksOffGitHubLookupsDuringProviderOutage(t *testing.T) {
 	providerScope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
 	state.BackendOutages[providerScope.Key()] = BackendOutage{
 		Scope:       providerScope,
-		Kind:        string(backendcapacity.ErrorTypeUsageLimit),
+		Kind:        "http_503",
 		Reason:      "provider responses unavailable",
 		DetectedAt:  now.Add(-time.Minute),
 		ResumeAt:    now.Add(5 * time.Minute),
@@ -1855,15 +1849,15 @@ func TestTickBacksOffGitHubLookupsDuringProviderOutage(t *testing.T) {
 
 	orch.tick(context.Background(), &state, now)
 
-	if tracker.fetchCandidateCalls != 0 || tracker.fetchByStatesCalls != 0 {
-		t.Fatalf("tracker calls = candidates %d states %d, want none", tracker.fetchCandidateCalls, tracker.fetchByStatesCalls)
+	if tracker.fetchCandidateCalls != 1 {
+		t.Fatalf("candidate reads = %d, want 1", tracker.fetchCandidateCalls)
 	}
-	if _, outage, ok := githubLookupBackoff(state.BackendOutages); !ok || outage.Trigger != githubLookupTriggerProvider {
-		t.Fatalf("BackendOutages = %#v, want provider-triggered lookup backoff", state.BackendOutages)
+	if _, outage, ok := githubLookupBackoff(state.BackendOutages); ok {
+		t.Fatalf("provider outage stopped GitHub reads: %+v", outage)
 	}
 }
 
-func TestProviderLookupProbeWindowIsSingleUse(t *testing.T) {
+func TestLegacyProviderLookupWaitExpiresIndependently(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, 7, 17, 9, 0, 0, 0, time.UTC)
@@ -1880,15 +1874,15 @@ func TestProviderLookupProbeWindowIsSingleUse(t *testing.T) {
 		Trigger:         githubLookupTriggerProvider,
 		NextProbeAt:     now,
 		ProbeAttempts:   3,
-		LastProbeResult: githubLookupProbeResultProviderDue,
+		LastProbeResult: "provider_probe_due",
 	}
 	orch := newRateLimitTestOrchestrator(cfg, &rateLimitConnector{})
 
-	orch.finalizeGitHubLookupProviderProbe(&state, now)
-
-	_, outage, ok := githubLookupBackoff(state.BackendOutages)
-	if !ok || outage.ProbeAttempts != 4 || !outage.NextProbeAt.After(now) || outage.LastProbeResult != githubLookupProbeResultBackingOff {
-		t.Fatalf("lookup backoff = %#v, want next step after one due window", outage)
+	if orch.githubLookupBackoffGate(t.Context(), &state, now) {
+		t.Fatal("provider wait blocked an independent GitHub lookup")
+	}
+	if _, _, ok := githubLookupBackoff(state.BackendOutages); ok {
+		t.Fatal("stale provider wait survived")
 	}
 }
 
@@ -1907,6 +1901,7 @@ func TestTickProviderProbeWindowReachesCandidateFetch(t *testing.T) {
 	providerScope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
 	state.BackendOutages[providerScope.Key()] = BackendOutage{
 		Scope:       providerScope,
+		Kind:        "http_503",
 		NextProbeAt: now,
 	}
 	state.BackendOutages[githubLookupBackoffScope.Key()] = BackendOutage{
@@ -1924,9 +1919,8 @@ func TestTickProviderProbeWindowReachesCandidateFetch(t *testing.T) {
 	if tracker.fetchCandidateCalls != 1 {
 		t.Fatalf("FetchCandidateIssues() calls = %d, want provider canary window to reach candidate fetch", tracker.fetchCandidateCalls)
 	}
-	_, outage, ok := githubLookupBackoff(state.BackendOutages)
-	if !ok || outage.ProbeAttempts != 2 || outage.LastProbeResult != githubLookupProbeResultBackingOff {
-		t.Fatalf("lookup backoff = %#v, want single-use probe window followed by next step", outage)
+	if _, _, ok := githubLookupBackoff(state.BackendOutages); ok {
+		t.Fatal("tick rearmed a provider wait on GitHub")
 	}
 }
 
@@ -2366,13 +2360,8 @@ func TestGitHubLookupBackoffSecondaryDeadline(t *testing.T) {
 			if orch.githubLookupBackoffGate(t.Context(), &state, deadline) {
 				t.Fatal("did not recover at deadline")
 			}
-			if _, allowed, _ := tryReserveDispatchRecovery(&state, "issue-1", deadline); !allowed {
-				t.Fatal("recovery did not admit canary")
-			}
-			orch.advanceDispatchRecovery(&state, "issue-1", deadline.Add(time.Second))
-			before := state.DispatchRecoveries[dispatchRecoveryGitHubLookup]
-			if before.Limit != 2 {
-				t.Fatalf("recovery limit = %d, want 2", before.Limit)
+			if _, held := state.DispatchRecoveries[dispatchRecoveryGitHubLookup]; held {
+				t.Fatal("lookup still throttled after a successful probe")
 			}
 			state.RateLimits = &telemetry.RateLimits{GitHubGraphQL: &telemetry.RateLimitBucket{Limit: 5000, Remaining: 3000}}
 			for i := 1; i <= 3; i++ {
@@ -2380,9 +2369,8 @@ func TestGitHubLookupBackoffSecondaryDeadline(t *testing.T) {
 					t.Fatal("expired throttle restarted backoff")
 				}
 			}
-			after := state.DispatchRecoveries[dispatchRecoveryGitHubLookup]
-			if after.Limit != before.Limit || tracker.probeCalls != 1 {
-				t.Fatalf("recovery restarted: before %#v after %#v", before, after)
+			if _, held := state.DispatchRecoveries[dispatchRecoveryGitHubLookup]; held || tracker.probeCalls != 1 {
+				t.Fatalf("recovery restarted: held %t probes %d", held, tracker.probeCalls)
 			}
 		})
 	}
@@ -2432,4 +2420,56 @@ func TestCleanupIDReadUsesProbeAndPreservesActiveOwnership(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRateWindowPacingSnapshot(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 8, 18, 12, 0, 0, 0, time.UTC)
+	freshAt := now.Add(-time.Minute)
+	staleAt := now.Add(-16 * time.Minute)
+	tests := []struct {
+		name             string
+		pacing           workflowconfig.RateWindowPacing
+		limits           *telemetry.RateLimits
+		wantStatus       string
+		wantCeiling      int
+		wantApplicable   bool
+		wantScaling      bool
+		wantRemaining    float64
+		wantHasRemaining bool
+	}{
+		{name: "missing fails open", wantStatus: telemetry.RateWindowBucketMissing, wantCeiling: 10},
+		{name: "stale fails open", limits: pacingRateLimits(10, &staleAt), wantStatus: telemetry.RateWindowBucketStale, wantCeiling: 10, wantRemaining: 10, wantHasRemaining: true},
+		{name: "fresh quota is diagnostic only", limits: pacingRateLimits(10, &freshAt), wantStatus: telemetry.RateWindowBucketFresh, wantCeiling: 10, wantRemaining: 10, wantHasRemaining: true},
+		{name: "off reports but does not scale", pacing: workflowconfig.RateWindowPacing{Mode: workflowconfig.RateWindowPacingOff}, limits: pacingRateLimits(10, &freshAt), wantStatus: telemetry.RateWindowBucketFresh, wantCeiling: 10, wantRemaining: 10, wantHasRemaining: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := normalizeConfig(Config{
+				BillingMode:         workflowconfig.BillingModeSubscription,
+				RateWindowPacing:    tt.pacing,
+				MaxConcurrentAgents: 10,
+			})
+			state := newState(cfg)
+			state.RateLimits = tt.limits
+			got := state.Snapshot(now).Dispatch.RateWindowPacing
+			if got.BucketStatus != tt.wantStatus || got.PermitCeiling != tt.wantCeiling || got.Applicable != tt.wantApplicable || got.ScalingApplied != tt.wantScaling {
+				t.Fatalf("RateWindowPacing = %#v", got)
+			}
+			if (got.ObservedRemainingPercent != nil) != tt.wantHasRemaining {
+				t.Fatalf("ObservedRemainingPercent = %v, want presence %t", got.ObservedRemainingPercent, tt.wantHasRemaining)
+			}
+			if tt.wantHasRemaining && *got.ObservedRemainingPercent != tt.wantRemaining {
+				t.Fatalf("ObservedRemainingPercent = %v, want %.0f", *got.ObservedRemainingPercent, tt.wantRemaining)
+			}
+		})
+	}
+}
+
+func pacingRateLimits(remaining int64, observedAt *time.Time) *telemetry.RateLimits {
+	return &telemetry.RateLimits{Primary: &telemetry.RateLimitBucket{Remaining: remaining, Limit: 100, ObservedAt: observedAt}}
 }

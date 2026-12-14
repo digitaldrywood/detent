@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
+	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 )
 
 type CancellationCause struct {
 	Reason string `json:"reason"`
 	Source string `json:"source"`
-	err    error
+	Err    error  `json:"-"`
 }
 
 func (c *CancellationCause) Error() string {
@@ -17,7 +19,7 @@ func (c *CancellationCause) Error() string {
 }
 
 func (c *CancellationCause) Unwrap() error {
-	return c.err
+	return c.Err
 }
 
 func (c *CancellationCause) IsAvailabilityInterruption() bool {
@@ -43,12 +45,14 @@ func NewCancellationCause(cause error, source string) *CancellationCause {
 		reason string
 	}{
 		{ErrOperatorStopped, "operator_stopped"},
+		{ErrExecutionAuthorityUnavailable, "execution_authority_unavailable"},
 		{ErrLaneRevoked, "lane_revoked"},
 		{ErrMergeRevoked, "merge_revoked"},
 		{ErrCIUnavailable, "ci_unavailable"},
 		{ErrMergeWorkerStartupTimeout, "merge_worker_startup_timeout"},
 		{ErrMergeWorkerDurationExceeded, "merge_worker_duration_exceeded"},
 		{ErrSessionDurationExceeded, "session_duration_exceeded"},
+		{ErrSessionTurnLimitExceeded, "session_turn_limit_exceeded"},
 		{ErrTurnDurationExceeded, "turn_duration_exceeded"},
 		{ErrSessionMemoryCeilingExceeded, "session_memory_ceiling_exceeded"},
 		{context.DeadlineExceeded, "deadline_exceeded"},
@@ -61,7 +65,7 @@ func NewCancellationCause(cause error, source string) *CancellationCause {
 	if cause == nil {
 		cause = context.Canceled
 	}
-	return &CancellationCause{Reason: reason, Source: source, err: cause}
+	return &CancellationCause{Reason: reason, Source: source, Err: cause}
 }
 
 func preserveCancellation(ctx context.Context, err error, source string) error {
@@ -79,6 +83,22 @@ func preserveCancellation(ctx context.Context, err error, source string) error {
 		return errors.Join(NewCancellationCause(err, source), err)
 	}
 	return err
+}
+
+func UnretiredProviderSession(err error) bool {
+	var timeout *sessiontimeout.Error
+	return errors.Is(err, ErrProviderSessionUnretired) ||
+		(errors.Is(err, ErrWorkerProcessReap) && errors.As(err, &timeout))
+}
+
+func StopProviderSupervision(execution Execution, err error) bool {
+	if !UnretiredProviderSession(err) {
+		return false
+	}
+	if owner, ok := execution.(interface{ Cancel(error) }); ok {
+		owner.Cancel(err)
+	}
+	return true
 }
 
 func executionCancellation(req RunRequest) error {

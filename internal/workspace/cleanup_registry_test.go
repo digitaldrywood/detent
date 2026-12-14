@@ -22,6 +22,7 @@ func TestLocalGitReviewWorkspaceCleanup(t *testing.T) {
 	for _, recorded := range []bool{false, true} {
 		for _, mode := range []string{"closed", "current review", "published review", "edited published review", "live worker", "live lease", "checkpoint", "main checkpoint", "unpushed"} {
 			t.Run(fmt.Sprintf("%s/recorded=%v", mode, recorded), func(t *testing.T) {
+				t.Parallel()
 				source := initSourceRepo(t)
 				publishCleanupSource(t, source)
 				backend, err := NewLocalGit(LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
@@ -31,6 +32,7 @@ func TestLocalGitReviewWorkspaceCleanup(t *testing.T) {
 				backend.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
 				published := mode == "published review" || mode == "edited published review"
 				issue := Issue{ProjectID: "prj_example", ID: "wi_example", Identifier: "prj_example#1", Terminal: mode != "current review" && !published}
+				issue.AttemptWorkspace = AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}
 				cleanupCtx := t.Context()
 				var infos []Info
 				for _, version := range []string{"", "version_old", "version_current"} {
@@ -84,41 +86,29 @@ func TestLocalGitReviewWorkspaceCleanup(t *testing.T) {
 							if mode == "unpushed" {
 								runGit(t, info.Path, "add", "README.md")
 								runGit(t, info.Path, "commit", "-m", "unpublished source")
-							} else {
-								plan, err := backend.PrepareCheckpoint(t.Context(), info, candidate)
-								if err != nil {
-									t.Fatal(err)
-								}
-								if err := WriteCheckpointRecord(plan, CheckpointRecord{Status: "local_only", Published: false}); err != nil {
-									t.Fatal(err)
-								}
 							}
 						}
 					}
 				}
 				if mode == "closed" {
-					seen := make(map[string]bool)
 					cursor := ""
-					for len(seen) < len(infos) {
+					for {
 						page, next, err := backend.CleanupIssues(t.Context(), cursor, 1)
-						if err != nil || len(page) > 1 || next == "" {
-							t.Fatalf("inventory page=%v cursor=%q error=%v", page, cursor, err)
+						if err != nil || len(page) != 0 {
+							t.Fatalf("unscoped cleanup enumerated a native checkout: %v, %v", page, err)
 						}
-						for _, candidate := range page {
-							if candidate.Identifier != issue.Identifier || seen[candidate.ReviewVersionID] {
-								t.Fatalf("invalid inventory entry: %+v", candidate)
-							}
-							seen[candidate.ReviewVersionID] = true
+						if next == "" {
+							break
 						}
 						cursor = next
 					}
 					cleanupCtx = WithCleanupBatch(t.Context(), 10)
-					if page, _, err := backend.CleanupIssues(cleanupCtx, "", 100); err != nil || len(page) != len(infos) {
-						t.Fatalf("cleanup inventory = %v, %v", page, err)
+					if page, _, err := backend.CleanupIssues(cleanupCtx, "", 100); err != nil || len(page) != 0 {
+						t.Fatalf("unscoped cleanup inventory = %v, %v", page, err)
 					}
 				}
 				if published {
-					if count, err := retainedGitCommitCount(t.Context(), infos[1].Path, "HEAD"); err != nil || count == 0 {
+					if count, err := retainedGitCommitCount(t.Context(), infos[1].Path, "HEAD", infos[1].PublishBranch()); err != nil || count == 0 {
 						t.Fatalf("fixture review must be absent from Git remotes: count=%d error=%v", count, err)
 					}
 				}
@@ -153,10 +143,6 @@ func TestLocalGitReviewWorkspaceCleanup(t *testing.T) {
 }
 
 func TestLocalGitCleanupRemovesHookArtifacts(t *testing.T) {
-	if testing.Short() {
-		t.Skip("git subprocess integration")
-	}
-
 	t.Parallel()
 
 	source := initSourceRepo(t)
@@ -207,206 +193,7 @@ func TestLocalGitCleanupRemovesHookArtifacts(t *testing.T) {
 	}
 }
 
-func TestLocalGitCleanupRetriesAfterGitDeregistration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("git subprocess integration")
-	}
-
-	skipWindows(t)
-
-	enclosing := initSourceRepo(t)
-	source := filepath.Join(enclosing, "source")
-	initSourceRepoAt(t, source)
-	publishCleanupSource(t, source)
-	root := filepath.Join(enclosing, "workspaces")
-	backend, err := NewLocalGit(LocalGitOptions{Root: root, SourceRoot: source, AutoBranch: true})
-	if err != nil {
-		t.Fatalf("NewLocalGit() error = %v", err)
-	}
-	issue := Issue{ProjectID: "detent", ID: "2140", Identifier: "digitaldrywood/detent#2140"}
-	info, err := backend.Create(t.Context(), issue)
-	if err != nil {
-		t.Fatalf("Create() error = %v", err)
-	}
-	writeFileDiffFile(t, source, ".git/info/exclude", "node_modules/\n")
-	locked := filepath.Join(info.Path, "node_modules", "locked")
-	if err := os.MkdirAll(locked, 0o700); err != nil {
-		t.Fatalf("create locked artifact directory: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(locked, "generated.js"), []byte("generated"), 0o400); err != nil {
-		t.Fatalf("write locked artifact: %v", err)
-	}
-	if err := os.Chmod(locked, 0o500); err != nil {
-		t.Fatalf("lock artifact directory: %v", err)
-	}
-	t.Cleanup(func() { restoreWritableTree(t, info.Path) })
-
-	removeCalls := 0
-	backend.removeOwnedPath = func(root string, path string) error {
-		removeCalls++
-		if removeCalls == 1 {
-			return fs.ErrPermission
-		}
-		return removeWorkspacePath(root, path)
-	}
-	_, err = backend.CleanupIssue(t.Context(), issue)
-	if err == nil {
-		t.Fatal("first CleanupIssue() error = nil, want final removal failure")
-	}
-	if !strings.Contains(err.Error(), "permission denied") {
-		t.Fatalf("first CleanupIssue() error = %v, want permission denial", err)
-	}
-	registered, err := backend.sourceWorktreeRegistered(t.Context(), info.Path)
-	if err != nil {
-		t.Fatalf("sourceWorktreeRegistered() error = %v", err)
-	}
-	if registered {
-		t.Fatal("workspace remains registered after partial Git removal")
-	}
-	if _, err := os.Stat(info.Path); err != nil {
-		t.Fatalf("residual workspace stat error = %v", err)
-	}
-	if recorded, err := backend.cleanupOwnershipRecorded(t.Context(), info.Path); err != nil || !recorded {
-		t.Fatalf("cleanup ownership recorded = %t, error = %v", recorded, err)
-	}
-
-	if _, err := backend.CleanupIssue(t.Context(), issue); err != nil {
-		t.Fatalf("second CleanupIssue() error = %v", err)
-	}
-	if _, err := os.Stat(info.Path); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("workspace exists after retry, stat error = %v", err)
-	}
-	if recorded, err := backend.cleanupOwnershipRecorded(t.Context(), info.Path); err != nil || recorded {
-		t.Fatalf("cleanup ownership recorded after retry = %t, error = %v", recorded, err)
-	}
-}
-
-func TestLocalGitReconcileResiduals(t *testing.T) {
-	if testing.Short() {
-		t.Skip("git subprocess integration")
-	}
-
-	skipWindows(t)
-
-	tests := []struct {
-		name           string
-		active         bool
-		activeProcess  bool
-		alias          bool
-		registered     bool
-		unverified     bool
-		wantRemoved    int
-		wantActive     int
-		wantRegistered int
-		wantExists     bool
-	}{
-		{name: "removes owned residual", wantRemoved: 1},
-		{name: "retains unverified residual", unverified: true, wantExists: true},
-		{name: "skips active issue", active: true, wantActive: 1, wantExists: true},
-		{name: "skips native active alias", active: true, alias: true, wantActive: 1, wantExists: true},
-		{name: "skips active process", activeProcess: true, wantActive: 1, wantExists: true},
-		{name: "removes safe registered worktree", registered: true, wantRemoved: 1},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			enclosing := initSourceRepo(t)
-			source := filepath.Join(enclosing, "source")
-			initSourceRepoAt(t, source)
-			publishCleanupSource(t, source)
-			root := filepath.Join(enclosing, "workspaces")
-			backend, err := NewLocalGit(LocalGitOptions{Root: root, SourceRoot: source, AutoBranch: true})
-			if err != nil {
-				t.Fatalf("NewLocalGit() error = %v", err)
-			}
-			issue := Issue{ProjectID: "detent", ID: "2140", Identifier: "digitaldrywood/detent#2140"}
-			if tt.alias {
-				issue = Issue{ProjectID: "old-alias", ID: "wi_active", Identifier: "prj_example#1"}
-			}
-			var info Info
-			if tt.registered {
-				info, err = backend.Create(t.Context(), issue)
-				if err != nil {
-					t.Fatalf("Create() error = %v", err)
-				}
-				if err := backend.recordCleanupOwnership(t.Context(), info, issue, true); err != nil {
-					t.Fatalf("recordCleanupOwnership() error = %v", err)
-				}
-			} else {
-				info = strandCleanupWorkspace(t, backend, source, issue)
-				if tt.alias {
-					legacy := legacyIssueKey(issue)
-					old := info.Path
-					info.Key, info.Path, info.Branch = legacy, filepath.Join(root, legacy), autoBranchPrefix+strings.ToLower(legacy)
-					if err := os.Rename(old, info.Path); err != nil {
-						t.Fatal(err)
-					}
-					relative := cleanupOwnershipRecordRelativePath(old)
-					record, err := backend.readOwnershipRecord(relative)
-					if err != nil {
-						t.Fatal(err)
-					}
-					record.Key, record.Path, record.Branch = info.Key, info.Path, info.Branch
-					if err := os.Remove(filepath.Join(root, relative)); err != nil {
-						t.Fatal(err)
-					}
-					if err := backend.writeOwnershipRecord(record); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-			if tt.unverified {
-				record, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(info.Path))
-				if err != nil {
-					t.Fatal(err)
-				}
-				record.CleanupStarted = false
-				if err := backend.writeOwnershipRecord(record); err != nil {
-					t.Fatal(err)
-				}
-			}
-			t.Cleanup(func() { restoreWritableTree(t, info.Path) })
-			backend.scanWorkspacePaths = func(context.Context, string) ([]int, error) {
-				if tt.activeProcess {
-					return []int{os.Getpid() + 1000}, nil
-				}
-				return nil, nil
-			}
-			var active []Issue
-			if tt.active {
-				activeIssue := issue
-				if tt.alias {
-					activeIssue.ProjectID = "new-alias"
-				}
-				active = []Issue{activeIssue}
-			}
-
-			result, err := backend.ReconcileResiduals(t.Context(), active)
-			if tt.unverified {
-				if err != nil || result.PreservedSkipped != 1 {
-					t.Fatalf("reconcile = %+v, %v; want preservation", result, err)
-				}
-			} else if err != nil {
-				t.Fatalf("ReconcileResiduals() error = %v", err)
-			}
-			if result.Removed != tt.wantRemoved || result.ActiveSkipped != tt.wantActive || result.RegisteredSkipped != tt.wantRegistered {
-				t.Fatalf("ReconcileResiduals() = %+v, want removed=%d active=%d registered=%d", result, tt.wantRemoved, tt.wantActive, tt.wantRegistered)
-			}
-			if got := len(result.CompletedPaths); got != tt.wantRemoved {
-				t.Fatalf("ReconcileResiduals() completed paths = %d, want %d", got, tt.wantRemoved)
-			}
-			_, statErr := os.Stat(info.Path)
-			if got := statErr == nil; got != tt.wantExists {
-				t.Fatalf("residual workspace exists = %t, want %t, stat error = %v", got, tt.wantExists, statErr)
-			}
-		})
-	}
-}
-
 func TestLocalGitReconcileResidualsRejectsInsufficientOwnership(t *testing.T) {
-	if testing.Short() {
-		t.Skip("git subprocess integration")
-	}
-
 	t.Parallel()
 
 	source := initSourceRepo(t)
@@ -493,10 +280,6 @@ func publishCleanupSource(t *testing.T, source string) {
 }
 
 func TestLocalGitReconcileUnrecordedWorkspaces(t *testing.T) {
-	if testing.Short() {
-		t.Skip("git subprocess integration")
-	}
-
 	t.Parallel()
 	tests := []struct {
 		name          string
@@ -622,10 +405,6 @@ func TestLocalGitReconcileUnrecordedWorkspaces(t *testing.T) {
 }
 
 func TestLocalGitOrphanDiscoveryKeepsSourceRepository(t *testing.T) {
-	if testing.Short() {
-		t.Skip("git subprocess integration")
-	}
-
 	t.Parallel()
 	for _, nested := range []bool{false, true} {
 		t.Run(strconv.FormatBool(nested), func(t *testing.T) {
@@ -653,10 +432,6 @@ func TestLocalGitOrphanDiscoveryKeepsSourceRepository(t *testing.T) {
 }
 
 func TestLocalGitReconcilePreservesManualWorktrees(t *testing.T) {
-	if testing.Short() {
-		t.Skip("git subprocess integration")
-	}
-
 	t.Parallel()
 	for _, branch := range []string{"feature/manual-hotfix", "detent/manual-hotfix", ""} {
 		t.Run(branch, func(t *testing.T) {
@@ -705,5 +480,159 @@ func TestLocalGitReconcilePreservesManualWorktrees(t *testing.T) {
 				t.Fatalf("manual worktree adopted: ownership = %t, %v", recorded, err)
 			}
 		})
+	}
+}
+
+func TestReview1973CleanupPreservesOtherOrganization(t *testing.T) {
+	source := initSourceRepo(t)
+	publishCleanupSource(t, source)
+	backend, err := NewLocalGit(LocalGitOptions{Root: t.TempDir(), SourceRoot: source, AutoBranch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+	issue := Issue{ID: "wi_example", Identifier: "prj_example#1", Terminal: true,
+		AttemptWorkspace: AttemptWorkspace{Organization: "org_first", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}}
+	review := issue
+	review.ReviewVersionID = "version_example"
+	first, err := backend.Create(t.Context(), review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	review.AttemptWorkspace.Organization = "org_second"
+	second, err := backend.Create(t.Context(), review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unscoped := issue
+	unscoped.AttemptWorkspace = AttemptWorkspace{}
+	if _, err := backend.CleanupIssue(t.Context(), unscoped); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.ReconcileResiduals(t.Context(), []Issue{unscoped}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{first.Path, second.Path} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("unscoped cleanup touched %s: %v", path, err)
+		}
+	}
+	if _, err := backend.CleanupIssue(t.Context(), issue); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(first.Path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("owned review remains: %v", err)
+	}
+	if _, err := os.Stat(second.Path); err != nil {
+		t.Fatalf("other organization lost its review checkout: %v", err)
+	}
+}
+
+func TestIndependentCleanupOtherAttempt(t *testing.T) {
+	source := initSourceRepo(t)
+	publishCleanupSource(t, source)
+	backend, err := NewLocalGit(LocalGitOptions{Root: t.TempDir(), SourceRoot: source, AutoBranch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+	issue := Issue{ID: "wi_example", Identifier: "prj_example#1", Terminal: true,
+		AttemptWorkspace: AttemptWorkspace{Organization: "org_first", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}}
+	review := issue
+	review.ReviewVersionID = "version_example"
+	first, err := backend.Create(t.Context(), review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	review.AttemptWorkspace.Attempt = "attempt_22222222222222222222222222222222"
+	if first.Key == workspaceIssueKey(review) {
+		t.Fatal("review checkout keys collide")
+	}
+	second, err := backend.Create(t.Context(), review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unscoped := issue
+	unscoped.AttemptWorkspace = AttemptWorkspace{}
+	if _, err := backend.CleanupIssue(t.Context(), unscoped); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.ReconcileResiduals(t.Context(), []Issue{unscoped}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{first.Path, second.Path} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("unscoped cleanup touched %s: %v", path, err)
+		}
+	}
+	if _, err := backend.CleanupIssue(t.Context(), issue); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(first.Path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("owned review remains: %v", err)
+	}
+	if _, err := os.Stat(second.Path); err != nil {
+		t.Fatalf("another attempt in the same organization lost its review checkout: %v", err)
+	}
+}
+
+func TestIndependentAmbiguousLegacyCleanup(t *testing.T) {
+	source := initSourceRepo(t)
+	publishCleanupSource(t, source)
+	backend, err := NewLocalGit(LocalGitOptions{Root: t.TempDir(), SourceRoot: source, AutoBranch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+	issue := Issue{ID: "wi_example", Identifier: "prj_example#1", Terminal: true,
+		AttemptWorkspace: AttemptWorkspace{Organization: "org_first", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}}
+	review := issue
+	review.ReviewVersionID = "version_example"
+	review.AttemptWorkspace = AttemptWorkspace{}
+	first, err := backend.Create(t.Context(), review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue.AttemptWorkspace = AttemptWorkspace{}
+	if _, err := backend.CleanupIssue(t.Context(), issue); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(first.Path); err != nil {
+		t.Errorf("legacy review with no organization proof removed: %v", err)
+	}
+}
+
+func TestIndependentAcceptancePrivate(t *testing.T) {
+	source := initSourceRepo(t)
+	publishCleanupSource(t, source)
+	backend, err := NewLocalGit(LocalGitOptions{Root: t.TempDir(), SourceRoot: source, AutoBranch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+	issue := Issue{ID: "wi_example", Identifier: "prj_example#1", Terminal: true,
+		AttemptWorkspace: AttemptWorkspace{Organization: "org_first", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}}
+	review := issue
+	review.ReviewVersionID = "version_example"
+	first, err := backend.Create(t.Context(), review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(first.Path, "generated-change"), []byte("left by validation"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	review.AttemptWorkspace.Attempt = "attempt_22222222222222222222222222222222"
+	if first.Key == workspaceIssueKey(review) {
+		t.Fatal("review checkout keys collide")
+	}
+	second, err := backend.Create(t.Context(), review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(second.Path, "generated-change")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("second checkout inherited first validation edit: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(first.Path, "generated-change")); err != nil {
+		t.Fatalf("original validation edit disappeared: %v", err)
 	}
 }

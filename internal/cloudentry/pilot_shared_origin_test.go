@@ -7,7 +7,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -16,12 +18,15 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -29,25 +34,64 @@ import (
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/billing"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/cloudentry/socket"
+	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 	"github.com/digitaldrywood/detent/internal/hubserver"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 const pilotOperatorToken = "detent_pilot_entitlement_operator_0123456789abcdef"
 
+type runnerV0172Claim struct {
+	PolicyID      string                   `json:"policy_id"`
+	WorkItemID    tracker.NativeWorkItemID `json:"work_item_id,omitempty"`
+	MachineID     tracker.MachineID        `json:"machine_id"`
+	SessionID     string                   `json:"session_id"`
+	TTLSeconds    int64                    `json:"ttl_seconds"`
+	ProtocolMajor int                      `json:"protocol_major"`
+	Capabilities  []string                 `json:"capabilities"`
+}
+
+type runnerV0172Lease struct {
+	PolicyID     string `json:"policy_id"`
+	LeaseID      string `json:"lease_id"`
+	WorkItemID   string `json:"work_item_id"`
+	MachineID    string `json:"machine_id"`
+	SessionID    string `json:"session_id"`
+	FencingToken string `json:"fencing_token"`
+	AcquiredAt   string `json:"acquired_at"`
+	RenewedAt    string `json:"renewed_at"`
+	ExpiresAt    string `json:"expires_at"`
+}
+
+type runnerV0172Heartbeat struct {
+	BackendIsolation map[string]any    `json:"backend_isolation"`
+	Problems         []json.RawMessage `json:"problems"`
+	ProtocolMajor    int               `json:"protocol_major,omitempty"`
+	DisplayName      string            `json:"display_name"`
+	Capacity         int               `json:"capacity"`
+	Version          string            `json:"version"`
+	OS               string            `json:"os"`
+	Architecture     string            `json:"architecture"`
+}
+
 type pilotTenantLauncher struct {
-	databaseTemplate string
-	provider         *fakeProvider
-	billing          billing.Provider
-	mu               sync.Mutex
-	running          map[string]func()
-	transports       map[string]*http.Transport
-	useUnix          bool
-	specs            map[string]TenantSpec
-	starts           int
+	configureDatabase func(*hubserver.Config)
+	provider          *fakeProvider
+	billing           billing.Provider
+	version           string
+	mu                sync.Mutex
+	running           map[string]func()
+	services          map[string]*hubserver.Service
+	transports        map[string]*http.Transport
+	useUnix           bool
+	specs             map[string]TenantSpec
+	starts            int
 }
 
 func pilotAdminToken(organization string) string {
@@ -64,41 +108,76 @@ func (l *pilotTenantLauncher) Start(_ context.Context, spec TenantSpec) error {
 	if err != nil {
 		return err
 	}
-	if err := copyTenantDatabaseTemplate(l.databaseTemplate, filepath.Join(spec.Directory, "hub.db")); err != nil {
-		return err
-	}
+	content := &conversationArchiveFixture{}
 	config := hubserver.Config{
-		DatabasePath: filepath.Join(spec.Directory, "hub.db"), GitHubDisabled: true,
+		Version:           l.version,
 		InitialAdminToken: []byte(pilotAdminToken(spec.Organization.ID)), Logger: slog.New(slog.DiscardHandler),
-		Hosted: &hubserver.HostedConfig{
+		Content: content.HandleContent,
+		Hosted: &hostedplans.HostedConfig{
 			OrganizationID: spec.Organization.ID, WorkOSOrganizationID: spec.Organization.ProviderID, PublicURL: spec.PublicURL, Provider: l.provider,
 			StaffEmails: []string{"staff@example.test"}, Plans: pilotPlans(),
 			EntitlementAdministrator: "pilot-operator", EntitlementAdminToken: []byte(pilotOperatorToken),
-			SharedEntry: &hubserver.HostedSharedEntry{Issuer: spec.Issuer, PublicKeys: []ed25519.PublicKey{public}, Generation: spec.Organization.Generation},
+			SharedEntry: &hostedplans.HostedSharedEntry{ArchiveContents: content, Issuer: spec.Issuer, PublicKeys: []ed25519.PublicKey{public}, Generation: spec.Organization.Generation},
 		},
 	}
 	if l.billing != nil {
 		config.Conversation = &hubserver.ConversationConfig{Enabled: true}
 		plans := pilotPlans()
-		config.Hosted.Billing = &hubserver.HostedBillingConfig{Mode: "test", AccountID: "acct_fixture", CustomerID: "cus_fixture_" + spec.Organization.ID, PortalConfigurationID: "bpc_fixture", WebhookSecret: []byte("whsec_fixture_e2e_secret_value"), GraceSeconds: 3600, ReconcileSeconds: 60, Provider: l.billing,
-			Prices: []hubserver.HostedBillingPrice{{PriceID: "price_fixture_plus", Label: "Pilot plus", Plan: plans.Plans[len(plans.Plans)-1].PlanReference}}}
+		config.Hosted.Billing = &hostedplans.HostedBillingConfig{Mode: "test", AccountID: "acct_fixture", CustomerID: "cus_fixture_" + spec.Organization.ID, PortalConfigurationID: "bpc_fixture", WebhookSecret: []byte("whsec_fixture_e2e_secret_value"), GraceSeconds: 3600, ReconcileSeconds: 60, Provider: l.billing,
+			Prices: []hostedplans.HostedBillingPrice{{PriceID: "price_fixture_plus", Label: "Pilot plus", Plan: plans.Plans[len(plans.Plans)-1].PlanReference}}}
 	}
+	l.configureDatabase(&config)
 	if l.useUnix {
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan struct{})
 		config.ListenAddress = "unix:" + spec.Socket
-		go func() {
-			defer close(done)
-			_ = hubserver.Run(ctx, config)
-		}()
-		l.starts++
-		l.specs[spec.Organization.ID] = spec
-		l.running[spec.Organization.ID] = func() { cancel(); <-done }
-		return nil
 	}
 	service, err := hubserver.Open(context.Background(), config)
 	if err != nil {
 		return err
+	}
+	if l.services == nil {
+		l.services = make(map[string]*hubserver.Service)
+	}
+	l.services[spec.Organization.ID] = service
+	if l.useUnix {
+		var listener *net.UnixListener
+		err := pilotSocketPath(spec.Socket, func(path string) error {
+			var err error
+			listener, err = net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+			return err
+		})
+		if err != nil {
+			return errors.Join(err, service.Close())
+		}
+		listener.SetUnlinkOnClose(false)
+		transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			if err := socket.Verify(spec.Socket); err != nil {
+				return nil, err
+			}
+			var connection net.Conn
+			err := pilotSocketPath(spec.Socket, func(path string) error {
+				var dialer net.Dialer
+				var err error
+				connection, err = dialer.DialContext(ctx, "unix", path)
+				return err
+			})
+			return connection, err
+		}}
+		l.transports[spec.Organization.ID] = transport
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = service.Serve(listener)
+		}()
+		l.starts++
+		l.specs[spec.Organization.ID] = spec
+		l.running[spec.Organization.ID] = func() {
+			transport.CloseIdleConnections()
+			_ = service.Close()
+			_ = listener.Close()
+			<-done
+			_ = os.Remove(spec.Socket)
+		}
+		return nil
 	}
 	server := httptest.NewServer(service.Handler())
 	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -128,10 +207,33 @@ func (l *pilotTenantLauncher) transport(organization Organization) (http.RoundTr
 	return transport, nil
 }
 
+func (l *pilotTenantLauncher) WaitReady(ctx context.Context, id string) error {
+	l.mu.Lock()
+	spec, ok := l.specs[id]
+	running := l.running[id] != nil
+	l.mu.Unlock()
+	if !running || !ok || spec.Check == nil {
+		return fmt.Errorf("tenant fixture %s is not running", id)
+	}
+	for {
+		if err := spec.Check(ctx); err == nil {
+			return nil
+		}
+		timer := time.NewTimer(tenantProbeInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 func (l *pilotTenantLauncher) Stop(id string) error {
 	l.mu.Lock()
 	stop, ok := l.running[id]
 	delete(l.running, id)
+	delete(l.services, id)
 	delete(l.transports, id)
 	l.mu.Unlock()
 	if ok {
@@ -155,17 +257,14 @@ func (l *pilotTenantLauncher) Close() error {
 	return nil
 }
 
-type swappableHandler struct{ handler atomic.Pointer[http.Handler] }
-
-func (h *swappableHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	(*h.handler.Load()).ServeHTTP(w, r)
-}
-
 type sharedOriginPilot struct {
 	service   *Service
 	provider  *fakeProvider
 	launcher  *pilotTenantLauncher
 	server    *httptest.Server
+	ingress   net.Listener
+	serveDone chan error
+	serveStop context.CancelFunc
 	handler   *swappableHandler
 	base      string
 	state     string
@@ -175,9 +274,223 @@ type sharedOriginPilot struct {
 	configure []func(*Config)
 }
 
+func (p *sharedOriginPilot) restartWithQueuedRunnerRequests(t *testing.T, organization pilotOrganization, runner pilotRunner, claim tracker.NativeClaim, expectedLease tracker.NativeLease) {
+	t.Helper()
+	if !p.launcher.useUnix {
+		t.Fatal("rollout route test requires a real tenant Unix socket")
+	}
+	file, err := p.server.Listener.(*net.TCPListener).File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.FileListener(file)
+	fileErr := file.Close()
+	if err != nil || fileErr != nil {
+		t.Fatal(errors.Join(err, fileErr))
+	}
+
+	requestCancels := []context.CancelFunc{}
+	var requestWait sync.WaitGroup
+	t.Cleanup(func() {
+		for _, cancel := range requestCancels {
+			cancel()
+		}
+		_ = listener.Close()
+		requestWait.Wait()
+	})
+	p.ingress = listener
+
+	p.server.Close()
+	if err := p.service.CloseContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	type rolloutCall struct {
+		name, method, path string
+		body               any
+		token              string
+		browser            *pilotBrowser
+		headers            map[string]string
+	}
+	type rolloutResult struct {
+		name     string
+		response pilotResponse
+		err      error
+	}
+	calls := []rolloutCall{
+		{name: "project API", method: http.MethodGet, path: organization.projectAPI() + "/work-items", token: runner.credential},
+		{name: "MCP initialize", method: http.MethodPost, path: "/organizations/" + organization.id + "/mcp", browser: organization.owner, headers: map[string]string{"Content-Type": "application/json", "Origin": p.base, "Sec-Fetch-Site": "same-origin", "X-CSRF-Token": organization.ownerCSRF}, body: json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"rollout-runner","version":"1"}}}`)},
+		{name: "runner heartbeat", method: http.MethodPost, path: organization.projectAPI() + "/machines/" + string(runner.MachineID) + "/heartbeat", token: runner.credential, body: runnerV0172Heartbeat{BackendIsolation: map[string]any{"codex": []string{isolation.Sandbox, isolation.NativeTrusted}}, Problems: []json.RawMessage{}, ProtocolMajor: 2, DisplayName: "Runner", Capacity: 1, Version: "v0.172.12", OS: runtime.GOOS, Architecture: runtime.GOARCH}},
+		{name: "in-flight lease renewal", method: http.MethodPost, path: organization.projectAPI() + "/leases/" + string(expectedLease.ID) + "/renew", token: runner.credential, body: struct {
+			FencingToken string `json:"fencing_token"`
+			TTLSeconds   int64  `json:"ttl_seconds"`
+		}{FencingToken: fmt.Sprint(expectedLease.FencingToken), TTLSeconds: claim.TTLSeconds}},
+		{name: "in-flight claim retry", method: http.MethodPost, path: organization.projectAPI() + "/claims", token: runner.credential, body: runnerV0172Claim{PolicyID: claim.PolicyID, WorkItemID: claim.WorkItemID, MachineID: claim.MachineID, SessionID: claim.SessionID, TTLSeconds: claim.TTLSeconds, ProtocolMajor: claim.ProtocolMajor, Capabilities: claim.Capabilities}},
+	}
+	written := make(chan error, len(calls))
+	results := make(chan rolloutResult, len(calls))
+	for _, call := range calls {
+		var body io.Reader
+		if call.body != nil {
+			raw, err := json.Marshal(call.body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body = bytes.NewReader(raw)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		requestCancels = append(requestCancels, cancel)
+		request, err := http.NewRequestWithContext(ctx, call.method, p.base+call.path, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for key, value := range call.headers {
+			request.Header.Set(key, value)
+		}
+		if call.token != "" {
+			request.Header.Set("Authorization", "Bearer "+call.token)
+		}
+		if call.body != nil && request.Header.Get("Content-Type") == "" {
+			request.Header.Set("Content-Type", "application/json")
+		}
+		trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) { written <- info.Err }}
+		request = request.WithContext(httptrace.WithClientTrace(request.Context(), trace))
+		client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+		if call.browser != nil {
+			client.Jar = call.browser.client.Jar
+		}
+		requestWait.Add(1)
+		go func(name string) {
+			defer requestWait.Done()
+			response, err := client.Do(request)
+			if err != nil {
+				results <- rolloutResult{name: name, err: err}
+				return
+			}
+			defer response.Body.Close()
+			data, err := io.ReadAll(io.LimitReader(response.Body, 4<<20))
+			if err != nil {
+				results <- rolloutResult{name: name, err: err}
+				return
+			}
+			results <- rolloutResult{name: name, response: pilotResponse{status: response.StatusCode, body: string(data)}}
+		}(call.name)
+	}
+	for range calls {
+		if err := <-written; err != nil {
+			t.Fatalf("write rollout request: %v", err)
+		}
+	}
+
+	p.launcher.version = "v0.173.0"
+	p.open(t, 2, 1)
+	p.startServing(t, listener)
+	for range calls {
+		result := <-results
+		if result.err != nil {
+			t.Fatalf("%s during rollout: %v", result.name, result.err)
+		}
+		if result.response.status != http.StatusOK {
+			t.Fatalf("%s during rollout = %d %s; want %d", result.name, result.response.status, result.response.body, http.StatusOK)
+		}
+		if strings.Contains(result.response.body, "tenant_unavailable") || strings.Contains(result.response.body, "archive_incompatible") {
+			t.Fatalf("%s during rollout returned a tenant or archive incompatibility: %s", result.name, result.response.body)
+		}
+		switch result.name {
+		case "runner heartbeat":
+			var response runnerauth.RoutingSnapshot
+			if err := json.Unmarshal([]byte(result.response.body), &response); err != nil {
+				t.Fatalf("v0.172.12 heartbeat response decode: %v", err)
+			}
+			if response.RunnerID != runner.RunnerID || response.Revision < 1 {
+				t.Fatalf("v0.172.12 heartbeat response identity = %q revision %d", response.RunnerID, response.Revision)
+			}
+		case "in-flight claim retry", "in-flight lease renewal":
+			var response runnerV0172Lease
+			if err := json.Unmarshal([]byte(result.response.body), &response); err != nil {
+				t.Fatalf("v0.172.12 claim response decode: %v", err)
+			}
+			if response.LeaseID != string(expectedLease.ID) || response.FencingToken != fmt.Sprint(expectedLease.FencingToken) || response.WorkItemID != string(expectedLease.WorkItemID) {
+				t.Fatalf("v0.172.12 in-flight claim response = lease %q item %q fencing %q", response.LeaseID, response.WorkItemID, response.FencingToken)
+			}
+		}
+	}
+}
+
+func (p *sharedOriginPilot) startServing(t *testing.T, listener net.Listener) {
+	t.Helper()
+	file, err := listener.(*net.TCPListener).File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveListener, err := net.FileListener(file)
+	fileErr := file.Close()
+	if err != nil || fileErr != nil {
+		t.Fatal(errors.Join(err, fileErr))
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	started := make(chan struct{})
+	p.serveDone, p.serveStop = done, cancel
+	t.Cleanup(func() {
+		if p.serveDone != done {
+			return
+		}
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("serve after tenant readiness: %v", err)
+		}
+		_ = serveListener.Close()
+		p.serveDone, p.serveStop = nil, nil
+	})
+	go func() {
+		done <- p.service.serveAfterTenantReadiness(ctx, func(context.Context) (net.Listener, error) {
+			close(started)
+			return serveListener, nil
+		})
+	}()
+	select {
+	case err := <-done:
+		_ = serveListener.Close()
+		p.serveDone, p.serveStop = nil, nil
+		t.Fatalf("Cloud startup readiness: %v", err)
+	case <-started:
+	}
+}
+
+func (p *sharedOriginPilot) stopServing(t *testing.T) {
+	t.Helper()
+	if p.serveStop == nil {
+		return
+	}
+	p.serveStop()
+	if err := <-p.serveDone; err != nil {
+		t.Fatalf("stop shared entry listener: %v", err)
+	}
+	p.serveDone, p.serveStop = nil, nil
+}
+
 func newSharedOriginPilot(t *testing.T, maxTenants, retryLimit int) *sharedOriginPilot {
 	t.Helper()
 	return newSharedOriginPilotWith(t, maxTenants, retryLimit, fstest.MapFS{}, nil)
+}
+
+func pilotSocketRoot(t *testing.T, root string) string {
+	t.Helper()
+	path := filepath.Join(root, "s")
+	if runtime.GOOS == "linux" {
+		directory, err := os.Open(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := directory.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		path = fmt.Sprintf("/proc/self/fd/%d/s", directory.Fd())
+	}
+	return path
 }
 
 func newSharedOriginPilotWith(t *testing.T, maxTenants, retryLimit int, client fs.FS, billingProvider billing.Provider, configure ...func(*Config)) *sharedOriginPilot {
@@ -185,11 +498,11 @@ func newSharedOriginPilotWith(t *testing.T, maxTenants, retryLimit int, client f
 	seed := make([]byte, ed25519.SeedSize)
 	seed[2] = 9
 	root := shortTempDir(t)
-	p := &sharedOriginPilot{provider: newFakeProvider(), state: t.TempDir(), roots: [2]string{filepath.Join(root, "t"), filepath.Join(root, "s")}, key: ed25519.NewKeyFromSeed(seed), handler: &swappableHandler{}, client: client, configure: configure}
+	p := &sharedOriginPilot{provider: newFakeProvider(), state: t.TempDir(), roots: [2]string{filepath.Join(root, "t"), pilotSocketRoot(t, root)}, key: ed25519.NewKeyFromSeed(seed), handler: &swappableHandler{}, client: client, configure: append([]func(*Config){entryPostgresConfig(t)}, configure...)}
 	for _, user := range []string{"member", "eve", "fay", "gus"} {
-		p.provider.users["user_"+user] = user + "@example.test"
+		p.provider.Users["user_"+user] = user + "@example.test"
 	}
-	p.launcher = &pilotTenantLauncher{databaseTemplate: hubDatabasePath(t), provider: p.provider, billing: billingProvider, running: map[string]func(){}, transports: map[string]*http.Transport{}, useUnix: socketFixtureFits(root), specs: map[string]TenantSpec{}}
+	p.launcher = &pilotTenantLauncher{configureDatabase: configurePostgresTenants(t, make(map[string]*sql.DB)), provider: p.provider, billing: billingProvider, running: map[string]func(){}, transports: map[string]*http.Transport{}, useUnix: true, specs: map[string]TenantSpec{}}
 	p.server = httptest.NewUnstartedServer(p.handler)
 	p.base = "http://" + p.server.Listener.Addr().String()
 	p.open(t, maxTenants, retryLimit)
@@ -202,9 +515,9 @@ func (p *sharedOriginPilot) open(t *testing.T, maxTenants, retryLimit int) {
 	t.Helper()
 	allocation := &AllocationConfig{TenantRoot: p.roots[0], SocketRoot: p.roots[1], MaxTenants: maxTenants, MaxConcurrent: 2, RetryLimit: retryLimit, Launcher: p.launcher, EntitlementAdminToken: []byte(pilotOperatorToken)}
 	config := Config{Platform: PlatformConfig{BootstrapAdminEmail: "bootstrap@example.test"}, PublicURL: p.base, ListenAddress: "127.0.0.1:0", Issuer: "entry", SigningKey: p.key, Provider: p.provider,
-		StaffEmails: []string{"staff@example.test", "ops@example.test"}, EntitlementAdministrators: []string{"staff@example.test"}, StateDir: p.state, Logger: slog.New(slog.DiscardHandler), clientFS: p.client, Allocation: allocation}
-	if !p.launcher.useUnix {
-		config.transport = p.launcher.transport
+		StaffEmails: []string{"staff@example.test", "ops@example.test"}, EntitlementAdministrators: []string{"staff@example.test"}, StateDir: p.state, Logger: slog.New(slog.DiscardHandler), ClientFS: p.client, Allocation: allocation}
+	if !p.launcher.useUnix || len(filepath.Join(p.roots[1], "org_"+strings.Repeat("f", 20)+".sock")) >= len(syscall.RawSockaddrUnix{}.Path) {
+		config.Transport = p.launcher.transport
 	}
 	for _, configure := range p.configure {
 		configure(&config)
@@ -215,27 +528,26 @@ func (p *sharedOriginPilot) open(t *testing.T, maxTenants, retryLimit int) {
 	}
 	p.service = service
 	handler := service.Handler()
-	p.handler.handler.Store(&handler)
+	p.handler.Handler.Store(&handler)
 	t.Cleanup(func() { _ = service.Close() })
 }
 
 func (p *sharedOriginPilot) waitState(t *testing.T, id string, states ...string) Organization {
 	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
-	for {
-		organization, err := p.service.registry.Organization(t.Context(), id)
+	var organization Organization
+	testenv.WaitUntil(t, t.Context(), func() error {
+		var err error
+		organization, err = p.service.registry.Organization(t.Context(), id)
 		if err == nil {
 			for _, state := range states {
 				if organization.State == state {
-					return organization
+					return nil
 				}
 			}
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("organization %s = %+v, want %v (%v)", id, organization, states, err)
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+		return fmt.Errorf("organization %s = %+v, want %v (%v)", id, organization, states, err)
+	})
+	return organization
 }
 
 type pilotBrowser struct {
@@ -332,6 +644,10 @@ func (b *pilotBrowser) login(target, code string) pilotResponse {
 
 func (b *pilotBrowser) csrf(path string) string {
 	b.t.Helper()
+	if strings.HasPrefix(path, "/organizations/") {
+		parts := strings.SplitN(strings.TrimPrefix(path, "/organizations/"), "/", 2)
+		path = "/organizations/" + parts[0] + "/app/bootstrap"
+	}
 	response := b.get(path)
 	if response.status != http.StatusOK {
 		b.t.Fatalf("GET %s = %d", path, response.status)
@@ -391,14 +707,18 @@ type pilotOrganization struct {
 	ownerCSRF                string
 }
 
-func (o pilotOrganization) page() string { return "/organizations/" + o.id + "/organization" }
+func (o pilotOrganization) page() string { return "/organizations/" + o.id + "/app/bootstrap" }
 func (o pilotOrganization) api() string  { return "/api/v2/organizations/" + o.id }
 func (o pilotOrganization) projectAPI() string {
 	return o.api() + "/projects/" + o.project
 }
 
-func (p *sharedOriginPilot) enrollRunner(t *testing.T, o, other pilotOrganization, hostname string) pilotRunner {
+func (p *sharedOriginPilot) enrollRunner(t *testing.T, o, other pilotOrganization, hostname string, versions ...string) pilotRunner {
 	t.Helper()
+	version := "test"
+	if len(versions) > 0 {
+		version = versions[0]
+	}
 	binding := runnerauth.NewBinding()
 	request := runnerauth.EnrollmentRequest{Binding: binding, ProjectIDs: []tracker.ProjectID{tracker.ProjectID(o.project)}, Operations: []string{runnerauth.Read, runnerauth.Collaborate, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events}, TTLSeconds: 900}
 	response := o.owner.json(http.MethodPost, o.api()+"/runner-enrollments", o.ownerCSRF, request)
@@ -409,7 +729,7 @@ func (p *sharedOriginPilot) enrollRunner(t *testing.T, o, other pilotOrganizatio
 	if err != nil {
 		t.Fatal(err)
 	}
-	redemption := runnerauth.Redemption{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox, isolation.NativeTrusted}}, Binding: binding, Credential: credential, Hostname: hostname, DisplayName: hostname, Capacity: 1, Version: "test", OS: "linux", Architecture: "amd64"}
+	redemption := runnerauth.Redemption{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox, isolation.NativeTrusted}}, Binding: binding, Credential: credential, Hostname: hostname, DisplayName: hostname, Capacity: 1, Version: version, OS: "linux", Architecture: "amd64"}
 	machine := p.browser(t)
 	wrong := machine.request(http.MethodPost, other.api()+"/runner-enrollments/redeem", jsonBody(t, redemption), map[string]string{"Authorization": "Bearer " + enrollment.Token, "Content-Type": "application/json"})
 	pilotStatus(t, "redeem enrollment at another organization", wrong, http.StatusUnauthorized)
@@ -436,12 +756,12 @@ type pilotStream struct {
 	events      chan string
 }
 
-func (s pilotStream) next(timeout time.Duration) (string, bool, error) {
+func (s pilotStream) next(ctx context.Context) (string, bool, error) {
 	select {
 	case line, ok := <-s.events:
 		return line, ok, nil
-	case <-time.After(timeout):
-		return "", true, context.DeadlineExceeded
+	case <-ctx.Done():
+		return "", true, ctx.Err()
 	}
 }
 
@@ -497,11 +817,9 @@ func (b *pilotBrowser) stream(t *testing.T, path string) pilotStream {
 // enrollment and execution, artifact endpoints, entitlements, durable
 // provisioning retry, capacity refusal and entry restart.
 func TestSharedOriginPilotAcceptance(t *testing.T) {
-	if testing.Short() {
-		t.Skip("network listener integration")
-	}
-
+	t.Parallel()
 	p := newSharedOriginPilot(t, 2, 1)
+	p.launcher.version = "v0.172.12"
 	origin, err := url.Parse(p.base)
 	if err != nil {
 		t.Fatal(err)
@@ -514,9 +832,9 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 		member, eve := p.browser(t), p.browser(t)
 		pilotStatus(t, "member sign-in", member.login("/auth/oidc/start", "user_member:"), http.StatusSeeOther)
 		pilotStatus(t, "eve sign-in", eve.login("/auth/oidc/start", "user_eve:"), http.StatusSeeOther)
-		p.provider.mu.Lock()
-		p.provider.createFailures = 1
-		p.provider.mu.Unlock()
+		p.provider.Mu.Lock()
+		p.provider.CreateFailures = 1
+		p.provider.Mu.Unlock()
 		created := member.createOrganization("Alpha Labs")
 		pilotStatus(t, "member create", created, http.StatusSeeOther)
 		alpha.id = organizationFromLocation(t, created.location)
@@ -535,8 +853,8 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 		pilotStatus(t, "eve create", created, http.StatusSeeOther)
 		beta.id = organizationFromLocation(t, created.location)
 		readyBeta := p.waitState(t, beta.id, "ready")
-		if alpha.id == beta.id || readyAlpha.Endpoint == readyBeta.Endpoint || !readyAlpha.Managed || !readyBeta.Managed || p.provider.creates != 2 {
-			t.Fatalf("organizations are not separate: %+v %+v creates=%d", readyAlpha, readyBeta, p.provider.creates)
+		if alpha.id == beta.id || readyAlpha.Endpoint == readyBeta.Endpoint || !readyAlpha.Managed || !readyBeta.Managed || p.provider.Creates != 2 {
+			t.Fatalf("organizations are not separate: %+v %+v creates=%d", readyAlpha, readyBeta, p.provider.Creates)
 		}
 		for _, organization := range []Organization{readyAlpha, readyBeta} {
 			spec := p.launcher.specs[organization.ID]
@@ -548,7 +866,7 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 		pilotStatus(t, "eve organization sign-in", eve.login("/organizations/"+beta.id+"/organization", "user_eve:porg_"+beta.id), http.StatusSeeOther)
 		alpha.owner, beta.owner = member, eve
 		for _, o := range []*pilotOrganization{&alpha, &beta} {
-			page := o.owner.get(o.page())
+			page := o.owner.get("/organizations/" + o.id + "/app/bootstrap")
 			pilotStatus(t, "owner page", page, http.StatusOK)
 			o.ownerCSRF = csrfFrom(t, page.body)
 		}
@@ -563,7 +881,7 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 			t.Fatalf("eve authenticated into alpha: %q", response.location)
 		}
 		pilotRecord(t, "self_service", map[string]any{
-			"organizations": 2, "provider_organizations_created": p.provider.creates, "operator_registry_calls": 0,
+			"organizations": 2, "provider_organizations_created": p.provider.Creates, "operator_registry_calls": 0,
 			"tenant_endpoints": "private unix sockets", "injected_failure": failed.ErrorCode, "resumed_to": readyAlpha.State,
 			"cross_user_page_status": foreign.status,
 		})
@@ -588,12 +906,12 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 				t.Fatalf("absent daemon service advertised: %s", listed.body)
 			}
 		}
-		for _, name := range []string{"board_state", "explain_item"} {
+		for _, name := range []string{"work_list", "work_item"} {
 			if !strings.Contains(listed.body, `"name":"`+name+`"`) {
 				t.Fatalf("native work read %s was not advertised", name)
 			}
 		}
-		call := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"explain_item","arguments":{"project_id":"foreign","reference":"wi_foreign"}}}`
+		call := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"work_item","arguments":{"project_id":"foreign","reference":"wi_foreign"}}}`
 		denied := alpha.owner.request(http.MethodPost, path, strings.NewReader(call), headers)
 		pilotStatus(t, "MCP foreign project", denied, http.StatusOK)
 		if !strings.Contains(denied.body, `"isError":true`) {
@@ -613,8 +931,8 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 		created := gus.createOrganization("Gamma")
 		pilotStatus(t, "gus create", created, http.StatusSeeOther)
 		gamma := p.waitState(t, organizationFromLocation(t, created.location), "failed")
-		if gamma.ErrorCode != "capacity" || gamma.ProviderID != "" || p.provider.creates != 2 {
-			t.Fatalf("capacity refusal = %+v creates=%d", gamma, p.provider.creates)
+		if gamma.ErrorCode != "capacity" || gamma.ProviderID != "" || p.provider.Creates != 2 {
+			t.Fatalf("capacity refusal = %+v creates=%d", gamma, p.provider.Creates)
 		}
 		for _, o := range []pilotOrganization{alpha, beta} {
 			pilotStatus(t, "ready organization after refusal", o.owner.get(o.page()), http.StatusOK)
@@ -635,11 +953,11 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 		}
 		second := alpha.owner.form("/organizations/"+alpha.id+"/projects", url.Values{"name": {"Alpha second project"}, "grant_access": {"true"}, "csrf": {alpha.ownerCSRF}})
 		pilotStatus(t, "free plan second project", second, http.StatusTooManyRequests)
-		var before hubserver.HostedEntitlement
-		report := alpha.owner.get("/organizations/" + alpha.id + "/api/cloud/billing")
+		var before hostedplans.HostedEntitlement
+		report := alpha.owner.get(alpha.api() + "/billing")
 		pilotStatus(t, "alpha entitlement", report, http.StatusOK)
 		var usage struct {
-			Entitlement hubserver.HostedEntitlement `json:"entitlement"`
+			Entitlement hostedplans.HostedEntitlement `json:"entitlement"`
 		}
 		pilotDecode(t, report, &usage)
 		before = usage.Entitlement
@@ -656,14 +974,14 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 			o      pilotOrganization
 			grants int
 		}{{alpha, 1}, {beta, 0}} {
-			response := test.o.owner.get("/organizations/" + test.o.id + "/api/cloud/billing")
+			response := test.o.owner.get(test.o.api() + "/billing")
 			pilotStatus(t, "entitlement report", response, http.StatusOK)
 			pilotDecode(t, response, &usage)
 			if usage.Entitlement.OrganizationID != test.o.id || len(usage.Entitlement.Grants) != test.grants {
 				t.Fatalf("%s entitlement = %+v", test.o.id, usage.Entitlement)
 			}
 		}
-		foreign := beta.owner.get("/organizations/" + alpha.id + "/api/cloud/billing")
+		foreign := beta.owner.get(alpha.api() + "/billing")
 		if foreign.status == http.StatusOK || strings.Contains(foreign.body, "comp_alpha") {
 			t.Fatalf("beta owner read alpha billing: %d", foreign.status)
 		}
@@ -769,11 +1087,24 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, test := range []struct{ self, other pilotOrganization }{{alpha, beta}, {beta, alpha}} {
-			list := fay.get(test.self.projectAPI() + "/work-items")
-			pilotStatus(t, "issue list", list, http.StatusOK)
+			p.launcher.mu.Lock()
+			service := p.launcher.services[test.self.id]
+			p.launcher.mu.Unlock()
+			tenant := hubmaintenance.Tenant{Organization: test.self.id, Generation: 1}
+			var after tracker.NativeWorkItemID
+			for range 8 {
+				ctx := (hubmaintenance.Budget{Items: hubmaintenance.ItemLimit, Bytes: hubserver.BoardMaintenanceBytes}).Context(t.Context(), tenant)
+				next, _, err := service.MaintainBoardRecord(ctx, tracker.OrganizationID(test.self.id), after)
+				if err != nil {
+					t.Fatal(err)
+				}
+				after = next
+			}
 			var result struct {
 				Items []tracker.NativeIssue `json:"items"`
 			}
+			list := fay.get(test.self.projectAPI() + "/work-items")
+			pilotStatus(t, "issue list", list, http.StatusOK)
 			if err := json.Unmarshal([]byte(list.body), &result); err != nil {
 				t.Fatal(err)
 			}
@@ -832,11 +1163,11 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 
 	pilotStage(t, "runners enroll and execute within one organization", func() {
 		for _, o := range []pilotOrganization{alpha, beta} {
-			pilotStatus(t, "runner grant", o.owner.form("/organizations/"+o.id+"/organization/grants", url.Values{"user": {"user_" + map[string]string{alpha.id: "member", beta.id: "eve"}[o.id]}, "project": {o.project}, "write": {"true"}, "runner": {"true"}, "csrf": {o.ownerCSRF}}), http.StatusSeeOther)
+			pilotStatus(t, "owner self grant refused because the owner role already grants runner access", o.owner.form("/organizations/"+o.id+"/organization/grants", url.Values{"user": {"user_" + map[string]string{alpha.id: "member", beta.id: "eve"}[o.id]}, "project": {o.project}, "write": {"true"}, "runner": {"true"}, "csrf": {o.ownerCSRF}}), http.StatusConflict)
 		}
-		pilotStatus(t, "second project runner grant", alpha.owner.form("/organizations/"+alpha.id+"/organization/grants", url.Values{"user": {"user_member"}, "project": {alphaSecondProject}, "write": {"true"}, "runner": {"true"}, "csrf": {alpha.ownerCSRF}}), http.StatusSeeOther)
+		pilotStatus(t, "second project owner self grant refused", alpha.owner.form("/organizations/"+alpha.id+"/organization/grants", url.Values{"user": {"user_member"}, "project": {alphaSecondProject}, "write": {"true"}, "runner": {"true"}, "csrf": {alpha.ownerCSRF}}), http.StatusConflict)
 		pilotStatus(t, "foreign enrollment", beta.owner.json(http.MethodPost, alpha.api()+"/runner-enrollments", beta.ownerCSRF, runnerauth.EnrollmentRequest{Binding: runnerauth.NewBinding(), ProjectIDs: []tracker.ProjectID{tracker.ProjectID(alpha.project)}, Operations: []string{runnerauth.Read}, TTLSeconds: 60}), http.StatusUnauthorized)
-		alphaRunner = p.enrollRunner(t, alpha, beta, "alpha-runner.example.test")
+		alphaRunner = p.enrollRunner(t, alpha, beta, "alpha-runner.example.test", "v0.172.12")
 		betaRunner = p.enrollRunner(t, beta, alpha, "beta-runner.example.test")
 		identity := map[string]int{}
 		for _, test := range []struct {
@@ -862,6 +1193,8 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 		claim := tracker.NativeClaim{PolicyID: descriptor.ID, WorkItemID: alphaIssue.WorkItemID, MachineID: alphaRunner.MachineID, SessionID: "shared-origin", TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability}}
 		pilotStatus(t, "claim with foreign runner", p.machine(t, http.MethodPost, alpha.projectAPI()+"/claims", betaRunner.credential, claim), http.StatusUnauthorized)
 		pilotStatus(t, "claim under foreign organization", p.machine(t, http.MethodPost, "/api/v2/organizations/"+beta.id+"/projects/"+alpha.project+"/claims", alphaRunner.credential, claim), http.StatusUnauthorized)
+		heartbeat := map[string]any{"display_name": "Example runner", "capacity": 1, "version": "test", "protocol_major": 2, "backend_isolation": isolation.Report{"codex": {isolation.Sandbox, isolation.NativeTrusted}}, "capacity_configuration": runnerauth.CapacityConfig{Revision: strings.Repeat("c", 64), LocalLimit: 1, ClientLimit: 1, RuntimeLimit: 1, ObservedAt: time.Now()}}
+		pilotStatus(t, "capacity heartbeat", p.machine(t, http.MethodPost, alpha.projectAPI()+"/machines/"+string(alphaRunner.MachineID)+"/heartbeat", alphaRunner.credential, heartbeat), http.StatusOK)
 		response := p.machine(t, http.MethodPost, alpha.projectAPI()+"/claims", alphaRunner.credential, claim)
 		pilotStatus(t, "claim", response, http.StatusOK)
 		var lease tracker.NativeLease
@@ -872,9 +1205,9 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 		finish := start
 		finish.Type, finish.IdempotencyKey, finish.Data.Sequence, finish.Data.Outcome = "run.finished", "finish", 2, "succeeded"
 		events := alpha.projectAPI() + "/work-items/" + string(alphaIssue.WorkItemID) + "/events"
-		for _, event := range []tracker.NativeRunEvent{start, finish} {
-			pilotStatus(t, event.Type, p.machine(t, http.MethodPost, events, alphaRunner.credential, event), http.StatusOK)
-		}
+		pilotStatus(t, start.Type, p.machine(t, http.MethodPost, events, alphaRunner.credential, start), http.StatusOK)
+		p.restartWithQueuedRunnerRequests(t, alpha, alphaRunner, claim, lease)
+		pilotStatus(t, finish.Type, p.machine(t, http.MethodPost, events, alphaRunner.credential, finish), http.StatusOK)
 		pilotStatus(t, "release", p.machine(t, http.MethodPost, alpha.projectAPI()+"/leases/"+string(lease.ID)+"/release", alphaRunner.credential, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "completed"}), http.StatusNoContent)
 		attempts := alpha.owner.get(alpha.projectAPI() + "/work-items/" + string(alphaIssue.WorkItemID) + "/attempts")
 		pilotStatus(t, "attempt history", attempts, http.StatusOK)
@@ -921,8 +1254,8 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 			name, path string
 			want       int
 		}{
-			{"alpha project under beta", "/organizations/" + beta.id + "/projects/" + alpha.project + "/events", http.StatusForbidden},
-			{"beta project under alpha", "/organizations/" + alpha.id + "/projects/" + beta.project + "/events", http.StatusForbidden},
+			{"alpha project under beta", "/organizations/" + beta.id + "/projects/" + alpha.project + "/events", http.StatusNotFound},
+			{"beta project under alpha", "/organizations/" + alpha.id + "/projects/" + beta.project + "/events", http.StatusNotFound},
 		} {
 			stream := fay.stream(t, test.path)
 			if stream.status != test.want {
@@ -941,19 +1274,19 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 			if stream.status != http.StatusOK || !strings.HasPrefix(stream.contentType, "text/event-stream") {
 				t.Fatalf("%s stream = %d %q", o.id, stream.status, stream.contentType)
 			}
-			if line, open, err := stream.next(10 * time.Second); err != nil || !open || !strings.HasPrefix(line, "data:") {
+			if line, open, err := stream.next(testenv.WaitContext(t, t.Context())); err != nil || !open || !strings.HasPrefix(line, "data:") {
 				t.Fatalf("%s first event = %q %v %v", o.id, line, open, err)
 			}
 			streams[o.id] = stream
 		}
-		p.provider.removeMember("user_fay", "porg_"+alpha.id)
-		p.provider.expireAccess()
+		p.provider.RemoveMember("user_fay", "porg_"+alpha.id)
+		p.provider.ExpireAccess()
 		if response := fay.get(alpha.page()); response.status == http.StatusOK {
 			t.Fatal("removed member still reads alpha after the access token refresh")
 		}
 		ended := false
-		for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
-			if _, open, _ := streams[alpha.id].next(time.Second); !open {
+		for ctx := testenv.WaitContext(t, t.Context()); ctx.Err() == nil; {
+			if _, open, _ := streams[alpha.id].next(ctx); !open {
 				ended = true
 				break
 			}
@@ -961,7 +1294,7 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 		if !ended {
 			t.Fatal("alpha stream continued after membership removal")
 		}
-		if line, open, err := streams[beta.id].next(10 * time.Second); err != nil || !open || !strings.HasPrefix(line, "data:") {
+		if line, open, err := streams[beta.id].next(testenv.WaitContext(t, t.Context())); err != nil || !open || !strings.HasPrefix(line, "data:") {
 			t.Fatalf("beta stream after alpha revocation = %q %v %v", line, open, err)
 		}
 		if response := fay.get(alpha.page()); response.status == http.StatusOK {
@@ -985,26 +1318,24 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 
 	pilotStage(t, "entry restart relaunches tenants and keeps sessions", func() {
 		starts := p.launcher.starts
+		p.stopServing(t)
 		if err := p.service.Close(); err != nil {
 			t.Fatal(err)
 		}
 		p.open(t, 2, 1)
-		deadline := time.Now().Add(30 * time.Second)
+		p.startServing(t, p.ingress)
 		for _, tenant := range []struct {
 			name    string
 			org     pilotOrganization
 			content string
 		}{{"alpha", alpha, "Alpha secret project"}, {"beta", beta, ""}} {
-			for {
+			testenv.WaitUntil(t, t.Context(), func() error {
 				response := tenant.org.owner.get(tenant.org.page())
 				if response.status == http.StatusOK && strings.Contains(response.body, tenant.content) {
-					break
+					return nil
 				}
-				if time.Now().After(deadline) {
-					t.Fatalf("%s after restart = %d: %.200s", tenant.name, response.status, response.body)
-				}
-				time.Sleep(50 * time.Millisecond)
-			}
+				return fmt.Errorf("%s after restart = %d: %.200s", tenant.name, response.status, response.body)
+			})
 		}
 		if p.launcher.starts <= starts {
 			t.Fatalf("restart did not relaunch tenants: %d -> %d", starts, p.launcher.starts)
@@ -1013,121 +1344,8 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 	})
 }
 
-func (p *sharedOriginPilot) previewAuthorize(w http.ResponseWriter, r *http.Request) {
-	state := r.URL.Query().Get("state")
-	p.provider.mu.Lock()
-	type choice struct{ label, code string }
-	var choices []choice
-	for _, user := range []string{"member", "eve", "fay", "gus", "hal"} {
-		subject := "user_" + user
-		if _, ok := p.provider.users[subject]; !ok {
-			continue
-		}
-		choices = append(choices, choice{user + "@example.test (account)", subject + ":"})
-		for _, membership := range p.provider.memberships {
-			if membership.UserID == subject {
-				choices = append(choices, choice{user + "@example.test into " + membership.OrganizationID, subject + ":" + membership.OrganizationID})
-			}
-		}
-	}
-	p.provider.mu.Unlock()
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	var page strings.Builder
-	page.WriteString(`<!doctype html><html><head><meta name="viewport" content="width=device-width"><title>Fixture identity provider</title></head><body style="font-family:sans-serif;padding:16px"><h1>Fixture identity provider</h1><p>Synthetic accounts only. No WorkOS request is made.</p><ul>`)
-	for _, item := range choices {
-		fmt.Fprintf(&page, `<li><a href="/auth/oidc/callback?%s">%s</a></li>`, url.Values{"code": {item.code}, "state": {state}}.Encode(), item.label)
-	}
-	page.WriteString(`</ul></body></html>`)
-	_, _ = io.WriteString(w, page.String())
-}
-
-func seedSharedOriginPreview(t *testing.T, p *sharedOriginPilot) map[string]string {
-	t.Helper()
-	organizations := map[string]pilotOrganization{}
-	for _, seed := range []struct{ user, name, project string }{{"member", "Alpha Labs", "Alpha secret project"}, {"eve", "Beta Works", "Beta secret project"}} {
-		owner := p.browser(t)
-		owner.login("/auth/oidc/start", "user_"+seed.user+":")
-		created := owner.createOrganization(seed.name)
-		id := organizationFromLocation(t, created.location)
-		p.waitState(t, id, "ready")
-		owner.login("/organizations/"+id+"/organization", "user_"+seed.user+":porg_"+id)
-		o := pilotOrganization{id: id, owner: owner, projectName: seed.project}
-		o.ownerCSRF = owner.csrf(o.page())
-		project := owner.form("/organizations/"+id+"/projects", url.Values{"name": {seed.project}, "grant_access": {"true"}, "csrf": {o.ownerCSRF}})
-		o.project = strings.TrimPrefix(project.location, "/organizations/"+id+"/projects/")
-		pilotStatus(t, "invite", owner.form("/organizations/"+id+"/organization/invite", url.Values{"email": {"fay@example.test"}, "role": {"member"}, "csrf": {o.ownerCSRF}}), http.StatusSeeOther)
-		fay := p.browser(t)
-		start := fay.get("/invite?invitation_token=inv_fay")
-		provider, err := url.Parse(start.location)
-		if err != nil {
-			t.Fatal(err)
-		}
-		fay.get("/auth/oidc/callback?" + url.Values{"code": {"user_fay:"}, "state": {provider.Query().Get("state")}}.Encode())
-		pilotStatus(t, "grant", owner.form("/organizations/"+id+"/organization/grants", url.Values{"user": {"user_fay"}, "project": {o.project}, "write": {"true"}, "csrf": {o.ownerCSRF}}), http.StatusSeeOther)
-		issue := tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "seed"}, Title: seed.name + " native issue", Body: issueContractTestSections, State: "Todo"}
-		pilotStatus(t, "issue", owner.json(http.MethodPost, o.projectAPI()+"/work-items", o.ownerCSRF, issue), http.StatusOK)
-		organizations[seed.user] = o
-	}
-	p.provider.mu.Lock()
-	p.provider.users["user_hal"] = "hal@example.test"
-	p.provider.mu.Unlock()
-	alpha, beta := organizations["member"], organizations["eve"]
-	return map[string]string{
-		"origin": p.base, "alpha": alpha.id, "beta": beta.id,
-		"alpha_project": p.base + "/organizations/" + alpha.id + "/projects/" + alpha.project,
-		"beta_project":  p.base + "/organizations/" + beta.id + "/projects/" + beta.project,
-		"stop":          p.base + "/__preview/stop",
-	}
-}
-
-// TestSharedOriginPilotPreview serves the shared-origin fixture on an
-// ephemeral loopback port for browser screenshots. It is skipped unless
-// DETENT_SHARED_ORIGIN_PREVIEW names a private directory for the fixture file.
-func TestSharedOriginPilotPreview(t *testing.T) {
-	directory := os.Getenv("DETENT_SHARED_ORIGIN_PREVIEW")
-	if directory == "" {
-		t.Skip("set DETENT_SHARED_ORIGIN_PREVIEW to a private directory to serve the isolated shared-origin browser preview")
-	}
-	p := newSharedOriginPilot(t, 3, 3)
-	stop := make(chan struct{})
-	var once sync.Once
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /__preview/authorize", p.previewAuthorize)
-	mux.HandleFunc("POST /__preview/stop", func(w http.ResponseWriter, _ *http.Request) {
-		once.Do(func() { close(stop) })
-		w.WriteHeader(http.StatusNoContent)
-	})
-	service := p.service.Handler()
-	mux.Handle("/", service)
-	var handler http.Handler = mux
-	p.handler.handler.Store(&handler)
-	fixture := seedSharedOriginPreview(t, p)
-	p.provider.mu.Lock()
-	p.provider.authorizeBase = p.base
-	p.provider.mu.Unlock()
-	raw, err := json.MarshalIndent(fixture, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(directory, "shared-origin-preview.json"), raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("shared-origin preview: %s", p.base)
-	timer := time.NewTimer(20 * time.Minute)
-	defer timer.Stop()
-	select {
-	case <-stop:
-	case <-timer.C:
-	case <-t.Context().Done():
-	}
-}
-
 func TestSharedOriginAPIKeyConnection(t *testing.T) {
-	if testing.Short() {
-		t.Skip("network listener integration")
-	}
-
+	t.Parallel()
 	p := newSharedOriginPilot(t, 1, 1)
 	owner := p.browser(t)
 	pilotStatus(t, "sign-in", owner.login("/auth/oidc/start", "user_member:"), http.StatusSeeOther)
@@ -1187,4 +1405,18 @@ func TestSharedOriginAPIKeyConnection(t *testing.T) {
 	pilotStatus(t, "revoke shared key", owner.json(http.MethodDelete, api+"/api-keys/"+key.ID, o.ownerCSRF, nil), http.StatusNoContent)
 	pilotStatus(t, "revoked API key", external.request(http.MethodGet, api+"/projects/"+o.project, nil, headers), http.StatusUnauthorized)
 	pilotStatus(t, "revoked MCP session", external.request(http.MethodPost, mount+"/mcp", strings.NewReader(call), headers), http.StatusUnauthorized)
+}
+
+type previewBillingProvider struct{}
+
+func (previewBillingProvider) Reconcile(context.Context, billing.Binding) (billing.Snapshot, error) {
+	return billing.Snapshot{Status: "free"}, nil
+}
+
+func (previewBillingProvider) Checkout(_ context.Context, request billing.CheckoutRequest) (billing.Session, error) {
+	return billing.Session{ID: "cs_test_preview", URL: "https://checkout.stripe.com/c/pay/cs_test_preview", ExpiresAt: request.ExpiresAt}, nil
+}
+
+func (previewBillingProvider) Portal(context.Context, billing.Binding, string, string) (billing.Session, error) {
+	return billing.Session{ID: "bps_test_preview", URL: "https://billing.stripe.com/p/session/test_preview"}, nil
 }

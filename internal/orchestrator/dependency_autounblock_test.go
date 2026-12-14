@@ -229,7 +229,12 @@ func TestTickRecoversCurrentWorkpadDependencyBlockers(t *testing.T) {
 			metrics := &autoPromoteWorkflowMetricsRecorder{}
 			orch.workflowMetrics = metrics
 			recordDependencyLaneEntry(t, metrics, waiting, "In Progress", "dispatch", tt.previousLaneStarted)
-			recordDependencyLaneEntry(t, metrics, waiting, blockedStatusState, tt.stickyReason, parkedAt)
+			var metadata workflowLaneMetadata
+			if tt.stickyReason == string(store.WorkAttemptTerminalOperatorStopped) {
+				metadata = orch.newBlockedRecoveryMetadata(t.Context(), waiting, RunModeImplement, tt.stickyReason, blockedStatusState, DiffStats{})
+				metadata.BlockedRecovery.Owner = blockedRecoveryOwnerOperator
+			}
+			recordDependencyLaneEntry(t, metrics, waiting, blockedStatusState, tt.stickyReason, parkedAt, metadata)
 			state := newState(orch.cfg)
 			state.Blocked[waiting.ID] = Blocked{
 				Issue:     waiting,
@@ -245,8 +250,12 @@ func TestTickRecoversCurrentWorkpadDependencyBlockers(t *testing.T) {
 					t.Fatal("operator stop lost ownership")
 				}
 			} else if tt.humanAction != "" && tt.invalid == nil {
-				if len(tracker.updates) != 0 || state.Blocked[waiting.ID].RecoveryReason != "human_action" {
+				if len(tracker.updates) != 0 {
 					t.Fatal("typed human action lost ownership")
+				}
+			} else if tt.nativeDuplicate {
+				if len(tracker.updates) != 1 || tracker.updates[0].state != "Todo" {
+					t.Fatalf("current dependency owner did not release the item: %+v", tracker.updates)
 				}
 			} else {
 				assertMachineRecoveryRetry(t, orch, &state, waiting)
@@ -338,21 +347,15 @@ func TestBlockedRecoverySurfacesWorkpadBlockerResolution(t *testing.T) {
 				Source:    BlockedSourceProjectStatus,
 			}
 
-			orch.recoverBlockedIssues(t.Context(), &state, []connector.Issue{waiting}, parkedAt.Add(time.Minute))
-
-			got := state.Blocked[waiting.ID]
-			if got.RecoveryAction != "hold" || got.RecoveryReason != tt.wantHold {
-				t.Fatalf("recovery = %q/%q, want hold/%s", got.RecoveryAction, got.RecoveryReason, tt.wantHold)
-			}
-			if got.RecoveryRemedy != tt.wantRemedy {
-				t.Fatalf("RecoveryRemedy = %q, want operative hold %q", got.RecoveryRemedy, tt.wantRemedy)
+			if transitioned := orch.recoverBlockedIssues(t.Context(), &state, []connector.Issue{waiting}, parkedAt.Add(time.Minute)); len(transitioned) != 0 {
+				t.Fatalf("transitioned = %#v, want human_action hold", transitioned)
 			}
 			if tt.verifyResume {
 				cleared := cloneIssue(waiting)
 				cleared.WorkpadSignal.HumanAction = ""
 				cleared.BlockerReason = workpad.Reason(cleared.WorkpadSignal)
 				tracker.stateIssues = []connector.Issue{cleared}
-				transitioned := orch.autoUnblockDependencyIssues(t.Context(), &state, tracker.stateIssues, parkedAt.Add(2*time.Minute))
+				transitioned := orch.recoverBlockedIssues(t.Context(), &state, tracker.stateIssues, parkedAt.Add(2*time.Minute))
 				if _, ok := transitioned[waiting.ID]; !ok {
 					t.Fatalf("transitioned = %#v, want closed-ref issue to resume after human action clears", transitioned)
 				}
@@ -378,6 +381,7 @@ func TestWorkpadDependencyReadinessSurvivesRestart(t *testing.T) {
 	blocker := dependencyAutoUnblockIssue("issue-workpad-restart-blocker", "Done")
 	blocker.Identifier = "digitaldrywood/ghostreel#34"
 	blocker.Closed = true
+	waiting.BlockedBy = []connector.BlockedRef{{Identifier: blocker.Identifier, Source: connector.BlockedRefSourceNative}}
 	tracker := &dependencyAutoUnblockConnector{
 		stateIssues: []connector.Issue{waiting},
 		blockers:    []connector.Issue{blocker},
@@ -467,7 +471,9 @@ func TestTickAutoUnblocksDependencyWaitingIssue(t *testing.T) {
 
 	orch.tick(context.Background(), &state, now)
 
-	assertMachineRecoveryRetry(t, orch, &state, waiting)
+	if len(tracker.updates) != 1 || tracker.updates[0].issueID != waiting.ID || tracker.updates[0].state != "Todo" {
+		t.Fatalf("dependency owner did not release the item: %+v", tracker.updates)
+	}
 }
 
 func TestTickRecomputesDependencyReadinessForCurrentLane(t *testing.T) {
@@ -500,8 +506,11 @@ func TestTickRecomputesDependencyReadinessForCurrentLane(t *testing.T) {
 	now := time.Date(2026, 7, 8, 15, 0, 0, 0, time.UTC)
 
 	orch.tick(context.Background(), &state, now)
-	assertMachineRecoveryRetry(t, orch, &state, waiting)
-	tracker.stateIssues = []connector.Issue{state.Retry[waiting.ID].Issue}
+	if len(tracker.updates) != 1 || tracker.updates[0].issueID != waiting.ID || tracker.updates[0].state != "Rework" {
+		t.Fatalf("dependency owner did not release the item: %+v", tracker.updates)
+	}
+	waiting.State = "Rework"
+	tracker.stateIssues = []connector.Issue{waiting}
 	orch.tick(context.Background(), &state, now.Add(time.Minute))
 	if blocked, held := state.Blocked[waiting.ID]; held && blocked.Source == BlockedSourceProjectStatus {
 		t.Fatal("machine recovery reinstated hold")
@@ -675,7 +684,7 @@ func TestTickAutoUnblockIgnoresPersistedReworkLimit(t *testing.T) {
 	t.Parallel()
 
 	waiting := dependencyAutoUnblockIssue("issue-rework-limit-blocked", "Blocked")
-	waiting.Description = "Blocked by #415"
+	waiting.BlockedBy = []connector.BlockedRef{{Identifier: "digitaldrywood/detent#415", Source: connector.BlockedRefSourceNative}}
 	blocker := dependencyAutoUnblockIssue("issue-done", "Done")
 	blocker.Identifier = "digitaldrywood/detent#415"
 	tracker := &dependencyAutoUnblockConnector{
@@ -708,7 +717,9 @@ func TestTickAutoUnblockIgnoresPersistedReworkLimit(t *testing.T) {
 
 	orch.tick(context.Background(), &state, time.Date(2026, 7, 8, 15, 1, 0, 0, time.UTC))
 
-	assertMachineRecoveryRetry(t, orch, &state, waiting)
+	if len(tracker.updates) != 1 || tracker.updates[0].issueID != waiting.ID || tracker.updates[0].state != "Todo" {
+		t.Fatalf("dependency owner did not release the item: %+v", tracker.updates)
+	}
 }
 
 func TestDependencyAutoUnblockIgnoresHistoricalReason(t *testing.T) {
@@ -729,7 +740,7 @@ func TestDependencyAutoUnblockIgnoresHistoricalReason(t *testing.T) {
 				if native {
 					waiting.BlockedBy = []connector.BlockedRef{{Identifier: blocker.Identifier, Source: connector.BlockedRefSourceNative}}
 				} else {
-					waiting.Description = "Depends on: #415"
+					waiting.BlockedBy = []connector.BlockedRef{{Identifier: blocker.Identifier, Source: connector.BlockedRefSourceWorkpad}}
 				}
 				tracker := &dependencyAutoUnblockConnector{stateIssues: []connector.Issue{waiting}, blockers: []connector.Issue{blocker}}
 				orch := dependencyAutoUnblockOrchestrator(tracker, DependencyAutoUnblockConfig{
@@ -761,7 +772,7 @@ func TestDependencyAutoUnblockIgnoresHistoricalParkAfterTrackerTimestampLag(t *t
 	}{
 		{name: "rework limit", reason: "rework_limit", mutationAt: parkedAt.Add(3 * time.Second)},
 		{name: "spend without pull request evidence", reason: "spend_since_progress_circuit_breaker", mutationAt: parkedAt.Add(3 * time.Second)},
-		{name: "in progress workpad owns blocked cause", reason: "rework_limit", workpadStatus: workpad.StatusInProgress},
+		{name: "in progress workpad is descriptive", reason: "rework_limit", workpadStatus: workpad.StatusInProgress},
 	}
 
 	for _, tt := range tests {
@@ -803,9 +814,6 @@ func TestDependencyAutoUnblockIgnoresHistoricalParkAfterTrackerTimestampLag(t *t
 			orch.autoUnblockDependencyIssues(t.Context(), &state, tracker.stateIssues, parkedAt.Add(time.Minute))
 
 			want := 1
-			if tt.workpadStatus != "" {
-				want = 0
-			}
 			if len(tracker.updates) != want {
 				t.Fatalf("updates = %#v, want %s history ignored", tracker.updates, tt.reason)
 			}
@@ -1131,7 +1139,9 @@ func TestTickLeavesDependencyBlockedPRIssueBlocked(t *testing.T) {
 
 	orch.tick(context.Background(), &state, time.Date(2026, 6, 12, 16, 8, 0, 0, time.UTC))
 
-	assertMachineRecoveryRetry(t, orch, &state, waiting)
+	if _, exists := state.Retry[waiting.ID]; exists {
+		t.Fatalf("recovery crossed the current dependency: %+v", state.Retry[waiting.ID])
+	}
 }
 
 func TestTickAutoUnblocksDependencyBlockedPRIssueToRework(t *testing.T) {
@@ -1192,7 +1202,7 @@ func TestTickAutoUnblocksPreviouslyStartedDependencyIssueToRework(t *testing.T) 
 	assertMachineRecoveryRetry(t, orch, &state, waiting)
 }
 
-func TestTickMergesHydratedTextDependenciesWithConnectorRefs(t *testing.T) {
+func TestTickUsesConnectorDependenciesWithoutHydratedText(t *testing.T) {
 	t.Parallel()
 
 	waiting := dependencyAutoUnblockIssue("issue-416", "Blocked")
@@ -1221,7 +1231,9 @@ func TestTickMergesHydratedTextDependenciesWithConnectorRefs(t *testing.T) {
 
 	orch.tick(context.Background(), &state, time.Date(2026, 6, 12, 16, 8, 30, 0, time.UTC))
 
-	assertMachineRecoveryRetry(t, orch, &state, waiting)
+	if len(tracker.updates) != 1 || tracker.updates[0].issueID != waiting.ID || tracker.updates[0].state != "Todo" {
+		t.Fatalf("dependency owner did not release the item: %+v", tracker.updates)
+	}
 }
 
 func TestTickIgnoresSelfReferenceFromConnectorRefs(t *testing.T) {
@@ -1297,7 +1309,7 @@ func TestTickAutoPromotesInactiveBlockerForDependencyWaitingIssue(t *testing.T) 
 	t.Parallel()
 
 	waiting := dependencyAutoUnblockIssue("issue-416", "Blocked")
-	waiting.Description = "Blocked by #415"
+	waiting.BlockedBy = []connector.BlockedRef{{Identifier: "digitaldrywood/detent#415", Source: connector.BlockedRefSourceNative}}
 	blocker := dependencyAutoUnblockIssue("issue-415", "Backlog")
 	blocker.Identifier = "digitaldrywood/detent#415"
 	tracker := &dependencyAutoUnblockConnector{
@@ -1316,7 +1328,9 @@ func TestTickAutoPromotesInactiveBlockerForDependencyWaitingIssue(t *testing.T) 
 
 	orch.tick(context.Background(), &state, now)
 
-	assertMachineRecoveryRetry(t, orch, &state, waiting)
+	if _, exists := state.Retry[waiting.ID]; exists {
+		t.Fatalf("recovery crossed the current dependency: %+v", state.Retry[waiting.ID])
+	}
 	tracker.updates = slices.DeleteFunc(tracker.updates, func(update dependencyAutoUnblockUpdate) bool { return update.issueID == waiting.ID })
 
 	if got := tracker.updates; len(got) != 1 || got[0] != (dependencyAutoUnblockUpdate{issueID: blocker.ID, state: "Todo"}) {
@@ -1339,7 +1353,7 @@ func TestTickDoesNotAutoPromoteInactiveBlockerWithOpenPullRequest(t *testing.T) 
 	t.Parallel()
 
 	waiting := dependencyAutoUnblockIssue("issue-416", "Blocked")
-	waiting.Description = "Blocked by #415"
+	waiting.BlockedBy = []connector.BlockedRef{{Identifier: "digitaldrywood/detent#415", Source: connector.BlockedRefSourceNative}}
 	blocker := dependencyAutoUnblockIssue("issue-415", "Human Review")
 	blocker.Identifier = "digitaldrywood/detent#415"
 	blocker.PullRequest = &connector.PullRequest{
@@ -1362,7 +1376,9 @@ func TestTickDoesNotAutoPromoteInactiveBlockerWithOpenPullRequest(t *testing.T) 
 
 	orch.tick(context.Background(), &state, time.Date(2026, 6, 12, 16, 9, 25, 0, time.UTC))
 
-	assertMachineRecoveryRetry(t, orch, &state, waiting)
+	if _, exists := state.Retry[waiting.ID]; exists {
+		t.Fatalf("recovery crossed the current dependency: %+v", state.Retry[waiting.ID])
+	}
 	tracker.updates = slices.DeleteFunc(tracker.updates, func(update dependencyAutoUnblockUpdate) bool { return update.issueID == waiting.ID })
 
 	if len(tracker.updates) != 0 {
@@ -1377,7 +1393,7 @@ func TestTickAutoPromoteBlockerWaitsForAvailableCapacity(t *testing.T) {
 	t.Parallel()
 
 	waiting := dependencyAutoUnblockIssue("issue-416", "Blocked")
-	waiting.Description = "Blocked by #415"
+	waiting.BlockedBy = []connector.BlockedRef{{Identifier: "digitaldrywood/detent#415", Source: connector.BlockedRefSourceNative}}
 	blocker := dependencyAutoUnblockIssue("issue-415", "Backlog")
 	blocker.Identifier = "digitaldrywood/detent#415"
 	tracker := &dependencyAutoUnblockConnector{
@@ -1398,7 +1414,9 @@ func TestTickAutoPromoteBlockerWaitsForAvailableCapacity(t *testing.T) {
 
 	orch.tick(context.Background(), &state, time.Date(2026, 6, 12, 16, 9, 30, 0, time.UTC))
 
-	assertMachineRecoveryRetry(t, orch, &state, waiting)
+	if _, exists := state.Retry[waiting.ID]; exists {
+		t.Fatalf("recovery crossed the current dependency: %+v", state.Retry[waiting.ID])
+	}
 	tracker.updates = slices.DeleteFunc(tracker.updates, func(update dependencyAutoUnblockUpdate) bool { return update.issueID == waiting.ID })
 
 	if len(tracker.updates) != 0 {
@@ -1653,7 +1671,7 @@ func (c *dependencyAutoUnblockConnector) SetField(context.Context, string, strin
 	return nil
 }
 
-func TestMarkdownBodyDependencyPreventsDispatch(t *testing.T) {
+func TestMarkdownBodyDependencyDoesNotPreventDispatch(t *testing.T) {
 	t.Parallel()
 	for _, body := range []string{
 		"**Depends on:** #388",
@@ -1669,18 +1687,13 @@ func TestMarkdownBodyDependencyPreventsDispatch(t *testing.T) {
 			state := newState(cfg)
 			issue := dependencyAutoUnblockIssue("issue-todo", "Todo")
 			issue.Description = body
-			issue = issueWithTextDependencyRefs(issue)
-			if len(issue.BlockedBy) != 1 || issue.BlockedBy[0].Identifier != "digitaldrywood/detent#388" {
-				t.Fatalf("body dependencies = %+v", issue.BlockedBy)
+			issue = issueWithoutSelfDependencies(issue)
+			if len(issue.BlockedBy) != 0 {
+				t.Fatalf("prose created dependencies: %+v", issue.BlockedBy)
 			}
-			issue.BlockedBy[0].State = "In Progress"
 			planner := newDispatchPlanner(cfg)
-			if _, ok, _ := planner.dispatchAction(&state, issue, time.Now()); ok {
-				t.Fatal("dispatched issue with open body dependency")
-			}
-			blocked, ok := state.Blocked[issue.ID]
-			if !ok || blocked.Source != BlockedSourceDependency {
-				t.Fatalf("dependency wait missing: %+v", blocked)
+			if _, ok, _ := planner.dispatchAction(&state, issue, time.Now()); !ok {
+				t.Fatal("prose prevented dispatch")
 			}
 		})
 	}

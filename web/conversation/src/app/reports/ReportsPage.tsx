@@ -18,7 +18,8 @@ import {
 } from "../../components/WorkspaceBreadcrumb.tsx";
 import { WorkspacePageContainer } from "../../components/WorkspacePageContainer.tsx";
 import { WorkspacePageHeader } from "../../components/WorkspacePageHeader.tsx";
-import type { OrganizationReports, ReportsFacets, ReportsReport } from "../../contracts/reports.ts";
+import type { OrganizationReports, ReportsFacets, ReportsReport, ReportShippedSummary } from "../../contracts/reports.ts";
+import type { SpriteSpendReport } from "../../contracts/usage.ts";
 import type { BootstrapProject } from "../../contracts/index.ts";
 import { useAccountApi } from "../account/context.ts";
 import { useSidebarData } from "../adapters/sidebarData.tsx";
@@ -48,7 +49,9 @@ import {
 import { OrganizationOverview } from "./OrganizationOverview.tsx";
 import { OverviewTab } from "./OverviewTab.tsx";
 import { QualityTab } from "./QualityTab.tsx";
-import { useOrganizationReports, useReportOptions, useReports } from "./reportsQuery.ts";
+import { ShippedSummary } from "./ShippedSummary.tsx";
+import { SpriteSpendPanel } from "./SpriteSpendPanel.tsx";
+import { useOrganizationReports, useReportOptions, useReports, useReportShipped, useReportSpriteSpend } from "./reportsQuery.ts";
 
 const ISSUE_FILTERS = ["labels", "priorities", "types", "filedBy", "runners"] as const;
 /** The chips each tab offers; a chip set on another tab stays visible so it can be cleared. */
@@ -91,6 +94,9 @@ export function ReportsRoute(): React.ReactElement {
   const range = search.range === CUSTOM_RANGE.value && search.from !== null && search.to !== null ? { from: search.from, to: search.to } : search.range === CUSTOM_RANGE.value ? "7d" : search.range;
   const reports = useReports(api, orgScope || projectId === null ? null : { projectId, range, filters: reportsQueryFilters(search.filters) });
   const organization = useOrganizationReports(api, !orgScope || tab !== "overview" ? null : { projectId: ALL_PROJECTS, range, filters: reportsQueryFilters(search.filters), projects: search.projects, compare: search.compare });
+  const shipped = useReportShipped(api, tab === "overview");
+  const spriteSpendProjectId = orgScope && tab === "overview" && search.projects.length === 1 ? search.projects[0]! : projectId;
+  const spriteSpend = useReportSpriteSpend(api, spriteSpendProjectId, tab === "overview" || tab === "cost");
   const options = useReportOptions(api, projectId, range);
   React.useEffect(() => {
     const currentSearch = parseReportsSearch(rawSearch);
@@ -113,6 +119,9 @@ export function ReportsRoute(): React.ReactElement {
     <ReportsView
       report={orgScope ? null : withPriorPeriod(reports.report)}
       organizationReport={organization.report}
+      shippedSummary={shipped.summary}
+      spriteSpend={spriteSpend.report}
+      spriteSpendError={spriteSpend.error}
       orgScope={orgScope}
       options={options}
       pending={orgScope ? tab === "overview" && organization.pending : projectId !== null && reports.pending}
@@ -124,7 +133,7 @@ export function ReportsRoute(): React.ReactElement {
       tab={tab}
       search={search}
       onNavigate={go}
-      onRefresh={() => void (orgScope ? organization.refresh() : reports.refresh())}
+      onRefresh={() => void Promise.all([orgScope ? organization.refresh() : reports.refresh(), shipped.refresh(), spriteSpend.refresh()])}
     />
   );
 }
@@ -156,6 +165,9 @@ export function windowLabel(report: ReportsReport): string {
 export function ReportsView({
   report,
   organizationReport = null,
+  shippedSummary = null,
+  spriteSpend = null,
+  spriteSpendError = false,
   orgScope = false,
   options,
   pending,
@@ -171,6 +183,9 @@ export function ReportsView({
 }: {
   readonly report: ReportsReport | null;
   readonly organizationReport?: OrganizationReports | null;
+  readonly shippedSummary?: ReportShippedSummary | null;
+  readonly spriteSpend?: SpriteSpendReport | null;
+  readonly spriteSpendError?: boolean;
   readonly orgScope?: boolean;
   readonly options?: ReportsFacets | undefined;
   readonly pending: boolean;
@@ -377,6 +392,17 @@ export function ReportsView({
               ) : null}
             </div>
             <TabsPanel value={tab} className="flex flex-col gap-6">
+              {tab === "overview" && shippedSummary !== null ? (
+                <ShippedSummary summary={shippedSummary} projects={projects} />
+              ) : null}
+              {(tab === "overview" || tab === "cost") && (spriteSpend !== null || spriteSpendError) ? (
+                <SpriteSpendPanel
+                  report={spriteSpend}
+                  unavailableMessage={spriteSpend === null && spriteSpendError ? "Sprite spend is temporarily unavailable." : undefined}
+                  scopeNote={orgScope && tab === "overview" && search.projects.length > 1 ? "Organization-wide totals (not filtered by multi-project selection)." : undefined}
+                  projects={projects}
+                />
+              ) : null}
               {pending ? (
                 <div role="status" aria-label="Loading reports" className="flex flex-col gap-6">
                   <Skeleton className="h-24 w-full rounded-xl" />

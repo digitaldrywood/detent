@@ -6,30 +6,55 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 )
 
 // These cases catch accepting an ack as completion, broken response correlation,
 // missing provider failures, duplicate streamed/final output or usage, and hangs
 // when a peer stops reading or exits without a settled event.
-func TestRunTurnRPC(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
+func TestProviderKeepalivesDoNotExtendIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		lifetime := sessiontimeout.Start(t.Context(), 5*time.Minute, time.Hour, nil)
+		defer lifetime.Close()
+		records := make(chan scanResult, 5)
+		go func() {
+			records <- scanResult{record: rpcRecord{Type: "response", ID: "state", Command: "get_state", Success: new(true), Data: json.RawMessage(`{"sessionId":"session","model":{"id":"model"}}`)}}
+			records <- scanResult{record: rpcRecord{Type: "response", ID: "prompt", Command: "prompt", Success: new(true), Data: json.RawMessage(`{"disposition":"started"}`)}}
+			for range 2 {
+				select {
+				case <-lifetime.Context().Done():
+					return
+				case <-time.After(4 * time.Minute):
+				}
+				records <- scanResult{record: rpcRecord{Type: "keepalive"}}
+			}
+			records <- scanResult{record: rpcRecord{Type: "agent_settled"}}
+		}()
+		backend, _ := NewAgentBackend(Options{StallTimeout: 5 * time.Minute})
+		state := &turnState{lifetime: lifetime, emit: func(runner.AgentUpdate) error { return nil }}
+		err := backend.exchange(lifetime.Context(), io.Discard, records, state)
+		if err := lifetime.Result(err); !errors.Is(err, sessiontimeout.ErrIdle) {
+			t.Fatalf("idle session result = %v", err)
+		}
+	})
+}
 
+func TestRunTurnRPC(t *testing.T) {
 	for _, test := range []struct {
 		mode      string
 		wantError string
@@ -57,9 +82,6 @@ func TestRunTurnRPC(t *testing.T) {
 			if test.mode == "symlink_workspace" {
 				link := filepath.Join(t.TempDir(), "workspace")
 				if err := os.Symlink(dir, link); err != nil {
-					if runtime.GOOS == "windows" {
-						t.Skipf("directory symlinks unavailable: %v", err)
-					}
 					t.Fatal(err)
 				}
 				dir = link
@@ -301,8 +323,8 @@ func TestRestrictedRequestsNeverLaunchPi(t *testing.T) {
 		policy isolation.Policy
 		want   error
 	}{
-		{name: "read only", req: runner.AgentTurnRequest{ReadOnly: true}},
-		{name: "text only", req: runner.AgentTurnRequest{TextOnly: true}},
+		{name: "read only", req: runner.AgentTurnRequest{ReadOnly: true}, want: runner.ErrReadOnlyUnsupported},
+		{name: "text only", req: runner.AgentTurnRequest{TextOnly: true}, want: runner.ErrReadOnlyUnsupported},
 		{name: "sandbox", policy: isolation.Policy{Tier: isolation.Sandbox}, want: isolation.ErrSandboxUnavailable},
 		{name: "resume session", req: runner.AgentTurnRequest{Resume: runner.AgentResume{SessionID: "session"}}, want: runner.ErrAgentResumeUnsupported},
 		{name: "resume thread", req: runner.AgentTurnRequest{Resume: runner.AgentResume{ThreadID: "thread"}}, want: runner.ErrAgentResumeUnsupported},
@@ -344,34 +366,11 @@ func TestInfrastructureClassification(t *testing.T) {
 		{err: &infrastructureError{err: context.DeadlineExceeded, startup: true}, want: true, kind: backendcapacity.StartupTimeoutKind},
 		{err: &infrastructureError{err: context.Canceled}},
 		{err: errors.New("provider rate limit; no structured status or reset")},
+		{err: fmt.Errorf("pi %w", runner.ErrReadOnlyUnsupported)},
 	} {
 		details, ok := backend.ClassifyCapacityError(test.err, nil, time.Time{})
 		if ok != test.want || details.Kind != test.kind {
 			t.Errorf("classification(%v) = %#v, %v", test.err, details, ok)
 		}
-	}
-}
-
-func TestRealPiSmoke(t *testing.T) {
-	if os.Getenv("DETENT_PI_SMOKE") != "1" {
-		t.Skip("set DETENT_PI_SMOKE=1 with an installed, authenticated Pi CLI")
-	}
-	if _, err := exec.LookPath("pi"); err != nil {
-		t.Skip("Pi CLI is unavailable")
-	}
-	dir := t.TempDir()
-	backend, err := NewAgentBackend(Options{Provider: os.Getenv("DETENT_PI_PROVIDER"), SessionDir: filepath.Join(dir, "sessions"), TurnTimeout: time.Minute})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var output string
-	result, err := backend.RunTurn(t.Context(), runner.AgentTurnRequest{Workspace: dir, TempDir: dir, Model: os.Getenv("DETENT_PI_MODEL"), Prompt: "Reply with exactly PI_SMOKE_OK. Do not use tools.", MaxTurns: 1}, func(u runner.AgentUpdate) error {
-		if u.Type == runner.AgentUpdateMessageDelta {
-			output += u.Delta
-		}
-		return nil
-	})
-	if err != nil || result.SessionID == "" || !strings.Contains(output, "PI_SMOKE_OK") {
-		t.Fatalf("smoke = %#v, %q, %v", result, output, err)
 	}
 }

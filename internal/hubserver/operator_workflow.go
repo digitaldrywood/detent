@@ -6,55 +6,68 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/chat"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (e nativeOperatorExecutor) workflowAuthority(ctx context.Context, raw json.RawMessage) (context.Context, nativeScope, error) {
+func (e nativeOperatorExecutor) workflowAuthority(ctx context.Context, raw json.RawMessage) (context.Context, hubscope.NativeScope, error) {
 	request, err := operatortool.DecodeNativeMoveItem(raw)
 	if err != nil {
-		return ctx, nativeScope{}, err
+		return ctx, hubscope.NativeScope{}, err
 	}
-	ctx, err = operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: apikey.ScopeWrite, Action: operatortool.MoveItem, ProjectID: request.ProjectID, ResourceKind: "work_item", ResourceID: request.Identifier})
+	ctx, err = operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: apikey.ScopeWrite, Action: operatortool.MoveItem, ProjectID: request.ProjectID})
 	if err != nil {
-		return ctx, nativeScope{}, err
+		return ctx, hubscope.NativeScope{}, err
 	}
-	resolve, ok := ctx.Value(nativeOperatorScopeKey{}).(func(context.Context) (nativeScope, error))
+	resolve, ok := ctx.Value(hubscope.NativeOperatorScopeKey{}).(func(context.Context) (hubscope.NativeScope, error))
 	if !ok {
-		return ctx, nativeScope{}, operatortool.ErrAccessDenied
+		return ctx, hubscope.NativeScope{}, operatortool.ErrAccessDenied
 	}
 	scope, err := resolve(ctx)
 	if err != nil {
-		return ctx, nativeScope{}, operatortool.ErrAccessDenied
+		return ctx, hubscope.NativeScope{}, workflowSafeError(err)
 	}
-	scope.project = tracker.ProjectID(request.ProjectID)
-	scope.action = operatortool.MoveItem
-	scope.actionItem, scope.actionTarget = request.Identifier, request.TargetState
-	issue, err := e.service.resolveOperatorNativeItem(ctx, e.service.database.reader, scope, request.Identifier)
+	scope.Project = tracker.ProjectID(request.ProjectID)
+	scope.Action = operatortool.MoveItem
+	scope.ActionItem, scope.ActionTarget = request.Identifier, request.TargetState
+	if scope.Credential.HostedRole == "reporter" && request.TargetState != "Cancelled" {
+		return ctx, hubscope.NativeScope{}, operatortool.ErrAccessDenied
+	}
+	issue, err := e.service.resolveWorkflowItem(ctx, scope, request.Identifier)
 	if err != nil {
-		return ctx, nativeScope{}, hubSafeChangeError(err)
+		return ctx, hubscope.NativeScope{}, workflowSafeError(err)
 	}
-	if issue.Profile != "native" {
-		return ctx, nativeScope{}, operatortool.ErrServiceUnavailable
+	if issue.Profile == "github_compatible" {
+		if strings.TrimSpace(request.WorkflowLabel) == "" {
+			return ctx, hubscope.NativeScope{}, &operatortool.RequestError{Code: "invalid_request", Message: "Compatibility workflow transitions require an explicit workflow label"}
+		}
+	} else if issue.Profile != "native" {
+		return ctx, hubscope.NativeScope{}, operatortool.ErrServiceUnavailable
+	} else if request.WorkflowLabel != "" {
+		return ctx, hubscope.NativeScope{}, &operatortool.RequestError{Code: "invalid_request", Message: "Native workflow transitions do not accept a workflow label"}
 	}
 	return ctx, scope, nil
 }
 
-func (e nativeOperatorExecutor) workflowProposal(ctx context.Context, scope nativeScope, request operatortool.MoveItemArguments) (chat.Action, error) {
-	issue, err := e.service.resolveOperatorNativeItem(ctx, e.service.database.reader, scope, request.Identifier)
+func (e nativeOperatorExecutor) workflowProposal(ctx context.Context, scope hubscope.NativeScope, request operatortool.MoveItemArguments) (chat.Action, error) {
+	issue, err := e.service.resolveWorkflowItem(ctx, scope, request.Identifier)
 	if err != nil {
-		return chat.Action{}, hubSafeChangeError(err)
+		return chat.Action{}, workflowSafeError(err)
 	}
-	project, err := readNativeProject(ctx, e.service.database.reader, scope)
+	states, err := e.service.workflowProjectStates(ctx, scope)
 	if err != nil {
-		return chat.Action{}, hubSafeChangeError(err)
+		return chat.Action{}, workflowSafeError(err)
 	}
-	if err := validateNativeWorkflowTransition(project.States, issue.State, request.TargetState, scope.credential.Scope); err != nil {
-		if issue.State == request.TargetState && slices.ContainsFunc(project.States, func(state tracker.NativeState) bool {
+	if err := hubrecords.ValidateNativeWorkflowTransition(states, issue.State, request.TargetState, scope.Credential.Scope); err != nil {
+		if issue.State == request.TargetState && slices.ContainsFunc(states, func(state tracker.NativeState) bool {
 			return state.Name == issue.State && state.Dispatchable && !state.Terminal
 		}) {
 			return chat.Action{}, &operatortool.RequestError{Code: "invalid_request", Message: "move_item cannot resume an item already in the requested state. Read explain_item and the linked issue conversation snapshot, then send its continue command at POST /api/v2/organizations/{organization}/projects/{project}/conversations/{conversation}/commands with the current expected.attempt_id. Resolve remaining blockers through their recorded owners; a comment does not resolve an external prerequisite. resume_local_project only resumes a paused project."}
@@ -62,7 +75,7 @@ func (e nativeOperatorExecutor) workflowProposal(ctx context.Context, scope nati
 		return chat.Action{}, err
 	}
 	action := chat.Action{Kind: chat.ActionMoveItem, NativeWorkflow: true, ProjectID: request.ProjectID, IssueID: string(issue.WorkItemID), Identifier: request.Identifier, CurrentState: issue.State, TargetState: request.TargetState, Revision: request.ExpectedRevision, Title: issue.Title}
-	for _, state := range project.States {
+	for _, state := range states {
 		if state.Name == issue.State || state.Name == request.TargetState {
 			action.Material = action.Material || state.Terminal
 		}
@@ -70,7 +83,29 @@ func (e nativeOperatorExecutor) workflowProposal(ctx context.Context, scope nati
 	return action, nil
 }
 
-func (e nativeOperatorExecutor) workflowTransition(ctx context.Context, call operatortool.Call) (operatortool.Result, error) {
+func (e nativeOperatorExecutor) workflowTransition(ctx context.Context, call operatortool.Call) (result operatortool.Result, resultErr error) {
+	stage := "workflow_authority"
+	defer func() {
+		if !errors.Is(resultErr, operatortool.ErrAccessDenied) {
+			return
+		}
+		var request struct {
+			ProjectID string `json:"project_id"`
+		}
+		if json.Unmarshal(call.Arguments, &request) != nil {
+			return
+		}
+		identity := operatortool.ConnectionIdentity(ctx)
+		diagnostic := operatortool.AuthorizationError{Stage: stage, Cause: resultErr, PrincipalID: identity.PrincipalID, OrganizationID: identity.OrganizationID, ProjectID: request.ProjectID}
+		var denied *operatortool.AuthorizationError
+		if errors.As(resultErr, &denied) {
+			diagnostic.Cause = denied.Cause
+			if denied.Stage != "workflow" {
+				diagnostic.Stage = denied.Stage
+			}
+		}
+		resultErr = &diagnostic
+	}()
 	ctx, scope, err := e.workflowAuthority(ctx, call.Arguments)
 	if err != nil {
 		return operatortool.Result{}, err
@@ -79,9 +114,10 @@ func (e nativeOperatorExecutor) workflowTransition(ctx context.Context, call ope
 	if err != nil {
 		return operatortool.Result{}, err
 	}
-	issue, err := e.service.resolveOperatorNativeItem(ctx, e.service.database.reader, scope, request.Identifier)
+	stage = "workflow_item"
+	issue, err := e.service.resolveWorkflowItem(ctx, scope, request.Identifier)
 	if err != nil {
-		return operatortool.Result{}, hubSafeChangeError(err)
+		return operatortool.Result{}, workflowSafeError(err)
 	}
 	request.Identifier = string(issue.WorkItemID)
 	action := chat.Action{Kind: chat.ActionMoveItem, NativeWorkflow: true, ProjectID: request.ProjectID, IssueID: request.Identifier, Identifier: request.Identifier}
@@ -92,7 +128,7 @@ func (e nativeOperatorExecutor) workflowTransition(ctx context.Context, call ope
 	}
 	identity := operatortool.ConnectionIdentity(ctx)
 	action.RequestID, action.Arguments = request.RequestID, arguments
-	action.Mutation = mutation.Metadata{PrincipalID: identity.PrincipalID, OrganizationID: identity.OrganizationID, ProjectID: request.ProjectID, ResourceID: action.IssueID, Action: call.Name, Source: "mcp", Confirmation: "none", CorrelationID: newNativeID("mcp")}
+	action.Mutation = mutation.Metadata{PrincipalID: identity.PrincipalID, OrganizationID: identity.OrganizationID, ProjectID: request.ProjectID, ResourceID: action.IssueID, Action: call.Name, Source: "mcp", Confirmation: "none", CorrelationID: hubapi.NewID("mcp")}
 	action.Mutation, err = action.Mutation.Bind(request.RequestID, arguments)
 	if err != nil {
 		return operatortool.Result{}, operatortool.ErrInvalidArguments
@@ -100,15 +136,17 @@ func (e nativeOperatorExecutor) workflowTransition(ctx context.Context, call ope
 	outcome := "failed"
 	defer func() { e.service.hubChangeAudit(ctx, action.Mutation, outcome) }()
 	mutationContext := mutation.WithContext(ctx, action.Mutation)
-	transition := tracker.Transition{Mutation: tracker.MutationForContext(mutationContext, request.RequestID), ExpectedRevision: tracker.Revision(request.ExpectedRevision), State: request.TargetState, Reason: "user_requested", ReasonDetail: request.ReasonDetail}
-	replay, found, err := e.service.nativeCommandReplay(mutationContext, scope, nativeOperation(scope, "POST", "/work-items/"+request.Identifier+"/workflow"), transition.IdempotencyKey, transition)
+	transition := tracker.Transition{Mutation: tracker.MutationForContext(mutationContext, request.RequestID), ExpectedRevision: tracker.Revision(request.ExpectedRevision), State: request.TargetState, Reason: "user_requested", ReasonDetail: request.ReasonDetail, WorkflowLabel: request.WorkflowLabel}
+	stage = "workflow_replay"
+	replay, found, err := e.service.workflowCommandReplay(mutationContext, scope, request.Identifier, transition)
 	if err != nil {
-		return operatortool.Result{}, hubSafeChangeError(err)
+		return operatortool.Result{}, workflowSafeError(err)
 	}
 	if found {
 		outcome = "replayed"
 		return e.workflowReceipt(replay)
 	}
+	stage = "workflow_proposal"
 	proposal, err := e.workflowProposal(ctx, scope, request)
 	if err != nil {
 		_, err = workflowExecutionFailure(err)
@@ -116,6 +154,7 @@ func (e nativeOperatorExecutor) workflowTransition(ctx context.Context, call ope
 	}
 	proposal.RequestID, proposal.Arguments, proposal.Mutation = action.RequestID, action.Arguments, action.Mutation
 	action = proposal
+	stage = "workflow_transition"
 	execution, err := e.executeWorkflowTransition(ctx, action)
 	if err != nil {
 		return operatortool.Result{}, err
@@ -153,7 +192,7 @@ func (e nativeOperatorExecutor) executeWorkflowTransition(ctx context.Context, a
 		return workflowExecutionFailure(err)
 	}
 	ctx = mutation.WithContext(ctx, m)
-	raw, err := e.service.transitionNativeIssueCommand(ctx, scope, request.Identifier, tracker.Transition{Mutation: tracker.MutationForContext(ctx, request.RequestID), ExpectedRevision: tracker.Revision(request.ExpectedRevision), State: request.TargetState, Reason: "user_requested", ReasonDetail: request.ReasonDetail})
+	raw, err := e.service.transitionNativeIssueCommand(ctx, scope, request.Identifier, tracker.Transition{Mutation: tracker.MutationForContext(ctx, request.RequestID), ExpectedRevision: tracker.Revision(request.ExpectedRevision), State: request.TargetState, Reason: "user_requested", ReasonDetail: request.ReasonDetail, WorkflowLabel: request.WorkflowLabel})
 	if err != nil {
 		return workflowExecutionFailure(err)
 	}
@@ -165,7 +204,7 @@ func (e nativeOperatorExecutor) executeWorkflowTransition(ctx context.Context, a
 }
 
 func workflowExecutionFailure(err error) (chat.ActionExecution, error) {
-	safe := hubSafeChangeError(err)
+	safe := workflowSafeError(err)
 	if errors.Is(safe, mutation.ErrConflict) {
 		if conflict := operatorNativeConflict(err); conflict != nil {
 			safe = conflict
@@ -179,13 +218,13 @@ func workflowExecutionFailure(err error) (chat.ActionExecution, error) {
 	if errors.Is(safe, operatortool.ErrServiceUnavailable) {
 		message = operatortool.ErrServiceUnavailable.Error()
 	}
-	var failure *nativeError
+	var failure *hubapi.NativeError
 	if errors.As(err, &failure) {
 		switch {
-		case failure.status == http.StatusUnprocessableEntity && failure.Code == "transition_not_allowed":
+		case failure.Status == http.StatusUnprocessableEntity && failure.Code == "transition_not_allowed":
 			message = "Workflow transition is not allowed"
 			safe = &operatortool.RequestError{Code: failure.Code, Message: message}
-		case failure.status == http.StatusConflict && failure.Code == "revision_conflict":
+		case failure.Status == http.StatusConflict && failure.Code == "revision_conflict":
 			message = "Resource has changed"
 		}
 	}

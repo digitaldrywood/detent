@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync"
 	"syscall"
 	"testing"
@@ -56,10 +57,6 @@ func TestConfigure(t *testing.T) {
 }
 
 func TestGroupID(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	tests := []struct {
 		name string
 		cmd  func(t *testing.T) *exec.Cmd
@@ -112,10 +109,6 @@ func TestGroupID(t *testing.T) {
 }
 
 func TestDeprioritize(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	proc := startSleep(t)
 	parentPriority, err := processNice(os.Getpid())
 	if err != nil {
@@ -134,10 +127,6 @@ func TestDeprioritize(t *testing.T) {
 }
 
 func TestDeprioritizeExitedProcess(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	cmd := exec.CommandContext(context.Background(), "true")
 	Configure(t.Context(), cmd)
 	if err := cmd.Run(); err != nil {
@@ -149,10 +138,6 @@ func TestDeprioritizeExitedProcess(t *testing.T) {
 }
 
 func TestAliveRejectsStaleProcessIdentity(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	proc := startSleep(t)
 	identity, err := Inspect(proc.cmd)
 	if err != nil {
@@ -183,10 +168,6 @@ func TestAliveRejectsStaleProcessIdentity(t *testing.T) {
 }
 
 func TestObserveMeasuresMatchingProcessGroupAndRejectsStaleIdentity(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	proc := startSleepGroup(t)
 	identity, err := Inspect(proc.cmd)
 	if err != nil {
@@ -215,18 +196,85 @@ func TestObserveMeasuresMatchingProcessGroupAndRejectsStaleIdentity(t *testing.T
 			if !got.GroupObserved || got.Alive != tt.wantAlive || got.Stale != tt.wantStale {
 				t.Fatalf("Observe() = %#v, want alive=%t stale=%t", got, tt.wantAlive, tt.wantStale)
 			}
-			if tt.wantAlive && (got.ProcessCount < 2 || got.RSSBytes <= 0) {
-				t.Fatalf("Observe() = %#v, want group count and RSS", got)
+			if tt.wantAlive && (got.ProcessCount < 2 || got.ChildCount < 1 || got.RSSBytes <= 0) {
+				t.Fatalf("Observe() = %#v, want group count, child count, and RSS", got)
+			}
+		})
+	}
+}
+
+func TestTerminateRechecksLeaderBeforeEscalation(t *testing.T) {
+	identity := Identity{PID: 23, GroupID: 23, StartedAt: time.Unix(100, 1000)}
+	current := identity
+	killed := false
+	outcome, err := terminate(t.Context(), identity, DefaultTerminationGrace,
+		func(int) (Identity, error) { return current, nil },
+		func(int, int) bool { return true },
+		func(_, _ int, signal syscall.Signal) error {
+			killed = killed || signal == syscall.SIGKILL
+			return nil
+		},
+		func(context.Context, int, int, time.Duration) bool {
+			current.StartedAt = identity.StartedAt.Add(time.Microsecond)
+			return killed
+		},
+		func(int) ([]processGroupMember, error) { return []processGroupMember{{state: "S"}}, nil },
+	)
+	if err != nil || outcome != TerminationOutcomeStaleIdentity || killed {
+		t.Fatalf("changed leader was not fenced: outcome=%q kill=%t err=%v", outcome, killed, err)
+	}
+}
+
+func TestWaitOwnedDisambiguatesEPERMAfterLeaderExit(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		command string
+		live    bool
+	}{
+		{name: "empty group", command: "exit 17"},
+		{name: "live descendant", command: "sh -c 'read release <&3' & exit 17", live: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := t.Context()
+			cmd := exec.CommandContext(ctx, "sh", "-c", test.command)
+			if test.live {
+				reader, release, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = errors.Join(reader.Close(), release.Close()) })
+				cmd.ExtraFiles = []*os.File{reader}
+			}
+			Configure(ctx, cmd)
+			var identity Identity
+			if err := startAcknowledged(cmd, func(observed Identity) error {
+				identity = observed
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if test.live {
+				t.Cleanup(func() { _ = TerminateTree(nil, identity.GroupID) })
+			}
+			waitErr, cleanupErr := waitOwned(ctx, cmd, identity, func(context.Context, Identity, time.Duration) (TerminationOutcome, error) {
+				return "", syscall.EPERM
+			})
+			var exitErr *exec.ExitError
+			if !errors.As(waitErr, &exitErr) || exitErr.ExitCode() != 17 {
+				t.Fatalf("command exit = %v, want exit status 17", waitErr)
+			}
+			if runtime.GOOS == "darwin" && !test.live {
+				if cleanupErr != nil {
+					t.Fatalf("retire empty group: %v", cleanupErr)
+				}
+			} else if !errors.Is(cleanupErr, syscall.EPERM) {
+				t.Fatalf("retire unconfirmed group = %v, want EPERM", cleanupErr)
 			}
 		})
 	}
 }
 
 func TestTerminateTree(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	tests := []struct {
 		name string
 		cmd  func(t *testing.T) (*exec.Cmd, int, func(t *testing.T))
@@ -405,10 +453,6 @@ func TestCleanupDisambiguatesEPERM(t *testing.T) {
 }
 
 func TestCleanup(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	tests := []struct {
 		name string
 		pgid func(t *testing.T) (int, func(t *testing.T))
@@ -459,10 +503,6 @@ func TestCleanup(t *testing.T) {
 }
 
 func TestCleanupWaitsForOrphanedGroupMembers(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	tests := []struct {
 		name    string
 		command string
@@ -500,10 +540,6 @@ func TestCleanupWaitsForOrphanedGroupMembers(t *testing.T) {
 }
 
 func TestCleanupTreatsZombieOnlyGroupAsExited(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	cmd := exec.CommandContext(context.Background(), "sleep", "30")
 	Configure(t.Context(), cmd)
 	if err := cmd.Start(); err != nil {
@@ -594,10 +630,6 @@ func TestConfirmProcessTargetExit(t *testing.T) {
 }
 
 func TestInspectAndTerminate(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	tests := []struct {
 		name        string
 		identity    func(Identity) Identity
@@ -682,10 +714,6 @@ func TestInspectAndTerminate(t *testing.T) {
 }
 
 func TestTerminateEscalatesSurvivingProcessGroup(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process lifecycle integration")
-	}
-
 	proc := startIgnoringTerminationGroup(t)
 	identity, err := Inspect(proc.cmd)
 	if err != nil {

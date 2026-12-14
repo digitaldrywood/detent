@@ -534,68 +534,6 @@ func TestParseWorkflowFollowups(t *testing.T) {
 	}
 }
 
-func TestFailureBreakerConfiguration(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name    string
-		raw     string
-		want    FailureBreaker
-		wantErr string
-	}{
-		{
-			name: "defaults enabled",
-			raw:  "---\ntracker:\n  kind: hub_native\n---\nPrompt\n",
-			want: FailureBreaker{
-				SameClassLimit:  DefaultFailureBreakerSameClassLimit,
-				WindowSeconds:   DefaultFailureBreakerWindowSeconds,
-				CooldownSeconds: DefaultFailureBreakerCooldownSeconds,
-			},
-		},
-		{
-			name: "custom values",
-			raw:  "---\ntracker:\n  kind: hub_native\nagent:\n  failure_breaker:\n    same_class_limit: 7\n    window_seconds: 900\n    cooldown_seconds: 120\n---\nPrompt\n",
-			want: FailureBreaker{SameClassLimit: 7, WindowSeconds: 900, CooldownSeconds: 120},
-		},
-		{
-			name:    "negative limit rejected",
-			raw:     "---\ntracker:\n  kind: hub_native\nagent:\n  failure_breaker:\n    same_class_limit: -1\n---\nPrompt\n",
-			wantErr: "agent.failure_breaker.same_class_limit must be greater than 0",
-		},
-		{
-			name:    "negative window rejected",
-			raw:     "---\ntracker:\n  kind: hub_native\nagent:\n  failure_breaker:\n    window_seconds: -1\n---\nPrompt\n",
-			wantErr: "agent.failure_breaker.window_seconds must be greater than 0",
-		},
-		{
-			name:    "negative cooldown rejected",
-			raw:     "---\ntracker:\n  kind: hub_native\nagent:\n  failure_breaker:\n    cooldown_seconds: -1\n---\nPrompt\n",
-			wantErr: "agent.failure_breaker.cooldown_seconds must be greater than 0",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			workflow, err := ParseWorkflow([]byte(tt.raw))
-			if err == nil {
-				err = workflow.Config.Validate()
-			}
-			if tt.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("configuration error = %v, want %q", err, tt.wantErr)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("configuration error = %v", err)
-			}
-			if got := workflow.Config.Agent.FailureBreaker; got != tt.want {
-				t.Fatalf("Agent.FailureBreaker = %#v, want %#v", got, tt.want)
-			}
-		})
-	}
-}
-
 func TestOverloadRetryDelayConfiguration(t *testing.T) {
 	t.Parallel()
 
@@ -2408,7 +2346,6 @@ gate:
   kind: command
   run: make check
   ci_failure_action: rework
-  transient_ci_retry_limit: 3
 ---
 Prompt
 `))
@@ -2422,9 +2359,6 @@ Prompt
 	cfg := workflow.Config.Gate
 	if cfg.CIFailureAction != gate.CIFailureActionRework {
 		t.Fatalf("Gate.CIFailureAction = %q, want %q", cfg.CIFailureAction, gate.CIFailureActionRework)
-	}
-	if cfg.TransientCIRetryLimit == nil || *cfg.TransientCIRetryLimit != 3 {
-		t.Fatalf("Gate.TransientCIRetryLimit = %v, want 3", cfg.TransientCIRetryLimit)
 	}
 }
 
@@ -2499,27 +2433,6 @@ Prompt
 	}
 	if err := workflow.Config.Validate(); err == nil || !strings.Contains(err.Error(), "gate.ci_trigger_label_stagger_seconds must be greater than 0") {
 		t.Fatalf("Validate() error = %v, want positive stagger validation", err)
-	}
-}
-
-func TestParseWorkflowGateTransientCIRetryLimitCanDisable(t *testing.T) {
-	t.Parallel()
-
-	workflow, err := ParseWorkflow([]byte(`---
-tracker:
-  kind: hub_native
-gate:
-  transient_ci_retry_limit: 0
----
-Prompt
-`))
-	if err != nil {
-		t.Fatalf("ParseWorkflow() error = %v", err)
-	}
-
-	cfg := workflow.Config.Gate
-	if cfg.TransientCIRetryLimit == nil || *cfg.TransientCIRetryLimit != 0 {
-		t.Fatalf("Gate.TransientCIRetryLimit = %v, want 0", cfg.TransientCIRetryLimit)
 	}
 }
 
@@ -3528,20 +3441,6 @@ Prompt
 			},
 		},
 		{
-			name: "invalid transient ci retry limit",
-			raw: `---
-tracker:
-  kind: hub_native
-gate:
-  transient_ci_retry_limit: -1
----
-Prompt
-`,
-			want: []string{
-				"gate.transient_ci_retry_limit must be greater than or equal to 0",
-			},
-		},
-		{
 			name: "invalid auto promote gate wait settings",
 			raw: `---
 tracker:
@@ -3598,7 +3497,6 @@ Prompt
 			want: []string{
 				"tracker.priority_map option names must not be blank",
 				"tracker.priority_map ranks must be integers 1 through 4 or null",
-				"agent.lessons.path must be a relative path inside the workspace",
 				"agent.knowledge.sources[0].path must not be blank",
 				"agent.skills.path must be a relative path inside the workspace",
 			},
@@ -4279,7 +4177,7 @@ func TestClearedSandboxPolicyOverlay(t *testing.T) {
 				}
 				defaults := Agents{}
 				if inherited {
-					defaults.ModelSelection = ModelSelection{NormalModel: new("example")}
+					defaults.ModelSelection = ModelSelection{Stages: map[string]ModelSelectionStage{"code": {Model: new("example")}}}
 				}
 				cfg := workflow.Config.WithAgentDefaults(defaults, AgentBudgetDefaults{})
 				for _, backend := range cfg.AgentBackendConfigs() {

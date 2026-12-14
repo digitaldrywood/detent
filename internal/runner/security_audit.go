@@ -16,6 +16,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
+	"github.com/digitaldrywood/detent/internal/runner/internal/runobserve"
+	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
 	"github.com/digitaldrywood/detent/internal/store"
@@ -27,11 +31,18 @@ func (r *Runner) audit(ctx context.Context, req SecurityAuditRequest) (SecurityA
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	workflow, _, _, _ := r.runtimeSnapshot()
+	workflow, _, _, _, backend := r.runtimeSnapshotWithWorkspace()
 	if timeout := durationFromMillis(gateSecurityAuditConfig(workflow.Config).TurnTimeoutMS); timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
+	}
+	if req.usageExecution != nil {
+		defer r.startRuntimeHeartbeat(ctx, RunRequest{Execution: req.usageExecution, WorkAttemptID: req.workAttemptID, Generation: req.generation}, "validation")()
+	}
+	ctx, err := withNativePricing(ctx, workflow, backend, req.WorkspacePath)
+	if err != nil {
+		return SecurityAuditExecution{}, err
 	}
 	originalComplete := req.complete
 	originalUsage := req.OnUsageUpdate
@@ -98,11 +109,31 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 		ctx = isolation.WithPolicy(ctx, isolation.Policy{})
 	}
 	auditConfig := gateSecurityAuditConfig(workflow.Config)
+	hasCheckout := false
+	checkoutPath := strings.TrimSpace(req.WorkspacePath)
+	headSHA := strings.TrimSpace(req.Snapshot.HeadSHA)
+	if checkoutPath != "" && headSHA != "" {
+		if info, statErr := os.Stat(checkoutPath); statErr == nil && info.IsDir() {
+			hasCheckout = true
+		}
+	}
+	req.Snapshot.CheckoutAvailable = hasCheckout
 	plan, err := securityaudit.BuildPlan(req.Snapshot, securityAuditMaxDiffBytes(auditConfig))
 	if err != nil {
 		return execution, err
 	}
-	selection, backend, backendConfig, err := agentRuntime.selectBackendForRole(req.Issue, selectorContext(req.SelectorContext, workflow), RoleSecurityAudit)
+	reservation := landingProviderReservation(req.usageExecution)
+	if !req.landing {
+		reservation = nil
+	}
+	var selection agentselect.RouteSelection
+	var backend AgentBackend
+	var backendConfig config.AgentBackend
+	if reservation != nil {
+		selection, backend, backendConfig, err = agentRuntime.selectReservedLandingBackend(reservation)
+	} else {
+		selection, backend, backendConfig, err = agentselect.SelectBackendForRole(agentRuntime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleSecurityAudit)
+	}
 	if err != nil {
 		return execution, err
 	}
@@ -110,6 +141,13 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 	auditWorkspace, err := r.prepareSecurityAuditWorkspace()
 	if err != nil {
 		return execution, err
+	}
+	var auditTools []AgentTool
+	var auditToolHandler AgentToolHandler
+	auditToolBudget := NewAgentToolBudget(0, 0)
+	if hasCheckout {
+		auditTools, auditToolHandler = securityAuditRepoTools(checkoutPath, headSHA)
+		auditToolBudget = NewAgentToolBudget(securityAuditMaxToolCalls, securityAuditMaxToolBytes)
 	}
 	removeAuditWorkspace := true
 	defer func() {
@@ -137,13 +175,9 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 	}
 	execution.InvocationID = uuid.NewString()
 	execution.StartedAt = startedAt
-	selectedModel := selection.Model
-	baseModel := effectiveModel("", selectedModel, agentRuntime.defaultModelForRole(RoleSecurityAudit))
-	if verification {
-		baseModel = workflow.Config.EffectiveModelSelection().Model("complex")
-		if baseModel == "" {
-			return execution, errors.New("security audit complex model is not configured")
-		}
+	baseModel := selection.Model
+	if reservation == nil {
+		baseModel = agentselect.EffectiveModel("", baseModel, agentselect.DefaultModelForSelection(agentRuntime.router, RoleSecurityAudit, selection))
 	}
 	selectionIssue := req.Issue
 	selectionIssue.Description = ""
@@ -153,37 +187,27 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 		serviceapi.AddressEnvironment:          "",
 		serviceapi.TokenEnvironment:            "",
 		serviceapi.DispositionTokenEnvironment: "",
-	}, workspace.Info{Path: auditWorkspace}, workspaceIssue(r.projectID, req.Issue)))
+	}, workspace.Info{Path: auditWorkspace}, runworkspace.Issue(r.projectID, req.Issue)))
 	processRequest, cleanupPreflight, err := prepareAgentProcessRequest(ctx, AgentProcessRequest{
 		Workspace:   auditWorkspace,
 		Environment: baseEnvironment,
-	}, workerGitHubPolicy{})
+	}, workergithub.Policy{})
 	if err != nil {
 		return execution, err
 	}
-	resolvedSelection := resolveAgentSelection(ctx, selectionIssue, processRequest, baseModel, RoleSecurityAudit, workflow.Config, backendConfig, backend)
-	if verification && resolvedSelection.Err == nil {
-		provider, ok := backend.(AgentModelCatalogProvider)
-		if !ok {
-			resolvedSelection.Err = errors.New("security audit verification requires a backend model catalog")
-		} else {
-			models, catalogErr := provider.ListModels(ctx, processRequest)
-			if catalogErr != nil {
-				resolvedSelection.Err = fmt.Errorf("security audit verification model catalog: %w", catalogErr)
-			} else if model, available := availableSelectionModel(models, baseModel); !available {
-				resolvedSelection.Err = errors.New("security audit complex model is unavailable or retired")
-			} else {
-				resolvedSelection.Model = canonicalAgentModel(model, baseModel)
-				resolvedSelection.Selection.ModelSource = selectionSource(workflow.Config.EffectiveModelSelection(), "complex_model", "complex")
-			}
-		}
+	resolvedSelection := agentselect.Selection{ResolvedOverride: agentselect.ResolvedOverride{Model: baseModel}}
+	if reservation == nil {
+		resolvedSelection = agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: agentselect.SelectionRequest{Issue: selectionIssue}, Process: processRequest, BaseModel: baseModel, Role: RoleSecurityAudit, Config: workflow.Config, BackendConfig: backendConfig, Backend: backend})
 	}
 	if err := r.agentPreflightError(resolvedSelection.Err, cleanupPreflight()); err != nil {
 		return execution, err
 	}
-	selectedModel = resolvedSelection.Model
-	sessionModel := effectiveModel("", selectedModel, agentRuntime.defaultModelForRole(RoleSecurityAudit))
-	runtimeIdentity := configuredRuntimeIdentity(selection, backendConfig, RoleSecurityAudit, sessionModel, startedAt)
+	selectedModel := resolvedSelection.Model
+	sessionModel := selectedModel
+	if reservation == nil {
+		sessionModel = agentselect.EffectiveModel("", selectedModel, agentselect.DefaultModelForSelection(agentRuntime.router, RoleSecurityAudit, selection))
+	}
+	runtimeIdentity := agentselect.ConfiguredRuntimeIdentity(selection, backendConfig, RoleSecurityAudit, sessionModel, startedAt)
 	runtimeIdentity.Selection = resolvedSelection.Selection
 	if resolvedSelection.Effort != "" {
 		runtimeIdentity.ReasoningEffort = agentidentity.NewValue(resolvedSelection.Effort, agentidentity.ProvenanceConfigured)
@@ -200,14 +224,14 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 	}
 
 	runResult := RunResult{FinalState: FinalStateCompleted, RuntimeIdentity: runtimeIdentity}
-	modelProvider, serviceTier, effort := agentTurnIdentityOptions(backendConfig)
+	modelProvider, serviceTier, effort := agentselect.AgentTurnIdentityOptions(backendConfig)
 	if resolvedSelection.Effort != "" {
 		effort = resolvedSelection.Effort
 	}
 	var turnResult AgentTurnResult
 	var turns int64
 	var resume AgentResume
-	usage := newSessionTokenUsage(false)
+	usage := runobserve.NewSessionTokenUsage(false)
 	outputs := make([]securityaudit.ChunkOutput, 0, plan.Len())
 	for index := range plan.Len() {
 		if err = ctx.Err(); err != nil {
@@ -221,7 +245,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 				err = errors.New("security audit chunk conversation identity is unavailable")
 				break
 			}
-			resumeProcess, cleanupResume, prepareErr := prepareAgentProcessRequest(ctx, AgentProcessRequest{Workspace: auditWorkspace, Environment: baseEnvironment}, workerGitHubPolicy{})
+			resumeProcess, cleanupResume, prepareErr := prepareAgentProcessRequest(ctx, AgentProcessRequest{Workspace: auditWorkspace, Environment: baseEnvironment}, workergithub.Policy{})
 			if prepareErr != nil {
 				err = prepareErr
 				break
@@ -232,62 +256,92 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 		}
 		identity, prompt := plan.Chunk(index)
 		var output strings.Builder
+		lastOutputTurn := ""
+		lastOutputItem := ""
 		previousUsage := runResult.Tokens
+		turnStarted := false
 		runResult.ReportedCostMicros, runResult.CostSource = nil, ""
-		usageReport := &turnUsageReporter{tokens: previousUsage}
+		usageReport := &turnUsageReporter{baseline: previousUsage, startedAt: r.now(), sourceID: fmt.Sprintf("session_%d_chunk_%d", sessionID, index)}
 		removeAuditWorkspace = false
 		turns++
 		execution.WorkerProcess = procgroup.Identity{}
+		worker := &sessionWorkerRegistration{sessionID: sessionID, cleanupRoot: r.securityAuditRoot}
 		currentTurn, cleanupScratch, turnErr := runAgentBackendTurnWithToolsUsingLimitPreservingScratch(cacheCtx, backend, AgentTurnRequest{
-			Workspace:        auditWorkspace,
-			Prompt:           prompt,
-			Resume:           resume,
-			ToolInstructions: securityaudit.ToolInstructions(),
-			ReadOnly:         true,
-			Model:            selectedModel,
-			ModelProvider:    modelProvider,
-			ServiceTier:      serviceTier,
-			ReasoningEffort:  effort,
-			TurnTimeout:      durationFromMillis(auditConfig.TurnTimeoutMS),
-			MaxDuration:      durationFromMillis(auditConfig.TurnTimeoutMS),
-			Environment:      baseEnvironment,
-			MaxRSSBytes:      r.maxAgentRSSBytes,
-			RSSPollInterval:  r.rssPollInterval,
-			processRSS:       r.processRSS,
-			reserveScratch:   r.reserveSessionWorkerScratch(sessionID, r.securityAuditRoot, auditWorkspace),
-		}, nil, nil, func(updateCtx context.Context, update AgentUpdate) error {
+			acknowledgeProcess: r.acknowledgeProviderProcess(cacheCtx, worker, auditWorkspace),
+			Workspace:          auditWorkspace,
+			Prompt:             prompt,
+			Resume:             resume,
+			ToolInstructions:   securityaudit.ToolInstructionsForCheckout(hasCheckout),
+			ReadOnly:           true,
+			IsolatedTools:      true,
+			ToolBudget:         auditToolBudget,
+			Model:              selectedModel,
+			ModelProvider:      modelProvider,
+			ServiceTier:        serviceTier,
+			ReasoningEffort:    effort,
+			TurnTimeout:        durationFromMillis(auditConfig.TurnTimeoutMS),
+			MaxDuration:        durationFromMillis(auditConfig.TurnTimeoutMS),
+			Environment:        baseEnvironment,
+			MaxRSSBytes:        r.maxAgentRSSBytes,
+			RSSPollInterval:    r.rssPollInterval,
+			processRSS:         r.processRSS,
+			reserveScratch:     r.reserveSessionWorkerScratch(sessionID, r.securityAuditRoot, auditWorkspace),
+		}, auditTools, auditToolHandler, func(updateCtx context.Context, update AgentUpdate) error {
 			r.providerUsage.ObserveUpdate(runtimeIdentity.BackendID, update)
 			if update.Type == AgentUpdateToolStarted || update.Type == AgentUpdateToolOutput || update.Type == AgentUpdateToolCompleted {
-				return ErrSecurityAuditToolUse
+				if !hasCheckout {
+					return ErrSecurityAuditToolUse
+				}
+				if !update.AuxiliaryTurn {
+					output.Reset()
+					lastOutputTurn = ""
+					lastOutputItem = ""
+				}
 			}
 			if update.WorkerProcess.PID > 0 {
 				execution.WorkerProcess = update.WorkerProcess
 			}
-			if err := r.persistSessionWorkerProcess(updateCtx, sessionID, update, r.securityAuditRoot, auditWorkspace); err != nil {
+			if err := turnObservationError(updateCtx, r.persistSessionWorkerProcess(updateCtx, worker, update.WorkerProcess, auditWorkspace)); err != nil {
 				return err
 			}
-			r.persistSessionProviderIdentity(updateCtx, sessionID, update)
-			if update.Type == AgentUpdateMessageDelta {
+			if req.usageExecution == nil {
+				r.persistSessionProviderIdentity(updateCtx, sessionID, update)
+			}
+			if !update.AuxiliaryTurn && update.Type == AgentUpdateMessageDelta && update.Delta != "" {
+				turnID := strings.TrimSpace(update.TurnID)
+				itemID := strings.TrimSpace(update.ItemID)
+				if turnID != "" && lastOutputTurn != "" && turnID != lastOutputTurn {
+					output.Reset()
+					lastOutputItem = ""
+				} else if itemID != "" && lastOutputItem != "" && itemID != lastOutputItem {
+					output.Reset()
+				}
+				if turnID != "" {
+					lastOutputTurn = turnID
+				}
+				if itemID != "" {
+					lastOutputItem = itemID
+				}
 				output.WriteString(update.Delta)
 			}
 			previousIdentity := runResult.RuntimeIdentity
 			if update.Type == AgentUpdateTokenUsage {
-				update.Tokens = usage.normalize(update.Tokens)
+				update.Tokens = usage.Normalize(update.Tokens)
 			}
 			applyAgentUpdate(&runResult, update)
+			if !update.AuxiliaryTurn && (update.Type == AgentUpdateTurnStarted || strings.TrimSpace(update.TurnID) != "") {
+				turnStarted = true
+			}
 			if update.Type == AgentUpdateTokenUsage && update.Tokens.ThreadTotal == nil {
 				runResult.Tokens = addAgentTokenTotals(previousUsage, runResult.Tokens)
 			}
-			if update.Type == AgentUpdateTokenUsage {
-				usageReport.report(updateCtx, req.usageExecution, runResult, sessionModel, backendConfig.Kind, r.usageCostUSD, r.logger)
-			}
 			if req.OnUsageUpdate != nil {
-				if err := req.OnUsageUpdate(UsageUpdate{DetentSessionID: sessionID, Tokens: runResult.Tokens, RuntimeIdentity: runResult.RuntimeIdentity, RateLimits: runResult.RateLimits}); err != nil {
+				if err := turnObservationError(updateCtx, req.OnUsageUpdate(UsageUpdate{DetentSessionID: sessionID, Tokens: runResult.Tokens, RuntimeIdentity: runResult.RuntimeIdentity, RateLimits: runResult.RateLimits})); err != nil {
 					return err
 				}
 			}
-			if !previousIdentity.MateriallyEqual(runResult.RuntimeIdentity) {
-				if err := r.persistSessionIdentity(updateCtx, sessionID, runResult.RuntimeIdentity); err != nil {
+			if req.usageExecution == nil && !previousIdentity.MateriallyEqual(runResult.RuntimeIdentity) {
+				if err := turnObservationError(updateCtx, r.persistSessionIdentity(updateCtx, sessionID, runResult.RuntimeIdentity)); err != nil {
 					return err
 				}
 			}
@@ -302,7 +356,9 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 		turnResult = currentTurn
 		runResult.ReportedCostMicros, runResult.CostSource = turnResult.ReportedCostMicros, turnResult.CostSource
 		usageCtx, usageCancel := context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
-		usageReport.report(usageCtx, req.usageExecution, runResult, sessionModel, backendConfig.Kind, r.usageCostUSD, r.logger)
+		usageResult := runResult
+		usageResult.TurnStarted = turnStarted
+		turnErr = errors.Join(turnErr, usageReport.report(usageCtx, req.usageExecution, usageResult, sessionModel, backendConfig.Kind, r.usagePricerForContext(ctx), true))
 		usageCancel()
 		execution.RuntimeIdentity = runResult.RuntimeIdentity
 		execution.SessionID = sessionID
@@ -388,6 +444,9 @@ func (r *Runner) publishSecurityAuditDiagnostic(ctx context.Context, req Securit
 		return err
 	}
 	name := "security-audit-" + execution.InvocationID + ".json"
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return err
+	}
 	if err := os.WriteFile(filepath.Join(directory, name), content, 0o600); err != nil {
 		return err
 	}

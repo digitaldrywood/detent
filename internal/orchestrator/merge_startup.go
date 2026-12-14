@@ -37,15 +37,6 @@ func (o *Orchestrator) handleMergeWorkerStartupTimeout(
 	)
 	o.logMergeWorkerFailure(running.Issue, "runner_startup_timeout", err)
 	o.recordMergeFailed(state, running.Issue, completedAt, "runner_startup_timeout", err)
-	o.recordProjectAttemptOutcome(
-		state,
-		event.IssueID,
-		completedAt,
-		store.WorkAttemptTerminalFailure,
-		err,
-		"runner_startup_timeout",
-		err.Error(),
-	)
 	o.completeDurableWorkAttempt(
 		ctx,
 		state,
@@ -59,7 +50,7 @@ func (o *Orchestrator) handleMergeWorkerStartupTimeout(
 	)
 	attempt := nextAttempt(running.Attempt)
 	if attempt > maxMergeWorkerRunnerFailures &&
-		o.blockExhaustedMergeWorker(ctx, state, running, event, mergeWorkerRetryExhaustedReason, attempt, err) {
+		o.retryMachineCompletion(ctx, state, event, running, attempt, errorString(err)) {
 		return true
 	}
 	o.retryMachineCompletion(ctx, state, event, running, attempt, err.Error())

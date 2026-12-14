@@ -23,9 +23,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 
+	"github.com/digitaldrywood/detent/internal/procgroup"
 	provenance "github.com/digitaldrywood/detent/internal/releaseprovenance"
 
 	"golang.org/x/crypto/blake2b"
@@ -325,6 +327,8 @@ type Service struct {
 }
 
 type ApplyOptions struct {
+	authorizeActivation   func(context.Context) error
+	ExactRelease          bool
 	ExpectedVersion       string
 	Urgent                bool
 	FollowHub             bool
@@ -413,13 +417,14 @@ func (s *Service) Check(ctx context.Context) (Status, error) {
 
 func (s *Service) Apply(ctx context.Context, opts ApplyOptions) (Status, error) {
 	target := ""
-	if opts.Urgent || opts.FollowHub {
+	exact := opts.FollowHub || opts.ExactRelease
+	if opts.Urgent || exact {
 		if opts.ExpectedVersion == "" {
 			return Status{Action: ActionRefused, FailureReason: "Update target resolution failed"}, ErrRefused
 		}
 		target = opts.ExpectedVersion
 	}
-	status, release, err := s.planForVersion(ctx, target, opts.FollowHub)
+	status, release, err := s.planForVersion(ctx, target, exact)
 	if err != nil {
 		status.FailureReason = "Update target resolution failed"
 		return status, err
@@ -437,7 +442,7 @@ func (s *Service) Apply(ctx context.Context, opts ApplyOptions) (Status, error) 
 
 	switch status.InstallSource {
 	case InstallSourceHomebrew:
-		if opts.FollowHub {
+		if exact {
 			return s.applyReleaseUpdate(ctx, status, release, opts, true, false)
 		}
 		status.Action = ActionDelegate
@@ -599,6 +604,27 @@ func (s *Service) applyReleaseUpdate(ctx context.Context, status Status, release
 		return writeReleaseInstallLock(s.cfg.GOOS, opts, target, status.LatestVersion, status.LatestCommit, key)
 	}
 
+	if opts.authorizeActivation != nil {
+		preflight := replacement.Preflight
+		replacement.Preflight = func(ctx context.Context, path string) error {
+			if err := opts.authorizeActivation(ctx); err != nil {
+				return fmt.Errorf("authorize candidate preflight: %w", err)
+			}
+			return preflight(ctx, path)
+		}
+		beforeReplace := replacement.BeforeReplace
+		replacement.BeforeReplace = func(ctx context.Context, target, previous string) error {
+			if beforeReplace != nil {
+				if err := beforeReplace(ctx, target, previous); err != nil {
+					return err
+				}
+			}
+			if err := opts.authorizeActivation(ctx); err != nil {
+				return fmt.Errorf("authorize release activation: %w", err)
+			}
+			return nil
+		}
+	}
 	if err := ReplaceBinary(ctx, replacement); err != nil {
 		status.Action = ActionRefused
 		status.Message = err.Error()
@@ -809,6 +835,11 @@ func SelectLatestRelease(current string, releases []Release) (Release, bool, err
 		return Release{}, false, err
 	}
 
+	latest, found := selectLatestRelease(releases, len(currentVersion.prerelease) != 0)
+	return latest, found, nil
+}
+
+func selectLatestRelease(releases []Release, allowPrerelease bool) (Release, bool) {
 	var latest Release
 	var latestVersion semVersion
 	found := false
@@ -816,11 +847,14 @@ func SelectLatestRelease(current string, releases []Release) (Release, bool, err
 		if release.Draft {
 			continue
 		}
-		if release.Prerelease && len(currentVersion.prerelease) == 0 {
+		if release.Prerelease && !allowPrerelease {
 			continue
 		}
 		version, err := parseVersion(release.TagName)
 		if err != nil {
+			continue
+		}
+		if !allowPrerelease && len(version.prerelease) != 0 {
 			continue
 		}
 		if !found || compareSemVersions(version, latestVersion) > 0 {
@@ -829,7 +863,7 @@ func SelectLatestRelease(current string, releases []Release) (Release, bool, err
 			found = true
 		}
 	}
-	return latest, found, nil
+	return latest, found
 }
 
 func CompareVersions(a string, b string) (int, error) {
@@ -1155,20 +1189,9 @@ func stageWindowsReplacement(ctx context.Context, replacement Replacement) error
 		}
 	}
 	backupPath := strings.TrimSpace(replacement.BackupPath)
-	if replacement.BeforeReplace != nil {
-		if err := replacement.BeforeReplace(ctx, replacement.Target, backupPath); err != nil {
-			if replacement.AfterRevert != nil {
-				err = errors.Join(err, replacement.AfterRevert(ctx, replacement.Target))
-			}
-			return err
-		}
-	}
 
 	script, err := writeWindowsUpdateScript(dir, source, replacement.Target, backupPath)
 	if err != nil {
-		if replacement.AfterRevert != nil {
-			err = errors.Join(err, replacement.AfterRevert(ctx, replacement.Target))
-		}
 		return err
 	}
 	cleanupScript := true
@@ -1177,6 +1200,15 @@ func stageWindowsReplacement(ctx context.Context, replacement Replacement) error
 			removeFile(script)
 		}
 	}()
+
+	if replacement.BeforeReplace != nil {
+		if err := replacement.BeforeReplace(ctx, replacement.Target, backupPath); err != nil {
+			if replacement.AfterRevert != nil {
+				err = errors.Join(err, replacement.AfterRevert(ctx, replacement.Target))
+			}
+			return err
+		}
+	}
 
 	starter := replacement.StartProcess
 	if starter == nil {
@@ -1319,13 +1351,60 @@ func startProcess(ctx context.Context, command string, args []string) error {
 	return exec.CommandContext(ctx, command, args...).Start() // #nosec G204 -- updater commands and arguments are resolved internally and bypass a shell.
 }
 
+type busyVersionStart struct{ *os.PathError }
+
+func (e busyVersionStart) Unwrap() error { return e.PathError }
+
+const (
+	defaultBinaryVersionVerifyTimeout = 15 * time.Second
+	binaryVersionWaitDelay            = 2 * time.Second
+)
+
 func verifyBinaryVersion(ctx context.Context, path string) (string, error) {
-	cmd := exec.CommandContext(ctx, path, "version") // #nosec G204 -- the downloaded binary path is verified before installation and bypasses a shell.
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return string(output), fmt.Errorf("verify %s version: %w: %s", path, err, strings.TrimSpace(string(output)))
+	return verifyBinaryVersionWithTimeout(ctx, path, defaultBinaryVersionVerifyTimeout, runBinaryVersionCommand)
+}
+
+func verifyBinaryVersionWith(ctx context.Context, path string, run func(*exec.Cmd) ([]byte, error)) (string, error) {
+	return verifyBinaryVersionWithTimeout(ctx, path, defaultBinaryVersionVerifyTimeout, run)
+}
+
+func verifyBinaryVersionWithTimeout(ctx context.Context, path string, timeout time.Duration, run func(*exec.Cmd) ([]byte, error)) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return string(output), nil
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		runCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	cmd := ReleaseCommand(runCtx, path, "version")
+	cmd.Stdin = nil
+	procgroup.Configure(runCtx, cmd)
+	cmd.WaitDelay = binaryVersionWaitDelay
+	output, err := run(cmd)
+	if err == nil {
+		return string(output), nil
+	}
+	if startErr, ok := errors.AsType[*os.PathError](err); ok && runtime.GOOS == "linux" && cmd.Process == nil &&
+		startErr.Op == "fork/exec" && startErr.Path == path && errors.Is(startErr.Err, syscall.ETXTBSY) {
+		err = busyVersionStart{startErr}
+	}
+	if runCtx.Err() != nil && !errors.Is(err, runCtx.Err()) {
+		err = fmt.Errorf("%w: %w", runCtx.Err(), err)
+	}
+	return string(output), fmt.Errorf("verify %s version: %w: %s", path, err, strings.TrimSpace(string(output)))
+}
+
+func runBinaryVersionCommand(cmd *exec.Cmd) ([]byte, error) {
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if err := procgroup.Start(cmd); err != nil {
+		return nil, err
+	}
+	err := procgroup.Wait(cmd)
+	return output.Bytes(), err
 }
 
 func binaryIdentityVerifier(verifier BinaryVerifier, expectedVersion string, expectedCommit string) BinaryVerifier {
@@ -1351,10 +1430,26 @@ func binaryIdentityVerifier(verifier BinaryVerifier, expectedVersion string, exp
 	}
 }
 
+const candidateVersionMaxStarts = 3
+
 func candidateIdentityPreflight(verifier BinaryVerifier, next BinaryPreflight) BinaryPreflight {
+	return candidateIdentityPreflightWith(verifier, next, candidateVersionMaxStarts, waitForUpdateCheck)
+}
+
+func candidateIdentityPreflightWith(verifier BinaryVerifier, next BinaryPreflight, maxStarts int, wait func(context.Context, time.Duration) bool) BinaryPreflight {
 	return func(ctx context.Context, path string) error {
-		if _, err := verifier(ctx, path); err != nil {
-			return fmt.Errorf("candidate binary identity: %w", err)
+		for attempt := 1; ; attempt++ {
+			_, err := verifier(ctx, path)
+			if err == nil {
+				break
+			}
+			busy, ok := errors.AsType[busyVersionStart](err)
+			if attempt >= maxStarts || !ok || busy.Path != path {
+				return fmt.Errorf("candidate binary identity: %w", err)
+			}
+			if !wait(ctx, 20*time.Millisecond) || ctx.Err() != nil {
+				return fmt.Errorf("wait to verify %s version: %w", path, ctx.Err())
+			}
 		}
 		if next != nil {
 			return next(ctx, path)

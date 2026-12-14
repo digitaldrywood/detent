@@ -14,7 +14,7 @@ import itemFixture from "../src/contracts/fixtures/work-item.json";
 import { NativeAttempt, NativeBoardCard, NativeIssue } from "../src/contracts/work.ts";
 import { toAttemptView, toBoardCardView, toWorkItemView, transitionsFrom } from "../src/app/work/lib/fromWire.ts";
 import { boardStats, searchItems, sortItems, type WorkItemView } from "../src/app/work/lib/model.ts";
-import type { WorkSort } from "../src/app/work/lib/viewState.ts";
+import { DEFAULT_VIEW_STATE, type WorkSort } from "../src/app/work/lib/viewState.ts";
 import { moveItem } from "../src/app/work/lib/useWork.ts";
 import {
   makeWorkHttp,
@@ -73,6 +73,19 @@ describe("reading a project", () => {
 });
 
 describe("listing work items", () => {
+  it("reads scoped board counts independently of work item pagination", async () => {
+    const signal = new AbortController().signal;
+    const fetch = vi.fn(async (_input: string, _init?: RequestInit) => Response.json([]));
+    const api = makeWorkHttp({ origin: "https://example.com", apiBase: "/api/v2/organizations/example", csrfToken: "csrf", fetch });
+    expect(await api.getBoardCounts({ projectId: "project/id", archived: "all", includeCoordinator: true, signal })).toEqual([]);
+    const [target, options] = fetch.mock.calls[0]!;
+    const url = new URL(target);
+    expect(url.pathname).toBe("/api/v2/organizations/example/projects/project%2Fid/board/counts");
+    expect([...url.searchParams]).toEqual([["archived", "all"], ["include", "workspace"]]);
+    expect(options?.signal).toBe(signal);
+    expect(options?.credentials).toBe("same-origin");
+  });
+
   it("pages by cursor and stops when the cursor runs out", async () => {
     const first = await http.listWorkItems({ projectId: PROJECT, limit: 10 });
     expect(first.items).toHaveLength(10);
@@ -114,6 +127,24 @@ describe("listing work items", () => {
   it("carries the revision as a string, not a number", async () => {
     const page = await http.listWorkItems({ projectId: PROJECT, limit: 1 });
     expect(typeof page.items[0]!.revision).toBe("string");
+  });
+});
+
+describe("working-set board reads", () => {
+  it("reads every open card of both projects in one request", async () => {
+    const ids = ["proj_beta", "proj_alpha"];
+    const expected = await Promise.all(ids.map((projectId) => http.listWorkItems({ projectId, includeBoard: true, open: true, limit: 2000 })));
+    const requests: URL[] = [];
+    const client = makeWorkHttp({ origin: hub.url, apiBase: "/api/v2/organizations/org_mock", csrfToken: "csrf", fetch: (target, init) => {
+      requests.push(new URL(target));
+      return fetch(target, init);
+    } });
+    const result = await client.readBoard({ projectIds: ids, state: { ...DEFAULT_VIEW_STATE, view: "board", priority: ["High"] } });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.pathname).toBe("/api/v2/organizations/org_mock/work-board");
+    expect(requests[0]!.searchParams.getAll("project")).toEqual(ids);
+    expect(result.projects.map((entry) => entry.project.project_id)).toEqual(ids);
+    expect(result.cards.map((card) => card.issue.work_item_id).toSorted()).toEqual(expected.flatMap((page) => page.items.map((issue) => issue.work_item_id)).toSorted());
   });
 });
 
@@ -602,7 +633,7 @@ describe("attempt reasoning effort", () => {
 describe("saved view pagination", () => {
   it("loads every page with the abort signal and keeps name ordering", async () => {
     const state = { view: "board", tab: "active", q: "", sort: "default", completedWindow: "24h", state: [], type: [], label: [], assignee: [], priority: [], lanes: null, collapsed: [] };
-    const view = { id: "view_a", name: "Zulu", owner_id: "member", can_edit: true, scope: "personal", project_id: null, favorite: true, state };
+    const view = { id: "view_a", name: "Zulu", owner_id: "member", can_edit: true, scope: "personal", project_id: null, project_ids: [], favorite: true, state };
     const second = { ...view, id: "view_b", name: "Alpha" };
     const fetchPage = vi.fn()
       .mockResolvedValueOnce(new Response(JSON.stringify({ views: [view], next_cursor: "view_a" })))

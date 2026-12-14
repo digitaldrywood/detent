@@ -10,15 +10,23 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/runner/conversation"
+	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/config"
@@ -26,8 +34,11 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/progresscheck"
+	"github.com/digitaldrywood/detent/internal/runner/internal/gitfixture"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -40,6 +51,7 @@ type testExecution struct {
 	runtime       tracker.NativeRuntimeObservation
 	finish        string
 	started       bool
+	identity      tracker.NativeExecutionIdentity
 	onCheckpoint  func(tracker.NativeCheckpoint)
 	onValidate    func()
 }
@@ -62,8 +74,9 @@ func (e *testExecution) Validate(context.Context) error {
 	}
 	return e.validateErr
 }
-func (e *testExecution) Start(context.Context, tracker.NativeExecutionIdentity) error {
+func (e *testExecution) Start(_ context.Context, identity tracker.NativeExecutionIdentity) error {
 	e.started = true
+	e.identity = identity
 	return nil
 }
 func (e *testExecution) Checkpoint(_ context.Context, checkpoint tracker.NativeCheckpoint) error {
@@ -148,7 +161,7 @@ func TestRunnerExecutionReadToolsPreserveCodingAndExistingTools(t *testing.T) {
 	execution := &readToolTestExecution{}
 	agent := &executionToolTestBackend{testing: t, fakeCodexClient: fakeCodexClient{updates: []AgentUpdate{{Type: AgentUpdateMessageDelta, Delta: "Verified the page."}, {Type: AgentUpdateTurnCompleted, Status: "completed"}}}}
 	backend := &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"}}
-	r, err := NewRunner(Dependencies{Workflow: config.Workflow{Config: config.Config{}, Prompt: "Complete the native issue"}, Workspace: backend, AgentBackend: agent})
+	r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: config.Config{}, Prompt: "Complete the native issue"}, Workspace: backend, AgentBackend: agent})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,15 +199,6 @@ type resumedExecutionWorkspace struct {
 	afterRun          bool
 	prepared          bool
 	beforePreparation func()
-	afterVerification func()
-}
-
-func (w *resumedExecutionWorkspace) VerifyReworkRecovery(ctx context.Context, info workspace.Info, issue workspace.Issue, head, digest string, observed workspace.RecoveryState) (bool, error) {
-	verified, err := w.LocalGit.VerifyReworkRecovery(ctx, info, issue, head, digest, observed)
-	if w.afterVerification != nil {
-		w.afterVerification()
-	}
-	return verified, err
 }
 
 func (w *resumedExecutionWorkspace) PrepareRework(ctx context.Context, info workspace.Info, issue workspace.Issue, opts workspace.MergePrepareOptions, validate func(context.Context) error) (workspace.MergePrepareResult, error) {
@@ -210,71 +214,425 @@ func (w *resumedExecutionWorkspace) AfterRun(ctx context.Context, info workspace
 	w.LocalGit.AfterRun(ctx, info, issue)
 }
 
-func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
-	if testing.Short() {
-		t.Skip("git subprocess integration")
+func TestNativeSourceGateStopsWhenSSHOwnerDisconnects(t *testing.T) {
+	controller, worker := net.Pipe()
+	defer controller.Close()
+	defer worker.Close()
+	peer := NewSSHPeer(t.Context(), worker, worker, nil)
+	defer peer.Close()
+	runner := &Runner{finalizationContext: context.WithTimeoutCause}
+	req := RunRequest{Execution: &testExecution{}, observationPeer: peer}
+	gateCtx, stop := runner.sourceFinalizationContext(peer.Context(), req, time.Minute)
+	defer stop()
+	if err := controller.Close(); err != nil {
+		t.Fatal(err)
 	}
+	select {
+	case <-peer.Context().Done():
+	case <-t.Context().Done():
+		t.Fatal("worker did not observe controller disconnect")
+	}
+	if !errors.Is(gateCtx.Err(), context.Canceled) {
+		t.Fatalf("gate kept running after controller disconnect: %v", gateCtx.Err())
+	}
+	localCtx, cancelLocal := context.WithCancelCause(t.Context())
+	localGateCtx, stopLocal := runner.sourceFinalizationContext(localCtx, RunRequest{Execution: &testExecution{}}, time.Minute)
+	defer stopLocal()
+	cancelLocal(ErrExecutionAuthorityUnavailable)
+	if !errors.Is(context.Cause(localGateCtx), ErrExecutionAuthorityUnavailable) {
+		t.Fatalf("local gate kept running after lease loss: err=%v cause=%v", localGateCtx.Err(), context.Cause(localGateCtx))
+	}
+}
 
+type cancelObservingReviewExecution struct {
+	testExecution
+	entered chan struct{}
+}
+
+func (e *cancelObservingReviewExecution) ReviewVersion(ctx context.Context) (NativeValidation, error) {
+	close(e.entered)
+	<-ctx.Done()
+	return NativeValidation{}, ctx.Err()
+}
+
+func (e *cancelObservingReviewExecution) RecordReview(context.Context, gate.ValidatorResult) error {
+	return nil
+}
+
+func (e *cancelObservingReviewExecution) ValidatorVersion(ctx context.Context) (NativeValidation, error) {
+	close(e.entered)
+	<-ctx.Done()
+	return NativeValidation{}, ctx.Err()
+}
+
+func (e *cancelObservingReviewExecution) RecordValidator(context.Context, gate.ValidatorResult) error {
+	return nil
+}
+
+func TestNativeReviewAndValidatorCancelOnLeaseLoss(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		review bool
+	}{
+		{name: "implementation review", review: true},
+		{name: "acceptance validator", review: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				cfg := config.Config{}
+				if tc.review {
+					cfg.Gate.AutomatedReview = gate.AutomatedReviewRequired
+				} else {
+					cfg.Gate.Validator.Enabled = true
+				}
+				r, err := NewRunner(Dependencies{
+					ProcessSource: emptyProcessSource,
+					Workflow:      config.Workflow{Config: cfg},
+					Workspace:     &fakeWorkspaceBackend{},
+					AgentBackend:  &fakeCodexClient{},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancelCause(t.Context())
+				defer cancel(context.Canceled)
+				exec := &cancelObservingReviewExecution{entered: make(chan struct{})}
+				req := RunRequest{Execution: exec, Issue: connector.Issue{ID: "native", Identifier: "native#1"}, Mode: RunModeImplement}
+				done := make(chan error, 1)
+				go func() {
+					if tc.review {
+						_, err := r.reviewNativeChange(ctx, req)
+						done <- err
+					} else {
+						done <- r.validateNativeChange(ctx, req)
+					}
+				}()
+				<-exec.entered
+				cancel(ErrExecutionAuthorityUnavailable)
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatalf("%s did not cancel in flight on lease loss: %v", tc.name, err)
+				}
+			})
+		})
+	}
+}
+
+func TestNativeRetryResumesPersistedSessionAfterRunnerRestart(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name                    string
-		dirty                   bool
-		edit                    func(*testExecution, *fakeCodexClient)
-		blocked                 bool
-		changedPolicy           bool
-		fresh                   bool
-		restartSession          bool
-		missingWorktree         bool
-		published               bool
-		providerNotStarted      bool
-		providerHadTurns        bool
-		startupFailsAgain       bool
-		observedProvider        bool
-		defaultModel            bool
-		legacyTurns             bool
-		configuredDefaultLabel  bool
-		rework                  bool
-		paused                  bool
-		resolved                bool
-		signedPause             bool
-		advancedBase            bool
-		revokeAfterVerification bool
-		foreign                 string
-		secondRecovery          bool
+		name               string
+		status             string
+		recoveryReason     string
+		unpushed           bool
+		privateCheckout    bool
+		alteredCheckpoint  bool
+		changedHead        bool
+		changedModel       bool
+		priorEffort        string
+		configuredEffort   string
+		overrideEffort     string
+		conversationEffort string
+		legacyEffort       bool
+		conversationModel  string
+		dirty              bool
+		rebase             bool
+		conflict           bool
+		cachedResolution   bool
+		gitRef             bool
 	}{
-		{name: "verified paused checkpoint converges", rework: true, paused: true, secondRecovery: true},
-		{name: "verified paused checkpoint converges with advanced base", rework: true, paused: true, advancedBase: true, secondRecovery: true},
-		{name: "already paused unpushed rework", rework: true, paused: true},
-		{name: "already paused worker resolves", rework: true, paused: true, resolved: true},
-		{name: "already paused inherited signing", rework: true, paused: true, signedPause: true},
-		{name: "already paused base advanced", rework: true, paused: true, advancedBase: true},
-		{name: "already paused fence lost during verification", rework: true, paused: true, revokeAfterVerification: true, blocked: true},
-		{name: "already paused foreign digest", rework: true, paused: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) {
-			e.recovery.Attempts[0].Checkpoint.WorkspaceDigest = "foreign"
-		}},
-		{name: "already paused foreign head", rework: true, paused: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) { e.recovery.Attempts[0].Checkpoint.HeadSHA = "foreign" }},
-		{name: "already paused foreign branch", rework: true, paused: true, foreign: "head-name", blocked: true},
-		{name: "already paused foreign orig-head", rework: true, paused: true, foreign: "orig-head", blocked: true},
-		{name: "already paused foreign target", rework: true, paused: true, foreign: "onto", blocked: true},
-		{name: "already paused assigned branch moved", rework: true, paused: true, foreign: "branch-ref", blocked: true},
-		{name: "already paused additional refs", rework: true, paused: true, foreign: "update-refs", blocked: true},
-		{name: "already paused unknown autostash", rework: true, paused: true, foreign: "autostash", blocked: true},
-		{name: "already paused changed replay plan", rework: true, paused: true, foreign: "git-rebase-todo", blocked: true},
-		{name: "already paused unknown conflict edit", rework: true, paused: true, foreign: "digest", blocked: true},
-		{name: "already paused unknown untracked edit", rework: true, paused: true, foreign: "untracked", blocked: true},
-		{name: "already paused index changed", rework: true, paused: true, foreign: "index", blocked: true},
-		{name: "already paused hidden index edit", rework: true, paused: true, foreign: "hidden-index", blocked: true},
-		{name: "already paused lease revoked", rework: true, paused: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) { e.validateErr = ErrExecutionAuthorityUnavailable }},
-		{name: "already paused policy changed", rework: true, paused: true, changedPolicy: true},
-		{name: "already paused unavailable checkpoint", rework: true, paused: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) {
-			e.recovery.Attempts[0].Checkpoint.Availability = "inaccessible"
-		}},
-		{name: "already paused unavailable session", rework: true, paused: true, restartSession: true, startupFailsAgain: true, edit: func(_ *testExecution, a *fakeCodexClient) { a.verifyErr = errors.New("session unavailable") }},
-		{name: "already paused missing session", rework: true, paused: true, restartSession: true, startupFailsAgain: true, edit: func(e *testExecution, _ *fakeCodexClient) { e.recovery.Attempts[0].Runtime.LocalAttemptID += 1000 }},
-		{name: "already paused ambiguous publication", rework: true, paused: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) {
-			e.recovery.Attempts[0].Checkpoint.ExternalEffect = "git_push"
-			e.recovery.Attempts[0].Checkpoint.EffectState = "ambiguous"
-		}},
+		{name: "killed clean attempt", status: "cancelled"},
+		{name: "killed unpushed attempt", status: "cancelled", unpushed: true},
+		{name: "legacy unpushed checkpoint in private checkout", status: "cancelled", unpushed: true, privateCheckout: true},
+		{name: "private checkout preserves changed legacy checkpoint", status: "cancelled", unpushed: true, privateCheckout: true, alteredCheckpoint: true},
+		{name: "ordinary failed retry", status: "failed"},
+		{name: "unchanged git checkpoint after restart", status: "cancelled", gitRef: true},
+		{name: "unchanged git checkpoint on failed retry", status: "failed", gitRef: true},
+		{name: "cancelled retry with changed head", status: "cancelled", gitRef: true, changedHead: true},
+		{name: "failed retry with changed head", status: "failed", gitRef: true, changedHead: true},
+		{name: "failed retry with changed execution model", status: "failed", gitRef: true, changedModel: true},
+		{name: "failed retry with changed conversation model", status: "failed", gitRef: true, conversationModel: "example-model-b"},
+		{name: "failed retry with changed conversation effort", status: "failed", gitRef: true, priorEffort: "low", conversationEffort: "high"},
+		{name: "failed retry with changed configured effort", status: "failed", gitRef: true, priorEffort: "low", configuredEffort: "high"},
+		{name: "failed retry with changed override effort", status: "failed", gitRef: true, priorEffort: "low", configuredEffort: "low", overrideEffort: "high"},
+		{name: "conversation effort overrides configured and issue effort", status: "failed", gitRef: true, priorEffort: "high", configuredEffort: "high", overrideEffort: "high", conversationEffort: "low"},
+		{name: "unchanged effort resumes after restart", status: "cancelled", gitRef: true, priorEffort: "low", configuredEffort: "low"},
+		{name: "legacy effort rejects changed conversation effort", status: "failed", gitRef: true, priorEffort: "low", legacyEffort: true, conversationEffort: "high"},
+		{name: "legacy effort rejects configured effort without session proof", status: "failed", gitRef: true, legacyEffort: true, configuredEffort: "high"},
+		{name: "legacy effort resumes with matching persisted session", status: "failed", gitRef: true, priorEffort: "low", legacyEffort: true, configuredEffort: "low"},
+		{name: "cancelled retry preserves divergent tracked and untracked work", status: "cancelled", gitRef: true, dirty: true},
+		{name: "failed retry preserves divergent tracked and untracked work", status: "failed", gitRef: true, dirty: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			separateCheckout := test.privateCheckout || test.changedHead || test.dirty
+			fresh := separateCheckout || test.changedModel || test.conversationModel != "" || test.dirty || test.rebase || test.conversationEffort != "" || test.configuredEffort != test.priorEffort || test.overrideEffort != "" && test.overrideEffort != test.priorEffort || test.legacyEffort && test.priorEffort != test.configuredEffort
+			ctx := t.Context()
+			started := time.Date(2026, 10, 29, 14, 0, 0, 0, time.UTC)
+			approved := runnerTestPolicy()
+			role := RoleCode
+			if test.rebase || test.dirty {
+				role = RoleRework
+			}
+			identity := agentidentity.Configured("codex", "codex", "default", role, "example-model", "openai", test.priorEffort, "", started)
+			issue := connector.Issue{ID: "work", Identifier: "example-org/example-project#1", State: "In Progress", BranchName: "example/work"}
+			if test.privateCheckout {
+				issue.BranchName = ""
+			}
+			if role == RoleRework {
+				issue.State = "Rework"
+			}
+			if test.overrideEffort != "" {
+				issue.Description = "```detent-agent\nschema: 1\neffort: " + test.overrideEffort + "\n```"
+			}
+			source := initRunnerSourceRepo(t)
+			remote := filepath.Join(t.TempDir(), "origin.git")
+			runRunnerGit(t, source, "init", "--bare", "-b", "main", remote)
+			repository := "https://github.com/example-org/example-project"
+			runRunnerGit(t, source, "remote", "add", "origin", repository)
+			runRunnerGit(t, source, "config", "url."+remote+".insteadOf", repository)
+			runRunnerGit(t, source, "push", "-u", "origin", "main")
+			gitWorkspace, err := workspace.NewLocalGit(workspace.LocalGitOptions{ProcessSource: emptyProcessSource, Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			workspaceIssue := runworkspace.Issue("native", issue)
+			previousAttempt := "attempt_previous"
+			if test.gitRef && (test.changedHead || test.dirty) {
+				previousAttempt = "attempt_11111111111111111111111111111111"
+				workspaceIssue.AttemptWorkspace = workspace.AttemptWorkspace{Organization: "org_example", Project: "native", Attempt: previousAttempt}
+			}
+			info, err := gitWorkspace.Create(ctx, workspaceIssue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			base := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "HEAD"))
+			if test.unpushed || test.rebase {
+				if err := os.WriteFile(filepath.Join(info.Path, "feature.md"), []byte("retained feature\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runRunnerGit(t, info.Path, "add", "feature.md")
+				runRunnerGit(t, info.Path, "commit", "-m", "retained feature")
+			}
+			local, err := gitWorkspace.RecoveryState(ctx, info, workspaceIssue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			backend := &resumedExecutionWorkspace{LocalGit: gitWorkspace}
+			providerErr := errors.New("provider interrupted")
+			agent := &fakeCodexClient{err: providerErr, result: AgentTurnResult{ThreadID: "persisted-thread", SessionID: "persisted-session"}}
+			if fresh {
+				agent.result = AgentTurnResult{ThreadID: "fresh-thread", SessionID: "fresh-session"}
+			}
+			cfg := config.Config{Policy: approved}
+			agent.models = []AgentModel{{ID: "example-model", Model: "example-model", SupportedReasoningEfforts: []string{"low", "high"}}}
+			cfg.Tracker.Kind = config.TrackerHubNative
+			cfg.Agent.Effort.Code = test.configuredEffort
+			cfg.Agents.Routes = []config.AgentRoute{{Name: "default", Role: role, Backend: "codex", Model: "example-model", Default: true}}
+			owner := newNativeSessionOwner(approved)
+			resume := AgentResume{ThreadID: "persisted-thread", SessionID: "persisted-session"}
+			sessionID := owner.seed(previousAttempt, store.SessionStart{ProjectID: "native", IssueID: issue.ID, StartedAt: started, RequestedModel: "example-model", AgentBackendID: "codex", AgentBackendKind: "codex", AgentRole: role, RuntimeIdentity: identity}, resume, store.SessionFinish{FinalState: test.status})
+			sessions := owner.client("attempt_current")
+			deps := Dependencies{ProcessSource: emptyProcessSource, ProjectID: "native", Workflow: config.Workflow{Config: cfg, Prompt: "Continue the issue"}, Store: sessions, Workspace: backend, AgentBackend: agent}
+			restarted, err := NewRunner(deps)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkpoint := executionCheckpoint(&local)
+			checkpoint.Resume = "resume_session"
+			execution := &testExecution{recovery: tracker.NativeRecovery{Lease: tracker.NativeLease{ID: "new-lease", MachineID: "machine", FencingToken: 2}, Attempts: []tracker.NativeAttempt{{Status: test.status, Checkpoint: &checkpoint, NativeRunData: tracker.NativeRunData{AttemptID: previousAttempt, MachineID: "machine", LeaseID: "old-lease", FencingToken: 1, Identity: &tracker.NativeExecutionIdentity{Role: role, Backend: "codex", Model: "example-model"}, Runtime: &tracker.NativeRuntimeObservation{Identity: identity}}}}}}
+			if !test.legacyEffort {
+				execution.recovery.Attempts[0].Identity.ReasoningEffort = test.priorEffort
+			}
+			var runExecution Execution = execution
+			if test.changedModel {
+				execution.recovery.Attempts[0].Identity.Model = "previous-model"
+			}
+			if test.gitRef {
+				resume := checkpoint.Resume
+				checkpoint = publishReworkCheckpoint(t, gitWorkspace, info, workspaceIssue)
+				checkpoint.Resume = resume
+			}
+			if test.changedHead {
+				runRunnerGit(t, info.Path, "commit", "--allow-empty", "-m", "divergent head")
+			}
+			if test.dirty {
+				for _, name := range []string{"README.md", "untracked.md"} {
+					if err := os.WriteFile(filepath.Join(info.Path, name), []byte("divergent work\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if test.rebase {
+				capture, err := workspace.CaptureChangeSource(ctx, info.Path, base, local.HeadSHA)
+				if err != nil {
+					t.Fatal(err)
+				}
+				owner := &retainedReviewExecution{testExecution: *execution, source: workspace.ChangeSource{Version: tracker.ChangeVersion{ID: "version_example", ChangeID: "change_example", ChangeVersionInput: tracker.ChangeVersionInput{Repository: repository, BaseSHA: base, HeadSHA: local.HeadSHA, Source: &capture.Source}}, Bundle: capture.Bundle}}
+				execution = &owner.testExecution
+				runExecution = owner
+				if err := os.WriteFile(filepath.Join(source, "base.md"), []byte("advanced base\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runRunnerGit(t, source, "add", "base.md")
+				if test.conflict {
+					if err := os.WriteFile(filepath.Join(source, "feature.md"), []byte("upstream feature\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					runRunnerGit(t, source, "add", "feature.md")
+				}
+				runRunnerGit(t, source, "commit", "-m", "advance integration base")
+				runRunnerGit(t, source, "push", "origin", "main")
+				if test.cachedResolution {
+					runRunnerGit(t, source, "config", "rerere.enabled", "true")
+					runRunnerGit(t, source, "config", "rerere.autoupdate", "true")
+					if err := runAgentGit(ctx, info.Path, "rebase", "origin/main"); err == nil {
+						t.Fatal("fixture rebase did not conflict")
+					}
+					if err := os.WriteFile(filepath.Join(info.Path, "feature.md"), []byte("cached resolution\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					runRunnerGit(t, info.Path, "add", "feature.md")
+					runRunnerGit(t, info.Path, "rerere")
+					runRunnerGit(t, info.Path, "rebase", "--abort")
+				}
+			}
+			session := newFakeConversationSession()
+			session.resume = resume.ThreadID
+			session.preferences.Model = test.conversationModel
+			session.preferences.ReasoningEffort = test.conversationEffort
+			ctx = newTestConversationRun(session).Attach(ctx)
+			request := RunRequest{AttemptWorkspace: workspaceIssue.AttemptWorkspace, ProjectID: "native", Policy: approved, Issue: issue, Mode: RunModeImplement, Execution: runExecution}
+			if separateCheckout {
+				request.AttemptWorkspace = workspace.AttemptWorkspace{Organization: "org_example", Project: "native", Attempt: "attempt_22222222222222222222222222222222"}
+				if test.alteredCheckpoint {
+					runRunnerGit(t, info.Path, "commit", "--allow-empty", "-m", "altered source")
+				}
+				runRunnerGit(t, source, "commit", "--allow-empty", "-m", "advance verified base")
+				runRunnerGit(t, source, "push", "origin", "main")
+			}
+			before, err := gitWorkspace.RecoveryState(ctx, info, workspaceIssue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = restarted.Run(ctx, request)
+			wantResume := resume
+			wantAction, wantReason := "resume_session", "verified_local_session"
+			if fresh {
+				wantResume = AgentResume{}
+				wantAction, wantReason = "fresh_checkout", "session_restart_required"
+			}
+			if separateCheckout {
+				wantReason = "local_checkpoint_changed"
+			}
+			if test.recoveryReason != "" {
+				wantReason = test.recoveryReason
+			}
+			wantModel := "example-model"
+			if test.conversationModel != "" {
+				wantModel = test.conversationModel
+			}
+			wantEffort := test.configuredEffort
+			if test.overrideEffort != "" {
+				wantEffort = test.overrideEffort
+			}
+			if test.conversationEffort != "" {
+				wantEffort = test.conversationEffort
+			}
+			if !errors.Is(err, providerErr) || agent.calls != 1 || agent.request.Resume != wantResume || agent.verifiedResume != wantResume || agent.request.Model != wantModel || agent.request.ReasoningEffort != wantEffort {
+				t.Fatalf("restart lost persisted provider session: error=%v calls=%d model=%q effort=%q resume=%+v verified=%+v", err, agent.calls, agent.request.Model, agent.request.ReasoningEffort, agent.request.Resume, agent.verifiedResume)
+			}
+			wantIdentity := tracker.NativeExecutionIdentity{Role: role, Backend: "codex", Model: wantModel, ReasoningEffort: wantEffort}
+			if execution.identity != wantIdentity {
+				t.Errorf("persisted native identity = %+v, want %+v", execution.identity, wantIdentity)
+			}
+			decision := execution.runtime.Recovery
+			if decision == nil || decision.Action != wantAction || decision.Reason != wantReason || (agent.request.Workspace != info.Path) != separateCheckout {
+				t.Fatalf("restart lost recovery or workspace: decision=%+v workspace=%s", decision, agent.request.Workspace)
+			}
+			if separateCheckout {
+				wantHead := strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD"))
+				if head := strings.TrimSpace(runRunnerGit(t, agent.request.Workspace, "rev-parse", "HEAD")); head != wantHead {
+					t.Fatalf("replacement used %s instead of verified repository base %s", head, wantHead)
+				}
+				if got := strings.TrimSpace(runRunnerGit(t, agent.request.Workspace, "status", "--porcelain")); got != "" {
+					t.Fatalf("replacement inherited uncommitted files: %q", got)
+				}
+				if test.privateCheckout {
+					if _, err := os.Stat(filepath.Join(agent.request.Workspace, "feature.md")); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("replacement inherited an unpublished feature: %v", err)
+					}
+				}
+				if strings.TrimSpace(runRunnerGit(t, info.Path, "branch", "--show-current")) != info.Branch {
+					t.Fatal("previous checkout lost its branch")
+				}
+			}
+			after, err := gitWorkspace.RecoveryState(ctx, info, workspaceIssue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.rebase {
+				if !backend.prepared || after.HeadSHA == before.HeadSHA || !strings.Contains(runRunnerGit(t, info.Path, "show", "HEAD:base.md"), "advanced base") {
+					t.Fatalf("preparation did not rebase the retained feature: before=%+v after=%+v", before, after)
+				}
+				if test.conflict {
+					paths := strings.TrimSpace(runRunnerGit(t, info.Path, "diff", "--name-only", "--diff-filter=U"))
+					contents, readErr := os.ReadFile(filepath.Join(agent.request.Workspace, "feature.md"))
+					if paths != "feature.md" || readErr != nil || !strings.Contains(string(contents), "<<<<<<<") || !strings.Contains(agent.request.Prompt, "feature.md") || before.WorkspaceFingerprint == after.WorkspaceFingerprint {
+						t.Fatalf("agent did not receive changed conflicted source: paths=%q contents=%q error=%v", paths, contents, readErr)
+					}
+				} else if !strings.Contains(runRunnerGit(t, info.Path, "show", "HEAD:feature.md"), "retained feature") {
+					t.Fatal("rebase lost retained feature")
+				}
+			} else if before.HeadSHA != after.HeadSHA || before.WorkspaceFingerprint != after.WorkspaceFingerprint {
+				t.Fatalf("retry changed retained source: before=%+v after=%+v", before, after)
+			}
+			if test.dirty {
+				for _, name := range []string{"README.md", "untracked.md"} {
+					contents, err := os.ReadFile(filepath.Join(info.Path, name))
+					if err != nil || string(contents) != "divergent work\n" {
+						t.Fatalf("retry lost %s: content=%q error=%v", name, contents, err)
+					}
+				}
+			}
+			persisted := owner.latest(t, "attempt_current")
+			wantParent := sessionID
+			if wantResume == (AgentResume{}) {
+				wantParent = 0
+			}
+			if persisted.Start.ResumedFromSessionID != wantParent || persisted.Start.WorkAttemptID != 0 {
+				t.Fatalf("restart lost session provenance: session=%+v error=%v", persisted, err)
+			}
+		})
+	}
+}
+
+func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name                   string
+		dirty                  bool
+		edit                   func(*testExecution, *fakeCodexClient)
+		blocked                bool
+		changedPolicy          bool
+		fresh                  bool
+		restartSession         bool
+		missingWorktree        bool
+		published              bool
+		providerNotStarted     bool
+		providerHadTurns       bool
+		startupFailsAgain      bool
+		observedProvider       bool
+		defaultModel           bool
+		legacyTurns            bool
+		configuredDefaultLabel bool
+		rework                 bool
+		foreign                string
+		retainedLease          bool
+		replacementCheckout    bool
+		recoveryReason         string
+	}{
 		{name: "interrupted unpushed rework", rework: true},
 		{name: "rework foreign digest", rework: true, foreign: "digest", blocked: true},
 		{name: "rework foreign head", rework: true, foreign: "head", blocked: true},
@@ -287,11 +645,11 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 			e.recovery.Attempts[0].Checkpoint.EffectState = "ambiguous"
 		}},
 		{name: "policy changed with revoked authority", rework: true, changedPolicy: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) { e.validateErr = ErrExecutionAuthorityUnavailable }},
-		{name: "rework unavailable checkpoint", rework: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) {
+		{name: "rework unavailable checkpoint", rework: true, restartSession: true, replacementCheckout: true, recoveryReason: "checkpoint_unavailable", edit: func(e *testExecution, _ *fakeCodexClient) {
 			e.recovery.Attempts[0].Checkpoint.Availability = "inaccessible"
 		}},
 		{name: "rework unavailable session", rework: true, restartSession: true, startupFailsAgain: true, edit: func(_ *testExecution, a *fakeCodexClient) { a.verifyErr = errors.New("session unavailable") }},
-		{name: "running retained lease resumes session", edit: func(e *testExecution, _ *fakeCodexClient) {
+		{name: "running retained lease resumes session", retainedLease: true, edit: func(e *testExecution, _ *fakeCodexClient) {
 			e.recovery.Attempts[0].Status = "running"
 			e.recovery.Attempts[0].LeaseID = e.recovery.Lease.ID
 			e.recovery.Attempts[0].FencingToken = e.recovery.Lease.FencingToken
@@ -303,36 +661,36 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 		{name: "historical startup synthetic turn", providerNotStarted: true, startupFailsAgain: true, legacyTurns: true},
 		{name: "historical default model startup", providerNotStarted: true, startupFailsAgain: true, legacyTurns: true, defaultModel: true},
 		{name: "configured provider_default model", providerNotStarted: true, startupFailsAgain: true, configuredDefaultLabel: true},
-		{name: "historical startup provider effect pending", providerNotStarted: true, legacyTurns: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) {
+		{name: "historical startup provider effect pending", providerNotStarted: true, legacyTurns: true, edit: func(e *testExecution, _ *fakeCodexClient) {
 			e.recovery.Attempts[0].Checkpoint.ExternalEffect = "provider_turn"
 			e.recovery.Attempts[0].Checkpoint.EffectState = "pending"
 		}},
-		{name: "historical startup provider effect ambiguous", providerNotStarted: true, legacyTurns: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) {
+		{name: "historical startup provider effect ambiguous", providerNotStarted: true, legacyTurns: true, edit: func(e *testExecution, _ *fakeCodexClient) {
 			e.recovery.Attempts[0].Checkpoint.ExternalEffect = "provider_turn"
 			e.recovery.Attempts[0].Checkpoint.EffectState = "ambiguous"
 		}},
 		{name: "provider start identity retained", providerNotStarted: true, startupFailsAgain: true, observedProvider: true},
 		{name: "provider identity missing after turn without external effect", providerNotStarted: true, providerHadTurns: true, restartSession: true, startupFailsAgain: true},
-		{name: "dirty provider never started", providerNotStarted: true, dirty: true, blocked: true},
+		{name: "dirty provider never started", providerNotStarted: true, dirty: true, replacementCheckout: true},
 		{name: "startup policy changed", providerNotStarted: true, changedPolicy: true},
 		{name: "startup host changed", providerNotStarted: true, restartSession: true, startupFailsAgain: true, edit: func(e *testExecution, _ *fakeCodexClient) { e.recovery.Lease.MachineID = "other-host" }},
-		{name: "startup digest changed", providerNotStarted: true, restartSession: true, startupFailsAgain: true, edit: func(e *testExecution, _ *fakeCodexClient) {
+		{name: "startup digest changed", providerNotStarted: true, restartSession: true, startupFailsAgain: true, recoveryReason: "local_checkpoint_changed", edit: func(e *testExecution, _ *fakeCodexClient) {
 			e.recovery.Attempts[0].Checkpoint.WorkspaceDigest = "other-digest"
 		}},
 		{name: "dirty 181", dirty: true},
 		{name: "provider unavailable", dirty: true, restartSession: true, startupFailsAgain: true, edit: func(_ *testExecution, agent *fakeCodexClient) { agent.verifyErr = errors.New("session missing") }},
 		{name: "clean provider unavailable", restartSession: true, startupFailsAgain: true, edit: func(_ *testExecution, agent *fakeCodexClient) { agent.verifyErr = errors.New("session missing") }},
-		{name: "clean persisted session missing", restartSession: true, startupFailsAgain: true, edit: func(e *testExecution, _ *fakeCodexClient) { e.recovery.Attempts[0].Runtime.LocalAttemptID += 1000 }},
-		{name: "clean session and worktree missing", restartSession: true, startupFailsAgain: true, missingWorktree: true, edit: func(e *testExecution, _ *fakeCodexClient) { e.recovery.Attempts[0].Runtime.LocalAttemptID += 1000 }},
-		{name: "rework persisted session missing", rework: true, restartSession: true, startupFailsAgain: true, edit: func(e *testExecution, _ *fakeCodexClient) { e.recovery.Attempts[0].Runtime.LocalAttemptID += 1000 }},
+		{name: "clean persisted session missing", restartSession: true, startupFailsAgain: true, edit: func(e *testExecution, _ *fakeCodexClient) { e.recovery.Attempts[0].AttemptID = "attempt_missing" }},
+		{name: "clean session and worktree missing", restartSession: true, startupFailsAgain: true, missingWorktree: true, edit: func(e *testExecution, _ *fakeCodexClient) { e.recovery.Attempts[0].AttemptID = "attempt_missing" }},
+		{name: "rework persisted session missing", rework: true, restartSession: true, startupFailsAgain: true, edit: func(e *testExecution, _ *fakeCodexClient) { e.recovery.Attempts[0].AttemptID = "attempt_missing" }},
 		{name: "persisted policy differs", dirty: true, changedPolicy: true},
 		{name: "policy changed", dirty: true, changedPolicy: true},
-		{name: "model authority changed", dirty: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) { e.recovery.Attempts[0].Identity.Model = "other-model" }},
-		{name: "clean checkpoint unavailable", blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) {
+		{name: "model authority changed", dirty: true, restartSession: true, replacementCheckout: true, recoveryReason: "checkpoint_unavailable", edit: func(e *testExecution, _ *fakeCodexClient) { e.recovery.Attempts[0].Identity.Model = "other-model" }},
+		{name: "clean checkpoint unavailable", restartSession: true, replacementCheckout: true, recoveryReason: "checkpoint_unavailable", edit: func(e *testExecution, _ *fakeCodexClient) {
 			e.recovery.Attempts[0].Checkpoint.Availability = "inaccessible"
 		}},
-		{name: "local attempt missing", dirty: true, restartSession: true, startupFailsAgain: true, edit: func(e *testExecution, _ *fakeCodexClient) { e.recovery.Attempts[0].Runtime.LocalAttemptID++ }},
-		{name: "workspace changed", dirty: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) {
+		{name: "local attempt missing", dirty: true, restartSession: true, startupFailsAgain: true, replacementCheckout: true, recoveryReason: "checkpoint_unavailable", edit: func(e *testExecution, _ *fakeCodexClient) { e.recovery.Attempts[0].AttemptID = "attempt_missing" }},
+		{name: "workspace changed", dirty: true, restartSession: true, replacementCheckout: true, recoveryReason: "checkpoint_unavailable", edit: func(e *testExecution, _ *fakeCodexClient) {
 			e.recovery.Attempts[0].Checkpoint.WorkspaceDigest = "other-digest"
 		}},
 		{name: "ambiguous effect", dirty: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) {
@@ -343,16 +701,15 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
-			db, err := store.Open(ctx, store.Config{Path: filepath.Join(t.TempDir(), "sessions.db")})
-			if err != nil {
-				t.Fatal(err)
+			retainLease := test.retainedLease || test.dirty && !test.replacementCheckout
+			scope := workspace.AttemptWorkspace{Organization: "org_example", Project: "native", Attempt: "attempt_11111111111111111111111111111111"}
+			previousAttempt := "attempt_previous"
+			if retainLease || test.replacementCheckout {
+				previousAttempt = scope.Attempt
 			}
-			t.Cleanup(func() { _ = db.Close() })
 			approved := runnerTestPolicy()
-			metadata, err := json.Marshal(map[string]policy.Descriptor{"policy": approved})
-			if err != nil {
-				t.Fatal(err)
-			}
+			owner := newNativeSessionOwner(approved)
+			sessions := owner.client("attempt_current")
 			started := time.Date(2026, 10, 2, 14, 4, 0, 0, time.UTC)
 			model := "original-model"
 			if test.configuredDefaultLabel {
@@ -366,14 +723,6 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 				role = "rework"
 			}
 			identity := agentidentity.Configured("codex", "codex", "", role, model, "openai", "high", "", started)
-			attemptID, err := db.StartWorkAttempt(ctx, store.WorkAttemptStart{ProjectID: "native", IssueID: "work", WorkerType: "agent", StartedAt: started, WorkerMetadataJSON: string(metadata), RuntimeIdentity: identity})
-			if err != nil {
-				t.Fatal(err)
-			}
-			sessionID, err := db.StartSession(ctx, store.SessionStart{ProjectID: "native", IssueID: "work", WorkAttemptID: attemptID, StartedAt: started, RequestedModel: model, Model: model, AgentBackendID: "codex", AgentBackendKind: "codex", AgentRole: role, RuntimeIdentity: identity})
-			if err != nil {
-				t.Fatal(err)
-			}
 			originalResume := AgentResume{ThreadID: "original-thread", SessionID: "original-session"}
 			if test.providerNotStarted {
 				originalResume = AgentResume{}
@@ -385,28 +734,15 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 			if test.providerHadTurns {
 				priorTurns = 1
 			}
-			if err := db.FinishSession(ctx, sessionID, store.SessionFinish{Turns: priorTurns, CompletedAt: started.Add(18 * time.Second), FinalState: "failed", ProviderThreadID: originalResume.ThreadID, ProviderSessionID: originalResume.SessionID}); err != nil {
-				t.Fatal(err)
-			}
-			observedTurns := priorTurns
-			if test.legacyTurns {
-				observedTurns = 0
-			}
-			metrics, err := json.Marshal(map[string]int64{"turns": observedTurns, "total_tokens": 0})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := db.CompleteWorkAttempt(ctx, store.WorkAttemptCompletion{AttemptID: attemptID, CompletedAt: started.Add(18 * time.Second), Status: store.WorkAttemptStatusTerminal, TerminalState: store.WorkAttemptTerminalCapacity, WorkerMetadataJSON: string(metadata), MetricsJSON: string(metrics)}); err != nil {
-				t.Fatal(err)
-			}
+			sessionID := owner.seed(previousAttempt, store.SessionStart{ProjectID: "native", IssueID: "work", StartedAt: started, RequestedModel: model, Model: model, AgentBackendID: "codex", AgentBackendKind: "codex", AgentRole: role, RuntimeIdentity: identity}, originalResume, store.SessionFinish{Turns: priorTurns, CompletedAt: started.Add(18 * time.Second), FinalState: "failed"})
 			source := initRunnerSourceRepo(t)
-			if test.rework || test.published {
+			if test.rework || test.published || retainLease || test.replacementCheckout {
 				remote := filepath.Join(t.TempDir(), "origin.git")
 				runRunnerGit(t, source, "init", "--bare", "-b", "main", remote)
 				runRunnerGit(t, source, "remote", "add", "origin", remote)
 				runRunnerGit(t, source, "push", "-u", "origin", "main")
 			}
-			gitWorkspace, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
+			gitWorkspace, err := workspace.NewLocalGit(workspace.LocalGitOptions{ProcessSource: emptyProcessSource, Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -414,7 +750,11 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 			if test.rework {
 				issue.State = "Rework"
 			}
-			info, err := gitWorkspace.Create(ctx, workspaceIssue("native", issue))
+			priorWorkspace := runworkspace.Issue("native", issue)
+			if retainLease || test.replacementCheckout {
+				priorWorkspace.AttemptWorkspace = scope
+			}
+			info, err := gitWorkspace.Create(ctx, priorWorkspace)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -442,7 +782,7 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 				runRunnerGit(t, source, "commit", "-m", "conflicting base")
 				runRunnerGit(t, source, "push", "origin", "main")
 			}
-			local, err := gitWorkspace.RecoveryState(ctx, info, workspaceIssue("native", issue))
+			local, err := gitWorkspace.RecoveryState(ctx, info, priorWorkspace)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -456,35 +796,12 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 				publishedHead = local.HeadSHA
 				runRunnerGit(t, info.Path, "push", "origin", info.Branch)
 				runRunnerGit(t, info.Path, "commit", "--allow-empty", "-m", "unpushed checkpoint")
-				local, err = gitWorkspace.RecoveryState(ctx, info, workspaceIssue("native", issue))
+				local, err = gitWorkspace.RecoveryState(ctx, info, priorWorkspace)
 				if err != nil {
 					t.Fatal(err)
 				}
 				sourceCheckpoint = executionCheckpoint(&local)
 				sourceCheckpoint.Resume = "resume_session"
-			}
-			if test.paused {
-				if test.signedPause {
-					runRunnerGit(t, info.Path, "fetch", "origin")
-					if err := runAgentGit(ctx, info.Path, "rebase", "--gpg-sign", "--no-update-refs", "origin/main"); err == nil {
-						t.Fatal("inherited rebase did not pause")
-					}
-				}
-				pausedIssue := workspaceIssue("native", issue)
-				pausedIssue.NativeRework = true
-				prepared, err := gitWorkspace.PrepareRework(ctx, info, pausedIssue, workspace.MergePrepareOptions{}, func(ctx context.Context) error { return ctx.Err() })
-				if err != nil || prepared.Status != workspace.MergePrepareStatusConflict {
-					t.Fatalf("historical preparation did not pause: %+v, %v", prepared, err)
-				}
-				if test.advancedBase {
-					if err := os.WriteFile(filepath.Join(source, "later.md"), []byte("later base\n"), 0o600); err != nil {
-						t.Fatal(err)
-					}
-					runRunnerGit(t, source, "add", "later.md")
-					runRunnerGit(t, source, "commit", "-m", "later base")
-					runRunnerGit(t, source, "push", "origin", "main")
-					runRunnerGit(t, info.Path, "fetch", "origin")
-				}
 			}
 			backend := &resumedExecutionWorkspace{LocalGit: gitWorkspace}
 			overload := errors.New("serverOverloaded: selected model at capacity")
@@ -499,73 +816,40 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 			if test.defaultModel {
 				nativeIdentity.Model = "provider_default"
 			}
-			execution := &testExecution{recovery: tracker.NativeRecovery{Lease: tracker.NativeLease{MachineID: "host", PolicyID: approved.ID}, Attempts: []tracker.NativeAttempt{{Status: "interrupted", NativeRunData: tracker.NativeRunData{MachineID: "host", PolicyID: approved.ID, Identity: &nativeIdentity, Runtime: &tracker.NativeRuntimeObservation{LocalAttemptID: attemptID, Identity: identity}}, Checkpoint: &sourceCheckpoint}}}}
+			execution := &testExecution{recovery: tracker.NativeRecovery{Lease: tracker.NativeLease{ID: "lease-current", FencingToken: 2, MachineID: "host", PolicyID: approved.ID}, Attempts: []tracker.NativeAttempt{{Status: "interrupted", NativeRunData: tracker.NativeRunData{AttemptID: previousAttempt, LeaseID: "lease-previous", FencingToken: 1, MachineID: "host", PolicyID: approved.ID, Identity: &nativeIdentity, Runtime: &tracker.NativeRuntimeObservation{Identity: identity}}, Checkpoint: &sourceCheckpoint}}}}
+			if retainLease {
+				execution.recovery.Attempts[0].LeaseID = execution.recovery.Lease.ID
+				execution.recovery.Attempts[0].FencingToken = execution.recovery.Lease.FencingToken
+				if !test.retainedLease {
+					execution.recovery.Attempts[0].Outcome = "interrupted"
+				}
+			}
 			if test.edit != nil {
 				test.edit(execution, agent)
 			}
-			if test.revokeAfterVerification {
-				backend.afterVerification = func() { execution.validateErr = ErrExecutionAuthorityUnavailable }
-			}
-			if test.foreign == "digest" {
+			switch test.foreign {
+			case "digest":
 				contents = []byte("foreign source\n")
 				if err := os.WriteFile(filepath.Join(info.Path, "README.md"), contents, 0o600); err != nil {
 					t.Fatal(err)
 				}
-			} else if test.foreign == "head" {
+			case "head":
 				runRunnerGit(t, info.Path, "commit", "--allow-empty", "-m", "foreign head")
-			} else if test.foreign == "branch" {
+			case "branch":
 				runRunnerGit(t, info.Path, "checkout", "-b", "foreign")
-			} else if test.foreign == "branch-ref" {
-				runRunnerGit(t, source, "update-ref", "refs/heads/"+info.Branch, local.HeadSHA+"^")
-			} else if test.foreign == "index" {
-				runRunnerGit(t, info.Path, "update-index", "--force-remove", "README.md")
-			} else if test.foreign == "hidden-index" {
-				runRunnerGit(t, info.Path, "update-index", "--assume-unchanged", "stable.md")
-				if err := os.WriteFile(filepath.Join(info.Path, "stable.md"), []byte("hidden foreign edit\n"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			} else if test.foreign == "untracked" {
-				if err := os.WriteFile(filepath.Join(info.Path, "foreign.md"), []byte("foreign\n"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			} else if test.paused && test.foreign != "" {
-				gitDir := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "--absolute-git-dir"))
-				value := "foreign\n"
-				switch test.foreign {
-				case "git-rebase-todo":
-					value = "pick " + local.HeadSHA + " preserved feature\n"
-				case "onto":
-					value = local.HeadSHA + "\n"
-				}
-				if err := os.WriteFile(filepath.Join(gitDir, "rebase-merge", test.foreign), []byte(value), 0o600); err != nil {
-					t.Fatal(err)
-				}
 			}
-			beforeRun, err := gitWorkspace.RecoveryState(ctx, info, workspaceIssue("native", issue))
+			beforeRun, err := gitWorkspace.RecoveryState(ctx, info, priorWorkspace)
 			if err != nil {
 				t.Fatal(err)
 			}
-			reconciledCheckpoints := 0
-			if test.secondRecovery {
-				if beforeRun.WorkspaceFingerprint == sourceCheckpoint.WorkspaceDigest {
-					t.Fatal("fixture did not reproduce local_checkpoint_changed")
-				}
-				execution.onCheckpoint = func(checkpoint tracker.NativeCheckpoint) {
-					if backend.prepared {
-						return
-					}
-					reconciledCheckpoints++
-					if !execution.started || checkpoint.HeadSHA != beforeRun.HeadSHA || checkpoint.WorkspaceDigest != beforeRun.WorkspaceFingerprint || checkpoint.Resume != "resume_session" {
-						t.Fatalf("recovery published an unverified checkpoint: %+v", checkpoint)
-					}
-				}
-			}
-			indexPath := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "--git-path", "index"))
-			indexBefore, err := os.ReadFile(indexPath)
-			if err != nil {
-				t.Fatal(err)
-			}
+			verifiedBase := strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD"))
 			backend.beforePreparation = func() {
+				if test.replacementCheckout {
+					if !execution.started || execution.checkpoint == nil || execution.checkpoint.HeadSHA != verifiedBase || execution.checkpoint.Resume != "fresh_checkout" {
+						t.Fatalf("fresh rework did not prepare verified repository source: %+v", execution.checkpoint)
+					}
+					return
+				}
 				if test.restartSession {
 					if !execution.started || execution.checkpoint == nil || execution.checkpoint.HeadSHA != beforeRun.HeadSHA || execution.checkpoint.WorkspaceDigest != beforeRun.WorkspaceFingerprint || execution.checkpoint.Resume != "fresh_checkout" {
 						t.Fatalf("fresh turn lost retained source before preparation: %+v", execution.checkpoint)
@@ -580,28 +864,12 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 				}
 			}
 			var worker AgentBackend = agent
-			if test.resolved {
-				resolving := &resolvingReworkAgent{fakeCodexClient: *agent, t: t}
-				resolving.beforeStage = func() {
-					backend.beforePreparation()
-					index, err := os.ReadFile(indexPath)
-					if err != nil || string(index) != string(indexBefore) {
-						t.Fatalf("recovery altered the paused index: %v", err)
-					}
-				}
-				agent = &resolving.fakeCodexClient
-				worker = resolving
-			}
 			if test.changedPolicy {
 				approved.Gates.MergeMethod = "merge"
 				approved = approved.WithID()
 				if test.fresh {
 					execution.recovery.Lease.PolicyID = approved.ID
 				}
-			}
-			currentAttemptID, err := db.StartWorkAttempt(ctx, store.WorkAttemptStart{ProjectID: "native", IssueID: "work", WorkerType: "agent", StartedAt: started.Add(time.Minute), WorkerMetadataJSON: string(metadata)})
-			if err != nil {
-				t.Fatal(err)
 			}
 			cfg := config.Config{Policy: approved}
 			cfg.Tracker.Kind = config.TrackerHubNative
@@ -610,14 +878,18 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 				cfg.Agents.Routes[0].Model = model
 			}
 			var logs bytes.Buffer
-			r, err := NewRunner(Dependencies{ProjectID: "native", Workflow: config.Workflow{Config: cfg, Prompt: "Continue the issue"}, Store: db, Workspace: backend, AgentBackend: worker, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+			r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, ProjectID: "native", Workflow: config.Workflow{Config: cfg, Prompt: "Continue the issue"}, Store: sessions, Workspace: backend, AgentBackend: worker, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
 			if err != nil {
 				t.Fatal(err)
 			}
 			if test.missingWorktree {
 				runRunnerGit(t, source, "worktree", "remove", info.Path)
 			}
-			result, err := r.Run(ctx, RunRequest{ProjectID: "native", Policy: approved, Execution: execution, WorkAttemptID: currentAttemptID, Issue: issue, Mode: RunModeImplement})
+			request := RunRequest{ProjectID: "native", Policy: approved, Execution: execution, Issue: issue, Mode: RunModeImplement, AttemptWorkspace: priorWorkspace.AttemptWorkspace}
+			if test.replacementCheckout {
+				request.AttemptWorkspace.Attempt = "attempt_22222222222222222222222222222222"
+			}
+			result, err := r.Run(ctx, request)
 			if test.fresh && !test.blocked {
 				if !errors.Is(err, overload) || agent.calls != 1 || !agentResumeEmpty(agent.request.Resume) || !agentResumeEmpty(agent.verifiedResume) || !execution.started || backend.afterRun {
 					t.Fatalf("stale checkpoint did not start fresh: error=%v calls=%d resume=%+v verified=%+v started=%t", err, agent.calls, agent.request.Resume, agent.verifiedResume, execution.started)
@@ -629,46 +901,18 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 						t.Fatalf("published branch changed: %v", got)
 					}
 				}
-				observed, readErr := gitWorkspace.RecoveryState(ctx, info, workspaceIssue("native", issue))
+				observed, readErr := gitWorkspace.RecoveryState(ctx, info, priorWorkspace)
 				if readErr != nil || observed.HeadSHA != wantHead || len(observed.TrackedPaths) != 0 || len(observed.UntrackedPaths) != 0 || execution.checkpoint == nil || execution.checkpoint.HeadSHA != wantHead {
 					t.Fatalf("fresh checkout retained stale source: %+v checkpoint=%+v error=%v", observed, execution.checkpoint, readErr)
 				}
-				latest, readErr := db.(store.ActivityStore).LatestIssueAgentSession(ctx, store.IssueIdentity{ProjectID: "native", IssueID: issue.ID})
-				if readErr != nil {
-					t.Fatal(readErr)
-				}
-				fresh, readErr := db.Queries().GetCodexSession(ctx, latest.DetentSessionID)
-				if readErr != nil || fresh.ResumedFromSessionID.Int64 != 0 || fresh.WorkAttemptID.Int64 != currentAttemptID {
+				fresh := owner.latest(t, "attempt_current")
+				if fresh.Start.ResumedFromSessionID != 0 || fresh.Start.WorkAttemptID != 0 {
 					t.Fatalf("fresh session retained resume provenance: %+v error=%v", fresh, readErr)
 				}
 				if !strings.Contains(logs.String(), "worker_native_checkpoint_discarded") || !strings.Contains(logs.String(), approved.ID) || !strings.Contains(logs.String(), execution.recovery.Attempts[0].PolicyID) {
 					t.Fatalf("stale checkpoint discard was not recorded: %s", &logs)
 				}
 				return
-			}
-			if test.resolved {
-				if err != nil || agent.calls != 1 || agent.request.Resume != originalResume || agent.verifiedResume != originalResume || execution.finish != "succeeded" {
-					t.Fatalf("historical resolution failed: %+v, %v, %+v", result, err, execution)
-				}
-				head := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "HEAD"))
-				if head == beforeRun.HeadSHA || strings.TrimSpace(runRunnerGit(t, info.Path, "symbolic-ref", "HEAD")) != "refs/heads/"+info.Branch || strings.TrimSpace(runRunnerGit(t, info.Path, "show", "HEAD:README.md")) != "resolved" {
-					t.Fatal("host did not finalize the resolved source on the assigned branch")
-				}
-				latest, err := db.(store.ActivityStore).LatestIssueAgentSession(ctx, store.IssueIdentity{ProjectID: "native", IssueID: issue.ID})
-				if err != nil {
-					t.Fatal(err)
-				}
-				resumed, err := db.Queries().GetCodexSession(ctx, latest.DetentSessionID)
-				if err != nil || resumed.ResumedFromSessionID.Int64 != sessionID || resumed.FinalState.String != "completed" {
-					t.Fatalf("resolved session lost provenance: %+v, %v", resumed, err)
-				}
-				return
-			}
-			if test.paused {
-				index, readErr := os.ReadFile(indexPath)
-				if readErr != nil || string(index) != string(indexBefore) {
-					t.Fatalf("recovery changed paused index: %v", readErr)
-				}
 			}
 			if test.blocked {
 				if err == nil || agent.calls != 0 || execution.started || backend.prepared || execution.checkpoint != nil {
@@ -683,7 +927,7 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 				if test.providerNotStarted || test.restartSession && agent.verifyErr == nil {
 					verified = AgentResume{}
 				}
-				if !errors.Is(err, overload) || agent.calls != 1 || agent.request.Resume != want || agent.verifiedResume != verified || (!test.providerNotStarted && !test.restartSession && (agent.request.Model != model || agent.request.ReasoningEffort != "high")) || agent.request.Workspace != info.Path {
+				if !errors.Is(err, overload) || agent.calls != 1 || agent.request.Resume != want || agent.verifiedResume != verified || (!test.providerNotStarted && !test.restartSession && (agent.request.Model != model || agent.request.ReasoningEffort != "high")) || (agent.request.Workspace != info.Path) != test.replacementCheckout {
 					t.Fatalf("recovery: error=%v turns=%d resume=%+v verified=%+v model=%s", err, agent.calls, agent.request.Resume, agent.verifiedResume, agent.request.Model)
 				}
 				if result.NativeChange != nil || result.FinalState != FinalStateFailed {
@@ -691,22 +935,31 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 				}
 				wantCheckpoint := "resume_session"
 				if test.startupFailsAgain && !test.observedProvider {
-					stored, readErr := db.Queries().GetCodexSession(ctx, sessionID+1)
-					if readErr != nil || stored.Turns != 0 {
-						t.Fatalf("startup persisted synthetic turns: turns=%d error=%v", stored.Turns, readErr)
+					stored := owner.latest(t, "attempt_current")
+					if stored.Finish == nil || stored.Finish.Turns != 0 {
+						t.Fatalf("startup persisted synthetic turns: finish=%+v error=%v", stored.Finish, err)
 					}
 					wantCheckpoint = "fresh_checkout"
 				}
 				checkpointState := local
-				if test.rework {
-					checkpointState, err = gitWorkspace.RecoveryState(ctx, info, workspaceIssue("native", issue))
-					if err != nil || !backend.prepared || checkpointState.HeadSHA == local.HeadSHA || checkpointState.WorkspaceFingerprint == local.WorkspaceFingerprint || len(checkpointState.TrackedPaths) == 0 {
-						t.Fatalf("real preparation did not pause conflict: %+v, %v", checkpointState, err)
+				if test.replacementCheckout {
+					target := runworkspace.Issue("native", issue)
+					target.AttemptWorkspace = request.AttemptWorkspace
+					checkout, existingErr := gitWorkspace.Existing(target)
+					if existingErr != nil || checkout.Path != agent.request.Workspace {
+						t.Fatalf("replacement lacked an independent checkout: %+v %v", checkout, existingErr)
 					}
-					gitDir := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "--absolute-git-dir"))
-					original, err := os.ReadFile(filepath.Join(gitDir, "rebase-merge", "orig-head"))
-					if err != nil || strings.TrimSpace(string(original)) != local.HeadSHA || strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "refs/heads/"+info.Branch)) != local.HeadSHA || !strings.Contains(agent.request.Prompt, "README.md") {
-						t.Fatalf("paused source ownership lost: %s, %v", original, err)
+					checkpointState, err = gitWorkspace.RecoveryState(ctx, checkout, target)
+					if err != nil || checkpointState.HeadSHA != verifiedBase || len(checkpointState.TrackedPaths) != 0 || len(checkpointState.UntrackedPaths) != 0 {
+						t.Fatalf("replacement inherited old source: %+v %v", checkpointState, err)
+					}
+				} else if test.rework {
+					checkpointState, err = gitWorkspace.RecoveryState(ctx, info, priorWorkspace)
+					if err != nil || !backend.prepared || checkpointState.HeadSHA != local.HeadSHA || checkpointState.WorkspaceFingerprint != local.WorkspaceFingerprint {
+						t.Fatalf("rework preparation altered unpushed source: %+v, want %+v, prepared=%t, err=%v", checkpointState, local, backend.prepared, err)
+					}
+					if strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "refs/heads/"+info.Branch)) != local.HeadSHA {
+						t.Fatalf("rework branch moved: got=%s want=%s", strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "refs/heads/"+info.Branch)), local.HeadSHA)
 					}
 				}
 				if execution.checkpoint == nil || execution.checkpoint.HeadSHA != checkpointState.HeadSHA || execution.checkpoint.WorkspaceDigest != checkpointState.WorkspaceFingerprint || execution.checkpoint.Resume != wantCheckpoint {
@@ -714,68 +967,52 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 				}
 
 				if test.restartSession {
-					decision := execution.runtime.Recovery
-					if decision == nil || decision.Action != "fresh_checkout" || decision.Reason != "session_restart_required" {
-						t.Fatalf("fallback missing from receipt: %+v", decision)
+					wantReason := "session_restart_required"
+					if agent.verifyErr != nil {
+						wantReason = "resume_unavailable: " + agent.verifyErr.Error()
 					}
-					stored, readErr := db.Queries().GetCodexSession(ctx, sessionID+1)
-					if readErr != nil || stored.ResumedFromSessionID.Int64 != 0 || stored.WorkAttemptID.Int64 != currentAttemptID {
-						t.Fatalf("fresh session inherited lost-session provenance: %+v error=%v", stored, readErr)
+					if test.recoveryReason != "" {
+						wantReason = test.recoveryReason
+					}
+					decision := execution.runtime.Recovery
+					if decision == nil || decision.Action != "fresh_checkout" || decision.Reason != wantReason {
+						t.Fatalf("fallback missing from receipt: %+v (want reason %q)", decision, wantReason)
+					}
+					stored := owner.latest(t, "attempt_current")
+					if stored.Start.ResumedFromSessionID != 0 || stored.Start.WorkAttemptID != 0 {
+						t.Fatalf("fresh session inherited lost-session provenance: %+v error=%v", stored, err)
 					}
 				}
 				if test.startupFailsAgain && !test.observedProvider && !test.restartSession {
-					if err := db.CompleteWorkAttempt(ctx, store.WorkAttemptCompletion{AttemptID: currentAttemptID, CompletedAt: started.Add(2 * time.Minute), Status: store.WorkAttemptStatusTerminal, TerminalState: store.WorkAttemptTerminalFailure, WorkerMetadataJSON: string(metadata)}); err != nil {
-						t.Fatal(err)
-					}
-					nextAttemptID, err := db.StartWorkAttempt(ctx, store.WorkAttemptStart{ProjectID: "native", IssueID: "work", WorkerType: "agent", StartedAt: started.Add(3 * time.Minute), WorkerMetadataJSON: string(metadata)})
-					if err != nil {
-						t.Fatal(err)
-					}
+					sessions.attempt = "attempt_next"
 					next := &testExecution{recovery: execution.recovery}
 					next.recovery.Attempts = append([]tracker.NativeAttempt(nil), execution.recovery.Attempts...)
-					next.recovery.Attempts[0].Runtime = &tracker.NativeRuntimeObservation{LocalAttemptID: currentAttemptID, Identity: identity}
+					next.recovery.Attempts[0].AttemptID = "attempt_current"
+					next.recovery.Attempts[0].Runtime = &tracker.NativeRuntimeObservation{Identity: identity}
 					next.recovery.Attempts[0].Checkpoint = execution.checkpoint
-					_, nextErr := r.Run(ctx, RunRequest{ProjectID: "native", Policy: approved, Execution: next, WorkAttemptID: nextAttemptID, Issue: issue, Mode: RunModeImplement})
+					_, nextErr := r.Run(ctx, RunRequest{ProjectID: "native", Policy: approved, Execution: next, Issue: issue, Mode: RunModeImplement})
 					if !errors.Is(nextErr, overload) || agent.calls != 2 || next.checkpoint == nil || next.checkpoint.Resume != "fresh_checkout" {
 						t.Fatalf("second failed startup wedged: error=%v calls=%d checkpoint=%+v", nextErr, agent.calls, next.checkpoint)
 					}
 				}
 
 				if !test.startupFailsAgain || test.observedProvider {
-					latest, err := db.(store.ActivityStore).LatestIssueAgentSession(ctx, store.IssueIdentity{ProjectID: "native", IssueID: issue.ID})
-					if err != nil {
-						t.Fatal(err)
-					}
-					resumed, err := db.Queries().GetCodexSession(ctx, latest.DetentSessionID)
+					resumed := owner.latest(t, "attempt_current")
 					from := sessionID
-					if test.providerNotStarted {
+					if agentResumeEmpty(want) {
 						from = 0
 					}
-					if err != nil || resumed.ResumedFromSessionID.Int64 != from || resumed.WorkAttemptID.Int64 != currentAttemptID || resumed.FinalState.String != "failed" {
+					if resumed.Start.ResumedFromSessionID != from || resumed.Start.WorkAttemptID != 0 || resumed.Finish == nil || resumed.Finish.FinalState != "failed" {
 						t.Fatalf("persisted continuation=%+v error=%v", resumed, err)
 					}
 				}
-				if test.secondRecovery {
-					if reconciledCheckpoints == 0 {
-						t.Fatal("first recovery did not publish the reconciled checkpoint before preparation")
-					}
-					if err := db.CompleteWorkAttempt(ctx, store.WorkAttemptCompletion{AttemptID: currentAttemptID, CompletedAt: started.Add(2 * time.Minute), Status: store.WorkAttemptStatusTerminal, TerminalState: store.WorkAttemptTerminalCapacity, WorkerMetadataJSON: string(metadata)}); err != nil {
-						t.Fatal(err)
-					}
-					nextAttemptID, err := db.StartWorkAttempt(ctx, store.WorkAttemptStart{ProjectID: "native", IssueID: "work", WorkerType: "agent", StartedAt: started.Add(3 * time.Minute), WorkerMetadataJSON: string(metadata)})
-					if err != nil {
-						t.Fatal(err)
-					}
-					next := &testExecution{recovery: execution.recovery}
-					next.recovery.Attempts = append([]tracker.NativeAttempt(nil), execution.recovery.Attempts...)
-					next.recovery.Attempts[0].Checkpoint = execution.checkpoint
-					next.recovery.Attempts[0].Runtime = &tracker.NativeRuntimeObservation{LocalAttemptID: currentAttemptID, Identity: identity}
-					execution = next
-					_, nextErr := r.Run(ctx, RunRequest{ProjectID: "native", Policy: approved, Execution: next, WorkAttemptID: nextAttemptID, Issue: issue, Mode: RunModeImplement})
-					if !errors.Is(nextErr, overload) || agent.calls != 2 || !next.started || next.checkpoint == nil || next.checkpoint.WorkspaceDigest != beforeRun.WorkspaceFingerprint {
-						t.Fatalf("reconciled second attempt did not run: error=%v calls=%d checkpoint=%+v", nextErr, agent.calls, next.checkpoint)
-					}
+			}
+			if test.replacementCheckout {
+				after, readErr := gitWorkspace.RecoveryState(ctx, info, priorWorkspace)
+				if readErr != nil || after.HeadSHA != beforeRun.HeadSHA || after.WorkspaceFingerprint != beforeRun.WorkspaceFingerprint || backend.afterRun {
+					t.Fatalf("replacement changed the previous checkout: %+v %v", after, readErr)
 				}
+				return
 			}
 			if test.rework {
 				if backend.afterRun {
@@ -787,7 +1024,7 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 			if readErr != nil || string(got) != string(contents) || backend.afterRun {
 				t.Fatalf("continuation workspace changed: %q error=%v cleaned=%v", got, readErr, backend.afterRun)
 			}
-			observed, err := gitWorkspace.RecoveryState(ctx, info, workspaceIssue("native", issue))
+			observed, err := gitWorkspace.RecoveryState(ctx, info, priorWorkspace)
 			if err != nil || observed.HeadSHA != local.HeadSHA || observed.WorkspaceFingerprint != local.WorkspaceFingerprint {
 				t.Fatalf("workspace authority changed: %+v error=%v", observed, err)
 			}
@@ -811,6 +1048,9 @@ type releaseDeliveryAgent struct {
 }
 
 func (a *releaseDeliveryAgent) RunTurn(ctx context.Context, req AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
+	if strings.HasPrefix(req.Prompt, progresscheck.FailureInstructions) {
+		return AgentTurnResult{}, nil
+	}
 	a.calls++
 	head, err := exec.CommandContext(ctx, "git", "-C", req.Workspace, "rev-parse", "HEAD").Output()
 	if err != nil {
@@ -832,7 +1072,7 @@ func TestNativeReleaseDeliveryWorkspace(t *testing.T) {
 		{name: "advanced release branch keeps frozen head", advancedBase: true},
 		{name: "head outside frozen lineage", wrongBase: true},
 		{name: "moved delivery head", movedHead: true},
-		{name: "workspace failure stays instance owned", hookFailure: true},
+		{name: "workspace failure records instance decision", hookFailure: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			writer := initRunnerSourceRepo(t)
@@ -866,7 +1106,7 @@ func TestNativeReleaseDeliveryWorkspace(t *testing.T) {
 				runRunnerGit(t, writer, "commit", "--allow-empty", "-m", "moved pick")
 				runRunnerGit(t, writer, "push", remote, "HEAD:refs/heads/operator/release-pick")
 			}
-			options := workspace.LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: receiver, AutoBranch: true}
+			options := workspace.LocalGitOptions{ProcessSource: emptyProcessSource, Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: receiver, AutoBranch: true}
 			if test.hookFailure {
 				options.Hooks.AfterCreate = "exit 17"
 			}
@@ -879,7 +1119,7 @@ func TestNativeReleaseDeliveryWorkspace(t *testing.T) {
 			agent := &releaseDeliveryAgent{}
 			cfg := config.Config{}
 			cfg.Tracker.Kind = config.TrackerHubNative
-			r, err := NewRunner(Dependencies{ProjectID: "native", Workflow: config.Workflow{Config: cfg, Prompt: "Complete the issue"}, Workspace: backend, AgentBackend: agent, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+			r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, ProjectID: "native", Workflow: config.Workflow{Config: cfg, Prompt: "Complete the issue"}, Workspace: backend, AgentBackend: agent, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -902,7 +1142,7 @@ func TestNativeReleaseDeliveryWorkspace(t *testing.T) {
 					}
 				}
 				if test.hookFailure && (execution.failure == nil || execution.failure.Attribution != "instance" || execution.failure.ErrorClass != "workspace_hook" || execution.finish != "failed") {
-					t.Fatalf("workspace failure not instance owned: failure=%+v finish=%s error=%v", execution.failure, execution.finish, err)
+					t.Fatalf("workspace failure lost decision: failure=%+v finish=%s error=%v", execution.failure, execution.finish, err)
 				}
 				return
 			}
@@ -914,10 +1154,6 @@ func TestNativeReleaseDeliveryWorkspace(t *testing.T) {
 }
 
 func TestNativeStartupRecoveryTracksActualProviderTurn(t *testing.T) {
-	if testing.Short() {
-		t.Skip("git subprocess integration")
-	}
-
 	for _, test := range []struct {
 		name          string
 		startedTurn   bool
@@ -930,17 +1166,10 @@ func TestNativeStartupRecoveryTracksActualProviderTurn(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			startedTurn := test.startedTurn
 			ctx := t.Context()
-			db, err := store.Open(ctx, store.Config{Path: filepath.Join(t.TempDir(), "sessions.db")})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = db.Close() })
 			approved := runnerTestPolicy()
-			metadata, err := json.Marshal(map[string]policy.Descriptor{"policy": approved})
-			if err != nil {
-				t.Fatal(err)
-			}
-			gitWorkspace, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: initRunnerSourceRepo(t), AutoBranch: true})
+			owner := newNativeSessionOwner(approved)
+			sessions := owner.client("attempt_first")
+			gitWorkspace, err := workspace.NewLocalGit(workspace.LocalGitOptions{ProcessSource: emptyProcessSource, Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: initRunnerSourceRepo(t), AutoBranch: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -956,18 +1185,13 @@ func TestNativeStartupRecoveryTracksActualProviderTurn(t *testing.T) {
 			cfg := config.Config{Policy: approved}
 			cfg.Tracker.Kind = config.TrackerHubNative
 			cfg.Agents.Routes = []config.AgentRoute{{Name: "default", Role: "code", Backend: "codex", Default: true}}
-			r, err := NewRunner(Dependencies{ProjectID: "native", Workflow: config.Workflow{Config: cfg, Prompt: "Complete the issue"}, Store: db, Workspace: &resumedExecutionWorkspace{LocalGit: gitWorkspace}, AgentBackend: agent, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
-			if err != nil {
-				t.Fatal(err)
-			}
-			start := time.Date(2026, 10, 3, 0, 0, 0, 0, time.UTC)
-			firstID, err := db.StartWorkAttempt(ctx, store.WorkAttemptStart{ProjectID: "native", IssueID: issue.ID, WorkerType: "agent", StartedAt: start, WorkerMetadataJSON: string(metadata)})
+			r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, ProjectID: "native", Workflow: config.Workflow{Config: cfg, Prompt: "Complete the issue"}, Store: sessions, Workspace: &resumedExecutionWorkspace{LocalGit: gitWorkspace}, AgentBackend: agent, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 			if err != nil {
 				t.Fatal(err)
 			}
 			first := &testExecution{recovery: tracker.NativeRecovery{Lease: tracker.NativeLease{MachineID: "host", PolicyID: approved.ID}}}
 			observedTurns := 0
-			result, firstErr := r.Run(ctx, RunRequest{ProjectID: "native", Policy: approved, Execution: first, WorkAttemptID: firstID, Issue: issue, Mode: RunModeImplement, OnUsageUpdate: func(update UsageUpdate) error { observedTurns = update.TurnCount; return nil }})
+			result, firstErr := r.Run(ctx, RunRequest{ProjectID: "native", Policy: approved, Execution: first, Issue: issue, Mode: RunModeImplement, OnUsageUpdate: func(update UsageUpdate) error { observedTurns = update.TurnCount; return nil }})
 			wantTurns := 0
 			if startedTurn && !test.missingTurnID {
 				wantTurns = 1
@@ -975,32 +1199,23 @@ func TestNativeStartupRecoveryTracksActualProviderTurn(t *testing.T) {
 			if !errors.Is(firstErr, overload) || result.TurnStarted != startedTurn || result.TurnCount != wantTurns || observedTurns != wantTurns || first.checkpoint == nil {
 				t.Fatalf("actual first turn: result=%+v error=%v observed=%d checkpoint=%+v", result, firstErr, observedTurns, first.checkpoint)
 			}
-			stored, err := db.Queries().GetCodexSession(ctx, 1)
+			stored := owner.latest(t, "attempt_first")
 			persistedTurns := wantTurns
 			if startedTurn && persistedTurns == 0 {
 				persistedTurns = 1
 			}
-			if err != nil || stored.Turns != int64(persistedTurns) {
-				t.Fatalf("observed startup count: turns=%d error=%v", stored.Turns, err)
+			if stored.Finish == nil || stored.Finish.Turns != int64(persistedTurns) {
+				t.Fatalf("observed startup count: finish=%+v error=%v", stored.Finish, err)
 			}
 			if result.TurnStarted && observedTurns == 0 {
 				observedTurns = 1
 			}
 
-			metrics, err := json.Marshal(map[string]int{"turns": observedTurns, "total_tokens": 0})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := db.CompleteWorkAttempt(ctx, store.WorkAttemptCompletion{AttemptID: firstID, CompletedAt: start.Add(time.Minute), Status: store.WorkAttemptStatusTerminal, TerminalState: store.WorkAttemptTerminalFailure, MetricsJSON: string(metrics), WorkerMetadataJSON: string(metadata)}); err != nil {
-				t.Fatal(err)
-			}
-			secondID, err := db.StartWorkAttempt(ctx, store.WorkAttemptStart{ProjectID: "native", IssueID: issue.ID, WorkerType: "agent", StartedAt: start.Add(2 * time.Minute), WorkerMetadataJSON: string(metadata)})
-			if err != nil {
-				t.Fatal(err)
-			}
+			sessions = owner.client("attempt_second")
+			r.store = sessions
 			identity := tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "provider_default"}
-			second := &testExecution{recovery: tracker.NativeRecovery{Lease: first.recovery.Lease, Attempts: []tracker.NativeAttempt{{Status: "interrupted", NativeRunData: tracker.NativeRunData{MachineID: "host", PolicyID: approved.ID, Identity: &identity, Runtime: &tracker.NativeRuntimeObservation{LocalAttemptID: firstID}}, Checkpoint: first.checkpoint}}}}
-			_, secondErr := r.Run(ctx, RunRequest{ProjectID: "native", Policy: approved, Execution: second, WorkAttemptID: secondID, Issue: issue, Mode: RunModeImplement})
+			second := &testExecution{recovery: tracker.NativeRecovery{Lease: first.recovery.Lease, Attempts: []tracker.NativeAttempt{{Status: "interrupted", NativeRunData: tracker.NativeRunData{AttemptID: "attempt_first", MachineID: "host", PolicyID: approved.ID, Identity: &identity, Runtime: &tracker.NativeRuntimeObservation{}}, Checkpoint: first.checkpoint}}}}
+			_, secondErr := r.Run(ctx, RunRequest{ProjectID: "native", Policy: approved, Execution: second, Issue: issue, Mode: RunModeImplement})
 			// Approved hold redesign Step 4: prior activity alone is not a recovery hold.
 			if !errors.Is(secondErr, overload) || agent.calls != 2 || first.checkpoint.Resume != "fresh_checkout" {
 				t.Fatalf("verified source did not retry: calls=%d checkpoint=%+v error=%v", agent.calls, first.checkpoint, secondErr)
@@ -1009,46 +1224,86 @@ func TestNativeStartupRecoveryTracksActualProviderTurn(t *testing.T) {
 	}
 }
 
-func TestNativeReworkRefusesSourceLostDuringValidation(t *testing.T) {
+func TestNativeReplacementCheckoutRequiresSelectedStart(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name string
-		lose func(*tracker.NativeRecovery)
+		name  string
+		stale bool
 	}{
-		{"attempt removed", func(r *tracker.NativeRecovery) { r.Attempts = nil }},
-		{"declared attempt unavailable", func(r *tracker.NativeRecovery) { r.SourceAttemptID = "missing" }},
-		{"checkpoint removed", func(r *tracker.NativeRecovery) { r.Attempts[0].Checkpoint = nil }},
+		{name: "selected start commit"},
+		{name: "older reachable commit", stale: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			identity := tracker.NativeExecutionIdentity{Role: "rework", Backend: "codex", Model: "test"}
+			ctx := t.Context()
+			source := initRunnerSourceRepo(t)
+			gitfixture.AddOrigin(t, source, runRunnerGit)
+			older := strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD"))
+			backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{ProcessSource: emptyProcessSource, Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			prior := workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}
+			replacement := prior
+			replacement.Attempt = "attempt_22222222222222222222222222222222"
+			issue := connector.Issue{ID: "wi_example", Identifier: "prj_example#1", State: "In Progress", BranchName: "feature/example"}
+			target := runworkspace.Issue(prior.Project, issue)
+			target.AttemptWorkspace = prior
+			old, err := backend.Create(ctx, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			draft := filepath.Join(old.Path, "README.md")
+			const draftText = "unfinished work\n"
+			if err := os.WriteFile(draft, []byte(draftText), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			oldState, err := backend.RecoveryState(ctx, old, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target.AttemptWorkspace = replacement
+			var existing workspace.Info
+			if test.stale {
+				existing, err = backend.Create(ctx, target)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			runRunnerGit(t, source, "commit", "--allow-empty", "-m", "advance remote default")
+			expected := strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD"))
+			runRunnerGit(t, source, "push", "origin", "main")
+			runRunnerGit(t, source, "checkout", "--detach", older)
+			if test.stale {
+				state, err := backend.RecoveryState(ctx, existing, target)
+				if err != nil || state.HeadSHA != older || !state.DiffStat.IsEmpty() || state.UnpushedCommits != 0 {
+					t.Fatalf("stale checkout is not clean and reachable: state=%+v err=%v", state, err)
+				}
+			}
+			released := time.Now()
 			execution := &testExecution{recovery: tracker.NativeRecovery{
-				Lease: tracker.NativeLease{MachineID: "owner", PolicyID: "policy"},
+				Lease: tracker.NativeLease{ID: "current-lease", MachineID: "machine"}, SourceAttemptID: prior.Attempt,
 				Attempts: []tracker.NativeAttempt{{
-					NativeRunData: tracker.NativeRunData{AttemptID: "source", MachineID: "owner", PolicyID: "policy", Identity: &identity},
-					Checkpoint:    &tracker.NativeCheckpoint{Resume: "resume_session", WorktreeState: "unpushed", HeadSHA: "recorded-head", WorkspaceDigest: "recorded-digest", ExternalEffect: "none", EffectState: "none"},
+					NativeRunData: tracker.NativeRunData{AttemptID: prior.Attempt, LeaseID: "prior-lease", MachineID: "machine"},
+					Status:        "succeeded", ClaimReleasedAt: &released,
+					Checkpoint: &tracker.NativeCheckpoint{
+						Storage: "local_only", Availability: "available", WorktreeState: "dirty", Resume: "fresh_checkout",
+						HeadSHA: oldState.HeadSHA, WorkspaceDigest: oldState.WorkspaceFingerprint, ExternalEffect: "none", EffectState: "none",
+					},
 				}},
 			}}
-			local := workspace.RecoveryState{HeadSHA: "published-head", WorkspaceFingerprint: "published-digest"}
-			if _, reason := nativeRecoveryAction(execution.recovery, &local, false, store.AgentResumeState{}, identity, false, nil); reason != "local_checkpoint_changed" {
-				t.Fatalf("fixture did not require rework verification: %s", reason)
+			agent := &releaseDeliveryAgent{}
+			cfg := config.Config{}
+			cfg.Tracker.Kind = config.TrackerHubNative
+			r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, ProjectID: prior.Project, Workflow: config.Workflow{Config: cfg, Prompt: "Complete the issue"}, Store: newNativeSessionOwner(policy.Descriptor{}).client(replacement.Attempt), Workspace: backend, AgentBackend: agent, Logger: slog.New(slog.DiscardHandler)})
+			if err != nil {
+				t.Fatal(err)
 			}
-			validated := false
-			execution.onValidate = func() {
-				validated = true
-				test.lose(&execution.recovery)
+			result, err := r.Run(ctx, RunRequest{ProjectID: prior.Project, Execution: execution, Issue: issue, Mode: RunModeImplement, AttemptWorkspace: replacement})
+			if got := gitfixture.ReadFile(t, draft); got != draftText {
+				t.Fatalf("prior dirty checkout changed: %q", got)
 			}
-			verified := false
-			source := &resumedExecutionWorkspace{afterVerification: func() { verified = true }}
-			r := &Runner{}
-			state, err := r.nativeResume(t.Context(), RunRequest{Execution: execution}, nil, AgentProcessRequest{}, &local, store.AgentResumeState{}, identity, source, workspace.Info{}, workspace.Issue{NativeRework: true})
-			if !errors.Is(err, ErrNativeRecoveryRequired) {
-				t.Fatalf("missing refreshed source was not refused: %v", err)
-			}
-			if !validated || verified || execution.started || execution.checkpoint != nil || state != (store.AgentResumeState{}) {
-				t.Fatalf("missing source changed execution: validated=%t verified=%t started=%t checkpoint=%+v state=%+v", validated, verified, execution.started, execution.checkpoint, state)
-			}
-			if local.HeadSHA != "published-head" || local.WorkspaceFingerprint != "published-digest" {
-				t.Fatalf("missing source changed local recovery state: %+v", local)
+			if agent.calls != 1 || agent.head != expected || !result.TurnStarted {
+				t.Fatalf("selected replacement did not reach execution: head=%s want=%s calls=%d error=%v", agent.head, expected, agent.calls, err)
 			}
 		})
 	}
@@ -1056,153 +1311,74 @@ func TestNativeReworkRefusesSourceLostDuringValidation(t *testing.T) {
 
 func TestNativeRecoveryDecision(t *testing.T) {
 	t.Parallel()
-	identity := tracker.NativeExecutionIdentity{Role: "plan", Backend: "codex", Model: "test"}
-	current := &workspace.ChangeSource{Version: tracker.ChangeVersion{ID: "current", ChangeVersionInput: tracker.ChangeVersionInput{HeadSHA: "head"}}}
+	identity := tracker.NativeExecutionIdentity{Role: RoleCode, Backend: "codex", Model: "example"}
 	for _, test := range []struct {
-		name    string
-		edit    func(*tracker.NativeRecovery, **workspace.RecoveryState, *bool)
-		action  string
-		reason  string
-		current *workspace.ChangeSource
+		name                   string
+		change                 func(*tracker.NativeRecovery, **workspace.RecoveryState, *string, *bool)
+		wantAction, wantReason string
 	}{
-		{"verified session", func(*tracker.NativeRecovery, **workspace.RecoveryState, *bool) {}, "resume_session", "verified_local_session", nil},
-		{"newer clean startup retains source session", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) {
-			r.Attempts = append(r.Attempts, tracker.NativeAttempt{NativeRunData: tracker.NativeRunData{MachineID: "other"}, Checkpoint: &tracker.NativeCheckpoint{Resume: "fresh_checkout", WorktreeState: "clean"}})
-		}, "resume_session", "verified_local_session", nil},
-		{"recorded rework source survives failed plan retry but cannot resume under another role", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) {
-			r.Attempts[0].AttemptID, r.SourceAttemptID = "recorded-rework", "recorded-rework"
-			r.Attempts[0].Status = "interrupted"
-			r.Attempts[0].Checkpoint.WorktreeState = "clean"
-			r.Attempts[0].Identity = &tracker.NativeExecutionIdentity{Role: "rework", Backend: "codex", Model: "test"}
-			r.Attempts = append(r.Attempts, tracker.NativeAttempt{Status: "failed", NativeRunData: tracker.NativeRunData{AttemptID: "failed-plan", Identity: &tracker.NativeExecutionIdentity{Role: "plan", Backend: "codex", Model: "test"}}, Checkpoint: &tracker.NativeCheckpoint{Resume: "fresh_checkout", WorktreeState: "clean"}})
-		}, "fresh_checkout", "session_restart_required", nil},
-		{"clean startup with uncertain publication remains source", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) {
-			r.Attempts = append(r.Attempts, tracker.NativeAttempt{NativeRunData: tracker.NativeRunData{MachineID: "other"}, Checkpoint: &tracker.NativeCheckpoint{Resume: "fresh_checkout", WorktreeState: "clean", ExternalEffect: "pr_create", EffectState: "ambiguous"}})
-		}, "fresh_checkout", "publication_reconciliation_required", nil},
-		{"advertised source is missing", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) {
+		{"verified current lease", func(*tracker.NativeRecovery, **workspace.RecoveryState, *string, *bool) {}, "resume_session", "verified_local_session"},
+		{"replacement gets a fresh session despite reused machine identity", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *string, _ *bool) {
+			r.Lease.ID, r.Lease.FencingToken = "replacement", 3
+		}, "fresh_checkout", "checkpoint_unavailable"},
+		{"dirty checkpoint on a dead runner", func(r *tracker.NativeRecovery, local **workspace.RecoveryState, _ *string, _ *bool) {
+			r.Lease.MachineID, *local = "replacement", nil
+		}, "fresh_checkout", "checkpoint_unavailable"},
+		{"same lease different checkout", func(_ *tracker.NativeRecovery, _ **workspace.RecoveryState, checkout *string, _ *bool) {
+			*checkout = "different-attempt"
+		}, "fresh_checkout", "checkpoint_unavailable"},
+		{"same lease different fence", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *string, _ *bool) {
+			r.Lease.FencingToken++
+		}, "fresh_checkout", "checkpoint_unavailable"},
+		{"corrupt workspace digest", func(_ *tracker.NativeRecovery, local **workspace.RecoveryState, _ *string, _ *bool) {
+			(*local).WorkspaceFingerprint = "unexpected"
+		}, "fresh_checkout", "local_checkpoint_changed"},
+		{"released checkout digest still matches", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *string, _ *bool) {
+			r.Attempts[0].ClaimReleasedAt = new(time.Now())
+		}, "fresh_checkout", "checkpoint_unavailable"},
+		{"interrupted provider session is absent", func(_ *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *string, available *bool) {
+			*available = false
+		}, "fresh_checkout", "session_restart_required"},
+		{"dangling checkpoint identifier", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *string, _ *bool) {
 			r.SourceAttemptID = "missing"
 			r.Attempts = nil
-		}, "manual_recovery", "checkpoint_unavailable", nil},
-		{"first run", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) { r.Attempts = nil }, "fresh_checkout", "no_prior_attempt", nil},
-		{"missing checkpoint", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) { r.Attempts[0].Checkpoint = nil }, "fresh_checkout", "checkpoint_missing", nil},
-		{"machine lost with dirty work", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) { r.Lease.MachineID = "other" }, "fresh_checkout", "checkpoint_unavailable", nil},
-		{"local workspace missing", func(_ *tracker.NativeRecovery, local **workspace.RecoveryState, _ *bool) { *local = nil }, "fresh_checkout", "checkpoint_unavailable", nil},
-		{"dirty checkpoint replaced", func(_ *tracker.NativeRecovery, local **workspace.RecoveryState, _ *bool) {
-			(*local).WorkspaceFingerprint = "different"
-		}, "manual_recovery", "local_checkpoint_changed", nil},
-		{"inaccessible checkpoint", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) {
-			r.Attempts[0].Checkpoint.Availability = "inaccessible"
-		}, "manual_recovery", "checkpoint_unavailable", nil},
-		{"customer receipt unverified", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) {
+		}, "fresh_checkout", "checkpoint_unavailable"},
+		{"missing checkpoint", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *string, _ *bool) {
+			r.Attempts[0].Checkpoint = nil
+		}, "fresh_checkout", "checkpoint_missing"},
+		{"unavailable checkpoint", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *string, _ *bool) {
+			r.Attempts[0].Checkpoint.Availability = "missing"
+		}, "fresh_checkout", "checkpoint_unavailable"},
+		{"unsupported customer storage", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *string, _ *bool) {
 			r.Attempts[0].Checkpoint.Storage = "customer_store"
-		}, "manual_recovery", "checkpoint_unavailable", nil},
-		{"clean inaccessible checkpoint", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) {
-			r.Attempts[0].Checkpoint.Availability = "missing"
-			r.Attempts[0].Checkpoint.WorktreeState = "clean"
-		}, "fresh_checkout", "checkpoint_unavailable", nil},
-		{"provider session missing", func(_ *tracker.NativeRecovery, _ **workspace.RecoveryState, available *bool) { *available = false }, "fresh_checkout", "session_restart_required", nil},
-		{"interrupted session missing", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, available *bool) {
-			r.Attempts[0].Status = "interrupted"
-			*available = false
-		}, "fresh_checkout", "session_restart_required", nil},
-		{"interrupted clean workspace and session missing", func(r *tracker.NativeRecovery, local **workspace.RecoveryState, available *bool) {
-			r.Attempts[0].Status = "interrupted"
-			r.Attempts[0].Checkpoint.WorktreeState = "clean"
-			*local, *available = nil, false
-		}, "fresh_checkout", "session_restart_required", nil},
-		{"interrupted provider activity without session identity", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, available *bool) {
-			r.Attempts[0].Status = "interrupted"
-			r.Attempts[0].Checkpoint.ExternalEffect, r.Attempts[0].Checkpoint.EffectState = "provider_turn", "pending"
-			*available = false
-		}, "manual_recovery", "session_restart_required", nil},
-		{"policy changed", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) {
-			r.Lease.PolicyID = "new-policy"
-			r.Attempts[0].Status = "interrupted"
-		}, "resume_session", "verified_local_session", nil},
-		{"backend changed", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) {
-			r.Attempts[0].Identity = &tracker.NativeExecutionIdentity{Role: "implement", Backend: "claude", Model: "test"}
-		}, "fresh_checkout", "session_restart_required", nil},
-		{"push ambiguity", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) {
-			r.Attempts[0].Checkpoint.ExternalEffect = "git_push"
-			r.Attempts[0].Checkpoint.EffectState = "ambiguous"
-		}, "fresh_checkout", "publication_reconciliation_required", nil},
-		{"PR pending", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) {
-			r.Attempts[0].Checkpoint.ExternalEffect = "pr_create"
-			r.Attempts[0].Checkpoint.EffectState = "pending"
-		}, "fresh_checkout", "publication_reconciliation_required", nil},
-		{"manual checkpoint", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) {
-			r.Attempts[0].Checkpoint.Resume = "manual_recovery"
-		}, "fresh_checkout", "session_restart_required", nil},
-		{"git checkpoint restores on another runner", func(r *tracker.NativeRecovery, local **workspace.RecoveryState, _ *bool) {
-			r.Lease.MachineID = "other"
-			remoteCheckpoint(r.Attempts[0].Checkpoint)
-			(*local).HeadSHA, (*local).WorkspaceFingerprint = "restored", "restored-digest"
-		}, "fresh_checkout", "session_restart_required", nil},
-		{"git checkpoint resumes a session its runner still has", func(r *tracker.NativeRecovery, local **workspace.RecoveryState, _ *bool) {
-			remoteCheckpoint(r.Attempts[0].Checkpoint)
-			(*local).WorkspaceFingerprint = "restored-digest"
-		}, "resume_session", "verified_local_session", nil},
-		{"interrupted git checkpoint without its session never blocks", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, available *bool) {
-			r.Attempts[0].Status = "interrupted"
-			r.Attempts[0].Checkpoint.ExternalEffect, r.Attempts[0].Checkpoint.EffectState = "provider_turn", "pending"
-			remoteCheckpoint(r.Attempts[0].Checkpoint)
-			*available = false
-		}, "fresh_checkout", "session_restart_required", nil},
-		{"git checkpoint keeps an uncertain push", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) {
-			remoteCheckpoint(r.Attempts[0].Checkpoint)
+		}, "fresh_checkout", "checkpoint_unavailable"},
+		{"uncertain push survives missing local state and lease loss", func(r *tracker.NativeRecovery, local **workspace.RecoveryState, _ *string, _ *bool) {
+			r.Lease.ID, *local = "replacement", nil
 			r.Attempts[0].Checkpoint.ExternalEffect, r.Attempts[0].Checkpoint.EffectState = "git_push", "ambiguous"
-		}, "fresh_checkout", "publication_reconciliation_required", nil},
-		{"current Change supersedes obsolete unpushed checkpoint", func(*tracker.NativeRecovery, **workspace.RecoveryState, *bool) {}, "fresh_checkout", "session_restart_required", current},
-		{"current Change on original machine", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) {
-			r.Attempts[0].MachineID = "machine"
-		}, "fresh_checkout", "session_restart_required", current},
-		{"current Change with missing obsolete checkpoint", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) {
-			r.Attempts[0].Checkpoint.Availability = "missing"
-		}, "fresh_checkout", "session_restart_required", current},
-		{"current Change with dirty checkpoint", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) {
-			r.Attempts[0].Checkpoint.WorktreeState = "dirty"
-		}, "fresh_checkout", "checkpoint_unavailable", current},
-		{"current Change with dirty local source", func(_ *tracker.NativeRecovery, local **workspace.RecoveryState, _ *bool) {
-			(*local).TrackedPaths = []string{"work.go"}
-		}, "fresh_checkout", "checkpoint_unavailable", current},
-		{"current Change does not match local head", func(_ *tracker.NativeRecovery, local **workspace.RecoveryState, _ *bool) {
-			(*local).HeadSHA = "unrelated"
-		}, "fresh_checkout", "checkpoint_unavailable", current},
-		{"current Change preserves ambiguous push", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) {
-			r.Attempts[0].Checkpoint.ExternalEffect, r.Attempts[0].Checkpoint.EffectState = "git_push", "ambiguous"
-		}, "fresh_checkout", "publication_reconciliation_required", current},
-		{"current Change preserves pending publication", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) {
+		}, "fresh_checkout", "publication_reconciliation_required"},
+		{"PR creation pending", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *string, _ *bool) {
 			r.Attempts[0].Checkpoint.ExternalEffect, r.Attempts[0].Checkpoint.EffectState = "pr_create", "pending"
-		}, "fresh_checkout", "publication_reconciliation_required", current},
-		{"current Change ignores historical manual recovery", func(r *tracker.NativeRecovery, _ **workspace.RecoveryState, _ *bool) {
-			r.Attempts[0].Checkpoint.Resume = "manual_recovery"
-		}, "fresh_checkout", "session_restart_required", current},
+		}, "fresh_checkout", "publication_reconciliation_required"},
 	} {
-		for _, mode := range []RetryMode{"", RetryModeFresh} {
-			t.Run(test.name+"/"+string(mode), func(t *testing.T) {
-				local := &workspace.RecoveryState{HeadSHA: "head", WorkspaceFingerprint: "digest"}
-				available := true
-				recovery := tracker.NativeRecovery{Lease: tracker.NativeLease{MachineID: "machine", PolicyID: "policy"}, Attempts: []tracker.NativeAttempt{{
-					NativeRunData: tracker.NativeRunData{Identity: &identity, MachineID: "machine", PolicyID: "policy"},
-					Checkpoint:    &tracker.NativeCheckpoint{Resume: "resume_session", Availability: "available", Storage: "local_only", WorktreeState: "dirty", HeadSHA: "head", WorkspaceDigest: "digest", ExternalEffect: "none", EffectState: "none"},
-				}}}
-				if test.current != nil {
-					recovery.Attempts[0].MachineID = "other"
-					recovery.Attempts[0].Checkpoint.WorktreeState = "unpushed"
-					recovery.Attempts[0].Checkpoint.HeadSHA = "obsolete"
-					recovery.Attempts[0].Checkpoint.WorkspaceDigest = "obsolete-digest"
-				}
-				test.edit(&recovery, &local, &available)
-				action, reason := nativeRecoveryAction(recovery, local, available, store.AgentResumeState{}, identity, mode == RetryModeFresh, test.current)
-				wantAction, wantReason := test.action, test.reason
-				if mode == RetryModeFresh && (wantAction == "resume_session" || wantReason == "session_restart_required") {
-					wantAction, wantReason = "fresh_checkout", "session_restart_required"
-				}
-				if action != wantAction || reason != wantReason {
-					t.Fatalf("recovery = %s/%s, want %s/%s", action, reason, wantAction, wantReason)
-				}
-			})
-		}
+		t.Run(test.name, func(t *testing.T) {
+			local := &workspace.RecoveryState{HeadSHA: "head", WorkspaceFingerprint: "digest"}
+			available := true
+			checkout := "attempt"
+			recovery := tracker.NativeRecovery{
+				Lease:           tracker.NativeLease{ID: "lease", FencingToken: 2, MachineID: "machine"},
+				SourceAttemptID: checkout,
+				Attempts: []tracker.NativeAttempt{{
+					NativeRunData: tracker.NativeRunData{AttemptID: checkout, LeaseID: "lease", FencingToken: 2, Identity: &identity, MachineID: "machine"},
+					Status:        "interrupted",
+					Checkpoint:    &tracker.NativeCheckpoint{Resume: "resume_session", Availability: "available", Storage: "local_only", WorktreeState: "dirty", HeadSHA: "head", WorkspaceDigest: "digest"},
+				}},
+			}
+			test.change(&recovery, &local, &checkout, &available)
+			action, reason := nativeRecoveryAction(recovery, local, available, store.AgentResumeState{}, identity, false, nil, checkout)
+			if action != test.wantAction || reason != test.wantReason {
+				t.Fatalf("recovery = %s/%s, want %s/%s", action, reason, test.wantAction, test.wantReason)
+			}
+		})
 	}
 }
 
@@ -1233,7 +1409,7 @@ func TestNativeEpiloguePreservesBeforeCleanup(t *testing.T) {
 				execution.validateErr = ErrExecutionAuthorityUnavailable
 				cancel()
 			}
-			r := &Runner{workspace: backend, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), afterRunTimeout: time.Second}
+			r := &Runner{workspace: backend, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), afterRunTimeout: time.Second, finalizationContext: context.WithTimeoutCause}
 			err := r.afterExecution(ctx, RunRequest{Execution: execution, Issue: connector.Issue{ID: "work"}}, backend, workspace.Info{}, workspace.Issue{}, AgentResume{}, false)
 			if errors.Is(err, ErrExecutionAuthorityUnavailable) != test.lost || backend.retained != test.retained || backend.afterRun != test.after {
 				t.Fatalf("epilogue error=%v retained=%v hook=%v", err, backend.retained, backend.afterRun)
@@ -1269,10 +1445,11 @@ func TestNativeOutagePreservesFailureBudget(t *testing.T) {
 		name            string
 		failure         error
 		parentCancelled bool
+		wantAttempt     int
 	}{
-		{name: "authority unavailable", failure: ErrExecutionAuthorityUnavailable},
-		{name: "ownership stage deadline", failure: errors.Join(ErrWorkspacePreparation, context.DeadlineExceeded)},
-		{name: "genuine parent deadline", failure: errors.Join(ErrWorkspacePreparation, context.DeadlineExceeded), parentCancelled: true},
+		{name: "authority unavailable", failure: ErrExecutionAuthorityUnavailable, wantAttempt: 5},
+		{name: "ownership stage deadline", failure: errors.Join(ErrWorkspacePreparation, context.DeadlineExceeded), wantAttempt: 4},
+		{name: "genuine parent deadline", failure: errors.Join(ErrWorkspacePreparation, context.DeadlineExceeded), parentCancelled: true, wantAttempt: 5},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			supervisor, err := NewSupervisor(executionUnavailableBackend{failure: test.failure}, SupervisorConfig{})
@@ -1285,8 +1462,8 @@ func TestNativeOutagePreservesFailureBudget(t *testing.T) {
 				cancel(context.DeadlineExceeded)
 			}
 			completion := supervisor.Run(ctx, RunRequest{Attempt: 4})
-			if !completion.Retryable || completion.RetryAttempt != 4 || completion.RetryDelay != supervisor.OverloadRetryDelay() {
-				t.Fatalf("outage consumed retry budget: %#v", completion)
+			if !completion.Retryable || completion.RetryAttempt != test.wantAttempt || completion.RetryDelay != supervisor.RetryDelay(5) {
+				t.Fatalf("pre-provider failure did not use machine retry schedule: %#v", completion)
 			}
 			var cause *CancellationCause
 			if errors.As(completion.Err, &cause) != test.parentCancelled {
@@ -1349,6 +1526,60 @@ func TestNativeRecoveryPromptIncludesContext(t *testing.T) {
 			}
 		})
 	}
+	t.Run("retains latest failing validation alongside landing without mutating source", func(t *testing.T) {
+		oversizedOutput := "older-fail-marker"
+		latestOutput := strings.Repeat("z\n", 4<<10) + "gofmt-failure-marker\n"
+		execution := &testExecution{recovery: tracker.NativeRecovery{
+			Issue: tracker.NativeIssue{Title: "Native issue"},
+			Attempts: []tracker.NativeAttempt{
+				{
+					Status: "failed",
+					NativeRunData: tracker.NativeRunData{
+						Runtime: &tracker.NativeRuntimeObservation{
+							Validation: &gate.CommandResult{Command: "make check-landing", ExitCode: 1, Output: oversizedOutput},
+						},
+					},
+				},
+				{
+					Status: "failed",
+					NativeRunData: tracker.NativeRunData{
+						Runtime: &tracker.NativeRuntimeObservation{
+							Landing:    &tracker.NativeLandingReceipt{VersionID: "v2", RefusalKind: "conflict"},
+							Validation: &gate.CommandResult{Command: "make check-landing", ExitCode: 2, Output: latestOutput},
+						},
+					},
+				},
+				{
+					Status: "succeeded",
+					NativeRunData: tracker.NativeRunData{
+						Runtime: &tracker.NativeRuntimeObservation{
+							Validation: &gate.CommandResult{Command: "make check-landing", ExitCode: 0, Output: "passing-marker"},
+						},
+					},
+				},
+			},
+		}}
+		prompt, err := nativeRecoveryPrompt(execution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(prompt) > 16384 {
+			t.Fatalf("recovery prompt = %d bytes, failing validation output was not bounded", len(prompt))
+		}
+		for _, want := range []string{"v2", "conflict", "gofmt-failure-marker", `"exit_code":2`, `"output_truncated":true`} {
+			if !strings.Contains(prompt, want) {
+				t.Errorf("prompt omitted %q", want)
+			}
+		}
+		for _, unwanted := range []string{"older-fail-marker", "passing-marker"} {
+			if strings.Contains(prompt, unwanted) {
+				t.Errorf("prompt unexpectedly retained %q", unwanted)
+			}
+		}
+		if execution.recovery.Attempts[1].Runtime.Validation.Output != latestOutput || execution.recovery.Attempts[1].Runtime.Validation.OutputTruncated {
+			t.Fatal("prompt projection mutated source Runtime.Validation")
+		}
+	})
 }
 
 type nativeExecutionTransport func(*http.Request) (*http.Response, error)
@@ -1358,10 +1589,6 @@ func (f nativeExecutionTransport) RoundTrip(req *http.Request) (*http.Response, 
 }
 
 func TestNativeRunnerPublishesOnlyAfterRecovery(t *testing.T) {
-	if testing.Short() {
-		t.Skip("real-time lifecycle and timeout integration")
-	}
-
 	for _, test := range []struct {
 		name        string
 		blocked     bool
@@ -1379,14 +1606,14 @@ func TestNativeRunnerPublishesOnlyAfterRecovery(t *testing.T) {
 		{name: "first run without worker GitHub access"},
 		{name: "clean foreign plan", interrupted: true, cleanRole: RolePlan},
 		{name: "clean foreign rework", interrupted: true, cleanRole: RoleRework},
-		{name: "effect bearing foreign checkpoint", interrupted: true, cleanRole: RolePlan, effect: true, blocked: true},
-		{name: "dirty foreign checkpoint", interrupted: true, cleanRole: RolePlan, dirty: true, blocked: true},
+		{name: "foreign provider turn starts from verified repository source", interrupted: true, cleanRole: RolePlan, effect: true},
+		{name: "dirty foreign checkpoint", interrupted: true, cleanRole: RolePlan, dirty: true},
 		{name: "lost legacy checkpoint starts fresh", lost: true},
 		{name: "preserved planner checkpoint", local: true},
 		{name: "explicit worker GitHub access", workerAuth: true},
-		{name: "interrupted planner requires resume evidence", local: true, interrupted: true, blocked: true},
+		{name: "interrupted planner without session evidence starts fresh", local: true, interrupted: true},
 		{name: "explicit fresh implementation preserves planner workspace", local: true, interrupted: true, fresh: true},
-		{name: "automatic fresh cannot restart interrupted planner", local: true, interrupted: true, fresh: true, blocked: true, automatic: true},
+		{name: "automatic fresh restarts interrupted planner", local: true, interrupted: true, fresh: true, automatic: true},
 		{name: "explicit fresh restarts from a lost legacy checkpoint", interrupted: true, fresh: true},
 		{name: "explicit fresh cannot replay ambiguous push", local: true, interrupted: true, fresh: true, ambiguous: true, blocked: true},
 	} {
@@ -1468,7 +1695,7 @@ func TestNativeRunnerPublishesOnlyAfterRecovery(t *testing.T) {
 			})}
 			t.Cleanup(func() { http.DefaultClient = originalClient })
 			githubCredentialReads := 0
-			r, err := NewRunner(Dependencies{Workflow: config.Workflow{Config: cfg, Prompt: "Complete the native issue"}, Workspace: backend, AgentBackend: agent, lookupEnv: func(key string) string {
+			r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Store: &fakeSessionStore{resumeErr: store.ErrNotFound}, Workflow: config.Workflow{Config: cfg, Prompt: "Complete the native issue"}, Workspace: backend, AgentBackend: agent, lookupEnv: func(key string) string {
 				if key == "GOFLAGS" || key == "GOMAXPROCS" {
 					return ""
 				}
@@ -1519,8 +1746,8 @@ func TestNativeRunnerPublishesOnlyAfterRecovery(t *testing.T) {
 				t.Fatalf("run error = %v", err)
 			}
 			if test.cleanRole != "" && !test.blocked {
-				if !backend.createIssue.FreshCheckout || backend.createIssue.BaseRef != "recorded-head" || !agentResumeEmpty(agent.request.Resume) {
-					t.Fatalf("clean checkpoint did not restart at recorded head: issue=%+v resume=%+v", backend.createIssue, agent.request.Resume)
+				if backend.createIssue.BaseRef != "" || backend.createIssue.Checkpoint != nil || !agentResumeEmpty(agent.request.Resume) {
+					t.Fatalf("retired checkpoint influenced fresh provider source: issue=%+v resume=%+v", backend.createIssue, agent.request.Resume)
 				}
 			}
 			if test.blocked && execution.started {
@@ -1648,7 +1875,7 @@ func TestNativeEpilogueStageContexts(t *testing.T) {
 		{name: "required PR hook retains configured source and target", publicationHook: true},
 		{name: "SSH publication identity without source iteration", publicationHook: true, remote: true},
 		{name: "SSH publication identity with source iteration", publicationHook: true, remote: true, sourceIteration: true},
-		{name: "slow artifacts", artifactDelay: 2 * time.Second},
+		{name: "slow artifacts", artifactDelay: 2 * time.Second, wantErr: context.DeadlineExceeded},
 		{name: "clean committed source cancelled during artifacts", finalDelay: 2 * time.Second, artifactDelay: 2 * time.Second, clean: true, cancel: true, wantErr: context.Canceled},
 		{name: "genuine parent deadline retains source without success", finalDelay: 2 * time.Second, artifactDelay: 2 * time.Second, parentDeadline: 3 * time.Second, clean: true, wantErr: context.DeadlineExceeded},
 		{name: "artifact failure retains checkpoint", artifactErr: uploadErr, wantErr: uploadErr},
@@ -1687,7 +1914,7 @@ func TestNativeEpilogueStageContexts(t *testing.T) {
 					execution.validateErr = test.authorityErr
 					return errors.Join(ctx.Err(), test.artifactErr)
 				}
-				r := &Runner{workspace: backend, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), afterRunTimeout: time.Second}
+				r := &Runner{workspace: backend, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), afterRunTimeout: time.Second, finalizationContext: context.WithTimeoutCause}
 				issue := workspace.Issue{}
 				request := RunRequest{Execution: execution, Issue: connector.Issue{ID: "work"}, finalizeNativeWork: true}
 				var client *github.Client
@@ -1796,7 +2023,7 @@ func TestNativeWorkUsesBackendBudget(t *testing.T) {
 				if test.configure != nil {
 					test.configure(&cfg)
 				}
-				r, err := NewRunner(Dependencies{Workflow: config.Workflow{Config: cfg}, Workspace: backend, AgentBackend: &fakeCodexClient{}, AfterRunTimeout: 10 * time.Millisecond})
+				r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: cfg}, Workspace: backend, AgentBackend: &fakeCodexClient{}, AfterRunTimeout: 10 * time.Millisecond})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1863,7 +2090,7 @@ func TestArtifactsFinalizeBeforeWorkspaceCleanup(t *testing.T) {
 			if test.failed {
 				execution.failure = errors.New("upload unavailable")
 			}
-			r := &Runner{workspace: backend, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), afterRunTimeout: time.Second}
+			r := &Runner{workspace: backend, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), afterRunTimeout: time.Second, finalizationContext: context.WithTimeoutCause}
 			req := RunRequest{Execution: execution, Issue: connector.Issue{ID: "work"}, validationEvidenceSource: func(context.Context) (tracker.AttemptDiffRequest, bool) {
 				return tracker.AttemptDiffRequest{Files: []tracker.AttemptDiffFile{{Path: ".detent/validation/1/test.png", Status: "added"}}}, test.screenshot
 			}}
@@ -1873,69 +2100,6 @@ func TestArtifactsFinalizeBeforeWorkspaceCleanup(t *testing.T) {
 			}
 			if execution.finalized != test.finalized || backend.afterRun != test.after || (err != nil) != test.failed {
 				t.Fatal("cleanup preceded durable finalization", err, backend.afterRun)
-			}
-		})
-	}
-}
-
-type wipExecutionWorkspace struct {
-	retainedExecutionWorkspace
-	published  bool
-	pushes     int
-	publishErr error
-}
-
-func (w *wipExecutionWorkspace) PushCheckpointRef(ctx context.Context, _ workspace.Info, _ workspace.Issue, previous workspace.CheckpointRef, validate func(context.Context) error) (workspace.CheckpointRef, bool, error) {
-	if err := validate(ctx); err != nil {
-		return previous, false, err
-	}
-	w.pushes++
-	w.published = true
-	if w.publishErr != nil {
-		return previous, false, w.publishErr
-	}
-	return workspace.CheckpointRef{Ref: workspace.CheckpointRefPrefix + "work", CommitSHA: strings.Repeat("c", 40), HeadSHA: strings.Repeat("a", 40), TreeSHA: strings.Repeat("e", 40)}, true, nil
-}
-
-func TestStageEndPushesCheckpointRef(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name       string
-		failed     bool
-		restored   *workspace.CheckpointRef
-		wantCommit string
-	}{
-		{name: "pushed", wantCommit: strings.Repeat("c", 40)},
-		{name: "push failure keeps the job and records local state", failed: true},
-		{name: "push failure keeps the newest recorded checkpoint", failed: true, restored: &workspace.CheckpointRef{Ref: workspace.CheckpointRefPrefix + "work", CommitSHA: strings.Repeat("b", 40), TreeSHA: strings.Repeat("d", 40)}, wantCommit: strings.Repeat("b", 40)},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			backend := &wipExecutionWorkspace{retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{recoveryStates: []workspace.RecoveryState{{TrackedPaths: []string{"work.go"}}}}}}
-			if test.failed {
-				backend.publishErr = errors.New("push unavailable")
-			}
-			execution := &availabilityTestExecution{deadline: time.Now().Add(-time.Second)}
-			ctx, cancel := context.WithCancelCause(t.Context())
-			cancel(context.Canceled)
-			defer cancel(context.Canceled)
-			r := &Runner{workspace: backend, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), afterRunTimeout: time.Second}
-			req := RunRequest{Execution: execution, Issue: connector.Issue{ID: "work"}}
-			req.checkpointRefs = newCheckpointRefs(backend, execution, workspace.Info{}, workspace.Issue{Checkpoint: test.restored}, nil)
-			err := r.afterExecution(ctx, req, backend, workspace.Info{}, workspace.Issue{}, AgentResume{}, true)
-			wantPushes := 1
-			if test.failed {
-				wantPushes = checkpointRefFinalAttempts
-			}
-			if backend.pushes != wantPushes || backend.afterRun || errors.Is(err, backend.publishErr) && backend.publishErr != nil {
-				t.Fatalf("pushes=%d cleaned=%t err=%v", backend.pushes, backend.afterRun, err)
-			}
-			checkpoint := execution.checkpoint
-			if checkpoint == nil || checkpoint.CommitSHA != test.wantCommit || checkpoint.GitRef() != (test.wantCommit != "") {
-				t.Fatalf("final checkpoint = %#v", checkpoint)
-			}
-			if checkpoint.GitRef() && checkpoint.Resume == "manual_recovery" {
-				t.Fatal("a pushed checkpoint still demands manual recovery")
 			}
 		})
 	}
@@ -1959,8 +2123,8 @@ func (e *availabilityTestExecution) Checkpoint(ctx context.Context, checkpoint t
 
 type deadlineRunExecution struct {
 	availabilityTestExecution
-	cancel    context.CancelCauseFunc
-	published *bool
+	cancel   context.CancelCauseFunc
+	retained *bool
 }
 
 func (e *deadlineRunExecution) Guard(ctx context.Context) (context.Context, func(), error) {
@@ -1975,8 +2139,8 @@ func (e *deadlineRunExecution) Finish(ctx context.Context, outcome string) error
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if !*e.published {
-		return errors.New("finish preceded checkpoint ref push")
+	if !*e.retained {
+		return errors.New("finish preceded workspace preservation")
 	}
 	e.finish = outcome
 	return nil
@@ -1994,16 +2158,12 @@ func (b *availabilityStoppingBackend) RunTurn(ctx context.Context, _ AgentTurnRe
 	return AgentTurnResult{}, errors.Join(ctx.Err(), b.err)
 }
 
-func TestRunnerAvailabilityInterruptionFinishesAfterCheckpointRef(t *testing.T) {
-	if testing.Short() {
-		t.Skip("real-time lifecycle and timeout integration")
-	}
-
+func TestRunnerAvailabilityInterruptionFinishesAfterWorkspacePreservation(t *testing.T) {
 	t.Parallel()
-	backend := &wipExecutionWorkspace{retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"}, recoveryStates: []workspace.RecoveryState{{TrackedPaths: []string{"work.go"}}}}}}
-	execution := &deadlineRunExecution{availabilityTestExecution: availabilityTestExecution{deadline: time.Now().Add(-time.Second)}, published: &backend.published}
+	backend := &retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"}, recoveryStates: []workspace.RecoveryState{{TrackedPaths: []string{"work.go"}}}}}
+	execution := &deadlineRunExecution{availabilityTestExecution: availabilityTestExecution{deadline: time.Now().Add(-time.Second)}, retained: &backend.retained}
 	agent := &availabilityStoppingBackend{stop: func() { execution.cancel(context.Canceled) }}
-	r, err := NewRunner(Dependencies{Workflow: config.Workflow{Config: config.Config{}, Prompt: "Complete the native issue"}, Workspace: backend, AgentBackend: agent})
+	r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: config.Config{}, Prompt: "Complete the native issue"}, Workspace: backend, AgentBackend: agent})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2013,8 +2173,8 @@ func TestRunnerAvailabilityInterruptionFinishesAfterCheckpointRef(t *testing.T) 
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("run error = %v", err)
 	}
-	if execution.finish != "interrupted" || !backend.published || !backend.retained || backend.afterRun {
-		t.Fatalf("finish=%s published=%t retained=%t cleaned=%t", execution.finish, backend.published, backend.retained, backend.afterRun)
+	if execution.finish != "interrupted" || !backend.retained || backend.afterRun {
+		t.Fatalf("finish=%s retained=%t cleaned=%t", execution.finish, backend.retained, backend.afterRun)
 	}
 	if !held || !released {
 		t.Fatalf("sleep held=%t released=%t", held, released)
@@ -2053,50 +2213,38 @@ func TestAvailabilityStopPreservesRetryBudget(t *testing.T) {
 }
 
 func TestAvailabilityStopRetainsUnreapedWorkspace(t *testing.T) {
-	if testing.Short() {
-		t.Skip("real-time lifecycle and timeout integration")
-	}
-
-	backend := &wipExecutionWorkspace{retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"}, recoveryStates: []workspace.RecoveryState{{TrackedPaths: []string{"work.go"}}}}}}
-	execution := &deadlineRunExecution{availabilityTestExecution: availabilityTestExecution{deadline: time.Now().Add(-time.Second)}, published: &backend.retained}
+	backend := &retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"}, recoveryStates: []workspace.RecoveryState{{TrackedPaths: []string{"work.go"}}}}}
+	execution := &deadlineRunExecution{availabilityTestExecution: availabilityTestExecution{deadline: time.Now().Add(-time.Second)}, retained: &backend.retained}
 	agent := &availabilityStoppingBackend{stop: func() { execution.cancel(context.Canceled) }, err: ErrWorkerProcessReap}
-	r, err := NewRunner(Dependencies{Workflow: config.Workflow{Config: config.Config{}, Prompt: "Complete the native issue"}, Workspace: backend, AgentBackend: agent})
+	r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: config.Config{}, Prompt: "Complete the native issue"}, Workspace: backend, AgentBackend: agent})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = r.Run(t.Context(), RunRequest{Execution: execution, Issue: connector.Issue{ID: "native", Identifier: "native#1"}, Mode: RunModePlan})
-	if !errors.Is(err, ErrWorkerProcessReap) || !backend.published || !backend.retained || backend.afterRun {
-		t.Fatalf("error=%v published=%t retained=%t cleaned=%t", err, backend.published, backend.retained, backend.afterRun)
+	if !errors.Is(err, ErrWorkerProcessReap) || !backend.retained || backend.afterRun {
+		t.Fatalf("error=%v retained=%t cleaned=%t", err, backend.retained, backend.afterRun)
 	}
-	if checkpoint := execution.checkpoint; checkpoint == nil || !checkpoint.GitRef() || execution.finish != "interrupted" {
+	if checkpoint := execution.checkpoint; checkpoint == nil || checkpoint.Storage != "local_only" || execution.finish != "interrupted" {
 		t.Fatalf("checkpoint=%+v finish=%q", checkpoint, execution.finish)
 	}
 }
 
-func TestAvailabilityStopFinalizesLocalSessionAfterPushFailure(t *testing.T) {
-	if testing.Short() {
-		t.Skip("real-time lifecycle and timeout integration")
-	}
-
-	backend := &wipExecutionWorkspace{retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"}, recoveryStates: []workspace.RecoveryState{{TrackedPaths: []string{"work.go"}}}}}, publishErr: errors.New("push unavailable")}
-	execution := &deadlineRunExecution{availabilityTestExecution: availabilityTestExecution{deadline: time.Now().Add(-time.Second)}, published: &backend.published}
+func TestAvailabilityStopFinalizesLocalSession(t *testing.T) {
+	backend := &retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"}, recoveryStates: []workspace.RecoveryState{{TrackedPaths: []string{"work.go"}}}}}
+	execution := &deadlineRunExecution{availabilityTestExecution: availabilityTestExecution{deadline: time.Now().Add(-time.Second)}, retained: &backend.retained}
 	agent := &availabilityStoppingBackend{stop: func() { execution.cancel(context.Canceled) }}
 	sessionStore := &fakeSessionStore{sessionID: 3169}
-	r, err := NewRunner(Dependencies{Workflow: config.Workflow{Config: config.Config{}, Prompt: "Complete the native issue"}, Workspace: backend, AgentBackend: agent, Store: sessionStore})
+	r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: config.Config{}, Prompt: "Complete the native issue"}, Workspace: backend, AgentBackend: agent, Store: sessionStore})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = r.Run(t.Context(), RunRequest{Execution: execution, Issue: connector.Issue{ID: "native", Identifier: "native#1"}, Mode: RunModePlan})
-	if errors.Is(err, backend.publishErr) || backend.pushes == 0 || sessionStore.finishCalls != 1 || sessionStore.usageCalls != 1 || execution.finish != "interrupted" {
+	if !errors.Is(err, context.Canceled) || sessionStore.finishCalls != 1 || sessionStore.usageCalls != 1 || execution.finish != "interrupted" {
 		t.Fatalf("error=%v session finishes=%d usage=%d outcome=%s", err, sessionStore.finishCalls, sessionStore.usageCalls, execution.finish)
 	}
 }
 
 func TestValidationEvidenceUsesCurrentAttemptDiff(t *testing.T) {
-	if testing.Short() {
-		t.Skip("git subprocess integration")
-	}
-
 	t.Parallel()
 	directory := t.TempDir()
 	validation := filepath.Join(directory, ".detent", "validation")
@@ -2113,7 +2261,13 @@ func TestValidationEvidenceUsesCurrentAttemptDiff(t *testing.T) {
 			t.Fatalf("fixture Git: %v %s", err, output)
 		}
 	}
-	r := &Runner{logger: slog.New(slog.NewTextHandler(io.Discard, nil)), afterRunTimeout: time.Second}
+	r := &Runner{
+		logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		afterRunTimeout: defaultAfterRunTimeout,
+		finalizationContext: func(ctx context.Context, _ time.Duration, _ error) (context.Context, context.CancelFunc) {
+			return context.WithCancel(testenv.WaitContext(t, ctx))
+		},
+	}
 	source := r.attemptDiffSource(t.Context(), workspace.Info{Path: directory}, workspace.Issue{})
 	diff, available := source(t.Context())
 	if !available {
@@ -2287,7 +2441,7 @@ func TestNativeRecoveryWipeDerivedHold(t *testing.T) {
 		wantReason   string
 	}{
 		{"verified source", "available", "none", "fresh_checkout", "session_restart_required"},
-		{"unavailable source", "inaccessible", "none", "manual_recovery", "checkpoint_unavailable"},
+		{"unavailable source", "inaccessible", "none", "fresh_checkout", "checkpoint_unavailable"},
 		{"uncertain push", "available", "git_push", "fresh_checkout", "publication_reconciliation_required"},
 		{"uncertain PR", "available", "pr_create", "fresh_checkout", "publication_reconciliation_required"},
 	} {
@@ -2299,11 +2453,839 @@ func TestNativeRecoveryWipeDerivedHold(t *testing.T) {
 				}
 				recovery := tracker.NativeRecovery{SourceAttemptID: "source", Lease: tracker.NativeLease{MachineID: "runner"}, Attempts: []tracker.NativeAttempt{{NativeRunData: tracker.NativeRunData{AttemptID: "source", MachineID: "runner"}, Checkpoint: checkpoint}}}
 				local := &workspace.RecoveryState{HeadSHA: "head", WorkspaceFingerprint: "digest"}
-				action, reason := nativeRecoveryAction(recovery, local, false, store.AgentResumeState{}, tracker.NativeExecutionIdentity{Role: RoleCode}, false, nil)
+				action, reason := nativeRecoveryAction(recovery, local, false, store.AgentResumeState{}, tracker.NativeExecutionIdentity{Role: RoleCode}, false, nil, "")
 				if action != test.wantAction || reason != test.wantReason {
 					t.Fatalf("resume=%s: decision=%s/%s, want %s/%s", resume, action, reason, test.wantAction, test.wantReason)
 				}
 			}
 		})
+	}
+}
+
+func newTestConversationRun(session ConversationSession) *conversationRun {
+	return conversation.NewRun[AgentAttachment](session, nil, connector.Issue{}, attachmentDataBlock, cooperativeStopError)
+}
+
+// conversationAgentBackend is a live backend that consumes one control from
+// the turn's command queue, asks one question and streams a short turn.
+type conversationAgentBackend struct {
+	mu            sync.Mutex
+	requests      []AgentTurnRequest
+	consumed      []AgentControl
+	inputErr      error
+	turnErr       error
+	beforeTurnErr error
+	tokenUsage    []AgentTokenUsage
+}
+
+func (*conversationAgentBackend) SupportsLiveControl() bool { return true }
+
+func (*conversationAgentBackend) ListModels(context.Context, AgentProcessRequest) ([]AgentModel, error) {
+	return []AgentModel{{ID: "example-model", Model: "example-model", SupportedReasoningEfforts: []string{"low", "medium", "high"}}}, nil
+}
+
+func (*conversationAgentBackend) VerifyResume(context.Context, AgentProcessRequest, AgentResume) error {
+	return nil
+}
+
+func (b *conversationAgentBackend) RunTurn(_ context.Context, req AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
+	if req.TextOnly {
+		return AgentTurnResult{}, onUpdate(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: `{"outcome":"unknown","reason":"fake decision"}`})
+	}
+
+	b.mu.Lock()
+	b.requests = append(b.requests, req)
+	b.mu.Unlock()
+	if b.beforeTurnErr != nil {
+		return AgentTurnResult{}, b.beforeTurnErr
+	}
+	if err := onUpdate(AgentUpdate{Type: AgentUpdateTurnStarted, ThreadID: "thread-1", TurnID: "turn-1"}); err != nil {
+		return AgentTurnResult{}, err
+	}
+	if req.ConversationControl != nil {
+		select {
+		case command := <-req.ConversationControl.Commands:
+			b.mu.Lock()
+			b.consumed = append(b.consumed, command)
+			b.mu.Unlock()
+			command.Reply <- nil
+		default:
+		}
+		if req.ConversationControl.InputRequested != nil {
+			b.inputErr = req.ConversationControl.InputRequested(AgentInputRequest{ID: "req-1", ThreadID: "thread-1", TurnID: "turn-1", Questions: json.RawMessage(`[{"id":"color","header":"Color","question":"Which color?","options":[{"label":"Blue","description":"calm"}],"isOther":true}]`)})
+		}
+	}
+	for _, tokens := range b.tokenUsage {
+		if err := onUpdate(AgentUpdate{Type: AgentUpdateTokenUsage, ThreadID: "thread-1", TurnID: "turn-1", Tokens: tokens}); err != nil {
+			return AgentTurnResult{}, err
+		}
+	}
+	for _, update := range []AgentUpdate{
+		{Type: AgentUpdateMessageDelta, ThreadID: "thread-1", TurnID: "turn-1", ItemID: "item-1", Delta: "Hello"},
+		{Type: AgentUpdateMessageDelta, ThreadID: "thread-1", TurnID: "turn-1", ItemID: "item-1", Delta: " there"},
+		{Type: AgentUpdateToolStarted, ThreadID: "thread-1", TurnID: "turn-1", ItemID: "tool-1", Tool: "shell", Command: "go test ./...", Delta: "go test ./..."},
+		{Type: AgentUpdateToolCompleted, ThreadID: "thread-1", TurnID: "turn-1", ItemID: "tool-1", Tool: "shell", Command: "go test ./...", Status: "completed", Delta: "ok"},
+		{Type: AgentUpdateTurnCompleted, ThreadID: "thread-1", TurnID: "turn-1", Status: "completed"},
+	} {
+		if err := onUpdate(update); err != nil {
+			return AgentTurnResult{}, err
+		}
+	}
+	return AgentTurnResult{ThreadID: "thread-1", TurnID: "turn-1"}, b.turnErr
+}
+
+// conversationTestExecution adds conversation binding to testExecution.
+type conversationTestExecution struct {
+	testExecution
+	bindErr          error
+	legacyBinding    bool
+	boundBeforeStart bool
+	session          *fakeConversationSession
+	capabilities     ConversationCapabilities
+	bound            bool
+	resumeThread     string
+}
+
+func (e *conversationTestExecution) SupportsPreStartConversationBinding(context.Context) (bool, error) {
+	return !e.legacyBinding, nil
+}
+
+func (e *conversationTestExecution) BindConversation(_ context.Context, capabilities ConversationCapabilities, resumeThreadID string) (ConversationSession, error) {
+	e.bound = true
+	e.boundBeforeStart = !e.started
+	if e.legacyBinding && !e.started {
+		return nil, ErrStaleConversationControl
+	}
+	e.capabilities = capabilities
+	e.resumeThread = resumeThreadID
+	if e.bindErr != nil {
+		return nil, e.bindErr
+	}
+	return e.session, nil
+}
+
+type fakeConversationSession struct {
+	continuation       bool
+	pendingAttachments []AgentAttachment
+	mu                 sync.Mutex
+	commands           chan AgentControl
+	pending            string
+	pendingKeys        []string
+	resume             string
+	preferences        ConversationPreferences
+	thread             string
+	turn               string
+	events             []ConversationTurnEvent
+	lastStatus         string
+	resumeMode         string
+	controls           int
+	finished           int
+	closed             bool
+	outcome            string
+	closeErr           error
+}
+
+func newFakeConversationSession() *fakeConversationSession {
+	return &fakeConversationSession{commands: make(chan AgentControl, 4)}
+}
+
+func (s *fakeConversationSession) Continuation() bool { return s.continuation }
+
+func (*fakeConversationSession) ConversationID() string              { return "conv_1" }
+func (s *fakeConversationSession) ResumeThreadID() string            { return s.resume }
+func (s *fakeConversationSession) PendingPrompt() (string, []string) { return s.pending, s.pendingKeys }
+
+func (s *fakeConversationSession) PendingAttachments() []AgentAttachment { return s.pendingAttachments }
+
+func (s *fakeConversationSession) Preferences() ConversationPreferences { return s.preferences }
+
+func (s *fakeConversationSession) ResumeMode() string { return s.resumeMode }
+
+func (s *fakeConversationSession) LastTurnStatus() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastStatus
+}
+
+func (s *fakeConversationSession) Control(turn ConversationTurnHooks) *AgentConversationControl {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.controls++
+	return &AgentConversationControl{Commands: s.commands, InputRequested: turn.InputRequested, QuestionTimeout: turn.QuestionTimeout}
+}
+
+func (s *fakeConversationSession) FinishTurn() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.finished++
+}
+
+func (s *fakeConversationSession) Report(_ context.Context, events []ConversationTurnEvent) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New("session closed")
+	}
+	for _, event := range events {
+		switch event.Type {
+		case ConversationEventTurnStarted:
+			s.thread, s.turn = event.ThreadID, event.TurnID
+		case ConversationEventTurnCompleted:
+			s.lastStatus = event.Status
+		}
+	}
+	s.events = append(s.events, events...)
+	return nil
+}
+
+func (s *fakeConversationSession) Close(_ context.Context, outcome string, err error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	s.outcome = outcome
+	s.closeErr = err
+	return nil
+}
+
+func (s *fakeConversationSession) eventTypes() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	types := make([]string, 0, len(s.events))
+	for _, event := range s.events {
+		label := event.Type
+		if event.Key != "" {
+			label += ":" + event.Key + ":" + event.Status
+		}
+		types = append(types, label)
+	}
+	return types
+}
+
+func newConversationRunner(t *testing.T, agent AgentBackend) *Runner {
+	t.Helper()
+	backend := &retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"}}}
+	r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: config.Config{}, Prompt: "Complete the native issue"}, Workspace: backend, AgentBackend: agent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func prepareConversationResume(t *testing.T, r *Runner, execution *conversationTestExecution, thread string) {
+	t.Helper()
+	workflow, _, _, _ := r.runtimeSnapshot()
+	workflow.Config.Agents.Routes = []config.AgentRoute{{Name: "default", Role: RolePlan, Backend: "codex", Model: "example-model", Default: true}}
+	if err := r.UpdateWorkflowChecked(workflow); err != nil {
+		t.Fatal(err)
+	}
+	r.store = &fakeSessionStore{sessionID: 2, resumeState: store.AgentResumeState{DetentSessionID: 1, ProviderThreadID: thread}}
+	r.workspace.(*retainedExecutionWorkspace).recoveryStates = []workspace.RecoveryState{{HeadSHA: "actual-head", WorkspaceFingerprint: "actual-digest"}}
+	execution.recovery = tracker.NativeRecovery{
+		Lease: tracker.NativeLease{MachineID: "runner"},
+		Attempts: []tracker.NativeAttempt{{
+			Status: "failed",
+			NativeRunData: tracker.NativeRunData{
+				MachineID: "runner",
+				Identity:  &tracker.NativeExecutionIdentity{Role: RolePlan, Backend: "codex", Model: "example-model"},
+				Runtime:   &tracker.NativeRuntimeObservation{LocalAttemptID: 1},
+			},
+			Checkpoint: &tracker.NativeCheckpoint{Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "clean", HeadSHA: "actual-head", WorkspaceDigest: "actual-digest"},
+		}},
+	}
+}
+
+func TestRunConversationBindFailure(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name string
+		err  error
+	}{
+		{"no conversation", ErrNoConversation},
+		{"stale execution", ErrStaleConversationControl},
+		{"permission denied", errors.New("permission denied")},
+		{"transport failure", errors.New("hub unavailable")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			agent := &conversationAgentBackend{}
+			execution := &conversationTestExecution{bindErr: test.err}
+			r := newConversationRunner(t, agent)
+			result, err := r.Run(t.Context(), RunRequest{Execution: execution, Issue: connector.Issue{ID: "native", Identifier: "native#1"}, Mode: RunModePlan})
+			if !errors.Is(test.err, ErrNoConversation) {
+				if !errors.Is(err, test.err) || len(agent.requests) != 0 {
+					t.Fatalf("bind failure launched provider: requests=%d error=%v", len(agent.requests), err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("run error = %v", err)
+			}
+			if result.FinalState != FinalStateCompleted || !execution.bound || execution.finish != "succeeded" {
+				t.Fatalf("run without a conversation = %#v execution %#v", result, execution)
+			}
+			if len(agent.requests) != 1 || agent.requests[0].ConversationControl != nil {
+				t.Fatalf("turn acquired a control without a session: %#v", agent.requests)
+			}
+		})
+	}
+}
+
+func TestRunBindsConversationAndReportsTurn(t *testing.T) {
+	t.Parallel()
+	firstUsage := AgentTokenUsage{
+		ThreadTotal: &AgentTokenCounts{InputTokens: 1000, CachedInputTokens: 800, OutputTokens: 100, ReasoningOutputTokens: 50, TotalTokens: 1100},
+		Last:        &AgentTokenCounts{InputTokens: 100, CachedInputTokens: 80, OutputTokens: 10, ReasoningOutputTokens: 5, TotalTokens: 110},
+	}
+	laterUsage := AgentTokenUsage{
+		ThreadTotal: &AgentTokenCounts{InputTokens: 1200, CachedInputTokens: 900, OutputTokens: 130, ReasoningOutputTokens: 60, TotalTokens: 1330},
+		Last:        &AgentTokenCounts{InputTokens: 200, CachedInputTokens: 100, OutputTokens: 30, ReasoningOutputTokens: 10, TotalTokens: 230},
+	}
+	agent := &conversationAgentBackend{tokenUsage: []AgentTokenUsage{firstUsage, firstUsage, laterUsage, laterUsage}}
+	session := newFakeConversationSession()
+	session.pending = "Please also update the docs."
+	session.pendingKeys = []string{"k1", "k2"}
+	session.resume = "thread-resume"
+	session.commands <- AgentControl{Kind: AgentControlMessage, ThreadID: "thread-1", TurnID: "turn-1", MessageID: "msg_1", Text: "steer", Check: func(context.Context) error { return nil }, Reply: make(chan error, 1)}
+	execution := &conversationTestExecution{session: session}
+	r := newConversationRunner(t, agent)
+	prepareConversationResume(t, r, execution, session.resume)
+	var reported []AgentTokenCounts
+	result, err := r.Run(t.Context(), RunRequest{
+		Execution: execution,
+		Issue:     connector.Issue{ID: "native", Identifier: "native#1"},
+		Mode:      RunModePlan,
+		OnUsageUpdate: func(update UsageUpdate) error {
+			if update.LastEvent == string(AgentUpdateTokenUsage) {
+				reported = append(reported, AgentTokenCounts{
+					InputTokens:           update.Tokens.InputTokens,
+					CachedInputTokens:     update.Tokens.CachedInputTokens,
+					OutputTokens:          update.Tokens.OutputTokens,
+					ReasoningOutputTokens: update.Tokens.ReasoningOutputTokens,
+					TotalTokens:           update.Tokens.TotalTokens,
+				})
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("run error = %v", err)
+	}
+	if result.FinalState != FinalStateCompleted {
+		t.Fatalf("final state = %s", result.FinalState)
+	}
+	firstDelta := *firstUsage.Last
+	laterDelta := AgentTokenCounts{InputTokens: 300, CachedInputTokens: 180, OutputTokens: 40, ReasoningOutputTokens: 15, TotalTokens: 340}
+	if want := []AgentTokenCounts{firstDelta, firstDelta, laterDelta, laterDelta}; !slices.Equal(reported, want) {
+		t.Fatalf("canonical resume usage updates = %#v, want attempt deltas %#v without prior thread history or replay accumulation", reported, want)
+	}
+	if result.Tokens.TotalTokens != laterDelta.TotalTokens || result.Tokens.Last == nil || *result.Tokens.Last != *laterUsage.Last {
+		t.Fatalf("canonical resume result = %#v, want attempt total %d with unchanged last-call usage", result.Tokens, laterDelta.TotalTokens)
+	}
+	if execution.resumeThread != session.resume {
+		t.Fatalf("initial resume thread = %q, want verified native thread %q", execution.resumeThread, session.resume)
+	}
+	if !execution.capabilities.Steer || !execution.capabilities.Interrupt || !execution.capabilities.Answer {
+		t.Fatalf("capabilities = %#v", execution.capabilities)
+	}
+	if len(agent.requests) != 1 {
+		t.Fatalf("turns = %d", len(agent.requests))
+	}
+	request := agent.requests[0]
+	if request.ConversationControl == nil || session.controls != 1 {
+		t.Fatal("turn did not receive the conversation control")
+	}
+	if request.Resume.ThreadID != "thread-resume" {
+		t.Fatalf("resume thread = %q, want the conversation thread", request.Resume.ThreadID)
+	}
+	// Instructions come first: the workflow prompt leads and the queued
+	// messages follow it as a delimited data section.
+	pending := strings.Index(request.Prompt, "Please also update the docs.")
+	workflow := strings.Index(request.Prompt, "Complete the native issue")
+	if workflow != 0 || pending < workflow {
+		t.Fatalf("pending prompt was not appended after the instructions: %q", request.Prompt)
+	}
+	if len(agent.consumed) != 1 || agent.consumed[0].MessageID != "msg_1" {
+		t.Fatalf("consumed controls = %#v", agent.consumed)
+	}
+	if agent.inputErr != nil {
+		t.Fatalf("question hook = %v", agent.inputErr)
+	}
+	want := []string{
+		"turn_started", "control_result:k1:delivered", "control_result:k2:delivered",
+		"question_opened", "delta", "delta", "item", "item", "turn_completed",
+	}
+	if got := session.eventTypes(); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("turn events = %v, want %v", got, want)
+	}
+	var question ConversationTurnEvent
+	for _, event := range session.events {
+		if event.Type == ConversationEventQuestionOpened {
+			question = event
+		}
+	}
+	var prompts []map[string]any
+	if err := json.Unmarshal(question.Prompts, &prompts); err != nil {
+		t.Fatalf("decode prompts: %v", err)
+	}
+	if question.RequestID != "req-1" || question.TurnID != "turn-1" || len(prompts) != 1 || prompts[0]["id"] != "color" || prompts[0]["free_text"] != true {
+		t.Fatalf("question_opened = %#v prompts %#v", question, prompts)
+	}
+	events := session.events
+	if events[0].ThreadID != "thread-1" || events[0].TurnID != "turn-1" {
+		t.Fatalf("turn_started = %#v", events[0])
+	}
+	if delta := events[4]; delta.ProviderItemID != "item-1" || delta.Text != "Hello" {
+		t.Fatalf("delta = %#v", delta)
+	}
+	if item := events[6]; item.Kind != ConversationItemTool || item.ProviderItemID != "tool-1" || !strings.Contains(item.Summary, "go test") {
+		t.Fatalf("item = %#v", item)
+	}
+	if completed := events[8]; completed.TurnID != "turn-1" || completed.Status != ConversationTurnCompleted {
+		t.Fatalf("turn_completed = %#v", completed)
+	}
+	if session.finished != 1 || !session.closed || session.outcome != ConversationOutcomeSucceeded || session.closeErr != nil {
+		t.Fatalf("session lifecycle: finished %d closed %v outcome %q err %v", session.finished, session.closed, session.outcome, session.closeErr)
+	}
+	if execution.finish != "succeeded" {
+		t.Fatalf("execution finish = %q", execution.finish)
+	}
+}
+
+func TestConversationStartupRetainsBoundProviderIdentity(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name     string
+		thread   string
+		verified bool
+	}{
+		{name: "no bound thread"},
+		{name: "unverified bound thread", thread: "bound-thread"},
+		{name: "verified bound thread", thread: "bound-thread", verified: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			startupErr := errors.New("provider startup failed before updates")
+			agent := &conversationAgentBackend{beforeTurnErr: startupErr}
+			session := newFakeConversationSession()
+			session.resume = test.thread
+			execution := &conversationTestExecution{session: session}
+			r := newConversationRunner(t, agent)
+			r.workspace.(*retainedExecutionWorkspace).recoveryStates = []workspace.RecoveryState{{HeadSHA: "actual-head", WorkspaceFingerprint: "actual-digest"}}
+			if test.verified {
+				prepareConversationResume(t, r, execution, test.thread)
+			}
+			result, err := r.Run(t.Context(), RunRequest{Execution: execution, Issue: connector.Issue{ID: "native", Identifier: "native#1"}, Mode: RunModePlan})
+			want := "fresh_checkout"
+			wantThread := ""
+			if test.verified {
+				want = "resume_session"
+				wantThread = test.thread
+			}
+			if !errors.Is(err, startupErr) || !execution.bound || len(agent.requests) != 1 || agent.requests[0].Resume.ThreadID != wantThread || execution.checkpoint == nil || execution.checkpoint.Resume != want || execution.checkpoint.HeadSHA != "actual-head" || execution.checkpoint.WorkspaceDigest != "actual-digest" || result.NativeChange != nil || result.TurnCount != 0 {
+				t.Fatalf("startup identity: error=%v requests=%d checkpoint=%+v turns=%d", err, len(agent.requests), execution.checkpoint, result.TurnCount)
+			}
+		})
+	}
+}
+
+// conversationStatusBackend reports one turn whose completion status is
+// scripted, and returns without an error: the provider considers the run
+// finished even when the turn itself was interrupted or failed.
+type conversationStatusBackend struct {
+	mu            sync.Mutex
+	status        string
+	omitCompleted bool
+	turnErr       error
+	requests      []AgentTurnRequest
+}
+
+func (*conversationStatusBackend) SupportsLiveControl() bool { return true }
+
+func (b *conversationStatusBackend) RunTurn(_ context.Context, req AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
+	b.mu.Lock()
+	b.requests = append(b.requests, req)
+	b.mu.Unlock()
+	updates := []AgentUpdate{
+		{Type: AgentUpdateTurnStarted, ThreadID: "thread-s", TurnID: "turn-s"},
+		{Type: AgentUpdateMessageDelta, ThreadID: "thread-s", TurnID: "turn-s", ItemID: "item-1", Delta: "Stopped."},
+	}
+	if !b.omitCompleted {
+		updates = append(updates, AgentUpdate{Type: AgentUpdateTurnCompleted, ThreadID: "thread-s", TurnID: "turn-s", Status: b.status})
+	}
+	for _, update := range updates {
+		if err := onUpdate(update); err != nil {
+			return AgentTurnResult{}, err
+		}
+	}
+	return AgentTurnResult{ThreadID: "thread-s", TurnID: "turn-s"}, b.turnErr
+}
+
+// A turn the provider reported as interrupted or failed must reach the hub as
+// that outcome even though the backend returned no error and the run itself
+// completed.
+func TestRunMapsReportedTurnStatusToOutcome(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name          string
+		status        string
+		omitCompleted bool
+		turnErr       error
+		wantOutcome   string
+		wantTurn      string
+	}{
+		{name: "completed", status: "completed", wantOutcome: ConversationOutcomeSucceeded, wantTurn: ConversationTurnCompleted},
+		{name: "interrupted", status: "interrupted", wantOutcome: ConversationOutcomeInterrupted, wantTurn: ConversationTurnInterrupted},
+		{name: "failed", status: "failed", wantOutcome: ConversationOutcomeFailed, wantTurn: ConversationTurnFailed},
+		{name: "operator stop without turn_completed", omitCompleted: true, turnErr: ErrOperatorStopped, wantOutcome: ConversationOutcomeCancelled, wantTurn: ConversationTurnInterrupted},
+		{name: "operator stop overrides reported failed", status: "failed", turnErr: ErrOperatorStopped, wantOutcome: ConversationOutcomeCancelled, wantTurn: ConversationTurnFailed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			agent := &conversationStatusBackend{status: test.status, omitCompleted: test.omitCompleted, turnErr: test.turnErr}
+			session := newFakeConversationSession()
+			execution := &conversationTestExecution{session: session}
+			r := newConversationRunner(t, agent)
+			result, err := r.Run(t.Context(), RunRequest{Execution: execution, Issue: connector.Issue{ID: "native", Identifier: "native#1"}, Mode: RunModePlan})
+			if test.turnErr != nil {
+				if !errors.Is(err, test.turnErr) {
+					t.Fatalf("run error = %v, want %v", err, test.turnErr)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("run error = %v", err)
+				}
+				if result.FinalState != FinalStateCompleted {
+					t.Fatalf("final state = %q, want the provider's own result", result.FinalState)
+				}
+			}
+			var completed ConversationTurnEvent
+			for _, event := range session.events {
+				if event.Type == ConversationEventTurnCompleted {
+					completed = event
+				}
+			}
+			if completed.Status != test.wantTurn {
+				t.Fatalf("turn_completed = %#v, want status %q", completed, test.wantTurn)
+			}
+			if session.outcome != test.wantOutcome {
+				t.Fatalf("unbind outcome = %q, want %q", session.outcome, test.wantOutcome)
+			}
+		})
+	}
+}
+
+// syncBuffer collects log output from the run's goroutines.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// The bind log says how the conversation was resumed so an operator can see
+// that a run continued from a transcript rather than the provider thread. It
+// never carries conversation text.
+func TestBindConversationLogsResumeMode(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name   string
+		mode   string
+		resume string
+	}{
+		{name: "thread", mode: ConversationResumeThread, resume: "thread-resume"},
+		{name: "transcript", mode: ConversationResumeTranscript},
+		{name: "none", mode: ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			logs := &syncBuffer{}
+			agent := &conversationAgentBackend{}
+			session := newFakeConversationSession()
+			session.resumeMode, session.resume = test.mode, test.resume
+			execution := &conversationTestExecution{session: session}
+			backend := &retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"}}}
+			r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
+				Workflow:     config.Workflow{Config: config.Config{}, Prompt: "Complete the native issue"},
+				Workspace:    backend,
+				AgentBackend: agent,
+				Logger:       slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.Run(t.Context(), RunRequest{Execution: execution, Issue: connector.Issue{ID: "native", Identifier: "native#1"}, Mode: RunModePlan}); err != nil {
+				t.Fatalf("run error = %v", err)
+			}
+			line := ""
+			for _, entry := range strings.Split(logs.String(), "\n") {
+				if strings.Contains(entry, "worker_conversation_bound") {
+					line = entry
+				}
+			}
+			if line == "" {
+				t.Fatalf("no bind log line in %q", logs.String())
+			}
+			if !strings.Contains(line, `resume=`+strconv.Quote(test.mode)) && !strings.Contains(line, "resume="+test.mode) {
+				t.Fatalf("bind log = %q, want resume %q", line, test.mode)
+			}
+		})
+	}
+}
+
+func TestRunConversationBindingOrder(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		legacy     bool
+		effort     string
+		wantResume bool
+	}{
+		{effort: "high"},
+		{legacy: true, effort: "high"},
+		{legacy: true},
+		{wantResume: true},
+	} {
+		t.Run(fmt.Sprintf("legacy=%t/effort=%s", test.legacy, test.effort), func(t *testing.T) {
+			t.Parallel()
+			legacy := test.legacy
+			agent := &conversationAgentBackend{}
+			session := newFakeConversationSession()
+			session.preferences = ConversationPreferences{Model: "example-model", ReasoningEffort: test.effort}
+			session.pending = "Keep the additional instructions."
+			session.pendingAttachments = []AgentAttachment{
+				{Name: "evidence.txt", MIME: "text/plain", Content: []byte("supporting evidence")},
+				{Name: "shot.png", MIME: "image/png", Content: []byte("png-bytes")},
+			}
+			session.resume = "unverified-historical-thread"
+			execution := &conversationTestExecution{session: session, legacyBinding: legacy}
+			r := newConversationRunner(t, agent)
+			prepareConversationResume(t, r, execution, session.resume)
+			result, err := r.Run(t.Context(), RunRequest{Execution: execution, Issue: connector.Issue{ID: "native", Identifier: "native#1"}, Mode: RunModePlan})
+			if err != nil || result.FinalState != FinalStateCompleted {
+				t.Fatalf("run = %#v, error = %v", result, err)
+			}
+			if execution.boundBeforeStart == legacy {
+				t.Fatalf("pre-start bind = %t, legacy = %t", execution.boundBeforeStart, legacy)
+			}
+			if len(agent.requests) != 1 {
+				t.Fatalf("provider requests = %d", len(agent.requests))
+			}
+			request := agent.requests[0]
+			if request.ConversationControl == nil || !strings.Contains(request.Prompt, session.pending) || !strings.Contains(request.Prompt, "<attachments>") || !strings.Contains(request.Prompt, "supporting evidence") || strings.Contains(request.Prompt, "png-bytes") || len(request.Attachments) != 2 || request.Model != "example-model" || request.ReasoningEffort != test.effort {
+				t.Fatalf("conversation input lost: %#v", request)
+			}
+			wantParent := int64(0)
+			if test.wantResume {
+				wantParent = 1
+			}
+			if agentResumeEmpty(request.Resume) == test.wantResume || r.store.(*fakeSessionStore).started.ResumedFromSessionID != wantParent {
+				t.Fatalf("provider resume = %#v, parent = %d, want resume = %t", request.Resume, r.store.(*fakeSessionStore).started.ResumedFromSessionID, test.wantResume)
+			}
+			want := tracker.NativeExecutionIdentity{Role: RolePlan, Backend: "codex", Model: "example-model"}
+			if !legacy {
+				want.ReasoningEffort = test.effort
+			}
+			if execution.identity != want {
+				t.Fatalf("registered identity = %#v, want %#v", execution.identity, want)
+			}
+			if legacy && execution.resumeThread != "" {
+				t.Fatalf("legacy bind named an unverified thread: %s", execution.resumeThread)
+			}
+		})
+	}
+}
+
+type workerGitHubHTTPClientFunc func(*http.Request) (*http.Response, error)
+
+func (f workerGitHubHTTPClientFunc) Do(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
+
+func workerGitHubRateLimitResponse() *http.Response {
+	resetAt := time.Now().Add(time.Hour).Unix()
+	body := fmt.Sprintf(`{"resources":{"core":{"limit":5000,"used":800,"remaining":4200,"reset":%d}}}`, resetAt)
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func workerGitHubPrincipalResponse() *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(`{"data":{"viewer":{"databaseId":42,"login":"detent-worker[bot]","__typename":"Bot"}}}`)),
+	}
+}
+
+type workerGitHubCaptureBackend struct {
+	request AgentTurnRequest
+}
+
+func (b *workerGitHubCaptureBackend) RunTurn(_ context.Context, request AgentTurnRequest, _ AgentUpdateHandler) (AgentTurnResult, error) {
+	b.request = request
+	return AgentTurnResult{}, nil
+}
+
+func TestRunAgentBackendTurnAppliesWorkerGitHubPolicy(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/graphql":
+			_, _ = w.Write([]byte(`{"data":{"viewer":{"databaseId":42,"login":"detent-worker[bot]","__typename":"Bot"}}}`))
+		case "/rate_limit":
+			_, _ = fmt.Fprintf(w, `{"resources":{"core":{"limit":5000,"used":800,"remaining":4200,"reset":%d}}}`, time.Now().Add(time.Hour).Unix())
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	dedicated := workergithub.Policy{
+		Enabled:            true,
+		CredentialMode:     workergithub.CredentialDistinct,
+		Token:              "worker-token",
+		CredentialIdentity: "github-rest:worker",
+		RateLimitURL:       server.URL + "/rate_limit",
+		GraphQLURL:         server.URL + "/graphql",
+		MinRemaining:       1000,
+		OrchestratorFloor:  1000,
+		HTTPClient:         server.Client(),
+		Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ProjectID:          "detent",
+		IssueIdentifier:    "example-org/example-project#1724",
+	}
+	tests := []struct {
+		name   string
+		policy workergithub.Policy
+	}{
+		{name: "disabled"},
+		{name: "dedicated", policy: dedicated},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			backend := &workerGitHubCaptureBackend{}
+			var rateLimitUpdates int
+			_, runErr, cleanupErr := runAgentBackendTurn(context.Background(), backend, AgentTurnRequest{
+				Workspace: t.TempDir(),
+				Environment: procgroup.Environment{Variables: map[string]string{
+					"GH_TOKEN":     "ambient-gh",
+					"GITHUB_TOKEN": "ambient-github",
+				}},
+				workerGitHub: tt.policy,
+			}, func(update AgentUpdate) error {
+				if update.Type == AgentUpdateRateLimits && update.RateLimits != nil && len(update.RateLimits.GitHubRESTBudgets) == 1 {
+					rateLimitUpdates++
+				}
+				return nil
+			})
+			if runErr != nil || cleanupErr != nil {
+				t.Fatalf("runAgentBackendTurn() errors = %v, %v", runErr, cleanupErr)
+			}
+			if tt.policy.Enabled && rateLimitUpdates != 1 {
+				t.Fatalf("rateLimitUpdates = %d, want 1", rateLimitUpdates)
+			}
+			variables := backend.request.Environment.Variables
+			if variables["GH_TOKEN"] != "" || variables["GITHUB_TOKEN"] != "" {
+				t.Fatal("worker token environment was not cleared")
+			}
+			if variables["GH_ENTERPRISE_TOKEN"] != "" || variables["GITHUB_ENTERPRISE_TOKEN"] != "" {
+				t.Fatal("worker enterprise token environment was not cleared")
+			}
+			if variables["GH_CONFIG_DIR"] != filepath.Join(backend.request.TempDir, "github-cli") {
+				t.Fatalf("GH_CONFIG_DIR = %q, want isolated worker scratch", variables["GH_CONFIG_DIR"])
+			}
+		})
+	}
+}
+
+func TestRunnerWorkerGitHubBridgeWiring(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/graphql":
+			_, _ = w.Write([]byte(`{"data":{"viewer":{"databaseId":42,"login":"detent-worker[bot]","__typename":"Bot"}}}`))
+		case "/rate_limit":
+			_, _ = fmt.Fprintf(w, `{"resources":{"core":{"limit":5000,"used":100,"remaining":4900,"reset":%d}}}`, time.Now().Add(time.Hour).Unix())
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	var logs bytes.Buffer
+	cfg := config.Default()
+	cfg.Tracker.Kind = config.TrackerGitHub
+	cfg.Tracker.Endpoint = server.URL + "/graphql"
+	cfg.Tracker.APIKey = "shared-token"
+	cfg.Tracker.GitHubRESTMinReserve = 300
+	cfg.Worker.GitHubToken = "$WORKER_GH_TOKEN"
+	cfg.Worker.GitHubRESTMinReserve = 500
+	cfg.Worker.GitHubRESTPollIntervalMS = 3600000
+
+	r := &Runner{
+		projectID: "proj-bridge",
+		logger:    slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		lookupEnv: func(key string) string {
+			if key == "WORKER_GH_TOKEN" {
+				return "shared-token"
+			}
+			return ""
+		},
+		workflow: config.Workflow{Config: cfg},
+	}
+
+	policy, err := r.workerGitHubPolicy(t.Context(), cfg, "example-org/example-project#1")
+	if err != nil {
+		t.Fatalf("workerGitHubPolicy() error = %v", err)
+	}
+	if policy.ProjectID != "proj-bridge" || policy.Token != "shared-token" || policy.PrincipalID != 42 {
+		t.Fatalf("policy = %+v, want projectID/token/principal wired from Runner", policy)
+	}
+
+	budget, supported, err := r.ProbeGitHubRESTBudget(t.Context(), connector.Issue{Identifier: "example-org/example-project#1"})
+	if err != nil || !supported || budget.Remaining != 4900 || budget.Consumer != telemetry.RESTConsumerSharedPool {
+		t.Fatalf("ProbeGitHubRESTBudget() = %+v, %t, %v", budget, supported, err)
+	}
+
+	r.logWorkerGitHubPolicyError(connector.Issue{ID: "issue-1", Identifier: "example-org/example-project#1"}, &WorkerGitHubTokenResolutionError{
+		Attempts: 3,
+		Timeout:  15 * time.Second,
+		Err:      context.DeadlineExceeded,
+	}, telemetry.WorkAttemptIDKey, int64(2055))
+	r.logWorkerGitHubPolicyError(connector.Issue{ID: "issue-1", Identifier: "example-org/example-project#1"}, errors.New("refused"))
+
+	preflightErr := errors.New("preflight failed")
+	cleanupErr := errors.New("cleanup failed")
+	if got := r.agentPreflightError(preflightErr, cleanupErr); !errors.Is(got, cleanupErr) || errors.Is(got, preflightErr) {
+		t.Fatalf("agentPreflightError() = %v, want cleanupErr only", got)
+	}
+
+	output := logs.String()
+	for _, want := range []string{
+		"worker_github_token_resolution_unavailable",
+		"attempts=3",
+		"timeout_ms=15000",
+		"worker_github_credential_refused",
+		"agent preflight failed before scratch cleanup",
+		"project_id=proj-bridge",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("logs = %q, want containing %q", output, want)
+		}
 	}
 }

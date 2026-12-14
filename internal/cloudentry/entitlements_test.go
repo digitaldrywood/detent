@@ -18,9 +18,9 @@ func pilotSupportSession(t *testing.T, p *sharedOriginPilot, organization string
 	t.Helper()
 	now := time.Now().UTC().Truncate(time.Second)
 	hosted := auth.HostedIdentity{Subject: "user_member", OrganizationID: "porg_" + organization, SessionID: "impersonation_" + organization, CreatedAt: now.Add(-time.Second), ExpiresAt: now.Add(time.Hour), SupportActor: "staff@example.test", SupportReason: "troubleshooting"}
-	p.provider.mu.Lock()
-	p.provider.sessions[hosted.SessionID] = hosted
-	p.provider.mu.Unlock()
+	p.provider.Mu.Lock()
+	p.provider.Sessions[hosted.SessionID] = hosted
+	p.provider.Mu.Unlock()
 	token := "impersonation-token-" + organization
 	if err := p.service.auth.createSession(t.Context(), apikey.HashToken(token), "impersonation-csrf", auth.Identity{Subject: "user_member", Email: "staff@example.test", EmailVerified: true, Hosted: &hosted}); err != nil {
 		t.Fatal(err)
@@ -40,10 +40,7 @@ type platformListing struct {
 }
 
 func TestPlatformComplimentaryPlansThroughTenantHub(t *testing.T) {
-	if testing.Short() {
-		t.Skip("network listener integration")
-	}
-
+	t.Parallel()
 	for _, test := range []struct {
 		name, feature, plan string
 	}{
@@ -51,6 +48,7 @@ func TestPlatformComplimentaryPlansThroughTenantHub(t *testing.T) {
 		{"model choice", "model_choice", "pilot_free"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			testPlatformEntitlement(t, test.feature, test.plan)
 		})
 	}
@@ -59,8 +57,8 @@ func TestPlatformComplimentaryPlansThroughTenantHub(t *testing.T) {
 func testPlatformEntitlement(t *testing.T, feature, planID string) {
 	t.Helper()
 	p := newSharedOriginPilot(t, 2, 1)
-	p.provider.users["user_staff"] = "staff@example.test"
-	p.provider.users["user_ops"] = "ops@example.test"
+	p.provider.Users["user_staff"] = "staff@example.test"
+	p.provider.Users["user_ops"] = "ops@example.test"
 	member := p.browser(t)
 	pilotStatus(t, "member sign-in", member.login("/auth/oidc/start", "user_member:"), http.StatusSeeOther)
 	created := member.createOrganization("Alpha Labs")
@@ -129,7 +127,7 @@ func testPlatformEntitlement(t *testing.T, feature, planID string) {
 		})
 	}
 	var changes int
-	if err := p.service.registry.store.db.QueryRowContext(t.Context(), "SELECT count(*) FROM entitlement_changes").Scan(&changes); err != nil || changes != 0 {
+	if err := p.service.registry.store.db.QueryRowContext(t.Context(), "SELECT count(*) FROM platform.entitlement_changes").Scan(&changes); err != nil || changes != 0 {
 		t.Fatalf("refused requests recorded %d changes (%v)", changes, err)
 	}
 
@@ -196,7 +194,7 @@ func testPlatformEntitlement(t *testing.T, feature, planID string) {
 		t.Fatalf("entitlements after revoke = %+v", state)
 	}
 
-	rows, err := p.service.registry.store.db.QueryContext(t.Context(), "SELECT action,grant_id,plan_id,plan_version,expires_at,reason,staff_email FROM entitlement_changes WHERE organization_id = ? ORDER BY recorded_at, action", organization)
+	rows, err := p.service.registry.store.db.QueryContext(t.Context(), "SELECT action,grant_id,plan_id,plan_version,expires_at,reason,staff_email FROM platform.entitlement_changes WHERE organization_id = $1 ORDER BY recorded_at, action", organization)
 	if err != nil {
 		t.Fatal(err)
 	}

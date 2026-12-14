@@ -1,8 +1,10 @@
 package hubserver
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,75 +16,95 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/auth"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 func TestNativeIssueCreatedBy(t *testing.T) {
+	t.Parallel()
 	f := newNativeFixture(t, nil, "", "filer-list")
-	credential, _, err := f.service.authenticateAPIToken(t.Context(), f.token, "", "")
+	credential, _, err := f.service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(f.token), "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	scope := nativeScope{organization: f.project.OrganizationID, project: f.project.ID, credential: credential}
-	states := append(nativeTriageStates(nativeFixtureStates()), tracker.NativeState{Name: "Cancelled", Terminal: true})
-	tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-	if err != nil {
+	scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential}
+	states := append(hubrecords.NativeTriageStates(nativeFixtureStates()), tracker.NativeState{Name: "Cancelled", Terminal: true})
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		project, err := w.ProjectRecord(t.Context(), scope.Project)
+		if err != nil {
+			return err
+		}
+		project.States = states
+		project.Settings.Repository, project.Settings.CheckoutRepository, project.Settings.RepositoryEnabled = "example-org/example-project", "example-org/example-project", true
+		_, err = w.UpdateProjectRecord(t.Context(), project)
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback()
-	if err := updateNativeProjectStates(t.Context(), tx, scope, states, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(); err != nil {
+	if _, err := nativeAttemptTestDatabase(t, f).ExecContext(t.Context(), "UPDATE api_tokens SET name=$1 WHERE organization_id=$2 AND id=$3", "operator-filer-list", scope.Organization, credential.ID); err != nil {
 		t.Fatal(err)
 	}
 
+	sourceCreated := f.service.config.Clock().Add(-time.Hour)
+	f.service.config.ImportBackend = scheduledContractImporter(func(_ context.Context, request GitHubImportRequest) (GitHubImportPage, error) {
+		if request.Stage != "issue" {
+			return GitHubImportPage{}, nil
+		}
+		return GitHubImportPage{Issue: &IssueSource{NodeID: fmt.Sprintf("I_filer_%d", request.IssueNumber), Number: request.IssueNumber, URL: fmt.Sprintf("https://github.com/%s/issues/%d", request.Repository, request.IssueNumber), Title: "Linked source", Body: "Linked source body" + issueContractTestSections, AuthorID: "author", CreatedAt: sourceCreated, UpdatedAt: sourceCreated}}, nil
+	})
 	ids := map[string]tracker.NativeWorkItemID{}
 	for _, test := range []struct {
-		name, state     string
-		archived, other bool
+		name, state, source string
+		archived, other     bool
 	}{
-		{name: "triaged", state: "Triage"},
+		{name: "triaged", source: "https://github.com/example-org/example-project/issues/1"},
 		{name: "active", state: "Todo"},
 		{name: "done", state: "Done"},
 		{name: "cancelled", state: "Cancelled"},
 		{name: "archived", state: "Done", archived: true},
-		{name: "other", state: "Triage", other: true},
+		{name: "other", source: "https://github.com/example-org/example-project/issues/2", other: true},
 	} {
 		creator := f
 		if test.other {
 			creator.token = testHubAdminToken
 		}
-		issue := creator.create(t, test.name)
-		issue.State, issue.Archived = test.state, test.archived
-		issue.Labels = []string{"filed"}
-		tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-		if err != nil {
-			t.Fatal(err)
+		response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", creator.token, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "create-" + test.name}, Title: test.name, Body: strings.Repeat("Full issue content. ", 80) + issueContractTestSections, State: test.state, Labels: []string{"filed"}, GitHubIssueURL: test.source})
+		requireNativeStatus(t, response, http.StatusOK)
+		var issue tracker.NativeIssue
+		decodeHubResponse(t, response, &issue)
+		if test.source != "" && issue.State != "Triage" {
+			t.Fatalf("linked intake state=%s, want Triage", issue.State)
 		}
-		_, err = persistNativeIssue(t.Context(), tx, scope, issue, "workflow.transitioned", tracker.CollaborationData{FromState: "Todo", ToState: test.state}, time.Now())
-		if err != nil {
-			tx.Rollback()
-			t.Fatal(err)
-		}
-		if err := tx.Commit(); err != nil {
-			t.Fatal(err)
+		if test.archived {
+			response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/archive", creator.token, archiveIssueRequest{Mutation: tracker.Mutation{IdempotencyKey: "archive-" + test.name}, ExpectedRevision: issue.Revision})
+			requireNativeStatus(t, response, http.StatusOK)
+			decodeHubResponse(t, response, &issue)
 		}
 		ids[test.name] = issue.WorkItemID
 	}
 	foreign := newNativeFixture(t, f.service, f.project.OrganizationID, "filer-foreign")
-	if _, err := f.service.database.db.ExecContext(t.Context(), "INSERT INTO token_grants(token_id,organization_id,project_id) VALUES(?,?,?)", credential.ID, scope.organization, foreign.project.ID); err != nil {
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.SetAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: scope.Organization, TokenID: credential.ID, ProjectID: foreign.project.ID})
+	}); err != nil {
 		t.Fatal(err)
 	}
 	foreign.token = f.token
 	hidden := foreign.create(t, "hidden filer")
-	if _, err := f.service.database.db.ExecContext(t.Context(), "DELETE FROM token_grants WHERE token_id=? AND project_id=?", credential.ID, foreign.project.ID); err != nil {
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.DeleteAccessTokenGrant(t.Context(), credential.ID, foreign.project.ID)
+	}); err != nil {
 		t.Fatal(err)
 	}
 
 	drainTestNativeBoard(t, f.service)
-	call := hostedContextProtocol(t, f.service, changeOperatorContext(t, f.service, f.token, string(scope.organization)), "http")
+	projectNativeItemPages(t, f.service, scope.Organization)
+	call := hostedContextProtocol(t, f.service, changeOperatorContext(t, f.service, f.token, string(scope.Organization)), "http")
 	for _, test := range []struct {
 		name, creator, state, archived, query, label string
 		want                                         []string
@@ -114,7 +136,7 @@ func TestNativeIssueCreatedBy(t *testing.T) {
 				for {
 					var page tracker.NativeIssuePage
 					if projection == "mcp" {
-						args := map[string]any{"project_id": scope.project, "limit": 1}
+						args := map[string]any{"project_id": scope.Project, "limit": 1}
 						for key, value := range map[string]string{"created_by": test.creator, "state": test.state, "archived": test.archived, "query": test.query, "label": test.label, "cursor": params.Get("cursor")} {
 							if value != "" {
 								args[key] = value
@@ -158,33 +180,74 @@ func TestNativeIssueCreatedBy(t *testing.T) {
 			}
 		})
 	}
-	response := performHubAPIRequest(t, f.service, http.MethodGet, foreign.base+"/work-items?created_by=me", f.token, nil)
-	requireNativeStatus(t, response, http.StatusNotFound)
-	hostedContextData(t, call("tools/call", operatortool.WorkList, map[string]any{"project_id": foreign.project.ID, "created_by": "me"}), true)
-	data := hostedContextData(t, call("tools/call", operatortool.WorkItem, map[string]any{"project_id": scope.project, "reference": ids["triaged"]}), false)
+	response := performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/work-items/"+string(ids["triaged"]), f.token, nil)
+	requireNativeStatus(t, response, http.StatusOK)
+	var restDetail tracker.NativeIssue
+	decodeHubResponse(t, response, &restDetail)
+	if restDetail.Actor.Kind != "human" || restDetail.Actor.PrincipalID != credential.ID || restDetail.Actor.DisplayName != "operator-filer-list" {
+		t.Fatalf("REST detail filer=%+v", restDetail.Actor)
+	}
+	data := hostedContextData(t, call("tools/call", operatortool.WorkItem, map[string]any{"project_id": scope.Project, "reference": ids["triaged"]}), false)
 	var detail operatortool.WorkReadResult[tracker.NativeIssue]
 	if err := json.Unmarshal(data, &detail); err != nil || detail.Data.Actor.DisplayName != "operator-filer-list" {
 		t.Fatalf("detail=%s error=%v", data, err)
 	}
+	response = performHubAPIRequest(t, f.service, http.MethodGet, foreign.base+"/work-items?created_by=me", f.token, nil)
+	requireNativeStatus(t, response, http.StatusNotFound)
+	hostedContextData(t, call("tools/call", operatortool.WorkList, map[string]any{"project_id": foreign.project.ID, "created_by": "me"}), true)
+}
+
+func TestNativeFilerPublicNames(t *testing.T) {
+	t.Parallel()
+	f := newNativeFixture(t, nil, "", "filer-names")
+	organizations := []tracker.OrganizationID{f.project.OrganizationID, f.project.OrganizationID + "_second"}
+	for _, organization := range organizations {
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
+			for _, principal := range []string{"person", "service"} {
+				if err := w.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: organization, ID: principal, Name: string(organization) + " <" + principal + ">", Hash: apikey.HashToken(string(organization) + principal), Scope: "operator", Kind: "service", ProjectAccess: "all", CreatedAt: f.service.config.Clock(), UpdatedAt: f.service.config.Clock()}); err != nil {
+					return err
+				}
+			}
+			return w.CreateAccessMember(t.Context(), accessstore.Member{OrganizationID: organization, UserID: "user_person", PrincipalID: "person", MembershipID: "membership_person", Email: string(organization) + "@example.test", Role: "member", Active: true, CreatedAt: f.service.config.Clock(), UpdatedAt: f.service.config.Clock()})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, organization := range organizations {
+		t.Run(string(organization), func(t *testing.T) {
+			var names map[string]string
+			if err := f.service.config.TenantRepository.ReadTenant(t.Context(), organization, corestore.Serving, func(r tenantstore.Reader) error {
+				var err error
+				names, err = r.AccessPublicNames(t.Context(), []string{"person", "service", "missing", "person"})
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(names) != 3 || names["person"] != string(organization)+"@example.test" || names["service"] != string(organization)+" <service>" || names["missing"] != "" {
+				t.Fatalf("public identities=%v", names)
+			}
+		})
+	}
 }
 
 func TestNativeCreatedByIdentity(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name       string
-		credential apiCredential
+		credential hubapi.APICredential
 		want       string
 	}{
-		{"browser", apiCredential{ID: "person", SessionHash: "session"}, "person"},
-		{"personal hosted", apiCredential{ID: "key", HostedPrincipal: "person", HostedKeyKind: "personal", HostedKeyScope: apikey.ScopeRead}, "person"},
-		{"personal entry", apiCredential{ID: "person", EntryKey: &apikey.KeyAuthority{ID: "key", Kind: "personal"}}, "person"},
-		{"service hosted", apiCredential{ID: "key", HostedPrincipal: "person", HostedKeyKind: "service", HostedKeyScope: apikey.ScopeRead}, ""},
-		{"service entry", apiCredential{ID: "service", EntryKey: &apikey.KeyAuthority{ID: "key", Kind: "service"}}, ""},
-		{"worker", apiCredential{ID: "worker", Scope: apiScopeWorker}, ""},
+		{"browser", hubapi.APICredential{ID: "person", SessionHash: "session"}, "person"},
+		{"personal hosted", hubapi.APICredential{ID: "key", HostedPrincipal: "person", HostedKeyKind: "personal", HostedKeyScope: apikey.ScopeRead}, "person"},
+		{"personal entry", hubapi.APICredential{ID: "person", EntryKey: &apikey.KeyAuthority{ID: "key", Kind: "personal"}}, "person"},
+		{"service hosted", hubapi.APICredential{ID: "key", HostedPrincipal: "person", HostedKeyKind: "service", HostedKeyScope: apikey.ScopeRead}, ""},
+		{"service entry", hubapi.APICredential{ID: "service", EntryKey: &apikey.KeyAuthority{ID: "key", Kind: "service"}}, ""},
+		{"worker", hubapi.APICredential{ID: "worker", Scope: hubapi.APIScopeWorker}, ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			value, err := nativeCreatedBy(nativeScope{credential: test.credential}, url.Values{"created_by": {"me"}})
+			value, err := nativeCreatedBy(hubscope.NativeScope{Credential: test.credential}, url.Values{"created_by": {"me"}})
 			if test.want == "" {
-				var native *nativeError
+				var native *hubapi.NativeError
 				if !errors.As(err, &native) || native.Code != "invalid_request" {
 					t.Fatalf("error=%v", err)
 				}
@@ -196,6 +259,7 @@ func TestNativeCreatedByIdentity(t *testing.T) {
 }
 
 func TestHostedPersonalKeyCreatedBy(t *testing.T) {
+	t.Parallel()
 	f := newHostedSecurityFixture(t)
 	users := []hostedSecurityUser{
 		f.user(t, "filer", "reporter", "filer@example.test", "write", ""),
@@ -208,20 +272,20 @@ func TestHostedPersonalKeyCreatedBy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		scope := nativeScope{organization: "org_security", project: f.project, credential: issuer}
+		scope := hubscope.NativeScope{Organization: "org_security", Project: f.project, Credential: issuer}
 		if index == 0 {
 			if issuer.HostedRole != "reporter" {
 				t.Fatalf("filer role=%q", issuer.HostedRole)
 			}
-			tx, err := f.service.database.db.BeginTx(t.Context(), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer tx.Rollback()
-			if err := updateNativeProjectStates(t.Context(), tx, scope, nativeFixtureStates(), time.Now()); err != nil {
-				t.Fatal(err)
-			}
-			if err := tx.Commit(); err != nil {
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+				project, err := w.ProjectRecord(t.Context(), scope.Project)
+				if err != nil {
+					return err
+				}
+				project.States = hubrecords.NativeTriageStates(nativeFixtureStates())
+				_, err = w.UpdateProjectRecord(t.Context(), project)
+				return err
+			}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -240,7 +304,7 @@ func TestHostedPersonalKeyCreatedBy(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, kind := range []string{"personal", "service"} {
-		key, err := f.service.createHostedAPIKeyFor(t.Context(), issuer, hostedKeyRequest{Kind: kind, Name: "filer-" + kind, Scope: apikey.ScopeWrite, NeverExpires: true, ProjectAccess: hostedProjectsAll})
+		key, err := f.service.createHostedAPIKeyFor(t.Context(), issuer, hostedKeyRequest{Kind: kind, Name: "filer-" + kind, Scope: apikey.ScopeWrite, NeverExpires: true, ProjectAccess: hubapi.HostedProjectsAll})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -253,13 +317,14 @@ func TestHostedPersonalKeyCreatedBy(t *testing.T) {
 			if personal.State != "Triage" || personal.Actor.Kind != "human" || personal.Actor.PrincipalID != mine.Actor.PrincipalID || personal.Actor.ViaKey != key.ID {
 				t.Fatalf("personal issue=%+v", personal)
 			}
+			drainTestNativeBoard(t, f.service)
 			f.grant(t, user, false, false)
 		}
 		response := performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/work-items?created_by=me", key.Token, nil)
 		var restPage tracker.NativeIssuePage
 		if kind == "service" {
 			requireNativeStatus(t, response, http.StatusUnprocessableEntity)
-			var refusal apiErrorResponse
+			var refusal hubapi.APIErrorResponse
 			decodeHubResponse(t, response, &refusal)
 			if refusal.Code != "invalid_request" {
 				t.Fatalf("refusal=%+v", refusal)

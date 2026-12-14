@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math/big"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -138,12 +139,17 @@ func ManagerConfigFromGlobal(cfg globalconfig.Config) ManagerConfig {
 			projects[index].GlobalAgents.ModelSelection = *projects[index].ModelSelection
 		}
 		projects[index].GlobalBudget = cfg.Global.Budget
+		binding := projects[index].GlobalWorker.AllowLocalBinding
 		projects[index].GlobalWorker = cfg.Global.Worker
+		if binding != nil {
+			projects[index].GlobalWorker.AllowLocalBinding = binding
+		}
 		projects[index].GlobalKnowledge = cfg.Global.Knowledge
 		projects[index].GlobalRateWindowPacing = cfg.Global.RateWindowPacing
 		projects[index].GlobalMemory = cfg.Global.Memory
 		projects[index].GlobalIO = cfg.Global.IO
 		projects[index].GlobalCPU = cfg.Global.CPU
+		projects[index].GlobalJobSlots = cfg.Global.MaxConcurrentAgents
 		if cfg.Global.ActiveHours != nil {
 			activeHours := cfg.Global.ActiveHours.Normalize()
 			projects[index].GlobalActiveHours = &activeHours
@@ -257,6 +263,11 @@ func (m *Manager) Start(ctx context.Context) error {
 	projects := make([]*Project, 0, len(m.cfg.Projects))
 	rollbackIDs := make([]ID, 0, len(m.cfg.Projects))
 	for _, cfg := range m.cfg.Projects {
+		if reconciled, ok := m.registry.Get(normalizeProjectID(ID(cfg.ID))); ok && reconciled.unstarted() && !slices.Contains(projects, reconciled) {
+			rollbackIDs = append(rollbackIDs, reconciled.ID())
+			projects = append(projects, reconciled)
+			continue
+		}
 		id, project, err := m.createProjectLocked(cfg)
 		if err != nil {
 			if m.handleInitialCreationFailureLocked(ctx, cfg, err) {
@@ -1428,6 +1439,7 @@ func sameProjectConfigExceptLiveFields(left globalconfig.Project, right globalco
 	left.GlobalMemory.PollIntervalMS = right.GlobalMemory.PollIntervalMS
 	left.GlobalIO = right.GlobalIO
 	left.GlobalCPU = right.GlobalCPU
+	left.GlobalJobSlots = right.GlobalJobSlots
 	left.GlobalAgents = right.GlobalAgents
 	left.ModelSelection = right.ModelSelection
 	left.Priority = right.Priority

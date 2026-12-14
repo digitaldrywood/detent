@@ -136,6 +136,19 @@ it("keeps the question and create keys on retry and sends the subject with the f
   expect(mock.refresh).toHaveBeenCalledOnce();
 });
 
+it("sends a multiline question with its line break and no reply to a composition Enter", async () => {
+  render(<View />);
+  await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+  const input = screen.getByRole("textbox", { name: "Ask message" });
+  await typeInComposer(input, "Why is this Blocked?\nPlease summarize the history.");
+  expect(composerText(input)).toBe("Why is this Blocked?\nPlease summarize the history.");
+  fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+  expect(mock.create).not.toHaveBeenCalled();
+  fireEvent.submit(input.closest("form")!);
+  await screen.findByTestId("selected-chat");
+  expect(mock.create.mock.calls[0]?.[0].firstMessage.text).toBe("Why is this Blocked?\nPlease summarize the history.");
+});
+
 it("sorts all subject pages newest first and opens the same thread in Chat", async () => {
   const older = thread("conv_older", "2026-09-01T00:00:00Z");
   const newer = thread("conv_newer", "2026-10-01T00:00:00Z");

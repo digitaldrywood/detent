@@ -15,7 +15,7 @@ func (s *Service) tenantArchiveReader(organization Organization) entryauthority.
 		if ref.Validate(organization.ID) != nil || ref.UncompressedSize > attachment.MaxSectionBytes {
 			return result, attachment.ErrInvalid
 		}
-		unlock := s.attachmentLocks.lock(organization.ID, false)
+		unlock := s.attachmentLocks.lockNamespace(organization.ID, attachmentNamespaceBlobs, false)
 		defer unlock()
 		current, err := s.readyOrganization(ctx, organization.ID)
 		if err != nil || current.Generation != organization.Generation {

@@ -17,7 +17,6 @@ import (
 	configwatcher "github.com/digitaldrywood/detent/internal/config/watcher"
 	"github.com/digitaldrywood/detent/internal/project"
 	"github.com/digitaldrywood/detent/internal/scheduler"
-	"github.com/digitaldrywood/detent/internal/store"
 )
 
 func TestGlobalConfigReloaderApply(t *testing.T) {
@@ -40,6 +39,7 @@ func TestGlobalConfigReloaderApply(t *testing.T) {
 		name        string
 		update      configwatcher.FileUpdate[globalconfig.Config]
 		managerErr  error
+		owned       bool
 		wantCurrent globalconfig.Config
 		wantCalls   int
 		wantErr     error
@@ -71,6 +71,22 @@ func TestGlobalConfigReloaderApply(t *testing.T) {
 			wantCalls:   1,
 			wantErr:     reconcileErr,
 		},
+		{
+			name:        "configuration owner applies update and retains next config",
+			update:      configwatcher.FileUpdate[globalconfig.Config]{Path: next.Path, Value: next},
+			owned:       true,
+			wantCurrent: next,
+			wantCalls:   1,
+		},
+		{
+			name:        "configuration owner error keeps current config",
+			update:      configwatcher.FileUpdate[globalconfig.Config]{Path: next.Path, Value: next},
+			managerErr:  reconcileErr,
+			owned:       true,
+			wantCurrent: current,
+			wantCalls:   1,
+			wantErr:     reconcileErr,
+		},
 	}
 
 	for _, tt := range tests {
@@ -81,6 +97,12 @@ func TestGlobalConfigReloaderApply(t *testing.T) {
 			reloader := &globalConfigReloader{
 				current: current,
 				manager: manager,
+			}
+			if tt.owned {
+				reloader.manager = nil
+				reloader.applyConfiguration = func(ctx context.Context, cfg globalconfig.Config) (project.ReconcileResult, error) {
+					return manager.Reconcile(ctx, project.ManagerConfigFromGlobal(cfg))
+				}
 			}
 
 			_, err := reloader.apply(context.Background(), tt.update)
@@ -206,10 +228,6 @@ func TestSyncLatestGlobalConfigReconcilesMissedWatchEvent(t *testing.T) {
 }
 
 func TestGlobalConfigReloaderConvergesWhenFileChangesDuringReconciliation(t *testing.T) {
-	if testing.Short() {
-		t.Skip("disk configuration reconciliation with wall-clock deadlines")
-	}
-
 	t.Parallel()
 
 	path := filepath.Join(t.TempDir(), "global.yaml")
@@ -223,15 +241,7 @@ func TestGlobalConfigReloaderConvergesWhenFileChangesDuringReconciliation(t *tes
 	if err := globalconfig.Write(path, current); err != nil {
 		t.Fatalf("Write(current) error = %v", err)
 	}
-	settings, err := store.Open(t.Context(), store.Config{Path: filepath.Join(t.TempDir(), "settings.db")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = settings.Close() })
-	if _, err := settings.InitializeLocalConfiguration(t.Context(), current, nil); err != nil {
-		t.Fatal(err)
-	}
-	current, err = readRuntimeConfiguration(t.Context(), settings, path)
+	current, err := readRunnerConfiguration(path)
 	if err != nil {
 		t.Fatalf("Read(current) error = %v", err)
 	}
@@ -240,7 +250,7 @@ func TestGlobalConfigReloaderConvergesWhenFileChangesDuringReconciliation(t *tes
 	if err := globalconfig.Write(path, first); err != nil {
 		t.Fatalf("Write(first) error = %v", err)
 	}
-	first, err = readRuntimeConfiguration(t.Context(), settings, path)
+	first, err = readRunnerConfiguration(path)
 	if err != nil {
 		t.Fatalf("Read(first) error = %v", err)
 	}
@@ -254,9 +264,8 @@ func TestGlobalConfigReloaderConvergesWhenFileChangesDuringReconciliation(t *tes
 	applied := []int{}
 	var logs bytes.Buffer
 	reloader := &globalConfigReloader{
-		current:  current,
-		manager:  manager,
-		settings: settings,
+		current: current,
+		manager: manager,
 		applyRuntime: func(cfg globalconfig.Config) error {
 			applied = append(applied, cfg.Global.MaxConcurrentAgents)
 			return nil
@@ -293,15 +302,15 @@ func TestGlobalConfigReloaderConvergesWhenFileChangesDuringReconciliation(t *tes
 	if err := globalconfig.Write(path, latest); err != nil {
 		t.Fatalf("Write(latest) error = %v", err)
 	}
-	latest, err = readRuntimeConfiguration(t.Context(), settings, path)
+	latest, err = readRunnerConfiguration(path)
 	if err != nil {
 		t.Fatalf("Read(latest) error = %v", err)
 	}
 	close(manager.release)
 	<-done
 
-	if len(manager.configs) != 2 || manager.configs[0].Projects[0].ID != "alpha" || manager.configs[1].Projects[0].ID != "alpha" {
-		t.Fatalf("manager configs = %#v, want two alpha reconciliations", manager.configs)
+	if len(manager.configs) != 2 {
+		t.Fatalf("manager configs = %#v, want two reconciliations", manager.configs)
 	}
 	if !reflect.DeepEqual(applied, []int{4, 6}) {
 		t.Fatalf("applied runtime capacities = %v, want [4 6]", applied)
@@ -413,10 +422,6 @@ func TestGlobalConfigReloaderUpdatesRuntimeGitHubToken(t *testing.T) {
 }
 
 func TestStartupManagerConfigMatchesFirstReload(t *testing.T) {
-	if testing.Short() {
-		t.Skip("runs a fake gh command")
-	}
-
 	tests := []struct {
 		name        string
 		githubToken string

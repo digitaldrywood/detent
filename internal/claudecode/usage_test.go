@@ -1,0 +1,217 @@
+package claudecode
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/digitaldrywood/detent/internal/telemetry"
+)
+
+func TestReadCapacityOAuthUsage(t *testing.T) {
+	now := time.Date(2026, 12, 8, 17, 0, 0, 0, time.UTC)
+	reset5h := now.Add(3 * time.Hour).Format(time.RFC3339)
+	reset7d := now.Add(96 * time.Hour).Format(time.RFC3339)
+	expiredAt := now.Add(-time.Minute).UnixMilli()
+	validExpiry := now.Add(time.Hour).UnixMilli()
+
+	authStatusCmd := func(stdout string) CommandFactoryWithArgs {
+		return func(ctx context.Context, _ []string) *exec.Cmd {
+			return exec.CommandContext(ctx, "sh", "-c", "printf '%s' \"$1\"", "sh", stdout)
+		}
+	}
+
+	tests := []struct {
+		name           string
+		authStatusJSON string
+		credsJSON      string
+		useKeychain    bool
+		usageStatus    int
+		usageBody      string
+		wantBilling    string
+		wantAccount    string
+		want5h         *float64
+		wantWeekly     *float64
+		wantAvailable  bool
+		wantAPICalled  bool
+	}{
+		{
+			name:           "file credentials return five_hour and weekly usage with account label",
+			authStatusJSON: `{"loggedIn":true,"authMethod":"claude.ai","email":"user@example.com"}`,
+			credsJSON:      `{"claudeAiOauth":{"accessToken":"tok-file","expiresAt":` + jsonInt(validExpiry) + `}}`,
+			usageStatus:    http.StatusOK,
+			usageBody:      `{"five_hour":{"utilization":12.5,"resets_at":"` + reset5h + `"},"seven_day":{"utilization":64.2,"resets_at":"` + reset7d + `"}}`,
+			wantBilling:    "subscription",
+			wantAccount:    "user@example.com",
+			want5h:         floatPtr(12.5),
+			wantWeekly:     floatPtr(64.2),
+			wantAvailable:  true,
+			wantAPICalled:  true,
+		},
+		{
+			name:           "keychain credentials fallback when file absent",
+			authStatusJSON: `{"loggedIn":true,"authMethod":"claude.ai","email":"keychain@example.com"}`,
+			credsJSON:      `{"claudeAiOauth":{"accessToken":"tok-kc","expiresAt":` + jsonInt(validExpiry) + `}}`,
+			useKeychain:    true,
+			usageStatus:    http.StatusOK,
+			usageBody:      `{"five_hour":{"utilization":100,"resets_at":"` + reset5h + `"},"seven_day":{"utilization":40,"resets_at":"` + reset7d + `"}}`,
+			wantBilling:    "subscription",
+			wantAccount:    "keychain@example.com",
+			want5h:         floatPtr(100),
+			wantWeekly:     floatPtr(40),
+			wantAvailable:  false,
+			wantAPICalled:  true,
+		},
+		{
+			name:           "expired oauth token preserves account info without calling usage endpoint",
+			authStatusJSON: `{"loggedIn":true,"authMethod":"claude.ai","email":"expired@example.com"}`,
+			credsJSON:      `{"claudeAiOauth":{"accessToken":"tok-old","expiresAt":` + jsonInt(expiredAt) + `}}`,
+			usageStatus:    http.StatusOK,
+			usageBody:      `{}`,
+			wantBilling:    "subscription",
+			wantAccount:    "expired@example.com",
+			wantAvailable:  true,
+			wantAPICalled:  false,
+		},
+		{
+			name:           "api_key billing skips oauth usage call",
+			authStatusJSON: `{"loggedIn":true,"authMethod":"api_key","apiKeySource":"env","email":"api@example.com"}`,
+			credsJSON:      `{"claudeAiOauth":{"accessToken":"tok-file","expiresAt":` + jsonInt(validExpiry) + `}}`,
+			usageStatus:    http.StatusOK,
+			usageBody:      `{}`,
+			wantBilling:    "api_key",
+			wantAccount:    "api@example.com",
+			wantAvailable:  true,
+			wantAPICalled:  false,
+		},
+		{
+			name:           "usage endpoint failure preserves account label and billing",
+			authStatusJSON: `{"loggedIn":true,"authMethod":"claude.ai","email":"user@example.com"}`,
+			credsJSON:      `{"claudeAiOauth":{"accessToken":"tok-file","expiresAt":` + jsonInt(validExpiry) + `}}`,
+			usageStatus:    http.StatusTooManyRequests,
+			usageBody:      `{"error":"rate limited"}`,
+			wantBilling:    "subscription",
+			wantAccount:    "user@example.com",
+			wantAvailable:  true,
+			wantAPICalled:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			apiCalled := false
+			var gotAuth, gotBeta string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				apiCalled = true
+				gotAuth = r.Header.Get("Authorization")
+				gotBeta = r.Header.Get("anthropic-beta")
+				w.WriteHeader(tt.usageStatus)
+				_, _ = w.Write([]byte(tt.usageBody))
+			}))
+			defer server.Close()
+
+			configDir := t.TempDir()
+			var readKeychain func(context.Context, string) ([]byte, error)
+			if tt.useKeychain {
+				wantService := claudeKeychainServiceName(configDir, true)
+				readKeychain = func(_ context.Context, service string) ([]byte, error) {
+					if service != wantService {
+						return nil, errors.New("unexpected keychain service")
+					}
+					return []byte(tt.credsJSON), nil
+				}
+			} else if tt.credsJSON != "" {
+				if err := os.WriteFile(filepath.Join(configDir, ".credentials.json"), []byte(tt.credsJSON), 0o600); err != nil {
+					t.Fatalf("write credentials: %v", err)
+				}
+				readKeychain = func(context.Context, string) ([]byte, error) {
+					return nil, errors.New("keychain should not be called")
+				}
+			}
+
+			client := &http.Client{Transport: &http.Transport{}}
+			t.Cleanup(client.CloseIdleConnections)
+
+			backend, err := NewAgentBackend(Options{
+				CommandFactoryWithArgs: authStatusCmd(tt.authStatusJSON),
+				ConfigDir:              configDir,
+				UsageURL:               server.URL,
+				HTTPClient:             client,
+				ReadKeychain:           readKeychain,
+				Now:                    func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatalf("NewAgentBackend() error = %v", err)
+			}
+
+			obs, err := backend.ReadCapacity(t.Context())
+			if err != nil {
+				t.Fatalf("ReadCapacity() error = %v", err)
+			}
+			if apiCalled != tt.wantAPICalled {
+				t.Fatalf("apiCalled = %v, want %v", apiCalled, tt.wantAPICalled)
+			}
+			if tt.wantAPICalled {
+				if gotBeta != claudeOAuthBetaHeader {
+					t.Fatalf("anthropic-beta = %q, want %q", gotBeta, claudeOAuthBetaHeader)
+				}
+				if gotAuth == "" {
+					t.Fatal("missing Authorization header")
+				}
+			}
+			if obs.Billing != tt.wantBilling {
+				t.Fatalf("Billing = %q, want %q", obs.Billing, tt.wantBilling)
+			}
+			if obs.AccountLabel != tt.wantAccount {
+				t.Fatalf("AccountLabel = %q, want %q", obs.AccountLabel, tt.wantAccount)
+			}
+			if obs.Status.Available != tt.wantAvailable {
+				t.Fatalf("Status.Available = %v, want %v", obs.Status.Available, tt.wantAvailable)
+			}
+			if tt.want5h == nil && tt.wantWeekly == nil {
+				if obs.RateLimits != nil {
+					t.Fatalf("RateLimits = %#v, want nil", obs.RateLimits)
+				}
+				return
+			}
+			if obs.RateLimits == nil {
+				t.Fatal("RateLimits = nil, want populated")
+			}
+			if tt.want5h != nil {
+				got := obs.RateLimits.Primary
+				if got == nil || got.WindowKind != "five_hour" || got.PercentUsed == nil || *got.PercentUsed != *tt.want5h {
+					t.Fatalf("Primary = %#v, want five_hour %.1f", got, *tt.want5h)
+				}
+				if got.ResetAt == nil || got.ResetAt.Format(time.RFC3339) != reset5h {
+					t.Fatalf("Primary.ResetAt = %v, want %s", got.ResetAt, reset5h)
+				}
+				if *tt.want5h >= 100 && got.Status != telemetry.RateLimitStatusExhausted {
+					t.Fatalf("Primary.Status = %q, want exhausted", got.Status)
+				}
+			}
+			if tt.wantWeekly != nil {
+				got := obs.RateLimits.Secondary
+				if got == nil || got.WindowKind != "weekly" || got.PercentUsed == nil || *got.PercentUsed != *tt.wantWeekly {
+					t.Fatalf("Secondary = %#v, want weekly %.1f", got, *tt.wantWeekly)
+				}
+				if got.ResetAt == nil || got.ResetAt.Format(time.RFC3339) != reset7d {
+					t.Fatalf("Secondary.ResetAt = %v, want %s", got.ResetAt, reset7d)
+				}
+			}
+		})
+	}
+}
+
+func floatPtr(v float64) *float64 { return &v }
+
+func jsonInt(v int64) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}

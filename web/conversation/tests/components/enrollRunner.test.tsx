@@ -8,13 +8,14 @@ import userEvent from "@testing-library/user-event";
 import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from "@tanstack/react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ClientContext } from "../../src/app/client.ts";
-import { EnrollRunnerDialog, type PendingEnrollment } from "../../src/app/fleet/EnrollRunner.tsx";
+import { accountKey, ClientContext } from "../../src/app/client.ts";
+import { EnrollRunnerDialog, runnerAssistPrompt, runnerMachinePrompt, type PendingEnrollment } from "../../src/app/fleet/EnrollRunner.tsx";
 import { RunnersSettings } from "../../src/app/fleet/RunnersSection.tsx";
 import { useAccountApi } from "../../src/app/account/context.ts";
 import { useResource } from "../../src/app/account/useResource.ts";
 import type { ConversationClient } from "../../src/runtime/bootstrap.ts";
 import type { FleetRunner } from "../../src/contracts/account.ts";
+import { DraftStore } from "../../src/runtime/state/drafts.ts";
 import fleetFixture from "../../src/contracts/fixtures/account-fleet.json";
 
 let client: ConversationClient | undefined;
@@ -25,6 +26,7 @@ if (typeof globalThis.PointerEvent === "undefined") {
 
 afterEach(() => {
   cleanup();
+  localStorage.clear();
   client?.handles.clear();
   client = undefined;
   vi.useRealTimers();
@@ -89,7 +91,10 @@ async function mountDialog(projectIds?: readonly string[], settings = false, ini
       )}
     </ClientContext.Provider>,
   );
-  if (!settings && selectTier) fireEvent.click(await screen.findByRole("radio", { name: "Sandbox" }));
+  if (!settings) {
+    fireEvent.click(await screen.findByRole("button", { name: "Need manual token, custom concurrency, or a Fly Sprite?" }));
+    if (selectTier) fireEvent.click(await screen.findByRole("radio", { name: "Sandbox" }));
+  }
   if (!settings && initialFleetRead === undefined && selectTier) {
     await waitFor(() => expect((screen.getByRole("button", { name: "Create command" }) as HTMLButtonElement).disabled).toBe(false));
   }
@@ -117,13 +122,18 @@ describe("the Enroll dialog", () => {
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Owner's $host" } });
     await waitFor(() => expect((screen.getByRole("button", { name: "Create command" }) as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(screen.getByRole("button", { name: "Create command" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Copy the install and register command" }));
+    const copy = await screen.findByRole("button", { name: "Copy the install and register command" });
+    await act(async () => { fireEvent.click(copy); });
+    expect(copy.textContent).toBe("Copied");
     expect(writeText.mock.calls[0]![0]).toContain("install.ps1 | iex;");
     expect(writeText.mock.calls[0]![0]).toContain("--name 'Owner''s $host' --isolation-tier native-trusted --service");
     expect(writeText.mock.calls[0]![0]).toContain("--token 'det_enroll_secret'");
     expect(document.body.textContent).not.toContain("det_enroll_secret");
     expect(document.body.textContent).toContain("--token 'detent_••••••••'");
-    expect(screen.getByRole("radio", { name: "Windows" }).matches(":disabled")).toBe(true);
+    expect(screen.queryByRole("radio", { name: "Windows" })).toBeNull();
+    writeText.mockRejectedValueOnce(new Error("Clipboard denied"));
+    await act(async () => { fireEvent.click(copy); });
+    expect(copy.textContent).toBe("Copy failed");
   });
 
   it.each([false, true])("warns when a connected runner reports no providers (providers: %s)", async (hasProviders) => {
@@ -288,9 +298,9 @@ describe("the Enroll dialog", () => {
     expect(writeText.mock.calls[0]![0]).not.toContain("--service");
     expect(document.body.innerHTML).not.toContain("det_enroll_secret");
   });
-  it.each([null, "Sandbox", "Full access"])("restores the machine access choice %s after choosing a Sprite", async (choice) => {
+  it.each(["Sandbox", "Full access"])("restores the machine access choice %s after choosing a Sprite", async (choice) => {
     await mountDialog(undefined, false, [], undefined, true, "v1.2.3", false);
-    if (choice !== null) fireEvent.click(screen.getByRole("radio", { name: choice }));
+    fireEvent.click(screen.getByRole("radio", { name: choice }));
     fireEvent.click(screen.getByRole("radio", { name: "A Fly Sprite" }));
     expect(screen.getByRole("radio", { name: "Full access" }).getAttribute("aria-checked")).toBe("true");
     fireEvent.click(screen.getByRole("radio", { name: "A machine I run" }));
@@ -305,22 +315,18 @@ describe("the Enroll dialog", () => {
     expect(screen.queryByText("Sandbox on a Fly Sprite needs a passing isolation probe on that runner: update the runner, then switch it to Sandbox once it reports sandbox support.")).toBeNull();
   });
 
-  it.each([["Sandbox", "sandbox"], ["Full access", "native-trusted"]] as const)("requires an explicit %s selection and carries it into the register command", async (label, tier) => {
+  it.each([["Sandbox", "sandbox"], ["Full access", "native-trusted"]] as const)("defaults to Sandbox and carries %s into the register command", async (label, tier) => {
     userEvent.setup();
     const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
     const { onEnrolled, enrollmentRequests, projects } = await mountDialog(undefined, false, [], undefined, false, "v1.2.3", false);
     const create = await screen.findByRole("button", { name: "Create command" }) as HTMLButtonElement;
-    expect(create.disabled).toBe(true);
-    expect(screen.getByText("Choose Sandbox or Full access to create a command.")).toBeTruthy();
+    await waitFor(() => expect(create.disabled).toBe(false));
     expect(screen.getByRole("radio", { name: "Sandbox" }).getAttribute("aria-disabled")).not.toBe("true");
     expect(screen.getByRole("radio", { name: "Full access" }).getAttribute("aria-disabled")).not.toBe("true");
-    expect(screen.getByRole("radio", { name: "Sandbox" }).getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByRole("radio", { name: "Sandbox" }).getAttribute("aria-checked")).toBe("true");
     expect(screen.getByRole("radio", { name: "Full access" }).getAttribute("aria-checked")).toBe("false");
-    fireEvent.click(create);
-    expect(enrollmentRequests).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("radio", { name: label }));
     await waitFor(() => expect(create.disabled).toBe(false));
-    expect(screen.queryByText("Choose Sandbox or Full access to create a command.")).toBeNull();
     expect(projects.length).toBeGreaterThan(1);
     expect((screen.getByLabelText("Concurrency") as HTMLInputElement).value).toBe("1");
     expect(screen.getByText(/each with its own workspace and agent/)).toBeDefined();
@@ -366,6 +372,7 @@ describe("the Enroll dialog", () => {
     await mountDialog(undefined, true);
     await user.click(await screen.findByRole("button", { name: "Add runner" }));
     await user.click(await screen.findByRole("menuitem", { name: "Manual" }));
+    await user.click(await screen.findByRole("button", { name: "Need manual token, custom concurrency, or a Fly Sprite?" }));
     await user.click(screen.getByRole("radio", { name: "Sandbox" }));
     await user.type(screen.getByLabelText("Name"), "Build host");
     await user.click(screen.getByRole("button", { name: "Create command" }));
@@ -386,13 +393,14 @@ describe("the Enroll dialog", () => {
     expect(screen.getByText(/^No check-in yet · expires /)).toBeDefined();
 
     await user.click(screen.getByRole("button", { name: "Make a new command" }));
+    await user.click(await screen.findByRole("button", { name: "Need manual token, custom concurrency, or a Fly Sprite?" }));
     expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("Build host");
-    expect((screen.getByRole("button", { name: "Create command" }) as HTMLButtonElement).disabled).toBe(true);
     expect(document.body.innerHTML).not.toContain(token);
     expect(document.body.innerHTML).not.toContain("detent hub runner register");
     await user.keyboard("{Escape}");
     await user.click(screen.getByRole("button", { name: "Add runner" }));
     await user.click(await screen.findByRole("menuitem", { name: "Manual" }));
+    await user.click(await screen.findByRole("button", { name: "Need manual token, custom concurrency, or a Fly Sprite?" }));
     await user.click(screen.getByRole("radio", { name: "Sandbox" }));
     expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("");
   });
@@ -409,6 +417,7 @@ describe("the Enroll dialog", () => {
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: "Add runner" }));
     await user.click(await screen.findByRole("menuitem", { name: "Manual" }));
+    await user.click(await screen.findByRole("button", { name: "Need manual token, custom concurrency, or a Fly Sprite?" }));
     await user.click(screen.getByRole("radio", { name: "Sandbox" }));
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: name } });
     vi.useFakeTimers();
@@ -526,5 +535,128 @@ describe("the Enroll dialog", () => {
     fireEvent.change(screen.getByLabelText("Runner scope"), { target: { value: "projects" } });
     for (const project of projects) fireEvent.click(projectBox(project.id));
     expect(create.disabled).toBe(true);
+  });
+
+  it("drafts an organization-wide chat request without creating an enrollment", async () => {
+    const user = userEvent.setup();
+    const { enrollmentRequests } = await mountDialog(undefined, true);
+    const drafts = new DraftStore();
+    client!.drafts = drafts;
+    (client as unknown as { bootstrap: unknown }).bootstrap = { organization: { id: "org_build" }, actor: { principal_id: "usr_owner" } };
+    await user.click(await screen.findByRole("button", { name: "Add runner" }));
+    await user.click(await screen.findByRole("menuitem", { name: "AI assisted" }));
+    const assistance = await screen.findByRole("dialog", { name: "Add a runner" });
+    expect((within(assistance).getByLabelText("Project") as HTMLSelectElement).value).toBe("");
+    const steps = within(assistance).getByRole("list", { name: "Setup steps" });
+    expect(steps.textContent).toContain("detent connect --url https://hub.example.test");
+    expect(steps.textContent).toContain("\"All current and future projects\"");
+    const writeText = vi.spyOn(globalThis.navigator.clipboard, "writeText");
+    const copy = within(assistance).getByRole("button", { name: "Copy AI prompt" });
+    await user.click(copy);
+    expect(writeText).toHaveBeenCalledWith(runnerMachinePrompt({ projectOnly: false, hubUrl: "https://hub.example.test", minimumVersion: "1.2.3" }));
+    expect(copy.textContent).toBe("Copied");
+    writeText.mockRejectedValueOnce(new Error("denied"));
+    await user.click(copy);
+    expect(copy.textContent).toBe("Copy failed");
+    await user.click(within(assistance).getByRole("button", { name: "Open chat" }));
+    const draft = drafts.readDraft({ accountKey: accountKey(client!), projectId: "", conversationId: "new" });
+    expect(draft).toContain("all current and future projects in this organization");
+    expect(draft).toContain("Fly Sprite or a machine I run");
+    expect(draft).toContain("command -v detent");
+    expect(draft).toContain("ask me before updating");
+    expect(draft).toContain("1.2.3 or newer");
+    expect(draft).toContain("Ask me whether the browser I will approve in is on this same computer");
+    expect(draft).toContain('detent connect --url https://hub.example.test --name "<name>" --remote');
+    expect(draft).toContain("what I want this computer called in Detent");
+    expect(draft).toContain("approval page and later from the runner’s page");
+    expect(draft).toContain("detent connect --help");
+    expect(draft).toContain("ask me before updating detent");
+    expect(draft).toContain("Show me the link and code exactly as printed");
+    expect(draft).toContain("sign in, enter the code, confirm the computer, choose the projects and approve within 10 minutes");
+    expect(draft).toContain("Leave the command running until it reports connected");
+    expect(draft).toContain("Do not rerun it while I am approving");
+    expect(draft).not.toContain("127.0.0.1");
+    expect(draft).toContain("```sh\n   detent connect --url https://hub.example.test --name \"<name>\"\n   ```");
+    expect(draft).toContain("\"All current and future projects\"");
+    expect(draft).not.toContain("hub runner register");
+    expect(draft).not.toContain("creating the enrollment token");
+    expect(enrollmentRequests).not.toHaveBeenCalled();
+  });
+
+  it("has a project-only chat request choose that project on the connect approval page", () => {
+    const draft = runnerAssistPrompt({ projectOnly: true, hubUrl: "https://hub.example.test", minimumVersion: "1.2.3" });
+    expect(draft).toContain("this project only");
+    expect(draft).toContain("command -v detent");
+    expect(draft).toContain("```sh\n   detent connect --url https://hub.example.test --name \"<name>\"\n   ```");
+    expect(draft).toContain("\"Only the projects I select\" and tick this project");
+    expect(draft).toContain("I must not approve");
+    expect(draft).toContain("serves only this project");
+    expect(draft).not.toContain("All current and future projects");
+    expect(draft).not.toContain("Sprite pool");
+    const machine = runnerMachinePrompt({ projectOnly: true, hubUrl: "https://hub.example.test", minimumVersion: "1.2.3" });
+    expect(machine).toContain("add this computer as a Detent runner for this project only");
+    expect(machine).toContain("Ask me whether the browser I will approve in is on this same computer");
+    expect(machine).toContain("--remote");
+    expect(machine).toContain("Show me the link and code exactly as printed");
+    expect(machine).toContain("\"Only the projects I select\" and tick this project");
+    expect(machine).not.toContain("Fly Sprite");
+    const named = runnerMachinePrompt({ projectOnly: true, projectName: "example-project", hubUrl: "https://hub.example.test" });
+    expect(named).toContain("for the project \"example-project\" only");
+    expect(named).toContain("tick the project \"example-project\"");
+  });
+
+  it("opens in quick connect mode with detent connect and advances when a runner checks in", async () => {
+    let runners: FleetRunner[] = [];
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      current: "v1.2.3",
+      minimum_runner_version: "1.2.3",
+      runners,
+      usage: { window_ends_at: "", allowances: {} },
+      spend: null,
+    }), { status: 200 })));
+    client = {
+      account: {
+        version: "v1.2.3",
+        organization: { id: "org_build" },
+        organizations: [{ current: true, public_url: "https://hub.example.test" }],
+        actor: { can_manage_runners: true },
+        projects: [{ id: "project_build", name: "Build", can_manage_runners: true }],
+      },
+      http: { origin: "", apiBase: "/api/v2/organizations/org_build", csrfToken: "csrf" },
+      handles: new Map(),
+    } as unknown as ConversationClient;
+    const onConnected = vi.fn<(entry: PendingEnrollment) => void>();
+    function QuickDialog() {
+      const api = useAccountApi();
+      const fleet = useResource(() => api.fleet(), [api]);
+      return <EnrollRunnerDialog open onOpenChange={() => undefined} onEnrolled={vi.fn()} onConnected={onConnected} fleet={fleet} />;
+    }
+    const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+    vi.useFakeTimers();
+    render(
+      <ClientContext.Provider value={client}>
+        <QuickDialog />
+      </ClientContext.Provider>,
+    );
+    expect(screen.getByRole("heading", { name: "Hand this to your AI" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Or connect from your terminal" })).toBeTruthy();
+    expect(document.body.textContent).toContain("detent connect --url https://hub.example.test");
+    expect(document.body.textContent).toContain("supported coding CLI");
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    fireEvent.click(screen.getByRole("button", { name: "Copy prompt for your AI" }));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("command -v detent"));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("detect how it was installed"));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("ask me before updating"));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("1.2.3 or newer"));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("detent connect --url https://hub.example.test"));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("supported Detent coding CLIs"));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("ask me which one to use"));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("gh auth status"));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("detent doctor"));
+    expect(writeText.mock.calls[0]![0]).not.toContain("det_enroll_");
+    runners = [{ ...fleetFixture.runners[0]!, id: "rnr_quick", display_name: "Quick host", has_heartbeat: true } as FleetRunner];
+    await act(() => vi.advanceTimersByTimeAsync(2_000));
+    expect(screen.getByText("Quick host is connected")).toBeTruthy();
+    expect(onConnected).toHaveBeenCalledWith(expect.objectContaining({ id: "rnr_quick", name: "Quick host" }));
   });
 });

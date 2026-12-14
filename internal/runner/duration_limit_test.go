@@ -20,10 +20,6 @@ import (
 )
 
 func TestRunnerEnforcesConfiguredDurationLimits(t *testing.T) {
-	if testing.Short() {
-		t.Skip("real-time lifecycle and timeout integration")
-	}
-
 	t.Parallel()
 
 	tests := []struct {
@@ -59,7 +55,7 @@ func TestRunnerEnforcesConfiguredDurationLimits(t *testing.T) {
 			durationLimit := &controlledDurationLimit{}
 			agentBackend := &durationBlockingAgentBackend{expireDuration: durationLimit.Expire, turns: tt.wantTurns}
 			sessionStore := &fakeSessionStore{sessionID: 1496}
-			runner, err := NewRunner(Dependencies{
+			runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
 				Workflow: config.Workflow{
 					Config: config.Config{Agent: tt.agent},
 					Prompt: "Work",
@@ -145,9 +141,9 @@ func TestRunnerSessionLifetimeReapsWorkerAndRecordsCause(t *testing.T) {
 	}
 	backend := &durationWorkerAgentBackend{identity: identity, expireSession: durationLimit.Expire}
 	var reaped procgroup.Identity
-	var workspaceReaped string
+	var scratchReaped string
 	var logs bytes.Buffer
-	runner, err := NewRunner(Dependencies{
+	runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
 		Workflow:     config.Workflow{Config: config.Config{Agent: config.Agent{MaxSessionDurationMS: 25}}, Prompt: "Work"},
 		Workspace:    &fakeWorkspaceBackend{info: workspace.Info{Path: workspacePath, Key: "issue-session-lifetime"}},
 		AgentBackend: backend,
@@ -159,7 +155,7 @@ func TestRunnerSessionLifetimeReapsWorkerAndRecordsCause(t *testing.T) {
 			return procgroup.TerminationOutcomeKilled, nil
 		},
 		ReapWorkspaceProcesses: func(_ context.Context, path string, _ time.Duration) (int, error) {
-			workspaceReaped = path
+			scratchReaped = path
 			return 2, nil
 		},
 	})
@@ -174,8 +170,8 @@ func TestRunnerSessionLifetimeReapsWorkerAndRecordsCause(t *testing.T) {
 	if reaped != identity {
 		t.Fatalf("reaped identity = %#v, want %#v", reaped, identity)
 	}
-	if workspaceReaped != workspacePath {
-		t.Fatalf("reaped workspace = %q, want %q", workspaceReaped, workspacePath)
+	if len(processStore.workerProcesses) == 0 || scratchReaped == "" || scratchReaped != processStore.workerProcesses[0].CleanupPath {
+		t.Fatalf("reaped scratch = %q, registrations = %v", scratchReaped, processStore.workerProcesses)
 	}
 	for _, want := range []string{
 		"event=worker_orphan_processes_reaped",
@@ -250,8 +246,8 @@ func TestRunnerReapsWorkerAfterTerminalTurn(t *testing.T) {
 					PID: identity.PID, GroupID: identity.GroupID, StartedAt: identity.StartedAt,
 				}},
 			}
-			workspaceReaped := ""
-			runner, err := NewRunner(Dependencies{
+			scratchReaped := ""
+			runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
 				Workflow:     config.Workflow{Prompt: "Work"},
 				Workspace:    &fakeWorkspaceBackend{info: workspace.Info{Path: workspacePath, Key: "issue-terminal-worker"}},
 				AgentBackend: terminalWorkerAgentBackend{identity: identity, err: tt.turnErr},
@@ -261,7 +257,7 @@ func TestRunnerReapsWorkerAfterTerminalTurn(t *testing.T) {
 					return procgroup.TerminationOutcomeAlreadyExited, nil
 				},
 				ReapWorkspaceProcesses: func(_ context.Context, path string, _ time.Duration) (int, error) {
-					workspaceReaped = path
+					scratchReaped = path
 					return 0, nil
 				},
 			})
@@ -278,8 +274,8 @@ func TestRunnerReapsWorkerAfterTerminalTurn(t *testing.T) {
 			if len(processStore.reaps) != 1 || processStore.reaps[0].Reason != tt.wantReason || processStore.reaps[0].Outcome != store.WorkerProcessOutcomeAlreadyExited {
 				t.Fatalf("reap records = %#v, want reason %q", processStore.reaps, tt.wantReason)
 			}
-			if workspaceReaped != workspacePath {
-				t.Fatalf("reaped workspace = %q, want %q", workspaceReaped, workspacePath)
+			if len(processStore.workerProcesses) == 0 || scratchReaped == "" || scratchReaped != processStore.workerProcesses[0].CleanupPath {
+				t.Fatalf("reaped scratch = %q, registrations = %v", scratchReaped, processStore.workerProcesses)
 			}
 			for _, want := range []string{
 				"event=worker_orphan_processes_reaped",
@@ -296,10 +292,6 @@ func TestRunnerReapsWorkerAfterTerminalTurn(t *testing.T) {
 }
 
 func TestRunnerSessionDurationSpansResumeFallback(t *testing.T) {
-	if testing.Short() {
-		t.Skip("real-time lifecycle and timeout integration")
-	}
-
 	t.Parallel()
 
 	sessionDurationLimit := &controlledDurationLimit{}
@@ -314,7 +306,7 @@ func TestRunnerSessionDurationSpansResumeFallback(t *testing.T) {
 			ProviderSessionID: "session-1495",
 		},
 	}
-	runner, err := NewRunner(Dependencies{
+	runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
 		Workflow: config.Workflow{
 			Config: config.Config{
 				Agent: config.Agent{
@@ -389,7 +381,7 @@ func TestRunnerMergeFallbackValidationOutlivesResolutionBudget(t *testing.T) {
 			return workspace.MergePrepareResult{Status: workspace.MergePrepareStatusClean, HeadSHA: "validated-head"}, nil
 		},
 	}
-	runner, err := NewRunner(Dependencies{
+	runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
 		Workflow: config.Workflow{Config: config.Config{Agent: config.Agent{
 			MaxSessionDurationMS: 25,
 		}}},
@@ -536,10 +528,6 @@ func TestRunAgentBackendTurnPropagatesDurationContextToUpdates(t *testing.T) {
 }
 
 func TestRunnerValidatorUpdatePersistenceUsesSessionDurationContext(t *testing.T) {
-	if testing.Short() {
-		t.Skip("real-time lifecycle and timeout integration")
-	}
-
 	t.Parallel()
 
 	sessionDurationLimit := &controlledDurationLimit{}
@@ -547,7 +535,7 @@ func TestRunnerValidatorUpdatePersistenceUsesSessionDurationContext(t *testing.T
 		fakeSessionStore: &fakeSessionStore{sessionID: 1496},
 		expireSession:    sessionDurationLimit.Expire,
 	}
-	runner, err := NewRunner(Dependencies{
+	runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
 		Workflow: config.Workflow{
 			Config: config.Config{
 				Agent: config.Agent{MaxSessionDurationMS: 25},

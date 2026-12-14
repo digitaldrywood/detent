@@ -6,6 +6,10 @@ on:
       version:
         required: true
         type: string
+      postgres_cutover:
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -14,7 +18,7 @@ jobs:
   deploy:
     name: Deploy and smoke production
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: ${{ inputs.postgres_cutover && 360 || 20 }}
     environment:
       name: production
       url: https://cloud.detent.build
@@ -24,7 +28,7 @@ jobs:
           ref: ${{ github.sha }}
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.26.10'
+          go-version: '1.27.3'
           cache: true
       - uses: actions/download-artifact@v8
         with:
@@ -41,9 +45,14 @@ jobs:
           KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_COMMIT: ${{ steps.source.outputs.commit }}
+          POSTGRES_CUTOVER: ${{ inputs.postgres_cutover }}
         run: |
           set -euo pipefail
-          bash scripts/deploy-release.sh production "$RELEASE_COMMIT" "$RELEASE_VERSION" 2>&1 | tee "$RUNNER_TEMP/release-production.log"
+          if [ "$POSTGRES_CUTOVER" = true ]; then
+            bash scripts/deploy-release.sh production "$RELEASE_COMMIT" "$RELEASE_VERSION" postgres-cutover 2>&1 | tee "$RUNNER_TEMP/release-production.log"
+          else
+            bash scripts/deploy-release.sh production "$RELEASE_COMMIT" "$RELEASE_VERSION" 2>&1 | tee "$RUNNER_TEMP/release-production.log"
+          fi
       - name: Smoke deployed release
         id: smoke
         env:
@@ -82,4 +91,4 @@ jobs:
           name: release-production-evidence
           path: ${{ runner.temp }}/release-production*
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 1

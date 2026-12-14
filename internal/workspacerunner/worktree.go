@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/digitaldrywood/detent/internal/hubclient"
+	commandshell "github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/workspace"
 	"github.com/digitaldrywood/detent/internal/workspacesession"
 )
@@ -27,7 +28,8 @@ type GitWorktree struct {
 	// Backend is the runner's worktree backend.
 	Backend workspace.Backend
 	// ProjectID scopes the worktree key, as it does for a run.
-	ProjectID string
+	ProjectID   string
+	NativeScope workspace.AttemptWorkspace
 	// Resolve maps a work item onto the identifier the runner's own runs key
 	// their worktrees on. A retained workspace cannot be served without it.
 	Resolve func(ctx context.Context, workItemID string) (string, error)
@@ -41,8 +43,16 @@ type GitWorktree struct {
 }
 
 // hold marks path as served until Release.
-func (g *GitWorktree) hold(path string) {
-	release := workspace.HoldSession(path)
+func (g *GitWorktree) hold(ctx context.Context, path string) error {
+	release, err := workspace.HoldSession(ctx, path)
+	if err != nil {
+		return err
+	}
+	g.recordHold(path, release)
+	return nil
+}
+
+func (g *GitWorktree) recordHold(path string, release func()) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.holds == nil {
@@ -106,7 +116,9 @@ func (g *GitWorktree) Prepare(ctx context.Context, workspaceID string, checkout 
 	if err != nil {
 		return "", fmt.Errorf("create workspace worktree: %w", err)
 	}
-	g.hold(info.Path)
+	if err := g.hold(ctx, info.Path); err != nil {
+		return "", fmt.Errorf("hold workspace worktree: %w", err)
+	}
 	if info.Created {
 		g.mu.Lock()
 		if g.created == nil {
@@ -195,7 +207,7 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 		args = append([]string{"-C", dir}, args...)
 	}
 	command := exec.CommandContext(ctx, "git", args...) // #nosec G204 -- arguments are fixed subcommands and validated commit ids or ref names; git runs without a shell.
-	output, err := command.CombinedOutput()
+	output, err := commandshell.CommandOutput(ctx, command, true)
 	if err != nil {
 		return "", fmt.Errorf("git %s: %w: %s", args[len(args)-1], err, strings.TrimSpace(string(output)))
 	}
@@ -213,11 +225,25 @@ func (g *GitWorktree) retained(ctx context.Context, checkout hubclient.Workspace
 	if err != nil {
 		return "", fmt.Errorf("resolve retained worktree for %s: %w", checkout.WorkItemID, err)
 	}
-	info, err := existing.Existing(workspace.Issue{ProjectID: g.ProjectID, ID: checkout.WorkItemID, Identifier: identifier})
+	attempt := g.NativeScope
+	attempt.Attempt = checkout.AttemptID
+	if attempt.Key() == "" {
+		return "", errors.New("retained worktree requires the bound organization, project and attempt")
+	}
+	issue := workspace.Issue{ProjectID: g.ProjectID, ID: checkout.WorkItemID, Identifier: identifier, AttemptWorkspace: attempt}
+	info, err := existing.Existing(issue)
 	if err != nil {
 		return "", fmt.Errorf("find retained worktree for %s: %w", identifier, err)
 	}
-	g.hold(info.Path)
+	release, err := workspace.HoldSession(ctx, info.Path)
+	if err != nil {
+		return "", fmt.Errorf("hold retained worktree for %s: %w", identifier, err)
+	}
+	if _, err := existing.Existing(issue); err != nil {
+		release()
+		return "", fmt.Errorf("retained worktree for %s unavailable: %w", identifier, err)
+	}
+	g.recordHold(info.Path, release)
 	return info.Path, nil
 }
 

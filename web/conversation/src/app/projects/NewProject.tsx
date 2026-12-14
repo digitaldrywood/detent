@@ -62,8 +62,12 @@ export function createdProjectId(created: unknown): string | null {
  * project list the sidebar, the palette and the runner enrollment read, and
  * only a fresh load brings the new project into it.
  */
+export function projectSetupPath(projectId: string): string {
+  return `/projects/${encodeURIComponent(projectId)}/setup`;
+}
+
 function openCreatedProject(projectId: string | null): void {
-  globalThis.location?.assign(hubPath(projectId === null ? "/work" : projectBoardPath(projectId)));
+  globalThis.location?.assign(hubPath(projectId === null ? "/work" : projectSetupPath(projectId)));
 }
 
 export function NewProjectProvider({

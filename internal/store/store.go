@@ -3,25 +3,21 @@ package store
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
 	admissionmodel "github.com/digitaldrywood/detent/internal/admission/model"
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/auth"
-	"github.com/digitaldrywood/detent/internal/compute"
 	"github.com/digitaldrywood/detent/internal/efficiency"
 	"github.com/digitaldrywood/detent/internal/failureattribution"
 	"github.com/digitaldrywood/detent/internal/operations"
+	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	"github.com/digitaldrywood/detent/internal/schedulehealth"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
-	"github.com/digitaldrywood/detent/internal/store/sqlc"
 	"github.com/digitaldrywood/detent/internal/workflowmetrics"
 )
 
 type Backend string
-
-const BackendSQLite Backend = "sqlite"
 
 const (
 	SessionStateRunning               = "running"
@@ -34,19 +30,11 @@ const (
 	WorkerProcessOutcomeStaleIdentity = "stale_identity"
 )
 
-const defaultBusyTimeout = 5 * time.Second
-
 var (
 	ErrNotFound            = errors.New("store record not found")
 	ErrWorkAttemptTerminal = errors.New("work attempt is already terminal")
 	ErrProjectRequired     = errors.New("project_id is required")
 )
-
-type Config struct {
-	Backend     Backend
-	Path        string
-	BusyTimeout time.Duration
-}
 
 type Store interface {
 	LocalConfigurationStore
@@ -79,7 +67,6 @@ type Store interface {
 	efficiency.Reader
 	APIKeyStore
 	WorkerGenerationStore
-	Queries() *sqlc.Queries
 	Close() error
 }
 
@@ -165,10 +152,6 @@ type WorkflowMetricsStore interface {
 
 type ProvenanceStore interface {
 	ProvenanceAttributionTrustBoundary(context.Context) (time.Time, error)
-}
-
-type LocalAdmissionStore interface {
-	ListLocalAdmittedIssueIDs(context.Context, string) ([]string, error)
 }
 
 type WorkAttemptStore interface {
@@ -416,6 +399,10 @@ type RunStop struct {
 }
 
 type SessionStart struct {
+	Worker                       *WorkerProcessRegistration `json:",omitempty"`
+	PRNumber                     int64
+	PRHeadSHA                    string
+	PRBaseSHA                    string
 	RunID                        int64
 	WorkAttemptID                int64
 	ProjectID                    string
@@ -447,6 +434,7 @@ type SessionProviderIdentity struct {
 }
 
 type WorkerProcessIdentity struct {
+	StartKey  string `json:",omitempty"`
 	PID       int
 	GroupID   int
 	StartedAt time.Time
@@ -474,11 +462,7 @@ type WorkerProcess struct {
 	OwnerGeneration int64
 }
 
-type WorkerProcessReap struct {
-	ReapedAt time.Time
-	Outcome  string
-	Reason   string
-}
+type WorkerProcessReap = sessionmodel.WorkerProcessReap
 
 type SessionResumeState struct {
 	ResumedFromSessionID         int64
@@ -486,27 +470,10 @@ type SessionResumeState struct {
 	OrphanRecoveryFallbackReason string
 }
 
-type SessionFinish struct {
-	TurnStartRefused      bool
-	CompletedAt           time.Time
-	Turns                 int64
-	InputTokens           int64
-	CachedInputTokens     int64
-	OutputTokens          int64
-	ReasoningOutputTokens int64
-	TotalTokens           int64
-	ModelContextWindow    *int64
-	RuntimeSeconds        int64
-	FinalState            string
-	Model                 string
-	ProviderThreadID      string
-	ProviderSessionID     string
-	ResumedFromSessionID  int64
-	RuntimeIdentity       agentidentity.Identity
-	SkillDraftProposed    bool
-}
+type SessionFinish = sessionmodel.SessionFinish
 
 type AgentResumeLookup struct {
+	NativeAttemptID  string
 	WorkAttemptID    int64
 	ProjectID        string
 	IssueID          string
@@ -584,29 +551,7 @@ type APIUsageLog struct {
 	CreatedAt  time.Time
 }
 
-type UsageEvent struct {
-	Compute                *compute.Usage
-	ProjectID              string
-	RunID                  int64
-	SessionID              int64
-	IssueID                string
-	Identifier             string
-	PRNumber               *int64
-	Model                  string
-	InputTokens            int64
-	CachedInputTokens      int64
-	OutputTokens           int64
-	ReasoningOutputTokens  int64
-	TotalTokens            int64
-	ModelContextWindow     *int64
-	CostUSD                float64
-	ProjectedCostUSD       *float64
-	ProjectionOvershootUSD float64
-	RuntimeSeconds         int64
-	StartedAt              time.Time
-	FinishedAt             time.Time
-	Outcome                string
-}
+type UsageEvent = sessionmodel.UsageEvent
 
 type WorkflowPhaseEvent = workflowmetrics.PhaseEvent
 
@@ -1195,6 +1140,8 @@ type IssueSpendSince struct {
 	LastSessionAt  time.Time
 }
 
+const OverflowTokenModel = ""
+
 type ModelTokenSpend struct {
 	Model                 string
 	InputTokens           int64
@@ -1203,25 +1150,4 @@ type ModelTokenSpend struct {
 	ReasoningOutputTokens int64
 	TotalTokens           int64
 	Sessions              int64
-}
-
-func Open(ctx context.Context, cfg Config) (Store, error) {
-	switch cfg.Backend {
-	case "", BackendSQLite:
-		return openSQLite(ctx, cfg)
-	default:
-		return nil, fmt.Errorf("unsupported store backend %q", cfg.Backend)
-	}
-}
-
-func busyTimeoutMillis(timeout time.Duration) int64 {
-	if timeout <= 0 {
-		return defaultBusyTimeout.Milliseconds()
-	}
-
-	millis := timeout.Milliseconds()
-	if millis < 1 {
-		return 1
-	}
-	return millis
 }

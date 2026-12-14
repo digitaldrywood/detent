@@ -26,6 +26,7 @@ const MaxBytes = conversation.MaxAttachmentBytes
 const HARMediaType = "application/har+json"
 const MaxPixels = 16000000
 const OrphanTTL = conversation.AttachmentTTL
+const ExpiringRetentionTTL = 30 * 24 * time.Hour
 
 var ErrInvalid = errors.New("invalid attachment")
 var ErrTooLarge = errors.New("attachment exceeds 20 MiB")

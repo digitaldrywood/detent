@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"syscall"
 	"testing"
@@ -61,14 +62,13 @@ func TestDoctorLiveReachability(t *testing.T) {
 			dispatch := checkDoctorDispatchStalls(t.Context(), boot, "", deps)
 			notifications := checkDoctorHealthNotificationDelivery(t.Context(), boot, "", deps)
 			service := checkDoctorDetentService(t.Context(), boot, buildinfo.Info{}, deps)
-			stale := checkDoctorFleetStaleness(t.Context(), boot, "", deps)
 			drift := checkDoctorWorkflowDrift(t.Context(), globalconfig.Config{Projects: []globalconfig.Project{{ID: "detent"}}}, boot, deps)
 			port := checkDoctorServerPort(t.Context(), boot, deps)
-			if calls != 7 {
-				t.Fatalf("health calls = %d, want 7", calls)
+			if calls != 6 {
+				t.Fatalf("health calls = %d, want 6", calls)
 			}
 			if tt.unavailable != "" {
-				for _, check := range []doctorCheck{stranded, stale, drift[0], dispatch, notifications} {
+				for _, check := range []doctorCheck{stranded, drift[0], dispatch, notifications} {
 					if check.Status != doctorWarn || !strings.Contains(check.Detail, tt.unavailable) {
 						t.Errorf("unavailable evidence = %+v, want warning containing %q", check, tt.unavailable)
 					}
@@ -81,8 +81,8 @@ func TestDoctorLiveReachability(t *testing.T) {
 			if tt.status == "needs_attention" && (len(service) == 0 || service[0].Status != doctorWarn || !strings.Contains(service[0].Detail, tt.status)) {
 				t.Errorf("unhealthy service warning missing: %+v", service)
 			}
-			if len(stranded.StrandedIssues) != 1 || len(stale.StalenessWarnings) != 1 {
-				t.Errorf("live findings suppressed: stranded=%+v stale=%+v", stranded, stale)
+			if len(stranded.StrandedIssues) != 1 {
+				t.Errorf("live findings suppressed: stranded=%+v", stranded)
 			}
 			if tt.status == "draining" {
 				if len(drift) != 1 || drift[0].Status != doctorWarn || !strings.Contains(drift[0].Detail, "unavailable while the live Detent instance is draining") || drift[0].Hint != "" {
@@ -96,4 +96,14 @@ func TestDoctorLiveReachability(t *testing.T) {
 			}
 		})
 	}
+}
+
+func splitStalenessTestServerAddress(t *testing.T, server *httptest.Server) (string, string) {
+	t.Helper()
+	address := strings.TrimPrefix(server.URL, "http://")
+	index := strings.LastIndex(address, ":")
+	if index < 0 {
+		t.Fatalf("server address = %q", address)
+	}
+	return address[:index], address[index+1:]
 }

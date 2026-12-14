@@ -34,7 +34,7 @@ func RecordedNativeBlockers(issue NativeIssue, attempts []NativeAttempt, history
 		if event.AggregateID != issue.WorkItemID || event.ProjectID != issue.ProjectID || event.OrganizationID != issue.OrganizationID {
 			continue
 		}
-		if event.Data.Revision > reportRevision && event.Data.Revision <= issue.Revision && (event.Type != "workflow.transitioned" || event.Actor.Kind != "runner" || event.Data.Reason != "worker_progress") {
+		if event.Type != "scheduler.decision" && event.Data.Revision > reportRevision && event.Data.Revision <= issue.Revision && (event.Type != "workflow.transitioned" || event.Actor.Kind != "runner" || event.Data.Reason != "worker_progress") {
 			return NativeAttempt{}, "", false
 		}
 		if event.Type == "workflow.transitioned" && event.AggregateSequence > lane.AggregateSequence {
@@ -45,4 +45,18 @@ func RecordedNativeBlockers(issue NativeIssue, attempts []NativeAttempt, history
 		return NativeAttempt{}, "", false
 	}
 	return latest, lane.Data.FromState, true
+}
+
+func CurrentNativeBlockerLane(issue NativeIssue, history []CollaborationEvent) (CollaborationEvent, bool) {
+	if issue.Profile != "native" || issue.Archived || !strings.EqualFold(issue.State, "Blocked") {
+		return CollaborationEvent{}, false
+	}
+	var lane CollaborationEvent
+	for _, event := range history {
+		if event.AggregateID == issue.WorkItemID && event.ProjectID == issue.ProjectID && event.OrganizationID == issue.OrganizationID &&
+			event.Type == "workflow.transitioned" && event.AggregateSequence > lane.AggregateSequence {
+			lane = event
+		}
+	}
+	return lane, (lane.Actor.Kind == "runner" || lane.Actor.Kind == "human") && lane.Data.ToState == issue.State
 }

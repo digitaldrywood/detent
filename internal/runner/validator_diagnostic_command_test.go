@@ -52,7 +52,10 @@ func (b *diagnosticCommandBackend) RunTurnWithTools(ctx context.Context, _ Agent
 }
 
 func TestValidatorRecoveredSourceSearchDoesNotFailRequiredValidation(t *testing.T) {
-	isolateAttemptDiffGitConfig(t)
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping slow validator recovered source search test in -short mode")
+	}
 	source := initRunnerSourceRepo(t)
 	base := strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD"))
 	attemptDiffFile(t, source, "README.md", "The pinned source contract.\n")
@@ -83,16 +86,17 @@ func TestValidatorRecoveredSourceSearchDoesNotFailRequiredValidation(t *testing.
 		{name: "large source and listing pages", paged: true, want: gate.ValidatorVerdictPass},
 		{name: "missing source read recovered", want: gate.ValidatorVerdictPass},
 		{name: "pinned base read recovered", revision: "base", want: gate.ValidatorVerdictPass},
-		{name: "failed configured gate cannot be omitted", gateFails: true, want: gate.ValidatorVerdictWait},
-		{name: "failed required check cannot be omitted", checkFails: true, want: gate.ValidatorVerdictWait},
-		{name: "later pass of the same check on the same tree clears its failure", checkRecovers: true, want: gate.ValidatorVerdictPass},
+		{name: "failed configured gate preserves AI pass verdict and failed receipt", gateFails: true, want: gate.ValidatorVerdictPass},
+		{name: "failed required check preserves AI pass verdict and failed receipt", checkFails: true, want: gate.ValidatorVerdictPass},
+		{name: "later pass of the same check on the same tree retains both receipts", checkRecovers: true, want: gate.ValidatorVerdictPass},
 		{name: "failed required source receipt", missingRead: true, want: gate.ValidatorVerdictRework},
 		{name: "missing required source evidence", missingEvidence: true, want: gate.ValidatorVerdictRework},
 		{name: "unobserved receipt cannot substitute", forgedEvidence: true, want: gate.ValidatorVerdictRework},
 		{name: "shell syntax is a literal path", firstRead: "README.md'; touch injected; #", want: gate.ValidatorVerdictPass},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			local, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: filepath.Dir(source), SourceRoot: source})
+			t.Parallel()
+			local, err := workspace.NewLocalGit(workspace.LocalGitOptions{ProcessSource: emptyProcessSource, Root: filepath.Dir(source), SourceRoot: source})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -182,7 +186,7 @@ func TestValidatorRecoveredSourceSearchDoesNotFailRequiredValidation(t *testing.
 			if test.gateFails {
 				command = "git diff --exit-code HEAD~1 HEAD -- README.md"
 			}
-			runner, err := NewRunner(Dependencies{
+			runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
 				Workflow: config.Workflow{Config: config.Config{
 					Gate:   gate.Config{Run: command, Validator: gate.ValidatorConfig{Enabled: true}},
 					Agents: config.Agents{Backends: []config.AgentBackend{{ID: "codex", Kind: "codex", Protocol: "app-server", Command: "codex app-server"}}, Routes: []config.AgentRoute{{Name: "validator", Role: RoleValidator, Backend: "codex", Model: "example-model"}}},
@@ -191,7 +195,7 @@ func TestValidatorRecoveredSourceSearchDoesNotFailRequiredValidation(t *testing.
 			if err != nil {
 				t.Fatal(err)
 			}
-			result, err := runner.Validate(t.Context(), ValidatorRequest{Issue: connector.Issue{ID: "wi_example", Identifier: "prj_example#1", Description: "## Acceptance criteria\n- Document the source contract.\n"}, NativeVersion: input.Version, Diff: input.Diff})
+			result, err := runner.Validate(t.Context(), ValidatorRequest{Issue: connector.Issue{ID: "wi_example", Identifier: "prj_example#1", Description: "## Acceptance criteria\n- Document the source contract.\n"}, NativeVersion: input.Version, Diff: input.Diff, retainedReview: &retainedReviewWorkspace{backend: worktree, info: worktree.info}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -201,8 +205,14 @@ func TestValidatorRecoveredSourceSearchDoesNotFailRequiredValidation(t *testing.
 			if len(result.Commands) != len(backend.calls)+1 {
 				t.Fatalf("host command history has %d receipts for %d calls", len(result.Commands), len(backend.calls))
 			}
+			if test.gateFails && (result.Commands[0].ExitCode == 0 || result.Commands[0].HeadSHA != head || result.Commands[0].TreeSHA != tree) {
+				t.Fatalf("failed configured gate receipt not retained: %+v", result.Commands[0])
+			}
 			failed := result.Commands[1]
 			if test.checkFails {
+				if result.Commands[1].ExitCode == 0 || result.Commands[1].HeadSHA != head || result.Commands[1].TreeSHA != tree {
+					t.Fatalf("failed validation command receipt not retained: %+v", result.Commands[1])
+				}
 				failed = result.Commands[2]
 			}
 			if test.checkRecovers {

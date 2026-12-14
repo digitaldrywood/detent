@@ -24,7 +24,7 @@ jobs:
           ref: ${{ github.sha }}
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.26.10'
+          go-version: '1.27.3'
           cache: true
       - uses: actions/download-artifact@v8
         with:
@@ -92,4 +92,4 @@ jobs:
           name: release-staging-evidence
           path: ${{ runner.temp }}/release-staging*
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 1

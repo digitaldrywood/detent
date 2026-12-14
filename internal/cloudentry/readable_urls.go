@@ -20,11 +20,21 @@ func (s *Service) readableProxy(c echo.Context) error {
 	}
 	if wantsHTMLNavigation(c) {
 		if _, err := s.session(c); err != nil {
-			return c.Redirect(http.StatusSeeOther, "/auth/oidc/start?return=%2Forganizations")
+			if entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable {
+				return c.NoContent(http.StatusServiceUnavailable)
+			}
+			returnPath := "/organizations"
+			if validReturnPath(c.Request().URL.Path, "") {
+				returnPath = c.Request().URL.Path
+			}
+			return c.Redirect(http.StatusSeeOther, "/auth/oidc/start?"+url.Values{"return": {returnPath}}.Encode())
 		}
 	}
 	var id string
-	if err := s.registry.store.db.QueryRowContext(c.Request().Context(), "SELECT organization_id FROM organization_slugs WHERE slug=?", parts[0]).Scan(&id); err != nil {
+	if err := s.registry.store.db.QueryRowContext(c.Request().Context(), "SELECT organization_id FROM platform.organization_slugs WHERE slug=$1", parts[0]).Scan(&id); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
 		return readableNotFound(c)
 	}
 	if len(parts) == 1 {
@@ -42,6 +52,9 @@ func (s *Service) readableOrganizationRoot(c echo.Context, id string) error {
 	}
 	organization, err := s.readyOrganization(c.Request().Context(), id)
 	if err != nil {
+		if entryAuthStatus(err, http.StatusNotFound) == http.StatusServiceUnavailable {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
 		return readableNotFound(c)
 	}
 	claims := cloudassert.Claims{}
@@ -56,15 +69,24 @@ func (s *Service) readableOrganizationRoot(c echo.Context, id string) error {
 }
 
 func (s *Service) readableSignIn(c echo.Context, organization Organization, status int) error {
+	if status == http.StatusServiceUnavailable {
+		return c.NoContent(http.StatusServiceUnavailable)
+	}
 	if status != http.StatusUnauthorized || !wantsHTMLNavigation(c) {
 		return readableNotFound(c)
 	}
 	session, err := s.session(c)
 	if err != nil {
+		if entryAuthStatus(err, http.StatusNotFound) == http.StatusServiceUnavailable {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
 		return readableNotFound(c)
 	}
 	choices, err := s.organizationChoices(c.Request().Context(), session)
 	if err != nil {
+		if entryAuthStatus(err, http.StatusNotFound) == http.StatusServiceUnavailable {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
 		return readableNotFound(c)
 	}
 	for _, choice := range choices {
@@ -85,14 +107,23 @@ func readableNotFound(c echo.Context) error {
 	return c.JSON(http.StatusNotFound, map[string]string{"code": "not_found", "message": "The requested operation is unavailable"})
 }
 
-func (s *Service) organizationSlug(c echo.Context) error {
+func (s *Service) organizationSlug(c echo.Context) (resultErr error) {
 	ctx := c.Request().Context()
 	organization, err := s.readyOrganization(ctx, c.Param("organization"))
-	if err != nil || c.Request().Header.Get(echo.HeaderAuthorization) != "" {
+	if err != nil {
+		if entryAuthStatus(err, http.StatusNotFound) == http.StatusServiceUnavailable {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
+		return readableNotFound(c)
+	}
+	if c.Request().Header.Get(echo.HeaderAuthorization) != "" {
 		return readableNotFound(c)
 	}
 	claims := cloudassert.Claims{}
-	if _, _, err := s.browserClaims(c, organization, &claims); err != nil {
+	if status, _, err := s.browserClaims(c, organization, &claims); err != nil {
+		if status == http.StatusServiceUnavailable {
+			return c.NoContent(http.StatusServiceUnavailable)
+		}
 		return readableNotFound(c)
 	}
 	if c.Request().Method == http.MethodGet {
@@ -118,28 +149,28 @@ func (s *Service) organizationSlug(c echo.Context) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer tx.cleanup(ctx, &resultErr)
 	var current, owner string
-	if err := tx.QueryRowContext(ctx, "SELECT slug FROM organizations WHERE id=?", organization.ID).Scan(&current); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT slug FROM platform.organizations WHERE id=$1", organization.ID).Scan(&current); err != nil {
 		return err
 	}
 	if current != input.ExpectedSlug {
 		return c.JSON(http.StatusConflict, map[string]string{"code": "revision_conflict", "message": "The slug changed; reload and try again"})
 	}
-	err = tx.QueryRowContext(ctx, "SELECT organization_id FROM organization_slugs WHERE slug=?", input.Slug).Scan(&owner)
+	err = tx.QueryRowContext(ctx, "SELECT organization_id FROM platform.organization_slugs WHERE slug=$1", input.Slug).Scan(&owner)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	if owner != "" && owner != organization.ID {
 		return c.JSON(http.StatusConflict, map[string]string{"code": "slug_conflict", "message": "This slug is already reserved"})
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO organization_slugs(slug,organization_id) VALUES(?,?) ON CONFLICT DO NOTHING", input.Slug, organization.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, "INSERT INTO platform.organization_slugs(slug,organization_id) VALUES($1,$2) ON CONFLICT DO NOTHING", input.Slug, organization.ID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE organizations SET slug=?,updated_at=? WHERE id=?", input.Slug, formatTime(s.config.now()), organization.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE platform.organizations SET slug=$1,updated_at=$2 WHERE id=$3", input.Slug, formatTime(s.config.Now()), organization.ID); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
 	return c.JSON(http.StatusOK, map[string]string{"slug": input.Slug})

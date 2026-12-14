@@ -6,9 +6,9 @@ import (
 	"errors"
 	"fmt"
 
-	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -19,7 +19,6 @@ import (
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
 
-	"github.com/digitaldrywood/detent/internal/hubclient"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
@@ -211,11 +210,71 @@ func (s *policyTestScheduling) CheckProjectPolicy(_ context.Context, project, _ 
 	return descriptor.Match(s.approved[project])
 }
 
-func TestTrustedRefIgnoresWorkingBranchPolicyEdits(t *testing.T) {
-	if testing.Short() {
-		t.Skip("real Git integration")
+func TestHostOverridesApplyWithoutPolicyConfiguration(t *testing.T) {
+	t.Parallel()
+	for _, override := range []string{"active hours", "model selection", "pricing path", "job slots"} {
+		t.Run(override, func(t *testing.T) {
+			t.Parallel()
+			cfg := globalconfig.Project{ID: "example-project", Workdir: t.TempDir()}
+			workflow := workflowconfig.Workflow{Config: workflowconfig.Default()}
+			workflow.Config.Tracker.Kind = workflowconfig.TrackerHubNative
+			descriptor, err := ResolvePolicy(cfg, workflow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			descriptor.Configuration = nil
+			descriptor = descriptor.WithID()
+			workflow.Config.Policy = descriptor
+			runner := &jobSlotRunner{}
+			p := &Project{cfg: cfg, workflow: workflow, workflowActiveHours: workflow.Config.ActiveHours, runner: runner}
+			changed := cfg
+			switch override {
+			case "active hours":
+				changed.ActiveHours = &activehours.Config{Timezone: "UTC", Windows: []string{"Mon-Fri 09:00-17:00"}}
+			case "model selection":
+				changed.ModelSelection = &workflowconfig.ModelSelection{Enabled: new(true), Stages: map[string]workflowconfig.ModelSelectionStage{"code": {Model: new("gpt-6.1-sol")}}}
+			case "pricing path":
+				changed.GlobalBudget.PricingPath = new(filepath.Join(cfg.Workdir, "pricing.json"))
+			case "job slots":
+				changed.GlobalJobSlots = 6
+			}
+			if err := p.updateLiveConfig(t.Context(), changed); err != nil {
+				t.Fatalf("host override did not apply live: %v", err)
+			}
+			current := p.Workflow()
+			if current.Config.Policy.ID != descriptor.ID || current.Config.Policy.Configuration != nil {
+				t.Fatalf("host override changed policy: %+v", current.Config.Policy)
+			}
+			switch override {
+			case "active hours":
+				if !reflect.DeepEqual(current.Config.ActiveHours, changed.ActiveHours.Normalize()) || !reflect.DeepEqual(p.DispatchCandidate().ActiveHours, changed.ActiveHours.Normalize()) {
+					t.Fatalf("active hours not applied: %+v", current.Config.ActiveHours)
+				}
+			case "model selection":
+				if current.Config.EffectiveModelSelection().Stages["code"].Model == nil || *current.Config.EffectiveModelSelection().Stages["code"].Model != "gpt-6.1-sol" {
+					t.Fatalf("model selection not applied: %+v", current.Config.Agents.ModelSelection)
+				}
+			case "pricing path":
+				if current.Config.Budget.PricingPath != *changed.GlobalBudget.PricingPath {
+					t.Fatalf("pricing path not applied: %s", current.Config.Budget.PricingPath)
+				}
+			case "job slots":
+				if runner.slots != 6 {
+					t.Fatalf("runner job slots = %d, want the reloaded 6", runner.slots)
+				}
+			}
+		})
 	}
+}
 
+type jobSlotRunner struct {
+	orchestrator.FakeRunner
+	slots int
+}
+
+func (r *jobSlotRunner) SetGoJobSlots(slots int) { r.slots = slots }
+
+func TestTrustedRefIgnoresWorkingBranchPolicyEdits(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
 	for _, args := range [][]string{{"init", "-b", "main"}, {"config", "user.email", "test@example.com"}, {"config", "user.name", "Policy Test"}} {
@@ -274,10 +333,6 @@ func TestTrustedRefIgnoresWorkingBranchPolicyEdits(t *testing.T) {
 }
 
 func TestNativeSharedPolicyReloadsRunningProject(t *testing.T) {
-	if testing.Short() {
-		t.Skip("durable SQLite integration")
-	}
-
 	t.Parallel()
 	root := t.TempDir()
 	path := filepath.Join(root, "WORKFLOW.md")
@@ -296,15 +351,8 @@ func TestNativeSharedPolicyReloadsRunningProject(t *testing.T) {
 		t.Fatal(err)
 	}
 	scheduling := &mappedPolicyScheduling{approved: approved}
-	attempts, err := store.Open(t.Context(), store.Config{Backend: store.BackendSQLite, Path: filepath.Join(root, "runtime.db")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := attempts.Close(); err != nil {
-			t.Error(err)
-		}
-	})
+	attempts := &policyAttemptStore{}
+	pendingApproval := errors.New("repository policy approval pending")
 	p, err := New(Config{Project: cfg, Workflow: workflow}, Dependencies{Scheduling: scheduling, Runner: orchestrator.FakeRunner{}, WorkAttempts: attempts, WorkflowReconcileInterval: time.Hour})
 	if err != nil {
 		t.Fatal(err)
@@ -346,7 +394,7 @@ func TestNativeSharedPolicyReloadsRunningProject(t *testing.T) {
 			scheduling.mu.Lock()
 			scheduling.checkError = nil
 			if tick.pending {
-				scheduling.checkError = &hubclient.APIError{Status: http.StatusConflict, Code: "policy_mismatch", Message: "repository policy approval pending"}
+				scheduling.checkError = pendingApproval
 			}
 			if tick.catalog {
 				scheduling.checkError = errors.Join(orchestrator.ErrSchedulingUnavailable, fmt.Errorf("%w: provider models for backend codex: wait for initialize response: context deadline exceeded", providercapacity.ErrCatalogUnavailable))
@@ -359,8 +407,7 @@ func TestNativeSharedPolicyReloadsRunningProject(t *testing.T) {
 					t.Fatalf("provider startup failure was reported as a policy rejection: %q, %v", reloadError, err)
 				}
 			} else if tick.pending {
-				var failure *hubclient.APIError
-				if !errors.As(err, &failure) || failure.Status != http.StatusConflict || failure.Code != "policy_mismatch" || p.Workflow().Config.Policy.ID != approved.ID || !strings.HasPrefix(reloadError, "repository policy reload rejected: ") {
+				if !errors.Is(err, pendingApproval) || p.Workflow().Config.Policy.ID != approved.ID || !strings.HasPrefix(reloadError, "repository policy reload rejected: ") {
 					t.Fatalf("pending approval changed effective policy: %s, %q, %v", p.Workflow().Config.Policy.ID, reloadError, err)
 				}
 			} else if err != nil || p.Workflow().Config.Policy.ID != upgradedPolicy.ID || p.WorkflowSourceStatus().LastReloadError != "" {
@@ -402,13 +449,13 @@ func TestNativeSharedPolicyReloadsRunningProject(t *testing.T) {
 		t.Fatal(err)
 	}
 	scheduling.mu.Lock()
-	scheduling.modelSelection = workflowconfig.ResolveCloudModelSelection(workflowconfig.ModelSelection{Preset: new("sol_first"), NormalModel: new("gpt-6.1-sol")}, workflowconfig.ModelSelection{})
+	scheduling.modelSelection = workflowconfig.ResolveCloudModelSelection(workflowconfig.ModelSelection{Enabled: new(true), Stages: map[string]workflowconfig.ModelSelectionStage{"code": {Model: new("gpt-6.1-sol")}}}, workflowconfig.ModelSelection{})
 	scheduling.mu.Unlock()
 	if err := p.reconcileWorkflow(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	current = p.Workflow()
-	if current.SourceHash != workflow.SourceHash || current.Config.Policy.ID != replacement.ID || current.Config.EffectiveModelSelection().Model("normal") != "gpt-6.1-sol" {
+	if current.SourceHash != workflow.SourceHash || current.Config.Policy.ID != replacement.ID || current.Config.EffectiveModelSelection().Stages["code"].Model == nil || *current.Config.EffectiveModelSelection().Stages["code"].Model != "gpt-6.1-sol" {
 		t.Fatalf("Cloud selection did not reload without a source or policy change: %+v", current.Config.Agents.ModelSelection)
 	}
 
@@ -418,7 +465,7 @@ func TestNativeSharedPolicyReloadsRunningProject(t *testing.T) {
 	if err := p.updateLiveConfig(t.Context(), host); err != nil {
 		t.Fatal(err)
 	}
-	if p.Workflow().Config.Policy.ID != replacement.ID || p.Workflow().Config.Worker.EffectiveAllowLocalBinding() || p.Workflow().Config.EffectiveModelSelection().Model("normal") != "gpt-6.1-sol" {
+	if p.Workflow().Config.Policy.ID != replacement.ID || p.Workflow().Config.Worker.EffectiveAllowLocalBinding() || p.Workflow().Config.EffectiveModelSelection().Stages["code"].Model == nil || *p.Workflow().Config.EffectiveModelSelection().Stages["code"].Model != "gpt-6.1-sol" {
 		t.Fatal("host reload changed shared permissions or policy identity")
 	}
 }

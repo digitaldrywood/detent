@@ -87,7 +87,7 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 		err := execution.RecordSecurityAudit(ctx, *previous.SecurityAudit)
 		return previous.SecurityAudit.Verdict == "pass", failedStep("security_audit_publication", err)
 	}
-	snapshot, err := connector.SecurityAuditSnapshot(string(req.Execution.Recovery().Issue.ProjectID), req.Issue, *input.Diff)
+	snapshot, err := connector.SecurityAuditSnapshot(string(req.Execution.Recovery().Issue.ProjectID), noChangeReviewIssue(req.Issue, input.NoChange), *input.Diff)
 	if err != nil {
 		return false, err
 	}
@@ -111,20 +111,29 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 	if evidence, ok := req.Execution.(ValidationEvidenceExecution); ok {
 		publisher = evidence
 	}
-	_, err = r.Audit(ctx, SecurityAuditRequest{usageExecution: req.Execution, Issue: req.Issue, Snapshot: snapshot, StartedAt: r.now(), SelectorContext: req.SelectorContext, OnUsageUpdate: req.OnUsageUpdate, evidence: publisher,
+	var workspacePath string
+	if req.retainedReview != nil && strings.TrimSpace(req.retainedReview.info.Path) != "" {
+		if heads, ok := req.retainedReview.backend.(workspace.HeadProvider); ok {
+			if head, headErr := heads.Head(ctx, req.retainedReview.info, req.retainedReview.issue); headErr == nil && strings.TrimSpace(head) == input.Version.HeadSHA {
+				workspacePath = strings.TrimSpace(req.retainedReview.info.Path)
+			}
+		}
+	}
+	_, err = r.Audit(ctx, SecurityAuditRequest{usageExecution: req.Execution, workAttemptID: req.WorkAttemptID, generation: req.Generation, Issue: req.Issue, Snapshot: snapshot, WorkspacePath: workspacePath, StartedAt: r.now(), SelectorContext: req.SelectorContext, OnUsageUpdate: req.OnUsageUpdate, evidence: publisher,
 		complete: func(ctx context.Context, audit SecurityAuditExecution) error {
 			run := audit.auditRun(snapshot)
 			review := tracker.SecurityAuditReview{VersionID: input.Version.ID, Identity: audit.RuntimeIdentity, SessionID: audit.SessionID, DiffDigest: input.Diff.Digest, Run: run}
-			evaluation := securityaudit.Evaluate(run, nil, securityaudit.Key{ProjectID: snapshot.ProjectID, Repository: run.Repository, PRNumber: run.PRNumber, BaseSHA: input.Version.BaseSHA, HeadSHA: input.Version.HeadSHA}, "", cfg.BlockOn)
+			dispositions, err := r.nativeAuditDispositions(ctx, run.ID)
+			if err != nil {
+				return err
+			}
+			evaluation := securityaudit.Evaluate(run, dispositions, securityaudit.Key{ProjectID: snapshot.ProjectID, Repository: run.Repository, PRNumber: run.PRNumber, BaseSHA: input.Version.BaseSHA, HeadSHA: input.Version.HeadSHA}, securityaudit.ServiceIdentity(snapshot.ProjectID), cfg.BlockOn)
 			if !evaluation.Allowed && evaluation.Reason != securityaudit.ReasonUnresolvedFindings {
 				return fmt.Errorf("security audit evidence is incomplete: %s", evaluation.Diagnostic())
 			}
 			review.Verdict = "pass"
 			if !evaluation.Allowed {
 				review.Verdict = "rework"
-				if run.HumanAction() != "" {
-					review.Verdict = "wait"
-				}
 			}
 			binding.CompletedAt, binding.SecurityAudit = r.now(), &review
 			if err := recordStep(ctx, req.Execution, binding); err != nil {
@@ -174,19 +183,20 @@ func (r *Runner) auditNativeLanding(ctx context.Context, req RunRequest, target 
 	if evidence, ok := req.Execution.(ValidationEvidenceExecution); ok {
 		publisher = evidence
 	}
-	_, err = r.Audit(ctx, SecurityAuditRequest{usageExecution: req.Execution, Issue: issue, Snapshot: snapshot, StartedAt: r.now(), SelectorContext: req.SelectorContext, OnUsageUpdate: req.OnUsageUpdate, evidence: publisher,
+	_, err = r.Audit(ctx, SecurityAuditRequest{landing: true, usageExecution: req.Execution, Issue: issue, Snapshot: snapshot, WorkspacePath: strings.TrimSpace(files.WorkspacePath), StartedAt: r.now(), SelectorContext: req.SelectorContext, OnUsageUpdate: req.OnUsageUpdate, evidence: publisher,
 		complete: func(ctx context.Context, audit SecurityAuditExecution) error {
 			run := audit.auditRun(snapshot)
-			evaluation := securityaudit.Evaluate(run, nil, securityaudit.Key{ProjectID: snapshot.ProjectID, Repository: target.Repository, BaseSHA: files.BaseSHA, HeadSHA: files.HeadSHA}, "", cfg.BlockOn)
+			dispositions, err := r.nativeAuditDispositions(ctx, run.ID)
+			if err != nil {
+				return err
+			}
+			evaluation := securityaudit.Evaluate(run, dispositions, securityaudit.Key{ProjectID: snapshot.ProjectID, Repository: target.Repository, BaseSHA: files.BaseSHA, HeadSHA: files.HeadSHA}, securityaudit.ServiceIdentity(snapshot.ProjectID), cfg.BlockOn)
 			if !evaluation.Allowed && evaluation.Reason != securityaudit.ReasonUnresolvedFindings {
 				return fmt.Errorf("landing security audit evidence is incomplete: %s", evaluation.Diagnostic())
 			}
 			result := &tracker.SecurityAuditReview{VersionID: target.VersionID, Landing: true, Identity: audit.RuntimeIdentity, SessionID: audit.SessionID, DiffDigest: diff.Digest, Run: run, Verdict: "pass"}
 			if !evaluation.Allowed {
 				result.Verdict = "rework"
-				if run.HumanAction() != "" {
-					result.Verdict = "wait"
-				}
 			}
 			if err := execution.RecordSecurityAudit(ctx, *result); err != nil {
 				return err
@@ -195,4 +205,18 @@ func (r *Runner) auditNativeLanding(ctx context.Context, req RunRequest, target 
 			return nil
 		}})
 	return review, err
+}
+
+func (r *Runner) nativeAuditDispositions(ctx context.Context, id int64) ([]securityaudit.Disposition, error) {
+	owner, ok := r.store.(interface {
+		ListSecurityAuditDispositions(context.Context, int64) ([]securityaudit.Disposition, error)
+	})
+	if !ok || id < 1 {
+		return nil, nil
+	}
+	value, err := owner.ListSecurityAuditDispositions(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("read Hub audit dispositions: %w", err)
+	}
+	return value, nil
 }

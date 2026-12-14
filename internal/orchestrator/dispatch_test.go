@@ -24,7 +24,6 @@ import (
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/selector"
-	"github.com/digitaldrywood/detent/internal/staleness"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehub"
@@ -174,8 +173,8 @@ func TestRecoverDurableWorkAttemptsReleasesLegacyTerminalCapacityActions(t *test
 
 	o.recoverDurableWorkAttempts(t.Context(), &state, now)
 
-	if got := claimStore.issue(issue.ID).Fields["Detent Lease"]; got != "" {
-		t.Fatalf("Detent Lease = %q, want released", got)
+	if got := claimStore.issue(issue.ID).Fields["Detent Lease"]; got != issue.Fields["Detent Lease"] {
+		t.Fatalf("Detent Lease = %q, want original lease", got)
 	}
 	if len(attempts.clearedCapacityReleases) != 1 || attempts.clearedCapacityReleases[0] != 1430 {
 		t.Fatalf("cleared capacity releases = %v, want [1430]", attempts.clearedCapacityReleases)
@@ -203,11 +202,9 @@ func TestRecoverDurableWorkAttemptsRetainsCapacityActionWhenReleaseFails(t *test
 	cfg := normalizeConfig(claimTestConfig("alpha", "alpha"))
 	cfg.Project = scheduler.ProjectCandidate{ID: "detent"}
 	o := &Orchestrator{
-		cfg: cfg,
-		connector: failingCapacityReleaseConnector{
-			claimTestConnector: claimTestConnector{store: claimStore, login: "alpha"},
-			err:                errors.New("tracker unavailable"),
-		},
+		cfg:          cfg,
+		connector:    claimTestConnector{store: claimStore, login: "alpha"},
+		scheduling:   &hubSchedulingSource{releaseError: errors.New("hub unavailable")},
 		workAttempts: attempts,
 	}
 	state := newState(cfg)
@@ -439,7 +436,7 @@ func TestConfigFromWorkflowIncludesDispatchControls(t *testing.T) {
 	}
 }
 
-func TestPlanDispatchSubscriptionRateWindowBackpressure(t *testing.T) {
+func TestPlanDispatchSubscriptionUsageDoesNotLimitConcurrency(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -450,13 +447,14 @@ func TestPlanDispatchSubscriptionRateWindowBackpressure(t *testing.T) {
 		want        int
 	}{
 		{name: "metered ignores provider window", billingMode: workflowconfig.BillingModeMetered, limits: providerRateLimits(20, 100), want: 10},
-		{name: "subscription scales to primary remaining", billingMode: workflowconfig.BillingModeSubscription, limits: providerRateLimits(50, 100), want: 5},
-		{name: "subscription uses lower secondary remaining", billingMode: workflowconfig.BillingModeSubscription, limits: providerPrimarySecondaryRateLimits(80, 30), want: 3},
-		{name: "subscription preserves one soft slot at exhaustion", billingMode: workflowconfig.BillingModeSubscription, limits: providerRateLimits(0, 100), want: 1},
+		{name: "subscription ignores primary remaining", billingMode: workflowconfig.BillingModeSubscription, limits: providerRateLimits(50, 100), want: 10},
+		{name: "subscription ignores secondary remaining", billingMode: workflowconfig.BillingModeSubscription, limits: providerPrimarySecondaryRateLimits(80, 30), want: 10},
+		{name: "subscription ignores exhausted primary", billingMode: workflowconfig.BillingModeSubscription, limits: providerRateLimits(0, 100), want: 10},
+		{name: "subscription at 100 percent weekly usage", billingMode: workflowconfig.BillingModeSubscription, limits: providerPrimarySecondaryRateLimits(100, 0), want: 10},
 		{name: "subscription without snapshot uses configured capacity", billingMode: workflowconfig.BillingModeSubscription, want: 10},
 		{name: "off ignores provider window", billingMode: workflowconfig.BillingModeSubscription, pacing: workflowconfig.RateWindowPacing{Mode: workflowconfig.RateWindowPacingOff}, limits: providerRateLimits(10, 100), want: 10},
 		{name: "floor preserves capacity above threshold", billingMode: workflowconfig.BillingModeSubscription, pacing: workflowconfig.RateWindowPacing{Mode: workflowconfig.RateWindowPacingFloor, FloorPercent: 25}, limits: providerRateLimits(30, 100), want: 10},
-		{name: "floor scales below threshold", billingMode: workflowconfig.BillingModeSubscription, pacing: workflowconfig.RateWindowPacing{Mode: workflowconfig.RateWindowPacingFloor, FloorPercent: 25}, limits: providerRateLimits(20, 100), want: 2},
+		{name: "floor ignores quota below threshold", billingMode: workflowconfig.BillingModeSubscription, pacing: workflowconfig.RateWindowPacing{Mode: workflowconfig.RateWindowPacingFloor, FloorPercent: 25}, limits: providerRateLimits(20, 100), want: 10},
 		{name: "stale snapshot uses configured capacity", billingMode: workflowconfig.BillingModeSubscription, limits: staleProviderRateLimits(10, 100), want: 10},
 	}
 
@@ -473,7 +471,7 @@ func TestPlanDispatchSubscriptionRateWindowBackpressure(t *testing.T) {
 			})
 			state := newState(cfg)
 			state.RateLimits = tt.limits
-			issues := make([]connector.Issue, 10)
+			issues := make([]connector.Issue, 12)
 			for index := range issues {
 				issues[index] = dispatchTestIssue(fmt.Sprintf("issue-%02d", index), "Todo")
 			}
@@ -540,6 +538,11 @@ func TestDispatchableFiltersIneligibleCandidates(t *testing.T) {
 		state func(State)
 		want  bool
 	}{
+		{
+			name:  "title missing from projection",
+			issue: connector.Issue{ID: "item", Identifier: "example#1", State: "Todo", AssignedToWorker: true},
+			want:  true,
+		},
 		{
 			name:  "active issue",
 			issue: dispatchTestIssue("issue-active", "Todo"),
@@ -610,13 +613,22 @@ func TestDispatchableFiltersIneligibleCandidates(t *testing.T) {
 			want: false,
 		},
 		{
-			name:  "already blocked",
+			name:  "explicitly stopped",
 			issue: dispatchTestIssue("issue-blocked", "Todo"),
 			state: func(state State) {
 				issue := dispatchTestIssue("issue-blocked", "Todo")
-				state.Blocked[issue.ID] = Blocked{Issue: issue}
+				state.Blocked[issue.ID] = Blocked{Issue: issue, Source: BlockedSourceOperatorStop}
 			},
 			want: false,
+		},
+		{
+			name:  "historical blocker",
+			issue: dispatchTestIssue("issue-old-block", "Todo"),
+			state: func(state State) {
+				issue := dispatchTestIssue("issue-old-block", "Todo")
+				state.Blocked[issue.ID] = Blocked{Issue: issue, Source: BlockedSourceProjectStatus}
+			},
+			want: true,
 		},
 		{
 			name:  "budget cooldown active",
@@ -733,8 +745,6 @@ func TestDispatchableIssueDecisionReportsEarlierGateBeforeFailureBreaker(t *test
 	issue := dispatchTestIssue("issue-dependent", "Todo")
 	issue.BlockedBy = []connector.BlockedRef{{Identifier: "owner/repo#1", State: "Todo"}}
 	state := newState(cfg)
-	state.FailureBreaker.Class = "runner_error:opaque"
-	state.FailureBreaker.ResumeAt = now.Add(time.Hour)
 
 	decision := newDispatchPlanner(cfg).dispatchableIssueDecision(issue, &state, false, now, "")
 	if decision.dispatchable || decision.reason != dispatchSkipBlockedByDependency {
@@ -1232,6 +1242,12 @@ func TestDispatchableArtifactGateWaitStatus(t *testing.T) {
 			wantDispatch:   true,
 		},
 		{
+			name: "wait without timestamps is advisory", state: "Rework", status: "pending_review", wantDispatch: true,
+		},
+		{
+			name: "unrelated edit cannot refresh a wait", state: "Production", status: "queued", stageUpdatedAt: timePointer(now.Add(-time.Hour)), updatedAt: timePointer(now), wantDispatch: true,
+		},
+		{
 			name:           "post run wait item stays skipped",
 			state:          "Production",
 			status:         "pending_review",
@@ -1362,7 +1378,7 @@ func TestHandleRunResultRecordsBudgetRefusalAndComment(t *testing.T) {
 	}
 }
 
-func TestHandleRunResultCreatesPerIssueHardHoldWithoutRetry(t *testing.T) {
+func TestPerIssueBudgetWaitPreservesRetry(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, 7, 12, 12, 0, 0, 0, time.UTC)
@@ -1401,8 +1417,13 @@ func TestHandleRunResultCreatesPerIssueHardHoldWithoutRetry(t *testing.T) {
 	if _, ok := state.BudgetRefusals[issue.ID]; !ok {
 		t.Fatal("BudgetRefusals missing per-issue hard hold")
 	}
-	if _, ok := state.Retry[issue.ID]; ok {
-		t.Fatal("Retry contains per-issue hard hold, want no scheduled retry")
+	retry, ok := state.Retry[issue.ID]
+	if !ok || retry.Attempt < 1 || retry.WorkerHost != "local" {
+		t.Fatalf("budget lost work: %+v", retry)
+	}
+	planner := orch.dispatchPlanner()
+	if _, allowed, _ := planner.retryAction(&state, issue, retry, retry.DueAt); allowed || state.Retry[issue.ID].Attempt != retry.Attempt {
+		t.Fatal("missing meter must keep the step without spending")
 	}
 	if _, ok := state.Claimed[issue.ID]; ok {
 		t.Fatal("Claimed contains per-issue hard hold, want claim released")
@@ -1411,6 +1432,10 @@ func TestHandleRunResultCreatesPerIssueHardHoldWithoutRetry(t *testing.T) {
 		if orch.dispatchable(issue, &state, now.Add(boundary)) {
 			t.Fatalf("dispatchable after %s = true, want hard hold", boundary)
 		}
+	}
+	planner.pruneBudgetRefusals(&state, now.Add(time.Hour), nil, map[string]IssueBudgetStatus{issue.ID: {Active: true, MaxUSD: 10}})
+	if _, allowed, reason := planner.retryAction(&state, issue, state.Retry[issue.ID], now.Add(time.Hour)); !allowed {
+		t.Fatalf("new budget did not release retry: %s", reason)
 	}
 }
 
@@ -1666,7 +1691,6 @@ func TestOwnershipAttentionEscalatesOnce(t *testing.T) {
 			OwnershipMode:    workflowconfig.IdentityOwnershipAssignee,
 			AssigneeRequired: true,
 		},
-		Staleness: staleness.Config{RepeatedDecisionCount: 3},
 	})
 	attempts := &recordingWorkAttemptStore{}
 	orch := Orchestrator{cfg: cfg, workAttempts: attempts}
@@ -1674,7 +1698,7 @@ func TestOwnershipAttentionEscalatesOnce(t *testing.T) {
 	issue := dispatchTestIssue("issue-unassigned", "Todo")
 	state.BoardIssues = []connector.Issue{issue}
 
-	for tick := range 10 {
+	for tick := range defaultCorrectableDispatchDecisionThreshold + 5 {
 		newDispatchPlanner(cfg).plan(&state, []connector.Issue{issue}, now.Add(time.Duration(tick)*time.Minute), dispatchPlanHooks{
 			decision: func(decision dispatchPlanDecision) {
 				orch.logDispatchPlanDecision(t.Context(), &state, now.Add(time.Duration(tick)*time.Minute), decision)
@@ -1682,8 +1706,8 @@ func TestOwnershipAttentionEscalatesOnce(t *testing.T) {
 		})
 	}
 
-	if len(attempts.decisions) != 3 {
-		t.Fatalf("recorded ownership decisions = %d, want threshold 3", len(attempts.decisions))
+	if len(attempts.decisions) != defaultCorrectableDispatchDecisionThreshold {
+		t.Fatalf("recorded ownership decisions = %d, want threshold %d", len(attempts.decisions), defaultCorrectableDispatchDecisionThreshold)
 	}
 	escalations := 0
 	for _, event := range state.RecentEvents {
@@ -1703,8 +1727,9 @@ func TestOwnershipAttentionEscalatesOnce(t *testing.T) {
 		t.Fatalf("dashboard lane counts = %#v, want one Blocked issue", counts)
 	}
 
+	secondIncidentStart := now.Add(time.Duration(defaultCorrectableDispatchDecisionThreshold+10) * time.Minute)
 	issue.Assignees = []string{"operator"}
-	plan := newDispatchPlanner(cfg).plan(&state, []connector.Issue{issue}, now.Add(11*time.Minute), dispatchPlanHooks{})
+	plan := newDispatchPlanner(cfg).plan(&state, []connector.Issue{issue}, secondIncidentStart.Add(-time.Minute), dispatchPlanHooks{})
 	if len(plan.Dispatches) != 1 {
 		t.Fatalf("dispatches after assignee remedy = %#v, want one", plan.Dispatches)
 	}
@@ -1712,18 +1737,18 @@ func TestOwnershipAttentionEscalatesOnce(t *testing.T) {
 	delete(state.Claimed, issue.ID)
 	delete(state.Running, issue.ID)
 	issue.Assignees = nil
-	for tick := range 3 {
-		newDispatchPlanner(cfg).plan(&state, []connector.Issue{issue}, now.Add(time.Duration(12+tick)*time.Minute), dispatchPlanHooks{
+	for tick := range defaultCorrectableDispatchDecisionThreshold {
+		newDispatchPlanner(cfg).plan(&state, []connector.Issue{issue}, secondIncidentStart.Add(time.Duration(tick)*time.Minute), dispatchPlanHooks{
 			decision: func(decision dispatchPlanDecision) {
-				orch.logDispatchPlanDecision(t.Context(), &state, now.Add(time.Duration(12+tick)*time.Minute), decision)
+				orch.logDispatchPlanDecision(t.Context(), &state, secondIncidentStart.Add(time.Duration(tick)*time.Minute), decision)
 			},
 		})
 		if tick == 0 && correctableDispatchEscalated(&state, issue.ID, dispatchSkipOwnershipAssigneeRequired) {
 			t.Fatal("new ownership incident escalated before reaching threshold")
 		}
 	}
-	if len(attempts.decisions) != 6 {
-		t.Fatalf("recorded ownership decisions across incidents = %d, want 6", len(attempts.decisions))
+	if len(attempts.decisions) != 2*defaultCorrectableDispatchDecisionThreshold {
+		t.Fatalf("recorded ownership decisions across incidents = %d, want %d", len(attempts.decisions), 2*defaultCorrectableDispatchDecisionThreshold)
 	}
 	escalations = 0
 	for _, event := range state.RecentEvents {
@@ -1733,6 +1758,12 @@ func TestOwnershipAttentionEscalatesOnce(t *testing.T) {
 	}
 	if escalations != 2 {
 		t.Fatalf("ownership escalations across two incidents = %d, want 2; events = %#v", escalations, state.RecentEvents)
+	}
+	delete(state.Blocked, issue.ID)
+	issue.Assignees = []string{"operator"}
+	plan = newDispatchPlanner(cfg).plan(&state, []connector.Issue{issue}, secondIncidentStart.Add(time.Hour), dispatchPlanHooks{})
+	if len(plan.Dispatches) != 1 {
+		t.Fatal("a stale escalation suppressed reassigned work")
 	}
 }
 
@@ -1852,7 +1883,7 @@ func TestFetchCandidateIssuesForTickPassesAuthorizationFilterHint(t *testing.T) 
 	orch := Orchestrator{cfg: cfg, connector: tracker}
 	state := newState(cfg)
 
-	got, err := orch.fetchCandidateIssuesForTick(context.Background(), &state)
+	got, err := orch.fetchCandidateIssuesForTick(context.Background(), &state, time.Now())
 	if err != nil {
 		t.Fatalf("fetchCandidateIssuesForTick() error = %v", err)
 	}
@@ -2013,7 +2044,7 @@ func TestMemoryConnectorOrchestratorsPartitionSharedIssuesByAuthorization(t *tes
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("Run() error = %v, want context canceled", err)
 				}
-			case <-time.After(time.Second):
+			case <-t.Context().Done():
 				t.Fatal("timed out waiting for orchestrator shutdown")
 			}
 		})
@@ -2175,7 +2206,7 @@ func TestDispatchableIssueDecisionCapacityReason(t *testing.T) {
 			want: dispatchSkipWorkerHostUnavailable,
 		},
 		{
-			name: "provider rate window",
+			name: "provider rate window does not constrain capacity",
 			cfg: Config{
 				MaxConcurrentAgents: 10,
 				ActiveStates:        []string{"Todo"},
@@ -2189,7 +2220,7 @@ func TestDispatchableIssueDecisionCapacityReason(t *testing.T) {
 					state.Running[running.ID] = Running{Issue: running}
 				}
 			},
-			want: dispatchSkipRateWindowBackpressure,
+			want: "",
 		},
 	}
 
@@ -2202,7 +2233,7 @@ func TestDispatchableIssueDecisionCapacityReason(t *testing.T) {
 			tt.state(&state)
 			issue := dispatchTestIssue("candidate", "Todo")
 			decision := newDispatchPlanner(cfg).dispatchableIssueDecision(issue, &state, false, time.Now(), "")
-			if decision.dispatchable || decision.reason != tt.want {
+			if decision.dispatchable != (tt.want == "") || decision.reason != tt.want {
 				t.Fatalf("dispatchable decision = %#v, want skipped for %q", decision, tt.want)
 			}
 		})
@@ -2244,9 +2275,9 @@ func TestDispatchableSkipsDuplicatePullRequestWork(t *testing.T) {
 			want:  true,
 		},
 		{
-			name:       "github todo with open pull request skips",
-			issue:      dispatchTestIssueWithPullRequest("issue-todo-open-pr", "Todo", "OPEN"),
-			wantReason: dispatchSkipDuplicatePullRequest,
+			name:  "resume open pull request",
+			issue: dispatchTestIssueWithPullRequest("issue-todo-open-pr", "Todo", "OPEN"),
+			want:  true,
 		},
 		{
 			name:   "native release delivery without version dispatches",
@@ -2268,9 +2299,9 @@ func TestDispatchableSkipsDuplicatePullRequestWork(t *testing.T) {
 			wantReason: dispatchSkipMergedPullRequest,
 		},
 		{
-			name:  "todo with unavailable pull request hydration skips",
+			name:  "todo with unavailable pull request hydration can resume",
 			issue: dispatchTestIssueWithUnavailablePullRequestHydration("issue-todo-pr-rate-limited", "Todo"),
-			want:  false,
+			want:  true,
 		},
 		{
 			name:  "todo with unknown unavailable pull request hydration dispatches",
@@ -2288,9 +2319,9 @@ func TestDispatchableSkipsDuplicatePullRequestWork(t *testing.T) {
 			want:  true,
 		},
 		{
-			name:  "rework with unavailable pull request hydration skips",
+			name:  "rework with unavailable pull request hydration can resume",
 			issue: dispatchTestIssueWithUnavailablePullRequestHydration("issue-rework-pr-rate-limited", "Rework"),
-			want:  false,
+			want:  true,
 		},
 		{
 			name:  "merging with open pull request dispatches",
@@ -2629,73 +2660,163 @@ func TestDispatchReadyIssuesRechecksStartTransitionStateCapacity(t *testing.T) {
 func TestDispatchIssueRequiresSharedGlobalSlot(t *testing.T) {
 	t.Parallel()
 
-	global := scheduler.NewStrictPriority(scheduler.Config{Capacity: 1})
-	globalGate := scheduler.NewGlobalDispatchGate(global)
-	now := time.Now()
-	ctx := t.Context()
+	scope := backendcapacity.Scope{BackendID: "example", BackendKind: "codex", Provider: "openai"}
+	for _, tt := range []struct {
+		name          string
+		gateErr       error
+		completionErr error
+	}{
+		{name: "completed"},
+		{name: "gate acquisition error", gateErr: errors.New("shared gate unavailable")},
+		{name: "authentication error", completionErr: errors.New("backend authentication failed")},
+		{
+			name: "startup timeout",
+			completionErr: backendcapacity.NewError(scope, backendcapacity.Details{
+				Type: backendcapacity.ErrorTypeTransientOverload,
+				Kind: backendcapacity.StartupTimeoutKind,
+			}, errors.New("backend startup timed out")),
+		},
+		{
+			name: "startup failure",
+			completionErr: backendcapacity.NewError(scope, backendcapacity.Details{
+				Type: backendcapacity.ErrorTypeTransientOverload,
+				Kind: backendcapacity.StartupFailureKind,
+			}, errors.New("backend startup failed")),
+		},
+		{
+			name: "transient overload",
+			completionErr: backendcapacity.NewError(scope, backendcapacity.Details{
+				Type: backendcapacity.ErrorTypeTransientOverload,
+				Kind: "serverOverloaded",
+			}, errors.New("backend overloaded")),
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	alphaRunner := newWorkerHostRunner()
-	alphaCfg := normalizeConfig(Config{
-		MaxConcurrentAgents: 2,
-		ActiveStates:        []string{"Todo"},
-		TerminalStates:      []string{"Done"},
-		Project:             scheduler.ProjectCandidate{ID: "alpha"},
-	})
-	alpha := Orchestrator{
-		cfg:                alphaCfg,
-		supervisor:         newTestSupervisor(t, alphaRunner, alphaCfg),
-		runResults:         make(chan runpkg.Completion),
-		globalDispatchGate: globalGate,
-	}
-	alphaState := newState(alphaCfg)
-	alphaIssue := dispatchTestIssue("issue-alpha", "Todo")
+			globalGate := scheduler.NewGlobalDispatchGate(scheduler.NewStrictPriority(scheduler.Config{Capacity: 1}))
+			now := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
+			ctx, cancel := context.WithCancel(t.Context())
+			alphaRunner := newWorkerHostRunner()
+			alphaCfg := normalizeConfig(Config{
+				MaxConcurrentAgents: 2,
+				ActiveStates:        []string{"Todo"},
+				TerminalStates:      []string{"Done"},
+				Project:             scheduler.ProjectCandidate{ID: "alpha"},
+			})
+			alpha := Orchestrator{
+				cfg:                alphaCfg,
+				supervisor:         newTestSupervisor(t, alphaRunner, alphaCfg),
+				runResults:         make(chan runpkg.Completion, 1),
+				globalDispatchGate: globalGate,
+			}
+			t.Cleanup(func() {
+				cancel()
+				alpha.supervisor.Wait()
+			})
+			alphaState := newState(alphaCfg)
+			alphaIssue := dispatchTestIssue("issue-alpha", "Todo")
 
-	if !alpha.dispatchIssue(ctx, &alphaState, alphaIssue, 0, now, "") {
-		t.Fatal("alpha dispatchIssue() = false, want true")
-	}
-	alphaRequest := receiveWorkerHostRunRequest(t, alphaRunner.started)
-	if alphaRequest.Issue.ID != alphaIssue.ID {
-		t.Fatalf("alpha RunRequest.Issue.ID = %q, want %q", alphaRequest.Issue.ID, alphaIssue.ID)
-	}
+			if tt.gateErr != nil {
+				gate := &refusingDispatchGate{ProjectDispatchGate: globalGate, err: tt.gateErr}
+				alpha.globalDispatchGate = gate
+				if alpha.dispatchIssue(ctx, &alphaState, alphaIssue, 0, now, "") {
+					t.Fatal("dispatch started despite a shared gate error")
+				}
+				if len(alphaState.Running) != 0 || len(alphaState.Claimed) != 0 {
+					t.Fatalf("gate error installed ownership: running=%d claimed=%d", len(alphaState.Running), len(alphaState.Claimed))
+				}
+				if gate.requests != 1 || gate.releases != 0 {
+					t.Fatalf("gate requests=%d releases=%d, want one request and no release", gate.requests, gate.releases)
+				}
+				select {
+				case request := <-alphaRunner.started:
+					t.Fatalf("worker started despite a shared gate error: %+v", request)
+				default:
+				}
+				return
+			}
 
-	bravoRunner := newWorkerHostRunner()
-	bravoCfg := normalizeConfig(Config{
-		MaxConcurrentAgents: 2,
-		ActiveStates:        []string{"Todo"},
-		TerminalStates:      []string{"Done"},
-		Project:             scheduler.ProjectCandidate{ID: "bravo"},
-	})
-	bravo := Orchestrator{
-		cfg:                bravoCfg,
-		supervisor:         newTestSupervisor(t, bravoRunner, bravoCfg),
-		runResults:         make(chan runpkg.Completion),
-		globalDispatchGate: globalGate,
-	}
-	bravoState := newState(bravoCfg)
-	bravoIssue := dispatchTestIssue("issue-bravo", "Todo")
+			if !alpha.dispatchIssue(ctx, &alphaState, alphaIssue, 0, now, "") {
+				t.Fatal("alpha dispatchIssue() = false, want true")
+			}
+			alphaRequest := receiveWorkerHostRunRequest(t, alphaRunner.started)
+			if alphaRequest.Issue.ID != alphaIssue.ID {
+				t.Fatalf("alpha RunRequest.Issue.ID = %q, want %q", alphaRequest.Issue.ID, alphaIssue.ID)
+			}
 
-	if bravo.dispatchIssue(ctx, &bravoState, bravoIssue, 0, now, "") {
-		t.Fatal("bravo dispatchIssue() = true while global slot is held, want false")
-	}
-	select {
-	case request := <-bravoRunner.started:
-		t.Fatalf("unexpected bravo dispatch while global slot is held = %#v", request)
-	default:
-	}
+			bravoRunner := newWorkerHostRunner()
+			bravoCfg := normalizeConfig(Config{
+				MaxConcurrentAgents: 2,
+				ActiveStates:        []string{"Todo"},
+				TerminalStates:      []string{"Done"},
+				Project:             scheduler.ProjectCandidate{ID: "bravo"},
+			})
+			bravo := Orchestrator{
+				cfg:                bravoCfg,
+				supervisor:         newTestSupervisor(t, bravoRunner, bravoCfg),
+				runResults:         make(chan runpkg.Completion, 1),
+				globalDispatchGate: globalGate,
+			}
+			t.Cleanup(func() {
+				cancel()
+				bravo.supervisor.Wait()
+			})
+			bravoState := newState(bravoCfg)
+			bravoIssue := dispatchTestIssue("issue-bravo", "Todo")
 
-	alpha.handleRunResult(ctx, &alphaState, runpkg.Completion{
-		IssueID:     alphaIssue.ID,
-		CompletedAt: now.Add(time.Second),
-		Result:      runpkg.RunResult{FinalState: runpkg.FinalStateCompleted},
-	})
+			if bravo.dispatchIssue(ctx, &bravoState, bravoIssue, 0, now, "") {
+				t.Fatal("bravo dispatchIssue() = true while global slot is held, want false")
+			}
+			select {
+			case request := <-bravoRunner.started:
+				t.Fatalf("unexpected bravo dispatch while global slot is held = %#v", request)
+			default:
+			}
 
-	if !bravo.dispatchIssue(ctx, &bravoState, bravoIssue, 0, now.Add(2*time.Second), "") {
-		t.Fatal("bravo dispatchIssue() after alpha completion = false, want true")
+			completion := runpkg.Completion{
+				IssueID:     alphaIssue.ID,
+				Request:     alphaRequest,
+				CompletedAt: now.Add(time.Second),
+				Err:         tt.completionErr,
+			}
+			if tt.completionErr == nil {
+				completion.Result.FinalState = runpkg.FinalStateCompleted
+			}
+			alpha.handleRunResult(ctx, &alphaState, completion)
+			if _, running := alphaState.Running[alphaIssue.ID]; running {
+				t.Fatal("completed worker retained running ownership")
+			}
+			if snapshot := globalGate.PoolSnapshot(); snapshot.Used != 0 || len(snapshot.Holders) != 0 {
+				t.Fatalf("completion retained shared capacity: %+v", snapshot)
+			}
+
+			if !bravo.dispatchIssue(ctx, &bravoState, bravoIssue, 0, now.Add(2*time.Second), "") {
+				t.Fatal("bravo dispatchIssue() after alpha completion = false, want true")
+			}
+			bravoRequest := receiveWorkerHostRunRequest(t, bravoRunner.started)
+			if bravoRequest.Issue.ID != bravoIssue.ID {
+				t.Fatalf("bravo RunRequest.Issue.ID = %q, want %q", bravoRequest.Issue.ID, bravoIssue.ID)
+			}
+		})
 	}
-	bravoRequest := receiveWorkerHostRunRequest(t, bravoRunner.started)
-	if bravoRequest.Issue.ID != bravoIssue.ID {
-		t.Fatalf("bravo RunRequest.Issue.ID = %q, want %q", bravoRequest.Issue.ID, bravoIssue.ID)
-	}
+}
+
+type refusingDispatchGate struct {
+	scheduler.ProjectDispatchGate
+	err      error
+	requests int
+	releases int
+}
+
+func (g *refusingDispatchGate) TryAcquire(context.Context, scheduler.ProjectCandidate, scheduler.SlotRequest, time.Time) (scheduler.Slot, bool, error) {
+	g.requests++
+	return scheduler.Slot{}, false, g.err
+}
+
+func (g *refusingDispatchGate) Release(slot scheduler.Slot) error {
+	g.releases++
+	return g.ProjectDispatchGate.Release(slot)
 }
 
 func TestDispatchReadyIssuesAllowsOneMergeWorkerPerProject(t *testing.T) {
@@ -3697,7 +3818,7 @@ func TestDispatchReadyIssuesStaggersContinuationDispatches(t *testing.T) {
 	}
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-t.Context().Done():
 		t.Fatal("timed out waiting for dispatchReadyIssues to finish")
 	}
 }
@@ -3814,30 +3935,6 @@ func TestDispatchIssueClearsReapedWorkspaceMarker(t *testing.T) {
 	}
 	if _, ok := state.ReapedWorkspaces[issue.ID]; ok {
 		t.Fatalf("ReapedWorkspaces[%q] present after dispatch", issue.ID)
-	}
-}
-
-func TestSelectWorkerHostKeepsPreferredHostWhenAvailable(t *testing.T) {
-	t.Parallel()
-
-	cfg := normalizeConfig(Config{
-		MaxConcurrentAgents:        3,
-		ActiveStates:               []string{"Todo"},
-		TerminalStates:             []string{"Done"},
-		WorkerHosts:                []string{"worker-a", "worker-b"},
-		MaxConcurrentAgentsPerHost: 2,
-	})
-	orch := Orchestrator{cfg: cfg}
-	state := newState(cfg)
-	running := dispatchTestIssue("issue-running", "Todo")
-	state.Running[running.ID] = Running{Issue: running, WorkerHost: "worker-a"}
-
-	host, ok := orch.selectWorkerHost(&state, "worker-a")
-	if !ok {
-		t.Fatal("selectWorkerHost() ok = false, want true")
-	}
-	if host != "worker-a" {
-		t.Fatalf("selectWorkerHost() host = %q, want worker-a", host)
 	}
 }
 
@@ -4084,8 +4181,8 @@ func receiveWorkerHostRunRequest(t *testing.T, requests <-chan RunRequest) RunRe
 	select {
 	case request := <-requests:
 		return request
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for worker host run request")
+	case <-t.Context().Done():
+		t.Fatal("test ended before the worker host run request arrived")
 	}
 
 	return RunRequest{}
@@ -4109,15 +4206,6 @@ type recordingWorkAttemptStore struct {
 	historyQueries          []store.WorkAttemptHistoryQuery
 	pendingCapacityReleases []store.WorkAttempt
 	clearedCapacityReleases []int64
-}
-
-type failingCapacityReleaseConnector struct {
-	claimTestConnector
-	err error
-}
-
-func (c failingCapacityReleaseConnector) SetField(context.Context, string, string, string) error {
-	return c.err
 }
 
 func (s *recordingWorkAttemptStore) StartWorkAttempt(_ context.Context, attrs store.WorkAttemptStart) (int64, error) {
@@ -4455,7 +4543,7 @@ func TestNativeAuthorizationBeforeClaim(t *testing.T) {
 			o := &Orchestrator{cfg: cfg, scheduling: scheduling, connector: &nativeWorkflowConnector{}}
 			state := newState(cfg)
 			state.nativeAdmission = &tracker.NativeAdmissionContext{PolicyID: "previous"}
-			_, err := o.fetchCandidateIssuesForTick(t.Context(), &state)
+			_, err := o.fetchCandidateIssuesForTick(t.Context(), &state, time.Now())
 			if test.refuse {
 				if err == nil || scheduling.fetches != 0 {
 					t.Fatalf("unsupported policy reached claim: %d, %v", scheduling.fetches, err)

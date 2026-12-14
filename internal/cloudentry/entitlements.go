@@ -71,6 +71,17 @@ func (s *Service) entitlementAdministrator(ctx context.Context, session accountS
 	return role == "admin" || role == "billing"
 }
 
+func (s *Service) readEntitlementAdministrator(ctx context.Context, session accountSession) (bool, error) {
+	if session.Identity.SupportActor != "" {
+		return false, nil
+	}
+	role, err := s.readPlatformRole(ctx, session.Email)
+	if err != nil {
+		return false, err
+	}
+	return role == "admin" || role == "billing", nil
+}
+
 func tenantEntitlementsPath(organization string) string {
 	return "/api/v2/organizations/" + organization + "/entitlements"
 }
@@ -111,12 +122,12 @@ func activeGrants(grants []entitlementGrant, now time.Time) []entitlementGrant {
 	return active
 }
 
-func (r *Registry) entitlementGranters(ctx context.Context, organization string) (map[string]string, error) {
-	rows, err := r.store.db.QueryContext(ctx, "SELECT grant_id,staff_email FROM entitlement_changes WHERE organization_id = ? AND action = 'grant'", organization)
+func (r *Registry) entitlementGranters(ctx context.Context, organization string) (_ map[string]string, resultErr error) {
+	rows, err := r.store.db.QueryContext(ctx, "SELECT grant_id,staff_email FROM platform.entitlement_changes WHERE organization_id = $1 AND action = 'grant'", organization)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer closeEntryRows(rows, &resultErr)
 	result := make(map[string]string)
 	for rows.Next() {
 		var grant, email string
@@ -143,16 +154,23 @@ func (s *Service) entitlementSession(c echo.Context, event string) (accountSessi
 	if c.Request().Header.Get(echo.HeaderAuthorization) != "" {
 		actor, err := (platformCredits{s}).actor(c.Request().Context())
 		if err != nil {
-			return session, Organization{}, false, c.NoContent(http.StatusForbidden)
+			return session, Organization{}, false, c.NoContent(entryAuthStatus(err, http.StatusForbidden))
 		}
 		session.Subject, session.Email = actor, actor
 	} else {
 		var err error
 		session, err = s.session(c)
 		if err != nil {
+			if entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable {
+				return session, Organization{}, false, c.NoContent(http.StatusServiceUnavailable)
+			}
 			return session, Organization{}, false, c.JSON(http.StatusUnauthorized, map[string]string{"code": "unauthenticated", "message": "Sign in to continue"})
 		}
-		if !s.entitlementAdministrator(c.Request().Context(), session) {
+		administrator, err := s.readEntitlementAdministrator(c.Request().Context(), session)
+		if err != nil {
+			return session, Organization{}, false, c.NoContent(http.StatusServiceUnavailable)
+		}
+		if !administrator {
 			return session, Organization{}, false, c.NoContent(http.StatusForbidden)
 		}
 	}
@@ -162,6 +180,9 @@ func (s *Service) entitlementSession(c echo.Context, event string) (accountSessi
 	ctx := c.Request().Context()
 	organization, err := s.readyOrganization(ctx, c.Param("organization"))
 	if err != nil {
+		if entryAuthStatus(err, http.StatusNotFound) == http.StatusServiceUnavailable {
+			return accountSession{}, Organization{}, false, c.NoContent(http.StatusServiceUnavailable)
+		}
 		return accountSession{}, Organization{}, false, c.JSON(http.StatusNotFound, map[string]string{"code": "not_found", "message": "That organization is not ready"})
 	}
 	if err := s.auth.audit(ctx, session.Subject, organization.ID, event); err != nil {
@@ -201,7 +222,7 @@ func (s *Service) platformEntitlementsJSON(c echo.Context) error {
 	if err != nil {
 		return s.tenantEntitlementFailure(c, err)
 	}
-	result.Grants = activeGrants(result.Grants, s.config.now())
+	result.Grants = activeGrants(result.Grants, s.config.Now())
 	return c.JSON(http.StatusOK, result)
 }
 
@@ -260,7 +281,7 @@ func (s *Service) applyPlatformEntitlement(ctx context.Context, session accountS
 		return tenantPlanCommand{}, &entitlementInputError{status: http.StatusUnprocessableEntity, message: "Reload the organization's plan and try again"}
 	case change.Reason == "" || len(change.Reason) > 500:
 		return tenantPlanCommand{}, &entitlementInputError{status: http.StatusUnprocessableEntity, message: "Give a reason of at most 500 characters"}
-	case change.Action == "grant" && change.ExpiresAt != nil && !change.ExpiresAt.After(s.config.now()):
+	case change.Action == "grant" && change.ExpiresAt != nil && !change.ExpiresAt.After(s.config.Now()):
 		return tenantPlanCommand{}, &entitlementInputError{status: http.StatusUnprocessableEntity, message: "The expiry must be in the future"}
 	}
 	current, err := s.tenantEntitlements(ctx, organization)
@@ -318,7 +339,7 @@ func (s *Service) applyPlatformEntitlement(ctx context.Context, session accountS
 	// if the browser has gone; a retry with the same key replays it.
 	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if err := s.registry.recordEntitlementChange(recordCtx, organization.ID, session, command, s.config.now()); err != nil {
+	if err := s.registry.recordEntitlementChange(recordCtx, organization.ID, session, command, s.config.Now()); err != nil {
 		s.config.Logger.Error("entitlement change applied but not recorded in the entry audit log", "organization", organization.ID, "idempotency_key", command.ID)
 		return tenantPlanCommand{}, &entitlementInputError{status: http.StatusServiceUnavailable, message: "The change was applied but could not be recorded; retry to record it"}
 	}
@@ -327,11 +348,11 @@ func (s *Service) applyPlatformEntitlement(ctx context.Context, session accountS
 }
 
 func (r *Registry) recordEntitlementChange(ctx context.Context, organization string, session accountSession, command tenantPlanCommand, now time.Time) error {
-	expires := ""
+	var expires any
 	if command.ExpiresAt != nil {
 		expires = formatTime(*command.ExpiresAt)
 	}
-	_, err := r.store.db.ExecContext(ctx, "INSERT INTO entitlement_changes(organization_id,idempotency_key,action,grant_id,plan_id,plan_version,expires_at,reason,staff_email,staff_subject,recorded_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(organization_id,idempotency_key) DO NOTHING",
+	_, err := r.store.db.ExecContext(ctx, "INSERT INTO platform.entitlement_changes(organization_id,idempotency_key,action,grant_id,plan_id,plan_version,expires_at,reason,staff_email,staff_subject,recorded_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(organization_id,idempotency_key) DO NOTHING",
 		organization, command.ID, command.Action, command.GrantID, command.Plan.ID, command.Plan.Version, expires, command.Reason, strings.ToLower(session.Email), session.Subject, formatTime(now))
 	return err
 }
