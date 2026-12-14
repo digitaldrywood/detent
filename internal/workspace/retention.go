@@ -450,6 +450,18 @@ func (l *LocalGit) sweepAttemptExecutionDirs(ctx context.Context, root *os.Root,
 	return stopped, lastScope, errors.Join(failures...)
 }
 
+func (l *LocalGit) getLandingRetentionCursor() string {
+	l.retentionCursorMu.Lock()
+	defer l.retentionCursorMu.Unlock()
+	return l.attemptLandingCursor
+}
+
+func (l *LocalGit) setLandingRetentionCursor(cursor string) {
+	l.retentionCursorMu.Lock()
+	l.attemptLandingCursor = cursor
+	l.retentionCursorMu.Unlock()
+}
+
 func stripLandingWorktreePrefix(name string) (string, bool) {
 	if trimmed, ok := strings.CutPrefix(name, "landing-audit-"); ok {
 		return trimmed, true
@@ -457,13 +469,20 @@ func stripLandingWorktreePrefix(name string) (string, bool) {
 	return strings.CutPrefix(name, "landing-")
 }
 
+type landingRetentionCandidate struct {
+	path          string
+	name          string
+	attemptScoped bool
+	orphan        bool
+}
+
 func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, request RetentionRequest, attemptScoped bool, activeAttemptScopes map[string]bool, total *RemovalTotal) error {
 	release, err := l.acquireSourceOperation(ctx)
 	if err != nil {
 		return err
 	}
-	defer release()
 	output, err := readGitAt(ctx, l.sourceRoot, "worktree", "list", "--porcelain", "-z")
+	release()
 	if err != nil {
 		return err
 	}
@@ -473,6 +492,7 @@ func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, request Rete
 		active[legacyIssueKey(issue)] = true
 	}
 	seenPaths := map[string]bool{}
+	var candidates []landingRetentionCandidate
 	var failures []error
 	for _, entry := range strings.Split(output, "\x00\x00") {
 		var path string
@@ -508,9 +528,7 @@ func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, request Rete
 		} else if nativeWorkspaceKeyPattern.MatchString(key) || active[issueKey] {
 			continue
 		}
-		if err := l.sweepLandingEntry(ctx, root, request, path, scope != "", total); err != nil {
-			failures = append(failures, err)
-		}
+		candidates = append(candidates, landingRetentionCandidate{path: path, attemptScoped: scope != ""})
 	}
 	if attemptScoped {
 		rootEntries, err := fs.ReadDir(root.FS(), ".")
@@ -534,101 +552,205 @@ func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, request Rete
 			if !workpath.ValidAttemptScope(scope, request.Organization, request.Project) || activeAttemptScopes[scope] {
 				continue
 			}
-			if err := l.sweepOrphanLandingDir(ctx, root, request, name, fullPath, total); err != nil {
-				failures = append(failures, err)
-			}
+			candidates = append(candidates, landingRetentionCandidate{path: fullPath, name: name, attemptScoped: true, orphan: true})
 		}
 	}
-	if _, err := l.runGit(ctx, "worktree", "prune"); err != nil {
+	cursorBefore := l.getLandingRetentionCursor()
+	candidates = rotateScopeCandidates(candidates, cursorBefore, func(c landingRetentionCandidate) string { return c.path })
+	remainingScans := maxAttemptRetentionScans
+	var lastPath string
+	stopped := false
+	for _, candidate := range candidates {
+		if remainingScans <= 0 || cleanupBatchExhausted(ctx) {
+			stopped = true
+			break
+		}
+		var budgetStopped bool
+		var sweepErr error
+		if candidate.orphan {
+			budgetStopped, sweepErr = l.sweepOrphanLandingDir(ctx, root, request, candidate.name, candidate.path, &remainingScans, total)
+		} else {
+			budgetStopped, sweepErr = l.sweepLandingEntry(ctx, root, request, candidate.path, candidate.attemptScoped, &remainingScans, total)
+		}
+		if sweepErr != nil {
+			failures = append(failures, sweepErr)
+		}
+		if budgetStopped {
+			stopped = true
+			break
+		}
+		lastPath = candidate.path
+	}
+	l.setLandingRetentionCursor(nextRetentionCursor(stopped, lastPath, cursorBefore))
+	pruneRelease, err := l.acquireSourceOperation(ctx)
+	if err != nil {
 		failures = append(failures, err)
+	} else {
+		_, pruneErr := l.runGit(ctx, "worktree", "prune")
+		pruneRelease()
+		if pruneErr != nil {
+			failures = append(failures, pruneErr)
+		}
 	}
 	return errors.Join(failures...)
 }
 
-func (l *LocalGit) sweepLandingEntry(ctx context.Context, root *os.Root, request RetentionRequest, path string, attemptScoped bool, total *RemovalTotal) error {
+func (l *LocalGit) sweepLandingEntry(ctx context.Context, root *os.Root, request RetentionRequest, path string, attemptScoped bool, remainingScans *int, total *RemovalTotal) (bool, error) {
 	if attemptScoped {
 		release, ok := l.acquireAttemptScopeCleanup(path)
 		if !ok {
-			return nil
+			return false, nil
 		}
 		defer release()
 	}
 	relative, err := filepath.Rel(l.root, path)
 	if err != nil {
-		return err
+		return false, err
 	}
 	info, err := root.Lstat(relative)
-	var size int64
 	var at time.Time
+	exists := false
 	if errors.Is(err, fs.ErrNotExist) {
 		at, err = l.missingLandingWorktreeTime(ctx, path)
 	} else if err == nil {
 		err = retentionDirectory(root, relative)
 		at = info.ModTime()
-		if err == nil && !request.Now.Before(at.Add(time.Hour)) {
-			size, err = retentionBytesWritable(root, relative)
-		}
+		exists = true
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if at.IsZero() || request.Now.Before(at.Add(time.Hour)) {
-		return nil
+		return false, nil
 	}
+	if *remainingScans <= 0 {
+		return true, nil
+	}
+	*remainingScans--
 	pids, err := scanOwnedWorkspaceProcessIDs(ctx, path, l.scanWorkspacePaths)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if len(pids) > 0 {
-		return nil
+		return false, nil
+	}
+	if !takeCleanupSlot(ctx) {
+		return true, nil
+	}
+	var size int64
+	if exists {
+		size, err = retentionBytesWritable(root, relative)
+		if err != nil {
+			return false, err
+		}
 	}
 	if err := preserveLandingRecord(ctx, path); err != nil {
-		return err
+		return false, err
 	}
-	if err := l.removeLandingWorktree(ctx, l.sourceRoot, path); err != nil {
-		return err
+	release, err := l.acquireSourceOperation(ctx)
+	if err != nil {
+		return false, err
+	}
+	removeErr := l.removeLandingWorktree(ctx, l.sourceRoot, path)
+	release()
+	if removeErr != nil {
+		return false, removeErr
 	}
 	total.Count++
 	total.Bytes += size
-	return l.removeOwnershipRecord(path)
+	return false, l.removeOwnershipRecord(path)
 }
 
-func (l *LocalGit) sweepOrphanLandingDir(ctx context.Context, root *os.Root, request RetentionRequest, name, fullPath string, total *RemovalTotal) error {
+func (l *LocalGit) orphanLandingOwnedOrPlain(ctx context.Context, root *os.Root, name, fullPath string) (bool, error) {
+	owned, err := l.cleanupOwnershipRecorded(ctx, fullPath)
+	if err != nil {
+		return false, err
+	}
+	if owned {
+		return true, nil
+	}
+	gitInfo, err := root.Lstat(filepath.Join(name, ".git"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if gitInfo.IsDir() {
+		return false, nil
+	}
+	if l.isSourceWorktree(ctx, fullPath) {
+		return true, nil
+	}
+	sourceCommon, err := gitCommonDir(ctx, l.sourceRoot)
+	if err != nil {
+		return false, err
+	}
+	raw, err := root.ReadFile(filepath.Join(name, ".git"))
+	if err != nil {
+		return false, err
+	}
+	target, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "gitdir:")
+	if !ok {
+		return false, nil
+	}
+	target = strings.TrimSpace(target)
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(fullPath, target)
+	}
+	return pathWithin(filepath.Join(sourceCommon, "worktrees"), bestEffortCanonicalPath(target)), nil
+}
+
+func (l *LocalGit) sweepOrphanLandingDir(ctx context.Context, root *os.Root, request RetentionRequest, name, fullPath string, remainingScans *int, total *RemovalTotal) (bool, error) {
 	release, ok := l.acquireAttemptScopeCleanup(fullPath)
 	if !ok {
-		return nil
+		return false, nil
 	}
 	defer release()
 	info, err := root.Lstat(name)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := retentionDirectory(root, name); err != nil {
-		return err
+		return false, err
 	}
 	if info.ModTime().IsZero() || request.Now.Before(info.ModTime().Add(time.Hour)) {
-		return nil
+		return false, nil
 	}
+	eligible, err := l.orphanLandingOwnedOrPlain(ctx, root, name, fullPath)
+	if err != nil {
+		return false, err
+	}
+	if !eligible {
+		return false, nil
+	}
+	if *remainingScans <= 0 {
+		return true, nil
+	}
+	*remainingScans--
 	pids, err := scanOwnedWorkspaceProcessIDs(ctx, fullPath, l.scanWorkspacePaths)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if len(pids) > 0 {
-		return nil
+		return false, nil
+	}
+	if !takeCleanupSlot(ctx) {
+		return true, nil
 	}
 	if err := preserveLandingRecord(ctx, fullPath); err != nil {
-		return err
+		return false, err
 	}
 	if err := cleanupRetentionScratchVolumes(ctx, root, name, fullPath); err != nil {
-		return err
+		return false, err
 	}
 	if err := removeRetentionPath(root, name, total); err != nil {
-		return err
+		return false, err
 	}
-	return l.removeOwnershipRecord(fullPath)
+	return false, l.removeOwnershipRecord(fullPath)
 }
 
 func (l *LocalGit) missingLandingWorktreeTime(ctx context.Context, path string) (time.Time, error) {
