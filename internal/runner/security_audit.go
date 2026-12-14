@@ -398,6 +398,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 		execution.Result, execution.Output, err = plan.Aggregate(outputs)
 		if err == nil {
 			securityaudit.AttributeFindings(req.Snapshot.BaseSHA, req.Snapshot.HeadSHA, execution.Result.Findings, req.Snapshot.Checks)
+			err = agentselect.VerifyStageExecutionIdentity(RoleSecurityAudit, selection.BackendID, backendConfig.Kind, sessionModel, runResult.RuntimeIdentity)
 		}
 	}
 	if err != nil {

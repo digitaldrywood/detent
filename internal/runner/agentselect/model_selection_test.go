@@ -1060,6 +1060,7 @@ func TestStageBackendSelectionFailsClosedWhenMissingOrUnavailable(t *testing.T) 
 		role           string
 		enabled        bool
 		stages         map[string]config.ModelSelectionStage
+		sources        map[string]string
 		backendConfigs map[string]config.AgentBackend
 		backends       map[string]string
 		wantBackend    string
@@ -1221,6 +1222,56 @@ func TestStageBackendSelectionFailsClosedWhenMissingOrUnavailable(t *testing.T) 
 			wantBackend:    "claude",
 			wantModel:      "",
 		},
+		{
+			name:    "model-only validator stage with allowed codex fails closed when codex omitted and route selects another provider",
+			role:    roleValidator,
+			enabled: true,
+			stages: map[string]config.ModelSelectionStage{
+				roleValidator: {Model: new("gpt-6.2-astra")},
+			},
+			sources:        map[string]string{"allowed_backends": config.AgentBackendCodex},
+			backendConfigs: map[string]config.AgentBackend{"antigravity": antigravityCfg, "claude": claudeCfg},
+			backends:       map[string]string{"antigravity": "agy-backend", "claude": "claude-backend"},
+			wantErrText:    "not configured in detent.yaml",
+		},
+		{
+			name:    "model-only validator stage with per-stage allowed codex fails closed when code uses antigravity and codex omitted",
+			role:    roleValidator,
+			enabled: true,
+			stages: map[string]config.ModelSelectionStage{
+				roleCode:      {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon-medium")},
+				roleValidator: {Model: new("gpt-6.2-astra")},
+			},
+			sources:        map[string]string{config.StageAllowedBackendsKey(roleValidator): config.AgentBackendCodex},
+			backendConfigs: map[string]config.AgentBackend{"antigravity": antigravityCfg, "claude": claudeCfg},
+			backends:       map[string]string{"antigravity": "agy-backend", "claude": "claude-backend"},
+			wantErrText:    "not configured in detent.yaml",
+		},
+		{
+			name:    "model-only validator stage with allowed codex fails closed when codex unavailable on runner",
+			role:    roleValidator,
+			enabled: true,
+			stages: map[string]config.ModelSelectionStage{
+				roleValidator: {Model: new("gpt-6.2-astra")},
+			},
+			sources:        map[string]string{"allowed_backends": config.AgentBackendCodex},
+			backendConfigs: map[string]config.AgentBackend{"antigravity": antigravityCfg, "codex": codexCfg},
+			backends:       map[string]string{"antigravity": "agy-backend"},
+			wantErrText:    "unavailable on this runner",
+		},
+		{
+			name:    "model-only validator stage with allowed codex selects codex over non-allowed default route when declared",
+			role:    roleValidator,
+			enabled: true,
+			stages: map[string]config.ModelSelectionStage{
+				roleValidator: {Model: new("gpt-6.2-astra")},
+			},
+			sources:        map[string]string{"allowed_backends": config.AgentBackendCodex},
+			backendConfigs: map[string]config.AgentBackend{"antigravity": antigravityCfg, "claude": claudeCfg, "codex": codexCfg},
+			backends:       map[string]string{"antigravity": "agy-backend", "claude": "claude-backend", "codex": "codex-backend"},
+			wantBackend:    "codex",
+			wantModel:      "gpt-6.2-astra",
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -1232,6 +1283,7 @@ func TestStageBackendSelectionFailsClosedWhenMissingOrUnavailable(t *testing.T) 
 				ModelSelection: config.ModelSelection{
 					Enabled: new(tt.enabled),
 					Stages:  tt.stages,
+					Sources: tt.sources,
 				},
 			}
 			sel, backend, cfg, err := SelectBackendForRole(set, connector.Issue{}, selector.Context{}, tt.role)

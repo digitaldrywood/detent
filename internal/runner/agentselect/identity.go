@@ -193,9 +193,55 @@ func effectiveRunRole(router roleRouter, modelSelection config.ModelSelection, r
 	return roleCode
 }
 
+func hasExplicitStageModelWithAllowedBackends(modelSelection config.ModelSelection, role string) bool {
+	if !modelSelection.Active() {
+		return false
+	}
+	normalizedRole := normalizeRole(role)
+	stage, ok := modelSelection.Stages[normalizedRole]
+	if !ok {
+		return false
+	}
+	if stage.Backend != nil && strings.TrimSpace(*stage.Backend) != "" {
+		return false
+	}
+	if stage.Model == nil || strings.TrimSpace(*stage.Model) == "" {
+		return false
+	}
+	return modelSelection.StageAllowedBackends(normalizedRole) != ""
+}
+
+func orderedBackendIDs[B any](set BackendSet[B]) []string {
+	if len(set.BackendOrder) > 0 {
+		ids := make([]string, 0, len(set.BackendConfigs))
+		seen := make(map[string]struct{}, len(set.BackendConfigs))
+		for _, id := range set.BackendOrder {
+			if _, ok := set.BackendConfigs[id]; ok {
+				ids = append(ids, id)
+				seen[id] = struct{}{}
+			}
+		}
+		var extra []string
+		for id := range set.BackendConfigs {
+			if _, ok := seen[id]; !ok {
+				extra = append(extra, id)
+			}
+		}
+		slices.Sort(extra)
+		return append(ids, extra...)
+	}
+	ids := make([]string, 0, len(set.BackendConfigs))
+	for id := range set.BackendConfigs {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
 func SelectBackendForRole[B any](set BackendSet[B], issue connector.Issue, ctx selector.Context, role string) (RouteSelection, B, config.AgentBackend, error) {
 	effectiveRole := effectiveRunRole(set.Router, set.ModelSelection, role)
 	explicitStage := hasExplicitStageBackend(set.ModelSelection, role)
+	explicitModelAllowed := hasExplicitStageModelWithAllowedBackends(set.ModelSelection, role)
 	explicitRole := set.Router != nil && set.Router.HasRole(role)
 	var (
 		selection     RouteSelection
@@ -203,12 +249,15 @@ func SelectBackendForRole[B any](set BackendSet[B], issue connector.Issue, ctx s
 		backendConfig config.AgentBackend
 		err           error
 	)
-	if s, b, cfg, ok, stageErr := stageBackendSelection(set, role, effectiveRole); stageErr != nil {
-		var zero B
-		return RouteSelection{}, zero, config.AgentBackend{}, stageErr
-	} else if ok {
-		selection, backend, backendConfig = s, b, cfg
-	} else {
+	if !explicitModelAllowed || normalizeRole(role) == effectiveRole {
+		if s, b, cfg, ok, stageErr := stageBackendSelection(set, role, effectiveRole); stageErr != nil {
+			var zero B
+			return RouteSelection{}, zero, config.AgentBackend{}, stageErr
+		} else if ok {
+			selection, backend, backendConfig = s, b, cfg
+		}
+	}
+	if selection.BackendID == "" {
 		if set.Router == nil {
 			var zero B
 			return RouteSelection{}, zero, config.AgentBackend{}, ErrMissingAgentRoutes
@@ -227,12 +276,65 @@ func SelectBackendForRole[B any](set BackendSet[B], issue connector.Issue, ctx s
 	if !explicitStage && !explicitRole && isReadOnlyRole(role) {
 		selection, backend, backendConfig = selectReadOnlyFallback(set, issue, ctx, role, selection, backend, backendConfig)
 	}
+	if explicitModelAllowed {
+		if s, b, cfg, ok, stageErr := stageAllowedBackendSelection(set, role, backendConfig); stageErr != nil {
+			var zero B
+			return RouteSelection{}, zero, config.AgentBackend{}, stageErr
+		} else if ok {
+			selection, backend, backendConfig = s, b, cfg
+		}
+	}
 	if !explicitStage && !explicitRole && normalizeRole(role) != effectiveRole {
 		if model := stageModelFor(set.ModelSelection, role, backendConfig); model != "" {
 			selection.Model = model
 		}
 	}
 	return selection, backend, backendConfig, nil
+}
+
+func stageAllowedBackendSelection[B any](set BackendSet[B], requestedRole string, current config.AgentBackend) (RouteSelection, B, config.AgentBackend, bool, error) {
+	var zero B
+	normalizedRole := normalizeRole(requestedRole)
+	stage, ok := set.ModelSelection.Stages[normalizedRole]
+	if !ok || stage.Model == nil {
+		return RouteSelection{}, zero, config.AgentBackend{}, false, nil
+	}
+	stageModel := strings.TrimSpace(*stage.Model)
+	allowed := set.ModelSelection.StageAllowedBackends(normalizedRole)
+	if stageModel == "" || allowed == "" || set.ModelSelection.AppliesToStageBackendKind(normalizedRole, current.Kind) {
+		return RouteSelection{}, zero, config.AgentBackend{}, false, nil
+	}
+	ids := orderedBackendIDs(set)
+	matchedConfig := false
+	readOnly := isReadOnlyRole(normalizedRole)
+	var fallbackID string
+	var fallbackBackend B
+	var fallbackCfg config.AgentBackend
+	hasFallback := false
+	for _, id := range ids {
+		cfg, ok := set.BackendConfigs[id]
+		if !ok || !set.ModelSelection.AppliesToStageBackendKind(normalizedRole, cfg.Kind) {
+			continue
+		}
+		matchedConfig = true
+		backend, ok := set.Backends[id]
+		if !ok {
+			continue
+		}
+		if !readOnly || BackendSupportsReadOnly(cfg) {
+			return RouteSelection{BackendID: id, Model: stageModel, RouteName: "model_selection." + normalizedRole}, backend, cfg, true, nil
+		}
+		if !hasFallback {
+			fallbackID, fallbackBackend, fallbackCfg, hasFallback = id, backend, cfg, true
+		}
+	}
+	if hasFallback {
+		return RouteSelection{BackendID: fallbackID, Model: stageModel, RouteName: "model_selection." + normalizedRole}, fallbackBackend, fallbackCfg, true, nil
+	}
+	if matchedConfig {
+		return RouteSelection{}, zero, config.AgentBackend{}, false, fmt.Errorf("%w: stage %q requires backend %q for model %q which is unavailable on this runner", ErrMissingAgentBackend, normalizedRole, allowed, stageModel)
+	}
+	return RouteSelection{}, zero, config.AgentBackend{}, false, fmt.Errorf("%w: stage %q requires backend %q for model %q which is not configured in detent.yaml", ErrMissingAgentBackend, normalizedRole, allowed, stageModel)
 }
 
 func stageModelFor(modelSelection config.ModelSelection, requestedRole string, cfg config.AgentBackend) string {
@@ -340,6 +442,26 @@ func ConfiguredRuntimeIdentity(selection RouteSelection, backend config.AgentBac
 		serviceTier,
 		observedAt,
 	)
+}
+
+func VerifyStageExecutionIdentity(role, expectedBackendID, expectedBackendKind, expectedModel string, observed agentidentity.Identity) error {
+	observed = observed.Normalize()
+	expectedBackendID = strings.TrimSpace(expectedBackendID)
+	expectedBackendKind = strings.TrimSpace(expectedBackendKind)
+	expectedModel = strings.TrimSpace(expectedModel)
+	if expectedBackendID != "" && observed.BackendID != "" && observed.BackendID != expectedBackendID {
+		return fmt.Errorf("stage %q executed on backend %q instead of configured backend %q", role, observed.BackendID, expectedBackendID)
+	}
+	if expectedBackendKind != "" && observed.BackendKind != "" && !strings.EqualFold(observed.BackendKind, expectedBackendKind) {
+		return fmt.Errorf("stage %q executed on backend kind %q instead of configured backend kind %q", role, observed.BackendKind, expectedBackendKind)
+	}
+	if expectedModel != "" && observed.ResolvedModel.Value != "" && observed.ResolvedModel.Value != expectedModel {
+		return fmt.Errorf("stage %q executed on model %q instead of configured model %q", role, observed.ResolvedModel.Value, expectedModel)
+	}
+	if observed.RequestedDiffers() {
+		return fmt.Errorf("stage %q executed on model %q instead of requested model %q", role, observed.ResolvedModel.Value, observed.RequestedModel.Value)
+	}
+	return nil
 }
 
 func AgentTurnIdentityOptions(backend config.AgentBackend) (modelProvider string, serviceTier string, effort string) {

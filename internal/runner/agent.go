@@ -5418,6 +5418,13 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		return gate.ValidatorResult{}, errors.Join(treeErr,
 			r.finishSession(ctx, sessionID, sessionStarted, runReq.WorkAttemptID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0))
 	}
+	if identityErr := agentselect.VerifyStageExecutionIdentity(role, selection.BackendID, backendConfig.Kind, sessionModel, runResult.RuntimeIdentity); identityErr != nil {
+		runResult.FinalState = FinalStateFailed
+		return gate.ValidatorResult{}, errors.Join(
+			fmt.Errorf("%w: %w", ErrValidatorInfrastructure, identityErr),
+			r.finishSession(ctx, sessionID, sessionStarted, runReq.WorkAttemptID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0),
+		)
+	}
 
 	validation, err := parseValidatorResult(output.String())
 	if err != nil {

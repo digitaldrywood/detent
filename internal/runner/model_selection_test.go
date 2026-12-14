@@ -409,15 +409,19 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 	}
 
 	for _, tt := range []struct {
-		name               string
-		stage              string
-		declareCodex       bool
-		codexCatalog       []AgentModel
-		landingReservation *providercapacity.Reservation
-		wantErr            bool
-		wantErrIs          error
-		wantErrContain     string
-		wantModel          string
+		name                  string
+		stage                 string
+		nativeAudit           bool
+		declareCodex          bool
+		modelOnlyAllowedCodex bool
+		codexCatalog          []AgentModel
+		reportedModel         string
+		landingReservation    *providercapacity.Reservation
+		wantErr               bool
+		wantErrIs             error
+		wantErrContain        string
+		wantCodexCalls        int
+		wantModel             string
 	}{
 		{
 			name:           "validator fails closed when codex omitted from detent.yaml",
@@ -426,6 +430,15 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 			wantErr:        true,
 			wantErrIs:      ErrMissingAgentBackend,
 			wantErrContain: "not configured in detent.yaml",
+		},
+		{
+			name:                  "model-only validator with allowed codex fails closed when codex omitted and route selects antigravity",
+			stage:                 RoleValidator,
+			declareCodex:          false,
+			modelOnlyAllowedCodex: true,
+			wantErr:               true,
+			wantErrIs:             ErrMissingAgentBackend,
+			wantErrContain:        "not configured in detent.yaml",
 		},
 		{
 			name:         "validator executes on codex and records resolved model when declared",
@@ -443,6 +456,17 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 			wantErrContain: "unavailable or retired",
 		},
 		{
+			name:           "validator fails closed when runtime reports mismatched resolved model",
+			stage:          RoleValidator,
+			declareCodex:   true,
+			codexCatalog:   codexCatalog,
+			reportedModel:  "provider_default",
+			wantErr:        true,
+			wantErrIs:      ErrValidatorInfrastructure,
+			wantErrContain: `executed on model "provider_default" instead of configured model "gpt-6.2-astra"`,
+			wantCodexCalls: 1,
+		},
+		{
 			name:           "review fails closed when codex omitted from detent.yaml",
 			stage:          RoleReview,
 			declareCodex:   false,
@@ -451,12 +475,63 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 			wantErrContain: "not configured in detent.yaml",
 		},
 		{
+			name:                  "model-only review with allowed codex fails closed when codex omitted and route selects antigravity",
+			stage:                 RoleReview,
+			declareCodex:          false,
+			modelOnlyAllowedCodex: true,
+			wantErr:               true,
+			wantErrIs:             ErrMissingAgentBackend,
+			wantErrContain:        "not configured in detent.yaml",
+		},
+		{
+			name:           "review fails closed when runtime reports mismatched resolved model",
+			stage:          RoleReview,
+			declareCodex:   true,
+			codexCatalog:   codexCatalog,
+			reportedModel:  "gpt-6.1-sol",
+			wantErr:        true,
+			wantErrIs:      ErrValidatorInfrastructure,
+			wantErrContain: `executed on model "gpt-6.1-sol" instead of configured model "gpt-6.2-astra"`,
+			wantCodexCalls: 1,
+		},
+		{
 			name:           "security_audit fails closed when codex omitted from detent.yaml",
 			stage:          RoleSecurityAudit,
 			declareCodex:   false,
 			wantErr:        true,
 			wantErrIs:      ErrMissingAgentBackend,
 			wantErrContain: "not configured in detent.yaml",
+		},
+		{
+			name:                  "model-only security_audit with allowed codex fails closed when codex omitted and route selects antigravity",
+			stage:                 RoleSecurityAudit,
+			declareCodex:          false,
+			modelOnlyAllowedCodex: true,
+			wantErr:               true,
+			wantErrIs:             ErrMissingAgentBackend,
+			wantErrContain:        "not configured in detent.yaml",
+		},
+		{
+			name:           "security_audit fails closed when runtime reports mismatched resolved model",
+			stage:          RoleSecurityAudit,
+			declareCodex:   true,
+			codexCatalog:   codexCatalog,
+			reportedModel:  "provider_default",
+			wantErr:        true,
+			wantErrContain: `executed on model "provider_default" instead of configured model "gpt-6.2-astra"`,
+			wantCodexCalls: 1,
+		},
+		{
+			name:           "native security_audit does not approve when runtime reports mismatched resolved model",
+			stage:          RoleSecurityAudit,
+			nativeAudit:    true,
+			declareCodex:   true,
+			codexCatalog:   codexCatalog,
+			reportedModel:  "provider_default",
+			wantErr:        true,
+			wantErrIs:      ErrValidatorInfrastructure,
+			wantErrContain: `executed on model "provider_default" instead of configured model "gpt-6.2-astra"`,
+			wantCodexCalls: 1,
 		},
 		{
 			name:         "landing security_audit fails closed when codex omitted even with merge reservation",
@@ -498,14 +573,31 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 			cfg.Agents.Routes = []config.AgentRoute{
 				{Name: "default", Role: RoleCode, Backend: "antigravity", Model: "gemini-4-neon-medium", Default: true},
 			}
-			cfg.Agents.ModelSelection = config.ModelSelection{
-				Enabled: new(true),
-				Stages: map[string]config.ModelSelectionStage{
-					RoleCode:          {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon-medium"), Effort: new("medium")},
-					RoleValidator:     {Backend: new(config.AgentBackendCodex), Model: new(targetModel), Effort: new("medium")},
-					RoleReview:        {Backend: new(config.AgentBackendCodex), Model: new(targetModel), Effort: new("medium")},
-					RoleSecurityAudit: {Backend: new(config.AgentBackendCodex), Model: new(targetModel), Effort: new("medium")},
-				},
+			if tt.modelOnlyAllowedCodex {
+				cfg.Agents.ModelSelection = config.ModelSelection{
+					Enabled: new(true),
+					Stages: map[string]config.ModelSelectionStage{
+						RoleCode:          {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon-medium"), Effort: new("medium")},
+						RoleValidator:     {Model: new(targetModel), Effort: new("medium")},
+						RoleReview:        {Model: new(targetModel), Effort: new("medium")},
+						RoleSecurityAudit: {Model: new(targetModel), Effort: new("medium")},
+					},
+					Sources: map[string]string{
+						config.StageAllowedBackendsKey(RoleValidator):     config.AgentBackendCodex,
+						config.StageAllowedBackendsKey(RoleReview):        config.AgentBackendCodex,
+						config.StageAllowedBackendsKey(RoleSecurityAudit): config.AgentBackendCodex,
+					},
+				}
+			} else {
+				cfg.Agents.ModelSelection = config.ModelSelection{
+					Enabled: new(true),
+					Stages: map[string]config.ModelSelectionStage{
+						RoleCode:          {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon-medium"), Effort: new("medium")},
+						RoleValidator:     {Backend: new(config.AgentBackendCodex), Model: new(targetModel), Effort: new("medium")},
+						RoleReview:        {Backend: new(config.AgentBackendCodex), Model: new(targetModel), Effort: new("medium")},
+						RoleSecurityAudit: {Backend: new(config.AgentBackendCodex), Model: new(targetModel), Effort: new("medium")},
+					},
+				}
 			}
 
 			agyBackend := &fakeCodexClient{}
@@ -513,6 +605,10 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 			codexDelta := `{"verdict":"pass","score":1,"summary":"verified"}`
 			if tt.stage == RoleSecurityAudit {
 				codexDelta = `{"verdict":"pass","summary":"No findings","findings":[]}`
+			}
+			resolvedModel := targetModel
+			if tt.reportedModel != "" {
+				resolvedModel = tt.reportedModel
 			}
 			codexBackend := &catalogValidatorBackend{
 				models: tt.codexCatalog,
@@ -522,7 +618,7 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 						{Type: AgentUpdateRuntimeIdentity, RuntimeIdentity: agentidentity.Identity{
 							BackendID:     "codex",
 							BackendKind:   config.AgentBackendCodex,
-							ResolvedModel: agentidentity.NewValue(targetModel, agentidentity.ProvenanceRuntime),
+							ResolvedModel: agentidentity.NewValue(resolvedModel, agentidentity.ProvenanceRuntime),
 						}},
 						{Type: AgentUpdateMessageDelta, ThreadID: "thread-1", Delta: codexDelta},
 						{Type: AgentUpdateTurnCompleted, ThreadID: "thread-1", TurnID: "turn-1"},
@@ -558,6 +654,7 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 			issue := connector.Issue{ID: "wi_example", Identifier: "owner/repository#1"}
 			var runErr error
 			var valResult gate.ValidatorResult
+			auditCompleteCalls := 0
 			switch tt.stage {
 			case RoleValidator:
 				valResult, runErr = r.Validate(t.Context(), testValidatorRequest(issue))
@@ -570,11 +667,29 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 				req.NativeVersion.Policy.Gates.AutomatedReview = gate.AutomatedReviewRequired
 				valResult, runErr = r.Validate(t.Context(), req)
 			case RoleSecurityAudit:
+				if tt.nativeAudit {
+					auditRoot := t.TempDir()
+					r.securityAuditRoot = auditRoot
+					exec := &nativeSecurityAuditTestExecution{
+						workspace: func() string { return auditRoot },
+					}
+					exec.recovery.Issue = tracker.NativeIssue{NativeReference: tracker.NativeReference{ProjectID: "prj_example", WorkItemID: "wi_example"}}
+					var approved bool
+					approved, runErr = r.auditNativeChange(t.Context(), RunRequest{Issue: issue, Execution: exec})
+					if approved || exec.audit != nil {
+						t.Fatalf("auditNativeChange() approved=%t audit=%+v, want false/nil", approved, exec.audit)
+					}
+					break
+				}
 				auditReq := SecurityAuditRequest{
 					Issue: issue,
 					Snapshot: securityaudit.Snapshot{
 						ProjectID: "prj_example", IssueID: issue.ID, Repository: "owner/repository",
 						BaseSHA: "base", HeadSHA: "head", Diff: "+change",
+					},
+					complete: func(context.Context, SecurityAuditExecution) error {
+						auditCompleteCalls++
+						return nil
 					},
 				}
 				if tt.landingReservation != nil {
@@ -598,11 +713,14 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 				if tt.wantErrContain != "" && !strings.Contains(runErr.Error(), tt.wantErrContain) {
 					t.Fatalf("%s error = %v, want substring %q", tt.stage, runErr, tt.wantErrContain)
 				}
-				if agyBackend.calls != 0 || claudeBackend.calls != 0 || codexBackend.calls != 0 {
-					t.Fatalf("fallback backend invoked on error: agy=%d claude=%d codex=%d", agyBackend.calls, claudeBackend.calls, codexBackend.calls)
+				if agyBackend.calls != 0 || claudeBackend.calls != 0 || codexBackend.calls != tt.wantCodexCalls {
+					t.Fatalf("backend calls on error: agy=%d claude=%d codex=%d, want 0/0/%d", agyBackend.calls, claudeBackend.calls, codexBackend.calls, tt.wantCodexCalls)
 				}
-				if sessions.startCalls != 0 {
+				if tt.wantCodexCalls == 0 && sessions.startCalls != 0 {
 					t.Fatalf("session unexpectedly started on fail-closed error: startCalls=%d started=%+v", sessions.startCalls, sessions.started)
+				}
+				if auditCompleteCalls != 0 {
+					t.Fatalf("security_audit complete callback unexpectedly invoked %d times on fail-closed error", auditCompleteCalls)
 				}
 				return
 			}
@@ -612,6 +730,9 @@ func TestStageModelSelectionFailClosedAndExecution(t *testing.T) {
 			}
 			if tt.stage != RoleSecurityAudit && valResult.Verdict != gate.ValidatorVerdictPass {
 				t.Fatalf("validator verdict = %q, want pass", valResult.Verdict)
+			}
+			if tt.stage == RoleSecurityAudit && auditCompleteCalls != 1 {
+				t.Fatalf("security_audit complete calls = %d, want 1", auditCompleteCalls)
 			}
 			if codexBackend.calls != 1 || agyBackend.calls != 0 || claudeBackend.calls != 0 {
 				t.Fatalf("backend calls = codex:%d agy:%d claude:%d, want 1/0/0", codexBackend.calls, agyBackend.calls, claudeBackend.calls)
