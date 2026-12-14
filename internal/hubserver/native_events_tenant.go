@@ -1113,6 +1113,10 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 						unpublished[*event.attempt.ArtifactsObjectKey] = struct{}{}
 					}
 				}
+				addUsageCostUnpublishedKeys(unpublished, event.authority.UsageCosts)
+				addEvidenceCompletionUnpublishedKeys(unpublished, event.completion)
+				addRunnerDependenciesUnpublishedKeys(unpublished, event.dependencies)
+				addIndependentRepairsUnpublishedKeys(unpublished, event.independent)
 				continue
 			}
 			if ref := event.artifactList; ref.Key != "" {
@@ -1151,15 +1155,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				return err
 			}
 			if event.independent != nil && event.independent.refusal != "" {
-				for _, repair := range event.independent.repairs {
-					if repair.priority != nil {
-						addScheduledAttributionUnpublishedKeys(unpublished, *repair.priority)
-					}
-					addScheduledAttributionUnpublishedKeys(unpublished, repair.record)
-				}
-				if event.independent.update != nil {
-					addScheduledAttributionUnpublishedKeys(unpublished, *event.independent.update)
-				}
+				addIndependentRepairsUnpublishedKeys(unpublished, event.independent)
 			}
 			ref := eventstore.Reference(event.history.PayloadObjectKey, event.history.PayloadSHA256, event.history.PayloadBytes, event.history.PayloadContentBytes)
 			archiveID := "archive_" + ref.SHA256
@@ -1175,6 +1171,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			}
 			appended++
 			authority.UsageReport.EventSequence = writtenHistory.Sequence
+			authority.UnpublishedContent = unpublished
 			if err := s.config.NativeRunEvents.ApplyNativeRunEvent(ctx, w, authority); err != nil {
 				return err
 			}
@@ -1552,6 +1549,18 @@ type runEventContentFlight struct {
 	durableCursors map[tracker.OrganizationID]string
 }
 
+func addWorkItemRecordFieldUnpublishedKeys(unpublished map[string]struct{}, fields hubrecords.WorkItemRecordFields) {
+	if fields.Body != "" {
+		unpublished[fields.Body] = struct{}{}
+	}
+	if fields.Contract != nil && *fields.Contract != "" {
+		unpublished[*fields.Contract] = struct{}{}
+	}
+	if fields.Report != nil && *fields.Report != "" {
+		unpublished[*fields.Report] = struct{}{}
+	}
+}
+
 func addScheduledAttributionUnpublishedKeys(unpublished map[string]struct{}, rec scheduledAttributionRecord) {
 	if rec.version.PayloadObjectKey != "" {
 		unpublished[rec.version.PayloadObjectKey] = struct{}{}
@@ -1559,14 +1568,49 @@ func addScheduledAttributionUnpublishedKeys(unpublished map[string]struct{}, rec
 	if rec.event.PayloadObjectKey != "" {
 		unpublished[rec.event.PayloadObjectKey] = struct{}{}
 	}
-	if rec.fields.Body != "" {
-		unpublished[rec.fields.Body] = struct{}{}
+	addWorkItemRecordFieldUnpublishedKeys(unpublished, rec.fields)
+}
+
+func addUsageCostUnpublishedKeys(unpublished map[string]struct{}, costs []billingstore.CostObservation) {
+	for _, record := range costs {
+		if record.Reference.Key != "" {
+			unpublished[record.Reference.Key] = struct{}{}
+		}
 	}
-	if rec.fields.Contract != nil && *rec.fields.Contract != "" {
-		unpublished[*rec.fields.Contract] = struct{}{}
+}
+
+func addEvidenceCompletionUnpublishedKeys(unpublished map[string]struct{}, completion *hubrecords.AttachmentEvidencePublication) {
+	if completion == nil {
+		return
 	}
-	if rec.fields.Report != nil && *rec.fields.Report != "" {
-		unpublished[*rec.fields.Report] = struct{}{}
+	if completion.Version.PayloadObjectKey != "" {
+		unpublished[completion.Version.PayloadObjectKey] = struct{}{}
+	}
+	if completion.Event.PayloadObjectKey != "" {
+		unpublished[completion.Event.PayloadObjectKey] = struct{}{}
+	}
+	addWorkItemRecordFieldUnpublishedKeys(unpublished, completion.Fields)
+}
+
+func addRunnerDependenciesUnpublishedKeys(unpublished map[string]struct{}, dependencies *preparedRunnerDependencies) {
+	if dependencies == nil || dependencies.state == nil {
+		return
+	}
+	dependencies.state.AddUnpublishedKeys(unpublished)
+}
+
+func addIndependentRepairsUnpublishedKeys(unpublished map[string]struct{}, independent *preparedIndependentRepairs) {
+	if independent == nil {
+		return
+	}
+	for _, repair := range independent.repairs {
+		if repair.priority != nil {
+			addScheduledAttributionUnpublishedKeys(unpublished, *repair.priority)
+		}
+		addScheduledAttributionUnpublishedKeys(unpublished, repair.record)
+	}
+	if independent.update != nil {
+		addScheduledAttributionUnpublishedKeys(unpublished, *independent.update)
 	}
 }
 

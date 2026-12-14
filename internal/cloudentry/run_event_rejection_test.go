@@ -24,6 +24,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/failureattribution"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver"
+	"github.com/digitaldrywood/detent/internal/hubserver/attachmentstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -131,6 +132,7 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 		wantStatus         int
 		wantCode           string
 		withUsage          bool
+		withCompletion     bool
 		useObserved        bool
 		independentFailure bool
 		expectWinning      bool
@@ -141,6 +143,7 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 		{name: "allowance exhaustion after hydration", wantStatus: http.StatusTooManyRequests, useObserved: true},
 		{name: "commit failure after hydration", wantStatus: http.StatusInternalServerError, wantCode: "native_operation_failed"},
 		{name: "independent repair commit failure after hydration", wantStatus: http.StatusInternalServerError, wantCode: "native_operation_failed", independentFailure: true},
+		{name: "completion comment commit failure after hydration", wantStatus: http.StatusInternalServerError, wantCode: "native_operation_failed", withCompletion: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -351,6 +354,35 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 				return count
 			}
 
+			if tc.withCompletion {
+				var uploaderID string
+				if err := tenant.Database.QueryRowContext(t.Context(), `SELECT id FROM api_tokens WHERE organization_id=$1 AND token_hash=$2`, org, apikey.HashToken(workerToken)).Scan(&uploaderID); err != nil {
+					t.Fatal(err)
+				}
+				if err := repo.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+					return w.CreateAttachment(t.Context(), attachmentstore.Record{
+						OrganizationID: org,
+						Metadata: attachment.Metadata{
+							ID:          "att_0123456789abcdef0123456789abcdef",
+							ProjectID:   "prj_runner",
+							WorkItemID:  string(lease.WorkItemID),
+							Uploader:    uploaderID,
+							Name:        "evidence.txt",
+							ContentType: "text/plain",
+							Size:        4,
+							SHA256:      strings.Repeat("d", 64),
+							CreatedAt:   time.Now().UTC().Truncate(time.Microsecond),
+						},
+						EvidenceAttemptID: attemptID,
+						EvidenceCaption:   "Evidence",
+						Kind:              "attachment",
+						Retention:         "project",
+					})
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
 			before := readSnapshot()
 			beforeUnreferencedArchives := countUnreferencedArchives()
 			beforeKeys := s3BlobKeys()
@@ -419,6 +451,9 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 					From:     now.Add(-time.Second),
 					To:       now,
 				}}
+			}
+			if tc.withCompletion {
+				event.Data.CompletionBody = "completion evidence body"
 			}
 
 			switch tc.name {
@@ -510,7 +545,7 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 						return w.SetBillingAssignment(t.Context(), billingstore.Assignment{OrganizationID: org, Base: tight}, assignment.Revision)
 					})
 				})
-			case "commit failure after hydration", "independent repair commit failure after hydration":
+			case "commit failure after hydration", "independent repair commit failure after hydration", "completion comment commit failure after hydration":
 				for _, stmt := range []string{
 					`CREATE FUNCTION hosted_run_event_commit_failure() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN IF NEW.organization_id=TG_ARGV[0] THEN RAISE EXCEPTION 'hosted run event commit failure'; END IF; RETURN NEW; END$$`,
 					fmt.Sprintf(`CREATE CONSTRAINT TRIGGER hosted_run_event_commit_failure AFTER INSERT ON native_commands DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hosted_run_event_commit_failure('%s')`, strings.ReplaceAll(tenant.ID, "'", "''")),
@@ -574,6 +609,9 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 			if tc.independentFailure && len(losingKeys) < 4 {
 				t.Fatalf("expected independent repair version/event S3 uploads before deferred commit failure: losingKeys=%v", losingKeys)
 			}
+			if tc.withCompletion && len(losingKeys) < 6 {
+				t.Fatalf("expected completion comment body/version/event S3 uploads before deferred commit failure: losingKeys=%v", losingKeys)
+			}
 
 			afterKeys := s3BlobKeys()
 			hookMu.Lock()
@@ -611,6 +649,275 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 						t.Fatalf("unreferenced S3 object %s survived rejected run event", requestAttributedKeys[i])
 					}
 				}
+			}
+			var uncertainCount int64
+			if err := tenant.Database.QueryRowContext(t.Context(), `SELECT count(*) FROM hub_uncertain_content_objects WHERE organization_id=$1`, org).Scan(&uncertainCount); err != nil {
+				t.Fatal(err)
+			}
+			if uncertainCount != 0 {
+				t.Fatalf("rejected run event left %d hub_uncertain_content_objects rows", uncertainCount)
+			}
+		})
+	}
+}
+
+func TestHostedRunEventDuplicateAfterUploadReclaimsUnusedUsageAndCompletion(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name            string
+		failUsageDelete bool
+	}{
+		{name: "reclaims_unused_usage_and_completion_blobs"},
+		{name: "retains_recovery_row_when_duplicate_usage_delete_fails", failUsageDelete: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			proxy := &hostedRunEventDetailProxy{fallback: tenantDetailFixture{ConversationArchive: &conversationArchiveFixture{}}}
+			var alphaDB *sql.DB
+			f := newEntryFixtureOn(t, nil, slog.New(slog.DiscardHandler), nil, func(cfg *hubserver.Config) {
+				if cfg.Hosted != nil && cfg.Hosted.OrganizationID == "org_alpha" {
+					alphaDB = configurePostgresTenant(t, cfg)
+					*cfg = hubfixture.WithoutBackgroundMaintenance(*cfg)
+					cfg.WebhookMaintenanceInterval = time.Hour
+					cfg.RunDetails = proxy
+				}
+			})
+			if err := f.service.closeAllocator(); err != nil {
+				t.Fatal(err)
+			}
+			tenant := f.fixtures["org_alpha"]
+			tenant.Database = alphaDB
+			org := tracker.OrganizationID(tenant.ID)
+			organization, err := f.service.readyOrganization(t.Context(), tenant.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			migrations, err := postgres.MigrationFiles()
+			if err != nil {
+				t.Fatal(err)
+			}
+			repo, err := postgres.Open(t.Context(), *tenant.Config.Postgres, migrations)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := repo.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+
+			store := newSpacesFixture(t, false)
+			var hookMu sync.Mutex
+			triggered := false
+			var duplicatePutKeys []string
+			var duplicateUsageKey string
+			var onFirstPut func() error
+			transport := runtimeTransport(func(req *http.Request) (*http.Response, error) {
+				if tc.failUsageDelete && req.Method == http.MethodDelete {
+					key := strings.TrimPrefix(req.URL.Path, "/private/")
+					hookMu.Lock()
+					fail := duplicateUsageKey != "" && key == duplicateUsageKey
+					hookMu.Unlock()
+					if fail {
+						return &http.Response{
+							StatusCode: http.StatusInternalServerError,
+							Body:       io.NopCloser(strings.NewReader("injected delete failure")),
+							Header:     make(http.Header),
+						}, nil
+					}
+				}
+				var bodyCopy []byte
+				if req.Method == http.MethodPut && strings.Contains(req.URL.Path, "/blobs/sha256/") {
+					var err error
+					bodyCopy, err = io.ReadAll(req.Body)
+					if err != nil {
+						return nil, err
+					}
+					req.Body = io.NopCloser(bytes.NewReader(bodyCopy))
+				}
+				resp, err := store.Transport.RoundTrip(req)
+				if err != nil {
+					return resp, err
+				}
+				if req.Method == http.MethodPut && strings.Contains(req.URL.Path, "/blobs/sha256/") {
+					key := strings.TrimPrefix(req.URL.Path, "/private/")
+					tag, _ := req.Context().Value(hostedRunEventRequestTagKey{}).(string)
+					if tag == "duplicate-after-upload" {
+						isUsage := false
+						if reader, gzErr := gzip.NewReader(bytes.NewReader(bodyCopy)); gzErr == nil {
+							if raw, readErr := io.ReadAll(reader); readErr == nil {
+								var obs usagecost.Observation
+								if json.Unmarshal(raw, &obs) == nil && obs.SourceID != "" {
+									isUsage = true
+								}
+							}
+							_ = reader.Close()
+						}
+						hookMu.Lock()
+						duplicatePutKeys = append(duplicatePutKeys, key)
+						if isUsage && duplicateUsageKey == "" {
+							duplicateUsageKey = key
+						}
+						fire := !triggered && onFirstPut != nil
+						if fire {
+							triggered = true
+						}
+						fn := onFirstPut
+						hookMu.Unlock()
+						if fire {
+							if err := fn(); err != nil {
+								t.Errorf("competing winner post failed: %v", err)
+							}
+						}
+					}
+				}
+				return resp, nil
+			})
+			cfg := store.Config()
+			cfg.Endpoint = "https://objects.example.test"
+			storage, err := attachment.NewStorage(t.Context(), cfg, transport)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.service.attachments = storage
+			f.service.config.Attachments = &cfg
+			proxy.set(tenantDetailStore{service: f.service, allocation: organization})
+
+			leased := hubfixture.SeedLeasedRunnersThrough(t, &hubfixture.Hub{Service: tenant.Service, Config: tenant.Config, Admin: tenant.Database, Repository: repo, Primary: org}, org, f.service.Handler())
+			lease := leased.Leases[0]
+			workerToken := leased.Tokens[0]
+			attemptID := leased.Data[0].AttemptID
+			eventPath := "/api/v2/organizations/" + tenant.ID + "/projects/prj_runner/work-items/" + string(lease.WorkItemID) + "/events"
+
+			var uploaderID string
+			if err := tenant.Database.QueryRowContext(t.Context(), `SELECT id FROM api_tokens WHERE organization_id=$1 AND token_hash=$2`, org, apikey.HashToken(workerToken)).Scan(&uploaderID); err != nil {
+				t.Fatal(err)
+			}
+			if err := repo.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+				return w.CreateAttachment(t.Context(), attachmentstore.Record{
+					OrganizationID: org,
+					Metadata: attachment.Metadata{
+						ID:          "att_0123456789abcdef0123456789abcdef",
+						ProjectID:   "prj_runner",
+						WorkItemID:  string(lease.WorkItemID),
+						Uploader:    uploaderID,
+						Name:        "evidence.txt",
+						ContentType: "text/plain",
+						Size:        4,
+						SHA256:      strings.Repeat("e", 64),
+						CreatedAt:   time.Now().UTC().Truncate(time.Microsecond),
+					},
+					EvidenceAttemptID: attemptID,
+					EvidenceCaption:   "Evidence",
+					Kind:              "attachment",
+					Retention:         "project",
+				})
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			postEvent := func(tag string, event tracker.NativeRunEvent) *httptest.ResponseRecorder {
+				t.Helper()
+				ctx := context.WithValue(t.Context(), hostedRunEventRequestTagKey{}, tag)
+				req := httptest.NewRequestWithContext(ctx, http.MethodPost, eventPath, jsonBody(t, event))
+				req.Header.Set("Authorization", "Bearer "+workerToken)
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				f.service.Handler().ServeHTTP(rec, req)
+				return rec
+			}
+
+			now := time.Now().UTC().Truncate(time.Microsecond)
+			baseData := leased.Data[0]
+			baseData.Sequence = 2
+			baseData.Outcome = "succeeded"
+			baseData.CompletionBody = "duplicate completion evidence body"
+			baseData.Usage = []tracker.NativeUsage{{
+				Provider: "openai",
+				Model:    "example-model",
+				Input:    10,
+				Revision: 1,
+				From:     now.Add(-time.Second),
+				To:       now,
+			}}
+
+			winner := tracker.NativeRunEvent{
+				Mutation:      tracker.Mutation{IdempotencyKey: "hosted-duplicate-winner"},
+				Type:          "run.finished",
+				SchemaVersion: 1,
+				OccurredAt:    now,
+				Data:          baseData,
+			}
+			loser := winner
+			loser.IdempotencyKey = "hosted-duplicate-loser"
+
+			hookMu.Lock()
+			onFirstPut = func() error {
+				rec := postEvent("competing-winner", winner)
+				if rec.Code != http.StatusOK {
+					return fmt.Errorf("winner status=%d body=%s", rec.Code, rec.Body.String())
+				}
+				return nil
+			}
+			hookMu.Unlock()
+
+			rec := postEvent("duplicate-after-upload", loser)
+			hubfixture.RequireStatus(t, rec, http.StatusOK)
+
+			hookMu.Lock()
+			usageKey := duplicateUsageKey
+			putKeys := slices.Clone(duplicatePutKeys)
+			hookMu.Unlock()
+			if usageKey == "" || len(putKeys) < 6 {
+				t.Fatalf("expected duplicate request to upload usage + completion + attempt blobs before losing race: usageKey=%q puts=%v", usageKey, putKeys)
+			}
+
+			prefix := "orgs/" + tenant.ID + "/blobs/sha256/"
+			store.Mu.Lock()
+			afterKeys := make([]string, 0, len(store.Objects))
+			for key := range store.Objects {
+				if strings.HasPrefix(key, prefix) {
+					afterKeys = append(afterKeys, key)
+				}
+			}
+			store.Mu.Unlock()
+
+			if tc.failUsageDelete {
+				if !slices.Contains(afterKeys, usageKey) {
+					t.Fatalf("expected injected delete failure to leave usage blob %s for retention", usageKey)
+				}
+				var retained int64
+				if err := tenant.Database.QueryRowContext(t.Context(), `SELECT count(*) FROM hub_uncertain_content_objects WHERE organization_id=$1 AND object_key=$2`, org, usageKey).Scan(&retained); err != nil {
+					t.Fatal(err)
+				}
+				if retained != 1 {
+					t.Fatalf("duplicate discovered after upload cleared hub_uncertain_content_objects recovery row for unreferenced usage blob %s (got %d rows)", usageKey, retained)
+				}
+				return
+			}
+
+			if slices.Contains(afterKeys, usageKey) {
+				t.Fatalf("duplicate discovered after upload left unreferenced usage blob %s in S3", usageKey)
+			}
+			var referenced []bool
+			if err := repo.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
+				var err error
+				referenced, err = r.ReferencedAttachmentObjects(t.Context(), afterKeys)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for i, ok := range referenced {
+				if !ok {
+					t.Fatalf("unreferenced S3 object %s survived duplicate-after-upload run event", afterKeys[i])
+				}
+			}
+			var uncertainCount int64
+			if err := tenant.Database.QueryRowContext(t.Context(), `SELECT count(*) FROM hub_uncertain_content_objects WHERE organization_id=$1`, org).Scan(&uncertainCount); err != nil {
+				t.Fatal(err)
+			}
+			if uncertainCount != 0 {
+				t.Fatalf("duplicate-after-upload left %d hub_uncertain_content_objects rows", uncertainCount)
 			}
 		})
 	}

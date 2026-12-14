@@ -683,8 +683,12 @@ func (s *Service) attachmentRecords() contentrecords.AttachmentRecords {
 
 func (s *Service) attachmentRecordsWithDetails(details attachment.DetailStore) contentrecords.AttachmentRecords {
 	detailsFn := s.RunDetailStore
+	prepareFields := s.PrepareWorkItemFields
 	if details != nil {
 		detailsFn = func() attachment.DetailStore { return details }
+		prepareFields = func(ctx context.Context, organization tracker.OrganizationID, plan hubrecords.WorkItemRecordPlan) (hubrecords.WorkItemRecordFields, error) {
+			return s.PrepareWorkItemFieldsWithDetails(ctx, details, organization, plan)
+		}
 	}
 	return contentrecords.NewAttachmentRecords(contentrecords.AttachmentRecordDeps{
 		Now:                   s.config.Clock,
@@ -702,7 +706,7 @@ func (s *Service) attachmentRecordsWithDetails(details attachment.DetailStore) c
 		ReadWorkItem:          s.ReadWorkItemRecord,
 		Hydrate:               s.HydrateWorkItemRecord,
 		HydrateCanonical:      s.HydrateCanonicalWorkItemRecord,
-		PrepareFields:         s.PrepareWorkItemFields,
+		PrepareFields:         prepareFields,
 		Receipt:               s.workItemRecordReceipt,
 		Details:               detailsFn,
 	})
