@@ -150,6 +150,7 @@ type preparedNativeRunEvent struct {
 	artifactList     attachment.ArchiveReference
 	previousAttempt  leasestore.Attempt
 	previousEvent    eventstore.Event
+	knownDuplicate   bool
 }
 
 func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope.NativeScope, item string, request tracker.NativeRunEvent) (result json.RawMessage, resultErr error) {
@@ -245,6 +246,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		command.EventIDs = append(command.EventIDs, nativeAttemptHistoryID(event.Type, event.Data))
 		command.Sequences = append(command.Sequences, event.Data.Sequence)
 	}
+	var recordedSequences map[int64]struct{}
 	if err := s.readNativeRunCommand(ctx, scope, command, func(ctx context.Context, r tenantstore.Reader) error {
 		if err := s.AuthorizeAccessScope(ctx, r, scope, true); err != nil {
 			return err
@@ -311,7 +313,8 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		if err := admitNativeRunEventBatch(ctx, r, scope.Project, workItem.NativeID, lease, events, s.config.Clock().UTC()); err != nil {
 			return err
 		}
-		if err := admitNativeAttemptSequences(ctx, r, request.Data.AttemptID, events); err != nil {
+		recordedSequences, err = admitNativeAttemptSequences(ctx, r, request.Data.AttemptID, events)
+		if err != nil {
 			return err
 		}
 		if request.Type != "run.finished" && request.Type != "run.checkpointed" {
@@ -525,6 +528,13 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		}
 		usageCorrection = true
 	}
+	requestKnownDuplicate := !termination && !usageCorrection && len(recordedSequences) > 0
+	if requestKnownDuplicate {
+		_, requestKnownDuplicate = recordedSequences[request.Data.Sequence]
+	}
+	if requestKnownDuplicate {
+		usageFactsFound = false
+	}
 	var usageHistorical, usageCosts []billingstore.CostObservation
 	if !termination && len(request.Data.Usage) > 0 && cleanupPredecessor != nil && cleanupPredecessor.attempt.Status != "running" {
 		usageHistorical, err = s.prepareAttemptUsageHistory(ctx, scope, workItem.NativeID, request, cleanupPredecessor.attempt)
@@ -595,8 +605,10 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				}
 			}
 		}
+		_, knownDuplicate := recordedSequences[event.Data.Sequence]
+		knownDuplicate = knownDuplicate && !termination && (i != len(events)-1 || !usageCorrection)
 		var dependencies *preparedRunnerDependencies
-		if !termination && (i != len(events)-1 || !usageCorrection) {
+		if !termination && !knownDuplicate && (i != len(events)-1 || !usageCorrection) {
 			prepared, present, err := s.prepareRunnerDependencies(ctx, scope, store, workItem, event)
 			if err != nil {
 				return nil, err
@@ -609,12 +621,14 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		if event.Data.Runtime != nil {
 			copy := *event.Data.Runtime
 			copy.RepairDependencies = nil
-			if usageCorrection && i == len(events)-1 && previousRunData != nil && previousRunData.Runtime != nil {
+			if (usageCorrection || knownDuplicate) && i == len(events)-1 && previousRunData != nil && previousRunData.Runtime != nil {
 				copy.RepairDependencies = append([]tracker.NativeWorkItemID(nil), previousRunData.Runtime.RepairDependencies...)
+			} else if knownDuplicate && committedCleanupData[event.Data.Sequence] != nil && committedCleanupData[event.Data.Sequence].Runtime != nil {
+				copy.RepairDependencies = append([]tracker.NativeWorkItemID(nil), committedCleanupData[event.Data.Sequence].Runtime.RepairDependencies...)
 			}
 			event.Data.Runtime = &copy
 		}
-		if !termination && !usageCorrection && event.Type == "run.finished" && event.Data.Outcome == "failed" && event.Data.Runtime != nil && event.Data.Runtime.Validation != nil && event.Data.Runtime.Validation.ExitCode != 0 && event.Data.Runtime.Validation.BaseReproduction != nil && event.Data.Runtime.Landing == nil {
+		if !termination && !knownDuplicate && !usageCorrection && event.Type == "run.finished" && event.Data.Outcome == "failed" && event.Data.Runtime != nil && event.Data.Runtime.Validation != nil && event.Data.Runtime.Validation.ExitCode != 0 && event.Data.Runtime.Validation.BaseReproduction != nil && event.Data.Runtime.Landing == nil {
 			issue, err := s.readWorkItem(ctx, scope, item)
 			if err != nil {
 				return nil, err
@@ -641,7 +655,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				return nil, leasestore.ErrAttemptConflict
 			}
 		}
-		if allowanceLimit < math.MaxInt64 {
+		if !knownDuplicate && allowanceLimit < math.MaxInt64 {
 			expected, _, err := attachment.PrepareArchive(string(scope.Organization), 1, bytes.NewReader(data))
 			if err != nil {
 				return nil, err
@@ -668,14 +682,22 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				}
 			}
 		}
-		ref, err := protector.StoreAttemptDetail(ctx, string(scope.Organization), fmt.Sprintf("attempt:%s:%d:payload", event.Data.AttemptID, event.Data.Sequence), data)
-		if err != nil {
-			return nil, err
+		var ref attachment.ArchiveReference
+		if knownDuplicate {
+			ref, _, err = attachment.PrepareArchive(string(scope.Organization), 1, bytes.NewReader(data))
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			ref, err = protector.StoreAttemptDetail(ctx, string(scope.Organization), fmt.Sprintf("attempt:%s:%d:payload", event.Data.AttemptID, event.Data.Sequence), data)
+			if err != nil {
+				return nil, err
+			}
+			if err := validateNativeDetailReference(ctx, store, scope.Organization, ref, data); err != nil {
+				return nil, err
+			}
+			contentRefs[ref.Key] = ref
 		}
-		if err := validateNativeDetailReference(ctx, store, scope.Organization, ref, data); err != nil {
-			return nil, err
-		}
-		contentRefs[ref.Key] = ref
 		status, err := nativeRunAttemptStatus(event)
 		if err != nil {
 			return nil, err
@@ -690,6 +712,9 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			DispatchGeneration: 0, PayloadObjectKey: ref.Key, PayloadReference: ref, UsageCorrection: i == len(events)-1 && usageCorrection, Termination: termination, RuntimeOrdered: true,
 			Failure:  attemptFailureSummary(event.Data, status),
 			Identity: leasestore.NewAttemptIdentity(event.Data),
+		}
+		if knownDuplicate {
+			attemptEvent.PayloadReference = attachment.ArchiveReference{}
 		}
 		if !attemptEvent.UsageCorrection {
 			if disposition := event.Data.Disposition; disposition != nil && disposition.HumanAction {
@@ -712,32 +737,48 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			if err != nil {
 				return nil, err
 			}
-			checkpointRef, err := protector.StoreAttemptDetail(ctx, string(scope.Organization), fmt.Sprintf("attempt:%s:%d:checkpoint", event.Data.AttemptID, event.Data.Sequence), checkpoint)
-			if err != nil {
-				return nil, err
+			var checkpointRef attachment.ArchiveReference
+			if knownDuplicate {
+				checkpointRef, _, err = attachment.PrepareArchive(string(scope.Organization), 1, bytes.NewReader(checkpoint))
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				checkpointRef, err = protector.StoreAttemptDetail(ctx, string(scope.Organization), fmt.Sprintf("attempt:%s:%d:checkpoint", event.Data.AttemptID, event.Data.Sequence), checkpoint)
+				if err != nil {
+					return nil, err
+				}
+				if err := validateNativeDetailReference(ctx, store, scope.Organization, checkpointRef, checkpoint); err != nil {
+					return nil, err
+				}
+				contentRefs[checkpointRef.Key] = checkpointRef
+				attemptEvent.CheckpointReference = checkpointRef
 			}
-			if err := validateNativeDetailReference(ctx, store, scope.Organization, checkpointRef, checkpoint); err != nil {
-				return nil, err
-			}
-			contentRefs[checkpointRef.Key] = checkpointRef
 			attemptEvent.CheckpointPreservesSource = new(event.Data.Handoff.PreservesSource())
 			attemptEvent.CheckpointObjectKey = &checkpointRef.Key
-			attemptEvent.CheckpointReference = checkpointRef
 		}
 		if len(event.Data.ArtifactIDs) > 0 && !termination {
 			artifacts, err := json.Marshal(event.Data.ArtifactIDs)
 			if err != nil {
 				return nil, err
 			}
-			artifactRef, err := protector.StoreAttemptDetail(ctx, string(scope.Organization), fmt.Sprintf("attempt:%s:%d:artifacts", event.Data.AttemptID, event.Data.Sequence), artifacts)
-			if err != nil {
-				return nil, err
+			var artifactRef attachment.ArchiveReference
+			if knownDuplicate {
+				artifactRef, _, err = attachment.PrepareArchive(string(scope.Organization), 1, bytes.NewReader(artifacts))
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				artifactRef, err = protector.StoreAttemptDetail(ctx, string(scope.Organization), fmt.Sprintf("attempt:%s:%d:artifacts", event.Data.AttemptID, event.Data.Sequence), artifacts)
+				if err != nil {
+					return nil, err
+				}
+				if err := validateNativeDetailReference(ctx, store, scope.Organization, artifactRef, artifacts); err != nil {
+					return nil, err
+				}
+				contentRefs[artifactRef.Key] = artifactRef
+				artifactList = artifactRef
 			}
-			if err := validateNativeDetailReference(ctx, store, scope.Organization, artifactRef, artifacts); err != nil {
-				return nil, err
-			}
-			contentRefs[artifactRef.Key] = artifactRef
-			artifactList = artifactRef
 			attemptEvent.ArtifactsObjectKey = &artifactRef.Key
 		}
 		dataRecord := tracker.CollaborationData{Run: &event.Data}
@@ -768,17 +809,22 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			}
 			usageReport = &prepared
 		}
-		raw, err := json.Marshal(collaboration)
-		if err != nil {
-			return nil, err
+		var history eventstore.Event
+		if !knownDuplicate {
+			raw, err := json.Marshal(collaboration)
+			if err != nil {
+				return nil, err
+			}
+			history, err = eventstore.NewContent(store).PrepareEvent(ctx, scope.Organization, raw, usageReport)
+			if err != nil {
+				return nil, err
+			}
+			history.HistoryHidden = i == len(events)-1 && usageCorrection || event.Type == "run.observed" && predecessor != nil && !nativeRuntimeHistoryChanged(predecessor.Runtime, event.Data.Runtime)
 		}
-		history, err := eventstore.NewContent(store).PrepareEvent(ctx, scope.Organization, raw, usageReport)
-		if err != nil {
-			return nil, err
-		}
-		history.HistoryHidden = i == len(events)-1 && usageCorrection || event.Type == "run.observed" && predecessor != nil && !nativeRuntimeHistoryChanged(predecessor.Runtime, event.Data.Runtime)
 		authority := NativeRunEventAuthority{BatchThrough: events[len(events)-1].Data.Sequence, Termination: termination, Scope: scope, OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItem: workItem, Lease: lease, UsageCorrection: attemptEvent.UsageCorrection, Event: event, RequireSelector: !termination, LegacySelectorChecked: legacySelectorChecked}
-		contentRefs[history.PayloadObjectKey] = eventstore.Reference(history.PayloadObjectKey, history.PayloadSHA256, history.PayloadBytes, history.PayloadContentBytes)
+		if history.PayloadObjectKey != "" {
+			contentRefs[history.PayloadObjectKey] = eventstore.Reference(history.PayloadObjectKey, history.PayloadSHA256, history.PayloadBytes, history.PayloadContentBytes)
+		}
 		authority.Landing = landingProof
 		if !termination && len(event.Data.Usage) > 0 {
 			authority.UsageReport = *usageReport
@@ -789,7 +835,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			authority.UsageFacts = &facts
 			authority.UsageCosts = usageCosts
 		}
-		if !termination && tenantRunPRPublication(event.Data) != nil {
+		if !termination && !knownDuplicate && tenantRunPRPublication(event.Data) != nil {
 			publication, err := s.prepareTenantPRPublication(ctx, &authority, predecessor)
 			if err != nil {
 				return nil, err
@@ -799,14 +845,14 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		if event.Data.Handoff != nil && !termination && (cleanupPredecessor == nil || event.Data.Sequence > cleanupPredecessor.attempt.Sequence) {
 			effectiveCheckpoint = event.Data.Handoff
 		}
-		preparedEvent := preparedNativeRunEvent{artifactList: artifactList, independent: independent, dependencies: dependencies, authority: authority, attempt: attemptEvent, history: history, claimDisposition: nativeAttemptClaimDisposition(event.Data, effectiveCheckpoint, scope.Project)}
+		preparedEvent := preparedNativeRunEvent{artifactList: artifactList, independent: independent, dependencies: dependencies, authority: authority, attempt: attemptEvent, history: history, claimDisposition: nativeAttemptClaimDisposition(event.Data, effectiveCheckpoint, scope.Project), knownDuplicate: knownDuplicate}
 		if recordedDisposition {
 			preparedEvent.claimDisposition = *cleanupPredecessor.attempt.ClaimDisposition
 		}
 		if i == len(events)-1 && usageCorrection {
 			preparedEvent.previousAttempt, preparedEvent.previousEvent = previousAttempt, previousRunEvent
 		}
-		if event.Type == "run.finished" && !attemptEvent.UsageCorrection && !termination && event.Data.CompletionBody != "" {
+		if event.Type == "run.finished" && !knownDuplicate && !attemptEvent.UsageCorrection && !termination && event.Data.CompletionBody != "" {
 			hasEvidence := completionEvidence
 			if !completionSnapshot {
 				err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
@@ -1046,19 +1092,26 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				duplicate && attempt.Sequence < attemptEvent.Sequence || !duplicate && attempt.Sequence != attemptEvent.Sequence {
 				return leasestore.ErrAttemptConflict
 			}
+			if event.knownDuplicate && !duplicate {
+				return leasestore.ErrAttemptConflict
+			}
 			if duplicate {
 				if preparedRetry != nil && event.attempt.Sequence == request.Data.Sequence {
 					return corestore.ErrSerializationFailure
 				}
-				unpublished[event.history.PayloadObjectKey] = struct{}{}
-				if event.attempt.PayloadObjectKey != "" && event.attempt.PayloadObjectKey != attempt.PayloadObjectKey {
-					unpublished[event.attempt.PayloadObjectKey] = struct{}{}
+				if event.history.PayloadObjectKey != "" {
+					unpublished[event.history.PayloadObjectKey] = struct{}{}
 				}
-				if event.attempt.CheckpointObjectKey != nil && (attempt.CheckpointObjectKey == nil || *event.attempt.CheckpointObjectKey != *attempt.CheckpointObjectKey) {
-					unpublished[*event.attempt.CheckpointObjectKey] = struct{}{}
-				}
-				if event.attempt.ArtifactsObjectKey != nil && (attempt.ArtifactsObjectKey == nil || *event.attempt.ArtifactsObjectKey != *attempt.ArtifactsObjectKey) {
-					unpublished[*event.attempt.ArtifactsObjectKey] = struct{}{}
+				if !event.knownDuplicate {
+					if event.attempt.PayloadObjectKey != "" && event.attempt.PayloadObjectKey != attempt.PayloadObjectKey {
+						unpublished[event.attempt.PayloadObjectKey] = struct{}{}
+					}
+					if event.attempt.CheckpointObjectKey != nil && (attempt.CheckpointObjectKey == nil || *event.attempt.CheckpointObjectKey != *attempt.CheckpointObjectKey) {
+						unpublished[*event.attempt.CheckpointObjectKey] = struct{}{}
+					}
+					if event.attempt.ArtifactsObjectKey != nil && (attempt.ArtifactsObjectKey == nil || *event.attempt.ArtifactsObjectKey != *attempt.ArtifactsObjectKey) {
+						unpublished[*event.attempt.ArtifactsObjectKey] = struct{}{}
+					}
 				}
 				continue
 			}
@@ -1315,10 +1368,11 @@ func admitNativeRunEventBatch(ctx context.Context, r tenantstore.Reader, project
 	return nil
 }
 
-func admitNativeAttemptSequences(ctx context.Context, r tenantstore.Reader, attemptID string, events []tracker.NativeRunEvent) error {
+func admitNativeAttemptSequences(ctx context.Context, r tenantstore.Reader, attemptID string, events []tracker.NativeRunEvent) (map[int64]struct{}, error) {
+	recorded := map[int64]struct{}{}
 	reader, ok := r.(leasestore.AttemptReceiptReader)
 	if !ok {
-		return nil
+		return recorded, nil
 	}
 	sequences := make([]int64, 0, len(events))
 	for _, event := range events {
@@ -1326,19 +1380,22 @@ func admitNativeAttemptSequences(ctx context.Context, r tenantstore.Reader, atte
 	}
 	receipts, err := reader.AttemptReceiptSequences(ctx, attemptID, sequences)
 	if err != nil || len(receipts) == 0 {
-		return err
+		return recorded, err
 	}
 	var persisted int64
 	attempt, err := r.Attempt(ctx, attemptID)
 	if err == nil {
 		persisted = attempt.Sequence
 	} else if !errors.Is(err, corestore.ErrNotFound) {
-		return err
+		return nil, err
 	}
 	if receipts[len(receipts)-1] > persisted {
-		return leasestore.ErrAttemptConflict
+		return nil, leasestore.ErrAttemptConflict
 	}
-	return nil
+	for _, seq := range receipts {
+		recorded[seq] = struct{}{}
+	}
+	return recorded, nil
 }
 
 func nativeAttemptHistoryID(kind string, data tracker.NativeRunData) string {

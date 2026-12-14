@@ -29,7 +29,10 @@ func (s *spaces) PutArchive(ctx context.Context, ref ArchiveReference, data []by
 	if ref.ExecutionScoped(strings.SplitN(ref.Key, "/", 3)[1]) {
 		input.IfNoneMatch = aws.String("*")
 	}
-	_, err := s.client.PutObject(ctx, input)
+	_, err := s.client.PutObject(ctx, input, func(options *s3.Options) {
+		options.Retryer = aws.NopRetryer{}
+		options.RetryMaxAttempts = 1
+	})
 	if err != nil {
 		return artifact.ErrStorage
 	}

@@ -67,6 +67,9 @@ func (d tenantDetailStore) PublishContentReference(ctx context.Context, organiza
 	if err != nil {
 		return err
 	}
+	if ref.ExecutionScoped(organization) {
+		return attachment.StoreArchive(ctx, storage, organization, ref, compressed)
+	}
 	if err := storage.PutArchive(ctx, ref, compressed); err != nil {
 		return err
 	}

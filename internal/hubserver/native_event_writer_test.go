@@ -125,6 +125,43 @@ func (s nativeEventWriterDetails) ReadDetail(ctx context.Context, org string, re
 	return s.memoryRunDetails.ReadDetail(ctx, org, ref)
 }
 
+func (s nativeEventWriterDetails) PublishContentReference(ctx context.Context, _ string, ref attachment.ArchiveReference, raw []byte) error {
+	observeNativeEventObjectIO(ctx)
+	s.mu.Lock()
+	if s.data == nil {
+		s.data = make(map[string][]byte)
+	}
+	if _, ok := s.data[ref.Key]; !ok {
+		s.uploads++
+	}
+	s.data[ref.Key] = bytes.Clone(raw)
+	hook := s.afterStore
+	s.mu.Unlock()
+	if hook != nil {
+		hook(ref)
+	}
+	return nil
+}
+
+func (s nativeEventWriterDetails) DeleteContent(ctx context.Context, _ string, ref attachment.ArchiveReference) error {
+	observeNativeEventObjectIO(ctx)
+	s.mu.Lock()
+	delete(s.data, ref.Key)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s nativeEventWriterDetails) DeleteContentIfPresent(ctx context.Context, _ string, ref attachment.ArchiveReference) (bool, error) {
+	observeNativeEventObjectIO(ctx)
+	s.mu.Lock()
+	_, ok := s.data[ref.Key]
+	if ok {
+		delete(s.data, ref.Key)
+	}
+	s.mu.Unlock()
+	return ok, nil
+}
+
 func newNativeEventWriterFixture(t *testing.T, store *memoryRunDetails, now time.Time) nativeFixture {
 	t.Helper()
 	repository, _ := projectRecordPostgresWithClock(t, 4, func() time.Time { return now }, func(config *pgxpool.Config) {
@@ -328,6 +365,13 @@ func TestNativeEventWriterPersistsContentOutsideTransactions(t *testing.T) {
 							}
 							if transactions != wantTransactions || statements == 0 || statements > bound {
 								t.Errorf("writer_txs=%d (want %d), writer_statements=%d (bound %d), max_tx_statements=%d", transactions, wantTransactions, statements, bound, maximumStatements)
+							}
+							var uncertainRows int
+							if err := usagePostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM hub_uncertain_content_objects WHERE organization_id=$1", f.project.OrganizationID).Scan(&uncertainRows); err != nil {
+								t.Fatal(err)
+							}
+							if uncertainRows != 0 {
+								t.Fatalf("leftover hub_uncertain_content_objects=%d, want 0", uncertainRows)
 							}
 
 							keys := []string{}
