@@ -165,7 +165,7 @@ func ProviderReportRows(organization tracker.OrganizationID, runnerID string, re
 		if !report.ResetAt.IsZero() {
 			resetAt = report.ResetAt
 		}
-		reportRows = append(reportRows, []any{organization, runnerID, report.Backend, report.Provider, report.AccountAlias, report.AccountLabel, report.SharedAccountAlias, report.BillingBasis(), report.MaxConcurrent, report.Availability, report.ObservedAt, resetAt})
+		reportRows = append(reportRows, []any{organization, runnerID, report.Backend, report.Provider, report.AccountAlias, report.AccountLabel, report.AccountState, report.SharedAccountAlias, report.BillingBasis(), report.MaxConcurrent, report.Availability, report.ObservedAt, resetAt})
 		details := make(map[string]providercapacity.ModelDetail, len(report.ModelDetails))
 		for _, detail := range report.ModelDetails {
 			details[detail.ID] = detail
@@ -194,7 +194,7 @@ func ProviderReportRows(organization tracker.OrganizationID, runnerID string, re
 	}
 
 	return []ReportRows{
-		{Name: "runner_provider_reports", Columns: "organization_id,runner_id,backend,provider,account_alias,account_label,shared_account_alias,billing,max_concurrent,availability,observed_at,reset_at", Types: "text,text,text,text,text,text,text,text,integer,text,timestamptz,timestamptz", Rows: reportRows},
+		{Name: "runner_provider_reports", Columns: "organization_id,runner_id,backend,provider,account_alias,account_label,account_state,shared_account_alias,billing,max_concurrent,availability,observed_at,reset_at", Types: "text,text,text,text,text,text,text,text,text,integer,text,timestamptz,timestamptz", Rows: reportRows},
 		{Name: "runner_provider_report_models", Columns: "organization_id,runner_id,backend,position,model_id,has_detail,label,model_provider,is_default,default_reasoning_effort,legacy", Types: "text,text,text,integer,text,boolean,text,text,boolean,text,boolean", Rows: modelRows},
 		{Name: "runner_provider_model_efforts", Columns: "organization_id,runner_id,backend,model_id,position,effort", Types: "text,text,text,text,integer,text", Rows: effortRows},
 		{Name: "runner_provider_usage_windows", Columns: "organization_id,runner_id,backend,position,kind,percent_used,reset_at,observed_at", Types: "text,text,text,integer,text,double precision,timestamptz,timestamptz", Rows: windowRows},

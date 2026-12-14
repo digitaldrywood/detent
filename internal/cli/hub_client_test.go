@@ -1,18 +1,27 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/hubclient"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -123,5 +132,104 @@ func TestNewHubSchedulingRequiresConfiguredToken(t *testing.T) {
 	_, err := newHubScheduling(t.Context(), globalconfig.Config{Client: globalconfig.HubClient{URL: "https://hub.example.test", TokenEnvironment: "EMPTY_HUB_TOKEN"}}, "dev")
 	if err == nil {
 		t.Fatal("newHubScheduling(t.Context(), ) error = nil, want missing token error")
+	}
+}
+
+func TestNewHubSchedulingTokenAuthHeartbeatReportsProviderUsage(t *testing.T) {
+	t.Setenv("HUB_WORKER_TOKEN", "worker-token")
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+
+	root := t.TempDir()
+	claudeBin := filepath.Join(root, "claude")
+	if err := os.WriteFile(claudeBin, []byte("#!/bin/sh\nprintf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"ops@example.com\"}'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	workflow := filepath.Join(root, "WORKFLOW.md")
+	workflowBody := fmt.Sprintf("---\ntracker:\n  kind: hub_native\nagents:\n  backends:\n  - id: claude\n    kind: claude_code\n    command: %q\n---\nWork the issue.\n", claudeBin)
+	if err := os.WriteFile(workflow, []byte(workflowBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var heartbeats []struct {
+		ProviderReports []providercapacity.Report `json:"provider_reports"`
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/capabilities":
+			_, _ = fmt.Fprintf(w, `{"protocol_majors":[2],"event_schema_versions":[1],"features":["native_issues","scoped_collaboration","repository_policy",%q,%q]}`, tracker.NativeProviderCapacityCapability, tracker.NativeLocalChecksCapability)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/organizations/org_example/projects/prj_example":
+			_, _ = w.Write([]byte(`{"profile":"native"}`))
+		case r.Method == http.MethodPost && (r.URL.Path == "/api/v2/organizations/org_example/projects/prj_example/machines/machine-token/heartbeat" || r.URL.Path == "/api/v2/organizations/org_example/projects/prj_example/machines/register"):
+			var body struct {
+				ProviderReports []providercapacity.Report `json:"provider_reports"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode heartbeat: %v", err)
+			}
+			mu.Lock()
+			heartbeats = append(heartbeats, body)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	usage := &runner.ProviderUsage{}
+	refreshes := 0
+	pct := 42.0
+	cfg := globalconfig.Config{
+		Client: globalconfig.HubClient{
+			URL:              server.URL,
+			TokenEnvironment: "HUB_WORKER_TOKEN",
+			MachineID:        "machine-token",
+			OrganizationID:   "org_example",
+			NativeProjects:   map[string]string{"example": "prj_example"},
+			Capacity:         2,
+		},
+		Projects: []globalconfig.Project{{ID: "example", Workdir: root, Workflow: workflow}},
+	}
+	source, err := newHubScheduling(t.Context(), cfg, "test", hubSchedulingOptions{
+		workspaceSupport: testWorkspaceSupport,
+		providerUsage:    usage,
+		now:              func() time.Time { return now },
+		providerRefresh: func(_ context.Context, backend workflowconfig.AgentBackend, u *runner.ProviderUsage, at time.Time) {
+			refreshes++
+			u.ObserveBilling(backend.ID, "subscription")
+			u.ObserveAccountState(backend.ID, "acct-ops", "ops@example.com", "signed_in")
+			u.Observe(backend.ID, &telemetry.RateLimits{
+				Secondary: &telemetry.RateLimitBucket{
+					WindowKind:  "weekly",
+					PercentUsed: &pct,
+					ObservedAt:  &at,
+				},
+			})
+		},
+	})
+	if err != nil {
+		t.Fatalf("newHubScheduling() error = %v", err)
+	}
+	scheduler := source.(*hubclient.Scheduler)
+	if err := scheduler.Heartbeat(t.Context()); err != nil {
+		t.Fatalf("Heartbeat() error = %v", err)
+	}
+	if refreshes == 0 {
+		t.Fatal("token-authenticated runner heartbeat did not schedule provider capacity refresh")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(heartbeats) != 1 || len(heartbeats[0].ProviderReports) != 1 {
+		t.Fatalf("heartbeats = %+v, want 1 heartbeat with 1 provider report", heartbeats)
+	}
+	report := heartbeats[0].ProviderReports[0]
+	if report.Backend != "claude" || report.AccountLabel != "ops@example.com" || report.AccountState != "signed_in" {
+		t.Fatalf("provider report = (%q, %q, %q), want (claude, ops@example.com, signed_in)", report.Backend, report.AccountLabel, report.AccountState)
+	}
+	if len(report.UsageWindows) != 1 || report.UsageWindows[0].Kind != "weekly" || report.UsageWindows[0].PercentUsed == nil || *report.UsageWindows[0].PercentUsed != 42 {
+		t.Fatalf("provider report usage_windows = %+v, want weekly 42%%", report.UsageWindows)
 	}
 }

@@ -139,7 +139,11 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 	}
 	var providerReports func() ([]providercapacity.Report, error)
 	account := firstNonBlankString(cfg.InstanceName, cfg.Global.Identity.Name, machineID)
-	if clientConfig.ProviderCapacityFile != "" || clientConfig.IdentityFile != "" {
+	reportNow := setupOptions.now
+	if reportNow == nil {
+		reportNow = time.Now
+	}
+	if clientConfig.ProviderCapacityFile != "" || clientConfig.IdentityFile != "" || (len(nativeProjects) > 0 && len(checkouts) > 0) {
 		probes := providerReportProbes{models: runnerProviderModels, onBackends: updateAntigravityHome}
 		if usage != nil {
 			probes.refreshCapacity = runnerProviderCapacityRefresh
@@ -149,9 +153,7 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 		} else {
 			probes.account = runnerProviderAccountInfo
 		}
-		providerReports = runnerProviderReportsWithProbes(ctx, projects.providerConfiguration, account, time.Now, probes, usage)
-	} else if len(nativeProjects) > 0 && len(checkouts) > 0 {
-		providerReports = runnerProviderReportsWithProbes(ctx, projects.providerConfiguration, account, time.Now, providerReportProbes{models: runnerProviderModels, onBackends: updateAntigravityHome})
+		providerReports = runnerProviderReportsWithProbes(ctx, projects.providerConfiguration, account, reportNow, probes, usage)
 	}
 	prepareProject := projects.prepare
 	setupResults := make(map[string]string, len(checkouts))
