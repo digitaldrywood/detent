@@ -1038,6 +1038,177 @@ func removeRetentionPath(root *os.Root, path string, total *RemovalTotal) error 
 	return nil
 }
 
+func openVerifiedRetentionDir(root *os.Root, relativePath string, expectedInfo fs.FileInfo) (*os.Root, fs.FileInfo, error) {
+	currentInfo, err := root.Lstat(relativePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	if expectedInfo != nil && !os.SameFile(expectedInfo, currentInfo) {
+		return nil, nil, fmt.Errorf("%w: checkout directory was replaced", ErrWorkspacePreserved)
+	}
+	if !currentInfo.IsDir() {
+		return nil, nil, fmt.Errorf("%w: checkout path is not a directory", ErrWorkspacePreserved)
+	}
+	dirRoot, err := root.OpenRoot(relativePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	dirInfo, err := dirRoot.Stat(".")
+	if err != nil {
+		return nil, nil, errors.Join(err, dirRoot.Close())
+	}
+	if !dirInfo.IsDir() {
+		return nil, nil, errors.Join(fmt.Errorf("%w: checkout path is not a directory", ErrWorkspacePreserved), dirRoot.Close())
+	}
+	if !os.SameFile(currentInfo, dirInfo) || (expectedInfo != nil && !os.SameFile(expectedInfo, dirInfo)) {
+		return nil, nil, errors.Join(fmt.Errorf("%w: checkout directory was replaced", ErrWorkspacePreserved), dirRoot.Close())
+	}
+	return dirRoot, dirInfo, nil
+}
+
+func removeVerifiedRetentionDir(root *os.Root, relativePath string, dirRoot *os.Root, dirInfo fs.FileInfo, closeDir func() error, total *RemovalTotal) error {
+	currentInfo, err := root.Lstat(relativePath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: checkout directory disappeared before removal", ErrWorkspacePreserved)
+	}
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(dirInfo, currentInfo) {
+		return fmt.Errorf("%w: checkout directory was replaced", ErrWorkspacePreserved)
+	}
+	size, err := retentionBytesWritable(dirRoot, ".")
+	if err != nil {
+		return err
+	}
+	if err := removeRetentionDirContents(dirRoot); err != nil {
+		return err
+	}
+	if err := closeDir(); err != nil {
+		return err
+	}
+	currentInfo, err = root.Lstat(relativePath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: checkout directory disappeared before removal", ErrWorkspacePreserved)
+	}
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(dirInfo, currentInfo) {
+		return fmt.Errorf("%w: checkout directory was replaced", ErrWorkspacePreserved)
+	}
+	if err := root.Remove(relativePath); err != nil {
+		if !errors.Is(err, fs.ErrPermission) {
+			if afterInfo, statErr := root.Lstat(relativePath); statErr == nil && !os.SameFile(dirInfo, afterInfo) {
+				return fmt.Errorf("%w: checkout directory was replaced", ErrWorkspacePreserved)
+			}
+			return err
+		}
+		if chmodErr := makeRetentionParentWritable(root, relativePath); chmodErr != nil {
+			return errors.Join(err, chmodErr)
+		}
+		currentInfo, statErr := root.Lstat(relativePath)
+		if errors.Is(statErr, fs.ErrNotExist) {
+			return fmt.Errorf("%w: checkout directory disappeared before removal", ErrWorkspacePreserved)
+		}
+		if statErr != nil {
+			return errors.Join(err, statErr)
+		}
+		if !os.SameFile(dirInfo, currentInfo) {
+			return fmt.Errorf("%w: checkout directory was replaced", ErrWorkspacePreserved)
+		}
+		if retryErr := root.Remove(relativePath); retryErr != nil {
+			if afterInfo, afterStatErr := root.Lstat(relativePath); afterStatErr == nil && !os.SameFile(dirInfo, afterInfo) {
+				return fmt.Errorf("%w: checkout directory was replaced", ErrWorkspacePreserved)
+			}
+			return retryErr
+		}
+	}
+	if total != nil {
+		total.Count++
+		total.Bytes += size
+	}
+	return nil
+}
+
+func removeVerifiedRetentionDirPath(root *os.Root, relativePath string, expectedInfo fs.FileInfo, total *RemovalTotal) (removed bool, returnErr error) {
+	dirRoot, dirInfo, err := openVerifiedRetentionDir(root, relativePath, expectedInfo)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	dirClosed := false
+	closeDir := func() error {
+		if dirClosed {
+			return nil
+		}
+		dirClosed = true
+		return dirRoot.Close()
+	}
+	defer func() {
+		returnErr = errors.Join(returnErr, closeDir())
+	}()
+	if err := removeVerifiedRetentionDir(root, relativePath, dirRoot, dirInfo, closeDir, total); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func removeRetentionDirContents(dirRoot *os.Root) error {
+	entries, err := fs.ReadDir(dirRoot.FS(), ".")
+	if errors.Is(err, fs.ErrPermission) {
+		if chmodErr := makeRetentionDirSelfWritable(dirRoot); chmodErr != nil {
+			return errors.Join(err, chmodErr)
+		}
+		entries, err = fs.ReadDir(dirRoot.FS(), ".")
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if err := dirRoot.RemoveAll(name); err != nil {
+			if !errors.Is(err, fs.ErrPermission) {
+				return err
+			}
+			if chmodErr := errors.Join(makeRetentionDirSelfWritable(dirRoot), makeRetentionTreeWritable(dirRoot, name)); chmodErr != nil {
+				return errors.Join(err, chmodErr)
+			}
+			if retryErr := dirRoot.RemoveAll(name); retryErr != nil {
+				return retryErr
+			}
+		}
+	}
+	return nil
+}
+
+func makeRetentionDirSelfWritable(dirRoot *os.Root) error {
+	info, err := dirRoot.Stat(".")
+	if err != nil {
+		return err
+	}
+	perm := info.Mode().Perm()
+	if perm&0o700 == 0o700 {
+		return nil
+	}
+	return dirRoot.Chmod(".", perm|0o700)
+}
+
+func makeRetentionParentWritable(root *os.Root, relativePath string) error {
+	parent := filepath.Dir(relativePath)
+	info, err := root.Stat(parent)
+	if err != nil {
+		return err
+	}
+	perm := info.Mode().Perm()
+	if perm&0o700 == 0o700 {
+		return nil
+	}
+	return root.Chmod(parent, perm|0o700)
+}
+
 func makeRetentionTreeWritable(root *os.Root, path string) error {
 	return fs.WalkDir(root.FS(), filepath.ToSlash(path), func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {

@@ -314,6 +314,7 @@ type LocalGit struct {
 	onRetentionGit                 func(...string)
 	beforeLandingContentVerify     func(string)
 	beforeRetentionGitRemove       func(string)
+	beforeRetentionFallbackRemove  func(string)
 	afterRetentionGitRemoveFailure func(string)
 	afterRetentionGitRemoveSuccess func(string)
 	ownershipRegistryPager         *retentionDirPager

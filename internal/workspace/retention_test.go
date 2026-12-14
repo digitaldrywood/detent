@@ -4118,6 +4118,76 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		if list := runGit(t, backend.sourceRoot, "worktree", "list", "--porcelain"); !strings.Contains(list, filepath.ToSlash(preReplaceInfo.Path)) || !strings.Contains(list, "branch refs/heads/operator-replacement") {
 			t.Fatalf("operator worktree registration lost from git worktree list:\n%s", list)
 		}
+
+		postVerifyIssue := Issue{ID: "wi_post_fallback_verify_replaced", Identifier: "repo#1046"}
+		postVerifyInfo, err := backend.Create(t.Context(), postVerifyIssue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		postVerifyAdminDir := strings.TrimSpace(runGit(t, postVerifyInfo.Path, "rev-parse", "--absolute-git-dir"))
+		breakWorktreeAdminHead(t, postVerifyAdminDir)
+
+		postOperatorWorktree := filepath.Join(t.TempDir(), "operator-post-fallback-verify")
+		runGit(t, backend.sourceRoot, "worktree", "add", "-b", "operator-post-fallback-replacement", postOperatorWorktree, "HEAD")
+		postOperatorAdminDir := strings.TrimSpace(runGit(t, postOperatorWorktree, "rev-parse", "--absolute-git-dir"))
+		const postOperatorContent = "operator unpublished work after fallback content verification\n"
+		if err := os.WriteFile(filepath.Join(postOperatorWorktree, "operator-post-verify.txt"), []byte(postOperatorContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		postMovedAside := filepath.Join(t.TempDir(), "post-verify-moved-aside")
+		t.Cleanup(func() {
+			restoreWritableTree(t, postMovedAside)
+			restoreWritableTree(t, postVerifyInfo.Path)
+		})
+
+		restartedPostVerify, err := NewLocalGit(LocalGitOptions{
+			Root:       backend.root,
+			SourceRoot: backend.sourceRoot,
+			AutoBranch: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		restartedPostVerify.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+		postVerifyReplaced := false
+		restartedPostVerify.beforeRetentionFallbackRemove = func(path string) {
+			if filepath.Clean(path) != filepath.Clean(postVerifyInfo.Path) {
+				return
+			}
+			if err := os.Rename(postVerifyInfo.Path, postMovedAside); err != nil {
+				t.Errorf("move owned checkout aside after fallback verify: %v", err)
+				return
+			}
+			runGit(t, backend.sourceRoot, "worktree", "move", "-f", postOperatorWorktree, postVerifyInfo.Path)
+			postVerifyReplaced = true
+		}
+
+		postTotals, postErr := restartedPostVerify.SweepRetention(t.Context(), RetentionRequest{
+			Now: now,
+			Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
+				return map[string]time.Time{postVerifyIssue.ID: now.Add(-2 * time.Hour)}, nil
+			},
+		})
+		if !postVerifyReplaced {
+			t.Fatalf("expected beforeRetentionFallbackRemove hook to fire")
+		}
+		if !errors.Is(postErr, ErrWorkspacePreserved) {
+			t.Fatalf("expected ErrWorkspacePreserved for post-fallback-verify operator replacement, got %v (totals=%+v)", postErr, postTotals)
+		}
+		if postTotals.Workspaces.Count != 0 || postTotals.Workspaces.Bytes != 0 {
+			t.Fatalf("expected zero workspace reclamation for post-fallback-verify replacement, got %+v", postTotals.Workspaces)
+		}
+		postOpFile := filepath.Join(postVerifyInfo.Path, "operator-post-verify.txt")
+		gotPostOpBytes, err := os.ReadFile(postOpFile)
+		if err != nil || string(gotPostOpBytes) != postOperatorContent {
+			t.Fatalf("post-fallback-verify operator unpublished file lost or changed: content=%q err=%v", string(gotPostOpBytes), err)
+		}
+		if _, err := os.Stat(postOperatorAdminDir); err != nil {
+			t.Fatalf("post-fallback-verify operator worktree registration admin dir missing: %v", err)
+		}
+		if list := runGit(t, backend.sourceRoot, "worktree", "list", "--porcelain"); !strings.Contains(list, filepath.ToSlash(postVerifyInfo.Path)) || !strings.Contains(list, "branch refs/heads/operator-post-fallback-replacement") {
+			t.Fatalf("post-fallback-verify operator worktree registration lost from git worktree list:\n%s", list)
+		}
 	})
 
 	t.Run("retires clean checkout with uninitialized submodule while preserving initialized submodule with unverified work", func(t *testing.T) {
@@ -4688,6 +4758,72 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		}
 		if _, statErr := os.Stat(failAdminDir); statErr != nil {
 			t.Fatalf("post-failure landing registration was removed despite replacement: %v", statErr)
+		}
+
+		postVerifyLanding := filepath.Join(backend.root, "landing-replace-after-fallback-verify")
+		runGit(t, backend.sourceRoot, "worktree", "add", "--detach", postVerifyLanding, head)
+		if err := backend.recordLandingOwnership(t.Context(), postVerifyLanding); err != nil {
+			t.Fatalf("recordLandingOwnership(postVerifyLanding) error = %v", err)
+		}
+		postVerifyLandingAdminDir := strings.TrimSpace(runGit(t, postVerifyLanding, "rev-parse", "--absolute-git-dir"))
+		breakWorktreeAdminHead(t, postVerifyLandingAdminDir)
+		if err := os.Chtimes(postVerifyLanding, expiredAt, expiredAt); err != nil {
+			t.Fatal(err)
+		}
+
+		landingOperatorWorktree := filepath.Join(t.TempDir(), "operator-landing-post-verify")
+		runGit(t, backend.sourceRoot, "worktree", "add", "-b", "operator-landing-post-verify", landingOperatorWorktree, "HEAD")
+		landingOperatorAdminDir := strings.TrimSpace(runGit(t, landingOperatorWorktree, "rev-parse", "--absolute-git-dir"))
+		const landingOpContent = "operator unpublished work in landing post-verify replacement\n"
+		if err := os.WriteFile(filepath.Join(landingOperatorWorktree, "operator-landing.txt"), []byte(landingOpContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		landingPostMovedAside := filepath.Join(t.TempDir(), "landing-post-verify-moved-aside")
+		t.Cleanup(func() {
+			restoreWritableTree(t, postVerifyLanding)
+			restoreWritableTree(t, landingPostMovedAside)
+		})
+
+		restartedLandingPostVerify, err := NewLocalGit(LocalGitOptions{
+			Root:       backend.root,
+			SourceRoot: backend.sourceRoot,
+			AutoBranch: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		restartedLandingPostVerify.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+		landingPostHookFired := false
+		restartedLandingPostVerify.beforeRetentionFallbackRemove = func(path string) {
+			if filepath.Clean(path) != filepath.Clean(postVerifyLanding) {
+				return
+			}
+			if err := os.Rename(postVerifyLanding, landingPostMovedAside); err != nil {
+				t.Errorf("move landing checkout aside after fallback verify: %v", err)
+				return
+			}
+			runGit(t, backend.sourceRoot, "worktree", "move", "-f", landingOperatorWorktree, postVerifyLanding)
+			landingPostHookFired = true
+		}
+
+		landingPostTotals, landingPostErr := restartedLandingPostVerify.SweepRetention(t.Context(), RetentionRequest{Now: now})
+		if !landingPostHookFired {
+			t.Fatalf("expected beforeRetentionFallbackRemove hook to fire for landing checkout")
+		}
+		if !errors.Is(landingPostErr, ErrWorkspacePreserved) {
+			t.Fatalf("expected ErrWorkspacePreserved for post-fallback-verify landing replacement, got %v (totals=%+v)", landingPostErr, landingPostTotals)
+		}
+		if landingPostTotals.Landing.Count != 0 || landingPostTotals.Landing.Bytes != 0 {
+			t.Fatalf("expected zero landing reclamation for post-fallback-verify replacement, got %+v", landingPostTotals.Landing)
+		}
+		if got, err := os.ReadFile(filepath.Join(postVerifyLanding, "operator-landing.txt")); err != nil || string(got) != landingOpContent {
+			t.Fatalf("post-fallback-verify landing operator file lost or changed: content=%q err=%v", string(got), err)
+		}
+		if _, statErr := os.Stat(landingOperatorAdminDir); statErr != nil {
+			t.Fatalf("post-fallback-verify landing operator admin dir missing: %v", statErr)
+		}
+		if list := runGit(t, backend.sourceRoot, "worktree", "list", "--porcelain"); !strings.Contains(list, filepath.ToSlash(postVerifyLanding)) || !strings.Contains(list, "branch refs/heads/operator-landing-post-verify") {
+			t.Fatalf("post-fallback-verify landing operator worktree registration lost:\n%s", list)
 		}
 
 		successLanding := filepath.Join(backend.root, "landing-replace-after-success")
