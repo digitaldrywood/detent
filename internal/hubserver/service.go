@@ -737,18 +737,11 @@ func (s *Service) SharedMaintenanceFeatures() []hubmaintenance.Feature {
 		hubmaintenance.Feature{
 			Name:  "search-refresh",
 			Bytes: 4 << 20,
-			Step: func(ctx context.Context, selected hubmaintenance.Tenant, _ hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+			Step: func(ctx context.Context, selected hubmaintenance.Tenant, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
 				if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
 					return hubmaintenance.Outcome{}, err
 				}
-				if err := s.maintainTeamUnread(ctx); err != nil && !errors.Is(err, context.Canceled) {
-					s.config.Logger.ErrorContext(ctx, "refresh team unread summary", "error", err)
-				}
-				if _, err := s.populateChangeReviewColumns(ctx); err != nil && !errors.Is(err, context.Canceled) {
-					s.config.Logger.WarnContext(ctx, "populate PostgreSQL current Change reviews", "error", err)
-				}
-				s.maintainNativeSearch(ctx)
-				return hubmaintenance.Outcome{Progress: true, Items: 1}, ctx.Err()
+				return s.maintainSharedSearchRefresh(ctx, budget)
 			},
 		},
 		hubmaintenance.Feature{
@@ -839,6 +832,39 @@ func (s *Service) SharedMaintenanceFeatures() []hubmaintenance.Feature {
 		},
 	)
 	return features
+}
+
+func (s *Service) maintainSharedSearchRefresh(ctx context.Context, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+	limit := budget.Items
+	if limit <= 0 || limit > hubmaintenance.ItemLimit {
+		limit = hubmaintenance.ItemLimit
+	}
+	remaining := limit
+	totalItems := 0
+	if remaining > 0 {
+		unreadItems, err := s.maintainTeamUnreadBudget(ctx, remaining)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			s.config.Logger.ErrorContext(ctx, "refresh team unread summary", "error", err)
+		}
+		totalItems += unreadItems
+		remaining = max(0, remaining-unreadItems)
+	}
+	if remaining > 0 {
+		reviewItems, progressed, err := s.populateChangeReviewColumnsBudget(ctx, remaining)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			s.config.Logger.WarnContext(ctx, "populate PostgreSQL current Change reviews", "error", err)
+		}
+		if reviewItems == 0 && progressed {
+			reviewItems = 1
+		}
+		totalItems += reviewItems
+		remaining = max(0, remaining-reviewItems)
+	}
+	if remaining > 0 && s.maintainNativeSearchStep(ctx) {
+		totalItems++
+	}
+	items := min(totalItems, limit)
+	return hubmaintenance.Outcome{Progress: items > 0, Items: items}, ctx.Err()
 }
 
 func (s *Service) maintainSharedHousekeeping(ctx context.Context, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {

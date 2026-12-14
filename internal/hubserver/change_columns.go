@@ -34,15 +34,15 @@ func (s *Service) populateChangeColumns(ctx context.Context) error {
 	return changeapi.PopulateChangeColumns(ctx, &cursor, s.changeColumnDeps())
 }
 
-func (s *Service) populateChangeReviewColumns(ctx context.Context) (bool, error) {
+func (s *Service) populateChangeReviewColumnsBudget(ctx context.Context, limit int) (int, bool, error) {
 	cursor := s.loadChangeColumnCursor()
-	progressed, err := changeapi.PopulateChangeReviews(ctx, &cursor, s.changeColumnDeps())
+	count, progressed, err := changeapi.PopulateChangeReviewsBudget(ctx, &cursor, s.changeColumnDeps(), limit)
 	s.changeColumnMu.Lock()
 	current := s.changeColumnCursorLocked()
 	current.Review = cursor.Review
 	s.changeColumnAfter = current
 	s.changeColumnMu.Unlock()
-	return progressed, err
+	return count, progressed, err
 }
 
 func (s *Service) populateCheckpointColumns(ctx context.Context) (bool, error) {

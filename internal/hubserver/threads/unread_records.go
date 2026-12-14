@@ -54,9 +54,17 @@ func (s *Service) requestUnread(ctx context.Context, scope access, projects []st
 	return UnreadSummary{Count: result.Count, Pending: result.Pending}, s.recordError(err)
 }
 func (s *Service) AdvanceUnreadRecord(ctx context.Context) (bool, int, error) {
+	return s.AdvanceUnreadRecordBudget(ctx, unreadPageSize)
+}
+
+func (s *Service) AdvanceUnreadRecordBudget(ctx context.Context, limit int) (bool, int, error) {
 	organization := s.deps.Organization()
 	if organization == "" {
 		return false, 0, corestore.ErrTenantMismatch
+	}
+	pageSize := min(limit, unreadPageSize)
+	if pageSize <= 0 {
+		return false, 0, nil
 	}
 	var job threadstore.UnreadJob
 	var page []threadstore.UnreadRow
@@ -66,7 +74,7 @@ func (s *Service) AdvanceUnreadRecord(ctx context.Context) (bool, int, error) {
 		if err != nil {
 			return err
 		}
-		page, err = r.ThreadUnreadPage(ctx, job, unreadPageSize+1)
+		page, err = r.ThreadUnreadPage(ctx, job, pageSize+1)
 		return err
 	})
 	if errors.Is(err, corestore.ErrNotFound) {
@@ -75,9 +83,9 @@ func (s *Service) AdvanceUnreadRecord(ctx context.Context) (bool, int, error) {
 	if err != nil {
 		return false, 0, err
 	}
-	complete := len(page) <= unreadPageSize
+	complete := len(page) <= pageSize
 	if !complete {
-		page = page[:unreadPageSize]
+		page = page[:pageSize]
 	}
 	job.OriginalAfter = job.After
 	for _, row := range page {

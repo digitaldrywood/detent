@@ -94,6 +94,7 @@ type Config struct {
 	reloadSignals                <-chan os.Signal
 	attachmentSweepMaxOrgs       int
 	attachmentSweepWorkBudget    int
+	allocatorPageSize            int
 	githubRouteDiscoveryPageSize int
 	githubRouteDiscoveryRetry    func(context.Context, time.Duration) error
 	readyOrganizationsPage       func(ctx context.Context, afterID string, limit int, next func(context.Context, string, int) ([]Organization, error)) ([]Organization, error)
@@ -161,6 +162,8 @@ type Service struct {
 	attachmentSweepContinuations   attachmentSweepContinuations
 	attachmentSweepRoundReachedEnd bool
 	diffSweepCursor                string
+	provisioningCursor             string
+	deletionCursor                 string
 	githubWebhooks                 *webhooks.Service
 	deviceCodeLimiter              *httpratelimit.Limiter
 

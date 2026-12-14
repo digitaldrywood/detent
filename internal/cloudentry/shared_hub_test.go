@@ -1636,6 +1636,30 @@ func TestSharedHubReclaimsIdleTenantWhenAtCapacity(t *testing.T) {
 	})
 
 	extraClient := seedSharedOrganization(t, service, provider, service.sharedHub.runtime, keys, "org_extra", "extra", "Extra", "user_extra", "extra@example.test", "extra-project")
+	var extraProjectID string
+	if err := admin.QueryRowContext(t.Context(), `SELECT id FROM public.projects WHERE organization_id = $1`, "org_extra").Scan(&extraProjectID); err != nil {
+		t.Fatalf("lookup org_extra project: %v", err)
+	}
+	_, extraPage := extraClient.Get("/organizations/org_extra/app/bootstrap")
+	createdExtra := attachmentRequest(t, extraClient, http.MethodPost, "/api/v2/organizations/org_extra/projects/"+extraProjectID+"/work-items", harness.JSONBody(t, map[string]any{
+		"title":           "Project while cache is full",
+		"body":            "Body",
+		"state":           "Backlog",
+		"idempotency_key": "reclaim-extra-1",
+	}), map[string]string{
+		"Content-Type": "application/json",
+		"X-CSRF-Token": csrfFrom(t, extraPage),
+	})
+	if createdExtra.Code != http.StatusOK && createdExtra.Code != http.StatusCreated {
+		t.Fatalf("create work item for org_extra = %d: %s", createdExtra.Code, createdExtra.Body.String())
+	}
+	var projectedBefore int
+	if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM public.native_board_items WHERE organization_id = $1`, "org_extra").Scan(&projectedBefore); err != nil {
+		t.Fatalf("count org_extra board items before maintenance: %v", err)
+	}
+	if projectedBefore != 0 {
+		t.Fatalf("org_extra board items before maintenance = %d, want 0", projectedBefore)
+	}
 	if err := service.sharedHub.Stop("org_extra"); err != nil {
 		t.Fatalf("stop org_extra before capacity test: %v", err)
 	}
@@ -1703,13 +1727,14 @@ func TestSharedHubReclaimsIdleTenantWhenAtCapacity(t *testing.T) {
 	if err := service.sharedHub.ensureTenant(t.Context(), Organization{ID: "org_idle_00", ProviderID: "p_org_idle_00", Generation: 1}); err != nil {
 		t.Fatalf("refill idle cache: %v", err)
 	}
-	stepRan := false
+	var stepItems int
 	extraScheduler, err := hubmaintenance.New(staticTenantPage([]hubmaintenance.Tenant{{Organization: "org_extra", Generation: 1}}), []hubmaintenance.Feature{{
-		Name:  "board-projection",
-		Bytes: 4 << 20,
+		Name:  "board-dirty",
+		Bytes: hubmaintenance.ByteLimit / hubmaintenance.TenantLimit,
 		Step: func(ctx context.Context, tenant hubmaintenance.Tenant, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
-			stepRan = true
-			return service.sharedHub.step(ctx, tenant, budget, "board-projection")
+			outcome, err := service.sharedHub.step(ctx, tenant, budget, "board-dirty")
+			stepItems += outcome.Items
+			return outcome, err
 		},
 	}})
 	if err != nil {
@@ -1718,8 +1743,200 @@ func TestSharedHubReclaimsIdleTenantWhenAtCapacity(t *testing.T) {
 	if err := extraScheduler.Tick(t.Context()); err != nil {
 		t.Fatalf("maintenance tick for org_extra at full cache: %v", err)
 	}
-	if !stepRan {
-		t.Fatal("maintenance step for org_extra did not run")
+	if stepItems == 0 {
+		t.Fatal("board-dirty maintenance for org_extra processed 0 items")
+	}
+	var projectedAfter int
+	if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM public.native_board_items WHERE organization_id = $1`, "org_extra").Scan(&projectedAfter); err != nil {
+		t.Fatalf("count org_extra board items after maintenance: %v", err)
+	}
+	if projectedAfter != 1 {
+		t.Fatalf("org_extra board items after maintenance = %d, want 1", projectedAfter)
+	}
+	service.sharedHub.mu.Lock()
+	for i := range hubmaintenance.TenantLimit {
+		id := fmt.Sprintf("org_active_%02d", i)
+		entry, ok := service.sharedHub.tenants[id]
+		if !ok || entry.users <= 0 {
+			service.sharedHub.mu.Unlock()
+			t.Fatalf("active tenant %s was not kept pinned: present=%t entry=%v", id, ok, entry)
+		}
+	}
+	service.sharedHub.mu.Unlock()
+}
+
+func TestSharedHubAllocatorBoundsProvisioningAndDeletionTicks(t *testing.T) {
+	admin := requiredSharedPostgresDatabase(t)
+	platformConn := createPostgresRoleConnection(t, admin, postgres.PlatformRoleName)
+	runtimeConn := createPostgresRoleConnection(t, admin, postgres.RuntimeRoleName)
+	platformPoolCfg, err := platformConn.PoolConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects := newSpacesFixture(t, false)
+	keys := sharedHubTestKeyring(t)
+	provider := newFakeProvider()
+	var logs lockedBuffer
+	cfg := secretEntryConfig(t, &logs)
+	cfg.Transport = nil
+	cfg.Provider = provider
+	cfg.Now = time.Now
+	cfg.allocatorPageSize = 2
+	cfg.Storage = StorageConfig{
+		Backend:     "postgres",
+		PostgresDSN: platformPoolCfg.ConnString(),
+		Pool:        platformstore.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1},
+	}
+	attachments := objects.Config()
+	attachments.Endpoint = "https://storage.example.test"
+	cfg.Attachments, cfg.AttachmentTransport = &attachments, objects.Transport
+	pubKey := cfg.SigningKey.Public().(ed25519.PublicKey)
+	cfg.Allocation = &AllocationConfig{
+		MaxConcurrent: 10,
+		RetryLimit:    3,
+	}
+	cfg.SharedHub = &SharedHubConfig{
+		runMaintenance: func(_ *hubmaintenance.Scheduler, ctx context.Context, _ func(error)) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+		Postgres: postgres.Config{
+			Connection: runtimeConn,
+			Pool:       postgres.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1},
+		},
+		Configure: func(spec TenantSpec) ([]byte, error) {
+			return []byte(spec.Organization.ID), nil
+		},
+		TenantConfig: func(_ []byte, spec TenantSpec) (hubserver.Config, error) {
+			return hubserver.Config{
+				Hosted: &hostedplans.HostedConfig{
+					OrganizationID:       spec.Organization.ID,
+					WorkOSOrganizationID: spec.Organization.ProviderID,
+					PublicURL:            spec.PublicURL,
+					Provider:             provider,
+					Plans:                sharedHubTestPlans(),
+					SharedEntry: &hostedplans.HostedSharedEntry{
+						Issuer:     spec.Issuer,
+						PublicKeys: []ed25519.PublicKey{pubKey},
+						Generation: spec.Organization.Generation,
+						ResolveKey: spec.ResolveKey,
+					},
+				},
+				SecretKeys:    keys,
+				Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+				Content:       spec.Content,
+				RunDetails:    spec.RunDetails,
+				Icons:         spec.Icons,
+				ArchiveReader: spec.ReadArchive,
+			}, nil
+		},
+	}
+	service, err := Open(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("Open shared Hub entry: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := service.Close(); err != nil {
+			t.Errorf("close shared Hub entry: %v", err)
+		}
+	})
+	service.stopAllocator()
+	<-service.allocatorDone
+
+	now := time.Now().UTC()
+	insertRequested := func(id string, nextAttempt *time.Time) {
+		t.Helper()
+		_, err := admin.ExecContext(t.Context(),
+			`INSERT INTO platform.organizations(id,slug,provider_id,name,state,endpoint,generation,managed,creator_subject,creator_email,step,attempts,next_attempt_at,created_at,updated_at) VALUES($1,$1,'',$1,'requested',$2,1,true,'user_creator','creator@example.test','',0,$3,$4,$4)`,
+			id, "unix:/unused/"+id+".sock", nextAttempt, now,
+		)
+		if err != nil {
+			t.Fatalf("insert requested org %s: %v", id, err)
+		}
+	}
+	future := now.Add(10 * time.Minute)
+	insertRequested("org_alloc_01", &future)
+	insertRequested("org_alloc_02", &future)
+	insertRequested("org_alloc_03", nil)
+	insertRequested("org_alloc_04", nil)
+	insertRequested("org_alloc_05", nil)
+	insertRequested("org_alloc_06", nil)
+
+	orgState := func(id string) string {
+		t.Helper()
+		var state string
+		if err := admin.QueryRowContext(t.Context(), `SELECT state FROM platform.organizations WHERE id=$1`, id).Scan(&state); err != nil {
+			t.Fatalf("query state %s: %v", id, err)
+		}
+		return state
+	}
+
+	bgCtx := entryBackground(t.Context())
+	service.provisionDue(bgCtx)
+	for _, want := range []struct {
+		id, state string
+	}{
+		{"org_alloc_01", "requested"},
+		{"org_alloc_02", "requested"},
+		{"org_alloc_03", "ready"},
+		{"org_alloc_04", "ready"},
+		{"org_alloc_05", "requested"},
+		{"org_alloc_06", "requested"},
+	} {
+		if got := orgState(want.id); got != want.state {
+			t.Fatalf("after tick 1 %s state = %q, want %q", want.id, got, want.state)
+		}
+	}
+
+	service.provisionDue(bgCtx)
+	for _, want := range []struct {
+		id, state string
+	}{
+		{"org_alloc_01", "requested"},
+		{"org_alloc_02", "requested"},
+		{"org_alloc_05", "ready"},
+		{"org_alloc_06", "ready"},
+	} {
+		if got := orgState(want.id); got != want.state {
+			t.Fatalf("after tick 2 %s state = %q, want %q", want.id, got, want.state)
+		}
+	}
+
+	if _, err := admin.ExecContext(t.Context(), `UPDATE platform.organizations SET next_attempt_at = $1 WHERE id IN ('org_alloc_01', 'org_alloc_02')`, now.Add(-time.Second)); err != nil {
+		t.Fatalf("make retry orgs due: %v", err)
+	}
+	service.provisionDue(bgCtx)
+	for _, id := range []string{"org_alloc_01", "org_alloc_02"} {
+		if got := orgState(id); got != "ready" {
+			t.Fatalf("after retry window %s state = %q, want ready", id, got)
+		}
+	}
+
+	for _, id := range []string{"org_del_01", "org_del_02", "org_del_03"} {
+		if _, err := admin.ExecContext(t.Context(),
+			`INSERT INTO platform.organizations(id,slug,provider_id,name,state,endpoint,generation,managed,created_at,updated_at) VALUES($1,$1,$2,$1,'deleting',$3,1,true,$4,$4)`,
+			id, "p_"+id, "unix:/unused/"+id+".sock", now,
+		); err != nil {
+			t.Fatalf("insert deleting org %s: %v", id, err)
+		}
+	}
+
+	service.resumeDeletions(bgCtx)
+	for _, want := range []struct {
+		id, state string
+	}{
+		{"org_del_01", "deleted"},
+		{"org_del_02", "deleted"},
+		{"org_del_03", "deleting"},
+	} {
+		if got := orgState(want.id); got != want.state {
+			t.Fatalf("after deletion tick 1 %s state = %q, want %q", want.id, got, want.state)
+		}
+	}
+
+	service.resumeDeletions(bgCtx)
+	if got := orgState("org_del_03"); got != "deleted" {
+		t.Fatalf("after deletion tick 2 org_del_03 state = %q, want deleted", got)
 	}
 }
 

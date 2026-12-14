@@ -25,17 +25,26 @@ type ColumnDeps struct {
 }
 
 func PopulateChangeReviews(ctx context.Context, cursor *ColumnCursor, deps ColumnDeps) (bool, error) {
+	_, progressed, err := PopulateChangeReviewsBudget(ctx, cursor, deps, corestore.MaxPageSize)
+	return progressed, err
+}
+
+func PopulateChangeReviewsBudget(ctx context.Context, cursor *ColumnCursor, deps ColumnDeps, limit int) (int, bool, error) {
+	if limit <= 0 {
+		return 0, false, nil
+	}
 	owner, ok := deps.Repository.(interface {
 		BackfillCurrentChangeReviewsAfter(context.Context, tracker.OrganizationID, *eventstore.Content, int, string) (int, string, error)
 	})
 	if !ok {
-		return false, hubapi.NativeWorkItemStorageUnavailable()
+		return 0, false, hubapi.NativeWorkItemStorageUnavailable()
 	}
-	count, next, err := owner.BackfillCurrentChangeReviewsAfter(ctx, deps.Organization(), eventstore.NewContent(deps.RunDetailStore()), corestore.MaxPageSize, cursor.Review)
+	pageLimit := min(limit, corestore.MaxPageSize)
+	count, next, err := owner.BackfillCurrentChangeReviewsAfter(ctx, deps.Organization(), eventstore.NewContent(deps.RunDetailStore()), pageLimit, cursor.Review)
 	if next != "" || err == nil {
 		cursor.Review = next
 	}
-	return count > 0 || next != "", err
+	return count, count > 0 || next != "", err
 }
 
 func PopulateCheckpointSource(ctx context.Context, cursor *ColumnCursor, deps ColumnDeps) (bool, error) {

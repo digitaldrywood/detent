@@ -37,6 +37,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/threadstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/workspacerelay"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/policy"
@@ -2376,5 +2377,143 @@ func TestSharedRuntimeCheckpointBackfillAdvancesAcrossServiceReopenings(t *testi
 	}
 	if idle.Progress || idle.Items != 0 {
 		t.Fatalf("idle checkpoint-backfill outcome = %+v, want idle", idle)
+	}
+}
+
+func TestSharedRuntimeSearchRefreshRespectsItemBudget(t *testing.T) {
+	rt, admin := openSharedRuntimeTestHost(t)
+	now := time.Date(2026, 12, 14, 18, 0, 0, 0, time.UTC)
+	orgID := tracker.OrganizationID("org_search_budget")
+	details := &memoryRunDetails{}
+	service, projID := seedSharedRuntimeOrganization(t, rt, admin, orgID, "search-budget", Config{
+		Clock:      func() time.Time { return now },
+		RunDetails: details,
+	})
+
+	credentialID := "cred_search_budget"
+	if err := service.config.TenantRepository.WriteTenant(t.Context(), orgID, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.CreateAccessCredential(t.Context(), accessstore.Credential{
+			OrganizationID: orgID,
+			ID:             credentialID,
+			Name:           "Search budget",
+			Hash:           apikey.HashToken("token-search-budget"),
+			Scope:          "operator",
+			NativeOnly:     true,
+			Kind:           "service",
+			ProjectAccess:  "all",
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		})
+	}); err != nil {
+		t.Fatalf("create credential: %v", err)
+	}
+
+	timestamp := conversationTime(now)
+	content := threadstore.NewContent(details)
+	for i := range 12 {
+		id := fmt.Sprintf("th_budget_%03d", i)
+		post, err := content.PreparePost(t.Context(), orgID, threadstore.PostRecord{
+			Post: threadstore.Post{
+				Author:    credentialID,
+				Name:      "Example owner",
+				Kind:      "note",
+				Body:      "Example unread",
+				CreatedAt: timestamp,
+			},
+			RequestKey: id,
+			InputHash:  strings.Repeat("d", 64),
+		})
+		if err != nil {
+			t.Fatalf("prepare post %s: %v", id, err)
+		}
+		if err := service.config.TenantRepository.WriteTenant(t.Context(), orgID, corestore.Serving, func(w tenantstore.Writer) error {
+			if err := w.CreateThread(t.Context(), threadstore.Record{
+				Thread: threadstore.Thread{
+					ID:          id,
+					Scope:       "general",
+					Title:       "Example budget thread",
+					Status:      "open",
+					Creator:     credentialID,
+					CreatorName: "Example owner",
+					CreatedAt:   timestamp,
+					UpdatedAt:   timestamp,
+				},
+				RequestKey: id,
+				InputHash:  strings.Repeat("c", 64),
+			}); err != nil {
+				return err
+			}
+			_, err := w.AppendThreadPost(t.Context(), id, post)
+			return err
+		}); err != nil {
+			t.Fatalf("create thread %s: %v", id, err)
+		}
+	}
+
+	summaryID := "unread_search_budget"
+	if err := service.config.TenantRepository.WriteTenant(t.Context(), orgID, corestore.Serving, func(w tenantstore.Writer) error {
+		_, err := w.RequestThreadUnread(t.Context(), threadstore.UnreadRequest{
+			ID:           summaryID,
+			Principal:    credentialID,
+			CredentialID: credentialID,
+			KeyKind:      "service",
+			Projects:     []tracker.ProjectID{projID},
+			ScopeHash:    strings.Repeat("b", 64),
+			Refresh:      true,
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("request unread summary: %v", err)
+	}
+
+	tenant := service.MaintenanceTenant()
+	feature := sharedRuntimeFeature(t, service, "search-refresh")
+	budget := hubmaintenance.Budget{Items: 8, Bytes: feature.Bytes}
+	stepCtx := budget.Context(t.Context(), tenant)
+
+	first, err := service.RunSharedMaintenanceStep(stepCtx, tenant, budget, feature)
+	if err != nil {
+		t.Fatalf("first search-refresh step: %v", err)
+	}
+	if !first.Progress || first.Items != 8 {
+		t.Fatalf("first search-refresh outcome = %+v, want Progress=true Items=8", first)
+	}
+
+	var partialCount, completedRev, requestedRev int64
+	var afterThread string
+	var unreadCount sql.NullInt64
+	if err := admin.QueryRowContext(t.Context(),
+		`SELECT partial_count, completed_revision, requested_revision, after_thread, unread_count FROM team_thread_unread_summaries WHERE organization_id=$1 AND id=$2`,
+		string(orgID), summaryID,
+	).Scan(&partialCount, &completedRev, &requestedRev, &afterThread, &unreadCount); err != nil {
+		t.Fatalf("query unread summary after first step: %v", err)
+	}
+	if partialCount != 8 || completedRev != 0 || requestedRev <= completedRev || afterThread != "th_budget_007" || unreadCount.Valid {
+		t.Fatalf("after first step: partial=%d completed=%d requested=%d after=%q unread=%+v, want partial=8 pending after=th_budget_007", partialCount, completedRev, requestedRev, afterThread, unreadCount)
+	}
+
+	second, err := service.RunSharedMaintenanceStep(stepCtx, tenant, budget, feature)
+	if err != nil {
+		t.Fatalf("second search-refresh step: %v", err)
+	}
+	if !second.Progress || second.Items != 4 {
+		t.Fatalf("second search-refresh outcome = %+v, want Progress=true Items=4", second)
+	}
+	if err := admin.QueryRowContext(t.Context(),
+		`SELECT partial_count, completed_revision, requested_revision, after_thread, unread_count FROM team_thread_unread_summaries WHERE organization_id=$1 AND id=$2`,
+		string(orgID), summaryID,
+	).Scan(&partialCount, &completedRev, &requestedRev, &afterThread, &unreadCount); err != nil {
+		t.Fatalf("query unread summary after second step: %v", err)
+	}
+	if !unreadCount.Valid || unreadCount.Int64 != 12 || completedRev != requestedRev || afterThread != "" || partialCount != 0 {
+		t.Fatalf("after second step: partial=%d completed=%d requested=%d after=%q unread=%+v, want completed unread=12", partialCount, completedRev, requestedRev, afterThread, unreadCount)
+	}
+
+	idle, err := service.RunSharedMaintenanceStep(stepCtx, tenant, budget, feature)
+	if err != nil {
+		t.Fatalf("idle search-refresh step: %v", err)
+	}
+	if idle.Progress || idle.Items != 0 {
+		t.Fatalf("idle search-refresh outcome = %+v, want idle", idle)
 	}
 }

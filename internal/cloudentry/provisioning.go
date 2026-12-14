@@ -181,24 +181,48 @@ func (s *Service) tenantSpec(organization Organization) TenantSpec {
 	}
 }
 
+const defaultAllocatorPageSize = 32
+
+func (s *Service) allocatorLimit() int {
+	if s.config.allocatorPageSize > 0 {
+		return s.config.allocatorPageSize
+	}
+	return defaultAllocatorPageSize
+}
+
 func (s *Service) provisionDue(ctx context.Context) {
-	due, err := s.dueOrganizations(ctx)
+	limit := s.allocatorLimit()
+	now := s.config.Now().UTC()
+	due, err := s.dueOrganizations(ctx, now, s.provisioningCursor, limit)
 	if err != nil {
 		return
 	}
-	now := s.config.Now()
+	if len(due) == 0 && s.provisioningCursor != "" {
+		s.provisioningCursor = ""
+		due, err = s.dueOrganizations(ctx, now, "", limit)
+		if err != nil {
+			return
+		}
+	}
+	if len(due) == limit {
+		s.provisioningCursor = due[len(due)-1].ID
+	} else {
+		s.provisioningCursor = ""
+	}
 	for _, organization := range due {
-		if organization.NextAttemptAt != "" {
-			if next, err := parseTime(organization.NextAttemptAt); err == nil && next.After(now) {
-				continue
-			}
+		if ctx.Err() != nil {
+			return
 		}
 		s.provision(ctx, organization)
 	}
 }
 
-func (s *Service) dueOrganizations(ctx context.Context) (_ []Organization, resultErr error) {
-	rows, err := s.registry.store.db.QueryContext(ctx, organizationSelect+" WHERE managed = true AND state IN ('requested','allocating') ORDER BY created_at")
+func (s *Service) dueOrganizations(ctx context.Context, now time.Time, afterID string, limit int) (_ []Organization, resultErr error) {
+	rows, err := s.registry.store.db.QueryContext(
+		ctx,
+		organizationSelect+" WHERE managed = true AND state IN ('requested','allocating') AND (next_attempt_at IS NULL OR next_attempt_at <= $1) AND ($2 = '' OR id > $2) ORDER BY id LIMIT $3",
+		now.UTC(), afterID, limit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -794,8 +818,12 @@ func (s *Service) finishDeletion(ctx context.Context, id string) error {
 	return err
 }
 
-func (s *Service) deletingOrganizations(ctx context.Context) (_ []string, resultErr error) {
-	rows, err := s.registry.store.db.QueryContext(ctx, "SELECT id FROM platform.organizations WHERE managed = true AND state = 'deleting'")
+func (s *Service) deletingOrganizations(ctx context.Context, afterID string, limit int) (_ []string, resultErr error) {
+	rows, err := s.registry.store.db.QueryContext(
+		ctx,
+		"SELECT id FROM platform.organizations WHERE managed = true AND state = 'deleting' AND ($1 = '' OR id > $1) ORDER BY id LIMIT $2",
+		afterID, limit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -812,11 +840,27 @@ func (s *Service) deletingOrganizations(ctx context.Context) (_ []string, result
 }
 
 func (s *Service) resumeDeletions(ctx context.Context) {
-	ids, err := s.deletingOrganizations(ctx)
+	limit := s.allocatorLimit()
+	ids, err := s.deletingOrganizations(ctx, s.deletionCursor, limit)
 	if err != nil {
 		return
 	}
+	if len(ids) == 0 && s.deletionCursor != "" {
+		s.deletionCursor = ""
+		ids, err = s.deletingOrganizations(ctx, "", limit)
+		if err != nil {
+			return
+		}
+	}
+	if len(ids) == limit {
+		s.deletionCursor = ids[len(ids)-1]
+	} else {
+		s.deletionCursor = ""
+	}
 	for _, id := range ids {
+		if ctx.Err() != nil {
+			return
+		}
 		if err := s.finishDeletion(ctx, id); err != nil {
 			s.config.Logger.Warn("organization deletion is still pending", "organization", id)
 		}
