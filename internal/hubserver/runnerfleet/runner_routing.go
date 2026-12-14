@@ -1,6 +1,7 @@
 package runnerfleet
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -185,12 +186,58 @@ type RunnerRoutingRequest struct {
 	IsolationTier  *string                  `json:"isolation_tier"`
 	HostServices   *[]string                `json:"host_services"`
 	Availability   *runnerauth.Availability `json:"availability"`
+	nameProvided   bool
+	nameOnly       bool
 }
 
-// effective preserves optional settings exactly as the dashboard command does.
+func (request *RunnerRoutingRequest) UnmarshalJSON(data []byte) error {
+	type wire RunnerRoutingRequest
+	var decoded wire
+	input := struct {
+		*wire
+		DisplayName *string `json:"display_name"`
+	}{wire: &decoded}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&input); err != nil {
+		return err
+	}
+	*request = RunnerRoutingRequest(decoded)
+	if input.DisplayName == nil {
+		return nil
+	}
+	request.DisplayName = *input.DisplayName
+	request.nameProvided = true
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	request.nameOnly = true
+	for field := range fields {
+		switch strings.ToLower(field) {
+		case "display_name", "expected_revision", "idempotency_key":
+		default:
+			request.nameOnly = false
+			return nil
+		}
+	}
+	return nil
+}
 
-func (request RunnerRoutingRequest) Effective(current runnerauth.Routing) runnerauth.RoutingChange {
+func (request RunnerRoutingRequest) Effective(runner runnerauth.Runner) (runnerauth.RoutingChange, error) {
+	current := runner.Routing
 	change := request.RoutingChange
+	if request.nameOnly {
+		change.Routing = current
+	}
+	change.DisplayName = current.DisplayName
+	if (request.nameProvided || request.DisplayName != "") && request.DisplayName != current.DisplayName {
+		name, valid := runnerauth.NormalizeDisplayName(request.DisplayName)
+		if !valid {
+			return runnerauth.RoutingChange{}, hubapi.NativePublicInvalid(runnerauth.InvalidDisplayName)
+		}
+		change.DisplayName = name
+	}
 	if change.MachineUse == "" {
 		change.MachineUse = current.MachineUse
 	}
@@ -219,7 +266,7 @@ func (request RunnerRoutingRequest) Effective(current runnerauth.Routing) runner
 		change.Availability = *request.Availability
 	}
 	change.Routing = change.Normalized()
-	return change
+	return change, nil
 }
 
 func (d RoutingDeps) UpdateRunnerRouting(c echo.Context) error {
@@ -247,7 +294,14 @@ func (d RoutingDeps) UpdateRunnerRoutingCommand(ctx context.Context, scope hubsc
 	if err != nil {
 		return nil, err
 	}
-	hash, err := hubapi.CommandHash(request)
+	if request.nameProvided && strings.TrimSpace(request.DisplayName) == "" {
+		return nil, hubapi.NativePublicInvalid(runnerauth.InvalidDisplayName)
+	}
+	var command any = request
+	if request.nameOnly {
+		command = runnerauth.RunnerNameChange{ExpectedRevision: request.ExpectedRevision, DisplayName: request.DisplayName}
+	}
+	hash, err := hubapi.CommandHash(command)
 	if err != nil {
 		return nil, err
 	}
@@ -295,7 +349,10 @@ func (d RoutingDeps) UpdateRunnerRoutingCommand(ctx context.Context, scope hubsc
 		}
 		return d.readRunnerRoutingReceipt(ctx, scope, resource, receipt, content)
 	}
-	change := request.Effective(current.Routing)
+	change, err := request.Effective(current)
+	if err != nil {
+		return nil, err
+	}
 	ranksUnchanged := request.ProjectRanks == nil || maps.Equal(request.ProjectRanks, current.ProjectRanks)
 	if ranksUnchanged {
 		change.ProjectRanks = current.ProjectRankOverrides
@@ -328,7 +385,7 @@ func (d RoutingDeps) UpdateRunnerRoutingCommand(ctx context.Context, scope hubsc
 	if change.CapacityLimit != current.CapacityLimit {
 		change.CapacityRequest = nil
 	}
-	if (change.CapacityLimit != current.CapacityLimit || current.CapacityRequiresApplication(change.CapacityLimit)) && change.CapacityLimit > 0 && FreshCapacityConfig(current, d.Now()) {
+	if !request.nameOnly && (change.CapacityLimit != current.CapacityLimit || current.CapacityRequiresApplication(change.CapacityLimit)) && change.CapacityLimit > 0 && FreshCapacityConfig(current, d.Now()) {
 		change.CapacityRequest = &runnerauth.CapacityRequest{ExpectedConfigRevision: current.CapacityConfig.Revision, Capacity: change.CapacityLimit}
 	}
 	identity.CapacityRequest = change.CapacityRequest

@@ -17,14 +17,24 @@ import (
 )
 
 type validatorCommands struct {
-	mu      sync.Mutex
-	results []gate.CommandResult
-	failure error
-	run     workspace.ReviewCommandRunner
-	info    workspace.Info
-	issue   workspace.Issue
-	base    string
-	shell   string
+	validationSem chan struct{}
+	mu            sync.Mutex
+	results       []gate.CommandResult
+	failure       error
+	run           workspace.ReviewCommandRunner
+	info          workspace.Info
+	issue         workspace.Issue
+	base          string
+	shell         string
+}
+
+func (v *validatorCommands) validationSlot() chan struct{} {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.validationSem == nil {
+		v.validationSem = make(chan struct{}, 1)
+	}
+	return v.validationSem
 }
 
 func (v *validatorCommands) reuse(tree string, receipts []gate.CommandResult) {
@@ -79,11 +89,24 @@ func (v *validatorCommands) execute(ctx context.Context, command string, validat
 }
 
 func (v *validatorCommands) executeWith(ctx context.Context, command string, validation bool, run func(context.Context) (gate.CommandResult, error)) (receipt gate.CommandResult, resultErr error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	if validation {
+		slot := v.validationSlot()
+		select {
+		case slot <- struct{}{}:
+			defer func() { <-slot }()
+		case <-ctx.Done():
+			err := fmt.Errorf("%w: validation command: %w", ErrValidatorInfrastructure, ctx.Err())
+			v.mu.Lock()
+			v.failure = err
+			v.mu.Unlock()
+			return gate.CommandResult{}, err
+		}
+	}
 	defer func() {
 		if resultErr != nil {
+			v.mu.Lock()
 			v.failure = resultErr
+			v.mu.Unlock()
 		}
 	}()
 	result, err := run(ctx)
@@ -98,14 +121,16 @@ func (v *validatorCommands) executeWith(ctx context.Context, command string, val
 		attributeCommandFailure(ctx, v.run, v.info, v.issue, v.base, &result)
 	}
 
+	v.mu.Lock()
 	v.results = append(v.results, result)
+	v.mu.Unlock()
 	return result, nil
 }
 
 func (v *validatorCommands) tools() ([]AgentTool, AgentToolHandler) {
 	return []AgentTool{
 		{Name: "detent_run_validation", Description: "Run one required acceptance validation command through the host on the immutable reviewed head; returns a host command receipt with observed exit status and output to assess under WORKFLOW.md. Use detent_read_source for source inspection.", InputSchema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}`)},
-		{Name: "detent_read_source", Description: "Read a file or list files from the pinned review head or base. Returns a host command receipt for source inspection, never test execution. Pages start at byte offset 0 and default to 16384 bytes; length must be 1..16384. Text boundaries align to complete UTF-8 characters; a short length may return one whole character and an offset within a character includes its beginning. Receipts identify the actual byte range, total size, next_offset and eof; request subsequent relevant pages explicitly. A failed read is retained but may be recovered by a successful read; missing criterion evidence remains unverified.", InputSchema: json.RawMessage(`{"type":"object","properties":{"operation":{"type":"string","enum":["read","list"]},"revision":{"type":"string","enum":["head","base"]},"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"length":{"type":"integer","minimum":1,"maximum":16384}},"required":["operation","revision","path"],"additionalProperties":false}`)},
+		{Name: "detent_read_source", Description: "Read a file or list files from the pinned review head or base. Returns a host command receipt for source inspection, never test execution. Pages start at byte offset 0 and default to 16384 bytes; length must be 1..16384. Text boundaries align to complete UTF-8 characters; a short length may return one whole character and an offset within a character includes its beginning. Receipts identify the actual byte range, total size, next_offset and eof; request subsequent relevant pages explicitly. A failed read is retained but may be recovered by a successful read; missing criterion evidence remains unverified.", InputSchema: json.RawMessage(`{"type":"object","properties":{"operation":{"type":"string","enum":["read","list"]},"revision":{"type":"string","enum":["head","base"]},"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"length":{"type":"integer","minimum":1,"maximum":16384}},"required":["operation","revision","path"],"additionalProperties":false}`), Concurrent: true},
 	}, func(ctx context.Context, call AgentToolCall) (AgentToolResult, error) {
 		var result gate.CommandResult
 		var err error

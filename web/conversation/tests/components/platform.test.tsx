@@ -1254,8 +1254,13 @@ describe("tenant discovery and detail", () => {
 
   it.each(["viewer", "support", "billing", "admin"])("opens a tenant page with role-gated actions for %s", async (role) => {
     const api = creditApi({ session: vi.fn(async () => ({ email: "staff@example.test", csrf: "staff-csrf", platform_role: role })) });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
     await renderPlatform(api, "/platform/tenants/org_alpha");
     const organization = await screen.findByRole("region", { name: "Organization" });
+    await act(async () => { fireEvent.click(within(organization).getByRole("button", { name: "Copy organization ID" })); });
+    expect(writeText).toHaveBeenCalledWith("org_alpha");
+    expect(within(organization).getByRole("button", { name: "Copy organization ID" }).textContent).toBe("Copied");
     expect(within(organization).getByRole("link", { name: "member@example.test" }).getAttribute("href")).toBe("/platform/users/member%40example.test");
     expect(screen.queryByRole("dialog", { name: "Alpha" })).toBeNull();
     expect(within(screen.getByRole("region", { name: "AI credits" })).getByText("$100.00")).toBeTruthy();

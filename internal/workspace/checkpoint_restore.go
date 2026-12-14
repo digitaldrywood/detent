@@ -132,6 +132,10 @@ func (l *LocalGit) fetchCheckpointRef(ctx context.Context, ref *CheckpointRef) e
 	if err != nil {
 		return fmt.Errorf("read checkpoint head: %w", err)
 	}
-	ref.HeadSHA = strings.TrimSpace(parent)
+	head := strings.TrimSpace(parent)
+	if ref.HeadSHA != "" && ref.HeadSHA != head {
+		return fmt.Errorf("%w: checkpoint commit differs from its recorded head", ErrCheckpointUnsafe)
+	}
+	ref.HeadSHA = head
 	return nil
 }

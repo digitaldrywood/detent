@@ -46,7 +46,9 @@ type Lifecycle interface {
 	runner.ProviderCapacityExecution
 	StartPhased(context.Context, tracker.NativeExecutionIdentity) error
 	SetPhaseProvider(context.Context, providercapacity.Requirement) error
+	runner.PublicationReconciliationExecution
 	runner.PublicationSourceExecution
+	runner.RecoveryRefreshExecution
 	runner.ReleaseDeliveryExecution
 	runner.RepositoryExecution
 	runner.RuntimeExecution

@@ -1,0 +1,53 @@
+name: Windows Tests
+
+on:
+  push:
+    branches:
+      - develop
+    paths:
+      - "**/*_windows*.go"
+      - "scripts/test-windows.sh"
+      - ".github/workflows/windows-test.yml"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref or SHA to test (defaults to workflow branch)"
+        required: false
+        default: ""
+      packages:
+        description: "Space-separated Go packages to test"
+        required: false
+        default: "./cmd/detent ./internal/cli/codexprofile ./internal/hubserver/hubconfig ./internal/procgroup ./internal/runnerauth ./internal/shell ./internal/workspace/gitexec ./internal/workspace/hookproc ./internal/workspace/reviewcommand"
+      run_pattern:
+        description: "Optional -run regex passed to go test"
+        required: false
+        default: ""
+
+jobs:
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run Windows Go tests
+        shell: pwsh
+        env:
+          PACKAGES: ${{ inputs.packages || './cmd/detent ./internal/cli/codexprofile ./internal/hubserver/hubconfig ./internal/procgroup ./internal/runnerauth ./internal/shell ./internal/workspace/gitexec ./internal/workspace/hookproc ./internal/workspace/reviewcommand' }}
+          RUN_PATTERN: ${{ inputs.run_pattern || '' }}
+        run: |
+          $pkgs = $env:PACKAGES -split '\s+' | Where-Object { $_ -ne '' }
+          $args = @('test', '-v', '-timeout=10m')
+          if ($env:RUN_PATTERN -ne '') {
+            $args += @('-run', $env:RUN_PATTERN)
+          }
+          $args += $pkgs
+          & go @args
+          exit $LASTEXITCODE

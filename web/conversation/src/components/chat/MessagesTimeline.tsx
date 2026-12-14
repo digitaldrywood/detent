@@ -123,7 +123,7 @@ import {
   CHAT_TIMELINE_ANCHOR_OFFSET,
   timelineContentOverflowsViewport,
 } from "./timelineScrollAnchoring";
-import { MessageCopyButton } from "./MessageCopyButton";
+import { CopyButton } from "../CopyButton";
 import { PierreEntryIcon } from "./PierreEntryIcon";
 import { AssistantSelectionToolbar } from "./AssistantSelectionToolbar";
 import type { AssistantCitationSourceAnchor } from "~/lib/assistantTextSelection";
@@ -1698,7 +1698,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
               <RevertUserMessageButton turnCount={revertTurnCount} />
             )}
             {displayedUserMessage.copyText && (
-              <MessageCopyButton text={displayedUserMessage.copyText} variant="ghost" />
+              <CopyButton value={displayedUserMessage.copyText} label="Copy message" size="icon-xs" variant="ghost" />
             )}
           </div>
         </div>
@@ -1885,7 +1885,7 @@ function AssistantCopyButton({
     return null;
   }
 
-  return <MessageCopyButton text={assistantCopyState.text ?? ""} variant="ghost" />;
+  return <CopyButton value={assistantCopyState.text ?? ""} label="Copy message" size="icon-xs" variant="ghost" />;
 }
 
 function ProposedPlanTimelineRow({

@@ -11,10 +11,10 @@ import (
 
 const recordedRecoveryCandidate = "(p.profile='native' AND lower(ws.name)='blocked' AND EXISTS (" + recordedRunnerTransition + "))"
 
-const recordedRunnerTransition = `SELECT 1 FROM (SELECT ev.actor_kind, ev.event_revision FROM collaboration_events ev
+const recordedRunnerTransition = `SELECT 1 FROM (SELECT ev.actor_kind, ev.to_state FROM collaboration_events ev
   WHERE ev.organization_id=i.organization_id AND ev.project_id=i.project_id AND ev.work_item_id=i.native_id
   AND ev.type='workflow.transitioned' ORDER BY ev.sequence DESC LIMIT 1) lane
- WHERE lane.actor_kind='runner' AND (lane.event_revision=0 OR lane.event_revision=i.revision)`
+ WHERE lane.actor_kind='runner' AND lane.to_state=ws.name`
 
 func RunnerRecoveryEligibility(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, item tracker.NativeWorkItemID, now time.Time) (bool, error) {
 	var eligible bool

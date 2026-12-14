@@ -1497,7 +1497,7 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 	}
 	nextInput := changeTestInput()
 	nextInput.AttemptID, nextInput.RunID = start.Data.AttemptID, start.Data.RunID
-	nextBundle := changeTestSource(t, &nextInput)
+	nextBundle := changeTestSource(t, &nextInput, []byte("next version source\n"))
 	nextRequest := tracker.PublishChangeVersion{Mutation: tracker.Mutation{IdempotencyKey: "publish-next-version", LeaseID: tracker.LeaseID(lease.LeaseID), FencingToken: tracker.FencingToken(lease.FencingToken)}, ExpectedVersionID: version.ID, ChangeVersionInput: nextInput, SourceBundle: nextBundle}
 	nextResponse := performHubAPIRequest(t, service, http.MethodPost, changePath+"/versions", workerToken, nextRequest)
 	requireNativeStatus(t, nextResponse, http.StatusOK)
@@ -2035,7 +2035,7 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 	}
 	laterInput := changeTestInput()
 	laterInput.AttemptID, laterInput.RunID = landingStart.Data.AttemptID, landingStart.Data.RunID
-	laterBundle := changeTestSource(t, &laterInput)
+	laterBundle := changeTestSource(t, &laterInput, []byte("later version source\n"))
 	laterRequest := tracker.PublishChangeVersion{Mutation: tracker.Mutation{IdempotencyKey: "publish-after-landing", LeaseID: tracker.LeaseID(lease.LeaseID), FencingToken: tracker.FencingToken(lease.FencingToken)}, ExpectedVersionID: nextVersion.ID, ChangeVersionInput: laterInput, SourceBundle: laterBundle}
 	laterDiff := tracker.AttemptDiffRequest{Producer: tracker.DiffProducer{Kind: tracker.DiffSourceAttempt, ID: landingStart.Data.AttemptID, RunnerID: runnerID, LeaseID: tracker.LeaseID(lease.LeaseID), FencingToken: tracker.FencingToken(lease.FencingToken)}, Generation: tracker.DiffGeneration{Source: tracker.DiffSourceAttempt, Seq: 1}, BaseSHA: laterInput.BaseSHA, HeadSHA: laterInput.HeadSHA}
 	if response := performHubAPIRequest(t, service, http.MethodPost, f.base+"/attempts/"+landingStart.Data.AttemptID+"/diff", workerToken, laterDiff); response.Code != http.StatusAccepted {

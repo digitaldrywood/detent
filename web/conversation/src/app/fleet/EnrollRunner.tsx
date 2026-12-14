@@ -2,6 +2,7 @@ import { projectSettingsPath } from "../settings/projectSettings.ts";
 import { KeyRoundIcon } from "lucide-react";
 import React from "react";
 
+import { CopyButton } from "../../components/CopyButton.tsx";
 import { Alert, AlertDescription, AlertTitle } from "../../components/ui/alert.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { Checkbox } from "../../components/ui/checkbox.tsx";
@@ -166,7 +167,14 @@ export function quickConnectOnlyCommand(hubUrl: string, platform: RunnerInstallP
     : "detent connect";
 }
 
-const CODING_CLI_CHECK = "Check which supported Detent coding CLIs are installed and signed in (`claude`, `codex`, `agy`, or `opencode`) and check GitHub access (`gh auth status` for private repos). Only one signed-in coding CLI is needed: if one is ready, use it; if more than one is available, ask me which one to use; if none are signed in, tell me which login command to run.";
+const CODING_CLI_CHECK = "Check which supported Detent coding CLIs are installed and signed in and check GitHub access (`gh auth status` for private repos). Only one signed-in coding CLI is needed: if one is ready, use it; if more than one is available, ask me which one to use; if none are signed in, tell me which login command to run.";
+
+const runnerNameCommand = '--name "<name>"';
+const runnerNameApprovalHint = "You can edit the name on the approval page and later from the runner’s page.";
+
+function connectBrowserStep(connect: string, location = ""): string {
+  return `3. Ask me what I want this computer called in Detent (default to its host name), and replace "<name>" with my answer as a quoted shell argument. Ask me whether the browser I will approve in is on this same computer. Wait for my answer before running connect.${location}\n   If it is on the same computer, run:\n   \`\`\`sh\n   ${connect} ${runnerNameCommand}\n   \`\`\`\n   If it is on a different computer, check \`detent connect --help\` first. If it does not list \`--remote\`, ask me before updating detent, then update it before continuing. Run:\n   \`\`\`sh\n   ${connect} ${runnerNameCommand} --remote\n   \`\`\`\n   Show me the link and code exactly as printed. Tell me to open the link, sign in, enter the code, confirm the computer, choose the projects and approve within 10 minutes. Leave the command running until it reports connected. Do not rerun it while I am approving. ${runnerNameApprovalHint}`;
+}
 
 export function aiSetupPrompt(hubUrl: string, platform: RunnerInstallPlatform = "macos", minimumVersion = ""): string {
   const install = platform === "macos"
@@ -186,26 +194,79 @@ export function aiSetupPrompt(hubUrl: string, platform: RunnerInstallPlatform = 
     "Help me connect this computer and repository to Detent Cloud:",
     `1. Check if \`detent\` is already installed using ${detect}. If not installed, install it with ${install}. If already installed, detect how it was installed and check whether it is out of date${versionHint}; if an update is needed, ask me before updating using the matching method (${updateMethods}).`,
     `2. ${CODING_CLI_CHECK}`,
-    `3. From the root of this repository, run \`${connect}\`. It will open my browser so I can approve this computer and link the repo (no tokens are needed in chat).`,
+    connectBrowserStep(connect, " Run the connect command from the root of this repository so it can offer to link the repository."),
     "4. If this repository does not have `detent.yaml` and `WORKFLOW.md` yet, help me create starter files and run `detent doctor` to confirm everything is ready.",
   ].join("\n");
 }
 
-export function runnerAssistPrompt(input: {
+interface RunnerAssistInput {
   readonly projectOnly: boolean;
+  readonly projectName?: string;
   readonly hubUrl: string;
   readonly minimumVersion?: string;
-}): string {
+}
+
+function selectedProject(input: RunnerAssistInput): string {
+  return input.projectName ? `the project "${input.projectName}"` : "this project";
+}
+
+function runnerMachineSteps(input: RunnerAssistInput): readonly string[] {
   const versionHint = input.minimumVersion ? ` (this Hub requires ${input.minimumVersion} or newer)` : "";
   const connect = quickConnectOnlyCommand(input.hubUrl);
   return [
-    `Help me add a runner for ${input.projectOnly ? "this project only" : "all current and future projects in this organization"}. Ask whether I want a Fly Sprite or a machine I run.${input.projectOnly ? "" : " Configure one organization Sprite pool if I choose Sprites."}`,
-    "For a machine I run, walk me through these steps on that machine:",
-    `1. Check if \`detent\` is already installed using \`command -v detent\` and \`detent version\` (\`Get-Command detent\` on Windows). If not installed, install it with \`${INSTALL_DETENT_COMMAND}\` (on macOS also offer \`${BREW_INSTALL_DETENT_COMMAND}\`; on Windows use \`${WINDOWS_INSTALL_DETENT_COMMAND}\`). If already installed, detect how it was installed and check whether it is out of date${versionHint}; if an update is needed, ask me before updating using the matching method (\`brew upgrade digitaldrywood/tap/detent\` if installed via Homebrew, or \`detent update --yes --from-release\` for standalone installs).`,
+    `1. Check if \`detent\` is already installed using \`command -v detent\` and \`detent version\` (\`Get-Command detent\` on Windows). If not installed, install it with:\n   \`\`\`sh\n   ${INSTALL_DETENT_COMMAND}\n   \`\`\`\n   (on macOS also offer \`${BREW_INSTALL_DETENT_COMMAND}\`; on Windows use \`${WINDOWS_INSTALL_DETENT_COMMAND}\`). If already installed, detect how it was installed and check whether it is out of date${versionHint}; if an update is needed, ask me before updating using the matching method (\`brew upgrade digitaldrywood/tap/detent\` if installed via Homebrew, or \`detent update --yes --from-release\` for standalone installs).`,
     `2. ${CODING_CLI_CHECK}`,
-    `3. Run \`${connect}\` in a terminal on that machine. It opens my browser so I can approve this computer and choose which projects it can work on; no enrollment token or register command is needed. ${input.projectOnly ? "On the approval page I should choose \"Only the projects I select\" and tick this project. If the page offers no project choice after I pick the workspace, I must not approve: tell me to cancel, then check whether `detent` needs an update before trying again, and stop if it is already current." : "On the approval page I should choose \"All current and future projects\"."} Over SSH it prints a sign-in URL instead, and the approval returns to a local port on that machine, so I have to open the URL in a browser on that machine or forward that port. If this computer is already a runner in this organization, \`detent connect\` keeps it when its project access matches what I approve and re-registers it when it differs. From the root of a Git repository it also offers to link that repository as a project; \`--no-project\` skips that.`,
-    `4. Confirm the runner shows as connected and serves ${input.projectOnly ? "only this project" : "all current and future projects in this organization"} before we finish. If it serves anything else, tell me what it serves and ask me how to proceed.`,
+    `${connectBrowserStep(connect)} ${input.projectOnly ? `On the approval page I should choose "Only the projects I select" and tick ${selectedProject(input)}. If the page offers no project choice after I pick the workspace, I must not approve: tell me to cancel, then check whether \`detent\` needs an update before trying again, and stop if it is already current.` : "On the approval page I should choose \"All current and future projects\"."} If this computer is already a runner in this organization, \`detent connect\` keeps it when its project access matches what I approve and re-registers it when it differs. From the root of a Git repository it also offers to link that repository as a project; \`--no-project\` skips that.`,
+    `4. Confirm the runner shows as connected and serves ${input.projectOnly ? `only ${selectedProject(input)}` : "all current and future projects in this organization"} before we finish. If it serves anything else, tell me what it serves and ask me how to proceed.`,
+  ];
+}
+
+function runnerServes(input: RunnerAssistInput): string {
+  return input.projectOnly ? `${selectedProject(input)} only` : "all current and future projects in this organization";
+}
+
+export function runnerAssistPrompt(input: RunnerAssistInput): string {
+  return [
+    `Help me add a runner for ${runnerServes(input)}. Ask whether I want a Fly Sprite or a machine I run.${input.projectOnly ? "" : " Configure one organization Sprite pool if I choose Sprites."}`,
+    "For a machine I run, walk me through these steps on that machine:",
+    ...runnerMachineSteps(input),
   ].join("\n");
+}
+
+export function runnerMachinePrompt(input: RunnerAssistInput): string {
+  return [
+    `Help me add this computer as a Detent runner for ${runnerServes(input)}. Work through these steps on this computer:`,
+    ...runnerMachineSteps(input),
+  ].join("\n");
+}
+
+export function RunnerSetupSteps({ projectOnly, projectName, hubUrl, minimumVersion }: RunnerAssistInput): React.ReactElement {
+  const approval = projectOnly ? `Pick the workspace, choose "Only the projects I select" and tick ${projectName ? `"${projectName}"` : "this project"}. If the page offers no project choice, cancel and update detent first.` : 'Pick the workspace and choose "All current and future projects".';
+  const steps = [
+    { title: "Install or update detent", detail: minimumVersion ? `This Hub needs ${minimumVersion} or newer. Run detent version to check what is installed.` : "Run detent version to check what is installed.", command: INSTALL_DETENT_COMMAND, label: "install command", windows: WINDOWS_INSTALL_DETENT_COMMAND },
+    { title: "Connect the machine", detail: "Choose a name for this computer in Detent (default to its host name). Replace <name> with that name and run this on the computer you want to enroll.", command: `${quickConnectOnlyCommand(hubUrl)} ${runnerNameCommand}`, label: "connect command", windows: "" },
+    { title: "Approve in the browser", detail: `If your browser is on another computer, add --remote to the connect command. If detent connect --help does not list --remote, update detent before connecting. Have your assistant ask before it updates. For remote approval, open the printed link, sign in, enter the code and confirm the computer. ${approval} ${runnerNameApprovalHint} Approve within 10 minutes. Leave the command running until it reports connected.`, command: "", label: "", windows: "" },
+  ];
+  return (
+    <ol aria-label="Setup steps" className="grid gap-4">
+      {steps.map((step, index) => (
+        <li key={step.title} className="flex gap-3">
+          <span aria-hidden="true" className="flex size-6 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted font-medium text-xs tabular-nums">{index + 1}</span>
+          <div className="grid min-w-0 flex-1 gap-1.5">
+            <p className="font-medium text-sm">{step.title}</p>
+            <p className="text-[13px] text-muted-foreground">{step.detail}</p>
+            {step.command === "" ? null : <CopyableCommand value={step.command} label={step.label} />}
+            {step.windows === "" ? null : (
+              <>
+                <p className="text-[13px] text-muted-foreground">On Windows, use PowerShell:</p>
+                <CopyableCommand value={step.windows} label={`Windows ${step.label}`} />
+              </>
+            )}
+          </div>
+        </li>
+      ))}
+    </ol>
+  );
 }
 
 export function spriteBootstrapPin(version: string): { ref: string; release: string | null } {
@@ -222,8 +283,12 @@ const LATEST_RELEASE_COMMAND = 'detent_release_url=$(curl -fsSL -o /dev/null -w 
 /** The Hub limits a runner's display name to 200 bytes of UTF-8. */
 export const MAX_RUNNER_NAME_BYTES = 200;
 
+export function trimRunnerName(name: string): string {
+  return name.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+}
+
 export function runnerNameFits(name: string): boolean {
-  return new TextEncoder().encode(name.trim()).length <= MAX_RUNNER_NAME_BYTES;
+  return new TextEncoder().encode(trimRunnerName(name)).length <= MAX_RUNNER_NAME_BYTES;
 }
 
 /** A monospace value with the copy affordance, sized for a command line. */
@@ -236,27 +301,10 @@ export function CopyableCommand({
   readonly displayValue?: string;
   readonly label: string;
 }): React.ReactElement {
-  const [copied, setCopied] = React.useState(false);
-  React.useEffect(() => {
-    if (!copied) return;
-    const timer = globalThis.setTimeout(() => setCopied(false), 2_000);
-    return () => globalThis.clearTimeout(timer);
-  }, [copied]);
   return (
     <div className="flex items-start gap-2 rounded-lg border border-border/60 bg-muted px-3 py-2">
       <code className="min-w-0 flex-1 break-all font-mono text-xs text-foreground">{displayValue}</code>
-      <Button
-        size="xs"
-        variant="outline"
-        className="shrink-0"
-        aria-label={copied ? `Copied ${label}` : `Copy ${label}`}
-        onClick={() => {
-          void globalThis.navigator?.clipboard?.writeText(value).catch(() => undefined);
-          setCopied(true);
-        }}
-      >
-        {copied ? "Copied" : "Copy"}
-      </Button>
+      <CopyButton value={value} label={`Copy ${label}`} buttonText="Copy" size="xs" variant="outline" />
     </div>
   );
 }
@@ -305,12 +353,6 @@ export function EnrollRunnerDialog({
     [projectIds, projects],
   );
 
-  const [copiedPrompt, setCopiedPrompt] = React.useState(false);
-  React.useEffect(() => {
-    if (!copiedPrompt) return;
-    const timer = globalThis.setTimeout(() => setCopiedPrompt(false), 2_000);
-    return () => globalThis.clearTimeout(timer);
-  }, [copiedPrompt]);
   const [mode, setMode] = React.useState<"quick" | "manual">("quick");
   const [quickBaselineIds, setQuickBaselineIds] = React.useState<readonly string[] | null>(null);
   const [name, setName] = React.useState(initialName);
@@ -554,17 +596,13 @@ export function EnrollRunnerDialog({
                       Paste into Claude Code, Codex, or Cursor in your repo. It installs Detent, checks logins, and runs connect—you approve in your browser, with no tokens in chat.
                     </p>
                   </div>
-                  <Button
+                  <CopyButton
+                    key={platform}
+                    value={aiSetupPrompt(hubUrl, platform, minimumVersion)}
+                    label="Copy prompt for your AI"
+                    buttonText="Copy prompt for your AI"
                     size="sm"
-                    variant="default"
-                    className="shrink-0"
-                    onClick={() => {
-                      void globalThis.navigator?.clipboard?.writeText(aiSetupPrompt(hubUrl, platform, minimumVersion)).catch(() => undefined);
-                      setCopiedPrompt(true);
-                    }}
-                  >
-                    {copiedPrompt ? "Copied prompt" : "Copy prompt for your AI"}
-                  </Button>
+                  />
                 </div>
                 <details className="text-xs text-muted-foreground">
                   <summary className="cursor-pointer select-none hover:text-foreground">Preview prompt</summary>
@@ -575,7 +613,7 @@ export function EnrollRunnerDialog({
               </div>
               <h3 id="quick-connect-title" className="text-sm font-medium">Or connect from your terminal</h3>
               <p className="text-xs text-muted-foreground">
-                Before running, make sure at least one supported AI CLI (<code>claude</code>, <code>codex</code>, <code>agy</code>, or <code>opencode</code>) and GitHub (<code>gh auth status</code> for private repos) are signed in on this computer.
+                Before running, make sure at least one supported coding CLI and GitHub (<code>gh auth status</code> for private repos) are signed in on this computer.
               </p>
               <fieldset className="flex flex-col gap-2 text-[13px]">
                 <legend className="pb-1 font-medium">Operating system</legend>

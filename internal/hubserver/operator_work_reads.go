@@ -335,9 +335,15 @@ func (s *Service) readOperatorEvidence(ctx context.Context, scope hubscope.Nativ
 	if withFailures {
 		selector.failures = &runtimeFailureRows{}
 	}
+	var partial bool
 	latest, sequence, found, err := s.readSelectedNativeRuntimeTenant(ctx, scope, item, selector)
 	if err != nil {
-		return evidence, nil, false, err
+		if hubcontent.ExplanationRead(ctx) && hubrecords.IsPermanentArtifactCorruption(err) {
+			found = false
+			partial = true
+		} else {
+			return evidence, nil, false, err
+		}
 	}
 	if found {
 		evidence = latest
@@ -354,12 +360,13 @@ func (s *Service) readOperatorEvidence(ctx context.Context, scope hubscope.Nativ
 		}
 	}
 	var failures []nativeFailure
-	var partial bool
 	if withFailures && found {
-		failures, partial, err = s.operatorFailures(ctx, item, *selector.failures, now)
+		var failurePartial bool
+		failures, failurePartial, err = s.operatorFailures(ctx, item, *selector.failures, now)
 		if err != nil {
 			return evidence, nil, false, err
 		}
+		partial = partial || failurePartial
 	}
 	var decisions eventstore.SchedulerDecisionRows
 	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
@@ -396,6 +403,10 @@ func (s *Service) operatorFailures(ctx context.Context, item string, history run
 			}
 			attempt, err := s.hydrateNativeAttemptTenant(ctx, snapshot, now)
 			if err != nil {
+				if hubrecords.IsPermanentArtifactCorruption(err) {
+					partial = true
+					continue
+				}
 				return nil, false, err
 			}
 			failure.Example, failure.Class = failureFromAttempt(attempt.NativeRunData, snapshot.Attempt.Status)

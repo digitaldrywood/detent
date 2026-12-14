@@ -86,7 +86,6 @@ func TestNativeLandingRunCompletion(t *testing.T) {
 		wantMoves          int
 		wantComment        string
 		wantDeferred       bool
-		wantError          string
 		wantContinue       bool
 		err                error
 		wantInfrastructure bool
@@ -101,7 +100,7 @@ func TestNativeLandingRunCompletion(t *testing.T) {
 		baseMoves          int
 		protectedPush      bool
 	}{
-		{name: "GH013 requests branch permission and resumes the reviewed version", protectedPush: true, hubState: "Merging", states: workflow, wantState: "Blocked"},
+		{name: "confirmed pull request policy requests a delivery decision and resumes the reviewed version", protectedPush: true, hubState: "Merging", states: workflow, wantState: "Blocked"},
 		{name: "absorbed Rework uses the existing landing completion owner", absorbed: true, landing: landed, hubState: "Done", states: workflow, wantState: "Done", wantComment: "Landed Change Request change_1", wantMoves: 0},
 		{name: "landed receipt retries an unavailable terminal transition", landing: landed, hubState: "Merging", states: workflow, updateErr: errors.New("hub unavailable"), wantDeferred: true},
 		{name: "landed receipt retries unavailable workflow evidence", landing: landed, hubState: "Merging", statesErr: errors.New("hub unavailable"), wantDeferred: true},
@@ -132,8 +131,9 @@ func TestNativeLandingRunCompletion(t *testing.T) {
 		{name: "an opted out refusal prefers Human Review over Blocked", landing: refused, hubState: "Merging", states: workflow, noHumanReview: true, optout: true, wantState: "Rework", wantComment: "was not landed", wantMoves: 1},
 		{name: "red barrier retains Merging without Rework", landing: &runpkg.NativeLanding{ChangeID: "change_1", VersionID: "version_1", HeadSHA: head, Waiting: true, Refusal: "waiting for rolling barrier repair"}, hubState: "Merging", states: workflow, noHumanReview: true, wantLandingWait: true},
 		{name: "direct capacity wait retains source and automatic merge retry", landing: &runpkg.NativeLanding{ChangeID: "change_1", VersionID: "version_1", HeadSHA: head, Waiting: true, Refusal: "Project landing capacity is full"}, hubState: "In Progress", states: []connector.WorkflowState{{Name: "In Progress", Dispatchable: true, Transitions: []string{"Done"}}, {Name: "Done", Terminal: true}}, noHumanReview: true, wantLandingWait: true, codingLane: true},
-		{name: "rebase conflict dispatches bounded merge resolution", landing: &runpkg.NativeLanding{ChangeID: "change_1", VersionID: "version_1", HeadSHA: head, Path: "merge_resolution_pending", RefusalKind: workspace.LandRefusalConflict, Refusal: "rebasing the reviewed head conflicts: feature.txt"}, hubState: "Merging", states: workflow, noHumanReview: true, wantLandingWait: true},
-		{name: "batch member conflict retains the existing landing retry", landing: &runpkg.NativeLanding{ChangeID: "change_1", VersionID: "version_1", HeadSHA: head, Path: "batch_member", RefusalKind: workspace.LandRefusalConflict, Refusal: "batch member conflicts: feature.txt"}, hubState: "Merging", states: workflow, noHumanReview: true, wantLandingWait: true},
+		{name: "rebase conflict without retained workspace enters rework with conflict files", landing: &runpkg.NativeLanding{ChangeID: "change_1", VersionID: "version_1", HeadSHA: head, BaseSHA: strings.Repeat("d", 40), Path: "merge_resolution_pending", RefusalKind: workspace.LandRefusalConflict, Refusal: "rebasing the reviewed head conflicts: feature.txt", ConflictFiles: []string{"feature.txt"}}, hubState: "Merging", states: workflow, noHumanReview: true, wantState: "Rework", wantComment: "feature.txt", wantMoves: 1},
+		{name: "batch member conflict enters rework with conflict files", landing: &runpkg.NativeLanding{ChangeID: "change_1", VersionID: "version_1", HeadSHA: head, BaseSHA: strings.Repeat("d", 40), Path: "batch_member", RefusalKind: workspace.LandRefusalConflict, Refusal: "batch member conflicts: feature.txt", ConflictFiles: []string{"feature.txt"}}, hubState: "Merging", states: workflow, noHumanReview: true, wantState: "Rework", wantComment: "feature.txt", wantMoves: 1},
+		{name: "conflict with Waiting flag still enters rework", landing: &runpkg.NativeLanding{ChangeID: "change_1", VersionID: "version_1", HeadSHA: head, BaseSHA: strings.Repeat("d", 40), Waiting: true, RefusalKind: workspace.LandRefusalConflict, Refusal: "source conflict: feature.txt", ConflictFiles: []string{"feature.txt"}}, hubState: "Merging", states: workflow, noHumanReview: true, wantState: "Rework", wantComment: "feature.txt", wantMoves: 1},
 		{name: "failed merge resolution returns to implementation with conflict files", landing: &runpkg.NativeLanding{ChangeID: "change_1", VersionID: "version_1", HeadSHA: head, Path: "merge_resolution_failed", RefusalKind: workspace.LandRefusalConflict, Refusal: "merge resolution did not complete; conflict files: feature.txt", ConflictFiles: []string{"feature.txt"}}, hubState: "Merging", states: workflow, noHumanReview: true, wantState: "Rework", wantComment: "feature.txt", wantMoves: 1},
 		{name: "pending configured CI retains the existing landing retry", landing: &runpkg.NativeLanding{ChangeID: "change_1", VersionID: "version_1", HeadSHA: head, Refusal: "waiting for Full CI", CI: &tracker.NativeLandingCIReceipt{HeadSHA: head, State: "pending", Triggered: true}}, hubState: "Merging", states: workflow, noHumanReview: true, wantLandingWait: true},
 		{name: "unproven conflict retains landing retry without coding rework", landing: &waiting, hubState: "Merging", states: workflow, noHumanReview: true, wantLandingWait: true},
@@ -153,15 +153,15 @@ func TestNativeLandingRunCompletion(t *testing.T) {
 		{name: "strict head protection returns to review", mergeMessage: "Head branch is out of date. Review and try the merge again.", hubState: "Merging", states: workflow, wantState: "Rework", wantComment: "Head branch is out of date", wantMoves: 1},
 		{name: "strict head protection blocks without human review", mergeMessage: "Head branch is out of date. Review and try the merge again.", hubState: "Merging", states: workflow, noHumanReview: true, wantState: "Rework", wantComment: "Head branch is out of date", wantMoves: 1},
 		{name: "a conflict with absent configured rework uses reachable rework", landing: conflict, hubState: "Merging", states: workflow, reworkState: "Missing", wantState: "Rework", wantComment: "was not landed", wantMoves: 1},
-		{name: "a conflict with neither coding lane is handed off", landing: conflict, hubState: "Merging", states: []connector.WorkflowState{{Name: "Merging", Dispatchable: true, Transitions: []string{"Done"}}, {Name: "Done", Terminal: true}}, wantDeferred: true, wantError: "native workflow allows no move from Merging to the landing refusal lane Rework"},
-		{name: "a conflict with disallowed rework is handed off", landing: conflict, hubState: "Merging", states: []connector.WorkflowState{{Name: "Merging", Dispatchable: true, Transitions: []string{"Human Review", "Done"}}, {Name: "Human Review"}, {Name: "Rework", Dispatchable: true}, {Name: "Done", Terminal: true}}, wantDeferred: true},
-		{name: "a conflict cannot enter operator-only rework", landing: conflict, hubState: "Merging", states: []connector.WorkflowState{{Name: "Merging", Dispatchable: true, Transitions: []string{"Rework"}}, {Name: "Rework", Dispatchable: true, OperatorOnly: true}}, wantDeferred: true},
-		{name: "a conflict cannot complete through terminal rework", landing: conflict, hubState: "Merging", states: []connector.WorkflowState{{Name: "Merging", Dispatchable: true, Transitions: []string{"Rework"}}, {Name: "Rework", Terminal: true}}, wantDeferred: true},
+		{name: "a conflict without a coding transition retries without holding the attempt", landing: conflict, hubState: "Merging", states: []connector.WorkflowState{{Name: "Merging", Dispatchable: true, Transitions: []string{"Done"}}, {Name: "Done", Terminal: true}}, wantState: "Merging", wantComment: "was not landed"},
+		{name: "a conflict with unreachable rework retries in its current lane", landing: conflict, hubState: "Merging", states: []connector.WorkflowState{{Name: "Merging", Dispatchable: true, Transitions: []string{"Human Review", "Done"}}, {Name: "Human Review"}, {Name: "Rework", Dispatchable: true}, {Name: "Done", Terminal: true}}, wantState: "Merging", wantComment: "was not landed"},
+		{name: "a conflict cannot enter operator-only rework", landing: conflict, hubState: "Merging", states: []connector.WorkflowState{{Name: "Merging", Dispatchable: true, Transitions: []string{"Rework"}}, {Name: "Rework", Dispatchable: true, OperatorOnly: true}}, wantState: "Merging", wantComment: "was not landed"},
+		{name: "a conflict cannot complete through terminal rework", landing: conflict, hubState: "Merging", states: []connector.WorkflowState{{Name: "Merging", Dispatchable: true, Transitions: []string{"Rework"}}, {Name: "Rework", Terminal: true}}, wantState: "Merging", wantComment: "was not landed"},
 		{name: "typed success retains landing authority over final question", landing: landed, hubState: "Done", states: workflow, finalMessage: "May I merge?", wantState: "Done", wantComment: "Landed Change Request change_1"},
 		{name: "typed refusal retains review destination over final question", landing: refused, hubState: "Merging", states: workflow, finalMessage: "May I merge?", wantState: "Rework", wantComment: "enable GitHub pull request mode", wantMoves: 1},
 		{name: "typed refusal is not replaced by prose success", landing: refused, hubState: "Merging", states: workflow, finalMessage: "Landed the change successfully.", wantState: "Rework", wantComment: "was not landed", wantMoves: 1},
 		{name: "prose landing without typed evidence never lands", hubState: "Merging", states: workflow, finalMessage: "Landed the change successfully.", wantContinue: true},
-		{name: "a refused landing with no review lane is handed off", landing: refused, hubState: "Merging", states: []connector.WorkflowState{{Name: "Merging", Dispatchable: true, Transitions: []string{"Done"}}, {Name: "Done", Terminal: true}}, wantDeferred: true, wantError: "native workflow allows no move from Merging to the landing refusal lane Rework"},
+		{name: "a refusal without a review lane retries in its current lane", landing: refused, hubState: "Merging", states: []connector.WorkflowState{{Name: "Merging", Dispatchable: true, Transitions: []string{"Done"}}, {Name: "Done", Terminal: true}}, wantState: "Merging", wantComment: "was not landed"},
 		{name: "an unreadable workflow is handed off", landing: refused, hubState: "Merging", statesErr: errors.New("hub unavailable"), wantDeferred: true},
 		{name: "a refused lane write is handed off", landing: refused, hubState: "Merging", states: workflow, updateErr: errors.New("stale fencing token"), wantDeferred: true},
 		{name: "no landing keeps the ordinary path", hubState: "Merging", states: workflow, wantContinue: true},
@@ -188,7 +188,7 @@ func TestNativeLandingRunCompletion(t *testing.T) {
 				journey.target.GitHubPullRequest = false
 				journey.execution.target = journey.target
 				hook := filepath.Join(journey.remote, "hooks", "pre-receive")
-				if err := os.WriteFile(hook, []byte("#!/bin/sh\necho 'GH013: Repository rule violations: 3 of 3 required status checks are expected' >&2\nexit 1\n"), 0o700); err != nil {
+				if err := os.WriteFile(hook, []byte("#!/bin/sh\necho 'GH013: Repository rule violations: Changes must be made through a pull request.' >&2\nexit 1\n"), 0o700); err != nil {
 					t.Fatal(err)
 				}
 				result, runErr = journey.run(t)
@@ -366,7 +366,7 @@ func TestNativeLandingRunCompletion(t *testing.T) {
 				if held.RecoveryTarget != "Merging" || held.Recovery.TargetState != "Merging" || metadata["native_version_id"] != journey.target.VersionID || metadata["native_head_sha"] != journey.target.HeadSHA || metadata["human_action"] == nil {
 					t.Fatalf("human hold lost reviewed landing recovery: target=%s recovery=%#v metadata=%#v", held.RecoveryTarget, held.Recovery, metadata)
 				}
-				for _, want := range []string{journey.target.Repository, "main", "Allow the runner to push", "enable GitHub pull request mode"} {
+				for _, want := range []string{journey.target.Repository, "main", "Should this project use pull requests", "direct delivery authorized"} {
 					if !strings.Contains(signal.HumanAction, want) {
 						t.Fatalf("human_action %q lacks %q", signal.HumanAction, want)
 					}
@@ -537,9 +537,7 @@ func TestNativeLandingRunCompletion(t *testing.T) {
 				return
 			}
 			if test.wantDeferred {
-				if test.wantError != "" && (state.deferredCompletions[issue.ID].Availability.Message != test.wantError || strings.Count(logs.String(), "native completion not applied") != 1) {
-					t.Fatalf("handoff error = %q, logs = %s; want one warning for %q", state.deferredCompletions[issue.ID].Availability.Message, logs.String(), test.wantError)
-				}
+
 				if test.updateErr == nil && len(tick.updates) != 0 || len(attempts.completions) != 0 {
 					t.Fatalf("a handed-off landing moved or completed: updates %#v, attempts %#v", tick.updates, attempts.completions)
 				}
@@ -607,8 +605,8 @@ func TestNativeLandingRunCompletion(t *testing.T) {
 					t.Fatalf("conflict files lost from completion: %#v", metadata)
 				}
 			}
-			if test.landing.Path == "merge_resolution_failed" && orch.dispatchMode(t.Context(), &state, retry.Issue) != runpkg.RunModeImplement {
-				t.Fatalf("failed merge resolution did not return to implementation: %#v", retry)
+			if (test.landing.Path == "merge_resolution_failed" || test.landing.Path == "merge_resolution_pending") && orch.dispatchMode(t.Context(), &state, retry.Issue) != runpkg.RunModeImplement {
+				t.Fatalf("merge resolution refusal did not return to implementation: %#v", retry)
 			}
 			if journey != nil && metadata["native_head_sha"] != landingHead {
 				t.Fatalf("protection refusal lost reviewed head: %#v", metadata)
@@ -623,6 +621,31 @@ func TestNativeLandingRunCompletion(t *testing.T) {
 				t.Fatalf("refusal became landing evidence: %#v", metadata)
 			}
 		})
+	}
+}
+
+func TestDirectLandingWaitsForRequiredChecksWithoutAHumanAction(t *testing.T) {
+	t.Parallel()
+	issue := completionTransitionIssue("Merging", "")
+	journey := newNativeLandingJourney(t, issue, "", 0, false, true)
+	journey.target.GitHubPullRequest = false
+	journey.execution.target = journey.target
+	hook := filepath.Join(journey.remote, "hooks", "pre-receive")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\necho 'GH013: 1 of 1 required status checks is expected' >&2\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	result, err := journey.run(t)
+	if err != nil || result.NativeLanding == nil || !result.NativeLanding.Waiting || result.NativeLanding.Landed || result.NativeLanding.RefusalKind != workspace.LandRefusalChecksPending ||
+		!strings.Contains(result.NativeLanding.Refusal, "required status checks") || runpkg.NativeDispositionFromMessage(result.FinalMessage) != nil ||
+		len(journey.execution.recorded) != 0 || nativeLandingGit(t, t.Context(), journey.remote, "rev-parse", "refs/heads/main") != journey.base {
+		t.Fatalf("pending check did not preserve reviewed landing: %#v, %v", result, err)
+	}
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	result, err = journey.run(t)
+	if err != nil || result.NativeLanding == nil || !result.NativeLanding.Landed || result.NativeLanding.HeadSHA != journey.target.HeadSHA || len(journey.execution.recorded) != 1 {
+		t.Fatalf("reviewed version was not delivered after required checks cleared: %#v, %v", result, err)
 	}
 }
 
@@ -992,4 +1015,161 @@ func (*nativeLandingReworkExecution) PrepareSourceIteration(context.Context, tra
 
 func (*nativeLandingReworkExecution) SourceReview(context.Context) (runpkg.NativeChange, error) {
 	return runpkg.NativeChange{}, nil
+}
+
+func TestNativeLandingPendingMergeResolution(t *testing.T) {
+	t.Parallel()
+	head := strings.Repeat("c", 40)
+	base := strings.Repeat("b", 40)
+	workflow := []connector.WorkflowState{
+		{Name: "Rework", Dispatchable: true, Transitions: []string{"Merging"}},
+		{Name: "Merging", Dispatchable: true, Transitions: []string{"Rework", "Done"}},
+		{Name: "Done", Terminal: true},
+	}
+	for _, test := range []struct {
+		name           string
+		retain         bool
+		deferFinish    bool
+		withSupervisor bool
+		reworkExec     bool
+		wantInPlace    bool
+	}{
+		{name: "retained execution and workspace start in-place repair", retain: true, deferFinish: true, withSupervisor: true, reworkExec: true, wantInPlace: true},
+		{name: "fresh merging run without retained execution enters rework", retain: false, deferFinish: false, withSupervisor: true, reworkExec: false, wantInPlace: false},
+		{name: "failed in-place handoff falls back to rework", retain: true, deferFinish: true, withSupervisor: true, reworkExec: false, wantInPlace: false},
+		{name: "missing supervisor falls back to rework", retain: true, deferFinish: true, withSupervisor: false, reworkExec: true, wantInPlace: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := normalizeConfig(Config{
+				ActiveStates:          []string{"Rework", "Merging"},
+				TerminalStates:        []string{"Done"},
+				FailureRetryBaseDelay: time.Minute,
+				MaxRetryBackoff:       5 * time.Minute,
+			})
+			issue := completionTransitionIssue("Merging", "")
+			issue.NativeLandingHeadSHA = head
+			tick := &autoPromoteTickConnector{stateIssues: []connector.Issue{issue}}
+			native := &nativeLandingReasonConnector{nativeWorkflowConnector: &nativeWorkflowConnector{autoPromoteTickConnector: tick, states: workflow}}
+			var supervisor *runpkg.Supervisor
+			if test.withSupervisor {
+				var err error
+				supervisor, err = runpkg.NewSupervisor(FakeRunner{}, runpkg.SupervisorConfig{})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			releases := 0
+			scheduling := &nativeCompletionScheduling{hubSchedulingSource: &hubSchedulingSource{}, release: func() { releases++ }}
+			attempts := &recordingWorkAttemptStore{}
+			orch := &Orchestrator{
+				cfg:                 cfg,
+				connector:           native,
+				scheduling:          scheduling,
+				workAttempts:        attempts,
+				supervisor:          supervisor,
+				runResults:          make(chan runpkg.Completion, 1),
+				modelPermitRequests: make(chan modelPermitRequest),
+			}
+			state := newState(cfg)
+			now := time.Date(2026, time.April, 20, 12, 0, 0, 0, time.UTC)
+			running := Running{
+				Issue:                       issue,
+				Mode:                        runpkg.RunModeMerge,
+				Attempt:                     1,
+				WorkAttemptID:               42,
+				Generation:                  7,
+				CompletionOwnershipReleased: true,
+				StartedAt:                   now.Add(-time.Minute),
+			}
+			state.Running[issue.ID] = running
+			state.Claimed[issue.ID] = Claimed{Issue: issue, ClaimedAt: now.Add(-time.Minute)}
+			lease := tracker.NativeLease{ID: "lease_example", WorkItemID: tracker.NativeWorkItemID(issue.ID), FencingToken: 4}
+			var exec runpkg.Execution
+			if test.reworkExec {
+				exec = &nativeLandingReworkExecution{nativeLandingJourneyExecution: nativeLandingJourneyExecution{recovery: tracker.NativeRecovery{Lease: lease}}}
+			} else if test.retain {
+				exec = &nativeLandingJourneyExecution{recovery: tracker.NativeRecovery{Lease: lease}}
+			}
+			landing := &runpkg.NativeLanding{
+				ChangeID:      "change_example",
+				VersionID:     "version_example",
+				HeadSHA:       head,
+				BaseSHA:       base,
+				Path:          "merge_resolution_pending",
+				RefusalKind:   workspace.LandRefusalConflict,
+				Refusal:       "rebasing the reviewed head conflicts",
+				ConflictFiles: []string{"internal/app/main.go", "internal/app/handler.go"},
+			}
+			event := runpkg.Completion{
+				IssueID:     issue.ID,
+				CompletedAt: now,
+				Request: runpkg.RunRequest{
+					Mode:                 runpkg.RunModeMerge,
+					Issue:                issue,
+					Execution:            exec,
+					RetainItemWorkspace:  test.retain,
+					DeferExecutionFinish: test.deferFinish,
+				},
+				Result: runpkg.RunResult{NativeLanding: landing},
+			}
+
+			if !orch.completeNativeLandingRun(t.Context(), &state, event, running) {
+				t.Fatal("completeNativeLandingRun did not handle merge_resolution_pending")
+			}
+			if test.wantInPlace {
+				next := state.Running[issue.ID]
+				if next.done == nil || releases != 0 || len(state.Retry) != 0 || len(tick.updates) != 0 {
+					t.Fatalf("expected in-place repair, got dispatched=%t releases=%d retries=%d updates=%d", next.done != nil, releases, len(state.Retry), len(tick.updates))
+				}
+				defer next.cancel()
+				completion := <-orch.runResults
+				<-next.done
+				expected := tracker.NativeChangeReference{ChangeID: landing.ChangeID, VersionID: landing.VersionID, HeadSHA: landing.HeadSHA}
+				if completion.Request.Mode != runpkg.RunModeImplement || completion.Request.NativeLandingRework == nil || *completion.Request.NativeLandingRework != expected {
+					t.Fatalf("in-place repair lost source identity: mode=%s rework=%+v", completion.Request.Mode, completion.Request.NativeLandingRework)
+				}
+				return
+			}
+			if len(tick.updates) != 1 || tick.updates[0].state != "Rework" {
+				t.Fatalf("lane updates = %+v, want one transition to Rework", tick.updates)
+			}
+			if releases != 1 || len(state.Claimed) != 0 {
+				t.Fatalf("claim was not released: releases=%d claimed=%d", releases, len(state.Claimed))
+			}
+			retry, ok := state.Retry[issue.ID]
+			if !ok || retry.Issue.State != "Rework" || retry.Issue.NativeLandingHeadSHA != "" {
+				t.Fatalf("retry did not move to Rework without stale landing head: ok=%t retry=%+v", ok, retry)
+			}
+			if mode := orch.dispatchMode(t.Context(), &state, retry.Issue); mode != runpkg.RunModeImplement {
+				t.Fatalf("dispatchMode = %s, want %s", mode, runpkg.RunModeImplement)
+			}
+			for _, want := range []string{"internal/app/main.go", "internal/app/handler.go", shortCommit(base)} {
+				if !strings.Contains(native.reasonDetail, want) {
+					t.Fatalf("reason_detail %q missing %q", native.reasonDetail, want)
+				}
+			}
+			if len(tick.comments) != 1 {
+				t.Fatalf("comments = %+v, want 1", tick.comments)
+			}
+			for _, want := range []string{landing.ChangeID, landing.VersionID, shortCommit(head), shortCommit(base), "internal/app/main.go", "internal/app/handler.go"} {
+				if !strings.Contains(tick.comments[0].body, want) {
+					t.Fatalf("comment %q missing %q", tick.comments[0].body, want)
+				}
+			}
+			if len(attempts.completions) != 1 {
+				t.Fatalf("attempt completions = %d, want 1", len(attempts.completions))
+			}
+			var metadata map[string]any
+			if err := json.Unmarshal([]byte(attempts.completions[0].WorkerMetadataJSON), &metadata); err != nil {
+				t.Fatal(err)
+			}
+			if metadata["native_change_id"] != landing.ChangeID || metadata["native_version_id"] != landing.VersionID || metadata["native_head_sha"] != head || metadata["native_base_sha"] != base || metadata["native_landing_refusal"] != workspace.LandRefusalConflict {
+				t.Fatalf("attempt metadata lost landing context: %#v", metadata)
+			}
+			if !reflect.DeepEqual(metadata["native_conflict_files"], []any{"internal/app/main.go", "internal/app/handler.go"}) {
+				t.Fatalf("attempt metadata lost conflict files: %#v", metadata["native_conflict_files"])
+			}
+		})
+	}
 }

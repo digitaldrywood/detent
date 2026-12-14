@@ -219,6 +219,15 @@ func (s *session) ObserveConfiguration(ctx context.Context, arg ConfigurationObs
 		return ConfigurationProject{}, accessstore.ErrDenied
 	}
 	row, err := s.queries.ObserveConfigurationProject(ctx, arg)
+	if errors.Is(err, pgx.ErrNoRows) {
+		current, readErr := s.ConfigurationProject(ctx, arg.RunnerID, arg.ProjectID)
+		if readErr == nil && current.ConfigRevision == arg.ConfigRevision && current.PolicyID == arg.PolicyID && current.ObservedAt != nil && current.ObservedAt.After(*arg.ObservedAt) {
+			return current, nil
+		}
+		if readErr != nil && !errors.Is(readErr, corestore.ErrNotFound) {
+			return ConfigurationProject{}, readErr
+		}
+	}
 	return row, updated(ctx, err)
 }
 
@@ -308,4 +317,10 @@ func (s *session) RestoreConfiguration(ctx context.Context, row ConfigurationPro
 	}
 
 	return nil
+}
+
+func (s *session) RunnerHasPendingConfigurationCommand(ctx context.Context, runner string) (bool, error) {
+	var pending bool
+	err := s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM runner_project_configurations WHERE organization_id=$1 AND runner_id=$2 AND request_status='pending')`, s.organization, runner).Scan(&pending)
+	return pending, mapError(ctx, err)
 }

@@ -3,6 +3,7 @@ package runnerenroll
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 
@@ -13,6 +14,47 @@ import (
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+func TestRunnerEnrollmentDisplayName(t *testing.T) {
+	t.Parallel()
+	for _, f := range enrollmentFixtures(t) {
+		for _, test := range []struct {
+			name, input, want string
+			status            int
+		}{
+			{"hostname fallback", "", "example-host", http.StatusCreated},
+			{"trimmed", "  Build host  ", "Build host", http.StatusCreated},
+			{"control character", "Build\thost", "", http.StatusUnprocessableEntity},
+			{"over byte limit", strings.Repeat("é", 101), "", http.StatusUnprocessableEntity},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				r := prepareRunner(t, f, runnerauth.Read, runnerauth.Heartbeat)
+				r.redemption.DisplayName = test.input
+				_, err := f.service.Redeem(t.Context(), f.project.OrganizationID, r.enrollment.Token, r.redemption)
+				requireStatus(t, err, http.StatusCreated, test.status)
+				if test.status != http.StatusCreated {
+					return
+				}
+				if err := f.repository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+					identity, err := reader.RunnerIdentity(t.Context(), r.binding.RunnerID)
+					if err != nil {
+						return err
+					}
+					machine, err := reader.Machine(t.Context(), string(r.binding.MachineID))
+					if err != nil {
+						return err
+					}
+					if identity.DisplayName != test.want || machine.DisplayName != test.want {
+						t.Errorf("stored runner name = %q, machine name = %q, want %q", identity.DisplayName, machine.DisplayName, test.want)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	}
+}
 
 func TestRunnerEnrollmentSingleRedemption(t *testing.T) {
 	t.Parallel()

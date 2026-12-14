@@ -136,7 +136,8 @@ func runnerIdentityMatchesHeldLease(identity runnerstore.Identity, organization 
 }
 
 func (s *Service) validateRunnerLeaseTenant(ctx context.Context, scope hubscope.NativeScope, leaseID tracker.LeaseID, fencing tracker.FencingToken) (runnerauth.Runner, error) {
-	return s.runnerRoutingDeps().ValidateRunnerLeaseTenant(ctx, scope, leaseID, fencing)
+	validated, err := s.runnerRoutingDeps().ValidateRunnerLeaseTenant(ctx, scope, leaseID, fencing)
+	return validated.Runner, err
 }
 
 func (s *Service) checkLegacyLeaseSelector(ctx context.Context, scope hubscope.NativeScope, leaseID tracker.LeaseID) error {
@@ -148,6 +149,13 @@ func (s *Service) runnerNotifyDispatch() func(tracker.OrganizationID) {
 		return nil
 	}
 	return func(org tracker.OrganizationID) { s.notifications.notify(claimapi.DispatchNotificationKey(org)) }
+}
+
+func (s *Service) runnerNotifyDispatchKey() func(string) {
+	if s.notifications == nil {
+		return nil
+	}
+	return s.notifications.notify
 }
 
 func (s *Service) signalNativeDispatch(scope hubscope.NativeScope) {
@@ -585,26 +593,25 @@ func isProviderWait(err error) bool {
 
 func (s *Service) runnerClaimDeps() claimapi.Deps {
 	return claimapi.Deps{
-		Repository:                       s.config.TenantRepository,
-		Now:                              s.config.Clock,
-		Details:                          s.RunDetailStore,
-		AuthorizeAccess:                  s.AuthorizeAccessScope,
-		Logger:                           s.config.Logger,
-		RunEventsEnabled:                 func() bool { return s.config.NativeRunEvents != nil },
-		ReadRecoveryIntent:               s.readClaimRecoveryIntent,
-		PrepareRecoveryWrite:             s.prepareNativeClaimRecoveryWrite,
-		DetailsFor:                       s.runDetailStoreFor,
-		PrepareCancellation:              s.prepareRunnerClaimCancellation,
-		EvaluateContract:                 evaluateRunnerClaimContract,
-		ErrPlacementSnapshotRequired:     errClaimPlacementSnapshotRequired,
-		ValidateRunnerVersion:            func(version string) error { return runnerVersionError(minimumRunnerVersion(s.config.Version), version) },
-		PlansEnabled:                     func() bool { return s.database.plansService().Plans() != nil },
-		Entitlement:                      s.runnerUsageEntitlement,
-		WorkspaceOptions:                 s.runnerWorkspaceClaimOptions,
-		WorkspaceClaimable:               runnerWorkspaceClaimable,
-		AnsweredExclusion:                s.nativeClaimAnsweredExclusion,
+		Repository:                   s.config.TenantRepository,
+		Now:                          s.config.Clock,
+		Details:                      s.RunDetailStore,
+		AuthorizeAccess:              s.AuthorizeAccessScope,
+		Logger:                       s.config.Logger,
+		RunEventsEnabled:             func() bool { return s.config.NativeRunEvents != nil },
+		ReadRecoveryIntent:           s.readClaimRecoveryIntent,
+		PrepareRecoveryWrite:         s.prepareNativeClaimRecoveryWrite,
+		DetailsFor:                   s.runDetailStoreFor,
+		PrepareCancellation:          s.prepareRunnerClaimCancellation,
+		EvaluateContract:             evaluateRunnerClaimContract,
+		ErrPlacementSnapshotRequired: errClaimPlacementSnapshotRequired,
+		ValidateRunnerVersion:        func(version string) error { return runnerVersionError(minimumRunnerVersion(s.config.Version), version) },
+		PlansEnabled:                 func() bool { return s.database.plansService().Plans() != nil },
+		Entitlement:                  s.runnerUsageEntitlement,
+		WorkspaceOptions:             s.runnerWorkspaceClaimOptions,
+		WorkspaceClaimable:           runnerWorkspaceClaimable,
+
 		CurrentChangeDetail:              s.nativeClaimCurrentChangeDetail,
-		ReadCheckpoint:                   s.readNativeAttemptCheckpointTenant,
 		ReadPlacementSnapshot:            s.ReadPlacementSnapshot,
 		IssueResponse:                    s.nativeIssueResponse,
 		ProjectModel:                     s.projectRecordModel,
@@ -628,7 +635,6 @@ type nativeClaimCandidateScan struct {
 	plans    []hubrecords.NativeClaimPlan
 	replay   *hubrecords.NativeClaimPlan
 	pageNext claimstore.CandidateCursor
-	cursor   claimstore.SelectionCursor
 }
 
 func (s *Service) claimNativeIssueTenant(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, ttl time.Duration) (leasestore.Lease, error) {
@@ -637,7 +643,7 @@ func (s *Service) claimNativeIssueTenant(ctx context.Context, scope hubscope.Nat
 
 func (s *Service) readNativeClaimCandidates(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, now time.Time) (nativeClaimCandidateScan, error) {
 	scan, err := s.runnerClaimDeps().ReadNativeClaimCandidates(ctx, scope, request, now)
-	return nativeClaimCandidateScan{plans: scan.Plans, replay: scan.Replay, pageNext: scan.PageNext, cursor: scan.Cursor}, err
+	return nativeClaimCandidateScan{plans: scan.Plans, replay: scan.Replay, pageNext: scan.PageNext}, err
 }
 
 func (s *Service) previewBodyRead(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeWorkItemID, revision tracker.Revision, changeID, versionID, body string) (*tracker.NativeRecoveryBodyRead, error) {
@@ -658,14 +664,6 @@ func (s *Service) claimNativeIssueTenantWithPlan(ctx context.Context, scope hubs
 
 func (s *Service) writeNativeClaimCommand(ctx context.Context, scope hubscope.NativeScope, write func(context.Context, tenantstore.Writer) error) error {
 	return s.runnerClaimDeps().WriteNativeClaimCommand(ctx, scope, write)
-}
-
-func (s *Service) persistNativeClaimCursor(ctx context.Context, scope hubscope.NativeScope, cursor claimstore.SelectionCursor) error {
-	return s.runnerClaimDeps().PersistNativeClaimCursor(ctx, scope, cursor)
-}
-
-func claimCandidateCursor(candidate claimstore.Candidate) claimstore.CandidateCursor {
-	return claimapi.ClaimCandidateCursor(candidate)
 }
 
 func (s *Service) readNativeClaimPlan(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, now time.Time) (hubrecords.NativeClaimPlan, error) {
@@ -727,8 +725,6 @@ func readNativeClaimChangeFacts(ctx context.Context, r tenantstore.Reader, scope
 func (s *Service) prepareNativeClaimLegacyAuditFacts(ctx context.Context, scope hubscope.NativeScope, plans []hubrecords.NativeClaimPlan) error {
 	return s.runnerClaimDeps().PrepareNativeClaimLegacyAuditFacts(ctx, scope, plans)
 }
-
-const claimSourceClassificationLimit = claimapi.ClaimSourceClassificationLimit
 
 var ErrNoClaimableWork = claimapi.ErrNoClaimableWork
 
@@ -1061,6 +1057,7 @@ func (s *Service) runnerClaimHTTPDeps() claimapi.HTTPDeps {
 		InvalidRequest:    s.InvalidAPIRequest,
 		AuthorizeAccess:   s.AuthorizeAccessScope,
 		NotifyDispatch:    s.runnerNotifyDispatch(),
+		NotifyDispatchKey: s.runnerNotifyDispatchKey(),
 		TTL:               apiTTL,
 		Claim:             s.claimNativeIssueTenant,
 		PreviewCandidates: s.previewProviderCandidatesTenant,
@@ -1116,7 +1113,6 @@ func (s *Service) runnerAdmissionDeps() claimapi.AdmissionDeps {
 		Details:                s.RunDetailStore,
 		AuthorizeAccess:        s.AuthorizeAccessScope,
 		DetailsFor:             s.runDetailStoreFor,
-		ReadCheckpoint:         s.readNativeAttemptCheckpointTenant,
 		AnsweredExclusion:      s.nativeClaimAnsweredExclusion,
 		IssueResponse:          s.nativeIssueResponse,
 		ReadReleaseDelivery:    readReleaseDeliveryContractFacts,

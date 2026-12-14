@@ -38,8 +38,13 @@ func (s *Service) oauthRegistration(ctx context.Context, id string) (_ oauth.Reg
 	if len(registration.RedirectURIs) > 0 {
 		return registration, nil
 	}
-	err = s.openOAuth("oauth-client", sealed, &registration)
-	return registration, err
+	if err := s.openOAuth("oauth-client", sealed, &registration); err != nil {
+		return registration, err
+	}
+	if registration.Name == "" && registration.RunnerName != "" {
+		registration.Name = oauth.RunnerClientName(registration.RunnerName)
+	}
+	return registration, nil
 }
 
 func insertOAuthRedirectURIs(ctx context.Context, tx *entryTransaction, id string, uris []string) error {

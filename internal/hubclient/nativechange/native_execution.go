@@ -53,6 +53,7 @@ type nativeExecution struct {
 	workers           []func(context.Context) error
 	workerLauncher    func(context.Context, runner.RunRequest) (runner.RunResult, error)
 	reasonGenerator   runner.DependencyReasonGenerator
+	reasonRefreshWG   sync.WaitGroup
 	diagnostic        runnerauth.DiagnosticAttempt
 	diagnosticMu      sync.Mutex
 	reconnecting      bool
@@ -108,13 +109,17 @@ type nativeExecution struct {
 	runtimePublishedAt       time.Time
 	// repository is the https URL of the checkout's origin, which a published
 	// version names; empty when the remote cannot be named that way.
-	repository      string
-	changeSource    func(context.Context, string, string) (tracker.ChangeSourceCapture, error)
-	retainedSource  *tracker.ChangeSourceCapture
-	sourceRequired  bool
-	recoveredSource *tracker.NativeChangeReference
-	mergeResolution bool
-	releaseDelivery *tracker.ReleaseDeliveryStatus
+	repository            string
+	changeSource          func(context.Context, string, string) (tracker.ChangeSourceCapture, error)
+	retainedSource        *tracker.ChangeSourceCapture
+	sourceRequired        bool
+	recoveredSource       *tracker.NativeChangeReference
+	pendingVersionPublish *checkpoint.PendingVersionPublish
+	lastVersionPublish    *checkpoint.PendingVersionPublish
+	publicationGeneration int64
+	mergeResolution       bool
+	releaseDelivery       *tracker.ReleaseDeliveryStatus
+	deadlineSnapshot      atomic.Pointer[finalizationDeadlineSnapshot]
 
 	workerLaunchMu      sync.Mutex
 	worker              *tracker.NativeAttemptWorker
@@ -160,6 +165,17 @@ func (e *nativeExecution) hasWorkers() bool {
 
 func (e *nativeExecution) CloseWorkers(ctx context.Context) error {
 	defer e.scheduler.cleanupNativeClaim(context.WithoutCancel(ctx), string(e.claim.lease.WorkItemID), e.claim.lease.FencingToken)
+	err := e.closeWorkersOnly(ctx)
+	e.mu.Lock()
+	waitReason := e.reasonGenerator != nil
+	e.mu.Unlock()
+	if waitReason {
+		e.reasonRefreshWG.Wait()
+	}
+	return err
+}
+
+func (e *nativeExecution) closeWorkersOnly(ctx context.Context) error {
 	e.workerCloseMu.Lock()
 	defer e.workerCloseMu.Unlock()
 	e.workerMu.Lock()
@@ -696,9 +712,6 @@ func (e *nativeExecution) PrepareFinish(ctx context.Context, outcome, finalMessa
 			e.preparedPublisher.Store(true)
 		}
 		e.mu.Unlock()
-		if err == nil {
-			e.refreshReasons(ctx, false)
-		}
 	}()
 	done := e.diagnosticOperation("native.prepare_finish")
 	defer func() { done(err) }()
@@ -710,6 +723,7 @@ func (e *nativeExecution) PrepareFinish(ctx context.Context, outcome, finalMessa
 		e.preparedAt = e.scheduler.now()
 	}
 	e.preparedOutcome = outcome
+	e.syncDeadlineSnapshotLocked()
 	e.preparedMessage = finalMessage
 	if len(e.preparedMessage) > 64<<10 {
 		e.preparedMessage = e.preparedMessage[:64<<10]
@@ -728,9 +742,6 @@ func (e *nativeExecution) PrepareFinish(ctx context.Context, outcome, finalMessa
 	}
 	if outcome == "succeeded" && e.data.Runtime != nil && e.data.Runtime.Landing != nil && e.data.Runtime.Landing.Waiting {
 		e.preparedDisposition = &tracker.NativeDisposition{Status: "in_progress"}
-	}
-	if e.change != nil {
-		e.applySecurityAuditHumanAction(e.change.SecurityAudit)
 	}
 	if err := e.prepareFinish(ctx, outcome); err != nil {
 		err = e.executionError(ctx, err)
@@ -894,10 +905,15 @@ func (e *nativeExecution) Finish(ctx context.Context, outcome string) error {
 	previous := e.data.Outcome
 	err := e.finish(ctx, outcome)
 	e.observeCompletionOutage(err)
-	refresh := previous == "" && e.data.Outcome != ""
+	e.syncDeadlineSnapshotLocked()
+	var generate runner.DependencyReasonGenerator
+	if previous == "" && e.data.Outcome != "" && e.reasonGenerator != nil {
+		generate = e.reasonGenerator
+		e.reasonRefreshWG.Add(1)
+	}
 	e.mu.Unlock()
-	if refresh {
-		e.refreshReasons(ctx, true)
+	if generate != nil {
+		e.startReasonRefresh(ctx, generate, true)
 	}
 	return err
 }
@@ -978,6 +994,7 @@ func (e *nativeExecution) observeCompletionOutage(err error) {
 	if nativeTransportUnavailable(err) && e.completionOutageDeadline.IsZero() {
 		e.completionOutageDeadline = e.scheduler.now().Add(e.scheduler.leaseTTL)
 	}
+	e.syncDeadlineSnapshotLocked()
 }
 
 func (e *nativeExecution) finalizationFailure(err error) *tracker.NativeTerminalFailure {
@@ -1014,7 +1031,7 @@ func (e *nativeExecution) finalizationFailure(err error) *tracker.NativeTerminal
 	return &public
 }
 
-const terminalWorkerCloseTimeout = 10 * time.Second
+const terminalWorkerCloseTimeout = 30 * time.Second
 
 func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (err error) {
 	defer func() {
@@ -1029,7 +1046,9 @@ func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (er
 		localAttemptStarted = e.diagnostic.LocalAttemptID > 0 && e.diagnostic.Generation > 0
 		e.diagnosticMu.Unlock()
 	}
-	if e.preparedOutcome == "" && e.data.Outcome == "" && (e.data.Identity == nil && localAttemptStarted || e.data.Identity != nil && (reason == "dispatch_deferred" || reason == "provider_capacity_unavailable")) {
+	preProviderRelease := e.data.Identity == nil && localAttemptStarted || e.data.Identity != nil && (reason == "dispatch_deferred" || reason == "provider_capacity_unavailable")
+	terminalReleaseWithoutOutcome := e.data.Identity != nil && (reason == "orchestrator_release" || reason == runner.FinalStateOperatorStopped) && e.claimActive()
+	if e.preparedOutcome == "" && e.data.Outcome == "" && (preProviderRelease || terminalReleaseWithoutOutcome) {
 		e.preparedOutcome = "cancelled"
 		if e.data.Runtime != nil {
 			observation := *e.data.Runtime
@@ -1039,7 +1058,11 @@ func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (er
 			e.data.Runtime = &observation
 		}
 		if e.preparedFailure == nil {
-			failure := (tracker.NativeTerminalFailure{ErrorClass: "lease_released", Stage: "pre_provider", ObservedAt: e.scheduler.now().UTC(), Error: "attempt cancelled before provider start; release reason: " + reason}).Public()
+			stage, msg := "pre_provider", "attempt cancelled before provider start; release reason: "+reason
+			if !preProviderRelease {
+				stage, msg = "lease_release", "attempt cancelled on lease release without terminal outcome; release reason: "+reason
+			}
+			failure := (tracker.NativeTerminalFailure{ErrorClass: "lease_released", Stage: stage, ObservedAt: e.scheduler.now().UTC(), Error: msg}).Public()
 			e.preparedFailure = &failure
 		}
 	}
@@ -1129,13 +1152,18 @@ func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (er
 	}
 	if rejection == nil && releasedAttempt == nil {
 		if err := e.publishAcceptedNoChangeVerdict(finishCtx); err != nil {
-			return err
+			if errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
+				return err
+			}
+			slog.Default().Warn("no-change round evidence publication unavailable", "work_item", e.claim.lease.WorkItemID, "error", err)
 		}
 	}
 	if !closeBeforeFinish {
 		if err := closeWorkers(); err != nil {
 			return err
 		}
+	} else {
+		e.reasonRefreshWG.Wait()
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -1163,7 +1191,7 @@ func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (er
 	completedSource := data.Disposition != nil && data.Disposition.Status == "complete" && finalization != nil &&
 		finalization.Settled && finalization.Changed && finalization.ChangeID != "" && finalization.VersionID != "" && finalization.HeadSHA != "" &&
 		finalization.VersionError == "" && finalization.Error == ""
-	retain := reason != runner.FinalStateOperatorStopped && reason != "completed" && data.Identity != nil && rejection == nil && e.scheduler.client.Enrolled() && (data.Outcome == "" || data.Outcome == "interrupted" && !completedSource)
+	retain := reason == "interrupted" && data.Identity != nil && rejection == nil && e.scheduler.client.Enrolled() && (data.Outcome == "" || data.Outcome == "interrupted" && !completedSource)
 	if !retain {
 		var refusal *tracker.NativePreStartRefusal
 		if data.Sequence == 0 && data.Identity == nil && releasedAttempt == nil {

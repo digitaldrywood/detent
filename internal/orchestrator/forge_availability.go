@@ -738,7 +738,6 @@ func (o *Orchestrator) completeForgeAvailabilityRecovery(state *State, host stri
 	}
 	delete(state.ForgeUnavailable, host)
 	releaseForgeUnavailableRetries(state, host, recoveredAt)
-	o.activateDispatchRecovery(state, dispatchRecoveryForgeUnavailable, forgeUnavailableStatusMessage(condition), recoveredAt, "")
 	recordStateEvent(state, telemetry.ActivityEvent{
 		At:      recoveredAt.UTC(),
 		Event:   "forge_availability_recovered",
@@ -810,7 +809,6 @@ func (o *Orchestrator) clearForgeAvailability(state *State, host string, cleared
 		condition.NextProbeAt = time.Time{}
 		delete(state.ForgeUnavailable, key)
 		releaseForgeUnavailableRetries(state, forgeavailability.NormalizeHost(condition.Host), clearedAt)
-		o.activateDispatchRecovery(state, dispatchRecoveryForgeUnavailable, forgeUnavailableStatusMessage(condition), clearedAt, "")
 		cleared = append(cleared, condition)
 	}
 	return cleared

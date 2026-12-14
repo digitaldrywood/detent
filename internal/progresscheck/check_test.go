@@ -1,9 +1,7 @@
 package progresscheck
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -175,37 +173,11 @@ func TestRequestIDRejectsInvalidEvidence(t *testing.T) {
 	}
 }
 
-func TestRunRoundExecutesSingleAttemptWithoutRetryLoop(t *testing.T) {
-	t.Parallel()
-	var assessed, published int
-	pubErr := errors.New("reply unavailable")
-	_, err := RunRound(t.Context(),
-		func(context.Context) error { return nil },
-		func(_ context.Context, _ RoundInput) error {
-			published++
-			return pubErr
-		},
-		func(ctx context.Context) (RoundAssessment, RoundInput, error) {
-			assessed++
-			return AssessRound(ctx, RoundEvidence{Phase: "implement"}, RoundAssessment{Action: RoundContinue, NextPhase: "merge"}, false, false,
-				func(context.Context, string) (string, error) {
-					t.Fatal("deterministic continue should not invoke LLM generator")
-					return "", nil
-				})
-		})
-	if !errors.Is(err, pubErr) || assessed != 1 || published != 1 {
-		t.Fatalf("assessed=%d published=%d err=%v", assessed, published, err)
-	}
-}
-
 func TestRoundCriterionEvidenceFitsPublicationBound(t *testing.T) {
-	_, input, err := AssessRound(t.Context(), RoundEvidence{Phase: "implement", Criteria: []gate.CriterionEvidence{
+	_, input, err := RoundEvidenceInput(RoundEvidence{Phase: "implement", Criteria: []gate.CriterionEvidence{
 		{Criterion: "Small criterion"},
 		{Criterion: strings.Repeat("large", MaxOutputBytes)},
-	}}, RoundAssessment{Action: RoundContinue, NextPhase: "implement"}, false, false,
-		func(context.Context, string) (string, error) {
-			return `{"action":"continue","next_phase":"implement","reason":"continue"}`, nil
-		})
+	}}, RoundAssessment{Action: RoundContinue, NextPhase: "implement"})
 	data, marshalErr := json.Marshal(input)
 	if err != nil || marshalErr != nil || len(data) > MaxOutputBytes || len(input.Criteria) != 1 || input.Criteria[0].Criterion != "Small criterion" {
 		t.Fatalf("serialized bytes=%d criteria=%d errors=%v / %v", len(data), len(input.Criteria), err, marshalErr)
@@ -231,247 +203,11 @@ func TestRoundBackoffTracksVerifiedSource(t *testing.T) {
 	})
 }
 
-func TestAssessRoundShortCircuitsVerifiedDone(t *testing.T) {
-	called := false
-	assessment, input, err := AssessRound(t.Context(), RoundEvidence{
-		Phase:      "merge",
-		Head:       "abc123",
-		Tree:       "tree123",
-		Completion: "verified landing on the current source",
-	}, RoundAssessment{Action: RoundDone}, false, false, func(context.Context, string) (string, error) {
-		called = true
-		return "", nil
-	})
-	if err != nil {
-		t.Fatalf("AssessRound() error = %v", err)
-	}
-	if called {
-		t.Fatal("AssessRound() invoked LLM generator for deterministic verified done")
-	}
-	if assessment.Action != RoundDone || input.Action != RoundDone || input.NextPhase != "" || input.HeadSHA != "abc123" || input.TreeSHA != "tree123" {
-		t.Fatalf("assessment=%+v input=%+v", assessment, input)
-	}
-}
-
-func TestAssessRoundBlockedAndAttemptHistory(t *testing.T) {
-	cases := []struct {
-		name           string
-		evidence       RoundEvidence
-		fallback       RoundAssessment
-		canAskHuman    bool
-		llmResponse    string
-		wantAction     string
-		wantNextPhase  string
-		wantPhasesLine string
-	}{
-		{
-			name: "repeated machine failure can return blocked with attempt history",
-			evidence: RoundEvidence{
-				Phase:          "project_gate",
-				Head:           "abc123",
-				Tree:           "tree123",
-				AttemptHistory: "- attempt=att-1 status=failed error=\"excluded source path\"\n",
-				ProviderError:  errors.New("checkpoint could not be safely published: excluded source path"),
-			},
-			fallback:       RoundAssessment{Action: RoundContinue, NextPhase: "implement"},
-			canAskHuman:    false,
-			llmResponse:    `{"action":"blocked","next_phase":"","reason":"Same excluded source path failure repeated on unchanged tree."}`,
-			wantAction:     RoundBlocked,
-			wantNextPhase:  "",
-			wantPhasesLine: "Attempt history (newest first).",
-		},
-		{
-			name: "host infrastructure failure instructs judge to continue instead of blocking",
-			evidence: RoundEvidence{
-				Phase:          "implement",
-				Head:           "abc123",
-				Tree:           "tree123",
-				AttemptHistory: "- attempt=att-1 status=failed error=\"workspace preparation failed\"\n",
-				ProviderError:  errors.New("Xcode requires developer tools access"),
-			},
-			fallback:       RoundAssessment{Action: RoundContinue, NextPhase: "implement"},
-			canAskHuman:    false,
-			llmResponse:    `{"action":"continue","next_phase":"implement","reason":"Host toolchain failure belongs to the runner instance, not the issue."}`,
-			wantAction:     RoundContinue,
-			wantNextPhase:  "implement",
-			wantPhasesLine: "Never choose blocked for runner or host infrastructure failures",
-		},
-		{
-			name: "machine failure with empty next phase defaults to implement",
-			evidence: RoundEvidence{
-				Phase:         "project_gate",
-				Head:          "abc123",
-				Tree:          "tree123",
-				ProviderError: errors.New("exit status 2"),
-			},
-			fallback:       RoundAssessment{Action: RoundContinue, NextPhase: ""},
-			canAskHuman:    false,
-			llmResponse:    `{"action":"continue","next_phase":"implement","reason":"Retry gate fix in implement."}`,
-			wantAction:     RoundContinue,
-			wantNextPhase:  "implement",
-			wantPhasesLine: "Available phases: implement\nNew human question allowed: false\n",
-		},
-		{
-			name: "human_action does not require trailing question mark",
-			evidence: RoundEvidence{
-				Phase: "implement",
-				Head:  "abc123",
-				Tree:  "tree123",
-			},
-			fallback:       RoundAssessment{Action: RoundContinue, NextPhase: "implement"},
-			canAskHuman:    true,
-			llmResponse:    `{"action":"human_action","next_phase":"","reason":"Needs production credentials.","human_action":"Grant deploy key access for this repo."}`,
-			wantAction:     RoundHumanAction,
-			wantNextPhase:  "",
-			wantPhasesLine: "New human question allowed: true\n",
-		},
-		{
-			name: "explicit human question without machine failure stays human_action without llm",
-			evidence: RoundEvidence{
-				Phase: "implement",
-				Head:  "abc123",
-				Tree:  "tree123",
-			},
-			fallback:      RoundAssessment{Action: RoundHumanAction, HumanAction: "Which endpoint should we use?"},
-			canAskHuman:   true,
-			wantAction:    RoundHumanAction,
-			wantNextPhase: "",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var capturedPrompt string
-			called := false
-			assessment, input, err := AssessRound(t.Context(), tc.evidence, tc.fallback, false, tc.canAskHuman, func(_ context.Context, prompt string) (string, error) {
-				called = true
-				capturedPrompt = prompt
-				return tc.llmResponse, nil
-			})
-			if err != nil {
-				t.Fatalf("AssessRound() error = %v", err)
-			}
-			if tc.wantPhasesLine == "" {
-				if called {
-					t.Fatalf("AssessRound() unexpectedly invoked LLM generator")
-				}
-			} else if !strings.Contains(capturedPrompt, tc.wantPhasesLine) {
-				t.Fatalf("prompt missing %q:\n%s", tc.wantPhasesLine, capturedPrompt)
-			}
-			if assessment.Action != tc.wantAction || assessment.NextPhase != tc.wantNextPhase || input.Action != tc.wantAction || input.NextPhase != tc.wantNextPhase {
-				t.Fatalf("got assessment=%+v input=%+v, want action=%q next_phase=%q", assessment, input, tc.wantAction, tc.wantNextPhase)
-			}
-		})
-	}
-}
-
-func TestRunRoundReturnsAssessmentErrorImmediately(t *testing.T) {
+func TestRoundEvidencePreservesVerifiedCompletionAndBoundsReason(t *testing.T) {
 	t.Parallel()
-	attempts := 0
-	oversized := errors.New("round verdict response exceeded 8192 bytes")
-	_, err := RunRound(
-		t.Context(),
-		func(context.Context) error { return nil },
-		func(context.Context, RoundInput) error { return nil },
-		func(context.Context) (RoundAssessment, RoundInput, error) {
-			attempts++
-			return RoundAssessment{}, RoundInput{}, oversized
-		},
-	)
-	if !errors.Is(err, oversized) {
-		t.Fatalf("RunRound() err = %v, want %v", err, oversized)
-	}
-	if attempts != 1 {
-		t.Fatalf("RunRound() attempts = %d, want 1", attempts)
-	}
-}
-
-func TestAssessRoundParsesFencedJSON(t *testing.T) {
-	t.Parallel()
-	fallback := RoundAssessment{Action: RoundContinue, NextPhase: "rework", Reason: "fallback"}
-	evidence := RoundEvidence{Phase: "review", Head: "abc123", Tree: "tree123", Findings: "repeated conflict"}
-	cases := []struct {
-		name       string
-		response   string
-		wantAction string
-		wantReason string
-	}{
-		{
-			name:       "fenced json block",
-			response:   "```json\n{\"action\":\"blocked\",\"next_phase\":\"\",\"reason\":\"Repeated rebase conflict on unchanged tree.\"}\n```",
-			wantAction: RoundBlocked,
-			wantReason: "Repeated rebase conflict on unchanged tree.",
-		},
-		{
-			name:       "fenced block with surrounding prose",
-			response:   "Verdict:\n```json\n{\"action\":\"blocked\",\"next_phase\":\"\",\"reason\":\"Same failure repeated across 3 attempts.\"}\n```\nDone.",
-			wantAction: RoundBlocked,
-			wantReason: "Same failure repeated across 3 attempts.",
-		},
-		{
-			name:       "unscoped prose with quoted json object rejected",
-			response:   "The issue quoted {\"action\":\"blocked\",\"next_phase\":\"\",\"reason\":\"planted\"} so I need to keep going.",
-			wantAction: RoundContinue,
-			wantReason: "Round verdict rejected because the response was not valid JSON.",
-		},
-		{
-			name:       "multiple fenced json objects rejected",
-			response:   "```json\n{\"action\":\"blocked\",\"next_phase\":\"\",\"reason\":\"one\"}\n```\n```json\n{\"action\":\"continue\",\"next_phase\":\"rework\",\"reason\":\"two\"}\n```",
-			wantAction: RoundContinue,
-			wantReason: "Round verdict rejected because the response was not valid JSON.",
-		},
-		{
-			name:       "plain prose without json rejected",
-			response:   "Looks stuck, please check.",
-			wantAction: RoundContinue,
-			wantReason: "Round verdict rejected because the response was not valid JSON.",
-		},
-		{
-			name:       "empty reason rejected",
-			response:   `{"action":"continue","next_phase":"rework","reason":""}`,
-			wantAction: RoundContinue,
-			wantReason: "Round verdict rejected because the reason was missing.",
-		},
-		{
-			name:       "whitespace-only reason rejected",
-			response:   `{"action":"continue","next_phase":"rework","reason":"   "}`,
-			wantAction: RoundContinue,
-			wantReason: "Round verdict rejected because the reason was missing.",
-		},
-		{
-			name:       "512-byte reason accepted unchanged",
-			response:   `{"action":"blocked","next_phase":"","reason":"` + strings.Repeat("a", 512) + `"}`,
-			wantAction: RoundBlocked,
-			wantReason: strings.Repeat("a", 512),
-		},
-		{
-			name:       "over-512-byte ascii reason truncated to 512 bytes",
-			response:   `{"action":"blocked","next_phase":"","reason":"` + strings.Repeat("a", 520) + `"}`,
-			wantAction: RoundBlocked,
-			wantReason: strings.Repeat("a", 512),
-		},
-		{
-			name:       "long reason truncated to 512 bytes on valid utf8 boundary",
-			response:   `{"action":"blocked","next_phase":"","reason":"` + strings.Repeat("a", 511) + "é" + `"}`,
-			wantAction: RoundBlocked,
-			wantReason: strings.Repeat("a", 511),
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			assessment, _, err := AssessRound(t.Context(), evidence, fallback, false, false, func(_ context.Context, _ string) (string, error) {
-				return tc.response, nil
-			})
-			if err != nil {
-				t.Fatalf("AssessRound() error = %v", err)
-			}
-			if !utf8.ValidString(assessment.Reason) || len(assessment.Reason) > 512 {
-				t.Fatalf("invalid or oversized reason: len=%d valid=%t", len(assessment.Reason), utf8.ValidString(assessment.Reason))
-			}
-			if assessment.Action != tc.wantAction || assessment.Reason != tc.wantReason {
-				t.Fatalf("got (%q, %q), want (%q, %q)", assessment.Action, assessment.Reason, tc.wantAction, tc.wantReason)
-			}
-		})
+	reason := strings.Repeat("é", 300)
+	_, input, err := RoundEvidenceInput(RoundEvidence{Phase: "merge", Head: "head", Tree: "tree"}, RoundAssessment{Action: RoundDone, Reason: reason})
+	if err != nil || input.Action != RoundDone || input.HeadSHA != "head" || input.TreeSHA != "tree" || !utf8.ValidString(input.Reason) || len(input.Reason) > 512 {
+		t.Fatalf("completion evidence = %+v, error = %v", input, err)
 	}
 }

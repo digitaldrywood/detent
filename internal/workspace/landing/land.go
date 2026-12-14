@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/forgeavailability"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace/gitdiff"
@@ -146,12 +147,16 @@ type LandResult struct {
 
 // Landing refusal kinds, each a reason a person acts on.
 const (
-	LandRefusalHeadMoved   = "head_moved"
-	LandRefusalMissingHead = "missing_head"
-	LandRefusalConflict    = "conflict"
-	LandRefusalNothing     = "nothing_to_land"
-	LandRefusalProtected   = "base_protected"
-	LandRefusalBaseMoved   = "base_moved"
+	LandRefusalHeadMoved     = "head_moved"
+	LandRefusalMissingHead   = "missing_head"
+	LandRefusalConflict      = "conflict"
+	LandRefusalNothing       = "nothing_to_land"
+	LandRefusalProtected     = "base_protected"
+	LandRefusalBaseMoved     = "base_moved"
+	LandRefusalChecksPending = "checks_pending"
+	LandRefusalChecksFailed  = "checks_failed"
+	LandRefusalHook          = "hook_declined"
+	LandRefusalSecurityAudit = "security_audit_findings"
 )
 
 // LandRefusal is a landing the repository or its history did not allow. It is
@@ -246,6 +251,9 @@ func (h *Host) CreateLandingWorktree(ctx context.Context, info model.Info, issue
 		}
 	} else if _, err := h.RunGit(ctx, "cat-file", "-e", opts.HeadSHA+"^{commit}"); err != nil {
 		if _, err := h.RunGit(ctx, "fetch", "--no-tags", "--no-write-fetch-head", defaultGitRemote, opts.HeadSHA); err != nil {
+			if gitexec.RemoteObjectMissing(err) {
+				return info, false, Refuse(LandRefusalHeadMoved, "the reviewed commit is unavailable in the authorized source")
+			}
 			return info, false, fmt.Errorf("hydrate reviewed landing head: %w", err)
 		}
 	}
@@ -432,8 +440,9 @@ func (h *Host) LandChange(ctx context.Context, info model.Info, issue Issue, opt
 	}
 	pushArgs := []string{"push", "--force-with-lease=refs/heads/" + target + ":" + targetHead, remote, mergeSHA + ":refs/heads/" + target}
 	if _, err := runGitAt(ctx, staging, pushArgs...); err != nil {
-		classified := classifyLandingPush(err, target)
-		return LandResult{Rebased: rebased, Gate: validation, BaseBefore: targetHead}, classified
+		if err := reconcileLandingPush(ctx, staging, remote, "", target, targetHead, mergeSHA, err); err != nil {
+			return LandResult{Rebased: rebased, Gate: validation, BaseBefore: targetHead}, err
+		}
 	}
 
 	result := LandResult{Gate: validation, MergeSHA: mergeSHA, BaseRef: target, BaseBefore: targetHead, Method: method, Rebased: rebased}
@@ -493,6 +502,8 @@ func deliveredLanding(ctx context.Context, path string, opts LandOptions, base, 
 	return LandResult{Incorporation: incorporation, MergeSHA: merge, BaseRef: target, BaseBefore: base, Method: method}, nil
 }
 
+const noChangeAncestryDepth = "256"
+
 func VerifyNoChangeBase(ctx context.Context, repository, target, reviewedBase string) (LandResult, error) {
 	if repository == "" || target == "" || !validLandingHead(reviewedBase) {
 		return LandResult{}, Refuse(LandRefusalMissingHead, "no-change verification requires the reviewed repository, branch and base")
@@ -504,10 +515,53 @@ func VerifyNoChangeBase(ctx context.Context, repository, target, reviewedBase st
 	if !exists {
 		return LandResult{}, Refuse(LandRefusalMissingHead, "the integration branch is unavailable")
 	}
-	if base != reviewedBase {
-		return LandResult{}, &LandRefusal{Kind: LandRefusalBaseMoved, BaseSHA: base, TargetBranch: target, Reason: "the no-change verification base advanced; verify acceptance on the current base"}
+	if base == reviewedBase {
+		return LandResult{BaseBefore: reviewedBase, BaseRef: target}, nil
 	}
-	return LandResult{BaseBefore: base, BaseRef: target}, nil
+	ancestor, currentBase, err := remoteBranchContainsCommit(ctx, repository, target, reviewedBase)
+	if err != nil {
+		return LandResult{}, err
+	}
+	if !ancestor {
+		return LandResult{}, &LandRefusal{Kind: LandRefusalBaseMoved, BaseSHA: currentBase, TargetBranch: target, Reason: "the no-change verification base advanced; verify acceptance on the current base"}
+	}
+	return LandResult{BaseBefore: reviewedBase, BaseRef: target}, nil
+}
+
+func remoteBranchContainsCommit(ctx context.Context, repository, target, reviewedBase string) (ancestor bool, currentBase string, err error) {
+	scratch, err := changeSourceScratch()
+	if err != nil {
+		return false, "", err
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(scratch)) }()
+	if err := gitexec.InitScratch(ctx, scratch, "--bare"); err != nil {
+		return false, "", fmt.Errorf("initialize no-change base check: %w", err)
+	}
+	if _, err := runGitAt(ctx, scratch, "remote", "add", defaultGitRemote, "--", repository); err != nil {
+		return false, "", fmt.Errorf("configure no-change base remote: %w", err)
+	}
+	ref := "refs/heads/" + target
+	if _, err := runGitAt(ctx, scratch, gitexec.RemoteArgs("fetch", "--no-tags", "--no-write-fetch-head", "--depth="+noChangeAncestryDepth, "--filter=tree:0", defaultGitRemote, ref+":"+ref)...); err != nil {
+		return false, "", fmt.Errorf("fetch no-change base ancestry: %w", err)
+	}
+	headOut, err := runGitAt(ctx, scratch, "rev-parse", ref)
+	if err != nil {
+		return false, "", fmt.Errorf("resolve no-change base head: %w", err)
+	}
+	currentBase = strings.TrimSpace(headOut)
+	if currentBase == reviewedBase {
+		return true, currentBase, nil
+	}
+	commits, err := runGitAt(ctx, scratch, "rev-list", ref)
+	if err != nil {
+		return false, "", fmt.Errorf("list no-change base ancestry: %w", err)
+	}
+	for line := range strings.Lines(commits) {
+		if strings.TrimSpace(line) == reviewedBase {
+			return true, currentBase, nil
+		}
+	}
+	return false, currentBase, nil
 }
 
 func (h *Host) VerifyIntegratedChange(ctx context.Context, info model.Info, issue Issue, opts LandOptions, sourceBase, integratedBase string) (LandResult, error) {
@@ -556,9 +610,15 @@ func (h *Host) VerifyIntegratedChange(ctx context.Context, info model.Info, issu
 	}
 	if opts.NoChangeNeeded {
 		if base != sourceBase {
-			return LandResult{}, &LandRefusal{Kind: LandRefusalBaseMoved, BaseSHA: base, TargetBranch: target, Reason: "the no-change verification base advanced; verify acceptance on the current base"}
+			if _, err := runGitAt(ctx, normalized.Path, "merge-base", "--is-ancestor", sourceBase, base); err != nil {
+				var command *gitexec.CommandError
+				if errors.As(err, &command) && command.ExitCode == 1 {
+					return LandResult{}, &LandRefusal{Kind: LandRefusalBaseMoved, BaseSHA: base, TargetBranch: target, Reason: "the no-change verification base advanced; verify acceptance on the current base"}
+				}
+				return LandResult{}, fmt.Errorf("verify no-change base ancestry: %w", err)
+			}
 		}
-		return LandResult{BaseBefore: base, BaseRef: target}, nil
+		return LandResult{BaseBefore: sourceBase, BaseRef: target}, nil
 	}
 	ancestries := [][2]string{{sourceBase, integratedBase}, {sourceBase, opts.HeadSHA}}
 	if integratedBase != opts.HeadSHA {
@@ -738,28 +798,64 @@ func mustOutput(_ string, err error) string {
 	return ""
 }
 
-// classifyLandingPush turns a refused push into the reason a person acts
-// on. A forge that requires pull requests, a protected branch, or a hook
-// that declines is a policy the operator changes; a base that moved is
-// retried by the next landing run.
-func classifyLandingPush(err error, target string) error {
-	output := strings.ToLower(commandErrorOutput(err))
+func reconcileLandingPush(ctx context.Context, path, remote, destination, target, base, intended string, pushErr error) error {
+	classified := classifyLandingPush(pushErr, target)
+	var refusal *LandRefusal
+	if ctx.Err() != nil || errors.Is(classified, forgeavailability.ErrUnavailable) ||
+		errors.As(classified, &refusal) && refusal.Kind != LandRefusalChecksPending {
+		return classified
+	}
+	var head string
+	var err error
+	if destination != "" {
+		head, _, err = gitexec.PublicationBranchHead(ctx, destination, target)
+	} else {
+		head, _, err = gitexec.RemoteBranchHead(ctx, path, remote, target)
+	}
 	switch {
-	case strings.Contains(output, "protected branch"),
-		strings.Contains(output, "gh006"),
-		strings.Contains(output, "gh013"),
-		strings.Contains(output, "pre-receive hook declined"),
-		strings.Contains(output, "pull request"),
-		strings.Contains(output, "required status check"),
-		strings.Contains(output, "not allowed to push"),
-		strings.Contains(output, "permission denied"),
-		strings.Contains(output, "refusing to allow"):
-		return fmt.Errorf("%w: %w", &LandRefusal{Kind: LandRefusalProtected, TargetBranch: target, Reason: "the base branch " + target + " refused the push: " + strings.TrimSpace(commandErrorOutput(err)) + ". Allow the runner to push to " + target + ", or enable GitHub pull request mode for this project."}, err)
+	case err != nil:
+		return errors.Join(classified, fmt.Errorf("recheck destination after refused push: %w", err))
+	case head == intended:
+		return nil
+	case head != "" && head != base:
+		return errors.Join(&LandRefusal{Kind: LandRefusalBaseMoved, BaseSHA: head, TargetBranch: target, Reason: "the destination changed during the push"}, classified)
+	default:
+		return classified
+	}
+}
+
+func classifyLandingPush(err error, target string) error {
+	detail := strings.TrimSpace(commandErrorOutput(err))
+	output := strings.ToLower(detail)
+	reason := "the base branch " + target + " refused the push: " + detail
+	refuse := func(kind string) error {
+		return fmt.Errorf("%w: %w", &LandRefusal{Kind: kind, TargetBranch: target, Reason: reason}, err)
+	}
+	switch {
+	case strings.Contains(output, "required status check"):
+		if strings.Contains(output, "failed") && (strings.Contains(output, "check failed") || strings.Contains(output, "checks failed") || strings.Contains(output, "is failing")) {
+			return refuse(LandRefusalChecksFailed)
+		}
+		return refuse(LandRefusalChecksPending)
+	case strings.Contains(output, "changes must be made through a pull request"),
+		strings.Contains(output, "changes must be made via a pull request"),
+		strings.Contains(output, "direct pushes are prohibited"):
+		return refuse(LandRefusalProtected)
 	case strings.Contains(output, "fetch first"),
 		strings.Contains(output, "non-fast-forward"),
 		strings.Contains(output, "stale info"),
-		strings.Contains(output, "rejected"):
-		return fmt.Errorf("%w: %w", Refuse(LandRefusalBaseMoved, "the base branch "+target+" moved while the change was being landed: "+strings.TrimSpace(commandErrorOutput(err))), err)
+		strings.Contains(output, "cannot lock ref"),
+		strings.Contains(output, "failed to update ref"):
+		return refuse(LandRefusalBaseMoved)
+	case strings.Contains(output, "permission denied"),
+		strings.Contains(output, "authentication failed"),
+		strings.Contains(output, "not allowed to push"),
+		strings.Contains(output, "write access to repository not granted"):
+		return fmt.Errorf("%w: git push %s: %w", forgeavailability.ErrUnavailable, target, err)
+	case strings.Contains(output, "hook declined"), strings.Contains(output, "gh006"),
+		strings.Contains(output, "gh013"), strings.Contains(output, "protected branch"),
+		strings.Contains(output, "remote rejected"):
+		return refuse(LandRefusalHook)
 	}
 	return fmt.Errorf("git push %s: %w", target, err)
 }

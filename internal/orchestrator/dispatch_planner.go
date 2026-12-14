@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/budget"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -15,7 +16,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
-	"github.com/digitaldrywood/detent/internal/workpad"
 )
 
 // Limit expensive candidate evaluation to current capacity plus a small
@@ -29,7 +29,8 @@ type dispatchPlanner struct {
 	headOnlyMerge        bool
 	workerHostAvailable  func(string) bool
 	operatorRejectedHead func(connector.Issue) (bool, error)
-	recordedBlockers     func(connector.Issue, *State, time.Time) (recordedBlockerEvaluation, error)
+	humanAction          func(connector.Issue) string
+	capacityScope        func(*State, connector.Issue) backendcapacity.Scope
 	cfg                  Config
 	now                  time.Time
 }
@@ -56,6 +57,13 @@ type dispatchAction struct {
 	modelPermitRequired bool
 	allowMergeControl   bool
 	retryState          *Retry
+}
+
+func (p dispatchPlanner) issueCapacityScope(state *State, issue connector.Issue) backendcapacity.Scope {
+	if p.capacityScope == nil {
+		return backendcapacity.Scope{}
+	}
+	return p.capacityScope(state, issue)
 }
 
 type dispatchPlanDecision struct {
@@ -136,9 +144,6 @@ func (p dispatchPlanner) plan(
 	evaluated := 0
 	for index, issue := range plannedCandidates {
 		queuePosition := index + 1
-		if correctableDispatchEscalated(state, issue.ID, dispatchSkipOwnershipAssigneeRequired) {
-			continue
-		}
 		if !mergeControlAvailable && p.hardAvailableSlots(state) == 0 && p.readyMergeControlCandidate(state, issue) {
 			logDecision(dispatchPlanDecision{Issue: issue, QueuePosition: queuePosition, SkipReason: dispatchSkipMergeControlLimit})
 			continue
@@ -339,9 +344,6 @@ func (p dispatchPlanner) retryAction(
 	if retry.CompletionDeferred {
 		return dispatchAction{}, false, dispatchSkipCompletionDeferred
 	}
-	if activeCIUnavailable(state) && (ciDependentDispatch(issue) || retry.CIUnavailable) {
-		return dispatchAction{}, false, dispatchSkipCIUnavailable
-	}
 	if p.forgeAvailabilityBlocks(state, issue, retry, now) {
 		return dispatchAction{}, false, dispatchSkipForgeUnavailable
 	}
@@ -352,7 +354,7 @@ func (p dispatchPlanner) retryAction(
 		}
 		return dispatchAction{}, false, dispatchSkipGitHubRESTCapacity
 	}
-	if reason := dispatchRecoveryBlockReason(state, now); reason != "" {
+	if reason := dispatchRecoveryBlockReasonForScope(state, p.issueCapacityScope(state, issue), now); reason != "" {
 		return dispatchAction{}, false, reason
 	}
 	forgeProbeReserved := false
@@ -379,16 +381,12 @@ func (p dispatchPlanner) retryAction(
 		if forgeProbeReserved {
 			releaseForgeAvailabilityProbe(state, issue.ID, "deferred", decision.reason, now)
 		}
-		if decision.reason == dispatchSkipCurrentHeadCIWait || decision.reason == dispatchSkipBlockedByDependency || decision.reason == dispatchSkipTrackerUnavailable {
+		if decision.reason == dispatchSkipCurrentHeadCIWait || decision.reason == dispatchSkipBlockedByDependency || decision.reason == dispatchSkipTrackerUnavailable || decision.reason == dispatchSkipBlocked {
 			state.Retry[retry.Issue.ID] = retry
 			return dispatchAction{skipDetail: decision.detail}, false, decision.reason
 		}
 		if reason := p.budgetRefusalWaitReason(state, issue.ID, now); reason != "" {
-			if reason == dispatchSkipBudgetCooldown {
-				p.rescheduleRetry(state, retry, now, "budget cooldown active", false)
-			} else {
-				p.parkBudgetHardHold(state, issue.ID)
-			}
+			p.rescheduleRetry(state, retry, now, reason, false)
 			return dispatchAction{skipDetail: decision.detail}, false, decision.reason
 		}
 		if !p.slotsAvailableForModelRequirement(issue, state, retry.WorkerHost, modelPermitRequired) {
@@ -691,7 +689,6 @@ const (
 	dispatchSkipTrackerUnavailable        = scheduler.DecisionReasonTrackerUnavailable
 	dispatchSkipCompletionDeferred        = scheduler.DecisionReasonCompletionDeferred
 	dispatchSkipForgeUnavailable          = scheduler.DecisionReasonForgeUnavailable
-	dispatchSkipCIUnavailable             = scheduler.DecisionReasonCIUnavailable
 	dispatchSkipRateWindowBackpressure    = scheduler.DecisionReasonProviderRateWindowBackpressure
 	dispatchSkipCurrentHeadCIWait         = scheduler.DecisionReasonCurrentHeadCIWait
 	dispatchSkipWorkspaceBranchHeld       = scheduler.DecisionReasonWorkspaceBranchHeld
@@ -773,42 +770,30 @@ func (p dispatchPlanner) dispatchableIssueDecisionForModelRequirement(
 	if p.forgeAvailabilityBlocks(state, issue, Retry{}, now) {
 		return dispatchableDecision{reason: dispatchSkipForgeUnavailable}
 	}
-	if activeCIUnavailable(state) && ciDependentDispatch(issue) {
-		return dispatchableDecision{reason: dispatchSkipCIUnavailable}
-	}
 	if _, paused := activeGitHubRESTCapacityOutage(state, now); paused && p.githubRESTDependent(issue) {
 		return dispatchableDecision{reason: dispatchSkipGitHubRESTCapacity}
 	}
-	if reason := dispatchRecoveryBlockReason(state, now); reason != "" {
+	if reason := dispatchRecoveryBlockReasonForScope(state, p.issueCapacityScope(state, issue), now); reason != "" {
 		return dispatchableDecision{reason: reason}
 	}
 	if pullRequestHydrationBlocksDispatch(issue) {
 		return dispatchableDecision{reason: dispatchSkipPullRequestHydration}
 	}
-	if (normalizeState(issue.State) == normalizeState(p.cfg.AutoPromote.ReworkState) ||
-		(normalizeState(issue.State) == "todo" && issue.PullRequest.HasMissingLocalStatus(gate.Effective(p.cfg.AutoPromote.Gate).LocalStatus))) && issue.PullRequest != nil &&
-		!stateIn(issue.PullRequest.State, []string{"closed", "merged"}) &&
-		(currentHeadCIStatusPending(issue.PullRequest.CIStatus) || len(mergeWorkerCurrentHeadCIPendingChecks(issue, gate.Effective(p.cfg.AutoPromote.Gate).LocalStatus)) > 0) {
-		return dispatchableDecision{reason: dispatchSkipCurrentHeadCIWait}
-	}
 	if artifactGateWaitStatusBlocksDispatch(issue, p.cfg.AutoPromote.Gate) {
 		return dispatchableDecision{reason: dispatchSkipArtifactGateWaitStatus}
 	}
-	rejected := false
-	if p.operatorRejectedHead != nil {
-		var err error
-		rejected, err = p.operatorRejectedHead(issue)
-		if err != nil {
+	if autoPromoteActiveGatePendingIssue(issue, state, p.cfg, p.cfg.AutoPromote) {
+		if p.operatorRejectedHead == nil {
 			return dispatchableDecision{reason: dispatchSkipAwaitingGate}
 		}
-	}
-	if autoPromoteActiveGatePendingIssue(issue, state, p.cfg, p.cfg.AutoPromote) && !rejected {
-		return dispatchableDecision{reason: dispatchSkipAwaitingGate}
+		if rejected, err := p.operatorRejectedHead(issue); err != nil || !rejected {
+			return dispatchableDecision{reason: dispatchSkipAwaitingGate}
+		}
 	}
 	if mergedPullRequestReconciliationPending(issue, p.cfg) {
 		return dispatchableDecision{reason: dispatchSkipMergedPullRequest}
 	}
-	if p.duplicatePullRequestWork(issue) {
+	if duplicatePullRequestWork(issue) {
 		return dispatchableDecision{reason: dispatchSkipDuplicatePullRequest}
 	}
 	if authorization := p.authorizationDecision(issue); !authorization.Matched {
@@ -833,16 +818,17 @@ func (p dispatchPlanner) dispatchableIssueDecisionForModelRequirement(
 	if _, ok := state.Claimed[issue.ID]; ok && !allowClaimed {
 		return dispatchableDecision{reason: dispatchSkipAlreadyClaimed}
 	}
-	if blocked, ok := state.Blocked[issue.ID]; ok {
-		detail := strings.TrimSpace(blocked.Reason)
-		if recovery := strings.TrimSpace(blocked.RecoveryReason); recovery != "" {
-			if detail != "" {
-				detail += ": "
-			}
-			detail += recovery
-		}
-		return dispatchableDecision{reason: dispatchSkipBlocked, detail: detail}
+	if blocked := state.Blocked[issue.ID]; blocked.Source == BlockedSourceOperatorStop && blockedEntryMatchesCurrent(issue, blocked.BlockedAt) {
+		return dispatchableDecision{reason: dispatchSkipBlocked, detail: "issue was explicitly stopped"}
 	}
+	humanAction := p.humanAction
+	if humanAction == nil {
+		humanAction = explicitHumanAction
+	}
+	if action := humanAction(issue); action != "" {
+		return dispatchableDecision{reason: dispatchSkipBlocked, detail: action}
+	}
+
 	if reason := p.budgetRefusalWaitReason(state, issue.ID, now); reason != "" {
 		return dispatchableDecision{reason: reason}
 	}
@@ -859,30 +845,12 @@ func (p dispatchPlanner) dispatchableIssueDecisionForModelRequirement(
 	if !mergeControl && !p.workerSlotsAvailable(state, preferredWorkerHost) {
 		return dispatchableDecision{reason: dispatchSkipWorkerHostUnavailable}
 	}
-	if p.recordedBlockers != nil {
-		evaluation, err := p.recordedBlockers(issue, state, now)
-		if err != nil {
-			return dispatchableDecision{reason: dispatchSkipTrackerUnavailable}
-		}
-		// Instance reports are diagnostic evidence, not issue dispatch vetoes.
-		// Existing instance controls own infrastructure eligibility.
-		if evaluation.Holds || evaluation.Unverifiable || evaluation.HumanOwned {
-			parts := make([]string, 0, len(evaluation.Evidence))
-			for _, evidence := range evaluation.Evidence {
-				if evidence.Owner != workpad.BlockerOwnerInstance && evidence.Status != blockerEvidenceStatusCleared {
-					parts = append(parts, strings.TrimSpace(evidence.Owner+": "+evidence.Reference+" "+evidence.Reason))
-				}
-			}
-			if len(parts) > 0 {
-				return dispatchableDecision{reason: dispatchSkipBlockedByDependency, detail: strings.Join(parts, "; ")}
-			}
-		}
-	}
+
 	return dispatchableDecision{dispatchable: true}
 }
 
 func pullRequestHydrationBlocksDispatch(issue connector.Issue) bool {
-	return dispatchplan.PullRequestHydrationBlocksDispatch(issue, pullRequestHydrationBlocksProgress(issue.PullRequest))
+	return mergeWorkerIssue(issue) && pullRequestHydrationBlocksProgress(issue.PullRequest)
 }
 
 func artifactGateWaitStatusBlocksDispatch(issue connector.Issue, cfg gate.Config) bool {
@@ -1190,13 +1158,6 @@ func (p dispatchPlanner) releaseIssue(state *State, issueID string) {
 	delete(state.Blocked, issueID)
 	delete(state.Retry, issueID)
 	delete(state.BudgetRefusals, issueID)
-}
-
-func (p dispatchPlanner) parkBudgetHardHold(state *State, issueID string) {
-	cancelRunning(state, issueID, "dispatch_planner.budget_hard_hold")
-	delete(state.Running, issueID)
-	delete(state.Claimed, issueID)
-	delete(state.Retry, issueID)
 }
 
 func (p dispatchPlanner) releaseClaim(state *State, issueID string) {

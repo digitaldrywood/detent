@@ -265,7 +265,7 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 			rows = recovered
 		}
 		plan, err := d.HydrateNativeClaimPlan(ctx, scope, claim, now, rows, descriptor)
-		if errors.Is(err, corestore.ErrNotFound) {
+		if incompleteClaimCandidate(err) {
 			d.reportIncompletePreviewCandidate(ctx, scope, rows.Candidate, err)
 			plans[index] = hubrecords.NativeClaimPlan{}
 			continue
@@ -281,22 +281,23 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 	}
 	landingCapacityChecked := false
 	landingCapacityAvailable := false
+	var foreignBound foreignCompetitorBound
 	page := nativeClaimPreviewPage(nativePreviewPagePrefix)
 	var last tracker.WorkItemID
 	for _, plan := range plans {
 		if plan.Candidate.WorkItemID == "" {
 			continue
 		}
-		if !d.nativeClaimIssueContractAllowed(plan) || hubapi.StringsEqualFold(plan.Candidate.State, "Merging") && !plan.ChangeReady {
-			continue
+		contract, err := d.EvaluateContract(plan)
+		if err != nil {
+			return nil, err
 		}
-		if plan.LandingPending && !plan.ChangeReady {
-			continue
-		}
-		if plan.Replay == nil && slices.ContainsFunc(request.ProviderCandidates, func(candidate tracker.NativeCapacityCandidate) bool {
-			return candidate.WorkItemID == plan.Candidate.WorkItemID && int64(candidate.Revision) == plan.Item.Revision && checks.BackendSignedOut(candidate.Requirement.Backend)
-		}) {
-			continue
+		var selectedBackend string
+		for _, candidate := range request.ProviderCandidates {
+			if candidate.WorkItemID == plan.Candidate.WorkItemID && int64(candidate.Revision) == plan.Item.Revision {
+				selectedBackend = candidate.Requirement.Backend
+				break
+			}
 		}
 		if plan.LandingRequired || request.LandingCapacity > 0 {
 			if !landingCapacityChecked {
@@ -306,7 +307,28 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 				}
 				landingCapacityChecked = true
 			}
-			if !landingCapacityChecked || !landingCapacityAvailable {
+		}
+		eligibility := EvaluateCandidateEligibility(CandidateEligibilityInput{
+			Plan:                     plan,
+			Contract:                 contract,
+			LandingRequired:          hubapi.StringsEqualFold(plan.Candidate.State, "Merging") || plan.LandingPending,
+			LandingCapacityChecked:   plan.LandingRequired || request.LandingCapacity > 0,
+			LandingCapacityAvailable: landingCapacityAvailable,
+			LocalChecks:              checks,
+			SelectedBackend:          selectedBackend,
+			SkipDispositionCheck:     true,
+		})
+		if !eligibility.Eligible {
+			continue
+		}
+		if request.CheckCapacity {
+			if !foreignBound.checked {
+				foreignBound, err = d.nativeClaimForeignCompetitorBound(ctx, scope, request.NativeClaim, now)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if foreignBound.outranks(plan.Candidate) {
 				continue
 			}
 		}
@@ -338,14 +360,19 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 				return d.PreviewBodyRead(ctx, scope, itemID, revision, changeID, versionID, body)
 			}
 		}
-		var added bool
-		page, added, err = page.add(nativeClaimPreviewIssue{NativeIssue: d.IssueResponse(issue), Blockers: summary.Blockers}, bodyRead)
+		next, added, err := page.add(nativeClaimPreviewIssue{NativeIssue: d.IssueResponse(issue), Blockers: summary.Blockers}, bodyRead)
+		if errors.Is(err, errPreviewInputsTooLarge) {
+			d.reportIncompletePreviewCandidate(ctx, scope, plan.Candidate, err)
+			last = cursor
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
 		if !added {
 			return page.finish(last)
 		}
+		page = next
 		last = cursor
 	}
 	if len(candidates) == limit {
@@ -391,6 +418,10 @@ func (d Deps) NativeClaimLandingCapacityAvailable(ctx context.Context, organizat
 		return nil
 	})
 	return allowed, err
+}
+
+func incompleteClaimCandidate(err error) bool {
+	return errors.Is(err, corestore.ErrNotFound) || errors.Is(err, corestore.ErrRevisionConflict) || hubrecords.IsPermanentArtifactCorruption(err)
 }
 
 func (d Deps) reportIncompletePreviewCandidate(ctx context.Context, scope hubscope.NativeScope, candidate claimstore.Candidate, err error) {

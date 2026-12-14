@@ -27,6 +27,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/forgeavailability"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/gobudget"
+	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	"github.com/digitaldrywood/detent/internal/testenv"
@@ -1125,6 +1126,97 @@ func TestDirectNativeLandingReportsCleanup(t *testing.T) {
 
 func (b *validationLandingBackend) RecoveryState(ctx context.Context, info workspace.Info, issue workspace.Issue) (workspace.RecoveryState, error) {
 	return b.Backend.(workspace.RecoveryStateProvider).RecoveryState(ctx, info, issue)
+}
+
+type landingReceiptBackend struct {
+	landingBackend
+	head string
+}
+
+func (b *landingReceiptBackend) RecoveryState(ctx context.Context, info workspace.Info, issue workspace.Issue) (workspace.RecoveryState, error) {
+	return b.Backend.(workspace.RecoveryStateProvider).RecoveryState(ctx, info, issue)
+}
+
+func (b *landingReceiptBackend) ItemPhaseHead(context.Context, workspace.Info, workspace.Issue) (string, string, error) {
+	return b.head, strings.Repeat("c", 40), nil
+}
+
+func (b *landingReceiptBackend) PushItemPhase(ctx context.Context, info workspace.Info, issue workspace.Issue, authorize func(context.Context) error) (string, string, string, error) {
+	if err := authorize(ctx); err != nil {
+		return "", "", "", err
+	}
+	head, tree, err := b.ItemPhaseHead(ctx, info, issue)
+	return "detent/example", head, tree, err
+}
+
+type landingReceiptExecution struct {
+	landingRunExecution
+	phaseErr, verdictErr error
+	phases               []string
+	verdicts             []progresscheck.RoundInput
+}
+
+func (e *landingReceiptExecution) PhaseReceipts(context.Context, string) (*tracker.NativePhaseContinuation, error) {
+	return nil, nil
+}
+
+func (e *landingReceiptExecution) VerifyPhaseAuthority(context.Context) error {
+	return nil
+}
+
+func (e *landingReceiptExecution) RecordPhaseReceipt(_ context.Context, phase, _, _, _, _ string) error {
+	e.phases = append(e.phases, phase)
+	return e.phaseErr
+}
+
+func (e *landingReceiptExecution) LatestRoundVerdict(context.Context) (*progresscheck.RoundVerdict, error) {
+	return nil, errors.New("latest advisory verdict is unavailable")
+}
+
+func (e *landingReceiptExecution) RecordRoundVerdict(_ context.Context, input progresscheck.RoundInput) error {
+	e.verdicts = append(e.verdicts, input)
+	return e.verdictErr
+}
+
+func TestLandingUsesFencedReceiptsWithoutAnAvailableReviewer(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name                 string
+		phaseErr, verdictErr error
+	}{
+		{name: "already landed head has no reviewer configured", verdictErr: errors.New("advisory write unavailable")},
+		{name: "phase receipt rejects the stale writer", phaseErr: ErrExecutionAuthorityUnavailable},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			head, merged := strings.Repeat("a", 40), strings.Repeat("b", 40)
+			target := NativeLandingTarget{ChangeID: "change_example", VersionID: "version_example", HeadSHA: head, BaseRef: "main", Method: "squash"}
+			execution := &landingReceiptExecution{
+				landingRunExecution: landingRunExecution{landingStub: landingStub{target: target}},
+				phaseErr:            test.phaseErr, verdictErr: test.verdictErr,
+			}
+			backend := &landingReceiptBackend{head: head, landingBackend: landingBackend{
+				Backend: &retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{recoveryStates: []workspace.RecoveryState{{HeadSHA: head, WorkspaceFingerprint: "reviewed-source"}}}},
+				result:  workspace.LandResult{MergeSHA: merged, BaseRef: "main", Path: "already_landed"},
+			}}
+			r := &Runner{now: time.Now, logger: slog.New(slog.DiscardHandler), afterRunTimeout: time.Second, finalizationContext: context.WithTimeoutCause}
+			run := &runnerRun{r: r, info: workspace.Info{Path: t.TempDir()}, runWorkspace: backend, landing: execution, landingTarget: target, retainedLanding: true,
+				req: RunRequest{Mode: RunModeMerge, Execution: execution, phaseReceipts: true}}
+			result, err := run.executeNativeLanding(t.Context())
+			if !errors.Is(err, test.phaseErr) || result.NativeLanding == nil || !result.NativeLanding.Landed || len(execution.recorded) != 1 || !slices.Equal(execution.phases, []string{"merge"}) {
+				t.Fatalf("landing = %+v, err = %v, durable = %+v, phases = %v", result.NativeLanding, err, execution.recorded, execution.phases)
+			}
+			if test.phaseErr != nil {
+				if len(execution.verdicts) != 0 || execution.checkpoint != nil {
+					t.Fatalf("stale writer continued executing: verdicts = %+v, checkpoint = %+v", execution.verdicts, execution.checkpoint)
+				}
+				return
+			}
+			if len(execution.verdicts) != 1 || execution.verdicts[0].Action != progresscheck.RoundDone || execution.verdicts[0].HeadSHA != head {
+				t.Fatalf("reconciled landing lacked factual verdict: %+v", execution.verdicts)
+			}
+		})
+	}
 }
 
 type validationLandingExecution struct {

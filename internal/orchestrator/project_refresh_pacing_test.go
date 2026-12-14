@@ -28,7 +28,7 @@ func TestProjectRefreshBudgetDoesNotSuppressLookups(t *testing.T) {
 				if orch.githubLookupBackoffGate(t.Context(), &state, now) {
 					t.Fatalf("project %d suppressed at shared reserve floor", i)
 				}
-				if !githubLookupBackoffAllowsDispatch(&state, "") {
+				if !githubLookupBackoffAllowsDispatch(&state) {
 					t.Fatalf("project %d cannot dispatch", i)
 				}
 			}

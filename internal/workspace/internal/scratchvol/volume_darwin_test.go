@@ -9,11 +9,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/digitaldrywood/detent/internal/procgroup"
 )
 
 func makeStatfsEntry(mountPoint, device string) unix.Statfs_t {
@@ -572,14 +575,24 @@ func TestDetachForceFallback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				origRun := RunImageCommand
-				t.Cleanup(func() { RunImageCommand = origRun })
+				origReap := reapMountHolders
+				t.Cleanup(func() {
+					RunImageCommand = origRun
+					reapMountHolders = origReap
+				})
 
+				var steps []string
 				var calls [][]string
+				reapMountHolders = func(_ context.Context, _, _ string) {
+					steps = append(steps, "reap")
+				}
 				RunImageCommand = func(cmdCtx context.Context, _ []byte, args ...string) ([]byte, error) {
 					calls = append(calls, slices.Clone(args))
 					if slices.Contains(args, "-force") {
+						steps = append(steps, "force")
 						return nil, nil
 					}
+					steps = append(steps, "graceful")
 					return nil, tc.gracefulAction(t, cmdCtx)
 				}
 
@@ -593,12 +606,155 @@ func TestDetachForceFallback(t *testing.T) {
 					if len(calls) != 2 || slices.Contains(calls[0], "-force") || !slices.Contains(calls[1], "-force") {
 						t.Fatalf("RunImageCommand calls = %v, want graceful detach followed by -force detach", calls)
 					}
+					if !slices.Equal(steps, []string{"graceful", "reap", "force"}) {
+						t.Fatalf("detach steps = %v, want [graceful reap force]", steps)
+					}
 					return
 				}
 				if len(calls) != 1 || slices.Contains(calls[0], "-force") {
 					t.Fatalf("RunImageCommand calls = %v, want single graceful detach", calls)
 				}
+				if !slices.Equal(steps, []string{"graceful"}) {
+					t.Fatalf("detach steps = %v, want [graceful]", steps)
+				}
 			})
+		})
+	}
+}
+
+func TestTerminateMountHoldersReapsEscapedGroups(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownedMount := filepath.Join(root, "attempt-1", MountName)
+	selfPID := os.Getpid()
+	selfPPID := os.Getppid()
+	selfPGID, err := syscall.Getpgid(selfPID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selfUID := os.Getuid()
+	basePID := max(selfPID, selfPPID, selfPGID) + 1000
+	leaderA := basePID + 1
+	nonLeader := basePID + 2
+	sameGroup := basePID + 3
+	foreignUser := basePID + 4
+	nonOrphan := basePID + 5
+	leaderB := basePID + 6
+	startedAt := time.Date(2026, 12, 14, 1, 30, 0, 0, time.UTC)
+
+	type inspectedHolder struct {
+		identity procgroup.Identity
+		uid      int
+		ppid     int
+	}
+	tests := []struct {
+		name           string
+		mounted        bool
+		expiredCtx     bool
+		mountPoint     string
+		holderPIDs     []int
+		holders        map[int]inspectedHolder
+		wantTerminated []int
+	}{
+		{
+			name:       "reaps orphaned same-UID escaped group leaders and skips non-orphans shared groups and foreign UID",
+			mounted:    true,
+			mountPoint: ownedMount,
+			holderPIDs: []int{1, selfPID, selfPPID, leaderA, nonLeader, sameGroup, foreignUser, nonOrphan, leaderB, leaderA},
+			holders: map[int]inspectedHolder{
+				leaderA:     {identity: procgroup.Identity{PID: leaderA, GroupID: leaderA, StartedAt: startedAt}, uid: selfUID, ppid: 1},
+				nonLeader:   {identity: procgroup.Identity{PID: nonLeader, GroupID: basePID + 99, StartedAt: startedAt}, uid: selfUID, ppid: 1},
+				sameGroup:   {identity: procgroup.Identity{PID: sameGroup, GroupID: selfPGID, StartedAt: startedAt}, uid: selfUID, ppid: 1},
+				foreignUser: {identity: procgroup.Identity{PID: foreignUser, GroupID: foreignUser, StartedAt: startedAt}, uid: selfUID + 1, ppid: 1},
+				nonOrphan:   {identity: procgroup.Identity{PID: nonOrphan, GroupID: nonOrphan, StartedAt: startedAt}, uid: selfUID, ppid: basePID + 50},
+				leaderB:     {identity: procgroup.Identity{PID: leaderB, GroupID: leaderB, StartedAt: startedAt}, uid: selfUID, ppid: 1},
+			},
+			wantTerminated: []int{leaderA, leaderB},
+		},
+		{
+			name:       "skips signaling when caller context is already canceled",
+			mounted:    true,
+			expiredCtx: true,
+			mountPoint: ownedMount,
+			holderPIDs: []int{leaderA},
+			holders: map[int]inspectedHolder{
+				leaderA: {identity: procgroup.Identity{PID: leaderA, GroupID: leaderA, StartedAt: startedAt}, uid: selfUID, ppid: 1},
+			},
+		},
+		{
+			name:       "skips unmounted directory",
+			mounted:    false,
+			mountPoint: ownedMount,
+			holderPIDs: []int{leaderA},
+			holders: map[int]inspectedHolder{
+				leaderA: {identity: procgroup.Identity{PID: leaderA, GroupID: leaderA, StartedAt: startedAt}, uid: selfUID, ppid: 1},
+			},
+		},
+		{
+			name:       "skips path outside scratch root",
+			mounted:    true,
+			mountPoint: "/",
+			holderPIDs: []int{leaderA},
+			holders: map[int]inspectedHolder{
+				leaderA: {identity: procgroup.Identity{PID: leaderA, GroupID: leaderA, StartedAt: startedAt}, uid: selfUID, ppid: 1},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			origGet := getMountTable
+			origList := listMountHolders
+			origInspect := inspectHolderPID
+			origTerminate := terminateProcess
+			t.Cleanup(func() {
+				getMountTable = origGet
+				listMountHolders = origList
+				inspectHolderPID = origInspect
+				terminateProcess = origTerminate
+			})
+
+			getMountTable = func(buf []unix.Statfs_t, _ int) (int, error) {
+				if !tc.mounted {
+					return 0, nil
+				}
+				entries := []unix.Statfs_t{makeStatfsEntry(ownedMount, "/dev/disk25s1")}
+				if buf == nil {
+					return len(entries), nil
+				}
+				return copy(buf, entries), nil
+			}
+			listMountHolders = func(_ context.Context, _ string) []int {
+				return tc.holderPIDs
+			}
+			inspectHolderPID = func(pid int) (procgroup.Identity, int, int, error) {
+				holder, ok := tc.holders[pid]
+				if !ok {
+					return procgroup.Identity{}, 0, 0, procgroup.ErrProcessNotRunning
+				}
+				return holder.identity, holder.uid, holder.ppid, nil
+			}
+			var terminated []int
+			terminateProcess = func(termCtx context.Context, identity procgroup.Identity, _ time.Duration) (procgroup.TerminationOutcome, error) {
+				if termCtx.Err() != nil {
+					t.Errorf("terminateProcess called with canceled context: %v", termCtx.Err())
+				}
+				terminated = append(terminated, identity.GroupID)
+				return procgroup.TerminationOutcomeTerminated, nil
+			}
+
+			ctx := t.Context()
+			if tc.expiredCtx {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			terminateMountHolders(ctx, root, tc.mountPoint)
+			if !slices.Equal(terminated, tc.wantTerminated) {
+				t.Fatalf("terminated groups = %v, want %v", terminated, tc.wantTerminated)
+			}
 		})
 	}
 }

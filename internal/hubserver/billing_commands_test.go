@@ -11,6 +11,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/billing"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
@@ -54,7 +55,7 @@ func TestBillingCommandReadDeadlines(t *testing.T) {
 				}
 				s.billing = &hostedBillingWorker{service: s}
 				authorize := func(context.Context) (hubapi.APICredential, error) {
-					return hubapi.APICredential{Hosted: &auth.HostedIdentity{Subject: "owner"}}, nil
+					return hubapi.APICredential{HostedRole: "owner", Hosted: &auth.HostedIdentity{Subject: "owner", OrganizationID: "org_example"}}, nil
 				}
 				if tc.portal {
 					result, err := s.portalBilling(ctx, authorize, "")
@@ -101,6 +102,10 @@ type billingDeadlineReader struct {
 	delayedRead int
 	reads       int
 	completed   bool
+}
+
+func (r *billingDeadlineReader) AccessTenant(context.Context) (accessstore.Tenant, error) {
+	return accessstore.Tenant{OrganizationID: "org_example", ProviderID: "org_example"}, nil
 }
 
 func (r *billingDeadlineReader) BillingAccount(ctx context.Context) (billingstore.Account, error) {

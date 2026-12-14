@@ -190,7 +190,7 @@ func TestSSHCheckpointLeavesWriterQueueOnCancellation(t *testing.T) {
 
 func TestSSHCheckpointReceiverRejectsExpiredRequest(t *testing.T) {
 	t.Parallel()
-	for _, method := range []string{"execution.Validate", "execution.Checkpoint"} {
+	for _, method := range []string{"execution.Validate", "execution.Checkpoint", "execution.ObserveRuntime"} {
 		t.Run(method, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				a, b := net.Pipe()

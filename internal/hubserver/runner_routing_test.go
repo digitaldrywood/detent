@@ -173,6 +173,21 @@ func TestRunnerRoutingClaims(t *testing.T) {
 				}
 				return
 			}
+			if test.name == "host full" || test.name == "host full broad claim" || test.name == "draining broad claim" {
+				if evidence.LatestDecision != nil {
+					t.Fatalf("hot-path refusal manufactured a historical scheduling decision: %#v", evidence.LatestDecision)
+				}
+				wantCode := "host_capacity"
+				if test.name == "draining broad claim" {
+					wantCode = "runner_draining"
+				}
+				if evidence.Scheduling.Outcome != "skipped" || !slices.ContainsFunc(evidence.Admission, func(admission tracker.NativeRuntimeAdmission) bool {
+					return admission.RunnerID == r.binding.RunnerID && admission.Outcome == "skipped" && admission.ReasonCode == wantCode
+				}) {
+					t.Fatalf("live admission missing %s refusal: %#v", wantCode, evidence)
+				}
+				return
+			}
 			if evidence.LatestDecision == nil || evidence.LatestDecision.Actor.Kind != "runner" || evidence.LatestDecision.Data.Decision.RunnerID != r.binding.RunnerID || evidence.LatestDecision.Data.Decision.WorkItemRevision != issue.Revision || evidence.LatestDecision.Data.Change != nil || evidence.Issue.State != test.lane {
 				t.Fatalf("claim evaluation lost scoped evidence: %#v", evidence)
 			}

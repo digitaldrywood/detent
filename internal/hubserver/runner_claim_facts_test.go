@@ -59,19 +59,19 @@ func TestRunnerClaimFactsRecoverOnlyVerifiedCurrentSource(t *testing.T) {
 			disposition                                                           *tracker.NativeDisposition
 			acceptance, pending, corrupt, changed, newer, projectLock, incoherent bool
 		}{
-			{name: "human", want: "human_action", disposition: &tracker.NativeDisposition{Status: "blocked", HumanAction: true}},
-			{name: "permission", want: "permission_wait", disposition: &tracker.NativeDisposition{Status: "blocked", ReasonCode: "permission_wait"}},
+			{name: "human", want: "human_action", body: humanReport, disposition: &tracker.NativeDisposition{Status: "blocked", HumanAction: true}},
+			{name: "permission without question", want: "progress", disposition: &tracker.NativeDisposition{Status: "blocked", ReasonCode: "permission_wait"}},
 			{name: "planning", want: "progress", disposition: &tracker.NativeDisposition{Status: "in_progress"}},
 			{name: "acceptance", want: "recorded_acceptance", acceptance: true},
 			{name: "retained_uncertain_publication", want: "progress", pending: true, disposition: &tracker.NativeDisposition{Status: "blocked", HumanAction: true}},
 			{name: "corrupt_retained_checkpoint", pending: true, corrupt: true, disposition: &tracker.NativeDisposition{Status: "blocked", HumanAction: true}},
 			{name: "source_changes_after_read", changed: true, disposition: &tracker.NativeDisposition{Status: "blocked", HumanAction: true}},
 			{name: "newer_attempt_after_read", newer: true, disposition: &tracker.NativeDisposition{Status: "blocked", HumanAction: true}},
-			{name: "project_lock_order", projectLock: true, want: "human_action", disposition: &tracker.NativeDisposition{Status: "blocked", HumanAction: true}},
+			{name: "project_lock_order", projectLock: true, want: "human_action", body: humanReport, disposition: &tracker.NativeDisposition{Status: "blocked", HumanAction: true}},
 			{name: "ordinary_completion"},
 			{name: "typed_complete", disposition: &tracker.NativeDisposition{Status: workpad.StatusComplete}},
 			{name: "report_only_human", body: humanReport, want: "human_action"},
-			{name: "report_only_permission", body: permissionReport, want: "permission_wait"},
+			{name: "report_only_permission", body: permissionReport, want: "progress"},
 			{name: "malformed_report", body: "```detent-status\nschema: 1\nstatus: blocked\nhuman_action: [\n```"},
 			{name: "typed_complete_overrides_report", body: humanReport, disposition: &tracker.NativeDisposition{Status: workpad.StatusComplete}},
 			{name: "pending_report_only_human", body: humanReport, pending: true, want: "progress"},
@@ -238,12 +238,12 @@ func TestRunnerClaimFactsRecoverOnlyVerifiedCurrentSource(t *testing.T) {
 					if current.ClaimDisposition != nil {
 						plan := legacyPlan
 						plan.LatestAttempt = current
-						wantHeld := test.want == "human_action" || test.want == "permission_wait" || test.want == "recorded_acceptance"
+						wantHeld := test.want == "human_action" || test.want == "recorded_acceptance"
 						if got := nativeClaimDispatchSatisfied(plan); got != wantHeld {
 							t.Fatalf("unrequested work held=%t want %t", got, wantHeld)
 						}
 						plan.Item.DispatchRequestedAt = &now
-						if got := nativeClaimDispatchSatisfied(plan); got != (test.want != "progress") {
+						if got := nativeClaimDispatchSatisfied(plan); got != wantHeld {
 							t.Fatalf("explicit generation consumed=%t for %q", got, test.want)
 						}
 						if test.want == "" {

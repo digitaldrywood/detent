@@ -21,6 +21,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubclient"
 	"github.com/digitaldrywood/detent/internal/hubclient/api/validationclient"
 	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -590,7 +591,7 @@ type deleteLockProbeStorage struct {
 func (s *deleteLockProbeStorage) Delete(ctx context.Context, key string) error {
 	s.deletes++
 	s.locks.mu.Lock()
-	entry := s.locks.entries[s.organization]
+	entry := s.locks.entries[attachmentLockKey(s.organization, attachmentNamespaceBlobs)]
 	s.locks.mu.Unlock()
 	if entry != nil {
 		if entry.TryRLock() {
@@ -650,18 +651,177 @@ func (s *lockProbeStorage) Walk(ctx context.Context, prefix string, visit func(a
 	return s.Storage.Walk(ctx, prefix, func(object attachment.Object) error {
 		s.visits++
 		s.locks.mu.Lock()
-		entry := s.locks.entries[s.organization]
-		s.locks.mu.Unlock()
-		if entry != nil {
-			if entry.TryRLock() {
-				entry.RUnlock()
-			} else {
-				s.blocked++
+		for _, ns := range attachmentNamespaces {
+			if entry := s.locks.entries[attachmentLockKey(s.organization, ns)]; entry != nil {
+				if entry.TryRLock() {
+					entry.RUnlock()
+				} else {
+					s.blocked++
+				}
 			}
 		}
+		s.locks.mu.Unlock()
 		if refresh := s.refresh[object.Key]; refresh != nil {
 			refresh()
 		}
 		return visit(object)
+	})
+}
+
+func TestAttachmentLocksNamespaceIsolationPreventsReentrantDeadlock(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name   string
+		writer func(*attachmentLocks, string) func()
+	}{
+		{
+			name: "attachments namespace sweep writer does not deadlock upload calling StoreDetail",
+			writer: func(l *attachmentLocks, org string) func() {
+				return l.lockNamespace(org, attachmentNamespaceAttachments, true)
+			},
+		},
+		{
+			name: "org-wide writer does not deadlock upload calling StoreDetail",
+			writer: func(l *attachmentLocks, org string) func() {
+				return l.lock(org, true)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var locks attachmentLocks
+			org := "org_example"
+
+			releaseUpload := locks.lockNamespace(org, attachmentNamespaceAttachments, false)
+			uploadReleased := false
+
+			writerAcquired := make(chan struct{})
+			writerDone := make(chan struct{})
+			t.Cleanup(func() {
+				if !uploadReleased {
+					releaseUpload()
+				}
+				<-writerDone
+			})
+			go func() {
+				defer close(writerDone)
+				unlockWriter := tc.writer(&locks, org)
+				close(writerAcquired)
+				unlockWriter()
+			}()
+
+			testenv.WaitUntil(t, t.Context(), func() error {
+				locks.mu.Lock()
+				entry := locks.entries[attachmentLockKey(org, attachmentNamespaceAttachments)]
+				locks.mu.Unlock()
+				if entry == nil {
+					return errors.New("lock entry not yet created")
+				}
+				if entry.TryRLock() {
+					entry.RUnlock()
+					return errors.New("writer not yet queued")
+				}
+				return nil
+			})
+
+			select {
+			case <-writerAcquired:
+				t.Fatal("writer acquired lock while upload reader held attachments namespace")
+			default:
+			}
+
+			blobDone := make(chan struct{})
+			t.Cleanup(func() {
+				if !uploadReleased {
+					uploadReleased = true
+					releaseUpload()
+				}
+				<-blobDone
+			})
+			go func() {
+				defer close(blobDone)
+				releaseBlob := locks.lockNamespace(org, attachmentNamespaceBlobs, false)
+				releaseBlob()
+			}()
+			waitCtx := testenv.WaitContext(t, t.Context())
+			select {
+			case <-blobDone:
+			case <-waitCtx.Done():
+				t.Fatal("StoreDetail blobs namespace lock deadlocked behind queued attachments writer")
+			}
+
+			uploadReleased = true
+			releaseUpload()
+			<-writerDone
+		})
+	}
+	t.Run("archive deletion receipt locks blobs namespace against concurrent blob publication", func(t *testing.T) {
+		var locks attachmentLocks
+		org := "org_example"
+		ns := attachmentDeletionNamespace(attachment.AttachmentDeletionReceipt{
+			Archive: &attachment.ArchiveDeletionTarget{Key: "orgs/org_example/blobs/sha256/aa/bb"},
+		})
+		if ns != attachmentNamespaceBlobs {
+			t.Fatalf("archive deletion namespace = %q, want %q", ns, attachmentNamespaceBlobs)
+		}
+		if got := attachmentDeletionNamespace(attachment.AttachmentDeletionReceipt{ID: "att_1"}); got != attachmentNamespaceAttachments {
+			t.Fatalf("attachment deletion namespace = %q, want %q", got, attachmentNamespaceAttachments)
+		}
+		releaseDelete := locks.lockNamespace(org, ns, true)
+		deleteReleased := false
+		pubAcquired := make(chan struct{})
+		pubDone := make(chan struct{})
+		t.Cleanup(func() {
+			if !deleteReleased {
+				releaseDelete()
+			}
+			<-pubDone
+		})
+		go func() {
+			defer close(pubDone)
+			releasePub := locks.lockNamespace(org, attachmentNamespaceBlobs, false)
+			close(pubAcquired)
+			releasePub()
+		}()
+		testenv.WaitUntil(t, t.Context(), func() error {
+			locks.mu.Lock()
+			entry := locks.entries[attachmentLockKey(org, attachmentNamespaceBlobs)]
+			users := 0
+			if entry != nil {
+				users = entry.users
+			}
+			locks.mu.Unlock()
+			if users < 2 {
+				return errors.New("publisher not yet waiting on blobs namespace lock")
+			}
+			return nil
+		})
+		select {
+		case <-pubAcquired:
+			t.Fatal("blob publication acquired lock while archive deletion held blobs write lock")
+		default:
+		}
+		uploadDone := make(chan struct{})
+		t.Cleanup(func() {
+			if !deleteReleased {
+				deleteReleased = true
+				releaseDelete()
+			}
+			<-uploadDone
+		})
+		go func() {
+			defer close(uploadDone)
+			releaseUpload := locks.lockNamespace(org, attachmentNamespaceAttachments, false)
+			releaseUpload()
+		}()
+		waitCtx := testenv.WaitContext(t, t.Context())
+		select {
+		case <-uploadDone:
+		case <-waitCtx.Done():
+			t.Fatal("attachments upload lock blocked behind archive deletion blobs write lock")
+		}
+		deleteReleased = true
+		releaseDelete()
+		<-pubDone
 	})
 }

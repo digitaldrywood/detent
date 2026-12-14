@@ -92,6 +92,9 @@ func newEntryFixtureOn(t *testing.T, database *sql.DB, logger *slog.Logger, conf
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = service.Close() })
+	if service.authResealDone != nil {
+		<-service.authResealDone
+	}
 	if !hadBackground {
 		if err := service.closeAllocator(); err != nil {
 			t.Fatal(err)
@@ -474,7 +477,7 @@ func TestSharedEntryBoundaries(t *testing.T) {
 						t.Fatalf("tenant failure = %d: %s", response.StatusCode, response.Body)
 					}
 					if request.html {
-						assertEntryFallback(t, alice, response.Body)
+						assertEntryFallback(t, alice, response.Body, "alice@example.test")
 						if !strings.HasPrefix(response.Header.Get("Content-Type"), "text/html") || !strings.Contains(response.Body, `href="`+strings.ReplaceAll(request.path, "&", "&amp;")+`" class="entry-button entry-primary">Try again`) {
 							t.Fatalf("browser failure lost HTML or retry path: %s", response.Body)
 						}
@@ -950,6 +953,19 @@ func TestValidReturnPath(t *testing.T) {
 		{"/example-org/../settings", "", false},
 		{"/example-org/logout", "", false},
 		{"/oauth/authorize", "", false},
+		{"/oauth/device", "", true},
+		{"/oauth/device?user_code=WDJB-MJHT", "", true},
+		{"/oauth/device?user_code=wdjb-mjht", "", false},
+		{"/oauth/device?user_code=WDJBMJHT", "", false},
+		{"/oauth/device?user_code=WDJB%2DMJHT", "", false},
+		{"/oauth/device?user_code=WDJB-MJHT&next=/organizations", "", false},
+		{"/oauth/device?user_code=WDJB-MJHT#fragment", "", false},
+		{"/oauth/device/", "", false},
+		{"/oauth/device/confirm/example-request", "", false},
+		{"/oauth/device/consent/example-request", "", false},
+		{"/oauth/device", "org_a", false},
+		{"/oauth/device?user_code=WDJB-MJHT", "org_a", false},
+		{"/device?user_code=WDJB-MJHT", "", false},
 		{"/mcp", "", false},
 		{"/example-org/example-project/issues/1", "org_a", false},
 	} {

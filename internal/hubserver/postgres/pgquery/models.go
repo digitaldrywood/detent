@@ -613,6 +613,13 @@ type ChangeVersion struct {
 	LandedPayloadFormatVersion int16
 }
 
+type ChangeVersionSourceInvalidation struct {
+	OrganizationID tracker.OrganizationID
+	ChangeID       string
+	VersionID      string
+	InvalidatedAt  time.Time
+}
+
 type ChangeViewedFile struct {
 	OrganizationID tracker.OrganizationID
 	ProjectID      tracker.ProjectID
@@ -1990,6 +1997,7 @@ type IssueLabel struct {
 	ProjectID      tracker.ProjectID
 	WorkItemID     string
 	Label          string
+	ListLabel      *string
 }
 
 type IssueNotificationCursor struct {
@@ -3438,6 +3446,11 @@ type Organization struct {
 	ModelPageSourceAt          time.Time
 }
 
+type OrganizationClaimWatermark struct {
+	OrganizationID tracker.OrganizationID
+	Watermark      int64
+}
+
 type OrganizationSecret struct {
 	OrganizationID   tracker.OrganizationID
 	Kind             string
@@ -3692,6 +3705,21 @@ type PlatformOauthClientRedirectUri struct {
 	Uri      string
 }
 
+type PlatformOauthDeviceRequest struct {
+	DeviceHash          string
+	UserCode            string
+	ClientID            string
+	RunnerChoice        bool
+	ExpiresAt           time.Time
+	NextPollAt          time.Time
+	PollIntervalSeconds int32
+	Denied              bool
+	OrganizationID      *string
+	GrantID             *string
+	ConsumedAt          *time.Time
+	RunnerNameEdit      bool
+}
+
 type PlatformOauthGrant struct {
 	ID               string
 	ClientID         string
@@ -3707,6 +3735,7 @@ type PlatformOauthGrant struct {
 	AccessExpiresAt  *time.Time
 	RunnerScope      string
 	RunnerProjectIds []string
+	RunnerName       *string
 }
 
 type PlatformOauthRefreshToken struct {
@@ -4441,6 +4470,7 @@ type ProjectOnboardingPage struct {
 	PageRunnersItemLocalChecksValueBackendS605ef26c606d9b86   []string
 	PageRunnersItemLocalChecksValueBackendSignIn              []int64
 	PageRunnersItemRunnerCheckOnly                            []bool
+	PageRunnersItemRunnerAntigravityHome                      []string
 }
 
 type ProjectOnboardingPageAccess struct {
@@ -4681,18 +4711,22 @@ type ProviderReservationUsageWindow struct {
 }
 
 type QueueEntry struct {
-	OrganizationID   tracker.OrganizationID
-	ProjectID        tracker.ProjectID
-	WorkItemID       string
-	Scope            string
-	State            string
-	Rank             string
-	PriorityOverride pgtype.Int4
-	CreatedAt        time.Time
-	UpdatedAt        time.Time
-	ListPriority     pgtype.Int4
-	ListRankMissing  pgtype.Int4
-	ListRank         *string
+	OrganizationID    tracker.OrganizationID
+	ProjectID         tracker.ProjectID
+	WorkItemID        string
+	Scope             string
+	State             string
+	Rank              string
+	PriorityOverride  pgtype.Int4
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+	ListPriority      pgtype.Int4
+	ListRankMissing   pgtype.Int4
+	ListRank          *string
+	ListState         *string
+	ListLane          pgtype.Int4
+	DispatchWaitSince *time.Time
+	ListWaitMinute    pgtype.Int8
 }
 
 type ReleaseAuditCheckpoint struct {
@@ -5217,6 +5251,7 @@ type RunnerIdentity struct {
 	CapacityRequestRevision    string
 	CapacityRequestLimit       int32
 	CapacityRequestBackend     string
+	AntigravityHome            string
 }
 
 type RunnerIdentityEvent struct {

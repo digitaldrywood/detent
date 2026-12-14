@@ -171,7 +171,7 @@ func TestEventAndTickDispatchEligibilityParity(t *testing.T) {
 		{name: "retry deferral", prepare: func(_ *Config, state *State, issue *connector.Issue) {
 			state.Retry[issue.ID] = Retry{Issue: *issue, DueAt: now.Add(time.Hour)}
 		}},
-		{name: "current head checks", prepare: func(cfg *Config, _ *State, issue *connector.Issue) {
+		{name: "current head checks allow repair", wantRunning: true, prepare: func(cfg *Config, _ *State, issue *connector.Issue) {
 			cfg.AutoPromote.ReworkState = "Rework"
 			issue.State = "Rework"
 			issue.PullRequest = &connector.PullRequest{Number: 10, State: "open", CIStatus: "pending"}

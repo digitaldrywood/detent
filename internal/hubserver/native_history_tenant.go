@@ -21,6 +21,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workpad"
 )
 
 func (s *Service) readHistoryTenant(ctx context.Context, scope hubscope.NativeScope, item string, params url.Values) (tracker.Page[tracker.CollaborationEvent], error) {
@@ -128,6 +129,19 @@ func (s *Service) readHistoryTenant(ctx context.Context, scope hubscope.NativeSc
 		case "blockers":
 			data := event.Data
 			event.Data = tracker.CollaborationData{Revision: data.Revision, FromState: data.FromState, ToState: data.ToState, Reason: data.Reason}
+			if event.Type == "workflow.transitioned" {
+				if data.Operation == "operator_stop" {
+					event.Data.Operation = data.Operation
+				} else if event.Actor.Kind == "runner" {
+					if action := workerHumanAction(data.ReasonDetail); action != "" {
+						question := workpad.QuestionDetail("", action)
+						if len(question) > workpad.MaxFinalSummaryBytes {
+							question = workpad.QuestionDetail("", truncateUTF8(action, maxRecordedWorkerHumanActionBytes))
+						}
+						event.Data.ReasonDetail = question
+					}
+				}
+			}
 			if data.Run != nil {
 				event.Data.Run = &tracker.NativeRunData{AttemptID: data.Run.AttemptID, FencingToken: data.Run.FencingToken}
 			}

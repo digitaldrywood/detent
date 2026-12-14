@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -68,7 +69,7 @@ func (s *ChangeEvidence) ClearedAuditHold(ctx context.Context, scope hubscope.Na
 		receipt != nil && audit.SessionID != receipt.Disposition.AuditRunID || audit.Run.ID != audit.SessionID || audit.Run.IssueID != string(facts.change.WorkItemID) {
 		return nil, false, nil
 	}
-	action := strings.TrimSpace(audit.Run.HumanAction())
+	action := legacyAuditHoldQuestion(audit.Run)
 	if action == "" {
 		return nil, false, nil
 	}
@@ -165,4 +166,26 @@ func (s *ChangeEvidence) readAuditHoldEvidence(ctx context.Context, scope hubsco
 		return nil
 	})
 	return facts, err
+}
+
+func legacyAuditHoldQuestion(run securityaudit.Run) string {
+	if !(securityaudit.Result{Findings: run.Findings}).NeedsVerification() {
+		return ""
+	}
+	var leads []string
+	for _, finding := range run.Findings {
+		if finding.Certainty != securityaudit.CertaintyUndetermined {
+			continue
+		}
+		first := securityaudit.CertaintyUndetermined
+		if run.Verification != nil {
+			for _, initial := range run.Verification.Initial.Findings {
+				if initial.ID == finding.ID {
+					first = initial.Certainty
+				}
+			}
+		}
+		leads = append(leads, fmt.Sprintf("%s: first verdict %s; higher-model verdict %s; unresolved fact: %s", finding.ID, first, finding.Certainty, finding.UnresolvedFact))
+	}
+	return "Decide the security audit leads from the supplied evidence: " + strings.Join(leads, "; ")
 }

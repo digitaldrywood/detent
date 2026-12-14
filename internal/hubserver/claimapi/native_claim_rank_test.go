@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/budget"
 	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
@@ -115,7 +114,7 @@ func (f *fakeRankReader) BillingMonthlyAdmission(context.Context, tracker.WorkIt
 	return billingstore.MonthlyAdmission{}, corestore.ErrNotFound
 }
 
-func TestNativeClaimRankCompetitorClaimableChecksSourceAvailability(t *testing.T) {
+func TestNativeClaimRankCompetitorIgnoresHistoricalSource(t *testing.T) {
 	t.Parallel()
 	const (
 		orgID     = tracker.OrganizationID("org_example")
@@ -226,47 +225,80 @@ func TestNativeClaimRankCompetitorClaimableChecksSourceAvailability(t *testing.T
 	}
 
 	for _, tc := range []struct {
-		name           string
-		reader         *fakeRankReader
-		readCheckpoint func(context.Context, hubrecords.TenantAttemptSnapshot) (*tracker.NativeCheckpoint, error)
-		machineID      tracker.MachineID
-		runnerID       string
-		wantClaimable  bool
-		wantErr        error
+		name          string
+		reader        *fakeRankReader
+		machineID     tracker.MachineID
+		runnerID      string
+		wantClaimable bool
+		wantErr       error
 	}{
 		{
-			name:          "no pinned source outranks lower project",
+			name:          "no prior source outranks lower project",
 			reader:        &fakeRankReader{},
 			machineID:     "machine_this",
 			runnerID:      "runner_this",
 			wantClaimable: true,
 		},
 		{
-			name: "unreadable checkpoint does not outrank lower project",
+			name: "unreadable classified sole-copy checkpoint without change allows fresh claim",
 			reader: &fakeRankReader{
 				hasAtt:      true,
 				hasRunEvent: true,
 				archives:    checkpointArchives,
 				attempt: leasestore.Attempt{
-					ID:                  "attempt_unreadable",
-					OrganizationID:      orgID,
-					IssueID:             42,
-					LeaseID:             "lease_old",
-					PayloadObjectKey:    checkpointKey,
-					CheckpointObjectKey: &checkpointKey,
+					ID:                        "attempt_unreadable",
+					OrganizationID:            orgID,
+					IssueID:                   42,
+					LeaseID:                   "lease_old",
+					PayloadObjectKey:          checkpointKey,
+					CheckpointObjectKey:       &checkpointKey,
+					CheckpointPreservesSource: new(true),
 				},
 				lease:  leasestore.Lease{LeaseID: "lease_old", MachineID: "machine_other"},
 				runner: runnerstore.Identity{RunnerID: "runner_other"},
 			},
-			readCheckpoint: func(context.Context, hubrecords.TenantAttemptSnapshot) (*tracker.NativeCheckpoint, error) {
-				return nil, artifact.ErrIntegrity
+			machineID:     "machine_this",
+			runnerID:      "runner_this",
+			wantClaimable: true,
+		},
+		{
+			name: "unreadable checkpoint with unstored change allows fresh claim",
+			reader: &fakeRankReader{
+				hasChange: true,
+				change:    eventstore.Change{ID: "chg_1", CurrentVersionID: &verID},
+				hasVer:    true,
+				version: eventstore.Version{
+					ID:                  "ver_1",
+					OrganizationID:      orgID,
+					ChangeID:            "chg_1",
+					HeadSHA:             "deadbeef",
+					AttemptID:           "attempt_unreadable",
+					PayloadObjectKey:    versionRef.Key,
+					PayloadSHA256:       versionRef.SHA256,
+					PayloadBytes:        versionRef.CompressedSize,
+					PayloadContentBytes: versionRef.UncompressedSize,
+				},
+				hasAtt:      true,
+				hasRunEvent: true,
+				archives:    checkpointArchives,
+				attempt: leasestore.Attempt{
+					ID:                        "attempt_unreadable",
+					OrganizationID:            orgID,
+					IssueID:                   42,
+					LeaseID:                   "lease_old",
+					PayloadObjectKey:          checkpointKey,
+					CheckpointObjectKey:       &checkpointKey,
+					CheckpointPreservesSource: new(true),
+				},
+				lease:  leasestore.Lease{LeaseID: "lease_old", MachineID: "machine_other"},
+				runner: runnerstore.Identity{RunnerID: "runner_other"},
 			},
 			machineID:     "machine_this",
 			runnerID:      "runner_this",
-			wantClaimable: false,
+			wantClaimable: true,
 		},
 		{
-			name: "unstored change pinned to another runner does not outrank this runner",
+			name: "unstored change owned by a different runner still outranks",
 			reader: &fakeRankReader{
 				hasChange: true,
 				change:    eventstore.Change{ID: "chg_1", CurrentVersionID: &verID},
@@ -294,10 +326,10 @@ func TestNativeClaimRankCompetitorClaimableChecksSourceAvailability(t *testing.T
 			},
 			machineID:     "machine_this",
 			runnerID:      "runner_this",
-			wantClaimable: false,
+			wantClaimable: true,
 		},
 		{
-			name: "unstored change pinned to same runner still outranks",
+			name: "unstored change owned by the same runner still outranks",
 			reader: &fakeRankReader{
 				hasChange: true,
 				change:    eventstore.Change{ID: "chg_1", CurrentVersionID: &verID},
@@ -328,47 +360,43 @@ func TestNativeClaimRankCompetitorClaimableChecksSourceAvailability(t *testing.T
 			wantClaimable: true,
 		},
 		{
-			name: "missing competitor version is skipped as stale",
+			name: "missing optional version source does not affect rank",
 			reader: &fakeRankReader{
 				hasChange: true,
 				change:    eventstore.Change{ID: "chg_1", CurrentVersionID: &verID},
 			},
 			machineID:     "machine_this",
 			runnerID:      "runner_this",
-			wantClaimable: false,
+			wantClaimable: true,
 		},
 		{
-			name: "storage outage on checkpoint read fails closed",
+			name: "optional checkpoint is irrelevant to rank",
 			reader: &fakeRankReader{
 				hasAtt:      true,
 				hasRunEvent: true,
 				archives:    checkpointArchives,
 				attempt: leasestore.Attempt{
-					ID:                  "attempt_storage",
-					OrganizationID:      orgID,
-					IssueID:             42,
-					LeaseID:             "lease_old",
-					PayloadObjectKey:    checkpointKey,
-					CheckpointObjectKey: &checkpointKey,
+					ID:                        "attempt_storage",
+					OrganizationID:            orgID,
+					IssueID:                   42,
+					LeaseID:                   "lease_old",
+					PayloadObjectKey:          checkpointKey,
+					CheckpointObjectKey:       &checkpointKey,
+					CheckpointPreservesSource: new(true),
 				},
 				lease:  leasestore.Lease{LeaseID: "lease_old", MachineID: "machine_other"},
 				runner: runnerstore.Identity{RunnerID: "runner_other"},
 			},
-			readCheckpoint: func(context.Context, hubrecords.TenantAttemptSnapshot) (*tracker.NativeCheckpoint, error) {
-				return nil, artifact.ErrStorage
-			},
-			machineID: "machine_this",
-			runnerID:  "runner_this",
-			wantErr:   artifact.ErrStorage,
+			machineID:     "machine_this",
+			runnerID:      "runner_this",
+			wantClaimable: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			deps := Deps{
 				Repository: fakeRankRepo{reader: tc.reader},
 				DetailsFor: func(context.Context) attachment.DetailStore { return details },
-				AnsweredExclusion: func(context.Context, hubscope.NativeScope, hubrecords.NativeClaimPlan, time.Time) (*tracker.NativeAnsweredExclusion, bool, error) {
-					return nil, false, nil
-				},
+
 				EvaluateContract: func(hubrecords.NativeClaimPlan) (ContractEvaluation, error) {
 					return ContractEvaluation{Allowed: true}, nil
 				},
@@ -378,26 +406,24 @@ func TestNativeClaimRankCompetitorClaimableChecksSourceAvailability(t *testing.T
 				MonthlyCostExposure: func(leasestore.Machine, bool, bool) budget.CostExposure {
 					return budget.CostExposure{}
 				},
-				ReadCheckpoint: tc.readCheckpoint,
 			}
-			competitor := nativeClaimRankCompetitor{
+			pctx := &shortlistProjectContext{
 				scope:   hubscope.NativeScope{Organization: orgID, Project: projectID},
 				request: tracker.NativeClaim{PolicyID: descriptor.ID},
-				plans:   []hubrecords.NativeClaimPlan{basePlan},
 			}
 			identity := runnerstore.Identity{RunnerID: tc.runnerID, MachineID: tc.machineID}
-			got, err := deps.nativeClaimRankCompetitorClaimable(t.Context(), competitor, tracker.NativeClaim{PolicyID: descriptor.ID}, identity, leasestore.Machine{ID: string(tc.machineID)}, nil, map[string]bool{}, now)
+			got, err := deps.shortlistCandidateEligible(t.Context(), pctx, basePlan, tracker.NativeClaim{PolicyID: descriptor.ID}, identity, leasestore.Machine{ID: string(tc.machineID)}, nil, map[runnerstore.ProviderAccountKey]bool{}, now)
 			if tc.wantErr != nil {
 				if !errors.Is(err, tc.wantErr) {
-					t.Fatalf("nativeClaimRankCompetitorClaimable() error = %v, want %v", err, tc.wantErr)
+					t.Fatalf("shortlistCandidateEligible() error = %v, want %v", err, tc.wantErr)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("nativeClaimRankCompetitorClaimable() error = %v", err)
+				t.Fatalf("shortlistCandidateEligible() error = %v", err)
 			}
 			if got != tc.wantClaimable {
-				t.Fatalf("nativeClaimRankCompetitorClaimable() = %t, want %t", got, tc.wantClaimable)
+				t.Fatalf("shortlistCandidateEligible() = %t, want %t", got, tc.wantClaimable)
 			}
 		})
 	}

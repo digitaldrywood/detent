@@ -48,7 +48,11 @@ func TestCutoverContractAtomicallyPinsSourcesAndDestinationMappings(t *testing.T
 		for _, id := range []string{"first", "second"} {
 			project := tracker.ProjectID("prj_" + id)
 			checksum := artifact.Digest([]byte(id))
-			commit := postgres.CutoverCommit{ExpectedContentRevision: 2, Receipt: pgquery.StoreCutoverReceiptParams{OrganizationID: org, ProjectID: project, Checkpoint: checksum, SourceProfile: "github_compatible", ExpectedRevision: 1, ReceiptObjectKey: archive.Key, ReceiptSha256: archive.SHA256, ReceiptBytes: archive.CompressedSize, ReceiptContentBytes: archive.UncompressedSize, ActorID: "example", CreatedAt: now}}
+			commit := postgres.CutoverCommit{
+				ExpectedContentRevision: 2,
+				Queues:                  []postgres.CutoverQueueItem{{WorkItemID: tracker.NativeWorkItemID("wi_" + id), ExpectedRevision: 1, State: "Todo", DispatchWaitSince: &now}},
+				Receipt:                 pgquery.StoreCutoverReceiptParams{OrganizationID: org, ProjectID: project, Checkpoint: checksum, SourceProfile: "github_compatible", ExpectedRevision: 1, ReceiptObjectKey: archive.Key, ReceiptSha256: archive.SHA256, ReceiptBytes: archive.CompressedSize, ReceiptContentBytes: archive.UncompressedSize, ActorID: "example", CreatedAt: now},
+			}
 			stale := commit
 			stale.Receipt.ExpectedRevision = 4
 			if err := repository.WriteCutover(t.Context(), org, corestore.Serving, func(w postgres.CutoverWriter) error { _, err := w.CommitProjectCutover(t.Context(), stale); return err }); !errors.Is(err, corestore.ErrRevisionConflict) {
@@ -162,6 +166,21 @@ func TestCutoverContractAtomicallyPinsSourcesAndDestinationMappings(t *testing.T
 				}
 				if imported.SourceRevision != 7 || imported.DestinationID != "wi_"+id {
 					t.Fatalf("neutral record=%+v", imported)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := repository.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
+			for _, id := range []string{"first", "second"} {
+				project := tracker.ProjectID("prj_" + id)
+				entry, err := r.QueueEntry(t.Context(), project, tracker.NativeWorkItemID("wi_"+id), string(project))
+				if err != nil {
+					return err
+				}
+				if entry.DispatchWaitSince == nil || !entry.DispatchWaitSince.Equal(now) {
+					t.Fatalf("cutover queue entry DispatchWaitSince = %v, want %v", entry.DispatchWaitSince, now)
 				}
 			}
 			return nil

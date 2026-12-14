@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestScratchRejectsUnaccountedCgroupMemory(t *testing.T) {
@@ -153,6 +155,62 @@ func TestWorkerAndValidationScratchShareAvailableMemory(t *testing.T) {
 			}
 			held = held[1:]
 			acquire(false)
+		})
+	}
+}
+
+func TestRemoveValidationCgroupRetriesEBUSY(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		errs       []error
+		wantErr    error
+		wantCalls  int
+		wantSleeps int
+	}{
+		{
+			name:       "retries EBUSY until removed",
+			errs:       []error{syscall.EBUSY, syscall.EBUSY, nil},
+			wantCalls:  3,
+			wantSleeps: 2,
+		},
+		{
+			name:       "treats ErrNotExist after EBUSY as removed",
+			errs:       []error{syscall.EBUSY, os.ErrNotExist},
+			wantCalls:  2,
+			wantSleeps: 1,
+		},
+		{
+			name:       "returns non-EBUSY immediately",
+			errs:       []error{syscall.EACCES},
+			wantErr:    syscall.EACCES,
+			wantCalls:  1,
+			wantSleeps: 0,
+		},
+		{
+			name:       "returns EBUSY when attempts exhausted",
+			errs:       []error{syscall.EBUSY},
+			wantErr:    syscall.EBUSY,
+			wantCalls:  validationCgroupRemoveAttempts,
+			wantSleeps: validationCgroupRemoveAttempts - 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			calls, sleeps := 0, 0
+			err := removeValidationCgroup(func(string) error {
+				idx := min(calls, len(tc.errs)-1)
+				calls++
+				return tc.errs[idx]
+			}, "/mnt/cgroup2/detent-validation-test", func(time.Duration) {
+				sleeps++
+			})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			if calls != tc.wantCalls || sleeps != tc.wantSleeps {
+				t.Fatalf("calls=%d sleeps=%d, want %d %d", calls, sleeps, tc.wantCalls, tc.wantSleeps)
+			}
 		})
 	}
 }

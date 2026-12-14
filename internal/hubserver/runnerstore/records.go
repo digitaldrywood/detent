@@ -85,6 +85,7 @@ type Identity struct {
 	ProjectRanks          map[tracker.ProjectID]int
 	OS                    string
 	Architecture          string
+	AntigravityHome       string
 	CreatedAt             time.Time
 	ExpiresAt             time.Time
 	LastHeartbeatAt       time.Time

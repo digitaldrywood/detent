@@ -69,6 +69,7 @@ type HostedFleetRunner struct {
 	State              string                                     `json:"state"`
 	OS                 string                                     `json:"os"`
 	Architecture       string                                     `json:"architecture"`
+	AntigravityHome    string                                     `json:"antigravity_home,omitempty"`
 	ClaimRefusalReason string                                     `json:"claim_refusal_reason"`
 	Version            string                                     `json:"version"`
 	HostCapacity       int                                        `json:"host_capacity"`
@@ -216,6 +217,7 @@ type Deps struct {
 	PrepareLandingRenewal    func(ctx context.Context, scope hubscope.NativeScope, leaseID string, capacity int) (*LandingRenewal, error)
 	ReserveLandingRenewal    func(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, p *LandingRenewal, lease leasestore.Lease, capacity int64) (int64, error)
 	CheckLegacyLeaseSelector func(ctx context.Context, scope hubscope.NativeScope, leaseID tracker.LeaseID) error
+	ReadAttemptRun           func(context.Context, hubrecords.TenantAttemptSnapshot) (tracker.NativeRunData, error)
 	ReadNativeRunCommand     func(ctx context.Context, scope hubscope.NativeScope, cmd eventstore.RunCommand, fn func(context.Context, tenantstore.Reader) error) error
 	WriteNativeRunCommand    func(ctx context.Context, scope hubscope.NativeScope, cmd eventstore.RunCommand, fn func(context.Context, tenantstore.Writer) error) error
 	ValidateHumanLease       func(ctx context.Context, r tenantstore.Reader, authority *hubrecords.NativeLeaseAuthority) error

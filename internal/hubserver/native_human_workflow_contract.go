@@ -48,7 +48,7 @@ func applyHumanWorkflowContract(issue *tracker.NativeIssue, previousState string
 		issue.IssueContract.HumanAction = ""
 	}
 	if issue.IssueContract != nil && issue.IssueContract.ReturnState == request.State {
-		if issue.IssueContract.HumanAction != "" || !contract.Evaluate(hubrecords.NativeContractIssue(*issue)).Satisfied() {
+		if issue.IssueContract.HumanAction != "" {
 			return hubapi.NativePublicInvalid("Human confirmation is required to clear the issue contract hold")
 		}
 		issue.IssueContract.ReturnState = ""

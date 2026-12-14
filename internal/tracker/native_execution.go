@@ -279,6 +279,13 @@ type NativeLandingReceipt struct {
 	WorkspaceRetired bool `json:"workspace_retired,omitempty"`
 }
 
+func NativeLandingPendingWait(landed, waiting bool, refusalKind, ciState string) bool {
+	if landed || refusalKind == "conflict" {
+		return false
+	}
+	return waiting || refusalKind == "base_moved" || refusalKind == "" && ciState == "pending"
+}
+
 type NativeRESTEvidence struct {
 	DivergencesDropped int                    `json:"divergences_dropped"`
 	WindowsDropped     int                    `json:"windows_dropped"`

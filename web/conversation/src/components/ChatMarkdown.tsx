@@ -61,6 +61,7 @@ import React, {
   useCallback,
   memo,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -103,6 +104,13 @@ import {
   showExternalLinkContextMenu,
 } from "./chat/externalLinkContextMenu";
 import { hasSpecificPierreIconForFileName, syntheticFileNameForLanguageId } from "../pierre-icons";
+import { CopyButton } from "./CopyButton";
+import {
+  ANCHORED_COPY_TOAST_TIMEOUT_MS,
+  anchoredToastManager,
+  showAnchoredCopyErrorToast,
+  showAnchoredCopySuccessToast,
+} from "./ui/anchoredCopyToast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 import { Button } from "./ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "./ui/collapsible";
@@ -170,7 +178,7 @@ import {
   useOpenChangeRequestLink,
 } from "~/lib/openPullRequestLink";
 import { useOpenLink } from "../browser/useOpenLink";
-import { writeTextToClipboard } from "../hooks/useCopyToClipboard";
+import { useCopyToClipboard, writeTextToClipboard } from "../hooks/useCopyToClipboard";
 import { isPreviewSupportedInRuntime } from "../previewStateStore";
 import { isAbsolutePath, resolvePathLinkTarget } from "../terminal-links";
 import {
@@ -322,8 +330,6 @@ interface MarkdownActionFailureContext {
   readonly operation: string;
   readonly target?: string;
   readonly format?: "markdown" | "csv";
-  readonly language?: string;
-  readonly fenceTitle?: string;
   readonly copyTarget?: string;
 }
 
@@ -679,13 +685,28 @@ function readInitialWordWrapSetting(): boolean {
 }
 
 function MarkdownTable({ children, ...props }: React.ComponentProps<"table">) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
   const tableRef = useRef<HTMLTableElement | null>(null);
+  const copyTriggerRef = useRef<HTMLButtonElement>(null);
+  const copyToastId = useRef<string>(undefined);
   const [expanded, setExpanded] = useState(readInitialWordWrapSetting);
-  const [copied, setCopied] = useState(false);
-  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const expandLabel = expanded ? "Collapse table cells" : "Expand table cells";
-  const copyLabel = copied ? "Copied" : "Copy table";
+  const closeCopyToast = useCallback(() => {
+    if (!copyToastId.current) return;
+    anchoredToastManager.close(copyToastId.current);
+    copyToastId.current = undefined;
+  }, []);
+  const { copyToClipboard, status } = useCopyToClipboard<"markdown" | "csv">({
+    target: "table",
+    timeout: ANCHORED_COPY_TOAST_TIMEOUT_MS,
+    onCopy: () => {
+      copyToastId.current = showAnchoredCopySuccessToast(copyTriggerRef);
+    },
+    onError: (error, format) => {
+      copyToastId.current = showAnchoredCopyErrorToast(copyTriggerRef);
+      reportMarkdownActionFailure({ operation: "copy-table", format }, error);
+    },
+  });
+  useLayoutEffect(() => closeCopyToast, [closeCopyToast]);
 
   function toggleExpanded() {
     const table = tableRef.current;
@@ -711,45 +732,19 @@ function MarkdownTable({ children, ...props }: React.ComponentProps<"table">) {
     setExpanded((value) => !value);
   }
 
-  const handleCopy = useCallback((format: "markdown" | "csv") => {
-    const table = containerRef.current?.querySelector("table");
-    if (!table || typeof navigator === "undefined" || navigator.clipboard == null) {
-      return;
-    }
+  function handleCopy(format: "markdown" | "csv") {
+    const table = tableRef.current;
+    if (!table) return;
     const text =
       format === "markdown"
         ? serializeTableElementToMarkdown(table)
         : serializeTableElementToCsv(table);
-    void navigator.clipboard
-      .writeText(text)
-      .then(() => {
-        if (copiedTimerRef.current != null) {
-          clearTimeout(copiedTimerRef.current);
-        }
-        setCopied(true);
-        copiedTimerRef.current = setTimeout(() => {
-          setCopied(false);
-          copiedTimerRef.current = null;
-        }, 1200);
-      })
-      .catch((cause) => {
-        reportMarkdownActionFailure({ operation: "copy-table", format }, cause);
-      });
-  }, []);
-
-  useEffect(
-    () => () => {
-      if (copiedTimerRef.current != null) {
-        clearTimeout(copiedTimerRef.current);
-        copiedTimerRef.current = null;
-      }
-    },
-    [],
-  );
+    closeCopyToast();
+    copyToClipboard(text, format);
+  }
 
   return (
     <div
-      ref={containerRef}
       className="chat-markdown-table-container"
       data-expanded={expanded ? "true" : "false"}
     >
@@ -778,25 +773,26 @@ function MarkdownTable({ children, ...props }: React.ComponentProps<"table">) {
           <TooltipPopup side="top">{expandLabel}</TooltipPopup>
         </Tooltip>
         <Menu>
-          <Tooltip>
+          <Tooltip disabled={status !== "idle"}>
             <TooltipTrigger
               render={
                 <MenuTrigger
                   render={
                     <Button
+                      ref={copyTriggerRef}
                       type="button"
                       variant="ghost"
                       size="icon-xs"
                       className="chat-markdown-chrome-action"
-                      aria-label={copyLabel}
+                      aria-label="Copy table"
                     />
                   }
                 />
               }
             >
-              {copied ? <CheckIcon className="size-3" /> : <CopyIcon className="size-3" />}
+              {status === "copied" ? <CheckIcon className="size-3 text-success" /> : <CopyIcon className="size-3" />}
             </TooltipTrigger>
-            <TooltipPopup side="top">{copyLabel}</TooltipPopup>
+            <TooltipPopup side="top">Copy table</TooltipPopup>
           </Tooltip>
           <MenuPopup align="end">
             <MenuItem onClick={() => handleCopy("markdown")}>Copy as Markdown</MenuItem>
@@ -912,49 +908,8 @@ export function MarkdownCodeBlock({
   theme: "light" | "dark";
   children: ReactNode;
 }) {
-  const [copied, setCopied] = useState(false);
   const [wrapped, setWrapped] = useState(readInitialWordWrapSetting);
-  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wrapLabel = wrapped ? "Disable line wrap" : "Wrap lines";
-  const copyLabel = copied ? "Copied" : "Copy code";
-
-  const handleCopy = useCallback(() => {
-    if (typeof navigator === "undefined" || navigator.clipboard == null) {
-      return;
-    }
-    void navigator.clipboard
-      .writeText(code)
-      .then(() => {
-        if (copiedTimerRef.current != null) {
-          clearTimeout(copiedTimerRef.current);
-        }
-        setCopied(true);
-        copiedTimerRef.current = setTimeout(() => {
-          setCopied(false);
-          copiedTimerRef.current = null;
-        }, 1200);
-      })
-      .catch((cause) => {
-        reportMarkdownActionFailure(
-          {
-            operation: "copy-code-block",
-            language,
-            ...(fenceTitle ? { fenceTitle } : {}),
-          },
-          cause,
-        );
-      });
-  }, [code, fenceTitle, language]);
-
-  useEffect(
-    () => () => {
-      if (copiedTimerRef.current != null) {
-        clearTimeout(copiedTimerRef.current);
-        copiedTimerRef.current = null;
-      }
-    },
-    [],
-  );
 
   return (
     <div
@@ -989,23 +944,7 @@ export function MarkdownCodeBlock({
             </TooltipTrigger>
             <TooltipPopup side="top">{wrapLabel}</TooltipPopup>
           </Tooltip>
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  className="chat-markdown-chrome-action"
-                  onClick={handleCopy}
-                  aria-label={copyLabel}
-                />
-              }
-            >
-              {copied ? <CheckIcon className="size-3" /> : <CopyIcon className="size-3" />}
-            </TooltipTrigger>
-            <TooltipPopup side="top">{copyLabel}</TooltipPopup>
-          </Tooltip>
+          <CopyButton value={code} label="Copy code" variant="ghost" size="icon-xs" className="chat-markdown-chrome-action [&_svg]:size-3" />
         </span>
       </div>
       {children}
@@ -2911,9 +2850,17 @@ const CHAT_MARKDOWN_COMPONENTS = {
                 }
               },
               openExternal: (target) => api.shell.openExternal(target),
-              copyLink: (target) => writeTextToClipboard(target, "link"),
+              copyLink: async (target) => {
+                if (await writeTextToClipboard(target, "link")) {
+                  toastManager.add({ type: "success", title: "Link copied" });
+                }
+              },
               updateThreadLink: updateThreadPullRequestLink,
               reportFailure: (operation, cause) => {
+                if (operation === "copy-link") {
+                  toastManager.add({ type: "error", title: "Could not copy link" });
+                  return;
+                }
                 reportMarkdownActionFailure({ operation, target: href }, cause);
                 if (
                   operation === "link-pull-request-to-thread" ||

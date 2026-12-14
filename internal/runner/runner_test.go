@@ -36,6 +36,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
+	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/testenv"
@@ -1895,15 +1896,17 @@ func TestRunnerValidateUsesValidatorRouteModelOverrideAndParsesJSON(t *testing.T
 
 func TestRunnerValidateRejectsReviewWorkspaceMutation(t *testing.T) {
 	for _, tt := range []struct {
-		name        string
-		heads       []string
-		verifyErrAt int
-		turnErr     error
-		reapFailure bool
-		output      string
+		name          string
+		heads         []string
+		verifyErrAt   int
+		turnErr       error
+		reapFailure   bool
+		wantUnretired bool
+		output        string
 	}{
 		{name: "successful review with survivors", heads: []string{"head", "head", "head"}, reapFailure: true},
 		{name: "failed review with survivors", heads: []string{"head", "head", "head"}, reapFailure: true, turnErr: errors.New("review turn failed")},
+		{name: "timed out review with survivors fences unretired session", heads: []string{"head", "head", "head"}, reapFailure: true, turnErr: &sessiontimeout.Error{Kind: sessiontimeout.TurnDeadline, Limit: 25 * time.Minute}, wantUnretired: true},
 		{name: "changed head before cleanup", heads: []string{"head", "other", "head"}},
 		{name: "dirty tree after successful review", heads: []string{"head", "head", "head"}, verifyErrAt: 2},
 		{name: "dirty tree with turn error", heads: []string{"head", "head", "head"}, verifyErrAt: 2, turnErr: errors.New("turn failed")},
@@ -1935,6 +1938,9 @@ func TestRunnerValidateRejectsReviewWorkspaceMutation(t *testing.T) {
 				if !errors.Is(err, tt.turnErr) {
 					t.Fatalf("cleanup changed validator outcome: %v, want %v", err, tt.turnErr)
 				}
+				if got := UnretiredProviderSession(err); got != tt.wantUnretired {
+					t.Fatalf("UnretiredProviderSession = %v, want %v (err=%v)", got, tt.wantUnretired, err)
+				}
 			} else if !errors.Is(err, ErrValidatorInfrastructure) {
 				t.Fatalf("Validate() error = %v, want infrastructure failure", err)
 			}
@@ -1956,7 +1962,6 @@ func TestRunnerAuditReturnsCatalogSelectionError(t *testing.T) {
 
 	catalogErr := errors.New("initialize codex app-server: unexpected EOF")
 	auditBackend := &fakeCodexClient{catalogErr: catalogErr}
-	unavailable := "fail"
 	runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
 		ProjectID:         "detent",
 		SecurityAuditRoot: t.TempDir(),
@@ -1965,7 +1970,7 @@ func TestRunnerAuditReturnsCatalogSelectionError(t *testing.T) {
 			Agents: config.Agents{
 				Backends:       []config.AgentBackend{{ID: "codex", Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "codex app-server"}},
 				Routes:         []config.AgentRoute{{Name: "default", Backend: "codex", Default: true}},
-				ModelSelection: config.ModelSelection{Preset: new("sol_first"), Unavailable: &unavailable},
+				ModelSelection: defaultRunnerStageSelection(),
 			},
 		}},
 		Workspace:     &fakeWorkspaceBackend{},

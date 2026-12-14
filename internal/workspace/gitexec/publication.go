@@ -320,6 +320,15 @@ func ReadRemoteRefs(ctx context.Context, path, repository string, symref bool, r
 	return output, err
 }
 
+func RemoteObjectMissing(err error) bool {
+	var command *CommandError
+	if !errors.As(err, &command) {
+		return false
+	}
+	return strings.Contains(command.Output, "not our ref") || strings.Contains(command.Output, "couldn't find remote ref") ||
+		strings.Contains(command.Output, "does not allow request for unadvertised object")
+}
+
 func RunRemoteFetch(ctx context.Context, path string, args ...string) (string, error) {
 	return withCommandEnvironment(ctx, path, RemoteFetchEnvironment(), true, "", RunCommand, args...)
 }

@@ -1,7 +1,8 @@
 import { OrganizationLogoSettings } from "./OrganizationLogoSettings.tsx";
 import { OrganizationImage } from "../components/OrganizationImage.tsx";
 import React from "react";
-import { CopyIcon, PlusIcon } from "lucide-react";
+import { PlusIcon } from "lucide-react";
+import { CopyButton } from "../../components/CopyButton.tsx";
 import { useNavigate } from "@tanstack/react-router";
 
 import { Badge } from "../../components/ui/badge.tsx";
@@ -238,8 +239,6 @@ export function OrganizationOverviewRoute(): React.ReactElement {
   const organization = bootstrap?.organization;
   const [name, setName] = React.useState(organization?.name ?? "");
   const [creating, setCreating] = React.useState(false);
-  const [copied, setCopied] = React.useState(false);
-  const [copyError, setCopyError] = React.useState<string | null>(null);
   const renameKey = React.useMemo(() => newKey(), [name]);
   const rename = useMutation(async () => {
     await api.renameOrganization({ name: name.trim(), key: renameKey });
@@ -351,32 +350,10 @@ export function OrganizationOverviewRoute(): React.ReactElement {
             control={
               <div className="flex min-w-0 items-center gap-2">
                 <code className="break-all text-xs">{organization.id}</code>
-                <Button
-                  size="icon-sm"
-                  variant="ghost"
-                  aria-label="Copy organization ID"
-                  onClick={async () => {
-                    try {
-                      await navigator.clipboard.writeText(organization.id);
-                      setCopied(true);
-                      setCopyError(null);
-                    } catch {
-                      setCopyError("Could not copy the organization ID.");
-                    }
-                  }}
-                >
-                  <CopyIcon />
-                </Button>
+                <CopyButton key={organization.id} value={organization.id} label="Copy organization ID" />
               </div>
             }
-          >
-            {copied ? (
-              <span role="status" className="text-xs text-muted-foreground">
-                Organization ID copied.
-              </span>
-            ) : null}
-            <ControlError message={copyError} />
-          </SettingsRow>
+          />
           <SettingsRow
             title="Plan"
             description="Capacity, AI credits and limits live on Plan & usage."

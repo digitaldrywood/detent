@@ -16,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -24,12 +25,21 @@ import (
 
 type nativeStageFailureExecution struct {
 	readToolTestExecution
-	stage        string
-	err          error
-	prepared     string
-	onFailure    func()
-	onValidator  func()
-	observations []tracker.NativeRuntimeObservation
+	stage         string
+	err           error
+	prepared      string
+	onFailure     func()
+	onValidator   func()
+	observations  []tracker.NativeRuntimeObservation
+	latestVerdict *progresscheck.RoundVerdict
+}
+
+func (e *nativeStageFailureExecution) LatestRoundVerdict(context.Context) (*progresscheck.RoundVerdict, error) {
+	return e.latestVerdict, nil
+}
+
+func (e *nativeStageFailureExecution) RecordRoundVerdict(context.Context, progresscheck.RoundInput) error {
+	return nil
 }
 
 func (e *nativeStageFailureExecution) ObserveRuntime(_ context.Context, observation tracker.NativeRuntimeObservation) error {
@@ -152,6 +162,67 @@ func TestNativeCompletionRetainsPostPublicationFailure(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestNativeReviewContinuationValidatorRecoveryInterrupts(t *testing.T) {
+	t.Parallel()
+	stageErr := connector.NewTrackerAvailabilityError(
+		connector.TrackerAvailabilityScope{Connector: "hub", Operation: "native_source_publication"},
+		connector.TrackerAvailabilityClassTransport,
+		errors.Join(ErrNativeRecoveryRequired, errors.New("source publication unavailable")),
+	)
+	var prepared []string
+	var lastFailure *tracker.NativeTerminalFailure
+	execution := &nativeStageFailureExecution{
+		stage: "validator",
+		err:   stageErr,
+	}
+	wrapped := &recordingPrepareExecution{
+		nativeStageFailureExecution: execution,
+		onPrepare: func(outcome string, failure *tracker.NativeTerminalFailure) {
+			prepared = append(prepared, outcome)
+			lastFailure = failure
+		},
+	}
+	r, err := NewRunner(Dependencies{
+		ProcessSource: emptyProcessSource,
+		Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{
+			Validator: gate.ValidatorConfig{Enabled: true},
+		}}},
+		Workspace:    &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"}},
+		AgentBackend: &fakeCodexClient{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = r.Run(t.Context(), RunRequest{
+		Execution:                wrapped,
+		Issue:                    connector.Issue{ID: "native", Identifier: "native#1"},
+		Mode:                     RunModeImplement,
+		DeferExecutionFinish:     true,
+		NativeReviewContinuation: &NativeReviewContinuation{Source: tracker.NativeChangeReference{ChangeID: "chg_1", VersionID: "ver_1", HeadSHA: "head_1"}, FinalMessage: "Source is complete."},
+	})
+	if !errors.Is(err, ErrNativeRecoveryRequired) {
+		t.Fatalf("Run() error = %v, want ErrNativeRecoveryRequired", err)
+	}
+	if len(prepared) != 2 || prepared[0] != "succeeded" || prepared[1] != "interrupted" {
+		t.Fatalf("PrepareFinish outcomes = %v, want [succeeded interrupted]", prepared)
+	}
+	if lastFailure == nil || !strings.Contains(lastFailure.Error, ErrNativeRecoveryRequired.Error()) {
+		t.Fatalf("second PrepareFinish failure = %+v, want recovery cause", lastFailure)
+	}
+}
+
+type recordingPrepareExecution struct {
+	*nativeStageFailureExecution
+	onPrepare func(string, *tracker.NativeTerminalFailure)
+}
+
+func (e *recordingPrepareExecution) PrepareFinish(ctx context.Context, outcome, body string, failure *tracker.NativeTerminalFailure) error {
+	if e.onPrepare != nil {
+		e.onPrepare(outcome, failure)
+	}
+	return e.nativeStageFailureExecution.PrepareFinish(ctx, outcome, body, failure)
 }
 
 type approvedInputTestBackend struct {
@@ -702,6 +773,20 @@ func TestNativeCompletionDefersCompletedRuntimeHeartbeatUntilValidationEnds(t *t
 			execution := &nativeStageFailureExecution{
 				stage: "validator",
 				err:   tc.validatorErr,
+			}
+			execution.recovery.ChangeDetail = &tracker.ChangeDetail{
+				Change: tracker.ChangeRequest{ID: "chg_example", CurrentVersion: "ver_example"},
+				Versions: []tracker.ChangeVersion{
+					{ID: "ver_example", ChangeVersionInput: tracker.ChangeVersionInput{HeadSHA: "deadbeef", AttemptID: "att_example"}, CreatedAt: t0},
+				},
+			}
+			criteriaRev, revErr := progresscheck.CriteriaRevision(nil)
+			if revErr != nil {
+				t.Fatal(revErr)
+			}
+			execution.latestVerdict = &progresscheck.RoundVerdict{
+				RoundInput: progresscheck.RoundInput{CriteriaRevision: criteriaRev, HeadSHA: "deadbeef"},
+				AttemptID:  "att_example",
 			}
 			execution.onValidator = func() {
 				if len(execution.observations) > 0 {
