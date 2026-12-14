@@ -30,6 +30,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/cloudentry/oauth"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
+	hubclient "github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	servicepkg "github.com/digitaldrywood/detent/internal/service"
@@ -186,7 +187,10 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 	if err != nil || strings.TrimSpace(hostname) == "" {
 		hostname = "local-runner"
 	}
-	runnerName := strings.TrimSpace(firstNonBlankString(opts.name, hostname))
+	prefillName := strings.TrimSpace(firstNonBlankString(opts.name, hostname))
+	if _, ok := runnerauth.NormalizeDisplayName(prefillName); !ok {
+		return errors.New("the runner name must contain 1 to 200 bytes without control characters")
+	}
 
 	var warnings []string
 	var providers []string
@@ -232,7 +236,7 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 		}
 	}
 
-	fmt.Fprintf(errOut, "Checking this computer (%s, %s/%s)...\n", runnerName, deps.goos, runtime.GOARCH)
+	fmt.Fprintf(errOut, "Checking this computer (%s, %s/%s)...\n", prefillName, deps.goos, runtime.GOARCH)
 	if len(providers) > 0 {
 		fmt.Fprintf(errOut, "  AI tools found: %s (using %s)\n", strings.Join(providers, ", "), selectedProvider)
 	}
@@ -261,9 +265,9 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 	}
 	var tokenResp oauth.TokenResponse
 	if remote {
-		tokenResp, err = connectOAuthDeviceLogin(ctx, client, baseURL, runnerName, deps.approvalNow, deps.approvalTimer, deps.approvalRand, errOut)
+		tokenResp, err = connectOAuthDeviceLogin(ctx, client, baseURL, prefillName, deps.approvalNow, deps.approvalTimer, deps.approvalRand, errOut)
 	} else {
-		tokenResp, err = connectOAuthLogin(ctx, client, baseURL, runnerName, opts.noBrowser || ssh, deps.openBrowser, deps.approvalTimer, errOut)
+		tokenResp, err = connectOAuthLogin(ctx, client, baseURL, prefillName, opts.noBrowser || ssh, deps.openBrowser, deps.approvalTimer, errOut)
 	}
 	if err != nil {
 		return err
@@ -272,6 +276,14 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 		return errors.New("sign-in succeeded, but the server did not return an organization; update Detent Cloud and retry")
 	}
 	orgURL := strings.TrimRight(firstNonBlankString(tokenResp.OrganizationURL, baseURL+"/organizations/"+tokenResp.OrganizationID), "/")
+	runnerName := prefillName
+	if tokenResp.RunnerName != "" {
+		name, valid := runnerauth.NormalizeDisplayName(tokenResp.RunnerName)
+		if !valid {
+			return errors.New("sign-in returned an invalid runner name")
+		}
+		runnerName = name
+	}
 
 	approved, err := approvedConnectRunnerScope(tokenResp)
 	if err != nil {
@@ -323,6 +335,17 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 	var registration runnerRegistration
 	if action == existingRunnerKeep {
 		registration = existingReg
+		requestedName := ""
+		if tokenResp.RunnerName != "" && (runnerName != prefillName || strings.TrimSpace(opts.name) != "") {
+			requestedName = runnerName
+		}
+		name, err := keepConnectRunnerName(ctx, client, orgURL, tokenResp, registration, requestedName)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("Could not apply or confirm the runner name. %v", err))
+		}
+		if name != "" {
+			fmt.Fprintf(errOut, "Runner name: %q\n", name)
+		}
 	} else {
 		enrollmentToken, err := createConnectEnrollment(ctx, client, orgURL, tokenResp.OrganizationID, tokenResp.AccessToken, approved)
 		if err != nil {
@@ -356,6 +379,7 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 				return restore(err)
 			}
 		}
+		fmt.Fprintf(errOut, "Runner name: %q\n", runnerName)
 	}
 
 	result := connectResult{
@@ -546,15 +570,16 @@ func connectOAuthLogin(
 
 	resource := baseURL + "/cli"
 	authParams := url.Values{
-		"client_id":             {registered.ID},
-		"redirect_uri":          {redirectURI},
-		"response_type":         {"code"},
-		"state":                 {state},
-		"code_challenge":        {challenge},
-		"code_challenge_method": {"S256"},
-		"runner_scope":          {"choose"},
-		"resource":              {resource},
-		"scope":                 {oauth.ScopeCLI},
+		"client_id":                   {registered.ID},
+		"redirect_uri":                {redirectURI},
+		"response_type":               {"code"},
+		"state":                       {state},
+		"code_challenge":              {challenge},
+		"code_challenge_method":       {"S256"},
+		"runner_scope":                {"choose"},
+		oauth.RunnerNameEditParameter: {"true"},
+		"resource":                    {resource},
+		"scope":                       {oauth.ScopeCLI},
 	}
 	authURL := baseURL + "/oauth/authorize?" + authParams.Encode()
 
@@ -630,12 +655,16 @@ func connectOAuthLogin(
 	if cb.runnerScope != "" && token.RunnerScope != cb.runnerScope {
 		return oauth.TokenResponse{}, errors.New("the project choice you approved was not returned by Detent Cloud, so nothing was enrolled; run detent connect again")
 	}
+	if cb.runnerName != "" && token.RunnerName != "" && token.RunnerName != cb.runnerName {
+		return oauth.TokenResponse{}, errors.New("the runner name returned by Detent Cloud did not match the browser approval")
+	}
 	return token, nil
 }
 
 type connectCallback struct {
 	code        string
 	runnerScope string
+	runnerName  string
 	err         error
 }
 
@@ -653,7 +682,7 @@ func validateConnectCallback(query url.Values, state, issuer string) (connectCal
 	if code == "" {
 		return connectCallback{}, false
 	}
-	return connectCallback{code: code, runnerScope: query.Get("runner_scope")}, true
+	return connectCallback{code: code, runnerScope: query.Get("runner_scope"), runnerName: query.Get("runner_name")}, true
 }
 
 const connectCallbackReturn = "You can close this tab and return to your terminal."
@@ -694,12 +723,9 @@ func writeConnectCallbackPage(w http.ResponseWriter, status int, title, message 
 }
 
 func registerConnectOAuthClient(ctx context.Context, client *http.Client, baseURL, runnerName, redirectURI, grantType string) (oauth.Client, error) {
-	clientName := "Detent CLI (" + runnerName + ")"
-	if len(clientName) > 120 {
-		clientName = clientName[:120]
-	}
 	payload, err := json.Marshal(oauth.Client{
-		Name:          clientName,
+		Name:          oauth.RunnerClientName(runnerName),
+		RunnerName:    runnerName,
 		RedirectURIs:  []string{redirectURI},
 		AuthMethod:    "none",
 		GrantTypes:    []string{grantType, "refresh_token"},
@@ -1051,6 +1077,33 @@ func backupConnectFile(path string) (string, error) {
 		return "", err
 	}
 	return candidate, nil
+}
+
+func keepConnectRunnerName(ctx context.Context, client *http.Client, orgURL string, token oauth.TokenResponse, registration runnerRegistration, requestedName string) (string, error) {
+	authorized, err := hubclient.New(hubclient.Config{
+		URL: orgURL, HTTPClient: client, TokenSource: func() string { return token.AccessToken },
+	})
+	if err != nil {
+		return "", err
+	}
+	fleet, err := hubclient.NewFleetClient(authorized, tracker.OrganizationID(token.OrganizationID), nil)
+	if err != nil {
+		return "", err
+	}
+	runner, err := fleet.RunnerRouting(ctx, registration.RunnerID)
+	if err != nil {
+		return "", fmt.Errorf("read runner routing: %w", err)
+	}
+	if runner.RunnerID != registration.RunnerID || runner.OrganizationID != tracker.OrganizationID(token.OrganizationID) {
+		return "", errors.New("the Hub returned routing for a different runner")
+	}
+	if requestedName == "" || requestedName == runner.DisplayName {
+		return runner.DisplayName, nil
+	}
+	if err := fleet.RenameRunner(ctx, registration.RunnerID, runner.Revision, requestedName); err != nil {
+		return "", fmt.Errorf("save runner name: %w", err)
+	}
+	return requestedName, nil
 }
 
 func createConnectEnrollment(ctx context.Context, client *http.Client, orgURL, orgID, accessToken string, approved connectRunnerScope) (string, error) {

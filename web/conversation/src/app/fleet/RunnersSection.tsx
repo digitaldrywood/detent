@@ -31,6 +31,7 @@ import { RunnerDetailPage, type RunnerProject } from "./RunnerDetailPage.tsx";
 import { NativeSelect } from "../account/controls.tsx";
 import { RunnerStatusDot } from "../../components/RunnerStatusDot.tsx";
 import { RUNNER_LIST_HEADER_GRID_CLASSNAME, RUNNER_LIST_ROW_GRID_CLASSNAME, runnerNeedsAttention, spriteBadgeDotTone, spriteMemberNeedsAttention, spriteStatusBadge, type SpritePoolMember } from "./runnerPresentation.ts";
+import { refreshRunnerNames } from "../work/lib/runnerNames.ts";
 import { RunnerRemoval } from "./RunnerRemoval.tsx";
 
 function SpritePoolMemberRow({ member, projects }: {
@@ -75,10 +76,15 @@ function SpritePoolMemberRow({ member, projects }: {
   </article>;
 }
 
+function canEditRunner(runner: FleetRunner, fleetEditable: boolean | undefined, canManageRunners: boolean): boolean {
+  return (runner.editable ?? fleetEditable) !== false && (canManageRunners || runner.editable === true);
+}
+
 export function RunnersSectionView({
-  fleet, now, organizationName = "this organization", onEnroll, enrollments = [], projects = [], onOpenRunner, onRemoveRunner, onAssist, spritePools, spritePoolAttentionCount = 0, spritePoolMembers = [], spritesTokenHref, onOpenSpritesToken,
+  fleet, now, canManageRunners = false, organizationName = "this organization", onEnroll, enrollments = [], projects = [], onOpenRunner, onSaveRouting, onReloadRunner, onRemoveRunner, onAssist, spritePools, spritePoolAttentionCount = 0, spritePoolMembers = [], spritesTokenHref, onOpenSpritesToken,
 }: {
   readonly fleet: FleetResponse;
+  readonly canManageRunners?: boolean;
   readonly onAssist?: () => void;
   readonly spritePools?: (attentionOnly: boolean) => React.ReactNode;
   readonly spritePoolAttentionCount?: number;
@@ -91,6 +97,8 @@ export function RunnersSectionView({
   readonly onEnroll?: (name?: string) => void;
   readonly enrollments?: readonly PendingEnrollment[];
   readonly onOpenRunner?: (runner: FleetRunner) => void;
+  readonly onSaveRouting?: (runner: FleetRunner, routing: Partial<RunnerRouting>) => Promise<void>;
+  readonly onReloadRunner?: () => Promise<void>;
   readonly onRemoveRunner?: (runner: FleetRunner) => Promise<void>;
 }): React.ReactElement {
   const [attentionOnly, setAttentionOnly] = React.useState(() => new URLSearchParams(window.location.search).get("health") === "needs_attention");
@@ -203,7 +211,7 @@ export function RunnersSectionView({
                   <div aria-hidden="true" className={RUNNER_LIST_HEADER_GRID_CLASSNAME}><span>Runner</span><span>Version</span><span>Total slots</span><span>Projects</span><span /></div>
                 ) : null}
                 <div className="divide-y divide-border/50">
-                  {visibleLocalRunners.map((runner) => <HostCard key={runner.id} runner={runner} now={now} projects={projects} onOpen={() => onOpenRunner?.(runner)} {...(fleet.editable !== false && onRemoveRunner ? { onRemove: () => { setRunnerToRemove(runner); } } : {})} />)}
+                  {visibleLocalRunners.map((runner) => <HostCard key={runner.id} runner={runner} now={now} projects={projects} onOpen={() => onOpenRunner?.(runner)} onSaveRouting={canEditRunner(runner, fleet.editable, canManageRunners) ? onSaveRouting : undefined} onReloadRunner={onReloadRunner} {...(fleet.editable !== false && onRemoveRunner ? { onRemove: () => { setRunnerToRemove(runner); } } : {})} />)}
                   {visibleLocalRunners.length === 0 ? <p className="px-4 py-6 text-[13px] text-muted-foreground">{attentionOnly ? "No local runners need attention." : "No local runners enrolled. Add a runner manually or with help in chat."}</p> : null}
                 </div>
               </div>
@@ -223,7 +231,7 @@ export function RunnersSectionView({
               <div aria-hidden="true" className={RUNNER_LIST_HEADER_GRID_CLASSNAME}><span>Sprite</span><span>Version</span><span>Total slots</span><span>Projects</span><span /></div>
             ) : null}
             <div className="divide-y divide-border/50">
-              {visibleSpriteEntries.map(({ runner, member }) => <HostCard key={runner.id} runner={runner} now={now} projects={projects} spriteMember={member} onOpen={() => onOpenRunner?.(runner)} {...(fleet.editable !== false && onRemoveRunner ? { onRemove: () => { setRunnerToRemove(runner); } } : {})} />)}
+              {visibleSpriteEntries.map(({ runner, member }) => <HostCard key={runner.id} runner={runner} now={now} projects={projects} spriteMember={member} onOpen={() => onOpenRunner?.(runner)} onSaveRouting={canEditRunner(runner, fleet.editable, canManageRunners) ? onSaveRouting : undefined} onReloadRunner={onReloadRunner} {...(fleet.editable !== false && onRemoveRunner ? { onRemove: () => { setRunnerToRemove(runner); } } : {})} />)}
               {visibleUnenrolledSprites.map((member) => <SpritePoolMemberRow key={member.name} member={member} projects={projects} />)}
               {totalRunnerCount === 0 ? (
                 <p className="px-4 py-4 text-[13px] text-muted-foreground">No Fly Sprites running yet.</p>
@@ -301,11 +309,13 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
 
   const selected = fleet.value?.runners.find((runner) => runner.id === runnerId);
   React.useEffect(() => { onRunnerName?.(selected?.display_name ?? "Runner"); }, [selected?.display_name, onRunnerName]);
-  async function saveRouting(runner: FleetRunner, routing: RunnerRouting): Promise<void> {
-    await api.setRunnerRouting({ runner: runner.id, revision: runner.revision ?? 0, displayName: routing.display_name,
+  async function saveRouting(runner: FleetRunner, routing: Partial<RunnerRouting>): Promise<void> {
+    const displayName = routing.display_name === runner.display_name && !routing.display_name.trim() ? undefined : routing.display_name;
+    await api.setRunnerRouting({ runner: runner.id, revision: runner.revision ?? 0, displayName,
       tags: routing.tags, state: routing.state, capacityLimit: routing.capacity_limit, projectIds: routing.project_ids, scope: routing.scope,
       projectCapacityLimits: routing.project_capacity_limits,
       isolationTier: routing.isolation_tier, hostServices: routing.host_services, availability: routing.availability });
+    if (displayName !== undefined && displayName !== runner.display_name) refreshRunnerNames(client);
     await reloadRunner();
   }
   async function removeRunner(runner: FleetRunner): Promise<void> {
@@ -350,7 +360,7 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
           key={selected.id}
           runner={selected}
           projects={bootstrap?.projects ?? []}
-          editable={(selected.editable ?? fleet.value.editable) !== false && (canEnroll || selected.editable === true)}
+          editable={canEditRunner(selected, fleet.value.editable, canEnroll)}
           currentVersion={fleet.value.current}
           onClose={() => onNavigate?.("/settings/runners")}
           onSave={saveRouting}
@@ -366,6 +376,9 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
           fleet={fleet.value}
           organizationName={bootstrap?.organization.name}
           projects={bootstrap?.projects ?? []}
+          canManageRunners={canEnroll}
+          onSaveRouting={saveRouting}
+          onReloadRunner={reloadRunner}
           onOpenRunner={(runner) => onNavigate?.(`/settings/runners/${encodeURIComponent(runner.id)}`)}
           spritePoolAttentionCount={poolAttention[""] ? 1 : 0}
           spritePoolMembers={spritePoolMembers}

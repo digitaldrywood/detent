@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { RunnerProblems } from "../../src/app/fleet/RunnerProblems.tsx";
@@ -15,7 +16,7 @@ import { decodeFleet, type SuggestedLimit } from "../../src/contracts/account.ts
 import { useRunnerSuggestions } from "../../src/app/fleet/runnerSuggestions.ts";
 import { AccountError, makeAccountApi } from "../../src/app/account/api.ts";
 import { ClientContext } from "../../src/app/client.ts";
-import { resetRunnerNamesForTests, runnerDisplay, useRunnerNames } from "../../src/app/work/lib/runnerNames.ts";
+import { refreshRunnerNames, resetRunnerNamesForTests, runnerDisplay, useRunnerNames } from "../../src/app/work/lib/runnerNames.ts";
 import { parseRunnerWindow, serializeRunnerWindow } from "../../src/app/fleet/runnerSchedule.ts";
 import emptyFixture from "../../src/contracts/fixtures/account-fleet-empty.json";
 import fleetFixture from "../../src/contracts/fixtures/account-fleet.json";
@@ -38,7 +39,11 @@ const PROJECTS = [{ id: "prj_known", name: "Known project" }, { id: "prj_second"
 
 it.each([false, true])("shows remote browser approval instructions (project-only: %s)", (projectOnly) => {
   render(<RunnerSetupSteps projectOnly={projectOnly} hubUrl="https://hub.example.test" projectName="example-project" />);
+  const connect = screen.getByText("Connect the machine").closest("li");
+  expect(connect?.textContent).toContain('--name "<name>"');
+  expect(connect?.textContent).toContain("host name");
   const approval = screen.getByText("Approve in the browser").closest("li");
+  expect(approval?.textContent).toContain("runner’s page");
   expect(approval?.textContent).toContain("--remote");
   expect(approval?.textContent).toContain("detent connect --help");
   expect(approval?.textContent).toContain("sign in, enter the code and confirm the computer");
@@ -182,14 +187,19 @@ describe("runner rows", () => {
     expect(fetch).toHaveBeenCalledWith("https://hub.test/api/v2/organizations/org_test/fleet?include=names", expect.objectContaining({ method: "GET", credentials: "same-origin" }));
     const shared = renderHook(() => useRunnerNames(), { wrapper: ({ children }) => <ClientContext.Provider value={client}>{children}</ClientContext.Provider> });
     expect(fetch).toHaveBeenCalledTimes(1);
-    names[active.id]!.display_name = "Renamed host";
-    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    names[active.id]!.display_name = "Build host";
+    await act(async () => { refreshRunnerNames(client!); });
     expect(fetch).toHaveBeenCalledTimes(2);
-    expect(runnerDisplay(result.current, active.id)).toBe("Renamed host");
-    expect(runnerDisplay(shared.result.current, active.id)).toBe("Renamed host");
+    expect(runnerDisplay(result.current, active.id)).toBe("Build host");
+    expect(runnerDisplay(shared.result.current, active.id)).toBe("Build host");
+    names[active.id]!.display_name = "Test host";
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(runnerDisplay(result.current, active.id)).toBe("Test host");
+    expect(runnerDisplay(shared.result.current, active.id)).toBe("Test host");
     fetch.mockImplementation(async () => new Response("", { status: 403 }));
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
-    expect(runnerDisplay(result.current, active.id)).toBe("Renamed host");
+    expect(runnerDisplay(result.current, active.id)).toBe("Test host");
     shared.unmount();
     cleanup();
     const otherClient = { ...client!, bootstrap: { ...bootstrapFixture, actor: { ...bootstrapFixture.actor, principal_id: "other-account" } } };
@@ -1081,6 +1091,74 @@ describe("runner details", () => {
     expect(screen.getByText(`Shared machine: ${RUNNER.host_used} of ${RUNNER.host_capacity} slots in use across runner identities`)).toBeTruthy();
   });
 
+  it.each(["menu", "detail", "detail with a capacity edit"])("checks the name and saves from the %s", async (surface) => {
+    const user = userEvent.setup();
+    let runner = { ...RUNNER, display_name: "Build host", routing: { ...ROUTING, display_name: "Build host" } };
+    const save = vi.fn(async (_runner, routing: Partial<RunnerRouting>) => {
+      if (routing.display_name === undefined) return;
+      runner = { ...runner, display_name: routing.display_name, revision: 8, routing: { ...runner.routing, ...routing } };
+      rerender(view());
+    });
+    const view = () => <RunnersSectionView fleet={{ ...FLEET, runners: [runner] }} projects={PROJECTS} onSaveRouting={save} />;
+    const { rerender } = render(view());
+    if (surface === "menu") {
+      await user.click(screen.getByRole("button", { name: "More actions for Build host" }));
+      await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
+    } else {
+      await user.click(screen.getByRole("button", { name: "Manage Build host" }));
+    }
+    const form = within(screen.getByRole(surface === "menu" ? "dialog" : "article"));
+    const name = form.getByRole("textbox", { name: "Name" }) as HTMLInputElement;
+    const submit = form.getByRole("button", { name: surface === "menu" ? "Save name" : "Save runner" });
+    expect(name.value).toBe("Build host");
+    for (const invalid of [" ", "é".repeat(101), "Build\thost", "Build host\t"]) {
+      fireEvent.change(name, { target: { value: invalid } });
+      await user.click(submit);
+      expect(form.getByRole("alert").textContent).toContain("Enter a name");
+      expect(save).not.toHaveBeenCalled();
+    }
+    fireEvent.change(name, { target: { value: " Test host " } });
+    if (surface === "detail with a capacity edit") {
+      fireEvent.change(form.getByRole("spinbutton", { name: "Total runner slots" }), { target: { value: "3" } });
+    }
+    await user.click(submit);
+    const expected = surface === "detail with a capacity edit" ? { ...ROUTING, display_name: "Test host", capacity_limit: 3 } : { display_name: "Test host" };
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ revision: 7 }), expected);
+    expect(await screen.findByRole("heading", { name: /Test host$/ })).toBeTruthy();
+  });
+
+  it.each(["Build\thost", ""])("saves unrelated routing with the legacy name %j", async (displayName) => {
+    const routing = { ...ROUTING, display_name: displayName };
+    const runner = { ...RUNNER, display_name: displayName, routing };
+    const save = vi.fn(async () => {});
+    render(<RunnerDetailPage runner={runner} projects={PROJECTS} editable onSave={save} onClose={vi.fn()} />);
+
+    fireEvent.change(screen.getByRole("spinbutton", { name: "Total runner slots" }), { target: { value: "3" } });
+    await userEvent.click(screen.getByRole("button", { name: "Save runner" }));
+    expect(save).toHaveBeenCalledWith(runner, { ...routing, capacity_limit: 3 });
+  });
+
+  it("reloads a conflicting rename and requires the manager to review the saved name", async () => {
+    const user = userEvent.setup();
+    let runner = { ...RUNNER, display_name: "Build host", routing: { ...ROUTING, display_name: "Build host" } };
+    const save = vi.fn().mockRejectedValue(new AccountError({ status: 409, code: "conflict", message: "Runner changed" }));
+    const reload = vi.fn(async () => {
+      runner = { ...runner, display_name: "Test host", revision: 8, routing: { ...runner.routing, display_name: "Test host" } };
+      rerender(view());
+    });
+    const view = () => <RunnersSectionView fleet={{ ...FLEET, runners: [runner] }} projects={PROJECTS} onSaveRouting={save} onReloadRunner={reload} />;
+    const { rerender } = render(view());
+    await user.click(screen.getByRole("button", { name: "More actions for Build host" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Rename runner" }));
+    fireEvent.change(dialog.getByRole("textbox", { name: "Name" }), { target: { value: "Release host" } });
+    await user.click(dialog.getByRole("button", { name: "Save name" }));
+    expect((await dialog.findByRole("alert")).textContent).toContain("Review");
+    expect((dialog.getByRole("textbox", { name: "Name" }) as HTMLInputElement).value).toBe("Test host");
+    expect(reload).toHaveBeenCalledOnce();
+    expect(save).toHaveBeenCalledOnce();
+  });
+
   it("fills only the draft from the suggestion until Save runner", async () => {
     const save = vi.fn().mockResolvedValue(undefined);
     render(<RunnersSectionView fleet={{ ...FLEET, editable: true, runners: [RUNNER] }} projects={PROJECTS} onSaveRouting={save} suggestions={{ [RUNNER.id]: LOWER }} />);
@@ -1477,6 +1555,17 @@ describe("runner slot settings", () => {
     fireEvent.click(screen.getByRole("button", { name: "Manage Example laptop" }));
     expect(within(screen.getByRole("article")).getByText(/Unmanaged provider ceiling/)).toBeTruthy();
     expect(row.queryByText("Effective total: 8 slots")).toBeNull();
+  });
+
+  it("sends only the name and revision for a name-only routing update", async () => {
+    const fetch = vi.fn(async () => new Response("{}", { status: 200 }));
+    const api = makeAccountApi({ origin: "https://hub.test", apiBase: "/api/v2/organizations/org_test", csrfToken: "test", fetch });
+    await api.setRunnerRouting({ runner: runner.id, revision: 7, displayName: "Build host" });
+    expect(fetch).toHaveBeenCalledOnce();
+    const [url, request] = fetch.mock.calls[0]! as unknown as [string, RequestInit];
+    expect(url).toBe(`https://hub.test/api/v2/organizations/org_test/runners/${runner.id}/routing`);
+    expect(request.method).toBe("PUT");
+    expect(JSON.parse(request.body as string)).toEqual({ expected_revision: 7, display_name: "Build host" });
   });
 
   it("sends maxima and total to routing with revision and idempotency, preserving unrelated settings", async () => {

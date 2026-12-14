@@ -168,8 +168,11 @@ export function quickConnectOnlyCommand(hubUrl: string, platform: RunnerInstallP
 
 const CODING_CLI_CHECK = "Check which supported Detent coding CLIs are installed and signed in and check GitHub access (`gh auth status` for private repos). Only one signed-in coding CLI is needed: if one is ready, use it; if more than one is available, ask me which one to use; if none are signed in, tell me which login command to run.";
 
+const runnerNameCommand = '--name "<name>"';
+const runnerNameApprovalHint = "You can edit the name on the approval page and later from the runner’s page.";
+
 function connectBrowserStep(connect: string, location = ""): string {
-  return `3. Ask me whether the browser I will approve in is on this same computer. Wait for my answer before running connect.${location}\n   If it is on the same computer, run:\n   \`\`\`sh\n   ${connect}\n   \`\`\`\n   If it is on a different computer, check \`detent connect --help\` first. If it does not list \`--remote\`, ask me before updating detent, then update it before continuing. Run:\n   \`\`\`sh\n   ${connect} --remote\n   \`\`\`\n   Show me the link and code exactly as printed. Tell me to open the link, sign in, enter the code, confirm the computer, choose the projects and approve within 10 minutes. Leave the command running until it reports connected. Do not rerun it while I am approving.`;
+  return `3. Ask me what I want this computer called in Detent (default to its host name), and replace "<name>" with my answer as a quoted shell argument. Ask me whether the browser I will approve in is on this same computer. Wait for my answer before running connect.${location}\n   If it is on the same computer, run:\n   \`\`\`sh\n   ${connect} ${runnerNameCommand}\n   \`\`\`\n   If it is on a different computer, check \`detent connect --help\` first. If it does not list \`--remote\`, ask me before updating detent, then update it before continuing. Run:\n   \`\`\`sh\n   ${connect} ${runnerNameCommand} --remote\n   \`\`\`\n   Show me the link and code exactly as printed. Tell me to open the link, sign in, enter the code, confirm the computer, choose the projects and approve within 10 minutes. Leave the command running until it reports connected. Do not rerun it while I am approving. ${runnerNameApprovalHint}`;
 }
 
 export function aiSetupPrompt(hubUrl: string, platform: RunnerInstallPlatform = "macos", minimumVersion = ""): string {
@@ -240,8 +243,8 @@ export function RunnerSetupSteps({ projectOnly, projectName, hubUrl, minimumVers
   const approval = projectOnly ? `Pick the workspace, choose "Only the projects I select" and tick ${projectName ? `"${projectName}"` : "this project"}. If the page offers no project choice, cancel and update detent first.` : 'Pick the workspace and choose "All current and future projects".';
   const steps = [
     { title: "Install or update detent", detail: minimumVersion ? `This Hub needs ${minimumVersion} or newer. Run detent version to check what is installed.` : "Run detent version to check what is installed.", command: INSTALL_DETENT_COMMAND, label: "install command", windows: WINDOWS_INSTALL_DETENT_COMMAND },
-    { title: "Connect the machine", detail: "Run this on the computer you want to enroll.", command: quickConnectOnlyCommand(hubUrl), label: "connect command", windows: "" },
-    { title: "Approve in the browser", detail: `If your browser is on another computer, add --remote to the connect command. If detent connect --help does not list --remote, update detent before connecting. Have your assistant ask before it updates. For remote approval, open the printed link, sign in, enter the code and confirm the computer. ${approval} Approve within 10 minutes. Leave the command running until it reports connected.`, command: "", label: "", windows: "" },
+    { title: "Connect the machine", detail: "Choose a name for this computer in Detent (default to its host name). Replace <name> with that name and run this on the computer you want to enroll.", command: `${quickConnectOnlyCommand(hubUrl)} ${runnerNameCommand}`, label: "connect command", windows: "" },
+    { title: "Approve in the browser", detail: `If your browser is on another computer, add --remote to the connect command. If detent connect --help does not list --remote, update detent before connecting. Have your assistant ask before it updates. For remote approval, open the printed link, sign in, enter the code and confirm the computer. ${approval} ${runnerNameApprovalHint} Approve within 10 minutes. Leave the command running until it reports connected.`, command: "", label: "", windows: "" },
   ];
   return (
     <ol aria-label="Setup steps" className="grid gap-4">
@@ -279,8 +282,12 @@ const LATEST_RELEASE_COMMAND = 'detent_release_url=$(curl -fsSL -o /dev/null -w 
 /** The Hub limits a runner's display name to 200 bytes of UTF-8. */
 export const MAX_RUNNER_NAME_BYTES = 200;
 
+export function trimRunnerName(name: string): string {
+  return name.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+}
+
 export function runnerNameFits(name: string): boolean {
-  return new TextEncoder().encode(name.trim()).length <= MAX_RUNNER_NAME_BYTES;
+  return new TextEncoder().encode(trimRunnerName(name)).length <= MAX_RUNNER_NAME_BYTES;
 }
 
 /** A monospace value with the copy affordance, sized for a command line. */

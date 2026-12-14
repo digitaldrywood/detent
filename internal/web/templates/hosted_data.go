@@ -13,6 +13,13 @@ type HostedPageData struct {
 	OAuthRedirect        string
 	OAuthCLI             bool
 	OAuthRunner          bool
+	OAuthRunnerName      string
+	OAuthRunnerNameError string
+	OAuthRunnerNameLimit int
+	OAuthRunnerNameEdit  bool
+	OAuthRunnerScope     string
+	OAuthScopeRetry      bool
+	OAuthRunnerProjects  []string
 	FreeSlotUsed         bool
 	CreationKey          string
 	Provisioning         HostedProvisioning

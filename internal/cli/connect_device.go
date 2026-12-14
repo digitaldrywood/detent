@@ -45,6 +45,7 @@ func connectOAuthDeviceLogin(ctx context.Context, client *http.Client, baseURL, 
 	}
 	form := url.Values{
 		"client_id": {registered.ID}, "resource": {baseURL + "/cli"}, "scope": {oauth.ScopeCLI}, "runner_scope": {"choose"},
+		oauth.RunnerNameEditParameter: {"true"},
 	}
 	var device oauth.DeviceAuthorization
 	status, err := connectDeviceRequest(ctx, client, metadata.Authorization, form, &device, nil)

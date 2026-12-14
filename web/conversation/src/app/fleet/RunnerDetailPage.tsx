@@ -1,3 +1,4 @@
+import { Equal } from "effect";
 import { projectSettingsPath } from "../settings/projectSettings.ts";
 import { hubPath } from "../../runtime/basePath.ts";
 import { billingLabel, ProviderUsage } from "./ProviderUsage.tsx";
@@ -21,6 +22,8 @@ import { RunnerProblems } from "./RunnerProblems.tsx";
 import { formatRelativeTime } from "./format.ts";
 import { parseRunnerWindow, serializeRunnerWindow, type RunnerHours } from "./runnerSchedule.ts";
 import { reportsSandbox, runnerAccessOptions, spriteSandboxUnavailableReason } from "./runnerAccess.ts";
+import { trimRunnerName } from "./EnrollRunner.tsx";
+import { RunnerNameField, runnerNameError } from "./RunnerNameField.tsx";
 import { RunnerCapacity } from "./RunnerCapacity.tsx";
 
 export interface RunnerProject {
@@ -54,7 +57,7 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
   readonly editable: boolean;
   readonly now?: number;
   readonly onClose: () => void;
-  readonly onSave?: (runner: FleetRunner, routing: RunnerRouting) => Promise<void>;
+  readonly onSave?: (runner: FleetRunner, routing: Partial<RunnerRouting>) => Promise<void>;
   readonly onReload?: () => Promise<void>;
   readonly suggestion?: SuggestedLimit;
   readonly loadHostHistory?: LoadHostHistory;
@@ -94,7 +97,10 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
   const choices = [...projects, ...unknownIds.map((id) => ({ id, name: "Unavailable project" }))];
   const timezoneOptions = React.useMemo(() => [...new Set(["", "UTC", draft.availability.timezone, ...Intl.supportedValuesOf("timeZone")])], [draft.availability.timezone]);
 
+  const [nameError, setNameError] = React.useState("");
+
   function resetDraft(): void {
+    setNameError("");
     const next = runnerRouting(runner);
     setEditingRunner(runner);
     setDraft(next);
@@ -134,6 +140,15 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
       setError("This runner changed while you were editing. Review the latest settings before saving.");
       return;
     }
+    const original = runnerRouting(editingRunner);
+    const nameChanged = draft.display_name !== original.display_name;
+    const invalidName = nameChanged ? runnerNameError(draft.display_name) : "";
+    setNameError(invalidName);
+    if (invalidName) {
+      setError("");
+      setSaved(false);
+      return;
+    }
     const valid = (value: string) => /^\d+$/.test(value) && Number(value) <= 10000;
     const allowedLimits = Object.entries(projectLimits).filter(([id]) => draft.scope === "organization" || draft.project_ids.includes(id));
     if (!valid(total) || allowedLimits.some(([, value]) => value !== "" && !valid(value))) {
@@ -144,17 +159,18 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
     const savedLimits = draft.project_capacity_limits ?? {};
     const limitsChanged = Object.keys(limits).length !== Object.keys(savedLimits).length || Object.entries(limits).some(([id, value]) => savedLimits[id] !== value);
     const next: RunnerRouting = {
-      ...draft, isolation_tier: isolationTier, tags: addTags(), host_services: draft.host_services.map((value) => value.trim()).filter(Boolean),
+      ...draft, display_name: nameChanged ? trimRunnerName(draft.display_name) : draft.display_name, isolation_tier: isolationTier, tags: addTags(), host_services: draft.host_services.map((value) => value.trim()).filter(Boolean),
       capacity_limit: Number(total),
       ...(limitsChanged ? { project_capacity_limits: limits } : {}),
       availability: { ...draft.availability, windows: scheduled ? hours.map(serializeRunnerWindow) : [], hard_deadline: scheduled ? draft.availability.hard_deadline : "" },
     };
+    const nameOnly = nameChanged && Equal.equals(original, { ...next, display_name: original.display_name });
     setSaving(true);
     setSaved(false);
     setError("");
     try {
       reloading.current = true;
-      await onSave(editingRunner, next);
+      await onSave(editingRunner, nameOnly ? { display_name: next.display_name } : next);
       setSaved(true);
     } catch (cause) {
       reloading.current = false;
@@ -208,6 +224,7 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
             </Section> : null}
             {!canEdit ? <p role="status" className="text-sm text-muted-foreground">{runner.edit_refusal_reason || "Runner changes need manage_runner on every allowed project and every project with running work; ask an owner or admin."}</p> : null}
             <fieldset disabled={saving} className="min-w-0 space-y-7">
+              {canEdit ? <div className="max-w-sm"><RunnerNameField value={draft.display_name} onChange={(display_name) => { update({ display_name }); setNameError(""); }} error={nameError} /></div> : null}
               <div className="grid min-w-0 gap-6 lg:grid-cols-2">
               <Section title="Taking work">
                 {canEdit ? (

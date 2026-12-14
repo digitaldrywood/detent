@@ -524,7 +524,7 @@ func VerifyNoChangeBase(ctx context.Context, repository, target, reviewedBase st
 	return LandResult{BaseBefore: reviewedBase, BaseRef: target}, nil
 }
 
-func remoteBranchContainsCommit(ctx context.Context, repository, target, reviewedBase string) (contained bool, currentBase string, err error) {
+func remoteBranchContainsCommit(ctx context.Context, repository, target, reviewedBase string) (ancestor bool, currentBase string, err error) {
 	scratch, err := changeSourceScratch()
 	if err != nil {
 		return false, "", err

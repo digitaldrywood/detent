@@ -5222,6 +5222,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	turnResult, cleanupScratch, turnErr := runAgentBackendTurnWithToolsUsingLimitPreservingScratch(turnCtx, backend, AgentTurnRequest{
 		acknowledgeProcess:  r.acknowledgeProviderProcess(sessionCtx, worker, ""),
 		ReadOnly:            turnReadOnly,
+		DisableMCP:          true,
 		SupplementalTools:   req.NativeVersion != nil,
 		AllowLocalBinding:   workflow.Config.Worker.EffectiveAllowLocalBinding(),
 		ExtraNetworkDomains: workflow.Config.Worker.ExtraNetworkDomains,
