@@ -86,12 +86,21 @@ func MoveFileNoReplaceInRoot(dirRoot *os.Root, from, to string) (retErr error) {
 		renameInfo.RootDirectory = dirHandle
 		renameInfo.FileNameLength = uint32((len(toUTF16) - 1) * 2)
 		copy(renameInfo.FileName[:], toUTF16)
-		renameErr = windows.SetFileInformationByHandle(
+		var renameIOSB windows.IO_STATUS_BLOCK
+		err = windows.NtSetInformationFile(
 			srcHandle,
-			windows.FileRenameInfo,
+			&renameIOSB,
 			(*byte)(unsafe.Pointer(&renameInfo)),
 			uint32(unsafe.Sizeof(renameInfo)),
+			windows.FileRenameInformation,
 		)
+		if err != nil {
+			if st, ok := errors.AsType[windows.NTStatus](err); ok {
+				renameErr = st.Errno()
+			} else {
+				renameErr = err
+			}
+		}
 	}); err != nil {
 		return err
 	}

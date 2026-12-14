@@ -55,12 +55,10 @@ func FileIdentity(file *os.File, info os.FileInfo) (string, bool) {
 	if handleInfo.NumberOfLinks != 1 {
 		return "", false
 	}
-	return fmt.Sprintf("%x_%x_%x_%x_%x",
+	return fmt.Sprintf("%x_%x_%x",
 		handleInfo.VolumeSerialNumber,
 		handleInfo.FileIndexHigh,
 		handleInfo.FileIndexLow,
-		handleInfo.CreationTime.HighDateTime,
-		handleInfo.CreationTime.LowDateTime,
 	), true
 }
 

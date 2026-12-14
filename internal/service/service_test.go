@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1274,6 +1275,28 @@ func TestMoveFileNoReplaceInRootDirectoryReplacement(t *testing.T) {
 	}
 	if err := MoveFileNoReplaceInRoot(dirRoot, "missing.log", "to.log"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("MoveFileNoReplaceInRoot(missing) error = %v, want os.ErrNotExist", err)
+	}
+
+	if runtime.GOOS == "windows" {
+		if err := os.Rename(logsA, movedLogsA); err == nil {
+			t.Fatal("os.Rename succeeded on open os.Root directory on windows, want sharing violation")
+		}
+		if err := MoveFileNoReplaceInRoot(dirRoot, "from.log", "to.log"); err != nil {
+			t.Fatalf("MoveFileNoReplaceInRoot(from.log -> to.log) error = %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(logsA, "from.log")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("original from.log still exists after handle-bound move: %v", err)
+		}
+		if data, err := os.ReadFile(filepath.Join(logsA, "to.log")); err != nil || string(data) != "from-a" {
+			t.Fatalf("original dir to.log = %q, %v; want from-a", data, err)
+		}
+		if data, err := os.ReadFile(filepath.Join(logsB, "from.log")); err != nil || string(data) != "from-b" {
+			t.Fatalf("other dir from.log = %q, %v; want from-b", data, err)
+		}
+		if data, err := os.ReadFile(filepath.Join(logsB, "to.log")); err != nil || string(data) != "to-b" {
+			t.Fatalf("other dir to.log = %q, %v; want to-b", data, err)
+		}
+		return
 	}
 
 	if err := os.Rename(logsA, movedLogsA); err != nil {
