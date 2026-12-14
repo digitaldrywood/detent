@@ -71,7 +71,7 @@ func NewSSHPeer(ctx context.Context, input io.Reader, output io.Writer, handle f
 	p := &SSHPeer{
 		ctx: ctx, cancel: cancel, output: output, outputCloser: outputCloser, outputDeadline: outputDeadline,
 		decoder: json.NewDecoder(input),
-		writer: make(chan struct{}, 1), pending: make(map[uint64]chan sshMessage), handle: handle,
+		writer:  make(chan struct{}, 1), pending: make(map[uint64]chan sshMessage), handle: handle,
 	}
 	go p.read(ctx)
 	return p

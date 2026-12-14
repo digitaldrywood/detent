@@ -139,9 +139,19 @@ func (c *controllerConnection) ready(ctx context.Context, controller *ShutdownCo
 	return c.peer.Call(ctx, "ready", nil, ready)
 }
 
+func closeControllerOutput(file *os.File) error {
+	if file == nil {
+		return nil
+	}
+	if err := file.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+		return err
+	}
+	return nil
+}
+
 func (c *controllerConnection) close() error {
 	c.peer.Close()
-	return errors.Join(c.input.Close(), c.output.Close())
+	return errors.Join(c.input.Close(), closeControllerOutput(c.output))
 }
 
 type controllerProcess struct {
@@ -371,7 +381,7 @@ func runControllerSupervisor(ctx context.Context, shutdown *ShutdownController, 
 			defer stop()
 			err := process.cmd.Wait()
 			process.peer.Close()
-			err = errors.Join(err, process.input.Close(), process.output.Close())
+			err = errors.Join(err, process.input.Close(), closeControllerOutput(process.output))
 			if cfg.workersRoot != "" && process.cmd != nil && process.cmd.Process != nil && process.cmd.Process.Pid > 0 {
 				if removeErr := os.RemoveAll(filepath.Join(cfg.workersRoot, fmt.Sprintf("controller-%d", process.cmd.Process.Pid))); removeErr != nil {
 					slog.Warn("remove exited controller execution cache", "pid", process.cmd.Process.Pid, "error", removeErr)

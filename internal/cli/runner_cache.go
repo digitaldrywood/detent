@@ -190,11 +190,6 @@ func managedBuildCacheRequested(cfg BootConfig) bool {
 	return managedProjectCacheSupported && cfg.Global.Client.Configured() && cfg.Global.Client.IdentityFile != "" && os.Getenv("GOCACHEPROG") == ""
 }
 
-func verifyCacheStartup(ctx context.Context, client *api.Client) error {
-	var progress cacheStartupProgress
-	return verifyCacheStartupBounded(ctx, client, cacheStartupOwnership{}, &progress, 0)
-}
-
 func verifyCacheStartupBounded(ctx context.Context, client *api.Client, ownership cacheStartupOwnership, progress *cacheStartupProgress, budget int) error {
 	file, err := runnerauth.Load(client.IdentityFile())
 	if err != nil {
@@ -254,10 +249,6 @@ func verifyCacheStartupBounded(ctx context.Context, client *api.Client, ownershi
 		clear(progress.verifiedIDs)
 	}
 	return nil
-}
-
-func verifyCacheWorkers(ctx context.Context, inventory func(context.Context, string) (runnerauth.AttemptWorkerPage, error), providersStopped func(context.Context, string) (bool, error), verifyExited func(tracker.NativeAttemptWorker) error) error {
-	return verifyCacheWorkersWithOwned(ctx, inventory, providersStopped, verifyExited, nil)
 }
 
 func verifyCacheWorkersWithOwned(ctx context.Context, inventory func(context.Context, string) (runnerauth.AttemptWorkerPage, error), providersStopped func(context.Context, string) (bool, error), verifyExited func(tracker.NativeAttemptWorker) error, ownedAttempts map[string]struct{}) error {
