@@ -37,11 +37,11 @@ func (d *database) metricsBillingOwner() *requestmetrics.BillingOwner {
 		return &requestmetrics.BillingPlan{WindowSeconds: p.WindowSeconds, RetentionWindows: p.RetentionWindows}
 	}}
 }
-func (d *database) openRequestMetrics(ctx context.Context, org tracker.OrganizationID) (*tenantRequestMetrics, error) {
+func (d *database) openRequestMetrics(ctx context.Context, org tracker.OrganizationID, generation int64, windows *requestmetrics.RunnerWindows) (*tenantRequestMetrics, error) {
 	if d.postgres == nil || org == "" {
 		return nil, ErrHostedDatabaseBinding
 	}
-	return requestmetrics.New(requestmetrics.Deps{Repository: d.postgres, Organization: org})
+	return requestmetrics.New(requestmetrics.Deps{Repository: d.postgres, Organization: org, Generation: generation, RunnerWindows: windows})
 }
 func (s *Service) largeBodyAdmission() *requestmetrics.LargeBodyAdmission {
 	if s.requestMetrics != nil {

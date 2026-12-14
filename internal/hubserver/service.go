@@ -33,6 +33,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/requestmetrics"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/mcp"
 	"github.com/digitaldrywood/detent/internal/operatoradmin"
@@ -102,6 +103,8 @@ type Service struct {
 	closeErr                   error
 	clientBuild                appClientBuild
 	localOrganization          string
+	hostedRuntime              *HostedRuntime
+	hostedGeneration           int64
 	workspaces                 *workspaceService
 }
 
@@ -283,6 +286,10 @@ func openRuntimeService(ctx context.Context, cfg Config, startup *startupHealth,
 	e.Server.ReadHeaderTimeout = defaultHTTPReadHeaderTimeout
 	e.Server.IdleTimeout = defaultHTTPIdleTimeout
 	workerContext, workerCancel := context.WithCancel(context.Background())
+	var hostedGeneration int64
+	if cfg.Hosted != nil && cfg.Hosted.SharedEntry != nil {
+		hostedGeneration = cfg.Hosted.SharedEntry.Generation
+	}
 	service := &Service{
 		releaseNotes:       notes,
 		echo:               e,
@@ -292,6 +299,8 @@ func openRuntimeService(ctx context.Context, cfg Config, startup *startupHealth,
 		sourceVerification: make(chan struct{}, 1),
 		config:             cfg,
 		localOrganization:  string(localOrganization),
+		hostedRuntime:      runtime,
+		hostedGeneration:   hostedGeneration,
 		spriteWakes:        make(map[spriteWakeKey]*spriteLifecyclePass),
 		workerCancel:       workerCancel,
 		workerDone:         make(chan struct{}),
@@ -367,7 +376,11 @@ func openRuntimeService(ctx context.Context, cfg Config, startup *startupHealth,
 		}
 	}
 	if cfg.Hosted != nil && !cfg.CredentialMaintenance {
-		service.requestMetrics, err = database.openRequestMetrics(ctx, tracker.OrganizationID(cfg.Hosted.OrganizationID))
+		var runnerWindows *requestmetrics.RunnerWindows
+		if runtime != nil {
+			runnerWindows = runtime.runnerWindows
+		}
+		service.requestMetrics, err = database.openRequestMetrics(ctx, tracker.OrganizationID(cfg.Hosted.OrganizationID), service.hostedGeneration, runnerWindows)
 		if err != nil {
 			workerCancel()
 			if service.workspaces != nil {
@@ -890,10 +903,13 @@ func (s *Service) maintainSharedHousekeeping(ctx context.Context, budget hubmain
 		totalItems += prunedMetrics
 		remaining = max(0, remaining-prunedMetrics)
 	}
-	if s.requestMetrics != nil {
-		if err := s.requestMetrics.Flush(ctx, s.config.Clock()); err != nil && !errors.Is(err, context.Canceled) {
+	if remaining > 0 && s.requestMetrics != nil {
+		flushed, err := s.requestMetrics.FlushBudget(ctx, s.config.Clock(), remaining)
+		if err != nil && !errors.Is(err, context.Canceled) {
 			errs = append(errs, err)
 		}
+		totalItems += flushed
+		remaining = max(0, remaining-flushed)
 	}
 	if remaining > 0 {
 		rewrapped, err := s.maintainSharedSecretRewrap(ctx, remaining)

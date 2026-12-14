@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -16,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubconfig"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/requestmetrics"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/pgtransport"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -52,9 +54,22 @@ func openPostgresDatabase(ctx context.Context, cfg postgres.Config) (*database, 
 	return &database{postgres: repository, schemaVersion: version, schemaFingerprint: fingerprint, dashboardCommitted: boardCommitChannel(repository)}, nil
 }
 
+type tenantRuntimeScope struct {
+	organization tracker.OrganizationID
+	generation   int64
+}
+
+type actionSweepCursor struct {
+	project tracker.ProjectID
+	id      string
+}
+
 type HostedRuntime struct {
-	database  *database
-	startedAt time.Time
+	database           *database
+	startedAt          time.Time
+	runnerWindows      *requestmetrics.RunnerWindows
+	actionSweepMu      sync.Mutex
+	actionSweepCursors map[tenantRuntimeScope]actionSweepCursor
 }
 
 func OpenHostedRuntime(ctx context.Context, cfg postgres.Config) (*HostedRuntime, error) {
@@ -62,7 +77,36 @@ func OpenHostedRuntime(ctx context.Context, cfg postgres.Config) (*HostedRuntime
 	if err != nil {
 		return nil, err
 	}
-	return &HostedRuntime{database: db, startedAt: time.Now().UTC()}, nil
+	return &HostedRuntime{
+		database:           db,
+		startedAt:          time.Now().UTC(),
+		runnerWindows:      requestmetrics.NewRunnerWindows(),
+		actionSweepCursors: make(map[tenantRuntimeScope]actionSweepCursor),
+	}, nil
+}
+
+func (h *HostedRuntime) actionSweepCursor(organization tracker.OrganizationID, generation int64) (tracker.ProjectID, string) {
+	if h == nil {
+		return "", ""
+	}
+	h.actionSweepMu.Lock()
+	defer h.actionSweepMu.Unlock()
+	cursor := h.actionSweepCursors[tenantRuntimeScope{organization: organization, generation: generation}]
+	return cursor.project, cursor.id
+}
+
+func (h *HostedRuntime) setActionSweepCursor(organization tracker.OrganizationID, generation int64, project tracker.ProjectID, id string) {
+	if h == nil {
+		return
+	}
+	scope := tenantRuntimeScope{organization: organization, generation: generation}
+	h.actionSweepMu.Lock()
+	defer h.actionSweepMu.Unlock()
+	if project == "" && id == "" {
+		delete(h.actionSweepCursors, scope)
+		return
+	}
+	h.actionSweepCursors[scope] = actionSweepCursor{project: project, id: id}
 }
 
 func hostedBindsSharedOrganization(cfg *hostedplans.HostedConfig, organization string) bool {

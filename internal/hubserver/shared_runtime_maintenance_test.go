@@ -1227,6 +1227,24 @@ func TestSharedRuntimeHousekeepingRespectsItemBudgetAndCompactionOwner(t *testin
 		}
 	}
 	svc.workspaces.relay.DetachPerson(t.Context(), relayConn, now.Add(-workspacesession.ResumeWindow-time.Minute))
+	if err := svc.requestMetrics.Drain(t.Context(), now); err != nil {
+		t.Fatalf("drain setup request metrics: %v", err)
+	}
+	for i := range 6 {
+		svc.requestMetrics.Record(now, fmt.Sprintf("GET /api/v2/pending-flush/%02d", i), "browser", "principal_housekeeping_budget", http.StatusOK, 10*time.Millisecond)
+	}
+	if got := svc.requestMetrics.PendingCount(); got != 6 {
+		t.Fatalf("seeded pending request metrics = %d, want 6", got)
+	}
+
+	countFlushedPendingMetrics := func() int {
+		t.Helper()
+		var n int
+		if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM request_minutes WHERE organization_id=$1 AND route LIKE 'GET /api/v2/pending-flush/%'`, string(orgID)).Scan(&n); err != nil {
+			t.Fatalf("count flushed pending request_minutes: %v", err)
+		}
+		return n
+	}
 
 	countExpiredAttestations := func() int {
 		t.Helper()
@@ -1303,6 +1321,12 @@ func TestSharedRuntimeHousekeepingRespectsItemBudgetAndCompactionOwner(t *testin
 	if got := countExpiredRequestMinutes(); got != 6 {
 		t.Fatalf("after housekeeping tick 1 remaining request_minutes = %d, want 6 (budget exhausted by receipts)", got)
 	}
+	if got := svc.requestMetrics.PendingCount(); got != 6 {
+		t.Fatalf("after housekeeping tick 1 pending request metrics = %d, want 6 (budget exhausted by receipts)", got)
+	}
+	if got := countFlushedPendingMetrics(); got != 0 {
+		t.Fatalf("after housekeeping tick 1 flushed pending request metrics = %d, want 0", got)
+	}
 	if got := countExpiredAudits(); got != 12 {
 		t.Fatalf("after housekeeping tick 1 remaining expired audits = %d, want 12", got)
 	}
@@ -1316,7 +1340,7 @@ func TestSharedRuntimeHousekeepingRespectsItemBudgetAndCompactionOwner(t *testin
 		t.Fatalf("native-housekeeping compacted conversation events: remaining = %d, want 6", got)
 	}
 
-	// Tick 2: 2 remaining attestations + 3 of 6 expired request_minutes = 5 (partially available tick for metrics).
+	// Tick 2: 2 remaining attestations + 3 of 6 expired request_minutes = 5 (partially available tick for metrics); pending metrics still untouched.
 	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
 	if err != nil {
 		t.Fatalf("housekeeping tick 2: %v", err)
@@ -1333,6 +1357,12 @@ func TestSharedRuntimeHousekeepingRespectsItemBudgetAndCompactionOwner(t *testin
 	if got := countExpiredRequestWindows(); got != 1 {
 		t.Fatalf("after housekeeping tick 2 remaining request_metric_windows = %d, want 1", got)
 	}
+	if got := svc.requestMetrics.PendingCount(); got != 6 {
+		t.Fatalf("after housekeeping tick 2 pending request metrics = %d, want 6 (budget exhausted by receipts and retention)", got)
+	}
+	if got := countFlushedPendingMetrics(); got != 0 {
+		t.Fatalf("after housekeeping tick 2 flushed pending request metrics = %d, want 0", got)
+	}
 	if got := countExpiredAudits(); got != 12 {
 		t.Fatalf("after housekeeping tick 2 remaining expired audits = %d, want 12", got)
 	}
@@ -1340,13 +1370,13 @@ func TestSharedRuntimeHousekeepingRespectsItemBudgetAndCompactionOwner(t *testin
 		t.Fatalf("after housekeeping tick 2 detached relay streams = %d, want 6", got)
 	}
 
-	// Tick 3: 3 remaining request_minutes + 1 request_metric_window + 1 audit = 5.
+	// Tick 3: 3 remaining request_minutes + 1 request_metric_window + 1 pending request metric flush = 5.
 	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
 	if err != nil {
 		t.Fatalf("housekeeping tick 3: %v", err)
 	}
 	if outcome.Items != 5 || !outcome.Progress {
-		t.Fatalf("housekeeping tick 3 outcome = %+v, want items=5 progress=true (3 minutes + 1 window + 1 audit)", outcome)
+		t.Fatalf("housekeeping tick 3 outcome = %+v, want items=5 progress=true (3 minutes + 1 window + 1 pending metric)", outcome)
 	}
 	if got := countExpiredRequestMinutes(); got != 0 {
 		t.Fatalf("after housekeeping tick 3 remaining request_minutes = %d, want 0", got)
@@ -1354,8 +1384,14 @@ func TestSharedRuntimeHousekeepingRespectsItemBudgetAndCompactionOwner(t *testin
 	if got := countExpiredRequestWindows(); got != 0 {
 		t.Fatalf("after housekeeping tick 3 remaining request_metric_windows = %d, want 0", got)
 	}
-	if got := countExpiredAudits(); got != 11 {
-		t.Fatalf("after housekeeping tick 3 remaining expired audits = %d, want 11", got)
+	if got := svc.requestMetrics.PendingCount(); got != 5 {
+		t.Fatalf("after housekeeping tick 3 pending request metrics = %d, want 5", got)
+	}
+	if got := countFlushedPendingMetrics(); got != 1 {
+		t.Fatalf("after housekeeping tick 3 flushed pending request metrics = %d, want 1", got)
+	}
+	if got := countExpiredAudits(); got != 12 {
+		t.Fatalf("after housekeeping tick 3 remaining expired audits = %d, want 12", got)
 	}
 	if got := countOpenWorkspaces(); got != 5 {
 		t.Fatalf("after housekeeping tick 3 open workspaces = %d, want 5", got)
@@ -1364,19 +1400,25 @@ func TestSharedRuntimeHousekeepingRespectsItemBudgetAndCompactionOwner(t *testin
 		t.Fatalf("after housekeeping tick 3 detached relay streams = %d, want 6", got)
 	}
 
-	// Tick 4: 5 audits (remaining 6).
+	// Tick 4: remaining 5 pending request metrics flush = 5; audits remain untouched.
 	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
 	if err != nil {
 		t.Fatalf("housekeeping tick 4: %v", err)
 	}
 	if outcome.Items != 5 || !outcome.Progress {
-		t.Fatalf("housekeeping tick 4 outcome = %+v, want items=5 progress=true", outcome)
+		t.Fatalf("housekeeping tick 4 outcome = %+v, want items=5 progress=true (5 pending metrics)", outcome)
 	}
-	if got := countExpiredAudits(); got != 6 {
-		t.Fatalf("after housekeeping tick 4 remaining expired audits = %d, want 6", got)
+	if got := svc.requestMetrics.PendingCount(); got != 0 {
+		t.Fatalf("after housekeeping tick 4 pending request metrics = %d, want 0", got)
+	}
+	if got := countFlushedPendingMetrics(); got != 6 {
+		t.Fatalf("after housekeeping tick 4 flushed pending request metrics = %d, want 6", got)
+	}
+	if got := countExpiredAudits(); got != 12 {
+		t.Fatalf("after housekeeping tick 4 remaining expired audits = %d, want 12", got)
 	}
 
-	// Tick 5: 5 audits (remaining 1).
+	// Tick 5: 5 audits (remaining 7).
 	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
 	if err != nil {
 		t.Fatalf("housekeeping tick 5: %v", err)
@@ -1384,68 +1426,80 @@ func TestSharedRuntimeHousekeepingRespectsItemBudgetAndCompactionOwner(t *testin
 	if outcome.Items != 5 || !outcome.Progress {
 		t.Fatalf("housekeeping tick 5 outcome = %+v, want items=5 progress=true", outcome)
 	}
-	if got := countExpiredAudits(); got != 1 {
-		t.Fatalf("after housekeeping tick 5 remaining expired audits = %d, want 1", got)
-	}
-	if got := countOpenWorkspaces(); got != 5 {
-		t.Fatalf("after housekeeping tick 5 open workspaces = %d, want 5", got)
-	}
-	if got := svc.workspaces.relay.DetachedCount(relayRoomID); got != 6 {
-		t.Fatalf("after housekeeping tick 5 detached relay streams = %d, want 6", got)
+	if got := countExpiredAudits(); got != 7 {
+		t.Fatalf("after housekeeping tick 5 remaining expired audits = %d, want 7", got)
 	}
 
-	// Tick 6: 1 remaining audit + 4 due workspaces = 5; all 6 expired relay streams remain pending because budget is exhausted.
+	// Tick 6: 5 audits (remaining 2).
 	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
 	if err != nil {
 		t.Fatalf("housekeeping tick 6: %v", err)
 	}
 	if outcome.Items != 5 || !outcome.Progress {
-		t.Fatalf("housekeeping tick 6 outcome = %+v, want items=5 progress=true (1 audit + 4 workspaces)", outcome)
+		t.Fatalf("housekeeping tick 6 outcome = %+v, want items=5 progress=true", outcome)
 	}
-	if got := countExpiredAudits(); got != 0 {
-		t.Fatalf("after housekeeping tick 6 remaining expired audits = %d, want 0", got)
+	if got := countExpiredAudits(); got != 2 {
+		t.Fatalf("after housekeeping tick 6 remaining expired audits = %d, want 2", got)
 	}
-	if got := countOpenWorkspaces(); got != 1 {
-		t.Fatalf("after housekeeping tick 6 open workspaces = %d, want 1", got)
-	}
-	if got := countFailedWorkspaces(); got != 4 {
-		t.Fatalf("after housekeeping tick 6 failed workspaces = %d, want 4", got)
+	if got := countOpenWorkspaces(); got != 5 {
+		t.Fatalf("after housekeeping tick 6 open workspaces = %d, want 5", got)
 	}
 	if got := svc.workspaces.relay.DetachedCount(relayRoomID); got != 6 {
-		t.Fatalf("after housekeeping tick 6 detached relay streams = %d, want 6 (budget exhausted by workspaces)", got)
+		t.Fatalf("after housekeeping tick 6 detached relay streams = %d, want 6", got)
 	}
 
-	// Tick 7: 1 remaining workspace + 4 of 6 expired relay streams = 5 (partially available tick for relay).
+	// Tick 7: 2 remaining audits + 3 due workspaces = 5; all 6 expired relay streams remain pending because budget is exhausted.
 	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
 	if err != nil {
 		t.Fatalf("housekeeping tick 7: %v", err)
 	}
 	if outcome.Items != 5 || !outcome.Progress {
-		t.Fatalf("housekeeping tick 7 outcome = %+v, want items=5 progress=true (1 workspace + 4 relay streams)", outcome)
+		t.Fatalf("housekeeping tick 7 outcome = %+v, want items=5 progress=true (2 audits + 3 workspaces)", outcome)
 	}
-	if got := countOpenWorkspaces(); got != 0 {
-		t.Fatalf("after housekeeping tick 7 open workspaces = %d, want 0", got)
+	if got := countExpiredAudits(); got != 0 {
+		t.Fatalf("after housekeeping tick 7 remaining expired audits = %d, want 0", got)
 	}
-	if got := countFailedWorkspaces(); got != 5 {
-		t.Fatalf("after housekeeping tick 7 failed workspaces = %d, want 5", got)
+	if got := countOpenWorkspaces(); got != 2 {
+		t.Fatalf("after housekeeping tick 7 open workspaces = %d, want 2", got)
 	}
-	if got := svc.workspaces.relay.DetachedCount(relayRoomID); got != 2 {
-		t.Fatalf("after housekeeping tick 7 detached relay streams = %d, want 2", got)
+	if got := countFailedWorkspaces(); got != 3 {
+		t.Fatalf("after housekeeping tick 7 failed workspaces = %d, want 3", got)
+	}
+	if got := svc.workspaces.relay.DetachedCount(relayRoomID); got != 6 {
+		t.Fatalf("after housekeeping tick 7 detached relay streams = %d, want 6 (budget exhausted by workspaces)", got)
 	}
 
-	// Tick 8: remaining 2 expired relay streams drain.
+	// Tick 8: 2 remaining workspaces + 3 of 6 expired relay streams = 5 (partially available tick for relay).
 	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
 	if err != nil {
 		t.Fatalf("housekeeping tick 8: %v", err)
 	}
-	if outcome.Items != 2 || !outcome.Progress {
-		t.Fatalf("housekeeping tick 8 outcome = %+v, want items=2 progress=true (remaining 2 relay streams)", outcome)
+	if outcome.Items != 5 || !outcome.Progress {
+		t.Fatalf("housekeeping tick 8 outcome = %+v, want items=5 progress=true (2 workspaces + 3 relay streams)", outcome)
 	}
-	if got := svc.workspaces.relay.DetachedCount(relayRoomID); got != 0 {
-		t.Fatalf("after housekeeping tick 8 detached relay streams = %d, want 0", got)
+	if got := countOpenWorkspaces(); got != 0 {
+		t.Fatalf("after housekeeping tick 8 open workspaces = %d, want 0", got)
+	}
+	if got := countFailedWorkspaces(); got != 5 {
+		t.Fatalf("after housekeeping tick 8 failed workspaces = %d, want 5", got)
+	}
+	if got := svc.workspaces.relay.DetachedCount(relayRoomID); got != 3 {
+		t.Fatalf("after housekeeping tick 8 detached relay streams = %d, want 3", got)
 	}
 
-	// Tick 9: idle.
+	// Tick 9: remaining 3 expired relay streams drain.
+	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
+	if err != nil {
+		t.Fatalf("housekeeping tick 9: %v", err)
+	}
+	if outcome.Items != 3 || !outcome.Progress {
+		t.Fatalf("housekeeping tick 9 outcome = %+v, want items=3 progress=true (remaining 3 relay streams)", outcome)
+	}
+	if got := svc.workspaces.relay.DetachedCount(relayRoomID); got != 0 {
+		t.Fatalf("after housekeeping tick 9 detached relay streams = %d, want 0", got)
+	}
+
+	// Tick 10: idle.
 	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
 	if err != nil {
 		t.Fatalf("housekeeping tick 9: %v", err)
@@ -2515,5 +2569,149 @@ func TestSharedRuntimeSearchRefreshRespectsItemBudget(t *testing.T) {
 	}
 	if idle.Progress || idle.Items != 0 {
 		t.Fatalf("idle search-refresh outcome = %+v, want idle", idle)
+	}
+}
+
+func TestSharedRuntimeActionRunSweepAdvancesAcrossReopenings(t *testing.T) {
+	t.Parallel()
+	rt, admin := openSharedRuntimeTestHost(t)
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	rt.startedAt = now.Add(-10 * time.Minute)
+	orgID := tracker.OrganizationID("org_action_sweep_reopen")
+	details := &memoryRunDetails{}
+	newCfg := func() Config {
+		return Config{
+			Hosted:     sharedRuntimeHostedConfig(t, orgID, "action-sweep-reopen"),
+			SecretKeys: secretTestKeys(t, "1", "1"),
+			Workspace:  &WorkspaceConfig{Enabled: true, PersonMaxOpen: 50, PlanMaxOpen: 50},
+			Logger:     discardLogger(),
+			Clock:      func() time.Time { return now },
+			RunDetails: details,
+		}
+	}
+	svc, projID := seedSharedRuntimeOrganization(t, rt, admin, orgID, "action-sweep-reopen", newCfg())
+
+	var subjectID string
+	if err := svc.config.TenantRepository.WriteTenant(t.Context(), orgID, corestore.Background, func(w tenantstore.Writer) error {
+		item, err := w.CreateWorkItem(t.Context(), corestore.WorkItem{
+			OrganizationID: orgID,
+			ProjectID:      projID,
+			NativeID:       "wi_action_sweep_1",
+			Number:         1,
+			Title:          "Action sweep subject",
+		})
+		if err != nil {
+			return err
+		}
+		subjectID = string(item.NativeID)
+		return nil
+	}); err != nil {
+		t.Fatalf("seed subject work item: %v", err)
+	}
+
+	const (
+		liveWorkspaceID   = "ws_00000000000000000000000000000001"
+		closedWorkspaceID = "ws_00000000000000000000000000000002"
+		actionID          = "act_sweep_reopen"
+	)
+	for _, ws := range []struct {
+		id    string
+		state string
+	}{
+		{liveWorkspaceID, string(workspacesession.StateReady)},
+		{closedWorkspaceID, string(workspacesession.StateClosed)},
+	} {
+		if _, err := admin.ExecContext(t.Context(),
+			`INSERT INTO workspace_sessions(organization_id,project_id,id,subject_work_item_id,ref,state,requires,idle_timeout_seconds,expires_at,requested_expires_at,created_by,created_at,updated_at)
+			 VALUES($1,$2,$3,$4,'refs/heads/main',$5,ARRAY['exec']::text[],300,$6,$6,'principal_sweep',$7,$7)`,
+			string(orgID), string(projID), ws.id, subjectID, ws.state, now.Add(time.Hour), now,
+		); err != nil {
+			t.Fatalf("seed workspace %s: %v", ws.id, err)
+		}
+	}
+	if _, err := admin.ExecContext(t.Context(),
+		`INSERT INTO project_actions(organization_id,project_id,id,slot,name,created_by,revision,created_at,updated_at,command_object_key,command_sha256,command_bytes,command_content_bytes)
+		 VALUES($1,$2,$3,0,'Sweep action','principal_sweep',1,$4,$4,'cmd/sweep',repeat('a',64),10,10)`,
+		string(orgID), string(projID), actionID, now,
+	); err != nil {
+		t.Fatalf("seed project action: %v", err)
+	}
+
+	// Seed a full first page (5 rows) of live running action runs followed by 1 orphaned run on a closed workspace.
+	const pageSize = 5
+	for i := range pageSize {
+		runID := fmt.Sprintf("arun_01_live_%02d", i)
+		if _, err := admin.ExecContext(t.Context(),
+			`INSERT INTO project_action_runs(organization_id,project_id,id,action_id,workspace_id,status,command_object_key,command_sha256,command_bytes,command_content_bytes,created_by,created_at,updated_at)
+			 VALUES($1,$2,$3,$4,$5,'running','cmd/sweep',repeat('a',64),10,10,'principal_sweep',$6,$6)`,
+			string(orgID), string(projID), runID, actionID, liveWorkspaceID, now,
+		); err != nil {
+			t.Fatalf("seed live action run %s: %v", runID, err)
+		}
+	}
+	const orphanedRunID = "arun_02_orphaned_00"
+	if _, err := admin.ExecContext(t.Context(),
+		`INSERT INTO project_action_runs(organization_id,project_id,id,action_id,workspace_id,status,command_object_key,command_sha256,command_bytes,command_content_bytes,created_by,created_at,updated_at)
+		 VALUES($1,$2,$3,$4,$5,'running','cmd/sweep',repeat('a',64),10,10,'principal_sweep',$6,$6)`,
+		string(orgID), string(projID), orphanedRunID, actionID, closedWorkspaceID, now,
+	); err != nil {
+		t.Fatalf("seed orphaned action run: %v", err)
+	}
+
+	runStatus := func(id string) (string, string) {
+		t.Helper()
+		var status, reason string
+		if err := admin.QueryRowContext(t.Context(),
+			`SELECT status, reason FROM project_action_runs WHERE organization_id=$1 AND project_id=$2 AND id=$3`,
+			string(orgID), string(projID), id,
+		).Scan(&status, &reason); err != nil {
+			t.Fatalf("query action run %s: %v", id, err)
+		}
+		return status, reason
+	}
+
+	budget := hubmaintenance.Budget{Items: pageSize, Bytes: 16 << 20}
+	tenant := svc.MaintenanceTenant()
+	housekeeping := sharedRuntimeFeature(t, svc, "native-housekeeping")
+
+	// Tick 1 scans the full first page of 5 live runs and records the cursor after arun_01_live_04.
+	if _, err := svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping); err != nil {
+		t.Fatalf("housekeeping tick 1: %v", err)
+	}
+	if status, _ := runStatus(orphanedRunID); status != "running" {
+		t.Fatalf("after tick 1 orphaned run status = %q, want running (still on page 2)", status)
+	}
+
+	// Simulate idle tenant eviction by closing and reopening the tenant service on the same HostedRuntime.
+	if err := svc.Close(); err != nil {
+		t.Fatalf("close tenant service before reopen: %v", err)
+	}
+	reopened, err := rt.OpenTenant(t.Context(), orgID, newCfg())
+	if err != nil {
+		t.Fatalf("reopen tenant service: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("close reopened tenant service: %v", err)
+		}
+	})
+
+	// Tick 2 on the reopened service must resume from the saved cursor and fail the orphaned run on page 2.
+	reopenedHousekeeping := sharedRuntimeFeature(t, reopened, "native-housekeeping")
+	outcome, err := reopened.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, reopenedHousekeeping)
+	if err != nil {
+		t.Fatalf("housekeeping tick 2 after reopen: %v", err)
+	}
+	if !outcome.Progress || outcome.Items != 1 {
+		t.Fatalf("housekeeping tick 2 outcome = %+v, want Progress=true Items=1", outcome)
+	}
+	if status, reason := runStatus(orphanedRunID); status != "failed" || reason != "workspace_closed" {
+		t.Fatalf("after tick 2 orphaned run = (%q, %q), want (failed, workspace_closed)", status, reason)
+	}
+	for i := range pageSize {
+		runID := fmt.Sprintf("arun_01_live_%02d", i)
+		if status, _ := runStatus(runID); status != "running" {
+			t.Fatalf("live run %s status = %q, want running", runID, status)
+		}
 	}
 }

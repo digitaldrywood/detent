@@ -190,15 +190,32 @@ func (w *workspaceService) sweepActionRuns(ctx context.Context) {
 	w.sweepActionRunsBudget(ctx, actionRunSweepBatch)
 }
 
+func (w *workspaceService) loadActionSweepCursor(organization tracker.OrganizationID) (tracker.ProjectID, string) {
+	if w.server.hostedRuntime != nil {
+		return w.server.hostedRuntime.actionSweepCursor(organization, w.server.hostedGeneration)
+	}
+	w.relay.mu.Lock()
+	defer w.relay.mu.Unlock()
+	return w.relay.actionSweepProject, w.relay.actionSweepID
+}
+
+func (w *workspaceService) saveActionSweepCursor(organization tracker.OrganizationID, project tracker.ProjectID, id string) {
+	if w.server.hostedRuntime != nil {
+		w.server.hostedRuntime.setActionSweepCursor(organization, w.server.hostedGeneration, project, id)
+		return
+	}
+	w.relay.mu.Lock()
+	w.relay.actionSweepProject, w.relay.actionSweepID = project, id
+	w.relay.mu.Unlock()
+}
+
 func (w *workspaceService) sweepActionRunsBudget(ctx context.Context, limit int) int {
 	if limit <= 0 {
 		return 0
 	}
 	pageLimit := min(limit, actionRunSweepBatch)
 	organization := tracker.OrganizationID(w.server.appOrganizationID())
-	w.relay.mu.Lock()
-	afterProject, afterID := w.relay.actionSweepProject, w.relay.actionSweepID
-	w.relay.mu.Unlock()
+	afterProject, afterID := w.loadActionSweepCursor(organization)
 	var page []postgres.ActionRunMaintenanceRow
 	err := w.server.config.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
 		owner, ok := reader.(postgres.RelayActionReader)
@@ -214,9 +231,7 @@ func (w *workspaceService) sweepActionRunsBudget(ctx context.Context, limit int)
 		return 0
 	}
 	if len(page) == 0 {
-		w.relay.mu.Lock()
-		w.relay.actionSweepProject, w.relay.actionSweepID = "", ""
-		w.relay.mu.Unlock()
+		w.saveActionSweepCursor(organization, "", "")
 		return 0
 	}
 	swept := 0
@@ -239,9 +254,10 @@ func (w *workspaceService) sweepActionRunsBudget(ctx context.Context, limit int)
 				swept++
 			}
 		}
-		w.relay.mu.Lock()
-		w.relay.actionSweepProject, w.relay.actionSweepID = run.ProjectID, run.ID
-		w.relay.mu.Unlock()
+		w.saveActionSweepCursor(organization, run.ProjectID, run.ID)
+	}
+	if len(page) < pageLimit {
+		w.saveActionSweepCursor(organization, "", "")
 	}
 	return swept
 }

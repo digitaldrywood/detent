@@ -1,6 +1,7 @@
 package cloudentry
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/hmac"
@@ -21,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/cloudentry/internal/harness"
@@ -30,7 +32,9 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/pgtransport"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -1947,4 +1951,194 @@ func (p staticTenantPage) Page(_ context.Context, after string, limit int) ([]hu
 		return nil, nil
 	}
 	return p, nil
+}
+
+func TestSharedHubPreservesRunnerAdmissionWindowAcrossTenantEviction(t *testing.T) {
+	admin := requiredSharedPostgresDatabase(t)
+	platformConn := createPostgresRoleConnection(t, admin, postgres.PlatformRoleName)
+	runtimeConn := createPostgresRoleConnection(t, admin, postgres.RuntimeRoleName)
+	platformPoolCfg, err := platformConn.PoolConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects := newSpacesFixture(t, false)
+	keys := sharedHubTestKeyring(t)
+	provider := newFakeProvider()
+	var logs lockedBuffer
+	var clockMu sync.Mutex
+	currentTime := time.Now().UTC()
+	now := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return currentTime
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		currentTime = currentTime.Add(d)
+		clockMu.Unlock()
+	}
+
+	cfg := secretEntryConfig(t, &logs)
+	cfg.Transport = nil
+	cfg.Provider = provider
+	cfg.Now = time.Now
+	cfg.Storage = StorageConfig{
+		Backend:     "postgres",
+		PostgresDSN: platformPoolCfg.ConnString(),
+		Pool:        platformstore.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1},
+	}
+	attachments := objects.Config()
+	attachments.Endpoint = "https://storage.example.test"
+	cfg.Attachments, cfg.AttachmentTransport = &attachments, objects.Transport
+	pubKey := cfg.SigningKey.Public().(ed25519.PublicKey)
+	cfg.SharedHub = &SharedHubConfig{
+		runMaintenance: func(_ *hubmaintenance.Scheduler, ctx context.Context, _ func(error)) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+		Postgres: postgres.Config{
+			Connection: runtimeConn,
+			Pool:       postgres.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1},
+		},
+		Configure: func(spec TenantSpec) ([]byte, error) {
+			return []byte(spec.Organization.ID), nil
+		},
+		TenantConfig: func(_ []byte, spec TenantSpec) (hubserver.Config, error) {
+			return hubserver.Config{
+				Hosted: &hostedplans.HostedConfig{
+					OrganizationID:       spec.Organization.ID,
+					WorkOSOrganizationID: spec.Organization.ProviderID,
+					PublicURL:            spec.PublicURL,
+					Provider:             provider,
+					Plans:                sharedHubTestPlans(),
+					SharedEntry: &hostedplans.HostedSharedEntry{
+						Issuer:     spec.Issuer,
+						PublicKeys: []ed25519.PublicKey{pubKey},
+						Generation: spec.Organization.Generation,
+						ResolveKey: spec.ResolveKey,
+					},
+				},
+				SecretKeys:    keys,
+				Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+				Clock:         now,
+				Content:       spec.Content,
+				RunDetails:    spec.RunDetails,
+				Icons:         spec.Icons,
+				ArchiveReader: spec.ReadArchive,
+			}, nil
+		},
+	}
+	service, err := Open(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("Open shared Hub entry: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := service.Close(); err != nil {
+			t.Errorf("close shared Hub entry: %v", err)
+		}
+	})
+	service.sharedHub.mu.Lock()
+	service.sharedHub.idleLimit = 1
+	service.sharedHub.mu.Unlock()
+
+	ownerClient := seedSharedOrganization(t, service, provider, service.sharedHub.runtime, keys, "org_runner_evict", "runner-evict", "Runner Evict", "user_runner_evict", "runner-evict@example.test", "runner-project")
+	other1 := seedSharedOrganization(t, service, provider, service.sharedHub.runtime, keys, "org_evict_one", "evict-one", "Evict One", "user_evict_one", "evict1@example.test", "evict-one-proj")
+	other2 := seedSharedOrganization(t, service, provider, service.sharedHub.runtime, keys, "org_evict_two", "evict-two", "Evict Two", "user_evict_two", "evict2@example.test", "evict-two-proj")
+	var projectID string
+	if err := admin.QueryRowContext(t.Context(), `SELECT id FROM public.projects WHERE organization_id = $1`, "org_runner_evict").Scan(&projectID); err != nil {
+		t.Fatalf("lookup org_runner_evict project: %v", err)
+	}
+	_, ownerPage := ownerClient.Get("/organizations/org_runner_evict/app/bootstrap")
+	binding := runnerauth.NewBinding()
+	enrollBody, err := json.Marshal(runnerauth.EnrollmentRequest{
+		Binding:    binding,
+		ProjectIDs: []tracker.ProjectID{tracker.ProjectID(projectID)},
+		Operations: []string{runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat},
+		TTLSeconds: 900,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrollRec := attachmentRequest(t, ownerClient, http.MethodPost, "/api/v2/organizations/org_runner_evict/runner-enrollments", bytes.NewReader(enrollBody), map[string]string{
+		"Content-Type": "application/json",
+		"X-CSRF-Token": csrfFrom(t, ownerPage),
+	})
+	if enrollRec.Code != http.StatusCreated {
+		t.Fatalf("runner enrollment = %d: %s", enrollRec.Code, enrollRec.Body.String())
+	}
+	var issued runnerauth.Enrollment
+	if err := json.Unmarshal(enrollRec.Body.Bytes(), &issued); err != nil {
+		t.Fatalf("decode enrollment: %v", err)
+	}
+	runnerToken, err := apikey.GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	redeemBody, err := json.Marshal(runnerauth.Redemption{
+		BackendIsolation: isolation.Report{"codex": {isolation.Sandbox, isolation.NativeTrusted}},
+		Binding:          binding,
+		Credential:       runnerToken,
+		Hostname:         "evict-runner-host",
+		DisplayName:      "evict-runner-host",
+		Capacity:         0,
+		Version:          "test",
+		OS:               "linux",
+		Architecture:     "amd64",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	redeemReq := httptest.NewRequest(http.MethodPost, testPublicURL+"/organizations/org_runner_evict/api/v2/organizations/org_runner_evict/runner-enrollments/redeem", bytes.NewReader(redeemBody))
+	redeemReq.Header.Set("Authorization", "Bearer "+issued.Token)
+	redeemReq.Header.Set("Content-Type", "application/json")
+	redeemRec := httptest.NewRecorder()
+	service.Handler().ServeHTTP(redeemRec, redeemReq)
+	if redeemRec.Code != http.StatusCreated {
+		t.Fatalf("runner redemption = %d: %s", redeemRec.Code, redeemRec.Body.String())
+	}
+
+	runnerGet := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, testPublicURL+"/organizations/org_runner_evict/api/v2/organizations/org_runner_evict/projects/"+projectID+"/work-items", nil)
+		req.Header.Set("Authorization", "Bearer "+runnerToken)
+		req.Header.Set("Accept", "application/json")
+		rec := httptest.NewRecorder()
+		service.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Capacity 0 gives 240 requests per minute. Exhaust the allowance and verify HTTP 429.
+	for i := range 240 {
+		rec := runnerGet()
+		if rec.Code != http.StatusOK {
+			t.Fatalf("runner request %d = %d: %s", i+1, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := runnerGet(); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("runner request 241 before eviction = %d, want 429: %s", rec.Code, rec.Body.String())
+	}
+
+	// Trigger ordinary idle cache eviction by serving two other organizations with idleLimit=1.
+	if resp := other1.Do(http.MethodGet, "/api/v2/organizations/org_evict_one/projects", nil, map[string]string{"Accept": "application/json"}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET org_evict_one projects = %d: %s", resp.StatusCode, resp.Body)
+	}
+	if resp := other2.Do(http.MethodGet, "/api/v2/organizations/org_evict_two/projects", nil, map[string]string{"Accept": "application/json"}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET org_evict_two projects = %d: %s", resp.StatusCode, resp.Body)
+	}
+	service.sharedHub.mu.Lock()
+	_, stillCached := service.sharedHub.tenants["org_runner_evict"]
+	service.sharedHub.mu.Unlock()
+	if stillCached {
+		t.Fatal("org_runner_evict was not evicted from idle cache")
+	}
+
+	// Reopening the evicted tenant in the same minute must still reject the runner with HTTP 429.
+	if rec := runnerGet(); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("runner request after eviction in same minute = %d, want 429: %s", rec.Code, rec.Body.String())
+	}
+
+	// Once the minute window expires, the runner is admitted again.
+	advance(time.Minute)
+	if rec := runnerGet(); rec.Code != http.StatusOK {
+		t.Fatalf("runner request after window expiry = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
 }
