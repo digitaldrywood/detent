@@ -3,13 +3,16 @@ package hubserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/billing"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedbilling"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -37,7 +40,7 @@ func (s *Service) registerHostedBillingRoutes(e *echo.Echo) {
 	hostedbilling.RegisterRoutes(e.Group(""), s.hostedBillingHTTPDeps())
 }
 
-func (s *Service) hostedBillingScope() hostedbilling.Scope {
+func (s *Service) hostedBillingOrganizationScope() hostedbilling.Scope {
 	var scope hostedbilling.Scope
 	if s.database != nil && s.database.hostedOrganization != "" {
 		scope.Organization = s.database.hostedOrganization
@@ -48,6 +51,24 @@ func (s *Service) hostedBillingScope() hostedbilling.Scope {
 		scope.ProviderOrganization = s.config.Hosted.WorkOSOrganizationID
 	}
 	return scope
+}
+
+func (s *Service) hostedBillingScope(ctx context.Context) (hostedbilling.Scope, error) {
+	scope := s.hostedBillingOrganizationScope()
+	if scope.ProviderOrganization == "" && scope.Organization != "" && s.config.AccessRepository != nil {
+		err := s.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+			tenant, err := r.AccessTenant(ctx)
+			if err != nil {
+				return err
+			}
+			scope.ProviderOrganization = tenant.ProviderID
+			return nil
+		})
+		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+			return hostedbilling.Scope{}, err
+		}
+	}
+	return scope, nil
 }
 
 func (s *Service) hostedBillingService() *hostedbilling.Service {
@@ -83,8 +104,10 @@ func (s *Service) hostedBillingService() *hostedbilling.Service {
 
 func (s *Service) hostedBillingHTTPDeps() hostedbilling.HTTPDeps {
 	return hostedbilling.HTTPDeps{
-		Service:          s.hostedBillingService,
-		Scope:            func(echo.Context) hostedbilling.Scope { return s.hostedBillingScope() },
+		Service: s.hostedBillingService,
+		Scope: func(ctx context.Context, _ echo.Context) (hostedbilling.Scope, error) {
+			return s.hostedBillingScope(ctx)
+		},
 		HostedCredential: s.hostedCredential,
 		ValidateKey:      func(key string) error { return (hostedIdempotent{IdempotencyKey: key}).validate(true) },
 		InvalidRequest:   s.InvalidAPIRequest,
@@ -102,19 +125,27 @@ func (s *Service) hostedBillingOwner(ctx context.Context, c echo.Context) (hubap
 }
 
 func (s *Service) checkoutBilling(ctx context.Context, authorize billingAuthorization, price, key string) (billingDestination, error) {
-	return s.hostedBillingService().Checkout(ctx, s.hostedBillingScope(), authorize, price, key)
+	scope, err := s.hostedBillingScope(ctx)
+	if err != nil {
+		return billingDestination{}, err
+	}
+	return s.hostedBillingService().Checkout(ctx, scope, authorize, price, key)
 }
 
 func (s *Service) portalBilling(ctx context.Context, authorize billingAuthorization, key string) (billingDestination, error) {
-	return s.hostedBillingService().Portal(ctx, s.hostedBillingScope(), authorize, key)
+	scope, err := s.hostedBillingScope(ctx)
+	if err != nil {
+		return billingDestination{}, err
+	}
+	return s.hostedBillingService().Portal(ctx, scope, authorize, key)
 }
 
 func (s *Service) saveHostedCheckout(ctx context.Context, actor string, checkout hostedCheckout, action string) error {
-	return s.hostedBillingService().SaveCheckout(ctx, s.hostedBillingScope(), actor, checkout, action)
+	return s.hostedBillingService().SaveCheckout(ctx, s.hostedBillingOrganizationScope(), actor, checkout, action)
 }
 
 func (s *Service) ensureHostedCustomer(ctx context.Context, actor string) (billing.Binding, error) {
-	return s.hostedBillingService().EnsureCustomer(ctx, s.hostedBillingScope(), actor)
+	return s.hostedBillingService().EnsureCustomer(ctx, s.hostedBillingOrganizationScope(), actor)
 }
 
 func (s *Service) hostedBillingReturn(bool) string {

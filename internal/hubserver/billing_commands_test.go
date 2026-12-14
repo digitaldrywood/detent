@@ -11,6 +11,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/billing"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
@@ -101,6 +102,10 @@ type billingDeadlineReader struct {
 	delayedRead int
 	reads       int
 	completed   bool
+}
+
+func (r *billingDeadlineReader) AccessTenant(context.Context) (accessstore.Tenant, error) {
+	return accessstore.Tenant{OrganizationID: "org_example", ProviderID: "org_example"}, nil
 }
 
 func (r *billingDeadlineReader) BillingAccount(ctx context.Context) (billingstore.Account, error) {

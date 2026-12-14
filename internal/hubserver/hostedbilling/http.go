@@ -17,7 +17,7 @@ import (
 
 type HTTPDeps struct {
 	Service          func() *Service
-	Scope            func(c echo.Context) Scope
+	Scope            func(ctx context.Context, c echo.Context) (Scope, error)
 	HostedCredential func(ctx context.Context, c echo.Context) (hubapi.APICredential, int, error)
 	ValidateKey      func(key string) error
 	InvalidRequest   func(c echo.Context, err error) error
@@ -117,7 +117,11 @@ func (h *HTTPService) handleCommandError(c echo.Context, api bool, err error) er
 func (h *HTTPService) requestScope(c echo.Context) (Scope, error) {
 	var scope Scope
 	if h.deps.Scope != nil {
-		scope = h.deps.Scope(c)
+		var err error
+		scope, err = h.deps.Scope(c.Request().Context(), c)
+		if err != nil {
+			return Scope{}, err
+		}
 	}
 	if orgParam := c.Param("organization"); orgParam != "" && tracker.OrganizationID(orgParam) != scope.Organization {
 		return Scope{}, hubapi.NativeNotFound()

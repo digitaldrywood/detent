@@ -164,7 +164,7 @@ func TestRegisterRoutesHandlesAPIAndFormRequests(t *testing.T) {
 	e := echo.New()
 	RegisterRoutes(e.Group(""), HTTPDeps{
 		Service: func() *Service { return New(Deps{}) },
-		Scope:   func(echo.Context) Scope { return Scope{Organization: "org_example"} },
+		Scope:   func(context.Context, echo.Context) (Scope, error) { return Scope{Organization: "org_example"}, nil },
 		HostedCredential: func(context.Context, echo.Context) (hubapi.APICredential, int, error) {
 			return hubapi.APICredential{}, http.StatusForbidden, auth.ErrHostedIdentity
 		},
@@ -213,7 +213,7 @@ func TestRegisterRoutesHandlesAPIAndFormRequests(t *testing.T) {
 	eMismatch := echo.New()
 	RegisterRoutes(eMismatch.Group(""), HTTPDeps{
 		Service: func() *Service { return New(Deps{}) },
-		Scope:   func(echo.Context) Scope { return Scope{Organization: "org_example"} },
+		Scope:   func(context.Context, echo.Context) (Scope, error) { return Scope{Organization: "org_example"}, nil },
 		HostedCredential: func(context.Context, echo.Context) (hubapi.APICredential, int, error) {
 			return hubapi.APICredential{
 				HostedRole: "owner",
@@ -243,6 +243,34 @@ func TestRegisterRoutesHandlesAPIAndFormRequests(t *testing.T) {
 		eMismatch.ServeHTTP(rec, req)
 		if rec.Code != http.StatusForbidden {
 			t.Errorf("mismatched credential POST %s status = %d, want %d (body: %s)", tc.path, rec.Code, http.StatusForbidden, rec.Body.String())
+		}
+	}
+
+	eScopeErr := echo.New()
+	RegisterRoutes(eScopeErr.Group(""), HTTPDeps{
+		Service: func() *Service { return New(Deps{}) },
+		Scope: func(context.Context, echo.Context) (Scope, error) {
+			return Scope{}, &hubapi.NativeError{Status: http.StatusServiceUnavailable, Code: "scope_unavailable", Message: "scope lookup failed"}
+		},
+		NativeError: func(c echo.Context, err error) error {
+			var failure *hubapi.NativeError
+			if errors.As(err, &failure) && failure.Status != 0 {
+				return c.String(failure.Status, failure.Message)
+			}
+			return c.String(http.StatusInternalServerError, err.Error())
+		},
+	})
+	for _, path := range []string{
+		"/organization/billing/checkout",
+		"/organization/billing/portal",
+		"/api/v2/organizations/org_example/billing/checkout",
+		"/api/v2/organizations/org_example/billing/portal",
+	} {
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		rec := httptest.NewRecorder()
+		eScopeErr.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Errorf("scope error POST %s status = %d, want %d (body: %s)", path, rec.Code, http.StatusServiceUnavailable, rec.Body.String())
 		}
 	}
 }
