@@ -1172,14 +1172,14 @@ func TestProviderUsagePoller(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			overridePath := filepath.Join(t.TempDir(), "provider-capacity.json")
-			writeOverride := func(availability string, observedAt, resetAt time.Time) {
+			writeOverride := func(accountLabel, availability string, observedAt, resetAt time.Time) {
 				t.Helper()
 				raw, err := json.Marshal([]providercapacity.Report{{
 					Billing:       "subscription",
 					Provider:      "openai",
 					Backend:       "codex",
 					AccountAlias:  "example-runner",
-					AccountLabel:  "ops@example.com",
+					AccountLabel:  accountLabel,
 					Models:        []string{"gpt-5"},
 					MaxConcurrent: 4,
 					Availability:  availability,
@@ -1195,7 +1195,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			}
 
 			start := time.Now().UTC()
-			writeOverride("available", start, time.Time{})
+			writeOverride("ops@example.com", "available", start, time.Time{})
 
 			cfg := globalconfig.Config{
 				Client: globalconfig.HubClient{ProviderCapacityFile: overridePath},
@@ -1228,12 +1228,17 @@ func TestProviderUsagePoller(t *testing.T) {
 							account: "codex-home",
 							read: func(context.Context) (runner.CapacityObservation, error) {
 								cliPolls.Add(1)
+								pollAt := time.Now().UTC()
+								pct := 25.0
 								return runner.CapacityObservation{
 									AccountID:    "acct-1",
 									AccountLabel: "ops@example.com",
 									AccountKnown: true,
 									Billing:      "subscription",
 									Status:       runner.CapacityStatus{Available: true},
+									RateLimits: &telemetry.RateLimits{
+										Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &pct, ObservedAt: &pollAt},
+									},
 								}, nil
 							},
 						}, nil
@@ -1256,8 +1261,8 @@ func TestProviderUsagePoller(t *testing.T) {
 				t.Fatalf("initial heartbeat error = %v", err)
 			}
 			initialCodex := findReportByBackend(t, initialReports, "codex")
-			if initialCodex.Availability != "available" || initialCodex.State(time.Now().UTC()) != "available" {
-				t.Fatalf("initial codex report = %+v, want available", initialCodex)
+			if initialCodex.AccountLabel != "ops@example.com" || initialCodex.Availability != "available" || initialCodex.State(time.Now().UTC()) != "available" || len(initialCodex.UsageWindows) != 1 || firstPercent(initialCodex.UsageWindows) != 25 {
+				t.Fatalf("initial codex report = %+v, want ops@example.com available with 25%% window", initialCodex)
 			}
 			if got := cliPolls.Load(); got != 1 {
 				t.Fatalf("initial CLI poll count = %d, want 1", got)
@@ -1267,7 +1272,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			synctest.Wait()
 			exhaustedAt := time.Now().UTC()
 			resetAt := exhaustedAt.Add(30 * time.Minute)
-			writeOverride("exhausted", exhaustedAt, resetAt)
+			writeOverride("backup@example.com", "exhausted", exhaustedAt, resetAt)
 
 			time.Sleep(defaultProviderCapacityFileInterval)
 			synctest.Wait()
@@ -1277,8 +1282,8 @@ func TestProviderUsagePoller(t *testing.T) {
 				t.Fatalf("updated heartbeat error = %v", err)
 			}
 			updatedCodex := findReportByBackend(t, updatedReports, "codex")
-			if updatedCodex.Availability != "exhausted" || updatedCodex.State(time.Now().UTC()) != "exhausted" || !updatedCodex.ResetAt.Equal(resetAt) {
-				t.Fatalf("updated codex report = %+v (state=%q), want exhausted with reset_at=%v", updatedCodex, updatedCodex.State(time.Now().UTC()), resetAt)
+			if updatedCodex.AccountLabel != "backup@example.com" || updatedCodex.Availability != "exhausted" || updatedCodex.State(time.Now().UTC()) != "exhausted" || !updatedCodex.ResetAt.Equal(resetAt) || len(updatedCodex.UsageWindows) != 0 {
+				t.Fatalf("updated codex report = %+v (state=%q), want backup@example.com exhausted with reset_at=%v and no windows from prior account", updatedCodex, updatedCodex.State(time.Now().UTC()), resetAt)
 			}
 			if got := cliPolls.Load(); got != 1 {
 				t.Fatalf("CLI poll count between hourly ticks = %d, want 1", got)
@@ -1287,7 +1292,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			time.Sleep(2 * time.Minute)
 			synctest.Wait()
 			refreshedAt := time.Now().UTC()
-			writeOverride("exhausted", refreshedAt, resetAt)
+			writeOverride("backup@example.com", "exhausted", refreshedAt, resetAt)
 
 			time.Sleep(defaultProviderCapacityFileInterval)
 			synctest.Wait()
@@ -1297,8 +1302,8 @@ func TestProviderUsagePoller(t *testing.T) {
 				t.Fatalf("post-MaxAge heartbeat error = %v", err)
 			}
 			pastMaxAgeCodex := findReportByBackend(t, pastMaxAgeReports, "codex")
-			if pastMaxAgeCodex.Availability != "exhausted" || pastMaxAgeCodex.State(time.Now().UTC()) != "exhausted" || !pastMaxAgeCodex.ResetAt.Equal(resetAt) {
-				t.Fatalf("post-MaxAge codex report = %+v (state=%q), want fresh exhausted past 2m boundary", pastMaxAgeCodex, pastMaxAgeCodex.State(time.Now().UTC()))
+			if pastMaxAgeCodex.AccountLabel != "backup@example.com" || pastMaxAgeCodex.Availability != "exhausted" || pastMaxAgeCodex.State(time.Now().UTC()) != "exhausted" || !pastMaxAgeCodex.ResetAt.Equal(resetAt) || len(pastMaxAgeCodex.UsageWindows) != 0 {
+				t.Fatalf("post-MaxAge codex report = %+v (state=%q), want backup@example.com fresh exhausted past 2m boundary with no windows from prior account", pastMaxAgeCodex, pastMaxAgeCodex.State(time.Now().UTC()))
 			}
 			if got := cliPolls.Load(); got != 1 {
 				t.Fatalf("CLI poll count past 2m boundary = %d, want 1", got)
@@ -1378,8 +1383,8 @@ func TestProviderDiscoverySnapshotRefresh(t *testing.T) {
 			p.pollOnce(ctx)
 		}()
 		<-discoveryStarted
-		if got, err := reports(); err != nil || len(got) != 0 {
-			t.Fatalf("reports during cold discovery = (%+v, %v), want an empty heartbeat", got, err)
+		if got, err := reports(); len(got) != 0 || !errors.Is(err, providercapacity.ErrCatalogUnavailable) {
+			t.Fatalf("reports during cold discovery = (%+v, %v), want ErrCatalogUnavailable with no reports", got, err)
 		}
 		close(resumeDiscovery)
 		<-done
@@ -1592,6 +1597,22 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 				},
 			}
 
+			claimReq := orchestrator.SchedulingRequest{
+				ProjectID:      "native",
+				CandidateLimit: 1,
+				Policy: policy.Descriptor{
+					SourceRevision: strings.Repeat("a", 40),
+					SourceDigest:   policy.Digest([]byte("source")),
+					ConfigDigest:   policy.Digest([]byte("config")),
+					Gates: policy.Gates{
+						Kind:           "human_review",
+						PlanReview:     "human",
+						PlanStopDigest: policy.Digest([]byte("stop")),
+						MergeMethod:    "squash",
+					},
+				}.WithID(),
+			}
+
 			ctx, cancel := context.WithCancel(t.Context())
 			done := make(chan error, 1)
 			go func() {
@@ -1624,6 +1645,13 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 								}
 							}
 							releaseProjectOnce.Do(func() { close(releaseProject) })
+						} else if hb, ok := src.(remoterunner.Heartbeater); ok {
+							if hbErr := hb.Heartbeat(ctx); hbErr != nil {
+								t.Errorf("Heartbeat() before first configuration snapshot = %v, want nil", hbErr)
+							}
+							if _, claimErr := src.FetchCandidateIssues(ctx, claimReq); !errors.Is(claimErr, orchestrator.ErrSchedulingUnavailable) || !errors.Is(claimErr, providercapacity.ErrCatalogUnavailable) {
+								t.Errorf("FetchCandidateIssues() before first configuration snapshot = %v, want ErrSchedulingUnavailable wrapping ErrCatalogUnavailable", claimErr)
+							}
 						}
 					}
 					return src, err
@@ -1669,21 +1697,6 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 			}
 			if err := hb.Heartbeat(ctx); err != nil {
 				t.Fatalf("periodic Heartbeat() while catalog discovery pending = %v, want nil", err)
-			}
-			claimReq := orchestrator.SchedulingRequest{
-				ProjectID:      "native",
-				CandidateLimit: 1,
-				Policy: policy.Descriptor{
-					SourceRevision: strings.Repeat("a", 40),
-					SourceDigest:   policy.Digest([]byte("source")),
-					ConfigDigest:   policy.Digest([]byte("config")),
-					Gates: policy.Gates{
-						Kind:           "human_review",
-						PlanReview:     "human",
-						PlanStopDigest: policy.Digest([]byte("stop")),
-						MergeMethod:    "squash",
-					},
-				}.WithID(),
 			}
 			if !tc.cloudWorkflow {
 				if _, claimErr := sched.FetchCandidateIssues(ctx, claimReq); !errors.Is(claimErr, orchestrator.ErrSchedulingUnavailable) || !errors.Is(claimErr, providercapacity.ErrCatalogUnavailable) {

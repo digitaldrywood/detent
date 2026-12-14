@@ -57,18 +57,21 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 		var snapshot *providerConfigurationSnapshot
 		if probes.configs == nil {
 			backends, routes = runnerProviderConfigs(ctx, cfg, probes.workflow)
-		} else if snapshot = probes.configs(); snapshot != nil {
-			backends, routes = snapshot.backends, snapshot.routes
+		} else {
+			snapshot = probes.configs()
+			if snapshot != nil {
+				backends, routes = snapshot.backends, snapshot.routes
+			}
 		}
-		if probes.onBackends != nil {
+		if probes.onBackends != nil && (probes.configs == nil || snapshot != nil) {
 			probes.onBackends(backends)
 		}
 		if cfg.Client.ProviderCapacityFile != "" {
 			var reports []providercapacity.Report
 			var err error
-			if probes.configs == nil {
+			if probes.configs == nil || snapshot == nil {
 				reports, err = providercapacity.Load(cfg.Client.ProviderCapacityFile)
-			} else if snapshot != nil && snapshot.capacityFilePath == cfg.Client.ProviderCapacityFile {
+			} else if snapshot.capacityFilePath == cfg.Client.ProviderCapacityFile {
 				reports = cloneProviderCapacityReports(snapshot.capacityReports)
 			}
 			if err == nil && len(reports) > 0 {
@@ -95,6 +98,11 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 			}
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return nil, err
+			}
+		}
+		if probes.configs != nil && snapshot == nil {
+			return nil, &providercapacity.PartialCatalogError{
+				Failures: []providercapacity.BackendCatalogFailure{{Err: errProviderConfigPending}},
 			}
 		}
 		var reports []providercapacity.Report
@@ -294,7 +302,10 @@ func runnerPublishesProviderReports(cfg globalconfig.Config) bool {
 	return len(cfg.Client.NativeProjects) > 0 && len(project.ManagerConfigFromGlobal(cfg).Projects) > 0
 }
 
-var errModelCatalogPending = errors.New("provider model catalog discovery pending")
+var (
+	errModelCatalogPending   = errors.New("provider model catalog discovery pending")
+	errProviderConfigPending = errors.New("provider configuration discovery pending")
+)
 
 func backendSupportsModelCatalog(cfg workflowconfig.AgentBackend) bool {
 	return cfg.Kind == workflowconfig.AgentBackendCodex
@@ -405,54 +416,74 @@ func providerUsageSnapshotBetter(cand runner.ProviderUsageSnapshot, candRank int
 	return cand.StatusObservedAt.After(best.StatusObservedAt)
 }
 
+func snapshotObservedAt(snap runner.ProviderUsageSnapshot) time.Time {
+	latest := snap.StatusObservedAt
+	if snap.AccountObservedAt.After(latest) {
+		latest = snap.AccountObservedAt
+	}
+	for _, window := range snap.Windows {
+		if window.ObservedAt.After(latest) {
+			latest = window.ObservedAt
+		}
+	}
+	return latest
+}
+
 func withProviderUsageAt(reports []providercapacity.Report, usage []*runner.ProviderUsage, observedAt time.Time) []providercapacity.Report {
 	for i := range reports {
 		if len(usage) > 0 && usage[0] != nil {
 			snap := selectProviderUsageSnapshot(usage[0], reports[i], observedAt)
-			reports[i].Billing = snap.Billing
-			if snap.AccountObserved {
-				if snap.AccountLabel == "" {
-					reports[i].AccountLabel = ""
-					reports[i].UsageWindows = nil
-					reports[i].Availability = "unknown"
-					reports[i].ResetAt = time.Time{}
-				} else {
-					if reports[i].AccountLabel != snap.AccountLabel {
+			snapObservedAt := snapshotObservedAt(snap)
+			fileTimestampNewer := !reports[i].ObservedAt.IsZero() && !snapObservedAt.IsZero() && reports[i].ObservedAt.After(snapObservedAt)
+			accountDiffers := reports[i].AccountLabel != "" &&
+				((snap.AccountObserved && reports[i].AccountLabel != snap.AccountLabel) ||
+					(!snap.AccountObserved && snap.AccountLabel != "" && reports[i].AccountLabel != snap.AccountLabel))
+			if !(accountDiffers && fileTimestampNewer) {
+				reports[i].Billing = snap.Billing
+				if snap.AccountObserved {
+					if snap.AccountLabel == "" {
+						reports[i].AccountLabel = ""
 						reports[i].UsageWindows = nil
 						reports[i].Availability = "unknown"
 						reports[i].ResetAt = time.Time{}
+					} else {
+						if reports[i].AccountLabel != snap.AccountLabel && !fileTimestampNewer {
+							reports[i].UsageWindows = nil
+							reports[i].Availability = "unknown"
+							reports[i].ResetAt = time.Time{}
+						}
+						reports[i].AccountLabel = snap.AccountLabel
 					}
+				} else if snap.AccountLabel != "" {
 					reports[i].AccountLabel = snap.AccountLabel
 				}
-			} else if snap.AccountLabel != "" {
-				reports[i].AccountLabel = snap.AccountLabel
-			}
-			if len(snap.Windows) > 0 {
-				reports[i].UsageWindows = mergeUsageWindows(reports[i].UsageWindows, snap.Windows)
-			}
-			if snap.Availability != "" && (snap.Availability != "unknown" || reports[i].Availability == "" || reports[i].Availability == "unknown") {
-				fileNewer := reports[i].Availability != "" && reports[i].Availability != "unknown" &&
-					!reports[i].ObservedAt.IsZero() &&
-					(snap.StatusObservedAt.IsZero() || reports[i].ObservedAt.After(snap.StatusObservedAt))
-				if !fileNewer {
-					refTime := observedAt
-					if refTime.IsZero() {
-						refTime = reports[i].ObservedAt
-					}
-					stale := !observedAt.IsZero() && !snap.StatusObservedAt.IsZero() && observedAt.Sub(snap.StatusObservedAt) > providerAvailabilityMaxAge
-					expiredReset := snap.Availability == "exhausted" && !snap.ResetAt.IsZero() && !snap.ResetAt.After(refTime)
-					if stale || expiredReset {
-						reports[i].Availability = "unknown"
-						reports[i].ResetAt = time.Time{}
-					} else {
-						reports[i].Availability = snap.Availability
-						if !observedAt.IsZero() && snap.StatusObservedAt.After(reports[i].ObservedAt) && observedAt.After(reports[i].ObservedAt) {
-							reports[i].ObservedAt = observedAt
+				if len(snap.Windows) > 0 {
+					reports[i].UsageWindows = mergeUsageWindows(reports[i].UsageWindows, snap.Windows)
+				}
+				if snap.Availability != "" && (snap.Availability != "unknown" || reports[i].Availability == "" || reports[i].Availability == "unknown") {
+					fileNewer := reports[i].Availability != "" && reports[i].Availability != "unknown" &&
+						!reports[i].ObservedAt.IsZero() &&
+						(snap.StatusObservedAt.IsZero() || reports[i].ObservedAt.After(snap.StatusObservedAt))
+					if !fileNewer {
+						refTime := observedAt
+						if refTime.IsZero() {
+							refTime = reports[i].ObservedAt
 						}
-						if !snap.ResetAt.IsZero() && snap.ResetAt.After(reports[i].ObservedAt) {
-							reports[i].ResetAt = snap.ResetAt
-						} else {
+						stale := !observedAt.IsZero() && !snap.StatusObservedAt.IsZero() && observedAt.Sub(snap.StatusObservedAt) > providerAvailabilityMaxAge
+						expiredReset := snap.Availability == "exhausted" && !snap.ResetAt.IsZero() && !snap.ResetAt.After(refTime)
+						if stale || expiredReset {
+							reports[i].Availability = "unknown"
 							reports[i].ResetAt = time.Time{}
+						} else {
+							reports[i].Availability = snap.Availability
+							if !observedAt.IsZero() && snap.StatusObservedAt.After(reports[i].ObservedAt) && observedAt.After(reports[i].ObservedAt) {
+								reports[i].ObservedAt = observedAt
+							}
+							if !snap.ResetAt.IsZero() && snap.ResetAt.After(reports[i].ObservedAt) {
+								reports[i].ResetAt = snap.ResetAt
+							} else {
+								reports[i].ResetAt = time.Time{}
+							}
 						}
 					}
 				}

@@ -74,13 +74,14 @@ type providerModelCatalog struct {
 }
 
 type ProviderUsageSnapshot struct {
-	Billing          string
-	AccountLabel     string
-	AccountObserved  bool
-	Availability     string
-	ResetAt          time.Time
-	StatusObservedAt time.Time
-	Windows          []providercapacity.UsageWindow
+	Billing           string
+	AccountLabel      string
+	AccountObserved   bool
+	AccountObservedAt time.Time
+	Availability      string
+	ResetAt           time.Time
+	StatusObservedAt  time.Time
+	Windows           []providercapacity.UsageWindow
 }
 
 type capacityReadKey struct {
@@ -715,13 +716,14 @@ func snapshotEntry(entry *providerUsageEntry) ProviderUsageSnapshot {
 		}
 	}
 	return ProviderUsageSnapshot{
-		Billing:          (providercapacity.Report{Billing: entry.billing}).BillingBasis(),
-		AccountLabel:     entry.accountLabel,
-		AccountObserved:  entry.accountObserved,
-		Availability:     entry.availability.availability,
-		ResetAt:          entry.availability.resetAt,
-		StatusObservedAt: entry.availability.observedAt,
-		Windows:          windows,
+		Billing:           (providercapacity.Report{Billing: entry.billing}).BillingBasis(),
+		AccountLabel:      entry.accountLabel,
+		AccountObserved:   entry.accountObserved,
+		AccountObservedAt: entry.accountObservedAt,
+		Availability:      entry.availability.availability,
+		ResetAt:           entry.availability.resetAt,
+		StatusObservedAt:  entry.availability.observedAt,
+		Windows:           windows,
 	}
 }
 
