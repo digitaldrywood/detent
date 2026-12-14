@@ -369,7 +369,7 @@ func Checkpoint(recovery tracker.NativeRecovery, current *workspace.ChangeSource
 	return &workspace.CheckpointRef{Ref: checkpoint.Ref, CommitSHA: checkpoint.CommitSHA, BaseSHA: checkpoint.BaseSHA, HeadSHA: checkpoint.HeadSHA, TreeSHA: checkpoint.TreeSHA}
 }
 
-func ReworkFindings(version, head string, audit *tracker.SecurityAuditReview, reviews ...*gate.ValidatorResult) string {
+func ReworkFindings(version, head string, reviews ...*gate.ValidatorResult) string {
 	var findings []string
 	for _, result := range reviews {
 		if result != nil && result.Verdict == gate.ValidatorVerdictRework && result.VersionID == version && result.HeadSHA == head {
@@ -378,13 +378,6 @@ func ReworkFindings(version, head string, audit *tracker.SecurityAuditReview, re
 				findings = append(findings, string(body))
 			}
 		}
-	}
-	if audit != nil && (audit.Verdict == "rework" || audit.Verdict == "wait") && audit.VersionID == version && audit.Run.HeadSHA == head {
-		evidence := audit.Run.RepairEvidence()
-		if evidence == "" {
-			evidence = "The current audit requested another review without supplying findings. Recheck the current change and record the evidence."
-		}
-		findings = append(findings, evidence)
 	}
 	return strings.Join(findings, "\n\n")
 }
@@ -395,7 +388,7 @@ func LandingNeedsRework(recovery tracker.NativeRecovery) bool {
 		return false
 	}
 	switch landing.RefusalKind {
-	case workspace.LandRefusalConflict, workspace.LandRefusalChecksFailed, workspace.LandRefusalHook, workspace.LandRefusalSecurityAudit:
+	case workspace.LandRefusalConflict, workspace.LandRefusalChecksFailed, workspace.LandRefusalHook:
 		return true
 	case workspace.LandRefusalBaseMoved:
 		return landing.BaseSHA != ""

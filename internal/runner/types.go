@@ -816,7 +816,7 @@ func (l NativeLanding) RequiresRework() bool {
 		return false
 	}
 	switch l.RefusalKind {
-	case workspace.LandRefusalConflict, workspace.LandRefusalHeadMoved, workspace.LandRefusalChecksFailed, workspace.LandRefusalHook, workspace.LandRefusalSecurityAudit:
+	case workspace.LandRefusalConflict, workspace.LandRefusalHeadMoved, workspace.LandRefusalChecksFailed, workspace.LandRefusalHook:
 		return true
 	}
 	return l.CI != nil && l.CI.State == "failure" || l.GateFailed ||

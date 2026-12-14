@@ -97,13 +97,13 @@ func TestNativeSourceRework(t *testing.T) {
 	}{
 		{name: "validator rework", want: true},
 		{name: "implementation rework", want: true, change: func(c *NativeChange) { c.ImplementationReview, c.Validator = c.Validator, nil }},
-		{name: "audit rework", want: true, change: func(c *NativeChange) {
+		{name: "retired audit rework does not trigger source rework", want: false, change: func(c *NativeChange) {
 			c.Validator = nil
 			c.SecurityAudit = &tracker.SecurityAuditReview{VersionID: "v2", Verdict: "rework", Run: securityaudit.Run{HeadSHA: "head2",
 				Findings: []securityaudit.Finding{{ID: "finding_example", Severity: "high", Path: "example.go", Body: "Correct the authorization check"}},
 			}}
 		}},
-		{name: "current audit verdict without details requests another review", want: true, change: func(c *NativeChange) {
+		{name: "retired audit verdict without details does not trigger source rework", want: false, change: func(c *NativeChange) {
 			c.Validator = nil
 			c.SecurityAudit = &tracker.SecurityAuditReview{VersionID: "v2", Verdict: "rework", Run: securityaudit.Run{HeadSHA: "head2"}}
 		}},

@@ -726,6 +726,25 @@ func TestCurrentBaseRework(t *testing.T) {
 			wantCurrentBaseReq: true,
 		},
 		{
+			name: "persisted audit-only landing refusal does not require rework",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{{
+					Status: "failed",
+					NativeRunData: tracker.NativeRunData{
+						Runtime: &tracker.NativeRuntimeObservation{
+							Landing: &tracker.NativeLandingReceipt{
+								ChangeID:    "change_1",
+								VersionID:   "version_1",
+								HeadSHA:     headSHA,
+								RefusalKind: workspace.LandRefusalSecurityAudit,
+								Refusal:     "security audit findings",
+							},
+						},
+					},
+				}},
+			},
+		},
+		{
 			name: "validation gate failure with repair dependencies preserves independent gate resume",
 			recovery: tracker.NativeRecovery{
 				Attempts: []tracker.NativeAttempt{{

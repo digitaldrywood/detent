@@ -13,13 +13,14 @@ import (
 
 func TestNoChangeCompletionRequiresCurrentSourceGateReceipts(t *testing.T) {
 	for _, test := range []struct {
-		name    string
-		merging bool
-		missing string
-		reject  string
-		stale   bool
-		audit   bool
-		want    string
+		name         string
+		merging      bool
+		missing      string
+		reject       string
+		stale        bool
+		audit        bool
+		auditVerdict string
+		want         string
 	}{
 		{name: "accepted evidence closes without a Change", want: "Done"},
 		{name: "empty Change from merging completes without landing", merging: true, want: "Done"},
@@ -30,6 +31,7 @@ func TestNoChangeCompletionRequiresCurrentSourceGateReceipts(t *testing.T) {
 		{name: "missing validation cannot close", missing: "validator", want: "Todo"},
 		{name: "stale validator receipt cannot close", missing: "current source", want: "Todo"},
 		{name: "legacy audit config does not block completion", audit: true, want: "Done"},
+		{name: "restored no-change audit rework verdict does not block completion", audit: true, auditVerdict: "rework", want: "Done"},
 		{name: "command gate cannot be bypassed", missing: "command", want: "Todo"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -42,6 +44,9 @@ func TestNoChangeCompletionRequiresCurrentSourceGateReceipts(t *testing.T) {
 			validator := review
 			validator.SessionID = 12
 			change := &runpkg.NativeChange{NoChange: n, BaseSHA: head, HeadSHA: head, ImplementationReview: &review, Validator: &validator}
+			if test.auditVerdict != "" {
+				change.SecurityAudit = &tracker.SecurityAuditReview{VersionID: n.VersionID(), Verdict: test.auditVerdict}
+			}
 			switch test.missing {
 			case "review":
 				change.ImplementationReview = nil

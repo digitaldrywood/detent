@@ -41,7 +41,7 @@ func nativeSourceRework(change *NativeChange, message string) string {
 	if change.NoChange != nil {
 		version = change.NoChange.VersionID()
 	}
-	return phaserecovery.ReworkFindings(version, change.HeadSHA, change.SecurityAudit, change.ImplementationReview, change.Validator)
+	return phaserecovery.ReworkFindings(version, change.HeadSHA, change.ImplementationReview, change.Validator)
 }
 
 func sourceFinalizationPrompt(status workspace.MergePrepareStatus) string {

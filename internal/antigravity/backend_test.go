@@ -25,14 +25,10 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
-	"github.com/digitaldrywood/detent/internal/config"
-	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner"
-	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
-	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 func TestProviderKeepalivesDoNotExtendIdle(t *testing.T) {
@@ -1368,115 +1364,5 @@ func TestBuildArgsReadOnlyAndTextOnly(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-type noopWorkspaceBackend struct{}
-
-func (noopWorkspaceBackend) Create(context.Context, workspace.Issue) (workspace.Info, error) {
-	return workspace.Info{}, nil
-}
-func (noopWorkspaceBackend) Cleanup(context.Context, string) error { return nil }
-func (noopWorkspaceBackend) BeforeRun(context.Context, workspace.Info, workspace.Issue) error {
-	return nil
-}
-func (noopWorkspaceBackend) AfterRun(context.Context, workspace.Info, workspace.Issue) {}
-func (noopWorkspaceBackend) DiffStat(context.Context, workspace.Info, workspace.Issue) (workspace.DiffStat, error) {
-	return workspace.DiffStat{}, nil
-}
-
-func TestSecurityAuditWithAntigravityBackend(t *testing.T) {
-	repo := t.TempDir()
-	runGit := func(args ...string) string {
-		t.Helper()
-		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, out)
-		}
-		return strings.TrimSpace(string(out))
-	}
-	runGit("init", "-b", "develop")
-	runGit("config", "user.email", "test@example.com")
-	runGit("config", "user.name", "Test")
-	if err := os.WriteFile(filepath.Join(repo, "handler.go"), []byte("package app\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runGit("add", "handler.go")
-	runGit("commit", "-m", "initial")
-	headSHA := runGit("rev-parse", "HEAD")
-
-	home := t.TempDir()
-	backend, err := NewAgentBackend(Options{
-		BackendID: "antigravity",
-		Home:      home,
-		Provider:  "google",
-		Effort:    "medium",
-		CommandFactory: func(ctx context.Context, args []string) *exec.Cmd {
-			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAntigravityProcess$", "--")
-			cmd.Args = append(cmd.Args, args...)
-			cmd.Env = append(os.Environ(),
-				"DETENT_ANTIGRAVITY_FIXTURE=security_audit",
-				"DETENT_ANTIGRAVITY_EXPECTED_HOME="+home,
-				"GOCOVERDIR="+t.TempDir(),
-			)
-			return cmd
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	cfg := config.Default()
-	cfg.Agents.Backends = []config.AgentBackend{
-		{ID: "antigravity", Kind: config.AgentBackendAntigravity, Protocol: "stream-json", Command: "agy", Provider: "google"},
-	}
-	cfg.Agents.Routes = []config.AgentRoute{
-		{Name: "audit", Role: runner.RoleSecurityAudit, Backend: "antigravity", Model: "gemini-4-neon-medium", Default: true},
-	}
-	cfg.Agents.ModelSelection = config.ResolveModelSelection(config.ModelSelection{
-		Enabled: new(true),
-		Stages: map[string]config.ModelSelectionStage{
-			runner.RoleSecurityAudit: {Backend: new("antigravity"), Model: new("gemini-4-neon-medium")},
-		},
-	}, config.ModelSelection{})
-	cfg.Gate.SecurityAudit.Enabled = true
-
-	emptyProcesses := func(context.Context, string) ([]int, error) { return nil, nil }
-	r, err := runner.NewRunner(runner.Dependencies{
-		ProcessSource:     emptyProcesses,
-		ProjectID:         "prj_example",
-		Workflow:          config.Workflow{Config: cfg},
-		Workspace:         noopWorkspaceBackend{},
-		AgentBackends:     map[string]runner.AgentBackend{"antigravity": backend},
-		SecurityAuditRoot: t.TempDir(),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	snap := securityaudit.Snapshot{
-		ProjectID:  "prj_example",
-		IssueID:    "wi_example",
-		Repository: "owner/repository",
-		BaseSHA:    "base",
-		HeadSHA:    headSHA,
-		Diff:       "diff --git a/handler.go b/handler.go\n+package app\n",
-		DiffBytes:  len("diff --git a/handler.go b/handler.go\n+package app\n"),
-	}
-	nativeTrusted := isolation.Policy{Tier: isolation.NativeTrusted}
-	execResult, err := r.Audit(workspace.WithProcessSource(t.Context(), emptyProcesses), runner.SecurityAuditRequest{
-		Issue:         connector.Issue{ID: "wi_example", IsolationPolicy: &nativeTrusted},
-		Snapshot:      snap,
-		WorkspacePath: repo,
-	})
-	if err != nil {
-		t.Fatalf("Audit() error = %v", err)
-	}
-	if execResult.Result.Verdict != securityaudit.VerdictPass {
-		t.Fatalf("Audit() verdict = %q, want %q", execResult.Result.Verdict, securityaudit.VerdictPass)
-	}
-	if execResult.RuntimeIdentity.BackendKind != config.AgentBackendAntigravity {
-		t.Fatalf("Audit() backend kind = %q, want %q", execResult.RuntimeIdentity.BackendKind, config.AgentBackendAntigravity)
 	}
 }

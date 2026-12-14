@@ -115,10 +115,6 @@ func (r *Runner) assessRound(ctx context.Context, req RunRequest, backend worksp
 		if change.VersionError != "" && findings == "" {
 			findings = change.VersionError
 		}
-		if change.SecurityAudit != nil {
-			phase = "security_audit"
-			findings = change.SecurityAudit.Run.RepairEvidence()
-		}
 		if review := change.ImplementationReview; review != nil {
 			phase = "implementation_review"
 			findings = review.Summary

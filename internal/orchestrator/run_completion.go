@@ -1463,8 +1463,7 @@ func sourceContinuationAttempt(running Running, issue connector.Issue, result ru
 	if change := result.NativeChange; change != nil {
 		if change.Error != "" || change.VersionError != "" || change.VersionID == "" ||
 			change.Validator != nil && change.Validator.Verdict == "rework" ||
-			change.ImplementationReview != nil && change.ImplementationReview.Verdict == "rework" ||
-			change.SecurityAudit != nil && change.SecurityAudit.Verdict == "rework" {
+			change.ImplementationReview != nil && change.ImplementationReview.Verdict == "rework" {
 			return attempt
 		}
 	}

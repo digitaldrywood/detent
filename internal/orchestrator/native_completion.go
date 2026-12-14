@@ -241,9 +241,6 @@ func (o *Orchestrator) completeNativeChangeRun(
 		retryMessage = firstNonBlank(change.VersionError, "no-change evidence requires review and validation")
 		retryMessage = nativeCompletionReason(retryMessage, nil, "", change.ImplementationReview)
 		retryMessage = nativeCompletionReason(retryMessage, nil, "", change.Validator)
-		if change.SecurityAudit != nil {
-			retryMessage += "\n\n" + change.SecurityAudit.Run.RepairEvidence()
-		}
 	}
 	reportedHumanAction := reported && report != nil && report.Invalid == nil && strings.TrimSpace(report.HumanAction) != ""
 	if reportedHumanAction {
@@ -377,10 +374,6 @@ func (o *Orchestrator) completeNativeChangeRun(
 	}
 	validatorRework := change != nil && change.Validator != nil && change.Validator.Verdict == "rework" && (report == nil || len(report.Blockers) == 0 && report.HumanAction == "")
 	implementationRework := change != nil && change.ImplementationReview != nil && change.ImplementationReview.Verdict == gate.ValidatorVerdictRework && (report == nil || len(report.Blockers) == 0 && report.HumanAction == "")
-	auditRework := change != nil && change.SecurityAudit != nil && (change.SecurityAudit.Verdict == "rework" || change.SecurityAudit.Verdict == "wait") && (report == nil || len(report.Blockers) == 0 && report.HumanAction == "")
-	if auditRework && change.NoChange == nil {
-		retryMessage += "\n\n" + change.SecurityAudit.Run.RepairEvidence()
-	}
 	var unsatisfiableCriteria []string
 	if !blocked && !clearedBlockers && (report == nil || len(report.Blockers) == 0 && report.HumanAction == "") && change != nil && change.VersionError == "" {
 		unsatisfiableCriteria = reviewUnsatisfiableCriteria
@@ -392,11 +385,11 @@ func (o *Orchestrator) completeNativeChangeRun(
 			retryMessage += "\n\nPropose an equivalent pre-merge check for each unverified criterion. Preserve the original acceptance requirement and ask for a specific decision if meeting it requires a scope change.\n- " + strings.Join(unsatisfiableCriteria, "\n- ")
 		}
 	}
-	unfinished := publicationRefused || (reviewChangesRequested || auditRework || validatorRework || implementationRework || change != nil && reported && report != nil && report.Invalid == nil && report.Status == workpad.StatusInProgress && len(report.Blockers) == 0 && report.HumanAction == "")
+	unfinished := publicationRefused || (reviewChangesRequested || validatorRework || implementationRework || change != nil && reported && report != nil && report.Invalid == nil && report.Status == workpad.StatusInProgress && len(report.Blockers) == 0 && report.HumanAction == "")
 	start := running.CompletionSourceStart
 	headUnchanged := !changed || start.Captured && start.WorkspaceHeadAvailable && strings.TrimSpace(change.HeadSHA) != "" && strings.TrimSpace(start.Fingerprint.WorkspaceHead) == strings.TrimSpace(change.HeadSHA)
 	staleRework := unfinished && headUnchanged && !blocked && !clearedBlockers && !humanReview && normalizeState(issue.State) == normalizeState(cfg.ReworkState) &&
-		(reviewChangesRequested || auditRework || validatorRework || implementationRework)
+		(reviewChangesRequested || validatorRework || implementationRework)
 	if staleRework {
 		unfinished = false
 		retryMessage = nativeCompletionReason(retryMessage, nil, "", change.Validator)
@@ -577,9 +570,6 @@ func (o *Orchestrator) completeNativeChangeRun(
 			comment += "\n\n" + change.VersionError
 		}
 	}
-	if auditRework {
-		comment += "\n\n" + change.SecurityAudit.Run.RepairEvidence()
-	}
 	reason := "completed_active_review_transition"
 	if validatorRework {
 		reason = string(AutoPromoteReasonValidatorRework)
@@ -615,7 +605,7 @@ func (o *Orchestrator) completeNativeChangeRun(
 	if machineRetry {
 		issue.State = target
 		attempt := nextAttempt(max(running.Attempt, state.Retry[issueID].Attempt))
-		if unfinished && !blocked && !publicationRefused && !reviewChangesRequested && !validatorRework && !implementationRework && !auditRework && unaddressedRefusal == "" && change != nil && change.VersionError == "" && change.VersionID != "" && len(implementProgressSourceKinds(running, issue)) > 0 {
+		if unfinished && !blocked && !publicationRefused && !reviewChangesRequested && !validatorRework && !implementationRework && unaddressedRefusal == "" && change != nil && change.VersionError == "" && change.VersionID != "" && len(implementProgressSourceKinds(running, issue)) > 0 {
 			attempt = 1
 		}
 		if err := o.retryMachineFailure(ctx, state, issue, attempt, event.CompletedAt, comment, running.WorkerHost); err != nil {
@@ -975,7 +965,7 @@ func nativeSourceReviewWait(event runpkg.Completion) bool {
 	if disposition == nil || disposition.Status != workpad.StatusComplete || disposition.Blockers || disposition.HumanAction {
 		return false
 	}
-	if change.Validator != nil && change.Validator.Verdict == gate.ValidatorVerdictRework || change.SecurityAudit != nil && change.SecurityAudit.Verdict == gate.ValidatorVerdictRework {
+	if change.Validator != nil && change.Validator.Verdict == gate.ValidatorVerdictRework {
 		return false
 	}
 	if review := change.ImplementationReview; review != nil && review.VersionID == change.VersionID && review.HeadSHA == change.HeadSHA && review.Verdict == gate.ValidatorVerdictRework {

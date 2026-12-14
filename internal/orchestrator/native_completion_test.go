@@ -240,8 +240,8 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 	validatorRework := func() *runpkg.NativeChange {
 		return &runpkg.NativeChange{Changed: true, ChangeID: "change_1", VersionID: "version_1", HeadSHA: head, Files: 2, Validator: &gate.ValidatorResult{VersionID: "version_1", Submitted: true, Verdict: gate.ValidatorVerdictRework, Score: 1}}
 	}
-	auditRework := *waiting
-	auditRework.SecurityAudit = &tracker.SecurityAuditReview{Verdict: "rework", Run: securityaudit.Run{Findings: []securityaudit.Finding{{ID: "audit-finding-1", Severity: "p1", Body: "Handle missing authority"}, {ID: "audit-finding-2", Severity: "p2", Body: "Preserve the request boundary"}, {ID: "resolved-finding", Status: "resolved"}}}}
+	acceptedWithHistoricalAudit := *accepted
+	acceptedWithHistoricalAudit.SecurityAudit = &tracker.SecurityAuditReview{Verdict: "rework", Run: securityaudit.Run{Findings: []securityaudit.Finding{{ID: "audit-finding-1", Severity: "p1", Body: "Historical audit finding"}}}}
 	attributed := func(role, value string) *runpkg.NativeChange {
 		base := strings.Repeat("a", 40)
 		diagnostic := "source.go:4: invalid input"
@@ -263,8 +263,6 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 			change.Validator = review
 		case "implementation_review":
 			change.ImplementationReview = review
-		case "security_audit":
-			change.SecurityAudit = &tracker.SecurityAuditReview{Verdict: "rework", Run: securityaudit.Run{BaseSHA: base, HeadSHA: head, Findings: []securityaudit.Finding{{ID: "input", Severity: "p1", Body: diagnostic, CheckCommand: receipt.Command, CheckDiagnostic: diagnostic}}, Checks: []securityaudit.CheckComparison{{Head: gate.CommandObservation(receipt), Base: reproduction}}}}
 		}
 		return &change
 	}
@@ -353,7 +351,6 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 		wantParked       bool
 		retryDetails     []string
 		wantFindings     bool
-		auditFindings    bool
 		humanReview      *bool
 		wantAttribution  string
 		wantState        string
@@ -408,7 +405,7 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 		{name: "instance blocker without Blocked lane retries", states: fourLanes, humanReview: &no, finalMessage: instanceReport, wantInstance: true},
 		{name: "Rework completion leaving requested changes on its starting head has no work product", change: waiting, recovery: standingReviews, wantFindings: true, startHead: head, reviewState: &connector.ChangeReview{Current: true, ChangesRequested: true}, states: reworkRetry, sourceState: "Rework", humanReview: &no, finalMessage: "```detent-status\\nschema: 1\\nstatus: complete\\nblockers: []\\nhuman_action: null\\n```", wantSettled: true, wantContinue: true, wantSameState: true, wantState: "Rework"},
 		{name: "Rework completion leaving a validator rework verdict on its starting head has no work product", change: validatorRework(), startHead: head, states: reworkRetry, sourceState: "Rework", humanReview: &no, finalMessage: "```detent-status\\nschema: 1\\nstatus: complete\\nblockers: []\\nhuman_action: null\\n```", wantSettled: true, wantContinue: true, wantSameState: true, wantState: "Rework"},
-		{name: "unchanged audited Rework parks without an allowed Todo retry", change: &auditRework, startHead: head, states: unfinishedWorkflow, sourceState: "Rework", humanReview: &no, finalMessage: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```", wantSettled: true, wantContinue: true, wantSameState: true, auditFindings: true, wantState: "Rework"},
+		{name: "historical security audit rework does not block accepted change landing", change: &acceptedWithHistoricalAudit, states: undispatched, humanReview: &no, wantDirect: true},
 		{name: "Rework publishing a new head with standing findings remains in Rework", change: validatorRework(), startHead: strings.Repeat("d", 40), states: reworkRetry, sourceState: "Rework", humanReview: &no, finalMessage: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```", wantState: "Rework", wantSameState: true, wantComment: "validator requested changes"},
 		{name: "standing native findings take the retry brake before a review-conversation refusal", change: validatorRework(), startHead: head, recovery: refusedVersion("version_1"), states: reworkRetry, sourceState: "Rework", humanReview: &no, finalMessage: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```", wantSettled: true, wantContinue: true, wantSameState: true, wantState: "Rework"},
 		{name: "an unchanged reviewed head with only a review-conversation refusal holds for review", change: accepted, startHead: head, recovery: refusedVersion("version_1"), states: unfinishedWorkflow, sourceState: "Rework", humanReview: &no, reviewed: &yes, finalMessage: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```", wantState: "Rework", wantSameState: true, wantComment: "resolved none of the review conversations"},
@@ -515,7 +512,6 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 		{name: "unsatisfiable criterion preserves minimum score", change: criterionReview("wait", .2), states: unfinishedWorkflow, humanReview: &no, wantState: "Rework", wantComment: "validator requested changes"},
 		{name: "unsatisfiable criterion preserves explicit source rework", change: criterionReview("rework", 1), states: unfinishedWorkflow, humanReview: &no, wantState: "Rework", wantComment: "validator requested changes"},
 		{name: "unsatisfiable criterion preserves published review findings", change: criterionReview("wait", 1), reviewState: &connector.ChangeReview{Current: true, ChangesRequested: true}, states: unfinishedWorkflow, humanReview: &no, wantState: "Rework", wantComment: "opened Change Request"},
-		{name: "undecidable security audit asks implementation to gather evidence", change: &runpkg.NativeChange{Changed: true, ChangeID: "change_1", VersionID: "version_1", HeadSHA: head, SecurityAudit: &tracker.SecurityAuditReview{Verdict: "wait", Run: securityaudit.Run{Findings: []securityaudit.Finding{{ID: "auth", Certainty: securityaudit.CertaintyUndetermined, Body: "Potential p2 access", UnresolvedFact: "Whether caller authenticates"}}}}}, states: unfinishedWorkflow, humanReview: &no, wantState: "Rework", wantComment: "Whether caller authenticates"},
 		{name: "unsatisfiable criterion preserves reported human action", change: criterionReview("wait", 1), states: unfinishedWorkflow, humanReview: &no, finalMessage: strings.ReplaceAll(unfinishedReport, "human_action: null", "human_action: Approve the consumer rollout"), wantState: "Blocked", wantComment: "issue acceptance is not recorded"},
 		{name: "rejected review with worker human_action parks in Blocked", change: criterionReview("wait", 1), reviewState: &connector.ChangeReview{Current: true, ChangesRequested: true}, states: unfinishedWorkflow, humanReview: &no, finalMessage: "Criterion requires a deleted file.\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: Decide whether to drop the deleted file criterion\n```", wantHuman: true, wantAction: "Decide whether to drop the deleted file criterion"},
 		{name: "unsatisfiable criterion preserves prerequisite owner", change: criterionReview("wait", 1), states: unfinishedWorkflow, humanReview: &no, finalMessage: prerequisiteReport, wantState: "Rework", wantComment: "prerequisite must finish"},
@@ -536,9 +532,6 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 		{name: "Attribution implementation_review independent retains Rework", change: attributed("implementation_review", "independent"), wantAttribution: "independent", states: unfinishedWorkflow, humanReview: &no, wantState: "Rework"},
 		{name: "Attribution implementation_review change retains Rework", change: attributed("implementation_review", "change"), wantAttribution: "change", states: unfinishedWorkflow, humanReview: &no, wantState: "Rework"},
 		{name: "Attribution implementation_review unknown retains Rework", change: attributed("implementation_review", "unknown"), wantAttribution: "unknown", states: unfinishedWorkflow, humanReview: &no, wantState: "Rework"},
-		{name: "Attribution security_audit independent retains Rework", change: attributed("security_audit", "independent"), wantAttribution: "independent", states: unfinishedWorkflow, humanReview: &no, wantState: "Rework"},
-		{name: "Attribution security_audit change retains Rework", change: attributed("security_audit", "change"), wantAttribution: "change", states: unfinishedWorkflow, humanReview: &no, wantState: "Rework"},
-		{name: "Attribution security_audit unknown retains Rework", change: attributed("security_audit", "unknown"), wantAttribution: "unknown", states: unfinishedWorkflow, humanReview: &no, wantState: "Rework"},
 		{name: "validator rework routes to Rework", diffStats: DiffStats{Status: "clean", HeadSHA: head, TreeSHA: "changed-tree"}, retryCycles: true, change: &runpkg.NativeChange{Changed: true, ChangeID: "change", VersionID: "version", HeadSHA: head, Validator: &gate.ValidatorResult{Verdict: "rework", Summary: "Changes requested", NotVerified: []string{"Reject invalid input"}, Findings: []gate.Finding{{Severity: "p1", Path: "input.go", Body: "Invalid input is accepted"}}}}, states: unfinishedWorkflow, wantState: "Rework", wantComment: "validator requested changes", laneReason: "validator_rework", details: []string{"Reject invalid input", "p1 input.go: Invalid input is accepted", "Changes requested"}},
 		{name: "unfinished source with validator findings retains completion routing", change: &runpkg.NativeChange{Changed: true, ChangeID: "change", VersionID: "version", HeadSHA: head, Validator: &gate.ValidatorResult{Verdict: "rework", Summary: "The requested repair remains incomplete", NotVerified: []string{"Reject invalid input"}, Findings: []gate.Finding{{Severity: "p1", Path: "input.go", Body: "Invalid input is accepted"}}}}, states: unfinishedWorkflow, finalMessage: unfinishedReport, wantState: "Rework", wantComment: "validator requested changes", laneReason: "validator_rework", details: []string{"Reject invalid input", "p1 input.go: Invalid input is accepted", "The requested repair remains incomplete"}},
 		{name: "validator rework bounds long summary and retains criteria", change: &runpkg.NativeChange{Changed: true, ChangeID: "change", VersionID: "version", HeadSHA: head, Validator: &gate.ValidatorResult{Verdict: "rework", Summary: strings.Repeat("界", workpad.MaxFinalSummaryBytes), NotVerified: []string{"Reject invalid input"}}}, states: customRework, reworkState: "Fixing", humanReview: &no, wantState: "Fixing", wantComment: "validator requested changes", laneReason: "validator_rework", details: []string{"Reject invalid input", "…"}},
@@ -1230,15 +1223,9 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 					if test.wantFindings && (!strings.Contains(park.Recovery.OperatorRemedy, "finding-1") || !strings.Contains(park.Recovery.OperatorRemedy, "finding-2") || strings.Contains(park.Recovery.OperatorRemedy, "old-finding")) {
 						t.Fatalf("park named the wrong standing findings: %s", park.Recovery.OperatorRemedy)
 					}
-					if test.auditFindings && (!strings.Contains(park.Recovery.OperatorRemedy, "audit-finding-1") || !strings.Contains(park.Recovery.OperatorRemedy, "audit-finding-2") || strings.Contains(park.Recovery.OperatorRemedy, "resolved-finding")) {
-						t.Fatalf("park named the wrong standing audit findings: %s", park.Recovery.OperatorRemedy)
-					}
 				}
 				if test.wantFindings && (!strings.Contains(state.Retry[issue.ID].Error, "finding-1") || !strings.Contains(state.Retry[issue.ID].Error, "finding-2") || strings.Contains(state.Retry[issue.ID].Error, "old-finding")) {
 					t.Fatalf("retry omitted current rejection evidence: %+v", state.Retry[issue.ID])
-				}
-				if test.auditFindings && (!strings.Contains(state.Retry[issue.ID].Error, "audit-finding-1") || !strings.Contains(state.Retry[issue.ID].Error, "audit-finding-2") || strings.Contains(state.Retry[issue.ID].Error, "resolved-finding")) {
-					t.Fatalf("retry omitted current audit evidence: %+v", state.Retry[issue.ID])
 				}
 				for _, detail := range test.retryDetails {
 					if !strings.Contains(state.Retry[issue.ID].Error, detail) {
