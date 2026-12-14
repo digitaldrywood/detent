@@ -358,6 +358,81 @@ func TestSetupManagedSigningPreservesManualKey(t *testing.T) {
 		}
 	})
 
+	for _, tc := range []struct {
+		name    string
+		gpgsign string
+	}{
+		{name: "commit.gpgsign unset", gpgsign: ""},
+		{name: "commit.gpgsign false", gpgsign: "false"},
+	} {
+		t.Run("refuses to overwrite manual user.signingkey with "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			manualExplicitHome := t.TempDir()
+			manualExplicitKey := filepath.Join(manualExplicitHome, ".ssh", "manual_explicit_ed25519")
+			if err := os.MkdirAll(filepath.Dir(manualExplicitKey), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := exec.CommandContext(t.Context(), "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", manualExplicitKey).CombinedOutput(); err != nil {
+				t.Fatalf("ssh-keygen manual explicit key: %v (%s)", err, string(out))
+			}
+			explicitGitConfig := filepath.Join(manualExplicitHome, ".gitconfig")
+			pairs := [][2]string{
+				{"user.name", "Manual Explicit"},
+				{"user.email", "manual-explicit@example.invalid"},
+				{"gpg.format", "ssh"},
+				{"user.signingkey", manualExplicitKey + ".pub"},
+			}
+			if tc.gpgsign != "" {
+				pairs = append(pairs, [2]string{"commit.gpgsign", tc.gpgsign})
+			}
+			for _, pair := range pairs {
+				if _, err := runGitConfig(t.Context(), explicitGitConfig, pair[0], pair[1]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			acc := &fakeGitHubAccount{
+				user:   GitHubUser{ID: 705, Login: "manual-explicit", Name: "Manual Explicit", Email: "manual-explicit@example.invalid"},
+				scopes: "read:ssh_signing_key, write:ssh_signing_key",
+				token:  "gho_manual_explicit",
+			}
+			fake := newFakeGitHubSigningServer(t, acc)
+			recorded := false
+			_, err := SetupManagedSigning(t.Context(), SetupManagedOptions{
+				MemberName:    "sprite-manual-explicit",
+				HomeDir:       manualExplicitHome,
+				GitConfigPath: explicitGitConfig,
+				Authority:     fake.authority(acc.token),
+				RecordOwnership: func(context.Context, ManagedKeyOwnership) error {
+					recorded = true
+					return nil
+				},
+			})
+			if !errors.Is(err, ErrSigningKeyNotOwned) {
+				t.Fatalf("SetupManagedSigning with manual user.signingkey (%s) error = %v, want ErrSigningKeyNotOwned", tc.name, err)
+			}
+			if recorded || acc.createCalls != 0 || len(acc.deleteCalls) != 0 {
+				t.Fatalf("expected no Hub ownership write or GitHub mutation, recorded=%t createCalls=%d deleteCalls=%v", recorded, acc.createCalls, acc.deleteCalls)
+			}
+			if fileExistsAt(DefaultManagedKeyPath(manualExplicitHome)) || fileExistsAt(DefaultManagedKeyPath(manualExplicitHome)+".pub") {
+				t.Fatal("managed key files must not be created when manual user.signingkey is configured")
+			}
+			gotKey, err := runGitConfig(t.Context(), explicitGitConfig, "--get", "user.signingkey")
+			if err != nil || strings.TrimSpace(gotKey) != manualExplicitKey+".pub" {
+				t.Fatalf("manual user.signingkey was overwritten: got %q (err=%v), want %q", gotKey, err, manualExplicitKey+".pub")
+			}
+			gotSign, hasSign, err := getGitConfigWithFlags(t.Context(), explicitGitConfig, "--bool", "--get", "commit.gpgsign")
+			if err != nil {
+				t.Fatalf("read commit.gpgsign: %v", err)
+			}
+			if tc.gpgsign == "" && hasSign {
+				t.Fatalf("commit.gpgsign should remain unset, got %q", gotSign)
+			}
+			if tc.gpgsign != "" && (!hasSign || gotSign != tc.gpgsign) {
+				t.Fatalf("commit.gpgsign = %q (present=%t), want %q", gotSign, hasSign, tc.gpgsign)
+			}
+		})
+	}
+
 	t.Run("preserves manually registered key at default path without prior Detent ownership", func(t *testing.T) {
 		t.Parallel()
 		defaultHome := t.TempDir()
@@ -821,6 +896,150 @@ func TestSetupManagedSigningPartialRollback(t *testing.T) {
 			t.Fatalf("expected pre-write key to be reconciled and deleted, keys=%+v", acc.keys)
 		}
 	})
+
+	t.Run("preserves existing git config when cancellation interrupts config snapshot", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		gitConfig := filepath.Join(home, ".gitconfig")
+		for _, pair := range [][2]string{
+			{"user.name", "Snapshot User"},
+			{"user.email", "snapshot@example.invalid"},
+		} {
+			if _, err := runGitConfig(t.Context(), gitConfig, pair[0], pair[1]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		acc := &fakeGitHubAccount{
+			user:   GitHubUser{ID: 403, Login: "snapshot-cancel", Name: "Snapshot User", Email: "snapshot@example.invalid"},
+			scopes: "read:ssh_signing_key, write:ssh_signing_key",
+			token:  "gho_snapshot_cancel",
+		}
+		fake := newFakeGitHubSigningServer(t, acc)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		cancelOnCreate := &hookedSigningAuthority{
+			SigningKeyAuthority: fake.authority(acc.token),
+			afterCreate: func() {
+				cancel()
+			},
+		}
+		_, err := SetupManagedSigning(ctx, SetupManagedOptions{
+			MemberName:    "sprite-snapshot-cancel",
+			HomeDir:       home,
+			GitConfigPath: gitConfig,
+			Authority:     cancelOnCreate,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("SetupManagedSigning error = %v, want context.Canceled", err)
+		}
+		if len(acc.keys) != 0 || len(acc.deleteCalls) != 1 {
+			t.Fatalf("expected created GitHub key to be rolled back on snapshot cancellation, keys=%+v deleteCalls=%+v", acc.keys, acc.deleteCalls)
+		}
+		gotName, err := runGitConfig(t.Context(), gitConfig, "--get", "user.name")
+		if err != nil || strings.TrimSpace(gotName) != "Snapshot User" {
+			t.Fatalf("pre-existing user.name was lost: got %q (err=%v)", gotName, err)
+		}
+		gotEmail, err := runGitConfig(t.Context(), gitConfig, "--get", "user.email")
+		if err != nil || strings.TrimSpace(gotEmail) != "snapshot@example.invalid" {
+			t.Fatalf("pre-existing user.email was lost: got %q (err=%v)", gotEmail, err)
+		}
+	})
+
+	t.Run("preserves existing git config when git read failure interrupts config snapshot", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		gitConfig := filepath.Join(home, ".gitconfig")
+		for _, pair := range [][2]string{
+			{"user.name", "Snapshot Readfail"},
+			{"user.email", "readfail@example.invalid"},
+		} {
+			if _, err := runGitConfig(t.Context(), gitConfig, pair[0], pair[1]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		acc := &fakeGitHubAccount{
+			user:   GitHubUser{ID: 404, Login: "snapshot-readfail", Name: "Snapshot Readfail", Email: "readfail@example.invalid"},
+			scopes: "read:ssh_signing_key, write:ssh_signing_key",
+			token:  "gho_snapshot_readfail",
+		}
+		fake := newFakeGitHubSigningServer(t, acc)
+		corruptContent := "[user]\n\tname = Snapshot Readfail\n\temail = readfail@example.invalid\n[broken\n"
+		corruptOnCreate := &hookedSigningAuthority{
+			SigningKeyAuthority: fake.authority(acc.token),
+			afterCreate: func() {
+				if writeErr := os.WriteFile(gitConfig, []byte(corruptContent), 0o600); writeErr != nil {
+					t.Errorf("corrupt gitconfig: %v", writeErr)
+				}
+			},
+		}
+		_, err := SetupManagedSigning(t.Context(), SetupManagedOptions{
+			MemberName:    "sprite-snapshot-readfail",
+			HomeDir:       home,
+			GitConfigPath: gitConfig,
+			Authority:     corruptOnCreate,
+		})
+		if err == nil || !strings.Contains(err.Error(), "snapshot git config") {
+			t.Fatalf("SetupManagedSigning error = %v, want snapshot git config error", err)
+		}
+		if len(acc.keys) != 0 || len(acc.deleteCalls) != 1 {
+			t.Fatalf("expected created GitHub key to be rolled back on snapshot read failure, keys=%+v deleteCalls=%+v", acc.keys, acc.deleteCalls)
+		}
+		rawAfter, readErr := os.ReadFile(gitConfig)
+		if readErr != nil {
+			t.Fatalf("read gitconfig after failed snapshot: %v", readErr)
+		}
+		if string(rawAfter) != corruptContent {
+			t.Fatalf("gitconfig was unexpectedly modified after snapshot read failure: got %q", string(rawAfter))
+		}
+	})
+}
+
+type hookedSigningAuthority struct {
+	SigningKeyAuthority
+	afterCreate func()
+}
+
+func (h *hookedSigningAuthority) CreateSigningKey(ctx context.Context, title, publicKey string) (GitHubSigningKey, error) {
+	key, err := h.SigningKeyAuthority.CreateSigningKey(ctx, title, publicKey)
+	if err == nil && h.afterCreate != nil {
+		h.afterCreate()
+	}
+	return key, err
+}
+
+func TestNewGitHubAuthorityRejectsInvalidHost(t *testing.T) {
+	t.Parallel()
+	for _, host := range []string{
+		"evil.example/api",
+		"user@evil.example",
+		"github.com:8443",
+		"github.com;id",
+		"$(whoami).example",
+	} {
+		t.Run(host, func(t *testing.T) {
+			t.Parallel()
+			tokenCalled := false
+			auth := NewGitHubAuthority(GitHubAuthorityOptions{
+				Host: host,
+				Token: func(context.Context) (string, error) {
+					tokenCalled = true
+					return "gho_should_not_be_used", nil
+				},
+			})
+			if auth.baseURL != "" {
+				t.Fatalf("expected empty baseURL for invalid host %q, got %q", host, auth.baseURL)
+			}
+			if cmd := auth.setupCommand(); cmd != SetupSigningCommand {
+				t.Fatalf("setupCommand(%q) = %q, want %q without invalid host", host, cmd, SetupSigningCommand)
+			}
+			if _, err := auth.AuthenticatedUser(t.Context()); err == nil {
+				t.Fatalf("AuthenticatedUser(%q) succeeded, want invalid host error", host)
+			}
+			if tokenCalled {
+				t.Fatalf("token resolver must not run for invalid host %q", host)
+			}
+		})
+	}
 }
 
 func TestCleanupManagedSigningTruthfulOutcomes(t *testing.T) {

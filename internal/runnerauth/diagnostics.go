@@ -23,12 +23,35 @@ type SigningKeyOwnership struct {
 	CleanupAuthorized bool   `json:"cleanup_authorized,omitempty"`
 }
 
+func ValidateGitHubHost(raw string) error {
+	host := strings.TrimSpace(raw)
+	if host == "" || len(host) > 253 || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+		return errors.New("signing key GitHub host is invalid")
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return errors.New("signing key GitHub host is invalid")
+		}
+		for i := range len(label) {
+			c := label[i]
+			isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+			if isAlphaNum {
+				continue
+			}
+			if c == '-' && i > 0 && i < len(label)-1 {
+				continue
+			}
+			return errors.New("signing key GitHub host is invalid")
+		}
+	}
+	return nil
+}
+
 func (k SigningKeyOwnership) Validate() error {
-	host := strings.TrimSpace(k.GitHubHost)
 	account := strings.TrimSpace(k.GitHubAccount)
 	fp := strings.TrimSpace(k.Fingerprint)
-	if host == "" || len(host) > 255 || strings.ContainsAny(host, " \t\r\n\x00") {
-		return errors.New("signing key GitHub host is invalid")
+	if err := ValidateGitHubHost(k.GitHubHost); err != nil {
+		return err
 	}
 	if account == "" || len(account) > 200 || strings.ContainsAny(account, " \t\r\n\x00") {
 		return errors.New("signing key GitHub account is invalid")

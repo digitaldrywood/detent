@@ -120,10 +120,12 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 	if err != nil {
 		return SetupManagedResult{}, err
 	}
-	if existingEmail, emailErr := runGitConfig(ctx, gitConfig, "--get", "user.email"); emailErr == nil {
-		if trimmedExisting := strings.TrimSpace(existingEmail); trimmedExisting != "" && strings.TrimSpace(user.Email) != "" && !strings.EqualFold(trimmedExisting, strings.TrimSpace(user.Email)) {
-			return SetupManagedResult{}, fmt.Errorf("%w: existing git user.email conflicts with authenticated GitHub account", ErrSigningKeyAccountMismatch)
-		}
+	existingEmail, hasExistingEmail, emailErr := getGitConfig(ctx, gitConfig, "user.email")
+	if emailErr != nil {
+		return SetupManagedResult{}, fmt.Errorf("read git user.email: %w", emailErr)
+	}
+	if hasExistingEmail && existingEmail != "" && strings.TrimSpace(user.Email) != "" && !strings.EqualFold(existingEmail, strings.TrimSpace(user.Email)) {
+		return SetupManagedResult{}, fmt.Errorf("%w: existing git user.email conflicts with authenticated GitHub account", ErrSigningKeyAccountMismatch)
 	}
 	if opts.ExistingOwnership != nil && opts.ExistingOwnership.State != "" && opts.ExistingOwnership.State != "cleaned" {
 		existingHost := strings.TrimSpace(opts.ExistingOwnership.GitHubHost)
@@ -561,17 +563,23 @@ func CleanupManagedSigning(ctx context.Context, opts CleanupManagedOptions) (Cle
 }
 
 func detectExistingManualSigning(ctx context.Context, homeDir, gitConfig, keyPath, pubPath string, existingOwnership *ManagedKeyOwnership) (bool, Report, error) {
-	enabled, err := runGitConfig(ctx, gitConfig, "--bool", "--get", "commit.gpgsign")
-	if err != nil || strings.TrimSpace(enabled) != "true" {
+	signingKey, hasSigningKey, err := getGitConfig(ctx, gitConfig, "user.signingkey")
+	if err != nil {
+		return false, Report{}, fmt.Errorf("read git user.signingkey: %w", err)
+	}
+	if !hasSigningKey || signingKey == "" {
 		return false, Report{}, nil
 	}
-	signingKey, err := runGitConfig(ctx, gitConfig, "--get", "user.signingkey")
-	if err != nil || strings.TrimSpace(signingKey) == "" {
-		return false, Report{}, nil
-	}
-	signingKey = expandHomePath(strings.TrimSpace(signingKey), homeDir)
+	signingKey = expandHomePath(signingKey, homeDir)
 	if (sameManagedPath(signingKey, keyPath) || sameManagedPath(signingKey, pubPath)) && managedPathOwnedByMember(keyPath, pubPath, existingOwnership) {
 		return false, Report{}, nil
+	}
+	enabled, hasEnabled, err := getGitConfigWithFlags(ctx, gitConfig, "--bool", "--get", "commit.gpgsign")
+	if err != nil {
+		return false, Report{}, fmt.Errorf("read git commit.gpgsign: %w", err)
+	}
+	if !hasEnabled || enabled != "true" {
+		return false, Report{}, fmt.Errorf("%w: existing manual user.signingkey is configured without commit.gpgsign=true", ErrSigningKeyNotOwned)
 	}
 	report, err := probeReportWithConfig(ctx, homeDir, gitConfig, Identity{})
 	if err != nil {
@@ -798,11 +806,23 @@ var managedGitConfigKeys = []string{
 }
 
 func snapshotGitSigningConfig(ctx context.Context, gitConfig string) (gitSigningSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return gitSigningSnapshot{}, err
+	}
 	snap := gitSigningSnapshot{values: make(map[string]string, len(managedGitConfigKeys))}
+	if _, err := os.Stat(gitConfig); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return snap, nil
+		}
+		return gitSigningSnapshot{}, fmt.Errorf("stat git config: %w", err)
+	}
 	for _, key := range managedGitConfigKeys {
-		val, err := runGitConfig(ctx, gitConfig, "--get", key)
-		if err == nil {
-			snap.values[key] = strings.TrimSpace(val)
+		val, found, err := getGitConfig(ctx, gitConfig, key)
+		if err != nil {
+			return gitSigningSnapshot{}, fmt.Errorf("snapshot git config %s: %w", key, err)
+		}
+		if found {
+			snap.values[key] = val
 		}
 	}
 	return snap, nil
@@ -826,12 +846,20 @@ func configureGitSigning(ctx context.Context, gitConfig string, user GitHubUser,
 	if err := os.MkdirAll(filepath.Dir(gitConfig), 0o755); err != nil {
 		return fmt.Errorf("prepare git config directory: %w", err)
 	}
-	if existingName, err := runGitConfig(ctx, gitConfig, "--get", "user.name"); err != nil || strings.TrimSpace(existingName) == "" {
+	existingName, hasName, err := getGitConfig(ctx, gitConfig, "user.name")
+	if err != nil {
+		return fmt.Errorf("read git user.name: %w", err)
+	}
+	if !hasName || existingName == "" {
 		if _, err := runGitConfig(ctx, gitConfig, "user.name", user.Name); err != nil {
 			return fmt.Errorf("configure git user.name: %w", err)
 		}
 	}
-	if existingEmail, err := runGitConfig(ctx, gitConfig, "--get", "user.email"); err != nil || strings.TrimSpace(existingEmail) == "" {
+	existingEmail, hasEmail, err := getGitConfig(ctx, gitConfig, "user.email")
+	if err != nil {
+		return fmt.Errorf("read git user.email: %w", err)
+	}
+	if !hasEmail || existingEmail == "" {
 		if _, err := runGitConfig(ctx, gitConfig, "user.email", user.Email); err != nil {
 			return fmt.Errorf("configure git user.email: %w", err)
 		}
@@ -971,6 +999,34 @@ func probeReportWithConfig(ctx context.Context, homeDir, gitConfig string, fallb
 	defer func() { err = errors.Join(err, os.RemoveAll(scratch)) }()
 	policy, err := probeWithConfig(ctx, scratch, homeDir, gitConfig, fallback)
 	return policy.Report, err
+}
+
+func getGitConfig(ctx context.Context, gitConfig, key string) (string, bool, error) {
+	return getGitConfigWithFlags(ctx, gitConfig, "--get", key)
+}
+
+func getGitConfigWithFlags(ctx context.Context, gitConfig string, args ...string) (string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	if _, err := os.Stat(gitConfig); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	val, err := runGitConfig(ctx, gitConfig, args...)
+	if err == nil {
+		return strings.TrimSpace(val), true, nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", false, ctxErr
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return "", false, nil
+	}
+	return "", false, err
 }
 
 func runGitConfig(ctx context.Context, gitConfig string, args ...string) (string, error) {

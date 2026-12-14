@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 )
 
 const (
@@ -82,6 +84,7 @@ type GitHubAuthorityOptions struct {
 
 type GitHubAuthority struct {
 	host       string
+	hostErr    error
 	baseURL    string
 	token      func(context.Context) (string, error)
 	client     *http.Client
@@ -93,8 +96,9 @@ func NewGitHubAuthority(opts GitHubAuthorityOptions) *GitHubAuthority {
 	if host == "" {
 		host = DefaultGitHubHost
 	}
+	hostErr := runnerauth.ValidateGitHubHost(host)
 	baseURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
-	if baseURL == "" {
+	if baseURL == "" && hostErr == nil {
 		if strings.EqualFold(host, DefaultGitHubHost) {
 			baseURL = "https://api.github.com"
 		} else {
@@ -107,6 +111,7 @@ func NewGitHubAuthority(opts GitHubAuthorityOptions) *GitHubAuthority {
 	}
 	return &GitHubAuthority{
 		host:    host,
+		hostErr: hostErr,
 		baseURL: baseURL,
 		token:   opts.Token,
 		client:  client,
@@ -118,7 +123,7 @@ func (a *GitHubAuthority) Host() string {
 }
 
 func (a *GitHubAuthority) setupCommand() string {
-	if a.host != "" && !strings.EqualFold(a.host, DefaultGitHubHost) {
+	if a.hostErr == nil && a.host != "" && !strings.EqualFold(a.host, DefaultGitHubHost) {
 		return SetupSigningCommand + " --hostname " + a.host
 	}
 	return SetupSigningCommand
@@ -131,6 +136,7 @@ func (a *GitHubAuthority) BindCredential(ctx context.Context) (SigningKeyAuthori
 	}
 	return &GitHubAuthority{
 		host:       a.host,
+		hostErr:    a.hostErr,
 		baseURL:    a.baseURL,
 		client:     a.client,
 		boundToken: tok,
@@ -154,6 +160,9 @@ func bindSigningKeyAuthority(ctx context.Context, authority SigningKeyAuthority)
 func (a *GitHubAuthority) resolveToken(ctx context.Context) (string, error) {
 	if a == nil {
 		return "", ErrSigningKeyAuthorityUnavailable
+	}
+	if a.hostErr != nil {
+		return "", a.hostErr
 	}
 	if a.boundToken != "" {
 		return a.boundToken, nil
