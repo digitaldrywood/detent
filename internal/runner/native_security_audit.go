@@ -216,6 +216,13 @@ func (r *Runner) auditNativeLanding(ctx context.Context, req RunRequest, target 
 			if err := execution.RecordSecurityAudit(ctx, *result); err != nil {
 				return err
 			}
+			if evaluation.Allowed {
+				if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "merging", r.now()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
+					return err
+				} else if err != nil && r.logger != nil {
+					r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+				}
+			}
 			review = result
 			return nil
 		}})

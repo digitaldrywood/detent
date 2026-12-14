@@ -38,11 +38,7 @@ func (r *Runner) audit(ctx context.Context, req SecurityAuditRequest) (SecurityA
 		defer cancel()
 	}
 	if req.usageExecution != nil {
-		auditPhase := "security_audit"
-		if req.landing {
-			auditPhase = "merging"
-		}
-		if err := r.observeRuntimePhase(ctx, req.usageExecution, req.workAttemptID, req.generation, auditPhase, r.now()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
+		if err := r.observeRuntimePhase(ctx, req.usageExecution, req.workAttemptID, req.generation, "security_audit", r.now()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
 			return SecurityAuditExecution{}, err
 		} else if err != nil && r.logger != nil {
 			r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
@@ -232,10 +228,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 		return execution, err
 	}
 
-	auditPhase := "security_audit"
-	if req.landing {
-		auditPhase = "merging"
-	}
+	const auditPhase = "security_audit"
 	if err := r.observeRuntimePhase(cacheCtx, req.usageExecution, req.workAttemptID, req.generation, auditPhase, r.now(), runtimeIdentity); err != nil {
 		r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
 	}
