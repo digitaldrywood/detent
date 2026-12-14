@@ -30,16 +30,23 @@ const SSHProtocolVersion = 8
 
 // SSHPeer multiplexes worker callbacks and their replies over the authenticated
 // SSH channel. Neither endpoint needs a listening socket or an on-disk request.
+type writeDeadliner interface {
+	SetWriteDeadline(time.Time) error
+}
+
 type SSHPeer struct {
-	ctx      context.Context //nolint:containedctx // The peer owns the SSH channel lifetime across concurrent calls and callbacks.
-	cancel   context.CancelFunc
-	decoder  *json.Decoder
-	encoder  *json.Encoder
-	writer   chan struct{}
-	mu       sync.Mutex
-	pending  map[uint64]chan sshMessage
-	sequence atomic.Uint64
-	handle   func(context.Context, string, []json.RawMessage) (any, error)
+	ctx            context.Context //nolint:containedctx // The peer owns the SSH channel lifetime across concurrent calls and callbacks.
+	cancel         context.CancelFunc
+	closeOnce      sync.Once
+	output         io.Writer
+	outputCloser   io.Closer
+	outputDeadline writeDeadliner
+	decoder        *json.Decoder
+	writer         chan struct{}
+	mu             sync.Mutex
+	pending        map[uint64]chan sshMessage
+	sequence       atomic.Uint64
+	handle         func(context.Context, string, []json.RawMessage) (any, error)
 }
 
 type sshMessage struct {
@@ -53,17 +60,72 @@ type sshMessage struct {
 
 func NewSSHPeer(ctx context.Context, input io.Reader, output io.Writer, handle func(context.Context, string, []json.RawMessage) (any, error)) *SSHPeer {
 	ctx, cancel := context.WithCancel(ctx)
+	var outputCloser io.Closer
+	if closer, ok := output.(io.Closer); ok && output != os.Stdout && output != os.Stderr {
+		outputCloser = closer
+	}
+	var outputDeadline writeDeadliner
+	if deadliner, ok := output.(writeDeadliner); ok {
+		outputDeadline = deadliner
+	}
 	p := &SSHPeer{
-		ctx: ctx, cancel: cancel,
-		decoder: json.NewDecoder(input), encoder: json.NewEncoder(output),
-		writer: make(chan struct{}, 1), pending: make(map[uint64]chan sshMessage), handle: handle,
+		ctx: ctx, cancel: cancel, output: output, outputCloser: outputCloser, outputDeadline: outputDeadline,
+		decoder: json.NewDecoder(input),
+		writer:  make(chan struct{}, 1), pending: make(map[uint64]chan sshMessage), handle: handle,
 	}
 	go p.read(ctx)
 	return p
 }
 
 func (p *SSHPeer) Context() context.Context { return p.ctx }
-func (p *SSHPeer) Close()                   { p.cancel() }
+
+func (p *SSHPeer) Close() {
+	p.closeOnce.Do(func() {
+		p.cancel()
+		if p.outputDeadline != nil {
+			if err := p.outputDeadline.SetWriteDeadline(time.Now()); err != nil {
+				p.cancel()
+			}
+		}
+		if p.outputCloser != nil {
+			if err := p.outputCloser.Close(); err != nil {
+				return
+			}
+		}
+	})
+}
+
+func (p *SSHPeer) interruptWrite() bool {
+	if p.outputDeadline != nil {
+		if err := p.outputDeadline.SetWriteDeadline(time.Now()); err == nil {
+			return true
+		}
+	}
+	if p.outputCloser != nil {
+		interrupted := false
+		p.closeOnce.Do(func() {
+			p.cancel()
+			if err := p.outputCloser.Close(); err == nil {
+				interrupted = true
+			}
+		})
+		return interrupted
+	}
+	return false
+}
+
+func (p *SSHPeer) writeIdle(done <-chan error) bool {
+	select {
+	case <-done:
+		return true
+	case p.writer <- struct{}{}:
+		<-p.writer
+		<-done
+		return true
+	default:
+		return false
+	}
+}
 
 func (p *SSHPeer) send(ctx context.Context, message sshMessage) error {
 	select {
@@ -83,7 +145,27 @@ func (p *SSHPeer) send(ctx context.Context, message sshMessage) error {
 	if !message.Deadline.IsZero() && !time.Now().Before(message.Deadline) {
 		return context.DeadlineExceeded
 	}
-	return p.encoder.Encode(message)
+	data, err := json.Marshal(message)
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	if p.outputDeadline != nil {
+		if deadline, ok := ctx.Deadline(); ok {
+			if err := p.outputDeadline.SetWriteDeadline(deadline); err == nil {
+				defer func() {
+					if clearErr := p.outputDeadline.SetWriteDeadline(time.Time{}); clearErr != nil {
+						p.cancel()
+					}
+				}()
+			}
+		}
+	}
+	n, err := p.output.Write(data)
+	if err != nil && n > 0 {
+		p.Close()
+	}
+	return err
 }
 
 func (p *SSHPeer) Call(ctx context.Context, method string, result any, args ...any) error {

@@ -27,12 +27,11 @@ Nothing else is normative. Other reference pages under `docs/` describe the prod
 
 ## Working in this repository
 
-- Interactive agents do not implement requested product or code changes directly by default. File focused work through the selected project's issue authority (see [Issue authoring](#issue-authoring)) and let Detent do the work. Make direct changes only when a human asks for manual implementation, asks to finish an already-started fix, or asks for local review or diagnostics that require edits.
 - Runner workers implement their assigned issue and follow [WORKFLOW.md](WORKFLOW.md).
 - Work in a Detent-created worktree branch, never on a checkout of `develop` or `main`. Branch from `develop`; `main` is production. Landing follows [WORKFLOW.md](WORKFLOW.md#branching-and-landing).
 - Before implementation, confirm the issue's dependencies are merged into `origin/develop`. Keep changes scoped to the active issue.
 - Keep generated files and runtime output inside the current worktree. Workers use their provided `TMPDIR`, `TMP` or `TEMP`, never host scratch space.
-- Do not bind development or tests to `127.0.0.1:4000`; tests that start servers use port 0 and an isolated database and config. Only stop, restart or signal a live Detent service when a human directs it.
+- Do not bind development or tests to `127.0.0.1:4000`; tests that start servers use port 0 and an isolated database and config. Runner workers, validators, reviewers and tests never stop, restart or signal a live Detent service. Fleet Control / operator sessions may restart a live Detent runner service on enrolled fleet hosts without asking when it is verified idle (`0` active leases) and wedged (such as a deadlocked update drain), then confirm recovery.
 - Read instructions and files in bounded pieces: headings first, then the sections that govern the change; use `rg -n` lookups instead of rereading.
 - Commit only when the workflow or a human asks, with conventional commits: `<type>(<scope>): <subject>`, imperative, about 50 characters, no trailing period.
 - Before pushing any code change to `develop` (including interactive or swarm sessions), run `golangci-lint run --new-from-rev=origin/develop` on touched packages, and whenever SQL migrations or queries change, run `make sqlc` (`sqlc diff` clean) and `go run ./tools/migrationcheck`.

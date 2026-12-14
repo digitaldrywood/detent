@@ -15,6 +15,7 @@ import { HostLoad, type LoadHostHistory } from "./HostLoad.tsx";
 import { SuggestedLimitBox } from "./SuggestedLimit.tsx";
 import { cn } from "../../lib/utils.ts";
 import { NativeSelect } from "../account/controls.tsx";
+import { CopyButton } from "../../components/CopyButton.tsx";
 import { PathValue } from "../account/controls.tsx";
 import { RUNNER_UPGRADE_COMMAND } from "../lib/detentUpdates.ts";
 import { AccountError } from "../account/api.ts";
@@ -78,19 +79,8 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
   const [tag, setTag] = React.useState("");
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState("");
-  const [copiedAntigravitySwitch, setCopiedAntigravitySwitch] = React.useState(false);
-  const [antigravityCopyError, setAntigravityCopyError] = React.useState("");
   const antigravityHome = runner.antigravity_home?.trim() ?? "";
   const antigravitySwitchCommand = antigravitySwitchAccountCommand(antigravityHome);
-  React.useEffect(() => {
-    if (!copiedAntigravitySwitch) return;
-    const timer = globalThis.setTimeout(() => setCopiedAntigravitySwitch(false), 2_000);
-    return () => globalThis.clearTimeout(timer);
-  }, [copiedAntigravitySwitch]);
-  React.useEffect(() => {
-    setCopiedAntigravitySwitch(false);
-    setAntigravityCopyError("");
-  }, [runner.id, antigravityHome]);
   const spriteSandboxBlocked = Boolean(runner.sprite) && !reportsSandbox(runner.backend_isolation);
   const knownIds = new Set(projects.map((project) => project.id));
   const unknownIds = [...new Set([...savedRouting.project_ids, ...draft.project_ids])].filter((id) => !knownIds.has(id));
@@ -214,7 +204,7 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
         <div className="min-w-0 space-y-7 text-sm">
             {runner.claim_refusal_reason || runnerUpdateFailed(runner) || runner.sprite?.wake_failed || (runner.sprite && !runner.sprite.can_wake) || runner.problems?.length ? <Section title="Needs attention">
             {runner.claim_refusal_reason || runnerUpdateFailed(runner) ? <div role="alert" data-testid="host-update" className="space-y-2 rounded-lg border border-warning/30 bg-warning/8 p-3">
-              <p>Runner update needed</p><PathValue value={RUNNER_UPGRADE_COMMAND} />
+              <p>Runner update needed</p><PathValue value={RUNNER_UPGRADE_COMMAND} label="Copy runner update command" chip />
             </div> : null}
             {runner.sprite?.wake_failed || (runner.sprite && !runner.sprite.can_wake) ? <p role="alert" className="text-warning-foreground">{runner.sprite.wake_failed ? "The Hub could not wake this Sprite. Check the Sprite and its project’s Sprites token." : "No Sprites token is set for an accessible project; the Hub cannot wake this Sprite."}</p> : null}
             <RunnerProblems runner={runner} projects={projects} alert />
@@ -285,7 +275,7 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
                       {runner.project_checkouts?.[project.id] ? <div className="space-y-1 text-xs text-muted-foreground">
                         <p>{({ ready: "Checkout ready", missing: "Checkout unavailable", setup_failed: "Checkout setup failed", preparing: "Preparing checkout" } as Record<string, string>)[runner.project_checkouts[project.id]!.status] ?? "Preparing checkout"}</p>
 
-                        {runner.project_checkouts[project.id]!.fix_command ? <PathValue value={runner.project_checkouts[project.id]!.fix_command!} /> : null}
+                        {runner.project_checkouts[project.id]!.fix_command ? <PathValue value={runner.project_checkouts[project.id]!.fix_command!} label="Copy checkout fix command" /> : null}
                         {runner.project_checkouts[project.id]!.status === "missing" ? <p>The runner retries automatically after repository access is fixed.</p> : null}
                       </div> : null}
                     </div>
@@ -302,35 +292,16 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
                       <p className="text-xs font-medium text-foreground">Antigravity isolated home</p>
                       <p className="whitespace-pre-wrap break-all font-mono text-xs text-muted-foreground">{antigravityHome}</p>
                     </div>
-                    <Button
-                      type="button"
+                    <CopyButton
+                      key={`${runner.id}:${antigravityHome}`}
+                      value={antigravitySwitchCommand}
+                      label="Copy switch-account command"
+                      buttonText="Copy switch-account command"
                       size="xs"
                       variant="outline"
-                      className="shrink-0"
-                      aria-label={copiedAntigravitySwitch ? "Copied Antigravity switch-account command" : "Copy Antigravity switch-account command"}
-                      onClick={() => {
-                        const clipboard = globalThis.navigator?.clipboard;
-                        if (clipboard === undefined) {
-                          setAntigravityCopyError("Could not copy command.");
-                          return;
-                        }
-                        void clipboard.writeText(antigravitySwitchCommand).then(
-                          () => {
-                            setAntigravityCopyError("");
-                            setCopiedAntigravitySwitch(true);
-                          },
-                          () => {
-                            setCopiedAntigravitySwitch(false);
-                            setAntigravityCopyError("Could not copy command.");
-                          },
-                        );
-                      }}
-                    >
-                      {copiedAntigravitySwitch ? "Copied" : "Copy switch-account command"}
-                    </Button>
+                    />
                   </div>
                   <code className="block whitespace-pre-wrap break-all rounded-md border border-border/60 bg-muted px-2.5 py-1.5 font-mono text-xs text-foreground">{antigravitySwitchCommand}</code>
-                  {antigravityCopyError ? <p role="alert" className="text-xs text-destructive">{antigravityCopyError}</p> : <span className="sr-only" role="status">{copiedAntigravitySwitch ? "Copied Antigravity switch-account command" : ""}</span>}
                 </div>
               ) : null}
             </Section>

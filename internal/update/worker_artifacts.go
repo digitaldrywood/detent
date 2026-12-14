@@ -147,6 +147,9 @@ func (a *WorkerArtifacts) prepareVersion(ctx context.Context, version string, pr
 	if err := os.MkdirAll(a.root, 0o700); err != nil {
 		return nil, fmt.Errorf("create worker artifact cache: %w", err)
 	}
+	if err := a.pruneStagingLocked(); err != nil {
+		return nil, fmt.Errorf("prune worker staging artifacts: %w", err)
+	}
 	service := *a.service
 	assets, err := SelectReleaseAssets(release, service.cfg.GOOS, service.cfg.GOARCH)
 	if err != nil {
@@ -256,6 +259,10 @@ func (a *WorkerArtifacts) pruneLocked() error {
 	}
 	var errs []error
 	for _, entry := range entries {
+		if isWorkerStagingEntry(entry) {
+			errs = append(errs, os.RemoveAll(filepath.Join(a.root, entry.Name())))
+			continue
+		}
 		prefix := "archive-"
 		if entry.IsDir() {
 			prefix = "worker-"
@@ -271,6 +278,27 @@ func (a *WorkerArtifacts) pruneLocked() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (a *WorkerArtifacts) pruneStagingLocked() error {
+	entries, err := os.ReadDir(a.root)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, entry := range entries {
+		if isWorkerStagingEntry(entry) {
+			errs = append(errs, os.RemoveAll(filepath.Join(a.root, entry.Name())))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func isWorkerStagingEntry(entry os.DirEntry) bool {
+	if entry.IsDir() {
+		return strings.HasPrefix(entry.Name(), ".install-")
+	}
+	return strings.HasPrefix(entry.Name(), ".archive-")
 }
 
 func removeWorkerStaging(path string) {

@@ -1,11 +1,13 @@
+import { Toast } from "@base-ui/react/toast";
 import type { RefObject } from "react";
-import { anchoredToastManager } from "./toast";
+import type { ThreadToastData } from "./toast";
 
 export const ANCHORED_COPY_TOAST_TIMEOUT_MS = 1000;
+export const anchoredToastManager = Toast.createToastManager<ThreadToastData>();
 
 export function showAnchoredCopySuccessToast(ref: RefObject<HTMLButtonElement | null>) {
   if (!ref.current) return;
-  anchoredToastManager.add({
+  return anchoredToastManager.add({
     data: {
       tooltipStyle: true,
     },
@@ -13,13 +15,13 @@ export function showAnchoredCopySuccessToast(ref: RefObject<HTMLButtonElement | 
       anchor: ref.current,
     },
     timeout: ANCHORED_COPY_TOAST_TIMEOUT_MS,
-    title: "Copied!",
+    title: "Copied",
   });
 }
 
-export function showAnchoredCopyErrorToast(ref: RefObject<HTMLButtonElement | null>, error: Error) {
+export function showAnchoredCopyErrorToast(ref: RefObject<HTMLButtonElement | null>) {
   if (!ref.current) return;
-  anchoredToastManager.add({
+  return anchoredToastManager.add({
     data: {
       tooltipStyle: true,
     },
@@ -27,7 +29,6 @@ export function showAnchoredCopyErrorToast(ref: RefObject<HTMLButtonElement | nu
       anchor: ref.current,
     },
     timeout: ANCHORED_COPY_TOAST_TIMEOUT_MS,
-    title: "Failed to copy",
-    description: error.message,
+    title: "Copy failed",
   });
 }

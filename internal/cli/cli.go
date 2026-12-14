@@ -159,8 +159,9 @@ type BootConfig struct {
 	Scheduling       orchestrator.SchedulingSource
 	StartupRecovery  StartupRecovery
 
-	remoteHeartbeatTicker  remoterunner.Ticker
-	remoteWorkspaceSupport func() workspacerunner.Support
+	remoteHeartbeatTicker     remoterunner.Ticker
+	remoteWorkspaceSupport    func() workspacerunner.Support
+	remoteOrchestratorFactory project.OrchestratorFactory
 }
 
 type IsolatedRuntimeInfo struct {

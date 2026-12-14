@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -138,9 +139,19 @@ func (c *controllerConnection) ready(ctx context.Context, controller *ShutdownCo
 	return c.peer.Call(ctx, "ready", nil, ready)
 }
 
+func closeControllerOutput(file *os.File) error {
+	if file == nil {
+		return nil
+	}
+	if err := file.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+		return err
+	}
+	return nil
+}
+
 func (c *controllerConnection) close() error {
 	c.peer.Close()
-	return errors.Join(c.input.Close(), c.output.Close())
+	return errors.Join(c.input.Close(), closeControllerOutput(c.output))
 }
 
 type controllerProcess struct {
@@ -307,7 +318,11 @@ func superviseControllers(ctx context.Context, cfg BootConfig) (runErr error) {
 	if cfg.serviceStdout != nil {
 		stdout, stderr = cfg.serviceStdout, cfg.serviceStderr
 	}
-	return runControllerSupervisor(runCtx, cfg.Shutdown, binary, os.Args[1:], stdout, stderr, &target, controllerSupervisorConfig{restart: cfg.Restart})
+	workersRoot := filepath.Join(filepath.Dir(runtimeUpdateStatePath(cfg)), "workers")
+	if err := pruneStaleControllerArtifactRoots(workersRoot, os.Getpid(), controllerProcessAlive); err != nil {
+		slog.Warn("prune stale controller execution caches", "error", err)
+	}
+	return runControllerSupervisor(runCtx, cfg.Shutdown, binary, os.Args[1:], stdout, stderr, &target, controllerSupervisorConfig{restart: cfg.Restart, workersRoot: workersRoot})
 }
 
 func controllerProxy(settings controllerSettings, target *atomic.Pointer[url.URL], transport http.RoundTripper) http.Handler {
@@ -334,6 +349,7 @@ type controllerSupervisorConfig struct {
 	start          controllerStarter
 	startupContext func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	restart        *RestartRequest
+	workersRoot    string
 }
 
 func runControllerSupervisor(ctx context.Context, shutdown *ShutdownController, binary string, args []string, stdout, stderr io.Writer, target *atomic.Pointer[url.URL], cfg controllerSupervisorConfig) error {
@@ -365,7 +381,12 @@ func runControllerSupervisor(ctx context.Context, shutdown *ShutdownController, 
 			defer stop()
 			err := process.cmd.Wait()
 			process.peer.Close()
-			err = errors.Join(err, process.input.Close(), process.output.Close())
+			err = errors.Join(err, process.input.Close(), closeControllerOutput(process.output))
+			if cfg.workersRoot != "" && process.cmd != nil && process.cmd.Process != nil && process.cmd.Process.Pid > 0 {
+				if removeErr := os.RemoveAll(filepath.Join(cfg.workersRoot, fmt.Sprintf("controller-%d", process.cmd.Process.Pid))); removeErr != nil {
+					slog.Warn("remove exited controller execution cache", "pid", process.cmd.Process.Pid, "error", removeErr)
+				}
+			}
 			select {
 			case events <- controllerEvent{process: process, method: "exit", err: err}:
 			case <-runCtx.Done():

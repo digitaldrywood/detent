@@ -263,11 +263,12 @@ func (c *SSHCallbacks) BindExecutionSources(peer *SSHPeer, journalRoot string) {
 type sshNativeExecution struct {
 	spoolArtifacts bool
 	*sshExecution
-	sources  *SSHExecutionSources
-	capacity *providercapacity.Reservation
-	tools    []AgentTool
-	mu       sync.Mutex
-	setupErr error
+	sources           *SSHExecutionSources
+	capacity          *providercapacity.Reservation
+	tools             []AgentTool
+	diagnosticTimeout time.Duration
+	mu                sync.Mutex
+	setupErr          error
 }
 
 func (e *sshNativeExecution) AgentTools() ([]AgentTool, AgentToolHandler) {
@@ -447,6 +448,44 @@ func (e *sshNativeExecution) RecordPipelineTiming(timing gate.PipelineTiming) {
 	}
 }
 
+const sshDiagnosticCallTimeout = 2 * time.Second
+
+func (e *sshNativeExecution) diagnosticCallTimeout() time.Duration {
+	if e.diagnosticTimeout > 0 {
+		return e.diagnosticTimeout
+	}
+	return sshDiagnosticCallTimeout
+}
+
+func (e *sshNativeExecution) callDiagnostic(method string, args ...any) {
+	ctx, cancel := context.WithTimeout(e.peer.Context(), e.diagnosticCallTimeout())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- e.peer.Call(ctx, method, nil, args...)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			slog.Warn("SSH host diagnostics unavailable", "error", err)
+		}
+	case <-ctx.Done():
+		if !e.peer.writeIdle(done) {
+			if e.peer.interruptWrite() {
+				<-done
+			}
+		}
+		slog.Warn("SSH host diagnostics unavailable", "error", ctx.Err())
+	}
+}
+
+func (e *sshNativeExecution) ProviderCompleted(at time.Time) {
+	e.callDiagnostic("execution.ProviderCompleted", at)
+}
+
+func (e *sshNativeExecution) HostOperation(operation string, at time.Time, err error, pending bool) {
+	e.callDiagnostic("execution.HostOperation", operation, at, encodeSSHError(err), pending)
+}
 func (e *sshNativeExecution) SetDependencyReasonGenerator(generate DependencyReasonGenerator) {
 	e.sources.mu.Lock()
 	defer e.sources.mu.Unlock()

@@ -1,10 +1,19 @@
 package projectops
 
 import (
+	"context"
+	"errors"
+	"net/http"
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/auth"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspacesession"
 )
 
@@ -69,5 +78,145 @@ func TestPruneExpiredProjectDiagnosticsAndDigest(t *testing.T) {
 	}
 	if a != b {
 		t.Fatalf("digest changed across observed_at timestamps: %q != %q", a, b)
+	}
+}
+
+type stubActionAccessReader struct {
+	accessstore.Reader
+	member accessstore.Member
+	grant  accessstore.ProjectGrant
+	err    error
+}
+
+func (s stubActionAccessReader) AccessMember(context.Context, string) (accessstore.Member, error) {
+	if s.err != nil {
+		return accessstore.Member{}, s.err
+	}
+	return s.member, nil
+}
+
+func (s stubActionAccessReader) AccessProjectGrant(_ context.Context, userID string, projectID tracker.ProjectID, role string) (accessstore.ProjectGrant, error) {
+	if s.err != nil {
+		return accessstore.ProjectGrant{}, s.err
+	}
+	if accessstore.RoleGrantsProjectAccess(role) {
+		return accessstore.ProjectGrant{OrganizationID: "org1", UserID: userID, ProjectID: projectID, CanWrite: true, ManageRunner: true}, nil
+	}
+	if s.grant.ProjectID == "" {
+		return accessstore.ProjectGrant{}, corestore.ErrNotFound
+	}
+	return s.grant, nil
+}
+
+func TestAuthorizeActionRunner(t *testing.T) {
+	t.Parallel()
+	hostedScope := func(role, supportActor, supportReason string) hubscope.NativeScope {
+		return hubscope.NativeScope{
+			Organization: "org1",
+			Project:      "prj1",
+			Credential: hubapi.APICredential{
+				ID:         "cred1",
+				HostedRole: role,
+				Hosted: &auth.HostedIdentity{
+					Subject:       "user1",
+					SupportActor:  supportActor,
+					SupportReason: supportReason,
+				},
+			},
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		isolation string
+		scope     hubscope.NativeScope
+		reader    stubActionAccessReader
+		wantCode  int
+	}{
+		{
+			name:  "non-hosted token is allowed",
+			scope: hubscope.NativeScope{Organization: "org1", Project: "prj1", Credential: hubapi.APICredential{ID: "tok1"}},
+		},
+		{
+			name:      "hosted member without manage_runner is refused",
+			isolation: workspacesession.IsolationSandbox,
+			scope:     hostedScope("member", "", ""),
+			reader: stubActionAccessReader{
+				member: accessstore.Member{UserID: "user1", Role: "member", Active: true},
+				grant:  accessstore.ProjectGrant{ProjectID: "prj1", CanWrite: true, ManageRunner: false},
+			},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name:      "hosted member with manage_runner is allowed at sandbox isolation",
+			isolation: workspacesession.IsolationSandbox,
+			scope:     hostedScope("member", "", ""),
+			reader: stubActionAccessReader{
+				member: accessstore.Member{UserID: "user1", Role: "member", Active: true},
+				grant:  accessstore.ProjectGrant{ProjectID: "prj1", CanWrite: true, ManageRunner: true},
+			},
+		},
+		{
+			name:      "downgraded member without explicit runner grant is refused",
+			isolation: workspacesession.IsolationSandbox,
+			scope:     hostedScope("admin", "", ""),
+			reader: stubActionAccessReader{
+				member: accessstore.Member{UserID: "user1", Role: "member", Active: true},
+				grant:  accessstore.ProjectGrant{ProjectID: "prj1", CanWrite: true, ManageRunner: false},
+			},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name:      "user isolation refuses member even with manage_runner",
+			isolation: workspacesession.IsolationUser,
+			scope:     hostedScope("member", "", ""),
+			reader: stubActionAccessReader{
+				member: accessstore.Member{UserID: "user1", Role: "member", Active: true},
+				grant:  accessstore.ProjectGrant{ProjectID: "prj1", CanWrite: true, ManageRunner: true},
+			},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name:      "user isolation allows admin",
+			isolation: workspacesession.IsolationUser,
+			scope:     hostedScope("admin", "", ""),
+			reader: stubActionAccessReader{
+				member: accessstore.Member{UserID: "user1", Role: "admin", Active: true},
+			},
+		},
+		{
+			name:      "support session is refused outside container isolation",
+			isolation: workspacesession.IsolationSandbox,
+			scope:     hostedScope("owner", "support@example.test", "customer-request"),
+			reader: stubActionAccessReader{
+				member: accessstore.Member{UserID: "user1", Role: "owner", Active: true},
+			},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name:      "support session is allowed at container isolation",
+			isolation: workspacesession.IsolationContainer,
+			scope:     hostedScope("owner", "support@example.test", "customer-request"),
+			reader: stubActionAccessReader{
+				member: accessstore.Member{UserID: "user1", Role: "owner", Active: true},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			svc := NewActions(ActionDeps{
+				TerminalIsolation: func() string { return tc.isolation },
+			})
+			err := svc.authorizeActionRunner(t.Context(), tc.reader, tc.scope)
+			if tc.wantCode == 0 {
+				if err != nil {
+					t.Fatalf("authorizeActionRunner() = %v, want nil", err)
+				}
+				return
+			}
+			var native *hubapi.NativeError
+			if !errors.As(err, &native) || native.Status != tc.wantCode || native.Code != "forbidden" {
+				t.Fatalf("authorizeActionRunner() = %v, want status %d forbidden", err, tc.wantCode)
+			}
+		})
 	}
 }

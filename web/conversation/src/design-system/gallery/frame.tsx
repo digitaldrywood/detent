@@ -16,7 +16,7 @@
 // `sm:`/`md:` breakpoints and `useIsMobile` respond as on a phone.
 import React from "react";
 
-import { AnchoredToastProvider, ToastProvider } from "~/components/ui/toast";
+import { ToastProvider } from "~/components/ui/toast";
 import { hubPath } from "../../runtime/basePath.ts";
 
 import { docFor } from "./registry";
@@ -87,11 +87,7 @@ export function SpecimenProviders({
 }: {
   readonly children: React.ReactNode;
 }) {
-  return (
-    <ToastProvider>
-      <AnchoredToastProvider>{children}</AnchoredToastProvider>
-    </ToastProvider>
-  );
+  return <ToastProvider>{children}</ToastProvider>;
 }
 
 /** One specimen, rendered for its frame (or for a test, without one). */

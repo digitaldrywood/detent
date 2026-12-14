@@ -17,6 +17,7 @@ import (
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/hub"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/dispatch"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/project"
@@ -144,6 +145,7 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		admission.SetClaimAdmission(gate.ReserveDispatch)
 	}
 	var receipts detentupdate.ReceiptStore
+	var cacheStartup *cacheStartupVerifier
 	managedCache := managedBuildCacheRequested(cfg)
 	if cfg.Global.Client.IdentityFile != "" {
 		transport, ok := scheduling.(interface{ Transport() *api.Client })
@@ -152,10 +154,8 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		}
 		receipts = remoterunner.NewUpdateReceipts(ctx, transport.Transport(), runnerRunningBuild(ctx, cfg.Build, cfg.Version))
 		if managedCache {
-			if err := verifyCacheStartup(ctx, transport.Transport()); err != nil {
-				managedCache = false
-				logger.Warn("using native cache while prior execution ownership is unverified", "error", err)
-			}
+			cacheStartup = newCacheStartupVerifier(transport.Transport(), schedulingActiveLeases(scheduling), logger)
+			cacheStartup.tryVerify(ctx, true)
 		}
 	}
 	update, err := newRuntimeUpdateScheduler(ctx, cfg, logger,
@@ -190,6 +190,7 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		Scheduling: scheduling, Logger: logger, GlobalDispatchGate: gate, Events: projectEvents,
 		GitHubToken:      runtimeGlobalGitHubToken(cfg.Runtime.GitHubToken),
 		ConnectorFactory: cfg.ConnectorFactory, Runner: cfg.Runner,
+		OrchestratorFactory: cfg.remoteOrchestratorFactory,
 	}
 	var inactiveCaches inactiveBuildCaches
 	if runtime.GOOS != "windows" {
@@ -208,11 +209,17 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 			if !managedCache {
 				return nil, errNativeBuildCache
 			}
-			cache, err := resolveRunnerBuildCache(ctx, cfg, native, runnerCacheTemporaryRoots(), toolcache.Resolve)
-			if cache != nil {
-				cache.inactive = &inactiveCaches
+			activate := func(ctx context.Context) (*toolcache.Managed, string, error) {
+				if cacheStartup != nil && !cacheStartup.tryVerify(ctx, false) {
+					return nil, "", errNativeBuildCache
+				}
+				cache, err := resolveRunnerBuildCache(ctx, cfg, native, runnerCacheTemporaryRoots(), toolcache.Resolve)
+				if err != nil {
+					return nil, "", err
+				}
+				return cache.current(), cache.root, nil
 			}
-			return cache, err
+			return newRemoteProjectBuildCache(ctx, cacheStartup, &inactiveCaches, activate)
 		}, update.WorkerArtifacts(), usage)
 	manager, err = project.NewManager(project.ManagerConfigFromGlobal(cfg.Global), project.ManagerDependencies{
 		ProjectFactory: factory, Events: projectEvents, Logger: logger,
@@ -319,6 +326,29 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 	})
 }
 
+func newRemoteProjectBuildCache(
+	ctx context.Context,
+	startup *cacheStartupVerifier,
+	inactive *inactiveBuildCaches,
+	activate func(context.Context) (*toolcache.Managed, string, error),
+) (*runnerBuildCache, error) {
+	if startup == nil || startup.verified.Load() {
+		managed, root, err := activate(ctx)
+		if err != nil {
+			return nil, err
+		}
+		cache := newRunnerBuildCache(managed, root, inactive)
+		cache.startup = startup
+		cache.lintRoot = toolcache.ResolveLintCache
+		return cache, nil
+	}
+	cache := newRunnerBuildCache(nil, "", inactive)
+	cache.startup = startup
+	cache.activate = activate
+	cache.lintRoot = toolcache.ResolveLintCache
+	return cache, nil
+}
+
 type releasedScratchReclaimers struct {
 	mu      sync.Mutex
 	entries map[workspace.AttemptWorkspace]*releasedScratchReclaim
@@ -383,4 +413,26 @@ func remoteReleasedStopped(_ context.Context, _ tracker.NativeWorkItemID, attemp
 		return false, fmt.Errorf("observe released execution process: %w", err)
 	}
 	return len(observations) == 1 && observations[0].GroupObserved && !observations[0].Alive && !observations[0].Stale, nil
+}
+
+func schedulingActiveLeases(scheduling orchestrator.SchedulingSource) func() map[tracker.LeaseID]struct{} {
+	source, ok := scheduling.(interface {
+		ActiveExecutions() []dispatch.ExecutionClaim
+	})
+	if !ok {
+		return nil
+	}
+	return func() map[tracker.LeaseID]struct{} {
+		claims := source.ActiveExecutions()
+		if len(claims) == 0 {
+			return nil
+		}
+		leases := make(map[tracker.LeaseID]struct{}, len(claims))
+		for _, claim := range claims {
+			if claim.Lease.ID != "" {
+				leases[claim.Lease.ID] = struct{}{}
+			}
+		}
+		return leases
+	}
 }

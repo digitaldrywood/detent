@@ -326,7 +326,7 @@ export function ProjectSettingsView({
       {tab === "repository" ? <SettingsSection title="Repository & GitHub" variant="grouped" headerAction={actions}>
         <SettingsRow title="Repository" status={repository === "" ? indicator("Not attached") : undefined} control={repository === "" ? <div className="flex flex-wrap items-center gap-3">
           {canManage && onOpenSetup ? <Button size="sm" variant="outline" onClick={onOpenSetup}>Associate runner checkout</Button> : null}
-        </div> : <PathValue value={repository} />} />
+        </div> : <PathValue value={repository} label="Copy repository" />} />
         <SettingsUnavailableGroup message={!transportAvailable ? "Hub GitHub integration is unavailable; PR landing uses the runner’s repository configuration." : repository === "" ? "Associate a runner checkout to configure repository integration." : undefined}>
           <SettingsRow title="GitHub App" status={unavailable ? undefined : indicator(installed === true ? "Installed" : installed === false ? "Not installed · new issues will not arrive" : "Installation status unavailable", installed === true ? "ok" : "warn")}
             control={!unavailable && canManage && integration.github_app_install_url ? <a className="text-sm text-primary underline underline-offset-2" href={integration.github_app_install_url} target="_blank" rel="noopener noreferrer">{installed ? "Manage installation" : "Install GitHub App"}</a> : null} />

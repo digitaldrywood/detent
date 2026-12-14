@@ -4,304 +4,159 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io/fs"
-	"net/http"
-	"strings"
-	"time"
 
 	"github.com/labstack/echo/v4"
 
-	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/billing"
-	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedbilling"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
-	"github.com/digitaldrywood/detent/internal/mutation"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-type hostedCheckout struct {
-	Key       string          `json:"key"`
-	PriceID   string          `json:"price_id"`
-	ExpiresAt time.Time       `json:"expires_at"`
-	Session   billing.Session `json:"session"`
+type hostedCheckout = hostedbilling.Checkout
+type billingDestination = hostedbilling.Destination
+type billingAuthorization = hostedbilling.Authorization
+
+type hostedBillingReconciler struct {
+	worker *hostedBillingWorker
+}
+
+func (r hostedBillingReconciler) Lock()                               { r.worker.mu.Lock() }
+func (r hostedBillingReconciler) Unlock()                             { r.worker.mu.Unlock() }
+func (r hostedBillingReconciler) Reconcile(ctx context.Context) error { return r.worker.reconcile(ctx) }
+
+func billingFailure(status int, message string) error {
+	return hostedbilling.Failure(status, message)
+}
+
+func checkoutProviderFailure(message string, err error) error {
+	return hostedbilling.CheckoutProviderFailure(message, err)
+}
+
+func (s *Service) registerHostedBillingRoutes(e *echo.Echo) {
+	hostedbilling.RegisterRoutes(e.Group(""), s.hostedBillingHTTPDeps())
+}
+
+func (s *Service) hostedBillingOrganizationScope() hostedbilling.Scope {
+	var scope hostedbilling.Scope
+	if s.database != nil && s.database.hostedOrganization != "" {
+		scope.Organization = s.database.hostedOrganization
+	} else if s.config.Hosted != nil && s.config.Hosted.OrganizationID != "" {
+		scope.Organization = tracker.OrganizationID(s.config.Hosted.OrganizationID)
+	}
+	if s.config.Hosted != nil {
+		scope.ProviderOrganization = s.config.Hosted.WorkOSOrganizationID
+	}
+	return scope
+}
+
+func (s *Service) hostedBillingScope(ctx context.Context) (hostedbilling.Scope, error) {
+	scope := s.hostedBillingOrganizationScope()
+	if scope.ProviderOrganization == "" && scope.Organization != "" && s.config.AccessRepository != nil {
+		err := s.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+			tenant, err := r.AccessTenant(ctx)
+			if err != nil {
+				return err
+			}
+			scope.ProviderOrganization = tenant.ProviderID
+			return nil
+		})
+		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+			return hostedbilling.Scope{}, err
+		}
+	}
+	return scope, nil
+}
+
+func (s *Service) hostedBillingService() *hostedbilling.Service {
+	var reconciler hostedbilling.Reconciler
+	if s.billing != nil {
+		reconciler = hostedBillingReconciler{worker: s.billing}
+	}
+	deps := hostedbilling.Deps{
+		Clock: s.config.Clock,
+		NewID: func() string { return s.config.Deps().NewLeaseID() },
+		Config: func() *hostedplans.HostedBillingConfig {
+			if s.config.Hosted == nil {
+				return nil
+			}
+			return s.hostedBillingConfig()
+		},
+		ReturnURL:  func() string { return s.hostedBillingReturn(true) },
+		Reconciler: reconciler,
+		ClaimOperation: func(ctx context.Context, cmd hostedbilling.Operation) (bool, json.RawMessage, error) {
+			return s.claimHostedOperation(ctx, hostedCommand{actor: cmd.Actor, operation: cmd.Operation, key: cmd.Key, input: cmd.Input})
+		},
+		CompleteOperation: func(ctx context.Context, cmd hostedbilling.Operation, value any) (json.RawMessage, error) {
+			return s.completeHostedOperation(ctx, hostedCommand{actor: cmd.Actor, operation: cmd.Operation, key: cmd.Key, input: cmd.Input}, value)
+		},
+		HostedAudit: s.hostedAudit,
+	}
+	if s.database != nil {
+		deps.Repository = s.database.billingRepository
+		deps.Details = s.database.billingAuditStore
+	}
+	return hostedbilling.New(deps)
+}
+
+func (s *Service) hostedBillingHTTPDeps() hostedbilling.HTTPDeps {
+	return hostedbilling.HTTPDeps{
+		Service: s.hostedBillingService,
+		Scope: func(ctx context.Context, _ echo.Context) (hostedbilling.Scope, error) {
+			return s.hostedBillingScope(ctx)
+		},
+		HostedCredential: s.hostedCredential,
+		ValidateKey:      func(key string) error { return (hostedIdempotent{IdempotencyKey: key}).validate(true) },
+		InvalidRequest:   s.InvalidAPIRequest,
+		NativeError:      func(c echo.Context, err error) error { return s.NativeAPIError(c, err) },
+		RefusedError: func(c echo.Context, status int, code, message string, body any) error {
+			return s.RefusedAPIError(c, status, code, message, body)
+		},
+		HostedError: s.hostedError,
+		LogFailure:  s.logStripeFailure,
+		Session:     s.hostedSessionOnly,
+	}
 }
 
 func (s *Service) hostedBillingOwner(ctx context.Context, c echo.Context) (hubapi.APICredential, error) {
-	credential, _, err := s.hostedCredential(ctx, c)
-	if err != nil || credential.Hosted == nil || credential.HostedRole != "owner" || credential.Hosted.SupportActor != "" {
-		return hubapi.APICredential{}, auth.ErrHostedIdentity
-	}
-	return credential, nil
+	return hostedbilling.AuthorizeOwner(ctx, c, s.hostedCredential)
 }
 
-func (s *Service) hostedBillingCheckout(c echo.Context) error {
-	api := hostedBillingAPI(c)
-	var request struct {
-		hostedIdempotent
-		Price string `json:"price"`
-	}
-	if api {
-		if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-			return s.InvalidAPIRequest(c, err)
-		}
-		if err := request.validate(true); err != nil {
-			return s.NativeAPIError(c, err)
-		}
-	}
-	if !api {
-		request.Price = c.FormValue("price")
-	}
-	authorize := func(ctx context.Context) (hubapi.APICredential, error) {
-		return s.hostedBillingOwner(ctx, c)
-	}
-	result, err := s.checkoutBilling(c.Request().Context(), authorize, request.Price, request.IdempotencyKey)
+func (s *Service) checkoutBilling(ctx context.Context, authorize billingAuthorization, price, key string) (billingDestination, error) {
+	scope, err := s.hostedBillingScope(ctx)
 	if err != nil {
-		s.logStripeFailure(c.Request().Context(), err)
-		var failure *hubapi.NativeError
-		switch {
-		case errors.Is(err, auth.ErrHostedIdentity):
-			return s.hostedBillingFailure(c, api, http.StatusForbidden, "Billing requires an organization owner without support impersonation")
-		case errors.Is(err, mutation.ErrConflict):
-			return s.hostedBillingFailure(c, api, http.StatusConflict, mutation.ErrConflict.Error())
-		case errors.Is(err, mutation.ErrUncertain):
-			return s.hostedBillingFailure(c, api, http.StatusConflict, mutation.ErrUncertain.Error())
-		case errors.As(err, &failure):
-			return s.hostedBillingFailure(c, api, failure.Status, failure.Message)
-		default:
-			return s.NativeAPIError(c, err)
-		}
+		return billingDestination{}, err
 	}
-	if api {
-		return c.JSON(http.StatusOK, result)
-	}
-	return s.hostedBillingDestination(c, api, result.URL)
+	return s.hostedBillingService().Checkout(ctx, scope, authorize, price, key)
 }
 
-func (s *Service) prepareHostedCheckout(ctx context.Context, actor, price string) (hostedCheckout, error) {
-	var checkout hostedCheckout
-
-	err := hubapi.FromFeatureError(s.database.plansService().ReadBillingTenant(ctx, func(reader tenantstore.Reader) error {
-		account, err := reader.BillingAccount(ctx)
-		if err != nil {
-			return err
-		}
-		checkout = hostedCheckout{Key: account.Checkout.Key, PriceID: account.Checkout.PriceID, ExpiresAt: account.Checkout.ExpiresAt, Session: account.Checkout.Session}
-		return nil
-	}))
+func (s *Service) portalBilling(ctx context.Context, authorize billingAuthorization, key string) (billingDestination, error) {
+	scope, err := s.hostedBillingScope(ctx)
 	if err != nil {
-		return checkout, err
+		return billingDestination{}, err
 	}
-	now := s.config.Clock()
-	if checkout.ExpiresAt.After(now) {
-		if checkout.PriceID != price {
-			return checkout, errors.New("a different checkout is pending")
-		}
-		return checkout, nil
-	}
-	checkout = hostedCheckout{Key: "detent_" + s.config.Deps().NewLeaseID(), PriceID: price, ExpiresAt: now.Truncate(time.Second).Add(time.Hour)}
-	return checkout, s.saveHostedCheckout(ctx, actor, checkout, "checkout_requested")
+	return s.hostedBillingService().Portal(ctx, scope, authorize, key)
 }
 
 func (s *Service) saveHostedCheckout(ctx context.Context, actor string, checkout hostedCheckout, action string) error {
-	audit, err := json.Marshal(struct {
-		Key     string `json:"request_id"`
-		PriceID string `json:"price_id"`
-	}{checkout.Key, checkout.PriceID})
-	if err != nil {
-		return err
-	}
-
-	if s.database.billingAuditStore == nil {
-		return errors.New("hosted billing audit storage is unavailable")
-	}
-	archive, err := s.database.billingAuditStore.StoreDetail(ctx, string(s.database.hostedOrganization), audit)
-	if err != nil {
-		return err
-	}
-	return hubapi.FromFeatureError(s.database.plansService().WriteBillingTenant(ctx, func(writer tenantstore.Writer) error {
-		account, err := writer.BillingAccount(ctx)
-		if err != nil {
-			return err
-		}
-		account.Checkout = billingstore.Checkout{Key: checkout.Key, PriceID: checkout.PriceID, ExpiresAt: checkout.ExpiresAt, Session: checkout.Session}
-		if err := writer.SetBillingAccount(ctx, account); err != nil {
-			return err
-		}
-		return writer.CreateBillingAudit(ctx, billingstore.Audit{OrganizationID: s.database.hostedOrganization, ActorID: actor, Action: action, RecordedAt: s.config.Clock().UTC(), Reference: billingstore.AuditReferenceFromArchive(archive)})
-	}))
-}
-
-func (s *Service) hostedBillingPortal(c echo.Context) error {
-	api := hostedBillingAPI(c)
-	var request struct{ hostedIdempotent }
-	if api {
-		if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-			return s.InvalidAPIRequest(c, err)
-		}
-		if err := request.validate(true); err != nil {
-			return s.NativeAPIError(c, err)
-		}
-	}
-
-	authorize := func(ctx context.Context) (hubapi.APICredential, error) {
-		return s.hostedBillingOwner(ctx, c)
-	}
-	result, err := s.portalBilling(c.Request().Context(), authorize, request.IdempotencyKey)
-	if err != nil {
-		s.logStripeFailure(c.Request().Context(), err)
-		var failure *hubapi.NativeError
-		switch {
-		case errors.Is(err, auth.ErrHostedIdentity):
-			return s.hostedBillingFailure(c, api, http.StatusForbidden, "Billing requires an organization owner without support impersonation")
-		case errors.Is(err, mutation.ErrConflict):
-			return s.hostedBillingFailure(c, api, http.StatusConflict, mutation.ErrConflict.Error())
-		case errors.Is(err, mutation.ErrUncertain):
-			return s.hostedBillingFailure(c, api, http.StatusConflict, mutation.ErrUncertain.Error())
-		case errors.As(err, &failure):
-			return s.hostedBillingFailure(c, api, failure.Status, failure.Message)
-		default:
-			return s.NativeAPIError(c, err)
-		}
-	}
-	if api {
-		return c.JSON(http.StatusOK, result)
-	}
-	return s.hostedBillingDestination(c, api, result.URL)
-}
-
-func (s *Service) recordBillingAction(ctx context.Context, actor, action string) error {
-
-	if s.database.billingAuditStore == nil {
-		return errors.New("hosted billing audit storage is unavailable")
-	}
-	raw, err := json.Marshal(map[string]string{"action": action})
-	if err != nil {
-		return err
-	}
-	archive, err := s.database.billingAuditStore.StoreDetail(ctx, string(s.database.hostedOrganization), raw)
-	if err != nil {
-		return err
-	}
-	return hubapi.FromFeatureError(s.database.plansService().WriteBillingTenant(ctx, func(writer tenantstore.Writer) error {
-		return writer.CreateBillingAudit(ctx, billingstore.Audit{OrganizationID: s.database.hostedOrganization, ActorID: actor, Action: action, RecordedAt: s.config.Clock().UTC(), Reference: billingstore.AuditReferenceFromArchive(archive)})
-	}))
+	return s.hostedBillingService().SaveCheckout(ctx, s.hostedBillingOrganizationScope(), actor, checkout, action)
 }
 
 func (s *Service) ensureHostedCustomer(ctx context.Context, actor string) (billing.Binding, error) {
-	cfg := s.hostedBillingConfig()
-	if cfg == nil {
-		return billing.Binding{}, hostedplans.ErrBillingUnbound
-	}
-	binding, err := hubapi.FeatureResult(s.database.plansService().BillingBinding(ctx, cfg))
-	if !errors.Is(err, hostedplans.ErrBillingUnbound) {
-		return binding, err
-	}
-	provider, ok := cfg.Provider.(billing.CustomerProvider)
-	if !ok {
-		return billing.Binding{}, errors.New("billing provider cannot create customers")
-	}
-	organization := s.config.Hosted.OrganizationID
-
-	return s.ensureHostedCustomerRecord(ctx, actor, cfg, provider, organization)
-}
-
-func (s *Service) ensureHostedCustomerRecord(ctx context.Context, actor string, cfg *hostedplans.HostedBillingConfig, provider billing.CustomerProvider, organization string) (billing.Binding, error) {
-	d := s.database
-	key := "detent-customer-" + cfg.AccountID + "-" + cfg.CreditMode() + "-" + organization
-	now := s.config.Clock().UTC()
-	intent := billingstore.CustomerIntent{OrganizationID: d.hostedOrganization, AccountID: cfg.AccountID, Mode: cfg.CreditMode(), IdempotencyKey: key, State: "pending", CreatedAt: now, UpdatedAt: now}
-	if err := hubapi.FromFeatureError(d.plansService().WriteBillingTenant(ctx, func(writer tenantstore.Writer) error { return writer.CreateBillingCustomerIntent(ctx, intent) })); err != nil {
-		return billing.Binding{}, err
-	}
-	var existing billingstore.CustomerIntent
-	if err := hubapi.FromFeatureError(d.plansService().ReadBillingTenant(ctx, func(reader tenantstore.Reader) error {
-		var err error
-		existing, err = reader.BillingCustomerIntent(ctx)
-		return err
-	})); err != nil {
-		return billing.Binding{}, err
-	}
-	if existing.State == "conflict" {
-		return billing.Binding{}, billing.ErrCustomerConflict
-	}
-	if existing.AccountID != cfg.AccountID || existing.Mode != cfg.CreditMode() || existing.IdempotencyKey != key {
-		return billing.Binding{}, errors.New("a pending billing customer belongs to a different account or mode")
-	}
-	providerCtx, cancel := context.WithTimeout(ctx, billing.ProviderCallTimeout)
-	customer, err := provider.EnsureCustomer(providerCtx, billing.CustomerRequest{AccountID: cfg.AccountID, OrganizationID: organization, IdempotencyKey: key})
-	cancel()
-	if errors.Is(err, billing.ErrCustomerConflict) {
-		existing.State, existing.UpdatedAt = "conflict", s.config.Clock().UTC()
-		if updateErr := hubapi.FromFeatureError(d.plansService().WriteBillingTenant(ctx, func(writer tenantstore.Writer) error { return writer.SetBillingCustomerIntent(ctx, existing) })); updateErr != nil {
-			return billing.Binding{}, errors.Join(err, updateErr)
-		}
-		return billing.Binding{}, err
-	}
-	if err != nil {
-		return billing.Binding{}, err
-	}
-	audit, err := json.Marshal(map[string]string{"status": "customer_bound", "mode": cfg.CreditMode()})
-	if err != nil {
-		return billing.Binding{}, err
-	}
-	if d.billingAuditStore == nil {
-		return billing.Binding{}, errors.New("hosted billing audit storage is unavailable")
-	}
-	archive, err := d.billingAuditStore.StoreDetail(ctx, organization, audit)
-	if err != nil {
-		return billing.Binding{}, err
-	}
-	existing.State, existing.CustomerID, existing.UpdatedAt = "bound", customer, s.config.Clock().UTC()
-	err = hubapi.FromFeatureError(d.plansService().WriteBillingTenant(ctx, func(writer tenantstore.Writer) error {
-		account, err := writer.BillingAccount(ctx)
-		if errors.Is(err, corestore.ErrNotFound) {
-			account = billingstore.Account{OrganizationID: d.hostedOrganization, Mode: cfg.CreditMode(), Binding: billing.Binding{OrganizationID: organization, AccountID: cfg.AccountID, CustomerID: customer}, Status: "free"}
-		} else if err != nil {
-			return err
-		} else if account.Binding.AccountID != cfg.AccountID || account.Binding.CustomerID != customer || account.Mode != cfg.CreditMode() {
-			return billing.ErrCustomerConflict
-		}
-		if err := writer.SetBillingAccount(ctx, account); err != nil {
-			return err
-		}
-		if err := writer.SetBillingCustomerIntent(ctx, existing); err != nil {
-			return err
-		}
-		return writer.CreateBillingAudit(ctx, billingstore.Audit{OrganizationID: d.hostedOrganization, ActorID: actor, Action: "customer_bound", RecordedAt: s.config.Clock().UTC(), Reference: billingstore.AuditReferenceFromArchive(archive)})
-	}))
-	if err != nil {
-		return billing.Binding{}, err
-	}
-	return hubapi.FeatureResult(d.plansService().BillingBinding(ctx, cfg))
-}
-
-func hostedBillingAPI(c echo.Context) bool {
-	return strings.HasPrefix(c.Path(), "/api/v2/")
+	return s.hostedBillingService().EnsureCustomer(ctx, s.hostedBillingOrganizationScope(), actor)
 }
 
 func (s *Service) hostedBillingReturn(bool) string {
-	if _, err := fs.Stat(staticFiles(s.config.StaticFS), conversationClientShell); err == nil {
-		return s.config.Hosted.PublicURL + s.hostedPath("/settings/billing")
-	}
-	return s.config.Hosted.PublicURL + s.hostedPath("/organization/billing")
+	return hostedbilling.ReturnURL(staticFiles(s.config.StaticFS), conversationClientShell, s.config.Hosted.PublicURL, s.hostedPath)
 }
 
 func (s *Service) hostedBillingFailure(c echo.Context, api bool, status int, message string) error {
-	if !api {
-		return s.hostedError(c, status, message)
-	}
-	code := map[int]string{http.StatusForbidden: "forbidden", http.StatusConflict: "billing_conflict", http.StatusBadRequest: "invalid_price", http.StatusServiceUnavailable: "billing_unavailable"}[status]
-	if code == "" {
-		code = "billing_failed"
-	}
-	return s.RefusedAPIError(c, status, code, message, hubapi.APIErrorResponse{Code: code, Message: message})
+	return hostedbilling.NewHTTP(s.hostedBillingHTTPDeps()).WriteFailure(c, api, status, message)
 }
 
 func (s *Service) hostedBillingDestination(c echo.Context, api bool, url string) error {
-	if api {
-		return c.JSON(http.StatusOK, map[string]string{"url": url})
-	}
-	return c.Redirect(http.StatusSeeOther, url)
+	return hostedbilling.WriteDestination(c, api, url)
 }

@@ -184,6 +184,38 @@ func NewSSHCallbackHandler(request RunRequest, sessions SessionStore, checker Bu
 					return nil, nil
 				}
 				return invokeSSHMethod(ctx, request.Execution, name, arguments)
+			case "ProviderCompleted":
+				diagnostics, ok := request.Execution.(HostDiagnosticsExecution)
+				if !ok {
+					return nil, nil
+				}
+				return invokeSSHMethod(ctx, diagnostics, name, arguments)
+			case "HostOperation":
+				diagnostics, ok := request.Execution.(HostDiagnosticsExecution)
+				if !ok {
+					return nil, nil
+				}
+				if len(arguments) != 4 {
+					return nil, errors.New("invalid host operation arguments")
+				}
+				var operation string
+				var at time.Time
+				var failure *sshError
+				var pending bool
+				if err := json.Unmarshal(arguments[0], &operation); err != nil {
+					return nil, err
+				}
+				if err := json.Unmarshal(arguments[1], &at); err != nil {
+					return nil, err
+				}
+				if err := json.Unmarshal(arguments[2], &failure); err != nil {
+					return nil, err
+				}
+				if err := json.Unmarshal(arguments[3], &pending); err != nil {
+					return nil, err
+				}
+				diagnostics.HostOperation(operation, at, failure.err(), pending)
+				return nil, nil
 			case "tools":
 				source, ok := request.Execution.(ToolExecution)
 				if !ok {
