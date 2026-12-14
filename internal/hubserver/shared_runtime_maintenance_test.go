@@ -2139,14 +2139,88 @@ func TestSharedRuntimeHostedBillingCheckoutAndScheduledReconcile(t *testing.T) {
 	}
 
 	provider.mu.Lock()
-	defer provider.mu.Unlock()
 	for _, o := range orgs {
 		if got := provider.reconcile[string(o.id)]; got != 2 {
+			provider.mu.Unlock()
 			t.Fatalf("provider reconcile calls (%s) = %d, want 2 (1 during checkout + 1 scheduled)", o.id, got)
 		}
 		if got := len(provider.checkouts[string(o.id)]); got != 1 {
+			provider.mu.Unlock()
 			t.Fatalf("provider checkout calls (%s) = %d, want 1", o.id, got)
 		}
+	}
+	provider.mu.Unlock()
+
+	// Verify scheduled billing shares the per-step item allowance between credit processing
+	// and subscription reconciliation so distinct PostgreSQL event rows updated never exceed limit.
+	orgA := orgs[0]
+	if err := hubapi.FromFeatureError(orgA.service.database.plansService().WriteBillingTenant(t.Context(), func(writer tenantstore.Writer) error {
+		for i := range 5 {
+			id := fmt.Sprintf("evt_budget_credit_%d", i+1)
+			if _, err := writer.CreateBillingEvent(t.Context(), billingstore.Event{
+				OrganizationID: orgA.id,
+				ID:             id,
+				Type:           "customer.subscription.updated",
+				ReceivedAt:     now,
+			}); err != nil {
+				return err
+			}
+			if err := writer.SetBillingEventProcessed(t.Context(), id, now); err != nil {
+				return err
+			}
+		}
+		for i := range 6 {
+			id := fmt.Sprintf("evt_budget_sub_%d", i+1)
+			if _, err := writer.CreateBillingEvent(t.Context(), billingstore.Event{
+				OrganizationID: orgA.id,
+				ID:             id,
+				Type:           "customer.subscription.updated",
+				ReceivedAt:     now,
+			}); err != nil {
+				return err
+			}
+			if err := writer.SetBillingEventCreditProcessed(t.Context(), id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})); err != nil {
+		t.Fatalf("seed shared-budget billing events: %v", err)
+	}
+
+	sharedBudget := hubmaintenance.Budget{Items: 8, Bytes: 4 << 20}
+	tenantA := orgA.service.MaintenanceTenant()
+	featureA := sharedRuntimeFeature(t, orgA.service, "hosted-billing")
+	firstShared, err := orgA.service.RunSharedMaintenanceStep(sharedBudget.Context(t.Context(), tenantA), tenantA, sharedBudget, featureA)
+	if err != nil {
+		t.Fatalf("run shared-budget billing step 1: %v", err)
+	}
+	var creditUpdated, subUpdated int
+	if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM public.hosted_billing_events WHERE organization_id = $1 AND event_id LIKE 'evt_budget_credit_%' AND credit_processed`, string(orgA.id)).Scan(&creditUpdated); err != nil {
+		t.Fatalf("count credit-updated billing events: %v", err)
+	}
+	if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM public.hosted_billing_events WHERE organization_id = $1 AND event_id LIKE 'evt_budget_sub_%' AND processed_at IS NOT NULL`, string(orgA.id)).Scan(&subUpdated); err != nil {
+		t.Fatalf("count subscription-updated billing events: %v", err)
+	}
+	if creditUpdated != 5 || subUpdated != 3 {
+		t.Fatalf("step 1 distinct PostgreSQL event rows updated: credit=%d sub=%d (total=%d), want credit=5 sub=3 (total=8)", creditUpdated, subUpdated, creditUpdated+subUpdated)
+	}
+	if !firstShared.Progress || firstShared.Items != 8 {
+		t.Fatalf("step 1 outcome = %+v, want progress=true items=8", firstShared)
+	}
+
+	secondShared, err := orgA.service.RunSharedMaintenanceStep(sharedBudget.Context(t.Context(), tenantA), tenantA, sharedBudget, featureA)
+	if err != nil {
+		t.Fatalf("run shared-budget billing step 2: %v", err)
+	}
+	if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM public.hosted_billing_events WHERE organization_id = $1 AND event_id LIKE 'evt_budget_sub_%' AND processed_at IS NOT NULL`, string(orgA.id)).Scan(&subUpdated); err != nil {
+		t.Fatalf("count subscription-updated billing events after step 2: %v", err)
+	}
+	if subUpdated != 6 {
+		t.Fatalf("step 2 subscription-updated billing events = %d, want 6", subUpdated)
+	}
+	if !secondShared.Progress || secondShared.Items != 3 {
+		t.Fatalf("step 2 outcome = %+v, want progress=true items=3", secondShared)
 	}
 }
 

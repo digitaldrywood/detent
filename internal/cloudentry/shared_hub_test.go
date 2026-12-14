@@ -568,8 +568,9 @@ func TestSharedHubSchedulerPagesWhileServingSlotsOccupied(t *testing.T) {
 		_ = lockTx.Rollback()
 		t.Fatalf("lock org_page_a project row: %v", err)
 	}
+	blockedDone := make(chan struct{})
+	var blockedRec *httptest.ResponseRecorder
 	var releaseLockOnce sync.Once
-	blockedDone := make(chan *httptest.ResponseRecorder, 1)
 	releaseLock := func() {
 		releaseLockOnce.Do(func() {
 			_ = lockTx.Rollback()
@@ -578,7 +579,8 @@ func TestSharedHubSchedulerPagesWhileServingSlotsOccupied(t *testing.T) {
 	}
 	t.Cleanup(releaseLock)
 	go func() {
-		blockedDone <- attachmentRequest(t, clientA, http.MethodPost, "/api/v2/organizations/org_page_a/projects/"+projectA+"/work-items", harness.JSONBody(t, map[string]any{
+		defer close(blockedDone)
+		blockedRec = attachmentRequest(t, clientA, http.MethodPost, "/api/v2/organizations/org_page_a/projects/"+projectA+"/work-items", harness.JSONBody(t, map[string]any{
 			"title":           "Hold runtime serving slot",
 			"body":            "Body",
 			"state":           "Backlog",
@@ -592,8 +594,8 @@ func TestSharedHubSchedulerPagesWhileServingSlotsOccupied(t *testing.T) {
 	defer cancelWaitLock()
 	testenv.WaitUntil(t, waitLockCtx, func() error {
 		select {
-		case rec := <-blockedDone:
-			t.Fatalf("org_page_a write did not block on project row lock: status=%d body=%s", rec.Code, rec.Body.String())
+		case <-blockedDone:
+			t.Fatalf("org_page_a write did not block on project row lock: status=%d body=%s", blockedRec.Code, blockedRec.Body.String())
 		default:
 		}
 		var waiting int
@@ -659,14 +661,22 @@ func TestSharedHubSchedulerPagesWhileServingSlotsOccupied(t *testing.T) {
 		t.Fatalf("org_page_b board items after maintenance = %d, want 1", projectedAfter)
 	}
 
+	// A real background internal service call across the shared Hub HTTP hop must preserve
+	// background admission on both the platform registry lookup and tenant runtime query.
+	orgB, err := service.registry.Organization(entryBackground(stepCtx), "org_page_b")
+	if err != nil {
+		t.Fatalf("lookup org_page_b under background admission: %v", err)
+	}
+	receiptStatus, receiptBody, err := service.serviceCall(entryBackground(stepCtx), orgB, "/internal/v1/github/receipt", struct{}{}, nil)
+	if err != nil || receiptStatus != http.StatusOK {
+		t.Fatalf("background internal service call while serving slots occupied: status=%d err=%v body=%s", receiptStatus, err, string(receiptBody))
+	}
+
 	releasePlatform()
-	releaseLockOnce.Do(func() {
-		_ = lockTx.Rollback()
-		rec := <-blockedDone
-		if rec.Code != http.StatusOK && rec.Code != http.StatusCreated {
-			t.Errorf("unblocked org_page_a write status = %d: %s", rec.Code, rec.Body.String())
-		}
-	})
+	releaseLock()
+	if blockedRec.Code != http.StatusOK && blockedRec.Code != http.StatusCreated {
+		t.Errorf("unblocked org_page_a write status = %d: %s", blockedRec.Code, blockedRec.Body.String())
+	}
 }
 
 func TestSharedHubAttachmentSweepBoundedWithCursor(t *testing.T) {
@@ -791,7 +801,7 @@ func TestSharedHubAttachmentSweepBoundedWithCursor(t *testing.T) {
 	if got := takeVisited(); len(got) > 2 || len(got) == 0 {
 		t.Fatalf("work-budgeted pass visited = %v, want 1..2 organizations", got)
 	}
-	if service.attachmentSweepCursor == "" && service.attachmentSweepState.organizationID == "" {
+	if service.attachmentSweepCursor == "" && service.attachmentSweepContinuations.len() == 0 && !service.attachmentSweepRoundIncomplete {
 		t.Fatal("expected continuation cursor or state after work-budgeted pass")
 	}
 
@@ -880,14 +890,16 @@ func TestSharedHubAttachmentSweepBoundedWithCursor(t *testing.T) {
 	objects.Mu.Unlock()
 
 	service.attachmentSweepCursor = ""
-	service.attachmentSweepState = attachmentSweepState{}
+	service.attachmentSweepContinuations.clear()
+	service.attachmentSweepRoundIncomplete = false
 	service.diffSweepCursor = ""
 	service.config.attachmentSweepMaxOrgs = 5
 	service.config.attachmentSweepWorkBudget = 4
 	advance(2 * time.Hour)
 	takeVisited()
 
-	// Tick 1 must stop within the per-tick budget (1 expired scan + 3 orphan objects = 4) and retain continuation state.
+	// Tick 1 must stop within the per-tick budget (1 expired scan + 3 orphan objects = 4),
+	// retain continuation state for org_sweep_01, and advance the cursor so org_sweep_02 gets the next turn.
 	service.sweepAttachments(t.Context())
 	deletedMu.Lock()
 	tick1Deleted := append([]string(nil), deletedInTick...)
@@ -896,17 +908,42 @@ func TestSharedHubAttachmentSweepBoundedWithCursor(t *testing.T) {
 	if len(tick1Deleted) == 0 || len(tick1Deleted) > 3 {
 		t.Fatalf("tick 1 deleted %d orphans (%v), want 1..3 within budget 4", len(tick1Deleted), tick1Deleted)
 	}
-	if service.attachmentSweepState.organizationID != "org_sweep_01" || service.attachmentSweepState.afterKey == "" {
-		t.Fatalf("tick 1 continuation state = %+v, want org_sweep_01 with non-empty afterKey", service.attachmentSweepState)
+	contA, okA := service.attachmentSweepContinuations.peek("org_sweep_01")
+	if !okA || contA.organizationID != "org_sweep_01" || contA.afterKey == "" {
+		t.Fatalf("tick 1 continuation state = %+v (ok=%v), want org_sweep_01 with non-empty afterKey", contA, okA)
+	}
+	if service.attachmentSweepCursor != "org_sweep_01" {
+		t.Fatalf("tick 1 cursor = %q, want org_sweep_01 to rotate tenant turns", service.attachmentSweepCursor)
 	}
 	if got := takeVisited(); !slices.Equal(got, []string{"org_sweep_01"}) {
 		t.Fatalf("tick 1 visited = %v, want [org_sweep_01]", got)
 	}
 
+	// Tick 2 must give org_sweep_02 a turn and delete its expired objects while org_sweep_01 still has pages pending.
+	service.sweepAttachments(t.Context())
+	deletedMu.Lock()
+	tick2Deleted := append([]string(nil), deletedInTick...)
+	deletedInTick = nil
+	deletedMu.Unlock()
+	if len(tick2Deleted) != 2 {
+		t.Fatalf("tick 2 deleted %d objects (%v), want 2 for org_sweep_02 while org_sweep_01 has pages pending", len(tick2Deleted), tick2Deleted)
+	}
+	for _, key := range tick2Deleted {
+		if !strings.Contains(key, "org_sweep_02") {
+			t.Fatalf("tick 2 deleted %q, want org_sweep_02 object", key)
+		}
+	}
+	if _, stillPendingA := service.attachmentSweepContinuations.peek("org_sweep_01"); !stillPendingA {
+		t.Fatal("org_sweep_01 continuation was lost while org_sweep_02 took its turn")
+	}
+	if got := takeVisited(); len(got) == 0 || got[0] != "org_sweep_02" {
+		t.Fatalf("tick 2 visited = %v, want org_sweep_02 first", got)
+	}
+
 	// Continue ticking until the sweep finishes all organizations and resets its cursors.
-	totalDeleted := len(tick1Deleted)
-	for tick := 2; tick <= 25; tick++ {
-		if service.attachmentSweepCursor == "" && service.attachmentSweepState.organizationID == "" {
+	totalDeleted := len(tick1Deleted) + len(tick2Deleted)
+	for tick := 3; tick <= 40; tick++ {
+		if service.attachmentSweepCursor == "" && service.attachmentSweepContinuations.len() == 0 && !service.attachmentSweepRoundIncomplete {
 			break
 		}
 		service.sweepAttachments(t.Context())
@@ -919,8 +956,8 @@ func TestSharedHubAttachmentSweepBoundedWithCursor(t *testing.T) {
 		}
 		totalDeleted += n
 	}
-	if service.attachmentSweepCursor != "" || service.attachmentSweepState.organizationID != "" {
-		t.Fatalf("sweep did not complete within bounded ticks: cursor=%q state=%+v", service.attachmentSweepCursor, service.attachmentSweepState)
+	if service.attachmentSweepCursor != "" || service.attachmentSweepContinuations.len() != 0 || service.attachmentSweepRoundIncomplete {
+		t.Fatalf("sweep did not complete within bounded ticks: cursor=%q continuations=%d incomplete=%v", service.attachmentSweepCursor, service.attachmentSweepContinuations.len(), service.attachmentSweepRoundIncomplete)
 	}
 	if totalDeleted != 10 {
 		t.Fatalf("total deleted orphans = %d, want 10", totalDeleted)
@@ -937,8 +974,8 @@ func TestSharedHubAttachmentSweepBoundedWithCursor(t *testing.T) {
 	}
 
 	// Verify that when a tenant leaves the ready set while holding continuation state
-	// at the end of the page, an empty terminal page clears the obsolete continuation
-	// and the next sweep revisits earlier ready tenants.
+	// at the end of the page, completing the next round clears the obsolete continuation
+	// and revisits earlier ready tenants.
 	if _, err := service.registry.store.db.ExecContext(t.Context(), `UPDATE platform.organizations SET state='failed' WHERE id IN ('org_sweep_03','org_sweep_04','org_sweep_05')`); err != nil {
 		t.Fatal(err)
 	}
@@ -949,33 +986,36 @@ func TestSharedHubAttachmentSweepBoundedWithCursor(t *testing.T) {
 	}
 	objects.Mu.Unlock()
 	service.attachmentSweepCursor = ""
-	service.attachmentSweepState = attachmentSweepState{}
+	service.attachmentSweepContinuations.clear()
+	service.attachmentSweepRoundIncomplete = false
 	service.diffSweepCursor = ""
 	service.config.attachmentSweepMaxOrgs = 5
 	service.config.attachmentSweepWorkBudget = 6
 	advance(2 * time.Hour)
 	takeVisited()
 
-	// Tick 1 finishes org_sweep_01 (cursor=org_sweep_01) and pauses mid-sweep on org_sweep_02.
+	// Tick 1 finishes org_sweep_01 and pauses mid-sweep on org_sweep_02 (cursor=org_sweep_02).
 	service.sweepAttachments(t.Context())
-	if service.attachmentSweepCursor != "org_sweep_01" || service.attachmentSweepState.organizationID != "org_sweep_02" {
-		t.Fatalf("after partial sweep on org_sweep_02: cursor=%q state=%+v, want cursor=org_sweep_01 state.org=org_sweep_02", service.attachmentSweepCursor, service.attachmentSweepState)
+	if _, ok := service.attachmentSweepContinuations.peek("org_sweep_02"); service.attachmentSweepCursor != "org_sweep_02" || !ok {
+		t.Fatalf("after partial sweep on org_sweep_02: cursor=%q has_continuation=%v, want cursor=org_sweep_02 has_continuation=true", service.attachmentSweepCursor, ok)
 	}
 	// org_sweep_02 leaves the ready set with no ready tenant after org_sweep_01.
 	if _, err := service.registry.store.db.ExecContext(t.Context(), `UPDATE platform.organizations SET state='failed' WHERE id='org_sweep_02'`); err != nil {
 		t.Fatal(err)
 	}
 	takeVisited()
-	// Tick 2 observes an empty terminal page, clears the obsolete continuation, and resets the cursor.
+	// Tick 2 observes an empty terminal page and wraps the cursor to start the next round.
 	service.sweepAttachments(t.Context())
-	if service.attachmentSweepCursor != "" || service.attachmentSweepState.organizationID != "" {
-		t.Fatalf("after empty terminal page: cursor=%q state=%+v, want both cleared", service.attachmentSweepCursor, service.attachmentSweepState)
+	if service.attachmentSweepCursor != "" {
+		t.Fatalf("after empty terminal page: cursor=%q, want empty", service.attachmentSweepCursor)
 	}
-	// Advancing past the hourly interval revisits org_sweep_01 on the next sweep.
-	advance(2 * time.Hour)
+	// Tick 3 completes the clean round over org_sweep_01 and clears the obsolete org_sweep_02 continuation.
 	service.sweepAttachments(t.Context())
+	if service.attachmentSweepCursor != "" || service.attachmentSweepContinuations.len() != 0 || service.attachmentSweepRoundIncomplete {
+		t.Fatalf("after clean round: cursor=%q continuations=%d incomplete=%v, want all cleared", service.attachmentSweepCursor, service.attachmentSweepContinuations.len(), service.attachmentSweepRoundIncomplete)
+	}
 	if got := takeVisited(); !slices.Equal(got, []string{"org_sweep_01"}) {
-		t.Fatalf("next sweep after empty terminal page visited = %v, want [org_sweep_01]", got)
+		t.Fatalf("clean round visited = %v, want [org_sweep_01]", got)
 	}
 }
 

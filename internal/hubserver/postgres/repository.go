@@ -251,6 +251,9 @@ func (r *Repository) transactionIsolation(ctx context.Context, organization trac
 		}
 		return run(request.session)
 	}
+	if workload == corestore.Serving {
+		workload = corestore.WorkloadOr(ctx, workload)
+	}
 	finishAdmission := transactionSpan(ctx, "pg_admission")
 	release, err := r.acquire(ctx, organization, workload)
 	finishAdmission()

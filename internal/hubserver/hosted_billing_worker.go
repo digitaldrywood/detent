@@ -144,9 +144,15 @@ func (w *hostedBillingWorker) reconcileScheduled(ctx context.Context, limit int)
 	if cfg == nil {
 		return hubmaintenance.Outcome{}, nil
 	}
-	var through int64
-	var unprocessedEventIDs []string
-	type pendingEvent struct{ id, kind string }
+	type unprocessedEvent struct {
+		id       string
+		sequence int64
+	}
+	type pendingEvent struct {
+		id, kind string
+		sequence int64
+	}
+	var unprocessedEvents []unprocessedEvent
 	var events []pendingEvent
 	var reconciledAt *time.Time
 
@@ -156,18 +162,14 @@ func (w *hostedBillingWorker) reconcileScheduled(ctx context.Context, limit int)
 			return err
 		}
 		for _, row := range unprocessed {
-			through = row.Sequence
-			unprocessedEventIDs = append(unprocessedEventIDs, row.ID)
+			unprocessedEvents = append(unprocessedEvents, unprocessedEvent{id: row.ID, sequence: row.Sequence})
 		}
 		pending, err := reader.PendingBillingEvents(ctx, limit)
 		if err != nil {
 			return err
 		}
 		for _, row := range pending {
-			if row.Sequence > through {
-				through = row.Sequence
-			}
-			events = append(events, pendingEvent{id: row.ID, kind: row.Type})
+			events = append(events, pendingEvent{id: row.ID, kind: row.Type, sequence: row.Sequence})
 		}
 		account, err := reader.BillingAccount(ctx)
 		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
@@ -181,6 +183,7 @@ func (w *hostedBillingWorker) reconcileScheduled(ctx context.Context, limit int)
 		return hubmaintenance.Outcome{}, err
 	}
 
+	var through int64
 	items := 0
 	var creditErr error
 	for _, event := range events {
@@ -192,25 +195,39 @@ func (w *hostedBillingWorker) reconcileScheduled(ctx context.Context, limit int)
 			continue
 		}
 		if err := hubapi.FromFeatureError(s.database.plansService().WriteBillingTenant(ctx, func(writer tenantstore.Writer) error { return writer.SetBillingEventCreditProcessed(ctx, event.id) })); err != nil {
-			return hubmaintenance.Outcome{Progress: items > 0, Items: min(items, limit)}, errors.Join(creditErr, err)
+			return hubmaintenance.Outcome{Progress: items > 0, Items: items}, errors.Join(creditErr, err)
+		}
+		if event.sequence > through {
+			through = event.sequence
 		}
 		items++
 	}
 	now := s.config.Clock().UTC()
-	reconcileDue := len(unprocessedEventIDs) > 0 || reconciledAt == nil || now.Sub(*reconciledAt) >= time.Duration(cfg.ReconcileSeconds)*time.Second
+	remaining := limit - items
+	reconcileDue := len(unprocessedEvents) > 0 || reconciledAt == nil || now.Sub(*reconciledAt) >= time.Duration(cfg.ReconcileSeconds)*time.Second
 	if reconcileDue || items > 0 {
 		creditErr = errors.Join(creditErr, w.autoFund(ctx))
 	}
 	var subErr error
-	if reconcileDue {
-		reconciled, err := w.reconcileSubscriptionState(ctx, through, unprocessedEventIDs)
+	if reconcileDue && remaining > 0 {
+		batch := unprocessedEvents
+		if len(batch) > remaining {
+			batch = batch[:remaining]
+		}
+		selectedIDs := make([]string, 0, len(batch))
+		for _, event := range batch {
+			if event.sequence > through {
+				through = event.sequence
+			}
+			selectedIDs = append(selectedIDs, event.id)
+		}
+		reconciled, err := w.reconcileSubscriptionState(ctx, through, selectedIDs)
 		subErr = err
 		if reconciled {
-			items += max(1, len(unprocessedEventIDs))
+			items += max(1, len(selectedIDs))
 		}
 	}
-	counted := min(items, limit)
-	return hubmaintenance.Outcome{Progress: counted > 0, Items: counted}, errors.Join(creditErr, subErr)
+	return hubmaintenance.Outcome{Progress: items > 0, Items: items}, errors.Join(creditErr, subErr)
 }
 
 func (w *hostedBillingWorker) reconcileSubscription(ctx context.Context, through int64, unprocessedEventIDs []string) error {

@@ -1,6 +1,7 @@
 package cloudentry
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -583,10 +584,80 @@ func (s *Service) attachmentSweepBudgets() (maxOrgs, workBudget int) {
 	return maxOrgs, workBudget
 }
 
+const attachmentSweepContinuationLimit = 64
+
 type attachmentSweepState struct {
 	organizationID string
 	namespaceIndex int
 	afterKey       string
+}
+
+type attachmentSweepContinuations struct {
+	order   list.List
+	entries map[string]*list.Element
+}
+
+func (c *attachmentSweepContinuations) take(organizationID string) attachmentSweepState {
+	if c.entries == nil {
+		return attachmentSweepState{}
+	}
+	elem, ok := c.entries[organizationID]
+	if !ok {
+		return attachmentSweepState{}
+	}
+	c.order.Remove(elem)
+	delete(c.entries, organizationID)
+	state, ok := elem.Value.(attachmentSweepState)
+	if !ok {
+		return attachmentSweepState{}
+	}
+	return state
+}
+
+func (c *attachmentSweepContinuations) save(state attachmentSweepState) {
+	if state.organizationID == "" {
+		return
+	}
+	if c.entries == nil {
+		c.entries = make(map[string]*list.Element)
+	}
+	if elem, ok := c.entries[state.organizationID]; ok {
+		elem.Value = state
+		c.order.MoveToBack(elem)
+		return
+	}
+	for len(c.entries) >= attachmentSweepContinuationLimit {
+		oldest := c.order.Front()
+		if oldest == nil {
+			break
+		}
+		c.order.Remove(oldest)
+		if evicted, ok := oldest.Value.(attachmentSweepState); ok {
+			delete(c.entries, evicted.organizationID)
+		}
+	}
+	c.entries[state.organizationID] = c.order.PushBack(state)
+}
+
+func (c *attachmentSweepContinuations) peek(organizationID string) (attachmentSweepState, bool) {
+	if c.entries == nil {
+		return attachmentSweepState{}, false
+	}
+	elem, ok := c.entries[organizationID]
+	if !ok {
+		return attachmentSweepState{}, false
+	}
+	state, ok := elem.Value.(attachmentSweepState)
+	return state, ok
+}
+
+func (c *attachmentSweepContinuations) clear() {
+	c.order.Init()
+	clear(c.entries)
+}
+
+func (c *attachmentSweepContinuations) len() int {
+	return len(c.entries)
 }
 
 var attachmentOrphanNamespaces = []struct{ prefix, endpoint string }{
@@ -599,7 +670,7 @@ func (s *Service) sweepAttachments(ctx context.Context) {
 	if s.attachments == nil && s.config.ArchiveCredentials == nil {
 		return
 	}
-	if s.attachmentSweepCursor == "" && s.attachmentSweepState.organizationID == "" && s.config.Now().Before(s.attachmentSweepAt) {
+	if s.attachmentSweepCursor == "" && !s.attachmentSweepRoundIncomplete && s.attachmentSweepContinuations.len() == 0 && s.config.Now().Before(s.attachmentSweepAt) {
 		return
 	}
 	maxOrgs, workBudget := s.attachmentSweepBudgets()
@@ -615,39 +686,39 @@ func (s *Service) sweepAttachments(ctx context.Context) {
 	}
 	remaining := workBudget
 	completedAll := true
-	if len(page) == 0 {
-		s.attachmentSweepState = attachmentSweepState{}
-	}
 	for _, organization := range page {
 		if ctx.Err() != nil || remaining <= 0 {
 			completedAll = false
 			break
 		}
-		if s.attachmentSweepState.organizationID != "" && s.attachmentSweepState.organizationID != organization.ID {
-			s.attachmentSweepState = attachmentSweepState{}
-		}
-		used, nextState, done, err := s.sweepOrganizationAttachmentsBudgeted(ctx, organization, remaining, s.attachmentSweepState)
+		state := s.attachmentSweepContinuations.take(organization.ID)
+		used, nextState, done, err := s.sweepOrganizationAttachmentsBudgeted(ctx, organization, remaining, state)
 		remaining -= max(1, used)
 		if err != nil {
 			if ctx.Err() != nil {
+				s.attachmentSweepContinuations.save(state)
 				completedAll = false
 				break
 			}
 			s.config.Logger.Warn("attachment retention failed", "organization", organization.ID)
-			s.attachmentSweepState = attachmentSweepState{}
 			s.attachmentSweepCursor = organization.ID
 			continue
 		}
+		s.attachmentSweepCursor = organization.ID
 		if !done {
-			s.attachmentSweepState = nextState
+			s.attachmentSweepContinuations.save(nextState)
+			s.attachmentSweepRoundIncomplete = true
 			completedAll = false
 			break
 		}
-		s.attachmentSweepState = attachmentSweepState{}
-		s.attachmentSweepCursor = organization.ID
 	}
-	if completedAll && !hasMore && s.attachmentSweepState.organizationID == "" {
+	if completedAll && !hasMore {
 		s.attachmentSweepCursor = ""
+		if s.attachmentSweepRoundIncomplete {
+			s.attachmentSweepRoundIncomplete = false
+			return
+		}
+		s.attachmentSweepContinuations.clear()
 		s.attachmentSweepAt = s.config.Now().Add(time.Hour)
 	}
 }

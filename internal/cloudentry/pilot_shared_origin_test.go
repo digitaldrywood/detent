@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,13 +19,11 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/url"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -34,11 +31,13 @@ import (
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/billing"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
-	"github.com/digitaldrywood/detent/internal/cloudentry/socket"
 	"github.com/digitaldrywood/detent/internal/hubmaintenance"
+	"github.com/digitaldrywood/detent/internal/hubsecrets"
 	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/isolation"
+	"github.com/digitaldrywood/detent/internal/pgtransport"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/testenv"
@@ -80,205 +79,114 @@ type runnerV0172Heartbeat struct {
 	Architecture     string            `json:"architecture"`
 }
 
-type pilotTenantLauncher struct {
-	configureDatabase func(*hubserver.Config)
-	provider          *fakeProvider
-	billing           billing.Provider
-	version           string
-	mu                sync.Mutex
-	running           map[string]func()
-	services          map[string]*hubserver.Service
-	transports        map[string]*http.Transport
-	useUnix           bool
-	specs             map[string]TenantSpec
-	starts            int
-}
-
 func pilotAdminToken(organization string) string {
 	return "detent_pilot_admin_" + organization + "_0123456789abcdef"
 }
 
-func (l *pilotTenantLauncher) Start(_ context.Context, spec TenantSpec) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if _, ok := l.running[spec.Organization.ID]; ok {
-		return nil
-	}
-	public, err := cloudassert.ParsePublicKey(spec.PublicKey)
-	if err != nil {
-		return err
-	}
-	content := &conversationArchiveFixture{}
-	config := hubserver.Config{
-		Version:           l.version,
-		InitialAdminToken: []byte(pilotAdminToken(spec.Organization.ID)), Logger: slog.New(slog.DiscardHandler),
-		Content: content.HandleContent,
-		Hosted: &hostedplans.HostedConfig{
-			OrganizationID: spec.Organization.ID, WorkOSOrganizationID: spec.Organization.ProviderID, PublicURL: spec.PublicURL, Provider: l.provider,
-			StaffEmails: []string{"staff@example.test"}, Plans: pilotPlans(),
-			EntitlementAdministrator: "pilot-operator", EntitlementAdminToken: []byte(pilotOperatorToken),
-			SharedEntry: &hostedplans.HostedSharedEntry{ArchiveContents: content, Issuer: spec.Issuer, PublicKeys: []ed25519.PublicKey{public}, Generation: spec.Organization.Generation},
+type sharedOriginPilot struct {
+	service     *Service
+	provider    *fakeProvider
+	billing     billing.Provider
+	versionMu   sync.RWMutex
+	version     string
+	runtimeConn pgtransport.Connection
+	keys        *hubsecrets.Keyring
+	server      *httptest.Server
+	ingress     net.Listener
+	serveDone   chan error
+	serveStop   context.CancelFunc
+	handler     *swappableHandler
+	base        string
+	state       string
+	roots       [2]string
+	key         ed25519.PrivateKey
+	client      fs.FS
+	configure   []func(*Config)
+}
+
+func (p *sharedOriginPilot) setVersion(version string) {
+	p.versionMu.Lock()
+	p.version = version
+	p.versionMu.Unlock()
+}
+
+func (p *sharedOriginPilot) currentVersion() string {
+	p.versionMu.RLock()
+	defer p.versionMu.RUnlock()
+	return p.version
+}
+
+func (p *sharedOriginPilot) sharedHubConfig() *SharedHubConfig {
+	return &SharedHubConfig{
+		runMaintenance: func(_ *hubmaintenance.Scheduler, ctx context.Context, _ func(error)) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+		Postgres: postgres.Config{
+			Connection: p.runtimeConn,
+			Pool:       postgres.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1},
+		},
+		Configure: func(spec TenantSpec) ([]byte, error) {
+			return []byte(spec.Organization.ID), nil
+		},
+		TenantConfig: func(_ []byte, spec TenantSpec) (hubserver.Config, error) {
+			public, err := cloudassert.ParsePublicKey(spec.PublicKey)
+			if err != nil {
+				return hubserver.Config{}, err
+			}
+			cfg := hubserver.Config{
+				Version:           p.currentVersion(),
+				InitialAdminToken: []byte(pilotAdminToken(spec.Organization.ID)),
+				SecretKeys:        p.keys,
+				Logger:            slog.New(slog.DiscardHandler),
+				Content:           spec.Content,
+				RunDetails:        spec.RunDetails,
+				Icons:             spec.Icons,
+				ArchiveReader:     spec.ReadArchive,
+				Hosted: &hostedplans.HostedConfig{
+					OrganizationID:           spec.Organization.ID,
+					WorkOSOrganizationID:     spec.Organization.ProviderID,
+					PublicURL:                spec.PublicURL,
+					Provider:                 p.provider,
+					StaffEmails:              []string{"staff@example.test"},
+					Plans:                    pilotPlans(),
+					EntitlementAdministrator: "pilot-operator",
+					EntitlementAdminToken:    []byte(pilotOperatorToken),
+					SharedEntry: &hostedplans.HostedSharedEntry{
+						ArchiveContents: spec.ArchiveContents,
+						Content:         spec.Content,
+						RunDetails:      spec.RunDetails,
+						Icons:           spec.Icons,
+						ReadArchive:     spec.ReadArchive,
+						Issuer:          spec.Issuer,
+						PublicKeys:      []ed25519.PublicKey{public},
+						Generation:      spec.Organization.Generation,
+						ResolveKey:      spec.ResolveKey,
+					},
+				},
+			}
+			if p.billing != nil {
+				cfg.Conversation = &hubserver.ConversationConfig{Enabled: true}
+				plans := pilotPlans()
+				cfg.Hosted.Billing = &hostedplans.HostedBillingConfig{
+					Mode:                  "test",
+					AccountID:             "acct_fixture",
+					CustomerID:            "cus_fixture_" + spec.Organization.ID,
+					PortalConfigurationID: "bpc_fixture",
+					WebhookSecret:         []byte("whsec_fixture_e2e_secret_value"),
+					GraceSeconds:          3600,
+					ReconcileSeconds:      60,
+					Provider:              p.billing,
+					Prices:                []hostedplans.HostedBillingPrice{{PriceID: "price_fixture_plus", Label: "Pilot plus", Plan: plans.Plans[len(plans.Plans)-1].PlanReference}},
+				}
+			}
+			return cfg, nil
 		},
 	}
-	if l.billing != nil {
-		config.Conversation = &hubserver.ConversationConfig{Enabled: true}
-		plans := pilotPlans()
-		config.Hosted.Billing = &hostedplans.HostedBillingConfig{Mode: "test", AccountID: "acct_fixture", CustomerID: "cus_fixture_" + spec.Organization.ID, PortalConfigurationID: "bpc_fixture", WebhookSecret: []byte("whsec_fixture_e2e_secret_value"), GraceSeconds: 3600, ReconcileSeconds: 60, Provider: l.billing,
-			Prices: []hostedplans.HostedBillingPrice{{PriceID: "price_fixture_plus", Label: "Pilot plus", Plan: plans.Plans[len(plans.Plans)-1].PlanReference}}}
-	}
-	l.configureDatabase(&config)
-	if l.useUnix {
-		config.ListenAddress = "unix:" + spec.Socket
-	}
-	service, err := hubserver.Open(context.Background(), config)
-	if err != nil {
-		return err
-	}
-	if l.services == nil {
-		l.services = make(map[string]*hubserver.Service)
-	}
-	l.services[spec.Organization.ID] = service
-	if l.useUnix {
-		var listener *net.UnixListener
-		err := pilotSocketPath(spec.Socket, func(path string) error {
-			var err error
-			listener, err = net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
-			return err
-		})
-		if err != nil {
-			return errors.Join(err, service.Close())
-		}
-		listener.SetUnlinkOnClose(false)
-		transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			if err := socket.Verify(spec.Socket); err != nil {
-				return nil, err
-			}
-			var connection net.Conn
-			err := pilotSocketPath(spec.Socket, func(path string) error {
-				var dialer net.Dialer
-				var err error
-				connection, err = dialer.DialContext(ctx, "unix", path)
-				return err
-			})
-			return connection, err
-		}}
-		l.transports[spec.Organization.ID] = transport
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			_ = service.Serve(listener)
-		}()
-		l.starts++
-		l.specs[spec.Organization.ID] = spec
-		l.running[spec.Organization.ID] = func() {
-			transport.CloseIdleConnections()
-			_ = service.Close()
-			_ = listener.Close()
-			<-done
-			_ = os.Remove(spec.Socket)
-		}
-		return nil
-	}
-	server := httptest.NewServer(service.Handler())
-	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		var dialer net.Dialer
-		return dialer.DialContext(ctx, "tcp", server.Listener.Addr().String())
-	}}
-	l.starts++
-	l.specs[spec.Organization.ID] = spec
-	l.transports[spec.Organization.ID] = transport
-	//nolint:contextcheck // The fixture server and service expose context-free close methods.
-	l.running[spec.Organization.ID] = func() {
-		transport.CloseIdleConnections()
-		server.CloseClientConnections()
-		server.Close()
-		_ = service.Close()
-	}
-	return nil
-}
-
-func (l *pilotTenantLauncher) transport(organization Organization) (http.RoundTripper, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	transport := l.transports[organization.ID]
-	if transport == nil {
-		return nil, fmt.Errorf("tenant fixture %s is not running", organization.ID)
-	}
-	return transport, nil
-}
-
-func (l *pilotTenantLauncher) WaitReady(ctx context.Context, id string) error {
-	l.mu.Lock()
-	spec, ok := l.specs[id]
-	running := l.running[id] != nil
-	l.mu.Unlock()
-	if !running || !ok || spec.Check == nil {
-		return fmt.Errorf("tenant fixture %s is not running", id)
-	}
-	for {
-		if err := spec.Check(ctx); err == nil {
-			return nil
-		}
-		timer := time.NewTimer(tenantProbeInterval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
-}
-
-func (l *pilotTenantLauncher) Stop(id string) error {
-	l.mu.Lock()
-	stop, ok := l.running[id]
-	delete(l.running, id)
-	delete(l.services, id)
-	delete(l.transports, id)
-	l.mu.Unlock()
-	if ok {
-		stop()
-	}
-	return nil
-}
-
-func (*pilotTenantLauncher) Failure(string) error { return nil }
-
-func (l *pilotTenantLauncher) Close() error {
-	l.mu.Lock()
-	ids := make([]string, 0, len(l.running))
-	for id := range l.running {
-		ids = append(ids, id)
-	}
-	l.mu.Unlock()
-	for _, id := range ids {
-		_ = l.Stop(id)
-	}
-	return nil
-}
-
-type sharedOriginPilot struct {
-	service   *Service
-	provider  *fakeProvider
-	launcher  *pilotTenantLauncher
-	server    *httptest.Server
-	ingress   net.Listener
-	serveDone chan error
-	serveStop context.CancelFunc
-	handler   *swappableHandler
-	base      string
-	state     string
-	roots     [2]string
-	key       ed25519.PrivateKey
-	client    fs.FS
-	configure []func(*Config)
 }
 
 func (p *sharedOriginPilot) restartWithQueuedRunnerRequests(t *testing.T, organization pilotOrganization, runner pilotRunner, claim tracker.NativeClaim, expectedLease tracker.NativeLease) {
 	t.Helper()
-	if !p.launcher.useUnix {
-		t.Fatal("rollout route test requires a real tenant Unix socket")
-	}
 	file, err := p.server.Listener.(*net.TCPListener).File()
 	if err != nil {
 		t.Fatal(err)
@@ -382,7 +290,7 @@ func (p *sharedOriginPilot) restartWithQueuedRunnerRequests(t *testing.T, organi
 		}
 	}
 
-	p.launcher.version = "v0.173.0"
+	p.setVersion("v0.173.0")
 	p.open(t, 2, 1)
 	p.startServing(t, listener)
 	for range calls {
@@ -475,34 +383,28 @@ func newSharedOriginPilot(t *testing.T, maxTenants, retryLimit int) *sharedOrigi
 	return newSharedOriginPilotWith(t, maxTenants, retryLimit, fstest.MapFS{}, nil)
 }
 
-func pilotSocketRoot(t *testing.T, root string) string {
-	t.Helper()
-	path := filepath.Join(root, "s")
-	if runtime.GOOS == "linux" {
-		directory, err := os.Open(root)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			if err := directory.Close(); err != nil {
-				t.Error(err)
-			}
-		})
-		path = fmt.Sprintf("/proc/self/fd/%d/s", directory.Fd())
-	}
-	return path
-}
-
 func newSharedOriginPilotWith(t *testing.T, maxTenants, retryLimit int, client fs.FS, billingProvider billing.Provider, configure ...func(*Config)) *sharedOriginPilot {
 	t.Helper()
 	seed := make([]byte, ed25519.SeedSize)
 	seed[2] = 9
 	root := shortTempDir(t)
-	p := &sharedOriginPilot{provider: newFakeProvider(), state: t.TempDir(), roots: [2]string{filepath.Join(root, "t"), pilotSocketRoot(t, root)}, key: ed25519.NewKeyFromSeed(seed), handler: &swappableHandler{}, client: client, configure: append([]func(*Config){entryPostgresConfig(t)}, configure...)}
+	admin := requiredSharedPostgresDatabase(t)
+	runtimeConn := createPostgresRoleConnection(t, admin, postgres.RuntimeRoleName)
+	p := &sharedOriginPilot{
+		provider:    newFakeProvider(),
+		billing:     billingProvider,
+		runtimeConn: runtimeConn,
+		keys:        sharedHubTestKeyring(t),
+		state:       t.TempDir(),
+		roots:       [2]string{filepath.Join(root, "t"), filepath.Join(root, "s")},
+		key:         ed25519.NewKeyFromSeed(seed),
+		handler:     &swappableHandler{},
+		client:      client,
+		configure:   append([]func(*Config){entryPostgresStorageConfig(t, true, admin)}, configure...),
+	}
 	for _, user := range []string{"member", "eve", "fay", "gus"} {
 		p.provider.Users["user_"+user] = user + "@example.test"
 	}
-	p.launcher = &pilotTenantLauncher{configureDatabase: configurePostgresTenants(t, make(map[string]*sql.DB)), provider: p.provider, billing: billingProvider, running: map[string]func(){}, transports: map[string]*http.Transport{}, useUnix: true, specs: map[string]TenantSpec{}}
 	p.server = httptest.NewUnstartedServer(p.handler)
 	p.base = "http://" + p.server.Listener.Addr().String()
 	p.open(t, maxTenants, retryLimit)
@@ -513,11 +415,21 @@ func newSharedOriginPilotWith(t *testing.T, maxTenants, retryLimit int, client f
 
 func (p *sharedOriginPilot) open(t *testing.T, maxTenants, retryLimit int) {
 	t.Helper()
-	allocation := &AllocationConfig{TenantRoot: p.roots[0], SocketRoot: p.roots[1], MaxConcurrent: 2, RetryLimit: retryLimit, Launcher: p.launcher, EntitlementAdminToken: []byte(pilotOperatorToken)}
-	config := Config{Platform: PlatformConfig{BootstrapAdminEmail: "bootstrap@example.test"}, PublicURL: p.base, ListenAddress: "127.0.0.1:0", Issuer: "entry", SigningKey: p.key, Provider: p.provider,
-		StaffEmails: []string{"staff@example.test", "ops@example.test"}, EntitlementAdministrators: []string{"staff@example.test"}, StateDir: p.state, Logger: slog.New(slog.DiscardHandler), ClientFS: p.client, Allocation: allocation}
-	if !p.launcher.useUnix || len(filepath.Join(p.roots[1], "org_"+strings.Repeat("f", 20)+".sock")) >= len(syscall.RawSockaddrUnix{}.Path) {
-		config.Transport = p.launcher.transport
+	allocation := &AllocationConfig{MaxConcurrent: 2, RetryLimit: retryLimit, EntitlementAdminToken: []byte(pilotOperatorToken)}
+	config := Config{
+		Platform:                  PlatformConfig{BootstrapAdminEmail: "bootstrap@example.test"},
+		PublicURL:                 p.base,
+		ListenAddress:             "127.0.0.1:0",
+		Issuer:                    "entry",
+		SigningKey:                p.key,
+		Provider:                  p.provider,
+		StaffEmails:               []string{"staff@example.test", "ops@example.test"},
+		EntitlementAdministrators: []string{"staff@example.test"},
+		StateDir:                  p.state,
+		Logger:                    slog.New(slog.DiscardHandler),
+		ClientFS:                  p.client,
+		Allocation:                allocation,
+		SharedHub:                 p.sharedHubConfig(),
 	}
 	for _, configure := range p.configure {
 		configure(&config)
@@ -543,6 +455,9 @@ func (p *sharedOriginPilot) waitState(t *testing.T, id string, states ...string)
 				if organization.State == state {
 					return nil
 				}
+			}
+			if organization.State == "failed" {
+				t.Fatalf("organization %s failed unexpectedly: %+v", id, organization)
 			}
 		}
 		return fmt.Errorf("organization %s = %+v, want %v (%v)", id, organization, states, err)
@@ -819,7 +734,7 @@ func (b *pilotBrowser) stream(t *testing.T, path string) pilotStream {
 func TestSharedOriginPilotAcceptance(t *testing.T) {
 	t.Parallel()
 	p := newSharedOriginPilot(t, 2, 1)
-	p.launcher.version = "v0.172.12"
+	p.setVersion("v0.172.12")
 	origin, err := url.Parse(p.base)
 	if err != nil {
 		t.Fatal(err)
@@ -857,9 +772,8 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 			t.Fatalf("organizations are not separate: %+v %+v creates=%d", readyAlpha, readyBeta, p.provider.Creates)
 		}
 		for _, organization := range []Organization{readyAlpha, readyBeta} {
-			spec := p.launcher.specs[organization.ID]
-			if spec.PublicURL != p.base || !strings.HasPrefix(organization.Endpoint, "unix:") || spec.Directory == "" {
-				t.Fatalf("tenant %s is not private behind the shared origin: %+v", organization.ID, spec)
+			if p.service.sharedHub == nil || !organization.Managed || organization.State != "ready" {
+				t.Fatalf("tenant %s is not served behind the shared origin: %+v", organization.ID, organization)
 			}
 		}
 		pilotStatus(t, "member organization sign-in", member.login("/organizations/"+alpha.id+"/organization", "user_member:porg_"+alpha.id), http.StatusSeeOther)
@@ -1087,19 +1001,26 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, test := range []struct{ self, other pilotOrganization }{{alpha, beta}, {beta, alpha}} {
-			p.launcher.mu.Lock()
-			service := p.launcher.services[test.self.id]
-			p.launcher.mu.Unlock()
-			tenant := hubmaintenance.Tenant{Organization: test.self.id, Generation: 1}
+			org, err := p.service.registry.Organization(t.Context(), test.self.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			served, err := p.service.sharedHub.acquireTenant(t.Context(), org)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tenant := hubmaintenance.Tenant{Organization: test.self.id, Generation: org.Generation}
 			var after tracker.NativeWorkItemID
 			for range 8 {
 				ctx := (hubmaintenance.Budget{Items: hubmaintenance.ItemLimit, Bytes: hubserver.BoardMaintenanceBytes}).Context(t.Context(), tenant)
-				next, _, err := service.MaintainBoardRecord(ctx, tracker.OrganizationID(test.self.id), after)
+				next, _, err := served.service.MaintainBoardRecord(ctx, tracker.OrganizationID(test.self.id), after)
 				if err != nil {
+					p.service.sharedHub.release(t.Context(), served)
 					t.Fatal(err)
 				}
 				after = next
 			}
+			p.service.sharedHub.release(t.Context(), served)
 			var result struct {
 				Items []tracker.NativeIssue `json:"items"`
 			}
@@ -1316,14 +1237,17 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 		pilotRecord(t, "sign_out", map[string]any{"signed_out_browser_status": http.StatusSeeOther, "other_browser_status": http.StatusOK})
 	})
 
-	pilotStage(t, "entry restart relaunches tenants and keeps sessions", func() {
-		starts := p.launcher.starts
+	pilotStage(t, "entry restart preserves shared Hub serving and keeps sessions", func() {
+		previousHub := p.service.sharedHub
 		p.stopServing(t)
 		if err := p.service.Close(); err != nil {
 			t.Fatal(err)
 		}
 		p.open(t, 2, 1)
 		p.startServing(t, p.ingress)
+		if p.service.sharedHub == nil || p.service.sharedHub == previousHub {
+			t.Fatal("restart did not open a new shared Hub runtime")
+		}
 		for _, tenant := range []struct {
 			name    string
 			org     pilotOrganization
@@ -1337,10 +1261,7 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 				return fmt.Errorf("%s after restart = %d: %.200s", tenant.name, response.status, response.body)
 			})
 		}
-		if p.launcher.starts <= starts {
-			t.Fatalf("restart did not relaunch tenants: %d -> %d", starts, p.launcher.starts)
-		}
-		pilotRecord(t, "restart", map[string]any{"tenant_starts_before": starts, "tenant_starts_after": p.launcher.starts, "sessions_survived": true})
+		pilotRecord(t, "restart", map[string]any{"shared_hub_restarted": true, "sessions_survived": true})
 	})
 }
 

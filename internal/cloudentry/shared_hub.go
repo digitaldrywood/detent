@@ -575,8 +575,17 @@ func (w *committedResponseWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
+const (
+	sharedHubWorkloadHeader     = "X-Detent-Internal-Workload"
+	sharedHubWorkloadBackground = "background"
+)
+
 func (h *sharedHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reqCtx := r.Context()
+	if r.Header.Get(sharedHubWorkloadHeader) == sharedHubWorkloadBackground {
+		reqCtx = corestore.WithWorkload(entryBackground(reqCtx), corestore.Background)
+	}
+	r.Header.Del(sharedHubWorkloadHeader)
 	id, generation, ok := strings.Cut(r.Host, ".")
 	tracked := &committedResponseWriter{ResponseWriter: w}
 	defer func() {
@@ -628,6 +637,10 @@ func (s *Service) sharedTransport(organization Organization) (http.RoundTripper,
 func (route hubRoute) RoundTrip(r *http.Request) (*http.Response, error) {
 	h := route.host
 	ctx := r.Context()
+	background := entryWorkload(ctx) == corestore.Background || corestore.WorkloadOr(ctx, corestore.Serving) == corestore.Background
+	if background {
+		ctx = corestore.WithWorkload(entryBackground(ctx), corestore.Background)
+	}
 	t, err := h.acquireTenant(ctx, route.organization)
 	if err != nil {
 		if r.Body != nil {
@@ -638,6 +651,10 @@ func (route hubRoute) RoundTrip(r *http.Request) (*http.Response, error) {
 	defer h.release(ctx, t)
 	request := r.Clone(ctx)
 	request.Host = route.organization.ID + "." + strconv.FormatInt(route.organization.Generation, 10)
+	request.Header.Del(sharedHubWorkloadHeader)
+	if background {
+		request.Header.Set(sharedHubWorkloadHeader, sharedHubWorkloadBackground)
+	}
 	return h.transport.RoundTrip(request)
 }
 

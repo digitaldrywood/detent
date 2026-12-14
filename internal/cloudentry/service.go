@@ -138,30 +138,31 @@ func (c Config) validate() error {
 }
 
 type Service struct {
-	notifications         *platformNotifications
-	runtime               atomic.Pointer[entryRuntime]
-	allowlist             atomic.Pointer[signupAllowlist]
-	reloadMu              sync.Mutex
-	keyMCP                *mcp.HTTPHandler
-	administration        *operatoradmin.Executor
-	config                Config
-	sharedHub             *sharedHub
-	registry              *Registry
-	auth                  *authStore
-	echo                  *echo.Echo
-	secure                bool
-	mutationMu            sync.Mutex
-	verified              sessionVerifications
-	refreshes             keylock.Mutex
-	attachments           attachment.Storage
-	attachmentLocks       attachmentLocks
-	largeBodies           requestmetrics.LargeBodyAdmission
-	attachmentSweepAt     time.Time
-	attachmentSweepCursor string
-	attachmentSweepState  attachmentSweepState
-	diffSweepCursor       string
-	githubWebhooks        *webhooks.Service
-	deviceCodeLimiter     *httpratelimit.Limiter
+	notifications                  *platformNotifications
+	runtime                        atomic.Pointer[entryRuntime]
+	allowlist                      atomic.Pointer[signupAllowlist]
+	reloadMu                       sync.Mutex
+	keyMCP                         *mcp.HTTPHandler
+	administration                 *operatoradmin.Executor
+	config                         Config
+	sharedHub                      *sharedHub
+	registry                       *Registry
+	auth                           *authStore
+	echo                           *echo.Echo
+	secure                         bool
+	mutationMu                     sync.Mutex
+	verified                       sessionVerifications
+	refreshes                      keylock.Mutex
+	attachments                    attachment.Storage
+	attachmentLocks                attachmentLocks
+	largeBodies                    requestmetrics.LargeBodyAdmission
+	attachmentSweepAt              time.Time
+	attachmentSweepCursor          string
+	attachmentSweepContinuations   attachmentSweepContinuations
+	attachmentSweepRoundIncomplete bool
+	diffSweepCursor                string
+	githubWebhooks                 *webhooks.Service
+	deviceCodeLimiter              *httpratelimit.Limiter
 
 	stopWebhookDiscovery context.CancelFunc
 	webhookDiscoveryDone chan struct{}
