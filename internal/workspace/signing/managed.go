@@ -104,7 +104,11 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 	pubPath := keyPath + ".pub"
 	gitConfig := managedGitConfigPath(homeDir, opts.GitConfigPath)
 
-	if preserved, report, ok := detectExistingManualSigning(ctx, homeDir, gitConfig, keyPath, pubPath, opts.ExistingOwnership); ok && preserved {
+	preserved, report, err := detectExistingManualSigning(ctx, homeDir, gitConfig, keyPath, pubPath, opts.ExistingOwnership)
+	if err != nil {
+		return SetupManagedResult{}, err
+	}
+	if preserved {
 		return SetupManagedResult{Report: report, ReusedManual: true}, nil
 	}
 
@@ -252,7 +256,59 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 		}
 		matched, err = authority.CreateSigningKey(ctx, title, normalizedPub)
 		if err != nil {
-			if errors.Is(err, ErrSigningKeyWriteUncertain) || errors.Is(err, ErrSigningKeyAlreadyRegistered) {
+			if errors.Is(err, ErrSigningKeyAlreadyRegistered) {
+				refreshed, listErr := authority.ListSigningKeys(ctx)
+				if listErr == nil {
+					if found, ok := findSigningKeyByPublicKey(refreshed, normalizedPub); ok {
+						if priorOwnershipMatchesKey(opts.ExistingOwnership, authority.Host(), user.Login, fingerprint, found) {
+							matched = found
+							reused = true
+						} else {
+							if recordedPending {
+								recordRollbackOwnership(ManagedKeyOwnership{
+									GitHubHost:    authority.Host(),
+									GitHubAccount: user.Login,
+									GitHubKeyID:   0,
+									Fingerprint:   fingerprint,
+									KeyPath:       pubPath,
+									Title:         title,
+									State:         "cleaned",
+								}, "record cleaned signing key ownership")
+							}
+							cleanupFreshKeyPair()
+							return SetupManagedResult{}, fmt.Errorf("%w (key ID %d)", ErrSigningKeyNotOwned, found.ID)
+						}
+					} else {
+						if recordedPending {
+							recordRollbackOwnership(ManagedKeyOwnership{
+								GitHubHost:    authority.Host(),
+								GitHubAccount: user.Login,
+								GitHubKeyID:   0,
+								Fingerprint:   fingerprint,
+								KeyPath:       pubPath,
+								Title:         title,
+								State:         "cleaned",
+							}, "record cleaned signing key ownership")
+						}
+						cleanupFreshKeyPair()
+						return SetupManagedResult{}, err
+					}
+				} else {
+					if recordedPending {
+						recordRollbackOwnership(ManagedKeyOwnership{
+							GitHubHost:    authority.Host(),
+							GitHubAccount: user.Login,
+							GitHubKeyID:   0,
+							Fingerprint:   fingerprint,
+							KeyPath:       pubPath,
+							Title:         title,
+							State:         "cleaned",
+						}, "record cleaned signing key ownership")
+					}
+					cleanupFreshKeyPair()
+					return SetupManagedResult{}, err
+				}
+			} else if errors.Is(err, ErrSigningKeyWriteUncertain) {
 				refreshed, listErr := authority.ListSigningKeys(ctx)
 				if listErr != nil {
 					if recordedPending {
@@ -271,21 +327,6 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 				}
 				found, ok := findSigningKeyByPublicKey(refreshed, normalizedPub)
 				if !ok {
-					if errors.Is(err, ErrSigningKeyWriteUncertain) {
-						if recordedPending {
-							recordRollbackOwnership(ManagedKeyOwnership{
-								GitHubHost:    authority.Host(),
-								GitHubAccount: user.Login,
-								GitHubKeyID:   0,
-								Fingerprint:   fingerprint,
-								KeyPath:       pubPath,
-								Title:         title,
-								State:         "cleanup_uncertain",
-								CleanupError:  "GitHub signing-key creation outcome uncertain",
-							}, "record uncertain signing key creation ownership")
-						}
-						return SetupManagedResult{}, fmt.Errorf("GitHub signing key creation outcome uncertain: %w", err)
-					}
 					if recordedPending {
 						recordRollbackOwnership(ManagedKeyOwnership{
 							GitHubHost:    authority.Host(),
@@ -294,15 +335,14 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 							Fingerprint:   fingerprint,
 							KeyPath:       pubPath,
 							Title:         title,
-							State:         "cleaned",
-						}, "record cleaned signing key ownership")
+							State:         "cleanup_uncertain",
+							CleanupError:  "GitHub signing-key creation outcome uncertain",
+						}, "record uncertain signing key creation ownership")
 					}
-					cleanupFreshKeyPair()
-					return SetupManagedResult{}, err
+					return SetupManagedResult{}, fmt.Errorf("GitHub signing key creation outcome uncertain: %w", err)
 				}
 				matched = found
-				created = !errors.Is(err, ErrSigningKeyAlreadyRegistered)
-				reused = errors.Is(err, ErrSigningKeyAlreadyRegistered)
+				created = true
 			} else {
 				if recordedPending {
 					recordRollbackOwnership(ManagedKeyOwnership{
@@ -401,7 +441,7 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 		return SetupManagedResult{}, rollbackCreatedKey(err)
 	}
 
-	report, err := verifyManagedSSHCommitSigning(ctx, homeDir, gitConfig, user, string(rawPub))
+	report, err = verifyManagedSSHCommitSigning(ctx, homeDir, gitConfig, user, string(rawPub))
 	if err != nil {
 		restoreConfigBounded(prevConfig)
 		return SetupManagedResult{}, rollbackCreatedKey(err)
@@ -520,24 +560,27 @@ func CleanupManagedSigning(ctx context.Context, opts CleanupManagedOptions) (Cle
 	return result, nil
 }
 
-func detectExistingManualSigning(ctx context.Context, homeDir, gitConfig, keyPath, pubPath string, existingOwnership *ManagedKeyOwnership) (bool, Report, bool) {
+func detectExistingManualSigning(ctx context.Context, homeDir, gitConfig, keyPath, pubPath string, existingOwnership *ManagedKeyOwnership) (bool, Report, error) {
 	enabled, err := runGitConfig(ctx, gitConfig, "--bool", "--get", "commit.gpgsign")
 	if err != nil || strings.TrimSpace(enabled) != "true" {
-		return false, Report{}, false
+		return false, Report{}, nil
 	}
 	signingKey, err := runGitConfig(ctx, gitConfig, "--get", "user.signingkey")
 	if err != nil || strings.TrimSpace(signingKey) == "" {
-		return false, Report{}, false
+		return false, Report{}, nil
 	}
 	signingKey = expandHomePath(strings.TrimSpace(signingKey), homeDir)
 	if (sameManagedPath(signingKey, keyPath) || sameManagedPath(signingKey, pubPath)) && managedPathOwnedByMember(keyPath, pubPath, existingOwnership) {
-		return false, Report{}, false
+		return false, Report{}, nil
 	}
 	report, err := probeReportWithConfig(ctx, homeDir, gitConfig, Identity{})
-	if err != nil || report.Signing == "unsigned" {
-		return false, Report{}, false
+	if err != nil {
+		return false, Report{}, fmt.Errorf("%w: existing manual git signing configuration is unavailable: %w", ErrSigningKeyNotOwned, err)
 	}
-	return true, report, true
+	if report.Signing == "unsigned" {
+		return false, Report{}, fmt.Errorf("%w: existing manual git signing configuration is unavailable", ErrSigningKeyNotOwned)
+	}
+	return true, report, nil
 }
 
 func hasOutstandingUncertainCreate(existing *ManagedKeyOwnership) bool {

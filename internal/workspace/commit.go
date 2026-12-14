@@ -30,8 +30,11 @@ func (l *LocalGit) ReloadCommitPolicyIfIdle(ctx context.Context) (CommitReport, 
 	swapped := false
 	apply := func() {
 		l.commitsMu.Lock()
+		defer l.commitsMu.Unlock()
+		if l.commits.Report.Signing != "unsigned" && next.Report.Signing == "unsigned" {
+			return
+		}
 		l.commits = next
-		l.commitsMu.Unlock()
 		swapped = true
 	}
 	if l.uses != nil {

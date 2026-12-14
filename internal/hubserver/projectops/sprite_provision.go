@@ -1045,15 +1045,10 @@ func (s *SpriteService) DeletePoolSprite(_ context.Context, _ hubscope.NativeSco
 	return sprites.ErrDeleteForbidden
 }
 
-func spriteSigningCreateInFlight(row postgres.SpriteMember, identityRemoved bool) bool {
-	return row.SigningKeyState == "creating" && !identityRemoved
-}
-
 func (s *SpriteService) RetirePoolSpriteMember(ctx context.Context, scope hubscope.NativeScope, name string) error {
 	var (
-		member           postgres.SpriteMember
-		held             bool
-		creatingInFlight bool
+		member postgres.SpriteMember
+		held   bool
 	)
 	now := s.deps.Clock()
 	err := s.deps.Repository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
@@ -1119,11 +1114,10 @@ func (s *SpriteService) RetirePoolSpriteMember(ctx context.Context, scope hubsco
 		if err != nil {
 			return err
 		}
-		creatingInFlight = spriteSigningCreateInFlight(row, identityRemoved)
 		updated := lockedMembership
 		updated.State = "deleting"
-		if spriteMemberRowNeedsSigningKeyCleanup(row) && !creatingInFlight {
-			if updated.SigningKeyState == "creating" || updated.SigningKeyState == "cleanup_uncertain" || updated.SigningKeyGitHubID <= 0 {
+		if spriteMemberRowNeedsSigningKeyCleanup(row) && updated.SigningKeyState != "creating" {
+			if updated.SigningKeyState == "cleanup_uncertain" || updated.SigningKeyGitHubID <= 0 {
 				updated.SigningKeyState = "cleanup_uncertain"
 			} else {
 				updated.SigningKeyState = "cleanup_pending"
@@ -1139,7 +1133,7 @@ func (s *SpriteService) RetirePoolSpriteMember(ctx context.Context, scope hubsco
 	if member.State == "deleted" && !spriteMemberRowNeedsSigningKeyCleanup(member) {
 		return nil
 	}
-	if held || creatingInFlight {
+	if held {
 		return ErrSpriteMemberDraining
 	}
 
@@ -1242,13 +1236,21 @@ func (s *SpriteService) RetirePoolSpriteMember(ctx context.Context, scope hubsco
 				updated.SigningKeyCleanupError = ""
 				updated.SigningKeyUpdatedAt = &finishedAt
 			case signing.CleanupOutcomeUncertain:
-				updated.SigningKeyState = "cleanup_uncertain"
+				if row.SigningKeyState == "creating" {
+					updated.SigningKeyState = "creating"
+				} else if member.SigningKeyGithubID <= 0 && row.SigningKeyGithubID > 0 {
+					updated.SigningKeyState = "cleanup_pending"
+				} else {
+					updated.SigningKeyState = "cleanup_uncertain"
+				}
 				updated.SigningKeyCleanupError = cleanupErrMessage
 				updated.SigningKeyUpdatedAt = &finishedAt
 				updated.State = "deleting"
 				return w.UpdateRunnerSpriteMembership(finishCtx, updated)
 			default:
-				if row.SigningKeyState == "cleanup_uncertain" || row.SigningKeyState == "creating" || row.SigningKeyGithubID <= 0 {
+				if row.SigningKeyState == "creating" {
+					updated.SigningKeyState = "creating"
+				} else if row.SigningKeyState == "cleanup_uncertain" || row.SigningKeyGithubID <= 0 {
 					updated.SigningKeyState = "cleanup_uncertain"
 				} else {
 					updated.SigningKeyState = "cleanup_pending"
@@ -1279,6 +1281,9 @@ func (s *SpriteService) RetirePoolSpriteMember(ctx context.Context, scope hubsco
 		updated.State = "deleted"
 		return w.UpdateRunnerSpriteMembership(finishCtx, updated)
 	})
+	if member.SigningKeyState == "creating" && cleanupOutcome != signing.CleanupOutcomeCleaned {
+		return errors.Join(ErrSpriteMemberDraining, cleanupErr, persistErr)
+	}
 	return errors.Join(cleanupErr, persistErr)
 }
 

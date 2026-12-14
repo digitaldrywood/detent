@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -1624,6 +1627,103 @@ func TestProjectSpriteRetirementTruthfulCleanupFailures(t *testing.T) {
 		afterCleanResp := hubfixture.Request(t, f.Hub.Handler(), http.MethodGet, runnerIdentityPath, runner.Credential, nil)
 		if afterCleanResp.Code != http.StatusUnauthorized {
 			t.Fatalf("GET runner identity after signing key cleaned status = %d, want 401", afterCleanResp.Code)
+		}
+	})
+
+	t.Run("stranded creating key visible on GitHub is deleted by retirement while runner identity still exists", func(t *testing.T) {
+		f, scope, provider, baseOps := newSpritePoolFixture(t, "")
+		setSpriteAllocationFixture(t, f, 1, 0)
+		if err := baseOps.ScaleSpritePool(t.Context(), scope, false); err != nil {
+			t.Fatal(err)
+		}
+		placement := testPlacementOps(f.Hub)
+		host := testSpriteHost{hub: f.Hub, placement: placement, clock: provider.clock}
+
+		keyDir := t.TempDir()
+		keyPath := filepath.Join(keyDir, "stranded_ed25519")
+		if out, err := exec.CommandContext(t.Context(), "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keyPath).CombinedOutput(); err != nil {
+			t.Fatalf("ssh-keygen: %v (%s)", err, string(out))
+		}
+		pubBytes, err := os.ReadFile(keyPath + ".pub")
+		if err != nil {
+			t.Fatal(err)
+		}
+		fpOut, err := exec.CommandContext(t.Context(), "ssh-keygen", "-lf", keyPath+".pub").CombinedOutput()
+		if err != nil {
+			t.Fatalf("ssh-keygen -lf: %v (%s)", err, string(fpOut))
+		}
+		fpFields := strings.Fields(string(fpOut))
+		if len(fpFields) < 2 {
+			t.Fatalf("unexpected fingerprint output: %q", string(fpOut))
+		}
+		strandedFP := fpFields[1]
+
+		fakeAuth := &fakeUncertainCreateFailedListAuthority{
+			host:    "github.com",
+			account: "stranded-owner",
+			keys: map[int64]signing.GitHubSigningKey{
+				6099: {ID: 6099, Title: "Detent sprite stranded signing", Key: strings.TrimSpace(string(pubBytes))},
+				6098: {ID: 6098, Title: "Detent sprite stranded signing", Key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIManualOtherKey"},
+			},
+		}
+		ops := projectops.NewSprites(projectops.SpriteDeps{
+			Repository:        f.Hub.Repository,
+			AccessRepository:  f.Hub.Repository,
+			Clock:             provider.clock,
+			Logger:            hubfixture.DiscardLogger(),
+			Version:           f.Hub.Config.Version,
+			HostedEnabled:     f.Hub.Config.Hosted != nil,
+			HostedPublicURL:   f.Hub.Config.Hosted.PublicURL,
+			SecretKeys:        f.Hub.Config.SecretKeys,
+			SpritesHTTPClient: f.Hub.Config.SpritesHTTPClient,
+			Auth:              host,
+			Secrets:           host,
+			Budget:            host,
+			Placement:         placement,
+			Runtime:           host,
+			SigningKeyAuthority: func(_ context.Context, _, _ string) signing.SigningKeyAuthority {
+				return fakeAuth
+			},
+		})
+		runner := provider.runners[0]
+		view, err := ops.SpritePoolResponse(t.Context(), scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		memberName := view.Members[0].Name
+
+		// Simulate setup recording pre-create ownership and exiting after GitHub created key 6099
+		// before Hub received the active key ID, while the runner identity remains alive and idle.
+		signingKeyPath := "/api/v2/organizations/" + string(scope.Organization) + "/runners/" + runner.RunnerID + "/signing-key"
+		putResp := hubfixture.Request(t, f.Hub.Handler(), http.MethodPut, signingKeyPath, runner.Credential, runnerauth.SigningKeyOwnership{
+			GitHubHost:    "github.com",
+			GitHubAccount: "stranded-owner",
+			GitHubKeyID:   0,
+			Fingerprint:   strandedFP,
+			State:         "creating",
+		})
+		if putResp.Code != http.StatusOK {
+			t.Fatalf("PUT signing-key creating status = %d: %s", putResp.Code, putResp.Body.String())
+		}
+
+		if err := ops.RetirePoolSpriteMember(t.Context(), scope, memberName); err != nil {
+			t.Fatalf("RetirePoolSpriteMember for stranded visible creating key err = %v, want nil", err)
+		}
+
+		fakeAuth.mu.Lock()
+		gotDeletes := append([]int64(nil), fakeAuth.deleteCalls...)
+		_, unrelatedSurvived := fakeAuth.keys[6098]
+		remaining := len(fakeAuth.keys)
+		fakeAuth.mu.Unlock()
+		if len(gotDeletes) != 1 || gotDeletes[0] != 6099 || !unrelatedSurvived || remaining != 1 {
+			t.Fatalf("expected exact stranded key 6099 deleted and unrelated 6098 kept, deletes=%v unrelatedSurvived=%t remaining=%d", gotDeletes, unrelatedSurvived, remaining)
+		}
+		finalView, err := ops.SpritePoolResponse(t.Context(), scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(finalView.Members) != 1 || finalView.Members[0].State != "deleted" || finalView.Members[0].SigningKeyState != "cleaned" {
+			t.Fatalf("expected deleted+cleaned after stranded creating key retirement, got %+v", finalView.Members)
 		}
 	})
 }

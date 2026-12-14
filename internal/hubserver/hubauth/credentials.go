@@ -242,7 +242,7 @@ func RunnerIdentityRecord(ctx context.Context, reader tenantstore.Reader, record
 			if member.SigningKeyState != "" && member.SigningKeyState != "cleaned" && (member.SigningKeyGitHubID > 0 || member.SigningKeyFingerprint != "") {
 				cleanupAuthorized := false
 				if (member.State == "deleting" || member.State == "deleted") &&
-					(member.SigningKeyState == "cleanup_pending" || member.SigningKeyState == "cleanup_uncertain") {
+					(member.SigningKeyState == "cleanup_pending" || member.SigningKeyState == "cleanup_uncertain" || member.SigningKeyState == "creating") {
 					var (
 						held    bool
 						holdErr error

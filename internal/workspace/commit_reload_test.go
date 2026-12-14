@@ -99,4 +99,30 @@ func TestLocalGitReloadCommitPolicyIfIdle(t *testing.T) {
 	if out, err := verifyCmd.CombinedOutput(); err != nil {
 		t.Fatalf("verify-commit after idle reload failed: %v (%s)", err, string(out))
 	}
+
+	// A failed idle probe on an already-signed runner must not downgrade the active policy to unsigned.
+	missingKey := filepath.Join(home, ".ssh", "temporarily_missing_ed25519.pub")
+	if out, err := exec.CommandContext(t.Context(), "git", "config", "--file", gitConfig, "user.signingkey", missingKey).CombinedOutput(); err != nil {
+		t.Fatalf("git config broken signingkey: %v (%s)", err, string(out))
+	}
+	reportAfterFailedProbe, reloaded, err := backend.ReloadCommitPolicyIfIdle(t.Context())
+	if err != nil {
+		t.Fatalf("ReloadCommitPolicyIfIdle(failed probe) error = %v", err)
+	}
+	if reloaded || reportAfterFailedProbe.Signing != "ssh" {
+		t.Fatalf("expected failed idle probe to retain ssh signing, reloaded=%t report=%+v", reloaded, reportAfterFailedProbe)
+	}
+	if got := backend.CommitReport(); got.Signing != "ssh" {
+		t.Fatalf("CommitReport() after failed idle probe = %+v, want ssh", got)
+	}
+	if got := backend.Problems(); len(got) != 0 {
+		t.Fatalf("expected no commit_signing problem when signed policy is retained, got %+v", got)
+	}
+	if _, err := backend.runCommit(t.Context(), info.Path, nil, "commit", "--allow-empty", "-m", "still signed after failed idle probe"); err != nil {
+		t.Fatalf("runCommit after failed idle probe error = %v", err)
+	}
+	verifyAfterFailedProbe := exec.CommandContext(t.Context(), "git", "-C", info.Path, "-c", "gpg.format=ssh", "-c", "gpg.ssh.allowedSignersFile="+allowedSigners, "verify-commit", "HEAD")
+	if out, err := verifyAfterFailedProbe.CombinedOutput(); err != nil {
+		t.Fatalf("verify-commit after failed idle probe failed: %v (%s)", err, string(out))
+	}
 }

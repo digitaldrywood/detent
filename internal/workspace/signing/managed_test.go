@@ -306,6 +306,58 @@ func TestSetupManagedSigningPreservesManualKey(t *testing.T) {
 		t.Fatalf("managed key should not have been created when manual key works, err = %v", err)
 	}
 
+	t.Run("refuses to overwrite temporarily unavailable manual signer at another path", func(t *testing.T) {
+		t.Parallel()
+		unavailableHome := t.TempDir()
+		missingManualKey := filepath.Join(unavailableHome, ".ssh", "manual_offline_ed25519.pub")
+		unavailableGitConfig := filepath.Join(unavailableHome, ".gitconfig")
+		for _, pair := range [][2]string{
+			{"user.name", "Manual User"},
+			{"user.email", "manual@example.invalid"},
+			{"gpg.format", "ssh"},
+			{"user.signingkey", missingManualKey},
+			{"commit.gpgsign", "true"},
+		} {
+			if _, err := runGitConfig(t.Context(), unavailableGitConfig, pair[0], pair[1]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		acc := &fakeGitHubAccount{
+			user:   GitHubUser{ID: 704, Login: "manual-user", Name: "Manual User", Email: "manual@example.invalid"},
+			scopes: "read:ssh_signing_key, write:ssh_signing_key",
+			token:  "gho_manual_unavailable",
+		}
+		fake := newFakeGitHubSigningServer(t, acc)
+		recorded := false
+		_, err := SetupManagedSigning(t.Context(), SetupManagedOptions{
+			MemberName:    "sprite-manual-unavailable",
+			HomeDir:       unavailableHome,
+			GitConfigPath: unavailableGitConfig,
+			Authority:     fake.authority(acc.token),
+			RecordOwnership: func(context.Context, ManagedKeyOwnership) error {
+				recorded = true
+				return nil
+			},
+		})
+		if !errors.Is(err, ErrSigningKeyNotOwned) {
+			t.Fatalf("SetupManagedSigning with temporarily unavailable manual signer error = %v, want ErrSigningKeyNotOwned", err)
+		}
+		if recorded || acc.createCalls != 0 || len(acc.deleteCalls) != 0 {
+			t.Fatalf("expected no Hub ownership write or GitHub mutation, recorded=%t createCalls=%d deleteCalls=%v", recorded, acc.createCalls, acc.deleteCalls)
+		}
+		if fileExistsAt(DefaultManagedKeyPath(unavailableHome)) || fileExistsAt(DefaultManagedKeyPath(unavailableHome)+".pub") {
+			t.Fatal("managed key files must not be created when manual signing config is unavailable")
+		}
+		gotKey, err := runGitConfig(t.Context(), unavailableGitConfig, "--get", "user.signingkey")
+		if err != nil || strings.TrimSpace(gotKey) != missingManualKey {
+			t.Fatalf("manual user.signingkey was overwritten: got %q (err=%v), want %q", gotKey, err, missingManualKey)
+		}
+		gotSign, err := runGitConfig(t.Context(), unavailableGitConfig, "--bool", "--get", "commit.gpgsign")
+		if err != nil || strings.TrimSpace(gotSign) != "true" {
+			t.Fatalf("manual commit.gpgsign was modified: got %q (err=%v)", gotSign, err)
+		}
+	})
+
 	t.Run("preserves manually registered key at default path without prior Detent ownership", func(t *testing.T) {
 		t.Parallel()
 		defaultHome := t.TempDir()
@@ -1499,5 +1551,87 @@ func TestSetupManagedSigningRejectsPreconfiguredDifferentEmail(t *testing.T) {
 	}
 	if _, err := runGitConfig(t.Context(), gitConfig, "--get", "commit.gpgsign"); err == nil {
 		t.Fatal("commit.gpgsign must remain unset on email conflict")
+	}
+}
+
+type fakeDuplicateRejectionAuthority struct {
+	mu          sync.Mutex
+	host        string
+	user        GitHubUser
+	keys        []GitHubSigningKey
+	deleteCalls []int64
+}
+
+func (f *fakeDuplicateRejectionAuthority) Host() string { return f.host }
+
+func (f *fakeDuplicateRejectionAuthority) AuthenticatedUser(context.Context) (GitHubUser, error) {
+	return f.user, nil
+}
+
+func (f *fakeDuplicateRejectionAuthority) ListSigningKeys(context.Context) ([]GitHubSigningKey, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]GitHubSigningKey(nil), f.keys...), nil
+}
+
+func (f *fakeDuplicateRejectionAuthority) CreateSigningKey(_ context.Context, _ string, publicKey string) (GitHubSigningKey, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.keys = append(f.keys, GitHubSigningKey{
+		ID:    8801,
+		Title: "Pre-existing user key",
+		Key:   publicKey,
+	})
+	return GitHubSigningKey{}, ErrSigningKeyAlreadyRegistered
+}
+
+func (f *fakeDuplicateRejectionAuthority) DeleteSigningKey(_ context.Context, keyID int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleteCalls = append(f.deleteCalls, keyID)
+	return nil
+}
+
+func TestSetupManagedSigningDuplicateRejectionNeverClaimsUnownedKey(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	gitConfig := filepath.Join(home, ".gitconfig")
+	auth := &fakeDuplicateRejectionAuthority{
+		host: DefaultGitHubHost,
+		user: GitHubUser{ID: 803, Login: "alice-example", Name: "Alice Example", Email: "alice@example.invalid"},
+	}
+
+	var recorded []ManagedKeyOwnership
+	_, err := SetupManagedSigning(t.Context(), SetupManagedOptions{
+		MemberName:    "sprite-dup-reject",
+		HomeDir:       home,
+		GitConfigPath: gitConfig,
+		Authority:     auth,
+		RecordOwnership: func(_ context.Context, owned ManagedKeyOwnership) error {
+			recorded = append(recorded, owned)
+			return nil
+		},
+	})
+	if !errors.Is(err, ErrSigningKeyNotOwned) {
+		t.Fatalf("SetupManagedSigning on duplicate-registration rejection error = %v, want ErrSigningKeyNotOwned", err)
+	}
+	for _, r := range recorded {
+		if r.State == "active" || r.GitHubKeyID == 8801 {
+			t.Fatalf("duplicate-registration rejection must never persist unowned key as owned: %+v", recorded)
+		}
+	}
+	if len(recorded) == 0 || recorded[len(recorded)-1].State != "cleaned" {
+		t.Fatalf("expected pre-create reservation cleared to cleaned, recorded=%+v", recorded)
+	}
+	if fileExistsAt(DefaultManagedKeyPath(home)) || fileExistsAt(DefaultManagedKeyPath(home)+".pub") {
+		t.Fatal("freshly generated key files must be removed after duplicate-registration rejection")
+	}
+	auth.mu.Lock()
+	deletes := append([]int64(nil), auth.deleteCalls...)
+	keyCount := len(auth.keys)
+	auth.mu.Unlock()
+	if len(deletes) != 0 || keyCount != 1 {
+		t.Fatalf("unowned key 8801 must remain untouched, deletes=%v keyCount=%d", deletes, keyCount)
 	}
 }
