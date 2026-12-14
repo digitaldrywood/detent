@@ -214,7 +214,7 @@ func runnerProviderConfigs(ctx context.Context, cfg globalconfig.Config) ([]work
 }
 
 func runnerProviderModels(ctx context.Context, cfg workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
-	backend, err := buildAgentBackend(cfg)
+	backend, err := buildAgentBackendContext(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -230,7 +230,8 @@ func withProviderUsage(reports []providercapacity.Report, usage []*runner.Provid
 			snap := usage[0].Snapshot(reports[i].Backend)
 			reports[i].Billing = snap.Billing
 			if snap.AccountObserved {
-				if snap.AccountLabel == "" {
+				reports[i].AccountState = snap.AccountState
+				if snap.AccountState == "signed_out" || snap.AccountLabel == "" {
 					reports[i].AccountLabel = ""
 					reports[i].UsageWindows = nil
 				} else {
@@ -240,13 +241,18 @@ func withProviderUsage(reports []providercapacity.Report, usage []*runner.Provid
 					reports[i].AccountLabel = snap.AccountLabel
 				}
 			} else if snap.AccountLabel != "" {
+				if reports[i].AccountLabel != snap.AccountLabel {
+					reports[i].UsageWindows = nil
+				}
 				reports[i].AccountLabel = snap.AccountLabel
+				reports[i].AccountState = "signed_in"
 			}
 			if len(snap.Windows) > 0 {
 				reports[i].UsageWindows = mergeUsageWindows(reports[i].UsageWindows, snap.Windows)
 			}
 		}
 		reports[i].Billing = reports[i].BillingBasis()
+		reports[i].AccountState = reports[i].AccountStateValue()
 		if reports[i].Billing == "api_key" {
 			reports[i].UsageWindows = nil
 		}
@@ -272,7 +278,7 @@ func mergeUsageWindows(existing, observed []providercapacity.UsageWindow) []prov
 }
 
 func runnerProviderAccountInfo(ctx context.Context, cfg workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
-	backend, err := buildAgentBackend(cfg)
+	backend, err := buildAgentBackendContext(ctx, cfg)
 	if err != nil {
 		return runner.AgentAccountInfo{Billing: "unknown"}, err
 	}
@@ -290,7 +296,7 @@ func runnerProviderCapacityRefresh(ctx context.Context, cfg workflowconfig.Agent
 	if usage == nil || cfg.Disabled {
 		return
 	}
-	backend, err := buildAgentBackend(cfg)
+	backend, err := buildAgentBackendContext(ctx, cfg)
 	if err != nil {
 		return
 	}
@@ -327,15 +333,31 @@ func withProviderAccount(ctx context.Context, reports []providercapacity.Report,
 				if providercapacity.ValidBilling(observed.Billing) && observed.Billing != "" {
 					reports[i].Billing = observed.Billing
 				}
-				if observed.AccountKnown || observed.AccountLabel != "" {
+				if observed.AccountKnown || observed.AccountLabel != "" || (observed.AccountState != "" && observed.AccountState != "unknown") {
+					priorLabel := reports[i].AccountLabel
 					label := strings.TrimSpace(observed.AccountLabel)
 					if label != "" && providercapacity.ValidAccountLabel(label) {
 						reports[i].AccountLabel = label
 					} else {
 						reports[i].AccountLabel = ""
 					}
+					state := strings.TrimSpace(observed.AccountState)
+					if !providercapacity.ValidAccountState(state) || state == "" {
+						if reports[i].AccountLabel != "" {
+							state = "signed_in"
+						} else {
+							state = "signed_out"
+						}
+					}
+					if state == "signed_out" {
+						reports[i].AccountLabel = ""
+					}
+					if state == "signed_out" || reports[i].AccountLabel == "" || priorLabel != reports[i].AccountLabel {
+						reports[i].UsageWindows = nil
+					}
+					reports[i].AccountState = state
 					if len(usage) > 0 && usage[0] != nil {
-						usage[0].ObserveAccountLabel(reports[i].Backend, reports[i].AccountLabel)
+						usage[0].ObserveAccountState(reports[i].Backend, "", reports[i].AccountLabel, reports[i].AccountState)
 					}
 				}
 			}

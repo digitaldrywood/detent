@@ -97,7 +97,7 @@ func checkDoctorBackendModelCatalogs(ctx context.Context, id string, cfg workflo
 }
 
 func defaultDoctorBackendModelCatalogProbe(ctx context.Context, cfg workflowconfig.AgentBackend) (int, error) {
-	backend, err := buildAgentBackend(cfg)
+	backend, err := buildAgentBackendContext(ctx, cfg)
 	if err != nil {
 		return 0, err
 	}

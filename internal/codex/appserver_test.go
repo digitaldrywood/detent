@@ -23,6 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/testenv"
@@ -638,8 +639,27 @@ func TestAppServerAccountReadsResolvedAuthentication(t *testing.T) {
 			response: `{"account":{"type":"chatgpt","email":"operator@example.com","planType":"self_serve_business_usage_based"},"requiresOpenaiAuth":true}`,
 			want:     Account{Type: "chatgpt", PlanType: "self_serve_business_usage_based", Email: "operator@example.com", RequiresOpenAIAuth: true},
 		},
+		{
+			name:             "token shaped email is redacted from account label",
+			response:         `{"account":{"type":"chatgpt","email":"sk-proj-synthetic-credential-marker","planType":"pro"},"requiresOpenaiAuth":true}`,
+			want:             Account{Type: "chatgpt", PlanType: "pro", Email: "", RequiresOpenAIAuth: true},
+			wantSubscription: true,
+		},
+		{
+			name:             "bearer token email is redacted from account label",
+			response:         `{"account":{"type":"chatgpt","email":"Bearer sk-proj-synthetic-credential-marker","planType":"pro"},"requiresOpenaiAuth":true}`,
+			want:             Account{Type: "chatgpt", PlanType: "pro", Email: "", RequiresOpenAIAuth: true},
+			wantSubscription: true,
+		},
+		{
+			name:             "display name email is redacted from account label",
+			response:         `{"account":{"type":"chatgpt","email":"Operator <operator@example.com>","planType":"pro"},"requiresOpenaiAuth":true}`,
+			want:             Account{Type: "chatgpt", PlanType: "pro", Email: "", RequiresOpenAIAuth: true},
+			wantSubscription: true,
+		},
 	}
 
+	const syntheticSecret = "sk-proj-synthetic-credential-marker"
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -657,6 +677,30 @@ func TestAppServerAccountReadsResolvedAuthentication(t *testing.T) {
 			}
 			if account != tt.want || account.SubscriptionBased() != tt.wantSubscription {
 				t.Fatalf("Account() = %#v, subscription=%t; want %#v, subscription=%t", account, account.SubscriptionBased(), tt.want, tt.wantSubscription)
+			}
+			report := providercapacity.Report{
+				Provider:     "openai",
+				Backend:      "codex",
+				AccountAlias: "runner",
+				AccountLabel: account.Email,
+				AccountState: account.AccountState(),
+				Billing:      account.BillingBasis(),
+				Models:       []string{"gpt-6"},
+				Availability: "unknown",
+				ObservedAt:   time.Date(2026, 12, 10, 18, 0, 0, 0, time.UTC),
+			}
+			if err := providercapacity.Validate([]providercapacity.Report{report}); err != nil {
+				t.Fatalf("Validate(report) = %v", err)
+			}
+			payload, err := json.Marshal(report)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(payload), syntheticSecret) {
+				t.Fatalf("serialized report leaked credential marker: %s", payload)
+			}
+			if tt.want.Email != "" && !strings.Contains(string(payload), tt.want.Email) {
+				t.Fatalf("serialized report omitted valid email %q: %s", tt.want.Email, payload)
 			}
 			sent := transport.sentMessages()
 			if len(sent) != 3 || sent[2].Method != "account/read" {

@@ -56,6 +56,11 @@ func TestReportValidation(t *testing.T) {
 		{"account label too long", func(r *Report) { r.AccountLabel = strings.Repeat("a", 129) }},
 		{"account label with newline", func(r *Report) { r.AccountLabel = "user@example.com\n" }},
 		{"account label with leading space", func(r *Report) { r.AccountLabel = " user@example.com" }},
+		{"account state invalid", func(r *Report) { r.AccountState = "expired" }},
+		{"signed out with account label", func(r *Report) {
+			r.AccountState = "signed_out"
+			r.AccountLabel = "user@example.com"
+		}},
 		{"shared account", func(r *Report) { r.SharedAccountAlias = strings.Repeat("a", 65) }},
 		{"negative concurrency", func(r *Report) { r.MaxConcurrent = -1 }},
 		{"oversized concurrency", func(r *Report) { r.MaxConcurrent = 10001 }},
@@ -367,5 +372,30 @@ func TestDeclarationValidationAndApply(t *testing.T) {
 	}
 	if got[1].AccountAlias != "runner-2" || got[1].SharedAccountAlias != "" || got[1].MaxConcurrent != 0 {
 		t.Fatalf("mismatched provider declaration modified report: %+v", got[1])
+	}
+}
+
+func TestValidAccountEmail(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		label string
+		valid bool
+	}{
+		{"standard", "operator@example.com", true},
+		{"apostrophe in local part", "o'brien@example.com", true},
+		{"plus tag with apostrophe", "d'angelo+ops@sub.example.com", true},
+		{"single-quoted wrapper", "'operator@example.com'", false},
+		{"apostrophe in domain", "operator@exa'mple.com", false},
+		{"display name", "Operator <operator@example.com>", false},
+		{"double quotes", `"operator"@example.com`, false},
+		{"missing domain dot", "operator@localhost", false},
+		{"token string", "sk-ant-api03-secret", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ValidAccountEmail(tc.label); got != tc.valid {
+				t.Fatalf("ValidAccountEmail(%q) = %t, want %t", tc.label, got, tc.valid)
+			}
+		})
 	}
 }
