@@ -42,6 +42,18 @@ type finalizationDeadlineSnapshot struct {
 	finalizing bool
 }
 
+func isFinalizationPhase(observation *tracker.NativeRuntimeObservation) bool {
+	if observation == nil {
+		return false
+	}
+	switch observation.Phase {
+	case "finalizing", "review", "security_audit", "validation":
+		return true
+	default:
+		return false
+	}
+}
+
 func (e *nativeExecution) syncDeadlineSnapshotLocked() {
 	var observation *tracker.NativeRuntimeObservation
 	if e.data.Runtime != nil {
@@ -53,7 +65,7 @@ func (e *nativeExecution) syncDeadlineSnapshotLocked() {
 	prepared := e.preparedOutcome != ""
 	liveReview := e.settled && e.change != nil && e.change.VersionID != "" && e.data.Outcome == ""
 	completed := observation != nil && observation.Phase == "completed"
-	finalizingPhase := observation != nil && observation.Phase == "finalizing"
+	finalizingPhase := isFinalizationPhase(observation)
 	finalizing := pending || prepared || liveReview || completed || finalizingPhase || outage
 	deadline := e.completionDeadline(observation)
 	e.deadlineSnapshot.Store(&finalizationDeadlineSnapshot{
@@ -244,7 +256,7 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 	outage := !e.completionOutageDeadline.IsZero()
 	liveReview := reviewing && e.settled && e.change != nil && e.change.VersionID != "" && e.data.Outcome == ""
 	completedOwner := (controller || localWorker) && observation != nil && observation.Phase == "completed"
-	finalizingOwner := (controller || localWorker) && observation != nil && observation.Phase == "finalizing"
+	finalizingOwner := (controller || localWorker) && isFinalizationPhase(observation)
 	lifecycle := e.classifyLifecycle(lost, pending, prepared, liveReview, completedOwner || finalizingOwner)
 	if lifecycle == executionLifecycleRunning {
 		if opActive {

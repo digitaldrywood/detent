@@ -881,9 +881,13 @@ func TestClaimStatePostImplementationFinalizationActivityAndStaleDetection(t *te
 		{name: "finalizing_before_prepare_finish", phase: "finalizing", hostOperation: true},
 		{name: "finalizing_before_prepare_finish_contended", phase: "finalizing", hostOperation: true, holdLock: true},
 		{name: "security_audit", phase: "security_audit", preparedOutcome: "succeeded"},
+		{name: "security_audit_landing", phase: "security_audit"},
+		{name: "security_audit_landing_contended", phase: "security_audit", holdLock: true},
 		{name: "review", phase: "review", preparedOutcome: "succeeded"},
+		{name: "review_standalone", phase: "review"},
 		{name: "review_open_handoff", phase: "review", openHandoff: true},
 		{name: "validation", phase: "validation", preparedOutcome: "succeeded"},
+		{name: "validation_standalone", phase: "validation"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			phase := tc.phase
