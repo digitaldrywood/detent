@@ -36,6 +36,7 @@ func (s *Scheduler) EnrolledUpdate(ctx context.Context, running runnerauth.Build
 					s.operationMu.Unlock()
 					return s.enrolledObservation(running)
 				}
+				s.reclaimWorkerStaging(ctx)
 			}
 			s.refreshEnrolledDiscoveryLocked(ctx)
 			observed := s.enrolledObservation(running)
