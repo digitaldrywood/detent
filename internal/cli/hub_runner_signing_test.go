@@ -157,8 +157,40 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 			t.Fatalf("unexpected Hub ownership report: %+v", reported)
 		}
 
+		var cleanupAuthorized bool
+		deps.lookupOwnership = func(context.Context, string, string, string) (*signing.ManagedKeyOwnership, error) {
+			if reported == nil {
+				return nil, errRunnerSigningOwnershipNotRecorded
+			}
+			state := reported.State
+			if cleanupAuthorized {
+				state = "cleanup_pending"
+			}
+			return &signing.ManagedKeyOwnership{
+				GitHubHost:        reported.GitHubHost,
+				GitHubAccount:     reported.GitHubAccount,
+				GitHubKeyID:       reported.GitHubKeyID,
+				Fingerprint:       reported.Fingerprint,
+				State:             state,
+				CleanupAuthorized: cleanupAuthorized,
+			}, nil
+		}
+
+		// Refuses cleanup while the member is still active.
+		activeCleanupCmd := newHubRunnerCleanupSigningCommand(nil, deps)
+		activeCleanupCmd.SetOut(io.Discard)
+		activeCleanupCmd.SetErr(io.Discard)
+		activeCleanupCmd.SetArgs([]string{"--account", "example-user", "--key-id", "501"})
+		if err := activeCleanupCmd.ExecuteContext(t.Context()); err == nil {
+			t.Fatal("cleanup-signing must refuse while member is still active")
+		}
+		if len(auth.deletedIDs) != 0 {
+			t.Fatalf("expected 0 GitHub deletes while member is active, got %v", auth.deletedIDs)
+		}
+
+		cleanupAuthorized = true
 		var cleanupOut bytes.Buffer
-		cleanupCmd := newHubRunnerCleanupSigningCommand(deps)
+		cleanupCmd := newHubRunnerCleanupSigningCommand(nil, deps)
 		cleanupCmd.SetOut(&cleanupOut)
 		cleanupCmd.SetArgs([]string{"--account", "example-user", "--key-id", "501"})
 		if err := cleanupCmd.ExecuteContext(t.Context()); err != nil {
@@ -499,16 +531,82 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 			t.Fatalf("unexpected Hub ownership records from post-login Cobra command: %+v", gotRecorded)
 		}
 
-		// 3. cleanup-signing without --key-id or --fingerprint must refuse and leave local key untouched.
-		unownedCleanup := newHubRunnerCommandWithSigningDeps("0.174.0", func(string) string { return "" }, deps)
-		unownedCleanup.SetOut(io.Discard)
-		unownedCleanup.SetErr(io.Discard)
-		unownedCleanup.SetArgs([]string{"cleanup-signing"})
-		if err := unownedCleanup.ExecuteContext(t.Context()); err == nil {
-			t.Fatal("cleanup-signing without --key-id or --fingerprint must return an error")
+		// Seed a manually registered unrelated key on the same GitHub account.
+		auth.mu.Lock()
+		auth.keys = append(auth.keys, signing.GitHubSigningKey{
+			ID:    9999,
+			Title: "Manual developer key",
+			Key:   "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIManualUnrelatedKeyExample1234567890",
+		})
+		auth.mu.Unlock()
+
+		// 3. cleanup-signing on a still-active member must refuse with 0 GitHub deletes,
+		// even when passed the exact recorded key ID, account, fingerprint, and --state cleanup_pending.
+		lastRecorded := gotRecorded[len(gotRecorded)-1]
+		for _, args := range [][]string{
+			{"cleanup-signing"},
+			{"cleanup-signing", "--key-id", "9999"},
+			{"cleanup-signing", "--account", lastRecorded.GitHubAccount, "--key-id", "1201", "--fingerprint", lastRecorded.Fingerprint},
+			{"cleanup-signing", "--account", lastRecorded.GitHubAccount, "--key-id", "1201", "--fingerprint", lastRecorded.Fingerprint, "--state", "cleanup_pending"},
+		} {
+			activeCleanup := newHubRunnerCommandWithSigningDeps("0.174.0", func(string) string { return "" }, deps)
+			activeCleanup.SetOut(io.Discard)
+			activeCleanup.SetErr(io.Discard)
+			activeCleanup.SetArgs(args)
+			if err := activeCleanup.ExecuteContext(t.Context()); err == nil {
+				t.Fatalf("cleanup-signing(%v) on active member must return an error", args)
+			}
+		}
+		auth.mu.Lock()
+		activeDeleteCount := len(auth.deletedIDs)
+		auth.mu.Unlock()
+		if activeDeleteCount != 0 {
+			t.Fatalf("expected 0 GitHub deletes for active member / unrelated key, got %d", activeDeleteCount)
 		}
 		if _, err := os.Stat(signing.DefaultManagedKeyPath(home)); err != nil {
-			t.Fatalf("unowned cleanup-signing must not delete local key: %v", err)
+			t.Fatalf("refused cleanup-signing must not delete local key: %v", err)
+		}
+
+		// 4. Once the Hub authorizes retirement cleanup (member retiring and drained),
+		// an unrelated key ID (--key-id 9999) must still be refused with 0 GitHub deletes.
+		mu.Lock()
+		authorized := lastRecorded
+		authorized.State = "cleanup_pending"
+		authorized.CleanupAuthorized = true
+		recorded = append(recorded, authorized)
+		mu.Unlock()
+
+		unrelatedCleanup := newHubRunnerCommandWithSigningDeps("0.174.0", func(string) string { return "" }, deps)
+		unrelatedCleanup.SetOut(io.Discard)
+		unrelatedCleanup.SetErr(io.Discard)
+		unrelatedCleanup.SetArgs([]string{"cleanup-signing", "--key-id", "9999"})
+		if err := unrelatedCleanup.ExecuteContext(t.Context()); err == nil {
+			t.Fatal("cleanup-signing with unrelated --key-id 9999 must be refused even when retirement is authorized")
+		}
+		auth.mu.Lock()
+		unrelatedDeleteCount := len(auth.deletedIDs)
+		auth.mu.Unlock()
+		if unrelatedDeleteCount != 0 {
+			t.Fatalf("expected 0 GitHub deletes for unrelated key ID 9999, got %d", unrelatedDeleteCount)
+		}
+
+		// 5. Authorized cleanup targeting the exact Hub-owned key deletes only key 1201 and preserves manual key 9999.
+		authorizedCleanup := newHubRunnerCommandWithSigningDeps("0.174.0", func(string) string { return "" }, deps)
+		authorizedCleanup.SetOut(io.Discard)
+		authorizedCleanup.SetErr(io.Discard)
+		authorizedCleanup.SetArgs([]string{"cleanup-signing", "--account", authorized.GitHubAccount, "--key-id", "1201", "--fingerprint", authorized.Fingerprint, "--state", "cleanup_pending"})
+		if err := authorizedCleanup.ExecuteContext(t.Context()); err != nil {
+			t.Fatalf("authorized cleanup-signing failed: %v", err)
+		}
+		auth.mu.Lock()
+		deletedIDs := append([]int64(nil), auth.deletedIDs...)
+		remainingKeys := append([]signing.GitHubSigningKey(nil), auth.keys...)
+		auth.mu.Unlock()
+		if len(deletedIDs) != 1 || deletedIDs[0] != 1201 {
+			t.Fatalf("expected only Hub-owned key 1201 deleted, got %v", deletedIDs)
+		}
+		if len(remainingKeys) != 1 || remainingKeys[0].ID != 9999 {
+			t.Fatalf("expected manual key 9999 preserved, got %+v", remainingKeys)
 		}
 	})
 
@@ -551,13 +649,24 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 		}
 		fp := strings.Fields(string(fpOut))[1]
 
+		deps.lookupOwnership = func(context.Context, string, string, string) (*signing.ManagedKeyOwnership, error) {
+			return &signing.ManagedKeyOwnership{
+				GitHubHost:        "github.com",
+				GitHubAccount:     "example-user",
+				GitHubKeyID:       0,
+				Fingerprint:       fp,
+				State:             "cleanup_uncertain",
+				CleanupAuthorized: true,
+			}, nil
+		}
+
 		// First cleanup-signing with key ID 0 and empty listing (both with --state cleanup_uncertain
 		// and without --state) must fail with ErrSigningKeyWriteUncertain and leave local key intact.
 		for _, extraArgs := range [][]string{
 			{"--account", "example-user", "--key-id", "0", "--fingerprint", fp, "--state", "cleanup_uncertain"},
 			{"--account", "example-user", "--key-id", "0", "--fingerprint", fp},
 		} {
-			earlyCmd := newHubRunnerCleanupSigningCommand(deps)
+			earlyCmd := newHubRunnerCleanupSigningCommand(nil, deps)
 			earlyCmd.SetOut(io.Discard)
 			earlyCmd.SetErr(io.Discard)
 			earlyCmd.SetArgs(extraArgs)
@@ -575,7 +684,7 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 		auth.keys = []signing.GitHubSigningKey{delayedKey}
 		auth.mu.Unlock()
 
-		finalCmd := newHubRunnerCleanupSigningCommand(deps)
+		finalCmd := newHubRunnerCleanupSigningCommand(nil, deps)
 		finalCmd.SetOut(io.Discard)
 		finalCmd.SetArgs([]string{"--account", "example-user", "--key-id", "0", "--fingerprint", fp, "--state", "cleanup_uncertain"})
 		if err := finalCmd.ExecuteContext(t.Context()); err != nil {

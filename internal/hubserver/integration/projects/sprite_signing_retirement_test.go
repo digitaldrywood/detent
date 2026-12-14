@@ -246,9 +246,25 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 	var lease tracker.NativeLease
 	hubfixture.Decode(t, claimResp, &lease)
 
+	runnerIdentityPath := "/api/v2/organizations/" + string(scope.Organization) + "/runners/" + runner.RunnerID
+	readRunnerIdentity := func() runnerauth.Identity {
+		t.Helper()
+		resp := hubfixture.Request(t, f.Hub.Handler(), http.MethodGet, runnerIdentityPath, runner.Credential, nil)
+		hubfixture.RequireStatus(t, resp, http.StatusOK)
+		var id runnerauth.Identity
+		hubfixture.Decode(t, resp, &id)
+		return id
+	}
+	if activeID := readRunnerIdentity(); activeID.SigningKey == nil || activeID.SigningKey.CleanupAuthorized {
+		t.Fatalf("active member must not authorize signing key cleanup: %+v", activeID.SigningKey)
+	}
+
 	// Mark member deleting while active work still needs to sign and publish its final Change,
 	// then drive the existing ScaleSpritePool lifecycle owner.
 	spriteFixtureExec(t, f, `UPDATE runner_sprite_memberships SET state='deleting', signing_key_state='cleanup_pending' WHERE organization_id=$1 AND name=$2`, scope.Organization, member.Name)
+	if drainingID := readRunnerIdentity(); drainingID.SigningKey == nil || drainingID.SigningKey.CleanupAuthorized {
+		t.Fatalf("retiring member holding active lease must not authorize signing key cleanup: %+v", drainingID.SigningKey)
+	}
 	if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
 		t.Fatalf("ScaleSpritePool while active work held: %v", err)
 	}
@@ -299,6 +315,10 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 		Reason:       "completed",
 	})
 	hubfixture.RequireStatus(t, releaseResp, http.StatusNoContent)
+
+	if drainedID := readRunnerIdentity(); drainedID.SigningKey == nil || !drainedID.SigningKey.CleanupAuthorized || drainedID.SigningKey.GitHubKeyID != 1290086 {
+		t.Fatalf("drained retiring member must authorize exact owned signing key cleanup: %+v", drainedID.SigningKey)
+	}
 
 	if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
 		t.Fatalf("ScaleSpritePool after durable final publication finished: %v", err)
@@ -1014,6 +1034,102 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 		got := afterView.Members[0]
 		if got.State != "deleting" || got.SigningKeyState != "creating" || got.SigningKeyAccount != "race-owner" {
 			t.Fatalf("retirement overwrote concurrent creating reservation: %+v", got)
+		}
+	})
+
+	t.Run("failed-provisioning RetirePoolSpriteReservation pauses after initial read while creating reservation commits and preserves reservation", func(t *testing.T) {
+		fRace, scopeRace, providerRace, baseOpsRace := newSpritePoolFixture(t, "")
+		setSpriteAllocationFixture(t, fRace, 1, 0)
+		if err := baseOpsRace.ScaleSpritePool(t.Context(), scopeRace, false); err != nil {
+			t.Fatal(err)
+		}
+		runnerRace := providerRace.runners[0]
+		viewRace, err := baseOpsRace.SpritePoolResponse(t.Context(), scopeRace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		memberName := viewRace.Members[0].Name
+		enrollmentID := viewRace.Members[0].EnrollmentID
+
+		if err := fRace.Hub.Repository.WriteTenant(t.Context(), scopeRace.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+			membership, err := w.RunnerSpriteMembershipByEnrollment(t.Context(), enrollmentID)
+			if err != nil {
+				return err
+			}
+			membership.State = "bootstrapping"
+			return w.UpdateRunnerSpriteMembership(t.Context(), membership)
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		readPaused := make(chan struct{})
+		releaseRead := make(chan struct{})
+		var releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(releaseRead) }) })
+
+		pausingRepo := &pausingSpriteMemberRepository{
+			Repository:  fRace.Hub.Repository,
+			targetName:  memberName,
+			readPaused:  readPaused,
+			releaseRead: releaseRead,
+		}
+		placementRace := testPlacementOps(fRace.Hub)
+		hostRace := testSpriteHost{hub: fRace.Hub, placement: placementRace, clock: providerRace.clock}
+		opsRace := projectops.NewSprites(projectops.SpriteDeps{
+			Repository:        pausingRepo,
+			AccessRepository:  fRace.Hub.Repository,
+			Clock:             providerRace.clock,
+			Logger:            hubfixture.DiscardLogger(),
+			Version:           fRace.Hub.Config.Version,
+			HostedEnabled:     fRace.Hub.Config.Hosted != nil,
+			HostedPublicURL:   fRace.Hub.Config.Hosted.PublicURL,
+			SecretKeys:        fRace.Hub.Config.SecretKeys,
+			SpritesHTTPClient: fRace.Hub.Config.SpritesHTTPClient,
+			Auth:              hostRace,
+			Secrets:           hostRace,
+			Budget:            hostRace,
+			Placement:         placementRace,
+			Runtime:           hostRace,
+		})
+
+		retireDone := make(chan error, 1)
+		go func() {
+			retireDone <- opsRace.RetirePoolSpriteReservation(t.Context(), scopeRace, memberName, "bootstrap failed\n", true)
+		}()
+
+		select {
+		case <-readPaused:
+		case <-t.Context().Done():
+			t.Fatal("timed out waiting for RetirePoolSpriteReservation initial SpriteMember read")
+		}
+
+		signingKeyPath := "/api/v2/organizations/" + string(scopeRace.Organization) + "/runners/" + runnerRace.RunnerID + "/signing-key"
+		putResp := hubfixture.Request(t, fRace.Hub.Handler(), http.MethodPut, signingKeyPath, runnerRace.Credential, runnerauth.SigningKeyOwnership{
+			GitHubHost:    "github.com",
+			GitHubAccount: "race-owner",
+			GitHubKeyID:   0,
+			Fingerprint:   "SHA256:racedreservationfp",
+			State:         "creating",
+		})
+		if putResp.Code != http.StatusOK {
+			t.Fatalf("PUT signing-key creating status = %d: %s", putResp.Code, putResp.Body.String())
+		}
+
+		releaseOnce.Do(func() { close(releaseRead) })
+		if retireErr := <-retireDone; retireErr != nil {
+			t.Fatalf("RetirePoolSpriteReservation err = %v, want nil", retireErr)
+		}
+
+		var persisted runnerstore.SpriteMembership
+		if err := fRace.Hub.Repository.ReadTenantSnapshot(t.Context(), scopeRace.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			persisted, err = r.RunnerSpriteMembershipByEnrollment(t.Context(), enrollmentID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if persisted.State != "deleting" || persisted.SigningKeyState != "creating" || persisted.SigningKeyGitHubAccount != "race-owner" || persisted.SigningKeyFingerprint != "SHA256:racedreservationfp" {
+			t.Fatalf("RetirePoolSpriteReservation overwrote concurrent creating reservation: %+v", persisted)
 		}
 	})
 

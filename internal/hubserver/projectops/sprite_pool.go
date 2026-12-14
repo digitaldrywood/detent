@@ -1237,7 +1237,10 @@ func (s *SpriteService) updateSpritePoolMember(ctx context.Context, scope hubsco
 		if err != nil {
 			return err
 		}
-		member := spriteMembershipRecord(row)
+		member, err := w.RunnerSpriteMembershipByEnrollment(ctx, row.EnrollmentID)
+		if err != nil {
+			return err
+		}
 		if err := update(&member); err != nil {
 			return err
 		}

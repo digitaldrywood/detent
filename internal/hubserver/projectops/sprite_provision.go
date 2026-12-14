@@ -419,10 +419,17 @@ func (s *SpriteService) cancelPoolSpriteReservation(ctx context.Context, scope h
 		if row.EnrollmentID != member.EnrollmentID {
 			return corestore.ErrRevisionConflict
 		}
-		if row.State != "bootstrapping" && row.State != "deleting" {
+		updated, err := w.RunnerSpriteMembershipByEnrollment(ctx, row.EnrollmentID)
+		if err != nil {
+			return err
+		}
+		if updated.EnrollmentID != member.EnrollmentID {
+			return corestore.ErrRevisionConflict
+		}
+		if updated.State != "bootstrapping" && updated.State != "deleting" {
 			return nil
 		}
-		enrollment, err := w.RunnerEnrollment(ctx, row.EnrollmentID)
+		enrollment, err := w.RunnerEnrollment(ctx, updated.EnrollmentID)
 		if err != nil {
 			return err
 		}
@@ -431,8 +438,11 @@ func (s *SpriteService) cancelPoolSpriteReservation(ctx context.Context, scope h
 				return err
 			}
 		}
-		updated := spriteMembershipRecord(row)
-		updated.State = "deleted"
+		if spriteMemberRowNeedsSigningKeyCleanup(spriteMemberFromMembership(updated)) {
+			updated.State = "deleting"
+		} else {
+			updated.State = "deleted"
+		}
 		updated.BootstrapLog += cause.Error() + " before paid creation; its reservation was cancelled\n"
 		return w.UpdateRunnerSpriteMembership(ctx, updated)
 	})
@@ -463,10 +473,15 @@ func (s *SpriteService) RetirePoolSpriteReservation(ctx context.Context, scope h
 		if err != nil {
 			return err
 		}
+		lockedMembership, err := w.RunnerSpriteMembershipByEnrollment(ctx, row.EnrollmentID)
+		if err != nil {
+			return err
+		}
+		row = spriteMemberFromMembership(lockedMembership)
 		if row.State != "bootstrapping" {
 			return nil
 		}
-		updated := spriteMembershipRecord(row)
+		updated := lockedMembership
 		updated.State = "deleting"
 		updated.BootstrapLog += log
 		if spriteMemberRowNeedsSigningKeyCleanup(row) {
@@ -923,10 +938,16 @@ func (s *SpriteService) bootstrapPoolSprite(ctx context.Context, scope hubscope.
 		if row.EnrollmentID != member.EnrollmentID {
 			return corestore.ErrRevisionConflict
 		}
-		if row.State != "bootstrapping" {
+		updated, err := w.RunnerSpriteMembershipByEnrollment(ctx, row.EnrollmentID)
+		if err != nil {
+			return err
+		}
+		if updated.EnrollmentID != member.EnrollmentID {
+			return corestore.ErrRevisionConflict
+		}
+		if updated.State != "bootstrapping" {
 			return errSpriteReservationStale
 		}
-		updated := spriteMembershipRecord(row)
 		updated.State = "enrolled"
 		updated.BootstrapLog += "Checkpoint completed\n"
 		updated.IdleSince = s.deps.Clock()

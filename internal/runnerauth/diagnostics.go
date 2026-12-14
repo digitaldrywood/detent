@@ -14,12 +14,13 @@ type BackendSignIn struct {
 }
 
 type SigningKeyOwnership struct {
-	GitHubHost    string `json:"github_host"`
-	GitHubAccount string `json:"github_account"`
-	GitHubKeyID   int64  `json:"github_key_id"`
-	Fingerprint   string `json:"fingerprint"`
-	State         string `json:"state"`
-	CleanupError  string `json:"cleanup_error,omitempty"`
+	GitHubHost        string `json:"github_host"`
+	GitHubAccount     string `json:"github_account"`
+	GitHubKeyID       int64  `json:"github_key_id"`
+	Fingerprint       string `json:"fingerprint"`
+	State             string `json:"state"`
+	CleanupError      string `json:"cleanup_error,omitempty"`
+	CleanupAuthorized bool   `json:"cleanup_authorized,omitempty"`
 }
 
 func (k SigningKeyOwnership) Validate() error {

@@ -24,14 +24,15 @@ const (
 )
 
 type ManagedKeyOwnership struct {
-	GitHubHost    string `json:"github_host"`
-	GitHubAccount string `json:"github_account"`
-	GitHubKeyID   int64  `json:"github_key_id"`
-	Fingerprint   string `json:"fingerprint"`
-	KeyPath       string `json:"key_path,omitempty"`
-	Title         string `json:"title,omitempty"`
-	State         string `json:"state,omitempty"`
-	CleanupError  string `json:"cleanup_error,omitempty"`
+	GitHubHost        string `json:"github_host"`
+	GitHubAccount     string `json:"github_account"`
+	GitHubKeyID       int64  `json:"github_key_id"`
+	Fingerprint       string `json:"fingerprint"`
+	KeyPath           string `json:"key_path,omitempty"`
+	Title             string `json:"title,omitempty"`
+	State             string `json:"state,omitempty"`
+	CleanupError      string `json:"cleanup_error,omitempty"`
+	CleanupAuthorized bool   `json:"cleanup_authorized,omitempty"`
 }
 
 type SetupManagedOptions struct {

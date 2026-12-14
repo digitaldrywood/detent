@@ -202,13 +202,39 @@ func RunnerIdentityRecord(ctx context.Context, reader tenantstore.Reader, record
 		member, memberErr := reader.RunnerSpriteMembershipByEnrollment(ctx, record.EnrollmentID)
 		if memberErr == nil {
 			if member.SigningKeyState != "" && member.SigningKeyState != "cleaned" && (member.SigningKeyGitHubID > 0 || member.SigningKeyFingerprint != "") {
+				cleanupAuthorized := false
+				if (member.State == "deleting" || member.State == "deleted") &&
+					(member.SigningKeyState == "cleanup_pending" || member.SigningKeyState == "cleanup_uncertain") {
+					var (
+						held    bool
+						holdErr error
+					)
+					if spriteReader, ok := reader.(interface {
+						SpriteMemberHoldsWork(context.Context, string) (bool, error)
+					}); ok {
+						held, holdErr = spriteReader.SpriteMemberHoldsWork(ctx, record.EnrollmentID)
+						if holdErr != nil {
+							return runnerauth.Identity{}, holdErr
+						}
+						cleanupAuthorized = !held
+					} else if leaseReader, ok := reader.(interface {
+						RunnerHasUnreleasedLease(context.Context, string) (bool, error)
+					}); ok {
+						held, holdErr = leaseReader.RunnerHasUnreleasedLease(ctx, record.RunnerID)
+						if holdErr != nil {
+							return runnerauth.Identity{}, holdErr
+						}
+						cleanupAuthorized = !held
+					}
+				}
 				signingKey = &runnerauth.SigningKeyOwnership{
-					GitHubHost:    member.SigningKeyGitHubHost,
-					GitHubAccount: member.SigningKeyGitHubAccount,
-					GitHubKeyID:   member.SigningKeyGitHubID,
-					Fingerprint:   member.SigningKeyFingerprint,
-					State:         member.SigningKeyState,
-					CleanupError:  member.SigningKeyCleanupError,
+					GitHubHost:        member.SigningKeyGitHubHost,
+					GitHubAccount:     member.SigningKeyGitHubAccount,
+					GitHubKeyID:       member.SigningKeyGitHubID,
+					Fingerprint:       member.SigningKeyFingerprint,
+					State:             member.SigningKeyState,
+					CleanupError:      member.SigningKeyCleanupError,
+					CleanupAuthorized: cleanupAuthorized,
 				}
 			}
 		} else if !errors.Is(memberErr, corestore.ErrNotFound) {
