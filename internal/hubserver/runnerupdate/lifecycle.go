@@ -97,7 +97,7 @@ func (s *Service) ReportLifecycle(ctx context.Context, scope hubapi.Scope, id st
 		case report.State == runnerauth.LifecycleUpdating:
 			rollout, refusal, err = s.authorizeLifecycleUpdate(ctx, w, id, report, command.UpdateRequestID)
 		case report.State == runnerauth.LifecycleDraining && report.TargetVersion != "":
-			_, refusal, err = s.authorizeLifecycleUpdate(ctx, w, id, report, command.UpdateRequestID)
+			rollout, refusal, err = s.authorizeLifecycleUpdate(ctx, w, id, report, command.UpdateRequestID)
 		case report.State == runnerauth.LifecycleShuttingDown && report.Reason == "update":
 			if report.TargetVersion == "" {
 				refusal = runnerstore.LifecycleUpdateNotOffered
@@ -151,9 +151,9 @@ func (s *Service) authorizeLifecycleUpdate(ctx context.Context, w tenantstore.Wr
 		return runnerstore.Rollout{}, runnerstore.LifecycleUpdateNotOffered, nil
 	}
 	if !runner.UpdateRequest.Urgent && (state.Observation == nil || runner.UpdateRequest.ExpectedBuildRevision != state.Observation.Revision) {
-		var lifecycle *runnerauth.Lifecycle
+		var lifecycle *runnerstore.LifecycleRecord
 		if owner, ok := w.(runnerstore.LifecycleReader); ok {
-			lifecycle, err = owner.RunnerLifecycle(ctx, id)
+			lifecycle, err = owner.RunnerLifecycleRecord(ctx, id)
 			if err != nil && !errors.Is(err, corestore.ErrNotFound) {
 				return runnerstore.Rollout{}, "", err
 			}

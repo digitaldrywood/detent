@@ -60,9 +60,9 @@ func (s *Service) StoreObservation(ctx context.Context, writer tenantstore.Write
 		return err
 	}
 	lifecycleOwner, ok := writer.(runnerstore.LifecycleReader)
-	var lifecycle *runnerauth.Lifecycle
+	var lifecycle *runnerstore.LifecycleRecord
 	if ok {
-		lifecycle, err = lifecycleOwner.RunnerLifecycle(ctx, identity.RunnerID)
+		lifecycle, err = lifecycleOwner.RunnerLifecycleRecord(ctx, identity.RunnerID)
 		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
 			return err
 		}
@@ -86,7 +86,7 @@ func carryValidReceipt(report *runnerauth.UpdateObservation, stored *runnerauth.
 	return stored.Receipt
 }
 
-func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer, identity runnerstore.Identity, state runnerstore.UpdateState, report runnerauth.UpdateObservation, now time.Time, lifecycle *runnerauth.Lifecycle, published bool) error {
+func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer, identity runnerstore.Identity, state runnerstore.UpdateState, report runnerauth.UpdateObservation, now time.Time, lifecycle *runnerstore.LifecycleRecord, published bool) error {
 	supportsLifecycle := lifecycle != nil && lifecycle.MatchesBuild(report.Running)
 	policy, err := readTargetPolicy(ctx, writer, identity.RunnerID)
 	if err != nil {
@@ -178,7 +178,7 @@ func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer
 	return writer.SetRunnerUpdateDesired(ctx, identity.RunnerID, identity.Revision, requestID)
 }
 
-func (s *Service) reconcilePendingSelection(ctx context.Context, writer tenantstore.Writer, identity runnerstore.Identity, state runnerstore.UpdateState, report runnerauth.UpdateObservation, now time.Time, lifecycle *runnerauth.Lifecycle, target string, held bool) error {
+func (s *Service) reconcilePendingSelection(ctx context.Context, writer tenantstore.Writer, identity runnerstore.Identity, state runnerstore.UpdateState, report runnerauth.UpdateObservation, now time.Time, lifecycle *runnerstore.LifecycleRecord, target string, held bool) error {
 	supportsLifecycle := lifecycle != nil && lifecycle.MatchesBuild(report.Running)
 	current := state.Desired
 	if current == nil || state.DesiredAutomatic {
