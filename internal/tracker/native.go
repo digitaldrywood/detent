@@ -552,6 +552,11 @@ type NativeProject struct {
 	Profile             string            `json:"profile"`
 	States              []NativeState     `json:"states"`
 	RequireDependencies bool              `json:"require_dependencies"`
+	Paused              bool              `json:"paused,omitempty"`
+	PauseReason         string            `json:"pause_reason,omitempty"`
+	PausedAt            *time.Time        `json:"paused_at,omitempty"`
+	PauseExitAt         *time.Time        `json:"pause_exit_at,omitempty"`
+	PauseExitIssue      NativeWorkItemID  `json:"pause_exit_issue,omitempty"`
 }
 
 type NativeClaim struct {

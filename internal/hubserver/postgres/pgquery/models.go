@@ -4614,6 +4614,11 @@ type ProjectSetting struct {
 	IconImageSha256                 string
 	PageSourceAt                    time.Time
 	GithubReconciliationInitialized bool
+	Paused                          bool
+	PauseReason                     string
+	PausedAt                        *time.Time
+	PauseExitAt                     *time.Time
+	PauseExitIssueID                *string
 }
 
 type ProjectSlug struct {

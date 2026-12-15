@@ -132,6 +132,8 @@ func TestPostgresMCPProjectParity(t *testing.T) {
 				{"command_git_hub_batch", operatortool.GitHubBatchInput{Action: "discover"}},
 				{operatortool.UpdateSpritePool, operatortool.SpritePoolInput{MinRunners: 0, MaxRunners: 0, IdleSeconds: 600}},
 				{operatortool.UpdateProjectSpriteAllocation, operatortool.SpriteAllocationInput{DesiredCount: 0}},
+				{operatortool.PauseProject, operatortool.PauseProjectInput{Reason: "parity maintenance pause"}},
+				{operatortool.UnpauseProject, operatortool.UnpauseProjectInput{}},
 			} {
 				t.Run(test.name, func(t *testing.T) {
 					project := string(f.project.ID)

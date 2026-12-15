@@ -183,6 +183,8 @@ func TestPostgresEntryKeyProjectCatalog(t *testing.T) {
 				{"rename_project", fmt.Sprintf(`{"name":%q,"expected_revision":"1"}`, org+" renamed")},
 				{"update_project_integration", `{"expected_revision":"2","intake":"disabled","projection":"disabled","repository_enabled":false,"duplicate_challenge":false}`},
 				{operatortool.UpdateProjectModelSelection, fmt.Sprintf(`{"expected_revision":"1","selection":{"stages":{"code":{"model":%q}}}}`, org+"_model")},
+				{operatortool.PauseProject, `{"reason":"catalog pause test"}`},
+				{operatortool.UnpauseProject, `{}`},
 			} {
 				t.Run(test.name, func(t *testing.T) {
 					arguments := fmt.Sprintf(`{"project_id":%q,"request_id":%q,"input":%s}`, project, org+"_"+test.name, test.input)
@@ -209,7 +211,7 @@ func TestPostgresEntryKeyProjectCatalog(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				if record.Core.Name != org+" renamed" || record.Settings.DuplicateChallenge || record.Settings.Revision != 3 || record.Settings.ModelRevision != 2 {
+				if record.Core.Name != org+" renamed" || record.Settings.DuplicateChallenge || record.Settings.Revision != 5 || record.Settings.ModelRevision != 2 || record.Settings.Paused {
 					t.Fatalf("mutations not persisted exactly once: %+v", record)
 				}
 				return nil

@@ -668,8 +668,39 @@ func (d Deps) readNativeClaimCandidatesAfter(ctx context.Context, scope hubscope
 		if err != nil {
 			return err
 		}
-		if !NativeClaimProjectEnabled(project) {
-			return ErrNoClaimableWork
+		if !NativeClaimProjectEnabledAt(project, now) {
+			if request.SessionID == "" || after.WorkItemID != "" {
+				return ErrNoClaimableWork
+			}
+			lease, leaseErr := r.LeaseBySession(ctx, request.SessionID)
+			if errors.Is(leaseErr, corestore.ErrNotFound) {
+				return ErrNoClaimableWork
+			}
+			if leaseErr != nil {
+				return leaseErr
+			}
+			policy, policyErr := r.ProjectPolicy(ctx, scope.Project)
+			if errors.Is(policyErr, corestore.ErrNotFound) {
+				return missingClaimPolicyRefusal(ctx, r, scope.Project, request.PolicyID)
+			}
+			if policyErr != nil {
+				return policyErr
+			}
+			if policy.PolicyID != request.PolicyID {
+				return claimPolicyRefusal(ctx, r, scope.Project, request.PolicyID)
+			}
+			item, itemErr := r.WorkItemByID(ctx, scope.Project, lease.IssueID)
+			if itemErr != nil {
+				return itemErr
+			}
+			candidate := claimstore.Candidate{OrganizationID: item.OrganizationID, ProjectID: item.ProjectID, WorkItemID: item.NativeID, ID: item.ID, Revision: item.Revision, State: hubapi.ValueOrEmpty(item.WorkflowStateName), CreatedAt: item.NativeCreatedAt}
+			shared := hubrecords.NativeClaimPlan{Project: project, Policy: policy, Replay: &lease}
+			plan, planErr := d.ReadNativeClaimPlanRows(ctx, scope, request, now, r, &candidate, shared)
+			if planErr != nil {
+				return planErr
+			}
+			scan.Replay = &plan
+			return nil
 		}
 		policy, err := r.ProjectPolicy(ctx, scope.Project)
 		if errors.Is(err, corestore.ErrNotFound) {
@@ -959,7 +990,16 @@ func (d Deps) claimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 		if err != nil {
 			return err
 		}
-		if !NativeClaimProjectEnabled(project) {
+		if plan.Replay == nil {
+			if !NativeClaimProjectEnabledAt(project, authoritativeNow) {
+				return ErrNoClaimableWork
+			}
+			if project.Settings.Paused {
+				if err := w.ClearProjectPause(ctx, scope.Project); err != nil {
+					return err
+				}
+			}
+		} else if !NativeClaimProjectEnabled(project) {
 			return ErrNoClaimableWork
 		}
 		if project.Core.Profile == "github_compatible" && !hubrecords.SameWorkItemProjectPlan(plan.Project, project) {
@@ -1582,12 +1622,20 @@ func (d Deps) ReadNativeClaimPlanRows(ctx context.Context, scope hubscope.Native
 	plan := shared
 	readRows := func(r tenantstore.Reader) error {
 		var err error
+		if request.SessionID != "" && plan.Replay == nil {
+			lease, err := r.LeaseBySession(ctx, request.SessionID)
+			if err == nil {
+				plan.Replay = &lease
+			} else if !errors.Is(err, corestore.ErrNotFound) {
+				return err
+			}
+		}
 		if plan.Project.Core.ID == "" {
 			plan.Project, err = r.ProjectRecord(ctx, scope.Project)
 			if err != nil {
 				return err
 			}
-			if !NativeClaimProjectEnabled(plan.Project) {
+			if plan.Replay == nil && !NativeClaimProjectEnabledAt(plan.Project, now) || plan.Replay != nil && !NativeClaimProjectEnabled(plan.Project) {
 				return ErrNoClaimableWork
 			}
 			plan.Policy, err = r.ProjectPolicy(ctx, scope.Project)
@@ -1599,14 +1647,6 @@ func (d Deps) ReadNativeClaimPlanRows(ctx context.Context, scope hubscope.Native
 			}
 			if plan.Policy.PolicyID != request.PolicyID {
 				return claimPolicyRefusal(ctx, r, scope.Project, request.PolicyID)
-			}
-		}
-		if request.SessionID != "" && plan.Replay == nil {
-			lease, err := r.LeaseBySession(ctx, request.SessionID)
-			if err == nil {
-				plan.Replay = &lease
-			} else if !errors.Is(err, corestore.ErrNotFound) {
-				return err
 			}
 		}
 		if plan.Replay != nil {
@@ -2049,6 +2089,10 @@ func NativeClaimProjectEnabled(project projectstore.Record) bool {
 		return false
 	}
 	return project.Core.Profile == "native" || project.Core.Profile == "github_compatible" && project.Settings.RepositoryEnabled && strings.TrimSpace(project.Settings.Repository) != ""
+}
+
+func NativeClaimProjectEnabledAt(project projectstore.Record, now time.Time) bool {
+	return NativeClaimProjectEnabled(project) && !project.Settings.PauseActive(now)
 }
 
 func NativeCompatibleClaimSource(cutoverSourceReference func(tracker.NativeIssue) (string, int, error), project projectstore.Record, issue tracker.NativeIssue, candidate claimstore.Candidate) bool {

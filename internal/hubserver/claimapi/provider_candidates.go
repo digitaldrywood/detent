@@ -116,7 +116,7 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 		if err != nil {
 			return err
 		}
-		if !NativeClaimProjectEnabled(project) {
+		if !NativeClaimProjectEnabledAt(project, now) {
 			return ErrNoClaimableWork
 		}
 		projectPolicy, err = r.ProjectPolicy(ctx, scope.Project)

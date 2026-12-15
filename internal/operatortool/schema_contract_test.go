@@ -109,6 +109,8 @@ func TestCatalogDecoderContract(t *testing.T) {
 		"import_sprite_usage":            reflect.TypeFor[ProjectRequest[SpriteUsageInput]](),
 		UpdateSpritePool:                 reflect.TypeFor[ProjectRequest[SpritePoolInput]](),
 		UpdateProjectSpriteAllocation:    reflect.TypeFor[ProjectRequest[SpriteAllocationInput]](),
+		PauseProject:                     reflect.TypeFor[ProjectRequest[PauseProjectInput]](),
+		UnpauseProject:                   reflect.TypeFor[ProjectRequest[UnpauseProjectInput]](),
 		GetOrganizationModelSelection:    reflect.TypeFor[ModelSelectionReadRequest](),
 		GetProjectModelSelection:         reflect.TypeFor[ModelSelectionReadRequest](),
 		UpdateOrganizationModelSelection: reflect.TypeFor[ProjectRequest[ModelSelectionInput]](),

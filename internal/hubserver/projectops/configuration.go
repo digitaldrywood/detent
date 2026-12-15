@@ -23,6 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/receiptstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerfleet"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
@@ -70,6 +71,7 @@ type ProjectConfigurationPlan struct {
 	Record      postgres.ConfigurationProject
 	Command     postgres.ConfigurationCommand
 	View        runnerauth.ProjectConfiguration
+	Pause       projectstore.Pause
 	Diagnostics *runnerauth.ProjectDiagnostics
 }
 
@@ -94,7 +96,15 @@ func (c *ConfigurationService) ProjectConfigurationCommand(ctx context.Context, 
 		return operatortool.Result{}, err
 	}
 	if name == operatortool.LocalProjectConfiguration || plan.Identity.RunnerID == "" {
-		return operatortool.EncodeResult(plan.View)
+		view := plan.View
+		if plan.Pause.Paused {
+			view.Paused = true
+			view.PauseReason = plan.Pause.Reason
+			view.PausedAt = plan.Pause.PausedAt
+			view.PauseExitAt = plan.Pause.ExitAt
+			view.PauseExitIssue = string(plan.Pause.ExitIssue)
+		}
+		return operatortool.EncodeResult(view)
 	}
 	operation := name + " " + args.RunnerID + " " + args.ProjectID
 	hash, err := hubapi.CommandHash(args)
@@ -348,13 +358,14 @@ func (c *ConfigurationService) ReadProjectConfigurationPlan(ctx context.Context,
 		if err := c.deps.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
-		current, err := r.Project(ctx, scope.Project)
-		if errors.Is(err, corestore.ErrNotFound) || err == nil && current.DeletedAt != nil {
+		current, err := r.ProjectMetadata(ctx, scope.Project)
+		if errors.Is(err, corestore.ErrNotFound) || err == nil && current.Core.DeletedAt != nil {
 			return hubapi.NativeNotFound()
 		}
 		if err != nil {
 			return err
 		}
+		plan.Pause = current.Settings.EffectivePause(now)
 		runnerID := args.RunnerID
 		if runnerID == "" {
 			reader, ok := r.(runnerstore.ProjectObservationRunnerPageReader)
