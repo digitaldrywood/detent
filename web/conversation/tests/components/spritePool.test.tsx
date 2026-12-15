@@ -508,4 +508,404 @@ describe("Sprite pool setup and attention", () => {
       }
     }
   });
+
+  it("shows scoped console, provider, GitHub and signing commands in the organization pool dialog and clears them when ready", async () => {
+    const members = [
+      {
+        ...member,
+        name: "sprite-alpha",
+        organization: "example-org-one",
+        status: "awaiting_login",
+        waiting_for: [
+          { check: "provider", command: "codex login --device-auth" },
+          { check: "github", command: "gh auth login --hostname github.com --git-protocol https" },
+          { check: "github", command: "gh auth setup-git" },
+        ],
+      },
+      {
+        ...member,
+        name: "sprite-beta",
+        organization: "example-org-two",
+        status: "ready",
+        waiting_for: [{ check: "commit_signing", command: "" }],
+      },
+      {
+        ...member,
+        name: "sprite-unresolved",
+        organization: "",
+        status: "awaiting_login",
+        waiting_for: [{ check: "provider", command: "claude auth login" }],
+      },
+      {
+        ...member,
+        name: "sprite-ready",
+        organization: "example-org-one",
+        status: "ready",
+        waiting_for: [],
+      },
+    ];
+    mountPool({ ...emptyPool, max_runners: 4, members }, true);
+    fireEvent.click(await screen.findByRole("button", { name: "Configure pool" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Organization Sprite pool" }));
+    expect(dialog.getByText("sprite console -o example-org-one -s sprite-alpha")).toBeDefined();
+    expect(dialog.getByText("codex login --device-auth")).toBeDefined();
+    expect(dialog.getByText("gh auth login --hostname github.com --git-protocol https")).toBeDefined();
+    expect(dialog.getByText("gh auth setup-git")).toBeDefined();
+    expect(dialog.getByText("sprite console -o example-org-two -s sprite-beta")).toBeDefined();
+    const signingGuidance = dialog.getByTestId("sprite-commit-signing-guidance");
+    expect(within(signingGuidance).getByText("detent hub runner setup-signing")).toBeDefined();
+    expect(signingGuidance.textContent).not.toContain("PRIVATE KEY");
+    expect(dialog.getByTestId("sprite-console-org-unresolved")).toBeDefined();
+    expect(dialog.queryByRole("button", { name: /console command for sprite-unresolved/ })).toBeNull();
+    expect(dialog.getByText("claude auth login")).toBeDefined();
+    expect(dialog.queryByText(/SPRITE_ORG/)).toBeNull();
+    expect(dialog.queryByText(/sprite-ready.*sprite console/)).toBeNull();
+    expect(dialog.queryByText("sprite console -o example-org-one -s sprite-ready")).toBeNull();
+  });
+
+  it("shows console and Claude CLI installation in the pool dialog, withholds Claude login, and clears installation once the executable is present", async () => {
+    let phase: "missing_cli" | "needs_login" | "ready" = "missing_cli";
+    const makePoolResponse = () => ({
+      ...emptyPool,
+      max_runners: 1,
+      members: [
+        {
+          ...member,
+          name: "sprite-claude-cli",
+          organization: "example-org-one",
+          runner_id: "rnr_sprite_claude_cli",
+          status: phase === "missing_cli" ? "awaiting_setup" : phase === "needs_login" ? "awaiting_login" : "ready",
+          waiting_for:
+            phase === "missing_cli"
+              ? [{ check: "provider_cli", command: "npm install -g @anthropic-ai/claude-code" }]
+              : phase === "needs_login"
+                ? [{ check: "provider", command: "claude auth login" }]
+                : [],
+        },
+      ],
+    });
+
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      if (String(input).endsWith("/sprite-pool")) return new Response(JSON.stringify(makePoolResponse()));
+      if (String(input).endsWith("/secrets/fly_sprites_token")) {
+        return new Response(JSON.stringify({ kind: "fly_sprites_token", present: true, organization_slug: "example-org-one" }));
+      }
+      if (String(input).endsWith("/fleet")) {
+        return new Response(JSON.stringify({ ...fleet, runners: [] }));
+      }
+      throw new Error(`Unexpected request ${input}`);
+    }));
+
+    const client = {
+      account: {
+        organization: { id: "org_example", name: "Example organization" },
+        actor: { can_manage: true, can_manage_runners: false },
+        projects: [{ id: "project_example", name: "Example project", can_write: true }],
+        base_path: "/organizations/org_example",
+      },
+      http: { origin: "", apiBase: "/api/v2/organizations/org_example", csrfToken: "csrf" },
+    } as unknown as ConversationClient;
+
+    const router = createRouter({
+      routeTree: createRootRoute({ component: RunnersSettings }),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    render(<ClientContext.Provider value={client}><RouterProvider router={router as never} /></ClientContext.Provider>);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Configure pool" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Organization Sprite pool" }));
+
+    expect(await dialog.findByText("sprite console -o example-org-one -s sprite-claude-cli")).toBeDefined();
+    expect(dialog.getByText("Provider CLI missing")).toBeDefined();
+    expect(dialog.getByText("npm install -g @anthropic-ai/claude-code")).toBeDefined();
+    expect(dialog.queryByText("claude auth login")).toBeNull();
+
+    phase = "needs_login";
+    fireEvent.click(dialog.getByRole("button", { name: "Reload pool" }));
+
+    await waitFor(() => {
+      expect(dialog.queryByText("npm install -g @anthropic-ai/claude-code")).toBeNull();
+    });
+    expect(dialog.queryByText("Provider CLI missing")).toBeNull();
+    expect(dialog.getByText("sprite console -o example-org-one -s sprite-claude-cli")).toBeDefined();
+    expect(dialog.getByText("claude auth login")).toBeDefined();
+
+    phase = "ready";
+    fireEvent.click(dialog.getByRole("button", { name: "Reload pool" }));
+
+    await waitFor(() => {
+      expect(dialog.queryByText("claude auth login")).toBeNull();
+    });
+    expect(dialog.queryByText("sprite console -o example-org-one -s sprite-claude-cli")).toBeNull();
+  });
+
+  it("refreshes fleet readiness on Reload pool so a cleared Codex login disappears from both the dialog and the runner card", async () => {
+    let codexReady = false;
+    const baseRunner = fleet.runners[0]!;
+    const makeFleetResponse = () => ({
+      ...fleet,
+      runners: [
+        {
+          ...baseRunner,
+          id: "rnr_sprite_alpha",
+          machine_id: "machine_sprite_alpha",
+          display_name: "sprite-alpha",
+          hostname: "sprite-alpha.example.internal",
+          health: codexReady ? "healthy" : "needs_attention",
+          connection_health: "online",
+          sprite: {
+            name: "sprite-alpha",
+            organization: "example-org-one",
+            status: codexReady ? "ready" : "awaiting_login",
+            can_wake: false,
+            wake_failed: false,
+          },
+          problems: codexReady
+            ? []
+            : [
+                {
+                  code: "backend_missing",
+                  subject: "codex",
+                  check: "provider sign-in",
+                  message: "not signed in",
+                  fix_hint: "Sign in on this runner, then wait for its next heartbeat.",
+                  fix_command: "codex login --device-auth",
+                  first_seen: "2026-12-08T00:00:00Z",
+                },
+              ],
+        },
+      ],
+    });
+    const makePoolResponse = () => ({
+      ...emptyPool,
+      max_runners: 1,
+      members: [
+        {
+          ...member,
+          name: "sprite-alpha",
+          organization: "example-org-one",
+          runner_id: "rnr_sprite_alpha",
+          status: codexReady ? "ready" : "awaiting_login",
+          waiting_for: codexReady ? [] : [{ check: "provider", command: "codex login --device-auth" }],
+        },
+      ],
+    });
+
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      if (String(input).endsWith("/sprite-pool")) return new Response(JSON.stringify(makePoolResponse()));
+      if (String(input).endsWith("/secrets/fly_sprites_token")) {
+        return new Response(JSON.stringify({ kind: "fly_sprites_token", present: true, organization_slug: "example-org-one" }));
+      }
+      if (String(input).endsWith("/fleet")) return new Response(JSON.stringify(makeFleetResponse()));
+      throw new Error(`Unexpected request ${input}`);
+    }));
+
+    const client = {
+      account: {
+        organization: { id: "org_example", name: "Example organization" },
+        actor: { can_manage: true, can_manage_runners: false },
+        projects: [{ id: "project_example", name: "Example project", can_write: true }],
+        base_path: "/organizations/org_example",
+      },
+      http: { origin: "", apiBase: "/api/v2/organizations/org_example", csrfToken: "csrf" },
+    } as unknown as ConversationClient;
+
+    const rootRoute = createRootRoute({ component: Outlet });
+    const runnersRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/settings/runners",
+      component: () => <RunnersSettings />,
+    });
+    const router = createRouter({
+      routeTree: rootRoute.addChildren([runnersRoute]),
+      history: createMemoryHistory({ initialEntries: ["/settings/runners"] }),
+    });
+
+    render(<ClientContext.Provider value={client}><RouterProvider router={router as never} /></ClientContext.Provider>);
+
+    const spritesSection = within(await screen.findByTestId("fly-sprites-section"));
+    const attentionButton = await spritesSection.findByRole("button", { name: /Needs attention/ });
+    fireEvent.click(attentionButton);
+    expect(await screen.findByText("codex login --device-auth")).toBeDefined();
+    fireEvent.click(attentionButton);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Configure pool" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Organization Sprite pool" }));
+    expect(await dialog.findByText("codex login --device-auth")).toBeDefined();
+
+    codexReady = true;
+    fireEvent.click(dialog.getByRole("button", { name: "Reload pool" }));
+
+    await waitFor(() => {
+      expect(dialog.queryByText("codex login --device-auth")).toBeNull();
+    });
+    await waitFor(() => {
+      expect(spritesSection.queryByRole("button", { name: /Needs attention/ })).toBeNull();
+    });
+    expect(screen.queryByText("codex login --device-auth")).toBeNull();
+  });
+
+  it("matches enrolled Sprite pool members strictly by runner_id across list and detail views", async () => {
+    const baseRunner = fleet.runners[0]!;
+    const readyRunner = {
+      ...baseRunner,
+      id: "rnr_shared_ready",
+      machine_id: "machine_shared_ready",
+      display_name: "sprite-shared-ready",
+      hostname: "sprite-shared-ready.example.internal",
+      health: "healthy",
+      connection_health: "online",
+      sprite: { name: "sprite-shared", organization: "example-org-one", status: "ready", can_wake: false, wake_failed: false },
+      problems: [],
+    };
+    const waitingRunner = {
+      ...baseRunner,
+      id: "rnr_shared_waiting",
+      machine_id: "machine_shared_waiting",
+      display_name: "sprite-shared-waiting",
+      hostname: "sprite-shared-waiting.example.internal",
+      health: "needs_attention",
+      connection_health: "online",
+      sprite: { name: "sprite-shared", organization: "example-org-two", status: "awaiting_login", can_wake: false, wake_failed: false },
+      problems: [
+        {
+          code: "backend_missing",
+          subject: "claude_code",
+          check: "provider sign-in",
+          message: "not signed in",
+          fix_hint: "Sign in on this runner, then wait for its next heartbeat.",
+          fix_command: "claude auth login",
+          first_seen: "2026-12-08T00:00:00Z",
+        },
+      ],
+    };
+    const poolWithOneRunnerId = {
+      ...emptyPool,
+      max_runners: 2,
+      members: [
+        {
+          ...member,
+          name: "sprite-shared",
+          organization: "example-org-two",
+          runner_id: "rnr_shared_waiting",
+          status: "awaiting_login",
+          waiting_for: [
+            { check: "provider", command: "claude auth login" },
+            { check: "commit_signing", command: "" },
+          ],
+        },
+      ],
+    };
+
+    let poolReads = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      if (String(input).endsWith("/sprite-pool")) {
+        poolReads += 1;
+        return new Response(JSON.stringify(poolWithOneRunnerId));
+      }
+      if (String(input).endsWith("/secrets/fly_sprites_token")) {
+        return new Response(JSON.stringify({ kind: "fly_sprites_token", present: true, organization_slug: "example-org-one" }));
+      }
+      if (String(input).endsWith("/fleet")) {
+        return new Response(JSON.stringify({ ...fleet, runners: [readyRunner, waitingRunner] }));
+      }
+      if (String(input).includes("/capacity") || String(input).includes("/host-history")) {
+        return new Response(JSON.stringify({ suggestions: [], samples: [] }));
+      }
+      throw new Error(`Unexpected request ${input}`);
+    }));
+
+    const client = {
+      account: {
+        organization: { id: "org_example", name: "Example organization" },
+        actor: { can_manage: true, can_manage_runners: false },
+        projects: [{ id: "project_example", name: "Example project", can_write: true }],
+        base_path: "/organizations/org_example",
+      },
+      http: { origin: "", apiBase: "/api/v2/organizations/org_example", csrfToken: "csrf" },
+    } as unknown as ConversationClient;
+
+    const mountRunners = (runnerId?: string) => {
+      const rootRoute = createRootRoute({ component: Outlet });
+      const runnersRoute = createRoute({
+        getParentRoute: () => rootRoute,
+        path: "/settings/runners",
+        component: () => <RunnersSettings {...(runnerId ? { runnerId } : {})} />,
+      });
+      const router = createRouter({
+        routeTree: rootRoute.addChildren([runnersRoute]),
+        history: createMemoryHistory({ initialEntries: ["/settings/runners"] }),
+      });
+      return render(<ClientContext.Provider value={client}><RouterProvider router={router as never} /></ClientContext.Provider>);
+    };
+
+    const listRender = mountRunners();
+    const spritesSection = within(await screen.findByTestId("fly-sprites-section"));
+    const readyCard = (await spritesSection.findByText("sprite-shared-ready")).closest("article")!;
+    const waitingCard = (await spritesSection.findByText("sprite-shared-waiting")).closest("article")!;
+    expect(within(readyCard).queryByRole("button", { name: /Needs attention/ })).toBeNull();
+    const waitingAttention = within(waitingCard).getByRole("button", { name: /Needs attention/ });
+    fireEvent.click(waitingAttention);
+    expect(await screen.findByText("sprite console -o example-org-two -s sprite-shared")).toBeDefined();
+    expect(screen.getByText("claude auth login")).toBeDefined();
+    expect(screen.getByTestId("sprite-commit-signing-guidance")).toBeDefined();
+    expect(screen.queryByText("sprite console -o example-org-one -s sprite-shared")).toBeNull();
+    listRender.unmount();
+
+    const readsBeforeReadyDetail = poolReads;
+    const readyDetailRender = mountRunners("rnr_shared_ready");
+    await screen.findByRole("heading", { name: /sprite-shared-ready/ });
+    await waitFor(() => {
+      expect(poolReads).toBeGreaterThan(readsBeforeReadyDetail);
+    });
+    expect(screen.queryByText("claude auth login")).toBeNull();
+    expect(screen.queryByTestId("sprite-commit-signing-guidance")).toBeNull();
+    expect(screen.queryByText("sprite console -o example-org-one -s sprite-shared")).toBeNull();
+    readyDetailRender.unmount();
+
+    mountRunners("rnr_shared_waiting");
+    await screen.findByRole("heading", { name: /sprite-shared-waiting/ });
+    expect(await screen.findByText("sprite console -o example-org-two -s sprite-shared")).toBeDefined();
+    expect(screen.getAllByText("claude auth login").length).toBeGreaterThan(0);
+    expect(screen.getByTestId("sprite-commit-signing-guidance")).toBeDefined();
+  });
+
+  it("shows the Mac console command without speculative actions when a pool member is awaiting setup before its first readiness report", async () => {
+    const freshMember = {
+      ...member,
+      name: "sprite-fresh-pool",
+      organization: "example-org-two",
+      allocation_project_id: "project_example",
+      status: "awaiting_setup",
+      waiting_for: [],
+    };
+    mountProjectControls({
+      pool: { ...emptyPool, max_runners: 2, members: [freshMember] },
+    });
+    const controlsActions = within(await screen.findByTestId("sprite-setup-actions"));
+    expect(controlsActions.getByText("Run on your Mac")).toBeDefined();
+    expect(controlsActions.getByText("sprite console -o example-org-two -s sprite-fresh-pool")).toBeDefined();
+    expect(controlsActions.queryByText("Run inside the Sprite")).toBeNull();
+    expect(controlsActions.queryByText("codex login --device-auth")).toBeNull();
+    expect(controlsActions.queryByText("claude auth login")).toBeNull();
+    expect(controlsActions.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
+    expect(controlsActions.queryByText("gh auth setup-git")).toBeNull();
+    expect(controlsActions.queryByText("detent hub runner setup-signing")).toBeNull();
+    expect(controlsActions.queryByTestId("sprite-commit-signing-guidance")).toBeNull();
+    cleanup();
+
+    mountPool({ ...emptyPool, max_runners: 2, members: [freshMember] }, true);
+    fireEvent.click(await screen.findByRole("button", { name: "Configure pool" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Organization Sprite pool" }));
+    const dialogActions = within(dialog.getByTestId("sprite-setup-actions"));
+    expect(dialogActions.getByText("Run on your Mac")).toBeDefined();
+    expect(dialogActions.getByText("sprite console -o example-org-two -s sprite-fresh-pool")).toBeDefined();
+    expect(dialogActions.queryByText("Run inside the Sprite")).toBeNull();
+    expect(dialogActions.queryByText("codex login --device-auth")).toBeNull();
+    expect(dialogActions.queryByText("claude auth login")).toBeNull();
+    expect(dialogActions.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
+    expect(dialogActions.queryByText("gh auth setup-git")).toBeNull();
+    expect(dialogActions.queryByText("detent hub runner setup-signing")).toBeNull();
+    expect(dialogActions.queryByTestId("sprite-commit-signing-guidance")).toBeNull();
+  });
 });

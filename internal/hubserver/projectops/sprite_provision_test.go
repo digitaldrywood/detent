@@ -32,6 +32,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/sprites"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -898,5 +899,161 @@ func TestCreatePoolSpriteNamedForkDistinctEnrollments(t *testing.T) {
 	}
 	if strings.Contains(scriptC, "Inherited runner identity reset started") {
 		t.Fatal("from-scratch member unexpectedly used ForkBootstrapScript reset block")
+	}
+}
+
+func TestSpriteProblemStepsAuthorizedCheckouts(t *testing.T) {
+	t.Parallel()
+	ghFailed := runnerauth.LocalChecks{
+		Checkout:        "failed",
+		CheckoutMessage: "authentication failed",
+		CheckoutFix:     "gh auth login --hostname github.com --git-protocol https",
+	}
+	ghPassed := runnerauth.LocalChecks{Checkout: "passed"}
+	wantGitHub := []SpriteLoginStep{
+		{Check: "github", Command: spriteGitHubLoginCommand},
+		{Check: "github", Command: "gh auth setup-git"},
+	}
+
+	for _, test := range []struct {
+		name         string
+		runner       runnerauth.Runner
+		checks       map[tracker.ProjectID]runnerauth.LocalChecks
+		scopeProject tracker.ProjectID
+		want         []SpriteLoginStep
+	}{
+		{
+			name:   "authorized project with failed GitHub checkout emits both commands",
+			runner: runnerauth.Runner{Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}}},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": ghFailed},
+			want:   wantGitHub,
+		},
+		{
+			name:   "unauthorized project checkout failure is ignored",
+			runner: runnerauth.Runner{Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}}},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_revoked": ghFailed, "prj_granted": ghPassed},
+		},
+		{
+			name:         "scoped project filters out other projects checkout failures",
+			runner:       runnerauth.Runner{Routing: runnerauth.Routing{Scope: "organization"}},
+			checks:       map[tracker.ProjectID]runnerauth.LocalChecks{"prj_other": ghFailed, "prj_selected": ghPassed},
+			scopeProject: "prj_selected",
+		},
+		{
+			name:   "passing checkout emits no GitHub commands",
+			runner: runnerauth.Runner{Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}}},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": ghPassed},
+		},
+		{
+			name:   "aggregate-only provider failure on authorized project emits login command",
+			runner: runnerauth.Runner{Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}}},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": {Checkout: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}},
+			want:   []SpriteLoginStep{{Check: "provider", Command: "claude auth login"}},
+		},
+		{
+			name: "aggregate-only provider failure with missing executable emits install command and withholds login command",
+			runner: runnerauth.Runner{
+				Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}},
+				Problems: []runnerauth.Problem{{
+					Code:       "backend_missing",
+					ProjectID:  "prj_granted",
+					Subject:    "prj_granted/claude",
+					Check:      "claude --version",
+					Message:    "executable not found",
+					FixCommand: "npm install -g @anthropic-ai/claude-code",
+				}},
+			},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": {Checkout: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}},
+			want:   []SpriteLoginStep{{Check: "provider_cli", Command: "npm install -g @anthropic-ai/claude-code"}},
+		},
+		{
+			name: "unauthorized project missing executable is ignored",
+			runner: runnerauth.Runner{
+				Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}},
+				Problems: []runnerauth.Problem{{
+					Code:       "backend_missing",
+					ProjectID:  "prj_revoked",
+					Subject:    "prj_revoked/claude",
+					Check:      "claude --version",
+					Message:    "executable not found",
+					FixCommand: "npm install -g @anthropic-ai/claude-code",
+				}},
+			},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_revoked": {Checkout: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}, "prj_granted": {Checkout: "passed", Provider: "passed", ProviderKinds: []string{"claude_code"}}},
+		},
+		{
+			name: "passing provider clears missing executable install command",
+			runner: runnerauth.Runner{
+				Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}},
+				Problems: []runnerauth.Problem{{
+					Code:       "backend_missing",
+					ProjectID:  "prj_granted",
+					Subject:    "prj_granted/claude",
+					Check:      "claude --version",
+					Message:    "executable not found",
+					FixCommand: "npm install -g @anthropic-ai/claude-code",
+				}},
+			},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": {Checkout: "passed", Provider: "passed", ProviderKinds: []string{"claude_code"}}},
+		},
+		{
+			name:   "aggregate-only provider failure on unauthorized project is ignored",
+			runner: runnerauth.Runner{Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}}},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_revoked": {Checkout: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}, "prj_granted": {Checkout: "passed", Provider: "passed", ProviderKinds: []string{"claude_code"}}},
+		},
+		{
+			name:   "aggregate-only provider failure with multiple providers withholds guessed logins",
+			runner: runnerauth.Runner{Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}}},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": {Checkout: "passed", Provider: "failed", ProviderKinds: []string{"codex", "claude_code"}}},
+		},
+		{
+			name: "project-scoped retained Codex problem with signed-in Codex and failed Claude leaves only Claude login",
+			runner: runnerauth.Runner{
+				Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}},
+				Problems: []runnerauth.Problem{{
+					Code:       "backend_missing",
+					ProjectID:  "prj_granted",
+					Subject:    "prj_granted/codex",
+					Check:      "codex login status",
+					Message:    "not signed in",
+					FixCommand: "codex login --device-auth",
+				}},
+			},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": {
+				Checkout:      "passed",
+				Provider:      "failed",
+				ProviderKinds: []string{"codex", "claude_code"},
+				BackendSignIn: []runnerauth.BackendSignIn{
+					{ID: "codex", Kind: "codex", Status: runnerauth.BackendSignedIn},
+					{ID: "claude", Kind: "claude_code", Status: runnerauth.BackendSignInFailed},
+				},
+			}},
+			want: []SpriteLoginStep{{Check: "provider", Command: "claude auth login"}},
+		},
+		{
+			name: "retained signing problem clears once SSH signing passes on unallocated runner",
+			runner: runnerauth.Runner{
+				Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}},
+				Problems: []runnerauth.Problem{{
+					Code:    "settings_invalid",
+					Check:   "commit_signing",
+					Message: "Commit signing unavailable; runner commits are unsigned.",
+				}},
+			},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": {Checkout: "passed", Provider: "passed", CommitSigning: "ssh"}},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			got := spriteProblemSteps(test.runner, test.checks, test.scopeProject)
+			if len(got) != len(test.want) {
+				t.Fatalf("spriteProblemSteps() = %+v, want %+v", got, test.want)
+			}
+			for i := range got {
+				if got[i] != test.want[i] {
+					t.Fatalf("spriteProblemSteps()[%d] = %+v, want %+v", i, got[i], test.want[i])
+				}
+			}
+		})
 	}
 }

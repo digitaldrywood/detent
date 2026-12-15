@@ -60,16 +60,20 @@ func probeRunnerIsolation(ctx context.Context, cfg globalconfig.Config) (isolati
 	}
 	sprite := runner.SpriteSocketPresent()
 	for _, configured := range cfg.Projects {
+		projectID := configured.ID
+		if nativeID := strings.TrimSpace(cfg.Client.NativeProjects[configured.ID]); nativeID != "" {
+			projectID = nativeID
+		}
 		workflow, err := project.LoadWorkflowContext(ctx, configured)
 		if err != nil {
-			problems = append(problems, runnerauth.WorkflowLoadProblems(configured.ID, err)...)
+			problems = append(problems, runnerauth.WorkflowLoadProblems(projectID, err)...)
 			continue
 		}
 		for _, backend := range workflow.Config.AgentBackendConfigs() {
 			if backend.Disabled {
 				continue
 			}
-			key := configured.ID + "/" + backend.ID
+			key := projectID + "/" + backend.ID
 			var unavailable error
 			report[key], _ = probeBackendTiers(ctx, backend, isolation.Policy{Tier: tier, WritableRoots: []string{configured.Workdir}, HostServices: services, AllowLocalBinding: workflow.Config.Worker.EffectiveAllowLocalBinding(), ExtraNetworkDomains: workflow.Config.Worker.ExtraNetworkDomains}, sprite, func(ctx context.Context, backend workflowconfig.AgentBackend, policy isolation.Policy) error {
 				if policy.Tier == isolation.Sandbox && unavailable != nil {
@@ -81,7 +85,13 @@ func probeRunnerIsolation(ctx context.Context, cfg globalconfig.Config) (isolati
 				}
 				if err != nil && (policy.Tier == isolation.NativeTrusted || policy.Tier == tier) {
 					p := backendReadinessProblem(key, backend.Kind, policy.Tier, runtime.GOOS, err)
-					p.ProjectID = configured.ID
+					if backend.Kind == workflowconfig.AgentBackendAntigravity && p.Code == "backend_missing" && p.Message == "not signed in" {
+						if home := strings.TrimSpace(backend.AntigravityOptions().Home); home != "" {
+							p.FixCommand = runnerauth.AntigravityLoginCommand(home)
+							p.FixHint = "Run this command on this runner to sign in, then wait for its next heartbeat."
+						}
+					}
+					p.ProjectID = projectID
 					problems = append(problems, p)
 				}
 				return err

@@ -3,6 +3,7 @@ package projectops
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -46,6 +47,7 @@ type SpritePoolCommand struct {
 
 type SpritePoolMember struct {
 	Name                   string            `json:"name"`
+	Organization           string            `json:"organization,omitempty"`
 	AllocationProjectID    tracker.ProjectID `json:"allocation_project_id,omitempty"`
 	State                  string            `json:"state"`
 	BootstrapLog           string            `json:"bootstrap_log"`
@@ -672,7 +674,7 @@ func (s *SpriteService) DescribeSpritePoolMembers(ctx context.Context, scope hub
 		if member.RunnerID == "" {
 			continue
 		}
-		runner, err := s.SpritePoolRunner(ctx, scope, member.RunnerID)
+		runner, projectChecks, err := s.spritePoolRunnerRecord(ctx, scope, member.RunnerID)
 		if err != nil {
 			return err
 		}
@@ -683,29 +685,63 @@ func (s *SpriteService) DescribeSpritePoolMembers(ctx context.Context, scope hub
 		failed := spriteFactValue(facts.WakeFailedAt)
 		var checks runnerauth.LocalChecks
 		observed := false
-		if err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
-			var err error
-			checks, err = r.RunnerLocalChecks(ctx, member.RunnerID, member.AllocationProjectID)
-			observed = err == nil
-			if errors.Is(err, corestore.ErrNotFound) {
-				return nil
+		if member.AllocationProjectID != "" {
+			if err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+				var err error
+				checks, err = r.RunnerLocalChecks(ctx, member.RunnerID, member.AllocationProjectID)
+				observed = err == nil
+				if errors.Is(err, corestore.ErrNotFound) {
+					return nil
+				}
+				return err
+			}); err != nil {
+				return err
 			}
-			return err
-		}); err != nil {
-			return err
 		}
 		failedAt, parseErr := hubapi.ParseTimeValue(failed)
 		if runner.State != "active" || runner.Health == "revoked" || runner.Health == "expired" || parseErr == nil && !failedAt.IsZero() && !failedAt.Before(runner.LastHeartbeatAt) {
 			continue
 		}
-		if member.AllocationProjectID != "" && !remoteCheckRunners[member.RunnerID] && !runnerauth.HasCheckWorkerTag(runner.Tags) {
-			if member.WaitingFor = spriteLoginSteps(checks, observed, runner.Problems, member.AllocationProjectID); len(member.WaitingFor) > 0 {
-				member.Status = "awaiting_login"
-				continue
-			}
-			if !checks.WorkReady() {
-				member.Status = "awaiting_setup"
-				continue
+		isCheckWorker := remoteCheckRunners[member.RunnerID] || runnerauth.HasCheckWorkerTag(runner.Tags)
+		if !isCheckWorker {
+			if member.AllocationProjectID != "" {
+				if (scope.Project != "" && member.AllocationProjectID != scope.Project) || !runner.AllowsProject(member.AllocationProjectID) {
+					if !checks.WorkReady() {
+						member.Status = "awaiting_setup"
+						continue
+					}
+				} else {
+					loginSteps := spriteLoginSteps(checks, observed, runner, member.AllocationProjectID)
+					installSteps := spriteInstallSteps(checks, observed, runner, member.AllocationProjectID)
+					signingSteps := spriteSigningSteps(checks, observed, runner.Problems, member.AllocationProjectID)
+					if len(loginSteps) > 0 {
+						member.WaitingFor = append(append(loginSteps, installSteps...), signingSteps...)
+						member.Status = "awaiting_login"
+						continue
+					}
+					if !checks.WorkReady() {
+						member.WaitingFor = append(installSteps, signingSteps...)
+						member.Status = "awaiting_setup"
+						continue
+					}
+					if len(signingSteps) > 0 {
+						member.WaitingFor = signingSteps
+						member.Status = "awaiting_login"
+						continue
+					}
+				}
+			} else {
+				member.WaitingFor = spriteProblemSteps(runner, projectChecks, scope.Project)
+				if slices.ContainsFunc(member.WaitingFor, func(step SpriteLoginStep) bool {
+					return step.Check == "provider" || step.Check == "github" || step.Check == "signing"
+				}) {
+					member.Status = "awaiting_login"
+					continue
+				}
+				if slices.ContainsFunc(member.WaitingFor, func(step SpriteLoginStep) bool { return step.Check == "provider_cli" }) {
+					member.Status = "awaiting_setup"
+					continue
+				}
 			}
 		}
 		member.Status = "ready"
@@ -788,38 +824,294 @@ func (s *SpriteService) hasRemoteCheckDemand(ctx context.Context, scope hubscope
 	return demand, err
 }
 
-func spriteLoginSteps(checks runnerauth.LocalChecks, observed bool, problems []runnerauth.Problem, project tracker.ProjectID) []SpriteLoginStep {
+const spriteGitHubLoginCommand = "gh auth login --hostname github.com --git-protocol https"
+
+func spriteLoginSteps(checks runnerauth.LocalChecks, observed bool, runner runnerauth.Runner, project tracker.ProjectID) []SpriteLoginStep {
 	var steps []SpriteLoginStep
-	if !observed || !checks.ProviderReady() {
-		for _, problem := range problems {
-			if problem.Message == "not signed in" && problem.FixCommand != "" && (problem.ProjectID == "" || problem.ProjectID == string(project)) && !slices.ContainsFunc(steps, func(step SpriteLoginStep) bool { return step.Command == problem.FixCommand }) {
-				steps = append(steps, SpriteLoginStep{Check: "provider", Command: problem.FixCommand})
-			}
+	appendProviderCommand := func(command string) {
+		if command == "" || slices.ContainsFunc(steps, func(step SpriteLoginStep) bool { return step.Command == command }) {
+			return
 		}
-		if len(steps) == 0 && observed {
-			for _, kind := range checks.ProviderKinds {
-				switch kind {
-				case "codex":
-					steps = append(steps, SpriteLoginStep{Check: "provider", Command: "codex login --device-auth"})
-				case "claude_code", "claude-code":
-					steps = append(steps, SpriteLoginStep{Check: "provider", Command: "claude auth login"})
+		steps = append(steps, SpriteLoginStep{Check: "provider", Command: command})
+	}
+	if !observed || !checks.ProviderReady() {
+		if observed && len(checks.BackendSignIn) > 0 {
+			spriteProviderStepsFromChecks(checks, runner.Problems, project, appendProviderCommand)
+		}
+		addedProblemCommand := false
+		for _, problem := range runner.Problems {
+			if problem.Message != "not signed in" || problem.FixCommand == "" || (problem.ProjectID != "" && problem.ProjectID != string(project)) {
+				continue
+			}
+			if observed && backendSignInCoversProblem(checks.BackendSignIn, project, problem) {
+				continue
+			}
+			appendProviderCommand(problem.FixCommand)
+			addedProblemCommand = true
+		}
+		if observed && len(checks.BackendSignIn) == 0 && !addedProblemCommand {
+			spriteProviderStepsFromChecks(checks, runner.Problems, project, appendProviderCommand)
+		}
+	}
+	if observed && checks.Checkout != "passed" && strings.Contains(checks.CheckoutFix, "gh auth") {
+		steps = append(steps, SpriteLoginStep{Check: "github", Command: spriteGitHubLoginCommand}, SpriteLoginStep{Check: "github", Command: "gh auth setup-git"})
+	}
+	return steps
+}
+
+func spriteBackendSignInCommand(result runnerauth.BackendSignIn) string {
+	if result.Kind == "antigravity" {
+		return runnerauth.AntigravityLoginCommand(result.Home)
+	}
+	return spriteProviderLoginCommand(result.Kind)
+}
+
+func problemMatchesBackendID(subject string, project tracker.ProjectID, id string) bool {
+	subject = strings.TrimSpace(subject)
+	if subject == "" {
+		return false
+	}
+	if subject == id || (project != "" && subject == string(project)+"/"+id) {
+		return true
+	}
+	if idx := strings.LastIndex(subject, "/"); idx >= 0 && subject[idx+1:] == id {
+		return true
+	}
+	return false
+}
+
+func matchingSignInProblemCommand(problems []runnerauth.Problem, project tracker.ProjectID, id string) string {
+	for _, problem := range problems {
+		if problem.Message != "not signed in" || problem.FixCommand == "" {
+			continue
+		}
+		if problem.ProjectID != "" && project != "" && problem.ProjectID != string(project) {
+			continue
+		}
+		if problemMatchesBackendID(problem.Subject, project, id) {
+			return problem.FixCommand
+		}
+	}
+	return ""
+}
+
+func backendSignInCoversProblem(results []runnerauth.BackendSignIn, project tracker.ProjectID, problem runnerauth.Problem) bool {
+	if len(results) == 0 {
+		return false
+	}
+	subject := strings.TrimSpace(problem.Subject)
+	for _, result := range results {
+		if subject != "" {
+			if problemMatchesBackendID(subject, project, result.ID) {
+				return true
+			}
+			continue
+		}
+		if problem.FixCommand != "" && problem.FixCommand == spriteBackendSignInCommand(result) {
+			return true
+		}
+	}
+	return false
+}
+
+func spriteProviderStepsFromChecks(checks runnerauth.LocalChecks, problems []runnerauth.Problem, project tracker.ProjectID, appendProviderCommand func(string)) {
+	if len(checks.BackendSignIn) > 0 {
+		for _, result := range checks.BackendSignIn {
+			if result.Status != runnerauth.BackendSignInFailed || runnerauth.BackendExecutableMissing(problems, string(project), result.ID) {
+				continue
+			}
+			if command := matchingSignInProblemCommand(problems, project, result.ID); command != "" {
+				appendProviderCommand(command)
+				continue
+			}
+			appendProviderCommand(spriteBackendSignInCommand(result))
+		}
+		return
+	}
+	if checks.Provider == "failed" && len(checks.ProviderKinds) == 1 && !slices.ContainsFunc(problems, func(problem runnerauth.Problem) bool {
+		return problem.IsBackendExecutableMissing() && (problem.ProjectID == "" || problem.ProjectID == string(project))
+	}) {
+		appendProviderCommand(spriteProviderLoginCommand(checks.ProviderKinds[0]))
+	}
+}
+
+func spriteProviderLoginCommand(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "codex":
+		return "codex login --device-auth"
+	case "claude_code", "claude-code", "claude":
+		return "claude auth login"
+	case "antigravity":
+		return "agy"
+	default:
+		return ""
+	}
+}
+
+func backendSignedInForProblem(results []runnerauth.BackendSignIn, project tracker.ProjectID, problem runnerauth.Problem) bool {
+	if len(results) == 0 {
+		return false
+	}
+	subject := strings.TrimSpace(problem.Subject)
+	if subject == "" {
+		return false
+	}
+	for _, result := range results {
+		if result.Status == runnerauth.BackendSignedIn && problemMatchesBackendID(subject, project, result.ID) {
+			return true
+		}
+	}
+	return false
+}
+
+func spriteInstallSteps(checks runnerauth.LocalChecks, observed bool, runner runnerauth.Runner, project tracker.ProjectID) []SpriteLoginStep {
+	if observed && checks.ProviderReady() {
+		return nil
+	}
+	var steps []SpriteLoginStep
+	for _, problem := range runner.Problems {
+		if !problem.IsBackendExecutableMissing() || problem.FixCommand == "" {
+			continue
+		}
+		if project != "" && problem.ProjectID != "" && problem.ProjectID != string(project) {
+			continue
+		}
+		if observed && backendSignedInForProblem(checks.BackendSignIn, project, problem) {
+			continue
+		}
+		if slices.ContainsFunc(steps, func(step SpriteLoginStep) bool { return step.Command == problem.FixCommand }) {
+			continue
+		}
+		steps = append(steps, SpriteLoginStep{Check: "provider_cli", Command: problem.FixCommand})
+	}
+	return steps
+}
+
+func spriteSigningSteps(checks runnerauth.LocalChecks, observed bool, problems []runnerauth.Problem, project tracker.ProjectID) []SpriteLoginStep {
+	if observed && checks.CommitSigning != "" {
+		if checks.CommitSigning == "unsigned" {
+			return []SpriteLoginStep{{Check: "signing", Command: signing.SetupSigningCommand}}
+		}
+		return nil
+	}
+	for _, problem := range problems {
+		if problem.Check == "commit_signing" && (project == "" || problem.ProjectID == "" || problem.ProjectID == string(project)) {
+			return []SpriteLoginStep{{Check: "signing", Command: signing.SetupSigningCommand}}
+		}
+	}
+	return nil
+}
+
+func spriteProblemSteps(runner runnerauth.Runner, projectChecks map[tracker.ProjectID]runnerauth.LocalChecks, scopeProject tracker.ProjectID) []SpriteLoginStep {
+	var steps []SpriteLoginStep
+	appendStep := func(check, command string) {
+		if command == "" || slices.ContainsFunc(steps, func(step SpriteLoginStep) bool { return step.Command == command }) {
+			return
+		}
+		steps = append(steps, SpriteLoginStep{Check: check, Command: command})
+	}
+	appendProviderCommand := func(command string) {
+		appendStep("provider", command)
+	}
+	authorizedProjects := make([]tracker.ProjectID, 0, len(projectChecks))
+	for _, project := range slices.Sorted(maps.Keys(projectChecks)) {
+		if !runner.AllowsProject(project) || scopeProject != "" && project != scopeProject {
+			continue
+		}
+		authorizedProjects = append(authorizedProjects, project)
+		checks := projectChecks[project]
+		if !checks.ProviderReady() && len(checks.BackendSignIn) > 0 {
+			spriteProviderStepsFromChecks(checks, runner.Problems, project, appendProviderCommand)
+		}
+	}
+	projectsWithProblem := make(map[tracker.ProjectID]bool)
+	for _, problem := range runner.Problems {
+		if problem.ProjectID != "" && (!runner.AllowsProject(tracker.ProjectID(problem.ProjectID)) || scopeProject != "" && problem.ProjectID != string(scopeProject)) {
+			continue
+		}
+		if problem.IsBackendExecutableMissing() && problem.FixCommand != "" {
+			if problem.ProjectID != "" {
+				project := tracker.ProjectID(problem.ProjectID)
+				if checks, ok := projectChecks[project]; ok && (checks.ProviderReady() || backendSignedInForProblem(checks.BackendSignIn, project, problem)) {
+					continue
+				}
+				appendStep("provider_cli", problem.FixCommand)
+				continue
+			}
+			if len(authorizedProjects) > 0 && !slices.ContainsFunc(authorizedProjects, func(project tracker.ProjectID) bool {
+				checks := projectChecks[project]
+				return !checks.ProviderReady() && !backendSignedInForProblem(checks.BackendSignIn, project, problem)
+			}) {
+				continue
+			}
+			appendStep("provider_cli", problem.FixCommand)
+			continue
+		}
+		if problem.Message != "not signed in" || problem.FixCommand == "" {
+			continue
+		}
+		if problem.ProjectID != "" {
+			project := tracker.ProjectID(problem.ProjectID)
+			if checks, ok := projectChecks[project]; ok {
+				if checks.ProviderReady() || backendSignInCoversProblem(checks.BackendSignIn, project, problem) {
+					continue
 				}
 			}
+			projectsWithProblem[project] = true
+			appendProviderCommand(problem.FixCommand)
+			continue
 		}
-		if len(steps) == 0 && len(checks.ProviderKinds) == 0 {
-			steps = append(steps, SpriteLoginStep{Check: "provider", Command: "codex login --device-auth"})
-		}
-	}
-	if !observed || checks.Checkout != "passed" {
-		steps = append(steps, SpriteLoginStep{Check: "github", Command: "gh auth login"}, SpriteLoginStep{Check: "github", Command: "gh auth setup-git"})
-	}
-	needsSigning := observed && checks.CommitSigning == "unsigned"
-	if !needsSigning {
-		for _, problem := range problems {
-			if problem.Check == "commit_signing" && (problem.ProjectID == "" || problem.ProjectID == string(project)) {
-				needsSigning = true
+		covered := false
+		for _, project := range authorizedProjects {
+			if backendSignInCoversProblem(projectChecks[project].BackendSignIn, project, problem) {
+				covered = true
 				break
 			}
+		}
+		if covered {
+			continue
+		}
+		appendProviderCommand(problem.FixCommand)
+	}
+	needsGitHub := false
+	needsSigning := false
+	for _, project := range authorizedProjects {
+		checks := projectChecks[project]
+		if !checks.ProviderReady() && len(checks.BackendSignIn) == 0 && !projectsWithProblem[project] {
+			spriteProviderStepsFromChecks(checks, runner.Problems, project, appendProviderCommand)
+		}
+		if checks.Checkout != "passed" && strings.Contains(checks.CheckoutFix, "gh auth") {
+			needsGitHub = true
+		}
+		if checks.CommitSigning == "unsigned" {
+			needsSigning = true
+		}
+	}
+	if needsGitHub {
+		steps = append(steps, SpriteLoginStep{Check: "github", Command: spriteGitHubLoginCommand}, SpriteLoginStep{Check: "github", Command: "gh auth setup-git"})
+	}
+	if !needsSigning {
+		allAuthorizedSigned := len(authorizedProjects) > 0 && !slices.ContainsFunc(authorizedProjects, func(project tracker.ProjectID) bool {
+			signingMode := projectChecks[project].CommitSigning
+			return signingMode == "" || signingMode == "unsigned"
+		})
+		for _, problem := range runner.Problems {
+			if problem.Check != "commit_signing" {
+				continue
+			}
+			if problem.ProjectID != "" {
+				project := tracker.ProjectID(problem.ProjectID)
+				if !runner.AllowsProject(project) || scopeProject != "" && project != scopeProject {
+					continue
+				}
+				if checks, ok := projectChecks[project]; ok && checks.CommitSigning != "" && checks.CommitSigning != "unsigned" {
+					continue
+				}
+			} else if allAuthorizedSigned {
+				continue
+			}
+			needsSigning = true
+			break
 		}
 	}
 	if needsSigning {
@@ -890,7 +1182,7 @@ func (s *SpriteService) ReadSpritePoolSnapshot(ctx context.Context, scope hubsco
 				return err
 			}
 			for _, item := range rows {
-				view.Members = append(view.Members, SpritePoolMember{Name: item.Name, AllocationProjectID: tracker.ProjectID(item.AllocationProjectID), State: item.State, BootstrapLog: item.BootstrapLog, EnrollmentID: item.EnrollmentID, RunnerID: item.RunnerID, IdleSince: item.IdleSince, SigningKeyAccount: item.SigningKeyGithubAccount, SigningKeyState: item.SigningKeyState, SigningKeyCleanupError: item.SigningKeyCleanupError, SigningKeyUpdatedAt: item.SigningKeyUpdatedAt})
+				view.Members = append(view.Members, SpritePoolMember{Name: item.Name, Organization: item.ProviderOrganization, AllocationProjectID: tracker.ProjectID(item.AllocationProjectID), State: item.State, BootstrapLog: item.BootstrapLog, EnrollmentID: item.EnrollmentID, RunnerID: item.RunnerID, IdleSince: item.IdleSince, SigningKeyAccount: item.SigningKeyGithubAccount, SigningKeyState: item.SigningKeyState, SigningKeyCleanupError: item.SigningKeyCleanupError, SigningKeyUpdatedAt: item.SigningKeyUpdatedAt})
 			}
 		}
 		return nil
@@ -1216,10 +1508,16 @@ func (s *SpriteService) SpritePoolRecordAuthority(ctx context.Context, scope hub
 }
 
 func (s *SpriteService) SpritePoolRunner(ctx context.Context, scope hubscope.NativeScope, id string) (runnerauth.Runner, error) {
+	result, _, err := s.spritePoolRunnerRecord(ctx, scope, id)
+	return result, err
+}
+
+func (s *SpriteService) spritePoolRunnerRecord(ctx context.Context, scope hubscope.NativeScope, id string) (runnerauth.Runner, map[tracker.ProjectID]runnerauth.LocalChecks, error) {
 	var result runnerauth.Runner
+	var checks map[tracker.ProjectID]runnerauth.LocalChecks
 	repository, ok := s.deps.Repository.(tenantstore.SnapshotRepository)
 	if !ok {
-		return result, hubapi.NativeWorkItemStorageUnavailable()
+		return result, nil, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		if err := s.deps.Auth.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
@@ -1239,9 +1537,10 @@ func (s *SpriteService) SpritePoolRunner(ctx context.Context, scope hubscope.Nat
 			return err
 		}
 		result = s.deps.Runtime.RunnerFromRoutingRecord(record, now, urgent)
+		checks = record.Record.Checks
 		return nil
 	})
-	return result, hubapi.ProjectRecordError(err)
+	return result, checks, hubapi.ProjectRecordError(err)
 }
 
 func (s *SpriteService) updateSpritePoolMember(ctx context.Context, scope hubscope.NativeScope, name string, update func(*runnerstore.SpriteMembership) error) error {

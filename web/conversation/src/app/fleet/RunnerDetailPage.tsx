@@ -9,7 +9,7 @@ import { Radio, RadioGroup } from "../../components/ui/radio-group.tsx";
 import { Badge } from "../../components/ui/badge.tsx";
 import { RunnerStatusDot } from "../../components/RunnerStatusDot.tsx";
 import { RunnerRemoval } from "./RunnerRemoval.tsx";
-import { antigravitySwitchAccountCommand, runnerUpdateFailed } from "./runnerPresentation.ts";
+import { antigravitySwitchAccountCommand, runnerUpdateFailed, type SpritePoolMember } from "./runnerPresentation.ts";
 import type { FleetRunner, RunnerRouting, SuggestedLimit } from "../../contracts/account.ts";
 import { HostLoad, type LoadHostHistory } from "./HostLoad.tsx";
 import { SuggestedLimitBox } from "./SuggestedLimit.tsx";
@@ -20,6 +20,7 @@ import { PathValue } from "../account/controls.tsx";
 import { RUNNER_UPGRADE_COMMAND } from "../lib/detentUpdates.ts";
 import { AccountError } from "../account/api.ts";
 import { RunnerProblems } from "./RunnerProblems.tsx";
+import { reconcileSpriteRunner, SpriteSetupActions, spriteSetupPlanFromRunner } from "./SpriteSetupActions.tsx";
 import { formatRelativeTime } from "./format.ts";
 import { parseRunnerWindow, serializeRunnerWindow, type RunnerHours } from "./runnerSchedule.ts";
 import { reportsSandbox, runnerAccessOptions, spriteSandboxUnavailableReason } from "./runnerAccess.ts";
@@ -50,10 +51,11 @@ function runnerRouting(runner: FleetRunner): RunnerRouting {
   };
 }
 
-export function RunnerDetailPage({ runner, projects, editable, now, onClose, onSave, onReload, onRemove, currentVersion, suggestion, loadHostHistory }: {
+export function RunnerDetailPage({ runner, spriteMember, projects, editable, now, onClose, onSave, onReload, onRemove, currentVersion, suggestion, loadHostHistory }: {
   readonly currentVersion?: string;
   readonly onRemove?: (runner: FleetRunner) => Promise<void>;
   readonly runner: FleetRunner;
+  readonly spriteMember?: SpritePoolMember;
   readonly projects: readonly RunnerProject[];
   readonly editable: boolean;
   readonly now?: number;
@@ -82,6 +84,9 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
   const antigravityHome = runner.antigravity_home?.trim() ?? "";
   const antigravitySwitchCommand = antigravitySwitchAccountCommand(antigravityHome);
   const spriteSandboxBlocked = Boolean(runner.sprite) && !reportsSandbox(runner.backend_isolation);
+  const reconciledRunner = runner.sprite || spriteMember ? reconcileSpriteRunner(runner, spriteMember) : runner;
+  const spriteSetupPlan = spriteSetupPlanFromRunner(runner, spriteMember);
+  const visibleProblems = reconciledRunner.problems ?? [];
   const knownIds = new Set(projects.map((project) => project.id));
   const unknownIds = [...new Set([...savedRouting.project_ids, ...draft.project_ids])].filter((id) => !knownIds.has(id));
   const choices = [...projects, ...unknownIds.map((id) => ({ id, name: "Unavailable project" }))];
@@ -185,7 +190,7 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
       <form className="min-w-0 space-y-7" onInvalid={() => setError("Check the highlighted fields. Slot counts must be whole numbers from 0 to 10000; total runner slots is required.")} onSubmit={(event) => { event.preventDefault(); void submit(); }}>
         <header className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <h2 className="flex min-w-0 items-center gap-2.5 text-xl font-semibold tracking-tight"><RunnerStatusDot runner={runner} /><span className="break-words">{runner.display_name}</span></h2>
+            <h2 className="flex min-w-0 items-center gap-2.5 text-xl font-semibold tracking-tight"><RunnerStatusDot runner={reconciledRunner} /><span className="break-words">{runner.display_name}</span></h2>
             <div className="flex items-center gap-2">
               {onRemove ? <Button type="button" variant="outline" size="sm" disabled={saving} onClick={() => setRemoveOpen(true)}>Remove runner</Button> : null}
               {canEdit ? <Button type="submit" size="sm" disabled={saving || (scheduled && hours.length === 0)}>{saving ? "Saving…" : "Save runner"}</Button> : null}
@@ -202,12 +207,13 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
           {runner.revision !== editingRunner.revision ? <Button type="button" variant="outline" disabled={saving} onClick={() => { resetDraft(); setError("Latest settings loaded. Review them before saving."); }}>Review latest settings</Button> : null}
         </header>
         <div className="min-w-0 space-y-7 text-sm">
-            {runner.claim_refusal_reason || runnerUpdateFailed(runner) || runner.sprite?.wake_failed || (runner.sprite && !runner.sprite.can_wake) || runner.problems?.length ? <Section title="Needs attention">
+            {runner.claim_refusal_reason || runnerUpdateFailed(runner) || runner.sprite?.wake_failed || (runner.sprite && !runner.sprite.can_wake) || visibleProblems.length || spriteSetupPlan ? <Section title="Needs attention">
             {runner.claim_refusal_reason || runnerUpdateFailed(runner) ? <div role="alert" data-testid="host-update" className="space-y-2 rounded-lg border border-warning/30 bg-warning/8 p-3">
               <p>Runner update needed</p><PathValue value={RUNNER_UPGRADE_COMMAND} label="Copy runner update command" chip />
             </div> : null}
             {runner.sprite?.wake_failed || (runner.sprite && !runner.sprite.can_wake) ? <p role="alert" className="text-warning-foreground">{runner.sprite.wake_failed ? "The Hub could not wake this Sprite. Check the Sprite and its project’s Sprites token." : "No Sprites token is set for an accessible project; the Hub cannot wake this Sprite."}</p> : null}
-            <RunnerProblems runner={runner} projects={projects} alert />
+            {spriteSetupPlan ? <SpriteSetupActions plan={spriteSetupPlan} /> : null}
+            <RunnerProblems runner={reconciledRunner} projects={projects} alert />
             {runner.problems?.some((problem) => problem.code === "tier_unavailable") && canEdit ? runnerAccessOptions.filter(({ tier }) => tier !== savedRouting.isolation_tier && Object.keys(runner.backend_isolation ?? {}).length > 0 && Object.values(runner.backend_isolation ?? {}).every((tiers) => tiers.includes(tier))).map(({ tier, label }) => (
               <Button key={tier} type="button" variant="outline" size="sm" disabled={saving} onClick={() => void submit(tier)}>Switch to {label}</Button>
             )) : null}
@@ -267,19 +273,22 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
                   </p>)}
                 </div> : null}
                 <div className="divide-y divide-border/50 rounded-lg border border-border/60">
-                  {choices.filter((project) => draft.scope === "organization" || canEdit || draft.project_ids.includes(project.id)).map((project) => (
-                    <div key={project.id} className="flex min-w-0 flex-wrap items-center justify-between gap-2 p-3">
-                      {canEdit && draft.scope !== "organization" ? <>
-                        <label className="flex min-w-0 items-center gap-2"><input type="checkbox" disabled={runner.can_edit_projects !== true} checked={draft.project_ids.includes(project.id)} onChange={(event) => toggleProject(project.id, event.target.checked)} /><span className="break-all">{project.name}</span></label>
-                      </> : <><span className="break-all">{project.name}</span></>}
-                      {runner.project_checkouts?.[project.id] ? <div className="space-y-1 text-xs text-muted-foreground">
-                        <p>{({ ready: "Checkout ready", missing: "Checkout unavailable", setup_failed: "Checkout setup failed", preparing: "Preparing checkout" } as Record<string, string>)[runner.project_checkouts[project.id]!.status] ?? "Preparing checkout"}</p>
+                  {choices.filter((project) => draft.scope === "organization" || canEdit || draft.project_ids.includes(project.id)).map((project) => {
+                    const checkout = reconciledRunner.project_checkouts?.[project.id];
+                    return (
+                      <div key={project.id} className="flex min-w-0 flex-wrap items-center justify-between gap-2 p-3">
+                        {canEdit && draft.scope !== "organization" ? <>
+                          <label className="flex min-w-0 items-center gap-2"><input type="checkbox" disabled={runner.can_edit_projects !== true} checked={draft.project_ids.includes(project.id)} onChange={(event) => toggleProject(project.id, event.target.checked)} /><span className="break-all">{project.name}</span></label>
+                        </> : <><span className="break-all">{project.name}</span></>}
+                        {checkout ? <div className="space-y-1 text-xs text-muted-foreground">
+                          <p>{({ ready: "Checkout ready", missing: "Checkout unavailable", setup_failed: "Checkout setup failed", preparing: "Preparing checkout" } as Record<string, string>)[checkout.status] ?? "Preparing checkout"}</p>
 
-                        {runner.project_checkouts[project.id]!.fix_command ? <PathValue value={runner.project_checkouts[project.id]!.fix_command!} label="Copy checkout fix command" /> : null}
-                        {runner.project_checkouts[project.id]!.status === "missing" ? <p>The runner retries automatically after repository access is fixed.</p> : null}
-                      </div> : null}
-                    </div>
-                  ))}
+                          {checkout.fix_command ? <PathValue value={checkout.fix_command} label="Copy checkout fix command" /> : null}
+                          {checkout.status === "missing" ? <p>The runner retries automatically after repository access is fixed.</p> : null}
+                        </div> : null}
+                      </div>
+                    );
+                  })}
                 </div>
                 {!canEdit && runner.routing === undefined ? <p className="text-xs text-muted-foreground">Project access is not reported.</p> : null}
               </Section>

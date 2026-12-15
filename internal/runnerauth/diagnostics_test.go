@@ -32,6 +32,9 @@ func TestLocalChecksValidation(t *testing.T) {
 		{"unknown Pi and OpenCode", LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "pending", BackendSignIn: []BackendSignIn{{ID: "pi", Kind: "pi_agent", Status: BackendSignInUnknown}, {ID: "open", Kind: "opencode", Status: BackendSignInUnknown}}}, true},
 		{"unsupported Pi failure", LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", BackendSignIn: []BackendSignIn{{ID: "pi", Kind: "pi_agent", Status: BackendSignInFailed}}}, false},
 		{"provider probe output", LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", BackendSignIn: []BackendSignIn{{ID: "codex", Kind: "codex", Status: "raw provider output"}}}, false},
+		{"antigravity configured home", LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", BackendSignIn: []BackendSignIn{{ID: "agy", Kind: "antigravity", Status: BackendSignInFailed, Home: "/var/tmp/detent-agy-home"}}}, true},
+		{"non-antigravity home rejected", LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", BackendSignIn: []BackendSignIn{{ID: "codex", Kind: "codex", Status: BackendSignInFailed, Home: "/var/tmp/codex-home"}}}, false},
+		{"multiline antigravity home rejected", LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", BackendSignIn: []BackendSignIn{{ID: "agy", Kind: "antigravity", Status: BackendSignInFailed, Home: "/var/tmp/agy\nrm -rf /"}}}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if err := tt.checks.Validate(); (err == nil) != tt.valid {
@@ -39,6 +42,25 @@ func TestLocalChecksValidation(t *testing.T) {
 			}
 			if tt.checks.Setup == "failed" && tt.checks.Passed() {
 				t.Fatal("failed setup reported readiness")
+			}
+		})
+	}
+}
+
+func TestAntigravityLoginCommand(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name string
+		home string
+		want string
+	}{
+		{"default home", "", "agy"},
+		{"clean path", "/var/tmp/detent-agy-home", "HOME=/var/tmp/detent-agy-home agy"},
+		{"path with spaces", "/var/tmp/my agy home", "HOME='/var/tmp/my agy home' agy"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := AntigravityLoginCommand(tt.home); got != tt.want {
+				t.Fatalf("AntigravityLoginCommand(%q) = %q, want %q", tt.home, got, tt.want)
 			}
 		})
 	}

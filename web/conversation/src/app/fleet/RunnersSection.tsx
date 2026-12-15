@@ -105,16 +105,14 @@ export function RunnersSectionView({
   const [attentionOnly, setAttentionOnly] = React.useState(() => new URLSearchParams(window.location.search).get("health") === "needs_attention");
   const activePoolMembers = spritePoolMembers.filter((member) => member.state !== "deleted");
   const memberByRunnerId = new Map<string, SpritePoolMember>();
-  const memberByName = new Map<string, SpritePoolMember>();
   for (const member of activePoolMembers) {
     if (member.runner_id) memberByRunnerId.set(member.runner_id, member);
-    memberByName.set(member.name, member);
   }
   const matchedPoolMembers = new Set<SpritePoolMember>();
   const localRunners: FleetRunner[] = [];
   const spriteEntries: { readonly runner: FleetRunner; readonly member: SpritePoolMember | undefined }[] = [];
   for (const runner of fleet.runners) {
-    const member = memberByRunnerId.get(runner.id) ?? (runner.sprite ? memberByName.get(runner.sprite.name) : undefined);
+    const member = memberByRunnerId.get(runner.id);
     if (member) {
       matchedPoolMembers.add(member);
       spriteEntries.push({ runner, member });
@@ -304,6 +302,17 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
   }
 
   const selected = fleet.value?.runners.find((runner) => runner.id === runnerId);
+  const selectedSpriteMember = selected
+    ? spritePoolMembers.find((member) => member.state !== "deleted" && member.runner_id === selected.id)
+    : undefined;
+  React.useEffect(() => {
+    if (!runnerId || !selected?.sprite) return;
+    let active = true;
+    void api.spritePool().then((pool) => {
+      if (active) setSpritePoolMembers(pool.members.filter((member) => member.state !== "deleted"));
+    }, () => {});
+    return () => { active = false; };
+  }, [api, runnerId, selected?.id, selected?.sprite?.name, selected?.revision]);
   React.useEffect(() => { onRunnerName?.(selected?.display_name ?? "Runner"); }, [selected?.display_name, onRunnerName]);
   async function saveRouting(runner: FleetRunner, routing: Partial<RunnerRouting>): Promise<void> {
     const displayName = routing.display_name === runner.display_name && !routing.display_name.trim() ? undefined : routing.display_name;
@@ -355,6 +364,7 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
         selected ? <RunnerDetailPage
           key={selected.id}
           runner={selected}
+          spriteMember={selectedSpriteMember}
           projects={bootstrap?.projects ?? []}
           editable={canEditRunner(selected, fleet.value.editable, canEnroll)}
           currentVersion={fleet.value.current}
@@ -382,7 +392,7 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
           onOpenSpritesToken={() => {
             void navigate({ to: "/settings/integrations", hash: "sprites" });
           }}
-          spritePools={(attentionOnly) => bootstrap ? <SpritePoolCard compact projectId="" canManage={bootstrap.actor.can_manage} attentionOnly={attentionOnly} onAttentionChange={onPoolAttentionChange} onMembersChange={setSpritePoolMembers} /> : null}
+          spritePools={(attentionOnly) => bootstrap ? <SpritePoolCard compact projectId="" canManage={bootstrap.actor.can_manage} attentionOnly={attentionOnly} onAttentionChange={onPoolAttentionChange} onMembersChange={setSpritePoolMembers} onReload={fleet.refresh} /> : null}
           {...(canEnroll ? { onAssist: () => {
             setAssistProject("");
             setAssistOpen(true);

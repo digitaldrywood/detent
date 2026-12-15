@@ -1690,3 +1690,710 @@ describe("Antigravity isolated home configuration", () => {
     expect(detail.getByText("unsupported platform darwin/arm64: requires linux/amd64")).toBeTruthy();
   });
 });
+
+describe("Sprite setup and attention commands", () => {
+  const spriteAlpha = {
+    ...RUNNER,
+    id: "runner_sprite_alpha",
+    display_name: "sprite-alpha",
+    hostname: "sprite-alpha",
+    health: "needs_attention",
+    sprite: { name: "sprite-alpha", organization: "example-org-one", status: "running", can_wake: true, wake_failed: false },
+    project_checkouts: {
+      prj_known: { status: "missing", message: "Cannot clone https://github.com/example-org/example-project.git", fix_command: "gh auth login" },
+    },
+    problems: [
+      { code: "backend_missing", subject: "codex", check: "provider sign-in", message: "not signed in", fix_command: "codex login --device-auth", fix_hint: "Sign in on this runner.", first_seen: "2026-10-31T20:00:00Z" },
+      { code: "settings_invalid", check: "commit_signing", message: "Commit signing unavailable; runner commits are unsigned.", fix_hint: "Restore a signing key usable without pinentry; startup-unavailable signing requires a runner restart.", first_seen: "2026-10-31T20:00:00Z" },
+    ],
+  };
+
+  const spriteBeta = {
+    ...RUNNER,
+    id: "runner_sprite_beta",
+    display_name: "sprite-beta",
+    hostname: "sprite-beta",
+    health: "needs_attention",
+    sprite: { name: "sprite-beta", organization: "example-org-two", status: "running", can_wake: true, wake_failed: false },
+    problems: [
+      { code: "backend_missing", subject: "claude", check: "provider sign-in", message: "not signed in", fix_command: "claude auth login", fix_hint: "Sign in on this runner.", first_seen: "2026-10-31T20:00:00Z" },
+      { code: "backend_missing", subject: "antigravity", check: "provider sign-in", message: "not signed in", fix_command: "HOME=/var/tmp/detent-agy-home agy", fix_hint: "Run this command to sign in.", first_seen: "2026-10-31T20:00:00Z" },
+    ],
+  };
+
+  const spriteGamma = {
+    ...RUNNER,
+    id: "runner_sprite_gamma",
+    display_name: "sprite-gamma",
+    hostname: "sprite-gamma",
+    health: "needs_attention",
+    sprite: { name: "sprite-gamma", status: "running", can_wake: true, wake_failed: false },
+    problems: [
+      { code: "backend_missing", subject: "claude", check: "provider sign-in", message: "not signed in", fix_command: "claude auth login", fix_hint: "Sign in on this runner.", first_seen: "2026-10-31T20:00:00Z" },
+    ],
+  };
+
+  it("opens the Needs attention badge disclosure on HostCard with scoped Mac and Sprite commands for two organizations and withholds console copy when organization is unresolved", async () => {
+    render(<RunnersList fleet={{ ...FLEET, runners: [spriteAlpha, spriteBeta, spriteGamma] }} projects={PROJECTS} onOpenRunner={vi.fn()} />);
+    const cards = screen.getAllByTestId("host-card");
+    expect(cards).toHaveLength(3);
+    expect(screen.queryByText("sprite console -o example-org-one -s sprite-alpha")).toBeNull();
+
+    fireEvent.click(within(cards[0]!).getByRole("button", { name: "Needs attention commands for sprite-alpha" }));
+    const alphaActions = await screen.findByTestId("sprite-setup-actions");
+    expect(within(alphaActions).getByText("Run on your Mac")).toBeTruthy();
+    expect(within(alphaActions).getByText("Run inside the Sprite")).toBeTruthy();
+    expect(within(alphaActions).getByText("sprite console -o example-org-one -s sprite-alpha")).toBeTruthy();
+    expect(within(alphaActions).getByText("codex login --device-auth")).toBeTruthy();
+    expect(within(alphaActions).getByText("gh auth login --hostname github.com --git-protocol https")).toBeTruthy();
+    expect(within(alphaActions).getByText("gh auth setup-git")).toBeTruthy();
+    const alphaSigning = within(alphaActions).getByTestId("sprite-commit-signing-guidance");
+    expect(alphaSigning).toBeTruthy();
+    expect(within(alphaSigning).getByText("detent hub runner setup-signing")).toBeTruthy();
+    expect(alphaActions.textContent).not.toContain("SPRITE_ORG");
+
+    fireEvent.click(within(cards[1]!).getByRole("button", { name: "Needs attention commands for sprite-beta" }));
+    const betaActions = await screen.findByTestId("sprite-setup-actions");
+    expect(within(betaActions).getByText("sprite console -o example-org-two -s sprite-beta")).toBeTruthy();
+    expect(within(betaActions).getByText("claude auth login")).toBeTruthy();
+    expect(within(betaActions).getByText("HOME=/var/tmp/detent-agy-home agy")).toBeTruthy();
+    expect(within(betaActions).queryByText("codex login --device-auth")).toBeNull();
+    expect(within(betaActions).queryByText("gh auth setup-git")).toBeNull();
+    expect(within(betaActions).queryByTestId("sprite-commit-signing-guidance")).toBeNull();
+
+    fireEvent.click(within(cards[2]!).getByRole("button", { name: "Needs attention commands for sprite-gamma" }));
+    const gammaActions = await screen.findByTestId("sprite-setup-actions");
+    expect(within(gammaActions).getByTestId("sprite-console-org-unresolved")).toBeTruthy();
+    expect(within(gammaActions).queryByRole("button", { name: /console command for sprite-gamma/ })).toBeNull();
+    expect(gammaActions.textContent).not.toContain("SPRITE_ORG");
+    expect(gammaActions.textContent).not.toContain("sprite console");
+    expect(within(gammaActions).getByText("claude auth login")).toBeTruthy();
+  });
+
+  it("removes obsolete actions across readiness transitions and distinguishes missing credentials from missing executables", () => {
+    const { rerender } = render(<RunnerDetailPage runner={spriteAlpha} projects={PROJECTS} editable={false} onClose={vi.fn()} />);
+    const freshActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(freshActions.getByText("sprite console -o example-org-one -s sprite-alpha")).toBeTruthy();
+    expect(freshActions.getByText("codex login --device-auth")).toBeTruthy();
+    expect(freshActions.getByText("gh auth login --hostname github.com --git-protocol https")).toBeTruthy();
+    expect(freshActions.getByText("gh auth setup-git")).toBeTruthy();
+    expect(freshActions.getByTestId("sprite-commit-signing-guidance")).toBeTruthy();
+
+    const readyCheckouts = { prj_known: { status: "ready" as const } };
+
+    // Partial sign-in: GitHub checkout ready, Codex still pending.
+    const partial = { ...spriteAlpha, project_checkouts: readyCheckouts, problems: [spriteAlpha.problems[0]!] };
+    rerender(<RunnerDetailPage runner={partial} projects={PROJECTS} editable={false} onClose={vi.fn()} />);
+    const partialActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(partialActions.getByText("codex login --device-auth")).toBeTruthy();
+    expect(partialActions.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
+    expect(partialActions.queryByText("gh auth setup-git")).toBeNull();
+    expect(partialActions.queryByTestId("sprite-commit-signing-guidance")).toBeNull();
+
+    // Signing-only failure: Codex & GitHub cleared, only commit_signing remains.
+    const signingOnly = { ...spriteAlpha, project_checkouts: readyCheckouts, problems: [spriteAlpha.problems[1]!] };
+    rerender(<RunnerDetailPage runner={signingOnly} projects={PROJECTS} editable={false} onClose={vi.fn()} />);
+    const signingActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(signingActions.getByText("sprite console -o example-org-one -s sprite-alpha")).toBeTruthy();
+    expect(signingActions.queryByText("codex login --device-auth")).toBeNull();
+    expect(signingActions.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
+    expect(signingActions.queryByText("gh auth setup-git")).toBeNull();
+    const signingGuidance = signingActions.getByTestId("sprite-commit-signing-guidance");
+    expect(within(signingGuidance).getByText("detent hub runner setup-signing")).toBeTruthy();
+    expect(signingGuidance.textContent).not.toContain("ssh-keygen");
+    expect(signingGuidance.textContent).not.toContain("gh ssh-key add");
+    expect(signingGuidance.textContent).not.toContain("PRIVATE KEY");
+
+    // Missing executable vs missing credentials distinction.
+    const missingCli = {
+      ...spriteAlpha,
+      project_checkouts: readyCheckouts,
+      problems: [{ code: "backend_missing", subject: "codex", check: "codex --version", message: "A configured agent backend is unavailable.", fix_command: "npm install -g @openai/codex", fix_hint: "Install Codex CLI.", first_seen: "2026-10-31T20:00:00Z" }],
+    };
+    rerender(<RunnerDetailPage runner={missingCli} projects={PROJECTS} editable={false} onClose={vi.fn()} />);
+    expect(screen.getByText("Provider CLI missing")).toBeTruthy();
+    const missingCliActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(missingCliActions.getByText(/Executable missing on this Sprite/)).toBeTruthy();
+    expect(missingCliActions.getByText("npm install -g @openai/codex")).toBeTruthy();
+
+    // Missing sandbox/host prerequisite preserves the prerequisite diagnosis instead of claiming the provider CLI is missing.
+    const missingPrerequisite = {
+      ...spriteAlpha,
+      project_checkouts: readyCheckouts,
+      problems: [{ code: "backend_missing", subject: "native/codex/sandbox", check: "isolation sandbox", message: "The backend prerequisite bubblewrap (bwrap) is missing from PATH.", fix_command: "sudo apt-get install bubblewrap socat", fix_hint: "Install bubblewrap and ensure bwrap is on the runner's PATH.", first_seen: "2026-10-31T20:00:00Z" }],
+    };
+    rerender(<RunnerDetailPage runner={missingPrerequisite} projects={PROJECTS} editable={false} onClose={vi.fn()} />);
+    expect(screen.getByText("Backend prerequisite missing")).toBeTruthy();
+    expect(screen.queryByText("Provider CLI missing")).toBeNull();
+    const missingPrereqActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(missingPrereqActions.getByText("Backend prerequisite missing (native/codex/sandbox)")).toBeTruthy();
+    expect(missingPrereqActions.getByText("The backend prerequisite bubblewrap (bwrap) is missing from PATH.")).toBeTruthy();
+    expect(missingPrereqActions.getByText("sudo apt-get install bubblewrap socat")).toBeTruthy();
+    expect(missingPrereqActions.queryByText(/Provider CLI missing/)).toBeNull();
+    expect(missingPrereqActions.queryByText(/Executable missing on this Sprite/)).toBeNull();
+
+    // All readiness checks cleared: setup commands disappear.
+    const ready = { ...spriteAlpha, health: "healthy", project_checkouts: readyCheckouts, problems: [] };
+    rerender(<RunnerDetailPage runner={ready} projects={PROJECTS} editable={false} onClose={vi.fn()} />);
+    expect(screen.queryByTestId("sprite-setup-actions")).toBeNull();
+    expect(screen.queryByText(/sprite console/)).toBeNull();
+  });
+
+  it("reuses authorized pool member waiting_for steps on HostCard and RunnerDetailPage when aggregate provider readiness fails without individual backend problems, then clears them when ready", async () => {
+    const aggregateClaudeRunner = {
+      ...RUNNER,
+      id: "runner_sprite_claude_aggregate",
+      display_name: "sprite-claude",
+      hostname: "sprite-claude",
+      health: "healthy",
+      connection_health: "online",
+      sprite: { name: "sprite-claude", organization: "example-org-two", status: "running", can_wake: true, wake_failed: false },
+      project_checkouts: { prj_known: { status: "ready" as const } },
+      problems: [],
+    };
+    const pendingMember: SpritePoolMember = {
+      name: "sprite-claude",
+      organization: "example-org-two",
+      allocation_project_id: "prj_known",
+      state: "enrolled",
+      bootstrap_log: "",
+      runner_id: aggregateClaudeRunner.id,
+      idle_since: "2026-10-31T20:00:00Z",
+      status: "awaiting_login",
+      waiting_for: [{ check: "provider", command: "claude auth login" }],
+    };
+    const readyMember: SpritePoolMember = {
+      ...pendingMember,
+      status: "ready",
+      waiting_for: [],
+    };
+
+    const listView = render(
+      <RunnersList
+        fleet={{ ...FLEET, runners: [aggregateClaudeRunner] }}
+        projects={PROJECTS}
+        spritePoolMembers={[pendingMember]}
+        onOpenRunner={vi.fn()}
+      />,
+    );
+    const card = screen.getByTestId("host-card");
+    const trigger = within(card).getByRole("button", { name: "Needs attention commands for sprite-claude" });
+    expect(trigger.textContent).toContain("Awaiting login");
+    fireEvent.click(trigger);
+    const listActions = await screen.findByTestId("sprite-setup-actions");
+    expect(within(listActions).getByText("Run on your Mac")).toBeTruthy();
+    expect(within(listActions).getByText("Run inside the Sprite")).toBeTruthy();
+    expect(within(listActions).getByText("sprite console -o example-org-two -s sprite-claude")).toBeTruthy();
+    expect(within(listActions).getByText("claude auth login")).toBeTruthy();
+    expect(within(listActions).queryByText("gh auth setup-git")).toBeNull();
+    expect(within(listActions).queryByTestId("sprite-commit-signing-guidance")).toBeNull();
+
+    listView.rerender(
+      <RunnersList
+        fleet={{ ...FLEET, runners: [aggregateClaudeRunner] }}
+        projects={PROJECTS}
+        spritePoolMembers={[readyMember]}
+        onOpenRunner={vi.fn()}
+      />,
+    );
+    expect(within(screen.getByTestId("host-card")).queryByRole("button", { name: "Needs attention commands for sprite-claude" })).toBeNull();
+    expect(screen.queryByTestId("sprite-setup-actions")).toBeNull();
+    listView.unmount();
+
+    const detailView = render(
+      <RunnerDetailPage
+        runner={aggregateClaudeRunner}
+        spriteMember={pendingMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    const detailActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(detailActions.getByText("Run on your Mac")).toBeTruthy();
+    expect(detailActions.getByText("Run inside the Sprite")).toBeTruthy();
+    expect(detailActions.getByText("sprite console -o example-org-two -s sprite-claude")).toBeTruthy();
+    expect(detailActions.getByText("claude auth login")).toBeTruthy();
+    expect(detailActions.queryByText("gh auth setup-git")).toBeNull();
+    expect(detailActions.queryByTestId("sprite-commit-signing-guidance")).toBeNull();
+
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={aggregateClaudeRunner}
+        spriteMember={readyMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("sprite-setup-actions")).toBeNull();
+    expect(screen.queryByText(/sprite console/)).toBeNull();
+  });
+
+  it("reconciles stale runner provider, checkout and signing state against refreshed member readiness on both HostCard and RunnerDetailPage", async () => {
+    const mixedReadinessRunner = {
+      ...RUNNER,
+      id: "runner_sprite_mixed_readiness",
+      display_name: "sprite-mixed",
+      hostname: "sprite-mixed",
+      health: "needs_attention",
+      connection_health: "online",
+      sprite: { name: "sprite-mixed", organization: "example-org-one", status: "running", can_wake: true, wake_failed: false },
+      project_checkouts: {
+        prj_known: { status: "missing" as const, message: "Cannot clone https://github.com/example-org/example-project.git", fix_command: "gh auth login" },
+      },
+      problems: [
+        { code: "backend_missing", project_id: "prj_known", subject: "codex", check: "provider sign-in", message: "not signed in", fix_command: "codex login --device-auth", fix_hint: "Sign in on this runner.", first_seen: "2026-10-31T20:00:00Z" },
+        { code: "settings_invalid", project_id: "prj_known", check: "commit_signing", message: "Commit signing unavailable; runner commits are unsigned.", fix_hint: "Restore a signing key usable without pinentry; startup-unavailable signing requires a runner restart.", first_seen: "2026-10-31T20:00:00Z" },
+      ],
+    };
+    const claudeOnlyPendingMember: SpritePoolMember = {
+      name: "sprite-mixed",
+      organization: "example-org-one",
+      allocation_project_id: "prj_known",
+      state: "enrolled",
+      bootstrap_log: "",
+      runner_id: mixedReadinessRunner.id,
+      idle_since: "2026-10-31T20:00:00Z",
+      status: "awaiting_login",
+      waiting_for: [{ check: "provider", command: "claude auth login" }],
+    };
+    const signingOnlyMember: SpritePoolMember = {
+      ...claudeOnlyPendingMember,
+      status: "awaiting_setup",
+      waiting_for: [{ check: "commit_signing", command: "" }],
+    };
+    const readyMember: SpritePoolMember = {
+      ...claudeOnlyPendingMember,
+      status: "ready",
+      waiting_for: [],
+    };
+
+    const listView = render(
+      <RunnersList
+        fleet={{ ...FLEET, runners: [mixedReadinessRunner] }}
+        projects={PROJECTS}
+        spritePoolMembers={[claudeOnlyPendingMember]}
+        onOpenRunner={vi.fn()}
+      />,
+    );
+    const card = screen.getByTestId("host-card");
+    fireEvent.click(within(card).getByRole("button", { name: "Needs attention commands for sprite-mixed" }));
+    const listActions = await screen.findByTestId("sprite-setup-actions");
+    expect(within(listActions).getByText("sprite console -o example-org-one -s sprite-mixed")).toBeTruthy();
+    expect(within(listActions).getByText("claude auth login")).toBeTruthy();
+    expect(screen.queryByText("codex login --device-auth")).toBeNull();
+    expect(screen.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
+    expect(screen.queryByText("gh auth setup-git")).toBeNull();
+    expect(screen.queryByTestId("sprite-commit-signing-guidance")).toBeNull();
+
+    // Signing-only member clears earlier failed checkout and Codex login on HostCard.
+    listView.rerender(
+      <RunnersList
+        fleet={{ ...FLEET, runners: [mixedReadinessRunner] }}
+        projects={PROJECTS}
+        spritePoolMembers={[signingOnlyMember]}
+        onOpenRunner={vi.fn()}
+      />,
+    );
+    const signingCard = screen.getByTestId("host-card");
+    expect(within(signingCard).getByText("Awaiting setup")).toBeTruthy();
+    expect(within(signingCard).getByText("Commit signing unavailable")).toBeTruthy();
+    expect(within(signingCard).queryByText("Awaiting login")).toBeNull();
+    expect(within(signingCard).queryByText("Provider sign-in needed")).toBeNull();
+    const signingListActions = screen.getByTestId("sprite-setup-actions");
+    expect(within(signingListActions).getByText("sprite console -o example-org-one -s sprite-mixed")).toBeTruthy();
+    expect(within(signingListActions).getByTestId("sprite-commit-signing-guidance")).toBeTruthy();
+    expect(within(signingListActions).queryByText("codex login --device-auth")).toBeNull();
+    expect(within(signingListActions).queryByText("claude auth login")).toBeNull();
+    expect(within(signingListActions).queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
+    expect(within(signingListActions).queryByText("gh auth setup-git")).toBeNull();
+
+    // Ready member clears all setup actions, signing problem, and stale warning badge/reason on HostCard.
+    listView.rerender(
+      <RunnersList
+        fleet={{ ...FLEET, runners: [mixedReadinessRunner] }}
+        projects={PROJECTS}
+        spritePoolMembers={[readyMember]}
+        onOpenRunner={vi.fn()}
+      />,
+    );
+    const readyCard = screen.getByTestId("host-card");
+    expect(within(readyCard).queryByRole("button", { name: "Needs attention commands for sprite-mixed" })).toBeNull();
+    expect(within(readyCard).getByText("Online")).toBeTruthy();
+    expect(within(readyCard).queryByText("Awaiting login")).toBeNull();
+    expect(within(readyCard).queryByText("Awaiting setup")).toBeNull();
+    expect(within(readyCard).queryByText("Needs attention")).toBeNull();
+    expect(within(readyCard).queryByText("Provider sign-in needed")).toBeNull();
+    expect(within(readyCard).queryByText("Commit signing unavailable")).toBeNull();
+    expect(screen.queryByTestId("sprite-setup-actions")).toBeNull();
+    expect(screen.queryByText("codex login --device-auth")).toBeNull();
+    listView.unmount();
+
+    const detailView = render(
+      <RunnerDetailPage
+        runner={mixedReadinessRunner}
+        spriteMember={claudeOnlyPendingMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    const detailActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(detailActions.getByText("sprite console -o example-org-one -s sprite-mixed")).toBeTruthy();
+    expect(detailActions.getByText("claude auth login")).toBeTruthy();
+    expect(screen.queryByText("codex login --device-auth")).toBeNull();
+    expect(screen.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
+    expect(screen.queryByText("gh auth setup-git")).toBeNull();
+    expect(screen.queryByText("gh auth login")).toBeNull();
+    const claudePendingProjects = within(screen.getByRole("region", { name: "Allowed projects" }));
+    expect(claudePendingProjects.getByText("Checkout unavailable")).toBeTruthy();
+    expect(claudePendingProjects.queryByText("Checkout ready")).toBeNull();
+    expect(screen.queryByTestId("sprite-commit-signing-guidance")).toBeNull();
+
+    // Signing-only member removes obsolete login commands while preserving current project checkout status.
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={mixedReadinessRunner}
+        spriteMember={signingOnlyMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    const signingDetailActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(signingDetailActions.getByText("sprite console -o example-org-one -s sprite-mixed")).toBeTruthy();
+    expect(signingDetailActions.getByTestId("sprite-commit-signing-guidance")).toBeTruthy();
+    expect(signingDetailActions.queryByText("codex login --device-auth")).toBeNull();
+    expect(signingDetailActions.queryByText("claude auth login")).toBeNull();
+    expect(signingDetailActions.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
+    expect(signingDetailActions.queryByText("gh auth setup-git")).toBeNull();
+    expect(screen.queryByText("gh auth login")).toBeNull();
+    const signingPendingProjects = within(screen.getByRole("region", { name: "Allowed projects" }));
+    expect(signingPendingProjects.getByText("Checkout unavailable")).toBeTruthy();
+    expect(signingPendingProjects.queryByText("Checkout ready")).toBeNull();
+
+    // Once the fleet reports a ready project checkout alongside signing-only setup, Allowed projects shows Checkout ready.
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={{
+          ...mixedReadinessRunner,
+          project_checkouts: { prj_known: { status: "ready" } },
+        }}
+        spriteMember={signingOnlyMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(within(screen.getByRole("region", { name: "Allowed projects" })).getByText("Checkout ready")).toBeTruthy();
+    expect(screen.queryByText("gh auth login")).toBeNull();
+
+    // Ready member clears all setup actions and retained signing/provider problems on RunnerDetailPage.
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={mixedReadinessRunner}
+        spriteMember={readyMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("sprite-setup-actions")).toBeNull();
+    expect(screen.queryByTestId("sprite-commit-signing-guidance")).toBeNull();
+    expect(screen.queryByText("claude auth login")).toBeNull();
+    expect(screen.queryByText("codex login --device-auth")).toBeNull();
+    expect(screen.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
+    expect(screen.queryByText("gh auth setup-git")).toBeNull();
+    expect(screen.queryByText("gh auth login")).toBeNull();
+    expect(screen.queryByText("Checkout unavailable")).toBeNull();
+    expect(within(screen.getByRole("region", { name: "Allowed projects" })).getByText("Checkout ready")).toBeTruthy();
+    expect(screen.queryByText("Commit signing unavailable")).toBeNull();
+    expect(screen.queryByText("Provider sign-in needed")).toBeNull();
+
+    // Authentication failure followed by a checkout timeout: GitHub login disappears while the project stays unavailable.
+    const githubPendingMember: SpritePoolMember = {
+      ...claudeOnlyPendingMember,
+      status: "awaiting_login",
+      waiting_for: [{ check: "github", command: "gh auth login --hostname github.com --git-protocol https" }],
+    };
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={mixedReadinessRunner}
+        spriteMember={githubPendingMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    const githubPendingProjects = within(screen.getByRole("region", { name: "Allowed projects" }));
+    expect(githubPendingProjects.getByText("Checkout unavailable")).toBeTruthy();
+    expect(githubPendingProjects.getByText("gh auth login")).toBeTruthy();
+
+    const checkoutTimeoutMember: SpritePoolMember = {
+      ...claudeOnlyPendingMember,
+      status: "awaiting_setup",
+      waiting_for: [],
+    };
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={mixedReadinessRunner}
+        spriteMember={checkoutTimeoutMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    const timeoutProjects = within(screen.getByRole("region", { name: "Allowed projects" }));
+    expect(timeoutProjects.getByText("Checkout unavailable")).toBeTruthy();
+    expect(timeoutProjects.queryByText("Checkout ready")).toBeNull();
+    expect(timeoutProjects.queryByText("gh auth login")).toBeNull();
+    expect(screen.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
+    expect(screen.queryByText("gh auth setup-git")).toBeNull();
+
+    // Multi-project runner: scoped member readiness clears only its own project row while another project's checkout failure stays visible.
+    const multiProjectRunner = {
+      ...mixedReadinessRunner,
+      routing: { ...ROUTING, project_ids: ["prj_known", "prj_second"] },
+      project_checkouts: {
+        prj_known: { status: "missing" as const, message: "Cannot clone https://github.com/example-org/example-project.git", fix_command: "gh auth login" },
+        prj_second: { status: "missing" as const, message: "Cannot clone https://github.com/example-org/second-project.git", fix_command: "gh auth login" },
+      },
+    };
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={multiProjectRunner}
+        spriteMember={readyMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    const allowedProjects = screen.getByRole("region", { name: "Allowed projects" });
+    const knownRow = within(allowedProjects).getByText("Known project").closest("div");
+    const secondRow = within(allowedProjects).getByText("Second project").closest("div");
+    expect(knownRow).not.toBeNull();
+    expect(secondRow).not.toBeNull();
+    expect(within(knownRow!).getByText("Checkout ready")).toBeTruthy();
+    expect(within(knownRow!).queryByText("Checkout unavailable")).toBeNull();
+    expect(within(knownRow!).queryByText("gh auth login")).toBeNull();
+    expect(within(secondRow!).getByText("Checkout unavailable")).toBeTruthy();
+    expect(within(secondRow!).getByText("gh auth login")).toBeTruthy();
+
+    // Missing CLI installed -> login pending: stale codex --version install problem clears while unrelated backend install stays visible.
+    const installedCodexRunner = {
+      ...mixedReadinessRunner,
+      project_checkouts: { prj_known: { status: "ready" as const } },
+      problems: [
+        { code: "backend_missing", project_id: "prj_known", subject: "codex", check: "codex --version", message: "A configured agent backend is unavailable.", fix_command: "npm install -g @openai/codex", fix_hint: "Install Codex CLI.", first_seen: "2026-10-31T20:00:00Z" },
+        { code: "backend_missing", project_id: "prj_known", subject: "claude", check: "claude --version", message: "A configured agent backend is unavailable.", fix_command: "npm install -g @anthropic-ai/claude-code", fix_hint: "Install Claude Code CLI.", first_seen: "2026-10-31T20:00:00Z" },
+      ],
+    };
+    const codexLoginPendingMember: SpritePoolMember = {
+      ...claudeOnlyPendingMember,
+      status: "awaiting_login",
+      waiting_for: [
+        { check: "provider", command: "codex login --device-auth" },
+        { check: "provider_cli", command: "npm install -g @anthropic-ai/claude-code" },
+      ],
+    };
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={installedCodexRunner}
+        spriteMember={codexLoginPendingMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    const codexLoginActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(codexLoginActions.getByText("codex login --device-auth")).toBeTruthy();
+    expect(codexLoginActions.queryByText("npm install -g @openai/codex")).toBeNull();
+    expect(screen.queryByText("npm install -g @openai/codex")).toBeNull();
+    expect(codexLoginActions.getByText("npm install -g @anthropic-ai/claude-code")).toBeTruthy();
+
+    // Provider check passes while GitHub checkout still needs login: Hub omits provider_cli and returns
+    // awaiting_login with GitHub steps. Both GitHub commands stay visible and stale Claude install disappears on both surfaces.
+    const staleClaudeInstallGitHubPendingRunner = {
+      ...mixedReadinessRunner,
+      problems: [
+        { code: "backend_missing", project_id: "prj_known", subject: "claude", check: "claude --version", message: "A configured agent backend is unavailable.", fix_command: "npm install -g @anthropic-ai/claude-code", fix_hint: "Install Claude Code CLI.", first_seen: "2026-10-31T20:00:00Z" },
+      ],
+    };
+    const githubOnlyPendingMember: SpritePoolMember = {
+      ...claudeOnlyPendingMember,
+      status: "awaiting_login",
+      waiting_for: [
+        { check: "github", command: "gh auth login --hostname github.com --git-protocol https" },
+        { check: "github", command: "gh auth setup-git" },
+      ],
+    };
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={staleClaudeInstallGitHubPendingRunner}
+        spriteMember={githubOnlyPendingMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    const githubOnlyDetailActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(githubOnlyDetailActions.getByText("sprite console -o example-org-one -s sprite-mixed")).toBeTruthy();
+    expect(githubOnlyDetailActions.getByText("gh auth login --hostname github.com --git-protocol https")).toBeTruthy();
+    expect(githubOnlyDetailActions.getByText("gh auth setup-git")).toBeTruthy();
+    expect(githubOnlyDetailActions.queryByText("npm install -g @anthropic-ai/claude-code")).toBeNull();
+    expect(screen.queryByText("npm install -g @anthropic-ai/claude-code")).toBeNull();
+    expect(screen.queryByText("Provider CLI missing")).toBeNull();
+
+    // Unallocated organization pool member with passing checkout and missing Claude CLI: Hub reports status "awaiting_setup"
+    // with provider_cli waiting_for, so runner detail preserves Claude installation without offering Claude login,
+    // and clears it once the Hub reports status "ready" with empty waiting_for.
+    const unallocatedMissingClaudeRunner = {
+      ...mixedReadinessRunner,
+      project_checkouts: { prj_known: { status: "ready" as const } },
+      problems: [
+        { code: "backend_missing", project_id: "prj_known", subject: "claude", check: "claude --version", message: "A configured agent backend is unavailable.", fix_command: "npm install -g @anthropic-ai/claude-code", fix_hint: "Install Claude Code CLI.", first_seen: "2026-10-31T20:00:00Z" },
+      ],
+    };
+    const unallocatedMissingClaudeMember: SpritePoolMember = {
+      name: "sprite-mixed",
+      organization: "example-org-one",
+      state: "enrolled",
+      bootstrap_log: "",
+      runner_id: unallocatedMissingClaudeRunner.id,
+      idle_since: "2026-10-31T20:00:00Z",
+      status: "awaiting_setup",
+      waiting_for: [{ check: "provider_cli", command: "npm install -g @anthropic-ai/claude-code" }],
+    };
+    const unallocatedReadyMember: SpritePoolMember = {
+      ...unallocatedMissingClaudeMember,
+      status: "ready",
+      waiting_for: [],
+    };
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={unallocatedMissingClaudeRunner}
+        spriteMember={unallocatedMissingClaudeMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    const unallocatedClaudeActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(unallocatedClaudeActions.getByText("sprite console -o example-org-one -s sprite-mixed")).toBeTruthy();
+    expect(unallocatedClaudeActions.getByText("npm install -g @anthropic-ai/claude-code")).toBeTruthy();
+    expect(screen.queryByText("claude auth login")).toBeNull();
+
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={unallocatedMissingClaudeRunner}
+        spriteMember={unallocatedReadyMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("sprite-setup-actions")).toBeNull();
+    expect(screen.queryByText("npm install -g @anthropic-ai/claude-code")).toBeNull();
+
+    // Allocated ready member proves scoped project WorkReady() passed, so stale scoped backend_missing clears.
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={unallocatedMissingClaudeRunner}
+        spriteMember={readyMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("sprite-setup-actions")).toBeNull();
+    expect(screen.queryByText("npm install -g @anthropic-ai/claude-code")).toBeNull();
+    detailView.unmount();
+
+    // Verify HostCard attention disclosure also shows both GitHub commands and drops stale Claude install when provider passes.
+    const githubOnlyListView = render(
+      <RunnersList
+        fleet={{ ...FLEET, runners: [staleClaudeInstallGitHubPendingRunner] }}
+        projects={PROJECTS}
+        spritePoolMembers={[githubOnlyPendingMember]}
+        onOpenRunner={vi.fn()}
+      />,
+    );
+    const githubOnlyCard = screen.getByTestId("host-card");
+    expect(within(githubOnlyCard).queryByText("Provider CLI missing")).toBeNull();
+    fireEvent.click(within(githubOnlyCard).getByRole("button", { name: "Needs attention commands for sprite-mixed" }));
+    const githubOnlyListActions = await screen.findByTestId("sprite-setup-actions");
+    expect(within(githubOnlyListActions).getByText("sprite console -o example-org-one -s sprite-mixed")).toBeTruthy();
+    expect(within(githubOnlyListActions).getByText("gh auth login --hostname github.com --git-protocol https")).toBeTruthy();
+    expect(within(githubOnlyListActions).getByText("gh auth setup-git")).toBeTruthy();
+    expect(within(githubOnlyListActions).queryByText("npm install -g @anthropic-ai/claude-code")).toBeNull();
+    expect(screen.queryByText("npm install -g @anthropic-ai/claude-code")).toBeNull();
+    githubOnlyListView.unmount();
+  });
+
+  it("shows the Mac console command without speculative inside-Sprite actions when awaiting setup before the first readiness report", async () => {
+    const freshRunner = {
+      ...RUNNER,
+      id: "runner_sprite_fresh",
+      display_name: "sprite-fresh",
+      hostname: "sprite-fresh",
+      health: "online",
+      sprite: { name: "sprite-fresh", organization: "example-org-one", status: "running", can_wake: true, wake_failed: false },
+      problems: [],
+    };
+    const freshMember = {
+      name: "sprite-fresh",
+      organization: "example-org-one",
+      allocation_project_id: "prj_known",
+      state: "enrolled",
+      status: "awaiting_setup",
+      waiting_for: [],
+      bootstrap_log: "Enrolled",
+      runner_id: "runner_sprite_fresh",
+      idle_since: "2026-10-31T20:00:00Z",
+    };
+
+    const listView = render(
+      <RunnersList
+        fleet={{ ...FLEET, runners: [freshRunner] }}
+        projects={PROJECTS}
+        spritePoolMembers={[freshMember]}
+        onOpenRunner={vi.fn()}
+      />,
+    );
+    const card = screen.getByTestId("host-card");
+    fireEvent.click(within(card).getByRole("button", { name: "Needs attention commands for sprite-fresh" }));
+    const listActions = await screen.findByTestId("sprite-setup-actions");
+    expect(within(listActions).getByText("Run on your Mac")).toBeTruthy();
+    expect(within(listActions).getByText("sprite console -o example-org-one -s sprite-fresh")).toBeTruthy();
+    expect(within(listActions).queryByText("Run inside the Sprite")).toBeNull();
+    expect(within(listActions).queryByText("codex login --device-auth")).toBeNull();
+    expect(within(listActions).queryByText("claude auth login")).toBeNull();
+    expect(within(listActions).queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
+    expect(within(listActions).queryByText("gh auth setup-git")).toBeNull();
+    expect(within(listActions).queryByText("detent hub runner setup-signing")).toBeNull();
+    expect(within(listActions).queryByTestId("sprite-commit-signing-guidance")).toBeNull();
+    listView.unmount();
+
+    const detailView = render(
+      <RunnerDetailPage
+        runner={freshRunner}
+        spriteMember={freshMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    const detailActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(detailActions.getByText("Run on your Mac")).toBeTruthy();
+    expect(detailActions.getByText("sprite console -o example-org-one -s sprite-fresh")).toBeTruthy();
+    expect(detailActions.queryByText("Run inside the Sprite")).toBeNull();
+    expect(detailActions.queryByText("codex login --device-auth")).toBeNull();
+    expect(detailActions.queryByText("claude auth login")).toBeNull();
+    expect(detailActions.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
+    expect(detailActions.queryByText("gh auth setup-git")).toBeNull();
+    expect(detailActions.queryByText("detent hub runner setup-signing")).toBeNull();
+    expect(detailActions.queryByTestId("sprite-commit-signing-guidance")).toBeNull();
+    detailView.unmount();
+  });
+});

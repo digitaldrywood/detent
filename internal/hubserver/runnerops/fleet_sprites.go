@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubsecrets"
@@ -25,39 +27,82 @@ func spriteFactValue(value *string) string {
 	return *value
 }
 
-func (s *Service) hostedFleetSprite(ctx, statusContext context.Context, credential hubapi.APICredential, view *HostedFleetRunner, runner runnerauth.Runner, facts runnerfleet.MachineSpriteFacts, visible map[tracker.ProjectID]bool) error {
+type cachedSpriteSecret struct {
+	scope        hubscope.NativeScope
+	organization string
+	envelope     hubsecrets.Envelope
+}
+
+func (s *Service) resolveVisibleSpriteSecrets(ctx context.Context, organization tracker.OrganizationID, credential hubapi.APICredential, visible map[tracker.ProjectID]bool) (map[tracker.ProjectID]cachedSpriteSecret, error) {
+	resolved := make(map[tracker.ProjectID]cachedSpriteSecret, len(visible))
+	if s.deps.SecretKeys == nil {
+		return resolved, nil
+	}
+	for _, project := range slices.Sorted(maps.Keys(visible)) {
+		if !visible[project] {
+			continue
+		}
+		scope := hubscope.NativeScope{Organization: organization, Project: project, Credential: credential}
+		resolvedScope, slug, envelope, err := s.deps.ResolveSpritesSecret(ctx, scope)
+		if errors.Is(err, corestore.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		resolved[project] = cachedSpriteSecret{scope: resolvedScope, organization: slug, envelope: envelope}
+	}
+	return resolved, nil
+}
+
+func (s *Service) hostedFleetSprite(statusContext context.Context, view *HostedFleetRunner, runner runnerauth.Runner, facts runnerfleet.MachineSpriteFacts, providerOrg string, visible map[tracker.ProjectID]bool, secrets map[tracker.ProjectID]cachedSpriteSecret) error {
 	name, failed := spriteFactValue(facts.Name), spriteFactValue(facts.WakeFailedAt)
 	if name == "" || name != runner.Hostname || !sprites.ValidSlug(name) {
 		return nil
 	}
-	view.Sprite = &HostedFleetSprite{Name: name, Status: "unknown"}
+	view.Sprite = &HostedFleetSprite{Name: name, Organization: providerOrg, Status: "unknown"}
 	if s.deps.SecretKeys != nil && runner.State == "active" && runner.ConnectionHealth != "revoked" && runner.ConnectionHealth != "expired" {
-		for project := range visible {
-			if !runner.AllowsProject(project) {
+		resolvedOrg := ""
+		ambiguousOrg := false
+		for _, project := range slices.Sorted(maps.Keys(visible)) {
+			if !runner.AllowsProject(project) || !visible[project] {
 				continue
 			}
-			if !visible[project] {
+			secret, ok := secrets[project]
+			if !ok {
 				continue
 			}
-			scope := hubscope.NativeScope{Organization: runner.OrganizationID, Project: project, Credential: credential}
-			scope, organization, envelope, err := s.deps.ResolveSpritesSecret(ctx, scope)
-			if errors.Is(err, corestore.ErrNotFound) {
+			scope, organization, envelope := secret.scope, secret.organization, secret.envelope
+			if providerOrg != "" && organization != "" && organization != providerOrg {
 				continue
-			}
-			if err != nil {
-				return err
 			}
 			view.Sprite.CanWake = true
 			if runner.ConnectionHealth == "online" {
 				view.Sprite.Status = "running"
-				break
+				if providerOrg != "" {
+					break
+				}
+				if organization != "" {
+					if resolvedOrg == "" {
+						resolvedOrg = organization
+					} else if resolvedOrg != organization {
+						ambiguousOrg = true
+					}
+				}
+				continue
 			}
 			status, err := s.readSpriteStatus(statusContext, scope, runner.Hostname, organization, envelope)
 			if err != nil {
 				continue
 			}
-			view.Sprite = &HostedFleetSprite{Name: runner.Hostname, Status: status, CanWake: true}
+			if providerOrg == "" {
+				view.Sprite.Organization = organization
+			}
+			view.Sprite.Status = status
 			break
+		}
+		if runner.ConnectionHealth == "online" && providerOrg == "" && !ambiguousOrg && resolvedOrg != "" {
+			view.Sprite.Organization = resolvedOrg
 		}
 	}
 	failedAt, parseErr := hubapi.ParseTimeValue(failed)
