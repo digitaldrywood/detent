@@ -26,18 +26,20 @@ const (
 )
 
 type cleanupOwnershipRecord struct {
-	Schema           int    `json:"schema"`
-	Path             string `json:"path"`
-	Key              string `json:"key"`
-	ProjectID        string `json:"project_id,omitempty"`
-	IssueID          string `json:"issue_id,omitempty"`
-	Identifier       string `json:"identifier,omitempty"`
-	Branch           string `json:"branch,omitempty"`
-	SourceCommonDir  string `json:"source_common_dir"`
-	WorktreeGitDir   string `json:"worktree_git_dir,omitempty"`
-	WorktreeIdentity string `json:"worktree_identity,omitempty"`
-	CheckoutIdentity string `json:"checkout_identity,omitempty"`
-	CleanupStarted   bool   `json:"cleanup_started,omitempty"`
+	Schema                     int    `json:"schema"`
+	Path                       string `json:"path"`
+	Key                        string `json:"key"`
+	ProjectID                  string `json:"project_id,omitempty"`
+	IssueID                    string `json:"issue_id,omitempty"`
+	Identifier                 string `json:"identifier,omitempty"`
+	Branch                     string `json:"branch,omitempty"`
+	SourceCommonDir            string `json:"source_common_dir"`
+	WorktreeGitDir             string `json:"worktree_git_dir,omitempty"`
+	WorktreeIdentity           string `json:"worktree_identity,omitempty"`
+	CheckoutIdentity           string `json:"checkout_identity,omitempty"`
+	RegistrationIdentity       string `json:"registration_identity,omitempty"`
+	CleanupStarted             bool   `json:"cleanup_started,omitempty"`
+	RegistrationCleanupStarted bool   `json:"registration_cleanup_started,omitempty"`
 	// WorkspaceSession records that the worktree belongs to a workspace
 	// session, so a later pass does not have to infer it from a branch name.
 	WorkspaceSession bool   `json:"workspace_session,omitempty"`
@@ -198,7 +200,7 @@ func (l *LocalGit) recordCleanupOwnershipWithIdentity(ctx context.Context, info 
 		return fmt.Errorf("read previous cleanup ownership: %w", err)
 	}
 	previousValid := err == nil && l.validOwnershipRecordWithSource(cleanupOwnershipRecordRelativePath(path), previous, sourceCommonDir)
-	var worktreeGitDir, worktreeIdentity, checkoutIdentity string
+	var worktreeGitDir, worktreeIdentity, checkoutIdentity, registrationIdentity string
 	if isDir && mintIdentity {
 		if gitDir, ok, gitDirErr := readLinkedWorktreeGitDir(path); gitDirErr == nil && ok {
 			if resolved, ok := resolveOwnedWorktreeGitDir(sourceCommonDir, path, gitDir); ok {
@@ -213,22 +215,28 @@ func (l *LocalGit) recordCleanupOwnershipWithIdentity(ctx context.Context, info 
 					return fmt.Errorf("record checkout directory identity: %w", dirErr)
 				}
 				checkoutIdentity = dirIdentity
+				regIdentity, regErr := checkoutDirIdentity(worktreeGitDir)
+				if regErr != nil {
+					return fmt.Errorf("record registration directory identity: %w", regErr)
+				}
+				registrationIdentity = regIdentity
 			}
 		}
 	}
 	record := cleanupOwnershipRecord{
-		Schema:           cleanupOwnershipSchema,
-		Path:             path,
-		Key:              info.Key,
-		ProjectID:        strings.TrimSpace(issue.ProjectID),
-		IssueID:          strings.TrimSpace(issue.ID),
-		Identifier:       strings.TrimSpace(issue.Identifier),
-		Branch:           strings.TrimSpace(info.Branch),
-		SourceCommonDir:  sourceCommonDir,
-		WorktreeGitDir:   worktreeGitDir,
-		WorktreeIdentity: worktreeIdentity,
-		CheckoutIdentity: checkoutIdentity,
-		WorkspaceSession: sessionOwned(info, issue),
+		Schema:               cleanupOwnershipSchema,
+		Path:                 path,
+		Key:                  info.Key,
+		ProjectID:            strings.TrimSpace(issue.ProjectID),
+		IssueID:              strings.TrimSpace(issue.ID),
+		Identifier:           strings.TrimSpace(issue.Identifier),
+		Branch:               strings.TrimSpace(info.Branch),
+		SourceCommonDir:      sourceCommonDir,
+		WorktreeGitDir:       worktreeGitDir,
+		WorktreeIdentity:     worktreeIdentity,
+		CheckoutIdentity:     checkoutIdentity,
+		RegistrationIdentity: registrationIdentity,
+		WorkspaceSession:     sessionOwned(info, issue),
 	}
 	if record.Key == "" {
 		record.Key = filepath.Base(path)
@@ -243,6 +251,7 @@ func (l *LocalGit) recordCleanupOwnershipWithIdentity(ctx context.Context, info 
 		record.WorktreeGitDir = previous.WorktreeGitDir
 		record.WorktreeIdentity = previous.WorktreeIdentity
 		record.CheckoutIdentity = previous.CheckoutIdentity
+		record.RegistrationIdentity = previous.RegistrationIdentity
 	}
 	if issue.ReviewVersionID != "" && issue.Source != nil && issue.Source.Version.ID == issue.ReviewVersionID && issue.Source.Version.Source != nil {
 		record.ReviewHeadSHA = issue.Source.Version.HeadSHA

@@ -987,7 +987,7 @@ func (l *LocalGit) sweepRegisteredLandingCandidate(ctx context.Context, root, ad
 		record.WorktreeIdentity != "" &&
 		filepath.Clean(record.WorktreeGitDir) == filepath.Join(adminParent, candidate.adminName)
 	if hasOwnedRecord {
-		matched, regErr := verifyOwnedWorktreeRegistrationInRoot(adminRoot, candidate.adminName, path, record.WorktreeIdentity)
+		matched, regErr := verifyOwnedWorktreeRegistrationInRootForCleanup(adminRoot, candidate.adminName, record)
 		hasOwnedRecord = regErr == nil && matched
 	}
 	if !hasOwnedRecord {
@@ -1292,6 +1292,11 @@ func openVerifiedRetentionDir(root *os.Root, relativePath string, expectedInfo f
 }
 
 func (l *LocalGit) removeVerifiedRetentionDir(root *os.Root, relativePath string, dirRoot *os.Root, dirInfo fs.FileInfo, closeDir func() error, total *RemovalTotal) error {
+	fullPath := filepath.Clean(filepath.Join(l.root, relativePath))
+	return l.removeVerifiedRetentionDirWithDeferred(root, relativePath, fullPath, dirRoot, dirInfo, closeDir, total, []string{".git"})
+}
+
+func (l *LocalGit) removeVerifiedRetentionDirWithDeferred(root *os.Root, relativePath, fullPath string, dirRoot *os.Root, dirInfo fs.FileInfo, closeDir func() error, total *RemovalTotal, deferredNames []string) error {
 	currentInfo, err := root.Lstat(relativePath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("%w: checkout directory disappeared before removal", ErrWorkspacePreserved)
@@ -1302,12 +1307,14 @@ func (l *LocalGit) removeVerifiedRetentionDir(root *os.Root, relativePath string
 	if !os.SameFile(dirInfo, currentInfo) {
 		return fmt.Errorf("%w: checkout directory was replaced", ErrWorkspacePreserved)
 	}
-	size, err := retentionBytesWritable(dirRoot, ".")
-	if err != nil {
-		return err
+	var size int64
+	if total != nil {
+		size, err = retentionBytesWritable(dirRoot, ".")
+		if err != nil {
+			return err
+		}
 	}
-	fullPath := filepath.Clean(filepath.Join(l.root, relativePath))
-	if err := l.removeRetentionDirContents(fullPath, dirRoot); err != nil {
+	if err := l.removeRetentionDirContents(fullPath, dirRoot, deferredNames); err != nil {
 		return err
 	}
 	if err := closeDir(); err != nil {
@@ -1382,7 +1389,7 @@ func (l *LocalGit) removeVerifiedRetentionDirPath(root *os.Root, relativePath st
 	return true, nil
 }
 
-func (l *LocalGit) removeRetentionDirContents(fullPath string, dirRoot *os.Root) error {
+func (l *LocalGit) removeRetentionDirContents(fullPath string, dirRoot *os.Root, deferredNames []string) error {
 	entries, err := fs.ReadDir(dirRoot.FS(), ".")
 	if errors.Is(err, fs.ErrPermission) {
 		if chmodErr := makeRetentionDirSelfWritable(dirRoot); chmodErr != nil {
@@ -1393,19 +1400,26 @@ func (l *LocalGit) removeRetentionDirContents(fullPath string, dirRoot *os.Root)
 	if err != nil {
 		return err
 	}
-	hasGitEntry := false
+	deferredSet := make(map[string]struct{}, len(deferredNames))
+	for _, name := range deferredNames {
+		deferredSet[name] = struct{}{}
+	}
+	presentDeferred := make(map[string]struct{}, len(deferredNames))
 	for _, entry := range entries {
 		name := entry.Name()
-		if name == ".git" {
-			hasGitEntry = true
+		if _, ok := deferredSet[name]; ok {
+			presentDeferred[name] = struct{}{}
 			continue
 		}
 		if err := l.removeRetentionDirEntry(fullPath, dirRoot, name); err != nil {
 			return err
 		}
 	}
-	if hasGitEntry {
-		if err := l.removeRetentionDirEntry(fullPath, dirRoot, ".git"); err != nil {
+	for _, name := range deferredNames {
+		if _, ok := presentDeferred[name]; !ok {
+			continue
+		}
+		if err := l.removeRetentionDirEntry(fullPath, dirRoot, name); err != nil {
 			return err
 		}
 	}

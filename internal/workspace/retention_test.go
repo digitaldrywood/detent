@@ -3204,6 +3204,220 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 				t.Fatalf("replacement directory content lost: content=%q err=%v", string(gotNote), err)
 			}
 		})
+
+		t.Run("after registration deletion is interrupted mid-admin-dir and on replacement at the same path", func(t *testing.T) {
+			t.Parallel()
+			backend := retentionBackend(t)
+			attachBareOrigin(t, backend.sourceRoot)
+			t.Cleanup(func() { _ = os.RemoveAll(workerScratchGroup(backend.root)) })
+
+			// Create an unrelated operator worktree registration that must survive untouched.
+			unrelatedPath := filepath.Join(t.TempDir(), "operator-worktree")
+			runGit(t, backend.sourceRoot, "worktree", "add", "-b", "operator/keep-reg", unrelatedPath, "HEAD")
+			unrelatedGitDir := strings.TrimSpace(runGit(t, unrelatedPath, "rev-parse", "--git-dir"))
+			if !filepath.IsAbs(unrelatedGitDir) {
+				unrelatedGitDir = filepath.Join(unrelatedPath, unrelatedGitDir)
+			}
+			unrelatedGitDir = filepath.Clean(unrelatedGitDir)
+
+			// 1) Interrupt registration deletion after non-deferred entries and gitdir are actually removed.
+			issue := Issue{ID: "wi_partial_reg_mid", Identifier: "repo#1009"}
+			info, err := backend.Create(t.Context(), issue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			record, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(info.Path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if record.RegistrationIdentity == "" {
+				t.Fatalf("expected creator-bound RegistrationIdentity on ownership record, got empty")
+			}
+			scratchPath, err := PrepareWorkerScratch(t.Context(), info.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			retentionFixture(t, filepath.Join(scratchPath, "reg-mid.tmp"), now.Add(-2*time.Hour))
+			breakWorktreeAdminHead(t, record.WorktreeGitDir)
+
+			var removedOrder []string
+			interrupted := false
+			backend.beforeRetentionRemoveEntry = func(path, name string) error {
+				if filepath.Clean(path) != filepath.Clean(record.WorktreeGitDir) {
+					return nil
+				}
+				removedOrder = append(removedOrder, name)
+				if name == worktreeIdentityFileName {
+					interrupted = true
+					return errors.New("simulated stop before detent-worktree-identity")
+				}
+				return nil
+			}
+			req := RetentionRequest{
+				Now: now,
+				Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
+					return map[string]time.Time{issue.ID: now.Add(-2 * time.Hour)}, nil
+				},
+			}
+			totals1, err1 := backend.SweepRetention(t.Context(), req)
+			if err1 == nil || !interrupted {
+				t.Fatalf("expected interrupted registration deletion, got err=%v interrupted=%v totals=%+v", err1, interrupted, totals1)
+			}
+			if totals1.Ownership.Count != 0 {
+				t.Fatalf("dropped ownership record after interrupted registration deletion: %+v", totals1)
+			}
+			// Verify non-deferred entries (commondir) were removed before deferred gitdir and identity.
+			commondirIdx, gitdirIdx, identityIdx := -1, -1, -1
+			for i, name := range removedOrder {
+				switch name {
+				case "commondir":
+					commondirIdx = i
+				case "gitdir":
+					gitdirIdx = i
+				case worktreeIdentityFileName:
+					identityIdx = i
+				}
+			}
+			if commondirIdx < 0 || gitdirIdx < 0 || identityIdx < 0 || commondirIdx >= gitdirIdx || gitdirIdx >= identityIdx {
+				t.Fatalf("expected commondir before gitdir before %s, got order %v", worktreeIdentityFileName, removedOrder)
+			}
+			if _, err := os.Stat(filepath.Join(record.WorktreeGitDir, "commondir")); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("expected commondir to be removed before interruption, got %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(record.WorktreeGitDir, "gitdir")); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("expected gitdir to be removed before interruption, got %v", err)
+			}
+			if _, err := os.Stat(record.WorktreeGitDir); err != nil {
+				t.Fatalf("expected partially deleted registration dir to survive interruption: %v", err)
+			}
+			persisted, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(info.Path))
+			if err != nil {
+				t.Fatalf("read persisted ownership record: %v", err)
+			}
+			if !persisted.RegistrationCleanupStarted {
+				t.Fatalf("expected RegistrationCleanupStarted to be persisted before registration deletion")
+			}
+
+			// Restart LocalGit with condition cleared and assert full reclamation.
+			var logs bytes.Buffer
+			restarted, err := NewLocalGit(LocalGitOptions{
+				Root:       backend.root,
+				SourceRoot: backend.sourceRoot,
+				AutoBranch: true,
+				Logger:     slog.New(slog.NewTextHandler(&logs, nil)),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			restarted.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+			req.ScratchState = func(context.Context, string) (bool, bool, error) { return true, true, nil }
+			totals2, err2 := restarted.SweepRetention(t.Context(), req)
+			if err2 != nil {
+				t.Fatalf("restarted SweepRetention() error = %v", err2)
+			}
+			if totals2.Attempts.Count != 1 || totals2.Ownership.Count != 1 {
+				t.Fatalf("unexpected restart reclamation totals: %+v", totals2)
+			}
+			if _, err := os.Stat(record.WorktreeGitDir); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("registration dir still exists after restart: %v", err)
+			}
+			if _, err := os.Stat(WorkerScratchRoot(info.Path)); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("job tmp still exists after restart: %v", err)
+			}
+			if !strings.Contains(logs.String(), "retired owned worktree after git removal failure") {
+				t.Fatalf("expected reclamation log after restart, got:\n%s", logs.String())
+			}
+			if _, err := os.Stat(unrelatedGitDir); err != nil {
+				t.Fatalf("unrelated operator registration was removed: %v", err)
+			}
+
+			// 2) Same interrupted registration boundary, but a replacement registration is installed at the same path:
+			// restart must fail closed with ErrWorkspacePreserved and preserve the replacement and unrelated registrations.
+			repIssue := Issue{ID: "wi_partial_reg_replaced", Identifier: "repo#1010"}
+			repInfo, err := backend.Create(t.Context(), repIssue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			repRecord, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(repInfo.Path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			breakWorktreeAdminHead(t, repRecord.WorktreeGitDir)
+			backend.beforeRetentionRemoveEntry = func(path, name string) error {
+				if filepath.Clean(path) == filepath.Clean(repRecord.WorktreeGitDir) && name == worktreeIdentityFileName {
+					return errors.New("simulated stop before replacement registration")
+				}
+				return nil
+			}
+			repReq := RetentionRequest{
+				Now: now,
+				Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
+					return map[string]time.Time{repIssue.ID: now.Add(-2 * time.Hour)}, nil
+				},
+			}
+			if _, err := backend.SweepRetention(t.Context(), repReq); err == nil {
+				t.Fatalf("expected interrupted registration deletion before replacement")
+			}
+
+			movedAside := filepath.Join(t.TempDir(), "moved-reg")
+			if err := os.Rename(repRecord.WorktreeGitDir, movedAside); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(repRecord.WorktreeGitDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			restartedRepEmpty, err := NewLocalGit(LocalGitOptions{
+				Root:       backend.root,
+				SourceRoot: backend.sourceRoot,
+				AutoBranch: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			restartedRepEmpty.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+			emptyTotals, emptyErr := restartedRepEmpty.SweepRetention(t.Context(), repReq)
+			if !errors.Is(emptyErr, ErrWorkspacePreserved) {
+				t.Fatalf("expected ErrWorkspacePreserved for empty replacement registration, got %v (totals=%+v)", emptyErr, emptyTotals)
+			}
+			if emptyTotals.Ownership.Count != 0 {
+				t.Fatalf("dropped ownership record on empty replacement registration: %+v", emptyTotals)
+			}
+			if _, err := os.Stat(repRecord.WorktreeGitDir); err != nil {
+				t.Fatalf("empty replacement registration disappeared: %v", err)
+			}
+
+			foreignGitdir := filepath.Join(unrelatedPath, ".git") + "\n"
+			if err := os.WriteFile(filepath.Join(repRecord.WorktreeGitDir, "gitdir"), []byte(foreignGitdir), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			restartedRep, err := NewLocalGit(LocalGitOptions{
+				Root:       backend.root,
+				SourceRoot: backend.sourceRoot,
+				AutoBranch: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			restartedRep.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+			repTotals, repErr := restartedRep.SweepRetention(t.Context(), repReq)
+			if !errors.Is(repErr, ErrWorkspacePreserved) {
+				t.Fatalf("expected ErrWorkspacePreserved for replacement registration, got %v (totals=%+v)", repErr, repTotals)
+			}
+			if repTotals.Ownership.Count != 0 {
+				t.Fatalf("dropped ownership record on replacement registration: %+v", repTotals)
+			}
+			gotGitdir, err := os.ReadFile(filepath.Join(repRecord.WorktreeGitDir, "gitdir"))
+			if err != nil || string(gotGitdir) != foreignGitdir {
+				t.Fatalf("replacement registration gitdir lost: got=%q err=%v", string(gotGitdir), err)
+			}
+			if _, err := os.Stat(unrelatedGitDir); err != nil {
+				t.Fatalf("unrelated operator registration was removed during replacement check: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(unrelatedPath, "README.md")); err != nil {
+				t.Fatalf("unrelated operator worktree content was removed: %v", err)
+			}
+		})
 	})
 
 	t.Run("bounds ownership registry discovery and validation per pass and reaches remaining records on later passes", func(t *testing.T) {
