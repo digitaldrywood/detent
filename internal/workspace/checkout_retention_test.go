@@ -1580,10 +1580,10 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 	t.Run("preserves work added or changed during final process scan", func(t *testing.T) {
 		t.Parallel()
 		for _, tc := range []struct {
-			name         string
-			mode         string
-			mutateFile   string
-			mutateData   string
+			name       string
+			mode       string
+			mutateFile string
+			mutateData string
 		}{
 			{
 				name:       "detached clone addition during final scan",
