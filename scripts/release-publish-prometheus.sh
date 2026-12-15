@@ -83,12 +83,14 @@ else
     echo "error: tag ${version} does not exist on origin (--no-tag set)" >&2
     exit 1
   fi
-  status_id="$(gh api "repos/${repo}/commits/${sha}/status" --jq '.statuses[] | select(.context=="scheduled-full-ci" and .state=="success") | .id' | head -n 1)"
-  if [ -z "$status_id" ]; then
-    echo "error: no passing scheduled-full-ci status on ${sha} for release provenance tag" >&2
+  status_json="$(gh api "repos/${repo}/commits/${sha}/status")"
+  plat_id="$(jq -r '.statuses[] | select(.context=="platform-full-ci" and .state=="success") | .id' <<< "$status_json" | head -n 1)"
+  sched_id="$(jq -r '.statuses[] | select(.context=="scheduled-full-ci" and .state=="success") | .id' <<< "$status_json" | head -n 1)"
+  if [ -z "$plat_id" ] || [ -z "$sched_id" ]; then
+    echo "error: missing passing platform-full-ci or scheduled-full-ci status on ${sha} for release provenance tag" >&2
     exit 1
   fi
-  tag_msg="$(printf 'Validated release build %s\n\n<!-- detent-release-provenance:{"schema":1,"repository":"%s","tag":"%s","commit":"%s","checks":[{"name":"scheduled-full-ci","status":"completed","conclusion":"success","status_id":%s}]} -->\n' "$version" "$repo" "$version" "$sha" "$status_id")"
+  tag_msg="$(printf 'Validated release build %s\n\n<!-- detent-release-provenance:{"schema":1,"repository":"%s","tag":"%s","commit":"%s","checks":[{"name":"platform-full-ci","status":"completed","conclusion":"success","status_id":%s},{"name":"scheduled-full-ci","status":"completed","conclusion":"success","status_id":%s}]} -->\n' "$version" "$repo" "$version" "$sha" "$plat_id" "$sched_id")"
   git tag -a "$version" "$sha" -m "$tag_msg"
   git push origin "refs/tags/${version}"
   echo "Created and pushed annotated tag ${version} -> ${sha}"
