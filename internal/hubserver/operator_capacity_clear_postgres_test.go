@@ -384,4 +384,81 @@ func TestPostgresMCPCapacityClear(t *testing.T) {
 			t.Fatalf("stale report after clear = avail:%q reset:%v obs:%v, want obs:%v", avail, resetAt, observedAt, staleAt)
 		}
 	})
+
+	t.Run("clearing capacity also clears matching provider outages and unblocks claims", func(t *testing.T) {
+		codexScope := providercapacity.OutageScope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+		claudeScope := providercapacity.OutageScope{BackendID: "claude", BackendKind: "claude", Provider: "anthropic"}
+		if err := first.service.config.TenantRepository.WriteTenant(t.Context(), first.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+			for _, scope := range []providercapacity.OutageScope{codexScope, claudeScope} {
+				if _, err := w.UpsertProviderOutage(t.Context(), providercapacity.Outage{
+					Scope:          scope,
+					Kind:           "http_503",
+					Reason:         "provider outage",
+					DetectedAt:     now.Add(-time.Minute),
+					LastObservedAt: now.Add(-time.Minute),
+					ResumeAt:       now.Add(15 * time.Minute),
+					NextProbeAt:    now.Add(15 * time.Minute),
+					UpdatedAt:      now.Add(-time.Minute),
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := first.service.config.TenantRepository.WriteTenant(t.Context(), first.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+			return w.ReplaceRunnerProviderReports(t.Context(), firstRunners.projectA.binding.RunnerID, []providercapacity.Report{
+				makeReport("codex", "openai", "acct-a", "", "available"),
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := executor.Execute(firstAdminCtx, operatortool.Call{
+			Name:      operatortool.CapacityClear,
+			Arguments: json.RawMessage(`{"request_id":"clear-provider-outage","scope":"codex/openai","recovery":"immediate"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := decodeReceipt(t, res); got.Cleared != 1 {
+			t.Fatalf("outage clear receipt = %+v, want cleared=1", got)
+		}
+
+		var remaining []providercapacity.Outage
+		if err := first.service.config.TenantRepository.ReadTenant(t.Context(), first.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+			var readErr error
+			remaining, readErr = r.ListProviderOutages(t.Context())
+			return readErr
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(remaining) != 1 || remaining[0].Scope != claudeScope {
+			t.Fatalf("remaining outages = %+v, want only %+v", remaining, claudeScope)
+		}
+
+		approveHubTestPolicy(t, first.service, first.base+"/policy", hubTestPolicy())
+		firstRunners.projectA.reportCapacity(t)
+		created := first.create(t, "Unblocked after capacity clear")
+		claimResp := performHubAPIRequest(t, first.service, http.MethodPost, first.base+"/claims", firstRunners.projectA.redemption.Credential, tracker.NativeClaim{
+			PolicyID:      hubTestPolicy().ID,
+			WorkItemID:    created.WorkItemID,
+			MachineID:     firstRunners.projectA.binding.MachineID,
+			SessionID:     "sess-after-clear",
+			TTLSeconds:    90,
+			ProtocolMajor: 2,
+			Capabilities:  []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability, tracker.NativeProviderCapacityCapability},
+			ProviderCandidates: []tracker.NativeCapacityCandidate{{
+				WorkItemID: created.WorkItemID,
+				Revision:   created.Revision,
+				Requirement: providercapacity.Requirement{
+					Role:    "implement",
+					Backend: "codex",
+					Model:   "codex-model",
+				},
+			}},
+		})
+		requireNativeStatus(t, claimResp, http.StatusOK)
+	})
 }

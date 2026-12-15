@@ -574,6 +574,17 @@ func (s *session) mutateLease(ctx context.Context, fence leasestore.Fence, opera
 	if !row.Applied {
 		return leasestore.Lease{}, tracker.ErrStaleFencingToken
 	}
+	if operation == "release" || operation == "expire" {
+		retiredAt := time.Now().UTC()
+		if row.ReleasedAt != nil && !row.ReleasedAt.IsZero() {
+			retiredAt = row.ReleasedAt.UTC()
+		} else if clock != nil && !clock.IsZero() {
+			retiredAt = clock.UTC()
+		}
+		if err := s.RetireProviderOutageProbesByLease(ctx, fence.LeaseID, fence.FencingToken, retiredAt); err != nil {
+			return leasestore.Lease{}, err
+		}
+	}
 	return leasestore.Lease{
 		OrganizationID: row.OrganizationID, LeaseID: row.LeaseID, FencingToken: row.FencingToken,
 		IssueID: row.IssueID, MachineID: row.MachineID, SessionID: row.SessionID,

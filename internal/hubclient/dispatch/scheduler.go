@@ -269,9 +269,18 @@ func (s *Scheduler) AdoptClaim(ctx context.Context, issue connector.Issue, _ tim
 	s.mu.Lock()
 	lease, ok := s.claims[strings.TrimSpace(issue.ID)]
 	var localDeadline time.Time
+	var serverTimeLocal time.Time
+	var nativeLease tracker.NativeLease
+	var hasNativeLease bool
 	if native, exists := s.nativeClaims[strings.TrimSpace(issue.ID)]; exists {
 		issue.IsolationPolicy = native.lease.IsolationPolicy
 		localDeadline = native.deadline
+		serverTimeLocal = native.serverTimeLocal
+		if serverTimeLocal.IsZero() && !native.deadline.IsZero() && !native.lease.ExpiresAt.IsZero() && !native.lease.ServerTime.IsZero() {
+			serverTimeLocal = native.deadline.Add(-native.lease.ExpiresAt.Sub(native.lease.ServerTime))
+		}
+		nativeLease = native.lease
+		hasNativeLease = true
 	}
 	s.mu.Unlock()
 	if !ok {
@@ -282,6 +291,16 @@ func (s *Scheduler) AdoptClaim(ctx context.Context, issue connector.Issue, _ tim
 	}
 	claimed := claimedIssue(issue, lease)
 	claimed.LocalLeaseDeadline = localDeadline
+	if hasNativeLease {
+		claimed.LeaseID = string(nativeLease.ID)
+		claimed.FencingToken = int64(nativeLease.FencingToken)
+		claimed.ServerTime = nativeLease.ServerTime
+		claimed.ServerTimeLocal = serverTimeLocal
+		if nativeLease.CapacityProbe != nil {
+			probe := *nativeLease.CapacityProbe
+			claimed.CapacityProbe = &probe
+		}
+	}
 	return claimed, nil
 }
 

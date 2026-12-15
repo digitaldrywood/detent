@@ -39,6 +39,18 @@ func (e *nativeExecution) ProviderCapacity() *providercapacity.Reservation {
 	return e.claim.lease.ProviderReservation
 }
 
+func (e *nativeExecution) PhaseCapacityProbe() (*providercapacity.Outage, bool) {
+	if !e.phaseCapacityProbeSet.Load() {
+		return nil, false
+	}
+	probe := e.phaseCapacityProbe.Load()
+	if probe == nil {
+		return nil, true
+	}
+	copy := *probe
+	return &copy, true
+}
+
 func (e *nativeExecution) SetPhaseProvider(ctx context.Context, requirement providercapacity.Requirement) error {
 	if e.scheduler.providerReports == nil && e.ProviderCapacity() == nil {
 		return nil
@@ -76,5 +88,12 @@ func (e *nativeExecution) SetPhaseProvider(ctx context.Context, requirement prov
 		return err
 	}
 	e.phaseReservation.Store(current.ProviderReservation)
+	if current.CapacityProbe != nil {
+		probe := *current.CapacityProbe
+		e.phaseCapacityProbe.Store(&probe)
+	} else {
+		e.phaseCapacityProbe.Store(nil)
+	}
+	e.phaseCapacityProbeSet.Store(true)
 	return e.validateProviderStart(identity)
 }

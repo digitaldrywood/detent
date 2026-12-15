@@ -218,6 +218,21 @@ func (s *Service) nativeLeaseResponseDetails(ctx context.Context, r tenantstore.
 	if found {
 		details.ProviderReservation = &reservation.Reservation
 	}
+	details.CapacityProbe = nil
+	if lease.LeaseID != "" && lease.FencingToken > 0 {
+		outages, err := r.ListProviderOutagesByLease(ctx, lease.LeaseID, lease.FencingToken)
+		if err != nil {
+			return hubrecords.NativeLeaseResponseDetails{}, err
+		}
+		now := s.deps.Clock().UTC()
+		for _, outage := range outages {
+			if outage.ProbeClaimActive(now) {
+				evaluated := outage.EvaluateProbe(now)
+				details.CapacityProbe = &evaluated
+				break
+			}
+		}
+	}
 	return details, nil
 }
 
@@ -288,6 +303,9 @@ func (s *Service) RenewNativeLeaseTenant(c echo.Context) error {
 			if err != nil {
 				return err
 			}
+			if err := w.ExtendProviderOutageProbe(c.Request().Context(), lease.LeaseID, lease.FencingToken, lease.ExpiresAt, s.deps.Clock().UTC()); err != nil {
+				return err
+			}
 			if request.ProviderPhase != nil {
 				if err := s.setLeaseProviderPhase(c.Request().Context(), w, scope, lease, *request.ProviderPhase); err != nil {
 					return err
@@ -351,14 +369,73 @@ func (s *Service) setLeaseProviderPhase(ctx context.Context, w tenantstore.Write
 	if active.Role != phase.Expected.Role || active.Backend != phase.Expected.Backend {
 		return claimapi.ProviderWait("provider_phase_changed", "Current provider permit differs from the phase being retired")
 	}
-	if err := w.DropProviderReservation(ctx, id); err != nil || release {
+	now := s.deps.Clock().UTC()
+	if err := w.DropProviderReservation(ctx, id); err != nil {
 		return err
 	}
-	reservation, err := claimapi.SelectTenantProviderRequirement(ctx, w, scope.Credential.Runner.RunnerID, scope.Project, requirement, s.deps.Clock().UTC())
+	if release {
+		if !found {
+			return nil
+		}
+		return claimapi.RetireTenantProviderOutageProbe(
+			ctx,
+			w,
+			current.Reservation.Report,
+			nil,
+			"",
+			scope.Credential.Runner.RunnerID,
+			lease.LeaseID,
+			lease.FencingToken,
+			now,
+		)
+	}
+	item, err := w.WorkItemByID(ctx, scope.Project, lease.IssueID)
 	if err != nil {
 		return err
 	}
-	return w.CreateProviderReservation(ctx, claimstore.ProviderReservation{OrganizationID: scope.Organization, LeaseID: id, Reservation: reservation})
+	reservation, err := claimapi.SelectTenantProviderRequirementForLease(
+		ctx,
+		w,
+		scope.Credential.Runner.RunnerID,
+		scope.Project,
+		requirement,
+		lease.LeaseID,
+		lease.FencingToken,
+		string(item.NativeID),
+		now,
+	)
+	if err != nil {
+		return err
+	}
+	if err := w.CreateProviderReservation(ctx, claimstore.ProviderReservation{OrganizationID: scope.Organization, LeaseID: id, Reservation: reservation}); err != nil {
+		return err
+	}
+	if found {
+		if err := claimapi.RetireTenantProviderOutageProbe(
+			ctx,
+			w,
+			current.Reservation.Report,
+			&reservation.Report,
+			string(item.NativeID),
+			scope.Credential.Runner.RunnerID,
+			lease.LeaseID,
+			lease.FencingToken,
+			now,
+		); err != nil {
+			return err
+		}
+	}
+	return claimapi.ClaimTenantProviderOutageProbe(
+		ctx,
+		w,
+		reservation.Report,
+		string(item.NativeID),
+		scope.Credential.Runner.RunnerID,
+		lease.LeaseID,
+		lease.FencingToken,
+		now,
+		lease.ExpiresAt,
+	)
 }
 
 func (s *Service) renewNativeLeaseWrite(ctx context.Context, scope hubscope.NativeScope, leaseID tracker.LeaseID, write func(legacySelectorChecked bool) error) error {
@@ -473,6 +550,9 @@ func (s *Service) ReleaseNativeLeaseTenant(c echo.Context) error {
 			return err
 		}
 		if _, err := w.Release(ctx, leasestore.Fence{LeaseID: leaseID, FencingToken: int64(request.FencingToken)}, request.Reason); err != nil {
+			return err
+		}
+		if err := w.RetireProviderOutageProbesByLease(ctx, leaseID, int64(request.FencingToken), s.deps.Clock().UTC()); err != nil {
 			return err
 		}
 		if err := s.deps.NativeRunEvents.ApplyNativeLeaseMutation(ctx, w, authority); err != nil {
@@ -859,8 +939,14 @@ func (s *Service) writeNativeLeaseResponse(c echo.Context, lease leasestore.Leas
 	if details.WorkItemID == "" {
 		return s.deps.NativeAPIError(c, corestore.ErrNotFound)
 	}
+	serverTime := s.deps.Clock().UTC()
+	capacityProbe := details.CapacityProbe
+	if capacityProbe != nil {
+		evaluated := capacityProbe.EvaluateProbe(serverTime)
+		capacityProbe = &evaluated
+	}
 	response := tracker.NativeLease{RunDetailBatching: s.deps.RunDetailStore() != nil, IsolationPolicy: details.IsolationPolicy,
-		ProviderReservation: details.ProviderReservation, ServerTime: s.deps.Clock().UTC(), PolicyID: details.PolicyID,
+		ProviderReservation: details.ProviderReservation, CapacityProbe: capacityProbe, ServerTime: serverTime, PolicyID: details.PolicyID,
 		ID: tracker.LeaseID(lease.LeaseID), WorkItemID: details.WorkItemID, MachineID: tracker.MachineID(lease.MachineID), SessionID: lease.SessionID,
 		FencingToken: tracker.FencingToken(lease.FencingToken), AcquiredAt: lease.AcquiredAt, RenewedAt: lease.RenewedAt, ExpiresAt: lease.ExpiresAt}
 	return c.JSON(http.StatusOK, struct {

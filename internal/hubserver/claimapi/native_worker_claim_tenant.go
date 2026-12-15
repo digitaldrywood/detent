@@ -1288,6 +1288,19 @@ func (d Deps) claimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 				if err := w.CreateProviderReservation(ctx, row); err != nil {
 					return err
 				}
+				if err := ClaimTenantProviderOutageProbe(
+					ctx,
+					w,
+					selectedReservation.Report,
+					string(item.NativeID),
+					identity.RunnerID,
+					lease.LeaseID,
+					lease.FencingToken,
+					authoritativeNow,
+					lease.ExpiresAt,
+				); err != nil {
+					return err
+				}
 			}
 		}
 		input, err := d.ReadMonthlyBudget(ctx, w, scope, authoritativeNow)
@@ -1407,6 +1420,20 @@ func providerAccountKey(runnerID string, report providercapacity.Report) runners
 }
 
 func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, runnerID string, project tracker.ProjectID, requirement providercapacity.Requirement, now time.Time) (providercapacity.Reservation, error) {
+	return SelectTenantProviderRequirementForLease(ctx, w, runnerID, project, requirement, "", 0, "", now)
+}
+
+func SelectTenantProviderRequirementForLease(
+	ctx context.Context,
+	w tenantstore.Writer,
+	runnerID string,
+	project tracker.ProjectID,
+	requirement providercapacity.Requirement,
+	leaseID string,
+	fencingToken int64,
+	issueID string,
+	now time.Time,
+) (providercapacity.Reservation, error) {
 	checks, err := ReadRunnerLocalChecks(ctx, w, runnerID, project)
 	if err != nil {
 		return providercapacity.Reservation{}, err
@@ -1446,6 +1473,21 @@ func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, 
 	maxConcurrent := runnerfleet.ProviderConcurrencyLimit(selected.MaxConcurrent, capacity.MaxConcurrent)
 	if maxConcurrent > 0 && used >= maxConcurrent {
 		return providercapacity.Reservation{}, ProviderWait("provider_capacity", "Shared provider concurrency is fully reserved")
+	}
+	if outage, matched, err := w.MatchingProviderOutageForReport(ctx, *selected); err != nil {
+		return providercapacity.Reservation{}, err
+	} else if matched {
+		evaluated := outage.EvaluateProbe(now)
+		ownsActiveProbe := leaseID != "" &&
+			fencingToken > 0 &&
+			outage.ProbeClaimActive(now) &&
+			outage.ProbeLeaseID == leaseID &&
+			outage.ProbeFencingToken == fencingToken &&
+			(issueID == "" || outage.ProbeIssueID == issueID)
+		if !evaluated.ProbeEligible && !ownsActiveProbe {
+			return providercapacity.Reservation{}, ProviderWait("provider_capacity", evaluated.ProbeExplanation)
+		}
+		return providercapacity.Reservation{Requirement: requirement, Report: *selected, Reason: evaluated.ProbeExplanation}, nil
 	}
 	return providercapacity.Reservation{Requirement: requirement, Report: *selected, Reason: "Current provider account capacity is available"}, nil
 }

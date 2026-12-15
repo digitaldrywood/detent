@@ -157,7 +157,7 @@ func FuzzSafetyCriticalOrchestratorBoundaries(f *testing.F) {
 		capacityState := newState(normalizeConfig(Config{}))
 		kind := []string{"http_404", "http_500", "http_503", "http_599"}[gateScenario%4]
 		capacityState.BackendOutages[scope.Key()] = BackendOutage{Scope: scope, Kind: kind, ProbeAttempts: int(gateScenario % 8)}
-		outage := capacityOrchestrator.registerBackendOutage(&capacityState, &backendcapacity.Error{Scope: scope, Details: backendcapacity.Details{Type: backendcapacity.ErrorTypeProviderOutage, Kind: kind}}, now, true)
+		outage := capacityOrchestrator.registerBackendOutage(t.Context(), &capacityState, &backendcapacity.Error{Scope: scope, Details: backendcapacity.Details{Type: backendcapacity.ErrorTypeProviderOutage, Kind: kind}}, now, true)
 		if want := now.Add(backendCapacityProbeDelayForAttempt(outage.ProbeAttempts)); !outage.NextProbeAt.Equal(want) {
 			t.Fatalf("provider outage next probe = %s, want %s", outage.NextProbeAt, want)
 		}
@@ -171,7 +171,7 @@ func FuzzSafetyCriticalOrchestratorBoundaries(f *testing.F) {
 		if terminalAttemptRetryableFailure(telemetry.WorkAttempt{TerminalState: string(store.WorkAttemptTerminalCapacity), ErrorClass: backendcapacity.ErrorClass}) {
 			t.Fatal("provider capacity counted toward retry parking")
 		}
-		capacityOrchestrator.recoverBackendCapacity(&capacityState, Running{CapacityScope: scope, CapacityProbe: true}, outage.NextProbeAt)
+		capacityOrchestrator.recoverBackendCapacity(t.Context(), &capacityState, Running{CapacityScope: scope, CapacityProbe: true}, outage.NextProbeAt)
 		if _, _, paused := capacityOrchestrator.backendCapacityDispatch(&capacityState, runpkg.RunRequest{}, outage.NextProbeAt); paused {
 			t.Fatal("successful capacity probe did not resume dispatch")
 		}

@@ -948,6 +948,345 @@ func TestProviderPhaseSwapIsTenantScoped(t *testing.T) {
 	}
 }
 
+func TestProviderPhaseSwapClaimsDueOutageProbe(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	hub := hubfixture.Open(t, hubfixture.Config{Clock: func() time.Time { return now }})
+	project := hubfixture.NewNative(t, hub, "", "planning-outage-probe")
+	pinned := hubfixture.Policy()
+	pinned.Gates.PlanEnabled = true
+	pinned.Gates.PlanReview = "automated"
+	pinned.Gates.SecurityAudit = true
+	pinned = pinned.WithID()
+	hubfixture.ApprovePolicy(t, hub, project.Base+"/policy", pinned)
+
+	plan := providercapacity.Requirement{Role: "plan", Backend: "planner", Model: "test-model"}
+	code := providercapacity.Requirement{Role: "code", Backend: "codex", Model: "test-model"}
+
+	type owner struct {
+		runner   hubfixture.Runner
+		lease    tracker.NativeLease
+		sequence int64
+	}
+	claimPlan := func(session string) owner {
+		t.Helper()
+		r := hubfixture.PrepareRunner(t, project, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+		r.Enroll(t)
+		r.ReportCapacity(t)
+		codexReport := hubfixture.CapacityReport(now)
+		codexReport.MaxConcurrent = 2
+		plannerReport := codexReport
+		plannerReport.Backend, plannerReport.AccountAlias, plannerReport.SharedAccountAlias = "planner", "planning", "planning"
+		hubfixture.PublishCapacity(t, project, r, codexReport, plannerReport)
+		issue := project.Create(t, session)
+		request := hubfixture.ProviderClaim(r, issue, session)
+		request.PolicyID = pinned.ID
+		request.TTLSeconds = 600
+		request.ProviderCandidates[0].Requirement = plan
+		response := hub.Request(t, http.MethodPost, project.Base+"/claims", r.Redemption.Credential, request)
+		hubfixture.RequireStatus(t, response, http.StatusOK)
+		var lease tracker.NativeLease
+		hubfixture.Decode(t, response, &lease)
+		event := hubfixture.StartedEvent(lease)
+		event.Data.Identity = new(tracker.WorkerBootstrapIdentity())
+		event.Worker = &tracker.NativeAttemptWorker{PID: 101, PGID: 101, StartedAt: now, StartKey: session + "-bootstrap"}
+		event.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "planning", HeartbeatAt: now, WorkerLaunch: &tracker.NativeWorkerLaunch{
+			Bootstrap: true, PID: 101, ProcessStart: now, ExecutionVersion: "example", ExecutionCommit: strings.Repeat("a", 40),
+			ExecutionSHA256: strings.Repeat("b", 64), ControlVersion: "example", PolicyID: pinned.ID, Protocol: 1, SelectedAt: now,
+		}}
+		path := project.Base + "/work-items/" + string(issue.WorkItemID) + "/events"
+		hubfixture.RequireStatus(t, hub.Request(t, http.MethodPost, path, r.Redemption.Credential, event), http.StatusOK)
+		event.Worker = nil
+		event.Type, event.IdempotencyKey = "run.observed", "bind_phased_worker_"+session
+		event.Data.Sequence++
+		event.Data.Runtime.WorkerLaunch.Bootstrap = false
+		event.Data.Identity = &tracker.NativeExecutionIdentity{Role: code.Role, Backend: code.Backend, Model: code.Model}
+		hubfixture.RequireStatus(t, hub.Request(t, http.MethodPost, path, r.Redemption.Credential, event), http.StatusOK)
+		return owner{runner: r, lease: lease, sequence: event.Data.Sequence}
+	}
+
+	first := claimPlan("phase-probe-first")
+	second := claimPlan("phase-probe-second")
+	replacement := hubfixture.PrepareRunner(t, project, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+	replacement.Enroll(t)
+
+	outageScope := providercapacity.OutageScope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	observedAt := now
+	reportResp := hub.Request(t, http.MethodPost, project.Base+"/provider-outages", first.runner.Redemption.Credential, tracker.ProviderOutageMutation{
+		Action:     "report",
+		Scope:      outageScope,
+		Kind:       "http_503",
+		Reason:     "provider unavailable",
+		Trigger:    "worker_failure",
+		ObservedAt: &observedAt,
+	})
+	hubfixture.RequireStatus(t, reportResp, http.StatusOK)
+	var reportedOutage tracker.ProviderOutageMutationResponse
+	hubfixture.Decode(t, reportResp, &reportedOutage)
+
+	now = reportedOutage.Outage.NextProbeAt
+	swap := func(o owner) *httptest.ResponseRecorder {
+		t.Helper()
+		return hub.Request(t, http.MethodPost, project.Base+"/leases/"+string(o.lease.ID)+"/renew", o.runner.Redemption.Credential,
+			tracker.NativeLeaseMutation{
+				FencingToken: o.lease.FencingToken,
+				TTLSeconds:   90,
+				ProviderPhase: &tracker.NativeProviderPhaseMutation{
+					Expected:    plan,
+					Requirement: code,
+					Sequence:    o.sequence,
+				},
+			})
+	}
+
+	firstSwap := swap(first)
+	hubfixture.RequireStatus(t, firstSwap, http.StatusOK)
+	var firstRenewed tracker.NativeLease
+	hubfixture.Decode(t, firstSwap, &firstRenewed)
+	if firstRenewed.ProviderReservation == nil || firstRenewed.ProviderReservation.Requirement != code {
+		t.Fatalf("first phase swap reservation = %+v, want %+v", firstRenewed.ProviderReservation, code)
+	}
+
+	secondSwap := swap(second)
+	hubfixture.RequireStatus(t, secondSwap, http.StatusConflict)
+
+	listResp := hub.Request(t, http.MethodGet, project.Base+"/provider-outages", replacement.Redemption.Credential, nil)
+	hubfixture.RequireStatus(t, listResp, http.StatusOK)
+	var list tracker.ProviderOutageList
+	hubfixture.Decode(t, listResp, &list)
+	if len(list.Items) != 1 {
+		t.Fatalf("replacement outage count = %d, want 1", len(list.Items))
+	}
+	got := list.Items[0]
+	if got.ProbeEligible ||
+		got.ProbeLeaseID != string(first.lease.ID) ||
+		got.ProbeFencingToken != int64(first.lease.FencingToken) ||
+		got.ProbeIssueID != string(first.lease.WorkItemID) ||
+		got.ProbeRunnerID != first.runner.Redemption.RunnerID ||
+		got.ProbeAttempts != 1 {
+		t.Fatalf("replacement read probe owner = %+v, want first lease %s (token %d, issue %s, runner %s, attempts 1) with ProbeEligible=false",
+			got, first.lease.ID, first.lease.FencingToken, first.lease.WorkItemID, first.runner.Redemption.RunnerID)
+	}
+
+	// Same-backend phase transition: the lease already holding the active probe on codex
+	// advances from plan to code on codex without incrementing probe_attempts, while a
+	// competing lease trying to switch onto codex remains refused.
+	planCodex := providercapacity.Requirement{Role: "plan", Backend: "codex", Model: "test-model"}
+	reworkCodex := providercapacity.Requirement{Role: "rework", Backend: "codex", Model: "test-model"}
+	sameBackendSwap := hub.Request(t, http.MethodPost, project.Base+"/leases/"+string(first.lease.ID)+"/renew", first.runner.Redemption.Credential,
+		tracker.NativeLeaseMutation{
+			FencingToken: first.lease.FencingToken,
+			TTLSeconds:   90,
+			ProviderPhase: &tracker.NativeProviderPhaseMutation{
+				Expected:    code,
+				Requirement: planCodex,
+				Sequence:    first.sequence,
+			},
+		})
+	hubfixture.RequireStatus(t, sameBackendSwap, http.StatusOK)
+
+	planToCodeSameBackend := hub.Request(t, http.MethodPost, project.Base+"/leases/"+string(first.lease.ID)+"/renew", first.runner.Redemption.Credential,
+		tracker.NativeLeaseMutation{
+			FencingToken: first.lease.FencingToken,
+			TTLSeconds:   90,
+			ProviderPhase: &tracker.NativeProviderPhaseMutation{
+				Expected:    planCodex,
+				Requirement: reworkCodex,
+				Sequence:    first.sequence,
+			},
+		})
+	hubfixture.RequireStatus(t, planToCodeSameBackend, http.StatusOK)
+	var advancedLease tracker.NativeLease
+	hubfixture.Decode(t, planToCodeSameBackend, &advancedLease)
+	if advancedLease.ProviderReservation == nil || advancedLease.ProviderReservation.Requirement != reworkCodex {
+		t.Fatalf("same-backend phase advance reservation = %+v, want %+v", advancedLease.ProviderReservation, reworkCodex)
+	}
+
+	competingSwap := swap(second)
+	hubfixture.RequireStatus(t, competingSwap, http.StatusConflict)
+
+	afterResp := hub.Request(t, http.MethodGet, project.Base+"/provider-outages", replacement.Redemption.Credential, nil)
+	hubfixture.RequireStatus(t, afterResp, http.StatusOK)
+	var afterList tracker.ProviderOutageList
+	hubfixture.Decode(t, afterResp, &afterList)
+	if len(afterList.Items) != 1 {
+		t.Fatalf("replacement outage count after same-backend advance = %d, want 1", len(afterList.Items))
+	}
+	after := afterList.Items[0]
+	if after.ProbeEligible ||
+		after.ProbeLeaseID != string(first.lease.ID) ||
+		after.ProbeFencingToken != int64(first.lease.FencingToken) ||
+		after.ProbeIssueID != string(first.lease.WorkItemID) ||
+		after.ProbeAttempts != 1 {
+		t.Fatalf("outage after same-backend advance = %+v, want lease %s token %d attempts 1",
+			after, first.lease.ID, first.lease.FencingToken)
+	}
+
+	// Switching away from codex retires codex's probe in the phase transaction so heartbeats
+	// on the new provider past codex's original expiry cannot keep codex blocked.
+	originalCodexExpiry := advancedLease.ExpiresAt
+	switchAway := hub.Request(t, http.MethodPost, project.Base+"/leases/"+string(first.lease.ID)+"/renew", first.runner.Redemption.Credential,
+		tracker.NativeLeaseMutation{
+			FencingToken: first.lease.FencingToken,
+			TTLSeconds:   90,
+			ProviderPhase: &tracker.NativeProviderPhaseMutation{
+				Expected:    reworkCodex,
+				Requirement: plan,
+				Sequence:    first.sequence,
+			},
+		})
+	hubfixture.RequireStatus(t, switchAway, http.StatusOK)
+	secondKeepAliveEarly := hub.Request(t, http.MethodPost, project.Base+"/leases/"+string(second.lease.ID)+"/renew", second.runner.Redemption.Credential,
+		tracker.NativeLeaseMutation{
+			FencingToken: second.lease.FencingToken,
+			TTLSeconds:   90,
+		})
+	hubfixture.RequireStatus(t, secondKeepAliveEarly, http.StatusOK)
+
+	now = originalCodexExpiry.Add(-10 * time.Second)
+	heartbeatBeforeExpiry := hub.Request(t, http.MethodPost, project.Base+"/leases/"+string(first.lease.ID)+"/renew", first.runner.Redemption.Credential,
+		tracker.NativeLeaseMutation{
+			FencingToken: first.lease.FencingToken,
+			TTLSeconds:   90,
+		})
+	hubfixture.RequireStatus(t, heartbeatBeforeExpiry, http.StatusOK)
+	secondKeepAlive := hub.Request(t, http.MethodPost, project.Base+"/leases/"+string(second.lease.ID)+"/renew", second.runner.Redemption.Credential,
+		tracker.NativeLeaseMutation{
+			FencingToken: second.lease.FencingToken,
+			TTLSeconds:   90,
+		})
+	hubfixture.RequireStatus(t, secondKeepAlive, http.StatusOK)
+
+	now = originalCodexExpiry.Add(time.Second)
+	heartbeatPastExpiry := hub.Request(t, http.MethodPost, project.Base+"/leases/"+string(first.lease.ID)+"/renew", first.runner.Redemption.Credential,
+		tracker.NativeLeaseMutation{
+			FencingToken: first.lease.FencingToken,
+			TTLSeconds:   90,
+		})
+	hubfixture.RequireStatus(t, heartbeatPastExpiry, http.StatusOK)
+
+	secondAfterSwitch := swap(second)
+	hubfixture.RequireStatus(t, secondAfterSwitch, http.StatusOK)
+	var secondRenewed tracker.NativeLease
+	hubfixture.Decode(t, secondAfterSwitch, &secondRenewed)
+	if secondRenewed.ProviderReservation == nil || secondRenewed.ProviderReservation.Requirement != code {
+		t.Fatalf("second phase swap after switch-away = %+v, want %+v", secondRenewed.ProviderReservation, code)
+	}
+
+	// Releasing the provider phase also retires its active probe immediately.
+	releasePhase := hub.Request(t, http.MethodPost, project.Base+"/leases/"+string(second.lease.ID)+"/renew", second.runner.Redemption.Credential,
+		tracker.NativeLeaseMutation{
+			FencingToken: second.lease.FencingToken,
+			TTLSeconds:   90,
+			ProviderPhase: &tracker.NativeProviderPhaseMutation{
+				Expected:    code,
+				Requirement: providercapacity.Requirement{},
+				Sequence:    second.sequence,
+			},
+		})
+	hubfixture.RequireStatus(t, releasePhase, http.StatusOK)
+
+	afterReleaseResp := hub.Request(t, http.MethodGet, project.Base+"/provider-outages", replacement.Redemption.Credential, nil)
+	hubfixture.RequireStatus(t, afterReleaseResp, http.StatusOK)
+	var afterReleaseList tracker.ProviderOutageList
+	hubfixture.Decode(t, afterReleaseResp, &afterReleaseList)
+	if len(afterReleaseList.Items) != 1 || !afterReleaseList.Items[0].ProbeEligible || afterReleaseList.Items[0].ProbeLeaseID != "" || afterReleaseList.Items[0].ProbeIssueID != "" {
+		t.Fatalf("outage after phase release = %+v, want unowned and eligible", afterReleaseList.Items)
+	}
+
+	// Backend-wide probe claimed, then a provider-specific outage appears before switching away:
+	// switching away must still retire the backend-wide probe by ownership and scope so later
+	// heartbeats on the new provider cannot extend it.
+	clearResp := hub.Request(t, http.MethodPost, project.Base+"/provider-outages", first.runner.Redemption.Credential, tracker.ProviderOutageMutation{
+		Action: "clear",
+	})
+	hubfixture.RequireStatus(t, clearResp, http.StatusOK)
+
+	wideScope := providercapacity.OutageScope{BackendID: "codex", BackendKind: "codex"}
+	wideObservedAt := now
+	wideReportResp := hub.Request(t, http.MethodPost, project.Base+"/provider-outages", first.runner.Redemption.Credential, tracker.ProviderOutageMutation{
+		Action:     "report",
+		Scope:      wideScope,
+		Kind:       "http_503",
+		Reason:     "backend-wide outage",
+		Trigger:    "worker_failure",
+		ObservedAt: &wideObservedAt,
+	})
+	hubfixture.RequireStatus(t, wideReportResp, http.StatusOK)
+	var wideReported tracker.ProviderOutageMutationResponse
+	hubfixture.Decode(t, wideReportResp, &wideReported)
+	hubfixture.RequireStatus(t, hub.Request(t, http.MethodPost, project.Base+"/leases/"+string(first.lease.ID)+"/renew", first.runner.Redemption.Credential,
+		tracker.NativeLeaseMutation{
+			FencingToken: first.lease.FencingToken,
+			TTLSeconds:   600,
+		}), http.StatusOK)
+	now = wideReported.Outage.NextProbeAt
+
+	claimWideSwap := swap(first)
+	hubfixture.RequireStatus(t, claimWideSwap, http.StatusOK)
+	var wideClaimedLease tracker.NativeLease
+	hubfixture.Decode(t, claimWideSwap, &wideClaimedLease)
+	wideExpiry := wideClaimedLease.ExpiresAt
+
+	specificObservedAt := now
+	specificReportResp := hub.Request(t, http.MethodPost, project.Base+"/provider-outages", first.runner.Redemption.Credential, tracker.ProviderOutageMutation{
+		Action:     "report",
+		Scope:      outageScope,
+		Kind:       "http_503",
+		Reason:     "provider-specific outage appeared after wide claim",
+		Trigger:    "worker_failure",
+		ObservedAt: &specificObservedAt,
+	})
+	hubfixture.RequireStatus(t, specificReportResp, http.StatusOK)
+
+	switchAwayAfterSpecific := hub.Request(t, http.MethodPost, project.Base+"/leases/"+string(first.lease.ID)+"/renew", first.runner.Redemption.Credential,
+		tracker.NativeLeaseMutation{
+			FencingToken: first.lease.FencingToken,
+			TTLSeconds:   90,
+			ProviderPhase: &tracker.NativeProviderPhaseMutation{
+				Expected:    code,
+				Requirement: plan,
+				Sequence:    first.sequence,
+			},
+		})
+	hubfixture.RequireStatus(t, switchAwayAfterSpecific, http.StatusOK)
+
+	now = wideExpiry.Add(-10 * time.Second)
+	heartbeatAfterSwitch := hub.Request(t, http.MethodPost, project.Base+"/leases/"+string(first.lease.ID)+"/renew", first.runner.Redemption.Credential,
+		tracker.NativeLeaseMutation{
+			FencingToken: first.lease.FencingToken,
+			TTLSeconds:   90,
+		})
+	hubfixture.RequireStatus(t, heartbeatAfterSwitch, http.StatusOK)
+
+	afterWideSwitchResp := hub.Request(t, http.MethodGet, project.Base+"/provider-outages", replacement.Redemption.Credential, nil)
+	hubfixture.RequireStatus(t, afterWideSwitchResp, http.StatusOK)
+	var afterWideSwitchList tracker.ProviderOutageList
+	hubfixture.Decode(t, afterWideSwitchResp, &afterWideSwitchList)
+	if len(afterWideSwitchList.Items) != 2 {
+		t.Fatalf("outage count after wide switch-away = %d, want 2: %+v", len(afterWideSwitchList.Items), afterWideSwitchList.Items)
+	}
+	var gotWide, gotSpecific *providercapacity.Outage
+	for i := range afterWideSwitchList.Items {
+		item := &afterWideSwitchList.Items[i]
+		switch item.Scope.Normalize() {
+		case wideScope.Normalize():
+			gotWide = item
+		case outageScope.Normalize():
+			gotSpecific = item
+		}
+	}
+	if gotWide == nil || gotSpecific == nil {
+		t.Fatalf("missing expected outage scopes after wide switch-away: %+v", afterWideSwitchList.Items)
+	}
+	if !gotWide.ProbeEligible || gotWide.ProbeLeaseID != "" || gotWide.ProbeIssueID != "" || !gotWide.ProbeExpiresAt.IsZero() {
+		t.Fatalf("retired backend-wide probe = %+v, want unowned, eligible, and not extended by later heartbeat", gotWide)
+	}
+	if gotSpecific.ProbeEligible || gotSpecific.ProbeLeaseID != "" {
+		t.Fatalf("provider-specific outage = %+v, want unowned and still waiting", gotSpecific)
+	}
+}
+
 func TestReplacementRunnerHubProviderCapacity(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)

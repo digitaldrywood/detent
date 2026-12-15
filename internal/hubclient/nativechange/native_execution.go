@@ -34,7 +34,9 @@ import (
 type nativeExecution struct {
 	phaseSource       *tracker.NativePhaseReceipt
 	phasePlanDigest   string
-	phaseReservation  atomic.Pointer[providercapacity.Reservation]
+	phaseReservation      atomic.Pointer[providercapacity.Reservation]
+	phaseCapacityProbe    atomic.Pointer[providercapacity.Outage]
+	phaseCapacityProbeSet atomic.Bool
 	preStartRefusal   atomic.Pointer[tracker.NativePreStartRefusal]
 	completionOwner   atomic.Bool
 	preparedPublisher atomic.Bool

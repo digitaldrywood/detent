@@ -522,9 +522,19 @@ func ClearProviderCapacityOutages(ctx context.Context, tx pgcore.Transaction, fi
 	if err != nil {
 		return runnerstore.ProviderCapacityClearCounts{}, pgcore.MapError(ctx, err)
 	}
+	outageTag, err := tx.DB.Exec(ctx, `DELETE FROM provider_outages
+		WHERE organization_id=$1
+			AND (
+				($2='' AND $3='' AND $4='')
+				OR ($2<>'' AND $3<>'' AND (backend_id=LOWER($2) OR backend_kind=LOWER($2)) AND (provider='' OR provider=LOWER($3)))
+				OR ($4<>'' AND (backend_id=LOWER($4) OR backend_kind=LOWER($4) OR provider=LOWER($4)))
+			)`, tx.Organization, filter.Backend, filter.Provider, filter.Filter)
+	if err != nil {
+		return runnerstore.ProviderCapacityClearCounts{}, pgcore.MapError(ctx, err)
+	}
 	return runnerstore.ProviderCapacityClearCounts{
 		Requested: requested,
 		Applied:   requested,
-		Cleared:   int(tag.RowsAffected()),
+		Cleared:   int(tag.RowsAffected()) + int(outageTag.RowsAffected()),
 	}, nil
 }
