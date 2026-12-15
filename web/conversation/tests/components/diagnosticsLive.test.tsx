@@ -697,3 +697,62 @@ it("formats runnerFindings summaries without stuttering and keeps stopped-runner
     { summary: "Not taking work because not signed in", action: null, fixCommand: "codex login" },
   ]);
 });
+
+it("renders concise 1-line Needs attention alerts for missing tools and incompatible OS linking to Fleet Manage", () => {
+  const testRunners = [
+    {
+      ...runners[0]!,
+      health: "needs_attention",
+      problems: [
+        {
+          code: "tool_missing",
+          project_id: "prj_main",
+          subject: "node",
+          check: "requirements",
+          message: "missing required tool node",
+          fix_hint: "Install node on this darwin runner.",
+          fix_command: "brew install node",
+          first_seen: "2026-10-07T10:00:00Z",
+        },
+        {
+          code: "tool_missing",
+          project_id: "prj_main",
+          subject: "initdb",
+          check: "requirements",
+          message: "missing required tool initdb",
+          fix_hint: "Install initdb on this darwin runner.",
+          fix_command: "brew install postgresql@18",
+          first_seen: "2026-10-07T10:00:00Z",
+        },
+      ],
+    },
+    {
+      ...runners[1]!,
+      health: "needs_attention",
+      problems: [
+        {
+          code: "platform_incompatible",
+          project_id: "prj_optional",
+          subject: "platform",
+          check: "os/arch",
+          message: "unsupported platform darwin/arm64: requires linux/amd64",
+          fix_hint: "Remove this project from this runner.",
+          first_seen: "2026-10-07T10:00:00Z",
+        },
+      ],
+    },
+  ];
+
+  render(<DiagnosticsView {...viewProps} runners={testRunners} />);
+  const attention = screen.getByRole("region", { name: "Needs attention" });
+  const articles = within(attention).getAllByRole("article");
+  expect(articles).toHaveLength(2);
+
+  const toolsRow = within(attention).getByText("Example desktop cannot run Example project — missing required tools (initdb, node)").closest("article")!;
+  expect(within(toolsRow).getByRole("link", { name: "Fleet → Manage" }).getAttribute("href")).toBe(`/settings/runners/${encodeURIComponent(runners[0]!.id)}`);
+  expect(within(toolsRow).getByRole("img", { name: "Needs attention" })).toBeTruthy();
+
+  const platformRow = within(attention).getByText("Example laptop cannot run Optional project — unsupported platform darwin/arm64: requires linux/amd64").closest("article")!;
+  expect(within(platformRow).getByRole("link", { name: "Fleet → Manage" }).getAttribute("href")).toBe(`/settings/runners/${encodeURIComponent(runners[1]!.id)}`);
+  expect(within(platformRow).getByRole("img", { name: "Needs attention" })).toBeTruthy();
+});

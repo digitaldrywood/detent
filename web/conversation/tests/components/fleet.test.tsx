@@ -1642,4 +1642,51 @@ describe("Antigravity isolated home configuration", () => {
     expect(detail.queryByText("Antigravity isolated home")).toBeNull();
     expect(detail.queryByRole("button", { name: /Antigravity switch-account command/ })).toBeNull();
   });
+
+  it("renders missing tools and incompatible OS details with copyable OS-matched install commands in Fleet Manage", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const runnerWithRequirements = {
+      ...RUNNER,
+      health: "needs_attention",
+      os: "darwin",
+      architecture: "arm64",
+      problems: [
+        {
+          code: "tool_missing",
+          project_id: "prj_known",
+          subject: "initdb",
+          check: "requirements",
+          message: "missing required tool initdb",
+          fix_hint: "Install initdb on this darwin runner.",
+          fix_command: "brew install postgresql@18",
+          first_seen: "2026-09-10T12:00:00Z",
+        },
+        {
+          code: "platform_incompatible",
+          project_id: "prj_second",
+          subject: "platform",
+          check: "os/arch",
+          message: "unsupported platform darwin/arm64: requires linux/amd64",
+          fix_hint: "Remove this project from this darwin/arm64 runner.",
+          first_seen: "2026-09-10T12:00:00Z",
+        },
+      ],
+    };
+    const decoded = decodeFleet({ ...FLEET, runners: [runnerWithRequirements] });
+    render(<RunnersSectionView fleet={decoded} projects={PROJECTS} now={NOW} />);
+    fireEvent.click(screen.getByRole("button", { name: `Manage ${RUNNER.display_name}` }));
+
+    const detail = within(screen.getByRole("article"));
+    expect(detail.getByText("Missing required tool")).toBeTruthy();
+    expect(detail.getByText("initdb · Known project")).toBeTruthy();
+    expect(detail.getByText("missing required tool initdb")).toBeTruthy();
+    expect(detail.getByText("brew install postgresql@18")).toBeTruthy();
+
+    fireEvent.click(detail.getByRole("button", { name: "Copy install command for initdb" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("brew install postgresql@18"));
+
+    expect(detail.getByText("Incompatible OS or architecture")).toBeTruthy();
+    expect(detail.getByText("unsupported platform darwin/arm64: requires linux/amd64")).toBeTruthy();
+  });
 });

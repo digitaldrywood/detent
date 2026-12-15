@@ -881,6 +881,9 @@ func (s *Scheduler) fetchNativeCandidate(ctx context.Context, request orchestrat
 	if err := s.ensureNativeMachine(ctx, source); err != nil {
 		return nil, schedulingError(err)
 	}
+	if s.projectRequirementsBlocked != nil && s.projectRequirementsBlocked(request.ProjectID) {
+		return nil, nil
+	}
 	if len(request.DispatchPriorityByState) != 0 || len(request.DispatchPriorityByLabel) != 0 || request.PrioritizeUnblockers {
 		supported, err := source.NativeClient().HubFeature(ctx, tracker.NativeDispatchPriorityCapability)
 		if err != nil {

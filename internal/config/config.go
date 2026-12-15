@@ -138,6 +138,7 @@ type WorkflowOverlay struct {
 type Config struct {
 	Policy           policy.Descriptor  `yaml:"-" json:"-"`
 	Review           Review             `yaml:"review,omitempty" json:",omitzero"`
+	Requirements     Requirements       `yaml:"requirements,omitempty" json:",omitzero"`
 	Runners          Runners            `yaml:"runners,omitempty"`
 	Identity         Identity           `yaml:"identity,omitempty"`
 	ActiveHours      activehours.Config `yaml:"active_hours,omitempty"`
@@ -1616,6 +1617,7 @@ func (c *Config) Validate() error {
 	if err := isolation.ValidateExtraNetworkDomains(c.Worker.ExtraNetworkDomains); err != nil {
 		problems = append(problems, "worker.extra_network_domains: "+err.Error())
 	}
+	problems = append(problems, c.Requirements.Validate("requirements")...)
 	problems = append(problems, c.Runners.Validate()...)
 
 	problems = append(problems, c.Identity.Validate("identity")...)

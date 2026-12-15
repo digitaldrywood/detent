@@ -1,4 +1,5 @@
 import { CapacityPanel } from "../fleet/CapacityPanel.tsx";
+import { RunnerStatusDot } from "../../components/RunnerStatusDot.tsx";
 import { MetricTile } from "../../components/ui/metric-tile.tsx";
 import { runnerFindings } from "./runnerFindings.ts";
 import React, { useEffect, useState } from "react";
@@ -273,10 +274,18 @@ export function DiagnosticsView({
               <Section title="Needs attention">
                 {findingsError ? <Unavailable>{findingsError}</Unavailable> : null}
                 {problems.length > 0 ? <div className="divide-y divide-border">
-                  {problems.map((problem) => <article key={problem.id} className="grid min-w-0 gap-2 py-3 sm:grid-cols-[minmax(0,2.35fr)_minmax(0,1.3fr)]">
+                  {problems.map((problem) => problem.manageHref ? (
+                    <article key={problem.id} className="flex min-w-0 flex-wrap items-center justify-between gap-2 py-2.5">
+                      <p className="flex min-w-0 items-center gap-2 text-sm font-medium break-words">
+                        <RunnerStatusDot runner={problem.runners[0]!} />
+                        <span>{problem.summary}</span>
+                      </p>
+                      <Link to={problem.manageHref} className="shrink-0 text-xs font-medium text-primary hover:underline">Fleet → Manage</Link>
+                    </article>
+                  ) : <article key={problem.id} className="grid min-w-0 gap-2 py-3 sm:grid-cols-[minmax(0,2.35fr)_minmax(0,1.3fr)]">
                     <div className="min-w-0 space-y-1 break-words">
-                      <p className="flex flex-wrap gap-x-2 text-xs text-muted-foreground">
-                        {problem.runners.map((runner) => <Link key={runner.id} to="/settings/runners" className="break-all hover:underline">{runner.display_name || runner.hostname}</Link>)}
+                      <p className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+                        {problem.runners.map((runner) => <Link key={runner.id} to={`/settings/runners/${encodeURIComponent(runner.id)}`} className="inline-flex items-center gap-1.5 break-all hover:underline"><RunnerStatusDot runner={runner} />{runner.display_name || runner.hostname}</Link>)}
                         <span className="break-all">· {problem.project}</span>
                       </p>
                       <p className="text-sm font-medium">{problem.summary}</p>

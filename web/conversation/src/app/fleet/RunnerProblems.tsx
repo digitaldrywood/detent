@@ -14,9 +14,14 @@ export function RunnerProblems({ runner, projects = [], alert = false }: {
         <div className="min-w-0 space-y-1">
           <p className="font-medium">{runnerProblemLabel(problem)}</p>
           {problem.subject || problem.project_id ? <p className="break-words text-muted-foreground">{[problem.subject, problem.project_id ? projects.find((project) => project.id === problem.project_id)?.name ?? "Unavailable project" : undefined].filter(Boolean).join(" · ")}</p> : null}
+          {problem.message && (problem.code === "tool_missing" || problem.code === "platform_incompatible") ? <p className="break-words text-muted-foreground">{problem.message}</p> : null}
         </div>
         {problem.fix_command ? (
-          <PathValue value={problem.fix_command} label="Copy fix command" chip />
+          <PathValue
+            value={problem.fix_command}
+            label={problem.code === "tool_missing" && problem.subject ? `Copy install command for ${problem.subject}` : "Copy fix command"}
+            chip
+          />
         ) : <span className="text-muted-foreground">{problem.fix_hint}</span>}
       </li>)}
     </ul>;

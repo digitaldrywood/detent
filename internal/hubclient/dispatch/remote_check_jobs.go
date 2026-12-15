@@ -50,6 +50,9 @@ func (s schedulerRemoteCheckClient) GetRemoteCheckJob(ctx context.Context, jobID
 }
 
 func (s schedulerRemoteCheckClient) ClaimNextRemoteCheckJob(ctx context.Context, req tracker.RemoteCheckJobClaimRequest) (tracker.RemoteCheckJob, bool, error) {
+	if s.scheduler.projectRequirementsBlocked != nil && s.scheduler.projectRequirementsBlocked(s.project) {
+		return tracker.RemoteCheckJob{}, false, nil
+	}
 	native, err := s.native()
 	if err != nil {
 		return tracker.RemoteCheckJob{}, false, err

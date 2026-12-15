@@ -184,6 +184,7 @@ export function SidebarDestinations(): React.ReactElement | null {
   const [browseExpanded, setBrowseExpanded] = React.useState(true);
   const navigation = data?.navigation;
   const findings = data?.findings ?? [];
+  const diagnosticsAttentionCount = data?.diagnosticsAttentionCount ?? findings.length;
   const focus = useUiStateStore((state) => state.sidebarProjectScopeKey);
   const workingKeys = useUiStateStore((state) => state.sidebarProjectWorkingSetKeys);
   const visibleProjects = data?.projects.filter((project) => focus !== null ? sidebarProjectScopeKey(project) === focus : workingKeys.length === 0 || workingKeys.includes(sidebarProjectScopeKey(project)));
@@ -328,9 +329,9 @@ export function SidebarDestinations(): React.ReactElement | null {
                 icon={row.icon}
                 label={row.label}
                 disabled={row.to === null}
-                trailing={row.id === "diagnostics" && findings.length > 0 ? (
+                trailing={row.id === "diagnostics" && diagnosticsAttentionCount > 0 ? (
                   <Badge variant="warning" size="sm" data-testid="diagnostics-findings-count" className="shrink-0 tabular-nums">
-                    {findings.length}
+                    {diagnosticsAttentionCount}
                   </Badge>
                 ) : undefined}
                 active={row.to !== null && (navigation.activePath === row.to || navigation.activePath.startsWith(`${row.to}/`))}

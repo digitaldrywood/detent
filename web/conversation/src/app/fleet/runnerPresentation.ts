@@ -28,7 +28,7 @@ export function spriteMemberNeedsAttention(member: SpritePoolMember): boolean {
 }
 
 export function runnerNeedsAttention(runner: FleetRunner, spriteMember?: SpritePoolMember): boolean {
-  return runner.health === "needs_attention" || runnerUpdateFailed(runner) || (spriteMember !== undefined && spriteMemberNeedsAttention(spriteMember));
+  return runner.health === "needs_attention" || Boolean(runner.problems?.length) || runnerUpdateFailed(runner) || (spriteMember !== undefined && spriteMemberNeedsAttention(spriteMember));
 }
 
 export function isProviderSignInProblem(problem: NonNullable<FleetRunner["problems"]>[number]): boolean {
@@ -92,6 +92,8 @@ export function runnerProblemLabel(problem: NonNullable<FleetRunner["problems"]>
     policy_mismatch: "Project policy needs approval",
     settings_invalid: "Runner configuration needs attention",
     checkout_missing: "Project checkout unavailable",
+    platform_incompatible: "Incompatible OS or architecture",
+    tool_missing: "Missing required tool",
   };
   return labels[problem.code] ?? "Runner needs attention";
 }

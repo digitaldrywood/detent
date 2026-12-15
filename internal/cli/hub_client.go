@@ -177,6 +177,7 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 		localChecks[name] = checks
 		projects.checks[name] = checks
 	}
+	projects.evaluateRequirements(ctx, projects.providerConfiguration())
 	tokenSource := githubconnector.StaticTokenSource("")
 	if len(options) > 0 && options[0].intakeToken != nil {
 		tokenSource = options[0].intakeToken
@@ -200,13 +201,14 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 		}
 	}
 	scheduler, err = hubclient.NewScheduler(client, hubclient.SchedulerConfig{
-		HubProcessReceipts:       setupOptions.hubProcessReceipts,
-		ReleasedStopped:          releasedStopped,
-		RetireReleasedScratch:    setupOptions.retireReleasedScratch,
-		PrepareProject:           prepareProject,
-		RefreshProjects:          projects.refresh,
-		ProjectCheckoutRetention: func() *workspace.ProjectCheckoutRetention { return projects.checkoutRetentionScope(scheduler) },
-		RunnerSetupDeclared:      projects.runnerSetupDeclared,
+		HubProcessReceipts:         setupOptions.hubProcessReceipts,
+		ReleasedStopped:            releasedStopped,
+		RetireReleasedScratch:      setupOptions.retireReleasedScratch,
+		PrepareProject:             prepareProject,
+		ProjectRequirementsBlocked: projects.projectRequirementsBlocked,
+		RefreshProjects:            projects.refresh,
+		ProjectCheckoutRetention:   func() *workspace.ProjectCheckoutRetention { return projects.checkoutRetentionScope(scheduler) },
+		RunnerSetupDeclared:        projects.runnerSetupDeclared,
 		Skills: func(name string) []skills.ProviderSkill {
 			projects.mu.Lock()
 			projects.syncRuntimeLocked()

@@ -39,6 +39,7 @@ export interface SidebarShellData {
   readonly onRename: (conversationId: string, title: string) => Promise<void>;
   readonly attention: ReadonlySet<string>;
   readonly findings?: readonly SidebarFinding[];
+  readonly diagnosticsAttentionCount?: number;
   readonly humanActions?: readonly SidebarHumanAction[];
   /** The picker choices the hover card names the model from. */
   readonly preferenceChoices?: PreferenceChoices | undefined;

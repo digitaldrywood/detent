@@ -21,6 +21,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/onboarding"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/project"
+	"github.com/digitaldrywood/detent/internal/requirements"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -35,6 +36,8 @@ type runnerProjects struct {
 	logger               *slog.Logger
 	checks               map[string]runnerauth.LocalChecks
 	problems             map[string]runnerauth.Problem
+	requirementProblems  map[string][]runnerauth.Problem
+	requirementsEval     *requirements.Evaluator
 	lastRefresh          time.Time
 	lastIdentity         runnerauth.Identity
 	lastRetention        workspace.RetentionTotals
@@ -56,7 +59,10 @@ type runnerRetentionMembership struct {
 	projectWorkdirs map[string]string
 }
 
-const runnerReadinessRecheck = 30 * time.Second
+const (
+	runnerReadinessRecheck      = 30 * time.Second
+	requirementEvaluationBudget = 5 * time.Second
+)
 
 func runnerProjectObservationDue(previous runnerauth.LocalChecks, reported bool, observedAt, now time.Time) (prepare, observe bool) {
 	if !reported || previous.Checkout != "passed" || previous.Setup != "passed" {
@@ -93,11 +99,168 @@ func (p *runnerProjects) providerConfiguration() globalconfig.Config {
 func (p *runnerProjects) reportedProblems() []runnerauth.Problem {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	problems := make([]runnerauth.Problem, 0, len(p.problems))
+	base := make([]runnerauth.Problem, 0, len(p.problems))
 	for _, problem := range p.problems {
-		problems = append(problems, problem)
+		base = append(base, problem)
 	}
-	return problems
+	base = runnerauth.MergeProblems(nil, base, time.Now())
+	if len(base) >= runnerauth.MaxReportedProblems {
+		return base[:runnerauth.MaxReportedProblems]
+	}
+	var reqProblems []runnerauth.Problem
+	for _, projectProblems := range p.requirementProblems {
+		reqProblems = append(reqProblems, projectProblems...)
+	}
+	reqProblems = runnerauth.MergeProblems(nil, reqProblems, time.Now())
+	remaining := runnerauth.MaxReportedProblems - len(base)
+	if len(reqProblems) > remaining {
+		reqProblems = reqProblems[:remaining]
+	}
+	return append(base, reqProblems...)
+}
+
+func (p *runnerProjects) projectRequirementsBlocked(name string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.requirementProblems[name]) > 0 {
+		return true
+	}
+	for local, nativeID := range p.cfg.Client.NativeProjects {
+		if nativeID == name && len(p.requirementProblems[local]) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *runnerProjects) requirementsEvaluator() requirements.Evaluator {
+	p.mu.Lock()
+	eval := p.requirementsEval
+	p.mu.Unlock()
+	if eval != nil {
+		return *eval
+	}
+	return requirements.Evaluator{}
+}
+
+func (p *runnerProjects) evaluateRequirements(ctx context.Context, cfg globalconfig.Config) {
+	baseEval := p.requirementsEvaluator()
+	type lookPathResult struct {
+		path string
+		err  error
+	}
+	type versionResult struct {
+		out string
+		err error
+	}
+	lookPathCache := make(map[string]lookPathResult)
+	versionCache := make(map[string]versionResult)
+	lookPathFn := baseEval.LookPath
+	if lookPathFn == nil {
+		lookPathFn = exec.LookPath
+	}
+	eval := baseEval
+	eval.LookPath = func(file string) (string, error) {
+		if cached, ok := lookPathCache[file]; ok {
+			return cached.path, cached.err
+		}
+		path, err := lookPathFn(file)
+		lookPathCache[file] = lookPathResult{path: path, err: err}
+		return path, err
+	}
+	runVersionFn := baseEval.RunVersion
+	if runVersionFn == nil {
+		runVersionFn = requirements.RunVersionCommand
+	}
+	eval.RunVersion = func(runCtx context.Context, binaryPath string, args ...string) (string, error) {
+		key := binaryPath + "\x00" + strings.Join(args, "\x00")
+		if cached, ok := versionCache[key]; ok {
+			return cached.out, cached.err
+		}
+		out, err := runVersionFn(runCtx, binaryPath, args...)
+		if runCtx.Err() == nil {
+			versionCache[key] = versionResult{out: out, err: err}
+		}
+		return out, err
+	}
+
+	evalCtx, cancel := context.WithTimeout(ctx, requirementEvaluationBudget)
+	defer cancel()
+
+	p.mu.Lock()
+	previous := maps.Clone(p.requirementProblems)
+	p.mu.Unlock()
+
+	managerProjects := project.ManagerConfigFromGlobal(cfg).Projects
+	next := make(map[string][]runnerauth.Problem, len(managerProjects))
+	for _, selected := range managerProjects {
+		if evalCtx.Err() != nil {
+			if prev := previous[selected.ID]; len(prev) > 0 {
+				next[selected.ID] = prev
+			}
+			continue
+		}
+		if !runnerCheckoutReady(evalCtx, selected) {
+			if evalCtx.Err() != nil {
+				if prev := previous[selected.ID]; len(prev) > 0 {
+					next[selected.ID] = prev
+				}
+			}
+			continue
+		}
+		workflow, err := project.LoadWorkflowContext(evalCtx, selected)
+		if err != nil {
+			if evalCtx.Err() != nil {
+				if prev := previous[selected.ID]; len(prev) > 0 {
+					next[selected.ID] = prev
+				}
+			}
+			continue
+		}
+		projectID := firstNonBlankString(cfg.Client.NativeProjects[selected.ID], selected.ID)
+		problems := eval.Evaluate(evalCtx, projectID, workflow.Config.Requirements)
+		if evalCtx.Err() != nil {
+			if prev := previous[selected.ID]; len(prev) > 0 {
+				next[selected.ID] = prev
+			}
+			continue
+		}
+		if len(problems) > 0 {
+			next[selected.ID] = problems
+		}
+	}
+	p.mu.Lock()
+	p.requirementProblems = next
+	p.mu.Unlock()
+}
+
+func (p *runnerProjects) evaluateProjectRequirements(ctx context.Context, cfg globalconfig.Config, name string) {
+	eval := p.requirementsEvaluator()
+	for _, selected := range project.ManagerConfigFromGlobal(cfg).Projects {
+		if selected.ID != name {
+			continue
+		}
+		if !runnerCheckoutReady(ctx, selected) {
+			return
+		}
+		workflow, err := project.LoadWorkflowContext(ctx, selected)
+		if err != nil {
+			return
+		}
+		projectID := firstNonBlankString(cfg.Client.NativeProjects[selected.ID], selected.ID)
+		problems := eval.Evaluate(ctx, projectID, workflow.Config.Requirements)
+		p.mu.Lock()
+		if len(problems) == 0 {
+			delete(p.requirementProblems, name)
+		} else {
+			if p.requirementProblems == nil {
+				p.requirementProblems = make(map[string][]runnerauth.Problem)
+			}
+			p.requirementProblems[name] = problems
+		}
+		p.mu.Unlock()
+		return
+	}
 }
 
 func (p *runnerProjects) recordSetupProblem(name string, checks runnerauth.LocalChecks, err error) {
@@ -155,7 +318,11 @@ func (p *runnerProjects) prepareConfiguration(ctx context.Context, cfg globalcon
 		if id := cfg.Client.NativeProjects[name]; id != "" {
 			selected.ID = id
 		}
-		return p.setup.Prepare(ctx, selected)
+		if err := p.setup.Prepare(ctx, selected); err != nil {
+			return err
+		}
+		p.evaluateProjectRequirements(ctx, cfg, name)
+		return nil
 	}
 	return fmt.Errorf("runner project checkout %s is unavailable", name)
 }
@@ -292,6 +459,7 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 		previous := maps.Clone(p.checks)
 		p.mu.Unlock()
 		locked = false
+		p.evaluateRequirements(ctx, cfg)
 		return p.refreshTokenProjectChecks(ctx, scheduler, cfg, previous)
 	}
 	for _, id := range p.cfg.Client.NativeProjects {
@@ -304,6 +472,10 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 			return err
 		}
 		if !supported {
+			cfg := p.cfg
+			p.mu.Unlock()
+			locked = false
+			p.evaluateRequirements(ctx, cfg)
 			return nil
 		}
 		break
@@ -338,6 +510,7 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 			}
 			delete(p.checks, name)
 			delete(p.problems, name)
+			delete(p.requirementProblems, name)
 			delete(p.observed, name)
 			delete(p.progress, name)
 		}
@@ -346,6 +519,7 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 		if _, allowed := p.cfg.Client.NativeProjects[name]; !allowed {
 			delete(p.checks, name)
 			delete(p.problems, name)
+			delete(p.requirementProblems, name)
 			delete(p.observed, name)
 			delete(p.progress, name)
 		}
@@ -459,8 +633,10 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 	if needsMembershipRefresh {
 		p.invalidateRetentionMembershipLocked()
 	}
+	evaluatedCfg := p.cfg
 	p.mu.Unlock()
 	locked = false
+	p.evaluateRequirements(ctx, evaluatedCfg)
 	if p.runtime != nil {
 		projectsChanged := len(registered.Projects) != len(current.Projects) || (len(current.Projects) > 0 && !reflect.DeepEqual(registered.Projects, current.Projects))
 		changed = projectsChanged || !maps.Equal(registered.Client.NativeProjects, current.Client.NativeProjects)
