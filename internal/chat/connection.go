@@ -20,7 +20,7 @@ func authorizeAction(ctx context.Context, connection operatortool.Connection, ac
 	switch string(action.Kind) {
 	case "apply_local_project_policy", "resume_local_project", "drain_local_project", "detach_local_project":
 		requirement.Scope = apikey.ScopeAdmin
-	case operatortool.CreateRunnerEnrollment, operatortool.RevokeRunnerEnrollment, operatortool.RevokeRunnerIdentity, operatortool.UpdateRunnerRouting, operatortool.UpdateRunnerHost, operatortool.UpdateRunnerCapacity:
+	case operatortool.CreateRunnerEnrollment, operatortool.RevokeRunnerEnrollment, operatortool.RevokeRunnerIdentity, operatortool.UpdateRunnerRouting, operatortool.UpdateRunnerHost, operatortool.UpdateRunnerCapacity, operatortool.CapacityClear:
 		// The hub dashboard grants runner administration separately from project
 		// writes; a member with all current runner grants need not be an owner.
 		requirement.Scope, requirement.ResourceKind = apikey.ScopeAdmin, "runners"

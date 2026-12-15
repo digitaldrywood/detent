@@ -575,7 +575,12 @@ func (s *session) ReplaceProviderCapacityDeclarations(ctx context.Context, decla
 	return runnerfleet.ReplaceProviderCapacityDeclarations(ctx, s.transactionHandle(), declarations, now)
 }
 
+func (s *session) ClearProviderCapacityOutages(ctx context.Context, filter runnerstore.ProviderCapacityClearFilter, now time.Time) (runnerstore.ProviderCapacityClearCounts, error) {
+	return runnerfleet.ClearProviderCapacityOutages(ctx, s.transactionHandle(), filter, now)
+}
+
 var _ runnerstore.Reader = (*session)(nil)
 var _ runnerstore.Writer = (*session)(nil)
 var _ runnerstore.ProviderDeclarationReader = (*session)(nil)
 var _ runnerstore.ProviderDeclarationWriter = (*session)(nil)
+var _ runnerstore.ProviderOutageClearer = (*session)(nil)

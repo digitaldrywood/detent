@@ -136,7 +136,7 @@ func TestCatalogDecoderContract(t *testing.T) {
 	for _, name := range []string{AnalyticsDashboard, TimeSeries, Reports} {
 		targets[name] = reflect.TypeFor[AnalyticsRequest]()
 	}
-	for _, name := range []string{InstanceHealth, NativeCapabilities, GetRunnerUpdate, GetUrgentRunnerUpdate, MarkUrgentRunnerUpdate, GetRunnerRouting, ListRunnerRouting, GetRunnerCapacity, UpdateRunnerCapacity, UpdateRunnerRouting, UpdateRunnerHost, UpdateApply, HostedFleet, GitHubRequestCounts, CreateRunnerEnrollment, RevokeRunnerEnrollment, RevokeRunnerIdentity} {
+	for _, name := range []string{InstanceHealth, NativeCapabilities, GetRunnerUpdate, GetUrgentRunnerUpdate, MarkUrgentRunnerUpdate, GetRunnerRouting, ListRunnerRouting, GetRunnerCapacity, UpdateRunnerCapacity, UpdateRunnerRouting, UpdateRunnerHost, UpdateApply, HostedFleet, GitHubRequestCounts, CreateRunnerEnrollment, RevokeRunnerEnrollment, RevokeRunnerIdentity, CapacityClear} {
 		targets[name] = reflect.TypeFor[HubFleetArguments]()
 	}
 	for _, definition := range definitions {
@@ -155,7 +155,7 @@ func TestCatalogDecoderContract(t *testing.T) {
 	namesByTarget := map[reflect.Type][]string{}
 	for _, definition := range definitions {
 		decoderTargets := []reflect.Type{targets[definition.Name]}
-		if definition.Name == UpdateApply {
+		if definition.Name == UpdateApply || definition.Name == CapacityClear {
 			decoderTargets = append(decoderTargets, reflect.TypeFor[FleetArguments]())
 		}
 		if definition.Name == Dashboard {

@@ -48,6 +48,115 @@ type RunnerCapacityChange struct {
 	IdempotencyKey   string `json:"idempotency_key,omitempty"`
 }
 
+type CapacityClearRequest struct {
+	ProjectID      string `json:"project_id,omitempty"`
+	Scope          string `json:"scope,omitempty"`
+	Recovery       string `json:"recovery,omitempty"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+}
+
+type CapacityClearResult struct {
+	Status            string `json:"status"`
+	Project           string `json:"project,omitempty"`
+	Scope             string `json:"scope"`
+	RecoveryRequested string `json:"recovery_requested"`
+	RecoveryApplied   string `json:"recovery_applied"`
+	Requested         int    `json:"requested"`
+	Applied           int    `json:"applied"`
+	Cleared           int    `json:"cleared"`
+}
+
+func NormalizeCapacityClearRecovery(raw string) (string, error) {
+	switch strings.TrimSpace(raw) {
+	case "", "ramping":
+		return "ramping", nil
+	case "immediate":
+		return "immediate", nil
+	default:
+		return "", errors.New("recovery must be ramping or immediate")
+	}
+}
+
+func validCapacityScopeToken(value string) bool {
+	if value == "" || len(value) > 128 {
+		return false
+	}
+	for _, r := range value {
+		if r <= 0x20 || r == 0x7f || r == '/' {
+			return false
+		}
+	}
+	return true
+}
+
+func ParseCapacityClearScope(raw string) (runnerstore.ProviderCapacityClearFilter, string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "all") {
+		return runnerstore.ProviderCapacityClearFilter{}, "all", nil
+	}
+	if strings.Contains(trimmed, "/") {
+		parts := strings.Split(trimmed, "/")
+		if len(parts) != 2 || !validCapacityScopeToken(parts[0]) || !validCapacityScopeToken(parts[1]) {
+			return runnerstore.ProviderCapacityClearFilter{}, "", errors.New("scope must be all, a backend or provider name, or backend/provider")
+		}
+		return runnerstore.ProviderCapacityClearFilter{Backend: parts[0], Provider: parts[1]}, parts[0] + "/" + parts[1], nil
+	}
+	if !validCapacityScopeToken(trimmed) {
+		return runnerstore.ProviderCapacityClearFilter{}, "", errors.New("scope must be all, a backend or provider name, or backend/provider")
+	}
+	return runnerstore.ProviderCapacityClearFilter{Filter: trimmed}, trimmed, nil
+}
+
+func (d CapacityDeps) ClearProviderCapacityOutages(ctx context.Context, scope hubscope.NativeScope, request CapacityClearRequest) (CapacityClearResult, error) {
+	if scope.Credential.Runner.RunnerID != "" {
+		return CapacityClearResult{}, accessstore.ErrDenied
+	}
+	if strings.TrimSpace(request.IdempotencyKey) == "" || len(request.IdempotencyKey) > 128 {
+		return CapacityClearResult{}, hubapi.NativePublicInvalid("A bounded request_id is required")
+	}
+	recovery, err := NormalizeCapacityClearRecovery(request.Recovery)
+	if err != nil {
+		return CapacityClearResult{}, hubapi.NativePublicInvalid(err.Error())
+	}
+	filter, normalizedScope, err := ParseCapacityClearScope(request.Scope)
+	if err != nil {
+		return CapacityClearResult{}, hubapi.NativePublicInvalid(err.Error())
+	}
+	filter.ProjectID = tracker.ProjectID(strings.TrimSpace(request.ProjectID))
+	if d.Repository == nil {
+		return CapacityClearResult{}, hubapi.NativeRunEventStorageUnavailable()
+	}
+	var counts runnerstore.ProviderCapacityClearCounts
+	err = d.Repository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(writer tenantstore.Writer) error {
+		if err := d.AuthorizeCapacity(ctx, writer, scope); err != nil {
+			return err
+		}
+		store, ok := writer.(runnerstore.ProviderOutageClearer)
+		if !ok {
+			return hubapi.NativeRunEventStorageUnavailable()
+		}
+		var err error
+		counts, err = store.ClearProviderCapacityOutages(ctx, filter, d.Now().UTC())
+		return err
+	})
+	if err != nil {
+		return CapacityClearResult{}, hubapi.ProjectRecordError(err)
+	}
+	if counts.Cleared > 0 && d.NotifyDispatch != nil {
+		d.NotifyDispatch(scope.Organization)
+	}
+	return CapacityClearResult{
+		Status:            "cleared",
+		Project:           string(filter.ProjectID),
+		Scope:             normalizedScope,
+		RecoveryRequested: recovery,
+		RecoveryApplied:   "immediate",
+		Requested:         counts.Requested,
+		Applied:           counts.Applied,
+		Cleared:           counts.Cleared,
+	}, nil
+}
+
 func FreshCapacityConfig(r runnerauth.Runner, now time.Time) bool {
 	return r.CapacityConfig != nil && !now.Before(r.CapacityConfig.ObservedAt) && now.Before(r.CapacityConfig.ObservedAt.Add(runnerauth.HeartbeatTimeout)) && !now.Before(r.LastHeartbeatAt) && now.Before(r.LastHeartbeatAt.Add(runnerauth.HeartbeatTimeout))
 }

@@ -361,6 +361,23 @@ type ProviderDeclarationWriter interface {
 	ReplaceProviderCapacityDeclarations(context.Context, []providercapacity.Declaration, time.Time) error
 }
 
+type ProviderCapacityClearFilter struct {
+	ProjectID tracker.ProjectID
+	Backend   string
+	Provider  string
+	Filter    string
+}
+
+type ProviderCapacityClearCounts struct {
+	Requested int
+	Applied   int
+	Cleared   int
+}
+
+type ProviderOutageClearer interface {
+	ClearProviderCapacityOutages(context.Context, ProviderCapacityClearFilter, time.Time) (ProviderCapacityClearCounts, error)
+}
+
 type Reader interface {
 	RunnerEnrollmentByTokenHash(context.Context, string) (Enrollment, error)
 	RunnerEnrollment(context.Context, string) (Enrollment, error)

@@ -211,6 +211,7 @@ type Deps struct {
 	RevokeRunnerIdentity     func(ctx context.Context, scope hubscope.NativeScope, resource string) (any, error)
 	ApplyRunnerUpdate        func(ctx context.Context, scope hubscope.NativeScope, resource string, change runnerupdate.Change) (any, error)
 	UpdateRunnerCapacity     func(ctx context.Context, scope hubscope.NativeScope, resource string, change runnerfleet.RunnerCapacityChange) (any, error)
+	ClearCapacityOutages     func(ctx context.Context, scope hubscope.NativeScope, request runnerfleet.CapacityClearRequest) (any, error)
 	UpdateRunnerRouting      func(ctx context.Context, scope hubscope.NativeScope, resource string, req runnerfleet.RunnerRoutingRequest) (any, error)
 	UpdateRunnerHost         func(ctx context.Context, scope hubscope.NativeScope, resource string, change runnerauth.HostChange) (any, error)
 	APITTL                   func(seconds int64) (time.Duration, error)

@@ -169,6 +169,7 @@ func (s *Service) runnerOps() *runnerops.Service {
 		RevokeRunnerIdentity:   s.revokeRunnerIdentityCommand,
 		ApplyRunnerUpdate:      s.applyRunnerUpdateCommand,
 		UpdateRunnerCapacity:   s.updateRunnerCapacityCommand,
+		ClearCapacityOutages:   s.clearCapacityOutagesCommand,
 		UpdateRunnerRouting: func(ctx context.Context, scope hubscope.NativeScope, resource string, req runnerfleet.RunnerRoutingRequest) (any, error) {
 			return s.updateRunnerRoutingCommand(ctx, scope, resource, runnerRoutingRequest(req))
 		},

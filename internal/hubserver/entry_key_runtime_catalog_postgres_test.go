@@ -95,6 +95,7 @@ func TestPostgresEntryKeyRuntimeCatalog(t *testing.T) {
 			{operatortool.CreateRunnerEnrollment, `"request_id":"entry-enrollment-projects","enrollment":{"scope":"projects","project_ids":["project"],"operations":["read"],"ttl_seconds":60}`, `"scope":"projects"`},
 			{operatortool.CreateRunnerEnrollment, `"request_id":"entry-enrollment-organization","enrollment":{"scope":"organization","project_ids":[],"operations":["read"],"ttl_seconds":60}`, `"scope":"organization"`},
 			{operatortool.MarkUrgentRunnerUpdate, `"request_id":"entry-urgent","change":{"expected_revision":0,"version":"1.2.3"}`, `"version":"1.2.3"`},
+			{operatortool.CapacityClear, `"request_id":"entry-capacity-clear","recovery":"immediate"`, `"recovery_applied":"immediate"`},
 			{operatortool.TransferItem, `"identifier":"#1","expected_revision":"1","version_id":"version","request_id":"entry-transfer"`, `"quiesced":true`},
 		} {
 			t.Run(org+"/"+test.name, func(t *testing.T) {

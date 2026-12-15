@@ -189,6 +189,10 @@ func (s *Service) persistRunnerCapacityCommand(ctx context.Context, scope hubsco
 	return s.runnerCapacityDeps().PersistRunnerCapacityCommand(ctx, scope, resource, request)
 }
 
+func (s *Service) clearCapacityOutagesCommand(ctx context.Context, scope hubscope.NativeScope, request runnerfleet.CapacityClearRequest) (any, error) {
+	return s.runnerCapacityDeps().ClearProviderCapacityOutages(ctx, scope, request)
+}
+
 func (s *Service) updateRunnerCapacity(c echo.Context) error {
 	return s.runnerCapacityDeps().UpdateRunnerCapacity(c)
 }

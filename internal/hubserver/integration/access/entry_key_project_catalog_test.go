@@ -161,6 +161,7 @@ func TestPostgresEntryKeyProjectCatalog(t *testing.T) {
 								{operatortool.GetRunnerCapacity, fmt.Sprintf(`{"runner_id":%q}`, runner)},
 								{operatortool.CreateRunnerEnrollment, `{"request_id":"restricted-enrollment","enrollment":{"scope":"organization","project_ids":[],"operations":["read"],"ttl_seconds":60}}`},
 								{operatortool.MarkUrgentRunnerUpdate, `{"request_id":"restricted-urgent","change":{"expected_revision":0,"version":"1.2.3"}}`},
+								{operatortool.CapacityClear, `{"request_id":"restricted-capacity-clear","recovery":"ramping"}`},
 							} {
 								if slices.ContainsFunc(definitions, func(definition operatortool.Definition) bool { return definition.Name == tool.name }) {
 									t.Errorf("restricted key exposes %s", tool.name)

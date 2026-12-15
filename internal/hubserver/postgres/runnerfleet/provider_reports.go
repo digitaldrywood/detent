@@ -2,10 +2,12 @@ package runnerfleet
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -417,4 +419,112 @@ func ReplaceProviderCapacityDeclarations(ctx context.Context, tx pgcore.Transact
 		}
 	}
 	return nil
+}
+
+func ClearProviderCapacityOutages(ctx context.Context, tx pgcore.Transaction, filter runnerstore.ProviderCapacityClearFilter, now time.Time) (runnerstore.ProviderCapacityClearCounts, error) {
+	if now.IsZero() {
+		return runnerstore.ProviderCapacityClearCounts{}, runnerstore.ErrInvalidRecord
+	}
+	projectID := string(filter.ProjectID)
+	if projectID != "" {
+		var exists int
+		err := tx.DB.QueryRow(ctx, `SELECT 1 FROM projects WHERE organization_id=$1 AND id=$2 AND deleted_at IS NULL`, tx.Organization, projectID).Scan(&exists)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return runnerstore.ProviderCapacityClearCounts{}, corestore.ErrNotFound
+		}
+		if err != nil {
+			return runnerstore.ProviderCapacityClearCounts{}, pgcore.MapError(ctx, err)
+		}
+	}
+	var requested int
+	var err error
+	if filter.Backend == "" && filter.Provider == "" && filter.Filter == "" {
+		err = tx.DB.QueryRow(ctx, `SELECT COUNT(*)
+			FROM runner_identities r
+			WHERE r.organization_id=$1 AND r.removed_at IS NULL
+				AND ($2='' OR r.scope='organization' OR EXISTS(
+					SELECT 1 FROM token_grants g
+					WHERE g.organization_id=r.organization_id AND g.token_id=r.token_id AND g.project_id=$2
+				))`, tx.Organization, projectID).Scan(&requested)
+	} else {
+		err = tx.DB.QueryRow(ctx, `SELECT COUNT(DISTINCT p.runner_id)
+			FROM runner_provider_reports p
+			JOIN runner_identities r ON r.organization_id=p.organization_id AND r.runner_id=p.runner_id
+			WHERE p.organization_id=$1 AND r.removed_at IS NULL
+				AND ($2='' OR r.scope='organization' OR EXISTS(
+					SELECT 1 FROM token_grants g
+					WHERE g.organization_id=r.organization_id AND g.token_id=r.token_id AND g.project_id=$2
+				))
+				AND (
+					($3<>'' AND $4<>'' AND LOWER(p.backend)=LOWER($3) AND LOWER(p.provider)=LOWER($4))
+					OR ($5<>'' AND (LOWER(p.backend)=LOWER($5) OR LOWER(p.provider)=LOWER($5)))
+				)`, tx.Organization, projectID, filter.Backend, filter.Provider, filter.Filter).Scan(&requested)
+	}
+	if err != nil {
+		return runnerstore.ProviderCapacityClearCounts{}, pgcore.MapError(ctx, err)
+	}
+	var lockKeys []providerAccountLockKey
+	err = func() error {
+		rows, err := tx.DB.Query(ctx, `SELECT DISTINCT p.provider,p.shared_account_alias
+			FROM runner_provider_reports p
+			JOIN runner_identities r ON r.organization_id=p.organization_id AND r.runner_id=p.runner_id
+			WHERE p.organization_id=$1 AND r.removed_at IS NULL AND p.availability='exhausted' AND p.shared_account_alias<>''
+				AND ($2='' OR r.scope='organization' OR EXISTS(
+					SELECT 1 FROM token_grants g
+					WHERE g.organization_id=r.organization_id AND g.token_id=r.token_id AND g.project_id=$2
+				))
+				AND (
+					($3='' AND $4='' AND $5='')
+					OR ($3<>'' AND $4<>'' AND LOWER(p.backend)=LOWER($3) AND LOWER(p.provider)=LOWER($4))
+					OR ($5<>'' AND (LOWER(p.backend)=LOWER($5) OR LOWER(p.provider)=LOWER($5)))
+				)
+			ORDER BY p.provider,p.shared_account_alias`, tx.Organization, projectID, filter.Backend, filter.Provider, filter.Filter)
+		if err != nil {
+			return pgcore.MapError(ctx, err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var key providerAccountLockKey
+			if err := rows.Scan(&key.provider, &key.alias); err != nil {
+				return pgcore.MapError(ctx, err)
+			}
+			lockKeys = append(lockKeys, key)
+		}
+		return pgcore.MapError(ctx, rows.Err())
+	}()
+	if err != nil {
+		return runnerstore.ProviderCapacityClearCounts{}, err
+	}
+	for _, key := range lockKeys {
+		if err := lockRunnerProviderSharedAccount(ctx, tx, key.provider, key.alias); err != nil {
+			return runnerstore.ProviderCapacityClearCounts{}, err
+		}
+	}
+	tag, err := tx.DB.Exec(ctx, `UPDATE runner_provider_reports p
+		SET availability='available',
+			reset_at=NULL,
+			observed_at=CASE
+				WHEN p.observed_at<=$6 AND p.observed_at+interval '2 minutes'>$6 THEN $6
+				ELSE p.observed_at
+			END
+		FROM runner_identities r
+		WHERE p.organization_id=$1 AND r.organization_id=p.organization_id AND r.runner_id=p.runner_id
+			AND r.removed_at IS NULL AND p.availability='exhausted'
+			AND ($2='' OR r.scope='organization' OR EXISTS(
+				SELECT 1 FROM token_grants g
+				WHERE g.organization_id=r.organization_id AND g.token_id=r.token_id AND g.project_id=$2
+			))
+			AND (
+				($3='' AND $4='' AND $5='')
+				OR ($3<>'' AND $4<>'' AND LOWER(p.backend)=LOWER($3) AND LOWER(p.provider)=LOWER($4))
+				OR ($5<>'' AND (LOWER(p.backend)=LOWER($5) OR LOWER(p.provider)=LOWER($5)))
+			)`, tx.Organization, projectID, filter.Backend, filter.Provider, filter.Filter, now.UTC())
+	if err != nil {
+		return runnerstore.ProviderCapacityClearCounts{}, pgcore.MapError(ctx, err)
+	}
+	return runnerstore.ProviderCapacityClearCounts{
+		Requested: requested,
+		Applied:   requested,
+		Cleared:   int(tag.RowsAffected()),
+	}, nil
 }

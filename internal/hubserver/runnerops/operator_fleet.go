@@ -33,7 +33,7 @@ func FleetTool(name string) bool {
 	if name == operatortool.Activity || name == operatortool.AnalyticsDashboard || name == operatortool.TimeSeries || name == operatortool.Reports || name == operatortool.GetUrgentRunnerUpdate || name == operatortool.MarkUrgentRunnerUpdate {
 		return true
 	}
-	return slices.Contains([]string{operatortool.UpdateApply, operatortool.GetRunnerUpdate, operatortool.InstanceHealth, operatortool.NativeCapabilities, operatortool.CreateRunnerEnrollment, operatortool.RevokeRunnerEnrollment, operatortool.RevokeRunnerIdentity, operatortool.GetRunnerRouting, operatortool.ListRunnerRouting, operatortool.UpdateRunnerRouting, operatortool.UpdateRunnerHost, operatortool.GetRunnerCapacity, operatortool.UpdateRunnerCapacity, operatortool.HostedFleet, operatortool.GitHubRequestCounts}, name)
+	return slices.Contains([]string{operatortool.UpdateApply, operatortool.GetRunnerUpdate, operatortool.InstanceHealth, operatortool.NativeCapabilities, operatortool.CreateRunnerEnrollment, operatortool.RevokeRunnerEnrollment, operatortool.RevokeRunnerIdentity, operatortool.GetRunnerRouting, operatortool.ListRunnerRouting, operatortool.UpdateRunnerRouting, operatortool.UpdateRunnerHost, operatortool.GetRunnerCapacity, operatortool.UpdateRunnerCapacity, operatortool.CapacityClear, operatortool.HostedFleet, operatortool.GitHubRequestCounts}, name)
 }
 
 func FleetRequirement(name string) operatortool.Requirement {
@@ -533,6 +533,19 @@ func (s *Service) ProposeFleetAction(ctx context.Context, name string, arguments
 		if !r.Enrollment.Valid() && !r.Enrollment.Unbound() || !runnerauth.ValidOperations(r.Enrollment.Operations) {
 			return a, operatortool.ErrInvalidArguments
 		}
+	case operatortool.CapacityClear:
+		_, normalizedScope, err := runnerfleet.ParseCapacityClearScope(r.Scope)
+		if err != nil {
+			return a, operatortool.ErrInvalidArguments
+		}
+		recovery, err := runnerfleet.NormalizeCapacityClearRecovery(r.Recovery)
+		if err != nil {
+			return a, operatortool.ErrInvalidArguments
+		}
+		a.IssueID = "capacity_clear"
+		a.Identifier = "capacity_clear"
+		a.CurrentState = normalizedScope + ":" + recovery
+		a.MaterialChange = true
 	}
 	return a, nil
 }
@@ -621,6 +634,13 @@ func (s *Service) executeCommand(ctx context.Context, a chatpkg.Action) (any, er
 		}
 		change.IdempotencyKey = a.RequestID
 		return s.deps.UpdateRunnerCapacity(ctx, scope, r.RunnerID, change)
+	case operatortool.CapacityClear:
+		return s.deps.ClearCapacityOutages(ctx, scope, runnerfleet.CapacityClearRequest{
+			ProjectID:      r.ProjectID,
+			Scope:          r.Scope,
+			Recovery:       r.Recovery,
+			IdempotencyKey: a.RequestID,
+		})
 	case operatortool.UpdateRunnerRouting:
 		var change runnerfleet.RunnerRoutingRequest
 		if operatortool.DecodeArguments(r.Change, &change) != nil {
