@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -27,6 +28,7 @@ import (
 
 type nativeSecurityAuditTestExecution struct {
 	attachmentValidatorExecution
+	mu             sync.Mutex
 	audit          *tracker.SecurityAuditReview
 	versions       int
 	workspace      func() string
@@ -36,6 +38,16 @@ type nativeSecurityAuditTestExecution struct {
 	evidence       []ValidationEvidence
 	diff           string
 	reservation    *providercapacity.Reservation
+	observedPhases []string
+}
+
+func (e *nativeSecurityAuditTestExecution) ObserveRuntime(_ context.Context, observation tracker.NativeRuntimeObservation) error {
+	e.mu.Lock()
+	if observation.Phase != "" && (len(e.observedPhases) == 0 || e.observedPhases[len(e.observedPhases)-1] != observation.Phase) {
+		e.observedPhases = append(e.observedPhases, observation.Phase)
+	}
+	e.mu.Unlock()
+	return nil
 }
 
 func (e *nativeSecurityAuditTestExecution) ProviderCapacity() *providercapacity.Reservation {
@@ -240,6 +252,22 @@ func TestNativeSecurityAuditStage(t *testing.T) {
 				approved = review != nil && review.Verdict == "pass"
 				if err == nil && (review == nil || !review.Landing || review.VersionID != "version" || execution.versions != 0) {
 					t.Fatalf("landing audit lost integration identity: %+v", review)
+				}
+				if err == nil {
+					var wantPhases []string
+					if test.large {
+						for range len(chunks.requests) {
+							wantPhases = append(wantPhases, "security_audit", "finalizing")
+						}
+						wantPhases = append(wantPhases, "merging")
+					} else if test.blocking {
+						wantPhases = []string{"security_audit", "finalizing"}
+					} else {
+						wantPhases = []string{"security_audit", "finalizing", "merging"}
+					}
+					if !reflect.DeepEqual(execution.observedPhases, wantPhases) {
+						t.Fatalf("landing audit observed phases = %v, want %v", execution.observedPhases, wantPhases)
+					}
 				}
 			} else {
 				approved, err = runner.auditNativeChange(ctx, req)

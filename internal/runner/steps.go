@@ -133,6 +133,9 @@ func (r *Runner) finalizeNativeCommit(ctx context.Context, req RunRequest, backe
 	if err != nil {
 		return "", failedStep("commit", err)
 	}
+	if err := r.observeFinalizingPhase(ctx, req); err != nil {
+		return "", err
+	}
 	receipt, err := r.sourceStep(ctx, req, backend, info, issue, "commit")
 	if err != nil {
 		return "", failedStep("commit", err)

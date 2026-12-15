@@ -38,7 +38,12 @@ func (r *Runner) audit(ctx context.Context, req SecurityAuditRequest) (SecurityA
 		defer cancel()
 	}
 	if req.usageExecution != nil {
-		defer r.startRuntimeHeartbeat(ctx, RunRequest{Execution: req.usageExecution, WorkAttemptID: req.workAttemptID, Generation: req.generation}, "validation")()
+		if err := r.observeRuntimePhase(ctx, req.usageExecution, req.workAttemptID, req.generation, "security_audit", r.now()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
+			return SecurityAuditExecution{}, err
+		} else if err != nil && r.logger != nil {
+			r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+		}
+		defer r.startRuntimeHeartbeat(ctx, RunRequest{Execution: req.usageExecution, WorkAttemptID: req.workAttemptID, Generation: req.generation})()
 	}
 	ctx, err := withNativePricing(ctx, workflow, backend, req.WorkspacePath)
 	if err != nil {
@@ -172,6 +177,12 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 		return execution, err
 	}
 
+	const auditPhase = "security_audit"
+	if obsErr := r.observeRuntimePhase(cacheCtx, req.usageExecution, req.workAttemptID, req.generation, auditPhase, r.now(), runtimeIdentity); errors.Is(obsErr, ErrExecutionAuthorityUnavailable) {
+		return execution, obsErr
+	} else if obsErr != nil && r.logger != nil {
+		r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", obsErr)
+	}
 	runResult := RunResult{FinalState: FinalStateCompleted, RuntimeIdentity: runtimeIdentity}
 	modelProvider, serviceTier, effort := agentselect.AgentTurnIdentityOptions(backendConfig)
 	if resolvedSelection.Effort != "" {
@@ -228,6 +239,17 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 		turns++
 		execution.WorkerProcess = procgroup.Identity{}
 		worker := &sessionWorkerRegistration{sessionID: sessionID, cleanupRoot: r.securityAuditRoot}
+		if index > 0 {
+			if obsErr := r.observeRuntimePhase(cacheCtx, req.usageExecution, req.workAttemptID, req.generation, auditPhase, r.now(), runResult.RuntimeIdentity); obsErr != nil {
+				if errors.Is(obsErr, ErrExecutionAuthorityUnavailable) {
+					err = fmt.Errorf("run security audit turn: %w", obsErr)
+					break
+				}
+				if r.logger != nil {
+					r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", obsErr)
+				}
+			}
+		}
 		currentTurn, cleanupScratch, turnErr := runAgentBackendTurnWithToolsUsingLimitPreservingScratch(cacheCtx, backend, AgentTurnRequest{
 			acknowledgeProcess: r.acknowledgeProviderProcess(cacheCtx, worker, auditWorkspace),
 			Workspace:          auditWorkspace,
@@ -303,6 +325,11 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 			if update.Type == AgentUpdateTokenUsage && update.Tokens.ThreadTotal == nil {
 				runResult.Tokens = addAgentTokenTotals(previousUsage, runResult.Tokens)
 			}
+			if providerUpdateIsActivity(update) {
+				if err := turnObservationError(updateCtx, r.observeRuntimePhase(updateCtx, req.usageExecution, req.workAttemptID, req.generation, auditPhase, r.now(), runResult.RuntimeIdentity)); err != nil {
+					return err
+				}
+			}
 			if req.OnUsageUpdate != nil {
 				if err := turnObservationError(updateCtx, req.OnUsageUpdate(UsageUpdate{ProviderIdentity: config.ProviderIdentity(backendConfig), DetentSessionID: sessionID, Tokens: runResult.Tokens, RuntimeIdentity: runResult.RuntimeIdentity, RateLimits: runResult.RateLimits})); err != nil {
 					return err
@@ -315,6 +342,15 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 			}
 			return nil
 		}, r.turnLimit)
+		finalizeCtx, finalizeCancel := context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
+		if obsErr := r.observeRuntimePhase(finalizeCtx, req.usageExecution, req.workAttemptID, req.generation, "finalizing", r.now(), runResult.RuntimeIdentity); obsErr != nil {
+			if errors.Is(obsErr, ErrExecutionAuthorityUnavailable) {
+				turnErr = errors.Join(turnErr, obsErr)
+			} else if r.logger != nil {
+				r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", obsErr)
+			}
+		}
+		finalizeCancel()
 		reapErr := r.reapSessionWorkerProcess(ctx, sessionID, req.Issue, workerProcessReapReason(ctx, turnErr))
 		removeAuditWorkspace = reapErr == nil
 		turnErr = errors.Join(turnErr, cleanupWorkerScratchAfterProcessReap(cleanupScratch, reapErr))

@@ -76,6 +76,11 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 	if !ok {
 		return false, errors.New("native security audit producer is unavailable")
 	}
+	if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "security_audit", r.now()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
+		return false, err
+	} else if err != nil && r.logger != nil {
+		r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+	}
 	input, err := execution.SecurityAuditVersion(ctx)
 	if err != nil || input.Version == nil {
 		return err == nil, err
@@ -103,6 +108,9 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 	}
 	requireObserved := agentselect.HasExplicitStageSelection(workflow.Config.EffectiveModelSelection(), RoleSecurityAudit)
 	if previous.Step != "" && previous.SecurityAudit != nil && agentselect.VerifyStageExecutionIdentity(RoleSecurityAudit, selection.BackendID, backendConfig.Kind, expectedModel, previous.SecurityAudit.Identity, requireObserved) == nil {
+		if err := r.observeFinalizingPhase(ctx, req); err != nil {
+			return false, failedStep("security_audit_publication", err)
+		}
 		err := execution.RecordSecurityAudit(ctx, *previous.SecurityAudit)
 		return previous.SecurityAudit.Verdict == "pass", failedStep("security_audit_publication", err)
 	}
@@ -175,8 +183,14 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 				review.Verdict = "rework"
 			}
 			binding.CompletedAt, binding.SecurityAudit = r.now(), &review
+			if err := r.observeFinalizingPhase(ctx, req); err != nil {
+				return err
+			}
 			if err := recordStep(ctx, req.Execution, binding); err != nil {
 				return err
+			}
+			if err := r.observeFinalizingPhase(ctx, req); err != nil {
+				return failedStep("security_audit_publication", err)
 			}
 			if err := execution.RecordSecurityAudit(ctx, review); err != nil {
 				return failedStep("security_audit_publication", err)
@@ -234,7 +248,7 @@ func (r *Runner) auditNativeLanding(ctx context.Context, req RunRequest, target 
 	if evidence, ok := req.Execution.(ValidationEvidenceExecution); ok {
 		publisher = evidence
 	}
-	_, err = r.Audit(ctx, SecurityAuditRequest{landing: true, usageExecution: req.Execution, Issue: issue, Snapshot: snapshot, WorkspacePath: strings.TrimSpace(files.WorkspacePath), StartedAt: r.now(), SelectorContext: req.SelectorContext, OnUsageUpdate: req.OnUsageUpdate, evidence: publisher,
+	_, err = r.Audit(ctx, SecurityAuditRequest{landing: true, usageExecution: req.Execution, workAttemptID: req.WorkAttemptID, generation: req.Generation, Issue: issue, Snapshot: snapshot, WorkspacePath: strings.TrimSpace(files.WorkspacePath), StartedAt: r.now(), SelectorContext: req.SelectorContext, OnUsageUpdate: req.OnUsageUpdate, evidence: publisher,
 		complete: func(ctx context.Context, audit SecurityAuditExecution) error {
 			if err := agentselect.VerifyStageExecutionIdentity(RoleSecurityAudit, "", "", "", audit.RuntimeIdentity, agentselect.HasExplicitStageSelection(workflow.Config.EffectiveModelSelection(), RoleSecurityAudit)); err != nil {
 				return err
@@ -252,8 +266,18 @@ func (r *Runner) auditNativeLanding(ctx context.Context, req RunRequest, target 
 			if !evaluation.Allowed {
 				result.Verdict = "rework"
 			}
+			if err := r.observeFinalizingPhase(ctx, req); err != nil {
+				return err
+			}
 			if err := execution.RecordSecurityAudit(ctx, *result); err != nil {
 				return err
+			}
+			if evaluation.Allowed {
+				if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "merging", r.now()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
+					return err
+				} else if err != nil && r.logger != nil {
+					r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+				}
 			}
 			review = result
 			return nil

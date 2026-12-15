@@ -26,7 +26,11 @@ func Merge(previous *tracker.NativeRuntimeObservation, observation tracker.Nativ
 		}
 		observation.PhasesDropped = previous.PhasesDropped
 		observation.Phases = append([]tracker.NativePhase(nil), previous.Phases...)
-		if observation.Phase == "" {
+		if previous.LandingEntered || previous.Phase == "merging" {
+			observation.LandingEntered = true
+		}
+		staleTimestamp := !observation.HeartbeatAt.IsZero() && observation.HeartbeatAt.Before(previous.HeartbeatAt)
+		if observation.Phase == "" || staleTimestamp {
 			observation.Phase = previous.Phase
 		}
 		if observation.Identity.IsZero() {
@@ -64,10 +68,23 @@ func Merge(previous *tracker.NativeRuntimeObservation, observation tracker.Nativ
 		}
 	}
 	if (previous == nil || len(observation.Phases) == 0 || observation.Phase != previous.Phase) && observation.Phase != "" && !observation.HeartbeatAt.IsZero() {
+		next := tracker.NativePhase{Name: observation.Phase, StartedAt: observation.HeartbeatAt}
 		if len(observation.Phases) < 128 {
-			observation.Phases = append(observation.Phases, tracker.NativePhase{Name: observation.Phase, StartedAt: observation.HeartbeatAt})
+			observation.Phases = append(observation.Phases, next)
 		} else {
+			copy(observation.Phases, observation.Phases[1:])
+			observation.Phases[len(observation.Phases)-1] = next
 			observation.PhasesDropped++
+		}
+	}
+	if observation.Phase == "merging" {
+		observation.LandingEntered = true
+	} else if !observation.LandingEntered {
+		for _, phase := range observation.Phases {
+			if phase.Name == "merging" {
+				observation.LandingEntered = true
+				break
+			}
 		}
 	}
 	return observation
@@ -138,6 +155,10 @@ func ActivityBoundary(previous *tracker.NativeRuntimeObservation, role string, s
 			stage = "rework"
 		case runner.RolePlan:
 			stage = "planning"
+		case runner.RoleReview:
+			stage = "review"
+		case runner.RoleSecurityAudit:
+			stage = "security_audit"
 		case runner.RoleValidator:
 			stage = "validation"
 		default:

@@ -185,7 +185,7 @@ func ValidateValidatorReviewEvidence(scope hubscope.NativeScope, change tracker.
 	}
 	validSession := current.Identity != nil && (current.Identity.Role == "code" || current.Identity.Role == "rework") && (audit || currentSession != result.SessionID)
 	if landingAudit {
-		validSession = current.Runtime != nil && current.Runtime.Phase == "merging"
+		validSession = validLandingAuditRuntime(current)
 	}
 	if current.FencingToken != request.FencingToken || !validSession || sourceSession == 0 && current.AttemptID == version.AttemptID || current.MachineID == tracker.MachineID(sourceMachine) && sourceSession == result.SessionID {
 		if audit {
@@ -221,4 +221,26 @@ func ValidateValidatorReviewEvidence(scope hubscope.NativeScope, change tracker.
 		return "", invalid("acceptance validation requires a passing implementation review before acceptance", "implementation_review")
 	}
 	return current.MachineID, nil
+}
+
+func validLandingAuditRuntime(current tracker.NativeRunData) bool {
+	if current.Runtime == nil {
+		return false
+	}
+	switch current.Runtime.Phase {
+	case "merging":
+		return true
+	case "security_audit", "finalizing":
+		if current.Runtime.LandingEntered {
+			return true
+		}
+		for _, phase := range current.Runtime.Phases {
+			if phase.Name == "merging" {
+				return true
+			}
+		}
+		return current.Identity != nil && current.Identity.Role == "merge"
+	default:
+		return false
+	}
 }

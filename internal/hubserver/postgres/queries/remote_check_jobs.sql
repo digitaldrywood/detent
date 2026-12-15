@@ -118,6 +118,9 @@ SET status = 'running',
     lease_token = sqlc.arg(lease_token)::text,
     lease_expires_at = sqlc.arg(lease_expires_at)::timestamptz,
     attempt = remote_check_jobs.attempt + 1,
+    output_summary = '',
+    output_truncated = false,
+    output_bytes = 0,
     started_at = COALESCE(remote_check_jobs.started_at, sqlc.arg(now)::timestamptz),
     updated_at = sqlc.arg(now)::timestamptz
 FROM candidate
@@ -129,6 +132,18 @@ RETURNING remote_check_jobs.*;
 -- name: RenewRemoteCheckJobLease :one
 UPDATE remote_check_jobs
 SET lease_expires_at = sqlc.arg(lease_expires_at)::timestamptz,
+    output_summary = CASE
+        WHEN sqlc.arg(output_summary)::text <> '' THEN sqlc.arg(output_summary)::text
+        ELSE output_summary
+    END,
+    output_truncated = CASE
+        WHEN sqlc.arg(output_summary)::text <> '' THEN sqlc.arg(output_truncated)::boolean
+        ELSE output_truncated
+    END,
+    output_bytes = CASE
+        WHEN sqlc.arg(output_bytes)::bigint > output_bytes THEN sqlc.arg(output_bytes)::bigint
+        ELSE output_bytes
+    END,
     updated_at = sqlc.arg(now)::timestamptz
 WHERE organization_id = $1
   AND project_id = $2

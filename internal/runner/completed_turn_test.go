@@ -217,6 +217,9 @@ type finalizingTestExecution struct {
 func (e *finalizingTestExecution) ObserveRuntime(ctx context.Context, observation tracker.NativeRuntimeObservation) error {
 	if !observation.HeartbeatAt.IsZero() {
 		e.heartbeatMu.Lock()
+		if observation.Phase == "" && len(e.heartbeats) > 0 {
+			observation.Phase = e.heartbeats[len(e.heartbeats)-1].Phase
+		}
 		e.heartbeats = append(e.heartbeats, observation)
 		e.heartbeatMu.Unlock()
 	}
@@ -1028,15 +1031,15 @@ func TestCompletedNativeTurnFinalization(t *testing.T) {
 				}
 				if !failed && !publicationFailed && test.validationDelay >= 2*finalizationHeartbeatInterval {
 					execution.heartbeatMu.Lock()
-					var implBeats int
+					var finalizingBeats int
 					for _, obs := range execution.heartbeats {
-						if obs.Phase == "implementation" {
-							implBeats++
+						if obs.Phase == "finalizing" {
+							finalizingBeats++
 						}
 					}
 					execution.heartbeatMu.Unlock()
-					if implBeats < int(test.validationDelay/finalizationHeartbeatInterval) {
-						t.Fatalf("long source validation emitted %d implementation heartbeats during %s, want at least %d", implBeats, test.validationDelay, int(test.validationDelay/finalizationHeartbeatInterval))
+					if finalizingBeats < int(test.validationDelay/finalizationHeartbeatInterval) {
+						t.Fatalf("long source validation emitted %d finalizing heartbeats during %s, want at least %d", finalizingBeats, test.validationDelay, int(test.validationDelay/finalizationHeartbeatInterval))
 					}
 				}
 				if test.validationTimeout {

@@ -120,6 +120,7 @@ type nativeExecution struct {
 	mergeResolution       bool
 	releaseDelivery       *tracker.ReleaseDeliveryStatus
 	deadlineSnapshot      atomic.Pointer[finalizationDeadlineSnapshot]
+	activeNonWaitPhase    string
 
 	workerLaunchMu      sync.Mutex
 	worker              *tracker.NativeAttemptWorker

@@ -125,6 +125,7 @@ type NativeRuntimeObservation struct {
 	HeartbeatAt        time.Time                        `json:"heartbeat_at"`
 	Phase              string                           `json:"phase"`
 	Phases             []NativePhase                    `json:"phases"`
+	LandingEntered     bool                             `json:"landing_entered,omitempty"`
 	Identity           agentidentity.Identity           `json:"identity,omitzero"`
 	Activity           *workflowmetrics.ActivityProfile `json:"activity,omitempty"`
 	Landing            *NativeLandingReceipt            `json:"landing,omitempty"`

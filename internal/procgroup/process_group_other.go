@@ -19,6 +19,10 @@ func WaitOwned(_ context.Context, cmd *exec.Cmd, _ Identity) (error, error) {
 	return Wait(cmd), nil
 }
 
+func RetireOwned(_ context.Context, _ *exec.Cmd, _ Identity) error {
+	return nil
+}
+
 func GroupID(*exec.Cmd) int {
 	return 0
 }

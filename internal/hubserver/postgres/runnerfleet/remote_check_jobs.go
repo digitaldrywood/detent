@@ -285,13 +285,16 @@ func RenewRemoteCheckJobLease(ctx context.Context, tx pgcore.Transaction, projec
 		leaseSec = defaultRemoteCheckLeaseSec
 	}
 	row, err := tx.Queries.RenewRemoteCheckJobLease(ctx, pgquery.RenewRemoteCheckJobLeaseParams{
-		OrganizationID: tx.Organization,
-		ProjectID:      project,
-		JobID:          jobID,
-		LeaseExpiresAt: now.UTC().Add(time.Duration(leaseSec) * time.Second),
-		Now:            now.UTC(),
-		RunnerID:       strings.TrimSpace(input.RunnerID),
-		LeaseToken:     strings.TrimSpace(input.LeaseToken),
+		OrganizationID:  tx.Organization,
+		ProjectID:       project,
+		JobID:           jobID,
+		LeaseExpiresAt:  now.UTC().Add(time.Duration(leaseSec) * time.Second),
+		OutputSummary:   input.OutputSummary,
+		OutputTruncated: input.OutputTruncated,
+		OutputBytes:     max(input.OutputBytes, 0),
+		Now:             now.UTC(),
+		RunnerID:        strings.TrimSpace(input.RunnerID),
+		LeaseToken:      strings.TrimSpace(input.LeaseToken),
 	})
 	if err == nil {
 		job := remoteCheckJobFromRow(row)
@@ -388,6 +391,7 @@ func remoteCheckJobFromRow(row pgquery.RemoteCheckJob) tracker.RemoteCheckJob {
 		MaxAttempts:         int(row.MaxAttempts),
 		OutputSummary:       row.OutputSummary,
 		OutputTruncated:     row.OutputTruncated,
+		OutputBytes:         row.OutputBytes,
 		ArtifactID:          row.ArtifactID,
 		RunnerOS:            row.RunnerOs,
 		RunnerArch:          row.RunnerArch,

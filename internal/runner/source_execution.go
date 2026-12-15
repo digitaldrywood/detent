@@ -131,7 +131,21 @@ func (req RunRequest) verifyPhaseAuthority(ctx context.Context) error {
 	return execution.VerifyPhaseAuthority(ctx)
 }
 
-func publishItemPhase(ctx context.Context, req RunRequest, backend workspace.Backend, info workspace.Info, issue workspace.Issue, phase, input string) error {
+type observedPhaseReceiptExecution struct {
+	PhaseReceiptExecution
+	onBeforeRecord func(context.Context) error
+}
+
+func (e observedPhaseReceiptExecution) RecordPhaseReceipt(ctx context.Context, phase, branch, head, tree, input string) error {
+	if e.onBeforeRecord != nil {
+		if err := e.onBeforeRecord(ctx); err != nil {
+			return err
+		}
+	}
+	return e.PhaseReceiptExecution.RecordPhaseReceipt(ctx, phase, branch, head, tree, input)
+}
+
+func (r *Runner) publishItemPhase(ctx context.Context, req RunRequest, backend workspace.Backend, info workspace.Info, issue workspace.Issue, phase, input string) error {
 	if !req.phaseReceipts {
 		return nil
 	}
@@ -142,14 +156,25 @@ func publishItemPhase(ctx context.Context, req RunRequest, backend workspace.Bac
 	if issue.ExpectedPhaseRemoteHead == "" && req.publishedPhaseSource != nil {
 		issue.ExpectedPhaseRemoteHead = req.publishedPhaseSource.HeadSHA
 	}
-	source, err := runworkspace.PublishPhase(ctx, execution, backend, info, issue, req.phaseContinuation, phase, input)
+	observeFinalizing := func(obsCtx context.Context) error {
+		return r.observeFinalizingPhase(obsCtx, req)
+	}
+	if _, ok := backend.(runworkspace.PhasePublisher); ok {
+		if err := observeFinalizing(ctx); err != nil {
+			return failedStep("publication", err)
+		}
+	}
+	source, err := runworkspace.PublishPhase(ctx, observedPhaseReceiptExecution{
+		PhaseReceiptExecution: execution,
+		onBeforeRecord:        observeFinalizing,
+	}, backend, info, issue, req.phaseContinuation, phase, input)
 	if req.publishedPhaseSource != nil && source.HeadSHA != "" {
 		*req.publishedPhaseSource = source
 	}
 	return failedStep("publication", err)
 }
 
-func publishReviewedPhase(ctx context.Context, req RunRequest, phase string, version *tracker.ChangeVersion) error {
+func (r *Runner) publishReviewedPhase(ctx context.Context, req RunRequest, phase string, version *tracker.ChangeVersion) error {
 	source := req.retainedReview
 	if source == nil || !completedSourceDisposition(source.message) {
 		return nil
@@ -158,7 +183,7 @@ func publishReviewedPhase(ctx context.Context, req RunRequest, phase string, ver
 	if version != nil {
 		identity = version.ID
 	}
-	return publishItemPhase(ctx, req, source.backend, source.info, source.issue, phase, identity)
+	return r.publishItemPhase(ctx, req, source.backend, source.info, source.issue, phase, identity)
 }
 
 func supportsResumeReviewWorkspace(backend workspace.Backend) bool {

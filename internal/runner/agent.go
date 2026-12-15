@@ -1144,6 +1144,18 @@ func (r *Runner) runAgentTurn(
 	usage := runobserve.NewSessionTokenUsageWithBaseline(!agentResumeEmpty(providerResume), runRequest.resumedThreadBaseline)
 	usageReport := &turnUsageReporter{startedAt: r.now(), sourceID: sessionUsageSourceID(detentSessionID, runRequest.sessionUsageTurn)}
 	activityProfile := runRequest.activityProfile
+	if runRequest.sessionUsageTurn > 1 {
+		phase := nativeRuntimePhase(runRequest)
+		runRequest.activityProfile.SetRuntimePhase(phase)
+		if err := r.observeRuntimePhase(ctx, runRequest.Execution, runRequest.WorkAttemptID, runRequest.Generation, phase, r.now(), result.RuntimeIdentity); err != nil {
+			if errors.Is(err, ErrExecutionAuthorityUnavailable) {
+				return agentTurnExecution{result: result, err: err}
+			}
+			if r.logger != nil {
+				r.logger.Warn("native runtime observation unavailable", "issue_id", runRequest.Issue.ID, "error", err)
+			}
+		}
+	}
 	stopCompute := r.meterCompute(runRequest.WorkerHost)
 	worker := &sessionWorkerRegistration{sessionID: detentSessionID, cleanupRoot: info.Path}
 	turnRequest.acknowledgeProcess = r.acknowledgeProviderProcess(ctx, worker, "")
@@ -1258,7 +1270,7 @@ func (r *Runner) runAgentTurn(
 		activity := providerUpdateIsActivity(update)
 		if observe != nil && activity {
 			if runtime, ok := runRequest.Execution.(RuntimeExecution); ok {
-				observation := tracker.NativeRuntimeObservation{LocalAttemptID: runRequest.WorkAttemptID, Generation: runRequest.Generation, HeartbeatAt: eventAt, Identity: result.RuntimeIdentity}
+				observation := tracker.NativeRuntimeObservation{LocalAttemptID: runRequest.WorkAttemptID, Generation: runRequest.Generation, Phase: nativeRuntimePhase(runRequest), HeartbeatAt: eventAt, Identity: result.RuntimeIdentity}
 				observe(func(ctx context.Context) error { return runtime.ObserveRuntime(ctx, observation) })
 			}
 			activity = false
@@ -1288,6 +1300,18 @@ func (r *Runner) runAgentTurn(
 		turnResult.SessionID = providerResume.SessionID
 	}
 	result.Compute = stopCompute()
+	if _, ok := runRequest.Execution.(RuntimeExecution); ok {
+		runRequest.activityProfile.SetRuntimePhase("")
+		handoffCtx, handoffCancel := context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
+		if obsErr := r.observeRuntimePhase(handoffCtx, runRequest.Execution, runRequest.WorkAttemptID, runRequest.Generation, "finalizing", r.now(), result.RuntimeIdentity); obsErr != nil {
+			if errors.Is(obsErr, ErrExecutionAuthorityUnavailable) {
+				turnErr = errors.Join(turnErr, obsErr)
+			} else if r.logger != nil {
+				r.logger.Warn("native runtime observation unavailable", "issue_id", runRequest.Issue.ID, "error", obsErr)
+			}
+		}
+		handoffCancel()
+	}
 	finishConversationTurn(conversation, ctx, turnResult, turnErr)
 	workerReapErr := r.reapSessionWorkerProcessWithWorkspace(
 		ctx,
@@ -2690,7 +2714,7 @@ func (s *runnerRun) executeNativeLanding(ctx context.Context) (RunResult, error)
 	s.afterRunPending = false
 	result, err := s.r.landNativeChange(ctx, s.req, s.landing, s.runWorkspace, s.info, s.workspaceIssue, s.workerGitHub, &s.landingTarget)
 	if err == nil && result.NativeLanding != nil && result.NativeLanding.Landed {
-		err = publishItemPhase(ctx, s.req, s.runWorkspace, s.info, s.workspaceIssue, "merge", s.landingTarget.VersionID)
+		err = s.r.publishItemPhase(ctx, s.req, s.runWorkspace, s.info, s.workspaceIssue, "merge", s.landingTarget.VersionID)
 	}
 	if err == nil && ctx.Err() == nil && executionCancellation(s.req) == nil {
 		err = s.r.recordRound(ctx, s.req, s.runWorkspace, s.info, s.workspaceIssue, "merge", "", result, nil)
@@ -2712,7 +2736,7 @@ func (s *runnerRun) executeNativeLanding(ctx context.Context) (RunResult, error)
 		if s.req.phaseContinuation != nil && s.info.PublicationBranch != "" {
 			publication := s.req
 			publication.phaseReceipts = true
-			if publishErr := publishItemPhase(ctx, publication, s.runWorkspace, s.info, s.workspaceIssue, "implement", ""); publishErr != nil {
+			if publishErr := s.r.publishItemPhase(ctx, publication, s.runWorkspace, s.info, s.workspaceIssue, "implement", ""); publishErr != nil {
 				return result, errors.Join(err, publishErr)
 			}
 		} else if source, ok := s.req.Execution.(ChangeSourceExecution); ok {
@@ -3680,6 +3704,7 @@ func (s *runnerRun) runWithCheckpoint(_ context.Context, sessionCtx context.Cont
 
 func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context, cancelSession context.CancelFunc) (RunResult, error) {
 	for {
+		s.req.activityProfile.SetRuntimePhase(nativeRuntimePhase(s.req))
 		execution := s.runWithCheckpoint(ctx, sessionCtx, s.turnRequest, s.req, s.runtimeIdentity)
 		if retirementErr := errors.Join(execution.err, execution.cleanupErr); StopProviderSupervision(s.req.Execution, retirementErr) {
 			s.afterRunPending = false
@@ -4052,6 +4077,7 @@ func (s *runnerRun) observeResumeFallback(ctx context.Context, verifyErr error) 
 }
 
 func (s *runnerRun) handleInSessionReview(sessionCtx context.Context, afterRunCtx context.Context, execution *agentTurnExecution, result *RunResult) (bool, error) {
+	s.req.activityProfile.SetRuntimePhase("")
 	feedback, reviewErr := s.req.reviewSource(afterRunCtx, result, s.req.retainedReview)
 	turnErr := reviewErr
 	change := result.NativeChange
@@ -4938,11 +4964,13 @@ func budgetRefusalFromDecision(issue connector.Issue, refusal budget.Refusal) *B
 
 func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValue gate.ValidatorResult, returnErr error) {
 	role := RoleValidator
+	runtimePhase := "validation"
 	if req.implementationReview {
 		if req.NativeVersion == nil {
 			return gate.ValidatorResult{}, errors.New("independent native review requires an immutable version")
 		}
 		role = RoleReview
+		runtimePhase = "review"
 	}
 	release := r.keepAwake(ctx)
 	defer release()
@@ -5068,6 +5096,11 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 				return receipt.Command == configured.Run && (req.retainedReview != nil && req.retainedReview.validation != nil &&
 					req.retainedReview.validation.ReceiptID != "" && receipt.ReceiptID == req.retainedReview.validation.ReceiptID || commands.canReuse(ctx, receipt))
 			}) {
+				if err := r.observeRuntimePhase(ctx, req.usageExecution, req.workAttemptID, req.generation, runtimePhase, r.now()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
+					return gate.ValidatorResult{}, err
+				} else if err != nil && r.logger != nil {
+					r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+				}
 				if _, err := commands.execute(ctx, configured.Run, true); err != nil {
 					return gate.ValidatorResult{}, err
 				}
@@ -5167,7 +5200,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		return gate.ValidatorResult{}, err
 	}
 	runReq.StartedAt = startedAt
-	activityProfile := r.startActivityProfile(ctx, runReq, sessionID, info.Path, workflow, "validation")
+	activityProfile := r.startActivityProfile(ctx, runReq, sessionID, info.Path, workflow, runtimePhase)
 	defer activityProfile.Finish()
 	sessionDuration := durationFromMillis(workflow.Config.Agent.MaxSessionDurationMS)
 	sessionCtx, cancelSession := r.sessionLimit(
@@ -5191,6 +5224,11 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	progress.apply(AgentUpdate{Type: AgentUpdateRuntimeIdentity, RuntimeIdentity: runtimeIdentity}, eventAt)
 	if err := r.publishRunUpdate(sessionCtx, runReq, info, workspaceIssue, progress, runResult, eventAt, runStartedAt, sessionID, false, false); err != nil {
 		return gate.ValidatorResult{}, err
+	}
+	if err := r.observeRuntimePhase(sessionCtx, req.usageExecution, req.workAttemptID, req.generation, runtimePhase, eventAt, runtimeIdentity); errors.Is(err, ErrExecutionAuthorityUnavailable) {
+		return gate.ValidatorResult{}, err
+	} else if err != nil && r.logger != nil {
+		r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
 	}
 	var output strings.Builder
 	usage := runobserve.NewSessionTokenUsage(false)
@@ -5313,6 +5351,11 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		if err := turnObservationError(updateCtx, r.publishRunUpdate(updateCtx, runReq, info, workspaceIssue, progress, runResult, eventAt, runStartedAt, sessionID, providerUpdateIsActivity(update), isCompletedAgentTurn(update))); err != nil {
 			return err
 		}
+		if providerUpdateIsActivity(update) {
+			if err := turnObservationError(updateCtx, r.observeRuntimePhase(updateCtx, req.usageExecution, req.workAttemptID, req.generation, runtimePhase, eventAt, runResult.RuntimeIdentity)); err != nil {
+				return err
+			}
+		}
 		if err := r.enforceSessionTokenCeiling(workflow.Config.Agent, req.Issue, update); err != nil {
 			return err
 		}
@@ -5324,6 +5367,13 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	runResult.Compute = stopCompute()
 	runResult.ReportedCostMicros, runResult.CostSource = turnResult.ReportedCostMicros, turnResult.CostSource
 	usageCtx, usageCancel := context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
+	if err := r.observeRuntimePhase(usageCtx, req.usageExecution, req.workAttemptID, req.generation, "finalizing", r.now(), runResult.RuntimeIdentity); err != nil {
+		if errors.Is(err, ErrExecutionAuthorityUnavailable) {
+			turnErr = errors.Join(turnErr, err)
+		} else if r.logger != nil {
+			r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+		}
+	}
 	turnErr = errors.Join(turnErr, usageReport.report(usageCtx, req.usageExecution, runResult, sessionModel, backendConfig.Kind, r.usagePricerForContext(ctx), true))
 	usageCancel()
 	workerReapErr := r.reapSessionWorkerProcessWithWorkspace(
@@ -5511,6 +5561,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 			return gate.ValidatorResult{}, errors.New("native validation session is unavailable")
 		}
 		finalization = r.sessionFinalization(ctx, sessionID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0)
+		activityProfile.SetRuntimePhase("")
 		return req.complete(ctx, validation, finalization)
 	}
 	return validation, nil

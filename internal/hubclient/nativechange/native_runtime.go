@@ -171,8 +171,14 @@ func (e *nativeExecution) coalesceBufferedObservation() (bool, error) {
 }
 
 func (e *nativeExecution) runtimeHeartbeatDue(observation *tracker.NativeRuntimeObservation) bool {
-	return observation != nil && observation.HeartbeatAt.After(e.runtimePublishedAt) &&
-		observation.HeartbeatAt.Sub(e.runtimePublishedAt) >= e.scheduler.leaseTTL/3
+	if observation == nil || !observation.HeartbeatAt.After(e.runtimePublishedAt) {
+		return false
+	}
+	interval := e.scheduler.leaseTTL / 3
+	if observation.HeartbeatAt.Sub(e.runtimePublishedAt) >= interval {
+		return true
+	}
+	return e.scheduler.now != nil && e.scheduler.now().Sub(e.runtimePublishedAt) >= interval
 }
 
 func (e *nativeExecution) activityBoundary(at time.Time, outcome string) {
