@@ -65,7 +65,7 @@ func prepareRunnerCheckout(ctx context.Context, selected globalconfig.Project, c
 
 func prepareRunnerCheckoutWithClone(ctx context.Context, selected globalconfig.Project, cloneURL string, clone func(context.Context, string, string) error) (resultErr error) {
 	if _, err := os.Stat(filepath.Join(selected.Workdir, ".git")); err == nil {
-		return nil
+		return tightenPrivateDetentTree(filepath.Join(selected.Workdir, ".detent"), "")
 	}
 	empty := false
 	if _, err := os.Lstat(selected.Workdir); err == nil {
@@ -101,7 +101,7 @@ func prepareRunnerCheckoutWithClone(ctx context.Context, selected globalconfig.P
 	if err := os.Rename(staging, selected.Workdir); err != nil {
 		return fmt.Errorf("install project checkout without overwriting existing files: %w", err)
 	}
-	return nil
+	return tightenPrivateDetentTree(filepath.Join(selected.Workdir, ".detent"), "")
 }
 
 func cloneRunnerRepository(ctx context.Context, cloneURL, staging string) error {

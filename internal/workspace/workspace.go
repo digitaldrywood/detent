@@ -2705,6 +2705,9 @@ func prepareRoot(path string) (string, error) {
 	if err := os.MkdirAll(expanded, 0o700); err != nil {
 		return "", fmt.Errorf("create workspace root: %w", err)
 	}
+	if err := tightenDetentWorkspaceRoot(expanded); err != nil {
+		return "", err
+	}
 	return canonicalExistingPath(expanded)
 }
 

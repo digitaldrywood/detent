@@ -401,10 +401,17 @@ func projectCheckWorkerLoop(scheduling any, projectID, repository, projectWorkdi
 	if baseRoot == "" {
 		return nil, nil
 	}
-	checkRoot := filepath.Join(baseRoot, ".detent", "remote-check")
+	detentRoot := filepath.Join(baseRoot, ".detent")
+	checkRoot := filepath.Join(detentRoot, "remote-check")
 	if err := os.MkdirAll(checkRoot, 0o700); err != nil {
 		if logger != nil {
 			logger.Warn("failed to prepare private remote check root", "project_id", projectID, "error", err)
+		}
+		return nil, nil
+	}
+	if err := tightenPrivateDetentTree(detentRoot, "remote-check"); err != nil {
+		if logger != nil {
+			logger.Warn("failed to tighten private remote check root", "project_id", projectID, "error", err)
 		}
 		return nil, nil
 	}
