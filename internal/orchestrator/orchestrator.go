@@ -366,11 +366,15 @@ type Orchestrator struct {
 	refreshProgress         atomic.Pointer[telemetry.RefreshProgress]
 	tickWatchdog            *runtimehealth.TickWatchdog
 
-	workspaceCleanupResults   chan workspaceCleanupResult
-	workspaceCleanupCancel    context.CancelFunc
-	workspaceCleanupWG        sync.WaitGroup
-	workspaceCleanupRemaining *int
-	workspaceCleanupLocal     bool
+	workspaceCleanupResults      chan workspaceCleanupResult
+	workspaceCleanupCancel       context.CancelFunc
+	workspaceCleanupWG           sync.WaitGroup
+	workspaceCleanupRemaining    *int
+	workspaceCleanupLocal        bool
+	workspaceCleanupParentErr    func() error
+	workspaceCleanupStageBase    func() context.Context
+	workspaceCleanupPassDeadline time.Time
+	workspaceCleanupWithTimeout  func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 }
 
 type runtimeState struct {

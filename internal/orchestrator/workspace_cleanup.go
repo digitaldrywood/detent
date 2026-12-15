@@ -40,41 +40,91 @@ func (o *Orchestrator) startWorkspaceCleanupPass(ctx context.Context, state *Sta
 	if o.quarantineWarnings == nil {
 		o.quarantineWarnings = make(map[string]struct{})
 	}
-	worker := &Orchestrator{cfg: o.cfg, connector: o.connector, reaper: o.reaper, workAttempts: o.workAttempts, logger: o.logger, trimHostCache: o.trimHostCache, quarantineWarnings: o.quarantineWarnings}
+	worker := &Orchestrator{
+		cfg:                         o.cfg,
+		connector:                   o.connector,
+		reaper:                      o.reaper,
+		workAttempts:                o.workAttempts,
+		logger:                      o.logger,
+		trimHostCache:               o.trimHostCache,
+		quarantineWarnings:          o.quarantineWarnings,
+		now:                         o.now,
+		workspaceCleanupWithTimeout: o.workspaceCleanupWithTimeout,
+	}
 	remaining := workspaceCleanupBatchSize
 	worker.workspaceCleanupRemaining = &remaining
 	budget := o.cfg.PollInterval
 	if budget <= 0 {
 		budget = defaultPollInterval
 	}
-	cleanupCtx, cancel := context.WithTimeout(ctx, budget)
+	baseCtx, cancelBase := context.WithCancel(ctx)
 	restScope := &connector.RESTScope{ProjectID: o.cfg.Project.ID, Name: "async_workspace_cleanup"}
-	cleanupCtx = connector.WithRESTScope(cleanupCtx, restScope)
-	cleanupCtx = connector.WithRESTFanoutBudget(cleanupCtx, "workspace_cleanup")
-	cleanupCtx = workspace.WithCleanupBatch(cleanupCtx, workspaceCleanupBatchSize)
-	o.workspaceCleanupCancel = cancel
+	baseCtx = connector.WithRESTScope(baseCtx, restScope)
+	baseCtx = connector.WithRESTFanoutBudget(baseCtx, "workspace_cleanup")
+	worker.workspaceCleanupPassDeadline = worker.clockNow().Add(budget)
+	var cleanupCtx context.Context
+	var cancelPass context.CancelFunc
+	passExhausted := func() bool {
+		return worker.workspaceCleanupPassExhausted(cleanupCtx)
+	}
+	baseCtx = workspace.WithCleanupBatchBudget(baseCtx, workspaceCleanupBatchSize, passExhausted)
+	baseCtx = workspace.WithProcessScanTimeout(baseCtx, worker.workspaceCleanupTimeoutContext)
+	worker.workspaceCleanupParentErr = baseCtx.Err
+	worker.workspaceCleanupStageBase = func() context.Context { return baseCtx }
+	cleanupCtx, cancelPass = worker.workspaceCleanupTimeoutContext(baseCtx, budget)
+	o.workspaceCleanupCancel = cancelBase
 	o.workspaceCleanupWG.Add(1)
 	go func() {
 		defer o.workspaceCleanupWG.Done()
+		defer cancelPass()
 		defer connector.LogRESTScope(o.logger, restScope)
 		if maintainer, ok := worker.workAttempts.(store.RuntimeHistoryMaintainer); ok {
 			if err := maintainer.PruneRuntimeHistory(cleanupCtx, now); err != nil {
 				worker.logger.Warn("store history retention failed", "error", err)
 			}
 		}
-		if worker.trimHostCache != nil {
+		if worker.trimHostCache != nil && !worker.workspaceCleanupPassExhausted(cleanupCtx) {
 			if err := worker.trimHostCache(cleanupCtx, worker.cfg.HostCache, now); err != nil {
 				worker.logger.Warn("trim host Go cache", "error", err)
 			}
 		}
-		if cleanupCtx.Err() == nil {
+		if !worker.workspaceCleanupPassExhausted(cleanupCtx) {
 			worker.reapWorkspacesIfDue(cleanupCtx, &after, now)
 		}
-		if cleanupCtx.Err() == nil {
+		if !worker.workspaceCleanupPassExhausted(cleanupCtx) {
 			worker.reapDueWorkspacesAfterRefresh(cleanupCtx, &after, now)
 		}
 		o.workspaceCleanupResults <- workspaceCleanupResult{before: before, after: after}
 	}()
+}
+
+func (o *Orchestrator) workspaceCleanupTimeoutContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if o.workspaceCleanupWithTimeout != nil {
+		return o.workspaceCleanupWithTimeout(parent, timeout)
+	}
+	return context.WithTimeout(parent, timeout)
+}
+
+func (o *Orchestrator) workspaceCleanupPassExhausted(passCtx context.Context) bool {
+	if passCtx != nil && passCtx.Err() != nil {
+		return true
+	}
+	return !o.workspaceCleanupPassDeadline.IsZero() && !o.clockNow().Before(o.workspaceCleanupPassDeadline)
+}
+
+const workspaceCleanupStageTimeoutMultiplier = 3
+
+func (o *Orchestrator) workspaceCleanupStageContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	parent := ctx
+	if o.workspaceCleanupStageBase != nil {
+		parent = o.workspaceCleanupStageBase()
+	}
+	stageBudget := max(o.cfg.PollInterval, workspaceCleanupStageTimeoutMultiplier*workspace.MinimumProcessScanTimeout)
+	return o.workspaceCleanupTimeoutContext(parent, stageBudget)
+}
+
+func (o *Orchestrator) workspaceCleanupParentCancelled() bool {
+	return o.workspaceCleanupParentErr != nil && o.workspaceCleanupParentErr() != nil
 }
 
 func (o *Orchestrator) reclaimWorkspaceStorage(ctx context.Context, state *State, now time.Time) {

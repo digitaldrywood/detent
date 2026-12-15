@@ -246,6 +246,9 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 		recordError(err)
 		if err == nil {
 			for _, record := range records {
+				if cleanupBatchExhausted(ctx) {
+					break
+				}
 				since, ok := completed[record.IssueID]
 				if !ok || since.IsZero() || request.Now.Before(since.Add(time.Hour)) {
 					continue
@@ -265,7 +268,9 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 	}
 	recordError(l.sweepQuarantine(ctx, root, request.Now, &totals.Quarantine))
 	recordError(sweepHookLogs(root, request.Now, &totals.HookLogs))
-	recordError(l.sweepAttempts(ctx, root, request, &totals.Attempts))
+	if !cleanupBatchExhausted(ctx) {
+		recordError(l.sweepAttempts(ctx, root, request, &totals.Attempts))
+	}
 	if attemptScoped {
 		execScans := (maxAttemptRetentionScans - maxAttemptRetentionScans/2) + checkoutScans
 		execStopped, execCursorAfter, execErr := l.sweepAttemptExecutionDirs(ctx, root, execCandidates, checkoutCountByScope, activeAttemptScopes, execCursorBefore, &execScans, &totals.Attempts)
@@ -948,6 +953,9 @@ func (l *LocalGit) sweepQuarantine(ctx context.Context, root *os.Root, now time.
 	})
 	var failures []error
 	for i, candidate := range candidates {
+		if cleanupBatchExhausted(ctx) {
+			break
+		}
 		if i < 5 && now.Before(candidate.at.Add(3*24*time.Hour)) {
 			continue
 		}
@@ -1090,6 +1098,9 @@ func (l *LocalGit) sweepScratchParents(ctx context.Context, root *os.Root, base 
 			continue
 		}
 		for _, attempt := range attempts {
+			if cleanupBatchExhausted(ctx) {
+				break
+			}
 			if !attempt.IsDir() || !strings.HasPrefix(attempt.Name(), "attempt-") {
 				continue
 			}

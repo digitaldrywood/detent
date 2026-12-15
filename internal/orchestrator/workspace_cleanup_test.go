@@ -11,11 +11,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/connector"
+	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/store"
+	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
@@ -320,6 +323,366 @@ func TestWorkspaceCleanupMaintainsHistoryBetweenWorkspaceSweeps(t *testing.T) {
 				default:
 					t.Fatal("cleanup owner skipped store retention")
 				}
+			}
+		})
+	}
+}
+
+type testCleanupClock struct {
+	mu       sync.Mutex
+	now      time.Time
+	contexts []*testClockedDeadlineContext
+}
+
+func newTestCleanupClock(start time.Time) *testCleanupClock {
+	return &testCleanupClock{now: start}
+}
+
+func (c *testCleanupClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *testCleanupClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	now := c.now
+	var expired []*testClockedDeadlineContext
+	for _, ctx := range c.contexts {
+		if !now.Before(ctx.deadline) {
+			expired = append(expired, ctx)
+		}
+	}
+	c.mu.Unlock()
+	for _, ctx := range expired {
+		ctx.finish(context.DeadlineExceeded)
+	}
+}
+
+func (c *testCleanupClock) WithTimeout(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	c.mu.Lock()
+	deadline := c.now.Add(timeout)
+	alreadyExpired := !c.now.Before(deadline)
+	ctx := &testClockedDeadlineContext{
+		Context:  parent,
+		deadline: deadline,
+		done:     make(chan struct{}),
+	}
+	c.contexts = append(c.contexts, ctx)
+	c.mu.Unlock()
+
+	if err := parent.Err(); err != nil {
+		ctx.finish(err)
+	} else if alreadyExpired {
+		ctx.finish(context.DeadlineExceeded)
+	}
+	stopParent := context.AfterFunc(parent, func() {
+		ctx.finish(parent.Err())
+	})
+	cancel := func() {
+		stopParent()
+		ctx.finish(context.Canceled)
+	}
+	return ctx, cancel
+}
+
+type testClockedDeadlineContext struct {
+	context.Context
+	deadline time.Time
+	mu       sync.Mutex
+	done     chan struct{}
+	closed   bool
+	err      error
+}
+
+func (c *testClockedDeadlineContext) Deadline() (time.Time, bool) {
+	if parentDeadline, ok := c.Context.Deadline(); ok && parentDeadline.Before(c.deadline) {
+		return parentDeadline, true
+	}
+	return c.deadline, true
+}
+
+func (c *testClockedDeadlineContext) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *testClockedDeadlineContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func (c *testClockedDeadlineContext) finish(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	c.err = err
+	c.closed = true
+	close(c.done)
+}
+
+type testCleanupDiagnosticError struct {
+	path string
+	err  error
+}
+
+func (e testCleanupDiagnosticError) Error() string         { return e.err.Error() }
+func (e testCleanupDiagnosticError) Unwrap() error         { return e.err }
+func (e testCleanupDiagnosticError) WorkspacePath() string { return e.path }
+func (e testCleanupDiagnosticError) Remediation() string   { return "retry cleanup" }
+
+type stageBudgetTestReaper struct {
+	reap      func(context.Context, connector.Issue) (WorkspaceReapResult, error)
+	reconcile func(context.Context, []connector.Issue) (WorkspaceReconcileResult, error)
+}
+
+func (r *stageBudgetTestReaper) ReapWorkspace(ctx context.Context, issue connector.Issue) (WorkspaceReapResult, error) {
+	if r.reap != nil {
+		return r.reap(ctx, issue)
+	}
+	return WorkspaceReapResult{}, nil
+}
+
+func (r *stageBudgetTestReaper) ReconcileWorkspaces(ctx context.Context, active []connector.Issue) (WorkspaceReconcileResult, error) {
+	if r.reconcile != nil {
+		return r.reconcile(ctx, active)
+	}
+	return WorkspaceReconcileResult{}, nil
+}
+
+func TestWorkspaceCleanupScanStageBudget(t *testing.T) {
+	const (
+		pollBudget = 10 * time.Second
+		stalled    = "/workspaces/stalled"
+	)
+	tests := []struct {
+		name               string
+		stage              string
+		priorElapsed       time.Duration
+		scanStageDurations []time.Duration
+		cancelParentInScan bool
+		wantScanCalls      int
+		wantScanErr        error
+		wantFailureCount   int
+		wantLastCleanupSet bool
+	}{
+		{
+			name:               "reconcile multi-stage scans succeed after earlier step consumes most of pass budget",
+			stage:              "reconcile",
+			priorElapsed:       9500 * time.Millisecond,
+			scanStageDurations: []time.Duration{20 * time.Second, 20 * time.Second},
+			wantScanCalls:      2,
+			wantFailureCount:   0,
+			wantLastCleanupSet: true,
+		},
+		{
+			name:               "reap multi-stage scans succeed after earlier step consumes most of pass budget",
+			stage:              "reap",
+			priorElapsed:       9500 * time.Millisecond,
+			scanStageDurations: []time.Duration{20 * time.Second, 20 * time.Second},
+			wantScanCalls:      2,
+			wantFailureCount:   0,
+			wantLastCleanupSet: false,
+		},
+		{
+			name:               "exhausted pass defers reconcile without recording failure",
+			stage:              "reconcile",
+			priorElapsed:       pollBudget,
+			wantScanCalls:      0,
+			wantFailureCount:   0,
+			wantLastCleanupSet: false,
+		},
+		{
+			name:               "exhausted pass defers reap without recording failure",
+			stage:              "reap",
+			priorElapsed:       pollBudget,
+			wantScanCalls:      0,
+			wantFailureCount:   0,
+			wantLastCleanupSet: false,
+		},
+		{
+			name:               "reconcile exceeding its own stage budget records failure",
+			stage:              "reconcile",
+			priorElapsed:       9500 * time.Millisecond,
+			scanStageDurations: []time.Duration{workspace.MinimumProcessScanTimeout},
+			wantScanCalls:      1,
+			wantScanErr:        context.DeadlineExceeded,
+			wantFailureCount:   1,
+			wantLastCleanupSet: false,
+		},
+		{
+			name:               "reap exceeding its own stage budget records failure",
+			stage:              "reap",
+			priorElapsed:       9500 * time.Millisecond,
+			scanStageDurations: []time.Duration{workspace.MinimumProcessScanTimeout},
+			wantScanCalls:      1,
+			wantScanErr:        context.DeadlineExceeded,
+			wantFailureCount:   1,
+			wantLastCleanupSet: false,
+		},
+		{
+			name:               "parent cancellation stops reconcile scan without failure",
+			stage:              "reconcile",
+			priorElapsed:       9500 * time.Millisecond,
+			scanStageDurations: []time.Duration{time.Second},
+			cancelParentInScan: true,
+			wantScanCalls:      1,
+			wantScanErr:        context.Canceled,
+			wantFailureCount:   0,
+			wantLastCleanupSet: false,
+		},
+		{
+			name:               "parent cancellation stops reap scan without failure",
+			stage:              "reap",
+			priorElapsed:       9500 * time.Millisecond,
+			scanStageDurations: []time.Duration{time.Second},
+			cancelParentInScan: true,
+			wantScanCalls:      1,
+			wantScanErr:        context.Canceled,
+			wantFailureCount:   0,
+			wantLastCleanupSet: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			start := time.Date(2026, 12, 15, 3, 0, 0, 0, time.UTC)
+			clock := newTestCleanupClock(start)
+			cfg := normalizeConfig(Config{
+				PollInterval:                  pollBudget,
+				TerminalStates:                []string{"Done"},
+				WorkspaceCleanupSweepInterval: time.Hour,
+			})
+			issue := connector.Issue{ID: "wi_done", Identifier: "owner/repository#1", State: "Done", Closed: true}
+			tracker := &runningStateConnector{}
+			if tt.stage == "reap" {
+				tracker.issuesByState = []connector.Issue{issue}
+			}
+
+			parentCtx, cancelParent := context.WithCancel(t.Context())
+			defer cancelParent()
+
+			scanStarted := make(chan struct{}, 1)
+			var (
+				scanMu    sync.Mutex
+				scanCalls int
+				scanErr   error
+			)
+			runScan := func(ctx context.Context) error {
+				stageStart := clock.Now()
+				stageDeadline, hasStageDeadline := ctx.Deadline()
+				if !hasStageDeadline {
+					t.Errorf("cleanup stage context missing outer deadline")
+				} else if got := stageDeadline.Sub(stageStart); got < workspaceCleanupStageTimeoutMultiplier*workspace.MinimumProcessScanTimeout {
+					t.Errorf("cleanup stage outer budget = %v, want at least %v", got, workspaceCleanupStageTimeoutMultiplier*workspace.MinimumProcessScanTimeout)
+				}
+				for _, stageDuration := range tt.scanStageDurations {
+					scanStart := clock.Now()
+					scanCtx, cancelScan := workspace.ProcessScanTimeoutContext(ctx, workspace.MinimumProcessScanTimeout)
+					deadline, ok := scanCtx.Deadline()
+					if !ok {
+						t.Errorf("scan context missing deadline")
+					} else if got := deadline.Sub(scanStart); got < workspace.MinimumProcessScanTimeout {
+						t.Errorf("scan stage budget = %v, want at least %v", got, workspace.MinimumProcessScanTimeout)
+					}
+					if err := scanCtx.Err(); err != nil {
+						t.Errorf("scan started with already-cancelled context: %v", err)
+					}
+					scanMu.Lock()
+					scanCalls++
+					scanMu.Unlock()
+
+					if tt.cancelParentInScan {
+						scanStarted <- struct{}{}
+						<-scanCtx.Done()
+						err := scanCtx.Err()
+						cancelScan()
+						scanMu.Lock()
+						scanErr = err
+						scanMu.Unlock()
+						return err
+					}
+					clock.Advance(stageDuration)
+					err := scanCtx.Err()
+					cancelScan()
+					if err != nil {
+						scanMu.Lock()
+						scanErr = err
+						scanMu.Unlock()
+						return err
+					}
+				}
+				return nil
+			}
+
+			reaper := &stageBudgetTestReaper{}
+			if tt.stage == "reap" {
+				reaper.reap = func(ctx context.Context, _ connector.Issue) (WorkspaceReapResult, error) {
+					if err := runScan(ctx); err != nil {
+						return WorkspaceReapResult{}, testCleanupDiagnosticError{path: stalled, err: err}
+					}
+					return WorkspaceReapResult{Path: stalled}, nil
+				}
+			} else {
+				reaper.reconcile = func(ctx context.Context, _ []connector.Issue) (WorkspaceReconcileResult, error) {
+					if err := runScan(ctx); err != nil {
+						return WorkspaceReconcileResult{
+							Failures: []runpkg.WorkspaceCleanupFailure{{Path: stalled, Error: err.Error()}},
+						}, err
+					}
+					return WorkspaceReconcileResult{Removed: 1, CompletedPaths: []string{stalled}}, nil
+				}
+			}
+
+			o := &Orchestrator{
+				cfg:       cfg,
+				connector: tracker,
+				reaper:    reaper,
+				logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+				now:       clock.Now,
+				trimHostCache: func(ctx context.Context, _ toolcache.Policy, _ time.Time) error {
+					clock.Advance(tt.priorElapsed)
+					return ctx.Err()
+				},
+				workspaceCleanupWithTimeout: clock.WithTimeout,
+			}
+			state := newState(cfg)
+			o.startWorkspaceCleanup(parentCtx, &state, start)
+			if tt.cancelParentInScan {
+				<-scanStarted
+				cancelParent()
+			}
+			finishTestWorkspaceCleanup(t, o, &state)
+
+			scanMu.Lock()
+			gotCalls := scanCalls
+			gotErr := scanErr
+			scanMu.Unlock()
+
+			if gotCalls != tt.wantScanCalls {
+				t.Fatalf("scan calls = %d, want %d", gotCalls, tt.wantScanCalls)
+			}
+			if !errors.Is(gotErr, tt.wantScanErr) {
+				t.Fatalf("scan err = %v, want %v", gotErr, tt.wantScanErr)
+			}
+			if len(state.CleanupFailures) != tt.wantFailureCount {
+				t.Fatalf("CleanupFailures = %+v, want count %d", state.CleanupFailures, tt.wantFailureCount)
+			}
+			if tt.wantFailureCount > 0 {
+				if state.CleanupFailureAt.IsZero() {
+					t.Fatal("CleanupFailureAt is zero, want recorded timestamp")
+				}
+				if !strings.Contains(state.CleanupFailures[stalled], context.DeadlineExceeded.Error()) {
+					t.Fatalf("CleanupFailures[%q] = %q, want deadline exceeded", stalled, state.CleanupFailures[stalled])
+				}
+			} else if !state.CleanupFailureAt.IsZero() {
+				t.Fatalf("CleanupFailureAt = %v, want zero", state.CleanupFailureAt)
+			}
+			if gotSet := !state.LastWorkspaceCleanupAt.IsZero(); gotSet != tt.wantLastCleanupSet {
+				t.Fatalf("LastWorkspaceCleanupAt set = %v, want %v", gotSet, tt.wantLastCleanupSet)
 			}
 		})
 	}

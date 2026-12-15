@@ -3,7 +3,29 @@ package hookproc
 import (
 	"context"
 	"os"
+	"time"
 )
+
+const MinimumProcessScanTimeout = 30 * time.Second
+
+type processScanTimeoutKey struct{}
+
+func WithProcessScanTimeout(ctx context.Context, withTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc)) context.Context {
+	if withTimeout == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, processScanTimeoutKey{}, withTimeout)
+}
+
+func ProcessScanTimeoutContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout < MinimumProcessScanTimeout {
+		timeout = MinimumProcessScanTimeout
+	}
+	if withTimeout, ok := ctx.Value(processScanTimeoutKey{}).(func(context.Context, time.Duration) (context.Context, context.CancelFunc)); ok && withTimeout != nil {
+		return withTimeout(ctx, timeout)
+	}
+	return context.WithTimeout(ctx, timeout)
+}
 
 type Scanner func(context.Context, string) ([]int, error)
 
