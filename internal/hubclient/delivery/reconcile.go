@@ -5,12 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workpad"
 )
 
 type Authority interface {
@@ -70,7 +70,24 @@ func Reconcile(ctx context.Context, host Authority, state State, localAttempt in
 		result.FinalMessage = fmt.Sprintf("Verified source commit %s on %s as %s at release head %s.", delivery.SourceMergeSHA, delivery.BaseRef, status.DeliveredSHA, status.ReleaseHeadSHA)
 	} else {
 		action := "The delivery PR is closed without merge and its source is absent from the release branch. Reopen the delivery PR or confirm that this release delivery should be cancelled."
-		result.FinalMessage = "```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: " + strconv.Quote(action) + "\n```"
+		result.FinalMessage = workpad.BlockedDecisionDetail(action, &workpad.DecisionRequest{
+			Summary:       "The delivery PR is closed without merge and its source commit is absent from the release branch.",
+			Question:      action,
+			CustomAllowed: true,
+			Options: []workpad.DecisionOption{
+				{
+					Label:       "Reopen delivery PR",
+					Consequence: "Reopen the delivery pull request and resume release delivery in Rework.",
+					TargetState: "Rework",
+					Recommended: true,
+				},
+				{
+					Label:       "Cancel release delivery",
+					Consequence: "Return the release delivery item to Todo for cancellation or rescheduling.",
+					TargetState: "Todo",
+				},
+			},
+		})
 	}
 	return runner.ReleaseDeliveryResult{Settled: true, Result: result}, nil
 }
