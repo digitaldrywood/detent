@@ -11,6 +11,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -95,12 +96,32 @@ func ValidateObservation(report *runnerauth.UpdateObservation, protocol int, ver
 	return nil
 }
 
-func superseded(current runnerauth.UpdateRequest, receipt *runnerauth.UpdateReceipt, target string) bool {
-	reported := receipt != nil && receipt.Request.Matches(current)
-	completed := reported && (receipt.ExecutionReady() || receipt.Status == "applied" && receipt.Running != nil && receipt.Applied != nil && receipt.Running.Matches(*receipt.Applied))
-	if reported && !completed && !slices.Contains([]string{"running", "refused", "uncertain"}, receipt.Status) {
+func activeLifecycleInstall(current runnerauth.UpdateRequest, lifecycle *runnerstore.LifecycleRecord, running runnerauth.BuildEvidence) bool {
+	if lifecycle == nil || !lifecycle.MatchesBuild(running) {
 		return false
 	}
+	if lifecycle.State != runnerauth.LifecycleDraining && lifecycle.State != runnerauth.LifecycleUpdating {
+		return false
+	}
+	return lifecycle.RolloutRequestID != "" && lifecycle.RolloutRequestID == current.ID &&
+		lifecycle.TargetVersion != "" && strings.TrimPrefix(lifecycle.TargetVersion, "v") == strings.TrimPrefix(current.Version, "v")
+}
+
+func activeInstall(current runnerauth.UpdateRequest, receipt *runnerauth.UpdateReceipt, lifecycle *runnerstore.LifecycleRecord, running runnerauth.BuildEvidence) bool {
+	if receipt != nil && receipt.Request.Matches(current) {
+		if receipt.ExecutionReady() || receipt.Status == "applied" && receipt.Running != nil && receipt.Applied != nil && receipt.Running.Matches(*receipt.Applied) {
+			return false
+		}
+		return !slices.Contains([]string{"running", "refused", "uncertain"}, receipt.Status)
+	}
+	return activeLifecycleInstall(current, lifecycle, running)
+}
+
+func superseded(current runnerauth.UpdateRequest, receipt *runnerauth.UpdateReceipt, lifecycle *runnerstore.LifecycleRecord, running runnerauth.BuildEvidence, target string) bool {
+	if activeInstall(current, receipt, lifecycle, running) {
+		return false
+	}
+	reported := receipt != nil && receipt.Request.Matches(current)
 	comparison, err := update.CompareVersions(current.Version, target)
 	return err != nil || comparison < 0 || reported && comparison == 0
 }

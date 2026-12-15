@@ -18,6 +18,8 @@ func (s *Store) FilterFleetOffers(ctx context.Context, records []runnerstore.Fle
  LEFT JOIN runner_update_desired desired ON desired.organization_id=r.organization_id AND desired.runner_id=r.runner_id
  LEFT JOIN runner_update_requests d ON d.organization_id=desired.organization_id AND d.request_id=desired.request_id
  LEFT JOIN runner_update_observations b ON b.organization_id=r.organization_id AND b.runner_id=r.runner_id
+ LEFT JOIN runner_update_receipts rec ON rec.organization_id=r.organization_id AND rec.runner_id=r.runner_id
+ LEFT JOIN runner_lifecycle l ON l.organization_id=r.organization_id AND l.runner_id=r.runner_id
  LEFT JOIN runner_urgent_updates urgent ON urgent.organization_id=r.organization_id
  LEFT JOIN runner_update_requests u ON u.organization_id=urgent.organization_id AND u.request_id=urgent.request_id
  WHERE r.organization_id=$1 AND r.runner_id=ANY($2)`, s.organization, ids)

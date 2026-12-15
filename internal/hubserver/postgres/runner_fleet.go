@@ -196,6 +196,10 @@ func (s *session) RunnerLifecycle(ctx context.Context, id string) (*runnerauth.L
 	return s.runnerRecords().RunnerLifecycle(ctx, id)
 }
 
+func (s *session) RunnerLifecycleRecord(ctx context.Context, id string) (*runnerstore.LifecycleRecord, error) {
+	return s.runnerRecords().RunnerLifecycleRecord(ctx, id)
+}
+
 func (s *session) RunnerLifecycleHistory(ctx context.Context, id string, limit int) ([]runnerstore.LifecycleTransition, error) {
 	return s.runnerRecords().RunnerLifecycleHistory(ctx, id, limit)
 }
