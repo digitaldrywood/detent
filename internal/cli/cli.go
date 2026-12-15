@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 
@@ -136,9 +137,13 @@ const (
 )
 
 type BootConfig struct {
-	lifecycle        *remoterunner.Lifecycle
-	serviceStdout    *os.File
-	serviceStderr    *os.File
+	lifecycle                   *remoterunner.Lifecycle
+	serviceStdout               *os.File
+	serviceStderr               *os.File
+	serviceManager              service.ManagerName
+	serviceManagerSet           bool
+	serviceLogRetentionStarted  bool
+	serviceLogRetentionInterval time.Duration
 	Mode             BootMode
 	Global           globalconfig.Config
 	ConfigPathRule   globalconfig.PathRule
@@ -229,8 +234,9 @@ type options struct {
 	shutdown          *ShutdownController
 	restart           *RestartRequest
 	service           ServiceFactory
-	serviceInjected   bool
-	startupRecovery   StartupRecoveryFactory
+	serviceInjected             bool
+	startupRecovery             StartupRecoveryFactory
+	serviceLogRetentionInterval time.Duration
 }
 
 func WithBootFunc(boot BootFunc) Option {
@@ -404,7 +410,13 @@ detent --format json config path`),
 			if err != nil {
 				return err
 			}
-			if opts.lookupEnv(service.ManagerEnvironment) == string(service.ManagerScheduledTask) {
+			boot.serviceManager = service.ManagerFromProcessEnvironment(runtime.GOOS, func(key string) (string, bool) {
+				value := opts.lookupEnv(key)
+				return value, value != ""
+			})
+			boot.serviceManagerSet = true
+			boot.serviceLogRetentionInterval = opts.serviceLogRetentionInterval
+			if boot.serviceManager == service.ManagerScheduledTask {
 				stdout, stderr, err := openScheduledTaskLogs(boot.Global.Path)
 				if err != nil {
 					return err
@@ -417,6 +429,13 @@ detent --format json config path`),
 				cmd.SetOut(stdout)
 				cmd.SetErr(stderr)
 				boot.serviceStdout, boot.serviceStderr = stdout, stderr
+			} else {
+				if file, ok := cmd.OutOrStdout().(*os.File); ok {
+					boot.serviceStdout = file
+				}
+				if file, ok := cmd.ErrOrStderr().(*os.File); ok {
+					boot.serviceStderr = file
+				}
 			}
 			stdoutTTY := opts.stdoutTTY()
 			if opts.configureLog != nil {
