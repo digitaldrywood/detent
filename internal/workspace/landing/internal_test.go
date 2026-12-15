@@ -11,8 +11,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/connector/github"
@@ -111,9 +114,178 @@ func TestLandingIncorporationRejectsForgedObjects(t *testing.T) {
 			case "missing pack":
 				pack = nil
 			}
-			if err := VerifyLandingIncorporation(t.Context(), candidate, pack); (err == nil) != (test == "valid") {
+			err := VerifyLandingIncorporation(t.Context(), candidate, pack)
+			if (err == nil) != (test == "valid") {
 				t.Fatalf("verification error = %v", err)
 			}
+			if test != "valid" && !errors.Is(err, ErrInvalidIncorporation) {
+				t.Fatalf("forged incorporation error = %v, want %v", err, ErrInvalidIncorporation)
+			}
+		})
+	}
+}
+
+func TestVerifyLandingIncorporationErrorClassification(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping Git subprocess integration test in -short mode")
+	}
+	source := gitfixture.SourceRepo(t)
+	base := strings.TrimSpace(gitfixture.Git(t, source, "rev-parse", "HEAD"))
+	gitfixture.Git(t, source, "checkout", "-b", "feature")
+	gitfixture.WriteFile(t, source, "feature.txt", "feature\n")
+	gitfixture.Git(t, source, "add", "feature.txt")
+	gitfixture.Git(t, source, "commit", "-m", "Add feature")
+	head := strings.TrimSpace(gitfixture.Git(t, source, "rev-parse", "HEAD"))
+	gitfixture.Git(t, source, "checkout", "main")
+	gitfixture.Git(t, source, "merge", "--squash", head)
+	gitfixture.Git(t, source, "commit", "-m", "Incorporate source")
+	target := strings.TrimSpace(gitfixture.Git(t, source, "rev-parse", "HEAD"))
+	proof, err := incorporatedSourceDelta(t.Context(), source, base, target, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	noopInit := func(context.Context, string, ...string) error { return nil }
+	for _, tt := range []struct {
+		name          string
+		callerTimeout time.Duration
+		cancelAfter   time.Duration
+		gitDelay      time.Duration
+		initErr       error
+		indexPackErr  error
+		revParseTree  string
+		mergeTreeErr  error
+		wantErr       error
+		wantInvalid   bool
+	}{
+		{
+			name:          "slow valid beyond 15s succeeds within request deadline",
+			callerTimeout: 30 * time.Second,
+			gitDelay:      20 * time.Second,
+			revParseTree:  proof.TargetTreeSHA,
+		},
+		{
+			name:          "deadline exceeded is not invalid incorporation",
+			callerTimeout: 10 * time.Second,
+			gitDelay:      20 * time.Second,
+			revParseTree:  proof.TargetTreeSHA,
+			wantErr:       context.DeadlineExceeded,
+		},
+		{
+			name:          "canceled context is not invalid incorporation",
+			callerTimeout: 30 * time.Second,
+			cancelAfter:   5 * time.Second,
+			gitDelay:      20 * time.Second,
+			revParseTree:  proof.TargetTreeSHA,
+			wantErr:       context.Canceled,
+		},
+		{
+			name:          "init scratch failure is not invalid incorporation",
+			callerTimeout: 30 * time.Second,
+			initErr:       os.ErrPermission,
+			wantErr:       os.ErrPermission,
+		},
+		{
+			name:          "missing git binary is not invalid incorporation",
+			callerTimeout: 30 * time.Second,
+			indexPackErr:  exec.ErrNotFound,
+			wantErr:       exec.ErrNotFound,
+		},
+		{
+			name:          "disk exhaustion exit 128 is not invalid incorporation",
+			callerTimeout: 30 * time.Second,
+			indexPackErr:  &gitexec.CommandError{Command: "git", Args: []string{"index-pack"}, ExitCode: 128, Output: "fatal: unable to create temporary file: No space left on device\n", Err: errors.New("exit status 128")},
+		},
+		{
+			name:          "permission failure exit 128 is not invalid incorporation",
+			callerTimeout: 30 * time.Second,
+			indexPackErr:  &gitexec.CommandError{Command: "git", Args: []string{"index-pack"}, ExitCode: 128, Output: "fatal: insufficient permission for adding an object to repository database\n", Err: errors.New("exit status 128")},
+		},
+		{
+			name:          "index-pack object rejection is invalid incorporation",
+			callerTimeout: 30 * time.Second,
+			indexPackErr:  &gitexec.CommandError{Command: "git", Args: []string{"index-pack"}, ExitCode: 128, Output: "fatal: pack is corrupted (SHA1 mismatch)\n", Err: errors.New("exit status 128")},
+			wantInvalid:   true,
+		},
+		{
+			name:          "mismatched target tree is invalid incorporation",
+			callerTimeout: 30 * time.Second,
+			revParseTree:  strings.Repeat("b", 40),
+			wantInvalid:   true,
+		},
+		{
+			name:          "merge-tree exit rejection is invalid incorporation",
+			callerTimeout: 30 * time.Second,
+			revParseTree:  proof.TargetTreeSHA,
+			mergeTreeErr:  &gitexec.CommandError{Command: "git", Args: []string{"merge-tree"}, ExitCode: 1, Err: errors.New("exit status 1")},
+			wantInvalid:   true,
+		},
+		{
+			name:          "merge-tree unable to read tree is invalid incorporation",
+			callerTimeout: 30 * time.Second,
+			revParseTree:  proof.TargetTreeSHA,
+			mergeTreeErr:  &gitexec.CommandError{Command: "git", Args: []string{"merge-tree"}, ExitCode: 128, Output: "fatal: unable to read tree 1111111111111111111111111111111111111111\n", Err: errors.New("exit status 128")},
+			wantInvalid:   true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), tt.callerTimeout)
+				defer cancel()
+				if tt.cancelAfter > 0 {
+					go func() {
+						select {
+						case <-time.After(tt.cancelAfter):
+							cancel()
+						case <-ctx.Done():
+						}
+					}()
+				}
+				initFn := noopInit
+				if tt.initErr != nil {
+					initFn = func(context.Context, string, ...string) error { return tt.initErr }
+				}
+				gitFn := func(ctx context.Context, _ string, _ []byte, args ...string) (string, error) {
+					if tt.gitDelay > 0 && slices.Contains(args, "index-pack") {
+						select {
+						case <-time.After(tt.gitDelay):
+						case <-ctx.Done():
+							return "", ctx.Err()
+						}
+					}
+					switch {
+					case slices.Contains(args, "index-pack"):
+						return "", tt.indexPackErr
+					case slices.Contains(args, "rev-parse"):
+						return tt.revParseTree + "\n", nil
+					case slices.Contains(args, "merge-tree"):
+						if tt.mergeTreeErr != nil {
+							return "", tt.mergeTreeErr
+						}
+						return proof.MergeTreeSHA + "\n", nil
+					default:
+						return "", nil
+					}
+				}
+				err := verifyLandingIncorporation(ctx, *proof, proof.Objects, initFn, gitFn)
+				if tt.wantErr == nil && !tt.wantInvalid && tt.indexPackErr == nil {
+					if err != nil {
+						t.Fatalf("verifyLandingIncorporation() unexpected error = %v", err)
+					}
+					return
+				}
+				if err == nil {
+					t.Fatal("verifyLandingIncorporation() = nil, want error")
+				}
+				if errors.Is(err, ErrInvalidIncorporation) != tt.wantInvalid {
+					t.Fatalf("errors.Is(%v, ErrInvalidIncorporation) = %t, want %t", err, errors.Is(err, ErrInvalidIncorporation), tt.wantInvalid)
+				}
+				if tt.wantErr != nil && !errors.Is(err, tt.wantErr) {
+					t.Fatalf("verifyLandingIncorporation() error = %v, want %v", err, tt.wantErr)
+				}
+			})
 		})
 	}
 }

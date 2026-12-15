@@ -22,9 +22,10 @@ import (
 type LandingDeps struct {
 	Repository              tenantstore.Repository
 	CurrentTime             func() (time.Time, error)
-	BoardRefresh            chan<- struct{}
-	SourceVerification      chan struct{}
-	RunDetailContext        func(ctx context.Context) context.Context
+	BoardRefresh               chan<- struct{}
+	SourceVerification         chan struct{}
+	VerifyLandingIncorporation func(ctx context.Context, proof tracker.LandingIncorporation, pack []byte) error
+	RunDetailContext           func(ctx context.Context) context.Context
 	RunDetailStore          func() attachment.DetailStore
 	NativeAPIError          func(c echo.Context, err error, attributes ...any) error
 	InvalidAPIRequest       func(c echo.Context, err error) error

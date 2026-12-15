@@ -14,7 +14,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
-var ErrChangeSourceUnavailable = errors.New("exact Change source is unavailable")
+var (
+	ErrChangeSourceUnavailable = errors.New("exact Change source is unavailable")
+	ErrInvalidChangeSource     = changesource.ErrInvalidSource
+)
 
 func (l *LocalGit) AdvanceDiffBase(ctx context.Context, info Info, issue Issue, base, head string) string {
 	targetBranch := strings.TrimSpace(issue.ProgressBaseRef)

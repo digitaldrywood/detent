@@ -421,13 +421,25 @@ func (s *Landing) verifyChangeLandingIncorporation(ctx context.Context, version 
 	}
 	select {
 	case s.deps.SourceVerification <- struct{}{}:
+		defer func() { <-s.deps.SourceVerification }()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	err := workspace.VerifyLandingIncorporation(ctx, *proof, request.IncorporationObjects)
-	<-s.deps.SourceVerification
-	if err != nil {
-		return hubapi.NativePublicInvalid("landing incorporation objects do not prove the reviewed range")
+	verify := s.deps.VerifyLandingIncorporation
+	if verify == nil {
+		verify = workspace.VerifyLandingIncorporation
+	}
+	if err := verify(ctx, *proof, request.IncorporationObjects); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		if errors.Is(err, workspace.ErrInvalidLandingIncorporation) {
+			return hubapi.NativePublicInvalid("landing incorporation objects do not prove the reviewed range")
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
 	}
 	return nil
 }
