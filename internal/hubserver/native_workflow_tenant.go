@@ -163,8 +163,22 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 		if err != nil {
 			return nil, err
 		}
+		hadIssueContractHumanAction := issue.IssueContract != nil && strings.TrimSpace(issue.IssueContract.HumanAction) != ""
+		var hadDecisionRequest bool
+		if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+			if drReader, ok := r.(corestore.DecisionRequestReader); ok {
+				dr, drErr := drReader.WorkItemDecisionRequest(ctx, scope.Project, issue.WorkItemID)
+				if drErr != nil && !errors.Is(drErr, corestore.ErrNotFound) {
+					return drErr
+				}
+				hadDecisionRequest = dr != nil
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
 		var answerAttempt coordinatorMoveAnswerAttempt
-		if conversationID != "" || human && !batchRouting && strings.TrimSpace(request.ReasonDetail) != "" {
+		if conversationID != "" || human && !batchRouting && (strings.TrimSpace(request.ReasonDetail) != "" || hadDecisionRequest) {
 			answerAttempt, err = s.checkCoordinatorMoveAnswer(ctx, scope, issue, request.State, request.ReasonDetail)
 			if err != nil {
 				return nil, err
@@ -362,6 +376,36 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 				return reference.Provider == "github" && reference.Kind == "issue" && reference.URL == linkedSource.URL
 			})
 		}
+		var pendingDecisionRequest *tracker.DecisionRequest
+		if !human && !recordedRecovery && strings.EqualFold(destination, "Blocked") {
+			if parsed := workerDecisionRequest(reasonDetail); parsed != nil {
+				actor := scope.Actor()
+				options := make([]tracker.DecisionOption, len(parsed.Options))
+				for i, opt := range parsed.Options {
+					options[i] = tracker.DecisionOption{
+						Label:       opt.Label,
+						Consequence: opt.Consequence,
+						TargetState: opt.TargetState,
+						Recommended: opt.Recommended,
+					}
+				}
+				pendingDecisionRequest = &tracker.DecisionRequest{
+					Summary:       parsed.Summary,
+					Question:      parsed.Question,
+					Options:       options,
+					CustomAllowed: parsed.CustomAllowed,
+					RequestedBy:   &actor,
+					RequestedAt:   now,
+					SourceLane:    previousState,
+					AttemptID:     request.BlockerAttemptID,
+				}
+				issue.DecisionRequest = pendingDecisionRequest
+			}
+		}
+		clearDecisionRequest := human && !batchRouting && strings.EqualFold(previousState, "Blocked") && !strings.EqualFold(destination, "Blocked")
+		if clearDecisionRequest {
+			issue.DecisionRequest = nil
+		}
 		responseIssue := s.nativeIssueResponse(scope.ReporterIssue(issue))
 		versionRaw, err := json.Marshal(responseIssue)
 		if err != nil {
@@ -458,7 +502,8 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 		}
 		var answerComment *coordinatorAnswerComment
 		var answerProtector *runEventArchiveProtector
-		if conversationID != "" && !unchanged && strings.TrimSpace(request.ReasonDetail) != "" {
+		postDecisionAnswerComment := clearDecisionRequest && (hadDecisionRequest || hadIssueContractHumanAction || answerAttempt.BlockerAttemptID != "") && strings.TrimSpace(request.ReasonDetail) != ""
+		if (conversationID != "" || postDecisionAnswerComment) && !unchanged && strings.TrimSpace(request.ReasonDetail) != "" {
 			store := s.RunDetailStore()
 			answerProtector = newRunEventArchiveProtector(store, store, s.config.TenantRepository, scope.Organization, s.config.Clock, s.config.Logger)
 			answerComment, err = s.prepareCoordinatorAnswerComment(ctx, scope, row, conversationID, request, now, answerProtector)
@@ -667,6 +712,17 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 			if err := hubrecords.WriteWorkItemRecord(ctx, w, plan, fields); err != nil {
 				return err
 			}
+			if drWriter, ok := w.(corestore.DecisionRequestWriter); ok {
+				if pendingDecisionRequest != nil {
+					if err := drWriter.UpsertWorkItemDecisionRequest(ctx, scope.Project, issue.WorkItemID, *pendingDecisionRequest); err != nil {
+						return err
+					}
+				} else if clearDecisionRequest {
+					if err := drWriter.DeleteWorkItemDecisionRequest(ctx, scope.Project, issue.WorkItemID); err != nil {
+						return err
+					}
+				}
+			}
 			if !human && !recordedRecovery {
 				if err := w.AdvanceLeaseWorkItemRevision(ctx, leasestore.Fence{LeaseID: string(request.LeaseID), FencingToken: int64(request.FencingToken)}, locked.ID, locked.Revision, int64(issue.Revision)); err != nil {
 					return err
@@ -776,6 +832,18 @@ func workerHumanAction(detail string) string {
 		return ""
 	}
 	return strings.TrimSpace(signal.HumanAction)
+}
+
+func workerDecisionRequest(detail string) *workpad.DecisionRequest {
+	content, found := workpad.LastStatusBlock(detail)
+	if !found {
+		return nil
+	}
+	signal, err := workpad.ParseStatusBlock(content, "")
+	if err != nil || signal.Invalid != nil || signal.Status != workpad.StatusBlocked {
+		return nil
+	}
+	return signal.DecisionRequest
 }
 
 const maxRecordedWorkerHumanActionBytes = 1 << 10

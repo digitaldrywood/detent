@@ -233,6 +233,7 @@ export interface WorkHttp {
     expectedRevision: string;
     state: string;
     reason?: TransitionReason;
+    reasonDetail?: string;
   }) => Promise<NativeIssue>;
   readonly verifyFix: (input: {
     projectId: string;
@@ -790,6 +791,7 @@ export function makeWorkHttp(options: WorkHttpOptions): WorkHttp {
         // other two reasons belong to the scheduler and claiming one here
         // would put a lie in the history.
         reason: input.reason ?? "user_requested",
+        ...(input.reasonDetail === undefined ? {} : { reason_detail: input.reasonDetail }),
       }),
     verifyFix: (input) =>
       send(NativeIssue, "POST", url(`${itemBase(input.projectId, input.itemId)}/verification`), {

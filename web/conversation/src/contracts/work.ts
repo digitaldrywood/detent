@@ -21,7 +21,8 @@
 //    initialise most of them, but `NativeState.transitions` can genuinely
 //    arrive as `null`, so that one is nullable as well as optional.
 import * as Schema from "effect/Schema";
-import { AttemptDiagnostics } from "./diagnostics.ts";
+import { AttemptDiagnostics, DecisionOption, DecisionRequest } from "./diagnostics.ts";
+export { DecisionOption, DecisionRequest };
 
 // --- Identities -------------------------------------------------------------
 
@@ -163,6 +164,7 @@ export type NativeVerification = typeof NativeVerification.Type;
 export const NativeIssue = Schema.Struct({
   change_sequence: Schema.optional(Schema.Number),
   issue_contract: Schema.optional(Schema.Struct({ human_action: Schema.optional(Schema.String) })),
+  decision_request: Schema.optional(DecisionRequest),
   archive_summary: Schema.optional(Schema.Struct({ revision: Schema.String, attempts: Schema.Array(Schema.Unknown) })),
   reporter_status: Schema.optional(Schema.Literals(["submitted", "planned", "in_progress", "done", "cancelled"])),
   type: Schema.optional(Schema.Literals(["bug", "change_request"])),

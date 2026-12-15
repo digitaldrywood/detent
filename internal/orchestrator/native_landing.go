@@ -37,6 +37,18 @@ func (o *Orchestrator) completeNativeLandingRun(
 	protected := !landing.RequiresRework() && landing.RefusalKind == workspace.LandRefusalProtected
 	unresolved := landing.Path == "merge_resolution_failed" && landing.RefusalKind == workspace.LandRefusalConflict && !landing.GateFailed
 	if !landing.Landed && (protected || unresolved) {
+		if signal, ok := workpad.SignalFromComment(event.Result.FinalMessage, "", ""); ok && signal != nil && permissionWaitCompletionAllowed(event) {
+			if signal.Invalid != nil && strings.Contains(signal.Invalid.Message, "decision_request") {
+				o.retryMachineCompletion(ctx, state, event, running, nextAttempt(running.Attempt), "completion contract refused blocked human_action: "+signal.Invalid.Message)
+				return true
+			}
+			if signal.Status == workpad.StatusBlocked && strings.TrimSpace(signal.HumanAction) != "" && signal.Fields["issue_contract_return_state"] == "" {
+				if err := workpad.ValidateCompletionDecision(signal); err != nil {
+					o.retryMachineCompletion(ctx, state, event, running, nextAttempt(running.Attempt), "completion contract refused blocked human_action: "+err.Error())
+					return true
+				}
+			}
+		}
 		if wait, reported := terminalPermissionWait(event.Result.FinalMessage); reported && wait.Source == "terminal_detent_status" && permissionWaitCompletionAllowed(event) {
 			running.Issue = cloneIssue(issue)
 			running.Issue.NativeLandingHeadSHA = landing.HeadSHA

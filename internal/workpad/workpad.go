@@ -57,20 +57,44 @@ type ReviewDisposition struct {
 	Evidence    string `json:"evidence" yaml:"evidence"`
 }
 
+type DecisionOption struct {
+	Label       string `json:"label" yaml:"label"`
+	Consequence string `json:"consequence" yaml:"consequence"`
+	TargetState string `json:"target_state" yaml:"target_state"`
+	Recommended bool   `json:"recommended,omitempty" yaml:"recommended,omitempty"`
+}
+
+type DecisionRequest struct {
+	Summary       string           `json:"summary" yaml:"summary"`
+	Question      string           `json:"question" yaml:"question"`
+	Options       []DecisionOption `json:"options" yaml:"options"`
+	CustomAllowed bool             `json:"custom_allowed" yaml:"custom_allowed"`
+}
+
+const (
+	MaxDecisionSummaryBytes     = 512
+	MaxDecisionQuestionBytes    = 1024
+	MaxDecisionOptionLabelBytes = 256
+	MaxDecisionConsequenceBytes = 512
+	MinDecisionOptions          = 2
+	MaxDecisionOptions          = 4
+)
+
 type Signal struct {
 	ExplicitHumanBlocker bool                `json:"-" yaml:"-"`
 	ReviewDispositions   []ReviewDisposition `json:"review_dispositions,omitempty" yaml:"review_dispositions,omitempty"`
 	// UnknownKeys records ignored YAML field paths for diagnostics only.
-	UnknownKeys []string          `json:"unknown_keys,omitempty" yaml:"unknown_keys,omitempty"`
-	Source      string            `json:"source,omitempty" yaml:"source,omitempty"`
-	CommentURL  string            `json:"comment_url,omitempty" yaml:"comment_url,omitempty"`
-	Status      string            `json:"status,omitempty" yaml:"status,omitempty"`
-	ReasonCode  string            `json:"reason_code,omitempty" yaml:"reason_code,omitempty"`
-	Blockers    []Blocker         `json:"blockers,omitempty" yaml:"blockers,omitempty"`
-	HumanAction string            `json:"human_action,omitempty" yaml:"human_action,omitempty"`
-	RecordedAt  *time.Time        `json:"recorded_at,omitempty" yaml:"recorded_at,omitempty"`
-	Fields      map[string]string `json:"fields,omitempty" yaml:"fields,omitempty"`
-	Invalid     *Invalid          `json:"invalid,omitempty" yaml:"invalid,omitempty"`
+	UnknownKeys     []string          `json:"unknown_keys,omitempty" yaml:"unknown_keys,omitempty"`
+	Source          string            `json:"source,omitempty" yaml:"source,omitempty"`
+	CommentURL      string            `json:"comment_url,omitempty" yaml:"comment_url,omitempty"`
+	Status          string            `json:"status,omitempty" yaml:"status,omitempty"`
+	ReasonCode      string            `json:"reason_code,omitempty" yaml:"reason_code,omitempty"`
+	Blockers        []Blocker         `json:"blockers,omitempty" yaml:"blockers,omitempty"`
+	HumanAction     string            `json:"human_action,omitempty" yaml:"human_action,omitempty"`
+	DecisionRequest *DecisionRequest  `json:"decision_request,omitempty" yaml:"decision_request,omitempty"`
+	RecordedAt      *time.Time        `json:"recorded_at,omitempty" yaml:"recorded_at,omitempty"`
+	Fields          map[string]string `json:"fields,omitempty" yaml:"fields,omitempty"`
+	Invalid         *Invalid          `json:"invalid,omitempty" yaml:"invalid,omitempty"`
 }
 
 type Blocker struct {
@@ -113,7 +137,24 @@ type statusBlockYAML struct {
 	ReasonCode         string               `yaml:"reason_code"`
 	Blockers           []blockerYAML        `yaml:"blockers"`
 	HumanAction        *string              `yaml:"human_action"`
+	DecisionRequest    *decisionRequestYAML `yaml:"decision_request"`
 	Fields             map[string]string    `yaml:"fields"`
+}
+
+type decisionRequestYAML struct {
+	Unknown       map[string]yaml.Node `yaml:",inline"`
+	Summary       string               `yaml:"summary"`
+	Question      string               `yaml:"question"`
+	Options       []decisionOptionYAML `yaml:"options"`
+	CustomAllowed *bool                `yaml:"custom_allowed"`
+}
+
+type decisionOptionYAML struct {
+	Unknown     map[string]yaml.Node `yaml:",inline"`
+	Label       string               `yaml:"label"`
+	Consequence string               `yaml:"consequence"`
+	TargetState string               `yaml:"target_state"`
+	Recommended bool                 `yaml:"recommended"`
 }
 
 type completionAuthorizationYAML struct {
@@ -225,6 +266,34 @@ func BlockedDetail(summary, humanAction string) string {
 		return summary
 	}
 	return QuestionDetail(summary, humanAction)
+}
+
+func BlockedDecisionDetail(humanAction string, req *DecisionRequest) string {
+	if req == nil {
+		return BlockedDetail("", humanAction)
+	}
+	action := strings.TrimSpace(humanAction)
+	if action == "" {
+		action = strings.TrimSpace(req.Question)
+	}
+	type canonicalBlock struct {
+		Schema          int              `yaml:"schema"`
+		Status          string           `yaml:"status"`
+		Blockers        []Blocker        `yaml:"blockers"`
+		HumanAction     string           `yaml:"human_action"`
+		DecisionRequest *DecisionRequest `yaml:"decision_request"`
+	}
+	encoded, err := yaml.Marshal(canonicalBlock{
+		Schema:          1,
+		Status:          StatusBlocked,
+		Blockers:        []Blocker{},
+		HumanAction:     action,
+		DecisionRequest: req,
+	})
+	if err != nil {
+		return BlockedDetail("", action)
+	}
+	return "```detent-status\n" + strings.TrimSpace(string(encoded)) + "\n```"
 }
 
 func QuestionDetail(summary, humanAction string) string {
@@ -407,6 +476,21 @@ func ParseStatusBlock(content string, repo string) (*Signal, error) {
 	if raw.HumanAction != nil {
 		humanAction = strings.TrimSpace(*raw.HumanAction)
 	}
+	var decisionRequest *DecisionRequest
+	if raw.DecisionRequest != nil {
+		for key := range raw.DecisionRequest.Unknown {
+			unknownKeys = append(unknownKeys, "decision_request."+key)
+		}
+		var decisionProblems []string
+		decisionRequest, decisionProblems = parseDecisionRequest(raw.DecisionRequest, &unknownKeys)
+		problems = append(problems, decisionProblems...)
+		if raw.Status != StatusBlocked {
+			problems = append(problems, "decision_request is only valid when status is blocked")
+		}
+		if humanAction == "" && decisionRequest != nil {
+			humanAction = decisionRequest.Question
+		}
+	}
 	reasonCode := normalizeReasonCode(raw.ReasonCode)
 	blockers := make([]Blocker, 0, len(raw.Blockers))
 	explicitHumanBlocker := false
@@ -536,12 +620,104 @@ func ParseStatusBlock(content string, repo string) (*Signal, error) {
 		ReasonCode:           reasonCode,
 		Blockers:             blockers,
 		HumanAction:          humanAction,
+		DecisionRequest:      decisionRequest,
 		Fields:               fields,
 	}
 	if refProblems > 0 {
 		return signal, errors.New(strings.Join(problems, "; "))
 	}
 	return signal, nil
+}
+
+func parseDecisionRequest(raw *decisionRequestYAML, unknownKeys *[]string) (*DecisionRequest, []string) {
+	problems := []string{}
+	summary := strings.TrimSpace(raw.Summary)
+	if summary == "" {
+		problems = append(problems, "decision_request.summary is required")
+	} else if len(summary) > MaxDecisionSummaryBytes {
+		problems = append(problems, fmt.Sprintf("decision_request.summary exceeds %d bytes", MaxDecisionSummaryBytes))
+	}
+	question := strings.TrimSpace(raw.Question)
+	if question == "" {
+		problems = append(problems, "decision_request.question is required")
+	} else if len(question) > MaxDecisionQuestionBytes {
+		problems = append(problems, fmt.Sprintf("decision_request.question exceeds %d bytes", MaxDecisionQuestionBytes))
+	}
+	if len(raw.Options) < MinDecisionOptions || len(raw.Options) > MaxDecisionOptions {
+		problems = append(problems, fmt.Sprintf("decision_request.options must contain between %d and %d options", MinDecisionOptions, MaxDecisionOptions))
+	}
+	options := make([]DecisionOption, 0, len(raw.Options))
+	recommendedCount := 0
+	for i, opt := range raw.Options {
+		for key := range opt.Unknown {
+			*unknownKeys = append(*unknownKeys, fmt.Sprintf("decision_request.options[%d].%s", i, key))
+		}
+		label := strings.TrimSpace(opt.Label)
+		if label == "" {
+			problems = append(problems, fmt.Sprintf("decision_request.options[%d].label is required", i))
+		} else if len(label) > MaxDecisionOptionLabelBytes {
+			problems = append(problems, fmt.Sprintf("decision_request.options[%d].label exceeds %d bytes", i, MaxDecisionOptionLabelBytes))
+		}
+		consequence := strings.TrimSpace(opt.Consequence)
+		if consequence == "" {
+			problems = append(problems, fmt.Sprintf("decision_request.options[%d].consequence is required", i))
+		} else if len(consequence) > MaxDecisionConsequenceBytes {
+			problems = append(problems, fmt.Sprintf("decision_request.options[%d].consequence exceeds %d bytes", i, MaxDecisionConsequenceBytes))
+		}
+		targetState, ok := normalizeDecisionTargetState(opt.TargetState)
+		if !ok {
+			problems = append(problems, fmt.Sprintf("decision_request.options[%d].target_state %q must be Todo or Rework", i, strings.TrimSpace(opt.TargetState)))
+		}
+		if opt.Recommended {
+			recommendedCount++
+		}
+		options = append(options, DecisionOption{
+			Label:       label,
+			Consequence: consequence,
+			TargetState: targetState,
+			Recommended: opt.Recommended,
+		})
+	}
+	if len(raw.Options) >= MinDecisionOptions && len(raw.Options) <= MaxDecisionOptions && recommendedCount != 1 {
+		problems = append(problems, "decision_request.options must mark exactly one option as recommended")
+	}
+	customAllowed := true
+	if raw.CustomAllowed != nil {
+		customAllowed = *raw.CustomAllowed
+	}
+	if len(problems) > 0 {
+		return nil, problems
+	}
+	return &DecisionRequest{
+		Summary:       summary,
+		Question:      question,
+		Options:       options,
+		CustomAllowed: customAllowed,
+	}, nil
+}
+
+func normalizeDecisionTargetState(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "todo":
+		return "Todo", true
+	case "rework":
+		return "Rework", true
+	default:
+		return "", false
+	}
+}
+
+func ValidateCompletionDecision(signal *Signal) error {
+	if signal == nil {
+		return nil
+	}
+	if signal.Invalid != nil {
+		return errors.New(signal.Invalid.Message)
+	}
+	if signal.Status == StatusBlocked && strings.TrimSpace(signal.HumanAction) != "" && signal.DecisionRequest == nil {
+		return errors.New("blocked completion with human_action requires a decision_request")
+	}
+	return nil
 }
 
 func normalizePredicate(raw *predicateYAML, blockerRef string, repo string) (*Predicate, []string, int) {
@@ -878,6 +1054,11 @@ func CloneSignal(signal *Signal) *Signal {
 	if signal.RecordedAt != nil {
 		recordedAt := *signal.RecordedAt
 		cloned.RecordedAt = &recordedAt
+	}
+	if signal.DecisionRequest != nil {
+		dr := *signal.DecisionRequest
+		dr.Options = append([]DecisionOption(nil), signal.DecisionRequest.Options...)
+		cloned.DecisionRequest = &dr
 	}
 	if signal.Fields != nil {
 		cloned.Fields = make(map[string]string, len(signal.Fields))

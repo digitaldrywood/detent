@@ -236,7 +236,8 @@ type Gate struct {
 	BaseSHA         string                 `json:"base_sha,omitempty"`
 	AuditRunID      int64                  `json:"audit_run_id,omitempty"`
 	AuditReason     string                 `json:"audit_reason,omitempty"`
-	HumanAction     string                 `json:"human_action,omitempty"`
+	HumanAction     string                   `json:"human_action,omitempty"`
+	DecisionRequest *tracker.DecisionRequest `json:"decision_request,omitempty"`
 	State           GateState              `json:"state"`
 	SourceState     SourceState            `json:"source_state"`
 	EvidenceID      string                 `json:"evidence_id,omitempty"`

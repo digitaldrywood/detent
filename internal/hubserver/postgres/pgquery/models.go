@@ -6171,6 +6171,32 @@ type TokenGrant struct {
 	ProjectID      tracker.ProjectID
 }
 
+type WorkItemDecisionOption struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	WorkItemID     string
+	Position       int16
+	Label          string
+	Consequence    string
+	TargetState    string
+	Recommended    bool
+}
+
+type WorkItemDecisionRequest struct {
+	OrganizationID         tracker.OrganizationID
+	ProjectID              tracker.ProjectID
+	WorkItemID             string
+	Summary                string
+	Question               string
+	CustomAllowed          bool
+	RequestedByKind        string
+	RequestedByPrincipalID string
+	RequestedByDisplayName string
+	SourceLane             string
+	AttemptID              string
+	RequestedAt            time.Time
+}
+
 type WorkItemIdentity struct {
 	OrganizationID tracker.OrganizationID
 	ID             int64

@@ -59,6 +59,7 @@ import {
 } from "./components/IssueProperties.tsx";
 import { actorToMemberOption, memberToMemberOption } from "./lib/issuePickers.ts";
 import { IssueResources, type ResourceRow } from "./components/IssueResources.tsx";
+import { DecisionCard } from "./components/DecisionCard.tsx";
 import { IssueDiagnostics, IssueDetailTabs } from "./components/IssueDiagnostics.tsx";
 import { SourceRecoveryControls } from "./components/SourceRecoveryControls.tsx";
 import { VerificationControls, type VerificationResult } from "./components/VerificationControls.tsx";
@@ -735,6 +736,20 @@ function IssueSurface({
           (issue) => ({ ...issue, state }),
         )
       }
+      onAnswerDecision={(state, answer) =>
+        void mutate(
+          (revision) =>
+            http.transition({
+              projectId,
+              itemId: workItemId,
+              key: newWorkKey("decision"),
+              expectedRevision: revision,
+              state,
+              reasonDetail: answer,
+            }),
+          "record the decision",
+        )
+      }
       // `null` is "No priority". The patch says `"none"` rather than leaving
       // the member out, which is how the hub tells a removal from an omission
       // (`tracker.PriorityPatch`).
@@ -860,6 +875,7 @@ interface IssueBodyProps {
   readonly canVerify: boolean;
   readonly onVerify: (result: VerificationResult, comment?: string) => void;
   readonly onMove: (state: string) => void;
+  readonly onAnswerDecision: (state: string, answer: string) => void;
   readonly onPriority: (name: string | null) => void;
   readonly onLabels: (labels: readonly string[]) => void;
   readonly onAssignees: (assignees: readonly string[]) => void;
@@ -1112,6 +1128,18 @@ function IssueBody(props: IssueBodyProps): React.ReactElement {
   // column yields its width and its letters together.
 
   const lastAttempt = data.attempts.at(-1);
+  const isBlocked = data.issue.state.toLowerCase() === "blocked";
+  const decisionRequest = isBlocked ? data.issue.decision_request : undefined;
+  const legacyHumanAction =
+    !isBlocked || decisionRequest !== undefined
+      ? null
+      : (data.issue.issue_contract?.human_action?.trim() ||
+        (lastAttempt?.disposition?.human_action &&
+        lastAttempt.disposition.status.toLowerCase() === "blocked"
+          ? lastAttempt.disposition.final_summary?.trim() || "Human action requested"
+          : null) ||
+        null);
+  const decisionRunner = runnerLabel(lastAttempt, runnerNames);
   const attempts =
     lastAttempt === undefined
       ? "No attempts yet"
@@ -1204,6 +1232,18 @@ function IssueBody(props: IssueBodyProps): React.ReactElement {
               </Button>
             ) : null}
           </header>
+
+          {decisionRequest !== undefined || legacyHumanAction !== null ? (
+            <DecisionCard
+              request={decisionRequest}
+              legacyHumanAction={legacyHumanAction}
+              canWrite={props.canWrite}
+              saving={props.saving}
+              now={now}
+              runnerName={decisionRunner}
+              onAnswer={props.onAnswerDecision}
+            />
+          ) : null}
 
           {data.project.profile === "native" ? <SourceRecoveryControls key={data.issue.work_item_id} http={props.http} projectId={data.issue.project_id} itemId={data.issue.work_item_id} revision={data.issue.revision} canManage={props.canWrite && props.canManageRunners} onTransferred={props.onTransferred} /> : null}
 
