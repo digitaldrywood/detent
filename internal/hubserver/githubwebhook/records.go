@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/issueorigin"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -225,10 +227,19 @@ func (s *Service) Apply(ctx context.Context, scope Integration, row projectstore
 	if err != nil && !missing {
 		return err
 	}
-	if missing && (row.EventType != "issues" || row.Action != "opened") {
+	scheduledOriginBody := scheduledReportOriginBody(source.Body, payload)
+	unlinkedRestrictiveScheduled := missing && row.EventType == "issues" && scheduledOriginBody != "" && isRestrictiveScheduledWebhook(row.Action, source, payload)
+	if missing && (row.EventType != "issues" || row.Action != "opened") && !unlinkedRestrictiveScheduled {
 		return nil
 	}
-	snapshot := SnapshotFromSource(githubcontract.IssueSource{URL: canonical, NodeID: source.NodeID, Number: source.Number, Title: source.Title, Body: source.Body, AuthorID: source.AuthorID, CreatedAt: source.CreatedAt, UpdatedAt: source.UpdatedAt}, row.ReceivedAt)
+	snapshot := SnapshotFromSource(githubcontract.IssueSource{URL: canonical, NodeID: source.NodeID, Number: source.Number, Title: source.Title, Body: source.Body, State: source.State, AuthorID: source.AuthorID, Labels: source.Labels, CreatedAt: source.CreatedAt, UpdatedAt: source.UpdatedAt}, row.ReceivedAt)
+	if row.EventType == "issues" && row.Action == "labeled" && payload.Label != nil && payload.Label.Name != nil {
+		addedLabel := strings.TrimSpace(*payload.Label.Name)
+		snapshot.AuthenticatedAddedLabel = addedLabel
+		if strings.EqualFold(addedLabel, "requires-human-review") && !hasLabelFold(snapshot.Labels, "requires-human-review") {
+			snapshot.Labels = append(snapshot.Labels, addedLabel)
+		}
+	}
 	if row.EventType == "issue_comment" {
 		if row.Action != "created" || payload.Comment == nil || strings.Contains(payload.Comment.Body, "<!-- detent-summary:") {
 			return nil
@@ -253,7 +264,7 @@ func (s *Service) Apply(ctx context.Context, scope Integration, row projectstore
 	}
 	key := "webhook:" + identity
 	if missing {
-		err = scope.Import(ctx, scope.Repository, key, tracker.GitHubIssuePreview{Number: number, ID: source.NodeID, URL: canonical}, snapshot)
+		err = scope.Import(ctx, scope.Repository, key, row.EventType+"."+row.Action, scheduledOriginBody, tracker.GitHubIssuePreview{Number: number, ID: source.NodeID, URL: canonical}, snapshot)
 		return err
 	}
 	if row.EventType == "issues" && (row.Action == "closed" || row.Action == "reopened") {
@@ -264,8 +275,43 @@ func (s *Service) Apply(ctx context.Context, scope Integration, row projectstore
 		}
 		snapshot.Comments = append(snapshot.Comments, tracker.GitHubIssueComment{Body: "GitHub issue " + row.Action + ": " + canonical, Provenance: provenance})
 	}
-	err = scope.Apply(ctx, scope.Repository, linked.WorkItemID, key, snapshot)
+	err = scope.Apply(ctx, scope.Repository, linked.WorkItemID, key, row.EventType+"."+row.Action, snapshot)
 	return err
+}
+
+func scheduledReportOriginBody(body string, payload Payload) string {
+	if isScheduledReportBody(body) {
+		return body
+	}
+	if payload.Changes != nil && payload.Changes.Body != nil && isScheduledReportBody(payload.Changes.Body.From) {
+		return payload.Changes.Body.From
+	}
+	return ""
+}
+
+func isScheduledReportBody(body string) bool {
+	origin, ok := issueorigin.Parse(body)
+	return ok && origin.Kind == "doctor" && origin.Instance == "github-actions"
+}
+
+func isRestrictiveScheduledWebhook(action string, source normalizedIssue, payload Payload) bool {
+	switch action {
+	case "unlabeled", "closed", "edited":
+		return true
+	case "labeled":
+		if payload.Label != nil && payload.Label.Name != nil && strings.EqualFold(strings.TrimSpace(*payload.Label.Name), "requires-human-review") {
+			return true
+		}
+		return hasLabelFold(source.Labels, "requires-human-review")
+	default:
+		return false
+	}
+}
+
+func hasLabelFold(labels []string, target string) bool {
+	return slices.ContainsFunc(labels, func(label string) bool {
+		return strings.EqualFold(strings.TrimSpace(label), target)
+	})
 }
 
 func (s *Service) applyPullRequest(ctx context.Context, scope Integration, row projectstore.GitHubWebhook, payload Payload) error {

@@ -375,11 +375,34 @@ func configureBatchRecordDestination(states []tracker.NativeState, batch *tracke
 }
 
 func (s *Service) ImportSnapshotRecord(ctx context.Context, scope hubscope.NativeScope, key string, preview tracker.GitHubIssuePreview, snapshot tracker.GitHubIssueSnapshot, state string, labels []string) (tracker.NativeIssue, error) {
+	return s.importSnapshotRecord(ctx, scope, key, "", preview, snapshot, state, labels, true)
+}
+
+func (s *Service) ImportUnadmittedSnapshotRecord(ctx context.Context, scope hubscope.NativeScope, key, scheduledOriginBody string, preview tracker.GitHubIssuePreview, snapshot tracker.GitHubIssueSnapshot, state string, labels []string) (tracker.NativeIssue, error) {
+	return s.importSnapshotRecord(ctx, scope, key, scheduledOriginBody, preview, snapshot, state, labels, false)
+}
+
+func (s *Service) importSnapshotRecord(ctx context.Context, scope hubscope.NativeScope, key, scheduledOriginBody string, preview tracker.GitHubIssuePreview, snapshot tracker.GitHubIssueSnapshot, state string, labels []string, allowScheduledAdmission bool) (tracker.NativeIssue, error) {
 	canonical, repository, number, err := tracker.ParseGitHubIssueURL(preview.URL)
 	if err != nil || !strings.EqualFold(repository, scope.IntegrationRepository) || number != preview.Number || snapshot.URL != canonical {
 		return tracker.NativeIssue{}, hubapi.NativePublicInvalid("GitHub source does not match its repository")
 	}
-	scope.ScheduledRepair = s.deps.WorkItems.ObserveImportedScheduledRepair(ctx, scope, snapshot)
+	createScope := scope
+	if allowScheduledAdmission {
+		scope.ScheduledRepair = s.deps.WorkItems.ObserveImportedScheduledRepair(ctx, scope, snapshot)
+		createScope = scope
+	} else {
+		scope.ScheduledRepair = nil
+		if scheduledOriginBody != "" {
+			createScope.ScheduledRepair = &hubscope.NativeScheduledRepair{
+				ImportURL:   canonical,
+				ImportBody:  scheduledOriginBody,
+				Restrictive: true,
+			}
+		} else {
+			createScope.ScheduledRepair = nil
+		}
+	}
 	if verified := scope.ScheduledRepair; verified != nil && verified.ImportReason == "" && verified.PolicyID != "" {
 		if err := hubrecords.ValidateNativeContent(snapshot.Title, snapshot.Body, nil, nil, nil); err != nil {
 			return tracker.NativeIssue{}, err
@@ -399,7 +422,7 @@ func (s *Service) ImportSnapshotRecord(ctx context.Context, scope hubscope.Nativ
 		}
 	}
 	request := tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: key}, GitHubIssueURL: canonical, State: state, Labels: labels}
-	raw, err := s.deps.WorkItems.CreateNativeIssueCommand(ctx, scope, request)
+	raw, err := s.deps.WorkItems.CreateNativeIssueCommand(ctx, createScope, request)
 	if err != nil {
 		return tracker.NativeIssue{}, err
 	}

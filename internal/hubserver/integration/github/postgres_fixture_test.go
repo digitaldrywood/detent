@@ -98,6 +98,9 @@ func gitHubServiceConfig(t *testing.T, cfg hubserver.Config) (hubserver.Config, 
 		if err := w.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: "org_example", ID: "example_admin", Name: "Example", Hash: apikey.HashToken(string(cfg.InitialAdminToken)), UserID: "user_example", MembershipID: "member_example", Scope: "admin", KeyScope: "admin", ProjectAccess: "all", Kind: "service", CreatedAt: now, UpdatedAt: now}); err != nil {
 			return err
 		}
+		if err := w.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: "org_example", ID: "example_operator", Name: "Example operator", Hash: apikey.HashToken("isolated-scheduled-import-operator-token"), UserID: "user_example", MembershipID: "member_example", Scope: "admin", KeyScope: "admin", ProjectAccess: "all", Kind: "personal", CreatedAt: now, UpdatedAt: now}); err != nil {
+			return err
+		}
 		return w.CreateAccessMember(t.Context(), accessstore.Member{OrganizationID: "org_example", UserID: "user_example", MembershipID: "member_example", Role: "owner", Active: true, PrincipalID: "example_admin", CreatedAt: now, UpdatedAt: now})
 	})
 	if err := errors.Join(err, repository.Close()); err != nil {

@@ -13,16 +13,17 @@ type DuplicateSourceState struct {
 }
 
 type DuplicateSourceQuery struct {
-	ProjectID tracker.ProjectID
-	Request   *Text
-	Text      string
-	Exact     bool
-	Machine   bool
-	Sequence  *int64
-	Reporter  *string
-	AfterID   string
-	Limit     int
-	Now       time.Time
+	ProjectID    tracker.ProjectID
+	Request      *Text
+	Text         string
+	Exact        bool
+	Machine      bool
+	AllowPending bool
+	Sequence     *int64
+	Reporter     *string
+	AfterID      string
+	Limit        int
+	Now          time.Time
 }
 
 const DuplicateCandidates = 50

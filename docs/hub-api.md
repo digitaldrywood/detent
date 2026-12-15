@@ -3591,6 +3591,45 @@ confirmation of the bounded approved sections. Source diagnostics remain quoted
 as untrusted evidence. Labels such as `detent:todo` and `hotfix` confer no
 authority. No review, security, validator or landing gate changes.
 
+The approved repair contract may also include one optional second authorization
+sentence immediately after the workflow delegation sentence to bypass
+independent GitHub Actions run/job verification for reports matching an exact
+authenticated GitHub source author and exact configured GitHub issue label
+within the configured repository:
+
+> Reports from authenticated GitHub author `github-actions[bot]` with label `detent:auto-fix` may bypass Actions CI verification.
+
+This trusted-source override is explicit policy data approved through the same
+project policy boundary; names are never hardcoded per customer or repository,
+and projects without this sentence keep independent Actions verification as the
+only admission path. All three predicates must hold simultaneously: the
+project's configured repository matches the authenticated GitHub issue URL (and
+any reported scheduled evidence repository), the authenticated GitHub source
+author equals the configured author exactly, and the authenticated GitHub issue
+carries the configured label. Caller-supplied author strings, body text, quoted
+policy sentences or labels, and report fingerprints never establish trust. Only
+the independent Actions run/job lookup is bypassed; bounded repair contract
+sections, `detent:no-dispatch` and `requires-human-review` holds, native lane
+ownership, planning, automated review, security audit, validator acceptance and
+landing gates remain authoritative.
+
+When an operator adds the configured label to an existing GitHub source report
+(`issues.labeled`), the same intake owner admits it to Todo at the
+policy-declared priority only when the native issue is still in untouched
+import-created Triage whose latest native intent is that original scheduled
+import hold. Explicit native operator decisions (edits, lane transitions
+including operator-moved Triage, active or terminal lanes, priority overrides,
+`detent:no-dispatch`, or `requires-human-review`) are preserved. Repeated or
+reordered deliveries are idempotent and cannot duplicate issues, reset work,
+reprioritize existing work or override a later native decision.
+
+History (`github.imported`) and the admitted issue body record the admission
+basis (`trusted_source_override` vs `verified_ci`), approved policy ID,
+authenticated source author and (for override admission) configured label. The
+trusted-source override path never stamps verified run/job evidence or claims
+independent CI verification. Unmatched reports remain on the existing
+independent verification path.
+
 Incomplete, untrusted, held or unverifiable scheduled reports remain in Triage
 without delegated confirmation; their `github.imported` history records the
 refusal reason. Existing source identities retain native decisions. A matching

@@ -482,6 +482,21 @@ func lockWorkItemDuplicateSource(ctx context.Context, w tenantstore.Writer, proj
 	return writer.LockDuplicateSource(ctx, project, sequence)
 }
 
+func verifyWorkItemDuplicateSourceSequence(ctx context.Context, w tenantstore.Writer, project tracker.ProjectID, sequence int64) error {
+	reader, ok := w.(searchstore.DuplicateSourceReader)
+	if !ok {
+		return hubapi.NativeWorkItemStorageUnavailable()
+	}
+	state, err := reader.DuplicateSourceState(ctx, project)
+	if err != nil {
+		return err
+	}
+	if state.Sequence != sequence {
+		return corestore.ErrRevisionConflict
+	}
+	return nil
+}
+
 type workItemMachinePriority struct {
 	plan    hubrecords.WorkItemRecordPlan
 	fields  hubrecords.WorkItemRecordFields
