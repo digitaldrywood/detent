@@ -542,6 +542,31 @@ type EventFactCompactionWriter interface {
 	PruneSupersededReportEventFacts(ctx context.Context, cutoff time.Time, attemptLimit, eventLimit int) (int64, error)
 }
 
+const MaxBlockedDaysIssueLimit = 5000
+
+type BlockedDaysQuery struct {
+	Projects  []tracker.ProjectID
+	Principal string
+	From      time.Time
+	To        time.Time
+	Filter    Filter
+	Limit     int
+}
+
+type BlockedDayCount struct {
+	Date   string
+	Issues int
+}
+
+type ProjectBlockedDays struct {
+	ProjectID tracker.ProjectID
+	Days      []BlockedDayCount
+}
+
+type BlockedDaysReader interface {
+	ReadBlockedDays(ctx context.Context, query BlockedDaysQuery) ([]ProjectBlockedDays, error)
+}
+
 func PruneSupersededEvents(ctx context.Context, writer any, now time.Time) error {
 	compactor, ok := writer.(EventFactCompactionWriter)
 	if !ok {

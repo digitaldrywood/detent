@@ -99,6 +99,11 @@ type AnalyticsQueue struct {
 	Partial  bool              `json:"partial"`
 }
 
+type AnalyticsBlockedNight struct {
+	Date   string `json:"date"`
+	Issues int    `json:"issues"`
+}
+
 type AnalyticsResidence struct {
 	AnalyticsResidenceSummary
 	Source         string                            `json:"source"`

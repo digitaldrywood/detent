@@ -39,9 +39,10 @@ type postgresProductivityMetrics struct {
 }
 
 type postgresProductivityProject struct {
-	ProjectID string                      `json:"project_id"`
-	Current   postgresProductivityMetrics `json:"current"`
-	Previous  postgresProductivityMetrics `json:"previous"`
+	ProjectID     string                               `json:"project_id"`
+	Current       postgresProductivityMetrics          `json:"current"`
+	Previous      postgresProductivityMetrics          `json:"previous"`
+	BlockedNights []operatortool.AnalyticsBlockedNight `json:"blocked_nights"`
 }
 
 type postgresOrganizationProductivity struct {
@@ -182,7 +183,7 @@ func (s *Service) readOrganizationProductivityPostgres(ctx context.Context, cred
 	projectIndex := make(map[string]int, len(projectIDsValue))
 	for _, project := range projectIDsValue {
 		projectIndex[project] = len(out.Projects)
-		out.Projects = append(out.Projects, postgresProductivityProject{ProjectID: project})
+		out.Projects = append(out.Projects, postgresProductivityProject{ProjectID: project, BlockedNights: []operatortool.AnalyticsBlockedNight{}})
 	}
 	if len(projectIDsTyped) == 0 {
 		return out, nil
@@ -204,6 +205,7 @@ func (s *Service) readOrganizationProductivityPostgres(ctx context.Context, cred
 	var history []reportstore.ProjectHistory
 	var landings []reportstore.LandingFact
 	var issueCosts map[reportstore.CompletionCostItem]reportstore.CompletionCostFact
+	var blockedDays []reportstore.ProjectBlockedDays
 	var priorRecorded bool
 	var historyAvailable, landingsAvailable bool
 	err := s.config.TenantRepository.ReadTenant(ctx, tracker.OrganizationID(s.config.Hosted.OrganizationID), corestore.Serving, func(reader tenantstore.Reader) error {
@@ -307,11 +309,27 @@ func (s *Service) readOrganizationProductivityPostgres(ctx context.Context, cred
 		if err != nil {
 			return err
 		}
+		if blockedReader, ok := reader.(reportstore.BlockedDaysReader); ok {
+			doneBlocked := timeSpan(ctx, "productivity_blocked_nights")
+			blockedDays, err = blockedReader.ReadBlockedDays(ctx, reportstore.BlockedDaysQuery{
+				Projects:  projectIDsTyped,
+				Principal: query.Principal,
+				From:      w.From,
+				To:        w.To,
+				Filter:    query.Filter,
+				Limit:     reportstore.MaxBlockedDaysIssueLimit,
+			})
+			doneBlocked()
+			if err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	if err != nil {
 		return out, fmt.Errorf("read PostgreSQL report facts: %w", err)
 	}
+	applyProductivityBlockedNights(out.Projects, projectIndex, blockedDays)
 	actors := map[string]tracker.Actor{}
 	if len(actorSources) > 0 {
 		content := eventstore.NewContent(s.runDetailStoreFor(ctx))
@@ -594,6 +612,7 @@ func (s *Service) readOrganizationProductivityFromRollups(ctx context.Context, p
 	var priorRecorded bool
 	var rows []reportstore.HourlyRollup
 	var actorRows []reportstore.ActorSummary
+	var blockedDays []reportstore.ProjectBlockedDays
 	err := s.config.TenantRepository.ReadTenant(ctx, org, corestore.Serving, func(reader tenantstore.Reader) error {
 		rollupReader, ok := reader.(reportstore.RollupReader)
 		if !ok {
@@ -627,6 +646,19 @@ func (s *Service) readOrganizationProductivityFromRollups(ctx context.Context, p
 		doneActors := timeSpan(ctx, "productivity_actors")
 		actorRows, err = rollupReader.QueryReportActorsSummary(ctx, ids, prior.From, w.From, w.To)
 		doneActors()
+		if err != nil {
+			return err
+		}
+		if blockedReader, ok := reader.(reportstore.BlockedDaysReader); ok {
+			doneBlocked := timeSpan(ctx, "productivity_blocked_nights")
+			blockedDays, err = blockedReader.ReadBlockedDays(ctx, reportstore.BlockedDaysQuery{
+				Projects: ids,
+				From:     w.From,
+				To:       w.To,
+				Limit:    reportstore.MaxBlockedDaysIssueLimit,
+			})
+			doneBlocked()
+		}
 		return err
 	})
 	if err != nil || !covered {
@@ -650,11 +682,13 @@ func (s *Service) readOrganizationProductivityFromRollups(ctx context.Context, p
 	for _, project := range projectIDsValue {
 		projectIndex[project] = len(out.Projects)
 		out.Projects = append(out.Projects, postgresProductivityProject{
-			ProjectID: project,
-			Current:   postgresProductivityMetrics{ChangesLanded: new(int), CompletionCost: new(float64), Worked: new(int), Reworked: new(int)},
-			Previous:  postgresProductivityMetrics{ChangesLanded: new(int), CompletionCost: new(float64), Worked: new(int), Reworked: new(int)},
+			ProjectID:     project,
+			Current:       postgresProductivityMetrics{ChangesLanded: new(int), CompletionCost: new(float64), Worked: new(int), Reworked: new(int)},
+			Previous:      postgresProductivityMetrics{ChangesLanded: new(int), CompletionCost: new(float64), Worked: new(int), Reworked: new(int)},
+			BlockedNights: []operatortool.AnalyticsBlockedNight{},
 		})
 	}
+	applyProductivityBlockedNights(out.Projects, projectIndex, blockedDays)
 	type histPair struct {
 		current, previous [reportstore.CycleHistogramBuckets]int
 	}
@@ -782,4 +816,18 @@ func (s *Service) readOrganizationProductivityFromRollups(ctx context.Context, p
 	out.FiledBy = productivityActors(filedBy)
 	out.CompletedBy = productivityActors(completedBy)
 	return out, true, nil
+}
+
+func applyProductivityBlockedNights(projects []postgresProductivityProject, projectIndex map[string]int, perProject []reportstore.ProjectBlockedDays) {
+	for _, item := range perProject {
+		idx, ok := projectIndex[string(item.ProjectID)]
+		if !ok {
+			continue
+		}
+		nights := make([]operatortool.AnalyticsBlockedNight, len(item.Days))
+		for i, d := range item.Days {
+			nights[i] = operatortool.AnalyticsBlockedNight{Date: d.Date, Issues: d.Issues}
+		}
+		projects[idx].BlockedNights = nights
+	}
 }

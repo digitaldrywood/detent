@@ -37,8 +37,9 @@ type reportsBucket struct {
 type HostedReportsReport struct {
 	Pipeline      PipelineReport         `json:"pipeline"`
 	Requests      *requestmetrics.Report `json:"requests,omitempty"`
-	Analytics     NativeAnalyticsProject `json:"analytics"`
-	Completion    reportsCompletion      `json:"completion"`
+	Analytics     NativeAnalyticsProject               `json:"analytics"`
+	BlockedNights []operatortool.AnalyticsBlockedNight `json:"blocked_nights"`
+	Completion    reportsCompletion                    `json:"completion"`
 	Previous      reportsCompletion      `json:"previous"`
 	Series        []reportsSeriesBucket  `json:"series"`
 	FailedIssues  int                    `json:"failed_issues"`

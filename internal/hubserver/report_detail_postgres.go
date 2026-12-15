@@ -101,6 +101,7 @@ func (s *Service) readPostgresHostedReport(ctx context.Context, credential hubap
 	var costAvailable bool
 	var usage postgresReportUsage
 	var completionCosts map[reportstore.CompletionCostItem]reportstore.CompletionCostFact
+	var blockedDays []reportstore.ProjectBlockedDays
 	var priorRecorded bool
 	err := s.config.TenantRepository.ReadTenant(ctx, tracker.OrganizationID(s.config.Hosted.OrganizationID), corestore.Serving, func(reader tenantstore.Reader) error {
 		store, ok := reader.(reportstore.Reader)
@@ -174,6 +175,19 @@ func (s *Service) readPostgresHostedReport(ctx context.Context, credential hubap
 		if err != nil {
 			return err
 		}
+		if blockedReader, ok := reader.(reportstore.BlockedDaysReader); ok {
+			blockedDays, err = blockedReader.ReadBlockedDays(ctx, reportstore.BlockedDaysQuery{
+				Projects:  ids,
+				Principal: query.Principal,
+				From:      w.From,
+				To:        w.To,
+				Filter:    query.Filter,
+				Limit:     reportstore.MaxBlockedDaysIssueLimit,
+			})
+			if err != nil {
+				return err
+			}
+		}
 
 		return err
 	})
@@ -201,6 +215,7 @@ func (s *Service) readPostgresHostedReport(ctx context.Context, credential hubap
 		}
 	}
 	applyPostgresReportCompletionCosts(&out, facts, completionCosts, w, prior, compare)
+	applyBlockedNights(&out, blockedDays)
 	if openFactsAvailable {
 		out.OpenWork, out.Unavailable = postgresReportOpenWork(openFacts, w.To, out.Unavailable)
 	}
@@ -228,6 +243,7 @@ func (s *Service) readProjectReportFromRollups(ctx context.Context, projectStrs 
 	var covered bool
 	var priorRecorded bool
 	var rows []reportstore.HourlyRollup
+	var blockedDays []reportstore.ProjectBlockedDays
 	err := s.config.TenantRepository.ReadTenant(ctx, org, corestore.Serving, func(reader tenantstore.Reader) error {
 		rollupReader, ok := reader.(reportstore.RollupReader)
 		if !ok {
@@ -253,6 +269,17 @@ func (s *Service) readProjectReportFromRollups(ctx context.Context, projectStrs 
 			}
 		}
 		rows, err = rollupReader.QueryReportRollups(ctx, ids, queryFrom, w.To, queryFrom, bucketDur)
+		if err != nil {
+			return err
+		}
+		if blockedReader, ok := reader.(reportstore.BlockedDaysReader); ok {
+			blockedDays, err = blockedReader.ReadBlockedDays(ctx, reportstore.BlockedDaysQuery{
+				Projects: ids,
+				From:     w.From,
+				To:       w.To,
+				Limit:    reportstore.MaxBlockedDaysIssueLimit,
+			})
+		}
 		return err
 	})
 	if err != nil || !covered {
@@ -378,8 +405,34 @@ func (s *Service) readProjectReportFromRollups(ctx context.Context, projectStrs 
 	out.Analytics.Source = "postgres_typed_hourly_rollups"
 	out.Stages = []reportdata.Stage{}
 	out.Spend = []reportdata.Spend{}
+	applyBlockedNights(&out, blockedDays)
 	if !compare {
 		out = withoutPriorPeriod(out)
 	}
 	return out, true, nil
+}
+
+func applyBlockedNights(out *hostedReportsReport, perProject []reportstore.ProjectBlockedDays) {
+	nights := mergeBlockedNights(perProject)
+	out.BlockedNights = nights
+	out.Analytics.BlockedNights = nights
+}
+
+func mergeBlockedNights(perProject []reportstore.ProjectBlockedDays) []operatortool.AnalyticsBlockedNight {
+	if len(perProject) == 0 {
+		return []operatortool.AnalyticsBlockedNight{}
+	}
+	days := perProject[0].Days
+	out := make([]operatortool.AnalyticsBlockedNight, len(days))
+	for i, d := range days {
+		out[i] = operatortool.AnalyticsBlockedNight{Date: d.Date, Issues: d.Issues}
+	}
+	for _, proj := range perProject[1:] {
+		for i, d := range proj.Days {
+			if i < len(out) {
+				out[i].Issues += d.Issues
+			}
+		}
+	}
+	return out
 }
