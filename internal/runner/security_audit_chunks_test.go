@@ -45,7 +45,11 @@ func (b *chunkAuditBackend) RunTurn(ctx context.Context, req AgentTurnRequest, u
 		b.t.Fatal("source bytes skipped or duplicated")
 	}
 	b.covered.WriteString(input.Diff)
-	if input.Chunk.Index > 0 && req.Resume.ThreadID != "audit-thread" {
+	if b.mode == "resume unsupported" {
+		if !agentResumeEmpty(req.Resume) {
+			return AgentTurnResult{}, ErrAgentResumeUnsupported
+		}
+	} else if input.Chunk.Index > 0 && req.Resume.ThreadID != "audit-thread" {
 		b.t.Fatal("cross-file context was not retained in the provider conversation")
 	}
 	if _, err := os.Stat(req.Workspace); err != nil {
@@ -65,6 +69,9 @@ func (b *chunkAuditBackend) RunTurn(ctx context.Context, req AgentTurnRequest, u
 		}
 	}
 	result := AgentTurnResult{ThreadID: "audit-thread", SessionID: fmt.Sprintf("audit-thread-turn-%d", input.Chunk.Index), AuthenticationMode: "api_key"}
+	if b.mode == "resume unsupported" {
+		result.ThreadID = fmt.Sprintf("independent-thread-%d", input.Chunk.Index)
+	}
 	if b.mode == "reported cost" {
 		result.ReportedCostMicros = new(int64(1000 * (input.Chunk.Index + 1)))
 		result.CostSource = "provider"
@@ -134,7 +141,7 @@ func (b *chunkAuditBackend) RunTurn(ctx context.Context, req AgentTurnRequest, u
 
 func TestRunnerChunkedAudit(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"pass", "zero usage", "auxiliary zero usage", "refused zero after started", "cumulative usage", "reported cost", "early finding", "late finding", "provider failure", "malformed", "mismatched conversation", "missing conversation", "missing process", "tool use", "cancelled", "usage budget", "resume unavailable", "timeout", "process reap failure", "artifact reap failure"} {
+	for _, mode := range []string{"pass", "zero usage", "auxiliary zero usage", "refused zero after started", "cumulative usage", "reported cost", "early finding", "late finding", "provider failure", "malformed", "mismatched conversation", "missing conversation", "missing process", "tool use", "cancelled", "usage budget", "resume unavailable", "resume unsupported", "timeout", "process reap failure", "artifact reap failure"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			run := func(t *testing.T) {
@@ -142,6 +149,9 @@ func TestRunnerChunkedAudit(t *testing.T) {
 				defer cancel()
 				backend := &chunkAuditBackend{t: t, mode: mode, cancel: cancel}
 				if mode == "resume unavailable" {
+					backend.verifyErr = ErrAgentResumeUnavailable
+				}
+				if mode == "resume unsupported" {
 					backend.verifyErr = ErrAgentResumeUnsupported
 				}
 				cfg := config.Default()
@@ -210,7 +220,7 @@ func TestRunnerChunkedAudit(t *testing.T) {
 						}
 					}
 				}
-				wantError := mode != "pass" && mode != "early finding" && mode != "late finding" && mode != "cumulative usage" && mode != "reported cost" && mode != "zero usage" && mode != "auxiliary zero usage"
+				wantError := mode != "pass" && mode != "early finding" && mode != "late finding" && mode != "cumulative usage" && mode != "reported cost" && mode != "zero usage" && mode != "auxiliary zero usage" && mode != "resume unsupported"
 				if (err != nil) != wantError {
 					t.Fatalf("audit error = %v", err)
 				}
@@ -238,7 +248,11 @@ func TestRunnerChunkedAudit(t *testing.T) {
 					}
 					return
 				}
-				if backend.covered.String() != snapshot.Diff || sessionStore.finished.Turns != int64(len(backend.requests)) || execution.SessionID != 73 || execution.InvocationID == "" || execution.ProviderThreadID != "audit-thread" {
+				wantThreadID := "audit-thread"
+				if mode == "resume unsupported" {
+					wantThreadID = fmt.Sprintf("independent-thread-%d", len(backend.requests)-1)
+				}
+				if backend.covered.String() != snapshot.Diff || sessionStore.finished.Turns != int64(len(backend.requests)) || execution.SessionID != 73 || execution.InvocationID == "" || execution.ProviderThreadID != wantThreadID {
 					t.Fatal("aggregate lost complete source or runtime attribution")
 				}
 				wantTokens := int64(10 * len(backend.requests))

@@ -44,6 +44,10 @@ func Capture(ctx context.Context, directory, base, head string) (tracker.ChangeS
 }
 
 func CaptureWithGit(ctx context.Context, directory, base, head string, git checkpoint.GitRunner) (capture tracker.ChangeSourceCapture, err error) {
+	return CaptureWithBlobRecovery(ctx, directory, base, head, git, nil)
+}
+
+func CaptureWithBlobRecovery(ctx context.Context, directory, base, head string, git checkpoint.GitRunner, restoreBlobs func(context.Context, []string) error) (capture tracker.ChangeSourceCapture, err error) {
 	if !gitexec.ValidHead(base) || !gitexec.ValidHead(head) || base == head {
 		return capture, errors.New("change source capture requires immutable base and head")
 	}
@@ -81,7 +85,20 @@ func CaptureWithGit(ctx context.Context, directory, base, head string, git check
 			return capture, fmt.Errorf("%w: excluded source path %q", checkpoint.ErrUnsafe, path)
 		}
 	}
-	if err := checkpoint.History(ctx, git, base, head, paths); err != nil {
+	if err := checkpoint.HistoryWithBlobRestore(ctx, git, base, head, paths, func(restoreCtx context.Context, oids []string) error {
+		if restoreBlobs == nil || len(oids) == 0 {
+			return nil
+		}
+		var missing []string
+		if err := gitexec.WithDiffInspection(restoreCtx, directory, "", head, func(inspectionCtx context.Context) error {
+			var err error
+			missing, err = missingBlobs(inspectionCtx, directory, oids)
+			return err
+		}); err != nil || len(missing) == 0 {
+			return err
+		}
+		return restoreBlobs(restoreCtx, missing)
+	}); err != nil {
 		return capture, err
 	}
 	var diff, patch, objectsList, packHash string
@@ -98,7 +115,7 @@ func CaptureWithGit(ctx context.Context, directory, base, head string, git check
 		if err != nil {
 			return err
 		}
-		if err := checkPatchBaseBlobs(inspectionCtx, ctx, directory, diff, git); err != nil {
+		if err := checkPatchBaseBlobs(inspectionCtx, ctx, directory, diff, git, restoreBlobs); err != nil {
 			return err
 		}
 		objectsList, err = objects(inspectionCtx, directory, base, head, git)
@@ -147,7 +164,33 @@ func CaptureWithGit(ctx context.Context, directory, base, head string, git check
 	return capture, capture.Source.Validate(base, head, capture.Bundle)
 }
 
-func checkPatchBaseBlobs(ctx, recoverCtx context.Context, directory, diff string, git checkpoint.GitRunner) error {
+func missingBlobs(ctx context.Context, directory string, ids []string) ([]string, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	output, err := gitexec.WithInput(ctx, directory, []string{"GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL="}, false,
+		strings.Join(ids, "\n")+"\n", "cat-file", "--batch-check=%(objectname) %(objecttype)")
+	if err != nil {
+		return nil, fmt.Errorf("inspect Git blobs: %w", err)
+	}
+	lines := strings.Split(strings.TrimSuffix(output, "\n"), "\n")
+	if len(lines) != len(ids) {
+		return nil, errors.New("unexpected result count inspecting Git blobs")
+	}
+	var missing []string
+	for i, oid := range ids {
+		switch lines[i] {
+		case oid + " blob":
+		case oid + " missing":
+			missing = append(missing, oid)
+		default:
+			return nil, fmt.Errorf("git object %s is not a blob", oid)
+		}
+	}
+	return missing, nil
+}
+
+func checkPatchBaseBlobs(ctx, recoverCtx context.Context, directory, diff string, git checkpoint.GitRunner, restoreBlobs func(context.Context, []string) error) error {
 	seen := make(map[string]struct{})
 	var ids []string
 	for diff != "" {
@@ -182,15 +225,27 @@ func checkPatchBaseBlobs(ctx, recoverCtx context.Context, directory, diff string
 	if len(lines) != len(ids) {
 		return errors.New("unexpected result count inspecting base-side diff blobs")
 	}
+	var missing []string
 	for i, oid := range ids {
 		switch lines[i] {
 		case oid + " blob":
 		case oid + " missing":
-			if _, err := git(recoverCtx, "cat-file", "blob", oid); err != nil {
-				return fmt.Errorf("read base-side diff blob %s: %w", oid, err)
-			}
+			missing = append(missing, oid)
 		default:
 			return fmt.Errorf("base-side diff object %s is not a blob", oid)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	if restoreBlobs != nil {
+		if err := restoreBlobs(recoverCtx, missing); err != nil {
+			return fmt.Errorf("read base-side diff blob %s: %w", missing[0], err)
+		}
+	}
+	for _, oid := range missing {
+		if _, err := git(recoverCtx, "cat-file", "blob", oid); err != nil {
+			return fmt.Errorf("read base-side diff blob %s: %w", oid, err)
 		}
 	}
 	return nil
