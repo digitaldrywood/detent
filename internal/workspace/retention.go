@@ -226,7 +226,3 @@ func (l *LocalGit) retentionHost(request RetentionRequest) *retention.Host {
 func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest) (RetentionTotals, error) {
 	return l.retentionHost(request).SweepRetention(ctx, retentionRequestFromWorkspace(request))
 }
-
-func (l *LocalGit) sweepScratchParents(ctx context.Context, root *os.Root, base string, parents []string, request RetentionRequest, total *RemovalTotal) error {
-	return l.retentionHost(request).SweepScratchParents(ctx, root, base, parents, retentionRequestFromWorkspace(request), total)
-}

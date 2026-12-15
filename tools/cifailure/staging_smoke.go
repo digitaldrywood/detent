@@ -46,6 +46,7 @@ var smokeSkipped = strings.Fields(`
  upload_conversation_attachment create_project_action patch_project_action delete_project_action create_project_action_run
  artifact_access publish_release_pick associate_release_pick create_change publish_change_version discuss_change review_change view_change_file
  approve_change_review_policy bind_artifact_service
+ bulk_move_items bulk_edit_items create_triage_session upsert_triage_items pause_project unpause_project
 `)
 
 var smokeWrites = strings.Fields(`file_issue edit_item add_comment edit_comment move_item set_dependency order_item set_queue_priority archive_item restore_item set_priority update_project_integration rename_project set_project_icon`)

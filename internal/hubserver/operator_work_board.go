@@ -77,20 +77,8 @@ func (s *Service) executeWaitForChanges(ctx context.Context, call operatortool.C
 		}
 	}
 	if d := s.dashboard; d != nil {
-		hooks.Register = func(reg boardops.WaitRegistration) (<-chan struct{}, func(), bool) {
-			sub := &dashboardSubscription{scope: reg.Scope, sequence: reg.Sequence, grantVersion: reg.GrantVersion, access: reg.Access, waiter: reg.Waiter}
-			if !d.add(sub) {
-				return nil, nil, false
-			}
-			return sub.done, func() { d.remove(sub) }, true
-		}
-		hooks.RegisterRunner = func(reg boardops.RunnerWaitRegistration) (<-chan struct{}, func(), bool) {
-			sub := &dashboardSubscription{scope: reg.Scope, sequence: reg.Sequence, grantVersion: reg.GrantVersion, access: reg.Access, runnerWaiter: reg.Waiter, nextTransition: reg.NextTransition}
-			if !d.add(sub) {
-				return nil, nil, false
-			}
-			return sub.done, func() { d.remove(sub) }, true
-		}
+		hooks.Register = d.registerBoardWaiter
+		hooks.RegisterRunner = d.registerRunnerWaiter
 		hooks.NewTimer = func(dur time.Duration) (<-chan time.Time, func()) {
 			timer := d.config.NewTimer(dur)
 			return timer.C, timer.Stop
