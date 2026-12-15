@@ -130,6 +130,12 @@ func (s *Service) accessAuthority(scope hubscope.NativeScope, write bool) access
 	return hubauth.Authority(s.authInput(scope), write)
 }
 func (s *Service) AuthorizeAccessScope(ctx context.Context, r accessstore.Reader, scope hubscope.NativeScope, write bool) error {
+	if scope.ProgressOrigin != nil && nativeProgressActor(scope) && scope.Credential.ID == nativeProgressHubCredentialID {
+		if err := scope.ProgressOrigin.AuthorizePlatformDefect(s, scope.Organization, scope.Project); err != nil {
+			return err
+		}
+		return nil
+	}
 	return hubapi.FromFeatureError(s.requestAuth().Authorize(ctx, r, s.authInput(scope), write))
 }
 func (s *Service) accessWebSession(ctx context.Context, hash string, now time.Time) (auth.Session, error) {

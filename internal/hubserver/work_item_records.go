@@ -1525,6 +1525,9 @@ func (s *Service) prepareLinkedScheduledExistingOwner(ctx context.Context, scope
 }
 
 func (s *Service) mutateCompatibilityDependency(ctx context.Context, scope hubscope.NativeScope, source corestore.WorkItem, request operatortool.WorkArguments, command tracker.Mutation) (json.RawMessage, error) {
+	if scope.Credential.Scope == hubapi.APIScopeWorker {
+		return nil, hubapi.NativePublicInvalid("Runner credentials cannot perform this work item mutation")
+	}
 	if strings.TrimSpace(command.IdempotencyKey) == "" || len(command.IdempotencyKey) > 128 {
 		return nil, hubapi.NativePublicInvalid("An idempotency key of at most 128 bytes is required")
 	}

@@ -120,6 +120,15 @@ type Decision struct {
 	DefectBody        string              `json:"defect_body,omitempty"`
 }
 
+type DefectLink struct {
+	OrganizationID string `json:"organization_id,omitempty"`
+	ProjectID      string `json:"project_id,omitempty"`
+	IssueID        string `json:"issue_id,omitempty"`
+	URL            string `json:"url,omitempty"`
+	Title          string `json:"title,omitempty"`
+	Status         string `json:"status,omitempty"`
+}
+
 type Record struct {
 	AttemptID        string `json:"attempt_id,omitempty"`
 	NextStep         string `json:"next_step,omitempty"`
@@ -131,6 +140,7 @@ type Record struct {
 	Decision         Decision
 	CommentID        string
 	DefectIssueID    string
+	Defect           *DefectLink `json:"defect,omitempty"`
 }
 
 func (request Request) NeedsCheck() bool {
@@ -462,7 +472,7 @@ func validateRecordBinding(request Request, id string, record Record) error {
 	if record.RequestID != id || record.ProjectID != request.ProjectID || record.IssueID != request.IssueID || record.EvidenceRevision != request.EvidenceRevision {
 		return errors.New("progress decision binding differs")
 	}
-	if record.CommentID == "" || record.Decision.Outcome == SystemDefect && record.DefectIssueID == "" {
+	if record.CommentID == "" {
 		return errors.New("progress decision publication receipts missing")
 	}
 	return nil

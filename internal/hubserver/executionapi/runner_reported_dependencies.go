@@ -19,6 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/issueorigin"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workpad"
 )
@@ -170,6 +171,13 @@ func (d DependencyDeps) PrepareRunnerDependencies(ctx context.Context, scope hub
 	content := eventstore.NewContent(d.Details())
 	for _, target := range result.endpoints[1:] {
 		if existing[target.NativeID] {
+			continue
+		}
+		targetPlan, err := d.LoadPlan(ctx, scope, string(target.NativeID), "", nil)
+		if err != nil {
+			return nil, false, err
+		}
+		if origin, ok := issueorigin.Parse(targetPlan.Issue.Body); ok && origin.Kind == "worker" {
 			continue
 		}
 		plan.Current = result.Final
