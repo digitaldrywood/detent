@@ -5917,4 +5917,161 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 			t.Fatalf("native landing staging ownership record was not retired: %v", statErr)
 		}
 	})
+
+	t.Run("preserves registered paginated and replaced landing directories from orphan sweep", func(t *testing.T) {
+		t.Parallel()
+		backend := retentionBackend(t)
+		attachBareOrigin(t, backend.sourceRoot)
+
+		operatorRoot := t.TempDir()
+		operatorCount := maxLandingRegistrationScans + 6
+		for i := range operatorCount {
+			opPath := filepath.Join(operatorRoot, fmt.Sprintf("operator-%03d", i))
+			runGit(t, backend.sourceRoot, "worktree", "add", "--detach", opPath, "HEAD")
+		}
+
+		makeAttemptLandingPath := func(attemptID, issueNum string) string {
+			attempt := AttemptWorkspace{Organization: "org_first", Project: "prj_example", Attempt: attemptID}
+			issue := Issue{ProjectID: "prj_example", ID: "wi_" + issueNum, Identifier: "prj_example#" + issueNum, AttemptWorkspace: attempt}
+			return filepath.Join(backend.root, "landing-"+workspaceIssueKey(issue))
+		}
+
+		lockedLanding := makeAttemptLandingPath("attempt_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "2001")
+		runGit(t, backend.sourceRoot, "worktree", "add", "--detach", lockedLanding, "HEAD")
+		if err := backend.recordLandingOwnership(t.Context(), lockedLanding); err != nil {
+			t.Fatalf("recordLandingOwnership(lockedLanding) error = %v", err)
+		}
+		lockedAdminDir := strings.TrimSpace(runGit(t, lockedLanding, "rev-parse", "--absolute-git-dir"))
+		runGit(t, backend.sourceRoot, "worktree", "lock", lockedLanding)
+		if err := os.Chtimes(lockedLanding, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+
+		dirtyLanding := makeAttemptLandingPath("attempt_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "2002")
+		runGit(t, backend.sourceRoot, "worktree", "add", "--detach", dirtyLanding, "HEAD")
+		if err := backend.recordLandingOwnership(t.Context(), dirtyLanding); err != nil {
+			t.Fatalf("recordLandingOwnership(dirtyLanding) error = %v", err)
+		}
+		dirtyAdminDir := strings.TrimSpace(runGit(t, dirtyLanding, "rev-parse", "--absolute-git-dir"))
+		const dirtyContent = "unpublished landing work\n"
+		if err := os.WriteFile(filepath.Join(dirtyLanding, "unpublished.txt"), []byte(dirtyContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(dirtyLanding, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+
+		cleanLanding := makeAttemptLandingPath("attempt_cccccccccccccccccccccccccccccccc", "2003")
+		runGit(t, backend.sourceRoot, "worktree", "add", "--detach", cleanLanding, "HEAD")
+		if err := backend.recordLandingOwnership(t.Context(), cleanLanding); err != nil {
+			t.Fatalf("recordLandingOwnership(cleanLanding) error = %v", err)
+		}
+		cleanAdminDir := strings.TrimSpace(runGit(t, cleanLanding, "rev-parse", "--absolute-git-dir"))
+		if err := os.Chtimes(cleanLanding, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+
+		replacedForeignRepo := makeAttemptLandingPath("attempt_dddddddddddddddddddddddddddddddd", "2004")
+		runGit(t, backend.sourceRoot, "worktree", "add", "--detach", replacedForeignRepo, "HEAD")
+		if err := backend.recordLandingOwnership(t.Context(), replacedForeignRepo); err != nil {
+			t.Fatalf("recordLandingOwnership(replacedForeignRepo) error = %v", err)
+		}
+		replacedForeignAdmin := strings.TrimSpace(runGit(t, replacedForeignRepo, "rev-parse", "--absolute-git-dir"))
+		if err := os.RemoveAll(replacedForeignAdmin); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(replacedForeignRepo, filepath.Join(t.TempDir(), "old-foreign-repo")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(replacedForeignRepo, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, replacedForeignRepo, "init")
+		const foreignContent = "foreign operator repo\n"
+		if err := os.WriteFile(filepath.Join(replacedForeignRepo, "foreign.txt"), []byte(foreignContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(replacedForeignRepo, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+
+		replacedPlainDir := makeAttemptLandingPath("attempt_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "2005")
+		runGit(t, backend.sourceRoot, "worktree", "add", "--detach", replacedPlainDir, "HEAD")
+		if err := backend.recordLandingOwnership(t.Context(), replacedPlainDir); err != nil {
+			t.Fatalf("recordLandingOwnership(replacedPlainDir) error = %v", err)
+		}
+		replacedPlainAdmin := strings.TrimSpace(runGit(t, replacedPlainDir, "rev-parse", "--absolute-git-dir"))
+		if err := os.RemoveAll(replacedPlainAdmin); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(replacedPlainDir, filepath.Join(t.TempDir(), "old-plain-dir")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(replacedPlainDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		const plainContent = "operator replacement dir\n"
+		if err := os.WriteFile(filepath.Join(replacedPlainDir, "operator-note.txt"), []byte(plainContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(replacedPlainDir, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+
+		genuineOrphan := makeAttemptLandingPath("attempt_ffffffffffffffffffffffffffffffff", "2006")
+		runGit(t, backend.sourceRoot, "worktree", "add", "--detach", genuineOrphan, "HEAD")
+		if err := backend.recordLandingOwnership(t.Context(), genuineOrphan); err != nil {
+			t.Fatalf("recordLandingOwnership(genuineOrphan) error = %v", err)
+		}
+		genuineOrphanAdmin := strings.TrimSpace(runGit(t, genuineOrphan, "rev-parse", "--absolute-git-dir"))
+		if err := os.RemoveAll(genuineOrphanAdmin); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(genuineOrphan, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+
+		req := RetentionRequest{
+			Now:          now,
+			Organization: "org_first",
+			Project:      "prj_example",
+		}
+		for pass := 1; pass <= 6; pass++ {
+			_, _ = backend.SweepRetention(WithCleanupBatch(t.Context(), 8), req)
+		}
+
+		if _, statErr := os.Stat(lockedLanding); statErr != nil {
+			t.Fatalf("locked paginated landing worktree was removed: %v", statErr)
+		}
+		if _, statErr := os.Stat(lockedAdminDir); statErr != nil {
+			t.Fatalf("locked paginated landing registration was removed: %v", statErr)
+		}
+		if got, readErr := os.ReadFile(filepath.Join(dirtyLanding, "unpublished.txt")); readErr != nil || string(got) != dirtyContent {
+			t.Fatalf("dirty paginated landing worktree was removed or altered: content=%q err=%v", string(got), readErr)
+		}
+		if _, statErr := os.Stat(dirtyAdminDir); statErr != nil {
+			t.Fatalf("dirty paginated landing registration was removed: %v", statErr)
+		}
+		if got, readErr := os.ReadFile(filepath.Join(replacedForeignRepo, "foreign.txt")); readErr != nil || string(got) != foreignContent {
+			t.Fatalf("replaced foreign git repo at landing path was removed or altered: content=%q err=%v", string(got), readErr)
+		}
+		if gitInfo, statErr := os.Lstat(filepath.Join(replacedForeignRepo, ".git")); statErr != nil || !gitInfo.IsDir() {
+			t.Fatalf("replaced foreign git repo .git directory missing: info=%v err=%v", gitInfo, statErr)
+		}
+		if got, readErr := os.ReadFile(filepath.Join(replacedPlainDir, "operator-note.txt")); readErr != nil || string(got) != plainContent {
+			t.Fatalf("replaced plain directory at landing path was removed or altered: content=%q err=%v", string(got), readErr)
+		}
+		if _, statErr := os.Stat(cleanLanding); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("clean expired paginated landing checkout was not retired: %v", statErr)
+		}
+		if _, statErr := os.Stat(cleanAdminDir); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("clean expired paginated landing registration was not retired: %v", statErr)
+		}
+		if _, statErr := os.Stat(genuineOrphan); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("genuine orphan landing checkout was not retired: %v", statErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(backend.root, cleanupOwnershipRecordRelativePath(genuineOrphan))); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("genuine orphan landing ownership record was not retired: %v", statErr)
+		}
+	})
 }

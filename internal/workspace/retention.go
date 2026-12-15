@@ -1092,13 +1092,43 @@ func looksLikeBareGitRepo(root *os.Root, name string) (bool, error) {
 	return objectsInfo.IsDir(), nil
 }
 
-func (l *LocalGit) orphanLandingOwnedOrPlain(ctx context.Context, root *os.Root, sourceCommon, name, fullPath string) (bool, error) {
-	owned, err := l.cleanupOwnershipRecorded(ctx, fullPath)
-	if err != nil {
-		return false, err
+func (l *LocalGit) orphanLandingOwnedOrPlain(ctx context.Context, root *os.Root, sourceCommon, name, fullPath string, dirInfo fs.FileInfo) (bool, error) {
+	if sourceCommon == "" {
+		var err error
+		sourceCommon, err = gitCommonDir(ctx, l.sourceRoot)
+		if err != nil {
+			return false, err
+		}
 	}
-	if owned {
-		return true, nil
+	relRecord := cleanupOwnershipRecordRelativePath(fullPath)
+	record, recErr := readOwnershipRecordFromRoot(root, relRecord)
+	hasRecord := false
+	if recErr == nil {
+		if !l.validOwnershipRecordWithSource(relRecord, record, sourceCommon) {
+			return false, nil
+		}
+		hasRecord = true
+		if record.WorktreeGitDir != "" {
+			if !validWorktreeGitDirPath(sourceCommon, record.WorktreeGitDir) {
+				return false, nil
+			}
+			if _, statErr := os.Lstat(record.WorktreeGitDir); statErr == nil {
+				return false, nil
+			} else if !errors.Is(statErr, fs.ErrNotExist) {
+				return false, statErr
+			}
+		}
+		if record.CheckoutIdentity != "" {
+			currentID, idErr := checkoutDirIdentityFromRoot(root, name, dirInfo)
+			if idErr != nil {
+				return false, idErr
+			}
+			if currentID != record.CheckoutIdentity {
+				return false, nil
+			}
+		}
+	} else if !errors.Is(recErr, fs.ErrNotExist) {
+		return false, recErr
 	}
 	gitInfo, err := root.Lstat(filepath.Join(name, ".git"))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -1111,14 +1141,8 @@ func (l *LocalGit) orphanLandingOwnedOrPlain(ctx context.Context, root *os.Root,
 	if err != nil {
 		return false, err
 	}
-	if gitInfo.IsDir() {
+	if gitInfo.IsDir() || !gitInfo.Mode().IsRegular() {
 		return false, nil
-	}
-	if sourceCommon == "" {
-		sourceCommon, err = gitCommonDir(ctx, l.sourceRoot)
-		if err != nil {
-			return false, err
-		}
 	}
 	raw, err := root.ReadFile(filepath.Join(name, ".git"))
 	if err != nil {
@@ -1132,10 +1156,14 @@ func (l *LocalGit) orphanLandingOwnedOrPlain(ctx context.Context, root *os.Root,
 	if !filepath.IsAbs(target) {
 		target = filepath.Join(fullPath, target)
 	}
-	if !pathWithin(filepath.Join(sourceCommon, "worktrees"), bestEffortCanonicalPath(target)) {
+	canonicalTarget := bestEffortCanonicalPath(target)
+	if !pathWithin(filepath.Join(sourceCommon, "worktrees"), canonicalTarget) {
 		return false, nil
 	}
-	if _, statErr := os.Stat(target); statErr == nil {
+	if hasRecord && record.WorktreeGitDir != "" && canonicalTarget != bestEffortCanonicalPath(record.WorktreeGitDir) {
+		return false, nil
+	}
+	if _, statErr := os.Lstat(target); statErr == nil {
 		return false, nil
 	} else if !errors.Is(statErr, fs.ErrNotExist) {
 		return false, statErr
@@ -1162,7 +1190,7 @@ func (l *LocalGit) sweepOrphanLandingDir(ctx context.Context, root *os.Root, sou
 	if info.ModTime().IsZero() || request.Now.Before(info.ModTime().Add(time.Hour)) {
 		return false, nil
 	}
-	eligible, err := l.orphanLandingOwnedOrPlain(ctx, root, sourceCommon, name, fullPath)
+	eligible, err := l.orphanLandingOwnedOrPlain(ctx, root, sourceCommon, name, fullPath, info)
 	if err != nil {
 		return false, err
 	}
@@ -1189,8 +1217,12 @@ func (l *LocalGit) sweepOrphanLandingDir(ctx context.Context, root *os.Root, sou
 	if err := cleanupRetentionScratchVolumes(ctx, root, name, fullPath); err != nil {
 		return false, err
 	}
-	if err := removeRetentionPath(root, name, total); err != nil {
+	removed, err := l.removeVerifiedRetentionDirPath(root, name, info, total)
+	if err != nil {
 		return false, err
+	}
+	if !removed {
+		return false, nil
 	}
 	return false, l.removeOwnershipRecord(fullPath)
 }
