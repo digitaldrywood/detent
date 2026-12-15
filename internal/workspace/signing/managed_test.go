@@ -651,6 +651,54 @@ func TestSetupManagedSigningPreservesManualKey(t *testing.T) {
 				wantNoFile: true,
 			},
 			{
+				name: "simultaneous XDG manual signing and traditional gitconfig preserves XDG signer",
+				setup: func(t *testing.T, home string) string {
+					manualKey := filepath.Join(home, ".ssh", "xdg_both_manual_ed25519")
+					if err := os.MkdirAll(filepath.Dir(manualKey), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if out, err := exec.CommandContext(t.Context(), "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", manualKey).CombinedOutput(); err != nil {
+						t.Fatalf("ssh-keygen xdg both manual key: %v (%s)", err, string(out))
+					}
+					xdgCfg := filepath.Join(home, ".config", "git", "config")
+					if err := os.MkdirAll(filepath.Dir(xdgCfg), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					xdgContent := "[user]\n\tsigningkey = " + manualKey + ".pub\n[gpg]\n\tformat = ssh\n[commit]\n\tgpgsign = true\n"
+					if err := os.WriteFile(xdgCfg, []byte(xdgContent), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					mainCfg := filepath.Join(home, ".gitconfig")
+					mainContent := "[user]\n\tname = Both User\n\temail = both@example.invalid\n"
+					if err := os.WriteFile(mainCfg, []byte(mainContent), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					return ""
+				},
+				wantReused: true,
+				wantEmail:  "both@example.invalid",
+			},
+			{
+				name: "simultaneous XDG manual signingkey without gpgsign and traditional gitconfig fails closed",
+				setup: func(t *testing.T, home string) string {
+					xdgCfg := filepath.Join(home, ".config", "git", "config")
+					if err := os.MkdirAll(filepath.Dir(xdgCfg), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					xdgContent := "[user]\n\tsigningkey = ~/.ssh/xdg_both_disabled.pub\n"
+					if err := os.WriteFile(xdgCfg, []byte(xdgContent), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					mainCfg := filepath.Join(home, ".gitconfig")
+					mainContent := "[user]\n\tname = Both User\n\temail = both@example.invalid\n"
+					if err := os.WriteFile(mainCfg, []byte(mainContent), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					return ""
+				},
+				wantErr: ErrSigningKeyNotOwned,
+			},
+			{
 				name: "included config from default gitconfig with working manual ssh signing",
 				setup: func(t *testing.T, home string) string {
 					manualKey := filepath.Join(home, ".ssh", "inc_manual_ed25519")

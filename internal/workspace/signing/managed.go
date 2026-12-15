@@ -942,8 +942,9 @@ func verifyManagedSSHCommitSigning(ctx context.Context, homeDir, explicitGitConf
 
 func probeWithConfig(ctx context.Context, source, homeDir, explicitGitConfig string, fallback Identity) (Policy, error) {
 	cmd := exec.CommandContext(ctx, "git")
+	cmd.Dir = source
 	cmd.Args = []string{"git", "-C", source, "config", "--null", "--list"}
-	cmd.Env = gitGlobalConfigEnv(homeDir, explicitGitConfig)
+	cmd.Env = append(gitGlobalConfigEnv(homeDir, explicitGitConfig), "GIT_CEILING_DIRECTORIES="+source)
 	out, err := cmd.Output()
 	if err != nil {
 		return Policy{}, fmt.Errorf("read git signing configuration: %w", err)
@@ -1062,25 +1063,31 @@ func shouldIsolateXDGConfig(homeDir string) bool {
 	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func getEffectiveGitConfig(ctx context.Context, homeDir, explicitGitConfig string, args ...string) (string, bool, error) {
+func getEffectiveGitConfig(ctx context.Context, homeDir, explicitGitConfig string, args ...string) (_ string, _ bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return "", false, err
 	}
+	scratch, err := gitexec.Scratch()
+	if err != nil {
+		return "", false, fmt.Errorf("prepare git config lookup scratch: %w", err)
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(scratch)) }()
 	cmd := exec.CommandContext(ctx, "git")
-	cmd.Args = append([]string{"git", "config", "--global", "--includes"}, args...)
-	cmd.Env = gitGlobalConfigEnv(homeDir, explicitGitConfig)
-	out, err := cmd.CombinedOutput()
-	if err == nil {
+	cmd.Dir = scratch
+	cmd.Args = append([]string{"git", "-C", scratch, "config", "--includes"}, args...)
+	cmd.Env = append(gitGlobalConfigEnv(homeDir, explicitGitConfig), "GIT_CEILING_DIRECTORIES="+scratch)
+	out, runErr := cmd.CombinedOutput()
+	if runErr == nil {
 		return strings.TrimSpace(string(out)), true, nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return "", false, ctxErr
 	}
 	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+	if errors.As(runErr, &exitErr) && exitErr.ExitCode() == 1 {
 		return "", false, nil
 	}
-	return "", false, fmt.Errorf("git config %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	return "", false, fmt.Errorf("git config %s: %w (%s)", strings.Join(args, " "), runErr, strings.TrimSpace(string(out)))
 }
 
 func getGitConfig(ctx context.Context, gitConfig, key string) (string, bool, error) {

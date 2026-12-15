@@ -372,6 +372,21 @@ class SpriteBootstrapTests(unittest.TestCase):
             path = self.fake_bin / name
             path.write_text(STUB)
             path.chmod(0o755)
+        if shutil.which("timeout") is None:
+            timeout_shim = self.fake_bin / "timeout"
+            timeout_shim.write_text(
+                "#!/bin/bash\n"
+                "while [[ $# -gt 0 ]]; do\n"
+                "    case $1 in\n"
+                "        --kill-after=*) shift ;;\n"
+                "        -k|--kill-after|-s|--signal) shift 2 ;;\n"
+                "        --*) shift ;;\n"
+                "        *) shift; break ;;\n"
+                "    esac\n"
+                "done\n"
+                'exec "$@"\n'
+            )
+            timeout_shim.chmod(0o755)
         archives = [("go.tar.gz", "go/bin/go")]
         for arch, target in (("amd64", "x86_64-unknown-linux-musl"), ("arm64", "aarch64-unknown-linux-musl")):
             archives.extend((
