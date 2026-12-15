@@ -62,6 +62,10 @@ type Uploader interface {
 	Finalize(context.Context, string, string, *artifact.Capture) (artifact.Reference, error)
 }
 
+type objectLister interface {
+	Objects(context.Context, string) ([]artifact.Object, error)
+}
+
 func Upload(ctx context.Context, uploader Uploader, reservation artifact.Reservation, raw []byte) (artifact.Reference, error) {
 	limit := reservation.Bytes
 	reservation.Bytes = int64(len(raw)) + artifact.MaxManifestBytes + validationManifestBudget(len(raw), validationPartBytes)
@@ -80,7 +84,25 @@ func Upload(ctx context.Context, uploader Uploader, reservation artifact.Reserva
 				return artifact.Reference{}, fmt.Errorf("store Change validation: part limit %d cannot carry a %d byte receipt within its reservation: %w", upload.PartLimit, len(raw), artifact.ErrQuota)
 			}
 		}
-		for sequence, offset := 0, 0; offset < len(raw); sequence++ {
+		startSeq, startOffset := 0, 0
+		if lister, ok := uploader.(objectLister); ok && (upload.RetainedBytes > 0 || upload.ManifestRevision > 0) {
+			objects, err := lister.Objects(ctx, upload.ArtifactID)
+			if err != nil {
+				return artifact.Reference{}, fmt.Errorf("reconcile Change validation: %w", err)
+			}
+			for i, obj := range objects {
+				if obj.Sequence != i || obj.Offset != int64(startOffset) || obj.Size <= 0 || obj.Size > int64(len(raw)-startOffset) {
+					return artifact.Reference{}, fmt.Errorf("reconcile Change validation: %w", artifact.ErrIntegrity)
+				}
+				chunk := raw[startOffset : startOffset+int(obj.Size)]
+				if artifact.Digest(chunk) != obj.SHA256 {
+					return artifact.Reference{}, fmt.Errorf("reconcile Change validation: %w", artifact.ErrIntegrity)
+				}
+				startOffset += int(obj.Size)
+				startSeq++
+			}
+		}
+		for sequence, offset := startSeq, startOffset; offset < len(raw); sequence++ {
 			end := min(offset+partBytes, len(raw))
 			for end < len(raw) && end > offset && !utf8.RuneStart(raw[end]) {
 				end--

@@ -981,7 +981,16 @@ func (r *Runner) finishExecution(ctx context.Context, req RunRequest, backend wo
 		}
 		artifactCtx, cancel := r.artifactCompletionContext(ctx, req.Execution)
 		defer cancel()
-		if err := writer.FinalizeArtifactsWithSpoolCount(artifactCtx, spool.directory, spool.chunks); err != nil {
+		if err := r.retryArtifactTransfer(artifactCtx, func() error {
+			return writer.FinalizeArtifactsWithSpoolCount(artifactCtx, spool.directory, spool.chunks)
+		}); err != nil {
+			if cleanup {
+				preserveCtx, preserveCancel := r.completionContext(ctx)
+				if _, preserveErr := preserveWorkspace(preserveCtx, backend, issue); preserveErr != nil && !errors.Is(preserveErr, ErrWorkspacePreservationUnavailable) && (issue.AttemptWorkspace.Key() != "" || !errors.Is(preserveErr, workspace.ErrMissingWorkspace)) {
+					r.logger.Warn("preserve native workspace after artifact finalization failure", "issue_id", req.Issue.ID, "error", preserveErr)
+				}
+				preserveCancel()
+			}
 			return fmt.Errorf("finalize artifacts: %w", err)
 		}
 		spool.directory = ""
@@ -1290,7 +1299,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 						binding, bindingErr := r.sourceStep(ctx, req, backend, info, issue, "validation")
 						var previous tracker.NativeStepReceipt
 						if bindingErr == nil {
-							previous, bindingErr = loadStep(ctx, req.Execution, binding)
+							previous, bindingErr = r.loadStep(ctx, req.Execution, binding)
 						}
 						var receipt gate.CommandResult
 						runErr := bindingErr
@@ -1338,7 +1347,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 							}
 							binding.Validation = &receipt
 							if err == nil {
-								err = recordStep(ctx, req.Execution, binding)
+								err = r.recordStep(ctx, req.Execution, binding)
 							}
 							if err == nil {
 								err = recorder.RecordSourceValidation(ctx, receipt)
@@ -1384,7 +1393,9 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 		if req.artifactSpool != nil {
 			req.artifactSpool.directory = info.Path
 		} else {
-			artifactErr = artifacts.FinalizeArtifacts(artifactCtx, info.Path)
+			artifactErr = r.retryArtifactTransfer(artifactCtx, func() error {
+				return artifacts.FinalizeArtifacts(artifactCtx, info.Path)
+			})
 		}
 	}
 	var diffErr error
@@ -2031,7 +2042,7 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 	if err != nil {
 		return err
 	}
-	previous, err := loadStep(ctx, req.Execution, binding)
+	previous, err := r.loadStep(ctx, req.Execution, binding)
 	if err != nil {
 		return failedStep("validator", err)
 	}
@@ -2046,7 +2057,7 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 		if err := r.observeFinalizingPhase(ctx, req); err != nil {
 			return result, err
 		}
-		return result, recordStep(ctx, req.Execution, binding)
+		return result, r.recordStep(ctx, req.Execution, binding)
 	}
 	var result gate.ValidatorResult
 	var previousIdentity agentidentity.Identity
@@ -2127,7 +2138,7 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 	if err != nil {
 		return false, err
 	}
-	previous, err := loadStep(ctx, req.Execution, binding)
+	previous, err := r.loadStep(ctx, req.Execution, binding)
 	if err != nil {
 		return false, failedStep("review", err)
 	}
@@ -2143,7 +2154,7 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 		if err := r.observeFinalizingPhase(ctx, req); err != nil {
 			return result, err
 		}
-		return result, recordStep(ctx, req.Execution, binding)
+		return result, r.recordStep(ctx, req.Execution, binding)
 	}
 	var result gate.ValidatorResult
 	var previousIdentity agentidentity.Identity

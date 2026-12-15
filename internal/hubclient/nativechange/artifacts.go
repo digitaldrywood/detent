@@ -31,6 +31,7 @@ type logSegmentOffset struct {
 type nativeArtifacts struct {
 	mu                sync.Mutex
 	client            *artifact.Client
+	transport         http.RoundTripper
 	directory         string
 	base              string
 	head              string
@@ -40,6 +41,8 @@ type nativeArtifacts struct {
 	reconnected       bool
 	logPendingSpool   bool
 	logReplayDisabled bool
+	logUncertain      bool
+	diffUncertain     bool
 	spooledChunks     int
 	logBaseBytes      int64
 	uploaded          int64
@@ -53,6 +56,30 @@ type nativeArtifacts struct {
 	diff              artifact.Upload
 	journalRoot       string
 	capture           func(context.Context, string, string) (artifact.GitCapture, error)
+}
+
+func (a *nativeArtifacts) clientTransportLocked() http.RoundTripper {
+	if a.client != nil && a.client.Transport != nil {
+		return a.client.Transport
+	}
+	return a.transport
+}
+
+func (e *nativeExecution) SetArtifactTransport(transport http.RoundTripper) {
+	a := &e.artifacts
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.transport = transport
+	if a.client != nil {
+		a.client.Transport = transport
+	}
+}
+
+func (e *nativeExecution) artifactTransport() http.RoundTripper {
+	a := &e.artifacts
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.clientTransportLocked()
 }
 
 func (e *nativeExecution) attemptDiffCommits() (base, head string, err error) {
@@ -180,7 +207,7 @@ func (a *nativeArtifacts) bindServiceLocked(ctx context.Context, client *api.Cli
 				return false, artifact.ErrDenied
 			}
 			a.reservation.ServiceID, a.reservation.Mode, a.reservation.HostedOptIn = binding.ServiceID, binding.Mode, binding.HostedOptIn
-			a.client = &artifact.Client{Origin: binding.Origin, Token: client.ArtifactToken}
+			a.client = &artifact.Client{Origin: binding.Origin, Token: client.ArtifactToken, Transport: a.transport}
 		}
 		if a.client == nil {
 			return false, artifact.ErrMissing
@@ -318,18 +345,27 @@ func writeLogSegmentOffset(spoolDir string, offset logSegmentOffset) error {
 }
 
 func readArtifactManifest(ctx context.Context, native *api.NativeClient, ref artifact.Reference) (artifact.Manifest, error) {
+	return readArtifactManifestWithTransport(ctx, native, ref, nil)
+}
+
+func readArtifactManifestWithTransport(ctx context.Context, native *api.NativeClient, ref artifact.Reference, transport http.RoundTripper) (artifact.Manifest, error) {
 	grant, err := native.ArtifactGrant(ctx, tracker.NativeWorkItemID(ref.WorkItemID), ref.ArtifactID, ref.Revision)
 	if err != nil {
+		if api.NativePublicationUnavailable(err) {
+			return artifact.Manifest{}, fmt.Errorf("request artifact read grant %s rev %d: %w", ref.ArtifactID, ref.Revision, errors.Join(artifact.ErrStorage, err))
+		}
 		return artifact.Manifest{}, fmt.Errorf("request artifact read grant %s rev %d: %w", ref.ArtifactID, ref.Revision, err)
 	}
 	if !artifact.ValidOrigin(grant.Origin) || grant.SHA256 != ref.SHA256 {
 		return artifact.Manifest{}, fmt.Errorf("verify artifact read grant %s rev %d: %w", ref.ArtifactID, ref.Revision, artifact.ErrIntegrity)
 	}
-	transport := &http.Transport{}
-	defer transport.CloseIdleConnections()
+	if transport == nil {
+		owned := &http.Transport{}
+		defer owned.CloseIdleConnections()
+		transport = owned
+	}
 	httpClient := &http.Client{
 		Transport:     transport,
-		Timeout:       30 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	path := fmt.Sprintf("/v1/artifacts/%s/manifests/%d", ref.ArtifactID, ref.Revision)
@@ -340,6 +376,9 @@ func readArtifactManifest(ctx context.Context, native *api.NativeClient, ref art
 	req.Header.Set("Authorization", "Bearer "+grant.Token)
 	resp, err := httpClient.Do(req)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return artifact.Manifest{}, fmt.Errorf("fetch artifact manifest %s rev %d: %w", ref.ArtifactID, ref.Revision, errors.Join(artifact.ErrStorage, ctxErr))
+		}
 		return artifact.Manifest{}, fmt.Errorf("fetch artifact manifest %s rev %d: %w", ref.ArtifactID, ref.Revision, artifact.ErrStorage)
 	}
 	defer resp.Body.Close()
@@ -350,7 +389,13 @@ func readArtifactManifest(ctx context.Context, native *api.NativeClient, ref art
 		return artifact.Manifest{}, fmt.Errorf("fetch artifact manifest %s rev %d (status %d): %w", ref.ArtifactID, ref.Revision, resp.StatusCode, artifact.ErrStorage)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, artifact.MaxManifestBytes+1))
-	if err != nil || int64(len(raw)) > artifact.MaxManifestBytes {
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return artifact.Manifest{}, fmt.Errorf("read artifact manifest %s rev %d: %w", ref.ArtifactID, ref.Revision, errors.Join(artifact.ErrStorage, ctxErr))
+		}
+		return artifact.Manifest{}, fmt.Errorf("read artifact manifest %s rev %d: %w", ref.ArtifactID, ref.Revision, artifact.ErrStorage)
+	}
+	if int64(len(raw)) > artifact.MaxManifestBytes {
 		return artifact.Manifest{}, fmt.Errorf("read artifact manifest %s rev %d: %w", ref.ArtifactID, ref.Revision, artifact.ErrIntegrity)
 	}
 	if artifact.Digest(raw) != ref.SHA256 {
@@ -379,7 +424,7 @@ const (
 	localLogPrefixTruncated
 )
 
-func verifyLocalLogPrefix(ctx context.Context, native *api.NativeClient, spoolDir string, ref artifact.Reference, base logSegmentOffset) (match localLogPrefixMatch, resultErr error) {
+func verifyLocalLogPrefix(ctx context.Context, native *api.NativeClient, spoolDir string, ref artifact.Reference, base logSegmentOffset, transport http.RoundTripper) (match localLogPrefixMatch, resultErr error) {
 	if base.Sequence > ref.Objects || base.Bytes > ref.Bytes {
 		return localLogPrefixAbsent, fmt.Errorf("reconcile log artifact %s: local log offset (%d, %d) exceeds acknowledged receipt (%d, %d): %w", ref.ArtifactID, base.Sequence, base.Bytes, ref.Objects, ref.Bytes, artifact.ErrConflict)
 	}
@@ -404,7 +449,7 @@ func verifyLocalLogPrefix(ctx context.Context, native *api.NativeClient, spoolDi
 		return localLogPrefixFull, nil
 	}
 	expectedLocalBytes := ref.Bytes - base.Bytes
-	manifest, err := readArtifactManifest(ctx, native, ref)
+	manifest, err := readArtifactManifestWithTransport(ctx, native, ref, transport)
 	if err != nil {
 		return localLogPrefixAbsent, err
 	}
@@ -644,7 +689,7 @@ func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *
 		}
 		prefixMatch := localLogPrefixAbsent
 		if ref.Objects > 0 && !segOffset.Pending {
-			prefixMatch, err = verifyLocalLogPrefix(ctx, native, spoolDir, ref, segOffset)
+			prefixMatch, err = verifyLocalLogPrefix(ctx, native, spoolDir, ref, segOffset, a.clientTransportLocked())
 			if err != nil {
 				return err
 			}
@@ -858,7 +903,7 @@ func (a *nativeArtifacts) reconcileDiffWithHubLocked(ctx context.Context, native
 				if ref.State != "complete" || (u.State != "complete" && u.State != "") {
 					return fmt.Errorf("reconcile diff artifact %s: upload state %q != receipt state %q: %w", u.ArtifactID, u.State, ref.State, artifact.ErrConflict)
 				}
-				manifest, err := readArtifactManifest(ctx, native, ref)
+				manifest, err := readArtifactManifestWithTransport(ctx, native, ref, a.clientTransportLocked())
 				if err != nil {
 					return err
 				}
@@ -954,7 +999,7 @@ func (a *nativeArtifacts) reconcileSealedDiffLocked(ctx context.Context, native 
 	if latest.Availability != "available" || latest.Objects < 0 || latest.Bytes < 0 || latest.Kind != "diff" {
 		return artifact.Upload{}, fmt.Errorf("verify diff artifact receipt: %w", artifact.ErrIntegrity)
 	}
-	manifest, err := readArtifactManifest(ctx, native, latest)
+	manifest, err := readArtifactManifestWithTransport(ctx, native, latest, a.clientTransportLocked())
 	if err != nil {
 		return artifact.Upload{}, err
 	}
@@ -1196,9 +1241,120 @@ func (e *nativeExecution) appendArtifactLog(ctx context.Context, delta string, u
 	return err
 }
 
+func (a *nativeArtifacts) reconcileUncertainLogLocked(ctx context.Context) error {
+	if !a.logUncertain || a.log.ArtifactID == "" || a.log.State == "complete" || a.log.State == "interrupted" {
+		return nil
+	}
+	u, err := a.client.Reserve(ctx, a.reservation)
+	if err != nil {
+		return err
+	}
+	if !artifact.ValidID(u.ArtifactID, "artifact") || !uploadMatchesReservation(u, a.reservation) {
+		return fmt.Errorf("verify log artifact reservation: %w", artifact.ErrIntegrity)
+	}
+	if u.ArtifactID != a.log.ArtifactID {
+		return fmt.Errorf("reconcile log artifact %s: reservation does not match existing upload %s: %w", u.ArtifactID, a.log.ArtifactID, artifact.ErrConflict)
+	}
+	a.log = u
+	if u.State == "complete" || u.State == "interrupted" {
+		a.logUncertain = false
+		return nil
+	}
+	objects, err := a.client.Objects(ctx, u.ArtifactID)
+	if err != nil {
+		return err
+	}
+	if _, err := validateVerifiedObjects(u.ArtifactID, objects); err != nil {
+		return err
+	}
+	if len(objects) < a.sequence {
+		return fmt.Errorf("reconcile log artifact %s: verified objects %d < acknowledged %d: %w", u.ArtifactID, len(objects), a.sequence, artifact.ErrConflict)
+	}
+	for seq := a.sequence; seq < len(objects); seq++ {
+		obj := objects[seq]
+		frozen, err := os.ReadFile(filepath.Join(a.directory, "part-"+strconv.Itoa(seq)))
+		if err != nil {
+			return fmt.Errorf("reconcile log artifact %s part %d: %w", u.ArtifactID, seq, err)
+		}
+		if int64(len(frozen)) != obj.Size || artifact.Digest(frozen) != obj.SHA256 {
+			return fmt.Errorf("reconcile log artifact %s part %d: %w", u.ArtifactID, seq, artifact.ErrIntegrity)
+		}
+		a.sequence++
+		a.uploaded += obj.Size
+	}
+	a.logUncertain = false
+	return nil
+}
+
+func (a *nativeArtifacts) reconcileUncertainDiffLocked(ctx context.Context, attemptID string, bundle artifact.GitCapture) error {
+	if !a.diffUncertain || a.diff.ArtifactID == "" || a.diff.State == "complete" {
+		return nil
+	}
+	r := a.reservation
+	r.Kind, r.Key = "diff", attemptID+":diff"
+	u, err := a.client.Reserve(ctx, r)
+	if err != nil {
+		return err
+	}
+	if !artifact.ValidID(u.ArtifactID, "artifact") || !uploadMatchesReservation(u, r) {
+		return fmt.Errorf("verify diff artifact reservation: %w", artifact.ErrIntegrity)
+	}
+	if u.ArtifactID != a.diff.ArtifactID {
+		return fmt.Errorf("reconcile diff artifact %s: reservation does not match existing upload %s: %w", u.ArtifactID, a.diff.ArtifactID, artifact.ErrConflict)
+	}
+	if u.State == "complete" {
+		var expectedBytes int64
+		for _, part := range bundle.Parts {
+			expectedBytes += int64(len(part.Data))
+		}
+		prefix := artifact.FinalizePrefix{Objects: len(bundle.Parts), Bytes: expectedBytes}
+		ref, err := a.client.FinalizeWithPrefix(ctx, u.ArtifactID, "complete", &bundle.Capture, prefix)
+		if err != nil {
+			return err
+		}
+		if ref.ArtifactID != u.ArtifactID || ref.State != "complete" || ref.Objects != prefix.Objects || ref.Bytes != prefix.Bytes {
+			return fmt.Errorf("finalize diff artifact %s: sealed (%s, %d, %d) != expected (complete, %d, %d): %w", u.ArtifactID, ref.State, ref.Objects, ref.Bytes, prefix.Objects, prefix.Bytes, artifact.ErrConflict)
+		}
+		a.diff = u
+		a.diff.State = "complete"
+		a.diffSequence = prefix.Objects
+		a.diffBytes = prefix.Bytes
+		a.diffUncertain = false
+		return nil
+	}
+	if u.State != "uploading" {
+		return fmt.Errorf("reconcile diff artifact %s: unexpected state %q: %w", u.ArtifactID, u.State, artifact.ErrConflict)
+	}
+	objects, err := a.client.Objects(ctx, u.ArtifactID)
+	if err != nil {
+		return err
+	}
+	totalBytes, err := validateVerifiedObjects(u.ArtifactID, objects)
+	if err != nil {
+		return err
+	}
+	if len(objects) < a.diffSequence {
+		return fmt.Errorf("reconcile diff artifact %s: verified objects %d < acknowledged %d: %w", u.ArtifactID, len(objects), a.diffSequence, artifact.ErrConflict)
+	}
+	if err := verifyDiffPrefix(u.ArtifactID, bundle, objects); err != nil {
+		return err
+	}
+	a.diff = u
+	a.diffObjects = objects
+	a.diffSequence = len(objects)
+	a.diffBytes = totalBytes
+	a.diffUncertain = false
+	return nil
+}
+
 func (a *nativeArtifacts) flush(ctx context.Context, native *api.NativeClient, final bool) (resultErr error) {
 	if a.logReplayDisabled {
 		return nil
+	}
+	if a.log.ArtifactID != "" && a.logUncertain {
+		if err := a.reconcileUncertainLogLocked(ctx); err != nil {
+			return err
+		}
 	}
 	if a.log.ArtifactID == "" {
 		if native != nil {
@@ -1307,6 +1463,7 @@ func (a *nativeArtifacts) flush(ctx context.Context, native *api.NativeClient, f
 		}
 		p := artifact.Part{Sequence: a.sequence, MediaType: "text/plain; charset=utf-8", SHA256: artifact.Digest(data), Data: data}
 		if _, err := a.client.Append(ctx, a.log.ArtifactID, p); err != nil {
+			a.logUncertain = true
 			return err
 		}
 		a.sequence++
@@ -1422,6 +1579,7 @@ func (a *nativeArtifacts) finalizeLogLocked(ctx context.Context, native *api.Nat
 		prefix := artifact.FinalizePrefix{Objects: a.sequence, Bytes: a.logBaseBytes + a.uploaded}
 		ref, err := a.client.FinalizeWithPrefix(ctx, a.log.ArtifactID, state, nil, prefix)
 		if err != nil {
+			a.logUncertain = true
 			if !bestEffort {
 				return err
 			}
@@ -1530,7 +1688,7 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 			}
 		}
 		a.directory = spoolDir
-	} else if !reconciled && a.client != nil && recovered && e.claim.source != nil && e.claim.source.NativeClient() != nil {
+	} else if !reconciled && !a.diffUncertain && a.client != nil && recovered && e.claim.source != nil && e.claim.source.NativeClient() != nil {
 		if err := a.reconcileWithHubLocked(ctx, e.claim.source.NativeClient(), e.data.AttemptID, a.directory, bestEffortLogs, bestEffortLogs); err != nil {
 			return err
 		}
@@ -1697,6 +1855,11 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 			}
 			a.diff = u
 		}
+		if a.diff.State != "complete" && a.diffUncertain {
+			if err := a.reconcileUncertainDiffLocked(ctx, e.data.AttemptID, bundle); err != nil {
+				return err
+			}
+		}
 		if a.diff.State != "complete" {
 			if len(a.diffObjects) == 0 && (recovered || a.diff.RetainedBytes > 0 || a.diffSequence > 0) {
 				objects, err := a.client.Objects(ctx, a.diff.ArtifactID)
@@ -1722,6 +1885,7 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 			for _, part := range bundle.Parts[a.diffSequence:] {
 				obj, err := a.client.Append(ctx, a.diff.ArtifactID, part)
 				if err != nil {
+					a.diffUncertain = true
 					return err
 				}
 				a.diffObjects = append(a.diffObjects, obj)
@@ -1731,12 +1895,14 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 			prefix := artifact.FinalizePrefix{Objects: a.diffSequence, Bytes: a.diffBytes}
 			ref, err := a.client.FinalizeWithPrefix(ctx, a.diff.ArtifactID, "complete", &bundle.Capture, prefix)
 			if err != nil {
+				a.diffUncertain = true
 				return err
 			}
 			if ref.ArtifactID != a.diff.ArtifactID || ref.State != "complete" || ref.Objects != prefix.Objects || ref.Bytes != prefix.Bytes {
 				return fmt.Errorf("finalize diff artifact %s: sealed (%s, %d, %d) != expected (complete, %d, %d): %w", a.diff.ArtifactID, ref.State, ref.Objects, ref.Bytes, prefix.Objects, prefix.Bytes, artifact.ErrConflict)
 			}
 			a.diff.State = "complete"
+			a.diffUncertain = false
 		}
 	}
 	logCtx := ctx

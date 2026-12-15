@@ -102,7 +102,7 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 	if err != nil {
 		return false, err
 	}
-	previous, err := loadStep(ctx, req.Execution, binding)
+	previous, err := r.loadStep(ctx, req.Execution, binding)
 	if err != nil {
 		return false, failedStep("security_audit", err)
 	}
@@ -127,7 +127,7 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 			return false, err
 		}
 		binding.CompletedAt, binding.SecurityAudit = review.Run.CompletedAt, &review
-		if err := recordStep(ctx, req.Execution, binding); err != nil {
+		if err := r.recordStep(ctx, req.Execution, binding); err != nil {
 			return false, err
 		}
 		if err := execution.RecordSecurityAudit(ctx, review); err != nil {
@@ -186,7 +186,7 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 			if err := r.observeFinalizingPhase(ctx, req); err != nil {
 				return err
 			}
-			if err := recordStep(ctx, req.Execution, binding); err != nil {
+			if err := r.recordStep(ctx, req.Execution, binding); err != nil {
 				return err
 			}
 			if err := r.observeFinalizingPhase(ctx, req); err != nil {

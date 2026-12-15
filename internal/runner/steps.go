@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
+	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
@@ -62,18 +64,63 @@ func stepBinding(execution Execution, step string, source tracker.NativeCheckpoi
 	return tracker.NativeStepReceipt{Step: step, Source: source, Change: change, PolicyID: recovery.Lease.PolicyID, ReviewState: tracker.NativeStepReviewState(recovery), ReviewEpoch: tracker.NativeStepReviewEpoch(recovery)}
 }
 
-func recordStep(ctx context.Context, execution Execution, receipt tracker.NativeStepReceipt) error {
+func (r *Runner) recordStep(ctx context.Context, execution Execution, receipt tracker.NativeStepReceipt) error {
 	if recorder, ok := stepExecution(execution); ok {
-		return failedStep(receipt.Step, recorder.RecordStep(ctx, receipt))
+		return failedStep(receipt.Step, r.retryArtifactTransfer(ctx, func() error {
+			return recorder.RecordStep(ctx, receipt)
+		}))
 	}
 	return nil
 }
 
-func loadStep(ctx context.Context, execution Execution, binding tracker.NativeStepReceipt) (tracker.NativeStepReceipt, error) {
-	if source, ok := stepExecution(execution); ok {
-		return source.Step(ctx, binding)
+const (
+	artifactTransferMaxAttempts = 4
+	artifactTransferBaseBackoff = 250 * time.Millisecond
+)
+
+func isTransientArtifactError(err error) bool {
+	return errors.Is(err, artifact.ErrStorage) || errors.Is(err, artifact.ErrAuthorization)
+}
+
+func (r *Runner) retryArtifactTransfer(ctx context.Context, op func() error) error {
+	var ceiling time.Duration
+	if r != nil {
+		workflow, _, _, _ := r.runtimeSnapshot()
+		ceiling = durationFromMillis(workflow.Config.Agent.MaxRetryBackoffMS)
 	}
-	return tracker.NativeStepReceipt{}, nil
+	if ceiling <= 0 {
+		ceiling = defaultSupervisorMaxRetryBackoff
+	}
+	var err error
+	for attempt := 1; attempt <= artifactTransferMaxAttempts; attempt++ {
+		err = op()
+		if err == nil || !isTransientArtifactError(err) || ctx.Err() != nil || attempt == artifactTransferMaxAttempts {
+			return err
+		}
+		delay := JitteredFailureRetryDelay(failureRetryDelay(attempt, artifactTransferBaseBackoff, ceiling))
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return errors.Join(err, context.Cause(ctx))
+		case <-timer.C:
+		}
+	}
+	return err
+}
+
+func (r *Runner) loadStep(ctx context.Context, execution Execution, binding tracker.NativeStepReceipt) (tracker.NativeStepReceipt, error) {
+	source, ok := stepExecution(execution)
+	if !ok {
+		return tracker.NativeStepReceipt{}, nil
+	}
+	var receipt tracker.NativeStepReceipt
+	err := r.retryArtifactTransfer(ctx, func() error {
+		var readErr error
+		receipt, readErr = source.Step(ctx, binding)
+		return readErr
+	})
+	return receipt, err
 }
 
 func nativeTurnResumeAttempt(recovery tracker.NativeRecovery) *tracker.NativeAttempt {
@@ -95,7 +142,7 @@ func (r *Runner) recordAgentStep(ctx context.Context, req RunRequest, backend wo
 	source := executionCheckpoint(state)
 	receipt := stepBinding(req.Execution, "agent_turn", source, tracker.NativeChangeReference{})
 	receipt.CompletedAt, receipt.CompletionBody = r.now(), message
-	return recordStep(ctx, req.Execution, receipt)
+	return r.recordStep(ctx, req.Execution, receipt)
 }
 
 func (r *Runner) sourceStep(ctx context.Context, req RunRequest, backend workspace.Backend, info workspace.Info, issue workspace.Issue, step string) (tracker.NativeStepReceipt, error) {
@@ -119,13 +166,13 @@ func (r *Runner) finalizeNativeCommit(ctx context.Context, req RunRequest, backe
 	if err != nil {
 		return "", err
 	}
-	previous, err := loadStep(ctx, req.Execution, binding)
+	previous, err := r.loadStep(ctx, req.Execution, binding)
 	if err != nil || previous.Step != "" && previous.Source.WorktreeState != "dirty" && binding.Source.WorktreeState != "dirty" && !req.repairResume && !issue.NoChangeNeeded && !req.publicationRecovery(RunModeImplement) {
 		return previous.FinalizedBaseSHA, err
 	}
 	agentBinding := binding
 	agentBinding.Step = "agent_turn"
-	agent, err := loadStep(ctx, req.Execution, agentBinding)
+	agent, err := r.loadStep(ctx, req.Execution, agentBinding)
 	if err != nil {
 		return "", err
 	}
@@ -143,11 +190,11 @@ func (r *Runner) finalizeNativeCommit(ctx context.Context, req RunRequest, backe
 	receipt.FinalizedBaseSHA = base
 	if agent.Step != "" {
 		agent.Source = receipt.Source
-		if err := recordStep(ctx, req.Execution, agent); err != nil {
+		if err := r.recordStep(ctx, req.Execution, agent); err != nil {
 			return "", err
 		}
 	}
-	return base, recordStep(ctx, req.Execution, receipt)
+	return base, r.recordStep(ctx, req.Execution, receipt)
 }
 
 func validationStepBinding(execution Execution, input NativeValidation, step string) (tracker.NativeStepReceipt, error) {
