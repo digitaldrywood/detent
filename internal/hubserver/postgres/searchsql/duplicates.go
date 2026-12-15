@@ -13,6 +13,7 @@ FROM native_work_item_page_dirty d
 JOIN issues i ON i.organization_id=d.organization_id AND i.project_id=d.project_id AND i.native_id=d.work_item_id AND NOT i.archived
 WHERE d.organization_id=$1 AND d.project_id=$2 AND d.kind='item'
  AND (NOT $3::boolean OR i.actor_principal_id=$4)
+ AND (NOT $6::boolean OR NOT EXISTS(SELECT 1 FROM hosted_members hm WHERE hm.organization_id=$1 AND hm.principal_id=i.actor_principal_id AND hm.role='reporter'))
 ORDER BY i.number ASC,i.native_id ASC
 LIMIT $5`
 
@@ -49,6 +50,7 @@ SELECT c.work_item_id,c.number,c.revision,p.title,left(p.body,$9),c.terminal,c.w
  FROM matched m JOIN issues i ON i.organization_id=$1 AND i.project_id=$2 AND i.native_id=m.work_item_id AND ($18::boolean OR i.revision=m.revision) AND NOT i.archived
  WHERE (m.keyed OR (cardinality($4::text[])>0 AND m.title_hits>=$5) OR (cardinality($6::text[])>0 AND m.body_hits>=$7))
   AND (NOT $8::boolean OR i.actor_principal_id=$13)
+  AND (NOT $11::boolean OR NOT EXISTS(SELECT 1 FROM hosted_members hm WHERE hm.organization_id=$1 AND hm.principal_id=i.actor_principal_id AND hm.role='reporter'))
 ) c JOIN native_work_item_pages p ON p.organization_id=$1 AND p.project_id=$2 AND p.work_item_id=c.work_item_id
 WHERE (c.keyed AND c.keyed_rank<=$14) OR c.term_rank<=$14
 ORDER BY c.keyed DESC,c.hits DESC,c.number DESC,c.work_item_id`

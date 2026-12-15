@@ -104,7 +104,7 @@ func (s *session) DuplicateSources(ctx context.Context, query searchstore.Duplic
 		for i, source := range page.Sources {
 			seenIndex[source.Document.WorkItemID] = i
 		}
-		dirtyRows, err := s.db.Query(ctx, searchsql.PendingDirtyIssues, s.organization, query.ProjectID, query.Reporter != nil, principal, searchstore.DuplicateCandidates+1)
+		dirtyRows, err := s.db.Query(ctx, searchsql.PendingDirtyIssues, s.organization, query.ProjectID, query.Reporter != nil, principal, searchstore.DuplicateCandidates+1, query.Machine)
 		if err != nil {
 			return page, mapError(ctx, err)
 		}
