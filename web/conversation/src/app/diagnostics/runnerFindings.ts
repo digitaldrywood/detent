@@ -11,21 +11,39 @@ const PROBLEMS: Record<string, { summary: string; impact: string; action: string
   version_unsupported: { summary: "Runner version is unsupported", impact: "This runner cannot take new work from this Hub.", action: "Runner operator: upgrade Detent to the Hub's supported version." },
 };
 
-export function runnerFindings(runners: readonly FleetRunner[], projects: readonly AccountProject[]) {
-  const rows = new Map<string, {
-    id: string;
-    runners: FleetRunner[];
-    project: string;
-    summary: string;
-    impact: string;
-    action: string;
-  }>();
+export interface RunnerFinding {
+  readonly id: string;
+  readonly runners: FleetRunner[];
+  readonly project: string;
+  readonly summary: string;
+  readonly impact: string;
+  readonly action: string | null;
+  readonly fixCommand: string | null;
+}
+
+function problemSummary(subject: string, message: string, fallback: string, stopped: readonly string[]): string {
+  const hasSpecific = subject !== "" || message !== "";
+  const detail = subject && message
+    ? message.toLowerCase().startsWith(`${subject.toLowerCase()}:`) ? message : `${subject}: ${message}`
+    : message || (subject ? `${subject}: ${fallback}` : fallback);
+  if (stopped.length === 0) return detail;
+  return hasSpecific
+    ? `Not taking work because ${detail}`
+    : `Not taking work because ${fallback.charAt(0).toLowerCase()}${fallback.slice(1)}`;
+}
+
+export function runnerFindings(runners: readonly FleetRunner[], projects: readonly AccountProject[]): RunnerFinding[] {
+  const rows = new Map<string, RunnerFinding>();
   for (const runner of runners) {
     const connection = runner.connection_health ?? runner.health;
     if (["revoked", "expired"].includes(connection)) continue;
     const stopped = [connection === "offline" || connection === "unknown" ? "offline" : "", runner.state !== "active" ? runner.state : ""].filter(Boolean);
     for (const problem of runner.problems ?? []) {
-      const id = JSON.stringify([problem.code, problem.project_id, problem.subject, problem.check, stopped]);
+      const subject = problem.subject?.trim() ?? "";
+      const message = problem.message?.trim() ?? "";
+      const fixHint = problem.fix_hint?.trim() ?? "";
+      const fixCommand = problem.fix_command?.trim() ?? "";
+      const id = JSON.stringify([problem.code, problem.project_id ?? "", subject, problem.check?.trim() ?? "", message, fixHint, fixCommand, stopped]);
       const existing = rows.get(id);
       if (existing) {
         if (!existing.runners.some((entry) => entry.id === runner.id)) existing.runners.push(runner);
@@ -34,10 +52,13 @@ export function runnerFindings(runners: readonly FleetRunner[], projects: readon
       const project = projects.find((entry) => entry.id === problem.project_id);
       const content = PROBLEMS[problem.code] ?? { summary: "Runner check needs attention", impact: "This runner may be unable to prepare work.", action: "Runner operator: inspect the failed local check in the runner's logs." };
       rows.set(id, {
-        id, runners: [runner], project: project?.name ?? (problem.project_id ? "Project unavailable to you" : "Assigned projects"),
-        summary: stopped.length > 0 ? `Not taking work because ${content.summary.charAt(0).toLowerCase()}${content.summary.slice(1)}` : content.summary,
+        id,
+        runners: [runner],
+        project: project?.name ?? (problem.project_id ? "Project unavailable to you" : "Assigned projects"),
+        summary: problemSummary(subject, message, content.summary, stopped),
         impact: stopped.length > 0 ? `This runner is ${stopped.join(" and ")}. ${content.impact}` : content.impact,
-        action: content.action,
+        action: fixHint || (fixCommand ? null : content.action),
+        fixCommand: fixCommand || null,
       });
     }
   }

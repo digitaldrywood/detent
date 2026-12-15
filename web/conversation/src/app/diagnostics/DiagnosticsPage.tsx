@@ -24,6 +24,7 @@ import {
   type DiagnosticsReport,
   type DiagnosticFinding,
 } from "../../contracts/diagnostics.ts";
+import { PathValue } from "../account/controls.tsx";
 import { useAccountApi, useAccountBootstrap } from "../account/context.ts";
 import { getQueryData, scopeOf, setQueryData, useQuery } from "../lib/queryCache.ts";
 import { DIAGNOSTICS_STALE_MS, diagnosticsKey, readDiagnostics, diagnosticsFleetKey, readDiagnosticsFleet, diagnosticsUpdatesKey, readDiagnosticsUpdates } from "./diagnosticsQuery.ts";
@@ -281,7 +282,10 @@ export function DiagnosticsView({
                       <p className="text-sm font-medium">{problem.summary}</p>
                       <p className="text-xs text-muted-foreground">{problem.impact}</p>
                     </div>
-                    <div className="min-w-0"><p className="text-xs text-muted-foreground">{problem.action}</p></div>
+                    <div className="min-w-0 space-y-1.5">
+                      {problem.action ? <p className="text-xs text-muted-foreground break-words">{problem.action}</p> : null}
+                      {problem.fixCommand ? <PathValue value={problem.fixCommand} label="Copy fix command" chip /> : null}
+                    </div>
                   </article>)}
                 </div> : null}
                 {findings === null ? (
