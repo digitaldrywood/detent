@@ -180,7 +180,7 @@ gate:
     block_on:
       - p1
     max_attempts: 3
-    turn_timeout_ms: 180000
+    turn_timeout_ms: 600000
     max_diff_bytes: 262144
   artifact:
     status_field: validation_status
