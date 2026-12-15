@@ -27,18 +27,10 @@ func withBlobRecoveryUsing(git checkpointGitRunner, prepare func(context.Context
 			return output, err
 		}
 		oid := args[2]
-		release, err := prepare(ctx)
-		if err != nil {
-			return "", fmt.Errorf("prepare recovery for required Git blob %s: %w", oid, err)
-		}
-		restoreErr := func() error {
-			defer release()
-			fetchCtx, cancel := context.WithTimeout(ctx, blobRecoveryTimeout)
-			defer cancel()
-			return restore(fetchCtx, oid)
-		}()
-		if restoreErr != nil {
-			return "", fmt.Errorf("restore required Git blob %s: %w", oid, restoreErr)
+		if err := recoverGitBlobsUsing(ctx, []string{oid}, prepare, func(fetchCtx context.Context, missing []string) error {
+			return restore(fetchCtx, missing[0])
+		}); err != nil {
+			return "", err
 		}
 		output, err = git(ctx, args...)
 		if err != nil {
@@ -48,18 +40,102 @@ func withBlobRecoveryUsing(git checkpointGitRunner, prepare func(context.Context
 	}
 }
 
+func recoverGitBlobs(ctx context.Context, dir string, oids []string, env []string, prepare func(context.Context) (func(), error)) error {
+	return recoverGitBlobsUsing(ctx, oids, prepare, func(fetchCtx context.Context, missing []string) error {
+		return restoreGitBlobs(fetchCtx, dir, missing, env)
+	})
+}
+
+func recoverGitBlobsUsing(ctx context.Context, oids []string, prepare func(context.Context) (func(), error), restore func(context.Context, []string) error) error {
+	if len(oids) == 0 {
+		return nil
+	}
+	label := oids[0]
+	release, err := prepare(ctx)
+	if err != nil {
+		return fmt.Errorf("prepare recovery for required Git blob %s: %w", label, err)
+	}
+	restoreErr := func() error {
+		defer release()
+		fetchCtx, cancel := context.WithTimeout(ctx, blobRecoveryTimeout)
+		defer cancel()
+		return restore(fetchCtx, oids)
+	}()
+	if restoreErr != nil {
+		return fmt.Errorf("restore required Git blob %s: %w", label, restoreErr)
+	}
+	return nil
+}
+
 func restoreGitBlob(ctx context.Context, dir, oid string, env []string) error {
-	kind, err := gitexec.ReadPublicationSource(ctx, dir, "cat-file", "-t", oid)
-	if err == nil {
-		if kind = strings.TrimSpace(kind); kind != "blob" {
-			return fmt.Errorf("object is a %s, expected blob", kind)
+	return restoreGitBlobs(ctx, dir, []string{oid}, env)
+}
+
+func restoreGitBlobs(ctx context.Context, dir string, oids []string, env []string) error {
+	if len(oids) == 0 {
+		return nil
+	}
+	unique := make([]string, 0, len(oids))
+	seen := make(map[string]struct{}, len(oids))
+	for _, oid := range oids {
+		if !gitexec.ValidHead(oid) {
+			return errors.New("blob recovery requires full object IDs")
 		}
+		if _, ok := seen[oid]; ok {
+			continue
+		}
+		seen[oid] = struct{}{}
+		unique = append(unique, oid)
+	}
+	var missing []string
+	if len(unique) == 1 {
+		kind, err := gitexec.ReadPublicationSource(ctx, dir, "cat-file", "-t", unique[0])
+		if err == nil {
+			if kind = strings.TrimSpace(kind); kind != "blob" {
+				return fmt.Errorf("object is a %s, expected blob", kind)
+			}
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		missing = unique
+	} else {
+		var output string
+		err := gitexec.WithDiffInspection(ctx, dir, "", "", func(inspectionCtx context.Context) error {
+			var err error
+			output, err = gitexec.WithInput(inspectionCtx, dir, []string{"GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL="}, false,
+				strings.Join(unique, "\n")+"\n", "cat-file", "--batch-check=%(objectname) %(objecttype)")
+			return err
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+		lines := strings.Split(strings.TrimSuffix(output, "\n"), "\n")
+		if len(lines) != len(unique) {
+			return errors.New("unexpected result count inspecting Git blobs")
+		}
+		for i, oid := range unique {
+			switch lines[i] {
+			case oid + " blob":
+			case oid + " missing":
+				missing = append(missing, oid)
+			default:
+				_, kind, _ := strings.Cut(lines[i], " ")
+				return fmt.Errorf("object is a %s, expected blob", strings.TrimSpace(kind))
+			}
+		}
+	}
+	if len(missing) == 0 {
 		return nil
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if err := gitexec.FetchBlob(ctx, dir, defaultGitRemote, oid, env); err != nil {
+	if err := gitexec.FetchBlobs(ctx, dir, defaultGitRemote, missing, env); err != nil {
 		return fmt.Errorf("configured origin could not supply the exact object; verify it is reachable from a published ref: %w", err)
 	}
 	return nil
