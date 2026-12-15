@@ -1934,12 +1934,12 @@ type uncertainContentDeleter interface {
 
 type uncertainContentLocker interface {
 	LockUncertainContentObjects(ctx context.Context, keys []string) ([]string, error)
-	MarkUncertainContentObjectsReclaiming(ctx context.Context, keys []string) error
+	MarkUncertainContentObjectsReclaiming(ctx context.Context, keys []string, reclaimToken string, takeOver bool) ([]string, error)
 }
 
 type uncertainContentWriter interface {
 	RecordUncertainContentObjects(ctx context.Context, refs []attachment.ArchiveReference, ownerToken string, now time.Time) error
-	DeleteReclaimingUncertainContentObjects(ctx context.Context, keys []string, ownerToken string) error
+	FinishReclaimingUncertainContentObjects(ctx context.Context, deletedKeys, releaseKeys []string, reclaimToken, ownerToken string) error
 	DeleteOwnedUncertainContentObjects(ctx context.Context, keys []string, ownerToken string) error
 	uncertainContentDeleter
 }
@@ -2755,8 +2755,8 @@ func deleteUncertainRunEventContent(ctx context.Context, repo tenantstore.Reposi
 	})
 }
 
-func deleteReclaimingUncertainRunEventContent(ctx context.Context, repo tenantstore.Repository, workload corestore.Workload, org tracker.OrganizationID, keys []string, ownerToken string) error {
-	if repo == nil || len(keys) == 0 {
+func finishReclaimingUncertainRunEventContent(ctx context.Context, repo tenantstore.Repository, workload corestore.Workload, org tracker.OrganizationID, deletedKeys, releaseKeys []string, reclaimToken, ownerToken string) error {
+	if repo == nil || reclaimToken == "" || (len(deletedKeys) == 0 && len(releaseKeys) == 0) {
 		return nil
 	}
 	return repo.WriteTenant(ctx, org, workload, func(w tenantstore.Writer) error {
@@ -2764,7 +2764,7 @@ func deleteReclaimingUncertainRunEventContent(ctx context.Context, repo tenantst
 		if !ok {
 			return nil
 		}
-		return writer.DeleteReclaimingUncertainContentObjects(ctx, keys, ownerToken)
+		return writer.FinishReclaimingUncertainContentObjects(ctx, deletedKeys, releaseKeys, reclaimToken, ownerToken)
 	})
 }
 
@@ -2846,7 +2846,12 @@ func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Reposit
 	var releasedKeys []string
 	var referencedKeys []string
 	var deletedKeys []string
+	var releaseClaimKeys []string
 	allSerialized := clearDurable
+	reclaimToken := ""
+	if clearDurable {
+		reclaimToken = hubapi.NewID("rcl")
+	}
 	for start := 0; start < len(owned); start += attachment.ReferenceBatchSize {
 		batch := owned[start:min(start+attachment.ReferenceBatchSize, len(owned))]
 		keys := make([]string, len(batch))
@@ -2855,6 +2860,7 @@ func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Reposit
 		}
 		var referenced []bool
 		var ownedKeys map[string]struct{}
+		var claimedKeys map[string]struct{}
 		serialized := false
 		if clearDurable {
 			if err := repo.WriteTenant(ctx, org, workload, func(w tenantstore.Writer) error {
@@ -2898,8 +2904,13 @@ func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Reposit
 						}
 					}
 					if len(unreferencedNow) > 0 {
-						if err := locker.MarkUncertainContentObjectsReclaiming(ctx, unreferencedNow); err != nil {
+						claimed, err := locker.MarkUncertainContentObjectsReclaiming(ctx, unreferencedNow, reclaimToken, ownerToken == "")
+						if err != nil {
 							return err
+						}
+						claimedKeys = make(map[string]struct{}, len(claimed))
+						for _, key := range claimed {
+							claimedKeys[key] = struct{}{}
 						}
 					}
 					for i, key := range keys {
@@ -2955,6 +2966,12 @@ func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Reposit
 				}
 				continue
 			}
+			if serialized {
+				if _, claimed := claimedKeys[ref.Key]; !claimed {
+					releasedKeys = append(releasedKeys, ref.Key)
+					continue
+				}
+			}
 			var resolved bool
 			var err error
 			if reclaimer, ok := deleter.(attachment.ArchiveContentReclaimer); ok {
@@ -2965,11 +2982,17 @@ func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Reposit
 			}
 			if err != nil {
 				failedRefs = append(failedRefs, ref)
+				if serialized {
+					releaseClaimKeys = append(releaseClaimKeys, ref.Key)
+				}
 				reconcileErr = errors.Join(reconcileErr, fmt.Errorf("delete unreferenced run event content %s: %w", ref.Key, err))
 				continue
 			}
 			if !resolved {
 				failedRefs = append(failedRefs, ref)
+				if serialized {
+					releaseClaimKeys = append(releaseClaimKeys, ref.Key)
+				}
 				continue
 			}
 			deletedKeys = append(deletedKeys, ref.Key)
@@ -2985,9 +3008,9 @@ func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Reposit
 	}
 	if clearDurable {
 		if allSerialized {
-			if len(deletedKeys) > 0 {
-				if delErr := deleteReclaimingUncertainRunEventContent(ctx, repo, workload, org, deletedKeys, ownerToken); delErr != nil {
-					reconcileErr = errors.Join(reconcileErr, fmt.Errorf("delete reclaimed uncertain run event content: %w", delErr))
+			if len(deletedKeys) > 0 || len(releaseClaimKeys) > 0 {
+				if delErr := finishReclaimingUncertainRunEventContent(ctx, repo, workload, org, deletedKeys, releaseClaimKeys, reclaimToken, ownerToken); delErr != nil {
+					reconcileErr = errors.Join(reconcileErr, fmt.Errorf("finish reclaiming uncertain run event content: %w", delErr))
 				}
 			}
 		} else if ownerToken == "" {

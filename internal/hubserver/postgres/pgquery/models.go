@@ -1903,7 +1903,7 @@ type HubUncertainContentObject struct {
 	BindingID         string
 	CustomerOwned     bool
 	OwnerToken        string
-	Reclaiming        bool
+	ReclaimToken      string
 	RecordedAt        time.Time
 }
 

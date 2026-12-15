@@ -1634,6 +1634,37 @@ func TestNativeRetentionReconcilesUncertainRunEventContentAtFixedClock(t *testin
 			t.Fatalf("expected prior uncertain key %q to survive uploaded retry commit rejection, got %v", delayedRef.Key, durableKeys)
 		}
 
+		secondRetry := newRunEventArchiveProtector(objects, objects, service.config.TenantRepository, org, func() time.Time { return fixedNow }, nil)
+		secondRetry.inFlight = &service.runEventInFlight
+		secondRetry.stageLocal = false
+		secondRetry.stageExternal = true
+		if err := secondRetry.ReferencePublisher().PublishContentReference(t.Context(), string(org), delayedRef, delayedPayload); err != nil {
+			t.Fatalf("stage second retry ref: %v", err)
+		}
+		if err := secondRetry.FlushExternalUploads(t.Context()); err != nil {
+			t.Fatalf("second retry FlushExternalUploads: %v", err)
+		}
+		secondRetry.Release(t.Context())
+		if _, err := objects.ReadDetail(t.Context(), string(org), delayedRef); !errors.Is(err, artifact.ErrMissing) {
+			t.Fatalf("expected second retry cleanup to delete its visible upload, got err=%v", err)
+		}
+		durableKeys = nil
+		if err := service.config.TenantRepository.ReadTenant(t.Context(), org, corestore.Background, func(r tenantstore.Reader) error {
+			refs, err := r.(uncertainContentReader).ListUncertainContentObjects(t.Context(), "", attachment.ReferenceBatchSize)
+			if err != nil {
+				return err
+			}
+			for _, ref := range refs {
+				durableKeys = append(durableKeys, ref.Key)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(durableKeys, delayedRef.Key) {
+			t.Fatalf("expected prior uncertain key %q to survive second rejected retry, got %v", delayedRef.Key, durableKeys)
+		}
+
 		if err := objects.PublishContentReference(t.Context(), string(org), delayedRef, delayedPayload); err != nil {
 			t.Fatalf("complete delayed PUT: %v", err)
 		}

@@ -130,10 +130,10 @@ func (s *session) RecordUncertainContentObjects(ctx context.Context, refs []atta
 		bindings[i] = ref.BindingID
 		customerOwned[i] = ref.CustomerOwned
 	}
-	tag, err := s.db.Exec(ctx, `INSERT INTO hub_uncertain_content_objects AS stored(organization_id,object_key,sha256,compressed_bytes,uncompressed_bytes,codec,schema_version,kind,retention,binding_id,customer_owned,owner_token,reclaiming,recorded_at)
-SELECT $1,u.object_key,u.sha256,u.compressed_bytes,u.uncompressed_bytes,u.codec,u.schema_version,u.kind,u.retention,u.binding_id,u.customer_owned,$12,false,$13
+	tag, err := s.db.Exec(ctx, `INSERT INTO hub_uncertain_content_objects AS stored(organization_id,object_key,sha256,compressed_bytes,uncompressed_bytes,codec,schema_version,kind,retention,binding_id,customer_owned,owner_token,reclaim_token,recorded_at)
+SELECT $1,u.object_key,u.sha256,u.compressed_bytes,u.uncompressed_bytes,u.codec,u.schema_version,u.kind,u.retention,u.binding_id,u.customer_owned,$12,'',$13
 FROM unnest($2::text[],$3::text[],$4::bigint[],$5::bigint[],$6::text[],$7::integer[],$8::text[],$9::text[],$10::text[],$11::boolean[]) AS u(object_key,sha256,compressed_bytes,uncompressed_bytes,codec,schema_version,kind,retention,binding_id,customer_owned)
-ON CONFLICT(organization_id,object_key) DO UPDATE SET owner_token=CASE WHEN stored.owner_token=excluded.owner_token THEN stored.owner_token ELSE '' END WHERE NOT stored.reclaiming`, s.organization, keys, shas, compSizes, rawSizes, codecs, versions, kinds, retentions, bindings, customerOwned, ownerToken, now.UTC())
+ON CONFLICT(organization_id,object_key) DO UPDATE SET owner_token=CASE WHEN stored.owner_token=excluded.owner_token THEN stored.owner_token ELSE '' END WHERE stored.reclaim_token=''`, s.organization, keys, shas, compSizes, rawSizes, codecs, versions, kinds, retentions, bindings, customerOwned, ownerToken, now.UTC())
 	if err != nil {
 		return mapError(ctx, err)
 	}
@@ -193,12 +193,31 @@ func (s *session) LockUncertainContentObjects(ctx context.Context, keys []string
 	return locked, nil
 }
 
-func (s *session) MarkUncertainContentObjectsReclaiming(ctx context.Context, keys []string) error {
-	if len(keys) == 0 {
-		return nil
+func (s *session) MarkUncertainContentObjectsReclaiming(ctx context.Context, keys []string, reclaimToken string, takeOver bool) ([]string, error) {
+	if len(keys) == 0 || reclaimToken == "" {
+		return nil, nil
 	}
-	_, err := s.db.Exec(ctx, `UPDATE hub_uncertain_content_objects SET reclaiming=true WHERE organization_id=$1 AND object_key = ANY($2::text[])`, s.organization, keys)
-	return mapError(ctx, err)
+	query := `UPDATE hub_uncertain_content_objects SET reclaim_token=$3 WHERE organization_id=$1 AND object_key = ANY($2::text[]) AND reclaim_token='' RETURNING object_key`
+	if takeOver {
+		query = `UPDATE hub_uncertain_content_objects SET reclaim_token=$3 WHERE organization_id=$1 AND object_key = ANY($2::text[]) RETURNING object_key`
+	}
+	rows, err := s.db.Query(ctx, query, s.organization, keys, reclaimToken)
+	if err != nil {
+		return nil, mapError(ctx, err)
+	}
+	defer rows.Close()
+	claimed := make([]string, 0, len(keys))
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, mapError(ctx, err)
+		}
+		claimed = append(claimed, key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, mapError(ctx, err)
+	}
+	return claimed, nil
 }
 
 func (s *session) ConsumeUncertainContentObjects(ctx context.Context, keys []string) error {
@@ -220,7 +239,7 @@ func (s *session) ConsumeUncertainContentObjects(ctx context.Context, keys []str
 	if len(unique) == 0 {
 		return nil
 	}
-	tag, err := s.db.Exec(ctx, `DELETE FROM hub_uncertain_content_objects WHERE organization_id=$1 AND object_key = ANY($2::text[]) AND NOT reclaiming`, s.organization, unique)
+	tag, err := s.db.Exec(ctx, `DELETE FROM hub_uncertain_content_objects WHERE organization_id=$1 AND object_key = ANY($2::text[]) AND reclaim_token=''`, s.organization, unique)
 	if err != nil {
 		return mapError(ctx, err)
 	}
@@ -238,23 +257,41 @@ func (s *session) DeleteUncertainContentObjects(ctx context.Context, keys []stri
 	return mapError(ctx, err)
 }
 
-func (s *session) DeleteReclaimingUncertainContentObjects(ctx context.Context, keys []string, ownerToken string) error {
-	if len(keys) == 0 {
+func (s *session) FinishReclaimingUncertainContentObjects(ctx context.Context, deletedKeys, releaseKeys []string, reclaimToken, ownerToken string) error {
+	if reclaimToken == "" || (len(deletedKeys) == 0 && len(releaseKeys) == 0) {
 		return nil
 	}
-	if ownerToken == "" {
-		_, err := s.db.Exec(ctx, `DELETE FROM hub_uncertain_content_objects WHERE organization_id=$1 AND object_key = ANY($2::text[]) AND reclaiming`, s.organization, keys)
-		return mapError(ctx, err)
+	if len(deletedKeys) > 0 {
+		var err error
+		if ownerToken == "" {
+			_, err = s.db.Exec(ctx, `DELETE FROM hub_uncertain_content_objects WHERE organization_id=$1 AND object_key = ANY($2::text[]) AND reclaim_token=$3`, s.organization, deletedKeys, reclaimToken)
+		} else {
+			_, err = s.db.Exec(ctx, `DELETE FROM hub_uncertain_content_objects WHERE organization_id=$1 AND object_key = ANY($2::text[]) AND reclaim_token=$3 AND owner_token<>'' AND owner_token=$4`, s.organization, deletedKeys, reclaimToken, ownerToken)
+		}
+		if err != nil {
+			return mapError(ctx, err)
+		}
 	}
-	_, err := s.db.Exec(ctx, `DELETE FROM hub_uncertain_content_objects WHERE organization_id=$1 AND object_key = ANY($2::text[]) AND reclaiming AND (owner_token='' OR owner_token=$3)`, s.organization, keys, ownerToken)
-	return mapError(ctx, err)
+	toRelease := releaseKeys
+	if ownerToken != "" && len(deletedKeys) > 0 {
+		toRelease = make([]string, 0, len(releaseKeys)+len(deletedKeys))
+		toRelease = append(toRelease, releaseKeys...)
+		toRelease = append(toRelease, deletedKeys...)
+	}
+	if len(toRelease) > 0 {
+		_, err := s.db.Exec(ctx, `UPDATE hub_uncertain_content_objects SET reclaim_token='' WHERE organization_id=$1 AND object_key = ANY($2::text[]) AND reclaim_token=$3`, s.organization, toRelease, reclaimToken)
+		if err != nil {
+			return mapError(ctx, err)
+		}
+	}
+	return nil
 }
 
 func (s *session) DeleteOwnedUncertainContentObjects(ctx context.Context, keys []string, ownerToken string) error {
 	if len(keys) == 0 || ownerToken == "" {
 		return nil
 	}
-	_, err := s.db.Exec(ctx, `DELETE FROM hub_uncertain_content_objects WHERE organization_id=$1 AND object_key = ANY($2::text[]) AND NOT reclaiming AND owner_token<>'' AND owner_token=$3`, s.organization, keys, ownerToken)
+	_, err := s.db.Exec(ctx, `DELETE FROM hub_uncertain_content_objects WHERE organization_id=$1 AND object_key = ANY($2::text[]) AND reclaim_token='' AND owner_token<>'' AND owner_token=$3`, s.organization, keys, ownerToken)
 	return mapError(ctx, err)
 }
 

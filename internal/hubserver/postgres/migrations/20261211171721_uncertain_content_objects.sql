@@ -13,7 +13,7 @@ CREATE TABLE hub_uncertain_content_objects (
  binding_id text NOT NULL DEFAULT '',
  customer_owned boolean NOT NULL DEFAULT false,
  owner_token text NOT NULL DEFAULT '',
- reclaiming boolean NOT NULL DEFAULT false,
+ reclaim_token text NOT NULL DEFAULT '',
  recorded_at timestamptz NOT NULL,
  PRIMARY KEY (organization_id,object_key)
 );
