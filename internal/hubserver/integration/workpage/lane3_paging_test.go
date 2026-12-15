@@ -20,9 +20,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func TestNativeWorkListOrder(t *testing.T) {
-	t.Parallel()
-	f := hubfixture.NewDefaultNative(t, hubfixture.Config{})
+func disableDuplicateChallenge(t *testing.T, f hubfixture.Native) {
+	t.Helper()
 	if err := f.Hub.Repository.WriteTenant(t.Context(), f.Organization(), corestore.Serving, func(w tenantstore.Writer) error {
 		record, err := w.ProjectRecord(t.Context(), f.Project.ID)
 		if err != nil {
@@ -34,6 +33,12 @@ func TestNativeWorkListOrder(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestNativeWorkListOrder(t *testing.T) {
+	t.Parallel()
+	f := hubfixture.NewDefaultNative(t, hubfixture.Config{})
+	disableDuplicateChallenge(t, f)
 	for index, test := range testfixture.Comparisons() {
 		t.Run(test.Name, func(t *testing.T) {
 			needle := fmt.Sprintf("ordercase%02d", index)
@@ -88,6 +93,7 @@ func TestNativeWorkListOrder(t *testing.T) {
 func TestNativeWorkListPagingDuringChanges(t *testing.T) {
 	t.Parallel()
 	f := hubfixture.NewDefaultNative(t, hubfixture.Config{})
+	disableDuplicateChallenge(t, f)
 	original := make([]tracker.NativeIssue, 0, 6)
 	for index := range 6 {
 		state := f.Project.States[index%len(f.Project.States)]
