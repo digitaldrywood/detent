@@ -98,14 +98,14 @@ func (s *Service) issueOAuthToken(ctx context.Context, client, grant, hash, reso
 		return oauth.TokenResponse{}, entryAuthError(err)
 	}
 	return oauth.TokenResponse{
-		AccessToken:      access,
-		TokenType:        "Bearer",
-		ExpiresIn:        int(oauth.AccessLifetime / time.Second),
-		RefreshToken:     refresh,
-		Scope:            s.oauthScopeForResource(resource),
-		OrganizationID:   organization.ID,
-		OrganizationName: organization.Name,
-		OrganizationURL:  s.config.PublicURL + "/organizations/" + organization.ID,
+		AccessToken:         access,
+		TokenType:           "Bearer",
+		ExpiresIn:           int(oauth.AccessLifetime / time.Second),
+		RefreshToken:        refresh,
+		Scope:               s.oauthScopeForResource(resource),
+		OrganizationID:      organization.ID,
+		OrganizationName:    organization.Name,
+		OrganizationURL:     s.config.PublicURL + "/organizations/" + organization.ID,
 		RunnerScope:         runnerScope,
 		RunnerName:          runnerName,
 		RunnerProjectIDs:    runnerProjects,
