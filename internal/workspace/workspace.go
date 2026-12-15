@@ -2744,7 +2744,7 @@ func tightenPrivateDirectory(path string) error {
 	if info.Mode().Perm() == 0o700 {
 		return nil
 	}
-	if err := os.Chmod(path, 0o700); err != nil {
+	if err := os.Chmod(path, 0o700); err != nil { // #nosec G302 -- directories need the owner execute bit and stay private to the runner user.
 		return fmt.Errorf("tighten workspace root permissions: %w", err)
 	}
 	return nil
