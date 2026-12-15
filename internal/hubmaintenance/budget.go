@@ -169,6 +169,25 @@ func (s *Details) ReferencePublisher() attachment.ArchiveContentReferencePublish
 	return limitedReferencePublisher{owner: owner}
 }
 
+func (s *Details) ContentDeleter() attachment.ArchiveContentDeleter {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	owner, ok := s.store.(attachment.ArchiveContentDeleter)
+	if !ok {
+		return nil
+	}
+	return owner
+}
+
+func (s *Details) SharesRepository(repo any) bool {
+	if s == nil || s.store == nil {
+		return false
+	}
+	owner, ok := s.store.(interface{ SharesRepository(any) bool })
+	return ok && owner.SharesRepository(repo)
+}
+
 type limitedReferencePublisher struct {
 	owner attachment.ArchiveContentReferencePublisher
 }

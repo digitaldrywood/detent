@@ -177,6 +177,13 @@ func (f *ConversationArchive) HandleContent(ctx context.Context, request entryau
 		return nil, err
 	}
 	if request.Delete {
+		if request.DeleteIfPresent {
+			deleted, err := f.DeleteContentIfPresent(ctx, request.Organization, request.Reference)
+			if err != nil || !deleted {
+				return nil, err
+			}
+			return []byte{1}, nil
+		}
 		return nil, f.DeleteContent(ctx, request.Organization, request.Reference)
 	}
 	if !request.Write {
@@ -192,16 +199,24 @@ func (f *ConversationArchive) HandleContent(ctx context.Context, request entryau
 }
 
 func (f *ConversationArchive) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
+	_, err := f.DeleteContentIfPresent(ctx, organization, ref)
+	return err
+}
+
+func (f *ConversationArchive) DeleteContentIfPresent(ctx context.Context, organization string, ref attachment.ArchiveReference) (bool, error) {
 	if err := ref.Validate(organization); err != nil {
-		return err
+		return false, err
 	}
 	f.Mu.Lock()
 	defer f.Mu.Unlock()
 	if err := attachment.CheckDeleteGuard(ctx); err != nil {
-		return err
+		return false, err
+	}
+	if _, found := f.Content[ref.Key]; !found {
+		return false, nil
 	}
 	delete(f.Content, ref.Key)
-	return nil
+	return true, nil
 }
 
 func (f *ConversationArchive) PublishContent(_ context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {

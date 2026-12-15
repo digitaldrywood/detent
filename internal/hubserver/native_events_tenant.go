@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
@@ -149,6 +150,7 @@ type preparedNativeRunEvent struct {
 	artifactList     attachment.ArchiveReference
 	previousAttempt  leasestore.Attempt
 	previousEvent    eventstore.Event
+	knownDuplicate   bool
 }
 
 func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope.NativeScope, item string, request tracker.NativeRunEvent) (result json.RawMessage, resultErr error) {
@@ -184,6 +186,8 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 	}
 	store := attachment.DetailStore(hubrecords.RunEventDetailStore{DetailStore: rawStore})
 	protector := newRunEventArchiveProtector(store, rawStore, s.config.TenantRepository, scope.Organization, s.config.Clock, s.config.Logger)
+	protector.inFlight = &s.runEventInFlight
+	protector.stageExternal = !protector.stageLocal
 	defer protector.Release(ctx)
 	store = protector
 	requestHash, err := hubapi.CommandHash(request)
@@ -233,11 +237,16 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 	var replayed bool
 	var replaySnapshot *nativeRunReplaySnapshot
 	var legacySelector, legacySelectorChecked bool
+	allowanceLimit := int64(math.MaxInt64)
+	var allowanceUsed int64
+	var preProviderRetry leasestore.PreProviderRetryRecord
+	var preProviderRetryFound, preProviderRetryChecked bool
 	command := eventstore.RunCommand{Project: scope.Project, WorkItem: tracker.NativeWorkItemID(item), LeaseID: string(request.Data.LeaseID), AttemptID: request.Data.AttemptID, ActorID: actorID, Operation: operation, Key: request.IdempotencyKey, Completion: request.Type == "run.finished" && request.Data.CompletionBody != ""}
 	for _, event := range events {
 		command.EventIDs = append(command.EventIDs, nativeAttemptHistoryID(event.Type, event.Data))
 		command.Sequences = append(command.Sequences, event.Data.Sequence)
 	}
+	var recordedSequences map[int64]struct{}
 	if err := s.readNativeRunCommand(ctx, scope, command, func(ctx context.Context, r tenantstore.Reader) error {
 		if err := s.AuthorizeAccessScope(ctx, r, scope, true); err != nil {
 			return err
@@ -304,8 +313,37 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		if err := admitNativeRunEventBatch(ctx, r, scope.Project, workItem.NativeID, lease, events, s.config.Clock().UTC()); err != nil {
 			return err
 		}
-		if err := admitNativeAttemptSequences(ctx, r, request.Data.AttemptID, events); err != nil {
+		recordedSequences, err = admitNativeAttemptSequences(ctx, r, request.Data.AttemptID, events)
+		if err != nil {
 			return err
+		}
+		if request.Type != "run.finished" && request.Type != "run.checkpointed" {
+			var err error
+			allowanceLimit, err = s.attachmentQuotaLimit(ctx, r)
+			if err != nil {
+				return err
+			}
+			if allowanceLimit < math.MaxInt64 {
+				allowanceUsed, err = r.CollaborationBytes(ctx)
+				if errors.Is(err, corestore.ErrNotFound) {
+					return hubapi.AttachmentAccountingUnavailable()
+				}
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if request.Type == "run.finished" && request.Data.Outcome == "failed" && scope.Credential.Runner.RunnerID != "" {
+			if sig := tracker.PreProviderFailureSignature(request.Data.TerminalFailure); sig != "" {
+				if retryReader, ok := r.(leasestore.PreProviderRetryReader); ok {
+					var err error
+					preProviderRetry, preProviderRetryFound, err = retryReader.PreProviderRetry(ctx, scope.Project, workItem.ID, scope.Credential.Runner.RunnerID)
+					if err != nil {
+						return err
+					}
+					preProviderRetryChecked = true
+				}
+			}
 		}
 		if cleanupPredecessor != nil && cleanupPredecessor.attempt.CheckpointObjectKey != nil {
 			snapshot := hubrecords.TenantAttemptSnapshot{Attempt: cleanupPredecessor.attempt, Lease: cleanupPredecessor.lease, Event: cleanupPredecessor.event}
@@ -490,6 +528,13 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		}
 		usageCorrection = true
 	}
+	requestKnownDuplicate := !termination && !usageCorrection && len(recordedSequences) > 0
+	if requestKnownDuplicate {
+		_, requestKnownDuplicate = recordedSequences[request.Data.Sequence]
+	}
+	if requestKnownDuplicate {
+		usageFactsFound = false
+	}
 	var usageHistorical, usageCosts []billingstore.CostObservation
 	if !termination && len(request.Data.Usage) > 0 && cleanupPredecessor != nil && cleanupPredecessor.attempt.Status != "running" {
 		usageHistorical, err = s.prepareAttemptUsageHistory(ctx, scope, workItem.NativeID, request, cleanupPredecessor.attempt)
@@ -498,7 +543,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		}
 	}
 	if usageFactsFound && !termination {
-		usageCosts, err = s.prepareRunnerCostRecords(ctx, scope, request, usageFacts, s.config.Clock().UTC(), usageHistorical...)
+		usageCosts, err = s.prepareRunnerCostRecords(ctx, scope, store, request, usageFacts, s.config.Clock().UTC(), usageHistorical...)
 		if err != nil {
 			return nil, err
 		}
@@ -560,9 +605,11 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				}
 			}
 		}
+		_, knownDuplicate := recordedSequences[event.Data.Sequence]
+		knownDuplicate = knownDuplicate && !termination && (i != len(events)-1 || !usageCorrection)
 		var dependencies *preparedRunnerDependencies
-		if !termination && (i != len(events)-1 || !usageCorrection) {
-			prepared, present, err := s.prepareRunnerDependencies(ctx, scope, workItem, event)
+		if !termination && !knownDuplicate && (i != len(events)-1 || !usageCorrection) {
+			prepared, present, err := s.prepareRunnerDependencies(ctx, scope, store, workItem, event)
 			if err != nil {
 				return nil, err
 			}
@@ -574,18 +621,20 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		if event.Data.Runtime != nil {
 			copy := *event.Data.Runtime
 			copy.RepairDependencies = nil
-			if usageCorrection && i == len(events)-1 && previousRunData != nil && previousRunData.Runtime != nil {
+			if (usageCorrection || knownDuplicate) && i == len(events)-1 && previousRunData != nil && previousRunData.Runtime != nil {
 				copy.RepairDependencies = append([]tracker.NativeWorkItemID(nil), previousRunData.Runtime.RepairDependencies...)
+			} else if knownDuplicate && committedCleanupData[event.Data.Sequence] != nil && committedCleanupData[event.Data.Sequence].Runtime != nil {
+				copy.RepairDependencies = append([]tracker.NativeWorkItemID(nil), committedCleanupData[event.Data.Sequence].Runtime.RepairDependencies...)
 			}
 			event.Data.Runtime = &copy
 		}
-		if !termination && !usageCorrection && event.Type == "run.finished" && event.Data.Outcome == "failed" && event.Data.Runtime != nil && event.Data.Runtime.Validation != nil && event.Data.Runtime.Validation.ExitCode != 0 && event.Data.Runtime.Validation.BaseReproduction != nil && event.Data.Runtime.Landing == nil {
+		if !termination && !knownDuplicate && !usageCorrection && event.Type == "run.finished" && event.Data.Outcome == "failed" && event.Data.Runtime != nil && event.Data.Runtime.Validation != nil && event.Data.Runtime.Validation.ExitCode != 0 && event.Data.Runtime.Validation.BaseReproduction != nil && event.Data.Runtime.Landing == nil {
 			issue, err := s.readWorkItem(ctx, scope, item)
 			if err != nil {
 				return nil, err
 			}
 			failures := independentRunFailures(issue, event.Data, effectiveCheckpoint)
-			independent, _, err = s.prepareIndependentRepairs(ctx, scope, issue.WorkItemID, failures, event.Data.AttemptID, s.config.Clock().UTC())
+			independent, _, err = s.prepareIndependentRepairsWithDetails(ctx, scope, store, issue.WorkItemID, failures, event.Data.AttemptID, s.config.Clock().UTC())
 			if err != nil {
 				return nil, err
 			}
@@ -606,14 +655,49 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				return nil, leasestore.ErrAttemptConflict
 			}
 		}
-		ref, err := protector.StoreAttemptDetail(ctx, string(scope.Organization), data)
-		if err != nil {
-			return nil, err
+		if !knownDuplicate && allowanceLimit < math.MaxInt64 {
+			expected, _, err := attachment.PrepareArchive(string(scope.Organization), 1, bytes.NewReader(data))
+			if err != nil {
+				return nil, err
+			}
+			if expected.CompressedSize > allowanceLimit-allowanceUsed {
+				charged := false
+				if protector.publisher == nil {
+					if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+						object, err := r.ArchiveObjectByReference(ctx, expected)
+						if errors.Is(err, corestore.ErrNotFound) {
+							return nil
+						}
+						if err != nil {
+							return err
+						}
+						charged = object.CollaborationBytes != 0
+						return nil
+					}); err != nil {
+						return nil, err
+					}
+				}
+				if !charged {
+					return nil, &hostedplans.LimitError{Resource: "collaboration_bytes", Allowance: allowanceLimit, Consumption: allowanceUsed}
+				}
+			}
 		}
-		if err := validateNativeDetailReference(ctx, store, scope.Organization, ref, data); err != nil {
-			return nil, err
+		var ref attachment.ArchiveReference
+		if knownDuplicate {
+			ref, _, err = attachment.PrepareArchive(string(scope.Organization), 1, bytes.NewReader(data))
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			ref, err = protector.StoreAttemptDetail(ctx, string(scope.Organization), fmt.Sprintf("attempt:%s:%d:payload", event.Data.AttemptID, event.Data.Sequence), data)
+			if err != nil {
+				return nil, err
+			}
+			if err := validateNativeDetailReference(ctx, store, scope.Organization, ref, data); err != nil {
+				return nil, err
+			}
+			contentRefs[ref.Key] = ref
 		}
-		contentRefs[ref.Key] = ref
 		status, err := nativeRunAttemptStatus(event)
 		if err != nil {
 			return nil, err
@@ -628,6 +712,9 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			DispatchGeneration: 0, PayloadObjectKey: ref.Key, PayloadReference: ref, UsageCorrection: i == len(events)-1 && usageCorrection, Termination: termination, RuntimeOrdered: true,
 			Failure:  attemptFailureSummary(event.Data, status),
 			Identity: leasestore.NewAttemptIdentity(event.Data),
+		}
+		if knownDuplicate {
+			attemptEvent.PayloadReference = attachment.ArchiveReference{}
 		}
 		if !attemptEvent.UsageCorrection {
 			if disposition := event.Data.Disposition; disposition != nil && disposition.HumanAction {
@@ -650,32 +737,48 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			if err != nil {
 				return nil, err
 			}
-			checkpointRef, err := protector.StoreAttemptDetail(ctx, string(scope.Organization), checkpoint)
-			if err != nil {
-				return nil, err
+			var checkpointRef attachment.ArchiveReference
+			if knownDuplicate {
+				checkpointRef, _, err = attachment.PrepareArchive(string(scope.Organization), 1, bytes.NewReader(checkpoint))
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				checkpointRef, err = protector.StoreAttemptDetail(ctx, string(scope.Organization), fmt.Sprintf("attempt:%s:%d:checkpoint", event.Data.AttemptID, event.Data.Sequence), checkpoint)
+				if err != nil {
+					return nil, err
+				}
+				if err := validateNativeDetailReference(ctx, store, scope.Organization, checkpointRef, checkpoint); err != nil {
+					return nil, err
+				}
+				contentRefs[checkpointRef.Key] = checkpointRef
+				attemptEvent.CheckpointReference = checkpointRef
 			}
-			if err := validateNativeDetailReference(ctx, store, scope.Organization, checkpointRef, checkpoint); err != nil {
-				return nil, err
-			}
-			contentRefs[checkpointRef.Key] = checkpointRef
 			attemptEvent.CheckpointPreservesSource = new(event.Data.Handoff.PreservesSource())
 			attemptEvent.CheckpointObjectKey = &checkpointRef.Key
-			attemptEvent.CheckpointReference = checkpointRef
 		}
 		if len(event.Data.ArtifactIDs) > 0 && !termination {
 			artifacts, err := json.Marshal(event.Data.ArtifactIDs)
 			if err != nil {
 				return nil, err
 			}
-			artifactRef, err := protector.StoreAttemptDetail(ctx, string(scope.Organization), artifacts)
-			if err != nil {
-				return nil, err
+			var artifactRef attachment.ArchiveReference
+			if knownDuplicate {
+				artifactRef, _, err = attachment.PrepareArchive(string(scope.Organization), 1, bytes.NewReader(artifacts))
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				artifactRef, err = protector.StoreAttemptDetail(ctx, string(scope.Organization), fmt.Sprintf("attempt:%s:%d:artifacts", event.Data.AttemptID, event.Data.Sequence), artifacts)
+				if err != nil {
+					return nil, err
+				}
+				if err := validateNativeDetailReference(ctx, store, scope.Organization, artifactRef, artifacts); err != nil {
+					return nil, err
+				}
+				contentRefs[artifactRef.Key] = artifactRef
+				artifactList = artifactRef
 			}
-			if err := validateNativeDetailReference(ctx, store, scope.Organization, artifactRef, artifacts); err != nil {
-				return nil, err
-			}
-			contentRefs[artifactRef.Key] = artifactRef
-			artifactList = artifactRef
 			attemptEvent.ArtifactsObjectKey = &artifactRef.Key
 		}
 		dataRecord := tracker.CollaborationData{Run: &event.Data}
@@ -706,17 +809,22 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			}
 			usageReport = &prepared
 		}
-		raw, err := json.Marshal(collaboration)
-		if err != nil {
-			return nil, err
+		var history eventstore.Event
+		if !knownDuplicate {
+			raw, err := json.Marshal(collaboration)
+			if err != nil {
+				return nil, err
+			}
+			history, err = eventstore.NewContent(store).PrepareEvent(ctx, scope.Organization, raw, usageReport)
+			if err != nil {
+				return nil, err
+			}
+			history.HistoryHidden = i == len(events)-1 && usageCorrection || event.Type == "run.observed" && predecessor != nil && !nativeRuntimeHistoryChanged(predecessor.Runtime, event.Data.Runtime)
 		}
-		history, err := eventstore.NewContent(store).PrepareEvent(ctx, scope.Organization, raw, usageReport)
-		if err != nil {
-			return nil, err
-		}
-		history.HistoryHidden = i == len(events)-1 && usageCorrection || event.Type == "run.observed" && predecessor != nil && !nativeRuntimeHistoryChanged(predecessor.Runtime, event.Data.Runtime)
 		authority := NativeRunEventAuthority{BatchThrough: events[len(events)-1].Data.Sequence, Termination: termination, Scope: scope, OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItem: workItem, Lease: lease, UsageCorrection: attemptEvent.UsageCorrection, Event: event, RequireSelector: !termination, LegacySelectorChecked: legacySelectorChecked}
-		contentRefs[history.PayloadObjectKey] = eventstore.Reference(history.PayloadObjectKey, history.PayloadSHA256, history.PayloadBytes, history.PayloadContentBytes)
+		if history.PayloadObjectKey != "" {
+			contentRefs[history.PayloadObjectKey] = eventstore.Reference(history.PayloadObjectKey, history.PayloadSHA256, history.PayloadBytes, history.PayloadContentBytes)
+		}
 		authority.Landing = landingProof
 		if !termination && len(event.Data.Usage) > 0 {
 			authority.UsageReport = *usageReport
@@ -727,7 +835,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			authority.UsageFacts = &facts
 			authority.UsageCosts = usageCosts
 		}
-		if !termination && tenantRunPRPublication(event.Data) != nil {
+		if !termination && !knownDuplicate && tenantRunPRPublication(event.Data) != nil {
 			publication, err := s.prepareTenantPRPublication(ctx, &authority, predecessor)
 			if err != nil {
 				return nil, err
@@ -737,14 +845,14 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		if event.Data.Handoff != nil && !termination && (cleanupPredecessor == nil || event.Data.Sequence > cleanupPredecessor.attempt.Sequence) {
 			effectiveCheckpoint = event.Data.Handoff
 		}
-		preparedEvent := preparedNativeRunEvent{artifactList: artifactList, independent: independent, dependencies: dependencies, authority: authority, attempt: attemptEvent, history: history, claimDisposition: nativeAttemptClaimDisposition(event.Data, effectiveCheckpoint, scope.Project)}
+		preparedEvent := preparedNativeRunEvent{artifactList: artifactList, independent: independent, dependencies: dependencies, authority: authority, attempt: attemptEvent, history: history, claimDisposition: nativeAttemptClaimDisposition(event.Data, effectiveCheckpoint, scope.Project), knownDuplicate: knownDuplicate}
 		if recordedDisposition {
 			preparedEvent.claimDisposition = *cleanupPredecessor.attempt.ClaimDisposition
 		}
 		if i == len(events)-1 && usageCorrection {
 			preparedEvent.previousAttempt, preparedEvent.previousEvent = previousAttempt, previousRunEvent
 		}
-		if event.Type == "run.finished" && !attemptEvent.UsageCorrection && !termination && event.Data.CompletionBody != "" {
+		if event.Type == "run.finished" && !knownDuplicate && !attemptEvent.UsageCorrection && !termination && event.Data.CompletionBody != "" {
 			hasEvidence := completionEvidence
 			if !completionSnapshot {
 				err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
@@ -768,11 +876,11 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				completionItem := workItem
 				if dependencies != nil {
 					completionItem = dependencies.final
-					publication, err = s.prepareEvidenceCommentRecord(ctx, scope, completionItem, dependencies.version, event.Data.CompletionBody, offset)
+					publication, err = s.prepareEvidenceCommentRecord(ctx, scope, store, completionItem, dependencies.version, event.Data.CompletionBody, offset)
 				} else if completionSnapshot {
-					publication, err = s.prepareEvidenceCommentRecord(ctx, scope, workItem, completionVersion, event.Data.CompletionBody, offset)
+					publication, err = s.prepareEvidenceCommentRecord(ctx, scope, store, workItem, completionVersion, event.Data.CompletionBody, offset)
 				} else {
-					publication, err = s.prepareEvidenceComment(ctx, scope, tracker.NativeWorkItemID(item), event.Data.CompletionBody, offset)
+					publication, err = s.prepareEvidenceCommentWithDetails(ctx, scope, store, tracker.NativeWorkItemID(item), event.Data.CompletionBody, offset)
 				}
 				if err != nil {
 					return nil, err
@@ -789,6 +897,53 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 	}
 
 	response := json.RawMessage(`{"accepted":true}`)
+	var preparedRetry *leasestore.PreProviderRetryRecord
+	if preProviderRetryChecked && !termination && !usageCorrection && request.Type == "run.finished" && request.Data.Outcome == "failed" {
+		if sig := tracker.PreProviderFailureSignature(request.Data.TerminalFailure); sig != "" && scope.Credential.Runner.RunnerID != "" {
+			var streak int
+			var eligibleAt time.Time
+			now := s.config.Clock().UTC().Truncate(time.Microsecond)
+			if preProviderRetryFound && preProviderRetry.AttemptID == request.Data.AttemptID {
+				streak = preProviderRetry.Streak
+				eligibleAt = preProviderRetry.RetryEligibleAt.UTC()
+			} else {
+				streak = 1
+				if preProviderRetryFound {
+					streak = preProviderRetry.Streak + 1
+				}
+				delay := tracker.JitteredFailureRetryDelay(
+					tracker.FailureRetryDelay(streak, s.config.FailureRetryBaseDelay, s.config.MaxRetryBackoff),
+					s.config.RetryJitter,
+				)
+				eligibleAt = now.Add(delay).Truncate(time.Microsecond)
+			}
+			record := leasestore.PreProviderRetryRecord{
+				OrganizationID:   scope.Organization,
+				ProjectID:        scope.Project,
+				IssueID:          workItem.ID,
+				RunnerID:         scope.Credential.Runner.RunnerID,
+				FailureSignature: sig,
+				Streak:           streak,
+				RetryEligibleAt:  eligibleAt,
+				AttemptID:        request.Data.AttemptID,
+				FencingToken:     int64(request.Data.FencingToken),
+				UpdatedAt:        now,
+			}
+			preparedRetry = &record
+			encoded, err := json.Marshal(tracker.NativeRunEventResponse{
+				Accepted: true,
+				Retry: &tracker.NativeRetryReceipt{
+					Attempt:         streak,
+					RetryEligibleAt: eligibleAt,
+					Signature:       sig,
+				},
+			})
+			if err != nil {
+				return nil, err
+			}
+			response = encoded
+		}
+	}
 	receipt, err := content.PrepareReceipt(ctx, eventstore.Receipt{
 		OrganizationID: scope.Organization, ActorID: actorID, Operation: operation,
 		CommandKey: request.IdempotencyKey, RequestHash: requestHash, CreatedAt: s.config.Clock().UTC(),
@@ -797,6 +952,9 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		return nil, err
 	}
 	contentRefs[receipt.PayloadObjectKey] = eventstore.Reference(receipt.PayloadObjectKey, receipt.PayloadSHA256, receipt.PayloadBytes, receipt.PayloadContentBytes)
+	if err := protector.FlushExternalUploads(ctx); err != nil {
+		return nil, err
+	}
 	writeCommand := s.writeNativeRunCommand
 	for _, event := range prepared {
 		if event.dependencies != nil {
@@ -819,8 +977,8 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		}
 	}
 	protector.active = false
+	var unpublished map[string]struct{}
 	err = writeCommand(ctx, scope, command, func(ctx context.Context, w tenantstore.Writer) error {
-		var retryReceipt *tracker.NativeRetryReceipt
 		if err := s.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 			return err
 		}
@@ -886,7 +1044,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		if err != nil {
 			return err
 		}
-		unpublished := map[string]struct{}{}
+		unpublished = map[string]struct{}{}
 		var appended int64
 		for _, event := range prepared {
 			authority := event.authority
@@ -921,11 +1079,6 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 					return err
 				}
 			}
-			if ref := event.artifactList; ref.Key != "" {
-				if _, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: scope.Organization, ID: "archive_" + ref.SHA256, Reference: ref, CreatedAt: s.config.Clock().UTC()}); err != nil {
-					return err
-				}
-			}
 			attemptEvent := event.attempt
 			if l := nativeLandingClaim(authority.Event); !authority.Termination && !attemptEvent.UsageCorrection && authority.Landing != nil && l != nil && l.Landed && l.WorkspaceRetired && authority.Event.Type == "run.finished" && attemptEvent.Status == "succeeded" {
 				attemptEvent.WorkspaceRetired = true
@@ -939,9 +1092,41 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				duplicate && attempt.Sequence < attemptEvent.Sequence || !duplicate && attempt.Sequence != attemptEvent.Sequence {
 				return leasestore.ErrAttemptConflict
 			}
+			if event.knownDuplicate && !duplicate {
+				return leasestore.ErrAttemptConflict
+			}
 			if duplicate {
-				unpublished[event.history.PayloadObjectKey] = struct{}{}
+				if preparedRetry != nil && event.attempt.Sequence == request.Data.Sequence {
+					return corestore.ErrSerializationFailure
+				}
+				if event.history.PayloadObjectKey != "" {
+					unpublished[event.history.PayloadObjectKey] = struct{}{}
+				}
+				if !event.knownDuplicate {
+					if event.attempt.PayloadObjectKey != "" && event.attempt.PayloadObjectKey != attempt.PayloadObjectKey {
+						unpublished[event.attempt.PayloadObjectKey] = struct{}{}
+					}
+					if event.attempt.CheckpointObjectKey != nil && (attempt.CheckpointObjectKey == nil || *event.attempt.CheckpointObjectKey != *attempt.CheckpointObjectKey) {
+						unpublished[*event.attempt.CheckpointObjectKey] = struct{}{}
+					}
+					if event.attempt.ArtifactsObjectKey != nil && (attempt.ArtifactsObjectKey == nil || *event.attempt.ArtifactsObjectKey != *attempt.ArtifactsObjectKey) {
+						unpublished[*event.attempt.ArtifactsObjectKey] = struct{}{}
+					}
+				}
+				addUsageCostUnpublishedKeys(unpublished, event.authority.UsageCosts)
+				addEvidenceCompletionUnpublishedKeys(unpublished, event.completion)
+				addRunnerDependenciesUnpublishedKeys(unpublished, event.dependencies)
+				addIndependentRepairsUnpublishedKeys(unpublished, event.independent)
 				continue
+			}
+			if ref := event.artifactList; ref.Key != "" {
+				archiveID := "archive_" + ref.SHA256
+				if ref.ExecutionScoped(string(scope.Organization)) {
+					archiveID = contentArchiveID(string(scope.Organization), ref)
+				}
+				if _, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: scope.Organization, ID: archiveID, Reference: ref, CreatedAt: s.config.Clock().UTC()}); err != nil {
+					return err
+				}
 			}
 			if err := w.SetAttemptClaimFacts(ctx, attemptClaimFacts(attempt, event.claimDisposition, false)); err != nil {
 				return err
@@ -969,8 +1154,15 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			if err := s.applyIndependentRepairs(ctx, w, scope, event.independent); err != nil {
 				return err
 			}
+			if event.independent != nil && event.independent.refusal != "" {
+				addIndependentRepairsUnpublishedKeys(unpublished, event.independent)
+			}
 			ref := eventstore.Reference(event.history.PayloadObjectKey, event.history.PayloadSHA256, event.history.PayloadBytes, event.history.PayloadContentBytes)
-			if _, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: scope.Organization, ID: "archive_" + ref.SHA256, Reference: ref, CreatedAt: s.config.Clock().UTC()}); err != nil {
+			archiveID := "archive_" + ref.SHA256
+			if ref.ExecutionScoped(string(scope.Organization)) {
+				archiveID = contentArchiveID(string(scope.Organization), ref)
+			}
+			if _, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: scope.Organization, ID: archiveID, Reference: ref, CreatedAt: s.config.Clock().UTC()}); err != nil {
 				return err
 			}
 			writtenHistory, err := w.AppendEvent(ctx, event.history)
@@ -979,6 +1171,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			}
 			appended++
 			authority.UsageReport.EventSequence = writtenHistory.Sequence
+			authority.UnpublishedContent = unpublished
 			if err := s.config.NativeRunEvents.ApplyNativeRunEvent(ctx, w, authority); err != nil {
 				return err
 			}
@@ -992,41 +1185,11 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 						if err != nil {
 							return err
 						}
-						var streak int
-						var eligibleAt time.Time
-						now := s.config.Clock().UTC().Truncate(time.Microsecond)
-						if found && existing.AttemptID == attempt.ID {
-							streak = existing.Streak
-							eligibleAt = existing.RetryEligibleAt.UTC()
-						} else {
-							streak = 1
-							if found {
-								streak = existing.Streak + 1
-							}
-							delay := tracker.JitteredFailureRetryDelay(
-								tracker.FailureRetryDelay(streak, s.config.FailureRetryBaseDelay, s.config.MaxRetryBackoff),
-								s.config.RetryJitter,
-							)
-							eligibleAt = now.Add(delay).Truncate(time.Microsecond)
+						if preparedRetry == nil || found != preProviderRetryFound || (found && existing != preProviderRetry) {
+							return corestore.ErrSerializationFailure
 						}
-						if err := retryStore.RecordPreProviderRetry(ctx, leasestore.PreProviderRetryRecord{
-							OrganizationID:   scope.Organization,
-							ProjectID:        scope.Project,
-							IssueID:          workItem.ID,
-							RunnerID:         runnerID,
-							FailureSignature: sig,
-							Streak:           streak,
-							RetryEligibleAt:  eligibleAt,
-							AttemptID:        attempt.ID,
-							FencingToken:     attempt.FencingToken,
-							UpdatedAt:        now,
-						}); err != nil {
+						if err := retryStore.RecordPreProviderRetry(ctx, *preparedRetry); err != nil {
 							return err
-						}
-						retryReceipt = &tracker.NativeRetryReceipt{
-							Attempt:         streak,
-							RetryEligibleAt: eligibleAt,
-							Signature:       sig,
 						}
 					case authority.Event.Data.Outcome == "succeeded",
 						authority.Event.Data.Finalization != nil && authority.Event.Data.Finalization.Changed && authority.Event.Data.Finalization.VersionID != "":
@@ -1036,23 +1199,6 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 					}
 				}
 			}
-		}
-		if retryReceipt != nil {
-			encoded, err := json.Marshal(tracker.NativeRunEventResponse{Accepted: true, Retry: retryReceipt})
-			if err != nil {
-				return err
-			}
-			delete(contentRefs, receipt.PayloadObjectKey)
-			updatedReceipt, err := content.PrepareReceipt(ctx, eventstore.Receipt{
-				OrganizationID: scope.Organization, ActorID: actorID, Operation: operation,
-				CommandKey: request.IdempotencyKey, RequestHash: requestHash, CreatedAt: s.config.Clock().UTC(),
-			}, encoded)
-			if err != nil {
-				return err
-			}
-			response = encoded
-			receipt = updatedReceipt
-			contentRefs[receipt.PayloadObjectKey] = eventstore.Reference(receipt.PayloadObjectKey, receipt.PayloadSHA256, receipt.PayloadBytes, receipt.PayloadContentBytes)
 		}
 		if _, err := w.PutReceipt(ctx, receipt); err != nil {
 			return err
@@ -1084,7 +1230,10 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			if !usage.Allowed {
 				return &hostedplans.LimitError{Resource: "collaboration_bytes", Allowance: limit, Consumption: usage.Used}
 			}
-			return protector.ReleaseCommitted(ctx, w)
+			if err := protector.FlushStagedDetails(ctx, w, unpublished); err != nil {
+				return err
+			}
+			return protector.ReleaseCommitted(ctx, w, unpublished)
 		}
 		for _, key := range keys {
 			object, err := w.ArchiveObjectByReference(ctx, contentRefs[key])
@@ -1102,9 +1251,15 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				return &hostedplans.LimitError{Resource: "collaboration_bytes", Allowance: limit, Consumption: usage.Used}
 			}
 		}
-		return protector.ReleaseCommitted(ctx, w)
+		if err := protector.FlushStagedDetails(ctx, w, unpublished); err != nil {
+			return err
+		}
+		return protector.ReleaseCommitted(ctx, w, unpublished)
 	})
 	if err != nil {
+		if errors.Is(err, corestore.ErrCommitUncertain) {
+			protector.MarkCommitUncertain()
+		}
 		return nil, err
 	}
 	if replayed {
@@ -1113,7 +1268,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		}
 		return content.Receipt(ctx, replay)
 	}
-	protector.MarkCommitted()
+	protector.MarkCommitted(unpublished)
 	s.signalNativeDispatch(scope)
 	return response, nil
 }
@@ -1213,10 +1368,11 @@ func admitNativeRunEventBatch(ctx context.Context, r tenantstore.Reader, project
 	return nil
 }
 
-func admitNativeAttemptSequences(ctx context.Context, r tenantstore.Reader, attemptID string, events []tracker.NativeRunEvent) error {
+func admitNativeAttemptSequences(ctx context.Context, r tenantstore.Reader, attemptID string, events []tracker.NativeRunEvent) (map[int64]struct{}, error) {
+	recorded := map[int64]struct{}{}
 	reader, ok := r.(leasestore.AttemptReceiptReader)
 	if !ok {
-		return nil
+		return recorded, nil
 	}
 	sequences := make([]int64, 0, len(events))
 	for _, event := range events {
@@ -1224,19 +1380,22 @@ func admitNativeAttemptSequences(ctx context.Context, r tenantstore.Reader, atte
 	}
 	receipts, err := reader.AttemptReceiptSequences(ctx, attemptID, sequences)
 	if err != nil || len(receipts) == 0 {
-		return err
+		return recorded, err
 	}
 	var persisted int64
 	attempt, err := r.Attempt(ctx, attemptID)
 	if err == nil {
 		persisted = attempt.Sequence
 	} else if !errors.Is(err, corestore.ErrNotFound) {
-		return err
+		return nil, err
 	}
 	if receipts[len(receipts)-1] > persisted {
-		return leasestore.ErrAttemptConflict
+		return nil, leasestore.ErrAttemptConflict
 	}
-	return nil
+	for _, seq := range receipts {
+		recorded[seq] = struct{}{}
+	}
+	return recorded, nil
 }
 
 func nativeAttemptHistoryID(kind string, data tracker.NativeRunData) string {
@@ -1275,7 +1434,7 @@ func (s *Service) reconcileNativeRunEventReplay(ctx context.Context, scope hubsc
 	rawStore := s.RunDetailStore()
 	store := hubrecords.RunEventDetailStore{DetailStore: rawStore}
 	publisher := resolveDetailReferencePublisher(rawStore)
-	refs := make([]attachment.ArchiveReference, len(rows))
+	refs := make([]attachment.ArchiveReference, 0, len(rows))
 	for i, row := range rows {
 		value, err := eventstore.NewContent(store).Event(ctx, row)
 		if err != nil {
@@ -1285,12 +1444,15 @@ func (s *Service) reconcileNativeRunEventReplay(ctx context.Context, scope hubsc
 		if run == nil || run.AttemptID != expected.AttemptID || run.RunID != expected.RunID || run.LeaseID != expected.LeaseID || run.FencingToken != expected.FencingToken || run.Sequence != expected.Sequence {
 			return artifact.ErrIntegrity
 		}
+		if attempts[i].Sequence != run.Sequence {
+			continue
+		}
 		raw, err := json.Marshal(run)
 		if err != nil {
 			return err
 		}
 		var ref attachment.ArchiveReference
-		if attempts[i].Sequence == run.Sequence && attempts[i].PayloadObjectKey != "" {
+		if attempts[i].PayloadObjectKey != "" {
 			prepared, _, err := attachment.PrepareArchive(string(scope.Organization), 1, bytes.NewReader(raw))
 			if err != nil {
 				return err
@@ -1318,6 +1480,21 @@ func (s *Service) reconcileNativeRunEventReplay(ctx context.Context, scope hubsc
 			}
 		}
 		if ref == (attachment.ArchiveReference{}) {
+			prepared, _, prepErr := attachment.PrepareArchive(string(scope.Organization), 1, bytes.NewReader(raw))
+			if prepErr == nil {
+				if scoped, scopeErr := attachment.ScopedArchiveReference(string(scope.Organization), prepared, fmt.Sprintf("attempt:%s:%d:payload", run.AttemptID, run.Sequence)); scopeErr == nil {
+					if published, readErr := store.ReadDetail(ctx, string(scope.Organization), scoped); readErr == nil && bytes.Equal(published, raw) {
+						ref = scoped
+					}
+				}
+				if ref == (attachment.ArchiveReference{}) {
+					if published, readErr := store.ReadDetail(ctx, string(scope.Organization), prepared); readErr == nil && bytes.Equal(published, raw) {
+						ref = prepared
+					}
+				}
+			}
+		}
+		if ref == (attachment.ArchiveReference{}) {
 			ref, err = store.Restore(ctx, string(scope.Organization), raw)
 			if err != nil {
 				return err
@@ -1326,10 +1503,10 @@ func (s *Service) reconcileNativeRunEventReplay(ctx context.Context, scope hubsc
 		if err := validateNativeDetailReference(ctx, store, scope.Organization, ref, raw); err != nil {
 			return err
 		}
-		if attempts[i].Sequence == run.Sequence && attempts[i].PayloadObjectKey != ref.Key {
+		if attempts[i].PayloadObjectKey != ref.Key {
 			return artifact.ErrIntegrity
 		}
-		refs[i] = ref
+		refs = append(refs, ref)
 	}
 	return s.writeNativeRunCommand(ctx, scope, command, func(ctx context.Context, w tenantstore.Writer) error {
 		if err := s.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
@@ -1355,18 +1532,452 @@ func (s *Service) reconcileNativeRunEventReplay(ctx context.Context, scope hubsc
 	})
 }
 
+type runEventContentFlightKey struct {
+	org tracker.OrganizationID
+	key string
+}
+
+type runEventContentFlightEntry struct {
+	active         int
+	waiters        int
+	deleting       bool
+	needsReconcile bool
+	done           chan struct{}
+}
+
+type runEventContentFlight struct {
+	mu             sync.Mutex
+	entries        map[runEventContentFlightKey]*runEventContentFlightEntry
+	uncertain      map[tracker.OrganizationID]map[string]attachment.ArchiveReference
+	durableCursors map[tracker.OrganizationID]string
+}
+
+func addWorkItemRecordFieldUnpublishedKeys(unpublished map[string]struct{}, fields hubrecords.WorkItemRecordFields) {
+	if fields.Body != "" {
+		unpublished[fields.Body] = struct{}{}
+	}
+	if fields.Contract != nil && *fields.Contract != "" {
+		unpublished[*fields.Contract] = struct{}{}
+	}
+	if fields.Report != nil && *fields.Report != "" {
+		unpublished[*fields.Report] = struct{}{}
+	}
+}
+
+func addScheduledAttributionUnpublishedKeys(unpublished map[string]struct{}, rec scheduledAttributionRecord) {
+	if rec.version.PayloadObjectKey != "" {
+		unpublished[rec.version.PayloadObjectKey] = struct{}{}
+	}
+	if rec.event.PayloadObjectKey != "" {
+		unpublished[rec.event.PayloadObjectKey] = struct{}{}
+	}
+	addWorkItemRecordFieldUnpublishedKeys(unpublished, rec.fields)
+}
+
+func addUsageCostUnpublishedKeys(unpublished map[string]struct{}, costs []billingstore.CostObservation) {
+	for _, record := range costs {
+		if record.Reference.Key != "" {
+			unpublished[record.Reference.Key] = struct{}{}
+		}
+	}
+}
+
+func addEvidenceCompletionUnpublishedKeys(unpublished map[string]struct{}, completion *hubrecords.AttachmentEvidencePublication) {
+	if completion == nil {
+		return
+	}
+	if completion.Version.PayloadObjectKey != "" {
+		unpublished[completion.Version.PayloadObjectKey] = struct{}{}
+	}
+	if completion.Event.PayloadObjectKey != "" {
+		unpublished[completion.Event.PayloadObjectKey] = struct{}{}
+	}
+	addWorkItemRecordFieldUnpublishedKeys(unpublished, completion.Fields)
+}
+
+func addRunnerDependenciesUnpublishedKeys(unpublished map[string]struct{}, dependencies *preparedRunnerDependencies) {
+	if dependencies == nil || dependencies.state == nil {
+		return
+	}
+	dependencies.state.AddUnpublishedKeys(unpublished)
+}
+
+func addIndependentRepairsUnpublishedKeys(unpublished map[string]struct{}, independent *preparedIndependentRepairs) {
+	if independent == nil {
+		return
+	}
+	for _, repair := range independent.repairs {
+		if repair.priority != nil {
+			addScheduledAttributionUnpublishedKeys(unpublished, *repair.priority)
+		}
+		addScheduledAttributionUnpublishedKeys(unpublished, repair.record)
+	}
+	if independent.update != nil {
+		addScheduledAttributionUnpublishedKeys(unpublished, *independent.update)
+	}
+}
+
+func (f *runEventContentFlight) acquire(ctx context.Context, org tracker.OrganizationID, key string) error {
+	if f == nil || key == "" {
+		return nil
+	}
+	k := runEventContentFlightKey{org: org, key: key}
+	for {
+		f.mu.Lock()
+		if f.entries == nil {
+			f.entries = make(map[runEventContentFlightKey]*runEventContentFlightEntry)
+		}
+		entry := f.entries[k]
+		if entry != nil && entry.deleting {
+			wait := entry.done
+			entry.waiters++
+			f.mu.Unlock()
+			select {
+			case <-wait:
+				f.mu.Lock()
+				entry.waiters--
+				f.mu.Unlock()
+				continue
+			case <-ctx.Done():
+				f.mu.Lock()
+				entry.waiters--
+				f.mu.Unlock()
+				return ctx.Err()
+			}
+		}
+		if entry == nil {
+			entry = &runEventContentFlightEntry{}
+			f.entries[k] = entry
+		}
+		entry.active++
+		f.mu.Unlock()
+		return nil
+	}
+}
+
+func (f *runEventContentFlight) release(org tracker.OrganizationID, key string) {
+	if f == nil || key == "" {
+		return
+	}
+	k := runEventContentFlightKey{org: org, key: key}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entry := f.entries[k]
+	if entry == nil {
+		return
+	}
+	entry.active--
+	if entry.active <= 0 && !entry.deleting {
+		delete(f.entries, k)
+	}
+}
+
+func (f *runEventContentFlight) hasUncertainLocked(org tracker.OrganizationID, key string) bool {
+	orgMap := f.uncertain[org]
+	if orgMap == nil {
+		return false
+	}
+	_, ok := orgMap[key]
+	return ok
+}
+
+func (f *runEventContentFlight) deleteUncertainLocked(org tracker.OrganizationID, key string) {
+	orgMap := f.uncertain[org]
+	if orgMap == nil {
+		return
+	}
+	delete(orgMap, key)
+	if len(orgMap) == 0 {
+		delete(f.uncertain, org)
+	}
+}
+
+func (f *runEventContentFlight) releaseCommitted(org tracker.OrganizationID, key string) {
+	if f == nil || key == "" {
+		return
+	}
+	k := runEventContentFlightKey{org: org, key: key}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleteUncertainLocked(org, key)
+	entry := f.entries[k]
+	if entry == nil {
+		return
+	}
+	entry.active--
+	if entry.active <= 0 && !entry.deleting {
+		delete(f.entries, k)
+	}
+}
+
+func (f *runEventContentFlight) beginDelete(org tracker.OrganizationID, key string) bool {
+	if f == nil || key == "" {
+		return true
+	}
+	k := runEventContentFlightKey{org: org, key: key}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entry := f.entries[k]
+	if entry == nil {
+		return false
+	}
+	entry.active--
+	if entry.active > 0 || entry.deleting {
+		entry.needsReconcile = true
+		return false
+	}
+	entry.deleting = true
+	entry.done = make(chan struct{})
+	return true
+}
+
+func (f *runEventContentFlight) beginDeleteUnattempted(org tracker.OrganizationID, key string) bool {
+	if f == nil || key == "" {
+		return true
+	}
+	k := runEventContentFlightKey{org: org, key: key}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entry := f.entries[k]
+	if entry == nil {
+		return false
+	}
+	entry.active--
+	if entry.active > 0 || entry.deleting {
+		return false
+	}
+	if entry.needsReconcile || f.hasUncertainLocked(org, key) {
+		delete(f.entries, k)
+		return false
+	}
+	entry.deleting = true
+	entry.done = make(chan struct{})
+	return true
+}
+
+func (f *runEventContentFlight) endDelete(org tracker.OrganizationID, key string, uncertain *attachment.ArchiveReference) {
+	if f == nil || key == "" {
+		return
+	}
+	k := runEventContentFlightKey{org: org, key: key}
+	f.mu.Lock()
+	if uncertain != nil {
+		if f.uncertain == nil {
+			f.uncertain = make(map[tracker.OrganizationID]map[string]attachment.ArchiveReference)
+		}
+		if f.uncertain[org] == nil {
+			f.uncertain[org] = make(map[string]attachment.ArchiveReference)
+		}
+		f.uncertain[org][key] = *uncertain
+	} else {
+		f.deleteUncertainLocked(org, key)
+	}
+	entry := f.entries[k]
+	delete(f.entries, k)
+	f.mu.Unlock()
+	if entry != nil && entry.done != nil {
+		close(entry.done)
+	}
+}
+
+func (f *runEventContentFlight) endDeletePreservingUncertain(org tracker.OrganizationID, key string) {
+	if f == nil || key == "" {
+		return
+	}
+	k := runEventContentFlightKey{org: org, key: key}
+	f.mu.Lock()
+	entry := f.entries[k]
+	delete(f.entries, k)
+	f.mu.Unlock()
+	if entry != nil && entry.done != nil {
+		close(entry.done)
+	}
+}
+
+func (f *runEventContentFlight) recordUncertain(org tracker.OrganizationID, ref attachment.ArchiveReference) {
+	if f == nil || ref.Key == "" {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.uncertain == nil {
+		f.uncertain = make(map[tracker.OrganizationID]map[string]attachment.ArchiveReference)
+	}
+	if f.uncertain[org] == nil {
+		f.uncertain[org] = make(map[string]attachment.ArchiveReference)
+	}
+	f.uncertain[org][ref.Key] = ref
+}
+
+func (f *runEventContentFlight) claimUncertain(org tracker.OrganizationID, limit int) []attachment.ArchiveReference {
+	claimed, _ := f.claimUncertainBounded(org, limit)
+	return claimed
+}
+
+func (f *runEventContentFlight) claimUncertainBounded(org tracker.OrganizationID, limit int) ([]attachment.ArchiveReference, int) {
+	if f == nil || limit <= 0 {
+		return nil, 0
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	orgMap := f.uncertain[org]
+	if len(orgMap) == 0 {
+		return nil, 0
+	}
+	if f.entries == nil {
+		f.entries = make(map[runEventContentFlightKey]*runEventContentFlightEntry)
+	}
+	claimed := make([]attachment.ArchiveReference, 0, min(len(orgMap), limit))
+	inspected := 0
+	for key, ref := range orgMap {
+		if inspected >= limit {
+			break
+		}
+		inspected++
+		k := runEventContentFlightKey{org: org, key: key}
+		if entry := f.entries[k]; entry != nil && (entry.active > 0 || entry.deleting) {
+			continue
+		}
+		f.entries[k] = &runEventContentFlightEntry{deleting: true, done: make(chan struct{})}
+		claimed = append(claimed, ref)
+		if len(claimed) >= limit {
+			break
+		}
+	}
+	return claimed, inspected
+}
+
+func (f *runEventContentFlight) claimDurable(org tracker.OrganizationID, refs []attachment.ArchiveReference, limit int) []attachment.ArchiveReference {
+	if f == nil || limit <= 0 || len(refs) == 0 {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.entries == nil {
+		f.entries = make(map[runEventContentFlightKey]*runEventContentFlightEntry)
+	}
+	claimed := make([]attachment.ArchiveReference, 0, min(len(refs), limit))
+	for _, ref := range refs {
+		if ref.Key == "" {
+			continue
+		}
+		k := runEventContentFlightKey{org: org, key: ref.Key}
+		if entry := f.entries[k]; entry != nil && (entry.active > 0 || entry.deleting) {
+			continue
+		}
+		f.entries[k] = &runEventContentFlightEntry{deleting: true, done: make(chan struct{})}
+		claimed = append(claimed, ref)
+		if len(claimed) >= limit {
+			break
+		}
+	}
+	return claimed
+}
+
+func (f *runEventContentFlight) durableCursor(org tracker.OrganizationID) string {
+	if f == nil {
+		return ""
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.durableCursors[org]
+}
+
+func (f *runEventContentFlight) setDurableCursor(org tracker.OrganizationID, after string) {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if after == "" {
+		delete(f.durableCursors, org)
+		if len(f.durableCursors) == 0 {
+			f.durableCursors = nil
+		}
+		return
+	}
+	if f.durableCursors == nil {
+		f.durableCursors = make(map[tracker.OrganizationID]string)
+	}
+	f.durableCursors[org] = after
+}
+
+type stagedRunDetailObject struct {
+	ref        attachment.ArchiveReference
+	compressed []byte
+}
+
+type stagedExternalUpload struct {
+	organization string
+	ref          attachment.ArchiveReference
+	data         []byte
+	compressed   []byte
+	scoped       bool
+	publishRef   bool
+}
+
+type detailObjectBatchWriter interface {
+	PutDetailObjects(ctx context.Context, refs []attachment.ArchiveReference, compressed [][]byte, now time.Time) error
+}
+
+type uncertainContentReader interface {
+	ListUncertainContentObjects(ctx context.Context, after string, limit int) ([]attachment.ArchiveReference, error)
+}
+
+type uncertainContentConsumer interface {
+	ConsumeUncertainContentObjects(ctx context.Context, keys []string) error
+}
+
+type uncertainContentDeleter interface {
+	DeleteUncertainContentObjects(ctx context.Context, keys []string) error
+}
+
+type uncertainContentLocker interface {
+	LockUncertainContentObjects(ctx context.Context, keys []string) ([]string, error)
+	MarkUncertainContentObjectsReclaiming(ctx context.Context, keys []string) error
+}
+
+type uncertainContentWriter interface {
+	RecordUncertainContentObjects(ctx context.Context, refs []attachment.ArchiveReference, ownerToken string, now time.Time) error
+	DeleteReclaimingUncertainContentObjects(ctx context.Context, keys []string, ownerToken string) error
+	DeleteOwnedUncertainContentObjects(ctx context.Context, keys []string, ownerToken string) error
+	uncertainContentDeleter
+}
+
 type runEventArchiveProtector struct {
 	attachment.DetailStore
-	publisher attachment.ArchiveContentReferencePublisher
-	repo      tenantstore.Repository
-	org       tracker.OrganizationID
-	now       func() time.Time
-	logger    *slog.Logger
-	stageID   string
-	checked   map[string]struct{}
-	staged    []artifactstore.ArchiveOwner
-	active    bool
-	committed bool
+	publisher           attachment.ArchiveContentReferencePublisher
+	deleter             attachment.ArchiveContentDeleter
+	inFlight            *runEventContentFlight
+	repo                tenantstore.Repository
+	org                 tracker.OrganizationID
+	now                 func() time.Time
+	logger              *slog.Logger
+	stageID             string
+	ownerToken          string
+	checked             map[string]struct{}
+	held                map[string]struct{}
+	ambiguous           map[string]struct{}
+	durable             map[string]struct{}
+	unattempted         map[string]struct{}
+	stagedDetails       map[string]stagedRunDetailObject
+	stagedExternal      []stagedExternalUpload
+	stagedExternalIndex map[string]int
+	staged              []artifactstore.ArchiveOwner
+	uploaded            []attachment.ArchiveReference
+	stageLocal          bool
+	stageExternal       bool
+	active              bool
+	committed           bool
+	commitUncertain     bool
+}
+
+func resolveDetailSharesRepository(store attachment.DetailStore, repo tenantstore.Repository) bool {
+	if store == nil || repo == nil {
+		return false
+	}
+	owner, ok := store.(interface{ SharesRepository(any) bool })
+	return ok && owner.SharesRepository(repo)
 }
 
 func resolveDetailReferencePublisher(store attachment.DetailStore) attachment.ArchiveContentReferencePublisher {
@@ -1381,49 +1992,344 @@ func resolveDetailReferencePublisher(store attachment.DetailStore) attachment.Ar
 	return nil
 }
 
+func resolveDetailContentDeleter(store attachment.DetailStore) attachment.ArchiveContentDeleter {
+	if owner, ok := store.(attachment.ArchiveContentDeleter); ok {
+		return owner
+	}
+	if limited, ok := store.(interface {
+		ContentDeleter() attachment.ArchiveContentDeleter
+	}); ok {
+		return limited.ContentDeleter()
+	}
+	return nil
+}
+
 func newRunEventArchiveProtector(base attachment.DetailStore, raw attachment.DetailStore, repo tenantstore.Repository, org tracker.OrganizationID, now func() time.Time, logger *slog.Logger) *runEventArchiveProtector {
 	if now == nil {
 		now = time.Now
 	}
 	publisher := resolveDetailReferencePublisher(raw)
+	deleter := resolveDetailContentDeleter(raw)
+	stageLocal := resolveDetailSharesRepository(raw, repo)
 	return &runEventArchiveProtector{
-		DetailStore: base,
-		publisher:   publisher,
-		repo:        repo,
-		org:         org,
-		now:         now,
-		logger:      logger,
-		checked:     map[string]struct{}{},
-		active:      true,
+		DetailStore:         base,
+		publisher:           publisher,
+		deleter:             deleter,
+		repo:                repo,
+		org:                 org,
+		now:                 now,
+		logger:              logger,
+		checked:             map[string]struct{}{},
+		held:                map[string]struct{}{},
+		ambiguous:           map[string]struct{}{},
+		durable:             map[string]struct{}{},
+		unattempted:         map[string]struct{}{},
+		stagedDetails:       map[string]stagedRunDetailObject{},
+		stagedExternalIndex: map[string]int{},
+		stageLocal:          stageLocal,
+		active:              true,
 	}
 }
 
-func (p *runEventArchiveProtector) ReferencePublisher() attachment.ArchiveContentReferencePublisher {
-	return p.publisher
+type runEventArchivePublisher struct {
+	protector *runEventArchiveProtector
 }
 
-func (p *runEventArchiveProtector) StoreAttemptDetail(ctx context.Context, organization string, data []byte) (attachment.ArchiveReference, error) {
-	if p.publisher != nil {
-		expected, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(data))
+func (p runEventArchivePublisher) PublishContentReference(ctx context.Context, organization string, ref attachment.ArchiveReference, content []byte) error {
+	if p.protector.stageLocal {
+		return p.protector.stageDetail(organization, ref, content)
+	}
+	if p.protector.stageExternal {
+		if ref.Validate(organization) != nil {
+			return attachment.ErrInvalid
+		}
+		prepared, compressed, err := attachment.PrepareArchive(organization, ref.SchemaVersion, bytes.NewReader(content))
 		if err != nil {
-			return attachment.ArchiveReference{}, err
+			return err
 		}
-		scoped, err := attachment.ScopedArchiveReference(organization, expected, hubapi.NewID("blob"))
+		if prepared.SHA256 != ref.SHA256 || prepared.CompressedSize != ref.CompressedSize || prepared.UncompressedSize != ref.UncompressedSize || prepared.Codec != ref.Codec || prepared.Kind != ref.Kind || prepared.Retention != ref.Retention {
+			return attachment.ErrInvalid
+		}
+		return p.protector.stageExternalUpload(organization, ref, content, compressed, false, true)
+	}
+	if err := p.protector.trackUpload(ctx, ref); err != nil {
+		return err
+	}
+	err := p.protector.publisher.PublishContentReference(ctx, organization, ref, content)
+	if err != nil {
+		if errors.Is(err, artifact.ErrWriteRejected) {
+			p.protector.unattempted[ref.Key] = struct{}{}
+		} else {
+			p.protector.markAmbiguous(ref.Key)
+		}
+	}
+	return err
+}
+
+func (p *runEventArchiveProtector) ReferencePublisher() attachment.ArchiveContentReferencePublisher {
+	if p.publisher == nil {
+		return nil
+	}
+	return runEventArchivePublisher{protector: p}
+}
+
+func (p *runEventArchiveProtector) ContentDeleter() attachment.ArchiveContentDeleter {
+	return p.deleter
+}
+
+func (p *runEventArchiveProtector) markAmbiguous(key string) {
+	if key == "" {
+		return
+	}
+	if p.ambiguous == nil {
+		p.ambiguous = map[string]struct{}{}
+	}
+	p.ambiguous[key] = struct{}{}
+}
+
+func (p *runEventArchiveProtector) stageDetail(organization string, ref attachment.ArchiveReference, data []byte) error {
+	if ref.Validate(organization) != nil {
+		return attachment.ErrInvalid
+	}
+	prepared, compressed, err := attachment.PrepareArchive(organization, ref.SchemaVersion, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	if prepared.SHA256 != ref.SHA256 || prepared.CompressedSize != ref.CompressedSize || prepared.UncompressedSize != ref.UncompressedSize || prepared.Codec != ref.Codec || prepared.Kind != ref.Kind || prepared.Retention != ref.Retention {
+		return attachment.ErrInvalid
+	}
+	if prev, exists := p.stagedDetails[ref.Key]; exists {
+		if prev.ref.SHA256 != ref.SHA256 || !bytes.Equal(prev.compressed, compressed) {
+			return artifact.ErrIntegrity
+		}
+		return nil
+	}
+	p.stagedDetails[ref.Key] = stagedRunDetailObject{ref: ref, compressed: compressed}
+	return nil
+}
+
+func (p *runEventArchiveProtector) stageExternalUpload(organization string, ref attachment.ArchiveReference, data, compressed []byte, scoped, publishRef bool) error {
+	if ref.Validate(organization) != nil {
+		return attachment.ErrInvalid
+	}
+	if p.stagedExternalIndex == nil {
+		p.stagedExternalIndex = map[string]int{}
+	}
+	if idx, exists := p.stagedExternalIndex[ref.Key]; exists {
+		prev := p.stagedExternal[idx]
+		if prev.ref.SHA256 != ref.SHA256 || !bytes.Equal(prev.compressed, compressed) {
+			return artifact.ErrIntegrity
+		}
+		return nil
+	}
+	p.stagedExternalIndex[ref.Key] = len(p.stagedExternal)
+	p.stagedExternal = append(p.stagedExternal, stagedExternalUpload{
+		organization: organization,
+		ref:          ref,
+		data:         bytes.Clone(data),
+		compressed:   compressed,
+		scoped:       scoped,
+		publishRef:   publishRef,
+	})
+	return nil
+}
+
+func (p *runEventArchiveProtector) FlushExternalUploads(ctx context.Context) error {
+	pending := p.stagedExternal
+	p.stagedExternal = nil
+	p.stagedExternalIndex = nil
+	if len(pending) == 0 {
+		return nil
+	}
+	newRefs := make([]attachment.ArchiveReference, 0, len(pending))
+	for _, item := range pending {
+		if item.ref.Key == "" {
+			continue
+		}
+		if _, already := p.held[item.ref.Key]; !already {
+			if err := p.inFlight.acquire(ctx, p.org, item.ref.Key); err != nil {
+				return err
+			}
+			p.held[item.ref.Key] = struct{}{}
+			p.uploaded = append(p.uploaded, item.ref)
+			p.unattempted[item.ref.Key] = struct{}{}
+			newRefs = append(newRefs, item.ref)
+		}
+	}
+	if p.repo != nil && len(newRefs) > 0 {
+		if p.ownerToken == "" {
+			p.ownerToken = hubapi.NewID("unc")
+		}
+		persisted, err := recordUncertainRunEventContent(ctx, p.repo, corestore.Serving, p.org, newRefs, p.ownerToken, p.now().UTC())
 		if err != nil {
+			return err
+		}
+		if persisted {
+			for _, ref := range newRefs {
+				p.durable[ref.Key] = struct{}{}
+			}
+		}
+	}
+	for _, item := range pending {
+		delete(p.unattempted, item.ref.Key)
+		if item.publishRef {
+			writeErr := p.publisher.PublishContentReference(ctx, item.organization, item.ref, item.data)
+			if writeErr != nil {
+				if errors.Is(writeErr, artifact.ErrWriteRejected) {
+					p.unattempted[item.ref.Key] = struct{}{}
+					if item.scoped {
+						return hubcontent.ImmutableContentStorageError(fmt.Errorf("reconcile run content upload: %w", writeErr))
+					}
+					return writeErr
+				}
+				if item.scoped {
+					published, readErr := p.DetailStore.ReadDetail(ctx, item.organization, item.ref)
+					if readErr != nil {
+						p.markAmbiguous(item.ref.Key)
+						return hubcontent.ImmutableContentStorageError(fmt.Errorf("reconcile run content upload: %w", errors.Join(writeErr, readErr)))
+					}
+					if !bytes.Equal(published, item.data) {
+						p.markAmbiguous(item.ref.Key)
+						return artifact.ErrIntegrity
+					}
+					continue
+				}
+				p.markAmbiguous(item.ref.Key)
+				return writeErr
+			}
+			continue
+		}
+		if _, storeErr := p.DetailStore.StoreDetail(ctx, item.organization, item.data); storeErr != nil {
+			if errors.Is(storeErr, artifact.ErrWriteRejected) {
+				p.unattempted[item.ref.Key] = struct{}{}
+				return storeErr
+			}
+			p.markAmbiguous(item.ref.Key)
+			return storeErr
+		}
+	}
+	return nil
+}
+
+func (p *runEventArchiveProtector) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
+	if p.stageLocal {
+		if staged, ok := p.stagedDetails[ref.Key]; ok {
+			if ref.Validate(organization) != nil {
+				return nil, attachment.ErrInvalid
+			}
+			return attachment.DecodeArchive(organization, ref, staged.compressed)
+		}
+	}
+	if p.stageExternal {
+		if idx, ok := p.stagedExternalIndex[ref.Key]; ok {
+			if ref.Validate(organization) != nil {
+				return nil, attachment.ErrInvalid
+			}
+			return attachment.DecodeArchive(organization, ref, p.stagedExternal[idx].compressed)
+		}
+	}
+	return p.DetailStore.ReadDetail(ctx, organization, ref)
+}
+
+func (p *runEventArchiveProtector) FlushStagedDetails(ctx context.Context, w tenantstore.Writer, unpublished map[string]struct{}) error {
+	if len(p.stagedDetails) == 0 {
+		return nil
+	}
+	writer, ok := w.(detailObjectBatchWriter)
+	if !ok {
+		return hubapi.NativeRunEventStorageUnavailable()
+	}
+	refs := make([]attachment.ArchiveReference, 0, len(p.stagedDetails))
+	blobs := make([][]byte, 0, len(p.stagedDetails))
+	for key, item := range p.stagedDetails {
+		if _, skip := unpublished[key]; skip {
+			continue
+		}
+		refs = append(refs, item.ref)
+		blobs = append(blobs, item.compressed)
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	return writer.PutDetailObjects(ctx, refs, blobs, p.now().UTC())
+}
+
+func (p *runEventArchiveProtector) trackUpload(ctx context.Context, ref attachment.ArchiveReference) error {
+	if ref.Key == "" {
+		return nil
+	}
+	if _, already := p.held[ref.Key]; !already {
+		if err := p.inFlight.acquire(ctx, p.org, ref.Key); err != nil {
+			return err
+		}
+		p.held[ref.Key] = struct{}{}
+		p.uploaded = append(p.uploaded, ref)
+		if p.repo != nil {
+			if p.ownerToken == "" {
+				p.ownerToken = hubapi.NewID("unc")
+			}
+			persisted, err := recordUncertainRunEventContent(ctx, p.repo, corestore.Serving, p.org, []attachment.ArchiveReference{ref}, p.ownerToken, p.now().UTC())
+			if err != nil {
+				p.unattempted[ref.Key] = struct{}{}
+				return err
+			}
+			if persisted {
+				p.durable[ref.Key] = struct{}{}
+			}
+		}
+	}
+	return nil
+}
+
+func (p *runEventArchiveProtector) publishScoped(ctx context.Context, organization, nonce string, data []byte) (attachment.ArchiveReference, error) {
+	expected, compressed, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(data))
+	if err != nil {
+		return attachment.ArchiveReference{}, err
+	}
+	uniqueNonce := hubapi.NewID("blob")
+	if nonce != "" {
+		uniqueNonce = nonce + ":" + uniqueNonce
+	}
+	scoped, err := attachment.ScopedArchiveReference(organization, expected, uniqueNonce)
+	if err != nil {
+		return attachment.ArchiveReference{}, err
+	}
+	if p.stageLocal {
+		p.stagedDetails[scoped.Key] = stagedRunDetailObject{ref: scoped, compressed: compressed}
+		return scoped, nil
+	}
+	if p.stageExternal {
+		if err := p.stageExternalUpload(organization, scoped, data, compressed, true, true); err != nil {
 			return attachment.ArchiveReference{}, err
-		}
-		writeErr := p.publisher.PublishContentReference(ctx, organization, scoped, data)
-		if writeErr == nil {
-			return scoped, nil
-		}
-		published, readErr := p.ReadDetail(ctx, organization, scoped)
-		if readErr != nil {
-			return attachment.ArchiveReference{}, hubcontent.ImmutableContentStorageError(fmt.Errorf("reconcile run content upload: %w", errors.Join(writeErr, readErr)))
-		}
-		if !bytes.Equal(published, data) {
-			return attachment.ArchiveReference{}, artifact.ErrIntegrity
 		}
 		return scoped, nil
+	}
+	if err := p.trackUpload(ctx, scoped); err != nil {
+		return attachment.ArchiveReference{}, err
+	}
+	writeErr := p.publisher.PublishContentReference(ctx, organization, scoped, data)
+	if writeErr == nil {
+		return scoped, nil
+	}
+	if errors.Is(writeErr, artifact.ErrWriteRejected) {
+		p.unattempted[scoped.Key] = struct{}{}
+		return attachment.ArchiveReference{}, hubcontent.ImmutableContentStorageError(fmt.Errorf("reconcile run content upload: %w", writeErr))
+	}
+	published, readErr := p.ReadDetail(ctx, organization, scoped)
+	if readErr != nil {
+		p.markAmbiguous(scoped.Key)
+		return attachment.ArchiveReference{}, hubcontent.ImmutableContentStorageError(fmt.Errorf("reconcile run content upload: %w", errors.Join(writeErr, readErr)))
+	}
+	if !bytes.Equal(published, data) {
+		p.markAmbiguous(scoped.Key)
+		return attachment.ArchiveReference{}, artifact.ErrIntegrity
+	}
+	return scoped, nil
+}
+
+func (p *runEventArchiveProtector) StoreAttemptDetail(ctx context.Context, organization, nonce string, data []byte) (attachment.ArchiveReference, error) {
+	if p.publisher != nil {
+		return p.publishScoped(ctx, organization, nonce, data)
 	}
 	return p.StoreDetail(ctx, organization, data)
 }
@@ -1434,7 +2340,56 @@ func (p *runEventArchiveProtector) StoreDetail(ctx context.Context, organization
 			return attachment.ArchiveReference{}, err
 		}
 	}
-	return p.DetailStore.StoreDetail(ctx, organization, data)
+	expected, compressed, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(data))
+	if p.stageLocal {
+		if err != nil {
+			return attachment.ArchiveReference{}, err
+		}
+		if prev, exists := p.stagedDetails[expected.Key]; exists {
+			if prev.ref.SHA256 != expected.SHA256 || !bytes.Equal(prev.compressed, compressed) {
+				return attachment.ArchiveReference{}, artifact.ErrIntegrity
+			}
+			return expected, nil
+		}
+		p.stagedDetails[expected.Key] = stagedRunDetailObject{ref: expected, compressed: compressed}
+		return expected, nil
+	}
+	if p.stageExternal {
+		if err != nil {
+			return attachment.ArchiveReference{}, err
+		}
+		if p.publisher != nil {
+			scoped, scopeErr := attachment.ScopedArchiveReference(organization, expected, hubapi.NewID("blob"))
+			if scopeErr != nil {
+				return attachment.ArchiveReference{}, scopeErr
+			}
+			if err := p.stageExternalUpload(organization, scoped, data, compressed, true, true); err != nil {
+				return attachment.ArchiveReference{}, err
+			}
+			return scoped, nil
+		}
+		if err := p.stageExternalUpload(organization, expected, data, compressed, false, false); err != nil {
+			return attachment.ArchiveReference{}, err
+		}
+		return expected, nil
+	}
+	if p.publisher != nil && err == nil {
+		return p.publishScoped(ctx, organization, "", data)
+	}
+	if err == nil {
+		if trackErr := p.trackUpload(ctx, expected); trackErr != nil {
+			return attachment.ArchiveReference{}, trackErr
+		}
+	}
+	ref, storeErr := p.DetailStore.StoreDetail(ctx, organization, data)
+	if storeErr != nil && expected.Key != "" {
+		if errors.Is(storeErr, artifact.ErrWriteRejected) {
+			p.unattempted[expected.Key] = struct{}{}
+		} else {
+			p.markAmbiguous(expected.Key)
+		}
+	}
+	return ref, storeErr
 }
 
 func (p *runEventArchiveProtector) protect(ctx context.Context, organization string, data []byte) error {
@@ -1533,36 +2488,550 @@ func (p *runEventArchiveProtector) RequireStaged(ctx context.Context, w tenantst
 	return nil
 }
 
-func (p *runEventArchiveProtector) ReleaseCommitted(ctx context.Context, w tenantstore.Writer) error {
+func (p *runEventArchiveProtector) ReleaseCommitted(ctx context.Context, w tenantstore.Writer, unpublished ...map[string]struct{}) error {
 	for _, stage := range p.sortedStaged() {
 		if err := w.ReleaseConversationPublicationOwner(ctx, stage); err != nil {
 			return err
 		}
 	}
-	return nil
+	if len(p.durable) == 0 {
+		return nil
+	}
+	var skipped map[string]struct{}
+	if len(unpublished) > 0 {
+		skipped = unpublished[0]
+	}
+	keys := make([]string, 0, len(p.durable))
+	for key := range p.durable {
+		if _, isSkipped := skipped[key]; isSkipped {
+			continue
+		}
+		keys = append(keys, key)
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	slices.Sort(keys)
+	if consumer, ok := w.(uncertainContentConsumer); ok {
+		return consumer.ConsumeUncertainContentObjects(ctx, keys)
+	}
+	writer, ok := w.(uncertainContentDeleter)
+	if !ok {
+		return nil
+	}
+	return writer.DeleteUncertainContentObjects(ctx, keys)
 }
 
-func (p *runEventArchiveProtector) MarkCommitted() {
+func (p *runEventArchiveProtector) MarkCommitUncertain() {
+	if p == nil {
+		return
+	}
+	p.commitUncertain = true
+}
+
+func (p *runEventArchiveProtector) MarkCommitted(unpublished ...map[string]struct{}) {
 	p.committed = true
 	p.staged = nil
+	p.stagedDetails = nil
+	p.stagedExternal = nil
+	p.stagedExternalIndex = nil
+	p.unattempted = nil
+	var skipped map[string]struct{}
+	if len(unpublished) > 0 {
+		skipped = unpublished[0]
+	}
+	if len(skipped) == 0 {
+		for _, ref := range p.uploaded {
+			delete(p.held, ref.Key)
+			delete(p.ambiguous, ref.Key)
+			delete(p.durable, ref.Key)
+			p.inFlight.releaseCommitted(p.org, ref.Key)
+		}
+		p.uploaded = nil
+		return
+	}
+	remaining := p.uploaded[:0]
+	for _, ref := range p.uploaded {
+		if _, isSkipped := skipped[ref.Key]; isSkipped {
+			remaining = append(remaining, ref)
+			continue
+		}
+		delete(p.held, ref.Key)
+		delete(p.ambiguous, ref.Key)
+		delete(p.durable, ref.Key)
+		p.inFlight.releaseCommitted(p.org, ref.Key)
+	}
+	p.uploaded = remaining
+}
+
+func (p *runEventArchiveProtector) releaseAllHeld(candidates []attachment.ArchiveReference) {
+	for _, ref := range candidates {
+		if _, ok := p.held[ref.Key]; ok {
+			delete(p.held, ref.Key)
+			p.inFlight.release(p.org, ref.Key)
+		}
+	}
 }
 
 func (p *runEventArchiveProtector) Release(ctx context.Context) {
-	if p == nil || p.committed || len(p.staged) == 0 || p.repo == nil {
+	if p == nil {
 		return
 	}
-	stages := p.staged
-	p.staged = nil
+	p.stagedDetails = nil
+	p.stagedExternal = nil
+	p.stagedExternalIndex = nil
+	var stages []artifactstore.ArchiveOwner
+	if !p.committed {
+		stages = p.staged
+		p.staged = nil
+	}
+	unreferenced := p.uploaded
+	p.uploaded = nil
+	if p.repo == nil {
+		p.releaseAllHeld(unreferenced)
+		return
+	}
+	if len(stages) == 0 && len(unreferenced) == 0 {
+		return
+	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
 	defer cancel()
-	if err := p.repo.WriteTenant(cleanupCtx, p.org, corestore.Serving, func(w tenantstore.Writer) error {
-		for _, stage := range stages {
-			if err := w.ReleaseConversationPublicationOwner(cleanupCtx, stage); err != nil {
-				return err
+	if len(stages) > 0 {
+		if err := p.repo.WriteTenant(cleanupCtx, p.org, corestore.Serving, func(w tenantstore.Writer) error {
+			for _, stage := range stages {
+				if err := w.ReleaseConversationPublicationOwner(cleanupCtx, stage); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil && p.logger != nil {
+			p.logger.WarnContext(cleanupCtx, "release run event publication stage", "organization_id", p.org, "count", len(stages), "error", err)
+		}
+	}
+	p.releaseUnreferenced(cleanupCtx, unreferenced)
+}
+
+func (p *runEventArchiveProtector) releaseUnreferenced(ctx context.Context, candidates []attachment.ArchiveReference) {
+	if len(candidates) == 0 {
+		return
+	}
+	var clearUnattempted []string
+	var activeCandidates []attachment.ArchiveReference
+	for _, ref := range candidates {
+		if _, isUnattempted := p.unattempted[ref.Key]; isUnattempted {
+			delete(p.unattempted, ref.Key)
+			delete(p.ambiguous, ref.Key)
+			_, isDurable := p.durable[ref.Key]
+			delete(p.durable, ref.Key)
+			if _, ok := p.held[ref.Key]; ok {
+				delete(p.held, ref.Key)
+				if isDurable && p.ownerToken != "" {
+					if p.inFlight.beginDeleteUnattempted(p.org, ref.Key) {
+						clearUnattempted = append(clearUnattempted, ref.Key)
+					}
+				} else {
+					p.inFlight.release(p.org, ref.Key)
+				}
+			}
+			continue
+		}
+		activeCandidates = append(activeCandidates, ref)
+	}
+	if len(clearUnattempted) > 0 {
+		if err := deleteOwnedUncertainRunEventContent(ctx, p.repo, corestore.Serving, p.org, clearUnattempted, p.ownerToken); err != nil && p.logger != nil {
+			p.logger.WarnContext(ctx, "delete unattempted run event content", "organization_id", p.org, "count", len(clearUnattempted), "error", err)
+		}
+		for _, key := range clearUnattempted {
+			p.inFlight.endDelete(p.org, key, nil)
+		}
+	}
+	if len(activeCandidates) == 0 {
+		return
+	}
+	if p.deleter == nil {
+		p.releaseAllHeld(activeCandidates)
+		return
+	}
+	durableOwned := make([]attachment.ArchiveReference, 0, len(activeCandidates))
+	ephemeralOwned := make([]attachment.ArchiveReference, 0, len(activeCandidates))
+	type ambiguousCandidate struct {
+		ref     attachment.ArchiveReference
+		durable bool
+	}
+	var ambiguousOwned []ambiguousCandidate
+	var ambiguousShared []ambiguousCandidate
+	var missingDurableAmbiguous []attachment.ArchiveReference
+	for _, ref := range activeCandidates {
+		delete(p.held, ref.Key)
+		if _, isAmbiguous := p.ambiguous[ref.Key]; isAmbiguous {
+			delete(p.ambiguous, ref.Key)
+			_, isDurable := p.durable[ref.Key]
+			delete(p.durable, ref.Key)
+			if !isDurable {
+				missingDurableAmbiguous = append(missingDurableAmbiguous, ref)
+			}
+			if p.inFlight.beginDelete(p.org, ref.Key) {
+				ambiguousOwned = append(ambiguousOwned, ambiguousCandidate{ref: ref, durable: isDurable})
+			} else {
+				ambiguousShared = append(ambiguousShared, ambiguousCandidate{ref: ref, durable: isDurable})
+			}
+			continue
+		}
+		_, isDurable := p.durable[ref.Key]
+		delete(p.durable, ref.Key)
+		if p.inFlight.beginDelete(p.org, ref.Key) {
+			if isDurable {
+				durableOwned = append(durableOwned, ref)
+			} else {
+				ephemeralOwned = append(ephemeralOwned, ref)
 			}
 		}
-		return nil
-	}); err != nil && p.logger != nil {
-		p.logger.WarnContext(cleanupCtx, "release run event publication stage", "organization_id", p.org, "count", len(stages), "error", err)
 	}
+	missingPersisted := false
+	if len(missingDurableAmbiguous) > 0 {
+		var err error
+		missingPersisted, err = recordUncertainRunEventContent(ctx, p.repo, corestore.Serving, p.org, missingDurableAmbiguous, "", p.now().UTC())
+		if err != nil && p.logger != nil {
+			p.logger.WarnContext(ctx, "record ambiguous run event content", "organization_id", p.org, "count", len(missingDurableAmbiguous), "error", err)
+		}
+	}
+	for _, item := range ambiguousOwned {
+		if item.durable || missingPersisted {
+			p.inFlight.endDelete(p.org, item.ref.Key, nil)
+		} else {
+			refCopy := item.ref
+			p.inFlight.endDelete(p.org, item.ref.Key, &refCopy)
+		}
+	}
+	for _, item := range ambiguousShared {
+		if !item.durable && !missingPersisted {
+			p.inFlight.recordUncertain(p.org, item.ref)
+		}
+	}
+	if len(durableOwned) > 0 {
+		if err := reconcileOwnedRunEventContent(ctx, p.repo, corestore.Serving, p.deleter, p.inFlight, p.org, durableOwned, p.now().UTC(), true, p.ownerToken, p.commitUncertain); err != nil && p.logger != nil {
+			p.logger.WarnContext(ctx, "reconcile rejected run event content", "organization_id", p.org, "count", len(durableOwned), "error", err)
+		}
+	}
+	if len(ephemeralOwned) > 0 {
+		if err := reconcileOwnedRunEventContent(ctx, p.repo, corestore.Serving, p.deleter, p.inFlight, p.org, ephemeralOwned, p.now().UTC(), false, "", p.commitUncertain); err != nil && p.logger != nil {
+			p.logger.WarnContext(ctx, "reconcile rejected run event content", "organization_id", p.org, "count", len(ephemeralOwned), "error", err)
+		}
+	}
+}
+
+func recordUncertainRunEventContent(ctx context.Context, repo tenantstore.Repository, workload corestore.Workload, org tracker.OrganizationID, refs []attachment.ArchiveReference, ownerToken string, now time.Time) (bool, error) {
+	if repo == nil || len(refs) == 0 {
+		return false, nil
+	}
+	persisted := false
+	err := repo.WriteTenant(ctx, org, workload, func(w tenantstore.Writer) error {
+		writer, ok := w.(uncertainContentWriter)
+		if !ok {
+			return nil
+		}
+		if err := writer.RecordUncertainContentObjects(ctx, refs, ownerToken, now); err != nil {
+			return err
+		}
+		persisted = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return persisted, nil
+}
+
+func deleteUncertainRunEventContent(ctx context.Context, repo tenantstore.Repository, workload corestore.Workload, org tracker.OrganizationID, keys []string) error {
+	if repo == nil || len(keys) == 0 {
+		return nil
+	}
+	return repo.WriteTenant(ctx, org, workload, func(w tenantstore.Writer) error {
+		writer, ok := w.(uncertainContentWriter)
+		if !ok {
+			return nil
+		}
+		return writer.DeleteUncertainContentObjects(ctx, keys)
+	})
+}
+
+func deleteReclaimingUncertainRunEventContent(ctx context.Context, repo tenantstore.Repository, workload corestore.Workload, org tracker.OrganizationID, keys []string, ownerToken string) error {
+	if repo == nil || len(keys) == 0 {
+		return nil
+	}
+	return repo.WriteTenant(ctx, org, workload, func(w tenantstore.Writer) error {
+		writer, ok := w.(uncertainContentWriter)
+		if !ok {
+			return nil
+		}
+		return writer.DeleteReclaimingUncertainContentObjects(ctx, keys, ownerToken)
+	})
+}
+
+func deleteOwnedUncertainRunEventContent(ctx context.Context, repo tenantstore.Repository, workload corestore.Workload, org tracker.OrganizationID, keys []string, ownerToken string) error {
+	if repo == nil || len(keys) == 0 || ownerToken == "" {
+		return nil
+	}
+	return repo.WriteTenant(ctx, org, workload, func(w tenantstore.Writer) error {
+		writer, ok := w.(uncertainContentWriter)
+		if !ok {
+			return nil
+		}
+		return writer.DeleteOwnedUncertainContentObjects(ctx, keys, ownerToken)
+	})
+}
+
+func (s *Service) reconcileUncertainRunEventContent(ctx context.Context, org tracker.OrganizationID) error {
+	if s.config.TenantRepository == nil {
+		return nil
+	}
+	deleter := resolveDetailContentDeleter(s.RunDetailStore())
+	if deleter == nil {
+		return nil
+	}
+	inMemoryClaimed := s.runEventInFlight.claimUncertain(org, attachment.ReferenceBatchSize)
+	var durableClaimed []attachment.ArchiveReference
+	if remaining := attachment.ReferenceBatchSize - len(inMemoryClaimed); remaining > 0 {
+		after := s.runEventInFlight.durableCursor(org)
+		var durable []attachment.ArchiveReference
+		var nextCursor string
+		if err := s.config.TenantRepository.ReadTenant(ctx, org, corestore.Background, func(r tenantstore.Reader) error {
+			reader, ok := r.(uncertainContentReader)
+			if !ok {
+				return nil
+			}
+			var err error
+			durable, err = reader.ListUncertainContentObjects(ctx, after, remaining)
+			if err != nil {
+				return err
+			}
+			if len(durable) == 0 && after != "" {
+				durable, err = reader.ListUncertainContentObjects(ctx, "", remaining)
+				if err != nil {
+					return err
+				}
+			}
+			if len(durable) == remaining {
+				nextCursor = durable[len(durable)-1].Key
+			}
+			return nil
+		}); err != nil {
+			if len(inMemoryClaimed) == 0 {
+				return fmt.Errorf("list uncertain run event content: %w", err)
+			}
+			reconcileErr := reconcileOwnedRunEventContent(ctx, s.config.TenantRepository, corestore.Background, deleter, &s.runEventInFlight, org, inMemoryClaimed, s.config.Clock().UTC(), false, "", false)
+			return errors.Join(fmt.Errorf("list uncertain run event content: %w", err), reconcileErr)
+		}
+		s.runEventInFlight.setDurableCursor(org, nextCursor)
+		if len(durable) > 0 {
+			durableClaimed = s.runEventInFlight.claimDurable(org, durable, remaining)
+		}
+	}
+	var reconcileErr error
+	if len(inMemoryClaimed) > 0 {
+		reconcileErr = errors.Join(reconcileErr, reconcileOwnedRunEventContent(ctx, s.config.TenantRepository, corestore.Background, deleter, &s.runEventInFlight, org, inMemoryClaimed, s.config.Clock().UTC(), false, "", false))
+	}
+	if len(durableClaimed) > 0 {
+		reconcileErr = errors.Join(reconcileErr, reconcileOwnedRunEventContent(ctx, s.config.TenantRepository, corestore.Background, deleter, &s.runEventInFlight, org, durableClaimed, s.config.Clock().UTC(), true, "", false))
+	}
+	return reconcileErr
+}
+
+func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Repository, workload corestore.Workload, deleter attachment.ArchiveContentDeleter, flight *runEventContentFlight, org tracker.OrganizationID, owned []attachment.ArchiveReference, now time.Time, clearDurable bool, ownerToken string, commitUncertain bool) error {
+	if len(owned) == 0 {
+		return nil
+	}
+	var reconcileErr error
+	var failedRefs []attachment.ArchiveReference
+	var releasedKeys []string
+	var referencedKeys []string
+	var deletedKeys []string
+	allSerialized := clearDurable
+	for start := 0; start < len(owned); start += attachment.ReferenceBatchSize {
+		batch := owned[start:min(start+attachment.ReferenceBatchSize, len(owned))]
+		keys := make([]string, len(batch))
+		for i, ref := range batch {
+			keys[i] = ref.Key
+		}
+		var referenced []bool
+		var ownedKeys map[string]struct{}
+		serialized := false
+		if clearDurable {
+			if err := repo.WriteTenant(ctx, org, workload, func(w tenantstore.Writer) error {
+				if locker, ok := w.(uncertainContentLocker); ok {
+					locked, err := locker.LockUncertainContentObjects(ctx, keys)
+					if err != nil {
+						return err
+					}
+					serialized = true
+					ownedKeys = make(map[string]struct{}, len(locked))
+					for _, key := range locked {
+						ownedKeys[key] = struct{}{}
+					}
+					if len(locked) == 0 {
+						return nil
+					}
+					lockedRefs, err := w.ReferencedAttachmentObjects(ctx, locked)
+					if err != nil {
+						return err
+					}
+					if len(lockedRefs) != len(locked) {
+						return errors.New("incomplete archive reference lookup")
+					}
+					referenced = make([]bool, len(batch))
+					refByKey := make(map[string]bool, len(locked))
+					var referencedNow []string
+					var unreferencedNow []string
+					for i, key := range locked {
+						refByKey[key] = lockedRefs[i]
+						if lockedRefs[i] {
+							referencedNow = append(referencedNow, key)
+						} else {
+							unreferencedNow = append(unreferencedNow, key)
+						}
+					}
+					if len(referencedNow) > 0 {
+						if deleter, ok := w.(uncertainContentDeleter); ok {
+							if err := deleter.DeleteUncertainContentObjects(ctx, referencedNow); err != nil {
+								return err
+							}
+						}
+					}
+					if len(unreferencedNow) > 0 {
+						if err := locker.MarkUncertainContentObjectsReclaiming(ctx, unreferencedNow); err != nil {
+							return err
+						}
+					}
+					for i, key := range keys {
+						referenced[i] = refByKey[key]
+					}
+					return nil
+				}
+				allSerialized = false
+				if commitUncertain {
+					return corestore.ErrCommitUncertain
+				}
+				var err error
+				referenced, err = w.ReferencedAttachmentObjects(ctx, keys)
+				return err
+			}); err != nil {
+				failedRefs = append(failedRefs, owned[start:]...)
+				reconcileErr = errors.Join(reconcileErr, fmt.Errorf("lookup run event content references: %w", err))
+				break
+			}
+		} else {
+			if commitUncertain {
+				failedRefs = append(failedRefs, owned[start:]...)
+				reconcileErr = errors.Join(reconcileErr, fmt.Errorf("lookup run event content references: %w", corestore.ErrCommitUncertain))
+				break
+			}
+			if err := repo.ReadTenant(ctx, org, workload, func(r tenantstore.Reader) error {
+				var err error
+				referenced, err = r.ReferencedAttachmentObjects(ctx, keys)
+				return err
+			}); err != nil {
+				failedRefs = append(failedRefs, owned[start:]...)
+				reconcileErr = errors.Join(reconcileErr, fmt.Errorf("lookup run event content references: %w", err))
+				break
+			}
+		}
+		if !serialized && len(referenced) != len(batch) {
+			failedRefs = append(failedRefs, owned[start:]...)
+			reconcileErr = errors.Join(reconcileErr, errors.New("incomplete archive reference lookup"))
+			break
+		}
+		for i, ref := range batch {
+			if serialized {
+				if _, stillOwned := ownedKeys[ref.Key]; !stillOwned {
+					releasedKeys = append(releasedKeys, ref.Key)
+					continue
+				}
+			}
+			if referenced[i] {
+				if serialized {
+					releasedKeys = append(releasedKeys, ref.Key)
+				} else {
+					referencedKeys = append(referencedKeys, ref.Key)
+				}
+				continue
+			}
+			var resolved bool
+			var err error
+			if reclaimer, ok := deleter.(attachment.ArchiveContentReclaimer); ok {
+				resolved, err = reclaimer.DeleteContentIfPresent(ctx, string(org), ref)
+			} else {
+				err = deleter.DeleteContent(ctx, string(org), ref)
+				resolved = err == nil
+			}
+			if err != nil {
+				failedRefs = append(failedRefs, ref)
+				reconcileErr = errors.Join(reconcileErr, fmt.Errorf("delete unreferenced run event content %s: %w", ref.Key, err))
+				continue
+			}
+			if !resolved {
+				failedRefs = append(failedRefs, ref)
+				continue
+			}
+			deletedKeys = append(deletedKeys, ref.Key)
+		}
+	}
+	persistedFailed := clearDurable
+	if len(failedRefs) > 0 && !clearDurable {
+		var recordErr error
+		persistedFailed, recordErr = recordUncertainRunEventContent(ctx, repo, workload, org, failedRefs, "", now)
+		if recordErr != nil {
+			reconcileErr = errors.Join(reconcileErr, fmt.Errorf("record uncertain run event content: %w", recordErr))
+		}
+	}
+	if clearDurable {
+		if allSerialized {
+			if len(deletedKeys) > 0 {
+				if delErr := deleteReclaimingUncertainRunEventContent(ctx, repo, workload, org, deletedKeys, ownerToken); delErr != nil {
+					reconcileErr = errors.Join(reconcileErr, fmt.Errorf("delete reclaimed uncertain run event content: %w", delErr))
+				}
+			}
+		} else if ownerToken == "" {
+			resolvedKeys := make([]string, 0, len(referencedKeys)+len(deletedKeys))
+			resolvedKeys = append(resolvedKeys, referencedKeys...)
+			resolvedKeys = append(resolvedKeys, deletedKeys...)
+			if len(resolvedKeys) > 0 {
+				if delErr := deleteUncertainRunEventContent(ctx, repo, workload, org, resolvedKeys); delErr != nil {
+					reconcileErr = errors.Join(reconcileErr, fmt.Errorf("delete reconciled uncertain run event content: %w", delErr))
+				}
+			}
+		} else {
+			if len(referencedKeys) > 0 {
+				if delErr := deleteUncertainRunEventContent(ctx, repo, workload, org, referencedKeys); delErr != nil {
+					reconcileErr = errors.Join(reconcileErr, fmt.Errorf("delete referenced uncertain run event content: %w", delErr))
+				}
+			}
+			if len(deletedKeys) > 0 {
+				if delErr := deleteOwnedUncertainRunEventContent(ctx, repo, workload, org, deletedKeys, ownerToken); delErr != nil {
+					reconcileErr = errors.Join(reconcileErr, fmt.Errorf("delete owned uncertain run event content: %w", delErr))
+				}
+			}
+		}
+	}
+	for _, ref := range failedRefs {
+		if persistedFailed {
+			flight.endDelete(org, ref.Key, nil)
+		} else {
+			refCopy := ref
+			flight.endDelete(org, ref.Key, &refCopy)
+		}
+	}
+	for _, key := range releasedKeys {
+		flight.endDelete(org, key, nil)
+	}
+	for _, key := range referencedKeys {
+		flight.endDelete(org, key, nil)
+	}
+	for _, key := range deletedKeys {
+		if ownerToken == "" {
+			flight.endDelete(org, key, nil)
+		} else {
+			flight.endDeletePreservingUncertain(org, key)
+		}
+	}
+	return reconcileErr
 }

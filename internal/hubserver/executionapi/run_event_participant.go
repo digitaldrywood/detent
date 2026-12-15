@@ -362,7 +362,7 @@ func (d RunEventDeps) ValidateLeaseMutation(ctx context.Context, reader tenantst
 	return nil
 }
 
-func ApplyRunEventUsage(ctx context.Context, writer tenantstore.Writer, report reportstore.AttemptUsage, costs []billingstore.CostObservation) error {
+func ApplyRunEventUsage(ctx context.Context, writer tenantstore.Writer, report reportstore.AttemptUsage, costs []billingstore.CostObservation, unpublished ...map[string]struct{}) error {
 	if len(report.Totals) > 0 {
 		reports, ok := writer.(reportstore.UsageWriter)
 		if !ok {
@@ -373,8 +373,16 @@ func ApplyRunEventUsage(ctx context.Context, writer tenantstore.Writer, report r
 		}
 	}
 	if len(costs) > 0 {
-		if _, err := writer.RecordBillingCosts(ctx, costs); err != nil {
+		applied, err := writer.RecordBillingCosts(ctx, costs)
+		if err != nil {
 			return err
+		}
+		if len(unpublished) > 0 && unpublished[0] != nil {
+			for i, record := range costs {
+				if i < len(applied) && !applied[i] && record.Reference.Key != "" {
+					unpublished[0][record.Reference.Key] = struct{}{}
+				}
+			}
 		}
 		reports, ok := writer.(reportstore.UsageWriter)
 		if !ok {

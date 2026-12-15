@@ -48,6 +48,29 @@ type PreparedRunnerDependencies struct {
 	changes   []preparedRunnerDependency
 }
 
+func (p *PreparedRunnerDependencies) AddUnpublishedKeys(unpublished map[string]struct{}) {
+	if p == nil || unpublished == nil {
+		return
+	}
+	for _, change := range p.changes {
+		if change.version.PayloadObjectKey != "" {
+			unpublished[change.version.PayloadObjectKey] = struct{}{}
+		}
+		if change.history.PayloadObjectKey != "" {
+			unpublished[change.history.PayloadObjectKey] = struct{}{}
+		}
+		if change.fields.Body != "" {
+			unpublished[change.fields.Body] = struct{}{}
+		}
+		if change.fields.Contract != nil && *change.fields.Contract != "" {
+			unpublished[*change.fields.Contract] = struct{}{}
+		}
+		if change.fields.Report != nil && *change.fields.Report != "" {
+			unpublished[*change.fields.Report] = struct{}{}
+		}
+	}
+}
+
 func NormalizeRunnerDependencyDisposition(data *tracker.NativeRunData, project projectstore.Metadata) {
 	if data.Disposition == nil {
 		return

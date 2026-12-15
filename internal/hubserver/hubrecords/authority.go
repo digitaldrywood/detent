@@ -36,6 +36,7 @@ type NativeRunEventAuthority struct {
 	UsageCosts            []billingstore.CostObservation
 	UsageReport           reportstore.AttemptUsage
 	UsageFacts            *RunnerUsageFacts
+	UnpublishedContent    map[string]struct{}
 	Landing               *NativeLandingAuthority
 	Event                 tracker.NativeRunEvent
 	RequireSelector       bool
