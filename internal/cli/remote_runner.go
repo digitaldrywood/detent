@@ -335,7 +335,9 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 						if providerConfigs.Swap(snapshot) == nil {
 							for _, runtimeProject := range manager.Registry().List() {
 								if orch := runtimeProject.Orchestrator(); orch != nil {
-									_, _ = orch.RequestRefresh(runCtx)
+									if _, err := orch.RequestRefresh(runCtx); err != nil && !errors.Is(err, orchestrator.ErrStopped) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+										logger.Warn("request project refresh after provider configuration snapshot", "project_id", string(runtimeProject.ID()), "error", err)
+									}
 								}
 							}
 						}
