@@ -23,44 +23,79 @@ func (s *Service) ApplyPayment(ctx context.Context, writer billingstore.Writer, 
 	if purchase.OrganizationID != s.deps.Organization || purchase.Mode != s.deps.Mode || purchase.PriceID != payment.PriceID || purchase.USDCents != payment.USDCents {
 		return errors.New("AI credit purchase mismatch")
 	}
-	if purchase.State == "paid" || purchase.State == "failed" && payment.Status != "succeeded" {
-		return nil
+	if purchase.State == "paid" && purchase.PaymentID != "" && payment.ID != "" && purchase.PaymentID != payment.ID {
+		return errors.New("AI credit purchase mismatch")
 	}
-	if payment.Status == "succeeded" {
-		kind := "purchase"
-		if purchase.Automatic {
-			kind = "auto_fund"
+	kind := "purchase"
+	if purchase.Automatic {
+		kind = "auto_fund"
+	}
+	if purchase.State != "paid" {
+		if purchase.State == "failed" && payment.Status != "succeeded" {
+			return nil
 		}
-		if _, err := writer.PostBillingCredit(ctx, billingstore.CreditTransaction{OrganizationID: s.deps.Organization, Mode: purchase.Mode, Source: "purchase:" + purchase.Key, AmountMicros: purchase.USDCents * 10000, Kind: kind, RecordedAt: s.deps.PaymentNow().UTC()}); err != nil {
-			return err
-		}
-		if err := writer.MarkBillingCreditPurchasePaid(ctx, purchase.Key, payment.ID); err != nil {
-			return err
-		}
-		if payment.PaymentMethod != "" {
+		if payment.Status == "succeeded" {
+			if _, err := writer.PostBillingCredit(ctx, billingstore.CreditTransaction{OrganizationID: s.deps.Organization, Mode: purchase.Mode, Source: "purchase:" + purchase.Key, AmountMicros: purchase.USDCents * 10000, Kind: kind, RecordedAt: s.deps.PaymentNow().UTC()}); err != nil {
+				return err
+			}
+			if err := writer.MarkBillingCreditPurchasePaid(ctx, purchase.Key, payment.ID); err != nil {
+				return err
+			}
+			if payment.PaymentMethod != "" {
+				account, err := writer.BillingCreditAccount(ctx, purchase.Mode)
+				if err != nil {
+					return err
+				}
+				account.PaymentMethod = payment.PaymentMethod
+				if err := writer.SetBillingCreditFunding(ctx, account); err != nil {
+					return err
+				}
+			}
+			purchase.State = "paid"
+			purchase.PaymentID = payment.ID
+		} else if purchase.Automatic && (payment.Status == "requires_payment_method" || payment.Status == "requires_action" || payment.Status == "canceled") {
 			account, err := writer.BillingCreditAccount(ctx, purchase.Mode)
 			if err != nil {
 				return err
 			}
-			account.PaymentMethod = payment.PaymentMethod
+			transitioned, err := writer.MarkBillingCreditPurchaseFailed(ctx, purchase.Key)
+			if err != nil {
+				return err
+			}
+			if !transitioned {
+				return nil
+			}
+			account.AutoEnabled, account.Failure = false, billing.ErrPaymentFailed.Error()
 			return writer.SetBillingCreditFunding(ctx, account)
 		}
+	}
+	if purchase.State != "paid" || len(payment.Refunds) == 0 {
 		return nil
 	}
-	if purchase.Automatic && (payment.Status == "requires_payment_method" || payment.Status == "requires_action" || payment.Status == "canceled") {
-		account, err := writer.BillingCreditAccount(ctx, purchase.Mode)
-		if err != nil {
+	seen := make(map[string]struct{}, len(payment.Refunds))
+	var totalRefunded int64
+	for _, refund := range payment.Refunds {
+		if refund.ID == "" || refund.USDCents <= 0 {
+			return errors.New("AI credit refund mismatch")
+		}
+		if _, duplicate := seen[refund.ID]; duplicate {
+			return errors.New("AI credit refund mismatch")
+		}
+		seen[refund.ID] = struct{}{}
+		if totalRefunded > purchase.USDCents-refund.USDCents {
+			return errors.New("AI credit refund mismatch")
+		}
+		totalRefunded += refund.USDCents
+		if _, err := writer.PostBillingCredit(ctx, billingstore.CreditTransaction{
+			OrganizationID: s.deps.Organization,
+			Mode:           purchase.Mode,
+			Source:         "refund:" + purchase.Key + ":" + refund.ID,
+			AmountMicros:   -refund.USDCents * 10000,
+			Kind:           kind,
+			RecordedAt:     s.deps.PaymentNow().UTC(),
+		}); err != nil {
 			return err
 		}
-		transitioned, err := writer.MarkBillingCreditPurchaseFailed(ctx, purchase.Key)
-		if err != nil {
-			return err
-		}
-		if !transitioned {
-			return nil
-		}
-		account.AutoEnabled, account.Failure = false, billing.ErrPaymentFailed.Error()
-		return writer.SetBillingCreditFunding(ctx, account)
 	}
 	return nil
 }

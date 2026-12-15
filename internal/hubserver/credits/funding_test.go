@@ -54,6 +54,261 @@ func TestAICreditAutoFundFailureDoesNotRegressWebhookPayment(t *testing.T) {
 	}
 }
 
+func TestAICreditRefundReversal(t *testing.T) {
+	t.Parallel()
+	type refundStep struct {
+		eventID   string
+		eventKind string
+		payment   billing.CreditPayment
+	}
+	for _, test := range []struct {
+		name            string
+		seedPaidFirst   bool
+		steps           []refundStep
+		wantBalance     int64
+		wantRowCount    int
+		wantLedgerDelta int64
+	}{
+		{
+			name:          "full refund via charge.refunded",
+			seedPaidFirst: true,
+			steps: []refundStep{
+				{
+					eventID:   "evt_full_refund",
+					eventKind: "charge.refunded",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_full", USDCents: 500}},
+					},
+				},
+			},
+			wantBalance:     0,
+			wantRowCount:    2,
+			wantLedgerDelta: -5000000,
+		},
+		{
+			name:          "partial refunds via refund.updated and charge.refunded",
+			seedPaidFirst: true,
+			steps: []refundStep{
+				{
+					eventID:   "evt_part_1",
+					eventKind: "refund.updated",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_part1", USDCents: 200}},
+					},
+				},
+				{
+					eventID:   "evt_part_2",
+					eventKind: "charge.refunded",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_part1", USDCents: 200}, {ID: "re_part2", USDCents: 150}},
+					},
+				},
+			},
+			wantBalance:     1500000,
+			wantRowCount:    3,
+			wantLedgerDelta: -3500000,
+		},
+		{
+			name:          "duplicate webhook replay and cross-event replay are idempotent",
+			seedPaidFirst: true,
+			steps: []refundStep{
+				{
+					eventID:   "evt_dup_1",
+					eventKind: "charge.refunded",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_once", USDCents: 500}},
+					},
+				},
+				{
+					eventID:   "evt_dup_1",
+					eventKind: "charge.refunded",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_once", USDCents: 500}},
+					},
+				},
+				{
+					eventID:   "evt_dup_2",
+					eventKind: "refund.created",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_once", USDCents: 500}},
+					},
+				},
+				{
+					eventID:   "evt_dup_3",
+					eventKind: "refund.updated",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_once", USDCents: 500}},
+					},
+				},
+			},
+			wantBalance:     0,
+			wantRowCount:    2,
+			wantLedgerDelta: -5000000,
+		},
+		{
+			name:          "out-of-order refund before payment_intent.succeeded",
+			seedPaidFirst: false,
+			steps: []refundStep{
+				{
+					eventID:   "evt_refund_first",
+					eventKind: "charge.refunded",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_early", USDCents: 500}},
+					},
+				},
+				{
+					eventID:   "evt_paid_late",
+					eventKind: "payment_intent.succeeded",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+					},
+				},
+			},
+			wantBalance:     0,
+			wantRowCount:    2,
+			wantLedgerDelta: -5000000,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			repository := hubtest.Repository(t)
+			orgA, pA := fundingTenantFixture(t, repository)
+			orgB, pB := fundingTenantFixture(t, repository)
+
+			seedPurchase := func(svc *Service, p *creditProvider, paid bool) {
+				t.Helper()
+				if err := svc.write(t.Context(), func(w tenantstore.Writer) error {
+					return w.CreateBillingCreditPurchase(t.Context(), billingstore.CreditPurchase{
+						OrganizationID: svc.deps.Organization,
+						Key:            "pack_key",
+						Mode:           billing.ModeTest,
+						PriceID:        "price_credit",
+						USDCents:       500,
+						State:          "pending",
+						CreatedAt:      svc.deps.Now().UTC(),
+					})
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if !paid {
+					return
+				}
+				p.payment = billing.CreditPayment{Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded"}
+				if err := svc.write(t.Context(), func(w tenantstore.Writer) error {
+					_, err := w.CreateBillingEvent(t.Context(), billingstore.Event{OrganizationID: svc.deps.Organization, ID: "evt_seed_paid", Type: "payment_intent.succeeded", ReceivedAt: svc.deps.Now().UTC()})
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := svc.Event(t.Context(), "evt_seed_paid", "payment_intent.succeeded"); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			seedPurchase(orgA, pA, test.seedPaidFirst)
+			seedPurchase(orgB, pB, true)
+
+			for _, step := range test.steps {
+				pA.payment = step.payment
+				if err := orgA.write(t.Context(), func(w tenantstore.Writer) error {
+					_, err := w.CreateBillingEvent(t.Context(), billingstore.Event{OrganizationID: orgA.deps.Organization, ID: step.eventID, Type: step.eventKind, ReceivedAt: orgA.deps.Now().UTC()})
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := orgA.Event(t.Context(), step.eventID, step.eventKind); err != nil {
+					t.Fatalf("event %s (%s): %v", step.eventID, step.eventKind, err)
+				}
+			}
+
+			if err := repository.ReadTenant(t.Context(), orgA.deps.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+				account, err := r.BillingCreditAccount(t.Context(), billing.ModeTest)
+				if err != nil {
+					return err
+				}
+				if account.BalanceMicros != test.wantBalance {
+					t.Fatalf("orgA balance=%d want=%d", account.BalanceMicros, test.wantBalance)
+				}
+				rows, err := r.BillingCreditTransactions(t.Context(), billing.ModeTest, 0, 20)
+				if err != nil {
+					return err
+				}
+				if len(rows) != test.wantRowCount {
+					t.Fatalf("orgA rows=%d want=%d (%+v)", len(rows), test.wantRowCount, rows)
+				}
+				var refundSum int64
+				for _, row := range rows {
+					if row.AmountMicros < 0 {
+						refundSum += row.AmountMicros
+					}
+				}
+				if refundSum != test.wantLedgerDelta {
+					t.Fatalf("orgA refundSum=%d want=%d", refundSum, test.wantLedgerDelta)
+				}
+				for _, step := range test.steps {
+					ev, err := r.BillingEvent(t.Context(), step.eventID)
+					if err != nil {
+						return err
+					}
+					if !ev.CreditProcessed {
+						t.Fatalf("orgA event %s was not marked credit_processed", step.eventID)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := repository.ReadTenant(t.Context(), orgB.deps.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+				account, err := r.BillingCreditAccount(t.Context(), billing.ModeTest)
+				if err != nil {
+					return err
+				}
+				if account.BalanceMicros != 5000000 {
+					t.Fatalf("orgB balance=%d want=5000000 (cross-tenant leak)", account.BalanceMicros)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			pB.payment = billing.CreditPayment{
+				Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+				Refunds: []billing.CreditRefund{{ID: "re_org_b", USDCents: 100}},
+			}
+			if err := orgB.write(t.Context(), func(w tenantstore.Writer) error {
+				_, err := w.CreateBillingEvent(t.Context(), billingstore.Event{OrganizationID: orgB.deps.Organization, ID: "evt_org_b_refund", Type: "charge.refunded", ReceivedAt: orgB.deps.Now().UTC()})
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := orgB.Event(t.Context(), "evt_org_b_refund", "charge.refunded"); err != nil {
+				t.Fatal(err)
+			}
+			if err := repository.ReadTenant(t.Context(), orgB.deps.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+				account, err := r.BillingCreditAccount(t.Context(), billing.ModeTest)
+				if err != nil {
+					return err
+				}
+				if account.BalanceMicros != 4000000 {
+					t.Fatalf("orgB balance after own refund=%d want=4000000", account.BalanceMicros)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 type creditProvider struct {
 	payment      billing.CreditPayment
 	chargeError  error
@@ -78,11 +333,27 @@ func (p *creditProvider) CreditEvent(context.Context, billing.Binding, string) (
 	return p.payment, nil
 }
 
+func fundingTenantFixture(t *testing.T, repository tenantstore.Repository) (*Service, *creditProvider) {
+	t.Helper()
+	organization := hubtest.Organization(t, repository, hubtest.OrganizationOptions{}).OrganizationID
+	if err := repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.CreateBillingCreditAccount(t.Context(), billingstore.CreditAccount{OrganizationID: organization, Mode: billing.ModeTest, BalanceMicros: 0})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return configureFundingService(t, fixtureService(t, repository, organization, hubtest.NewDetails()))
+}
+
 func fundingFixture(t *testing.T, repository tenantstore.Repository) (*Service, *creditProvider) {
 	t.Helper()
-	d := creditFixture(t, repository, 0)
+	return configureFundingService(t, creditFixture(t, repository, 0))
+}
+
+func configureFundingService(t *testing.T, d *Service) (*Service, *creditProvider) {
+	t.Helper()
 	now := time.Date(2026, 11, 3, 12, 0, 0, 123456000, time.UTC)
 	d.deps.Now = func() time.Time { return now }
+	d.deps.PaymentNow = d.deps.Now
 	p := &creditProvider{}
 	d.deps.Funding = &Funding{Provider: p, CreditPacks: []Pack{{PriceID: "price_credit", Label: "AI credit pack", USDCents: 500}}}
 	d.deps.NewID = func() string { return hubapi.NewID("purchase") }
