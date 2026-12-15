@@ -127,7 +127,7 @@ func (s *runnerRun) runTriage(ctx context.Context) (result RunResult, err error)
 		Environment: environment, MaxRSSBytes: r.maxAgentRSSBytes, RSSPollInterval: r.rssPollInterval,
 		processRSS: r.processRSS,
 	}, nil, nil, func(updateCtx context.Context, update AgentUpdate) error {
-		r.providerUsage.ObserveUpdate(identity.BackendID, update)
+		r.providerUsage.ObserveUpdateForIdentity(identity.BackendID, config.ProviderIdentity(backendConfig), update)
 		if !update.AuxiliaryTurn && (update.Type == AgentUpdateTurnStarted || strings.TrimSpace(update.TurnID) != "") {
 			result.TurnStarted = true
 			turnCount = 1
@@ -144,7 +144,7 @@ func (s *runnerRun) runTriage(ctx context.Context) (result RunResult, err error)
 		}
 		applyAgentUpdate(&result, update)
 		if req.OnUsageUpdate != nil {
-			if err := turnObservationError(updateCtx, req.OnUsageUpdate(UsageUpdate{DetentSessionID: sessionID, SessionID: update.ProviderSessionID, WorkerProcess: update.WorkerProcess, WorkspacePath: path, LastEventAt: r.now().UTC(), LastEvent: string(update.Type), TurnCount: turnCount, Tokens: result.Tokens, RuntimeIdentity: result.RuntimeIdentity, RateLimits: result.RateLimits})); err != nil {
+			if err := turnObservationError(updateCtx, req.OnUsageUpdate(UsageUpdate{ProviderIdentity: config.ProviderIdentity(backendConfig), DetentSessionID: sessionID, SessionID: update.ProviderSessionID, WorkerProcess: update.WorkerProcess, WorkspacePath: path, LastEventAt: r.now().UTC(), LastEvent: string(update.Type), TurnCount: turnCount, Tokens: result.Tokens, RuntimeIdentity: result.RuntimeIdentity, RateLimits: result.RateLimits})); err != nil {
 				return err
 			}
 		}

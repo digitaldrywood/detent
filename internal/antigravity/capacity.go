@@ -46,13 +46,7 @@ func (b *AgentBackend) CapacityAccount() string {
 	if b == nil {
 		return ""
 	}
-	if home := strings.TrimSpace(b.options.Home); home != "" {
-		return home
-	}
-	if id := strings.TrimSpace(b.options.BackendID); id != "" {
-		return id
-	}
-	return BackendKind
+	return b.options.CapacityProfile
 }
 
 func (b *AgentBackend) BillingBasis(ctx context.Context, process runner.AgentProcessRequest) (string, error) {
@@ -114,14 +108,17 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 		if kind == "" {
 			continue
 		}
+		bucketStatus := telemetry.RateLimitStatusAvailable
 		if remaining <= 0 {
 			exhausted = true
+			bucketStatus = telemetry.RateLimitStatusExhausted
 		}
 		percent := antigravityPercentUsed(remaining)
 		observed := now
 		entry := &telemetry.RateLimitBucket{
 			WindowKind:  kind,
 			PercentUsed: &percent,
+			Status:      bucketStatus,
 			ObservedAt:  &observed,
 		}
 		if resetAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(bucket.ResetTime)); err == nil && resetAt.After(now) {

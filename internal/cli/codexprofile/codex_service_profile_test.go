@@ -1,6 +1,7 @@
 package codexprofile
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -8,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/BurntSushi/toml"
 
@@ -651,4 +654,77 @@ func writeUserSkillFixture(t *testing.T, directory string) {
 	if err := os.WriteFile(filepath.Join(directory, "SKILL.md"), []byte("---\nname: fixture\n---\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestPrepareWorkerCodexHomeContextCancelsOnLockAndSkillWalk(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		wantErr error
+	}{
+		{name: "canceled while waiting for profile lock", wantErr: context.Canceled},
+		{name: "deadline exceeded while waiting for profile lock", timeout: 15 * time.Second, wantErr: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			source := filepath.Join(home, ".codex")
+			if err := os.MkdirAll(source, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				previousSem := launchdCodexProfileSem
+				launchdCodexProfileSem = make(chan struct{}, 1)
+				defer func() { launchdCodexProfileSem = previousSem }()
+
+				if err := acquireCodexProfileLock(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				defer releaseCodexProfileLock()
+
+				var (
+					ctx    context.Context
+					cancel context.CancelFunc
+				)
+				if tc.timeout > 0 {
+					ctx, cancel = context.WithTimeout(t.Context(), tc.timeout)
+				} else {
+					ctx, cancel = context.WithCancel(t.Context())
+				}
+				defer cancel()
+
+				errCh := make(chan error, 1)
+				go func() {
+					_, err := prepareCodexCommandForServiceContext(
+						ctx,
+						"CODEX_HOME="+source+" codex app-server",
+						runtime.GOOS,
+						"manual",
+						func(string) (string, bool) { return "", false },
+						func() (string, error) { return home, nil },
+					)
+					errCh <- err
+				}()
+				synctest.Wait()
+				if tc.timeout > 0 {
+					time.Sleep(tc.timeout)
+				} else {
+					cancel()
+				}
+				synctest.Wait()
+				if err := <-errCh; !errors.Is(err, tc.wantErr) {
+					t.Fatalf("prepareCodexCommandForServiceContext() error = %v, want %v", err, tc.wantErr)
+				}
+			})
+		})
+	}
+
+	t.Run("canceled context aborts user scope skill walk", func(t *testing.T) {
+		home := t.TempDir()
+		writeUserSkillFixture(t, filepath.Join(home, ".agents", "skills", "personal"))
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := userScopeSkillFiles(ctx, home); !errors.Is(err, context.Canceled) {
+			t.Fatalf("userScopeSkillFiles() error = %v, want context.Canceled", err)
+		}
+	})
 }

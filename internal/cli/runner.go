@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"sort"
@@ -170,7 +171,7 @@ func withRunnerFactoryWithProjectTokens(
 				return nil, errors.Join(project.ErrProjectDefinition, connector.NewRetryableError(message))
 			}
 		}
-		workflow, err := project.LoadWorkflowContext(ctx, cfg)
+		workflow, err := project.LoadWorkflowForScheduling(ctx, cfg, deps.Scheduling)
 		if err != nil {
 			return nil, fmt.Errorf("load project workflow %s: %w", cfg.ID, err)
 		}
@@ -698,11 +699,15 @@ func buildAgentBackendContext(ctx context.Context, backend workflowconfig.AgentB
 }
 
 func buildAgentBackendWithIsolationContext(ctx context.Context, backend workflowconfig.AgentBackend, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	switch backend.Kind {
 	case workflowconfig.AgentBackendOpenCode:
 		cfg := backend.OpenCodeOptions()
 		return opencode.NewAgentBackend(opencode.Options{
 			BackendID:       backend.ID,
+			Provider:        backend.Provider,
 			IsolationPolicy: firstIsolationPolicy(policies),
 			CommandFactory: func(ctx context.Context, args []string) *exec.Cmd {
 				return buildClaudeCommandFromConfig(ctx, backend.Command, cfg.Shell, args)
@@ -713,6 +718,7 @@ func buildAgentBackendWithIsolationContext(ctx context.Context, backend workflow
 		cfg := backend.AntigravityOptions()
 		return antigravity.NewAgentBackend(antigravity.Options{
 			BackendID:       backend.ID,
+			CapacityProfile: workflowconfig.ProviderIdentity(backend),
 			IsolationPolicy: firstIsolationPolicy(policies),
 			CommandFactory: func(ctx context.Context, args []string) *exec.Cmd {
 				return buildClaudeCommandFromConfig(ctx, backend.Command, cfg.Shell, args)
@@ -721,9 +727,10 @@ func buildAgentBackendWithIsolationContext(ctx context.Context, backend workflow
 			TurnTimeout: durationFromMillis(cfg.TurnTimeoutMS), StallTimeout: durationFromMillis(cfg.StallTimeoutMS),
 		})
 	case workflowconfig.AgentBackendCodex:
-		return buildCodexAgentBackend(backend.Command, backend.CodexOptions(), policies...)
+		return buildCodexAgentBackendContext(ctx, backend.Command, backend.CodexOptions(), policies...)
 	case workflowconfig.AgentBackendPiAgent:
 		cfg := backend.PiAgentOptions()
+		authDir, known := piAuthDirFromCommand(strings.TrimSpace(backend.Command))
 		return piagent.NewAgentBackend(piagent.Options{
 			BackendID:       backend.ID,
 			IsolationPolicy: firstIsolationPolicy(policies),
@@ -731,6 +738,7 @@ func buildAgentBackendWithIsolationContext(ctx context.Context, backend workflow
 				return buildClaudeCommandFromConfig(ctx, backend.Command, cfg.Shell, args)
 			},
 			Provider: backend.Provider, ThinkingLevel: cfg.ThinkingLevel, Tools: cfg.Tools, SessionDir: cfg.SessionDir,
+			AuthDir: authDir, UnknownAuthDir: !known,
 			TurnTimeout: durationFromMillis(cfg.TurnTimeoutMS), StallTimeout: durationFromMillis(cfg.StallTimeoutMS),
 		})
 	case workflowconfig.AgentBackendClaudeCode:
@@ -745,6 +753,80 @@ func buildAgentBackendWithIsolationContext(ctx context.Context, backend workflow
 			workflowconfig.AgentBackendAntigravity,
 		)
 	}
+}
+
+var claudeConfigDirAssignmentPattern = regexp.MustCompile(`(?:^|[[:space:];])CLAUDE_CONFIG_DIR=(?:"([^"]*)"|'([^']*)'|([^[:space:];|&]+))`)
+
+func claudeConfigDirFromCommand(command string, lookupEnv func(string) (string, bool), userHomeDir func() (string, error)) string {
+	return configDirFromCommand(claudeConfigDirAssignmentPattern, command, lookupEnv, userHomeDir)
+}
+
+func configDirFromCommand(pattern *regexp.Regexp, command string, lookupEnv func(string) (string, bool), userHomeDir func() (string, error)) string {
+	matches := pattern.FindAllStringSubmatch(command, -1)
+	if len(matches) == 0 {
+		return ""
+	}
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
+	}
+	if userHomeDir == nil {
+		userHomeDir = os.UserHomeDir
+	}
+	last := matches[len(matches)-1]
+	var value string
+	expandEnv := false
+	expandTilde := false
+	switch {
+	case last[2] != "":
+		value = last[2]
+	case last[1] != "":
+		value = last[1]
+		expandEnv = true
+	case last[3] != "":
+		value = last[3]
+		expandEnv = true
+		expandTilde = true
+	default:
+		return ""
+	}
+	if expandEnv {
+		value = os.Expand(value, func(name string) string {
+			v, _ := lookupEnv(name)
+			return v
+		})
+	}
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	if expandTilde && (value == "~" || strings.HasPrefix(value, "~/")) {
+		home, err := userHomeDir()
+		if err != nil || strings.TrimSpace(home) == "" {
+			return ""
+		}
+		value = filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(value, "~"), "/"))
+	}
+	return filepath.Clean(value)
+}
+
+var claudeDirectCommandPattern = regexp.MustCompile(`^(?:env[ \t]+)?(?:CLAUDE_CONFIG_DIR=(?:"[a-zA-Z0-9_/.$~{} -]+"|'[^']+'|[a-zA-Z0-9_/.~\${}-]+)[ \t]+)?(?:/(?:[a-zA-Z0-9_.-]+/)*)?claude$`)
+
+func claudeUsageConfigDir(command string) (string, bool) {
+	if !claudeDirectCommandPattern.MatchString(command) {
+		return "", false
+	}
+	dir := claudeConfigDirFromCommand(command, os.LookupEnv, os.UserHomeDir)
+	return dir, !strings.Contains(command, "CLAUDE_CONFIG_DIR=") || filepath.IsAbs(dir)
+}
+
+var piDirectCommandPattern = regexp.MustCompile(`^(?:(?:/usr/bin/)?env[ \t]+)?(?:PI_CODING_AGENT_DIR=(?:"((?:\$HOME|\$\{HOME\})?/[a-zA-Z0-9_./ -]*)"|'(/[^']*)'|((?:\$HOME|\$\{HOME\}|~)?/[a-zA-Z0-9_./-]*))[ \t]+)?(?:/(?:[a-zA-Z0-9_.-]+/)*)?pi$`)
+
+func piAuthDirFromCommand(command string) (string, bool) {
+	if !piDirectCommandPattern.MatchString(command) {
+		return "", false
+	}
+	dir := configDirFromCommand(piDirectCommandPattern, command, os.LookupEnv, os.UserHomeDir)
+	return dir, !strings.Contains(command, "PI_CODING_AGENT_DIR=") || filepath.IsAbs(dir)
 }
 
 type shellWord struct {
@@ -1319,7 +1401,7 @@ func buildClaudeAgentBackendWithOptionsContext(ctx context.Context, command stri
 		capacityAccount = command
 	}
 
-	backend, err := claudecode.NewAgentBackend(claudecode.Options{
+	agentBackend, err := claudecode.NewAgentBackend(claudecode.Options{
 		IsolationPolicy: firstIsolationPolicy(policies),
 		CommandFactoryWithArgs: func(ctx context.Context, args []string) *exec.Cmd {
 			return buildClaudeCommandFromConfig(ctx, command, cfg.Shell, args)
@@ -1346,15 +1428,15 @@ func buildClaudeAgentBackendWithOptionsContext(ctx context.Context, command stri
 	if err != nil {
 		return nil, fmt.Errorf("create claude backend: %w", err)
 	}
-	return backend, nil
+	return agentBackend, nil
 }
 
-func buildCodexAgentBackend(command string, cfg workflowconfig.CodexOptions, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
+func buildCodexAgentBackendContext(ctx context.Context, command string, cfg workflowconfig.CodexOptions, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
 	command = strings.TrimSpace(command)
 	if command == "" {
 		return nil, errors.New("codex command is required")
 	}
-	factory, serviceCommand, err := newCodexTransportFactory(command, cfg.Shell, codexprofile.PrepareCommandForRuntime)
+	factory, serviceCommand, err := codexprofile.NewTransportFactoryContext(ctx, command, cfg.Shell, buildCodexCommandFromConfig, codexprofile.PrepareCommandForRuntimeContext)
 	if err != nil {
 		return nil, err
 	}

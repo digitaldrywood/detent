@@ -64,6 +64,7 @@ type Options struct {
 	IgnoreAmbientConfigDir  bool
 	ResolveProfile          func(context.Context) Profile
 	CapacityAccount         string
+	UnknownCredentialSource bool
 	UsageURL                string
 	HTTPClient              *http.Client
 	ReadKeychain            func(ctx context.Context, service string) ([]byte, error)

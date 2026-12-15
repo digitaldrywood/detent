@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -193,22 +194,50 @@ func TestNewHubSchedulingTokenAuthHeartbeatReportsProviderUsage(t *testing.T) {
 		},
 		Projects: []globalconfig.Project{{ID: "example", Workdir: root, Workflow: workflow}},
 	}
+	if !runnerPublishesProviderReports(cfg) {
+		t.Fatal("runnerPublishesProviderReports(token-auth cfg) = false, want true")
+	}
+	var providerConfigs atomic.Pointer[providerConfigurationSnapshot]
+	poller := providerUsagePoller{
+		configuration:  func() globalconfig.Config { return cfg },
+		usage:          usage,
+		publishConfigs: providerConfigs.Store,
+		now:            func() time.Time { return now },
+		timeout:        defaultProviderUsagePollTimeout,
+		buildBackend: func(_ context.Context, backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+			return fakePollerCapacityBackend{
+				account: backend.ID,
+				read: func(context.Context) (runner.CapacityObservation, error) {
+					refreshes++
+					return runner.CapacityObservation{
+						Billing:       "subscription",
+						AccountID:     "acct-ops",
+						AccountLabel:  "ops@example.com",
+						AccountState:  "signed_in",
+						AccountKnown:  true,
+						Authenticated: true,
+						Status:        runner.CapacityStatus{Available: true},
+						RateLimits: &telemetry.RateLimits{
+							Secondary: &telemetry.RateLimitBucket{
+								WindowKind:  "weekly",
+								PercentUsed: &pct,
+								ObservedAt:  &now,
+							},
+						},
+					}, nil
+				},
+			}, nil
+		},
+	}
+	poller.pollOnce(t.Context())
+	if refreshes != 1 {
+		t.Fatalf("poller refreshes = %d, want 1", refreshes)
+	}
 	source, err := newHubScheduling(t.Context(), cfg, "test", hubSchedulingOptions{
 		workspaceSupport: testWorkspaceSupport,
 		providerUsage:    usage,
+		providerConfigs:  providerConfigs.Load,
 		now:              func() time.Time { return now },
-		providerRefresh: func(_ context.Context, backend workflowconfig.AgentBackend, u *runner.ProviderUsage, at time.Time) {
-			refreshes++
-			u.ObserveBilling(backend.ID, "subscription")
-			u.ObserveAccountState(backend.ID, "acct-ops", "ops@example.com", "signed_in")
-			u.Observe(backend.ID, &telemetry.RateLimits{
-				Secondary: &telemetry.RateLimitBucket{
-					WindowKind:  "weekly",
-					PercentUsed: &pct,
-					ObservedAt:  &at,
-				},
-			})
-		},
 	})
 	if err != nil {
 		t.Fatalf("newHubScheduling() error = %v", err)
@@ -217,8 +246,8 @@ func TestNewHubSchedulingTokenAuthHeartbeatReportsProviderUsage(t *testing.T) {
 	if err := scheduler.Heartbeat(t.Context()); err != nil {
 		t.Fatalf("Heartbeat() error = %v", err)
 	}
-	if refreshes == 0 {
-		t.Fatal("token-authenticated runner heartbeat did not schedule provider capacity refresh")
+	if refreshes != 1 {
+		t.Fatalf("refreshes after heartbeat = %d, want 1 (heartbeat must not refresh inline)", refreshes)
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -226,8 +255,8 @@ func TestNewHubSchedulingTokenAuthHeartbeatReportsProviderUsage(t *testing.T) {
 		t.Fatalf("heartbeats = %+v, want 1 heartbeat with 1 provider report", heartbeats)
 	}
 	report := heartbeats[0].ProviderReports[0]
-	if report.Backend != "claude" || report.AccountLabel != "ops@example.com" || report.AccountState != "signed_in" {
-		t.Fatalf("provider report = (%q, %q, %q), want (claude, ops@example.com, signed_in)", report.Backend, report.AccountLabel, report.AccountState)
+	if report.Backend != "claude" || report.AccountLabel != "ops@example.com" || report.AccountState != "signed_in" || report.Availability != "available" {
+		t.Fatalf("provider report = (%q, %q, %q, %q), want (claude, ops@example.com, signed_in, available)", report.Backend, report.AccountLabel, report.AccountState, report.Availability)
 	}
 	if len(report.UsageWindows) != 1 || report.UsageWindows[0].Kind != "weekly" || report.UsageWindows[0].PercentUsed == nil || *report.UsageWindows[0].PercentUsed != 42 {
 		t.Fatalf("provider report usage_windows = %+v, want weekly 42%%", report.UsageWindows)

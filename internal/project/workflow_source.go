@@ -17,6 +17,7 @@ import (
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	configwatcher "github.com/digitaldrywood/detent/internal/config/watcher"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
+	"github.com/digitaldrywood/detent/internal/regularfile"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
@@ -83,6 +84,10 @@ func LoadWorkflowContext(ctx context.Context, cfg globalconfig.Project) (workflo
 	}
 	workflow, _, err = source.load(ctx)
 	return workflow, err
+}
+
+func LoadWorkflowForScheduling(ctx context.Context, cfg globalconfig.Project, scheduling orchestrator.SchedulingSource) (workflowconfig.Workflow, error) {
+	return loadWorkflowForScheduling(ctx, cfg, scheduling)
 }
 
 func loadWorkflowForScheduling(ctx context.Context, cfg globalconfig.Project, scheduling orchestrator.SchedulingSource) (workflowconfig.Workflow, error) {
@@ -447,7 +452,7 @@ func (s workflowGitRefSource) readLocalFile(filename string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open source root: %w", err)
 	}
-	raw, readErr := root.ReadFile(relative)
+	raw, readErr := regularfile.ReadRootFile(root, relative)
 	return raw, errors.Join(readErr, root.Close())
 }
 

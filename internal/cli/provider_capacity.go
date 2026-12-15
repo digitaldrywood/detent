@@ -18,10 +18,11 @@ import (
 )
 
 type providerReportProbes struct {
-	models          func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error)
-	account         func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error)
-	refreshCapacity func(context.Context, workflowconfig.AgentBackend, *runner.ProviderUsage, time.Time)
-	onBackends      func([]workflowconfig.AgentBackend)
+	configs    func() *providerConfigurationSnapshot
+	models     func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error)
+	account    func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error)
+	workflow   func(context.Context, globalconfig.Project) (workflowconfig.Workflow, error)
+	onBackends func([]workflowconfig.AgentBackend)
 }
 
 func runnerProviderReports(ctx context.Context, configuration func() globalconfig.Config, account string, now func() time.Time, models func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error), billing func(context.Context, workflowconfig.AgentBackend) (string, error), usage ...*runner.ProviderUsage) func() ([]providercapacity.Report, error) {
@@ -51,40 +52,62 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 	}
 	return func() ([]providercapacity.Report, error) {
 		cfg := configuration()
-		backends, routes := runnerProviderConfigs(ctx, cfg)
+		var backends []workflowconfig.AgentBackend
+		var routes []runnerProviderRoute
+		var snapshot *providerConfigurationSnapshot
+		if probes.configs == nil {
+			backends, routes = runnerProviderConfigs(ctx, cfg, probes.workflow)
+		} else {
+			snapshot = probes.configs()
+			if snapshot == nil {
+				return nil, &providercapacity.PartialCatalogError{
+					Failures: []providercapacity.BackendCatalogFailure{{Err: errProviderConfigPending}},
+				}
+			}
+			backends, routes = snapshot.backends, snapshot.routes
+		}
 		if probes.onBackends != nil {
 			probes.onBackends(backends)
 		}
+		var reports []providercapacity.Report
+		fileBackends := make(map[string]struct{})
 		if cfg.Client.ProviderCapacityFile != "" {
-			reports, err := providercapacity.Load(cfg.Client.ProviderCapacityFile)
-			if err == nil {
-				for i := range reports {
+			var fileReports []providercapacity.Report
+			var err error
+			if probes.configs == nil {
+				fileReports, err = providercapacity.Load(cfg.Client.ProviderCapacityFile)
+			} else if snapshot.capacityFilePath == cfg.Client.ProviderCapacityFile {
+				fileReports = cloneProviderCapacityReports(snapshot.capacityReports)
+			}
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+			if len(fileReports) > 0 {
+				for i := range fileReports {
+					fileBackends[fileReports[i].Backend] = struct{}{}
 					for _, backend := range backends {
-						if backend.ID != reports[i].Backend {
+						if backend.ID != fileReports[i].Backend {
 							continue
 						}
 						identity := workflowconfig.ProviderIdentity(backend)
-						if slices.ContainsFunc(reports[i].LocalBackends, func(existing providercapacity.LocalBackend) bool { return existing.Identity == identity }) {
+						if slices.ContainsFunc(fileReports[i].LocalBackends, func(existing providercapacity.LocalBackend) bool { return existing.Identity == identity }) {
 							continue
 						}
-						reports[i].LocalBackends = append(reports[i].LocalBackends, providercapacity.LocalBackend{
+						fileReports[i].LocalBackends = append(fileReports[i].LocalBackends, providercapacity.LocalBackend{
 							Identity: identity,
-							Models:   slices.Clone(reports[i].Models),
+							Provider: runnerProviderName(backend),
+							Models:   slices.Clone(fileReports[i].Models),
 						})
 					}
 				}
-				triggerProviderCapacityRefresh(ctx, reports, backends, probes.refreshCapacity, usage, now().UTC())
-				reports = withProviderAccount(ctx, reports, backends, probes.account, usage)
-				reports = withProviderUsage(reports, usage)
-				return reports, providercapacity.Validate(reports)
-			}
-			if !errors.Is(err, os.ErrNotExist) {
-				return nil, err
+				reports = append(reports, fileReports...)
 			}
 		}
-		var reports []providercapacity.Report
 		var failures []providercapacity.BackendCatalogFailure
 		for _, backend := range backends {
+			if _, declaredInFile := fileBackends[backend.ID]; declaredInFile {
+				continue
+			}
 			catalog, err := probes.models(ctx, backend)
 			if err != nil {
 				if idx := slices.IndexFunc(failures, func(existing providercapacity.BackendCatalogFailure) bool { return existing.Backend == backend.ID }); idx >= 0 {
@@ -101,15 +124,37 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 				report = reports[index]
 			}
 			localIndex := slices.IndexFunc(report.LocalBackends, func(existing providercapacity.LocalBackend) bool { return existing.Identity == identity })
-			local := providercapacity.LocalBackend{Identity: identity}
+			local := providercapacity.LocalBackend{Identity: identity, Provider: runnerProviderName(backend)}
 			if localIndex >= 0 {
 				local = report.LocalBackends[localIndex]
+				if local.Provider == "" {
+					local.Provider = runnerProviderName(backend)
+				}
 			}
+			required := make(map[string]struct{}, len(report.Models)+len(routes)+1)
+			for _, id := range report.Models {
+				required[id] = struct{}{}
+			}
+			for _, route := range routes {
+				if route.BackendID == backend.ID {
+					required[route.Model] = struct{}{}
+				}
+			}
+			required["provider_default"] = struct{}{}
+			discoveredBudget := providercapacity.MaxModels - len(required)
 			for _, model := range catalog {
 				for _, id := range []string{model.ID, model.Model} {
-					if id != "" && !slices.Contains(local.Models, id) {
-						local.Models = append(local.Models, id)
+					if id == "" || !providercapacity.ValidModelID(id) || slices.Contains(local.Models, id) {
+						continue
 					}
+					if _, isRequired := required[id]; !isRequired {
+						if discoveredBudget <= 0 {
+							continue
+						}
+						required[id] = struct{}{}
+						discoveredBudget--
+					}
+					local.Models = append(local.Models, id)
 				}
 			}
 			for _, route := range routes {
@@ -140,9 +185,9 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 		if len(reports) == 0 && len(failures) > 0 {
 			return nil, &providercapacity.PartialCatalogError{Failures: failures}
 		}
-		triggerProviderCapacityRefresh(ctx, reports, backends, probes.refreshCapacity, usage, now().UTC())
+		observedAt := now().UTC()
 		reports = withProviderAccount(ctx, reports, backends, probes.account, usage)
-		reports = withProviderUsage(reports, usage)
+		reports = withProviderUsageAt(reports, usage, observedAt)
 		if err := providercapacity.Validate(reports); err != nil {
 			return nil, err
 		}
@@ -163,24 +208,61 @@ func runnerProviderCommandIdentity(backend workflowconfig.AgentBackend) string {
 	return workflowconfig.ProviderCommandIdentity(backend)
 }
 
+type providerConfigurationSnapshot struct {
+	backends         []workflowconfig.AgentBackend
+	routes           []runnerProviderRoute
+	capacityFilePath string
+	capacityReports  []providercapacity.Report
+}
+
+func cloneProviderCapacityReports(reports []providercapacity.Report) []providercapacity.Report {
+	if len(reports) == 0 {
+		return nil
+	}
+	cloned := slices.Clone(reports)
+	for i := range cloned {
+		cloned[i].Models = slices.Clone(cloned[i].Models)
+		cloned[i].ModelDetails = slices.Clone(cloned[i].ModelDetails)
+		cloned[i].UsageWindows = slices.Clone(cloned[i].UsageWindows)
+		if len(cloned[i].LocalBackends) > 0 {
+			cloned[i].LocalBackends = slices.Clone(cloned[i].LocalBackends)
+			for j := range cloned[i].LocalBackends {
+				cloned[i].LocalBackends[j].Models = slices.Clone(cloned[i].LocalBackends[j].Models)
+			}
+		}
+	}
+	return cloned
+}
+
 type runnerProviderRoute struct {
 	BackendID string
 	Identity  string
 	Model     string
 }
 
-func runnerProviderConfigs(ctx context.Context, cfg globalconfig.Config) ([]workflowconfig.AgentBackend, []runnerProviderRoute) {
+func runnerProviderConfigs(ctx context.Context, cfg globalconfig.Config, loadWorkflow ...func(context.Context, globalconfig.Project) (workflowconfig.Workflow, error)) ([]workflowconfig.AgentBackend, []runnerProviderRoute) {
+	loader := project.LoadWorkflowContext
+	if len(loadWorkflow) > 0 && loadWorkflow[0] != nil {
+		loader = loadWorkflow[0]
+	}
+	return collectRunnerProviderConfigs(cfg, func(selected globalconfig.Project) (workflowconfig.Config, bool) {
+		workflow, err := loader(ctx, selected)
+		if err != nil {
+			slog.Warn("Runner provider project definition unavailable", "project", selected.ID, "error", safeProviderPollError(err))
+		}
+		return workflow.Config, err == nil
+	})
+}
+
+func collectRunnerProviderConfigs(cfg globalconfig.Config, load func(globalconfig.Project) (workflowconfig.Config, bool)) ([]workflowconfig.AgentBackend, []runnerProviderRoute) {
 	var workflows []workflowconfig.Config
 	if len(cfg.Projects) == 0 {
 		workflows = append(workflows, workflowconfig.Default().WithAgentDefaults(cfg.Global.Agents, cfg.Global.Budget))
 	}
 	for _, selected := range project.ManagerConfigFromGlobal(cfg).Projects {
-		workflow, err := project.LoadWorkflowContext(ctx, selected)
-		if err != nil {
-			slog.Warn("Runner provider project definition unavailable", "project", selected.ID, "error", err)
-			continue
+		if workflow, ok := load(selected); ok {
+			workflows = append(workflows, workflow)
 		}
-		workflows = append(workflows, workflow.Config)
 	}
 	var backends []workflowconfig.AgentBackend
 	var routes []runnerProviderRoute
@@ -213,6 +295,38 @@ func runnerProviderConfigs(ctx context.Context, cfg globalconfig.Config) ([]work
 	return backends, routes
 }
 
+func runnerPublishesProviderReports(cfg globalconfig.Config) bool {
+	if cfg.Client.ProviderCapacityFile != "" || cfg.Client.IdentityFile != "" {
+		return true
+	}
+	return len(cfg.Client.NativeProjects) > 0 && len(project.ManagerConfigFromGlobal(cfg).Projects) > 0
+}
+
+var (
+	errModelCatalogPending   = errors.New("provider model catalog discovery pending")
+	errProviderConfigPending = errors.New("provider configuration discovery pending")
+)
+
+func backendSupportsModelCatalog(cfg workflowconfig.AgentBackend) bool {
+	return cfg.Kind == workflowconfig.AgentBackendCodex
+}
+
+func cachedProviderModels(usage *runner.ProviderUsage) func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
+	return func(_ context.Context, cfg workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
+		models, ok, err := usage.ModelCatalogStatus(cfg.ID, workflowconfig.ProviderIdentity(cfg))
+		if ok {
+			return models, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if backendSupportsModelCatalog(cfg) {
+			return nil, errModelCatalogPending
+		}
+		return nil, nil
+	}
+}
+
 func runnerProviderModels(ctx context.Context, cfg workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
 	backend, err := buildAgentBackendContext(ctx, cfg)
 	if err != nil {
@@ -225,30 +339,163 @@ func runnerProviderModels(ctx context.Context, cfg workflowconfig.AgentBackend) 
 }
 
 func withProviderUsage(reports []providercapacity.Report, usage []*runner.ProviderUsage) []providercapacity.Report {
+	return withProviderUsageAt(reports, usage, time.Time{})
+}
+
+func selectProviderUsageSnapshot(store *runner.ProviderUsage, report providercapacity.Report, observedAt time.Time) runner.ProviderUsageSnapshot {
+	if len(report.LocalBackends) == 0 {
+		return store.SnapshotForIdentity(report.Backend, "")
+	}
+	if len(report.LocalBackends) == 1 {
+		local := report.LocalBackends[0]
+		if local.Provider != "" && local.Provider != report.Provider {
+			return runner.ProviderUsageSnapshot{}
+		}
+		return store.SnapshotForIdentity(report.Backend, local.Identity)
+	}
+	refTime := observedAt
+	if refTime.IsZero() {
+		refTime = report.ObservedAt
+	}
+	var bestSnap runner.ProviderUsageSnapshot
+	bestRank, bestPct := -1, -1.0
+	for _, local := range report.LocalBackends {
+		if local.Provider != "" && local.Provider != report.Provider {
+			continue
+		}
+		cand := store.SnapshotForIdentity(report.Backend, local.Identity)
+		candRank, candPct := rankProviderUsageSnapshot(cand, observedAt, refTime)
+		if providerUsageSnapshotBetter(cand, candRank, candPct, bestSnap, bestRank, bestPct) {
+			bestSnap = cand
+			bestRank = candRank
+			bestPct = candPct
+		}
+	}
+	return bestSnap
+}
+
+func rankProviderUsageSnapshot(snap runner.ProviderUsageSnapshot, observedAt, refTime time.Time) (int, float64) {
+	maxPct := -1.0
+	for _, w := range snap.Windows {
+		if w.PercentUsed != nil && *w.PercentUsed > maxPct {
+			maxPct = *w.PercentUsed
+		}
+	}
+	stale := !observedAt.IsZero() && !snap.StatusObservedAt.IsZero() && observedAt.Sub(snap.StatusObservedAt) > providerAvailabilityMaxAge
+	expiredReset := snap.Availability == "exhausted" && !snap.ResetAt.IsZero() && !snap.ResetAt.After(refTime)
+	if !stale && !expiredReset {
+		switch snap.Availability {
+		case "exhausted":
+			return 4, maxPct
+		case "available":
+			if maxPct >= 0 {
+				return 3, maxPct
+			}
+			return 2, maxPct
+		}
+	}
+	if !snap.StatusObservedAt.IsZero() || snap.AccountObserved || snap.AccountLabel != "" || (snap.Billing != "" && snap.Billing != "unknown") || len(snap.Windows) > 0 {
+		return 1, maxPct
+	}
+	return 0, maxPct
+}
+
+func providerUsageSnapshotBetter(cand runner.ProviderUsageSnapshot, candRank int, candPct float64, best runner.ProviderUsageSnapshot, bestRank int, bestPct float64) bool {
+	if candRank != bestRank {
+		return candRank > bestRank
+	}
+	switch candRank {
+	case 4:
+		if !cand.ResetAt.Equal(best.ResetAt) {
+			return cand.ResetAt.After(best.ResetAt)
+		}
+		if candPct != bestPct {
+			return candPct > bestPct
+		}
+	case 3:
+		if candPct != bestPct {
+			return candPct > bestPct
+		}
+	}
+	return cand.StatusObservedAt.After(best.StatusObservedAt)
+}
+
+func snapshotObservedAt(snap runner.ProviderUsageSnapshot) time.Time {
+	latest := snap.StatusObservedAt
+	if snap.AccountObservedAt.After(latest) {
+		latest = snap.AccountObservedAt
+	}
+	for _, window := range snap.Windows {
+		if window.ObservedAt.After(latest) {
+			latest = window.ObservedAt
+		}
+	}
+	return latest
+}
+
+func withProviderUsageAt(reports []providercapacity.Report, usage []*runner.ProviderUsage, observedAt time.Time) []providercapacity.Report {
 	for i := range reports {
 		if len(usage) > 0 && usage[0] != nil {
-			snap := usage[0].Snapshot(reports[i].Backend)
-			reports[i].Billing = snap.Billing
-			if snap.AccountObserved {
-				reports[i].AccountState = snap.AccountState
-				if snap.AccountState == "signed_out" || snap.AccountLabel == "" {
-					reports[i].AccountLabel = ""
-					reports[i].UsageWindows = nil
-				} else {
+			snap := selectProviderUsageSnapshot(usage[0], reports[i], observedAt)
+			snapObservedAt := snapshotObservedAt(snap)
+			fileTimestampNewer := !reports[i].ObservedAt.IsZero() && !snapObservedAt.IsZero() && reports[i].ObservedAt.After(snapObservedAt)
+			accountDiffers := reports[i].AccountLabel != "" &&
+				((snap.AccountObserved && reports[i].AccountLabel != snap.AccountLabel) ||
+					(!snap.AccountObserved && snap.AccountLabel != "" && reports[i].AccountLabel != snap.AccountLabel))
+			if !accountDiffers || !fileTimestampNewer {
+				reports[i].Billing = snap.Billing
+				if snap.AccountObserved {
+					reports[i].AccountState = snap.AccountState
+					if snap.AccountState == "signed_out" || snap.AccountLabel == "" {
+						reports[i].AccountLabel = ""
+						reports[i].UsageWindows = nil
+						reports[i].Availability = "unknown"
+						reports[i].ResetAt = time.Time{}
+					} else {
+						if reports[i].AccountLabel != snap.AccountLabel && !fileTimestampNewer {
+							reports[i].UsageWindows = nil
+							reports[i].Availability = "unknown"
+							reports[i].ResetAt = time.Time{}
+						}
+						reports[i].AccountLabel = snap.AccountLabel
+					}
+				} else if snap.AccountLabel != "" {
 					if reports[i].AccountLabel != snap.AccountLabel {
 						reports[i].UsageWindows = nil
 					}
 					reports[i].AccountLabel = snap.AccountLabel
+					reports[i].AccountState = "signed_in"
 				}
-			} else if snap.AccountLabel != "" {
-				if reports[i].AccountLabel != snap.AccountLabel {
-					reports[i].UsageWindows = nil
+				if len(snap.Windows) > 0 {
+					reports[i].UsageWindows = mergeUsageWindows(reports[i].UsageWindows, snap.Windows)
 				}
-				reports[i].AccountLabel = snap.AccountLabel
-				reports[i].AccountState = "signed_in"
-			}
-			if len(snap.Windows) > 0 {
-				reports[i].UsageWindows = mergeUsageWindows(reports[i].UsageWindows, snap.Windows)
+				if snap.Availability != "" && (snap.Availability != "unknown" || reports[i].Availability == "" || reports[i].Availability == "unknown") {
+					fileNewer := reports[i].Availability != "" && reports[i].Availability != "unknown" &&
+						!reports[i].ObservedAt.IsZero() &&
+						(snap.StatusObservedAt.IsZero() || reports[i].ObservedAt.After(snap.StatusObservedAt))
+					if !fileNewer {
+						refTime := observedAt
+						if refTime.IsZero() {
+							refTime = reports[i].ObservedAt
+						}
+						stale := !observedAt.IsZero() && !snap.StatusObservedAt.IsZero() && observedAt.Sub(snap.StatusObservedAt) > providerAvailabilityMaxAge
+						expiredReset := snap.Availability == "exhausted" && !snap.ResetAt.IsZero() && !snap.ResetAt.After(refTime)
+						if stale || expiredReset {
+							reports[i].Availability = "unknown"
+							reports[i].ResetAt = time.Time{}
+						} else {
+							reports[i].Availability = snap.Availability
+							if !observedAt.IsZero() && snap.StatusObservedAt.After(reports[i].ObservedAt) && observedAt.After(reports[i].ObservedAt) {
+								reports[i].ObservedAt = observedAt
+							}
+							if !snap.ResetAt.IsZero() && snap.ResetAt.After(reports[i].ObservedAt) {
+								reports[i].ResetAt = snap.ResetAt
+							} else {
+								reports[i].ResetAt = time.Time{}
+							}
+						}
+					}
+				}
 			}
 		}
 		reports[i].Billing = reports[i].BillingBasis()
@@ -292,40 +539,21 @@ func runnerProviderAccountInfo(ctx context.Context, cfg workflowconfig.AgentBack
 	return runner.AgentAccountInfo{Billing: "unknown"}, nil
 }
 
-func runnerProviderCapacityRefresh(ctx context.Context, cfg workflowconfig.AgentBackend, usage *runner.ProviderUsage, now time.Time) {
-	if usage == nil || cfg.Disabled {
-		return
-	}
-	backend, err := buildAgentBackendContext(ctx, cfg)
-	if err != nil {
-		return
-	}
-	usage.RefreshProviderAsync(ctx, cfg, backend, now)
-}
-
-func triggerProviderCapacityRefresh(ctx context.Context, reports []providercapacity.Report, backends []workflowconfig.AgentBackend, refresh func(context.Context, workflowconfig.AgentBackend, *runner.ProviderUsage, time.Time), usage []*runner.ProviderUsage, now time.Time) {
-	if refresh == nil || len(usage) == 0 || usage[0] == nil {
-		return
-	}
-	for _, report := range reports {
-		for _, backend := range backends {
-			if backend.ID != report.Backend || backend.Disabled {
-				continue
-			}
-			refresh(ctx, backend, usage[0], now)
-			break
-		}
-	}
-}
-
 func withProviderAccount(ctx context.Context, reports []providercapacity.Report, backends []workflowconfig.AgentBackend, account func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error), usage []*runner.ProviderUsage) []providercapacity.Report {
 	if account == nil {
 		return reports
 	}
 	for i := range reports {
 		reports[i].Billing = "unknown"
+		identity := ""
+		if len(reports[i].LocalBackends) > 0 {
+			identity = reports[i].LocalBackends[0].Identity
+		}
 		for _, backend := range backends {
 			if backend.ID != reports[i].Backend || backend.Disabled {
+				continue
+			}
+			if identity != "" && workflowconfig.ProviderIdentity(backend) != identity {
 				continue
 			}
 			observed, err := account(ctx, backend)
@@ -357,14 +585,14 @@ func withProviderAccount(ctx context.Context, reports []providercapacity.Report,
 					}
 					reports[i].AccountState = state
 					if len(usage) > 0 && usage[0] != nil {
-						usage[0].ObserveAccountState(reports[i].Backend, "", reports[i].AccountLabel, reports[i].AccountState)
+						usage[0].ObserveAccountStateForIdentity(reports[i].Backend, identity, "", reports[i].AccountLabel, reports[i].AccountState)
 					}
 				}
 			}
 			break
 		}
 		if len(usage) > 0 && usage[0] != nil {
-			usage[0].ObserveBilling(reports[i].Backend, reports[i].Billing)
+			usage[0].ObserveBillingForIdentity(reports[i].Backend, identity, reports[i].Billing)
 		}
 	}
 	return reports

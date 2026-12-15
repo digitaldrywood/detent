@@ -246,7 +246,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 			processRSS:         r.processRSS,
 			reserveScratch:     r.reserveSessionWorkerScratch(sessionID, r.securityAuditRoot, auditWorkspace),
 		}, auditTools, auditToolHandler, func(updateCtx context.Context, update AgentUpdate) error {
-			r.providerUsage.ObserveUpdate(runtimeIdentity.BackendID, update)
+			r.providerUsage.ObserveUpdateForIdentity(runtimeIdentity.BackendID, config.ProviderIdentity(backendConfig), update)
 			if update.Type == AgentUpdateToolStarted || update.Type == AgentUpdateToolOutput || update.Type == AgentUpdateToolCompleted {
 				if !hasCheckout {
 					return ErrSecurityAuditToolUse
@@ -295,7 +295,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 				runResult.Tokens = addAgentTokenTotals(previousUsage, runResult.Tokens)
 			}
 			if req.OnUsageUpdate != nil {
-				if err := turnObservationError(updateCtx, req.OnUsageUpdate(UsageUpdate{DetentSessionID: sessionID, Tokens: runResult.Tokens, RuntimeIdentity: runResult.RuntimeIdentity, RateLimits: runResult.RateLimits})); err != nil {
+				if err := turnObservationError(updateCtx, req.OnUsageUpdate(UsageUpdate{ProviderIdentity: config.ProviderIdentity(backendConfig), DetentSessionID: sessionID, Tokens: runResult.Tokens, RuntimeIdentity: runResult.RuntimeIdentity, RateLimits: runResult.RateLimits})); err != nil {
 					return err
 				}
 			}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os/exec"
 	"strings"
 	"time"
@@ -44,7 +45,7 @@ func (b *AgentBackend) AccountInfo(ctx context.Context, process runner.AgentProc
 	output := newTailBuffer(16 * 1024)
 	cmd.Stdout = output
 	if err := commandshell.RunCommand(ctx, cmd); err != nil {
-		return runner.AgentAccountInfo{Billing: "unknown", AccountState: "unknown"}, errors.New("claude authentication observation unavailable")
+		return runner.AgentAccountInfo{Billing: "unknown", AccountState: "unknown"}, fmt.Errorf("claude authentication observation unavailable: %w", err)
 	}
 	var status struct {
 		LoggedIn     *bool  `json:"loggedIn"`
@@ -66,9 +67,10 @@ func (b *AgentBackend) AccountInfo(ctx context.Context, process runner.AgentProc
 		label = ""
 	}
 	return runner.AgentAccountInfo{
-		Billing:      claudeBilling(claudeEvent{APIKeySource: status.APIKeySource, AuthSource: status.AuthMethod}),
-		AccountLabel: label,
-		AccountState: "signed_in",
-		AccountKnown: true,
+		Billing:       claudeBilling(claudeEvent{APIKeySource: status.APIKeySource, AuthSource: status.AuthMethod}),
+		AccountLabel:  label,
+		AccountState:  "signed_in",
+		AccountKnown:  true,
+		Authenticated: true,
 	}, nil
 }

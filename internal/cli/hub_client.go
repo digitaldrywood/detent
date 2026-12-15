@@ -47,10 +47,10 @@ type hubSchedulingOptions struct {
 	setupStore                store.ProjectRunnerSetupStore
 	logger                    *slog.Logger
 	runtimeConfig             func() globalconfig.Config
+	providerConfigs           func() *providerConfigurationSnapshot
 	intakeToken               githubconnector.TokenSource
 	problems                  func() []runnerauth.Problem
 	isolationReport           func(context.Context, globalconfig.Config) (isolation.Report, []runnerauth.Problem)
-	providerRefresh           func(context.Context, workflowconfig.AgentBackend, *runner.ProviderUsage, time.Time)
 	now                       func() time.Time
 }
 
@@ -137,20 +137,25 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 	updateAntigravityHome := func(backends []workflowconfig.AgentBackend) {
 		antigravityHome.Store(selectAntigravityHome(backends))
 	}
+	var scheduler *hubclient.Scheduler
 	var providerReports func() ([]providercapacity.Report, error)
 	account := firstNonBlankString(cfg.InstanceName, cfg.Global.Identity.Name, machineID)
 	reportNow := setupOptions.now
 	if reportNow == nil {
 		reportNow = time.Now
 	}
-	if clientConfig.ProviderCapacityFile != "" || clientConfig.IdentityFile != "" || (len(nativeProjects) > 0 && len(checkouts) > 0) {
-		probes := providerReportProbes{models: runnerProviderModels, onBackends: updateAntigravityHome}
+	if runnerPublishesProviderReports(cfg) {
+		probes := providerReportProbes{
+			models:     runnerProviderModels,
+			configs:    setupOptions.providerConfigs,
+			onBackends: updateAntigravityHome,
+			workflow: func(loadCtx context.Context, selected globalconfig.Project) (workflowconfig.Workflow, error) {
+				return project.LoadWorkflowForScheduling(loadCtx, selected, scheduler)
+			},
+		}
 		if usage != nil {
-			probes.refreshCapacity = runnerProviderCapacityRefresh
-			if setupOptions.providerRefresh != nil {
-				probes.refreshCapacity = setupOptions.providerRefresh
-			}
-		} else {
+			probes.models = cachedProviderModels(usage)
+		} else if clientConfig.ProviderCapacityFile != "" || clientConfig.IdentityFile != "" {
 			probes.account = runnerProviderAccountInfo
 		}
 		providerReports = runnerProviderReportsWithProbes(ctx, projects.providerConfiguration, account, reportNow, probes, usage)
@@ -194,7 +199,7 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 			return releasedExecutionWorkersStopped(ctx, setupOptions.processStore, item, attempt)
 		}
 	}
-	scheduler, err := hubclient.NewScheduler(client, hubclient.SchedulerConfig{
+	scheduler, err = hubclient.NewScheduler(client, hubclient.SchedulerConfig{
 		HubProcessReceipts:    setupOptions.hubProcessReceipts,
 		ReleasedStopped:       releasedStopped,
 		RetireReleasedScratch: setupOptions.retireReleasedScratch,

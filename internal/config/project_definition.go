@@ -14,6 +14,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/regularfile"
 )
 
 const ProjectDefinitionSchema = 1
@@ -106,7 +107,7 @@ func LoadProjectDefinitionWithLocalConfig(path string, local []byte) (Workflow, 
 }
 
 func readProjectDefinitionSources(path string) (ProjectDefinitionSources, error) {
-	workflowRaw, err := os.ReadFile(path)
+	workflowRaw, err := regularfile.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		if _, parentErr := os.Stat(filepath.Dir(path)); parentErr != nil {
 			return ProjectDefinitionSources{}, projectDefinitionReadError(path, "read definition directory", parentErr)
@@ -280,7 +281,7 @@ func definitionError(definition ProjectDefinition, err error) error {
 }
 
 func readOptionalDefinitionFile(path string) ([]byte, bool, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := regularfile.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, false, nil
 	}

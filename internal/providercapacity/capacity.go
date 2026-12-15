@@ -1,6 +1,7 @@
 package providercapacity
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/digitaldrywood/detent/internal/regularfile"
 )
 
 const MaxAge = 2 * time.Minute
@@ -95,7 +98,14 @@ type ModelDetail struct {
 	Legacy bool `json:"legacy,omitempty"`
 }
 
-const MaxUsageWindows = 8
+const (
+	MaxModels       = 128
+	MaxUsageWindows = 8
+)
+
+func ValidModelID(id string) bool {
+	return token.MatchString(id)
+}
 
 type UsageWindow struct {
 	Kind        string    `json:"kind"`
@@ -110,6 +120,7 @@ func ValidUsageKind(kind string) bool {
 
 type LocalBackend struct {
 	Identity string
+	Provider string
 	Models   []string
 }
 
@@ -228,7 +239,7 @@ func Validate(reports []Report) error {
 			return errors.New("each backend must identify exactly one local account")
 		}
 		seen[r.Backend] = true
-		if r.MaxConcurrent < 0 || r.MaxConcurrent > 10000 || len(r.Models) == 0 || len(r.Models) > 128 {
+		if r.MaxConcurrent < 0 || r.MaxConcurrent > 10000 || len(r.Models) == 0 || len(r.Models) > MaxModels {
 			return errors.New("provider reports need 1 to 128 models and an optional concurrency limit between 1 and 10000")
 		}
 		for _, model := range r.Models {
@@ -308,15 +319,14 @@ func (r Report) Detail(model string) (ModelDetail, bool) {
 }
 
 func Load(path string) (reports []Report, resultErr error) {
-	file, err := os.Open(path)
+	raw, err := regularfile.ReadFileLimit(path, 256*1024+1)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("provider capacity report file is unavailable: %w", os.ErrNotExist)
 		}
 		return nil, errors.New("provider capacity report file is unavailable")
 	}
-	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
-	decoder := json.NewDecoder(io.LimitReader(file, 256*1024+1))
+	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&reports); err != nil {
 		return nil, errors.New("provider capacity report file must contain only the supported report fields")

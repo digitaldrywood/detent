@@ -278,10 +278,11 @@ type AgentBillingProvider interface {
 }
 
 type AgentAccountInfo struct {
-	Billing      string
-	AccountLabel string
-	AccountState string
-	AccountKnown bool
+	Billing       string
+	AccountLabel  string
+	AccountState  string
+	AccountKnown  bool
+	Authenticated bool
 }
 
 type AgentAccountProvider interface {
@@ -548,11 +549,12 @@ type sourceArtifactSpool struct {
 }
 
 type RunRequest struct {
-	activeWorkspacePath *atomic.Pointer[string]
-	AttemptWorkspace    workspace.AttemptWorkspace               `json:",omitzero"`
-	PrepareRun          func(context.Context, *RunRequest) error `json:"-"`
-	workspaceBackend    workspace.Backend
-	RetainItemWorkspace bool
+	turnProviderIdentity string
+	activeWorkspacePath  *atomic.Pointer[string]
+	AttemptWorkspace     workspace.AttemptWorkspace               `json:",omitzero"`
+	PrepareRun           func(context.Context, *RunRequest) error `json:"-"`
+	workspaceBackend     workspace.Backend
+	RetainItemWorkspace  bool
 	// DeferExecutionFinish leaves terminal publication with the claim owner so
 	// native collaboration and lane writes finish under the execution lease.
 	DeferExecutionFinish     bool
@@ -930,6 +932,7 @@ type AgentActivityUpdate struct {
 }
 
 type UsageUpdate struct {
+	ProviderIdentity      string `json:",omitempty"`
 	ProviderThreadID      string `json:",omitempty"`
 	LastCommand           string
 	DetentSessionID       int64

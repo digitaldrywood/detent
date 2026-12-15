@@ -2,6 +2,7 @@ package codexprofile
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -9,10 +10,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 
 	"github.com/BurntSushi/toml"
 
+	"github.com/digitaldrywood/detent/internal/regularfile"
 	servicepkg "github.com/digitaldrywood/detent/internal/service"
 )
 
@@ -45,7 +46,26 @@ var workerCodexConfigKeys = map[string]bool{
 	"cli_auth_credentials_store":         true,
 }
 
-var launchdCodexProfileMu sync.Mutex
+var launchdCodexProfileSem = make(chan struct{}, 1)
+
+func acquireCodexProfileLock(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case launchdCodexProfileSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func releaseCodexProfileLock() {
+	<-launchdCodexProfileSem
+}
 
 type codexServiceCommand struct {
 	Command     string
@@ -53,7 +73,12 @@ type codexServiceCommand struct {
 }
 
 func prepareCodexCommandForRuntime(command string) (codexServiceCommand, error) {
-	return prepareCodexCommandForService(
+	return prepareCodexCommandForRuntimeContext(context.Background(), command)
+}
+
+func prepareCodexCommandForRuntimeContext(ctx context.Context, command string) (codexServiceCommand, error) {
+	return prepareCodexCommandForServiceContext(
+		ctx,
 		command,
 		runtime.GOOS,
 		string(servicepkg.ManagerFromProcessEnvironment(runtime.GOOS, os.LookupEnv)),
@@ -96,6 +121,20 @@ func prepareCodexCommandForService(
 	lookupEnv func(string) (string, bool),
 	userHomeDir func() (string, error),
 ) (codexServiceCommand, error) {
+	return prepareCodexCommandForServiceContext(context.Background(), command, goos, manager, lookupEnv, userHomeDir)
+}
+
+func prepareCodexCommandForServiceContext(
+	ctx context.Context,
+	command string,
+	goos string,
+	manager string,
+	lookupEnv func(string) (string, bool),
+	userHomeDir func() (string, error),
+) (codexServiceCommand, error) {
+	if err := ctx.Err(); err != nil {
+		return codexServiceCommand{}, err
+	}
 	prepared := codexServiceCommand{Command: command}
 	isLaunchd := goos == "darwin" && strings.TrimSpace(manager) == string(servicepkg.ManagerLaunchd)
 
@@ -108,7 +147,7 @@ func prepareCodexCommandForService(
 		return codexServiceCommand{}, fmt.Errorf("resolve launchd user home: %w", err)
 	}
 	sourceHome := filepath.Dir(credentialPath)
-	profileHome, err := prepareWorkerCodexHome(sourceHome, home, isLaunchd)
+	profileHome, err := prepareWorkerCodexHomeContext(ctx, sourceHome, home, isLaunchd)
 	if err != nil {
 		return codexServiceCommand{}, err
 	}
@@ -118,9 +157,21 @@ func prepareCodexCommandForService(
 }
 
 func prepareWorkerCodexHome(sourceHome string, userHome string, isLaunchd bool) (string, error) {
-	launchdCodexProfileMu.Lock()
-	defer launchdCodexProfileMu.Unlock()
+	return prepareWorkerCodexHomeContext(context.Background(), sourceHome, userHome, isLaunchd)
+}
 
+func prepareWorkerCodexHomeContext(ctx context.Context, sourceHome string, userHome string, isLaunchd bool) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := acquireCodexProfileLock(ctx); err != nil {
+		return "", err
+	}
+	defer releaseCodexProfileLock()
+
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	sourceHome = filepath.Clean(sourceHome)
 	userHome = filepath.Clean(userHome)
 	if err := os.MkdirAll(sourceHome, 0o700); err != nil {
@@ -143,6 +194,9 @@ func prepareWorkerCodexHome(sourceHome string, userHome string, isLaunchd bool) 
 		return "", err
 	}
 	for _, name := range []string{"sessions", "archived_sessions"} {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		path := filepath.Join(profileHome, name)
 		if _, err := removeManagedProfileLink(path); err != nil {
 			return "", err
@@ -156,6 +210,9 @@ func prepareWorkerCodexHome(sourceHome string, userHome string, isLaunchd bool) 
 		return "", fmt.Errorf("read worker Codex profile: %w", err)
 	}
 	for _, entry := range profileEntries {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		path := filepath.Join(profileHome, entry.Name())
 		switch {
 		case codexSQLiteFilename(entry.Name()):
@@ -182,6 +239,9 @@ func prepareWorkerCodexHome(sourceHome string, userHome string, isLaunchd bool) 
 		}
 	}
 	for _, name := range workerCodexLinkedEntries {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		source := filepath.Join(sourceHome, name)
 		if _, err := os.Stat(source); errors.Is(err, os.ErrNotExist) {
 			continue
@@ -192,8 +252,11 @@ func prepareWorkerCodexHome(sourceHome string, userHome string, isLaunchd bool) 
 			return "", err
 		}
 	}
-	disabledSkills, err := userScopeSkillFiles(userHome)
+	disabledSkills, err := userScopeSkillFiles(ctx, userHome)
 	if err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	if err := writeWorkerCodexConfig(filepath.Join(sourceHome, codexConfigFilename), filepath.Join(profileHome, codexConfigFilename), disabledSkills); err != nil {
@@ -201,7 +264,7 @@ func prepareWorkerCodexHome(sourceHome string, userHome string, isLaunchd bool) 
 	}
 
 	if isLaunchd {
-		if err := rejectProtectedAgentSkills(userHome); err != nil {
+		if err := rejectProtectedAgentSkills(ctx, userHome); err != nil {
 			return "", err
 		}
 	}
@@ -253,11 +316,17 @@ func removeInheritedSkillLinks(skillsRoot string) error {
 	return nil
 }
 
-func userScopeSkillFiles(userHome string) ([]string, error) {
+func userScopeSkillFiles(ctx context.Context, userHome string) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var files []string
 	visited := map[string]bool{}
 	var walk func(string) error
 	walk = func(directory string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		resolved, err := filepath.EvalSymlinks(directory)
 		if err != nil {
 			return fmt.Errorf("resolve user skill directory %s: %w", directory, err)
@@ -271,6 +340,9 @@ func userScopeSkillFiles(userHome string) ([]string, error) {
 			return fmt.Errorf("read user skill directory %s: %w", directory, err)
 		}
 		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			path := filepath.Join(directory, entry.Name())
 			info, err := os.Stat(path)
 			if errors.Is(err, os.ErrNotExist) {
@@ -290,6 +362,9 @@ func userScopeSkillFiles(userHome string) ([]string, error) {
 		}
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	root := filepath.Join(userHome, ".agents", "skills")
 	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -301,7 +376,7 @@ func userScopeSkillFiles(userHome string) ([]string, error) {
 }
 
 func writeWorkerCodexConfig(source string, destination string, disabledSkills []string) error {
-	raw, err := os.ReadFile(source)
+	raw, err := regularfile.ReadFile(source)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("read Codex config %s: %w", source, err)
 	}
@@ -372,7 +447,10 @@ func ensureLaunchdCodexProfile(profileHome string) error {
 	return nil
 }
 
-func rejectProtectedAgentSkills(userHome string) error {
+func rejectProtectedAgentSkills(ctx context.Context, userHome string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	skillsRoot := filepath.Join(userHome, ".agents", "skills")
 	entries, err := os.ReadDir(skillsRoot)
 	if errors.Is(err, os.ErrNotExist) {
@@ -383,6 +461,9 @@ func rejectProtectedAgentSkills(userHome string) error {
 	}
 	var protected []string
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		path := filepath.Join(skillsRoot, entry.Name())
 		unsafe, err := launchdProtectedSkillLink(path, userHome)
 		if err != nil {
