@@ -1576,6 +1576,159 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			})
 		}
 	})
+
+	t.Run("preserves work added or changed during final process scan", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name         string
+			mode         string
+			mutateFile   string
+			mutateData   string
+		}{
+			{
+				name:       "detached clone addition during final scan",
+				mode:       "detached_clone",
+				mutateFile: "late-sentinel.txt",
+				mutateData: "preserve-late-addition\n",
+			},
+			{
+				name:       "detached clone edit during final scan",
+				mode:       "detached_clone",
+				mutateFile: "README.md",
+				mutateData: "edited-during-final-scan\n",
+			},
+			{
+				name:       "interrupted clone staging addition during final scan",
+				mode:       "clone_staging",
+				mutateFile: "late-sentinel.txt",
+				mutateData: "preserve-staging-addition\n",
+			},
+			{
+				name:       "interrupted clone staging edit during final scan",
+				mode:       "clone_staging",
+				mutateFile: "README.md",
+				mutateData: "edited-staging-during-scan\n",
+			},
+			{
+				name:       "interrupted retire staging addition during final scan",
+				mode:       "retire_staging",
+				mutateFile: "late-sentinel.txt",
+				mutateData: "preserve-retire-staging-addition\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				subBase, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				subOrigin := filepath.Join(subBase, "origin")
+				if err := os.MkdirAll(subOrigin, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				runGit(subOrigin, "init", "-q")
+				if err := os.WriteFile(filepath.Join(subOrigin, "README.md"), []byte("hello\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runGit(subOrigin, "add", "README.md")
+				runGit(subOrigin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "initial")
+
+				subWorkspaceRoot := filepath.Join(subBase, "workspaces")
+				if err := os.MkdirAll(subWorkspaceRoot, 0o700); err != nil {
+					t.Fatal(err)
+				}
+
+				var expectedSurvivalDir string
+				var targetScanMatch func(string) bool
+
+				switch tc.mode {
+				case "detached_clone":
+					cloneDir := filepath.Join(subWorkspaceRoot, "prj_final_scan_race")
+					runGit(subBase, "clone", "-q", subOrigin, cloneDir)
+					runGit(cloneDir, "remote", "set-url", "origin", cloneURL)
+					if err := WriteCheckoutIdentity(t.Context(), cloneDir, cloneDir, "prj_final_scan_race", repo); err != nil {
+						t.Fatalf("WriteCheckoutIdentity() error = %v", err)
+					}
+					expectedSurvivalDir = cloneDir
+					targetScanMatch = func(path string) bool {
+						return filepath.Base(path) == "checkout" &&
+							strings.HasPrefix(filepath.Base(filepath.Dir(path)), checkoutRetirePrefix)
+					}
+				case "clone_staging":
+					stagingDir := filepath.Join(subWorkspaceRoot, CheckoutStagingPrefix+"final-scan-race")
+					stagedCheckout := filepath.Join(stagingDir, "checkout")
+					if err := os.MkdirAll(stagedCheckout, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					targetWorkdir := filepath.Join(subWorkspaceRoot, "prj_staging_scan_race")
+					if err := WriteCheckoutStagingIdentity(stagingDir, targetWorkdir, "prj_staging_scan_race", repo); err != nil {
+						t.Fatalf("WriteCheckoutStagingIdentity() error = %v", err)
+					}
+					runGit(subBase, "clone", "-q", subOrigin, stagedCheckout)
+					runGit(stagedCheckout, "remote", "set-url", "origin", cloneURL)
+					expectedSurvivalDir = stagedCheckout
+					wantScanPath := canonicalCheckoutRetentionPath(stagedCheckout)
+					targetScanMatch = func(path string) bool {
+						return canonicalCheckoutRetentionPath(path) == wantScanPath
+					}
+				case "retire_staging":
+					stagingDir := filepath.Join(subWorkspaceRoot, checkoutRetirePrefix+"final-scan-race")
+					stagedCheckout := filepath.Join(stagingDir, "checkout")
+					if err := os.MkdirAll(stagedCheckout, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					targetWorkdir := filepath.Join(subWorkspaceRoot, "prj_retire_scan_race")
+					runGit(subBase, "clone", "-q", subOrigin, stagedCheckout)
+					runGit(stagedCheckout, "remote", "set-url", "origin", cloneURL)
+					if err := WriteCheckoutIdentity(t.Context(), stagedCheckout, targetWorkdir, "prj_retire_scan_race", repo); err != nil {
+						t.Fatalf("WriteCheckoutIdentity() error = %v", err)
+					}
+					payloadID := checkoutPathIdentity(stagedCheckout)
+					if err := WriteCheckoutStagingIdentityForPayload(stagingDir, targetWorkdir, "prj_retire_scan_race", repo, payloadID); err != nil {
+						t.Fatalf("WriteCheckoutStagingIdentityForPayload() error = %v", err)
+					}
+					expectedSurvivalDir = stagedCheckout
+					wantScanPath := canonicalCheckoutRetentionPath(stagedCheckout)
+					targetScanMatch = func(path string) bool {
+						return canonicalCheckoutRetentionPath(path) == wantScanPath
+					}
+				default:
+					t.Fatalf("unknown mode %q", tc.mode)
+				}
+
+				mutated := false
+				scanner := ProcessSource(func(_ context.Context, path string) ([]int, error) {
+					if !mutated && targetScanMatch(path) {
+						mutated = true
+						if err := os.WriteFile(filepath.Join(path, tc.mutateFile), []byte(tc.mutateData), 0o600); err != nil {
+							return nil, err
+						}
+					}
+					return nil, nil
+				})
+
+				report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), scanner), RetentionRequest{
+					Now: time.Now().UTC(),
+					ProjectCheckouts: &ProjectCheckoutRetention{
+						WorkspaceRoot: subWorkspaceRoot,
+					},
+				}, nil)
+				if err != nil {
+					t.Fatalf("SweepProjectCheckouts() error = %v", err)
+				}
+				if !mutated {
+					t.Fatalf("final process scanner did not fire for %s", tc.mode)
+				}
+				if report.Clones.Count != 0 || report.Clones.Bytes != 0 || report.Staging.Count != 0 || report.Staging.Bytes != 0 {
+					t.Fatalf("unexpected reclamation after late mutation: clones=%+v staging=%+v", report.Clones, report.Staging)
+				}
+				raw, err := os.ReadFile(filepath.Join(expectedSurvivalDir, tc.mutateFile))
+				if err != nil || string(raw) != tc.mutateData {
+					t.Fatalf("mutated file %s did not survive at %s: got %q, err=%v", tc.mutateFile, expectedSurvivalDir, string(raw), err)
+				}
+			})
+		}
+	})
 }
 
 func TestRunnerCheckoutRetentionSerializesCommonDir(t *testing.T) {
@@ -1757,4 +1910,138 @@ func TestRunnerCheckoutRetentionSerializesCommonDir(t *testing.T) {
 			t.Fatalf("borrowed replacement unexpectedly has identity marker: %v", err)
 		}
 	})
+}
+
+func TestCheckoutIdentityAndManifestHandles(t *testing.T) {
+	t.Parallel()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirA := filepath.Join(base, "dir-a")
+	dirB := filepath.Join(base, "dir-b")
+	if err := os.MkdirAll(dirA, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dirB, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fileA := filepath.Join(dirA, "file.txt")
+	if err := os.WriteFile(fileA, []byte("payload\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rootA, err := os.OpenRoot(dirA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if closeErr := rootA.Close(); closeErr != nil {
+			t.Errorf("close rootA: %v", closeErr)
+		}
+	}()
+
+	pathID := checkoutPathIdentity(dirA)
+	rootID := checkoutRootIdentity(rootA, ".")
+	if pathID == "" || rootID == "" {
+		t.Fatalf("expected non-empty directory identities: path=%q root=%q", pathID, rootID)
+	}
+	if pathID != rootID {
+		t.Fatalf("directory identity mismatch: path=%q root=%q", pathID, rootID)
+	}
+	if otherID := checkoutPathIdentity(dirB); otherID == "" || otherID == pathID {
+		t.Fatalf("expected distinct directory identity for dirB: dirA=%q dirB=%q", pathID, otherID)
+	}
+	if fileID := checkoutPathIdentity(fileA); fileID != "" {
+		t.Fatalf("expected empty identity for regular file, got %q", fileID)
+	}
+
+	canonicalA := canonicalCheckoutRetentionPath(dirA)
+	initial := CheckoutIdentity{
+		Schema:          checkoutIdentitySchema,
+		StagingDir:      canonicalA,
+		Workdir:         filepath.Join(base, "target"),
+		ProjectID:       "prj_handles",
+		Repository:      "example-org/example-project",
+		PayloadIdentity: pathID,
+	}
+	if err := writeCheckoutIdentityAtomicInRoot(rootA, CheckoutIdentityFile, initial, nil); err != nil {
+		t.Fatalf("writeCheckoutIdentityAtomicInRoot(initial) error = %v", err)
+	}
+	got, ok := readVerifiedStagingIdentityInRoot(rootA, canonicalA)
+	if !ok || got.PayloadIdentity != pathID || got.RemovalCommitted {
+		t.Fatalf("readVerifiedStagingIdentityInRoot(initial) = %+v, %v", got, ok)
+	}
+
+	payloadDir := filepath.Join(dirB, "payload")
+	if err := os.MkdirAll(payloadDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(payloadDir, "tracked.txt"), []byte("clean\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	payloadRoot, err := os.OpenRoot(payloadDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if closeErr := payloadRoot.Close(); closeErr != nil {
+			t.Errorf("close payloadRoot: %v", closeErr)
+		}
+	}()
+
+	manifest, err := captureCheckoutRemovalManifest(payloadRoot)
+	if err != nil {
+		t.Fatalf("captureCheckoutRemovalManifest() error = %v", err)
+	}
+	if !verifyRemovalManifestInRoot(payloadRoot, manifest) {
+		t.Fatal("verifyRemovalManifestInRoot() = false on unmodified payload")
+	}
+
+	if err := commitStagingRemoval(t.Context(), rootA, initial, pathID, manifest); err != nil {
+		t.Fatalf("commitStagingRemoval() error = %v", err)
+	}
+	committed, ok := readVerifiedStagingIdentityInRoot(rootA, canonicalA)
+	if !ok || !committed.RemovalCommitted || !removalManifestsEqual(committed.RemovalManifest, manifest) {
+		t.Fatalf("readVerifiedStagingIdentityInRoot(committed) = %+v, %v", committed, ok)
+	}
+
+	sentinelPath := filepath.Join(payloadDir, "late.txt")
+	if err := os.WriteFile(sentinelPath, []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	removedAll, err := removeVerifiedManifestContents(payloadRoot, manifest)
+	if err != nil {
+		t.Fatalf("removeVerifiedManifestContents(with sentinel) error = %v", err)
+	}
+	if removedAll {
+		t.Fatal("removeVerifiedManifestContents() unexpectedly returned true with late sentinel")
+	}
+	if raw, err := os.ReadFile(sentinelPath); err != nil || string(raw) != "keep\n" {
+		t.Fatalf("late sentinel did not survive: %q, %v", raw, err)
+	}
+	if err := os.Remove(sentinelPath); err != nil {
+		t.Fatal(err)
+	}
+	removedAll, err = removeVerifiedManifestContents(payloadRoot, manifest)
+	if err != nil || !removedAll {
+		t.Fatalf("removeVerifiedManifestContents(clean) = %v, %v; want true, nil", removedAll, err)
+	}
+
+	lockKey := canonicalCheckoutRetentionPath(filepath.Join(base, "common-dir-lock"))
+	releaseFirst, err := sourceOperationLockFor(lockKey).acquire(t.Context())
+	if err != nil {
+		t.Fatalf("first lock acquire error = %v", err)
+	}
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := sourceOperationLockFor(lockKey).acquire(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("contended lock acquire error = %v, want context.Canceled", err)
+	}
+	releaseFirst()
+	releaseSecond, err := sourceOperationLockFor(lockKey).acquire(t.Context())
+	if err != nil {
+		t.Fatalf("second lock acquire after release error = %v", err)
+	}
+	releaseSecond()
 }

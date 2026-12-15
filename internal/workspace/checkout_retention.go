@@ -1219,6 +1219,7 @@ func reconcileInterruptedStaging(
 	if !verifyStagingHandles() {
 		return nil
 	}
+	var removalManifest *CheckoutRemovalManifest
 	if checkoutRoot != nil {
 		if resumedCommittedRemoval {
 			if !verifyRemovalManifestInRoot(checkoutRoot, stagingIdentity.RemovalManifest) {
@@ -1227,21 +1228,29 @@ func reconcileInterruptedStaging(
 			if !verifyStagingHandles() {
 				return nil
 			}
-		} else if checkoutHasGit && !emptyUninitializedGit {
-			expectedRepo := stagingIdentity.Repository
-			if isRetire {
-				expectedRepo = movedIdentity.Repository
+			removalManifest = stagingIdentity.RemovalManifest
+		} else {
+			manifest, manifestErr := captureCheckoutRemovalManifest(checkoutRoot)
+			if manifestErr != nil {
+				return fmt.Errorf("capture interrupted staging manifest %s: %w", name, manifestErr)
 			}
-			provisioned := movedIdentity.provisionedMetadata()
-			if provisioned.tags == nil && observedOriginTags != nil {
-				provisioned.tags = observedOriginTags
-			}
-			if !stagingPayloadSafeToRemove(ctx, canonicalRoot, checkoutSubdir, checkoutRoot, expectedRepo, provisioned, isRetire, allowUnrecordedStaging, scanWorkspacePaths) {
-				return nil
+			if checkoutHasGit && !emptyUninitializedGit {
+				expectedRepo := stagingIdentity.Repository
+				if isRetire {
+					expectedRepo = movedIdentity.Repository
+				}
+				provisioned := movedIdentity.provisionedMetadata()
+				if provisioned.tags == nil && observedOriginTags != nil {
+					provisioned.tags = observedOriginTags
+				}
+				if !stagingPayloadSafeToRemove(ctx, canonicalRoot, checkoutSubdir, checkoutRoot, expectedRepo, provisioned, isRetire, allowUnrecordedStaging, scanWorkspacePaths) {
+					return nil
+				}
 			}
 			if !verifyStagingHandles() {
 				return nil
 			}
+			removalManifest = manifest
 		}
 	}
 	if checkoutRoot != nil && hasWorktreeEntriesInRoot(checkoutRoot, filepath.Join(".git", "worktrees")) {
@@ -1249,6 +1258,18 @@ func reconcileInterruptedStaging(
 	}
 	if hasWorktreeEntriesInRoot(stagingRoot, filepath.Join(".git", "worktrees")) {
 		return nil
+	}
+	if checkoutRoot != nil && !resumedCommittedRemoval {
+		afterManifest, manifestErr := captureCheckoutRemovalManifest(checkoutRoot)
+		if errors.Is(manifestErr, fs.ErrNotExist) {
+			return nil
+		}
+		if manifestErr != nil {
+			return fmt.Errorf("re-verify interrupted staging manifest %s: %w", name, manifestErr)
+		}
+		if !removalManifestsEqual(removalManifest, afterManifest) {
+			return nil
+		}
 	}
 
 	size, err := retentionBytesWritable(stagingRoot, ".")
@@ -1258,26 +1279,16 @@ func reconcileInterruptedStaging(
 	if err != nil {
 		return fmt.Errorf("measure interrupted staging %s: %w", name, err)
 	}
-	var removalManifest *CheckoutRemovalManifest
-	if checkoutRoot != nil {
-		if resumedCommittedRemoval {
-			removalManifest = stagingIdentity.RemovalManifest
-		} else {
-			payloadID := stagingIdentity.PayloadIdentity
-			if payloadID == "" {
-				payloadID = checkoutRootIdentity(checkoutRoot, ".")
-			}
-			if payloadID == "" {
-				return nil
-			}
-			manifest, manifestErr := captureCheckoutRemovalManifest(checkoutRoot)
-			if manifestErr != nil {
-				return fmt.Errorf("capture interrupted staging manifest %s: %w", name, manifestErr)
-			}
-			if err := commitStagingRemoval(ctx, stagingRoot, stagingIdentity, payloadID, manifest); err != nil {
-				return fmt.Errorf("commit interrupted staging removal %s: %w", name, err)
-			}
-			removalManifest = manifest
+	if checkoutRoot != nil && !resumedCommittedRemoval {
+		payloadID := stagingIdentity.PayloadIdentity
+		if payloadID == "" {
+			payloadID = checkoutRootIdentity(checkoutRoot, ".")
+		}
+		if payloadID == "" {
+			return nil
+		}
+		if err := commitStagingRemoval(ctx, stagingRoot, stagingIdentity, payloadID, removalManifest); err != nil {
+			return fmt.Errorf("commit interrupted staging removal %s: %w", name, err)
 		}
 	}
 	if hook, ok := ctx.Value(retireDuringRemovalHookKey{}).(func(string) error); ok && hook != nil {
@@ -1445,11 +1456,6 @@ func retireDetachedClone(
 		!verifyMovedCheckoutIdentity(root, retireCheckoutRel, fullPath, afterDirInfo, afterGitInfo, lockedIdentity) {
 		return restoreMovedCheckout(root, name, retireName, retireCheckoutRel)
 	}
-	if !checkoutRepositoryMatches(ctx, canonicalRoot, retireCheckoutPath, lockedIdentity.Repository) ||
-		!checkoutSafeToRetire(ctx, canonicalRoot, retireCheckoutPath, lockedIdentity.provisionedMetadata(), false, scanWorkspacePaths) ||
-		!verifyMovedCheckoutIdentity(root, retireCheckoutRel, fullPath, afterDirInfo, afterGitInfo, lockedIdentity) {
-		return restoreMovedCheckout(root, name, retireName, retireCheckoutRel)
-	}
 	retireRoot, err := root.OpenRoot(retireName)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -1462,11 +1468,24 @@ func retireDetachedClone(
 			resultErr = errors.Join(resultErr, retireRoot.Close())
 		}
 	}()
+	var retireCheckoutRoot *os.Root
+	closeAndRestore := func() error {
+		var closeErr error
+		if retireCheckoutRoot != nil {
+			closeErr = errors.Join(closeErr, retireCheckoutRoot.Close())
+			retireCheckoutRoot = nil
+		}
+		if retireRoot != nil {
+			closeErr = errors.Join(closeErr, retireRoot.Close())
+			retireRoot = nil
+		}
+		return errors.Join(closeErr, restoreMovedCheckout(root, name, retireName, retireCheckoutRel))
+	}
 	retireStagingIdentity, ok := readVerifiedStagingIdentityInRoot(retireRoot, retirePath)
 	if !ok || retireStagingIdentity.PayloadIdentity != lockedIdentity.PayloadIdentity {
-		return restoreMovedCheckout(root, name, retireName, retireCheckoutRel)
+		return closeAndRestore()
 	}
-	retireCheckoutRoot, err := retireRoot.OpenRoot("checkout")
+	retireCheckoutRoot, err = retireRoot.OpenRoot("checkout")
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -1480,7 +1499,29 @@ func retireDetachedClone(
 	}()
 	openedRetireCheckoutInfo, err := retireCheckoutRoot.Stat(".")
 	if err != nil || !os.SameFile(afterDirInfo, openedRetireCheckoutInfo) || checkoutRootIdentity(retireCheckoutRoot, ".") != lockedIdentity.PayloadIdentity {
-		return restoreMovedCheckout(root, name, retireName, retireCheckoutRel)
+		return closeAndRestore()
+	}
+	manifest, err := captureCheckoutRemovalManifest(retireCheckoutRoot)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return closeAndRestore()
+		}
+		return errors.Join(fmt.Errorf("capture retired checkout manifest %s: %w", name, err), closeAndRestore())
+	}
+	if !checkoutRepositoryMatches(ctx, canonicalRoot, retireCheckoutPath, lockedIdentity.Repository) ||
+		!checkoutSafeToRetire(ctx, canonicalRoot, retireCheckoutPath, lockedIdentity.provisionedMetadata(), false, scanWorkspacePaths) ||
+		!verifyMovedCheckoutIdentity(root, retireCheckoutRel, fullPath, afterDirInfo, afterGitInfo, lockedIdentity) {
+		return closeAndRestore()
+	}
+	afterManifest, err := captureCheckoutRemovalManifest(retireCheckoutRoot)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return closeAndRestore()
+		}
+		return errors.Join(fmt.Errorf("re-verify retired checkout manifest %s: %w", name, err), closeAndRestore())
+	}
+	if !removalManifestsEqual(manifest, afterManifest) {
+		return closeAndRestore()
 	}
 	size, err := retentionBytesWritable(retireCheckoutRoot, ".")
 	if errors.Is(err, fs.ErrNotExist) {
@@ -1493,10 +1534,6 @@ func retireDetachedClone(
 		size += markerInfo.Size()
 	} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
 		return fmt.Errorf("measure retired checkout identity %s: %w", name, statErr)
-	}
-	manifest, err := captureCheckoutRemovalManifest(retireCheckoutRoot)
-	if err != nil {
-		return fmt.Errorf("capture retired checkout manifest %s: %w", name, err)
 	}
 	if err := commitStagingRemoval(ctx, retireRoot, retireStagingIdentity, lockedIdentity.PayloadIdentity, manifest); err != nil {
 		return fmt.Errorf("commit retired checkout %s: %w", name, err)
@@ -2659,6 +2696,7 @@ func runCheckoutRetentionGitWithInput(ctx context.Context, ceiling, dir, input s
 	cmd.Env = append(os.Environ(),
 		"GIT_TERMINAL_PROMPT=0",
 		"GCM_INTERACTIVE=never",
+		"GIT_OPTIONAL_LOCKS=0",
 		"GIT_CEILING_DIRECTORIES="+ceiling,
 	)
 	procgroup.Configure(ctx, cmd)
