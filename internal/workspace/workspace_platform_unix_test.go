@@ -776,6 +776,59 @@ func TestHookCancellationReapsDescendants(t *testing.T) {
 	}
 }
 
+type controlledDeadlineContext struct {
+	context.Context
+	deadline time.Time
+	done     chan struct{}
+	once     sync.Once
+	mu       sync.Mutex
+	err      error
+}
+
+func newControlledDeadlineContext(parent context.Context, deadline time.Time) (*controlledDeadlineContext, func(), context.CancelFunc) {
+	c := &controlledDeadlineContext{
+		Context:  parent,
+		deadline: deadline,
+		done:     make(chan struct{}),
+	}
+	stop := context.AfterFunc(parent, func() {
+		c.finish(parent.Err())
+	})
+	expire := func() {
+		stop()
+		c.finish(context.DeadlineExceeded)
+	}
+	cancel := func() {
+		stop()
+		c.finish(context.Canceled)
+	}
+	return c, expire, cancel
+}
+
+func (c *controlledDeadlineContext) finish(err error) {
+	c.once.Do(func() {
+		c.mu.Lock()
+		c.err = err
+		c.mu.Unlock()
+		close(c.done)
+	})
+}
+
+func (c *controlledDeadlineContext) Deadline() (time.Time, bool) {
+	if parentDeadline, ok := c.Context.Deadline(); ok && parentDeadline.Before(c.deadline) {
+		return parentDeadline, true
+	}
+	return c.deadline, true
+}
+
+func (c *controlledDeadlineContext) Done() <-chan struct{} { return c.done }
+
+func (c *controlledDeadlineContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
 func TestHookWithExitedShell(t *testing.T) {
 	for _, kind := range []string{KindLocalGit, KindFilesystem} {
 		for _, mode := range []string{"success", "parent cancellation", "timeout"} {
@@ -809,19 +862,38 @@ func TestHookWithExitedShell(t *testing.T) {
 					}
 				})
 				hooks := Hooks{Timeout: time.Minute}
+				var hookWithTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+				var triggerTimeout func()
 				if mode == "timeout" {
-					hooks.Timeout = 500 * time.Millisecond
+					timeoutReady := make(chan struct{})
+					var timeoutOnce sync.Once
+					var expireHook func()
+					hookWithTimeout = func(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+						hookCtx, expire, cancel := newControlledDeadlineContext(parent, time.Now().Add(timeout))
+						expireHook = expire
+						timeoutOnce.Do(func() { close(timeoutReady) })
+						return hookCtx, cancel
+					}
+					triggerTimeout = func() {
+						<-timeoutReady
+						expireHook()
+					}
 				}
 				logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-				run := (&LocalGit{root: root, hooks: hooks, logger: logger, uses: uses}).runHook
+				run := (&LocalGit{root: root, hooks: hooks, logger: logger, uses: uses, hookWithTimeout: hookWithTimeout}).runHook
 				if kind == KindFilesystem {
-					run = (&Filesystem{root: root, hooks: hooks, logger: logger, uses: uses}).runHook
+					run = (&Filesystem{root: root, hooks: hooks, logger: logger, uses: uses, hookWithTimeout: hookWithTimeout}).runHook
 				}
 				ctx, cancel := context.WithCancel(t.Context())
 				t.Cleanup(cancel)
+				releasePath := filepath.Join(root, "release")
+				if err := syscall.Mkfifo(releasePath, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				shellPIDPath := filepath.Join(root, "shell.pid")
 				done := make(chan error, 1)
 				go func() {
-					done <- run(ctx, "before_run", "mkfifo hold && { cat 0<>hold & echo $! > descendant.pid.tmp && mv descendant.pid.tmp descendant.pid; }", Info{Path: root, Key: "DD-HOOK"}, Issue{Identifier: "DD-HOOK"})
+					done <- run(ctx, "before_run", "mkfifo hold && { cat 0<>hold & echo $! > descendant.pid.tmp && echo $$ > shell.pid.tmp && mv shell.pid.tmp shell.pid && mv descendant.pid.tmp descendant.pid; } && read _ < release", Info{Path: root, Key: "DD-HOOK"}, Issue{Identifier: "DD-HOOK"})
 				}()
 				waitForFile(t, pidPath, 10*time.Second)
 				pid, err := strconv.Atoi(strings.TrimSpace(readFile(t, pidPath)))
@@ -836,8 +908,47 @@ func TestHookWithExitedShell(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if mode == "parent cancellation" {
+				shellPID, err := strconv.Atoi(strings.TrimSpace(readFile(t, shellPIDPath)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				shellProcess, err := os.FindProcess(shellPID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = shellProcess.Release() })
+				shellIdentity, err := procgroup.Inspect(&exec.Cmd{Process: shellProcess})
+				if err != nil {
+					t.Fatal(err)
+				}
+				releaseFile, err := os.OpenFile(releasePath, os.O_WRONLY, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := releaseFile.WriteString("go\n"); err != nil {
+					_ = releaseFile.Close()
+					t.Fatal(err)
+				}
+				if err := releaseFile.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if mode != "success" {
+					testenv.WaitUntil(t, t.Context(), func() error {
+						alive, aliveErr := procgroup.Alive(shellIdentity)
+						if aliveErr != nil {
+							return aliveErr
+						}
+						if alive {
+							return errors.New("hook shell still running")
+						}
+						return nil
+					})
+				}
+				switch mode {
+				case "parent cancellation":
 					cancel()
+				case "timeout":
+					triggerTimeout()
 				}
 				err = <-done
 				if mode == "success" {

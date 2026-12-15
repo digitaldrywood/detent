@@ -307,6 +307,7 @@ type LocalGit struct {
 
 	commits                      commitPolicy
 	uses                         *workspaceUses
+	hookWithTimeout              func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	root                         string
 	sourceRoot                   string
 	autoBranch                   bool
@@ -2373,11 +2374,7 @@ func (l *LocalGit) executeHook(ctx context.Context, name string, command string,
 		timeout = defaultHookTimeout
 	}
 
-	hookCtx := ctx
-	cancel := func() {}
-	if timeout > 0 {
-		hookCtx, cancel = context.WithTimeout(ctx, timeout)
-	}
+	hookCtx, cancel := hookTimeoutContext(ctx, timeout, l.hookWithTimeout)
 	defer cancel()
 
 	l.logger.Info(

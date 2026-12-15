@@ -45,11 +45,12 @@ GO_TEST := env -u DETENT_API_TOKEN go test -p $(TEST_PROCS) -parallel $(TEST_PAR
 GOLANGCI_LINT_VERSION_FILE := .golangci-version
 GOLANGCI_LINT_VERSION := $(shell cat $(GOLANGCI_LINT_VERSION_FILE))
 GOLANGCI_LINT_TOOLCHAIN := $(shell awk '/^toolchain / { print $$2 }' go.mod)
-DETENT_TOOLS_CACHE ?= $(CURDIR)/tmp/tools
+DETENT_TOOLS_CACHE ?= $(if $(XDG_CACHE_HOME),$(XDG_CACHE_HOME)/detent-tools,$(if $(HOME),$(HOME)/.cache/detent-tools,$(CURDIR)/tmp/tools))
 GOLANGCI_LINT_DIR := $(DETENT_TOOLS_CACHE)/golangci-lint/$(GOLANGCI_LINT_VERSION)/$(GOLANGCI_LINT_TOOLCHAIN)
 GOLANGCI_LINT := $(GOLANGCI_LINT_DIR)/golangci-lint
 HEFT_VERSION := $(shell awk '/digitaldrywood\/heft$$/ { found = 1 } found && $$1 == "version:" { print $$2; exit }' .custom-gcl.yml 2>/dev/null)
-GOLANGCI_LINT_CUSTOM_DIR := $(DETENT_TOOLS_CACHE)/golangci-lint-custom/$(GOLANGCI_LINT_VERSION)-heft-$(HEFT_VERSION)/$(GOLANGCI_LINT_TOOLCHAIN)
+GOLANGCI_LINT_CUSTOM_DIGEST := $(shell (cat .custom-gcl.yml go.mod go.sum 2>/dev/null) | (shasum -a 256 2>/dev/null || sha256sum) | awk '{ print substr($$1, 1, 16) }')
+GOLANGCI_LINT_CUSTOM_DIR := $(DETENT_TOOLS_CACHE)/golangci-lint-custom/$(GOLANGCI_LINT_VERSION)-heft-$(HEFT_VERSION)/$(GOLANGCI_LINT_TOOLCHAIN)/$(GOLANGCI_LINT_CUSTOM_DIGEST)
 GOLANGCI_LINT_CUSTOM := $(GOLANGCI_LINT_CUSTOM_DIR)/golangci-lint-custom
 GOLANGCI_LINT_RUN := $(if $(wildcard .custom-gcl.yml),$(GOLANGCI_LINT_CUSTOM),$(GOLANGCI_LINT))
 # G115: existing conversions are bounded or intentionally preserve platform/API widths.
@@ -214,7 +215,7 @@ lint: $(GOLANGCI_LINT_RUN)
 
 $(GOLANGCI_LINT_CUSTOM):
 	@grep -q '^version: $(GOLANGCI_LINT_VERSION)$$' .custom-gcl.yml || { echo ".custom-gcl.yml version must match $(GOLANGCI_LINT_VERSION_FILE) ($(GOLANGCI_LINT_VERSION))"; exit 1; }
-	@GOTOOLCHAIN="$(GOLANGCI_LINT_TOOLCHAIN)" TEST_PROCS="$(TEST_PROCS)" bash scripts/runner-setup.sh golangci-lint-custom "$(GOLANGCI_LINT_VERSION)" "$(HEFT_VERSION)" "$@"
+	@GOTOOLCHAIN="$(GOLANGCI_LINT_TOOLCHAIN)" TEST_PROCS="$(TEST_PROCS)" bash scripts/runner-setup.sh golangci-lint-custom "$(GOLANGCI_LINT_VERSION)" "$(HEFT_VERSION)" "$@" "$(GOLANGCI_LINT_TOOLCHAIN)" "$(GOLANGCI_LINT_CUSTOM_DIGEST)"
 
 $(GOLANGCI_LINT):
 	@bash scripts/runner-setup.sh go-tool github.com/golangci/golangci-lint/v2/cmd/golangci-lint $(GOLANGCI_LINT_VERSION) "$(GOLANGCI_LINT)" "$(GOLANGCI_LINT_TOOLCHAIN)"
