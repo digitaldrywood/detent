@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1305,6 +1306,274 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 		}
 		if raw, err := os.ReadFile(modifiedReadmePath); err != nil || string(raw) != "edited-staging-remnant\n" {
 			t.Fatalf("modified remnant in ordinary staging did not survive restart: %q, %v", raw, err)
+		}
+	})
+
+	t.Run("preserves files added or edited after manifest commit when sweep continues", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name      string
+			isStaging bool
+			mutate    func(t *testing.T, checkoutDir string) (verifyPath, wantContent string)
+		}{
+			{
+				name:      "detached clone sentinel added before removal",
+				isStaging: false,
+				mutate: func(t *testing.T, checkoutDir string) (string, string) {
+					t.Helper()
+					p := filepath.Join(checkoutDir, "post-commit-sentinel.txt")
+					want := "keep-clone-sentinel\n"
+					if err := os.WriteFile(p, []byte(want), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					return p, want
+				},
+			},
+			{
+				name:      "detached clone tracked file edited before removal",
+				isStaging: false,
+				mutate: func(t *testing.T, checkoutDir string) (string, string) {
+					t.Helper()
+					p := filepath.Join(checkoutDir, "README.md")
+					want := "edited-clone-before-removal\n"
+					if err := os.WriteFile(p, []byte(want), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					return p, want
+				},
+			},
+			{
+				name:      "interrupted staging sentinel added before removal",
+				isStaging: true,
+				mutate: func(t *testing.T, checkoutDir string) (string, string) {
+					t.Helper()
+					p := filepath.Join(checkoutDir, "post-commit-staging-sentinel.txt")
+					want := "keep-staging-sentinel\n"
+					if err := os.WriteFile(p, []byte(want), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					return p, want
+				},
+			},
+			{
+				name:      "interrupted staging tracked file edited before removal",
+				isStaging: true,
+				mutate: func(t *testing.T, checkoutDir string) (string, string) {
+					t.Helper()
+					p := filepath.Join(checkoutDir, "README.md")
+					want := "edited-staging-before-removal\n"
+					if err := os.WriteFile(p, []byte(want), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					return p, want
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				subBase, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				subOrigin := filepath.Join(subBase, "origin")
+				if err := os.MkdirAll(subOrigin, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				runGit(subOrigin, "init", "-q")
+				if err := os.WriteFile(filepath.Join(subOrigin, "README.md"), []byte("hello\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runGit(subOrigin, "add", "README.md")
+				runGit(subOrigin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "initial")
+
+				subWorkspaceRoot := filepath.Join(subBase, "workspaces")
+				if err := os.MkdirAll(subWorkspaceRoot, 0o700); err != nil {
+					t.Fatal(err)
+				}
+
+				if tc.isStaging {
+					stagingDir := filepath.Join(subWorkspaceRoot, CheckoutStagingPrefix+"post-commit")
+					stagedCheckout := filepath.Join(stagingDir, "checkout")
+					if err := os.MkdirAll(stagedCheckout, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					targetWorkdir := filepath.Join(subWorkspaceRoot, "prj_post_commit_staging")
+					if err := WriteCheckoutStagingIdentity(stagingDir, targetWorkdir, "prj_post_commit_staging", repo); err != nil {
+						t.Fatalf("WriteCheckoutStagingIdentity() error = %v", err)
+					}
+					runGit(subBase, "clone", "-q", subOrigin, stagedCheckout)
+					runGit(stagedCheckout, "remote", "set-url", "origin", cloneURL)
+				} else {
+					cloneDir := filepath.Join(subWorkspaceRoot, "prj_post_commit_clone")
+					runGit(subBase, "clone", "-q", subOrigin, cloneDir)
+					runGit(cloneDir, "remote", "set-url", "origin", cloneURL)
+					if err := WriteCheckoutIdentity(t.Context(), cloneDir, cloneDir, "prj_post_commit_clone", repo); err != nil {
+						t.Fatalf("WriteCheckoutIdentity() error = %v", err)
+					}
+				}
+
+				var verifyPath, wantContent string
+				hookFired := false
+				sweepCtx := WithProcessSource(t.Context(), noProcs)
+				sweepCtx = context.WithValue(sweepCtx, retireDuringRemovalHookKey{}, func(path string) error {
+					hookFired = true
+					verifyPath, wantContent = tc.mutate(t, filepath.Join(path, "checkout"))
+					return nil
+				})
+
+				report, err := SweepProjectCheckouts(sweepCtx, RetentionRequest{
+					Now: time.Now().UTC(),
+					ProjectCheckouts: &ProjectCheckoutRetention{
+						WorkspaceRoot: subWorkspaceRoot,
+					},
+				}, nil)
+				if err != nil {
+					t.Fatalf("SweepProjectCheckouts() error = %v", err)
+				}
+				if !hookFired {
+					t.Fatal("expected retireDuringRemovalHook to fire")
+				}
+				if report.Clones.Count != 0 || report.Clones.Bytes != 0 || report.Staging.Count != 0 || report.Staging.Bytes != 0 {
+					t.Fatalf("expected no reported reclamation when checkout changed after manifest commit, got clones=%+v staging=%+v", report.Clones, report.Staging)
+				}
+				if raw, err := os.ReadFile(verifyPath); err != nil || string(raw) != wantContent {
+					t.Fatalf("post-commit work did not survive continuing sweep: %q, %v", raw, err)
+				}
+
+				followUp, err := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+					Now: time.Now().UTC(),
+					ProjectCheckouts: &ProjectCheckoutRetention{
+						WorkspaceRoot: subWorkspaceRoot,
+					},
+				}, nil)
+				if err != nil {
+					t.Fatalf("follow-up SweepProjectCheckouts() error = %v", err)
+				}
+				if followUp.Clones.Count != 0 || followUp.Staging.Count != 0 {
+					t.Fatalf("follow-up sweep unexpectedly reclaimed modified checkout: clones=%+v staging=%+v", followUp.Clones, followUp.Staging)
+				}
+				if raw, err := os.ReadFile(verifyPath); err != nil || string(raw) != wantContent {
+					t.Fatalf("post-commit work did not survive follow-up sweep: %q, %v", raw, err)
+				}
+			})
+		}
+	})
+
+	t.Run("observes origin tags outside shared locks and revalidates refs under lock", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name             string
+			addLocalRaceTag  bool
+			wantStagingCount int
+		}{
+			{
+				name:             "origin-only tagged staging reclaims without holding shared locks",
+				addLocalRaceTag:  false,
+				wantStagingCount: 1,
+			},
+			{
+				name:             "local tag created during unlocked remote lookup is preserved",
+				addLocalRaceTag:  true,
+				wantStagingCount: 0,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				subBase, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				subOrigin := filepath.Join(subBase, "origin")
+				if err := os.MkdirAll(subOrigin, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				runGit(subOrigin, "init", "-q")
+				if err := os.WriteFile(filepath.Join(subOrigin, "README.md"), []byte("hello\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runGit(subOrigin, "add", "README.md")
+				runGit(subOrigin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "initial")
+				runGit(subOrigin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "tag.gpgsign=false", "tag", "-a", "v1.0.0", "-m", "origin release", "HEAD")
+
+				subWorkspaceRoot := filepath.Join(subBase, "workspaces")
+				if err := os.MkdirAll(subWorkspaceRoot, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				stagingDir := filepath.Join(subWorkspaceRoot, CheckoutStagingPrefix+"tagged-origin")
+				stagedCheckout := filepath.Join(stagingDir, "checkout")
+				if err := os.MkdirAll(stagedCheckout, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				targetWorkdir := filepath.Join(subWorkspaceRoot, "prj_tagged_staging")
+				if err := WriteCheckoutStagingIdentity(stagingDir, targetWorkdir, "prj_tagged_staging", ""); err != nil {
+					t.Fatalf("WriteCheckoutStagingIdentity() error = %v", err)
+				}
+				runGit(subBase, "clone", "-q", subOrigin, stagedCheckout)
+
+				canonicalRoot := canonicalCheckoutRetentionPath(subWorkspaceRoot)
+				expectedGitDir := canonicalCheckoutRetentionPath(filepath.Join(stagedCheckout, ".git"))
+				hookCalled := false
+				var lockCheckErr error
+
+				sweepCtx := WithProcessSource(t.Context(), noProcs)
+				sweepCtx = context.WithValue(sweepCtx, originRemoteTagsHookKey{}, func(gitDir string) error {
+					hookCalled = true
+					state := checkoutRetentionStateFor(canonicalRoot)
+					if !state.mu.TryLock() {
+						lockCheckErr = errors.New("retention root mutex held during readOriginRemoteTags")
+						return nil
+					}
+					state.mu.Unlock()
+
+					canceledCtx, cancel := context.WithCancel(context.Background())
+					cancel()
+					release, acquireErr := sourceOperationLockFor(expectedGitDir).acquire(canceledCtx)
+					if acquireErr != nil {
+						lockCheckErr = fmt.Errorf("source common-dir lock held during readOriginRemoteTags: %w", acquireErr)
+						return nil
+					}
+					release()
+
+					if tc.addLocalRaceTag {
+						runGit(filepath.Dir(gitDir), "tag", "local-race-tag", "HEAD")
+					}
+					return nil
+				})
+
+				report, err := SweepProjectCheckouts(sweepCtx, RetentionRequest{
+					Now: time.Now().UTC(),
+					ProjectCheckouts: &ProjectCheckoutRetention{
+						WorkspaceRoot: subWorkspaceRoot,
+					},
+				}, nil)
+				if err != nil {
+					t.Fatalf("SweepProjectCheckouts() error = %v", err)
+				}
+				if !hookCalled {
+					t.Fatal("expected originRemoteTagsHook to fire")
+				}
+				if lockCheckErr != nil {
+					t.Fatal(lockCheckErr)
+				}
+				if report.Staging.Count != tc.wantStagingCount {
+					t.Fatalf("staging count = %d, want %d (report=%+v)", report.Staging.Count, tc.wantStagingCount, report.Staging)
+				}
+				if tc.addLocalRaceTag {
+					cmd := exec.CommandContext(t.Context(), "git", "rev-parse", "--verify", "refs/tags/local-race-tag")
+					cmd.Dir = stagedCheckout
+					if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) == "" {
+						t.Fatalf("local race tag did not survive: %v (%q)", err, strings.TrimSpace(string(out)))
+					}
+				} else {
+					if _, err := os.Lstat(stagingDir); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("origin-only tagged staging directory still exists: %v", err)
+					}
+				}
+			})
 		}
 	})
 }

@@ -547,6 +547,8 @@ type retireDuringRemovalHookKey struct{}
 
 type commitIdentityBeforeRenameHookKey struct{}
 
+type originRemoteTagsHookKey struct{}
+
 func commitStagingRemoval(
 	ctx context.Context,
 	stagingRoot *os.Root,
@@ -800,6 +802,52 @@ func SweepProjectCheckouts(ctx context.Context, request RetentionRequest, logger
 	return totals, err
 }
 
+func nextCheckoutRetentionEntries(canonicalRoot string, budget int) ([]os.DirEntry, error) {
+	state := checkoutRetentionStateFor(canonicalRoot)
+	if !state.mu.TryLock() {
+		return nil, nil
+	}
+	defer func() {
+		releaseCheckoutRetentionStateIfIdle(canonicalRoot, state)
+		state.mu.Unlock()
+	}()
+
+	rootInfo, statErr := os.Stat(canonicalRoot)
+	if errors.Is(statErr, os.ErrNotExist) {
+		return nil, closeCheckoutRetentionDir(state)
+	}
+	if statErr != nil {
+		return nil, errors.Join(statErr, closeCheckoutRetentionDir(state))
+	}
+
+	if state.dir != nil && (state.dirInfo == nil || !os.SameFile(state.dirInfo, rootInfo)) {
+		if closeErr := closeCheckoutRetentionDir(state); closeErr != nil {
+			return nil, closeErr
+		}
+	}
+	if state.dir == nil {
+		dir, openErr := os.Open(canonicalRoot)
+		if errors.Is(openErr, os.ErrNotExist) {
+			return nil, nil
+		}
+		if openErr != nil {
+			return nil, openErr
+		}
+		state.dir = dir
+		state.dirInfo = rootInfo
+	}
+	entries, readErr := state.dir.ReadDir(budget)
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return nil, errors.Join(readErr, closeCheckoutRetentionDir(state))
+	}
+	if errors.Is(readErr, io.EOF) || len(entries) < budget {
+		if closeErr := closeCheckoutRetentionDir(state); closeErr != nil {
+			return nil, closeErr
+		}
+	}
+	return entries, nil
+}
+
 func sweepProjectCheckouts(
 	ctx context.Context,
 	cfg ProjectCheckoutRetention,
@@ -812,64 +860,23 @@ func sweepProjectCheckouts(
 		return nil
 	}
 	canonicalRoot := canonicalCheckoutRetentionPath(cfg.WorkspaceRoot)
-	state := checkoutRetentionStateFor(canonicalRoot)
-	if !state.mu.TryLock() {
-		return nil
+	budget := cfg.Budget
+	if budget <= 0 {
+		budget = defaultCheckoutRetentionBudget
 	}
-	defer func() {
-		releaseCheckoutRetentionStateIfIdle(canonicalRoot, state)
-		state.mu.Unlock()
-	}()
-
-	rootInfo, statErr := os.Stat(canonicalRoot)
-	if errors.Is(statErr, os.ErrNotExist) {
-		return closeCheckoutRetentionDir(state)
-	}
-	if statErr != nil {
-		return errors.Join(statErr, closeCheckoutRetentionDir(state))
+	entries, err := nextCheckoutRetentionEntries(canonicalRoot, budget)
+	if err != nil || len(entries) == 0 {
+		return err
 	}
 
 	root, err := os.OpenRoot(canonicalRoot)
 	if errors.Is(err, os.ErrNotExist) {
-		return closeCheckoutRetentionDir(state)
+		return nil
 	}
 	if err != nil {
 		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, root.Close()) }()
-
-	budget := cfg.Budget
-	if budget <= 0 {
-		budget = defaultCheckoutRetentionBudget
-	}
-	if state.dir != nil && (state.dirInfo == nil || !os.SameFile(state.dirInfo, rootInfo)) {
-		if closeErr := closeCheckoutRetentionDir(state); closeErr != nil {
-			return closeErr
-		}
-	}
-	if state.dir == nil {
-		dir, openErr := os.Open(canonicalRoot)
-		if errors.Is(openErr, os.ErrNotExist) {
-			return nil
-		}
-		if openErr != nil {
-			return openErr
-		}
-		state.dir = dir
-		state.dirInfo = rootInfo
-	}
-	entries, readErr := state.dir.ReadDir(budget)
-	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		return errors.Join(readErr, closeCheckoutRetentionDir(state))
-	}
-	if errors.Is(readErr, io.EOF) || len(entries) < budget {
-		if closeErr := closeCheckoutRetentionDir(state); closeErr != nil {
-			return closeErr
-		}
-	}
-	if len(entries) == 0 {
-		return nil
-	}
 
 	var activeWorkdirs map[string]struct{}
 	if len(cfg.ActiveWorkdirs) > 0 {
@@ -1088,6 +1095,19 @@ func reconcileInterruptedStaging(
 		return nil
 	}
 
+	allowUnrecordedStaging := !resumedCommittedRemoval && !isRetire && movedIdentity.Schema == 0
+	var observedOriginTags map[string]string
+	if checkoutRoot != nil && checkoutHasGit && allowUnrecordedStaging {
+		checkoutGitDir := filepath.Join(checkoutSubdir, ".git")
+		if checkoutRepositoryMatches(ctx, canonicalRoot, checkoutSubdir, stagingIdentity.Repository) {
+			if localTags, tagErr := readCheckoutProvisionedTags(ctx, canonicalRoot, checkoutGitDir); tagErr == nil && len(localTags) > 0 {
+				if originTags, originErr := readOriginRemoteTags(ctx, canonicalRoot, checkoutGitDir); originErr == nil {
+					observedOriginTags = originTags
+				}
+			}
+		}
+	}
+
 	var emptyUninitializedGit bool
 	if checkoutRoot != nil && checkoutHasGit {
 		expectedGitDir := canonicalCheckoutRetentionPath(filepath.Join(checkoutSubdir, ".git"))
@@ -1212,8 +1232,11 @@ func reconcileInterruptedStaging(
 			if isRetire {
 				expectedRepo = movedIdentity.Repository
 			}
-			allowUnrecordedStaging := !isRetire && movedIdentity.Schema == 0
-			if !stagingPayloadSafeToRemove(ctx, canonicalRoot, checkoutSubdir, checkoutRoot, expectedRepo, movedIdentity.provisionedMetadata(), isRetire, allowUnrecordedStaging, scanWorkspacePaths) {
+			provisioned := movedIdentity.provisionedMetadata()
+			if provisioned.tags == nil && observedOriginTags != nil {
+				provisioned.tags = observedOriginTags
+			}
+			if !stagingPayloadSafeToRemove(ctx, canonicalRoot, checkoutSubdir, checkoutRoot, expectedRepo, provisioned, isRetire, allowUnrecordedStaging, scanWorkspacePaths) {
 				return nil
 			}
 			if !verifyStagingHandles() {
@@ -1235,12 +1258,18 @@ func reconcileInterruptedStaging(
 	if err != nil {
 		return fmt.Errorf("measure interrupted staging %s: %w", name, err)
 	}
-	if checkoutRoot != nil && !resumedCommittedRemoval {
-		payloadID := stagingIdentity.PayloadIdentity
-		if payloadID == "" {
-			payloadID = checkoutRootIdentity(checkoutRoot, ".")
-		}
-		if payloadID != "" {
+	var removalManifest *CheckoutRemovalManifest
+	if checkoutRoot != nil {
+		if resumedCommittedRemoval {
+			removalManifest = stagingIdentity.RemovalManifest
+		} else {
+			payloadID := stagingIdentity.PayloadIdentity
+			if payloadID == "" {
+				payloadID = checkoutRootIdentity(checkoutRoot, ".")
+			}
+			if payloadID == "" {
+				return nil
+			}
 			manifest, manifestErr := captureCheckoutRemovalManifest(checkoutRoot)
 			if manifestErr != nil {
 				return fmt.Errorf("capture interrupted staging manifest %s: %w", name, manifestErr)
@@ -1248,6 +1277,7 @@ func reconcileInterruptedStaging(
 			if err := commitStagingRemoval(ctx, stagingRoot, stagingIdentity, payloadID, manifest); err != nil {
 				return fmt.Errorf("commit interrupted staging removal %s: %w", name, err)
 			}
+			removalManifest = manifest
 		}
 	}
 	if hook, ok := ctx.Value(retireDuringRemovalHookKey{}).(func(string) error); ok && hook != nil {
@@ -1256,8 +1286,12 @@ func reconcileInterruptedStaging(
 		}
 	}
 	if checkoutRoot != nil {
-		if err := removeRootContents(checkoutRoot); err != nil {
+		removedAll, err := removeVerifiedManifestContents(checkoutRoot, removalManifest)
+		if err != nil {
 			return fmt.Errorf("remove interrupted staging payload %s: %w", name, err)
+		}
+		if !removedAll {
+			return nil
 		}
 		closeErr := checkoutRoot.Close()
 		checkoutRoot = nil
@@ -1273,6 +1307,9 @@ func reconcileInterruptedStaging(
 		}
 		if statErr == nil {
 			if err := stagingRoot.Remove("checkout"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				if dirIsNonEmpty(stagingRoot, "checkout") {
+					return nil
+				}
 				return fmt.Errorf("remove interrupted staging payload %s: %w", name, err)
 			}
 		}
@@ -1469,8 +1506,12 @@ func retireDetachedClone(
 			return err
 		}
 	}
-	if err := removeRootContents(retireCheckoutRoot); err != nil {
+	removedAll, err := removeVerifiedManifestContents(retireCheckoutRoot, manifest)
+	if err != nil {
 		return fmt.Errorf("remove retired checkout payload %s: %w", name, err)
+	}
+	if !removedAll {
+		return nil
 	}
 	if err := retireCheckoutRoot.Close(); err != nil {
 		retireCheckoutRoot = nil
@@ -1486,6 +1527,9 @@ func retireDetachedClone(
 	}
 	if statErr == nil {
 		if err := retireRoot.Remove("checkout"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			if dirIsNonEmpty(retireRoot, "checkout") {
+				return nil
+			}
 			return fmt.Errorf("remove retired checkout payload %s: %w", name, err)
 		}
 	}
@@ -1747,13 +1791,6 @@ func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string, provisi
 	var verifiedTagOIDs map[string]struct{}
 	if len(observedTags) > 0 {
 		expectedTags := provisioned.tags
-		if expectedTags == nil && allowUnrecordedStaging {
-			originTags, originErr := readOriginRemoteTags(ctx, ceiling, gitDir)
-			if originErr != nil {
-				return false
-			}
-			expectedTags = originTags
-		}
 		verifiedTagOIDs = make(map[string]struct{}, len(observedTags))
 		for refName, objectName := range observedTags {
 			expectedOID, ok := expectedTags[refName]
@@ -2561,6 +2598,11 @@ func defaultGitTemplateMetadata(ctx context.Context) (hooks map[string]string, i
 }
 
 func readOriginRemoteTags(ctx context.Context, ceiling, gitDir string) (map[string]string, error) {
+	if hook, ok := ctx.Value(originRemoteTagsHookKey{}).(func(string) error); ok && hook != nil {
+		if err := hook(gitDir); err != nil {
+			return nil, err
+		}
+	}
 	tagCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	args := []string{}
@@ -2837,39 +2879,125 @@ func hasWorktreeEntriesInRoot(dirRoot *os.Root, relPath string) bool {
 	return len(entries) > 0
 }
 
-func removeRootContents(dirRoot *os.Root) error {
-	if info, err := dirRoot.Stat("."); err == nil {
+func removeVerifiedManifestContents(dirRoot *os.Root, manifest *CheckoutRemovalManifest) (bool, error) {
+	if manifest == nil {
+		return false, nil
+	}
+	if !verifyRemovalManifestInRoot(dirRoot, manifest) {
+		return false, nil
+	}
+	return removeVerifiedManifestEntries(dirRoot, ".", manifest.Entries)
+}
+
+func removeVerifiedManifestEntries(dirRoot *os.Root, relDir string, expected map[string]CheckoutRemovalEntry) (bool, error) {
+	if info, err := dirRoot.Stat(relDir); err == nil {
 		if perm := info.Mode().Perm(); perm&0o700 != 0o700 {
-			if err := dirRoot.Chmod(".", perm|0o700); err != nil {
+			if err := dirRoot.Chmod(relDir, perm|0o700); err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
-					return nil
+					return true, nil
 				}
-				return err
+				return false, err
 			}
 		}
+	} else if errors.Is(err, fs.ErrNotExist) {
+		return true, nil
+	} else {
+		return false, err
 	}
-	f, err := dirRoot.Open(".")
+	f, err := dirRoot.Open(relDir)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return true, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	names, readErr := f.Readdirnames(-1)
 	closeErr := f.Close()
-	if readErr != nil {
-		return errors.Join(readErr, closeErr)
+	if err := errors.Join(readErr, closeErr); err != nil {
+		return false, err
 	}
-	if closeErr != nil {
-		return closeErr
-	}
-	var failures []error
-	for _, child := range names {
-		if err := removeCheckoutTree(dirRoot, child); err != nil {
-			failures = append(failures, err)
+	for _, name := range names {
+		childRel := name
+		if relDir != "." {
+			childRel = filepath.Join(relDir, name)
+		}
+		key := filepath.ToSlash(childRel)
+		entry, ok := expected[key]
+		if !ok {
+			return false, nil
+		}
+		info, statErr := dirRoot.Lstat(childRel)
+		if errors.Is(statErr, fs.ErrNotExist) {
+			continue
+		}
+		if statErr != nil {
+			return false, statErr
+		}
+		mode := info.Mode()
+		switch {
+		case mode&os.ModeSymlink != 0:
+			if entry.Kind != "symlink" {
+				return false, nil
+			}
+			target, linkErr := dirRoot.Readlink(childRel)
+			if errors.Is(linkErr, fs.ErrNotExist) {
+				continue
+			}
+			if linkErr != nil || target != entry.LinkTarget {
+				return false, nil
+			}
+			if err := dirRoot.Remove(childRel); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return false, err
+			}
+		case info.IsDir():
+			if entry.Kind != "dir" {
+				return false, nil
+			}
+			removedAll, err := removeVerifiedManifestEntries(dirRoot, childRel, expected)
+			if err != nil || !removedAll {
+				return false, err
+			}
+			if err := dirRoot.Remove(childRel); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				if dirIsNonEmpty(dirRoot, childRel) {
+					return false, nil
+				}
+				return false, err
+			}
+		case mode.IsRegular():
+			if entry.Kind != "file" || info.Size() != entry.Size {
+				return false, nil
+			}
+			size, digest, hashErr := hashAndSizeRegularFileInRoot(dirRoot, childRel)
+			if errors.Is(hashErr, fs.ErrNotExist) {
+				continue
+			}
+			if hashErr != nil || size != entry.Size || digest != entry.SHA256 {
+				return false, nil
+			}
+			if err := removeVerifiedRegularFile(dirRoot, childRel, mode.Perm()); err != nil {
+				return false, err
+			}
+		default:
+			return false, nil
 		}
 	}
-	return errors.Join(failures...)
+	return true, nil
+}
+
+func removeVerifiedRegularFile(dirRoot *os.Root, relPath string, perm fs.FileMode) error {
+	if err := dirRoot.Remove(relPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if perm&0o200 != 0o200 {
+			if chmodErr := dirRoot.Chmod(relPath, perm|0o200); chmodErr != nil && !errors.Is(chmodErr, fs.ErrNotExist) {
+				return errors.Join(err, chmodErr)
+			}
+			if retryErr := dirRoot.Remove(relPath); retryErr != nil && !errors.Is(retryErr, fs.ErrNotExist) {
+				return retryErr
+			}
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 func removeCheckoutTree(root *os.Root, name string) error {
