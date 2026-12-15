@@ -200,13 +200,18 @@ func TestHostedSharedEntryScopesPagesAndMutations(t *testing.T) {
 	requireStatus(t, created, http.StatusOK)
 	var issue tracker.NativeIssue
 	decodeJSON(t, created, &issue)
-	for _, path := range []string{"/example-org/work", fmt.Sprintf("/example-org/private-project-sentinel/issues/%d", issue.Number)} {
+	for _, path := range []string{"/example-org/work", fmt.Sprintf("/example-org/private-project-sentinel/issues/%d", issue.Number), "/example-org/private-project-sentinel/triage/ts_example"} {
 		t.Run(path, func(t *testing.T) {
 			response := f.serve(t, hostedSharedRequest{user: &owner, target: path, mutate: mutate})
 			requireStatus(t, response, http.StatusOK)
 			if !strings.Contains(response.Body.String(), `<meta name="detent-router-base" content="/example-org">`) {
 				t.Fatal("readable page is missing its router base")
 			}
+		})
+	}
+	for _, path := range []string{"/example-org/missing-project/triage/ts_example", "/example-org/private-project-sentinel/triage/ts%20example"} {
+		t.Run(path, func(t *testing.T) {
+			requireStatus(t, f.serve(t, hostedSharedRequest{user: &owner, target: path, mutate: mutate}), http.StatusNotFound)
 		})
 	}
 }

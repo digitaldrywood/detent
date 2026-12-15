@@ -195,7 +195,11 @@ func (s *Service) readablePageRecord(ctx context.Context, credential hubapi.APIC
 	scope := hubscope.NativeScope{Organization: tracker.OrganizationID(s.appOrganizationID()), Credential: credential}
 	var projectSlug, item string
 	var number int64
-	if len(parts) > 1 {
+	triage := len(parts) == 3 && parts[1] == "triage"
+	if triage && url.PathEscape(parts[2]) != parts[2] {
+		return "", "", "", hubapi.NativeNotFound()
+	}
+	if len(parts) > 1 && !triage {
 		parsed, err := strconv.ParseInt(parts[2], 10, 64)
 		if err != nil || parsed < 1 {
 			return "", "", "", hubapi.NativeNotFound()
@@ -227,6 +231,9 @@ func (s *Service) readablePageRecord(ctx context.Context, credential hubapi.APIC
 	canonical := "/" + orgSlug + "/" + projectSlug
 	if len(parts) == 1 {
 		return string(scope.Project), "", canonical, nil
+	}
+	if triage {
+		return string(scope.Project), "", canonical + "/triage/" + parts[2], nil
 	}
 	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		row, err := r.WorkItemByNumber(ctx, scope.Project, number)

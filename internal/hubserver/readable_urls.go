@@ -142,7 +142,7 @@ func (s *Service) resolveReadablePage(c echo.Context) error {
 
 func (s *Service) readablePage(ctx context.Context, credential hubapi.APICredential, path string) (string, string, string, error) {
 	parts := strings.Split(strings.Trim(path, "/"), "/")
-	valid := len(parts) == 1 || len(parts) == 3 && parts[1] == "issues" || len(parts) == 5 && parts[1] == "issues" && parts[3] == "changes"
+	valid := len(parts) == 1 || len(parts) == 3 && (parts[1] == "issues" || parts[1] == "triage") || len(parts) == 5 && parts[1] == "issues" && parts[3] == "changes"
 	if !valid {
 		return "", "", "", hubapi.NativeNotFound()
 	}

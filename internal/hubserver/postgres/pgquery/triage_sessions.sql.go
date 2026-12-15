@@ -339,16 +339,21 @@ SELECT
     s.created_at,
     s.updated_at,
     COUNT(i.work_item_id)::int AS total_items,
-    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL)::int AS pending_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog')::int AS pending_items,
     COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NOT NULL)::int AS applied_items,
-    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND i.staged_action <> 'none')::int AS decided_items,
-    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND i.decision_origin = 'user_edited')::int AS edited_items,
-    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND i.last_error_code <> '')::int AS failed_items
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog' AND i.staged_action <> 'none')::int AS decided_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog' AND i.decision_origin = 'user_edited')::int AS edited_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog' AND i.last_error_code <> '')::int AS failed_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND issue.workflow_state_name <> 'Backlog')::int AS moved_items
 FROM paged s
 LEFT JOIN triage_session_items i
     ON i.organization_id = s.organization_id
    AND i.project_id = s.project_id
    AND i.session_id = s.id
+LEFT JOIN issues issue
+    ON issue.organization_id = i.organization_id
+   AND issue.project_id = i.project_id
+   AND issue.native_id = i.work_item_id
 GROUP BY
     s.organization_id,
     s.project_id,
@@ -385,6 +390,7 @@ type ListTriageSessionsRow struct {
 	DecidedItems         int32
 	EditedItems          int32
 	FailedItems          int32
+	MovedItems           int32
 }
 
 func (q *Queries) ListTriageSessions(ctx context.Context, arg ListTriageSessionsParams) ([]ListTriageSessionsRow, error) {
@@ -417,6 +423,7 @@ func (q *Queries) ListTriageSessions(ctx context.Context, arg ListTriageSessions
 			&i.DecidedItems,
 			&i.EditedItems,
 			&i.FailedItems,
+			&i.MovedItems,
 		); err != nil {
 			return nil, err
 		}

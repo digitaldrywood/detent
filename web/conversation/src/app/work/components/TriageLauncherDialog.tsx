@@ -28,7 +28,7 @@ export interface TriageLauncherDialogProps {
   readonly organizationId: string;
   readonly projectId: string;
   readonly projectName: string;
-  readonly backlogCount: number;
+  readonly backlogCount?: number;
   readonly api: TriageHttpClient;
   readonly onClose: () => void;
   readonly onSessionReady: (session: TriageSessionResponse) => void;
@@ -179,8 +179,8 @@ export function TriageLauncherDialog({
         <DialogHeader>
           <DialogTitle>Triage Backlog</DialogTitle>
           <DialogDescription>
-            Review and batch-apply decisions for {projectName} ({backlogCount} Backlog{" "}
-            {backlogCount === 1 ? "issue" : "issues"}).
+            Review and batch-apply decisions for {projectName}
+            {backlogCount === undefined ? "" : ` (${backlogCount} Backlog ${backlogCount === 1 ? "issue" : "issues"})`}.
           </DialogDescription>
         </DialogHeader>
 

@@ -756,6 +756,9 @@ const shortcuts: GalleryDoc = {
           <Cell label="Kbd">
             <Kbd>⌘K</Kbd>
           </Cell>
+          <Cell label="In a filled button">
+            <Button size="xs">Todo <Kbd tone="inherit">t</Kbd></Button>
+          </Cell>
           <Cell label="KbdGroup">
             <KbdGroup>
               <Kbd>⇧</Kbd>

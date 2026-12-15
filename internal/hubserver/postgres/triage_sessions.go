@@ -112,6 +112,7 @@ func (s *session) ListTriageSessions(ctx context.Context, project tracker.Projec
 			DecidedItems:         int(row.DecidedItems),
 			EditedItems:          int(row.EditedItems),
 			FailedItems:          int(row.FailedItems),
+			MovedItems:           int(row.MovedItems),
 		})
 	}
 	return result, nil

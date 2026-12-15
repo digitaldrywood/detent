@@ -36,7 +36,8 @@ type TriageSessionListResponse struct {
 
 type TriageSessionItemView struct {
 	corestore.TriageSessionItem
-	Issue *TriageIssueSummary `json:"issue,omitempty"`
+	LeftBacklog bool                `json:"left_backlog,omitempty"`
+	Issue       *TriageIssueSummary `json:"issue,omitempty"`
 }
 
 type TriageIssueSummary struct {
@@ -441,7 +442,9 @@ func (s *Service) getTriageSessionCommand(ctx context.Context, scope hubscope.Na
 
 	// Hydrate object-store bodies outside the PostgreSQL transaction (INV-21).
 	issueMap := make(map[tracker.NativeWorkItemID]TriageIssueSummary, len(pairs))
+	leftBacklog := make(map[tracker.NativeWorkItemID]bool, len(pairs))
 	for _, pair := range pairs {
+		leftBacklog[pair.row.NativeID] = pair.row.WorkflowStateName != nil && *pair.row.WorkflowStateName != "Backlog"
 		issue, hydErr := s.HydrateCanonicalWorkItemRecord(ctx, pair.row, pair.version)
 		if hydErr != nil {
 			continue
@@ -454,6 +457,8 @@ func (s *Service) getTriageSessionCommand(ctx context.Context, scope hubscope.Na
 		session.TotalItems++
 		if item.AppliedAt != nil {
 			session.AppliedItems++
+		} else if leftBacklog[item.WorkItemID] {
+			session.MovedItems++
 		} else {
 			session.PendingItems++
 			if item.StagedAction != corestore.TriageActionNone {
@@ -466,7 +471,7 @@ func (s *Service) getTriageSessionCommand(ctx context.Context, scope hubscope.Na
 				session.FailedItems++
 			}
 		}
-		view := TriageSessionItemView{TriageSessionItem: item}
+		view := TriageSessionItemView{TriageSessionItem: item, LeftBacklog: item.AppliedAt == nil && leftBacklog[item.WorkItemID]}
 		if summary, ok := issueMap[item.WorkItemID]; ok {
 			copySummary := summary
 			view.Issue = &copySummary
@@ -823,7 +828,7 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 
 	candidates := make([]TriageSessionItemView, 0, len(view.Items))
 	for _, item := range view.Items {
-		if item.AppliedAt != nil {
+		if item.AppliedAt != nil || item.LeftBacklog {
 			continue
 		}
 		if item.StagedAction == corestore.TriageActionNone {

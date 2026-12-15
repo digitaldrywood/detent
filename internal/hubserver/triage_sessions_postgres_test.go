@@ -654,4 +654,71 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 			t.Fatalf("session status after retry = %q, want completed", retryRes.Session.Status)
 		}
 	})
+
+	t.Run("issues moved out of Backlog elsewhere leave the session and are never applied", func(t *testing.T) {
+		moved := createIssue(service, "project_example", "file-moved", "Moved from the board", 1)
+		kept := createIssue(service, "project_example", "file-kept", "Still in Backlog", 2)
+		created, err := service.createTriageSessionCommand(t.Context(), ownerScope, TriageCreateRequest{
+			RequestID: "manual-moved-1", SourceKind: corestore.TriageSourceManual, ManualGroupBy: "priority",
+		})
+		if err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+		for _, issue := range []tracker.NativeIssue{moved, kept} {
+			if _, err := service.updateTriageSessionItemStageCommand(t.Context(), ownerScope, created.Session.ID, string(issue.WorkItemID), TriageStageEditRequest{StagedAction: corestore.TriageActionCancel}); err != nil {
+				t.Fatalf("stage: %v", err)
+			}
+		}
+		if _, err := service.transitionNativeIssueCommand(t.Context(), ownerScope, string(moved.WorkItemID), tracker.Transition{
+			Mutation: tracker.Mutation{IdempotencyKey: "board-move-1"}, State: "Todo", Reason: "user_requested", ExpectedRevision: moved.Revision,
+		}); err != nil {
+			t.Fatalf("move on board: %v", err)
+		}
+
+		view, err := service.getTriageSessionCommand(t.Context(), ownerScope, created.Session.ID)
+		if err != nil {
+			t.Fatalf("get session: %v", err)
+		}
+		left := map[tracker.NativeWorkItemID]bool{}
+		for _, item := range view.Items {
+			left[item.WorkItemID] = item.LeftBacklog
+		}
+		if !left[moved.WorkItemID] || left[kept.WorkItemID] {
+			t.Fatalf("left backlog = %v, want only %s", left, moved.WorkItemID)
+		}
+		if view.Session.MovedItems != 1 || view.Session.PendingItems != created.Session.PendingItems-1 || view.Session.DecidedItems != 1 {
+			t.Fatalf("session counts = %+v", view.Session)
+		}
+		listed, err := service.listTriageSessionsCommand(t.Context(), ownerScope, corestore.TriageStatusActive, 10)
+		if err != nil {
+			t.Fatalf("list sessions: %v", err)
+		}
+		found := false
+		for _, session := range listed.Sessions {
+			if session.ID == created.Session.ID {
+				found = true
+				if session != view.Session {
+					t.Fatalf("listed session = %+v, want %+v", session, view.Session)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("session %s missing from list", created.Session.ID)
+		}
+
+		applied, err := service.applyTriageSessionCommand(t.Context(), ownerScope, created.Session.ID, TriageApplyRequest{RequestID: "apply-moved-1"})
+		if err != nil {
+			t.Fatalf("apply: %v", err)
+		}
+		if len(applied.Results) != 1 || applied.Results[0].WorkItemID != kept.WorkItemID || applied.SucceededCount != 1 {
+			t.Fatalf("apply results = %+v, want only %s", applied.Results, kept.WorkItemID)
+		}
+		live, err := service.readWorkItem(t.Context(), ownerScope, string(moved.WorkItemID))
+		if err != nil {
+			t.Fatalf("read moved issue: %v", err)
+		}
+		if live.State != "Todo" {
+			t.Fatalf("moved issue state = %q, want Todo", live.State)
+		}
+	})
 }

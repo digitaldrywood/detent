@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -15,6 +15,7 @@ import { TriageSessionView } from "../src/app/work/components/TriageSessionView.
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -203,7 +204,7 @@ describe("TriageLauncherDialog", () => {
 });
 
 describe("TriageSessionView", () => {
-  it("renders AI-proposed vs Edited by you badges, handles keyboard shortcuts, Clear Tab Marks, and detail drawer", async () => {
+  it("renders AI-proposed vs Edited by you badges, handles keyboard shortcuts, Clear Bucket Marks, and detail drawer", async () => {
     const item1 = makeItem({
       work_item_id: "wi_1",
       staged_action: "todo",
@@ -295,10 +296,10 @@ describe("TriageSessionView", () => {
     fireEvent.keyDown(window, { key: "u" });
     await waitFor(() => expect(screen.queryByTestId("triage-action-badge-wi_1")).toBeNull());
 
-    // Clear Tab Marks button calls clearBucket.
+    // Clear Bucket Marks button calls clearBucket.
     fireEvent.keyDown(window, { key: "t" });
-    await waitFor(() => expect((screen.getByTestId("triage-clear-tab-marks") as HTMLButtonElement).disabled).toBe(false));
-    fireEvent.click(screen.getByTestId("triage-clear-tab-marks"));
+    await waitFor(() => expect((screen.getByTestId("triage-clear-bucket-marks") as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByTestId("triage-clear-bucket-marks"));
     await waitFor(() => expect(api.clearBucket).toHaveBeenCalledWith("prj_alpha", "ts_123", "ready"));
   });
 
@@ -361,5 +362,179 @@ describe("TriageSessionView", () => {
       }),
     ));
     await waitFor(() => expect(screen.getByTestId("triage-session-complete")).toBeTruthy());
+  });
+});
+
+function renderSession(initial: TriageSessionResponse, api: TriageHttpClient) {
+  return render(
+    <TriageSessionView
+      organizationId="org_example"
+      projectId="prj_alpha"
+      projectName="Alpha"
+      projects={[{ id: "prj_alpha", name: "Alpha" }]}
+      sessions={[initial.session]}
+      initialData={initial}
+      api={api}
+      onBack={vi.fn()}
+      onSwitchSession={vi.fn()}
+      onNewSession={vi.fn()}
+    />,
+  );
+}
+
+function named(id: string, number: number, title: string, overrides: Partial<TriageSessionItemView> = {}): TriageSessionItemView {
+  const base = makeItem();
+  return makeItem({ work_item_id: id, issue: { ...base.issue!, work_item_id: id, number, title }, ...overrides });
+}
+
+const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+describe("TriageSessionView refresh", () => {
+  it("shows later batches after the session turns active and keeps the focused issue and open note", async () => {
+    vi.useFakeTimers();
+    const first = named("wi_1", 101, "First batch");
+    const early = named("wi_0", 100, "Second batch", { item_order: -1 });
+    const other = named("wi_3", 103, "Third batch", { bucket_key: "later", bucket_label: "Later", bucket_order: 1 });
+    const getSession = vi.fn()
+      .mockResolvedValueOnce({ session: makeSession({ updated_at: "2026-12-15T00:00:03Z" }), items: [first] })
+      .mockResolvedValue({ session: makeSession({ updated_at: "2026-12-15T00:00:06Z" }), items: [early, first, other] });
+    const api = makeMockApi({ getSession });
+    renderSession({ session: makeSession({ status: "waiting" }), items: [] }, api);
+
+    await tick(3000);
+    const note = screen.getByTestId("triage-note-wi_1") as HTMLInputElement;
+    fireEvent.change(note, { target: { value: "half-typed" } });
+    await tick(3000);
+
+    expect(screen.getByTestId("triage-row-wi_0")).toBeTruthy();
+    expect(screen.getByRole("tab", { name: /Later/ })).toBeTruthy();
+    expect((screen.getByTestId("triage-note-wi_1") as HTMLInputElement).value).toBe("half-typed");
+    expect(screen.getByTestId("triage-row-wi_1").getAttribute("data-focused")).toBe("true");
+    fireEvent.keyDown(window, { key: "x" });
+    expect(api.updateItemStage).toHaveBeenCalledWith("prj_alpha", "ts_123", "wi_1", expect.objectContaining({ staged_action: "cancel", staged_note: "half-typed" }));
+  });
+
+  it("keeps a decision made while a refresh was in flight", async () => {
+    vi.useFakeTimers();
+    let respond!: (value: TriageSessionResponse) => void;
+    const getSession = vi.fn().mockImplementationOnce(() => new Promise((resolve) => { respond = resolve; }));
+    const api = makeMockApi({ getSession });
+    const initial = { session: makeSession(), items: [makeItem()] };
+    renderSession(initial, api);
+    await tick(3000);
+    expect(getSession).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(window, { key: "x" });
+    await tick(0);
+    await act(async () => respond({ session: makeSession(), items: [makeItem({ ai_summary: "Refreshed summary" })] }));
+
+    expect(screen.getByText("Refreshed summary")).toBeTruthy();
+    expect(screen.getByTestId("triage-action-badge-wi_1").textContent).toContain("Cancel");
+  });
+
+  it("slows down when nothing arrives and stops once the session is completed", async () => {
+    vi.useFakeTimers();
+    const getSession = vi.fn().mockResolvedValue({ session: makeSession(), items: [makeItem()] });
+    renderSession({ session: makeSession(), items: [makeItem()] }, makeMockApi({ getSession }));
+    await tick(60_000);
+    const quiet = getSession.mock.calls.length;
+    await tick(15_000);
+    expect(getSession.mock.calls.length).toBe(quiet + 1);
+
+    getSession.mockResolvedValue({ session: makeSession({ status: "completed" }), items: [makeItem({ applied_at: "2026-12-15T01:00:00Z" })] });
+    await tick(15_000);
+    const stopped = getSession.mock.calls.length;
+    await tick(60_000);
+    expect(getSession.mock.calls.length).toBe(stopped);
+  });
+
+  it("refreshes on demand from the header and reports a failure", async () => {
+    const getSession = vi.fn()
+      .mockResolvedValueOnce({ session: makeSession(), items: [makeItem(), named("wi_2", 102, "Arrived later", { item_order: 1 })] })
+      .mockRejectedValueOnce(new Error("Hub unavailable"));
+    renderSession({ session: makeSession(), items: [makeItem()] }, makeMockApi({ getSession }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh triage session" }));
+    expect(await screen.findByText("Arrived later")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh triage session" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Hub unavailable");
+  });
+});
+
+describe("TriageSessionView buckets", () => {
+  const items = [
+    named("wi_1", 101, "Ready one"),
+    named("wi_2", 102, "Ready two", { item_order: 1, staged_action: "none", decision_origin: "none" }),
+    named("wi_3", 103, "Stale one", { bucket_key: "stale", bucket_label: "Stale requests", bucket_order: 1, staged_action: "cancel" }),
+  ];
+
+  it("lists every bucket with pending and decided counts and labels bucket actions", () => {
+    renderSession({ session: makeSession(), items }, makeMockApi());
+    const rail = screen.getByRole("tablist", { name: "Triage buckets" });
+    expect(rail.getAttribute("aria-orientation")).toBe("vertical");
+    const ready = within(rail).getByRole("tab", { name: /Ready to Ship/ });
+    expect(ready.getAttribute("aria-selected")).toBe("true");
+    expect(ready.textContent).toContain("2 pending");
+    expect(ready.textContent).toContain("1 of 2 decided");
+    expect(within(rail).getByRole("tab", { name: /Stale requests/ }).textContent).toContain("1 of 1 decided");
+    expect(screen.getByRole("button", { name: "Clear Bucket Marks" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Apply Bucket (1)" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Apply All Decided (2)" })).toBeTruthy();
+  });
+
+  it("moves between buckets with brackets and leaves Enter to a focused button", async () => {
+    renderSession({ session: makeSession(), items }, makeMockApi());
+    fireEvent.keyDown(window, { key: "]" });
+    expect(await screen.findByText("Stale one")).toBeTruthy();
+    expect(screen.queryByText("Ready one")).toBeNull();
+    fireEvent.keyDown(window, { key: "[" });
+    expect(await screen.findByText("Ready one")).toBeTruthy();
+    fireEvent.keyDown(screen.getByTestId("triage-btn-todo-wi_1"), { key: "Enter" });
+    expect(screen.queryByTestId("triage-detail-drawer")).toBeNull();
+  });
+});
+
+class Source extends EventTarget {
+  static instances: Source[] = [];
+  readyState = 1;
+  close = vi.fn();
+  constructor(readonly url: string) { super(); Source.instances.push(this); }
+  emit(type: string, entityId: string, id: number) {
+    this.dispatchEvent(new MessageEvent(type, { data: JSON.stringify({ entity_id: entityId, entity_revision: id }), lastEventId: String(id) }));
+  }
+}
+
+describe("TriageSessionView issues moved elsewhere", () => {
+  const decided = named("wi_1", 101, "Moved on the board");
+  const open = named("wi_2", 102, "Still in Backlog", { item_order: 1 });
+  const left = (item: TriageSessionItemView): TriageSessionItemView => ({ ...item, left_backlog: true, issue: { ...item.issue!, state: "Todo" } });
+
+  it("drops an issue as soon as the board's event arrives and says where it went", async () => {
+    vi.useFakeTimers();
+    Source.instances = [];
+    vi.stubGlobal("EventSource", Source);
+    const getSession = vi.fn().mockResolvedValue({ session: makeSession(), items: [left(decided), open] });
+    const initial = { session: makeSession(), items: [decided, open] };
+    render(
+      <TriageSessionView organizationId="org_example" projectId="prj_alpha" projectName="Alpha" projects={[]} sessions={[]} initialData={initial}
+        api={makeMockApi({ getSession })} events={{ eventsUrl: () => "/events" }} onBack={vi.fn()} onSwitchSession={vi.fn()} onNewSession={vi.fn()} />,
+    );
+    const source = Source.instances[0]!;
+    act(() => source.emit("work_item", "wi_unrelated", 1));
+    await tick(500);
+    expect(getSession).not.toHaveBeenCalled();
+
+    act(() => { source.emit("work_item", "wi_1", 2); source.emit("work_item", "wi_2", 3); });
+    await tick(500);
+    expect(getSession).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("triage-row-wi_1")).toBeNull();
+    expect(screen.getByTestId("triage-row-wi_2")).toBeTruthy();
+    expect(screen.getByTestId("triage-moved-notice").textContent).toContain("#101 (Todo)");
+    expect(screen.getByRole("button", { name: "Apply All Decided (1)" })).toBeTruthy();
+    vi.unstubAllGlobals();
+  });
+
+  it("finishes the session when every issue was moved elsewhere", () => {
+    renderSession({ session: makeSession(), items: [left(decided), left(open)] }, makeMockApi());
+    expect(screen.getByTestId("triage-session-complete").textContent).toContain("2 issues left Backlog outside this session");
   });
 });

@@ -21,6 +21,7 @@ export interface TriageSession {
   readonly decided_items: number;
   readonly edited_items: number;
   readonly failed_items: number;
+  readonly moved_items?: number;
 }
 
 export interface TriageIssueSummary {
@@ -60,6 +61,7 @@ export interface TriageSessionItemView {
   readonly last_error_code?: string;
   readonly last_error_message?: string;
   readonly updated_at: string;
+  readonly left_backlog?: boolean;
   readonly issue?: TriageIssueSummary;
 }
 

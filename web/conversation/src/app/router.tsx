@@ -78,6 +78,7 @@ const ProjectNewChat = lazyRouteComponent(() => import("./ChatRoutes.tsx"), "Pro
 const AllProjectsWorkBoard = lazyRouteComponent(() => import("./work/WorkRoutes.tsx"), "AllProjectsWorkBoard");
 const ProjectWorkBoard = lazyRouteComponent(() => import("./work/WorkRoutes.tsx"), "ProjectWorkBoard");
 const ReadableProjectBoard = lazyRouteComponent(() => import("./work/WorkRoutes.tsx"), "ReadableProjectWorkBoard");
+const TriagePage = lazyRouteComponent(() => import("./work/TriagePage.tsx"), "TriagePage");
 const ChangesPage = lazyRouteComponent(() => import("./work/ChangesPage.tsx"), "ChangesPage");
 const IssuePage = lazyRouteComponent(() => import("./work/IssuePage.tsx"), "IssuePage");
 const ChangeRequestPage = lazyRouteComponent(() => import("./work/ChangeRequestPage.tsx"), "ChangeRequestPage");
@@ -207,6 +208,12 @@ const workProjectRoute = createRoute({
   beforeLoad: ({ params, search }) => redirectLegacyProject(params.projectId, search),
 });
 
+const workTriageRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/work/p/$projectId/triage/$sessionId",
+  component: TriagePage,
+});
+
 const workItemRoute = createRoute({
   ...workResolverOptions,
   getParentRoute: () => rootRoute,
@@ -244,12 +251,13 @@ const supportOrganizationRoute = createRoute({
 });
 
 const readableProjectRoute = createRoute({ ...workResolverOptions, getParentRoute: () => rootRoute, path: "/$projectSlug", component: ReadableProjectBoard, beforeLoad: ({ params }) => resolveReadable(params.projectSlug) });
+const readableTriageRoute = createRoute({ ...workResolverOptions, getParentRoute: () => rootRoute, path: "/$projectSlug/triage/$sessionId", component: TriagePage, beforeLoad: ({ params }) => resolveReadable(params.projectSlug) });
 const readableIssueRoute = createRoute({ ...workResolverOptions, getParentRoute: () => rootRoute, path: "/$projectSlug/issues/$number", component: IssuePage, beforeLoad: ({ params }) => resolveReadable(params.projectSlug, params.number) });
 const readableChangeRoute = createRoute({ ...workResolverOptions, getParentRoute: () => rootRoute, path: "/$projectSlug/issues/$number/changes/$changeId", component: ChangeRequestPage, beforeLoad: ({ params }) => resolveReadable(params.projectSlug, params.number) });
 
 const routeTree = rootRoute.addChildren([
   ...reporterRoutes,
-  readableProjectRoute, readableIssueRoute, readableChangeRoute,
+  readableProjectRoute, readableTriageRoute, readableIssueRoute, readableChangeRoute,
   homeRoute,
   newChatRoute,
   conversationRoute,
@@ -260,6 +268,7 @@ const routeTree = rootRoute.addChildren([
   workSavedViewRoute,
   workChangesRoute,
   workProjectRoute,
+  workTriageRoute,
   workItemRoute,
   workChangeRoute,
   supportRoute,

@@ -268,7 +268,7 @@ function ShellBody(): React.ReactElement {
   const projectCounts = useLiveBoardScope(liveBoardProjects);
   const isWorkBoard = activePath === "/work" || activePath.startsWith("/work/p/") || savedView !== undefined;
   const [projectScopePath, setProjectScopePath] = React.useState<string | null>(null);
-  const workBoardPath = isWorkBoard ? activePath : null;
+  const workBoardPath = isWorkBoard ? routePath : null;
   const enteringWorkBoard = isWorkBoard && projectScopePath !== workBoardPath;
   const savedProjectId = savedView === undefined ? undefined : savedView.project_id ?? "";
   const savedScope = savedView === undefined ? null : JSON.stringify([savedView.id, savedView.project_ids, savedView.project_id]);
