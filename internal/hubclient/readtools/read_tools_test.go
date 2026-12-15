@@ -454,14 +454,21 @@ func runNativeExecutionReadToolsKeepHostAuthority(t *testing.T, factories scenar
 		}
 	})
 
-	at := time.Now().UTC().Add(-2 * time.Second)
+	at := time.Now().UTC()
+	if previous := owner.CompletionData().Runtime; previous != nil && at.Before(previous.HeartbeatAt) {
+		at = previous.HeartbeatAt
+	}
 	observation := tracker.NativeRuntimeObservation{LocalAttemptID: 42, Generation: 2, Phase: "merging", HeartbeatAt: at, Activity: &workflowmetrics.ActivityProfile{Schema: 1, AttemptID: 42, Generation: 2, Stage: "merge", Status: "running", Coverage: "partial", StartedAt: at, AsOf: at, Spans: []workflowmetrics.ActivitySpan{{ID: "git", Kind: "implementation", Outcome: "running", StartedAt: at}}}}
 	observation.Validation = &gate.CommandResult{Command: "focused test", HeadSHA: strings.Repeat("a", 40), TreeSHA: strings.Repeat("b", 40), DurationNS: 1, Output: strings.Repeat("x", 64<<10)}
 	if err := owner.ObserveRuntime(t.Context(), observation); err != nil {
 		t.Fatal(err)
 	}
+	nextAt := time.Now().UTC()
+	if nextAt.Before(at) {
+		nextAt = at
+	}
 	observation.Phase = "validation"
-	observation.HeartbeatAt = at.Add(time.Second)
+	observation.HeartbeatAt = nextAt
 	if err := owner.ObserveRuntime(t.Context(), observation); err != nil {
 		t.Fatal(err)
 	}
