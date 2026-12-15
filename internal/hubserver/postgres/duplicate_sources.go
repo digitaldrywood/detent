@@ -49,7 +49,7 @@ func (s *session) DuplicateSources(ctx context.Context, query searchstore.Duplic
 		return page, corestore.ErrRevisionConflict
 	}
 	page.State = state
-	if !state.Ready {
+	if !state.Ready && !query.AllowPending {
 		return page, searchstore.ErrIndexPending
 	}
 	principal := ""

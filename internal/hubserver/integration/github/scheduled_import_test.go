@@ -1209,6 +1209,243 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 			})
 		}
 	})
+	t.Run("duplicate fingerprint deferred label admission preserves owner", func(t *testing.T) {
+		t.Parallel()
+		owner, name, _ := strings.Cut(repository, "/")
+		sha := strings.Repeat("a", 40)
+		definition := "## Issue Contract\n- Acceptance criteria\n- Must not break\n- How we know it worked\n- Invariants touched\n- Safety regression\n"
+		for _, tc := range []struct {
+			name         string
+			closeOwner   bool
+			wantState    string
+			wantComments int
+		}{
+			{
+				name:         "active owner records one occurrence and preserves intent",
+				wantState:    "Todo",
+				wantComments: 1,
+			},
+			{
+				name:         "terminal owner preserves history without reopening",
+				closeOwner:   true,
+				wantState:    "Done",
+				wantComments: 0,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				const operatorToken = "isolated-scheduled-import-operator-token"
+				client := &scriptedRESTClient{t: t, steps: []restStep{
+					{method: http.MethodGet, path: "/repos/" + repository + "/actions/runs/124/attempts/1", err: errors.New("actions verifier unavailable")},
+				}}
+				service, err := openGitHubService(t, hubserver.Config{InitialAdminToken: []byte(token), GitHubWebhookSecret: []byte(secret), ImportBackend: hubgithub.NewImporter(client), ReconcileBackend: staticReconcileBackend{owner: owner, name: name}, WebhookMaintenanceInterval: time.Hour, Content: newContentStore(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := service.Close(); err != nil {
+						t.Error(err)
+					}
+				})
+				apiWith := func(bearer, method, path string, input, output any) {
+					t.Helper()
+					raw, err := json.Marshal(input)
+					if err != nil {
+						t.Fatal(err)
+					}
+					request := httptest.NewRequest(method, path, bytes.NewReader(raw))
+					request.Header.Set("Authorization", "Bearer "+bearer)
+					request.Header.Set("Content-Type", "application/json")
+					response := httptest.NewRecorder()
+					service.Handler().ServeHTTP(response, request)
+					expected := http.StatusOK
+					if method == http.MethodPost && strings.HasSuffix(path, "/projects") {
+						expected = http.StatusCreated
+					}
+					if response.Code != expected {
+						t.Fatalf("%s %s: %d %s", method, path, response.Code, response.Body.String())
+					}
+					if output != nil {
+						if err := json.Unmarshal(response.Body.Bytes(), output); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				api := func(method, path string, input, output any) {
+					t.Helper()
+					apiWith(token, method, path, input, output)
+				}
+				operatorAPI := func(method, path string, input, output any) {
+					t.Helper()
+					apiWith(operatorToken, method, path, input, output)
+				}
+				var organizations tracker.Page[struct {
+					ID tracker.OrganizationID `json:"organization_id"`
+				}]
+				api(http.MethodGet, "/api/v2/organizations", nil, &organizations)
+				base := "/api/v2/organizations/" + string(organizations.Items[0].ID) + "/projects"
+				var project tracker.NativeProject
+				api(http.MethodPost, base, map[string]any{"idempotency_key": "project", "name": "Scheduled duplicate deferred label fixture", "grant_access": true, "states": []tracker.NativeState{{Name: "Backlog"}, {Name: "Blocked"}, {Name: "Triage"}, {Name: "Todo", Dispatchable: true}, {Name: "Done", Terminal: true}}}, &project)
+				base += "/" + string(project.ID)
+				api(http.MethodPost, base+"/integration/repository", map[string]string{"idempotency_key": "bind", "expected_revision": "1", "repository": repository}, nil)
+				workflow, err := config.ParseProjectDefinition(config.ProjectDefinitionSources{Workflow: []byte(definition + "\n## Scheduled CI repair contract\nNew verified GitHub Actions CI repair reports enter Todo with High priority.\n" + trustedRule + "\n" + strings.ReplaceAll(defaultCriteria, "## ", "### ")), Config: []byte("schema: 1\ntracker:\n  kind: hub_native\n  repository: " + repository + "\n  lanes:\n    - {name: Backlog, role: holding}\n    - {name: Blocked, role: holding}\n    - {name: Triage, role: holding}\n    - {name: Todo, role: active}\n    - {name: Done, role: terminal}\n"), HasConfig: true, ConfigPath: "detent.yaml"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				workflow.Definition.Revision = sha
+				descriptor, err := config.ResolvePolicy(workflow)
+				if err != nil {
+					t.Fatal(err)
+				}
+				api(http.MethodPut, base+"/policy", policy.Change{Policy: descriptor}, nil)
+				evidence1 := gate.ScheduledEvidence{Schema: 1, Repository: repository, OccurrenceKey: strings.Repeat("b", 64), RunID: "123", RunAttempt: "1", JobID: "456", JobName: "Verify", RunURL: "https://github.com/" + repository + "/actions/runs/123/attempts/1", JobURL: "https://github.com/" + repository + "/actions/jobs/456", HeadSHA: sha, Conclusion: "failure"}
+				body1 := issueorigin.Stamp(defaultCriteria+"\n\n## Diagnostic evidence\nFirst occurrence.", issueorigin.Origin{Kind: "doctor", Instance: "github-actions", Source: evidence1.RunURL, Fingerprint: "scheduled-verify"}) + evidence1.Stamp()
+				evidence2 := gate.ScheduledEvidence{Schema: 1, Repository: repository, OccurrenceKey: strings.Repeat("c", 64), RunID: "124", RunAttempt: "1", JobID: "457", JobName: "Verify", RunURL: "https://github.com/" + repository + "/actions/runs/124/attempts/1", JobURL: "https://github.com/" + repository + "/actions/jobs/457", HeadSHA: sha, Conclusion: "failure"}
+				body2 := issueorigin.Stamp(defaultCriteria+"\n\n## Diagnostic evidence\nSecond occurrence.", issueorigin.Origin{Kind: "doctor", Instance: "github-actions", Source: evidence2.RunURL, Fingerprint: "scheduled-verify"}) + evidence2.Stamp()
+				sendIssueWebhook := func(delivery, action, nodeID string, number int, updatedAt, issueBody string, labels []string, addedLabel string) {
+					t.Helper()
+					webhookLabels := make([]map[string]string, 0, len(labels))
+					for _, label := range labels {
+						webhookLabels = append(webhookLabels, map[string]string{"name": label})
+					}
+					bodyMap := map[string]any{
+						"action":     action,
+						"repository": map[string]any{"node_id": "R_example", "name": name, "full_name": repository, "owner": map[string]string{"login": owner}},
+						"issue":      map[string]any{"node_id": nodeID, "number": number, "title": "Scheduled Verify failure", "body": issueBody, "html_url": fmt.Sprintf("https://github.com/%s/issues/%d", repository, number), "state": "open", "user": map[string]string{"login": "github-actions[bot]"}, "labels": webhookLabels, "assignees": []string{}, "created_at": "2026-10-01T00:00:00Z", "updated_at": updatedAt},
+					}
+					if addedLabel != "" {
+						bodyMap["label"] = map[string]string{"name": addedLabel}
+					}
+					payload, err := json.Marshal(bodyMap)
+					if err != nil {
+						t.Fatal(err)
+					}
+					signature := hmac.New(sha256.New, []byte(secret))
+					if _, err := signature.Write(payload); err != nil {
+						t.Fatal(err)
+					}
+					request := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/github", bytes.NewReader(payload))
+					request.Header.Set("X-GitHub-Delivery", delivery)
+					request.Header.Set("X-GitHub-Event", "issues")
+					request.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(signature.Sum(nil)))
+					request.Header.Set("Content-Type", "application/json")
+					response := httptest.NewRecorder()
+					service.Handler().ServeHTTP(response, request)
+					if response.Code != http.StatusAccepted {
+						t.Fatalf("webhook %s: %d %s", delivery, response.Code, response.Body.String())
+					}
+				}
+				maintain := func() {
+					t.Helper()
+					tenant := hubmaintenance.Tenant{Organization: "org_example", Generation: 1}
+					pageBudget := hubmaintenance.Budget{Items: hubmaintenance.ItemLimit, Bytes: hubmaintenance.ByteLimit}
+					for range 64 {
+						worked, err := service.WorkItemPageMaintenanceFeature().Step(pageBudget.Context(t.Context(), tenant), tenant, pageBudget)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if !worked.Progress {
+							break
+						}
+					}
+					var cursor tracker.NativeWorkItemID
+					for range 64 {
+						maintenanceContext := (hubmaintenance.Budget{Items: 10, Bytes: hubserver.BoardMaintenanceBytes}).Context(t.Context(), tenant)
+						next, more, err := service.MaintainBoardRecord(maintenanceContext, "org_example", cursor)
+						if err != nil {
+							t.Fatal(err)
+						}
+						cursor = next
+						if !more {
+							return
+						}
+					}
+				}
+				sendIssueWebhook("open-owner-19", "opened", "I_def_19", 19, "2026-10-01T00:00:00Z", body1, []string{"detent:auto-fix"}, "")
+				var issues tracker.Page[tracker.NativeIssue]
+				testenv.WaitUntil(t, t.Context(), func() error {
+					maintain()
+					api(http.MethodGet, base+"/work-items", nil, &issues)
+					if len(issues.Items) == 0 {
+						return errors.New("waiting for initial issue projection")
+					}
+					return nil
+				})
+				var ownerIssue tracker.NativeIssue
+				api(http.MethodGet, base+"/work-items/"+string(issues.Items[0].WorkItemID), nil, &ownerIssue)
+				if ownerIssue.State != "Todo" || ownerIssue.Priority == nil || *ownerIssue.Priority != 1 {
+					t.Fatalf("initial owner issue = %+v, want Todo priority 1", ownerIssue)
+				}
+				api(http.MethodPatch, base+"/work-items/"+string(ownerIssue.WorkItemID), tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "operator-intent"}, ExpectedRevision: ownerIssue.Revision, Priority: tracker.SetPriority(new(3))}, &ownerIssue)
+				if tc.closeOwner {
+					operatorAPI(http.MethodPost, base+"/work-items/"+string(ownerIssue.WorkItemID)+"/workflow", tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "operator-close"}, ExpectedRevision: ownerIssue.Revision, State: "Done", Reason: "user_requested"}, &ownerIssue)
+				}
+				maintain()
+
+				sendIssueWebhook("open-unlabeled-20", "opened", "I_def_20", 20, "2026-10-01T00:01:00Z", body2, nil, "")
+				maintain()
+				api(http.MethodGet, base+"/work-items", nil, &issues)
+				var secondID tracker.NativeWorkItemID
+				for _, item := range issues.Items {
+					if item.WorkItemID != ownerIssue.WorkItemID {
+						secondID = item.WorkItemID
+					}
+				}
+				if secondID == "" {
+					t.Fatalf("unlabeled second report did not create Triage item: %+v", issues.Items)
+				}
+				var secondBefore tracker.NativeIssue
+				api(http.MethodGet, base+"/work-items/"+string(secondID), nil, &secondBefore)
+				if secondBefore.State != "Triage" {
+					t.Fatalf("unlabeled second report state = %q, want Triage", secondBefore.State)
+				}
+
+				sendIssueWebhook("label-dup-20", "labeled", "I_def_20", 20, "2026-10-01T00:02:00Z", body2, []string{"detent:auto-fix"}, "detent:auto-fix")
+				sendIssueWebhook("label-dup-20-replay", "labeled", "I_def_20", 20, "2026-10-01T00:02:00Z", body2, []string{"detent:auto-fix"}, "detent:auto-fix")
+				maintain()
+
+				api(http.MethodGet, base+"/work-items", nil, &issues)
+				admittedOwners := 0
+				for _, item := range issues.Items {
+					var detail tracker.NativeIssue
+					api(http.MethodGet, base+"/work-items/"+string(item.WorkItemID), nil, &detail)
+					if detail.IssueContract != nil && len(detail.IssueContract.ConfirmedSections) > 0 {
+						admittedOwners++
+						if detail.WorkItemID != ownerIssue.WorkItemID {
+							t.Fatalf("second repair owner admitted: %s (state=%s)", detail.WorkItemID, detail.State)
+						}
+					}
+				}
+				if admittedOwners != 1 {
+					t.Fatalf("admitted repair owners = %d, want 1", admittedOwners)
+				}
+				var secondAfter tracker.NativeIssue
+				api(http.MethodGet, base+"/work-items/"+string(secondID), nil, &secondAfter)
+				if secondAfter.State != "Triage" || secondAfter.IssueContract != nil && len(secondAfter.IssueContract.ConfirmedSections) != 0 {
+					t.Fatalf("second report mutated after deferred label: %+v, want Triage with no confirmed sections", secondAfter)
+				}
+				var afterOwner tracker.NativeIssue
+				api(http.MethodGet, base+"/work-items/"+string(ownerIssue.WorkItemID), nil, &afterOwner)
+				if afterOwner.State != tc.wantState || afterOwner.Priority == nil || *afterOwner.Priority != 3 || afterOwner.Revision != ownerIssue.Revision || afterOwner.LinkedSource == nil || afterOwner.LinkedSource.URL != fmt.Sprintf("https://github.com/%s/issues/19", repository) {
+					t.Fatalf("owner intent mutated after deferred label: got %+v, want rev=%d state=%s priority=3 url=issues/19", afterOwner, ownerIssue.Revision, tc.wantState)
+				}
+				var ownerComments tracker.Page[tracker.NativeComment]
+				api(http.MethodGet, base+"/work-items/"+string(ownerIssue.WorkItemID)+"/comments", nil, &ownerComments)
+				if len(ownerComments.Items) != tc.wantComments {
+					t.Fatalf("owner occurrence comments = %d, want %d", len(ownerComments.Items), tc.wantComments)
+				}
+				if tc.wantComments == 1 {
+					commentBody := ownerComments.Items[0].Body
+					for _, want := range []string{"Trusted-source CI admission override report:", fmt.Sprintf("https://github.com/%s/issues/20", repository), "github-actions[bot]", "detent:auto-fix"} {
+						if !strings.Contains(commentBody, want) {
+							t.Fatalf("occurrence comment %q missing %q", commentBody, want)
+						}
+					}
+				}
+				client.assertDone()
+			})
+		}
+	})
 }
 
 func newContentStore() entryauthority.ContentHandler {

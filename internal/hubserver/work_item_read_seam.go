@@ -66,3 +66,6 @@ func (s *Service) duplicateDeps() workduplicates.Deps {
 func (s *Service) prepareWorkItemDuplicates(ctx context.Context, scope hubscope.NativeScope, request tracker.CreateIssue, machine bool) (*workduplicates.Search, error) {
 	return workduplicates.Prepare(ctx, s.duplicateDeps(), scope, request, machine)
 }
+func (s *Service) prepareScheduledDuplicateOwner(ctx context.Context, scope hubscope.NativeScope, body string, exclude tracker.NativeWorkItemID) (*workduplicates.Search, error) {
+	return workduplicates.PrepareScheduledOwner(ctx, s.duplicateDeps(), scope, body, exclude)
+}

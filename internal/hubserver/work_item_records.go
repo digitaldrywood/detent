@@ -1461,10 +1461,7 @@ func (s *Service) prepareLinkedScheduledDuplicate(ctx context.Context, scope hub
 		matched.Existing = true
 		return matched, search, true, nil
 	}
-	externalID := "scheduled:" + verified.Evidence.OccurrenceKey
-	if verified.Evidence.OccurrenceKey == "" {
-		externalID = "scheduled-source:" + verified.SourceExternalID
-	}
+	externalID, imported := scheduledOccurrenceComment(verified, s.config.Clock())
 	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		_, err := r.CommentBySource(ctx, scope.Project, matched.Current.NativeID, "github:"+externalID)
 		return err
@@ -1476,14 +1473,7 @@ func (s *Service) prepareLinkedScheduledDuplicate(ctx context.Context, scope hub
 	if !errors.Is(err, corestore.ErrNotFound) {
 		return plan, search, false, hubapi.ProjectRecordError(err)
 	}
-	now := s.config.Clock().UTC().Truncate(time.Microsecond)
-	body := fmt.Sprintf("Verified CI report: %s\nRun: %s\nJob: %s\nTested commit: %s\n", verified.ImportURL, verified.Evidence.RunURL, verified.Evidence.JobURL, verified.Evidence.HeadSHA) + verified.Evidence.Stamp()
-	authorID := "github-actions[bot]"
-	if verified.TrustedSourceOverride() {
-		body = fmt.Sprintf("Trusted-source CI admission override report: %s\nAdmission basis: %s\nApproved policy: %s\nAuthenticated source author: %s\nConfigured source label: %s\n", verified.ImportURL, verified.AdmissionBasis, verified.PolicyID, verified.SourceAuthor, verified.SourceLabel)
-		authorID = verified.SourceAuthor
-	}
-	comment := tracker.CreateComment{Body: body, Provenance: &tracker.Provenance{Provider: "github", ExternalID: externalID, AuthorID: authorID, CreatedAt: now, UpdatedAt: now, ObservedAt: now}}
+	comment := tracker.CreateComment{Body: imported.Body, Provenance: &imported.Provenance}
 	matched, err = s.planWorkItemRecord(ctx, scope, matched, comment)
 	return matched, search, true, err
 }

@@ -93,6 +93,69 @@ func Prepare(ctx context.Context, deps Deps, scope hubscope.NativeScope, request
 	return search, nil
 }
 
+func PrepareScheduledOwner(ctx context.Context, deps Deps, scope hubscope.NativeScope, body string, exclude tracker.NativeWorkItemID) (*Search, error) {
+	text := body
+	if origin, stamped := issueorigin.Parse(body); stamped {
+		text = origin.Fingerprint + "\n" + issueorigin.DefectFingerprint(body) + "\n" + text
+	}
+	query := searchstore.DuplicateSourceQuery{ProjectID: scope.Project, Machine: true, AllowPending: true, Request: &searchstore.Text{Body: body}, Text: BytePrefix(text, searchstore.MaxQueryTextBytes), Now: deps.Now()}
+	if scope.Credential.HostedRole == "reporter" {
+		query.Reporter = new(scope.Actor().PrincipalID)
+	}
+	var page searchstore.DuplicateSourcePage
+	err := deps.Tenants.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if err := deps.AuthorizeRecord(ctx, r, scope); err != nil {
+			return err
+		}
+		reader, ok := r.(searchstore.DuplicateSourceReader)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
+		}
+		var err error
+		page, err = reader.DuplicateSources(ctx, query)
+		return err
+	})
+	if errors.Is(err, searchstore.ErrIndexPending) {
+		deps.Logger.InfoContext(ctx, "duplicate search unavailable; allowing canonical filing", "availability", "unavailable")
+		return &Search{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(page.Sources) > searchstore.WindowRows+searchstore.DuplicateCandidates {
+		return nil, hubapi.NativeWorkItemStorageUnavailable()
+	}
+	var matches []searchstore.DuplicateMatch
+	for _, source := range page.Sources {
+		if source.Document.WorkItemID == exclude {
+			continue
+		}
+		match, matched := searchstore.MatchDuplicateSource(source, searchstore.Text{Body: body})
+		if matched && match.Fingerprint {
+			matches = searchstore.MergeDuplicateMatches(matches, []searchstore.DuplicateMatch{match})
+		}
+	}
+	search := &Search{Available: page.State.Ready, Sequence: page.State.Sequence}
+	for _, match := range matches {
+		source := match.Source
+		item, err := deps.Read(ctx, scope, string(source.Document.WorkItemID))
+		if err != nil {
+			return nil, err
+		}
+		if item.Archived {
+			continue
+		}
+		if page.State.Ready && item.Revision != source.Revision {
+			return nil, hubapi.NativeConflict(item.Revision)
+		}
+		if !page.State.Ready && !issueorigin.SameDefect(item.Body, body) {
+			continue
+		}
+		search.Matches = append(search.Matches, hubscope.PossibleDuplicate{WorkItemID: item.WorkItemID, Number: item.Number, Title: item.Title, State: item.State, Revision: item.Revision, Terminal: item.Terminal, Why: "Matching machine fingerprint", Identifier: string(scope.Project) + "#" + strconv.Itoa(item.Number)})
+	}
+	return search, nil
+}
+
 func BytePrefix(content string, budget int) string {
 	if len(content) <= budget {
 		return content
