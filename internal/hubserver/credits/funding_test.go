@@ -3,6 +3,7 @@ package credits
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,13 +58,15 @@ func TestAICreditAutoFundFailureDoesNotRegressWebhookPayment(t *testing.T) {
 func TestAICreditRefundReversal(t *testing.T) {
 	t.Parallel()
 	type refundStep struct {
-		eventID   string
-		eventKind string
-		payment   billing.CreditPayment
+		eventID          string
+		eventKind        string
+		payment          billing.CreditPayment
+		seedExtraPackKey string
 	}
 	for _, test := range []struct {
 		name            string
 		seedPaidFirst   bool
+		spendMicros     int64
 		steps           []refundStep
 		wantBalance     int64
 		wantRowCount    int
@@ -176,6 +179,77 @@ func TestAICreditRefundReversal(t *testing.T) {
 			wantRowCount:    2,
 			wantLedgerDelta: -5000000,
 		},
+		{
+			name:          "full refund after partial spend reverses only unspent balance and replays idempotently",
+			seedPaidFirst: true,
+			spendMicros:   3000000,
+			steps: []refundStep{
+				{
+					eventID:   "evt_spent_full_1",
+					eventKind: "charge.refunded",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_spent_full", USDCents: 500}},
+					},
+				},
+				{
+					eventID:   "evt_spent_full_2",
+					eventKind: "refund.updated",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_spent_full", USDCents: 500}},
+					},
+				},
+			},
+			wantBalance:     0,
+			wantRowCount:    3,
+			wantLedgerDelta: -2000000,
+		},
+		{
+			name:          "full refund after full spend records zero reversal and replay does not deduct later pack",
+			seedPaidFirst: true,
+			spendMicros:   5000000,
+			steps: []refundStep{
+				{
+					eventID:   "evt_fully_spent_1",
+					eventKind: "charge.refunded",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_fully_spent", USDCents: 500}},
+					},
+				},
+				{
+					seedExtraPackKey: "pack_key_2",
+					eventID:          "evt_fully_spent_2",
+					eventKind:        "refund.updated",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_fully_spent", USDCents: 500}},
+					},
+				},
+			},
+			wantBalance:     5000000,
+			wantRowCount:    4,
+			wantLedgerDelta: 0,
+		},
+		{
+			name:          "multiple partial refunds on partially spent pack cap at remaining balance",
+			seedPaidFirst: true,
+			spendMicros:   2000000,
+			steps: []refundStep{
+				{
+					eventID:   "evt_multi_part_spent",
+					eventKind: "charge.refunded",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_spent_p1", USDCents: 200}, {ID: "re_spent_p2", USDCents: 200}},
+					},
+				},
+			},
+			wantBalance:     0,
+			wantRowCount:    4,
+			wantLedgerDelta: -3000000,
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -183,12 +257,12 @@ func TestAICreditRefundReversal(t *testing.T) {
 			orgA, pA := fundingTenantFixture(t, repository)
 			orgB, pB := fundingTenantFixture(t, repository)
 
-			seedPurchase := func(svc *Service, p *creditProvider, paid bool) {
+			seedPurchase := func(svc *Service, p *creditProvider, key, paymentID, eventID string, paid bool) {
 				t.Helper()
 				if err := svc.write(t.Context(), func(w tenantstore.Writer) error {
 					return w.CreateBillingCreditPurchase(t.Context(), billingstore.CreditPurchase{
 						OrganizationID: svc.deps.Organization,
-						Key:            "pack_key",
+						Key:            key,
 						Mode:           billing.ModeTest,
 						PriceID:        "price_credit",
 						USDCents:       500,
@@ -201,22 +275,41 @@ func TestAICreditRefundReversal(t *testing.T) {
 				if !paid {
 					return
 				}
-				p.payment = billing.CreditPayment{Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded"}
+				p.payment = billing.CreditPayment{Key: key, ID: paymentID, PriceID: "price_credit", USDCents: 500, Status: "succeeded"}
 				if err := svc.write(t.Context(), func(w tenantstore.Writer) error {
-					_, err := w.CreateBillingEvent(t.Context(), billingstore.Event{OrganizationID: svc.deps.Organization, ID: "evt_seed_paid", Type: "payment_intent.succeeded", ReceivedAt: svc.deps.Now().UTC()})
+					_, err := w.CreateBillingEvent(t.Context(), billingstore.Event{OrganizationID: svc.deps.Organization, ID: eventID, Type: "payment_intent.succeeded", ReceivedAt: svc.deps.Now().UTC()})
 					return err
 				}); err != nil {
 					t.Fatal(err)
 				}
-				if err := svc.Event(t.Context(), "evt_seed_paid", "payment_intent.succeeded"); err != nil {
+				if err := svc.Event(t.Context(), eventID, "payment_intent.succeeded"); err != nil {
 					t.Fatal(err)
 				}
 			}
 
-			seedPurchase(orgA, pA, test.seedPaidFirst)
-			seedPurchase(orgB, pB, true)
+			seedPurchase(orgA, pA, "pack_key", "pi_pack", "evt_seed_paid", test.seedPaidFirst)
+			seedPurchase(orgB, pB, "pack_key", "pi_pack", "evt_seed_paid", true)
+
+			if test.spendMicros > 0 {
+				if err := orgA.write(t.Context(), func(w tenantstore.Writer) error {
+					_, err := w.PostBillingCredit(t.Context(), billingstore.CreditTransaction{
+						OrganizationID: orgA.deps.Organization,
+						Mode:           billing.ModeTest,
+						Source:         "usage:prior_spend",
+						AmountMicros:   -test.spendMicros,
+						Kind:           "usage",
+						RecordedAt:     orgA.deps.Now().UTC(),
+					})
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
 
 			for _, step := range test.steps {
+				if step.seedExtraPackKey != "" {
+					seedPurchase(orgA, pA, step.seedExtraPackKey, "pi_"+step.seedExtraPackKey, "evt_paid_"+step.seedExtraPackKey, true)
+				}
 				pA.payment = step.payment
 				if err := orgA.write(t.Context(), func(w tenantstore.Writer) error {
 					_, err := w.CreateBillingEvent(t.Context(), billingstore.Event{OrganizationID: orgA.deps.Organization, ID: step.eventID, Type: step.eventKind, ReceivedAt: orgA.deps.Now().UTC()})
@@ -246,7 +339,7 @@ func TestAICreditRefundReversal(t *testing.T) {
 				}
 				var refundSum int64
 				for _, row := range rows {
-					if row.AmountMicros < 0 {
+					if strings.HasPrefix(row.Source, "refund:") {
 						refundSum += row.AmountMicros
 					}
 				}

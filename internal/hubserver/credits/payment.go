@@ -86,16 +86,37 @@ func (s *Service) ApplyPayment(ctx context.Context, writer billingstore.Writer, 
 			return errors.New("AI credit refund mismatch")
 		}
 		totalRefunded += refund.USDCents
+	}
+	account, err := writer.BillingCreditAccount(ctx, purchase.Mode)
+	if err != nil {
+		return err
+	}
+	balance := account.BalanceMicros
+	for _, refund := range payment.Refunds {
+		source := "refund:" + purchase.Key + ":" + refund.ID
+		refundMicros := refund.USDCents * 10000
+		previous, err := writer.BillingCreditTransactionBySource(ctx, purchase.Mode, source)
+		if err == nil {
+			if previous.Kind != kind || previous.AmountMicros > 0 || previous.AmountMicros < -refundMicros || previous.IncludedAmountMicros != 0 || previous.Actor != "" || previous.ReasonReference != (billingstore.AuditReference{}) {
+				return errors.New("AI credit refund mismatch")
+			}
+			continue
+		}
+		if !errors.Is(err, corestore.ErrNotFound) {
+			return err
+		}
+		reversal := min(refundMicros, max(int64(0), balance))
 		if _, err := writer.PostBillingCredit(ctx, billingstore.CreditTransaction{
 			OrganizationID: s.deps.Organization,
 			Mode:           purchase.Mode,
-			Source:         "refund:" + purchase.Key + ":" + refund.ID,
-			AmountMicros:   -refund.USDCents * 10000,
+			Source:         source,
+			AmountMicros:   -reversal,
 			Kind:           kind,
 			RecordedAt:     s.deps.PaymentNow().UTC(),
 		}); err != nil {
 			return err
 		}
+		balance -= reversal
 	}
 	return nil
 }
