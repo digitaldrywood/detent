@@ -211,7 +211,7 @@ func withRunnerFactoryWithProjectTokens(
 			}); ok {
 				identity = reporter.CommitIdentity()
 			}
-			run, err = buildRunnerWithIdentity(ctx, workflow, cfg.ID, cfg.Workdir, cfg.EffectiveMemory(), cfg.GlobalHooks, hostGoBudget(cfg.GlobalCPU.GoBuildBudget, cfg.GlobalJobSlots), projectSessionStore, deps.Logger, projectServiceConnection, identity, buildCache, providerUsage, gotestreceipt.Config{}, projectRemoteCheckClient(deps.Scheduling, cfg.ID, isolationPolicy), isolationPolicy)
+			run, err = buildRunnerWithIdentity(ctx, workflow, cfg.ID, cfg.Workdir, cfg.EffectiveMemory(), cfg.GlobalHooks, hostGoBudget(cfg.GlobalCPU.GoBuildBudget, cfg.GlobalJobSlots), projectSessionStore, deps.Logger, projectServiceConnection, identity, buildCache, providerUsage, gotestreceipt.Config{}, projectRemoteCheckClient(deps.Scheduling, cfg.ID, isolationPolicy), projectCheckoutRetentionSource(deps.Scheduling), isolationPolicy)
 			if local, ok := run.(*sshRunner); ok {
 				local.artifacts = artifacts
 			}
@@ -293,7 +293,7 @@ func buildRunner(
 	serviceConnection serviceapi.Connection,
 	isolationPolicies ...func() (isolation.Policy, error),
 ) (orchestrator.Runner, error) {
-	return buildRunnerWithIdentity(context.Background(), workflow, projectID, projectWorkdir, memory, globalconfig.Hooks{}, goBudget, sessionStore, logger, serviceConnection, workspace.CommitIdentity{}, nil, nil, gotestreceipt.Config{}, nil, isolationPolicies...)
+	return buildRunnerWithIdentity(context.Background(), workflow, projectID, projectWorkdir, memory, globalconfig.Hooks{}, goBudget, sessionStore, logger, serviceConnection, workspace.CommitIdentity{}, nil, nil, gotestreceipt.Config{}, nil, nil, isolationPolicies...)
 }
 
 func buildRunnerWithIdentity(
@@ -312,6 +312,7 @@ func buildRunnerWithIdentity(
 	providerUsage *runnerpkg.ProviderUsage,
 	goTestReceipts gotestreceipt.Config,
 	remoteCheckClient remotecheck.Client,
+	checkoutRetention func() *workspace.ProjectCheckoutRetention,
 	isolationPolicies ...func() (isolation.Policy, error),
 ) (orchestrator.Runner, error) {
 	deps, err := buildRunnerDependenciesWithIdentity(ctx, workflow, projectID, projectWorkdir, memory, hostHooks, sessionStore, logger, serviceConnection, commitIdentity, isolationPolicies...)
@@ -326,6 +327,7 @@ func buildRunnerWithIdentity(
 	deps.ProviderUsage = providerUsage
 	deps.GoTestReceipts = goTestReceipts
 	deps.RemoteCheckClient = remoteCheckClient
+	deps.ProjectCheckoutRetention = checkoutRetention
 	run, err := runnerpkg.NewRunner(deps)
 	if err != nil {
 		return nil, fmt.Errorf("create runner: %w", err)
@@ -333,6 +335,16 @@ func buildRunnerWithIdentity(
 	built := &sshRunner{Runner: run, commitIdentity: commitIdentity, hostHooks: hostHooks, buildCache: buildCache.current(), managedCache: buildCache, workdir: projectWorkdir, projectID: projectID, memory: memory, goBuildSlots: goBudget.Slots, connection: serviceConnection, logger: logger, command: sshCommand}
 	built.goJobSlots.Store(int64(goBudget.Jobs))
 	return built, nil
+}
+
+func projectCheckoutRetentionSource(scheduling any) func() *workspace.ProjectCheckoutRetention {
+	source, ok := scheduling.(interface {
+		ProjectCheckoutRetention() *workspace.ProjectCheckoutRetention
+	})
+	if !ok {
+		return nil
+	}
+	return source.ProjectCheckoutRetention
 }
 
 func allowsNativeTrustedRemoteChecks(scheduling any, isolationPolicy func() (isolation.Policy, error)) bool {

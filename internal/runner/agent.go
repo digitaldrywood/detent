@@ -130,40 +130,41 @@ func (f AgentBackendFactoryFunc) NewAgentBackend(cfg config.AgentBackend) (Agent
 type durationLimitContextFactory func(context.Context, time.Duration, error) (context.Context, context.CancelFunc)
 
 type Dependencies struct {
-	ProviderUsage          *ProviderUsage
-	BuildCache             *toolcache.Managed
-	BuildCacheSource       func() *toolcache.Managed
-	ProjectID              string
-	Workflow               config.Workflow
-	Workspace              workspace.Backend
-	WorkspaceFactory       func(config.Config, workspace.Backend) (workspace.Backend, error)
-	AgentBackend           AgentBackend
-	AgentBackends          map[string]AgentBackend
-	AgentBackendFactory    AgentBackendFactory
-	Store                  SessionStore
-	Pricing                budget.PricingTable
-	BudgetChecker          BudgetChecker
-	DispatchEstimator      DispatchEstimator
-	BudgetGuardBuilder     BudgetGuardBuilder
-	RemoteCheckClient      remotecheck.Client
-	Now                    func() time.Time
-	Logger                 *slog.Logger
-	SecurityAuditRoot      string
-	ServiceConnection      serviceapi.Connection
-	AfterRunTimeout        time.Duration
-	FinalizationContext    func(context.Context, time.Duration, error) (context.Context, context.CancelFunc)
-	MaxAgentRSSBytes       uint64
-	RSSPollInterval        time.Duration
-	GoBudget               gobudget.Budget
-	GoTestReceipts         gotestreceipt.Config
-	ProcessRSS             func(context.Context, procgroup.Identity) (uint64, error)
-	WorkerReapGrace        time.Duration
-	ReapWorkerProcess      workerProcessReapFunc
-	ReapWorkspaceProcesses workspaceProcessReapFunc
-	ProcessSource          workspace.ProcessSource
-	sessionLimit           durationLimitContextFactory
-	turnLimit              durationLimitContextFactory
-	lookupEnv              func(string) string
+	ProviderUsage            *ProviderUsage
+	BuildCache               *toolcache.Managed
+	BuildCacheSource         func() *toolcache.Managed
+	ProjectID                string
+	Workflow                 config.Workflow
+	Workspace                workspace.Backend
+	WorkspaceFactory         func(config.Config, workspace.Backend) (workspace.Backend, error)
+	AgentBackend             AgentBackend
+	AgentBackends            map[string]AgentBackend
+	AgentBackendFactory      AgentBackendFactory
+	Store                    SessionStore
+	Pricing                  budget.PricingTable
+	BudgetChecker            BudgetChecker
+	DispatchEstimator        DispatchEstimator
+	BudgetGuardBuilder       BudgetGuardBuilder
+	RemoteCheckClient        remotecheck.Client
+	Now                      func() time.Time
+	Logger                   *slog.Logger
+	SecurityAuditRoot        string
+	ServiceConnection        serviceapi.Connection
+	AfterRunTimeout          time.Duration
+	FinalizationContext      func(context.Context, time.Duration, error) (context.Context, context.CancelFunc)
+	MaxAgentRSSBytes         uint64
+	RSSPollInterval          time.Duration
+	GoBudget                 gobudget.Budget
+	GoTestReceipts           gotestreceipt.Config
+	ProcessRSS               func(context.Context, procgroup.Identity) (uint64, error)
+	WorkerReapGrace          time.Duration
+	ReapWorkerProcess        workerProcessReapFunc
+	ReapWorkspaceProcesses   workspaceProcessReapFunc
+	ProcessSource            workspace.ProcessSource
+	ProjectCheckoutRetention func() *workspace.ProjectCheckoutRetention
+	sessionLimit             durationLimitContextFactory
+	turnLimit                durationLimitContextFactory
+	lookupEnv                func(string) string
 }
 
 type Runner struct {
@@ -211,6 +212,7 @@ type Runner struct {
 	goBudgetMu                sync.RWMutex
 	goBudget                  gobudget.Budget
 	goTestReceipts            gotestreceipt.Config
+	projectCheckoutRetention  func() *workspace.ProjectCheckoutRetention
 }
 
 func NewRunner(deps Dependencies) (*Runner, error) {
@@ -285,33 +287,34 @@ func NewRunner(deps Dependencies) (*Runner, error) {
 	enforcedBudget, enforcedBudgetKnown := enforcedBudgetConfig(deps.Workflow.Config.Budget, budgetChecker)
 
 	return &Runner{
-		buildCache:          deps.BuildCache,
-		buildCacheSource:    deps.BuildCacheSource,
-		providerUsage:       deps.ProviderUsage,
-		projectID:           projectID,
-		workflow:            deps.Workflow,
-		workspace:           deps.Workspace,
-		workspaceFactory:    deps.WorkspaceFactory,
-		agentRuntime:        runtime,
-		agentBackendFactory: deps.AgentBackendFactory,
-		store:               deps.Store,
-		pricing:             deps.Pricing,
-		budgetChecker:       budgetChecker,
-		dispatchEstimator:   dispatchEstimator,
-		budgetGuardBuilder:  deps.BudgetGuardBuilder,
-		remoteCheckClient:   deps.RemoteCheckClient,
-		enforcedBudget:      enforcedBudget,
-		enforcedBudgetKnown: enforcedBudgetKnown,
-		now:                 deps.Now,
-		logger:              deps.Logger,
-		securityAuditRoot:   filepath.Clean(deps.SecurityAuditRoot),
-		serviceConnection:   deps.ServiceConnection,
-		afterRunTimeout:     deps.AfterRunTimeout,
-		finalizationContext: deps.FinalizationContext,
-		maxAgentRSSBytes:    deps.MaxAgentRSSBytes,
-		rssPollInterval:     deps.RSSPollInterval,
-		processRSS:          deps.ProcessRSS,
-		workerReapGrace:     deps.WorkerReapGrace,
+		buildCache:               deps.BuildCache,
+		buildCacheSource:         deps.BuildCacheSource,
+		providerUsage:            deps.ProviderUsage,
+		projectCheckoutRetention: deps.ProjectCheckoutRetention,
+		projectID:                projectID,
+		workflow:                 deps.Workflow,
+		workspace:                deps.Workspace,
+		workspaceFactory:         deps.WorkspaceFactory,
+		agentRuntime:             runtime,
+		agentBackendFactory:      deps.AgentBackendFactory,
+		store:                    deps.Store,
+		pricing:                  deps.Pricing,
+		budgetChecker:            budgetChecker,
+		dispatchEstimator:        dispatchEstimator,
+		budgetGuardBuilder:       deps.BudgetGuardBuilder,
+		remoteCheckClient:        deps.RemoteCheckClient,
+		enforcedBudget:           enforcedBudget,
+		enforcedBudgetKnown:      enforcedBudgetKnown,
+		now:                      deps.Now,
+		logger:                   deps.Logger,
+		securityAuditRoot:        filepath.Clean(deps.SecurityAuditRoot),
+		serviceConnection:        deps.ServiceConnection,
+		afterRunTimeout:          deps.AfterRunTimeout,
+		finalizationContext:      deps.FinalizationContext,
+		maxAgentRSSBytes:         deps.MaxAgentRSSBytes,
+		rssPollInterval:          deps.RSSPollInterval,
+		processRSS:               deps.ProcessRSS,
+		workerReapGrace:          deps.WorkerReapGrace,
 		reapArtifactProcesses: func(ctx context.Context, root, path string, grace time.Duration) (int, error) {
 			return workspace.ReapWorkerArtifactProcesses(workspace.WithProcessSource(ctx, deps.ProcessSource), root, path, grace)
 		},

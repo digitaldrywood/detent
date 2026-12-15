@@ -15,6 +15,7 @@ import (
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 type runnerCheckoutError struct {
@@ -59,6 +60,8 @@ func (b *runnerCheckoutOutput) String() string {
 	return output
 }
 
+type beforeStagingIdentityHookKey struct{}
+
 func prepareRunnerCheckout(ctx context.Context, selected globalconfig.Project, cloneURL string) error {
 	return prepareRunnerCheckoutWithClone(ctx, selected, cloneURL, cloneRunnerRepository)
 }
@@ -85,20 +88,55 @@ func prepareRunnerCheckoutWithClone(ctx context.Context, selected globalconfig.P
 	if err := os.MkdirAll(parent, 0700); err != nil {
 		return fmt.Errorf("create checkout parent: %w", err)
 	}
-	staging, err := os.MkdirTemp(parent, ".runner-checkout-")
+	staging, err := os.MkdirTemp(parent, workspace.CheckoutStagingPrefix)
 	if err != nil {
 		return err
 	}
-	defer func() { resultErr = errors.Join(resultErr, os.RemoveAll(staging)) }()
-	if err := clone(ctx, cloneURL, staging); err != nil {
+	expectedStagingID := workspace.CheckoutPayloadIdentity(staging)
+	if expectedStagingID == "" {
+		return fmt.Errorf("resolve checkout staging wrapper filesystem identity: %s", staging)
+	}
+	checkoutTarget := filepath.Join(staging, "checkout")
+	releaseActive := workspace.TrackActiveCheckoutPath(staging, checkoutTarget, selected.Workdir)
+	defer releaseActive()
+	var expectedPayloadID string
+	defer func() {
+		resultErr = errors.Join(resultErr, workspace.CleanupCheckoutStagingWithIdentity(staging, expectedStagingID, expectedPayloadID))
+	}()
+	repository, _ := doctorGitHubRepositoryFromRemoteURL(cloneURL)
+	if err := os.Mkdir(checkoutTarget, 0o700); err != nil {
+		return fmt.Errorf("create checkout staging target: %w", err)
+	}
+	expectedPayloadID = workspace.CheckoutPayloadIdentity(checkoutTarget)
+	if expectedPayloadID == "" {
+		return fmt.Errorf("resolve checkout staging filesystem identity: %s", checkoutTarget)
+	}
+	if hook, ok := ctx.Value(beforeStagingIdentityHookKey{}).(func(string) error); ok && hook != nil {
+		if err := hook(checkoutTarget); err != nil {
+			return err
+		}
+	}
+	if err := workspace.WriteCheckoutStagingIdentityForWrapper(staging, expectedStagingID, selected.Workdir, selected.ID, repository, expectedPayloadID); err != nil {
 		return err
+	}
+	if err := clone(ctx, cloneURL, checkoutTarget); err != nil {
+		return err
+	}
+	if err := workspace.WriteCheckoutIdentityForPayload(ctx, checkoutTarget, selected.Workdir, selected.ID, repository, expectedPayloadID); err != nil {
+		return err
+	}
+	if workspace.CheckoutPayloadIdentity(checkoutTarget) != expectedPayloadID {
+		return errors.New("checkout staging payload identity changed before publication")
 	}
 	if empty {
 		if err := os.Remove(selected.Workdir); err != nil {
 			return fmt.Errorf("checkout path is no longer empty: %w", err)
 		}
 	}
-	if err := os.Rename(staging, selected.Workdir); err != nil {
+	if workspace.CheckoutPayloadIdentity(checkoutTarget) != expectedPayloadID {
+		return errors.New("checkout staging payload identity changed before publication")
+	}
+	if err := os.Rename(checkoutTarget, selected.Workdir); err != nil {
 		return fmt.Errorf("install project checkout without overwriting existing files: %w", err)
 	}
 	return tightenPrivateDetentTree(filepath.Join(selected.Workdir, ".detent"), "")

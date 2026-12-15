@@ -200,12 +200,13 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 		}
 	}
 	scheduler, err = hubclient.NewScheduler(client, hubclient.SchedulerConfig{
-		HubProcessReceipts:    setupOptions.hubProcessReceipts,
-		ReleasedStopped:       releasedStopped,
-		RetireReleasedScratch: setupOptions.retireReleasedScratch,
-		PrepareProject:        prepareProject,
-		RefreshProjects:       projects.refresh,
-		RunnerSetupDeclared:   projects.runnerSetupDeclared,
+		HubProcessReceipts:       setupOptions.hubProcessReceipts,
+		ReleasedStopped:          releasedStopped,
+		RetireReleasedScratch:    setupOptions.retireReleasedScratch,
+		PrepareProject:           prepareProject,
+		RefreshProjects:          projects.refresh,
+		ProjectCheckoutRetention: func() *workspace.ProjectCheckoutRetention { return projects.checkoutRetentionScope(scheduler) },
+		RunnerSetupDeclared:      projects.runnerSetupDeclared,
 		Skills: func(name string) []skills.ProviderSkill {
 			projects.mu.Lock()
 			projects.syncRuntimeLocked()
@@ -318,6 +319,7 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 			return view
 		}
 		view = setupOptions.applyProjectConfiguration(ctx, local, *desired)
+		projects.invalidateRetentionMembership()
 		if !view.Applied && view.Constraint != "" {
 			if previous := client.CurrentProjectConfiguration(tracker.ProjectID(id)); previous != nil && view.EffectivePolicy != nil && previous.EffectivePolicy != nil && view.EffectivePolicy.ID == previous.EffectivePolicy.ID && view.Registered == previous.Registered && view.RuntimeRegistered == previous.Registered && view.Paused == previous.Paused && view.Draining == previous.Draining && view.AllowLocalBinding == previous.AllowLocalBinding {
 				view.ConfigRevision = previous.ConfigRevision

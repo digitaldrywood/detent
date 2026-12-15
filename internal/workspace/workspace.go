@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/workspace/hookproc"
@@ -91,7 +92,8 @@ var sourceOperationLocks = struct {
 }{bySource: make(map[string]*sourceOperationLock)}
 
 type sourceOperationLock struct {
-	permit chan struct{}
+	permit  chan struct{}
+	waiters atomic.Int32
 }
 
 type Backend interface {
@@ -599,6 +601,15 @@ func sourceOperationLockFor(sourceRoot string) *sourceOperationLock {
 
 func (l *sourceOperationLock) acquire(ctx context.Context) (func(), error) {
 	select {
+	case <-l.permit:
+		return func() {
+			l.permit <- struct{}{}
+		}, nil
+	default:
+	}
+	l.waiters.Add(1)
+	defer l.waiters.Add(-1)
+	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-l.permit:
@@ -625,6 +636,18 @@ func AcquireGitCommonDirLock(ctx context.Context, dir string) (func(), error) {
 		return nil, fmt.Errorf("source git common dir: %w", err)
 	}
 	return sourceOperationLockFor(commonDir).acquire(ctx)
+}
+
+func AcquireSourceCommonDirLock(ctx context.Context, dir string) (string, func(), error) {
+	commonDir, err := gitCommonDirWithinRoot(ctx, dir)
+	if err != nil {
+		return "", nil, fmt.Errorf("source git common dir: %w", err)
+	}
+	release, err := sourceOperationLockFor(commonDir).acquire(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	return commonDir, release, nil
 }
 
 func AcquireGitCommonDirLockForPath(ctx context.Context, commonDir string) (func(), error) {

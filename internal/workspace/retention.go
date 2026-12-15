@@ -19,13 +19,14 @@ const maxAttemptRetentionScans = 32
 // RetentionRequest supplies authoritative tracker and process ownership evidence.
 // Missing or failed evidence never authorizes deleting a workspace or scratch.
 type RetentionRequest struct {
-	Now          time.Time
-	Organization string
-	Project      string
-	Active       []Issue
-	ActivePaths  []string
-	Completed    func(context.Context, []Issue) (map[string]time.Time, error)
-	ScratchState func(context.Context, string) (registered, terminal bool, err error)
+	Now              time.Time
+	Organization     string
+	Project          string
+	Active           []Issue
+	ActivePaths      []string
+	Completed        func(context.Context, []Issue) (map[string]time.Time, error)
+	ScratchState     func(context.Context, string) (registered, terminal bool, err error)
+	ProjectCheckouts *ProjectCheckoutRetention
 }
 
 type RemovalTotal struct {
@@ -42,6 +43,9 @@ type RetentionTotals struct {
 	Attempts   RemovalTotal `json:"attempts"`
 	Ownership  RemovalTotal `json:"ownership"`
 	Landing    RemovalTotal `json:"landing"`
+	Clones     RemovalTotal `json:"clones,omitempty"`
+	Staging    RemovalTotal `json:"staging,omitempty"`
+	Scanned    int          `json:"scanned,omitempty"`
 }
 
 type RetentionSweeper interface {
@@ -281,6 +285,9 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 		)
 	}
 	recordError(l.sweepLanding(ctx, root, request, attemptScoped, activeAttemptScopes, &totals.Landing))
+	if request.ProjectCheckouts != nil {
+		recordError(sweepProjectCheckouts(ctx, *request.ProjectCheckouts, l.scanWorkspacePaths, &totals.Clones, &totals.Staging, &totals.Scanned))
+	}
 	recordError(l.maintainSourceRepo(ctx, request.Now))
 	l.logger.Info("workspace retention sweep", "workdir", l.root, "totals", totals, "errors", len(failures))
 	return totals, errors.Join(failures...)
