@@ -368,10 +368,13 @@ func (s *Service) planWorkItemRecord(ctx context.Context, scope hubscope.NativeS
 		if err := hubrecords.RequireNativeEdit(plan.Issue, request.ExpectedRevision); err != nil {
 			return plan, err
 		}
-		if scope.Credential.HostedRole == "reporter" && (request.Type != nil || request.Priority.Present() || request.Labels != nil || request.Assignees != nil) {
+		if scope.Credential.HostedRole == "reporter" && (request.Type != nil || request.Priority.Present() || request.Labels != nil || len(request.AddLabels) > 0 || len(request.RemoveLabels) > 0 || request.Assignees != nil) {
 			return plan, operatortool.ErrAccessDenied
 		}
-		if request.Type == nil && request.Title == nil && request.Body == nil && !request.Priority.Present() && request.Labels == nil && request.Assignees == nil {
+		if request.Labels != nil && (len(request.AddLabels) > 0 || len(request.RemoveLabels) > 0) {
+			return plan, hubapi.NativePublicInvalid("labels cannot be combined with add_labels or remove_labels")
+		}
+		if request.Type == nil && request.Title == nil && request.Body == nil && !request.Priority.Present() && request.Labels == nil && len(request.AddLabels) == 0 && len(request.RemoveLabels) == 0 && request.Assignees == nil {
 			return plan, hubapi.NativePublicInvalid("At least one field must be supplied")
 		}
 		if request.Type != nil {
@@ -436,6 +439,28 @@ func (s *Service) planWorkItemRecord(ctx context.Context, scope hubscope.NativeS
 			}
 			if !slices.Equal(plan.Issue.Labels, *request.Labels) {
 				plan.Issue.Labels = *request.Labels
+				plan.Fields = append(plan.Fields, "labels")
+			}
+		} else if len(request.AddLabels) > 0 || len(request.RemoveLabels) > 0 {
+			if err := requireUnreservedLabels(ctx, request.AddLabels); err != nil {
+				return plan, err
+			}
+			if err := requireUnreservedLabels(ctx, request.RemoveLabels); err != nil {
+				return plan, err
+			}
+			merged := slices.Clone(plan.Issue.Labels)
+			if len(request.RemoveLabels) > 0 {
+				merged = slices.DeleteFunc(merged, func(label string) bool {
+					return slices.Contains(request.RemoveLabels, label)
+				})
+			}
+			for _, label := range request.AddLabels {
+				if !slices.Contains(merged, label) {
+					merged = append(merged, label)
+				}
+			}
+			if !slices.Equal(plan.Issue.Labels, merged) {
+				plan.Issue.Labels = merged
 				plan.Fields = append(plan.Fields, "labels")
 			}
 		}

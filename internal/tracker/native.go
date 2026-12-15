@@ -410,6 +410,8 @@ type UpdateIssue struct {
 	Body             *string       `json:"body,omitempty"`
 	Priority         PriorityPatch `json:"priority,omitzero"`
 	Labels           *[]string     `json:"labels,omitempty"`
+	AddLabels        []string      `json:"add_labels,omitempty"`
+	RemoveLabels     []string      `json:"remove_labels,omitempty"`
 	Assignees        *[]string     `json:"assignees,omitempty"`
 }
 

@@ -48,6 +48,8 @@ func TestCatalogDecoderContract(t *testing.T) {
 		RecentActivity:   reflect.TypeFor[recentActivityArguments](),
 		ExplainItem:      reflect.TypeFor[explainItemArguments](),
 		MoveItem:         reflect.TypeFor[MoveItemArguments](),
+		BulkMoveItems:    reflect.TypeFor[BulkMoveItemsArguments](),
+		BulkEditItems:    reflect.TypeFor[BulkEditItemsArguments](),
 		SetPriority:      reflect.TypeFor[SetPriorityArguments](),
 		FileIssue:        reflect.TypeFor[FileIssueArguments](),
 		UploadAttachment: reflect.TypeFor[AttachmentArguments](),

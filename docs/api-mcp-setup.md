@@ -585,6 +585,25 @@ confirmations without confirming changed sections. Comment and filing MCP
 limits remain 32 KiB. See [native collaboration](hub-api.md#native-collaboration-protocol)
 for the application request contract.
 
+For batch backlog triage and updates, `bulk_move_items` and `bulk_edit_items`
+accept a bounded `items` array of 1 to 50 items within the same 64 KiB MCP
+argument limit (empty or oversized batches return `invalid_request` with zero
+mutations). `bulk_move_items` supports optional top-level `target_state` and
+`reason_detail` defaults overridable per item alongside per-item `identifier`,
+`expected_revision`, and optional `workflow_label`. `bulk_edit_items` accepts
+per-item `identifier`, `expected_revision`, and any subset of `labels`
+(full replacement) or `add_labels`/`remove_labels` (incremental label changes;
+cannot be combined with `labels`), `priority`, `assignees`, `type`, `title`, or
+`body`. Each item runs in its own short PostgreSQL write transaction through
+the same authorization, workflow-transition, revision-check, and audit path as
+`move_item` and `edit_item`, returning per-item results (`identifier`,
+`status: "ok" | "error"`, updated `revision`/`state`, or structured error
+`code`/`message`) plus aggregate `succeeded_count` and `failed_count`. The
+top-level `request_id` is derived deterministically per item so replaying the
+same batch request is safe and idempotent without duplicating comments,
+transitions, or audit events. Reporters cannot call `bulk_move_items` or
+`bulk_edit_items`.
+
 Native `file_issue` also accepts an optional `report_context` object with `url` (at most 2048 bytes) and `app_build`, `browser`, `os`, `viewport` and `captured_at` (at most 256 bytes each), all single-line strings. Unknown keys, oversized or non-string values are refused with `invalid_request`, and the refusal never repeats the submitted values. `work_item` returns the stored context; list and board reads omit it. A Reporter bug whose `report_context` carries `browser` and `app_build` satisfies the template's Environment section. Upload network HAR exports (`.har`) with `detent attach` or the REST attachment upload API, because `upload_attachment` accepts only about 44 KB; use `upload_attachment` for small console log exports (`.log`). Read either back with `read_attachment`.
 
 Acceptance validators inspect attachments through `read_attachment`, reading
