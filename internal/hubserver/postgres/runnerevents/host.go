@@ -51,6 +51,7 @@ type Host interface {
 	SetArchiveCounterLocked(locked bool)
 	SetArchiveBillingPresent(present bool)
 	QueueBoardDeltas(batch *pgx.Batch) (bool, func(context.Context) error)
+	MarkRunnerOccupiedSlots(runnerID string)
 
 	Writer() tenantstore.Writer
 	Sessions() runnersession.Writer

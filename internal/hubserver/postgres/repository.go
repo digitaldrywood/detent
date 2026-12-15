@@ -20,6 +20,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/projectreads"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerfleet"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -219,6 +220,11 @@ func (r *Repository) begin(ctx context.Context, organization tracker.Organizatio
 		if err := owner.flushBoardDeltas(ctx); err != nil {
 			return err
 		}
+		runnerWrote, err := owner.flushRunnerDeltas(ctx)
+		if err != nil {
+			return err
+		}
+		hasDelivery = hasDelivery || runnerWrote
 	}
 	finishCommit := transactionSpan(ctx, "pg_commit")
 	started := time.Now()
@@ -262,6 +268,7 @@ type projectAccessKey struct {
 
 type session struct {
 	boardDeltas             []boardAppend
+	runnerChanges           runnerfleet.ChangeTracker
 	flushesBoardDeltas      bool
 	archiveAccountingLocked bool
 	archiveBillingPresent   bool

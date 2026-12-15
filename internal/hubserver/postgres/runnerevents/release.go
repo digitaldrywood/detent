@@ -69,14 +69,20 @@ func (q releaseQueue) QueryRow(_ context.Context, sql string, args ...any) pgx.R
 func (r releaseRow) Scan(_ ...any) error {
 	r.query.QueryRow(func(row pgx.Row) error {
 		var lease pgquery.Lease
-		var applied bool
-		if err := row.Scan(&lease.OrganizationID, &lease.LeaseID, &lease.FencingToken, &lease.IssueID, &lease.MachineID, &lease.SessionID, &lease.WorkItemRevision, &lease.LandingCapacity, &lease.AcquiredAt, &lease.RenewedAt, &lease.ExpiresAt, &lease.ReleasedAt, &lease.ReleaseReason, &lease.ProjectID, &lease.RunnerID, &lease.IsolationTier, &applied); err != nil {
+		var applied, wasExpired bool
+		var prevLandingCapacity int64
+		if err := row.Scan(&lease.OrganizationID, &lease.LeaseID, &lease.FencingToken, &lease.IssueID, &lease.MachineID, &lease.SessionID, &lease.WorkItemRevision, &lease.LandingCapacity, &lease.AcquiredAt, &lease.RenewedAt, &lease.ExpiresAt, &lease.ReleasedAt, &lease.ReleaseReason, &lease.ProjectID, &lease.RunnerID, &lease.IsolationTier, &applied, &wasExpired, &prevLandingCapacity); err != nil {
 			return err
 		}
 		if !applied {
 			return tracker.ErrStaleFencingToken
 		}
 		r.facts.lease = runFact[pgquery.Lease]{value: lease}
+		if lease.RunnerID != nil && *lease.RunnerID != "" {
+			r.facts.host.MarkRunnerOccupiedSlots(*lease.RunnerID)
+		} else if r.facts.owner != "" {
+			r.facts.host.MarkRunnerOccupiedSlots(r.facts.owner)
+		}
 		return nil
 	})
 	return nil

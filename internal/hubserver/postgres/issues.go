@@ -172,6 +172,9 @@ func (s *session) updateWorkItem(ctx context.Context, record corestore.WorkItem,
 			return corestore.WorkItem{}, err
 		}
 	}
+	if err := s.activeRunnerChangeTracker().MarkIssueWorkflowStateChange(ctx, s.transactionHandle(), previous.WorkflowStateName, current.WorkflowStateName, current.ID, s.changeClock()); err != nil {
+		return corestore.WorkItem{}, err
+	}
 	return current, nil
 }
 

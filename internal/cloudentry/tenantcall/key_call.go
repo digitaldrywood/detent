@@ -87,6 +87,17 @@ func ValidateWaitAccessClaims(delivered, refreshed cloudassert.Claims, args map[
 	if refreshed.Key == nil || !apikey.HasScope([]string{string(refreshed.Key.Permission)}, apikey.ScopeRead) {
 		return &apikey.Refusal{Code: "key_permission_denied", Message: "The key permission does not allow this call"}
 	}
+	if rawRunners, hasRunners := args["runner_ids"]; hasRunners && len(rawRunners) > 0 && string(rawRunners) != "null" {
+		if !apikey.HasScope([]string{string(refreshed.Key.Permission)}, apikey.ScopeAdmin) {
+			return &apikey.Refusal{Code: "key_permission_denied", Message: "The key permission does not allow this call"}
+		}
+		if refreshed.Key.Access != "all" || len(refreshed.Key.BlockedProjects) > 0 {
+			return &apikey.Refusal{Code: "key_project_denied", Message: "The runner fleet is outside this key's access context"}
+		}
+		if refreshed.Role != "owner" && refreshed.Role != "admin" && refreshed.Role != "member" {
+			return &apikey.Refusal{Code: "role_denied", Message: "The current organization role does not allow this call"}
+		}
+	}
 	var projectID string
 	if rawProject, ok := args["project_id"]; ok {
 		if err := json.Unmarshal(rawProject, &projectID); err != nil {

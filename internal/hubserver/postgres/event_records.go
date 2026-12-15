@@ -830,6 +830,11 @@ func (s *session) UpdateChange(ctx context.Context, record eventstore.Change) (e
 	if err := s.advanceLinkedIssueActivity(ctx, row.ProjectID, row.ID, row.UpdatedAt); err != nil {
 		return eventstore.Change{}, err
 	}
+	if row.CurrentVersionID != nil {
+		if err := s.activeRunnerChangeTracker().MarkChangeLandingLeaseRunners(ctx, s.transactionHandle(), row.ProjectID, row.ID, s.changeClock()); err != nil {
+			return eventstore.Change{}, err
+		}
+	}
 	return eventstore.Change(row), nil
 }
 
@@ -986,7 +991,10 @@ func (s *session) LinkIssue(ctx context.Context, record eventstore.Link) error {
 		return mapError(ctx, err)
 	}
 	_, err = s.queries.RecordInsertLink(ctx, pgquery.RecordInsertLinkParams{OrganizationID: s.organization, ProjectID: record.ProjectID, WorkItemID: record.WorkItemID, ChangeID: record.ChangeID})
-	return mapError(ctx, err)
+	if err != nil {
+		return mapError(ctx, err)
+	}
+	return s.activeRunnerChangeTracker().MarkWorkItemLandingLeaseRunner(ctx, s.transactionHandle(), record.ProjectID, record.WorkItemID, s.changeClock())
 }
 
 func (s *session) Receipt(ctx context.Context, actor, operation, key string) (eventstore.Receipt, error) {

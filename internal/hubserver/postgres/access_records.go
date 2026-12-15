@@ -473,7 +473,11 @@ func (s *session) ScopeAccessCredentialToNative(ctx context.Context, id string, 
 }
 
 func (s *session) RevokeAccessCredential(ctx context.Context, id string, at time.Time) error {
-	return accessrecords.RevokeAccessCredential(ctx, s.transactionHandle(), id, at)
+	if err := accessrecords.RevokeAccessCredential(ctx, s.transactionHandle(), id, at); err != nil {
+		return err
+	}
+	s.activeRunnerChangeTracker().MarkTokenRunner(ctx, s.transactionHandle(), id)
+	return nil
 }
 
 func (s *session) RevokeAccessSession(ctx context.Context, hash string, at time.Time) error {
