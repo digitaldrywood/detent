@@ -70,3 +70,46 @@ func TestLocalChecksWorkReady(t *testing.T) {
 		})
 	}
 }
+
+func TestSigningKeyOwnershipValidateHost(t *testing.T) {
+	t.Parallel()
+	base := SigningKeyOwnership{
+		GitHubAccount: "octocat",
+		GitHubKeyID:   42,
+		Fingerprint:   "SHA256:abc123",
+		State:         "active",
+	}
+	for _, tt := range []struct {
+		name  string
+		host  string
+		valid bool
+	}{
+		{"github.com", "github.com", true},
+		{"enterprise host", "ghe.example-corp.test", true},
+		{"localhost", "localhost", true},
+		{"ipv4 literal", "127.0.0.1", true},
+		{"empty", "", false},
+		{"path injection", "evil.example/api", false},
+		{"userinfo injection", "user@evil.example", false},
+		{"port injection", "github.com:8443", false},
+		{"query injection", "github.com?x=1", false},
+		{"fragment injection", "github.com#frag", false},
+		{"shell semicolon", "github.com;id", false},
+		{"shell subshell", "$(whoami).example", false},
+		{"shell backtick", "`id`.example", false},
+		{"leading hyphen", "-bad.example", false},
+		{"trailing hyphen", "bad-.example", false},
+		{"empty label", "a..b.example", false},
+		{"leading dot", ".github.com", false},
+		{"trailing dot", "github.com.", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			own := base
+			own.GitHubHost = tt.host
+			if err := own.Validate(); (err == nil) != tt.valid {
+				t.Fatalf("Validate(%q) = %v, want valid=%t", tt.host, err, tt.valid)
+			}
+		})
+	}
+}

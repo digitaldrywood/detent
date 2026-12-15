@@ -300,7 +300,9 @@ type LocalGitOptions struct {
 type LocalGit struct {
 	cleanupInventory *cleanupInventoryScanner
 
+	commitsMu                    sync.RWMutex
 	commits                      commitPolicy
+	fallbackIdentity             CommitIdentity
 	uses                         *workspaceUses
 	hookWithTimeout              func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	root                         string
@@ -441,7 +443,10 @@ func ReconfigureBackend(current Backend, kind string, opts LocalGitOptions) (Bac
 func ReconfigureBackendContext(ctx context.Context, current Backend, kind string, opts LocalGitOptions) (Backend, error) {
 	var policy *commitPolicy
 	if previous, ok := current.(*LocalGit); ok {
-		policy = &previous.commits
+		previous.commitsMu.RLock()
+		copied := previous.commits
+		previous.commitsMu.RUnlock()
+		policy = &copied
 	}
 	backend, err := newBackendContext(ctx, kind, opts, policy)
 	if err != nil {
@@ -523,6 +528,7 @@ func newLocalGitContext(ctx context.Context, opts LocalGitOptions, policy *commi
 		cleanupInventory:   &cleanupInventoryScanner{},
 		createMu:           &sync.Mutex{},
 		commits:            commits,
+		fallbackIdentity:   opts.CommitIdentity,
 		root:               root,
 		sourceRoot:         sourceRoot,
 		autoBranch:         opts.AutoBranch,

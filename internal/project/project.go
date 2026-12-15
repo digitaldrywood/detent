@@ -31,6 +31,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/toolcache"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 var (
@@ -388,6 +389,16 @@ func (p *Project) RunnerProblems() []runnerauth.Problem {
 	p.mu.Lock()
 	value := p.runner
 	p.mu.Unlock()
+	if committed, ok := value.(interface {
+		CommitReport() workspace.CommitReport
+		ReloadCommitPolicyIfIdle(context.Context) (workspace.CommitReport, bool, error)
+	}); ok && committed.CommitReport().Signing == "unsigned" {
+		reloadCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if _, _, err := committed.ReloadCommitPolicyIfIdle(reloadCtx); err != nil && p.logger != nil {
+			p.logger.Warn("reload commit policy while idle", "project_id", p.id, "error", err)
+		}
+		cancel()
+	}
 	if reporter, ok := value.(interface{ Problems() []runnerauth.Problem }); ok {
 		return reporter.Problems()
 	}

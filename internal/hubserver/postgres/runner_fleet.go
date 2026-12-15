@@ -561,7 +561,7 @@ func (s *session) ReplaceRunnerBackendIsolation(ctx context.Context, runnerID st
 }
 
 func (s *session) RunnerSpriteMembershipByEnrollment(ctx context.Context, enrollmentID string) (runnerstore.SpriteMembership, error) {
-	return runnerfleet.RunnerSpriteMembershipByEnrollment(ctx, s.transactionHandle(), enrollmentID)
+	return runnerfleet.RunnerSpriteMembershipByEnrollment(ctx, s.transactionHandle(), s.readOnly, enrollmentID)
 }
 
 func (s *session) CreateRunnerSpriteMembership(ctx context.Context, row runnerstore.SpriteMembership) error {

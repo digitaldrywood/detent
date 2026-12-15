@@ -95,6 +95,7 @@ type spriteForkCall struct {
 
 type spritePoolProvider struct {
 	mu               sync.Mutex
+	now              time.Time
 	f                hubfixture.Native
 	token            string
 	tokens           []string
@@ -105,6 +106,7 @@ type spritePoolProvider struct {
 	created, deleted []string
 	createCalls      []spriteCreateCall
 	forkCalls        []spriteForkCall
+	checkpointsBy    map[string]string
 	scripts          []string
 	runners          []runnerauth.Redemption
 	manual           []hubfixture.Runner
@@ -113,6 +115,18 @@ type spritePoolProvider struct {
 	deleteStarted    chan struct{}
 	releaseDelete    chan struct{}
 	stage            func(string)
+}
+
+func (p *spritePoolProvider) clock() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.now
+}
+
+func (p *spritePoolProvider) advanceClock(d time.Duration) {
+	p.mu.Lock()
+	p.now = p.now.Add(d)
+	p.mu.Unlock()
 }
 
 func (p *spritePoolProvider) scriptToken(script string) string {
@@ -182,8 +196,16 @@ func newSpritePoolFixture(t *testing.T, failure string) (hubfixture.Native, hubs
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
+			spriteName := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/sprites/"), "/checkpoints")
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `[{"id":"v1","create_time":"2026-12-01T10:00:00Z"},{"id":"v2","create_time":"2026-12-02T10:00:00Z"}]`)
+			provider.mu.Lock()
+			custom := provider.checkpointsBy[spriteName]
+			provider.mu.Unlock()
+			if custom != "" {
+				_, _ = io.WriteString(w, custom)
+				return
+			}
+			_, _ = io.WriteString(w, `[{"id":"v1","comment":"base template","create_time":"2026-12-01T10:00:00Z"},{"id":"cp-ready-v1","comment":"golden template","create_time":"2026-12-01T12:00:00Z"},{"id":"v2","comment":"base template","create_time":"2026-12-02T10:00:00Z"},{"id":"cp-unlabelled","comment":"","create_time":"2026-12-03T10:00:00Z"},{"id":"cp-recovery","comment":"detent runner bootstrap v0.173.2 (recovery only)","create_time":"2026-12-04T10:00:00Z"},{"id":"cp-toolchain","comment":"toolchain update","create_time":"2026-12-05T10:00:00Z"},{"id":"cp-post-signing-template","comment":"base template","create_time":"2026-12-06T10:00:00Z"}]`)
 			return
 		}
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/fork") {
@@ -261,6 +283,13 @@ func newSpritePoolFixture(t *testing.T, failure string) (hubfixture.Native, hubs
 			w.WriteHeader(http.StatusOK)
 			return
 		}
+		provider.mu.Lock()
+		execFail := provider.fail == "exec-unreachable"
+		provider.mu.Unlock()
+		if execFail {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			t.Error(err)
@@ -283,7 +312,16 @@ func newSpritePoolFixture(t *testing.T, failure string) (hubfixture.Native, hubs
 		}
 		provider.mu.Lock()
 		provider.scripts = append(provider.scripts, string(script))
+		failMode := provider.fail
 		provider.mu.Unlock()
+		if strings.Contains(string(script), "cleanup-signing") {
+			if failMode == "cleanup-exec-fail" {
+				_ = conn.Write(r.Context(), websocket.MessageBinary, []byte{3, 1})
+				return
+			}
+			_ = conn.Write(r.Context(), websocket.MessageBinary, []byte{3, 0})
+			return
+		}
 		token := provider.scriptToken(string(script))
 		if token == "" || strings.Contains(r.URL.RawQuery, token) {
 			t.Error("fresh enrollment must travel only through stdin")
@@ -370,9 +408,10 @@ func newSpritePoolFixture(t *testing.T, failure string) (hubfixture.Native, hubs
 		return token, err
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
+	provider.now = now
 	keys := hubfixture.SecretKeys(t)
 	h := hubfixture.OpenDeps(t, hubfixture.Config{
-		Clock: func() time.Time { return now },
+		Clock: provider.clock,
 	}, hubdeps.Deps{GenerateToken: generateToken})
 	f := hubfixture.NewNative(t, h, h.Primary, "Example sprite pool")
 	scope := placementFixtureScope(t, f)

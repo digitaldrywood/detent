@@ -174,6 +174,7 @@ type Runner struct {
 	buildCacheSource          func() *toolcache.Managed
 	sleepInhibitor            func(context.Context, func()) (func(), error)
 	sleepFailures             int
+	onCommitPolicyReload      func(workspace.CommitReport)
 	mu                        sync.RWMutex
 	promptHistory             map[string]sessionPrompt
 	projectID                 string
