@@ -287,7 +287,7 @@ func (s *Service) storeAttachment(c echo.Context, organization Organization, pri
 	}
 	unlock := s.attachmentLocks.lockNamespace(organization.ID, attachmentNamespaceAttachments, false)
 	defer unlock()
-	current, err := s.readyOrganization(c.Request().Context(), organization.ID)
+	current, err := s.readyOrganizationFresh(c.Request().Context(), organization.ID)
 	if err != nil || current.Generation != organization.Generation {
 		return attachmentNotFound(c)
 	}

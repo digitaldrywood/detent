@@ -12,7 +12,7 @@ func (s *Service) tenantContent(ctx context.Context, organization Organization, 
 		return nil, attachment.ErrInvalid
 	}
 	unlock := s.attachmentLocks.lockNamespace(organization.ID, attachmentNamespaceBlobs, request.Delete)
-	current, err := s.readyOrganization(ctx, organization.ID)
+	current, err := s.readyOrganizationFresh(ctx, organization.ID)
 	if err != nil || current.Generation != organization.Generation {
 		unlock()
 		return nil, attachment.ErrInvalid

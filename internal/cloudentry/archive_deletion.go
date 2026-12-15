@@ -110,7 +110,7 @@ func (s *Service) archiveDeletionReceipt(c echo.Context) (resultErr error) {
 		}
 		return readableNotFound(c)
 	}
-	organization, err := s.registry.Organization(ctx, c.Param("organization"))
+	organization, err := s.registry.OrganizationFresh(ctx, c.Param("organization"))
 	if err != nil {
 		if entryAuthStatus(err, http.StatusNotFound) == http.StatusServiceUnavailable {
 			return c.NoContent(http.StatusServiceUnavailable)

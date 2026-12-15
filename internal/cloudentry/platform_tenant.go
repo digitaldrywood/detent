@@ -160,7 +160,7 @@ func (s *Service) platformOrganizationJSON(c echo.Context) (resultErr error) {
 	}
 	ctx := c.Request().Context()
 	id := c.Param("organization")
-	organization, err := s.registry.Organization(ctx, id)
+	organization, err := s.registry.OrganizationFresh(ctx, id)
 	if errors.Is(err, ErrOrganizationNotFound) || err == nil && organization.State == "deleted" {
 		return c.JSON(http.StatusNotFound, map[string]string{"code": "not_found", "message": "That tenant is not registered"})
 	}
@@ -256,7 +256,7 @@ func (s *Service) resumePlatformProvisioning(c echo.Context) error {
 	if !s.csrfValid(c, session, "") {
 		return c.JSON(http.StatusForbidden, map[string]string{"code": "csrf_invalid", "message": "Reload the page and try again"})
 	}
-	organization, err := s.registry.Organization(ctx, c.Param("organization"))
+	organization, err := s.registry.OrganizationFresh(ctx, c.Param("organization"))
 	if errors.Is(err, ErrOrganizationNotFound) {
 		return c.JSON(http.StatusNotFound, map[string]string{"code": "not_found", "message": "That tenant is not registered"})
 	}

@@ -230,7 +230,7 @@ func (s *Service) provision(ctx context.Context, organization Organization) {
 		if step == "publish" {
 			organization.State = "ready"
 		}
-		if _, err := s.registry.store.db.ExecContext(ctx, "UPDATE platform.organizations SET state = $1, provider_id = $2, step = $3, attempts = 0, next_attempt_at = NULL, error_code = '', error_detail = '', updated_at = $4 WHERE id = $5",
+		if _, err := s.registry.store.db.ExecOrganizationMutation(ctx, organization.ID, "UPDATE platform.organizations SET state = $1, provider_id = $2, step = $3, attempts = 0, next_attempt_at = NULL, error_code = '', error_detail = '', updated_at = $4 WHERE id = $5",
 			organization.State, organization.ProviderID, step, formatTime(s.config.Now()), organization.ID); err != nil {
 			return
 		}
@@ -254,7 +254,7 @@ func (s *Service) recordFailure(ctx context.Context, organization Organization, 
 	}
 	detail := failureDetail(cause)
 	s.config.Logger.Warn("organization provisioning step failed", "organization", organization.ID, "step", step, "attempt", attempts, "retry_limit", s.config.Allocation.RetryLimit, "state", state, "detail", detail)
-	if _, err := s.registry.store.db.ExecContext(ctx, "UPDATE platform.organizations SET state = $1, attempts = $2, next_attempt_at = NULLIF($3, '')::timestamptz, error_code = $4, error_detail = $5, updated_at = $6 WHERE id = $7",
+	if _, err := s.registry.store.db.ExecOrganizationMutation(ctx, organization.ID, "UPDATE platform.organizations SET state = $1, attempts = $2, next_attempt_at = NULLIF($3, '')::timestamptz, error_code = $4, error_detail = $5, updated_at = $6 WHERE id = $7",
 		state, attempts, next, code, detail, formatTime(s.config.Now()), organization.ID); err != nil {
 		s.config.Logger.Warn("organization provisioning state could not be recorded", "organization", organization.ID)
 	}
@@ -525,7 +525,7 @@ func (s *Service) recordIntent(ctx context.Context, session accountSession, key,
 	}
 	id := "org_" + random[:20]
 	now := formatTime(s.config.Now())
-	if _, err := tx.ExecContext(ctx, "INSERT INTO platform.organizations(id,provider_id,name,state,endpoint,generation,managed,creator_subject,creator_email,checkout_price,created_at,updated_at) VALUES ($1,'',$2,'requested',$3,1,true,$4,$5,$6,$7,$8)",
+	if _, err := tx.ExecOrganizationMutation(ctx, id, "INSERT INTO platform.organizations(id,provider_id,name,state,endpoint,generation,managed,creator_subject,creator_email,checkout_price,created_at,updated_at) VALUES ($1,'',$2,'requested',$3,1,true,$4,$5,$6,$7,$8)",
 		id, name, "unix:"+filepath.Join(s.config.Allocation.SocketRoot, id+".sock"), session.Subject, strings.ToLower(session.Email), price, now, now); err != nil {
 		return "", err
 	}
@@ -561,7 +561,7 @@ func (s *Service) creatorOrganizationFor(ctx context.Context, session accountSes
 	if s.config.Allocation == nil {
 		return Organization{}, operatoradmin.ErrUnavailable
 	}
-	organization, err := s.registry.Organization(ctx, id)
+	organization, err := s.registry.OrganizationFresh(ctx, id)
 	if err != nil {
 		return Organization{}, err
 	}
@@ -609,11 +609,11 @@ func (s *Service) resumeOrganization(ctx context.Context, organization Organizat
 	if organization.Step == "" {
 		state = "requested"
 	}
-	if _, err := s.registry.store.db.ExecContext(ctx, "UPDATE platform.organizations SET state = $1, attempts = 0, next_attempt_at = NULL, error_code = '', error_detail = '', updated_at = $2 WHERE id = $3 AND state = 'failed'", state, formatTime(s.config.Now()), organization.ID); err != nil {
+	if _, err := s.registry.store.db.ExecOrganizationMutation(ctx, organization.ID, "UPDATE platform.organizations SET state = $1, attempts = 0, next_attempt_at = NULL, error_code = '', error_detail = '', updated_at = $2 WHERE id = $3 AND state = 'failed'", state, formatTime(s.config.Now()), organization.ID); err != nil {
 		return Organization{}, err
 	}
 	s.wakeAllocator()
-	return s.registry.Organization(ctx, organization.ID)
+	return s.registry.OrganizationFresh(ctx, organization.ID)
 }
 
 func provisioningRetryable(organization Organization) bool {
@@ -757,7 +757,7 @@ func (s *Service) deleteOrganization(c echo.Context) error {
 
 func (s *Service) finishDeletion(ctx context.Context, id string) error {
 	unlock := s.attachmentLocks.lock(id, true)
-	organization, err := s.registry.Organization(ctx, id)
+	organization, err := s.registry.OrganizationFresh(ctx, id)
 	unlock()
 	if err != nil {
 		return err
@@ -780,7 +780,7 @@ func (s *Service) finishDeletion(ctx context.Context, id string) error {
 	if err := s.config.Allocation.Launcher.Stop(id); err != nil {
 		return err
 	}
-	_, err = s.registry.store.db.ExecContext(ctx, "UPDATE platform.organizations SET state = 'deleted', updated_at = $1 WHERE id = $2 AND state = 'deleting'", formatTime(s.config.Now()), id)
+	_, err = s.registry.store.db.ExecOrganizationMutation(ctx, id, "UPDATE platform.organizations SET state = 'deleted', updated_at = $1 WHERE id = $2 AND state = 'deleting'", formatTime(s.config.Now()), id)
 	return err
 }
 

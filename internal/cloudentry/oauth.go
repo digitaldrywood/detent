@@ -542,7 +542,7 @@ func (s *Service) approveOAuthConsent(c echo.Context, r oauthRequest, session ac
 	if c.FormValue("decision") != "allow" {
 		return s.oauthConsentError(c, http.StatusBadRequest)
 	}
-	org, err := s.readyOrganization(c.Request().Context(), c.FormValue("organization"))
+	org, err := s.readyOrganizationFresh(c.Request().Context(), c.FormValue("organization"))
 	if err != nil {
 		return s.oauthConsentError(c, entryAuthStatus(oauthCredentialError(err), http.StatusForbidden))
 	}

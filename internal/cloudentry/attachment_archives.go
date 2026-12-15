@@ -57,7 +57,7 @@ func (s *Service) uploadArchive(c echo.Context) error {
 	}
 	unlock := s.attachmentLocks.lockNamespace(organization.ID, attachmentNamespaceBlobs, false)
 	defer unlock()
-	current, err := s.readyOrganization(c.Request().Context(), organization.ID)
+	current, err := s.readyOrganizationFresh(c.Request().Context(), organization.ID)
 	if err != nil || current.Generation != organization.Generation {
 		return attachmentNotFound(c)
 	}
@@ -119,7 +119,7 @@ func (s *Service) readArchive(c echo.Context) error {
 	}
 	unlock := s.attachmentLocks.lockNamespace(organization.ID, attachmentNamespaceBlobs, false)
 	defer unlock()
-	current, err := s.readyOrganization(c.Request().Context(), organization.ID)
+	current, err := s.readyOrganizationFresh(c.Request().Context(), organization.ID)
 	if err != nil || current.Generation != organization.Generation {
 		return attachmentNotFound(c)
 	}

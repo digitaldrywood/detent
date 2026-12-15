@@ -58,7 +58,7 @@ func (s *Service) issueOAuthToken(ctx context.Context, client, grant, hash, reso
 	if err != nil {
 		return oauth.TokenResponse{}, err
 	}
-	organization, err := s.readyOrganization(ctx, key.Organizations[0].OrganizationID)
+	organization, err := s.readyOrganizationFresh(ctx, key.Organizations[0].OrganizationID)
 	if err != nil {
 		return oauth.TokenResponse{}, oauthCredentialError(err)
 	}
@@ -150,7 +150,7 @@ func (s *Service) oauthKey(ctx context.Context, column, value string, requireAcc
 	k.OAuth = true
 	k.AccessContext = "selected"
 	k.Organizations = []keyOrganization{{OrganizationID: organization, ProjectContext: apikey.ProjectContext{Access: "all"}}}
-	org, err := s.readyOrganization(ctx, organization)
+	org, err := s.readyOrganizationFresh(ctx, organization)
 	if err != nil {
 		return k, oauthCredentialError(err)
 	}

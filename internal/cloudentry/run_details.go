@@ -13,7 +13,7 @@ type tenantDetailStore struct {
 }
 
 func (d tenantDetailStore) current(ctx context.Context) (attachment.ArchiveStorage, error) {
-	current, err := d.service.readyOrganization(ctx, d.allocation.ID)
+	current, err := d.service.readyOrganizationFresh(ctx, d.allocation.ID)
 	if err != nil || current.Generation != d.allocation.Generation || current.Endpoint != d.allocation.Endpoint {
 		return nil, attachment.ErrInvalid
 	}
