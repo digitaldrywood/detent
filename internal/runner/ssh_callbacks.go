@@ -354,7 +354,7 @@ type SSHBudgetGuard = sshexec.BudgetGuard
 // before crossing SSH. Configuration and secrets are sent only over stdin.
 func ResolveSSHWorkflow(ctx context.Context, workflow config.Workflow) (config.Workflow, error) {
 	cfg := &workflow.Config
-	token, err := workergithub.ResolveSecret(ctx, cfg.Worker.GitHubToken, os.Getenv, workergithub.DefaultToken, workergithub.TokenResolutionOptions{Timeout: time.Duration(cfg.Worker.GitHubTokenResolutionTimeoutMS) * time.Millisecond, MaxAttempts: workergithub.TokenResolutionDefaultAttempts, RetryBackoff: workergithub.TokenResolutionDefaultRetryDelay})
+	token, err := workergithub.ResolveSecret(ctx, cfg.Worker.GitHubToken, os.Getenv, workergithub.DefaultToken, workergithub.TokenResolutionOptions{})
 	if err != nil {
 		return config.Workflow{}, err
 	}

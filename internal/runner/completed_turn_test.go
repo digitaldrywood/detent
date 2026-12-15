@@ -73,9 +73,6 @@ func (w *completedExecutionWorkspace) FinalizeNativeWork(ctx context.Context, _ 
 	if w.finalizationErr != nil {
 		return "", w.finalizationErr
 	}
-	if _, ok := ctx.Deadline(); !ok {
-		return "", errors.New("finalization has no deadline")
-	}
 	if w.onFinalize != nil {
 		w.onFinalize()
 	}

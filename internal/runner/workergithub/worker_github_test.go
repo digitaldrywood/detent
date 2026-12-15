@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -50,7 +49,7 @@ func TestNewWorkerGitHubPolicy(t *testing.T) {
 		{name: "gh sentinel resolves", workerToken: "gh", orchestratorToken: "ambient-token", resolveGH: func(context.Context) (string, error) { return " ambient-token\n", nil }, wantEnabled: true, wantMode: CredentialShared, wantToken: "ambient-token"},
 		{name: "gh sentinel without orchestrator user token is distinct", workerToken: "gh", resolveGH: func(context.Context) (string, error) { return "ambient-token", nil }, wantEnabled: true, wantMode: CredentialDistinct, wantToken: "ambient-token"},
 		{name: "gh sentinel with different orchestrator token needs principal classification", workerToken: "gh", orchestratorToken: "orchestrator-token", resolveGH: func(context.Context) (string, error) { return "ambient-token", nil }, wantEnabled: true, wantMode: CredentialUnclassified, wantToken: "ambient-token"},
-		{name: "gh sentinel resolution failure", workerToken: "gh", resolveGH: func(context.Context) (string, error) { return "", errors.New("not logged in") }, wantErrText: "resolve worker.github_token via gh auth token after 3 attempts"},
+		{name: "gh sentinel resolution failure", workerToken: "gh", resolveGH: func(context.Context) (string, error) { return "", errors.New("not logged in") }, wantErrText: "resolve worker.github_token via gh auth token after 1 attempts"},
 		{name: "missing referenced credential", workerToken: "$WORKER_TOKEN", orchestratorToken: "orchestrator-token", wantErrText: "WORKER_TOKEN is empty"},
 	}
 
@@ -108,42 +107,49 @@ func TestNewWorkerGitHubPolicy(t *testing.T) {
 	}
 }
 
-func TestResolveWorkerGitHubSecretRetries(t *testing.T) {
+func TestResolveWorkerGitHubSecretUsesCallerContext(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name         string
-		resolve      TokenResolver
-		wantToken    string
-		wantCalls    int
-		wantSleeps   []time.Duration
-		wantErr      bool
-		wantDeadline bool
+		name           string
+		callerDeadline time.Duration
+		resolve        TokenResolver
+		wantToken      string
+		wantCalls      int
+		wantErr        bool
+		wantResolution bool
+		wantDeadline   bool
 	}{
 		{
-			name: "transient failures recover",
-			resolve: func() TokenResolver {
-				calls := 0
-				return func(context.Context) (string, error) {
-					calls++
-					if calls < 3 {
-						return "", errors.New("keychain busy")
-					}
+			name: "slow resolver exceeds former 15s cap",
+			resolve: func(ctx context.Context) (string, error) {
+				select {
+				case <-time.After(30 * time.Second):
 					return "resolved-token", nil
+				case <-ctx.Done():
+					return "", ctx.Err()
 				}
-			}(),
-			wantToken:  "resolved-token",
-			wantCalls:  3,
-			wantSleeps: []time.Duration{10 * time.Millisecond, 20 * time.Millisecond},
+			},
+			wantToken: "resolved-token",
+			wantCalls: 1,
 		},
 		{
-			name: "per-attempt deadlines exhaust",
+			name: "transient failure returns immediately for single retry owner",
+			resolve: func(context.Context) (string, error) {
+				return "", errors.New("keychain busy")
+			},
+			wantCalls:      1,
+			wantErr:        true,
+			wantResolution: true,
+		},
+		{
+			name:           "caller deadline cancels resolver",
+			callerDeadline: 20 * time.Second,
 			resolve: func(ctx context.Context) (string, error) {
 				<-ctx.Done()
 				return "", ctx.Err()
 			},
-			wantCalls:    3,
-			wantSleeps:   []time.Duration{10 * time.Millisecond, 20 * time.Millisecond},
+			wantCalls:    1,
 			wantErr:      true,
 			wantDeadline: true,
 		},
@@ -151,40 +157,43 @@ func TestResolveWorkerGitHubSecretRetries(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			calls := 0
-			var sleeps []time.Duration
-			resolver := func(ctx context.Context) (string, error) {
-				calls++
-				return tt.resolve(ctx)
-			}
-			token, err := ResolveSecret(t.Context(), "gh", nil, resolver, TokenResolutionOptions{
-				Timeout:      5 * time.Millisecond,
-				MaxAttempts:  3,
-				RetryBackoff: 10 * time.Millisecond,
-				Sleep: func(_ context.Context, delay time.Duration) error {
-					sleeps = append(sleeps, delay)
-					return nil
-				},
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				if tt.callerDeadline > 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tt.callerDeadline)
+					defer cancel()
+				}
+				calls := 0
+				resolver := func(ctx context.Context) (string, error) {
+					calls++
+					return tt.resolve(ctx)
+				}
+				token, err := ResolveSecret(ctx, "gh", nil, resolver, TokenResolutionOptions{
+					Timeout:      5 * time.Millisecond,
+					MaxAttempts:  3,
+					RetryBackoff: 10 * time.Millisecond,
+				})
+				if token != tt.wantToken || (err != nil) != tt.wantErr {
+					t.Fatalf("ResolveSecret() = %q, %v; want %q, error %t", token, err, tt.wantToken, tt.wantErr)
+				}
+				if calls != tt.wantCalls {
+					t.Fatalf("resolver calls = %d, want %d", calls, tt.wantCalls)
+				}
+				if !tt.wantErr {
+					return
+				}
+				resolutionErr, ok := AsTokenResolutionError(err)
+				if ok != tt.wantResolution {
+					t.Fatalf("AsTokenResolutionError(%v) = %t, want %t", err, ok, tt.wantResolution)
+				}
+				if tt.wantResolution && resolutionErr.Attempts != 1 {
+					t.Fatalf("Attempts = %d, want 1", resolutionErr.Attempts)
+				}
+				if tt.wantDeadline && !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("error = %v, want context deadline exceeded", err)
+				}
 			})
-			if token != tt.wantToken || (err != nil) != tt.wantErr {
-				t.Fatalf("ResolveSecret() = %q, %v; want %q, error %t", token, err, tt.wantToken, tt.wantErr)
-			}
-			if calls != tt.wantCalls {
-				t.Fatalf("resolver calls = %d, want %d", calls, tt.wantCalls)
-			}
-			if !slices.Equal(sleeps, tt.wantSleeps) {
-				t.Fatalf("retry sleeps = %v, want %v", sleeps, tt.wantSleeps)
-			}
-			if !tt.wantErr {
-				return
-			}
-			resolutionErr, ok := AsTokenResolutionError(err)
-			if !ok || resolutionErr.Attempts != 3 || resolutionErr.Timeout != 5*time.Millisecond {
-				t.Fatalf("error = %#v, want typed resolution error with retry evidence", err)
-			}
-			if tt.wantDeadline && !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("error = %v, want context deadline exceeded", err)
-			}
 		})
 	}
 }

@@ -682,8 +682,6 @@ func mergeFallbackResult(output string) string {
 	return RunOutputMergeFallbackRework
 }
 
-const mergeFallbackValidationTimeout = time.Hour
-
 func (r *Runner) verifyMergeFallback(
 	ctx context.Context,
 	backend workspace.Backend,
@@ -702,14 +700,12 @@ func (r *Runner) verifyMergeFallback(
 		result.Output = RunOutputMergeFallbackRework
 		return result, nil
 	}
-	validationCtx, cancel := context.WithTimeout(ctx, mergeFallbackValidationTimeout)
-	defer cancel()
-	precheck, err := preparer.PrepareMerge(validationCtx, info, issue, opts)
+	precheck, err := preparer.PrepareMerge(ctx, info, issue, opts)
 	if err != nil {
 		if ctx.Err() != nil {
 			return result, fmt.Errorf("verify merge fallback: %w", errors.Join(ctx.Err(), err))
 		}
-		if !errors.Is(err, workspace.ErrMergeResolutionInvalid) || errors.Is(validationCtx.Err(), context.DeadlineExceeded) {
+		if !errors.Is(err, workspace.ErrMergeResolutionInvalid) {
 			return result, fmt.Errorf("verify merge fallback: %w", err)
 		}
 		result.Output = RunOutputMergeFallbackRework
@@ -1328,7 +1324,7 @@ func (r *Runner) runAgentTurn(
 	result.Compute = stopCompute()
 	if _, ok := runRequest.Execution.(RuntimeExecution); ok {
 		runRequest.activityProfile.SetRuntimePhase("")
-		handoffCtx, handoffCancel := context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
+		handoffCtx, handoffCancel := r.boundedCleanupContext(ctx)
 		if obsErr := r.observeRuntimePhase(handoffCtx, runRequest.Execution, runRequest.WorkAttemptID, runRequest.Generation, "finalizing", r.now(), result.RuntimeIdentity); obsErr != nil {
 			if errors.Is(obsErr, ErrExecutionAuthorityUnavailable) {
 				turnErr = errors.Join(turnErr, obsErr)
@@ -1385,7 +1381,7 @@ func (r *Runner) runAgentTurn(
 	failure := nativeTerminalFailure(turnErr, time.Time{}, false)
 	result.TurnStartRefused = !turnStarted && turnResult.TurnID == "" && failure != nil && failure.Provider == "codex" && failure.Operation == "turn/start" && failure.RPCCode != nil
 	result.ReportedCostMicros, result.CostSource = turnResult.ReportedCostMicros, turnResult.CostSource
-	usageCtx, usageCancel := context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
+	usageCtx, usageCancel := r.completionContext(ctx)
 	turnErr = errors.Join(turnErr, usageReport.report(usageCtx, runRequest.Execution, result, sessionModel, backendKind, r.usagePricerForContext(ctx), true))
 	usageCancel()
 	return agentTurnExecution{
@@ -3811,13 +3807,8 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 		s.afterRunPending = false
 		afterRunCtx := ctx
 		afterRunCancel := func() {}
-		if turnErr == nil {
-			timeout := s.r.afterRunTimeout
-			if s.req.Execution != nil && s.mode == RunModeImplement {
-				// Native finalization runs the configured source gate on the
-				// finalized head. It needs the work budget, not the cleanup budget.
-				timeout = s.r.sourceFinalizationTimeout(s.workflow.Config, s.backendConfig)
-			}
+		if turnErr == nil && s.req.Execution != nil && s.mode == RunModeImplement {
+			timeout := s.r.sourceFinalizationTimeout(s.workflow.Config, s.backendConfig)
 			afterRunCtx, afterRunCancel = s.r.sourceFinalizationContext(ctx, s.req, timeout)
 		}
 		defer afterRunCancel()
@@ -3990,7 +3981,7 @@ func (s *runnerRun) finalizeTurnExecution(ctx context.Context, cancelSession con
 			expectedRemoteHead = s.req.Issue.PullRequest.HeadSHA
 		}
 		cancelSession()
-		result, turnErr = s.r.verifyMergeFallback(context.WithoutCancel(ctx), s.runWorkspace, s.info, s.workspaceIssue, workspace.MergePrepareOptions{
+		result, turnErr = s.r.verifyMergeFallback(ctx, s.runWorkspace, s.info, s.workspaceIssue, workspace.MergePrepareOptions{
 			TargetBranch:       targetBranch,
 			VerifyResolution:   true,
 			IssueDescription:   s.req.Issue.Description,
@@ -4005,9 +3996,7 @@ func (s *runnerRun) finalizeTurnExecution(ctx context.Context, cancelSession con
 	turnErr = classifyForgeDeliverableError(turnErr, s.forgeHost, result.PullRequestHeadPushed)
 	result.budgetProjection = s.budgetProjection
 	if errors.Is(turnErr, ErrSessionDurationExceeded) && ctx.Err() == nil {
-		probeCtx, cancelProbe := context.WithTimeout(ctx, s.r.afterRunTimeout)
-		diff := s.sessionProgress.refreshSnapshot(probeCtx)
-		cancelProbe()
+		diff := s.sessionProgress.refreshSnapshot(ctx)
 		if !diff.Empty() {
 			result.DiffStats = diff
 		}
@@ -4205,11 +4194,7 @@ func (s *runnerRun) finishRunResult(ctx context.Context, result RunResult, turnE
 		telemetry.DetentSessionIDKey, s.sessionID,
 		"workspace_path", s.info.Path,
 	)
-	finalizationCtx := ctx
-	finalizationCancel := func() {}
-	if turnErr == nil {
-		finalizationCtx, finalizationCancel = s.r.finalizationContext(context.WithoutCancel(ctx), s.r.afterRunTimeout, NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
-	}
+	finalizationCtx, finalizationCancel := s.r.completionContext(ctx)
 	defer finalizationCancel()
 	if s.mode == RunModeImplement && s.workflow.Config.Deliverable.Kind == config.DeliverableArtifact {
 		finalArtifactEvidence := s.r.observeWorkspaceArtifactEvidence(s.runWorkspace, finalizationCtx, s.info, s.workspaceIssue, "final")
@@ -4217,7 +4202,7 @@ func (s *runnerRun) finishRunResult(ctx context.Context, result RunResult, turnE
 	}
 	if turnErr != nil {
 		if s.mode == RunModeImplement && errors.Is(turnErr, ErrNativeRecoveryRequired) {
-			diffCtx, cancelDiff := s.r.finalizationContext(context.WithoutCancel(ctx), s.r.afterRunTimeout, NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
+			diffCtx, cancelDiff := s.r.completionContext(ctx)
 			if diffStat, err := s.runWorkspace.DiffStat(diffCtx, s.info, s.workspaceIssue); err == nil {
 				result.DiffStats = runobserve.DiffStatsFromWorkspace(diffStat)
 				_, result.DiffStats.RecoveryStateExpected = s.runWorkspace.(workspace.RecoveryStateProvider)
@@ -5432,7 +5417,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	}
 	runResult.Compute = stopCompute()
 	runResult.ReportedCostMicros, runResult.CostSource = turnResult.ReportedCostMicros, turnResult.CostSource
-	usageCtx, usageCancel := context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
+	usageCtx, usageCancel := r.completionContext(ctx)
 	if err := r.observeRuntimePhase(usageCtx, req.usageExecution, req.workAttemptID, req.generation, "finalizing", r.now(), runResult.RuntimeIdentity); err != nil {
 		if errors.Is(err, ErrExecutionAuthorityUnavailable) {
 			turnErr = errors.Join(turnErr, err)

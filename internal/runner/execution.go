@@ -538,9 +538,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 				reviewRequest.retainedReview = retained
 				reviewErr := r.validateNativeChange(guarded, reviewRequest)
 				if source, ok := req.Execution.(NativeSourceIterationExecution); ok {
-					sourceReviewCtx, cancelSourceReview := r.finalizationContext(guarded, r.afterRunTimeout, NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
-					change, err := source.SourceReview(sourceReviewCtx)
-					cancelSourceReview()
+					change, err := source.SourceReview(guarded)
 					if err != nil {
 						return "", errors.Join(reviewErr, err)
 					}
@@ -659,7 +657,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 	_, hasCompletion := req.Execution.(CompletionExecution)
 	willRecordRound := result.retainedReview != nil && guarded.Err() == nil && executionCancellation(req) == nil
 	willFinalize := hasCompletion || willRecordRound
-	finishCtx, cancel := r.finalizationContext(context.WithoutCancel(guarded), r.afterRunTimeout, context.DeadlineExceeded)
+	finishCtx, cancel := r.completionContext(guarded)
 	defer cancel()
 	if runtime, ok := req.Execution.(RuntimeExecution); ok {
 		phase := "completed"
@@ -690,8 +688,8 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 			if routeErr != nil {
 				runErr = errors.Join(runErr, routeErr)
 				outcome = "failed"
-			} else {
-				prepareCtx, prepareCancel = r.finalizationContext(context.WithoutCancel(guarded), r.nativeWorkTimeout(workflow.Config, backend, 0), NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
+			} else if timeout := r.nativeWorkTimeout(workflow.Config, backend, 0); timeout > 0 {
+				prepareCtx, prepareCancel = r.finalizationContext(context.WithoutCancel(guarded), timeout, NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
 			}
 		}
 		failure := nativeTerminalFailure(runErr, r.now(), result.TurnStartRefused)
@@ -719,7 +717,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 				}
 				// Deferred lease release publishes the prepared outcome after Run returns.
 				runErr = r.attributeFailure(guarded, req, runErr, result.TurnStartRefused)
-				reprepareCtx, reprepareCancel := r.finalizationContext(context.WithoutCancel(guarded), r.afterRunTimeout, context.DeadlineExceeded)
+				reprepareCtx, reprepareCancel := r.completionContext(guarded)
 				reprepareErr := prepared.PrepareFinish(reprepareCtx, outcome, result.FinalMessage, nativeTerminalFailure(runErr, r.now(), result.TurnStartRefused))
 				reprepareCancel()
 				runErr = errors.Join(runErr, reprepareErr)
@@ -731,7 +729,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		if change != nil && change.Landing != nil {
 			result.NativeLanding = change.Landing
 			if runtime, ok := req.Execution.(LandingRuntimeExecution); ok {
-				landingCtx, landingCancel := context.WithTimeout(context.WithoutCancel(guarded), r.afterRunTimeout)
+				landingCtx, landingCancel := r.completionContext(guarded)
 				err := runtime.ObserveLanding(landingCtx, *result.NativeLanding)
 				landingCancel()
 				if err != nil {
@@ -751,7 +749,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 	}
 	if willFinalize {
 		if runtime, ok := req.Execution.(RuntimeExecution); ok {
-			completedCtx, completedCancel := r.finalizationContext(context.WithoutCancel(guarded), r.afterRunTimeout, context.DeadlineExceeded)
+			completedCtx, completedCancel := r.completionContext(guarded)
 			if err := runtime.ObserveRuntime(completedCtx, tracker.NativeRuntimeObservation{
 				LocalAttemptID: req.WorkAttemptID,
 				Generation:     req.Generation,
@@ -771,7 +769,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 	}
 	preProviderRefusal := preProviderRefusalExecution(req.Execution)
 	if (!req.DeferExecutionFinish || !prepared || preProviderRefusal) && (!sourceUnavailable || executionCancellation(req) != nil || context.Cause(guarded) != nil) {
-		finalCtx, finalCancel := context.WithTimeout(context.WithoutCancel(guarded), r.afterRunTimeout)
+		finalCtx, finalCancel := r.completionContext(guarded)
 		defer finalCancel()
 		finishOutcome := outcome
 		if preProviderRefusal {
@@ -801,7 +799,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 	}
 
 	if runErr == nil && result.FinalState == FinalStateCompleted {
-		readCtx, readCancel := context.WithTimeout(context.WithoutCancel(guarded), r.afterRunTimeout)
+		readCtx, readCancel := r.completionContext(guarded)
 		cleared, err := r.nativeReviewConversationsCleared(readCtx, req, result.NativeChange)
 		readCancel()
 		if err != nil {
@@ -1071,15 +1069,42 @@ func afterRunDiagnosticError(err error) error {
 	return workspace.ErrHookFailed
 }
 
-func (r *Runner) artifactCompletionContext(ctx context.Context, execution Execution) (context.Context, context.CancelFunc) {
-	if availabilityStopped(execution, context.Cause(ctx), time.Now()) {
-		return context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
+func (r *Runner) completionContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return context.WithTimeout(ctx, r.afterRunTimeout)
+	if ctx.Err() == nil {
+		return ctx, func() {}
+	}
+	return r.boundedCleanupContext(ctx)
+}
+
+func (r *Runner) boundedCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := defaultAfterRunTimeout
+	if r != nil && r.afterRunTimeout > 0 {
+		timeout = r.afterRunTimeout
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
+}
+
+func (r *Runner) artifactCompletionContext(ctx context.Context, execution Execution) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() == nil {
+		return ctx, func() {}
+	}
+	if availabilityStopped(execution, context.Cause(ctx), r.currentTime()) {
+		return r.boundedCleanupContext(ctx)
+	}
+	return ctx, func() {}
 }
 
 func (r *Runner) prepareReapedExecution(ctx context.Context, req RunRequest, backend workspace.Backend, info workspace.Info, issue workspace.Issue, resume AgentResume) error {
-	captureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
+	captureCtx, cancel := r.completionContext(ctx)
 	defer cancel()
 	preserver, ok := backend.(workspace.IssuePreserver)
 	if ok {
@@ -1332,7 +1357,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 		}
 	}
 	finalizationErr = errors.Join(finalizationErr, executionCancellation(req))
-	recoveryCtx, cancel := r.finalizationContext(context.WithoutCancel(ctx), r.afterRunTimeout, context.DeadlineExceeded)
+	recoveryCtx, cancel := r.completionContext(ctx)
 	state := r.workspaceRecoveryState(backend, recoveryCtx, info, issue, "native_checkpoint")
 	cancel()
 	checkpoint := executionCheckpointPreservingPublication(req.Execution, state)
@@ -1399,8 +1424,10 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 	}
 	completionErr := errors.Join(finalizationErr, artifactErr, diffErr, executionCancellation(req))
 
+	preserved := false
 	if completionErr != nil || checkpoint.WorktreeState != "clean" || ctx.Err() != nil {
-		preserveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
+		preserved = true
+		preserveCtx, cancel := r.completionContext(ctx)
 		preservation, err := preserveWorkspace(preserveCtx, backend, issue)
 		cancel()
 		if err != nil && (issue.AttemptWorkspace.Key() != "" || !errors.Is(err, workspace.ErrMissingWorkspace)) {
@@ -1411,12 +1438,27 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 			}
 		}
 	}
-	checkpointCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
+	preserveOnCheckpointFailure := func() {
+		if preserved {
+			return
+		}
+		preserved = true
+		preserveCtx, cancel := r.completionContext(ctx)
+		_, err := preserveWorkspace(preserveCtx, backend, issue)
+		cancel()
+		if err != nil && (issue.AttemptWorkspace.Key() != "" || !errors.Is(err, workspace.ErrMissingWorkspace)) {
+			r.logger.Warn("preserve native workspace failed", "issue_id", req.Issue.ID, "error", err)
+			completionErr = errors.Join(completionErr, ErrWorkspacePreparation, ErrNativeRecoveryRequired, err)
+		}
+	}
+	checkpointCtx, cancel := r.completionContext(ctx)
 	defer cancel()
 	if err := req.Execution.Validate(checkpointCtx); err != nil {
+		preserveOnCheckpointFailure()
 		return false, errors.Join(completionErr, err)
 	}
 	if err := recordExecutionCheckpoint(checkpointCtx, req.Execution, checkpoint); err != nil {
+		preserveOnCheckpointFailure()
 		return false, errors.Join(completionErr, failedStep("checkpoint_recovery", err))
 	}
 	cancellation := executionCancellation(req)
@@ -1799,7 +1841,10 @@ func (r *Runner) nativeWorkTimeout(cfg config.Config, backend config.AgentBacken
 			workBudget = durationFromMillis(backend.AntigravityOptions().TurnTimeoutMS)
 		}
 	}
-	return max(r.afterRunTimeout, workBudget, validatorTimeout)
+	if workBudget <= 0 && validatorTimeout <= 0 {
+		return 0
+	}
+	return max(workBudget, validatorTimeout)
 }
 
 func (r *Runner) sourceFinalizationTimeout(cfg config.Config, backend config.AgentBackend) time.Duration {
@@ -1942,7 +1987,10 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 		return nil
 	}
 	selection, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleValidator)
-	ctx, cancel := r.finalizationContext(ctx, r.nativeWorkTimeout(workflow.Config, backend, durationFromMillis(cfg.TurnTimeoutMS)), NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
+	cancel := func() {}
+	if timeout := r.nativeWorkTimeout(workflow.Config, backend, durationFromMillis(cfg.TurnTimeoutMS)); timeout > 0 {
+		ctx, cancel = r.finalizationContext(ctx, timeout, NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
+	}
 	defer cancel()
 	if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "validation", r.now()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
 		return err
@@ -2044,7 +2092,10 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 		return false, errors.New("required native implementation review producer is unavailable")
 	}
 	selection, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleReview)
-	ctx, cancel := r.finalizationContext(ctx, r.nativeWorkTimeout(workflow.Config, backend, 0), NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
+	cancel := func() {}
+	if timeout := r.nativeWorkTimeout(workflow.Config, backend, 0); timeout > 0 {
+		ctx, cancel = r.finalizationContext(ctx, timeout, NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
+	}
 	defer cancel()
 	if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "review", r.now()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
 		return false, err

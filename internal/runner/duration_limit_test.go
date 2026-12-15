@@ -370,10 +370,6 @@ func TestRunnerMergeFallbackValidationOutlivesResolutionBudget(t *testing.T) {
 			if call == 0 {
 				return workspace.MergePrepareResult{Status: workspace.MergePrepareStatusConflict}, nil
 			}
-			deadline, bounded := ctx.Deadline()
-			if !bounded || time.Until(deadline) > time.Hour {
-				t.Fatal("deterministic validation must have a separate bounded context")
-			}
 			durationLimit.Expire()
 			if err := ctx.Err(); err != nil {
 				return workspace.MergePrepareResult{}, err
@@ -417,6 +413,50 @@ func TestRunnerMergeFallbackValidationOutlivesResolutionBudget(t *testing.T) {
 	if workspaceBackend.prepareCalls != 2 {
 		t.Fatalf("PrepareMerge() calls = %d, want initial precheck and re-verification", workspaceBackend.prepareCalls)
 	}
+}
+
+func TestRunnerMergeFallbackValidationHonorsCallerCancellation(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		workspaceBackend := &fakeMergeWorkspaceBackend{
+			fakeWorkspaceBackend: fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Key: "issue-merge-fallback-cancel"}},
+			prepareFunc: func(ctx context.Context, call int) (workspace.MergePrepareResult, error) {
+				if call == 0 {
+					return workspace.MergePrepareResult{Status: workspace.MergePrepareStatusConflict}, nil
+				}
+				cancel()
+				<-ctx.Done()
+				return workspace.MergePrepareResult{}, ctx.Err()
+			},
+		}
+		runner, err := NewRunner(Dependencies{
+			ProcessSource: emptyProcessSource,
+			Workflow:      config.Workflow{},
+			Workspace:     workspaceBackend,
+			AgentBackend: &fakeCodexClient{updates: []AgentUpdate{{
+				Type:  AgentUpdateMessageDelta,
+				Delta: "Resolved the conflict.\nDETENT_MERGE_FALLBACK: resolved",
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("NewRunner() error = %v", err)
+		}
+		_, err = runner.Run(ctx, RunRequest{
+			Issue: connector.Issue{
+				ID:          "issue-merge-fallback-cancel",
+				Identifier:  "example-org/example-project#1809",
+				BranchName:  "detent/fallback",
+				PullRequest: &connector.PullRequest{State: "open", BaseRef: "main"},
+			},
+			Mode: RunModeMerge,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want caller cancellation during PrepareMerge", err)
+		}
+	})
 }
 
 func TestRunAgentBackendTurnPreservesParentCancellation(t *testing.T) {
@@ -746,25 +786,43 @@ func TestMergeFallbackValidationBoundaries(t *testing.T) {
 	t.Parallel()
 
 	for _, tt := range []struct {
-		name       string
-		cancel     bool
-		prepareErr error
-		wantRework bool
+		name           string
+		cancel         bool
+		callerDeadline time.Duration
+		slowDuration   time.Duration
+		prepareErr     error
+		wantRework     bool
+		wantClean      bool
 	}{
 		{name: "gate failure", prepareErr: errors.New("merge resolution gate failed: exit status 1")},
 		{name: "push failure", prepareErr: errors.New("push validated merge resolution: rejected")},
 		{name: "invalid resolution", prepareErr: errors.Join(workspace.ErrMergeResolutionInvalid, errors.New("source dirty")), wantRework: true},
-		{name: "validation deadline"},
+		{name: "slow validation exceeds former hour cap", slowDuration: 2 * time.Hour, wantClean: true},
+		{name: "caller deadline respected", callerDeadline: 5 * time.Minute},
 		{name: "lease or shutdown cancellation", cancel: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
-				ctx, cancel := context.WithCancel(t.Context())
+				ctx := t.Context()
+				var cancel context.CancelFunc
+				if tt.callerDeadline > 0 {
+					ctx, cancel = context.WithTimeout(ctx, tt.callerDeadline)
+				} else {
+					ctx, cancel = context.WithCancel(ctx)
+				}
 				defer cancel()
 				backend := &fakeMergeWorkspaceBackend{prepareFunc: func(ctx context.Context, _ int) (workspace.MergePrepareResult, error) {
 					if tt.prepareErr != nil {
 						return workspace.MergePrepareResult{}, tt.prepareErr
+					}
+					if tt.slowDuration > 0 {
+						select {
+						case <-time.After(tt.slowDuration):
+							return workspace.MergePrepareResult{Status: workspace.MergePrepareStatusClean, HeadSHA: "resolved-sha", HeadChanged: true}, nil
+						case <-ctx.Done():
+							return workspace.MergePrepareResult{}, ctx.Err()
+						}
 					}
 					if tt.cancel {
 						cancel()
@@ -782,15 +840,27 @@ func TestMergeFallbackValidationBoundaries(t *testing.T) {
 					}
 					return
 				}
+				if tt.wantClean {
+					if err != nil || result.Output != RunOutputMergeFallbackResolved || result.MergePrecheck == nil || result.MergePrecheck.HeadSHA != "resolved-sha" {
+						t.Fatalf("verification = %#v, %v; want clean resolved result", result, err)
+					}
+					if time.Since(started) != tt.slowDuration {
+						t.Fatalf("validation elapsed = %v, want %v", time.Since(started), tt.slowDuration)
+					}
+					return
+				}
+				if tt.callerDeadline > 0 {
+					if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) != tt.callerDeadline {
+						t.Fatalf("verification = %#v, %v (elapsed %v); want caller deadline %v", result, err, time.Since(started), tt.callerDeadline)
+					}
+					return
+				}
 				if tt.wantRework {
 					if err != nil || result.Output != RunOutputMergeFallbackRework || !strings.Contains(result.MergeFallbackFindings, "Deterministic validation failed") {
 						t.Fatalf("verification = %#v, %v; want actionable Rework", result, err)
 					}
 				} else if err == nil || result.Output != RunOutputMergeFallbackResolved {
 					t.Fatalf("verification = %#v, %v; want failed resolved attempt", result, err)
-				}
-				if tt.prepareErr == nil && time.Since(started) != mergeFallbackValidationTimeout {
-					t.Fatalf("validation elapsed = %v, want bounded deadline %v", time.Since(started), mergeFallbackValidationTimeout)
 				}
 			})
 		})

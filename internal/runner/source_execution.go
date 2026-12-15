@@ -16,6 +16,9 @@ func (r *Runner) sourceFinalizationContext(ctx context.Context, req RunRequest, 
 	if req.Execution == nil {
 		ctx = context.WithoutCancel(ctx)
 	}
+	if timeout <= 0 {
+		return ctx, func() {}
+	}
 	return r.finalizationContext(ctx, timeout, NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
 }
 

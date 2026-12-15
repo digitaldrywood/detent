@@ -342,7 +342,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 			}
 			return nil
 		}, r.turnLimit)
-		finalizeCtx, finalizeCancel := context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
+		finalizeCtx, finalizeCancel := r.completionContext(ctx)
 		if obsErr := r.observeRuntimePhase(finalizeCtx, req.usageExecution, req.workAttemptID, req.generation, "finalizing", r.now(), runResult.RuntimeIdentity); obsErr != nil {
 			if errors.Is(obsErr, ErrExecutionAuthorityUnavailable) {
 				turnErr = errors.Join(turnErr, obsErr)
@@ -359,7 +359,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 		}
 		turnResult = currentTurn
 		runResult.ReportedCostMicros, runResult.CostSource = turnResult.ReportedCostMicros, turnResult.CostSource
-		usageCtx, usageCancel := context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
+		usageCtx, usageCancel := r.completionContext(ctx)
 		usageResult := runResult
 		usageResult.TurnStarted = turnStarted
 		turnErr = errors.Join(turnErr, usageReport.report(usageCtx, req.usageExecution, usageResult, sessionModel, backendConfig.Kind, r.usagePricerForContext(ctx), true))
@@ -471,7 +471,7 @@ func (r *Runner) publishSecurityAuditDiagnostic(ctx context.Context, req Securit
 	if req.evidence == nil {
 		return errors.New("security audit evidence publisher is unavailable")
 	}
-	publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
+	publishCtx, cancel := r.completionContext(ctx)
 	defer cancel()
 	return req.evidence.PublishValidationEvidence(publishCtx, []ValidationEvidence{{Name: name, ContentType: "application/json", Content: content}})
 }
