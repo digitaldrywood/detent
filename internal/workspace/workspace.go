@@ -325,6 +325,7 @@ type LocalGit struct {
 	attemptCheckoutCursor        string
 	attemptExecCursor            string
 	attemptLandingCursor         string
+	completedWorkspaceCursor     string
 	executionScratchCursors      executionScratchPruneCursors
 	gitMaintenance               gitMaintenanceState
 	reworkAfterResetHook         func(context.Context) error

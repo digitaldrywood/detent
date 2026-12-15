@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 )
 
 var nativeWorkspaceKeyPattern = regexp.MustCompile(`^(.+)-(prj_[a-z0-9]+)_([1-9][0-9]*)-([a-f0-9]{12})(?:-review-(.+))?$`)
@@ -25,15 +26,21 @@ const (
 )
 
 type cleanupOwnershipRecord struct {
-	Schema          int    `json:"schema"`
-	Path            string `json:"path"`
-	Key             string `json:"key"`
-	ProjectID       string `json:"project_id,omitempty"`
-	IssueID         string `json:"issue_id,omitempty"`
-	Identifier      string `json:"identifier,omitempty"`
-	Branch          string `json:"branch,omitempty"`
-	SourceCommonDir string `json:"source_common_dir"`
-	CleanupStarted  bool   `json:"cleanup_started,omitempty"`
+	Schema               int       `json:"schema"`
+	Path                 string    `json:"path"`
+	Key                  string    `json:"key"`
+	ProjectID            string    `json:"project_id,omitempty"`
+	IssueID              string    `json:"issue_id,omitempty"`
+	Identifier           string    `json:"identifier,omitempty"`
+	Branch               string    `json:"branch,omitempty"`
+	SourceCommonDir      string    `json:"source_common_dir"`
+	CheckoutIdentity     string    `json:"checkout_identity,omitempty"`
+	WorktreeGitDir       string    `json:"worktree_git_dir,omitempty"`
+	RegistrationIdentity string    `json:"registration_identity,omitempty"`
+	StagedRetirePath     string    `json:"staged_retire_path,omitempty"`
+	CleanupStarted       bool      `json:"cleanup_started,omitempty"`
+	FailureCount         int       `json:"failure_count,omitempty"`
+	NextRetryAt          time.Time `json:"next_retry_at,omitempty"`
 	// WorkspaceSession records that the worktree belongs to a workspace
 	// session, so a later pass does not have to infer it from a branch name.
 	WorkspaceSession bool   `json:"workspace_session,omitempty"`
@@ -194,15 +201,115 @@ func (l *LocalGit) recordCleanupOwnership(ctx context.Context, info Info, issue 
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("read previous cleanup ownership: %w", err)
 	}
+	previousValid := err == nil && l.validOwnershipRecord(ctx, cleanupOwnershipRecordRelativePath(path), previous)
+	if isDir {
+		if idErr := l.populateOwnershipIdentity(ctx, &record, sourceCommonDir); idErr != nil {
+			return fmt.Errorf("resolve cleanup ownership identity: %w", idErr)
+		}
+		if previousValid && record.CheckoutIdentity != "" && previous.CheckoutIdentity == record.CheckoutIdentity && record.WorktreeGitDir == "" && previous.WorktreeGitDir != "" && previous.RegistrationIdentity != "" {
+			record.WorktreeGitDir = previous.WorktreeGitDir
+			record.RegistrationIdentity = previous.RegistrationIdentity
+		}
+	}
 	if issue.ReviewVersionID != "" && issue.Source != nil && issue.Source.Version.ID == issue.ReviewVersionID && issue.Source.Version.Source != nil {
 		record.ReviewHeadSHA = issue.Source.Version.HeadSHA
-	} else if err == nil && l.validOwnershipRecord(ctx, cleanupOwnershipRecordRelativePath(path), previous) {
+	} else if previousValid {
 		record.ReviewHeadSHA = previous.ReviewHeadSHA
 	}
 	if err := l.writeOwnershipRecord(record); err != nil {
 		return fmt.Errorf("record cleanup ownership: %w", err)
 	}
 	return nil
+}
+
+func (l *LocalGit) populateOwnershipIdentity(ctx context.Context, record *cleanupOwnershipRecord, sourceCommonDir string) (returnErr error) {
+	root, err := os.OpenRoot(l.root)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		returnErr = errors.Join(returnErr, root.Close())
+	}()
+	relativePath, err := filepath.Rel(l.root, record.Path)
+	if err != nil {
+		return err
+	}
+	record.CheckoutIdentity = checkoutRootIdentity(root, relativePath)
+	if record.CheckoutIdentity == "" || !l.isSourceWorktree(ctx, record.Path) {
+		return nil
+	}
+	worktreeGitDir, registrationIdentity, err := resolveOwnedWorktreeRegistration(root, relativePath, record.Path, sourceCommonDir)
+	if err != nil {
+		return nil
+	}
+	record.WorktreeGitDir = worktreeGitDir
+	record.RegistrationIdentity = registrationIdentity
+	return nil
+}
+
+func resolveOwnedWorktreeRegistration(root *os.Root, relativePath, fullPath, sourceCommonDir string) (string, string, error) {
+	gitFile := filepath.Join(relativePath, ".git")
+	info, err := root.Lstat(gitFile)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", "", err
+	}
+	raw, err := root.ReadFile(gitFile)
+	if err != nil {
+		return "", "", err
+	}
+	target, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "gitdir:")
+	if !ok {
+		return "", "", fmt.Errorf("missing gitdir pointer in %s", gitFile)
+	}
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return "", "", fmt.Errorf("empty gitdir pointer in %s", gitFile)
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(fullPath, target)
+	}
+	canonicalTarget, err := canonicalExistingPath(target)
+	if err != nil {
+		return "", "", err
+	}
+	worktreesParent := filepath.Join(filepath.Clean(sourceCommonDir), "worktrees")
+	if filepath.Dir(canonicalTarget) != worktreesParent {
+		return "", "", fmt.Errorf("worktree gitdir %s outside %s", canonicalTarget, worktreesParent)
+	}
+	parentInfo, err := os.Lstat(worktreesParent)
+	if err != nil {
+		return "", "", err
+	}
+	if !parentInfo.IsDir() || parentInfo.Mode()&os.ModeSymlink != 0 {
+		return "", "", fmt.Errorf("worktrees parent is not a directory: %s", worktreesParent)
+	}
+	worktreesRoot, err := os.OpenRoot(worktreesParent)
+	if err != nil {
+		return "", "", err
+	}
+	regID := checkoutRootIdentity(worktreesRoot, filepath.Base(canonicalTarget))
+	closeErr := worktreesRoot.Close()
+	if closeErr != nil {
+		return "", "", closeErr
+	}
+	if regID == "" {
+		return "", "", fmt.Errorf("resolve worktree registration identity for %s", canonicalTarget)
+	}
+	return canonicalTarget, regID, nil
+}
+
+func (record cleanupOwnershipRecord) canRetireAfterGitFailure() bool {
+	return record.CheckoutIdentity != "" && record.WorktreeGitDir != "" && record.RegistrationIdentity != ""
+}
+
+func (record cleanupOwnershipRecord) inRetryBackoff(now time.Time) bool {
+	return !record.NextRetryAt.IsZero() && now.Before(record.NextRetryAt)
+}
+
+func (l *LocalGit) recordRetentionFailure(record cleanupOwnershipRecord, now time.Time) error {
+	record.FailureCount++
+	record.NextRetryAt = now.Add(retentionFailureBackoff(record.FailureCount))
+	return l.writeOwnershipRecord(record)
 }
 
 func (l *LocalGit) writeOwnershipRecord(record cleanupOwnershipRecord) (returnErr error) {
