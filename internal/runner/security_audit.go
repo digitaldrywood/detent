@@ -180,6 +180,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 	var turnResult AgentTurnResult
 	var turns int64
 	var resume AgentResume
+	resumeUnsupported := false
 	usage := runobserve.NewSessionTokenUsage(false)
 	outputs := make([]securityaudit.ChunkOutput, 0, plan.Len())
 	for index := range plan.Len() {
@@ -190,17 +191,26 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 			break
 		}
 		if index > 0 {
-			if agentResumeEmpty(resume) {
-				err = errors.New("security audit chunk conversation identity is unavailable")
-				break
-			}
-			resumeProcess, cleanupResume, prepareErr := prepareAgentProcessRequest(ctx, AgentProcessRequest{Workspace: auditWorkspace, Environment: baseEnvironment}, workergithub.Policy{})
-			if prepareErr != nil {
-				err = prepareErr
-				break
-			}
-			if err = r.agentPreflightError(verifyAgentResume(ctx, backend, resumeProcess, resume), cleanupResume()); err != nil {
-				break
+			if resumeUnsupported {
+				resume = AgentResume{}
+			} else {
+				if agentResumeEmpty(resume) {
+					err = errors.New("security audit chunk conversation identity is unavailable")
+					break
+				}
+				resumeProcess, cleanupResume, prepareErr := prepareAgentProcessRequest(ctx, AgentProcessRequest{Workspace: auditWorkspace, Environment: baseEnvironment}, workergithub.Policy{})
+				if prepareErr != nil {
+					err = prepareErr
+					break
+				}
+				verifyErr := r.agentPreflightError(verifyAgentResume(ctx, backend, resumeProcess, resume), cleanupResume())
+				if errors.Is(verifyErr, ErrAgentResumeUnsupported) {
+					resumeUnsupported = true
+					resume = AgentResume{}
+				} else if verifyErr != nil {
+					err = verifyErr
+					break
+				}
 			}
 		}
 		identity, prompt := plan.Chunk(index)
@@ -323,7 +333,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 			err = errors.New("security audit chunk worker identity is unavailable")
 			break
 		}
-		if index > 0 && ((resume.ThreadID != "" && turnResult.ThreadID != resume.ThreadID) || (resume.ThreadID == "" && resume.SessionID != "" && turnResult.SessionID != resume.SessionID)) {
+		if index > 0 && !resumeUnsupported && ((resume.ThreadID != "" && turnResult.ThreadID != resume.ThreadID) || (resume.ThreadID == "" && resume.SessionID != "" && turnResult.SessionID != resume.SessionID)) {
 			err = errors.New("security audit chunk conversation identity changed")
 			break
 		}
@@ -336,7 +346,9 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 			break
 		}
 		outputs = append(outputs, securityaudit.ChunkOutput{Identity: identity, Output: execution.Output})
-		resume = AgentResume{ThreadID: turnResult.ThreadID, SessionID: turnResult.SessionID}
+		if !resumeUnsupported {
+			resume = AgentResume{ThreadID: turnResult.ThreadID, SessionID: turnResult.SessionID}
+		}
 	}
 	execution.CompletedAt = r.now().UTC()
 	runResult.Tokens.RuntimeSeconds = runtimeSeconds(startedAt, execution.CompletedAt)

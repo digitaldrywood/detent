@@ -227,6 +227,10 @@ func sameTreeAsCurrentFirstParent(ctx context.Context, git GitRunner, base strin
 }
 
 func History(ctx context.Context, git GitRunner, base, head string, paths []string) error {
+	return HistoryWithBlobRestore(ctx, git, base, head, paths, nil)
+}
+
+func HistoryWithBlobRestore(ctx context.Context, git GitRunner, base, head string, paths []string, restoreBlobs func(context.Context, []string) error) error {
 	if _, err := git(ctx, "merge-base", "--is-ancestor", base, head); err != nil {
 		return fmt.Errorf("%w: checkpoint base changed", ErrUnsafe)
 	}
@@ -234,7 +238,8 @@ func History(ctx context.Context, git GitRunner, base, head string, paths []stri
 	if err != nil {
 		return err
 	}
-	scanned := make(map[string]struct{})
+	seen := make(map[string]struct{})
+	var oids []string
 	for _, commit := range commits {
 		args, err := CommitDiffTreeArgs(ctx, git, base, commit, "--raw", "--no-abbrev")
 		if err != nil {
@@ -273,13 +278,21 @@ func History(ctx context.Context, git GitRunner, base, head string, paths []stri
 			if newMode != "100644" && newMode != "100755" {
 				return fmt.Errorf("%w: selected history must contain regular files", ErrUnsafe)
 			}
-			if _, ok := scanned[newOID]; ok {
+			if _, ok := seen[newOID]; ok {
 				continue
 			}
-			if err := scanBlob(ctx, git, newOID); err != nil {
-				return err
-			}
-			scanned[newOID] = struct{}{}
+			seen[newOID] = struct{}{}
+			oids = append(oids, newOID)
+		}
+	}
+	if restoreBlobs != nil && len(oids) > 0 {
+		if err := restoreBlobs(ctx, oids); err != nil {
+			return err
+		}
+	}
+	for _, oid := range oids {
+		if err := scanBlob(ctx, git, oid); err != nil {
+			return err
 		}
 	}
 	return nil

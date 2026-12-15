@@ -245,3 +245,39 @@ func TestRestoreGitBlobReturnsContextErrorWithoutFetching(t *testing.T) {
 		})
 	}
 }
+
+func TestRestoreGitBlobsBatchesMissingObjects(t *testing.T) {
+	t.Parallel()
+	repo := initSourceRepo(t)
+	remote := initBareRemote(t)
+	runGit(t, repo, "remote", "add", "origin", remote)
+	runGit(t, repo, "push", "origin", "HEAD:refs/heads/main")
+
+	writeFileDiffFile(t, repo, "first.txt", "first missing blob\n")
+	writeFileDiffFile(t, repo, "second.txt", "second missing blob\n")
+	writeFileDiffFile(t, repo, "present.txt", "already local blob\n")
+	runGit(t, repo, "add", "first.txt", "second.txt", "present.txt")
+	runGit(t, repo, "commit", "-m", "add batch blobs")
+	runGit(t, repo, "push", "origin", "HEAD:refs/heads/retained")
+
+	firstOID := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD:first.txt"))
+	secondOID := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD:second.txt"))
+	presentOID := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD:present.txt"))
+	commitOID := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+
+	removeFixtureBlob(t, repo, firstOID)
+	removeFixtureBlob(t, repo, secondOID)
+
+	if err := restoreGitBlobs(t.Context(), repo, []string{firstOID, presentOID, secondOID, firstOID}, nil); err != nil {
+		t.Fatalf("restoreGitBlobs() error = %v", err)
+	}
+	if got := runGit(t, repo, "cat-file", "blob", firstOID); got != "first missing blob\n" {
+		t.Fatalf("first blob = %q, want %q", got, "first missing blob\n")
+	}
+	if got := runGit(t, repo, "cat-file", "blob", secondOID); got != "second missing blob\n" {
+		t.Fatalf("second blob = %q, want %q", got, "second missing blob\n")
+	}
+	if err := restoreGitBlobs(t.Context(), repo, []string{commitOID}, nil); err == nil || !strings.Contains(err.Error(), "object is a commit, expected blob") {
+		t.Fatalf("restoreGitBlobs(commit) error = %v, want non-blob rejection", err)
+	}
+}

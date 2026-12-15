@@ -236,6 +236,25 @@ func FetchBlob(ctx context.Context, path, remote, oid string, extraEnv []string)
 	if !ValidHead(oid) {
 		return errors.New("blob fetch requires a full object ID")
 	}
+	return FetchBlobs(ctx, path, remote, []string{oid}, extraEnv)
+}
+
+func FetchBlobs(ctx context.Context, path, remote string, oids []string, extraEnv []string) error {
+	if len(oids) == 0 {
+		return nil
+	}
+	unique := make([]string, 0, len(oids))
+	seen := make(map[string]struct{}, len(oids))
+	for _, oid := range oids {
+		if !ValidHead(oid) {
+			return errors.New("blob fetch requires a full object ID")
+		}
+		if _, ok := seen[oid]; ok {
+			continue
+		}
+		seen[oid] = struct{}{}
+		unique = append(unique, oid)
+	}
 	source, err := readPublicationMetadata(ctx, path, "")
 	if err != nil {
 		return err
@@ -255,8 +274,9 @@ func FetchBlob(ctx context.Context, path, remote, oid string, extraEnv []string)
 	}
 	return withPublicationScratch(ctx, source.format, func(scratch string) error {
 		env := append(remoteEnv, "GIT_OBJECT_DIRECTORY="+objects)
-		args := RemoteArgs("--git-dir="+scratch, "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.file.allow=always", "-c", "protocol.ssh.allow=always",
-			"-c", "core.alternateRefsCommand=true", "-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--no-recurse-submodules", "--", repository, oid)
+		fetchArgs := append([]string{"--git-dir=" + scratch, "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.file.allow=always", "-c", "protocol.ssh.allow=always",
+			"-c", "core.alternateRefsCommand=true", "-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--no-recurse-submodules", "--", repository}, unique...)
+		args := RemoteArgs(fetchArgs...)
 		_, err := withCommandEnvironment(ctx, path, env, true, "", RunCommand, args...)
 		var commandErr *CommandError
 		if errors.As(err, &commandErr) {
