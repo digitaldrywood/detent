@@ -35,35 +35,35 @@ type reportsBucket struct {
 }
 
 type HostedReportsReport struct {
-	Pipeline      PipelineReport         `json:"pipeline"`
-	Requests      *requestmetrics.Report `json:"requests,omitempty"`
+	Pipeline      PipelineReport                       `json:"pipeline"`
+	Requests      *requestmetrics.Report               `json:"requests,omitempty"`
 	Analytics     NativeAnalyticsProject               `json:"analytics"`
 	BlockedNights []operatortool.AnalyticsBlockedNight `json:"blocked_nights"`
 	Completion    reportsCompletion                    `json:"completion"`
-	Previous      reportsCompletion      `json:"previous"`
-	Series        []reportsSeriesBucket  `json:"series"`
-	FailedIssues  int                    `json:"failed_issues"`
-	Runners       []reportsRunner        `json:"runners"`
-	OpenWork      ReportsOpenWork        `json:"open_work"`
-	Prior         reportsPrior           `json:"prior"`
-	Stages        []reportdata.Stage     `json:"stages"`
-	Spend         []reportdata.Spend     `json:"spend"`
-	Throughput    []reportsBucket        `json:"throughput"`
-	Titles        map[string]string      `json:"titles"`
-	Coverage      []diagnosticsCoverage  `json:"coverage"`
-	Rework        []ReportClassTotal     `json:"rework_classes"`
-	Failures      []ReportClassTotal     `json:"failure_classes"`
-	Tokens        int64                  `json:"tokens"`
-	Input         int64                  `json:"input"`
-	Cached        int64                  `json:"cached"`
-	Cost          float64                `json:"cost_usd"`
-	FirstTry      *float64               `json:"first_try_percent"`
-	Cancelled     int                    `json:"cancelled"`
-	PriorCost     *float64               `json:"previous_cost_usd,omitempty"`
-	PriorFirst    *float64               `json:"previous_first_try_percent"`
-	PriorFailed   *int                   `json:"previous_failed,omitempty"`
-	Unavailable   []string               `json:"unavailable"`
-	PriorRecorded bool                   `json:"prior_recorded"`
+	Previous      reportsCompletion                    `json:"previous"`
+	Series        []reportsSeriesBucket                `json:"series"`
+	FailedIssues  int                                  `json:"failed_issues"`
+	Runners       []reportsRunner                      `json:"runners"`
+	OpenWork      ReportsOpenWork                      `json:"open_work"`
+	Prior         reportsPrior                         `json:"prior"`
+	Stages        []reportdata.Stage                   `json:"stages"`
+	Spend         []reportdata.Spend                   `json:"spend"`
+	Throughput    []reportsBucket                      `json:"throughput"`
+	Titles        map[string]string                    `json:"titles"`
+	Coverage      []diagnosticsCoverage                `json:"coverage"`
+	Rework        []ReportClassTotal                   `json:"rework_classes"`
+	Failures      []ReportClassTotal                   `json:"failure_classes"`
+	Tokens        int64                                `json:"tokens"`
+	Input         int64                                `json:"input"`
+	Cached        int64                                `json:"cached"`
+	Cost          float64                              `json:"cost_usd"`
+	FirstTry      *float64                             `json:"first_try_percent"`
+	Cancelled     int                                  `json:"cancelled"`
+	PriorCost     *float64                             `json:"previous_cost_usd,omitempty"`
+	PriorFirst    *float64                             `json:"previous_first_try_percent"`
+	PriorFailed   *int                                 `json:"previous_failed,omitempty"`
+	Unavailable   []string                             `json:"unavailable"`
+	PriorRecorded bool                                 `json:"prior_recorded"`
 	firstTry      reportsRatio
 	priorFirst    reportsRatio
 	// firstTryMissing and priorFirstMissing mark a rate that had landings

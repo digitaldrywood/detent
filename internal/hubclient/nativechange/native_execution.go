@@ -32,48 +32,48 @@ import (
 )
 
 type nativeExecution struct {
-	phaseSource       *tracker.NativePhaseReceipt
-	phasePlanDigest   string
+	phaseSource           *tracker.NativePhaseReceipt
+	phasePlanDigest       string
 	phaseReservation      atomic.Pointer[providercapacity.Reservation]
 	phaseCapacityProbe    atomic.Pointer[providercapacity.Outage]
 	phaseCapacityProbeSet atomic.Bool
-	preStartRefusal   atomic.Pointer[tracker.NativePreStartRefusal]
-	completionOwner   atomic.Bool
-	preparedPublisher atomic.Bool
-	recovery          atomic.Pointer[tracker.NativeRecovery]
-	stepReviews       *tracker.ChangeDetail
-	stepDiscussion    []tracker.NativeComment
-	workerMu          sync.Mutex
-	workerCloseMu     sync.Mutex
-	cancelMu          sync.Mutex
-	reviewDone        <-chan struct{}
-	supervisorDone    <-chan struct{}
-	supervisorCause   func() error
-	supervisionLost   bool
-	authorityLoss     error
-	unretiredProvider bool
-	workers           []func(context.Context) error
-	workerLauncher    func(context.Context, runner.RunRequest) (runner.RunResult, error)
-	reasonGenerator   runner.DependencyReasonGenerator
-	reasonRefreshWG   sync.WaitGroup
-	diagnostic        runnerauth.DiagnosticAttempt
-	diagnosticMu      sync.Mutex
-	reconnecting      bool
-	validation        *gate.CommandResult
-	usageStartedAt    time.Time
-	artifacts         nativeArtifacts
-	scheduler         *executionAuthority
-	claim             nativeClaim
-	mu                sync.Mutex
-	data              tracker.NativeRunData
-	evidenceSource    func(context.Context, string) (runner.ValidationEvidence, error)
-	integrationSource func(context.Context, tracker.ChangeVersion, string) (workspace.LandResult, error)
-	publicationSource func(context.Context, tracker.ChangeVersion, workspace.LandOptions) (workspace.GitHubPublication, error)
-	publication       *tracker.NativePRPublication
-	rejected          *tracker.NativeRunEvent
-	pending           *tracker.NativeRunEvent
-	observations      []tracker.NativeRunEvent
-	cancel            context.CancelCauseFunc
+	preStartRefusal       atomic.Pointer[tracker.NativePreStartRefusal]
+	completionOwner       atomic.Bool
+	preparedPublisher     atomic.Bool
+	recovery              atomic.Pointer[tracker.NativeRecovery]
+	stepReviews           *tracker.ChangeDetail
+	stepDiscussion        []tracker.NativeComment
+	workerMu              sync.Mutex
+	workerCloseMu         sync.Mutex
+	cancelMu              sync.Mutex
+	reviewDone            <-chan struct{}
+	supervisorDone        <-chan struct{}
+	supervisorCause       func() error
+	supervisionLost       bool
+	authorityLoss         error
+	unretiredProvider     bool
+	workers               []func(context.Context) error
+	workerLauncher        func(context.Context, runner.RunRequest) (runner.RunResult, error)
+	reasonGenerator       runner.DependencyReasonGenerator
+	reasonRefreshWG       sync.WaitGroup
+	diagnostic            runnerauth.DiagnosticAttempt
+	diagnosticMu          sync.Mutex
+	reconnecting          bool
+	validation            *gate.CommandResult
+	usageStartedAt        time.Time
+	artifacts             nativeArtifacts
+	scheduler             *executionAuthority
+	claim                 nativeClaim
+	mu                    sync.Mutex
+	data                  tracker.NativeRunData
+	evidenceSource        func(context.Context, string) (runner.ValidationEvidence, error)
+	integrationSource     func(context.Context, tracker.ChangeVersion, string) (workspace.LandResult, error)
+	publicationSource     func(context.Context, tracker.ChangeVersion, workspace.LandOptions) (workspace.GitHubPublication, error)
+	publication           *tracker.NativePRPublication
+	rejected              *tracker.NativeRunEvent
+	pending               *tracker.NativeRunEvent
+	observations          []tracker.NativeRunEvent
+	cancel                context.CancelCauseFunc
 	// diffSource computes the stored attempt diff the execution posts before
 	// every checkpoint and before the finish. It is
 	// nil for a run with no worktree to describe.
