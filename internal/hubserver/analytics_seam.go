@@ -35,6 +35,7 @@ func (s *Service) analyticsService() *analytics.Service {
 		RunDetailStoreFor:            s.runDetailStoreFor,
 		UsageReadableProjects:        s.usageReadableProjects,
 		ReadOrganizationProductivity: s.readOrganizationProductivityForAnalytics,
+		ExportOperationsReport:       s.exportOperationsReportForAnalytics,
 		AdminRequestMetrics:          s.adminRequestMetrics,
 		AdminRouteLatency:            s.adminRouteLatency,
 	})

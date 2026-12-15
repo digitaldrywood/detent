@@ -41,6 +41,9 @@ func (s *Service) ExecuteRead(ctx context.Context, call operatortool.Call) (oper
 	if call.Name == operatortool.Reports && r.Scope == "organization" && s.deps.ReadOrganizationProductivity != nil {
 		return s.deps.ReadOrganizationProductivity(ctx, credential, r, w)
 	}
+	if call.Name == operatortool.ReportsExport && s.deps.ExportOperationsReport != nil {
+		return s.deps.ExportOperationsReport(ctx, credential, r, w)
+	}
 	if _, _, cursorErr := PagingContext(ctx, r.PopulationCursor); cursorErr != nil {
 		return operatortool.Result{}, operatortool.ErrInvalidArguments
 	}

@@ -357,6 +357,9 @@ func (s *Service) readProjectReportFromRollups(ctx context.Context, projectStrs 
 		out.Unavailable = slices.DeleteFunc(out.Unavailable, func(v string) bool { return v == "recorded_usage" })
 	} else {
 		out.Tokens, out.Input, out.Cached = 0, 0, 0
+		if !slices.Contains(out.Unavailable, "recorded_usage") {
+			out.Unavailable = append(out.Unavailable, "recorded_usage")
+		}
 	}
 	if curCompComplete {
 		out.Completion.Cost = float64(curCompCostMicros) / reportRollupBucketMicros

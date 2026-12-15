@@ -135,7 +135,7 @@ func TestCatalogDecoderContract(t *testing.T) {
 		}
 	}
 	targets[Activity] = reflect.TypeFor[ActivityRequest]()
-	for _, name := range []string{AnalyticsDashboard, TimeSeries, Reports} {
+	for _, name := range []string{AnalyticsDashboard, TimeSeries, Reports, ReportsExport} {
 		targets[name] = reflect.TypeFor[AnalyticsRequest]()
 	}
 	for _, name := range []string{InstanceHealth, NativeCapabilities, GetRunnerUpdate, GetUrgentRunnerUpdate, MarkUrgentRunnerUpdate, GetRunnerRouting, ListRunnerRouting, GetRunnerCapacity, UpdateRunnerCapacity, UpdateRunnerRouting, UpdateRunnerHost, UpdateApply, HostedFleet, GitHubRequestCounts, CreateRunnerEnrollment, RevokeRunnerEnrollment, RevokeRunnerIdentity, CapacityClear} {
