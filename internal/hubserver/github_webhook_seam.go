@@ -16,11 +16,11 @@ import (
 
 func (s *Service) gitHubWebhookIntegration(scope hubscope.NativeScope) githubwebhook.Integration {
 	return githubwebhook.Integration{Scope: s.authorization().Scope(scope), Repository: scope.IntegrationRepository,
-		Import: func(ctx context.Context, repository, key, eventAction string, preview tracker.GitHubIssuePreview, snapshot tracker.GitHubIssueSnapshot) error {
+		Import: func(ctx context.Context, repository, key, eventAction, scheduledOriginBody string, preview tracker.GitHubIssuePreview, snapshot tracker.GitHubIssueSnapshot) error {
 			scope := scope
 			scope.IntegrationRepository = repository
 			if eventAction != "issues.opened" {
-				_, err := s.githubImportService().ImportUnadmittedSnapshotRecord(ctx, scope, key, preview, snapshot, "Triage", nil)
+				_, err := s.githubImportService().ImportUnadmittedSnapshotRecord(ctx, scope, key, scheduledOriginBody, preview, snapshot, "Triage", nil)
 				return err
 			}
 			_, err := s.githubImportService().ImportSnapshotRecord(ctx, scope, key, preview, snapshot, "Triage", nil)

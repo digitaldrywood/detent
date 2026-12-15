@@ -1421,7 +1421,13 @@ func (s *Service) runWorkItemRecordMutation(ctx context.Context, scope hubscope.
 
 func (s *Service) prepareLinkedScheduledDuplicate(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.WorkItemRecordPlan, request tracker.CreateIssue) (hubrecords.WorkItemRecordPlan, *workduplicates.Search, bool, error) {
 	verified := scope.ScheduledRepair
-	if scope.IntegrationRepository == "" || verified == nil || verified.ImportURL != request.GitHubIssueURL || verified.ImportReason != "" || verified.PolicyID == "" || request.Title != "" || request.Body != "" || request.Priority != nil {
+	if scope.IntegrationRepository == "" || verified == nil || verified.ImportURL != request.GitHubIssueURL || request.Title != "" || request.Body != "" || request.Priority != nil {
+		return plan, nil, false, nil
+	}
+	if verified.Restrictive {
+		return s.prepareLinkedScheduledExistingOwner(ctx, scope, plan, verified.ImportBody)
+	}
+	if verified.ImportReason != "" || verified.PolicyID == "" {
 		return plan, nil, false, nil
 	}
 	if !slices.ContainsFunc(plan.Project.States, func(state tracker.NativeState) bool {
@@ -1480,6 +1486,30 @@ func (s *Service) prepareLinkedScheduledDuplicate(ctx context.Context, scope hub
 	comment := tracker.CreateComment{Body: body, Provenance: &tracker.Provenance{Provider: "github", ExternalID: externalID, AuthorID: authorID, CreatedAt: now, UpdatedAt: now, ObservedAt: now}}
 	matched, err = s.planWorkItemRecord(ctx, scope, matched, comment)
 	return matched, search, true, err
+}
+
+func (s *Service) prepareLinkedScheduledExistingOwner(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.WorkItemRecordPlan, body string) (hubrecords.WorkItemRecordPlan, *workduplicates.Search, bool, error) {
+	origin, ok := issueorigin.Parse(body)
+	if !ok || origin.Kind != "doctor" || origin.Instance != "github-actions" {
+		return plan, nil, false, nil
+	}
+	search, err := s.prepareWorkItemDuplicates(ctx, scope, tracker.CreateIssue{Body: body}, true)
+	if err != nil || len(search.Matches) == 0 {
+		return plan, search, false, err
+	}
+	candidate := search.Matches[0]
+	matched, err := s.loadWorkItemPlan(ctx, scope, string(candidate.WorkItemID), "", tracker.CreateComment{})
+	if err != nil {
+		return plan, search, false, err
+	}
+	if !hubrecords.SameWorkItemProjectPlan(plan.Project, matched.Project) {
+		return plan, search, false, hubapi.NativeConflict(0)
+	}
+	if matched.Issue.Revision != candidate.Revision || matched.Issue.Archived {
+		return plan, search, false, hubapi.NativeConflict(matched.Issue.Revision)
+	}
+	matched.Existing = true
+	return matched, search, true, nil
 }
 
 func (s *Service) mutateCompatibilityDependency(ctx context.Context, scope hubscope.NativeScope, source corestore.WorkItem, request operatortool.WorkArguments, command tracker.Mutation) (json.RawMessage, error) {

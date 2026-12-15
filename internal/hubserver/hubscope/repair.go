@@ -48,6 +48,7 @@ type NativeScheduledRepair struct {
 	SourceLabel      string                 `json:"-"`
 	SourceExternalID string                 `json:"-"`
 	LabelUpdate      bool                   `json:"-"`
+	Restrictive      bool                   `json:"-"`
 	Evidence         gate.ScheduledEvidence `json:"-"`
 	ImportURL        string                 `json:"-"`
 	ImportBody       string                 `json:"-"`

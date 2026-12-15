@@ -980,6 +980,235 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 			})
 		}
 	})
+	t.Run("duplicate fingerprint occurrence preserves owner on restrictive deliveries", func(t *testing.T) {
+		t.Parallel()
+		owner, name, _ := strings.Cut(repository, "/")
+		sha := strings.Repeat("a", 40)
+		definition := "## Issue Contract\n- Acceptance criteria\n- Must not break\n- How we know it worked\n- Invariants touched\n- Safety regression\n"
+		for _, tc := range []struct {
+			name        string
+			action      string
+			state       string
+			labels      []string
+			addedLabel  string
+			editedBody  string
+			changesFrom string
+		}{
+			{
+				name:   "closed",
+				action: "closed",
+				state:  "closed",
+				labels: []string{"detent:auto-fix"},
+			},
+			{
+				name:       "unlabeled",
+				action:     "unlabeled",
+				state:      "open",
+				labels:     []string{"hotfix"},
+				addedLabel: "detent:auto-fix",
+			},
+			{
+				name:       "edited with no-dispatch",
+				action:     "edited",
+				state:      "open",
+				labels:     []string{"detent:auto-fix"},
+				editedBody: "\n<!-- detent:no-dispatch -->",
+			},
+			{
+				name:        "edited removing origin stamp",
+				action:      "edited",
+				state:       "open",
+				labels:      []string{"detent:auto-fix"},
+				editedBody:  "Edited without origin metadata",
+				changesFrom: "use-original",
+			},
+			{
+				name:       "restrictive labeled requires-human-review",
+				action:     "labeled",
+				state:      "open",
+				labels:     []string{"detent:auto-fix", "requires-human-review"},
+				addedLabel: "requires-human-review",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				client := &scriptedRESTClient{t: t}
+				service, err := openGitHubService(t, hubserver.Config{InitialAdminToken: []byte(token), GitHubWebhookSecret: []byte(secret), ImportBackend: hubgithub.NewImporter(client), ReconcileBackend: staticReconcileBackend{owner: owner, name: name}, WebhookMaintenanceInterval: time.Hour, Content: newContentStore(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := service.Close(); err != nil {
+						t.Error(err)
+					}
+				})
+				api := func(method, path string, input, output any) {
+					t.Helper()
+					raw, err := json.Marshal(input)
+					if err != nil {
+						t.Fatal(err)
+					}
+					request := httptest.NewRequest(method, path, bytes.NewReader(raw))
+					request.Header.Set("Authorization", "Bearer "+token)
+					request.Header.Set("Content-Type", "application/json")
+					response := httptest.NewRecorder()
+					service.Handler().ServeHTTP(response, request)
+					expected := http.StatusOK
+					if method == http.MethodPost && strings.HasSuffix(path, "/projects") {
+						expected = http.StatusCreated
+					}
+					if response.Code != expected {
+						t.Fatalf("%s %s: %d %s", method, path, response.Code, response.Body.String())
+					}
+					if output != nil {
+						if err := json.Unmarshal(response.Body.Bytes(), output); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				var organizations tracker.Page[struct {
+					ID tracker.OrganizationID `json:"organization_id"`
+				}]
+				api(http.MethodGet, "/api/v2/organizations", nil, &organizations)
+				base := "/api/v2/organizations/" + string(organizations.Items[0].ID) + "/projects"
+				var project tracker.NativeProject
+				api(http.MethodPost, base, map[string]any{"idempotency_key": "project", "name": "Scheduled duplicate restrictive fixture", "grant_access": true, "states": []tracker.NativeState{{Name: "Backlog"}, {Name: "Blocked"}, {Name: "Triage"}, {Name: "Todo", Dispatchable: true}, {Name: "Done", Terminal: true}}}, &project)
+				base += "/" + string(project.ID)
+				api(http.MethodPost, base+"/integration/repository", map[string]string{"idempotency_key": "bind", "expected_revision": "1", "repository": repository}, nil)
+				workflow, err := config.ParseProjectDefinition(config.ProjectDefinitionSources{Workflow: []byte(definition + "\n## Scheduled CI repair contract\nNew verified GitHub Actions CI repair reports enter Todo with High priority.\n" + trustedRule + "\n" + strings.ReplaceAll(defaultCriteria, "## ", "### ")), Config: []byte("schema: 1\ntracker:\n  kind: hub_native\n  repository: " + repository + "\n  lanes:\n    - {name: Backlog, role: holding}\n    - {name: Blocked, role: holding}\n    - {name: Triage, role: holding}\n    - {name: Todo, role: active}\n    - {name: Done, role: terminal}\n"), HasConfig: true, ConfigPath: "detent.yaml"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				workflow.Definition.Revision = sha
+				descriptor, err := config.ResolvePolicy(workflow)
+				if err != nil {
+					t.Fatal(err)
+				}
+				api(http.MethodPut, base+"/policy", policy.Change{Policy: descriptor}, nil)
+				evidence1 := gate.ScheduledEvidence{Schema: 1, Repository: repository, OccurrenceKey: strings.Repeat("b", 64), RunID: "123", RunAttempt: "1", JobID: "456", JobName: "Verify", RunURL: "https://github.com/" + repository + "/actions/runs/123/attempts/1", JobURL: "https://github.com/" + repository + "/actions/jobs/456", HeadSHA: sha, Conclusion: "failure"}
+				body1 := issueorigin.Stamp(defaultCriteria+"\n\n## Diagnostic evidence\nFirst occurrence.", issueorigin.Origin{Kind: "doctor", Instance: "github-actions", Source: evidence1.RunURL, Fingerprint: "scheduled-verify"}) + evidence1.Stamp()
+				evidence2 := gate.ScheduledEvidence{Schema: 1, Repository: repository, OccurrenceKey: strings.Repeat("c", 64), RunID: "124", RunAttempt: "1", JobID: "457", JobName: "Verify", RunURL: "https://github.com/" + repository + "/actions/runs/124/attempts/1", JobURL: "https://github.com/" + repository + "/actions/jobs/457", HeadSHA: sha, Conclusion: "failure"}
+				body2 := issueorigin.Stamp(defaultCriteria+"\n\n## Diagnostic evidence\nSecond occurrence.", issueorigin.Origin{Kind: "doctor", Instance: "github-actions", Source: evidence2.RunURL, Fingerprint: "scheduled-verify"}) + evidence2.Stamp()
+				sendIssueWebhook := func(delivery, action, nodeID string, number int, issueState, updatedAt, issueBody string, labels []string, addedLabel, changesBodyFrom string) {
+					t.Helper()
+					webhookLabels := make([]map[string]string, 0, len(labels))
+					for _, label := range labels {
+						webhookLabels = append(webhookLabels, map[string]string{"name": label})
+					}
+					bodyMap := map[string]any{
+						"action":     action,
+						"repository": map[string]any{"node_id": "R_example", "name": name, "full_name": repository, "owner": map[string]string{"login": owner}},
+						"issue":      map[string]any{"node_id": nodeID, "number": number, "title": "Scheduled Verify failure", "body": issueBody, "html_url": fmt.Sprintf("https://github.com/%s/issues/%d", repository, number), "state": issueState, "user": map[string]string{"login": "github-actions[bot]"}, "labels": webhookLabels, "assignees": []string{}, "created_at": "2026-10-01T00:00:00Z", "updated_at": updatedAt},
+					}
+					if addedLabel != "" {
+						bodyMap["label"] = map[string]string{"name": addedLabel}
+					}
+					if changesBodyFrom != "" {
+						bodyMap["changes"] = map[string]any{"body": map[string]string{"from": changesBodyFrom}}
+					}
+					payload, err := json.Marshal(bodyMap)
+					if err != nil {
+						t.Fatal(err)
+					}
+					signature := hmac.New(sha256.New, []byte(secret))
+					if _, err := signature.Write(payload); err != nil {
+						t.Fatal(err)
+					}
+					request := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/github", bytes.NewReader(payload))
+					request.Header.Set("X-GitHub-Delivery", delivery)
+					request.Header.Set("X-GitHub-Event", "issues")
+					request.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(signature.Sum(nil)))
+					request.Header.Set("Content-Type", "application/json")
+					response := httptest.NewRecorder()
+					service.Handler().ServeHTTP(response, request)
+					if response.Code != http.StatusAccepted {
+						t.Fatalf("webhook %s: %d %s", delivery, response.Code, response.Body.String())
+					}
+				}
+				maintain := func() {
+					t.Helper()
+					tenant := hubmaintenance.Tenant{Organization: "org_example", Generation: 1}
+					pageBudget := hubmaintenance.Budget{Items: hubmaintenance.ItemLimit, Bytes: hubmaintenance.ByteLimit}
+					for range 64 {
+						worked, err := service.WorkItemPageMaintenanceFeature().Step(pageBudget.Context(t.Context(), tenant), tenant, pageBudget)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if !worked.Progress {
+							break
+						}
+					}
+					var cursor tracker.NativeWorkItemID
+					for range 64 {
+						maintenanceContext := (hubmaintenance.Budget{Items: 10, Bytes: hubserver.BoardMaintenanceBytes}).Context(t.Context(), tenant)
+						next, more, err := service.MaintainBoardRecord(maintenanceContext, "org_example", cursor)
+						if err != nil {
+							t.Fatal(err)
+						}
+						cursor = next
+						if !more {
+							return
+						}
+					}
+				}
+				sendIssueWebhook("open-owner-19", "opened", "I_dup_19", 19, "open", "2026-10-01T00:00:00Z", body1, []string{"detent:auto-fix"}, "", "")
+				var issues tracker.Page[tracker.NativeIssue]
+				testenv.WaitUntil(t, t.Context(), func() error {
+					maintain()
+					api(http.MethodGet, base+"/work-items", nil, &issues)
+					if len(issues.Items) == 0 {
+						return errors.New("waiting for initial issue projection")
+					}
+					return nil
+				})
+				var ownerIssue tracker.NativeIssue
+				api(http.MethodGet, base+"/work-items/"+string(issues.Items[0].WorkItemID), nil, &ownerIssue)
+				if ownerIssue.State != "Todo" || ownerIssue.Priority == nil || *ownerIssue.Priority != 1 {
+					t.Fatalf("initial owner issue = %+v, want Todo priority 1", ownerIssue)
+				}
+				api(http.MethodPatch, base+"/work-items/"+string(ownerIssue.WorkItemID), tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "operator-reprioritize"}, ExpectedRevision: ownerIssue.Revision, Priority: tracker.SetPriority(new(3))}, &ownerIssue)
+				maintain()
+				sendIssueWebhook("open-dup-20", "opened", "I_dup_20", 20, "open", "2026-10-01T00:01:00Z", body2, []string{"detent:auto-fix"}, "", "")
+				maintain()
+				api(http.MethodGet, base+"/work-items", nil, &issues)
+				if len(issues.Items) != 1 {
+					t.Fatalf("after duplicate opened work items = %d, want 1", len(issues.Items))
+				}
+				var beforeComments tracker.Page[tracker.NativeComment]
+				api(http.MethodGet, base+"/work-items/"+string(ownerIssue.WorkItemID)+"/comments", nil, &beforeComments)
+				if len(beforeComments.Items) != 1 {
+					t.Fatalf("after duplicate opened comments = %d, want 1", len(beforeComments.Items))
+				}
+				api(http.MethodGet, base+"/work-items/"+string(ownerIssue.WorkItemID), nil, &ownerIssue)
+				restrictiveBody := body2
+				changesFrom := ""
+				if tc.changesFrom == "use-original" {
+					restrictiveBody = tc.editedBody
+					changesFrom = body2
+				} else if tc.editedBody != "" {
+					restrictiveBody = body2 + tc.editedBody
+				}
+				sendIssueWebhook("restrictive-dup-20", tc.action, "I_dup_20", 20, tc.state, "2026-10-01T00:02:00Z", restrictiveBody, tc.labels, tc.addedLabel, changesFrom)
+				sendIssueWebhook("restrictive-dup-20-replay", tc.action, "I_dup_20", 20, tc.state, "2026-10-01T00:02:00Z", restrictiveBody, tc.labels, tc.addedLabel, changesFrom)
+				maintain()
+				api(http.MethodGet, base+"/work-items", nil, &issues)
+				if len(issues.Items) != 1 {
+					t.Fatalf("after restrictive delivery on reused URL work items = %d, want 1", len(issues.Items))
+				}
+				var afterOwner tracker.NativeIssue
+				api(http.MethodGet, base+"/work-items/"+string(ownerIssue.WorkItemID), nil, &afterOwner)
+				if afterOwner.State != "Todo" || afterOwner.Priority == nil || *afterOwner.Priority != 3 || afterOwner.Revision != ownerIssue.Revision || afterOwner.LinkedSource == nil || afterOwner.LinkedSource.URL != fmt.Sprintf("https://github.com/%s/issues/19", repository) {
+					t.Fatalf("owner intent mutated after restrictive delivery: got %+v, want rev=%d state=Todo priority=3 url=issues/19", afterOwner, ownerIssue.Revision)
+				}
+				var afterComments tracker.Page[tracker.NativeComment]
+				api(http.MethodGet, base+"/work-items/"+string(ownerIssue.WorkItemID)+"/comments", nil, &afterComments)
+				if len(afterComments.Items) != 1 {
+					t.Fatalf("occurrence comments after restrictive delivery = %d, want 1", len(afterComments.Items))
+				}
+				client.assertDone()
+			})
+		}
+	})
 }
 
 func newContentStore() entryauthority.ContentHandler {

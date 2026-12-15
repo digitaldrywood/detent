@@ -227,7 +227,8 @@ func (s *Service) Apply(ctx context.Context, scope Integration, row projectstore
 	if err != nil && !missing {
 		return err
 	}
-	unlinkedRestrictiveScheduled := missing && row.EventType == "issues" && isScheduledReportWebhook(source.Body, payload) && isRestrictiveScheduledWebhook(row.Action, source, payload)
+	scheduledOriginBody := scheduledReportOriginBody(source.Body, payload)
+	unlinkedRestrictiveScheduled := missing && row.EventType == "issues" && scheduledOriginBody != "" && isRestrictiveScheduledWebhook(row.Action, source, payload)
 	if missing && (row.EventType != "issues" || row.Action != "opened") && !unlinkedRestrictiveScheduled {
 		return nil
 	}
@@ -263,7 +264,7 @@ func (s *Service) Apply(ctx context.Context, scope Integration, row projectstore
 	}
 	key := "webhook:" + identity
 	if missing {
-		err = scope.Import(ctx, scope.Repository, key, row.EventType+"."+row.Action, tracker.GitHubIssuePreview{Number: number, ID: source.NodeID, URL: canonical}, snapshot)
+		err = scope.Import(ctx, scope.Repository, key, row.EventType+"."+row.Action, scheduledOriginBody, tracker.GitHubIssuePreview{Number: number, ID: source.NodeID, URL: canonical}, snapshot)
 		return err
 	}
 	if row.EventType == "issues" && (row.Action == "closed" || row.Action == "reopened") {
@@ -278,11 +279,14 @@ func (s *Service) Apply(ctx context.Context, scope Integration, row projectstore
 	return err
 }
 
-func isScheduledReportWebhook(body string, payload Payload) bool {
+func scheduledReportOriginBody(body string, payload Payload) string {
 	if isScheduledReportBody(body) {
-		return true
+		return body
 	}
-	return payload.Changes != nil && payload.Changes.Body != nil && isScheduledReportBody(payload.Changes.Body.From)
+	if payload.Changes != nil && payload.Changes.Body != nil && isScheduledReportBody(payload.Changes.Body.From) {
+		return payload.Changes.Body.From
+	}
+	return ""
 }
 
 func isScheduledReportBody(body string) bool {
