@@ -302,7 +302,7 @@ func SelectBackendForRole[B any](set BackendSet[B], issue connector.Issue, ctx s
 	if !explicitStage && !explicitRole && isReadOnlyRole(role) {
 		selection, backend, backendConfig = selectReadOnlyFallback(set, issue, ctx, role, selection, backend, backendConfig)
 	}
-	if explicitModelAllowed {
+	if explicitModelAllowed && normalizeRole(role) != effectiveRole {
 		if s, b, cfg, ok, stageErr := stageAllowedBackendSelection(set, role, backendConfig); stageErr != nil {
 			var zero B
 			return RouteSelection{}, zero, config.AgentBackend{}, stageErr
@@ -465,7 +465,7 @@ func SelectRequestBackend[B any](set BackendSet[B], req SelectionRequest, ctx se
 	}
 	backend, ok := set.Backends[identity.BackendID]
 	backendConfig := set.BackendConfigs[identity.BackendID]
-	if explicitModelAllowed && !set.ModelSelection.AppliesToStageBackendKind(normalizedRole, identity.BackendKind) {
+	if explicitModelAllowed && normalizedRole != effectiveRole && !set.ModelSelection.AppliesToStageBackendKind(normalizedRole, identity.BackendKind) {
 		if _, _, _, _, stageErr := stageAllowedBackendSelection(set, role, config.AgentBackend{Kind: identity.BackendKind}); stageErr != nil {
 			var zero B
 			return RouteSelection{}, zero, config.AgentBackend{}, stageErr

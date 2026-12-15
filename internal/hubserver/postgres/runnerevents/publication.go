@@ -419,6 +419,16 @@ func (f *Session) DeleteUncertainContentObjects(ctx context.Context, keys []stri
 	return writer.DeleteUncertainContentObjects(ctx, keys)
 }
 
+func (f *Session) ReferencedAttachmentObjects(ctx context.Context, keys []string) ([]bool, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	if err := f.Flush(ctx); err != nil {
+		return nil, err
+	}
+	return f.Writer.ReferencedAttachmentObjects(ctx, keys)
+}
+
 func (f *Session) ConsumeUncertainContentObjects(ctx context.Context, keys []string) error {
 	if len(keys) == 0 {
 		return nil
@@ -433,6 +443,22 @@ func (f *Session) ConsumeUncertainContentObjects(ctx context.Context, keys []str
 		return nil
 	}
 	return writer.ConsumeUncertainContentObjects(ctx, keys)
+}
+
+func (f *Session) ConsumePreexistingUncertainContentObjects(ctx context.Context, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	if err := f.Flush(ctx); err != nil {
+		return err
+	}
+	writer, ok := f.Writer.(interface {
+		ConsumePreexistingUncertainContentObjects(context.Context, []string) error
+	})
+	if !ok {
+		return nil
+	}
+	return writer.ConsumePreexistingUncertainContentObjects(ctx, keys)
 }
 
 func (f *Session) ChargeRunEventArchives(ctx context.Context, references []attachment.ArchiveReference, limit int64) (billingstore.UsageResult, error) {

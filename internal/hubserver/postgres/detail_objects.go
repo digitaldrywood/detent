@@ -230,6 +230,44 @@ func (s *session) ConsumeUncertainContentObjects(ctx context.Context, keys []str
 	return nil
 }
 
+func (s *session) ConsumePreexistingUncertainContentObjects(ctx context.Context, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(keys))
+	unique := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if key == "" {
+			continue
+		}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		unique = append(unique, key)
+	}
+	if len(unique) == 0 {
+		return nil
+	}
+	var reclaiming bool
+	err := s.db.QueryRow(ctx, `WITH locked AS (
+ SELECT object_key, reclaiming FROM hub_uncertain_content_objects
+ WHERE organization_id=$1 AND object_key = ANY($2::text[])
+ ORDER BY object_key FOR UPDATE
+), deleted AS (
+ DELETE FROM hub_uncertain_content_objects
+ WHERE organization_id=$1 AND object_key IN (SELECT object_key FROM locked WHERE NOT reclaiming)
+)
+SELECT EXISTS(SELECT 1 FROM locked WHERE reclaiming)`, s.organization, unique).Scan(&reclaiming)
+	if err != nil {
+		return mapError(ctx, err)
+	}
+	if reclaiming {
+		return corestore.ErrSerializationFailure
+	}
+	return nil
+}
+
 func (s *session) DeleteUncertainContentObjects(ctx context.Context, keys []string) error {
 	if len(keys) == 0 {
 		return nil
