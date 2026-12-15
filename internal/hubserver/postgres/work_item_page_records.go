@@ -86,10 +86,22 @@ func (s *session) PublishWorkItemPage(ctx context.Context, candidate viewstore.P
 		return corestore.ErrTenantMismatch
 	}
 	var fingerprints []searchstore.FingerprintRow
+	var authorPrincipal string
 	if item != nil {
 		fingerprints = searchstore.FingerprintRows(candidate.ProjectID, item.Value.Body)
+		authorPrincipal = item.Value.Actor.PrincipalID
 	} else if comment != nil && !comment.Value.Deleted {
 		fingerprints = searchstore.FingerprintRows(candidate.ProjectID, comment.Value.Body)
+		authorPrincipal = comment.Value.Actor.PrincipalID
+	}
+	if len(fingerprints) > 0 {
+		reporterAuthored, err := s.isReporterAuthoredFingerprint(ctx, candidate, authorPrincipal)
+		if err != nil {
+			return err
+		}
+		if reporterAuthored {
+			fingerprints = nil
+		}
 	}
 	var stored bool
 	if err := s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM native_work_item_fingerprints WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND kind=$4 AND record_id=$5)`, s.organization, candidate.ProjectID, candidate.WorkItemID, candidate.Kind, candidate.RecordID).Scan(&stored); err != nil {
@@ -175,6 +187,19 @@ func (s *session) advanceWorkItemPageProjectionRevision(ctx context.Context) err
 	_, err := s.db.Exec(ctx, `INSERT INTO native_work_item_page_progress(organization_id,publication_revision) VALUES($1,1)
  ON CONFLICT(organization_id) DO UPDATE SET publication_revision=native_work_item_page_progress.publication_revision+1`, s.organization)
 	return mapError(ctx, err)
+}
+
+func (s *session) isReporterAuthoredFingerprint(ctx context.Context, candidate viewstore.PageCandidate, authorPrincipal string) (bool, error) {
+	var reporter bool
+	err := s.db.QueryRow(ctx, `SELECT EXISTS(
+ SELECT 1 FROM hosted_members
+ WHERE organization_id=$1 AND role='reporter'
+  AND (
+   ($2<>'' AND principal_id=$2)
+   OR ($3 AND principal_id=(SELECT actor_principal_id FROM issues WHERE organization_id=$1 AND project_id=$4 AND native_id=$5))
+  )
+)`, s.organization, authorPrincipal, candidate.Kind == "comment", candidate.ProjectID, candidate.WorkItemID).Scan(&reporter)
+	return reporter, mapError(ctx, err)
 }
 
 func (s *session) replaceWorkItemFingerprints(ctx context.Context, candidate viewstore.PageCandidate, rows []searchstore.FingerprintRow) error {
