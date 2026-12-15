@@ -290,7 +290,7 @@ func CaptureChangeSource(ctx context.Context, dir, base, head string) (tracker.C
 		if err != nil {
 			return nil, fmt.Errorf("locate object store: %w", err)
 		}
-		release, err := sourceOperationLockFor(common).acquire(ctx)
+		release, err := sourceOperationLockFor(common).Acquire(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("lock object store: %w", err)
 		}

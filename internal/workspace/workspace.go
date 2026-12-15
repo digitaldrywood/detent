@@ -20,12 +20,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/workspace/hookproc"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/sourcelock"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/workpath"
+	"github.com/digitaldrywood/detent/internal/workspace/retention"
 
 	"github.com/google/uuid"
 
@@ -84,16 +85,6 @@ func sessionOwned(info Info, issue Issue) bool {
 	}
 	key := strings.TrimSpace(info.Key)
 	return key != "" && strings.TrimSpace(info.Branch) == workspaceSessionBranchName(key)
-}
-
-var sourceOperationLocks = struct {
-	sync.Mutex
-	bySource map[string]*sourceOperationLock
-}{bySource: make(map[string]*sourceOperationLock)}
-
-type sourceOperationLock struct {
-	permit  chan struct{}
-	waiters atomic.Int32
 }
 
 type Backend interface {
@@ -321,11 +312,7 @@ type LocalGit struct {
 	removeOwnedPath              func(string, string) error
 	scanWorkspacePaths           workspaceProcessScanner
 	retireProcess                func(context.Context, *exec.Cmd, procgroup.Identity) error
-	retentionCursorMu            sync.Mutex
-	attemptCheckoutCursor        string
-	attemptExecCursor            string
-	attemptLandingCursor         string
-	completedWorkspaceCursor     string
+	retentionCursors             retention.Cursors
 	executionScratchCursors      executionScratchPruneCursors
 	gitMaintenance               gitMaintenanceState
 	reworkAfterResetHook         func(context.Context) error
@@ -547,12 +534,6 @@ func newLocalGitContext(ctx context.Context, opts LocalGitOptions, policy *commi
 	}, nil
 }
 
-func newSourceOperationLock() *sourceOperationLock {
-	lock := &sourceOperationLock{permit: make(chan struct{}, 1)}
-	lock.permit <- struct{}{}
-	return lock
-}
-
 func ResolveRetainedRoot(ctx context.Context, sourceRoot, fallback string) (string, error) {
 	output, err := readGitAt(ctx, sourceRoot, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
@@ -588,36 +569,8 @@ func ResolveRetainedRoot(ctx context.Context, sourceRoot, fallback string) (stri
 	return root, nil
 }
 
-func sourceOperationLockFor(sourceRoot string) *sourceOperationLock {
-	key := filepath.Clean(sourceRoot)
-	sourceOperationLocks.Lock()
-	defer sourceOperationLocks.Unlock()
-	lock, ok := sourceOperationLocks.bySource[key]
-	if !ok {
-		lock = newSourceOperationLock()
-		sourceOperationLocks.bySource[key] = lock
-	}
-	return lock
-}
-
-func (l *sourceOperationLock) acquire(ctx context.Context) (func(), error) {
-	select {
-	case <-l.permit:
-		return func() {
-			l.permit <- struct{}{}
-		}, nil
-	default:
-	}
-	l.waiters.Add(1)
-	defer l.waiters.Add(-1)
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-l.permit:
-		return func() {
-			l.permit <- struct{}{}
-		}, nil
-	}
+func sourceOperationLockFor(sourceRoot string) *sourcelock.Lock {
+	return sourcelock.For(sourceRoot)
 }
 
 func (l *LocalGit) ProjectSourcePath() string {
@@ -626,7 +579,7 @@ func (l *LocalGit) ProjectSourcePath() string {
 
 func (l *LocalGit) acquireSourceOperation(ctx context.Context) (func(), error) {
 	if l.sourceRoot == "" {
-		return sourceOperationLockFor("").acquire(ctx)
+		return sourceOperationLockFor("").Acquire(ctx)
 	}
 	return AcquireGitCommonDirLock(ctx, l.sourceRoot)
 }
@@ -636,7 +589,7 @@ func AcquireGitCommonDirLock(ctx context.Context, dir string) (func(), error) {
 	if err != nil {
 		return nil, fmt.Errorf("source git common dir: %w", err)
 	}
-	return sourceOperationLockFor(commonDir).acquire(ctx)
+	return sourceOperationLockFor(commonDir).Acquire(ctx)
 }
 
 func AcquireSourceCommonDirLock(ctx context.Context, dir string) (string, func(), error) {
@@ -644,7 +597,7 @@ func AcquireSourceCommonDirLock(ctx context.Context, dir string) (string, func()
 	if err != nil {
 		return "", nil, fmt.Errorf("source git common dir: %w", err)
 	}
-	release, err := sourceOperationLockFor(commonDir).acquire(ctx)
+	release, err := sourceOperationLockFor(commonDir).Acquire(ctx)
 	if err != nil {
 		return "", nil, err
 	}
@@ -656,7 +609,7 @@ func AcquireGitCommonDirLockForPath(ctx context.Context, commonDir string) (func
 	if err != nil {
 		return nil, fmt.Errorf("source git common dir: %w", err)
 	}
-	return sourceOperationLockFor(resolved).acquire(ctx)
+	return sourceOperationLockFor(resolved).Acquire(ctx)
 }
 
 type worktreeOperationLock struct {
@@ -1163,10 +1116,10 @@ func (l *LocalGit) CleanupIssue(ctx context.Context, issue Issue) (CleanupResult
 		return result, errors.Join(cleanupErr, err)
 	}
 	for _, record := range inventory.records {
-		review := record.issue()
-		if record.requiresAttemptOwner() {
+		review := ownershipRecordIssue(record)
+		if requiresAttemptOwner(record) {
 			var matched bool
-			review, matched = record.attemptIssue(issue)
+			review, matched = ownershipRecordAttemptIssue(record, issue)
 			if !matched {
 				continue
 			}

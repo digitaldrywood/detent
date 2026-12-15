@@ -1,10 +1,11 @@
-package workspace
+package retention
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,7 +14,24 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/testenv"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/sourcelock"
 )
+
+type testProcessSourceKey struct{}
+
+type ProcessSource = ProcessScanner
+
+func WithProcessSource(ctx context.Context, source ProcessSource) context.Context {
+	return context.WithValue(ctx, testProcessSourceKey{}, source)
+}
+
+func sweepTestProjectCheckouts(ctx context.Context, request Request, logger *slog.Logger) (RetentionTotals, error) {
+	scanner, _ := ctx.Value(testProcessSourceKey{}).(ProcessSource)
+	if scanner == nil {
+		scanner = func(context.Context, string) ([]int, error) { return nil, nil }
+	}
+	return SweepProjectCheckouts(ctx, request, scanner, nil, logger)
+}
 
 func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *testing.T) {
 	t.Parallel()
@@ -84,7 +102,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 		return context.Canceled
 	})
 
-	_, err = SweepProjectCheckouts(interruptedCtx, RetentionRequest{
+	_, err = sweepTestProjectCheckouts(interruptedCtx, Request{
 		Now: time.Now().UTC(),
 		ProjectCheckouts: &ProjectCheckoutRetention{
 			WorkspaceRoot: workspaceRoot,
@@ -107,7 +125,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 	}
 
 	restartCtx := WithProcessSource(t.Context(), noProcs)
-	report, err := SweepProjectCheckouts(restartCtx, RetentionRequest{
+	report, err := sweepTestProjectCheckouts(restartCtx, Request{
 		Now: time.Now().UTC(),
 		ProjectCheckouts: &ProjectCheckoutRetention{
 			WorkspaceRoot: workspaceRoot,
@@ -169,7 +187,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			return context.Canceled
 		})
 
-		_, err = SweepProjectCheckouts(crashCtx, RetentionRequest{
+		_, err = sweepTestProjectCheckouts(crashCtx, Request{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot: subWorkspaceRoot,
@@ -182,7 +200,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			t.Fatal("expected retireAfterRenameHook to record staged path and write sentinel")
 		}
 
-		report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+		report, err := sweepTestProjectCheckouts(WithProcessSource(t.Context(), noProcs), Request{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot: subWorkspaceRoot,
@@ -203,7 +221,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 		if err := os.Remove(sentinelPath); err != nil {
 			t.Fatalf("remove sentinel: %v", err)
 		}
-		report, err = SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+		report, err = sweepTestProjectCheckouts(WithProcessSource(t.Context(), noProcs), Request{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot: subWorkspaceRoot,
@@ -255,7 +273,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			return os.WriteFile(filepath.Join(path, "checkout", "post-rename-normal-sentinel.txt"), []byte("keep-normal-retire\n"), 0o600)
 		})
 
-		report, err := SweepProjectCheckouts(normalCtx, RetentionRequest{
+		report, err := sweepTestProjectCheckouts(normalCtx, Request{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot: subWorkspaceRoot,
@@ -279,7 +297,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 		if err := os.Remove(sentinelPath); err != nil {
 			t.Fatalf("remove sentinel: %v", err)
 		}
-		report, err = SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+		report, err = sweepTestProjectCheckouts(WithProcessSource(t.Context(), noProcs), Request{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot: subWorkspaceRoot,
@@ -330,7 +348,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			stagedPath = path
 			return context.Canceled
 		})
-		_, err = SweepProjectCheckouts(crashCtx, RetentionRequest{
+		_, err = sweepTestProjectCheckouts(crashCtx, Request{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot: subWorkspaceRoot,
@@ -343,7 +361,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			t.Fatal("expected retireAfterRenameHook to record staged path")
 		}
 
-		report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+		report, err := sweepTestProjectCheckouts(WithProcessSource(t.Context(), noProcs), Request{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot:    subWorkspaceRoot,
@@ -360,7 +378,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			t.Fatalf("reassigned project retirement payload did not survive restart: %v", err)
 		}
 
-		report, err = SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+		report, err = sweepTestProjectCheckouts(WithProcessSource(t.Context(), noProcs), Request{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot:  subWorkspaceRoot,
@@ -377,7 +395,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			t.Fatalf("active recorded workdir retirement payload did not survive restart: %v", err)
 		}
 
-		report, err = SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+		report, err = sweepTestProjectCheckouts(WithProcessSource(t.Context(), noProcs), Request{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot: subWorkspaceRoot,
@@ -432,7 +450,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			return os.WriteFile(siblingPath, []byte(siblingContent), 0o600)
 		})
 
-		report, err := SweepProjectCheckouts(normalCtx, RetentionRequest{
+		report, err := sweepTestProjectCheckouts(normalCtx, Request{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot: subWorkspaceRoot,
@@ -461,7 +479,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			t.Fatalf("sibling file did not survive normal retirement: len=%d, err=%v", len(raw), err)
 		}
 
-		followUp, err := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+		followUp, err := sweepTestProjectCheckouts(WithProcessSource(t.Context(), noProcs), Request{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot: subWorkspaceRoot,
@@ -548,14 +566,14 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 					return nil, nil
 				})
 
-				report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), swapScanner), RetentionRequest{
+				report, err := sweepTestProjectCheckouts(WithProcessSource(t.Context(), swapScanner), Request{
 					Now: time.Now().UTC(),
 					ProjectCheckouts: &ProjectCheckoutRetention{
 						WorkspaceRoot: subWorkspaceRoot,
 					},
 				}, nil)
 				if err != nil {
-					t.Fatalf("SweepProjectCheckouts() error = %v", err)
+					t.Fatalf("sweepTestProjectCheckouts() error = %v", err)
 				}
 				if !swapped {
 					t.Fatal("process scanner did not fire for staging directory")
@@ -654,14 +672,14 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 					})
 				}
 
-				report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), scanner), RetentionRequest{
+				report, err := sweepTestProjectCheckouts(WithProcessSource(t.Context(), scanner), Request{
 					Now: time.Now().UTC(),
 					ProjectCheckouts: &ProjectCheckoutRetention{
 						WorkspaceRoot: subWorkspaceRoot,
 					},
 				}, nil)
 				if err != nil {
-					t.Fatalf("SweepProjectCheckouts() error = %v", err)
+					t.Fatalf("sweepTestProjectCheckouts() error = %v", err)
 				}
 				if tc.swapOnScan && !swapped {
 					t.Fatal("process scanner did not fire for clone staging directory")
@@ -857,7 +875,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			t.Fatalf("WriteCheckoutStagingIdentity(unaccountedSibling) error = %v", err)
 		}
 
-		report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+		report, err := sweepTestProjectCheckouts(WithProcessSource(t.Context(), noProcs), Request{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot: subWorkspaceRoot,
@@ -865,7 +883,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			},
 		}, nil)
 		if err != nil {
-			t.Fatalf("SweepProjectCheckouts() error = %v", err)
+			t.Fatalf("sweepTestProjectCheckouts() error = %v", err)
 		}
 		if report.Staging.Count != 3 || report.Clones.Count != 0 {
 			t.Fatalf("unexpected removals: staging=%+v clones=%+v, want staging=3 clones=0", report.Staging, report.Clones)
@@ -983,7 +1001,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 				}
 				return context.Canceled
 			})
-			_, sweepErr := SweepProjectCheckouts(crashCtx, RetentionRequest{
+			_, sweepErr := sweepTestProjectCheckouts(crashCtx, Request{
 				Now: time.Now().UTC(),
 				ProjectCheckouts: &ProjectCheckoutRetention{
 					WorkspaceRoot:    subWorkspaceRoot,
@@ -1045,7 +1063,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			t.Fatal(err)
 		}
 
-		report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+		report, err := sweepTestProjectCheckouts(WithProcessSource(t.Context(), noProcs), Request{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot: subWorkspaceRoot,
@@ -1121,7 +1139,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			}
 			return context.Canceled
 		})
-		_, sweepErr := SweepProjectCheckouts(beforeRenameCtx, RetentionRequest{
+		_, sweepErr := sweepTestProjectCheckouts(beforeRenameCtx, Request{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot: subWorkspaceRoot,
@@ -1155,7 +1173,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			}
 			return context.Canceled
 		})
-		_, sweepErr = SweepProjectCheckouts(afterRenameCtx, RetentionRequest{
+		_, sweepErr = sweepTestProjectCheckouts(afterRenameCtx, Request{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot:    subWorkspaceRoot,
@@ -1180,7 +1198,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			t.Fatalf("committed marker missing RemovalCommitted/RemovalManifest: %+v", newMarker)
 		}
 
-		report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+		report, err := sweepTestProjectCheckouts(WithProcessSource(t.Context(), noProcs), Request{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot: subWorkspaceRoot,
@@ -1247,7 +1265,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 				}
 				return context.Canceled
 			})
-			_, sweepErr := SweepProjectCheckouts(crashCtx, RetentionRequest{
+			_, sweepErr := sweepTestProjectCheckouts(crashCtx, Request{
 				Now: time.Now().UTC(),
 				ProjectCheckouts: &ProjectCheckoutRetention{
 					WorkspaceRoot:  subWorkspaceRoot,
@@ -1287,7 +1305,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			t.Fatal(err)
 		}
 
-		report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+		report, err := sweepTestProjectCheckouts(WithProcessSource(t.Context(), noProcs), Request{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot: subWorkspaceRoot,
@@ -1426,14 +1444,14 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 					return nil
 				})
 
-				report, err := SweepProjectCheckouts(sweepCtx, RetentionRequest{
+				report, err := sweepTestProjectCheckouts(sweepCtx, Request{
 					Now: time.Now().UTC(),
 					ProjectCheckouts: &ProjectCheckoutRetention{
 						WorkspaceRoot: subWorkspaceRoot,
 					},
 				}, nil)
 				if err != nil {
-					t.Fatalf("SweepProjectCheckouts() error = %v", err)
+					t.Fatalf("sweepTestProjectCheckouts() error = %v", err)
 				}
 				if !hookFired {
 					t.Fatal("expected retireDuringRemovalHook to fire")
@@ -1445,14 +1463,14 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 					t.Fatalf("post-commit work did not survive continuing sweep: %q, %v", raw, err)
 				}
 
-				followUp, err := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+				followUp, err := sweepTestProjectCheckouts(WithProcessSource(t.Context(), noProcs), Request{
 					Now: time.Now().UTC(),
 					ProjectCheckouts: &ProjectCheckoutRetention{
 						WorkspaceRoot: subWorkspaceRoot,
 					},
 				}, nil)
 				if err != nil {
-					t.Fatalf("follow-up SweepProjectCheckouts() error = %v", err)
+					t.Fatalf("follow-up sweepTestProjectCheckouts() error = %v", err)
 				}
 				if followUp.Clones.Count != 0 || followUp.Staging.Count != 0 {
 					t.Fatalf("follow-up sweep unexpectedly reclaimed modified checkout: clones=%+v staging=%+v", followUp.Clones, followUp.Staging)
@@ -1534,7 +1552,7 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 
 					canceledCtx, cancel := context.WithCancel(context.Background())
 					cancel()
-					release, acquireErr := sourceOperationLockFor(expectedGitDir).acquire(canceledCtx)
+					release, acquireErr := sourcelock.For(expectedGitDir).Acquire(canceledCtx)
 					if acquireErr != nil {
 						lockCheckErr = fmt.Errorf("source common-dir lock held during readOriginRemoteTags: %w", acquireErr)
 						return nil
@@ -1547,14 +1565,14 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 					return nil
 				})
 
-				report, err := SweepProjectCheckouts(sweepCtx, RetentionRequest{
+				report, err := sweepTestProjectCheckouts(sweepCtx, Request{
 					Now: time.Now().UTC(),
 					ProjectCheckouts: &ProjectCheckoutRetention{
 						WorkspaceRoot: subWorkspaceRoot,
 					},
 				}, nil)
 				if err != nil {
-					t.Fatalf("SweepProjectCheckouts() error = %v", err)
+					t.Fatalf("sweepTestProjectCheckouts() error = %v", err)
 				}
 				if !hookCalled {
 					t.Fatal("expected originRemoteTagsHook to fire")
@@ -1711,14 +1729,14 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 					return nil, nil
 				})
 
-				report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), scanner), RetentionRequest{
+				report, err := sweepTestProjectCheckouts(WithProcessSource(t.Context(), scanner), Request{
 					Now: time.Now().UTC(),
 					ProjectCheckouts: &ProjectCheckoutRetention{
 						WorkspaceRoot: subWorkspaceRoot,
 					},
 				}, nil)
 				if err != nil {
-					t.Fatalf("SweepProjectCheckouts() error = %v", err)
+					t.Fatalf("sweepTestProjectCheckouts() error = %v", err)
 				}
 				if !mutated {
 					t.Fatalf("final process scanner did not fire for %s", tc.mode)
@@ -1780,9 +1798,9 @@ func TestRunnerCheckoutRetentionSerializesCommonDir(t *testing.T) {
 		t.Fatalf("WriteCheckoutIdentity() error = %v", err)
 	}
 
-	commonDir, release, err := AcquireSourceCommonDirLock(t.Context(), cloneDir)
+	commonDir, release, err := acquireCheckoutCommonDirLock(t.Context(), cloneDir)
 	if err != nil {
-		t.Fatalf("AcquireSourceCommonDirLock() error = %v", err)
+		t.Fatalf("acquireCheckoutCommonDirLock() error = %v", err)
 	}
 	released := false
 	defer func() {
@@ -1794,7 +1812,7 @@ func TestRunnerCheckoutRetentionSerializesCommonDir(t *testing.T) {
 	ctx := WithProcessSource(t.Context(), func(context.Context, string) ([]int, error) { return nil, nil })
 	sweepDone := make(chan RetentionTotals, 1)
 	go func() {
-		report, _ := SweepProjectCheckouts(ctx, RetentionRequest{
+		report, _ := sweepTestProjectCheckouts(ctx, Request{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot: workspaceRoot,
@@ -1803,14 +1821,14 @@ func TestRunnerCheckoutRetentionSerializesCommonDir(t *testing.T) {
 		sweepDone <- report
 	}()
 
-	lock := sourceOperationLockFor(commonDir)
+	lock := sourcelock.For(commonDir)
 	testenv.WaitUntil(t, t.Context(), func() error {
 		select {
 		case report := <-sweepDone:
 			t.Fatalf("sweep completed while common-dir lock was held: %+v", report)
 		default:
 		}
-		if lock.waiters.Load() == 0 {
+		if lock.Waiters() == 0 {
 			return errors.New("waiting for sweep to block on common-dir lock")
 		}
 		return nil
@@ -1856,9 +1874,9 @@ func TestRunnerCheckoutRetentionSerializesCommonDir(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		subCommonDir, subRelease, err := AcquireSourceCommonDirLock(t.Context(), ownedDir)
+		subCommonDir, subRelease, err := acquireCheckoutCommonDirLock(t.Context(), ownedDir)
 		if err != nil {
-			t.Fatalf("AcquireSourceCommonDirLock() error = %v", err)
+			t.Fatalf("acquireCheckoutCommonDirLock() error = %v", err)
 		}
 		subReleased := false
 		defer func() {
@@ -1870,7 +1888,7 @@ func TestRunnerCheckoutRetentionSerializesCommonDir(t *testing.T) {
 		subCtx := WithProcessSource(t.Context(), func(context.Context, string) ([]int, error) { return nil, nil })
 		subSweepDone := make(chan RetentionTotals, 1)
 		go func() {
-			report, _ := SweepProjectCheckouts(subCtx, RetentionRequest{
+			report, _ := sweepTestProjectCheckouts(subCtx, Request{
 				Now: time.Now().UTC(),
 				ProjectCheckouts: &ProjectCheckoutRetention{
 					WorkspaceRoot: subWorkspaceRoot,
@@ -1879,14 +1897,14 @@ func TestRunnerCheckoutRetentionSerializesCommonDir(t *testing.T) {
 			subSweepDone <- report
 		}()
 
-		subLock := sourceOperationLockFor(subCommonDir)
+		subLock := sourcelock.For(subCommonDir)
 		testenv.WaitUntil(t, t.Context(), func() error {
 			select {
 			case report := <-subSweepDone:
 				t.Fatalf("sweep completed while common-dir lock was held: %+v", report)
 			default:
 			}
-			if subLock.waiters.Load() == 0 {
+			if subLock.Waiters() == 0 {
 				return errors.New("waiting for sweep to reach common-dir lock after initial identity read")
 			}
 			return nil
@@ -1946,7 +1964,7 @@ func TestCheckoutIdentityAndManifestHandles(t *testing.T) {
 	}()
 
 	pathID := checkoutPathIdentity(dirA)
-	rootID := checkoutRootIdentity(rootA, ".")
+	rootID := CheckoutRootIdentity(rootA, ".")
 	if pathID == "" || rootID == "" {
 		t.Fatalf("expected non-empty directory identities: path=%q root=%q", pathID, rootID)
 	}
@@ -2033,17 +2051,17 @@ func TestCheckoutIdentityAndManifestHandles(t *testing.T) {
 	}
 
 	lockKey := canonicalCheckoutRetentionPath(filepath.Join(base, "common-dir-lock"))
-	releaseFirst, err := sourceOperationLockFor(lockKey).acquire(t.Context())
+	releaseFirst, err := sourcelock.For(lockKey).Acquire(t.Context())
 	if err != nil {
 		t.Fatalf("first lock acquire error = %v", err)
 	}
 	canceledCtx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := sourceOperationLockFor(lockKey).acquire(canceledCtx); !errors.Is(err, context.Canceled) {
+	if _, err := sourcelock.For(lockKey).Acquire(canceledCtx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("contended lock acquire error = %v, want context.Canceled", err)
 	}
 	releaseFirst()
-	releaseSecond, err := sourceOperationLockFor(lockKey).acquire(t.Context())
+	releaseSecond, err := sourcelock.For(lockKey).Acquire(t.Context())
 	if err != nil {
 		t.Fatalf("second lock acquire after release error = %v", err)
 	}
@@ -2172,7 +2190,7 @@ func TestRunnerCheckoutRetentionSafetyHardening(t *testing.T) {
 		runGit(fabricatedClone, "update-ref", "refs/remotes/origin/fabricated", unpubSHA)
 		runGit(fabricatedClone, "reset", "--hard", "origin/HEAD")
 
-		report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+		report, err := sweepTestProjectCheckouts(WithProcessSource(t.Context(), noProcs), Request{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot: workspaceRoot,
@@ -2180,7 +2198,7 @@ func TestRunnerCheckoutRetentionSafetyHardening(t *testing.T) {
 			},
 		}, nil)
 		if err != nil {
-			t.Fatalf("SweepProjectCheckouts() error = %v", err)
+			t.Fatalf("sweepTestProjectCheckouts() error = %v", err)
 		}
 		if report.Clones.Count != 0 {
 			t.Fatalf("expected clone with fabricated origin ref to survive, got %+v", report.Clones)
@@ -2228,7 +2246,7 @@ func TestRunnerCheckoutRetentionSafetyHardening(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+		report, err := sweepTestProjectCheckouts(WithProcessSource(t.Context(), noProcs), Request{
 			Now: time.Now().UTC(),
 			ProjectCheckouts: &ProjectCheckoutRetention{
 				WorkspaceRoot: workspaceRoot,
@@ -2236,7 +2254,7 @@ func TestRunnerCheckoutRetentionSafetyHardening(t *testing.T) {
 			},
 		}, nil)
 		if err != nil {
-			t.Fatalf("SweepProjectCheckouts() error = %v", err)
+			t.Fatalf("sweepTestProjectCheckouts() error = %v", err)
 		}
 		if report.Staging.Count != 1 {
 			t.Fatalf("expected interrupted staging with temp identity file to be reclaimed, got %+v", report.Staging)

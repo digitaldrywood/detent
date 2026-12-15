@@ -1,4 +1,4 @@
-package workspace
+package retention
 
 import (
 	"bytes"
@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/sourcelock"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/workpath"
 )
 
 const (
@@ -176,7 +178,7 @@ func WriteCheckoutStagingIdentityForWrapper(stagingDir, expectedStagingID, workd
 	if statErr != nil || !os.SameFile(dirInfo, rootInfo) {
 		return errors.Join(fmt.Errorf("checkout staging directory changed during inspection: %s", stagingDir), dirRoot.Close())
 	}
-	if expectedStagingID != "" && checkoutRootIdentity(dirRoot, ".") != expectedStagingID {
+	if expectedStagingID != "" && CheckoutRootIdentity(dirRoot, ".") != expectedStagingID {
 		return errors.Join(fmt.Errorf("checkout staging wrapper identity mismatch: %s", stagingDir), dirRoot.Close())
 	}
 	record := CheckoutIdentity{
@@ -224,7 +226,7 @@ func WriteCheckoutIdentityForPayload(ctx context.Context, checkoutDir, workdir, 
 	if !os.SameFile(dirInfo, rootInfo) {
 		return fmt.Errorf("checkout directory changed during inspection: %s", checkoutDir)
 	}
-	payloadIdentity := checkoutRootIdentity(checkoutRoot, ".")
+	payloadIdentity := CheckoutRootIdentity(checkoutRoot, ".")
 	if payloadIdentity == "" {
 		return fmt.Errorf("resolve checkout filesystem identity: %s", checkoutDir)
 	}
@@ -269,7 +271,7 @@ func WriteCheckoutIdentityForPayload(ctx context.Context, checkoutDir, workdir, 
 	if err != nil && !errors.Is(err, errCheckoutNoConfig) {
 		return err
 	}
-	if expectedPayloadID != "" && checkoutRootIdentity(checkoutRoot, ".") != expectedPayloadID {
+	if expectedPayloadID != "" && CheckoutRootIdentity(checkoutRoot, ".") != expectedPayloadID {
 		return fmt.Errorf("checkout payload identity mismatch: %s", checkoutDir)
 	}
 	record := CheckoutIdentity{
@@ -318,12 +320,12 @@ func CleanupCheckoutStagingWithIdentity(stagingDir, expectedStagingID, expectedP
 	if statErr != nil || !os.SameFile(dirInfo, rootInfo) {
 		return stagingRoot.Close()
 	}
-	if expectedStagingID != "" && checkoutRootIdentity(stagingRoot, ".") != expectedStagingID {
+	if expectedStagingID != "" && CheckoutRootIdentity(stagingRoot, ".") != expectedStagingID {
 		return stagingRoot.Close()
 	}
 	preserved := false
 	if payloadInfo, statErr := stagingRoot.Lstat("checkout"); statErr == nil {
-		if !payloadInfo.IsDir() || payloadInfo.Mode()&os.ModeSymlink != 0 || expectedPayloadID == "" || checkoutRootIdentity(stagingRoot, "checkout") != expectedPayloadID {
+		if !payloadInfo.IsDir() || payloadInfo.Mode()&os.ModeSymlink != 0 || expectedPayloadID == "" || CheckoutRootIdentity(stagingRoot, "checkout") != expectedPayloadID {
 			preserved = true
 		} else {
 			payloadRoot, openErr := stagingRoot.OpenRoot("checkout")
@@ -333,7 +335,7 @@ func CleanupCheckoutStagingWithIdentity(stagingDir, expectedStagingID, expectedP
 				return errors.Join(openErr, stagingRoot.Close())
 			} else {
 				openedPayloadInfo, pStatErr := payloadRoot.Stat(".")
-				if pStatErr != nil || !os.SameFile(payloadInfo, openedPayloadInfo) || checkoutRootIdentity(payloadRoot, ".") != expectedPayloadID {
+				if pStatErr != nil || !os.SameFile(payloadInfo, openedPayloadInfo) || CheckoutRootIdentity(payloadRoot, ".") != expectedPayloadID {
 					preserved = true
 					if closeErr := payloadRoot.Close(); closeErr != nil {
 						return errors.Join(closeErr, stagingRoot.Close())
@@ -345,7 +347,7 @@ func CleanupCheckoutStagingWithIdentity(stagingDir, expectedStagingID, expectedP
 						return errors.Join(err, stagingRoot.Close())
 					}
 					if afterPayloadInfo, aStatErr := stagingRoot.Lstat("checkout"); aStatErr == nil {
-						if os.SameFile(payloadInfo, afterPayloadInfo) && checkoutRootIdentity(stagingRoot, "checkout") == expectedPayloadID {
+						if os.SameFile(payloadInfo, afterPayloadInfo) && CheckoutRootIdentity(stagingRoot, "checkout") == expectedPayloadID {
 							if rmDirErr := stagingRoot.Remove("checkout"); rmDirErr != nil && !errors.Is(rmDirErr, fs.ErrNotExist) {
 								if dirIsNonEmpty(stagingRoot, "checkout") {
 									preserved = true
@@ -919,7 +921,67 @@ func releaseCheckoutRetentionStateIfIdle(canonicalRoot string, state *checkoutRe
 	checkoutRetentionRoots.mu.Unlock()
 }
 
-func SweepProjectCheckouts(ctx context.Context, request RetentionRequest, logger *slog.Logger) (RetentionTotals, error) {
+func checkoutLockGitEnv(ceiling string) []string {
+	raw := os.Environ()
+	env := make([]string, 0, len(raw)+4)
+	for _, entry := range raw {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_SUPER_PREFIX":
+			continue
+		}
+		env = append(env, entry)
+	}
+	return append(env,
+		"GIT_TERMINAL_PROMPT=0",
+		"GCM_INTERACTIVE=never",
+		"GIT_OPTIONAL_LOCKS=0",
+		"GIT_CEILING_DIRECTORIES="+ceiling,
+	)
+}
+
+func acquireCheckoutCommonDirLock(ctx context.Context, dir string) (string, func(), error) {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", nil, fmt.Errorf("source git common dir: %w", err)
+	}
+	cleanDir := filepath.Clean(absDir)
+	cmd := exec.CommandContext(ctx, "git", "rev-parse", "--git-common-dir")
+	cmd.Dir = cleanDir
+	cmd.Env = checkoutLockGitEnv(filepath.Dir(cleanDir))
+	procgroup.Configure(ctx, cmd)
+	cmd.WaitDelay = time.Second
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	if err := cmd.Run(); err != nil {
+		return "", nil, fmt.Errorf("source git common dir: %w", err)
+	}
+	commonDir := strings.TrimSpace(stdout.String())
+	if commonDir == "" {
+		return "", nil, errors.New("source git common dir: git common dir is empty")
+	}
+	if !filepath.IsAbs(commonDir) {
+		commonDir = filepath.Join(cleanDir, commonDir)
+	}
+	resolved, err := workpath.CanonicalExistingPath(commonDir)
+	if err != nil {
+		return "", nil, fmt.Errorf("source git common dir: %w", err)
+	}
+	release, err := sourcelock.For(resolved).Acquire(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	return resolved, release, nil
+}
+
+func SweepProjectCheckouts(
+	ctx context.Context,
+	request Request,
+	scanOwned ProcessScanner,
+	acquireCommonDirLock func(context.Context, string) (string, func(), error),
+	logger *slog.Logger,
+) (RetentionTotals, error) {
 	now := request.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -929,7 +991,7 @@ func SweepProjectCheckouts(ctx context.Context, request RetentionRequest, logger
 	}
 	canonicalRoot := canonicalCheckoutRetentionPath(request.ProjectCheckouts.WorkspaceRoot)
 	totals := RetentionTotals{Workdir: canonicalRoot, At: now}
-	err := sweepProjectCheckouts(ctx, *request.ProjectCheckouts, workspaceProcessIDs, &totals.Clones, &totals.Staging, &totals.Scanned)
+	err := sweepProjectCheckouts(ctx, *request.ProjectCheckouts, scanOwned, acquireCommonDirLock, &totals.Clones, &totals.Staging, &totals.Scanned)
 	if logger != nil && (totals.Clones.Count > 0 || totals.Staging.Count > 0 || err != nil) {
 		var errCount int
 		if err != nil {
@@ -992,11 +1054,15 @@ func nextCheckoutRetentionEntries(canonicalRoot string, budget int) ([]os.DirEnt
 func sweepProjectCheckouts(
 	ctx context.Context,
 	cfg ProjectCheckoutRetention,
-	scanWorkspacePaths workspaceProcessScanner,
+	scanWorkspacePaths ProcessScanner,
+	acquireCommonDirLock func(context.Context, string) (string, func(), error),
 	clones *RemovalTotal,
 	staging *RemovalTotal,
 	scanned *int,
 ) (resultErr error) {
+	if acquireCommonDirLock == nil {
+		acquireCommonDirLock = acquireCheckoutCommonDirLock
+	}
 	if strings.TrimSpace(cfg.WorkspaceRoot) == "" {
 		return nil
 	}
@@ -1096,7 +1162,7 @@ func sweepProjectCheckouts(
 			if strings.HasPrefix(name, checkoutRetirePrefix) {
 				targetTotal = clones
 			}
-			if err := reconcileInterruptedStaging(ctx, root, canonicalRoot, name, fullPath, workdirActive, projectActive, scanWorkspacePaths, targetTotal); err != nil {
+			if err := reconcileInterruptedStaging(ctx, root, canonicalRoot, name, fullPath, workdirActive, projectActive, scanWorkspacePaths, acquireCommonDirLock, targetTotal); err != nil {
 				failures = append(failures, err)
 			}
 			continue
@@ -1104,7 +1170,7 @@ func sweepProjectCheckouts(
 		if strings.HasPrefix(name, ".") {
 			continue
 		}
-		if err := retireDetachedClone(ctx, root, canonicalRoot, name, fullPath, workdirActive, projectActive, scanWorkspacePaths, clones); err != nil {
+		if err := retireDetachedClone(ctx, root, canonicalRoot, name, fullPath, workdirActive, projectActive, scanWorkspacePaths, acquireCommonDirLock, clones); err != nil {
 			failures = append(failures, err)
 		}
 	}
@@ -1120,7 +1186,8 @@ func reconcileInterruptedStaging(
 	fullPath string,
 	workdirActive func(string) bool,
 	projectActive func(string) bool,
-	scanWorkspacePaths workspaceProcessScanner,
+	scanWorkspacePaths ProcessScanner,
+	acquireCommonDirLock func(context.Context, string) (string, func(), error),
 	total *RemovalTotal,
 ) (resultErr error) {
 	if isActiveCheckoutPath(fullPath) || workdirActive(fullPath) {
@@ -1197,7 +1264,7 @@ func reconcileInterruptedStaging(
 		if openedStatErr != nil || !os.SameFile(checkoutInfo, openedInfo) {
 			return nil
 		}
-		if stagingIdentity.PayloadIdentity != "" && checkoutRootIdentity(checkoutRoot, ".") != stagingIdentity.PayloadIdentity {
+		if stagingIdentity.PayloadIdentity != "" && CheckoutRootIdentity(checkoutRoot, ".") != stagingIdentity.PayloadIdentity {
 			return nil
 		}
 		beforeCheckoutInfo = checkoutInfo
@@ -1299,10 +1366,10 @@ func reconcileInterruptedStaging(
 	defer unlockCommonDir()
 	if checkoutRoot != nil && checkoutHasGit {
 		expectedGitDir := canonicalCheckoutRetentionPath(filepath.Join(checkoutSubdir, ".git"))
-		commonDir, release, lockErr := AcquireSourceCommonDirLock(ctx, checkoutSubdir)
+		commonDir, release, lockErr := acquireCommonDirLock(ctx, checkoutSubdir)
 		if lockErr != nil {
 			if resumedCommittedRemoval {
-				releaseLock, acquireErr := sourceOperationLockFor(expectedGitDir).acquire(ctx)
+				releaseLock, acquireErr := sourcelock.For(expectedGitDir).Acquire(ctx)
 				if acquireErr != nil {
 					return nil
 				}
@@ -1314,7 +1381,7 @@ func reconcileInterruptedStaging(
 				if !checkoutHasOnlyEmptyGitDir(checkoutRoot, beforeCheckoutGitInfo) {
 					return nil
 				}
-				releaseLock, acquireErr := sourceOperationLockFor(expectedGitDir).acquire(ctx)
+				releaseLock, acquireErr := sourcelock.For(expectedGitDir).Acquire(ctx)
 				if acquireErr != nil {
 					return nil
 				}
@@ -1329,7 +1396,7 @@ func reconcileInterruptedStaging(
 		}
 	}
 
-	pids, err := scanOwnedWorkspaceProcessIDs(ctx, fullPath, scanWorkspacePaths)
+	pids, err := scanWorkspacePaths(ctx, fullPath)
 	if err != nil {
 		return fmt.Errorf("scan processes for interrupted staging %s: %w", name, err)
 	}
@@ -1362,7 +1429,7 @@ func reconcileInterruptedStaging(
 			if checkoutStatErr != nil || !afterCheckoutInfo.IsDir() || afterCheckoutInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(beforeCheckoutInfo, afterCheckoutInfo) {
 				return false
 			}
-			if stagingIdentity.PayloadIdentity != "" && checkoutRootIdentity(checkoutRoot, ".") != stagingIdentity.PayloadIdentity {
+			if stagingIdentity.PayloadIdentity != "" && CheckoutRootIdentity(checkoutRoot, ".") != stagingIdentity.PayloadIdentity {
 				return false
 			}
 			if resumedCommittedRemoval {
@@ -1476,7 +1543,7 @@ func reconcileInterruptedStaging(
 	if checkoutRoot != nil && !resumedCommittedRemoval {
 		payloadID := stagingIdentity.PayloadIdentity
 		if payloadID == "" {
-			payloadID = checkoutRootIdentity(checkoutRoot, ".")
+			payloadID = CheckoutRootIdentity(checkoutRoot, ".")
 		}
 		if payloadID == "" {
 			return nil
@@ -1554,7 +1621,8 @@ func retireDetachedClone(
 	fullPath string,
 	workdirActive func(string) bool,
 	projectActive func(string) bool,
-	scanWorkspacePaths workspaceProcessScanner,
+	scanWorkspacePaths ProcessScanner,
+	acquireCommonDirLock func(context.Context, string) (string, func(), error),
 	total *RemovalTotal,
 ) (resultErr error) {
 	if isActiveCheckoutPath(fullPath) || workdirActive(fullPath) {
@@ -1586,7 +1654,7 @@ func retireDetachedClone(
 	}
 	observedSubmoduleRemoteRefs := collectSubmoduleOriginRemoteRefs(ctx, canonicalRoot, preLockGitDir)
 
-	commonDir, release, err := AcquireSourceCommonDirLock(ctx, fullPath)
+	commonDir, release, err := acquireCommonDirLock(ctx, fullPath)
 	if err != nil {
 		return nil
 	}
@@ -1717,7 +1785,7 @@ func retireDetachedClone(
 		}
 	}()
 	openedRetireCheckoutInfo, err := retireCheckoutRoot.Stat(".")
-	if err != nil || !os.SameFile(afterDirInfo, openedRetireCheckoutInfo) || checkoutRootIdentity(retireCheckoutRoot, ".") != lockedIdentity.PayloadIdentity {
+	if err != nil || !os.SameFile(afterDirInfo, openedRetireCheckoutInfo) || CheckoutRootIdentity(retireCheckoutRoot, ".") != lockedIdentity.PayloadIdentity {
 		return closeAndRestore()
 	}
 	manifest, err := captureCheckoutRemovalManifest(ctx, retireCheckoutRoot)
@@ -1849,7 +1917,7 @@ func readVerifiedStagingIdentityInRoot(dirRoot *os.Root, canonicalPath string) (
 }
 
 func readVerifiedCheckoutIdentityInRoot(checkoutRoot *os.Root, canonicalPath string) (CheckoutIdentity, bool) {
-	actualPayloadID := checkoutRootIdentity(checkoutRoot, ".")
+	actualPayloadID := CheckoutRootIdentity(checkoutRoot, ".")
 	if actualPayloadID == "" {
 		return CheckoutIdentity{}, false
 	}
@@ -1883,7 +1951,7 @@ func readVerifiedCheckoutIdentityInRoot(checkoutRoot *os.Root, canonicalPath str
 }
 
 func readVerifiedCheckoutIdentity(root *os.Root, name, canonicalPath string) (CheckoutIdentity, bool) {
-	actualPayloadID := checkoutRootIdentity(root, name)
+	actualPayloadID := CheckoutRootIdentity(root, name)
 	if actualPayloadID == "" {
 		return CheckoutIdentity{}, false
 	}
@@ -1951,7 +2019,7 @@ func checkoutGitHubRepositoryFromRemoteURL(remote string) (string, bool) {
 	return "", false
 }
 
-func checkoutSafeToRetire(ctx context.Context, ceiling, fullPath string, provisioned checkoutProvisionedMetadata, allowUnrecordedStaging bool, scanWorkspacePaths workspaceProcessScanner) bool {
+func checkoutSafeToRetire(ctx context.Context, ceiling, fullPath string, provisioned checkoutProvisionedMetadata, allowUnrecordedStaging bool, scanWorkspacePaths ProcessScanner) bool {
 	gitDir := filepath.Join(fullPath, ".git")
 	if !hasOnlyMainWorktree(ctx, ceiling, fullPath) {
 		return false
@@ -1971,7 +2039,7 @@ func checkoutSafeToRetire(ctx context.Context, ceiling, fullPath string, provisi
 	if !submodulesSafeToRetire(ctx, ceiling, fullPath, gitDir, provisioned.submoduleRemoteRefs) {
 		return false
 	}
-	pids, err := scanOwnedWorkspaceProcessIDs(ctx, fullPath, scanWorkspacePaths)
+	pids, err := scanWorkspacePaths(ctx, fullPath)
 	if err != nil || len(pids) > 0 {
 		return false
 	}
@@ -3155,7 +3223,7 @@ func stagingPayloadSafeToRemove(
 	provisioned checkoutProvisionedMetadata,
 	isRetire bool,
 	allowUnrecordedStaging bool,
-	scanWorkspacePaths workspaceProcessScanner,
+	scanWorkspacePaths ProcessScanner,
 ) bool {
 	if checkoutRepositoryMatches(ctx, canonicalRoot, checkoutSubdir, expectedRepo) &&
 		checkoutSafeToRetire(ctx, canonicalRoot, checkoutSubdir, provisioned, allowUnrecordedStaging, scanWorkspacePaths) {
@@ -3190,7 +3258,7 @@ func stagingPayloadSafeToRemove(
 			return false
 		}
 	}
-	pids, err := scanOwnedWorkspaceProcessIDs(ctx, checkoutSubdir, scanWorkspacePaths)
+	pids, err := scanWorkspacePaths(ctx, checkoutSubdir)
 	return err == nil && len(pids) == 0
 }
 

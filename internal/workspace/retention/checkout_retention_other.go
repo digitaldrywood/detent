@@ -1,6 +1,6 @@
 //go:build !unix && !windows
 
-package workspace
+package retention
 
 import "os"
 
@@ -8,6 +8,6 @@ func checkoutPathIdentity(string) string {
 	return ""
 }
 
-func checkoutRootIdentity(*os.Root, string) string {
+func CheckoutRootIdentity(*os.Root, string) string {
 	return ""
 }

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/digitaldrywood/detent/internal/testenv"
 )
 
 func retentionBackend(t *testing.T) *LocalGit {
@@ -1808,5 +1810,76 @@ func TestRetentionOwnedWorktreeIdentityGuards(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSweepProjectCheckoutsSharesSourceCommonDirLockWithWorkspace(t *testing.T) {
+	t.Parallel()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin, err := filepath.EvalSymlinks(initSourceRepo(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspaceRoot := filepath.Join(base, "workspaces")
+	cloneDir := filepath.Join(workspaceRoot, "prj_lock_shared")
+	if err := os.MkdirAll(workspaceRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGitAt(t.Context(), workspaceRoot, "clone", "-q", origin, cloneDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGitAt(t.Context(), cloneDir, "remote", "set-url", "origin", "https://github.com/example-org/example-project.git"); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteCheckoutIdentity(t.Context(), cloneDir, cloneDir, "prj_lock_shared", "example-org/example-project"); err != nil {
+		t.Fatalf("WriteCheckoutIdentity() error = %v", err)
+	}
+
+	commonDir, release, err := AcquireSourceCommonDirLock(t.Context(), cloneDir)
+	if err != nil {
+		t.Fatalf("AcquireSourceCommonDirLock() error = %v", err)
+	}
+	released := false
+	unlock := func() {
+		if !released {
+			released = true
+			release()
+		}
+	}
+	t.Cleanup(unlock)
+
+	lock := sourceOperationLockFor(commonDir)
+	type sweepResult struct {
+		totals RetentionTotals
+		err    error
+	}
+	done := make(chan sweepResult, 1)
+	go func() {
+		noProcs := ProcessSource(func(context.Context, string) ([]int, error) { return nil, nil })
+		totals, sweepErr := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+			ProjectCheckouts: &ProjectCheckoutRetention{
+				WorkspaceRoot: workspaceRoot,
+			},
+		}, nil)
+		done <- sweepResult{totals: totals, err: sweepErr}
+	}()
+
+	testenv.WaitUntil(t, t.Context(), func() error {
+		if lock.Waiters() == 0 {
+			return errors.New("waiting for SweepProjectCheckouts to block on workspace AcquireSourceCommonDirLock")
+		}
+		return nil
+	})
+
+	unlock()
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("SweepProjectCheckouts() error = %v", res.err)
+	}
+	if res.totals.Clones.Count != 1 {
+		t.Fatalf("SweepProjectCheckouts() clones = %d, want 1", res.totals.Clones.Count)
 	}
 }

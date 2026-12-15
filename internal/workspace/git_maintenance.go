@@ -61,7 +61,7 @@ func (l *LocalGit) maintainSourceRepo(ctx context.Context, now time.Time) error 
 }
 
 func (l *LocalGit) removeStaleTmpPacksLocked(ctx context.Context, commonDir string, now time.Time) error {
-	release, err := sourceOperationLockFor(commonDir).acquire(ctx)
+	release, err := sourceOperationLockFor(commonDir).Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire source git lock: %w", err)
 	}

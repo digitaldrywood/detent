@@ -1,6 +1,6 @@
 //go:build windows
 
-package workspace
+package retention
 
 import (
 	"fmt"
@@ -45,7 +45,7 @@ func checkoutPathIdentity(path string) string {
 	return id
 }
 
-func checkoutRootIdentity(root *os.Root, rel string) string {
+func CheckoutRootIdentity(root *os.Root, rel string) string {
 	info, err := root.Lstat(rel)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return ""
