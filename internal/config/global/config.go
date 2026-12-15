@@ -274,6 +274,7 @@ type Project struct {
 	GlobalIO                 IO                                 `yaml:"-"`
 	GlobalCPU                CPU                                `yaml:"-"`
 	GlobalJobSlots           int                                `yaml:"-"`
+	ManagedWorkspaceRoot     string                             `yaml:"-"`
 	IntakeConfigured         bool                               `yaml:"-"`
 }
 

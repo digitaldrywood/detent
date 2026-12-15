@@ -211,7 +211,7 @@ func withRunnerFactoryWithProjectTokens(
 			}); ok {
 				identity = reporter.CommitIdentity()
 			}
-			run, err = buildRunnerWithIdentity(ctx, workflow, cfg.ID, cfg.Workdir, cfg.EffectiveMemory(), cfg.GlobalHooks, hostGoBudget(cfg.GlobalCPU.GoBuildBudget, cfg.GlobalJobSlots), projectSessionStore, deps.Logger, projectServiceConnection, identity, buildCache, providerUsage, gotestreceipt.Config{}, projectRemoteCheckClient(deps.Scheduling, cfg.ID, isolationPolicy), projectCheckoutRetentionSource(deps.Scheduling), isolationPolicy)
+			run, err = buildRunnerWithIdentity(ctx, workflow, cfg.ID, cfg.Workdir, cfg.ManagedWorkspaceRoot, cfg.EffectiveMemory(), cfg.GlobalHooks, hostGoBudget(cfg.GlobalCPU.GoBuildBudget, cfg.GlobalJobSlots), projectSessionStore, deps.Logger, projectServiceConnection, identity, buildCache, providerUsage, gotestreceipt.Config{}, projectRemoteCheckClient(deps.Scheduling, cfg.ID, isolationPolicy), projectCheckoutRetentionSource(deps.Scheduling), isolationPolicy)
 			if local, ok := run.(*sshRunner); ok {
 				local.artifacts = artifacts
 			}
@@ -293,7 +293,7 @@ func buildRunner(
 	serviceConnection serviceapi.Connection,
 	isolationPolicies ...func() (isolation.Policy, error),
 ) (orchestrator.Runner, error) {
-	return buildRunnerWithIdentity(context.Background(), workflow, projectID, projectWorkdir, memory, globalconfig.Hooks{}, goBudget, sessionStore, logger, serviceConnection, workspace.CommitIdentity{}, nil, nil, gotestreceipt.Config{}, nil, nil, isolationPolicies...)
+	return buildRunnerWithIdentity(context.Background(), workflow, projectID, projectWorkdir, "", memory, globalconfig.Hooks{}, goBudget, sessionStore, logger, serviceConnection, workspace.CommitIdentity{}, nil, nil, gotestreceipt.Config{}, nil, nil, isolationPolicies...)
 }
 
 func buildRunnerWithIdentity(
@@ -301,6 +301,7 @@ func buildRunnerWithIdentity(
 	workflow workflowconfig.Workflow,
 	projectID string,
 	projectWorkdir string,
+	managedWorkspaceRoot string,
 	memory globalconfig.Memory,
 	hostHooks globalconfig.Hooks,
 	goBudget gobudget.Budget,
@@ -315,7 +316,7 @@ func buildRunnerWithIdentity(
 	checkoutRetention func() *workspace.ProjectCheckoutRetention,
 	isolationPolicies ...func() (isolation.Policy, error),
 ) (orchestrator.Runner, error) {
-	deps, err := buildRunnerDependenciesWithIdentity(ctx, workflow, projectID, projectWorkdir, memory, hostHooks, sessionStore, logger, serviceConnection, commitIdentity, isolationPolicies...)
+	deps, err := buildRunnerDependenciesWithIdentity(ctx, workflow, projectID, projectWorkdir, managedWorkspaceRoot, memory, hostHooks, sessionStore, logger, serviceConnection, commitIdentity, isolationPolicies...)
 	if err != nil {
 		return nil, err
 	}
@@ -526,7 +527,7 @@ func buildRunnerDependencies(
 	serviceConnection serviceapi.Connection,
 	isolationPolicies ...func() (isolation.Policy, error),
 ) (runnerpkg.Dependencies, error) {
-	return buildRunnerDependenciesWithIdentity(context.Background(), workflow, projectID, projectWorkdir, memory, globalconfig.Hooks{}, sessionStore, logger, serviceConnection, workspace.CommitIdentity{}, isolationPolicies...)
+	return buildRunnerDependenciesWithIdentity(context.Background(), workflow, projectID, projectWorkdir, "", memory, globalconfig.Hooks{}, sessionStore, logger, serviceConnection, workspace.CommitIdentity{}, isolationPolicies...)
 }
 
 func buildRunnerDependenciesWithIdentity(
@@ -534,6 +535,7 @@ func buildRunnerDependenciesWithIdentity(
 	workflow workflowconfig.Workflow,
 	projectID string,
 	projectWorkdir string,
+	managedWorkspaceRoot string,
 	memory globalconfig.Memory,
 	hostHooks globalconfig.Hooks,
 	sessionStore runnerpkg.SessionStore,
@@ -542,9 +544,20 @@ func buildRunnerDependenciesWithIdentity(
 	commitIdentity workspace.CommitIdentity,
 	isolationPolicies ...func() (isolation.Policy, error),
 ) (runnerpkg.Dependencies, error) {
+	root, sourceRoot, err := project.ResolveManagedWorkspacePaths(
+		workflow.Config.Workspace.Root,
+		workflow.Config.Workspace.SourceRoot,
+		projectWorkdir,
+		managedWorkspaceRoot,
+	)
+	if err != nil {
+		return runnerpkg.Dependencies{}, err
+	}
+	workflow.Config.Workspace.Root = root
+	workflow.Config.Workspace.SourceRoot = sourceRoot
 	cfg := workflow.Config
 
-	backend, err := buildWorkspaceBackendWithCurrentContext(ctx, cfg, projectWorkdir, logger, nil, commitIdentity, hostHooks)
+	backend, err := buildWorkspaceBackendWithCurrentContext(ctx, cfg, projectWorkdir, managedWorkspaceRoot, logger, nil, commitIdentity, hostHooks)
 	if err != nil {
 		return runnerpkg.Dependencies{}, err
 	}
@@ -562,7 +575,7 @@ func buildRunnerDependenciesWithIdentity(
 		Workflow:  workflow,
 		Workspace: backend,
 		WorkspaceFactory: func(cfg workflowconfig.Config, current workspace.Backend) (workspace.Backend, error) {
-			return buildWorkspaceBackendWithCurrentContext(ctx, cfg, projectWorkdir, logger, current, commitIdentity, hostHooks)
+			return buildWorkspaceBackendWithCurrentContext(ctx, cfg, projectWorkdir, managedWorkspaceRoot, logger, current, commitIdentity, hostHooks)
 		},
 		AgentBackendFactory: runnerpkg.AgentBackendFactoryFunc(func(backend workflowconfig.AgentBackend) (runnerpkg.AgentBackend, error) {
 			return buildAgentBackendWithIsolationContext(ctx, backend, isolationPolicies...)
@@ -633,20 +646,14 @@ func buildWorkspaceBackend(cfg workflowconfig.Config, sourceRootFallback string,
 	if len(previous) != 0 {
 		current = previous[0]
 	}
-	return buildWorkspaceBackendWithCurrentContext(context.Background(), cfg, sourceRootFallback, logger, current, workspace.CommitIdentity{}, globalconfig.Hooks{})
+	return buildWorkspaceBackendWithCurrentContext(context.Background(), cfg, sourceRootFallback, "", logger, current, workspace.CommitIdentity{}, globalconfig.Hooks{})
 }
 
-func buildWorkspaceBackendContext(ctx context.Context, cfg workflowconfig.Config, sourceRootFallback string, logger *slog.Logger, identities ...workspace.CommitIdentity) (workspace.Backend, error) {
-	identity := workspace.CommitIdentity{}
-	if len(identities) > 0 {
-		identity = identities[0]
+func buildWorkspaceBackendWithCurrentContext(ctx context.Context, cfg workflowconfig.Config, sourceRootFallback string, managedWorkspaceRoot string, logger *slog.Logger, current workspace.Backend, identity workspace.CommitIdentity, hostHooks globalconfig.Hooks) (workspace.Backend, error) {
+	root, sourceRoot, err := project.ResolveManagedWorkspacePaths(cfg.Workspace.Root, cfg.Workspace.SourceRoot, sourceRootFallback, managedWorkspaceRoot)
+	if err != nil {
+		return nil, err
 	}
-	return buildWorkspaceBackendWithCurrentContext(ctx, cfg, sourceRootFallback, logger, nil, identity, globalconfig.Hooks{})
-}
-
-func buildWorkspaceBackendWithCurrentContext(ctx context.Context, cfg workflowconfig.Config, sourceRootFallback string, logger *slog.Logger, current workspace.Backend, identity workspace.CommitIdentity, hostHooks globalconfig.Hooks) (workspace.Backend, error) {
-	root := strings.TrimSpace(cfg.Workspace.Root)
-	sourceRoot := strings.TrimSpace(cfg.Workspace.SourceRoot)
 	if sourceRoot == "" {
 		sourceRoot = strings.TrimSpace(sourceRootFallback)
 	}
@@ -681,18 +688,32 @@ func buildWorkspaceBackendWithCurrentContext(ctx context.Context, cfg workflowco
 	})
 	if err != nil {
 		context := fmt.Sprintf("create workspace backend for workspace root %q and source root %q", root, sourceRoot)
-		return nil, classifyWorkspaceBackendError(context, err)
+		return nil, classifyWorkspaceBackendError(context, err, managedWorkspaceRoot, sourceRootFallback)
 	}
 	return backend, nil
 }
 
-func classifyWorkspaceBackendError(context string, err error) error {
+func classifyWorkspaceBackendError(context string, err error, ownedRoots ...string) error {
 	var pathErr *os.PathError
 	if errors.As(err, &pathErr) && (errors.Is(err, os.ErrNotExist) ||
-		isInvalidConfiguredPath(err)) {
+		isInvalidConfiguredPath(err) ||
+		(errors.Is(err, os.ErrPermission) && !isOwnedWorkspacePath(pathErr.Path, ownedRoots))) {
 		return fmt.Errorf("%w: %s: %w", project.ErrProjectDefinition, context, err)
 	}
 	return fmt.Errorf("%s: %w", context, err)
+}
+
+func isOwnedWorkspacePath(path string, ownedRoots []string) bool {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return false
+	}
+	for _, root := range ownedRoots {
+		if project.PathWithinBase(root, path) || project.PathWithinBase(path, root) {
+			return true
+		}
+	}
+	return false
 }
 
 func isInvalidConfiguredPath(err error) bool {
