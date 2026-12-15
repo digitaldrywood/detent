@@ -396,6 +396,7 @@ test("a Luna turn abandoned by restart offers Retry and clears sending", async (
 test("keeps every character of a long draft typed at speed", async ({ page }) => {
   const errors = watchConsole(page);
   await openLinkedConversation(page);
+  await page.getByRole("tab", { name: "Timeline", exact: true }).click();
 
   const box = composer(page);
   await box.focus();
@@ -480,7 +481,8 @@ test("sends both linked-conversation paths to the issue page", async ({ page }) 
   await expect(page.getByTestId("issue-properties")).toBeVisible();
   await expect(page.getByRole("button", { name: /^Open/ }).first()).toBeEnabled();
 
-  // The conversation is one row in the feed until it is opened.
+  // The conversation is one row in the Timeline feed until it is opened.
+  await page.getByRole("tab", { name: "Timeline", exact: true }).click();
   await expect(page.getByTestId("issue-live-row")).toBeVisible();
   await expect(page.getByTestId("conversation-surface")).toHaveCount(0);
 
