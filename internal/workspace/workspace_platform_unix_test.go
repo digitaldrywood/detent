@@ -2940,3 +2940,107 @@ func TestIndependentValidationProbeBeforeReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPrepareRootTightensDetentPermissions(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name           string
+		rootRel        string
+		precreate      []string
+		symlinkDetent  bool
+		wantDetentMode os.FileMode
+		wantRootMode   os.FileMode
+	}{
+		{
+			name:           "tightens existing 0775 detent and workspaces",
+			rootRel:        filepath.Join(".detent", "workspaces"),
+			precreate:      []string{".detent", filepath.Join(".detent", "workspaces")},
+			wantDetentMode: 0o700,
+			wantRootMode:   0o700,
+		},
+		{
+			name:           "tightens existing 0775 detent when root is detent itself",
+			rootRel:        ".detent",
+			precreate:      []string{".detent"},
+			wantDetentMode: 0o700,
+			wantRootMode:   0o700,
+		},
+		{
+			name:           "creates missing detent and workspaces with 0700",
+			rootRel:        filepath.Join(".detent", "workspaces"),
+			wantDetentMode: 0o700,
+			wantRootMode:   0o700,
+		},
+		{
+			name:          "does not follow symlinked detent directory",
+			rootRel:       filepath.Join(".detent", "workspaces"),
+			symlinkDetent: true,
+			wantRootMode:  0o700,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			parent := t.TempDir()
+			if err := os.Chmod(parent, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var symlinkTarget string
+			if tt.symlinkDetent {
+				symlinkTarget = filepath.Join(t.TempDir(), "external-detent")
+				if err := os.Mkdir(symlinkTarget, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(symlinkTarget, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(symlinkTarget, filepath.Join(parent, ".detent")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, rel := range tt.precreate {
+				dir := filepath.Join(parent, rel)
+				if err := os.MkdirAll(dir, 0o775); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(dir, 0o775); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rootPath := filepath.Join(parent, tt.rootRel)
+			if _, err := prepareRoot(rootPath); err != nil {
+				t.Fatalf("prepareRoot(%q): %v", rootPath, err)
+			}
+			parentInfo, err := os.Lstat(parent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if parentInfo.Mode().Perm() != 0o755 {
+				t.Fatalf("parent mode = %04o, want untouched 0755", parentInfo.Mode().Perm())
+			}
+			if tt.symlinkDetent {
+				targetInfo, err := os.Lstat(symlinkTarget)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if targetInfo.Mode().Perm() != 0o755 {
+					t.Fatalf("symlink target mode = %04o, want untouched 0755", targetInfo.Mode().Perm())
+				}
+			} else {
+				detentInfo, err := os.Lstat(filepath.Join(parent, ".detent"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if detentInfo.Mode().Perm() != tt.wantDetentMode {
+					t.Fatalf(".detent mode = %04o, want %04o", detentInfo.Mode().Perm(), tt.wantDetentMode)
+				}
+			}
+			rootInfo, err := os.Lstat(rootPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rootInfo.Mode().Perm() != tt.wantRootMode {
+				t.Fatalf("root mode = %04o, want %04o", rootInfo.Mode().Perm(), tt.wantRootMode)
+			}
+		})
+	}
+}

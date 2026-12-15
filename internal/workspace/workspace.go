@@ -2708,7 +2708,46 @@ func prepareRoot(path string) (string, error) {
 	if err := os.MkdirAll(expanded, 0o700); err != nil {
 		return "", fmt.Errorf("create workspace root: %w", err)
 	}
+	if err := tightenDetentWorkspaceRoot(expanded); err != nil {
+		return "", err
+	}
 	return canonicalExistingPath(expanded)
+}
+
+func tightenDetentWorkspaceRoot(path string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	clean := filepath.Clean(path)
+	var targets []string
+	if filepath.Base(clean) == ".detent" {
+		targets = append(targets, clean)
+	} else if parent := filepath.Dir(clean); filepath.Base(parent) == ".detent" {
+		targets = append(targets, parent, clean)
+	}
+	for _, dir := range targets {
+		if err := tightenPrivateDirectory(dir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func tightenPrivateDirectory(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("inspect workspace root: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil
+	}
+	if info.Mode().Perm() == 0o700 {
+		return nil
+	}
+	if err := os.Chmod(path, 0o700); err != nil {
+		return fmt.Errorf("tighten workspace root permissions: %w", err)
+	}
+	return nil
 }
 
 func validateWorkspacePath(root string, path string) (string, error) {

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -65,7 +66,7 @@ func prepareRunnerCheckout(ctx context.Context, selected globalconfig.Project, c
 
 func prepareRunnerCheckoutWithClone(ctx context.Context, selected globalconfig.Project, cloneURL string, clone func(context.Context, string, string) error) (resultErr error) {
 	if _, err := os.Stat(filepath.Join(selected.Workdir, ".git")); err == nil {
-		return nil
+		return tightenPrivateDetentDir(filepath.Join(selected.Workdir, ".detent"))
 	}
 	empty := false
 	if _, err := os.Lstat(selected.Workdir); err == nil {
@@ -100,6 +101,29 @@ func prepareRunnerCheckoutWithClone(ctx context.Context, selected globalconfig.P
 	}
 	if err := os.Rename(staging, selected.Workdir); err != nil {
 		return fmt.Errorf("install project checkout without overwriting existing files: %w", err)
+	}
+	return tightenPrivateDetentDir(filepath.Join(selected.Workdir, ".detent"))
+}
+
+func tightenPrivateDetentDir(path string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect detent directory: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil
+	}
+	if info.Mode().Perm() == 0o700 {
+		return nil
+	}
+	if err := os.Chmod(path, 0o700); err != nil {
+		return fmt.Errorf("tighten detent directory permissions: %w", err)
 	}
 	return nil
 }

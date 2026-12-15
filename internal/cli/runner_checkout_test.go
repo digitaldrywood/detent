@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -27,15 +28,17 @@ import (
 func TestPrepareRunnerCheckout(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name      string
-		existing  string
-		url       string
-		fail      bool
-		wantClone bool
-		wantError bool
+		name           string
+		existing       string
+		existingDetent bool
+		cloneDetent    bool
+		url            string
+		fail           bool
+		wantClone      bool
+		wantError      bool
 	}{
-		{name: "missing checkout", url: "https://github.com/acme/orders.git", wantClone: true},
-		{name: "existing checkout", existing: ".git", url: "https://github.com/acme/orders.git"},
+		{name: "missing checkout", url: "https://github.com/acme/orders.git", cloneDetent: true, wantClone: true},
+		{name: "existing checkout", existing: ".git", existingDetent: true, url: "https://github.com/acme/orders.git"},
 		{name: "occupied directory", existing: "operator-file", url: "https://github.com/acme/orders.git", wantError: true},
 		{name: "unbound project", wantError: true},
 		{name: "URL credentials refused", url: "https://secret@github.com/acme/orders.git", wantError: true},
@@ -51,6 +54,15 @@ func TestPrepareRunnerCheckout(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(selected.Workdir, test.existing), []byte("keep"), 0600); err != nil {
 					t.Fatal(err)
 				}
+				if test.existingDetent {
+					detentDir := filepath.Join(selected.Workdir, ".detent")
+					if err := os.Mkdir(detentDir, 0o775); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(detentDir, 0o775); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
 			calls := 0
 			clone := func(_ context.Context, url, target string) error {
@@ -61,6 +73,15 @@ func TestPrepareRunnerCheckout(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(target, "source"), []byte("cloned"), 0600); err != nil {
 					return err
 				}
+				if test.cloneDetent {
+					detentDir := filepath.Join(target, ".detent")
+					if err := os.Mkdir(detentDir, 0o775); err != nil {
+						return err
+					}
+					if err := os.Chmod(detentDir, 0o775); err != nil {
+						return err
+					}
+				}
 				if test.fail {
 					return errors.New("private git output")
 				}
@@ -69,6 +90,15 @@ func TestPrepareRunnerCheckout(t *testing.T) {
 			err := prepareRunnerCheckoutWithClone(t.Context(), selected, test.url, clone)
 			if (err != nil) != test.wantError || (calls > 0) != test.wantClone {
 				t.Fatalf("clone calls %d, error %v", calls, err)
+			}
+			if runtime.GOOS != "windows" && !test.wantError && (test.existingDetent || test.cloneDetent) {
+				info, err := os.Lstat(filepath.Join(selected.Workdir, ".detent"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if info.Mode().Perm() != 0o700 {
+					t.Fatalf(".detent mode = %04o, want 0700", info.Mode().Perm())
+				}
 			}
 			if test.existing != "" {
 				body, err := os.ReadFile(filepath.Join(selected.Workdir, test.existing))
