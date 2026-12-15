@@ -193,6 +193,15 @@ func (s *Service) entryKeyToolAvailable(ctx context.Context, name string) (bool,
 		}
 		_, err := s.authorizeCatalog(ctx, operatortool.Requirement{Scope: projectToolScope(name, definition.Annotations.ReadOnly), ResourceKind: "work_item", Action: name})
 		return err == nil, hubscope.OperatorAuthorizationError(err)
+	case operatortool.CreateTriageSession, operatortool.UpsertTriageItems, operatortool.GetTriageSession, operatortool.ListTriageSessions:
+		if catalog.credential.HostedRole == "reporter" {
+			return false, nil
+		}
+		if _, found := entryKeyDefinition(operatortool.CommandCatalog(), name); !found {
+			return false, nil
+		}
+		_, err := s.authorizeCatalog(ctx, operatortool.Requirement{Scope: apikey.ScopeWrite, ResourceKind: "work_item", Action: name})
+		return err == nil, hubscope.OperatorAuthorizationError(err)
 	case operatortool.AppUpdates, operatortool.AppBootstrapPayload:
 		if s.config.Hosted == nil || s.database == nil || catalog.credential.Hosted == nil || catalog.credential.HostedRole == "account" || hubscope.OperatorIdentity(catalog.credential, s.config.Hosted.OrganizationID) != operatortool.ConnectionIdentity(ctx) {
 			return false, nil
@@ -271,7 +280,7 @@ func entryKeyToolSupported(name string) bool {
 		return true
 	case operatortool.EditComment, operatortool.RestoreItem, operatortool.HealthFindings, operatortool.WorkConfig, operatortool.WorkComments, operatortool.WorkHistory, operatortool.WorkVersion, operatortool.WorkRelationships, operatortool.WorkRuns, operatortool.WorkReferences, operatortool.WorkExport, operatortool.WorkBulkExport, operatortool.BoardActivity:
 		return true
-	case "list_projects", "get_native_project", "get_project_policy", operatortool.WorkList, operatortool.WorkItem, operatortool.AppUpdates, operatortool.AppBootstrapPayload, operatortool.MoveItem, operatortool.BulkMoveItems, operatortool.BulkEditItems, operatortool.FileIssue, operatortool.EditItem, operatortool.AddComment, operatortool.SetDependency, operatortool.ListComments, operatortool.ListChanges, operatortool.CreateChange, operatortool.PublishChangeVersion, operatortool.ReviewChange, "list_threads", "get_thread", "create_thread", "post_to_thread", "resolve_thread":
+	case "list_projects", "get_native_project", "get_project_policy", operatortool.WorkList, operatortool.WorkItem, operatortool.AppUpdates, operatortool.AppBootstrapPayload, operatortool.MoveItem, operatortool.BulkMoveItems, operatortool.BulkEditItems, operatortool.CreateTriageSession, operatortool.UpsertTriageItems, operatortool.GetTriageSession, operatortool.ListTriageSessions, operatortool.FileIssue, operatortool.EditItem, operatortool.AddComment, operatortool.SetDependency, operatortool.ListComments, operatortool.ListChanges, operatortool.CreateChange, operatortool.PublishChangeVersion, operatortool.ReviewChange, "list_threads", "get_thread", "create_thread", "post_to_thread", "resolve_thread":
 		return true
 	default:
 		return false

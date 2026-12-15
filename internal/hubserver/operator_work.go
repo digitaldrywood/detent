@@ -55,6 +55,12 @@ func (e nativeOperatorExecutor) ListTools(ctx context.Context) ([]operatortool.D
 			if _, err := e.service.authorizeCatalog(ctx, operatortool.Requirement{Scope: apikey.ScopeWrite, ResourceKind: "work_item", Action: definition.Name}); err == nil {
 				definitions = append(definitions, definition)
 			}
+		case operatortool.CreateTriageSession, operatortool.UpsertTriageItems, operatortool.GetTriageSession, operatortool.ListTriageSessions:
+			if catalog.credential.HostedRole != "reporter" {
+				if _, err := e.service.authorizeCatalog(ctx, operatortool.Requirement{Scope: apikey.ScopeWrite, ResourceKind: "work_item", Action: definition.Name}); err == nil {
+					definitions = append(definitions, definition)
+				}
+			}
 		case operatortool.ListComments:
 			definitions = append(definitions, definition)
 		}
@@ -99,6 +105,9 @@ func (e nativeOperatorExecutor) Execute(ctx context.Context, call operatortool.C
 	}
 	if call.Name == operatortool.BulkEditItems {
 		return e.bulkEditItems(ctx, call)
+	}
+	if operatortool.IsTriageTool(call.Name) {
+		return e.executeTriageTool(ctx, call)
 	}
 	if operatortool.IsWorkRead(call.Name) || call.Name == operatortool.ExplainItem {
 		return operatortool.NewAuthorizedExecutor(operatortool.NewExecutor(operatortool.Dependencies{})).Execute(ctx, call)

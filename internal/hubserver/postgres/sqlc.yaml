@@ -127,3 +127,11 @@ sql:
             go_type:
               import: "github.com/digitaldrywood/detent/internal/tracker"
               type: "NativeWorkItemID"
+          - column: "triage_session_items.work_item_id"
+            go_type:
+              import: "github.com/digitaldrywood/detent/internal/tracker"
+              type: "NativeWorkItemID"
+          - column: "triage_session_items.staged_priority"
+            go_type:
+              type: "int"
+              pointer: true

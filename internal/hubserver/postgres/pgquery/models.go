@@ -6194,6 +6194,42 @@ type TokenGrant struct {
 	ProjectID      tracker.ProjectID
 }
 
+type TriageSession struct {
+	OrganizationID       tracker.OrganizationID
+	ProjectID            tracker.ProjectID
+	ID                   string
+	Title                string
+	SourceKind           string
+	Status               string
+	CreatedByPrincipalID string
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
+}
+
+type TriageSessionItem struct {
+	OrganizationID        tracker.OrganizationID
+	ProjectID             tracker.ProjectID
+	SessionID             string
+	WorkItemID            tracker.NativeWorkItemID
+	BucketKey             string
+	BucketLabel           string
+	BucketOrder           int32
+	ItemOrder             int32
+	AiSummary             string
+	AiRecommendation      string
+	AiRationale           string
+	AiTargetProjectID     string
+	StagedAction          string
+	StagedTargetProjectID string
+	StagedPriority        *int
+	StagedNote            string
+	DecisionOrigin        string
+	AppliedAt             *time.Time
+	LastErrorCode         string
+	LastErrorMessage      string
+	UpdatedAt             time.Time
+}
+
 type WorkItemDecisionOption struct {
 	OrganizationID tracker.OrganizationID
 	ProjectID      tracker.ProjectID

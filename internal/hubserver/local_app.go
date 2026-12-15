@@ -58,6 +58,7 @@ func (s *Service) registerLocalAppRoutes(e *echo.Echo) {
 	e.PUT(hostedOrganizationBase+"/work-views/:view", s.savedWorkViews, s.localAppOnly)
 	e.DELETE(hostedOrganizationBase+"/work-views/:view", s.savedWorkViews, s.localAppOnly)
 	e.PUT(hostedOrganizationBase+"/work-views/:view/favorite", s.savedWorkViews, s.localAppOnly)
+	s.registerTriageRoutes(e, s.localAppOnly)
 }
 
 func (s *Service) localAppUnauthorized(c echo.Context, status int) error {

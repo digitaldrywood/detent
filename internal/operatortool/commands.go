@@ -34,7 +34,7 @@ func CommandCatalog() []Definition {
 		fileIssueDefinition(),
 		definition(ActionResult, "Read the outcome of this connection's exact action. This never approves an action.", `{"type":"object","required":["action_id"],"properties":{"action_id":{"type":"string","minLength":1,"maxLength":256}},"additionalProperties":false}`),
 		definition(ConnectionInfo, "Read this connection's authenticated identity and organization.", `{"type":"object","properties":{},"additionalProperties":false}`),
-	}, WorkCatalog()...), BillingCatalog()...), FleetCatalog()...)
+	}, append(WorkCatalog(), TriageCatalog()...)...), BillingCatalog()...), FleetCatalog()...)
 }
 
 type FileIssueArguments struct {
