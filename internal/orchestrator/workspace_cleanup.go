@@ -109,6 +109,9 @@ func (o *Orchestrator) workspaceCleanupPassExhausted(passCtx context.Context) bo
 	if passCtx != nil && passCtx.Err() != nil {
 		return true
 	}
+	if o.workspaceCleanupParentCancelled() {
+		return true
+	}
 	return !o.workspaceCleanupPassDeadline.IsZero() && !o.clockNow().Before(o.workspaceCleanupPassDeadline)
 }
 

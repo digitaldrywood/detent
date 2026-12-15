@@ -284,6 +284,8 @@ func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 					case strings.Contains(r.URL.Path, "/leases/"):
 						w.WriteHeader(http.StatusNoContent)
 						return
+					case strings.HasSuffix(r.URL.Path, "/provider-outages"):
+						response = tracker.ProviderOutageList{}
 					case strings.HasSuffix(r.URL.Path, "/heartbeat"):
 						var report struct {
 							Update *runnerauth.UpdateObservation `json:"update"`

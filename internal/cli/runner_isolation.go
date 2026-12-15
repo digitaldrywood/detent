@@ -405,7 +405,7 @@ func probeBackendSignIn(ctx context.Context, backend workflowconfig.AgentBackend
 	var environment map[string]string
 	switch backend.Kind {
 	case workflowconfig.AgentBackendCodex:
-		prepared, err := codexprofile.PrepareCommandForRuntime(command)
+		prepared, err := codexprofile.PrepareCommandForRuntimeContext(ctx, command)
 		if err != nil {
 			return &backendCheckError{Check: "prepare isolated Codex home", Err: err}
 		}

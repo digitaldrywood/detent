@@ -140,7 +140,7 @@ func collectRunnerProviderChecks(ctx context.Context, cfg workflowconfig.Config,
 func probeRunnerProviderAuth(ctx context.Context, backend workflowconfig.AgentBackend) bool {
 	switch backend.Kind {
 	case workflowconfig.AgentBackendCodex:
-		factory, _, err := newCodexTransportFactory(backend.Command, backend.CodexOptions().Shell, codexprofile.PrepareCommandForRuntime)
+		factory, _, err := codexprofile.NewTransportFactoryContext(ctx, backend.Command, backend.CodexOptions().Shell, buildCodexCommandFromConfig, codexprofile.PrepareCommandForRuntimeContext)
 		if err != nil {
 			return false
 		}

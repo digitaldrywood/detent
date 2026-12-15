@@ -228,6 +228,22 @@ func (d *dashboardDelivery) add(sub *dashboardSubscription) bool {
 	return true
 }
 
+func (d *dashboardDelivery) registerBoardWaiter(reg boardops.WaitRegistration) (<-chan struct{}, func(), bool) {
+	sub := &dashboardSubscription{scope: reg.Scope, sequence: reg.Sequence, grantVersion: reg.GrantVersion, access: reg.Access, waiter: reg.Waiter}
+	if !d.add(sub) {
+		return nil, nil, false
+	}
+	return sub.done, func() { d.remove(sub) }, true
+}
+
+func (d *dashboardDelivery) registerRunnerWaiter(reg boardops.RunnerWaitRegistration) (<-chan struct{}, func(), bool) {
+	sub := &dashboardSubscription{scope: reg.Scope, sequence: reg.Sequence, grantVersion: reg.GrantVersion, access: reg.Access, runnerWaiter: reg.Waiter, nextTransition: reg.NextTransition}
+	if !d.add(sub) {
+		return nil, nil, false
+	}
+	return sub.done, func() { d.remove(sub) }, true
+}
+
 func (d *dashboardDelivery) detachLocked(sub *dashboardSubscription) {
 	if sub.element != nil {
 		d.subs.Remove(sub.element)

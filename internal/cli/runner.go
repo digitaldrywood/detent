@@ -1505,10 +1505,6 @@ func buildCodexAgentBackendContext(ctx context.Context, command string, cfg work
 	return backend, nil
 }
 
-func newCodexTransportFactory(command string, shell string, prepare func(string) (codexprofile.ServiceCommand, error)) (*codex.LocalTransportFactory, codexprofile.ServiceCommand, error) {
-	return codexprofile.NewTransportFactory(command, shell, buildCodexCommandFromConfig, prepare)
-}
-
 func buildCodexCommand(ctx context.Context, cfg workflowconfig.Config) *exec.Cmd {
 	return buildCodexCommandFromConfig(ctx, cfg.Codex.Command, cfg.Codex.Shell)
 }

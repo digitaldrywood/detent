@@ -409,8 +409,19 @@ func (c *testClockedDeadlineContext) Done() <-chan struct{} {
 
 func (c *testClockedDeadlineContext) Err() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.err
+	err := c.err
+	c.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if parentErr := c.Context.Err(); parentErr != nil {
+		c.finish(parentErr)
+		c.mu.Lock()
+		err = c.err
+		c.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 func (c *testClockedDeadlineContext) finish(err error) {
