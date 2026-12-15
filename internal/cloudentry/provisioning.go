@@ -25,7 +25,6 @@ import (
 type AllocationConfig struct {
 	TenantRoot              string
 	SocketRoot              string
-	MaxTenants              int
 	MaxConcurrent           int
 	Prices                  []hostedplans.HostedBillingPrice
 	RetryLimit              int
@@ -37,14 +36,14 @@ type AllocationConfig struct {
 	EntitlementAdminToken   []byte
 }
 
-func (a *AllocationConfig) validate() error {
+func (a *AllocationConfig) validate(sharedHub bool) error {
 	if a == nil {
 		return nil
 	}
-	if !filepath.IsAbs(a.TenantRoot) || !filepath.IsAbs(a.SocketRoot) || a.Launcher == nil {
+	if !sharedHub && (!filepath.IsAbs(a.TenantRoot) || !filepath.IsAbs(a.SocketRoot) || a.Launcher == nil) {
 		return errors.New("allocation requires absolute tenant and socket roots and a launcher")
 	}
-	if a.MaxTenants < 1 || a.MaxConcurrent < 1 || a.RetryLimit < 1 {
+	if a.MaxConcurrent < 1 || a.RetryLimit < 1 {
 		return errors.New("allocation limits must be positive")
 	}
 	return nil
@@ -99,7 +98,7 @@ func (s *Service) startAllocator(parent context.Context) {
 	s.stopAllocator = cancel
 	s.allocatorDone = make(chan struct{})
 	s.wake = make(chan struct{}, 1)
-	if allocation != nil {
+	if s.sharedHub == nil && allocation != nil {
 		organizations, err := s.registry.List(ctx)
 		if err == nil {
 			for _, organization := range organizations {
@@ -157,10 +156,14 @@ func (s *Service) wakeAllocator() {
 }
 
 func (s *Service) tenantSpec(organization Organization) TenantSpec {
+	var directory string
+	if s.config.Allocation != nil && s.config.Allocation.TenantRoot != "" {
+		directory = filepath.Join(s.config.Allocation.TenantRoot, organization.ID)
+	}
 	return TenantSpec{
 		Icons:           tenantIconStore{service: s, allocation: organization},
 		ArchiveContents: attachment.ArchiveContents{Storage: archiveStorage(s.attachments)},
-		Organization:    organization, Directory: filepath.Join(s.config.Allocation.TenantRoot, organization.ID),
+		Organization:    organization, Directory: directory,
 		Socket: strings.TrimPrefix(organization.Endpoint, "unix:"), PublicURL: s.config.PublicURL, Issuer: s.config.Issuer,
 		PublicKey:     cloudassert.PublicKeyOf(s.config.SigningKey),
 		RequestBudget: s.tenantRequestBudget(),
@@ -178,24 +181,48 @@ func (s *Service) tenantSpec(organization Organization) TenantSpec {
 	}
 }
 
+const defaultAllocatorPageSize = 32
+
+func (s *Service) allocatorLimit() int {
+	if s.config.allocatorPageSize > 0 {
+		return s.config.allocatorPageSize
+	}
+	return defaultAllocatorPageSize
+}
+
 func (s *Service) provisionDue(ctx context.Context) {
-	due, err := s.dueOrganizations(ctx)
+	limit := s.allocatorLimit()
+	now := s.config.Now().UTC()
+	due, err := s.dueOrganizations(ctx, now, s.provisioningCursor, limit)
 	if err != nil {
 		return
 	}
-	now := s.config.Now()
+	if len(due) == 0 && s.provisioningCursor != "" {
+		s.provisioningCursor = ""
+		due, err = s.dueOrganizations(ctx, now, "", limit)
+		if err != nil {
+			return
+		}
+	}
+	if len(due) == limit {
+		s.provisioningCursor = due[len(due)-1].ID
+	} else {
+		s.provisioningCursor = ""
+	}
 	for _, organization := range due {
-		if organization.NextAttemptAt != "" {
-			if next, err := parseTime(organization.NextAttemptAt); err == nil && next.After(now) {
-				continue
-			}
+		if ctx.Err() != nil {
+			return
 		}
 		s.provision(ctx, organization)
 	}
 }
 
-func (s *Service) dueOrganizations(ctx context.Context) (_ []Organization, resultErr error) {
-	rows, err := s.registry.store.db.QueryContext(ctx, organizationSelect+" WHERE managed = true AND state IN ('requested','allocating') ORDER BY created_at")
+func (s *Service) dueOrganizations(ctx context.Context, now time.Time, afterID string, limit int) (_ []Organization, resultErr error) {
+	rows, err := s.registry.store.db.QueryContext(
+		ctx,
+		organizationSelect+" WHERE managed = true AND state IN ('requested','allocating') AND (next_attempt_at IS NULL OR next_attempt_at <= $1) AND ($2 = '' OR id > $2) ORDER BY id LIMIT $3",
+		now.UTC(), afterID, limit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -298,6 +325,9 @@ func (s *Service) runStep(ctx context.Context, organization *Organization, step 
 		_, err = s.config.Provider.CreateMembership(ctx, organization.CreatorSubject, organization.ProviderID, "owner")
 		return err
 	case "tenant_files":
+		if s.sharedHub != nil {
+			return s.sharedHub.ProvisionTenant(ctx, *organization)
+		}
 		for _, directory := range []string{allocation.TenantRoot, allocation.SocketRoot, filepath.Join(allocation.TenantRoot, organization.ID)} {
 			if err := os.MkdirAll(directory, 0o700); err != nil {
 				return err
@@ -363,18 +393,22 @@ func (s *Service) admissionLoad(ctx context.Context, id string) (holding, alloca
 
 func (s *Service) admit(ctx context.Context, id string) error {
 	allocation := s.config.Allocation
-	holding, allocating, err := s.admissionLoad(ctx, id)
+	_, allocating, err := s.admissionLoad(ctx, id)
 	if err != nil {
 		return err
 	}
-	if holding >= allocation.MaxTenants || allocating >= allocation.MaxConcurrent {
+	if allocating >= allocation.MaxConcurrent {
 		return errCapacity
 	}
 	if allocation.MinFreeDiskBytes > 0 {
-		if err := os.MkdirAll(allocation.TenantRoot, 0o700); err != nil {
+		root := allocation.TenantRoot
+		if root == "" {
+			root = s.config.StateDir
+		}
+		if err := os.MkdirAll(root, 0o700); err != nil {
 			return err
 		}
-		if free, ok := freeDiskBytes(allocation.TenantRoot); !ok || free < allocation.MinFreeDiskBytes {
+		if free, ok := freeDiskBytes(root); !ok || free < allocation.MinFreeDiskBytes {
 			return errCapacity
 		}
 	}
@@ -784,8 +818,12 @@ func (s *Service) finishDeletion(ctx context.Context, id string) error {
 	return err
 }
 
-func (s *Service) deletingOrganizations(ctx context.Context) (_ []string, resultErr error) {
-	rows, err := s.registry.store.db.QueryContext(ctx, "SELECT id FROM platform.organizations WHERE managed = true AND state = 'deleting'")
+func (s *Service) deletingOrganizations(ctx context.Context, afterID string, limit int) (_ []string, resultErr error) {
+	rows, err := s.registry.store.db.QueryContext(
+		ctx,
+		"SELECT id FROM platform.organizations WHERE managed = true AND state = 'deleting' AND ($1 = '' OR id > $1) ORDER BY id LIMIT $2",
+		afterID, limit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -802,11 +840,27 @@ func (s *Service) deletingOrganizations(ctx context.Context) (_ []string, result
 }
 
 func (s *Service) resumeDeletions(ctx context.Context) {
-	ids, err := s.deletingOrganizations(ctx)
+	limit := s.allocatorLimit()
+	ids, err := s.deletingOrganizations(ctx, s.deletionCursor, limit)
 	if err != nil {
 		return
 	}
+	if len(ids) == 0 && s.deletionCursor != "" {
+		s.deletionCursor = ""
+		ids, err = s.deletingOrganizations(ctx, "", limit)
+		if err != nil {
+			return
+		}
+	}
+	if len(ids) == limit {
+		s.deletionCursor = ids[len(ids)-1]
+	} else {
+		s.deletionCursor = ""
+	}
 	for _, id := range ids {
+		if ctx.Err() != nil {
+			return
+		}
 		if err := s.finishDeletion(ctx, id); err != nil {
 			s.config.Logger.Warn("organization deletion is still pending", "organization", id)
 		}

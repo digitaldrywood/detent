@@ -49,7 +49,7 @@ func (r *Repository) RuntimeAdoption(ctx context.Context, organization tracker.O
 
 func (r *Repository) RuntimePublication(ctx context.Context, issuer string) (RuntimePublication, error) {
 	var result RuntimePublication
-	err := r.read(ctx, corestore.Serving, func(tx pgquery.DBTX) error {
+	err := r.read(ctx, corestore.WorkloadOr(ctx, corestore.Serving), func(tx pgquery.DBTX) error {
 		row, err := pgquery.New(tx).EntryRuntime(ctx, issuer)
 		result = RuntimePublication{Revision: row.RevisionID, ObjectKey: row.ObjectKey}
 		return err

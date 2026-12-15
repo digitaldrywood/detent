@@ -162,14 +162,14 @@ func (s *Service) read(ctx context.Context, organization tracker.OrganizationID,
 	if s.deps.Repository == nil {
 		return hubapi.NativeWorkItemStorageUnavailable()
 	}
-	return s.deps.Repository.ReadTenant(ctx, organization, corestore.Serving, fn)
+	return s.deps.Repository.ReadTenant(ctx, organization, corestore.WorkloadOr(ctx, corestore.Serving), fn)
 }
 
 func (s *Service) write(ctx context.Context, organization tracker.OrganizationID, fn func(tenantstore.Writer) error) error {
 	if s.deps.Repository == nil {
 		return hubapi.NativeWorkItemStorageUnavailable()
 	}
-	return s.deps.Repository.WriteTenant(ctx, organization, corestore.Serving, fn)
+	return s.deps.Repository.WriteTenant(ctx, organization, corestore.WorkloadOr(ctx, corestore.Serving), fn)
 }
 
 func NativeUnavailable(message string) error {

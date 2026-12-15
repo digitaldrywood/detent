@@ -37,6 +37,10 @@ type Storage interface {
 	Stat(context.Context, string) (Object, bool, error)
 }
 
+type CursorStorage interface {
+	WalkAfter(ctx context.Context, prefix, startAfter string, maxKeys int, visit func(Object) error) error
+}
+
 type Object struct {
 	Key       string
 	CreatedAt time.Time
@@ -148,10 +152,24 @@ func (s *spaces) Stat(ctx context.Context, key string) (Object, bool, error) {
 }
 
 func (s *spaces) Walk(ctx context.Context, prefix string, visit func(Object) error) error {
+	return s.WalkAfter(ctx, prefix, "", 0, visit)
+}
+
+func (s *spaces) WalkAfter(ctx context.Context, prefix, startAfter string, maxKeys int, visit func(Object) error) error {
 	if !strings.HasPrefix(prefix, "orgs/") || !strings.HasSuffix(prefix, "/") {
 		return ErrInvalid
 	}
-	pages := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{Bucket: aws.String(s.config.Bucket), Prefix: aws.String(s.prefix + prefix)})
+	if startAfter != "" && !strings.HasPrefix(startAfter, prefix) {
+		return ErrInvalid
+	}
+	input := &s3.ListObjectsV2Input{Bucket: aws.String(s.config.Bucket), Prefix: aws.String(s.prefix + prefix)}
+	if startAfter != "" {
+		input.StartAfter = aws.String(s.prefix + startAfter)
+	}
+	if maxKeys > 0 {
+		input.MaxKeys = aws.Int32(int32(min(maxKeys, 1000)))
+	}
+	pages := s3.NewListObjectsV2Paginator(s.client, input)
 	for pages.HasMorePages() {
 		page, err := pages.NextPage(ctx)
 		if err != nil {

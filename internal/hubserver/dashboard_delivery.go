@@ -129,6 +129,7 @@ type dashboardDelivery struct {
 	projects     map[dashboardProjectKey]map[*dashboardSubscription]struct{}
 	runnerOrgs   map[tracker.OrganizationID]map[*dashboardSubscription]struct{}
 	closed       bool
+	lazy         bool
 	wake         chan struct{}
 	cancel       context.CancelFunc
 	done         chan struct{}
@@ -147,14 +148,24 @@ func newDashboardDelivery(s *Service) *dashboardDelivery {
 		states:       make(map[dashboardProjectKey]dashboardProjectState),
 		runnerStates: make(map[tracker.OrganizationID]dashboardRunnerOrgState),
 		wake:         make(chan struct{}, 1),
-		done:         make(chan struct{}),
 	}
 }
 
-func (d *dashboardDelivery) start() {
+func (d *dashboardDelivery) startLocked() {
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	d.cancel = cancel
-	go d.run(ctx)
+	d.done = done
+	go d.run(ctx, done)
+}
+
+func (d *dashboardDelivery) start() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed || d.done != nil {
+		return
+	}
+	d.startLocked()
 }
 
 func (d *dashboardDelivery) stop() {
@@ -163,18 +174,32 @@ func (d *dashboardDelivery) stop() {
 	}
 	d.mu.Lock()
 	d.closed = true
+	cancel := d.cancel
+	d.cancel = nil
+	done := d.done
 	d.mu.Unlock()
-	if d.cancel != nil {
-		d.cancel()
-		<-d.done
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
 	}
 }
 
 func (d *dashboardDelivery) add(sub *dashboardSubscription) bool {
 	d.mu.Lock()
+	for d.lazy && !d.closed && d.cancel == nil && d.done != nil {
+		done := d.done
+		d.mu.Unlock()
+		<-done
+		d.mu.Lock()
+	}
 	defer d.mu.Unlock()
 	if d.closed || d.tenants[sub.scope.Organization] >= d.config.TenantLimit {
 		return false
+	}
+	if d.lazy && d.done == nil {
+		d.startLocked()
 	}
 	sub.frames = make(chan dashboardFrame, d.config.QueueSize)
 	sub.done = make(chan struct{})
@@ -203,10 +228,7 @@ func (d *dashboardDelivery) add(sub *dashboardSubscription) bool {
 	return true
 }
 
-func (d *dashboardDelivery) remove(sub *dashboardSubscription) {
-	sub.close()
-	d.mu.Lock()
-	defer d.mu.Unlock()
+func (d *dashboardDelivery) detachLocked(sub *dashboardSubscription) {
 	if sub.element != nil {
 		d.subs.Remove(sub.element)
 		sub.element = nil
@@ -227,6 +249,33 @@ func (d *dashboardDelivery) remove(sub *dashboardSubscription) {
 		if d.tenants[sub.scope.Organization] == 0 {
 			delete(d.tenants, sub.scope.Organization)
 		}
+	}
+}
+
+func (d *dashboardDelivery) detach(sub *dashboardSubscription) {
+	sub.close()
+	d.mu.Lock()
+	d.detachLocked(sub)
+	d.mu.Unlock()
+}
+
+func (d *dashboardDelivery) remove(sub *dashboardSubscription) {
+	sub.close()
+	d.mu.Lock()
+	d.detachLocked(sub)
+	var cancel context.CancelFunc
+	var done chan struct{}
+	if d.lazy && d.subs.Len() == 0 && d.done != nil {
+		cancel = d.cancel
+		d.cancel = nil
+		done = d.done
+	}
+	d.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
 	}
 }
 
@@ -341,30 +390,36 @@ func (d *dashboardDelivery) projectState(ctx context.Context, key dashboardProje
 	return state
 }
 
-func (d *dashboardDelivery) run(ctx context.Context) {
-	defer close(d.done)
+func (d *dashboardDelivery) run(ctx context.Context, done chan struct{}) {
 	defer func() {
 		d.mu.Lock()
-		d.closed = true
-		d.mu.Unlock()
-		for {
-			d.mu.Lock()
-			e := d.subs.Front()
-			var sub *dashboardSubscription
-			if e != nil {
-				var ok bool
-				sub, ok = e.Value.(*dashboardSubscription)
+		if !d.lazy {
+			d.closed = true
+		}
+		closing := d.closed
+		if d.done == done {
+			d.done = nil
+			d.cancel = nil
+		}
+		var leftover []*dashboardSubscription
+		if closing {
+			for e := d.subs.Front(); e != nil; e = d.subs.Front() {
+				sub, ok := e.Value.(*dashboardSubscription)
 				if !ok {
+					d.mu.Unlock()
 					panic("invalid dashboard subscription")
 				}
+				d.detachLocked(sub)
+				leftover = append(leftover, sub)
 			}
-			d.mu.Unlock()
-			if sub == nil {
-				return
-			}
-			d.remove(sub)
 		}
+		d.mu.Unlock()
+		for _, sub := range leftover {
+			sub.close()
+		}
+		close(done)
 	}()
+	d.states = make(map[dashboardProjectKey]dashboardProjectState)
 	timer := d.config.NewTimer(boardops.DeliveryJitter(time.Second))
 	timer.Stop()
 	var recoveryTicks <-chan time.Time
@@ -391,6 +446,11 @@ func (d *dashboardDelivery) run(ctx context.Context) {
 		}
 		d.mu.Lock()
 		active := d.subs.Len() > 0
+		if !active && d.lazy {
+			d.cancel = nil
+			d.mu.Unlock()
+			return
+		}
 		d.mu.Unlock()
 		if !active {
 			timer.Stop()
@@ -410,6 +470,17 @@ func (d *dashboardDelivery) run(ctx context.Context) {
 		tick, cancel := context.WithTimeout(ctx, d.service.config.RequestBudget)
 		d.deliver(tick)
 		cancel()
+		if d.lazy {
+			d.mu.Lock()
+			empty := d.subs.Len() == 0
+			if empty {
+				d.cancel = nil
+			}
+			d.mu.Unlock()
+			if empty {
+				return
+			}
+		}
 		if d.remaining > 0 {
 			continuation.Reset(boardops.DeliveryJitter(10 * time.Millisecond))
 			continuationTicks = continuation.C
@@ -440,7 +511,7 @@ func (d *dashboardDelivery) deliver(ctx context.Context) {
 		d.remaining--
 		d.mu.Unlock()
 		if sub.closed.Load() {
-			d.remove(sub)
+			d.detach(sub)
 			continue
 		}
 		if sub.terminal || !sub.more && sub.epoch == d.epoch {

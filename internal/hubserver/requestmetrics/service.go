@@ -10,15 +10,21 @@ import (
 )
 
 type Deps struct {
-	Repository   metricsstore.Repository
-	Organization tracker.OrganizationID
+	Repository    metricsstore.Repository
+	Organization  tracker.OrganizationID
+	Generation    int64
+	RunnerWindows *RunnerWindows
 }
 
 func New(deps Deps) (*Service, error) {
 	if deps.Repository == nil || deps.Organization == "" {
 		return nil, errors.New("hosted database binding is required")
 	}
-	return &Service{Repository: deps.Repository, Organization: deps.Organization, pending: make(map[Key]Latency), runners: make(map[string]*RunnerWindow)}, nil
+	windows := deps.RunnerWindows
+	if windows == nil {
+		windows = NewRunnerWindows()
+	}
+	return &Service{Repository: deps.Repository, Organization: deps.Organization, generation: deps.Generation, pending: make(map[Key]Latency), runnerWindows: windows}, nil
 }
 func (m *Service) RecordUsage(owner *BillingOwner, key Key, usage Usage) {
 	m.mu.Lock()
@@ -30,4 +36,7 @@ func (m *Service) RecordUsage(owner *BillingOwner, key Key, usage Usage) {
 }
 func (m *Service) Retain(ctx context.Context, now time.Time) error {
 	return m.Repository.RetainRequestMetrics(ctx, m.Organization, now)
+}
+func (m *Service) RetainBudget(ctx context.Context, now time.Time, limit int) (int, error) {
+	return m.Repository.RetainRequestMetricsBudget(ctx, m.Organization, now, limit)
 }

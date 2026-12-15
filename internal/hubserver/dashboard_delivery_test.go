@@ -964,3 +964,74 @@ func TestDashboardDeliveryIdleWaitersShareReadsPastAuthInterval(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestLazyDashboardDeliveryExitsWhenIdleAndResumesOnResubscribe(t *testing.T) {
+	t.Parallel()
+	f, user, d := controlledPostgresDelivery(t, hubdeps.DashboardDelivery{PageSize: 10})
+	d.lazy = true
+	t.Cleanup(d.stop)
+
+	deliveryRunning := func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.done != nil
+	}
+	if deliveryRunning() {
+		t.Fatal("lazy dashboard delivery started before any subscription")
+	}
+
+	openCancelableStream := func(query string) (*bufio.Reader, context.CancelFunc, <-chan struct{}) {
+		ctx, cancel := context.WithCancel(t.Context())
+		req := httptest.NewRequest(http.MethodGet, "/projects/"+string(f.project)+"/events"+query, nil).WithContext(ctx)
+		req.AddCookie(&http.Cookie{Name: hostedCookie, Value: user.token})
+		pr, pw := io.Pipe()
+		headers := make(chan *http.Response, 1)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer pw.Close()
+			f.service.Handler().ServeHTTP(hostedStreamWriter{ResponseRecorder: httptest.NewRecorder(), output: pw, headers: headers}, req)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			_ = pr.Close()
+			<-done
+		})
+		resp := <-headers
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("stream status = %d, want 200", resp.StatusCode)
+		}
+		return bufio.NewReader(pr), cancel, done
+	}
+
+	before := dashboardPostgresHead(t, f)
+	first := dashboardPostgresAppend(t, f, "lazy-first")
+	reader1, cancel1, done1 := openCancelableStream("?since=" + strconv.FormatInt(before, 10))
+	readHostedItemFrames(t, reader1, first)
+	if !deliveryRunning() {
+		t.Fatal("lazy dashboard delivery not running while subscription is active")
+	}
+
+	cancel1()
+	<-done1
+	if deliveryRunning() {
+		t.Fatal("lazy dashboard delivery retained goroutine after last subscription disconnected")
+	}
+
+	second := dashboardPostgresAppend(t, f, "lazy-second")
+	if deliveryRunning() {
+		t.Fatal("lazy dashboard delivery started without subscribers after commit")
+	}
+
+	reader2, cancel2, done2 := openCancelableStream("?since=" + strconv.FormatInt(first, 10))
+	readHostedItemFrames(t, reader2, second)
+	if !deliveryRunning() {
+		t.Fatal("lazy dashboard delivery did not restart on resubscribe")
+	}
+
+	cancel2()
+	<-done2
+	if deliveryRunning() {
+		t.Fatal("lazy dashboard delivery retained goroutine after resubscribed stream disconnected")
+	}
+}

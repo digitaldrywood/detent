@@ -385,6 +385,7 @@ type Writer interface {
 	ChargeBillingUsageWindow(context.Context, Usage, int64) (UsageResult, error)
 	AdjustCollaborationBytes(context.Context, int64, int64) (UsageResult, error)
 	PruneRequestBillingUsage(context.Context, time.Time, int) error
+	PruneRequestBillingUsageBudget(context.Context, time.Time, int) (int, error)
 	RecordBillingMonthlyAdmission(context.Context, MonthlyAdmission) error
 	RecordBillingMonthlyLease(context.Context, MonthlyLease) error
 }

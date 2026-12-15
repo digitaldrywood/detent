@@ -75,9 +75,10 @@ func (r workspaceLifecycleRepository) WriteTenant(ctx context.Context, organizat
 
 func (w *workspaceService) newLifecycle() *workspacehub.Service {
 	return workspacehub.New(workspacehub.Deps{
-		Repository:   workspaceLifecycleRepository{w.server},
-		Organization: w.server.accessOrganization,
-		Now:          w.now,
+		Repository:    workspaceLifecycleRepository{w.server},
+		Organization:  w.server.accessOrganization,
+		Now:           w.now,
+		RestartBefore: w.restartBefore,
 		Reader: func(r tenantstore.Reader) (workspacehub.Reader, error) {
 			reader, ok := r.(postgres.WorkspaceReader)
 			if !ok {
@@ -190,6 +191,9 @@ func (r *workspaceRelay) closeWorkspace(ctx context.Context, workspaceID, reason
 	r.CloseWorkspace(ctx, workspaceID, reason)
 }
 func (r *workspaceRelay) sweep(ctx context.Context, now time.Time) { r.Sweep(ctx, now) }
+func (r *workspaceRelay) sweepBudget(ctx context.Context, now time.Time, limit int) int {
+	return r.SweepBudget(ctx, now, limit)
+}
 func (r *workspaceRelay) attachPerson(connection *relayConnection) error {
 	return r.AttachPerson(connection)
 }

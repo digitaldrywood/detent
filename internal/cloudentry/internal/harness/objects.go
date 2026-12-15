@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -31,6 +32,8 @@ type Spaces struct {
 	FailDelete      bool
 	FailPutResponse bool
 	DenyArchive     bool
+	ListPageSize    int
+	ListCalls       int
 	Transport       http.RoundTripper
 }
 
@@ -69,23 +72,45 @@ func NewSpaces(t *testing.T, public bool) *Spaces {
 			return
 		}
 		if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
+			f.ListCalls++
 			type item struct {
 				Key          string
 				LastModified string
 				Size         int
 			}
 			result := struct {
-				XMLName   xml.Name `xml:"ListBucketResult"`
-				Truncated bool     `xml:"IsTruncated"`
-				Items     []item   `xml:"Contents"`
+				XMLName               xml.Name `xml:"ListBucketResult"`
+				Truncated             bool     `xml:"IsTruncated"`
+				NextContinuationToken string   `xml:"NextContinuationToken,omitempty"`
+				Items                 []item   `xml:"Contents"`
 			}{}
+			query := r.URL.Query()
+			prefix := query.Get("prefix")
+			after := query.Get("start-after")
+			if token := query.Get("continuation-token"); token > after {
+				after = token
+			}
 			var keys []string
 			for key := range f.Objects {
-				if strings.HasPrefix(key, r.URL.Query().Get("prefix")) {
+				if strings.HasPrefix(key, prefix) && (after == "" || key > after) {
 					keys = append(keys, key)
 				}
 			}
 			sort.Strings(keys)
+			limit := len(keys)
+			if maxKeys, err := strconv.Atoi(query.Get("max-keys")); err == nil && maxKeys > 0 && maxKeys < limit {
+				limit = maxKeys
+			}
+			if f.ListPageSize > 0 && f.ListPageSize < limit {
+				limit = f.ListPageSize
+			}
+			if limit < len(keys) {
+				result.Truncated = true
+				keys = keys[:limit]
+				if len(keys) > 0 {
+					result.NextContinuationToken = keys[len(keys)-1]
+				}
+			}
 			for _, key := range keys {
 				object := f.Objects[key]
 				result.Items = append(result.Items, item{Key: key, LastModified: object.Created.UTC().Format(time.RFC3339), Size: len(object.Content)})

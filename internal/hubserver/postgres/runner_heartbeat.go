@@ -46,7 +46,7 @@ func (r *Repository) writeRunnerCommand(ctx context.Context, organization tracke
 	if _, ok := ctx.Value(readRequestKey{}).(*readRequest); ok {
 		return corestore.ErrTenantMismatch
 	}
-	release, err := r.acquire(ctx, corestore.Serving)
+	release, err := r.acquire(ctx, organization, corestore.Serving)
 	if err != nil {
 		return err
 	}

@@ -54,6 +54,10 @@ func (s *Service) maintainTeamUnread(ctx context.Context) error {
 	return s.threadsService().MaintainUnread(ctx)
 }
 
+func (s *Service) maintainTeamUnreadBudget(ctx context.Context, limit int) (int, error) {
+	return s.threadsService().MaintainUnreadBudget(ctx, limit)
+}
+
 func (s *Service) advanceTeamUnreadRecord(ctx context.Context) (bool, int, error) {
 	return s.threadsService().AdvanceUnreadRecord(ctx)
 }

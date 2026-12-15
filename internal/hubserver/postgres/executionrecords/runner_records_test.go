@@ -1384,7 +1384,14 @@ func TestRunnerHostMetricRetentionUsesBoundedTenantBatch(t *testing.T) {
 	}
 	cutoff := firstHour.Add(time.Hour)
 	if err := repository.WriteTenant(ctx, "org_first", corestore.Background, func(w tenantstore.Writer) error {
-		return w.PruneRunnerHostMetrics(ctx, cutoff, 1)
+		pruned, err := w.PruneRunnerHostMetrics(ctx, cutoff, 1)
+		if err != nil {
+			return err
+		}
+		if pruned != 1 {
+			t.Fatalf("pruned host metrics = %d, want 1", pruned)
+		}
+		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1409,7 +1416,8 @@ func TestRunnerHostMetricRetentionUsesBoundedTenantBatch(t *testing.T) {
 		}
 	}
 	if err := repository.WriteTenant(ctx, "org_first", corestore.Background, func(w tenantstore.Writer) error {
-		return w.PruneRunnerHostMetrics(ctx, cutoff, runnerstore.MaxRunnerHostPruneBatch+1)
+		_, err := w.PruneRunnerHostMetrics(ctx, cutoff, runnerstore.MaxRunnerHostPruneBatch+1)
+		return err
 	}); !errors.Is(err, corestore.ErrInvalidPage) {
 		t.Fatalf("oversized host metric prune batch error=%v", err)
 	}

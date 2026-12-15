@@ -14,7 +14,10 @@ func (m *Service) Close() error {
 	return nil
 }
 
-func (m *Service) writeRepository(ctx context.Context, now time.Time, pending map[Key]Latency) error {
+func (m *Service) writeRepositoryBudget(ctx context.Context, now time.Time, pending map[Key]Latency, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
 	keys := make([]Key, 0, len(pending))
 	for key := range pending {
 		keys = append(keys, key)
@@ -22,9 +25,9 @@ func (m *Service) writeRepository(ctx context.Context, now time.Time, pending ma
 	slices.SortFunc(keys, func(a, b Key) int {
 		return cmp.Or(cmp.Compare(a.Minute, b.Minute), cmp.Compare(a.Route, b.Route), cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Caller, b.Caller), cmp.Compare(a.Status, b.Status))
 	})
-	keys = keys[:min(len(keys), metricsstore.MergeLimit)]
+	keys = keys[:min(len(keys), metricsstore.MergeLimit, limit)]
 	if len(keys) == 0 {
-		return nil
+		return 0, nil
 	}
 	records := make([]metricsstore.Metric, 0, len(keys))
 	for _, key := range keys {
@@ -32,12 +35,12 @@ func (m *Service) writeRepository(ctx context.Context, now time.Time, pending ma
 		records = append(records, metricsstore.Metric{At: time.Unix(key.Minute, 0).UTC(), Route: key.Route, CallerKind: key.Kind, CallerID: key.Caller, StatusClass: int64(key.Status), Latency: metricsstore.Latency{Count: l.Count, Sum: l.Sum, Max: l.Max, Histogram: l.Histogram}})
 	}
 	if err := m.Repository.MergeRequestMetrics(ctx, m.Organization, now, records); err != nil {
-		return err
+		return 0, err
 	}
 	for _, key := range keys {
 		delete(pending, key)
 	}
-	return nil
+	return len(keys), nil
 }
 
 func latencyFromMetric(m metricsstore.Metric) Latency {

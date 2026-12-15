@@ -290,7 +290,9 @@ func (s *session) UnclassifiedCheckpointSource(ctx context.Context, after string
 		return page, mapError(ctx, err)
 	}
 	defer rows.Close()
+	scanned := 0
 	for rows.Next() {
+		scanned++
 		var id string
 		var key *string
 		var fact pgtype.Bool
@@ -308,6 +310,9 @@ func (s *session) UnclassifiedCheckpointSource(ctx context.Context, after string
 			page.Candidate = &candidate
 			break
 		}
+	}
+	if page.Candidate == nil && scanned < limit {
+		page.Next = ""
 	}
 	return page, mapError(ctx, rows.Err())
 }

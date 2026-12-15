@@ -1,6 +1,7 @@
 package cloudentry
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -13,7 +14,6 @@ import (
 	"mime"
 	"net/http"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
@@ -567,52 +567,244 @@ const supersededDiffFleetBudget = 500
 const supersededDiffOrgLimit = 50
 const supersededDiffMaxOrgsPerTick = 50
 
+const (
+	attachmentSweepDefaultMaxOrgs   = 16
+	attachmentSweepDefaultWorkLimit = 100
+)
+
+func (s *Service) attachmentSweepBudgets() (maxOrgs, workBudget int) {
+	maxOrgs = s.config.attachmentSweepMaxOrgs
+	if maxOrgs <= 0 {
+		maxOrgs = attachmentSweepDefaultMaxOrgs
+	}
+	workBudget = s.config.attachmentSweepWorkBudget
+	if workBudget <= 0 {
+		workBudget = attachmentSweepDefaultWorkLimit
+	}
+	return maxOrgs, workBudget
+}
+
+const attachmentSweepContinuationLimit = 64
+
+type attachmentSweepState struct {
+	organizationID string
+	resumeExpired  bool
+	namespaceIndex int
+	afterKey       string
+}
+
+type attachmentSweepContinuations struct {
+	order   list.List
+	entries map[string]*list.Element
+}
+
+func (c *attachmentSweepContinuations) take(organizationID string) attachmentSweepState {
+	if c.entries == nil {
+		return attachmentSweepState{}
+	}
+	elem, ok := c.entries[organizationID]
+	if !ok {
+		return attachmentSweepState{}
+	}
+	c.order.Remove(elem)
+	delete(c.entries, organizationID)
+	state, ok := elem.Value.(attachmentSweepState)
+	if !ok {
+		return attachmentSweepState{}
+	}
+	return state
+}
+
+func (c *attachmentSweepContinuations) popFront() (attachmentSweepState, bool) {
+	front := c.order.Front()
+	if front == nil {
+		return attachmentSweepState{}, false
+	}
+	c.order.Remove(front)
+	state, ok := front.Value.(attachmentSweepState)
+	if !ok {
+		return attachmentSweepState{}, false
+	}
+	delete(c.entries, state.organizationID)
+	return state, true
+}
+
+func (c *attachmentSweepContinuations) pushFront(state attachmentSweepState) {
+	if state.organizationID == "" {
+		return
+	}
+	if c.entries == nil {
+		c.entries = make(map[string]*list.Element)
+	}
+	if elem, ok := c.entries[state.organizationID]; ok {
+		elem.Value = state
+		c.order.MoveToFront(elem)
+		return
+	}
+	c.entries[state.organizationID] = c.order.PushFront(state)
+}
+
+func (c *attachmentSweepContinuations) pushBack(state attachmentSweepState) {
+	if state.organizationID == "" {
+		return
+	}
+	if c.entries == nil {
+		c.entries = make(map[string]*list.Element)
+	}
+	if elem, ok := c.entries[state.organizationID]; ok {
+		elem.Value = state
+		c.order.MoveToBack(elem)
+		return
+	}
+	c.entries[state.organizationID] = c.order.PushBack(state)
+}
+
+func (c *attachmentSweepContinuations) peek(organizationID string) (attachmentSweepState, bool) {
+	if c.entries == nil {
+		return attachmentSweepState{}, false
+	}
+	elem, ok := c.entries[organizationID]
+	if !ok {
+		return attachmentSweepState{}, false
+	}
+	state, ok := elem.Value.(attachmentSweepState)
+	return state, ok
+}
+
+func (c *attachmentSweepContinuations) clear() {
+	c.order.Init()
+	clear(c.entries)
+}
+
+func (c *attachmentSweepContinuations) len() int {
+	return len(c.entries)
+}
+
+var attachmentOrphanNamespaces = []struct{ prefix, endpoint string }{
+	{"attachments/", "/internal/v1/attachments/exists"},
+	{"attempt-diffs/", "/internal/v1/diff-bodies/exists"},
+	{"blobs/sha256/", "/internal/v1/attachments/exists"},
+}
+
 func (s *Service) sweepAttachments(ctx context.Context) {
-	if (s.attachments == nil && s.config.ArchiveCredentials == nil) || s.config.Now().Before(s.attachmentSweepAt) {
+	if s.attachments == nil && s.config.ArchiveCredentials == nil {
 		return
 	}
-	s.attachmentSweepAt = s.config.Now().Add(time.Hour)
-	organizations, err := s.registry.List(ctx)
-	if err != nil {
-		s.config.Logger.Warn("attachment retention registry unavailable")
+	if s.attachmentSweepCursor == "" && !s.attachmentSweepRoundReachedEnd && s.attachmentSweepContinuations.len() == 0 && s.config.Now().Before(s.attachmentSweepAt) {
 		return
 	}
-	s.pruneSupersededDiffs(ctx, organizations)
-	for _, organization := range organizations {
-		if organization.State != "ready" {
+	maxOrgs, workBudget := s.attachmentSweepBudgets()
+	s.pruneSupersededDiffs(ctx, maxOrgs)
+	remaining := workBudget
+	orgsVisited := 0
+	for remaining > 0 && orgsVisited < maxOrgs && s.attachmentSweepContinuations.len() > 0 && (s.attachmentSweepRoundReachedEnd || s.attachmentSweepContinuations.len() >= attachmentSweepContinuationLimit) {
+		if ctx.Err() != nil {
+			return
+		}
+		state, ok := s.attachmentSweepContinuations.popFront()
+		if !ok {
+			break
+		}
+		organization, err := s.readyOrganization(ctx, state.organizationID)
+		if err != nil {
+			if ctx.Err() != nil || !errors.Is(err, ErrOrganizationNotFound) {
+				s.attachmentSweepContinuations.pushFront(state)
+				if ctx.Err() == nil {
+					s.config.Logger.Warn("attachment retention registry unavailable")
+				}
+				return
+			}
+			orgsVisited++
+			remaining--
 			continue
 		}
-		if err := s.sweepOrganizationAttachments(ctx, organization); err != nil {
+		orgsVisited++
+		used, nextState, done, err := s.sweepOrganizationAttachmentsBudgeted(ctx, organization, remaining, state)
+		remaining -= max(1, used)
+		if err != nil {
+			if ctx.Err() != nil {
+				s.attachmentSweepContinuations.pushFront(state)
+				return
+			}
 			s.config.Logger.Warn("attachment retention failed", "organization", organization.ID)
+			continue
 		}
+		if !done {
+			s.attachmentSweepContinuations.pushBack(nextState)
+			break
+		}
+	}
+	if !s.attachmentSweepRoundReachedEnd && ctx.Err() == nil && remaining > 0 && orgsVisited < maxOrgs && s.attachmentSweepContinuations.len() < attachmentSweepContinuationLimit {
+		pageLimit := maxOrgs - orgsVisited
+		page, err := s.readyOrganizationsPage(ctx, s.attachmentSweepCursor, pageLimit+1)
+		if err != nil {
+			s.config.Logger.Warn("attachment retention registry unavailable")
+			return
+		}
+		hasMore := len(page) > pageLimit
+		if hasMore {
+			page = page[:pageLimit]
+		}
+		completedPage := true
+		for _, organization := range page {
+			if ctx.Err() != nil || remaining <= 0 || s.attachmentSweepContinuations.len() >= attachmentSweepContinuationLimit {
+				completedPage = false
+				break
+			}
+			state := s.attachmentSweepContinuations.take(organization.ID)
+			used, nextState, done, err := s.sweepOrganizationAttachmentsBudgeted(ctx, organization, remaining, state)
+			remaining -= max(1, used)
+			if err != nil {
+				if ctx.Err() != nil {
+					if state.organizationID != "" {
+						s.attachmentSweepContinuations.pushFront(state)
+					}
+					completedPage = false
+					break
+				}
+				s.config.Logger.Warn("attachment retention failed", "organization", organization.ID)
+				s.attachmentSweepCursor = organization.ID
+				continue
+			}
+			s.attachmentSweepCursor = organization.ID
+			if !done {
+				s.attachmentSweepContinuations.pushBack(nextState)
+				completedPage = false
+				break
+			}
+		}
+		if completedPage && !hasMore {
+			s.attachmentSweepRoundReachedEnd = true
+		}
+	}
+	if s.attachmentSweepRoundReachedEnd && s.attachmentSweepContinuations.len() == 0 {
+		s.attachmentSweepCursor = ""
+		s.attachmentSweepRoundReachedEnd = false
+		s.attachmentSweepAt = s.config.Now().Add(time.Hour)
 	}
 }
 
-func (s *Service) pruneSupersededDiffs(ctx context.Context, organizations []Organization) {
-	if len(organizations) == 0 {
+func (s *Service) pruneSupersededDiffs(ctx context.Context, maxOrgs int) {
+	limitOrgs := min(supersededDiffMaxOrgsPerTick, maxOrgs)
+	if limitOrgs <= 0 {
+		limitOrgs = supersededDiffMaxOrgsPerTick
+	}
+	page, err := s.registry.ReadyOrganizationsPage(ctx, s.diffSweepCursor, limitOrgs+1)
+	if err != nil {
 		return
 	}
-	start := 0
-	if s.diffSweepCursor != "" {
-		idx, found := slices.BinarySearchFunc(organizations, s.diffSweepCursor, func(o Organization, target string) int {
-			return strings.Compare(o.ID, target)
-		})
-		if found {
-			idx++
-		}
-		if idx < len(organizations) {
-			start = idx
-		}
+	hasMore := len(page) > limitOrgs
+	if hasMore {
+		page = page[:limitOrgs]
 	}
 	remaining := supersededDiffFleetBudget
-	visited := 0
-	for offset := 0; offset < len(organizations) && remaining > 0 && visited < supersededDiffMaxOrgsPerTick; offset++ {
-		organization := organizations[(start+offset)%len(organizations)]
-		s.diffSweepCursor = organization.ID
-		visited++
-		if organization.State != "ready" {
-			continue
+	completedAll := true
+	for _, organization := range page {
+		if ctx.Err() != nil || remaining <= 0 {
+			completedAll = false
+			break
 		}
+		s.diffSweepCursor = organization.ID
 		limit := min(supersededDiffOrgLimit, remaining)
 		pruned, err := s.pruneOrganizationSupersededDiffs(ctx, organization, limit)
 		if err != nil {
@@ -620,7 +812,10 @@ func (s *Service) pruneSupersededDiffs(ctx context.Context, organizations []Orga
 			remaining -= limit
 			continue
 		}
-		remaining -= pruned
+		remaining -= max(1, pruned)
+	}
+	if completedAll && !hasMore {
+		s.diffSweepCursor = ""
 	}
 }
 
@@ -642,40 +837,77 @@ func (s *Service) pruneOrganizationSupersededDiffs(ctx context.Context, organiza
 }
 
 func (s *Service) sweepOrganizationAttachments(ctx context.Context, organization Organization) error {
-	status, raw, err := s.serviceCall(ctx, organization, "/internal/v1/attachments/expired", attachment.DeletionScan{Archives: true}, nil)
-	if err != nil {
-		return err
-	}
-	if status != http.StatusOK {
-		return errors.New("attachment retention metadata unavailable")
-	}
-	var records []attachment.AttachmentDeletionReceipt
-	if err := json.Unmarshal(raw, &records); err != nil {
-		return err
-	}
-	var deletionErr error
-	for _, record := range records {
-		unlock := s.attachmentLocks.lockNamespace(organization.ID, attachmentDeletionNamespace(record), true)
-		err := s.removeAttachment(ctx, organization, record, "entry")
-		unlock()
-		deletionErr = errors.Join(deletionErr, err)
-	}
-	if s.attachments == nil {
-		return deletionErr
-	}
-	for _, objects := range []struct{ prefix, endpoint string }{
-		{"attachments/", "/internal/v1/attachments/exists"},
-		{"attempt-diffs/", "/internal/v1/diff-bodies/exists"},
-		{"blobs/sha256/", "/internal/v1/attachments/exists"},
-	} {
-		if err := s.sweepAttachmentOrphans(ctx, organization, objects.prefix, objects.endpoint); err != nil {
-			return errors.Join(deletionErr, err)
+	_, workBudget := s.attachmentSweepBudgets()
+	var state attachmentSweepState
+	for {
+		_, next, done, err := s.sweepOrganizationAttachmentsBudgeted(ctx, organization, workBudget, state)
+		if err != nil {
+			return err
 		}
+		if done {
+			return nil
+		}
+		state = next
 	}
-	return deletionErr
 }
 
-func (s *Service) sweepAttachmentOrphans(ctx context.Context, organization Organization, namespace, endpoint string) error {
+func (s *Service) sweepOrganizationAttachmentsBudgeted(ctx context.Context, organization Organization, workBudget int, state attachmentSweepState) (int, attachmentSweepState, bool, error) {
+	used := 0
+	var deletionErr error
+	if state.organizationID != organization.ID || state.resumeExpired {
+		status, raw, err := s.serviceCall(ctx, organization, "/internal/v1/attachments/expired", attachment.DeletionScan{Archives: true}, nil)
+		used = 1
+		if err != nil {
+			return used, attachmentSweepState{}, false, err
+		}
+		if status != http.StatusOK {
+			return used, attachmentSweepState{}, false, errors.New("attachment retention metadata unavailable")
+		}
+		var records []attachment.AttachmentDeletionReceipt
+		if err := json.Unmarshal(raw, &records); err != nil {
+			return used, attachmentSweepState{}, false, err
+		}
+		for i, record := range records {
+			if used >= workBudget {
+				return used, attachmentSweepState{organizationID: organization.ID, resumeExpired: true}, false, deletionErr
+			}
+			unlock := s.attachmentLocks.lockNamespace(organization.ID, attachmentDeletionNamespace(record), true)
+			err := s.removeAttachment(ctx, organization, record, "entry")
+			unlock()
+			used++
+			deletionErr = errors.Join(deletionErr, err)
+			if used >= workBudget && i+1 < len(records) {
+				return used, attachmentSweepState{organizationID: organization.ID, resumeExpired: true}, false, deletionErr
+			}
+		}
+		if s.attachments == nil {
+			return used, attachmentSweepState{}, true, deletionErr
+		}
+		state = attachmentSweepState{organizationID: organization.ID}
+	}
+	if s.attachments == nil {
+		return used, attachmentSweepState{}, true, deletionErr
+	}
+	afterKey := state.afterKey
+	for i := state.namespaceIndex; i < len(attachmentOrphanNamespaces); i++ {
+		if used >= workBudget {
+			return used, attachmentSweepState{organizationID: organization.ID, namespaceIndex: i, afterKey: afterKey}, false, deletionErr
+		}
+		objects := attachmentOrphanNamespaces[i]
+		result, err := s.sweepAttachmentOrphans(ctx, organization, objects.prefix, objects.endpoint, afterKey, workBudget-used)
+		used += max(1, result.Used)
+		if err != nil {
+			return used, attachmentSweepState{}, false, errors.Join(deletionErr, err)
+		}
+		if !result.Done {
+			return used, attachmentSweepState{organizationID: organization.ID, namespaceIndex: i, afterKey: result.NextAfter}, false, deletionErr
+		}
+		afterKey = ""
+	}
+	return used, attachmentSweepState{}, true, deletionErr
+}
+
+func (s *Service) sweepAttachmentOrphans(ctx context.Context, organization Organization, namespace, endpoint, afterKey string, budget int) (attachmentsweep.Result, error) {
 	sweep := attachmentsweep.Sweep{
 		Storage: s.attachments, Now: s.config.Now,
 		Lookup: func(input attachment.ObjectLookup) (int, []byte, error) {
@@ -684,7 +916,7 @@ func (s *Service) sweepAttachmentOrphans(ctx context.Context, organization Organ
 		Lock:  func() func() { return s.attachmentLocks.lockNamespace(organization.ID, namespace, true) },
 		Audit: func() error { return s.auth.audit(ctx, "entry", organization.ID, "attachment_deleted") },
 	}
-	return sweep.Run(ctx, organization.ID, namespace)
+	return sweep.RunBudgeted(ctx, organization.ID, namespace, afterKey, budget)
 }
 
 func attachmentUploadResponse(c echo.Context, organization string, status int, raw []byte) error {
