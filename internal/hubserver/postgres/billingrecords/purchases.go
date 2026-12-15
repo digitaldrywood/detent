@@ -5,6 +5,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
+
 	"github.com/digitaldrywood/detent/internal/billing"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -14,9 +16,17 @@ import (
 
 func BillingCreditPurchase(ctx context.Context, tx pgcore.Transaction, key string) (billingstore.CreditPurchase, error) {
 	row, err := tx.Queries.BillingCreditPurchase(ctx, pgquery.BillingCreditPurchaseParams{OrganizationID: tx.Organization, PurchaseKey: key})
-	result := billingstore.CreditPurchase{OrganizationID: row.OrganizationID, Key: row.PurchaseKey, Mode: row.Mode, PriceID: row.PriceID, USDCents: row.UsdCents, Automatic: row.Automatic, PaymentMethod: row.PaymentMethod, State: row.State, PaymentID: row.PaymentID, CreatedAt: row.CreatedAt, Session: billing.Session{ID: row.SessionID, URL: row.SessionUrl}}
+	result := billingstore.CreditPurchase{OrganizationID: row.OrganizationID, Key: row.PurchaseKey, Mode: row.Mode, PriceID: row.PriceID, USDCents: row.UsdCents, Automatic: row.Automatic, PaymentMethod: row.PaymentMethod, State: row.State, PaymentID: row.PaymentID, CreatedAt: row.CreatedAt, Session: billing.Session{ID: row.SessionID, URL: row.SessionUrl}, ReversedMicros: row.ReversedMicros}
 	if row.SessionExpiresAt != nil {
 		result.Session.ExpiresAt = *row.SessionExpiresAt
+	}
+	if row.BalanceAfterMicros.Valid {
+		v := row.BalanceAfterMicros.Int64
+		result.BalanceAfterMicros = &v
+	}
+	if row.DebitedAtCreditMicros.Valid {
+		v := row.DebitedAtCreditMicros.Int64
+		result.DebitedAtCreditMicros = &v
 	}
 	return result, pgcore.MapError(ctx, err)
 }
@@ -71,8 +81,17 @@ func SetBillingCreditPurchaseSession(ctx context.Context, tx pgcore.Transaction,
 	return billing.Session{}, corestore.ErrRevisionConflict
 }
 
-func MarkBillingCreditPurchasePaid(ctx context.Context, tx pgcore.Transaction, key, paymentID string) error {
-	n, err := tx.Queries.MarkBillingCreditPurchasePaid(ctx, pgquery.MarkBillingCreditPurchasePaidParams{OrganizationID: tx.Organization, PurchaseKey: key, PaymentID: paymentID})
+func MarkBillingCreditPurchasePaid(ctx context.Context, tx pgcore.Transaction, key, paymentID string, balanceAfterMicros, debitedAtCreditMicros int64) error {
+	if debitedAtCreditMicros < 0 {
+		return billingstore.ErrInvalidAmount
+	}
+	n, err := tx.Queries.MarkBillingCreditPurchasePaid(ctx, pgquery.MarkBillingCreditPurchasePaidParams{
+		OrganizationID:        tx.Organization,
+		PurchaseKey:           key,
+		PaymentID:             paymentID,
+		BalanceAfterMicros:    pgtype.Int8{Int64: balanceAfterMicros, Valid: true},
+		DebitedAtCreditMicros: pgtype.Int8{Int64: debitedAtCreditMicros, Valid: true},
+	})
 	if err != nil {
 		return pgcore.MapError(ctx, err)
 	}
@@ -87,6 +106,18 @@ func MarkBillingCreditPurchasePaid(ctx context.Context, tx pgcore.Transaction, k
 		return nil
 	}
 	return corestore.ErrRevisionConflict
+}
+
+func AddBillingCreditPurchaseReversed(ctx context.Context, tx pgcore.Transaction, key string, reversedMicros int64) error {
+	if reversedMicros < 0 {
+		return billingstore.ErrInvalidAmount
+	}
+	n, err := tx.Queries.AddBillingCreditPurchaseReversed(ctx, pgquery.AddBillingCreditPurchaseReversedParams{
+		OrganizationID: tx.Organization,
+		PurchaseKey:    key,
+		ReversedMicros: reversedMicros,
+	})
+	return pgcore.Affected(ctx, n, err)
 }
 
 func MarkBillingCreditPurchaseFailed(ctx context.Context, tx pgcore.Transaction, key string) (bool, error) {

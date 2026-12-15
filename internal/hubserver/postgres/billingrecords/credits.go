@@ -3,6 +3,8 @@ package billingrecords
 import (
 	"context"
 	"errors"
+	"math"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -81,7 +83,14 @@ func PostBillingCredit(ctx context.Context, tx pgcore.Transaction, row billingst
 		}
 		balanceDelta += row.IncludedAmountMicros
 	}
-	n, err := tx.Queries.AddBillingCreditBalance(ctx, pgquery.AddBillingCreditBalanceParams{OrganizationID: tx.Organization, Mode: row.Mode, BalanceMicros: balanceDelta})
+	var debitDelta int64
+	if balanceDelta < 0 && !strings.HasPrefix(row.Source, "refund:") {
+		if balanceDelta == math.MinInt64 {
+			return false, billingstore.ErrInvalidAmount
+		}
+		debitDelta = -balanceDelta
+	}
+	n, err := tx.Queries.AddBillingCreditBalance(ctx, pgquery.AddBillingCreditBalanceParams{OrganizationID: tx.Organization, Mode: row.Mode, BalanceMicros: balanceDelta, DebitedMicros: debitDelta})
 	if err := pgcore.Affected(ctx, n, err); err != nil {
 		return false, err
 	}

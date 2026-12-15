@@ -36,6 +36,7 @@ type AiCreditAccount struct {
 	PriceID        string
 	PaymentMethod  string
 	Failure        string
+	DebitedMicros  int64
 }
 
 type AiCreditPack struct {
@@ -55,19 +56,22 @@ type AiCreditPeriod struct {
 }
 
 type AiCreditPurchase struct {
-	OrganizationID   tracker.OrganizationID
-	PurchaseKey      string
-	Mode             string
-	PriceID          string
-	UsdCents         int64
-	Automatic        bool
-	PaymentMethod    string
-	State            string
-	PaymentID        string
-	SessionID        string
-	SessionUrl       string
-	SessionExpiresAt *time.Time
-	CreatedAt        time.Time
+	OrganizationID        tracker.OrganizationID
+	PurchaseKey           string
+	Mode                  string
+	PriceID               string
+	UsdCents              int64
+	Automatic             bool
+	PaymentMethod         string
+	State                 string
+	PaymentID             string
+	SessionID             string
+	SessionUrl            string
+	SessionExpiresAt      *time.Time
+	CreatedAt             time.Time
+	BalanceAfterMicros    pgtype.Int8
+	DebitedAtCreditMicros pgtype.Int8
+	ReversedMicros        int64
 }
 
 type AiCreditReasonReference struct {

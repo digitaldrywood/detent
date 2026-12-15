@@ -329,8 +329,12 @@ func (s *session) SetBillingCreditPurchaseSession(ctx context.Context, key strin
 	return billingrecords.SetBillingCreditPurchaseSession(ctx, s.transactionHandle(), key, session)
 }
 
-func (s *session) MarkBillingCreditPurchasePaid(ctx context.Context, key, paymentID string) error {
-	return billingrecords.MarkBillingCreditPurchasePaid(ctx, s.transactionHandle(), key, paymentID)
+func (s *session) MarkBillingCreditPurchasePaid(ctx context.Context, key, paymentID string, balanceAfterMicros, debitedAtCreditMicros int64) error {
+	return billingrecords.MarkBillingCreditPurchasePaid(ctx, s.transactionHandle(), key, paymentID, balanceAfterMicros, debitedAtCreditMicros)
+}
+
+func (s *session) AddBillingCreditPurchaseReversed(ctx context.Context, key string, reversedMicros int64) error {
+	return billingrecords.AddBillingCreditPurchaseReversed(ctx, s.transactionHandle(), key, reversedMicros)
 }
 
 func (s *session) MarkBillingCreditPurchaseFailed(ctx context.Context, key string) (bool, error) {

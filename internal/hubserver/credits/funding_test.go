@@ -250,6 +250,105 @@ func TestAICreditRefundReversal(t *testing.T) {
 			wantRowCount:    4,
 			wantLedgerDelta: -3000000,
 		},
+		{
+			name:          "first refund after full spend and replenishment does not deduct later pack",
+			seedPaidFirst: true,
+			spendMicros:   5000000,
+			steps: []refundStep{
+				{
+					seedExtraPackKey: "pack_key_2",
+					eventID:          "evt_post_replenish_full_1",
+					eventKind:        "charge.refunded",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_post_replenish_full", USDCents: 500}},
+					},
+				},
+				{
+					eventID:   "evt_post_replenish_full_2",
+					eventKind: "refund.updated",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_post_replenish_full", USDCents: 500}},
+					},
+				},
+			},
+			wantBalance:     5000000,
+			wantRowCount:    4,
+			wantLedgerDelta: 0,
+		},
+		{
+			name:          "first refund after partial spend and replenishment deducts only refunded pack unspent amount",
+			seedPaidFirst: true,
+			spendMicros:   3000000,
+			steps: []refundStep{
+				{
+					seedExtraPackKey: "pack_key_2",
+					eventID:          "evt_post_replenish_partial",
+					eventKind:        "charge.refunded",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_post_replenish_partial", USDCents: 500}},
+					},
+				},
+			},
+			wantBalance:     5000000,
+			wantRowCount:    4,
+			wantLedgerDelta: -2000000,
+		},
+		{
+			name:          "multiple partial refunds after partial spend and replenishment cap at pack unspent amount",
+			seedPaidFirst: true,
+			spendMicros:   3000000,
+			steps: []refundStep{
+				{
+					seedExtraPackKey: "pack_key_2",
+					eventID:          "evt_post_replenish_multi_1",
+					eventKind:        "refund.updated",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_post_replenish_p1", USDCents: 150}},
+					},
+				},
+				{
+					eventID:   "evt_post_replenish_multi_2",
+					eventKind: "charge.refunded",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_post_replenish_p1", USDCents: 150}, {ID: "re_post_replenish_p2", USDCents: 200}},
+					},
+				},
+			},
+			wantBalance:     5000000,
+			wantRowCount:    5,
+			wantLedgerDelta: -2000000,
+		},
+		{
+			name:          "refund of later pack followed by refund of earlier pack reverses both packs",
+			seedPaidFirst: true,
+			steps: []refundStep{
+				{
+					seedExtraPackKey: "pack_key_2",
+					eventID:          "evt_refund_later_pack",
+					eventKind:        "charge.refunded",
+					payment: billing.CreditPayment{
+						Key: "pack_key_2", ID: "pi_pack_key_2", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_later_pack", USDCents: 500}},
+					},
+				},
+				{
+					eventID:   "evt_refund_earlier_pack",
+					eventKind: "charge.refunded",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_earlier_pack", USDCents: 500}},
+					},
+				},
+			},
+			wantBalance:     0,
+			wantRowCount:    4,
+			wantLedgerDelta: -10000000,
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()

@@ -14,17 +14,43 @@ import (
 )
 
 const addBillingCreditBalance = `-- name: AddBillingCreditBalance :execrows
-UPDATE ai_credit_accounts SET balance_micros=balance_micros+$3 WHERE organization_id=$1 AND mode=$2
+UPDATE ai_credit_accounts SET balance_micros=balance_micros+$3,debited_micros=debited_micros+$4 WHERE organization_id=$1 AND mode=$2
 `
 
 type AddBillingCreditBalanceParams struct {
 	OrganizationID tracker.OrganizationID
 	Mode           string
 	BalanceMicros  int64
+	DebitedMicros  int64
 }
 
 func (q *Queries) AddBillingCreditBalance(ctx context.Context, arg AddBillingCreditBalanceParams) (int64, error) {
-	result, err := q.db.Exec(ctx, addBillingCreditBalance, arg.OrganizationID, arg.Mode, arg.BalanceMicros)
+	result, err := q.db.Exec(ctx, addBillingCreditBalance,
+		arg.OrganizationID,
+		arg.Mode,
+		arg.BalanceMicros,
+		arg.DebitedMicros,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const addBillingCreditPurchaseReversed = `-- name: AddBillingCreditPurchaseReversed :execrows
+UPDATE ai_credit_purchases
+SET reversed_micros=reversed_micros+$3
+WHERE organization_id=$1 AND purchase_key=$2 AND state='paid' AND reversed_micros+$3<=usd_cents*10000
+`
+
+type AddBillingCreditPurchaseReversedParams struct {
+	OrganizationID tracker.OrganizationID
+	PurchaseKey    string
+	ReversedMicros int64
+}
+
+func (q *Queries) AddBillingCreditPurchaseReversed(ctx context.Context, arg AddBillingCreditPurchaseReversedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, addBillingCreditPurchaseReversed, arg.OrganizationID, arg.PurchaseKey, arg.ReversedMicros)
 	if err != nil {
 		return 0, err
 	}
@@ -54,7 +80,7 @@ func (q *Queries) AddBillingUsage(ctx context.Context, arg AddBillingUsageParams
 }
 
 const billingCreditAccount = `-- name: BillingCreditAccount :one
-SELECT organization_id, mode, balance_micros, auto_enabled, threshold_cents, price_id, payment_method, failure FROM ai_credit_accounts WHERE organization_id=$1 AND mode=$2
+SELECT organization_id, mode, balance_micros, auto_enabled, threshold_cents, price_id, payment_method, failure, debited_micros FROM ai_credit_accounts WHERE organization_id=$1 AND mode=$2
 `
 
 type BillingCreditAccountParams struct {
@@ -74,6 +100,7 @@ func (q *Queries) BillingCreditAccount(ctx context.Context, arg BillingCreditAcc
 		&i.PriceID,
 		&i.PaymentMethod,
 		&i.Failure,
+		&i.DebitedMicros,
 	)
 	return i, err
 }
@@ -109,7 +136,7 @@ func (q *Queries) BillingCreditPeriod(ctx context.Context, arg BillingCreditPeri
 }
 
 const billingCreditPurchase = `-- name: BillingCreditPurchase :one
-SELECT organization_id, purchase_key, mode, price_id, usd_cents, automatic, payment_method, state, payment_id, session_id, session_url, session_expires_at, created_at FROM ai_credit_purchases WHERE organization_id=$1 AND purchase_key=$2
+SELECT organization_id, purchase_key, mode, price_id, usd_cents, automatic, payment_method, state, payment_id, session_id, session_url, session_expires_at, created_at, balance_after_micros, debited_at_credit_micros, reversed_micros FROM ai_credit_purchases WHERE organization_id=$1 AND purchase_key=$2
 `
 
 type BillingCreditPurchaseParams struct {
@@ -134,6 +161,9 @@ func (q *Queries) BillingCreditPurchase(ctx context.Context, arg BillingCreditPu
 		&i.SessionUrl,
 		&i.SessionExpiresAt,
 		&i.CreatedAt,
+		&i.BalanceAfterMicros,
+		&i.DebitedAtCreditMicros,
+		&i.ReversedMicros,
 	)
 	return i, err
 }
@@ -617,8 +647,8 @@ func (q *Queries) ChargeBillingUsageWindow(ctx context.Context, arg ChargeBillin
 }
 
 const createBillingCreditAccount = `-- name: CreateBillingCreditAccount :exec
-INSERT INTO ai_credit_accounts(organization_id,mode,balance_micros,auto_enabled,threshold_cents,price_id,payment_method,failure)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+INSERT INTO ai_credit_accounts(organization_id,mode,balance_micros,auto_enabled,threshold_cents,price_id,payment_method,failure,debited_micros)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
 `
 
 type CreateBillingCreditAccountParams struct {
@@ -630,6 +660,7 @@ type CreateBillingCreditAccountParams struct {
 	PriceID        string
 	PaymentMethod  string
 	Failure        string
+	DebitedMicros  int64
 }
 
 func (q *Queries) CreateBillingCreditAccount(ctx context.Context, arg CreateBillingCreditAccountParams) error {
@@ -642,6 +673,7 @@ func (q *Queries) CreateBillingCreditAccount(ctx context.Context, arg CreateBill
 		arg.PriceID,
 		arg.PaymentMethod,
 		arg.Failure,
+		arg.DebitedMicros,
 	)
 	return err
 }
@@ -824,7 +856,7 @@ func (q *Queries) EnsureBillingUsageWindow(ctx context.Context, arg EnsureBillin
 }
 
 const lockBillingCreditAccount = `-- name: LockBillingCreditAccount :one
-SELECT organization_id, mode, balance_micros, auto_enabled, threshold_cents, price_id, payment_method, failure FROM ai_credit_accounts WHERE organization_id=$1 AND mode=$2 FOR UPDATE
+SELECT organization_id, mode, balance_micros, auto_enabled, threshold_cents, price_id, payment_method, failure, debited_micros FROM ai_credit_accounts WHERE organization_id=$1 AND mode=$2 FOR UPDATE
 `
 
 type LockBillingCreditAccountParams struct {
@@ -844,6 +876,7 @@ func (q *Queries) LockBillingCreditAccount(ctx context.Context, arg LockBillingC
 		&i.PriceID,
 		&i.PaymentMethod,
 		&i.Failure,
+		&i.DebitedMicros,
 	)
 	return i, err
 }
@@ -914,18 +947,30 @@ func (q *Queries) MarkBillingCreditPurchaseFailed(ctx context.Context, arg MarkB
 }
 
 const markBillingCreditPurchasePaid = `-- name: MarkBillingCreditPurchasePaid :execrows
-UPDATE ai_credit_purchases SET state='paid',payment_id=$3
+UPDATE ai_credit_purchases
+SET state='paid',
+    payment_id=$3,
+    balance_after_micros=CASE WHEN state<>'paid' THEN $4 ELSE balance_after_micros END,
+    debited_at_credit_micros=CASE WHEN state<>'paid' THEN $5 ELSE debited_at_credit_micros END
 WHERE organization_id=$1 AND purchase_key=$2 AND (state IN ('pending','failed') OR state='paid' AND payment_id=$3)
 `
 
 type MarkBillingCreditPurchasePaidParams struct {
-	OrganizationID tracker.OrganizationID
-	PurchaseKey    string
-	PaymentID      string
+	OrganizationID        tracker.OrganizationID
+	PurchaseKey           string
+	PaymentID             string
+	BalanceAfterMicros    pgtype.Int8
+	DebitedAtCreditMicros pgtype.Int8
 }
 
 func (q *Queries) MarkBillingCreditPurchasePaid(ctx context.Context, arg MarkBillingCreditPurchasePaidParams) (int64, error) {
-	result, err := q.db.Exec(ctx, markBillingCreditPurchasePaid, arg.OrganizationID, arg.PurchaseKey, arg.PaymentID)
+	result, err := q.db.Exec(ctx, markBillingCreditPurchasePaid,
+		arg.OrganizationID,
+		arg.PurchaseKey,
+		arg.PaymentID,
+		arg.BalanceAfterMicros,
+		arg.DebitedAtCreditMicros,
+	)
 	if err != nil {
 		return 0, err
 	}

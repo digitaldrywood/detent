@@ -169,6 +169,7 @@ type CreditAccount struct {
 	PriceID        string
 	PaymentMethod  string
 	Failure        string
+	DebitedMicros  int64
 }
 
 type CreditPeriod struct {
@@ -181,17 +182,20 @@ type CreditPeriod struct {
 }
 
 type CreditPurchase struct {
-	OrganizationID tracker.OrganizationID
-	Key            string
-	Mode           string
-	PriceID        string
-	USDCents       int64
-	Automatic      bool
-	PaymentMethod  string
-	State          string
-	PaymentID      string
-	Session        billing.Session
-	CreatedAt      time.Time
+	OrganizationID        tracker.OrganizationID
+	Key                   string
+	Mode                  string
+	PriceID               string
+	USDCents              int64
+	Automatic             bool
+	PaymentMethod         string
+	State                 string
+	PaymentID             string
+	Session               billing.Session
+	CreatedAt             time.Time
+	BalanceAfterMicros    *int64
+	DebitedAtCreditMicros *int64
+	ReversedMicros        int64
 }
 
 type CreditTransaction struct {
@@ -374,7 +378,8 @@ type Writer interface {
 	SetBillingCreditFunding(context.Context, CreditAccount) error
 	CreateBillingCreditPurchase(context.Context, CreditPurchase) error
 	SetBillingCreditPurchaseSession(context.Context, string, billing.Session) (billing.Session, error)
-	MarkBillingCreditPurchasePaid(context.Context, string, string) error
+	MarkBillingCreditPurchasePaid(context.Context, string, string, int64, int64) error
+	AddBillingCreditPurchaseReversed(context.Context, string, int64) error
 	MarkBillingCreditPurchaseFailed(context.Context, string) (bool, error)
 	PostBillingCredit(context.Context, CreditTransaction) (bool, error)
 	PostBillingUsageCredit(context.Context, CreditPeriod, CreditTransaction, int64) (bool, error)
