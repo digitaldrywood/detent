@@ -1914,6 +1914,7 @@ type stagedExternalUpload struct {
 	compressed   []byte
 	scoped       bool
 	publishRef   bool
+	verify       bool
 }
 
 type detailObjectBatchWriter interface {
@@ -1926,6 +1927,10 @@ type uncertainContentReader interface {
 
 type uncertainContentConsumer interface {
 	ConsumeUncertainContentObjects(ctx context.Context, keys []string) error
+}
+
+type uncertainPreexistingContentConsumer interface {
+	ConsumePreexistingUncertainContentObjects(ctx context.Context, keys []string) error
 }
 
 type uncertainContentDeleter interface {
@@ -1959,6 +1964,7 @@ type runEventArchiveProtector struct {
 	held                map[string]struct{}
 	ambiguous           map[string]struct{}
 	durable             map[string]struct{}
+	preexisting         map[string]struct{}
 	unattempted         map[string]struct{}
 	stagedDetails       map[string]stagedRunDetailObject
 	stagedExternal      []stagedExternalUpload
@@ -2197,6 +2203,11 @@ func (p *runEventArchiveProtector) FlushExternalUploads(ctx context.Context) err
 				p.markAmbiguous(item.ref.Key)
 				return writeErr
 			}
+			if item.verify {
+				if err := validateNativeDetailReference(ctx, p.DetailStore, tracker.OrganizationID(item.organization), item.ref, item.data); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		if _, storeErr := p.DetailStore.StoreDetail(ctx, item.organization, item.data); storeErr != nil {
@@ -2206,6 +2217,11 @@ func (p *runEventArchiveProtector) FlushExternalUploads(ctx context.Context) err
 			}
 			p.markAmbiguous(item.ref.Key)
 			return storeErr
+		}
+		if item.verify {
+			if err := validateNativeDetailReference(ctx, p.DetailStore, tracker.OrganizationID(item.organization), item.ref, item.data); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -2225,6 +2241,7 @@ func (p *runEventArchiveProtector) ReadDetail(ctx context.Context, organization 
 			if ref.Validate(organization) != nil {
 				return nil, attachment.ErrInvalid
 			}
+			p.stagedExternal[idx].verify = true
 			return attachment.DecodeArchive(organization, ref, p.stagedExternal[idx].compressed)
 		}
 	}
@@ -2485,6 +2502,34 @@ func (p *runEventArchiveProtector) RequireStaged(ctx context.Context, w tenantst
 			return err
 		}
 	}
+	p.preexisting = nil
+	if len(p.durable) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(p.durable))
+	for key := range p.durable {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	for start := 0; start < len(keys); start += attachment.ReferenceBatchSize {
+		batch := keys[start:min(start+attachment.ReferenceBatchSize, len(keys))]
+		referenced, err := w.ReferencedAttachmentObjects(ctx, batch)
+		if err != nil {
+			return err
+		}
+		if len(referenced) != len(batch) {
+			return errors.New("incomplete archive reference lookup")
+		}
+		for i, isReferenced := range referenced {
+			if !isReferenced {
+				continue
+			}
+			if p.preexisting == nil {
+				p.preexisting = map[string]struct{}{}
+			}
+			p.preexisting[batch[i]] = struct{}{}
+		}
+	}
 	return nil
 }
 
@@ -2501,25 +2546,40 @@ func (p *runEventArchiveProtector) ReleaseCommitted(ctx context.Context, w tenan
 	if len(unpublished) > 0 {
 		skipped = unpublished[0]
 	}
-	keys := make([]string, 0, len(p.durable))
+	var requiredKeys []string
+	var preexistingKeys []string
 	for key := range p.durable {
 		if _, isSkipped := skipped[key]; isSkipped {
 			continue
 		}
-		keys = append(keys, key)
+		if _, existed := p.preexisting[key]; existed {
+			preexistingKeys = append(preexistingKeys, key)
+			continue
+		}
+		requiredKeys = append(requiredKeys, key)
 	}
-	if len(keys) == 0 {
-		return nil
+	slices.Sort(requiredKeys)
+	slices.Sort(preexistingKeys)
+	if len(requiredKeys) > 0 {
+		if consumer, ok := w.(uncertainContentConsumer); ok {
+			if err := consumer.ConsumeUncertainContentObjects(ctx, requiredKeys); err != nil {
+				return err
+			}
+		} else if writer, ok := w.(uncertainContentDeleter); ok {
+			if err := writer.DeleteUncertainContentObjects(ctx, requiredKeys); err != nil {
+				return err
+			}
+		}
 	}
-	slices.Sort(keys)
-	if consumer, ok := w.(uncertainContentConsumer); ok {
-		return consumer.ConsumeUncertainContentObjects(ctx, keys)
+	if len(preexistingKeys) > 0 {
+		if consumer, ok := w.(uncertainPreexistingContentConsumer); ok {
+			return consumer.ConsumePreexistingUncertainContentObjects(ctx, preexistingKeys)
+		}
+		if writer, ok := w.(uncertainContentDeleter); ok {
+			return writer.DeleteUncertainContentObjects(ctx, preexistingKeys)
+		}
 	}
-	writer, ok := w.(uncertainContentDeleter)
-	if !ok {
-		return nil
-	}
-	return writer.DeleteUncertainContentObjects(ctx, keys)
+	return nil
 }
 
 func (p *runEventArchiveProtector) MarkCommitUncertain() {

@@ -1269,6 +1269,19 @@ func TestStageBackendSelectionFailsClosedWhenMissingOrUnavailable(t *testing.T) 
 			wantBackend:    "codex",
 			wantModel:      "gpt-6.2-astra",
 		},
+		{
+			name:    "model-only code stage with legacy allowed codex preserves non-codex code route",
+			role:    roleCode,
+			enabled: true,
+			stages: map[string]config.ModelSelectionStage{
+				roleCode: {Model: new("gpt-6.1-sol")},
+			},
+			sources:        map[string]string{"allowed_backends": config.AgentBackendCodex},
+			backendConfigs: map[string]config.AgentBackend{"antigravity": antigravityCfg, "claude": claudeCfg, "codex": codexCfg},
+			backends:       map[string]string{"antigravity": "agy-backend", "claude": "claude-backend", "codex": "codex-backend"},
+			wantBackend:    "antigravity",
+			wantModel:      "gemini-4-neon-medium",
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -1351,7 +1364,20 @@ func TestStageBackendSelectionFailsClosedWhenMissingOrUnavailable(t *testing.T) 
 				wantErrText:    "does not match stage",
 			},
 			{
-				name: "retained fallback session fails closed for model-only stage with allowed codex omitted",
+				name: "retained fallback session fails closed for model-only validator stage with allowed codex omitted",
+				role: roleValidator,
+				req:  fallbackResume,
+				stages: map[string]config.ModelSelectionStage{
+					roleValidator: {Model: new("gpt-6.2-astra")},
+				},
+				sources:        map[string]string{"allowed_backends": config.AgentBackendCodex},
+				backendConfigs: map[string]config.AgentBackend{"antigravity": antigravityCfg},
+				backends:       map[string]string{"antigravity": "agy-backend"},
+				wantErrText:    "not configured in detent.yaml",
+			},
+			{
+				name: "retained code session continues for model-only code stage with legacy allowed codex",
+				role: roleCode,
 				req:  fallbackResume,
 				stages: map[string]config.ModelSelectionStage{
 					roleCode: {Model: new("gpt-6.2-sol")},
@@ -1359,7 +1385,8 @@ func TestStageBackendSelectionFailsClosedWhenMissingOrUnavailable(t *testing.T) 
 				sources:        map[string]string{"allowed_backends": config.AgentBackendCodex},
 				backendConfigs: map[string]config.AgentBackend{"antigravity": antigravityCfg},
 				backends:       map[string]string{"antigravity": "agy-backend"},
-				wantErrText:    "not configured in detent.yaml",
+				wantBackend:    "antigravity",
+				wantModel:      "gemini-4-neon-medium",
 			},
 			{
 				name: "retained codex session continues when required codex is configured and available",
