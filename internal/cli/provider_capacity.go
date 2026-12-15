@@ -59,55 +59,55 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 			backends, routes = runnerProviderConfigs(ctx, cfg, probes.workflow)
 		} else {
 			snapshot = probes.configs()
-			if snapshot != nil {
-				backends, routes = snapshot.backends, snapshot.routes
+			if snapshot == nil {
+				return nil, &providercapacity.PartialCatalogError{
+					Failures: []providercapacity.BackendCatalogFailure{{Err: errProviderConfigPending}},
+				}
 			}
+			backends, routes = snapshot.backends, snapshot.routes
 		}
-		if probes.onBackends != nil && (probes.configs == nil || snapshot != nil) {
+		if probes.onBackends != nil {
 			probes.onBackends(backends)
 		}
+		var reports []providercapacity.Report
+		fileBackends := make(map[string]struct{})
 		if cfg.Client.ProviderCapacityFile != "" {
-			var reports []providercapacity.Report
+			var fileReports []providercapacity.Report
 			var err error
-			if probes.configs == nil || snapshot == nil {
-				reports, err = providercapacity.Load(cfg.Client.ProviderCapacityFile)
+			if probes.configs == nil {
+				fileReports, err = providercapacity.Load(cfg.Client.ProviderCapacityFile)
 			} else if snapshot.capacityFilePath == cfg.Client.ProviderCapacityFile {
-				reports = cloneProviderCapacityReports(snapshot.capacityReports)
-			}
-			if err == nil && len(reports) > 0 {
-				for i := range reports {
-					for _, backend := range backends {
-						if backend.ID != reports[i].Backend {
-							continue
-						}
-						identity := workflowconfig.ProviderIdentity(backend)
-						if slices.ContainsFunc(reports[i].LocalBackends, func(existing providercapacity.LocalBackend) bool { return existing.Identity == identity }) {
-							continue
-						}
-						reports[i].LocalBackends = append(reports[i].LocalBackends, providercapacity.LocalBackend{
-							Identity: identity,
-							Provider: runnerProviderName(backend),
-							Models:   slices.Clone(reports[i].Models),
-						})
-					}
-				}
-				observedAt := now().UTC()
-				reports = withProviderAccount(ctx, reports, backends, probes.account, usage)
-				reports = withProviderUsageAt(reports, usage, observedAt)
-				return reports, providercapacity.Validate(reports)
+				fileReports = cloneProviderCapacityReports(snapshot.capacityReports)
 			}
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return nil, err
 			}
-		}
-		if probes.configs != nil && snapshot == nil {
-			return nil, &providercapacity.PartialCatalogError{
-				Failures: []providercapacity.BackendCatalogFailure{{Err: errProviderConfigPending}},
+			if len(fileReports) > 0 {
+				for i := range fileReports {
+					fileBackends[fileReports[i].Backend] = struct{}{}
+					for _, backend := range backends {
+						if backend.ID != fileReports[i].Backend {
+							continue
+						}
+						identity := workflowconfig.ProviderIdentity(backend)
+						if slices.ContainsFunc(fileReports[i].LocalBackends, func(existing providercapacity.LocalBackend) bool { return existing.Identity == identity }) {
+							continue
+						}
+						fileReports[i].LocalBackends = append(fileReports[i].LocalBackends, providercapacity.LocalBackend{
+							Identity: identity,
+							Provider: runnerProviderName(backend),
+							Models:   slices.Clone(fileReports[i].Models),
+						})
+					}
+				}
+				reports = append(reports, fileReports...)
 			}
 		}
-		var reports []providercapacity.Report
 		var failures []providercapacity.BackendCatalogFailure
 		for _, backend := range backends {
+			if _, declaredInFile := fileBackends[backend.ID]; declaredInFile {
+				continue
+			}
 			catalog, err := probes.models(ctx, backend)
 			if err != nil {
 				if idx := slices.IndexFunc(failures, func(existing providercapacity.BackendCatalogFailure) bool { return existing.Backend == backend.ID }); idx >= 0 {

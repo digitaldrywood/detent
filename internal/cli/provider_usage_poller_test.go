@@ -1316,6 +1316,166 @@ func TestProviderUsagePoller(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("partial provider capacity file preserves listed backend and reports unlisted polled backend", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			overridePath := filepath.Join(t.TempDir(), "provider-capacity.json")
+			writeOverride := func(accountLabel, availability string, observedAt, resetAt time.Time) {
+				t.Helper()
+				raw, err := json.Marshal([]providercapacity.Report{{
+					Billing:       "subscription",
+					Provider:      "openai",
+					Backend:       "codex",
+					AccountAlias:  "example-runner",
+					AccountLabel:  accountLabel,
+					Models:        []string{"gpt-5"},
+					MaxConcurrent: 4,
+					Availability:  availability,
+					ResetAt:       resetAt,
+					ObservedAt:    observedAt,
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(overridePath, raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			start := time.Now().UTC()
+			writeOverride("ops@example.com", "available", start, time.Time{})
+
+			cfg := globalconfig.Config{
+				Client: globalconfig.HubClient{ProviderCapacityFile: overridePath},
+				Global: globalconfig.Settings{
+					MaxConcurrentAgents: 4,
+					Agents: workflowconfig.Agents{
+						Backends: []workflowconfig.AgentBackend{
+							{ID: "codex", Kind: workflowconfig.AgentBackendCodex},
+							{ID: "claude", Kind: workflowconfig.AgentBackendClaudeCode},
+						},
+					},
+				},
+			}
+			configuration := func() globalconfig.Config { return cfg }
+			usage := &runner.ProviderUsage{}
+			var snapshot atomic.Pointer[providerConfigurationSnapshot]
+			var codexPolls, claudePolls atomic.Int32
+			claudeReset := start.Add(2 * time.Hour)
+
+			pollerCtx, cancel := context.WithCancel(t.Context())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				runProviderUsagePoller(pollerCtx, providerUsagePoller{
+					configuration:  configuration,
+					usage:          usage,
+					publishConfigs: snapshot.Store,
+					interval:       time.Hour,
+					jitter:         func(d time.Duration) time.Duration { return d },
+					buildBackend: func(_ context.Context, backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+						switch backend.ID {
+						case "codex":
+							return fakePollerCapacityBackend{
+								account: "codex-home",
+								read: func(context.Context) (runner.CapacityObservation, error) {
+									codexPolls.Add(1)
+									pollAt := time.Now().UTC()
+									pct := 25.0
+									return runner.CapacityObservation{
+										AccountID:    "acct-codex",
+										AccountLabel: "ops@example.com",
+										AccountKnown: true,
+										Billing:      "subscription",
+										Status:       runner.CapacityStatus{Available: true},
+										RateLimits: &telemetry.RateLimits{
+											Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &pct, ObservedAt: &pollAt},
+										},
+									}, nil
+								},
+							}, nil
+						case "claude":
+							return fakePollerCapacityBackend{
+								account: "claude-home",
+								read: func(context.Context) (runner.CapacityObservation, error) {
+									claudePolls.Add(1)
+									pollAt := time.Now().UTC()
+									pct := 62.0
+									return runner.CapacityObservation{
+										AccountID:    "acct-claude",
+										AccountLabel: "claude@example.com",
+										AccountKnown: true,
+										Billing:      "subscription",
+										Status:       runner.CapacityStatus{Available: true},
+										RateLimits: &telemetry.RateLimits{
+											Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &pct, ResetAt: &claudeReset, ObservedAt: &pollAt},
+										},
+									}, nil
+								},
+							}, nil
+						default:
+							return nil, fmt.Errorf("unexpected backend %q", backend.ID)
+						}
+					},
+				})
+			}()
+			defer func() {
+				cancel()
+				<-done
+			}()
+
+			synctest.Wait()
+			source := runnerProviderReportsWithProbes(t.Context(), configuration, "example-runner", time.Now, providerReportProbes{
+				configs: snapshot.Load,
+				models:  cachedProviderModels(usage),
+			}, usage)
+
+			initialReports, err := source()
+			if err != nil {
+				t.Fatalf("initial heartbeat error = %v", err)
+			}
+			if len(initialReports) != 2 {
+				t.Fatalf("initial heartbeat reports len = %d, want 2: %+v", len(initialReports), initialReports)
+			}
+			initialCodex := findReportByBackend(t, initialReports, "codex")
+			if initialCodex.AccountLabel != "ops@example.com" || initialCodex.Availability != "available" || initialCodex.MaxConcurrent != 4 || !slices.Equal(initialCodex.Models, []string{"gpt-5"}) || len(initialCodex.UsageWindows) != 1 || firstPercent(initialCodex.UsageWindows) != 25 {
+				t.Fatalf("initial codex report = %+v, want explicit override declaration merged with 25%% poll", initialCodex)
+			}
+			initialClaude := findReportByBackend(t, initialReports, "claude")
+			if initialClaude.AccountLabel != "claude@example.com" || initialClaude.Billing != "subscription" || initialClaude.Availability != "available" || len(initialClaude.UsageWindows) != 1 || firstPercent(initialClaude.UsageWindows) != 62 || !initialClaude.UsageWindows[0].ResetAt.Equal(claudeReset) {
+				t.Fatalf("initial claude report = %+v, want unlisted configured backend with live 62%% poll", initialClaude)
+			}
+			if codexPolls.Load() != 1 || claudePolls.Load() != 1 {
+				t.Fatalf("initial poll counts = (codex=%d, claude=%d), want (1, 1)", codexPolls.Load(), claudePolls.Load())
+			}
+
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			exhaustedAt := time.Now().UTC()
+			codexReset := exhaustedAt.Add(30 * time.Minute)
+			writeOverride("backup@example.com", "exhausted", exhaustedAt, codexReset)
+
+			time.Sleep(defaultProviderCapacityFileInterval)
+			synctest.Wait()
+
+			updatedReports, err := source()
+			if err != nil {
+				t.Fatalf("updated heartbeat error = %v", err)
+			}
+			if len(updatedReports) != 2 {
+				t.Fatalf("updated heartbeat reports len = %d, want 2: %+v", len(updatedReports), updatedReports)
+			}
+			updatedCodex := findReportByBackend(t, updatedReports, "codex")
+			if updatedCodex.AccountLabel != "backup@example.com" || updatedCodex.Availability != "exhausted" || !updatedCodex.ResetAt.Equal(codexReset) || len(updatedCodex.UsageWindows) != 0 {
+				t.Fatalf("updated codex report = %+v, want backup@example.com exhausted with no prior windows", updatedCodex)
+			}
+			updatedClaude := findReportByBackend(t, updatedReports, "claude")
+			if updatedClaude.AccountLabel != "claude@example.com" || updatedClaude.Availability != "available" || len(updatedClaude.UsageWindows) != 1 || firstPercent(updatedClaude.UsageWindows) != 62 {
+				t.Fatalf("updated claude report = %+v, want unlisted claude observation preserved across override refresh", updatedClaude)
+			}
+		})
+	})
 }
 
 type pollerCloudWorkflow struct {
@@ -1330,7 +1490,14 @@ func (s pollerCloudWorkflow) ProjectWorkflowMarkdown(ctx context.Context, _ stri
 func TestProviderDiscoverySnapshotRefresh(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const secret = "sentinel-private-discovery-error"
-		cfg := globalconfig.Config{Projects: []globalconfig.Project{{ID: "example", Workflow: filepath.Join(t.TempDir(), "WORKFLOW.md")}}}
+		invalidCapacityPath := filepath.Join(t.TempDir(), "invalid-provider-capacity.json")
+		if err := os.WriteFile(invalidCapacityPath, []byte("not-json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := globalconfig.Config{
+			Client:   globalconfig.HubClient{ProviderCapacityFile: invalidCapacityPath},
+			Projects: []globalconfig.Project{{ID: "example", Workflow: filepath.Join(t.TempDir(), "WORKFLOW.md")}},
+		}
 		var published atomic.Pointer[providerConfigurationSnapshot]
 		var logs bytes.Buffer
 		usage := &runner.ProviderUsage{}
@@ -1416,15 +1583,17 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 	const secret = "sentinel-token-runner-catalog-secret-778899"
 
 	for _, tc := range []struct {
-		name          string
-		cloudWorkflow bool
-		failCatalog   bool
-		failCapacity  bool
+		name                string
+		cloudWorkflow       bool
+		failCatalog         bool
+		failCapacity        bool
+		invalidCapacityFile bool
 	}{
 		{name: "catalog succeeds", failCatalog: false},
 		{name: "cloud workflow only polls and reports backend", cloudWorkflow: true},
 		{name: "catalog response error keeps heartbeat healthy and redacted", failCatalog: true},
 		{name: "both catalog and capacity fail on only backend keeps heartbeat healthy and logs once", failCatalog: true, failCapacity: true},
+		{name: "invalid capacity file while initial workflow discovery pending preserves heartbeat and claim semantics", invalidCapacityFile: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ignore := goleak.IgnoreCurrent()
@@ -1441,6 +1610,13 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 			t.Cleanup(func() { slog.SetDefault(prevLogger) })
 
 			root := t.TempDir()
+			invalidCapacityPath := ""
+			if tc.invalidCapacityFile {
+				invalidCapacityPath = filepath.Join(root, "invalid-provider-capacity.json")
+				if err := os.WriteFile(invalidCapacityPath, []byte("not-json"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			workflowPath := filepath.Join(t.TempDir(), "WORKFLOW.md")
 			projectWorkdir := ""
 			wantBackend := "codex"
@@ -1592,6 +1768,7 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 						OrganizationID:           "org_test",
 						NativeProjects:           map[string]string{"native": "prj_test"},
 						HeartbeatIntervalSeconds: 1,
+						ProviderCapacityFile:     invalidCapacityPath,
 					},
 					Projects: []globalconfig.Project{{ID: "native", Workflow: workflowPath, Workdir: projectWorkdir, Weight: 1}},
 				},
@@ -1782,6 +1959,17 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 				}
 				if got := strings.Count(logged, "provider status poll failed"); got != 1 {
 					t.Fatalf("provider status poll failed log count = %d, want 1: %q", got, logged)
+				}
+			}
+			if tc.invalidCapacityFile {
+				logMu.Lock()
+				logged := logBuf.String()
+				logMu.Unlock()
+				if got := strings.Count(logged, "Hub runner heartbeat failed"); got != 0 {
+					t.Fatalf("invalid capacity file caused %d heartbeat failure logs, want 0: %q", got, logged)
+				}
+				if got := strings.Count(logged, "provider capacity file load failed"); got != 1 {
+					t.Fatalf("provider capacity file load failed log count = %d, want 1: %q", got, logged)
 				}
 			}
 		})

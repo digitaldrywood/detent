@@ -328,12 +328,20 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		if runnerPublishesProviderReports(cfg.Global) {
 			workers.Go(func() {
 				runProviderUsagePoller(runCtx, providerUsagePoller{
-					configuration:  selected.Current,
-					usage:          usage,
-					loadWorkflow:   loadPollerProviderWorkflow,
-					publishConfigs: providerConfigs.Store,
-					buildBackend:   cfg.providerPollBackend,
-					logger:         logger,
+					configuration: selected.Current,
+					usage:         usage,
+					loadWorkflow:  loadPollerProviderWorkflow,
+					publishConfigs: func(snapshot *providerConfigurationSnapshot) {
+						if providerConfigs.Swap(snapshot) == nil {
+							for _, runtimeProject := range manager.Registry().List() {
+								if orch := runtimeProject.Orchestrator(); orch != nil {
+									_, _ = orch.RequestRefresh(runCtx)
+								}
+							}
+						}
+					},
+					buildBackend: cfg.providerPollBackend,
+					logger:       logger,
 				})
 			})
 		}

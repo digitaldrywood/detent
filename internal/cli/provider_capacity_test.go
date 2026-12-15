@@ -402,7 +402,7 @@ func TestRunnerProviderProjectReports(t *testing.T) {
 			}
 			cfg.Client.ProviderCapacityFile = writeProviderCapacityFixture(t, t.TempDir())
 			reports, err := source()
-			if err != nil || len(reports) != 1 || reports[0].Backend != "codex" || !reflect.DeepEqual(reports[0].Models, []string{"provider_default"}) {
+			if err != nil || len(reports) != 3 || reports[0].Backend != "codex" || !reflect.DeepEqual(reports[0].Models, []string{"provider_default"}) || reports[1].Backend != "codex-code" || reports[2].Backend != "claude" {
 				t.Fatalf("explicit report after reload=%+v, err=%v", reports, err)
 			}
 		})
