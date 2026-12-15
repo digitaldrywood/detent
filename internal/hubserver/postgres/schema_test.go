@@ -1,12 +1,15 @@
 package postgres_test
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -353,4 +356,185 @@ func TestCoreSchemaUsesTenantLeadingTypedColumns(t *testing.T) {
 			}
 		})
 	}
+}
+
+func duplicateNonPrimaryIndexes(ctx context.Context, db *sql.DB) ([]string, error) {
+	rows, err := db.QueryContext(ctx, `
+		SELECT tn.nspname || '.' || tc.relname || ': ' || string_agg(in_ns.nspname || '.' || ic.relname, ', ' ORDER BY ic.relname)
+		FROM pg_catalog.pg_index i
+		JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid
+		JOIN pg_catalog.pg_namespace tn ON tn.oid = tc.relnamespace
+		JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+		JOIN pg_catalog.pg_namespace in_ns ON in_ns.oid = ic.relnamespace
+		WHERE NOT i.indisprimary
+		  AND tn.nspname IN ('public', 'platform')
+		GROUP BY
+		  i.indrelid,
+		  tn.nspname,
+		  tc.relname,
+		  ic.relam,
+		  i.indnkeyatts,
+		  i.indkey::text,
+		  i.indclass::text,
+		  i.indoption::text,
+		  COALESCE(pg_catalog.pg_get_expr(i.indexprs, i.indrelid), ''),
+		  COALESCE(pg_catalog.pg_get_expr(i.indpred, i.indrelid), '')
+		HAVING count(*) > 1
+		ORDER BY 1`)
+	if err != nil {
+		return nil, err
+	}
+	var duplicates []string
+	for rows.Next() {
+		var entry string
+		if err := rows.Scan(&entry); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		duplicates = append(duplicates, entry)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	return duplicates, nil
+}
+
+func TestNoDuplicateNonPrimaryIndexes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("migrated schema has no exact duplicates and preserves canonical indexes", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		db := pgstoretest.Template.Database(t)
+
+		duplicates, err := duplicateNonPrimaryIndexes(ctx, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(duplicates) != 0 {
+			t.Fatalf("unexpected duplicate non-primary indexes:\n%s", strings.Join(duplicates, "\n"))
+		}
+
+		for _, tc := range []struct {
+			schema         string
+			name           string
+			wantUnique     bool
+			wantConstraint string
+		}{
+			{"public", "attempt_diff_body_references_object_key_lookup", false, ""},
+			{"public", "issues_project_id_id_key", true, "issues_project_id_id_key"},
+			{"public", "change_requests_search_parent_idx", true, ""},
+			{"platform", "archive_storage_binding_origins", false, ""},
+		} {
+			var valid, unique bool
+			var constraintName string
+			err := db.QueryRowContext(ctx, `
+				SELECT i.indisvalid AND i.indisready, i.indisunique, COALESCE(con.conname, '')
+				FROM pg_catalog.pg_index i
+				JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+				JOIN pg_catalog.pg_namespace ns ON ns.oid = ic.relnamespace
+				LEFT JOIN pg_catalog.pg_constraint con
+					ON con.conindid = i.indexrelid
+					AND con.contype = 'u'
+					AND con.conrelid = i.indrelid
+				WHERE ns.nspname = $1 AND ic.relname = $2`,
+				tc.schema, tc.name,
+			).Scan(&valid, &unique, &constraintName)
+			if err != nil {
+				t.Fatalf("kept index %s.%s lookup failed: %v", tc.schema, tc.name, err)
+			}
+			if !valid {
+				t.Errorf("kept index %s.%s is not valid/ready", tc.schema, tc.name)
+			}
+			if unique != tc.wantUnique {
+				t.Errorf("kept index %s.%s unique = %t, want %t", tc.schema, tc.name, unique, tc.wantUnique)
+			}
+			if tc.wantConstraint != "" && constraintName != tc.wantConstraint {
+				t.Errorf("kept index %s.%s constraint = %q, want %q", tc.schema, tc.name, constraintName, tc.wantConstraint)
+			}
+		}
+
+		for _, dropped := range []string{
+			"public.attempt_diff_body_references_key_idx",
+			"public.issues_scan_idx",
+			"public.change_requests_scope_idx",
+			"platform.archive_binding_origins",
+		} {
+			var exists bool
+			if err := db.QueryRowContext(ctx, `SELECT to_regclass($1) IS NOT NULL`, dropped).Scan(&exists); err != nil {
+				t.Fatal(err)
+			}
+			if exists {
+				t.Errorf("duplicate index %s still exists", dropped)
+			}
+		}
+	})
+
+	t.Run("migration removes duplicates and down restores them cleanly", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		const (
+			preDedupVersion = 20261213225220
+			dedupVersion    = 20261215023803
+		)
+		db, _ := pgstoretest.MigrationDatabaseAtVersion(t, preDedupVersion)
+		db.SetMaxOpenConns(1)
+		if _, err := db.ExecContext(ctx, "SET ROLE detent_migration_v2"); err != nil {
+			t.Fatal(err)
+		}
+		provider, err := pgstoretest.MigrationProvider(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		wantDuplicates := []string{
+			"platform.archive_storage_bindings: platform.archive_binding_origins, platform.archive_storage_binding_origins",
+			"public.attempt_diff_body_references: public.attempt_diff_body_references_key_idx, public.attempt_diff_body_references_object_key_lookup",
+			"public.change_requests: public.change_requests_scope_idx, public.change_requests_search_parent_idx",
+			"public.issues: public.issues_project_id_id_key, public.issues_scan_idx",
+		}
+		duplicates, err := duplicateNonPrimaryIndexes(ctx, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(duplicates, wantDuplicates) {
+			t.Fatalf("duplicates before dedup migration = %v, want %v", duplicates, wantDuplicates)
+		}
+
+		if _, err := provider.UpTo(ctx, dedupVersion); err != nil {
+			t.Fatalf("UpTo dedup version failed: %v", err)
+		}
+		duplicates, err = duplicateNonPrimaryIndexes(ctx, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(duplicates) != 0 {
+			t.Fatalf("duplicates remained after UpTo: %v", duplicates)
+		}
+
+		if _, err := provider.DownTo(ctx, preDedupVersion); err != nil {
+			t.Fatalf("DownTo pre-dedup version failed: %v", err)
+		}
+		duplicates, err = duplicateNonPrimaryIndexes(ctx, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(duplicates, wantDuplicates) {
+			t.Fatalf("duplicates after DownTo = %v, want %v", duplicates, wantDuplicates)
+		}
+
+		if _, err := provider.UpTo(ctx, dedupVersion); err != nil {
+			t.Fatalf("re-apply UpTo dedup version failed: %v", err)
+		}
+		if _, err := provider.UpTo(ctx, dedupVersion); err != nil {
+			t.Fatalf("idempotent UpTo dedup version failed: %v", err)
+		}
+		duplicates, err = duplicateNonPrimaryIndexes(ctx, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(duplicates) != 0 {
+			t.Fatalf("duplicates remained after re-apply UpTo: %v", duplicates)
+		}
+	})
 }
