@@ -160,6 +160,17 @@ func TestNativeIssueMutationConcurrencyAndHistory(t *testing.T) {
 		}
 	}
 	t.Run("concurrent issue number allocation", func(t *testing.T) {
+		if err := f.Hub.Repository.WriteTenant(t.Context(), f.Organization(), corestore.Serving, func(w tenantstore.Writer) error {
+			record, err := w.ProjectRecord(t.Context(), f.Project.ID)
+			if err != nil {
+				return err
+			}
+			record.Settings.DuplicateChallenge = false
+			_, err = w.UpdateProjectRecord(t.Context(), record)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
 		path := f.Base + "/work-items"
 		repeatedBody := "## Acceptance criteria\n- Idempotent replay preserves the original sequence number.\n\n## Must not break\n- Concurrent retries never allocate duplicate identifiers.\n\n## How we know it worked\n- Both identical requests return byte-equal receipt payloads."
 		separateBody := "## Acceptance criteria\n- Distinct mutation keys allocate consecutive monotonic numbers.\n\n## Must not break\n- Parallel writers serialize counter increments safely.\n\n## How we know it worked\n- Separate key receives the next integer after the replayed item."

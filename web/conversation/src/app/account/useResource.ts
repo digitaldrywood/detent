@@ -58,6 +58,13 @@ export function useResource<A>(
     }
   }, []);
 
+  const set = React.useCallback((next: A) => {
+    generation.current += 1;
+    setValue(next);
+    setError(null);
+    setLoading(false);
+  }, []);
+
   React.useEffect(() => {
     void run();
     return () => {
@@ -67,7 +74,7 @@ export function useResource<A>(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, dependencies);
 
-  return { value, error, loading, refresh: run, set: setValue };
+  return { value, error, loading, refresh: run, set };
 }
 
 /**
