@@ -20,12 +20,14 @@ func TestCaptureChangeSourceRepairsMissingBlob(t *testing.T) {
 		remove    bool
 		published bool
 		baseSide  bool
+		multiple  bool
 	}{
 		{name: "local blob"},
 		{name: "missing local blob with remote copy", remove: true, published: true},
 		{name: "missing local blob without remote copy", remove: true},
 		{name: "deleted base blob with remote copy", remove: true, published: true, baseSide: true},
 		{name: "deleted base blob without remote copy", remove: true, baseSide: true},
+		{name: "multiple missing history blobs with remote copy", remove: true, published: true, multiple: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -34,10 +36,18 @@ func TestCaptureChangeSourceRepairsMissingBlob(t *testing.T) {
 			runGit(t, repo, "remote", "add", "origin", remote)
 			runGit(t, repo, "push", "origin", "HEAD:refs/heads/main")
 			const contents = "intermediate revision\n"
+			const secondContents = "second intermediate revision\n"
 			writeFileDiffFile(t, repo, "revision.txt", contents)
-			runGit(t, repo, "add", "revision.txt")
+			if test.multiple {
+				writeFileDiffFile(t, repo, "second.txt", secondContents)
+			}
+			runGit(t, repo, "add", ".")
 			runGit(t, repo, "commit", "-m", "add intermediate revision")
 			blob := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD:revision.txt"))
+			var secondBlob string
+			if test.multiple {
+				secondBlob = strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD:second.txt"))
+			}
 			base := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD^"))
 			if test.baseSide {
 				base = strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
@@ -48,6 +58,9 @@ func TestCaptureChangeSourceRepairsMissingBlob(t *testing.T) {
 				runGit(t, repo, "commit", "-m", "delete base file")
 			} else {
 				writeFileDiffFile(t, repo, "revision.txt", "final revision\n")
+				if test.multiple {
+					writeFileDiffFile(t, repo, "second.txt", "final second revision\n")
+				}
 				runGit(t, repo, "commit", "-am", "final revision")
 			}
 			head := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
@@ -58,6 +71,9 @@ func TestCaptureChangeSourceRepairsMissingBlob(t *testing.T) {
 			runGit(t, repo, "worktree", "add", "--detach", dir, head)
 			if test.remove {
 				removeFixtureBlob(t, dir, blob)
+				if secondBlob != "" {
+					removeFixtureBlob(t, dir, secondBlob)
+				}
 			}
 			refs := runGit(t, repo, "show-ref")
 			capture, err := CaptureChangeSource(t.Context(), dir, base, head)
@@ -71,6 +87,11 @@ func TestCaptureChangeSourceRepairsMissingBlob(t *testing.T) {
 				}
 				if got := runGit(t, dir, "cat-file", "blob", blob); got != contents {
 					t.Fatalf("blob contents = %q, want %q", got, contents)
+				}
+				if secondBlob != "" {
+					if got := runGit(t, dir, "cat-file", "blob", secondBlob); got != secondContents {
+						t.Fatalf("second blob contents = %q, want %q", got, secondContents)
+					}
 				}
 				if err := VerifyChangeSource(t.Context(), capture.Source, capture.Bundle); err != nil {
 					t.Fatal(err)
