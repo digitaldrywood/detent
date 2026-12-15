@@ -4507,6 +4507,7 @@ type ProjectOnboardingPage struct {
 	PageRunnersItemLocalChecksValueBackendSignIn              []int64
 	PageRunnersItemRunnerCheckOnly                            []bool
 	PageRunnersItemRunnerAntigravityHome                      []string
+	PageRunnersItemLocalChecksValueBackendSignInItemHome      []string
 }
 
 type ProjectOnboardingPageAccess struct {
