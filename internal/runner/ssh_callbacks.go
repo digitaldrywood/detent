@@ -105,6 +105,9 @@ func (wire SSHRunRequest) Bind(ctx context.Context, peer *SSHPeer) RunRequest {
 			request.AgentToolHandler = func(ctx context.Context, call AgentToolCall) (AgentToolResult, error) {
 				var result AgentToolResult
 				err := peer.Call(ctx, "tools", &result, call)
+				if err != nil && result.Content == "" {
+					result.Content = err.Error()
+				}
 				return result, err
 			}
 		}
