@@ -95,6 +95,14 @@ func (s *Service) oauthDeviceAuthorize(c echo.Context) error {
 	if runnerScope != "" && runnerScope != "choose" {
 		return oauthError(c, http.StatusBadRequest, "invalid_request")
 	}
+	runnerIsolationTier := form.Get(oauth.RunnerIsolationTierParameter)
+	if runnerIsolationTier != "" && (runnerScope != "choose" || !validOAuthRunnerIsolationTier(runnerIsolationTier)) {
+		return oauthError(c, http.StatusBadRequest, "invalid_request")
+	}
+	runnerIsolationNote := form.Get(oauth.RunnerIsolationNoteParameter)
+	if runnerIsolationNote != "" && (runnerScope != "choose" || !validOAuthRunnerIsolationNote(runnerIsolationNote)) {
+		return oauthError(c, http.StatusBadRequest, "invalid_request")
+	}
 	ctx := c.Request().Context()
 	now := s.config.Now()
 	db := s.auth.store.db
@@ -106,9 +114,9 @@ func (s *Service) oauthDeviceAuthorize(c echo.Context) error {
 		}
 		deviceCode := rand.Text()
 		result, err := db.ExecContext(ctx, `INSERT INTO platform.oauth_device_requests
-			(device_hash,user_code,client_id,runner_choice,expires_at,next_poll_at,poll_interval_seconds,runner_name_edit)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING`,
-			apikey.HashToken(deviceCode), userCode, client, runnerScope == "choose", now.Add(oauth.DeviceLifetime), now.Add(oauth.DevicePollInterval), int(oauth.DevicePollInterval/time.Second), runnerScope == "choose" && form.Get(oauth.RunnerNameEditParameter) == "true")
+			(device_hash,user_code,client_id,runner_choice,expires_at,next_poll_at,poll_interval_seconds,runner_name_edit,runner_isolation_tier,runner_isolation_note)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING`,
+			apikey.HashToken(deviceCode), userCode, client, runnerScope == "choose", now.Add(oauth.DeviceLifetime), now.Add(oauth.DevicePollInterval), int(oauth.DevicePollInterval/time.Second), runnerScope == "choose" && form.Get(oauth.RunnerNameEditParameter) == "true", runnerIsolationTier, runnerIsolationNote)
 		if err != nil {
 			return oauthError(c, http.StatusServiceUnavailable, "server_error")
 		}
@@ -229,9 +237,9 @@ func (s *Service) oauthDeviceCodeEntry(c echo.Context) error {
 
 func (s *Service) pendingOAuthDevice(ctx context.Context, hash string) (oauthRequest, error) {
 	request := oauthRequest{DeviceHash: hash, Resource: s.config.PublicURL + "/cli"}
-	err := s.auth.store.reader.QueryRowContext(ctx, `SELECT client_id,runner_choice,expires_at,runner_name_edit FROM platform.oauth_device_requests
+	err := s.auth.store.reader.QueryRowContext(ctx, `SELECT client_id,runner_choice,expires_at,runner_name_edit,runner_isolation_tier,runner_isolation_note FROM platform.oauth_device_requests
 		WHERE device_hash=$1 AND expires_at>$2 AND grant_id IS NULL AND NOT denied`, hash, s.config.Now()).
-		Scan(&request.Client, &request.RunnerChoice, &request.ExpiresAt, &request.RunnerNameEdit)
+		Scan(&request.Client, &request.RunnerChoice, &request.ExpiresAt, &request.RunnerNameEdit, &request.RunnerIsolationTier, &request.RunnerIsolationNote)
 	if err != nil {
 		return request, err
 	}

@@ -17,9 +17,11 @@ type HostedPageData struct {
 	OAuthRunnerNameError string
 	OAuthRunnerNameLimit int
 	OAuthRunnerNameEdit  bool
-	OAuthRunnerScope     string
-	OAuthScopeRetry      bool
-	OAuthRunnerProjects  []string
+	OAuthRunnerScope         string
+	OAuthScopeRetry          bool
+	OAuthRunnerProjects      []string
+	OAuthRunnerIsolationTier string
+	OAuthRunnerIsolationNote string
 	FreeSlotUsed         bool
 	CreationKey          string
 	Provisioning         HostedProvisioning

@@ -3735,24 +3735,27 @@ type PlatformOauthDeviceRequest struct {
 	GrantID             *string
 	ConsumedAt          *time.Time
 	RunnerNameEdit      bool
+	RunnerIsolationTier string
+	RunnerIsolationNote string
 }
 
 type PlatformOauthGrant struct {
-	ID               string
-	ClientID         string
-	OwnerSubject     string
-	OwnerEmail       string
-	OrganizationID   string
-	Permission       string
-	Resource         string
-	CreatedAt        time.Time
-	LastUsedAt       *time.Time
-	RevokedAt        *time.Time
-	AccessHash       *string
-	AccessExpiresAt  *time.Time
-	RunnerScope      string
-	RunnerProjectIds []string
-	RunnerName       *string
+	ID                  string
+	ClientID            string
+	OwnerSubject        string
+	OwnerEmail          string
+	OrganizationID      string
+	Permission          string
+	Resource            string
+	CreatedAt           time.Time
+	LastUsedAt          *time.Time
+	RevokedAt           *time.Time
+	AccessHash          *string
+	AccessExpiresAt     *time.Time
+	RunnerScope         string
+	RunnerProjectIds    []string
+	RunnerName          *string
+	RunnerIsolationTier string
 }
 
 type PlatformOauthRefreshToken struct {

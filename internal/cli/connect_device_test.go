@@ -68,7 +68,7 @@ func TestConnectDevicePollCancellation(t *testing.T) {
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					_, err = connectOAuthDeviceLogin(ctx, client, baseURL, "example-host", time.Now, func(delay time.Duration) *time.Timer {
+					_, err = connectOAuthDeviceLogin(ctx, client, baseURL, "example-host", "sandbox", "", time.Now, func(delay time.Duration) *time.Timer {
 						timer = time.NewTimer(delay)
 						return timer
 					}, func(int64) int64 { return 0 }, io.Discard)
@@ -125,6 +125,8 @@ func TestConnectRemoteSignIn(t *testing.T) {
 		wantLifetime string
 		wantError    string
 		approvedName string
+		approvedTier string
+		wantTier     string
 	}{
 		{name: "remote flag", remote: true, approvedName: "Build host", polls: []string{"authorization_pending", "slow_down", ""}, delays: []time.Duration{5*time.Second + 1, 6 * time.Second, 10*time.Second + 1}, wantLifetime: "10 minutes"},
 		{name: "SSH answer yes", ssh: true, interactive: true, answer: "yes\n", polls: []string{""}, delays: []time.Duration{5*time.Second + 1}, wantLifetime: "10 minutes"},
@@ -147,6 +149,11 @@ func TestConnectRemoteSignIn(t *testing.T) {
 		{name: "nonpositive lifetime", remote: true, editDevice: func(d *oauth.DeviceAuthorization) {
 			d.ExpiresIn = 0
 		}, wantError: "invalid device sign-in response from Detent Cloud"},
+		{
+			name: "remote browser approves native-trusted without CLI flag", remote: true,
+			polls: []string{""}, delays: []time.Duration{5*time.Second + 1}, wantLifetime: "10 minutes",
+			approvedTier: "native-trusted", wantTier: "native-trusted",
+		},
 		{name: "lifetime beyond maximum", remote: true, editDevice: func(d *oauth.DeviceAuthorization) {
 			d.ExpiresIn = 1801
 		}, wantError: "invalid device sign-in response from Detent Cloud"},
@@ -189,7 +196,8 @@ func TestConnectRemoteSignIn(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(oauth.Client{ID: "example-client"})
 				case "/oauth/device_authorization":
 					if r.Method != http.MethodPost || r.FormValue("client_id") != "example-client" || r.FormValue("resource") != baseURL+"/cli" ||
-						r.FormValue("scope") != oauth.ScopeCLI || r.FormValue("runner_scope") != "choose" || r.FormValue("runner_name_edit") != "true" {
+						r.FormValue("scope") != oauth.ScopeCLI || r.FormValue("runner_scope") != "choose" || r.FormValue("runner_name_edit") != "true" ||
+						r.FormValue(oauth.RunnerIsolationTierParameter) != "sandbox" {
 						t.Error("device start did not request a CLI runner grant")
 					}
 					_ = json.NewEncoder(w).Encode(struct {
@@ -211,7 +219,7 @@ func TestConnectRemoteSignIn(t *testing.T) {
 					pollCount++
 					switch answer {
 					case "":
-						_ = json.NewEncoder(w).Encode(oauth.TokenResponse{AccessToken: "example-token", OrganizationID: "org_example", RunnerScope: "projects", RunnerProjectIDs: []string{"prj_example"}, RunnerName: test.approvedName})
+						_ = json.NewEncoder(w).Encode(oauth.TokenResponse{AccessToken: "example-token", OrganizationID: "org_example", RunnerScope: "projects", RunnerProjectIDs: []string{"prj_example"}, RunnerName: test.approvedName, RunnerIsolationTier: test.approvedTier})
 					case "timeout":
 						return nil, os.ErrDeadlineExceeded
 					default:
@@ -267,13 +275,20 @@ func TestConnectRemoteSignIn(t *testing.T) {
 					if input.name != wantName {
 						t.Errorf("registered name = %q, want %q", input.name, wantName)
 					}
+					wantTier := firstNonBlankString(test.wantTier, "sandbox")
+					if input.isolationTier != wantTier {
+						t.Errorf("registered isolationTier = %q, want %q", input.isolationTier, wantTier)
+					}
 					return nil
 				},
 			})
 			cmd.SetIn(strings.NewReader(test.answer))
 			cmd.SetOut(io.Discard)
 			cmd.SetErr(&stderr)
-			args := []string{"--url", baseURL, "--no-project", "--isolation-tier", "sandbox"}
+			args := []string{"--url", baseURL, "--no-project"}
+			if test.approvedTier == "" {
+				args = append(args, "--isolation-tier", "sandbox")
+			}
 			if test.remote {
 				args = append(args, "--remote")
 			}

@@ -95,52 +95,66 @@ func TestHostedOAuthConsent(t *testing.T) {
 	const terminalWarning = "Approve only if you started this from a terminal."
 	const connectionWarning = "Approve only if you started this connection."
 	for _, test := range []struct {
-		name         string
-		cli          bool
-		runner       bool
-		editable     bool
-		organization string
-		path         string
-		want         []string
-		omit         []string
+		name          string
+		cli           bool
+		runner        bool
+		editable      bool
+		organization  string
+		path          string
+		isolationTier string
+		isolationNote string
+		want          []string
+		omit          []string
 	}{
 		{
-			name: "runner approval", cli: true, runner: true, editable: true, organization: "org_example",
+			name: "runner approval", cli: true, runner: true, editable: true, organization: "org_example", isolationTier: "sandbox",
 			want: []string{
 				"Approve this computer", "is asking to join your workspace as a runner.", `<label for="runner-name">Name</label>`,
 				"<dt>Signed in as</dt>", "<dt>Workspace</dt>", ">Change</a>", `class="entry-projects"`,
 				`name="runner_scope" value="organization" checked`, `name="runner_scope" value="projects"`,
-				`name="project" value="prj_example"`, ">Approve</button>", "cancel and run <code>detent connect --remote</code>",
-				`</fieldset><p class="entry-footnote">This connection can read and act with your current role and project permissions in this workspace. The CLI can also create and link projects if your role allows it. You can revoke access at any time.</p>`,
+				`name="project" value="prj_example"`,
+				`<legend>Agent access</legend>`, `name="runner_isolation_tier" value="sandbox" checked`, `name="runner_isolation_tier" value="native-trusted"`,
+				">Approve</button>", "cancel and run <code>detent connect --remote</code>",
+				`<p class="entry-footnote">This connection can read and act with your current role and project permissions in this workspace. The CLI can also create and link projects if your role allows it. You can revoke access at any time.</p>`,
 				terminalWarning, `name="runner_name" type="text" value="Build host" maxlength="200" required`,
 				"Shown in Detent for this computer. You can change it later.",
 			},
 			omit: []string{connectionWarning},
 		},
 		{
-			name: "device runner approval", cli: true, runner: true, editable: true, organization: "org_example", path: "/oauth/device/consent/example-request",
-			want: []string{terminalWarning, `name="runner_name" type="text" value="Build host" maxlength="200" required`},
+			name: "runner approval native-trusted with note", cli: true, runner: true, editable: true, organization: "org_example",
+			isolationTier: "native-trusted", isolationNote: "Antigravity (agy) was detected on this computer and requires Full access (native-trusted).",
+			want: []string{
+				`<legend>Agent access</legend>`,
+				`Antigravity (agy) was detected on this computer and requires Full access (native-trusted).`,
+				`name="runner_isolation_tier" value="native-trusted" checked`,
+			},
+			omit: []string{`name="runner_isolation_tier" value="sandbox" checked`, connectionWarning},
+		},
+		{
+			name: "device runner approval", cli: true, runner: true, editable: true, organization: "org_example", path: "/oauth/device/consent/example-request", isolationTier: "sandbox",
+			want: []string{terminalWarning, `name="runner_name" type="text" value="Build host" maxlength="200" required`, `name="runner_isolation_tier" value="sandbox" checked`},
 			omit: []string{connectionWarning, "After approval your browser returns to"},
 		},
 		{
 			name: "older runner approval", cli: true, runner: true, organization: "org_example",
 			want: []string{"<dt>Computer</dt><dd>Example Computer</dd>"},
-			omit: []string{`name="runner_name"`},
+			omit: []string{`name="runner_name"`, `name="runner_isolation_tier"`},
 		},
 		{
 			name: "runner workspace choice", cli: true, runner: true,
 			want: []string{`href="/oauth/consent/example-request?organization=org_example"`, ">Example Workspace</a>"},
-			omit: []string{`name="decision" value="allow"`},
+			omit: []string{`name="decision" value="allow"`, `name="runner_isolation_tier"`},
 		},
 		{
 			name: "device approval without runner scope", cli: true, path: "/oauth/device/consent/example-request",
 			want: []string{terminalWarning},
-			omit: []string{connectionWarning, "After approval your browser returns to", `name="runner_name"`},
+			omit: []string{connectionWarning, "After approval your browser returns to", `name="runner_name"`, `name="runner_isolation_tier"`},
 		},
 		{
 			name: "assistant approval",
 			want: []string{"Connect assistant", `class="entry-option"`, `name="organization" value="org_example"`, ">Connect</button>", connectionWarning},
-			omit: []string{`name="runner_scope"`, "detent connect --remote", terminalWarning},
+			omit: []string{`name="runner_scope"`, `name="runner_isolation_tier"`, "detent connect --remote", terminalWarning},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -151,7 +165,7 @@ func TestHostedOAuthConsent(t *testing.T) {
 			data := HostedPageData{
 				Mode: "oauth", Title: "Connect assistant", Email: "person@example.test", CSRF: "csrf-example",
 				OAuthClient: "Example Computer", OAuthConsentPath: path, OAuthCLI: test.cli, OAuthRunner: test.runner,
-				OAuthRunnerName: "Build host", OAuthRunnerNameLimit: 200, OAuthRunnerNameEdit: test.editable, OAuthRedirect: redirect, OrganizationID: test.organization, OrganizationName: "Example Workspace",
+				OAuthRunnerName: "Build host", OAuthRunnerNameLimit: 200, OAuthRunnerNameEdit: test.editable, OAuthRunnerIsolationTier: test.isolationTier, OAuthRunnerIsolationNote: test.isolationNote, OAuthRedirect: redirect, OrganizationID: test.organization, OrganizationName: "Example Workspace",
 				Organizations: []HostedOrganizationChoice{{ID: "org_example", Name: "Example Workspace"}, {ID: "org_other", Name: "Other Workspace"}},
 				Projects:      []HostedProjectChoice{{ID: "prj_example", Name: "example-project"}},
 			}
