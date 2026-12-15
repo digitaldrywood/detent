@@ -13,9 +13,8 @@ import (
 )
 
 const (
-	defaultMaxScanTokenSize    = 10 * 1024 * 1024
-	defaultStderrTailBytes     = 64 * 1024
-	defaultVerifyResumeTimeout = 15 * time.Second
+	defaultMaxScanTokenSize = 10 * 1024 * 1024
+	defaultStderrTailBytes  = 64 * 1024
 )
 
 type resumeUnavailableError struct{}
@@ -56,6 +55,7 @@ type Options struct {
 	ExtraArgs               []string
 	TurnTimeout             time.Duration
 	StallTimeout            time.Duration
+	TimeoutContext          func(context.Context, time.Duration, error) (context.Context, context.CancelFunc)
 	MaxScanTokenSize        int
 	StderrTailBytes         int
 	ConfigDir               string

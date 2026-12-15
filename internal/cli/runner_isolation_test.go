@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/claudecode"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/isolation"
@@ -91,6 +94,23 @@ func TestProbeBackendRejectsUnsupportedCommand(t *testing.T) {
 	backend := workflowconfig.AgentBackend{Kind: workflowconfig.AgentBackendCodex, Command: "codex app-server --dangerously-bypass-approvals-and-sandbox"}
 	if err := probeBackendIsolation(t.Context(), backend, isolation.Policy{Tier: isolation.Sandbox}); err == nil {
 		t.Fatal("unsafe command advertised sandbox")
+	}
+}
+
+func TestProbeBackendIsolationCallerDeadlineExpiryReportsIncompleteProbe(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	backend := workflowconfig.AgentBackend{
+		Kind:    workflowconfig.AgentBackendClaudeCode,
+		Command: "sh -c 'sleep 30 & wait'",
+	}
+	err := probeBackendIsolation(ctx, backend, isolation.Policy{Tier: isolation.NativeTrusted})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("probeBackendIsolation() error = %v, want context.DeadlineExceeded", err)
+	}
+	problem := backendReadinessProblem("example-project/claude", backend.Kind, isolation.NativeTrusted, "linux", err)
+	if problem.Code != "backend_probe_failed" {
+		t.Fatalf("problem.Code = %q, want backend_probe_failed", problem.Code)
 	}
 }
 
@@ -244,5 +264,41 @@ func TestAllowsNativeTrustedRemoteChecks(t *testing.T) {
 				t.Fatalf("allowsNativeTrustedRemoteChecks() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestClaudeMismatchVerifySandboxCommandClassifiesAsTierUnavailable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires Unix")
+	}
+	t.Parallel()
+	settings, err := claudecode.IsolationSettings(isolation.Policy{
+		Tier:          isolation.Sandbox,
+		WritableRoots: []string{t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("claudecode.IsolationSettings() error = %v", err)
+	}
+	script := `
+IFS= read -r _
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"initialize","response":{}}}'
+IFS= read -r _
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"get_settings","response":{"effective":{"sandbox":{"enabled":false}}}}}'
+sleep 30
+`
+	cmd := exec.CommandContext(t.Context(), "sh", "-c", script)
+	verifyErr := claudecode.VerifySandboxCommand(t.Context(), cmd, settings)
+	if verifyErr == nil {
+		t.Fatal("VerifySandboxCommand() error = nil, want definitive settings mismatch")
+	}
+	if !strings.Contains(verifyErr.Error(), "claude effective settings do not enforce runner isolation") {
+		t.Fatalf("VerifySandboxCommand() error = %v, want settings mismatch", verifyErr)
+	}
+	problem := backendReadinessProblem("example-project/claude", workflowconfig.AgentBackendClaudeCode, isolation.Sandbox, runtime.GOOS, &backendCheckError{
+		Check: "claude --print",
+		Err:   verifyErr,
+	})
+	if problem.Code != "tier_unavailable" {
+		t.Fatalf("backendReadinessProblem().Code = %q (problem=%+v), want tier_unavailable", problem.Code, problem)
 	}
 }

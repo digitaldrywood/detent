@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
@@ -102,6 +103,10 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 	baseModel := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, RoleReview, selection))
 	agentSel := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: agentselect.SelectionRequest{Issue: req.Issue}, Process: processReq, BaseModel: baseModel, Role: RoleReview, Config: workflow.Config, BackendConfig: backendCfg, Backend: backend})
 	if agentSel.Err != nil {
+		classified := classifyAgentCapacityError(backend, selection, backendCfg, agentidentity.Identity{}, agentSel.Err, nil, r.now())
+		if isClassifiedStartupFailure(classified) {
+			return AgentToolResult{}, classified
+		}
 		return AgentToolResult{Content: fmt.Sprintf("resolve review model: %v", agentSel.Err), Success: false}, nil
 	}
 	model := agentselect.EffectiveModel("", agentSel.Model, baseModel)
@@ -150,6 +155,10 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 		MaxDuration:     reviewTimeout,
 	}, req.Execution, backendCfg.Kind, requestReviewMaxDiffBytes, nil)
 	if err != nil {
+		classified := classifyAgentCapacityError(backend, selection, backendCfg, agentidentity.Identity{}, err, nil, r.now())
+		if isClassifiedStartupFailure(classified) {
+			return AgentToolResult{}, classified
+		}
 		return AgentToolResult{Content: fmt.Sprintf("review turn failed (%s/%s): %v", backendCfg.Kind, model, err), Success: false}, nil
 	}
 	encoded, err := json.Marshal(requestReviewResponse{

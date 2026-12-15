@@ -24,9 +24,11 @@ func TestClassifyAgentCapacityErrorSkipsLocalProviders(t *testing.T) {
 		provider  string
 		want      bool
 		errorType backendcapacity.ErrorType
+		kind      string
 	}{
 		{name: "hosted provider outage", provider: "openai", want: true, errorType: backendcapacity.ErrorTypeProviderOutage},
 		{name: "local ollama provider", provider: "local_ollama", errorType: backendcapacity.ErrorTypeProviderOutage},
+		{name: "local ollama startup timeout", provider: "local_ollama", want: true, errorType: backendcapacity.ErrorTypeTransientOverload, kind: backendcapacity.StartupTimeoutKind},
 		{name: "quota response is not a capacity constraint", provider: "openai", errorType: backendcapacity.ErrorTypeUsageLimit},
 	}
 
@@ -35,7 +37,7 @@ func TestClassifyAgentCapacityErrorSkipsLocalProviders(t *testing.T) {
 			t.Parallel()
 
 			err := classifyAgentCapacityError(
-				capacityClassifierBackend{errorType: tt.errorType},
+				capacityClassifierBackend{errorType: tt.errorType, kind: tt.kind},
 				agentselect.RouteSelection{BackendID: "codex"},
 				config.AgentBackend{ID: "codex", Kind: config.AgentBackendCodex, Provider: tt.provider},
 				agentidentity.Identity{},
@@ -111,6 +113,7 @@ func TestClassifyAgentCapacityErrorIgnoresProviderUsage(t *testing.T) {
 
 type capacityClassifierBackend struct {
 	errorType backendcapacity.ErrorType
+	kind      string
 }
 
 func (capacityClassifierBackend) RunTurn(context.Context, AgentTurnRequest, AgentUpdateHandler) (AgentTurnResult, error) {
@@ -118,7 +121,7 @@ func (capacityClassifierBackend) RunTurn(context.Context, AgentTurnRequest, Agen
 }
 
 func (b capacityClassifierBackend) ClassifyCapacityError(error, *telemetry.RateLimits, time.Time) (backendcapacity.Details, bool) {
-	return backendcapacity.Details{Type: b.errorType}, true
+	return backendcapacity.Details{Type: b.errorType, Kind: b.kind}, true
 }
 
 type capacityStatusBackend struct {

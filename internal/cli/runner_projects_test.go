@@ -593,6 +593,11 @@ func TestRunnerProjectsKeepAssignedProjectThroughHubOutage(t *testing.T) {
 						if _, renewErr := scheduler.RenewClaim(t.Context(), "wi_example", time.Now()); renewErr != nil {
 							t.Fatalf("claim renewal after configuration read: %v", renewErr)
 						}
+						if !test.configurationCanceled {
+							if err := scheduler.Heartbeat(t.Context()); !errors.Is(err, hubclient.ErrUnavailable) {
+								t.Fatalf("heartbeat after preparation outage: %v", err)
+							}
+						}
 					}
 					if err := scheduler.ReleaseClaim(t.Context(), "wi_example", "unused claim"); err != nil {
 						t.Fatal(err)

@@ -11,8 +11,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (e *nativeExecution) validateProviderStart(identity tracker.NativeExecutionIdentity) error {
-	err := provider.ValidateStart(e.ProviderCapacity(), identity, e.scheduler.providerReports, e.unavailable)
+func (e *nativeExecution) validateProviderStart(ctx context.Context, identity tracker.NativeExecutionIdentity) error {
+	err := provider.ValidateStart(ctx, e.ProviderCapacity(), identity, e.scheduler.providerReports, e.unavailable)
 	if err != nil {
 		now := e.scheduler.now().UTC()
 		e.recordPreProviderRefusal(err)
@@ -65,7 +65,7 @@ func (e *nativeExecution) SetPhaseProvider(ctx context.Context, requirement prov
 	if active := e.ProviderCapacity(); active != nil {
 		expected = active.Requirement
 		if expected.Role == requirement.Role && expected.Backend == requirement.Backend {
-			return e.validateProviderStart(identity)
+			return e.validateProviderStart(ctx, identity)
 		}
 	}
 	if err := e.flushObservations(ctx); err != nil {
@@ -95,5 +95,5 @@ func (e *nativeExecution) SetPhaseProvider(ctx context.Context, requirement prov
 		e.phaseCapacityProbe.Store(nil)
 	}
 	e.phaseCapacityProbeSet.Store(true)
-	return e.validateProviderStart(identity)
+	return e.validateProviderStart(ctx, identity)
 }

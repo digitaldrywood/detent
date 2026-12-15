@@ -195,7 +195,7 @@ func TestProviderDiscoveryKeepsSnapshotWhenLocalFileBecomesFIFO(t *testing.T) {
 			source := runnerProviderReportsWithProbes(ctx, configuration, "example", time.Now, providerReportProbes{
 				configs: snapshot.Load, models: cachedProviderModels(usage),
 			}, usage)
-			if reports, err := source(); err != nil || len(reports) != 1 || reports[0].Backend != "example-agent" {
+			if reports, err := source(t.Context()); err != nil || len(reports) != 1 || reports[0].Backend != "example-agent" {
 				t.Fatalf("heartbeat after failed discovery = (%+v, %v), want the prior backend", reports, err)
 			}
 			if strings.Count(log.String(), "provider workflow discovery failed") != 1 {
@@ -500,7 +500,7 @@ func TestProviderCapacityFileFIFOStalledOverridePreservesHeartbeatAndShutdown(t 
 		source := runnerProviderReportsWithProbes(ctx, configuration, "example-runner", func() time.Time { return now }, providerReportProbes{
 			configs: snapshot.Load, models: cachedProviderModels(usage),
 		}, usage)
-		reports, err := source()
+		reports, err := source(t.Context())
 		if err != nil {
 			t.Fatalf("heartbeat with stalled initial override error = %v, want nil", err)
 		}
@@ -566,7 +566,7 @@ func TestProviderCapacityFileFIFOStalledOverridePreservesHeartbeatAndShutdown(t 
 		source := runnerProviderReportsWithProbes(ctx, configuration, "example-runner", func() time.Time { return now }, providerReportProbes{
 			configs: snapshot.Load, models: cachedProviderModels(usage),
 		}, usage)
-		if reports, err := source(); err != nil || len(reports) != 1 || reports[0].Backend != "codex" || reports[0].Availability != "available" {
+		if reports, err := source(t.Context()); err != nil || len(reports) != 1 || reports[0].Backend != "codex" || reports[0].Availability != "available" {
 			t.Fatalf("initial heartbeat = (%+v, %v), want valid override report", reports, err)
 		}
 
@@ -576,7 +576,7 @@ func TestProviderCapacityFileFIFOStalledOverridePreservesHeartbeatAndShutdown(t 
 		refresh <- time.Time{}
 		<-roundDone
 
-		if reports, err := source(); err != nil || len(reports) != 1 || reports[0].Backend != "codex" || reports[0].Availability != "available" {
+		if reports, err := source(t.Context()); err != nil || len(reports) != 1 || reports[0].Backend != "codex" || reports[0].Availability != "available" {
 			t.Fatalf("heartbeat after override became fifo = (%+v, %v), want prior valid report", reports, err)
 		}
 		if strings.Count(log.String(), "provider capacity file load failed") != 1 {

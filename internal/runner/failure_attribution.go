@@ -36,6 +36,9 @@ func FailureDecision(err error) (tracker.FailureAttribution, bool) {
 	if errors.Is(err, ErrSessionMemoryCeilingExceeded) || errors.Is(err, ErrSessionDurationExceeded) {
 		return *certainFailureDecision(err), true
 	}
+	if isClassifiedStartupFailure(err) {
+		return tracker.FailureAttribution{Outcome: "instance", Reason: "backend startup or service unavailable"}, true
+	}
 	if decision := infrastructureFailureDecision(err); decision != nil {
 		return *decision, true
 	}

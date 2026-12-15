@@ -69,9 +69,11 @@ func (s *runnerRun) runTriage(ctx context.Context) (result RunResult, err error)
 	if err != nil {
 		return result, err
 	}
-	resolved := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: req.selectionRequest(), Process: process, BaseModel: model, Role: role, Config: workflow.Config, BackendConfig: backendConfig, Backend: backend, CacheAttempt: true})
+	preflightCtx, cancelPreflight := r.providerPreflightContext(ctx, workflow.Config)
+	defer cancelPreflight()
+	resolved := agentselect.Resolve(preflightCtx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: req.selectionRequest(), Process: process, BaseModel: model, Role: role, Config: workflow.Config, BackendConfig: backendConfig, Backend: backend, CacheAttempt: true})
 	if err := r.agentPreflightError(resolved.Err, cleanup()); err != nil {
-		return result, err
+		return result, classifyAgentCapacityError(backend, selection, backendConfig, agentidentity.Identity{}, err, nil, startedAt)
 	}
 	model = agentselect.EffectiveModel("", resolved.Model, agentselect.DefaultModelForSelection(s.agentRuntime.router, role, selection))
 	provider, tier, effort := agentselect.AgentTurnIdentityOptions(backendConfig)

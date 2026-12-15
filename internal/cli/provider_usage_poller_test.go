@@ -198,7 +198,7 @@ func TestProviderUsagePoller(t *testing.T) {
 				},
 			}, usage)
 
-			reports, err := source()
+			reports, err := source(t.Context())
 			if err != nil || len(reports) != 5 {
 				t.Fatalf("startup reports = (%+v, %v), want 5 reports", reports, err)
 			}
@@ -238,7 +238,7 @@ func TestProviderUsagePoller(t *testing.T) {
 					Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &activePct, ObservedAt: &activeAt},
 				},
 			})
-			reports, err = source()
+			reports, err = source(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -257,7 +257,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			if piSnap := usage.Snapshot("pi"); piSnap.Availability != "unknown" || !piSnap.StatusObservedAt.After(piStartupObservedAt) {
 				t.Fatalf("pi hourly snapshot = %+v, want refreshed unknown observation after %v", piSnap, piStartupObservedAt)
 			}
-			reports, err = source()
+			reports, err = source(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -449,7 +449,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			}, usage)
 
 			synctest.Wait()
-			reports, err := source()
+			reports, err := source(t.Context())
 			if err != nil {
 				t.Fatalf("startup source() err = %v", err)
 			}
@@ -462,7 +462,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			synctest.Wait()
 
 			// While the poll is hanging, heartbeat source() must remain immediately responsive and keep prior valid state.
-			reports, err = source()
+			reports, err = source(t.Context())
 			if err != nil {
 				t.Fatalf("during-timeout source() err = %v", err)
 			}
@@ -473,7 +473,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			// Let the 5s timeout fire.
 			time.Sleep(5 * time.Second)
 			synctest.Wait()
-			reports, err = source()
+			reports, err = source(t.Context())
 			if err != nil {
 				t.Fatalf("post-timeout source() err = %v", err)
 			}
@@ -491,7 +491,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			// Advance past providerAvailabilityMaxAge (2h) with another failing poll; stale status falls back to unknown.
 			time.Sleep(time.Hour + 5*time.Second)
 			synctest.Wait()
-			reports, err = source()
+			reports, err = source(t.Context())
 			if err != nil {
 				t.Fatalf("stale source() err = %v", err)
 			}
@@ -562,7 +562,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			source := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "example-runner", time.Now, providerReportProbes{
 				models: cachedProviderModels(usage),
 			}, usage)
-			reports, err := source()
+			reports, err := source(t.Context())
 			if !errors.Is(err, providercapacity.ErrCatalogUnavailable) || len(reports) != 0 {
 				t.Fatalf("source() after ListModels ResponseError = (%+v, %v), want ErrCatalogUnavailable with no reports", reports, err)
 			}
@@ -654,7 +654,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			<-catalogStarted
 			// While ListModels is blocked (pending first discovery), heartbeat report generation must return
 			// immediately without blocking and must NOT advertise unverified configured routes or provider_default.
-			reports, err := source()
+			reports, err := source(t.Context())
 			if !errors.Is(err, providercapacity.ErrCatalogUnavailable) || len(reports) != 0 {
 				t.Fatalf("while catalog probe held open, source() = (%+v, %v), want ErrCatalogUnavailable with no reports", reports, err)
 			}
@@ -664,7 +664,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			// while retaining the valid 18% idle capacity observation for when discovery recovers.
 			close(releaseCatalog)
 			synctest.Wait()
-			reports, err = source()
+			reports, err = source(t.Context())
 			if !errors.Is(err, providercapacity.ErrCatalogUnavailable) || len(reports) != 0 {
 				t.Fatalf("after failed catalog probe with valid capacity, source() = (%+v, %v), want ErrCatalogUnavailable with no reports", reports, err)
 			}
@@ -677,7 +677,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			failCatalog.Store(false)
 			time.Sleep(time.Hour)
 			synctest.Wait()
-			reports, err = source()
+			reports, err = source(t.Context())
 			if err != nil || len(reports) != 1 {
 				t.Fatalf("after recovered catalog probe, source() = (%+v, %v)", reports, err)
 			}
@@ -772,7 +772,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			source := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "example-runner", time.Now, providerReportProbes{
 				models: cachedProviderModels(usage),
 			}, usage)
-			reports, err := source()
+			reports, err := source(t.Context())
 			if err != nil || len(reports) != 2 {
 				t.Fatalf("source() = (%+v, %v), want 2 merged backend reports", reports, err)
 			}
@@ -829,7 +829,7 @@ func TestProviderUsagePoller(t *testing.T) {
 					},
 				},
 			})
-			reports, err = source()
+			reports, err = source(t.Context())
 			if err != nil {
 				t.Fatalf("source() after active turn = %v", err)
 			}
@@ -842,7 +842,7 @@ func TestProviderUsagePoller(t *testing.T) {
 				t.Fatalf("shared-usage report after identity A turn = %+v, want provider-a / acct-a@example.com / 95%%", updatedReport)
 			}
 
-			err = hubprovider.ValidateStart(reservation, tracker.NativeExecutionIdentity{Role: "code", Backend: "shared-usage", Model: "provider_default"}, source, func(err error) error { return err })
+			err = hubprovider.ValidateStart(t.Context(), reservation, tracker.NativeExecutionIdentity{Role: "code", Backend: "shared-usage", Model: "provider_default"}, source, func(err error) error { return err })
 			if err != nil {
 				t.Fatalf("usage update invalidated existing reservation: %v", err)
 			}
@@ -910,7 +910,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			boundarySource := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return boundaryCfg }, "example-runner", time.Now, providerReportProbes{
 				models: cachedProviderModels(boundaryUsage),
 			}, boundaryUsage)
-			boundaryReports, err := boundarySource()
+			boundaryReports, err := boundarySource(t.Context())
 			if err != nil {
 				t.Fatalf("boundary source() error = %v", err)
 			}
@@ -1013,7 +1013,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			source := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "example-runner", time.Now, providerReportProbes{
 				models: cachedProviderModels(usage),
 			}, usage)
-			reports, err := source()
+			reports, err := source(t.Context())
 			if err != nil || len(reports) != 2 {
 				t.Fatalf("after oversized catalog with prior valid catalog, source() = (%+v, %v), want 2 valid reports", reports, err)
 			}
@@ -1076,7 +1076,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			source2 := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "example-runner", time.Now, providerReportProbes{
 				models: cachedProviderModels(usage2),
 			}, usage2)
-			reports2, err := source2()
+			reports2, err := source2(t.Context())
 			var partial *providercapacity.PartialCatalogError
 			if !errors.As(err, &partial) || !errors.Is(err, providercapacity.ErrCatalogUnavailable) || len(reports2) != 1 {
 				t.Fatalf("with one oversized backend and one healthy peer, source() = (%+v, %v), want 1 healthy peer report with PartialCatalogError", reports2, err)
@@ -1131,7 +1131,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			source3 := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "example-runner", time.Now, providerReportProbes{
 				models: cachedProviderModels(usage3),
 			}, usage3)
-			initialReports, err := source3()
+			initialReports, err := source3(t.Context())
 			if err != nil || len(initialReports) != 2 {
 				t.Fatalf("before sign-out, source3() = (%+v, %v), want 2 reports", initialReports, err)
 			}
@@ -1140,7 +1140,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			time.Sleep(time.Hour)
 			synctest.Wait()
 
-			peerReports, err := source3()
+			peerReports, err := source3(t.Context())
 			var partial3 *providercapacity.PartialCatalogError
 			if !errors.As(err, &partial3) || !errors.Is(err, providercapacity.ErrCatalogUnavailable) || !errors.Is(err, runner.ErrSubscriptionAuthRequired) || len(peerReports) != 1 || peerReports[0].Backend != "claude" {
 				t.Fatalf("after codex sign-out with healthy peer, source3() = (%+v, %v), want only claude with PartialCatalogError wrapping ErrSubscriptionAuthRequired", peerReports, err)
@@ -1159,7 +1159,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			soleSource := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return soleCfg }, "example-runner", time.Now, providerReportProbes{
 				models: cachedProviderModels(usage3),
 			}, usage3)
-			soleReports, soleErr := soleSource()
+			soleReports, soleErr := soleSource(t.Context())
 			if len(soleReports) != 0 || !errors.Is(soleErr, providercapacity.ErrCatalogUnavailable) || !errors.Is(soleErr, runner.ErrSubscriptionAuthRequired) {
 				t.Fatalf("sole backend after sign-out = (%+v, %v), want ErrCatalogUnavailable wrapping ErrSubscriptionAuthRequired", soleReports, soleErr)
 			}
@@ -1256,7 +1256,7 @@ func TestProviderUsagePoller(t *testing.T) {
 				models:  cachedProviderModels(usage),
 			}, usage)
 
-			initialReports, err := source()
+			initialReports, err := source(t.Context())
 			if err != nil {
 				t.Fatalf("initial heartbeat error = %v", err)
 			}
@@ -1277,7 +1277,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			time.Sleep(defaultProviderCapacityFileInterval)
 			synctest.Wait()
 
-			updatedReports, err := source()
+			updatedReports, err := source(t.Context())
 			if err != nil {
 				t.Fatalf("updated heartbeat error = %v", err)
 			}
@@ -1297,7 +1297,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			time.Sleep(defaultProviderCapacityFileInterval)
 			synctest.Wait()
 
-			pastMaxAgeReports, err := source()
+			pastMaxAgeReports, err := source(t.Context())
 			if err != nil {
 				t.Fatalf("post-MaxAge heartbeat error = %v", err)
 			}
@@ -1431,7 +1431,7 @@ func TestProviderUsagePoller(t *testing.T) {
 				models:  cachedProviderModels(usage),
 			}, usage)
 
-			initialReports, err := source()
+			initialReports, err := source(t.Context())
 			if err != nil {
 				t.Fatalf("initial heartbeat error = %v", err)
 			}
@@ -1459,7 +1459,7 @@ func TestProviderUsagePoller(t *testing.T) {
 			time.Sleep(defaultProviderCapacityFileInterval)
 			synctest.Wait()
 
-			updatedReports, err := source()
+			updatedReports, err := source(t.Context())
 			if err != nil {
 				t.Fatalf("updated heartbeat error = %v", err)
 			}
@@ -1550,7 +1550,7 @@ func TestProviderDiscoverySnapshotRefresh(t *testing.T) {
 			p.pollOnce(ctx)
 		}()
 		<-discoveryStarted
-		if got, err := reports(); len(got) != 0 || !errors.Is(err, providercapacity.ErrCatalogUnavailable) {
+		if got, err := reports(t.Context()); len(got) != 0 || !errors.Is(err, providercapacity.ErrCatalogUnavailable) {
 			t.Fatalf("reports during cold discovery = (%+v, %v), want ErrCatalogUnavailable with no reports", got, err)
 		}
 		close(resumeDiscovery)
@@ -1558,7 +1558,7 @@ func TestProviderDiscoverySnapshotRefresh(t *testing.T) {
 
 		assertReport := func(want string) {
 			t.Helper()
-			got, err := reports()
+			got, err := reports(t.Context())
 			if err != nil || len(got) != 1 || got[0].Backend != want {
 				t.Fatalf("reports = (%+v, %v), want only %s", got, err, want)
 			}
@@ -2010,7 +2010,7 @@ Work on the issue.
 		models: cachedProviderModels(usage),
 	}, usage)
 
-	reports, err := source()
+	reports, err := source(t.Context())
 	var partial *providercapacity.PartialCatalogError
 	if !errors.As(err, &partial) || !errors.Is(err, providercapacity.ErrCatalogUnavailable) {
 		t.Fatalf("cold catalog source() err = %v, want PartialCatalogError wrapping ErrCatalogUnavailable", err)
@@ -2167,7 +2167,7 @@ Work on the issue.
 	source := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "example-runner", func() time.Time { return now }, providerReportProbes{
 		models: cachedProviderModels(usage),
 	}, usage)
-	reports, err := source()
+	reports, err := source(t.Context())
 	if err != nil || len(reports) != 1 {
 		t.Fatalf("source() = (%+v, %v), want 1 claude report", reports, err)
 	}

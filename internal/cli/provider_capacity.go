@@ -25,7 +25,7 @@ type providerReportProbes struct {
 	onBackends func([]workflowconfig.AgentBackend)
 }
 
-func runnerProviderReports(ctx context.Context, configuration func() globalconfig.Config, account string, now func() time.Time, models func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error), billing func(context.Context, workflowconfig.AgentBackend) (string, error), usage ...*runner.ProviderUsage) func() ([]providercapacity.Report, error) {
+func runnerProviderReports(ctx context.Context, configuration func() globalconfig.Config, account string, now func() time.Time, models func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error), billing func(context.Context, workflowconfig.AgentBackend) (string, error), usage ...*runner.ProviderUsage) func(context.Context) ([]providercapacity.Report, error) {
 	probes := providerReportProbes{models: models}
 	if billing != nil {
 		probes.account = func(ctx context.Context, cfg workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
@@ -36,7 +36,7 @@ func runnerProviderReports(ctx context.Context, configuration func() globalconfi
 	return runnerProviderReportsWithProbes(ctx, configuration, account, now, probes, usage...)
 }
 
-func runnerProviderReportsWithProbes(ctx context.Context, configuration func() globalconfig.Config, account string, now func() time.Time, probes providerReportProbes, usage ...*runner.ProviderUsage) func() ([]providercapacity.Report, error) {
+func runnerProviderReportsWithProbes(setupCtx context.Context, configuration func() globalconfig.Config, account string, now func() time.Time, probes providerReportProbes, usage ...*runner.ProviderUsage) func(context.Context) ([]providercapacity.Report, error) {
 	account = strings.Map(func(r rune) rune {
 		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '.' || r == '-' {
 			return r
@@ -50,13 +50,36 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 	if account == "" {
 		account = "runner"
 	}
-	return func() ([]providercapacity.Report, error) {
+	return func(callCtx context.Context) ([]providercapacity.Report, error) {
+		observeCtx := callCtx
+		if observeCtx == nil {
+			observeCtx = setupCtx
+		}
+		if observeCtx == nil {
+			observeCtx = context.Background()
+		}
+		if setupCtx != nil && observeCtx != setupCtx {
+			var cancel context.CancelCauseFunc
+			observeCtx, cancel = context.WithCancelCause(observeCtx)
+			if setupCtx.Err() != nil {
+				cancel(context.Cause(setupCtx))
+				defer cancel(nil)
+			} else {
+				stop := context.AfterFunc(setupCtx, func() {
+					cancel(context.Cause(setupCtx))
+				})
+				defer func() {
+					stop()
+					cancel(nil)
+				}()
+			}
+		}
 		cfg := configuration()
 		var backends []workflowconfig.AgentBackend
 		var routes []runnerProviderRoute
 		var snapshot *providerConfigurationSnapshot
 		if probes.configs == nil {
-			backends, routes = runnerProviderConfigs(ctx, cfg, probes.workflow)
+			backends, routes = runnerProviderConfigs(observeCtx, cfg, probes.workflow)
 		} else {
 			snapshot = probes.configs()
 			if snapshot == nil {
@@ -108,7 +131,7 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 			if _, declaredInFile := fileBackends[backend.ID]; declaredInFile {
 				continue
 			}
-			catalog, err := probes.models(ctx, backend)
+			catalog, err := probes.models(observeCtx, backend)
 			if err != nil {
 				if idx := slices.IndexFunc(failures, func(existing providercapacity.BackendCatalogFailure) bool { return existing.Backend == backend.ID }); idx >= 0 {
 					failures[idx].Err = errors.Join(failures[idx].Err, err)
@@ -186,7 +209,15 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 			return nil, &providercapacity.PartialCatalogError{Failures: failures}
 		}
 		observedAt := now().UTC()
-		reports = withProviderAccount(ctx, reports, backends, probes.account, usage)
+		var accountFailures []providercapacity.BackendCatalogFailure
+		reports, accountFailures = withProviderAccount(observeCtx, reports, backends, probes.account, usage)
+		for _, failure := range accountFailures {
+			if idx := slices.IndexFunc(failures, func(existing providercapacity.BackendCatalogFailure) bool { return existing.Backend == failure.Backend }); idx >= 0 {
+				failures[idx].Err = errors.Join(failures[idx].Err, failure.Err)
+			} else {
+				failures = append(failures, failure)
+			}
+		}
 		reports = withProviderUsageAt(reports, usage, observedAt)
 		if err := providercapacity.Validate(reports); err != nil {
 			return nil, err
@@ -539,10 +570,11 @@ func runnerProviderAccountInfo(ctx context.Context, cfg workflowconfig.AgentBack
 	return runner.AgentAccountInfo{Billing: "unknown"}, nil
 }
 
-func withProviderAccount(ctx context.Context, reports []providercapacity.Report, backends []workflowconfig.AgentBackend, account func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error), usage []*runner.ProviderUsage) []providercapacity.Report {
+func withProviderAccount(ctx context.Context, reports []providercapacity.Report, backends []workflowconfig.AgentBackend, account func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error), usage []*runner.ProviderUsage) ([]providercapacity.Report, []providercapacity.BackendCatalogFailure) {
 	if account == nil {
-		return reports
+		return reports, nil
 	}
+	var failures []providercapacity.BackendCatalogFailure
 	for i := range reports {
 		reports[i].Billing = "unknown"
 		identity := ""
@@ -557,7 +589,11 @@ func withProviderAccount(ctx context.Context, reports []providercapacity.Report,
 				continue
 			}
 			observed, err := account(ctx, backend)
-			if err == nil {
+			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					failures = append(failures, providercapacity.BackendCatalogFailure{Backend: backend.ID, Err: err})
+				}
+			} else {
 				if providercapacity.ValidBilling(observed.Billing) && observed.Billing != "" {
 					reports[i].Billing = observed.Billing
 				}
@@ -595,5 +631,5 @@ func withProviderAccount(ctx context.Context, reports []providercapacity.Report,
 			usage[0].ObserveBillingForIdentity(reports[i].Backend, identity, reports[i].Billing)
 		}
 	}
-	return reports
+	return reports, failures
 }

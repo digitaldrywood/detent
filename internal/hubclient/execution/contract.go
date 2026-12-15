@@ -60,7 +60,7 @@ type ExecutionHost interface {
 	RemainingExecution(tracker.NativeLease) time.Duration
 	ExecutionAvailability(tracker.NativeLease) time.Time
 	SetExecutionAvailability(tracker.NativeLease, time.Time)
-	ProviderObservations() func() ([]providercapacity.Report, error)
+	ProviderObservations() func(context.Context) ([]providercapacity.Report, error)
 }
 type ExecutionFactory func(ExecutionHost, ExecutionClaim) Execution
 type CompletionRestorer func(ExecutionHost, context.Context, orchestrator.SchedulingRequest, connector.Issue, json.RawMessage) (orchestrator.Claimed, error)

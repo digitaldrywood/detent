@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
+	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/budget"
 	"github.com/digitaldrywood/detent/internal/changerequest"
 	"github.com/digitaldrywood/detent/internal/compute"
@@ -1172,6 +1173,19 @@ func (r *Runner) runAgentTurn(
 			r.logger.Warn("turn observation deferred", "issue_id", runRequest.Issue.ID, "error", err)
 		})
 	}
+	turnCtx, cancelTurn := context.WithCancelCause(turnCtx)
+	defer cancelTurn(nil)
+	toolHandler := runRequest.AgentToolHandler
+	if toolHandler != nil {
+		baseHandler := toolHandler
+		toolHandler = func(toolCtx context.Context, call AgentToolCall) (AgentToolResult, error) {
+			res, err := baseHandler(toolCtx, call)
+			if isClassifiedStartupFailure(err) {
+				cancelTurn(err)
+			}
+			return res, err
+		}
+	}
 	var liveDiff atomic.Pointer[liveDiffSnapshot]
 	if observe != nil && runRequest.OnUsageUpdate != nil {
 		var diffProgress agentRunProgress
@@ -1206,7 +1220,7 @@ func (r *Runner) runAgentTurn(
 			return nil
 		}
 	}
-	turnResult, cleanupScratch, turnErr := runAgentBackendTurnWithToolsUsingLimitPreservingScratch(turnCtx, backend, turnRequest, runRequest.AgentTools, runRequest.AgentToolHandler, wrapConversationUpdates(conversation, func(updateCtx context.Context, update AgentUpdate) error {
+	turnResult, cleanupScratch, turnErr := runAgentBackendTurnWithToolsUsingLimitPreservingScratch(turnCtx, backend, turnRequest, runRequest.AgentTools, toolHandler, wrapConversationUpdates(conversation, func(updateCtx context.Context, update AgentUpdate) error {
 		eventAt := r.now()
 		r.providerUsage.ObserveUpdateForIdentity(initialIdentity.BackendID, runRequest.turnProviderIdentity, update)
 		head, headObservedAt := progress.diffStats.HeadSHA, progress.diffStatsHeadObservedAt
@@ -1289,6 +1303,15 @@ func (r *Runner) runAgentTurn(
 
 		return nil
 	}), r.turnLimit)
+	if cause := context.Cause(turnCtx); isClassifiedStartupFailure(cause) {
+		if turnErr == nil || !isClassifiedStartupFailure(turnErr) {
+			if errors.Is(turnErr, context.Canceled) {
+				turnErr = cause
+			} else {
+				turnErr = errors.Join(cause, turnErr)
+			}
+		}
+	}
 	if finishObservations != nil {
 		turnErr = errors.Join(turnErr, finishObservations())
 	}
@@ -1531,6 +1554,16 @@ func verifyAgentResume(ctx context.Context, backend AgentBackend, process AgentP
 	return verifier.VerifyResume(ctx, process, resume)
 }
 
+func (r *Runner) verifyAgentResume(ctx context.Context, cfg config.Config, backend AgentBackend, selection agentselect.RouteSelection, backendConfig config.AgentBackend, process AgentProcessRequest, resume AgentResume) error {
+	verifyCtx, cancelVerify := r.providerPreflightContext(ctx, cfg)
+	defer cancelVerify()
+	err := verifyAgentResume(verifyCtx, backend, process, resume)
+	if err == nil {
+		return nil
+	}
+	return classifyAgentCapacityError(backend, selection, backendConfig, agentidentity.Identity{}, err, nil, r.now())
+}
+
 func resumeVerifyFatalError(err error) bool {
 	if err == nil {
 		return false
@@ -1538,7 +1571,8 @@ func resumeVerifyFatalError(err error) bool {
 	var ownershipErr *providerLaunchOwnershipError
 	return errors.Is(err, ErrExecutionAuthorityUnavailable) ||
 		errors.Is(err, ErrWorkerProcessReap) ||
-		errors.As(err, &ownershipErr)
+		errors.As(err, &ownershipErr) ||
+		isClassifiedStartupFailure(err)
 }
 
 // buildRunPrompt renders the turn prompt for the run mode and appends the
@@ -2847,6 +2881,23 @@ func (s *runnerRun) prepareInitialEvidence(ctx context.Context) error {
 	return nil
 }
 
+func (r *Runner) providerPreflightContext(ctx context.Context, cfg config.Config) (context.Context, context.CancelFunc) {
+	budget := durationFromMillis(cfg.Agent.MaxSessionDurationMS)
+	if budget <= 0 {
+		budget = durationFromMillis(config.DefaultMaxSessionDurationMS)
+	}
+	if turn := durationFromMillis(cfg.Agent.MaxTurnDurationMS); turn > 0 && (budget <= 0 || turn < budget) {
+		budget = turn
+	}
+	if budget <= 0 {
+		return ctx, func() {}
+	}
+	if r != nil && r.sessionLimit != nil {
+		return r.sessionLimit(ctx, budget, context.DeadlineExceeded)
+	}
+	return context.WithTimeout(ctx, budget)
+}
+
 func (s *runnerRun) selectBackendAndIdentity(ctx context.Context) error {
 	s.role = s.req.executionRole()
 	selection, backend, backendConfig, err := agentselect.SelectRequestBackend(s.agentRuntime.backendSet(), s.req.selectionRequest(), runworkspace.SelectorContext(s.req.SelectorContext, s.workflow), s.role)
@@ -2880,7 +2931,9 @@ func (s *runnerRun) selectBackendAndIdentity(ctx context.Context) error {
 			*s.returnErr = s.r.agentPreflightError(*s.returnErr, s.cleanupPreflight())
 		}
 	})
-	resolvedOverride := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{
+	preflightCtx, cancelPreflight := s.r.providerPreflightContext(ctx, s.workflow.Config)
+	defer cancelPreflight()
+	resolvedOverride := agentselect.Resolve(preflightCtx, agentselect.ResolveRequest[AgentProcessRequest]{
 		SelectionRequest: s.req.selectionRequest(),
 		Process:          s.processRequest,
 		BaseModel:        baseModel,
@@ -2907,7 +2960,7 @@ func (s *runnerRun) selectBackendAndIdentity(ctx context.Context) error {
 		}
 	}
 	if resolvedOverride.Err != nil {
-		return resolvedOverride.Err
+		return classifyAgentCapacityError(s.backend, s.selection, s.backendConfig, agentidentity.Identity{}, resolvedOverride.Err, nil, s.runStartedAt)
 	}
 	s.planWorkflow = s.workflow
 	s.sessionModel = agentselect.EffectiveModel("", selectedModel, agentselect.DefaultModelForSelection(s.agentRuntime.router, s.role, s.selection))
@@ -2956,8 +3009,10 @@ func (s *runnerRun) prepareResumeAndAdmission(ctx context.Context) (RunResult, b
 		s.turnRecovery = nil
 	}
 	if !s.req.phaseReceipts && !s.planPending && s.mode != RunModeRoutine && s.reviewRecovery == nil && s.turnRecovery == nil {
+		resumeCtx, cancelResume := s.r.providerPreflightContext(ctx, s.workflow.Config)
+		defer cancelResume()
 		var err error
-		s.resumeState, err = s.r.runRequestResumeState(ctx, s.workflow.Config.Agent, s.req, s.sessionModel, s.selection.BackendID, s.backendConfig.Kind, s.role)
+		s.resumeState, err = s.r.runRequestResumeState(resumeCtx, s.workflow.Config.Agent, s.req, s.sessionModel, s.selection.BackendID, s.backendConfig.Kind, s.role)
 		if err != nil {
 			return RunResult{}, false, err
 		}
@@ -3049,7 +3104,7 @@ func (s *runnerRun) finishNativeExecutionSetup(ctx context.Context) error {
 		s.executionIdentity = agentselect.NativeAttemptIdentity(ctx, s.req.Execution, s.role, s.selection.BackendID, &s.turnRequest.Model, &s.turnRequest.ReasoningEffort)
 	}
 	if !s.planPending && s.reviewRecovery == nil && s.turnRecovery == nil {
-		s.resumeState, err = s.r.nativeResume(ctx, &s.req, s.backend, s.processRequest, s.recoveryState, s.resumeState, s.executionIdentity, s.preStartBinding, s.runWorkspace, s.info, s.workspaceIssue)
+		s.resumeState, err = s.r.nativeResume(ctx, &s.req, s.backend, s.selection, s.backendConfig, s.processRequest, s.recoveryState, s.resumeState, s.executionIdentity, s.preStartBinding, s.runWorkspace, s.info, s.workspaceIssue)
 		if err != nil {
 			return err
 		}
@@ -3281,7 +3336,7 @@ func (s *runnerRun) tryRestoredSourceFinalization(ctx context.Context) (RunResul
 	}
 	if repair.incomplete != nil {
 		if s.turnRecovery != nil && s.preStartBinding {
-			s.resumeState, err = s.r.resumeRestoredTurnCorrection(ctx, &s.req, s.turnRecovery.AttemptID, s.agentRuntime, s.backend, s.processRequest, s.executionIdentity, s.recoveryState, s.runWorkspace, s.info, s.workspaceIssue)
+			s.resumeState, err = s.r.resumeRestoredTurnCorrection(ctx, &s.req, s.turnRecovery.AttemptID, s.agentRuntime, s.backend, s.selection, s.backendConfig, s.processRequest, s.executionIdentity, s.recoveryState, s.runWorkspace, s.info, s.workspaceIssue)
 			if err != nil {
 				return result, true, errors.Join(repair, err)
 			}
@@ -3490,7 +3545,7 @@ func (s *runnerRun) buildPromptAndVerifyOrphan(ctx context.Context) error {
 	if !agentResumeStateMatches(s.resumeState, s.sessionModel, s.selection.BackendID, s.backendConfig.Kind, s.role) {
 		verifyErr = errors.New("orphaned session runtime identity no longer matches selected backend, model, and role")
 	} else {
-		verifyErr = verifyAgentResume(ctx, s.backend, s.processRequest, agentResumeFromState(s.resumeState))
+		verifyErr = s.r.verifyAgentResume(ctx, s.workflow.Config, s.backend, s.selection, s.backendConfig, s.processRequest, agentResumeFromState(s.resumeState))
 		if resumeVerifyFatalError(verifyErr) {
 			return verifyErr
 		}
@@ -3722,6 +3777,7 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 				execution = mergeAgentTurnExecutions(*s.priorSource, execution)
 			}
 		}
+		execution.err = classifyAgentCapacityError(s.backend, s.selection, s.backendConfig, execution.result.RuntimeIdentity, execution.err, execution.result.RateLimits, s.runStartedAt)
 		shouldContinue, doneResult, doneErr, done := s.handleRoundDeadline(ctx, sessionCtx, &execution)
 		if done {
 			return doneResult, doneErr
@@ -3733,7 +3789,6 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 		if !s.usingOrphanPrompt {
 			s.r.rememberPrompt(s.promptKey, s.prompt, execution)
 		}
-		execution.err = classifyAgentCapacityError(s.backend, s.selection, s.backendConfig, execution.result.RuntimeIdentity, execution.err, execution.result.RateLimits, s.runStartedAt)
 		s.retryAfterResumeFailure(ctx, sessionCtx, &execution)
 		if s.req.ForgeRetry != nil && forgeRetryReadOperation(s.req.ForgeRetry.Operation) {
 			execution.result.ForgeWriteCompleted = true
@@ -3805,7 +3860,7 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 			}
 		}
 		if s.nativeImplement && errors.Is(context.Cause(sessionCtx), ErrSessionDurationExceeded) &&
-			!errors.Is(execution.err, ErrSessionDurationExceeded) && ctx.Err() == nil && turnErr != nil && !resumeVerifyFatalError(turnErr) {
+			!errors.Is(execution.err, ErrSessionDurationExceeded) && ctx.Err() == nil && turnErr != nil && !resumeVerifyFatalError(turnErr) && !isClassifiedStartupFailure(turnErr) {
 			execution.result = result
 			s.priorSource = &execution
 			afterRunCancel()
@@ -3815,11 +3870,17 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 	}
 }
 
+func isClassifiedStartupFailure(err error) bool {
+	capacity, ok := backendcapacity.As(err)
+	return ok && backendcapacity.IsStartupFailureKind(capacity.Details.Kind)
+}
+
 func (s *runnerRun) handleRoundDeadline(ctx context.Context, sessionCtx context.Context, execution *agentTurnExecution) (bool, RunResult, error, bool) {
 	var providerTimeout *sessiontimeout.Error
 	timedOut := errors.As(execution.err, &providerTimeout)
 	reviewDue := errors.Is(execution.err, ErrTurnDurationExceeded)
 	if !s.nativeImplement || (!timedOut && !reviewDue) || execution.cleanupErr != nil ||
+		isClassifiedStartupFailure(execution.err) ||
 		errors.Is(execution.err, ErrSessionMemoryCeilingExceeded) || sessionCtx.Err() != nil {
 		return false, RunResult{}, nil, false
 	}
@@ -3951,7 +4012,6 @@ func (s *runnerRun) finalizeTurnExecution(ctx context.Context, cancelSession con
 			result.DiffStats = diff
 		}
 		result.FinalState = finalStateForTurnError(turnErr)
-
 	}
 	var deliverableState *workspace.DeliverableState
 	var exhaustedDeliverable *DeliverableRecoveryError
@@ -4051,7 +4111,7 @@ func (s *runnerRun) verifyContinuationResume(ctx context.Context, resume AgentRe
 	if agentResumeEmpty(resume) {
 		return AgentResume{}, nil, nil
 	}
-	verifyErr := verifyAgentResume(ctx, s.backend, s.processRequest, resume)
+	verifyErr := s.r.verifyAgentResume(ctx, s.workflow.Config, s.backend, s.selection, s.backendConfig, s.processRequest, resume)
 	if verifyErr == nil {
 		return resume, nil, nil
 	}
@@ -4132,6 +4192,7 @@ func (s *runnerRun) continuationPrompt(resume AgentResume, instruction string) s
 
 func (s *runnerRun) finishRunResult(ctx context.Context, result RunResult, turnErr error, cleanupErr error, cleanupWorkspace bool, turns int64, turnResult AgentTurnResult, deliverableState *workspace.DeliverableState) (RunResult, error) {
 	if result.TurnStarted && cleanupErr == nil && ctx.Err() == nil &&
+		!isClassifiedStartupFailure(turnErr) &&
 		!errors.Is(turnErr, ErrSessionMemoryCeilingExceeded) && executionCancellation(s.req) == nil {
 		turnErr = errors.Join(turnErr, s.r.recordRound(ctx, s.req, s.runWorkspace, s.info, s.workspaceIssue, "implement", s.deadlines.Evidence(), result, turnErr))
 	}
@@ -5165,9 +5226,11 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	if err != nil {
 		return gate.ValidatorResult{}, err
 	}
-	resolvedSelection := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: agentselect.SelectionRequest{Issue: req.Issue}, Process: processRequest, BaseModel: baseModel, Role: role, Config: workflow.Config, BackendConfig: backendConfig, Backend: backend})
+	preflightCtx, cancelPreflight := r.providerPreflightContext(ctx, workflow.Config)
+	defer cancelPreflight()
+	resolvedSelection := agentselect.Resolve(preflightCtx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: agentselect.SelectionRequest{Issue: req.Issue}, Process: processRequest, BaseModel: baseModel, Role: role, Config: workflow.Config, BackendConfig: backendConfig, Backend: backend})
 	if err := r.agentPreflightError(resolvedSelection.Err, cleanupPreflight()); err != nil {
-		return gate.ValidatorResult{}, err
+		return gate.ValidatorResult{}, classifyAgentCapacityError(backend, selection, backendConfig, agentidentity.Identity{}, err, nil, r.now())
 	}
 	selectedModel = resolvedSelection.Model
 	sessionModel := agentselect.EffectiveModel("", selectedModel, agentselect.DefaultModelForSelection(agentRuntime.router, role, selection))

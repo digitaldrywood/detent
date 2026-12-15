@@ -51,7 +51,7 @@ type SchedulerConfig struct {
 	GitHubIntake       func(context.Context, string) (tracker.GitHubIssueSnapshot, error)
 	Problems           func() []runnerauth.Problem
 	IsolationReport    func(context.Context) (isolationpolicy.Report, []runnerauth.Problem)
-	ProviderReports    func() ([]providercapacity.Report, error)
+	ProviderReports    func(context.Context) ([]providercapacity.Report, error)
 	OrganizationID     tracker.OrganizationID
 	NativeProjects     map[string]tracker.ProjectID
 	CheckoutRepository func(project string) string
@@ -98,12 +98,20 @@ type Scheduler struct {
 	isolationReport          func(context.Context) (isolationpolicy.Report, []runnerauth.Problem)
 	lastIsolationAt          time.Time
 	lastIsolation            isolationpolicy.Report
-	providerReports          func() ([]providercapacity.Report, error)
+	isolationProbeReport     isolationpolicy.Report
+	isolationProbeProblems   []runnerauth.Problem
+	isolationProbeErr        error
+	providerReports          func(context.Context) ([]providercapacity.Report, error)
 	providerReportErr        map[tracker.ProjectID]error
+	providerProbeReports     []providercapacity.Report
+	providerProbeProblems    []runnerauth.Problem
+	providerProbeErr         error
 	claimPolicies            map[string]claimPolicy
 	nativeProjects           map[string]*NativeConnector
 	nativeClaims             map[string]nativeClaim
 	nativeHeartbeats         map[tracker.ProjectID]time.Time
+	nativeHeartbeatErrors    map[tracker.ProjectID]error
+	heartbeatRetryAfter      time.Time
 	configHeartbeats         map[tracker.ProjectID]time.Time
 	checkoutRepository       func(project string) string
 	reportedPolicies         map[string]string
@@ -180,8 +188,9 @@ func NewScheduler(client *Client, config SchedulerConfig) (*Scheduler, error) {
 		client:                   client, machine: config.Machine, heartbeatInterval: config.HeartbeatInterval,
 		leaseTTL: config.LeaseTTL, now: now, sessionID: sessionID, claims: make(map[string]tracker.Lease),
 		nativeProjects: make(map[string]*NativeConnector), nativeClaims: make(map[string]nativeClaim), nativeHeartbeats: make(map[tracker.ProjectID]time.Time),
-		checkoutRepository: config.CheckoutRepository,
-		leaseHold:          config.LeaseHold,
+		nativeHeartbeatErrors: make(map[tracker.ProjectID]error),
+		checkoutRepository:    config.CheckoutRepository,
+		leaseHold:             config.LeaseHold,
 	}
 	if scheduler.leaseHold == nil {
 		scheduler.leaseHold = defaultLeaseHold()
@@ -542,6 +551,7 @@ func (s *Scheduler) SetNativeProjects(organization tracker.OrganizationID, proje
 			}
 			s.localChecks[name] = value
 			delete(s.nativeHeartbeats, projects[name])
+			delete(s.nativeHeartbeatErrors, projects[name])
 			delete(s.configHeartbeats, projects[name])
 		}
 	}

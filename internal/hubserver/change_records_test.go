@@ -95,7 +95,7 @@ func (reviewExecutionHost) ExecutionAvailability(tracker.NativeLease) time.Time 
 	return time.Now().Add(time.Hour)
 }
 func (reviewExecutionHost) SetExecutionAvailability(tracker.NativeLease, time.Time) {}
-func (reviewExecutionHost) ProviderObservations() func() ([]providercapacity.Report, error) {
+func (reviewExecutionHost) ProviderObservations() func(context.Context) ([]providercapacity.Report, error) {
 	return nil
 }
 

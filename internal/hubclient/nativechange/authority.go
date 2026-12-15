@@ -23,7 +23,7 @@ type executionAuthority struct {
 	client          *Client
 	now             func() time.Time
 	leaseTTL        time.Duration
-	providerReports func() ([]providercapacity.Report, error)
+	providerReports func(context.Context) ([]providercapacity.Report, error)
 }
 
 func authority(host executioncontract.ExecutionHost) *executionAuthority {

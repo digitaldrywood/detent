@@ -138,7 +138,7 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 		antigravityHome.Store(selectAntigravityHome(backends))
 	}
 	var scheduler *hubclient.Scheduler
-	var providerReports func() ([]providercapacity.Report, error)
+	var providerReports func(context.Context) ([]providercapacity.Report, error)
 	account := firstNonBlankString(cfg.InstanceName, cfg.Global.Identity.Name, machineID)
 	reportNow := setupOptions.now
 	if reportNow == nil {

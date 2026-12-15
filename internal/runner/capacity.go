@@ -163,8 +163,8 @@ func classifyAgentCapacityError(
 	if err != nil {
 		if classifier, ok := backend.(AgentCapacityClassifier); ok {
 			scope := configuredCapacityScope(selection, backendConfig, identity)
-			if scope.Hosted() {
-				if details, classified := classifier.ClassifyCapacityError(err, nil, now); classified && details.Type != backendcapacity.ErrorTypeUsageLimit {
+			if details, classified := classifier.ClassifyCapacityError(err, nil, now); classified && details.Type != backendcapacity.ErrorTypeUsageLimit {
+				if scope.Hosted() || backendcapacity.IsStartupFailureKind(details.Kind) {
 					return backendcapacity.NewError(scope, details, err)
 				}
 			}
