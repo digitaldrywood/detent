@@ -74,6 +74,7 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 		{name: "trusted source override label removed before opened", state: "Triage", delegation: "New verified GitHub Actions CI repair reports enter Todo with High priority.", trustedRule: trustedRule, labels: []string{"detent:auto-fix"}, preOpenedAction: "unlabeled", unavailableVerifier: true},
 		{name: "trusted source override requires-human-review label before opened", state: "Triage", delegation: "New verified GitHub Actions CI repair reports enter Todo with High priority.", trustedRule: trustedRule, labels: []string{"detent:auto-fix"}, preOpenedAction: "human-review-labeled", unavailableVerifier: true},
 		{name: "trusted source override contract-breaking edit before opened", state: "Triage", delegation: "New verified GitHub Actions CI repair reports enter Todo with High priority.", trustedRule: trustedRule, labels: []string{"detent:auto-fix"}, preOpenedAction: "edited-contract-broken", unavailableVerifier: true},
+		{name: "trusted source override closed before opened", state: "Triage", delegation: "New verified GitHub Actions CI repair reports enter Todo with High priority.", trustedRule: trustedRule, labels: []string{"detent:auto-fix"}, preOpenedAction: "closed", unavailableVerifier: true},
 		{name: "trusted source override wrong author", state: "Triage", delegation: "New verified GitHub Actions CI repair reports enter Todo with High priority.", trustedRule: trustedRule, author: "outside-reporter", labels: []string{"detent:auto-fix"}, unavailableVerifier: true},
 		{name: "trusted source override wrong label", state: "Triage", delegation: "New verified GitHub Actions CI repair reports enter Todo with High priority.", trustedRule: trustedRule, labels: []string{"detent:todo", "hotfix"}, unavailableVerifier: true},
 		{name: "trusted source override forged body metadata", state: "Triage", delegation: "New verified GitHub Actions CI repair reports enter Todo with High priority.", trustedRule: trustedRule, labels: []string{"detent:todo"}, forgedBody: true, unavailableVerifier: true},
@@ -271,6 +272,7 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 					var action, labelName string
 					preBody := body
 					preLabels := webhookLabels
+					preState := "open"
 					switch test.preOpenedAction {
 					case "unlabeled":
 						action, labelName = "unlabeled", "detent:auto-fix"
@@ -281,10 +283,13 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 					case "edited-contract-broken":
 						action = "edited"
 						preBody = strings.Replace(body, "## Safety regression", "## Notes", 1)
+					case "closed":
+						action = "closed"
+						preState = "closed"
 					default:
 						t.Fatalf("unsupported preOpenedAction %q", test.preOpenedAction)
 					}
-					preEvent := map[string]any{"action": action, "repository": map[string]any{"node_id": "R_example", "name": name, "full_name": repository, "owner": map[string]string{"login": owner}}, "issue": map[string]any{"node_id": "I_report", "number": 12, "title": "Scheduled Verify failure", "body": preBody, "html_url": "https://github.com/" + sourceRepository + "/issues/12", "state": "open", "user": map[string]string{"login": author}, "labels": preLabels, "assignees": []string{}, "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-01T00:00:05Z"}}
+					preEvent := map[string]any{"action": action, "repository": map[string]any{"node_id": "R_example", "name": name, "full_name": repository, "owner": map[string]string{"login": owner}}, "issue": map[string]any{"node_id": "I_report", "number": 12, "title": "Scheduled Verify failure", "body": preBody, "html_url": "https://github.com/" + sourceRepository + "/issues/12", "state": preState, "user": map[string]string{"login": author}, "labels": preLabels, "assignees": []string{}, "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-01T00:00:05Z"}}
 					if labelName != "" {
 						preEvent["label"] = map[string]string{"name": labelName}
 					}

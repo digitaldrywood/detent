@@ -181,7 +181,7 @@ func (s *Service) observeImportedScheduledRepair(ctx context.Context, scope hubs
 		LabelUpdate:      labelUpdate,
 		ImportReason:     "Scheduled CI import requires an approved repair delegation and verified GitHub Actions provenance",
 	}
-	if snapshot.Provenance.Provider != "github" || hasNoDispatchHold(snapshot.Body) || hasLabelFold(snapshot.Labels, "requires-human-review") {
+	if snapshot.Provenance.Provider != "github" || strings.EqualFold(strings.TrimSpace(snapshot.State), "closed") || hasNoDispatchHold(snapshot.Body) || hasLabelFold(snapshot.Labels, "requires-human-review") {
 		return result
 	}
 	approval, err := s.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)

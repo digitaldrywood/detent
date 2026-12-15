@@ -281,11 +281,13 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 			} else if live, liveErr := s.resolveLinkedIssueSnapshot(ctx, scope, canonical); liveErr != nil || live == nil || live.Provenance.UpdatedAt.Before(old.Provenance.UpdatedAt) {
 				mergedLabels := mergeConflictLabels(old.Labels, request.Snapshot.Labels)
 				mergedBody := s.mergeConflictBody(ctx, scope, old.Body, request.Snapshot.Body)
+				mergedState := mergeConflictState(old.State, request.Snapshot.State)
 				mergedProvenance, mergedAuthorUnavailable := mergeConflictProvenance(old, request.Snapshot)
-				if !sameLabels(mergedLabels, old.Labels) || mergedBody != old.Body || !sameSnapshotSourceIdentity(tracker.GitHubIssueSnapshot{Provenance: mergedProvenance, AuthorUnavailable: mergedAuthorUnavailable}, old) {
+				if !sameLabels(mergedLabels, old.Labels) || mergedBody != old.Body || !strings.EqualFold(strings.TrimSpace(mergedState), strings.TrimSpace(old.State)) || !sameSnapshotSourceIdentity(tracker.GitHubIssueSnapshot{Provenance: mergedProvenance, AuthorUnavailable: mergedAuthorUnavailable}, old) {
 					narrowedSnapshot := old
 					narrowedSnapshot.Labels = mergedLabels
 					narrowedSnapshot.Body = mergedBody
+					narrowedSnapshot.State = mergedState
 					narrowedSnapshot.Provenance = mergedProvenance
 					narrowedSnapshot.AuthorUnavailable = mergedAuthorUnavailable
 					narrowedSnapshot.Comments = request.Snapshot.Comments
@@ -563,7 +565,17 @@ func sameSnapshotSourceIdentity(a, b tracker.GitHubIssueSnapshot) bool {
 }
 
 func sameSnapshotAdmissionState(a, b tracker.GitHubIssueSnapshot) bool {
-	return sameSnapshotSourceIdentity(a, b) && sameLabels(a.Labels, b.Labels) && a.Body == b.Body
+	return sameSnapshotSourceIdentity(a, b) &&
+		strings.EqualFold(strings.TrimSpace(a.State), strings.TrimSpace(b.State)) &&
+		sameLabels(a.Labels, b.Labels) &&
+		a.Body == b.Body
+}
+
+func mergeConflictState(existing, incoming string) string {
+	if strings.EqualFold(strings.TrimSpace(existing), "closed") || strings.EqualFold(strings.TrimSpace(incoming), "closed") {
+		return "closed"
+	}
+	return strings.ToLower(strings.TrimSpace(existing))
 }
 
 func mergeConflictProvenance(existing, incoming tracker.GitHubIssueSnapshot) (tracker.Provenance, bool) {

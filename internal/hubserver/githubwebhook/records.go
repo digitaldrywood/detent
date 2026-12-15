@@ -231,7 +231,7 @@ func (s *Service) Apply(ctx context.Context, scope Integration, row projectstore
 	if missing && (row.EventType != "issues" || row.Action != "opened") && !unlinkedRestrictiveScheduled {
 		return nil
 	}
-	snapshot := SnapshotFromSource(githubcontract.IssueSource{URL: canonical, NodeID: source.NodeID, Number: source.Number, Title: source.Title, Body: source.Body, AuthorID: source.AuthorID, Labels: source.Labels, CreatedAt: source.CreatedAt, UpdatedAt: source.UpdatedAt}, row.ReceivedAt)
+	snapshot := SnapshotFromSource(githubcontract.IssueSource{URL: canonical, NodeID: source.NodeID, Number: source.Number, Title: source.Title, Body: source.Body, State: source.State, AuthorID: source.AuthorID, Labels: source.Labels, CreatedAt: source.CreatedAt, UpdatedAt: source.UpdatedAt}, row.ReceivedAt)
 	if row.EventType == "issues" && row.Action == "labeled" && payload.Label != nil && payload.Label.Name != nil {
 		addedLabel := strings.TrimSpace(*payload.Label.Name)
 		snapshot.AuthenticatedAddedLabel = addedLabel
