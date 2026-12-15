@@ -62,9 +62,10 @@ func newHubRunnerSetupSigningCommand(version string, resolveIdentity func() (str
 	var host, memberName, configPath, keyPath, gitConfigPath string
 	var nonInteractive bool
 	cmd := &cobra.Command{
-		Use:   "setup-signing",
-		Short: "Generate a per-runner SSH signing key, register its public key on GitHub, and verify signing",
-		Args:  NoArgs,
+		Use:     "setup-signing",
+		Short:   "Generate a per-runner SSH signing key, register its public key on GitHub, and verify signing",
+		Example: "detent hub runner setup-signing --name sprite-example",
+		Args:    NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			home, err := deps.homeDir()
 			if err != nil {
@@ -175,9 +176,10 @@ func newHubRunnerCleanupSigningCommand(resolveIdentity func() (string, error), d
 	var host, account, fingerprint, state, configPath, keyPath, gitConfigPath string
 	var keyID int64
 	cmd := &cobra.Command{
-		Use:   "cleanup-signing",
-		Short: "Remove the exact Detent-owned GitHub SSH signing key and local managed key files",
-		Args:  NoArgs,
+		Use:     "cleanup-signing",
+		Short:   "Remove the exact Detent-owned GitHub SSH signing key and local managed key files",
+		Example: "detent hub runner cleanup-signing",
+		Args:    NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			home, err := deps.homeDir()
 			if err != nil {
