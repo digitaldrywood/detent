@@ -50,6 +50,34 @@ func TestPrepareCodexCommandForServiceCreatesLaunchdProfile(t *testing.T) {
 	}
 }
 
+func TestPrepareCodexCommandExpandsHomeWhenProcessHomeUnset(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	sourceHome := filepath.Join(home, ".codex-work")
+	if err := os.MkdirAll(sourceHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lookup := runtimeLookupEnvWithHomeFallback(
+		func(string) (string, bool) { return "", false },
+		func() (string, error) { return home, nil },
+	)
+	prepared, err := prepareCodexCommandForService(
+		`CODEX_HOME="$HOME/.codex-work" codex app-server`,
+		"darwin",
+		string(servicepkg.ManagerLaunchd),
+		lookup,
+		func() (string, error) { return home, nil },
+	)
+	if err != nil {
+		t.Fatalf("prepareCodexCommandForService() error = %v", err)
+	}
+	wantProfile := filepath.Join(sourceHome, launchdCodexProfileDir)
+	if got := prepared.Environment["CODEX_HOME"]; got != wantProfile {
+		t.Fatalf("CODEX_HOME = %q, want %q", got, wantProfile)
+	}
+}
+
 func TestPrepareWorkerCodexHomeDropsOperatorTools(t *testing.T) {
 	t.Parallel()
 	const hostConfig = `model = "gpt-5.6-codex"

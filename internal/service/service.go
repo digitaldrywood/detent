@@ -348,8 +348,10 @@ func normalizeConfig(cfg Config) Config {
 		cfg.Name = DefaultName
 	}
 	if strings.TrimSpace(cfg.HomeDir) == "" {
-		if homeDir, err := os.UserHomeDir(); err == nil {
+		if homeDir, err := os.UserHomeDir(); err == nil && strings.TrimSpace(homeDir) != "" {
 			cfg.HomeDir = homeDir
+		} else if current, err := user.Current(); err == nil && strings.TrimSpace(current.HomeDir) != "" {
+			cfg.HomeDir = current.HomeDir
 		}
 	}
 	if strings.TrimSpace(cfg.UID) == "" {

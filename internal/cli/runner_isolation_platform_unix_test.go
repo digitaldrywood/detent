@@ -8,13 +8,18 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
+	"github.com/digitaldrywood/detent/internal/antigravity"
 	"github.com/digitaldrywood/detent/internal/cli/codexprofile"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
@@ -270,6 +275,190 @@ func TestRunnerCodexSignInRefresh(t *testing.T) {
 			problem := backendReadinessProblem("example-project/codex", backend.Kind, isolation.NativeTrusted, runtime.GOOS, err)
 			if problem.Code != "backend_probe_failed" || problem.FixCommand != "" || strings.Contains(problem.FixHint, "Sign in") || !strings.Contains(problem.Check, "login status") {
 				t.Fatalf("cancelled probe recommended backend repair: %+v", problem)
+			}
+		})
+	}
+}
+
+func TestProbeBackendEnvironmentHomeFallback(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		base        map[string]string
+		envHome     string
+		envHomeSet  bool
+		fallback    string
+		fallbackErr error
+		want        map[string]string
+	}{
+		{
+			name:       "unset process HOME falls back to resolved user home",
+			envHomeSet: false,
+			fallback:   "/Users/operator",
+			want:       map[string]string{"HOME": "/Users/operator"},
+		},
+		{
+			name:       "empty process HOME falls back to resolved user home",
+			envHome:    "   ",
+			envHomeSet: true,
+			fallback:   "/Users/operator",
+			want:       map[string]string{"HOME": "/Users/operator"},
+		},
+		{
+			name:       "present process HOME leaves overrides nil",
+			envHome:    "/Users/process-home",
+			envHomeSet: true,
+			fallback:   "/Users/operator",
+			want:       nil,
+		},
+		{
+			name: "preserves explicit Antigravity options.home isolation",
+			base: map[string]string{
+				"HOME":                               "/Users/isolated-agy",
+				antigravity.ForceFileTokenStorageEnv: "1",
+			},
+			envHomeSet: false,
+			fallback:   "/Users/operator",
+			want: map[string]string{
+				"HOME":                               "/Users/isolated-agy",
+				antigravity.ForceFileTokenStorageEnv: "1",
+			},
+		},
+		{
+			name:       "preserves existing base entries without mutating caller map",
+			base:       map[string]string{"CODEX_HOME": "/Users/operator/.codex"},
+			envHomeSet: false,
+			fallback:   "/Users/operator",
+			want: map[string]string{
+				"CODEX_HOME": "/Users/operator/.codex",
+				"HOME":       "/Users/operator",
+			},
+		},
+		{
+			name:        "returns base unchanged when fallback fails",
+			base:        map[string]string{"CODEX_HOME": "/Users/operator/.codex"},
+			envHomeSet:  false,
+			fallbackErr: errors.New("no home"),
+			want:        map[string]string{"CODEX_HOME": "/Users/operator/.codex"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var baseSnapshot map[string]string
+			if tc.base != nil {
+				baseSnapshot = make(map[string]string, len(tc.base))
+				for k, v := range tc.base {
+					baseSnapshot[k] = v
+				}
+			}
+			lookup := func(key string) (string, bool) {
+				if key == "HOME" {
+					return tc.envHome, tc.envHomeSet
+				}
+				return "", false
+			}
+			got := probeBackendEnvironment(tc.base, lookup, func() (string, error) {
+				return tc.fallback, tc.fallbackErr
+			})
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("probeBackendEnvironment() = %#v, want %#v", got, tc.want)
+			}
+			if !reflect.DeepEqual(tc.base, baseSnapshot) {
+				t.Fatalf("base map mutated: got %#v, want %#v", tc.base, baseSnapshot)
+			}
+		})
+	}
+}
+
+func TestProbeBackendSignInPopulatesHomeWhenUnset(t *testing.T) {
+	current, err := user.Current()
+	if err != nil || strings.TrimSpace(current.HomeDir) == "" {
+		t.Fatalf("user.Current() = %+v, err = %v", current, err)
+	}
+	isolatedHome := t.TempDir()
+	var agyOptions workflowconfig.BackendOptions
+	if err := yaml.Unmarshal([]byte("home: "+isolatedHome), &agyOptions); err != nil {
+		t.Fatalf("yaml.Unmarshal() error = %v", err)
+	}
+
+	tests := []struct {
+		name               string
+		kind               string
+		options            workflowconfig.BackendOptions
+		commandSuffix      string
+		scriptBody         string
+		wantHome           string
+		wantForceFileToken string
+	}{
+		{
+			name:       "claude auth status receives resolved HOME when process HOME is unset",
+			kind:       workflowconfig.AgentBackendClaudeCode,
+			scriptBody: "#!/bin/sh\nprintf '%s' \"$HOME\" > \"$OBSERVED_HOME\"\nprintf '%s' \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" > \"$OBSERVED_FORCE\"\nprintf '{\"loggedIn\":true}\\n'\n",
+			wantHome:   current.HomeDir,
+		},
+		{
+			name:          "codex login status receives resolved HOME when process HOME is unset",
+			kind:          workflowconfig.AgentBackendCodex,
+			commandSuffix: " app-server",
+			scriptBody:    "#!/bin/sh\nprintf '%s' \"$HOME\" > \"$OBSERVED_HOME\"\nprintf '%s' \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" > \"$OBSERVED_FORCE\"\nexit 0\n",
+			wantHome:      current.HomeDir,
+		},
+		{
+			name:               "antigravity options.home preserves isolated HOME and file token storage when process HOME is unset",
+			kind:               workflowconfig.AgentBackendAntigravity,
+			options:            agyOptions,
+			scriptBody:         "#!/bin/sh\nprintf '%s' \"$HOME\" > \"$OBSERVED_HOME\"\nprintf '%s' \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" > \"$OBSERVED_FORCE\"\nexit 0\n",
+			wantHome:           isolatedHome,
+			wantForceFileToken: "1",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			script := filepath.Join(dir, "probe")
+			observedHome := filepath.Join(dir, "observed-home")
+			observedForce := filepath.Join(dir, "observed-force")
+			if err := os.WriteFile(script, []byte(tc.scriptBody), 0o700); err != nil {
+				t.Fatalf("WriteFile() error = %v", err)
+			}
+			t.Setenv("DETENT_SERVICE_MANAGER", "test")
+			t.Setenv("CODEX_HOME", filepath.Join(dir, "codex-home"))
+			t.Setenv("OBSERVED_HOME", observedHome)
+			t.Setenv("OBSERVED_FORCE", observedForce)
+			t.Setenv(antigravity.ForceFileTokenStorageEnv, "")
+			if err := os.Unsetenv(antigravity.ForceFileTokenStorageEnv); err != nil {
+				t.Fatalf("Unsetenv(%s) error = %v", antigravity.ForceFileTokenStorageEnv, err)
+			}
+			t.Setenv("HOME", "")
+			if err := os.Unsetenv("HOME"); err != nil {
+				t.Fatalf("Unsetenv(HOME) error = %v", err)
+			}
+
+			backend := workflowconfig.AgentBackend{
+				Kind:    tc.kind,
+				Command: strconv.Quote(script) + tc.commandSuffix,
+				Options: tc.options,
+			}
+			if err := probeBackendSignIn(t.Context(), backend); err != nil {
+				t.Fatalf("probeBackendSignIn() error = %v", err)
+			}
+			gotHome, err := os.ReadFile(observedHome)
+			if err != nil {
+				t.Fatalf("ReadFile(observed-home) error = %v", err)
+			}
+			if string(gotHome) != tc.wantHome {
+				t.Fatalf("child HOME = %q, want %q", string(gotHome), tc.wantHome)
+			}
+			gotForce, err := os.ReadFile(observedForce)
+			if err != nil {
+				t.Fatalf("ReadFile(observed-force) error = %v", err)
+			}
+			if string(gotForce) != tc.wantForceFileToken {
+				t.Fatalf("child %s = %q, want %q", antigravity.ForceFileTokenStorageEnv, string(gotForce), tc.wantForceFileToken)
 			}
 		})
 	}

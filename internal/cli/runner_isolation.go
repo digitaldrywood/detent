@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -421,6 +423,7 @@ func probeBackendSignIn(ctx context.Context, backend workflowconfig.AgentBackend
 	default:
 		return nil
 	}
+	environment = probeBackendEnvironment(environment, os.LookupEnv, resolveProbeHomeDir)
 	cmd := backendProbeCommand(ctx, command, shell, args)
 	procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: environment})
 	output, err := runBackendProbe(ctx, cmd)
@@ -438,4 +441,37 @@ func probeBackendSignIn(ctx context.Context, backend workflowconfig.AgentBackend
 		return &backendCheckError{Check: command + " " + strings.Join(args, " "), Err: err, SignedOut: strings.Contains(strings.ToLower(string(output)), "not logged in") || strings.Contains(strings.ToLower(string(output)), "not signed in") || strings.Contains(strings.ToLower(string(output)), "please sign in") || strings.Contains(string(output), `"loggedIn":false`) || strings.Contains(string(output), `"loggedIn": false`)}
 	}
 	return nil
+}
+
+func probeBackendEnvironment(base map[string]string, lookupEnv func(string) (string, bool), userHomeDir func() (string, error)) map[string]string {
+	if strings.TrimSpace(base["HOME"]) != "" {
+		return base
+	}
+	if home, ok := lookupEnv("HOME"); ok && strings.TrimSpace(home) != "" {
+		return base
+	}
+	home, err := userHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return base
+	}
+	env := maps.Clone(base)
+	if env == nil {
+		env = make(map[string]string, 1)
+	}
+	env["HOME"] = home
+	return env
+}
+
+func resolveProbeHomeDir() (string, error) {
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return home, nil
+	}
+	current, err := user.Current()
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(current.HomeDir) == "" {
+		return "", errors.New("current user home directory is empty")
+	}
+	return current.HomeDir, nil
 }

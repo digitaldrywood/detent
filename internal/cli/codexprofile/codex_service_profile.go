@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -56,9 +57,36 @@ func prepareCodexCommandForRuntime(command string) (codexServiceCommand, error) 
 		command,
 		runtime.GOOS,
 		string(servicepkg.ManagerFromProcessEnvironment(runtime.GOOS, os.LookupEnv)),
-		os.LookupEnv,
-		os.UserHomeDir,
+		runtimeLookupEnvWithHomeFallback(os.LookupEnv, resolveRuntimeUserHomeDir),
+		resolveRuntimeUserHomeDir,
 	)
+}
+
+func runtimeLookupEnvWithHomeFallback(lookupEnv func(string) (string, bool), userHomeDir func() (string, error)) func(string) (string, bool) {
+	return func(key string) (string, bool) {
+		value, ok := lookupEnv(key)
+		if key != "HOME" || (ok && strings.TrimSpace(value) != "") {
+			return value, ok
+		}
+		if home, err := userHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+			return home, true
+		}
+		return value, ok
+	}
+}
+
+func resolveRuntimeUserHomeDir() (string, error) {
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return home, nil
+	}
+	current, err := user.Current()
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(current.HomeDir) == "" {
+		return "", errors.New("current user home directory is empty")
+	}
+	return current.HomeDir, nil
 }
 
 func prepareCodexCommandForService(
