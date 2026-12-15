@@ -156,8 +156,6 @@ func TestRunAgentTurnFailsForUnrecoveredDeliverableCommandError(t *testing.T) {
 				workspace.Info{},
 				workspace.Issue{},
 				config.Agent{},
-				"",
-				nil,
 				time.Now(),
 				0,
 				agentidentity.Identity{},
@@ -212,7 +210,7 @@ func TestAgentRunProgressUsesStreamedCommandErrorInsteadOfCommandPayload(t *test
 		Delta:  command,
 	}, time.Now())
 
-	err := progress.deliverableError()
+	err := progress.DeliverableError()
 	if err == nil || !strings.Contains(err.Error(), "gh auth login") || !strings.Contains(err.Error(), "GH_TOKEN") {
 		t.Fatalf("deliverable error = %v, want streamed GitHub authentication stderr", err)
 	}
@@ -259,7 +257,7 @@ func TestAgentRunProgressClassifiesPullRequestApprovalDecline(t *testing.T) {
 				BackendErrorMessage: "tool call denied",
 			}, eventAt.Add(2*time.Second))
 
-			err := progress.deliverableError()
+			err := progress.DeliverableError()
 			if got := IsDeliverableConfigurationError(err); got != tt.wantInfrastructure {
 				t.Fatalf("IsDeliverableConfigurationError(%v) = %v, want %v", err, got, tt.wantInfrastructure)
 			}
@@ -297,8 +295,8 @@ func TestAgentRunProgressExcludesAuxiliaryTurnsFromRootAccounting(t *testing.T) 
 		Status:        "completed",
 	}, eventAt.Add(time.Second))
 
-	if progress.turnCount() != 1 {
-		t.Fatalf("turnCount() = %d, want 1", progress.turnCount())
+	if progress.TurnCount() != 1 {
+		t.Fatalf("TurnCount() = %d, want 1", progress.TurnCount())
 	}
 	if progress.SessionID != "thread-root-turn-root" {
 		t.Fatalf("sessionID = %q, want root provider session", progress.SessionID)
@@ -367,24 +365,25 @@ func TestRunAgentTurnCapturesTargetRefAtFailedCommandCompletion(t *testing.T) {
 			{Type: AgentUpdateTurnCompleted, Status: "completed"},
 		}},
 		AgentTurnRequest{},
-		RunRequest{Issue: connector.Issue{ID: "issue-2029", Identifier: "digitaldrywood/detent#2029"}},
+		RunRequest{
+			Issue: connector.Issue{ID: "issue-2029", Identifier: "digitaldrywood/detent#2029"},
+			targetRefObserver: func(context.Context) *DeliverableTargetRefEvidence {
+				observerCalls++
+				return &DeliverableTargetRefEvidence{
+					Remote:                     "origin",
+					Ref:                        "refs/heads/detent/published",
+					PostCommandLocalHeadSHA:    "new-head",
+					PostCommandRemoteHeadSHA:   "new-head",
+					PostCommandRemoteRefExists: true,
+					InitialObserved:            true,
+					PostCommandObserved:        true,
+					AdvancedToLocalHead:        true,
+				}
+			},
+		},
 		workspace.Info{},
 		workspace.Issue{},
 		config.Agent{},
-		"",
-		func(context.Context) *DeliverableTargetRefEvidence {
-			observerCalls++
-			return &DeliverableTargetRefEvidence{
-				Remote:                     "origin",
-				Ref:                        "refs/heads/detent/published",
-				PostCommandLocalHeadSHA:    "new-head",
-				PostCommandRemoteHeadSHA:   "new-head",
-				PostCommandRemoteRefExists: true,
-				InitialObserved:            true,
-				PostCommandObserved:        true,
-				AdvancedToLocalHead:        true,
-			}
-		},
 		time.Now(),
 		0,
 		agentidentity.Identity{},

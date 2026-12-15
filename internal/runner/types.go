@@ -172,7 +172,6 @@ type WorkerHostChecker interface {
 
 type BlockedRecoveryInspector interface {
 	BlockedRecoveryWorkspace(context.Context, RunRequest) (present, changed bool)
-	BlockedRecoveryConfigFingerprint() string
 }
 
 type GitHubRESTBudgetProber interface {
@@ -604,6 +603,7 @@ type RunRequest struct {
 	sessionTokenOffset        int64
 	sessionUsageTurn          int
 	sessionPriorTokens        TokenTotals
+	targetRefObserver         func(context.Context) *DeliverableTargetRefEvidence
 	resumedThreadBaseline     *AgentTokenCounts
 	retainCheckpoint          bool
 	finalizeNativeWork        bool

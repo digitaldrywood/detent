@@ -9,7 +9,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/provenance"
-	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/workpad"
 )
@@ -430,20 +429,6 @@ func blockedCauseTestOrchestrator(tracker *dependencyAutoUnblockConnector) *Orch
 	orch.cfg.BlockedRecovery.Enabled = false
 	orch.cfg.StatusLabelPrefix = "detent:"
 	return orch
-}
-
-type staticBlockedRecoveryInspector struct {
-	fingerprint string
-	present     bool
-	changed     bool
-}
-
-func (i staticBlockedRecoveryInspector) BlockedRecoveryWorkspace(context.Context, runpkg.RunRequest) (bool, bool) {
-	return i.present, i.changed
-}
-
-func (i staticBlockedRecoveryInspector) BlockedRecoveryConfigFingerprint() string {
-	return i.fingerprint
 }
 
 func TestCurrentWorkpadActionSurvivesUnrelatedMalformedComment(t *testing.T) {
