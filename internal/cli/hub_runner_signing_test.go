@@ -705,6 +705,111 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 			t.Fatalf("expected local managed private key removed after confirmed deletion, stat err = %v", statErr)
 		}
 	})
+
+	t.Run("failed Hub ownership lookup on repeat setup fails closed instead of classifying managed signer as manual", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		auth := &cliFakeSigningAuthority{
+			host:      "github.com",
+			user:      signing.GitHubUser{ID: 44, Login: "example-user", Name: "Example User", Email: "example@example.invalid"},
+			hasScopes: true,
+			nextID:    4400,
+		}
+		var (
+			mu          sync.Mutex
+			stored      *runnerauth.SigningKeyOwnership
+			lookupErr   error
+			reportCalls int
+		)
+		deps := runnerSigningDeps{
+			homeDir:      func() (string, error) { return home, nil },
+			hostname:     func() (string, error) { return "sprite-repeat-lookup", nil },
+			authorityFor: func(string) signing.SigningKeyAuthority { return auth },
+			lookupOwnership: func(context.Context, string, string, string) (*signing.ManagedKeyOwnership, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if lookupErr != nil {
+					return nil, lookupErr
+				}
+				if stored == nil {
+					return nil, errRunnerSigningOwnershipNotRecorded
+				}
+				return &signing.ManagedKeyOwnership{
+					GitHubHost:    stored.GitHubHost,
+					GitHubAccount: stored.GitHubAccount,
+					GitHubKeyID:   stored.GitHubKeyID,
+					Fingerprint:   stored.Fingerprint,
+					State:         stored.State,
+				}, nil
+			},
+			reportToHub: func(_ context.Context, _, _, _ string, ownership runnerauth.SigningKeyOwnership) error {
+				mu.Lock()
+				defer mu.Unlock()
+				reportCalls++
+				copied := ownership
+				stored = &copied
+				return nil
+			},
+		}
+
+		// Initial setup creates the managed key and configures ~/.gitconfig.
+		initialCmd := newHubRunnerSetupSigningCommand("test", func() (string, error) { return "", nil }, deps)
+		initialCmd.SetOut(io.Discard)
+		initialCmd.SetArgs([]string{"--non-interactive"})
+		if err := initialCmd.ExecuteContext(t.Context()); err != nil {
+			t.Fatalf("initial setup-signing error = %v", err)
+		}
+		if stored == nil || stored.GitHubKeyID != 4401 {
+			t.Fatalf("expected initial ownership recorded with key ID 4401, got %+v", stored)
+		}
+
+		// Simulate a partial/stale Hub state ("creating", key ID 0) and a transient Hub lookup outage.
+		mu.Lock()
+		stored.State = "creating"
+		stored.GitHubKeyID = 0
+		lookupErr = errors.New("hub unavailable: 503")
+		reportsBeforeOutage := reportCalls
+		mu.Unlock()
+
+		var outageOut bytes.Buffer
+		outageCmd := newHubRunnerSetupSigningCommand("test", func() (string, error) { return "", nil }, deps)
+		outageCmd.SetOut(&outageOut)
+		outageCmd.SetErr(io.Discard)
+		outageCmd.SetArgs([]string{"--non-interactive"})
+		err := outageCmd.ExecuteContext(t.Context())
+		if err == nil {
+			t.Fatalf("repeat setup-signing with failed Hub lookup must fail closed, got nil (output=%q)", outageOut.String())
+		}
+		if strings.Contains(outageOut.String(), "Preserved existing manual") {
+			t.Fatalf("repeat setup-signing must not classify managed signer as manual on Hub lookup failure: %q", outageOut.String())
+		}
+
+		// Once Hub recovers and returns the pending ownership, repeat setup reconciles it to active without creating a second key.
+		mu.Lock()
+		lookupErr = nil
+		mu.Unlock()
+		var recoveredOut bytes.Buffer
+		recoveredCmd := newHubRunnerSetupSigningCommand("test", func() (string, error) { return "", nil }, deps)
+		recoveredCmd.SetOut(&recoveredOut)
+		recoveredCmd.SetErr(io.Discard)
+		recoveredCmd.SetArgs([]string{"--non-interactive"})
+		if err := recoveredCmd.ExecuteContext(t.Context()); err != nil {
+			t.Fatalf("repeat setup-signing after Hub recovery error = %v", err)
+		}
+		mu.Lock()
+		finalStored := *stored
+		finalReports := reportCalls
+		mu.Unlock()
+		if finalStored.State != "active" || finalStored.GitHubKeyID != 4401 {
+			t.Fatalf("expected reconciled active ownership for key ID 4401, got %+v", finalStored)
+		}
+		if finalReports <= reportsBeforeOutage {
+			t.Fatalf("expected reconciliation to report ownership to Hub, reportsBefore=%d final=%d", reportsBeforeOutage, finalReports)
+		}
+		if auth.createCalled != 1 {
+			t.Fatalf("expected no duplicate GitHub key creation on reconciliation, createCalled=%d", auth.createCalled)
+		}
+	})
 }
 
 func TestHubRunnerCleanupSigningAfterOperatorRemoval(t *testing.T) {

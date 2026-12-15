@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -84,11 +83,11 @@ func newHubRunnerSetupSigningCommand(version string, resolveIdentity func() (str
 
 			var existingOwnership *signing.ManagedKeyOwnership
 			if deps.lookupOwnership != nil {
-				if lookedUp, lookupErr := deps.lookupOwnership(cmd.Context(), home, identityPath, configPath); lookupErr == nil {
-					existingOwnership = lookedUp
-				} else if !errors.Is(lookupErr, errRunnerSigningOwnershipNotRecorded) {
-					slog.Warn("lookup existing signing key ownership from hub", slog.Any("error", lookupErr))
+				lookedUp, lookupErr := deps.lookupOwnership(cmd.Context(), home, identityPath, configPath)
+				if lookupErr != nil && !errors.Is(lookupErr, errRunnerSigningOwnershipNotRecorded) {
+					return fmt.Errorf("lookup existing signing key ownership from hub: %w", lookupErr)
 				}
+				existingOwnership = lookedUp
 			}
 
 			runSetup := func() (signing.SetupManagedResult, error) {

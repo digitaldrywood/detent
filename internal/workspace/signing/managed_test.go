@@ -598,6 +598,181 @@ func TestSetupManagedSigningPreservesManualKey(t *testing.T) {
 			t.Fatal("unconfigured local keypair bytes changed during retirement")
 		}
 	})
+
+	t.Run("preserves effective manual signing from XDG and included git configs", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name        string
+			setup       func(t *testing.T, home string) (explicitGitConfig string)
+			wantErr     error
+			wantReused  bool
+			wantEmail   string
+			wantNoFile  bool
+			wantCreated bool
+		}{
+			{
+				name: "XDG config with working manual ssh signing",
+				setup: func(t *testing.T, home string) string {
+					manualKey := filepath.Join(home, ".ssh", "xdg_manual_ed25519")
+					if err := os.MkdirAll(filepath.Dir(manualKey), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if out, err := exec.CommandContext(t.Context(), "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", manualKey).CombinedOutput(); err != nil {
+						t.Fatalf("ssh-keygen xdg manual key: %v (%s)", err, string(out))
+					}
+					xdgCfg := filepath.Join(home, ".config", "git", "config")
+					if err := os.MkdirAll(filepath.Dir(xdgCfg), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					content := "[user]\n\tname = XDG User\n\temail = xdg@example.invalid\n\tsigningkey = " + manualKey + ".pub\n[gpg]\n\tformat = ssh\n[commit]\n\tgpgsign = true\n"
+					if err := os.WriteFile(xdgCfg, []byte(content), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					return ""
+				},
+				wantReused: true,
+				wantEmail:  "xdg@example.invalid",
+				wantNoFile: true,
+			},
+			{
+				name: "XDG config with manual signingkey and commit.gpgsign unset",
+				setup: func(t *testing.T, home string) string {
+					xdgCfg := filepath.Join(home, ".config", "git", "config")
+					if err := os.MkdirAll(filepath.Dir(xdgCfg), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					content := "[user]\n\tname = XDG User\n\temail = xdg@example.invalid\n\tsigningkey = ~/.ssh/manual_disabled.pub\n"
+					if err := os.WriteFile(xdgCfg, []byte(content), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					return ""
+				},
+				wantErr:    ErrSigningKeyNotOwned,
+				wantNoFile: true,
+			},
+			{
+				name: "included config from default gitconfig with working manual ssh signing",
+				setup: func(t *testing.T, home string) string {
+					manualKey := filepath.Join(home, ".ssh", "inc_manual_ed25519")
+					if err := os.MkdirAll(filepath.Dir(manualKey), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if out, err := exec.CommandContext(t.Context(), "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", manualKey).CombinedOutput(); err != nil {
+						t.Fatalf("ssh-keygen include manual key: %v (%s)", err, string(out))
+					}
+					incCfg := filepath.Join(home, "manual-signing.gitconfig")
+					incContent := "[user]\n\tname = Included User\n\temail = included@example.invalid\n\tsigningkey = " + manualKey + ".pub\n[gpg]\n\tformat = ssh\n[commit]\n\tgpgsign = true\n"
+					if err := os.WriteFile(incCfg, []byte(incContent), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					mainCfg := filepath.Join(home, ".gitconfig")
+					if err := os.WriteFile(mainCfg, []byte("[include]\n\tpath = ~/manual-signing.gitconfig\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					return ""
+				},
+				wantReused: true,
+				wantEmail:  "included@example.invalid",
+			},
+			{
+				name: "included config from explicit gitconfig with manual signingkey and commit.gpgsign false",
+				setup: func(t *testing.T, home string) string {
+					incCfg := filepath.Join(home, "extra.gitconfig")
+					incContent := "[user]\n\tsigningkey = ~/.ssh/included_disabled.pub\n[commit]\n\tgpgsign = false\n"
+					if err := os.WriteFile(incCfg, []byte(incContent), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					explicitCfg := filepath.Join(home, "custom.gitconfig")
+					if err := os.WriteFile(explicitCfg, []byte("[include]\n\tpath = extra.gitconfig\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					return explicitCfg
+				},
+				wantErr: ErrSigningKeyNotOwned,
+			},
+			{
+				name: "XDG config with identity only allows managed signing and preserves XDG identity",
+				setup: func(t *testing.T, home string) string {
+					xdgCfg := filepath.Join(home, ".config", "git", "config")
+					if err := os.MkdirAll(filepath.Dir(xdgCfg), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					content := "[user]\n\tname = XDG Identity\n\temail = xdg-managed@example.invalid\n"
+					if err := os.WriteFile(xdgCfg, []byte(content), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					return ""
+				},
+				wantCreated: true,
+				wantEmail:   "xdg-managed@example.invalid",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				caseHome := t.TempDir()
+				explicitCfg := tc.setup(t, caseHome)
+				acc := &fakeGitHubAccount{
+					user:   GitHubUser{ID: 710, Login: "xdg-user", Name: "GitHub User", Email: "xdg-managed@example.invalid"},
+					scopes: "read:ssh_signing_key, write:ssh_signing_key",
+					token:  "gho_xdg_case",
+				}
+				fake := newFakeGitHubSigningServer(t, acc)
+				recorded := false
+				got, err := SetupManagedSigning(t.Context(), SetupManagedOptions{
+					MemberName:    "sprite-xdg",
+					HomeDir:       caseHome,
+					GitConfigPath: explicitCfg,
+					Authority:     fake.authority(acc.token),
+					RecordOwnership: func(context.Context, ManagedKeyOwnership) error {
+						recorded = true
+						return nil
+					},
+				})
+				if tc.wantErr != nil {
+					if !errors.Is(err, tc.wantErr) {
+						t.Fatalf("SetupManagedSigning() error = %v, want %v", err, tc.wantErr)
+					}
+					if recorded || acc.createCalls != 0 || len(acc.deleteCalls) != 0 {
+						t.Fatalf("expected no Hub/GitHub writes, recorded=%t createCalls=%d deleteCalls=%v", recorded, acc.createCalls, acc.deleteCalls)
+					}
+					if fileExistsAt(DefaultManagedKeyPath(caseHome)) || fileExistsAt(DefaultManagedKeyPath(caseHome)+".pub") {
+						t.Fatal("managed key files must not be created when effective manual signing exists")
+					}
+				} else if err != nil {
+					t.Fatalf("SetupManagedSigning() error = %v", err)
+				}
+				if tc.wantReused {
+					if !got.ReusedManual || got.CreatedKey || got.ReusedKey || got.Ownership.GitHubKeyID != 0 {
+						t.Fatalf("expected manual signing preserved, got %+v", got)
+					}
+					if got.Report.Signing != "ssh" || got.Report.Identity.Email != tc.wantEmail {
+						t.Fatalf("unexpected report: %+v", got.Report)
+					}
+					if recorded || acc.createCalls != 0 {
+						t.Fatalf("expected no Hub/GitHub writes, recorded=%t createCalls=%d", recorded, acc.createCalls)
+					}
+					if fileExistsAt(DefaultManagedKeyPath(caseHome)) {
+						t.Fatal("managed key must not be created when manual signing is preserved")
+					}
+				}
+				if tc.wantCreated {
+					if !got.CreatedKey || got.ReusedManual || got.Report.Signing != "ssh" || got.Report.Identity.Email != tc.wantEmail {
+						t.Fatalf("expected managed signing with XDG identity, got %+v", got)
+					}
+					if !recorded || acc.createCalls != 1 {
+						t.Fatalf("expected one Hub/GitHub write, recorded=%t createCalls=%d", recorded, acc.createCalls)
+					}
+					_, hasDirectEmail, emailErr := getGitConfig(t.Context(), filepath.Join(caseHome, ".gitconfig"), "user.email")
+					if emailErr != nil || hasDirectEmail {
+						t.Fatalf("expected user.email to remain in XDG config without duplicating into .gitconfig, hasDirectEmail=%t err=%v", hasDirectEmail, emailErr)
+					}
+				}
+				if tc.wantNoFile && fileExistsAt(filepath.Join(caseHome, ".gitconfig")) {
+					t.Fatal("expected ~/.gitconfig not to be created when manual signing lives in XDG config")
+				}
+			})
+		}
+	})
 }
 
 func TestSetupManagedSigningPermissionsAndUncertainOutcomes(t *testing.T) {
@@ -1197,7 +1372,7 @@ func TestCleanupManagedSigningTruthfulOutcomes(t *testing.T) {
 			t.Fatal(err)
 		}
 		gitCfg := filepath.Join(home, ".gitconfig")
-		if err := configureGitSigning(t.Context(), gitCfg, GitHubUser{Name: "Manual", Email: "manual@example.invalid"}, pubPath); err != nil {
+		if err := configureGitSigning(t.Context(), home, gitCfg, gitCfg, GitHubUser{Name: "Manual", Email: "manual@example.invalid"}, pubPath); err != nil {
 			t.Fatal(err)
 		}
 		res, err := CleanupManagedSigning(t.Context(), CleanupManagedOptions{
@@ -1231,7 +1406,7 @@ func TestCleanupManagedSigningTruthfulOutcomes(t *testing.T) {
 			t.Fatal(err)
 		}
 		gitCfg := filepath.Join(home, ".gitconfig")
-		if err := configureGitSigning(t.Context(), gitCfg, GitHubUser{Name: "Manual", Email: "manual@example.invalid"}, pubPath); err != nil {
+		if err := configureGitSigning(t.Context(), home, gitCfg, gitCfg, GitHubUser{Name: "Manual", Email: "manual@example.invalid"}, pubPath); err != nil {
 			t.Fatal(err)
 		}
 		acc := &fakeGitHubAccount{

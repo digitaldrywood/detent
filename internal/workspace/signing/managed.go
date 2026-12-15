@@ -102,9 +102,10 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 		keyPath = DefaultManagedKeyPath(homeDir)
 	}
 	pubPath := keyPath + ".pub"
-	gitConfig := managedGitConfigPath(homeDir, opts.GitConfigPath)
+	explicitGitConfig := strings.TrimSpace(opts.GitConfigPath)
+	gitConfig := managedGitConfigPath(homeDir, explicitGitConfig)
 
-	preserved, report, err := detectExistingManualSigning(ctx, homeDir, gitConfig, keyPath, pubPath, opts.ExistingOwnership)
+	preserved, report, err := detectExistingManualSigning(ctx, homeDir, explicitGitConfig, keyPath, pubPath, opts.ExistingOwnership)
 	if err != nil {
 		return SetupManagedResult{}, err
 	}
@@ -120,7 +121,7 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 	if err != nil {
 		return SetupManagedResult{}, err
 	}
-	existingEmail, hasExistingEmail, emailErr := getGitConfig(ctx, gitConfig, "user.email")
+	existingEmail, hasExistingEmail, emailErr := getEffectiveGitConfig(ctx, homeDir, explicitGitConfig, "--get", "user.email")
 	if emailErr != nil {
 		return SetupManagedResult{}, fmt.Errorf("read git user.email: %w", emailErr)
 	}
@@ -438,12 +439,12 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 	if err != nil {
 		return SetupManagedResult{}, rollbackCreatedKey(err)
 	}
-	if err := configureGitSigning(ctx, gitConfig, user, pubPath); err != nil {
+	if err := configureGitSigning(ctx, homeDir, explicitGitConfig, gitConfig, user, pubPath); err != nil {
 		restoreConfigBounded(prevConfig)
 		return SetupManagedResult{}, rollbackCreatedKey(err)
 	}
 
-	report, err = verifyManagedSSHCommitSigning(ctx, homeDir, gitConfig, user, string(rawPub))
+	report, err = verifyManagedSSHCommitSigning(ctx, homeDir, explicitGitConfig, user, string(rawPub))
 	if err != nil {
 		restoreConfigBounded(prevConfig)
 		return SetupManagedResult{}, rollbackCreatedKey(err)
@@ -562,26 +563,47 @@ func CleanupManagedSigning(ctx context.Context, opts CleanupManagedOptions) (Cle
 	return result, nil
 }
 
-func detectExistingManualSigning(ctx context.Context, homeDir, gitConfig, keyPath, pubPath string, existingOwnership *ManagedKeyOwnership) (bool, Report, error) {
-	signingKey, hasSigningKey, err := getGitConfig(ctx, gitConfig, "user.signingkey")
+func detectExistingManualSigning(ctx context.Context, homeDir, explicitGitConfig, keyPath, pubPath string, existingOwnership *ManagedKeyOwnership) (bool, Report, error) {
+	signingKey, hasSigningKey, err := getEffectiveGitConfig(ctx, homeDir, explicitGitConfig, "--get", "user.signingkey")
 	if err != nil {
 		return false, Report{}, fmt.Errorf("read git user.signingkey: %w", err)
 	}
-	if !hasSigningKey || signingKey == "" {
-		return false, Report{}, nil
+	if hasSigningKey && signingKey != "" {
+		signingKey = expandHomePath(signingKey, homeDir)
+		if (sameManagedPath(signingKey, keyPath) || sameManagedPath(signingKey, pubPath)) && managedPathOwnedByMember(keyPath, pubPath, existingOwnership) {
+			return false, Report{}, nil
+		}
+		enabled, hasEnabled, err := getEffectiveGitConfig(ctx, homeDir, explicitGitConfig, "--bool", "--get", "commit.gpgsign")
+		if err != nil {
+			return false, Report{}, fmt.Errorf("read git commit.gpgsign: %w", err)
+		}
+		if !hasEnabled || enabled != "true" {
+			return false, Report{}, fmt.Errorf("%w: existing manual user.signingkey is configured without commit.gpgsign=true", ErrSigningKeyNotOwned)
+		}
+		report, err := probeReportWithConfig(ctx, homeDir, explicitGitConfig, Identity{})
+		if err != nil {
+			return false, Report{}, fmt.Errorf("%w: existing manual git signing configuration is unavailable: %w", ErrSigningKeyNotOwned, err)
+		}
+		if report.Signing == "unsigned" {
+			return false, Report{}, fmt.Errorf("%w: existing manual git signing configuration is unavailable", ErrSigningKeyNotOwned)
+		}
+		return true, report, nil
 	}
-	signingKey = expandHomePath(signingKey, homeDir)
-	if (sameManagedPath(signingKey, keyPath) || sameManagedPath(signingKey, pubPath)) && managedPathOwnedByMember(keyPath, pubPath, existingOwnership) {
-		return false, Report{}, nil
-	}
-	enabled, hasEnabled, err := getGitConfigWithFlags(ctx, gitConfig, "--bool", "--get", "commit.gpgsign")
+	enabled, hasEnabled, err := getEffectiveGitConfig(ctx, homeDir, explicitGitConfig, "--bool", "--get", "commit.gpgsign")
 	if err != nil {
 		return false, Report{}, fmt.Errorf("read git commit.gpgsign: %w", err)
 	}
-	if !hasEnabled || enabled != "true" {
-		return false, Report{}, fmt.Errorf("%w: existing manual user.signingkey is configured without commit.gpgsign=true", ErrSigningKeyNotOwned)
+	defaultKeyCmd, hasDefaultKeyCmd, err := getEffectiveGitConfig(ctx, homeDir, explicitGitConfig, "--get", "gpg.ssh.defaultKeyCommand")
+	if err != nil {
+		return false, Report{}, fmt.Errorf("read git gpg.ssh.defaultKeyCommand: %w", err)
 	}
-	report, err := probeReportWithConfig(ctx, homeDir, gitConfig, Identity{})
+	if !hasEnabled || enabled != "true" {
+		if hasDefaultKeyCmd && defaultKeyCmd != "" {
+			return false, Report{}, fmt.Errorf("%w: existing manual gpg.ssh.defaultKeyCommand is configured without commit.gpgsign=true", ErrSigningKeyNotOwned)
+		}
+		return false, Report{}, nil
+	}
+	report, err := probeReportWithConfig(ctx, homeDir, explicitGitConfig, Identity{})
 	if err != nil {
 		return false, Report{}, fmt.Errorf("%w: existing manual git signing configuration is unavailable: %w", ErrSigningKeyNotOwned, err)
 	}
@@ -842,11 +864,11 @@ func restoreGitSigningConfig(ctx context.Context, gitConfig string, snap gitSign
 	return errors.Join(errs...)
 }
 
-func configureGitSigning(ctx context.Context, gitConfig string, user GitHubUser, pubPath string) error {
+func configureGitSigning(ctx context.Context, homeDir, explicitGitConfig, gitConfig string, user GitHubUser, pubPath string) error {
 	if err := os.MkdirAll(filepath.Dir(gitConfig), 0o755); err != nil {
 		return fmt.Errorf("prepare git config directory: %w", err)
 	}
-	existingName, hasName, err := getGitConfig(ctx, gitConfig, "user.name")
+	existingName, hasName, err := getEffectiveGitConfig(ctx, homeDir, explicitGitConfig, "--get", "user.name")
 	if err != nil {
 		return fmt.Errorf("read git user.name: %w", err)
 	}
@@ -855,7 +877,7 @@ func configureGitSigning(ctx context.Context, gitConfig string, user GitHubUser,
 			return fmt.Errorf("configure git user.name: %w", err)
 		}
 	}
-	existingEmail, hasEmail, err := getGitConfig(ctx, gitConfig, "user.email")
+	existingEmail, hasEmail, err := getEffectiveGitConfig(ctx, homeDir, explicitGitConfig, "--get", "user.email")
 	if err != nil {
 		return fmt.Errorf("read git user.email: %w", err)
 	}
@@ -876,7 +898,7 @@ func configureGitSigning(ctx context.Context, gitConfig string, user GitHubUser,
 	return nil
 }
 
-func verifyManagedSSHCommitSigning(ctx context.Context, homeDir, gitConfig string, user GitHubUser, rawPub string) (_ Report, err error) {
+func verifyManagedSSHCommitSigning(ctx context.Context, homeDir, explicitGitConfig string, user GitHubUser, rawPub string) (_ Report, err error) {
 	scratch, err := gitexec.Scratch()
 	if err != nil {
 		return Report{}, fmt.Errorf("prepare signing verification scratch: %w", err)
@@ -885,7 +907,7 @@ func verifyManagedSSHCommitSigning(ctx context.Context, homeDir, gitConfig strin
 	if err := gitexec.InitScratch(ctx, scratch, "--quiet"); err != nil {
 		return Report{}, fmt.Errorf("initialize signing verification repo: %w", err)
 	}
-	policy, err := probeWithConfig(ctx, scratch, homeDir, gitConfig, Identity{Name: user.Name, Email: user.Email})
+	policy, err := probeWithConfig(ctx, scratch, homeDir, explicitGitConfig, Identity{Name: user.Name, Email: user.Email})
 	if err != nil {
 		return Report{}, fmt.Errorf("probe configured signing policy: %w", err)
 	}
@@ -896,11 +918,7 @@ func verifyManagedSSHCommitSigning(ctx context.Context, homeDir, gitConfig strin
 	if expectedEmail != "" && !strings.EqualFold(strings.TrimSpace(policy.Report.Identity.Email), expectedEmail) {
 		return Report{}, fmt.Errorf("%w: configured git user.email does not match authenticated GitHub account", ErrSigningKeyAccountMismatch)
 	}
-	env := []string{
-		"HOME=" + homeDir,
-		"GIT_CONFIG_GLOBAL=" + gitConfig,
-		"GIT_CONFIG_NOSYSTEM=1",
-	}
+	env := gitGlobalPolicyEnv(homeDir, explicitGitConfig)
 	if _, err := policy.Run(ctx, scratch, env, "commit", "--allow-empty", "-m", "Detent signing verification"); err != nil {
 		return Report{}, fmt.Errorf("create verified signed commit: %w", err)
 	}
@@ -915,21 +933,17 @@ func verifyManagedSSHCommitSigning(ctx context.Context, homeDir, gitConfig strin
 	}
 	cmd := exec.CommandContext(ctx, "git")
 	cmd.Args = []string{"git", "-C", scratch, "-c", "gpg.format=ssh", "-c", "gpg.ssh.allowedSignersFile=" + allowedSigners, "verify-commit", "HEAD"}
-	cmd.Env = append(gitexec.IsolatedEnvironment(), env...)
+	cmd.Env = gitGlobalConfigEnv(homeDir, explicitGitConfig)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return Report{}, fmt.Errorf("verify signed commit: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return policy.Report, nil
 }
 
-func probeWithConfig(ctx context.Context, source, homeDir, gitConfig string, fallback Identity) (Policy, error) {
+func probeWithConfig(ctx context.Context, source, homeDir, explicitGitConfig string, fallback Identity) (Policy, error) {
 	cmd := exec.CommandContext(ctx, "git")
 	cmd.Args = []string{"git", "-C", source, "config", "--null", "--list"}
-	cmd.Env = append(gitexec.IsolatedEnvironment(),
-		"HOME="+homeDir,
-		"GIT_CONFIG_GLOBAL="+gitConfig,
-		"GIT_CONFIG_NOSYSTEM=1",
-	)
+	cmd.Env = gitGlobalConfigEnv(homeDir, explicitGitConfig)
 	out, err := cmd.Output()
 	if err != nil {
 		return Policy{}, fmt.Errorf("read git signing configuration: %w", err)
@@ -967,11 +981,7 @@ func probeWithConfig(ctx context.Context, source, homeDir, gitConfig string, fal
 			return p, nil
 		}
 	}
-	p.environment = []string{
-		"HOME=" + homeDir,
-		"GIT_CONFIG_GLOBAL=" + gitConfig,
-		"GIT_CONFIG_NOSYSTEM=1",
-	}
+	p.environment = gitGlobalPolicyEnv(homeDir, explicitGitConfig)
 	p.config = []string{"-c", "gpg.format=" + p.format}
 	for _, key := range []string{"user.signingkey", "gpg.ssh.defaultKeyCommand", "gpg.ssh.allowedSignersFile", "gpg.ssh.revocationFile"} {
 		if value := read(key); value != "" {
@@ -991,14 +1001,86 @@ func probeWithConfig(ctx context.Context, source, homeDir, gitConfig string, fal
 	return p, nil
 }
 
-func probeReportWithConfig(ctx context.Context, homeDir, gitConfig string, fallback Identity) (_ Report, err error) {
+func probeReportWithConfig(ctx context.Context, homeDir, explicitGitConfig string, fallback Identity) (_ Report, err error) {
 	scratch, err := gitexec.Scratch()
 	if err != nil {
 		return Report{}, err
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(scratch)) }()
-	policy, err := probeWithConfig(ctx, scratch, homeDir, gitConfig, fallback)
+	policy, err := probeWithConfig(ctx, scratch, homeDir, explicitGitConfig, fallback)
 	return policy.Report, err
+}
+
+func gitGlobalConfigEnv(homeDir, explicitGitConfig string) []string {
+	explicitGitConfig = strings.TrimSpace(explicitGitConfig)
+	stripXDG := explicitGitConfig != "" || shouldIsolateXDGConfig(homeDir)
+	base := gitexec.IsolatedEnvironment()
+	env := make([]string, 0, len(base)+2)
+	for _, entry := range base {
+		key, _, _ := strings.Cut(entry, "=")
+		upper := strings.ToUpper(key)
+		if upper == "GIT_CONFIG_GLOBAL" || upper == "HOME" || (stripXDG && upper == "XDG_CONFIG_HOME") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	env = append(env, "HOME="+homeDir)
+	if explicitGitConfig != "" {
+		env = append(env, "GIT_CONFIG_GLOBAL="+explicitGitConfig)
+	}
+	return env
+}
+
+func gitGlobalPolicyEnv(homeDir, explicitGitConfig string) []string {
+	explicitGitConfig = strings.TrimSpace(explicitGitConfig)
+	env := []string{
+		"HOME=" + homeDir,
+		"GIT_CONFIG_NOSYSTEM=1",
+	}
+	if explicitGitConfig != "" {
+		env = append(env, "GIT_CONFIG_GLOBAL="+explicitGitConfig)
+	}
+	return env
+}
+
+func shouldIsolateXDGConfig(homeDir string) bool {
+	if strings.TrimSpace(homeDir) == "" {
+		return false
+	}
+	hostHome, err := os.UserHomeDir()
+	if err == nil && filepath.Clean(homeDir) == filepath.Clean(hostHome) {
+		return false
+	}
+	xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME"))
+	if xdg == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(homeDir), filepath.Clean(xdg))
+	if err != nil {
+		return true
+	}
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func getEffectiveGitConfig(ctx context.Context, homeDir, explicitGitConfig string, args ...string) (string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	cmd := exec.CommandContext(ctx, "git")
+	cmd.Args = append([]string{"git", "config", "--global", "--includes"}, args...)
+	cmd.Env = gitGlobalConfigEnv(homeDir, explicitGitConfig)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return strings.TrimSpace(string(out)), true, nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", false, ctxErr
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return "", false, nil
+	}
+	return "", false, fmt.Errorf("git config %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 }
 
 func getGitConfig(ctx context.Context, gitConfig, key string) (string, bool, error) {
