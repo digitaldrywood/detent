@@ -13,6 +13,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
+	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -65,7 +67,7 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 		}
 	}()
 
-	workflow, _, _, _ := r.runtimeSnapshot()
+	workflow, runtime, _, _ := r.runtimeSnapshot()
 	cfg := gateSecurityAuditConfig(workflow.Config)
 	if !cfg.Enabled {
 		return true, nil
@@ -78,6 +80,16 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 	if err != nil || input.Version == nil {
 		return err == nil, err
 	}
+	selection, _, backendConfig, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleSecurityAudit)
+	if routeErr != nil {
+		return false, routeErr
+	}
+	expectedModel := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, RoleSecurityAudit, selection))
+	selectionIssue := req.Issue
+	selectionIssue.Description = ""
+	if configured := agentselect.ConfiguredSelection(agentselect.ConfiguredRequest{Issue: selectionIssue, BaseModel: expectedModel, Role: RoleSecurityAudit, Config: workflow.Config, BackendConfig: backendConfig}); configured.Err == nil && configured.Model != "" {
+		expectedModel = configured.Model
+	}
 	if input.Diff == nil || input.Version.BaseSHA != input.Diff.BaseSHA || input.Version.HeadSHA != input.Diff.HeadSHA || input.Version.Repository != input.Diff.Repository {
 		return false, errors.New("security audit diff differs from the immutable version")
 	}
@@ -89,7 +101,8 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 	if err != nil {
 		return false, failedStep("security_audit", err)
 	}
-	if previous.Step != "" && previous.SecurityAudit != nil {
+	requireObserved := agentselect.HasExplicitStageSelection(workflow.Config.EffectiveModelSelection(), RoleSecurityAudit)
+	if previous.Step != "" && previous.SecurityAudit != nil && agentselect.VerifyStageExecutionIdentity(RoleSecurityAudit, selection.BackendID, backendConfig.Kind, expectedModel, previous.SecurityAudit.Identity, requireObserved) == nil {
 		err := execution.RecordSecurityAudit(ctx, *previous.SecurityAudit)
 		return previous.SecurityAudit.Verdict == "pass", failedStep("security_audit_publication", err)
 	}
@@ -144,6 +157,9 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 	}
 	_, err = r.Audit(ctx, SecurityAuditRequest{usageExecution: req.Execution, workAttemptID: req.WorkAttemptID, generation: req.Generation, Issue: req.Issue, Snapshot: snapshot, WorkspacePath: workspacePath, StartedAt: r.now(), SelectorContext: req.SelectorContext, OnUsageUpdate: req.OnUsageUpdate, evidence: publisher,
 		complete: func(ctx context.Context, audit SecurityAuditExecution) error {
+			if err := agentselect.VerifyStageExecutionIdentity(RoleSecurityAudit, selection.BackendID, backendConfig.Kind, expectedModel, audit.RuntimeIdentity, requireObserved); err != nil {
+				return err
+			}
 			run := audit.auditRun(snapshot)
 			review := tracker.SecurityAuditReview{VersionID: input.Version.ID, Identity: audit.RuntimeIdentity, SessionID: audit.SessionID, DiffDigest: input.Diff.Digest, Run: run}
 			dispositions, err := r.nativeAuditDispositions(ctx, run.ID)
@@ -220,6 +236,9 @@ func (r *Runner) auditNativeLanding(ctx context.Context, req RunRequest, target 
 	}
 	_, err = r.Audit(ctx, SecurityAuditRequest{landing: true, usageExecution: req.Execution, Issue: issue, Snapshot: snapshot, WorkspacePath: strings.TrimSpace(files.WorkspacePath), StartedAt: r.now(), SelectorContext: req.SelectorContext, OnUsageUpdate: req.OnUsageUpdate, evidence: publisher,
 		complete: func(ctx context.Context, audit SecurityAuditExecution) error {
+			if err := agentselect.VerifyStageExecutionIdentity(RoleSecurityAudit, "", "", "", audit.RuntimeIdentity, agentselect.HasExplicitStageSelection(workflow.Config.EffectiveModelSelection(), RoleSecurityAudit)); err != nil {
+				return err
+			}
 			run := audit.auditRun(snapshot)
 			dispositions, err := r.nativeAuditDispositions(ctx, run.ID)
 			if err != nil {

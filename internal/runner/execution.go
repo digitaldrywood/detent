@@ -15,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 
+	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -1833,7 +1834,7 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 	if !cfg.Enabled {
 		return nil
 	}
-	_, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleValidator)
+	selection, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleValidator)
 	ctx, cancel := r.finalizationContext(ctx, r.nativeWorkTimeout(workflow.Config, backend, durationFromMillis(cfg.TurnTimeoutMS)), NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
 	defer cancel()
 	defer r.startRuntimeHeartbeat(ctx, req, "validation")()
@@ -1846,6 +1847,14 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 	}
 	if routeErr != nil {
 		return routeErr
+	}
+	selectedModel := selection.Model
+	if override := strings.TrimSpace(cfg.Model); override != "" {
+		selectedModel = override
+	}
+	expectedModel := agentselect.EffectiveModel("", selectedModel, agentselect.DefaultModelForSelection(runtime.router, RoleValidator, selection))
+	if configured := agentselect.ConfiguredSelection(agentselect.ConfiguredRequest{Issue: req.Issue, BaseModel: expectedModel, Role: RoleValidator, Config: workflow.Config, BackendConfig: backend}); configured.Err == nil && configured.Model != "" {
+		expectedModel = configured.Model
 	}
 	reviewWorkspace, cleanupReview, err := prepareNoChangeReviewWorkspace(ctx, req, input)
 	if err != nil {
@@ -1877,7 +1886,12 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 		return result, recordStep(ctx, req.Execution, binding)
 	}
 	var result gate.ValidatorResult
-	if previous.Step != "" && previous.Validator != nil && previous.Validator.Verdict == gate.ValidatorVerdictPass {
+	var previousIdentity agentidentity.Identity
+	if previous.SessionFinalization != nil {
+		previousIdentity = previous.SessionFinalization.Finish.RuntimeIdentity
+	}
+	if previous.Step != "" && previous.Validator != nil && previous.Validator.Verdict == gate.ValidatorVerdictPass &&
+		agentselect.VerifyStageExecutionIdentity(RoleValidator, selection.BackendID, backend.Kind, expectedModel, previousIdentity, agentselect.HasExplicitStageSelection(workflow.Config.EffectiveModelSelection(), RoleValidator)) == nil {
 		result = *previous.Validator
 		err = r.reconcileSessionFinalization(ctx, req.Execution, result.SessionID, previous.SessionFinalization)
 		if err == nil {
@@ -1908,7 +1922,7 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 	if !ok {
 		return false, errors.New("required native implementation review producer is unavailable")
 	}
-	_, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleReview)
+	selection, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleReview)
 	ctx, cancel := r.finalizationContext(ctx, r.nativeWorkTimeout(workflow.Config, backend, 0), NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
 	defer cancel()
 	defer r.startRuntimeHeartbeat(ctx, req, "validation")()
@@ -1918,6 +1932,10 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 	}
 	if routeErr != nil {
 		return false, routeErr
+	}
+	expectedModel := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, RoleReview, selection))
+	if configured := agentselect.ConfiguredSelection(agentselect.ConfiguredRequest{Issue: req.Issue, BaseModel: expectedModel, Role: RoleReview, Config: workflow.Config, BackendConfig: backend}); configured.Err == nil && configured.Model != "" {
+		expectedModel = configured.Model
 	}
 	reviewWorkspace, cleanupReview, err := prepareNoChangeReviewWorkspace(ctx, req, input)
 	if err != nil {
@@ -1948,7 +1966,12 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 		return result, recordStep(ctx, req.Execution, binding)
 	}
 	var result gate.ValidatorResult
-	if previous.Step != "" && previous.Validator != nil && previous.Validator.Verdict == gate.ValidatorVerdictPass {
+	var previousIdentity agentidentity.Identity
+	if previous.SessionFinalization != nil {
+		previousIdentity = previous.SessionFinalization.Finish.RuntimeIdentity
+	}
+	if previous.Step != "" && previous.Validator != nil && previous.Validator.Verdict == gate.ValidatorVerdictPass &&
+		agentselect.VerifyStageExecutionIdentity(RoleReview, selection.BackendID, backend.Kind, expectedModel, previousIdentity, agentselect.HasExplicitStageSelection(workflow.Config.EffectiveModelSelection(), RoleReview)) == nil {
 		result = *previous.Validator
 		err = r.reconcileSessionFinalization(ctx, req.Execution, result.SessionID, previous.SessionFinalization)
 		if err == nil {

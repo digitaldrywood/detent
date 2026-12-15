@@ -72,7 +72,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 		return execution, err
 	}
 	reservation := landingProviderReservation(req.usageExecution)
-	if !req.landing {
+	if !req.landing || agentselect.HasExplicitStageSelection(workflow.Config.EffectiveModelSelection(), RoleSecurityAudit) {
 		reservation = nil
 	}
 	var selection agentselect.RouteSelection
@@ -181,6 +181,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 	var turns int64
 	var resume AgentResume
 	resumeUnsupported := false
+	requireObserved := agentselect.HasExplicitStageSelection(workflow.Config.EffectiveModelSelection(), RoleSecurityAudit)
 	usage := runobserve.NewSessionTokenUsage(false)
 	outputs := make([]securityaudit.ChunkOutput, 0, plan.Len())
 	for index := range plan.Len() {
@@ -221,6 +222,8 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 		turnStarted := false
 		runResult.ReportedCostMicros, runResult.CostSource = nil, ""
 		usageReport := &turnUsageReporter{baseline: previousUsage, startedAt: r.now(), sourceID: fmt.Sprintf("session_%d_chunk_%d", sessionID, index)}
+		chunkIdentity := runtimeIdentity
+		var chunkIdentityErr error
 		removeAuditWorkspace = false
 		turns++
 		execution.WorkerProcess = procgroup.Identity{}
@@ -288,6 +291,12 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 				update.Tokens = usage.Normalize(update.Tokens)
 			}
 			applyAgentUpdate(&runResult, update)
+			chunkUpdate := RunResult{RuntimeIdentity: chunkIdentity}
+			applyAgentUpdate(&chunkUpdate, update)
+			chunkIdentity = chunkUpdate.RuntimeIdentity
+			if chunkIdentityErr == nil && (chunkIdentity.ResolvedModel.Value != "" || chunkIdentity.BackendID != selection.BackendID || !strings.EqualFold(chunkIdentity.BackendKind, backendConfig.Kind)) {
+				chunkIdentityErr = agentselect.VerifyStageExecutionIdentity(RoleSecurityAudit, selection.BackendID, backendConfig.Kind, sessionModel, chunkIdentity, false)
+			}
 			if !update.AuxiliaryTurn && (update.Type == AgentUpdateTurnStarted || strings.TrimSpace(update.TurnID) != "") {
 				turnStarted = true
 			}
@@ -329,6 +338,14 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 			err = fmt.Errorf("run security audit turn: %w", turnErr)
 			break
 		}
+		if chunkIdentityErr != nil {
+			err = fmt.Errorf("%w: %w", ErrValidatorInfrastructure, chunkIdentityErr)
+			break
+		}
+		if identityErr := agentselect.VerifyStageExecutionIdentity(RoleSecurityAudit, selection.BackendID, backendConfig.Kind, sessionModel, chunkIdentity, requireObserved); identityErr != nil {
+			err = fmt.Errorf("%w: %w", ErrValidatorInfrastructure, identityErr)
+			break
+		}
 		if plan.Len() > 1 && (execution.WorkerProcess.PID <= 0 || execution.WorkerProcess.GroupID <= 0 || execution.WorkerProcess.StartedAt.IsZero()) {
 			err = errors.New("security audit chunk worker identity is unavailable")
 			break
@@ -359,6 +376,9 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 		execution.Result, execution.Output, err = plan.Aggregate(outputs)
 		if err == nil {
 			securityaudit.AttributeFindings(req.Snapshot.BaseSHA, req.Snapshot.HeadSHA, execution.Result.Findings, req.Snapshot.Checks)
+			if identityErr := agentselect.VerifyStageExecutionIdentity(RoleSecurityAudit, selection.BackendID, backendConfig.Kind, sessionModel, runResult.RuntimeIdentity, requireObserved); identityErr != nil {
+				err = fmt.Errorf("%w: %w", ErrValidatorInfrastructure, identityErr)
+			}
 		}
 	}
 	if err != nil {
