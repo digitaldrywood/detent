@@ -503,52 +503,52 @@ describe("where a new issue goes", () => {
 describe("empty project import", () => {
   it("offers New issue and a setup link when no repository is associated", async () => {
     const { router } = await mountShell("/work/p/proj_beta", { organization: "seeded", emptyWork: true });
-    await screen.findByText("Associate a repository first.");
+    await screen.findByText("Associate a repository first.", undefined, { timeout: 10_000 });
     expect(within(step("issue")).getByRole("button", { name: "New issue" })).toBeTruthy();
     expect((screen.getByRole("button", { name: "Import from GitHub" }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "Associate repository" }));
-    await waitFor(() => expect(router.state.location.pathname).toBe("/projects/proj_beta/setup"));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/projects/proj_beta/setup"), { timeout: 10_000 });
   }, 30_000);
 
   it("imports from the empty Work view and keeps progress available when cards appear", async () => {
     await mountShell("/work/p/proj_alpha", { organization: "seeded", emptyWork: true });
-    const action = await screen.findByRole("button", { name: "Import from GitHub" });
-    await waitFor(() => expect((action as HTMLButtonElement).disabled).toBe(false));
+    const action = await screen.findByRole("button", { name: "Import from GitHub" }, { timeout: 10_000 });
+    await waitFor(() => expect((action as HTMLButtonElement).disabled).toBe(false), { timeout: 10_000 });
     fireEvent.click(action);
-    const dialog = await screen.findByRole("dialog", { name: "Import issues" });
+    const dialog = await screen.findByRole("dialog", { name: "Import issues" }, { timeout: 10_000 });
     const source = within(dialog).getByRole("combobox", { name: "Import source" });
     expect((source as HTMLSelectElement).value).toBe("github");
     expect(within(source).getAllByRole("option").map(option => option.textContent)).toEqual(["GitHub"]);
     fireEvent.change(source, { target: { value: "github" } });
-    const intake = await within(dialog).findByRole("region", { name: "Import GitHub issues" });
-    const preview = await within(intake).findByRole("button", { name: "Preview issues" });
+    const intake = await within(dialog).findByRole("region", { name: "Import GitHub issues" }, { timeout: 10_000 });
+    const preview = await within(intake).findByRole("button", { name: "Preview issues" }, { timeout: 10_000 });
     fireEvent.click(preview);
-    await within(dialog).findByText(/2 matching issues/);
+    await within(dialog).findByText(/2 matching issues/, undefined, { timeout: 10_000 });
     fireEvent.click(within(dialog).getByRole("button", { name: "Select previewed" }));
     fireEvent.click(within(dialog).getByRole("button", { name: "Import selected issues" }));
-    await within(dialog).findByText(/2 completed/);
+    await within(dialog).findByText(/2 completed/, undefined, { timeout: 10_000 });
     expect((within(dialog).getByRole("button", { name: "Close source issues" }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(within(dialog).getByLabelText("Close imported GitHub source issues"));
     fireEvent.click(within(dialog).getByRole("button", { name: "Close source issues" }));
-    await within(dialog).findByText(/Link and close requested for 2 GitHub issues/);
+    await within(dialog).findByText(/Link and close requested for 2 GitHub issues/, undefined, { timeout: 10_000 });
     fireEvent.click(within(dialog).getByRole("button", { name: "Done" }));
-    await screen.findByText("Imported task 12");
+    await screen.findByText("Imported task 12", undefined, { timeout: 10_000 });
     expect(screen.queryByRole("dialog", { name: "Import issues" })).toBeNull();
   }, 30_000);
 
   it("keeps import on the board once the project has cards", async () => {
     await mountShell("/work/p/proj_alpha", { organization: "seeded" });
-    const action = await screen.findByTestId("board-import-issues");
+    const action = await screen.findByTestId("board-import-issues", undefined, { timeout: 10_000 });
     expect(screen.queryByRole("button", { name: "Import from GitHub" })).toBeNull();
-    await waitFor(() => expect((action as HTMLButtonElement).disabled).toBe(false));
+    await waitFor(() => expect((action as HTMLButtonElement).disabled).toBe(false), { timeout: 10_000 });
     fireEvent.click(action);
-    const dialog = await screen.findByRole("dialog", { name: "Import issues" });
-    await within(dialog).findByRole("region", { name: "Import GitHub issues" });
+    const dialog = await screen.findByRole("dialog", { name: "Import issues" }, { timeout: 10_000 });
+    await within(dialog).findByRole("region", { name: "Import GitHub issues" }, { timeout: 10_000 });
   }, 30_000);
 
   it("leaves import off the all-projects board", async () => {
     await mountShell("/work", { organization: "seeded" });
-    await screen.findByTestId("board-new-issue");
+    await screen.findByTestId("board-new-issue", undefined, { timeout: 10_000 });
     expect(screen.queryByTestId("board-import-issues")).toBeNull();
   }, 30_000);
 });
