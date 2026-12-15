@@ -490,6 +490,31 @@ func TestObserveRuntimeCoalescesBufferedObservations(t *testing.T) {
 			wantPhaseCount: 3,
 		},
 		{
+			name: "pending output heartbeat flushes on later tick with original timestamp",
+			run: func(t *testing.T, e *nativeExecution, now *time.Time) {
+				t0 := *now
+				if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{Phase: "finalizing", HeartbeatAt: t0}); err != nil {
+					t.Fatal(err)
+				}
+				outputAt := t0.Add(12 * time.Second)
+				*now = outputAt
+				if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{HeartbeatAt: outputAt}); err != nil {
+					t.Fatal(err)
+				}
+				*now = t0.Add(24 * time.Second)
+				if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{HeartbeatAt: t0}); err != nil {
+					t.Fatal(err)
+				}
+				if !e.runtimePublishedAt.Equal(outputAt) {
+					t.Fatalf("runtimePublishedAt = %v, want %v", e.runtimePublishedAt, outputAt)
+				}
+			},
+			wantRequests:   1,
+			wantPrior:      0,
+			wantPhase:      "finalizing",
+			wantPhaseCount: 2,
+		},
+		{
 			name: "preserves distinct usage observation",
 			run: func(t *testing.T, e *nativeExecution, now *time.Time) {
 				*now = now.Add(time.Second)

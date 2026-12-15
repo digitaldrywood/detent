@@ -13,7 +13,15 @@ const automaticOfferSQL = `(d.automatic_offer_slot IS NOT NULL OR d.follow_hub)`
 const currentAutomaticOfferSQL = `(d.automatic_offer_slot IS NULL
  OR (d.automatic_organization_revision=COALESCE(o.revision,0)
  AND d.automatic_runner_revision=CASE WHEN COALESCE(o.version,'')='' THEN COALESCE(t.revision,0) ELSE 0 END
- AND (d.expected_build_revision=b.revision OR (d.follow_hub AND b.running_version=d.version AND b.running_verified_release)) AND NOT d.automatic_offer_withdrawn))`
+ AND (d.expected_build_revision=b.revision
+  OR (d.follow_hub AND b.running_version=d.version AND b.running_verified_release)
+  OR (rec.request_id=d.request_id AND (rec.status IN ('draining','applying','restart_requested')
+   OR (rec.status='applied'
+    AND NOT (rec.execution_artifact AND rec.failure_reason='' AND EXISTS (SELECT 1 FROM runner_update_build_evidence ea WHERE ea.organization_id=rec.organization_id AND ea.runner_id=rec.runner_id AND ea.evidence_role='receipt_applied' AND ea.verified_release))
+    AND NOT EXISTS (SELECT 1 FROM runner_update_build_evidence er JOIN runner_update_build_evidence ea ON ea.organization_id=er.organization_id AND ea.runner_id=er.runner_id AND ea.evidence_role='receipt_applied' WHERE er.organization_id=rec.organization_id AND er.runner_id=rec.runner_id AND er.evidence_role='receipt_running' AND er.source<>'private_patched_source' AND ltrim(er.version,'v')=ltrim(ea.version,'v') AND er.commit_id=ea.commit_id AND er.sha256<>'' AND er.sha256=ea.sha256 AND er.os=ea.os AND er.architecture=ea.architecture))))
+  OR (rec.request_id IS DISTINCT FROM d.request_id AND l.state IN ('draining','updating') AND l.rollout_request_id=d.request_id AND l.target_version=d.version AND l.version=ltrim(b.running_version,'v') AND l.build_revision=b.running_commit
+   AND NOT (SELECT ` + releasePausedSQL + ` FROM (VALUES (d.organization_id,d.version,COALESCE(o.revision,0))) candidate(organization_id,version,revision))))
+ AND NOT d.automatic_offer_withdrawn))`
 
 func (s *Store) EnsureAutomaticRunnerOffer(ctx context.Context, record runnerstore.UpdateRequestRecord, policy runnerstore.AutomaticOfferPolicy) (string, error) {
 	if err := s.checkOrganization(record.OrganizationID); err != nil {

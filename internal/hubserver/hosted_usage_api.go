@@ -27,6 +27,7 @@ func (s *Service) registerHostedUsageRoutes(e *echo.Echo) {
 	e.GET("/api/v2/organizations/:organization/diagnostics/requests", s.hostedRequestMetrics, s.operatorAuthority)
 	e.GET("/api/v2/organizations/:organization/diagnostics", s.hostedDiagnostics, s.usageSessionOnly, s.operatorAuthority)
 	e.GET("/api/v2/organizations/:organization/reports", s.hostedReports, s.usageSessionOnly, s.operatorAuthority)
+	e.GET("/api/v2/organizations/:organization/reports/export", s.hostedReportExport, s.usageSessionOnly, s.operatorAuthority)
 	e.GET("/api/v2/organizations/:organization/reports/options", s.hostedReportOptions, s.usageSessionOnly, s.operatorAuthority)
 	e.GET("/api/v2/organizations/:organization/reports/shipped", s.hostedReportShipped, s.usageSessionOnly, s.operatorAuthority)
 	e.GET("/api/v2/organizations/:organization/reports/sprite-spend", s.hostedReportSpriteSpend, s.usageSessionOnly, s.operatorAuthority)

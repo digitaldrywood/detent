@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/mcp"
@@ -40,7 +41,10 @@ func (b *AgentBackend) RunTurnWithTools(ctx context.Context, req runner.AgentTur
 	executor, err := mcp.NewConnectionExecutor(definitions, func(callCtx context.Context, call operatortool.Call) (operatortool.Result, error) {
 		response, callErr := handle(callCtx, runner.AgentToolCall{Name: call.Name, Arguments: call.Arguments})
 		if callErr != nil || !response.Success {
-			message := response.Content
+			message := strings.TrimSpace(response.Content)
+			if message == "" && callErr != nil {
+				message = strings.TrimSpace(callErr.Error())
+			}
 			if message == "" {
 				message = "Worker tool refused the request"
 			}

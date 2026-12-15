@@ -19,7 +19,7 @@ import (
 func (rd Reader) Record(ctx context.Context, scope hubscope.NativeScope, id string) (corestore.WorkItem, eventstore.CollaborationVersion, error) {
 	var row corestore.WorkItem
 	var version eventstore.CollaborationVersion
-	err := rd.deps.Tenants.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+	err := rd.deps.Tenants.ReadTenant(ctx, scope.Organization, corestore.WorkloadOr(ctx, corestore.Serving), func(r tenantstore.Reader) error {
 		project, err := r.Project(ctx, scope.Project)
 		if err != nil {
 			return err
@@ -109,7 +109,7 @@ func (rd Reader) HydrateActorNames(ctx context.Context, organization tracker.Org
 		return nil
 	}
 	var names map[string]string
-	if err := rd.deps.Tenants.ReadTenant(ctx, organization, corestore.Serving, func(reader tenantstore.Reader) error {
+	if err := rd.deps.Tenants.ReadTenant(ctx, organization, corestore.WorkloadOr(ctx, corestore.Serving), func(reader tenantstore.Reader) error {
 		var err error
 		names, err = reader.AccessPublicNames(ctx, principals)
 		return err
@@ -151,7 +151,7 @@ func (rd Reader) BrowserPath(ctx context.Context, organization tracker.Organizat
 	}
 	var organizationSlug, projectSlug string
 	var number int64
-	err := rd.deps.Tenants.ReadTenant(ctx, organization, corestore.Serving, func(r tenantstore.Reader) error {
+	err := rd.deps.Tenants.ReadTenant(ctx, organization, corestore.WorkloadOr(ctx, corestore.Serving), func(r tenantstore.Reader) error {
 		row, err := r.WorkItemByNativeID(ctx, tracker.NativeWorkItemID(id))
 		if err != nil {
 			return err

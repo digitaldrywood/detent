@@ -22,10 +22,14 @@ func TestGitHubWebhookReplayRetryAndTenantIsolation(t *testing.T) {
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	now := time.Date(2026, 11, 7, 0, 0, 0, 0, time.UTC)
-	expectLatest := func(org tracker.OrganizationID, want *time.Time) {
+	expectLatest := func(org tracker.OrganizationID, want *time.Time, before ...time.Time) {
 		t.Helper()
+		var cutoff time.Time
+		if len(before) > 0 {
+			cutoff = before[0]
+		}
 		if err := repository.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
-			received, err := r.(projectstore.GitHubIntakeReader).LatestGitHubWebhookReceipt(t.Context())
+			received, err := r.(projectstore.GitHubIntakeReader).LatestGitHubWebhookReceipt(t.Context(), cutoff)
 			if want == nil {
 				if !errors.Is(err, corestore.ErrNotFound) {
 					t.Fatalf("org=%s empty latest=%v err=%v", org, received, err)
@@ -214,6 +218,8 @@ func TestGitHubWebhookReplayRetryAndTenantIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 		expectLatest(org, &latest)
+		expectLatest(org, &now, now)
+		expectLatest(org, nil, now.Add(-time.Second))
 		latestByOrganization[org] = latest
 		if err := repository.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
 			for _, id := range []string{"first", "second"} {

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
@@ -102,6 +103,10 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 	baseModel := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, RoleReview, selection))
 	agentSel := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: agentselect.SelectionRequest{Issue: req.Issue}, Process: processReq, BaseModel: baseModel, Role: RoleReview, Config: workflow.Config, BackendConfig: backendCfg, Backend: backend})
 	if agentSel.Err != nil {
+		classified := classifyAgentCapacityError(backend, selection, backendCfg, agentidentity.Identity{}, agentSel.Err, nil, r.now())
+		if isClassifiedStartupFailure(classified) {
+			return AgentToolResult{}, classified
+		}
 		return AgentToolResult{Content: fmt.Sprintf("resolve review model: %v", agentSel.Err), Success: false}, nil
 	}
 	model := agentselect.EffectiveModel("", agentSel.Model, baseModel)
@@ -150,6 +155,10 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 		MaxDuration:     reviewTimeout,
 	}, req.Execution, backendCfg.Kind, requestReviewMaxDiffBytes, nil)
 	if err != nil {
+		classified := classifyAgentCapacityError(backend, selection, backendCfg, agentidentity.Identity{}, err, nil, r.now())
+		if isClassifiedStartupFailure(classified) {
+			return AgentToolResult{}, classified
+		}
 		return AgentToolResult{Content: fmt.Sprintf("review turn failed (%s/%s): %v", backendCfg.Kind, model, err), Success: false}, nil
 	}
 	encoded, err := json.Marshal(requestReviewResponse{
@@ -424,6 +433,36 @@ func (r *Runner) handleRunRemoteCheck(ctx context.Context, req *RunRequest, call
 	return AgentToolResult{Content: string(encoded), Success: true}, nil
 }
 
+type remoteCheckProgress struct {
+	status             string
+	attempt            int
+	claimedByRunnerID  string
+	startedAt          time.Time
+	outputSummary      string
+	outputTruncated    bool
+	outputBytes        int64
+	artifactID         string
+	failureAttribution string
+}
+
+func remoteCheckProgressSnapshot(job tracker.RemoteCheckJob) remoteCheckProgress {
+	var startedAt time.Time
+	if job.StartedAt != nil {
+		startedAt = job.StartedAt.UTC()
+	}
+	return remoteCheckProgress{
+		status:             job.Status,
+		attempt:            job.Attempt,
+		claimedByRunnerID:  job.ClaimedByRunnerID,
+		startedAt:          startedAt,
+		outputSummary:      job.OutputSummary,
+		outputTruncated:    job.OutputTruncated,
+		outputBytes:        job.OutputBytes,
+		artifactID:         job.ArtifactID,
+		failureAttribution: job.FailureAttribution,
+	}
+}
+
 func (r *Runner) remoteCheckPollHeartbeat(ctx context.Context, cancel context.CancelCauseFunc, req *RunRequest, phase string) func(context.Context, tracker.RemoteCheckJob) {
 	if req == nil || req.Execution == nil {
 		return nil
@@ -440,15 +479,25 @@ func (r *Runner) remoteCheckPollHeartbeat(ctx context.Context, cancel context.Ca
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
-	lastBeat := nowFn()
-	emit(ctx, lastBeat)
-	return func(pollCtx context.Context, _ tracker.RemoteCheckJob) {
+	lastActivity := nowFn()
+	lastEmit := lastActivity
+	lastProgress := remoteCheckProgress{status: tracker.RemoteCheckJobStatusQueued}
+	emit(ctx, lastActivity)
+	return func(pollCtx context.Context, job tracker.RemoteCheckJob) {
 		now := nowFn()
-		if now.Sub(lastBeat) < remoteCheckHeartbeatInterval {
+		progress := remoteCheckProgressSnapshot(job)
+		if progress != lastProgress {
+			lastProgress = progress
+			lastActivity = now
+			lastEmit = now
+			emit(pollCtx, lastActivity)
 			return
 		}
-		lastBeat = now
-		emit(pollCtx, now)
+		if now.Sub(lastEmit) < remoteCheckHeartbeatInterval {
+			return
+		}
+		lastEmit = now
+		emit(pollCtx, lastActivity)
 	}
 }
 
@@ -492,7 +541,7 @@ func (r *Runner) runRemoteValidationCommand(ctx context.Context, req *RunRequest
 	}, remotecheck.SubmitOptions{
 		ExecutionTimeout: runRemoteCheckExecutionTimeout,
 		QueueTimeout:     runRemoteCheckQueueTimeout,
-		OnPoll:           r.remoteCheckPollHeartbeat(checkCtx, cancel, req, "validation"),
+		OnPoll:           r.remoteCheckPollHeartbeat(checkCtx, cancel, req, "finalizing"),
 	})
 	if err != nil {
 		return gate.CommandResult{}, fmt.Errorf("%w: %w", ErrRemoteValidationInfrastructure, err)

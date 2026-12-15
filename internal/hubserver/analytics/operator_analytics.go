@@ -41,6 +41,9 @@ func (s *Service) ExecuteRead(ctx context.Context, call operatortool.Call) (oper
 	if call.Name == operatortool.Reports && r.Scope == "organization" && s.deps.ReadOrganizationProductivity != nil {
 		return s.deps.ReadOrganizationProductivity(ctx, credential, r, w)
 	}
+	if call.Name == operatortool.ReportsExport && s.deps.ExportOperationsReport != nil {
+		return s.deps.ExportOperationsReport(ctx, credential, r, w)
+	}
 	if _, _, cursorErr := PagingContext(ctx, r.PopulationCursor); cursorErr != nil {
 		return operatortool.Result{}, operatortool.ErrInvalidArguments
 	}
@@ -116,6 +119,14 @@ func (s *Service) ReadReportFor(ctx context.Context, credential hubapi.APICreden
 	if r.PopulationCursor != "" && len(selected) > 1 {
 		return report, operatortool.ErrInvalidArguments
 	}
+	if len(selected) > 0 {
+		doneBlocked := requesttiming.TimeSpan(ctx, "analytics_blocked_nights_batch")
+		ctx, err = s.preloadBlockedNights(ctx, credential, r, w, selected)
+		doneBlocked()
+		if err != nil {
+			return report, err
+		}
+	}
 	for _, id := range selected {
 		scope := hubscope.NativeScope{Organization: tracker.OrganizationID(s.deps.OrganizationID), Project: tracker.ProjectID(id), Credential: credential}
 		projectCtx, _, err := PagingContext(context.WithValue(ctx, PagingKey{}, nil), r.PopulationCursor)
@@ -143,7 +154,7 @@ func (s *Service) ReadTenant(ctx context.Context, scope hubscope.NativeScope, r 
 	if s.deps.RunDetailContext != nil {
 		ctx = s.deps.RunDetailContext(ctx)
 	}
-	out := reportdata.NativeAnalyticsProject{ProjectID: string(scope.Project), Source: "native_change_landing_and_recorded_runtime", Window: w, PopulationLimit: reportdata.MaxAnalyticsPopulation, Unavailable: []string{"private_instruction_causality", "receipt_efficiency_quantiles"}, Digest: []reportdata.NativeAnalyticsBucket{}, Efficiency: []reportdata.NativeAnalyticsPhase{}, SkipReasons: []reportdata.NativeAnalyticsSkip{}}
+	out := reportdata.NativeAnalyticsProject{ProjectID: string(scope.Project), Source: "native_change_landing_and_recorded_runtime", Window: w, PopulationLimit: reportdata.MaxAnalyticsPopulation, Unavailable: []string{"private_instruction_causality", "receipt_efficiency_quantiles"}, Digest: []reportdata.NativeAnalyticsBucket{}, Efficiency: []reportdata.NativeAnalyticsPhase{}, SkipReasons: []reportdata.NativeAnalyticsSkip{}, BlockedNights: []operatortool.AnalyticsBlockedNight{}}
 	usageDone := requesttiming.TimeSpan(ctx, "analytics_usage")
 	usagePage, _, err := s.ReadUsagePopulation(ctx, scope, w)
 	usageDone()
@@ -301,6 +312,12 @@ func (s *Service) ReadTenant(ctx context.Context, scope hubscope.NativeScope, r 
 	}
 	done = requesttiming.TimeSpan(ctx, "analytics_residence")
 	err = s.ProjectResidence(ctx, scope, r, &out)
+	done()
+	if err != nil {
+		return out, err
+	}
+	done = requesttiming.TimeSpan(ctx, "analytics_blocked_nights")
+	err = s.ProjectBlockedNights(ctx, scope, r, &out)
 	done()
 	if err != nil {
 		return out, err

@@ -1019,9 +1019,6 @@ func TestPostgresReportsReadTypedWorkItemFacts(t *testing.T) {
 		if err := w.CreateAccessOrganization(ctx, accessstore.Organization{OrganizationID: organization, Name: "Example", CreatedAt: now}); err != nil {
 			return fmt.Errorf("create report organization: %w", err)
 		}
-		if _, err := w.CreateProjectRecord(ctx, projectstore.Record{Core: corestore.Project{OrganizationID: organization, ID: project, Name: "Example", Profile: "native"}, States: []tracker.NativeState{{Name: "Todo", Dispatchable: true}, {Name: "Done", Terminal: true}}}); err != nil {
-			return fmt.Errorf("create report project: %w", err)
-		}
 		return nil
 	}); err != nil {
 		var pgErr *pgconn.PgError
@@ -1029,6 +1026,16 @@ func TestPostgresReportsReadTypedWorkItemFacts(t *testing.T) {
 			t.Fatalf("write report fixture failed with SQLSTATE %s on constraint %s: %v", pgErr.Code, pgErr.ConstraintName, err)
 		}
 		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`INSERT INTO projects(organization_id,id,name,slug,profile) VALUES($1,$2,'Example','example','native')`,
+		`INSERT INTO project_slugs(organization_id,slug,project_id) VALUES($1,'example',$2)`,
+		`INSERT INTO project_settings(organization_id,project_id) VALUES($1,$2)`,
+		`INSERT INTO project_workflow_states(organization_id,project_id,name,terminal,dispatchable,board_rank) VALUES($1,$2,'Todo',false,true,0),($1,$2,'Done',true,false,1)`,
+	} {
+		if _, err := admin.ExecContext(ctx, stmt, organization, project); err != nil {
+			t.Fatalf("seed historical report project: %v", err)
+		}
 	}
 	for i, item := range []corestore.WorkItem{
 		{OrganizationID: organization, ProjectID: project, NativeID: "wi_report_bug", Number: 1, Title: "Example bug", IssueType: "bug", Priority: &priority, WorkflowStateName: &state, ActorKind: &actorKind, ActorPrincipalID: &actorID, CreatedAt: now},

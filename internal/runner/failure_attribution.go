@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
@@ -35,6 +36,9 @@ func RestoreFailureDecision(err error, decision tracker.FailureAttribution) erro
 func FailureDecision(err error) (tracker.FailureAttribution, bool) {
 	if errors.Is(err, ErrSessionMemoryCeilingExceeded) || errors.Is(err, ErrSessionDurationExceeded) {
 		return *certainFailureDecision(err), true
+	}
+	if isClassifiedStartupFailure(err) {
+		return tracker.FailureAttribution{Outcome: "instance", Reason: "backend startup or service unavailable"}, true
 	}
 	if decision := infrastructureFailureDecision(err); decision != nil {
 		return *decision, true
@@ -205,9 +209,15 @@ func infrastructureFailureDecision(err error) *tracker.FailureAttribution {
 			return decision
 		}
 	}
+	var stepErr *stepError
+	if errors.As(err, &stepErr) && stepErr.step == "checkpoint_recovery" {
+		return &tracker.FailureAttribution{Outcome: "instance", Reason: "checkpoint recovery failed"}
+	}
 	switch {
-	case errors.Is(err, ErrWorkspacePreparation), errors.As(err, &hook), errors.Is(err, ErrWorkerProcessReap), errors.Is(err, ErrValidatorInfrastructure), errors.Is(err, ErrRemoteValidationInfrastructure), errors.Is(err, ErrReviewConversationsUnavailable), errors.As(err, &unavailable), errors.As(err, &implementationReview):
+	case errors.Is(err, ErrWorkspacePreparation), errors.As(err, &hook), errors.Is(err, ErrWorkerProcessReap), errors.Is(err, ErrValidatorInfrastructure), errors.Is(err, ErrRemoteValidationInfrastructure), errors.Is(err, ErrReviewConversationsUnavailable), errors.Is(err, ErrWorkerGitHubTokenResolution), errors.As(err, &unavailable), errors.As(err, &implementationReview):
 		return &tracker.FailureAttribution{Outcome: "instance", Reason: "typed instance infrastructure failure"}
+	case errors.Is(err, artifact.ErrStorage), errors.Is(err, artifact.ErrAuthorization):
+		return &tracker.FailureAttribution{Outcome: "instance", Reason: "artifact storage or authorization unavailable"}
 	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.ErrClosedPipe):
 		return &tracker.FailureAttribution{Outcome: "instance", Reason: "backend transport unavailable"}
 	}

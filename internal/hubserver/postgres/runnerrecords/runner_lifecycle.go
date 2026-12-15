@@ -49,6 +49,17 @@ func (s *Store) RunnerLifecycle(ctx context.Context, id string) (*runnerauth.Lif
 	return &current.Lifecycle, nil
 }
 
+func (s *Store) RunnerLifecycleRecord(ctx context.Context, id string) (*runnerstore.LifecycleRecord, error) {
+	current, err := s.currentLifecycle(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return &runnerstore.LifecycleRecord{
+		Lifecycle:        current.Lifecycle,
+		RolloutRequestID: current.rollout.RequestID,
+	}, nil
+}
+
 func (s *Store) RunnerLifecycleHistory(ctx context.Context, id string, limit int) ([]runnerstore.LifecycleTransition, error) {
 	if limit < 1 || limit > 100 {
 		return nil, runnerstore.ErrInvalidRecord
@@ -328,9 +339,19 @@ func (s *Store) ReportRunnerLifecycle(ctx context.Context, id string, r runnerau
 			next.rollout = rollout
 			next.rolloutGeneration = old.processGeneration
 			next.rolloutRestarting = false
+		case r.State == runnerauth.LifecycleDraining:
+			if rollout.RequestID != "" {
+				next.rollout = rollout
+				next.rolloutGeneration = 0
+				next.rolloutRestarting = false
+			} else if old.rolloutGeneration != old.processGeneration {
+				next.rollout = runnerstore.Rollout{}
+				next.rolloutGeneration = 0
+				next.rolloutRestarting = false
+			}
 		case r.State == runnerauth.LifecycleShuttingDown && r.Reason == "update":
 			next.rolloutRestarting = true
-		case r.State == runnerauth.LifecycleReady && old.State == runnerauth.LifecycleUpdating:
+		case r.State == runnerauth.LifecycleReady && (old.State == runnerauth.LifecycleUpdating || old.State == runnerauth.LifecycleDraining && old.rolloutGeneration != old.processGeneration):
 			next.rollout = runnerstore.Rollout{}
 			next.rolloutGeneration = 0
 			next.rolloutRestarting = false

@@ -14,11 +14,13 @@ var ErrDenied = accessstore.ErrDenied
 var ErrUnavailable = errors.New("tenant authority storage is unavailable")
 
 type RequestIdentity struct {
-	Local               bool
-	Organization        tracker.OrganizationID
-	CredentialHash      string
-	RenewalRunner       string
-	RenewalOrganization tracker.OrganizationID
+	Local                      bool
+	Organization               tracker.OrganizationID
+	CredentialHash             string
+	RenewalRunner              string
+	RenewalOrganization        tracker.OrganizationID
+	SigningCleanupRunner       string
+	SigningCleanupOrganization tracker.OrganizationID
 }
 
 type Requirement struct {
@@ -34,14 +36,15 @@ type Principal struct {
 }
 
 type Scope struct {
-	organization tracker.OrganizationID
-	principal    Principal
-	runner       runnerauth.Identity
-	generation   int64
-	expires      *time.Time
-	created      time.Time
-	renewal      bool
-	proof        RequestIdentity
+	organization   tracker.OrganizationID
+	principal      Principal
+	runner         runnerauth.Identity
+	generation     int64
+	expires        *time.Time
+	created        time.Time
+	renewal        bool
+	signingCleanup bool
+	proof          RequestIdentity
 }
 
 func (s Scope) Organization() tracker.OrganizationID { return s.organization }
@@ -71,7 +74,7 @@ func (s Scope) ValidAt(now time.Time) error {
 	if s.organization == "" || s.principal.CredentialID == "" || now.Before(s.created) {
 		return ErrDenied
 	}
-	if !s.renewal && (s.expires != nil && !now.Before(*s.expires) || s.RunnerID() != "" && !now.Before(s.runner.ExpiresAt)) {
+	if !s.renewal && !s.signingCleanup && (s.expires != nil && !now.Before(*s.expires) || s.RunnerID() != "" && !now.Before(s.runner.ExpiresAt)) {
 		return ErrDenied
 	}
 	return nil

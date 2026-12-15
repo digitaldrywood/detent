@@ -224,7 +224,7 @@ func (d Deps) nativeClaimForeignCompetitorBound(ctx context.Context, scope hubsc
 					if err != nil {
 						return err
 					}
-					if !NativeClaimProjectEnabled(project) {
+					if !NativeClaimProjectEnabledAt(project, now) {
 						pctx.missing = true
 						projectContexts[projectID] = pctx
 						continue

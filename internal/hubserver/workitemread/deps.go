@@ -37,5 +37,5 @@ func (rd Reader) accessRead(ctx context.Context, organization tracker.Organizati
 	if rd.deps.Access == nil {
 		return hubapi.NativeWorkItemStorageUnavailable()
 	}
-	return rd.deps.Access.ReadTenant(ctx, organization, corestore.Serving, read)
+	return rd.deps.Access.ReadTenant(ctx, organization, corestore.WorkloadOr(ctx, corestore.Serving), read)
 }

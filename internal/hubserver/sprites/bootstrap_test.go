@@ -89,6 +89,8 @@ func TestSpritePoolForkBootstrapShell(t *testing.T) {
 		filepath.Join(root, ".config", "detent-runner", "global.yaml"),
 		filepath.Join(root, ".config", "detent-runner", "detent.log"),
 		filepath.Join(root, ".local", "lib", "detent-sprite-runner", "start"),
+		filepath.Join(root, ".ssh", "detent_signing_ed25519"),
+		filepath.Join(root, ".ssh", "detent_signing_ed25519.pub"),
 		filepath.Join(root, "detent-runner", "prj_stale", ".detent", "workspaces", "stale-wt", "dirty.txt"),
 		filepath.Join(localWork, "prj_stale", ".detent", "workspaces", "stale-wt", "dirty.txt"),
 	}
@@ -105,6 +107,7 @@ func TestSpritePoolForkBootstrapShell(t *testing.T) {
 		filepath.Join(root, ".config", "gh", "hosts.yml"),
 		filepath.Join(root, ".claude", "credentials.json"),
 		filepath.Join(root, ".codex", "auth.json"),
+		filepath.Join(root, ".ssh", "id_manual"),
 	}
 	for _, path := range preservedAuth {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {

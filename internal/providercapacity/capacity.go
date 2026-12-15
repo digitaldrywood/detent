@@ -1,17 +1,21 @@
 package providercapacity
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net/mail"
 	"os"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/digitaldrywood/detent/internal/regularfile"
 )
 
 const MaxAge = 2 * time.Minute
@@ -94,7 +98,14 @@ type ModelDetail struct {
 	Legacy bool `json:"legacy,omitempty"`
 }
 
-const MaxUsageWindows = 8
+const (
+	MaxModels       = 128
+	MaxUsageWindows = 8
+)
+
+func ValidModelID(id string) bool {
+	return token.MatchString(id)
+}
 
 type UsageWindow struct {
 	Kind        string    `json:"kind"`
@@ -109,6 +120,7 @@ func ValidUsageKind(kind string) bool {
 
 type LocalBackend struct {
 	Identity string
+	Provider string
 	Models   []string
 }
 
@@ -175,6 +187,7 @@ type Report struct {
 	Backend            string         `json:"backend"`
 	AccountAlias       string         `json:"account_alias"`
 	AccountLabel       string         `json:"account_label,omitempty"`
+	AccountState       string         `json:"account_state,omitempty"`
 	SharedAccountAlias string         `json:"shared_account_alias,omitempty"`
 	Models             []string       `json:"models"`
 	ModelDetails       []ModelDetail  `json:"model_details,omitempty"`
@@ -216,11 +229,17 @@ func Validate(reports []Report) error {
 		if !ValidAccountLabel(r.AccountLabel) {
 			return errors.New("provider account label must be a bounded single-line identifier")
 		}
+		if !ValidAccountState(r.AccountState) {
+			return errors.New("provider account state must be signed_in, signed_out or unknown")
+		}
+		if r.AccountState == "signed_out" && r.AccountLabel != "" {
+			return errors.New("signed-out provider report must not carry an account label")
+		}
 		if seen[r.Backend] {
 			return errors.New("each backend must identify exactly one local account")
 		}
 		seen[r.Backend] = true
-		if r.MaxConcurrent < 0 || r.MaxConcurrent > 10000 || len(r.Models) == 0 || len(r.Models) > 128 {
+		if r.MaxConcurrent < 0 || r.MaxConcurrent > 10000 || len(r.Models) == 0 || len(r.Models) > MaxModels {
 			return errors.New("provider reports need 1 to 128 models and an optional concurrency limit between 1 and 10000")
 		}
 		for _, model := range r.Models {
@@ -300,15 +319,14 @@ func (r Report) Detail(model string) (ModelDetail, bool) {
 }
 
 func Load(path string) (reports []Report, resultErr error) {
-	file, err := os.Open(path)
+	raw, err := regularfile.ReadFileLimit(path, 256*1024+1)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("provider capacity report file is unavailable: %w", os.ErrNotExist)
 		}
 		return nil, errors.New("provider capacity report file is unavailable")
 	}
-	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
-	decoder := json.NewDecoder(io.LimitReader(file, 256*1024+1))
+	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&reports); err != nil {
 		return nil, errors.New("provider capacity report file must contain only the supported report fields")
@@ -384,6 +402,38 @@ func ValidAccountLabel(label string) bool {
 		}
 	}
 	return true
+}
+
+func ValidAccountEmail(label string) bool {
+	if label == "" || !ValidAccountLabel(label) {
+		return false
+	}
+	if strings.ContainsAny(label, " \t\r\n<>\"\\;,:") {
+		return false
+	}
+	addr, err := mail.ParseAddress(label)
+	if err != nil || addr.Name != "" || addr.Address != label {
+		return false
+	}
+	local, domain, ok := strings.Cut(addr.Address, "@")
+	if !ok || local == "" || domain == "" || strings.Contains(domain, "'") || !strings.Contains(domain, ".") || strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") || strings.Contains(domain, "..") {
+		return false
+	}
+	return true
+}
+
+func ValidAccountState(state string) bool {
+	return slices.Contains([]string{"", "signed_in", "signed_out", "unknown"}, state)
+}
+
+func (r Report) AccountStateValue() string {
+	if r.AccountState != "" {
+		return r.AccountState
+	}
+	if r.AccountLabel != "" {
+		return "signed_in"
+	}
+	return "unknown"
 }
 
 func ValidBilling(billing string) bool {

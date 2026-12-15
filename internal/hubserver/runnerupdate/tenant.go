@@ -60,9 +60,9 @@ func (s *Service) StoreObservation(ctx context.Context, writer tenantstore.Write
 		return err
 	}
 	lifecycleOwner, ok := writer.(runnerstore.LifecycleReader)
-	var lifecycle *runnerauth.Lifecycle
+	var lifecycle *runnerstore.LifecycleRecord
 	if ok {
-		lifecycle, err = lifecycleOwner.RunnerLifecycle(ctx, identity.RunnerID)
+		lifecycle, err = lifecycleOwner.RunnerLifecycleRecord(ctx, identity.RunnerID)
 		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
 			return err
 		}
@@ -71,7 +71,7 @@ func (s *Service) StoreObservation(ctx context.Context, writer tenantstore.Write
 	if !supportsLifecycle && !report.Supported {
 		return nil
 	}
-	return s.reconcileTarget(ctx, writer, identity, state, *report, now, supportsLifecycle, releasePublished)
+	return s.reconcileTarget(ctx, writer, identity, state, *report, now, lifecycle, releasePublished)
 }
 
 func carryValidReceipt(report *runnerauth.UpdateObservation, stored *runnerauth.UpdateObservation) *runnerauth.UpdateReceipt {
@@ -86,13 +86,14 @@ func carryValidReceipt(report *runnerauth.UpdateObservation, stored *runnerauth.
 	return stored.Receipt
 }
 
-func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer, identity runnerstore.Identity, state runnerstore.UpdateState, report runnerauth.UpdateObservation, now time.Time, lifecycle bool, published bool) error {
+func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer, identity runnerstore.Identity, state runnerstore.UpdateState, report runnerauth.UpdateObservation, now time.Time, lifecycle *runnerstore.LifecycleRecord, published bool) error {
+	supportsLifecycle := lifecycle != nil && lifecycle.MatchesBuild(report.Running)
 	policy, err := readTargetPolicy(ctx, writer, identity.RunnerID)
 	if err != nil {
 		return err
 	}
 	version, held := policy.target(Target(s.deps.Version))
-	if state.AutomaticOfferIsObsolete(version) && !automaticOfferRetained(state, report.Receipt, version) {
+	if state.AutomaticOfferIsObsolete(version) && (held || !automaticOfferRetained(state, report.Receipt, lifecycle, report.Running, version)) {
 		owner, ok := writer.(runnerstore.AutomaticOfferWriter)
 		if !ok {
 			return hubapi.RunEventStorageUnavailable()
@@ -103,7 +104,7 @@ func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer
 		state.Desired = nil
 	}
 	if !published && !held {
-		return nil
+		return s.reconcilePendingSelection(ctx, writer, identity, state, report, now, lifecycle, version, held)
 	}
 	probe := &runnerauth.UpdateRequest{Version: version}
 	allowed, err := offerAllowedForTarget(ctx, writer, probe, version, held)
@@ -111,23 +112,30 @@ func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer
 		return err
 	}
 	if !allowed {
-		return nil
+		return s.reconcilePendingSelection(ctx, writer, identity, state, report, now, lifecycle, version, held)
 	}
 	comparison, err := update.CompareVersions(version, report.Running.Version)
 	repair := comparison == 0 && report.Running.Source == "release" && !report.Running.VerifiedRelease
 	if version == "" || err != nil || comparison < 0 && !held || comparison == 0 && !repair {
-		return nil
+		return s.reconcilePendingSelection(ctx, writer, identity, state, report, now, lifecycle, version, held)
 	}
 	current := state.Desired
 	if current != nil {
 		sameTarget := current.Version == strings.TrimPrefix(version, "v")
-		staleBuild := (lifecycle || state.DesiredAutomatic && strings.TrimPrefix(report.Running.Version, "v") != current.Version) && sameTarget && current.ExpectedBuildRevision != report.Revision
+		active := activeInstall(*current, report.Receipt, lifecycle, report.Running)
+		if sameTarget && active {
+			return nil
+		}
+		if !state.DesiredAutomatic && sameTarget {
+			return s.reconcilePendingSelection(ctx, writer, identity, state, report, now, lifecycle, version, held)
+		}
+		staleBuild := !active && (supportsLifecycle || strings.TrimPrefix(report.Running.Version, "v") != current.Version) && sameTarget && current.ExpectedBuildRevision != report.Revision
 		staleRefusal := repair && current.ExpectedBuildRevision != report.Revision && report.Receipt != nil && report.Receipt.Request.Matches(*current) && report.Receipt.Status == "refused"
 		if sameTarget && !staleRefusal && !staleBuild {
 			return nil
 		}
-		if !held && !staleBuild && !superseded(*current, report.Receipt, version) {
-			return nil
+		if !held && !staleBuild && !superseded(*current, report.Receipt, lifecycle, report.Running, version) {
+			return s.reconcilePendingSelection(ctx, writer, identity, state, report, now, lifecycle, version, held)
 		}
 	}
 	urgent, err := writer.RunnerUrgentUpdate(ctx)
@@ -141,11 +149,11 @@ func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer
 	if urgentAllowed && !held {
 		comparison, err := update.CompareVersions(urgent.Request.Version, report.Running.Version)
 		urgentOlderThanTarget, targetErr := update.CompareVersions(urgent.Request.Version, version)
-		if err == nil && comparison > 0 && (targetErr != nil || urgentOlderThanTarget >= 0 || !superseded(*urgent.Request, report.Receipt, version)) {
+		if err == nil && comparison > 0 && (targetErr != nil || urgentOlderThanTarget >= 0 || !superseded(*urgent.Request, report.Receipt, lifecycle, report.Running, version)) {
 			return nil
 		}
 	}
-	request := runnerauth.UpdateRequest{ID: hubapi.NewID("update"), RequestedAt: canonicalTime(now), Service: "detent", Version: strings.TrimPrefix(version, "v"), Release: true, FromRelease: true, FollowHub: !lifecycle && !held, ExpectedBuildRevision: report.Revision}
+	request := runnerauth.UpdateRequest{ID: hubapi.NewID("update"), RequestedAt: canonicalTime(now), Service: "detent", Version: strings.TrimPrefix(version, "v"), Release: true, FromRelease: true, FollowHub: !supportsLifecycle && !held, ExpectedBuildRevision: report.Revision}
 	if err := request.Validate(); err != nil {
 		return hubapi.PublicInvalid("The current runner update request is invalid")
 	}
@@ -168,6 +176,58 @@ func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer
 		return err
 	}
 	return writer.SetRunnerUpdateDesired(ctx, identity.RunnerID, identity.Revision, requestID)
+}
+
+func (s *Service) reconcilePendingSelection(ctx context.Context, writer tenantstore.Writer, identity runnerstore.Identity, state runnerstore.UpdateState, report runnerauth.UpdateObservation, now time.Time, lifecycle *runnerstore.LifecycleRecord, target string, held bool) error {
+	supportsLifecycle := lifecycle != nil && lifecycle.MatchesBuild(report.Running)
+	current := state.Desired
+	if current == nil || state.DesiredAutomatic {
+		return nil
+	}
+	if current.ExpectedBuildRevision == report.Revision {
+		return nil
+	}
+	if activeInstall(*current, report.Receipt, lifecycle, report.Running) {
+		return nil
+	}
+	sameVersion := strings.TrimPrefix(report.Running.Version, "v") == strings.TrimPrefix(current.Version, "v")
+	repair := sameVersion && current.Release && report.Running.Source == "release" && !report.Running.VerifiedRelease
+	staleRefusal := repair && report.Receipt != nil && report.Receipt.Request.Matches(*current) && report.Receipt.Status == "refused"
+	if report.Receipt != nil && report.Receipt.Request.Matches(*current) && !staleRefusal {
+		return nil
+	}
+	if sameVersion && !supportsLifecycle && !repair {
+		return nil
+	}
+	if report.Discovery == "unknown" {
+		return nil
+	}
+	if current.Version != report.AvailableVersion && !repair {
+		return nil
+	}
+	if !current.Release && !report.Pending {
+		return nil
+	}
+	allowed, err := offerAllowedForTarget(ctx, writer, current, target, held)
+	if err != nil || !allowed {
+		return err
+	}
+	request := *current
+	request.ID = hubapi.NewID("update")
+	request.RequestedAt = canonicalTime(now)
+	request.ExpectedBuildRevision = report.Revision
+	if err := request.Validate(); err != nil {
+		return hubapi.PublicInvalid("The current runner update request is invalid")
+	}
+	record := runnerstore.UpdateRequestRecord{
+		OrganizationID: identity.OrganizationID,
+		RunnerID:       identity.RunnerID,
+		Request:        request,
+	}
+	if err := writer.CreateRunnerUpdateRequest(ctx, record); err != nil {
+		return err
+	}
+	return writer.SetRunnerUpdateDesired(ctx, identity.RunnerID, identity.Revision, request.ID)
 }
 
 func (s *Service) View(ctx context.Context, scope hubapi.Scope, runnerID string) (runnerauth.UpdateView, error) {

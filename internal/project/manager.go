@@ -151,6 +151,9 @@ func ManagerConfigFromGlobal(cfg globalconfig.Config) ManagerConfig {
 		projects[index].GlobalCPU = cfg.Global.CPU
 		projects[index].GlobalHooks = cfg.Hooks
 		projects[index].GlobalJobSlots = cfg.Global.MaxConcurrentAgents
+		if strings.TrimSpace(cfg.Client.IdentityFile) != "" {
+			projects[index].ManagedWorkspaceRoot = strings.TrimSpace(cfg.WorkspaceRoot)
+		}
 		if cfg.Global.ActiveHours != nil {
 			activeHours := cfg.Global.ActiveHours.Normalize()
 			projects[index].GlobalActiveHours = &activeHours

@@ -189,6 +189,10 @@ func (s *Service) persistRunnerCapacityCommand(ctx context.Context, scope hubsco
 	return s.runnerCapacityDeps().PersistRunnerCapacityCommand(ctx, scope, resource, request)
 }
 
+func (s *Service) clearCapacityOutagesCommand(ctx context.Context, scope hubscope.NativeScope, request runnerfleet.CapacityClearRequest) (any, error) {
+	return s.runnerCapacityDeps().ClearProviderCapacityOutages(ctx, scope, request)
+}
+
 func (s *Service) updateRunnerCapacity(c echo.Context) error {
 	return s.runnerCapacityDeps().UpdateRunnerCapacity(c)
 }
@@ -220,6 +224,10 @@ func (s *Service) runnerIdentityDeps() runnerfleet.IdentityDeps {
 
 func (s *Service) getRunnerIdentity(c echo.Context) error {
 	return s.runnerIdentityDeps().GetRunnerIdentity(c)
+}
+
+func (s *Service) updateRunnerSigningKey(c echo.Context) error {
+	return s.runnerIdentityDeps().UpdateRunnerSigningKey(c)
 }
 
 func (s *Service) renewRunnerIdentity(c echo.Context) error {
@@ -481,8 +489,15 @@ func normalizeRunnerDependencyDisposition(data *tracker.NativeRunData, project p
 	executionapi.NormalizeRunnerDependencyDisposition(data, project)
 }
 
-func (s *Service) prepareRunnerDependencies(ctx context.Context, scope hubscope.NativeScope, source corestore.WorkItem, event tracker.NativeRunEvent) (*preparedRunnerDependencies, bool, error) {
-	state, changed, err := s.runnerDependencyDeps().PrepareRunnerDependencies(ctx, scope, source, event)
+func (s *Service) prepareRunnerDependencies(ctx context.Context, scope hubscope.NativeScope, details attachment.DetailStore, source corestore.WorkItem, event tracker.NativeRunEvent) (*preparedRunnerDependencies, bool, error) {
+	deps := s.runnerDependencyDeps()
+	if details != nil {
+		deps.Details = func() attachment.DetailStore { return details }
+		deps.PrepareFields = func(ctx context.Context, organization tracker.OrganizationID, plan hubrecords.WorkItemRecordPlan) (hubrecords.WorkItemRecordFields, error) {
+			return s.PrepareWorkItemFieldsWithDetails(ctx, details, organization, plan)
+		}
+	}
+	state, changed, err := deps.PrepareRunnerDependencies(ctx, scope, source, event)
 	if state == nil {
 		return nil, changed, err
 	}
@@ -1057,6 +1072,8 @@ func (s *Service) runnerClaimHTTPDeps() claimapi.HTTPDeps {
 		TTL:               apiTTL,
 		Claim:             s.claimNativeIssueTenant,
 		PreviewCandidates: s.previewProviderCandidatesTenant,
+		ListOutages:       s.runnerClaimDeps().ListProviderOutagesTenant,
+		MutateOutage:      s.runnerClaimDeps().MutateProviderOutageTenant,
 		RespondLease:      s.respondNativeLeaseTenant,
 		RenewLease:        s.renewNativeLeaseTenant,
 		ReleaseLease:      s.releaseNativeLeaseTenant,
@@ -1072,6 +1089,14 @@ func (s *Service) claimNativeIssue(c echo.Context) error {
 
 func (s *Service) previewProviderCandidates(c echo.Context) error {
 	return s.runnerClaimHTTPDeps().PreviewProviderCandidates(c)
+}
+
+func (s *Service) listProviderOutages(c echo.Context) error {
+	return s.runnerClaimHTTPDeps().ListProviderOutages(c)
+}
+
+func (s *Service) mutateProviderOutage(c echo.Context) error {
+	return s.runnerClaimHTTPDeps().MutateProviderOutage(c)
 }
 
 func (s *Service) renewNativeLease(c echo.Context) error {

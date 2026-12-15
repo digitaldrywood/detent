@@ -204,6 +204,9 @@ func TestNativeRetention(t *testing.T) {
 		if err := f.service.maintainNativeRetention(t.Context(), now); !errors.Is(err, archiveErr) {
 			t.Fatalf("retention error=%v", err)
 		}
+		if _, err := f.service.conversations.CompactEventsPG(t.Context(), f.project.OrganizationID, now); err != nil {
+			t.Fatalf("compaction error=%v", err)
+		}
 		var deltas int
 		if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM conversation_events WHERE organization_id=$1 AND conversation_id=$2 AND type='message.delta'`, f.project.OrganizationID, record.ID).Scan(&deltas); err != nil {
 			t.Fatal(err)

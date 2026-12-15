@@ -8,21 +8,26 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 func TestNoChangeCompletionRequiresCurrentSourceGateReceipts(t *testing.T) {
 	for _, test := range []struct {
-		name    string
-		merging bool
-		missing string
-		reject  string
-		stale   bool
-		audit   bool
-		want    string
+		name        string
+		merging     bool
+		missing     string
+		reject      string
+		stale       bool
+		audit       bool
+		auditPassed bool
+		emptyOnly   bool
+		want        string
 	}{
 		{name: "accepted evidence closes without a Change", want: "Done"},
 		{name: "empty Change from merging completes without landing", merging: true, want: "Done"},
+		{name: "repeated nothing_to_land with accepted evidence and security audit completes Done", merging: true, audit: true, auditPassed: true, want: "Done"},
+		{name: "repeated nothing_to_land count alone without completion evidence cannot complete", merging: true, emptyOnly: true, want: "Rework"},
 		{name: "stale claim reverified on current base", stale: true, want: "Done"},
 		{name: "review rejection returns to implementation", reject: "review", want: "Rework"},
 		{name: "validation rejection returns to implementation", reject: "validator", want: "Rework"},
@@ -42,6 +47,39 @@ func TestNoChangeCompletionRequiresCurrentSourceGateReceipts(t *testing.T) {
 			validator := review
 			validator.SessionID = 12
 			change := &runpkg.NativeChange{NoChange: n, BaseSHA: head, HeadSHA: head, ImplementationReview: &review, Validator: &validator}
+			if test.auditPassed {
+				auditTime := time.Date(2026, 10, 30, 13, 59, 0, 0, time.UTC)
+				change.SecurityAudit = &tracker.SecurityAuditReview{
+					VersionID: n.VersionID(),
+					Verdict:   "pass",
+					SessionID: 13,
+					Run: securityaudit.Run{
+						ID:              13,
+						InvocationID:    "inv-no-change-audit",
+						ProjectID:       "prj_example",
+						Repository:      n.Repository,
+						BaseSHA:         head,
+						HeadSHA:         head,
+						ReviewerVersion: securityaudit.ReviewerVersion,
+						ReviewerDigest:  securityaudit.ReviewerDigest(),
+						ExitStatus:      securityaudit.ExitStatusSuccess,
+						OutputBytes:     128,
+						OutputDigest:    strings.Repeat("a", 64),
+						Summary:         "No security findings on verified base",
+						StartedAt:       auditTime,
+						CompletedAt:     auditTime.Add(time.Second),
+						WorkerPID:       1234,
+						WorkerPGID:      1234,
+						WorkerStartedAt: auditTime,
+						Verdict:         securityaudit.VerdictPass,
+					},
+				}
+			}
+			if test.emptyOnly {
+				change.NoChange = nil
+				change.ImplementationReview = nil
+				change.Validator = nil
+			}
 			switch test.missing {
 			case "review":
 				change.ImplementationReview = nil
@@ -80,11 +118,16 @@ func TestNoChangeCompletionRequiresCurrentSourceGateReceipts(t *testing.T) {
 			state.Running[issue.ID] = running
 			state.Claimed[issue.ID] = Claimed{Issue: issue}
 			message := "```detent-status\nschema: 1\nstatus: no_change_needed\nfields:\n  completion_verified_sha: " + n.ReportedSHA + "\n  completion_evidence: " + n.Evidence + "\n```"
-			o.handleRunResult(t.Context(), &state, runpkg.Completion{IssueID: issue.ID, CompletedAt: now, Request: runpkg.RunRequest{Mode: mode}, Result: runpkg.RunResult{FinalState: FinalStateCompleted, TurnStarted: true, NativeChange: change, FinalMessage: message, DiffStats: DiffStats{Status: "clean", HeadSHA: head}}})
+			result := runpkg.RunResult{FinalState: FinalStateCompleted, TurnStarted: true, NativeChange: change, FinalMessage: message, DiffStats: DiffStats{Status: "clean", HeadSHA: head}}
+			if test.emptyOnly {
+				result.FinalMessage = "Landing refused nothing_to_land again"
+				result.NativeLanding = &runpkg.NativeLanding{ChangeID: "change_example", VersionID: "version_example", HeadSHA: head, RefusalKind: "nothing_to_land", Refusal: "the published source has no deliverable to verify"}
+			}
+			o.handleRunResult(t.Context(), &state, runpkg.Completion{IssueID: issue.ID, CompletedAt: now, Request: runpkg.RunRequest{Mode: mode}, Result: result})
 			if len(tick.updates) != 1 || tick.updates[0].state != test.want {
 				t.Fatalf("lane updates = %+v; want %s; retry=%+v deferred=%+v", tick.updates, test.want, state.Retry, state.deferredCompletions)
 			}
-			if len(attempts.completions) != 1 || attempts.completions[0].ErrorClass == terminalAttemptWithoutWorkProductReason {
+			if !test.emptyOnly && (len(attempts.completions) != 1 || attempts.completions[0].ErrorClass == terminalAttemptWithoutWorkProductReason) {
 				t.Fatalf("no-change outcome classified without work product: %+v", attempts.completions)
 			}
 			if test.want == "Done" {

@@ -653,7 +653,18 @@ func TestHostedRunnerRoutingAuthority(t *testing.T) {
 				if test.runningGranted {
 					runningProject = f.project
 				}
-				decodeJSON(t, f.api(t, "owner", http.MethodPost, browserHostedOrganizationBase+"/projects/"+runningProject+"/work-items", tracker.CreateIssue{Body: issueContractTestSections, Mutation: tracker.Mutation{IdempotencyKey: "private-running"}, Title: "Running work", State: "Todo"}, http.StatusOK), &issue)
+				if err := f.repository.WriteTenant(t.Context(), f.organization, corestore.Serving, func(w tenantstore.Writer) error {
+					record, err := w.ProjectRecord(t.Context(), tracker.ProjectID(runningProject))
+					if err != nil {
+						return err
+					}
+					record.Settings.DuplicateChallenge = false
+					_, err = w.UpdateProjectRecord(t.Context(), record)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				decodeJSON(t, f.api(t, "owner", http.MethodPost, browserHostedOrganizationBase+"/projects/"+runningProject+"/work-items", tracker.CreateIssue{Body: "## Acceptance criteria\n- Draining runner lease visibility enforces project authorization boundaries.\n\n## Must not break\n- Existing organization member scope grants remain isolated.\n\n## How we know it worked\n- Routing API returns authorized active leases without exposing ungranted projects.", Mutation: tracker.Mutation{IdempotencyKey: "private-running"}, Title: "Running work", State: "Todo"}, http.StatusOK), &issue)
 				if err := f.repository.WriteTenant(t.Context(), f.organization, corestore.Serving, func(w tenantstore.Writer) error {
 					item, err := w.WorkItem(t.Context(), tracker.ProjectID(runningProject), issue.WorkItemID)
 					if err != nil {

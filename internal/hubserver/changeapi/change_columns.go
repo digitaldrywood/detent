@@ -24,25 +24,44 @@ type ColumnDeps struct {
 	PopulateCheckpointSource func(context.Context, tracker.OrganizationID, string) (string, error)
 }
 
-func PopulateChangeColumns(ctx context.Context, cursor *ColumnCursor, deps ColumnDeps) error {
-	checkpointTurn := cursor.CheckpointTurn
-	cursor.CheckpointTurn = !cursor.CheckpointTurn
-	if checkpointTurn {
-		next, err := deps.PopulateCheckpointSource(ctx, deps.Organization(), cursor.Checkpoint)
-		if next != "" || err == nil {
-			cursor.Checkpoint = next
-		}
-		return err
+func PopulateChangeReviews(ctx context.Context, cursor *ColumnCursor, deps ColumnDeps) (bool, error) {
+	_, progressed, err := PopulateChangeReviewsBudget(ctx, cursor, deps, corestore.MaxPageSize)
+	return progressed, err
+}
+
+func PopulateChangeReviewsBudget(ctx context.Context, cursor *ColumnCursor, deps ColumnDeps, limit int) (int, bool, error) {
+	if limit <= 0 {
+		return 0, false, nil
 	}
 	owner, ok := deps.Repository.(interface {
 		BackfillCurrentChangeReviewsAfter(context.Context, tracker.OrganizationID, *eventstore.Content, int, string) (int, string, error)
 	})
 	if !ok {
-		return hubapi.NativeWorkItemStorageUnavailable()
+		return 0, false, hubapi.NativeWorkItemStorageUnavailable()
 	}
-	_, next, err := owner.BackfillCurrentChangeReviewsAfter(ctx, deps.Organization(), eventstore.NewContent(deps.RunDetailStore()), corestore.MaxPageSize, cursor.Review)
+	pageLimit := min(limit, corestore.MaxPageSize)
+	count, next, err := owner.BackfillCurrentChangeReviewsAfter(ctx, deps.Organization(), eventstore.NewContent(deps.RunDetailStore()), pageLimit, cursor.Review)
 	if next != "" || err == nil {
 		cursor.Review = next
 	}
+	return count, count > 0 || next != "", err
+}
+
+func PopulateCheckpointSource(ctx context.Context, cursor *ColumnCursor, deps ColumnDeps) (bool, error) {
+	next, err := deps.PopulateCheckpointSource(ctx, deps.Organization(), cursor.Checkpoint)
+	if next != "" || err == nil {
+		cursor.Checkpoint = next
+	}
+	return next != "", err
+}
+
+func PopulateChangeColumns(ctx context.Context, cursor *ColumnCursor, deps ColumnDeps) error {
+	checkpointTurn := cursor.CheckpointTurn
+	cursor.CheckpointTurn = !cursor.CheckpointTurn
+	if checkpointTurn {
+		_, err := PopulateCheckpointSource(ctx, cursor, deps)
+		return err
+	}
+	_, err := PopulateChangeReviews(ctx, cursor, deps)
 	return err
 }

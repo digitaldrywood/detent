@@ -18,8 +18,10 @@ import (
 // A persisted Detent thread may still live in the host's pre-isolation history.
 // Copy it on demand so Codex resumes and appends only inside its own profile.
 func prepareLegacyCodexRollout(ctx context.Context, profile, threadID string) (resultErr error) {
-	launchdCodexProfileMu.Lock()
-	defer launchdCodexProfileMu.Unlock()
+	if err := acquireCodexProfileLock(ctx); err != nil {
+		return err
+	}
+	defer releaseCodexProfileLock()
 
 	local, err := os.OpenRoot(profile)
 	if err != nil {

@@ -305,7 +305,7 @@ func (o *Orchestrator) completeOperatorStopCompletion(ctx context.Context, state
 	if completedAt.IsZero() {
 		completedAt = o.clockNow().UTC()
 	}
-	o.deferBackendCapacityProbe(state, running, completedAt, runpkg.ErrOperatorStopped)
+	o.deferBackendCapacityProbe(ctx, state, running, completedAt, runpkg.ErrOperatorStopped)
 	result.CompletedAt = completedAt
 	transitionErr := o.finishOperatorStopTransition(ctx, state, running.Issue, &result)
 	releaseErr := runpkg.ErrExecutionAuthorityUnavailable

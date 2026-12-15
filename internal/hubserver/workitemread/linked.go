@@ -14,7 +14,7 @@ import (
 
 func (rd Reader) LinkedSource(ctx context.Context, organization tracker.OrganizationID, project tracker.ProjectID, item tracker.NativeWorkItemID) (tracker.LinkedIssueSource, bool, error) {
 	var record eventstore.LinkedSource
-	err := rd.deps.Tenants.ReadTenant(ctx, organization, corestore.Serving, func(r tenantstore.Reader) error {
+	err := rd.deps.Tenants.ReadTenant(ctx, organization, corestore.WorkloadOr(ctx, corestore.Serving), func(r tenantstore.Reader) error {
 		var err error
 		record, err = r.LinkedSource(ctx, project, item)
 		return err

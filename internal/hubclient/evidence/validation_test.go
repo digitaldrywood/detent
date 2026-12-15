@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -308,5 +309,91 @@ func TestUploadChangeValidationRespectsConfiguredArtifactLimit(t *testing.T) {
 	_, err := Upload(t.Context(), client, artifact.Reservation{Kind: "log", Key: "validation", Bytes: 4 << 20}, []byte(strings.Repeat("x", 3<<20+512<<10)))
 	if !errors.Is(err, artifact.ErrQuota) || reserved != 0 {
 		t.Fatalf("receipt beyond the configured artifact limit: error=%v reserve calls=%d", err, reserved)
+	}
+}
+
+func TestUploadReconcilesCommittedPartsOnRetry(t *testing.T) {
+	t.Parallel()
+	raw := []byte(strings.Repeat("a", validationPartBytes) + strings.Repeat("b", 1024))
+	scope := artifact.Scope{OrganizationID: "org_example", ProjectID: "prj_example", WorkItemID: "wi_example", RunID: "run_example", AttemptID: "attempt_example"}
+	reservation := artifact.Reservation{ServiceID: "service_example", Mode: "customer", Scope: scope, Kind: "log", Key: "attempt_example:step:test"}
+	artifactID := "artifact_" + strings.Repeat("c", 32)
+	var (
+		objects       []artifact.Object
+		appendedSeqs  []int
+		objectsCalls  int
+		finalizeCalls int
+		failFirst     = true
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/uploads":
+			var retained int64
+			for _, obj := range objects {
+				retained += obj.Size
+			}
+			_ = json.NewEncoder(w).Encode(artifact.Upload{Reservation: reservation, ArtifactID: artifactID, State: "uploading", RetainedBytes: retained})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/uploads/"+artifactID+"/objects":
+			objectsCalls++
+			_ = json.NewEncoder(w).Encode(objects)
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/uploads/"+artifactID+"/parts":
+			var p artifact.Part
+			if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				return
+			}
+			appendedSeqs = append(appendedSeqs, p.Sequence)
+			var offset int64
+			for _, obj := range objects {
+				offset += obj.Size
+			}
+			obj := artifact.Object{ID: "object_" + strings.Repeat(strconv.Itoa(p.Sequence), 32), MediaType: p.MediaType, Size: int64(len(p.Data)), SHA256: p.SHA256, Sequence: p.Sequence, Offset: offset}
+			if p.Sequence == len(objects) {
+				objects = append(objects, obj)
+			}
+			if failFirst {
+				failFirst = false
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"code":"storage_unreachable"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(obj)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/uploads/"+artifactID+"/finalize":
+			finalizeCalls++
+			_ = json.NewEncoder(w).Encode(artifact.Reference{
+				ServiceID:    reservation.ServiceID,
+				Scope:        scope,
+				ArtifactID:   artifactID,
+				Kind:         "log",
+				State:        "complete",
+				Availability: "available",
+				Bytes:        int64(len(raw)),
+				Objects:      len(objects),
+				SHA256:       artifact.Digest(raw),
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	transport := server.Client().Transport.(*http.Transport).Clone()
+	defer transport.CloseIdleConnections()
+	client := &artifact.Client{Origin: server.URL, Token: func(context.Context) (string, error) { return "worker", nil }, Transport: transport}
+
+	if _, err := Upload(t.Context(), client, reservation, raw); !errors.Is(err, artifact.ErrStorage) {
+		t.Fatalf("first Upload() error = %v, want ErrStorage", err)
+	}
+	ref, err := Upload(t.Context(), client, reservation, raw)
+	if err != nil {
+		t.Fatalf("retry Upload() error = %v, want nil", err)
+	}
+	if ref.ArtifactID != artifactID || ref.Bytes != int64(len(raw)) {
+		t.Fatalf("retry reference = %+v", ref)
+	}
+	if objectsCalls != 1 || finalizeCalls != 1 {
+		t.Fatalf("objectsCalls=%d finalizeCalls=%d, want 1 and 1", objectsCalls, finalizeCalls)
+	}
+	if len(appendedSeqs) != 2 || appendedSeqs[0] != 0 || appendedSeqs[1] != 1 {
+		t.Fatalf("appended sequences = %v, want [0 1] (part 0 reconciled without re-upload)", appendedSeqs)
 	}
 }

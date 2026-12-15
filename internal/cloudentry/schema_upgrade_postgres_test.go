@@ -105,7 +105,6 @@ func TestHostedStartupRejectsPendingMigrationsWithoutCrashLoopAndUpgradesCleanly
 			cfg.Allocation = &AllocationConfig{
 				TenantRoot:    t.TempDir(),
 				SocketRoot:    t.TempDir(),
-				MaxTenants:    4,
 				MaxConcurrent: 1,
 				RetryLimit:    5,
 				Launcher:      launcher,

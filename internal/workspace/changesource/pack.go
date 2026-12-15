@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -13,8 +14,10 @@ import (
 
 const changeSourceObjectOverhead = 1024
 
+var ErrInvalidSource = errors.New("invalid change source")
+
 func PackBudget(ctx context.Context, pack []byte) error {
-	invalid := errors.New("source bundle exceeds the verification budget or has an invalid pack; split large changes or recreate it with git bundle create <path> HEAD ^<base>")
+	invalid := fmt.Errorf("%w: source bundle exceeds the verification budget or has an invalid pack; split large changes or recreate it with git bundle create <path> HEAD ^<base>", ErrInvalidSource)
 	if len(pack) < 32 || string(pack[:4]) != "PACK" {
 		return invalid
 	}

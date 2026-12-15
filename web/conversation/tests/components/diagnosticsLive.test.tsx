@@ -6,6 +6,7 @@ import { useSidebarFindings } from "../../src/app/adapters/sidebarFindings.ts";
 import { makeAccountApi } from "../../src/app/account/api.ts";
 import { makeWorkHttp } from "../../src/app/work/lib/workHttp.ts";
 import { DiagnosticsRoute, DiagnosticsView } from "../../src/app/diagnostics/DiagnosticsPage.tsx";
+import { runnerFindings } from "../../src/app/diagnostics/runnerFindings.ts";
 import { CapacityPanel } from "../../src/app/fleet/CapacityPanel.tsx";
 import { RunnersSectionView } from "../../src/app/fleet/RunnersSection.tsx";
 import { decodeFleet, type AccountProject, type UpdatesReport } from "../../src/contracts/account.ts";
@@ -85,7 +86,7 @@ const projects: readonly AccountProject[] = [
 ];
 const base = decodeFleet(fleetFixture).runners[0]!;
 const raw = "policy_digest git error_output ".repeat(200);
-const problem = { code: "settings_invalid", project_id: "prj_optional", subject: "workflow", check: "load settings", message: raw, error_output: raw, fix_hint: raw, first_seen: "2026-10-07T10:00:00Z" };
+const problem = { code: "settings_invalid", project_id: "prj_optional", subject: "", check: "load settings", message: "", error_output: raw, fix_hint: "", first_seen: "2026-10-07T10:00:00Z" };
 const runners = [
   { ...base, id: "runner_one", machine_id: "host_one", display_name: "Example desktop", hostname: "desktop", state: "active", health: "online", capacity_health: "online", connection_health: "online", claim_refusal_reason: "", provider_capacity: [], host_capacity: 8, host_used: 1, capacity_limit: 8, reported_capacity: 8, problems: [problem] },
   { ...base, id: "runner_two", machine_id: "host_two", display_name: "Example laptop", hostname: "laptop", state: "active", health: "online", capacity_health: "online", connection_health: "online", claim_refusal_reason: "", provider_capacity: [], host_capacity: 4, host_used: 1, capacity_limit: 4, reported_capacity: 4, problems: [{ ...problem, code: "settings_rejected", project_id: "prj_main" }] },
@@ -437,7 +438,8 @@ it.each([
   ["subscription", 85, 30_000, "At risk"],
   ["subscription", 80, 30_000, "At risk"],
   ["subscription", 40, 30_000, null],
-  ["subscription", 85, 120_000, "Stale"],
+  ["subscription", 85, 55 * 60 * 1000, "At risk"],
+  ["subscription", 85, 2 * 60 * 60 * 1000, "Stale"],
   ["subscription", 85, -1_000, "Stale"],
   ["subscription", undefined, undefined, "Unknown"],
   ["api_key", 95, 30_000, null],
@@ -509,8 +511,10 @@ it("deduplicates aliased providers into dynamic columns, exposes account_label o
   const items = within(rows[0]!).getAllByTestId("provider-capacity-item");
   expect(items).toHaveLength(1);
   expect(items[0]!.getAttribute("aria-label")).toBe("claude · Subscription · operator@example.com · Alias: claude-alt");
+  expect(within(items[0]!).getByText("operator@example.com")).toBeTruthy();
   fireEvent.focus(items[0]!);
-  expect(await screen.findByText("operator@example.com")).toBeTruthy();
+  expect(await screen.findByText("Alias: claude-alt")).toBeTruthy();
+  expect(document.querySelector('[data-slot="tooltip-popup"]')?.textContent).toContain("Account: operator@example.com");
   expect(within(rows[1]!).getByRole("img", { name: "Asleep" })).toBeTruthy();
   expect(within(rows[1]!).queryByRole("img", { name: "Offline" })).toBeNull();
   expect(within(rows[1]!).getByText("CI checks only")).toBeTruthy();
@@ -597,4 +601,158 @@ it("keeps sidebar badge and Diagnostics page in sync when last_tick_at is null o
   await screen.findByText(tickedFinding.summary);
   await waitFor(() => expect(screen.getByTestId("sidebar-badge-count").textContent).toBe("1"));
   expect(screen.queryByText(staleFinding.summary)).toBeNull();
+});
+
+it("renders runner problem subject, message, fix_hint, and fix_command in Needs attention without collapsing distinct problems", () => {
+  const agyProblem = {
+    code: "backend_missing",
+    project_id: "prj_main",
+    subject: "antigravity",
+    check: "provider sign-in",
+    message: "not signed in",
+    error_output: "secret stderr token",
+    fix_hint: "Sign in to Antigravity on this runner.",
+    fix_command: "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy",
+    first_seen: "2026-10-07T10:00:00Z",
+  };
+  const claudeProblem = {
+    code: "backend_missing",
+    project_id: "prj_main",
+    subject: "claude",
+    check: "provider sign-in",
+    message: "not signed in",
+    fix_hint: "",
+    fix_command: "claude login",
+    first_seen: "2026-10-07T10:00:00Z",
+  };
+  const claudeBinaryProblem = {
+    code: "backend_missing",
+    project_id: "prj_main",
+    subject: "claude",
+    check: "provider sign-in",
+    message: "binary not found in PATH",
+    fix_hint: "Install Claude Code CLI on this runner.",
+    first_seen: "2026-10-07T10:00:00Z",
+  };
+  const genericProblem = {
+    code: "backend_missing",
+    project_id: "prj_optional",
+    subject: "",
+    check: "backend",
+    message: "",
+    fix_hint: "",
+    fix_command: "",
+    first_seen: "2026-10-07T10:00:00Z",
+  };
+  const testRunners = [
+    { ...runners[0]!, problems: [agyProblem, claudeProblem, claudeBinaryProblem, genericProblem] },
+    { ...runners[1]!, problems: [agyProblem] },
+  ];
+
+  const view = render(<DiagnosticsView {...viewProps} runners={testRunners} />);
+  const attention = screen.getByRole("region", { name: "Needs attention" });
+  const articles = within(attention).getAllByRole("article");
+  expect(articles).toHaveLength(4);
+
+  const agyRow = within(attention).getByText("antigravity: not signed in").closest("article")!;
+  expect(within(agyRow).getAllByRole("link").map((link) => link.textContent)).toEqual(["Example desktop", "Example laptop"]);
+  expect(within(agyRow).getByText("Sign in to Antigravity on this runner.")).toBeTruthy();
+  expect(within(agyRow).getByText("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy")).toBeTruthy();
+  expect(within(agyRow).getByRole("button", { name: "Copy fix command" })).toBeTruthy();
+  expect(within(agyRow).queryByText("Configured agent backend is unavailable")).toBeNull();
+  expect(within(agyRow).queryByText("Runner operator: install the configured backend and verify its command runs.")).toBeNull();
+
+  const claudeRow = within(attention).getByText("claude: not signed in").closest("article")!;
+  expect(within(claudeRow).getByText("claude login")).toBeTruthy();
+  expect(within(claudeRow).getByRole("button", { name: "Copy fix command" })).toBeTruthy();
+  expect(within(claudeRow).queryByText("Runner operator: install the configured backend and verify its command runs.")).toBeNull();
+
+  const claudeBinaryRow = within(attention).getByText("claude: binary not found in PATH").closest("article")!;
+  expect(within(claudeBinaryRow).getByText("Install Claude Code CLI on this runner.")).toBeTruthy();
+  expect(within(claudeBinaryRow).queryByRole("button", { name: "Copy fix command" })).toBeNull();
+
+  const genericRow = within(attention).getByText("Configured agent backend is unavailable").closest("article")!;
+  expect(within(genericRow).getByText("Runner operator: install the configured backend and verify its command runs.")).toBeTruthy();
+  expect(within(genericRow).queryByRole("button", { name: "Copy fix command" })).toBeNull();
+
+  expect(view.container.textContent).not.toContain("secret stderr token");
+});
+
+it("formats runnerFindings summaries without stuttering and keeps stopped-runner context", () => {
+  const findings = runnerFindings([
+    {
+      ...runners[0]!,
+      state: "draining",
+      problems: [
+        { code: "backend_missing", subject: "antigravity", message: "antigravity: not signed in", fix_hint: "Sign in.", fix_command: "agy", first_seen: "2026-10-07T10:00:00Z" },
+        { code: "backend_missing", subject: "codex", message: "", fix_hint: "", first_seen: "2026-10-07T10:00:00Z" },
+        { code: "backend_missing", subject: "", message: "not signed in", fix_hint: "", fix_command: "codex login", first_seen: "2026-10-07T10:00:00Z" },
+      ],
+    },
+  ], projects);
+
+  expect(findings.map((finding) => ({ summary: finding.summary, action: finding.action, fixCommand: finding.fixCommand }))).toEqual([
+    { summary: "Not taking work because antigravity: not signed in", action: "Sign in.", fixCommand: "agy" },
+    { summary: "Not taking work because codex: Configured agent backend is unavailable", action: "Runner operator: install the configured backend and verify its command runs.", fixCommand: null },
+    { summary: "Not taking work because not signed in", action: null, fixCommand: "codex login" },
+  ]);
+});
+
+it("renders concise 1-line Needs attention alerts for missing tools and incompatible OS linking to Fleet Manage", () => {
+  const testRunners = [
+    {
+      ...runners[0]!,
+      health: "needs_attention",
+      problems: [
+        {
+          code: "tool_missing",
+          project_id: "prj_main",
+          subject: "node",
+          check: "requirements",
+          message: "missing required tool node",
+          fix_hint: "Install node on this darwin runner.",
+          fix_command: "brew install node",
+          first_seen: "2026-10-07T10:00:00Z",
+        },
+        {
+          code: "tool_missing",
+          project_id: "prj_main",
+          subject: "initdb",
+          check: "requirements",
+          message: "missing required tool initdb",
+          fix_hint: "Install initdb on this darwin runner.",
+          fix_command: "brew install postgresql@18",
+          first_seen: "2026-10-07T10:00:00Z",
+        },
+      ],
+    },
+    {
+      ...runners[1]!,
+      health: "needs_attention",
+      problems: [
+        {
+          code: "platform_incompatible",
+          project_id: "prj_optional",
+          subject: "platform",
+          check: "os/arch",
+          message: "unsupported platform darwin/arm64: requires linux/amd64",
+          fix_hint: "Remove this project from this runner.",
+          first_seen: "2026-10-07T10:00:00Z",
+        },
+      ],
+    },
+  ];
+
+  render(<DiagnosticsView {...viewProps} runners={testRunners} />);
+  const attention = screen.getByRole("region", { name: "Needs attention" });
+  const articles = within(attention).getAllByRole("article");
+  expect(articles).toHaveLength(2);
+
+  const toolsRow = within(attention).getByText("Example desktop cannot run Example project — missing required tools (initdb, node)").closest("article")!;
+  expect(within(toolsRow).getByRole("link", { name: "Fleet → Manage" }).getAttribute("href")).toBe(`/settings/runners/${encodeURIComponent(runners[0]!.id)}`);
+  expect(within(toolsRow).getByRole("img", { name: "Needs attention" })).toBeTruthy();
+
+  const platformRow = within(attention).getByText("Example laptop cannot run Optional project — unsupported platform darwin/arm64: requires linux/amd64").closest("article")!;
+  expect(within(platformRow).getByRole("link", { name: "Fleet → Manage" }).getAttribute("href")).toBe(`/settings/runners/${encodeURIComponent(runners[1]!.id)}`);
+  expect(within(platformRow).getByRole("img", { name: "Needs attention" })).toBeTruthy();
 });

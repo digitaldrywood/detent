@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os/exec"
 	"strings"
 	"time"
@@ -35,7 +36,7 @@ func (b *AgentBackend) AccountInfo(ctx context.Context, process runner.AgentProc
 		}
 	}
 	if cmd == nil {
-		return runner.AgentAccountInfo{Billing: "unknown"}, ErrNilCommand
+		return runner.AgentAccountInfo{Billing: "unknown", AccountState: "unknown"}, ErrNilCommand
 	}
 	cmd.Dir = process.Workspace
 	procgroup.SetEnvironment(cmd, process.Environment)
@@ -44,27 +45,32 @@ func (b *AgentBackend) AccountInfo(ctx context.Context, process runner.AgentProc
 	output := newTailBuffer(16 * 1024)
 	cmd.Stdout = output
 	if err := commandshell.RunCommand(ctx, cmd); err != nil {
-		return runner.AgentAccountInfo{Billing: "unknown"}, errors.New("claude authentication observation unavailable")
+		return runner.AgentAccountInfo{Billing: "unknown", AccountState: "unknown"}, fmt.Errorf("claude authentication observation unavailable: %w", err)
 	}
 	var status struct {
-		LoggedIn     bool   `json:"loggedIn"`
+		LoggedIn     *bool  `json:"loggedIn"`
 		AuthMethod   string `json:"authMethod"`
 		APIKeySource string `json:"apiKeySource"`
 		Email        string `json:"email"`
 	}
 	if err := json.Unmarshal([]byte(output.String()), &status); err != nil {
-		return runner.AgentAccountInfo{Billing: "unknown"}, errors.New("claude authentication observation invalid")
+		return runner.AgentAccountInfo{Billing: "unknown", AccountState: "unknown"}, errors.New("claude authentication observation invalid")
 	}
-	if !status.LoggedIn {
-		return runner.AgentAccountInfo{Billing: "unknown", AccountKnown: true}, nil
+	if status.LoggedIn == nil {
+		return runner.AgentAccountInfo{Billing: "unknown", AccountState: "unknown"}, nil
+	}
+	if !*status.LoggedIn {
+		return runner.AgentAccountInfo{Billing: "unknown", AccountState: "signed_out", AccountKnown: true}, nil
 	}
 	label := strings.TrimSpace(status.Email)
-	if !providercapacity.ValidAccountLabel(label) {
+	if !providercapacity.ValidAccountEmail(label) {
 		label = ""
 	}
 	return runner.AgentAccountInfo{
-		Billing:      claudeBilling(claudeEvent{APIKeySource: status.APIKeySource, AuthSource: status.AuthMethod}),
-		AccountLabel: label,
-		AccountKnown: true,
+		Billing:       claudeBilling(claudeEvent{APIKeySource: status.APIKeySource, AuthSource: status.AuthMethod}),
+		AccountLabel:  label,
+		AccountState:  "signed_in",
+		AccountKnown:  true,
+		Authenticated: true,
 	}, nil
 }

@@ -22,25 +22,38 @@ import (
 )
 
 type githubRoutes struct {
-	mu             sync.Mutex
-	refreshes      keylock.Mutex
-	byRepository   map[string]map[string]struct{}
-	byOrganization map[string][]string
-	unavailable    map[string]bool
+	mu               sync.Mutex
+	refreshes        keylock.Mutex
+	byRepository     map[string]map[string]struct{}
+	byOrganization   map[string][]string
+	unavailable      map[string]bool
+	discoveryPending bool
 }
 
-func (s *Service) Initialize(ctx context.Context) error {
+func (s *Service) BeginDiscovery() {
+	s.githubRoutes.mu.Lock()
+	s.githubRoutes.discoveryPending = true
+	s.githubRoutes.mu.Unlock()
+}
+
+func (s *Service) FinishDiscovery() {
+	s.githubRoutes.mu.Lock()
+	s.githubRoutes.discoveryPending = false
+	s.githubRoutes.mu.Unlock()
+}
+
+func (s *Service) DiscoverOrganizations(ctx context.Context, organizations []tenant.Organization) {
 	if len(s.deps.Secret) == 0 {
-		return nil
-	}
-	organizations, err := s.deps.List(ctx)
-	if err != nil {
-		return err
+		return
 	}
 	for _, organization := range organizations {
+		if ctx.Err() != nil {
+			return
+		}
 		if organization.State != "ready" {
 			continue
 		}
+		var err error
 		if organization.Managed && s.deps.StartManaged {
 			s.githubRoutes.mu.Lock()
 			if s.githubRoutes.unavailable == nil {
@@ -52,10 +65,21 @@ func (s *Service) Initialize(ctx context.Context) error {
 		} else {
 			err = s.Refresh(ctx, organization)
 		}
-		if err != nil {
+		if err != nil && ctx.Err() == nil {
 			s.deps.Logger.Warn("read tenant GitHub repository bindings", "organization", organization.ID, "error", err)
 		}
 	}
+}
+
+func (s *Service) Initialize(ctx context.Context) error {
+	if len(s.deps.Secret) == 0 {
+		return nil
+	}
+	organizations, err := s.deps.List(ctx)
+	if err != nil {
+		return err
+	}
+	s.DiscoverOrganizations(ctx, organizations)
 	return nil
 }
 
@@ -148,7 +172,7 @@ func (s *Service) Webhook(c echo.Context) error {
 	for id := range s.githubRoutes.byRepository[repository] {
 		ids = append(ids, id)
 	}
-	unavailable := len(s.githubRoutes.unavailable) != 0
+	unavailable := s.githubRoutes.discoveryPending || len(s.githubRoutes.unavailable) != 0
 	s.githubRoutes.mu.Unlock()
 	if unavailable {
 		return fail(http.StatusServiceUnavailable, "tenant_unavailable", "GitHub repository routing is temporarily unavailable")

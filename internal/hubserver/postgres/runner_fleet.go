@@ -14,6 +14,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -140,12 +141,16 @@ func (s *session) ReplaceRunnerAdmissionObservation(ctx context.Context, runnerI
 	return runnerfleet.ReplaceRunnerAdmissionObservation(ctx, s.transactionHandle(), runnerID, project, row)
 }
 
-func (s *session) PruneRunnerHostMetrics(ctx context.Context, cutoff time.Time, limit int) error {
+func (s *session) PruneRunnerHostMetrics(ctx context.Context, cutoff time.Time, limit int) (int64, error) {
 	return runnerfleet.PruneRunnerHostMetrics(ctx, s.transactionHandle(), cutoff, limit)
 }
 
 func (s *session) PruneHostValidationSessions(ctx context.Context, cutoff time.Time, limit int) (int, error) {
 	return runnerfleet.PruneHostValidationSessions(ctx, s.transactionHandle(), cutoff, limit)
+}
+
+func (s *session) TrimRunnerChangeDeltas(ctx context.Context, limit int) (int, error) {
+	return runnerfleet.TrimRunnerChangeDeltas(ctx, s.transactionHandle(), s.readOnly, limit)
 }
 
 func (s *session) runnerRecords() *runnerrecords.Store {
@@ -185,7 +190,11 @@ func (s *session) SetRunnerUpdateDesired(ctx context.Context, runnerID string, e
 }
 
 func (s *session) ReplaceRunnerUpdateObservation(ctx context.Context, runnerID string, observation *runnerauth.UpdateObservation) error {
-	return s.runnerRecords().ReplaceRunnerUpdateObservation(ctx, runnerID, observation)
+	identity, err := s.RunnerIdentity(ctx, runnerID)
+	if err != nil {
+		return err
+	}
+	return runnerfleet.ReplaceRunnerUpdateObservationTracked(ctx, s.transactionHandle(), identity, runnerID, observation, s.changeClock(), s.activeRunnerChangeTracker())
 }
 
 func (s *session) SetRunnerUrgentUpdate(ctx context.Context, expectedRevision int64, requestID string, now time.Time) error {
@@ -194,6 +203,10 @@ func (s *session) SetRunnerUrgentUpdate(ctx context.Context, expectedRevision in
 
 func (s *session) RunnerLifecycle(ctx context.Context, id string) (*runnerauth.Lifecycle, error) {
 	return s.runnerRecords().RunnerLifecycle(ctx, id)
+}
+
+func (s *session) RunnerLifecycleRecord(ctx context.Context, id string) (*runnerstore.LifecycleRecord, error) {
+	return s.runnerRecords().RunnerLifecycleRecord(ctx, id)
 }
 
 func (s *session) RunnerLifecycleHistory(ctx context.Context, id string, limit int) ([]runnerstore.LifecycleTransition, error) {
@@ -512,19 +525,19 @@ func (s *session) UpdateRunnerCapacityConfig(ctx context.Context, runnerID strin
 }
 
 func (s *session) AssignRunnerLease(ctx context.Context, row runnerstore.LeaseAssignment) error {
-	return runnerfleet.AssignRunnerLease(ctx, s.transactionHandle(), s.readOnly, s.heartbeatIdentity(ctx), row)
+	return runnerfleet.AssignRunnerLeaseTracked(ctx, s.transactionHandle(), s.readOnly, s.heartbeatIdentity(ctx), row, s.activeRunnerChangeTracker())
 }
 
 func (s *session) UpdateRunnerIdentity(ctx context.Context, row runnerstore.Identity) error {
-	return runnerfleet.UpdateRunnerIdentity(ctx, s.transactionHandle(), row)
+	return runnerfleet.UpdateRunnerIdentityTracked(ctx, s.transactionHandle(), row, s.changeClock(), s.activeRunnerChangeTracker())
 }
 
 func (s *session) UpdateRunnerRouting(ctx context.Context, expectedRevision int64, row runnerstore.Identity) error {
-	return runnerfleet.UpdateRunnerRouting(ctx, s.transactionHandle(), expectedRevision, row)
+	return runnerfleet.UpdateRunnerRoutingTracked(ctx, s.transactionHandle(), expectedRevision, row, s.changeClock(), s.activeRunnerChangeTracker())
 }
 
 func (s *session) RemoveRunnerIdentity(ctx context.Context, id string, at time.Time) error {
-	return runnerfleet.RemoveRunnerIdentity(ctx, s.transactionHandle(), id, at)
+	return runnerfleet.RemoveRunnerIdentityTracked(ctx, s.transactionHandle(), id, at, s.activeRunnerChangeTracker())
 }
 
 func (s *session) RecordRunnerIdentityEvent(ctx context.Context, row runnerstore.Event) error {
@@ -548,7 +561,7 @@ func (s *session) ReplaceRunnerBackendIsolation(ctx context.Context, runnerID st
 }
 
 func (s *session) RunnerSpriteMembershipByEnrollment(ctx context.Context, enrollmentID string) (runnerstore.SpriteMembership, error) {
-	return runnerfleet.RunnerSpriteMembershipByEnrollment(ctx, s.transactionHandle(), enrollmentID)
+	return runnerfleet.RunnerSpriteMembershipByEnrollment(ctx, s.transactionHandle(), s.readOnly, enrollmentID)
 }
 
 func (s *session) CreateRunnerSpriteMembership(ctx context.Context, row runnerstore.SpriteMembership) error {
@@ -575,7 +588,45 @@ func (s *session) ReplaceProviderCapacityDeclarations(ctx context.Context, decla
 	return runnerfleet.ReplaceProviderCapacityDeclarations(ctx, s.transactionHandle(), declarations, now)
 }
 
+func (s *session) ClearProviderCapacityOutages(ctx context.Context, filter runnerstore.ProviderCapacityClearFilter, now time.Time) (runnerstore.ProviderCapacityClearCounts, error) {
+	return runnerfleet.ClearProviderCapacityOutages(ctx, s.transactionHandle(), filter, now)
+}
+
+func (s *session) changeClock() time.Time {
+	if s.leaseClock != nil {
+		return s.leaseClock().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *session) activeRunnerChangeTracker() *runnerfleet.ChangeTracker {
+	if s.flushesBoardDeltas && !s.readOnly {
+		return &s.runnerChanges
+	}
+	return nil
+}
+
+func (s *session) flushRunnerDeltas(ctx context.Context) (bool, error) {
+	if !s.flushesBoardDeltas || s.readOnly {
+		return false, nil
+	}
+	return s.runnerChanges.Flush(ctx, s.transactionHandle(), s.changeClock())
+}
+
+func (s *session) RunnerChangeDeliveryState(ctx context.Context, subjects []viewstore.BoardDeliverySubject, now time.Time) (runnerstore.RunnerDeliveryState, error) {
+	return runnerfleet.RunnerChangeDeliveryState(ctx, s.transactionHandle(), subjects, now)
+}
+
+func (s *session) RunnerChangeDeltas(ctx context.Context, after, head int64, runnerIDs []string, limit int) ([]runnerstore.ChangeDelta, error) {
+	return runnerfleet.RunnerChangeDeltas(ctx, s.transactionHandle(), after, head, runnerIDs, limit)
+}
+
+func (s *session) RunnerWaitRecords(ctx context.Context, runnerIDs []string, now time.Time) ([]runnerstore.WaitRunnerRecord, error) {
+	return runnerfleet.RunnerWaitRecords(ctx, s.transactionHandle(), runnerIDs, now)
+}
+
 var _ runnerstore.Reader = (*session)(nil)
 var _ runnerstore.Writer = (*session)(nil)
 var _ runnerstore.ProviderDeclarationReader = (*session)(nil)
 var _ runnerstore.ProviderDeclarationWriter = (*session)(nil)
+var _ runnerstore.ProviderOutageClearer = (*session)(nil)

@@ -21,6 +21,15 @@ import (
 )
 
 func (s *Service) retainClosedWorkItems(ctx context.Context, organization tracker.OrganizationID, now time.Time) error {
+	_, err := s.retainClosedWorkItemsBudget(ctx, organization, now, 4)
+	return err
+}
+
+func (s *Service) retainClosedWorkItemsBudget(ctx context.Context, organization tracker.OrganizationID, now time.Time, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	batch := min(limit, 4)
 	var after corestore.WorkItemRetentionCursor
 	var page corestore.WorkItemRetentionPage
 	if err := s.config.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(r tenantstore.Reader) error {
@@ -33,10 +42,10 @@ func (s *Service) retainClosedWorkItems(ctx context.Context, organization tracke
 		if err != nil {
 			return err
 		}
-		page, err = owner.WorkItemRetentionCandidates(ctx, now, after, 4)
+		page, err = owner.WorkItemRetentionCandidates(ctx, now, after, batch)
 		return err
 	}); err != nil {
-		return err
+		return 0, err
 	}
 
 	advance := func(next corestore.WorkItemRetentionCursor) (bool, error) {
@@ -58,29 +67,31 @@ func (s *Service) retainClosedWorkItems(ctx context.Context, organization tracke
 		return changed, err
 	}
 	var failures error
+	processed := 0
 	for _, candidate := range page.Items {
 		if err := ctx.Err(); err != nil {
-			return errors.Join(failures, err)
+			return processed, errors.Join(failures, err)
 		}
 		if err := s.retainClosedWorkItem(ctx, organization, candidate, now); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || !nativeRetentionItemFailure(err) {
-				return errors.Join(failures, err)
+				return processed, errors.Join(failures, err)
 			}
 			failures = errors.Join(failures, fmt.Errorf("archive closed issue: %w", err))
 		}
+		processed++
 		changed, err := advance(candidate.Cursor)
 		if err != nil {
-			return errors.Join(failures, err)
+			return processed, errors.Join(failures, err)
 		}
 		if !changed {
-			return failures
+			return processed, failures
 		}
 	}
 	if page.Next.ID == 0 && (len(page.Items) > 0 || after.ID != 0) {
 		_, err := advance(corestore.WorkItemRetentionCursor{})
-		return errors.Join(failures, err)
+		return processed, errors.Join(failures, err)
 	}
-	return failures
+	return processed, failures
 }
 
 func nativeRetentionItemFailure(err error) bool {

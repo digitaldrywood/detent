@@ -40,7 +40,10 @@ func (e *nativeExecution) attachEvidence(ctx context.Context, raw json.RawMessag
 		return runner.AgentToolResult{Content: err.Error()}, err
 	}
 	content, err := json.Marshal(result)
-	return runner.AgentToolResult{Content: string(content), Success: err == nil}, err
+	if err != nil {
+		return runner.AgentToolResult{Content: err.Error()}, err
+	}
+	return runner.AgentToolResult{Content: string(content), Success: true}, nil
 }
 
 func (e *nativeExecution) uploadEvidence(ctx context.Context, raw json.RawMessage) (attachment.Metadata, error) {
@@ -57,10 +60,13 @@ func (e *nativeExecution) uploadEvidence(ctx context.Context, raw json.RawMessag
 		return attachment.Metadata{}, attachment.ErrInvalid
 	}
 	e.mu.Lock()
-	source, attempt, lease := e.evidenceSource, e.data.AttemptID, e.claim.lease
+	source, attempt, lease, claimSource := e.evidenceSource, e.data.AttemptID, e.claim.lease, e.claim.source
 	e.mu.Unlock()
 	if source == nil {
 		return attachment.Metadata{}, errors.New("attempt evidence workspace is unavailable")
+	}
+	if claimSource == nil || claimSource.NativeClient() == nil || lease.ID == "" || lease.FencingToken <= 0 || lease.WorkItemID == "" || attempt == "" {
+		return attachment.Metadata{}, runner.ErrExecutionAuthorityUnavailable
 	}
 	file, err := source(ctx, args.Path)
 	if err != nil {
@@ -82,6 +88,6 @@ func (e *nativeExecution) uploadEvidence(ctx context.Context, raw json.RawMessag
 		return attachment.Metadata{}, err
 	}
 	headers := http.Header{"Idempotency-Key": {request.IdempotencyKey}, "X-Detent-Evidence": {base64.RawURLEncoding.EncodeToString(encoded)}}
-	result, err := e.claim.source.NativeClient().UploadAttachmentAt(ctx, bytes.NewReader(file.Content), file.Name, file.ContentType, headers, "/attempts/"+url.PathEscape(attempt)+"/evidence")
+	result, err := claimSource.NativeClient().UploadAttachmentAt(ctx, bytes.NewReader(file.Content), file.Name, file.ContentType, headers, "/attempts/"+url.PathEscape(attempt)+"/evidence")
 	return result, nativeMutationError(err)
 }

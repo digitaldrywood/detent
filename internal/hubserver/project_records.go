@@ -167,7 +167,8 @@ func (s *Service) projectRecordNative(ctx context.Context, record projectstore.R
 	if repository == "" {
 		repository = record.Settings.CheckoutRepository
 	}
-	project := tracker.NativeProject{OrganizationID: record.Core.OrganizationID, ID: record.Core.ID, Name: record.Core.Name, Slug: record.Core.Slug, Profile: record.Core.Profile, RequireDependencies: record.Core.RequireDependencies, States: record.States, WorkflowMarkdown: markdown, Repository: repository}
+	pause := record.Settings.EffectivePause(s.pauseNow())
+	project := tracker.NativeProject{OrganizationID: record.Core.OrganizationID, ID: record.Core.ID, Name: record.Core.Name, Slug: record.Core.Slug, Profile: record.Core.Profile, RequireDependencies: record.Core.RequireDependencies, States: record.States, WorkflowMarkdown: markdown, Repository: repository, Paused: pause.Paused, PauseReason: pause.Reason, PausedAt: pause.PausedAt, PauseExitAt: pause.ExitAt, PauseExitIssue: pause.ExitIssue}
 	if repository != "" {
 		project.CloneURL = "https://github.com/" + repository + ".git"
 	}

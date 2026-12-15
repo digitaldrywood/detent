@@ -435,11 +435,16 @@ func loadCommandAttachmentsPG(ctx context.Context, reader tenantstore.Reader, sc
 	return records, nil
 }
 
-func (c *ConversationService) sweepAttachmentsPG(ctx context.Context) (int, error) {
+func (c *ConversationService) sweepAttachmentsPG(ctx context.Context, limit int) (int, bool, error) {
 	organization, err := c.LifecycleOrganization()
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
+	batchLimit := limit
+	if batchLimit <= 0 || batchLimit > conversationAttachmentSweepBatch {
+		batchLimit = conversationAttachmentSweepBatch
+	}
+	remaining := batchLimit
 	now := c.Server.config().Now().UTC()
 	var candidates []conversationstore.Attachment
 	if err := c.Server.config().TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(r tenantstore.Reader) error {
@@ -448,14 +453,19 @@ func (c *ConversationService) sweepAttachmentsPG(ctx context.Context) (int, erro
 			return ConversationContentUnavailable()
 		}
 		var err error
-		candidates, err = owner.ExpiredConversationAttachments(ctx, now, conversationAttachmentSweepBatch)
+		candidates, err = owner.ExpiredConversationAttachments(ctx, now, remaining)
 		return err
 	}); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	swept := 0
+	more := len(candidates) == remaining
 	expiredIDs := make(map[string]struct{}, len(candidates))
 	for _, candidate := range candidates {
+		if remaining <= 0 || ctx.Err() != nil {
+			more = true
+			break
+		}
 		removed := false
 		err := c.Server.config().TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
 			owner, ok := w.(conversationstore.AttachmentWriter)
@@ -489,21 +499,35 @@ func (c *ConversationService) sweepAttachmentsPG(ctx context.Context) (int, erro
 			return nil
 		})
 		if err != nil {
-			return swept, err
+			return swept, true, err
 		}
 		if removed {
 			swept++
+			remaining--
 			expiredIDs[candidate.ID] = struct{}{}
 		}
 	}
-	if err := c.sweepExpiredPublicationOwnersPG(ctx, organization, now); err != nil {
-		return swept, err
+	if remaining <= 0 || ctx.Err() != nil {
+		return swept, true, ctx.Err()
 	}
-	reclaimed, err := c.reclaimDeletedAttachmentsPG(ctx, organization, expiredIDs)
-	return swept + reclaimed, err
+	staged, stageMore, err := c.sweepExpiredPublicationOwnersPG(ctx, organization, now, remaining)
+	if err != nil {
+		return swept, true, err
+	}
+	remaining -= staged
+	more = more || stageMore
+	if remaining <= 0 || ctx.Err() != nil {
+		return swept, true, ctx.Err()
+	}
+	reclaimed, reclaimMore, err := c.reclaimDeletedAttachmentsPG(ctx, organization, expiredIDs, remaining)
+	return swept + reclaimed, more || reclaimMore, err
 }
 
-func (c *ConversationService) sweepExpiredPublicationOwnersPG(ctx context.Context, organization tracker.OrganizationID, now time.Time) error {
+func (c *ConversationService) sweepExpiredPublicationOwnersPG(ctx context.Context, organization tracker.OrganizationID, now time.Time, limit int) (int, bool, error) {
+	batchLimit := limit
+	if batchLimit <= 0 || batchLimit > conversationAttachmentSweepBatch {
+		batchLimit = conversationAttachmentSweepBatch
+	}
 	cutoff := now.Add(-conversationstore.AttachmentReclaimLease)
 	var expired []artifactstore.ArchiveOwner
 	if err := c.Server.config().TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(r tenantstore.Reader) error {
@@ -512,13 +536,19 @@ func (c *ConversationService) sweepExpiredPublicationOwnersPG(ctx context.Contex
 			return ConversationContentUnavailable()
 		}
 		var err error
-		expired, err = owner.ExpiredConversationPublicationOwners(ctx, cutoff, conversationAttachmentSweepBatch)
+		expired, err = owner.ExpiredConversationPublicationOwners(ctx, cutoff, batchLimit)
 		return err
 	}); err != nil {
-		return err
+		return 0, false, err
 	}
 	deleter := conversationAttachmentDeleter(c.Store)
+	processed := 0
+	more := len(expired) == batchLimit
 	for _, stage := range expired {
+		if processed >= batchLimit || ctx.Err() != nil {
+			more = true
+			break
+		}
 		planNow := c.Server.config().Now().UTC().Truncate(time.Microsecond)
 		var plan conversationstore.AttachmentReclaimPlan
 		if err := c.Server.config().TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
@@ -530,8 +560,9 @@ func (c *ConversationService) sweepExpiredPublicationOwnersPG(ctx context.Contex
 			plan, err = maintenance.PlanExpiredConversationStagingOwnerReclaim(ctx, stage, planNow, deleter != nil)
 			return err
 		}); err != nil {
-			return err
+			return processed, true, err
 		}
+		processed++
 		if plan.Delete == nil {
 			continue
 		}
@@ -540,7 +571,7 @@ func (c *ConversationService) sweepExpiredPublicationOwnersPG(ctx context.Contex
 			continue
 		}
 		if deleteErr != nil {
-			return deleteErr
+			return processed, true, deleteErr
 		}
 		if err := c.Server.config().TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
 			maintenance, ok := w.(conversationstore.AttachmentMaintenanceWriter)
@@ -550,10 +581,10 @@ func (c *ConversationService) sweepExpiredPublicationOwnersPG(ctx context.Contex
 			_, err := maintenance.FinalizeExpiredConversationStagingOwnerReclaim(ctx, stage, plan.LeaseStartedAt)
 			return err
 		}); err != nil {
-			return err
+			return processed, true, err
 		}
 	}
-	return nil
+	return processed, more, nil
 }
 
 func (c *ConversationService) deletePlannedAttachmentBlobPG(ctx context.Context, organization tracker.OrganizationID, deleter attachment.ArchiveContentDeleter, plan conversationstore.AttachmentReclaimPlan) error {
@@ -619,10 +650,14 @@ func conversationAttachmentDeleter(store *ConversationStore) attachment.ArchiveC
 	return deleter
 }
 
-func (c *ConversationService) reclaimDeletedAttachmentsPG(ctx context.Context, organization tracker.OrganizationID, alreadyCounted map[string]struct{}) (int, error) {
+func (c *ConversationService) reclaimDeletedAttachmentsPG(ctx context.Context, organization tracker.OrganizationID, alreadyCounted map[string]struct{}, limit int) (int, bool, error) {
 	deleter := conversationAttachmentDeleter(c.Store)
 	if deleter == nil {
-		return 0, nil
+		return 0, false, nil
+	}
+	batchLimit := limit
+	if batchLimit <= 0 || batchLimit > conversationAttachmentSweepBatch {
+		batchLimit = conversationAttachmentSweepBatch
 	}
 	cursor := c.getAttachmentReclaimCursor()
 	readBatch := func(after conversationstore.AttachmentReclaimCursor) ([]conversationstore.Attachment, error) {
@@ -633,21 +668,21 @@ func (c *ConversationService) reclaimDeletedAttachmentsPG(ctx context.Context, o
 				return ConversationContentUnavailable()
 			}
 			var err error
-			rows, err = owner.DeletedConversationAttachments(ctx, after, conversationAttachmentSweepBatch)
+			rows, err = owner.DeletedConversationAttachments(ctx, after, batchLimit)
 			return err
 		})
 		return rows, err
 	}
 	deleted, err := readBatch(cursor)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if len(deleted) == 0 && !cursor.DeletedAt.IsZero() {
 		cursor = conversationstore.AttachmentReclaimCursor{}
 		c.setAttachmentReclaimCursor(cursor)
 		deleted, err = readBatch(cursor)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 	}
 	reclaimed := 0
@@ -670,7 +705,7 @@ func (c *ConversationService) reclaimDeletedAttachmentsPG(ctx context.Context, o
 			plan, err = maintenance.PlanDeletedConversationAttachmentReclaim(ctx, candidate.ProjectID, candidate.ConversationID, candidate.ID, now)
 			return err
 		}); err != nil {
-			return reclaimed, err
+			return reclaimed, true, err
 		}
 		done := plan.Reclaimed
 		if plan.Delete != nil {
@@ -682,7 +717,7 @@ func (c *ConversationService) reclaimDeletedAttachmentsPG(ctx context.Context, o
 				continue
 			}
 			if deleteErr != nil {
-				return reclaimed, deleteErr
+				return reclaimed, true, deleteErr
 			}
 			if err := c.Server.config().TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
 				maintenance, ok := w.(conversationstore.AttachmentMaintenanceWriter)
@@ -699,7 +734,7 @@ func (c *ConversationService) reclaimDeletedAttachmentsPG(ctx context.Context, o
 				done, err = maintenance.FinalizeDeletedConversationAttachmentReclaim(ctx, candidate.ProjectID, candidate.ConversationID, candidate.ID, plan.LeaseStartedAt)
 				return err
 			}); err != nil {
-				return reclaimed, err
+				return reclaimed, true, err
 			}
 		}
 		if candidate.DeletedAt != nil {
@@ -711,10 +746,10 @@ func (c *ConversationService) reclaimDeletedAttachmentsPG(ctx context.Context, o
 			}
 		}
 	}
-	if len(deleted) < conversationAttachmentSweepBatch {
+	if len(deleted) < batchLimit {
 		c.setAttachmentReclaimCursor(conversationstore.AttachmentReclaimCursor{})
-	} else {
-		c.setAttachmentReclaimCursor(lastCursor)
+		return reclaimed, false, nil
 	}
-	return reclaimed, nil
+	c.setAttachmentReclaimCursor(lastCursor)
+	return reclaimed, true, nil
 }

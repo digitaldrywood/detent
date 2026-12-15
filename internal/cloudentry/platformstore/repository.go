@@ -48,6 +48,7 @@ type Repository struct {
 	background chan struct{}
 	secrets    *secretCipher
 	now        func() time.Time
+	orgCache   *organizationCache
 }
 
 func New(ctx context.Context, pool *pgxpool.Pool, config Config) (*Repository, error) {
@@ -98,7 +99,7 @@ func New(ctx context.Context, pool *pgxpool.Pool, config Config) (*Repository, e
 	if config.Now == nil {
 		config.Now = time.Now
 	}
-	return &Repository{pool: pool, serving: make(chan struct{}, limits.ServingConnections), background: make(chan struct{}, limits.BackgroundConnections), secrets: secrets, now: config.Now}, nil
+	return &Repository{pool: pool, serving: make(chan struct{}, limits.ServingConnections), background: make(chan struct{}, limits.BackgroundConnections), secrets: secrets, now: config.Now, orgCache: newOrganizationCache(organizationCacheTTL, maxOrganizationCacheEntries)}, nil
 }
 
 func (r *Repository) Close() error { r.pool.Close(); return nil }

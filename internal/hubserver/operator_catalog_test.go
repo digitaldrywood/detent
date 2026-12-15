@@ -149,9 +149,10 @@ func TestHubCatalogProviderCalls(t *testing.T) {
 						t.Logf("ListTools part=%s elapsed=%s provider_calls=%d resolutions=%d application_calls=%d tools=%d", part.name, time.Since(start), provider.calls, resolutions, application.calls, len(definitions))
 						if part.name == "combined" || part.name == "combined with services" {
 							hasRunnerTool := slices.ContainsFunc(definitions, func(d operatortool.Definition) bool { return d.Name == operatortool.UpdateRunnerCapacity })
+							hasCapacityClear := slices.ContainsFunc(definitions, func(d operatortool.Definition) bool { return d.Name == operatortool.CapacityClear })
 							wantRunners := test.runners || (test.role == "owner" || test.role == "admin") && (test.scope == "" || test.scope == apikey.ScopeAdmin)
-							if hasRunnerTool != wantRunners {
-								t.Fatalf("runner tool visibility=%v, grants=%v", hasRunnerTool, test.runners)
+							if hasRunnerTool != wantRunners || hasCapacityClear != wantRunners {
+								t.Fatalf("runner tool visibility=%v capacity_clear=%v, grants=%v", hasRunnerTool, hasCapacityClear, test.runners)
 							}
 							for _, name := range []string{"list_threads", "get_thread"} {
 								if !slices.ContainsFunc(definitions, func(d operatortool.Definition) bool { return d.Name == name }) {

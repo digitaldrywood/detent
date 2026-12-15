@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+
+	"github.com/digitaldrywood/detent/internal/regularfile"
 )
 
 type FileLoader[T any] func(string) (T, error)
@@ -135,7 +137,7 @@ func NewFile[T any](path string, loader FileLoader[T], opts ...FileOption) (*Fil
 		debounce:      defaultDebounce,
 		retryInterval: defaultFileWatchRetryInterval,
 		pollInterval:  defaultFilePollInterval,
-		readStampFile: os.ReadFile,
+		readStampFile: regularfile.ReadFile,
 		logger:        slog.Default(),
 		newWatcher:    newFileEventWatcher,
 		newTimer: func(duration time.Duration) fileTimer {

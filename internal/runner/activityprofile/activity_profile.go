@@ -48,6 +48,7 @@ type activityObservation struct {
 type activityRecorder struct {
 	mu         sync.Mutex
 	runtimeMu  sync.Mutex
+	phase      string
 	cacheWait  string
 	checkTails map[string]string
 	queue      chan activityObservation
@@ -173,13 +174,14 @@ func Start(ctx context.Context, params StartParams) *Recorder {
 	}
 	sessionID := params.SessionID
 	stage := params.Stage
-	recorder := &activityRecorder{queue: make(chan activityObservation, 256), wake: make(chan struct{}, 1), done: make(chan struct{})}
+	recorder := &activityRecorder{phase: stage, queue: make(chan activityObservation, 256), wake: make(chan struct{}, 1), done: make(chan struct{})}
 	started := nowFn()
 	if !params.StartedAt.IsZero() && params.StartedAt.Before(started) {
 		started = params.StartedAt
 	}
 	go func() {
 		defer close(recorder.done)
+		lastObservedAt := started
 		profile := workflowmetrics.ActivityProfile{
 			Schema: 1, AttemptID: params.WorkAttemptID, Generation: params.Generation,
 			SessionID: sessionID, Stage: stage, StartedAt: started, AsOf: started,
@@ -227,11 +229,11 @@ func Start(ctx context.Context, params StartParams) *Recorder {
 			defer cancel()
 			if params.ObserveRuntime != nil {
 				recorder.runtimeMu.Lock()
-				phase := stage
+				phase := recorder.phase
 				if recorder.cacheWait != "" {
 					phase = "waiting_cache_" + recorder.cacheWait
 				}
-				err := params.ObserveRuntime(ctx, tracker.NativeRuntimeObservation{LocalAttemptID: params.WorkAttemptID, Generation: params.Generation, Phase: phase, HeartbeatAt: profile.AsOf, Activity: &profile})
+				err := params.ObserveRuntime(ctx, tracker.NativeRuntimeObservation{LocalAttemptID: params.WorkAttemptID, Generation: params.Generation, Phase: phase, HeartbeatAt: lastObservedAt, Activity: &profile})
 				recorder.runtimeMu.Unlock()
 				if err != nil {
 					logger.Warn("native activity observation unavailable", "session_id", sessionID, "error", err)
@@ -274,6 +276,9 @@ func Start(ctx context.Context, params StartParams) *Recorder {
 						profile.SummarizeThrough(profile.FinishedAt)
 						persist()
 						return
+					}
+					if !observation.at.IsZero() && observation.at.After(lastObservedAt) {
+						lastObservedAt = observation.at
 					}
 					for _, check := range observation.update.Checks {
 						result := gate.CommandResult{Command: check.Command, HeadSHA: check.HeadSHA, TreeSHA: check.TreeSHA, ExitCode: check.ExitCode, StartedAt: check.StartedAt, FinishedAt: check.FinishedAt}

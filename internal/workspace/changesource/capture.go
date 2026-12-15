@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
@@ -287,17 +286,49 @@ func VerifyBundle(ctx context.Context, directory, path string) error {
 	return err
 }
 
-func Verify(ctx context.Context, source tracker.ChangeSource, bundle []byte) (err error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+type verifyInitFunc func(ctx context.Context, dir string, args ...string) error
+
+type verifyGitFunc func(ctx context.Context, dir string, input []byte, args ...string) error
+
+func runVerifyGit(ctx context.Context, dir string, input []byte, args ...string) error {
+	command := exec.CommandContext(ctx, "git")
+	command.Args = append([]string{"git"}, args...)
+	command.Dir = dir
+	command.Env = append(gitexec.IsolatedEnvironment(), "LC_ALL=C", "LANGUAGE=C")
+	command.Stdin = bytes.NewReader(input)
+	var stderr bytes.Buffer
+	command.Stderr = &stderr
+	command.WaitDelay = gitexec.WaitDelay
+	procgroup.Configure(ctx, command)
+	err := commandshell.RunCommand(ctx, command)
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return &gitexec.CommandError{
+				Command:  "git",
+				Args:     slices.Clone(args),
+				ExitCode: exitErr.ExitCode(),
+				Output:   stderr.String(),
+				Err:      err,
+			}
+		}
+	}
+	return err
+}
+
+func Verify(ctx context.Context, source tracker.ChangeSource, bundle []byte) error {
+	return verifyWith(ctx, source, bundle, gitexec.InitScratch, runVerifyGit)
+}
+
+func verifyWith(ctx context.Context, source tracker.ChangeSource, bundle []byte, initScratch verifyInitFunc, runGit verifyGitFunc) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if !gitexec.ValidHead(source.BaseSHA) || !gitexec.ValidHead(source.HeadSHA) {
-		return errors.New("change source verification requires immutable base and head")
+		return fmt.Errorf("%w: change source verification requires immutable base and head", ErrInvalidSource)
 	}
 	if err := source.Validate(source.BaseSHA, source.HeadSHA, bundle); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrInvalidSource, err)
 	}
 	_, pack, _ := bytes.Cut(bundle, []byte("\n\n"))
 	if err := PackBudget(ctx, pack); err != nil {
@@ -305,27 +336,32 @@ func Verify(ctx context.Context, source tracker.ChangeSource, bundle []byte) (er
 	}
 	scratch, err := gitexec.Scratch()
 	if err != nil {
-		return err
+		return fmt.Errorf("create change source verification scratch: %w", err)
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(scratch)) }()
-	if err := gitexec.InitScratch(ctx, scratch, "--bare", "--object-format=sha1"); err != nil {
-		return err
+	if err := initScratch(ctx, scratch, "--bare", "--object-format=sha1"); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("initialize change source verification repository: %w", err)
 	}
-	git := func(input []byte, args ...string) error {
-		command := exec.CommandContext(ctx, "git")
-		command.Args = append([]string{"git"}, args...)
-		command.Dir = scratch
-		command.Env = gitexec.IsolatedEnvironment()
-		command.Stdin = bytes.NewReader(input)
-		command.WaitDelay = gitexec.WaitDelay
-		procgroup.Configure(ctx, command)
-		return commandshell.RunCommand(ctx, command)
+	if err := runGit(ctx, scratch, pack, "-c", "pack.threads=1", "-c", "core.deltaBaseCacheLimit=16m", "index-pack", "--stdin", "--fsck-objects"); err != nil {
+		if gitexec.IsObjectRejection(ctx, err, false) {
+			return fmt.Errorf("%w: source bundle pack is invalid; recreate it with git bundle create <path> HEAD ^<base>", ErrInvalidSource)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("verify source bundle pack: %w", err)
 	}
-	if err := git(pack, "-c", "pack.threads=1", "-c", "core.deltaBaseCacheLimit=16m", "index-pack", "--stdin", "--fsck-objects"); err != nil {
-		return errors.Join(ctx.Err(), errors.New("source bundle pack is invalid; recreate it with git bundle create <path> HEAD ^<base>"))
-	}
-	if err := git(nil, "cat-file", "-e", source.HeadSHA+"^{commit}"); err != nil {
-		return errors.Join(ctx.Err(), errors.New("source bundle pack lacks the reviewed commit; recreate it with git bundle create <path> HEAD ^<base>"))
+	if err := runGit(ctx, scratch, nil, "cat-file", "-e", source.HeadSHA+"^{commit}"); err != nil {
+		if gitexec.IsObjectRejection(ctx, err, true) {
+			return fmt.Errorf("%w: source bundle pack lacks the reviewed commit; recreate it with git bundle create <path> HEAD ^<base>", ErrInvalidSource)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("verify source bundle commit: %w", err)
 	}
 	return nil
 }

@@ -1117,6 +1117,7 @@ describe("issue timeline pagination", () => {
     const response = await fixture.fetch("/api/v2/organizations/org_mock/projects/proj_alpha/work-items?limit=200&completed_window=all");
     const page = await response.json() as { items: NativeIssue[] };
     await act(() => fixture.router.navigate({ to: "/work/i/$workItemId", params: { workItemId: page.items[0]!.work_item_id } }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Timeline" }));
     const activity = await screen.findByTestId("issue-activity");
     expect(screen.queryByText("An older comment loaded on demand")).toBeNull();
     for (const list of Object.values(calls)) expect(list).toEqual(["first"]);
@@ -2400,6 +2401,7 @@ describe("issue layout aside, diff surface yield, and GitHub triage holding lane
     expect(screen.queryByTestId("issue-review-dock")).toBeNull();
     expect(screen.queryByRole("tablist", { name: "Issue review" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Open review" })).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "Timeline" }));
     expect(screen.getByTestId("issue-activity")).toBeTruthy();
   });
 

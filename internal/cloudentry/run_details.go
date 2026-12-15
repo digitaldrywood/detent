@@ -3,6 +3,9 @@ package cloudentry
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
 
 	"github.com/digitaldrywood/detent/internal/attachment"
 )
@@ -13,8 +16,8 @@ type tenantDetailStore struct {
 }
 
 func (d tenantDetailStore) current(ctx context.Context) (attachment.ArchiveStorage, error) {
-	current, err := d.service.readyOrganization(ctx, d.allocation.ID)
-	if err != nil || current.Generation != d.allocation.Generation || current.Endpoint != d.allocation.Endpoint {
+	current, err := d.service.registry.OrganizationFresh(ctx, d.allocation.ID)
+	if err != nil || !servesGeneration(current, d.allocation.ProviderID, d.allocation.Generation) || current.Endpoint != d.allocation.Endpoint {
 		return nil, attachment.ErrInvalid
 	}
 	storage, ok := d.service.attachments.(attachment.ArchiveStorage)
@@ -64,10 +67,74 @@ func (d tenantDetailStore) PublishContentReference(ctx context.Context, organiza
 	if err != nil {
 		return err
 	}
+	if ref.ExecutionScoped(organization) {
+		return attachment.StoreArchive(ctx, storage, organization, ref, compressed)
+	}
 	if err := storage.PutArchive(ctx, ref, compressed); err != nil {
 		return err
 	}
 	return attachment.StoreArchive(ctx, storage, organization, ref, compressed)
+}
+
+func (d tenantDetailStore) referenced(ctx context.Context, key string) (bool, error) {
+	status, raw, err := d.service.serviceCall(ctx, d.allocation, "/internal/v1/attachments/exists", attachment.ObjectLookup{Key: key}, nil)
+	if err != nil {
+		return false, err
+	}
+	if status != http.StatusOK {
+		return false, errors.New("attachment existence metadata unavailable")
+	}
+	var result struct {
+		Exists *bool `json:"exists"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return false, err
+	}
+	if result.Exists == nil {
+		return false, errors.New("attachment existence metadata missing")
+	}
+	return *result.Exists, nil
+}
+
+func (d tenantDetailStore) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
+	_, err := d.DeleteContentIfPresent(ctx, organization, ref)
+	return err
+}
+
+func (d tenantDetailStore) DeleteContentIfPresent(ctx context.Context, organization string, ref attachment.ArchiveReference) (bool, error) {
+	if organization != d.allocation.ID || ref.Validate(organization) != nil {
+		return false, attachment.ErrInvalid
+	}
+	if err := attachment.CheckDeleteGuard(ctx); err != nil {
+		return false, err
+	}
+	unlock := d.service.attachmentLocks.lockNamespace(organization, attachmentNamespaceBlobs, true)
+	defer unlock()
+	storage, err := d.current(ctx)
+	if err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	exists, err := d.referenced(ctx, ref.Key)
+	if err != nil {
+		return false, err
+	}
+	if exists {
+		return true, nil
+	}
+	_, found, err := storage.Stat(ctx, ref.Key)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return false, nil
+	}
+	if err := storage.Delete(ctx, ref.Key); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (d tenantDetailStore) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {

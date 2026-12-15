@@ -17,7 +17,7 @@ type GitHubWebhook struct {
 }
 
 type GitHubIntakeReader interface {
-	LatestGitHubWebhookReceipt(context.Context) (time.Time, error)
+	LatestGitHubWebhookReceipt(context.Context, time.Time) (time.Time, error)
 	NextGitHubIntake(context.Context, time.Time) (tracker.ProjectID, error)
 	GitHubWebhook(context.Context, string) (GitHubWebhook, error)
 	NextGitHubWebhook(context.Context, time.Time) (GitHubWebhook, error)

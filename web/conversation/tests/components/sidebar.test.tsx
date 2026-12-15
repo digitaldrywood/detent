@@ -883,3 +883,8 @@ it("updates sidebar project counts live from SidebarDataProvider counts on non-w
   expect(within(alpha).queryByLabelText(/blocked issues/)).toBeNull();
   expect(within(alpha).getByLabelText("3 active runners").textContent).toBe("3");
 });
+
+it("shows the Diagnostics sidebar badge when runner requirement problems make Needs attention non-empty", async () => {
+  await renderSidebar({ findings: [], diagnosticsAttentionCount: 2 });
+  expect(screen.getByTestId("diagnostics-findings-count").textContent).toBe("2");
+});

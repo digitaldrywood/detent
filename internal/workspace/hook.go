@@ -5,11 +5,22 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
 )
+
+func hookTimeoutContext(ctx context.Context, timeout time.Duration, withTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc)) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		return ctx, func() {}
+	}
+	if withTimeout != nil {
+		return withTimeout(ctx, timeout)
+	}
+	return context.WithTimeout(ctx, timeout)
+}
 
 func runHookCommand(ctx context.Context, command string, hooks Hooks, info Info, issue Issue) ([]byte, error) {
 	cmd := commandshell.Command(ctx, command, hooks.Shell)

@@ -86,6 +86,12 @@ func FromNativeEvidence(e tracker.NativeRuntimeEvidence) IssueExplanation {
 		e.Attempt = &copyAttempt
 	}
 	projectNativeGate(&r, e)
+	if issue.DecisionRequest != nil {
+		r.RequiredGate.DecisionRequest = issue.DecisionRequest
+		if r.RequiredGate.HumanAction == "" {
+			r.RequiredGate.HumanAction = issue.DecisionRequest.Question
+		}
+	}
 	for _, name := range e.Unavailable {
 		r.Sources = append(r.Sources, SourceStatus{Name: name, State: SourceUnavailable})
 	}

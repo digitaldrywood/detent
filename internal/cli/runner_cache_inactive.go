@@ -12,16 +12,18 @@ import (
 	"sync"
 
 	"github.com/digitaldrywood/detent/internal/toolcache"
+	detentupdate "github.com/digitaldrywood/detent/internal/update"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 type inactiveBuildCaches struct {
-	mu          sync.Mutex
-	scan        *os.File
-	candidates  []inactiveCacheScan
-	discover    bool
-	retired     workspace.RetiredScratchReclaimer
-	retiredRoot func() (string, error)
+	mu              sync.Mutex
+	scan            *os.File
+	candidates      []inactiveCacheScan
+	discover        bool
+	retired         workspace.RetiredScratchReclaimer
+	retiredRoot     func() (string, error)
+	workerArtifacts *detentupdate.WorkerArtifacts
 }
 
 type inactiveCacheScan struct {
@@ -36,6 +38,12 @@ func (c *inactiveBuildCaches) reclaim(ctx context.Context, current string, bytes
 		return nil
 	}
 	defer c.mu.Unlock()
+	if c.workerArtifacts != nil {
+		defer func() {
+			_, err := c.workerArtifacts.ReclaimStaging(ctx)
+			resultErr = errors.Join(resultErr, err)
+		}()
+	}
 	if c.retiredRoot != nil {
 		defer func() {
 			root, err := c.retiredRoot()
@@ -115,6 +123,9 @@ func (c *inactiveBuildCaches) close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	err := errors.Join(c.closeScan(), c.retired.Close())
+	if c.workerArtifacts != nil {
+		err = errors.Join(err, c.workerArtifacts.Close())
+	}
 	for _, candidate := range c.candidates {
 		err = errors.Join(err, candidate.reclaimer.Close())
 	}

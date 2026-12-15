@@ -40,8 +40,11 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	usage := &runner.ProviderUsage{}
-	defer usage.Wait()
 	defer cancel()
+	if !cfg.serviceLogRetentionStarted {
+		stopLogRetention := startBootServiceLogRetention(ctx, cfg)
+		defer stopLogRetention()
+	}
 	logger := slog.Default()
 	var gate *scheduler.PoolRegistry
 	var err error
@@ -101,6 +104,10 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 			return workspacesession.Capabilities{}
 		}
 	}
+	var providerConfigs atomic.Pointer[providerConfigurationSnapshot]
+	loadPollerProviderWorkflow := func(loadCtx context.Context, selected globalconfig.Project) (workflowconfig.Workflow, error) {
+		return project.LoadWorkflowForScheduling(loadCtx, selected, scheduling)
+	}
 	scheduling, err = newScheduling(ctx, cfg.Global, cfg.Version, hubSchedulingOptions{
 		hubProcessReceipts:    true,
 		lifecycle:             lifecycle,
@@ -109,10 +116,11 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		applyProjectConfiguration: func(ctx context.Context, id string, desired runnerauth.ProjectConfiguration) runnerauth.ProjectConfiguration {
 			return selected.ApplyHubConfiguration(ctx, id, desired)
 		},
-		providerUsage: usage,
-		logger:        logger,
-		applyProjects: selected.ApplyProjects,
-		runtimeConfig: selected.Current,
+		providerUsage:   usage,
+		logger:          logger,
+		applyProjects:   selected.ApplyProjects,
+		runtimeConfig:   selected.Current,
+		providerConfigs: providerConfigs.Load,
 		releasedStopped: func(ctx context.Context, item tracker.NativeWorkItemID, attempt tracker.NativeAttempt) (bool, error) {
 			return remoteReleasedStopped(ctx, item, attempt)
 		},
@@ -176,8 +184,21 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 	if lifecycle != nil {
 		update.SetLifecycleReporter(lifecycle.ReportTransition)
 	}
+	var inactiveCaches inactiveBuildCaches
+	inactiveCaches.workerArtifacts = update.WorkerArtifacts()
+	if runtime.GOOS != "windows" {
+		inactiveCaches.retiredRoot = workspace.ExistingExecutionScratchRoot
+	}
+	defer func() {
+		if err := inactiveCaches.close(); err != nil {
+			logger.Warn("close inactive Go cache scan", "error", err)
+		}
+	}()
 	if err := update.PrepareWorkers(ctx); err != nil {
-		return fmt.Errorf("prepare runner worker artifacts: %w", err)
+		if ctx.Err() != nil {
+			return fmt.Errorf("prepare runner worker artifacts: %w", err)
+		}
+		logger.Warn("prepare runner worker artifacts failed; continuing startup", "error", err)
 	}
 	updateCoordinator := newEnrolledUpdateCoordinator(update)
 	if owner, ok := scheduling.(interface {
@@ -192,15 +213,6 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		ConnectorFactory: cfg.ConnectorFactory, Runner: cfg.Runner,
 		OrchestratorFactory: cfg.remoteOrchestratorFactory,
 	}
-	var inactiveCaches inactiveBuildCaches
-	if runtime.GOOS != "windows" {
-		inactiveCaches.retiredRoot = workspace.ExistingExecutionScratchRoot
-	}
-	defer func() {
-		if err := inactiveCaches.close(); err != nil {
-			logger.Warn("close inactive Go cache scan", "error", err)
-		}
-	}()
 	factory := withRunnerFactoryWithProjectTokens(ctx, provider, nil, nil, serviceapi.Connection{}, nil,
 		runnerIsolationPolicy(cfg.Global.Client.IdentityFile),
 		func(ctx context.Context, projectConfig globalconfig.Project, workflow workflowconfig.Config) (string, error) {
@@ -320,6 +332,28 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		}
 		if heartbeat, ok := scheduling.(remoterunner.Heartbeater); ok {
 			workers.Go(func() { remoterunner.RunHeartbeats(runCtx, heartbeat, cfg.remoteHeartbeatTicker, logger) })
+		}
+		if runnerPublishesProviderReports(cfg.Global) {
+			workers.Go(func() {
+				runProviderUsagePoller(runCtx, providerUsagePoller{
+					configuration: selected.Current,
+					usage:         usage,
+					loadWorkflow:  loadPollerProviderWorkflow,
+					publishConfigs: func(snapshot *providerConfigurationSnapshot) {
+						if providerConfigs.Swap(snapshot) == nil {
+							for _, runtimeProject := range manager.Registry().List() {
+								if orch := runtimeProject.Orchestrator(); orch != nil {
+									if _, err := orch.RequestRefresh(runCtx); err != nil && !errors.Is(err, orchestrator.ErrStopped) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+										logger.Warn("request project refresh after provider configuration snapshot", "project_id", string(runtimeProject.ID()), "error", err)
+									}
+								}
+							}
+						}
+					},
+					buildBackend: cfg.providerPollBackend,
+					logger:       logger,
+				})
+			})
 		}
 		<-runCtx.Done()
 		return context.Cause(runCtx)

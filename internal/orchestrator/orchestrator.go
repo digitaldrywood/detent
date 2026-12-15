@@ -366,11 +366,15 @@ type Orchestrator struct {
 	refreshProgress         atomic.Pointer[telemetry.RefreshProgress]
 	tickWatchdog            *runtimehealth.TickWatchdog
 
-	workspaceCleanupResults   chan workspaceCleanupResult
-	workspaceCleanupCancel    context.CancelFunc
-	workspaceCleanupWG        sync.WaitGroup
-	workspaceCleanupRemaining *int
-	workspaceCleanupLocal     bool
+	workspaceCleanupResults      chan workspaceCleanupResult
+	workspaceCleanupCancel       context.CancelFunc
+	workspaceCleanupWG           sync.WaitGroup
+	workspaceCleanupRemaining    *int
+	workspaceCleanupLocal        bool
+	workspaceCleanupParentErr    func() error
+	workspaceCleanupStageBase    func() context.Context
+	workspaceCleanupPassDeadline time.Time
+	workspaceCleanupWithTimeout  func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 }
 
 type runtimeState struct {
@@ -851,9 +855,9 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 			}
 		case request := <-o.credentialChanges:
 			state.syncWorkerProgress()
-			scheduled := o.scheduleBackendCredentialProbe(&state, request.scope, request.at)
-			request.reply <- scheduled
-			if scheduled {
+			scheduled, err := o.scheduleBackendCredentialProbe(ctx, &state, request.scope, request.at)
+			request.reply <- backendCredentialChangeReply{scheduled: scheduled, err: err}
+			if err == nil && scheduled {
 				o.startTick(&state, request.at)
 				o.tick(ctx, &state, request.at)
 				o.finishTick(ctx, &state)

@@ -8,6 +8,14 @@ const DuplicateState = `SELECT (p.duplicate_source_sequence+p.content_settings_r
 FROM projects p LEFT JOIN project_settings s ON s.organization_id=p.organization_id AND s.project_id=p.id
 WHERE p.organization_id=$1 AND p.id=$2 AND p.deleted_at IS NULL`
 
+const PendingDirtyIssues = `SELECT DISTINCT i.native_id,i.number,i.revision,i.workflow_state_name
+FROM native_work_item_page_dirty d
+JOIN issues i ON i.organization_id=d.organization_id AND i.project_id=d.project_id AND i.native_id=d.work_item_id AND NOT i.archived
+WHERE d.organization_id=$1 AND d.project_id=$2 AND d.kind='item'
+ AND (NOT $3::boolean OR i.actor_principal_id=$4)
+ORDER BY i.number ASC,i.native_id ASC
+LIMIT $5`
+
 func Duplicates(workerKind string) string {
 	scan := func(name, digests, predicate string) string {
 		next := func(after string) string {
@@ -37,8 +45,8 @@ func Duplicates(workerKind string) string {
 SELECT c.work_item_id,c.number,c.revision,p.title,left(p.body,$9),c.terminal,c.workflow_state_name,c.keyed FROM (
  SELECT m.work_item_id,m.number,m.revision,m.terminal,i.workflow_state_name,m.keyed,greatest(m.title_hits,m.body_hits) AS hits,
   row_number() OVER (ORDER BY greatest(m.title_hits,m.body_hits) DESC,m.number DESC,m.work_item_id) AS term_rank,
-  row_number() OVER (PARTITION BY m.keyed ORDER BY m.number DESC,m.work_item_id) AS keyed_rank
- FROM matched m JOIN issues i ON i.organization_id=$1 AND i.project_id=$2 AND i.native_id=m.work_item_id AND i.revision=m.revision AND NOT i.archived
+  row_number() OVER (PARTITION BY m.keyed ORDER BY CASE WHEN $18::boolean THEN (coalesce(i.workflow_state_name,'')='Triage')::int ELSE 0 END ASC, CASE WHEN $18::boolean THEN m.number ELSE -m.number END ASC, m.work_item_id) AS keyed_rank
+ FROM matched m JOIN issues i ON i.organization_id=$1 AND i.project_id=$2 AND i.native_id=m.work_item_id AND ($18::boolean OR i.revision=m.revision) AND NOT i.archived
  WHERE (m.keyed OR (cardinality($4::text[])>0 AND m.title_hits>=$5) OR (cardinality($6::text[])>0 AND m.body_hits>=$7))
   AND (NOT $8::boolean OR i.actor_principal_id=$13)
 ) c JOIN native_work_item_pages p ON p.organization_id=$1 AND p.project_id=$2 AND p.work_item_id=c.work_item_id

@@ -11,11 +11,13 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/workduplicates"
 	"github.com/digitaldrywood/detent/internal/issueorigin"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/progresscheck"
@@ -36,10 +38,14 @@ type nativeProgressOwner struct {
 
 const nativeProgressReceiptActor = "native-progress"
 const nativeProgressDependencySourcePrefix = "progress-check:"
+const nativeProgressHubCredentialID = "hub:progress-check"
+const maxProgressSerializationRetries = 8
 
 type nativeProgressReceipt struct {
 	progresscheck.Record
-	Replay *nativeProgressReplay `json:"cleanup_replay,omitempty"`
+	DefectOrganizationID tracker.OrganizationID `json:"defect_organization_id,omitempty"`
+	DefectProjectID      tracker.ProjectID      `json:"defect_project_id,omitempty"`
+	Replay               *nativeProgressReplay  `json:"cleanup_replay,omitempty"`
 }
 
 type nativeProgressReplay struct {
@@ -60,6 +66,17 @@ func (o *nativeProgressOwner) AuthorizeProgressDefect(ctx context.Context, w ten
 		return hubscope.RunnerUnauthorized()
 	}
 	return o.validateProgressLeaseWriter(ctx, w)
+}
+
+func (o *nativeProgressOwner) AuthorizePlatformDefect(owner any, organization tracker.OrganizationID, project tracker.ProjectID) error {
+	if owner != any(o.service) || o.service == nil || o.service.config.PlatformDefectProject == nil {
+		return hubscope.RunnerUnauthorized()
+	}
+	target := o.service.config.PlatformDefectProject
+	if target.OrganizationID == "" || target.ProjectID == "" || target.OrganizationID != organization || target.ProjectID != project {
+		return hubscope.RunnerUnauthorized()
+	}
+	return nil
 }
 
 func (o nativeProgressOwner) validateProgressLeaseWriter(ctx context.Context, writer tenantstore.Writer) error {
@@ -150,7 +167,7 @@ func (o nativeProgressOwner) Load(ctx context.Context, project, issue, id string
 	if err := receipt.Validate(o.request); err != nil {
 		return progresscheck.Record{}, false, err
 	}
-	return receipt.Record, true, nil
+	return o.scopeProgressRecord(ctx, receipt), true, nil
 }
 
 func (o nativeProgressOwner) replayAfterCleanup(ctx context.Context, originalID, currentID string) (progresscheck.Record, error) {
@@ -198,7 +215,7 @@ func (o nativeProgressOwner) retainedPublication(ctx context.Context, originalID
 	if err := o.authorizePublication(ctx, &sequence); err != nil {
 		return progresscheck.Record{}, false, err
 	}
-	return receipt.Record, true, nil
+	return o.scopeProgressRecord(ctx, receipt), true, nil
 }
 
 func (o nativeProgressOwner) loadReceipt(ctx context.Context, project, issue, id string) (nativeProgressReceipt, bool, error) {
@@ -259,17 +276,104 @@ func (o nativeProgressOwner) loadReceipt(ctx context.Context, project, issue, id
 		return nativeProgressReceipt{}, false, err
 	}
 	var record nativeProgressReceipt
-	if err := json.Unmarshal(raw, &record); err != nil || record.RequestID != id || record.ProjectID != project || record.IssueID != issue || record.CommentID == "" || record.Decision.Outcome == progresscheck.SystemDefect && record.DefectIssueID == "" {
+	if err := json.Unmarshal(raw, &record); err != nil || record.RequestID != id || record.ProjectID != project || record.IssueID != issue || record.CommentID == "" {
 		return nativeProgressReceipt{}, false, eventstore.ErrInvalidRecord
 	}
 	return record, true, nil
+}
+
+func (o nativeProgressOwner) scopeProgressRecord(ctx context.Context, receipt nativeProgressReceipt) progresscheck.Record {
+	record := receipt.Record
+	record.Defect = nil
+	if record.DefectIssueID == "" {
+		return record
+	}
+	defectOrg := receipt.DefectOrganizationID
+	defectProject := receipt.DefectProjectID
+	if defectOrg == "" {
+		defectOrg = o.scope.Organization
+	}
+	if defectProject == "" {
+		defectProject = o.scope.Project
+	}
+	if o.scope.Organization != defectOrg {
+		record.DefectIssueID = ""
+		return record
+	}
+	readScope := o.scope
+	readScope.Organization = defectOrg
+	readScope.Project = defectProject
+	readScope.Action = operatortool.WorkItem
+	readScope.ActionItem = record.DefectIssueID
+	var authorized bool
+	var webURL string
+	var title string
+	var status string
+	now := o.service.config.Clock().UTC()
+	err := o.service.config.TenantRepository.ReadTenant(ctx, defectOrg, corestore.Serving, func(reader tenantstore.Reader) error {
+		if err := o.service.AuthorizeAccessScope(ctx, reader, readScope, false); err != nil {
+			return err
+		}
+		if readScope.Credential.Scope == hubapi.APIScopeWorker {
+			identity, err := reader.RunnerIdentityByCredential(ctx, readScope.Credential.ID)
+			if err != nil {
+				return err
+			}
+			if !runnerIdentityMatchesHeldLease(identity, defectOrg, readScope.Credential.Runner.RunnerID, readScope.Credential.ID, readScope.Credential.Runner.MachineID, now) || identity.State == "disabled" || !slices.Contains(identity.Operations, runnerauth.Read) {
+				return hubscope.RunnerUnauthorized()
+			}
+			allowed, err := reader.RunnerProjectAuthorized(ctx, identity.RunnerID, defectProject, now)
+			if err != nil {
+				return err
+			}
+			if !allowed {
+				return hubapi.NativeNotFound()
+			}
+		}
+		project, err := reader.Project(ctx, defectProject)
+		if err != nil {
+			return err
+		}
+		if project.DeletedAt != nil {
+			return corestore.ErrNotFound
+		}
+		item, err := reader.WorkItem(ctx, defectProject, tracker.NativeWorkItemID(record.DefectIssueID))
+		if err != nil {
+			return err
+		}
+		if !readScope.ReporterOwns(tracker.Actor{PrincipalID: hubapi.StringValue(item.ActorPrincipalID)}) {
+			return corestore.ErrNotFound
+		}
+		org, err := reader.AccessOrganization(ctx)
+		if err != nil {
+			return err
+		}
+		title = item.Title
+		status = hubapi.StringValue(item.WorkflowStateName)
+		webURL = hubrecords.IssueBrowserPath(org.Slug, project.Slug, int(item.Number))
+		authorized = true
+		return nil
+	})
+	if err != nil || !authorized {
+		record.DefectIssueID = ""
+		return record
+	}
+	record.Defect = &progresscheck.DefectLink{
+		OrganizationID: string(defectOrg),
+		ProjectID:      string(defectProject),
+		IssueID:        record.DefectIssueID,
+		URL:            webURL,
+		Title:          title,
+		Status:         status,
+	}
+	return record
 }
 
 func (o nativeProgressOwner) Publish(ctx context.Context, record progresscheck.Record) (progresscheck.Record, error) {
 	return o.publishTenant(ctx, record, record.RequestID)
 }
 
-func (o nativeProgressOwner) lockProgressRelationships(ctx context.Context, writer tenantstore.Writer, record progresscheck.Record, survivor corestore.WorkItemReference) ([]corestore.Relationship, error) {
+func (o nativeProgressOwner) lockProgressRelationships(ctx context.Context, writer tenantstore.Writer, record progresscheck.Record, defectProject tracker.ProjectID, survivor corestore.WorkItemReference) ([]corestore.Relationship, error) {
 	if err := writer.LockRelationshipGraph(ctx); err != nil {
 		return nil, err
 	}
@@ -306,8 +410,11 @@ func (o nativeProgressOwner) lockProgressRelationships(ctx context.Context, writ
 		projects = append(projects, relationship.RelatedProjectID)
 		items = append(items, corestore.WorkItemReference{ProjectID: relationship.RelatedProjectID, WorkItemID: relationship.RelatedWorkItemID})
 	}
-	if record.DefectIssueID != "" {
-		items = append(items, corestore.WorkItemReference{ProjectID: o.scope.Project, WorkItemID: tracker.NativeWorkItemID(record.DefectIssueID)})
+	if defectProject != "" {
+		projects = append(projects, defectProject)
+		if record.DefectIssueID != "" {
+			items = append(items, corestore.WorkItemReference{ProjectID: defectProject, WorkItemID: tracker.NativeWorkItemID(record.DefectIssueID)})
+		}
 	}
 	slices.Sort(projects)
 	projects = slices.Compact(projects)
@@ -332,15 +439,18 @@ func (o nativeProgressOwner) lockProgressRelationships(ctx context.Context, writ
 }
 
 func (o nativeProgressOwner) publishTenant(ctx context.Context, record progresscheck.Record, currentID string) (progresscheck.Record, error) {
-	for {
+	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return progresscheck.Record{}, err
 		}
-		published, err := o.publishTenantOnce(ctx, record, currentID)
+		published, err := o.publishTenantOnce(ctx, record, currentID, "")
 		if !errors.Is(err, corestore.ErrSerializationFailure) {
 			return published, err
 		}
-		if o.scope.Credential.Scope != hubapi.APIScopeWorker || o.leaseID == "" || o.fencingToken <= 0 {
+		if o.guardRevision != nil && (o.scope.Credential.Scope != hubapi.APIScopeWorker || o.leaseID == "" || o.fencingToken <= 0) {
+			return progresscheck.Record{}, &hubapi.NativeError{Code: "revision_conflict", Status: http.StatusConflict}
+		}
+		if attempt >= maxProgressSerializationRetries {
 			return progresscheck.Record{}, &hubapi.NativeError{Code: "revision_conflict", Status: http.StatusConflict}
 		}
 		current, sequence, err := o.service.nativeProgressRequestTenant(ctx, o.scope, record.IssueID, o.request.PolicyID, o.request.Instance)
@@ -358,7 +468,7 @@ func (o nativeProgressOwner) publishTenant(ctx context.Context, record progressc
 	}
 }
 
-func (o nativeProgressOwner) publishTenantOnce(ctx context.Context, record progresscheck.Record, currentID string) (progresscheck.Record, error) {
+func (o nativeProgressOwner) publishTenantOnce(ctx context.Context, record progresscheck.Record, currentID string, skipDefectDiagnostic string) (progresscheck.Record, error) {
 	if record.ProjectID != string(o.scope.Project) || record.IssueID != o.request.IssueID {
 		return progresscheck.Record{}, errors.New("progress decision scope differs")
 	}
@@ -473,6 +583,9 @@ func (o nativeProgressOwner) publishTenantOnce(ctx context.Context, record progr
 					failure.Outcome = "abandoned"
 				}
 				if attempt.TerminalFailure != nil {
+					failure.Step = attempt.TerminalFailure.Stage
+					failure.FailureClass = attempt.TerminalFailure.ErrorClass
+					failure.Error = attempt.TerminalFailure.Error
 					failure.Attribution = attempt.TerminalFailure.Attribution
 				}
 				attempts = append(attempts, failure)
@@ -488,6 +601,7 @@ func (o nativeProgressOwner) publishTenantOnce(ctx context.Context, record progr
 			}
 		}
 	}
+	originalRecord := record
 	record.Decision.RetrievedEvidence = slices.Clone(record.Decision.RetrievedEvidence)
 	for i := range record.Decision.RetrievedEvidence {
 		record.Decision.RetrievedEvidence[i].SourceReceipt = nil
@@ -499,37 +613,95 @@ func (o nativeProgressOwner) publishTenantOnce(ctx context.Context, record progr
 	commentScope.SourceActor = &actor
 	commentScope.Action, commentScope.ActionItem = operatortool.AddComment, record.IssueID
 	var defectMutation preparedWorkItemRecordMutation
+	var defectOrg tracker.OrganizationID
+	var defectProject tracker.ProjectID
+	var sameOrgDefectProject tracker.ProjectID
 	body := nativeProgressCommentBody(record)
 	if record.Decision.Outcome == progresscheck.SystemDefect {
-		defectBody := issueorigin.Stamp(record.Decision.DefectBody, issueorigin.Origin{Kind: "worker", Instance: nativeProgressIncidentInstance(attempts, startRefusals, record.Decision.Evidence), Source: record.RequestID, Fingerprint: issueorigin.Fingerprint("progress-check:" + record.Decision.DefectKey)})
-		defectScope := commentScope
-		defectScope.ProgressOrigin = &o
-		defectScope.Action, defectScope.ActionItem = operatortool.FileIssue, ""
-		request := tracker.CreateIssue{
-			Mutation: tracker.Mutation{IdempotencyKey: record.RequestID + "/defect", LeaseID: o.leaseID, FencingToken: o.fencingToken},
-			Title:    record.Decision.DefectTitle, Body: defectBody, State: "Backlog",
-			Provenance: &tracker.Provenance{Provider: "progress-check", ExternalID: record.Decision.DefectKey},
+		serverDefect, attributed := nativeProgressServerDefect(o.scope, attempts, startRefusals, record.Decision.Evidence, record.RequestID)
+		if !attributed {
+			return progresscheck.Record{}, hubapi.NativePublicInvalid("System defect filing requires retained platform failure evidence")
 		}
-		prepared, defectRaw, err := o.service.prepareWorkItemRecordMutation(ctx, defectScope, hubapi.NativeCommandOptions{OperationID: nativeIssueCreationOperation(defectScope), Feature: "collaboration"}, request.Mutation, request, "")
-		if err != nil {
-			return progresscheck.Record{}, fmt.Errorf("file progress defect: %w", err)
-		}
-		var defect tracker.NativeIssue
-		if err := json.Unmarshal(defectRaw, &defect); err != nil || defect.WorkItemID == "" {
-			return progresscheck.Record{}, eventstore.ErrInvalidRecord
-		}
-		defectMutation = prepared
-		record.DefectIssueID = string(defect.WorkItemID)
-		if defect.WebURL == "" {
-			defect.WebURL = prepared.browserPath
-			if defect.WebURL == "" {
-				defect.WebURL, err = o.service.nativeIssueRecordBrowserPath(ctx, o.scope, record.DefectIssueID)
-				if err != nil {
-					return progresscheck.Record{}, err
+		if skipDefectDiagnostic != "" {
+			record.DefectIssueID = ""
+			body += "\n\n" + skipDefectDiagnostic
+		} else {
+			platformOrg, platformProject, platformState, provisioned, err := o.resolvePlatformDefectProject(ctx)
+			if err != nil {
+				return progresscheck.Record{}, fmt.Errorf("resolve platform defect project: %w", err)
+			}
+			if !provisioned {
+				record.DefectIssueID = ""
+				body += "\n\nPlatform defect filing unavailable: the platform project is not provisioned. Diagnosis retained on this item."
+			} else {
+				hubActor := tracker.Actor{Kind: "machine", PrincipalID: nativeProgressHubCredentialID, DisplayName: "Detent Progress Check", Agent: "progress-check"}
+				defectScope := hubscope.NativeScope{
+					Organization:   platformOrg,
+					Project:        platformProject,
+					Credential:     hubapi.APICredential{ID: nativeProgressHubCredentialID, Scope: hubapi.APIScopeAdmin, HostedRole: "admin"},
+					SourceActor:    &hubActor,
+					ProgressOrigin: &o,
+					Action:         operatortool.FileIssue,
+				}
+				defectBody := issueorigin.Stamp(serverDefect.body, issueorigin.Origin{
+					Kind:        "worker",
+					Instance:    nativeProgressIncidentInstance(attempts, startRefusals, record.Decision.Evidence),
+					Source:      record.RequestID,
+					Fingerprint: serverDefect.fingerprint,
+				})
+				request := tracker.CreateIssue{
+					Mutation:   tracker.Mutation{IdempotencyKey: record.RequestID + "/defect"},
+					Title:      serverDefect.title,
+					Body:       defectBody,
+					State:      platformState,
+					Type:       "bug",
+					Provenance: &tracker.Provenance{Provider: "progress-check", ExternalID: serverDefect.key},
+				}
+				defectOptions := hubapi.NativeCommandOptions{OperationID: nativeIssueCreationOperation(defectScope), Feature: "collaboration"}
+				var defectRaw json.RawMessage
+				var prepared preparedWorkItemRecordMutation
+				if platformOrg == o.scope.Organization {
+					prepared, defectRaw, err = o.service.prepareWorkItemRecordMutation(ctx, defectScope, defectOptions, request.Mutation, request, "")
+				} else {
+					if err = o.authorizePublication(ctx, &startingSequence); err != nil {
+						return progresscheck.Record{}, err
+					}
+					defectRaw, err = o.service.executeWorkItemRecordMutation(ctx, defectScope, defectOptions, request.Mutation, request, "")
+				}
+				var limitErr *hostedplans.LimitError
+				if errors.As(err, &limitErr) {
+					record.DefectIssueID = ""
+					body += "\n\n" + nativeProgressAllowanceDiagnostic(limitErr)
+				} else if err != nil {
+					return progresscheck.Record{}, fmt.Errorf("file progress defect: %w", err)
+				} else {
+					var defect tracker.NativeIssue
+					if err := json.Unmarshal(defectRaw, &defect); err != nil || defect.WorkItemID == "" {
+						return progresscheck.Record{}, eventstore.ErrInvalidRecord
+					}
+					if platformOrg == o.scope.Organization {
+						defectMutation = prepared
+						sameOrgDefectProject = platformProject
+					}
+					defectOrg, defectProject = platformOrg, platformProject
+					record.DefectIssueID = string(defect.WorkItemID)
+					if platformOrg == o.scope.Organization && platformProject == o.scope.Project {
+						if defect.WebURL == "" {
+							defect.WebURL = prepared.browserPath
+							if defect.WebURL == "" {
+								defect.WebURL, err = o.service.nativeIssueRecordBrowserPath(ctx, defectScope, record.DefectIssueID)
+								if err != nil {
+									return progresscheck.Record{}, err
+								}
+							}
+						}
+						body += fmt.Sprintf("\n\nSystem defect: [#%d](%s)", defect.Number, defect.WebURL)
+					} else {
+						body += "\n\nPlatform defect reported to the configured platform project."
+					}
 				}
 			}
 		}
-		body += fmt.Sprintf("\n\nSystem defect: [#%d](%s)", defect.Number, defect.WebURL)
 	}
 	commentRequest := tracker.CreateComment{
 		Mutation:   tracker.Mutation{IdempotencyKey: record.RequestID, LeaseID: o.leaseID, FencingToken: o.fencingToken},
@@ -564,7 +736,7 @@ func (o nativeProgressOwner) publishTenantOnce(ctx context.Context, record progr
 	if snapshot.sequence != expectedSequence {
 		return progresscheck.Record{}, corestore.ErrSerializationFailure
 	}
-	stored := nativeProgressReceipt{Record: record}
+	stored := nativeProgressReceipt{Record: record, DefectOrganizationID: defectOrg, DefectProjectID: defectProject}
 	if o.publicationHash != "" {
 		requestAfterCleanup := snapshot.request
 		requestAfterCleanup.Receipts = snapshot.receiptsAfterCleanup
@@ -604,7 +776,7 @@ func (o nativeProgressOwner) publishTenantOnce(ctx context.Context, record progr
 		if defectMutation.plan.Create && defectMutation.plan.Comment.ID == "" && !defectMutation.plan.Existing {
 			lockRecord.DefectIssueID = ""
 		}
-		removals, err := o.lockProgressRelationships(ctx, writer, lockRecord, snapshot.dependencies.surviving.WorkItemReference)
+		removals, err := o.lockProgressRelationships(ctx, writer, lockRecord, sameOrgDefectProject, snapshot.dependencies.surviving.WorkItemReference)
 		if err != nil {
 			return err
 		}
@@ -662,6 +834,11 @@ func (o nativeProgressOwner) publishTenantOnce(ctx context.Context, record progr
 	})
 	err = errors.Join(err, hubrecords.ReleaseWorkItemAuthority(authority))
 	if err != nil {
+		var limitErr *hostedplans.LimitError
+		if !receiptWritten && defectMutation.write != nil && skipDefectDiagnostic == "" && errors.As(err, &limitErr) {
+			originalRecord.DefectIssueID = ""
+			return o.publishTenantOnce(ctx, originalRecord, currentID, nativeProgressAllowanceDiagnostic(limitErr))
+		}
 		if !receiptWritten {
 			return progresscheck.Record{}, fmt.Errorf("store progress decision receipt: %w", err)
 		}
@@ -675,7 +852,7 @@ func (o nativeProgressOwner) publishTenantOnce(ctx context.Context, record progr
 		return progresscheck.Record{}, errors.Join(fmt.Errorf("store progress decision receipt: %w", err), readErr)
 	}
 	o.service.signalNativeDispatch(o.scope)
-	return record, nil
+	return o.scopeProgressRecord(ctx, stored), nil
 }
 
 func nativeProgressIncidentInstance(attempts []progresscheck.Attempt, startRefusals []progresscheck.StartRefusal, evidence []string) string {
@@ -702,6 +879,139 @@ func nativeProgressIncidentInstance(attempts []progresscheck.Attempt, startRefus
 		return "progress-check"
 	}
 	return instance
+}
+
+type serverPlatformDefect struct {
+	key         string
+	fingerprint string
+	title       string
+	body        string
+}
+
+func (o nativeProgressOwner) resolvePlatformDefectProject(ctx context.Context) (tracker.OrganizationID, tracker.ProjectID, string, bool, error) {
+	if o.service == nil || o.service.config.PlatformDefectProject == nil {
+		return "", "", "", false, nil
+	}
+	target := o.service.config.PlatformDefectProject
+	if target.OrganizationID == "" || target.ProjectID == "" {
+		return "", "", "", false, nil
+	}
+	var state string
+	var found bool
+	err := o.service.config.TenantRepository.ReadTenant(ctx, target.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+		project, err := reader.ProjectRecord(ctx, target.ProjectID)
+		if errors.Is(err, corestore.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if project.Core.DeletedAt != nil {
+			return nil
+		}
+		for _, candidate := range project.States {
+			if candidate.Name == "Backlog" && !candidate.Dispatchable && !candidate.Terminal && !candidate.OperatorOnly {
+				state = "Backlog"
+				found = true
+				return nil
+			}
+		}
+		for _, candidate := range project.States {
+			if !candidate.Dispatchable && !candidate.Terminal && !candidate.OperatorOnly {
+				state = candidate.Name
+				found = true
+				return nil
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return "", "", "", false, err
+	}
+	return target.OrganizationID, target.ProjectID, state, found, nil
+}
+
+func nativeProgressAllowanceDiagnostic(limitErr *hostedplans.LimitError) string {
+	resource := "hosted allowance"
+	if limitErr != nil && strings.TrimSpace(limitErr.Resource) != "" {
+		resource = limitErr.Resource
+	}
+	return fmt.Sprintf("Platform defect filing skipped: %s allowance exceeded. Diagnosis retained on this item.", resource)
+}
+
+func nativeProgressServerDefect(scope hubscope.NativeScope, attempts []progresscheck.Attempt, startRefusals []progresscheck.StartRefusal, evidence []string, requestID string) (serverPlatformDefect, bool) {
+	var matchedAttempts []progresscheck.Attempt
+	for _, attempt := range attempts {
+		if !slices.Contains(evidence, attempt.ID) {
+			continue
+		}
+		_, setupRefusal := attempt.SetupRefusalKey()
+		if attempt.Attribution == "instance" || setupRefusal {
+			matchedAttempts = append(matchedAttempts, attempt)
+		}
+	}
+	var matchedRefusals []progresscheck.StartRefusal
+	for _, refusal := range startRefusals {
+		if !slices.Contains(evidence, refusal.ID) {
+			continue
+		}
+		if _, ok := refusal.Key(); ok {
+			matchedRefusals = append(matchedRefusals, refusal)
+		}
+	}
+	if len(matchedAttempts) == 0 && len(matchedRefusals) == 0 {
+		return serverPlatformDefect{}, false
+	}
+	var key, title string
+	var lines []string
+	if len(matchedAttempts) > 0 {
+		primary := matchedAttempts[len(matchedAttempts)-1]
+		step := strings.TrimSpace(primary.Step)
+		if step == "" {
+			step = "execution"
+		}
+		class := strings.TrimSpace(primary.FailureClass)
+		if class == "" {
+			class = strings.TrimSpace(primary.LandingRefusal)
+		}
+		if class == "" {
+			class = strings.TrimSpace(primary.Outcome)
+		}
+		if class == "" {
+			class = "instance_failure"
+		}
+		key = "platform:" + step + ":" + class
+		title = fmt.Sprintf("Platform %s failure (%s)", step, class)
+		for _, a := range matchedAttempts {
+			summary := strings.ReplaceAll(strings.Join(strings.Fields(a.Error), " "), "`", "'")
+			summary = workduplicates.BytePrefix(summary, 256)
+			lines = append(lines, fmt.Sprintf("- Attempt `%s`: step=`%s`, class=`%s`, outcome=`%s`, attribution=`%s`, instance=`%s`, error=`%s`", a.ID, a.Step, a.FailureClass, a.Outcome, a.Attribution, a.Instance, summary))
+		}
+	} else {
+		primary := matchedRefusals[len(matchedRefusals)-1]
+		stage := strings.TrimSpace(primary.Stage)
+		signature := strings.TrimSpace(primary.Signature)
+		key = "platform:start_refusal:" + stage + ":" + signature
+		title = fmt.Sprintf("Platform start refusal (%s: %s)", stage, signature)
+		for _, r := range matchedRefusals {
+			lines = append(lines, fmt.Sprintf("- Start refusal `%s`: stage=`%s`, signature=`%s`, instance=`%s`", r.ID, r.Stage, r.Signature, r.Instance))
+		}
+	}
+	title = workduplicates.BytePrefix(title, 160)
+	body := fmt.Sprintf(
+		"## Acceptance criteria\n\nInvestigate and repair the platform failure observed by Detent progress-check (`%s`) across retained execution evidence.\n\n### Retained evidence\n\n%s\n\n- Progress request: `%s`\n- Reporting scope: `%s/%s`\n\n## Must not break\n\nPreserve existing tenant isolation, fenced execution ownership, and required landing gates.\n\n## How we know it worked\n\nAdd a focused regression test for the root cause and verify the affected package tests pass.\n\n## Invariants touched\n\nINV-3, INV-7, INV-16, INV-23.\n\n## Safety regression\n\nPreserve existing orchestrator, runner, and hubserver safety regression tables.",
+		key,
+		strings.Join(lines, "\n"),
+		requestID,
+		scope.Organization,
+		scope.Project,
+	)
+	return serverPlatformDefect{
+		key:         key,
+		fingerprint: issueorigin.Fingerprint("progress-check:" + key),
+		title:       title,
+		body:        body,
+	}, true
 }
 
 func nativeProgressCommentBody(record progresscheck.Record) string {

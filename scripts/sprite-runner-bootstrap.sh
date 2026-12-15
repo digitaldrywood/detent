@@ -1002,6 +1002,12 @@ printf 'Sprite resource profile: %s CPUs; runner Make load limit -l%s; workers r
 if [[ -n $local_root ]]; then
     printf 'Local disk: checkouts in %s; native caches linked into %s.\n' "$workspace_root" "$local_root/cache"
 fi
+printf '\nCreating an installation checkpoint before per-Sprite signing key setup; authentication, checkout readiness and a completed task still need verification (save the id).\n'
+printf 'It holds this runner identity: restore it only on this Sprite, never as a reusable setup.\n'
+chromium_status=$(cat "$scratch/chromium-status.txt")
+rm -rf -- "$scratch"
+sprite-env checkpoints create --comment "detent runner bootstrap $version (recovery only)"
+last_completed='installation checkpoint created'
 printf '\nManual setup still required before dispatch:\n'
 if ! claude auth status >/dev/null 2>&1; then
     printf '  Claude: run claude auth login, or configure a Sprites Anthropic connector.\n'
@@ -1010,7 +1016,18 @@ if ! codex login status >/dev/null 2>&1; then
     printf '  Codex: run codex login (codex login --device-auth on a headless host), or configure a supported OpenAI connector.\n'
 fi
 if ! gh auth status >/dev/null 2>&1; then
-    printf '  GitHub: run gh auth login --hostname github.com --git-protocol https --web, then gh auth setup-git.\n'
+    printf '  GitHub: run gh auth login --hostname github.com --git-protocol https --web, then gh auth setup-git, then detent hub runner setup-signing.\n'
+else
+    signing_err=""
+    if signing_err=$("$bin_dir/detent" hub runner setup-signing --non-interactive --config "$config_path" 2>&1 >/dev/null); then
+        printf 'Commit signing configured\n'
+    elif [[ "$signing_err" == *"lacks user signing-key permissions"* ]]; then
+        printf 'Commit signing requires interactive GitHub authorization\n'
+        printf '  Commit signing: run detent hub runner setup-signing.\n'
+    else
+        printf 'Commit signing setup failed\n'
+        printf '  Commit signing: verify runner enrollment and run detent hub runner setup-signing.\n'
+    fi
 fi
 printf '  Managed checkout root: %s\n' "$workspace_root"
 printf '  Each new native project checkout: %s/PROJECT_ID (use the exact prj_ ID from the Hub).\n' "$workspace_root"
@@ -1018,12 +1035,6 @@ printf '  The runner clones Cloud-allowed repositories and runs hooks.runner_set
 printf '  Verify Git repository access, checkout setup and reported policy provenance in the Hub; approve policy only if offered.\n'
 printf '  Re-run this script with empty input to restart the service, then route a Todo issue.\n'
 printf '  After auth and checkout changes, take a new recovery checkpoint with sprite-env checkpoints create.\n'
-printf '\nCreating an installation checkpoint; authentication, checkout readiness and a completed task still need verification (save the id).\n'
-printf 'It holds this runner identity: restore it only on this Sprite, never as a reusable setup.\n'
-chromium_status=$(cat "$scratch/chromium-status.txt")
-rm -rf -- "$scratch"
-sprite-env checkpoints create --comment "detent runner bootstrap $version (recovery only)"
-last_completed='installation checkpoint created'
 printf '\nInspect service: sprite-env services get detent-runner\n'
 printf 'Restore this same Sprite: sprite-env checkpoints restore CHECKPOINT_ID\n'
 printf '\nInstalled runner toolset:\n'
@@ -1031,7 +1042,7 @@ go version
 gh --version | sed -n '1p'
 rg --version | sed -n '1p'
 fd --version
-psql --version
+"$bin_dir/psql" --version
 codex --version
 claude --version
 playwright --version

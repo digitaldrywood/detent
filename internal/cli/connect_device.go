@@ -20,7 +20,7 @@ var errConnectDeviceExpired = errors.New("the sign-in code expired. Run detent c
 
 const maxConnectDeviceLifetime = 30 * time.Minute
 
-func connectOAuthDeviceLogin(ctx context.Context, client *http.Client, baseURL, runnerName string, now func() time.Time, newTimer func(time.Duration) *time.Timer, randN func(int64) int64, out io.Writer) (oauth.TokenResponse, error) {
+func connectOAuthDeviceLogin(ctx context.Context, client *http.Client, baseURL, runnerName, isolationTier, isolationNote string, now func() time.Time, newTimer func(time.Duration) *time.Timer, randN func(int64) int64, out io.Writer) (oauth.TokenResponse, error) {
 	base, err := url.Parse(baseURL)
 	if err != nil || !validConnectDeviceURL(base) {
 		return oauth.TokenResponse{}, errors.New("remote sign-in requires an HTTPS Detent Cloud URL")
@@ -44,8 +44,15 @@ func connectOAuthDeviceLogin(ctx context.Context, client *http.Client, baseURL, 
 		return oauth.TokenResponse{}, err
 	}
 	form := url.Values{
-		"client_id": {registered.ID}, "resource": {baseURL + "/cli"}, "scope": {oauth.ScopeCLI}, "runner_scope": {"choose"},
-		oauth.RunnerNameEditParameter: {"true"},
+		"client_id":                        {registered.ID},
+		"resource":                         {baseURL + "/cli"},
+		"scope":                            {oauth.ScopeCLI},
+		"runner_scope":                     {"choose"},
+		oauth.RunnerNameEditParameter:      {"true"},
+		oauth.RunnerIsolationTierParameter: {isolationTier},
+	}
+	if isolationNote != "" {
+		form.Set(oauth.RunnerIsolationNoteParameter, isolationNote)
 	}
 	var device oauth.DeviceAuthorization
 	status, err := connectDeviceRequest(ctx, client, metadata.Authorization, form, &device, nil)

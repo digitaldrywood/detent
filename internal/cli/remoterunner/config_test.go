@@ -3,6 +3,7 @@ package remoterunner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -511,4 +513,132 @@ func TestConfigOwnerMultiProjectCheckWorkerReloadRace(t *testing.T) {
 			t.Fatalf("prj_alpha state: ok=%v paused=%v running=%v, want registered unpaused running", ok, ok && p.Paused(), ok && p.Running())
 		}
 	})
+}
+
+func TestConfigOwnerApplyProjectsManagedWorkspaceAndIsolation(t *testing.T) {
+	t.Parallel()
+
+	workspaceRoot := t.TempDir()
+	healthyWorkdir := filepath.Join(workspaceRoot, "prj_healthy")
+	foreignWorkdir := filepath.Join(workspaceRoot, "prj_foreign")
+	brokenWorkdir := filepath.Join(workspaceRoot, "prj_broken")
+	for _, dir := range []string{healthyWorkdir, foreignWorkdir, brokenWorkdir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	initial := globalconfig.Config{
+		WorkspaceRoot: workspaceRoot,
+		Client: globalconfig.HubClient{
+			URL:            "https://hub.example.test",
+			OrganizationID: "org_example",
+			IdentityFile:   filepath.Join(t.TempDir(), "identity.json"),
+		},
+	}
+
+	newWorkflow := func(root, sourceRoot string) workflowconfig.Workflow {
+		cfg := workflowconfig.Default()
+		cfg.Tracker.Kind = workflowconfig.TrackerHubNative
+		cfg.Tracker.Repository = "example-org/example-project"
+		cfg.Workspace.Root = root
+		cfg.Workspace.SourceRoot = sourceRoot
+		return workflowconfig.Workflow{Config: cfg, Prompt: "Work the issue."}
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	manager, err := project.NewManager(project.ManagerConfigFromGlobal(initial), project.ManagerDependencies{
+		Logger: slog.New(slog.DiscardHandler),
+		ProjectFactory: func(cfg globalconfig.Project) (*project.Project, error) {
+			if cfg.ID == "prj_broken" {
+				return nil, fmt.Errorf("%w: create workspace backend: %w", project.ErrProjectDefinition, &os.PathError{
+					Op:   "mkdir",
+					Path: "/Users/other-user",
+					Err:  syscall.EACCES,
+				})
+			}
+			wf := newWorkflow(".detent/workspaces", ".")
+			if cfg.ID == "prj_foreign" {
+				wf = newWorkflow("/Users/other-user/code/workspaces", "/Users/other-user/code/repo")
+			}
+			return project.NewContext(ctx, project.Config{Project: cfg, Workflow: wf}, project.Dependencies{
+				Runner:     noopRunner{},
+				Scheduling: noopScheduling{},
+				Logger:     slog.New(slog.DiscardHandler),
+				ConnectorFactory: func(workflowconfig.Config) (connector.Connector, error) {
+					return fakehub.New(fakehub.Config{}), nil
+				},
+				WorkflowWatcherFactory: func(string) (project.WorkflowWatcher, error) {
+					return noopWorkflowWatcher{}, nil
+				},
+				OrchestratorFactory: func(cfg orchestrator.Config, deps orchestrator.Dependencies) (*orchestrator.Orchestrator, error) {
+					sample := func(context.Context) (hostpressure.Sample, error) { return hostpressure.Sample{}, nil }
+					deps.ReadMemoryPressure = sample
+					deps.ReadIOPressure = sample
+					deps.ReadCPUPressure = sample
+					return orchestrator.New(cfg, deps)
+				},
+			})
+		},
+	})
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		manager.Wait()
+		for _, p := range manager.Registry().List() {
+			if err := p.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+
+	owner := NewConfigOwner(initial, func(globalconfig.Config) error { return nil })
+	owner.Attach(manager, nil)
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	routed := initial
+	routed.Client.NativeProjects = map[string]string{
+		"prj_healthy": "prj_healthy",
+		"prj_foreign": "prj_foreign",
+		"prj_broken":  "prj_broken",
+	}
+	routed.Projects = []globalconfig.Project{
+		{ID: "prj_healthy", Workflow: filepath.Join(healthyWorkdir, "WORKFLOW.md"), Workdir: healthyWorkdir, Weight: 1},
+		{ID: "prj_foreign", Workflow: filepath.Join(foreignWorkdir, "WORKFLOW.md"), Workdir: foreignWorkdir, Weight: 1},
+		{ID: "prj_broken", Workflow: filepath.Join(brokenWorkdir, "WORKFLOW.md"), Workdir: brokenWorkdir, Weight: 1},
+	}
+
+	if err := owner.ApplyProjects(ctx, routed); err != nil {
+		t.Fatalf("ApplyProjects() error = %v, want isolated project failure without rollback", err)
+	}
+
+	healthy, ok := manager.Registry().Get("prj_healthy")
+	if !ok || !healthy.Running() {
+		t.Fatalf("prj_healthy state: ok=%v running=%v, want running sibling project", ok, ok && healthy.Running())
+	}
+
+	foreign, ok := manager.Registry().Get("prj_foreign")
+	if !ok || !foreign.Running() {
+		t.Fatalf("prj_foreign state: ok=%v running=%v, want reconciled project using managed root", ok, ok && foreign.Running())
+	}
+	wantForeignRoot := filepath.Join(foreignWorkdir, ".detent", "workspaces")
+	if got := foreign.Workflow().Config.Workspace; got.Root != wantForeignRoot || got.SourceRoot != foreignWorkdir {
+		t.Fatalf("prj_foreign workspace = (%q, %q), want (%q, %q)", got.Root, got.SourceRoot, wantForeignRoot, foreignWorkdir)
+	}
+
+	if _, ok := manager.Registry().Get("prj_broken"); ok {
+		t.Fatal("prj_broken unexpectedly registered as active project")
+	}
+	pending, ok := manager.Registry().Pending("prj_broken")
+	if !ok {
+		t.Fatal("prj_broken missing from pending projects")
+	}
+	if !pending.RetryStopped || !strings.Contains(pending.LastError, "permission denied") {
+		t.Fatalf("prj_broken pending health = %+v, want terminal permission error", pending)
+	}
 }

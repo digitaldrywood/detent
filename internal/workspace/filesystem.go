@@ -30,12 +30,13 @@ type FilesystemOptions struct {
 }
 
 type Filesystem struct {
-	uses       *workspaceUses
-	root       string
-	sourceRoot string
-	outputRoot string
-	hooks      Hooks
-	logger     *slog.Logger
+	uses            *workspaceUses
+	hookWithTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+	root            string
+	sourceRoot      string
+	outputRoot      string
+	hooks           Hooks
+	logger          *slog.Logger
 }
 
 func NewFilesystem(opts FilesystemOptions) (*Filesystem, error) {
@@ -465,11 +466,7 @@ func (f *Filesystem) runHook(ctx context.Context, name string, command string, i
 	if timeout == 0 {
 		timeout = defaultHookTimeout
 	}
-	hookCtx := ctx
-	cancel := func() {}
-	if timeout > 0 {
-		hookCtx, cancel = context.WithTimeout(ctx, timeout)
-	}
+	hookCtx, cancel := hookTimeoutContext(ctx, timeout, f.hookWithTimeout)
 	defer cancel()
 
 	f.logger.Info("running filesystem workspace hook", slog.String("hook", name), slog.String("path", info.Path), slog.String("command", command))

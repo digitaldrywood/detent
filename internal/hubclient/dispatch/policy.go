@@ -34,7 +34,7 @@ func (s *Scheduler) CheckProjectPolicyWithSource(ctx context.Context, project, r
 	}
 	if s.client.Enrolled() {
 		s.client.SetLocalPolicy(source.NativeClient().ProjectID(), descriptor.ID)
-		if err := s.ensureNativeMachine(ctx, source); err != nil {
+		if err := s.heartbeatNativeMachine(ctx, source, nil, false, false); err != nil {
 			return err
 		}
 	}

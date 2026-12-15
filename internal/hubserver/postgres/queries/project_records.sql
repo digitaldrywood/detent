@@ -1,5 +1,21 @@
 -- name: BoundProjectRecord :one
 SELECT sqlc.embed(p),sqlc.embed(s),
+       COALESCE(
+         s.pause_exit_issue_id IS NOT NULL AND NOT EXISTS (
+           SELECT 1
+           FROM issues ei
+           LEFT JOIN project_workflow_states ews
+             ON ews.organization_id=ei.organization_id
+            AND ews.project_id=ei.project_id
+            AND ews.name=ei.workflow_state_name
+           WHERE ei.organization_id=s.organization_id
+             AND ei.project_id=s.project_id
+             AND ei.native_id=s.pause_exit_issue_id
+             AND ei.archived=false
+             AND COALESCE(ews.terminal,false)=false
+         ),
+         false
+       )::boolean AS pause_exit_issue_terminal,
        COALESCE(ws.state_names,ARRAY[]::text[])::text[] AS state_names,
        COALESCE(ws.state_terminals,ARRAY[]::boolean[])::boolean[] AS state_terminals,
        COALESCE(ws.state_dispatchables,ARRAY[]::boolean[])::boolean[] AS state_dispatchables,
@@ -25,7 +41,23 @@ LEFT JOIN LATERAL (
 WHERE p.organization_id=sqlc.arg(organization_id) AND p.id=sqlc.arg(id) AND p.deleted_at IS NULL;
 
 -- name: BoundProjectMetadata :one
-SELECT sqlc.embed(p),sqlc.embed(s)
+SELECT sqlc.embed(p),sqlc.embed(s),
+       COALESCE(
+         s.pause_exit_issue_id IS NOT NULL AND NOT EXISTS (
+           SELECT 1
+           FROM issues ei
+           LEFT JOIN project_workflow_states ews
+             ON ews.organization_id=ei.organization_id
+            AND ews.project_id=ei.project_id
+            AND ews.name=ei.workflow_state_name
+           WHERE ei.organization_id=s.organization_id
+             AND ei.project_id=s.project_id
+             AND ei.native_id=s.pause_exit_issue_id
+             AND ei.archived=false
+             AND COALESCE(ews.terminal,false)=false
+         ),
+         false
+       )::boolean AS pause_exit_issue_terminal
 FROM projects p JOIN project_settings s ON s.organization_id=p.organization_id AND s.project_id=p.id
 WHERE p.organization_id=sqlc.arg(organization_id) AND p.id=sqlc.arg(id) AND p.deleted_at IS NULL;
 
@@ -98,6 +130,85 @@ INSERT INTO project_workflow_transitions(organization_id,project_id,source_name,
 -- name: UpdateProjectMetadata :execrows
 UPDATE projects SET name=sqlc.arg(name),slug=sqlc.arg(slug),require_dependencies=sqlc.arg(require_dependencies),workflow_source=sqlc.arg(workflow_source),workflow_source_revision=sqlc.arg(workflow_source_revision)
 WHERE organization_id=sqlc.arg(organization_id) AND id=sqlc.arg(id) AND deleted_at IS NULL AND content_settings_revision=sqlc.arg(expected_revision);
+
+-- name: SetProjectPause :execrows
+UPDATE project_settings
+SET paused=true,
+    pause_reason=sqlc.arg(pause_reason),
+    paused_at=sqlc.arg(paused_at)::timestamptz,
+    pause_exit_at=sqlc.narg(pause_exit_at)::timestamptz,
+    pause_exit_issue_id=sqlc.narg(pause_exit_issue_id),
+    revision=revision+1
+WHERE project_settings.organization_id=sqlc.arg(organization_id)
+  AND project_settings.project_id=sqlc.arg(project_id)
+  AND EXISTS(SELECT 1 FROM projects p WHERE p.organization_id=project_settings.organization_id AND p.id=project_settings.project_id AND p.deleted_at IS NULL);
+
+-- name: ClearProjectPause :execrows
+UPDATE project_settings
+SET paused=false,
+    pause_reason='',
+    paused_at=NULL,
+    pause_exit_at=NULL,
+    pause_exit_issue_id=NULL,
+    revision=revision+1
+WHERE project_settings.organization_id=sqlc.arg(organization_id)
+  AND project_settings.project_id=sqlc.arg(project_id)
+  AND EXISTS(SELECT 1 FROM projects p WHERE p.organization_id=project_settings.organization_id AND p.id=project_settings.project_id AND p.deleted_at IS NULL);
+
+-- name: ExpireProjectPauses :many
+WITH examined AS (
+  SELECT ps.organization_id, ps.project_id, ps.revision, ps.pause_exit_at, ps.pause_exit_issue_id
+  FROM project_settings ps
+  JOIN projects p ON p.organization_id=ps.organization_id AND p.id=ps.project_id
+  WHERE ps.organization_id=sqlc.arg(organization_id)
+    AND ps.paused=true
+    AND (ps.pause_exit_at IS NOT NULL OR ps.pause_exit_issue_id IS NOT NULL)
+    AND p.deleted_at IS NULL
+    AND ps.project_id>sqlc.arg(after_project_id)
+  ORDER BY ps.project_id
+  LIMIT sqlc.arg(limit_rows)
+),
+due AS (
+  SELECT e.organization_id, e.project_id, e.revision
+  FROM examined e
+  LEFT JOIN issues i
+    ON i.organization_id=e.organization_id
+   AND i.project_id=e.project_id
+   AND i.native_id=e.pause_exit_issue_id
+  LEFT JOIN project_workflow_states ws
+    ON ws.organization_id=i.organization_id
+   AND ws.project_id=i.project_id
+   AND ws.name=i.workflow_state_name
+  WHERE (e.pause_exit_at IS NOT NULL AND e.pause_exit_at<=sqlc.arg(now)::timestamptz)
+     OR (e.pause_exit_issue_id IS NOT NULL AND (i.id IS NULL OR i.archived=true OR COALESCE(ws.terminal,false)=true))
+),
+locked AS (
+  SELECT ps.organization_id, ps.project_id, ps.revision
+  FROM project_settings ps
+  JOIN due
+    ON due.organization_id=ps.organization_id
+   AND due.project_id=ps.project_id
+   AND due.revision=ps.revision
+  FOR UPDATE OF ps SKIP LOCKED
+),
+cleared AS (
+  UPDATE project_settings ps
+  SET paused=false,
+      pause_reason='',
+      paused_at=NULL,
+      pause_exit_at=NULL,
+      pause_exit_issue_id=NULL,
+      revision=ps.revision+1
+  FROM locked
+  WHERE ps.organization_id=locked.organization_id
+    AND ps.project_id=locked.project_id
+    AND ps.revision=locked.revision
+  RETURNING ps.project_id
+)
+SELECT e.project_id, (c.project_id IS NOT NULL)::boolean AS unpaused
+FROM examined e
+LEFT JOIN cleared c ON c.project_id=e.project_id
+ORDER BY e.project_id;
 
 -- name: UpdateProjectContent :execrows
 UPDATE projects SET content_settings_revision=content_settings_revision+1 WHERE organization_id=$1 AND id=$2 AND content_settings_revision=$3 AND deleted_at IS NULL;

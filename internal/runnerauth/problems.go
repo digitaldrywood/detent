@@ -31,6 +31,22 @@ func (p Problem) IsProviderSignInFailure() bool {
 	return p.Code == "backend_missing" && p.Check == ProviderSignInCheck
 }
 
+func (p Problem) IsBackendExecutableMissing() bool {
+	return p.Code == "backend_missing" && !p.IsProviderSignInFailure() && p.Message != "not signed in" && !strings.HasPrefix(p.Message, "The backend prerequisite ")
+}
+
+func BackendExecutableMissing(problems []Problem, project, id string) bool {
+	return slices.ContainsFunc(problems, func(p Problem) bool {
+		if !p.IsBackendExecutableMissing() {
+			return false
+		}
+		if p.ProjectID != "" && p.ProjectID != project {
+			return false
+		}
+		return p.Subject == id || p.Subject == project+"/"+id
+	})
+}
+
 func (p Problem) IsLLMProviderProblem() bool {
 	if p.Code == "tier_unavailable" {
 		return strings.Contains(p.Message, "no backend has reported isolation support")
@@ -92,6 +108,12 @@ func NewProblem(code string) Problem {
 	case "update_applied_not_running":
 		p.Message = "The runner control process has not converged to its applied verified release."
 		p.FixHint = "Check the runner's update and restart logs; active attempts must finish before its control process restarts."
+	case "platform_incompatible":
+		p.Message = "This runner's OS or architecture is incompatible with the project's requirements."
+		p.FixHint = "Remove this project from this runner or enroll a runner matching the required OS and architecture."
+	case "tool_missing":
+		p.Message = "A required host tool is missing or below the required version."
+		p.FixHint = "Install or upgrade the required tool on this runner host."
 	}
 	return p
 }
@@ -101,7 +123,7 @@ func ValidateReportedProblems(problems []Problem) error {
 		return errors.New("too many runner problems")
 	}
 	for i, problem := range problems {
-		if !slices.Contains([]string{"tier_unavailable", "backend_missing", "backend_probe_failed", "host_service_unreachable", "settings_invalid", "keep_awake_failed"}, problem.Code) || slices.ContainsFunc(problems[:i], func(p Problem) bool { return sameProblem(p, problem) }) {
+		if !slices.Contains([]string{"tier_unavailable", "backend_missing", "backend_probe_failed", "host_service_unreachable", "settings_invalid", "keep_awake_failed", "platform_incompatible", "tool_missing"}, problem.Code) || slices.ContainsFunc(problems[:i], func(p Problem) bool { return sameProblem(p, problem) }) {
 			return errors.New("invalid or duplicate runner problem code")
 		}
 		for _, detail := range []string{problem.Subject, problem.Check, problem.ErrorOutput, problem.FixCommand} {

@@ -161,6 +161,7 @@ func TestPostgresEntryKeyProjectCatalog(t *testing.T) {
 								{operatortool.GetRunnerCapacity, fmt.Sprintf(`{"runner_id":%q}`, runner)},
 								{operatortool.CreateRunnerEnrollment, `{"request_id":"restricted-enrollment","enrollment":{"scope":"organization","project_ids":[],"operations":["read"],"ttl_seconds":60}}`},
 								{operatortool.MarkUrgentRunnerUpdate, `{"request_id":"restricted-urgent","change":{"expected_revision":0,"version":"1.2.3"}}`},
+								{operatortool.CapacityClear, `{"request_id":"restricted-capacity-clear","recovery":"ramping"}`},
 							} {
 								if slices.ContainsFunc(definitions, func(definition operatortool.Definition) bool { return definition.Name == tool.name }) {
 									t.Errorf("restricted key exposes %s", tool.name)
@@ -182,6 +183,8 @@ func TestPostgresEntryKeyProjectCatalog(t *testing.T) {
 				{"rename_project", fmt.Sprintf(`{"name":%q,"expected_revision":"1"}`, org+" renamed")},
 				{"update_project_integration", `{"expected_revision":"2","intake":"disabled","projection":"disabled","repository_enabled":false,"duplicate_challenge":false}`},
 				{operatortool.UpdateProjectModelSelection, fmt.Sprintf(`{"expected_revision":"1","selection":{"stages":{"code":{"model":%q}}}}`, org+"_model")},
+				{operatortool.PauseProject, `{"reason":"catalog pause test"}`},
+				{operatortool.UnpauseProject, `{}`},
 			} {
 				t.Run(test.name, func(t *testing.T) {
 					arguments := fmt.Sprintf(`{"project_id":%q,"request_id":%q,"input":%s}`, project, org+"_"+test.name, test.input)
@@ -208,7 +211,7 @@ func TestPostgresEntryKeyProjectCatalog(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				if record.Core.Name != org+" renamed" || record.Settings.DuplicateChallenge || record.Settings.Revision != 3 || record.Settings.ModelRevision != 2 {
+				if record.Core.Name != org+" renamed" || record.Settings.DuplicateChallenge || record.Settings.Revision != 5 || record.Settings.ModelRevision != 2 || record.Settings.Paused {
 					t.Fatalf("mutations not persisted exactly once: %+v", record)
 				}
 				return nil

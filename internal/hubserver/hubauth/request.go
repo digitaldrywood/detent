@@ -39,6 +39,11 @@ func (s *Authenticator) AuthenticateRequest(ctx context.Context, c echo.Context)
 	if c.Request().Method == http.MethodPost && c.Path() == runnerBase+"/:runner/renew" {
 		renewalRunner, renewalOrganization = c.Param("runner"), c.Param("organization")
 	}
+	signingCleanupRunner, signingCleanupOrganization := "", ""
+	if (c.Request().Method == http.MethodGet && c.Path() == runnerBase+"/:runner") ||
+		(c.Request().Method == http.MethodPut && c.Path() == runnerBase+"/:runner/signing-key") {
+		signingCleanupRunner, signingCleanupOrganization = c.Param("runner"), c.Param("organization")
+	}
 	organization := c.Param("organization")
 	if organization == "" && c.Path() == "/api/v2/capabilities" {
 		organization = strings.TrimSpace(c.Request().Header.Get("X-Detent-Organization"))
@@ -53,9 +58,9 @@ func (s *Authenticator) AuthenticateRequest(ctx context.Context, c echo.Context)
 		if s.deps.RunnerEventRoute != nil && s.deps.RunnerEventRoute(c) {
 			ctx = s.deps.RunnerEventContext(ctx)
 		}
-		return s.AuthenticateRepositoryAPIHash(ctx, s.deps.Repository, tracker.OrganizationID(organization), apikey.HashToken(token), renewalRunner, renewalOrganization)
+		return s.authenticateRepositoryAPIHash(ctx, s.deps.Repository, tracker.OrganizationID(organization), apikey.HashToken(token), renewalRunner, renewalOrganization, signingCleanupRunner, signingCleanupOrganization)
 	}
-	return s.AuthenticateAccessHash(ctx, apikey.HashToken(token), renewalRunner, renewalOrganization)
+	return s.authenticateAccessHash(ctx, apikey.HashToken(token), renewalRunner, renewalOrganization, signingCleanupRunner, signingCleanupOrganization)
 }
 
 func BearerToken(c echo.Context) (string, error) {

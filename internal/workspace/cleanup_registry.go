@@ -15,30 +15,19 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/digitaldrywood/detent/internal/workspace/retention"
 )
 
 var nativeWorkspaceKeyPattern = regexp.MustCompile(`^(.+)-(prj_[a-z0-9]+)_([1-9][0-9]*)-([a-f0-9]{12})(?:-review-(.+))?$`)
 
 const (
 	cleanupOwnershipSchema      = 1
-	cleanupOwnershipRegistryDir = ".detent/cleanup-ownership"
+	cleanupOwnershipRegistryDir = retention.CleanupOwnershipRegistryDir
 )
 
-type cleanupOwnershipRecord struct {
-	Schema          int    `json:"schema"`
-	Path            string `json:"path"`
-	Key             string `json:"key"`
-	ProjectID       string `json:"project_id,omitempty"`
-	IssueID         string `json:"issue_id,omitempty"`
-	Identifier      string `json:"identifier,omitempty"`
-	Branch          string `json:"branch,omitempty"`
-	SourceCommonDir string `json:"source_common_dir"`
-	CleanupStarted  bool   `json:"cleanup_started,omitempty"`
-	// WorkspaceSession records that the worktree belongs to a workspace
-	// session, so a later pass does not have to infer it from a branch name.
-	WorkspaceSession bool   `json:"workspace_session,omitempty"`
-	ReviewHeadSHA    string `json:"review_head_sha,omitempty"`
-}
+type cleanupOwnershipRecord = retention.OwnershipRecord
 
 type cleanupInventory struct {
 	unowned  int
@@ -148,7 +137,7 @@ func (l *LocalGit) CleanupIssues(ctx context.Context, cursor string, limit int) 
 			continue
 		}
 		inventory.records = append(inventory.records, record)
-		if issue := record.issue(); issue.Identifier != "" && !record.requiresAttemptOwner() {
+		if issue := ownershipRecordIssue(record); issue.Identifier != "" && !requiresAttemptOwner(record) {
 			issues = append(issues, issue)
 		}
 	}
@@ -194,15 +183,107 @@ func (l *LocalGit) recordCleanupOwnership(ctx context.Context, info Info, issue 
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("read previous cleanup ownership: %w", err)
 	}
+	previousValid := err == nil && l.validOwnershipRecord(ctx, cleanupOwnershipRecordRelativePath(path), previous)
+	if isDir {
+		if idErr := l.populateOwnershipIdentity(ctx, &record, sourceCommonDir); idErr != nil {
+			return fmt.Errorf("resolve cleanup ownership identity: %w", idErr)
+		}
+		if previousValid && record.CheckoutIdentity != "" && previous.CheckoutIdentity == record.CheckoutIdentity && record.WorktreeGitDir == "" && previous.WorktreeGitDir != "" && previous.RegistrationIdentity != "" {
+			record.WorktreeGitDir = previous.WorktreeGitDir
+			record.RegistrationIdentity = previous.RegistrationIdentity
+		}
+	}
 	if issue.ReviewVersionID != "" && issue.Source != nil && issue.Source.Version.ID == issue.ReviewVersionID && issue.Source.Version.Source != nil {
 		record.ReviewHeadSHA = issue.Source.Version.HeadSHA
-	} else if err == nil && l.validOwnershipRecord(ctx, cleanupOwnershipRecordRelativePath(path), previous) {
+	} else if previousValid {
 		record.ReviewHeadSHA = previous.ReviewHeadSHA
 	}
 	if err := l.writeOwnershipRecord(record); err != nil {
 		return fmt.Errorf("record cleanup ownership: %w", err)
 	}
 	return nil
+}
+
+func (l *LocalGit) populateOwnershipIdentity(ctx context.Context, record *cleanupOwnershipRecord, sourceCommonDir string) (returnErr error) {
+	root, err := os.OpenRoot(l.root)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		returnErr = errors.Join(returnErr, root.Close())
+	}()
+	relativePath, err := filepath.Rel(l.root, record.Path)
+	if err != nil {
+		return err
+	}
+	record.CheckoutIdentity = checkoutRootIdentity(root, relativePath)
+	if record.CheckoutIdentity == "" || !l.isSourceWorktree(ctx, record.Path) {
+		return nil
+	}
+	worktreeGitDir, registrationIdentity, err := resolveOwnedWorktreeRegistration(root, relativePath, record.Path, sourceCommonDir)
+	if err != nil {
+		return nil
+	}
+	record.WorktreeGitDir = worktreeGitDir
+	record.RegistrationIdentity = registrationIdentity
+	return nil
+}
+
+func resolveOwnedWorktreeRegistration(root *os.Root, relativePath, fullPath, sourceCommonDir string) (string, string, error) {
+	gitFile := filepath.Join(relativePath, ".git")
+	info, err := root.Lstat(gitFile)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", "", err
+	}
+	raw, err := root.ReadFile(gitFile)
+	if err != nil {
+		return "", "", err
+	}
+	target, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "gitdir:")
+	if !ok {
+		return "", "", fmt.Errorf("missing gitdir pointer in %s", gitFile)
+	}
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return "", "", fmt.Errorf("empty gitdir pointer in %s", gitFile)
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(fullPath, target)
+	}
+	canonicalTarget, err := canonicalExistingPath(target)
+	if err != nil {
+		return "", "", err
+	}
+	worktreesParent := filepath.Join(filepath.Clean(sourceCommonDir), "worktrees")
+	if filepath.Dir(canonicalTarget) != worktreesParent {
+		return "", "", fmt.Errorf("worktree gitdir %s outside %s", canonicalTarget, worktreesParent)
+	}
+	parentInfo, err := os.Lstat(worktreesParent)
+	if err != nil {
+		return "", "", err
+	}
+	if !parentInfo.IsDir() || parentInfo.Mode()&os.ModeSymlink != 0 {
+		return "", "", fmt.Errorf("worktrees parent is not a directory: %s", worktreesParent)
+	}
+	worktreesRoot, err := os.OpenRoot(worktreesParent)
+	if err != nil {
+		return "", "", err
+	}
+	regID := checkoutRootIdentity(worktreesRoot, filepath.Base(canonicalTarget))
+	closeErr := worktreesRoot.Close()
+	if closeErr != nil {
+		return "", "", closeErr
+	}
+	if regID == "" {
+		return "", "", fmt.Errorf("resolve worktree registration identity for %s", canonicalTarget)
+	}
+	return canonicalTarget, regID, nil
+}
+
+func (l *LocalGit) recordRetentionFailure(record cleanupOwnershipRecord, now time.Time) error {
+	record.FailureCount++
+	record.NextRetryAt = now.Add(retentionFailureBackoff(record.FailureCount))
+	return l.writeOwnershipRecord(record)
 }
 
 func (l *LocalGit) writeOwnershipRecord(record cleanupOwnershipRecord) (returnErr error) {
@@ -334,19 +415,19 @@ func (l *LocalGit) validOwnershipRecord(ctx context.Context, relativePath string
 	if cleanupOwnershipRecordRelativePath(path) != relativePath {
 		return false
 	}
-	if record.Identifier != "" && !issueOwnsKey(record.issue(), record.Key) {
+	if record.Identifier != "" && !issueOwnsKey(ownershipRecordIssue(record), record.Key) {
 		return false
 	}
 	sourceCommonDir, err := gitCommonDir(ctx, l.sourceRoot)
 	return err == nil && sourceCommonDir == filepath.Clean(record.SourceCommonDir)
 }
 
-func (record cleanupOwnershipRecord) requiresAttemptOwner() bool {
-	owner := record.issue()
+func requiresAttemptOwner(record cleanupOwnershipRecord) bool {
+	owner := ownershipRecordIssue(record)
 	return owner.cleanupScope != "" || nativeProjectID(owner) != "" || nativeWorkspaceKeyPattern.MatchString(record.Key)
 }
 
-func (record cleanupOwnershipRecord) issue() Issue {
+func ownershipRecordIssue(record cleanupOwnershipRecord) Issue {
 	scope, checkoutKey := splitCheckoutIssueKey(record.Key)
 	issue := Issue{ProjectID: record.ProjectID, ID: record.IssueID, Identifier: record.Identifier, WorkspaceSession: record.WorkspaceSession, cleanupScope: scope}
 	for _, key := range []string{issueKey(issue), legacyIssueKey(issue)} {
@@ -358,8 +439,8 @@ func (record cleanupOwnershipRecord) issue() Issue {
 	return issue
 }
 
-func (record cleanupOwnershipRecord) attemptIssue(bound Issue) (Issue, bool) {
-	owner := record.issue()
+func ownershipRecordAttemptIssue(record cleanupOwnershipRecord, bound Issue) (Issue, bool) {
+	owner := ownershipRecordIssue(record)
 	if bound.AttemptWorkspace.Key() == "" || bound.ID == "" || record.IssueID != "" && record.IssueID != bound.ID || owner.Identifier != bound.Identifier {
 		return Issue{}, false
 	}
@@ -392,11 +473,11 @@ func (l *LocalGit) ReconcileResiduals(ctx context.Context, activeIssues []Issue)
 			result.ActiveSkipped++
 			continue
 		}
-		owner := record.issue()
-		if record.requiresAttemptOwner() {
+		owner := ownershipRecordIssue(record)
+		if requiresAttemptOwner(record) {
 			var matched bool
 			for _, active := range activeIssues {
-				if owner, matched = record.attemptIssue(active); matched {
+				if owner, matched = ownershipRecordAttemptIssue(record, active); matched {
 					break
 				}
 			}
@@ -578,7 +659,7 @@ func issueOwnsKey(issue Issue, key string) bool {
 }
 
 func nativeOwnershipActive(record cleanupOwnershipRecord, issues []Issue) bool {
-	owner := record.issue()
+	owner := ownershipRecordIssue(record)
 	review := owner.ReviewVersionID != ""
 	for _, issue := range issues {
 		if owner.cleanupScope == issue.AttemptWorkspace.Key() && (!review || issue.CleanupInUse) && nativeProjectID(issue) != "" && (record.IssueID == "" || record.IssueID == issue.ID) && record.Identifier == issue.Identifier {

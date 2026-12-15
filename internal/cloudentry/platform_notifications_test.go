@@ -46,6 +46,9 @@ func platformMailConfig(t *testing.T, sender auth.EmailSender, output *logBuffer
 		Now: func() time.Time {
 			return time.Date(2026, 10, 19, 18, 0, 0, 759375872, time.FixedZone("fixture", 2*60*60))
 		},
+		Transport: func(Organization) (http.RoundTripper, error) {
+			return nil, errors.New("test transport not configured")
+		},
 	}
 	entryPostgresRestartConfig(t)(&cfg)
 	return cfg

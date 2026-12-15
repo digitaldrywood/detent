@@ -45,6 +45,18 @@ func (o *Orchestrator) handlePermissionWaitCompletion(ctx context.Context, state
 	if !permissionWaitCompletionAllowed(event) {
 		return false
 	}
+	if signal, ok := workpad.SignalFromComment(event.Result.FinalMessage, "", ""); ok && signal != nil {
+		if signal.Invalid != nil && strings.Contains(signal.Invalid.Message, "decision_request") {
+			o.retryMachineCompletion(ctx, state, event, running, nextAttempt(running.Attempt), "completion contract refused blocked human_action: "+signal.Invalid.Message)
+			return true
+		}
+		if signal.Status == workpad.StatusBlocked && strings.TrimSpace(signal.HumanAction) != "" && signal.Fields["issue_contract_return_state"] == "" {
+			if err := workpad.ValidateCompletionDecision(signal); err != nil {
+				o.retryMachineCompletion(ctx, state, event, running, nextAttempt(running.Attempt), "completion contract refused blocked human_action: "+err.Error())
+				return true
+			}
+		}
+	}
 	wait, ok := terminalPermissionWait(event.Result.FinalMessage)
 	if !ok {
 		return false

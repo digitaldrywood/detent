@@ -42,7 +42,15 @@ type Client struct {
 	ResponseTypes   []string `json:"response_types"`
 }
 
-const RunnerNameEditParameter = "runner_name_edit"
+const (
+	RunnerNameEditParameter        = "runner_name_edit"
+	RunnerIsolationTierParameter   = "runner_isolation_tier"
+	RunnerIsolationNoteParameter   = "runner_isolation_note"
+	RunnerIsolationNotePlatform    = "platform"
+	RunnerIsolationNoteAntigravity = "antigravity"
+	RunnerIsolationNoteOpenCode    = "opencode"
+	RunnerIsolationNoteBackend     = "backend"
+)
 
 func RunnerClientName(runnerName string) string {
 	const prefix = "Detent CLI ("
@@ -81,15 +89,16 @@ type GrantPage struct {
 }
 
 type TokenResponse struct {
-	AccessToken      string   `json:"access_token"`
-	TokenType        string   `json:"token_type"`
-	ExpiresIn        int      `json:"expires_in"`
-	RefreshToken     string   `json:"refresh_token"`
-	Scope            string   `json:"scope"`
-	OrganizationID   string   `json:"organization_id,omitempty"`
-	OrganizationName string   `json:"organization_name,omitempty"`
-	OrganizationURL  string   `json:"organization_url,omitempty"`
-	RunnerName       string   `json:"runner_name,omitempty"`
-	RunnerScope      string   `json:"runner_scope,omitempty"`
-	RunnerProjectIDs []string `json:"runner_project_ids,omitempty"`
+	AccessToken         string   `json:"access_token"`
+	TokenType           string   `json:"token_type"`
+	ExpiresIn           int      `json:"expires_in"`
+	RefreshToken        string   `json:"refresh_token"`
+	Scope               string   `json:"scope"`
+	OrganizationID      string   `json:"organization_id,omitempty"`
+	OrganizationName    string   `json:"organization_name,omitempty"`
+	OrganizationURL     string   `json:"organization_url,omitempty"`
+	RunnerName          string   `json:"runner_name,omitempty"`
+	RunnerScope         string   `json:"runner_scope,omitempty"`
+	RunnerProjectIDs    []string `json:"runner_project_ids,omitempty"`
+	RunnerIsolationTier string   `json:"runner_isolation_tier,omitempty"`
 }

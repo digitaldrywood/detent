@@ -16,5 +16,8 @@ func (r *Runner) SweepRetention(ctx context.Context, request workspace.Retention
 	}); ok {
 		request.ScratchState = reader.ScratchRetentionState
 	}
+	if r.projectCheckoutRetention != nil && request.ProjectCheckouts == nil {
+		request.ProjectCheckouts = r.projectCheckoutRetention()
+	}
 	return sweeper.SweepRetention(ctx, request)
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/provenance"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	releasepkg "github.com/digitaldrywood/detent/internal/release"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
@@ -76,64 +77,68 @@ type State struct {
 
 	CandidatesMissingVsTracker *int
 
-	RefreshSources            map[telemetry.RefreshSourceName]telemetry.RefreshSource
-	ManualRefresh             telemetry.RefreshAttempt
-	LastRunningReconcileAt    time.Time
-	LastWorkspaceCleanupAt    time.Time
-	WorkspaceRetention        []workspace.RetentionTotals
-	CleanupFailures           map[string]string
-	CleanupFailureAt          time.Time
-	RecentEvents              []telemetry.ActivityEvent
-	Auth                      connector.AuthHealth
-	StatusDrift               connector.StatusDrift
-	LaneSignalCandidates      []connector.Issue
-	BoardIssues               []connector.Issue
-	Pipeline                  []connector.Issue
-	AutoPromoteDecisions      map[string]AutoPromoteDecision
-	RequiredGates             map[string]telemetry.RequiredGate
-	Running                   map[string]Running
-	WorkAttempts              []telemetry.WorkAttempt
-	SchedulerDecisions        []telemetry.SchedulerDecision
-	DispatchEscalations       map[string]time.Time
-	DispatchStatus            store.ProjectDispatchStatus
-	Release                   releasepkg.Status
-	Claimed                   map[string]Claimed
-	Blocked                   map[string]Blocked
-	Completed                 map[string]Completed
-	Retry                     map[string]Retry
-	orphanRetryQueue          list.List
-	orphanRetryEntries        map[string]*list.Element
-	MergeTimings              map[string]MergeTiming
-	mergeReservations         map[string]mergeReservation
-	mergeRecoveryChecked      map[string]bool
-	mergeSlotAcquisitions     []mergeSlotAcquisition
-	mergeSlotWarnings         map[string]time.Time
-	DependencyAutoUnblocks    map[string]DependencyAutoUnblockRecord
-	dependencyUnblockCursor   string
-	dependencyUnblockEarly    bool
-	BudgetRefusals            map[string]BudgetRefusal
-	PriorAttempts             map[string]runpkg.PriorAttempt
-	DispatchRecoveries        map[string]DispatchRecovery
-	TrackerUnavailable        *TrackerCondition
-	trackerEvidence           map[string]trackerAvailabilityEvidence
-	deferredCompletions       map[string]deferredCompletion
-	pendingClaimReleases      map[string]pendingClaimRelease
-	pendingClaimReleaseCursor string
-	ForgeUnavailable          map[string]ForgeCondition
-	CIUnavailable             *CICondition
-	BackendOutages            map[string]BackendOutage
-	BackendRecoveries         map[string]BackendRecovery
-	DiffStats                 map[string]DiffStats
-	ReapedWorkspaces          map[string]time.Time
-	TokenTotals               TokenTotals
-	RateLimits                *telemetry.RateLimits
-	graphQLUsageSamples       []graphQLUsageSample
-	laneEntries               map[string]time.Time
-	laneProvenance            map[string]provenance.Attribution
-	dispatchModes             map[string]string
-	epicTransitionWatch       []connector.Issue
-	pendingEpicParentLookups  map[string]connector.Issue
-	tickTransitions           *issueStateSnapshotTransitions
+	RefreshSources             map[telemetry.RefreshSourceName]telemetry.RefreshSource
+	ManualRefresh              telemetry.RefreshAttempt
+	LastRunningReconcileAt     time.Time
+	LastWorkspaceCleanupAt     time.Time
+	WorkspaceRetention         []workspace.RetentionTotals
+	CleanupFailures            map[string]string
+	CleanupFailureAt           time.Time
+	RecentEvents               []telemetry.ActivityEvent
+	Auth                       connector.AuthHealth
+	StatusDrift                connector.StatusDrift
+	LaneSignalCandidates       []connector.Issue
+	BoardIssues                []connector.Issue
+	Pipeline                   []connector.Issue
+	AutoPromoteDecisions       map[string]AutoPromoteDecision
+	RequiredGates              map[string]telemetry.RequiredGate
+	Running                    map[string]Running
+	WorkAttempts               []telemetry.WorkAttempt
+	SchedulerDecisions         []telemetry.SchedulerDecision
+	DispatchEscalations        map[string]time.Time
+	DispatchStatus             store.ProjectDispatchStatus
+	Release                    releasepkg.Status
+	Claimed                    map[string]Claimed
+	Blocked                    map[string]Blocked
+	Completed                  map[string]Completed
+	Retry                      map[string]Retry
+	orphanRetryQueue           list.List
+	orphanRetryEntries         map[string]*list.Element
+	MergeTimings               map[string]MergeTiming
+	mergeReservations          map[string]mergeReservation
+	mergeRecoveryChecked       map[string]bool
+	mergeSlotAcquisitions      []mergeSlotAcquisition
+	mergeSlotWarnings          map[string]time.Time
+	DependencyAutoUnblocks     map[string]DependencyAutoUnblockRecord
+	dependencyUnblockCursor    string
+	dependencyUnblockEarly     bool
+	BudgetRefusals             map[string]BudgetRefusal
+	PriorAttempts              map[string]runpkg.PriorAttempt
+	DispatchRecoveries         map[string]DispatchRecovery
+	TrackerUnavailable         *TrackerCondition
+	trackerEvidence            map[string]trackerAvailabilityEvidence
+	deferredCompletions        map[string]deferredCompletion
+	pendingClaimReleases       map[string]pendingClaimRelease
+	pendingClaimReleaseCursor  string
+	ForgeUnavailable           map[string]ForgeCondition
+	CIUnavailable              *CICondition
+	BackendOutages             map[string]BackendOutage
+	providerOutagesSynced      bool
+	backendOutageRefreshCursor int
+	providerOutageHubTime      time.Time
+	providerOutageLocalSync    time.Time
+	BackendRecoveries          map[string]BackendRecovery
+	DiffStats                  map[string]DiffStats
+	ReapedWorkspaces           map[string]time.Time
+	TokenTotals                TokenTotals
+	RateLimits                 *telemetry.RateLimits
+	graphQLUsageSamples        []graphQLUsageSample
+	laneEntries                map[string]time.Time
+	laneProvenance             map[string]provenance.Attribution
+	dispatchModes              map[string]string
+	epicTransitionWatch        []connector.Issue
+	pendingEpicParentLookups   map[string]connector.Issue
+	tickTransitions            *issueStateSnapshotTransitions
 
 	workspaceCleanupCursor string
 
@@ -213,6 +218,11 @@ type Running struct {
 	RSSObservedAt               time.Time
 	CapacityScope               backendcapacity.Scope
 	CapacityProbe               bool
+	CapacityProbeScope          backendcapacity.Scope
+	CapacityProbeClaimID        string
+	CapacityProbeLeaseID        string
+	CapacityProbeFencingToken   int64
+	CapacityProbeAttempt        int
 	ForgeProbeHost              string
 	ForgeWriteCompleted         bool
 	ModelPermitExempt           bool
@@ -223,6 +233,7 @@ type Running struct {
 	StopDestination             string
 	StopPriorityOptions         []telemetry.StopRunPriorityOption
 	globalSlot                  scheduler.Slot
+	execution                   runpkg.Execution
 	cancel                      context.CancelFunc
 	stop                        context.CancelCauseFunc
 	done                        <-chan struct{}
@@ -232,9 +243,14 @@ type Claimed struct {
 	Issue              connector.Issue
 	ClaimedAt          time.Time
 	Owner              string
+	LeaseID            string
+	FencingToken       int64
 	LeaseRenewedAt     time.Time
 	LeaseExpiresAt     time.Time
 	LocalLeaseDeadline time.Time
+	CapacityProbe      *providercapacity.Outage
+	ServerTime         time.Time
+	ServerTimeLocal    time.Time
 }
 
 type pendingClaimRelease struct {
@@ -522,26 +538,30 @@ func (s State) clone() State {
 		BudgetRefusals:          make(map[string]BudgetRefusal, len(s.BudgetRefusals)),
 		PriorAttempts:           clonePriorAttempts(s.PriorAttempts),
 
-		DispatchRecoveries:        cloneDispatchRecoveries(s.DispatchRecoveries),
-		TrackerUnavailable:        cloneTrackerCondition(s.TrackerUnavailable),
-		trackerEvidence:           maps.Clone(s.trackerEvidence),
-		deferredCompletions:       cloneDeferredCompletions(s.deferredCompletions),
-		pendingClaimReleases:      clonePendingClaimReleases(s.pendingClaimReleases),
-		pendingClaimReleaseCursor: s.pendingClaimReleaseCursor,
-		ForgeUnavailable:          maps.Clone(s.ForgeUnavailable),
-		CIUnavailable:             cloneCICondition(s.CIUnavailable),
-		BackendOutages:            maps.Clone(s.BackendOutages),
-		BackendRecoveries:         cloneBackendRecoveries(s.BackendRecoveries),
-		DiffStats:                 make(map[string]DiffStats, len(s.DiffStats)),
-		ReapedWorkspaces:          make(map[string]time.Time, len(s.ReapedWorkspaces)),
-		TokenTotals:               s.TokenTotals,
-		RateLimits:                cloneRateLimits(s.RateLimits),
-		graphQLUsageSamples:       append([]graphQLUsageSample(nil), s.graphQLUsageSamples...),
-		laneEntries:               maps.Clone(s.laneEntries),
-		laneProvenance:            maps.Clone(s.laneProvenance),
-		dispatchModes:             maps.Clone(s.dispatchModes),
-		epicTransitionWatch:       cloneIssues(s.epicTransitionWatch),
-		pendingEpicParentLookups:  cloneIssueMap(s.pendingEpicParentLookups),
+		DispatchRecoveries:         cloneDispatchRecoveries(s.DispatchRecoveries),
+		TrackerUnavailable:         cloneTrackerCondition(s.TrackerUnavailable),
+		trackerEvidence:            maps.Clone(s.trackerEvidence),
+		deferredCompletions:        cloneDeferredCompletions(s.deferredCompletions),
+		pendingClaimReleases:       clonePendingClaimReleases(s.pendingClaimReleases),
+		pendingClaimReleaseCursor:  s.pendingClaimReleaseCursor,
+		ForgeUnavailable:           maps.Clone(s.ForgeUnavailable),
+		CIUnavailable:              cloneCICondition(s.CIUnavailable),
+		BackendOutages:             maps.Clone(s.BackendOutages),
+		providerOutagesSynced:      s.providerOutagesSynced,
+		backendOutageRefreshCursor: s.backendOutageRefreshCursor,
+		providerOutageHubTime:      s.providerOutageHubTime,
+		providerOutageLocalSync:    s.providerOutageLocalSync,
+		BackendRecoveries:          cloneBackendRecoveries(s.BackendRecoveries),
+		DiffStats:                  make(map[string]DiffStats, len(s.DiffStats)),
+		ReapedWorkspaces:           make(map[string]time.Time, len(s.ReapedWorkspaces)),
+		TokenTotals:                s.TokenTotals,
+		RateLimits:                 cloneRateLimits(s.RateLimits),
+		graphQLUsageSamples:        append([]graphQLUsageSample(nil), s.graphQLUsageSamples...),
+		laneEntries:                maps.Clone(s.laneEntries),
+		laneProvenance:             maps.Clone(s.laneProvenance),
+		dispatchModes:              maps.Clone(s.dispatchModes),
+		epicTransitionWatch:        cloneIssues(s.epicTransitionWatch),
+		pendingEpicParentLookups:   cloneIssueMap(s.pendingEpicParentLookups),
 	}
 
 	for id, running := range s.Running {

@@ -65,7 +65,20 @@ func addSecretAuthorization(t *testing.T, s *Service, name string, tokens auth.H
 
 func secretEntryConfig(t *testing.T, logs *lockedBuffer) Config {
 	t.Helper()
-	cfg := Config{Platform: PlatformConfig{BootstrapAdminEmail: "bootstrap@example.test"}, PublicURL: testPublicURL, ListenAddress: "127.0.0.1:0", Issuer: "entry", SigningKey: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, 32)), Provider: newFakeProvider(), StateDir: t.TempDir(), Logger: slog.New(slog.NewJSONHandler(logs, nil)), LookupEnv: entrySecretEnvironment(0)}
+	cfg := Config{
+		Platform:      PlatformConfig{BootstrapAdminEmail: "bootstrap@example.test"},
+		PublicURL:     testPublicURL,
+		ListenAddress: "127.0.0.1:0",
+		Issuer:        "entry",
+		SigningKey:    ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, 32)),
+		Provider:      newFakeProvider(),
+		StateDir:      t.TempDir(),
+		Logger:        slog.New(slog.NewJSONHandler(logs, nil)),
+		LookupEnv:     entrySecretEnvironment(0),
+		Transport: func(Organization) (http.RoundTripper, error) {
+			return nil, errors.New("test transport not configured")
+		},
+	}
 	return cfg
 }
 

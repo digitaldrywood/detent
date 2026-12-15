@@ -49,6 +49,7 @@ func (s *Service) resolveOperatorRecordReadItemWithSequence(ctx context.Context,
 	var row corestore.WorkItem
 	var version eventstore.CollaborationVersion
 	var changeSequence int64
+	var decisionRequest *tracker.DecisionRequest
 	readFn := func(r tenantstore.Reader) error {
 		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
@@ -89,6 +90,12 @@ func (s *Service) resolveOperatorRecordReadItemWithSequence(ctx context.Context,
 		if !scope.ReporterOwns(tracker.Actor{PrincipalID: hubapi.StringValue(row.ActorPrincipalID)}) {
 			return corestore.ErrNotFound
 		}
+		if drReader, ok := r.(corestore.DecisionRequestReader); ok {
+			decisionRequest, err = drReader.WorkItemDecisionRequest(ctx, scope.Project, row.NativeID)
+			if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+				return err
+			}
+		}
 		version, err = r.CollaborationVersion(ctx, string(row.NativeID), row.Revision)
 		if err != nil {
 			return err
@@ -113,6 +120,7 @@ func (s *Service) resolveOperatorRecordReadItemWithSequence(ctx context.Context,
 	}
 	item, err := s.HydrateWorkItemRecord(ctx, row, version)
 	if err == nil {
+		item.DecisionRequest = decisionRequest
 		err = s.hydrateWorkItemRelationshipFacts(ctx, scope, &item)
 	}
 	if err == nil {

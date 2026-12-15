@@ -16,6 +16,10 @@ import (
 )
 
 func newHubRunnerCommand(version string, lookupEnv func(string) string) *cobra.Command {
+	return newHubRunnerCommandWithSigningDeps(version, lookupEnv, defaultRunnerSigningDeps())
+}
+
+func newHubRunnerCommandWithSigningDeps(version string, lookupEnv func(string) string, signingDeps runnerSigningDeps) *cobra.Command {
 	var path, hubURL, organization, enrollmentEnv, displayName, hostIdentityPath string
 	var capacity int
 	command := &cobra.Command{Use: "runner", Short: "Manage a private customer-host runner identity", Example: "detent hub runner init --hub-url https://hub.example.com", Args: NoArgs}
@@ -87,6 +91,10 @@ func newHubRunnerCommand(version string, lookupEnv func(string) string) *cobra.C
 	enroll.Flags().StringVar(&displayName, "display-name", "", "mutable runner display name")
 	enroll.Flags().IntVar(&capacity, "capacity", 1, "permitted local concurrency")
 	command.AddCommand(initialize, enroll)
+	command.AddCommand(
+		newHubRunnerSetupSigningCommand(version, resolvePath, signingDeps),
+		newHubRunnerCleanupSigningCommand(resolvePath, signingDeps),
+	)
 	for _, action := range []string{"renew", "rotate"} {
 		command.AddCommand(&cobra.Command{Use: action, Short: "Refresh the host credential using its current authority", Example: "detent hub runner " + action, Args: NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 			path, err := resolvePath()

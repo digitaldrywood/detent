@@ -10,23 +10,68 @@ import type { CollaborationEvent, NativeAttempt, NativeIssue } from "../../../co
 import { attemptIdentityLabel, attemptStage, diagnosticsVerdict, durationLabel, failureText, groupAttempts, laneClock } from "../lib/diagnostics.ts";
 import { useWorkHttp } from "../lib/useWork.ts";
 
-export function IssueDetailTabs({ native, diagnostics, children }: { readonly native: boolean; readonly diagnostics: React.ReactNode; readonly children: React.ReactNode }) {
+export type IssueDetailTab = "overview" | "timeline" | "evidence";
+
+export function resolveIssueTab(tab: string | undefined): IssueDetailTab {
+  if (tab === "evidence" || tab === "diagnostics") return "evidence";
+  if (tab === "timeline") return "timeline";
+  return "overview";
+}
+
+const ISSUE_DETAIL_TABS: readonly { readonly id: IssueDetailTab; readonly label: string }[] = [
+  { id: "overview", label: "Overview" },
+  { id: "timeline", label: "Timeline" },
+  { id: "evidence", label: "Evidence" },
+];
+
+export function IssueDetailTabs({
+  native,
+  overview,
+  timeline,
+  evidence,
+  highlightedActivityId = null,
+  highlightedActivityNonce = 0,
+}: {
+  readonly native: boolean;
+  readonly overview: React.ReactNode;
+  readonly timeline: React.ReactNode;
+  readonly evidence: React.ReactNode;
+  readonly highlightedActivityId?: string | null;
+  readonly highlightedActivityNonce?: number;
+}) {
   const search = useSearch({ strict: false }) as { tab?: string };
-  const [value, setValue] = React.useState(search.tab === "diagnostics" ? "diagnostics" : "timeline");
+  const [value, setValue] = React.useState<IssueDetailTab>(() =>
+    highlightedActivityId !== null && search.tab === undefined ? "timeline" : resolveIssueTab(search.tab),
+  );
   React.useEffect(() => {
-    setValue(search.tab === "diagnostics" ? "diagnostics" : "timeline");
+    setValue(resolveIssueTab(search.tab));
   }, [search.tab]);
-  if (!native) return <>{children}</>;
-  return <Tabs.Root value={value} onValueChange={setValue} className="min-w-0 space-y-5">
-    <Tabs.List aria-label="Issue detail tabs" className="flex w-fit gap-0.5 rounded-lg bg-input/40 p-0.5">
-      {["timeline", "diagnostics"].map((tab) => <Tabs.Tab key={tab} value={tab} data-pressed={value === tab ? "" : undefined} className={toggleVariants({ variant: "default", size: "segmented" })}>{tab === "timeline" ? "Timeline" : "Diagnostics"}</Tabs.Tab>)}
+  React.useEffect(() => {
+    if (highlightedActivityId !== null) setValue("timeline");
+  }, [highlightedActivityId, highlightedActivityNonce]);
+  React.useEffect(() => {
+    if (value !== "timeline" || highlightedActivityId === null) return;
+    document.getElementById(highlightedActivityId)?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+  }, [value, highlightedActivityId, highlightedActivityNonce]);
+  if (!native) {
+    return (
+      <div className="min-w-0 space-y-5">
+        {overview}
+        {timeline}
+      </div>
+    );
+  }
+  return <Tabs.Root value={value} onValueChange={(next) => setValue(resolveIssueTab(String(next)))} className="min-w-0 space-y-5">
+    <Tabs.List aria-label="Issue detail tabs" className="flex w-fit max-w-full gap-0.5 overflow-x-auto rounded-lg bg-input/40 p-0.5">
+      {ISSUE_DETAIL_TABS.map((tab) => <Tabs.Tab key={tab.id} value={tab.id} data-pressed={value === tab.id ? "" : undefined} className={toggleVariants({ variant: "default", size: "segmented" })}>{tab.label}</Tabs.Tab>)}
     </Tabs.List>
-    <Tabs.Panel value="timeline" className="min-w-0 space-y-5">{children}</Tabs.Panel>
-    <Tabs.Panel value="diagnostics" data-testid="issue-diagnostics-panel" className="min-w-0">{diagnostics}</Tabs.Panel>
+    <Tabs.Panel value="overview" keepMounted data-testid="issue-overview-panel" className="min-w-0 space-y-5">{overview}</Tabs.Panel>
+    <Tabs.Panel value="timeline" keepMounted data-testid="issue-timeline-panel" className="min-w-0 space-y-5">{timeline}</Tabs.Panel>
+    <Tabs.Panel value="evidence" data-testid="issue-diagnostics-panel" className="min-w-0 space-y-6">{evidence}</Tabs.Panel>
   </Tabs.Root>;
 }
 
-function Kv({ name, children }: { readonly name: string; readonly children: React.ReactNode }) {
+export function Kv({ name, children }: { readonly name: string; readonly children: React.ReactNode }) {
   return <div data-slot="kv" className="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-3 border-b border-border py-2 last:border-0">
     <dt className="text-muted-foreground">{name}</dt><dd className="min-w-0 break-words">{children}</dd>
   </div>;
@@ -86,7 +131,7 @@ function ArchivedDiagnostics(props: Parameters<typeof IssueDiagnosticsBody>[0]) 
   return <IssueDiagnosticsBody {...props} attempts={attempts} attemptsAvailable />;
 }
 
-function IssueDiagnosticsBody({ issue, attempts, history, now, attemptsAvailable = true, historyAvailable = true, historyPartial = false, attemptsPartial = false }: {
+function IssueDiagnosticsBody({ issue, attempts, history, now, attemptsAvailable = true, historyAvailable = true, historyPartial = false, attemptsPartial = false, sourceRecovery }: {
   readonly issue: NativeIssue;
   readonly attempts: readonly NativeAttempt[];
   readonly history: readonly CollaborationEvent[];
@@ -95,6 +140,7 @@ function IssueDiagnosticsBody({ issue, attempts, history, now, attemptsAvailable
   readonly historyAvailable?: boolean;
   readonly historyPartial?: boolean;
   readonly attemptsPartial?: boolean;
+  readonly sourceRecovery?: React.ReactNode;
 }) {
   const http = useWorkHttp();
   const [explanation, setExplanation] = React.useState<IssueExplanation | null>(null);
@@ -150,6 +196,7 @@ function IssueDiagnosticsBody({ issue, attempts, history, now, attemptsAvailable
         <p className="text-xs text-muted-foreground tabular-nums">System {attemptsAvailable ? durationLabel(clock.system) : "unavailable"} · Working {attemptsAvailable ? durationLabel(clock.working) : "unavailable"} · {clock.transitions} transitions</p>
       </>}
     </Section>
+    {sourceRecovery ?? null}
     <Section title="Why it is not running">
       <dl className="text-xs">
         <Kv name="Eligibility">{explanation?.eligibility.source_state === "unavailable" && decision?.state === "unknown" ? "unavailable" : decision?.state || explanation?.eligibility.state || "unavailable"}{decision?.reason ? ` · ${decision.reason}` : ""}</Kv>

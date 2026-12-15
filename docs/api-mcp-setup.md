@@ -585,6 +585,25 @@ confirmations without confirming changed sections. Comment and filing MCP
 limits remain 32 KiB. See [native collaboration](hub-api.md#native-collaboration-protocol)
 for the application request contract.
 
+For batch backlog triage and updates, `bulk_move_items` and `bulk_edit_items`
+accept a bounded `items` array of 1 to 50 items within the same 64 KiB MCP
+argument limit (empty or oversized batches return `invalid_request` with zero
+mutations). `bulk_move_items` supports optional top-level `target_state` and
+`reason_detail` defaults overridable per item alongside per-item `identifier`,
+`expected_revision`, and optional `workflow_label`. `bulk_edit_items` accepts
+per-item `identifier`, `expected_revision`, and any subset of `labels`
+(full replacement) or `add_labels`/`remove_labels` (incremental label changes;
+cannot be combined with `labels`), `priority`, `assignees`, `type`, `title`, or
+`body`. Each item runs in its own short PostgreSQL write transaction through
+the same authorization, workflow-transition, revision-check, and audit path as
+`move_item` and `edit_item`, returning per-item results (`identifier`,
+`status: "ok" | "error"`, updated `revision`/`state`, or structured error
+`code`/`message`) plus aggregate `succeeded_count` and `failed_count`. The
+top-level `request_id` is derived deterministically per item so replaying the
+same batch request is safe and idempotent without duplicating comments,
+transitions, or audit events. Reporters cannot call `bulk_move_items` or
+`bulk_edit_items`.
+
 Native `file_issue` also accepts an optional `report_context` object with `url` (at most 2048 bytes) and `app_build`, `browser`, `os`, `viewport` and `captured_at` (at most 256 bytes each), all single-line strings. Unknown keys, oversized or non-string values are refused with `invalid_request`, and the refusal never repeats the submitted values. `work_item` returns the stored context; list and board reads omit it. A Reporter bug whose `report_context` carries `browser` and `app_build` satisfies the template's Environment section. Upload network HAR exports (`.har`) with `detent attach` or the REST attachment upload API, because `upload_attachment` accepts only about 44 KB; use `upload_attachment` for small console log exports (`.log`). Read either back with `read_attachment`.
 
 Acceptance validators inspect attachments through `read_attachment`, reading
@@ -596,7 +615,7 @@ MIME such as `application/json` returns `inspection_error`, and oversized text
 returns a bounded preview with `truncated: true` and `inspection_error`; neither
 supplies `read_receipt`.
 
-Reporter filings enter Triage and require nonempty sections. Bugs use `Steps to reproduce`, `Expected`, `Actual`, `Where` (screen or URL), and `Environment` (browser/OS and app build; use available context). Change requests use `Current behavior`, `Desired behavior`, and `Why`. Missing or empty sections return `invalid_request` with the missing headings and create no issue. `work_config` returns `reporter_templates`, a map from each type to its effective required headings. It also returns `issue_contract.required_sections`, the effective engineering headings required for executable work. Both come from the same approved project policy, including workflow overrides. When the approved policy delegates bounded scheduled repair, `issue_contract.scheduled_repair` also exposes its `policy_id`, configured `repository`, `workflow`, authorized `branches`, declared `priority` (0 Urgent, 1 High), generated contract `body`, and `evidence_schema`. Native reports must carry the scheduled evidence stamp and pass independent repository CI verification before that contract can be confirmed. The repair template must match the effective required sections exactly. Configured workflows may authorize an exact branch or explicitly authorize the `release/v*` family; other wildcards are refused. The legacy CI delegation retains `develop` and the `release/v*` prefix family. Origin stamps may retain the corresponding GitHub run URL without an attempt suffix; an explicit attempt must match the independently verified evidence. These reads do not confirm issue criteria or grant permission to dispatch. The New issue form pre-fills these headings when a type is selected.
+Reporter filings enter Triage and require nonempty sections. Bugs use `Steps to reproduce`, `Expected`, `Actual`, `Where` (screen or URL), and `Environment` (browser/OS and app build; use available context). Change requests use `Current behavior`, `Desired behavior`, and `Why`. Missing or empty sections return `invalid_request` with the missing headings and create no issue. `work_config` returns `reporter_templates`, a map from each type to its effective required headings. It also returns `issue_contract.required_sections`, the effective engineering headings required for executable work. Both come from the same approved project policy, including workflow overrides. When the approved policy delegates bounded scheduled repair, `issue_contract.scheduled_repair` also exposes its `policy_id`, configured `repository`, `workflow`, authorized `branches`, declared `priority` (0 Urgent, 1 High), generated contract `body`, `evidence_schema`, and optional `trusted_source` (`author`, `label`) when an approved trusted-source override rule is configured. Native reports must carry the scheduled evidence stamp and pass independent repository CI verification before that contract can be confirmed. The repair template must match the effective required sections exactly. Configured workflows may authorize an exact branch or explicitly authorize the `release/v*` family; other wildcards are refused. The legacy CI delegation retains `develop` and the `release/v*` prefix family. Origin stamps may retain the corresponding GitHub run URL without an attempt suffix; an explicit attempt must match the independently verified evidence. These reads do not confirm issue criteria or grant permission to dispatch. The New issue form pre-fills these headings when a type is selected.
 
 Projects can override either template in WORKFLOW, using the same list syntax as the engineering issue contract:
 
@@ -786,9 +805,16 @@ Existing tools retain their limits and response shapes.
 
 `work_board` reads the organization's whole native board in one call, for auditing whether work is moving. Arguments are optional: `project_ids` (default every readable project), `lanes` (`open`, `active` or `all`), `lane` and `exclude_lane` lists, `archived`, `completed_window` and `cursor`. The result matches `GET /api/v2/organizations/{organization}/work-board?format=compact`; see the Hub API work board section for the fields. Use `lanes: "active"` to see only dispatchable work, or `exclude_lane: ["Backlog"]` to drop a large lane while keeping its count. When a continuation has a `next_cursor`, call again with `lane: [that state]` and the cursor. Read permission is enough; worker credentials cannot call it.
 
-## Waiting for work item changes
+## Waiting for work item and runner changes
 
-`wait_for_changes` performs a bounded read-only wait (default `timeout_seconds: 25`, maximum `30`; `0` returns immediately) on up to 32 canonical `work_item_ids` in one authorized project, reusing the hosted board change feed and permission checks without holding a database connection while idle.
+`wait_for_changes` performs a bounded read-only wait (default `timeout_seconds: 25`, maximum `30`; `0` returns immediately) on either:
+
+- up to 32 canonical `work_item_ids` in one authorized project (`project_id` + `work_item_ids`), or
+- up to 32 authorized runners in the organization (`runner_ids`, without `project_id`), requiring runner fleet administration permissions.
+
+Both modes reuse the Hub's bounded change delivery loop without holding a database connection while idle.
+
+### Work items
 
 To avoid a race between an initial snapshot read and the first wait, call `wait_for_changes` with `timeout_seconds: 0` first to obtain a cursor at the current head, read initial snapshots with `work_list` or `work_item`, and then wait using the returned `cursor`. When bootstrapping from a single `work_item` read, you may also pass its snapshot-consistent `change_sequence` as `after_sequence`. Pass the returned `cursor` on subsequent calls and across reconnects (`cursor` and `after_sequence` are mutually exclusive). If `has_more` is `true` (even when `changes` is empty on a `timeout_seconds: 0` scan), follow the returned `cursor` to finish catching up.
 
@@ -818,6 +844,53 @@ Result example when a selected item changes:
       "kind": "upsert",
       "state": "In Progress",
       "entity_revision": 3
+    }
+  ]
+}
+```
+
+### Runners and following a single rollout
+
+Pass `runner_ids` (1 to 32 unique runner IDs, no `project_id` and no `after_sequence`) to watch meaningful runner transitions without repeatedly fetching the full fleet inventory. A change is emitted only when `connection_status`, `routing_state`, `occupied_slots`, `configured_slots`, or `verified_running_release` changes; routine heartbeats and lease renewals with unchanged visible values leave the waiter idle.
+
+To follow a single runner rollout without races or full-fleet polling:
+
+1. Bootstrap a cursor before reading snapshots or requesting the upgrade:
+
+```json
+{
+  "runner_ids": ["runner_example_1"],
+  "timeout_seconds": 0
+}
+```
+
+2. Read the runner's current routing/update snapshot (`list_runner_routing`, or `get_runner_routing` on self-hosted, and `get_runner_update`) and initiate the drain or release update.
+3. Wait with the returned `cursor` (`timeout_seconds: 25`) in a loop until you observe the drain (`occupied_slots: 0`) and then the verified running release adoption (`verified_running_release: "0.210.0"`). Drain completion and verified running-version adoption are independently observable even if both happen between reconnects:
+
+```json
+{
+  "cursor": "<signed-resumable-cursor>",
+  "sequence": 48,
+  "changes": [
+    {
+      "runner_id": "runner_example_1",
+      "sequence": 47,
+      "connection_status": "online",
+      "routing_state": "draining",
+      "occupied_slots": 0,
+      "configured_slots": 4,
+      "verified_running_release": "0.209.0",
+      "changed_fields": ["occupied_slots"]
+    },
+    {
+      "runner_id": "runner_example_1",
+      "sequence": 48,
+      "connection_status": "online",
+      "routing_state": "draining",
+      "occupied_slots": 0,
+      "configured_slots": 4,
+      "verified_running_release": "0.210.0",
+      "changed_fields": ["verified_running_release"]
     }
   ]
 }

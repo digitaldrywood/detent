@@ -138,6 +138,7 @@ type WorkflowOverlay struct {
 type Config struct {
 	Policy           policy.Descriptor  `yaml:"-" json:"-"`
 	Review           Review             `yaml:"review,omitempty" json:",omitzero"`
+	Requirements     Requirements       `yaml:"requirements,omitempty" json:",omitzero"`
 	Runners          Runners            `yaml:"runners,omitempty"`
 	Identity         Identity           `yaml:"identity,omitempty"`
 	ActiveHours      activehours.Config `yaml:"active_hours,omitempty"`
@@ -1536,7 +1537,7 @@ func Default() Config {
 			}),
 			ThreadSandbox:  "workspace-write",
 			TurnTimeoutMS:  3600000,
-			ReadTimeoutMS:  60000,
+			ReadTimeoutMS:  0,
 			StallTimeoutMS: 300000,
 		},
 		Gate: gate.DefaultConfig(),
@@ -1616,6 +1617,7 @@ func (c *Config) Validate() error {
 	if err := isolation.ValidateExtraNetworkDomains(c.Worker.ExtraNetworkDomains); err != nil {
 		problems = append(problems, "worker.extra_network_domains: "+err.Error())
 	}
+	problems = append(problems, c.Requirements.Validate("requirements")...)
 	problems = append(problems, c.Runners.Validate()...)
 
 	problems = append(problems, c.Identity.Validate("identity")...)
@@ -2731,7 +2733,9 @@ func (c *Codex) validate(problems *[]string) {
 		*problems = append(*problems, "codex.command is required")
 	}
 	validatePositive("codex.turn_timeout_ms", c.TurnTimeoutMS, problems)
-	validatePositive("codex.read_timeout_ms", c.ReadTimeoutMS, problems)
+	if c.ReadTimeoutMS < 0 {
+		*problems = append(*problems, "codex.read_timeout_ms must be greater than or equal to 0")
+	}
 	if c.StallTimeoutMS < 0 {
 		*problems = append(*problems, "codex.stall_timeout_ms must be greater than or equal to 0")
 	}

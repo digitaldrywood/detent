@@ -42,7 +42,7 @@ func (o *Orchestrator) handleWorkerGitHubTokenResolutionCompletion(
 	}
 	nextRetryAt := detectedAt.Add(delay)
 	o.finishForgeAvailabilityProbe(state, event, running)
-	o.deferBackendCapacityProbe(state, running, detectedAt, event.Err)
+	o.deferBackendCapacityProbe(ctx, state, running, detectedAt, event.Err)
 	o.releaseTerminalAttemptClaim(ctx, state, running.Issue, detectedAt)
 	releaseDispatchRecoveryAdmission(state, event.IssueID)
 	metadata := workerGitHubTokenResolutionWaitMetadata{

@@ -127,3 +127,40 @@ func TestPermissionWaitIgnoresNonterminalOutput(t *testing.T) {
 		})
 	}
 }
+
+func TestHandlePermissionWaitRefusesMissingDecisionRequest(t *testing.T) {
+	t.Parallel()
+	issue := implementProgressIssue("ready-head")
+	tracker := &implementProgressConnector{refreshed: issue, hydrated: issue}
+	attempts := &implementProgressAttemptStore{}
+	cfg := normalizeConfig(Config{Project: scheduler.ProjectCandidate{ID: "detent"}, ActiveStates: []string{"Todo", "In Progress", "Rework"}, ObservedStates: []string{"Blocked"}})
+	orch := &Orchestrator{cfg: cfg, connector: tracker, workAttempts: attempts, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	state := newState(cfg)
+	state.Running[issue.ID] = Running{Issue: issue, WorkAttemptID: 5112, Generation: 169, SessionID: "session-1", Mode: runpkg.RunModeImplement, StartedAt: time.Now()}
+	state.Claimed[issue.ID] = Claimed{Issue: issue}
+
+	handled := orch.handlePermissionWaitCompletion(
+		t.Context(),
+		&state,
+		runpkg.Completion{
+			IssueID:     issue.ID,
+			CompletedAt: time.Now(),
+			Request:     runpkg.RunRequest{WorkAttemptID: 5112, Generation: 169},
+			Result: runpkg.RunResult{
+				FinalState:   runpkg.FinalStateCompleted,
+				FinalMessage: "```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: \"Which option should we use?\"\n```",
+			},
+		},
+		state.Running[issue.ID],
+	)
+	if !handled {
+		t.Fatal("expected handlePermissionWaitCompletion to handle and refuse missing decision_request")
+	}
+	if _, blocked := state.Blocked[issue.ID]; blocked {
+		t.Fatal("item without decision_request should not be parked in Blocked")
+	}
+	retry, ok := state.Retry[issue.ID]
+	if !ok || !strings.Contains(retry.Error, "decision_request") {
+		t.Fatalf("expected retry with decision_request refusal reason, got %#v (ok=%t)", retry, ok)
+	}
+}

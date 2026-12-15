@@ -1,14 +1,20 @@
 package changesource
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/workspace/checkpoint"
+	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
 )
 
@@ -217,6 +223,154 @@ func TestCaptureUpstreamMergeExcludedPath(t *testing.T) {
 			if strings.Contains(capture.Patch, ".detent/environment.md") {
 				t.Fatalf("Capture() patch leaked upstream .detent diff: %s", capture.Patch)
 			}
+		})
+	}
+}
+
+func TestVerifyChangeSourceErrorClassification(t *testing.T) {
+	t.Parallel()
+	source := gitfixture.SourceRepo(t)
+	base := strings.TrimSpace(gitfixture.Git(t, source, "rev-parse", "HEAD"))
+	gitfixture.WriteFile(t, source, "README.md", "edited source\n")
+	gitfixture.Git(t, source, "commit", "-am", "edit source")
+	head := strings.TrimSpace(gitfixture.Git(t, source, "rev-parse", "HEAD"))
+	capture, err := Capture(t.Context(), source, base, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	noopInit := func(context.Context, string, ...string) error { return nil }
+	for _, tt := range []struct {
+		name            string
+		callerTimeout   time.Duration
+		cancelAfter     time.Duration
+		gitDelay        time.Duration
+		initErr         error
+		indexPackErr    error
+		catFileErr      error
+		wantErr         error
+		wantInvalid     bool
+		wantErrContains string
+	}{
+		{
+			name:          "slow valid beyond 15s succeeds within request deadline",
+			callerTimeout: 30 * time.Second,
+			gitDelay:      20 * time.Second,
+		},
+		{
+			name:          "deadline exceeded is not invalid source",
+			callerTimeout: 10 * time.Second,
+			gitDelay:      20 * time.Second,
+			wantErr:       context.DeadlineExceeded,
+		},
+		{
+			name:          "canceled context is not invalid source",
+			callerTimeout: 30 * time.Second,
+			cancelAfter:   5 * time.Second,
+			gitDelay:      20 * time.Second,
+			wantErr:       context.Canceled,
+		},
+		{
+			name:          "init scratch failure is not invalid source",
+			callerTimeout: 30 * time.Second,
+			initErr:       os.ErrPermission,
+			wantErr:       os.ErrPermission,
+		},
+		{
+			name:          "missing git binary is not invalid source",
+			callerTimeout: 30 * time.Second,
+			indexPackErr:  exec.ErrNotFound,
+			wantErr:       exec.ErrNotFound,
+		},
+		{
+			name:          "signal kill is not invalid source",
+			callerTimeout: 30 * time.Second,
+			indexPackErr:  &gitexec.CommandError{Command: "git", Args: []string{"index-pack"}, ExitCode: -1, Err: errors.New("signal: killed")},
+		},
+		{
+			name:          "disk exhaustion exit 128 is not invalid source",
+			callerTimeout: 30 * time.Second,
+			indexPackErr:  &gitexec.CommandError{Command: "git", Args: []string{"index-pack"}, ExitCode: 128, Output: "fatal: unable to create temporary file: No space left on device\n", Err: errors.New("exit status 128")},
+		},
+		{
+			name:          "permission failure exit 128 is not invalid source",
+			callerTimeout: 30 * time.Second,
+			indexPackErr:  &gitexec.CommandError{Command: "git", Args: []string{"index-pack"}, ExitCode: 128, Output: "fatal: insufficient permission for adding an object to repository database\n", Err: errors.New("exit status 128")},
+		},
+		{
+			name:          "unrecognized exit 128 is not invalid source",
+			callerTimeout: 30 * time.Second,
+			indexPackErr:  &gitexec.CommandError{Command: "git", Args: []string{"index-pack"}, ExitCode: 128, Output: "fatal: unexpected internal failure\n", Err: errors.New("exit status 128")},
+		},
+		{
+			name:            "index-pack object rejection is invalid source",
+			callerTimeout:   30 * time.Second,
+			indexPackErr:    &gitexec.CommandError{Command: "git", Args: []string{"index-pack"}, ExitCode: 128, Output: "fatal: pack is corrupted (SHA1 mismatch)\n", Err: errors.New("exit status 128")},
+			wantInvalid:     true,
+			wantErrContains: "git bundle create",
+		},
+		{
+			name:            "cat-file exit rejection is invalid source",
+			callerTimeout:   30 * time.Second,
+			catFileErr:      &gitexec.CommandError{Command: "git", Args: []string{"cat-file"}, ExitCode: 1, Err: errors.New("exit status 1")},
+			wantInvalid:     true,
+			wantErrContains: "lacks the reviewed commit",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), tt.callerTimeout)
+				defer cancel()
+				if tt.cancelAfter > 0 {
+					go func() {
+						select {
+						case <-time.After(tt.cancelAfter):
+							cancel()
+						case <-ctx.Done():
+						}
+					}()
+				}
+				initFn := noopInit
+				if tt.initErr != nil {
+					initFn = func(context.Context, string, ...string) error { return tt.initErr }
+				}
+				gitFn := func(ctx context.Context, _ string, _ []byte, args ...string) error {
+					if tt.gitDelay > 0 && slices.Contains(args, "index-pack") {
+						select {
+						case <-time.After(tt.gitDelay):
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+					if slices.Contains(args, "index-pack") {
+						return tt.indexPackErr
+					}
+					if slices.Contains(args, "cat-file") {
+						return tt.catFileErr
+					}
+					return nil
+				}
+				err := verifyWith(ctx, capture.Source, capture.Bundle, initFn, gitFn)
+				if tt.wantErr == nil && !tt.wantInvalid && tt.indexPackErr == nil {
+					if err != nil {
+						t.Fatalf("verifyWith() unexpected error = %v", err)
+					}
+					return
+				}
+				if err == nil {
+					t.Fatal("verifyWith() = nil, want error")
+				}
+				if errors.Is(err, ErrInvalidSource) != tt.wantInvalid {
+					t.Fatalf("errors.Is(%v, ErrInvalidSource) = %t, want %t", err, errors.Is(err, ErrInvalidSource), tt.wantInvalid)
+				}
+				if tt.wantErr != nil && !errors.Is(err, tt.wantErr) {
+					t.Fatalf("verifyWith() error = %v, want %v", err, tt.wantErr)
+				}
+				if tt.wantErrContains != "" && !strings.Contains(err.Error(), tt.wantErrContains) {
+					t.Fatalf("verifyWith() error = %q, want substring %q", err.Error(), tt.wantErrContains)
+				}
+			})
 		})
 	}
 }

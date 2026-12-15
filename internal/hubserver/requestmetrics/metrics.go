@@ -87,105 +87,62 @@ type RunnerWindow struct {
 	ExcessRoutes []string
 }
 
-type Service struct {
-	usage          *BillingOwner
-	BillingPending *hostedRequestBillingBatch
-	Repository     metricsstore.Repository
-	Organization   tracker.OrganizationID
-	LargeBodies    LargeBodyAdmission
-	mu             sync.Mutex
-	flushMu        sync.Mutex
-	pending        map[Key]Latency
-	runners        map[string]*RunnerWindow
-	routesOnce     sync.Once
-	routes         map[string]bool
+type runnerWindowScope struct {
+	organization tracker.OrganizationID
+	generation   int64
 }
 
-func (m *Service) Record(now time.Time, route, kind, caller string, status int, elapsed time.Duration) {
-	if now.IsZero() {
+type RunnerWindows struct {
+	mu              sync.Mutex
+	byScope         map[runnerWindowScope]map[string]*RunnerWindow
+	lastSweepMinute int64
+}
+
+func NewRunnerWindows() *RunnerWindows {
+	return &RunnerWindows{byScope: make(map[runnerWindowScope]map[string]*RunnerWindow)}
+}
+
+func (r *RunnerWindows) sweepExpiredLocked(minute int64) {
+	if r.lastSweepMinute == 0 {
+		r.lastSweepMinute = minute
 		return
 	}
-	key := Key{now.Unix() / 60 * 60, route, kind, caller, status / 100}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	l := m.pending[key]
-	l.Observe(elapsed)
-	m.pending[key] = l
-}
-
-func (m *Service) Flush(ctx context.Context, now time.Time) error {
-	m.flushMu.Lock()
-	defer m.flushMu.Unlock()
-	if err := m.FlushBilling(ctx, now); err != nil {
-		return err
+	if minute <= r.lastSweepMinute {
+		return
 	}
-	m.mu.Lock()
-	pending, owner := m.pending, m.usage
-	m.pending = make(map[Key]Latency)
-	m.mu.Unlock()
-	latencies := make(map[Key]Latency)
-	for key, value := range pending {
-		if value.Count > 0 {
-			latencies[key] = value
+	r.lastSweepMinute = minute
+	checked := 0
+	for scope, runners := range r.byScope {
+		for id, w := range runners {
+			if minute > w.Minute+120 {
+				delete(runners, id)
+			}
+		}
+		if len(runners) == 0 {
+			delete(r.byScope, scope)
+		}
+		checked++
+		if checked >= 64 {
+			return
 		}
 	}
-	err := m.write(ctx, now, latencies)
-	if err == nil && m.Repository == nil {
-		clear(latencies)
-	}
-	usagePending := make(map[Key]Latency, len(pending))
-	for key, value := range pending {
-		usagePending[key] = Latency{HTTP: value.HTTP}
-	}
-	if err == nil {
-		if owner != nil {
-			err = m.WriteUsage(ctx, owner, now, usagePending)
-		} else {
-			clear(usagePending)
-		}
-	}
-	for key := range pending {
-		remaining := latencies[key]
-		remaining.HTTP = usagePending[key].HTTP
-		pending[key] = remaining
-	}
-	m.mu.Lock()
-	for key, value := range pending {
-		if value.Count == 0 && value.HTTP.Requests == 0 {
-			continue
-		}
-		current := m.pending[key]
-		current.Merge(value)
-		m.pending[key] = current
-	}
-	m.mu.Unlock()
-	return err
 }
 
-func (m *Service) write(ctx context.Context, now time.Time, pending map[Key]Latency) error {
-
-	return m.writeRepository(ctx, now, pending)
-}
-
-func (m *Service) Report(ctx context.Context, now time.Time) (Report, error) {
-
-	return m.repositoryReport(ctx, now)
-}
-
-func RunnerExempt(method, route string) bool {
-	return method == "POST" && (route == hubauth.NativeBase+"/claims" || strings.Contains(route, "/leases/") || strings.HasSuffix(route, "/heartbeat") || route == "/api/v2/organizations/:organization/runners"+"/:runner/renew")
-}
-
-type RunnerBudgetContext struct{}
-
-func (m *Service) Admit(now time.Time, runner, route string, capacity int, projects []string) int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (r *RunnerWindows) Admit(org tracker.OrganizationID, generation int64, now time.Time, runner, route string, capacity int, projects []string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	minute := now.Unix() / 60 * 60
-	w := m.runners[runner]
+	r.sweepExpiredLocked(minute)
+	scope := runnerWindowScope{organization: org, generation: generation}
+	runners := r.byScope[scope]
+	if runners == nil {
+		runners = make(map[string]*RunnerWindow)
+		r.byScope[scope] = runners
+	}
+	w := runners[runner]
 	if w == nil {
 		w = &RunnerWindow{}
-		m.runners[runner] = w
+		runners[runner] = w
 	}
 	if w.Minute != minute {
 		w.Minute = minute
@@ -221,19 +178,172 @@ func (m *Service) Admit(now time.Time, runner, route string, capacity int, proje
 	return int(minute + 60 - now.Unix())
 }
 
-func (m *Service) Findings(now time.Time) []healthsignals.Finding {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (r *RunnerWindows) Findings(org tracker.OrganizationID, generation int64, now time.Time) []healthsignals.Finding {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	scope := runnerWindowScope{organization: org, generation: generation}
+	runners := r.byScope[scope]
 	findings := []healthsignals.Finding{}
-	for id, w := range m.runners {
+	for id, w := range runners {
 		if now.Sub(w.ExcessAt) <= 2*time.Minute {
 			findings = append(findings, healthsignals.NewFinding("runner_request_budget", "instance", "runner", id, fmt.Sprintf("Runner exceeded its request budget (%d/%d per minute). Top routes: %s", w.ExcessCount, w.ExcessBudget, strings.Join(w.ExcessRoutes, ", ")), "The runner operator checks polling and read volume on the named routes.", w.Projects, healthsignals.Evidence{Counts: map[string]int{"requests": w.ExcessCount, "budget": w.ExcessBudget}, Signatures: w.ExcessRoutes}))
 		}
 		if now.Unix()/60*60 > w.Minute+120 {
-			delete(m.runners, id)
+			delete(runners, id)
 		}
 	}
+	if len(runners) == 0 {
+		delete(r.byScope, scope)
+	}
 	return findings
+}
+
+type Service struct {
+	usage          *BillingOwner
+	BillingPending *hostedRequestBillingBatch
+	Repository     metricsstore.Repository
+	Organization   tracker.OrganizationID
+	generation     int64
+	LargeBodies    LargeBodyAdmission
+	mu             sync.Mutex
+	flushMu        sync.Mutex
+	pending        map[Key]Latency
+	runnerWindows  *RunnerWindows
+	routesOnce     sync.Once
+	routes         map[string]bool
+}
+
+func (m *Service) Record(now time.Time, route, kind, caller string, status int, elapsed time.Duration) {
+	if now.IsZero() {
+		return
+	}
+	key := Key{now.Unix() / 60 * 60, route, kind, caller, status / 100}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l := m.pending[key]
+	l.Observe(elapsed)
+	m.pending[key] = l
+}
+
+func (m *Service) PendingCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	count := 0
+	for _, value := range m.pending {
+		if value.Count > 0 || value.HTTP.Requests > 0 {
+			count++
+		}
+	}
+	return count
+}
+
+func (m *Service) Flush(ctx context.Context, now time.Time) error {
+	_, err := m.FlushBudget(ctx, now, metricsstore.MergeLimit+5)
+	return err
+}
+
+func (m *Service) FlushBudget(ctx context.Context, now time.Time, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	m.flushMu.Lock()
+	defer m.flushMu.Unlock()
+	remaining := limit
+	processed := 0
+	flushedBilling, err := m.flushBillingCount(ctx, now)
+	if err != nil {
+		return processed, err
+	}
+	processed += flushedBilling
+	remaining = max(0, remaining-flushedBilling)
+	if remaining <= 0 {
+		return processed, nil
+	}
+	m.mu.Lock()
+	pending, owner := m.pending, m.usage
+	if len(pending) > 0 {
+		m.pending = make(map[Key]Latency)
+	}
+	m.mu.Unlock()
+	if len(pending) == 0 && owner == nil {
+		return processed, nil
+	}
+	latencies := make(map[Key]Latency, len(pending))
+	for key, value := range pending {
+		if value.Count > 0 {
+			latencies[key] = value
+		}
+	}
+	if len(latencies) > 0 {
+		var flushedLatencies int
+		flushedLatencies, err = m.writeBudget(ctx, now, latencies, remaining)
+		if err == nil && m.Repository == nil {
+			clear(latencies)
+		}
+		processed += flushedLatencies
+		remaining = max(0, remaining-flushedLatencies)
+	}
+	usagePending := make(map[Key]Latency, len(pending))
+	for key, value := range pending {
+		if value.HTTP.Requests > 0 {
+			usagePending[key] = Latency{HTTP: value.HTTP}
+		}
+	}
+	if err == nil {
+		if owner != nil {
+			if remaining > 0 {
+				var flushedUsage int
+				flushedUsage, err = m.writeUsageBudget(ctx, owner, now, usagePending, remaining)
+				processed += flushedUsage
+			}
+		} else {
+			clear(usagePending)
+		}
+	}
+	for key := range pending {
+		remainingLatency := latencies[key]
+		remainingLatency.HTTP = usagePending[key].HTTP
+		pending[key] = remainingLatency
+	}
+	if len(pending) > 0 {
+		m.mu.Lock()
+		for key, value := range pending {
+			if value.Count == 0 && value.HTTP.Requests == 0 {
+				continue
+			}
+			current := m.pending[key]
+			current.Merge(value)
+			m.pending[key] = current
+		}
+		m.mu.Unlock()
+	}
+	return processed, err
+}
+
+func (m *Service) writeBudget(ctx context.Context, now time.Time, pending map[Key]Latency, limit int) (int, error) {
+	if m.Repository == nil {
+		return 0, nil
+	}
+	return m.writeRepositoryBudget(ctx, now, pending, limit)
+}
+
+func (m *Service) Report(ctx context.Context, now time.Time) (Report, error) {
+
+	return m.repositoryReport(ctx, now)
+}
+
+func RunnerExempt(method, route string) bool {
+	return method == "POST" && (route == hubauth.NativeBase+"/claims" || strings.Contains(route, "/leases/") || strings.HasSuffix(route, "/heartbeat") || route == "/api/v2/organizations/:organization/runners"+"/:runner/renew")
+}
+
+type RunnerBudgetContext struct{}
+
+func (m *Service) Admit(now time.Time, runner, route string, capacity int, projects []string) int {
+	return m.runnerWindows.Admit(m.Organization, m.generation, now, runner, route, capacity, projects)
+}
+
+func (m *Service) Findings(now time.Time) []healthsignals.Finding {
+	return m.runnerWindows.Findings(m.Organization, m.generation, now)
 }
 
 func Caller(credential hubauth.Credential) (string, string) {

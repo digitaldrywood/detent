@@ -623,3 +623,46 @@ func writeAdmissionIssue(t *testing.T, f nativeFixture, issue tracker.NativeIssu
 	}
 	return readWorkItem(t, f, issue.WorkItemID, "")
 }
+
+func TestNativeCandidateReadIsolatesUnsatisfiedIssueContract(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	f := newDefaultNativeFixture(t, Config{Clock: func() time.Time { return now }})
+	approveHubTestPolicy(t, f.service, f.base+"/policy", hubTestPolicy())
+	r := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+	r.enroll(t)
+	r.reportCapacity(t)
+
+	invalid := f.createIndependent(t, "Invalid release delivery contract item")
+	invalid = writeAdmissionIssue(t, f, invalid, func(issue *tracker.NativeIssue) {
+		issue.IssueContract = &issuecontract.State{ReleaseDelivery: &issuecontract.ReleaseDeliveryApproval{}}
+	})
+	valid := f.createIndependent(t, "Valid eligible candidate")
+
+	preview := tracker.NativeCapacityPreview{NativeClaim: tracker.NativeClaim{
+		PolicyID:      hubTestPolicy().ID,
+		MachineID:     r.binding.MachineID,
+		TTLSeconds:    90,
+		ProtocolMajor: tracker.NativeProtocolMajor,
+		Capabilities:  []string{"native_issues", "scoped_collaboration"},
+	}}
+	response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims/preview", r.redemption.Credential, preview)
+	requireNativeStatus(t, response, http.StatusOK)
+	var page tracker.NativeCapacityPage
+	decodeHubResponse(t, response, &page)
+	if !slices.ContainsFunc(page.Items, func(item tracker.NativeIssue) bool { return item.WorkItemID == valid.WorkItemID }) {
+		t.Fatalf("candidate read omitted valid item %s: got %+v", valid.WorkItemID, page.Items)
+	}
+	if slices.ContainsFunc(page.Items, func(item tracker.NativeIssue) bool { return item.WorkItemID == invalid.WorkItemID }) {
+		t.Fatalf("candidate read weakened contract enforcement and included invalid item %s", invalid.WorkItemID)
+	}
+
+	explainResp := performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/work-items/"+string(invalid.WorkItemID)+"/runtime", f.token, nil)
+	requireNativeStatus(t, explainResp, http.StatusOK)
+	var evidence tracker.NativeRuntimeEvidence
+	decodeHubResponse(t, explainResp, &evidence)
+	explanation := explain.FromNativeEvidence(evidence)
+	if explanation.Eligibility.State != explain.EligibilityRefused || len(explanation.Eligibility.Refusals) == 0 || explanation.Eligibility.Refusals[0].ReasonCode != "issue_contract_unsatisfied" {
+		t.Fatalf("invalid item eligibility = %+v, want refused / issue_contract_unsatisfied", explanation.Eligibility)
+	}
+}

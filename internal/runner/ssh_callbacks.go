@@ -105,6 +105,9 @@ func (wire SSHRunRequest) Bind(ctx context.Context, peer *SSHPeer) RunRequest {
 			request.AgentToolHandler = func(ctx context.Context, call AgentToolCall) (AgentToolResult, error) {
 				var result AgentToolResult
 				err := peer.Call(ctx, "tools", &result, call)
+				if err != nil && result.Content == "" {
+					result.Content = err.Error()
+				}
 				return result, err
 			}
 		}
@@ -351,7 +354,7 @@ type SSHBudgetGuard = sshexec.BudgetGuard
 // before crossing SSH. Configuration and secrets are sent only over stdin.
 func ResolveSSHWorkflow(ctx context.Context, workflow config.Workflow) (config.Workflow, error) {
 	cfg := &workflow.Config
-	token, err := workergithub.ResolveSecret(ctx, cfg.Worker.GitHubToken, os.Getenv, workergithub.DefaultToken, workergithub.TokenResolutionOptions{Timeout: time.Duration(cfg.Worker.GitHubTokenResolutionTimeoutMS) * time.Millisecond, MaxAttempts: workergithub.TokenResolutionDefaultAttempts, RetryBackoff: workergithub.TokenResolutionDefaultRetryDelay})
+	token, err := workergithub.ResolveSecret(ctx, cfg.Worker.GitHubToken, os.Getenv, workergithub.DefaultToken, workergithub.TokenResolutionOptions{})
 	if err != nil {
 		return config.Workflow{}, err
 	}
@@ -380,7 +383,9 @@ func (r *Runner) SSHCallbackHandler(request RunRequest) func(context.Context, st
 	_, _, checker, estimator := r.runtimeSnapshot()
 	forward := request.OnUsageUpdate
 	request.OnUsageUpdate = func(update UsageUpdate) error {
-		r.providerUsage.Observe(update.RuntimeIdentity.BackendID, update.RateLimits)
+		if update.RateLimits != nil {
+			r.providerUsage.ObserveUpdateForIdentity(update.RuntimeIdentity.BackendID, update.ProviderIdentity, AgentUpdate{RateLimits: update.RateLimits})
+		}
 		if forward == nil {
 			return nil
 		}

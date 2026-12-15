@@ -2,6 +2,7 @@ package runnerupdate
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -85,12 +86,12 @@ func offerAllowedForTarget(ctx context.Context, r tenantstore.Reader, request *r
 	return true, nil
 }
 
-func automaticOfferRetained(state runnerstore.UpdateState, receipt *runnerauth.UpdateReceipt, target string) bool {
-	if state.Desired == nil || !state.Desired.FollowHub {
+func automaticOfferRetained(state runnerstore.UpdateState, receipt *runnerauth.UpdateReceipt, lifecycle *runnerstore.LifecycleRecord, running runnerauth.BuildEvidence, target string) bool {
+	if !state.DesiredAutomatic || state.Desired == nil {
 		return false
 	}
 	comparison, err := update.CompareVersions(state.Desired.Version, target)
-	return err == nil && comparison < 0 && !superseded(*state.Desired, receipt, target)
+	return err == nil && comparison < 0 && !superseded(*state.Desired, receipt, lifecycle, running, target)
 }
 
 func ApplyAvailableRouting(ctx context.Context, reader tenantstore.Reader, runner *runnerauth.Runner, state runnerstore.UpdateState, urgent runnerstore.UrgentUpdate, version, hubVersion string) error {
@@ -107,11 +108,24 @@ func ApplyAvailableRouting(ctx context.Context, reader tenantstore.Reader, runne
 		return err
 	}
 	var receipt *runnerauth.UpdateReceipt
+	var running runnerauth.BuildEvidence
 	if runner.Update != nil {
 		receipt = runner.Update.Receipt
+		running = runner.Update.Running
 	}
-	if !allowed || state.AutomaticOfferIsObsolete(target) && !automaticOfferRetained(state, receipt, target) {
+	if !allowed {
 		runner.UpdateRequest = nil
+	} else if state.AutomaticOfferIsObsolete(target) {
+		var lifecycle *runnerstore.LifecycleRecord
+		if owner, ok := reader.(runnerstore.LifecycleReader); ok {
+			lifecycle, err = owner.RunnerLifecycleRecord(ctx, runner.RunnerID)
+			if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+				return err
+			}
+		}
+		if !automaticOfferRetained(state, receipt, lifecycle, running, target) {
+			runner.UpdateRequest = nil
+		}
 	}
 	allowed, err = offerAllowedForTarget(ctx, reader, urgent.Request, target, held)
 	if err != nil {

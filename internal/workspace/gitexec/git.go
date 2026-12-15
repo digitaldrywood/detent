@@ -38,6 +38,95 @@ func (e *CommandError) Unwrap() error {
 	return e.Err
 }
 
+func IsObjectRejection(ctx context.Context, err error, allowExitOne bool) bool {
+	if err == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var exitCode int
+	var output string
+	var cmdErr *CommandError
+	var exitErr *exec.ExitError
+	switch {
+	case errors.As(err, &cmdErr):
+		exitCode = cmdErr.ExitCode
+		output = cmdErr.Output
+	case errors.As(err, &exitErr):
+		exitCode = exitErr.ExitCode()
+		output = string(exitErr.Stderr)
+	default:
+		return false
+	}
+	if exitCode <= 0 {
+		return false
+	}
+	lower := strings.ToLower(output)
+	for _, marker := range []string{
+		"no space left on device",
+		"disk quota exceeded",
+		"permission denied",
+		"insufficient permission",
+		"out of memory",
+		"cannot allocate memory",
+		"malloc failed",
+		"mmap failed",
+		"too many open files",
+		"read-only file system",
+		"input/output error",
+		"resource temporarily unavailable",
+		"unable to create temporary file",
+		"unable to create thread",
+		"broken pipe",
+	} {
+		if strings.Contains(lower, marker) {
+			return false
+		}
+	}
+	if allowExitOne && exitCode == 1 {
+		return true
+	}
+	for _, marker := range []string{
+		"error in ",
+		"fsck",
+		"pack is corrupted",
+		"premature end of pack",
+		"not a git pack",
+		"corrupt",
+		"truncated",
+		"unresolved delta",
+		"unknown object type",
+		"inflate returned",
+		"checksum",
+		"mismatch",
+		"bad object",
+		"bad delta",
+		"bad tree",
+		"bad commit",
+		"bad tag",
+		"bad blob",
+		"not a valid object name",
+		"ambiguous argument",
+		"needed a single revision",
+		"invalid object",
+		"unknown revision",
+		"not something we can merge",
+		"unrelated histories",
+		"failed to unpack tree",
+		"unable to read tree",
+		"could not get object info",
+		"not a commit",
+		"not a tree",
+		"non-monotonic",
+		"empty pack",
+		"delta base",
+		"object size",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func Run(ctx context.Context, dir string, args ...string) (string, error) {
 	return WithEnv(ctx, dir, nil, args...)
 }

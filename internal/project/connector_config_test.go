@@ -2,6 +2,7 @@ package project
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -155,6 +156,112 @@ func TestWorkflowConfigWithProjectPathsResolvesGitWorkspaces(t *testing.T) {
 				if err != nil || actual.ID != approved.ID {
 					t.Fatalf("runner workdir changed policy: %+v, %v", actual, err)
 				}
+			}
+		})
+	}
+}
+
+func TestWorkflowConfigWithProjectPathsOverridesForeignManagedPaths(t *testing.T) {
+	t.Parallel()
+
+	managedRoot := t.TempDir()
+	workdir := filepath.Join(managedRoot, "prj_alpha")
+	if err := os.MkdirAll(filepath.Join(workdir, "subdir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	symlinkEscape := filepath.Join(workdir, "escape_link")
+	if err := os.Symlink(outside, symlinkEscape); err != nil {
+		t.Fatal(err)
+	}
+	defaultRoot := filepath.Join(workdir, ".detent", "workspaces")
+
+	for _, tt := range []struct {
+		name           string
+		managedRoot    string
+		root           string
+		sourceRoot     string
+		wantRoot       string
+		wantSourceRoot string
+	}{
+		{
+			name:           "foreign absolute paths overridden",
+			managedRoot:    managedRoot,
+			root:           "/Users/other-user/code/workspaces",
+			sourceRoot:     "/Users/other-user/code/repo",
+			wantRoot:       defaultRoot,
+			wantSourceRoot: workdir,
+		},
+		{
+			name:           "tilde paths overridden",
+			managedRoot:    managedRoot,
+			root:           "~/code/workspaces",
+			sourceRoot:     "~/code/repo",
+			wantRoot:       defaultRoot,
+			wantSourceRoot: workdir,
+		},
+		{
+			name:           "relative escape overridden",
+			managedRoot:    managedRoot,
+			root:           "../../outside/workspaces",
+			sourceRoot:     "../sibling-repo",
+			wantRoot:       defaultRoot,
+			wantSourceRoot: workdir,
+		},
+		{
+			name:           "sibling checkout under managed root overridden",
+			managedRoot:    managedRoot,
+			root:           filepath.Join(managedRoot, "prj_beta", ".detent", "workspaces"),
+			sourceRoot:     filepath.Join(managedRoot, "prj_beta"),
+			wantRoot:       defaultRoot,
+			wantSourceRoot: workdir,
+		},
+		{
+			name:           "symlink escape inside workdir overridden",
+			managedRoot:    managedRoot,
+			root:           "escape_link/workspaces",
+			sourceRoot:     "escape_link",
+			wantRoot:       defaultRoot,
+			wantSourceRoot: workdir,
+		},
+		{
+			name:           "relative paths inside workdir preserved",
+			managedRoot:    managedRoot,
+			root:           ".detent/custom-workspaces",
+			sourceRoot:     "subdir",
+			wantRoot:       filepath.Join(workdir, ".detent", "custom-workspaces"),
+			wantSourceRoot: filepath.Join(workdir, "subdir"),
+		},
+		{
+			name:           "absolute paths inside workdir preserved",
+			managedRoot:    managedRoot,
+			root:           defaultRoot,
+			sourceRoot:     filepath.Join(workdir, "subdir"),
+			wantRoot:       defaultRoot,
+			wantSourceRoot: filepath.Join(workdir, "subdir"),
+		},
+		{
+			name:           "unmanaged standalone runner keeps absolute paths",
+			managedRoot:    "",
+			root:           "/Users/other-user/code/workspaces",
+			sourceRoot:     "/Users/other-user/code/repo",
+			wantRoot:       "/Users/other-user/code/workspaces",
+			wantSourceRoot: "/Users/other-user/code/repo",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := workflowconfig.Default()
+			cfg.Tracker.Kind = workflowconfig.TrackerHubNative
+			cfg.Workspace.Root = tt.root
+			cfg.Workspace.SourceRoot = tt.sourceRoot
+
+			got := workflowConfigWithProjectIdentity(globalconfig.Project{
+				Workdir:              workdir,
+				ManagedWorkspaceRoot: tt.managedRoot,
+			}, cfg)
+			if got.Workspace.Root != tt.wantRoot || got.Workspace.SourceRoot != tt.wantSourceRoot {
+				t.Fatalf("workspace paths = (%q, %q), want (%q, %q)", got.Workspace.Root, got.Workspace.SourceRoot, tt.wantRoot, tt.wantSourceRoot)
 			}
 		})
 	}

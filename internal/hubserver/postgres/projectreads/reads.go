@@ -16,9 +16,10 @@ import (
 )
 
 type projectWorkflow struct {
-	project  pgquery.Project
-	settings pgquery.ProjectSetting
-	states   []tracker.NativeState
+	project                pgquery.Project
+	settings               pgquery.ProjectSetting
+	pauseExitIssueTerminal bool
+	states                 []tracker.NativeState
 }
 
 type workflowKey struct {
@@ -93,7 +94,7 @@ func (r *Reader) Record(ctx context.Context, q *pgquery.Queries, org tracker.Org
 	for i := range states {
 		states[i].Transitions = slices.Clone(states[i].Transitions)
 	}
-	return projectstore.Record{Core: Core(record.project), Settings: projectSettings(record.settings), States: states}, nil
+	return projectstore.Record{Core: Core(record.project), Settings: projectSettings(record.settings, record.pauseExitIssueTerminal), States: states}, nil
 }
 
 func (r *Reader) readWorkflow(ctx context.Context, q *pgquery.Queries, org tracker.OrganizationID, id tracker.ProjectID) (projectWorkflow, error) {
@@ -105,7 +106,7 @@ func (r *Reader) readWorkflow(ctx context.Context, q *pgquery.Queries, org track
 				return projectWorkflow{}, pgcore.MapError(ctx, err)
 			}
 			if meta.ProjectSetting.Revision == known.revision && meta.Project.ContentSettingsRevision == known.contentRevision {
-				return projectWorkflow{project: meta.Project, settings: meta.ProjectSetting, states: known.states}, nil
+				return projectWorkflow{project: meta.Project, settings: meta.ProjectSetting, pauseExitIssueTerminal: meta.PauseExitIssueTerminal, states: known.states}, nil
 			}
 		}
 	}
@@ -130,33 +131,44 @@ func (r *Reader) readWorkflow(ctx context.Context, q *pgquery.Queries, org track
 			states[pos].Transitions = append(states[pos].Transitions, row.TransitionTargets[i])
 		}
 	}
-	record := projectWorkflow{project: row.Project, settings: row.ProjectSetting, states: states}
+	record := projectWorkflow{project: row.Project, settings: row.ProjectSetting, pauseExitIssueTerminal: row.PauseExitIssueTerminal, states: states}
 	if r.readOnly && r.scope != nil {
 		r.scope.remember(key, record)
 	}
 	return record, nil
 }
 
-func projectSettings(row pgquery.ProjectSetting) projectstore.Settings {
-	result := projectstore.Settings{Icon: projecticon.Icon{Kind: row.IconKind, Name: row.IconName, Color: row.IconColor, Emoji: row.IconEmoji, ImageKey: row.IconImageKey, ImageSHA256: row.IconImageSha256}, OrganizationID: row.OrganizationID, ProjectID: row.ProjectID, Revision: row.Revision, Intake: row.Intake, Projection: row.Projection, RepositoryEnabled: row.RepositoryEnabled, Repository: row.Repository, CheckoutRepository: row.CheckoutRepository, AgingEnabled: row.AgingEnabled, DuplicateChallenge: row.DuplicateChallenge, WorkflowKey: row.WorkflowKey, WorkflowSHA256: row.WorkflowSha256, WorkflowBytes: row.WorkflowBytes, WorkflowContentBytes: row.WorkflowContentBytes, RequireVisualAttachments: row.RequireVisualAttachments, ModelRevision: row.ModelRevision, ModelKey: row.ModelKey, ModelSHA256: row.ModelSha256, ModelBytes: row.ModelBytes, ModelContentBytes: row.ModelContentBytes}
+func projectSettings(row pgquery.ProjectSetting, pauseExitIssueTerminal bool) projectstore.Settings {
+	result := projectstore.Settings{Icon: projecticon.Icon{Kind: row.IconKind, Name: row.IconName, Color: row.IconColor, Emoji: row.IconEmoji, ImageKey: row.IconImageKey, ImageSHA256: row.IconImageSha256}, OrganizationID: row.OrganizationID, ProjectID: row.ProjectID, Revision: row.Revision, Intake: row.Intake, Projection: row.Projection, RepositoryEnabled: row.RepositoryEnabled, Repository: row.Repository, CheckoutRepository: row.CheckoutRepository, AgingEnabled: row.AgingEnabled, DuplicateChallenge: row.DuplicateChallenge, WorkflowKey: row.WorkflowKey, WorkflowSHA256: row.WorkflowSha256, WorkflowBytes: row.WorkflowBytes, WorkflowContentBytes: row.WorkflowContentBytes, RequireVisualAttachments: row.RequireVisualAttachments, ModelRevision: row.ModelRevision, ModelKey: row.ModelKey, ModelSHA256: row.ModelSha256, ModelBytes: row.ModelBytes, ModelContentBytes: row.ModelContentBytes, Paused: row.Paused, PauseReason: row.PauseReason, PauseExitIssueTerminal: pauseExitIssueTerminal}
 	if row.ArchiveCompletedAfterDays.Valid {
 		result.ArchiveCompletedAfterDays = new(row.ArchiveCompletedAfterDays.Int64)
 	}
 	if row.ArchiveCancelledAfterDays.Valid {
 		result.ArchiveCancelledAfterDays = new(row.ArchiveCancelledAfterDays.Int64)
 	}
+	if row.PausedAt != nil {
+		t := row.PausedAt.UTC()
+		result.PausedAt = &t
+	}
+	if row.PauseExitAt != nil {
+		t := row.PauseExitAt.UTC()
+		result.PauseExitAt = &t
+	}
+	if row.PauseExitIssueID != nil {
+		result.PauseExitIssueID = tracker.NativeWorkItemID(*row.PauseExitIssueID)
+	}
 	return result
 }
 
 func (r *Reader) Metadata(ctx context.Context, q *pgquery.Queries, org tracker.OrganizationID, id tracker.ProjectID) (projectstore.Metadata, error) {
 	if known, ok := r.snapshot[id]; ok {
-		return projectstore.Metadata{Core: Core(known.project), Settings: projectSettings(known.settings)}, nil
+		return projectstore.Metadata{Core: Core(known.project), Settings: projectSettings(known.settings, known.pauseExitIssueTerminal)}, nil
 	}
 	row, err := q.BoundProjectMetadata(ctx, pgquery.BoundProjectMetadataParams{OrganizationID: org, ID: id})
 	if err != nil {
 		return projectstore.Metadata{}, pgcore.MapError(ctx, err)
 	}
-	return projectstore.Metadata{Core: Core(row.Project), Settings: projectSettings(row.ProjectSetting)}, nil
+	return projectstore.Metadata{Core: Core(row.Project), Settings: projectSettings(row.ProjectSetting, row.PauseExitIssueTerminal)}, nil
 }
 
 func (r *Reader) Version(ctx context.Context, q *pgquery.Queries, org tracker.OrganizationID, id tracker.ProjectID) (projectstore.Version, error) {

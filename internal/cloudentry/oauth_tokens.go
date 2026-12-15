@@ -58,17 +58,17 @@ func (s *Service) issueOAuthToken(ctx context.Context, client, grant, hash, reso
 	if err != nil {
 		return oauth.TokenResponse{}, err
 	}
-	organization, err := s.readyOrganization(ctx, key.Organizations[0].OrganizationID)
+	organization, err := s.readyOrganizationFresh(ctx, key.Organizations[0].OrganizationID)
 	if err != nil {
 		return oauth.TokenResponse{}, oauthCredentialError(err)
 	}
 	if _, err := s.keyClaims(ctx, key, organization, "POST", "/internal/v1/keys/catalog", nil); err != nil {
 		return oauth.TokenResponse{}, oauthCredentialError(err)
 	}
-	var runnerScope, runnerName string
+	var runnerScope, runnerName, runnerIsolationTier string
 	var runnerProjects []string
 	if resource == s.config.PublicURL+"/cli" {
-		if err := s.auth.store.reader.QueryRowContext(ctx, `SELECT runner_scope,runner_project_ids,COALESCE(runner_name,'') FROM platform.oauth_grants WHERE organization_id=$1 AND id=$2`, organization.ID, grant).Scan(&runnerScope, &runnerProjects, &runnerName); err != nil {
+		if err := s.auth.store.reader.QueryRowContext(ctx, `SELECT runner_scope,runner_project_ids,COALESCE(runner_name,''),runner_isolation_tier FROM platform.oauth_grants WHERE organization_id=$1 AND id=$2`, organization.ID, grant).Scan(&runnerScope, &runnerProjects, &runnerName, &runnerIsolationTier); err != nil {
 			return oauth.TokenResponse{}, err
 		}
 	}
@@ -98,17 +98,18 @@ func (s *Service) issueOAuthToken(ctx context.Context, client, grant, hash, reso
 		return oauth.TokenResponse{}, entryAuthError(err)
 	}
 	return oauth.TokenResponse{
-		AccessToken:      access,
-		TokenType:        "Bearer",
-		ExpiresIn:        int(oauth.AccessLifetime / time.Second),
-		RefreshToken:     refresh,
-		Scope:            s.oauthScopeForResource(resource),
-		OrganizationID:   organization.ID,
-		OrganizationName: organization.Name,
-		OrganizationURL:  s.config.PublicURL + "/organizations/" + organization.ID,
-		RunnerScope:      runnerScope,
-		RunnerName:       runnerName,
-		RunnerProjectIDs: runnerProjects,
+		AccessToken:         access,
+		TokenType:           "Bearer",
+		ExpiresIn:           int(oauth.AccessLifetime / time.Second),
+		RefreshToken:        refresh,
+		Scope:               s.oauthScopeForResource(resource),
+		OrganizationID:      organization.ID,
+		OrganizationName:    organization.Name,
+		OrganizationURL:     s.config.PublicURL + "/organizations/" + organization.ID,
+		RunnerScope:         runnerScope,
+		RunnerName:          runnerName,
+		RunnerProjectIDs:    runnerProjects,
+		RunnerIsolationTier: runnerIsolationTier,
 	}, nil
 }
 
@@ -150,7 +151,7 @@ func (s *Service) oauthKey(ctx context.Context, column, value string, requireAcc
 	k.OAuth = true
 	k.AccessContext = "selected"
 	k.Organizations = []keyOrganization{{OrganizationID: organization, ProjectContext: apikey.ProjectContext{Access: "all"}}}
-	org, err := s.readyOrganization(ctx, organization)
+	org, err := s.readyOrganizationFresh(ctx, organization)
 	if err != nil {
 		return k, oauthCredentialError(err)
 	}

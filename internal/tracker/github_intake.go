@@ -79,11 +79,17 @@ type LinkedIssueSource struct {
 }
 
 type GitHubIssueSnapshot struct {
-	URL        string               `json:"url"`
-	Title      string               `json:"title"`
-	Body       string               `json:"body"`
-	Provenance Provenance           `json:"provenance"`
-	Comments   []GitHubIssueComment `json:"comments"`
+	URL                     string               `json:"url"`
+	Title                   string               `json:"title"`
+	Body                    string               `json:"body"`
+	State                   string               `json:"state,omitempty"`
+	Labels                  []string             `json:"labels,omitempty"`
+	Provenance              Provenance           `json:"provenance"`
+	Comments                []GitHubIssueComment `json:"comments"`
+	AuthorUnavailable       bool                 `json:"author_unavailable,omitempty"`
+	SourceAuthenticated     bool                 `json:"-"`
+	AuthenticatedAuthor     string               `json:"-"`
+	AuthenticatedAddedLabel string               `json:"-"`
 }
 
 type GitHubIssueComment struct {

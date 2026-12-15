@@ -99,7 +99,7 @@ global:
 	cfg.Workspace.Root = filepath.Join(t.TempDir(), "workspaces")
 	cfg.Hooks.AfterRun = "printf 'project\\n' >> " + runnerShellQuote(trace)
 
-	backend, err := buildWorkspaceBackendWithCurrentContext(t.Context(), cfg, source, nil, nil, workspace.CommitIdentity{}, parsed.Hooks)
+	backend, err := buildWorkspaceBackendWithCurrentContext(t.Context(), cfg, source, "", nil, nil, workspace.CommitIdentity{}, parsed.Hooks)
 	if err != nil {
 		t.Fatalf("buildWorkspaceBackendWithCurrentContext() error = %v", err)
 	}

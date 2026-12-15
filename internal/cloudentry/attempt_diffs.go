@@ -190,7 +190,7 @@ func (s *Service) uploadAttemptDiff(c echo.Context, organization Organization, c
 		unlock := s.attachmentLocks.lockNamespace(organization.ID, attachmentNamespaceDiffs, false)
 		defer unlock()
 		if s.registry != nil {
-			current, err := s.readyOrganization(ctx, organization.ID)
+			current, err := s.readyOrganizationFresh(ctx, organization.ID)
 			if err != nil || current.Generation != organization.Generation {
 				return ErrOrganizationConflict
 			}

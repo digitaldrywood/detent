@@ -27,6 +27,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubclient"
 	hubapi "github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/runtimeevidence"
 	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/attachmentstore"
@@ -211,6 +212,11 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 		{"security audit reconciliation without a provider session", func(_ *tracker.ReviewChange) {}, http.StatusOK, "reviewed", nil},
 		{"security audit reconciliation reuses implementing session", func(r *tracker.ReviewChange) { r.SecurityAudit.Run.ID = 41; r.SecurityAudit.SessionID = 41 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
 		{"security audit landing pass", landingAudit, http.StatusOK, "reviewed", nil},
+		{"security audit landing after audit and finalizing phases", landingAudit, http.StatusOK, "reviewed", nil},
+		{"security audit landing on retained code lease after merge phase", landingAudit, http.StatusOK, "reviewed", nil},
+		{"security audit landing on retained code lease after full phase history", landingAudit, http.StatusOK, "reviewed", nil},
+		{"security audit landing on retained code lease after evicted merge phase", landingAudit, http.StatusOK, "reviewed", nil},
+		{"security audit landing rejects code finalizing without merge phase", landingAudit, http.StatusUnprocessableEntity, "reviewed", nil},
 		{"security audit landing incorporated unverified proof", func(r *tracker.ReviewChange) {
 			r.SecurityAudit.Landing = true
 			r.SecurityAudit.VersionID = r.ExpectedVersionID
@@ -552,23 +558,116 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 					source.IdempotencyKey = "source-audit"
 					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/versions/"+version.ID+"/reviews", worker, source), http.StatusOK)
 				}
-				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", worker, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "completed"}), http.StatusNoContent)
-				if test.name == "security audit landing after configuration change" {
-					previousID := descriptor.ID
-					descriptor.SourceDigest = policy.Digest([]byte("updated configuration"))
-					descriptor = descriptor.WithID()
-					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPut, f.base+"/policy", testHubAdminToken, policy.Change{ExpectedID: previousID, Policy: descriptor}), http.StatusOK)
+				if test.name == "security audit landing on retained code lease after merge phase" || test.name == "security audit landing on retained code lease after full phase history" || test.name == "security audit landing on retained code lease after evicted merge phase" || test.name == "security audit landing rejects code finalizing without merge phase" {
+					now := f.service.config.Clock().UTC()
+					seq := event.Data.Sequence + 1
+					var runtime *tracker.NativeRuntimeObservation
+					postObserved := func(key string) {
+						obs := event
+						obs.Type = "run.observed"
+						obs.IdempotencyKey = key
+						obs.Data.Sequence = seq
+						obsCopy := *runtime
+						obsCopy.Phases = append([]tracker.NativePhase(nil), runtime.Phases...)
+						obs.Data.Runtime = &obsCopy
+						requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/events", worker, obs), http.StatusOK)
+						event = obs
+						seq++
+					}
+					switch test.name {
+					case "security audit landing on retained code lease after full phase history":
+						start := now.Add(-4 * time.Minute)
+						for i := range 128 {
+							phase := "implementation"
+							if i%2 == 1 {
+								phase = "waiting_cache_consumers"
+							}
+							merged := runtimeevidence.Merge(runtime, tracker.NativeRuntimeObservation{Phase: phase, HeartbeatAt: start})
+							runtime = &merged
+							start = start.Add(time.Second)
+						}
+						merged := runtimeevidence.Merge(runtime, tracker.NativeRuntimeObservation{Phase: "merging", HeartbeatAt: now.Add(-time.Minute)})
+						runtime = &merged
+					case "security audit landing on retained code lease after evicted merge phase":
+						start := now.Add(-4 * time.Minute)
+						for _, phase := range []string{"implementation", "merging"} {
+							merged := runtimeevidence.Merge(runtime, tracker.NativeRuntimeObservation{Phase: phase, HeartbeatAt: start})
+							runtime = &merged
+							start = start.Add(time.Second)
+						}
+						postObserved("retained-landing-merging")
+						for i := range 128 {
+							phase := "security_audit"
+							if i%2 == 1 {
+								phase = "finalizing"
+							}
+							merged := runtimeevidence.Merge(runtime, tracker.NativeRuntimeObservation{Phase: phase, HeartbeatAt: start})
+							runtime = &merged
+							start = start.Add(time.Second)
+						}
+						if len(runtime.Phases) != 128 || runtime.PhasesDropped == 0 {
+							t.Fatalf("evicted merge history: len=%d dropped=%d", len(runtime.Phases), runtime.PhasesDropped)
+						}
+						for _, phase := range runtime.Phases {
+							if phase.Name == "merging" {
+								t.Fatalf("expected merging phase to be evicted from recent history: %+v", runtime.Phases)
+							}
+						}
+						postObserved("retained-landing-evicted")
+					default:
+						phases := []tracker.NativePhase{{Name: "implementation", StartedAt: now.Add(-3 * time.Minute), FinishedAt: now.Add(-2 * time.Minute)}}
+						if test.name == "security audit landing on retained code lease after merge phase" {
+							phases = append(phases, tracker.NativePhase{Name: "merging", StartedAt: now.Add(-2 * time.Minute), FinishedAt: now.Add(-time.Minute)})
+						}
+						runtime = &tracker.NativeRuntimeObservation{Phase: phases[len(phases)-1].Name, HeartbeatAt: now.Add(-time.Minute), Phases: phases}
+					}
+					if test.name != "security audit landing on retained code lease after evicted merge phase" {
+						for _, phase := range []string{"security_audit", "finalizing"} {
+							merged := runtimeevidence.Merge(runtime, tracker.NativeRuntimeObservation{Phase: phase, HeartbeatAt: now})
+							runtime = &merged
+							postObserved("retained-landing-" + phase)
+							now = now.Add(time.Second)
+						}
+					}
+				} else {
+					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", worker, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "completed"}), http.StatusNoContent)
+					if test.name == "security audit landing after configuration change" {
+						previousID := descriptor.ID
+						descriptor.SourceDigest = policy.Digest([]byte("updated configuration"))
+						descriptor = descriptor.WithID()
+						requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPut, f.base+"/policy", testHubAdminToken, policy.Change{ExpectedID: previousID, Policy: descriptor}), http.StatusOK)
+					}
+					lease = claimNativeAttempt(t, f, worker, "machine", "merge-session", issue.WorkItemID, descriptor.ID)
+					merge := nativeStartedEvent(lease)
+					merge.IdempotencyKey = "merge-start"
+					merge.Data.Identity.Role = "merge"
+					now := f.service.config.Clock().UTC()
+					if test.name == "security audit landing after audit and finalizing phases" {
+						merge.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "merging", HeartbeatAt: now, Phases: []tracker.NativePhase{{Name: "merging", StartedAt: now}}}
+					} else if test.name != "security audit landing requires merge phase" {
+						merge.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "merging"}
+					}
+					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/events", worker, merge), http.StatusOK)
+					event = merge
+					if test.name == "security audit landing after audit and finalizing phases" {
+						phases := []tracker.NativePhase{{Name: "merging", StartedAt: now}}
+						seq := merge.Data.Sequence + 1
+						for _, phase := range []string{"security_audit", "finalizing"} {
+							now = now.Add(time.Second)
+							phases[len(phases)-1].FinishedAt = now
+							phases = append(phases, tracker.NativePhase{Name: phase, StartedAt: now})
+							obs := merge
+							obs.Type = "run.observed"
+							obs.IdempotencyKey = "merge-audit-" + phase
+							obs.Data.Sequence = seq
+							obs.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: phase, HeartbeatAt: now, Phases: append([]tracker.NativePhase(nil), phases...)}
+							requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/events", worker, obs), http.StatusOK)
+							event = obs
+							seq++
+						}
+					}
+					request.LeaseID, request.FencingToken = lease.ID, lease.FencingToken
 				}
-				lease = claimNativeAttempt(t, f, worker, "machine", "merge-session", issue.WorkItemID, descriptor.ID)
-				merge := nativeStartedEvent(lease)
-				merge.IdempotencyKey = "merge-start"
-				merge.Data.Identity.Role = "merge"
-				if test.name != "security audit landing requires merge phase" {
-					merge.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "merging"}
-				}
-				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/events", worker, merge), http.StatusOK)
-				event = merge
-				request.LeaseID, request.FencingToken = lease.ID, lease.FencingToken
 			}
 			if strings.HasPrefix(test.name, "security audit reconciliation") || strings.HasPrefix(test.name, "validator reconciliation") || recoveredSource {
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", worker, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "completed"}), http.StatusNoContent)
@@ -1088,20 +1187,21 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 				}
 			}
 			auditRejectionField := map[string]string{
-				"security audit missing run":                                "run.id",
-				"security audit missing session":                            "session_id",
-				"security audit foreign issue":                              "run.issue_id",
-				"security audit foreign session":                            "session_id",
-				"security audit missing invocation":                         "run.invocation_id",
-				"security audit stale base":                                 "base_sha",
-				"security audit stale head":                                 "head_sha",
-				"security audit old reviewer":                               "run.reviewer_version",
-				"security audit backend failure":                            "run.exit_status",
-				"security audit implementing session":                       "execution_session",
-				"security audit reconciliation reuses implementing session": "execution_session",
-				"security audit landing stale version":                      "version_id",
-				"security audit landing requires reviewed candidate":        "version_id",
-				"security audit landing requires merge phase":               "execution_session",
+				"security audit missing run":                                         "run.id",
+				"security audit missing session":                                     "session_id",
+				"security audit foreign issue":                                       "run.issue_id",
+				"security audit foreign session":                                     "session_id",
+				"security audit missing invocation":                                  "run.invocation_id",
+				"security audit stale base":                                          "base_sha",
+				"security audit stale head":                                          "head_sha",
+				"security audit old reviewer":                                        "run.reviewer_version",
+				"security audit backend failure":                                     "run.exit_status",
+				"security audit implementing session":                                "execution_session",
+				"security audit reconciliation reuses implementing session":          "execution_session",
+				"security audit landing stale version":                               "version_id",
+				"security audit landing requires reviewed candidate":                 "version_id",
+				"security audit landing requires merge phase":                        "execution_session",
+				"security audit landing rejects code finalizing without merge phase": "execution_session",
 			}[test.name]
 			if auditRejectionField != "" {
 				failure := hubclient.APIError{Status: response.Code}

@@ -25,6 +25,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/issueorigin"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/runner"
@@ -474,6 +475,7 @@ func TestNativeProgressRequestReplayAndFencing(t *testing.T) {
 			claim()
 			var olderRepair tracker.NativeWorkItemID
 			if test.cleanupReplay != "" {
+				f.service.config.PlatformDefectProject = &PlatformDefectProject{OrganizationID: scope.Organization, ProjectID: scope.Project}
 				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 					project, err := w.ProjectRecord(t.Context(), scope.Project)
 					if err != nil {
@@ -490,8 +492,8 @@ func TestNativeProgressRequestReplayAndFencing(t *testing.T) {
 				actor.Kind, actor.Agent = "machine", "progress-check"
 				incidentScope.SourceActor = &actor
 				raw, err := f.service.CreateNativeIssueCommand(t.Context(), incidentScope, tracker.CreateIssue{
-					Mutation: tracker.Mutation{IdempotencyKey: "legacy-incident"}, Title: "Backend protocol unavailable", Body: issueContractTestSections, State: "Backlog",
-					Provenance: &tracker.Provenance{Provider: "progress-check", ExternalID: defectKey},
+					Mutation: tracker.Mutation{IdempotencyKey: "legacy-incident"}, Title: "Backend protocol unavailable", Body: issueorigin.Stamp(issueContractTestSections, issueorigin.Origin{Kind: "worker", Instance: "progress-check", Source: "legacy-incident", Fingerprint: issueorigin.Fingerprint("progress-check:platform:implement:protocol")}), State: "Backlog",
+					Provenance: &tracker.Provenance{Provider: "progress-check", ExternalID: "platform:implement:protocol"},
 				})
 				if err != nil {
 					t.Fatal(err)
@@ -1070,6 +1072,7 @@ func TestNativeProgressRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 	t.Parallel()
 	t.Run("fenced pre-start refusals across claims publish one diagnosis and ignore duplicates and ordinary cancellation", func(t *testing.T) {
 		f := newDispatchGuardFixtureWithAdmin(t, postgresStartupTemplate.Database(t))
+		f.service.config.PlatformDefectProject = &PlatformDefectProject{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID}
 		scope := analyticsTestScope(t, f.nativeFixture)
 		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 			project, err := w.ProjectRecord(t.Context(), scope.Project)
@@ -1179,7 +1182,7 @@ func TestNativeProgressRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 		if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM native_comments WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND provenance_provider='progress-check'", f.project.OrganizationID, f.project.ID, f.issue.WorkItemID).Scan(&commentCount); err != nil {
 			t.Fatal(err)
 		}
-		if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2 AND native_source_key='progress-check:pre-start-reservation-refusal'", f.project.OrganizationID, f.project.ID).Scan(&defectCount); err != nil {
+		if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2 AND provenance_provider='progress-check'", f.project.OrganizationID, f.project.ID).Scan(&defectCount); err != nil {
 			t.Fatal(err)
 		}
 		if commentCount != 1 || defectCount != 1 {
@@ -1193,6 +1196,7 @@ func TestNativeProgressRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 
 	t.Run("zero-attempt fenced reservation refusals publish one diagnosis and ignore replayed receipt or ordinary release", func(t *testing.T) {
 		f := newDispatchGuardFixtureWithAdmin(t, postgresStartupTemplate.Database(t))
+		f.service.config.PlatformDefectProject = &PlatformDefectProject{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID}
 		scope := analyticsTestScope(t, f.nativeFixture)
 		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 			project, err := w.ProjectRecord(t.Context(), scope.Project)
@@ -1310,7 +1314,7 @@ func TestNativeProgressRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 		if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM native_comments WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND provenance_provider='progress-check'", f.project.OrganizationID, f.project.ID, f.issue.WorkItemID).Scan(&commentCount); err != nil {
 			t.Fatal(err)
 		}
-		if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2 AND native_source_key='progress-check:zero-attempt-reservation-refusal'", f.project.OrganizationID, f.project.ID).Scan(&defectCount); err != nil {
+		if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2 AND provenance_provider='progress-check'", f.project.OrganizationID, f.project.ID).Scan(&defectCount); err != nil {
 			t.Fatal(err)
 		}
 		if commentCount != 1 || defectCount != 1 {

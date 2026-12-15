@@ -1239,6 +1239,7 @@ func assertRunnerConsentRetries(t *testing.T, f entryfixture.Fixture, b *harness
 	t.Helper()
 	form := url.Values{"csrf": {harness.CSRF(t, page.Body)}, "organization": {"org_alpha"}, "decision": {"allow"}}
 	form.Set("runner_scope", "projects")
+	form.Set(oauth.RunnerIsolationTierParameter, "sandbox")
 	form.Set("project", project)
 	for _, invalid := range []string{" ", strings.Repeat("é", 101), "Build\thost"} {
 		form.Set("runner_name", invalid)
@@ -1425,7 +1426,7 @@ func TestOAuthCLIRunnerScope(t *testing.T) {
 
 	prefill := strings.Repeat("é", 100)
 	client := registerRunnerNameClient(t, b, "Detent CLI (build-box)", prefill)
-	begin := func(state string, editable bool) string {
+	begin := func(state string, editable bool, isolationTier, isolationNote string) string {
 		t.Helper()
 		query := harness.OAuthQuery(client)
 		query.Set("state", state)
@@ -1434,6 +1435,12 @@ func TestOAuthCLIRunnerScope(t *testing.T) {
 		query.Set("runner_scope", "choose")
 		if editable {
 			query.Set("runner_name_edit", "true")
+		}
+		if isolationTier != "" {
+			query.Set(oauth.RunnerIsolationTierParameter, isolationTier)
+		}
+		if isolationNote != "" {
+			query.Set(oauth.RunnerIsolationNoteParameter, isolationNote)
 		}
 		resp := b.Do(http.MethodGet, "/oauth/authorize?"+query.Encode(), nil, nil)
 		if resp.StatusCode != http.StatusSeeOther {
@@ -1479,25 +1486,54 @@ func TestOAuthCLIRunnerScope(t *testing.T) {
 		if got := callback.Query().Get("runner_name"); got != wantName {
 			t.Errorf("callback runner name = %q, want %q", got, wantName)
 		}
-		token := exchange(url.Values{"grant_type": {"authorization_code"}, "code": {callback.Query().Get("code")}, "redirect_uri": {client.RedirectURIs[0]}, "code_verifier": {harness.OAuthVerifier}, "scope": {oauth.ScopeCLI}})
-		if token.RunnerScope != callback.Query().Get("runner_scope") || token.RunnerName != wantName {
-			t.Fatalf("callback scope=%q, token scope=%q and name=%q", callback.Query().Get("runner_scope"), token.RunnerScope, token.RunnerName)
+		wantTier := form.Get(oauth.RunnerIsolationTierParameter)
+		if got := callback.Query().Get(oauth.RunnerIsolationTierParameter); got != wantTier {
+			t.Errorf("callback runner isolation tier = %q, want %q", got, wantTier)
 		}
-		var name string
-		err = f.DB.QueryRowContext(t.Context(), `SELECT COALESCE(g.runner_name,'') FROM platform.oauth_grants g
+		token := exchange(url.Values{"grant_type": {"authorization_code"}, "code": {callback.Query().Get("code")}, "redirect_uri": {client.RedirectURIs[0]}, "code_verifier": {harness.OAuthVerifier}, "scope": {oauth.ScopeCLI}})
+		if token.RunnerScope != callback.Query().Get("runner_scope") || token.RunnerName != wantName || token.RunnerIsolationTier != wantTier {
+			t.Fatalf("callback scope=%q, token scope=%q name=%q tier=%q", callback.Query().Get("runner_scope"), token.RunnerScope, token.RunnerName, token.RunnerIsolationTier)
+		}
+		var name, tier string
+		err = f.DB.QueryRowContext(t.Context(), `SELECT COALESCE(g.runner_name,''),g.runner_isolation_tier FROM platform.oauth_grants g
 			JOIN platform.oauth_refresh_tokens a ON a.grant_id=g.id AND a.organization_id=g.organization_id
-			WHERE a.token_hash=$1`, apikey.HashToken(token.RefreshToken)).Scan(&name)
-		if err != nil || name != wantName {
-			t.Errorf("stored runner name = %q, want %q, err=%v", name, wantName, err)
+			WHERE a.token_hash=$1`, apikey.HashToken(token.RefreshToken)).Scan(&name, &tier)
+		if err != nil || name != wantName || tier != wantTier {
+			t.Errorf("stored runner name=%q tier=%q, want name=%q tier=%q, err=%v", name, tier, wantName, wantTier, err)
 		}
 		return token
 	}
 
-	legacyPath := begin("state-legacy", false)
+	for name, tc := range map[string]struct {
+		query      url.Values
+		wantStatus int
+	}{
+		"invalid isolation tier":    {url.Values{"runner_scope": {"choose"}, oauth.RunnerIsolationTierParameter: {"root"}}, http.StatusBadRequest},
+		"duplicate isolation tier":  {url.Values{"runner_scope": {"choose"}, oauth.RunnerIsolationTierParameter: {"sandbox", "native-trusted"}}, http.StatusNotFound},
+		"tier without runner scope": {url.Values{oauth.RunnerIsolationTierParameter: {"sandbox"}}, http.StatusBadRequest},
+		"invalid isolation note":    {url.Values{"runner_scope": {"choose"}, oauth.RunnerIsolationNoteParameter: {"<script>"}}, http.StatusBadRequest},
+		"note without runner scope": {url.Values{oauth.RunnerIsolationNoteParameter: {oauth.RunnerIsolationNoteAntigravity}}, http.StatusBadRequest},
+	} {
+		query := harness.OAuthQuery(client)
+		query.Set("state", "state-bad-"+name)
+		query.Set("resource", harness.PublicURL+"/cli")
+		query.Set("scope", oauth.ScopeCLI)
+		for k, vals := range tc.query {
+			query[k] = vals
+		}
+		if resp := b.Do(http.MethodGet, "/oauth/authorize?"+query.Encode(), nil, nil); resp.StatusCode != tc.wantStatus {
+			t.Errorf("%s: status=%d body=%s, want %d", name, resp.StatusCode, resp.Body, tc.wantStatus)
+		}
+	}
+
+	legacyPath := begin("state-legacy", false, "", "")
 	legacy := b.Do(http.MethodGet, legacyPath+"?organization=org_alpha", nil, nil)
 	assertRunnerNameConsent(t, legacy, "Detent CLI ("+prefill[:106]+")", false)
+	if strings.Contains(legacy.Body, `name="runner_isolation_tier"`) {
+		t.Errorf("legacy consent unexpectedly rendered runner_isolation_tier selector")
+	}
 	approve(legacyPath, url.Values{"runner_scope": {"organization"}})
-	consentPath := begin("state-projects", true)
+	consentPath := begin("state-projects", true, "sandbox", oauth.RunnerIsolationNoteAntigravity)
 	for _, test := range []struct {
 		name string
 		path string
@@ -1529,34 +1565,54 @@ func TestOAuthCLIRunnerScope(t *testing.T) {
 	betaProject := projectIn(b.Do(http.MethodGet, consentPath+"?organization=org_beta", nil, nil).Body)
 
 	for name, choice := range map[string]url.Values{
-		"no project":                   {"runner_scope": {"projects"}},
-		"another workspace's project":  {"runner_scope": {"projects"}, "project": {betaProject}},
-		"repeated project":             {"runner_scope": {"projects"}, "project": {alphaProject, alphaProject}},
-		"all projects with one ticked": {"runner_scope": {"organization"}, "project": {alphaProject}},
+		"no project":                   {"runner_scope": {"projects"}, "runner_isolation_tier": {"native-trusted"}},
+		"another workspace's project":  {"runner_scope": {"projects"}, "project": {betaProject}, "runner_isolation_tier": {"native-trusted"}},
+		"repeated project":             {"runner_scope": {"projects"}, "project": {alphaProject, alphaProject}, "runner_isolation_tier": {"native-trusted"}},
+		"all projects with one ticked": {"runner_scope": {"organization"}, "project": {alphaProject}, "runner_isolation_tier": {"native-trusted"}},
 	} {
 		choice.Set("csrf", harness.CSRF(t, alpha.Body))
 		choice.Set("organization", "org_alpha")
 		choice.Set("decision", "allow")
 		refused := b.Do(http.MethodPost, consentPath, choice, nil)
 		assertRunnerScopeRechoice(t, refused)
+		if !strings.Contains(refused.Body, `name="runner_isolation_tier" value="native-trusted" checked`) {
+			t.Errorf("%s: consent error lost the selected isolation tier", name)
+		}
 		if slices.Contains(choice["project"], alphaProject) && !strings.Contains(refused.Body, `value="`+alphaProject+`" checked`) {
 			t.Errorf("%s: consent error lost the selected project", name)
 		}
 	}
+	for name, badTier := range map[string][]string{
+		"missing":   nil,
+		"invalid":   {"root"},
+		"duplicate": {"sandbox", "native-trusted"},
+	} {
+		badForm := url.Values{"csrf": {harness.CSRF(t, alpha.Body)}, "organization": {"org_alpha"}, "decision": {"allow"}, "runner_scope": {"projects"}, "project": {alphaProject}}
+		if badTier != nil {
+			badForm[oauth.RunnerIsolationTierParameter] = badTier
+		}
+		if refused := b.Do(http.MethodPost, consentPath, badForm, nil); refused.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s isolation tier: status=%d, want 400", name, refused.StatusCode)
+		}
+	}
 	assertRunnerNameConsent(t, alpha, prefill, true)
+	if !strings.Contains(alpha.Body, "Antigravity (agy) was detected on this computer and requires Full access (native-trusted).") ||
+		!strings.Contains(alpha.Body, `name="runner_isolation_tier" value="sandbox" checked`) {
+		t.Fatalf("alpha consent missing isolation note or default sandbox selection: %s", alpha.Body)
+	}
 	assertRunnerConsentRetries(t, f, b, consentPath, alpha, alphaProject)
-	selected := approve(consentPath, url.Values{"runner_scope": {"projects"}, "project": {alphaProject}, "runner_name": {" Build host "}})
-	if selected.RunnerScope != "projects" || !slices.Equal(selected.RunnerProjectIDs, []string{alphaProject}) {
-		t.Fatalf("selected token scope=%q projects=%v, want only %s", selected.RunnerScope, selected.RunnerProjectIDs, alphaProject)
+	selected := approve(consentPath, url.Values{"runner_scope": {"projects"}, "project": {alphaProject}, "runner_name": {" Build host "}, "runner_isolation_tier": {"native-trusted"}})
+	if selected.RunnerScope != "projects" || !slices.Equal(selected.RunnerProjectIDs, []string{alphaProject}) || selected.RunnerIsolationTier != "native-trusted" {
+		t.Fatalf("selected token scope=%q projects=%v tier=%q, want only %s native-trusted", selected.RunnerScope, selected.RunnerProjectIDs, selected.RunnerIsolationTier, alphaProject)
 	}
 	refreshed := exchange(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {selected.RefreshToken}})
-	if refreshed.RunnerScope != "projects" || !slices.Equal(refreshed.RunnerProjectIDs, []string{alphaProject}) {
-		t.Fatalf("refreshed token scope=%q projects=%v, want only %s", refreshed.RunnerScope, refreshed.RunnerProjectIDs, alphaProject)
+	if refreshed.RunnerScope != "projects" || !slices.Equal(refreshed.RunnerProjectIDs, []string{alphaProject}) || refreshed.RunnerIsolationTier != "native-trusted" {
+		t.Fatalf("refreshed token scope=%q projects=%v tier=%q, want only %s native-trusted", refreshed.RunnerScope, refreshed.RunnerProjectIDs, refreshed.RunnerIsolationTier, alphaProject)
 	}
 
-	everything := approve(begin("state-organization", true), url.Values{"runner_scope": {"organization"}, "runner_name": {"Test host"}})
-	if everything.RunnerScope != "organization" || len(everything.RunnerProjectIDs) != 0 {
-		t.Fatalf("organization token scope=%q projects=%v, want every project", everything.RunnerScope, everything.RunnerProjectIDs)
+	everything := approve(begin("state-organization", true, "sandbox", ""), url.Values{"runner_scope": {"organization"}, "runner_name": {"Test host"}, "runner_isolation_tier": {"sandbox"}})
+	if everything.RunnerScope != "organization" || len(everything.RunnerProjectIDs) != 0 || everything.RunnerIsolationTier != "sandbox" {
+		t.Fatalf("organization token scope=%q projects=%v tier=%q, want every project sandbox", everything.RunnerScope, everything.RunnerProjectIDs, everything.RunnerIsolationTier)
 	}
 
 	for _, test := range []struct {

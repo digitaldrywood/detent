@@ -316,6 +316,104 @@ func TestWarmCheckoutPruneDiskScenarios(t *testing.T) {
 	})
 }
 
+func TestWarmCheckoutRunGitGCBoundary(t *testing.T) {
+	t.Parallel()
+
+	initRepoWithLooseBlob := func(t *testing.T, dir string) (string, string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runGit(t.Context(), dir, nil, "init", "-q"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runGit(t.Context(), dir, nil, "config", "user.name", "Test User"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runGit(t.Context(), dir, nil, "config", "user.email", "test@example.com"); err != nil {
+			t.Fatal(err)
+		}
+		tracked := filepath.Join(dir, "tracked.txt")
+		if err := os.WriteFile(tracked, []byte("tracked\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runGit(t.Context(), dir, nil, "add", "tracked.txt"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runGit(t.Context(), dir, nil, "commit", "-q", "-m", "initial"); err != nil {
+			t.Fatal(err)
+		}
+		scratch := filepath.Join(t.TempDir(), "unreachable.txt")
+		if err := os.WriteFile(scratch, []byte("unreachable-loose-blob\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oid, err := runGit(t.Context(), dir, nil, "hash-object", "-w", scratch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loosePath := filepath.Join(dir, ".git", "objects", oid[:2], oid[2:])
+		if _, err := os.Stat(loosePath); err != nil {
+			t.Fatalf("expected loose object %s to exist before gc: %v", loosePath, err)
+		}
+		return oid, loosePath
+	}
+
+	t.Run("incomplete dot-git inside parent repo does not walk up or mutate parent", func(t *testing.T) {
+		t.Parallel()
+		parentDir := filepath.Join(t.TempDir(), "parent")
+		parentOID, parentLoosePath := initRepoWithLooseBlob(t, parentDir)
+
+		nestedCheckout := filepath.Join(parentDir, "nested", "checkout")
+		if err := os.MkdirAll(filepath.Join(nestedCheckout, ".git", "objects", "pack"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		wc := &WarmCheckout{
+			Dir:          nestedCheckout,
+			MinFreeBytes: 4096,
+			FreeBytes:    func(string) (uint64, error) { return 512, nil },
+		}
+		wc.pruneDisk(t.Context())
+
+		if _, err := os.Stat(parentLoosePath); err != nil {
+			t.Fatalf("expected parent unreachable loose object %s to remain untouched, err=%v", parentLoosePath, err)
+		}
+		if _, err := runGit(t.Context(), parentDir, nil, "cat-file", "-e", parentOID); err != nil {
+			t.Fatalf("expected parent loose object %s to remain readable: %v", parentOID, err)
+		}
+		packEntries, err := os.ReadDir(filepath.Join(parentDir, ".git", "objects", "pack"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(packEntries) != 0 {
+			t.Fatalf("expected parent pack dir to remain empty, found %d entries", len(packEntries))
+		}
+	})
+
+	t.Run("real warm checkout still runs git gc under low disk", func(t *testing.T) {
+		t.Parallel()
+		checkoutDir := filepath.Join(t.TempDir(), "warm")
+		oid, loosePath := initRepoWithLooseBlob(t, checkoutDir)
+
+		wc := &WarmCheckout{
+			Dir:          checkoutDir,
+			MinFreeBytes: 4096,
+			FreeBytes:    func(string) (uint64, error) { return 512, nil },
+		}
+		wc.pruneDisk(t.Context())
+
+		if _, err := os.Stat(loosePath); !os.IsNotExist(err) {
+			t.Fatalf("expected unreachable loose object %s to be pruned by git gc, stat err=%v", loosePath, err)
+		}
+		if _, err := runGit(t.Context(), checkoutDir, nil, "cat-file", "-e", oid); err == nil {
+			t.Fatalf("expected unreachable object %s to be removed by git gc", oid)
+		}
+		if _, err := runGit(t.Context(), checkoutDir, nil, "rev-parse", "HEAD"); err != nil {
+			t.Fatalf("expected warm checkout HEAD to remain valid after git gc: %v", err)
+		}
+	})
+}
+
 func TestClassifyCheckFailureDiskSpace(t *testing.T) {
 	t.Parallel()
 

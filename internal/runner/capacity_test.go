@@ -9,8 +9,11 @@ import (
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/telemetry"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestClassifyAgentCapacityErrorSkipsLocalProviders(t *testing.T) {
@@ -21,9 +24,11 @@ func TestClassifyAgentCapacityErrorSkipsLocalProviders(t *testing.T) {
 		provider  string
 		want      bool
 		errorType backendcapacity.ErrorType
+		kind      string
 	}{
 		{name: "hosted provider outage", provider: "openai", want: true, errorType: backendcapacity.ErrorTypeProviderOutage},
 		{name: "local ollama provider", provider: "local_ollama", errorType: backendcapacity.ErrorTypeProviderOutage},
+		{name: "local ollama startup timeout", provider: "local_ollama", want: true, errorType: backendcapacity.ErrorTypeTransientOverload, kind: backendcapacity.StartupTimeoutKind},
 		{name: "quota response is not a capacity constraint", provider: "openai", errorType: backendcapacity.ErrorTypeUsageLimit},
 	}
 
@@ -32,7 +37,7 @@ func TestClassifyAgentCapacityErrorSkipsLocalProviders(t *testing.T) {
 			t.Parallel()
 
 			err := classifyAgentCapacityError(
-				capacityClassifierBackend{errorType: tt.errorType},
+				capacityClassifierBackend{errorType: tt.errorType, kind: tt.kind},
 				agentselect.RouteSelection{BackendID: "codex"},
 				config.AgentBackend{ID: "codex", Kind: config.AgentBackendCodex, Provider: tt.provider},
 				agentidentity.Identity{},
@@ -108,6 +113,7 @@ func TestClassifyAgentCapacityErrorIgnoresProviderUsage(t *testing.T) {
 
 type capacityClassifierBackend struct {
 	errorType backendcapacity.ErrorType
+	kind      string
 }
 
 func (capacityClassifierBackend) RunTurn(context.Context, AgentTurnRequest, AgentUpdateHandler) (AgentTurnResult, error) {
@@ -115,7 +121,7 @@ func (capacityClassifierBackend) RunTurn(context.Context, AgentTurnRequest, Agen
 }
 
 func (b capacityClassifierBackend) ClassifyCapacityError(error, *telemetry.RateLimits, time.Time) (backendcapacity.Details, bool) {
-	return backendcapacity.Details{Type: b.errorType}, true
+	return backendcapacity.Details{Type: b.errorType, Kind: b.kind}, true
 }
 
 type capacityStatusBackend struct {
@@ -128,4 +134,173 @@ func (capacityStatusBackend) RunTurn(context.Context, AgentTurnRequest, AgentUpd
 
 func (b capacityStatusBackend) CapacityStatus(*telemetry.RateLimits) (CapacityStatus, bool) {
 	return b.status, true
+}
+
+type capacityReaderStubBackend struct {
+	account     string
+	observation CapacityObservation
+	err         error
+	reads       int
+}
+
+func (*capacityReaderStubBackend) RunTurn(context.Context, AgentTurnRequest, AgentUpdateHandler) (AgentTurnResult, error) {
+	return AgentTurnResult{}, nil
+}
+
+func (b *capacityReaderStubBackend) CapacityAccount() string {
+	return b.account
+}
+
+func (b *capacityReaderStubBackend) ReadCapacity(context.Context) (CapacityObservation, error) {
+	b.reads++
+	return b.observation, b.err
+}
+
+func TestRunnerCapacityScopeUsesAdvertisedProvider(t *testing.T) {
+	t.Parallel()
+
+	var azureCodexOptions config.BackendOptions
+	if err := yaml.Unmarshal([]byte("model_provider: azure\n"), &azureCodexOptions); err != nil {
+		t.Fatalf("yaml.Unmarshal() error = %v", err)
+	}
+
+	tests := []struct {
+		name    string
+		backend config.AgentBackend
+		want    backendcapacity.Scope
+	}{
+		{
+			name:    "default codex advertises openai",
+			backend: config.AgentBackend{ID: "codex", Kind: config.AgentBackendCodex},
+			want:    backendcapacity.Scope{BackendID: "codex", BackendKind: config.AgentBackendCodex, Provider: "openai"},
+		},
+		{
+			name: "codex with explicit model provider",
+			backend: config.AgentBackend{
+				ID:      "codex",
+				Kind:    config.AgentBackendCodex,
+				Options: azureCodexOptions,
+			},
+			want: backendcapacity.Scope{BackendID: "codex", BackendKind: config.AgentBackendCodex, Provider: "azure"},
+		},
+		{
+			name:    "default claude advertises anthropic",
+			backend: config.AgentBackend{ID: "claude", Kind: config.AgentBackendClaudeCode},
+			want:    backendcapacity.Scope{BackendID: "claude", BackendKind: config.AgentBackendClaudeCode, Provider: "anthropic"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			router, err := NewRouter([]Route{{BackendID: tt.backend.ID, Default: true}})
+			if err != nil {
+				t.Fatalf("NewRouter() error = %v", err)
+			}
+			backend := &capacityReaderStubBackend{}
+			r := &Runner{
+				workflow: config.Workflow{Config: config.Default()},
+				agentRuntime: agentRuntime{
+					router:         router,
+					backends:       map[string]AgentBackend{tt.backend.ID: backend},
+					backendConfigs: map[string]config.AgentBackend{tt.backend.ID: tt.backend},
+				},
+			}
+
+			got, ok := r.CapacityScope(RunRequest{Issue: connector.Issue{ID: "issue-1", State: "Todo"}})
+			if !ok {
+				t.Fatal("CapacityScope() = false, want true")
+			}
+			if got != tt.want {
+				t.Fatalf("CapacityScope() = %+v, want %+v", got, tt.want)
+			}
+			validatorGot, validatorOK := r.ValidatorCapacityScope(ValidatorRequest{Issue: connector.Issue{ID: "issue-1", State: "Todo"}})
+			if !validatorOK {
+				t.Fatal("ValidatorCapacityScope() = false, want true")
+			}
+			if validatorGot != tt.want {
+				t.Fatalf("ValidatorCapacityScope() = %+v, want %+v", validatorGot, tt.want)
+			}
+		})
+	}
+}
+
+func TestRunnerReadBackendCapacityReturnsInapplicableForUnrelatedScope(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 3, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name          string
+		backendConfig config.AgentBackend
+		scope         backendcapacity.Scope
+		wantErr       error
+		wantReads     int
+		wantAvailable bool
+	}{
+		{
+			name:          "absent backend",
+			backendConfig: config.AgentBackend{ID: "claude", Kind: config.AgentBackendClaudeCode},
+			scope:         backendcapacity.Scope{BackendID: "codex", BackendKind: config.AgentBackendCodex, Provider: "openai"},
+			wantErr:       ErrCapacityReadInapplicable,
+			wantReads:     0,
+		},
+		{
+			name:          "disabled backend",
+			backendConfig: config.AgentBackend{ID: "codex", Kind: config.AgentBackendCodex, Disabled: true},
+			scope:         backendcapacity.Scope{BackendID: "codex", BackendKind: config.AgentBackendCodex, Provider: "openai"},
+			wantErr:       ErrCapacityReadInapplicable,
+			wantReads:     0,
+		},
+		{
+			name:          "default codex does not read sibling provider outage",
+			backendConfig: config.AgentBackend{ID: "codex", Kind: config.AgentBackendCodex},
+			scope:         backendcapacity.Scope{BackendID: "codex", BackendKind: config.AgentBackendCodex, Provider: "azure"},
+			wantErr:       ErrCapacityReadInapplicable,
+			wantReads:     0,
+		},
+		{
+			name:          "non-hosted provider scope",
+			backendConfig: config.AgentBackend{ID: "codex", Kind: config.AgentBackendCodex, Provider: "ollama"},
+			scope:         backendcapacity.Scope{BackendID: "codex", BackendKind: config.AgentBackendCodex, Provider: "ollama"},
+			wantErr:       ErrCapacityReadInapplicable,
+			wantReads:     0,
+		},
+		{
+			name:          "default codex reads matching openai outage",
+			backendConfig: config.AgentBackend{ID: "codex", Kind: config.AgentBackendCodex},
+			scope:         backendcapacity.Scope{BackendID: "codex", BackendKind: config.AgentBackendCodex, Provider: "openai"},
+			wantErr:       nil,
+			wantReads:     1,
+			wantAvailable: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			backend := &capacityReaderStubBackend{
+				account:     "acct-1",
+				observation: CapacityObservation{Status: CapacityStatus{Available: true, Detail: "available"}},
+			}
+			r := &Runner{
+				providerUsage: &ProviderUsage{},
+				agentRuntime: agentRuntime{
+					backends:       map[string]AgentBackend{tt.backendConfig.ID: backend},
+					backendConfigs: map[string]config.AgentBackend{tt.backendConfig.ID: tt.backendConfig},
+				},
+			}
+			obs, err := r.ReadBackendCapacity(t.Context(), tt.scope, now)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("ReadBackendCapacity() error = %v, want %v", err, tt.wantErr)
+			}
+			if backend.reads != tt.wantReads {
+				t.Fatalf("ReadCapacity calls = %d, want %d", backend.reads, tt.wantReads)
+			}
+			if obs.Status.Available != tt.wantAvailable {
+				t.Fatalf("observation.Status.Available = %t, want %t", obs.Status.Available, tt.wantAvailable)
+			}
+		})
+	}
 }

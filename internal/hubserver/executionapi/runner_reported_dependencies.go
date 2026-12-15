@@ -19,6 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/issueorigin"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workpad"
 )
@@ -46,6 +47,29 @@ type PreparedRunnerDependencies struct {
 	Version   eventstore.CollaborationVersion
 	endpoints []corestore.WorkItem
 	changes   []preparedRunnerDependency
+}
+
+func (p *PreparedRunnerDependencies) AddUnpublishedKeys(unpublished map[string]struct{}) {
+	if p == nil || unpublished == nil {
+		return
+	}
+	for _, change := range p.changes {
+		if change.version.PayloadObjectKey != "" {
+			unpublished[change.version.PayloadObjectKey] = struct{}{}
+		}
+		if change.history.PayloadObjectKey != "" {
+			unpublished[change.history.PayloadObjectKey] = struct{}{}
+		}
+		if change.fields.Body != "" {
+			unpublished[change.fields.Body] = struct{}{}
+		}
+		if change.fields.Contract != nil && *change.fields.Contract != "" {
+			unpublished[*change.fields.Contract] = struct{}{}
+		}
+		if change.fields.Report != nil && *change.fields.Report != "" {
+			unpublished[*change.fields.Report] = struct{}{}
+		}
+	}
 }
 
 func NormalizeRunnerDependencyDisposition(data *tracker.NativeRunData, project projectstore.Metadata) {
@@ -147,6 +171,13 @@ func (d DependencyDeps) PrepareRunnerDependencies(ctx context.Context, scope hub
 	content := eventstore.NewContent(d.Details())
 	for _, target := range result.endpoints[1:] {
 		if existing[target.NativeID] {
+			continue
+		}
+		targetPlan, err := d.LoadPlan(ctx, scope, string(target.NativeID), "", nil)
+		if err != nil {
+			return nil, false, err
+		}
+		if origin, ok := issueorigin.Parse(targetPlan.Issue.Body); ok && origin.Kind == "worker" {
 			continue
 		}
 		plan.Current = result.Final

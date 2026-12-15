@@ -39,6 +39,7 @@ type argumentSchema struct {
 	Enum          []string                  `json:"enum"`
 	MinLength     int                       `json:"minLength"`
 	MaxLength     int                       `json:"maxLength"`
+	MinItems      int                       `json:"minItems"`
 	MaxItems      int                       `json:"maxItems"`
 	MaxProperties int                       `json:"maxProperties"`
 	Minimum       *float64                  `json:"minimum"`
@@ -119,6 +120,9 @@ func (s argumentSchema) validate(value any, field string) error {
 		v, ok := value.([]any)
 		if !ok {
 			return invalidArgument(field, "must be an array")
+		}
+		if s.MinItems > 0 && len(v) < s.MinItems {
+			return invalidArgument(field, fmt.Sprintf("must contain at least %d items", s.MinItems))
 		}
 		if s.MaxItems > 0 && len(v) > s.MaxItems {
 			return invalidArgument(field, fmt.Sprintf("must contain at most %d items", s.MaxItems))

@@ -73,13 +73,15 @@ func RunnerOperationAllowed(c echo.Context, operations []string) bool {
 	switch {
 	case path == runnerBase+"/:runner/update/receipt", path == runnerBase+"/:runner/lifecycle":
 		operation = runnerauth.Heartbeat
-	case path == runnerBase+"/:runner/state" && c.Request().Method == http.MethodPut:
+	case (path == runnerBase+"/:runner/state" || path == runnerBase+"/:runner/signing-key") && c.Request().Method == http.MethodPut:
 		operation = runnerauth.Heartbeat
 	case path == "/api/v2/capabilities":
 		operation = runnerauth.Read
 	case !strings.HasPrefix(path, nativeBase):
 		return false
 	case path == nativeBase+"/claims", path == nativeBase+"/claims/preview", path == nativeBase+"/claims/wait", path == nativeBase+"/leases/:lease/renew", path == nativeBase+"/leases/:lease/release", path == nativeBase+"/leases/:lease/validate":
+		operation = runnerauth.Claim
+	case path == nativeBase+"/provider-outages" && c.Request().Method == http.MethodPost:
 		operation = runnerauth.Claim
 	case c.Request().Method == http.MethodGet:
 		operation = runnerauth.Read

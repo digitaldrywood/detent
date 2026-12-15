@@ -49,7 +49,7 @@ func (s *session) DuplicateSources(ctx context.Context, query searchstore.Duplic
 		return page, corestore.ErrRevisionConflict
 	}
 	page.State = state
-	if !state.Ready {
+	if !state.Ready && !query.AllowPending {
 		return page, searchstore.ErrIndexPending
 	}
 	principal := ""
@@ -69,7 +69,7 @@ func (s *session) DuplicateSources(ctx context.Context, query searchstore.Duplic
 			workerKind = ""
 		}
 	}
-	rows, err := s.db.Query(ctx, searchsql.Duplicates(workerKind), s.organization, query.ProjectID, origins, titleTerms, titleMinimum, bodyTerms, bodyMinimum, query.Reporter != nil, searchstore.WindowBodyChars, searchstore.WindowRows, query.Machine, query.Now.AddDate(0, 0, -30), principal, searchstore.DuplicateCandidates, defects, series, searchstore.DuplicateKeyedIssues)
+	rows, err := s.db.Query(ctx, searchsql.Duplicates(workerKind), s.organization, query.ProjectID, origins, titleTerms, titleMinimum, bodyTerms, bodyMinimum, query.Reporter != nil, searchstore.WindowBodyChars, searchstore.WindowRows, query.Machine, query.Now.AddDate(0, 0, -30), principal, searchstore.DuplicateCandidates, defects, series, searchstore.DuplicateKeyedIssues, query.AllowPending)
 	if err != nil {
 		return page, mapError(ctx, err)
 	}
@@ -91,6 +91,59 @@ func (s *session) DuplicateSources(ctx context.Context, query searchstore.Duplic
 	}
 	if err := rows.Err(); err != nil {
 		return page, mapError(ctx, err)
+	}
+	if query.AllowPending && !state.Ready {
+		var backfillPending bool
+		if err := s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM native_work_item_page_progress WHERE organization_id=$1 AND backfill_phase=0)`, s.organization).Scan(&backfillPending); err != nil {
+			return page, mapError(ctx, err)
+		}
+		if backfillPending {
+			return page, searchstore.ErrIndexPending
+		}
+		seenIndex := make(map[tracker.NativeWorkItemID]int, len(page.Sources))
+		for i, source := range page.Sources {
+			seenIndex[source.Document.WorkItemID] = i
+		}
+		dirtyRows, err := s.db.Query(ctx, searchsql.PendingDirtyIssues, s.organization, query.ProjectID, query.Reporter != nil, principal, searchstore.DuplicateCandidates+1)
+		if err != nil {
+			return page, mapError(ctx, err)
+		}
+		defer dirtyRows.Close()
+		dirtyCount := 0
+		for dirtyRows.Next() {
+			dirtyCount++
+			if dirtyCount > searchstore.DuplicateCandidates {
+				return page, searchstore.ErrIndexPending
+			}
+			var item string
+			var number int64
+			var revision int64
+			var workflowState *string
+			if err := dirtyRows.Scan(&item, &number, &revision, &workflowState); err != nil {
+				return page, mapError(ctx, err)
+			}
+			workItemID := tracker.NativeWorkItemID(item)
+			if idx, exists := seenIndex[workItemID]; exists {
+				page.Sources[idx].Fingerprint = true
+				page.Sources[idx].Text.Body = ""
+				page.Sources[idx].Revision = tracker.Revision(revision)
+				continue
+			}
+			seenIndex[workItemID] = len(page.Sources)
+			source := searchstore.DuplicateSource{
+				Document:    searchstore.Document{OrganizationID: s.organization, ProjectID: query.ProjectID, WorkItemID: workItemID, ID: "issue:" + item, SourceID: item, Kind: "issue", Scope: "issue", Revision: revision},
+				Number:      number,
+				Revision:    tracker.Revision(revision),
+				Fingerprint: true,
+			}
+			if workflowState != nil {
+				source.State = *workflowState
+			}
+			page.Sources = append(page.Sources, source)
+		}
+		if err := dirtyRows.Err(); err != nil {
+			return page, mapError(ctx, err)
+		}
 	}
 	page.Exhausted = true
 	current, err := s.DuplicateSourceState(ctx, query.ProjectID)

@@ -211,21 +211,36 @@ func ValidCheckoutRepository(repository string) bool {
 }
 
 type SpriteMembership struct {
-	OrganizationID       tracker.OrganizationID
-	Name                 string
-	ProviderOrganization string
-	TokenProjectID       tracker.ProjectID
-	EnrollmentID         string
-	State                string
-	BootstrapLog         string
-	IdleSince            time.Time
-	CreatedAt            time.Time
-	AllocationProjectID  tracker.ProjectID
-	AllocationRevision   int64
+	OrganizationID          tracker.OrganizationID
+	Name                    string
+	ProviderOrganization    string
+	TokenProjectID          tracker.ProjectID
+	EnrollmentID            string
+	State                   string
+	BootstrapLog            string
+	IdleSince               time.Time
+	CreatedAt               time.Time
+	AllocationProjectID     tracker.ProjectID
+	AllocationRevision      int64
+	SigningKeyGitHubHost    string
+	SigningKeyGitHubAccount string
+	SigningKeyGitHubID      int64
+	SigningKeyFingerprint   string
+	SigningKeyState         string
+	SigningKeyCleanupError  string
+	SigningKeyUpdatedAt     *time.Time
 }
 
 func (row SpriteMembership) Validate() error {
 	if row.OrganizationID == "" || row.Name == "" || len(row.Name) > 200 || row.EnrollmentID == "" || row.ProviderOrganization == "" || row.CreatedAt.IsZero() || row.IdleSince.IsZero() || row.AllocationRevision < 0 || row.State != "bootstrapping" && row.State != "enrolled" && row.State != "deleting" && row.State != "deleted" {
+		return ErrInvalidRecord
+	}
+	if row.SigningKeyGitHubID < 0 {
+		return ErrInvalidRecord
+	}
+	switch row.SigningKeyState {
+	case "", "creating", "active", "cleanup_pending", "cleanup_uncertain", "cleaned":
+	default:
 		return ErrInvalidRecord
 	}
 	return nil
@@ -361,6 +376,23 @@ type ProviderDeclarationWriter interface {
 	ReplaceProviderCapacityDeclarations(context.Context, []providercapacity.Declaration, time.Time) error
 }
 
+type ProviderCapacityClearFilter struct {
+	ProjectID tracker.ProjectID
+	Backend   string
+	Provider  string
+	Filter    string
+}
+
+type ProviderCapacityClearCounts struct {
+	Requested int
+	Applied   int
+	Cleared   int
+}
+
+type ProviderOutageClearer interface {
+	ClearProviderCapacityOutages(context.Context, ProviderCapacityClearFilter, time.Time) (ProviderCapacityClearCounts, error)
+}
+
 type Reader interface {
 	RunnerEnrollmentByTokenHash(context.Context, string) (Enrollment, error)
 	RunnerEnrollment(context.Context, string) (Enrollment, error)
@@ -436,8 +468,9 @@ type Writer interface {
 	ReplaceRunnerProjectObservation(context.Context, ProjectObservation, []ProjectDiagnosticAttempt) error
 	AppendRunnerHostMetricSegments(context.Context, string, []hostmetrics.Summary, time.Time) ([]hostmetrics.Acknowledgment, error)
 	ReplaceRunnerAdmissionObservation(context.Context, string, tracker.ProjectID, tracker.NativeAdmissionObservation) error
-	PruneRunnerHostMetrics(context.Context, time.Time, int) error
+	PruneRunnerHostMetrics(context.Context, time.Time, int) (int64, error)
 	PruneHostValidationSessions(context.Context, time.Time, int) (int, error)
+	TrimRunnerChangeDeltas(context.Context, int) (int, error)
 	RunnerProviderReportsMatch(context.Context, string, []providercapacity.Report) (bool, error)
 	ReplaceRunnerProviderReports(context.Context, string, []providercapacity.Report) error
 	LockRunnerProviderAccount(context.Context, ProviderAccountKey, time.Time) (ProviderAccountCapacity, error)

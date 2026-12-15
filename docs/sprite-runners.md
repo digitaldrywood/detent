@@ -493,6 +493,23 @@ git config --global user.email 'YOUR_EMAIL'
 git ls-remote REPOSITORY_URL HEAD
 ```
 
+### Commit signing
+
+Run `detent hub runner setup-signing` inside the Sprite after authenticating
+GitHub. It generates a dedicated SSH signing key inside the Sprite, registers
+its public key with GitHub, configures Git signing, and records ownership in
+the Hub so the registered GitHub signing key is removed when the Sprite is
+retired.
+
+Do not register an unmanaged signing key manually outside the pool lifecycle,
+because manually added GitHub signing keys are not tracked against the member
+for cleanup on retirement. Never copy a host private key or share a signing
+key across Sprites; keep one signing identity per runner.
+
+Once a runner has a valid per-runner signing configuration, restart the
+`detent-runner` Service (step 8) so the runner re-probes commit signing and
+clears the `commit_signing` attention state.
+
 Use the runner-managed checkout; do not make a second clone for dependency
 installation. On a fresh Sprite the runner clones each allowed repository into
 `workspace_root/PROJECT_ID`. The bootstrap prints the absolute root and exact

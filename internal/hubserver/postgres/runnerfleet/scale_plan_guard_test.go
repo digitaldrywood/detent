@@ -16,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgstoretest"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerfleet"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -111,7 +112,25 @@ func TestPostgresHotRetentionAndSessionPlans(t *testing.T) {
 		FROM generate_series(1,20000) n`, org, now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := admin.ExecContext(ctx, `ANALYZE runner_sessions, hosted_usage_receipts, hosted_usage_windows, api_tokens, runner_identities, runner_project_skill_reports, request_minutes`); err != nil {
+	if _, err := admin.ExecContext(ctx, `INSERT INTO leases(organization_id,lease_id,issue_id,project_id,runner_id,machine_id,session_id,work_item_revision,acquired_at,renewed_at,expires_at,released_at,release_reason)
+		SELECT $1,'lease_hist_r1_'||n,$2,$3,'runner_1',$4,'sess_'||n,1,$5::timestamptz - ((n+10) || ' minutes')::interval,$5::timestamptz - ((n+10) || ' minutes')::interval,$5::timestamptz - (n || ' minutes')::interval,$5::timestamptz - (n || ' minutes')::interval,'completed'
+		FROM generate_series(1,2000) n`, org, lease.IssueID, lease.ProjectID, lease.MachineID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(ctx, `INSERT INTO leases(organization_id,lease_id,issue_id,project_id,runner_id,machine_id,session_id,work_item_revision,acquired_at,renewed_at,expires_at,released_at,release_reason)
+		SELECT $1,'lease_hist_r2_'||n,$2,$3,'runner_2',$4,'sess_r2_'||n,1,$5::timestamptz - ((n+10) || ' minutes')::interval,$5::timestamptz - ((n+10) || ' minutes')::interval,$5::timestamptz - (n || ' minutes')::interval,$5::timestamptz - (n || ' minutes')::interval,'completed'
+		FROM generate_series(1,2000) n`, org, lease.IssueID, lease.ProjectID, lease.MachineID, now); err != nil {
+		t.Fatal(err)
+	}
+	wantLatestExpired := now.Add(-5 * time.Minute).UTC()
+	if _, err := admin.ExecContext(ctx, `INSERT INTO leases(organization_id,lease_id,issue_id,project_id,runner_id,machine_id,session_id,work_item_revision,acquired_at,renewed_at,expires_at,released_at,release_reason)
+		VALUES
+		 ($1,'lease_exp_old',$2,$3,'runner_1',$4,'sess_exp_1',1,$5,$5,$6,$6,'expired'),
+		 ($1,'lease_exp_latest',$2,$3,'runner_1',$4,'sess_exp_2',1,$5,$5,$7,$7,'expired')`,
+		org, lease.IssueID, lease.ProjectID, lease.MachineID, now.Add(-30*time.Minute), now.Add(-20*time.Minute), wantLatestExpired); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(ctx, `ANALYZE runner_sessions, hosted_usage_receipts, hosted_usage_windows, api_tokens, runner_identities, runner_project_skill_reports, request_minutes, leases, runner_lease_assignments`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -203,10 +222,36 @@ func TestPostgresHotRetentionAndSessionPlans(t *testing.T) {
 		if _, err := pgquery.New(&capture).ExpireAndRollupRequestMinutes(ctx, pgquery.ExpireAndRollupRequestMinutesParams{
 			OrganizationID: org,
 			MinuteCutoff:   now.Add(-10 * time.Hour),
+			RowLimit:       200,
 			DayCutoff:      now.Add(-48 * time.Hour),
 		}); err != nil {
 			t.Fatal(err)
 		}
 		assertNoSeqScan(t, "request_minutes", "request_minutes_pkey", capture.query, capture.args...)
+	})
+	t.Run("runner_wait_records_expired_lease", func(t *testing.T) {
+		raw, _ := assertNoSeqScan(t, "leases", "leases_runner_expired_latest_idx",
+			runnerfleet.RunnerWaitRecordsSQL, org, []string{"runner_1", "runner_2"}, now)
+		if strings.Contains(raw, `"Relation Name": "runner_lease_assignments"`) {
+			t.Fatalf("unexpected runner_lease_assignments scan in RunnerWaitRecords:\n%s", raw)
+		}
+		var records []runnerstore.WaitRunnerRecord
+		if err := repository.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+			reader := r.(runnerstore.RunnerChangeReader)
+			var err error
+			records, err = reader.RunnerWaitRecords(ctx, []string{"runner_1", "runner_2"}, now)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(records) != 2 {
+			t.Fatalf("RunnerWaitRecords len = %d, want 2", len(records))
+		}
+		if !records[0].LatestExpiredLeaseAt.Equal(wantLatestExpired) {
+			t.Fatalf("runner_1 LatestExpiredLeaseAt = %v, want %v", records[0].LatestExpiredLeaseAt, wantLatestExpired)
+		}
+		if !records[1].LatestExpiredLeaseAt.IsZero() {
+			t.Fatalf("runner_2 LatestExpiredLeaseAt = %v, want zero", records[1].LatestExpiredLeaseAt)
+		}
 	})
 }

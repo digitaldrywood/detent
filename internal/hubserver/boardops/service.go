@@ -63,6 +63,7 @@ type Deps struct {
 
 	AppOrganizationID                  func() string
 	AuthorizeAccessScope               func(ctx context.Context, r accessstore.Reader, scope hubscope.NativeScope, write bool) error
+	RequireRunnerAdministration        func(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope) error
 	AccessAuthority                    func(scope hubscope.NativeScope, write bool) accessstore.Authority
 	ProjectAccessFilter                func(credential hubapi.APICredential, project, after tracker.ProjectID, limit int) accessstore.ProjectAccessFilter
 	GrantedAccessProjects              func(ctx context.Context, r accessstore.Reader, org tracker.OrganizationID, credential hubapi.APICredential, rows []accessstore.ProjectAccess) ([]accessstore.ProjectAccess, error)

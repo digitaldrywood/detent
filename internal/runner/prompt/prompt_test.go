@@ -909,7 +909,7 @@ func TestBuildValidatorPromptSeedsDiffContext(t *testing.T) {
 		{
 			name: "native host command evidence",
 			opts: ValidatorPromptOptions{VersionID: "version", HeadSHA: "head", Commands: []gate.CommandResult{{ReceiptID: "timing_build", Command: "cd frontend && pnpm build", HeadSHA: "head", TreeSHA: "tree", ExitCode: 0, Output: "build passed"}}},
-			want: []string{"host", `receipt_id="timing_build"`, "receipt_ids", "pnpm build", "build passed", "head=", "tree=", "exit=", "detent_run_validation", "Worker prose and human approval do not replace test evidence"},
+			want: []string{"host", `receipt_id="timing_build"`, "receipt_ids", "pnpm build", "build passed", "head=", "tree=", "exit=", "detent_run_validation", "Worker prose and human approval do not replace test evidence", "Focus inspection on the changed behavior", "Consolidate every actionable finding from this review into this single pass", "preserving P1 blocking", "Reuse applicable existing passing receipts bound to the authoritative reviewed head and expected tree instead of redundantly re-executing already-verified checks"},
 		},
 		{
 			name: "native failure superseded on the same tree",

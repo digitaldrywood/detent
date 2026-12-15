@@ -128,8 +128,8 @@ func (h *preProviderExecutionHost) ExecutionAvailability(tracker.NativeLease) ti
 func (h *preProviderExecutionHost) SetExecutionAvailability(_ tracker.NativeLease, value time.Time) {
 	h.available = value
 }
-func (h *preProviderExecutionHost) ProviderObservations() func() ([]providercapacity.Report, error) {
-	return func() ([]providercapacity.Report, error) {
+func (h *preProviderExecutionHost) ProviderObservations() func(context.Context) ([]providercapacity.Report, error) {
+	return func(context.Context) ([]providercapacity.Report, error) {
 		report := h.report
 		report.ObservedAt = h.now()
 		return []providercapacity.Report{report}, nil

@@ -239,9 +239,18 @@ func newHubServeCommand(version, commit string, lookupEnv func(string) string, r
 					workspaces = &workspaceConfig
 				}
 			}
+			var platformDefectProject *hubserver.PlatformDefectProject
+			platformTarget, platformConfigured, err := readHostedPlatformDefectProject(hostedConfigPath)
+			if err != nil {
+				return err
+			}
+			if platformConfigured {
+				platformDefectProject = &platformTarget
+			}
 			closeProfiling := startHubProfiling(cmd, lookupEnv, hostedConfigPath, "", logger)
 			defer closeProfiling()
 			return run(cmd.Context(), hubserver.Config{
+				PlatformDefectProject:      platformDefectProject,
 				Hosted:                     hosted,
 				Conversation:               conversation,
 				Usage:                      usage,

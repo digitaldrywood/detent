@@ -22,8 +22,7 @@ func (b *AgentBackend) verifyResume(ctx context.Context, process runner.AgentPro
 	if sessionID == "" {
 		return runner.ErrAgentResumeUnsupported
 	}
-	ctx, cancel := context.WithTimeout(contextOrBackground(ctx), defaultVerifyResumeTimeout)
-	defer cancel()
+	ctx = contextOrBackground(ctx)
 	launch, finish := process.OwnProviderLaunch(ctx)
 	verifyErr, cleanupErr := b.verifyResumeSession(launch, process, sessionID)
 	return errors.Join(verifyErr, finish(cleanupErr))
@@ -248,6 +247,9 @@ func (b *AgentBackend) verifyResumeSession(ctx context.Context, process runner.A
 		waitErr = errors.Join(waitErr, fmt.Errorf("read claude resume stderr: %w", stderrErr))
 	}
 	if verifyErr != nil {
+		if ctxErr := sandboxHandshakeContextErr(ctx); ctxErr != nil && !isDefinitiveHandshakeError(verifyErr) {
+			return &sandboxHandshakeError{err: errors.Join(ctxErr, verifyErr, closeErr)}, cleanupErr
+		}
 		if ctx.Err() != nil {
 			return errors.Join(verifyErr, closeErr), cleanupErr
 		}

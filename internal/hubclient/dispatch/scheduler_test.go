@@ -605,9 +605,10 @@ func TestSchedulerDispatchCycleUsesHub(t *testing.T) {
 			t.Fatalf("candidate = %#v", issues[0])
 		}
 		lease := h.scheduler.nativeClaims[issues[0].ID].lease
-		claimed, err := h.scheduler.AdoptClaim(t.Context(), issues[0], time.Now())
-		if err != nil || claimed.Owner != string(h.scheduler.machine.ID) || !claimed.LeaseExpiresAt.Equal(lease.ExpiresAt) {
-			t.Fatalf("AdoptClaim() = %#v, %v", claimed, err)
+		receiptLocal := h.scheduler.nativeClaims[issues[0].ID].serverTimeLocal
+		claimed, err := h.scheduler.AdoptClaim(t.Context(), issues[0], time.Now().Add(time.Minute))
+		if err != nil || claimed.Owner != string(h.scheduler.machine.ID) || !claimed.LeaseExpiresAt.Equal(lease.ExpiresAt) || !claimed.ServerTimeLocal.Equal(receiptLocal) || claimed.ServerTimeLocal.IsZero() {
+			t.Fatalf("AdoptClaim() = %#v, %v (want ServerTimeLocal=%v)", claimed, err, receiptLocal)
 		}
 		renewed, err := h.scheduler.RenewClaim(t.Context(), issues[0].ID, time.Now())
 		if err != nil || !renewed.LeaseRenewedAt.After(claimed.LeaseRenewedAt) || renewed.LeaseExpiresAt.Before(claimed.LeaseExpiresAt) {

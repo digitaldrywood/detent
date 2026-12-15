@@ -776,6 +776,59 @@ func TestHookCancellationReapsDescendants(t *testing.T) {
 	}
 }
 
+type controlledDeadlineContext struct {
+	context.Context
+	deadline time.Time
+	done     chan struct{}
+	once     sync.Once
+	mu       sync.Mutex
+	err      error
+}
+
+func newControlledDeadlineContext(parent context.Context, deadline time.Time) (*controlledDeadlineContext, func(), context.CancelFunc) {
+	c := &controlledDeadlineContext{
+		Context:  parent,
+		deadline: deadline,
+		done:     make(chan struct{}),
+	}
+	stop := context.AfterFunc(parent, func() {
+		c.finish(parent.Err())
+	})
+	expire := func() {
+		stop()
+		c.finish(context.DeadlineExceeded)
+	}
+	cancel := func() {
+		stop()
+		c.finish(context.Canceled)
+	}
+	return c, expire, cancel
+}
+
+func (c *controlledDeadlineContext) finish(err error) {
+	c.once.Do(func() {
+		c.mu.Lock()
+		c.err = err
+		c.mu.Unlock()
+		close(c.done)
+	})
+}
+
+func (c *controlledDeadlineContext) Deadline() (time.Time, bool) {
+	if parentDeadline, ok := c.Context.Deadline(); ok && parentDeadline.Before(c.deadline) {
+		return parentDeadline, true
+	}
+	return c.deadline, true
+}
+
+func (c *controlledDeadlineContext) Done() <-chan struct{} { return c.done }
+
+func (c *controlledDeadlineContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
 func TestHookWithExitedShell(t *testing.T) {
 	for _, kind := range []string{KindLocalGit, KindFilesystem} {
 		for _, mode := range []string{"success", "parent cancellation", "timeout"} {
@@ -809,19 +862,38 @@ func TestHookWithExitedShell(t *testing.T) {
 					}
 				})
 				hooks := Hooks{Timeout: time.Minute}
+				var hookWithTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+				var triggerTimeout func()
 				if mode == "timeout" {
-					hooks.Timeout = 500 * time.Millisecond
+					timeoutReady := make(chan struct{})
+					var timeoutOnce sync.Once
+					var expireHook func()
+					hookWithTimeout = func(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+						hookCtx, expire, cancel := newControlledDeadlineContext(parent, time.Now().Add(timeout))
+						expireHook = expire
+						timeoutOnce.Do(func() { close(timeoutReady) })
+						return hookCtx, cancel
+					}
+					triggerTimeout = func() {
+						<-timeoutReady
+						expireHook()
+					}
 				}
 				logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-				run := (&LocalGit{root: root, hooks: hooks, logger: logger, uses: uses}).runHook
+				run := (&LocalGit{root: root, hooks: hooks, logger: logger, uses: uses, hookWithTimeout: hookWithTimeout}).runHook
 				if kind == KindFilesystem {
-					run = (&Filesystem{root: root, hooks: hooks, logger: logger, uses: uses}).runHook
+					run = (&Filesystem{root: root, hooks: hooks, logger: logger, uses: uses, hookWithTimeout: hookWithTimeout}).runHook
 				}
 				ctx, cancel := context.WithCancel(t.Context())
 				t.Cleanup(cancel)
+				releasePath := filepath.Join(root, "release")
+				if err := syscall.Mkfifo(releasePath, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				shellPIDPath := filepath.Join(root, "shell.pid")
 				done := make(chan error, 1)
 				go func() {
-					done <- run(ctx, "before_run", "mkfifo hold && { cat 0<>hold & echo $! > descendant.pid.tmp && mv descendant.pid.tmp descendant.pid; }", Info{Path: root, Key: "DD-HOOK"}, Issue{Identifier: "DD-HOOK"})
+					done <- run(ctx, "before_run", "mkfifo hold && { cat 0<>hold & echo $! > descendant.pid.tmp && echo $$ > shell.pid.tmp && mv shell.pid.tmp shell.pid && mv descendant.pid.tmp descendant.pid; } && read _ < release", Info{Path: root, Key: "DD-HOOK"}, Issue{Identifier: "DD-HOOK"})
 				}()
 				waitForFile(t, pidPath, 10*time.Second)
 				pid, err := strconv.Atoi(strings.TrimSpace(readFile(t, pidPath)))
@@ -836,8 +908,47 @@ func TestHookWithExitedShell(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if mode == "parent cancellation" {
+				shellPID, err := strconv.Atoi(strings.TrimSpace(readFile(t, shellPIDPath)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				shellProcess, err := os.FindProcess(shellPID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = shellProcess.Release() })
+				shellIdentity, err := procgroup.Inspect(&exec.Cmd{Process: shellProcess})
+				if err != nil {
+					t.Fatal(err)
+				}
+				releaseFile, err := os.OpenFile(releasePath, os.O_WRONLY, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := releaseFile.WriteString("go\n"); err != nil {
+					_ = releaseFile.Close()
+					t.Fatal(err)
+				}
+				if err := releaseFile.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if mode != "success" {
+					testenv.WaitUntil(t, t.Context(), func() error {
+						alive, aliveErr := procgroup.Alive(shellIdentity)
+						if aliveErr != nil {
+							return aliveErr
+						}
+						if alive {
+							return errors.New("hook shell still running")
+						}
+						return nil
+					})
+				}
+				switch mode {
+				case "parent cancellation":
 					cancel()
+				case "timeout":
+					triggerTimeout()
 				}
 				err = <-done
 				if mode == "success" {
@@ -2938,5 +3049,158 @@ func TestIndependentValidationProbeBeforeReceipt(t *testing.T) {
 		t.Errorf("configured validation shell already executed before receipt denial: %s", trace)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
+	}
+}
+
+func TestPrepareRootTightensDetentPermissions(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name              string
+		rootRel           string
+		precreate         []string
+		symlinkDetent     bool
+		symlinkWorkspaces bool
+		wantDetentMode    os.FileMode
+		wantRootMode      os.FileMode
+	}{
+		{
+			name:           "tightens existing 0775 detent and workspaces",
+			rootRel:        filepath.Join(".detent", "workspaces"),
+			precreate:      []string{".detent", filepath.Join(".detent", "workspaces")},
+			wantDetentMode: 0o700,
+			wantRootMode:   0o700,
+		},
+		{
+			name:           "tightens nested root under existing 0775 detent",
+			rootRel:        filepath.Join(".detent", "workspaces", "project"),
+			precreate:      []string{".detent", filepath.Join(".detent", "workspaces"), filepath.Join(".detent", "workspaces", "project")},
+			wantDetentMode: 0o700,
+			wantRootMode:   0o700,
+		},
+		{
+			name:           "tightens existing 0775 detent when root is detent itself",
+			rootRel:        ".detent",
+			precreate:      []string{".detent"},
+			wantDetentMode: 0o700,
+			wantRootMode:   0o700,
+		},
+		{
+			name:           "creates missing detent and workspaces with 0700",
+			rootRel:        filepath.Join(".detent", "workspaces"),
+			wantDetentMode: 0o700,
+			wantRootMode:   0o700,
+		},
+		{
+			name:          "does not follow symlinked detent directory",
+			rootRel:       filepath.Join(".detent", "workspaces"),
+			symlinkDetent: true,
+			wantRootMode:  0o755,
+		},
+		{
+			name:              "does not follow symlinked workspaces directory",
+			rootRel:           filepath.Join(".detent", "workspaces"),
+			precreate:         []string{".detent"},
+			symlinkWorkspaces: true,
+			wantDetentMode:    0o700,
+			wantRootMode:      0o755,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			parent := t.TempDir()
+			if err := os.Chmod(parent, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var symlinkTarget string
+			if tt.symlinkDetent {
+				symlinkTarget = filepath.Join(t.TempDir(), "external-detent")
+				externalWorkspaces := filepath.Join(symlinkTarget, "workspaces")
+				if err := os.MkdirAll(externalWorkspaces, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(symlinkTarget, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(externalWorkspaces, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(symlinkTarget, filepath.Join(parent, ".detent")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, rel := range tt.precreate {
+				dir := filepath.Join(parent, rel)
+				if err := os.MkdirAll(dir, 0o775); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(dir, 0o775); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.symlinkWorkspaces {
+				symlinkTarget = filepath.Join(t.TempDir(), "external-workspaces")
+				if err := os.Mkdir(symlinkTarget, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(symlinkTarget, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(symlinkTarget, filepath.Join(parent, ".detent", "workspaces")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rootPath := filepath.Join(parent, tt.rootRel)
+			if _, err := prepareRoot(rootPath); err != nil {
+				t.Fatalf("prepareRoot(%q): %v", rootPath, err)
+			}
+			parentInfo, err := os.Lstat(parent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if parentInfo.Mode().Perm() != 0o755 {
+				t.Fatalf("parent mode = %04o, want untouched 0755", parentInfo.Mode().Perm())
+			}
+			if tt.symlinkDetent {
+				targetInfo, err := os.Lstat(symlinkTarget)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if targetInfo.Mode().Perm() != 0o755 {
+					t.Fatalf("symlink target mode = %04o, want untouched 0755", targetInfo.Mode().Perm())
+				}
+				wsInfo, err := os.Lstat(filepath.Join(symlinkTarget, "workspaces"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if wsInfo.Mode().Perm() != tt.wantRootMode {
+					t.Fatalf("symlinked workspaces mode = %04o, want untouched %04o", wsInfo.Mode().Perm(), tt.wantRootMode)
+				}
+				return
+			}
+			detentInfo, err := os.Lstat(filepath.Join(parent, ".detent"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if detentInfo.Mode().Perm() != tt.wantDetentMode {
+				t.Fatalf(".detent mode = %04o, want %04o", detentInfo.Mode().Perm(), tt.wantDetentMode)
+			}
+			if tt.symlinkWorkspaces {
+				targetInfo, err := os.Lstat(symlinkTarget)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if targetInfo.Mode().Perm() != tt.wantRootMode {
+					t.Fatalf("symlinked workspaces target mode = %04o, want untouched %04o", targetInfo.Mode().Perm(), tt.wantRootMode)
+				}
+				return
+			}
+			rootInfo, err := os.Lstat(rootPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rootInfo.Mode().Perm() != tt.wantRootMode {
+				t.Fatalf("root mode = %04o, want %04o", rootInfo.Mode().Perm(), tt.wantRootMode)
+			}
+		})
 	}
 }

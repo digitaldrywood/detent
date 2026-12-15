@@ -13,6 +13,9 @@ func (r *RunnerState) ObserveProblems(problems []runnerauth.Problem, at time.Tim
 	r.routingMu.Lock()
 	defer r.routingMu.Unlock()
 	r.problems = runnerauth.MergeProblems(r.problems, problems, at)
+	if len(r.problems) > runnerauth.MaxReportedProblems {
+		r.problems = r.problems[:runnerauth.MaxReportedProblems]
+	}
 	return slices.Clone(r.problems)
 }
 func (r *RunnerState) RememberHeartbeat(path string, report MachineHeartbeatReport, supported bool) {

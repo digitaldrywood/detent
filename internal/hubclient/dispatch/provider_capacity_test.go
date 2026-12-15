@@ -13,11 +13,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/codex"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -27,10 +30,12 @@ import (
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/selector"
+	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -112,7 +117,7 @@ func TestProviderPreviewAdmission(t *testing.T) {
 			scheduler := &Scheduler{
 				client: client, now: func() time.Time { return now }, sessionID: func() (string, error) { return "test-session", nil },
 				heartbeatInterval: time.Minute, nativeHeartbeats: map[tracker.ProjectID]time.Time{"prj_test": now},
-				providerReports: func() ([]providercapacity.Report, error) { return nil, nil },
+				providerReports: func(context.Context) ([]providercapacity.Report, error) { return nil, nil },
 			}
 			if mode == "stale draining receipt" || mode == "operator drain" {
 				scheduler.machine.Update = &runnerauth.UpdateObservation{Receipt: &runnerauth.UpdateReceipt{Status: "draining", DrainReason: "execution worker protocol is incompatible with the controller"}}
@@ -359,12 +364,12 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 		report.Availability = "exhausted"
 		report.ResetAt = report.ObservedAt.Add(time.Hour)
 	}
-	providerReports := func() ([]providercapacity.Report, error) {
+	providerReports := func(context.Context) ([]providercapacity.Report, error) {
 		if unavailable == "empty reports" {
 			return nil, nil
 		}
 		if unavailable == "catalog failure" {
-			return nil, errors.New("catalog unavailable")
+			return nil, fmt.Errorf("%w: catalog unavailable", providercapacity.ErrCatalogUnavailable)
 		}
 		reports := []providercapacity.Report{report}
 		if unavailable == "mixed providers" {
@@ -512,12 +517,32 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 			}
 			return transport.RoundTrip(r)
 		}))
+		if unavailable == "catalog failure" {
+			now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+			scheduler.now = func() time.Time { return now }
+			if err := scheduler.Heartbeat(t.Context()); err != nil {
+				t.Fatalf("periodic Heartbeat() tick 1 with ErrCatalogUnavailable = %v, want nil", err)
+			}
+			if !scheduler.nativeHeartbeats[project.ID].Equal(now) {
+				t.Fatalf("nativeHeartbeats after tick 1 = %v, want %v", scheduler.nativeHeartbeats[project.ID], now)
+			}
+		}
 		issues, err := scheduler.FetchCandidateIssues(t.Context(), request)
 		if len(issues) != 0 || len(scheduler.nativeClaims) != 0 || *launches != 0 || !published {
 			t.Fatalf("empty reporter: issues=%v claims=%d launches=%d published=%t err=%v", issues, len(scheduler.nativeClaims), *launches, published, err)
 		}
-		if unavailable == "catalog failure" && !errors.Is(err, orchestrator.ErrSchedulingUnavailable) {
-			t.Fatalf("catalog error=%v", err)
+		if unavailable == "catalog failure" {
+			if !errors.Is(err, orchestrator.ErrSchedulingUnavailable) || !errors.Is(err, providercapacity.ErrCatalogUnavailable) {
+				t.Fatalf("catalog error=%v, want ErrSchedulingUnavailable wrapping ErrCatalogUnavailable", err)
+			}
+			now := time.Date(2026, 12, 8, 10, 0, 30, 0, time.UTC)
+			scheduler.now = func() time.Time { return now }
+			if err := scheduler.Heartbeat(t.Context()); err != nil {
+				t.Fatalf("periodic Heartbeat() tick 2 with ErrCatalogUnavailable = %v, want nil", err)
+			}
+			if !scheduler.nativeHeartbeats[project.ID].Equal(now) {
+				t.Fatalf("nativeHeartbeats after tick 2 = %v, want %v", scheduler.nativeHeartbeats[project.ID], now)
+			}
 		}
 		return
 	}
@@ -748,7 +773,7 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 		identity := tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "sol"}
 		report.Availability = "exhausted"
 		report.ResetAt = report.ObservedAt.Add(7 * 24 * time.Hour)
-		if err := provider.ValidateStart(execution.(runner.ProviderCapacityExecution).ProviderCapacity(), identity, scheduler.providerReports, func(err error) error { return errors.Join(runner.ErrExecutionAuthorityUnavailable, err) }); err != nil {
+		if err := provider.ValidateStart(t.Context(), execution.(runner.ProviderCapacityExecution).ProviderCapacity(), identity, scheduler.providerReports, func(err error) error { return errors.Join(runner.ErrExecutionAuthorityUnavailable, err) }); err != nil {
 			t.Fatalf("subscription exhaustion refused the admitted provider: %v", err)
 		}
 		if err := scheduler.nativeClaims[issue.ID].source.NativeClient().Release(t.Context(), held, "released"); err != nil {
@@ -757,7 +782,7 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 		report.Availability = "available"
 		report.ResetAt = time.Time{}
 		report.ObservedAt = time.Now()
-		if err := provider.ValidateStart(execution.(runner.ProviderCapacityExecution).ProviderCapacity(), identity, scheduler.providerReports, func(err error) error { return errors.Join(runner.ErrExecutionAuthorityUnavailable, err) }); err != nil {
+		if err := provider.ValidateStart(t.Context(), execution.(runner.ProviderCapacityExecution).ProviderCapacity(), identity, scheduler.providerReports, func(err error) error { return errors.Join(runner.ErrExecutionAuthorityUnavailable, err) }); err != nil {
 			t.Fatalf("quota did not recover: %v", err)
 		}
 		if err := execution.Start(t.Context(), identity); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
@@ -1190,11 +1215,11 @@ func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
 		heartbeatInterval: time.Minute,
 		nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now.Add(-2 * time.Minute)},
 		machine:           Machine{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox}}, ID: machineID, Hostname: "host-1", DisplayName: "host-1", Capacity: 2, Version: "test"},
-		providerReports: func() ([]providercapacity.Report, error) {
+		providerReports: func(context.Context) ([]providercapacity.Report, error) {
 			return nil, fmt.Errorf("%w: dial failed", providercapacity.ErrCatalogUnavailable)
 		},
 	}
-	if err := failScheduler.heartbeatNativeMachine(t.Context(), source, nil, false); !errors.Is(err, providercapacity.ErrCatalogUnavailable) {
+	if err := failScheduler.heartbeatNativeMachine(t.Context(), source, nil, true, false); !errors.Is(err, providercapacity.ErrCatalogUnavailable) {
 		t.Fatalf("heartbeat err = %v, want ErrCatalogUnavailable", err)
 	}
 	if len(receivedProblems) != 1 || receivedProblems[0].Code != "backend_probe_failed" || receivedProblems[0].Subject != "provider_capacity" || !strings.Contains(receivedProblems[0].ErrorOutput, "model catalog unavailable") {
@@ -1208,7 +1233,7 @@ func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
 		heartbeatInterval: time.Minute,
 		nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now.Add(-2 * time.Minute)},
 		machine:           Machine{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox}}, ID: machineID, Hostname: "host-1", DisplayName: "host-1", Capacity: 2, Version: "test"},
-		providerReports: func() ([]providercapacity.Report, error) {
+		providerReports: func(context.Context) ([]providercapacity.Report, error) {
 			return []providercapacity.Report{{
 				Provider:     "openai",
 				Backend:      "codex",
@@ -1219,7 +1244,7 @@ func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
 			}}, nil
 		},
 	}
-	if err := okScheduler.heartbeatNativeMachine(t.Context(), source, nil, false); err != nil {
+	if err := okScheduler.heartbeatNativeMachine(t.Context(), source, nil, true, false); err != nil {
 		t.Fatalf("healthy heartbeat err = %v", err)
 	}
 	if len(receivedProblems) != 0 {
@@ -1239,7 +1264,7 @@ func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
 		heartbeatInterval: time.Minute,
 		nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now.Add(-2 * time.Minute)},
 		machine:           Machine{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox}}, ID: machineID, Hostname: "host-1", DisplayName: "host-1", Capacity: 2, Version: "test"},
-		providerReports: func() ([]providercapacity.Report, error) {
+		providerReports: func(context.Context) ([]providercapacity.Report, error) {
 			return []providercapacity.Report{{
 				Provider:     "openai",
 				Backend:      "codex",
@@ -1250,7 +1275,7 @@ func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
 			}}, &providercapacity.PartialCatalogError{Failures: []providercapacity.BackendCatalogFailure{{Backend: "claude", Err: errors.New("dial failed")}}}
 		},
 	}
-	if err := partialScheduler.heartbeatNativeMachine(t.Context(), source, nil, false); err != nil {
+	if err := partialScheduler.heartbeatNativeMachine(t.Context(), source, nil, true, false); err != nil {
 		t.Fatalf("partial heartbeat err = %v, want nil", err)
 	}
 	if len(receivedReports) != 1 || receivedReports[0].Backend != "codex" || receivedReports[0].AccountAlias != "local-runner" || receivedReports[0].SharedAccountAlias != "" || receivedReports[0].MaxConcurrent != 0 {
@@ -1263,8 +1288,73 @@ func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
 		Requirement: providercapacity.Requirement{Role: runner.RoleCode, Backend: "codex", Model: "sol"},
 		Report:      providercapacity.Report{Provider: "openai", Backend: "codex", AccountAlias: "hub-codex", SharedAccountAlias: "shared-team", MaxConcurrent: 2},
 	}
-	if err := provider.ValidateStart(reservation, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "sol"}, partialScheduler.ProviderObservations(), func(err error) error { return err }); err != nil {
+	if err := provider.ValidateStart(t.Context(), reservation, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "sol"}, partialScheduler.ProviderObservations(), func(err error) error { return err }); err != nil {
 		t.Fatalf("ValidateStart on healthy backend during partial failure = %v, want nil", err)
+	}
+
+	// 4. Partial provider timeout preserves healthy report + Hub declarations, returns ErrSchedulingUnavailable to runtime heartbeats for retry, and keeps ensureNativeMachine unblocked for healthy backend claims.
+	receivedReports = nil
+	receivedProblems = nil
+	timeoutPartialScheduler := &Scheduler{
+		client:            client,
+		now:               func() time.Time { return now },
+		heartbeatInterval: time.Minute,
+		nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now.Add(-2 * time.Minute)},
+		machine:           Machine{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox}}, ID: machineID, Hostname: "host-1", DisplayName: "host-1", Capacity: 2, Version: "test"},
+		providerReports: func(context.Context) ([]providercapacity.Report, error) {
+			return []providercapacity.Report{{
+				Provider:     "openai",
+				Backend:      "codex",
+				AccountAlias: "local-runner",
+				Models:       []string{"sol", "provider_default"},
+				Availability: "unknown",
+				ObservedAt:   now,
+			}}, &providercapacity.PartialCatalogError{Failures: []providercapacity.BackendCatalogFailure{{Backend: "claude", Err: context.DeadlineExceeded}}}
+		},
+	}
+	timeoutErr := timeoutPartialScheduler.heartbeatNativeMachine(t.Context(), source, nil, false, true)
+	var partialErr *providercapacity.PartialCatalogError
+	if !errors.Is(timeoutErr, orchestrator.ErrSchedulingUnavailable) || !errors.Is(timeoutErr, context.DeadlineExceeded) || !errors.As(timeoutErr, &partialErr) {
+		t.Fatalf("partial timeout runtime heartbeat err = %v, want ErrSchedulingUnavailable + PartialCatalogError + DeadlineExceeded", timeoutErr)
+	}
+	if err := timeoutPartialScheduler.ensureNativeMachine(t.Context(), source); err != nil {
+		t.Fatalf("ensureNativeMachine during partial timeout backoff err = %v, want nil so healthy backend remains claimable", err)
+	}
+	if len(receivedReports) != 1 || receivedReports[0].Backend != "codex" {
+		t.Fatalf("partial timeout heartbeat did not preserve healthy report: %+v", receivedReports)
+	}
+	if len(timeoutPartialScheduler.machine.ProviderReports) != 1 || timeoutPartialScheduler.machine.ProviderReports[0].AccountAlias != "hub-codex" || timeoutPartialScheduler.machine.ProviderReports[0].MaxConcurrent != 2 {
+		t.Fatalf("partial timeout scheduler did not apply Hub declarations to healthy report: %+v", timeoutPartialScheduler.machine.ProviderReports)
+	}
+	if len(receivedProblems) != 0 {
+		t.Fatalf("partial timeout heartbeat problems = %+v, want none for transient deadline expiry", receivedProblems)
+	}
+
+	// 5. Empty reports with one broken backend and one timed-out backend still reports the broken backend while retrying on the deadline.
+	receivedReports = nil
+	receivedProblems = nil
+	mixedEmptyScheduler := &Scheduler{
+		client:            client,
+		now:               func() time.Time { return now },
+		heartbeatInterval: time.Minute,
+		nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now.Add(-2 * time.Minute)},
+		machine:           Machine{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox}}, ID: machineID, Hostname: "host-1", DisplayName: "host-1", Capacity: 2, Version: "test"},
+		providerReports: func(context.Context) ([]providercapacity.Report, error) {
+			return nil, &providercapacity.PartialCatalogError{
+				Failures: []providercapacity.BackendCatalogFailure{
+					{Backend: "claude", Err: errors.New("binary missing")},
+					{Backend: "codex", Err: context.DeadlineExceeded},
+				},
+			}
+		},
+	}
+	mixedErr := mixedEmptyScheduler.heartbeatNativeMachine(t.Context(), source, nil, false, true)
+	var mixedPartial *providercapacity.PartialCatalogError
+	if !errors.Is(mixedErr, orchestrator.ErrSchedulingUnavailable) || !errors.Is(mixedErr, context.DeadlineExceeded) || !errors.As(mixedErr, &mixedPartial) {
+		t.Fatalf("mixed empty partial heartbeat err = %v, want ErrSchedulingUnavailable + PartialCatalogError + DeadlineExceeded", mixedErr)
+	}
+	if len(receivedProblems) != 1 || receivedProblems[0].Code != "backend_probe_failed" || receivedProblems[0].Subject != "provider_capacity/claude" || !strings.Contains(receivedProblems[0].ErrorOutput, "binary missing") {
+		t.Fatalf("mixed empty partial heartbeat problems = %+v, want only broken claude backend", receivedProblems)
 	}
 }
 
@@ -1586,7 +1676,7 @@ func TestPreviewRefusalSkipsToNextCandidate(t *testing.T) {
 				}
 			}
 			if providerMode {
-				scheduler.providerReports = func() ([]providercapacity.Report, error) { return nil, nil }
+				scheduler.providerReports = func(context.Context) ([]providercapacity.Report, error) { return nil, nil }
 				request.ProviderRequirement = func(context.Context, connector.Issue, []providercapacity.Report) (providercapacity.Requirement, error) {
 					return requirement, nil
 				}
@@ -1631,4 +1721,658 @@ func TestPreviewRefusalSkipsToNextCandidate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClaimPreviewFallsBackToProviderObservationsBeforeHeartbeat(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 11, 20, 0, 0, 0, time.UTC)
+	requirement := providercapacity.Requirement{Role: "code", Backend: "codex", Model: "provider_default"}
+	issue := tracker.NativeIssue{
+		NativeReference: tracker.NativeReference{
+			OrganizationID: "org_test",
+			ProjectID:      "prj_test",
+			WorkItemID:     "wi_startup_preview",
+			Number:         1,
+			Revision:       1,
+		},
+		Title:              "Startup preview candidate",
+		State:              "Todo",
+		SchedulingEligible: new(true),
+		DependencyReady:    true,
+	}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/capabilities":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"version":               "dev",
+				"protocol_majors":       []int{2},
+				"event_schema_versions": []int{1},
+				"features": []string{
+					"native_issues",
+					"scoped_collaboration",
+					tracker.NativeProviderCapacityCapability,
+					tracker.NativeDispatchWaitCapability,
+				},
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/claims/preview"):
+			_ = json.NewEncoder(w).Encode(tracker.NativeCapacityPage{Items: []tracker.NativeIssue{issue}})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/claims"):
+			_ = json.NewEncoder(w).Encode(tracker.NativeLease{
+				ID:                  "lease_startup_preview",
+				WorkItemID:          issue.WorkItemID,
+				MachineID:           "machine-test",
+				SessionID:           "session-test-1",
+				FencingToken:        1,
+				ServerTime:          now,
+				ExpiresAt:           now.Add(time.Minute),
+				ProviderReservation: &providercapacity.Reservation{Requirement: requirement},
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/work-items/"+string(issue.WorkItemID)):
+			if r.URL.Query().Get("view") == "recovery" {
+				_ = json.NewEncoder(w).Encode(tracker.NativeRecovery{Issue: issue})
+			} else {
+				_ = json.NewEncoder(w).Encode(issue)
+			}
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	client, err := newTestClient(t, Config{URL: "https://hub.test", TokenSource: func() string { return "fixture" }, HTTPClient: providerHandlerClient(handler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	native, err := client.Native("org_test", "prj_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := NewNativeConnector(native)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observedReport := providercapacity.Report{
+		Provider:     "openai",
+		Backend:      "codex",
+		AccountAlias: "runner",
+		Models:       []string{"provider_default"},
+		Availability: "available",
+		ObservedAt:   now,
+	}
+	scheduler := &Scheduler{
+		client:            client,
+		machine:           Machine{ID: "machine-test", Capacity: 1},
+		now:               func() time.Time { return now },
+		sessionID:         func() (string, error) { return "session-test-1", nil },
+		leaseTTL:          time.Minute,
+		heartbeatInterval: time.Minute,
+		nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now},
+		claims:            make(map[string]tracker.Lease),
+		nativeClaims:      make(map[string]nativeClaim),
+		claimPolicies:     make(map[string]claimPolicy),
+		providerReports: func(context.Context) ([]providercapacity.Report, error) {
+			return []providercapacity.Report{observedReport}, nil
+		},
+	}
+	var gotReports []providercapacity.Report
+	request := orchestrator.SchedulingRequest{
+		ProjectID:      "local",
+		AdmissionLimit: 1,
+		CandidateLimit: 1,
+		WorkflowStates: []string{"Todo"},
+		CandidateReady: func(context.Context, connector.Issue) bool { return true },
+		ProviderRequirement: func(_ context.Context, _ connector.Issue, reports []providercapacity.Report) (providercapacity.Requirement, error) {
+			gotReports = append([]providercapacity.Report(nil), reports...)
+			if len(reports) == 0 {
+				return providercapacity.Requirement{}, providercapacity.ErrBackendAbsent
+			}
+			return requirement, nil
+		},
+	}
+	result, err := scheduler.claimPreviewCandidates(t.Context(), request, source, tracker.NativeClaim{MachineID: "machine-test", SessionID: "session-test-1"}, false)
+	if err != nil {
+		t.Fatalf("claimPreviewCandidates() error = %v", err)
+	}
+	if len(gotReports) != 1 || gotReports[0].Backend != "codex" {
+		t.Fatalf("ProviderRequirement reports = %+v, want observed codex report before heartbeat", gotReports)
+	}
+	if len(result.Candidates) != 1 || result.Candidates[0].Issue.ID != string(issue.WorkItemID) {
+		t.Fatalf("claimPreviewCandidates() candidates = %+v, want %s", result.Candidates, issue.WorkItemID)
+	}
+
+	t.Run("empty cache partial catalog timeout keeps healthy backend claimable and routes stalled backend to instance retry", func(t *testing.T) {
+		t.Parallel()
+		claudeReport := providercapacity.Report{
+			Provider:     "anthropic",
+			Backend:      "claude",
+			AccountAlias: "runner",
+			Models:       []string{"provider_default"},
+			Availability: "available",
+			ObservedAt:   now,
+		}
+		claudeReq := providercapacity.Requirement{Role: "code", Backend: "claude", Model: "provider_default"}
+		partialTimeoutErr := &providercapacity.PartialCatalogError{
+			Failures: []providercapacity.BackendCatalogFailure{{Backend: "codex", Err: context.DeadlineExceeded}},
+		}
+		partialSched := &Scheduler{
+			client:            client,
+			machine:           Machine{ID: "machine-test", Capacity: 1},
+			now:               func() time.Time { return now },
+			sessionID:         func() (string, error) { return "session-test-1", nil },
+			leaseTTL:          time.Minute,
+			heartbeatInterval: time.Minute,
+			nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now},
+			claims:            make(map[string]tracker.Lease),
+			nativeClaims:      make(map[string]nativeClaim),
+			claimPolicies:     make(map[string]claimPolicy),
+			providerReports: func(context.Context) ([]providercapacity.Report, error) {
+				return []providercapacity.Report{claudeReport}, partialTimeoutErr
+			},
+		}
+
+		// Healthy backend (claude) remains claimable when returned alongside PartialCatalogError.
+		var observedBackends []string
+		healthyReq := request
+		healthyReq.ProviderRequirement = func(_ context.Context, _ connector.Issue, reports []providercapacity.Report) (providercapacity.Requirement, error) {
+			for _, report := range reports {
+				observedBackends = append(observedBackends, report.Backend)
+				if report.Backend == "claude" {
+					return claudeReq, nil
+				}
+			}
+			return providercapacity.Requirement{}, providercapacity.ErrBackendAbsent
+		}
+		healthyResult, err := partialSched.claimPreviewCandidates(t.Context(), healthyReq, source, tracker.NativeClaim{MachineID: "machine-test", SessionID: "session-test-1"}, false)
+		if err != nil {
+			t.Fatalf("healthy backend claimPreviewCandidates() error = %v", err)
+		}
+		if len(healthyResult.Candidates) != 1 || healthyResult.Candidates[0].Issue.ID != string(issue.WorkItemID) {
+			t.Fatalf("healthy backend candidates = %+v, want %s", healthyResult.Candidates, issue.WorkItemID)
+		}
+		if !slices.Contains(observedBackends, "claude") {
+			t.Fatalf("ProviderRequirement observed backends = %v, want claude retained", observedBackends)
+		}
+		var degradedPartial *providercapacity.PartialCatalogError
+		if !errors.As(healthyResult.Degraded, &degradedPartial) || !errors.Is(healthyResult.Degraded, context.DeadlineExceeded) {
+			t.Fatalf("healthy backend Degraded = %v, want PartialCatalogError wrapping context.DeadlineExceeded", healthyResult.Degraded)
+		}
+
+		// Candidate requiring the stalled backend (codex) surfaces ErrSchedulingUnavailable + DeadlineExceeded
+		// instead of ErrNoClaimableWork, preserving the Hub claim hint for the instance retry owner.
+		stalledReq := request
+		stalledReq.ProviderRequirement = func(_ context.Context, _ connector.Issue, reports []providercapacity.Report) (providercapacity.Requirement, error) {
+			for _, report := range reports {
+				if report.Backend == "codex" {
+					return requirement, nil
+				}
+			}
+			return providercapacity.Requirement{}, providercapacity.ErrBackendAbsent
+		}
+		_, err = partialSched.claimPreviewCandidates(t.Context(), stalledReq, source, tracker.NativeClaim{MachineID: "machine-test", SessionID: "session-test-1"}, false)
+		var returnedPartial *providercapacity.PartialCatalogError
+		if !errors.Is(err, orchestrator.ErrSchedulingUnavailable) || !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &returnedPartial) {
+			t.Fatalf("stalled backend claimPreviewCandidates() error = %v, want ErrSchedulingUnavailable + PartialCatalogError + DeadlineExceeded", err)
+		}
+		if errors.Is(err, ErrNoClaimableWork) {
+			t.Fatalf("stalled backend error must not match ErrNoClaimableWork: %v", err)
+		}
+		if !source.NativeClient().ClaimHint() {
+			t.Fatal("Hub claim hint was cleared on partial catalog expiry")
+		}
+	})
+
+	t.Run("empty cache discovery context expiry during catalog observation reaches instance retry", func(t *testing.T) {
+		t.Parallel()
+		stalledSched := &Scheduler{
+			client:            client,
+			machine:           Machine{ID: "machine-test", Capacity: 1},
+			now:               func() time.Time { return now },
+			sessionID:         func() (string, error) { return "session-test-1", nil },
+			leaseTTL:          time.Minute,
+			heartbeatInterval: time.Minute,
+			nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now},
+			claims:            make(map[string]tracker.Lease),
+			nativeClaims:      make(map[string]nativeClaim),
+			claimPolicies:     make(map[string]claimPolicy),
+			providerReports: func(ctx context.Context) ([]providercapacity.Report, error) {
+				<-ctx.Done()
+				return nil, &providercapacity.PartialCatalogError{
+					Failures: []providercapacity.BackendCatalogFailure{{Backend: "codex", Err: ctx.Err()}},
+				}
+			},
+		}
+		expiredReq := request
+		expiredReq.BeginDiscovery = func(parent context.Context) (context.Context, context.CancelFunc) {
+			return context.WithDeadline(parent, time.Now().Add(-time.Second))
+		}
+		_, err := stalledSched.claimPreviewCandidates(t.Context(), expiredReq, source, tracker.NativeClaim{MachineID: "machine-test", SessionID: "session-test-1"}, false)
+		if !errors.Is(err, orchestrator.ErrSchedulingUnavailable) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expired discovery claimPreviewCandidates() error = %v, want ErrSchedulingUnavailable + context.DeadlineExceeded", err)
+		}
+		if errors.Is(err, ErrNoClaimableWork) {
+			t.Fatalf("expired discovery error must not match ErrNoClaimableWork: %v", err)
+		}
+		if !source.NativeClient().ClaimHint() {
+			t.Fatal("Hub claim hint was cleared on discovery catalog expiry")
+		}
+	})
+}
+
+type stalledInitializeTransport struct {
+	starts  int
+	methods []string
+}
+
+func (t *stalledInitializeTransport) NewTransport(context.Context) (codex.Transport, error) {
+	t.starts++
+	return t, nil
+}
+
+func (t *stalledInitializeTransport) Send(ctx context.Context, msg codex.Message) error {
+	if msg.Method != "" {
+		t.methods = append(t.methods, msg.Method)
+	}
+	return ctx.Err()
+}
+
+func (*stalledInitializeTransport) Receive(ctx context.Context) (codex.Message, error) {
+	<-ctx.Done()
+	return codex.Message{}, ctx.Err()
+}
+
+func (*stalledInitializeTransport) Close(context.Context) error { return nil }
+
+type startupRoundTestExecution struct {
+	verdicts []progresscheck.RoundInput
+	finished []string
+}
+
+func (*startupRoundTestExecution) Guard(ctx context.Context) (context.Context, func(), error) {
+	return ctx, func() {}, nil
+}
+
+func (*startupRoundTestExecution) Validate(context.Context) error { return nil }
+
+func (*startupRoundTestExecution) Start(context.Context, tracker.NativeExecutionIdentity) error {
+	return nil
+}
+
+func (*startupRoundTestExecution) Checkpoint(context.Context, tracker.NativeCheckpoint) error {
+	return nil
+}
+
+func (e *startupRoundTestExecution) Finish(_ context.Context, outcome string) error {
+	e.finished = append(e.finished, outcome)
+	return nil
+}
+
+func (*startupRoundTestExecution) Recovery() tracker.NativeRecovery {
+	return tracker.NativeRecovery{}
+}
+
+func (*startupRoundTestExecution) LatestRoundVerdict(context.Context) (*progresscheck.RoundVerdict, error) {
+	return nil, nil
+}
+
+func (e *startupRoundTestExecution) RecordRoundVerdict(_ context.Context, verdict progresscheck.RoundInput) error {
+	e.verdicts = append(e.verdicts, verdict)
+	return nil
+}
+
+func TestNativeImplementStalledCodexInitializeRoutesToInstanceOwner(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name          string
+		provider      string
+		readTimeout   time.Duration
+		stallTimeout  time.Duration
+		wantIdleError bool
+		wantHosted    bool
+	}{
+		{
+			name:         "default hosted provider read timeout",
+			readTimeout:  25 * time.Millisecond,
+			stallTimeout: 30 * time.Second,
+			wantHosted:   true,
+		},
+		{
+			name:          "local_ollama provider idle expiry",
+			provider:      "local_ollama",
+			stallTimeout:  25 * time.Millisecond,
+			wantIdleError: true,
+			wantHosted:    false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			transport := &stalledInitializeTransport{}
+			var serverOpts []codex.AppServerOption
+			if tt.readTimeout > 0 {
+				serverOpts = append(serverOpts, codex.WithReadTimeout(tt.readTimeout))
+			}
+			server, err := codex.NewAppServer(transport, serverOpts...)
+			if err != nil {
+				t.Fatalf("codex.NewAppServer() error = %v", err)
+			}
+			backend, err := codex.NewAgentBackend(server, codex.Options{StallTimeout: tt.stallTimeout})
+			if err != nil {
+				t.Fatalf("codex.NewAgentBackend() error = %v", err)
+			}
+			workspaces, err := workspace.NewFilesystem(workspace.FilesystemOptions{Root: t.TempDir()})
+			if err != nil {
+				t.Fatalf("workspace.NewFilesystem() error = %v", err)
+			}
+			cfg := config.Default()
+			cfg.Tracker.Kind = config.TrackerHubNative
+			cfg.Codex.ModelProvider = tt.provider
+			cfg.Codex.StallTimeoutMS = int(tt.stallTimeout / time.Millisecond)
+			cfg.Agent.MaxTurnDurationMS = int((5 * time.Minute) / time.Millisecond)
+			localRunner, err := runner.NewRunner(runner.Dependencies{
+				ProcessSource: emptyProcessSource,
+				Workflow:      config.Workflow{Config: cfg, Prompt: "Complete the native issue"},
+				Workspace:     workspaces,
+				AgentBackend:  backend,
+			})
+			if err != nil {
+				t.Fatalf("runner.NewRunner() error = %v", err)
+			}
+
+			execution := &startupRoundTestExecution{}
+			_, err = localRunner.Run(t.Context(), runner.RunRequest{
+				ProjectID: "local",
+				Mode:      runner.RunModeImplement,
+				Execution: execution,
+				Issue:     connector.Issue{ID: "wi_stalled_init", Identifier: "PRJ#1957", State: "Rework"},
+			})
+			if err == nil {
+				t.Fatal("Run() error = nil, want classified startup timeout")
+			}
+			if tt.wantIdleError && !errors.Is(err, sessiontimeout.ErrIdle) {
+				t.Fatalf("Run() error = %v, want sessiontimeout.ErrIdle", err)
+			}
+			capacityErr, ok := backendcapacity.As(err)
+			if !ok || capacityErr.Details.Type != backendcapacity.ErrorTypeTransientOverload || capacityErr.Details.Kind != backendcapacity.StartupTimeoutKind {
+				t.Fatalf("Run() error = %v (capacity=%+v, %v), want transient startup timeout", err, capacityErr, ok)
+			}
+			if capacityErr.Scope.Hosted() != tt.wantHosted {
+				t.Fatalf("capacity scope Hosted() = %v (provider=%q), want %v", capacityErr.Scope.Hosted(), capacityErr.Scope.Provider, tt.wantHosted)
+			}
+			decision, attributed := runner.FailureDecision(err)
+			if !attributed || decision.Outcome != "instance" {
+				t.Fatalf("FailureDecision() = %+v, %v, want instance", decision, attributed)
+			}
+			if len(execution.verdicts) != 0 {
+				t.Fatalf("round verdicts recorded on stalled initialize: %+v", execution.verdicts)
+			}
+			if transport.starts != 1 {
+				t.Fatalf("transport starts = %d, want 1 (no round loop continuation or judge)", transport.starts)
+			}
+			if len(transport.methods) != 1 || transport.methods[0] != "initialize" {
+				t.Fatalf("transport methods = %v, want [initialize]", transport.methods)
+			}
+		})
+	}
+}
+
+func TestProviderCatalogPartialTimeoutPreservesHealthyBackendClaims(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "private", "identity.json")
+		file, err := runnerauth.Initialize(path, "https://hub.test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		file.Identity.OrganizationID = "org_test"
+		file.Identity.ProjectIDs = []tracker.ProjectID{"prj_test"}
+		file.Identity.ExpiresAt = time.Now().Add(24 * time.Hour)
+		if err := runnerauth.Save(path, file); err != nil {
+			t.Fatal(err)
+		}
+
+		approved := policy.Descriptor{
+			SourceRevision: strings.Repeat("c", 40),
+			SourceDigest:   policy.Digest([]byte("source")),
+			ConfigDigest:   policy.Digest([]byte("config")),
+			Gates:          policy.Gates{Kind: "command", PlanReview: "human", PlanStopDigest: policy.Digest([]byte("Plan Review")), AutomatedReview: "optional", MergeMethod: "squash"},
+		}.WithID()
+
+		type heartbeatBody struct {
+			ProviderReports []providercapacity.Report `json:"provider_reports"`
+			Problems        []runnerauth.Problem      `json:"problems"`
+		}
+		var published []heartbeatBody
+		var previewItems []tracker.NativeIssue
+		var claimedIDs []tracker.NativeWorkItemID
+		transport := executionRoundTrip(func(r *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			w.Header().Set("Content-Type", "application/json")
+			now := time.Now().UTC()
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/capabilities"):
+				_ = json.NewEncoder(w).Encode(nativeCapabilities{
+					Version:        "test",
+					ProtocolMajors: []int{2},
+					EventSchemas:   []int{1},
+					Features: []string{
+						"native_issues",
+						"scoped_collaboration",
+						"repository_policy",
+						tracker.NativeExecutionCapability,
+						tracker.NativeProviderCapacityCapability,
+						tracker.NativeClaimPreviewCapacityCapability,
+					},
+				})
+			case strings.HasSuffix(r.URL.Path, "/projects/prj_test"):
+				_ = json.NewEncoder(w).Encode(tracker.NativeProject{ID: "prj_test", Profile: "native"})
+			case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+				var body heartbeatBody
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode heartbeat body: %v", err)
+				}
+				published = append(published, body)
+				_ = json.NewEncoder(w).Encode(runnerauth.RoutingSnapshot{
+					RunnerID: file.Identity.RunnerID,
+					Revision: 1,
+					Routing:  runnerauth.Routing{DisplayName: "Runner", State: "active", CapacityLimit: 2}.Normalized(),
+				})
+			case strings.HasSuffix(r.URL.Path, "/policy/observed"):
+				w.WriteHeader(http.StatusNoContent)
+			case strings.HasSuffix(r.URL.Path, "/claims/preview"):
+				_ = json.NewEncoder(w).Encode(tracker.NativeCapacityPage{Items: previewItems})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/claims"):
+				var req tracker.NativeClaim
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Errorf("decode claim request: %v", err)
+				}
+				claimedIDs = append(claimedIDs, req.WorkItemID)
+				var reservation *providercapacity.Reservation
+				if len(req.ProviderCandidates) == 1 {
+					requirement := req.ProviderCandidates[0].Requirement
+					reservation = &providercapacity.Reservation{
+						Requirement: requirement,
+						Report: providercapacity.Report{
+							Provider:     "anthropic",
+							Backend:      requirement.Backend,
+							AccountAlias: "local-runner",
+							Models:       []string{requirement.Model},
+							Availability: "available",
+							ObservedAt:   now,
+						},
+					}
+				}
+				_ = json.NewEncoder(w).Encode(tracker.NativeLease{
+					ID:                  tracker.LeaseID("lease_" + string(req.WorkItemID)),
+					WorkItemID:          req.WorkItemID,
+					PolicyID:            approved.ID,
+					FencingToken:        1,
+					IsolationPolicy:     &isolation.Policy{Tier: isolation.Sandbox},
+					ProviderReservation: reservation,
+					ServerTime:          now,
+					ExpiresAt:           now.Add(5 * time.Minute),
+				})
+			case strings.HasSuffix(r.URL.Path, "/claims"):
+				_ = json.NewEncoder(w).Encode(tracker.Page[tracker.NativeLease]{})
+			case strings.HasSuffix(r.URL.Path, "/work-items/wi_claude"):
+				_ = json.NewEncoder(w).Encode(tracker.NativeRecovery{
+					Issue: tracker.NativeIssue{
+						NativeReference:    tracker.NativeReference{OrganizationID: "org_test", ProjectID: "prj_test", WorkItemID: "wi_claude", Number: 2},
+						Title:              "Claude issue",
+						State:              "Todo",
+						SchedulingEligible: new(true),
+					},
+					ContinuationEligible: new(true),
+				})
+			case strings.HasSuffix(r.URL.Path, "/validate"):
+				_ = json.NewEncoder(w).Encode(runnerauth.Runner{
+					OrganizationID: file.Identity.OrganizationID,
+					Binding:        file.Identity.Binding,
+				})
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			}
+			return w.Result(), nil
+		})
+
+		client, err := newTestClient(t, Config{Now: time.Now, URL: file.HubURL, IdentityFile: path, HTTPClient: &http.Client{Transport: transport}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		probeCalls := 0
+		scheduler, err := newTestScheduler(client, SchedulerConfig{
+			OrganizationID:    "org_test",
+			NativeProjects:    map[string]tracker.ProjectID{"native": "prj_test"},
+			Machine:           Machine{BackendIsolation: isolation.Report{"codex": {isolation.NativeTrusted, isolation.Sandbox}, "claude": {isolation.NativeTrusted, isolation.Sandbox}}, ID: file.Identity.MachineID, Hostname: "host", DisplayName: "host", Capacity: 2, Version: "test"},
+			HeartbeatInterval: 30 * time.Second,
+			LeaseTTL:          time.Minute,
+			Now:               time.Now,
+			ProviderReports: func(context.Context) ([]providercapacity.Report, error) {
+				probeCalls++
+				claudeReport := providercapacity.Report{
+					Provider:     "anthropic",
+					Backend:      "claude",
+					AccountAlias: "local-runner",
+					Models:       []string{"sonnet"},
+					Availability: "available",
+					ObservedAt:   time.Now().UTC(),
+				}
+				if probeCalls == 1 {
+					return []providercapacity.Report{claudeReport}, &providercapacity.PartialCatalogError{
+						Failures: []providercapacity.BackendCatalogFailure{{Backend: "codex", Err: context.DeadlineExceeded}},
+					}
+				}
+				codexReport := providercapacity.Report{
+					Provider:     "openai",
+					Backend:      "codex",
+					AccountAlias: "local-runner",
+					Models:       []string{"sol"},
+					Availability: "available",
+					ObservedAt:   time.Now().UTC(),
+				}
+				return []providercapacity.Report{claudeReport, codexReport}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		heartbeatErr := scheduler.Heartbeat(t.Context())
+		var partialErr *providercapacity.PartialCatalogError
+		if !errors.Is(heartbeatErr, orchestrator.ErrSchedulingUnavailable) || !errors.Is(heartbeatErr, context.DeadlineExceeded) || !errors.As(heartbeatErr, &partialErr) {
+			t.Fatalf("Heartbeat() partial catalog timeout error = %v, want ErrSchedulingUnavailable + PartialCatalogError + DeadlineExceeded", heartbeatErr)
+		}
+		scheduler.SetHeartbeatBackoff(30 * time.Second)
+		if probeCalls != 1 || len(published) == 0 {
+			t.Fatalf("after initial heartbeat: probeCalls=%d published=%d, want 1 and >=1", probeCalls, len(published))
+		}
+		initial := published[len(published)-1]
+		if len(initial.ProviderReports) != 1 || initial.ProviderReports[0].Backend != "claude" || len(initial.Problems) != 0 {
+			t.Fatalf("initial partial heartbeat = %+v, want claude report with no problems", initial)
+		}
+
+		resolveRequirement := func(_ context.Context, issue connector.Issue, reports []providercapacity.Report) (providercapacity.Requirement, error) {
+			wantBackend := "claude"
+			wantModel := "sonnet"
+			if issue.ID == "wi_codex" {
+				wantBackend = "codex"
+				wantModel = "sol"
+			}
+			for _, report := range reports {
+				if report.Backend == wantBackend {
+					return providercapacity.Requirement{Role: runner.RoleCode, Backend: wantBackend, Model: wantModel}, nil
+				}
+			}
+			return providercapacity.Requirement{}, providercapacity.ErrBackendAbsent
+		}
+
+		// During backoff, a same-project claim requiring only timed-out backend A (codex) stays unavailable.
+		time.Sleep(5 * time.Second)
+		previewItems = []tracker.NativeIssue{{
+			NativeReference:    tracker.NativeReference{OrganizationID: "org_test", ProjectID: "prj_test", WorkItemID: "wi_codex", Number: 1},
+			Title:              "Codex issue",
+			State:              "Todo",
+			SchedulingEligible: new(true),
+		}}
+		codexIssues, err := scheduler.FetchCandidateIssues(t.Context(), orchestrator.SchedulingRequest{
+			ProjectID:           "native",
+			Policy:              approved,
+			AdmissionLimit:      1,
+			WorkflowStates:      []string{"Todo", "In Progress"},
+			ProviderRequirement: resolveRequirement,
+		})
+		if err != nil && !errors.Is(err, ErrNoClaimableWork) {
+			t.Fatalf("FetchCandidateIssues() for codex-only during backoff error = %v, want nil or ErrNoClaimableWork", err)
+		}
+		if len(codexIssues) != 0 || len(claimedIDs) != 0 {
+			t.Fatalf("timed-out backend A claimed during backoff: issues=%+v claimed=%+v", codexIssues, claimedIDs)
+		}
+
+		// During the same backoff window, a same-project claim requiring healthy backend B (claude) succeeds while skipping codex.
+		time.Sleep(5 * time.Second)
+		previewItems = []tracker.NativeIssue{
+			{
+				NativeReference:    tracker.NativeReference{OrganizationID: "org_test", ProjectID: "prj_test", WorkItemID: "wi_codex", Number: 1},
+				Title:              "Codex issue",
+				State:              "Todo",
+				SchedulingEligible: new(true),
+			},
+			{
+				NativeReference:    tracker.NativeReference{OrganizationID: "org_test", ProjectID: "prj_test", WorkItemID: "wi_claude", Number: 2},
+				Title:              "Claude issue",
+				State:              "Todo",
+				SchedulingEligible: new(true),
+			},
+		}
+		claudeIssues, err := scheduler.FetchCandidateIssues(t.Context(), orchestrator.SchedulingRequest{
+			ProjectID:           "native",
+			Policy:              approved,
+			AdmissionLimit:      1,
+			WorkflowStates:      []string{"Todo", "In Progress"},
+			ProviderRequirement: resolveRequirement,
+		})
+		if err != nil || len(claudeIssues) != 1 || claudeIssues[0].ID != "wi_claude" {
+			t.Fatalf("FetchCandidateIssues() for healthy backend B during backoff = (%+v, %v), want [wi_claude]", claudeIssues, err)
+		}
+		if !slices.Equal(claimedIDs, []tracker.NativeWorkItemID{"wi_claude"}) {
+			t.Fatalf("claimedIDs during backoff = %+v, want [wi_claude]", claimedIDs)
+		}
+		if probeCalls != 1 {
+			t.Fatalf("probeCalls during backoff = %d, want 1 (no re-probe before backoff elapses)", probeCalls)
+		}
+
+		// After backoff elapses, Heartbeat retries backend A and restores both backends.
+		beforeRecovery := len(published)
+		time.Sleep(25 * time.Second)
+		if err := scheduler.Heartbeat(t.Context()); err != nil {
+			t.Fatalf("recovered Heartbeat() error = %v", err)
+		}
+		if probeCalls != 2 || len(published) <= beforeRecovery {
+			t.Fatalf("after recovery: probeCalls=%d published=%d (before=%d), want 2 and new heartbeat", probeCalls, len(published), beforeRecovery)
+		}
+		recovered := published[len(published)-1]
+		if len(recovered.ProviderReports) != 2 || len(recovered.Problems) != 0 {
+			t.Fatalf("recovered heartbeat = %+v, want 2 backends and no problems", recovered)
+		}
+	})
 }

@@ -2,6 +2,31 @@ import * as Schema from "effect/Schema";
 
 const IdentityValue = Schema.Struct({ value: Schema.optional(Schema.String) });
 
+export const DecisionOption = Schema.Struct({
+  label: Schema.String,
+  consequence: Schema.String,
+  target_state: Schema.String,
+  recommended: Schema.optional(Schema.Boolean),
+});
+export type DecisionOption = typeof DecisionOption.Type;
+
+export const DecisionRequest = Schema.Struct({
+  summary: Schema.String,
+  question: Schema.String,
+  options: Schema.Array(DecisionOption),
+  custom_allowed: Schema.Boolean,
+  requested_by: Schema.optional(Schema.Struct({
+    kind: Schema.String,
+    principal_id: Schema.String,
+    display_name: Schema.optional(Schema.String),
+    agent: Schema.optional(Schema.String),
+  })),
+  requested_at: Schema.optional(Schema.String),
+  source_lane: Schema.optional(Schema.String),
+  attempt_id: Schema.optional(Schema.String),
+});
+export type DecisionRequest = typeof DecisionRequest.Type;
+
 export const AttemptDiagnostics = {
   runtime_freshness: Schema.optional(Schema.String),
   terminal_failure: Schema.optional(Schema.Struct({ summary: Schema.String })),
@@ -70,6 +95,7 @@ export const IssueExplanation = Schema.Struct({
     source_state: Schema.String,
     reason: Schema.optional(Schema.String),
     human_action: Schema.optional(Schema.String),
+    decision_request: Schema.optional(DecisionRequest),
   }),
   reasons: Schema.NullOr(Schema.Array(Schema.Struct({ code: Schema.String, detail: Schema.String, action: Schema.optional(Schema.String) }))),
   sources: Schema.NullOr(Schema.Array(Schema.Struct({ name: Schema.String, state: Schema.String, code: Schema.optional(Schema.String) }))),

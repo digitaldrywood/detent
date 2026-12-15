@@ -19,6 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/cloudentry/platformstore"
 	"github.com/digitaldrywood/detent/internal/hubsecrets"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 type StorageConfig struct {
@@ -97,6 +98,14 @@ func (t *entryTransaction) Rollback(ctx context.Context) error {
 }
 
 func (t *entryTransaction) ExecContext(ctx context.Context, query string, args ...any) (entryResult, error) {
+	t.postgres.MarkRawExec(query)
+	result, err := t.Exec(ctx, query, args...)
+	err = t.postgres.Classify(ctx, err)
+	return entryCommandTag{result}, err
+}
+
+func (t *entryTransaction) ExecOrganizationMutation(ctx context.Context, id string, query string, args ...any) (entryResult, error) {
+	t.postgres.MarkOrganizationMutated(tracker.OrganizationID(id))
 	result, err := t.Exec(ctx, query, args...)
 	err = t.postgres.Classify(ctx, err)
 	return entryCommandTag{result}, err
@@ -118,6 +127,11 @@ func (t *entryTransaction) QueryRowContext(ctx context.Context, query string, ar
 
 func (d *entryDatabase) ExecContext(ctx context.Context, query string, args ...any) (entryResult, error) {
 	tag, err := d.postgres.ExecEntry(ctx, entryWorkload(ctx), query, args...)
+	return entryCommandTag{tag}, err
+}
+
+func (d *entryDatabase) ExecOrganizationMutation(ctx context.Context, id string, query string, args ...any) (entryResult, error) {
+	tag, err := d.postgres.ExecOrganizationMutation(ctx, entryWorkload(ctx), tracker.OrganizationID(id), query, args...)
 	return entryCommandTag{tag}, err
 }
 func (d *entryDatabase) QueryContext(ctx context.Context, query string, args ...any) (entryRows, error) {

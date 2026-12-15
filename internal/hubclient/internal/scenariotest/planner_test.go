@@ -125,7 +125,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		fixture, _ := SchedulerFixtures.Load(h.Scheduler)
 		cfg := fixture.(*SchedulerFixture).Config
 		cfg.Now = h.Clock
-		cfg.ProviderReports = func() ([]providercapacity.Report, error) {
+		cfg.ProviderReports = func(context.Context) ([]providercapacity.Report, error) {
 			return []providercapacity.Report{{Provider: "openai", Backend: "codex", AccountAlias: "example", Models: []string{"provider_default"}, MaxConcurrent: 1, Availability: "available", ObservedAt: h.Clock().UTC()}}, nil
 		}
 		var err error

@@ -473,3 +473,60 @@ func TestServiceNamesSelectDistinctDefinitions(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenRegularServiceLogRejectsUnsafePaths(t *testing.T) {
+	t.Parallel()
+
+	for _, scenario := range []string{"symlink dir", "symlink file", "directory", "hardlink"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			foreign := filepath.Join(root, "foreign.txt")
+			if err := os.WriteFile(foreign, []byte("untouched"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			logDir := filepath.Join(root, "logs")
+			logPath := filepath.Join(logDir, "service.err.log")
+			switch scenario {
+			case "symlink dir":
+				targetDir := filepath.Join(root, "target-dir")
+				if err := os.MkdirAll(targetDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(targetDir, logDir); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink file":
+				if err := os.MkdirAll(logDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(foreign, logPath); err != nil {
+					t.Fatal(err)
+				}
+			case "directory":
+				if err := os.MkdirAll(logPath, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			case "hardlink":
+				if err := os.MkdirAll(logDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Link(foreign, logPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if file, err := OpenRegularServiceLog(logPath); err == nil {
+				_ = file.Close()
+				t.Fatalf("OpenRegularServiceLog(%s) succeeded, want error", scenario)
+			}
+			defPath := filepath.Join(root, "service", "detent.service")
+			if err := writeDefinition(Definition{Path: defPath, Content: "unit\n", StandardErrorPath: logPath}); err == nil {
+				t.Fatalf("writeDefinition(%s) succeeded, want error", scenario)
+			}
+			got, err := os.ReadFile(foreign)
+			if err != nil || string(got) != "untouched" {
+				t.Fatalf("foreign file = %q, %v; want untouched", got, err)
+			}
+		})
+	}
+}

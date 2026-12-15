@@ -336,6 +336,8 @@ func (s *Service) registerNativeRoutes(e *echo.Echo) {
 	e.POST(hubapi.NativeBase+"/claims", s.claimNativeIssue, worker)
 	e.POST(hubapi.NativeBase+"/claims/preview", s.previewProviderCandidates, worker)
 	e.GET(hubapi.NativeBase+"/claims/wait", s.waitNativeCandidates, worker)
+	e.GET(hubapi.NativeBase+"/provider-outages", s.listProviderOutages, read)
+	e.POST(hubapi.NativeBase+"/provider-outages", s.mutateProviderOutage, worker)
 	e.POST(hubapi.NativeBase+"/leases/:lease/renew", s.renewNativeLease, worker)
 	e.POST(hubapi.NativeBase+"/leases/:lease/release", s.releaseNativeLease, worker)
 	e.POST(hubapi.NativeBase+"/machines/register", s.registerNativeMachine, worker)

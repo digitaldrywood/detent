@@ -523,6 +523,27 @@ SELECT * FROM collaboration_events WHERE organization_id=sqlc.arg(organization_i
 -- name: RecordLatestClaimedSchedulerDecision :one
 SELECT * FROM collaboration_events WHERE organization_id=sqlc.arg(organization_id) AND project_id=sqlc.arg(project_id) AND work_item_id=sqlc.arg(work_item_id) AND type='scheduler.decision' AND scheduler_outcome='claimed' ORDER BY sequence DESC LIMIT 1;
 
+-- name: RecordHasScheduledImportNativeEvent :one
+SELECT EXISTS(
+  SELECT 1 FROM collaboration_events
+  WHERE organization_id=sqlc.arg(organization_id)
+    AND project_id=sqlc.arg(project_id)
+    AND work_item_id=sqlc.arg(work_item_id)
+    AND (
+      (type NOT IN ('issue.created', 'comment.imported', 'github.imported') AND NOT (type='comment.created' AND actor_kind='integration'))
+      OR (type='github.imported' AND to_state<>'')
+    )
+) AS has_native_event;
+
+-- name: RecordFirstGitHubImportEvent :one
+SELECT * FROM collaboration_events
+WHERE organization_id=sqlc.arg(organization_id)
+  AND project_id=sqlc.arg(project_id)
+  AND work_item_id=sqlc.arg(work_item_id)
+  AND type='github.imported'
+ORDER BY sequence ASC
+LIMIT 1;
+
 -- name: RecordGetVersionWorkItemID :one
 SELECT i.id AS issue_id,c.id AS change_id,c.project_id,v.repository FROM change_versions v JOIN change_requests c ON c.organization_id=v.organization_id AND c.id=v.change_id JOIN issues i ON i.organization_id=c.organization_id AND i.project_id=c.project_id AND i.native_id=c.work_item_id
 WHERE v.organization_id=sqlc.arg(organization_id) AND v.id=sqlc.arg(id);

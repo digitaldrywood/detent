@@ -58,6 +58,10 @@ func WaitOwned(_ context.Context, cmd *exec.Cmd, identity Identity) (error, erro
 	return waitWindowsJob(cmd, identity.GroupID)
 }
 
+func RetireOwned(_ context.Context, _ *exec.Cmd, identity Identity) error {
+	return Cleanup(identity.GroupID)
+}
+
 func waitWindowsJob(cmd *exec.Cmd, groupID int) (error, error) {
 	return cmd.Wait(), Cleanup(groupID)
 }

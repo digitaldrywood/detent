@@ -75,3 +75,84 @@ func TestMergeKeepsNativeSessionCorrelation(t *testing.T) {
 		})
 	}
 }
+
+func TestMergeRetainsRecentPhasesWhenHistoryIsFull(t *testing.T) {
+	at := time.Date(2026, time.November, 3, 12, 0, 0, 0, time.UTC)
+	var current *tracker.NativeRuntimeObservation
+	for i := range 128 {
+		phase := "implementation"
+		if i%2 == 1 {
+			phase = "waiting_cache_consumers"
+		}
+		merged := runtimeevidence.Merge(current, tracker.NativeRuntimeObservation{
+			Phase:       phase,
+			HeartbeatAt: at,
+		})
+		current = &merged
+		at = at.Add(time.Second)
+	}
+	if len(current.Phases) != 128 || current.PhasesDropped != 0 {
+		t.Fatalf("before overflow: len=%d dropped=%d, want 128/0", len(current.Phases), current.PhasesDropped)
+	}
+	for _, phase := range []string{"merging", "security_audit", "finalizing"} {
+		merged := runtimeevidence.Merge(current, tracker.NativeRuntimeObservation{
+			Phase:       phase,
+			HeartbeatAt: at,
+		})
+		current = &merged
+		at = at.Add(time.Second)
+	}
+	if len(current.Phases) != 128 || current.PhasesDropped != 3 {
+		t.Fatalf("after overflow: len=%d dropped=%d, want 128/3", len(current.Phases), current.PhasesDropped)
+	}
+	tail := current.Phases[len(current.Phases)-3:]
+	if tail[0].Name != "merging" || tail[0].FinishedAt.IsZero() || tail[1].Name != "security_audit" || tail[1].FinishedAt.IsZero() || tail[2].Name != "finalizing" || !tail[2].FinishedAt.IsZero() {
+		t.Fatalf("tail phases = %+v, want closed merging, closed security_audit, open finalizing", tail)
+	}
+	if !current.LandingEntered {
+		t.Fatal("LandingEntered = false after merging phase, want true")
+	}
+	for i := range 128 {
+		phase := "security_audit"
+		if i%2 == 1 {
+			phase = "finalizing"
+		}
+		merged := runtimeevidence.Merge(current, tracker.NativeRuntimeObservation{
+			Phase:       phase,
+			HeartbeatAt: at,
+		})
+		current = &merged
+		at = at.Add(time.Second)
+	}
+	if !current.LandingEntered {
+		t.Fatal("LandingEntered = false after merging phase was evicted, want true")
+	}
+	for _, phase := range current.Phases {
+		if phase.Name == "merging" {
+			t.Fatalf("expected merging to be evicted after 128 transitions: %+v", current.Phases)
+		}
+	}
+}
+
+func TestMergeStaleTimestampDoesNotRevertPhase(t *testing.T) {
+	t0 := time.Date(2026, time.November, 3, 12, 0, 0, 0, time.UTC)
+	t1 := t0.Add(5 * time.Second)
+	previous := runtimeevidence.Merge(nil, tracker.NativeRuntimeObservation{Phase: "implementation", HeartbeatAt: t0})
+	previous = runtimeevidence.Merge(&previous, tracker.NativeRuntimeObservation{Phase: "finalizing", HeartbeatAt: t1})
+
+	merged := runtimeevidence.Merge(&previous, tracker.NativeRuntimeObservation{Phase: "implementation", HeartbeatAt: t0})
+	if merged.Phase != "finalizing" {
+		t.Fatalf("merged.Phase = %q, want finalizing", merged.Phase)
+	}
+	if !merged.HeartbeatAt.Equal(t1) {
+		t.Fatalf("merged.HeartbeatAt = %v, want %v", merged.HeartbeatAt, t1)
+	}
+	if !reflect.DeepEqual(merged.Phases, previous.Phases) {
+		t.Fatalf("merged.Phases = %+v, want unchanged %+v", merged.Phases, previous.Phases)
+	}
+
+	sameTime := runtimeevidence.Merge(&merged, tracker.NativeRuntimeObservation{Phase: "review", HeartbeatAt: t1})
+	if sameTime.Phase != "review" {
+		t.Fatalf("sameTime.Phase = %q, want review", sameTime.Phase)
+	}
+}

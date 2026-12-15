@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   deduplicateProviderCapacities,
   ProviderCapacityCell,
+  ProviderFreshness,
   ProviderUsage,
   usageBarTone,
   UsageWindowCell,
@@ -96,6 +97,78 @@ describe("deduplicateProviderCapacities", () => {
     expect(result[0]!.capacity.usage_windows?.[0]?.percent_used).toBeUndefined();
     expect(result[0]!.capacity.usage_windows?.[0]?.observed_at).toBe("2026-12-04T20:55:00.123900Z");
   });
+
+  it.each([
+    {
+      name: "signed-out",
+      accountState: "signed_out" as const,
+      designWindows: [],
+      wantDesignPercent: undefined,
+    },
+    {
+      name: "explicitly unknown",
+      accountState: "unknown" as const,
+      designWindows: [
+        {
+          kind: "seven_day",
+          percent_used: 82,
+          observed_at: "2026-12-04T20:56:00Z",
+          reset_at: "2026-12-09T15:00:00Z",
+        },
+      ],
+      wantDesignPercent: 82,
+    },
+    {
+      name: "unlabeled signed-in",
+      accountState: "signed_in" as const,
+      designWindows: [
+        {
+          kind: "seven_day",
+          percent_used: 77,
+          observed_at: "2026-12-04T20:56:00Z",
+          reset_at: "2026-12-09T15:00:00Z",
+        },
+      ],
+      wantDesignPercent: 77,
+    },
+    {
+      name: "unlabeled legacy",
+      accountState: undefined,
+      designWindows: [
+        {
+          kind: "seven_day",
+          percent_used: 64,
+          observed_at: "2026-12-04T20:56:00Z",
+          reset_at: "2026-12-09T15:00:00Z",
+        },
+      ],
+      wantDesignPercent: 64,
+    },
+  ])("keeps a $name separately named backend distinct from a signed-in backend sharing the same alias", ({ accountState, designWindows, wantDesignPercent }) => {
+    const signedIn = makeCapacity(35, {
+      backend: "claude",
+      account_alias: "mac-studio",
+      account_label: "operator@example.com",
+      account_state: "signed_in",
+    });
+    const design = makeCapacity(undefined, {
+      backend: "claude-design",
+      account_alias: "mac-studio",
+      account_label: undefined,
+      account_state: accountState,
+      billing: "unknown",
+      usage_windows: designWindows,
+    });
+    const result = deduplicateProviderCapacities([signedIn, design]);
+    expect(result).toHaveLength(2);
+    const byBackend = new Map(result.map((entry) => [entry.capacity.backend, entry.capacity]));
+    expect(byBackend.get("claude")?.account_label).toBe("operator@example.com");
+    expect(byBackend.get("claude")?.account_state).toBe("signed_in");
+    expect(byBackend.get("claude")?.usage_windows?.[0]?.percent_used).toBe(35);
+    expect(byBackend.get("claude-design")?.account_state).toBe(accountState);
+    expect(byBackend.get("claude-design")?.account_label).toBeUndefined();
+    expect(byBackend.get("claude-design")?.usage_windows?.[0]?.percent_used).toBe(wantDesignPercent);
+  });
 });
 
 describe("usageBarTone", () => {
@@ -181,18 +254,116 @@ describe("windowElapsedPercent and ProviderCapacityCell pace/reset display", () 
     const trigger = screen.getByRole("button", {
       name: "claude · Subscription · operator@example.com · Alias: claude-alt",
     });
-    expect(screen.queryByText("operator@example.com")).toBeNull();
+    expect(trigger.querySelector("[data-provider-account]")?.textContent).toBe("operator@example.com");
+    expect(trigger.querySelector('[data-usage-window="weekly"]')).toBeTruthy();
+    expect(document.querySelector('[data-slot="popover-popup"]')).toBeNull();
 
     fireEvent.click(trigger);
-    expect(await screen.findByText("operator@example.com")).toBeTruthy();
-    expect(screen.getByText(/Alias: claude-alt/)).toBeTruthy();
+    expect(await screen.findByText(/Alias: claude-alt/)).toBeTruthy();
     expect(screen.getByText(/Resets in 4d/)).toBeTruthy();
-    expect(document.querySelector('[data-slot="popover-popup"]')).toBeTruthy();
+    expect(document.querySelector('[data-slot="popover-popup"]')?.textContent).toContain("Account: operator@example.com");
     expect(document.querySelector('[data-slot="tooltip-popup"]')).toBeNull();
 
     fireEvent.click(trigger);
     await waitFor(() => {
-      expect(screen.queryByText("operator@example.com")).toBeNull();
+      expect(document.querySelector('[data-slot="popover-popup"]')).toBeNull();
     });
+    expect(trigger.querySelector("[data-provider-account]")?.textContent).toBe("operator@example.com");
+  });
+
+  it.each([
+    { accountState: "signed_out" as const, windows: [], wantText: "Not signed in" },
+    { accountState: "unknown" as const, windows: [], wantText: "Account unknown" },
+    {
+      accountState: "unknown" as const,
+      windows: [
+        {
+          kind: "five_hour",
+          percent_used: 34,
+          observed_at: "2026-12-04T20:59:30Z",
+          reset_at: new Date(now + 2 * 60 * 60 * 1000).toISOString(),
+        },
+      ],
+      wantText: "Account unknown",
+    },
+  ])("renders $accountState account state inline and in the provider detail", async ({ accountState, windows, wantText }) => {
+    const capacity = makeCapacity(undefined, {
+      backend: "claude-design",
+      billing: windows.length > 0 ? "subscription" : "unknown",
+      account_label: undefined,
+      account_state: accountState,
+      usage_windows: windows,
+    });
+    render(
+      <ProviderCapacityCell runnerName="Example host" capacity={capacity} aliases={[]} now={now} />,
+    );
+    const trigger = screen.getByRole("button", {
+      name: `claude-design · ${windows.length > 0 ? "Subscription" : "Billing unknown"} · ${wantText}`,
+    });
+    expect(trigger.querySelector("[data-provider-account]")?.textContent).toContain(wantText);
+    if (windows.length > 0) {
+      expect(trigger.querySelector('[data-usage-window="five_hour"]')).toBeTruthy();
+    }
+    fireEvent.click(trigger);
+    expect((await screen.findAllByText(wantText)).length).toBeGreaterThanOrEqual(1);
+    expect(document.querySelector('[data-slot="popover-popup"]')?.textContent).toContain(`Account: ${wantText}`);
+  });
+});
+
+describe("ProviderUsage hourly freshness", () => {
+  it("stays fresh between hourly polls with future reset and marks stale after a missed refresh or reset expiry", () => {
+    const betweenPolls = makeCapacity(42, {
+      observed_at: new Date(now - 55 * 60 * 1000).toISOString(),
+      usage_windows: [{
+        kind: "five_hour",
+        percent_used: 42,
+        observed_at: new Date(now - 55 * 60 * 1000).toISOString(),
+        reset_at: new Date(now + 2 * 60 * 60 * 1000).toISOString(),
+      }],
+    });
+    const { rerender } = render(<>
+      <UsageWindowCell capacity={betweenPolls} kind="five_hour" now={now} />
+      <ProviderFreshness capacity={betweenPolls} now={now} />
+      <ProviderUsage capacity={betweenPolls} now={now} />
+    </>);
+    expect(screen.getByRole("meter").getAttribute("aria-label")).toBe("five hour · 42% used");
+    expect(screen.getByLabelText("Observed 55 minutes ago")).toBeTruthy();
+    expect(screen.queryByText("Stale")).toBeNull();
+
+    const missedRefresh = makeCapacity(42, {
+      observed_at: new Date(now - 2 * 60 * 60 * 1000).toISOString(),
+      usage_windows: [{
+        kind: "five_hour",
+        percent_used: 42,
+        observed_at: new Date(now - 2 * 60 * 60 * 1000).toISOString(),
+        reset_at: new Date(now + 2 * 60 * 60 * 1000).toISOString(),
+      }],
+    });
+    rerender(<>
+      <UsageWindowCell capacity={missedRefresh} kind="five_hour" now={now} />
+      <ProviderFreshness capacity={missedRefresh} now={now} />
+      <ProviderUsage capacity={missedRefresh} now={now} />
+    </>);
+    expect(screen.getByRole("meter").getAttribute("aria-label")).toBe("five hour · 42% used · Stale");
+    expect(screen.getByLabelText("Stale · observed 2 hours ago")).toBeTruthy();
+    expect(screen.getByText("Stale")).toBeTruthy();
+
+    const resetExpired = makeCapacity(42, {
+      observed_at: new Date(now - 30 * 1000).toISOString(),
+      usage_windows: [{
+        kind: "five_hour",
+        percent_used: 42,
+        observed_at: new Date(now - 30 * 1000).toISOString(),
+        reset_at: new Date(now).toISOString(),
+      }],
+    });
+    rerender(<>
+      <UsageWindowCell capacity={resetExpired} kind="five_hour" now={now} />
+      <ProviderFreshness capacity={resetExpired} now={now} />
+      <ProviderUsage capacity={resetExpired} now={now} />
+    </>);
+    expect(screen.getByRole("meter").getAttribute("aria-label")).toBe("five hour · 42% used · Stale");
+    expect(screen.getByLabelText(/^Stale · observed/)).toBeTruthy();
+    expect(screen.getByText("Stale")).toBeTruthy();
   });
 });

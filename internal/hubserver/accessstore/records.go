@@ -294,6 +294,7 @@ type Reader interface {
 	AuthorizeAccess(context.Context, Authority, time.Time) (Member, error)
 	AccessSecret(context.Context, tracker.ProjectID, string) (Secret, error)
 	AccessSecrets(context.Context, tracker.ProjectID, string, int) ([]Secret, error)
+	AccessSecretsNeedingRewrap(context.Context, int, tracker.ProjectID, string, int) ([]Secret, error)
 	FirstProjectAccessSecret(context.Context, string) (Secret, error)
 }
 

@@ -20,42 +20,55 @@ type githubDelivery struct {
 	Event       string    `json:"event"`
 }
 
-func (s *Service) githubReplayWindow(ctx context.Context) (time.Time, time.Time) {
-	before := s.config.Now()
+func (s *Service) githubReplaySince(ctx context.Context, before time.Time) time.Time {
 	if s.config.GitHubApp == nil || len(s.config.GitHubWebhookSecret) == 0 {
-		return time.Time{}, before
+		return time.Time{}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	organizations, err := s.registry.List(ctx)
-	if err != nil {
-		s.config.Logger.Warn("read GitHub replay window", "error", err)
-		return time.Time{}, before
+	pageSize := s.config.githubRouteDiscoveryPageSize
+	if pageSize <= 0 {
+		pageSize = githubRouteDiscoveryPageSize
 	}
 	var since time.Time
-	for _, organization := range organizations {
-		if organization.State != "ready" {
-			continue
-		}
-		status, raw, err := s.serviceCall(ctx, organization, "/internal/v1/github/receipt", struct{}{}, nil)
-		if err == nil && status != http.StatusOK {
-			err = fmt.Errorf("tenant GitHub receipt returned %d", status)
-		}
-		var receipt struct {
-			ReceivedAt *time.Time `json:"received_at"`
-		}
-		if err == nil {
-			err = json.Unmarshal(raw, &receipt)
-		}
+	cursor := ""
+	for {
+		page, err := s.readyOrganizationsPage(ctx, cursor, pageSize)
 		if err != nil {
-			s.config.Logger.Warn("read GitHub replay window", "organization", organization.ID, "error", err)
-			return time.Time{}, before
+			s.config.Logger.Warn("read GitHub replay window", "error", err)
+			return time.Time{}
 		}
-		if receipt.ReceivedAt != nil && receipt.ReceivedAt.After(since) {
-			since = *receipt.ReceivedAt
+		if len(page) == 0 {
+			return since
 		}
+		for _, organization := range page {
+			if ctx.Err() != nil {
+				return time.Time{}
+			}
+			cutoff := before.UTC()
+			status, raw, err := s.serviceCall(ctx, organization, "/internal/v1/github/receipt", struct {
+				Before *time.Time `json:"before,omitempty"`
+			}{Before: &cutoff}, nil)
+			if err == nil && status != http.StatusOK {
+				err = fmt.Errorf("tenant GitHub receipt returned %d", status)
+			}
+			var receipt struct {
+				ReceivedAt *time.Time `json:"received_at"`
+			}
+			if err == nil {
+				err = json.Unmarshal(raw, &receipt)
+			}
+			if err != nil {
+				s.config.Logger.Warn("read GitHub replay window", "organization", organization.ID, "error", err)
+				return time.Time{}
+			}
+			if receipt.ReceivedAt != nil && receipt.ReceivedAt.After(since) {
+				since = *receipt.ReceivedAt
+			}
+		}
+		if len(page) < pageSize {
+			return since
+		}
+		cursor = page[len(page)-1].ID
 	}
-	return since, before
 }
 
 func (s *Service) replayGitHubDeliveries(ctx context.Context, since, before time.Time) {

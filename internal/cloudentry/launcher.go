@@ -1,13 +1,13 @@
 package cloudentry
 
-import "github.com/digitaldrywood/detent/internal/cloudentry/tenant"
+import (
+	"time"
+
+	"github.com/digitaldrywood/detent/internal/cloudentry/tenant"
+)
 
 type TenantSpec = tenant.TenantSpec
 
 type Launcher = tenant.Launcher
 
-type TenantExitError = tenant.TenantExitError
-
-type ExecLauncher = tenant.ExecLauncher
-
-const tenantProbeInterval = tenant.ProbeInterval
+const tenantProbeInterval = 250 * time.Millisecond

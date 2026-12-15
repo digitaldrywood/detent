@@ -354,6 +354,7 @@ SELECT count(*),count(*) FILTER (WHERE EXISTS (
 	cfg.Postgres.Pool.ServingConnections = 2
 	cfg.SecretKeys = secretTestKeys(t, "1", "1")
 	cfg.Workspace = &WorkspaceConfig{Enabled: true}
+	cfg.PlatformDefectProject = &PlatformDefectProject{OrganizationID: "org_startup", ProjectID: "project_example"}
 	cfg.Hosted.WorkOSOrganizationID = "provider_" + cfg.Hosted.OrganizationID
 	provider := cfg.Hosted.Provider
 	if _, err := provider.CreateMembership(t.Context(), "user_owner", "provider_org_startup", "owner"); err != nil {
@@ -724,6 +725,10 @@ SELECT count(*),count(*) FILTER (WHERE EXISTS (
 		data.Sequence++
 		data.Handoff = nil
 		data.Outcome = "failed"
+		data.TerminalFailure = &tracker.NativeTerminalFailure{
+			Stage: "implement", Attribution: "instance", ErrorClass: "protocol",
+			Error: "backend protocol unavailable", ObservedAt: now, Source: "backend", Coverage: "complete",
+		}
 		finished := tracker.NativeRunEvent{Mutation: tracker.Mutation{IdempotencyKey: "finish_" + attemptID}, Type: "run.finished", SchemaVersion: 1, Data: data}
 		requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path, workerToken, finished), http.StatusOK)
 		if len(retainLease) == 0 || !retainLease[0] {

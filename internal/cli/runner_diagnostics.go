@@ -106,6 +106,9 @@ func collectRunnerProviderChecks(ctx context.Context, cfg workflowconfig.Config,
 			checks.ProviderKinds = append(checks.ProviderKinds, backend.Kind)
 		}
 		result := runnerauth.BackendSignIn{ID: backend.ID, Kind: backend.Kind, Status: runnerauth.BackendSignInUnknown}
+		if backend.Kind == workflowconfig.AgentBackendAntigravity {
+			result.Home = strings.TrimSpace(backend.AntigravityOptions().Home)
+		}
 		switch backend.Kind {
 		case workflowconfig.AgentBackendCodex, workflowconfig.AgentBackendClaudeCode, workflowconfig.AgentBackendAntigravity:
 			probeCtx, cancel := context.WithTimeout(ctx, doctorCheckTimeout)
@@ -137,7 +140,7 @@ func collectRunnerProviderChecks(ctx context.Context, cfg workflowconfig.Config,
 func probeRunnerProviderAuth(ctx context.Context, backend workflowconfig.AgentBackend) bool {
 	switch backend.Kind {
 	case workflowconfig.AgentBackendCodex:
-		factory, _, err := newCodexTransportFactory(backend.Command, backend.CodexOptions().Shell, codexprofile.PrepareCommandForRuntime)
+		factory, _, err := codexprofile.NewTransportFactoryContext(ctx, backend.Command, backend.CodexOptions().Shell, buildCodexCommandFromConfig, codexprofile.PrepareCommandForRuntimeContext)
 		if err != nil {
 			return false
 		}

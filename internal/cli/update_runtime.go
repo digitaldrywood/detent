@@ -89,6 +89,7 @@ func newRuntimeUpdateScheduler(
 		ReserveIdle:      reserveIdle,
 		ReserveDrain:     reserveDrain,
 		Logger:           logger,
+		Wait:             cfg.updateWait,
 		StatePath:        runtimeUpdateStatePath(cfg),
 		RunningBuild:     runnerRunningBuild(ctx, cfg.Build, cfg.Version),
 		ApplyOptions: detentupdate.ApplyOptions{
@@ -134,18 +135,13 @@ func newRuntimeUpdateScheduler(
 			return nil, errors.New("worker release service is unavailable")
 		}
 		workersRoot := filepath.Join(filepath.Dir(runtimeUpdateStatePath(cfg)), "workers")
-		if err := pruneStaleControllerArtifactRoots(workersRoot, os.Getpid(), controllerProcessAlive); err != nil {
-			runtimeLogger := logger
-			if runtimeLogger == nil {
-				runtimeLogger = slog.Default()
-			}
-			runtimeLogger.Warn("prune stale controller execution caches", "error", err)
-		}
 		artifactRoot := workersRoot
 		if cfg.Restart != nil && cfg.Restart.control != nil {
 			artifactRoot = filepath.Join(workersRoot, fmt.Sprintf("controller-%d", os.Getpid()))
+			schedulerConfig.WorkerArtifacts, err = detentupdate.NewControllerWorkerArtifacts(service, workersRoot, artifactRoot)
+		} else {
+			schedulerConfig.WorkerArtifacts, err = detentupdate.NewWorkerArtifacts(service, artifactRoot)
 		}
-		schedulerConfig.WorkerArtifacts, err = detentupdate.NewWorkerArtifacts(service, artifactRoot)
 		if err != nil {
 			return nil, err
 		}

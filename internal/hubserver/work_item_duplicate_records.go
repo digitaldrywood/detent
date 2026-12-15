@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -481,6 +482,21 @@ func lockWorkItemDuplicateSource(ctx context.Context, w tenantstore.Writer, proj
 	return writer.LockDuplicateSource(ctx, project, sequence)
 }
 
+func verifyWorkItemDuplicateSourceSequence(ctx context.Context, w tenantstore.Writer, project tracker.ProjectID, sequence int64) error {
+	reader, ok := w.(searchstore.DuplicateSourceReader)
+	if !ok {
+		return hubapi.NativeWorkItemStorageUnavailable()
+	}
+	state, err := reader.DuplicateSourceState(ctx, project)
+	if err != nil {
+		return err
+	}
+	if state.Sequence != sequence {
+		return corestore.ErrRevisionConflict
+	}
+	return nil
+}
+
 type workItemMachinePriority struct {
 	plan    hubrecords.WorkItemRecordPlan
 	fields  hubrecords.WorkItemRecordFields
@@ -489,6 +505,10 @@ type workItemMachinePriority struct {
 }
 
 func (s *Service) prepareWorkItemMachinePriority(ctx context.Context, scope hubscope.NativeScope, occurrence hubrecords.WorkItemRecordPlan, priority *int) (*workItemMachinePriority, error) {
+	return s.prepareWorkItemMachinePriorityWithDetails(ctx, scope, nil, occurrence, priority)
+}
+
+func (s *Service) prepareWorkItemMachinePriorityWithDetails(ctx context.Context, scope hubscope.NativeScope, details attachment.DetailStore, occurrence hubrecords.WorkItemRecordPlan, priority *int) (*workItemMachinePriority, error) {
 	if err := hubrecords.RequireNativeEdit(occurrence.Issue, occurrence.Issue.Revision); err != nil {
 		return nil, err
 	}
@@ -497,7 +517,7 @@ func (s *Service) prepareWorkItemMachinePriority(ctx context.Context, scope hubs
 	plan.Issue.Revision++
 	plan.Issue.UpdatedAt = s.config.Clock().UTC().Truncate(time.Microsecond)
 	plan.Issue.LastActivityAt = plan.Issue.UpdatedAt
-	fields, err := s.PrepareWorkItemFields(ctx, scope.Organization, plan)
+	fields, err := s.PrepareWorkItemFieldsWithDetails(ctx, details, scope.Organization, plan)
 	if err != nil {
 		return nil, err
 	}
@@ -505,7 +525,10 @@ func (s *Service) prepareWorkItemMachinePriority(ctx context.Context, scope hubs
 	if err != nil {
 		return nil, err
 	}
-	content := eventstore.NewContent(s.RunDetailStore())
+	if details == nil {
+		details = s.RunDetailStore()
+	}
+	content := eventstore.NewContent(details)
 	version, err := content.PrepareCollaborationVersion(ctx, eventstore.CollaborationVersion{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: plan.Issue.WorkItemID, RecordID: string(plan.Issue.WorkItemID), Revision: int64(plan.Issue.Revision)}, raw)
 	if err != nil {
 		return nil, err

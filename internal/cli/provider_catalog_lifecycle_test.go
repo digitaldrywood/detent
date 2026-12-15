@@ -93,12 +93,12 @@ func TestRunnerProviderCatalogStartupRecovery(t *testing.T) {
 	if problems := runnerStartupProblems(manager.Registry()); len(problems) != 1 || problems[0].Code != "backend_probe_failed" {
 		t.Fatalf("catalog startup failure was not reported as a backend probe failure: %+v", problems)
 	}
-	reports, err := source()
+	reports, err := source(t.Context())
 	if err == nil || len(reports) != 0 || !strings.Contains(err.Error(), "authentication required") {
 		t.Fatalf("failed catalog became provider report: %+v %v", reports, err)
 	}
 	healthy.Store(true)
-	reports, err = source()
+	reports, err = source(t.Context())
 	if err != nil || len(reports) != 1 || !reports[0].Supports(providercapacity.Requirement{Backend: "codex", Model: "example-model"}) || !slices.Contains(reports[0].Models, "example-model") || slices.Contains(reports[0].Models, "invented-model") || reports[0].Availability != "unknown" {
 		t.Fatalf("recovered provider reports = %+v %v", reports, err)
 	}
@@ -118,11 +118,11 @@ func TestRunnerProviderCatalogStartupRecovery(t *testing.T) {
 
 type catalogStartupScheduling struct {
 	*startupNativeScheduling
-	source func() ([]providercapacity.Report, error)
+	source func(context.Context) ([]providercapacity.Report, error)
 }
 
-func (s *catalogStartupScheduling) PrepareProject(context.Context, string) error {
-	_, err := s.source()
+func (s *catalogStartupScheduling) PrepareProject(ctx context.Context, _ string) error {
+	_, err := s.source(ctx)
 	if err != nil {
 		return errors.Join(orchestrator.ErrSchedulingUnavailable, err)
 	}

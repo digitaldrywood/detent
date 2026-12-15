@@ -7,6 +7,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 func (r *Repository) ExecEntry(ctx context.Context, workload corestore.Workload, query string, args ...any) (pgconn.CommandTag, error) {
@@ -16,6 +17,20 @@ func (r *Repository) ExecEntry(ctx context.Context, workload corestore.Workload,
 	}
 	defer release()
 	tag, err := r.pool.Exec(ctx, query, args...)
+	if mutatesOrganizationsTable(query) {
+		r.InvalidateAllOrganizations()
+	}
+	return tag, mapError(ctx, err)
+}
+
+func (r *Repository) ExecOrganizationMutation(ctx context.Context, workload corestore.Workload, id tracker.OrganizationID, query string, args ...any) (pgconn.CommandTag, error) {
+	release, err := r.acquireEntry(ctx, workload)
+	if err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	defer release()
+	tag, err := r.pool.Exec(ctx, query, args...)
+	r.InvalidateOrganization(id)
 	return tag, mapError(ctx, err)
 }
 func (r *Repository) QueryEntry(ctx context.Context, workload corestore.Workload, query string, args ...any) (pgx.Rows, error) {

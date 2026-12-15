@@ -134,16 +134,16 @@ func (s *session) OutstandingQuestions(ctx context.Context, conversationID, atte
 	return conversationrecords.OutstandingQuestions(ctx, s.transactionHandle(), conversationID, attemptID, turnID, afterID, limit)
 }
 
-func (s *session) RestartQuestions(ctx context.Context, conversationID, afterID string, limit int) (conversationstore.QuestionPage, error) {
-	return conversationrecords.RestartQuestions(ctx, s.transactionHandle(), conversationID, afterID, limit)
+func (s *session) RestartQuestions(ctx context.Context, conversationID, afterID string, before time.Time, limit int) (conversationstore.QuestionPage, error) {
+	return conversationrecords.RestartQuestions(ctx, s.transactionHandle(), conversationID, afterID, before, limit)
 }
 
 func (s *session) Command(ctx context.Context, conversationID, key string) (conversationstore.Command, bool, error) {
 	return conversationrecords.Command(ctx, s.transactionHandle(), conversationID, key)
 }
 
-func (s *session) PendingCommands(ctx context.Context, conversationID, afterKey string, limit int) (conversationstore.CommandPage, error) {
-	return conversationrecords.PendingCommands(ctx, s.transactionHandle(), conversationID, afterKey, limit)
+func (s *session) PendingCommands(ctx context.Context, conversationID, afterKey string, before time.Time, limit int) (conversationstore.CommandPage, error) {
+	return conversationrecords.PendingCommands(ctx, s.transactionHandle(), conversationID, afterKey, before, limit)
 }
 
 func (s *session) PendingCoordinatorCommands(ctx context.Context, conversationID, afterKey string, limit int) (conversationstore.CommandPage, error) {

@@ -372,6 +372,21 @@ class SpriteBootstrapTests(unittest.TestCase):
             path = self.fake_bin / name
             path.write_text(STUB)
             path.chmod(0o755)
+        if shutil.which("timeout") is None:
+            timeout_shim = self.fake_bin / "timeout"
+            timeout_shim.write_text(
+                "#!/bin/bash\n"
+                "while [[ $# -gt 0 ]]; do\n"
+                "    case $1 in\n"
+                "        --kill-after=*) shift ;;\n"
+                "        -k|--kill-after|-s|--signal) shift 2 ;;\n"
+                "        --*) shift ;;\n"
+                "        *) shift; break ;;\n"
+                "    esac\n"
+                "done\n"
+                'exec "$@"\n'
+            )
+            timeout_shim.chmod(0o755)
         archives = [("go.tar.gz", "go/bin/go")]
         for arch, target in (("amd64", "x86_64-unknown-linux-musl"), ("arm64", "aarch64-unknown-linux-musl")):
             archives.extend((
@@ -1347,6 +1362,25 @@ class SpriteBootstrapTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(expected, result.stdout)
                 self.assertFalse(any(command in ("go", "npm") and args[:1] in (["clean"], ["cache"]) for command, args in self.calls() if [command, args] not in repairs))
+
+    def test_installation_checkpoint_precedes_signing_key_setup(self):
+        gh_hosts = self.home / ".config/gh/hosts.yml"
+        gh_hosts.parent.mkdir(parents=True, exist_ok=True)
+        gh_hosts.write_text("github.com:\n  user: example\n")
+        result = self.run_bootstrap()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        checkpoint_idx = next(
+            i for i, (name, args) in enumerate(calls)
+            if name == "sprite-env" and args[:2] == ["checkpoints", "create"]
+        )
+        signing_indices = [
+            i for i, (name, args) in enumerate(calls)
+            if name == "detent" and args[:3] == ["hub", "runner", "setup-signing"]
+        ]
+        self.assertTrue(signing_indices, f"expected setup-signing invocation in calls: {calls}")
+        self.assertLess(checkpoint_idx, signing_indices[0], "installation checkpoint must be created before per-Sprite signing key setup")
+        self.assertFalse((self.home / ".ssh/detent_signing_ed25519").exists())
 
 
 def setup_revision(manifest):

@@ -1,7 +1,7 @@
 package instancelock
 
 import (
-	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +14,11 @@ import (
 	"time"
 )
 
+const maxOwnerMetadataBytes = 4096
+
 var ErrHeld = errors.New("instance lock is held")
+var ErrIdentityChanged = errors.New("instance lock changed identity")
+var ErrMetadataTooLarge = errors.New("instance lock metadata exceeds size limit")
 
 var localLocks = struct {
 	sync.Mutex
@@ -24,6 +28,7 @@ var localLocks = struct {
 type Lock struct {
 	path      string
 	file      *os.File
+	owner     Owner
 	recovered *Recovery
 	closeOnce sync.Once
 	closeErr  error
@@ -31,6 +36,7 @@ type Lock struct {
 
 type Owner struct {
 	DashboardAddress string
+	Metadata         string
 	PID              int
 	Hostname         string
 	StartedAt        time.Time
@@ -70,6 +76,7 @@ type Inspection struct {
 	Status        Status
 	Owner         Owner
 	MetadataError error
+	Info          os.FileInfo
 }
 
 type Recovery struct {
@@ -108,6 +115,98 @@ func Acquire(path string) (*Lock, error) {
 		}
 		return nil, fmt.Errorf("acquire instance lock: %w", errors.Join(err, closeErr))
 	}
+	lock, err := finishAcquire(absolutePath, file)
+	if err != nil {
+		return nil, err
+	}
+	releaseClaim = false
+	return lock, nil
+}
+
+func AcquireExisting(path string) (*Lock, error) {
+	return AcquireExistingSameFile(path, nil)
+}
+
+func AcquireExistingSameFile(path string, expected os.FileInfo) (*Lock, error) {
+	absolutePath, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve instance lock path: %w", err)
+	}
+	if !claimLocal(absolutePath) {
+		owner, metadataErr := readLockedOwnerPath(absolutePath)
+		return nil, &HeldError{Path: absolutePath, Owner: owner, MetadataError: metadataErr}
+	}
+	releaseClaim := true
+	defer func() {
+		if releaseClaim {
+			releaseLocal(absolutePath)
+		}
+	}()
+
+	lstatInfo, err := os.Lstat(absolutePath)
+	if err != nil {
+		return nil, fmt.Errorf("stat instance lock: %w", err)
+	}
+	if !lstatInfo.Mode().IsRegular() || (expected != nil && !os.SameFile(expected, lstatInfo)) {
+		return nil, fmt.Errorf("open instance lock: %w", ErrIdentityChanged)
+	}
+	if lstatInfo.Size() > maxOwnerMetadataBytes {
+		return nil, fmt.Errorf("open instance lock: %w", ErrMetadataTooLarge)
+	}
+	file, err := os.OpenFile(absolutePath, os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open instance lock: %w", err)
+	}
+	fdInfo, err := file.Stat()
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("stat open instance lock: %w", err), file.Close())
+	}
+	if !fdInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fdInfo) || (expected != nil && !os.SameFile(expected, fdInfo)) {
+		return nil, errors.Join(ErrIdentityChanged, file.Close())
+	}
+	if fdInfo.Size() > maxOwnerMetadataBytes {
+		return nil, errors.Join(ErrMetadataTooLarge, file.Close())
+	}
+	if err := tryLock(file); err != nil {
+		owner, metadataErr := readLockedOwner(file)
+		closeErr := file.Close()
+		if errors.Is(err, ErrHeld) {
+			return nil, errors.Join(&HeldError{Path: absolutePath, Owner: owner, MetadataError: metadataErr}, closeErr)
+		}
+		return nil, fmt.Errorf("acquire instance lock: %w", errors.Join(err, closeErr))
+	}
+	pathInfo, err := os.Lstat(absolutePath)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("verify instance lock: %w", err), unlock(file), file.Close())
+	}
+	if !pathInfo.Mode().IsRegular() || !os.SameFile(fdInfo, pathInfo) || (expected != nil && !os.SameFile(expected, pathInfo)) {
+		return nil, errors.Join(ErrIdentityChanged, unlock(file), file.Close())
+	}
+	lockedInfo, err := file.Stat()
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("stat locked instance lock: %w", err), unlock(file), file.Close())
+	}
+	if lockedInfo.Size() > maxOwnerMetadataBytes {
+		return nil, errors.Join(ErrMetadataTooLarge, unlock(file), file.Close())
+	}
+	previousOwner, metadataErr := readOwner(file)
+	if errors.Is(metadataErr, ErrMetadataTooLarge) {
+		return nil, errors.Join(ErrMetadataTooLarge, unlock(file), file.Close())
+	}
+	if metadataErr != nil {
+		return nil, errors.Join(ErrIdentityChanged, unlock(file), file.Close())
+	}
+	lock := &Lock{
+		path:      absolutePath,
+		file:      file,
+		owner:     previousOwner,
+		recovered: &Recovery{Owner: previousOwner},
+	}
+	releaseClaim = false
+	return lock, nil
+}
+
+func finishAcquire(absolutePath string, file *os.File) (*Lock, error) {
 	previousOwner, metadataErr := readOwner(file)
 	owner, err := currentOwner()
 	if err != nil {
@@ -116,21 +215,37 @@ func Acquire(path string) (*Lock, error) {
 	if err := writeOwner(file, owner); err != nil {
 		return nil, errors.Join(err, unlock(file), file.Close())
 	}
-
-	releaseClaim = false
-	lock := &Lock{path: absolutePath, file: file}
+	lock := &Lock{path: absolutePath, file: file, owner: owner}
 	if !errors.Is(metadataErr, errEmptyOwner) {
 		lock.recovered = &Recovery{Owner: previousOwner, MetadataError: metadataErr}
 	}
 	return lock, nil
 }
 
+func (l *Lock) Stat() (os.FileInfo, error) {
+	if l == nil || l.file == nil {
+		return nil, os.ErrClosed
+	}
+	return l.file.Stat()
+}
+
 func (l *Lock) Close() error {
+	return l.close(true)
+}
+
+func (l *Lock) ClosePreservingOwner() error {
+	return l.close(false)
+}
+
+func (l *Lock) close(clear bool) error {
 	if l == nil {
 		return nil
 	}
 	l.closeOnce.Do(func() {
-		clearErr := clearOwner(l.file)
+		var clearErr error
+		if clear {
+			clearErr = clearOwner(l.file)
+		}
 		unlockErr := unlock(l.file)
 		closeErr := l.file.Close()
 		releaseLocal(l.path)
@@ -147,13 +262,36 @@ func (l *Lock) SetDashboardAddress(address string) error {
 	if err != nil || parseErr != nil || host == "" || number <= 0 || number > 65535 || strings.ContainsAny(address, "\r\n") {
 		return fmt.Errorf("invalid dashboard address %q", address)
 	}
-	if _, err := l.file.Seek(0, io.SeekEnd); err != nil {
-		return fmt.Errorf("seek instance metadata: %w", err)
-	}
-	if _, err := fmt.Fprintf(l.file, "dashboard_address=%s\n", address); err != nil {
+	next := l.owner
+	next.DashboardAddress = address
+	if err := writeOwner(l.file, next); err != nil {
 		return fmt.Errorf("write dashboard address: %w", err)
 	}
-	return l.file.Sync()
+	l.owner = next
+	return nil
+}
+
+func (l *Lock) Metadata() string {
+	if l == nil {
+		return ""
+	}
+	return l.owner.Metadata
+}
+
+func (l *Lock) SetMetadata(value string) error {
+	if l == nil || l.file == nil {
+		return os.ErrClosed
+	}
+	if strings.ContainsAny(value, "\r\n") {
+		return fmt.Errorf("invalid instance lock metadata %q", value)
+	}
+	next := l.owner
+	next.Metadata = value
+	if err := writeOwner(l.file, next); err != nil {
+		return fmt.Errorf("write instance lock metadata: %w", err)
+	}
+	l.owner = next
+	return nil
 }
 
 func (l *Lock) Recovery() (Recovery, bool) {
@@ -191,7 +329,16 @@ func Inspect(path string) (Inspection, error) {
 		return inspection, file.Close()
 	}
 
-	inspection.Owner, inspection.MetadataError = readOwner(file)
+	info, statErr := file.Stat()
+	if statErr != nil {
+		return Inspection{}, fmt.Errorf("stat instance lock: %w", errors.Join(statErr, unlock(file), file.Close()))
+	}
+	inspection.Info = info
+	if info.Size() > maxOwnerMetadataBytes {
+		inspection.MetadataError = ErrMetadataTooLarge
+	} else {
+		inspection.Owner, inspection.MetadataError = readOwner(file)
+	}
 	cleanupErr := errors.Join(unlock(file), file.Close())
 	if cleanupErr != nil {
 		return Inspection{}, fmt.Errorf("finish instance lock inspection: %w", cleanupErr)
@@ -216,14 +363,25 @@ func currentOwner() (Owner, error) {
 }
 
 func writeOwner(file *os.File, owner Owner) error {
-	if err := file.Truncate(0); err != nil {
-		return fmt.Errorf("truncate instance lock: %w", err)
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "\npid=%d\nhostname=%s\nstarted_at=%s\n", owner.PID, owner.Hostname, owner.StartedAt.Format(time.RFC3339Nano))
+	if owner.DashboardAddress != "" {
+		fmt.Fprintf(&buf, "dashboard_address=%s\n", owner.DashboardAddress)
+	}
+	if owner.Metadata != "" {
+		fmt.Fprintf(&buf, "metadata=%s\n", owner.Metadata)
+	}
+	if buf.Len() > maxOwnerMetadataBytes {
+		return ErrMetadataTooLarge
 	}
 	if _, err := file.Seek(0, 0); err != nil {
 		return fmt.Errorf("seek instance lock: %w", err)
 	}
-	if _, err := fmt.Fprintf(file, "\npid=%d\nhostname=%s\nstarted_at=%s\n", owner.PID, owner.Hostname, owner.StartedAt.Format(time.RFC3339Nano)); err != nil {
+	if _, err := file.Write(buf.Bytes()); err != nil {
 		return fmt.Errorf("write instance lock owner: %w", err)
+	}
+	if err := file.Truncate(int64(buf.Len())); err != nil {
+		return fmt.Errorf("truncate instance lock: %w", err)
 	}
 	if err := file.Sync(); err != nil {
 		return fmt.Errorf("sync instance lock owner: %w", err)
@@ -265,33 +423,63 @@ func readLockedOwner(file *os.File) (Owner, error) {
 }
 
 func scanOwner(file *os.File) (Owner, error) {
-	values := make(map[string]string, 3)
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		key, value, ok := strings.Cut(scanner.Text(), "=")
-		if ok {
-			values[strings.TrimSpace(key)] = strings.TrimSpace(value)
-		}
-	}
-	if err := scanner.Err(); err != nil {
+	data, err := io.ReadAll(io.LimitReader(file, maxOwnerMetadataBytes+1))
+	if err != nil {
 		return Owner{}, fmt.Errorf("read instance lock owner: %w", err)
 	}
-	if len(values) == 0 {
+	if len(data) > maxOwnerMetadataBytes {
+		return Owner{}, ErrMetadataTooLarge
+	}
+	if len(data) == 0 {
 		return Owner{}, errEmptyOwner
 	}
-	pid, err := strconv.Atoi(values["pid"])
-	if err != nil || pid <= 0 {
-		return Owner{}, fmt.Errorf("invalid pid %q", values["pid"])
+	if len(bytes.TrimSpace(data)) == 0 {
+		return Owner{}, errors.New("invalid instance lock metadata")
 	}
-	hostname := values["hostname"]
+
+	var (
+		pidRaw           string
+		hostname         string
+		startedAtRaw     string
+		dashboardAddress string
+		metadata         string
+	)
+	for line := range strings.SplitSeq(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		key, value, ok := strings.Cut(trimmed, "=")
+		if !ok {
+			return Owner{}, errors.New("invalid instance lock metadata line")
+		}
+		switch strings.TrimSpace(key) {
+		case "pid":
+			pidRaw = strings.TrimSpace(value)
+		case "hostname":
+			hostname = strings.TrimSpace(value)
+		case "started_at":
+			startedAtRaw = strings.TrimSpace(value)
+		case "dashboard_address":
+			dashboardAddress = strings.TrimSpace(value)
+		case "metadata":
+			metadata = strings.TrimSpace(value)
+		default:
+			return Owner{}, fmt.Errorf("unexpected instance lock metadata key %q", strings.TrimSpace(key))
+		}
+	}
+	pid, err := strconv.Atoi(pidRaw)
+	if err != nil || pid <= 0 {
+		return Owner{}, fmt.Errorf("invalid pid %q", pidRaw)
+	}
 	if hostname == "" {
 		return Owner{PID: pid}, errors.New("hostname is missing")
 	}
-	startedAt, err := time.Parse(time.RFC3339Nano, values["started_at"])
+	startedAt, err := time.Parse(time.RFC3339Nano, startedAtRaw)
 	if err != nil {
-		return Owner{PID: pid, Hostname: hostname}, fmt.Errorf("invalid started_at %q: %w", values["started_at"], err)
+		return Owner{PID: pid, Hostname: hostname}, fmt.Errorf("invalid started_at %q: %w", startedAtRaw, err)
 	}
-	return Owner{PID: pid, Hostname: hostname, StartedAt: startedAt, DashboardAddress: values["dashboard_address"]}, nil
+	return Owner{PID: pid, Hostname: hostname, StartedAt: startedAt, DashboardAddress: dashboardAddress, Metadata: metadata}, nil
 }
 
 func claimLocal(path string) bool {

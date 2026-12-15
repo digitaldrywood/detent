@@ -140,52 +140,21 @@ func TestRecordedBlockerPredicateRegistry(t *testing.T) {
 			wantOwner:  workpad.BlockerOwnerOrchestrator,
 		},
 		{
-			name: "budget exhaustion holds",
+			name: "retired budget capacity predicate clears",
 			blocker: typedTestBlocker(workpad.Predicate{
 				Type:      workpad.PredicateBudgetCapacity,
 				Scope:     "daily_budget",
 				Condition: "exhausted",
 			}),
-			prepare: func(orch *Orchestrator, _ *State, _ *connector.Issue, _ *blockerEvidenceTestConnector) {
-				orch.dailyBudgetStatus = fakeDailyBudgetStatusProvider{status: DailyBudgetStatus{Active: true, CurrentSpendUSD: 10, MaxUSD: 10}}
-			},
-			wantStatus: blockerEvidenceStatusHolds,
-			wantOwner:  workpad.BlockerOwnerOrchestrator,
-		},
-		{
-			name: "budget recovery clears",
-			blocker: typedTestBlocker(workpad.Predicate{
-				Type:      workpad.PredicateBudgetCapacity,
-				Scope:     "daily_budget",
-				Condition: "exhausted",
-			}),
-			prepare: func(orch *Orchestrator, _ *State, _ *connector.Issue, _ *blockerEvidenceTestConnector) {
-				orch.dailyBudgetStatus = fakeDailyBudgetStatusProvider{status: DailyBudgetStatus{Active: true, CurrentSpendUSD: 4, MaxUSD: 10}}
-			},
 			wantStatus: blockerEvidenceStatusCleared,
 			wantOwner:  workpad.BlockerOwnerOrchestrator,
 		},
 		{
-			name: "config fingerprint holds",
+			name: "retired config fingerprint predicate clears",
 			blocker: typedTestBlocker(workpad.Predicate{
 				Type:        workpad.PredicateConfigFingerprint,
 				Fingerprint: "config-a",
 			}),
-			prepare: func(orch *Orchestrator, _ *State, _ *connector.Issue, _ *blockerEvidenceTestConnector) {
-				orch.recoveryInspector = staticBlockedRecoveryInspector{fingerprint: "config-a"}
-			},
-			wantStatus: blockerEvidenceStatusHolds,
-			wantOwner:  workpad.BlockerOwnerOrchestrator,
-		},
-		{
-			name: "config fingerprint change clears",
-			blocker: typedTestBlocker(workpad.Predicate{
-				Type:        workpad.PredicateConfigFingerprint,
-				Fingerprint: "config-a",
-			}),
-			prepare: func(orch *Orchestrator, _ *State, _ *connector.Issue, _ *blockerEvidenceTestConnector) {
-				orch.recoveryInspector = staticBlockedRecoveryInspector{fingerprint: "config-b"}
-			},
 			wantStatus: blockerEvidenceStatusCleared,
 			wantOwner:  workpad.BlockerOwnerOrchestrator,
 		},
@@ -203,13 +172,14 @@ func TestRecordedBlockerPredicateRegistry(t *testing.T) {
 		{
 			name: "expired orchestrator predicate escalates",
 			blocker: func() workpad.Blocker {
-				blocker := typedTestBlocker(workpad.Predicate{Type: workpad.PredicateConfigFingerprint, Fingerprint: "config-a"})
+				present := false
+				blocker := typedTestBlocker(workpad.Predicate{Type: workpad.PredicateCheckPresence, Check: "CI", Present: &present})
 				expiresAt := now.Add(-time.Minute)
 				blocker.ExpiresAt = &expiresAt
 				return blocker
 			}(),
-			prepare: func(orch *Orchestrator, _ *State, _ *connector.Issue, _ *blockerEvidenceTestConnector) {
-				orch.recoveryInspector = staticBlockedRecoveryInspector{fingerprint: "config-a"}
+			prepare: func(_ *Orchestrator, _ *State, issue *connector.Issue, _ *blockerEvidenceTestConnector) {
+				issue.PullRequest = &connector.PullRequest{Number: 9, State: "OPEN"}
 			},
 			wantStatus:       blockerEvidenceStatusUnverifiable,
 			wantUnverifiable: true,
@@ -254,7 +224,6 @@ func TestRecordedBlockerRecoveryClearsWithinTick(t *testing.T) {
 	now := time.Date(2026, 8, 16, 18, 0, 0, 0, time.UTC)
 	tests := []struct {
 		name              string
-		fingerprint       string
 		wantTransition    bool
 		wantStatus        string
 		priorReworkLimit  bool
@@ -262,9 +231,8 @@ func TestRecordedBlockerRecoveryClearsWithinTick(t *testing.T) {
 		nativeDisposition bool
 		instanceOnly      bool
 	}{
-		{name: "condition remains admission evidence", fingerprint: "config-a", wantTransition: true},
-		{name: "condition clears", fingerprint: "config-b", wantTransition: true},
-		{name: "other current causes preserve recorded recovery order", fingerprint: "config-b", wantTransition: true, priorReworkLimit: true},
+		{name: "retired predicate clears immediately", wantTransition: true},
+		{name: "other current causes preserve recorded recovery order", wantTransition: true, priorReworkLimit: true},
 		{name: "stored native terminal prerequisite clears next tick", dependencyState: "Done", nativeDisposition: true, wantTransition: true},
 		{name: "stored native unfinished prerequisite retains hold evidence", dependencyState: "In Progress", nativeDisposition: true, wantStatus: blockerEvidenceStatusHolds},
 		{name: "instance-only blocker releases the issue", instanceOnly: true, wantTransition: true},
@@ -273,7 +241,6 @@ func TestRecordedBlockerRecoveryClearsWithinTick(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tracker := &dependencyAutoUnblockConnector{}
 			orch := blockedCauseTestOrchestrator(tracker)
-			orch.recoveryInspector = staticBlockedRecoveryInspector{fingerprint: tt.fingerprint}
 			issue := dependencyAutoUnblockIssue("issue-tick-evidence", blockedStatusState)
 			issue.WorkpadSignal = &workpad.Signal{
 				Source: workpad.SourceStructured,

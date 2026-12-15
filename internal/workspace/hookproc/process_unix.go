@@ -23,7 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 )
 
-const minimumWorkspaceProcessScanTimeout = 30 * time.Second
+const minimumWorkspaceProcessScanTimeout = MinimumProcessScanTimeout
 
 func ReapProcesses(ctx context.Context, path string, grace time.Duration) (int, error) {
 	path = strings.TrimSpace(path)
@@ -47,7 +47,11 @@ func ReapProcesses(ctx context.Context, path string, grace time.Duration) (int, 
 	// and reaping may inventory again after each signal. Bound a stalled stage,
 	// but renew the budget after each completed stage so healthy progress is not
 	// constrained by one aggregate wall-clock deadline.
-	ctx = withWorkspaceProcessScanBudget(ctx, max(2*grace, minimumWorkspaceProcessScanTimeout), context.WithTimeout)
+	withTimeout := context.WithTimeout
+	if custom, ok := ctx.Value(processScanTimeoutKey{}).(func(context.Context, time.Duration) (context.Context, context.CancelFunc)); ok && custom != nil {
+		withTimeout = custom
+	}
+	ctx = withWorkspaceProcessScanBudget(ctx, max(2*grace, minimumWorkspaceProcessScanTimeout), withTimeout)
 	scan := ReapProcessScanner
 	if source, ok := ctx.Value(processSourceKey{}).(ProcessSource); ok && source != nil && ctx.Value(hookOwnerKey{}) == nil {
 		scan = Scanner(source)
@@ -265,9 +269,13 @@ func runWorkspaceProcessScan(ctx context.Context, path string, scan Scanner) ([]
 	if !ok || budget.timeout <= 0 || budget.withTimeout == nil {
 		// Reconciliation also inventories processes without going through
 		// ReapProcesses. Give it the same stage budget as reaping.
+		withTimeout := context.WithTimeout
+		if custom, ok := ctx.Value(processScanTimeoutKey{}).(func(context.Context, time.Duration) (context.Context, context.CancelFunc)); ok && custom != nil {
+			withTimeout = custom
+		}
 		budget = workspaceProcessScanBudget{
 			timeout:     minimumWorkspaceProcessScanTimeout,
-			withTimeout: context.WithTimeout,
+			withTimeout: withTimeout,
 		}
 	}
 	scanCtx, cancel := budget.withTimeout(ctx, budget.timeout)

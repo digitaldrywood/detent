@@ -78,6 +78,7 @@ type NativeScope struct {
 
 type ProgressDefectOrigin interface {
 	AuthorizeProgressDefect(ctx context.Context, w tenantstore.Writer, owner any, scope NativeScope, leaseID tracker.LeaseID, fencingToken tracker.FencingToken) error
+	AuthorizePlatformDefect(owner any, organization tracker.OrganizationID, project tracker.ProjectID) error
 }
 
 func NativeRequestScope(c echo.Context) NativeScope {

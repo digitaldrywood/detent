@@ -169,6 +169,7 @@ func (s *Service) runnerOps() *runnerops.Service {
 		RevokeRunnerIdentity:   s.revokeRunnerIdentityCommand,
 		ApplyRunnerUpdate:      s.applyRunnerUpdateCommand,
 		UpdateRunnerCapacity:   s.updateRunnerCapacityCommand,
+		ClearCapacityOutages:   s.clearCapacityOutagesCommand,
 		UpdateRunnerRouting: func(ctx context.Context, scope hubscope.NativeScope, resource string, req runnerfleet.RunnerRoutingRequest) (any, error) {
 			return s.updateRunnerRoutingCommand(ctx, scope, resource, runnerRoutingRequest(req))
 		},
@@ -352,6 +353,7 @@ func (s *Service) registerRunnerRoutes(e *echo.Echo) {
 	admin := s.requireInstanceAdmin()
 	worker := s.requireAPIScope(hubapi.APIScopeWorker)
 	e.GET(runnerBase+"/:runner", s.getRunnerIdentity, worker)
+	e.PUT(runnerBase+"/:runner/signing-key", s.updateRunnerSigningKey, worker)
 	e.POST(runnerBase+"/:runner/renew", s.renewRunnerIdentity, worker)
 	e.POST(runnerBase+"/:runner/rotate", s.rotateRunnerIdentity, worker)
 	e.DELETE(runnerBase+"/:runner", s.revokeRunnerIdentity, admin)

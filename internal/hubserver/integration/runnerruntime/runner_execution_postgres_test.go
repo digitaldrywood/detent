@@ -80,7 +80,7 @@ func (h *runnerExecutionHost) ExecutionAvailability(tracker.NativeLease) time.Ti
 func (h *runnerExecutionHost) SetExecutionAvailability(_ tracker.NativeLease, value time.Time) {
 	h.available = value
 }
-func (h *runnerExecutionHost) ProviderObservations() func() ([]providercapacity.Report, error) {
+func (h *runnerExecutionHost) ProviderObservations() func(context.Context) ([]providercapacity.Report, error) {
 	return nil
 }
 

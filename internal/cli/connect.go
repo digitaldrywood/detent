@@ -206,9 +206,11 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 
 	errOut := cmd.ErrOrStderr()
 	selectedProvider := selectConnectProvider(opts.provider, providers, !opts.yes && deps.interactive != nil && deps.interactive(cmd.InOrStdin()), cmd.InOrStdin(), errOut)
-	tier := strings.TrimSpace(opts.isolationTier)
+	explicitTier := strings.TrimSpace(opts.isolationTier)
+	tier := explicitTier
+	detectedTier := ""
 	if tier == "" {
-		detectedTier := defaultConnectIsolationTier(ctx, deps)
+		detectedTier = defaultConnectIsolationTier(ctx, deps)
 		if detectedTier == isolation.NativeTrusted {
 			if deps.interactive != nil && deps.interactive(cmd.InOrStdin()) {
 				if !confirmConnectPromptDefaultNo(cmd.InOrStdin(), errOut, "Sandbox is unavailable on this machine. Continue with full host access (native-trusted)? [y/N] ") {
@@ -226,6 +228,7 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 		}
 		return fmt.Errorf("--isolation-tier must be sandbox or native-trusted: %w", err)
 	}
+	isolationNote := detectConnectIsolationNote(deps.goos, detectedTier, selectedProvider, providers)
 
 	var detectedRepo string
 	if !opts.noProject && deps.getwd != nil && deps.gitOrigin != nil {
@@ -265,9 +268,9 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 	}
 	var tokenResp oauth.TokenResponse
 	if remote {
-		tokenResp, err = connectOAuthDeviceLogin(ctx, client, baseURL, prefillName, deps.approvalNow, deps.approvalTimer, deps.approvalRand, errOut)
+		tokenResp, err = connectOAuthDeviceLogin(ctx, client, baseURL, prefillName, tier, isolationNote, deps.approvalNow, deps.approvalTimer, deps.approvalRand, errOut)
 	} else {
-		tokenResp, err = connectOAuthLogin(ctx, client, baseURL, prefillName, opts.noBrowser || ssh, deps.openBrowser, deps.approvalTimer, errOut)
+		tokenResp, err = connectOAuthLogin(ctx, client, baseURL, prefillName, tier, isolationNote, opts.noBrowser || ssh, deps.openBrowser, deps.approvalTimer, errOut)
 	}
 	if err != nil {
 		return err
@@ -283,6 +286,15 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 			return errors.New("sign-in returned an invalid runner name")
 		}
 		runnerName = name
+	}
+	if explicitTier == "" && tokenResp.RunnerIsolationTier != "" {
+		if err := isolation.ValidateTier(tokenResp.RunnerIsolationTier, deps.goos); err != nil {
+			if errors.Is(err, isolation.ErrSandboxUnavailable) {
+				return fmt.Errorf("%w; choose Full access (native-trusted) in the browser or pass --isolation-tier native-trusted", err)
+			}
+			return errors.New("sign-in returned an invalid agent access tier, so nothing was enrolled; run detent connect again")
+		}
+		tier = tokenResp.RunnerIsolationTier
 	}
 
 	approved, err := approvedConnectRunnerScope(tokenResp)
@@ -339,10 +351,15 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 		if tokenResp.RunnerName != "" && (runnerName != prefillName || strings.TrimSpace(opts.name) != "") {
 			requestedName = runnerName
 		}
-		name, err := keepConnectRunnerName(ctx, client, orgURL, tokenResp, registration, requestedName)
-		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("Could not apply or confirm the runner name. %v", err))
+		requestedTier := ""
+		if explicitTier != "" || tokenResp.RunnerIsolationTier != "" {
+			requestedTier = tier
 		}
+		name, savedTier, err := keepConnectRunnerSettings(ctx, client, orgURL, tokenResp, registration, requestedName, requestedTier)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("Could not apply or confirm the runner settings. %v", err))
+		}
+		tier = savedTier
 		if name != "" {
 			fmt.Fprintf(errOut, "Runner name: %q\n", name)
 		}
@@ -511,6 +528,22 @@ func defaultConnectIsolationTier(ctx context.Context, deps connectDeps) string {
 	return isolation.Sandbox
 }
 
+func detectConnectIsolationNote(goos, detectedTier, selectedProvider string, providers []string) string {
+	if isolation.ValidateTier(isolation.Sandbox, goos) != nil {
+		return oauth.RunnerIsolationNotePlatform
+	}
+	if selectedProvider == "agy" || slices.Contains(providers, "agy") {
+		return oauth.RunnerIsolationNoteAntigravity
+	}
+	if selectedProvider == "opencode" || slices.Contains(providers, "opencode") {
+		return oauth.RunnerIsolationNoteOpenCode
+	}
+	if detectedTier == isolation.NativeTrusted {
+		return oauth.RunnerIsolationNoteBackend
+	}
+	return ""
+}
+
 func normalizeCloudBaseURL(raw string) (string, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if trimmed == "" {
@@ -531,6 +564,8 @@ func connectOAuthLogin(
 	client *http.Client,
 	baseURL string,
 	runnerName string,
+	isolationTier string,
+	isolationNote string,
 	noBrowser bool,
 	openBrowser func(context.Context, string) error,
 	newTimer func(time.Duration) *time.Timer,
@@ -570,16 +605,20 @@ func connectOAuthLogin(
 
 	resource := baseURL + "/cli"
 	authParams := url.Values{
-		"client_id":                   {registered.ID},
-		"redirect_uri":                {redirectURI},
-		"response_type":               {"code"},
-		"state":                       {state},
-		"code_challenge":              {challenge},
-		"code_challenge_method":       {"S256"},
-		"runner_scope":                {"choose"},
-		oauth.RunnerNameEditParameter: {"true"},
-		"resource":                    {resource},
-		"scope":                       {oauth.ScopeCLI},
+		"client_id":                        {registered.ID},
+		"redirect_uri":                     {redirectURI},
+		"response_type":                    {"code"},
+		"state":                            {state},
+		"code_challenge":                   {challenge},
+		"code_challenge_method":            {"S256"},
+		"runner_scope":                     {"choose"},
+		oauth.RunnerNameEditParameter:      {"true"},
+		oauth.RunnerIsolationTierParameter: {isolationTier},
+		"resource":                         {resource},
+		"scope":                            {oauth.ScopeCLI},
+	}
+	if isolationNote != "" {
+		authParams.Set(oauth.RunnerIsolationNoteParameter, isolationNote)
 	}
 	authURL := baseURL + "/oauth/authorize?" + authParams.Encode()
 
@@ -658,14 +697,18 @@ func connectOAuthLogin(
 	if cb.runnerName != "" && token.RunnerName != "" && token.RunnerName != cb.runnerName {
 		return oauth.TokenResponse{}, errors.New("the runner name returned by Detent Cloud did not match the browser approval")
 	}
+	if cb.runnerIsolationTier != "" && token.RunnerIsolationTier != cb.runnerIsolationTier {
+		return oauth.TokenResponse{}, errors.New("the agent access choice you approved was not returned by Detent Cloud, so nothing was enrolled; run detent connect again")
+	}
 	return token, nil
 }
 
 type connectCallback struct {
-	code        string
-	runnerScope string
-	runnerName  string
-	err         error
+	code                string
+	runnerScope         string
+	runnerName          string
+	runnerIsolationTier string
+	err                 error
 }
 
 func validateConnectCallback(query url.Values, state, issuer string) (connectCallback, bool) {
@@ -682,7 +725,12 @@ func validateConnectCallback(query url.Values, state, issuer string) (connectCal
 	if code == "" {
 		return connectCallback{}, false
 	}
-	return connectCallback{code: code, runnerScope: query.Get("runner_scope"), runnerName: query.Get("runner_name")}, true
+	return connectCallback{
+		code:                code,
+		runnerScope:         query.Get("runner_scope"),
+		runnerName:          query.Get("runner_name"),
+		runnerIsolationTier: query.Get(oauth.RunnerIsolationTierParameter),
+	}, true
 }
 
 const connectCallbackReturn = "You can close this tab and return to your terminal."
@@ -1079,31 +1127,47 @@ func backupConnectFile(path string) (string, error) {
 	return candidate, nil
 }
 
-func keepConnectRunnerName(ctx context.Context, client *http.Client, orgURL string, token oauth.TokenResponse, registration runnerRegistration, requestedName string) (string, error) {
+func keepConnectRunnerSettings(ctx context.Context, client *http.Client, orgURL string, token oauth.TokenResponse, registration runnerRegistration, requestedName, requestedTier string) (string, string, error) {
 	authorized, err := hubclient.New(hubclient.Config{
 		URL: orgURL, HTTPClient: client, TokenSource: func() string { return token.AccessToken },
 	})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	fleet, err := hubclient.NewFleetClient(authorized, tracker.OrganizationID(token.OrganizationID), nil)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	runner, err := fleet.RunnerRouting(ctx, registration.RunnerID)
 	if err != nil {
-		return "", fmt.Errorf("read runner routing: %w", err)
+		return "", "", fmt.Errorf("read runner routing: %w", err)
 	}
 	if runner.RunnerID != registration.RunnerID || runner.OrganizationID != tracker.OrganizationID(token.OrganizationID) {
-		return "", errors.New("the Hub returned routing for a different runner")
+		return "", "", errors.New("the Hub returned routing for a different runner")
 	}
-	if requestedName == "" || requestedName == runner.DisplayName {
-		return runner.DisplayName, nil
+	nameChanged := requestedName != "" && requestedName != runner.DisplayName
+	tierChanged := requestedTier != "" && requestedTier != runner.IsolationTier
+	if !nameChanged && !tierChanged {
+		return runner.DisplayName, runner.IsolationTier, nil
 	}
-	if err := fleet.RenameRunner(ctx, registration.RunnerID, runner.Revision, requestedName); err != nil {
-		return "", fmt.Errorf("save runner name: %w", err)
+	if nameChanged && !tierChanged {
+		if err := fleet.RenameRunner(ctx, registration.RunnerID, runner.Revision, requestedName); err != nil {
+			return runner.DisplayName, runner.IsolationTier, fmt.Errorf("save runner name: %w", err)
+		}
+		return requestedName, runner.IsolationTier, nil
 	}
-	return requestedName, nil
+	updated := runner.Routing
+	if nameChanged {
+		updated.DisplayName = requestedName
+	}
+	updated.IsolationTier = requestedTier
+	if err := fleet.UpdateRunner(ctx, registration.RunnerID, runnerauth.RoutingChange{
+		Routing:          updated,
+		ExpectedRevision: runner.Revision,
+	}); err != nil {
+		return runner.DisplayName, runner.IsolationTier, fmt.Errorf("save runner access tier: %w", err)
+	}
+	return updated.DisplayName, updated.IsolationTier, nil
 }
 
 func createConnectEnrollment(ctx context.Context, client *http.Client, orgURL, orgID, accessToken string, approved connectRunnerScope) (string, error) {

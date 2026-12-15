@@ -187,3 +187,22 @@ func TestRunnerRequestBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestRunnerWindowsSweepAdvancesMinuteAtActiveLimit(t *testing.T) {
+	t.Parallel()
+	rw := NewRunnerWindows()
+	base := time.Date(2026, time.May, 1, 12, 0, 10, 0, time.UTC)
+	for i := range 80 {
+		org := tracker.OrganizationID(fmt.Sprintf("org_rw_%03d", i))
+		rw.Admit(org, 1, base, "runner_1", "GET /items", 1, nil)
+	}
+	next := base.Add(time.Minute)
+	wantMinute := next.Unix() / 60 * 60
+	rw.Admit("org_rw_000", 1, next, "runner_1", "GET /items", 1, nil)
+	rw.mu.Lock()
+	gotMinute := rw.lastSweepMinute
+	rw.mu.Unlock()
+	if gotMinute != wantMinute {
+		t.Fatalf("lastSweepMinute = %d, want %d after bounded sweep with >64 active scopes", gotMinute, wantMinute)
+	}
+}

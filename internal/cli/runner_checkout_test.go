@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -27,15 +28,19 @@ import (
 func TestPrepareRunnerCheckout(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name      string
-		existing  string
-		url       string
-		fail      bool
-		wantClone bool
-		wantError bool
+		name           string
+		existing       string
+		existingDetent bool
+		symlinkDetent  bool
+		cloneDetent    bool
+		url            string
+		fail           bool
+		wantClone      bool
+		wantError      bool
 	}{
-		{name: "missing checkout", url: "https://github.com/acme/orders.git", wantClone: true},
-		{name: "existing checkout", existing: ".git", url: "https://github.com/acme/orders.git"},
+		{name: "missing checkout", url: "https://github.com/acme/orders.git", cloneDetent: true, wantClone: true},
+		{name: "existing checkout", existing: ".git", existingDetent: true, url: "https://github.com/acme/orders.git"},
+		{name: "existing checkout symlink detent", existing: ".git", symlinkDetent: true, url: "https://github.com/acme/orders.git"},
 		{name: "occupied directory", existing: "operator-file", url: "https://github.com/acme/orders.git", wantError: true},
 		{name: "unbound project", wantError: true},
 		{name: "URL credentials refused", url: "https://secret@github.com/acme/orders.git", wantError: true},
@@ -44,12 +49,34 @@ func TestPrepareRunnerCheckout(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			selected := globalconfig.Project{Workdir: filepath.Join(t.TempDir(), "orders")}
+			var symlinkTarget string
 			if test.existing != "" {
 				if err := os.MkdirAll(selected.Workdir, 0700); err != nil {
 					t.Fatal(err)
 				}
 				if err := os.WriteFile(filepath.Join(selected.Workdir, test.existing), []byte("keep"), 0600); err != nil {
 					t.Fatal(err)
+				}
+				if test.existingDetent {
+					detentDir := filepath.Join(selected.Workdir, ".detent")
+					if err := os.Mkdir(detentDir, 0o775); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(detentDir, 0o775); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if test.symlinkDetent && runtime.GOOS != "windows" {
+					symlinkTarget = filepath.Join(t.TempDir(), "external-detent")
+					if err := os.Mkdir(symlinkTarget, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(symlinkTarget, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(symlinkTarget, filepath.Join(selected.Workdir, ".detent")); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			calls := 0
@@ -61,6 +88,15 @@ func TestPrepareRunnerCheckout(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(target, "source"), []byte("cloned"), 0600); err != nil {
 					return err
 				}
+				if test.cloneDetent {
+					detentDir := filepath.Join(target, ".detent")
+					if err := os.Mkdir(detentDir, 0o775); err != nil {
+						return err
+					}
+					if err := os.Chmod(detentDir, 0o775); err != nil {
+						return err
+					}
+				}
 				if test.fail {
 					return errors.New("private git output")
 				}
@@ -69,6 +105,24 @@ func TestPrepareRunnerCheckout(t *testing.T) {
 			err := prepareRunnerCheckoutWithClone(t.Context(), selected, test.url, clone)
 			if (err != nil) != test.wantError || (calls > 0) != test.wantClone {
 				t.Fatalf("clone calls %d, error %v", calls, err)
+			}
+			if runtime.GOOS != "windows" && !test.wantError && (test.existingDetent || test.cloneDetent) {
+				info, err := os.Lstat(filepath.Join(selected.Workdir, ".detent"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if info.Mode().Perm() != 0o700 {
+					t.Fatalf(".detent mode = %04o, want 0700", info.Mode().Perm())
+				}
+			}
+			if symlinkTarget != "" {
+				info, err := os.Lstat(symlinkTarget)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if info.Mode().Perm() != 0o755 {
+					t.Fatalf("symlink target mode = %04o, want untouched 0755", info.Mode().Perm())
+				}
 			}
 			if test.existing != "" {
 				body, err := os.ReadFile(filepath.Join(selected.Workdir, test.existing))

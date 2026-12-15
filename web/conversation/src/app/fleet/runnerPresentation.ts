@@ -28,11 +28,27 @@ export function spriteMemberNeedsAttention(member: SpritePoolMember): boolean {
 }
 
 export function runnerNeedsAttention(runner: FleetRunner, spriteMember?: SpritePoolMember): boolean {
-  return runner.health === "needs_attention" || runnerUpdateFailed(runner) || (spriteMember !== undefined && spriteMemberNeedsAttention(spriteMember));
+  return runner.health === "needs_attention" || Boolean(runner.problems?.length) || runnerUpdateFailed(runner) || (spriteMember !== undefined && spriteMemberNeedsAttention(spriteMember));
 }
 
 export function isProviderSignInProblem(problem: NonNullable<FleetRunner["problems"]>[number]): boolean {
   return problem.code === "backend_missing" && (problem.check === "provider sign-in" || problem.message.trim().toLowerCase() === "not signed in");
+}
+
+export function isBackendPrerequisiteProblem(problem: NonNullable<FleetRunner["problems"]>[number]): boolean {
+  return problem.code === "backend_missing" && problem.message.startsWith("The backend prerequisite ");
+}
+
+export function isBackendExecutableMissingProblem(problem: NonNullable<FleetRunner["problems"]>[number]): boolean {
+  return (
+    problem.code === "backend_missing" &&
+    !isProviderSignInProblem(problem) &&
+    !isBackendPrerequisiteProblem(problem)
+  );
+}
+
+export function isCommitSigningProblem(problem: NonNullable<FleetRunner["problems"]>[number]): boolean {
+  return problem.code === "settings_invalid" && problem.check === "commit_signing";
 }
 
 export function spriteStatusBadge(runner?: FleetRunner, member?: SpritePoolMember): SpriteStatusBadge {
@@ -80,18 +96,34 @@ export function spriteStatusBadge(runner?: FleetRunner, member?: SpritePoolMembe
 }
 
 export function runnerProblemLabel(problem: NonNullable<FleetRunner["problems"]>[number]): string {
+  if (isCommitSigningProblem(problem)) {
+    return "Commit signing unavailable";
+  }
+  if (problem.code === "backend_missing") {
+    if (isProviderSignInProblem(problem)) {
+      return "Provider sign-in needed";
+    }
+    if (isBackendPrerequisiteProblem(problem)) {
+      return "Backend prerequisite missing";
+    }
+    if (problem.check?.endsWith(" --version") || problem.message.toLowerCase().includes("missing from path")) {
+      return "Provider CLI missing";
+    }
+    return "Provider sign-in or setup needed";
+  }
   const labels: Record<string, string> = {
     backend_probe_failed: "Backend probe failed",
     host_service_unreachable: "Host service unavailable",
     keep_awake_failed: "Could not keep this runner awake",
     settings_rejected: "Runner settings rejected",
     version_unsupported: "Runner update needed",
-    backend_missing: "Provider sign-in or setup needed",
     backend_probe_timeout: "Backend probe timed out",
     tier_unavailable: "Agent access unavailable",
     policy_mismatch: "Project policy needs approval",
     settings_invalid: "Runner configuration needs attention",
     checkout_missing: "Project checkout unavailable",
+    platform_incompatible: "Incompatible OS or architecture",
+    tool_missing: "Missing required tool",
   };
   return labels[problem.code] ?? "Runner needs attention";
 }

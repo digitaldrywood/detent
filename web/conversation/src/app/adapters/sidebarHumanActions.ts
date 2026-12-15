@@ -21,7 +21,8 @@ export function pendingHumanAction(issue: NativeIssue, explanation: IssueExplana
   if (issue.terminal || issue.archived || explanation.current_lane.name !== issue.state) return null;
   if (!holdingLanes.has(issue.state.toLowerCase())) return null;
   const disposition = explanation.native_runtime?.attempt?.disposition;
-  const humanAction = issue.issue_contract?.human_action?.trim() || explanation.required_gate.human_action?.trim() ||
+  const humanAction = issue.decision_request !== undefined || explanation.required_gate.decision_request !== undefined ||
+    issue.issue_contract?.human_action?.trim() || explanation.required_gate.human_action?.trim() ||
     (disposition?.human_action && disposition.status.toLowerCase() === issue.state.toLowerCase());
   if (!humanAction) return null;
   return {

@@ -40,7 +40,7 @@ func (p tenantNativeRunEventParticipant) ApplyNativeRunEvent(ctx context.Context
 			}
 		}
 	}
-	return executionapi.ApplyRunEventUsage(ctx, writer, authority.UsageReport, authority.UsageCosts)
+	return executionapi.ApplyRunEventUsage(ctx, writer, authority.UsageReport, authority.UsageCosts, authority.UnpublishedContent)
 }
 
 func (p tenantNativeRunEventParticipant) ValidateNativeLeaseMutation(ctx context.Context, reader tenantstore.Reader, authority *NativeLeaseAuthority) error {

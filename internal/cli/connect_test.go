@@ -144,6 +144,353 @@ func TestDefaultConnectIsolationTier(t *testing.T) {
 	}
 }
 
+func TestDetectConnectIsolationNote(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name             string
+		goos             string
+		detectedTier     string
+		selectedProvider string
+		providers        []string
+		want             string
+	}{
+		{name: "windows reports platform", goos: "windows", detectedTier: isolation.NativeTrusted, want: oauth.RunnerIsolationNotePlatform},
+		{name: "antigravity detected reports antigravity", goos: "darwin", detectedTier: isolation.Sandbox, selectedProvider: "claude", providers: []string{"claude", "agy"}, want: oauth.RunnerIsolationNoteAntigravity},
+		{name: "opencode selected reports opencode", goos: "linux", detectedTier: isolation.Sandbox, selectedProvider: "opencode", providers: []string{"opencode"}, want: oauth.RunnerIsolationNoteOpenCode},
+		{name: "native-trusted probe reports backend", goos: "linux", detectedTier: isolation.NativeTrusted, selectedProvider: "claude", providers: []string{"claude"}, want: oauth.RunnerIsolationNoteBackend},
+		{name: "sandbox with claude has no note", goos: "darwin", detectedTier: isolation.Sandbox, selectedProvider: "claude", providers: []string{"claude"}, want: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := detectConnectIsolationNote(tc.goos, tc.detectedTier, tc.selectedProvider, tc.providers); got != tc.want {
+				t.Fatalf("detectConnectIsolationNote() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestConnectIsolationTierBrowserChoice(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		explicitTier string
+		providers    []string
+		callbackTier string
+		tokenTier    string
+		wantQuery    string
+		wantNote     string
+		wantTier     string
+		wantErr      string
+	}{
+		{
+			name:      "browser chooses native-trusted with antigravity note",
+			providers: []string{"claude", "agy"}, callbackTier: isolation.NativeTrusted, tokenTier: isolation.NativeTrusted,
+			wantQuery: isolation.Sandbox, wantNote: oauth.RunnerIsolationNoteAntigravity, wantTier: isolation.NativeTrusted,
+		},
+		{
+			name:         "explicit CLI isolation-tier overrides browser choice",
+			explicitTier: isolation.Sandbox, providers: []string{"claude"}, callbackTier: isolation.NativeTrusted, tokenTier: isolation.NativeTrusted,
+			wantQuery: isolation.Sandbox, wantTier: isolation.Sandbox,
+		},
+		{
+			name:         "explicit native-trusted does not fabricate backend requirement note",
+			explicitTier: isolation.NativeTrusted, providers: []string{"claude"}, callbackTier: isolation.NativeTrusted, tokenTier: isolation.NativeTrusted,
+			wantQuery: isolation.NativeTrusted, wantNote: "", wantTier: isolation.NativeTrusted,
+		},
+		{
+			name:      "callback and token mismatch fails",
+			providers: []string{"claude"}, callbackTier: isolation.Sandbox, tokenTier: isolation.NativeTrusted,
+			wantQuery: isolation.Sandbox, wantErr: "agent access choice",
+		},
+		{
+			name:      "invalid token tier fails",
+			providers: []string{"claude"}, callbackTier: "root", tokenTier: "root",
+			wantQuery: isolation.Sandbox, wantErr: "invalid agent access tier",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/oauth/register":
+					w.WriteHeader(http.StatusCreated)
+					_ = json.NewEncoder(w).Encode(oauth.Client{ID: "oauth_client_123"})
+				case r.Method == http.MethodPost && r.URL.Path == "/oauth/token":
+					_ = json.NewEncoder(w).Encode(oauth.TokenResponse{
+						AccessToken:         "oauth_access_123",
+						TokenType:           "Bearer",
+						ExpiresIn:           3600,
+						Scope:               oauth.ScopeCLI,
+						OrganizationID:      "org_example",
+						OrganizationName:    "Example Org",
+						OrganizationURL:     "http://" + r.Host + "/organizations/org_example",
+						RunnerScope:         "organization",
+						RunnerIsolationTier: tc.tokenTier,
+					})
+				case r.Method == http.MethodPost && r.URL.Path == "/organizations/org_example/api/v2/organizations/org_example/runner-enrollments":
+					w.WriteHeader(http.StatusCreated)
+					_ = json.NewEncoder(w).Encode(map[string]string{"token": "enr_secret"})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			var gotInput connectRegisterInput
+			var stdout, stderr bytes.Buffer
+			var format string
+			httpClient := server.Client()
+			cmd := newConnectCommandWithDeps(connectDeps{
+				version:    "v1.0.0",
+				goos:       "darwin",
+				lookupEnv:  func(string) string { return "" },
+				httpClient: httpClient,
+				openBrowser: func(ctx context.Context, rawURL string) error {
+					parsed, err := url.Parse(rawURL)
+					if err != nil {
+						return err
+					}
+					if got := parsed.Query().Get(oauth.RunnerIsolationTierParameter); got != tc.wantQuery {
+						t.Errorf("authorize runner_isolation_tier = %q, want %q", got, tc.wantQuery)
+					}
+					if got := parsed.Query().Get(oauth.RunnerIsolationNoteParameter); got != tc.wantNote {
+						t.Errorf("authorize runner_isolation_note = %q, want %q", got, tc.wantNote)
+					}
+					cbURL, err := url.Parse(parsed.Query().Get("redirect_uri"))
+					if err != nil {
+						return err
+					}
+					q := cbURL.Query()
+					q.Set("code", "auth_code_123")
+					q.Set("state", parsed.Query().Get("state"))
+					q.Set("runner_scope", "organization")
+					if tc.callbackTier != "" {
+						q.Set(oauth.RunnerIsolationTierParameter, tc.callbackTier)
+					}
+					cbURL.RawQuery = q.Encode()
+					req, err := http.NewRequestWithContext(ctx, http.MethodGet, cbURL.String(), nil)
+					if err != nil {
+						return err
+					}
+					go func() {
+						resp, reqErr := httpClient.Do(req)
+						if reqErr == nil {
+							_ = resp.Body.Close()
+						}
+					}()
+					return nil
+				},
+				hostname: func() (string, error) { return "build-box", nil },
+				checkCommand: func(_ context.Context, name string, _ ...string) bool {
+					return slices.Contains(tc.providers, name)
+				},
+				probe: func(context.Context, globalconfig.Config) (isolation.Report, []runnerauth.Problem) {
+					return isolation.Report{"claude": {"sandbox", "native-trusted"}}, nil
+				},
+				register: func(_ *cobra.Command, input connectRegisterInput) error {
+					gotInput = input
+					return nil
+				},
+			})
+			AddFormatFlag(cmd, &format)
+			cmd.SetOut(&stdout)
+			cmd.SetErr(&stderr)
+			cmd.SetIn(strings.NewReader(""))
+			args := []string{"--url", server.URL, "--yes", "--no-project", "--format", "json"}
+			if tc.explicitTier != "" {
+				args = append(args, "--isolation-tier", tc.explicitTier)
+			}
+			cmd.SetArgs(args)
+
+			err := cmd.ExecuteContext(t.Context())
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("connect error = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("connect error = %v\nstderr: %s", err, stderr.String())
+			}
+			if gotInput.isolationTier != tc.wantTier {
+				t.Fatalf("registered isolationTier = %q, want %q", gotInput.isolationTier, tc.wantTier)
+			}
+			var got connectResult
+			if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+				t.Fatalf("decode result: %v", err)
+			}
+			if got.IsolationTier != tc.wantTier {
+				t.Fatalf("result IsolationTier = %q, want %q", got.IsolationTier, tc.wantTier)
+			}
+		})
+	}
+}
+
+func TestConnectKeepExistingRunnerUpdatesIsolationTier(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		failGet  bool
+		failPut  bool
+		wantTier string
+		wantWarn bool
+	}{
+		{name: "updates existing runner isolation tier", wantTier: isolation.NativeTrusted},
+		{name: "reports saved tier when update fails", failPut: true, wantTier: isolation.Sandbox, wantWarn: true},
+		{name: "reports unknown tier when routing read fails", failGet: true, wantTier: "", wantWarn: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var updatedTier string
+			var server *httptest.Server
+			identity := runnerauth.Identity{
+				Binding: runnerauth.Binding{
+					RunnerID:  "rnr_existing",
+					MachineID: "mach_existing",
+				},
+				OrganizationID: "org_example",
+				Scope:          "organization",
+			}
+			routing := runnerauth.Routing{
+				DisplayName:   "Build host",
+				State:         "active",
+				Scope:         "organization",
+				CapacityLimit: 1,
+				IsolationTier: isolation.Sandbox,
+			}
+			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/oauth/register":
+					w.WriteHeader(http.StatusCreated)
+					_ = json.NewEncoder(w).Encode(oauth.Client{ID: "oauth_client_123"})
+				case r.Method == http.MethodPost && r.URL.Path == "/oauth/token":
+					_ = json.NewEncoder(w).Encode(oauth.TokenResponse{
+						AccessToken:         "oauth_access_123",
+						TokenType:           "Bearer",
+						ExpiresIn:           3600,
+						Scope:               oauth.ScopeCLI,
+						OrganizationID:      "org_example",
+						OrganizationName:    "Example Org",
+						OrganizationURL:     server.URL + "/organizations/org_example",
+						RunnerScope:         "organization",
+						RunnerIsolationTier: isolation.NativeTrusted,
+					})
+				case r.Method == http.MethodGet && r.URL.Path == "/organizations/org_example/api/v2/organizations/org_example/runners/"+identity.RunnerID:
+					_ = json.NewEncoder(w).Encode(identity)
+				case r.Method == http.MethodGet && r.URL.Path == "/organizations/org_example/api/v2/organizations/org_example/runners/"+identity.RunnerID+"/routing":
+					if tc.failGet {
+						http.Error(w, "unavailable", http.StatusServiceUnavailable)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(runnerauth.Runner{Binding: identity.Binding, OrganizationID: identity.OrganizationID, Revision: 4, Routing: routing})
+				case r.Method == http.MethodPut && r.URL.Path == "/organizations/org_example/api/v2/organizations/org_example/runners/"+identity.RunnerID+"/routing":
+					if tc.failPut {
+						http.Error(w, "forbidden", http.StatusForbidden)
+						return
+					}
+					var change runnerauth.RoutingChange
+					if err := json.NewDecoder(r.Body).Decode(&change); err != nil {
+						t.Errorf("decode routing change: %v", err)
+						http.Error(w, "bad json", http.StatusBadRequest)
+						return
+					}
+					updatedTier = change.IsolationTier
+					w.WriteHeader(http.StatusOK)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			dir := filepath.Join(t.TempDir(), "runner")
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			paths := runnerPaths{config: filepath.Join(dir, "global.yaml"), identity: filepath.Join(dir, "identity.json"), workspaces: dir}
+			file, err := runnerauth.Initialize(paths.identity, server.URL+"/organizations/org_example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			identity.Binding = file.Identity.Binding
+			file.Identity = identity
+			if err := runnerauth.Save(paths.identity, file); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(paths.config, []byte(""), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			var stdout, stderr bytes.Buffer
+			var format string
+			httpClient := server.Client()
+			cmd := newConnectCommandWithDeps(connectDeps{
+				version:      "v1.0.0",
+				goos:         "darwin",
+				lookupEnv:    func(string) string { return "" },
+				httpClient:   httpClient,
+				resolvePaths: func(string, string) (runnerPaths, error) { return paths, nil },
+				openBrowser: func(ctx context.Context, rawURL string) error {
+					parsed, err := url.Parse(rawURL)
+					if err != nil {
+						return err
+					}
+					cbURL, err := url.Parse(parsed.Query().Get("redirect_uri"))
+					if err != nil {
+						return err
+					}
+					q := cbURL.Query()
+					q.Set("code", "auth_code_123")
+					q.Set("state", parsed.Query().Get("state"))
+					q.Set("runner_scope", "organization")
+					q.Set(oauth.RunnerIsolationTierParameter, isolation.NativeTrusted)
+					cbURL.RawQuery = q.Encode()
+					req, err := http.NewRequestWithContext(ctx, http.MethodGet, cbURL.String(), nil)
+					if err != nil {
+						return err
+					}
+					go func() {
+						resp, reqErr := httpClient.Do(req)
+						if reqErr == nil {
+							_ = resp.Body.Close()
+						}
+					}()
+					return nil
+				},
+				hostname: func() (string, error) { return "build-box", nil },
+				probe: func(context.Context, globalconfig.Config) (isolation.Report, []runnerauth.Problem) {
+					return isolation.Report{"claude": {"sandbox", "native-trusted"}}, nil
+				},
+			})
+			AddFormatFlag(cmd, &format)
+			cmd.SetOut(&stdout)
+			cmd.SetErr(&stderr)
+			cmd.SetIn(strings.NewReader(""))
+			cmd.SetArgs([]string{"--url", server.URL, "--yes", "--no-project", "--format", "json"})
+
+			if err := cmd.ExecuteContext(t.Context()); err != nil {
+				t.Fatalf("connect error = %v\nstderr: %s", err, stderr.String())
+			}
+			var got connectResult
+			if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+				t.Fatalf("decode result: %v", err)
+			}
+			if got.IsolationTier != tc.wantTier {
+				t.Fatalf("result IsolationTier = %q, want %q", got.IsolationTier, tc.wantTier)
+			}
+			if !tc.failGet && !tc.failPut && updatedTier != isolation.NativeTrusted {
+				t.Fatalf("updated runner IsolationTier = %q, want %q", updatedTier, isolation.NativeTrusted)
+			}
+			hasWarn := slices.ContainsFunc(got.Warnings, func(w string) bool {
+				return strings.Contains(w, "Could not apply or confirm the runner settings")
+			})
+			if hasWarn != tc.wantWarn {
+				t.Fatalf("settings warning = %t, want %t (warnings=%v)", hasWarn, tc.wantWarn, got.Warnings)
+			}
+		})
+	}
+}
+
 func TestConnectCommandEndToEnd(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
@@ -490,7 +837,7 @@ func TestConnectOAuthCallbackPage(t *testing.T) {
 				}
 				return nil
 			}
-			token, err := connectOAuthLogin(t.Context(), client, server.URL, "example-host", false, openBrowser, nil, io.Discard)
+			token, err := connectOAuthLogin(t.Context(), client, server.URL, "example-host", isolation.Sandbox, "", false, openBrowser, nil, io.Discard)
 			if test.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
 					t.Fatalf("approval error = %v, want %q", err, test.wantErr)
@@ -511,7 +858,7 @@ func TestConnectOAuthApprovalTimeout(t *testing.T) {
 		}
 		return time.NewTimer(0)
 	}
-	_, err := connectOAuthLogin(t.Context(), server.Client(), server.URL, "example-host", true, nil, newTimer, io.Discard)
+	_, err := connectOAuthLogin(t.Context(), server.Client(), server.URL, "example-host", isolation.Sandbox, "", true, nil, newTimer, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "approval was not received") || !strings.Contains(err.Error(), "Run detent connect again") {
 		t.Fatalf("approval timeout error = %v", err)
 	}

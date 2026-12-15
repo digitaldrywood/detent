@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/telemetry"
 )
 
 func TestReadCapacityAndBilling(t *testing.T) {
@@ -140,6 +141,16 @@ func TestReadCapacityAndBilling(t *testing.T) {
 			if got := obs.RateLimits.Primary; got.WindowKind != "five_hour" || got.PercentUsed == nil || *got.PercentUsed != *tt.want5h {
 				t.Fatalf("Primary = %#v, want five_hour %.0f%%", got, *tt.want5h)
 			}
+			wantPrimaryStatus := telemetry.RateLimitStatusAvailable
+			if tt.wantExhausted {
+				wantPrimaryStatus = telemetry.RateLimitStatusExhausted
+			}
+			if obs.RateLimits.Primary.Status != wantPrimaryStatus {
+				t.Fatalf("Primary.Status = %q, want %q", obs.RateLimits.Primary.Status, wantPrimaryStatus)
+			}
+			if obs.RateLimits.Secondary.Status != telemetry.RateLimitStatusAvailable {
+				t.Fatalf("Secondary.Status = %q, want %q", obs.RateLimits.Secondary.Status, telemetry.RateLimitStatusAvailable)
+			}
 			if tt.want5hReset.IsZero() {
 				if obs.RateLimits.Primary.ResetAt != nil {
 					t.Fatalf("Primary.ResetAt = %v, want nil", obs.RateLimits.Primary.ResetAt)
@@ -169,9 +180,8 @@ func TestCapacityAccount(t *testing.T) {
 		opts Options
 		want string
 	}{
-		{"home takes precedence", Options{BackendID: "agy", Home: home}, home},
-		{"backend id fallback", Options{BackendID: "agy-primary"}, "agy-primary"},
-		{"kind fallback", Options{}, BackendKind},
+		{"configured profile", Options{BackendID: "agy", Home: home, CapacityProfile: "profile"}, "profile"},
+		{"unresolved profile", Options{BackendID: "agy-primary"}, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.opts.CommandFactory = func(ctx context.Context, _ []string) *exec.Cmd { return exec.CommandContext(ctx, "true") }

@@ -9,11 +9,43 @@ import (
 )
 
 func (l *LocalGit) CommitReport() CommitReport {
-	report := l.commits.Report
-	if l.commits.Unavailable != nil && l.commits.Unavailable.Load() {
+	l.commitsMu.RLock()
+	policy := l.commits
+	l.commitsMu.RUnlock()
+	report := policy.Report
+	if policy.Unavailable != nil && policy.Unavailable.Load() {
 		report.Signing = "unsigned"
 	}
 	return report
+}
+
+func (l *LocalGit) ReloadCommitPolicyIfIdle(ctx context.Context) (CommitReport, bool, error) {
+	if l.uses != nil && l.uses.Active() {
+		return l.CommitReport(), false, nil
+	}
+	next, err := probeCommitPolicy(ctx, l.sourceRoot, l.fallbackIdentity)
+	if err != nil {
+		return l.CommitReport(), false, err
+	}
+	swapped := false
+	apply := func() {
+		l.commitsMu.Lock()
+		defer l.commitsMu.Unlock()
+		if l.commits.Report.Signing != "unsigned" && next.Report.Signing == "unsigned" {
+			return
+		}
+		l.commits = next
+		swapped = true
+	}
+	if l.uses != nil {
+		l.uses.IfIdle(apply)
+	} else {
+		apply()
+	}
+	if !swapped {
+		return l.CommitReport(), false, nil
+	}
+	return next.Report, true, nil
 }
 
 func (l *LocalGit) Problems() []runnerauth.Problem {
@@ -21,7 +53,9 @@ func (l *LocalGit) Problems() []runnerauth.Problem {
 }
 
 func (l *LocalGit) runCommit(ctx context.Context, path string, env []string, args ...string) (string, error) {
+	l.commitsMu.RLock()
 	policy := l.commits
+	l.commitsMu.RUnlock()
 	if policy.Report.Signing != "unsigned" {
 		if attempted, err := policy.VerifySigning(ctx); err != nil {
 			if !attempted || ctx.Err() != nil || !signing.SignerUnavailable(err) {

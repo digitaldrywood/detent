@@ -86,7 +86,8 @@ func ProjectAttachments(records []ConversationAttachmentRecord) []conversation.A
 // sweepAttachments deletes abandoned uploads and their bytes, and reports how
 // many it removed.
 func (c *ConversationService) SweepAttachments(ctx context.Context) (int, error) {
-	return c.sweepAttachmentsPG(ctx)
+	swept, _, err := c.sweepAttachmentsPG(ctx, conversationAttachmentSweepBatch)
+	return swept, err
 }
 
 // HTTP.

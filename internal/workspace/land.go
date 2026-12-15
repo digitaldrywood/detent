@@ -211,6 +211,8 @@ func ResolveReviewConversation(ctx context.Context, client GitHubRESTClient, opt
 	return landing.ResolveReviewConversation(ctx, client, opts, threadID, disposition, evidence)
 }
 
+var ErrInvalidLandingIncorporation = landing.ErrInvalidIncorporation
+
 func VerifyLandingIncorporation(ctx context.Context, proof tracker.LandingIncorporation, pack []byte) error {
 	return landing.VerifyLandingIncorporation(ctx, proof, pack)
 }

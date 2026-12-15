@@ -187,6 +187,32 @@ templ hostedOAuthConsent(data HostedPageData) {
 						</div>
 					}
 				</fieldset>
+				if data.OAuthRunnerIsolationTier != "" {
+					<fieldset class="entry-choices">
+						<legend>Agent access</legend>
+						if data.OAuthRunnerIsolationNote != "" {
+							<p class="entry-message">{ data.OAuthRunnerIsolationNote }</p>
+						}
+						<div class="entry-option">
+							<label>
+								<input type="radio" name="runner_isolation_tier" value="sandbox" checked?={ data.OAuthRunnerIsolationTier != "native-trusted" } required aria-describedby="agent-access-sandbox-description"/>
+								<span>
+									Sandbox
+									<small id="agent-access-sandbox-description">Agents run inside the backend sandbox; safer, needs sandbox support on this computer. Recommended for shared machines.</small>
+								</span>
+							</label>
+						</div>
+						<div class="entry-option">
+							<label>
+								<input type="radio" name="runner_isolation_tier" value="native-trusted" checked?={ data.OAuthRunnerIsolationTier == "native-trusted" } required aria-describedby="agent-access-native-description"/>
+								<span>
+									Full access (native-trusted)
+									<small id="agent-access-native-description">Agents run with your own permissions on this computer; required for backends without sandbox support (such as Antigravity) or dedicated machines.</small>
+								</span>
+							</label>
+						</div>
+					</fieldset>
+				}
 				<p class="entry-footnote">This connection can read and act with your current role and project permissions in this workspace. The CLI can also create and link projects if your role allows it. You can revoke access at any time.</p>
 			} else {
 				<fieldset class="entry-choices">

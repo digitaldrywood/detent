@@ -148,6 +148,7 @@ test.describe("the issue page", () => {
   test("records the issue's creation and a lane change from the properties sidebar", async ({ page }) => {
     const errors = watchConsole(page);
     await openWork(page, `/work/i/${hub.fixture.work_item}`);
+    await page.getByRole("tab", { name: "Timeline", exact: true }).click();
     const feed = page.getByTestId("issue-activity");
     await expect(feed.getByText(/created the issue/).first()).toBeVisible();
 
@@ -176,6 +177,7 @@ test.describe("the issue page", () => {
   test("opens the conversation in the right panel and steers from it", async ({ page }) => {
     const errors = watchConsole(page);
     await openWork(page, `/work/i/${hub.fixture.work_item}`);
+    await page.getByRole("tab", { name: "Timeline", exact: true }).click();
     const live = page.getByTestId("issue-live-row");
     await expect(live.getByTestId("live-row-sentence")).not.toBeEmpty();
     await live.getByTestId("view-conversation").click();
@@ -191,6 +193,7 @@ test.describe("the issue page", () => {
   test("posts a comment that appears as a card in the feed", async ({ page }) => {
     const errors = watchConsole(page);
     await openWork(page, `/work/i/${hub.fixture.work_item}`);
+    await page.getByRole("tab", { name: "Timeline", exact: true }).click();
     const composer = page.getByRole("textbox", { name: "Comment" });
     const body = `comment from the browser ${Date.now()}`;
     await typeInto(composer, page, body);

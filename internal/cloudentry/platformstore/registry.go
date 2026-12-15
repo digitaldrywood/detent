@@ -70,6 +70,9 @@ func (r *Repository) Register(ctx context.Context, o Organization) (bool, error)
 		changed = err == nil
 		return err
 	})
+	if changed || err != nil {
+		r.InvalidateOrganization(o.ID)
+	}
 	if errors.Is(err, corestore.ErrUniqueViolation) {
 		return false, ErrOrganizationConflict
 	}
@@ -77,13 +80,41 @@ func (r *Repository) Register(ctx context.Context, o Organization) (bool, error)
 }
 
 func (r *Repository) Organization(ctx context.Context, id tracker.OrganizationID) (Organization, error) {
+	return r.OrganizationForWorkload(ctx, corestore.Serving, id)
+}
+
+func (r *Repository) OrganizationForWorkload(ctx context.Context, workload corestore.Workload, id tracker.OrganizationID) (Organization, error) {
+	if err := ctx.Err(); err != nil {
+		return Organization{}, err
+	}
+	now := r.now()
+	if o, ok := r.orgCache.get(id, now); ok {
+		return o, nil
+	}
+	epoch := r.orgCache.currentEpoch()
+	o, err := r.OrganizationUncached(ctx, workload, id)
+	if err == nil && o.State == "ready" {
+		r.orgCache.putIfEpoch(o, now, epoch)
+	}
+	return o, err
+}
+
+func (r *Repository) OrganizationUncached(ctx context.Context, workload corestore.Workload, id tracker.OrganizationID) (Organization, error) {
 	var o Organization
-	err := r.read(ctx, corestore.Serving, func(tx pgquery.DBTX) error {
+	err := r.read(ctx, workload, func(tx pgquery.DBTX) error {
 		var err error
 		o, err = scanOrganization(tx.QueryRow(ctx, `SELECT `+organizationColumns+` FROM platform.organizations WHERE id=$1`, id))
 		return err
 	})
 	return o, err
+}
+
+func (r *Repository) InvalidateOrganization(id tracker.OrganizationID) {
+	r.orgCache.delete(id)
+}
+
+func (r *Repository) InvalidateAllOrganizations() {
+	r.orgCache.clear()
 }
 
 func (r *Repository) ByProvider(ctx context.Context, provider string) (Organization, error) {

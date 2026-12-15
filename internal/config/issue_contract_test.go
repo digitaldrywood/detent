@@ -105,7 +105,10 @@ func TestScheduledRepairContract(t *testing.T) {
 	definition := "## Issue Contract\n- Acceptance criteria\n- Must not break\n- How we know it worked\n- Invariants touched\n- Safety regression\n"
 	template := "## Scheduled CI repair contract\n" + strings.ReplaceAll(body, "## ", "### ")
 	authorized := "## Scheduled CI repair contract\nNew verified GitHub Actions CI repair reports enter Todo with Urgent priority.\n" + strings.ReplaceAll(body, "## ", "### ")
+	trustedLine := "Reports from authenticated GitHub author `github-actions[bot]` with label `detent:auto-fix` may bypass Actions CI verification."
+	authorizedWithTrusted := "## Scheduled CI repair contract\nNew verified GitHub Actions CI repair reports enter Todo with High priority.\n" + trustedLine + "\n" + strings.ReplaceAll(body, "## ", "### ")
 	custom := strings.Replace(authorized, "reports enter", "reports from `.github/workflows/ci.yaml` on `dev` enter", 1)
+	customWithTrusted := strings.Replace(custom, "### Acceptance criteria", "Reports from authenticated GitHub author `ci-reporter` with label `ci/auto-repair` may bypass Actions CI verification.\n### Acceptance criteria", 1)
 	shortBody, _, _ := strings.Cut(body, "\n\n## Invariants touched")
 	shortTemplate := "## Scheduled CI repair contract\nNew verified GitHub Actions CI repair reports from `.github/workflows/ci.yaml` on `release/v*` enter Todo with Urgent priority.\n" + strings.ReplaceAll(shortBody, "## ", "### ")
 	customBody := "## Evidence\nRun the focused regression.\n\n## Result\nRepair the verified failure."
@@ -113,9 +116,19 @@ func TestScheduledRepairContract(t *testing.T) {
 	for _, test := range []struct {
 		name, prompt, want, importBody, workflow, branch string
 		priority                                         int
+		trusted                                          ScheduledImportTrustedSource
 	}{
 		{name: "approved literal sections", prompt: definition + template, want: body},
 		{name: "explicit import delegation", prompt: definition + authorized, want: body, importBody: body, workflow: ".github/workflows/ci.yml"},
+		{name: "explicit import delegation with trusted source", priority: 1, prompt: definition + authorizedWithTrusted, want: body, importBody: body, workflow: ".github/workflows/ci.yml", trusted: ScheduledImportTrustedSource{Author: "github-actions[bot]", Label: "detent:auto-fix"}},
+		{name: "configured workflow with custom trusted source", prompt: definition + customWithTrusted, want: body, importBody: body, workflow: ".github/workflows/ci.yaml", branch: "dev", trusted: ScheduledImportTrustedSource{Author: "ci-reporter", Label: "ci/auto-repair"}},
+		{name: "trusted source without workflow delegation", prompt: definition + "## Scheduled CI repair contract\n" + trustedLine + "\n" + strings.ReplaceAll(body, "## ", "### "), want: body},
+		{name: "trusted source wildcard author", prompt: definition + strings.Replace(authorizedWithTrusted, "github-actions[bot]", "*", 1), want: body},
+		{name: "trusted source wildcard label", prompt: definition + strings.Replace(authorizedWithTrusted, "detent:auto-fix", "detent:*", 1), want: body},
+		{name: "trusted source empty author", prompt: definition + strings.Replace(authorizedWithTrusted, "github-actions[bot]", "", 1), want: body},
+		{name: "trusted source empty label", prompt: definition + strings.Replace(authorizedWithTrusted, "detent:auto-fix", "", 1), want: body},
+		{name: "duplicate trusted source rule", prompt: definition + strings.Replace(authorizedWithTrusted, "### Acceptance criteria", trustedLine+"\n### Acceptance criteria", 1), want: body},
+		{name: "trusted source quoted in fence", prompt: definition + strings.Replace(authorizedWithTrusted, trustedLine, "```text\n"+trustedLine+"\n```", 1), want: body},
 		{name: "High priority release family", priority: 1, prompt: strings.Replace(shortTemplate, "Urgent priority", "High priority", 1), want: shortBody, importBody: shortBody, workflow: ".github/workflows/ci.yaml", branch: "release/v*"},
 		{name: "High priority legacy workflow", priority: 1, prompt: definition + strings.Replace(authorized, "Urgent priority", "High priority", 1), want: body, importBody: body, workflow: ".github/workflows/ci.yml"},
 		{name: "unsupported priority", prompt: definition + strings.Replace(custom, "Urgent priority", "Medium priority", 1), want: body},
@@ -152,6 +165,11 @@ func TestScheduledRepairContract(t *testing.T) {
 			}
 			if workflow, branch, priority, authorized := contract.ScheduledImportWorkflow(); test.importBody != "" && (!authorized || workflow != test.workflow || branch != test.branch || priority != test.priority) {
 				t.Fatalf("import workflow = %q branch = %q authorized = %t", workflow, branch, authorized)
+			}
+			gotTrusted, gotTrustedOK := contract.ScheduledImportTrustedSource()
+			wantTrustedOK := test.trusted.Author != ""
+			if gotTrustedOK != wantTrustedOK || gotTrusted != test.trusted {
+				t.Fatalf("trusted source = %+v (%t), want %+v (%t)", gotTrusted, gotTrustedOK, test.trusted, wantTrustedOK)
 			}
 			wantAuthorized := test.importBody != "" || test.name == "approved literal sections"
 			workflow, branch, priority, authorized := contract.ScheduledRepairWorkflow()

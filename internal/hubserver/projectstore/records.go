@@ -45,6 +45,52 @@ type Settings struct {
 	ModelSHA256               string
 	ModelBytes                int64
 	ModelContentBytes         int64
+	Paused                    bool
+	PauseReason               string
+	PausedAt                  *time.Time
+	PauseExitAt               *time.Time
+	PauseExitIssueID          tracker.NativeWorkItemID
+	PauseExitIssueTerminal    bool
+}
+
+type Pause struct {
+	Paused    bool
+	Reason    string
+	PausedAt  *time.Time
+	ExitAt    *time.Time
+	ExitIssue tracker.NativeWorkItemID
+}
+
+type ExpirePausesResult struct {
+	Unpaused []tracker.ProjectID
+	Next     tracker.ProjectID
+	Examined int
+}
+
+func (s Settings) PauseActive(now time.Time) bool {
+	if !s.Paused {
+		return false
+	}
+	if s.PauseExitAt != nil && !now.Before(*s.PauseExitAt) {
+		return false
+	}
+	if s.PauseExitIssueID != "" && s.PauseExitIssueTerminal {
+		return false
+	}
+	return true
+}
+
+func (s Settings) EffectivePause(now time.Time) Pause {
+	if !s.PauseActive(now) {
+		return Pause{}
+	}
+	return Pause{
+		Paused:    true,
+		Reason:    s.PauseReason,
+		PausedAt:  s.PausedAt,
+		ExitAt:    s.PauseExitAt,
+		ExitIssue: s.PauseExitIssueID,
+	}
 }
 
 type Route struct {
@@ -106,6 +152,9 @@ type Writer interface {
 	UpdateProjectIcon(context.Context, tracker.ProjectID, int64, projecticon.Icon) error
 	UpdateProjectContent(context.Context, tracker.ProjectID, int64, bool) error
 	UpdateProjectModel(context.Context, Settings) error
+	SetProjectPause(context.Context, tracker.ProjectID, Pause) error
+	ClearProjectPause(context.Context, tracker.ProjectID) error
+	ExpireProjectPauses(context.Context, time.Time, tracker.ProjectID, int) (ExpirePausesResult, error)
 	RequireProjectIdle(context.Context, tracker.ProjectID, time.Time) error
 	UpdateProjectSlug(context.Context, tracker.ProjectID, string, string) error
 }

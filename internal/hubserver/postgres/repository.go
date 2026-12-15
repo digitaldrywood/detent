@@ -20,6 +20,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/projectreads"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerfleet"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -42,12 +43,78 @@ func boardSearchOrgSlots(serving int) int {
 	return min(serving-1, max(2, min(serving/2, maxBoardSearchOrgSlots)))
 }
 
+func servingTenantSlots(serving int) int {
+	if serving <= 1 {
+		return 1
+	}
+	return max(1, serving/2)
+}
+
+type tenantServingLimiter struct {
+	limit   int
+	mu      sync.Mutex
+	tenants map[tracker.OrganizationID]*tenantServingSlot
+}
+
+type tenantServingSlot struct {
+	sem  chan struct{}
+	refs int
+}
+
+func newTenantServingLimiter(limit int) *tenantServingLimiter {
+	if limit <= 0 {
+		return nil
+	}
+	return &tenantServingLimiter{limit: limit, tenants: make(map[tracker.OrganizationID]*tenantServingSlot)}
+}
+
+func (l *tenantServingLimiter) acquire(ctx context.Context, organization tracker.OrganizationID) (func(), error) {
+	if l == nil || l.limit <= 0 {
+		return func() {}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	slot := l.tenants[organization]
+	if slot == nil {
+		slot = &tenantServingSlot{sem: make(chan struct{}, l.limit)}
+		l.tenants[organization] = slot
+	}
+	slot.refs++
+	l.mu.Unlock()
+	dropRef := func() {
+		l.mu.Lock()
+		slot.refs--
+		if slot.refs == 0 {
+			delete(l.tenants, organization)
+		}
+		l.mu.Unlock()
+	}
+	select {
+	case slot.sem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-slot.sem
+				dropRef()
+			})
+		}, nil
+	case <-ctx.Done():
+		dropRef()
+		return nil, ctx.Err()
+	}
+}
+
 type Repository struct {
+	bound          bool
+	organization   tracker.OrganizationID
 	leaseClock     func() time.Time
 	searchBudget   time.Duration
 	pool           *pgxpool.Pool
 	runtime        *Runtime
 	serving        chan struct{}
+	servingTenants *tenantServingLimiter
 	background     chan struct{}
 	boardCommitMu  sync.RWMutex
 	boardCommitted func()
@@ -78,7 +145,28 @@ func NewRepository(ctx context.Context, pool *pgxpool.Pool, config PoolConfig, l
 	if searchBudget <= 0 {
 		searchBudget = defaultBoardSearchBudget
 	}
-	return &Repository{leaseClock: clock, searchBudget: searchBudget, pool: pool, runtime: runtime, serving: make(chan struct{}, serving), background: make(chan struct{}, config.BackgroundConnections)}, nil
+	return &Repository{leaseClock: clock, searchBudget: searchBudget, pool: pool, runtime: runtime, serving: make(chan struct{}, serving), servingTenants: newTenantServingLimiter(servingTenantSlots(serving)), background: make(chan struct{}, config.BackgroundConnections)}, nil
+}
+
+func (r *Repository) ForOrganization(organization tracker.OrganizationID, generation int64, transactionLimit time.Duration) (*Repository, error) {
+	if transactionLimit <= 0 {
+		transactionLimit = 30 * time.Second
+	}
+	pools, err := r.runtime.pools.ForOrganization(organization, generation, transactionLimit)
+	if err != nil {
+		return nil, err
+	}
+	return &Repository{
+		bound:          true,
+		organization:   organization,
+		leaseClock:     r.leaseClock,
+		searchBudget:   r.searchBudget,
+		pool:           r.pool,
+		runtime:        &Runtime{reader: r.pool, writer: r.pool, pools: pools},
+		serving:        r.serving,
+		servingTenants: r.servingTenants,
+		background:     r.background,
+	}, nil
 }
 
 func (r *Repository) SetBoardCommitNotifier(notify func()) {
@@ -97,7 +185,7 @@ func (r *Repository) notifyBoardCommit() {
 }
 
 func (r *Repository) Close() error {
-	r.pool.Close()
+	r.runtime.pools.Close()
 	return nil
 }
 
@@ -155,14 +243,20 @@ func transactionSpan(ctx context.Context, name string) func() {
 }
 
 func (r *Repository) transactionIsolation(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, readOnly bool, isolation pgx.TxIsoLevel, run func(*session) error) error {
+	if r.bound && r.organization != organization {
+		return corestore.ErrTenantMismatch
+	}
 	if request, ok := ctx.Value(readRequestKey{}).(*readRequest); ok {
 		if request.repository != r || request.session.organization != organization || workload != corestore.Serving || !readOnly {
 			return corestore.ErrTenantMismatch
 		}
 		return run(request.session)
 	}
+	if workload == corestore.Serving {
+		workload = corestore.WorkloadOr(ctx, workload)
+	}
 	finishAdmission := transactionSpan(ctx, "pg_admission")
-	release, err := r.acquire(ctx, workload)
+	release, err := r.acquire(ctx, organization, workload)
 	finishAdmission()
 	if err != nil {
 		return err
@@ -172,6 +266,9 @@ func (r *Repository) transactionIsolation(ctx context.Context, organization trac
 }
 
 func (r *Repository) leafTransaction(ctx context.Context, organization tracker.OrganizationID, readOnly bool, run func(*session) error) error {
+	if r.bound && r.organization != organization {
+		return corestore.ErrTenantMismatch
+	}
 	if request, ok := ctx.Value(readRequestKey{}).(*readRequest); ok && readOnly {
 		if request.repository != r || request.session.organization != organization {
 			return corestore.ErrTenantMismatch
@@ -219,6 +316,11 @@ func (r *Repository) begin(ctx context.Context, organization tracker.Organizatio
 		if err := owner.flushBoardDeltas(ctx); err != nil {
 			return err
 		}
+		runnerWrote, err := owner.flushRunnerDeltas(ctx)
+		if err != nil {
+			return err
+		}
+		hasDelivery = hasDelivery || runnerWrote
 	}
 	finishCommit := transactionSpan(ctx, "pg_commit")
 	started := time.Now()
@@ -229,12 +331,15 @@ func (r *Repository) begin(ctx context.Context, organization tracker.Organizatio
 		r.notifyBoardCommit()
 	}
 	if !readOnly {
+		if errors.Is(err, pgtransport.ErrStaleGeneration) {
+			return errors.Join(corestore.ErrRevisionConflict, err)
+		}
 		return pgcore.MapCommitError(ctx, err)
 	}
 	return mapError(ctx, err)
 }
 
-func (r *Repository) acquire(ctx context.Context, workload corestore.Workload) (func(), error) {
+func (r *Repository) acquire(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload) (func(), error) {
 	slots := r.serving
 	switch workload {
 	case corestore.Serving:
@@ -246,10 +351,26 @@ func (r *Repository) acquire(ctx context.Context, workload corestore.Workload) (
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	var releaseTenant func()
+	if workload == corestore.Serving && r.bound && r.servingTenants != nil {
+		var err error
+		releaseTenant, err = r.servingTenants.acquire(ctx, organization)
+		if err != nil {
+			return nil, err
+		}
+	}
 	select {
 	case slots <- struct{}{}:
-		return func() { <-slots }, nil
+		return func() {
+			<-slots
+			if releaseTenant != nil {
+				releaseTenant()
+			}
+		}, nil
 	case <-ctx.Done():
+		if releaseTenant != nil {
+			releaseTenant()
+		}
 		return nil, ctx.Err()
 	}
 }
@@ -262,6 +383,7 @@ type projectAccessKey struct {
 
 type session struct {
 	boardDeltas             []boardAppend
+	runnerChanges           runnerfleet.ChangeTracker
 	flushesBoardDeltas      bool
 	archiveAccountingLocked bool
 	archiveBillingPresent   bool
@@ -313,5 +435,8 @@ func updated(ctx context.Context, err error) error {
 }
 
 func mapError(ctx context.Context, err error) error {
+	if errors.Is(err, pgtransport.ErrStaleGeneration) {
+		return errors.Join(corestore.ErrRevisionConflict, err)
+	}
 	return pgcore.MapError(ctx, err)
 }

@@ -1875,13 +1875,13 @@ func TestNativeEpilogueStageContexts(t *testing.T) {
 		{name: "required PR hook retains configured source and target", publicationHook: true},
 		{name: "SSH publication identity without source iteration", publicationHook: true, remote: true},
 		{name: "SSH publication identity with source iteration", publicationHook: true, remote: true, sourceIteration: true},
-		{name: "slow artifacts", artifactDelay: 2 * time.Second, wantErr: context.DeadlineExceeded},
+		{name: "slow artifacts", artifactDelay: 2 * time.Second},
 		{name: "clean committed source cancelled during artifacts", finalDelay: 2 * time.Second, artifactDelay: 2 * time.Second, clean: true, cancel: true, wantErr: context.Canceled},
 		{name: "genuine parent deadline retains source without success", finalDelay: 2 * time.Second, artifactDelay: 2 * time.Second, parentDeadline: 3 * time.Second, clean: true, wantErr: context.DeadlineExceeded},
 		{name: "artifact failure retains checkpoint", artifactErr: uploadErr, wantErr: uploadErr},
 		{name: "expired authority retains source without checkpoint", authorityErr: ErrExecutionAuthorityUnavailable, wantErr: ErrExecutionAuthorityUnavailable},
 		{name: "source fence refusal", finalErr: workspace.ErrMergeResolutionInvalid, wantErr: workspace.ErrMergeResolutionInvalid},
-		{name: "ownership failure is instance owned", preserveDelay: 2 * time.Second, wantErr: ErrWorkspacePreparation},
+		{name: "ownership failure is instance owned", preserveErr: errors.New("preserve failed"), wantErr: ErrWorkspacePreparation},
 		{name: "absent issue workspace has nothing to preserve", preserveErr: workspace.ErrMissingWorkspace},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -3287,5 +3287,223 @@ func TestRunnerWorkerGitHubBridgeWiring(t *testing.T) {
 		if !strings.Contains(output, want) {
 			t.Fatalf("logs = %q, want containing %q", output, want)
 		}
+	}
+}
+
+type slowCompletionWorkspace struct {
+	retainedExecutionWorkspace
+	recoveryDelay time.Duration
+}
+
+func (w *slowCompletionWorkspace) RecoveryState(ctx context.Context, info workspace.Info, issue workspace.Issue) (workspace.RecoveryState, error) {
+	if w.recoveryDelay > 0 {
+		select {
+		case <-time.After(w.recoveryDelay):
+		case <-ctx.Done():
+			return workspace.RecoveryState{}, ctx.Err()
+		}
+	}
+	return w.fakeWorkspaceBackend.RecoveryState(ctx, info, issue)
+}
+
+type slowCompletionExecution struct {
+	testExecution
+	mu              sync.Mutex
+	observeDelay    time.Duration
+	validateDelay   time.Duration
+	checkpointDelay time.Duration
+	finishDelay     time.Duration
+	checkpointErr   error
+	observedPhases  []string
+}
+
+func (e *slowCompletionExecution) ObserveRuntime(ctx context.Context, obs tracker.NativeRuntimeObservation) error {
+	if e.observeDelay > 0 {
+		select {
+		case <-time.After(e.observeDelay):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	e.mu.Lock()
+	e.observedPhases = append(e.observedPhases, obs.Phase)
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *slowCompletionExecution) Validate(ctx context.Context) error {
+	if e.validateDelay > 0 {
+		select {
+		case <-time.After(e.validateDelay):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return e.testExecution.Validate(ctx)
+}
+
+func (e *slowCompletionExecution) Checkpoint(ctx context.Context, checkpoint tracker.NativeCheckpoint) error {
+	if e.checkpointDelay > 0 {
+		select {
+		case <-time.After(e.checkpointDelay):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if e.checkpointErr != nil {
+		return e.checkpointErr
+	}
+	return e.testExecution.Checkpoint(ctx, checkpoint)
+}
+
+func (e *slowCompletionExecution) Finish(ctx context.Context, outcome string) error {
+	if e.finishDelay > 0 {
+		select {
+		case <-time.After(e.finishDelay):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return e.testExecution.Finish(ctx, outcome)
+}
+
+func TestCompletionPathsDoNotFailOnSlowHost(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name            string
+		recoveryDelay   time.Duration
+		validateDelay   time.Duration
+		checkpointDelay time.Duration
+		observeDelay    time.Duration
+		finishDelay     time.Duration
+	}{
+		{name: "slow recovery state capture", recoveryDelay: 2 * time.Minute},
+		{name: "slow checkpoint validation", validateDelay: 2 * time.Minute},
+		{name: "slow checkpoint recording", checkpointDelay: 2 * time.Minute},
+		{name: "slow post-run runtime observation", observeDelay: 2 * time.Minute},
+		{name: "slow execution finish", finishDelay: 2 * time.Minute},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				backend := &slowCompletionWorkspace{
+					retainedExecutionWorkspace: retainedExecutionWorkspace{
+						fakeWorkspaceBackend: &fakeWorkspaceBackend{
+							info:           workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+							recoveryStates: []workspace.RecoveryState{{HeadSHA: "finished-head", WorkspaceFingerprint: "finished-digest"}},
+						},
+					},
+					recoveryDelay: tt.recoveryDelay,
+				}
+				agent := &fakeCodexClient{updates: []AgentUpdate{
+					{Type: AgentUpdateMessageDelta, Delta: "completed"},
+					{Type: AgentUpdateTurnCompleted, Status: "completed"},
+				}}
+				r, err := NewRunner(Dependencies{
+					ProcessSource:   emptyProcessSource,
+					Workflow:        config.Workflow{Prompt: "Complete the issue"},
+					Workspace:       backend,
+					AgentBackend:    agent,
+					AfterRunTimeout: 10 * time.Millisecond,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.sleepInhibitor = func(context.Context, func()) (func(), error) { return func() {}, nil }
+				execution := &slowCompletionExecution{
+					observeDelay:    tt.observeDelay,
+					validateDelay:   tt.validateDelay,
+					checkpointDelay: tt.checkpointDelay,
+					finishDelay:     tt.finishDelay,
+				}
+				result, err := r.Run(t.Context(), RunRequest{
+					Execution: execution,
+					Issue:     connector.Issue{ID: "native", Identifier: "example-org/example-project#1"},
+					Mode:      RunModeImplement,
+				})
+				if err != nil {
+					t.Fatalf("Run() error = %v, want slow completion to succeed under live caller context", err)
+				}
+				if result.FinalState != FinalStateCompleted || execution.finish != "succeeded" || execution.checkpoint == nil || execution.checkpoint.HeadSHA != "finished-head" {
+					t.Fatalf("result=%+v finish=%q checkpoint=%+v", result, execution.finish, execution.checkpoint)
+				}
+			})
+		})
+	}
+}
+
+func TestCheckpointFailurePreservesFinishedWorkAndAttributesToInstance(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		backend := &slowCompletionWorkspace{
+			retainedExecutionWorkspace: retainedExecutionWorkspace{
+				fakeWorkspaceBackend: &fakeWorkspaceBackend{
+					info:           workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+					recoveryStates: []workspace.RecoveryState{{HeadSHA: "finished-head", WorkspaceFingerprint: "finished-digest"}},
+				},
+			},
+		}
+		execution := &slowCompletionExecution{checkpointErr: errors.New("hub unavailable")}
+		r := &Runner{
+			workspace:           backend,
+			logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
+			afterRunTimeout:     10 * time.Millisecond,
+			finalizationContext: context.WithTimeoutCause,
+		}
+		err := r.afterExecution(t.Context(), RunRequest{Execution: execution, Issue: connector.Issue{ID: "work"}}, backend, workspace.Info{}, workspace.Issue{}, AgentResume{}, true)
+		if err == nil {
+			t.Fatal("afterExecution() succeeded, want checkpoint_recovery error")
+		}
+		if !backend.retained || backend.afterRun {
+			t.Fatalf("workspace retained=%t afterRun=%t, want preserved without destructive cleanup", backend.retained, backend.afterRun)
+		}
+		decision, ok := FailureDecision(err)
+		if !ok || decision.Outcome != "instance" {
+			t.Fatalf("FailureDecision(%v) = %+v, %t; want instance attribution", err, decision, ok)
+		}
+	})
+}
+
+func TestCancelledCompletionBoundsCleanup(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		backend := &slowCompletionWorkspace{
+			retainedExecutionWorkspace: retainedExecutionWorkspace{
+				fakeWorkspaceBackend: &fakeWorkspaceBackend{
+					recoveryStates: []workspace.RecoveryState{{HeadSHA: "finished-head"}},
+				},
+			},
+			recoveryDelay: time.Hour,
+		}
+		execution := &slowCompletionExecution{checkpointDelay: time.Hour}
+		r := &Runner{
+			workspace:           backend,
+			logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
+			afterRunTimeout:     5 * time.Second,
+			finalizationContext: context.WithTimeoutCause,
+		}
+		started := time.Now()
+		err := r.afterExecution(ctx, RunRequest{Execution: execution, Issue: connector.Issue{ID: "work"}}, backend, workspace.Info{}, workspace.Issue{}, AgentResume{}, true)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("afterExecution() error = %v, want bounded cleanup DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(started); elapsed != 10*time.Second {
+			t.Fatalf("bounded cleanup elapsed = %v, want 10s (recovery + checkpoint)", elapsed)
+		}
+	})
+}
+
+func TestTokenResolutionFailureAttributedToInstance(t *testing.T) {
+	t.Parallel()
+
+	err := &WorkerGitHubTokenResolutionError{Attempts: 1, Err: errors.New("keychain busy")}
+	decision, ok := FailureDecision(err)
+	if !ok || decision.Outcome != "instance" {
+		t.Fatalf("FailureDecision(%v) = %+v, %t; want instance attribution", err, decision, ok)
 	}
 }

@@ -10,6 +10,16 @@ import (
 type workspaceProcessScanner = hookproc.Scanner
 type ProcessSource = hookproc.ProcessSource
 
+const MinimumProcessScanTimeout = hookproc.MinimumProcessScanTimeout
+
+func WithProcessScanTimeout(ctx context.Context, withTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc)) context.Context {
+	return hookproc.WithProcessScanTimeout(ctx, withTimeout)
+}
+
+func ProcessScanTimeoutContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	return hookproc.ProcessScanTimeoutContext(ctx, timeout)
+}
+
 func scanOwnedWorkspaceProcessIDs(ctx context.Context, path string, scan workspaceProcessScanner) ([]int, error) {
 	return hookproc.ScanOwned(ctx, path, scan)
 }

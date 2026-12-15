@@ -99,6 +99,11 @@ type AnalyticsQueue struct {
 	Partial  bool              `json:"partial"`
 }
 
+type AnalyticsBlockedNight struct {
+	Date   string `json:"date"`
+	Issues int    `json:"issues"`
+}
+
 type AnalyticsResidence struct {
 	AnalyticsResidenceSummary
 	Source         string                            `json:"source"`
@@ -115,12 +120,13 @@ func DecodeAnalytics(name string, raw json.RawMessage, now time.Time) (Analytics
 	if ValidateFleetArguments(name, raw) != nil || DecodeArguments(raw, &r) != nil {
 		return r, w, ErrInvalidArguments
 	}
-	organization := name == Reports && r.Scope == "organization"
+	isReports := name == Reports || name == ReportsExport
+	organization := isReports && r.Scope == "organization"
 	if organization {
 		w.To = now.UTC().Truncate(time.Hour)
 		w.From = w.To.Add(-7 * 24 * time.Hour)
 	}
-	if name == Reports && r.Range != "" {
+	if isReports && r.Range != "" {
 		hours := map[string]int{"24h": 24, "7d": 168, "30d": 720, "90d": 2160}[r.Range]
 		if hours == 0 || r.From != "" || r.To != "" {
 			return r, w, ErrInvalidArguments
@@ -179,7 +185,7 @@ func DecodeAnalytics(name string, raw json.RawMessage, now time.Time) (Analytics
 	if name == TimeSeries && w.To.Sub(w.From)/w.Bucket+1 > 240 {
 		return r, w, ErrInvalidArguments
 	}
-	if name == Reports && w.Bucket < time.Hour {
+	if isReports && w.Bucket < time.Hour {
 		return r, w, ErrInvalidArguments
 	}
 	if r.Timezone != "" {

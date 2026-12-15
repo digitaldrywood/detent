@@ -44,7 +44,11 @@ func investigationSettings(workspace string, policy isolation.Policy) map[string
 	return settings
 }
 
-func (s *AppServer) disableTextOnlyMCP(ctx context.Context, transport Transport, req *RunTurnRequest) error {
+func (s *AppServer) disableTextOnlyMCP(ctx context.Context, transport Transport, req *RunTurnRequest) (err error) {
+	startedAt := s.now()
+	defer func() {
+		err = startupStageError(err, "config/read", startedAt, s.now(), s.startupDeadline(ctx, startedAt))
+	}()
 	if err := sendRequest(ctx, transport, configReadRequestID, "config/read", map[string]any{"cwd": req.Workspace, "includeLayers": false}); err != nil {
 		return err
 	}
