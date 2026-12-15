@@ -647,8 +647,8 @@ func TestTenantContentDeleteLocking(t *testing.T) {
 	}
 }
 
-func (s *lockProbeStorage) Walk(ctx context.Context, prefix string, visit func(attachment.Object) error) error {
-	return s.Storage.Walk(ctx, prefix, func(object attachment.Object) error {
+func (s *lockProbeStorage) probeVisit(visit func(attachment.Object) error) func(attachment.Object) error {
+	return func(object attachment.Object) error {
 		s.visits++
 		s.locks.mu.Lock()
 		for _, ns := range attachmentNamespaces {
@@ -665,7 +665,18 @@ func (s *lockProbeStorage) Walk(ctx context.Context, prefix string, visit func(a
 			refresh()
 		}
 		return visit(object)
-	})
+	}
+}
+
+func (s *lockProbeStorage) Walk(ctx context.Context, prefix string, visit func(attachment.Object) error) error {
+	return s.Storage.Walk(ctx, prefix, s.probeVisit(visit))
+}
+
+func (s *lockProbeStorage) WalkAfter(ctx context.Context, prefix, startAfter string, maxKeys int, visit func(attachment.Object) error) error {
+	if cursor, ok := s.Storage.(attachment.CursorStorage); ok {
+		return cursor.WalkAfter(ctx, prefix, startAfter, maxKeys, s.probeVisit(visit))
+	}
+	return s.Storage.Walk(ctx, prefix, s.probeVisit(visit))
 }
 
 func TestAttachmentLocksNamespaceIsolationPreventsReentrantDeadlock(t *testing.T) {

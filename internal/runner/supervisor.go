@@ -181,17 +181,13 @@ func (s *Supervisor) Run(ctx context.Context, request RunRequest) (completion Co
 			completion.Retryable = true
 			completion.RetryAttempt = request.Attempt
 			completion.RetryDelay = s.OverloadRetryDelay()
-		} else if attributed {
-			completion.Retryable = true
-			completion.RetryAttempt = nextFailureAttempt(request.Attempt)
-			completion.RetryDelay = s.RetryDelay(completion.RetryAttempt)
-			if decision.Outcome == "instance" {
-				completion.RetryAttempt = request.Attempt
-			}
 		} else if completion.Err != nil && !IsCapacityError(completion.Err) && !cooperativeStopError(completion.Err) {
 			completion.Retryable = true
 			completion.RetryAttempt = nextFailureAttempt(request.Attempt)
 			completion.RetryDelay = s.RetryDelay(completion.RetryAttempt)
+			if attributed && decision.Outcome == "instance" {
+				completion.RetryAttempt = request.Attempt
+			}
 		}
 		attrs := []any{
 			"issue_state", request.Issue.State,

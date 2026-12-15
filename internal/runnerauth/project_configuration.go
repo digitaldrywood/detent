@@ -56,6 +56,10 @@ type ProjectConfiguration struct {
 	Registered              bool                `json:"registered"`
 	RuntimeRegistered       bool                `json:"runtime_registered"`
 	Paused                  bool                `json:"paused"`
+	PauseReason             string              `json:"pause_reason,omitempty"`
+	PausedAt                *time.Time          `json:"paused_at,omitempty"`
+	PauseExitAt             *time.Time          `json:"pause_exit_at,omitempty"`
+	PauseExitIssue          string              `json:"pause_exit_issue,omitempty"`
 	Draining                bool                `json:"draining"`
 	UnsettledAttempts       int                 `json:"unsettled_attempts"`
 	Source                  string              `json:"source"`

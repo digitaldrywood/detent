@@ -375,6 +375,28 @@ func (c *Client) RunnerIdentity(ctx context.Context) (runnerauth.Identity, error
 	return file.Identity, err
 }
 
+func (c *Client) UpdateRunnerSigningKey(ctx context.Context, ownership runnerauth.SigningKeyOwnership) (runnerauth.Identity, error) {
+	if c.runner == nil {
+		return runnerauth.Identity{}, errors.New("runner signing key update requires enrolled credentials")
+	}
+	file, err := c.runnerCredential(ctx, false)
+	if err != nil {
+		return runnerauth.Identity{}, err
+	}
+	base, err := RunnerOrganizationPath(file.Identity.OrganizationID)
+	if err != nil {
+		return runnerauth.Identity{}, err
+	}
+	var identity runnerauth.Identity
+	if err := c.runnerRequest(ctx, file.Credential, http.MethodPut, base+"/runners/"+file.Identity.RunnerID+"/signing-key", ownership, &identity); err != nil {
+		return runnerauth.Identity{}, err
+	}
+	if err := validateRunnerResponse(file, identity); err != nil {
+		return runnerauth.Identity{}, err
+	}
+	return identity, nil
+}
+
 func RefreshRunner(ctx context.Context, path string, rotate bool) (identity runnerauth.Identity, resultErr error) {
 	release, err := lockIdentityFile(path)
 	if err != nil {
@@ -801,16 +823,17 @@ type MachineHeartbeatReport struct {
 	AntigravityHome      *string                             `json:"antigravity_home,omitempty"`
 	// The workspace claim gate matches these against a workspace's
 	// requires set and checks the heartbeat that carried them is fresh.
-	WorkspaceCapabilities *workspacesession.Capabilities `json:"workspace_capabilities,omitempty"`
-	WorkspaceIsolation    string                         `json:"workspace_isolation,omitempty"`
-	Skills                *[]skills.ProviderSkill        `json:"skills,omitempty"`
-	CheckoutRepository    *string                        `json:"checkout_repository,omitempty"`
-	ChangeCursor          *string                        `json:"change_cursor,omitempty"`
+	WorkspaceCapabilities *workspacesession.Capabilities  `json:"workspace_capabilities,omitempty"`
+	WorkspaceIsolation    string                          `json:"workspace_isolation,omitempty"`
+	Skills                *[]skills.ProviderSkill         `json:"skills,omitempty"`
+	CheckoutRepository    *string                         `json:"checkout_repository,omitempty"`
+	ChangeCursor          *string                         `json:"change_cursor,omitempty"`
+	SigningKey            *runnerauth.SigningKeyOwnership `json:"signing_key,omitempty"`
 }
 
 func HeartbeatPayload(machine Machine, problems []runnerauth.Problem, rejected bool) MachineHeartbeatReport {
 	capabilities, isolation := machine.workspaceReport()
-	return MachineHeartbeatReport{machine.HostMetrics, machine.Admission, runnerSpriteName(machine.Hostname), machine.Update, machine.CapacityConfig, machine.ProjectConfiguration, machine.LocalChecks, problems, 2, rejected, machine.BackendIsolation, machine.ProviderReports, machine.DisplayName, machine.Capacity, machine.Version, runtime.GOOS, runtime.GOARCH, machine.antigravityHome(), capabilities, isolation, machine.Skills, machine.CheckoutRepository, nil}
+	return MachineHeartbeatReport{machine.HostMetrics, machine.Admission, runnerSpriteName(machine.Hostname), machine.Update, machine.CapacityConfig, machine.ProjectConfiguration, machine.LocalChecks, problems, 2, rejected, machine.BackendIsolation, machine.ProviderReports, machine.DisplayName, machine.Capacity, machine.Version, runtime.GOOS, runtime.GOARCH, machine.antigravityHome(), capabilities, isolation, machine.Skills, machine.CheckoutRepository, nil, machine.SigningKey}
 }
 
 func (c *NativeClient) hostMetricsSupported() bool {

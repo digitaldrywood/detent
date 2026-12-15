@@ -15,6 +15,11 @@ const (
 	LifecycleUpdateNotOffered    LifecycleRefusal = "update_not_offered"
 )
 
+type LifecycleRecord struct {
+	runnerauth.Lifecycle
+	RolloutRequestID string
+}
+
 type LifecycleTransition struct {
 	runnerauth.Lifecycle
 	Refusal          LifecycleRefusal
@@ -35,6 +40,7 @@ func (LifecycleStartConflict) Error() string { return "runner process generation
 
 type LifecycleReader interface {
 	RunnerLifecycle(context.Context, string) (*runnerauth.Lifecycle, error)
+	RunnerLifecycleRecord(context.Context, string) (*LifecycleRecord, error)
 	RunnerLifecycleHistory(context.Context, string, int) ([]LifecycleTransition, error)
 }
 

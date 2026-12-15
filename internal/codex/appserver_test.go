@@ -23,6 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/testenv"
@@ -638,8 +639,27 @@ func TestAppServerAccountReadsResolvedAuthentication(t *testing.T) {
 			response: `{"account":{"type":"chatgpt","email":"operator@example.com","planType":"self_serve_business_usage_based"},"requiresOpenaiAuth":true}`,
 			want:     Account{Type: "chatgpt", PlanType: "self_serve_business_usage_based", Email: "operator@example.com", RequiresOpenAIAuth: true},
 		},
+		{
+			name:             "token shaped email is redacted from account label",
+			response:         `{"account":{"type":"chatgpt","email":"sk-proj-synthetic-credential-marker","planType":"pro"},"requiresOpenaiAuth":true}`,
+			want:             Account{Type: "chatgpt", PlanType: "pro", Email: "", RequiresOpenAIAuth: true},
+			wantSubscription: true,
+		},
+		{
+			name:             "bearer token email is redacted from account label",
+			response:         `{"account":{"type":"chatgpt","email":"Bearer sk-proj-synthetic-credential-marker","planType":"pro"},"requiresOpenaiAuth":true}`,
+			want:             Account{Type: "chatgpt", PlanType: "pro", Email: "", RequiresOpenAIAuth: true},
+			wantSubscription: true,
+		},
+		{
+			name:             "display name email is redacted from account label",
+			response:         `{"account":{"type":"chatgpt","email":"Operator <operator@example.com>","planType":"pro"},"requiresOpenaiAuth":true}`,
+			want:             Account{Type: "chatgpt", PlanType: "pro", Email: "", RequiresOpenAIAuth: true},
+			wantSubscription: true,
+		},
 	}
 
+	const syntheticSecret = "sk-proj-synthetic-credential-marker"
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -657,6 +677,30 @@ func TestAppServerAccountReadsResolvedAuthentication(t *testing.T) {
 			}
 			if account != tt.want || account.SubscriptionBased() != tt.wantSubscription {
 				t.Fatalf("Account() = %#v, subscription=%t; want %#v, subscription=%t", account, account.SubscriptionBased(), tt.want, tt.wantSubscription)
+			}
+			report := providercapacity.Report{
+				Provider:     "openai",
+				Backend:      "codex",
+				AccountAlias: "runner",
+				AccountLabel: account.Email,
+				AccountState: account.AccountState(),
+				Billing:      account.BillingBasis(),
+				Models:       []string{"gpt-6"},
+				Availability: "unknown",
+				ObservedAt:   time.Date(2026, 12, 10, 18, 0, 0, 0, time.UTC),
+			}
+			if err := providercapacity.Validate([]providercapacity.Report{report}); err != nil {
+				t.Fatalf("Validate(report) = %v", err)
+			}
+			payload, err := json.Marshal(report)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(payload), syntheticSecret) {
+				t.Fatalf("serialized report leaked credential marker: %s", payload)
+			}
+			if tt.want.Email != "" && !strings.Contains(string(payload), tt.want.Email) {
+				t.Fatalf("serialized report omitted valid email %q: %s", tt.want.Email, payload)
 			}
 			sent := transport.sentMessages()
 			if len(sent) != 3 || sent[2].Method != "account/read" {
@@ -3483,4 +3527,275 @@ func TestAccountBillingBasis(t *testing.T) {
 			}
 		})
 	}
+}
+
+type delayedAppServerTransport struct {
+	delay     time.Duration
+	responses []Message
+	index     int
+}
+
+func (t *delayedAppServerTransport) Send(ctx context.Context, _ Message) error {
+	return ctx.Err()
+}
+
+func (t *delayedAppServerTransport) Receive(ctx context.Context) (Message, error) {
+	if t.index >= len(t.responses) {
+		<-ctx.Done()
+		return Message{}, ctx.Err()
+	}
+	if t.delay > 0 {
+		timer := time.NewTimer(t.delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return Message{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	msg := t.responses[t.index]
+	t.index++
+	return msg, nil
+}
+
+func (t *delayedAppServerTransport) Close(context.Context) error { return nil }
+
+func TestAppServerStartupDerivesDeadlineFromCallerContext(t *testing.T) {
+	t.Parallel()
+
+	t.Run("slow startup beyond one minute succeeds under caller context", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			transport := &delayedAppServerTransport{
+				delay: 90 * time.Second,
+				responses: []Message{
+					responseMessage(t, initializeRequestID, `{"userAgent":"codex-cli/test"}`),
+					responseMessage(t, threadStartRequestID, `{"thread":{"id":"thread-slow"}}`),
+					responseMessage(t, turnStartRequestID, `{"turn":{"id":"turn-slow"}}`),
+					{Method: "turn/completed", Params: json.RawMessage(`{"threadId":"thread-slow","turn":{"id":"turn-slow","status":"completed"}}`)},
+				},
+			}
+			server, err := NewAppServer(staticTransportFactory{transport: transport})
+			if err != nil {
+				t.Fatalf("NewAppServer() error = %v", err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+			defer cancel()
+
+			result, err := server.RunTurn(ctx, RunTurnRequest{
+				Workspace:    "/worktree",
+				Model:        "gpt-test",
+				Prompt:       "complete task",
+				StallTimeout: 5 * time.Minute,
+			}, nil)
+			if err != nil {
+				t.Fatalf("RunTurn() error = %v, want slow startup to succeed under caller context", err)
+			}
+			if result.ThreadID != "thread-slow" || result.TurnID != "turn-slow" {
+				t.Fatalf("result = %+v, want thread-slow/turn-slow", result)
+			}
+		})
+	})
+
+	t.Run("slow model list beyond one minute succeeds under caller context", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			transport := &delayedAppServerTransport{
+				delay: 90 * time.Second,
+				responses: []Message{
+					responseMessage(t, initializeRequestID, `{"userAgent":"codex-cli/test"}`),
+					responseMessage(t, modelListRequestID, `{"data":[{"id":"m1","model":"gpt-test","isDefault":true}]}`),
+				},
+			}
+			server, err := NewAppServer(staticTransportFactory{transport: transport})
+			if err != nil {
+				t.Fatalf("NewAppServer() error = %v", err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+			defer cancel()
+
+			models, err := server.ListModels(ctx)
+			if err != nil {
+				t.Fatalf("ListModels() error = %v, want slow catalog read to succeed under caller context", err)
+			}
+			if len(models) != 1 || models[0].Model != "gpt-test" {
+				t.Fatalf("models = %+v, want gpt-test", models)
+			}
+		})
+	})
+
+	t.Run("caller deadline expiry records caller deadline and classifies as startup timeout", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			transport := &delayedAppServerTransport{}
+			server, err := NewAppServer(staticTransportFactory{transport: transport})
+			if err != nil {
+				t.Fatalf("NewAppServer() error = %v", err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+			defer cancel()
+
+			_, err = server.RunTurn(ctx, RunTurnRequest{
+				Workspace: "/worktree",
+				Prompt:    "complete task",
+			}, nil)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("RunTurn() error = %v, want context.DeadlineExceeded", err)
+			}
+			evidence, ok := startupEvidence(err)
+			if !ok || evidence.Stage != "initialize" {
+				t.Fatalf("startup evidence = %+v, %v", evidence, ok)
+			}
+			if evidence.DeadlineMS != (90 * time.Second).Milliseconds() {
+				t.Fatalf("startup evidence DeadlineMS = %d, want %d", evidence.DeadlineMS, (90 * time.Second).Milliseconds())
+			}
+			details, ok := ClassifyCapacityError(err, nil, time.Now())
+			if !ok || details.Type != backendcapacity.ErrorTypeTransientOverload || details.Kind != backendcapacity.StartupTimeoutKind {
+				t.Fatalf("ClassifyCapacityError() = %+v, %v, want transient startup timeout", details, ok)
+			}
+		})
+	})
+
+	t.Run("configured read timeout with caller deadline records shorter effective budget", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name           string
+			readTimeout    time.Duration
+			callerDeadline time.Duration
+			wantDeadline   time.Duration
+		}{
+			{
+				name:           "earlier caller deadline wins over read timeout",
+				readTimeout:    time.Minute,
+				callerDeadline: 10 * time.Second,
+				wantDeadline:   10 * time.Second,
+			},
+			{
+				name:           "shorter read timeout wins over longer caller deadline",
+				readTimeout:    10 * time.Second,
+				callerDeadline: time.Minute,
+				wantDeadline:   10 * time.Second,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					transport := &delayedAppServerTransport{}
+					server, err := NewAppServer(staticTransportFactory{transport: transport}, WithReadTimeout(tc.readTimeout))
+					if err != nil {
+						t.Fatalf("NewAppServer() error = %v", err)
+					}
+					ctx, cancel := context.WithTimeout(t.Context(), tc.callerDeadline)
+					defer cancel()
+
+					_, err = server.RunTurn(ctx, RunTurnRequest{
+						Workspace: "/worktree",
+						Prompt:    "complete task",
+					}, nil)
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("RunTurn() error = %v, want context.DeadlineExceeded", err)
+					}
+					evidence, ok := startupEvidence(err)
+					if !ok || evidence.Stage != "initialize" {
+						t.Fatalf("startup evidence = %+v, %v", evidence, ok)
+					}
+					if evidence.DeadlineMS != tc.wantDeadline.Milliseconds() {
+						t.Fatalf("startup evidence DeadlineMS = %d, want %d", evidence.DeadlineMS, tc.wantDeadline.Milliseconds())
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("pre-turn RPC send deadline preserves startup attribution", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name      string
+			req       RunTurnRequest
+			failOn    string
+			wantStage string
+		}{
+			{
+				name:      "config/read send deadline in disableTextOnlyMCP",
+				req:       RunTurnRequest{Workspace: "/worktree", Prompt: "complete task", DisableMCP: true},
+				failOn:    "config/read",
+				wantStage: "config/read",
+			},
+			{
+				name:      "account/read send deadline in subscription verification",
+				req:       RunTurnRequest{Workspace: "/worktree", Prompt: "complete task", RequireSubscriptionAuth: true},
+				failOn:    "account/read",
+				wantStage: "account/read",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					transport := &sendExpireAfterInitializeTransport{
+						failMethod: tc.failOn,
+						inbox:      make(chan Message, 4),
+						closed:     make(chan struct{}),
+					}
+					server, err := NewAppServer(staticTransportFactory{transport: transport})
+					if err != nil {
+						t.Fatalf("NewAppServer() error = %v", err)
+					}
+					ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+					defer cancel()
+
+					_, err = server.RunTurn(ctx, tc.req, nil)
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("RunTurn() error = %v, want context.DeadlineExceeded", err)
+					}
+					evidence, ok := startupEvidence(err)
+					if !ok || evidence.Stage != tc.wantStage {
+						t.Fatalf("startup evidence = %+v, %v, want stage %q", evidence, ok, tc.wantStage)
+					}
+					details, ok := ClassifyCapacityError(err, nil, time.Now())
+					if !ok || details.Type != backendcapacity.ErrorTypeTransientOverload || details.Kind != backendcapacity.StartupTimeoutKind {
+						t.Fatalf("ClassifyCapacityError() = %+v, %v, want transient startup timeout", details, ok)
+					}
+				})
+			})
+		}
+	})
+}
+
+type sendExpireAfterInitializeTransport struct {
+	failMethod string
+	inbox      chan Message
+	closed     chan struct{}
+	closeOnce  sync.Once
+}
+
+func (t *sendExpireAfterInitializeTransport) Send(ctx context.Context, msg Message) error {
+	if msg.Method == "initialize" {
+		t.inbox <- Message{
+			JSONRPC: "2.0",
+			ID:      msg.ID,
+			Result:  json.RawMessage(`{"userAgent":"codex-cli/0.144.0"}`),
+		}
+		return nil
+	}
+	if msg.Method == t.failMethod {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (t *sendExpireAfterInitializeTransport) Receive(ctx context.Context) (Message, error) {
+	select {
+	case <-ctx.Done():
+		return Message{}, ctx.Err()
+	case <-t.closed:
+		return Message{}, io.EOF
+	case msg := <-t.inbox:
+		return msg, nil
+	}
+}
+
+func (t *sendExpireAfterInitializeTransport) Close(context.Context) error {
+	t.closeOnce.Do(func() { close(t.closed) })
+	return nil
 }

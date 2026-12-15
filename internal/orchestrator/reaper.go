@@ -23,7 +23,7 @@ type workspaceCleanupDiagnostic interface {
 const workspaceCleanupCandidateLimit = 100
 
 func (o *Orchestrator) reapWorkspacesIfDue(ctx context.Context, state *State, now time.Time) {
-	if o.reaper == nil {
+	if o.reaper == nil || o.workspaceCleanupPassExhausted(ctx) {
 		return
 	}
 	due := state.LastWorkspaceCleanupAt.IsZero() || !now.Before(state.LastWorkspaceCleanupAt.Add(o.cfg.WorkspaceCleanupSweepInterval))
@@ -62,12 +62,12 @@ func (o *Orchestrator) reapWorkspacesIfDue(ctx context.Context, state *State, no
 
 	if ids := workspaceCleanupIssueIDs(state); len(ids) > 0 {
 		ok, cleaned := o.reapWorkspaceIssueIDs(ctx, state, ids, now)
-		if ok && cleaned && !due {
+		if (ok && cleaned && !due) || o.workspaceCleanupPassExhausted(ctx) {
 			return
 		}
 	}
 
-	if due {
+	if due || o.workspaceCleanupPassExhausted(ctx) {
 		return
 	}
 
@@ -79,7 +79,7 @@ func (o *Orchestrator) reapWorkspacesIfDue(ctx context.Context, state *State, no
 }
 
 func (o *Orchestrator) reapDueWorkspacesAfterRefresh(ctx context.Context, state *State, now time.Time) {
-	if o.reaper == nil {
+	if o.reaper == nil || o.workspaceCleanupPassExhausted(ctx) {
 		return
 	}
 	if !state.LastWorkspaceCleanupAt.IsZero() && now.Before(state.LastWorkspaceCleanupAt.Add(o.cfg.WorkspaceCleanupSweepInterval)) {
@@ -89,8 +89,14 @@ func (o *Orchestrator) reapDueWorkspacesAfterRefresh(ctx context.Context, state 
 		return
 	}
 	o.sweepRetention(ctx, state, now)
+	if o.workspaceCleanupPassExhausted(ctx) {
+		return
+	}
 	states := cleanupFetchStates(o.cfg)
 	swept := o.workspaceCleanupLocal || len(states) == 0 || o.reapWorkspaceStates(ctx, state, states, now)
+	if o.workspaceCleanupPassExhausted(ctx) {
+		return
+	}
 	reconciled := o.reconcileResidualWorkspaces(ctx, state, now)
 	if swept && reconciled {
 		state.LastWorkspaceCleanupAt = now
@@ -98,6 +104,9 @@ func (o *Orchestrator) reapDueWorkspacesAfterRefresh(ctx context.Context, state 
 }
 
 func (o *Orchestrator) reconcileResidualWorkspaces(ctx context.Context, state *State, now time.Time) bool {
+	if o.workspaceCleanupPassExhausted(ctx) {
+		return false
+	}
 	timing := runtimehealth.NewRefreshTiming(o.logger, o.cfg.Project.ID, false)
 	timing.SetPhase("workspace_cleanup")
 	timing.Step("residual_workspaces")
@@ -106,7 +115,12 @@ func (o *Orchestrator) reconcileResidualWorkspaces(ctx context.Context, state *S
 	if !ok {
 		return true
 	}
-	result, err := reconciler.ReconcileWorkspaces(ctx, activeWorkspaceIssues(state, o.cfg.TerminalStates))
+	stageCtx, cancelStage := o.workspaceCleanupStageContext(ctx)
+	defer cancelStage()
+	result, err := reconciler.ReconcileWorkspaces(stageCtx, activeWorkspaceIssues(state, o.cfg.TerminalStates))
+	if o.workspaceCleanupParentCancelled() && errors.Is(err, context.Canceled) {
+		return false
+	}
 	if state.CleanupFailures == nil {
 		state.CleanupFailures = map[string]string{}
 	}
@@ -450,12 +464,11 @@ func (o *Orchestrator) reapWorkspace(ctx context.Context, state *State, issue co
 	if _, ok := state.ReapedWorkspaces[issue.ID]; ok {
 		return false
 	}
-	if o.workspaceCleanupRemaining != nil {
-		if *o.workspaceCleanupRemaining == 0 || ctx.Err() != nil {
-			return false
-		}
-		*o.workspaceCleanupRemaining--
-		state.workspaceCleanupCursor = issue.ID
+	if o.workspaceCleanupPassExhausted(ctx) {
+		return false
+	}
+	if o.workspaceCleanupRemaining != nil && *o.workspaceCleanupRemaining == 0 {
+		return false
 	}
 	issue.CleanupDeliveredHeadSHA = ""
 	if issue.Closed {
@@ -464,8 +477,17 @@ func (o *Orchestrator) reapWorkspace(ctx context.Context, state *State, issue co
 		if verificationErr != nil && o.logger != nil {
 			o.logger.Warn("verify workspace PR delivery", "identifier", issue.Identifier, "error", verificationErr)
 		}
+		if o.workspaceCleanupPassExhausted(ctx) {
+			return false
+		}
 	}
-	result, err := o.reaper.ReapWorkspace(ctx, issue)
+	if o.workspaceCleanupRemaining != nil {
+		*o.workspaceCleanupRemaining--
+		state.workspaceCleanupCursor = issue.ID
+	}
+	stageCtx, cancelStage := o.workspaceCleanupStageContext(ctx)
+	defer cancelStage()
+	result, err := o.reaper.ReapWorkspace(stageCtx, issue)
 	if errors.Is(err, workspace.ErrWorkspacePreserved) {
 		recordStateEvent(state, telemetry.ActivityEvent{
 			At:      cleanupEventAt(now),
@@ -475,6 +497,9 @@ func (o *Orchestrator) reapWorkspace(ctx context.Context, state *State, issue co
 		return false
 	}
 	if err != nil {
+		if o.workspaceCleanupParentCancelled() && errors.Is(err, context.Canceled) {
+			return false
+		}
 		args := []any{
 			slog.String("issue_id", issue.ID),
 			slog.String("issue_identifier", issue.Identifier),

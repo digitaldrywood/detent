@@ -37,12 +37,84 @@ func TestLaunchdPlistIncludesRuntimeSettings(t *testing.T) {
 		"<string>/Users/name/bin:/usr/bin</string>",
 		"<key>WorkingDirectory</key>",
 		"<string>/Users/name &amp; operator</string>",
-		"<key>DETENT_SERVICE_MANAGER</key>",
-		"<string>launchd</string>",
+		"  <key>EnvironmentVariables</key>\n  <dict>\n    <key>HOME</key>\n    <string>/Users/name &amp; operator</string>\n    <key>PATH</key>\n    <string>/Users/name/bin:/usr/bin</string>\n    <key>DETENT_SERVICE_MANAGER</key>\n    <string>launchd</string>\n  </dict>",
 	} {
 		if !strings.Contains(plist, want) {
 			t.Fatalf("plist missing %q:\n%s", want, plist)
 		}
+	}
+}
+
+func TestLaunchdPlistEnvironmentVariables(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		cfg       Config
+		want      []string
+		wantNotIn []string
+	}{
+		{
+			name: "runner plist includes HOME and PATH",
+			cfg: Config{
+				Name:       "detent.runner",
+				BinaryPath: "/usr/local/bin/detent",
+				HomeDir:    "/Users/operator",
+				ConfigPath: "/Users/operator/.config/detent-runner/global.yaml",
+				Path:       "/opt/homebrew/bin:/usr/bin",
+			},
+			want: []string{
+				"<string>com.digitaldrywood.detent.runner</string>",
+				"<key>EnvironmentVariables</key>\n  <dict>\n    <key>HOME</key>\n    <string>/Users/operator</string>\n    <key>PATH</key>\n    <string>/opt/homebrew/bin:/usr/bin</string>\n    <key>DETENT_SERVICE_MANAGER</key>\n    <string>launchd</string>\n  </dict>",
+			},
+		},
+		{
+			name: "escapes XML special characters in HOME",
+			cfg: Config{
+				Name:       "detent.runner",
+				BinaryPath: "/usr/local/bin/detent",
+				HomeDir:    `/Users/a&b<"c">'d`,
+				ConfigPath: "/tmp/global.yaml",
+				Path:       "/usr/bin",
+			},
+			want: []string{
+				"<key>HOME</key>\n    <string>/Users/a&amp;b&lt;&#34;c&#34;&gt;&#39;d</string>",
+			},
+		},
+		{
+			name: "omits HOME when HomeDir is empty",
+			cfg: Config{
+				Name:       "detent.runner",
+				BinaryPath: "/usr/local/bin/detent",
+				HomeDir:    "   ",
+				ConfigPath: "/tmp/global.yaml",
+				Path:       "/usr/bin",
+			},
+			want: []string{
+				"<key>EnvironmentVariables</key>\n  <dict>\n    <key>PATH</key>\n    <string>/usr/bin</string>\n    <key>DETENT_SERVICE_MANAGER</key>\n    <string>launchd</string>\n  </dict>",
+			},
+			wantNotIn: []string{
+				"<key>HOME</key>",
+				"<key>WorkingDirectory</key>",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			plist := launchdPlist(tc.cfg)
+			for _, want := range tc.want {
+				if !strings.Contains(plist, want) {
+					t.Fatalf("plist missing %q:\n%s", want, plist)
+				}
+			}
+			for _, unwanted := range tc.wantNotIn {
+				if strings.Contains(plist, unwanted) {
+					t.Fatalf("plist unexpectedly contains %q:\n%s", unwanted, plist)
+				}
+			}
+		})
 	}
 }
 

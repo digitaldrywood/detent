@@ -74,13 +74,15 @@ func TestLocalProviderRevalidation(t *testing.T) {
 			e.cancel = cancel
 			if test.change != nil {
 				test.change(&current)
-				e.scheduler.providerReports = func() ([]providercapacity.Report, error) { return []providercapacity.Report{current}, nil }
+				e.scheduler.providerReports = func(context.Context) ([]providercapacity.Report, error) {
+					return []providercapacity.Report{current}, nil
+				}
 			}
 			remote, _ := nativeSSHExecution(t, t.Context(), e, t.TempDir())
 			if got := remote.(runner.ProviderCapacityExecution).ProviderCapacity(); !reflect.DeepEqual(got, e.ProviderCapacity()) {
 				t.Fatalf("SSH changed the central reservation: %#v", got)
 			}
-			err := e.validateProviderStart(test.identity)
+			err := e.validateProviderStart(t.Context(), test.identity)
 			if test.wantCode == "" {
 				if err != nil || ctx.Err() != nil {
 					t.Fatalf("start error = %v, cancellation = %v", err, context.Cause(ctx))
@@ -129,7 +131,7 @@ func testReviewedMergingClaimReservesProvider(t *testing.T, conflict, accountCha
 	}, true)
 	requirement := providercapacity.Requirement{Role: runner.RoleMerge, Backend: "codex", Model: "test-model"}
 	var changedAccount atomic.Bool
-	reports := func() ([]providercapacity.Report, error) {
+	reports := func(context.Context) ([]providercapacity.Report, error) {
 		account, shared := "local", "team"
 		if changedAccount.Load() {
 			account, shared = "other", "other-team"
@@ -369,7 +371,7 @@ func TestRecordedAttemptChecksProviderBeforeRestart(t *testing.T) {
 				claim: nativeClaim{lease: tracker.NativeLease{ProviderReservation: permit}},
 				scheduler: &executionAuthority{
 					now:             time.Now,
-					providerReports: func() ([]providercapacity.Report, error) { return nil, nil },
+					providerReports: func(context.Context) ([]providercapacity.Report, error) { return nil, nil },
 				},
 				data: tracker.NativeRunData{Identity: &identity, Sequence: 1},
 			}
@@ -567,7 +569,7 @@ func TestSetPhaseProviderCapacityRefusalKeepsAuthority(t *testing.T) {
 	scheduler, err := newTestScheduler(client, SchedulerConfig{
 		Now: time.Now, HeartbeatInterval: time.Second, LeaseTTL: time.Minute,
 		Machine: Machine{ID: "machine", Hostname: "host", Version: "test", Capacity: 1},
-		ProviderReports: func() ([]providercapacity.Report, error) {
+		ProviderReports: func(context.Context) ([]providercapacity.Report, error) {
 			return []providercapacity.Report{report}, nil
 		},
 	})
@@ -656,7 +658,7 @@ func TestPreProviderRefusalRecordsFencedRetryReceipt(t *testing.T) {
 	scheduler, err := newTestScheduler(client, SchedulerConfig{
 		Now: func() time.Time { return now }, HeartbeatInterval: time.Second, LeaseTTL: time.Minute,
 		Machine: Machine{ID: "machine", Hostname: "host", Version: "test", Capacity: 1},
-		ProviderReports: func() ([]providercapacity.Report, error) {
+		ProviderReports: func(context.Context) ([]providercapacity.Report, error) {
 			return []providercapacity.Report{report}, nil
 		},
 	})

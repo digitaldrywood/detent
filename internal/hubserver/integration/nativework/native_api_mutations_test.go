@@ -160,6 +160,17 @@ func TestNativeIssueMutationConcurrencyAndHistory(t *testing.T) {
 		}
 	}
 	t.Run("concurrent issue number allocation", func(t *testing.T) {
+		if err := f.Hub.Repository.WriteTenant(t.Context(), f.Organization(), corestore.Serving, func(w tenantstore.Writer) error {
+			record, err := w.ProjectRecord(t.Context(), f.Project.ID)
+			if err != nil {
+				return err
+			}
+			record.Settings.DuplicateChallenge = false
+			_, err = w.UpdateProjectRecord(t.Context(), record)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
 		path := f.Base + "/work-items"
 		body := issue.Body
 		requests := []tracker.CreateIssue{

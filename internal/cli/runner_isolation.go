@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -58,16 +60,20 @@ func probeRunnerIsolation(ctx context.Context, cfg globalconfig.Config) (isolati
 	}
 	sprite := runner.SpriteSocketPresent()
 	for _, configured := range cfg.Projects {
+		projectID := configured.ID
+		if nativeID := strings.TrimSpace(cfg.Client.NativeProjects[configured.ID]); nativeID != "" {
+			projectID = nativeID
+		}
 		workflow, err := project.LoadWorkflowContext(ctx, configured)
 		if err != nil {
-			problems = append(problems, runnerauth.WorkflowLoadProblems(configured.ID, err)...)
+			problems = append(problems, runnerauth.WorkflowLoadProblems(projectID, err)...)
 			continue
 		}
 		for _, backend := range workflow.Config.AgentBackendConfigs() {
 			if backend.Disabled {
 				continue
 			}
-			key := configured.ID + "/" + backend.ID
+			key := projectID + "/" + backend.ID
 			var unavailable error
 			report[key], _ = probeBackendTiers(ctx, backend, isolation.Policy{Tier: tier, WritableRoots: []string{configured.Workdir}, HostServices: services, AllowLocalBinding: workflow.Config.Worker.EffectiveAllowLocalBinding(), ExtraNetworkDomains: workflow.Config.Worker.ExtraNetworkDomains}, sprite, func(ctx context.Context, backend workflowconfig.AgentBackend, policy isolation.Policy) error {
 				if policy.Tier == isolation.Sandbox && unavailable != nil {
@@ -79,7 +85,13 @@ func probeRunnerIsolation(ctx context.Context, cfg globalconfig.Config) (isolati
 				}
 				if err != nil && (policy.Tier == isolation.NativeTrusted || policy.Tier == tier) {
 					p := backendReadinessProblem(key, backend.Kind, policy.Tier, runtime.GOOS, err)
-					p.ProjectID = configured.ID
+					if backend.Kind == workflowconfig.AgentBackendAntigravity && p.Code == "backend_missing" && p.Message == "not signed in" {
+						if home := strings.TrimSpace(backend.AntigravityOptions().Home); home != "" {
+							p.FixCommand = runnerauth.AntigravityLoginCommand(home)
+							p.FixHint = "Run this command on this runner to sign in, then wait for its next heartbeat."
+						}
+					}
+					p.ProjectID = projectID
 					problems = append(problems, p)
 				}
 				return err
@@ -127,8 +139,6 @@ func backendVersionAtLeast(output []byte, minimum [3]int) bool {
 }
 
 func probeBackendIsolation(ctx context.Context, backend workflowconfig.AgentBackend, policy isolation.Policy) (probeErr error) {
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
-	defer cancel()
 	command := strings.TrimSpace(backend.Command)
 	var shell string
 	var minimum [3]int
@@ -389,15 +399,13 @@ func backendPrerequisiteProblem(goos, output string) (runnerauth.Problem, bool) 
 }
 
 func probeBackendSignIn(ctx context.Context, backend workflowconfig.AgentBackend) error {
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
-	defer cancel()
 	command := backend.Command
 	var shell string
 	var args []string
 	var environment map[string]string
 	switch backend.Kind {
 	case workflowconfig.AgentBackendCodex:
-		prepared, err := codexprofile.PrepareCommandForRuntime(command)
+		prepared, err := codexprofile.PrepareCommandForRuntimeContext(ctx, command)
 		if err != nil {
 			return &backendCheckError{Check: "prepare isolated Codex home", Err: err}
 		}
@@ -421,6 +429,7 @@ func probeBackendSignIn(ctx context.Context, backend workflowconfig.AgentBackend
 	default:
 		return nil
 	}
+	environment = probeBackendEnvironment(environment, os.LookupEnv, resolveProbeHomeDir)
 	cmd := backendProbeCommand(ctx, command, shell, args)
 	procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: environment})
 	output, err := runBackendProbe(ctx, cmd)
@@ -438,4 +447,37 @@ func probeBackendSignIn(ctx context.Context, backend workflowconfig.AgentBackend
 		return &backendCheckError{Check: command + " " + strings.Join(args, " "), Err: err, SignedOut: strings.Contains(strings.ToLower(string(output)), "not logged in") || strings.Contains(strings.ToLower(string(output)), "not signed in") || strings.Contains(strings.ToLower(string(output)), "please sign in") || strings.Contains(string(output), `"loggedIn":false`) || strings.Contains(string(output), `"loggedIn": false`)}
 	}
 	return nil
+}
+
+func probeBackendEnvironment(base map[string]string, lookupEnv func(string) (string, bool), userHomeDir func() (string, error)) map[string]string {
+	if strings.TrimSpace(base["HOME"]) != "" {
+		return base
+	}
+	if home, ok := lookupEnv("HOME"); ok && strings.TrimSpace(home) != "" {
+		return base
+	}
+	home, err := userHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return base
+	}
+	env := maps.Clone(base)
+	if env == nil {
+		env = make(map[string]string, 1)
+	}
+	env["HOME"] = home
+	return env
+}
+
+func resolveProbeHomeDir() (string, error) {
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return home, nil
+	}
+	current, err := user.Current()
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(current.HomeDir) == "" {
+		return "", errors.New("current user home directory is empty")
+	}
+	return current.HomeDir, nil
 }

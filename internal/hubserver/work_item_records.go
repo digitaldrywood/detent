@@ -311,7 +311,7 @@ func (s *Service) planWorkItemRecord(ctx context.Context, scope hubscope.NativeS
 			plan.LinkedSource = &eventstore.LinkedSource{OrganizationID: scope.Organization, ProjectID: scope.Project, URL: canonical, TitleSupplied: request.Title != "", BodySupplied: request.Body != ""}
 		}
 		plan.Issue = tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: tracker.NativeWorkItemID(hubapi.NewID("wi")), Number: plan.Issue.Number, Revision: 1, Profile: "native"}, Type: request.Type, ReportContext: request.ReportContext, Title: title, Body: request.Body, State: state, Priority: request.Priority, Labels: request.Labels, Assignees: request.Assignees, Actor: scope.Actor(), Provenance: request.Provenance, CreatedAt: now, UpdatedAt: now, LastActivityAt: now, Dependencies: []tracker.NativeWorkItemID{}, Blockers: []tracker.NativeDependency{}, Dependents: []tracker.NativeDependency{}, IgnoreDependencies: !plan.Project.Core.RequireDependencies, DependencyReady: true, IssueContract: &issuecontract.State{Exempt: workspaceLabelAllowed(ctx)}}
-		if err := s.githubImportService().ApplyScheduledRepair(ctx, scope, &plan.Issue); err != nil {
+		if _, err := s.githubImportService().ApplyScheduledRepair(ctx, scope, &plan.Issue); err != nil {
 			return plan, err
 		}
 		if nativeHumanFiled(plan.Issue) && scope.Credential.HostedRole != "reporter" {
@@ -368,10 +368,13 @@ func (s *Service) planWorkItemRecord(ctx context.Context, scope hubscope.NativeS
 		if err := hubrecords.RequireNativeEdit(plan.Issue, request.ExpectedRevision); err != nil {
 			return plan, err
 		}
-		if scope.Credential.HostedRole == "reporter" && (request.Type != nil || request.Priority.Present() || request.Labels != nil || request.Assignees != nil) {
+		if scope.Credential.HostedRole == "reporter" && (request.Type != nil || request.Priority.Present() || request.Labels != nil || len(request.AddLabels) > 0 || len(request.RemoveLabels) > 0 || request.Assignees != nil) {
 			return plan, operatortool.ErrAccessDenied
 		}
-		if request.Type == nil && request.Title == nil && request.Body == nil && !request.Priority.Present() && request.Labels == nil && request.Assignees == nil {
+		if request.Labels != nil && (len(request.AddLabels) > 0 || len(request.RemoveLabels) > 0) {
+			return plan, hubapi.NativePublicInvalid("labels cannot be combined with add_labels or remove_labels")
+		}
+		if request.Type == nil && request.Title == nil && request.Body == nil && !request.Priority.Present() && request.Labels == nil && len(request.AddLabels) == 0 && len(request.RemoveLabels) == 0 && request.Assignees == nil {
 			return plan, hubapi.NativePublicInvalid("At least one field must be supplied")
 		}
 		if request.Type != nil {
@@ -436,6 +439,28 @@ func (s *Service) planWorkItemRecord(ctx context.Context, scope hubscope.NativeS
 			}
 			if !slices.Equal(plan.Issue.Labels, *request.Labels) {
 				plan.Issue.Labels = *request.Labels
+				plan.Fields = append(plan.Fields, "labels")
+			}
+		} else if len(request.AddLabels) > 0 || len(request.RemoveLabels) > 0 {
+			if err := requireUnreservedLabels(ctx, request.AddLabels); err != nil {
+				return plan, err
+			}
+			if err := requireUnreservedLabels(ctx, request.RemoveLabels); err != nil {
+				return plan, err
+			}
+			merged := slices.Clone(plan.Issue.Labels)
+			if len(request.RemoveLabels) > 0 {
+				merged = slices.DeleteFunc(merged, func(label string) bool {
+					return slices.Contains(request.RemoveLabels, label)
+				})
+			}
+			for _, label := range request.AddLabels {
+				if !slices.Contains(merged, label) {
+					merged = append(merged, label)
+				}
+			}
+			if !slices.Equal(plan.Issue.Labels, merged) {
+				plan.Issue.Labels = merged
 				plan.Fields = append(plan.Fields, "labels")
 			}
 		}
@@ -543,7 +568,13 @@ func (s *Service) planWorkItemRecord(ctx context.Context, scope hubscope.NativeS
 }
 
 func (s *Service) prepareWorkItemField(ctx context.Context, organization tracker.OrganizationID, raw []byte) (string, error) {
-	store := s.RunDetailStore()
+	return s.prepareWorkItemFieldWithDetails(ctx, nil, organization, raw)
+}
+
+func (s *Service) prepareWorkItemFieldWithDetails(ctx context.Context, store attachment.DetailStore, organization tracker.OrganizationID, raw []byte) (string, error) {
+	if store == nil {
+		store = s.RunDetailStore()
+	}
 	if publisher := resolveDetailReferencePublisher(store); publisher != nil {
 		var value json.RawMessage
 		if json.Unmarshal(raw, &value) != nil {
@@ -579,6 +610,10 @@ func (s *Service) prepareWorkItemField(ctx context.Context, organization tracker
 }
 
 func (s *Service) PrepareWorkItemFields(ctx context.Context, organization tracker.OrganizationID, plan hubrecords.WorkItemRecordPlan) (hubrecords.WorkItemRecordFields, error) {
+	return s.PrepareWorkItemFieldsWithDetails(ctx, nil, organization, plan)
+}
+
+func (s *Service) PrepareWorkItemFieldsWithDetails(ctx context.Context, store attachment.DetailStore, organization tracker.OrganizationID, plan hubrecords.WorkItemRecordPlan) (hubrecords.WorkItemRecordFields, error) {
 	var fields hubrecords.WorkItemRecordFields
 	body := plan.Issue.Body
 	if plan.Comment.ID != "" {
@@ -589,7 +624,7 @@ func (s *Service) PrepareWorkItemFields(ctx context.Context, organization tracke
 	if err != nil {
 		return fields, err
 	}
-	fields.Body, err = s.prepareWorkItemField(ctx, organization, rawBody)
+	fields.Body, err = s.prepareWorkItemFieldWithDetails(ctx, store, organization, rawBody)
 	if err != nil {
 		return fields, err
 	}
@@ -599,7 +634,7 @@ func (s *Service) PrepareWorkItemFields(ctx context.Context, organization tracke
 			if err != nil {
 				return fields, err
 			}
-			key, err := s.prepareWorkItemField(ctx, organization, raw)
+			key, err := s.prepareWorkItemFieldWithDetails(ctx, store, organization, raw)
 			if err != nil {
 				return fields, err
 			}
@@ -610,7 +645,7 @@ func (s *Service) PrepareWorkItemFields(ctx context.Context, organization tracke
 			if err != nil {
 				return fields, err
 			}
-			key, err := s.prepareWorkItemField(ctx, organization, raw)
+			key, err := s.prepareWorkItemFieldWithDetails(ctx, store, organization, raw)
 			if err != nil {
 				return fields, err
 			}
@@ -1080,6 +1115,17 @@ func (s *Service) runWorkItemRecordMutation(ctx context.Context, scope hubscope.
 					}
 					return err
 				}
+			} else if duplicateSearch != nil && duplicateSearch.Sequence > 0 {
+				if err := verifyWorkItemDuplicateSourceSequence(ctx, w, scope.Project, duplicateSearch.Sequence); err != nil {
+					if errors.Is(err, corestore.ErrRevisionConflict) {
+						if machineSearch != nil && len(machineSearch.Matches) > 0 {
+							return hubapi.NativeConflict(0)
+						}
+						sourceMoved = true
+						return corestore.ErrSerializationFailure
+					}
+					return err
+				}
 			} else if confirmation != nil {
 				if err := lockWorkItemDuplicateSource(ctx, w, scope.Project, confirmation.challenge.SourceSequence); err != nil {
 					if errors.Is(err, searchstore.ErrIndexPending) || errors.Is(err, corestore.ErrRevisionConflict) {
@@ -1421,7 +1467,13 @@ func (s *Service) runWorkItemRecordMutation(ctx context.Context, scope hubscope.
 
 func (s *Service) prepareLinkedScheduledDuplicate(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.WorkItemRecordPlan, request tracker.CreateIssue) (hubrecords.WorkItemRecordPlan, *workduplicates.Search, bool, error) {
 	verified := scope.ScheduledRepair
-	if scope.IntegrationRepository == "" || verified == nil || verified.ImportURL != request.GitHubIssueURL || verified.ImportReason != "" || verified.PolicyID == "" || request.Title != "" || request.Body != "" || request.Priority != nil {
+	if scope.IntegrationRepository == "" || verified == nil || verified.ImportURL != request.GitHubIssueURL || request.Title != "" || request.Body != "" || request.Priority != nil {
+		return plan, nil, false, nil
+	}
+	if verified.Restrictive {
+		return s.prepareLinkedScheduledExistingOwner(ctx, scope, plan, verified.ImportBody)
+	}
+	if verified.ImportReason != "" || verified.PolicyID == "" {
 		return plan, nil, false, nil
 	}
 	if !slices.ContainsFunc(plan.Project.States, func(state tracker.NativeState) bool {
@@ -1430,13 +1482,55 @@ func (s *Service) prepareLinkedScheduledDuplicate(ctx context.Context, scope hub
 		return plan, nil, false, nil
 	}
 	preview := tracker.NativeIssue{Body: verified.ImportBody, IssueContract: &issuecontract.State{}}
-	if err := s.githubImportService().ApplyScheduledRepair(ctx, scope, &preview); err != nil {
+	if _, err := s.githubImportService().ApplyScheduledRepair(ctx, scope, &preview); err != nil {
 		return plan, nil, false, err
 	}
 	if len(preview.IssueContract.ConfirmedSections) == 0 {
 		return plan, nil, false, nil
 	}
-	search, err := s.prepareWorkItemDuplicates(ctx, scope, tracker.CreateIssue{Body: verified.ImportBody}, true)
+	search, err := s.prepareScheduledDuplicateOwner(ctx, scope, verified.ImportBody, "")
+	if err != nil || len(search.Matches) == 0 {
+		return plan, search, false, err
+	}
+	candidate, matched, found, err := s.selectScheduledRepairOwner(ctx, eventstore.NewContent(s.RunDetailStore()), scope, plan.Project, search.Matches, "")
+	if err != nil {
+		if errors.Is(err, corestore.ErrSerializationFailure) {
+			return plan, search, false, hubapi.NativeConflict(0)
+		}
+		return plan, search, false, err
+	}
+	if !found {
+		search.Matches = nil
+		return plan, search, false, nil
+	}
+	search.Matches = []hubscope.PossibleDuplicate{candidate}
+	if matched.Issue.Terminal {
+		matched.Existing = true
+		return matched, search, true, nil
+	}
+	externalID, imported := scheduledOccurrenceComment(verified, s.config.Clock())
+	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		_, err := r.CommentBySource(ctx, scope.Project, matched.Current.NativeID, "github:"+externalID)
+		return err
+	})
+	if err == nil {
+		matched.Existing = true
+		return matched, search, true, nil
+	}
+	if !errors.Is(err, corestore.ErrNotFound) {
+		return plan, search, false, hubapi.ProjectRecordError(err)
+	}
+	comment := tracker.CreateComment{Body: imported.Body, Provenance: &imported.Provenance}
+	matched, err = s.planWorkItemRecord(ctx, scope, matched, comment)
+	return matched, search, true, err
+}
+
+func (s *Service) prepareLinkedScheduledExistingOwner(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.WorkItemRecordPlan, body string) (hubrecords.WorkItemRecordPlan, *workduplicates.Search, bool, error) {
+	origin, ok := issueorigin.Parse(body)
+	if !ok || origin.Kind != "doctor" || origin.Instance != "github-actions" {
+		return plan, nil, false, nil
+	}
+	search, err := s.prepareScheduledDuplicateOwner(ctx, scope, body, "")
 	if err != nil || len(search.Matches) == 0 {
 		return plan, search, false, err
 	}
@@ -1451,30 +1545,14 @@ func (s *Service) prepareLinkedScheduledDuplicate(ctx context.Context, scope hub
 	if matched.Issue.Revision != candidate.Revision || matched.Issue.Archived {
 		return plan, search, false, hubapi.NativeConflict(matched.Issue.Revision)
 	}
-	if matched.Issue.Terminal {
-		matched.Existing = true
-		return matched, search, true, nil
-	}
-	externalID := "scheduled:" + verified.Evidence.OccurrenceKey
-	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		_, err := r.CommentBySource(ctx, scope.Project, matched.Current.NativeID, "github:"+externalID)
-		return err
-	})
-	if err == nil {
-		matched.Existing = true
-		return matched, search, true, nil
-	}
-	if !errors.Is(err, corestore.ErrNotFound) {
-		return plan, search, false, hubapi.ProjectRecordError(err)
-	}
-	now := s.config.Clock().UTC().Truncate(time.Microsecond)
-	body := fmt.Sprintf("Verified CI report: %s\nRun: %s\nJob: %s\nTested commit: %s\n", verified.ImportURL, verified.Evidence.RunURL, verified.Evidence.JobURL, verified.Evidence.HeadSHA) + verified.Evidence.Stamp()
-	comment := tracker.CreateComment{Body: body, Provenance: &tracker.Provenance{Provider: "github", ExternalID: externalID, AuthorID: "github-actions[bot]", CreatedAt: now, UpdatedAt: now, ObservedAt: now}}
-	matched, err = s.planWorkItemRecord(ctx, scope, matched, comment)
-	return matched, search, true, err
+	matched.Existing = true
+	return matched, search, true, nil
 }
 
 func (s *Service) mutateCompatibilityDependency(ctx context.Context, scope hubscope.NativeScope, source corestore.WorkItem, request operatortool.WorkArguments, command tracker.Mutation) (json.RawMessage, error) {
+	if scope.Credential.Scope == hubapi.APIScopeWorker {
+		return nil, hubapi.NativePublicInvalid("Runner credentials cannot perform this work item mutation")
+	}
 	if strings.TrimSpace(command.IdempotencyKey) == "" || len(command.IdempotencyKey) > 128 {
 		return nil, hubapi.NativePublicInvalid("An idempotency key of at most 128 bytes is required")
 	}

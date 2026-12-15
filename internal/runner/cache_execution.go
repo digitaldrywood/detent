@@ -37,7 +37,13 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result RunResult, err
 	ctx = r.WorkerCommandContext(ctx, req)
 	ctx = r.withCacheWaitObserver(ctx, req)
 	ctx = gotestreceipt.WithContext(ctx, r.goTestReceipts)
-	return r.runExecution(ctx, req)
+	result, err = r.runExecution(ctx, req)
+	reloadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if _, _, reloadErr := r.ReloadCommitPolicyIfIdle(reloadCtx); reloadErr != nil && r.logger != nil {
+		r.logger.Debug("idle commit policy reload skipped", "error", reloadErr)
+	}
+	return result, err
 }
 
 func (r *Runner) ReapWorkspace(ctx context.Context, issue connector.Issue) (result WorkspaceReapResult, err error) {
@@ -81,7 +87,13 @@ func (r *Runner) Validate(ctx context.Context, req ValidatorRequest) (result gat
 	ctx = bindSessionExecution(ctx, r.store, req.usageExecution)
 	ctx = gobudget.WithContext(ctx, r.currentGoBudget())
 	ctx = r.currentBuildCache().WithContext(ctx)
-	ctx = r.withCacheWaitObserver(ctx, RunRequest{Issue: req.Issue})
+	phase := "validation"
+	if req.implementationReview {
+		phase = "review"
+	}
+	runtimeReq := RunRequest{Issue: req.Issue, Execution: req.usageExecution, WorkAttemptID: req.workAttemptID, Generation: req.generation, runtimePhase: phase}
+	ctx = r.withCacheWaitObserver(ctx, runtimeReq)
+	ctx = r.withCommandOutputActivity(ctx, runtimeReq, nil)
 	ctx = r.withValidationProcessOwner(ctx, req.Issue, 0)
 	ctx = gotestreceipt.WithContext(ctx, r.goTestReceipts)
 	return r.validate(ctx, req)
@@ -94,7 +106,9 @@ func (r *Runner) Audit(ctx context.Context, req SecurityAuditRequest) (result Se
 	ctx = bindSessionExecution(ctx, r.store, req.usageExecution)
 	ctx = gobudget.WithContext(ctx, r.currentGoBudget())
 	ctx = r.currentBuildCache().WithContext(ctx)
-	ctx = r.withCacheWaitObserver(ctx, RunRequest{Issue: req.Issue})
+	runtimeReq := RunRequest{Issue: req.Issue, Execution: req.usageExecution, WorkAttemptID: req.workAttemptID, Generation: req.generation, runtimePhase: "security_audit"}
+	ctx = r.withCacheWaitObserver(ctx, runtimeReq)
+	ctx = r.withCommandOutputActivity(ctx, runtimeReq, nil)
 	ctx = r.withValidationProcessOwner(ctx, req.Issue, 0)
 	return r.audit(ctx, req)
 }

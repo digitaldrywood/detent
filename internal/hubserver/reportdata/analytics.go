@@ -93,6 +93,7 @@ type NativeAnalyticsProject struct {
 	Quality              AnalyticsQuality                              `json:"quality"`
 	FailureSignatures    operatortool.ReadPage[NativeFailureSignature] `json:"failure_signatures"`
 	LaneResidence        operatortool.AnalyticsResidence               `json:"lane_residence"`
+	BlockedNights        []operatortool.AnalyticsBlockedNight          `json:"blocked_nights"`
 	ProviderCapacityWait NativeAnalyticsCapacityWait                   `json:"provider_capacity_wait"`
 	ProjectID            string                                        `json:"project_id"`
 	Source               string                                        `json:"source"`

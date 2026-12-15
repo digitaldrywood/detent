@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
@@ -266,5 +267,110 @@ func TestRepositoryReadCommittedAndReadOnly(t *testing.T) {
 		pgstoretest.RequireSQLState(t, err, "25006")
 	} else if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRepositoryForOrganizationPreservesPerTenantServingShare(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name  string
+		pool  postgres.PoolConfig
+		share int
+	}{
+		{"serving=2", postgres.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1}, 1},
+		{"serving=4", postgres.PoolConfig{MaxConnections: 6, ServingConnections: 4, BackgroundConnections: 1}, 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			admin := pgstoretest.Template.Database(t)
+			repository, pool := pgstoretest.RepositoryFor(t, admin, test.pool)
+			for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
+				if _, err := admin.ExecContext(t.Context(), `INSERT INTO platform.organizations(id,provider_id,slug,name,endpoint,state,managed,generation,created_at,updated_at) VALUES($1,$2,$1,$1,'','ready',true,1,now(),now())`, string(org), "provider_"+string(org)); err != nil {
+					t.Fatal(err)
+				}
+				if err := repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+					return w.CreateAccessTenant(t.Context(), accessstore.Tenant{OrganizationID: org, ProviderID: "provider_" + string(org), Deployment: "shared", AllocationGeneration: 1})
+				}); err != nil {
+					t.Fatal(err)
+				}
+				pgstoretest.SeedRepository(t, repository, org)
+			}
+			viewA, err := repository.ForOrganization("org_first", 1, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer viewA.Close()
+			viewB, err := repository.ForOrganization("org_second", 1, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer viewB.Close()
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+			held := make([]*pgstoretest.RepositoryTask, 0, test.share)
+			for range test.share {
+				ready := make(chan struct{})
+				task := pgstoretest.StartRepositoryTask(t, func(ctx context.Context) error {
+					return viewA.ReadTenant(ctx, "org_first", corestore.Serving, func(r tenantstore.Reader) error {
+						projects, err := r.Projects(ctx, "", 2)
+						if err != nil {
+							return err
+						}
+						if len(projects) != 2 || projects[0].OrganizationID != "org_first" {
+							return errors.New("viewA read wrong tenant")
+						}
+						close(ready)
+						select {
+						case <-release:
+							return nil
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					})
+				})
+				select {
+				case <-ready:
+				case <-task.Done:
+					t.Fatalf("viewA held transaction exited early: %v", task.Err)
+				case <-testenv.WaitContext(t, t.Context()).Done():
+					t.Fatal("viewA held transaction did not start")
+				}
+				held = append(held, task)
+			}
+			waiting := make(chan struct{})
+			blockedA := pgstoretest.StartRepositoryTask(t, func(ctx context.Context) error {
+				observed := &admissionContext{Context: ctx, waiting: waiting}
+				return viewA.ReadTenant(observed, "org_first", corestore.Serving, func(tenantstore.Reader) error {
+					return errors.New("viewA exceeded per-tenant serving share")
+				})
+			})
+			pgstoretest.WaitRepositorySignal(t, waiting)
+			if err := viewB.ReadTenant(t.Context(), "org_second", corestore.Serving, func(r tenantstore.Reader) error {
+				projects, err := r.Projects(t.Context(), "", 2)
+				if err != nil {
+					return err
+				}
+				if len(projects) != 2 || projects[0].OrganizationID != "org_second" || projects[1].OrganizationID != "org_second" {
+					return errors.New("viewB read wrong tenant")
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("viewB blocked while viewA held its share: %v", err)
+			}
+			blockedA.Cancel()
+			if err := blockedA.Wait(t); !errors.Is(err, context.Canceled) {
+				t.Fatalf("viewA saturated share error = %v, want context.Canceled", err)
+			}
+			releaseOnce.Do(func() { close(release) })
+			for _, task := range held {
+				if err := task.Wait(t); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if stats := pool.Stat(); stats.AcquiredConns() != 0 {
+				t.Fatalf("pool leaked connections: %+v", stats)
+			}
+		})
 	}
 }

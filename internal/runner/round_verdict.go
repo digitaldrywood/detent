@@ -32,7 +32,7 @@ func (r *Runner) recordRound(ctx context.Context, req RunRequest, backend worksp
 	if !req.phaseReceipts || !ok {
 		return nil
 	}
-	bounded, cancel := context.WithTimeout(ctx, r.afterRunTimeout)
+	bounded, cancel := r.completionContext(ctx)
 	defer cancel()
 	err := req.verifyPhaseAuthority(bounded)
 	if err == nil {

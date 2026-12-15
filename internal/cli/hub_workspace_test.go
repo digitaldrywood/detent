@@ -202,6 +202,31 @@ func TestNewWorkspaceLanes(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("foreign workspace paths are confined to managed checkout", func(t *testing.T) {
+		t.Parallel()
+		managedRoot := t.TempDir()
+		workdir := filepath.Join(managedRoot, "orders")
+		if err := os.MkdirAll(workdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		workflowPath := filepath.Join(workdir, "WORKFLOW.md")
+		raw := "---\ntracker:\n  kind: hub_native\n  repository: example-org/orders\n  api_key: test-token\nworkspace:\n  root: /Users/other-user/code/workspaces\n  source_root: /Users/other-user/code/repo\n---\nPrivate instructions.\n"
+		if err := os.WriteFile(workflowPath, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := globalconfig.Config{
+			WorkspaceRoot: managedRoot,
+			Projects:      []globalconfig.Project{{ID: "orders", Workflow: workflowPath, Workdir: workdir}},
+		}
+		cfg.Client.IdentityFile = filepath.Join(t.TempDir(), "runner.json")
+		cfg.Client.NativeProjects = map[string]string{"orders": "prj_test"}
+		scheduling := newWorkspaceLaneTestScheduler(t, cfg.Client.NativeProjects)
+		lanes := newWorkspaceLanes(t.Context(), cfg, scheduling, slog.New(slog.DiscardHandler), testWorkspaceSupport())
+		if len(lanes) != 1 {
+			t.Fatalf("newWorkspaceLanes() returned %d lanes, want 1", len(lanes))
+		}
+	})
 }
 
 func TestWorkspaceLaneCapabilities(t *testing.T) {

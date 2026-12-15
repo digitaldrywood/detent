@@ -690,7 +690,7 @@ func TestRunnerMergeFallbackOutcomes(t *testing.T) {
 	}
 }
 
-func TestRunnerClassifiesReportedCredentialBlocker(t *testing.T) {
+func TestRunnerIgnoresCredentialProseGate(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -698,10 +698,9 @@ func TestRunnerClassifiesReportedCredentialBlocker(t *testing.T) {
 		trackerKind string
 		priorOutput string
 		output      string
-		wantError   bool
 	}{
-		{name: "credential blocker", output: "Blocked by missing GitHub authentication.\n\n`gh issue view` and `gh pr view` fail.", wantError: true},
-		{name: "credential detail after generic blocker heading", output: "Blocked.\n\nGitHub authentication is unavailable, so `gh issue view` fails.", wantError: true},
+		{name: "credential blocker prose does not fail run", output: "Blocked by missing GitHub authentication.\n\n`gh issue view` and `gh pr view` fail."},
+		{name: "credential detail after generic blocker heading", output: "Blocked.\n\nGitHub authentication is unavailable, so `gh issue view` fails."},
 		{name: "completed credential fix", output: "Fixed the path that previously reported Blocked by missing GitHub authentication."},
 		{name: "earlier blocker followed by success", priorOutput: "Blocked by missing GitHub authentication.", output: "Configured the worker credential and completed the requested change."},
 		{name: "native project skips pull request credential blocker", trackerKind: config.TrackerHubNative, output: "Blocked by missing GitHub authentication.\n\n`gh auth login` fails."},
@@ -743,17 +742,10 @@ func TestRunnerClassifiesReportedCredentialBlocker(t *testing.T) {
 				Identifier: "digitaldrywood/detent#2020",
 				State:      "Rework",
 			}})
-			if (runErr != nil) != tt.wantError {
-				t.Fatalf("Run() error = %v, want error %t", runErr, tt.wantError)
+			if runErr != nil {
+				t.Fatalf("Run() error = %v, want nil", runErr)
 			}
-			if tt.wantError {
-				if !IsDeliverableConfigurationError(runErr) {
-					t.Fatalf("IsDeliverableConfigurationError(%v) = false, want true", runErr)
-				}
-				if result.FinalState != FinalStateFailed {
-					t.Fatalf("FinalState = %q, want %q", result.FinalState, FinalStateFailed)
-				}
-			} else if result.FinalState != FinalStateCompleted {
+			if result.FinalState != FinalStateCompleted {
 				t.Fatalf("FinalState = %q, want %q", result.FinalState, FinalStateCompleted)
 			}
 		})

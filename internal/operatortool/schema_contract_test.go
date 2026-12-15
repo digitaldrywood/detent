@@ -40,17 +40,23 @@ type contractSchema struct {
 
 func TestCatalogDecoderContract(t *testing.T) {
 	targets := map[string]reflect.Type{
-		BoardState:       reflect.TypeFor[boardStateArguments](),
-		WorkBoard:        reflect.TypeFor[WorkBoardArguments](),
-		WaitForChanges:   reflect.TypeFor[WaitForChangesArguments](),
-		FleetHealth:      reflect.TypeFor[struct{}](),
-		TelemetryUsage:   reflect.TypeFor[telemetryUsageArguments](),
-		RecentActivity:   reflect.TypeFor[recentActivityArguments](),
-		ExplainItem:      reflect.TypeFor[explainItemArguments](),
-		MoveItem:         reflect.TypeFor[MoveItemArguments](),
-		SetPriority:      reflect.TypeFor[SetPriorityArguments](),
-		FileIssue:        reflect.TypeFor[FileIssueArguments](),
-		UploadAttachment: reflect.TypeFor[AttachmentArguments](),
+		BoardState:          reflect.TypeFor[boardStateArguments](),
+		WorkBoard:           reflect.TypeFor[WorkBoardArguments](),
+		WaitForChanges:      reflect.TypeFor[WaitForChangesArguments](),
+		FleetHealth:         reflect.TypeFor[struct{}](),
+		TelemetryUsage:      reflect.TypeFor[telemetryUsageArguments](),
+		RecentActivity:      reflect.TypeFor[recentActivityArguments](),
+		ExplainItem:         reflect.TypeFor[explainItemArguments](),
+		MoveItem:            reflect.TypeFor[MoveItemArguments](),
+		BulkMoveItems:       reflect.TypeFor[BulkMoveItemsArguments](),
+		BulkEditItems:       reflect.TypeFor[BulkEditItemsArguments](),
+		CreateTriageSession: reflect.TypeFor[CreateTriageSessionArguments](),
+		UpsertTriageItems:   reflect.TypeFor[UpsertTriageItemsArguments](),
+		GetTriageSession:    reflect.TypeFor[GetTriageSessionArguments](),
+		ListTriageSessions:  reflect.TypeFor[ListTriageSessionsArguments](),
+		SetPriority:         reflect.TypeFor[SetPriorityArguments](),
+		FileIssue:           reflect.TypeFor[FileIssueArguments](),
+		UploadAttachment:    reflect.TypeFor[AttachmentArguments](),
 	}
 	definitions := Registry()
 	for name, target := range map[string]reflect.Type{
@@ -109,6 +115,8 @@ func TestCatalogDecoderContract(t *testing.T) {
 		"import_sprite_usage":            reflect.TypeFor[ProjectRequest[SpriteUsageInput]](),
 		UpdateSpritePool:                 reflect.TypeFor[ProjectRequest[SpritePoolInput]](),
 		UpdateProjectSpriteAllocation:    reflect.TypeFor[ProjectRequest[SpriteAllocationInput]](),
+		PauseProject:                     reflect.TypeFor[ProjectRequest[PauseProjectInput]](),
+		UnpauseProject:                   reflect.TypeFor[ProjectRequest[UnpauseProjectInput]](),
 		GetOrganizationModelSelection:    reflect.TypeFor[ModelSelectionReadRequest](),
 		GetProjectModelSelection:         reflect.TypeFor[ModelSelectionReadRequest](),
 		UpdateOrganizationModelSelection: reflect.TypeFor[ProjectRequest[ModelSelectionInput]](),
@@ -133,10 +141,10 @@ func TestCatalogDecoderContract(t *testing.T) {
 		}
 	}
 	targets[Activity] = reflect.TypeFor[ActivityRequest]()
-	for _, name := range []string{AnalyticsDashboard, TimeSeries, Reports} {
+	for _, name := range []string{AnalyticsDashboard, TimeSeries, Reports, ReportsExport} {
 		targets[name] = reflect.TypeFor[AnalyticsRequest]()
 	}
-	for _, name := range []string{InstanceHealth, NativeCapabilities, GetRunnerUpdate, GetUrgentRunnerUpdate, MarkUrgentRunnerUpdate, GetRunnerRouting, ListRunnerRouting, GetRunnerCapacity, UpdateRunnerCapacity, UpdateRunnerRouting, UpdateRunnerHost, UpdateApply, HostedFleet, GitHubRequestCounts, CreateRunnerEnrollment, RevokeRunnerEnrollment, RevokeRunnerIdentity} {
+	for _, name := range []string{InstanceHealth, NativeCapabilities, GetRunnerUpdate, GetUrgentRunnerUpdate, MarkUrgentRunnerUpdate, GetRunnerRouting, ListRunnerRouting, GetRunnerCapacity, UpdateRunnerCapacity, UpdateRunnerRouting, UpdateRunnerHost, UpdateApply, HostedFleet, GitHubRequestCounts, CreateRunnerEnrollment, RevokeRunnerEnrollment, RevokeRunnerIdentity, CapacityClear} {
 		targets[name] = reflect.TypeFor[HubFleetArguments]()
 	}
 	for _, definition := range definitions {
@@ -155,7 +163,7 @@ func TestCatalogDecoderContract(t *testing.T) {
 	namesByTarget := map[reflect.Type][]string{}
 	for _, definition := range definitions {
 		decoderTargets := []reflect.Type{targets[definition.Name]}
-		if definition.Name == UpdateApply {
+		if definition.Name == UpdateApply || definition.Name == CapacityClear {
 			decoderTargets = append(decoderTargets, reflect.TypeFor[FleetArguments]())
 		}
 		if definition.Name == Dashboard {

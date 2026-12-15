@@ -46,13 +46,7 @@ func (b *AgentBackend) CapacityAccount() string {
 	if b == nil {
 		return ""
 	}
-	if home := strings.TrimSpace(b.options.Home); home != "" {
-		return home
-	}
-	if id := strings.TrimSpace(b.options.BackendID); id != "" {
-		return id
-	}
-	return BackendKind
+	return b.options.CapacityProfile
 }
 
 func (b *AgentBackend) BillingBasis(ctx context.Context, process runner.AgentProcessRequest) (string, error) {
@@ -65,9 +59,14 @@ func (b *AgentBackend) AccountInfo(ctx context.Context, process runner.AgentProc
 	if err != nil {
 		return runner.AgentAccountInfo{Billing: "unknown"}, err
 	}
+	state := "unknown"
+	if accountLabel != "" {
+		state = "signed_in"
+	}
 	return runner.AgentAccountInfo{
 		Billing:      "subscription",
 		AccountLabel: accountLabel,
+		AccountState: state,
 		AccountKnown: accountLabel != "",
 	}, nil
 }
@@ -81,11 +80,16 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 	if b.options.Now != nil {
 		now = b.options.Now().UTC()
 	}
+	state := "unknown"
+	if accountLabel != "" {
+		state = "signed_in"
+	}
 	group, ok := selectGeminiUsageGroup(parsed.Command.Data.Groups)
 	if !ok {
 		return runner.CapacityObservation{
 			Billing:      "subscription",
 			AccountLabel: accountLabel,
+			AccountState: state,
 			AccountKnown: accountLabel != "",
 			Status:       runner.CapacityStatus{Available: true, Detail: "Provider usage is diagnostic only"},
 		}, nil
@@ -104,14 +108,17 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 		if kind == "" {
 			continue
 		}
+		bucketStatus := telemetry.RateLimitStatusAvailable
 		if remaining <= 0 {
 			exhausted = true
+			bucketStatus = telemetry.RateLimitStatusExhausted
 		}
 		percent := antigravityPercentUsed(remaining)
 		observed := now
 		entry := &telemetry.RateLimitBucket{
 			WindowKind:  kind,
 			PercentUsed: &percent,
+			Status:      bucketStatus,
 			ObservedAt:  &observed,
 		}
 		if resetAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(bucket.ResetTime)); err == nil && resetAt.After(now) {
@@ -136,6 +143,7 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 	return runner.CapacityObservation{
 		Billing:      "subscription",
 		AccountLabel: accountLabel,
+		AccountState: state,
 		AccountKnown: accountLabel != "",
 		Status:       status,
 		RateLimits:   limits,
@@ -228,7 +236,7 @@ func parseAntigravityAccountEmail(raw []byte) string {
 			value = value[:cut]
 		}
 		candidate := strings.TrimSpace(value)
-		if candidate != "" && providercapacity.ValidAccountLabel(candidate) {
+		if providercapacity.ValidAccountEmail(candidate) {
 			email = candidate
 		}
 	}

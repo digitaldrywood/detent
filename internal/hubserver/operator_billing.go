@@ -242,7 +242,7 @@ func (e hostedOperatorExecutor) Execute(ctx context.Context, call operatortool.C
 	if hubFleetTool(call.Name) {
 		return hubFleetExecutor(e).Execute(ctx, call)
 	}
-	if call.Name == operatortool.StopRun || call.Name == operatortool.MoveItem || operatortool.IsAttachmentTool(call.Name) || call.Name == operatortool.FileIssue || operatortool.IsWorkTool(call.Name) || operatortool.IsWorkRead(call.Name) || call.Name == operatortool.ExplainItem {
+	if call.Name == operatortool.StopRun || call.Name == operatortool.MoveItem || call.Name == operatortool.BulkMoveItems || call.Name == operatortool.BulkEditItems || operatortool.IsTriageTool(call.Name) || operatortool.IsAttachmentTool(call.Name) || call.Name == operatortool.FileIssue || operatortool.IsWorkTool(call.Name) || operatortool.IsWorkRead(call.Name) || call.Name == operatortool.ExplainItem {
 		return nativeOperatorExecutor(e).Execute(ctx, call)
 	}
 	defer func() {

@@ -103,6 +103,24 @@ type NativeWorkpad struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+type DecisionOption struct {
+	Label       string `json:"label"`
+	Consequence string `json:"consequence"`
+	TargetState string `json:"target_state"`
+	Recommended bool   `json:"recommended,omitempty"`
+}
+
+type DecisionRequest struct {
+	Summary       string           `json:"summary"`
+	Question      string           `json:"question"`
+	Options       []DecisionOption `json:"options"`
+	CustomAllowed bool             `json:"custom_allowed"`
+	RequestedBy   *Actor           `json:"requested_by,omitempty"`
+	RequestedAt   time.Time        `json:"requested_at,omitzero"`
+	SourceLane    string           `json:"source_lane,omitempty"`
+	AttemptID     string           `json:"attempt_id,omitempty"`
+}
+
 type NativeIssue struct {
 	Queue                  *QueueSummary        `json:"queue,omitempty"`
 	Workpad                *NativeWorkpad       `json:"workpad,omitempty"`
@@ -110,6 +128,7 @@ type NativeIssue struct {
 	LatestTransitionReason string               `json:"-"`
 	ReleaseDelivery        *ReleaseDelivery     `json:"release_delivery,omitempty"`
 	IssueContract          *issuecontract.State `json:"issue_contract,omitempty" yaml:"issue_contract,omitempty"`
+	DecisionRequest        *DecisionRequest     `json:"decision_request,omitempty"`
 	OmittedFields          []string             `json:"omitted_fields,omitempty"`
 	LinkedSource           *LinkedIssueSource   `json:"linked_source,omitempty"`
 	IgnoreDependencies     bool                 `json:"ignore_dependencies,omitempty"`
@@ -391,6 +410,8 @@ type UpdateIssue struct {
 	Body             *string       `json:"body,omitempty"`
 	Priority         PriorityPatch `json:"priority,omitzero"`
 	Labels           *[]string     `json:"labels,omitempty"`
+	AddLabels        []string      `json:"add_labels,omitempty"`
+	RemoveLabels     []string      `json:"remove_labels,omitempty"`
 	Assignees        *[]string     `json:"assignees,omitempty"`
 }
 
@@ -552,6 +573,11 @@ type NativeProject struct {
 	Profile             string            `json:"profile"`
 	States              []NativeState     `json:"states"`
 	RequireDependencies bool              `json:"require_dependencies"`
+	Paused              bool              `json:"paused,omitempty"`
+	PauseReason         string            `json:"pause_reason,omitempty"`
+	PausedAt            *time.Time        `json:"paused_at,omitempty"`
+	PauseExitAt         *time.Time        `json:"pause_exit_at,omitempty"`
+	PauseExitIssue      NativeWorkItemID  `json:"pause_exit_issue,omitempty"`
 }
 
 type NativeClaim struct {
@@ -586,6 +612,7 @@ type NativeLease struct {
 	RunDetailBatching   bool                          `json:"run_detail_batching,omitempty"`
 	IsolationPolicy     *isolation.Policy             `json:"isolation_policy,omitempty"`
 	ProviderReservation *providercapacity.Reservation `json:"provider_reservation,omitempty"`
+	CapacityProbe       *providercapacity.Outage      `json:"capacity_probe,omitempty"`
 	ServerTime          time.Time                     `json:"server_time"`
 	PolicyID            string                        `json:"policy_id"`
 	ID                  LeaseID                       `json:"lease_id"`

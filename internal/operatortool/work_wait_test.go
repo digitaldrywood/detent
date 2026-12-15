@@ -13,6 +13,10 @@ func TestDecodeWaitForChangesArguments(t *testing.T) {
 	for i := range many {
 		many[i] = fmt.Sprintf(`"wi_%d"`, i)
 	}
+	manyRunners := make([]string, MaxWaitRunners+1)
+	for i := range manyRunners {
+		manyRunners[i] = fmt.Sprintf(`"runner_%d"`, i)
+	}
 	tests := []struct {
 		name string
 		raw  string
@@ -21,6 +25,17 @@ func TestDecodeWaitForChangesArguments(t *testing.T) {
 		{name: "minimal valid", raw: `{"project_id":"prj_example","work_item_ids":["wi_a","wi_b"]}`, ok: true},
 		{name: "with cursor and zero timeout", raw: `{"project_id":"prj_example","work_item_ids":["wi_a"],"cursor":"tok.sig","timeout_seconds":0}`, ok: true},
 		{name: "with after_sequence and max timeout", raw: `{"project_id":"prj_example","work_item_ids":["wi_a"],"after_sequence":42,"timeout_seconds":30}`, ok: true},
+		{name: "minimal valid runners", raw: `{"runner_ids":["runner_a","runner_b"]}`, ok: true},
+		{name: "runners with cursor and timeout", raw: `{"runner_ids":["runner_a"],"cursor":"tok.sig","timeout_seconds":0}`, ok: true},
+		{name: "runners reject project_id", raw: `{"project_id":"prj_example","runner_ids":["runner_a"]}`, ok: false},
+		{name: "runners reject after_sequence", raw: `{"runner_ids":["runner_a"],"after_sequence":1}`, ok: false},
+		{name: "cannot mix work_item_ids and runner_ids", raw: `{"project_id":"prj_example","work_item_ids":["wi_a"],"runner_ids":["runner_a"]}`, ok: false},
+		{name: "empty runner_ids", raw: `{"runner_ids":[]}`, ok: false},
+		{name: "too many runner_ids", raw: `{"runner_ids":[` + strings.Join(manyRunners, ",") + `]}`, ok: false},
+		{name: "duplicate runner_ids", raw: `{"runner_ids":["runner_a","runner_a"]}`, ok: false},
+		{name: "empty runner_id entry", raw: `{"runner_ids":[""]}`, ok: false},
+		{name: "path in runner_id", raw: `{"runner_ids":["runner/a"]}`, ok: false},
+		{name: "neither work_item_ids nor runner_ids", raw: `{"project_id":"prj_example"}`, ok: false},
 		{name: "missing project_id", raw: `{"work_item_ids":["wi_a"]}`, ok: false},
 		{name: "path in project_id", raw: `{"project_id":"prj/a","work_item_ids":["wi_a"]}`, ok: false},
 		{name: "empty work_item_ids", raw: `{"project_id":"prj_example","work_item_ids":[]}`, ok: false},

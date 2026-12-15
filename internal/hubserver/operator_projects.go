@@ -38,7 +38,7 @@ func projectToolScope(name string, read bool) apikey.Scope {
 		return apikey.ScopeRead
 	}
 	switch name {
-	case "apply_local_project_policy", "resume_local_project", "drain_local_project", "detach_local_project", "command_git_hub_batch", "create_native_project", "create_hosted_project", "rename_project", "set_project_icon", "set_organization_logo", "update_project_integration", "bind_native_repository", "cutover_project", "approve_project_policy", "revoke_project_policy", "remove_project_secret", "import_sprite_usage", operatortool.UpdateSpritePool, operatortool.UpdateProjectSpriteAllocation:
+	case "apply_local_project_policy", "resume_local_project", "drain_local_project", "detach_local_project", "command_git_hub_batch", "create_native_project", "create_hosted_project", "rename_project", "set_project_icon", "set_organization_logo", "update_project_integration", "bind_native_repository", "cutover_project", "approve_project_policy", "revoke_project_policy", "remove_project_secret", "import_sprite_usage", operatortool.UpdateSpritePool, operatortool.UpdateProjectSpriteAllocation, operatortool.PauseProject, operatortool.UnpauseProject:
 		return apikey.ScopeAdmin
 	}
 	return apikey.ScopeWrite
@@ -498,6 +498,41 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 		}
 		s.startSpritePoolForQueue(ctx, scope)
 		return raw, nil
+	case operatortool.PauseProject:
+		r, err := projectCommandInput[operatortool.PauseProjectInput](call.Arguments)
+		if err != nil {
+			return nil, err
+		}
+		if mode == projectCommandPreview {
+			return nil, nil
+		}
+		scope.Project, scope.RequireHostedAdmin = tracker.ProjectID(r.ProjectID), true
+		request := pauseProjectRequest{
+			Mutation:  tracker.Mutation{IdempotencyKey: r.RequestID},
+			Reason:    r.Input.Reason,
+			ExitAt:    r.Input.ExitAt,
+			ExitIssue: r.Input.ExitIssue,
+		}
+		if mode == projectCommandReplay {
+			raw, _, err := s.nativeCommandReplay(ctx, scope, projectOperationID(scope, "PUT", "/pause"), r.RequestID, request)
+			return raw, err
+		}
+		return s.pauseProjectCommand(ctx, scope, request)
+	case operatortool.UnpauseProject:
+		r, err := projectCommandInput[operatortool.UnpauseProjectInput](call.Arguments)
+		if err != nil {
+			return nil, err
+		}
+		if mode == projectCommandPreview {
+			return nil, nil
+		}
+		scope.Project, scope.RequireHostedAdmin = tracker.ProjectID(r.ProjectID), true
+		request := unpauseProjectRequest{Mutation: tracker.Mutation{IdempotencyKey: r.RequestID}}
+		if mode == projectCommandReplay {
+			raw, _, err := s.nativeCommandReplay(ctx, scope, projectOperationID(scope, "DELETE", "/pause"), r.RequestID, request)
+			return raw, err
+		}
+		return s.unpauseProjectCommand(ctx, scope, request)
 	case "create_native_project":
 		if s.config.Hosted != nil {
 			return nil, hubapi.ErrProjectServiceUnavailable

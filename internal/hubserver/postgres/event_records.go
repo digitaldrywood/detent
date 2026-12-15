@@ -203,7 +203,7 @@ func (s *session) HumanDiscussionSequence(ctx context.Context, project tracker.P
 	var sequence int64
 	err := s.db.QueryRow(ctx, `SELECT GREATEST(
         (SELECT sequence FROM native_comments WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3
-            AND actor_kind='human' AND provenance_provider IS DISTINCT FROM 'chat' ORDER BY sequence DESC LIMIT 1),
+            AND actor_kind='human' AND provenance_provider IS DISTINCT FROM 'chat' AND provenance_provider IS DISTINCT FROM 'decision' ORDER BY sequence DESC LIMIT 1),
         (SELECT sequence FROM collaboration_events WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3
             AND actor_kind='human' AND type='comment.edited' ORDER BY sequence DESC LIMIT 1),
         0)`, s.organization, project, item).Scan(&sequence)
@@ -830,6 +830,11 @@ func (s *session) UpdateChange(ctx context.Context, record eventstore.Change) (e
 	if err := s.advanceLinkedIssueActivity(ctx, row.ProjectID, row.ID, row.UpdatedAt); err != nil {
 		return eventstore.Change{}, err
 	}
+	if row.CurrentVersionID != nil {
+		if err := s.activeRunnerChangeTracker().MarkChangeLandingLeaseRunners(ctx, s.transactionHandle(), row.ProjectID, row.ID, s.changeClock()); err != nil {
+			return eventstore.Change{}, err
+		}
+	}
 	return eventstore.Change(row), nil
 }
 
@@ -986,7 +991,10 @@ func (s *session) LinkIssue(ctx context.Context, record eventstore.Link) error {
 		return mapError(ctx, err)
 	}
 	_, err = s.queries.RecordInsertLink(ctx, pgquery.RecordInsertLinkParams{OrganizationID: s.organization, ProjectID: record.ProjectID, WorkItemID: record.WorkItemID, ChangeID: record.ChangeID})
-	return mapError(ctx, err)
+	if err != nil {
+		return mapError(ctx, err)
+	}
+	return s.activeRunnerChangeTracker().MarkWorkItemLandingLeaseRunner(ctx, s.transactionHandle(), record.ProjectID, record.WorkItemID, s.changeClock())
 }
 
 func (s *session) Receipt(ctx context.Context, actor, operation, key string) (eventstore.Receipt, error) {
@@ -1631,4 +1639,33 @@ func (s *session) AttemptEvents(ctx context.Context, project tracker.ProjectID, 
 		out[i] = eventRecord(row)
 	}
 	return out, nil
+}
+
+func (s *session) ScheduledImportIntent(ctx context.Context, project tracker.ProjectID, item tracker.NativeWorkItemID) (eventstore.ScheduledImportIntent, error) {
+	hasNative, err := s.queries.RecordHasScheduledImportNativeEvent(ctx, pgquery.RecordHasScheduledImportNativeEventParams{
+		OrganizationID: s.organization,
+		ProjectID:      project,
+		WorkItemID:     item,
+	})
+	if err != nil {
+		return eventstore.ScheduledImportIntent{}, mapError(ctx, err)
+	}
+	intent := eventstore.ScheduledImportIntent{HasNativeEvent: hasNative}
+	if hasNative {
+		return intent, nil
+	}
+	row, err := s.queries.RecordFirstGitHubImportEvent(ctx, pgquery.RecordFirstGitHubImportEventParams{
+		OrganizationID: s.organization,
+		ProjectID:      project,
+		WorkItemID:     item,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return intent, nil
+		}
+		return eventstore.ScheduledImportIntent{}, mapError(ctx, err)
+	}
+	first := eventRecord(row)
+	intent.FirstImportEvent = &first
+	return intent, nil
 }

@@ -4,15 +4,22 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/claudecode"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
+	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerfleet"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 )
@@ -91,6 +98,23 @@ func TestProbeBackendRejectsUnsupportedCommand(t *testing.T) {
 	backend := workflowconfig.AgentBackend{Kind: workflowconfig.AgentBackendCodex, Command: "codex app-server --dangerously-bypass-approvals-and-sandbox"}
 	if err := probeBackendIsolation(t.Context(), backend, isolation.Policy{Tier: isolation.Sandbox}); err == nil {
 		t.Fatal("unsafe command advertised sandbox")
+	}
+}
+
+func TestProbeBackendIsolationCallerDeadlineExpiryReportsIncompleteProbe(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	backend := workflowconfig.AgentBackend{
+		Kind:    workflowconfig.AgentBackendClaudeCode,
+		Command: "sh -c 'sleep 30 & wait'",
+	}
+	err := probeBackendIsolation(ctx, backend, isolation.Policy{Tier: isolation.NativeTrusted})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("probeBackendIsolation() error = %v, want context.DeadlineExceeded", err)
+	}
+	problem := backendReadinessProblem("example-project/claude", backend.Kind, isolation.NativeTrusted, "linux", err)
+	if problem.Code != "backend_probe_failed" {
+		t.Fatalf("problem.Code = %q, want backend_probe_failed", problem.Code)
 	}
 }
 
@@ -194,6 +218,88 @@ func TestProbeRunnerIsolationWorkflowFailures(t *testing.T) {
 	}
 }
 
+func TestProbeRunnerIsolationNativeProjectMapping(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	workflow := filepath.Join(root, "WORKFLOW.md")
+	missingClaude := filepath.Join(root, "missing-claude")
+	content := "---\ntracker:\n  kind: hub_native\nagents:\n  backends:\n  - id: design\n    kind: claude_code\n    command: " + strconv.Quote(missingClaude) + "\n---\nWork the issue.\n"
+	if err := os.WriteFile(workflow, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := globalconfig.Config{
+		Projects: []globalconfig.Project{{ID: "local", Workdir: root, Workflow: workflow}},
+		Client:   globalconfig.HubClient{NativeProjects: map[string]string{"local": "prj_example"}},
+	}
+
+	report, problems := probeRunnerIsolation(t.Context(), cfg)
+	if _, ok := report["prj_example/design"]; !ok {
+		t.Fatalf("report keys = %v, want prj_example/design", report)
+	}
+	if !runnerauth.BackendExecutableMissing(problems, "prj_example", "design") {
+		t.Fatalf("BackendExecutableMissing(prj_example, design) = false for problems %+v", problems)
+	}
+	if runnerauth.BackendExecutableMissing(problems, "prj_other", "design") {
+		t.Fatalf("BackendExecutableMissing matched unrelated project for problems %+v", problems)
+	}
+	for _, extra := range api.IsolationProblems(report, isolation.NativeTrusted, problems) {
+		if extra.Code == "backend_missing" && extra.ProjectID == "" {
+			t.Fatalf("IsolationProblems emitted unscoped duplicate backend_missing: %+v", extra)
+		}
+	}
+
+	now := time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)
+	signInFailure := runnerauth.Problem{
+		Code:       "backend_missing",
+		ProjectID:  "prj_example",
+		Subject:    "design",
+		Check:      runnerauth.ProviderSignInCheck,
+		Message:    "not signed in",
+		FixHint:    "Sign in on this runner, then wait for its next heartbeat.",
+		FixCommand: "claude auth login",
+	}
+	runner := runnerauth.Runner{
+		Health:          "online",
+		LastHeartbeatAt: now,
+		Problems:        append(slices.Clone(problems), signInFailure),
+	}
+	runnerfleet.ApplyProblemView(&runner, "example-sprite", now)
+
+	visible := map[string]bool{"prj_example": true}
+	filtered := slices.DeleteFunc(slices.Clone(runner.Problems), func(p runnerauth.Problem) bool {
+		return p.ProjectID != "" && !visible[p.ProjectID]
+	})
+	var hasInstall, hasLogin bool
+	for _, p := range filtered {
+		if p.ProjectID == "prj_example" && p.FixCommand == "npm install -g @anthropic-ai/claude-code" {
+			hasInstall = true
+		}
+		if p.FixCommand == "claude auth login" {
+			hasLogin = true
+		}
+	}
+	if !hasInstall || hasLogin {
+		t.Fatalf("filtered Sprite problems = %+v, want install action visible and login action absent", filtered)
+	}
+
+	hidden := slices.DeleteFunc(slices.Clone(runner.Problems), func(p runnerauth.Problem) bool {
+		return p.ProjectID != "" && p.ProjectID != "prj_other"
+	})
+	for _, p := range hidden {
+		if p.FixCommand == "npm install -g @anthropic-ai/claude-code" {
+			t.Fatalf("install action leaked past project grant filter: %+v", hidden)
+		}
+	}
+
+	_, wfProblems := probeRunnerIsolation(t.Context(), globalconfig.Config{
+		Projects: []globalconfig.Project{{ID: "local", Workdir: root, Workflow: filepath.Join(root, "missing-workflow.md")}},
+		Client:   globalconfig.HubClient{NativeProjects: map[string]string{"local": "prj_example"}},
+	})
+	if len(wfProblems) != 1 || wfProblems[0].ProjectID != "prj_example" || wfProblems[0].Subject != "prj_example/workflow" {
+		t.Fatalf("workflow load problems = %+v, want project prj_example and subject prj_example/workflow", wfProblems)
+	}
+}
+
 type stubIsolationTierScheduling string
 
 func (s stubIsolationTierScheduling) IsolationTier() string { return string(s) }
@@ -244,5 +350,41 @@ func TestAllowsNativeTrustedRemoteChecks(t *testing.T) {
 				t.Fatalf("allowsNativeTrustedRemoteChecks() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestClaudeMismatchVerifySandboxCommandClassifiesAsTierUnavailable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires Unix")
+	}
+	t.Parallel()
+	settings, err := claudecode.IsolationSettings(isolation.Policy{
+		Tier:          isolation.Sandbox,
+		WritableRoots: []string{t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("claudecode.IsolationSettings() error = %v", err)
+	}
+	script := `
+IFS= read -r _
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"initialize","response":{}}}'
+IFS= read -r _
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"get_settings","response":{"effective":{"sandbox":{"enabled":false}}}}}'
+sleep 30
+`
+	cmd := exec.CommandContext(t.Context(), "sh", "-c", script)
+	verifyErr := claudecode.VerifySandboxCommand(t.Context(), cmd, settings)
+	if verifyErr == nil {
+		t.Fatal("VerifySandboxCommand() error = nil, want definitive settings mismatch")
+	}
+	if !strings.Contains(verifyErr.Error(), "claude effective settings do not enforce runner isolation") {
+		t.Fatalf("VerifySandboxCommand() error = %v, want settings mismatch", verifyErr)
+	}
+	problem := backendReadinessProblem("example-project/claude", workflowconfig.AgentBackendClaudeCode, isolation.Sandbox, runtime.GOOS, &backendCheckError{
+		Check: "claude --print",
+		Err:   verifyErr,
+	})
+	if problem.Code != "tier_unavailable" {
+		t.Fatalf("backendReadinessProblem().Code = %q (problem=%+v), want tier_unavailable", problem.Code, problem)
 	}
 }

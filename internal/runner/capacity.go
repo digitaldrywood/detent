@@ -24,14 +24,17 @@ type AgentCapacityStatusProvider interface {
 }
 
 var ErrCapacityReadUnsupported = errors.New("provider capacity read unsupported")
+var ErrCapacityReadInapplicable = errors.New("provider capacity read inapplicable")
 
 type CapacityObservation struct {
-	AccountID    string
-	AccountLabel string
-	AccountKnown bool
-	Billing      string
-	Status       CapacityStatus
-	RateLimits   *telemetry.RateLimits
+	AccountID     string
+	AccountLabel  string
+	AccountState  string
+	AccountKnown  bool
+	Authenticated bool
+	Billing       string
+	Status        CapacityStatus
+	RateLimits    *telemetry.RateLimits
 }
 
 type AgentCapacityReader interface {
@@ -48,12 +51,15 @@ func (r *Runner) ReadBackendCapacity(ctx context.Context, scope backendcapacity.
 	scope = scope.Normalize()
 	backend, ok := runtime.backends[scope.BackendID]
 	if !ok {
-		return CapacityObservation{}, nil
+		return CapacityObservation{}, ErrCapacityReadInapplicable
 	}
 	cfg := runtime.backendConfigs[scope.BackendID]
+	if cfg.Disabled {
+		return CapacityObservation{}, ErrCapacityReadInapplicable
+	}
 	configured := configuredCapacityScope(agentselect.RouteSelection{BackendID: scope.BackendID}, cfg, agentidentity.Identity{})
-	if !configured.Matches(scope) || !scope.Hosted() {
-		return CapacityObservation{}, nil
+	if !configured.Matches(scope) || !configured.Hosted() || !scope.Hosted() {
+		return CapacityObservation{}, ErrCapacityReadInapplicable
 	}
 	return r.providerUsage.RefreshCapacity(ctx, cfg, backend, now)
 }
@@ -157,8 +163,8 @@ func classifyAgentCapacityError(
 	if err != nil {
 		if classifier, ok := backend.(AgentCapacityClassifier); ok {
 			scope := configuredCapacityScope(selection, backendConfig, identity)
-			if scope.Hosted() {
-				if details, classified := classifier.ClassifyCapacityError(err, nil, now); classified && details.Type != backendcapacity.ErrorTypeUsageLimit {
+			if details, classified := classifier.ClassifyCapacityError(err, nil, now); classified && details.Type != backendcapacity.ErrorTypeUsageLimit {
+				if scope.Hosted() || backendcapacity.IsStartupFailureKind(details.Kind) {
 					return backendcapacity.NewError(scope, details, err)
 				}
 			}
@@ -174,6 +180,9 @@ func configuredCapacityScope(selection agentselect.RouteSelection, backend confi
 	}
 	if provider == "" {
 		provider = strings.TrimSpace(identity.Provider.Value)
+	}
+	if provider == "" {
+		provider = strings.TrimSpace(config.ProviderName(backend))
 	}
 	return backendcapacity.Scope{
 		BackendID:   selection.BackendID,

@@ -2,9 +2,6 @@ package postgres
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -122,21 +119,21 @@ func (s *session) recordAttemptEvent(ctx context.Context, event leasestore.Attem
 			return leasestore.Attempt{}, false, corestore.ErrSerializationFailure
 		}
 	}
-	encoded, err := json.Marshal(event)
+	digest, exactDigest, err := leasestore.AttemptEventReceiptDigests(s.organization, event)
 	if err != nil {
 		return leasestore.Attempt{}, false, err
 	}
-	hash := sha256.Sum256(encoded)
-	digest := hex.EncodeToString(hash[:])
 	previous, err := s.queries.GetAttemptReceipt(ctx, pgquery.GetAttemptReceiptParams{OrganizationID: s.organization, AttemptID: event.ID, Sequence: event.Sequence})
 	receiptFound := err == nil
-	if receiptFound && previous == digest {
-		if err := s.registerAttemptPayload(ctx, event); err != nil {
-			return leasestore.Attempt{}, false, err
-		}
+	if receiptFound && (previous == digest || previous == exactDigest) {
 		attempt, err := s.Attempt(ctx, event.ID)
 		if err == nil && event.LocalAttemptID != 0 && attempt.LocalAttemptID != 0 && attempt.LocalAttemptID != event.LocalAttemptID {
 			return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+		}
+		if err == nil && attempt.PayloadObjectKey == event.PayloadObjectKey {
+			if regErr := s.registerAttemptPayload(ctx, event); regErr != nil {
+				return leasestore.Attempt{}, false, regErr
+			}
 		}
 		return attempt, err == nil, err
 	}
@@ -293,7 +290,9 @@ func (s *session) UnclassifiedCheckpointSource(ctx context.Context, after string
 		return page, mapError(ctx, err)
 	}
 	defer rows.Close()
+	scanned := 0
 	for rows.Next() {
+		scanned++
 		var id string
 		var key *string
 		var fact pgtype.Bool
@@ -311,6 +310,9 @@ func (s *session) UnclassifiedCheckpointSource(ctx context.Context, after string
 			page.Candidate = &candidate
 			break
 		}
+	}
+	if page.Candidate == nil && scanned < limit {
+		page.Next = ""
 	}
 	return page, mapError(ctx, rows.Err())
 }

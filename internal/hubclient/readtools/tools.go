@@ -60,7 +60,7 @@ func Tools(reader Reader, host Authority, now func() time.Time, scoped ...Scoped
 		if call.Name == operatortool.RunnerProjectDiagnostics {
 			result, err := reader.ReadAgentTool(ctx, call, now())
 			if err != nil {
-				return runner.AgentToolResult{}, err
+				return runner.AgentToolResult{Content: err.Error()}, err
 			}
 			return runner.AgentToolResult{Content: string(result.Content), Success: true}, nil
 		}

@@ -11,33 +11,41 @@ import (
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/billing"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/profiling"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+type hostedPlatformDefectProjectFileConfig struct {
+	OrganizationID string `yaml:"organization_id"`
+	ProjectID      string `yaml:"project_id"`
+}
+
 type hostedFileConfig struct {
-	SMTP                     *hostedSMTPFileConfig           `yaml:"smtp"`
-	Profiling                profiling.Config                `yaml:"profiling,omitempty"`
-	Billing                  *hostedBillingFileConfig        `yaml:"billing"`
-	EntitlementAdministrator string                          `yaml:"entitlement_administrator"`
-	EntitlementAdminTokenEnv string                          `yaml:"entitlement_admin_token_env"`
-	Plans                    *hostedplans.HostedPlansConfig  `yaml:"entitlements"`
-	OrganizationID           string                          `yaml:"organization_id"`
-	WorkOSOrganizationID     string                          `yaml:"workos_organization_id"`
-	BootstrapSubject         string                          `yaml:"bootstrap_subject"`
-	PublicURL                string                          `yaml:"public_url"`
-	StaffEmails              []string                        `yaml:"staff_emails"`
-	SupportActors            []string                        `yaml:"support_actors"`
-	PlanID                   string                          `yaml:"plan_id"`
-	StorageQuotaBytes        int64                           `yaml:"storage_quota_bytes"`
-	EventQuota               int64                           `yaml:"event_quota"`
-	Directory                []hostedplans.HostedDestination `yaml:"directory"`
-	SharedEntry              *hostedSharedEntryFileConfig    `yaml:"shared_entry"`
-	Conversation             *hostedConversationFileConfig   `yaml:"conversation"`
-	Usage                    *hostedUsageFileConfig          `yaml:"usage"`
-	Workspaces               *hostedWorkspaceFileConfig      `yaml:"workspaces"`
-	Postgres                 *hubPostgresFileConfig          `yaml:"postgres"`
+	PlatformDefectProject    *hostedPlatformDefectProjectFileConfig `yaml:"platform_defect_project"`
+	SMTP                     *hostedSMTPFileConfig                  `yaml:"smtp"`
+	Profiling                profiling.Config                       `yaml:"profiling,omitempty"`
+	Billing                  *hostedBillingFileConfig               `yaml:"billing"`
+	EntitlementAdministrator string                                 `yaml:"entitlement_administrator"`
+	EntitlementAdminTokenEnv string                                 `yaml:"entitlement_admin_token_env"`
+	Plans                    *hostedplans.HostedPlansConfig         `yaml:"entitlements"`
+	OrganizationID           string                                 `yaml:"organization_id"`
+	WorkOSOrganizationID     string                                 `yaml:"workos_organization_id"`
+	BootstrapSubject         string                                 `yaml:"bootstrap_subject"`
+	PublicURL                string                                 `yaml:"public_url"`
+	StaffEmails              []string                               `yaml:"staff_emails"`
+	SupportActors            []string                               `yaml:"support_actors"`
+	PlanID                   string                                 `yaml:"plan_id"`
+	StorageQuotaBytes        int64                                  `yaml:"storage_quota_bytes"`
+	EventQuota               int64                                  `yaml:"event_quota"`
+	Directory                []hostedplans.HostedDestination        `yaml:"directory"`
+	SharedEntry              *hostedSharedEntryFileConfig           `yaml:"shared_entry"`
+	Conversation             *hostedConversationFileConfig          `yaml:"conversation"`
+	Usage                    *hostedUsageFileConfig                 `yaml:"usage"`
+	Workspaces               *hostedWorkspaceFileConfig             `yaml:"workspaces"`
+	Postgres                 *hubPostgresFileConfig                 `yaml:"postgres"`
 	WorkOS                   struct {
 		ClientID  string `yaml:"client_id"`
 		APIKeyEnv string `yaml:"api_key_env"`
@@ -222,4 +230,37 @@ func parseHostedConfig(reader io.Reader, lookupEnv func(string) string) (*hosted
 		PlanID: config.PlanID, StorageQuotaBytes: config.StorageQuotaBytes, EventQuota: config.EventQuota,
 		Postgres: pg,
 	}, nil
+}
+
+func readHostedPlatformDefectProject(path string) (target hubserver.PlatformDefectProject, configured bool, resultErr error) {
+	if strings.TrimSpace(path) == "" {
+		return hubserver.PlatformDefectProject{}, false, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return hubserver.PlatformDefectProject{}, false, errors.New("hosted configuration could not be opened")
+	}
+	defer func() {
+		if err := file.Close(); err != nil {
+			resultErr = errors.Join(resultErr, errors.New("hosted configuration could not be closed"))
+		}
+	}()
+	decoder := yaml.NewDecoder(io.LimitReader(file, 128*1024))
+	decoder.KnownFields(true)
+	var section hostedFileConfig
+	if err := decoder.Decode(&section); err != nil {
+		return hubserver.PlatformDefectProject{}, false, errors.New("hosted configuration is invalid")
+	}
+	if section.PlatformDefectProject == nil {
+		return hubserver.PlatformDefectProject{}, false, nil
+	}
+	orgID := strings.TrimSpace(section.PlatformDefectProject.OrganizationID)
+	projID := strings.TrimSpace(section.PlatformDefectProject.ProjectID)
+	if orgID == "" || projID == "" {
+		return hubserver.PlatformDefectProject{}, false, errors.New("platform_defect_project requires both organization_id and project_id")
+	}
+	return hubserver.PlatformDefectProject{
+		OrganizationID: tracker.OrganizationID(orgID),
+		ProjectID:      tracker.ProjectID(projID),
+	}, true, nil
 }

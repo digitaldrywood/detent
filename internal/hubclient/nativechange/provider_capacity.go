@@ -11,8 +11,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (e *nativeExecution) validateProviderStart(identity tracker.NativeExecutionIdentity) error {
-	err := provider.ValidateStart(e.ProviderCapacity(), identity, e.scheduler.providerReports, e.unavailable)
+func (e *nativeExecution) validateProviderStart(ctx context.Context, identity tracker.NativeExecutionIdentity) error {
+	err := provider.ValidateStart(ctx, e.ProviderCapacity(), identity, e.scheduler.providerReports, e.unavailable)
 	if err != nil {
 		now := e.scheduler.now().UTC()
 		e.recordPreProviderRefusal(err)
@@ -39,6 +39,18 @@ func (e *nativeExecution) ProviderCapacity() *providercapacity.Reservation {
 	return e.claim.lease.ProviderReservation
 }
 
+func (e *nativeExecution) PhaseCapacityProbe() (*providercapacity.Outage, bool) {
+	if !e.phaseCapacityProbeSet.Load() {
+		return nil, false
+	}
+	probe := e.phaseCapacityProbe.Load()
+	if probe == nil {
+		return nil, true
+	}
+	copy := *probe
+	return &copy, true
+}
+
 func (e *nativeExecution) SetPhaseProvider(ctx context.Context, requirement providercapacity.Requirement) error {
 	if e.scheduler.providerReports == nil && e.ProviderCapacity() == nil {
 		return nil
@@ -53,7 +65,7 @@ func (e *nativeExecution) SetPhaseProvider(ctx context.Context, requirement prov
 	if active := e.ProviderCapacity(); active != nil {
 		expected = active.Requirement
 		if expected.Role == requirement.Role && expected.Backend == requirement.Backend {
-			return e.validateProviderStart(identity)
+			return e.validateProviderStart(ctx, identity)
 		}
 	}
 	if err := e.flushObservations(ctx); err != nil {
@@ -76,5 +88,12 @@ func (e *nativeExecution) SetPhaseProvider(ctx context.Context, requirement prov
 		return err
 	}
 	e.phaseReservation.Store(current.ProviderReservation)
-	return e.validateProviderStart(identity)
+	if current.CapacityProbe != nil {
+		probe := *current.CapacityProbe
+		e.phaseCapacityProbe.Store(&probe)
+	} else {
+		e.phaseCapacityProbe.Store(nil)
+	}
+	e.phaseCapacityProbeSet.Store(true)
+	return e.validateProviderStart(ctx, identity)
 }

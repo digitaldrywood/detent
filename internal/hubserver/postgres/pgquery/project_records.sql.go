@@ -38,7 +38,23 @@ func (q *Queries) ActiveProjectAddressBySlug(ctx context.Context, arg ActiveProj
 }
 
 const boundProjectMetadata = `-- name: BoundProjectMetadata :one
-SELECT p.organization_id, p.id, p.name, p.slug, p.profile, p.require_dependencies, p.scheduling_rank, p.content_settings_revision, p.workflow_source, p.workflow_source_revision, p.workflow_object_key, p.states_object_key, p.model_selection_object_key, p.created_at, p.deleted_at, p.duplicate_source_sequence,s.organization_id, s.project_id, s.revision, s.require_visual_attachments, s.model_revision, s.model_key, s.model_sha256, s.model_bytes, s.model_content_bytes, s.intake, s.projection, s.repository_enabled, s.repository, s.checkout_repository, s.aging_enabled, s.duplicate_challenge, s.archive_completed_after_days, s.archive_cancelled_after_days, s.workflow_key, s.workflow_sha256, s.workflow_bytes, s.workflow_content_bytes, s.icon_kind, s.icon_name, s.icon_color, s.icon_emoji, s.icon_image_key, s.icon_image_sha256, s.page_source_at, s.github_reconciliation_initialized
+SELECT p.organization_id, p.id, p.name, p.slug, p.profile, p.require_dependencies, p.scheduling_rank, p.content_settings_revision, p.workflow_source, p.workflow_source_revision, p.workflow_object_key, p.states_object_key, p.model_selection_object_key, p.created_at, p.deleted_at, p.duplicate_source_sequence,s.organization_id, s.project_id, s.revision, s.require_visual_attachments, s.model_revision, s.model_key, s.model_sha256, s.model_bytes, s.model_content_bytes, s.intake, s.projection, s.repository_enabled, s.repository, s.checkout_repository, s.aging_enabled, s.duplicate_challenge, s.archive_completed_after_days, s.archive_cancelled_after_days, s.workflow_key, s.workflow_sha256, s.workflow_bytes, s.workflow_content_bytes, s.icon_kind, s.icon_name, s.icon_color, s.icon_emoji, s.icon_image_key, s.icon_image_sha256, s.page_source_at, s.github_reconciliation_initialized, s.paused, s.pause_reason, s.paused_at, s.pause_exit_at, s.pause_exit_issue_id,
+       COALESCE(
+         s.pause_exit_issue_id IS NOT NULL AND NOT EXISTS (
+           SELECT 1
+           FROM issues ei
+           LEFT JOIN project_workflow_states ews
+             ON ews.organization_id=ei.organization_id
+            AND ews.project_id=ei.project_id
+            AND ews.name=ei.workflow_state_name
+           WHERE ei.organization_id=s.organization_id
+             AND ei.project_id=s.project_id
+             AND ei.native_id=s.pause_exit_issue_id
+             AND ei.archived=false
+             AND COALESCE(ews.terminal,false)=false
+         ),
+         false
+       )::boolean AS pause_exit_issue_terminal
 FROM projects p JOIN project_settings s ON s.organization_id=p.organization_id AND s.project_id=p.id
 WHERE p.organization_id=$1 AND p.id=$2 AND p.deleted_at IS NULL
 `
@@ -49,8 +65,9 @@ type BoundProjectMetadataParams struct {
 }
 
 type BoundProjectMetadataRow struct {
-	Project        Project
-	ProjectSetting ProjectSetting
+	Project                Project
+	ProjectSetting         ProjectSetting
+	PauseExitIssueTerminal bool
 }
 
 func (q *Queries) BoundProjectMetadata(ctx context.Context, arg BoundProjectMetadataParams) (BoundProjectMetadataRow, error) {
@@ -103,12 +120,34 @@ func (q *Queries) BoundProjectMetadata(ctx context.Context, arg BoundProjectMeta
 		&i.ProjectSetting.IconImageSha256,
 		&i.ProjectSetting.PageSourceAt,
 		&i.ProjectSetting.GithubReconciliationInitialized,
+		&i.ProjectSetting.Paused,
+		&i.ProjectSetting.PauseReason,
+		&i.ProjectSetting.PausedAt,
+		&i.ProjectSetting.PauseExitAt,
+		&i.ProjectSetting.PauseExitIssueID,
+		&i.PauseExitIssueTerminal,
 	)
 	return i, err
 }
 
 const boundProjectRecord = `-- name: BoundProjectRecord :one
-SELECT p.organization_id, p.id, p.name, p.slug, p.profile, p.require_dependencies, p.scheduling_rank, p.content_settings_revision, p.workflow_source, p.workflow_source_revision, p.workflow_object_key, p.states_object_key, p.model_selection_object_key, p.created_at, p.deleted_at, p.duplicate_source_sequence,s.organization_id, s.project_id, s.revision, s.require_visual_attachments, s.model_revision, s.model_key, s.model_sha256, s.model_bytes, s.model_content_bytes, s.intake, s.projection, s.repository_enabled, s.repository, s.checkout_repository, s.aging_enabled, s.duplicate_challenge, s.archive_completed_after_days, s.archive_cancelled_after_days, s.workflow_key, s.workflow_sha256, s.workflow_bytes, s.workflow_content_bytes, s.icon_kind, s.icon_name, s.icon_color, s.icon_emoji, s.icon_image_key, s.icon_image_sha256, s.page_source_at, s.github_reconciliation_initialized,
+SELECT p.organization_id, p.id, p.name, p.slug, p.profile, p.require_dependencies, p.scheduling_rank, p.content_settings_revision, p.workflow_source, p.workflow_source_revision, p.workflow_object_key, p.states_object_key, p.model_selection_object_key, p.created_at, p.deleted_at, p.duplicate_source_sequence,s.organization_id, s.project_id, s.revision, s.require_visual_attachments, s.model_revision, s.model_key, s.model_sha256, s.model_bytes, s.model_content_bytes, s.intake, s.projection, s.repository_enabled, s.repository, s.checkout_repository, s.aging_enabled, s.duplicate_challenge, s.archive_completed_after_days, s.archive_cancelled_after_days, s.workflow_key, s.workflow_sha256, s.workflow_bytes, s.workflow_content_bytes, s.icon_kind, s.icon_name, s.icon_color, s.icon_emoji, s.icon_image_key, s.icon_image_sha256, s.page_source_at, s.github_reconciliation_initialized, s.paused, s.pause_reason, s.paused_at, s.pause_exit_at, s.pause_exit_issue_id,
+       COALESCE(
+         s.pause_exit_issue_id IS NOT NULL AND NOT EXISTS (
+           SELECT 1
+           FROM issues ei
+           LEFT JOIN project_workflow_states ews
+             ON ews.organization_id=ei.organization_id
+            AND ews.project_id=ei.project_id
+            AND ews.name=ei.workflow_state_name
+           WHERE ei.organization_id=s.organization_id
+             AND ei.project_id=s.project_id
+             AND ei.native_id=s.pause_exit_issue_id
+             AND ei.archived=false
+             AND COALESCE(ews.terminal,false)=false
+         ),
+         false
+       )::boolean AS pause_exit_issue_terminal,
        COALESCE(ws.state_names,ARRAY[]::text[])::text[] AS state_names,
        COALESCE(ws.state_terminals,ARRAY[]::boolean[])::boolean[] AS state_terminals,
        COALESCE(ws.state_dispatchables,ARRAY[]::boolean[])::boolean[] AS state_dispatchables,
@@ -140,14 +179,15 @@ type BoundProjectRecordParams struct {
 }
 
 type BoundProjectRecordRow struct {
-	Project            Project
-	ProjectSetting     ProjectSetting
-	StateNames         []string
-	StateTerminals     []bool
-	StateDispatchables []bool
-	StateOperatorOnlys []bool
-	TransitionSources  []string
-	TransitionTargets  []string
+	Project                Project
+	ProjectSetting         ProjectSetting
+	PauseExitIssueTerminal bool
+	StateNames             []string
+	StateTerminals         []bool
+	StateDispatchables     []bool
+	StateOperatorOnlys     []bool
+	TransitionSources      []string
+	TransitionTargets      []string
 }
 
 func (q *Queries) BoundProjectRecord(ctx context.Context, arg BoundProjectRecordParams) (BoundProjectRecordRow, error) {
@@ -200,6 +240,12 @@ func (q *Queries) BoundProjectRecord(ctx context.Context, arg BoundProjectRecord
 		&i.ProjectSetting.IconImageSha256,
 		&i.ProjectSetting.PageSourceAt,
 		&i.ProjectSetting.GithubReconciliationInitialized,
+		&i.ProjectSetting.Paused,
+		&i.ProjectSetting.PauseReason,
+		&i.ProjectSetting.PausedAt,
+		&i.ProjectSetting.PauseExitAt,
+		&i.ProjectSetting.PauseExitIssueID,
+		&i.PauseExitIssueTerminal,
 		&i.StateNames,
 		&i.StateTerminals,
 		&i.StateDispatchables,
@@ -263,6 +309,32 @@ func (q *Queries) BoundProjectVersion(ctx context.Context, arg BoundProjectVersi
 		&i.ModelRevision,
 	)
 	return i, err
+}
+
+const clearProjectPause = `-- name: ClearProjectPause :execrows
+UPDATE project_settings
+SET paused=false,
+    pause_reason='',
+    paused_at=NULL,
+    pause_exit_at=NULL,
+    pause_exit_issue_id=NULL,
+    revision=revision+1
+WHERE project_settings.organization_id=$1
+  AND project_settings.project_id=$2
+  AND EXISTS(SELECT 1 FROM projects p WHERE p.organization_id=project_settings.organization_id AND p.id=project_settings.project_id AND p.deleted_at IS NULL)
+`
+
+type ClearProjectPauseParams struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+}
+
+func (q *Queries) ClearProjectPause(ctx context.Context, arg ClearProjectPauseParams) (int64, error) {
+	result, err := q.db.Exec(ctx, clearProjectPause, arg.OrganizationID, arg.ProjectID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const createProjectSettings = `-- name: CreateProjectSettings :exec
@@ -356,6 +428,99 @@ type DeleteProjectTransitionsParams struct {
 func (q *Queries) DeleteProjectTransitions(ctx context.Context, arg DeleteProjectTransitionsParams) error {
 	_, err := q.db.Exec(ctx, deleteProjectTransitions, arg.OrganizationID, arg.ProjectID)
 	return err
+}
+
+const expireProjectPauses = `-- name: ExpireProjectPauses :many
+WITH examined AS (
+  SELECT ps.organization_id, ps.project_id, ps.revision, ps.pause_exit_at, ps.pause_exit_issue_id
+  FROM project_settings ps
+  JOIN projects p ON p.organization_id=ps.organization_id AND p.id=ps.project_id
+  WHERE ps.organization_id=$1
+    AND ps.paused=true
+    AND (ps.pause_exit_at IS NOT NULL OR ps.pause_exit_issue_id IS NOT NULL)
+    AND p.deleted_at IS NULL
+    AND ps.project_id>$2
+  ORDER BY ps.project_id
+  LIMIT $3
+),
+due AS (
+  SELECT e.organization_id, e.project_id, e.revision
+  FROM examined e
+  LEFT JOIN issues i
+    ON i.organization_id=e.organization_id
+   AND i.project_id=e.project_id
+   AND i.native_id=e.pause_exit_issue_id
+  LEFT JOIN project_workflow_states ws
+    ON ws.organization_id=i.organization_id
+   AND ws.project_id=i.project_id
+   AND ws.name=i.workflow_state_name
+  WHERE (e.pause_exit_at IS NOT NULL AND e.pause_exit_at<=$4::timestamptz)
+     OR (e.pause_exit_issue_id IS NOT NULL AND (i.id IS NULL OR i.archived=true OR COALESCE(ws.terminal,false)=true))
+),
+locked AS (
+  SELECT ps.organization_id, ps.project_id, ps.revision
+  FROM project_settings ps
+  JOIN due
+    ON due.organization_id=ps.organization_id
+   AND due.project_id=ps.project_id
+   AND due.revision=ps.revision
+  FOR UPDATE OF ps SKIP LOCKED
+),
+cleared AS (
+  UPDATE project_settings ps
+  SET paused=false,
+      pause_reason='',
+      paused_at=NULL,
+      pause_exit_at=NULL,
+      pause_exit_issue_id=NULL,
+      revision=ps.revision+1
+  FROM locked
+  WHERE ps.organization_id=locked.organization_id
+    AND ps.project_id=locked.project_id
+    AND ps.revision=locked.revision
+  RETURNING ps.project_id
+)
+SELECT e.project_id, (c.project_id IS NOT NULL)::boolean AS unpaused
+FROM examined e
+LEFT JOIN cleared c ON c.project_id=e.project_id
+ORDER BY e.project_id
+`
+
+type ExpireProjectPausesParams struct {
+	OrganizationID tracker.OrganizationID
+	AfterProjectID tracker.ProjectID
+	LimitRows      int32
+	Now            time.Time
+}
+
+type ExpireProjectPausesRow struct {
+	ProjectID tracker.ProjectID
+	Unpaused  bool
+}
+
+func (q *Queries) ExpireProjectPauses(ctx context.Context, arg ExpireProjectPausesParams) ([]ExpireProjectPausesRow, error) {
+	rows, err := q.db.Query(ctx, expireProjectPauses,
+		arg.OrganizationID,
+		arg.AfterProjectID,
+		arg.LimitRows,
+		arg.Now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ExpireProjectPausesRow{}
+	for rows.Next() {
+		var i ExpireProjectPausesRow
+		if err := rows.Scan(&i.ProjectID, &i.Unpaused); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const lockActiveProject = `-- name: LockActiveProject :one
@@ -482,6 +647,43 @@ type RetireProjectParams struct {
 
 func (q *Queries) RetireProject(ctx context.Context, arg RetireProjectParams) (int64, error) {
 	result, err := q.db.Exec(ctx, retireProject, arg.OrganizationID, arg.ID, arg.DeletedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const setProjectPause = `-- name: SetProjectPause :execrows
+UPDATE project_settings
+SET paused=true,
+    pause_reason=$1,
+    paused_at=$2::timestamptz,
+    pause_exit_at=$3::timestamptz,
+    pause_exit_issue_id=$4,
+    revision=revision+1
+WHERE project_settings.organization_id=$5
+  AND project_settings.project_id=$6
+  AND EXISTS(SELECT 1 FROM projects p WHERE p.organization_id=project_settings.organization_id AND p.id=project_settings.project_id AND p.deleted_at IS NULL)
+`
+
+type SetProjectPauseParams struct {
+	PauseReason      string
+	PausedAt         time.Time
+	PauseExitAt      *time.Time
+	PauseExitIssueID *string
+	OrganizationID   tracker.OrganizationID
+	ProjectID        tracker.ProjectID
+}
+
+func (q *Queries) SetProjectPause(ctx context.Context, arg SetProjectPauseParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setProjectPause,
+		arg.PauseReason,
+		arg.PausedAt,
+		arg.PauseExitAt,
+		arg.PauseExitIssueID,
+		arg.OrganizationID,
+		arg.ProjectID,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -621,7 +823,7 @@ func (q *Queries) UpdateProjectModel(ctx context.Context, arg UpdateProjectModel
 
 const updateProjectSettings = `-- name: UpdateProjectSettings :one
 UPDATE project_settings SET revision=revision+1,intake=$1,projection=$2,repository_enabled=$3,repository=$4,checkout_repository=$5,aging_enabled=$6,duplicate_challenge=$7,archive_completed_after_days=$8,archive_cancelled_after_days=$9,workflow_key=$10,workflow_sha256=$11,workflow_bytes=$12,workflow_content_bytes=$13
-WHERE organization_id=$14 AND project_id=$15 AND revision=$16 RETURNING organization_id, project_id, revision, require_visual_attachments, model_revision, model_key, model_sha256, model_bytes, model_content_bytes, intake, projection, repository_enabled, repository, checkout_repository, aging_enabled, duplicate_challenge, archive_completed_after_days, archive_cancelled_after_days, workflow_key, workflow_sha256, workflow_bytes, workflow_content_bytes, icon_kind, icon_name, icon_color, icon_emoji, icon_image_key, icon_image_sha256, page_source_at, github_reconciliation_initialized
+WHERE organization_id=$14 AND project_id=$15 AND revision=$16 RETURNING organization_id, project_id, revision, require_visual_attachments, model_revision, model_key, model_sha256, model_bytes, model_content_bytes, intake, projection, repository_enabled, repository, checkout_repository, aging_enabled, duplicate_challenge, archive_completed_after_days, archive_cancelled_after_days, workflow_key, workflow_sha256, workflow_bytes, workflow_content_bytes, icon_kind, icon_name, icon_color, icon_emoji, icon_image_key, icon_image_sha256, page_source_at, github_reconciliation_initialized, paused, pause_reason, paused_at, pause_exit_at, pause_exit_issue_id
 `
 
 type UpdateProjectSettingsParams struct {
@@ -694,6 +896,11 @@ func (q *Queries) UpdateProjectSettings(ctx context.Context, arg UpdateProjectSe
 		&i.IconImageSha256,
 		&i.PageSourceAt,
 		&i.GithubReconciliationInitialized,
+		&i.Paused,
+		&i.PauseReason,
+		&i.PausedAt,
+		&i.PauseExitAt,
+		&i.PauseExitIssueID,
 	)
 	return i, err
 }

@@ -1408,7 +1408,7 @@ func doctorRouteModelName(route workflowconfig.AgentRoute, index int) string {
 }
 
 func defaultDoctorRouteModelProbe(ctx context.Context, req doctorRouteModelProbeRequest) error {
-	backend, err := buildAgentBackend(req.Backend)
+	backend, err := buildAgentBackendContext(ctx, req.Backend)
 	if err != nil {
 		return err
 	}

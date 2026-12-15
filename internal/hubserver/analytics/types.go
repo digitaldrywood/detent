@@ -42,6 +42,7 @@ type Deps struct {
 	RunDetailStoreFor            func(context.Context) attachment.DetailStore
 	UsageReadableProjects        func(context.Context, hubapi.APICredential) ([]string, error)
 	ReadOrganizationProductivity func(context.Context, hubapi.APICredential, operatortool.AnalyticsRequest, operatortool.AnalyticsWindow) (operatortool.Result, error)
+	ExportOperationsReport       func(context.Context, hubapi.APICredential, operatortool.AnalyticsRequest, operatortool.AnalyticsWindow) (operatortool.Result, error)
 	AdminRequestMetrics          func(context.Context) (requestmetrics.Report, bool, error)
 	AdminRouteLatency            func(context.Context, time.Time, time.Time, time.Duration) (requestmetrics.History, bool, error)
 }

@@ -31,7 +31,7 @@ func (o *Orchestrator) handleTransientOverload(
 	} else {
 		o.releaseTerminalAttemptClaim(ctx, state, running.Issue, event.CompletedAt)
 	}
-	releaseBackendCapacityProbe(state, running)
+	o.releaseBackendCapacityProbe(ctx, state, running)
 	delay := event.RetryDelay
 	if delay <= 0 {
 		delay = o.cfg.OverloadRetryDelay

@@ -136,6 +136,7 @@ type fakeHubClient struct {
 	renewCancelled bool
 	getErr         error
 	cancelledIDs   []string
+	renewals       []tracker.RemoteCheckJobRenewRequest
 	completed      []tracker.RemoteCheckJobCompleteRequest
 }
 
@@ -175,10 +176,19 @@ func (f *fakeHubClient) ClaimNextRemoteCheckJob(_ context.Context, req tracker.R
 	return f.job, true, nil
 }
 
-func (f *fakeHubClient) RenewRemoteCheckJobLease(_ context.Context, _ string, _ tracker.RemoteCheckJobRenewRequest) (tracker.RemoteCheckJobRenewResponse, error) {
+func (f *fakeHubClient) RenewRemoteCheckJobLease(_ context.Context, _ string, req tracker.RemoteCheckJobRenewRequest) (tracker.RemoteCheckJobRenewResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return tracker.RemoteCheckJobRenewResponse{Cancelled: f.renewCancelled}, nil
+	f.renewals = append(f.renewals, req)
+	if req.OutputSummary != "" {
+		f.job.OutputSummary = req.OutputSummary
+		f.job.OutputTruncated = req.OutputTruncated
+	}
+	if req.OutputBytes > f.job.OutputBytes {
+		f.job.OutputBytes = req.OutputBytes
+	}
+	jobCopy := f.job
+	return tracker.RemoteCheckJobRenewResponse{Job: &jobCopy, Cancelled: f.renewCancelled}, nil
 }
 
 func (f *fakeHubClient) CompleteRemoteCheckJob(_ context.Context, _ string, req tracker.RemoteCheckJobCompleteRequest) (tracker.RemoteCheckJob, error) {
@@ -963,4 +973,168 @@ func TestWarmCheckoutPrunesCachesAndScratch(t *testing.T) {
 	if _, err := os.Stat(goTmp); !os.IsNotExist(err) {
 		t.Fatalf("CleanScratch should remove gotmp: %v", err)
 	}
+}
+
+func TestWorkerRenewalCarriesLiveOutputAndSilentRenewalsOmitOutput(t *testing.T) {
+	t.Parallel()
+	bareDir, workDir := initTestRepo(t)
+	spriteDir := filepath.Join(t.TempDir(), "sprite")
+	if _, err := runGit(t.Context(), filepath.Dir(spriteDir), nil, "clone", bareDir, spriteDir); err != nil {
+		t.Fatal(err)
+	}
+	headSHA, err := runGit(t.Context(), workDir, nil, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := PushScratchRef(t.Context(), workDir, "origin", headSHA, "refs/detent/checks/live-output"); err != nil {
+		t.Fatal(err)
+	}
+
+	var observedShell strings.Builder
+	shellExit, shellOut, shellErr := defaultShellCommandRunner(
+		WithOutputObserver(t.Context(), func(p []byte) { observedShell.Write(p) }),
+		workDir,
+		nil,
+		"printf 'stdout-line\\n'; printf 'stderr-line\\n' >&2",
+	)
+	if shellErr != nil || shellExit != 0 || !strings.Contains(shellOut, "stdout-line") || !strings.Contains(observedShell.String(), "stdout-line") || !strings.Contains(observedShell.String(), "stderr-line") {
+		t.Fatalf("defaultShellCommandRunner live observer failed: exit=%d err=%v out=%q observed=%q", shellExit, shellErr, shellOut, observedShell.String())
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		hub := &fakeHubClient{
+			job: tracker.RemoteCheckJob{
+				JobID:               "chk_live_output",
+				HeadSHA:             headSHA,
+				GitRef:              "refs/detent/checks/live-output",
+				Command:             "make check-landing",
+				RequestedByRunnerID: "runner_req_1",
+				Status:              tracker.RemoteCheckJobStatusQueued,
+			},
+		}
+		cmdStarted := make(chan struct{})
+		emit := make(chan string, 1)
+		finish := make(chan struct{})
+
+		w := &Worker{
+			Client:          hub,
+			Checkout:        &WarmCheckout{Dir: spriteDir, CacheBaseDir: filepath.Join(t.TempDir(), "cache")},
+			RunnerID:        "runner_sprite_live",
+			RunnerOS:        "linux",
+			RunnerArch:      "amd64",
+			Capabilities:    []string{"gate"},
+			AllowedCommands: []string{"make check-landing"},
+			RenewInterval:   30 * time.Second,
+			RunCommand: func(ctx context.Context, _ string, _ []string, _ string) (int, string, error) {
+				observe := OutputObserverFromContext(ctx)
+				if observe == nil {
+					return 1, "", errors.New("missing output observer in context")
+				}
+				close(cmdStarted)
+				var all strings.Builder
+				for {
+					select {
+					case <-ctx.Done():
+						return 1, all.String(), ctx.Err()
+					case chunk := <-emit:
+						all.WriteString(chunk)
+						observe([]byte(chunk))
+					case <-finish:
+						return 0, all.String(), nil
+					}
+				}
+			},
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			_, runErr := w.RunOnce(t.Context())
+			done <- runErr
+		}()
+
+		<-cmdStarted
+		synctest.Wait()
+
+		// Renewal before any output omits OutputSummary and OutputBytes.
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		hub.mu.Lock()
+		if len(hub.renewals) != 1 || hub.renewals[0].OutputSummary != "" || hub.renewals[0].OutputBytes != 0 {
+			hub.mu.Unlock()
+			t.Fatalf("silent initial renewal must omit OutputSummary and OutputBytes, got %+v", hub.renewals)
+		}
+		hub.mu.Unlock()
+
+		// Identical 8 KiB blocks at minutes 4, 8, and 12 advance OutputBytes monotonically
+		// on each renewal without publishing live partial output text.
+		repeatedBlock := strings.Repeat("still-running-check-output-line\n", 256)
+		var wantBytes int64
+		for _, label := range []string{"block-1", "block-2", "block-3"} {
+			time.Sleep(3*time.Minute + 30*time.Second)
+			synctest.Wait()
+			emit <- repeatedBlock
+			wantBytes += int64(len(repeatedBlock))
+			synctest.Wait()
+			time.Sleep(30 * time.Second)
+			synctest.Wait()
+			hub.mu.Lock()
+			gotSummary := hub.job.OutputSummary
+			gotBytes := hub.job.OutputBytes
+			lastRenew := hub.renewals[len(hub.renewals)-1]
+			hub.mu.Unlock()
+			if gotSummary != "" || lastRenew.OutputSummary != "" || lastRenew.OutputTruncated || gotBytes != wantBytes || lastRenew.OutputBytes != wantBytes {
+				t.Fatalf("renewal after %s must send OutputBytes without live output text: summary=%q gotBytes=%d wantBytes=%d lastRenew=%+v", label, gotSummary, gotBytes, wantBytes, lastRenew)
+			}
+		}
+
+		// Partial quoted credential containing spaces across a renewal must never publish partial text.
+		partialSecret := `TOKEN="first-part second-part`
+		emit <- partialSecret
+		wantBytes += int64(len(partialSecret))
+		synctest.Wait()
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		hub.mu.Lock()
+		secretRenew := hub.renewals[len(hub.renewals)-1]
+		secretSummary := hub.job.OutputSummary
+		secretBytes := hub.job.OutputBytes
+		hub.mu.Unlock()
+		if secretSummary != "" || secretRenew.OutputSummary != "" || secretRenew.OutputTruncated || secretBytes != wantBytes || secretRenew.OutputBytes != wantBytes {
+			t.Fatalf("renewal during partial quoted credential must omit output text and report bytes: summary=%q renew=%+v gotBytes=%d wantBytes=%d", secretSummary, secretRenew, secretBytes, wantBytes)
+		}
+		tailSecret := " third-part\"\n"
+		emit <- tailSecret
+		wantBytes += int64(len(tailSecret))
+		synctest.Wait()
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+
+		// Subsequent silent renewal omits OutputSummary and OutputBytes and preserves last observed values.
+		hub.mu.Lock()
+		beforeSilent := hub.job.OutputSummary
+		beforeSilentBytes := hub.job.OutputBytes
+		hub.mu.Unlock()
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		hub.mu.Lock()
+		silentRenew := hub.renewals[len(hub.renewals)-1]
+		afterSilent := hub.job.OutputSummary
+		afterSilentBytes := hub.job.OutputBytes
+		hub.mu.Unlock()
+		if silentRenew.OutputSummary != "" || silentRenew.OutputBytes != 0 || afterSilent != beforeSilent || afterSilentBytes != beforeSilentBytes || afterSilentBytes != wantBytes {
+			t.Fatalf("silent renewal after output must omit OutputSummary/OutputBytes and preserve (%q, %d), got renew=%+v summary=%q bytes=%d", beforeSilent, beforeSilentBytes, silentRenew, afterSilent, afterSilentBytes)
+		}
+
+		close(finish)
+		synctest.Wait()
+		if err := <-done; err != nil {
+			t.Fatalf("RunOnce() error = %v", err)
+		}
+		hub.mu.Lock()
+		completed := hub.completed
+		hub.mu.Unlock()
+		if len(completed) != 1 || strings.Contains(completed[0].OutputSummary, "first-part") || strings.Contains(completed[0].OutputSummary, "second-part") || strings.Contains(completed[0].OutputSummary, "third-part") {
+			t.Fatalf("completed output must redact full quoted credential, got %+v", completed)
+		}
+	})
 }

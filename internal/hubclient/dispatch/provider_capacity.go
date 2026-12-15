@@ -30,6 +30,43 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 	reports := append([]providercapacity.Report(nil), s.machine.ProviderReports...)
 	checks := s.localChecks[request.ProjectID]
 	s.mu.Unlock()
+	var degraded error
+	var catalogErr error
+	if providerEnabled && len(reports) == 0 {
+		observed, err := s.ProviderObservations()(discoveryCtx)
+		var partial *providercapacity.PartialCatalogError
+		switch {
+		case err == nil:
+			if len(observed) > 0 {
+				if validateErr := providercapacity.Validate(observed); validateErr != nil {
+					catalogErr = errors.Join(orchestrator.ErrSchedulingUnavailable, validateErr)
+					degraded = errors.Join(degraded, validateErr)
+				} else {
+					reports = observed
+				}
+			}
+		case errors.As(err, &partial) && len(observed) > 0:
+			if validateErr := providercapacity.Validate(observed); validateErr != nil {
+				catalogErr = errors.Join(orchestrator.ErrSchedulingUnavailable, err, validateErr)
+				degraded = errors.Join(degraded, err, validateErr)
+			} else {
+				reports = observed
+				degraded = errors.Join(degraded, err)
+				if errors.Is(err, context.DeadlineExceeded) {
+					catalogErr = errors.Join(orchestrator.ErrSchedulingUnavailable, err)
+				}
+			}
+		default:
+			catalogErr = errors.Join(orchestrator.ErrSchedulingUnavailable, err)
+			degraded = errors.Join(degraded, err)
+		}
+		if catalogErr != nil && (len(reports) == 0 || discoveryCtx.Err() != nil) {
+			if ctx.Err() != nil {
+				return claim.Result{Degraded: degraded}, ctx.Err()
+			}
+			return claim.Result{Degraded: degraded}, catalogErr
+		}
+	}
 	preview := tracker.NativeCapacityPreview{NativeClaim: claimRequest, CheckCapacity: combinedPreview}
 	boundedPreview := combinedPreview
 	if !boundedPreview {
@@ -37,9 +74,9 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 		boundedPreview, err = source.NativeClient().HubFeature(discoveryCtx, tracker.NativeDispatchWaitCapability)
 		if err != nil {
 			if discoveryCtx.Err() != nil && ctx.Err() == nil {
-				return claim.Result{}, nil
+				return claim.Result{Degraded: degraded}, catalogErr
 			}
-			return claim.Result{}, err
+			return claim.Result{Degraded: degraded}, err
 		}
 	}
 	if providerEnabled {
@@ -50,7 +87,6 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 	claimAttempted := false
 	var waiting error
 	var storageOutage error
-	var degraded error
 	for {
 		if boundedPreview && request.CandidateLimit > 0 {
 			preview.Limit = min(100, request.CandidateLimit-evaluated)
@@ -58,25 +94,31 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 		var page tracker.NativeCapacityPage
 		if err := source.NativeClient().Transport().RequestWithHeaders(discoveryCtx, http.MethodPost, source.NativeClient().Scope()+"/claims/preview", http.Header{"X-Detent-Preview-Body": {"fragments"}}, preview, &page); err != nil {
 			if discoveryCtx.Err() != nil && ctx.Err() == nil {
-				return claim.Result{Degraded: degraded}, nil
+				return claim.Result{Degraded: degraded}, catalogErr
 			}
 			return claim.Result{Degraded: degraded}, err
 		}
 		if discoveryCtx.Err() != nil {
-			return claim.Result{Degraded: degraded}, ctx.Err()
+			if ctx.Err() != nil {
+				return claim.Result{Degraded: degraded}, ctx.Err()
+			}
+			return claim.Result{Degraded: degraded}, catalogErr
 		}
 		if combinedPreview && page.CapacityFull {
 			if storageOutage != nil {
 				return claim.Result{Degraded: degraded}, storageOutage
 			}
-			return claim.Result{Degraded: degraded}, nil
+			return claim.Result{Degraded: degraded}, catalogErr
 		}
 		if len(page.Items) > 100 {
 			return claim.Result{Degraded: degraded}, errors.Join(orchestrator.ErrSchedulingUnavailable, errors.New("provider candidate page exceeds the negotiated bound"))
 		}
 		for _, issue := range page.Items {
 			if discoveryCtx.Err() != nil {
-				return claim.Result{Degraded: degraded}, ctx.Err()
+				if ctx.Err() != nil {
+					return claim.Result{Degraded: degraded}, ctx.Err()
+				}
+				return claim.Result{Degraded: degraded}, catalogErr
 			}
 			if request.CandidateLimit > 0 && evaluated >= request.CandidateLimit {
 				break
@@ -88,7 +130,7 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 			if issue.BodyRead != nil || slices.Contains(issue.OmittedFields, "body") {
 				if err := restorePreviewBody(discoveryCtx, source.NativeClient(), &issue); err != nil {
 					if discoveryCtx.Err() != nil && ctx.Err() == nil {
-						return claim.Result{Degraded: degraded}, nil
+						return claim.Result{Degraded: degraded}, catalogErr
 					}
 					var failure *APIError
 					if errors.As(err, &failure) && failure != nil && (failure.Status == http.StatusConflict || failure.Status == http.StatusNotFound) {
@@ -245,11 +287,17 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 			waiting = err
 		}
 		if discoveryCtx.Err() != nil {
-			return claim.Result{Degraded: degraded}, ctx.Err()
+			if ctx.Err() != nil {
+				return claim.Result{Degraded: degraded}, ctx.Err()
+			}
+			return claim.Result{Degraded: degraded}, catalogErr
 		}
 		if !combinedPreview && providerEnabled && len(page.Items) == 0 && page.Next == 0 {
 			if storageOutage != nil {
 				return claim.Result{Degraded: degraded}, storageOutage
+			}
+			if catalogErr != nil {
+				return claim.Result{Degraded: degraded}, catalogErr
 			}
 			if claimAttempted {
 				var err error
@@ -272,6 +320,9 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 		if page.Next == 0 || request.CandidateLimit > 0 && evaluated >= request.CandidateLimit {
 			if storageOutage != nil {
 				return claim.Result{Degraded: degraded}, storageOutage
+			}
+			if catalogErr != nil {
+				return claim.Result{Degraded: degraded}, catalogErr
 			}
 			if admissionDeferred {
 				return claim.Result{Degraded: degraded}, nil

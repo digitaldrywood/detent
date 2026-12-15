@@ -32,6 +32,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/sprites"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -164,7 +165,7 @@ func TestLatestSpriteCheckpointID(t *testing.T) {
 	}{
 		{
 			name:    "picks newest create_time regardless of order",
-			payload: `[{"id":"v1","create_time":"2026-12-01T10:00:00Z"},{"id":"v3","create_time":"2026-12-03T10:00:00Z"},{"id":"v2","create_time":"2026-12-02T10:00:00Z"}]`,
+			payload: `[{"id":"v1","comment":"base template","create_time":"2026-12-01T10:00:00Z"},{"id":"v3","comment":"base template","create_time":"2026-12-03T10:00:00Z"},{"id":"v2","comment":"base template","create_time":"2026-12-02T10:00:00Z"}]`,
 			want:    "v3",
 		},
 		{
@@ -270,6 +271,13 @@ func TestCreateOrForkPoolSpriteContract(t *testing.T) {
 			if req.Header.Get("Sprites-Api-Beta") != spritesAPIBetaVersion {
 				t.Errorf("Sprites-Api-Beta = %q, want %q", req.Header.Get("Sprites-Api-Beta"), spritesAPIBetaVersion)
 			}
+			if req.Method == http.MethodGet {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`[{"id":"v7","comment":"golden template","create_time":"2026-12-04T00:00:00Z"}]`)),
+				}, nil
+			}
 			var payload struct {
 				ID            string `json:"id"`
 				NewSpriteName string `json:"new_sprite_name"`
@@ -295,8 +303,12 @@ func TestCreateOrForkPoolSpriteContract(t *testing.T) {
 		if err != nil {
 			t.Fatalf("createOrForkPoolSprite() error = %v", err)
 		}
-		if len(calls) != 1 || calls[0] != "POST https://api.sprites.dev/v1/sprites/golden-template/fork" {
-			t.Fatalf("calls = %v", calls)
+		wantCalls := []string{
+			"GET https://api.sprites.dev/v1/sprites/golden-template/checkpoints",
+			"POST https://api.sprites.dev/v1/sprites/golden-template/fork",
+		}
+		if strings.Join(calls, ",") != strings.Join(wantCalls, ",") {
+			t.Fatalf("calls = %v, want %v", calls, wantCalls)
 		}
 	})
 
@@ -312,7 +324,7 @@ func TestCreateOrForkPoolSpriteContract(t *testing.T) {
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`[{"id":"v1","create_time":"2026-12-01T00:00:00Z"},{"id":"v2","create_time":"2026-12-04T00:00:00Z"}]`)),
+					Body:       io.NopCloser(strings.NewReader(`[{"id":"v1","comment":"base template","create_time":"2026-12-01T00:00:00Z"},{"id":"v2","comment":"base template","create_time":"2026-12-04T00:00:00Z"}]`)),
 				}, nil
 			}
 			var payload struct {
@@ -361,6 +373,13 @@ func TestCreateOrForkPoolSpriteContract(t *testing.T) {
 				t.Parallel()
 				called := false
 				svc, scope := newTestSpriteProvisionService(t, "pool-fork-3", func(req *http.Request) (*http.Response, error) {
+					if req.Method == http.MethodGet {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`[{"id":"v1","comment":"base template","create_time":"2026-12-01T00:00:00Z"}]`)),
+						}, nil
+					}
 					called = true
 					return &http.Response{
 						StatusCode: http.StatusConflict,
@@ -385,6 +404,13 @@ func TestCreateOrForkPoolSpriteContract(t *testing.T) {
 	t.Run("already_exists 409 returns ErrNameTaken", func(t *testing.T) {
 		t.Parallel()
 		svc, scope := newTestSpriteProvisionService(t, "pool-fork-dup", func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodGet {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`[{"id":"v1","comment":"base template","create_time":"2026-12-01T00:00:00Z"}]`)),
+				}, nil
+			}
 			return &http.Response{
 				StatusCode: http.StatusConflict,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
@@ -533,22 +559,21 @@ func (s *fakeSpriteProvisionStore) CreateRunnerSpriteMembership(_ context.Contex
 	return nil
 }
 
+func (s *fakeSpriteProvisionStore) RunnerSpriteMembershipByEnrollment(_ context.Context, enrollmentID string) (runnerstore.SpriteMembership, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, member := range s.members {
+		if member.EnrollmentID == enrollmentID {
+			return spriteMembershipRecord(member), nil
+		}
+	}
+	return runnerstore.SpriteMembership{}, corestore.ErrNotFound
+}
+
 func (s *fakeSpriteProvisionStore) UpdateRunnerSpriteMembership(_ context.Context, m runnerstore.SpriteMembership) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.members[m.Name] = postgres.SpriteMember{
-		OrganizationID:       m.OrganizationID,
-		Name:                 m.Name,
-		ProviderOrganization: m.ProviderOrganization,
-		TokenProjectID:       string(m.TokenProjectID),
-		EnrollmentID:         m.EnrollmentID,
-		State:                m.State,
-		BootstrapLog:         m.BootstrapLog,
-		IdleSince:            m.IdleSince,
-		CreatedAt:            m.CreatedAt,
-		AllocationProjectID:  string(m.AllocationProjectID),
-		AllocationRevision:   m.AllocationRevision,
-	}
+	s.members[m.Name] = spriteMemberFromMembership(m)
 	return nil
 }
 
@@ -690,6 +715,9 @@ func TestCreatePoolSpriteNamedForkDistinctEnrollments(t *testing.T) {
 	)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sprites/golden-template/checkpoints":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[{"id":"v7","comment":"golden template","create_time":"2026-12-04T00:00:00Z"}]`)
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/sprites/golden-template/fork":
 			var req struct {
 				ID            string `json:"id"`
@@ -871,5 +899,161 @@ func TestCreatePoolSpriteNamedForkDistinctEnrollments(t *testing.T) {
 	}
 	if strings.Contains(scriptC, "Inherited runner identity reset started") {
 		t.Fatal("from-scratch member unexpectedly used ForkBootstrapScript reset block")
+	}
+}
+
+func TestSpriteProblemStepsAuthorizedCheckouts(t *testing.T) {
+	t.Parallel()
+	ghFailed := runnerauth.LocalChecks{
+		Checkout:        "failed",
+		CheckoutMessage: "authentication failed",
+		CheckoutFix:     "gh auth login --hostname github.com --git-protocol https",
+	}
+	ghPassed := runnerauth.LocalChecks{Checkout: "passed"}
+	wantGitHub := []SpriteLoginStep{
+		{Check: "github", Command: spriteGitHubLoginCommand},
+		{Check: "github", Command: "gh auth setup-git"},
+	}
+
+	for _, test := range []struct {
+		name         string
+		runner       runnerauth.Runner
+		checks       map[tracker.ProjectID]runnerauth.LocalChecks
+		scopeProject tracker.ProjectID
+		want         []SpriteLoginStep
+	}{
+		{
+			name:   "authorized project with failed GitHub checkout emits both commands",
+			runner: runnerauth.Runner{Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}}},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": ghFailed},
+			want:   wantGitHub,
+		},
+		{
+			name:   "unauthorized project checkout failure is ignored",
+			runner: runnerauth.Runner{Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}}},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_revoked": ghFailed, "prj_granted": ghPassed},
+		},
+		{
+			name:         "scoped project filters out other projects checkout failures",
+			runner:       runnerauth.Runner{Routing: runnerauth.Routing{Scope: "organization"}},
+			checks:       map[tracker.ProjectID]runnerauth.LocalChecks{"prj_other": ghFailed, "prj_selected": ghPassed},
+			scopeProject: "prj_selected",
+		},
+		{
+			name:   "passing checkout emits no GitHub commands",
+			runner: runnerauth.Runner{Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}}},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": ghPassed},
+		},
+		{
+			name:   "aggregate-only provider failure on authorized project emits login command",
+			runner: runnerauth.Runner{Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}}},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": {Checkout: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}},
+			want:   []SpriteLoginStep{{Check: "provider", Command: "claude auth login"}},
+		},
+		{
+			name: "aggregate-only provider failure with missing executable emits install command and withholds login command",
+			runner: runnerauth.Runner{
+				Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}},
+				Problems: []runnerauth.Problem{{
+					Code:       "backend_missing",
+					ProjectID:  "prj_granted",
+					Subject:    "prj_granted/claude",
+					Check:      "claude --version",
+					Message:    "executable not found",
+					FixCommand: "npm install -g @anthropic-ai/claude-code",
+				}},
+			},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": {Checkout: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}},
+			want:   []SpriteLoginStep{{Check: "provider_cli", Command: "npm install -g @anthropic-ai/claude-code"}},
+		},
+		{
+			name: "unauthorized project missing executable is ignored",
+			runner: runnerauth.Runner{
+				Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}},
+				Problems: []runnerauth.Problem{{
+					Code:       "backend_missing",
+					ProjectID:  "prj_revoked",
+					Subject:    "prj_revoked/claude",
+					Check:      "claude --version",
+					Message:    "executable not found",
+					FixCommand: "npm install -g @anthropic-ai/claude-code",
+				}},
+			},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_revoked": {Checkout: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}, "prj_granted": {Checkout: "passed", Provider: "passed", ProviderKinds: []string{"claude_code"}}},
+		},
+		{
+			name: "passing provider clears missing executable install command",
+			runner: runnerauth.Runner{
+				Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}},
+				Problems: []runnerauth.Problem{{
+					Code:       "backend_missing",
+					ProjectID:  "prj_granted",
+					Subject:    "prj_granted/claude",
+					Check:      "claude --version",
+					Message:    "executable not found",
+					FixCommand: "npm install -g @anthropic-ai/claude-code",
+				}},
+			},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": {Checkout: "passed", Provider: "passed", ProviderKinds: []string{"claude_code"}}},
+		},
+		{
+			name:   "aggregate-only provider failure on unauthorized project is ignored",
+			runner: runnerauth.Runner{Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}}},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_revoked": {Checkout: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}, "prj_granted": {Checkout: "passed", Provider: "passed", ProviderKinds: []string{"claude_code"}}},
+		},
+		{
+			name:   "aggregate-only provider failure with multiple providers withholds guessed logins",
+			runner: runnerauth.Runner{Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}}},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": {Checkout: "passed", Provider: "failed", ProviderKinds: []string{"codex", "claude_code"}}},
+		},
+		{
+			name: "project-scoped retained Codex problem with signed-in Codex and failed Claude leaves only Claude login",
+			runner: runnerauth.Runner{
+				Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}},
+				Problems: []runnerauth.Problem{{
+					Code:       "backend_missing",
+					ProjectID:  "prj_granted",
+					Subject:    "prj_granted/codex",
+					Check:      "codex login status",
+					Message:    "not signed in",
+					FixCommand: "codex login --device-auth",
+				}},
+			},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": {
+				Checkout:      "passed",
+				Provider:      "failed",
+				ProviderKinds: []string{"codex", "claude_code"},
+				BackendSignIn: []runnerauth.BackendSignIn{
+					{ID: "codex", Kind: "codex", Status: runnerauth.BackendSignedIn},
+					{ID: "claude", Kind: "claude_code", Status: runnerauth.BackendSignInFailed},
+				},
+			}},
+			want: []SpriteLoginStep{{Check: "provider", Command: "claude auth login"}},
+		},
+		{
+			name: "retained signing problem clears once SSH signing passes on unallocated runner",
+			runner: runnerauth.Runner{
+				Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}},
+				Problems: []runnerauth.Problem{{
+					Code:    "settings_invalid",
+					Check:   "commit_signing",
+					Message: "Commit signing unavailable; runner commits are unsigned.",
+				}},
+			},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": {Checkout: "passed", Provider: "passed", CommitSigning: "ssh"}},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			got := spriteProblemSteps(test.runner, test.checks, test.scopeProject)
+			if len(got) != len(test.want) {
+				t.Fatalf("spriteProblemSteps() = %+v, want %+v", got, test.want)
+			}
+			for i := range got {
+				if got[i] != test.want[i] {
+					t.Fatalf("spriteProblemSteps()[%d] = %+v, want %+v", i, got[i], test.want[i])
+				}
+			}
+		})
 	}
 }

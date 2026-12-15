@@ -667,6 +667,70 @@ func (q *Queries) RecordClassifyScheduledIssue(ctx context.Context, arg RecordCl
 	return result.RowsAffected(), nil
 }
 
+const recordFirstGitHubImportEvent = `-- name: RecordFirstGitHubImportEvent :one
+SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent FROM collaboration_events
+WHERE organization_id=$1
+  AND project_id=$2
+  AND work_item_id=$3
+  AND type='github.imported'
+ORDER BY sequence ASC
+LIMIT 1
+`
+
+type RecordFirstGitHubImportEventParams struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	WorkItemID     tracker.NativeWorkItemID
+}
+
+func (q *Queries) RecordFirstGitHubImportEvent(ctx context.Context, arg RecordFirstGitHubImportEventParams) (CollaborationEvent, error) {
+	row := q.db.QueryRow(ctx, recordFirstGitHubImportEvent, arg.OrganizationID, arg.ProjectID, arg.WorkItemID)
+	var i CollaborationEvent
+	err := row.Scan(
+		&i.OrganizationID,
+		&i.ProjectID,
+		&i.WorkItemID,
+		&i.ID,
+		&i.Sequence,
+		&i.Type,
+		&i.SchemaVersion,
+		&i.ActorKind,
+		&i.ActorPrincipalID,
+		&i.EventRevision,
+		&i.ChangeID,
+		&i.VersionID,
+		&i.HeadSHA,
+		&i.RunID,
+		&i.AttemptID,
+		&i.FromState,
+		&i.ToState,
+		&i.RecordedAt,
+		&i.PayloadObjectKey,
+		&i.PayloadSHA256,
+		&i.PayloadBytes,
+		&i.PayloadContentBytes,
+		&i.PayloadFormatVersion,
+		&i.LandingWaiting,
+		&i.LandingChangeID,
+		&i.LandingVersionID,
+		&i.LandingHeadSHA,
+		&i.ProjectSequence,
+		&i.PushKnown,
+		&i.PushChangeID,
+		&i.PushVersionID,
+		&i.PushHeadSha,
+		&i.PushExternalEffect,
+		&i.PushEffectState,
+		&i.HistoryHidden,
+		&i.SchedulerOutcome,
+		&i.ActorEnvelopeKnown,
+		&i.ActorViaKey,
+		&i.ActorDisplayName,
+		&i.ActorAgent,
+	)
+	return i, err
+}
+
 const recordGetChange = `-- name: RecordGetChange :one
 SELECT organization_id, project_id, work_item_id, id, revision, title, current_version_id, evidence_sequence, created_at, updated_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, landed_version_id, landed_at, landed_head_sha, landed_merge_sha, landed_base_ref, review_summary_sequence, review_evidence_revision FROM change_requests WHERE organization_id=$1 AND id=$2
 `
@@ -1465,6 +1529,32 @@ func (q *Queries) RecordGetVersionWorkItemID(ctx context.Context, arg RecordGetV
 		&i.Repository,
 	)
 	return i, err
+}
+
+const recordHasScheduledImportNativeEvent = `-- name: RecordHasScheduledImportNativeEvent :one
+SELECT EXISTS(
+  SELECT 1 FROM collaboration_events
+  WHERE organization_id=$1
+    AND project_id=$2
+    AND work_item_id=$3
+    AND (
+      (type NOT IN ('issue.created', 'comment.imported', 'github.imported') AND NOT (type='comment.created' AND actor_kind='integration'))
+      OR (type='github.imported' AND to_state<>'')
+    )
+) AS has_native_event
+`
+
+type RecordHasScheduledImportNativeEventParams struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	WorkItemID     tracker.NativeWorkItemID
+}
+
+func (q *Queries) RecordHasScheduledImportNativeEvent(ctx context.Context, arg RecordHasScheduledImportNativeEventParams) (bool, error) {
+	row := q.db.QueryRow(ctx, recordHasScheduledImportNativeEvent, arg.OrganizationID, arg.ProjectID, arg.WorkItemID)
+	var has_native_event bool
+	err := row.Scan(&has_native_event)
+	return has_native_event, err
 }
 
 const recordInsertChange = `-- name: RecordInsertChange :one

@@ -13,6 +13,33 @@ matches_go_tool() {
 	'
 }
 
+matches_custom_gcl() {
+	local binary="$1" version="$2" heft_version="$3" toolchain="$4"
+	[[ -x "$binary" ]] || return 1
+	go version -m "$binary" 2>/dev/null | awk -v version="$version" -v heft_version="$heft_version" -v toolchain="$toolchain" '
+		NR == 1 { compiler = $NF }
+		$1 == "dep" && $2 == "github.com/golangci/golangci-lint/v2" { lint_version = $3 }
+		$1 == "dep" && $2 == "github.com/digitaldrywood/heft" { plugin_version = $3 }
+		$1 == "=>" { replaced = 1 }
+		END { exit !(lint_version == version && plugin_version == heft_version && !replaced && (toolchain == "" || toolchain == "auto" || compiler == toolchain)) }
+	'
+}
+
+install_binary_atomic() {
+	local src="$1" dst="$2"
+	mkdir -p "$(dirname "$dst")"
+	local staged
+	staged=$(mktemp "$dst.XXXXXX")
+	if ! install -m 0755 "$src" "$staged"; then
+		rm -f "$staged"
+		return 1
+	fi
+	if ! mv -f "$staged" "$dst"; then
+		rm -f "$staged"
+		return 1
+	fi
+}
+
 case "${1:-}" in
 	go-tool)
 		package="$2"
@@ -30,23 +57,49 @@ case "${1:-}" in
 		mkdir -p "$(dirname "$binary")"
 		available="$(command -v "${binary##*/}" || true)"
 		if [[ "$available" != "$binary" ]] && matches_go_tool "$available" "$package" "$version" "$toolchain"; then
-			cp "$available" "$binary"
+			install_binary_atomic "$available" "$binary"
 		else
 			printf 'Installing %s@%s\n' "$package" "$version"
-			GOTOOLCHAIN="${toolchain:-${GOTOOLCHAIN:-auto}}" GOBIN="$(dirname "$binary")" go install -p "${TEST_PROCS:-4}" "$package@$version"
+			temp_root="${TMPDIR:-${TMP:-${TEMP:-$PWD/tmp}}}"
+			mkdir -p "$temp_root"
+			install_dir=$(mktemp -d "$temp_root/detent-gotool.XXXXXXXX")
+			trap 'rm -rf "$install_dir"' EXIT
+			GOTOOLCHAIN="${toolchain:-${GOTOOLCHAIN:-auto}}" GOBIN="$install_dir" go install -p "${TEST_PROCS:-4}" "$package@$version"
+			install_binary_atomic "$install_dir/${binary##*/}" "$binary"
 		fi
 		;;
 	golangci-lint-custom)
 		version="${2:?golangci-lint version required}"
 		heft_version="${3:?heft version required}"
 		binary="${4:?destination required}"
+		toolchain="${5:-${GOTOOLCHAIN:-}}"
+		digest="${6:-}"
+		if [[ -z "$digest" ]]; then
+			digest="$( (cat .custom-gcl.yml go.mod go.sum 2>/dev/null) | (shasum -a 256 2>/dev/null || sha256sum) | awk '{ print substr($1, 1, 16) }' )"
+		fi
+		if matches_custom_gcl "$binary" "$version" "$heft_version" "$toolchain"; then
+			exit 0
+		fi
+		shared_cache_root="${XDG_CACHE_HOME:-${HOME:+$HOME/.cache}}"
+		shared_binary=""
+		if [[ -n "$shared_cache_root" && -n "$digest" ]]; then
+			shared_binary="$shared_cache_root/detent-tools/golangci-lint-custom/${version}-heft-${heft_version}/${toolchain:-auto}/${digest}/golangci-lint-custom"
+		fi
+		if [[ -n "$shared_binary" && "$shared_binary" != "$binary" ]] && matches_custom_gcl "$shared_binary" "$version" "$heft_version" "$toolchain"; then
+			install_binary_atomic "$shared_binary" "$binary"
+			exit 0
+		fi
+		available="$(command -v golangci-lint-custom || true)"
+		if [[ -n "$available" && "$available" != "$binary" ]] && matches_custom_gcl "$available" "$version" "$heft_version" "$toolchain"; then
+			install_binary_atomic "$available" "$binary"
+			exit 0
+		fi
 		lint_module=github.com/golangci/golangci-lint/v2
 		heft_module=github.com/digitaldrywood/heft
 		temp_root="${TMPDIR:-${TMP:-${TEMP:-$PWD/tmp}}}"
 		mkdir -p "$temp_root" "$(dirname "$binary")"
 		build_dir=$(mktemp -d "$temp_root/detent-gcl.XXXXXXXX")
-		build_output=""
-		trap 'rm -rf "$build_dir"; if [[ -n "$build_output" ]]; then rm -f "$build_output"; fi' EXIT
+		trap 'rm -rf "$build_dir"' EXIT
 		printf 'Building golangci-lint %s with Heft %s from Go modules\n' "$version" "$heft_version"
 		export GOWORK=off
 		(
@@ -61,9 +114,10 @@ case "${1:-}" in
 				-ldflags "-s -w -X main.version=$version-custom-gcl -X main.date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
 				-o golangci-lint-custom .
 		)
-		build_output=$(mktemp "$binary.XXXXXX")
-		install -m 0755 "$build_dir/golangci-lint-custom" "$build_output"
-		mv -f "$build_output" "$binary"
+		install_binary_atomic "$build_dir/golangci-lint-custom" "$binary"
+		if [[ -n "$shared_binary" && "$shared_binary" != "$binary" ]]; then
+			install_binary_atomic "$build_dir/golangci-lint-custom" "$shared_binary" 2>/dev/null || true
+		fi
 		;;
 	node-deps)
 		cd "$2"

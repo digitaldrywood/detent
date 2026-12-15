@@ -5,12 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
@@ -72,45 +72,101 @@ func captureIncorporationObjects(ctx context.Context, directory, base, head, tar
 	return os.ReadFile(path)
 }
 
-func VerifyLandingIncorporation(ctx context.Context, proof tracker.LandingIncorporation, pack []byte) (err error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+var ErrInvalidIncorporation = errors.New("invalid landing incorporation")
+
+type incorporationInitFunc func(ctx context.Context, dir string, args ...string) error
+
+type incorporationGitFunc func(ctx context.Context, dir string, input []byte, args ...string) (string, error)
+
+func runIncorporationGit(ctx context.Context, dir string, input []byte, args ...string) (string, error) {
+	command := exec.CommandContext(ctx, "git")
+	command.Args = append(command.Args, "-C", dir)
+	command.Args = append(command.Args, args...)
+	command.Env = append(gitexec.IsolatedEnvironment(), "LC_ALL=C", "LANGUAGE=C")
+	command.Stdin = bytes.NewReader(input)
+	var stdout, stderr bytes.Buffer
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+	command.WaitDelay = workspaceCommandWaitDelay
+	procgroup.Configure(ctx, command)
+	err := commandshell.RunCommand(ctx, command)
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return stdout.String(), &gitexec.CommandError{
+				Command:  "git",
+				Args:     slices.Clone(args),
+				ExitCode: exitErr.ExitCode(),
+				Output:   stderr.String(),
+				Err:      err,
+			}
+		}
+	}
+	return stdout.String(), err
+}
+
+func VerifyLandingIncorporation(ctx context.Context, proof tracker.LandingIncorporation, pack []byte) error {
+	return verifyLandingIncorporation(ctx, proof, pack, gitexec.InitScratch, runIncorporationGit)
+}
+
+func verifyLandingIncorporation(ctx context.Context, proof tracker.LandingIncorporation, pack []byte, initScratch incorporationInitFunc, runGit incorporationGitFunc) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !validLandingHead(proof.SourceBaseSHA) || !validLandingHead(proof.SourceHeadSHA) || !validLandingHead(proof.TargetHeadSHA) || len(pack) == 0 || len(pack) > tracker.MaxChangeSourceBytes {
-		return errors.New("incorporation requires immutable identities and bounded objects")
+		return fmt.Errorf("%w: incorporation requires immutable identities and bounded objects", ErrInvalidIncorporation)
 	}
 	if err := changesource.PackBudget(ctx, pack); err != nil {
+		if errors.Is(err, changesource.ErrInvalidSource) {
+			return fmt.Errorf("%w: %w", ErrInvalidIncorporation, err)
+		}
 		return err
 	}
 	scratch, err := changeSourceScratch()
 	if err != nil {
-		return err
+		return fmt.Errorf("create landing incorporation scratch: %w", err)
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(scratch)) }()
-	if err := gitexec.InitScratch(ctx, scratch, "--bare"); err != nil {
-		return err
+	if err := initScratch(ctx, scratch, "--bare"); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("initialize landing incorporation repository: %w", err)
 	}
-	env := gitexec.IsolatedEnvironment()
-	git := func(input []byte, args ...string) (string, error) {
-		command := exec.CommandContext(ctx, "git")
-		command.Args = append(command.Args, "-C", scratch)
-		command.Args = append(command.Args, args...)
-		command.Env = env
-		command.Stdin = bytes.NewReader(input)
-		command.WaitDelay = workspaceCommandWaitDelay
-		procgroup.Configure(ctx, command)
-		output, err := commandshell.CommandOutput(ctx, command, false)
-		return string(output), err
+	if _, err := runGit(ctx, scratch, pack, "-c", "pack.threads=1", "index-pack", "--stdin", "--fsck-objects"); err != nil {
+		if gitexec.IsObjectRejection(ctx, err, false) {
+			return fmt.Errorf("%w: invalid incorporation objects", ErrInvalidIncorporation)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("index landing incorporation objects: %w", err)
 	}
-	if _, err := git(pack, "-c", "pack.threads=1", "index-pack", "--stdin", "--fsck-objects"); err != nil {
-		return errors.New("invalid incorporation objects")
+	tree, err := runGit(ctx, scratch, nil, "rev-parse", proof.TargetHeadSHA+"^{tree}")
+	if err != nil {
+		if gitexec.IsObjectRejection(ctx, err, false) {
+			return fmt.Errorf("%w: incorporation target tree differs", ErrInvalidIncorporation)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("resolve landing incorporation target tree: %w", err)
 	}
-	tree, err := git(nil, "rev-parse", proof.TargetHeadSHA+"^{tree}")
-	if err != nil || strings.TrimSpace(tree) != proof.TargetTreeSHA {
-		return errors.New("incorporation target tree differs")
+	if strings.TrimSpace(tree) != proof.TargetTreeSHA {
+		return fmt.Errorf("%w: incorporation target tree differs", ErrInvalidIncorporation)
 	}
-	merged, err := git(nil, "merge-tree", "--write-tree", "--merge-base="+proof.SourceBaseSHA, proof.TargetHeadSHA, proof.SourceHeadSHA)
-	if err != nil || strings.TrimSpace(merged) != proof.MergeTreeSHA || proof.MergeTreeSHA != proof.TargetTreeSHA {
-		return errors.New("reviewed source is not incorporated into target")
+	merged, err := runGit(ctx, scratch, nil, "merge-tree", "--write-tree", "--merge-base="+proof.SourceBaseSHA, proof.TargetHeadSHA, proof.SourceHeadSHA)
+	if err != nil {
+		if gitexec.IsObjectRejection(ctx, err, true) {
+			return fmt.Errorf("%w: reviewed source is not incorporated into target", ErrInvalidIncorporation)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("verify landing incorporation merge tree: %w", err)
+	}
+	if strings.TrimSpace(merged) != proof.MergeTreeSHA || proof.MergeTreeSHA != proof.TargetTreeSHA {
+		return fmt.Errorf("%w: reviewed source is not incorporated into target", ErrInvalidIncorporation)
 	}
 	return nil
 }

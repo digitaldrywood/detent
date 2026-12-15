@@ -441,11 +441,13 @@ func (o *Orchestrator) hydrateDispatchIssue(ctx context.Context, state *State, i
 	}
 	if retry, ok := state.Retry[issue.ID]; ok {
 		if _, outage, active := matchingBackendOutage(state.BackendOutages, retry.CapacityScope); active {
+			evalNow := outage.evaluationTime(now)
+			providerOutage := providerOutageFromBackend(outage)
 			probeAt := outage.NextProbeAt
 			if probeAt.IsZero() {
 				probeAt = outage.ResumeAt
 			}
-			if strings.TrimSpace(outage.ProbeIssueID) != "" || now.Before(probeAt) {
+			if providerOutage.ProbeClaimActive(evalNow) || (!providerOutage.ProbeClaimExpired(evalNow) && evalNow.Before(probeAt)) {
 				return issue, true
 			}
 		}
@@ -707,6 +709,26 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 	runMode := o.dispatchMode(ctx, state, issue)
 	capacityRequest := runpkg.RunRequest{Issue: issue, Mode: runMode, SelectorContext: o.selectorContext()}
 	capacityScope, capacityProbeKey, capacityPaused := o.backendCapacityDispatch(state, capacityRequest, now)
+	if capacityPaused && o.scheduling != nil {
+		var key string
+		var outage BackendOutage
+		var ok bool
+		if o.providerOutageClient() != nil {
+			key, outage, ok = matchingBackendOutageForReport(state.BackendOutages, capacityScope)
+		} else {
+			key, outage, ok = matchingBackendOutage(state.BackendOutages, capacityScope)
+		}
+		if ok &&
+			!o.subscriptionQuotaOutage(outage) &&
+			backendCapacityCanary(outage) &&
+			providerOutageFromBackend(outage).ProbeClaimActive(outage.evaluationTime(now)) &&
+			strings.TrimSpace(outage.ProbeLeaseID) != "" &&
+			outage.ProbeFencingToken > 0 &&
+			strings.TrimSpace(outage.ProbeIssueID) == strings.TrimSpace(issue.ID) {
+			capacityProbeKey = key
+			capacityPaused = false
+		}
+	}
 	if reason := dispatchRecoveryBlockReasonForScope(state, capacityScope, now); reason != "" {
 		return dispatchIssueOutcome{reason: reason}
 	}
@@ -882,6 +904,47 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 		o.recordMergeFailed(state, issue, now, "work_attempt_start_failed", nil)
 		return dispatchIssueOutcome{reason: dispatchIssueFailureWorkAttemptStart}
 	}
+	var claimedProbe BackendOutage
+	probeRejected := false
+	if adoptedKey, adoptedProbe, adopted, rejected := o.adoptLeaseClaimedBackendOutage(ctx, state, claim, issue.ID); adopted {
+		capacityProbeKey = adoptedKey
+		claimedProbe = adoptedProbe
+	} else if rejected {
+		probeRejected = true
+	} else if capacityProbeKey != "" {
+		var probeClaimed bool
+		claimedProbe, probeClaimed = o.markBackendCapacityProbeWithLease(ctx, state, capacityProbeKey, issue.ID, claim.LeaseID, claim.FencingToken, now)
+		if !probeClaimed {
+			probeRejected = true
+		}
+	}
+	if probeRejected {
+		delete(state.localAdmitted, issue.ID)
+		if recovery {
+			releaseDispatchRecoveryAdmission(state, issue.ID)
+		}
+		o.releaseGlobalDispatchSlot(globalSlot)
+		o.completeDurableWorkAttempt(ctx, state, Running{
+			Issue:                 issue,
+			Attempt:               attempt,
+			WorkAttemptID:         workAttemptID,
+			Mode:                  runMode,
+			CompletionSourceStart: completionSourceStart,
+			StartedAt:             now,
+			WorkerHost:            workerHost,
+		}, now, store.WorkAttemptTerminalCapacity, backendcapacity.ErrorClass, "provider outage probe already claimed", "waiting", "provider outage probe already claimed")
+		o.logWorkerLifecycle(issue, "worker_capacity_released",
+			telemetry.WorkAttemptIDKey, workAttemptID,
+			"attempt", attempt,
+			"worker_host", strings.TrimSpace(workerHost),
+			"reason", dispatchIssueFailureBackendCapacityPaused,
+		)
+		if abandonErr := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, dispatchIssueFailureBackendCapacityPaused); abandonErr != nil && o.logger != nil {
+			o.logger.Warn("abandon claim after provider probe claim rejected failed", "issue_id", issue.ID, "error", abandonErr)
+		}
+		o.syncProviderOutagesFromHub(ctx, state)
+		return dispatchIssueOutcome{reason: dispatchIssueFailureBackendCapacityPaused}
+	}
 	dispatchSourceState := ""
 	dispatchTargetState := ""
 	dispatchStartSourceState := ""
@@ -889,6 +952,18 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 	if targetState != "" {
 		sourceState := issue.State
 		if err := o.updateIssueState(runCtx, state, issue, targetState, now, "dispatch_start"); err != nil {
+			if capacityProbeKey != "" {
+				o.releaseBackendCapacityProbe(ctx, state, Running{
+					Issue:                     issue,
+					CapacityScope:             capacityScope,
+					CapacityProbe:             true,
+					CapacityProbeScope:        claimedProbe.Scope,
+					CapacityProbeClaimID:      claimedProbe.ProbeClaimID,
+					CapacityProbeLeaseID:      claimedProbe.ProbeLeaseID,
+					CapacityProbeFencingToken: claimedProbe.ProbeFencingToken,
+					CapacityProbeAttempt:      claimedProbe.ProbeAttempts,
+				})
+			}
 			if recovery {
 				releaseDispatchRecoveryAdmission(state, issue.ID)
 			}
@@ -978,7 +1053,6 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 	cancel := func() {
 		cancelCause(nil)
 	}
-	o.markBackendCapacityProbe(state, capacityProbeKey, issue.ID, now)
 	dispatchWorkpadHash, dispatchComments, dispatchWorkpadRead := o.artifactGateDispatchWorkpadSnapshot(runCtx, issue)
 	dispatchProgress := implementProgressArtifactSnapshotFromIssue(issue, false)
 	dispatchArtifactStatus := ""
@@ -1002,34 +1076,39 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 	reserveCredentialCanaryForDispatch(state, issue.ID, now)
 	generation := o.workerGeneration.Add(1)
 	state.Running[issue.ID] = Running{
-		Issue:                  issue,
-		Attempt:                attempt,
-		WorkAttemptID:          workAttemptID,
-		Policy:                 attemptPolicy,
-		ClaimPolicy:            o.cfg.Policy,
-		Generation:             generation,
-		Mode:                   runMode,
-		mergeControl:           mergeControl,
-		DispatchSourceState:    dispatchStartSourceState,
-		DispatchTargetState:    dispatchStartTargetState,
-		DispatchWorkpadHash:    dispatchWorkpadHash,
-		DispatchWorkpadRead:    dispatchWorkpadRead,
-		DispatchProgress:       dispatchProgress,
-		DispatchArtifactStatus: strings.TrimSpace(dispatchArtifactStatus),
-		ArtifactStatusField:    strings.TrimSpace(artifactStatusField),
-		DeliverableKind:        o.cfg.DeliverableKind,
-		CompletionSourceStart:  completionSourceStart,
-		StartedAt:              now,
-		WorkerHost:             workerHost,
-		CapacityScope:          capacityScope,
-		CapacityProbe:          capacityProbeKey != "",
-		ForgeProbeHost:         reservedForgeProbeHost(state, issue.ID),
-		ModelPermitExempt:      !modelPermitRequired,
-		StopDestination:        o.cfg.StopRunTargetState,
-		StopPriorityOptions:    stopRunPriorityOptions(o.cfg.StopRunPriorityNames),
-		globalSlot:             globalSlot,
-		cancel:                 cancel,
-		stop:                   cancelCause,
+		Issue:                     issue,
+		Attempt:                   attempt,
+		WorkAttemptID:             workAttemptID,
+		Policy:                    attemptPolicy,
+		ClaimPolicy:               o.cfg.Policy,
+		Generation:                generation,
+		Mode:                      runMode,
+		mergeControl:              mergeControl,
+		DispatchSourceState:       dispatchStartSourceState,
+		DispatchTargetState:       dispatchStartTargetState,
+		DispatchWorkpadHash:       dispatchWorkpadHash,
+		DispatchWorkpadRead:       dispatchWorkpadRead,
+		DispatchProgress:          dispatchProgress,
+		DispatchArtifactStatus:    strings.TrimSpace(dispatchArtifactStatus),
+		ArtifactStatusField:       strings.TrimSpace(artifactStatusField),
+		DeliverableKind:           o.cfg.DeliverableKind,
+		CompletionSourceStart:     completionSourceStart,
+		StartedAt:                 now,
+		WorkerHost:                workerHost,
+		CapacityScope:             capacityScope,
+		CapacityProbe:             capacityProbeKey != "",
+		CapacityProbeScope:        claimedProbe.Scope,
+		CapacityProbeClaimID:      claimedProbe.ProbeClaimID,
+		CapacityProbeLeaseID:      claimedProbe.ProbeLeaseID,
+		CapacityProbeFencingToken: claimedProbe.ProbeFencingToken,
+		CapacityProbeAttempt:      claimedProbe.ProbeAttempts,
+		ForgeProbeHost:            reservedForgeProbeHost(state, issue.ID),
+		ModelPermitExempt:         !modelPermitRequired,
+		StopDestination:           o.cfg.StopRunTargetState,
+		StopPriorityOptions:       stopRunPriorityOptions(o.cfg.StopRunPriorityNames),
+		globalSlot:                globalSlot,
+		cancel:                    cancel,
+		stop:                      cancelCause,
 	}
 	state.Claimed[issue.ID] = claim
 	delete(state.Retry, issue.ID)
@@ -1095,6 +1174,8 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 	)
 	o.publishRuntimeState(state)
 	running := state.Running[issue.ID]
+	running.execution = request.Execution
+	state.Running[issue.ID] = running
 	o.trackRunningHeartbeat(state, running, claim, now)
 	if mergeControl {
 		o.handleRunResult(ctx, state, runpkg.Completion{

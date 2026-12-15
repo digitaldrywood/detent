@@ -29,6 +29,8 @@ const (
 	GetProjectSpriteAllocation    = "get_project_sprite_allocation"
 	UpdateProjectSpriteAllocation = "update_project_sprite_allocation"
 	GetProjectSpriteMetrics       = "get_project_sprite_metrics"
+	PauseProject                  = "pause_project"
+	UnpauseProject                = "unpause_project"
 )
 
 // ProjectRequest keeps business retry identity separate from protocol IDs and
@@ -177,6 +179,12 @@ type SummaryInput struct {
 	ItemID string `json:"item_id"`
 	Body   string `json:"body"`
 }
+type PauseProjectInput struct {
+	Reason    string     `json:"reason"`
+	ExitAt    *time.Time `json:"exit_at,omitempty"`
+	ExitIssue string     `json:"exit_issue,omitempty"`
+}
+type UnpauseProjectInput struct{}
 
 // ProjectCatalog includes only named, typed operations. Browser setup tools
 // return navigation and requirements without accepting credentials or file paths.
@@ -232,6 +240,8 @@ func ProjectCatalog() []Definition {
 		projectWrite[SpriteUsageInput]("import_sprite_usage", false, false),
 		projectWrite[SpritePoolInput](UpdateSpritePool, true, true),
 		projectWrite[SpriteAllocationInput](UpdateProjectSpriteAllocation, true, true),
+		projectWrite[PauseProjectInput](PauseProject, true, false),
+		projectWrite[UnpauseProjectInput](UnpauseProject, true, false),
 	)
 	return append(out, ModelSelectionCatalog()...)
 }
@@ -257,6 +267,16 @@ func projectWrite[T any](name string, destructive, openWorld bool) Definition {
 			properties[field] = map[string]any{"type": "string", "maxLength": 512}
 		}
 	}
+	if name == PauseProject {
+		input := schemaObject(schemaObject(schema["properties"])["input"])
+		props := schemaObject(input["properties"])
+		reason := schemaObject(props["reason"])
+		reason["minLength"] = 1
+		reason["maxLength"] = 512
+		exitIssue := schemaObject(props["exit_issue"])
+		exitIssue["minLength"] = 1
+		exitIssue["maxLength"] = 256
+	}
 	if name == "create_native_project" || name == "create_hosted_project" || name == UpdateSpritePool {
 		schema["required"] = []string{"request_id", "input"}
 	}
@@ -270,6 +290,10 @@ func projectWrite[T any](name string, destructive, openWorld bool) Definition {
 		description += " Saves the organization Sprite pool settings from Settings at the read revision; the pool then creates or retires Sprites toward min_runners and max_runners. Owner or admin authority is required; project_id is optional."
 	case UpdateProjectSpriteAllocation:
 		description += " Sets the project's desired Sprite count at expected_revision; the organization pool must be configured first. Owner or admin authority is required."
+	case PauseProject:
+		description += " Stops new work-item dispatch for the project while leaving active leases untouched, storing a reason, paused_at timestamp, and optional exit_at time or exit_issue reference. Project administration authority is required."
+	case UnpauseProject:
+		description += " Clears the project's pause state and restores work-item dispatch eligibility. Project administration authority is required."
 	}
 	return Definition{Name: name, Description: description, InputSchema: raw, Annotations: Annotations{Destructive: destructive, Idempotent: true, OpenWorld: openWorld}, Meta: ToolMetadata{Toolset: "projects"}}
 }

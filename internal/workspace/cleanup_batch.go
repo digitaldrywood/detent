@@ -6,13 +6,22 @@ type cleanupBatchKey struct{}
 
 type cleanupBatch struct {
 	remaining   int
+	exhausted   func() bool
 	inventories map[*cleanupInventoryScanner]cleanupInventory
 }
 
 // WithCleanupBatch bounds workspace removal attempts across the existing cleanup
 // and retention passes. The context belongs to one sequential sweep.
 func WithCleanupBatch(ctx context.Context, size int) context.Context {
-	return context.WithValue(ctx, cleanupBatchKey{}, &cleanupBatch{remaining: size, inventories: make(map[*cleanupInventoryScanner]cleanupInventory)})
+	return WithCleanupBatchBudget(ctx, size, nil)
+}
+
+func WithCleanupBatchBudget(ctx context.Context, size int, exhausted func() bool) context.Context {
+	return context.WithValue(ctx, cleanupBatchKey{}, &cleanupBatch{
+		remaining:   size,
+		exhausted:   exhausted,
+		inventories: make(map[*cleanupInventoryScanner]cleanupInventory),
+	})
 }
 
 func takeCleanupSlot(ctx context.Context) bool {
@@ -35,5 +44,5 @@ func cleanupBatchExhausted(ctx context.Context) bool {
 		return true
 	}
 	batch, ok := ctx.Value(cleanupBatchKey{}).(*cleanupBatch)
-	return ok && batch.remaining <= 0
+	return ok && (batch.remaining <= 0 || (batch.exhausted != nil && batch.exhausted()))
 }

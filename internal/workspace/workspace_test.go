@@ -1717,12 +1717,10 @@ func TestSourceOperationLockSerializesSharedCommonDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	shared := sourceOperationLockFor(common)
-	select {
-	case <-shared.permit:
-		shared.permit <- struct{}{}
+	if sharedRelease, acquired := shared.TryAcquire(); acquired {
+		sharedRelease()
 		release()
 		t.Fatal("independent workspace does not share the held source mutation lock")
-	default:
 	}
 	mutationStarted, mutationDone := make(chan struct{}), make(chan error, 1)
 	const mutationRef = "refs/heads/independent-mutation"

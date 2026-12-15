@@ -9,11 +9,15 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 type EntryTransaction struct {
 	pgx.Tx
-	release func()
+	release        func()
+	repo           *Repository
+	mutatedOrgs    []tracker.OrganizationID
+	mutatedAllOrgs bool
 }
 
 func (r *Repository) BeginEntry(ctx context.Context, workload corestore.Workload, readOnly bool) (*EntryTransaction, error) {
@@ -37,12 +41,32 @@ func (r *Repository) beginEntry(ctx context.Context, readOnly bool, release func
 		release()
 		return nil, mapError(ctx, err)
 	}
-	return &EntryTransaction{Tx: tx, release: release}, nil
+	return &EntryTransaction{Tx: tx, release: release, repo: r}, nil
+}
+
+func (t *EntryTransaction) MarkOrganizationMutated(id tracker.OrganizationID) {
+	t.mutatedOrgs = append(t.mutatedOrgs, id)
+}
+
+func (t *EntryTransaction) MarkRawExec(query string) {
+	if mutatesOrganizationsTable(query) {
+		t.mutatedAllOrgs = true
+	}
 }
 
 func (t *EntryTransaction) Commit(ctx context.Context) error {
 	defer t.release()
-	return t.Tx.Commit(ctx)
+	err := t.Tx.Commit(ctx)
+	if t.repo != nil {
+		if t.mutatedAllOrgs {
+			t.repo.InvalidateAllOrganizations()
+		} else {
+			for _, id := range t.mutatedOrgs {
+				t.repo.InvalidateOrganization(id)
+			}
+		}
+	}
+	return err
 }
 
 func (t *EntryTransaction) Rollback(ctx context.Context) error {

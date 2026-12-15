@@ -10,7 +10,7 @@ import React from "react";
 import { useNavigate, useParams, useRouteContext, useSearch } from "@tanstack/react-router";
 
 import { Badge } from "../../components/ui/badge.tsx";
-import { Button } from "../../components/ui/button.tsx";
+import { Button, InlineButton } from "../../components/ui/button.tsx";
 import {
   Collapsible,
   CollapsiblePanel,
@@ -30,7 +30,9 @@ import {
   turnPreferences,
 } from "../../contracts/index.ts";
 import type {
+  CollaborationEvent,
   IssuePickerPage,
+  NativeAttempt,
   NativeIssue,
   NativeLabel,
   ReportContext,
@@ -59,12 +61,13 @@ import {
 } from "./components/IssueProperties.tsx";
 import { actorToMemberOption, memberToMemberOption } from "./lib/issuePickers.ts";
 import { IssueResources, type ResourceRow } from "./components/IssueResources.tsx";
-import { IssueDiagnostics, IssueDetailTabs } from "./components/IssueDiagnostics.tsx";
+import { DecisionCard } from "./components/DecisionCard.tsx";
+import { IssueDiagnostics, IssueDetailTabs, Kv } from "./components/IssueDiagnostics.tsx";
 import { SourceRecoveryControls } from "./components/SourceRecoveryControls.tsx";
 import { VerificationControls, type VerificationResult } from "./components/VerificationControls.tsx";
 import { mergeActivity, runnerLabel, type ActivityRow } from "./lib/activity.ts";
 import { retainOmittedRelations, toChangeView, toWorkItemView, transitionsFrom } from "./lib/fromWire.ts";
-import { elapsedLabel, issueNumber } from "./lib/format.ts";
+import { ageLabel, elapsedLabel, issueNumber } from "./lib/format.ts";
 import type { WorkItemView } from "./lib/model.ts";
 import { useRunnerNames } from "./lib/runnerNames.ts";
 import { useNow, useWorkHttp } from "./lib/useWork.ts";
@@ -735,6 +738,20 @@ function IssueSurface({
           (issue) => ({ ...issue, state }),
         )
       }
+      onAnswerDecision={(state, answer) =>
+        void mutate(
+          (revision) =>
+            http.transition({
+              projectId,
+              itemId: workItemId,
+              key: newWorkKey("decision"),
+              expectedRevision: revision,
+              state,
+              reasonDetail: answer,
+            }),
+          "record the decision",
+        )
+      }
       // `null` is "No priority". The patch says `"none"` rather than leaving
       // the member out, which is how the hub tells a removal from an omission
       // (`tracker.PriorityPatch`).
@@ -860,6 +877,7 @@ interface IssueBodyProps {
   readonly canVerify: boolean;
   readonly onVerify: (result: VerificationResult, comment?: string) => void;
   readonly onMove: (state: string) => void;
+  readonly onAnswerDecision: (state: string, answer: string) => void;
   readonly onPriority: (name: string | null) => void;
   readonly onLabels: (labels: readonly string[]) => void;
   readonly onAssignees: (assignees: readonly string[]) => void;
@@ -877,6 +895,207 @@ interface IssueBodyProps {
   readonly onOpenConversationPage: () => void;
   /** Opens any Change Request linked to this issue. */
   readonly onOpenChange: (changeId: string) => void;
+}
+
+function safeExternalUrl(raw: string | null | undefined): string | null {
+  if (raw === undefined || raw === null || raw.trim() === "") return null;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function compareSequence(a: string, b: string): number {
+  if (/^\d+$/.test(a) && /^\d+$/.test(b)) {
+    const left = BigInt(a);
+    const right = BigInt(b);
+    return left < right ? -1 : left > right ? 1 : 0;
+  }
+  return a.localeCompare(b);
+}
+
+function orderedTransitions(history: readonly CollaborationEvent[]): readonly CollaborationEvent[] {
+  return history
+    .filter(
+      (event) =>
+        event.type === "workflow.transitioned" &&
+        event.data.to_state !== undefined &&
+        Number.isFinite(Date.parse(event.recorded_at)),
+    )
+    .sort(
+      (a, b) =>
+        Date.parse(a.recorded_at) - Date.parse(b.recorded_at) ||
+        compareSequence(a.aggregate_sequence, b.aggregate_sequence),
+    );
+}
+
+function stateBadgeVariant(
+  state: string,
+  terminal: boolean,
+  running: boolean,
+): React.ComponentProps<typeof Badge>["variant"] {
+  if (terminal) return "success";
+  const lower = state.toLowerCase();
+  if (lower === "blocked") return "error";
+  if (running || lower === "in progress") return "info";
+  if (lower === "rework" || lower === "human review") return "warning";
+  return "secondary";
+}
+
+function latestReasonLine(
+  issue: NativeIssue,
+  latestTransition: CollaborationEvent | undefined,
+  lastAttempt: NativeAttempt | undefined,
+  legacyHumanAction: string | null,
+): string {
+  const candidates = [
+    typeof latestTransition?.data.reason === "string" ? latestTransition.data.reason : undefined,
+    issue.state.toLowerCase() === "blocked" ? issue.decision_request?.question : undefined,
+    legacyHumanAction ?? undefined,
+    issue.blocked_reason?.text,
+    lastAttempt?.disposition?.final_summary,
+    lastAttempt?.terminal_failure?.summary,
+    lastAttempt?.outcome,
+  ];
+  for (const raw of candidates) {
+    const cleaned = raw?.replace(/\s+/g, " ").trim() ?? "";
+    if (cleaned !== "") {
+      const sentence = cleaned.match(/^.+?[.!?](?=\s|$)/);
+      return sentence !== null ? sentence[0] : cleaned;
+    }
+  }
+  return issue.terminal ? `Completed in ${issue.state}.` : "No reason recorded.";
+}
+
+function IssueOverviewSummary({
+  item,
+  data,
+  now,
+  running,
+  lastAttempt,
+  legacyHumanAction,
+  onOpenChange,
+}: {
+  readonly item: WorkItemView;
+  readonly data: IssueData;
+  readonly now: number;
+  readonly running: boolean;
+  readonly lastAttempt: NativeAttempt | undefined;
+  readonly legacyHumanAction: string | null;
+  readonly onOpenChange: (changeId: string) => void;
+}): React.ReactElement {
+  const transitions = React.useMemo(() => orderedTransitions(data.history), [data.history]);
+  const latestTransition = transitions.at(-1);
+  const enteredEvent = [...transitions]
+    .reverse()
+    .find((event) => event.data.to_state?.toLowerCase() === item.state.toLowerCase());
+  const enteredAt = enteredEvent?.recorded_at ?? null;
+  const enteredAge = enteredAt === null ? "" : ageLabel(enteredAt, now);
+  const reason = latestReasonLine(data.issue, latestTransition, lastAttempt, legacyHumanAction);
+
+  const currentChange = data.change;
+  const latestChangeEntry = data.changes.at(-1);
+  const currentVersion =
+    currentChange === null
+      ? undefined
+      : (currentChange.versions.find(
+          (version) => version.version_id === currentChange.change.current_version_id,
+        ) ?? currentChange.versions.at(-1));
+  const changeReview =
+    currentChange?.summary.status.replaceAll("_", " ") ??
+    latestChangeEntry?.detail?.summary.status.replaceAll("_", " ") ??
+    "";
+  const changeHeadSha = currentVersion?.head_sha ? currentVersion.head_sha.slice(0, 12) : "";
+  const safePrUrl = safeExternalUrl(item.pullRequest?.url ?? item.change?.url);
+
+  let changeLabel = "Change";
+  let changeValue: React.ReactNode = <span className="text-muted-foreground">None</span>;
+  if (currentChange !== null) {
+    changeValue = (
+      <>
+        <InlineButton
+          className="whitespace-normal break-words text-left"
+          onClick={() => onOpenChange(currentChange.change.change_id)}
+        >
+          {currentChange.change.title || currentChange.change.change_id}
+        </InlineButton>
+        {changeReview !== "" ? <span className="text-muted-foreground"> · {changeReview}</span> : null}
+        {changeHeadSha !== "" ? (
+          <span className="font-mono text-muted-foreground"> · {changeHeadSha}</span>
+        ) : null}
+      </>
+    );
+  } else if (latestChangeEntry !== undefined) {
+    changeValue = (
+      <>
+        <InlineButton
+          className="whitespace-normal break-words text-left"
+          onClick={() => onOpenChange(latestChangeEntry.record.change_id)}
+        >
+          {latestChangeEntry.record.title || latestChangeEntry.record.change_id}
+        </InlineButton>
+        {changeReview !== "" ? <span className="text-muted-foreground"> · {changeReview}</span> : null}
+      </>
+    );
+  } else if (item.pullRequest !== undefined && item.pullRequest !== null) {
+    changeLabel = "Pull request";
+    const prText = `Pull request #${item.pullRequest.number}`;
+    const prReview = item.change?.review ? item.change.review.replaceAll("_", " ") : "";
+    const prHeadSha = item.listChange?.headSha ? item.listChange.headSha.slice(0, 12) : "";
+    changeValue = (
+      <>
+        {safePrUrl !== null ? (
+          <a
+            href={safePrUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="break-words text-primary underline-offset-4 hover:underline"
+          >
+            {prText}
+          </a>
+        ) : (
+          <span>{prText}</span>
+        )}
+        {prReview !== "" ? <span className="text-muted-foreground"> · {prReview}</span> : null}
+        {prHeadSha !== "" ? (
+          <span className="font-mono text-muted-foreground"> · {prHeadSha}</span>
+        ) : null}
+      </>
+    );
+  } else if (item.listChange !== undefined && item.listChange !== null) {
+    const sha = item.listChange.headSha ? item.listChange.headSha.slice(0, 12) : "";
+    changeValue = (
+      <>
+        <span>{item.listChange.branch}</span>
+        {sha !== "" ? <span className="font-mono text-muted-foreground"> · {sha}</span> : null}
+      </>
+    );
+  }
+
+  return (
+    <section aria-label="Issue summary" data-testid="issue-overview-summary">
+      <dl className="text-sm">
+        <Kv name="State">
+          <Badge variant={stateBadgeVariant(item.state, item.terminal, running)}>{item.state}</Badge>
+        </Kv>
+        <Kv name="Lane">
+          {item.state}
+          {enteredAt !== null && enteredAge !== "" ? (
+            <span className="text-muted-foreground">
+              {" · entered "}
+              <time dateTime={enteredAt} title={enteredAt}>
+                {enteredAge} ago
+              </time>
+            </span>
+          ) : null}
+        </Kv>
+        <Kv name="Latest reason">{reason}</Kv>
+        <Kv name={changeLabel}>{changeValue}</Kv>
+      </dl>
+    </section>
+  );
 }
 
 const REPORT_CONTEXT_FIELDS = [
@@ -927,7 +1146,9 @@ function IssueBody(props: IssueBodyProps): React.ReactElement {
   const navigate = useNavigate();
   const { data, item, conversation } = props;
   const [expanded, setExpanded] = React.useState(false);
-  const highlightedId = useActivityCitation(item.id);
+  const [citationNonce, setCitationNonce] = React.useState(0);
+  const onCite = React.useCallback(() => setCitationNonce((value) => value + 1), []);
+  const highlightedId = useActivityCitation(item.id, onCite);
   const lastScrollTop = React.useRef(0);
   const intentConsumed = React.useRef(false);
   const loadOlderAtEnd = (element: HTMLDivElement) => {
@@ -1112,6 +1333,18 @@ function IssueBody(props: IssueBodyProps): React.ReactElement {
   // column yields its width and its letters together.
 
   const lastAttempt = data.attempts.at(-1);
+  const isBlocked = data.issue.state.toLowerCase() === "blocked";
+  const decisionRequest = isBlocked ? data.issue.decision_request : undefined;
+  const legacyHumanAction =
+    !isBlocked || decisionRequest !== undefined
+      ? null
+      : (data.issue.issue_contract?.human_action?.trim() ||
+        (lastAttempt?.disposition?.human_action &&
+        lastAttempt.disposition.status.toLowerCase() === "blocked"
+          ? lastAttempt.disposition.final_summary?.trim() || "Human action requested"
+          : null) ||
+        null);
+  const decisionRunner = runnerLabel(lastAttempt, runnerNames);
   const attempts =
     lastAttempt === undefined
       ? "No attempts yet"
@@ -1205,33 +1438,65 @@ function IssueBody(props: IssueBodyProps): React.ReactElement {
             ) : null}
           </header>
 
-          {data.project.profile === "native" ? <SourceRecoveryControls key={data.issue.work_item_id} http={props.http} projectId={data.issue.project_id} itemId={data.issue.work_item_id} revision={data.issue.revision} canManage={props.canWrite && props.canManageRunners} onTransferred={props.onTransferred} /> : null}
+          <IssueDetailTabs
+            native={data.project.profile === "native"}
+            highlightedActivityId={highlightedId}
+            highlightedActivityNonce={citationNonce}
+            overview={
+              <>
+                {decisionRequest !== undefined || legacyHumanAction !== null ? (
+                  <DecisionCard
+                    request={decisionRequest}
+                    legacyHumanAction={legacyHumanAction}
+                    canWrite={props.canWrite}
+                    saving={props.saving}
+                    now={now}
+                    runnerName={decisionRunner}
+                    onAnswer={props.onAnswerDecision}
+                  />
+                ) : null}
 
-          {/* With the panel open the sidebar yields its width, so the facts it
-              carries stay reachable here. */}
-          {panelOpen ? (
-            <Collapsible className="rounded-[var(--radius)] border border-border bg-card">
-              <CollapsibleTrigger
-                data-testid="properties-disclosure"
-                className="flex w-full items-center gap-1.5 rounded-[var(--radius)] px-3.5 py-2.5 text-left text-[13px] text-muted-foreground outline-none ring-ring hover:text-foreground focus-visible:ring-2"
-              >
-                <ChevronDownIcon className="size-3" />
-                Properties
-              </CollapsibleTrigger>
-              <CollapsiblePanel>
-                <div className="px-4 pt-1 pb-4">{properties}</div>
-              </CollapsiblePanel>
-            </Collapsible>
-          ) : null}
+                <IssueOverviewSummary
+                  item={item}
+                  data={data}
+                  now={now}
+                  running={running !== undefined}
+                  lastAttempt={lastAttempt}
+                  legacyHumanAction={legacyHumanAction}
+                  onOpenChange={props.onOpenChange}
+                />
 
-          <DependencyPanels item={item} queued={data.project.states.some((state) => state.name === item.state && state.dispatchable && !state.terminal) && !item.attempt?.running} />
-          <div
-            className="rounded-[var(--radius)] border border-border bg-card px-4 py-3.5"
-            data-testid="issue-body"
-          >
-			{data.issue.linked_source === undefined ? null : (
+                {/* With the panel open the sidebar yields its width, so the facts it
+                    carries stay reachable here. */}
+                {panelOpen ? (
+                  <Collapsible className="rounded-[var(--radius)] border border-border bg-card">
+                    <CollapsibleTrigger
+                      data-testid="properties-disclosure"
+                      className="flex w-full items-center gap-1.5 rounded-[var(--radius)] px-3.5 py-2.5 text-left text-[13px] text-muted-foreground outline-none ring-ring hover:text-foreground focus-visible:ring-2"
+                    >
+                      <ChevronDownIcon className="size-3" />
+                      Properties
+                    </CollapsibleTrigger>
+                    <CollapsiblePanel>
+                      <div className="px-4 pt-1 pb-4">{properties}</div>
+                    </CollapsiblePanel>
+                  </Collapsible>
+                ) : null}
+
+                <DependencyPanels item={item} queued={data.project.states.some((state) => state.name === item.state && state.dispatchable && !state.terminal) && !item.attempt?.running} />
+                <div
+                  className="rounded-[var(--radius)] border border-border bg-card px-4 py-3.5"
+                  data-testid="issue-body"
+                >
+			{data.issue.linked_source === undefined ? null : (() => {
+				const safeSourceUrl = safeExternalUrl(data.issue.linked_source.url);
+				return (
 				<div className="mb-3 text-sm" data-testid="issue-linked-source">
-					<a className="text-primary underline" href={data.issue.linked_source.url} target="_blank" rel="noopener noreferrer">GitHub source</a>
+					{safeSourceUrl !== null ? (
+						<a className="text-primary underline" href={safeSourceUrl} target="_blank" rel="noopener noreferrer">GitHub source</a>
+					) : (
+						<span className="text-muted-foreground">GitHub source</span>
+					)}
 					<p className="text-xs text-muted-foreground">{data.issue.linked_source.status === "complete" ? "Source intake completed" : "Awaiting source intake before the first run"}</p>
 						{data.issue.linked_source.snapshot === undefined ? null : (
 						<details className="mt-2">
@@ -1242,95 +1507,125 @@ function IssueBody(props: IssueBodyProps): React.ReactElement {
 						</details>
 					)}
 				</div>
-			)}
-            {editingBody ? <form onSubmit={(event) => {
-              event.preventDefault();
-              if (bodyUploading || bodySaving) return;
-              setBodySaving(true);
-              setBodyError(null);
-              void props.onBodySave(bodyDraft).then(() => setEditingBody(false), (cause: unknown) => setBodyError(cause instanceof Error ? cause.message : String(cause))).finally(() => setBodySaving(false));
-            }}>
-              <AttachmentEditor projectId={data.project.project_id} value={bodyDraft} onChange={setBodyDraft}
-                onUploadingChange={setBodyUploading} disabled={bodySaving} aria-label="Issue body" />
-              {bodyError === null ? null : <p role="alert" className="text-sm text-destructive">{bodyError}</p>}
-              <div className="mt-2 flex gap-2">
-                <Button type="submit" size="xs" disabled={bodyUploading || bodySaving}>Save body</Button>
-                <Button type="button" size="xs" variant="ghost" disabled={bodySaving} onClick={() => setEditingBody(false)}>Cancel</Button>
-              </div>
-            </form> : <div className={truncated ? "relative max-h-64 overflow-hidden" : undefined}>
-              <Markdown projectId={data.project.project_id} source={truncated ? item.body.slice(0, BODY_CLAMP) : item.body} />
-              {truncated ? (
-                <span className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-card to-transparent" />
-              ) : null}
-            </div>}
-            {props.canWrite && !editingBody && data.project.profile === "native" ? <Button type="button" size="xs" variant="ghost" onClick={() => { setBodyDraft(item.body); setBodyError(null); setEditingBody(true); }}>Edit body</Button> : null}
-            {conversation?.detail?.conversation.visibility !== "shared" ? null : (
-              <p className="mt-2.5 text-muted-foreground text-xs">
-                Conversation history shared with the project
-              </p>
-            )}
-            {item.body.length > BODY_CLAMP ? (
-              <button
-                type="button"
-                data-testid="show-full-issue"
-                onClick={() => setExpanded((value) => !value)}
-                className="mt-1.5 block w-full cursor-pointer rounded-sm text-right text-muted-foreground text-sm outline-none ring-ring hover:text-foreground focus-visible:ring-2"
-              >
-                {expanded ? "Show less" : "Show full issue"}
-              </button>
-            ) : null}
-          </div>
+				);
+			})()}
+                  {editingBody ? <form onSubmit={(event) => {
+                    event.preventDefault();
+                    if (bodyUploading || bodySaving) return;
+                    setBodySaving(true);
+                    setBodyError(null);
+                    void props.onBodySave(bodyDraft).then(() => setEditingBody(false), (cause: unknown) => setBodyError(cause instanceof Error ? cause.message : String(cause))).finally(() => setBodySaving(false));
+                  }}>
+                    <AttachmentEditor projectId={data.project.project_id} value={bodyDraft} onChange={setBodyDraft}
+                      onUploadingChange={setBodyUploading} disabled={bodySaving} aria-label="Issue body" />
+                    {bodyError === null ? null : <p role="alert" className="text-sm text-destructive">{bodyError}</p>}
+                    <div className="mt-2 flex gap-2">
+                      <Button type="submit" size="xs" disabled={bodyUploading || bodySaving}>Save body</Button>
+                      <Button type="button" size="xs" variant="ghost" disabled={bodySaving} onClick={() => setEditingBody(false)}>Cancel</Button>
+                    </div>
+                  </form> : <div className={truncated ? "relative max-h-64 overflow-hidden" : undefined}>
+                    <Markdown projectId={data.project.project_id} source={truncated ? item.body.slice(0, BODY_CLAMP) : item.body} />
+                    {truncated ? (
+                      <span className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-card to-transparent" />
+                    ) : null}
+                  </div>}
+                  {props.canWrite && !editingBody && data.project.profile === "native" ? <Button type="button" size="xs" variant="ghost" onClick={() => { setBodyDraft(item.body); setBodyError(null); setEditingBody(true); }}>Edit body</Button> : null}
+                  {conversation?.detail?.conversation.visibility !== "shared" ? null : (
+                    <p className="mt-2.5 text-muted-foreground text-xs">
+                      Conversation history shared with the project
+                    </p>
+                  )}
+                  {item.body.length > BODY_CLAMP ? (
+                    <button
+                      type="button"
+                      data-testid="show-full-issue"
+                      onClick={() => setExpanded((value) => !value)}
+                      className="mt-1.5 block w-full cursor-pointer rounded-sm text-right text-muted-foreground text-sm outline-none ring-ring hover:text-foreground focus-visible:ring-2"
+                    >
+                      {expanded ? "Show less" : "Show full issue"}
+                    </button>
+                  ) : null}
+                </div>
 
-          {data.issue.report_context === undefined ? null : <ReportContextBlock context={data.issue.report_context} />}
+                {data.issue.report_context === undefined ? null : <ReportContextBlock context={data.issue.report_context} />}
 
-          {/* Sub-issue creation is not in this slice, and the frontend's governing rule says a
-              feature stays present with its reason rather than disappearing. */}
-          <Tooltip>
-            <TooltipTrigger render={<span className="inline-flex w-fit" tabIndex={0} role="note" />}>
-              <Button
-                size="xs"
-                variant="ghost"
-                disabled
-                aria-disabled="true"
-                data-testid="add-sub-issues"
-                className="text-muted-foreground"
-              >
-                <PlusIcon className="size-3" />
-                Add sub-issues
-              </Button>
-            </TooltipTrigger>
-            <TooltipPopup side="top">
-              Sub-issues are not in this milestone: the hub has no parent-child relation yet.
-            </TooltipPopup>
-          </Tooltip>
+                {/* Sub-issue creation is not in this slice, and the frontend's governing rule says a
+                    feature stays present with its reason rather than disappearing. */}
+                <Tooltip>
+                  <TooltipTrigger render={<span className="inline-flex w-fit" tabIndex={0} role="note" />}>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled
+                      aria-disabled="true"
+                      data-testid="add-sub-issues"
+                      className="text-muted-foreground"
+                    >
+                      <PlusIcon className="size-3" />
+                      Add sub-issues
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipPopup side="top">
+                    Sub-issues are not in this milestone: the hub has no parent-child relation yet.
+                  </TooltipPopup>
+                </Tooltip>
 
-          <IssueResources rows={resources} />
-          <IssueThreads issueId={data.issue.work_item_id} />
+                <IssueResources rows={resources} />
+                <IssueThreads issueId={data.issue.work_item_id} />
+              </>
+            }
+            timeline={
+              <>
+                <ActivityFeed
+                  projectId={data.project.project_id}
+                  highlightedId={highlightedId}
+                  rows={rows}
+                  live={live}
+                  liveAt={liveAt}
+                  onReply={props.canWrite ? props.onComment : null}
+                  onChangeComment={props.canWrite && data.project.profile === "native" ? props.onChangeComment : null}
+                  posting={props.posting}
+                />
 
-          <IssueDetailTabs native={data.project.profile === "native"} diagnostics={<IssueDiagnostics issue={data.issue} attempts={data.attempts} history={data.history} now={now} attemptsAvailable={data.attemptsAvailable} historyAvailable={data.historyAvailable} historyPartial={Boolean(data.historyCursor) || data.historyCompacted === true} attemptsPartial={Boolean(data.attemptsCursor)} />}>
-          <ActivityFeed
-            projectId={data.project.project_id}
-            highlightedId={highlightedId}
-            rows={rows}
-            live={live}
-            liveAt={liveAt}
-            onReply={props.canWrite ? props.onComment : null}
-            onChangeComment={props.canWrite && data.project.profile === "native" ? props.onChangeComment : null}
-            posting={props.posting}
-          />
-
-          {/* Comments only (the issue page rule, Michael's review of September 12). The
-              runner is steered from the conversation surface the Activity
-              feed's live row opens, not from a second mode on this card. */}
-          <IssueComposer
-            projectId={data.project.project_id}
-            canWrite={props.canWrite}
-            onComment={props.onComment}
-            onOpenShortcuts={() =>
-              void navigate({ to: "/settings/$section", params: { section: "keybindings" } })
+                {/* Comments only (the issue page rule, Michael's review of September 12). The
+                    runner is steered from the conversation surface the Activity
+                    feed's live row opens, not from a second mode on this card. */}
+                <IssueComposer
+                  projectId={data.project.project_id}
+                  canWrite={props.canWrite}
+                  onComment={props.onComment}
+                  onOpenShortcuts={() =>
+                    void navigate({ to: "/settings/$section", params: { section: "keybindings" } })
+                  }
+                />
+              </>
+            }
+            evidence={
+              <IssueDiagnostics
+                issue={data.issue}
+                attempts={data.attempts}
+                history={data.history}
+                now={now}
+                attemptsAvailable={data.attemptsAvailable}
+                historyAvailable={data.historyAvailable}
+                historyPartial={Boolean(data.historyCursor) || data.historyCompacted === true}
+                attemptsPartial={Boolean(data.attemptsCursor)}
+                sourceRecovery={
+                  data.project.profile === "native" ? (
+                    <SourceRecoveryControls
+                      key={data.issue.work_item_id}
+                      http={props.http}
+                      projectId={data.issue.project_id}
+                      itemId={data.issue.work_item_id}
+                      revision={data.issue.revision}
+                      canManage={props.canWrite && props.canManageRunners}
+                      onTransferred={props.onTransferred}
+                    />
+                  ) : null
+                }
+              />
             }
           />
-          </IssueDetailTabs>
         </div>
       </div>
 

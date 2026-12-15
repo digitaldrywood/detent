@@ -79,10 +79,12 @@ type WaitRegistration struct {
 }
 
 type WaitHooks struct {
-	WorkPage   *workpage.Service
-	Register   func(WaitRegistration) (done <-chan struct{}, remove func(), ok bool)
-	NewTimer   func(time.Duration) (<-chan time.Time, func())
-	Revalidate func(context.Context, hubscope.NativeScope) (hubscope.NativeScope, error)
+	WorkPage         *workpage.Service
+	Register         func(WaitRegistration) (done <-chan struct{}, remove func(), ok bool)
+	RegisterRunner   func(RunnerWaitRegistration) (done <-chan struct{}, remove func(), ok bool)
+	NewTimer         func(time.Duration) (<-chan time.Time, func())
+	Revalidate       func(context.Context, hubscope.NativeScope) (hubscope.NativeScope, error)
+	RevalidateRunner func(context.Context, hubscope.NativeScope) (hubscope.NativeScope, error)
 }
 
 type waitCheckOutput struct {
@@ -127,6 +129,9 @@ func (s *Service) ExecuteWaitForChanges(ctx context.Context, call operatortool.C
 	args, err := operatortool.DecodeWaitForChangesArguments(call.Arguments)
 	if err != nil {
 		return operatortool.Result{}, err
+	}
+	if len(args.RunnerIDs) > 0 {
+		return s.executeRunnerWaitForChanges(ctx, call, args, hooks)
 	}
 	ctx, err = operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: apikey.ScopeRead, Action: call.Name, ProjectID: args.ProjectID})
 	if err != nil {

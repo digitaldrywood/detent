@@ -36,6 +36,8 @@ func (s *Scheduler) EnrolledUpdate(ctx context.Context, running runnerauth.Build
 					s.operationMu.Unlock()
 					return s.enrolledObservation(running)
 				}
+				s.reclaimWorkerStaging(ctx)
+				s.retryEnrolledWorkerPrepareLocked(ctx)
 			}
 			s.refreshEnrolledDiscoveryLocked(ctx)
 			observed := s.enrolledObservation(running)
@@ -352,6 +354,34 @@ func (s *Scheduler) enrolledApplyOptions(opts ApplyOptions) ApplyOptions {
 		opts.Urgent = receipt.Request.Urgent
 	}
 	return opts
+}
+
+func (s *Scheduler) retryEnrolledWorkerPrepareLocked(ctx context.Context) {
+	if s.cfg.ReportLifecycle == nil || s.cfg.WorkerArtifacts == nil || s.cfg.WorkerArtifacts.HasPrepared() {
+		return
+	}
+	lastCheck := s.Status().LastCheckAt
+	if lastCheck != nil && s.cfg.Now().Before(lastCheck.Add(s.cfg.CheckInterval)) {
+		return
+	}
+	checkedAt := s.cfg.Now().UTC()
+	s.updateStatus(func(status *AutoStatus) {
+		status.LastCheckAt = &checkedAt
+	})
+	if _, err := s.prepareWorkersLocked(ctx); err != nil {
+		if ctx.Err() == nil {
+			s.cfg.Logger.Warn("retry runner worker artifact preparation failed", "error", err)
+		}
+		return
+	}
+	if err := s.verifyEnrolledStateLocked(ctx); err != nil {
+		s.cfg.Logger.Warn("verify legacy enrolled update receipt failed", "error", err)
+		s.updateStatus(func(status *AutoStatus) {
+			status.LastCheckAt = &checkedAt
+			status.LastError = "Configured release discovery is unavailable"
+			s.enrolledDiscovery = "unknown"
+		})
+	}
 }
 
 func (s *Scheduler) refreshEnrolledDiscoveryLocked(ctx context.Context) {

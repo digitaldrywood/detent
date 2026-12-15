@@ -60,6 +60,17 @@ func (s *Service) readyOrganization(ctx context.Context, id string) (Organizatio
 	return organization, nil
 }
 
+func (s *Service) readyOrganizationFresh(ctx context.Context, id string) (Organization, error) {
+	organization, err := s.registry.OrganizationFresh(ctx, id)
+	if err != nil {
+		return Organization{}, err
+	}
+	if organization.State != "ready" {
+		return Organization{}, ErrOrganizationNotFound
+	}
+	return organization, nil
+}
+
 func (s *Service) beginLogin(c echo.Context, transaction loginTransaction, providerOrganization, screenHint string) error {
 	token, err := s.config.GenerateToken()
 	if err != nil {

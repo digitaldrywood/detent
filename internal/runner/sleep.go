@@ -121,3 +121,27 @@ func (r *Runner) CommitReport() workspace.CommitReport {
 	}
 	return workspace.CommitReport{}
 }
+
+func (r *Runner) SetCommitPolicyObserver(observer func(workspace.CommitReport)) {
+	r.mu.Lock()
+	r.onCommitPolicyReload = observer
+	r.mu.Unlock()
+}
+
+func (r *Runner) ReloadCommitPolicyIfIdle(ctx context.Context) (workspace.CommitReport, bool, error) {
+	r.mu.RLock()
+	ws := r.workspace
+	observer := r.onCommitPolicyReload
+	r.mu.RUnlock()
+	reloader, ok := ws.(interface {
+		ReloadCommitPolicyIfIdle(context.Context) (workspace.CommitReport, bool, error)
+	})
+	if !ok {
+		return r.CommitReport(), false, nil
+	}
+	report, reloaded, err := reloader.ReloadCommitPolicyIfIdle(ctx)
+	if err == nil && reloaded && observer != nil {
+		observer(report)
+	}
+	return report, reloaded, err
+}

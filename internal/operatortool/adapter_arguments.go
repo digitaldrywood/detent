@@ -49,6 +49,8 @@ type HubFleetArguments struct {
 	RunnerID     string                       `json:"runner_id,omitempty"`
 	MachineID    string                       `json:"machine_id,omitempty"`
 	EnrollmentID string                       `json:"enrollment_id,omitempty"`
+	Scope        string                       `json:"scope,omitempty"`
+	Recovery     string                       `json:"recovery,omitempty"`
 	Enrollment   runnerauth.EnrollmentRequest `json:"enrollment,omitempty"`
 	Change       json.RawMessage              `json:"change,omitempty"`
 	Limit        int                          `json:"limit,omitempty"`

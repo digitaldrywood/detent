@@ -393,7 +393,11 @@ func TestClientDeleteContent(t *testing.T) {
 			if request.Delete {
 				gotReadID = request.ReadID
 				deleted = true
+				_, existed := objects[request.Reference.Key]
 				delete(objects, request.Reference.Key)
+				if request.DeleteIfPresent && existed {
+					return []byte{1}, nil
+				}
 				return nil, nil
 			}
 			if request.Write {
@@ -429,6 +433,16 @@ func TestClientDeleteContent(t *testing.T) {
 	if !wasDeleted || readID != 0 || remaining != 0 {
 		t.Fatalf("delete state = (deleted=%t, readID=%d, remaining=%d); want (true, 0, 0)", wasDeleted, readID, remaining)
 	}
+	var _ attachment.ArchiveContentReclaimer = client
+	if resolved, err := client.DeleteContentIfPresent(t.Context(), binding.Organization, ref); err != nil || resolved {
+		t.Fatalf("DeleteContentIfPresent absent = (%t, %v); want (false, nil)", resolved, err)
+	}
+	if _, err := client.Content(t.Context(), ContentRequest{Organization: binding.Organization, Reference: ref, Data: compressed, Write: true}); err != nil {
+		t.Fatalf("re-write before DeleteContentIfPresent: %v", err)
+	}
+	if resolved, err := client.DeleteContentIfPresent(t.Context(), binding.Organization, ref); err != nil || !resolved {
+		t.Fatalf("DeleteContentIfPresent present = (%t, %v); want (true, nil)", resolved, err)
+	}
 	if _, err := client.Content(t.Context(), ContentRequest{Organization: binding.Organization, Reference: ref}); !errors.Is(err, artifact.ErrMissing) {
 		t.Fatalf("read after delete = %v; want ErrMissing", err)
 	}
@@ -449,5 +463,37 @@ func TestClientDeleteContent(t *testing.T) {
 	stored, err := client.Content(t.Context(), ContentRequest{Organization: binding.Organization, Reference: scoped})
 	if err != nil || !bytes.Equal(stored, compressed) {
 		t.Fatalf("read after PublishContentReference = %d bytes, %v; want %d bytes", len(stored), err, len(compressed))
+	}
+}
+
+func TestContentChannelPreservesDefiniteWriteRejection(t *testing.T) {
+	t.Parallel()
+	binding := Binding{Issuer: "https://hub.example.test", Organization: "org_alpha", Generation: 2}
+	payload := []byte("rejected content")
+	ref, _, err := attachment.PrepareArchive(binding.Organization, 1, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scoped, err := attachment.ScopedArchiveReference(binding.Organization, ref, "nonce_rejected")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := Start(t.Context(), binding, time.Second, DefaultTenantRequestBudget, nil, Archives{
+		Content: func(_ context.Context, request ContentRequest) ([]byte, error) {
+			if request.Write {
+				return nil, errors.Join(artifact.ErrStorage, artifact.ErrWriteRejected)
+			}
+			return nil, artifact.ErrMissing
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = parent.Close() })
+	client := &Client{client: rpc.NewClient(channel{reader: parent.Files[0], writer: parent.Files[1], budget: time.Second}), budget: time.Second, organization: binding.Organization}
+	t.Cleanup(func() { _ = client.Close() })
+	err = client.PublishContentReference(t.Context(), binding.Organization, scoped, payload)
+	if !errors.Is(err, artifact.ErrStorage) || !errors.Is(err, artifact.ErrWriteRejected) {
+		t.Fatalf("PublishContentReference err = %v; want ErrStorage and ErrWriteRejected", err)
 	}
 }

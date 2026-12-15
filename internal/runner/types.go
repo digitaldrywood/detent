@@ -172,7 +172,6 @@ type WorkerHostChecker interface {
 
 type BlockedRecoveryInspector interface {
 	BlockedRecoveryWorkspace(context.Context, RunRequest) (present, changed bool)
-	BlockedRecoveryConfigFingerprint() string
 }
 
 type GitHubRESTBudgetProber interface {
@@ -278,9 +277,11 @@ type AgentBillingProvider interface {
 }
 
 type AgentAccountInfo struct {
-	Billing      string
-	AccountLabel string
-	AccountKnown bool
+	Billing       string
+	AccountLabel  string
+	AccountState  string
+	AccountKnown  bool
+	Authenticated bool
 }
 
 type AgentAccountProvider interface {
@@ -547,11 +548,12 @@ type sourceArtifactSpool struct {
 }
 
 type RunRequest struct {
-	activeWorkspacePath *atomic.Pointer[string]
-	AttemptWorkspace    workspace.AttemptWorkspace               `json:",omitzero"`
-	PrepareRun          func(context.Context, *RunRequest) error `json:"-"`
-	workspaceBackend    workspace.Backend
-	RetainItemWorkspace bool
+	turnProviderIdentity string
+	activeWorkspacePath  *atomic.Pointer[string]
+	AttemptWorkspace     workspace.AttemptWorkspace               `json:",omitzero"`
+	PrepareRun           func(context.Context, *RunRequest) error `json:"-"`
+	workspaceBackend     workspace.Backend
+	RetainItemWorkspace  bool
 	// DeferExecutionFinish leaves terminal publication with the claim owner so
 	// native collaboration and lane writes finish under the execution lease.
 	DeferExecutionFinish     bool
@@ -601,6 +603,7 @@ type RunRequest struct {
 	sessionTokenOffset        int64
 	sessionUsageTurn          int
 	sessionPriorTokens        TokenTotals
+	targetRefObserver         func(context.Context) *DeliverableTargetRefEvidence
 	resumedThreadBaseline     *AgentTokenCounts
 	retainCheckpoint          bool
 	finalizeNativeWork        bool
@@ -614,6 +617,7 @@ type RunRequest struct {
 	phaseReceipts             bool
 	phaseContinuation         *tracker.NativePhaseContinuation
 	publishedPhaseSource      *workspace.PhaseSource
+	runtimePhase              string
 }
 
 type NativeReviewContinuation struct {
@@ -688,6 +692,8 @@ type retainedReviewWorkspace struct {
 type ValidatorRequest struct {
 	retainedReview       *retainedReviewWorkspace
 	usageExecution       Execution
+	workAttemptID        int64
+	generation           uint64
 	observationPeer      *SSHPeer
 	complete             func(context.Context, gate.ValidatorResult, *sessionmodel.Finalization) (gate.ValidatorResult, error)
 	SecurityAudit        *NativeSecurityAuditEvidence
@@ -929,6 +935,7 @@ type AgentActivityUpdate struct {
 }
 
 type UsageUpdate struct {
+	ProviderIdentity      string `json:",omitempty"`
 	ProviderThreadID      string `json:",omitempty"`
 	LastCommand           string
 	DetentSessionID       int64

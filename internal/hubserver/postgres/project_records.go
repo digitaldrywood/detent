@@ -372,3 +372,71 @@ func (s *session) UpdateProjectIcon(ctx context.Context, project tracker.Project
 	}
 	return err
 }
+
+func (s *session) SetProjectPause(ctx context.Context, project tracker.ProjectID, pause projectstore.Pause) error {
+	if pause.PausedAt == nil || pause.PausedAt.IsZero() {
+		return errors.New("pause timestamp is required")
+	}
+	params := pgquery.SetProjectPauseParams{
+		OrganizationID: s.organization,
+		ProjectID:      project,
+		PauseReason:    pause.Reason,
+		PausedAt:       pause.PausedAt.UTC(),
+	}
+	if pause.ExitAt != nil && !pause.ExitAt.IsZero() {
+		t := pause.ExitAt.UTC()
+		params.PauseExitAt = &t
+	}
+	if pause.ExitIssue != "" {
+		id := string(pause.ExitIssue)
+		params.PauseExitIssueID = &id
+	}
+	rows, err := s.queries.SetProjectPause(ctx, params)
+	if err != nil {
+		return mapError(ctx, err)
+	}
+	if rows == 0 {
+		return corestore.ErrNotFound
+	}
+	return nil
+}
+
+func (s *session) ClearProjectPause(ctx context.Context, project tracker.ProjectID) error {
+	rows, err := s.queries.ClearProjectPause(ctx, pgquery.ClearProjectPauseParams{
+		OrganizationID: s.organization,
+		ProjectID:      project,
+	})
+	if err != nil {
+		return mapError(ctx, err)
+	}
+	if rows == 0 {
+		return corestore.ErrNotFound
+	}
+	return nil
+}
+
+func (s *session) ExpireProjectPauses(ctx context.Context, now time.Time, after tracker.ProjectID, limit int) (projectstore.ExpirePausesResult, error) {
+	if err := checkPage(limit); err != nil {
+		return projectstore.ExpirePausesResult{}, err
+	}
+	rows, err := s.queries.ExpireProjectPauses(ctx, pgquery.ExpireProjectPausesParams{
+		OrganizationID: s.organization,
+		AfterProjectID: after,
+		LimitRows:      int32(limit),
+		Now:            now.UTC(),
+	})
+	if err != nil {
+		return projectstore.ExpirePausesResult{}, mapError(ctx, err)
+	}
+	result := projectstore.ExpirePausesResult{Examined: len(rows)}
+	for _, row := range rows {
+		result.Next = row.ProjectID
+		if row.Unpaused {
+			result.Unpaused = append(result.Unpaused, row.ProjectID)
+		}
+	}
+	if len(rows) < limit {
+		result.Next = ""
+	}
+	return result, nil
+}

@@ -105,11 +105,19 @@ func (o *Orchestrator) sweepRetention(ctx context.Context, state *State, now tim
 		}
 		return completed, nil
 	}
-	totals, err := sweeper.SweepRetention(ctx, request)
+	if o.workspaceCleanupPassExhausted(ctx) {
+		return
+	}
+	stageCtx, cancelStage := o.workspaceCleanupStageContext(ctx)
+	defer cancelStage()
+	totals, err := sweeper.SweepRetention(stageCtx, request)
 	if totals.Workdir != "" {
 		state.WorkspaceRetention = []workspace.RetentionTotals{totals}
 	}
 	if err != nil {
+		if o.workspaceCleanupParentCancelled() && errors.Is(err, context.Canceled) {
+			return
+		}
 		o.warnRetentionFailure(err)
 	}
 }

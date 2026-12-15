@@ -20,6 +20,10 @@ import type { ConversationClient } from "../runtime/bootstrap.ts";
 import type { SupervisorConnectionState } from "../runtime/connection/model.ts";
 import { readLastProject, useClient, writeLastProject } from "./client.ts";
 import { HealthFindingsProvider } from "./diagnostics/healthFindings.tsx";
+import { DIAGNOSTICS_STALE_MS, diagnosticsFleetKey, readDiagnosticsFleet } from "./diagnostics/diagnosticsQuery.ts";
+import { runnerFindings } from "./diagnostics/runnerFindings.ts";
+import { useAccountApi } from "./account/context.ts";
+import { useQuery } from "./lib/queryCache.ts";
 import { useSidebarFindings } from "./adapters/sidebarFindings.ts";
 import { useSidebarHumanActions } from "./adapters/sidebarHumanActions.ts";
 import { ProjectSetupProvider } from "./account/projectSetup.tsx";
@@ -222,6 +226,26 @@ function ShellBody(): React.ReactElement {
   }, [activePath, params.workItemId, context.resolvedWorkItemId]);
 
   const projects = client.bootstrap.projects;
+  const accountApi = useAccountApi();
+  const diagnosticsFleetQuery = useQuery(diagnosticsFleetKey(accountApi), readDiagnosticsFleet(accountApi), { staleTime: DIAGNOSTICS_STALE_MS });
+  const refreshDiagnosticsFleet = diagnosticsFleetQuery.refresh;
+  React.useEffect(() => {
+    const refreshIfVisible = () => {
+      if (typeof document === "undefined" || document.visibilityState !== "hidden") {
+        void refreshDiagnosticsFleet();
+      }
+    };
+    const interval = window.setInterval(refreshIfVisible, DIAGNOSTICS_STALE_MS);
+    document.addEventListener("visibilitychange", refreshIfVisible);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", refreshIfVisible);
+    };
+  }, [refreshDiagnosticsFleet]);
+  const runnerProblemCount = React.useMemo(
+    () => runnerFindings(diagnosticsFleetQuery.data?.runners ?? [], client.account?.projects ?? []).length,
+    [diagnosticsFleetQuery.data?.runners, client.account?.projects],
+  );
   const findings = useSidebarFindings(projects);
   const humanActions = useSidebarHumanActions(projects);
   const [selectedProjectId, setProjectIdState] = React.useState(
@@ -412,6 +436,7 @@ function ShellBody(): React.ReactElement {
     },
     attention,
     findings,
+    diagnosticsAttentionCount: findings.length + runnerProblemCount,
     humanActions,
   };
 

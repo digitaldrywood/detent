@@ -24,11 +24,17 @@ func searchRefreshOffset(interval time.Duration, jitter float64) time.Duration {
 }
 
 func (s *Service) maintainNativeSearch(ctx context.Context) {
+	_ = s.maintainNativeSearchStep(ctx)
+}
+
+func (s *Service) maintainNativeSearchStep(ctx context.Context) bool {
 	identity, cancelIdentity := s.config.Deps().SearchRefreshTimeout(s.runDetailContext(ctx), identityRefreshDuration)
 	defer cancelIdentity()
-	if _, err := s.refreshNativeIdentity(identity); err != nil && identity.Err() == nil {
+	progressed, err := s.refreshNativeIdentity(identity)
+	if err != nil && identity.Err() == nil {
 		s.config.Logger.ErrorContext(ctx, "rebuild scoped origin identities", "error", err)
 	}
+	return progressed
 }
 
 func (s *Service) refreshNativeIdentity(ctx context.Context) (bool, error) {

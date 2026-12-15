@@ -5,13 +5,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"time"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
+	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/hubclient/evidence"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -71,12 +72,24 @@ func (e *nativeExecution) restoreStep(ctx context.Context, receipt tracker.Nativ
 	}
 	grant, err := client.ArtifactGrant(ctx, e.claim.lease.WorkItemID, ref.ArtifactID, ref.Revision)
 	if err != nil {
+		if api.NativePublicationUnavailable(err) {
+			return tracker.NativeStepReceipt{}, fmt.Errorf("request step receipt artifact grant: %w", errors.Join(artifact.ErrStorage, err))
+		}
 		return tracker.NativeStepReceipt{}, err
 	}
 	if !artifact.ValidOrigin(grant.Origin) || grant.SHA256 != ref.SHA256 {
 		return tracker.NativeStepReceipt{}, artifact.ErrIntegrity
 	}
-	httpClient := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	transport := e.artifactTransport()
+	if transport == nil {
+		owned := &http.Transport{}
+		defer owned.CloseIdleConnections()
+		transport = owned
+	}
+	httpClient := &http.Client{
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	read := func(path string, limit int64) ([]byte, error) {
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, grant.Origin+path, nil)
 		if err != nil {
@@ -85,6 +98,9 @@ func (e *nativeExecution) restoreStep(ctx context.Context, receipt tracker.Nativ
 		request.Header.Set("Authorization", "Bearer "+grant.Token)
 		response, err := httpClient.Do(request)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, errors.Join(artifact.ErrStorage, ctxErr)
+			}
 			return nil, artifact.ErrStorage
 		}
 		defer response.Body.Close()
@@ -92,7 +108,13 @@ func (e *nativeExecution) restoreStep(ctx context.Context, receipt tracker.Nativ
 			return nil, artifact.ErrStorage
 		}
 		data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
-		if err != nil || int64(len(data)) > limit {
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, errors.Join(artifact.ErrStorage, ctxErr)
+			}
+			return nil, artifact.ErrStorage
+		}
+		if int64(len(data)) > limit {
 			return nil, artifact.ErrIntegrity
 		}
 		return data, nil
@@ -154,6 +176,9 @@ func (e *nativeExecution) readStepAttachment(ctx context.Context, ref tracker.Na
 	}
 	raw, _, err := client.Transport().Download(ctx, client.AttachmentPath("/attachments/"+ref.ID), ref.Size)
 	if err != nil {
+		if api.NativePublicationUnavailable(err) {
+			return nil, fmt.Errorf("download step receipt attachment: %w", errors.Join(artifact.ErrStorage, err))
+		}
 		return nil, err
 	}
 	if int64(len(raw)) != ref.Size || artifact.Digest(raw) != ref.SHA256 {

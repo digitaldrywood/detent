@@ -35,19 +35,33 @@ func (s *Service) storageArchiveContent() entryauthority.ContentHandler {
 }
 
 func (s *Service) archiveClosedNativeIssues(ctx context.Context, now time.Time) error {
+	_, err := s.archiveClosedNativeIssuesBudget(ctx, now, 0)
+	return err
+}
+
+func (s *Service) archiveClosedNativeIssuesBudget(ctx context.Context, now time.Time, limit int) (int, error) {
 	if s.config.TenantRepository == nil || s.storageArchiveContent() == nil {
-		return nil
+		return 0, nil
 	}
 	organization := tracker.OrganizationID(s.appOrganizationID())
 	if organization == "" {
-		return errors.New("issue storage archives require an organization")
+		return 0, errors.New("issue storage archives require an organization")
 	}
-	return s.archiveClosedNativeIssuesTenant(ctx, organization, now)
+	return s.archiveClosedNativeIssuesTenantBudget(ctx, organization, now, limit)
 }
 
 func (s *Service) archiveClosedNativeIssuesTenant(ctx context.Context, organization tracker.OrganizationID, now time.Time) error {
+	_, err := s.archiveClosedNativeIssuesTenantBudget(ctx, organization, now, 0)
+	return err
+}
+
+func (s *Service) archiveClosedNativeIssuesTenantBudget(ctx context.Context, organization tracker.OrganizationID, now time.Time, limit int) (int, error) {
 	if organization == "" {
-		return errors.New("issue storage archives require an organization")
+		return 0, errors.New("issue storage archives require an organization")
+	}
+	batch := 4
+	if limit > 0 {
+		batch = min(limit, 4)
 	}
 	before := now.Add(-issueStorageArchiveAge)
 	var after attachmentstore.StorageArchiveCursor
@@ -62,11 +76,11 @@ func (s *Service) archiveClosedNativeIssuesTenant(ctx context.Context, organizat
 		if err != nil {
 			return err
 		}
-		candidates, err = owner.StorageArchiveCandidates(ctx, before, after, 4)
+		candidates, err = owner.StorageArchiveCandidates(ctx, before, after, batch)
 		return err
 	})
 	if err != nil {
-		return err
+		return 0, err
 	}
 	var failures error
 	advance := func(next attachmentstore.StorageArchiveCursor) error {
@@ -97,19 +111,27 @@ func (s *Service) archiveClosedNativeIssuesTenant(ctx context.Context, organizat
 		err := s.publishStorageArchive(ctx, organization, candidate.Stamp, now)
 		failures = errors.Join(failures, err)
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return failures
+			return attempted, failures
 		}
 		if err := advance(candidate.Cursor); err != nil {
-			return errors.Join(failures, err)
+			return attempted, errors.Join(failures, err)
 		}
 		attempted++
 	}
 	if attempted == len(candidates.Items) && candidates.Next.ID == 0 {
 		if err := advance(attachmentstore.StorageArchiveCursor{}); err != nil {
-			return errors.Join(failures, err)
+			return attempted, errors.Join(failures, err)
 		}
 	}
-	return errors.Join(failures, s.retireStorageArchiveSections(ctx, organization, now))
+	retireLimit := 0
+	if limit > 0 {
+		retireLimit = limit - attempted
+		if retireLimit <= 0 {
+			return attempted, failures
+		}
+	}
+	retired, retireErr := s.retireStorageArchiveSectionsBudget(ctx, organization, now, retireLimit)
+	return attempted + retired, errors.Join(failures, retireErr)
 }
 
 func (s *Service) uploadStorageArchiveDocument(ctx context.Context, organization tracker.OrganizationID, project tracker.ProjectID, uploader string, document attachmentstore.StorageArchiveDocument, now time.Time) (attachmentstore.ArchiveRecord, error) {
@@ -302,6 +324,11 @@ func (s *Service) publishStorageArchive(ctx context.Context, organization tracke
 }
 
 func (s *Service) retireStorageArchiveSections(ctx context.Context, organization tracker.OrganizationID, now time.Time) error {
+	_, err := s.retireStorageArchiveSectionsBudget(ctx, organization, now, 0)
+	return err
+}
+
+func (s *Service) retireStorageArchiveSectionsBudget(ctx context.Context, organization tracker.OrganizationID, now time.Time, limit int) (int, error) {
 	var after attachmentstore.StorageArchiveRetirementCursor
 	var page attachmentstore.StorageArchiveRetirementPage
 	err := s.config.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
@@ -318,7 +345,7 @@ func (s *Service) retireStorageArchiveSections(ctx context.Context, organization
 		return err
 	})
 	if err != nil {
-		return err
+		return 0, err
 	}
 	advance := func(next attachmentstore.StorageArchiveRetirementCursor) error {
 		return s.config.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
@@ -336,9 +363,13 @@ func (s *Service) retireStorageArchiveSections(ctx context.Context, organization
 			return err
 		})
 	}
-	remaining, processedSections := issueStorageArchiveBatch, 0
+	remaining := issueStorageArchiveBatch
+	if limit > 0 {
+		remaining = min(limit, issueStorageArchiveBatch)
+	}
+	retired, processedSections := 0, 0
 	for _, section := range page.Items {
-		if remaining == 0 {
+		if remaining <= 0 {
 			break
 		}
 		result := attachmentstore.StorageArchiveRetirementResult{}
@@ -352,18 +383,19 @@ func (s *Service) retireStorageArchiveSections(ctx context.Context, organization
 			return err
 		})
 		if err != nil && !errors.Is(err, corestore.ErrNotFound) && !errors.Is(err, corestore.ErrRevisionConflict) {
-			return err
+			return retired, err
 		}
 		if result.Complete || err != nil {
 			if err := advance(attachmentstore.StorageArchiveRetirementCursor{ProjectID: section.Stamp.ProjectID, WorkItemID: section.Stamp.WorkItemID, Revision: section.Stamp.Revision, SectionID: section.ID}); err != nil {
-				return err
+				return retired, err
 			}
 			processedSections++
 		}
+		retired += result.Processed
 		remaining -= result.Processed
 	}
 	if processedSections == len(page.Items) && page.Next.SectionID == "" {
-		return advance(attachmentstore.StorageArchiveRetirementCursor{})
+		return retired, advance(attachmentstore.StorageArchiveRetirementCursor{})
 	}
-	return nil
+	return retired, nil
 }

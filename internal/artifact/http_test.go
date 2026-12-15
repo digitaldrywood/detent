@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -484,6 +485,164 @@ func TestConfigAndManifestValidation(t *testing.T) {
 			test.edit(&m)
 			if m.Validate() == nil {
 				t.Fatal("invalid manifest accepted")
+			}
+		})
+	}
+}
+
+type handlerRoundTripper struct {
+	handler http.Handler
+	before  func(*http.Request) error
+}
+
+func (rt handlerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if rt.before != nil {
+		if err := rt.before(req); err != nil {
+			return nil, err
+		}
+	}
+	rec := httptest.NewRecorder()
+	rt.handler.ServeHTTP(rec, req)
+	return rec.Result(), nil
+}
+
+func TestHTTPTransferDerivesDeadlineFromCallerContext(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		operation string
+	}{
+		{name: "reserve", operation: "reserve"},
+		{name: "append", operation: "append"},
+		{name: "finalize", operation: "finalize"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				s, _ := testService(t)
+				handler, err := NewHTTPServer(s, &testAuthorizer{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var stalled atomic.Bool
+				slowRT := handlerRoundTripper{
+					handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						shouldDelay := tc.operation == "reserve" && r.URL.Path == "/v1/uploads" ||
+							tc.operation == "append" && strings.HasSuffix(r.URL.Path, "/parts") ||
+							tc.operation == "finalize" && strings.HasSuffix(r.URL.Path, "/finalize")
+						if shouldDelay {
+							stalled.Store(true)
+							select {
+							case <-time.After(45 * time.Second):
+							case <-r.Context().Done():
+								return
+							}
+						}
+						handler.ServeHTTP(w, r)
+					}),
+				}
+				client := &Client{
+					Origin:    "https://artifacts.example",
+					Token:     func(context.Context) (string, error) { return "worker", nil },
+					Transport: slowRT,
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+				defer cancel()
+				u, err := client.Reserve(ctx, testReservation(s))
+				if err != nil {
+					t.Fatalf("Reserve() after slow transfer = %v", err)
+				}
+				if _, err := client.Append(ctx, u.ArtifactID, testPart(0, "log")); err != nil {
+					t.Fatalf("Append() after slow transfer = %v", err)
+				}
+				if _, err := client.Finalize(ctx, u.ArtifactID, "complete", nil); err != nil {
+					t.Fatalf("Finalize() after slow transfer = %v", err)
+				}
+				if !stalled.Load() {
+					t.Fatalf("operation %s did not exercise >30s stall", tc.operation)
+				}
+			})
+		})
+	}
+}
+
+func TestHTTPTransferStalledServerRetrySucceeds(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		operation string
+	}{
+		{name: "append stalls after commit", operation: "append"},
+		{name: "finalize stalls after commit", operation: "finalize"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, _ := testService(t)
+			handler, err := NewHTTPServer(s, &testAuthorizer{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var attempts atomic.Int32
+			stalled := make(chan struct{})
+			release := make(chan struct{})
+			t.Cleanup(func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				isTarget := tc.operation == "append" && strings.HasSuffix(r.URL.Path, "/parts") ||
+					tc.operation == "finalize" && strings.HasSuffix(r.URL.Path, "/finalize")
+				if isTarget && attempts.Add(1) == 1 {
+					rec := httptest.NewRecorder()
+					handler.ServeHTTP(rec, r.Clone(context.WithoutCancel(r.Context())))
+					close(stalled)
+					<-release
+					return
+				}
+				handler.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			transport := server.Client().Transport.(*http.Transport).Clone()
+			defer transport.CloseIdleConnections()
+			client := &Client{
+				Origin:    server.URL,
+				Token:     func(context.Context) (string, error) { return "worker", nil },
+				Transport: transport,
+			}
+			u, err := client.Reserve(t.Context(), testReservation(s))
+			if err != nil {
+				t.Fatal(err)
+			}
+			part := testPart(0, "log")
+			if tc.operation == "finalize" {
+				if _, err := client.Append(t.Context(), u.ArtifactID, part); err != nil {
+					t.Fatal(err)
+				}
+			}
+			firstCtx, cancelFirst := context.WithCancel(t.Context())
+			go func() {
+				<-stalled
+				cancelFirst()
+			}()
+			if tc.operation == "append" {
+				_, err = client.Append(firstCtx, u.ArtifactID, part)
+			} else {
+				_, err = client.Finalize(firstCtx, u.ArtifactID, "complete", nil)
+			}
+			close(release)
+			if !errors.Is(err, ErrStorage) || !errors.Is(err, context.Canceled) {
+				t.Fatalf("first %s error = %v, want ErrStorage + Canceled", tc.operation, err)
+			}
+			if tc.operation == "append" {
+				if _, err := client.Append(t.Context(), u.ArtifactID, part); err != nil {
+					t.Fatalf("retry Append() = %v", err)
+				}
+			}
+			if _, err := client.Finalize(t.Context(), u.ArtifactID, "complete", nil); err != nil {
+				t.Fatalf("retry Finalize() = %v", err)
 			}
 		})
 	}

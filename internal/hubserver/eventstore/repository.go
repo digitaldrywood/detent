@@ -63,6 +63,15 @@ type ProgressEvidenceReader interface {
 	ProgressEvidenceSequence(context.Context, tracker.ProjectID, tracker.NativeWorkItemID) (int64, error)
 }
 
+type ScheduledImportIntent struct {
+	HasNativeEvent   bool
+	FirstImportEvent *Event
+}
+
+type ScheduledImportIntentReader interface {
+	ScheduledImportIntent(context.Context, tracker.ProjectID, tracker.NativeWorkItemID) (ScheduledImportIntent, error)
+}
+
 type HistoryReader interface {
 	PlanBlockerAnswer(context.Context, tracker.ProjectID, tracker.NativeWorkItemID, string) (Event, error)
 	HistoryEvents(context.Context, tracker.ProjectID, tracker.NativeWorkItemID, int64, int) ([]Event, error)

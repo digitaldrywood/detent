@@ -97,10 +97,18 @@ func (s MoveAnswerDeps) Check(ctx context.Context, scope hubscope.NativeScope, i
 	}
 	var attemptID string
 	var claimDisposition *string
+	var hasDecisionRequest bool
 	err := s.ReadTenant(ctx, scope.Organization, func(r tenantstore.Reader) error {
 		item, err := r.WorkItem(ctx, scope.Project, issue.WorkItemID)
 		if err != nil {
 			return err
+		}
+		if drReader, ok := r.(corestore.DecisionRequestReader); ok {
+			dr, drErr := drReader.WorkItemDecisionRequest(ctx, scope.Project, issue.WorkItemID)
+			if drErr != nil && !errors.Is(drErr, corestore.ErrNotFound) {
+				return drErr
+			}
+			hasDecisionRequest = dr != nil
 		}
 		attempt, err := r.LatestAttempt(ctx, item.ID)
 		if errors.Is(err, corestore.ErrNotFound) {
@@ -113,8 +121,8 @@ func (s MoveAnswerDeps) Check(ctx context.Context, scope hubscope.NativeScope, i
 	if err != nil {
 		return MoveAnswerAttempt{}, err
 	}
-	humanAction := false
-	if attemptID != "" {
+	humanAction := hasDecisionRequest
+	if !humanAction && attemptID != "" {
 		attempt, err := s.ReadAttempt(ctx, scope, string(issue.WorkItemID), attemptID)
 		if err != nil {
 			if errors.Is(err, corestore.ErrNotFound) || errors.Is(err, sql.ErrNoRows) || hubapi.IsNativeNotFound(err) {
@@ -503,7 +511,13 @@ func PrepareAnswerComment(ctx context.Context, scope hubscope.NativeScope, item 
 	content := eventstore.NewContent(details)
 	actor := scope.Actor()
 	body := strings.TrimSpace(request.ReasonDetail)
-	provenance := tracker.Provenance{Provider: "chat", ExternalID: conversationID + ":" + request.IdempotencyKey, AuthorID: actor.PrincipalID}
+	provider := "chat"
+	externalID := conversationID + ":" + request.IdempotencyKey
+	if conversationID == "" {
+		provider = "decision"
+		externalID = "decision:" + request.IdempotencyKey
+	}
+	provenance := tracker.Provenance{Provider: provider, ExternalID: externalID, AuthorID: actor.PrincipalID}
 	comment := tracker.NativeComment{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: item.NativeID, ID: hubapi.NewID("cmt"), Revision: 1, Sequence: item.EventSequence + 1, Body: body, Actor: actor, Provenance: &provenance, CreatedAt: now, UpdatedAt: now}
 	bodyRaw, err := json.Marshal(body)
 	if err != nil {

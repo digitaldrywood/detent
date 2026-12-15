@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/gate"
@@ -78,6 +79,9 @@ func TestFailureDecisionControlsRetryAndPublication(t *testing.T) {
 		{"prior issue verdict for rejection", "instance", RestoreFailureDecision(acceptanceRejectionError{}, tracker.FailureAttribution{Outcome: "issue", Reason: "prior verdict"}), 2},
 		{"audit publication", "instance", auditPublicationCarrier{}, 2},
 		{"implementation review provider", "instance", failedStep("validator", &NativeImplementationReviewError{Err: fmt.Errorf("run validator turn: %w", errors.New("provider startup failed"))}), 2},
+		{"artifact storage finalize", "instance", fmt.Errorf("finalize artifacts: %w", artifact.ErrStorage), 2},
+		{"artifact authorization", "instance", artifact.ErrAuthorization, 2},
+		{"step receipt storage read", "instance", failedStep("validation", artifact.ErrStorage), 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			backend := &fakeCodexClient{failureOutcome: "issue"}

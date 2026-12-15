@@ -551,7 +551,59 @@ func (w *WarmCheckout) runGitGC(ctx context.Context) {
 	}
 	gcCtx, cancel := context.WithTimeout(ctx, gitGCTimeout)
 	defer cancel()
-	if _, err := runGit(gcCtx, dir, nil, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "gc", "--prune=now"); err != nil {
+	if _, err := runGit(gcCtx, dir, gitGCEnv(dir), "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "gc", "--prune=now"); err != nil {
 		return
 	}
+}
+
+func gitGCEnv(dir string) []string {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		absDir = filepath.Clean(dir)
+	}
+	resolvedDir := absDir
+	if resolved, evalErr := filepath.EvalSymlinks(absDir); evalErr == nil {
+		resolvedDir = filepath.Clean(resolved)
+	}
+	ceilings := make([]string, 0, 2)
+	if parent := filepath.Dir(resolvedDir); parent != "" && parent != resolvedDir {
+		ceilings = append(ceilings, parent)
+	}
+	if absParent := filepath.Dir(absDir); absParent != "" && absParent != absDir && absParent != filepath.Dir(resolvedDir) {
+		ceilings = append(ceilings, absParent)
+	}
+
+	source := os.Environ()
+	env := make([]string, 0, len(source)+3)
+	for _, entry := range source {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		switch strings.ToUpper(strings.TrimSpace(key)) {
+		case "GIT_DIR",
+			"GIT_WORK_TREE",
+			"GIT_COMMON_DIR",
+			"GIT_INDEX_FILE",
+			"GIT_OBJECT_DIRECTORY",
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+			"GIT_CEILING_DIRECTORIES",
+			"GIT_NAMESPACE",
+			"GIT_SUPER_PREFIX",
+			"GIT_PREFIX",
+			"GIT_SHALLOW_FILE",
+			"GIT_GRAFT_FILE",
+			"GIT_REPLACE_REF_BASE":
+			continue
+		}
+		env = append(env, entry)
+	}
+	if len(ceilings) > 0 {
+		env = append(env, "GIT_CEILING_DIRECTORIES="+strings.Join(ceilings, string(filepath.ListSeparator)))
+	}
+	env = append(env,
+		"GIT_DIR="+filepath.Join(resolvedDir, ".git"),
+		"GIT_WORK_TREE="+resolvedDir,
+	)
+	return env
 }

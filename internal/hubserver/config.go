@@ -28,6 +28,7 @@ var (
 )
 
 type Config = hubconfig.Config
+type PlatformDefectProject = hubconfig.PlatformDefectProject
 
 func WithDeps(cfg Config, deps hubdeps.Deps) Config {
 	*cfg.Deps() = deps

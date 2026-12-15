@@ -237,8 +237,9 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 				}
 				if refusal.Kind == workspace.LandRefusalProtected && refusal.TargetBranch != "" && !target.GitHubPullRequest {
 					action := fmt.Sprintf("Branch %s in repository %s requires a delivery policy decision. Should this project use pull requests, or is direct delivery authorized for this runner?", refusal.TargetBranch, target.Repository)
+					summary := fmt.Sprintf("Landing onto protected branch %s in %s was refused; choose the delivery policy.", refusal.TargetBranch, target.Repository)
 					refused.NativeLanding.BaseRef = refusal.TargetBranch
-					refused.FinalMessage = fmt.Sprintf("%s\n\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: %q\n```", action, action)
+					refused.FinalMessage = fmt.Sprintf("%s\n\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: %q\ndecision_request:\n  summary: %q\n  question: %q\n  custom_allowed: true\n  options:\n    - label: \"Use pull requests\"\n      consequence: \"Configure pull-request delivery and return the item to Todo.\"\n      target_state: Todo\n      recommended: true\n    - label: \"Authorize direct delivery\"\n      consequence: \"Grant direct push permission for this runner and retry in Rework.\"\n      target_state: Rework\n```", action, action, summary, action)
 				}
 				return refused, nil
 			}

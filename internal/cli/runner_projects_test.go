@@ -298,7 +298,7 @@ func TestRunnerCloudProjects(t *testing.T) {
 								}
 								if providerCommand != "" {
 									report, problems := probeRunnerIsolation(t.Context(), applied)
-									if !slices.Contains(report["orders/codex"], isolation.NativeTrusted) || len(problems) != 0 {
+									if !slices.Contains(report["prj_orders/codex"], isolation.NativeTrusted) || len(problems) != 0 {
 										t.Fatalf("configured provider disappeared after preparation: report=%v problems=%+v", report, problems)
 									}
 								}
@@ -592,6 +592,11 @@ func TestRunnerProjectsKeepAssignedProjectThroughHubOutage(t *testing.T) {
 						}
 						if _, renewErr := scheduler.RenewClaim(t.Context(), "wi_example", time.Now()); renewErr != nil {
 							t.Fatalf("claim renewal after configuration read: %v", renewErr)
+						}
+						if !test.configurationCanceled {
+							if err := scheduler.Heartbeat(t.Context()); !errors.Is(err, hubclient.ErrUnavailable) {
+								t.Fatalf("heartbeat after preparation outage: %v", err)
+							}
 						}
 					}
 					if err := scheduler.ReleaseClaim(t.Context(), "wi_example", "unused claim"); err != nil {

@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/budget"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -277,6 +280,167 @@ func TestNativeReviewPublicationRetry(t *testing.T) {
 					}
 				})
 			}
+		})
+	}
+}
+
+type stepReadRetryExecution struct {
+	testExecution
+	failReads int
+	readCalls int
+	receipt   tracker.NativeStepReceipt
+}
+
+func (e *stepReadRetryExecution) RecordStep(context.Context, tracker.NativeStepReceipt) error {
+	return nil
+}
+
+func (e *stepReadRetryExecution) Step(_ context.Context, binding tracker.NativeStepReceipt) (tracker.NativeStepReceipt, error) {
+	e.readCalls++
+	if e.readCalls <= e.failReads {
+		return tracker.NativeStepReceipt{}, artifact.ErrStorage
+	}
+	if e.receipt.Matches(binding) {
+		return e.receipt, nil
+	}
+	return tracker.NativeStepReceipt{}, nil
+}
+
+type stepCommitFinalizerWorkspace struct {
+	fakeWorkspaceBackend
+	state         workspace.RecoveryState
+	finalizeCalls int
+}
+
+func (w *stepCommitFinalizerWorkspace) RecoveryState(context.Context, workspace.Info, workspace.Issue) (workspace.RecoveryState, error) {
+	return w.state, nil
+}
+
+func (w *stepCommitFinalizerWorkspace) FinalizeNativeWork(context.Context, workspace.Info, workspace.Issue, func(context.Context) error) (string, error) {
+	w.finalizeCalls++
+	return "base-rerun", nil
+}
+
+func TestFinalizeNativeCommitStepReceiptReadFailureIsInstanceRetry(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 15, 4, 0, 0, 0, time.UTC)
+	head := strings.Repeat("a", 40)
+	state := workspace.RecoveryState{
+		HeadSHA:              head,
+		WorkspaceFingerprint: strings.Repeat("c", 64),
+	}
+	for _, tc := range []struct {
+		name          string
+		failReads     int
+		wantErr       error
+		wantReadCalls int
+	}{
+		{name: "transient read recovers on in-attempt retry", failReads: 2, wantErr: nil, wantReadCalls: 3},
+		{name: "persistent read fails as instance retry without rerunning", failReads: artifactTransferMaxAttempts + 1, wantErr: artifact.ErrStorage, wantReadCalls: artifactTransferMaxAttempts},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ws := &stepCommitFinalizerWorkspace{state: state}
+				r, err := NewRunner(Dependencies{
+					Workflow:     config.Workflow{Config: config.Config{Agents: config.Agents{Routes: []config.AgentRoute{{Name: "default", Backend: "codex", Default: true}}}}},
+					Workspace:    ws,
+					AgentBackend: &fakeCodexClient{},
+					Now:          func() time.Time { return now },
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				exec := &stepReadRetryExecution{failReads: tc.failReads}
+				exec.receipt = stepBinding(exec, "commit", executionCheckpoint(&state), tracker.NativeChangeReference{})
+				exec.receipt.FinalizedBaseSHA = strings.Repeat("b", 40)
+				exec.receipt.CompletedAt = now
+				req := RunRequest{Execution: exec}
+				info := workspace.Info{Path: t.TempDir()}
+				issue := workspace.Issue{Identifier: "owner/repository#1"}
+
+				base, err := r.finalizeNativeCommit(t.Context(), req, ws, info, issue, ws)
+				if tc.wantErr != nil {
+					if !errors.Is(err, tc.wantErr) {
+						t.Fatalf("finalizeNativeCommit() error = %v, want %v", err, tc.wantErr)
+					}
+					if decision, ok := FailureDecision(err); !ok || decision.Outcome != "instance" {
+						t.Fatalf("FailureDecision(%v) = (%+v, %t), want instance", err, decision, ok)
+					}
+				} else if err != nil || base != exec.receipt.FinalizedBaseSHA {
+					t.Fatalf("finalizeNativeCommit() = (%q, %v), want (%q, nil)", base, err, exec.receipt.FinalizedBaseSHA)
+				}
+				if ws.finalizeCalls != 0 || exec.readCalls != tc.wantReadCalls {
+					t.Fatalf("finalizeCalls=%d readCalls=%d, want 0 and %d", ws.finalizeCalls, exec.readCalls, tc.wantReadCalls)
+				}
+			})
+		})
+	}
+}
+
+type retrySpooledArtifactExecution struct {
+	testExecution
+	failCount int
+	calls     int
+}
+
+func (*retrySpooledArtifactExecution) PrepareArtifacts(context.Context, string) error { return nil }
+func (*retrySpooledArtifactExecution) ArtifactLog(context.Context, string) error      { return nil }
+func (*retrySpooledArtifactExecution) SpoolArtifactLog(context.Context, string) error { return nil }
+func (e *retrySpooledArtifactExecution) FinalizeArtifacts(ctx context.Context, dir string) error {
+	return e.FinalizeArtifactsWithSpoolCount(ctx, dir, 0)
+}
+func (e *retrySpooledArtifactExecution) FinalizeArtifactsWithSpoolCount(_ context.Context, _ string, _ int) error {
+	e.calls++
+	if e.calls <= e.failCount {
+		return artifact.ErrStorage
+	}
+	return nil
+}
+
+func TestFinishExecutionRetriesArtifactFinalizationBeforeFailing(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		failCount int
+		wantErr   error
+		wantCalls int
+	}{
+		{name: "transient upload recovers on retry", failCount: 2, wantErr: nil, wantCalls: 3},
+		{name: "persistent upload fails as instance retry", failCount: artifactTransferMaxAttempts + 1, wantErr: artifact.ErrStorage, wantCalls: artifactTransferMaxAttempts},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ws := &fakeWorkspaceBackend{}
+				r, err := NewRunner(Dependencies{
+					Workflow:     config.Workflow{Config: config.Config{Agents: config.Agents{Routes: []config.AgentRoute{{Name: "default", Backend: "codex", Default: true}}}}},
+					Workspace:    ws,
+					AgentBackend: &fakeCodexClient{},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				exec := &retrySpooledArtifactExecution{failCount: tc.failCount}
+				req := RunRequest{
+					Execution:     exec,
+					artifactSpool: &sourceArtifactSpool{directory: t.TempDir(), chunks: 1},
+				}
+				err = r.finishExecution(t.Context(), req, ws, workspace.Info{Path: req.artifactSpool.directory}, workspace.Issue{Identifier: "owner/repository#1"}, false)
+				if tc.wantErr != nil {
+					if !errors.Is(err, tc.wantErr) {
+						t.Fatalf("finishExecution() error = %v, want %v", err, tc.wantErr)
+					}
+					if decision, ok := FailureDecision(err); !ok || decision.Outcome != "instance" {
+						t.Fatalf("FailureDecision(%v) = (%+v, %t), want instance", err, decision, ok)
+					}
+				} else if err != nil {
+					t.Fatalf("finishExecution() error = %v, want nil", err)
+				}
+				if exec.calls != tc.wantCalls {
+					t.Fatalf("FinalizeArtifactsWithSpoolCount calls = %d, want %d", exec.calls, tc.wantCalls)
+				}
+			})
 		})
 	}
 }

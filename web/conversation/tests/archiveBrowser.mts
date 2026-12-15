@@ -124,7 +124,6 @@ try {
       await page.getByTestId("view-conversation").click();
       await expect(page.getByTestId("user-turn")).toContainText(snapshot.messages[0].text);
       await expect(page.getByTestId("assistant-turn")).toContainText(snapshot.messages[1].text);
-      await expect(page.getByTestId("issue-activity")).toContainText(`sent the runner: ${snapshot.messages[0].text}`);
       await expect(page.getByTestId("resource-conversation")).toContainText("2 messages");
       if (storage === "archived") expect(requestedAccess).toContain(`conversation:${conversation}`);
       await page.getByRole("button", { name: "Close Conversation", exact: true }).click();
@@ -132,14 +131,15 @@ try {
         await page.keyboard.press("Escape");
         await expect(page.getByRole("dialog", { includeHidden: true })).toBeHidden();
       } else await page.getByRole("button", { name: /^Toggle right panel/, pressed: true }).first().click();
+      await page.getByRole("tab", { name: "Timeline", exact: true }).click();
       await expect(page.getByTestId("issue-activity")).toContainText(`sent the runner: ${snapshot.messages[0].text}`);
       await compare("timeline", "issue-activity");
-      await expect(page.getByRole("tab", { name: "Diagnostics", exact: true })).toBeVisible();
+      await expect(page.getByRole("tab", { name: "Evidence", exact: true })).toBeVisible();
       if (storage === "archived") {
         await page.getByRole("heading", { name: "runner: isolate cleanup process discovery", exact: true }).scrollIntoViewIfNeeded();
         await page.screenshot({ path: join(output, `archived-issue-${theme}-${width}.png`), fullPage: true, animations: "disabled" });
       }
-      await page.getByRole("tab", { name: "Diagnostics", exact: true }).click();
+      await page.getByRole("tab", { name: "Evidence", exact: true }).click();
       await expect(page.getByRole("table", { name: "Attempts", exact: true })).toBeVisible();
       await expect(page.getByText("Loading diagnostics…", { exact: true })).toHaveCount(0);
       await compare("runs", "issue-diagnostics-panel");

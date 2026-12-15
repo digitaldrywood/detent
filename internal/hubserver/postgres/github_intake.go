@@ -29,9 +29,14 @@ func (s *session) GitHubWebhook(ctx context.Context, id string) (projectstore.Gi
 	return s.readGitHubWebhook(ctx, `delivery_id=$2`, s.organization, id)
 }
 
-func (s *session) LatestGitHubWebhookReceipt(ctx context.Context) (time.Time, error) {
+func (s *session) LatestGitHubWebhookReceipt(ctx context.Context, before time.Time) (time.Time, error) {
 	var received time.Time
-	err := s.db.QueryRow(ctx, `SELECT COALESCE(last_received_at,received_at) FROM github_webhook_receipts WHERE organization_id=$1 ORDER BY COALESCE(last_received_at,received_at) DESC,delivery_id DESC LIMIT 1`, s.organization).Scan(&received)
+	var err error
+	if before.IsZero() {
+		err = s.db.QueryRow(ctx, `SELECT COALESCE(last_received_at,received_at) FROM github_webhook_receipts WHERE organization_id=$1 ORDER BY COALESCE(last_received_at,received_at) DESC,delivery_id DESC LIMIT 1`, s.organization).Scan(&received)
+	} else {
+		err = s.db.QueryRow(ctx, `SELECT CASE WHEN last_received_at IS NOT NULL AND last_received_at<=$2 THEN last_received_at ELSE received_at END AS watermark FROM github_webhook_receipts WHERE organization_id=$1 AND received_at<=$2 ORDER BY watermark DESC,delivery_id DESC LIMIT 1`, s.organization, before.UTC()).Scan(&received)
+	}
 	return received, mapError(ctx, err)
 }
 

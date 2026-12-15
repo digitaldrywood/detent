@@ -4,14 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
-	"time"
 )
 
 type Client struct {
-	Origin string
-	Token  func(context.Context) (string, error)
+	Origin    string
+	Token     func(context.Context) (string, error)
+	Transport http.RoundTripper
 }
 
 func (c *Client) request(ctx context.Context, method, path string, input, output any) error {
@@ -38,9 +39,15 @@ func (c *Client) request(ctx context.Context, method, path string, input, output
 	if input != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{
+		Transport:     c.Transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	resp, err := client.Do(req)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return errors.Join(ErrStorage, ctxErr)
+		}
 		return ErrStorage
 	}
 	defer resp.Body.Close()
@@ -59,10 +66,22 @@ func (c *Client) request(ctx context.Context, method, path string, input, output
 		return ErrStorage
 	}
 	if output == nil {
-		_, err := io.Copy(io.Discard, io.LimitReader(resp.Body, MaxManifestBytes))
-		return err
+		if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, MaxManifestBytes)); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return errors.Join(ErrStorage, ctxErr)
+			}
+			return ErrStorage
+		}
+		return nil
 	}
-	return Decode(resp.Body, output, MaxManifestBytes)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxManifestBytes+1))
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return errors.Join(ErrStorage, ctxErr)
+		}
+		return ErrStorage
+	}
+	return Decode(bytes.NewReader(body), output, MaxManifestBytes)
 }
 
 func (c *Client) Reserve(ctx context.Context, r Reservation) (Upload, error) {

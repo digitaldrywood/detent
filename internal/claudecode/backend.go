@@ -13,9 +13,8 @@ import (
 )
 
 const (
-	defaultMaxScanTokenSize    = 10 * 1024 * 1024
-	defaultStderrTailBytes     = 64 * 1024
-	defaultVerifyResumeTimeout = 15 * time.Second
+	defaultMaxScanTokenSize = 10 * 1024 * 1024
+	defaultStderrTailBytes  = 64 * 1024
 )
 
 type resumeUnavailableError struct{}
@@ -37,25 +36,39 @@ type CommandFactory func(context.Context) *exec.Cmd
 
 type CommandFactoryWithArgs func(context.Context, []string) *exec.Cmd
 
+type Profile struct {
+	ConfigDir               string
+	HomeDir                 string
+	DisableDefaultConfigDir bool
+	IgnoreAmbientConfigDir  bool
+}
+
 type Options struct {
-	IsolationPolicy        func() (isolation.Policy, error)
-	CommandFactory         CommandFactory
-	CommandFactoryWithArgs CommandFactoryWithArgs
-	PermissionMode         string
-	Effort                 string
-	AllowedTools           []string
-	DisallowedTools        []string
-	IncludePartialMessages bool
-	ExtraArgs              []string
-	TurnTimeout            time.Duration
-	StallTimeout           time.Duration
-	MaxScanTokenSize       int
-	StderrTailBytes        int
-	ConfigDir              string
-	UsageURL               string
-	HTTPClient             *http.Client
-	ReadKeychain           func(ctx context.Context, service string) ([]byte, error)
-	Now                    func() time.Time
+	IsolationPolicy         func() (isolation.Policy, error)
+	CommandFactory          CommandFactory
+	CommandFactoryWithArgs  CommandFactoryWithArgs
+	PermissionMode          string
+	Effort                  string
+	AllowedTools            []string
+	DisallowedTools         []string
+	IncludePartialMessages  bool
+	ExtraArgs               []string
+	TurnTimeout             time.Duration
+	StallTimeout            time.Duration
+	TimeoutContext          func(context.Context, time.Duration, error) (context.Context, context.CancelFunc)
+	MaxScanTokenSize        int
+	StderrTailBytes         int
+	ConfigDir               string
+	HomeDir                 string
+	DisableDefaultConfigDir bool
+	IgnoreAmbientConfigDir  bool
+	ResolveProfile          func(context.Context) Profile
+	CapacityAccount         string
+	UnknownCredentialSource bool
+	UsageURL                string
+	HTTPClient              *http.Client
+	ReadKeychain            func(ctx context.Context, service string) ([]byte, error)
+	Now                     func() time.Time
 }
 
 type AgentBackend struct {

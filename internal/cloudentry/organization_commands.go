@@ -40,7 +40,7 @@ func (s *Service) createOrganizationFor(ctx context.Context, session accountSess
 }
 
 func (s *Service) ownerOrganizationFor(ctx context.Context, session accountSession, id string) (Organization, error) {
-	organization, err := s.readyOrganization(ctx, id)
+	organization, err := s.readyOrganizationFresh(ctx, id)
 	if err != nil {
 		return Organization{}, err
 	}
@@ -87,7 +87,7 @@ func (s *Service) deleteOrganizationFor(ctx context.Context, session accountSess
 	if billingBlocksDeletion(state, s.config.Now()) {
 		return ErrNoSession
 	}
-	if _, err := s.registry.store.db.ExecContext(ctx, "UPDATE platform.organizations SET state='deleting',updated_at=$1 WHERE id=$2 AND state='ready'", formatTime(s.config.Now()), organization.ID); err != nil {
+	if _, err := s.registry.store.db.ExecOrganizationMutation(ctx, organization.ID, "UPDATE platform.organizations SET state='deleting',updated_at=$1 WHERE id=$2 AND state='ready'", formatTime(s.config.Now()), organization.ID); err != nil {
 		return err
 	}
 	detached, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)

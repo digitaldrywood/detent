@@ -22,6 +22,7 @@ const (
 
 type Options struct {
 	BackendID       string
+	CapacityProfile string
 	CommandFactory  func(context.Context, []string) *exec.Cmd
 	IsolationPolicy func() (isolation.Policy, error)
 	Home            string

@@ -413,10 +413,12 @@ func (s *session) Claim(ctx context.Context, request leasestore.Claim) (leasesto
 				return leasestore.Lease{}, tracker.ErrLeaseConflict
 			}
 			if request.LandingCapacity > 0 && (current.LandingCapacity == 0 || request.LandingCapacity < current.LandingCapacity) {
+				prevLanding := current.LandingCapacity
 				current, err = s.queries.UpdateLeaseLandingCapacity(ctx, pgquery.UpdateLeaseLandingCapacityParams{OrganizationID: s.organization, LeaseID: current.LeaseID, FencingToken: current.FencingToken, LandingCapacity: request.LandingCapacity})
 				if err != nil {
 					return leasestore.Lease{}, mapError(ctx, err)
 				}
+				s.activeRunnerChangeTracker().MarkLeaseLandingCapacity(ctx, s.transactionHandle(), prevLanding, current.LandingCapacity, current.LeaseID, current.RunnerID, request.RunnerID)
 			}
 			return leasestore.Lease(current), nil
 		}
@@ -425,7 +427,9 @@ func (s *session) Claim(ctx context.Context, request leasestore.Claim) (leasesto
 	if issue.Archived || issue.Revision != request.ExpectedRevision {
 		return leasestore.Lease{}, corestore.ErrRevisionConflict
 	}
+	expiredSameRunner := false
 	if found {
+		expiredSameRunner = request.RunnerID != "" && current.RunnerID != nil && *current.RunnerID == request.RunnerID
 		if _, err := s.expire(ctx, current, now, request.PreviousAttemptCancellation); err != nil {
 			return leasestore.Lease{}, err
 		}
@@ -449,6 +453,9 @@ func (s *session) Claim(ctx context.Context, request leasestore.Claim) (leasesto
 	})
 	if err != nil {
 		return leasestore.Lease{}, mapError(ctx, err)
+	}
+	if err := s.activeRunnerChangeTracker().MarkClaimedLease(ctx, s.transactionHandle(), row.LeaseID, request.RunnerID, now, expiredSameRunner); err != nil {
+		return leasestore.Lease{}, err
 	}
 	return leasestore.Lease{
 		OrganizationID: row.OrganizationID, LeaseID: row.LeaseID, FencingToken: row.FencingToken,
@@ -574,6 +581,18 @@ func (s *session) mutateLease(ctx context.Context, fence leasestore.Fence, opera
 	if !row.Applied {
 		return leasestore.Lease{}, tracker.ErrStaleFencingToken
 	}
+	if operation == "release" || operation == "expire" {
+		retiredAt := time.Now().UTC()
+		if row.ReleasedAt != nil && !row.ReleasedAt.IsZero() {
+			retiredAt = row.ReleasedAt.UTC()
+		} else if clock != nil && !clock.IsZero() {
+			retiredAt = clock.UTC()
+		}
+		if err := s.RetireProviderOutageProbesByLease(ctx, fence.LeaseID, fence.FencingToken, retiredAt); err != nil {
+			return leasestore.Lease{}, err
+		}
+	}
+	s.activeRunnerChangeTracker().MarkMutatedLease(ctx, s.transactionHandle(), operation, row.LeaseID, row.RunnerID, row.WasExpired, row.PrevLandingCapacity, row.LandingCapacity)
 	return leasestore.Lease{
 		OrganizationID: row.OrganizationID, LeaseID: row.LeaseID, FencingToken: row.FencingToken,
 		IssueID: row.IssueID, MachineID: row.MachineID, SessionID: row.SessionID,
@@ -593,6 +612,9 @@ func (s *session) expire(ctx context.Context, row pgquery.Lease, now time.Time, 
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return leasestore.Lease{}, corestore.ErrSerializationFailure
+	}
+	if err == nil {
+		s.activeRunnerChangeTracker().MarkExpiredLease(ctx, s.transactionHandle(), row.LeaseID, row.RunnerID)
 	}
 	return leasestore.Lease(row), mapError(ctx, err)
 }
@@ -665,7 +687,7 @@ func (s *session) LeaseMutationReservation(ctx context.Context, id tracker.Lease
 		return claimstore.ProviderReservation{}, corestore.ErrNotFound
 	}
 	h := rows[0].ProviderReservation
-	report := providercapacity.Report{Provider: h.Provider, Backend: h.Backend, AccountAlias: h.AccountAlias, AccountLabel: h.AccountLabel, SharedAccountAlias: h.SharedAccountAlias, Billing: h.Billing, MaxConcurrent: int(h.MaxConcurrent), Availability: h.Availability, ObservedAt: h.ObservedAt, Models: []string{}, ModelDetails: []providercapacity.ModelDetail{}, UsageWindows: []providercapacity.UsageWindow{}}
+	report := providercapacity.Report{Provider: h.Provider, Backend: h.Backend, AccountAlias: h.AccountAlias, AccountLabel: h.AccountLabel, AccountState: h.AccountState, SharedAccountAlias: h.SharedAccountAlias, Billing: h.Billing, MaxConcurrent: int(h.MaxConcurrent), Availability: h.Availability, ObservedAt: h.ObservedAt, Models: []string{}, ModelDetails: []providercapacity.ModelDetail{}, UsageWindows: []providercapacity.UsageWindow{}}
 	if h.ResetAt != nil {
 		report.ResetAt = *h.ResetAt
 	}

@@ -231,13 +231,26 @@ func (s *Service) platformHealthJSON(c echo.Context) error {
 		return err
 	}
 	ctx := c.Request().Context()
-	organizations, err := s.registry.List(ctx)
+	var hubs []platformTenantHealth
+	var err error
+	if host := s.sharedHub; host != nil {
+		err = s.registry.store.db.PingContext(ctx)
+		if err == nil {
+			_, healthErr := host.runtime.Health(ctx)
+			hubs = []platformTenantHealth{{ID: "shared", Name: "Shared Hub", Running: healthErr == nil}}
+		}
+	} else {
+		var organizations []Organization
+		organizations, err = s.registry.List(ctx)
+		if err == nil {
+			hubs = s.tenantHealth(ctx, organizations)
+		}
+	}
 	registry := map[string]any{"ok": err == nil}
 	result := map[string]any{"registry": registry}
 	if err != nil {
 		return c.JSON(http.StatusOK, result)
 	}
-	hubs := s.tenantHealth(ctx, organizations)
 	running := 0
 	for _, hub := range hubs {
 		if hub.Running {
@@ -252,9 +265,13 @@ func (s *Service) platformHealthJSON(c echo.Context) error {
 			registry["ok"] = false
 			return c.JSON(http.StatusOK, result)
 		}
-		admission := platformAdmission{Tenants: holding, MaxTenants: allocation.MaxTenants, Allocating: allocating, MaxConcurrent: allocation.MaxConcurrent,
+		admission := platformAdmission{Tenants: holding, Allocating: allocating, MaxConcurrent: allocation.MaxConcurrent,
 			MinFreeDiskBytes: allocation.MinFreeDiskBytes, MinAvailableMemoryBytes: allocation.MinAvailableMemoryBytes}
-		admission.FreeDiskBytes, admission.DiskMeasured = freeDiskBytes(allocation.TenantRoot)
+		root := allocation.TenantRoot
+		if root == "" {
+			root = s.config.StateDir
+		}
+		admission.FreeDiskBytes, admission.DiskMeasured = freeDiskBytes(root)
 		admission.AvailableMemoryBytes, admission.MemoryMeasured = availableMemoryBytes()
 		result["admission"] = admission
 	}

@@ -16,16 +16,25 @@ import (
 
 func (s *Service) gitHubWebhookIntegration(scope hubscope.NativeScope) githubwebhook.Integration {
 	return githubwebhook.Integration{Scope: s.authorization().Scope(scope), Repository: scope.IntegrationRepository,
-		Import: func(ctx context.Context, repository, key string, preview tracker.GitHubIssuePreview, snapshot tracker.GitHubIssueSnapshot) error {
+		Import: func(ctx context.Context, repository, key, eventAction, scheduledOriginBody string, preview tracker.GitHubIssuePreview, snapshot tracker.GitHubIssueSnapshot) error {
 			scope := scope
 			scope.IntegrationRepository = repository
+			if eventAction != "issues.opened" {
+				_, err := s.githubImportService().ImportUnadmittedSnapshotRecord(ctx, scope, key, scheduledOriginBody, preview, snapshot, "Triage", nil)
+				return err
+			}
 			_, err := s.githubImportService().ImportSnapshotRecord(ctx, scope, key, preview, snapshot, "Triage", nil)
 			return err
 		},
-		Apply: func(ctx context.Context, repository string, item tracker.NativeWorkItemID, key string, snapshot tracker.GitHubIssueSnapshot) error {
+		Apply: func(ctx context.Context, repository string, item tracker.NativeWorkItemID, key, eventAction string, snapshot tracker.GitHubIssueSnapshot) error {
 			scope := scope
 			scope.IntegrationRepository = repository
-			scope.ScheduledRepair = s.ObserveImportedScheduledRepair(ctx, scope, snapshot)
+			switch eventAction {
+			case "issues.labeled":
+				scope.ScheduledRepair = s.observeImportedScheduledRepair(ctx, scope, snapshot, true)
+			case "issues.opened":
+				scope.ScheduledRepair = s.observeImportedScheduledRepair(ctx, scope, snapshot, false)
+			}
 			_, err := s.ApplyLinkedIssueRecord(ctx, scope, item, "github.webhook", tracker.GitHubIntake{Mutation: tracker.Mutation{IdempotencyKey: key}, Snapshot: snapshot})
 			return err
 		},

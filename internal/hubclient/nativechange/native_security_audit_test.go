@@ -172,7 +172,9 @@ func TestNativeSecurityAuditRetainsProviderReservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.scheduler, err = newTestScheduler(client, SchedulerConfig{OrganizationID: h.organization, NativeProjects: map[string]tracker.ProjectID{"local": h.project}, Machine: machine, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, ProviderReports: func() ([]providercapacity.Report, error) { return []providercapacity.Report{report}, nil }})
+	h.scheduler, err = newTestScheduler(client, SchedulerConfig{OrganizationID: h.organization, NativeProjects: map[string]tracker.ProjectID{"local": h.project}, Machine: machine, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, ProviderReports: func(context.Context) ([]providercapacity.Report, error) {
+		return []providercapacity.Report{report}, nil
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}

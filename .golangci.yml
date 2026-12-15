@@ -122,6 +122,12 @@ linters:
         linters:
           - gosec
         text: "G117|G204|G702"
+      # runVersionCommand executes a LookPath-resolved binary for a validated bare tool
+      # name directly without a shell, using only fixed version flags and a bounded timeout.
+      - path: ^internal/requirements/evaluate\.go$
+        linters:
+          - gosec
+        text: "G204"
 
 issues:
   max-issues-per-linter: 0

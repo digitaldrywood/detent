@@ -2,6 +2,8 @@ package claudecode
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -12,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 )
 
@@ -22,8 +26,11 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 	expiredAt := now.Add(-time.Minute).UnixMilli()
 	validExpiry := now.Add(time.Hour).UnixMilli()
 
-	authStatusCmd := func(stdout string) CommandFactoryWithArgs {
+	authStatusCmd := func(stdout string, fail bool) CommandFactoryWithArgs {
 		return func(ctx context.Context, _ []string) *exec.Cmd {
+			if fail {
+				return exec.CommandContext(ctx, "sh", "-c", "exit 1")
+			}
 			return exec.CommandContext(ctx, "sh", "-c", "printf '%s' \"$1\"", "sh", stdout)
 		}
 	}
@@ -31,16 +38,23 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 	tests := []struct {
 		name           string
 		authStatusJSON string
+		missingCLI     bool
+		authStatusFail bool
 		credsJSON      string
 		useKeychain    bool
+		useHomeDir     bool
 		usageStatus    int
 		usageBody      string
 		wantBilling    string
 		wantAccount    string
+		wantState      string
+		wantKnown      bool
 		want5h         *float64
 		wantWeekly     *float64
 		wantAvailable  bool
 		wantAPICalled  bool
+		wantErr        bool
+		wantErrClass   string
 	}{
 		{
 			name:           "file credentials return five_hour and weekly usage with account label",
@@ -70,15 +84,38 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 			wantAPICalled:  true,
 		},
 		{
-			name:           "expired oauth token preserves account info without calling usage endpoint",
+			name:           "home override uses literal default keychain service when file absent",
+			authStatusJSON: `{"loggedIn":true,"authMethod":"claude.ai","email":"home-keychain@example.com"}`,
+			credsJSON:      `{"claudeAiOauth":{"accessToken":"tok-home-kc","expiresAt":` + jsonInt(validExpiry) + `}}`,
+			useKeychain:    true,
+			useHomeDir:     true,
+			usageStatus:    http.StatusOK,
+			usageBody:      `{"five_hour":{"utilization":25,"resets_at":"` + reset5h + `"},"seven_day":{"utilization":55,"resets_at":"` + reset7d + `"}}`,
+			wantBilling:    "subscription",
+			wantAccount:    "home-keychain@example.com",
+			want5h:         floatPtr(25),
+			wantWeekly:     floatPtr(55),
+			wantAvailable:  true,
+			wantAPICalled:  true,
+		},
+		{
+			name:           "expired oauth token returns error without calling usage endpoint",
 			authStatusJSON: `{"loggedIn":true,"authMethod":"claude.ai","email":"expired@example.com"}`,
 			credsJSON:      `{"claudeAiOauth":{"accessToken":"tok-old","expiresAt":` + jsonInt(expiredAt) + `}}`,
 			usageStatus:    http.StatusOK,
 			usageBody:      `{}`,
-			wantBilling:    "subscription",
-			wantAccount:    "expired@example.com",
-			wantAvailable:  true,
 			wantAPICalled:  false,
+			wantErr:        true,
+			wantErrClass:   "provider_error",
+		},
+		{
+			name:           "keychain read failure propagates error and preserves prior exhausted observation",
+			authStatusJSON: `{"loggedIn":true,"authMethod":"claude.ai","email":"user@example.com"}`,
+			usageStatus:    http.StatusOK,
+			usageBody:      `{}`,
+			wantAPICalled:  false,
+			wantErr:        true,
+			wantErrClass:   "provider_error",
 		},
 		{
 			name:           "api_key billing skips oauth usage call",
@@ -92,15 +129,39 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 			wantAPICalled:  false,
 		},
 		{
-			name:           "usage endpoint failure preserves account label and billing",
+			name:           "usage endpoint failure propagates classified error and preserves prior observation",
 			authStatusJSON: `{"loggedIn":true,"authMethod":"claude.ai","email":"user@example.com"}`,
 			credsJSON:      `{"claudeAiOauth":{"accessToken":"tok-file","expiresAt":` + jsonInt(validExpiry) + `}}`,
 			usageStatus:    http.StatusTooManyRequests,
 			usageBody:      `{"error":"rate limited"}`,
+			wantAPICalled:  true,
+			wantErr:        true,
+			wantErrClass:   "provider_error",
+		},
+		{
+			name:           "failed auth status with fresh oauth usage marks identity unknown",
+			authStatusFail: true,
+			credsJSON:      `{"claudeAiOauth":{"accessToken":"tok-file","expiresAt":` + jsonInt(validExpiry) + `}}`,
+			usageStatus:    http.StatusOK,
+			usageBody:      `{"five_hour":{"utilization":73.5,"resets_at":"` + reset5h + `"},"seven_day":{"utilization":81,"resets_at":"` + reset7d + `"}}`,
 			wantBilling:    "subscription",
-			wantAccount:    "user@example.com",
+			wantAccount:    "",
+			wantState:      "unknown",
+			wantKnown:      false,
+			want5h:         floatPtr(73.5),
+			wantWeekly:     floatPtr(81),
 			wantAvailable:  true,
 			wantAPICalled:  true,
+		},
+		{
+			name:          "missing claude cli with valid saved token fails without calling usage endpoint",
+			missingCLI:    true,
+			credsJSON:     `{"claudeAiOauth":{"accessToken":"tok-file","expiresAt":` + jsonInt(validExpiry) + `}}`,
+			usageStatus:   http.StatusOK,
+			usageBody:     `{"five_hour":{"utilization":12.5,"resets_at":"` + reset5h + `"}}`,
+			wantAPICalled: false,
+			wantErr:       true,
+			wantErrClass:  "cli_not_found",
 		},
 	}
 
@@ -118,9 +179,22 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 			defer server.Close()
 
 			configDir := t.TempDir()
-			var readKeychain func(context.Context, string) ([]byte, error)
+			var (
+				optConfigDir string
+				optHomeDir   string
+				readKeychain func(context.Context, string) ([]byte, error)
+			)
+			if tt.useHomeDir {
+				optHomeDir = configDir
+			} else {
+				optConfigDir = configDir
+			}
 			if tt.useKeychain {
-				wantService := claudeKeychainServiceName(configDir, true)
+				wantService := "Claude Code-credentials"
+				if !tt.useHomeDir {
+					sum := sha256.Sum256([]byte(configDir))
+					wantService = "Claude Code-credentials-" + hex.EncodeToString(sum[:])[:8]
+				}
 				readKeychain = func(_ context.Context, service string) ([]byte, error) {
 					if service != wantService {
 						return nil, errors.New("unexpected keychain service")
@@ -134,14 +208,28 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 				readKeychain = func(context.Context, string) ([]byte, error) {
 					return nil, errors.New("keychain should not be called")
 				}
+			} else {
+				readKeychain = func(context.Context, string) ([]byte, error) {
+					return nil, errors.New("keychain read failed")
+				}
 			}
 
 			client := &http.Client{Transport: &http.Transport{}}
 			t.Cleanup(client.CloseIdleConnections)
 
+			cmdFactory := authStatusCmd(tt.authStatusJSON, tt.authStatusFail)
+			if tt.missingCLI {
+				missingPath := filepath.Join(t.TempDir(), "missing-claude")
+				cmdFactory = func(ctx context.Context, args []string) *exec.Cmd {
+					return exec.CommandContext(ctx, missingPath, args...)
+				}
+			}
+
 			backend, err := NewAgentBackend(Options{
-				CommandFactoryWithArgs: authStatusCmd(tt.authStatusJSON),
-				ConfigDir:              configDir,
+				CommandFactoryWithArgs: cmdFactory,
+				ConfigDir:              optConfigDir,
+				HomeDir:                optHomeDir,
+				IgnoreAmbientConfigDir: tt.useHomeDir,
 				UsageURL:               server.URL,
 				HTTPClient:             client,
 				ReadKeychain:           readKeychain,
@@ -152,6 +240,54 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 			}
 
 			obs, err := backend.ReadCapacity(t.Context())
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("ReadCapacity() error = nil, want %q", tt.wantErrClass)
+				}
+				if gotClass := runner.SafeProviderErrorClass(err); gotClass != tt.wantErrClass {
+					t.Fatalf("SafeProviderErrorClass(%v) = %q, want %q", err, gotClass, tt.wantErrClass)
+				}
+				if apiCalled != tt.wantAPICalled {
+					t.Fatalf("apiCalled = %v, want %v", apiCalled, tt.wantAPICalled)
+				}
+				if tt.usageStatus == http.StatusTooManyRequests || (tt.credsJSON == "" && !tt.missingCLI) {
+					if obs.AccountLabel != "user@example.com" || obs.AccountState != "signed_in" || !obs.AccountKnown || obs.Billing != "subscription" {
+						t.Fatalf("ReadCapacity() discarded auth status on usage failure: %+v", obs)
+					}
+					usage := &runner.ProviderUsage{}
+					priorAt := now.Add(-15 * time.Minute)
+					priorReset := now.Add(2 * time.Hour)
+					exhaustedPct := 100.0
+					usage.ObserveAccount("claude", "acct-claude", "user@example.com")
+					usage.ObserveBilling("claude", "subscription")
+					usage.Observe("claude", &telemetry.RateLimits{
+						Primary: &telemetry.RateLimitBucket{
+							WindowKind:  "five_hour",
+							PercentUsed: &exhaustedPct,
+							Status:      telemetry.RateLimitStatusExhausted,
+							ObservedAt:  &priorAt,
+							ResetAt:     &priorReset,
+						},
+					})
+					if pollErr := usage.PollProvider(t.Context(), config.AgentBackend{ID: "claude", Kind: config.AgentBackendClaudeCode}, backend, now); pollErr == nil {
+						t.Fatalf("PollProvider() = nil, want %q error", tt.wantErrClass)
+					}
+					snap := usage.Snapshot("claude")
+					if snap.Availability != "exhausted" || !snap.ResetAt.Equal(priorReset) || !snap.StatusObservedAt.Equal(priorAt) || len(snap.Windows) != 1 || snap.Windows[0].PercentUsed == nil || *snap.Windows[0].PercentUsed != 100 {
+						t.Fatalf("prior exhausted observation not preserved after failure: %+v", snap)
+					}
+					switchedUsage := &runner.ProviderUsage{}
+					switchedUsage.ObserveAccount("claude", "acct-old", "old@example.com")
+					if pollErr := switchedUsage.PollProvider(t.Context(), config.AgentBackend{ID: "claude", Kind: config.AgentBackendClaudeCode}, backend, now); pollErr == nil {
+						t.Fatalf("PollProvider() after account switch = nil, want %q error", tt.wantErrClass)
+					}
+					switchedSnap := switchedUsage.Snapshot("claude")
+					if switchedSnap.AccountLabel != "user@example.com" || switchedSnap.AccountState != "signed_in" {
+						t.Fatalf("account switch not recorded when OAuth credentials missing/failed: %+v", switchedSnap)
+					}
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("ReadCapacity() error = %v", err)
 			}
@@ -171,6 +307,9 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 			}
 			if obs.AccountLabel != tt.wantAccount {
 				t.Fatalf("AccountLabel = %q, want %q", obs.AccountLabel, tt.wantAccount)
+			}
+			if tt.wantState != "" && (obs.AccountState != tt.wantState || obs.AccountKnown != tt.wantKnown) {
+				t.Fatalf("AccountState/AccountKnown = (%q, %v), want (%q, %v)", obs.AccountState, obs.AccountKnown, tt.wantState, tt.wantKnown)
 			}
 			if obs.Status.Available != tt.wantAvailable {
 				t.Fatalf("Status.Available = %v, want %v", obs.Status.Available, tt.wantAvailable)

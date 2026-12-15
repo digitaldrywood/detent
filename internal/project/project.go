@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/toolcache"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 var (
@@ -387,6 +389,16 @@ func (p *Project) RunnerProblems() []runnerauth.Problem {
 	p.mu.Lock()
 	value := p.runner
 	p.mu.Unlock()
+	if committed, ok := value.(interface {
+		CommitReport() workspace.CommitReport
+		ReloadCommitPolicyIfIdle(context.Context) (workspace.CommitReport, bool, error)
+	}); ok && committed.CommitReport().Signing == "unsigned" {
+		reloadCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if _, _, err := committed.ReloadCommitPolicyIfIdle(reloadCtx); err != nil && p.logger != nil {
+			p.logger.Warn("reload commit policy while idle", "project_id", p.id, "error", err)
+		}
+		cancel()
+	}
 	if reporter, ok := value.(interface{ Problems() []runnerauth.Problem }); ok {
 		return reporter.Problems()
 	}
@@ -1518,10 +1530,22 @@ func workflowConfigWithProjectPaths(project globalconfig.Project, workflow workf
 		return workflow
 	}
 
-	workflow.Workspace.Root = projectRelativePath(workdir, workflow.Workspace.Root)
-	workflow.Workspace.SourceRoot = projectRelativePath(workdir, workflow.Workspace.SourceRoot)
-	if workflow.Workspace.Kind == workflowconfig.WorkspaceLocalGit && workflow.Workspace.SourceRoot == "" {
-		workflow.Workspace.SourceRoot = workdir
+	if managedRoot := strings.TrimSpace(project.ManagedWorkspaceRoot); managedRoot != "" && PathWithinBase(managedRoot, workdir) {
+		if root, sourceRoot, err := ResolveManagedWorkspacePaths(
+			workflow.Workspace.Root,
+			workflow.Workspace.SourceRoot,
+			workdir,
+			managedRoot,
+		); err == nil {
+			workflow.Workspace.Root = root
+			workflow.Workspace.SourceRoot = sourceRoot
+		}
+	} else {
+		workflow.Workspace.Root = projectRelativePath(workdir, workflow.Workspace.Root)
+		workflow.Workspace.SourceRoot = projectRelativePath(workdir, workflow.Workspace.SourceRoot)
+		if workflow.Workspace.Kind == workflowconfig.WorkspaceLocalGit && workflow.Workspace.SourceRoot == "" {
+			workflow.Workspace.SourceRoot = workdir
+		}
 	}
 	if workflow.Workspace.Kind == workflowconfig.WorkspaceFilesystem {
 		workflow.Workspace.OutputRoot = projectRelativePath(workdir, workflow.Workspace.OutputRoot)
@@ -1533,6 +1557,78 @@ func workflowConfigWithProjectPaths(project globalconfig.Project, workflow workf
 		workflow.Agent.Knowledge = knowledgeWithProjectRelativePaths(workdir, workflow.Agent.Knowledge)
 	}
 	return workflow
+}
+
+func ResolveManagedWorkspacePaths(root, sourceRoot, workdir, managedWorkspaceRoot string) (string, string, error) {
+	root = strings.TrimSpace(root)
+	sourceRoot = strings.TrimSpace(sourceRoot)
+	workdir = strings.TrimSpace(workdir)
+	managedWorkspaceRoot = strings.TrimSpace(managedWorkspaceRoot)
+	if managedWorkspaceRoot == "" || workdir == "" || !PathWithinBase(managedWorkspaceRoot, workdir) {
+		return root, sourceRoot, nil
+	}
+	defaultRoot := filepath.Join(workdir, ".detent", "workspaces")
+	root = resolveManagedWorkspacePath(workdir, root, defaultRoot)
+	if !PathWithinBase(workdir, root) {
+		return "", "", fmt.Errorf("%w: managed workspace root %q escapes project checkout %q", ErrProjectDefinition, root, workdir)
+	}
+	sourceRoot = resolveManagedWorkspacePath(workdir, sourceRoot, workdir)
+	if !PathWithinBase(workdir, sourceRoot) {
+		return "", "", fmt.Errorf("%w: managed workspace source root %q escapes project checkout %q", ErrProjectDefinition, sourceRoot, workdir)
+	}
+	return root, sourceRoot, nil
+}
+
+func resolveManagedWorkspacePath(workdir, configured, fallback string) string {
+	configured = strings.TrimSpace(configured)
+	if configured == "" || configured == "~" || strings.HasPrefix(configured, "~/") || strings.HasPrefix(configured, "~\\") {
+		return fallback
+	}
+	candidate := configured
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(workdir, candidate)
+	}
+	candidate = filepath.Clean(candidate)
+	if !PathWithinBase(workdir, candidate) {
+		return fallback
+	}
+	return candidate
+}
+
+func PathWithinBase(base, target string) bool {
+	base = strings.TrimSpace(base)
+	target = strings.TrimSpace(target)
+	if base == "" || target == "" {
+		return false
+	}
+	canonicalBase := canonicalPathOrAncestor(base)
+	canonicalTarget := canonicalPathOrAncestor(target)
+	rel, err := filepath.Rel(canonicalBase, canonicalTarget)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel))
+}
+
+func canonicalPathOrAncestor(path string) string {
+	clean := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return resolved
+	}
+	var suffix []string
+	current := clean
+	for {
+		parent := filepath.Dir(current)
+		if parent == current {
+			return clean
+		}
+		suffix = append(suffix, filepath.Base(current))
+		current = parent
+		if resolved, err := filepath.EvalSymlinks(current); err == nil {
+			slices.Reverse(suffix)
+			return filepath.Join(append([]string{resolved}, suffix...)...)
+		}
+	}
 }
 
 func knowledgeWithProjectRelativePaths(base string, cfg workflowconfig.Knowledge) workflowconfig.Knowledge {

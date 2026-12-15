@@ -23,6 +23,8 @@ func contentFailure(request ContentRequest, started time.Time, message string, e
 		reason, code = artifact.ErrIntegrity, artifact.ErrIntegrity.Error()
 	case errors.Is(err, artifact.ErrMissing):
 		reason, code = artifact.ErrMissing, artifact.ErrMissing.Error()
+	case errors.Is(err, artifact.ErrWriteRejected):
+		reason, code = artifact.ErrWriteRejected, artifact.ErrWriteRejected.Error()
 	}
 	bytesRead := int64(-1)
 	var readErr *attachment.ArchiveReadError
@@ -44,6 +46,9 @@ func contentClientError(err error) error {
 	var remote rpc.ServerError
 	if !errors.As(err, &remote) {
 		return err
+	}
+	if string(remote) == artifact.ErrWriteRejected.Error() {
+		return errors.Join(artifact.ErrStorage, artifact.ErrWriteRejected)
 	}
 	for _, reason := range []error{context.Canceled, context.DeadlineExceeded, artifact.ErrStorage, artifact.ErrIntegrity, artifact.ErrMissing} {
 		if string(remote) == reason.Error() {

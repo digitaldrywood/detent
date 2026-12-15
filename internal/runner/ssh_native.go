@@ -278,6 +278,9 @@ func (e *sshNativeExecution) AgentTools() ([]AgentTool, AgentToolHandler) {
 	return e.tools, func(ctx context.Context, call AgentToolCall) (AgentToolResult, error) {
 		var result AgentToolResult
 		err := e.peer.Call(ctx, "execution.tools", &result, call)
+		if err != nil && result.Content == "" {
+			result.Content = err.Error()
+		}
 		return result, err
 	}
 }

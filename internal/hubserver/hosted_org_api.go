@@ -115,6 +115,7 @@ func (s *Service) registerWorkViewRoutes(e *echo.Echo) {
 	e.PUT(hostedOrganizationBase+"/work-views/:view", s.savedWorkViews, session)
 	e.DELETE(hostedOrganizationBase+"/work-views/:view", s.savedWorkViews, session)
 	e.PUT(hostedOrganizationBase+"/work-views/:view/favorite", s.savedWorkViews, session)
+	s.registerTriageRoutes(e, session)
 }
 
 func (s *Service) hostedAdministrationSession(next echo.HandlerFunc) echo.HandlerFunc {

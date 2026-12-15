@@ -34,6 +34,12 @@ func ApplyProblemView(r *runnerauth.Runner, spriteName string, now time.Time) {
 			return p.IsLLMProviderProblem()
 		})
 	}
+	if spriteName != "" {
+		reported := r.Problems
+		r.Problems = slices.DeleteFunc(slices.Clone(reported), func(p runnerauth.Problem) bool {
+			return p.IsProviderSignInFailure() && runnerauth.BackendExecutableMissing(reported, p.ProjectID, p.Subject)
+		})
+	}
 	if spriteName != "" && r.IsolationTier == isolation.Sandbox {
 		for index := range r.Problems {
 			if r.Problems[index].Code == "tier_unavailable" {
@@ -83,8 +89,10 @@ func providerSignInProblems(previous []runnerauth.Problem, project tracker.Proje
 			case "claude_code":
 				problem.FixCommand = "claude auth login"
 			case "antigravity":
-				problem.FixCommand = "agy"
-				problem.FixHint = "Run agy once and sign in (with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=<options.home> agy if options.home is configured)."
+				problem.FixCommand = runnerauth.AntigravityLoginCommand(result.Home)
+				if result.Home == "" {
+					problem.FixHint = "Run agy once and sign in (with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=<options.home> agy if options.home is configured)."
+				}
 			}
 			problems = append(problems, problem)
 		}

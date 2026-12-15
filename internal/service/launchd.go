@@ -151,15 +151,24 @@ func launchdPlist(cfg Config) string {
 		lines = append(lines, `    <string>`+escape(argument)+`</string>`)
 	}
 	lines = append(lines, `  </array>`)
-	if workingDirectory := strings.TrimSpace(cfg.HomeDir); workingDirectory != "" {
+	homeDir := strings.TrimSpace(cfg.HomeDir)
+	if homeDir != "" {
 		lines = append(lines,
 			`  <key>WorkingDirectory</key>`,
-			`  <string>`+escape(workingDirectory)+`</string>`,
+			`  <string>`+escape(homeDir)+`</string>`,
 		)
 	}
 	lines = append(lines,
 		`  <key>EnvironmentVariables</key>`,
 		`  <dict>`,
+	)
+	if homeDir != "" {
+		lines = append(lines,
+			`    <key>HOME</key>`,
+			`    <string>`+escape(homeDir)+`</string>`,
+		)
+	}
+	lines = append(lines,
 		`    <key>PATH</key>`,
 		`    <string>`+escape(cfg.Path)+`</string>`,
 		`    <key>`+ManagerEnvironment+`</key>`,

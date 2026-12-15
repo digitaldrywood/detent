@@ -19,6 +19,7 @@ import (
 
 type nativeBehavior struct {
 	Review                     Review
+	Requirements               Requirements `json:",omitzero"`
 	Runners                    Runners
 	Workpad                    Workpad
 	Deliverable                Deliverable
@@ -53,7 +54,7 @@ type nativeBehavior struct {
 func nativeProjectBehavior(cfg Config) nativeBehavior {
 	cfg = normalizePolicyConfig(cfg)
 	behavior := nativeBehavior{
-		Review: cfg.Review, Runners: cfg.Runners, Workpad: cfg.Workpad,
+		Review: cfg.Review, Requirements: cfg.Requirements.Normalized(), Runners: cfg.Runners, Workpad: cfg.Workpad,
 		Deliverable: cfg.Deliverable, Dependencies: cfg.Dependencies,
 		Agent: cfg.Agent, Gate: cfg.Gate, Plan: cfg.Plan, Budget: cfg.Budget,
 		Release: cfg.Release, Retro: cfg.historicalRetro, Operator: cfg.Operator, BacklogAdmission: cfg.BacklogAdmission,
@@ -157,7 +158,7 @@ func sanitizeNativeKnowledgeSources(sources []KnowledgeSource) []KnowledgeSource
 }
 
 func (b nativeBehavior) apply(local Config) Config {
-	local.Review, local.Runners, local.Workpad = b.Review, b.Runners, b.Workpad
+	local.Review, local.Requirements, local.Runners, local.Workpad = b.Review, b.Requirements, b.Runners, b.Workpad
 	outputRoot, reviewURL := local.Deliverable.OutputRoot, local.Deliverable.ReviewURL
 	local.Deliverable = b.Deliverable
 	local.Deliverable.OutputRoot, local.Deliverable.ReviewURL = outputRoot, reviewURL

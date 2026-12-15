@@ -29,15 +29,16 @@ import (
 )
 
 const (
-	runnerSetupOutputLimit       = 1500
-	runnerSetupPEMMarkerOverlap  = 96
-	runnerSetupCleanupTimeout    = 15 * time.Second
-	runnerSetupMaxSymlinkHops    = 40
-	runnerSetupSecretKeyName     = `(?:[a-z0-9_]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|[a-z0-9_]+[_-]pwd[a-z0-9_]*|\b(?:[a-z0-9_]*_)?pass\b|\b[a-z0-9_]*(?:ssh|pg|db|sql|mysql|ftp|smtp|imap|pop|ldap|redis|mongo|git|sudo|key|store|trust|user|root|admin|proxy|auth|vault|basic|http|https|registry|npm|pypi|docker|maven|gradle)pass[a-z0-9_]*|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
-	runnerSetupAuthScalarKeyName = `\bauth\b`
-	runnerSetupSecretHeaderName  = `(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*|[a-z0-9_-]+[_-]pwd[a-z0-9_-]*|\b(?:[a-z0-9_-]*[_-])?pass\b|\b[a-z0-9_-]*(?:ssh|pg|db|sql|mysql|ftp|smtp|imap|pop|ldap|redis|mongo|git|sudo|key|store|trust|user|root|admin|proxy|auth|vault|basic|http|https|registry|npm|pypi|docker|maven|gradle)pass[a-z0-9_-]*)`
-	runnerSetupSecretXMLTagName  = `(?:[a-z0-9_.-]+:)?(?:[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*|(?:[a-z0-9_-]*[_-])?auth|[a-z0-9_-]+[_-]pwd[a-z0-9_-]*|\b(?:[a-z0-9_-]*[_-])?pass\b|\b[a-z0-9_-]*(?:ssh|pg|db|sql|mysql|ftp|smtp|imap|pop|ldap|redis|mongo|git|sudo|key|store|trust|user|root|admin|proxy|auth|vault|basic|http|https|registry|npm|pypi|docker|maven|gradle)pass[a-z0-9_-]*|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
-	runnerSetupSecretFlagName    = `(?:[a-z_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth|[a-z_-]+[_-]pwd[a-z_-]*|(?:[a-z_-]*[_-])?pass\b|[a-z_-]*(?:ssh|pg|db|sql|mysql|ftp|smtp|imap|pop|ldap|redis|mongo|git|sudo|key|store|trust|user|root|admin|proxy|auth|vault|basic|http|https|registry|npm|pypi|docker|maven|gradle)pass[a-z_-]*)`
+	runnerSetupOutputLimit          = 1500
+	runnerSetupGitOutputBufferLimit = 64 * 1024
+	runnerSetupPEMMarkerOverlap     = 96
+	runnerSetupCleanupTimeout       = 15 * time.Second
+	runnerSetupMaxSymlinkHops       = 40
+	runnerSetupSecretKeyName        = `(?:[a-z0-9_]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|[a-z0-9_]+[_-]pwd[a-z0-9_]*|\b(?:[a-z0-9_]*_)?pass\b|\b[a-z0-9_]*(?:ssh|pg|db|sql|mysql|ftp|smtp|imap|pop|ldap|redis|mongo|git|sudo|key|store|trust|user|root|admin|proxy|auth|vault|basic|http|https|registry|npm|pypi|docker|maven|gradle)pass[a-z0-9_]*|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
+	runnerSetupAuthScalarKeyName    = `\bauth\b`
+	runnerSetupSecretHeaderName     = `(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*|[a-z0-9_-]+[_-]pwd[a-z0-9_-]*|\b(?:[a-z0-9_-]*[_-])?pass\b|\b[a-z0-9_-]*(?:ssh|pg|db|sql|mysql|ftp|smtp|imap|pop|ldap|redis|mongo|git|sudo|key|store|trust|user|root|admin|proxy|auth|vault|basic|http|https|registry|npm|pypi|docker|maven|gradle)pass[a-z0-9_-]*)`
+	runnerSetupSecretXMLTagName     = `(?:[a-z0-9_.-]+:)?(?:[a-z0-9_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z0-9_-]*|(?:[a-z0-9_-]*[_-])?auth|[a-z0-9_-]+[_-]pwd[a-z0-9_-]*|\b(?:[a-z0-9_-]*[_-])?pass\b|\b[a-z0-9_-]*(?:ssh|pg|db|sql|mysql|ftp|smtp|imap|pop|ldap|redis|mongo|git|sudo|key|store|trust|user|root|admin|proxy|auth|vault|basic|http|https|registry|npm|pypi|docker|maven|gradle)pass[a-z0-9_-]*|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
+	runnerSetupSecretFlagName       = `(?:[a-z_-]*(?:token|secret|password|passphrase|passwd|private[_-]?key|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth|[a-z_-]+[_-]pwd[a-z_-]*|(?:[a-z_-]*[_-])?pass\b|[a-z_-]*(?:ssh|pg|db|sql|mysql|ftp|smtp|imap|pop|ldap|redis|mongo|git|sudo|key|store|trust|user|root|admin|proxy|auth|vault|basic|http|https|registry|npm|pypi|docker|maven|gradle)pass[a-z_-]*)`
 )
 
 type runnerSetupTupleState uint8
@@ -1245,16 +1246,53 @@ func runnerSetupSafeRelPath(raw string) string {
 	return ""
 }
 
+type runnerSetupTailBuffer struct {
+	mu    sync.Mutex
+	limit int
+	data  []byte
+}
+
+func (b *runnerSetupTailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := len(p)
+	if n == 0 || b.limit <= 0 {
+		return n, nil
+	}
+	if n >= b.limit {
+		b.data = append(b.data[:0], p[n-b.limit:]...)
+		return n, nil
+	}
+	if overflow := len(b.data) + n - b.limit; overflow > 0 {
+		copy(b.data, b.data[overflow:])
+		b.data = b.data[:len(b.data)-overflow]
+	}
+	b.data = append(b.data, p...)
+	return n, nil
+}
+
+func (b *runnerSetupTailBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]byte(nil), b.data...)
+}
+
+func formatRunnerSetupGitTailError(ctx context.Context, env, args []string, err error, raw []byte) error {
+	out := newRunnerSetupOutput(env)
+	out.append(raw)
+	return formatRunnerSetupGitError(ctx, args, err, out.String())
+}
+
 func runRunnerSetupGit(ctx context.Context, dir string, args ...string) error {
 	cmd := exec.CommandContext(ctx, "git")
 	cmd.Args = append([]string{"git", "-C", dir}, args...)
 	cmd.WaitDelay = workflowGitWaitDelay
 	cmd.Env = runnerSetupGitEnv()
-	output := newRunnerSetupOutput(cmd.Env)
+	output := &runnerSetupTailBuffer{limit: runnerSetupGitOutputBufferLimit}
 	cmd.Stdout = output
 	cmd.Stderr = output
 	if err := cmd.Run(); err != nil {
-		return formatRunnerSetupGitError(ctx, args, err, output.String())
+		return formatRunnerSetupGitTailError(ctx, cmd.Env, args, err, output.Bytes())
 	}
 	return nil
 }
@@ -1269,11 +1307,11 @@ func runRunnerSetupGitCommand(ctx context.Context, env []string, args ...string)
 		cmd.Env = runnerSetupGitEnv()
 	}
 	var stdout bytes.Buffer
-	stderr := newRunnerSetupOutput(cmd.Env)
+	stderr := &runnerSetupTailBuffer{limit: runnerSetupGitOutputBufferLimit}
 	cmd.Stdout = &stdout
 	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
-		return nil, formatRunnerSetupGitError(ctx, args, err, stderr.String())
+		return nil, formatRunnerSetupGitTailError(ctx, cmd.Env, args, err, stderr.Bytes())
 	}
 	return stdout.Bytes(), nil
 }
@@ -1314,11 +1352,11 @@ func runRunnerSetupGitOutput(ctx context.Context, dir string, args ...string) ([
 	cmd.WaitDelay = workflowGitWaitDelay
 	cmd.Env = runnerSetupGitEnv()
 	var stdout bytes.Buffer
-	stderr := newRunnerSetupOutput(cmd.Env)
+	stderr := &runnerSetupTailBuffer{limit: runnerSetupGitOutputBufferLimit}
 	cmd.Stdout = &stdout
 	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
-		return nil, formatRunnerSetupGitError(ctx, args, err, stderr.String())
+		return nil, formatRunnerSetupGitTailError(ctx, cmd.Env, args, err, stderr.Bytes())
 	}
 	return stdout.Bytes(), nil
 }

@@ -1890,6 +1890,23 @@ type HubServerIdentity struct {
 	CursorKey      []byte
 }
 
+type HubUncertainContentObject struct {
+	OrganizationID    tracker.OrganizationID
+	ObjectKey         string
+	Sha256            string
+	CompressedBytes   int64
+	UncompressedBytes int64
+	Codec             string
+	SchemaVersion     int32
+	Kind              string
+	Retention         string
+	BindingID         string
+	CustomerOwned     bool
+	OwnerToken        string
+	Reclaiming        bool
+	RecordedAt        time.Time
+}
+
 type Issue struct {
 	OrganizationID         tracker.OrganizationID
 	ID                     int64
@@ -3495,6 +3512,22 @@ type OrganizationSpritePool struct {
 	SourceCheckpointID string
 }
 
+type OrganizationWorkspacePolicy struct {
+	OrganizationID    tracker.OrganizationID
+	Enabled           bool
+	RequestTimeoutNs  int64
+	RetainAfterRunNs  int64
+	IdleTimeoutNs     int64
+	MaxLifetimeNs     int64
+	PlanMaxOpen       int32
+	PersonMaxOpen     int32
+	RelayMemoryBytes  int64
+	FilesDeny         []string
+	TerminalEnabled   bool
+	TerminalIsolation string
+	TerminalRecord    pgtype.Bool
+}
+
 type PlatformAccessKey struct {
 	ID                    string
 	TokenHash             string
@@ -3718,24 +3751,27 @@ type PlatformOauthDeviceRequest struct {
 	GrantID             *string
 	ConsumedAt          *time.Time
 	RunnerNameEdit      bool
+	RunnerIsolationTier string
+	RunnerIsolationNote string
 }
 
 type PlatformOauthGrant struct {
-	ID               string
-	ClientID         string
-	OwnerSubject     string
-	OwnerEmail       string
-	OrganizationID   string
-	Permission       string
-	Resource         string
-	CreatedAt        time.Time
-	LastUsedAt       *time.Time
-	RevokedAt        *time.Time
-	AccessHash       *string
-	AccessExpiresAt  *time.Time
-	RunnerScope      string
-	RunnerProjectIds []string
-	RunnerName       *string
+	ID                  string
+	ClientID            string
+	OwnerSubject        string
+	OwnerEmail          string
+	OrganizationID      string
+	Permission          string
+	Resource            string
+	CreatedAt           time.Time
+	LastUsedAt          *time.Time
+	RevokedAt           *time.Time
+	AccessHash          *string
+	AccessExpiresAt     *time.Time
+	RunnerScope         string
+	RunnerProjectIds    []string
+	RunnerName          *string
+	RunnerIsolationTier string
 }
 
 type PlatformOauthRefreshToken struct {
@@ -4471,6 +4507,7 @@ type ProjectOnboardingPage struct {
 	PageRunnersItemLocalChecksValueBackendSignIn              []int64
 	PageRunnersItemRunnerCheckOnly                            []bool
 	PageRunnersItemRunnerAntigravityHome                      []string
+	PageRunnersItemLocalChecksValueBackendSignInItemHome      []string
 }
 
 type ProjectOnboardingPageAccess struct {
@@ -4597,6 +4634,11 @@ type ProjectSetting struct {
 	IconImageSha256                 string
 	PageSourceAt                    time.Time
 	GithubReconciliationInitialized bool
+	Paused                          bool
+	PauseReason                     string
+	PausedAt                        *time.Time
+	PauseExitAt                     *time.Time
+	PauseExitIssueID                *string
 }
 
 type ProjectSlug struct {
@@ -4660,6 +4702,34 @@ type ProviderCapacityDeclaration struct {
 	UpdatedAt          time.Time
 }
 
+type ProviderOutage struct {
+	OrganizationID       tracker.OrganizationID
+	BackendID            string
+	BackendKind          string
+	Provider             string
+	Kind                 string
+	Reason               string
+	Trigger              string
+	DetectedAt           time.Time
+	LastObservedAt       time.Time
+	ResetAt              *time.Time
+	ResumeAt             *time.Time
+	NextProbeAt          *time.Time
+	LastProbeAt          *time.Time
+	LastProbeResult      string
+	LastProbeDetail      string
+	ProbeAttempts        int32
+	ProbeClaimID         string
+	ProbeIssueID         string
+	ProbeRunnerID        string
+	ProbeLeaseID         string
+	ProbeFencingToken    int64
+	ProbeClaimedAt       *time.Time
+	ProbeExpiresAt       *time.Time
+	QuotaReadUnsupported bool
+	UpdatedAt            time.Time
+}
+
 type ProviderReservation struct {
 	OrganizationID     tracker.OrganizationID
 	LeaseID            string
@@ -4677,6 +4747,7 @@ type ProviderReservation struct {
 	ResetAt            *time.Time
 	Reason             string
 	AccountLabel       string
+	AccountState       string
 }
 
 type ProviderReservationModel struct {
@@ -4833,6 +4904,7 @@ type RemoteCheckJob struct {
 	StartedAt           *time.Time
 	FinishedAt          *time.Time
 	UpdatedAt           time.Time
+	OutputBytes         int64
 }
 
 type ReportActivityTypicalRollup struct {
@@ -5140,6 +5212,25 @@ type RunnerBackendIsolation struct {
 	RunnerID       string
 	Backend        string
 	Tiers          []string
+}
+
+type RunnerChangeDelta struct {
+	OrganizationID         tracker.OrganizationID
+	Sequence               int64
+	RunnerID               string
+	ConnectionStatus       *string
+	RoutingState           *string
+	OccupiedSlots          pgtype.Int4
+	ConfiguredSlots        pgtype.Int4
+	VerifiedRunningRelease *string
+	ChangedFields          string
+	OccurredAt             time.Time
+}
+
+type RunnerChangeSequence struct {
+	OrganizationID tracker.OrganizationID
+	Sequence       int64
+	ReplayFloor    int64
 }
 
 type RunnerCheckoutRepository struct {
@@ -5649,6 +5740,7 @@ type RunnerProviderReport struct {
 	ObservedAt         time.Time
 	ResetAt            *time.Time
 	AccountLabel       string
+	AccountState       string
 }
 
 type RunnerProviderReportModel struct {
@@ -5758,17 +5850,24 @@ type RunnerSessionHistory struct {
 }
 
 type RunnerSpriteMembership struct {
-	OrganizationID       tracker.OrganizationID
-	Name                 string
-	ProviderOrganization string
-	TokenProjectID       string
-	EnrollmentID         string
-	State                string
-	BootstrapLog         string
-	IdleSince            time.Time
-	CreatedAt            time.Time
-	AllocationProjectID  string
-	AllocationRevision   int64
+	OrganizationID          tracker.OrganizationID
+	Name                    string
+	ProviderOrganization    string
+	TokenProjectID          string
+	EnrollmentID            string
+	State                   string
+	BootstrapLog            string
+	IdleSince               time.Time
+	CreatedAt               time.Time
+	AllocationProjectID     string
+	AllocationRevision      int64
+	SigningKeyGithubHost    string
+	SigningKeyGithubAccount string
+	SigningKeyGithubID      int64
+	SigningKeyFingerprint   string
+	SigningKeyState         string
+	SigningKeyCleanupError  string
+	SigningKeyUpdatedAt     *time.Time
 }
 
 type RunnerUpdateBuildEvidence struct {
@@ -6094,6 +6193,68 @@ type TokenGrant struct {
 	OrganizationID tracker.OrganizationID
 	TokenID        string
 	ProjectID      tracker.ProjectID
+}
+
+type TriageSession struct {
+	OrganizationID       tracker.OrganizationID
+	ProjectID            tracker.ProjectID
+	ID                   string
+	Title                string
+	SourceKind           string
+	Status               string
+	CreatedByPrincipalID string
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
+}
+
+type TriageSessionItem struct {
+	OrganizationID        tracker.OrganizationID
+	ProjectID             tracker.ProjectID
+	SessionID             string
+	WorkItemID            tracker.NativeWorkItemID
+	BucketKey             string
+	BucketLabel           string
+	BucketOrder           int32
+	ItemOrder             int32
+	AiSummary             string
+	AiRecommendation      string
+	AiRationale           string
+	AiTargetProjectID     string
+	StagedAction          string
+	StagedTargetProjectID string
+	StagedPriority        *int
+	StagedNote            string
+	DecisionOrigin        string
+	AppliedAt             *time.Time
+	LastErrorCode         string
+	LastErrorMessage      string
+	UpdatedAt             time.Time
+}
+
+type WorkItemDecisionOption struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	WorkItemID     string
+	Position       int16
+	Label          string
+	Consequence    string
+	TargetState    string
+	Recommended    bool
+}
+
+type WorkItemDecisionRequest struct {
+	OrganizationID         tracker.OrganizationID
+	ProjectID              tracker.ProjectID
+	WorkItemID             string
+	Summary                string
+	Question               string
+	CustomAllowed          bool
+	RequestedByKind        string
+	RequestedByPrincipalID string
+	RequestedByDisplayName string
+	SourceLane             string
+	AttemptID              string
+	RequestedAt            time.Time
 }
 
 type WorkItemIdentity struct {

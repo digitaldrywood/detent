@@ -8,7 +8,7 @@ import { useSavedViews, type SavedView } from "./lib/savedViews.tsx";
 // into a silent overwrite.
 import React from "react";
 import { useNavigate } from "@tanstack/react-router";
-import { ChevronDownIcon, DownloadIcon, HistoryIcon, LoaderCircleIcon, PlusIcon, SparklesIcon } from "lucide-react";
+import { ChevronDownIcon, DownloadIcon, HistoryIcon, ListChecksIcon, LoaderCircleIcon, PlusIcon, SparklesIcon } from "lucide-react";
 
 import { ToggleGroup, ToggleGroupItem } from "../../components/ui/toggle-group.tsx";
 import { Button, InlineButton, SplitButton } from "../../components/ui/button.tsx";
@@ -25,6 +25,14 @@ import { useViewState } from "./lib/useViewState.ts";
 import { effectiveSort, laneVisible, tabMatches, toggleCollapsed, WORK_TABS, type WorkTab, type WorkViewState } from "./lib/viewState.ts";
 import { BoardLane } from "./components/BoardLane.tsx";
 import { ImportIssuesDialog } from "./ImportIssues.tsx";
+import { TriageLauncherDialog } from "./components/TriageLauncherDialog.tsx";
+import { TriageSessionView } from "./components/TriageSessionView.tsx";
+import {
+  canAccessBacklogTriage,
+  createTriageHttpClient,
+  type TriageSession,
+  type TriageSessionResponse,
+} from "./lib/triageHttp.ts";
 import { FirstRunPanel } from "./components/FirstRun.tsx";
 import {
   ISSUE_CREATION_NEEDS_WRITE,
@@ -310,6 +318,55 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
     accountBootstrap?.actor.role,
   );
   const canCreateHere = newIssue.canCreate && creatable.length > 0;
+  const triageOrgId = accountBootstrap?.organization.id ?? client.bootstrap.organization?.id ?? null;
+  const canTriageHere = canAccessBacklogTriage({
+    projectId,
+    canCreate: canCreateHere,
+    actorRole: accountBootstrap?.actor.role,
+    organizationId: triageOrgId,
+  });
+  const triageApi = React.useMemo(
+    () => (triageOrgId ? createTriageHttpClient({ organizationId: triageOrgId, csrfToken: client.http.csrfToken }) : null),
+    [triageOrgId, client.http.csrfToken],
+  );
+  const [triageSessions, setTriageSessions] = React.useState<readonly TriageSession[]>([]);
+  const [triageLauncherOpen, setTriageLauncherOpen] = React.useState(false);
+  const [activeTriageSession, setActiveTriageSession] = React.useState<TriageSessionResponse | null>(null);
+
+  const reloadTriageSessions = React.useCallback(async () => {
+    if (!canTriageHere || !triageApi || !projectId) {
+      setTriageSessions([]);
+      return;
+    }
+    try {
+      const res = await triageApi.listSessions(projectId);
+      setTriageSessions(res.sessions.filter((s) => s.status === "active" || s.status === "waiting"));
+    } catch {
+      setTriageSessions([]);
+    }
+  }, [canTriageHere, triageApi, projectId]);
+
+  React.useEffect(() => {
+    setActiveTriageSession(null);
+    setTriageLauncherOpen(false);
+    void reloadTriageSessions();
+  }, [reloadTriageSessions]);
+
+  const primaryActiveTriage = triageSessions[0] ?? null;
+  const openTriageEntry = React.useCallback(async () => {
+    if (!canTriageHere || !triageApi || !projectId) return;
+    if (primaryActiveTriage) {
+      try {
+        const full = await triageApi.getSession(projectId, primaryActiveTriage.id);
+        setActiveTriageSession(full);
+        return;
+      } catch {
+        // Fall through to launcher if session disappeared.
+      }
+    }
+    setTriageLauncherOpen(true);
+  }, [canTriageHere, triageApi, projectId, primaryActiveTriage]);
+
   const importTarget = projectId !== null && canCreateHere ? projectId : null;
   const firstRun =
     noProjects ||
@@ -347,6 +404,20 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
       connection={chip}
       actions={noProjects ? null : (
         <>
+          {canTriageHere ? (
+            <Button
+              size="sm"
+              variant="outline"
+              className="hidden md:inline-flex"
+              data-testid="board-triage-backlog"
+              onClick={() => void openTriageEntry()}
+            >
+              <ListChecksIcon />
+              {primaryActiveTriage
+                ? `Resume Triage (${primaryActiveTriage.pending_items} left)`
+                : "Triage Backlog"}
+            </Button>
+          ) : null}
           {projectId === null ? null : (
             <Button
               size="sm"
@@ -402,6 +473,18 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
                 New issue
                 <MenuShortcut>C</MenuShortcut>
               </MenuItem>
+              {canTriageHere ? (
+                <MenuItem
+                  className="min-h-11 sm:min-h-11"
+                  data-testid="mobile-triage-backlog"
+                  onClick={() => void openTriageEntry()}
+                >
+                  <ListChecksIcon />
+                  {primaryActiveTriage
+                    ? `Resume Triage (${primaryActiveTriage.pending_items} left)`
+                    : "Triage Backlog"}
+                </MenuItem>
+              ) : null}
               {projectId === null ? null : (
                 <MenuItem
                   className="min-h-11 sm:min-h-11"
@@ -442,6 +525,36 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
     closed: board.totals.total - board.totals.open,
     all: board.totals.total,
   };
+
+  if (activeTriageSession !== null && triageApi !== null && triageOrgId !== null && projectId !== null) {
+    return (
+      <TriageSessionView
+        organizationId={triageOrgId}
+        projectId={projectId}
+        projectName={scopeName}
+        projects={client.bootstrap.projects.map((p) => ({ id: p.id, name: p.name }))}
+        sessions={triageSessions}
+        initialData={activeTriageSession}
+        api={triageApi}
+        onBack={() => {
+          setActiveTriageSession(null);
+          void reloadTriageSessions();
+          board.reload();
+        }}
+        onSwitchSession={(sid) => {
+          void triageApi.getSession(projectId, sid).then(setActiveTriageSession);
+        }}
+        onNewSession={() => {
+          setActiveTriageSession(null);
+          setTriageLauncherOpen(true);
+        }}
+        onApplied={() => {
+          void reloadTriageSessions();
+          board.reload();
+        }}
+      />
+    );
+  }
 
   return (
     <>
@@ -560,6 +673,22 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
         ))}
       </div>
       {importProject === null ? null : <ImportIssuesDialog key={importProject} projectId={importProject} onClose={() => { setImportProject(null); board.reload(); }} />}
+      {canTriageHere && triageApi !== null && triageOrgId !== null && projectId !== null ? (
+        <TriageLauncherDialog
+          open={triageLauncherOpen}
+          organizationId={triageOrgId}
+          projectId={projectId}
+          projectName={scopeName}
+          backlogCount={backlog}
+          api={triageApi}
+          onClose={() => setTriageLauncherOpen(false)}
+          onSessionReady={(session) => {
+            setTriageLauncherOpen(false);
+            setActiveTriageSession(session);
+            void reloadTriageSessions();
+          }}
+        />
+      ) : null}
     </>
   );
 }

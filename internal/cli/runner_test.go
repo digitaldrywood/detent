@@ -646,12 +646,110 @@ func TestBuildWorkspaceBackendUsesProjectWorkdirAsSourceRoot(t *testing.T) {
 	}
 }
 
+func TestBuildWorkspaceBackendManagedRemoteRunnerOverridesForeignPaths(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name       string
+		root       string
+		sourceRoot string
+	}{
+		{
+			name:       "foreign absolute workspace root and source root",
+			root:       "/Users/other-user/code/workspaces",
+			sourceRoot: "/Users/other-user/code/repo",
+		},
+		{
+			name:       "tilde workspace root and source root",
+			root:       "~/code/workspaces",
+			sourceRoot: "~/code/repo",
+		},
+		{
+			name:       "relative escape outside checkout",
+			root:       "../../outside/workspaces",
+			sourceRoot: "../other-repo",
+		},
+		{
+			name:       "relative workspace inside checkout",
+			root:       ".detent/workspaces",
+			sourceRoot: ".",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			managedRoot := t.TempDir()
+			projectWorkdir := filepath.Join(managedRoot, "prj_alpha")
+			if err := os.MkdirAll(projectWorkdir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			runRunnerGit(t, projectWorkdir, "init", "-b", "main")
+			if err := os.WriteFile(filepath.Join(projectWorkdir, "README.md"), []byte("managed repo\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			runRunnerGit(t, projectWorkdir, "add", "README.md")
+			runRunnerGit(t, projectWorkdir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init")
+
+			cfg := workflowconfig.Default()
+			cfg.Tracker.Kind = workflowconfig.TrackerHubNative
+			cfg.Workspace.Root = tt.root
+			cfg.Workspace.SourceRoot = tt.sourceRoot
+
+			backend, err := buildWorkspaceBackendWithCurrentContext(t.Context(), cfg, projectWorkdir, managedRoot, nil, nil, workspace.CommitIdentity{}, globalconfig.Hooks{})
+			if err != nil {
+				t.Fatalf("buildWorkspaceBackendWithCurrentContext() error = %v", err)
+			}
+
+			info, err := backend.Create(t.Context(), workspace.Issue{Identifier: "DD-2383"})
+			if err != nil {
+				t.Fatalf("Create() error = %v", err)
+			}
+
+			expectedRoot := filepath.Join(projectWorkdir, ".detent", "workspaces")
+			if !projectpkg.PathWithinBase(expectedRoot, info.Path) {
+				t.Fatalf("worktree path = %q, want under %q", info.Path, expectedRoot)
+			}
+			if got := readRunnerFile(t, filepath.Join(info.Path, "README.md")); got != "managed repo\n" {
+				t.Fatalf("README.md = %q, want managed repo", got)
+			}
+		})
+	}
+
+	t.Run("symlinked default workspace fallback escaping checkout fails as project definition", func(t *testing.T) {
+		t.Parallel()
+
+		managedRoot := t.TempDir()
+		projectWorkdir := filepath.Join(managedRoot, "prj_symlink_escape")
+		if err := os.MkdirAll(projectWorkdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		outside := t.TempDir()
+		if err := os.Symlink(outside, filepath.Join(projectWorkdir, ".detent")); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := workflowconfig.Default()
+		cfg.Tracker.Kind = workflowconfig.TrackerHubNative
+		cfg.Workspace.Root = "/Users/other-user/code/workspaces"
+		cfg.Workspace.SourceRoot = "/Users/other-user/code/repo"
+
+		_, err := buildWorkspaceBackendWithCurrentContext(t.Context(), cfg, projectWorkdir, managedRoot, nil, nil, workspace.CommitIdentity{}, globalconfig.Hooks{})
+		if !errors.Is(err, projectpkg.ErrProjectDefinition) {
+			t.Fatalf("buildWorkspaceBackendWithCurrentContext() error = %v, want ErrProjectDefinition", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(outside, "workspaces")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("symlink target should not be created, stat err = %v", statErr)
+		}
+	})
+}
+
 func TestClassifyWorkspaceBackendError(t *testing.T) {
 	t.Parallel()
 
 	for _, tt := range []struct {
 		name           string
 		err            error
+		ownedRoots     []string
 		wantDefinition bool
 	}{
 		{name: "missing source root", err: &os.PathError{Op: "lstat", Path: "/missing/source", Err: syscall.ENOENT}, wantDefinition: true},
@@ -661,13 +759,18 @@ func TestClassifyWorkspaceBackendError(t *testing.T) {
 		{name: "path too long", err: &os.PathError{Op: "mkdir", Path: "/long/workspace", Err: syscall.ENAMETOOLONG}, wantDefinition: true},
 		{name: "storage exhausted", err: &os.PathError{Op: "mkdir", Path: "/home/user", Err: syscall.ENOSPC}},
 		{name: "storage I/O failure", err: &os.PathError{Op: "lstat", Path: "/home/user", Err: syscall.EIO}},
-		{name: "host permission failure", err: &os.PathError{Op: "mkdir", Path: "/home/user", Err: syscall.EACCES}},
+		{name: "host permission failure on owned root", err: &os.PathError{Op: "mkdir", Path: "/home/user", Err: syscall.EACCES}, ownedRoots: []string{"/home/user"}},
+		{name: "host permission failure inside owned root", err: &os.PathError{Op: "mkdir", Path: "/home/user/prj_a/.detent", Err: syscall.EACCES}, ownedRoots: []string{"/home/user"}},
+		{name: "host permission failure on owned root ancestor", err: &os.PathError{Op: "mkdir", Path: "/srv/runner", Err: syscall.EACCES}, ownedRoots: []string{"/srv/runner/work", "/srv/runner/work/prj_a"}},
+		{name: "foreign permission failure EACCES", err: &os.PathError{Op: "mkdir", Path: "/Users/other-user", Err: syscall.EACCES}, ownedRoots: []string{"/home/runner/work", "/home/runner/work/prj_a"}, wantDefinition: true},
+		{name: "foreign permission failure EPERM", err: &os.PathError{Op: "mkdir", Path: "/Users/other-user", Err: syscall.EPERM}, ownedRoots: []string{"/home/runner/work", "/home/runner/work/prj_a"}, wantDefinition: true},
+		{name: "unowned permission failure without owned roots", err: &os.PathError{Op: "mkdir", Path: "/Users/other-user", Err: syscall.EACCES}, wantDefinition: true},
 		{name: "backend failure", err: workspace.ErrUnsupportedBackend},
 		{name: "unscoped path errno", err: syscall.ENOTDIR},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got := classifyWorkspaceBackendError("create workspace backend", tt.err)
+			got := classifyWorkspaceBackendError("create workspace backend", tt.err, tt.ownedRoots...)
 			if gotDefinition := errors.Is(got, projectpkg.ErrProjectDefinition); gotDefinition != tt.wantDefinition {
 				t.Fatalf("classified as project definition = %v, want %v: %v", gotDefinition, tt.wantDefinition, got)
 			}

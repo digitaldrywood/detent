@@ -69,9 +69,11 @@ func (s *runnerRun) runTriage(ctx context.Context) (result RunResult, err error)
 	if err != nil {
 		return result, err
 	}
-	resolved := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: req.selectionRequest(), Process: process, BaseModel: model, Role: role, Config: workflow.Config, BackendConfig: backendConfig, Backend: backend, CacheAttempt: true})
+	preflightCtx, cancelPreflight := r.providerPreflightContext(ctx, workflow.Config)
+	defer cancelPreflight()
+	resolved := agentselect.Resolve(preflightCtx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: req.selectionRequest(), Process: process, BaseModel: model, Role: role, Config: workflow.Config, BackendConfig: backendConfig, Backend: backend, CacheAttempt: true})
 	if err := r.agentPreflightError(resolved.Err, cleanup()); err != nil {
-		return result, err
+		return result, classifyAgentCapacityError(backend, selection, backendConfig, agentidentity.Identity{}, err, nil, startedAt)
 	}
 	model = agentselect.EffectiveModel("", resolved.Model, agentselect.DefaultModelForSelection(s.agentRuntime.router, role, selection))
 	provider, tier, effort := agentselect.AgentTurnIdentityOptions(backendConfig)
@@ -127,7 +129,7 @@ func (s *runnerRun) runTriage(ctx context.Context) (result RunResult, err error)
 		Environment: environment, MaxRSSBytes: r.maxAgentRSSBytes, RSSPollInterval: r.rssPollInterval,
 		processRSS: r.processRSS,
 	}, nil, nil, func(updateCtx context.Context, update AgentUpdate) error {
-		r.providerUsage.ObserveUpdate(identity.BackendID, update)
+		r.providerUsage.ObserveUpdateForIdentity(identity.BackendID, config.ProviderIdentity(backendConfig), update)
 		if !update.AuxiliaryTurn && (update.Type == AgentUpdateTurnStarted || strings.TrimSpace(update.TurnID) != "") {
 			result.TurnStarted = true
 			turnCount = 1
@@ -144,7 +146,7 @@ func (s *runnerRun) runTriage(ctx context.Context) (result RunResult, err error)
 		}
 		applyAgentUpdate(&result, update)
 		if req.OnUsageUpdate != nil {
-			if err := turnObservationError(updateCtx, req.OnUsageUpdate(UsageUpdate{DetentSessionID: sessionID, SessionID: update.ProviderSessionID, WorkerProcess: update.WorkerProcess, WorkspacePath: path, LastEventAt: r.now().UTC(), LastEvent: string(update.Type), TurnCount: turnCount, Tokens: result.Tokens, RuntimeIdentity: result.RuntimeIdentity, RateLimits: result.RateLimits})); err != nil {
+			if err := turnObservationError(updateCtx, req.OnUsageUpdate(UsageUpdate{ProviderIdentity: config.ProviderIdentity(backendConfig), DetentSessionID: sessionID, SessionID: update.ProviderSessionID, WorkerProcess: update.WorkerProcess, WorkspacePath: path, LastEventAt: r.now().UTC(), LastEvent: string(update.Type), TurnCount: turnCount, Tokens: result.Tokens, RuntimeIdentity: result.RuntimeIdentity, RateLimits: result.RateLimits})); err != nil {
 				return err
 			}
 		}

@@ -186,7 +186,7 @@ func newWorkspaceLane(
 	// worktree rather than inside the repository. GitWorktree keeps a fresh
 	// workspace off the issue's identifier, which is what stops it holding the
 	// branch an ordinary run of the same issue needs (sequencing step 2).
-	backend, err := buildWorkspaceBackendContext(ctx, workflow.Config, selected.Workdir, logger)
+	backend, err := buildWorkspaceBackendWithCurrentContext(ctx, workflow.Config, selected.Workdir, selected.ManagedWorkspaceRoot, logger, nil, workspace.CommitIdentity{}, globalconfig.Hooks{})
 	if err != nil {
 		return nil, err
 	}

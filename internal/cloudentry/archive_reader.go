@@ -17,7 +17,7 @@ func (s *Service) tenantArchiveReader(organization Organization) entryauthority.
 		}
 		unlock := s.attachmentLocks.lockNamespace(organization.ID, attachmentNamespaceBlobs, false)
 		defer unlock()
-		current, err := s.readyOrganization(ctx, organization.ID)
+		current, err := s.readyOrganizationFresh(ctx, organization.ID)
 		if err != nil || current.Generation != organization.Generation {
 			return result, attachment.ErrInvalid
 		}

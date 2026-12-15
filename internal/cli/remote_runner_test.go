@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -791,5 +793,285 @@ func TestStartRemoteRunnerAttachesUpdateOwnerAfterShutdownActivation(t *testing.
 	}
 	if restart.Binary() != "/usr/local/bin/detent" {
 		t.Fatalf("restart.Binary() = %q, want %q", restart.Binary(), "/usr/local/bin/detent")
+	}
+}
+
+type offlineFailingReleaseClient struct {
+	listCalls atomic.Int32
+	err       error
+}
+
+func (c *offlineFailingReleaseClient) ListReleases(context.Context) ([]detentupdate.Release, error) {
+	c.listCalls.Add(1)
+	return nil, c.err
+}
+
+func (c *offlineFailingReleaseClient) GetRelease(context.Context, string) (detentupdate.Release, error) {
+	return detentupdate.Release{}, c.err
+}
+
+func (c *offlineFailingReleaseClient) Download(context.Context, string) ([]byte, error) {
+	return nil, c.err
+}
+
+type enrolledUpdateScheduling struct {
+	*fakehubscheduling.Source
+	onSetUpdateOwner func(func(context.Context, *runnerauth.UpdateRequest) *runnerauth.UpdateObservation, bool)
+}
+
+func (s *enrolledUpdateScheduling) SetUpdateOwner(owner func(context.Context, *runnerauth.UpdateRequest) *runnerauth.UpdateObservation, runtimeHeartbeatOnly bool) {
+	if s.onSetUpdateOwner != nil {
+		s.onSetUpdateOwner(owner, runtimeHeartbeatOnly)
+	}
+}
+
+func TestStartRemoteRunnerReclaimsAbandonedStagingOfflineAcrossPasses(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		supervised bool
+		enrolled   bool
+	}{
+		{name: "unsupervised", supervised: false, enrolled: false},
+		{name: "supervised_different_pid", supervised: true, enrolled: false},
+		{name: "enrolled_with_lifecycle", supervised: false, enrolled: true},
+		{name: "enrolled_supervised_different_pid", supervised: true, enrolled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			workflowPath := filepath.Join(dir, "project.md")
+			workflow := "---\ntracker:\n  kind: hub_native\n---\n\nPrompt.\n"
+			if err := os.WriteFile(workflowPath, []byte(workflow), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			globalPath := filepath.Join(dir, "global.yaml")
+			global := globalconfig.Config{
+				Path:     globalPath,
+				Global:   globalconfig.Settings{MaxConcurrentAgents: 1},
+				Client:   globalconfig.HubClient{URL: "https://hub.example.test"},
+				Projects: []globalconfig.Project{{ID: "project-1", Workdir: dir, Workflow: workflowPath, Weight: 1, Paused: true}},
+			}
+			offlineClient := &offlineFailingReleaseClient{err: errors.New("release source offline")}
+			tickWaiting := make(chan struct{}, 1)
+			tickRelease := make(chan struct{})
+			cfg := BootConfig{
+				Global:        global,
+				RuntimeDBPath: ":memory:",
+				Version:       "1.0.0",
+				Runner:        orchestrator.FakeRunner{},
+				Shutdown:      NewShutdownController(),
+				releaseClient: offlineClient,
+				updateWait: func(ctx context.Context, _ time.Duration) bool {
+					select {
+					case tickWaiting <- struct{}{}:
+					case <-ctx.Done():
+						return false
+					}
+					select {
+					case <-tickRelease:
+						return true
+					case <-ctx.Done():
+						return false
+					}
+				},
+			}
+			if tc.supervised {
+				cfg.Restart = &RestartRequest{control: &controllerConnection{}}
+			}
+			if tc.enrolled {
+				cfg.lifecycle = remoterunner.NewLifecycle("1.0.0", "rev-1", func(context.Context, runnerauth.LifecycleCommand) error {
+					return nil
+				})
+			}
+
+			workersDir := filepath.Join(filepath.Dir(runtimeUpdateStatePath(cfg)), "workers")
+			if err := os.MkdirAll(workersDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			resolvedWorkersDir, err := filepath.EvalSymlinks(workersDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			installDigest := sha256.Sum256([]byte(filepath.Clean(resolvedWorkersDir)))
+			installID := hex.EncodeToString(installDigest[:8])
+
+			stageDir := workersDir
+			if tc.supervised {
+				stageDir = filepath.Join(workersDir, fmt.Sprintf("controller-%d", os.Getpid()+100000))
+				if err := os.MkdirAll(stageDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			const preservedCount = 40
+			preservedPaths := make([]string, 0, preservedCount+1)
+			for i := range preservedCount {
+				p := filepath.Join(stageDir, fmt.Sprintf("sibling-%02d.dat", i))
+				if err := os.WriteFile(p, []byte("keep-sibling"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				preservedPaths = append(preservedPaths, p)
+			}
+			if tc.supervised {
+				publishedWorker := filepath.Join(stageDir, "worker-"+strings.Repeat("a", 64), "detent")
+				if err := os.MkdirAll(filepath.Dir(publishedWorker), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(publishedWorker, []byte("published-worker"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				preservedPaths = append(preservedPaths, publishedWorker)
+			}
+
+			const abandonedCount = 10
+			abandonedDirs := make([]string, 0, abandonedCount)
+			abandonedLocks := make([]string, 0, abandonedCount)
+			staleLockBody := []byte("pid=999999\nhostname=test\nstarted_at=2026-01-01T00:00:00Z\n")
+			for i := range abandonedCount {
+				genID := fmt.Sprintf("000000000000%04x", i+1)
+				abandonedDir := filepath.Join(stageDir, fmt.Sprintf(".install-%s-%s-abandoned", installID, genID))
+				if err := os.MkdirAll(abandonedDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				bindingBody := fmt.Sprintf("installation_id=%s\ngeneration_id=%s\nstage_name=%s\n", installID, genID, filepath.Base(abandonedDir))
+				if err := os.WriteFile(filepath.Join(abandonedDir, ".detent-stage-owner"), []byte(bindingBody), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(abandonedDir, "detent"), []byte("abandoned-worker-binary"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				lockPath := filepath.Join(stageDir, fmt.Sprintf(".stage-%s-%s.lock", installID, genID))
+				if err := os.WriteFile(lockPath, staleLockBody, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				abandonedDirs = append(abandonedDirs, abandonedDir)
+				abandonedLocks = append(abandonedLocks, lockPath)
+			}
+
+			type attachedOwner struct {
+				handle               func(context.Context, *runnerauth.UpdateRequest) *runnerauth.UpdateObservation
+				runtimeHeartbeatOnly bool
+			}
+			ownerCh := make(chan attachedOwner, 1)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- startRemoteRunner(ctx, cfg, func(context.Context, globalconfig.Config, string, ...hubSchedulingOptions) (orchestrator.SchedulingSource, error) {
+					return &enrolledUpdateScheduling{
+						Source: &fakehubscheduling.Source{Connector: fakehub.New(fakehub.Config{})},
+						onSetUpdateOwner: func(owner func(context.Context, *runnerauth.UpdateRequest) *runnerauth.UpdateObservation, runtimeHeartbeatOnly bool) {
+							select {
+							case ownerCh <- attachedOwner{handle: owner, runtimeHeartbeatOnly: runtimeHeartbeatOnly}:
+							default:
+							}
+						},
+					}, nil
+				})
+			}()
+
+			var updateOwner attachedOwner
+			if tc.enrolled {
+				select {
+				case updateOwner = <-ownerCh:
+				case err := <-done:
+					t.Fatalf("startRemoteRunner exited on offline PrepareWorkers failure: %v", err)
+				case <-ctx.Done():
+					t.Fatal("timed out waiting for SetUpdateOwner after offline PrepareWorkers")
+				}
+				if !updateOwner.runtimeHeartbeatOnly {
+					t.Fatal("SetUpdateOwner runtimeHeartbeatOnly = false, want true when lifecycle reporter is set")
+				}
+			} else {
+				select {
+				case <-tickWaiting:
+				case err := <-done:
+					t.Fatalf("startRemoteRunner exited on offline PrepareWorkers failure: %v", err)
+				case <-ctx.Done():
+					t.Fatal("timed out waiting for scheduler loop after offline PrepareWorkers")
+				}
+			}
+
+			if tc.supervised {
+				wantCurrentRoot := filepath.Join(workersDir, fmt.Sprintf("controller-%d", os.Getpid()))
+				if cfg.Restart.artifactRoot != wantCurrentRoot || cfg.Restart.artifactRoot == stageDir {
+					t.Fatalf("supervised artifactRoot = %q, want distinct current PID root %q (prior=%q)", cfg.Restart.artifactRoot, wantCurrentRoot, stageDir)
+				}
+			}
+
+			remainingAfterFirstPass := 0
+			for _, abandonedDir := range abandonedDirs {
+				if _, err := os.Stat(abandonedDir); err == nil {
+					remainingAfterFirstPass++
+				}
+			}
+			if remainingAfterFirstPass == 0 {
+				t.Fatal("expected abandoned staging beyond the first bounded pass to remain after startup")
+			}
+
+			reclaimedAll := func() bool {
+				for _, p := range append(append([]string(nil), abandonedDirs...), abandonedLocks...) {
+					if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+						return false
+					}
+				}
+				return true
+			}
+
+			if tc.enrolled {
+				waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+				defer waitCancel()
+				testenv.WaitUntil(t, waitCtx, func() error {
+					select {
+					case err := <-done:
+						t.Fatalf("startRemoteRunner exited unexpectedly during enrolled offline maintenance: %v", err)
+					default:
+					}
+					if reclaimedAll() {
+						return nil
+					}
+					updateOwner.handle(ctx, nil)
+					return errors.New("abandoned staging still present")
+				})
+				select {
+				case <-tickWaiting:
+					t.Fatal("Scheduler.Run unexpectedly waited for a timer tick when lifecycle reporter is set")
+				default:
+				}
+			} else {
+				for range 20 {
+					if reclaimedAll() {
+						break
+					}
+					select {
+					case tickRelease <- struct{}{}:
+					case err := <-done:
+						t.Fatalf("startRemoteRunner exited unexpectedly during offline retention: %v", err)
+					}
+					select {
+					case <-tickWaiting:
+					case err := <-done:
+						t.Fatalf("startRemoteRunner exited unexpectedly after offline retention tick: %v", err)
+					}
+				}
+				if calls := offlineClient.listCalls.Load(); calls < 2 {
+					t.Fatalf("offline release client listCalls = %d, want >= 2", calls)
+				}
+			}
+
+			if !reclaimedAll() {
+				t.Fatal("offline startup scheduler did not reclaim all abandoned stages and locks across bounded passes")
+			}
+			for _, p := range preservedPaths {
+				if _, err := os.Stat(p); err != nil {
+					t.Fatalf("preserved sibling %s was removed: %v", p, err)
+				}
+			}
+
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("startRemoteRunner() = %v, want context.Canceled", err)
+			}
+		})
 	}
 }

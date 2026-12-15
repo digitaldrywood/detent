@@ -110,6 +110,7 @@ func TestNativeProgressPublicationIsAtomicAndScoped(t *testing.T) {
 	var offset atomic.Int64
 	clock := time.Date(2026, 10, 28, 12, 0, 0, 0, time.UTC)
 	f := newDefaultNativeFixture(t, Config{Clock: func() time.Time { return clock.Add(time.Duration(offset.Load())) }})
+	f.service.config.PlatformDefectProject = &PlatformDefectProject{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID}
 	scope := nativeBoardFixtureScope(t, f)
 	readRelationships := func(t *testing.T, id tracker.NativeWorkItemID) tracker.NativeIssue {
 		t.Helper()
@@ -259,7 +260,7 @@ func TestNativeProgressPublicationIsAtomicAndScoped(t *testing.T) {
 			}
 			if outcome == progresscheck.SystemDefect {
 				var count int
-				if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2 AND title=$3`, scope.Organization, scope.Project, decision.DefectTitle).Scan(&count); err != nil {
+				if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2 AND title=$3`, scope.Organization, scope.Project, "Platform implement failure (protocol)").Scan(&count); err != nil {
 					t.Fatal(err)
 				}
 				if count != 0 {
@@ -400,7 +401,7 @@ func TestNativeProgressPublicationIsAtomicAndScoped(t *testing.T) {
 					t.Fatalf("second issue lacks a linked incident comment: page=%+v error=%v", page, err)
 				}
 				var defects int
-				if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2 AND title=$3`, scope.Organization, scope.Project, decision.DefectTitle).Scan(&defects); err != nil {
+				if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2 AND title=$3`, scope.Organization, scope.Project, "Platform implement failure (protocol)").Scan(&defects); err != nil {
 					t.Fatal(err)
 				}
 				if defects != 1 {
@@ -426,22 +427,34 @@ func TestNativeProgressPublicationIsAtomicAndScoped(t *testing.T) {
 				}
 				incident := readWorkItem(t, f, tracker.NativeWorkItemID(result.DefectIssueID), "")
 				origin, ok := issueorigin.Parse(incident.Body)
-				want := issueorigin.Origin{Kind: "worker", Instance: string(runner.binding.MachineID), Source: published.RequestID, Fingerprint: issueorigin.Fingerprint("progress-check:" + decision.DefectKey)}
+				want := issueorigin.Origin{Kind: "worker", Instance: string(runner.binding.MachineID), Source: published.RequestID, Fingerprint: issueorigin.Fingerprint("progress-check:platform:implement:protocol")}
 				if !ok || origin != want || incident.State != "Backlog" {
 					t.Errorf("incident origin=%+v state=%s, want origin=%+v and Backlog", origin, incident.State, want)
 				}
 			})
 			offset.Store(int64(100 * time.Millisecond))
+			path := f.base + "/work-items/" + string(issue.WorkItemID)
+			differentLease := nativeAttemptFixtureLease(t, runner, issue, "different-class")
+			differentStart := nativeStartedEvent(differentLease)
+			differentStart.IdempotencyKey = "different-class-start"
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", runner.redemption.Credential, differentStart), http.StatusOK)
+			differentFinish := differentStart
+			differentFinish.Type, differentFinish.IdempotencyKey, differentFinish.Data.Sequence, differentFinish.Data.Outcome = "run.finished", "different-class-finish", 2, "failed"
+			differentFinish.Data.TerminalFailure = &tracker.NativeTerminalFailure{Stage: "implement", Attribution: "instance", ErrorClass: "backend_startup", Error: "backend startup unavailable", ObservedAt: f.service.config.Clock(), Source: "backend", Coverage: "complete", Summary: "Example startup refusal"}
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", runner.redemption.Credential, differentFinish), http.StatusOK)
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(differentLease.ID)+"/release", runner.redemption.Credential, tracker.NativeLeaseMutation{FencingToken: differentLease.FencingToken, Reason: "completed"}), http.StatusNoContent)
 			seedAttempts(t, issue, "new-history", progresscheck.MaxAttempts)
 			edited := performHubAPIRequest(t, f.service, http.MethodPatch, f.base+"/work-items/"+request.IssueID+"/comments/"+humanComment.ID, f.token, tracker.UpdateComment{Mutation: tracker.Mutation{IdempotencyKey: "different-defect"}, ExpectedRevision: humanComment.Revision, Body: "Different defect evidence"})
 			requireNativeStatus(t, edited, http.StatusOK)
 			decodeHubResponse(t, edited, &humanComment)
 			refresh()
 			record.Decision.DefectKey = "different-protocol"
-			oldFailure := record.Decision.Evidence[0]
+			oldFailure := differentStart.Data.AttemptID
 			if slices.ContainsFunc(request.Attempts, func(attempt progresscheck.Attempt) bool { return attempt.ID == oldFailure }) {
 				t.Fatal("older failure is still in the bounded progress request")
 			}
+			record.Decision.Evidence = []string{oldFailure}
+			record.Decision.Diagnosis = oldFailure + ": The retained failure identifies a transport defect"
 			record.Decision.RetrievedEvidence = []progresscheck.EvidenceReference{{ID: oldFailure}}
 			latest, err := owner.Publish(t.Context(), record)
 			if err != nil {
@@ -521,11 +534,22 @@ func TestNativeProgressPublicationIsAtomicAndScoped(t *testing.T) {
 			requireNativeStatus(t, response, http.StatusOK)
 			appendHistory(t, issue, "issue.edited")
 			addLegacyProgressDependency(tracker.NativeWorkItemID(published.DefectIssueID))
+			otherRunner := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+			otherRunner.enroll(t)
+			otherLease := nativeAttemptFixtureLease(t, otherRunner, issue, "ambiguous-instance")
+			otherStart := nativeStartedEvent(otherLease)
+			otherStart.IdempotencyKey = "ambiguous-start"
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", otherRunner.redemption.Credential, otherStart), http.StatusOK)
+			otherFinish := otherStart
+			otherFinish.Type, otherFinish.IdempotencyKey, otherFinish.Data.Sequence, otherFinish.Data.Outcome = "run.finished", "ambiguous-finish", 2, "failed"
+			otherFinish.Data.TerminalFailure = &tracker.NativeTerminalFailure{Stage: "implement", Attribution: "instance", ErrorClass: "tool_error", Error: "backend tool unavailable on second host", ObservedAt: f.service.config.Clock(), Source: "backend", Coverage: "complete", Summary: "Ambiguous host refusal"}
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", otherRunner.redemption.Credential, otherFinish), http.StatusOK)
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(otherLease.ID)+"/release", otherRunner.redemption.Credential, tracker.NativeLeaseMutation{FencingToken: otherLease.FencingToken, Reason: "completed"}), http.StatusNoContent)
 			refresh()
 			record.Decision.DefectKey = "ambiguous-protocol"
-			record.Decision.Evidence = []string{humanComment.ID}
+			record.Decision.Evidence = []string{request.Attempts[len(request.Attempts)-2].ID, otherStart.Data.AttemptID}
 			record.Decision.RetrievedEvidence = nil
-			record.Decision.Diagnosis = humanComment.ID + ": The comment suggests a shared repair"
+			record.Decision.Diagnosis = otherStart.Data.AttemptID + ": Two distinct hosts hit the same protocol failure"
 			diagnostic, err := owner.Publish(t.Context(), record)
 			if err != nil {
 				t.Fatal(err)
@@ -805,7 +829,7 @@ func TestPostgresProgressLocksGraphBeforeScopedEndpoints(t *testing.T) {
 			progressResult <- repository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
 				probe := &progressBlockerProbeWriter{Writer: w, expected: expected, seen: map[int64]bool{}}
 				started := time.Now()
-				removals, err := owner.lockProgressRelationships(ctx, probe, progresscheck.Record{ProjectID: "prj_first", IssueID: "wi_primary", DefectIssueID: "wi_next"}, corestore.WorkItemReference{})
+				removals, err := owner.lockProgressRelationships(ctx, probe, progresscheck.Record{ProjectID: "prj_first", IssueID: "wi_primary", DefectIssueID: "wi_next"}, "prj_first", corestore.WorkItemReference{})
 				if err != nil {
 					return err
 				}

@@ -25,6 +25,7 @@ var _ reportstore.OpenReader = (*session)(nil)
 var _ reportstore.UsageReader = (*session)(nil)
 var _ reportstore.RollupReader = (*session)(nil)
 var _ reportstore.RollupWriter = (*session)(nil)
+var _ reportstore.BlockedDaysReader = (*session)(nil)
 var _ accountstore.SummaryDeliveryRepository = (*Repository)(nil)
 
 func (s *session) ReadOpenFacts(ctx context.Context, query reportstore.OpenQuery) ([]reportstore.OpenFact, error) {
@@ -69,6 +70,10 @@ func (s *session) ReadCohortWorkItems(ctx context.Context, q reportstore.Overvie
 
 func (s *session) ReadHistory(ctx context.Context, query reportstore.OverviewQuery) ([]reportstore.ProjectHistory, error) {
 	return reportrecords.ReadHistory(ctx, s.transactionHandle(), query)
+}
+
+func (s *session) ReadBlockedDays(ctx context.Context, query reportstore.BlockedDaysQuery) ([]reportstore.ProjectBlockedDays, error) {
+	return reportrecords.ReadBlockedDays(ctx, s.transactionHandle(), query)
 }
 
 func (s *session) ReadHistoryIssueEvents(ctx context.Context, project tracker.ProjectID, item tracker.NativeWorkItemID, cursor reportstore.HistoryEventCursor, limit int) (reportstore.HistoryEventPage, error) {

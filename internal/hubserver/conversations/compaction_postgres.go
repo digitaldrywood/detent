@@ -14,6 +14,15 @@ import (
 )
 
 func (c *ConversationService) CompactEventsPG(ctx context.Context, organization tracker.OrganizationID, now time.Time) (int, error) {
+	_, removed, _, err := c.compactEventsPG(ctx, organization, now, conversationstore.CompactionBatch)
+	return removed, err
+}
+
+func (c *ConversationService) compactEventsPG(ctx context.Context, organization tracker.OrganizationID, now time.Time, limit int) (int, int, bool, error) {
+	if limit <= 0 || limit > conversationstore.CompactionBatch {
+		limit = conversationstore.CompactionBatch
+	}
+	candidateLimit := min(limit, conversationstore.CompactionConversations)
 	before := now.Add(-conversationstore.EventRetention)
 	var candidates conversationstore.CompactionPage
 	if err := c.Server.config().TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
@@ -22,30 +31,32 @@ func (c *ConversationService) CompactEventsPG(ctx context.Context, organization 
 			return ConversationUnsupported("Conversation compaction owner is unavailable")
 		}
 		var err error
-		candidates, err = owner.CompactionCandidates(ctx, c.LifecycleCursor("compaction"), before, now, conversationstore.CompactionConversations)
+		candidates, err = owner.CompactionCandidates(ctx, c.LifecycleCursor("compaction"), before, now, candidateLimit)
 		return err
 	}); err != nil {
-		return 0, err
+		return 0, 0, false, err
 	}
-	remaining, removed := conversationstore.CompactionBatch, 0
+	remaining, totalProcessed, removed := limit, 0, 0
 	processedCandidates := 0
 	for _, candidate := range candidates.Items {
-		if remaining == 0 {
+		if remaining <= 0 || ctx.Err() != nil {
 			break
 		}
 		processed, count, err := c.compactConversationEventsPG(ctx, candidate.Conversation, before, now, remaining)
 		c.advanceLifecycleCursor("compaction", candidate.Cursor)
 		processedCandidates++
 		if err != nil {
-			return removed, fmt.Errorf("compact PostgreSQL conversation events: %w", err)
+			return totalProcessed, removed, true, fmt.Errorf("compact PostgreSQL conversation events: %w", err)
 		}
+		totalProcessed += processed
 		remaining -= processed
 		removed += count
 	}
-	if processedCandidates == len(candidates.Items) && candidates.Next == "" {
+	more := processedCandidates < len(candidates.Items) || candidates.Next != ""
+	if !more {
 		c.advanceLifecycleCursor("compaction", "")
 	}
-	return removed, nil
+	return totalProcessed, removed, more, nil
 }
 
 func (c *ConversationService) compactConversationEventsPG(ctx context.Context, candidate conversationstore.Conversation, before, now time.Time, budget int) (int, int, error) {

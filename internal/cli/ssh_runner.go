@@ -443,7 +443,7 @@ func runSSHBootstrap(ctx context.Context, peer *runnerpkg.SSHPeer, boot sshBoots
 			return *claimPolicy, nil
 		})
 	}
-	deps, err := buildRunnerDependenciesWithIdentity(ctx, boot.Workflow, boot.ProjectID, boot.Workdir, boot.Memory, boot.HostHooks, sessions, logger, connection, boot.CommitIdentity, isolationPolicies...)
+	deps, err := buildRunnerDependenciesWithIdentity(ctx, boot.Workflow, boot.ProjectID, boot.Workdir, "", boot.Memory, boot.HostHooks, sessions, logger, connection, boot.CommitIdentity, isolationPolicies...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", runnerpkg.ErrWorkspacePreparation, err)
 	}

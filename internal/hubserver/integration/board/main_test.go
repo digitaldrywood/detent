@@ -114,7 +114,7 @@ func openHostedForOrg(t *testing.T, org tracker.OrganizationID, details attachme
 	cfg.Hosted.OrganizationID = string(org)
 	cfg.Hosted.WorkOSOrganizationID = "provider_" + string(org)
 	cfg.RunDetails = details
-	return hubfixture.OpenHosted(t, cfg)
+	return hubfixture.OpenHosted(t, hubfixture.WithoutBackgroundMaintenance(cfg))
 }
 
 func memberPrincipalID(t *testing.T, h *hubfixture.Hosted, user hubfixture.HostedUser) string {

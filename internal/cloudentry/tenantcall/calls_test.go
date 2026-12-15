@@ -3,6 +3,7 @@ package tenantcall
 import (
 	"bytes"
 	"crypto/ed25519"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -10,6 +11,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/cloudentry/tenant"
 	"github.com/digitaldrywood/detent/internal/mcp"
 	"github.com/digitaldrywood/detent/internal/operatortool"
@@ -101,6 +104,11 @@ func TestSignedCallWaitForChangesTimeout(t *testing.T) {
 			delay:       time.Duration(operatortool.MaxWaitSeconds) * time.Second,
 		},
 		{
+			name:        "runner 25s wait succeeds past 15s",
+			requestBody: `{"name":"wait_for_changes","arguments":{"runner_ids":["runner_1"]}}`,
+			delay:       time.Duration(operatortool.DefaultWaitSeconds) * time.Second,
+		},
+		{
 			name:        "zero wait keeps 15s timeout",
 			requestBody: `{"name":"wait_for_changes","arguments":{"project_id":"prj_1","work_item_ids":["wi_1"],"timeout_seconds":0}}`,
 			delay:       16 * time.Second,
@@ -137,6 +145,62 @@ func TestSignedCallWaitForChangesTimeout(t *testing.T) {
 					t.Fatalf("MachineCall() = %d %s, err = %v", status, string(body), err)
 				}
 			})
+		})
+	}
+}
+
+func TestValidateWaitAccessClaimsRunners(t *testing.T) {
+	t.Parallel()
+	runnerArgs := map[string]json.RawMessage{"runner_ids": json.RawMessage(`["runner_1"]`)}
+	adminAll := cloudassert.Claims{
+		Role: "admin",
+		Key:  &apikey.KeyAuthority{Permission: apikey.ScopeAdmin, ProjectContext: apikey.ProjectContext{Access: "all"}},
+	}
+	for _, tc := range []struct {
+		name      string
+		delivered cloudassert.Claims
+		refreshed cloudassert.Claims
+		wantErr   bool
+	}{
+		{
+			name:      "admin all projects allowed",
+			delivered: adminAll,
+			refreshed: adminAll,
+		},
+		{
+			name:      "downgraded to read key denied",
+			delivered: adminAll,
+			refreshed: cloudassert.Claims{Role: "admin", Key: &apikey.KeyAuthority{Permission: apikey.ScopeRead, ProjectContext: apikey.ProjectContext{Access: "all"}}},
+			wantErr:   true,
+		},
+		{
+			name:      "restricted project access denied",
+			delivered: adminAll,
+			refreshed: cloudassert.Claims{Role: "admin", Key: &apikey.KeyAuthority{Permission: apikey.ScopeAdmin, ProjectContext: apikey.ProjectContext{Access: "selected"}}},
+			wantErr:   true,
+		},
+		{
+			name:      "blocked project denied",
+			delivered: adminAll,
+			refreshed: cloudassert.Claims{Role: "admin", Key: &apikey.KeyAuthority{Permission: apikey.ScopeAdmin, ProjectContext: apikey.ProjectContext{Access: "all"}, BlockedProjects: []string{"prj_1"}}},
+			wantErr:   true,
+		},
+		{
+			name:      "downgraded to viewer denied",
+			delivered: adminAll,
+			refreshed: cloudassert.Claims{Role: "viewer", Key: &apikey.KeyAuthority{Permission: apikey.ScopeAdmin, ProjectContext: apikey.ProjectContext{Access: "all"}}},
+			wantErr:   true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := ValidateWaitAccessClaims(tc.delivered, tc.refreshed, runnerArgs)
+			if tc.wantErr && err == nil {
+				t.Fatalf("ValidateWaitAccessClaims() = nil, want error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("ValidateWaitAccessClaims() error = %v", err)
+			}
 		})
 	}
 }

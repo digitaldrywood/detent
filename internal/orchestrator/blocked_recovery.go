@@ -487,6 +487,13 @@ func (o *Orchestrator) blockHumanOwnedWorkerFailure(
 		metadata.BlockedRecovery.TargetState = autoPromoteMergingState
 	}
 	metadata.ReasonDetail = workpad.BlockedDetail("", humanAction)
+	var parkedDecisionRequest *workpad.DecisionRequest
+	if block, found := workpad.LastStatusBlock(event.Result.FinalMessage); found {
+		if sig, err := workpad.ParseStatusBlock(block, ""); err == nil && sig != nil && sig.Status == workpad.StatusBlocked && sig.DecisionRequest != nil {
+			metadata.ReasonDetail = workpad.BlockedDecisionDetail(humanAction, sig.DecisionRequest)
+			parkedDecisionRequest = sig.DecisionRequest
+		}
+	}
 	metadata.BlockedRecovery.WorkAttemptID = running.WorkAttemptID
 	metadata.BlockedRecovery.AttemptNumber = running.Attempt
 	metadata.BlockedRecovery.AttemptError = detail
@@ -500,7 +507,7 @@ func (o *Orchestrator) blockHumanOwnedWorkerFailure(
 	issue.BlockerReason = cause
 	blockedAt := event.CompletedAt.UTC()
 	issue.StageUpdatedAt = &blockedAt
-	issue.WorkpadSignal = &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, HumanAction: humanAction, RecordedAt: &blockedAt}
+	issue.WorkpadSignal = &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, HumanAction: humanAction, DecisionRequest: parkedDecisionRequest, RecordedAt: &blockedAt}
 	if o.connector != nil {
 		comment := "Detent parked this issue after a non-retryable worker safety failure.\n\n" +
 			"- cause: `" + cause + "`\n" +

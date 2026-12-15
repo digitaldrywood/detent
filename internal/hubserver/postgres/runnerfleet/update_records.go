@@ -257,6 +257,17 @@ func ReplaceRunnerUpdateObservation(ctx context.Context, tx pgcore.Transaction, 
 		return pgcore.MapError(ctx, err)
 	}
 	receipt := observation.Receipt
+	if receipt.PreviousFailure != nil {
+		previous, err := runnerUpdateRequest(ctx, tx, receipt.PreviousFailure.Request.ID)
+		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+			return err
+		}
+		if errors.Is(err, corestore.ErrNotFound) || !runnerReceiptRequestOwned(previous, runnerID) || !previous.Request.Matches(receipt.PreviousFailure.Request) {
+			value := *receipt
+			value.PreviousFailure = nil
+			receipt = &value
+		}
+	}
 	var previousRequestID, previousReason, previousObservedAt any
 	if receipt.PreviousFailure != nil {
 		previousRequestID, previousReason, previousObservedAt = receipt.PreviousFailure.Request.ID, receipt.PreviousFailure.FailureReason, receipt.PreviousFailure.ObservedAt

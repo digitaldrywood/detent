@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
+	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/budget"
 	"github.com/digitaldrywood/detent/internal/changerequest"
 	"github.com/digitaldrywood/detent/internal/compute"
@@ -130,40 +131,41 @@ func (f AgentBackendFactoryFunc) NewAgentBackend(cfg config.AgentBackend) (Agent
 type durationLimitContextFactory func(context.Context, time.Duration, error) (context.Context, context.CancelFunc)
 
 type Dependencies struct {
-	ProviderUsage          *ProviderUsage
-	BuildCache             *toolcache.Managed
-	BuildCacheSource       func() *toolcache.Managed
-	ProjectID              string
-	Workflow               config.Workflow
-	Workspace              workspace.Backend
-	WorkspaceFactory       func(config.Config, workspace.Backend) (workspace.Backend, error)
-	AgentBackend           AgentBackend
-	AgentBackends          map[string]AgentBackend
-	AgentBackendFactory    AgentBackendFactory
-	Store                  SessionStore
-	Pricing                budget.PricingTable
-	BudgetChecker          BudgetChecker
-	DispatchEstimator      DispatchEstimator
-	BudgetGuardBuilder     BudgetGuardBuilder
-	RemoteCheckClient      remotecheck.Client
-	Now                    func() time.Time
-	Logger                 *slog.Logger
-	SecurityAuditRoot      string
-	ServiceConnection      serviceapi.Connection
-	AfterRunTimeout        time.Duration
-	FinalizationContext    func(context.Context, time.Duration, error) (context.Context, context.CancelFunc)
-	MaxAgentRSSBytes       uint64
-	RSSPollInterval        time.Duration
-	GoBudget               gobudget.Budget
-	GoTestReceipts         gotestreceipt.Config
-	ProcessRSS             func(context.Context, procgroup.Identity) (uint64, error)
-	WorkerReapGrace        time.Duration
-	ReapWorkerProcess      workerProcessReapFunc
-	ReapWorkspaceProcesses workspaceProcessReapFunc
-	ProcessSource          workspace.ProcessSource
-	sessionLimit           durationLimitContextFactory
-	turnLimit              durationLimitContextFactory
-	lookupEnv              func(string) string
+	ProviderUsage            *ProviderUsage
+	BuildCache               *toolcache.Managed
+	BuildCacheSource         func() *toolcache.Managed
+	ProjectID                string
+	Workflow                 config.Workflow
+	Workspace                workspace.Backend
+	WorkspaceFactory         func(config.Config, workspace.Backend) (workspace.Backend, error)
+	AgentBackend             AgentBackend
+	AgentBackends            map[string]AgentBackend
+	AgentBackendFactory      AgentBackendFactory
+	Store                    SessionStore
+	Pricing                  budget.PricingTable
+	BudgetChecker            BudgetChecker
+	DispatchEstimator        DispatchEstimator
+	BudgetGuardBuilder       BudgetGuardBuilder
+	RemoteCheckClient        remotecheck.Client
+	Now                      func() time.Time
+	Logger                   *slog.Logger
+	SecurityAuditRoot        string
+	ServiceConnection        serviceapi.Connection
+	AfterRunTimeout          time.Duration
+	FinalizationContext      func(context.Context, time.Duration, error) (context.Context, context.CancelFunc)
+	MaxAgentRSSBytes         uint64
+	RSSPollInterval          time.Duration
+	GoBudget                 gobudget.Budget
+	GoTestReceipts           gotestreceipt.Config
+	ProcessRSS               func(context.Context, procgroup.Identity) (uint64, error)
+	WorkerReapGrace          time.Duration
+	ReapWorkerProcess        workerProcessReapFunc
+	ReapWorkspaceProcesses   workspaceProcessReapFunc
+	ProcessSource            workspace.ProcessSource
+	ProjectCheckoutRetention func() *workspace.ProjectCheckoutRetention
+	sessionLimit             durationLimitContextFactory
+	turnLimit                durationLimitContextFactory
+	lookupEnv                func(string) string
 }
 
 type Runner struct {
@@ -172,6 +174,7 @@ type Runner struct {
 	buildCacheSource          func() *toolcache.Managed
 	sleepInhibitor            func(context.Context, func()) (func(), error)
 	sleepFailures             int
+	onCommitPolicyReload      func(workspace.CommitReport)
 	mu                        sync.RWMutex
 	promptHistory             map[string]sessionPrompt
 	projectID                 string
@@ -211,6 +214,7 @@ type Runner struct {
 	goBudgetMu                sync.RWMutex
 	goBudget                  gobudget.Budget
 	goTestReceipts            gotestreceipt.Config
+	projectCheckoutRetention  func() *workspace.ProjectCheckoutRetention
 }
 
 func NewRunner(deps Dependencies) (*Runner, error) {
@@ -285,33 +289,34 @@ func NewRunner(deps Dependencies) (*Runner, error) {
 	enforcedBudget, enforcedBudgetKnown := enforcedBudgetConfig(deps.Workflow.Config.Budget, budgetChecker)
 
 	return &Runner{
-		buildCache:          deps.BuildCache,
-		buildCacheSource:    deps.BuildCacheSource,
-		providerUsage:       deps.ProviderUsage,
-		projectID:           projectID,
-		workflow:            deps.Workflow,
-		workspace:           deps.Workspace,
-		workspaceFactory:    deps.WorkspaceFactory,
-		agentRuntime:        runtime,
-		agentBackendFactory: deps.AgentBackendFactory,
-		store:               deps.Store,
-		pricing:             deps.Pricing,
-		budgetChecker:       budgetChecker,
-		dispatchEstimator:   dispatchEstimator,
-		budgetGuardBuilder:  deps.BudgetGuardBuilder,
-		remoteCheckClient:   deps.RemoteCheckClient,
-		enforcedBudget:      enforcedBudget,
-		enforcedBudgetKnown: enforcedBudgetKnown,
-		now:                 deps.Now,
-		logger:              deps.Logger,
-		securityAuditRoot:   filepath.Clean(deps.SecurityAuditRoot),
-		serviceConnection:   deps.ServiceConnection,
-		afterRunTimeout:     deps.AfterRunTimeout,
-		finalizationContext: deps.FinalizationContext,
-		maxAgentRSSBytes:    deps.MaxAgentRSSBytes,
-		rssPollInterval:     deps.RSSPollInterval,
-		processRSS:          deps.ProcessRSS,
-		workerReapGrace:     deps.WorkerReapGrace,
+		buildCache:               deps.BuildCache,
+		buildCacheSource:         deps.BuildCacheSource,
+		providerUsage:            deps.ProviderUsage,
+		projectCheckoutRetention: deps.ProjectCheckoutRetention,
+		projectID:                projectID,
+		workflow:                 deps.Workflow,
+		workspace:                deps.Workspace,
+		workspaceFactory:         deps.WorkspaceFactory,
+		agentRuntime:             runtime,
+		agentBackendFactory:      deps.AgentBackendFactory,
+		store:                    deps.Store,
+		pricing:                  deps.Pricing,
+		budgetChecker:            budgetChecker,
+		dispatchEstimator:        dispatchEstimator,
+		budgetGuardBuilder:       deps.BudgetGuardBuilder,
+		remoteCheckClient:        deps.RemoteCheckClient,
+		enforcedBudget:           enforcedBudget,
+		enforcedBudgetKnown:      enforcedBudgetKnown,
+		now:                      deps.Now,
+		logger:                   deps.Logger,
+		securityAuditRoot:        filepath.Clean(deps.SecurityAuditRoot),
+		serviceConnection:        deps.ServiceConnection,
+		afterRunTimeout:          deps.AfterRunTimeout,
+		finalizationContext:      deps.FinalizationContext,
+		maxAgentRSSBytes:         deps.MaxAgentRSSBytes,
+		rssPollInterval:          deps.RSSPollInterval,
+		processRSS:               deps.ProcessRSS,
+		workerReapGrace:          deps.WorkerReapGrace,
 		reapArtifactProcesses: func(ctx context.Context, root, path string, grace time.Duration) (int, error) {
 			return workspace.ReapWorkerArtifactProcesses(workspace.WithProcessSource(ctx, deps.ProcessSource), root, path, grace)
 		},
@@ -678,8 +683,6 @@ func mergeFallbackResult(output string) string {
 	return RunOutputMergeFallbackRework
 }
 
-const mergeFallbackValidationTimeout = time.Hour
-
 func (r *Runner) verifyMergeFallback(
 	ctx context.Context,
 	backend workspace.Backend,
@@ -698,14 +701,12 @@ func (r *Runner) verifyMergeFallback(
 		result.Output = RunOutputMergeFallbackRework
 		return result, nil
 	}
-	validationCtx, cancel := context.WithTimeout(ctx, mergeFallbackValidationTimeout)
-	defer cancel()
-	precheck, err := preparer.PrepareMerge(validationCtx, info, issue, opts)
+	precheck, err := preparer.PrepareMerge(ctx, info, issue, opts)
 	if err != nil {
 		if ctx.Err() != nil {
 			return result, fmt.Errorf("verify merge fallback: %w", errors.Join(ctx.Err(), err))
 		}
-		if !errors.Is(err, workspace.ErrMergeResolutionInvalid) || errors.Is(validationCtx.Err(), context.DeadlineExceeded) {
+		if !errors.Is(err, workspace.ErrMergeResolutionInvalid) {
 			return result, fmt.Errorf("verify merge fallback: %w", err)
 		}
 		result.Output = RunOutputMergeFallbackRework
@@ -1089,15 +1090,17 @@ func (r *Runner) runAgentTurn(
 	info workspace.Info,
 	workspaceIssue workspace.Issue,
 	agentConfig config.Agent,
-	ciTriggerLabel string,
-	targetRefObserver func(context.Context) *DeliverableTargetRefEvidence,
 	runStartedAt time.Time,
 	detentSessionID int64,
 	initialIdentity agentidentity.Identity,
 	budgetProjection *dispatchBudgetProjection,
 	sessionModel string,
 	backendKind string,
+	providerIdentity ...string,
 ) (execution agentTurnExecution) {
+	if len(providerIdentity) > 0 {
+		runRequest.turnProviderIdentity = providerIdentity[0]
+	}
 	if runRequest.Execution != nil {
 		if err := runRequest.Execution.Validate(ctx); err != nil {
 			return agentTurnExecution{err: err}
@@ -1140,6 +1143,18 @@ func (r *Runner) runAgentTurn(
 	usage := runobserve.NewSessionTokenUsageWithBaseline(!agentResumeEmpty(providerResume), runRequest.resumedThreadBaseline)
 	usageReport := &turnUsageReporter{startedAt: r.now(), sourceID: sessionUsageSourceID(detentSessionID, runRequest.sessionUsageTurn)}
 	activityProfile := runRequest.activityProfile
+	if runRequest.sessionUsageTurn > 1 {
+		phase := nativeRuntimePhase(runRequest)
+		runRequest.activityProfile.SetRuntimePhase(phase)
+		if err := r.observeRuntimePhase(ctx, runRequest.Execution, runRequest.WorkAttemptID, runRequest.Generation, phase, r.now(), result.RuntimeIdentity); err != nil {
+			if errors.Is(err, ErrExecutionAuthorityUnavailable) {
+				return agentTurnExecution{result: result, err: err}
+			}
+			if r.logger != nil {
+				r.logger.Warn("native runtime observation unavailable", "issue_id", runRequest.Issue.ID, "error", err)
+			}
+		}
+	}
 	stopCompute := r.meterCompute(runRequest.WorkerHost)
 	worker := &sessionWorkerRegistration{sessionID: detentSessionID, cleanupRoot: info.Path}
 	turnRequest.acknowledgeProcess = r.acknowledgeProviderProcess(ctx, worker, "")
@@ -1152,6 +1167,19 @@ func (r *Runner) runAgentTurn(
 		turnCtx, observe, finishObservations = runobserve.Start(ctx, ErrExecutionAuthorityUnavailable, func(err error) {
 			r.logger.Warn("turn observation deferred", "issue_id", runRequest.Issue.ID, "error", err)
 		})
+	}
+	turnCtx, cancelTurn := context.WithCancelCause(turnCtx)
+	defer cancelTurn(nil)
+	toolHandler := runRequest.AgentToolHandler
+	if toolHandler != nil {
+		baseHandler := toolHandler
+		toolHandler = func(toolCtx context.Context, call AgentToolCall) (AgentToolResult, error) {
+			res, err := baseHandler(toolCtx, call)
+			if isClassifiedStartupFailure(err) {
+				cancelTurn(err)
+			}
+			return res, err
+		}
 	}
 	var liveDiff atomic.Pointer[liveDiffSnapshot]
 	if observe != nil && runRequest.OnUsageUpdate != nil {
@@ -1187,9 +1215,9 @@ func (r *Runner) runAgentTurn(
 			return nil
 		}
 	}
-	turnResult, cleanupScratch, turnErr := runAgentBackendTurnWithToolsUsingLimitPreservingScratch(turnCtx, backend, turnRequest, runRequest.AgentTools, runRequest.AgentToolHandler, wrapConversationUpdates(conversation, func(updateCtx context.Context, update AgentUpdate) error {
+	turnResult, cleanupScratch, turnErr := runAgentBackendTurnWithToolsUsingLimitPreservingScratch(turnCtx, backend, turnRequest, runRequest.AgentTools, toolHandler, wrapConversationUpdates(conversation, func(updateCtx context.Context, update AgentUpdate) error {
 		eventAt := r.now()
-		r.providerUsage.ObserveUpdate(initialIdentity.BackendID, update)
+		r.providerUsage.ObserveUpdateForIdentity(initialIdentity.BackendID, runRequest.turnProviderIdentity, update)
 		head, headObservedAt := progress.diffStats.HeadSHA, progress.diffStatsHeadObservedAt
 		if snapshot := liveDiff.Load(); snapshot != nil {
 			head, headObservedAt = snapshot.stats.HeadSHA, snapshot.headObservedAt
@@ -1246,15 +1274,15 @@ func (r *Runner) runAgentTurn(
 			}
 		}
 		progress.apply(update, eventAt)
-		if targetRefObserver != nil && update.Type == AgentUpdateToolCompleted && failedAgentToolStatus(update.Status) {
-			if deliverableErr := progress.deliverableFailure(update.ItemID, "push"); deliverableErr != nil {
-				deliverableErr.TargetRef = cloneDeliverableTargetRefEvidence(targetRefObserver(updateCtx))
+		if runRequest.targetRefObserver != nil && update.Type == AgentUpdateToolCompleted && failedAgentToolStatus(update.Status) {
+			if deliverableErr := progress.DeliverableFailure(update.ItemID, "push"); deliverableErr != nil {
+				deliverableErr.TargetRef = runprogress.CloneTargetRefEvidence(runRequest.targetRefObserver(updateCtx))
 			}
 		}
 		activity := providerUpdateIsActivity(update)
 		if observe != nil && activity {
 			if runtime, ok := runRequest.Execution.(RuntimeExecution); ok {
-				observation := tracker.NativeRuntimeObservation{LocalAttemptID: runRequest.WorkAttemptID, Generation: runRequest.Generation, HeartbeatAt: eventAt, Identity: result.RuntimeIdentity}
+				observation := tracker.NativeRuntimeObservation{LocalAttemptID: runRequest.WorkAttemptID, Generation: runRequest.Generation, Phase: nativeRuntimePhase(runRequest), HeartbeatAt: eventAt, Identity: result.RuntimeIdentity}
 				observe(func(ctx context.Context) error { return runtime.ObserveRuntime(ctx, observation) })
 			}
 			activity = false
@@ -1270,6 +1298,15 @@ func (r *Runner) runAgentTurn(
 
 		return nil
 	}), r.turnLimit)
+	if cause := context.Cause(turnCtx); isClassifiedStartupFailure(cause) {
+		if turnErr == nil || !isClassifiedStartupFailure(turnErr) {
+			if errors.Is(turnErr, context.Canceled) {
+				turnErr = cause
+			} else {
+				turnErr = errors.Join(cause, turnErr)
+			}
+		}
+	}
 	if finishObservations != nil {
 		turnErr = errors.Join(turnErr, finishObservations())
 	}
@@ -1284,6 +1321,18 @@ func (r *Runner) runAgentTurn(
 		turnResult.SessionID = providerResume.SessionID
 	}
 	result.Compute = stopCompute()
+	if _, ok := runRequest.Execution.(RuntimeExecution); ok {
+		runRequest.activityProfile.SetRuntimePhase("")
+		handoffCtx, handoffCancel := r.boundedCleanupContext(ctx)
+		if obsErr := r.observeRuntimePhase(handoffCtx, runRequest.Execution, runRequest.WorkAttemptID, runRequest.Generation, "finalizing", r.now(), result.RuntimeIdentity); obsErr != nil {
+			if errors.Is(obsErr, ErrExecutionAuthorityUnavailable) {
+				turnErr = errors.Join(turnErr, obsErr)
+			} else if r.logger != nil {
+				r.logger.Warn("native runtime observation unavailable", "issue_id", runRequest.Issue.ID, "error", obsErr)
+			}
+		}
+		handoffCancel()
+	}
 	finishConversationTurn(conversation, ctx, turnResult, turnErr)
 	workerReapErr := r.reapSessionWorkerProcessWithWorkspace(
 		ctx,
@@ -1298,20 +1347,15 @@ func (r *Runner) runAgentTurn(
 	if cause := context.Cause(ctx); cooperativeStopError(cause) || durationLimitError(cause) {
 		turnErr = errors.Join(firstCancellationCause(turnErr, cause, "runner.session"), turnErr, cause)
 	}
-	result.Output = progress.outputText()
-	result.FinalMessage = progress.finalMessage()
-	result.PullRequestUpdated = progress.pullRequestUpdated()
-	result.PullRequestHeadPushed = progress.pullRequestHeadPushed()
-	result.ForgeWriteCompleted = progress.forgeWriteCompleted()
+	result.Output = progress.OutputText()
+	result.FinalMessage = progress.FinalMessage()
+	result.PullRequestUpdated = progress.PullRequestUpdated()
+	result.PullRequestHeadPushed = progress.PullRequestHeadPushed()
+	result.ForgeWriteCompleted = progress.ForgeWriteCompleted()
 	if turnErr == nil {
-		if deliverableErr := progress.deliverableError(); deliverableErr != nil {
+		if deliverableErr := progress.DeliverableError(); deliverableErr != nil {
 			turnErr = deliverableErr
 			result.FinalState = FinalStateFailed
-		} else if turnRequest.DeliverableKind == config.DeliverablePullRequest {
-			if credentialErr := workerCredentialBlockerError(progress.finalMessage()); credentialErr != nil {
-				turnErr = credentialErr
-				result.FinalState = FinalStateFailed
-			}
 		}
 	}
 	result.DeliverableCommands = deliverableCommandEvidenceFromError(turnErr)
@@ -1331,7 +1375,7 @@ func (r *Runner) runAgentTurn(
 	failure := nativeTerminalFailure(turnErr, time.Time{}, false)
 	result.TurnStartRefused = !turnStarted && turnResult.TurnID == "" && failure != nil && failure.Provider == "codex" && failure.Operation == "turn/start" && failure.RPCCode != nil
 	result.ReportedCostMicros, result.CostSource = turnResult.ReportedCostMicros, turnResult.CostSource
-	usageCtx, usageCancel := context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
+	usageCtx, usageCancel := r.completionContext(ctx)
 	turnErr = errors.Join(turnErr, usageReport.report(usageCtx, runRequest.Execution, result, sessionModel, backendKind, r.usagePricerForContext(ctx), true))
 	usageCancel()
 	return agentTurnExecution{
@@ -1340,7 +1384,7 @@ func (r *Runner) runAgentTurn(
 		err:             turnErr,
 		cleanupErr:      cleanupErr,
 		turnStarted:     turnStarted,
-		turnCount:       progress.turnCount(),
+		turnCount:       progress.TurnCount(),
 		lastThreadTotal: usage.LastThreadTotal(),
 	}
 }
@@ -1500,6 +1544,16 @@ func verifyAgentResume(ctx context.Context, backend AgentBackend, process AgentP
 	return verifier.VerifyResume(ctx, process, resume)
 }
 
+func (r *Runner) verifyAgentResume(ctx context.Context, cfg config.Config, backend AgentBackend, selection agentselect.RouteSelection, backendConfig config.AgentBackend, process AgentProcessRequest, resume AgentResume) error {
+	verifyCtx, cancelVerify := r.providerPreflightContext(ctx, cfg)
+	defer cancelVerify()
+	err := verifyAgentResume(verifyCtx, backend, process, resume)
+	if err == nil {
+		return nil
+	}
+	return classifyAgentCapacityError(backend, selection, backendConfig, agentidentity.Identity{}, err, nil, r.now())
+}
+
 func resumeVerifyFatalError(err error) bool {
 	if err == nil {
 		return false
@@ -1507,7 +1561,8 @@ func resumeVerifyFatalError(err error) bool {
 	var ownershipErr *providerLaunchOwnershipError
 	return errors.Is(err, ErrExecutionAuthorityUnavailable) ||
 		errors.Is(err, ErrWorkerProcessReap) ||
-		errors.As(err, &ownershipErr)
+		errors.As(err, &ownershipErr) ||
+		isClassifiedStartupFailure(err)
 }
 
 // buildRunPrompt renders the turn prompt for the run mode and appends the
@@ -2686,7 +2741,7 @@ func (s *runnerRun) executeNativeLanding(ctx context.Context) (RunResult, error)
 	s.afterRunPending = false
 	result, err := s.r.landNativeChange(ctx, s.req, s.landing, s.runWorkspace, s.info, s.workspaceIssue, s.workerGitHub, &s.landingTarget)
 	if err == nil && result.NativeLanding != nil && result.NativeLanding.Landed {
-		err = publishItemPhase(ctx, s.req, s.runWorkspace, s.info, s.workspaceIssue, "merge", s.landingTarget.VersionID)
+		err = s.r.publishItemPhase(ctx, s.req, s.runWorkspace, s.info, s.workspaceIssue, "merge", s.landingTarget.VersionID)
 	}
 	if err == nil && ctx.Err() == nil && executionCancellation(s.req) == nil {
 		err = s.r.recordRound(ctx, s.req, s.runWorkspace, s.info, s.workspaceIssue, "merge", "", result, nil)
@@ -2708,7 +2763,7 @@ func (s *runnerRun) executeNativeLanding(ctx context.Context) (RunResult, error)
 		if s.req.phaseContinuation != nil && s.info.PublicationBranch != "" {
 			publication := s.req
 			publication.phaseReceipts = true
-			if publishErr := publishItemPhase(ctx, publication, s.runWorkspace, s.info, s.workspaceIssue, "implement", ""); publishErr != nil {
+			if publishErr := s.r.publishItemPhase(ctx, publication, s.runWorkspace, s.info, s.workspaceIssue, "implement", ""); publishErr != nil {
 				return result, errors.Join(err, publishErr)
 			}
 		} else if source, ok := s.req.Execution.(ChangeSourceExecution); ok {
@@ -2816,6 +2871,23 @@ func (s *runnerRun) prepareInitialEvidence(ctx context.Context) error {
 	return nil
 }
 
+func (r *Runner) providerPreflightContext(ctx context.Context, cfg config.Config) (context.Context, context.CancelFunc) {
+	budget := durationFromMillis(cfg.Agent.MaxSessionDurationMS)
+	if budget <= 0 {
+		budget = durationFromMillis(config.DefaultMaxSessionDurationMS)
+	}
+	if turn := durationFromMillis(cfg.Agent.MaxTurnDurationMS); turn > 0 && (budget <= 0 || turn < budget) {
+		budget = turn
+	}
+	if budget <= 0 {
+		return ctx, func() {}
+	}
+	if r != nil && r.sessionLimit != nil {
+		return r.sessionLimit(ctx, budget, context.DeadlineExceeded)
+	}
+	return context.WithTimeout(ctx, budget)
+}
+
 func (s *runnerRun) selectBackendAndIdentity(ctx context.Context) error {
 	s.role = s.req.executionRole()
 	selection, backend, backendConfig, err := agentselect.SelectRequestBackend(s.agentRuntime.backendSet(), s.req.selectionRequest(), runworkspace.SelectorContext(s.req.SelectorContext, s.workflow), s.role)
@@ -2849,7 +2921,9 @@ func (s *runnerRun) selectBackendAndIdentity(ctx context.Context) error {
 			*s.returnErr = s.r.agentPreflightError(*s.returnErr, s.cleanupPreflight())
 		}
 	})
-	resolvedOverride := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{
+	preflightCtx, cancelPreflight := s.r.providerPreflightContext(ctx, s.workflow.Config)
+	defer cancelPreflight()
+	resolvedOverride := agentselect.Resolve(preflightCtx, agentselect.ResolveRequest[AgentProcessRequest]{
 		SelectionRequest: s.req.selectionRequest(),
 		Process:          s.processRequest,
 		BaseModel:        baseModel,
@@ -2876,7 +2950,7 @@ func (s *runnerRun) selectBackendAndIdentity(ctx context.Context) error {
 		}
 	}
 	if resolvedOverride.Err != nil {
-		return resolvedOverride.Err
+		return classifyAgentCapacityError(s.backend, s.selection, s.backendConfig, agentidentity.Identity{}, resolvedOverride.Err, nil, s.runStartedAt)
 	}
 	s.planWorkflow = s.workflow
 	s.sessionModel = agentselect.EffectiveModel("", selectedModel, agentselect.DefaultModelForSelection(s.agentRuntime.router, s.role, s.selection))
@@ -2925,8 +2999,10 @@ func (s *runnerRun) prepareResumeAndAdmission(ctx context.Context) (RunResult, b
 		s.turnRecovery = nil
 	}
 	if !s.req.phaseReceipts && !s.planPending && s.mode != RunModeRoutine && s.reviewRecovery == nil && s.turnRecovery == nil {
+		resumeCtx, cancelResume := s.r.providerPreflightContext(ctx, s.workflow.Config)
+		defer cancelResume()
 		var err error
-		s.resumeState, err = s.r.runRequestResumeState(ctx, s.workflow.Config.Agent, s.req, s.sessionModel, s.selection.BackendID, s.backendConfig.Kind, s.role)
+		s.resumeState, err = s.r.runRequestResumeState(resumeCtx, s.workflow.Config.Agent, s.req, s.sessionModel, s.selection.BackendID, s.backendConfig.Kind, s.role)
 		if err != nil {
 			return RunResult{}, false, err
 		}
@@ -3018,7 +3094,7 @@ func (s *runnerRun) finishNativeExecutionSetup(ctx context.Context) error {
 		s.executionIdentity = agentselect.NativeAttemptIdentity(ctx, s.req.Execution, s.role, s.selection.BackendID, &s.turnRequest.Model, &s.turnRequest.ReasoningEffort)
 	}
 	if !s.planPending && s.reviewRecovery == nil && s.turnRecovery == nil {
-		s.resumeState, err = s.r.nativeResume(ctx, &s.req, s.backend, s.processRequest, s.recoveryState, s.resumeState, s.executionIdentity, s.preStartBinding, s.runWorkspace, s.info, s.workspaceIssue)
+		s.resumeState, err = s.r.nativeResume(ctx, &s.req, s.backend, s.selection, s.backendConfig, s.processRequest, s.recoveryState, s.resumeState, s.executionIdentity, s.preStartBinding, s.runWorkspace, s.info, s.workspaceIssue)
 		if err != nil {
 			return err
 		}
@@ -3250,7 +3326,7 @@ func (s *runnerRun) tryRestoredSourceFinalization(ctx context.Context) (RunResul
 	}
 	if repair.incomplete != nil {
 		if s.turnRecovery != nil && s.preStartBinding {
-			s.resumeState, err = s.r.resumeRestoredTurnCorrection(ctx, &s.req, s.turnRecovery.AttemptID, s.agentRuntime, s.backend, s.processRequest, s.executionIdentity, s.recoveryState, s.runWorkspace, s.info, s.workspaceIssue)
+			s.resumeState, err = s.r.resumeRestoredTurnCorrection(ctx, &s.req, s.turnRecovery.AttemptID, s.agentRuntime, s.backend, s.selection, s.backendConfig, s.processRequest, s.executionIdentity, s.recoveryState, s.runWorkspace, s.info, s.workspaceIssue)
 			if err != nil {
 				return result, true, errors.Join(repair, err)
 			}
@@ -3459,7 +3535,7 @@ func (s *runnerRun) buildPromptAndVerifyOrphan(ctx context.Context) error {
 	if !agentResumeStateMatches(s.resumeState, s.sessionModel, s.selection.BackendID, s.backendConfig.Kind, s.role) {
 		verifyErr = errors.New("orphaned session runtime identity no longer matches selected backend, model, and role")
 	} else {
-		verifyErr = verifyAgentResume(ctx, s.backend, s.processRequest, agentResumeFromState(s.resumeState))
+		verifyErr = s.r.verifyAgentResume(ctx, s.workflow.Config, s.backend, s.selection, s.backendConfig, s.processRequest, agentResumeFromState(s.resumeState))
 		if resumeVerifyFatalError(verifyErr) {
 			return verifyErr
 		}
@@ -3642,13 +3718,14 @@ func (s *runnerRun) runWithCheckpoint(_ context.Context, sessionCtx context.Cont
 	s.sessionUsageTurn++
 	runReq.sessionUsageTurn = s.sessionUsageTurn
 	runReq.sessionPriorTokens = s.sessionPriorTokens
+	runReq.targetRefObserver = s.targetRefObserver
 	runReq.resumedThreadBaseline = nil
 	if !agentResumeEmpty(request.Resume) {
 		if prior, ok := s.threadTokens[resumeThreadKey(request.Resume)]; ok {
 			runReq.resumedThreadBaseline = &prior
 		}
 	}
-	execution := s.r.runAgentTurn(sessionCtx, s.backend, request, runReq, s.info, s.workspaceIssue, s.workflow.Config.Agent, s.workflow.Config.Gate.CITriggerLabel, s.targetRefObserver, s.runStartedAt, s.sessionID, identity, s.budgetProjection, s.sessionModel, s.backendConfig.Kind)
+	execution := s.r.runAgentTurn(sessionCtx, s.backend, request, runReq, s.info, s.workspaceIssue, s.workflow.Config.Agent, s.runStartedAt, s.sessionID, identity, s.budgetProjection, s.sessionModel, s.backendConfig.Kind, config.ProviderIdentity(s.backendConfig))
 	s.sessionPriorTokens = addAgentTokenTotals(s.sessionPriorTokens, execution.result.Tokens)
 	completedResume := AgentResume{ThreadID: execution.turnResult.ThreadID, SessionID: execution.turnResult.SessionID}
 	if !agentResumeEmpty(completedResume) {
@@ -3676,6 +3753,7 @@ func (s *runnerRun) runWithCheckpoint(_ context.Context, sessionCtx context.Cont
 
 func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context, cancelSession context.CancelFunc) (RunResult, error) {
 	for {
+		s.req.activityProfile.SetRuntimePhase(nativeRuntimePhase(s.req))
 		execution := s.runWithCheckpoint(ctx, sessionCtx, s.turnRequest, s.req, s.runtimeIdentity)
 		if retirementErr := errors.Join(execution.err, execution.cleanupErr); StopProviderSupervision(s.req.Execution, retirementErr) {
 			s.afterRunPending = false
@@ -3690,6 +3768,7 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 				execution = mergeAgentTurnExecutions(*s.priorSource, execution)
 			}
 		}
+		execution.err = classifyAgentCapacityError(s.backend, s.selection, s.backendConfig, execution.result.RuntimeIdentity, execution.err, execution.result.RateLimits, s.runStartedAt)
 		shouldContinue, doneResult, doneErr, done := s.handleRoundDeadline(ctx, sessionCtx, &execution)
 		if done {
 			return doneResult, doneErr
@@ -3701,7 +3780,6 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 		if !s.usingOrphanPrompt {
 			s.r.rememberPrompt(s.promptKey, s.prompt, execution)
 		}
-		execution.err = classifyAgentCapacityError(s.backend, s.selection, s.backendConfig, execution.result.RuntimeIdentity, execution.err, execution.result.RateLimits, s.runStartedAt)
 		s.retryAfterResumeFailure(ctx, sessionCtx, &execution)
 		if s.req.ForgeRetry != nil && forgeRetryReadOperation(s.req.ForgeRetry.Operation) {
 			execution.result.ForgeWriteCompleted = true
@@ -3724,13 +3802,8 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 		s.afterRunPending = false
 		afterRunCtx := ctx
 		afterRunCancel := func() {}
-		if turnErr == nil {
-			timeout := s.r.afterRunTimeout
-			if s.req.Execution != nil && s.mode == RunModeImplement {
-				// Native finalization runs the configured source gate on the
-				// finalized head. It needs the work budget, not the cleanup budget.
-				timeout = s.r.sourceFinalizationTimeout(s.workflow.Config, s.backendConfig)
-			}
+		if turnErr == nil && s.req.Execution != nil && s.mode == RunModeImplement {
+			timeout := s.r.sourceFinalizationTimeout(s.workflow.Config, s.backendConfig)
 			afterRunCtx, afterRunCancel = s.r.sourceFinalizationContext(ctx, s.req, timeout)
 		}
 		defer afterRunCancel()
@@ -3773,7 +3846,7 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 			}
 		}
 		if s.nativeImplement && errors.Is(context.Cause(sessionCtx), ErrSessionDurationExceeded) &&
-			!errors.Is(execution.err, ErrSessionDurationExceeded) && ctx.Err() == nil && turnErr != nil && !resumeVerifyFatalError(turnErr) {
+			!errors.Is(execution.err, ErrSessionDurationExceeded) && ctx.Err() == nil && turnErr != nil && !resumeVerifyFatalError(turnErr) && !isClassifiedStartupFailure(turnErr) {
 			execution.result = result
 			s.priorSource = &execution
 			afterRunCancel()
@@ -3783,11 +3856,17 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 	}
 }
 
+func isClassifiedStartupFailure(err error) bool {
+	capacity, ok := backendcapacity.As(err)
+	return ok && backendcapacity.IsStartupFailureKind(capacity.Details.Kind)
+}
+
 func (s *runnerRun) handleRoundDeadline(ctx context.Context, sessionCtx context.Context, execution *agentTurnExecution) (bool, RunResult, error, bool) {
 	var providerTimeout *sessiontimeout.Error
 	timedOut := errors.As(execution.err, &providerTimeout)
 	reviewDue := errors.Is(execution.err, ErrTurnDurationExceeded)
 	if !s.nativeImplement || (!timedOut && !reviewDue) || execution.cleanupErr != nil ||
+		isClassifiedStartupFailure(execution.err) ||
 		errors.Is(execution.err, ErrSessionMemoryCeilingExceeded) || sessionCtx.Err() != nil {
 		return false, RunResult{}, nil, false
 	}
@@ -3897,7 +3976,7 @@ func (s *runnerRun) finalizeTurnExecution(ctx context.Context, cancelSession con
 			expectedRemoteHead = s.req.Issue.PullRequest.HeadSHA
 		}
 		cancelSession()
-		result, turnErr = s.r.verifyMergeFallback(context.WithoutCancel(ctx), s.runWorkspace, s.info, s.workspaceIssue, workspace.MergePrepareOptions{
+		result, turnErr = s.r.verifyMergeFallback(ctx, s.runWorkspace, s.info, s.workspaceIssue, workspace.MergePrepareOptions{
 			TargetBranch:       targetBranch,
 			VerifyResolution:   true,
 			IssueDescription:   s.req.Issue.Description,
@@ -3912,14 +3991,11 @@ func (s *runnerRun) finalizeTurnExecution(ctx context.Context, cancelSession con
 	turnErr = classifyForgeDeliverableError(turnErr, s.forgeHost, result.PullRequestHeadPushed)
 	result.budgetProjection = s.budgetProjection
 	if errors.Is(turnErr, ErrSessionDurationExceeded) && ctx.Err() == nil {
-		probeCtx, cancelProbe := context.WithTimeout(ctx, s.r.afterRunTimeout)
-		diff := s.sessionProgress.refreshSnapshot(probeCtx)
-		cancelProbe()
+		diff := s.sessionProgress.refreshSnapshot(ctx)
 		if !diff.Empty() {
 			result.DiffStats = diff
 		}
 		result.FinalState = finalStateForTurnError(turnErr)
-
 	}
 	var deliverableState *workspace.DeliverableState
 	var exhaustedDeliverable *DeliverableRecoveryError
@@ -4019,7 +4095,7 @@ func (s *runnerRun) verifyContinuationResume(ctx context.Context, resume AgentRe
 	if agentResumeEmpty(resume) {
 		return AgentResume{}, nil, nil
 	}
-	verifyErr := verifyAgentResume(ctx, s.backend, s.processRequest, resume)
+	verifyErr := s.r.verifyAgentResume(ctx, s.workflow.Config, s.backend, s.selection, s.backendConfig, s.processRequest, resume)
 	if verifyErr == nil {
 		return resume, nil, nil
 	}
@@ -4048,6 +4124,7 @@ func (s *runnerRun) observeResumeFallback(ctx context.Context, verifyErr error) 
 }
 
 func (s *runnerRun) handleInSessionReview(sessionCtx context.Context, afterRunCtx context.Context, execution *agentTurnExecution, result *RunResult) (bool, error) {
+	s.req.activityProfile.SetRuntimePhase("")
 	feedback, reviewErr := s.req.reviewSource(afterRunCtx, result, s.req.retainedReview)
 	turnErr := reviewErr
 	change := result.NativeChange
@@ -4099,6 +4176,7 @@ func (s *runnerRun) continuationPrompt(resume AgentResume, instruction string) s
 
 func (s *runnerRun) finishRunResult(ctx context.Context, result RunResult, turnErr error, cleanupErr error, cleanupWorkspace bool, turns int64, turnResult AgentTurnResult, deliverableState *workspace.DeliverableState) (RunResult, error) {
 	if result.TurnStarted && cleanupErr == nil && ctx.Err() == nil &&
+		!isClassifiedStartupFailure(turnErr) &&
 		!errors.Is(turnErr, ErrSessionMemoryCeilingExceeded) && executionCancellation(s.req) == nil {
 		turnErr = errors.Join(turnErr, s.r.recordRound(ctx, s.req, s.runWorkspace, s.info, s.workspaceIssue, "implement", s.deadlines.Evidence(), result, turnErr))
 	}
@@ -4111,11 +4189,7 @@ func (s *runnerRun) finishRunResult(ctx context.Context, result RunResult, turnE
 		telemetry.DetentSessionIDKey, s.sessionID,
 		"workspace_path", s.info.Path,
 	)
-	finalizationCtx := ctx
-	finalizationCancel := func() {}
-	if turnErr == nil {
-		finalizationCtx, finalizationCancel = s.r.finalizationContext(context.WithoutCancel(ctx), s.r.afterRunTimeout, NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
-	}
+	finalizationCtx, finalizationCancel := s.r.completionContext(ctx)
 	defer finalizationCancel()
 	if s.mode == RunModeImplement && s.workflow.Config.Deliverable.Kind == config.DeliverableArtifact {
 		finalArtifactEvidence := s.r.observeWorkspaceArtifactEvidence(s.runWorkspace, finalizationCtx, s.info, s.workspaceIssue, "final")
@@ -4123,7 +4197,7 @@ func (s *runnerRun) finishRunResult(ctx context.Context, result RunResult, turnE
 	}
 	if turnErr != nil {
 		if s.mode == RunModeImplement && errors.Is(turnErr, ErrNativeRecoveryRequired) {
-			diffCtx, cancelDiff := s.r.finalizationContext(context.WithoutCancel(ctx), s.r.afterRunTimeout, NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
+			diffCtx, cancelDiff := s.r.completionContext(ctx)
 			if diffStat, err := s.runWorkspace.DiffStat(diffCtx, s.info, s.workspaceIssue); err == nil {
 				result.DiffStats = runobserve.DiffStatsFromWorkspace(diffStat)
 				_, result.DiffStats.RecoveryStateExpected = s.runWorkspace.(workspace.RecoveryStateProvider)
@@ -4202,18 +4276,18 @@ func (r *Runner) reconcileFailedPushPublication(
 		return execution
 	}
 
-	targetRef := cloneDeliverableTargetRefEvidence(pushErrors[0].TargetRef)
+	targetRef := runprogress.CloneTargetRefEvidence(pushErrors[0].TargetRef)
 	if targetRef == nil {
 		targetRef = deliverableTargetRefEvidence(info.PublishBranch(), initial, workspaceDeliverableStateObservation{})
 	}
 	finalState := r.observeWorkspaceDeliverableState(backend, ctx, info, issue, "final_command_reconciliation")
-	targetRef = finalizeDeliverableTargetRefEvidence(targetRef, finalState)
+	targetRef = runprogress.FinalizeTargetRefEvidence(targetRef, targetRefObservation(finalState))
 	if len(execution.result.DeliverableCommands) == 0 {
 		execution.result.DeliverableCommands = deliverableCommandEvidenceFromError(execution.err)
 	}
 	for index := range execution.result.DeliverableCommands {
 		if execution.result.DeliverableCommands[index].OperationClass == "push" {
-			execution.result.DeliverableCommands[index].TargetRef = cloneDeliverableTargetRefEvidence(targetRef)
+			execution.result.DeliverableCommands[index].TargetRef = runprogress.CloneTargetRefEvidence(targetRef)
 		}
 	}
 	if !targetRef.AdvancedToLocalHead || !onlyDeliverableErrors {
@@ -4349,102 +4423,11 @@ func IsDeliverableConfigurationError(err error) bool {
 	return false
 }
 
-func workerCredentialBlockerError(message string) error {
-	message = strings.TrimSpace(message)
-	if message == "" {
-		return nil
-	}
-	firstLine, _, _ := strings.Cut(message, "\n")
-	firstLine = strings.TrimSpace(strings.TrimLeft(firstLine, "#>*_- "))
-	blocked := strings.HasPrefix(strings.ToLower(firstLine), "blocked") || strings.HasPrefix(strings.ToLower(firstLine), "work is blocked")
-	credentialBlocker := blocked && workerGitHubCredentialFailureDetail(message)
-	supportRequest := workerGitHubSupportRequest(message)
-	if !credentialBlocker && !supportRequest {
-		return nil
-	}
-	return &DeliverableCommandError{
-		OperationClass: "pull_request",
-		Operation:      "create_pull_request",
-		Status:         "blocked",
-		Message:        runprogress.TruncateDeliverableDetail(firstLine),
-		Body:           runprogress.TruncateDeliverableDetail(message),
-		ApprovalDenied: supportRequest,
-	}
-}
-
-// workerGitHubSupportRequest catches final messages that ask a person to repair
-// worker access or perform a GitHub write. Those are instance failures even
-// when the worker phrases them as a question instead of a blocked report.
-func workerGitHubSupportRequest(detail string) bool {
-	detail = strings.ToLower(strings.TrimSpace(detail))
-	if !strings.Contains(detail, "?") {
-		return false
-	}
-	githubScoped := false
-	for _, marker := range []string{"github", "gh cli", "gh auth", "pull request", "open the pr", "open pr"} {
-		if strings.Contains(detail, marker) {
-			githubScoped = true
-			break
-		}
-	}
-	if !githubScoped {
-		return false
-	}
+func deliverableCredentialFailureDetail(detail string) bool {
 	if githubCredentialFailureDetail(detail) {
 		return true
 	}
-	if strings.Contains(detail, "write access") {
-		for _, action := range []string{"you enable", "you grant", "you allow"} {
-			if strings.Contains(detail, action) {
-				return true
-			}
-		}
-	}
-	for _, marker := range []string{"enable write", "allow write", "open manually", "open the pull request manually", "open the pr manually", "you manually open"} {
-		if strings.Contains(detail, marker) {
-			return true
-		}
-	}
-	return false
-}
-
-func workerGitHubCredentialFailureDetail(detail string) bool {
-	detail = strings.ToLower(strings.TrimSpace(detail))
-	if !githubCredentialFailureDetail(detail) {
-		return false
-	}
-	for _, marker := range []string{
-		"github",
-		"gh auth",
-		"gh issue",
-		"gh pr",
-		"gh api",
-		"git clone",
-		"git fetch",
-		"git push",
-		"could not read username",
-		"permission denied (publickey)",
-	} {
-		if strings.Contains(detail, marker) {
-			return true
-		}
-	}
-	return false
-}
-
-func deliverableCredentialFailureDetail(detail string) bool {
-	if githubCredentialFailureDetail(detail) || workerGitHubSupportRequest(detail) {
-		return true
-	}
-	detail = strings.ToLower(strings.TrimSpace(detail))
-	for _, phrase := range []string{
-		"executable file not found",
-	} {
-		if strings.Contains(detail, phrase) {
-			return true
-		}
-	}
-	return false
+	return strings.Contains(strings.ToLower(strings.TrimSpace(detail)), "executable file not found")
 }
 
 func githubCredentialFailureDetail(detail string) bool {
@@ -4494,7 +4477,7 @@ func deliverableCommandEvidenceFromError(err error) []DeliverableCommandEvidence
 			ExitCode:       cloneIntPointer(deliverableErr.ExitCode),
 			Outcome:        "failed",
 			ApprovalDenied: deliverableErr.ApprovalDenied,
-			TargetRef:      cloneDeliverableTargetRefEvidence(deliverableErr.TargetRef),
+			TargetRef:      runprogress.CloneTargetRefEvidence(deliverableErr.TargetRef),
 		})
 	}
 	return evidence
@@ -4761,98 +4744,17 @@ func (r *Runner) observeWorkspaceDeliverableState(
 	return workspaceDeliverableStateObservation{supported: true, err: err.Error()}
 }
 
+func targetRefObservation(obs workspaceDeliverableStateObservation) runprogress.TargetRefObservation {
+	return runprogress.TargetRefObservation{
+		Remote: obs.state.Remote, RemoteRef: obs.state.RemoteRef,
+		LocalHeadSHA: obs.state.LocalHeadSHA, RemoteHeadSHA: obs.state.RemoteHeadSHA,
+		RemoteBranchExists: obs.state.RemoteBranchExists,
+		Supported:          obs.supported, Observed: obs.observed, Err: obs.err,
+	}
+}
+
 func deliverableTargetRefEvidence(branch string, initial workspaceDeliverableStateObservation, postCommand workspaceDeliverableStateObservation) *DeliverableTargetRefEvidence {
-	evidence := &DeliverableTargetRefEvidence{
-		Remote:              "origin",
-		Ref:                 "refs/heads/" + strings.TrimSpace(branch),
-		InitialObserved:     initial.observed,
-		PostCommandObserved: postCommand.observed,
-	}
-	if initial.observed {
-		evidence.Remote = firstNonBlankString(initial.state.Remote, evidence.Remote)
-		evidence.Ref = firstNonBlankString(initial.state.RemoteRef, evidence.Ref)
-		evidence.InitialRemoteHeadSHA = strings.TrimSpace(initial.state.RemoteHeadSHA)
-		evidence.InitialRemoteRefExists = initial.state.RemoteBranchExists
-	}
-	if postCommand.observed {
-		evidence.Remote = firstNonBlankString(postCommand.state.Remote, evidence.Remote)
-		evidence.Ref = firstNonBlankString(postCommand.state.RemoteRef, evidence.Ref)
-		evidence.PostCommandLocalHeadSHA = strings.TrimSpace(postCommand.state.LocalHeadSHA)
-		evidence.PostCommandRemoteHeadSHA = strings.TrimSpace(postCommand.state.RemoteHeadSHA)
-		evidence.PostCommandRemoteRefExists = postCommand.state.RemoteBranchExists
-	}
-	errorsFound := make([]string, 0, 2)
-	if initial.err != "" {
-		errorsFound = append(errorsFound, "initial: "+initial.err)
-	} else if !initial.supported {
-		errorsFound = append(errorsFound, "initial: workspace backend does not provide deliverable state")
-	}
-	if postCommand.err != "" {
-		errorsFound = append(errorsFound, "post-command: "+postCommand.err)
-	} else if !postCommand.supported {
-		errorsFound = append(errorsFound, "post-command: workspace backend does not provide deliverable state")
-	}
-	evidence.CheckError = strings.Join(errorsFound, "; ")
-	evidence.AdvancedToLocalHead = evidence.InitialObserved &&
-		evidence.PostCommandObserved &&
-		evidence.PostCommandRemoteRefExists &&
-		evidence.PostCommandLocalHeadSHA != "" &&
-		evidence.PostCommandRemoteHeadSHA == evidence.PostCommandLocalHeadSHA &&
-		(!evidence.InitialRemoteRefExists || evidence.InitialRemoteHeadSHA != evidence.PostCommandRemoteHeadSHA)
-	return evidence
-}
-
-func finalizeDeliverableTargetRefEvidence(evidence *DeliverableTargetRefEvidence, finalState workspaceDeliverableStateObservation) *DeliverableTargetRefEvidence {
-	evidence = cloneDeliverableTargetRefEvidence(evidence)
-	if evidence == nil {
-		evidence = &DeliverableTargetRefEvidence{}
-	}
-	evidence.FinalObserved = finalState.observed
-	if finalState.observed {
-		evidence.FinalLocalHeadSHA = strings.TrimSpace(finalState.state.LocalHeadSHA)
-		evidence.FinalRemoteHeadSHA = strings.TrimSpace(finalState.state.RemoteHeadSHA)
-		evidence.FinalRemoteRefExists = finalState.state.RemoteBranchExists
-	}
-	finalError := ""
-	if finalState.err != "" {
-		finalError = "final: " + finalState.err
-	} else if !finalState.supported {
-		finalError = "final: workspace backend does not provide deliverable state"
-	}
-	evidence.CheckError = strings.Join(nonBlankStrings(evidence.CheckError, finalError), "; ")
-	evidence.AdvancedToLocalHead = evidence.AdvancedToLocalHead &&
-		evidence.FinalObserved &&
-		evidence.FinalRemoteRefExists &&
-		evidence.FinalLocalHeadSHA == evidence.PostCommandRemoteHeadSHA &&
-		evidence.FinalRemoteHeadSHA == evidence.PostCommandRemoteHeadSHA
-	return evidence
-}
-
-func cloneDeliverableTargetRefEvidence(evidence *DeliverableTargetRefEvidence) *DeliverableTargetRefEvidence {
-	if evidence == nil {
-		return nil
-	}
-	clone := *evidence
-	return &clone
-}
-
-func firstNonBlankString(values ...string) string {
-	for _, value := range values {
-		if value = strings.TrimSpace(value); value != "" {
-			return value
-		}
-	}
-	return ""
-}
-
-func nonBlankStrings(values ...string) []string {
-	result := make([]string, 0, len(values))
-	for _, value := range values {
-		if value = strings.TrimSpace(value); value != "" {
-			result = append(result, value)
-		}
-	}
-	return result
+	return runprogress.BuildTargetRefEvidence(branch, targetRefObservation(initial), targetRefObservation(postCommand))
 }
 
 func applyDeliverableState(diffStats *DiffStats, state *workspace.DeliverableState) {
@@ -4934,11 +4836,13 @@ func budgetRefusalFromDecision(issue connector.Issue, refusal budget.Refusal) *B
 
 func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValue gate.ValidatorResult, returnErr error) {
 	role := RoleValidator
+	runtimePhase := "validation"
 	if req.implementationReview {
 		if req.NativeVersion == nil {
 			return gate.ValidatorResult{}, errors.New("independent native review requires an immutable version")
 		}
 		role = RoleReview
+		runtimePhase = "review"
 	}
 	release := r.keepAwake(ctx)
 	defer release()
@@ -5064,6 +4968,11 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 				return receipt.Command == configured.Run && (req.retainedReview != nil && req.retainedReview.validation != nil &&
 					req.retainedReview.validation.ReceiptID != "" && receipt.ReceiptID == req.retainedReview.validation.ReceiptID || commands.canReuse(ctx, receipt))
 			}) {
+				if err := r.observeRuntimePhase(ctx, req.usageExecution, req.workAttemptID, req.generation, runtimePhase, r.now()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
+					return gate.ValidatorResult{}, err
+				} else if err != nil && r.logger != nil {
+					r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+				}
 				if _, err := commands.execute(ctx, configured.Run, true); err != nil {
 					return gate.ValidatorResult{}, err
 				}
@@ -5125,9 +5034,11 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	if err != nil {
 		return gate.ValidatorResult{}, err
 	}
-	resolvedSelection := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: agentselect.SelectionRequest{Issue: req.Issue}, Process: processRequest, BaseModel: baseModel, Role: role, Config: workflow.Config, BackendConfig: backendConfig, Backend: backend})
+	preflightCtx, cancelPreflight := r.providerPreflightContext(ctx, workflow.Config)
+	defer cancelPreflight()
+	resolvedSelection := agentselect.Resolve(preflightCtx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: agentselect.SelectionRequest{Issue: req.Issue}, Process: processRequest, BaseModel: baseModel, Role: role, Config: workflow.Config, BackendConfig: backendConfig, Backend: backend})
 	if err := r.agentPreflightError(resolvedSelection.Err, cleanupPreflight()); err != nil {
-		return gate.ValidatorResult{}, err
+		return gate.ValidatorResult{}, classifyAgentCapacityError(backend, selection, backendConfig, agentidentity.Identity{}, err, nil, r.now())
 	}
 	selectedModel = resolvedSelection.Model
 	sessionModel := agentselect.EffectiveModel("", selectedModel, agentselect.DefaultModelForSelection(agentRuntime.router, role, selection))
@@ -5145,11 +5056,13 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		runtimeIdentity.ReasoningEffort = agentidentity.NewValue(resolvedSelection.Effort, agentidentity.ProvenanceConfigured)
 	}
 	runReq := RunRequest{
-		workspaceBackend: runWorkspace, Issue: req.Issue,
-		StartedAt:        req.StartedAt,
-		SelectorContext:  req.SelectorContext,
-		OnUsageUpdate:    req.OnUsageUpdate,
-		OnActivityUpdate: req.OnActivityUpdate,
+		turnProviderIdentity: config.ProviderIdentity(backendConfig),
+		workspaceBackend:     runWorkspace,
+		Issue:                req.Issue,
+		StartedAt:            req.StartedAt,
+		SelectorContext:      req.SelectorContext,
+		OnUsageUpdate:        req.OnUsageUpdate,
+		OnActivityUpdate:     req.OnActivityUpdate,
 	}
 	cacheCtx, releaseCache, err := toolcache.UseFromContext(ctx)
 	if err != nil {
@@ -5161,7 +5074,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		return gate.ValidatorResult{}, err
 	}
 	runReq.StartedAt = startedAt
-	activityProfile := r.startActivityProfile(ctx, runReq, sessionID, info.Path, workflow, "validation")
+	activityProfile := r.startActivityProfile(ctx, runReq, sessionID, info.Path, workflow, runtimePhase)
 	defer activityProfile.Finish()
 	sessionDuration := durationFromMillis(workflow.Config.Agent.MaxSessionDurationMS)
 	sessionCtx, cancelSession := r.sessionLimit(
@@ -5185,6 +5098,11 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	progress.apply(AgentUpdate{Type: AgentUpdateRuntimeIdentity, RuntimeIdentity: runtimeIdentity}, eventAt)
 	if err := r.publishRunUpdate(sessionCtx, runReq, info, workspaceIssue, progress, runResult, eventAt, runStartedAt, sessionID, false, false); err != nil {
 		return gate.ValidatorResult{}, err
+	}
+	if err := r.observeRuntimePhase(sessionCtx, req.usageExecution, req.workAttemptID, req.generation, runtimePhase, eventAt, runtimeIdentity); errors.Is(err, ErrExecutionAuthorityUnavailable) {
+		return gate.ValidatorResult{}, err
+	} else if err != nil && r.logger != nil {
+		r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
 	}
 	var output strings.Builder
 	usage := runobserve.NewSessionTokenUsage(false)
@@ -5236,6 +5154,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		turnReadOnly = false
 		worker.cleanupRoot = snapshotDir
 	}
+	var turnIdentityErr error
 	turnResult, cleanupScratch, turnErr := runAgentBackendTurnWithToolsUsingLimitPreservingScratch(turnCtx, backend, AgentTurnRequest{
 		acknowledgeProcess:  r.acknowledgeProviderProcess(sessionCtx, worker, ""),
 		ReadOnly:            turnReadOnly,
@@ -5260,7 +5179,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		reserveScratch:      r.reserveSessionWorkerScratch(sessionID, turnWorkspace, ""),
 	}, validationTools, validationHandler, func(updateCtx context.Context, update AgentUpdate) error {
 		eventAt := r.now()
-		r.providerUsage.ObserveUpdate(runtimeIdentity.BackendID, update)
+		r.providerUsage.ObserveUpdateForIdentity(runtimeIdentity.BackendID, config.ProviderIdentity(backendConfig), update)
 		observeActivity(activityProfile, update, eventAt, workspaceIssue.PullRequestHeadSHA, runStartedAt)
 		if update.Type == AgentUpdateTokenUsage {
 			update.Tokens = usage.Normalize(update.Tokens)
@@ -5286,6 +5205,9 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		}
 		previousIdentity := runResult.RuntimeIdentity
 		applyAgentUpdate(&runResult, update)
+		if turnIdentityErr == nil && (runResult.RuntimeIdentity.ResolvedModel.Value != "" || runResult.RuntimeIdentity.BackendID != selection.BackendID || !strings.EqualFold(runResult.RuntimeIdentity.BackendKind, backendConfig.Kind)) {
+			turnIdentityErr = agentselect.VerifyStageExecutionIdentity(role, selection.BackendID, backendConfig.Kind, sessionModel, runResult.RuntimeIdentity, false)
+		}
 		if !update.AuxiliaryTurn && (update.Type == AgentUpdateTurnStarted || strings.TrimSpace(update.TurnID) != "") {
 			runResult.TurnStarted = true
 		}
@@ -5303,6 +5225,11 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		if err := turnObservationError(updateCtx, r.publishRunUpdate(updateCtx, runReq, info, workspaceIssue, progress, runResult, eventAt, runStartedAt, sessionID, providerUpdateIsActivity(update), isCompletedAgentTurn(update))); err != nil {
 			return err
 		}
+		if providerUpdateIsActivity(update) {
+			if err := turnObservationError(updateCtx, r.observeRuntimePhase(updateCtx, req.usageExecution, req.workAttemptID, req.generation, runtimePhase, eventAt, runResult.RuntimeIdentity)); err != nil {
+				return err
+			}
+		}
 		if err := r.enforceSessionTokenCeiling(workflow.Config.Agent, req.Issue, update); err != nil {
 			return err
 		}
@@ -5313,7 +5240,14 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	}
 	runResult.Compute = stopCompute()
 	runResult.ReportedCostMicros, runResult.CostSource = turnResult.ReportedCostMicros, turnResult.CostSource
-	usageCtx, usageCancel := context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
+	usageCtx, usageCancel := r.completionContext(ctx)
+	if err := r.observeRuntimePhase(usageCtx, req.usageExecution, req.workAttemptID, req.generation, "finalizing", r.now(), runResult.RuntimeIdentity); err != nil {
+		if errors.Is(err, ErrExecutionAuthorityUnavailable) {
+			turnErr = errors.Join(turnErr, err)
+		} else if r.logger != nil {
+			r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+		}
+	}
 	turnErr = errors.Join(turnErr, usageReport.report(usageCtx, req.usageExecution, runResult, sessionModel, backendConfig.Kind, r.usagePricerForContext(ctx), true))
 	usageCancel()
 	workerReapErr := r.reapSessionWorkerProcessWithWorkspace(
@@ -5363,22 +5297,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		r.logWorkerEvent(req.Issue, "worker_check_finished", checkFinishedAttrs...)
 	}
 
-	var treeErr error
-	if expected := strings.TrimSpace(workspaceIssue.PullRequestHeadSHA); expected != "" {
-		if provider, ok := runWorkspace.(workspace.HeadProvider); ok {
-			checkedOut, err := provider.Head(ctx, info, workspaceIssue)
-			if err != nil {
-				treeErr = fmt.Errorf("%w: read validation workspace head before cleanup: %w", ErrValidatorInfrastructure, err)
-			} else if checkedOut = strings.TrimSpace(checkedOut); checkedOut != expected {
-				treeErr = fmt.Errorf("%w: validation head mismatch before cleanup: workspace %s, PR evidence %s", ErrValidatorInfrastructure, checkedOut, expected)
-			}
-		}
-		if verifier, ok := runWorkspace.(workspace.ReviewTreeVerifier); ok {
-			if err := verifier.VerifyReviewTree(ctx, info, workspaceIssue); err != nil {
-				treeErr = errors.Join(treeErr, fmt.Errorf("%w: validation workspace changed during review: %w", ErrValidatorInfrastructure, err))
-			}
-		}
-	}
+	treeErr := verifyValidationWorkspaceTree(ctx, runWorkspace, info, workspaceIssue, "before cleanup")
 	if afterRunPending {
 		r.afterRun(ctx, runWorkspace, info, workspaceIssue)
 		afterRunPending = false
@@ -5390,21 +5309,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 
 	finishedAt := r.now().UTC()
 	runResult.Tokens.RuntimeSeconds = runtimeSeconds(runStartedAt, finishedAt)
-	if strings.TrimSpace(workspaceIssue.PullRequestHeadSHA) != "" {
-		if provider, ok := runWorkspace.(workspace.HeadProvider); ok {
-			checkedOut, err := provider.Head(ctx, info, workspaceIssue)
-			if err != nil {
-				treeErr = errors.Join(treeErr, fmt.Errorf("%w: read validation workspace head after cleanup: %w", ErrValidatorInfrastructure, err))
-			} else if checkedOut = strings.TrimSpace(checkedOut); checkedOut != strings.TrimSpace(workspaceIssue.PullRequestHeadSHA) {
-				treeErr = errors.Join(treeErr, fmt.Errorf("%w: validation head mismatch after cleanup: workspace %s, PR evidence %s", ErrValidatorInfrastructure, checkedOut, strings.TrimSpace(workspaceIssue.PullRequestHeadSHA)))
-			}
-		}
-		if verifier, ok := runWorkspace.(workspace.ReviewTreeVerifier); ok {
-			if err := verifier.VerifyReviewTree(ctx, info, workspaceIssue); err != nil {
-				treeErr = errors.Join(treeErr, fmt.Errorf("%w: validation workspace changed after review: %w", ErrValidatorInfrastructure, err))
-			}
-		}
-	}
+	treeErr = errors.Join(treeErr, verifyValidationWorkspaceTree(ctx, runWorkspace, info, workspaceIssue, "after cleanup"))
 	if turnErr != nil {
 		runResult.FinalState = finalStateForTurnError(turnErr)
 		return gate.ValidatorResult{}, errors.Join(
@@ -5421,6 +5326,18 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		return gate.ValidatorResult{}, errors.Join(treeErr,
 			r.finishSession(ctx, sessionID, sessionStarted, runReq.WorkAttemptID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0))
 	}
+	requireObserved := agentselect.HasExplicitStageSelection(workflow.Config.EffectiveModelSelection(), role)
+	identityErr := turnIdentityErr
+	if identityErr == nil {
+		identityErr = agentselect.VerifyStageExecutionIdentity(role, selection.BackendID, backendConfig.Kind, sessionModel, runResult.RuntimeIdentity, requireObserved)
+	}
+	if identityErr != nil {
+		runResult.FinalState = FinalStateFailed
+		return gate.ValidatorResult{}, errors.Join(
+			fmt.Errorf("%w: %w", ErrValidatorInfrastructure, identityErr),
+			r.finishSession(ctx, sessionID, sessionStarted, runReq.WorkAttemptID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0),
+		)
+	}
 
 	validation, err := parseValidatorResult(output.String())
 	if err != nil {
@@ -5429,23 +5346,6 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 			fmt.Errorf("%w: parse validator result: %w", ErrValidatorInfrastructure, err),
 			r.finishSession(ctx, sessionID, sessionStarted, runReq.WorkAttemptID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0),
 		)
-	}
-	if expected := strings.TrimSpace(workspaceIssue.PullRequestHeadSHA); expected != "" {
-		if provider, ok := runWorkspace.(workspace.HeadProvider); ok {
-			checkedOut, headErr := provider.Head(ctx, info, workspaceIssue)
-			if headErr != nil {
-				return gate.ValidatorResult{}, errors.Join(
-					fmt.Errorf("%w: read validation workspace head: %w", ErrValidatorInfrastructure, headErr),
-					r.finishSession(ctx, sessionID, sessionStarted, runReq.WorkAttemptID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0),
-				)
-			}
-			if checkedOut = strings.TrimSpace(checkedOut); checkedOut != expected {
-				return gate.ValidatorResult{}, errors.Join(
-					fmt.Errorf("%w: validation head mismatch: workspace %s, PR evidence %s", ErrValidatorInfrastructure, checkedOut, expected),
-					r.finishSession(ctx, sessionID, sessionStarted, runReq.WorkAttemptID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0),
-				)
-			}
-		}
 	}
 	var finalization *sessionmodel.Finalization
 	defer func() {
@@ -5489,6 +5389,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 			return gate.ValidatorResult{}, errors.New("native validation session is unavailable")
 		}
 		finalization = r.sessionFinalization(ctx, sessionID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0)
+		activityProfile.SetRuntimePhase("")
 		return req.complete(ctx, validation, finalization)
 	}
 	return validation, nil
@@ -5507,6 +5408,28 @@ func verifyValidatorRequest(req ValidatorRequest) error {
 		return fmt.Errorf("%w: validator diff differs from immutable native version", ErrValidatorInfrastructure)
 	}
 	return nil
+}
+
+func verifyValidationWorkspaceTree(ctx context.Context, runWorkspace workspace.Backend, info workspace.Info, issue workspace.Issue, stage string) error {
+	expected := strings.TrimSpace(issue.PullRequestHeadSHA)
+	if expected == "" {
+		return nil
+	}
+	var treeErr error
+	if provider, ok := runWorkspace.(workspace.HeadProvider); ok {
+		checkedOut, err := provider.Head(ctx, info, issue)
+		if err != nil {
+			treeErr = fmt.Errorf("%w: read validation workspace head %s: %w", ErrValidatorInfrastructure, stage, err)
+		} else if checkedOut = strings.TrimSpace(checkedOut); checkedOut != expected {
+			treeErr = fmt.Errorf("%w: validation head mismatch %s: workspace %s, PR evidence %s", ErrValidatorInfrastructure, stage, checkedOut, expected)
+		}
+	}
+	if verifier, ok := runWorkspace.(workspace.ReviewTreeVerifier); ok {
+		if err := verifier.VerifyReviewTree(ctx, info, issue); err != nil {
+			treeErr = errors.Join(treeErr, fmt.Errorf("%w: validation workspace changed %s: %w", ErrValidatorInfrastructure, stage, err))
+		}
+	}
+	return treeErr
 }
 
 func verifyValidatorDiff(issue connector.Issue, diff *connector.ValidationDiff) error {
@@ -6463,42 +6386,6 @@ func runprogressUpdate(update AgentUpdate) runprogress.Update {
 	}
 }
 
-func (p *agentRunProgress) pullRequestUpdated() bool {
-	return p.PullRequestUpdated()
-}
-
-func (p *agentRunProgress) deliverableFailure(itemID string, class string) *DeliverableCommandError {
-	return p.DeliverableFailure(itemID, class)
-}
-
-func (p *agentRunProgress) pullRequestHeadPushed() bool {
-	return p.PullRequestHeadPushed()
-}
-
-func (p *agentRunProgress) forgeWriteCompleted() bool {
-	return p.ForgeWriteCompleted()
-}
-
-func (p *agentRunProgress) deliverableError() error {
-	return p.DeliverableError()
-}
-
-func (p *agentRunProgress) turnCount() int {
-	return p.TurnCount()
-}
-
-func (p *agentRunProgress) recentActivity() []telemetry.ActivityEvent {
-	return p.RecentActivity()
-}
-
-func (p *agentRunProgress) outputText() string {
-	return p.OutputText()
-}
-
-func (p *agentRunProgress) finalMessage() string {
-	return p.FinalMessage()
-}
-
 func commandAfterLastGitPush(command string) string {
 	segments := shellCommandSegments(command)
 	lastPush := -1
@@ -6541,22 +6428,23 @@ func (r *Runner) publishRunUpdate(
 	}
 	tokens.RuntimeSeconds = runtimeSeconds(runStartedAt, eventAt)
 	usage := UsageUpdate{
+		ProviderIdentity:      req.turnProviderIdentity,
 		DetentSessionID:       detentSessionID,
 		ProviderThreadID:      progress.ProviderThreadID,
 		SessionID:             progress.SessionID,
 		ProcessIdentity:       progress.ProcessIdentity,
 		WorkerProcess:         progress.WorkerProcess,
 		WorkspacePath:         info.Path,
-		TurnCount:             progress.turnCount(),
+		TurnCount:             progress.TurnCount(),
 		LastEventAt:           progress.LastEventAt,
 		LastEvent:             progress.LastEvent,
 		LastCommand:           progress.LastCommand,
 		LastMessage:           progress.LastMessage,
 		LastMessageTruncation: runtimeoutput.CloneTruncation(progress.LastMessageTruncation),
-		RecentEvents:          progress.recentActivity(),
+		RecentEvents:          progress.RecentActivity(),
 		RuntimeIdentity:       result.RuntimeIdentity,
 		WorkerGitHubActor:     req.workerGitHubActor,
-		WorkProductPushed:     progress.pullRequestHeadPushed() || progress.pullRequestUpdated(),
+		WorkProductPushed:     progress.PullRequestHeadPushed() || progress.PullRequestUpdated(),
 		Tokens:                tokens,
 		RateLimits:            result.RateLimits,
 		RSSBytes:              progress.RSSBytes,

@@ -162,6 +162,33 @@ func (s *Service) MaintainUnread(ctx context.Context) error {
 	return nil
 }
 
+func (s *Service) MaintainUnreadBudget(ctx context.Context, limit int) (int, error) {
+	if s.deps.Repository == nil {
+		return 0, operatortool.ErrServiceUnavailable
+	}
+	if limit <= 0 {
+		return 0, nil
+	}
+	remaining := limit
+	processed := 0
+	for range unreadJobsPerTick {
+		if remaining <= 0 {
+			break
+		}
+		more, count, err := s.AdvanceUnreadRecordBudget(ctx, remaining)
+		if err != nil {
+			return processed, err
+		}
+		if !more {
+			break
+		}
+		step := max(count, 1)
+		processed += step
+		remaining = max(0, remaining-step)
+	}
+	return processed, nil
+}
+
 func (s *Service) AdvanceUnread(ctx context.Context) (bool, int, error) {
 	if s.deps.Repository == nil {
 		return false, 0, operatortool.ErrServiceUnavailable

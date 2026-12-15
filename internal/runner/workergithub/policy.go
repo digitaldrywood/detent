@@ -32,11 +32,8 @@ import (
 )
 
 const (
-	rateLimitBodyMaxBytes            = 64 * 1024
-	probeTimeout                     = 10 * time.Second
-	TokenResolutionDefaultTimeout    = 15 * time.Second
-	TokenResolutionDefaultAttempts   = 3
-	TokenResolutionDefaultRetryDelay = 250 * time.Millisecond
+	rateLimitBodyMaxBytes = 64 * 1024
+	probeTimeout          = 10 * time.Second
 )
 
 var (
@@ -361,9 +358,7 @@ func NewPolicy(ctx context.Context, cfg config.Config, projectID string, issueId
 		}, nil
 	}
 
-	workerToken, err := ResolveSecret(ctx, rawWorkerToken, lookupEnv, resolveGHAuthToken, TokenResolutionOptions{
-		Timeout: time.Duration(cfg.Worker.GitHubTokenResolutionTimeoutMS) * time.Millisecond,
-	})
+	workerToken, err := ResolveSecret(ctx, rawWorkerToken, lookupEnv, resolveGHAuthToken, TokenResolutionOptions{})
 	if err != nil {
 		return Policy{}, err
 	}
@@ -428,54 +423,25 @@ func ResolveSecret(
 func ResolveToken(
 	ctx context.Context,
 	resolve TokenResolver,
-	options TokenResolutionOptions,
+	_ TokenResolutionOptions,
 ) (string, error) {
-	if options.Timeout <= 0 {
-		options.Timeout = TokenResolutionDefaultTimeout
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
-	if options.MaxAttempts <= 0 {
-		options.MaxAttempts = TokenResolutionDefaultAttempts
+	resolved, err := resolve(ctx)
+	if err == nil {
+		resolved = strings.TrimSpace(resolved)
+		if resolved != "" {
+			return resolved, nil
+		}
+		err = errors.New("gh auth token returned an empty token")
 	}
-	if options.RetryBackoff <= 0 {
-		options.RetryBackoff = TokenResolutionDefaultRetryDelay
-	}
-	if options.Sleep == nil {
-		options.Sleep = sleepTokenResolution
-	}
-	var lastErr error
-	for attempt := 1; attempt <= options.MaxAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		attemptCtx, cancel := context.WithTimeout(ctx, options.Timeout)
-		resolved, err := resolve(attemptCtx)
-		attemptErr := attemptCtx.Err()
-		cancel()
-		if err == nil {
-			resolved = strings.TrimSpace(resolved)
-			if resolved != "" {
-				return resolved, nil
-			}
-			err = errors.New("gh auth token returned an empty token")
-		} else if attemptErr != nil && ctx.Err() == nil {
-			err = attemptErr
-		}
-		lastErr = err
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		if attempt == options.MaxAttempts {
-			break
-		}
-		delay := options.RetryBackoff * time.Duration(attempt)
-		if err := options.Sleep(ctx, delay); err != nil {
-			return "", err
-		}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", ctxErr
 	}
 	return "", &TokenResolutionError{
-		Attempts: options.MaxAttempts,
-		Timeout:  options.Timeout,
-		Err:      lastErr,
+		Attempts: 1,
+		Err:      err,
 	}
 }
 
@@ -655,11 +621,9 @@ func (p Policy) verifyCLIAuthentication(ctx context.Context, environment procgro
 	if p.Token == "" {
 		return nil
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(probeCtx, "gh", "auth", "token", "--hostname", p.cliHost()) // #nosec G204 -- fixed executable/subcommand; configured host is a separate flag value, never shell code.
+	cmd := exec.CommandContext(ctx, "gh", "auth", "token", "--hostname", p.cliHost()) // #nosec G204 -- fixed executable/subcommand; configured host is a separate flag value, never shell code.
 	procgroup.SetEnvironment(cmd, environment)
-	output, err := commandshell.CommandOutput(probeCtx, cmd, false)
+	output, err := commandshell.CommandOutput(ctx, cmd, false)
 	if err != nil || strings.TrimSpace(string(output)) != p.Token {
 		return p.monitorError("credential_handoff", errors.New("instance worker.github_token resolved but worker gh cannot read the selected credential from GH_CONFIG_DIR"))
 	}

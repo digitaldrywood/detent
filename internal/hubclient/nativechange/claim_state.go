@@ -42,18 +42,56 @@ type finalizationDeadlineSnapshot struct {
 	finalizing bool
 }
 
+func isFinalizationPhaseName(phase string) bool {
+	switch phase {
+	case "finalizing", "review", "security_audit", "validation":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCacheWaitPhase(phase string) bool {
+	return phase == "waiting_cache_admission" || phase == "waiting_cache_consumers"
+}
+
+func isFinalizationPhase(observation *tracker.NativeRuntimeObservation, lastNonWaitPhase string) bool {
+	if observation == nil {
+		return false
+	}
+	if isFinalizationPhaseName(observation.Phase) {
+		return true
+	}
+	if !isCacheWaitPhase(observation.Phase) {
+		return false
+	}
+	if lastNonWaitPhase != "" {
+		return isFinalizationPhaseName(lastNonWaitPhase)
+	}
+	for i := len(observation.Phases) - 1; i >= 0; i-- {
+		if name := observation.Phases[i].Name; name != "" && !isCacheWaitPhase(name) {
+			return isFinalizationPhaseName(name)
+		}
+	}
+	return false
+}
+
 func (e *nativeExecution) syncDeadlineSnapshotLocked() {
 	var observation *tracker.NativeRuntimeObservation
 	if e.data.Runtime != nil {
 		runtime := *e.data.Runtime
 		observation = &runtime
+		if runtime.Phase != "" && !isCacheWaitPhase(runtime.Phase) {
+			e.activeNonWaitPhase = runtime.Phase
+		}
 	}
 	outage := !e.completionOutageDeadline.IsZero()
 	pending := e.pending != nil || e.data.Outcome != ""
 	prepared := e.preparedOutcome != ""
 	liveReview := e.settled && e.change != nil && e.change.VersionID != "" && e.data.Outcome == ""
 	completed := observation != nil && observation.Phase == "completed"
-	finalizing := pending || prepared || liveReview || completed || outage
+	finalizingPhase := isFinalizationPhase(observation, e.activeNonWaitPhase)
+	finalizing := pending || prepared || liveReview || completed || finalizingPhase || outage
 	deadline := e.completionDeadline(observation)
 	e.deadlineSnapshot.Store(&finalizationDeadlineSnapshot{
 		deadline:   deadline,
@@ -243,7 +281,8 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 	outage := !e.completionOutageDeadline.IsZero()
 	liveReview := reviewing && e.settled && e.change != nil && e.change.VersionID != "" && e.data.Outcome == ""
 	completedOwner := (controller || localWorker) && observation != nil && observation.Phase == "completed"
-	lifecycle := e.classifyLifecycle(lost, pending, prepared, liveReview, completedOwner)
+	finalizingOwner := (controller || localWorker) && isFinalizationPhase(observation, e.activeNonWaitPhase)
+	lifecycle := e.classifyLifecycle(lost, pending, prepared, liveReview, completedOwner || finalizingOwner)
 	if lifecycle == executionLifecycleRunning {
 		if opActive {
 			e.mu.Unlock()
@@ -299,6 +338,24 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 			e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, errors.New("completion finalization deadline expired")))
 		}
 		return executioncontract.ExecutionState{Override: -1}, err
+	}
+	if finalizingOwner {
+		deadline := e.completionDeadline(observation)
+		if !deadline.IsZero() && !now.Before(deadline) {
+			e.mu.Unlock()
+			if controller {
+				e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, errors.New("finalization deadline expired")))
+			}
+			return executioncontract.ExecutionState{Override: -1}, nil
+		}
+		e.mu.Unlock()
+		if !opActive && controller {
+			if worker, dead, reason := e.activeWorkerDead(now, observation, localWorker); dead && e.confirmActiveWorkerStillLive(worker, now) {
+				e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, reason))
+				return executioncontract.ExecutionState{Override: -1}, nil
+			}
+		}
+		return executioncontract.ExecutionState{Override: 1}, nil
 	}
 	if completedOwner {
 		deadline := e.completionDeadline(observation)

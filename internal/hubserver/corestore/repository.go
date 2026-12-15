@@ -35,6 +35,21 @@ const (
 	Background
 )
 
+type workloadContextKey struct{}
+
+func WithWorkload(ctx context.Context, workload Workload) context.Context {
+	return context.WithValue(ctx, workloadContextKey{}, workload)
+}
+
+func WorkloadOr(ctx context.Context, fallback Workload) Workload {
+	if ctx != nil {
+		if workload, ok := ctx.Value(workloadContextKey{}).(Workload); ok {
+			return workload
+		}
+	}
+	return fallback
+}
+
 type Repository interface {
 	Read(context.Context, tracker.OrganizationID, Workload, func(Reader) error) error
 	Write(context.Context, tracker.OrganizationID, Workload, func(Writer) error) error

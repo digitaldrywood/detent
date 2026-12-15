@@ -245,6 +245,7 @@ func (s *Service) readWorkItemPageModel(ctx context.Context, scope hubscope.Nati
 		return tracker.NativeIssue{}, source, err
 	}
 	var record viewstore.ItemPageRecord
+	var decisionRequest *tracker.DecisionRequest
 	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		reader, ok := r.(viewstore.WorkItemPageReader)
 		if !ok {
@@ -261,6 +262,12 @@ func (s *Service) readWorkItemPageModel(ctx context.Context, scope hubscope.Nati
 		if err != nil {
 			return err
 		}
+		if drReader, ok := r.(corestore.DecisionRequestReader); ok {
+			decisionRequest, err = drReader.WorkItemDecisionRequest(ctx, scope.Project, tracker.NativeWorkItemID(id))
+			if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+				return err
+			}
+		}
 		source, err = r.LinkedSource(ctx, scope.Project, tracker.NativeWorkItemID(id))
 		if errors.Is(err, corestore.ErrNotFound) {
 			source, err = eventstore.LinkedSource{}, nil
@@ -268,6 +275,7 @@ func (s *Service) readWorkItemPageModel(ctx context.Context, scope hubscope.Nati
 		return err
 	})
 	if err == nil {
+		record.Value.DecisionRequest = decisionRequest
 		err = s.workItemReader().Complete(ctx, scope, &record.Value)
 	}
 	return record.Value, source, hubapi.ProjectRecordError(err)
@@ -460,6 +468,7 @@ func (s *Service) readWorkItemSourcePage(ctx context.Context, scope hubscope.Nat
 	var row corestore.WorkItem
 	var version eventstore.CollaborationVersion
 	var source eventstore.LinkedSource
+	var decisionRequest *tracker.DecisionRequest
 	err := repository.ReadRequest(ctx, scope.Organization, func(ctx context.Context) error {
 		return s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 			if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
@@ -469,6 +478,12 @@ func (s *Service) readWorkItemSourcePage(ctx context.Context, scope hubscope.Nat
 			row, version, err = s.ReadWorkItemRecord(ctx, scope, id)
 			if err != nil {
 				return err
+			}
+			if drReader, ok := r.(corestore.DecisionRequestReader); ok {
+				decisionRequest, err = drReader.WorkItemDecisionRequest(ctx, scope.Project, row.NativeID)
+				if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+					return err
+				}
 			}
 			source, err = r.LinkedSource(ctx, scope.Project, row.NativeID)
 			if errors.Is(err, corestore.ErrNotFound) {
@@ -485,6 +500,7 @@ func (s *Service) readWorkItemSourcePage(ctx context.Context, scope hubscope.Nat
 	if err != nil {
 		return tracker.NativeIssue{}, err
 	}
+	issue.DecisionRequest = decisionRequest
 	if source.OrganizationID != "" {
 		linked, err := s.hydrateLinkedIssueSourceRecord(ctx, scope.Organization, source)
 		if err != nil {

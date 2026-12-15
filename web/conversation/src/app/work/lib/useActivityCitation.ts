@@ -1,12 +1,16 @@
 import React from "react";
 
-export function useActivityCitation(workItemId: string): string | null {
+export function useActivityCitation(workItemId: string, onCite?: (id: string) => void): string | null {
   const [highlightedId, setHighlightedId] = React.useState<string | null>(null);
+  const onCiteRef = React.useRef(onCite);
+  onCiteRef.current = onCite;
   React.useEffect(() => {
     const highlight = () => {
       const fragment = window.location.hash.slice(1);
-      if (/^issue-(history|comment|attempt)-[a-zA-Z0-9_-]+$/.test(fragment))
+      if (/^issue-(history|comment|attempt)-[a-zA-Z0-9_-]+$/.test(fragment)) {
         setHighlightedId(fragment);
+        onCiteRef.current?.(fragment);
+      }
     };
     const click = (event: MouseEvent) => {
       const target = event.target;

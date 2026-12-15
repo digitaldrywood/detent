@@ -1504,6 +1504,7 @@ type BackendOutage struct {
 
 const (
 	RateLimitStatusUnknown   = "unknown"
+	RateLimitStatusAvailable = "available"
 	RateLimitStatusBackoff   = "backoff"
 	RateLimitStatusExhausted = "exhausted"
 )

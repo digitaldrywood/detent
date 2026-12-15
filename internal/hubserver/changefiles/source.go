@@ -2,6 +2,7 @@ package changefiles
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	"github.com/labstack/echo/v4"
@@ -51,17 +52,27 @@ func (s *Service) Source(c echo.Context) error {
 }
 
 func VerifySource(ctx context.Context, slot chan struct{}, source tracker.ChangeSource, bundle []byte) error {
+	return VerifySourceWith(ctx, slot, source, bundle, workspace.VerifyChangeSource)
+}
+
+func VerifySourceWith(ctx context.Context, slot chan struct{}, source tracker.ChangeSource, bundle []byte, verify func(context.Context, tracker.ChangeSource, []byte) error) error {
 	select {
 	case slot <- struct{}{}:
 		defer func() { <-slot }()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	if err := workspace.VerifyChangeSource(ctx, source, bundle); err != nil {
+	if err := verify(ctx, source, bundle); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		if errors.Is(err, workspace.ErrInvalidChangeSource) {
+			return hubapi.Rejection(hubapi.Invalid(err.Error()), "source_verification", "source")
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return hubapi.Rejection(hubapi.Invalid(err.Error()), "source_verification", "source")
+		return err
 	}
 	return nil
 }

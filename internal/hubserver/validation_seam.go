@@ -48,6 +48,10 @@ func (s *Service) recordGoTestReceipt(c echo.Context) error {
 func (s *Service) expireGoTestReceipts(ctx context.Context, now time.Time, clock func() time.Time) error {
 	return hubapi.FromFeatureError(s.validationService().ExpireReceipts(ctx, now, clock))
 }
+func (s *Service) expireGoTestReceiptsBudget(ctx context.Context, now time.Time, clock func() time.Time, limit int) (int, error) {
+	pruned, err := s.validationService().ExpireReceiptsBudget(ctx, now, clock, limit)
+	return pruned, hubapi.FromFeatureError(err)
+}
 
 func (s *Service) readValidationAuditRecord(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeIssue, attempt *tracker.NativeAttempt) (*tracker.ValidationAudit, error) {
 	service := s.validationServiceForScope(scope)

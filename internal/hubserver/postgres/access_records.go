@@ -237,6 +237,10 @@ func (s *session) AccessSecrets(ctx context.Context, afterProject tracker.Projec
 	return accessrecords.AccessSecrets(ctx, s.transactionHandle(), afterProject, afterKind, limit)
 }
 
+func (s *session) AccessSecretsNeedingRewrap(ctx context.Context, activeVersion int, afterProject tracker.ProjectID, afterKind string, limit int) ([]accessstore.Secret, error) {
+	return accessrecords.AccessSecretsNeedingRewrap(ctx, s.transactionHandle(), activeVersion, afterProject, afterKind, limit)
+}
+
 func (s *session) FirstProjectAccessSecret(ctx context.Context, kind string) (accessstore.Secret, error) {
 	return accessrecords.FirstProjectAccessSecret(ctx, s.transactionHandle(), s.readOnly, kind)
 }
@@ -473,7 +477,11 @@ func (s *session) ScopeAccessCredentialToNative(ctx context.Context, id string, 
 }
 
 func (s *session) RevokeAccessCredential(ctx context.Context, id string, at time.Time) error {
-	return accessrecords.RevokeAccessCredential(ctx, s.transactionHandle(), id, at)
+	if err := accessrecords.RevokeAccessCredential(ctx, s.transactionHandle(), id, at); err != nil {
+		return err
+	}
+	s.activeRunnerChangeTracker().MarkTokenRunner(ctx, s.transactionHandle(), id)
+	return nil
 }
 
 func (s *session) RevokeAccessSession(ctx context.Context, hash string, at time.Time) error {

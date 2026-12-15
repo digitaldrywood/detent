@@ -298,6 +298,21 @@ func TestSSHNativePublication(t *testing.T) {
 					return
 				}
 				id := strings.Split(r.URL.Path, "/")[3]
+				if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/objects") {
+					objects := make([]artifact.Object, 0, len(parts[id]))
+					for _, part := range parts[id] {
+						objects = append(objects, artifact.Object{
+							Sequence:  part.Sequence,
+							MediaType: part.MediaType,
+							Size:      int64(len(part.Data)),
+							SHA256:    part.SHA256,
+							Path:      part.Path,
+							Side:      part.Side,
+						})
+					}
+					_ = json.NewEncoder(w).Encode(objects)
+					return
+				}
 				if strings.HasSuffix(r.URL.Path, "/parts") {
 					var part artifact.Part
 					if err := json.NewDecoder(r.Body).Decode(&part); err != nil {
@@ -316,7 +331,14 @@ func TestSSHNativePublication(t *testing.T) {
 						w.WriteHeader(503)
 						return
 					}
-					_ = json.NewEncoder(w).Encode(artifact.Object{})
+					_ = json.NewEncoder(w).Encode(artifact.Object{
+						Sequence:  part.Sequence,
+						MediaType: part.MediaType,
+						Size:      int64(len(part.Data)),
+						SHA256:    part.SHA256,
+						Path:      part.Path,
+						Side:      part.Side,
+					})
 					return
 				}
 				var body struct {

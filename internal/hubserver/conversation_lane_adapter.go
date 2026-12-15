@@ -605,8 +605,12 @@ func (s *Service) prepareEvidenceComment(ctx context.Context, scope hubscope.Nat
 	return s.attachmentRecords().PrepareEvidenceComment(ctx, scope, item, body, offset)
 }
 
-func (s *Service) prepareEvidenceCommentRecord(ctx context.Context, scope hubscope.NativeScope, row corestore.WorkItem, version eventstore.CollaborationVersion, body string, offset int64) (hubrecords.AttachmentEvidencePublication, error) {
-	return s.attachmentRecords().PrepareEvidenceCommentRecord(ctx, scope, row, version, body, offset)
+func (s *Service) prepareEvidenceCommentWithDetails(ctx context.Context, scope hubscope.NativeScope, details attachment.DetailStore, item tracker.NativeWorkItemID, body string, offset int64) (hubrecords.AttachmentEvidencePublication, error) {
+	return s.attachmentRecordsWithDetails(details).PrepareEvidenceComment(ctx, scope, item, body, offset)
+}
+
+func (s *Service) prepareEvidenceCommentRecord(ctx context.Context, scope hubscope.NativeScope, details attachment.DetailStore, row corestore.WorkItem, version eventstore.CollaborationVersion, body string, offset int64) (hubrecords.AttachmentEvidencePublication, error) {
+	return s.attachmentRecordsWithDetails(details).PrepareEvidenceCommentRecord(ctx, scope, row, version, body, offset)
 }
 
 func (s *Service) recordCloudAttachmentTenant(c echo.Context, input attachment.UploadRequest) error {
@@ -674,6 +678,18 @@ type conversationPreferenceIssue = contentrecords.PreparedPreferenceIssue
 var contentWriting = contentrecords.SetArchiveWriting
 
 func (s *Service) attachmentRecords() contentrecords.AttachmentRecords {
+	return s.attachmentRecordsWithDetails(nil)
+}
+
+func (s *Service) attachmentRecordsWithDetails(details attachment.DetailStore) contentrecords.AttachmentRecords {
+	detailsFn := s.RunDetailStore
+	prepareFields := s.PrepareWorkItemFields
+	if details != nil {
+		detailsFn = func() attachment.DetailStore { return details }
+		prepareFields = func(ctx context.Context, organization tracker.OrganizationID, plan hubrecords.WorkItemRecordPlan) (hubrecords.WorkItemRecordFields, error) {
+			return s.PrepareWorkItemFieldsWithDetails(ctx, details, organization, plan)
+		}
+	}
 	return contentrecords.NewAttachmentRecords(contentrecords.AttachmentRecordDeps{
 		Now:                   s.config.Clock,
 		ReadTenant:            s.readConversationTenantWorkload,
@@ -690,9 +706,9 @@ func (s *Service) attachmentRecords() contentrecords.AttachmentRecords {
 		ReadWorkItem:          s.ReadWorkItemRecord,
 		Hydrate:               s.HydrateWorkItemRecord,
 		HydrateCanonical:      s.HydrateCanonicalWorkItemRecord,
-		PrepareFields:         s.PrepareWorkItemFields,
+		PrepareFields:         prepareFields,
 		Receipt:               s.workItemRecordReceipt,
-		Details:               s.RunDetailStore,
+		Details:               detailsFn,
 	})
 }
 

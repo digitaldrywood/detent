@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent"
@@ -34,6 +35,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/cloudentry/webhooks"
 	"github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/httpratelimit"
+	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 	"github.com/digitaldrywood/detent/internal/hubsecrets"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/requestmetrics"
@@ -65,6 +67,7 @@ type Config struct {
 	Logger                    *slog.Logger
 	LookupEnv                 func(string) string
 	Allocation                *AllocationConfig
+	SharedHub                 *SharedHubConfig
 	Billing                   *BillingConfig
 	ConfigPath                string
 	Reload                    func() (Config, error)
@@ -85,10 +88,16 @@ type Config struct {
 	AttachmentTransport http.RoundTripper
 	platformEmailSender auth.EmailSender
 
-	tenantStartTimeout  time.Duration
-	tenantRequestBudget time.Duration
-	platformDeadline    time.Duration
-	reloadSignals       <-chan os.Signal
+	tenantStartTimeout           time.Duration
+	tenantRequestBudget          time.Duration
+	platformDeadline             time.Duration
+	reloadSignals                <-chan os.Signal
+	attachmentSweepMaxOrgs       int
+	attachmentSweepWorkBudget    int
+	allocatorPageSize            int
+	githubRouteDiscoveryPageSize int
+	githubRouteDiscoveryRetry    func(context.Context, time.Duration) error
+	readyOrganizationsPage       func(ctx context.Context, afterID string, limit int, next func(context.Context, string, int) ([]Organization, error)) ([]Organization, error)
 }
 
 func ValidateConfig(c Config) error { return c.validate() }
@@ -99,6 +108,9 @@ func (c Config) validate() error {
 	}
 	if c.Storage.Backend == "postgres" && c.Attachments == nil {
 		return errors.New("PostgreSQL entry storage requires immutable object storage")
+	}
+	if c.Storage.Backend == "postgres" && c.SharedHub == nil && c.Transport == nil {
+		return errors.New("PostgreSQL entry storage requires a shared Hub runtime")
 	}
 	u, err := url.Parse(c.PublicURL)
 	if err != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
@@ -117,7 +129,7 @@ func (c Config) validate() error {
 	if err := c.Billing.validate(); err != nil {
 		return err
 	}
-	if err := c.Allocation.validate(); err != nil {
+	if err := c.Allocation.validate(c.SharedHub != nil); err != nil {
 		return err
 	}
 	if !safeID(c.Issuer) || len(c.SigningKey) != ed25519.PrivateKeySize || c.Provider == nil || strings.TrimSpace(c.StateDir) == "" {
@@ -127,39 +139,46 @@ func (c Config) validate() error {
 }
 
 type Service struct {
-	notifications     *platformNotifications
-	runtime           atomic.Pointer[entryRuntime]
-	allowlist         atomic.Pointer[signupAllowlist]
-	reloadMu          sync.Mutex
-	keyMCP            *mcp.HTTPHandler
-	administration    *operatoradmin.Executor
-	config            Config
-	registry          *Registry
-	auth              *authStore
-	echo              *echo.Echo
-	secure            bool
-	transports        sync.Map
-	mutationMu        sync.Mutex
-	verified          sessionVerifications
-	refreshes         keylock.Mutex
-	attachments       attachment.Storage
-	attachmentLocks   attachmentLocks
-	largeBodies       requestmetrics.LargeBodyAdmission
-	attachmentSweepAt time.Time
-	diffSweepCursor   string
-	githubWebhooks    *webhooks.Service
-	deviceCodeLimiter *httpratelimit.Limiter
+	notifications                  *platformNotifications
+	runtime                        atomic.Pointer[entryRuntime]
+	allowlist                      atomic.Pointer[signupAllowlist]
+	reloadMu                       sync.Mutex
+	keyMCP                         *mcp.HTTPHandler
+	administration                 *operatoradmin.Executor
+	config                         Config
+	sharedHub                      *sharedHub
+	registry                       *Registry
+	auth                           *authStore
+	echo                           *echo.Echo
+	secure                         bool
+	mutationMu                     sync.Mutex
+	verified                       sessionVerifications
+	refreshes                      keylock.Mutex
+	attachments                    attachment.Storage
+	attachmentLocks                attachmentLocks
+	largeBodies                    requestmetrics.LargeBodyAdmission
+	attachmentSweepAt              time.Time
+	attachmentSweepCursor          string
+	attachmentSweepContinuations   attachmentSweepContinuations
+	attachmentSweepRoundReachedEnd bool
+	diffSweepCursor                string
+	provisioningCursor             string
+	deletionCursor                 string
+	githubWebhooks                 *webhooks.Service
+	deviceCodeLimiter              *httpratelimit.Limiter
 
-	stopAuthReseal    context.CancelFunc
-	authResealDone    chan struct{}
-	stopOAuthBackfill context.CancelFunc
-	oauthBackfillDone chan struct{}
-	stopAllocator     context.CancelFunc
-	allocatorDone     chan struct{}
-	wake              chan struct{}
-	stopBilling       context.CancelFunc
-	billingDone       chan struct{}
-	closePlatformMCP  func() error
+	stopWebhookDiscovery context.CancelFunc
+	webhookDiscoveryDone chan struct{}
+	stopAuthReseal       context.CancelFunc
+	authResealDone       chan struct{}
+	stopOAuthBackfill    context.CancelFunc
+	oauthBackfillDone    chan struct{}
+	stopAllocator        context.CancelFunc
+	allocatorDone        chan struct{}
+	wake                 chan struct{}
+	stopBilling          context.CancelFunc
+	billingDone          chan struct{}
+	closePlatformMCP     func() error
 }
 
 func Open(ctx context.Context, cfg Config) (result *Service, resultErr error) {
@@ -223,9 +242,24 @@ func Open(ctx context.Context, cfg Config) (result *Service, resultErr error) {
 	if _, err := service.loadRuntime(ctx); err != nil {
 		return nil, errors.Join(err, authStorage.Close(), registry.Close())
 	}
-	service.configureRuntimeLauncher(ctx)
-	if cfg.Transport == nil {
-		service.config.Transport = service.tenantTransport
+	if cfg.SharedHub != nil {
+		host, err := openSharedHub(ctx, service, cfg.SharedHub)
+		if err != nil {
+			return nil, errors.Join(err, authStorage.Close(), registry.Close())
+		}
+		service.sharedHub = host
+		if service.config.Allocation != nil && service.config.Allocation.Launcher == nil {
+			service.config.Allocation.Launcher = host
+		}
+		if cfg.Transport == nil {
+			service.config.Transport = service.sharedTransport
+		}
+		if err := host.startScheduler(ctx); err != nil {
+			return nil, errors.Join(err, host.CloseContext(ctx), authStorage.Close(), registry.Close())
+		}
+	}
+	if cfg.Transport == nil && service.config.Transport == nil {
+		return nil, errors.Join(errors.New("shared Hub runtime is required"), authStorage.Close(), registry.Close())
 	}
 	service.githubWebhooks = webhooks.New(webhooks.Deps{
 		Secret: service.config.GitHubWebhookSecret, Logger: service.config.Logger,
@@ -243,7 +277,7 @@ func Open(ctx context.Context, cfg Config) (result *Service, resultErr error) {
 	service.routes()
 	service.registerPlatformCredits(ctx)
 	service.startAllocator(ctx)
-	if err := service.initializeGitHubRoutes(ctx); err != nil {
+	if err := service.startGitHubRouteDiscovery(ctx); err != nil {
 		return nil, errors.Join(err, service.CloseContext(ctx))
 	}
 	service.startBillingWorker(ctx)
@@ -263,6 +297,20 @@ func (s *Service) Registry() *Registry {
 	return s.registry
 }
 
+func (s *Service) SharedHubPoolStats() *pgxpool.Stat {
+	if s.sharedHub == nil {
+		return nil
+	}
+	return s.sharedHub.PoolStats()
+}
+
+func (s *Service) SharedHubScheduler() *hubmaintenance.Scheduler {
+	if s.sharedHub == nil {
+		return nil
+	}
+	return s.sharedHub.Scheduler()
+}
+
 func (s *Service) Close() error {
 	return s.CloseContext(context.Background())
 }
@@ -273,6 +321,10 @@ func (s *Service) CloseContext(ctx context.Context) error {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		keyErr = s.keyMCP.Shutdown(ctx)
 		cancel()
+	}
+	if s.stopWebhookDiscovery != nil {
+		s.stopWebhookDiscovery()
+		<-s.webhookDiscoveryDone
 	}
 	if s.stopAuthReseal != nil {
 		s.stopAuthReseal()
@@ -288,7 +340,11 @@ func (s *Service) CloseContext(ctx context.Context) error {
 	if s.closePlatformMCP != nil {
 		mcpErr = s.closePlatformMCP()
 	}
-	err := errors.Join(keyErr, mcpErr, s.closeAllocator(), s.registry.Close(), s.auth.store.Close())
+	var sharedErr error
+	if s.sharedHub != nil {
+		sharedErr = s.sharedHub.CloseContext(ctx)
+	}
+	err := errors.Join(keyErr, mcpErr, s.closeAllocator(), sharedErr, s.registry.Close(), s.auth.store.Close())
 	return err
 }
 
@@ -317,8 +373,15 @@ func (s *Service) serveAfterTenantReadiness(ctx context.Context, listen func(con
 	return s.serve(ctx, listener)
 }
 
+func (s *Service) readyOrganizationsPage(ctx context.Context, afterID string, limit int) ([]Organization, error) {
+	if s.config.readyOrganizationsPage != nil {
+		return s.config.readyOrganizationsPage(ctx, afterID, limit, s.registry.ReadyOrganizationsPage)
+	}
+	return s.registry.ReadyOrganizationsPage(ctx, afterID, limit)
+}
+
 func (s *Service) serve(ctx context.Context, listener net.Listener) error {
-	since, before := s.githubReplayWindow(ctx)
+	before := s.config.Now()
 	s.config.Logger.Info("shared entry serving", "address", listener.Addr().String())
 	result := make(chan error, 1)
 	go func() {
@@ -332,6 +395,7 @@ func (s *Service) serve(ctx context.Context, listener net.Listener) error {
 	replayDone := make(chan struct{})
 	go func() {
 		defer close(replayDone)
+		since := s.githubReplaySince(entryBackground(replayCtx), before)
 		s.replayGitHubDeliveries(replayCtx, since, before)
 	}()
 	defer func() {

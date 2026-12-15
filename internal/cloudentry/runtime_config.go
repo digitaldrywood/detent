@@ -44,8 +44,13 @@ func (s *Service) runtimeAdopter() (RuntimeAdopter, bool) {
 	if s.config.Allocation == nil {
 		return nil, false
 	}
-	adopter, ok := s.config.Allocation.Launcher.(RuntimeAdopter)
-	return adopter, ok
+	if adopter, ok := s.config.Allocation.Launcher.(RuntimeAdopter); ok {
+		return adopter, true
+	}
+	if s.sharedHub != nil {
+		return s.sharedHub, true
+	}
+	return nil, false
 }
 
 func (s *Service) RuntimeTenantPage(ctx context.Context, after string, limit int) ([]hubmaintenance.Tenant, error) {
@@ -93,29 +98,6 @@ func (s *Service) allocationPrices(ctx context.Context) []hostedplans.HostedBill
 		return nil
 	}
 	return s.config.Allocation.Prices
-}
-
-func (s *Service) configureRuntimeLauncher(ctx context.Context) {
-	if s.config.Allocation == nil {
-		return
-	}
-	launcher, ok := s.config.Allocation.Launcher.(*ExecLauncher)
-	if !ok {
-		return
-	}
-	initial := launcher.Configure
-	launcher.Configure = func(spec TenantSpec) ([]byte, error) {
-		lookup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		state, err := s.loadRuntime(lookup)
-		cancel()
-		if err != nil {
-			return nil, err
-		}
-		if state != nil {
-			return state.Configure(spec)
-		}
-		return initial(spec)
-	}
 }
 
 func (s *Service) reloadConfiguration(ctx context.Context) error {
@@ -229,7 +211,11 @@ func (s *Service) publishSharedRuntimeConfiguration(ctx context.Context, next Co
 
 func (s *Service) publishTenantRuntime(ctx context.Context, organization Organization) error {
 	if _, shared := s.runtimeAdopter(); shared {
-		return s.AdoptPublishedRuntime(ctx, hubmaintenance.Tenant{Organization: organization.ID, Generation: organization.Generation})
+		err := s.AdoptPublishedRuntime(ctx, hubmaintenance.Tenant{Organization: organization.ID, Generation: organization.Generation})
+		if errors.Is(err, corestore.ErrNotFound) {
+			return nil
+		}
+		return err
 	}
 	state, err := s.loadRuntime(ctx)
 	if err != nil || state == nil {

@@ -15,7 +15,7 @@ func (s tenantIconStore) PutIcon(ctx context.Context, organization, id string, c
 	if organization != s.allocation.ID {
 		return attachment.ErrInvalid
 	}
-	current, err := s.service.readyOrganization(ctx, organization)
+	current, err := s.service.readyOrganizationFresh(ctx, organization)
 	if err != nil || current.Generation != s.allocation.Generation || current.Endpoint != s.allocation.Endpoint {
 		return attachment.ErrInvalid
 	}
@@ -26,7 +26,7 @@ func (s tenantIconStore) DeleteIcon(ctx context.Context, organization, id string
 	if organization != s.allocation.ID {
 		return attachment.ErrInvalid
 	}
-	current, err := s.service.readyOrganization(ctx, organization)
+	current, err := s.service.readyOrganizationFresh(ctx, organization)
 	if err != nil || current.Generation != s.allocation.Generation || current.Endpoint != s.allocation.Endpoint {
 		return attachment.ErrInvalid
 	}

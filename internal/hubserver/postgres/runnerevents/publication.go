@@ -2,9 +2,6 @@ package runnerevents
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -71,21 +68,19 @@ func (f *Session) RecordAttemptEvent(ctx context.Context, e leasestore.AttemptEv
 	if l.LeaseID != e.Fence.LeaseID || l.FencingToken != e.Fence.FencingToken {
 		return leasestore.Attempt{}, false, &leasestore.FenceError{Check: "attempt_locked_identity"}
 	}
-	encoded, err := json.Marshal(e)
+	digest, exactDigest, err := leasestore.AttemptEventReceiptDigests(org, e)
 	if err != nil {
 		return leasestore.Attempt{}, false, err
 	}
-	hash := sha256.Sum256(encoded)
-	digest := hex.EncodeToString(hash[:])
 	previous, receiptFound := f.attemptReceipts[e.Sequence]
-	if receiptFound && previous == digest {
+	if receiptFound && (previous == digest || previous == exactDigest) {
 		if e.LocalAttemptID != 0 && f.attempt.value.LocalAttemptID.Valid && f.attempt.value.LocalAttemptID.Int64 != e.LocalAttemptID {
 			return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
 		}
 		if (e.CheckpointObjectKey == nil) != (e.CheckpointPreservesSource == nil) {
 			return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
 		}
-		if e.PayloadReference != (attachment.ArchiveReference{}) {
+		if e.PayloadReference != (attachment.ArchiveReference{}) && f.attempt.value.PayloadObjectKey == e.PayloadObjectKey {
 			if _, err := f.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: org, ID: attemptArchiveObjectID(org, e.PayloadReference), Reference: e.PayloadReference, CreatedAt: f.now}); err != nil {
 				return leasestore.Attempt{}, false, err
 			}
@@ -393,6 +388,77 @@ func (f *Session) ReleaseConversationPublicationOwner(ctx context.Context, owner
 		return err
 	}
 	return f.Writer.ReleaseConversationPublicationOwner(ctx, owner)
+}
+
+func (f *Session) PutDetailObjects(ctx context.Context, refs []attachment.ArchiveReference, compressed [][]byte, now time.Time) error {
+	if err := f.Flush(ctx); err != nil {
+		return err
+	}
+	writer, ok := f.Writer.(interface {
+		PutDetailObjects(context.Context, []attachment.ArchiveReference, [][]byte, time.Time) error
+	})
+	if !ok {
+		return corestore.ErrInvalidPage
+	}
+	return writer.PutDetailObjects(ctx, refs, compressed, now)
+}
+
+func (f *Session) DeleteUncertainContentObjects(ctx context.Context, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	if err := f.Flush(ctx); err != nil {
+		return err
+	}
+	writer, ok := f.Writer.(interface {
+		DeleteUncertainContentObjects(context.Context, []string) error
+	})
+	if !ok {
+		return nil
+	}
+	return writer.DeleteUncertainContentObjects(ctx, keys)
+}
+
+func (f *Session) ReferencedAttachmentObjects(ctx context.Context, keys []string) ([]bool, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	if err := f.Flush(ctx); err != nil {
+		return nil, err
+	}
+	return f.Writer.ReferencedAttachmentObjects(ctx, keys)
+}
+
+func (f *Session) ConsumeUncertainContentObjects(ctx context.Context, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	if err := f.Flush(ctx); err != nil {
+		return err
+	}
+	writer, ok := f.Writer.(interface {
+		ConsumeUncertainContentObjects(context.Context, []string) error
+	})
+	if !ok {
+		return nil
+	}
+	return writer.ConsumeUncertainContentObjects(ctx, keys)
+}
+
+func (f *Session) ConsumePreexistingUncertainContentObjects(ctx context.Context, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	if err := f.Flush(ctx); err != nil {
+		return err
+	}
+	writer, ok := f.Writer.(interface {
+		ConsumePreexistingUncertainContentObjects(context.Context, []string) error
+	})
+	if !ok {
+		return nil
+	}
+	return writer.ConsumePreexistingUncertainContentObjects(ctx, keys)
 }
 
 func (f *Session) ChargeRunEventArchives(ctx context.Context, references []attachment.ArchiveReference, limit int64) (billingstore.UsageResult, error) {

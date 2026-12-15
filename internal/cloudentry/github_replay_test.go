@@ -47,22 +47,24 @@ func TestSharedEntryGitHubStartupReplay(t *testing.T) {
 	before := time.Date(2026, 10, 9, 12, 0, 0, 0, time.UTC)
 	since := before.Add(-time.Hour)
 	for _, test := range []struct {
-		name          string
-		noGap         bool
-		noReceipt     bool
-		receiptError  bool
-		listError     bool
-		postError     bool
-		duplicate     bool
-		recovered     bool
-		wantIDs       []string
-		wantPages     int
-		wantRequested int64
-		wantWarning   bool
+		name           string
+		noGap          bool
+		noReceipt      bool
+		receiptError   bool
+		delayedReceipt bool
+		listError      bool
+		postError      bool
+		duplicate      bool
+		recovered      bool
+		wantIDs        []string
+		wantPages      int
+		wantRequested  int64
+		wantWarning    bool
 	}{
 		{name: "no gap", noGap: true},
 		{name: "no accepted receipt", noReceipt: true},
 		{name: "outage failures", wantIDs: []string{"101", "102"}, wantPages: 2, wantRequested: 2},
+		{name: "delayed tenant receipt does not block serving", delayedReceipt: true, wantIDs: []string{"101", "102"}, wantPages: 2, wantRequested: 2},
 		{name: "duplicate delivery IDs", duplicate: true, wantIDs: []string{"102", "103"}, wantPages: 2, wantRequested: 2},
 		{name: "successful redelivery", recovered: true, wantIDs: []string{"102"}, wantPages: 2, wantRequested: 1},
 		{name: "GitHub API unavailable", listError: true, wantPages: 1, wantWarning: true},
@@ -72,14 +74,22 @@ func TestSharedEntryGitHubStartupReplay(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			done := make(chan slog.Record, 1)
+			receiptBlocked := make(chan struct{})
+			releaseReceipt := make(chan struct{})
+			var releaseReceiptOnce sync.Once
+			t.Cleanup(func() { releaseReceiptOnce.Do(func() { close(releaseReceipt) }) })
 			var receiptIDs []string
+			var postStartupMu sync.Mutex
+			var postStartupDelivered *time.Time
 			cfg := Config{
 				Platform:  PlatformConfig{BootstrapAdminEmail: "bootstrap@example.test"},
 				PublicURL: testPublicURL, ListenAddress: "127.0.0.1:0", Issuer: "entry",
 				SigningKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), Provider: newFakeProvider(),
 				StateDir: t.TempDir(), ClientFS: fstest.MapFS{},
-				Logger:              slog.New(replayTestHandler{Handler: slog.DiscardHandler, done: done}),
-				GitHubWebhookSecret: []byte("secret"), Now: func() time.Time { return before },
+				Logger:                       slog.New(replayTestHandler{Handler: slog.DiscardHandler, done: done}),
+				GitHubWebhookSecret:          []byte("secret"),
+				Now:                          func() time.Time { return before },
+				githubRouteDiscoveryPageSize: 1,
 				Transport: func(organization Organization) (http.RoundTripper, error) {
 					return handlerTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						if strings.HasPrefix(r.URL.Path, "/internal/v1/attachments/") || r.URL.Path == "/internal/v1/diff-bodies/prune" {
@@ -90,6 +100,23 @@ func TestSharedEntryGitHubStartupReplay(t *testing.T) {
 							t.Errorf("unexpected tenant request %s", r.URL.Path)
 							w.WriteHeader(http.StatusNotFound)
 							return
+						}
+						var reqBody struct {
+							Before *time.Time `json:"before"`
+						}
+						if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+							t.Errorf("decode tenant receipt request: %v", err)
+							w.WriteHeader(http.StatusBadRequest)
+							return
+						}
+						if test.delayedReceipt && organization.ID == "org_alpha" {
+							close(receiptBlocked)
+							select {
+							case <-releaseReceipt:
+							case <-r.Context().Done():
+								w.WriteHeader(http.StatusServiceUnavailable)
+								return
+							}
 						}
 						receiptIDs = append(receiptIDs, organization.ID)
 						if test.receiptError {
@@ -105,7 +132,21 @@ func TestSharedEntryGitHubStartupReplay(t *testing.T) {
 							if organization.ID == "org_beta" {
 								value = value.Add(-time.Hour)
 							}
-							received = &value
+							candidates := []time.Time{value}
+							postStartupMu.Lock()
+							if postStartupDelivered != nil {
+								candidates = append(candidates, *postStartupDelivered)
+							}
+							postStartupMu.Unlock()
+							for _, candidate := range candidates {
+								if reqBody.Before != nil && candidate.After(*reqBody.Before) {
+									continue
+								}
+								if received == nil || candidate.After(*received) {
+									ts := candidate
+									received = &ts
+								}
+							}
 						}
 						if err := json.NewEncoder(w).Encode(map[string]any{"received_at": received}); err != nil {
 							t.Error(err)
@@ -207,11 +248,43 @@ func TestSharedEntryGitHubStartupReplay(t *testing.T) {
 			served := make(chan error, 1)
 			go func() { served <- service.serve(ctx, listener) }()
 			t.Cleanup(func() {
+				releaseReceiptOnce.Do(func() { close(releaseReceipt) })
 				cancel()
 				if err := <-served; err != nil {
 					t.Error(err)
 				}
 			})
+			client := &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone()}
+			t.Cleanup(client.CloseIdleConnections)
+			if test.delayedReceipt {
+				select {
+				case <-receiptBlocked:
+				case <-t.Context().Done():
+					t.Fatal("replay did not reach delayed tenant receipt")
+				}
+				request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+listener.Addr().String()+"/", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				response, err := client.Do(request)
+				if err != nil {
+					t.Fatalf("unrelated request while tenant receipt delayed: %v", err)
+				}
+				if err := response.Body.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if response.StatusCode != http.StatusOK {
+					t.Fatalf("entry status while tenant receipt delayed = %d, want 200", response.StatusCode)
+				}
+				// Simulate a successful post-startup webhook delivery arriving before the
+				// delayed watermark read completes; the startup cutoff must exclude it so
+				// pre-startup failed deliveries are still replayed.
+				postStartup := before.Add(time.Minute)
+				postStartupMu.Lock()
+				postStartupDelivered = &postStartup
+				postStartupMu.Unlock()
+				releaseReceiptOnce.Do(func() { close(releaseReceipt) })
+			}
 			record := <-done
 			var requested int64
 			record.Attrs(func(attr slog.Attr) bool {
@@ -229,8 +302,6 @@ func TestSharedEntryGitHubStartupReplay(t *testing.T) {
 					t.Fatalf("tenant receipt requests = %v", receiptIDs)
 				}
 			}
-			client := &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone()}
-			t.Cleanup(client.CloseIdleConnections)
 			for range 3 {
 				request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+listener.Addr().String()+"/", nil)
 				if err != nil {

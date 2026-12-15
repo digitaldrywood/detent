@@ -22,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/usagecosts"
 	"github.com/digitaldrywood/detent/internal/hubserver/workspacehub"
+	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/update"
 )
 
@@ -48,7 +49,13 @@ const (
 var ErrDatabaseBackend = errors.New("hub database backend configuration is invalid")
 var ErrNetworkFilesystem = errors.New("hub database requires a local filesystem")
 
+type PlatformDefectProject struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+}
+
 type Config struct {
+	PlatformDefectProject       *PlatformDefectProject
 	TenantRepository            tenantstore.Repository
 	ChangeVersionAuthority      hubrecords.ChangeVersionAuthority
 	BillingRepository           tenantstore.Repository
@@ -77,6 +84,7 @@ type Config struct {
 	// Workspace enables workspace sessions and the relay.
 	// Nil means the surfaces stay disabled with their reason.
 	Workspace             *workspacehub.Config
+	LegacyWorkspacePolicy func() (workspacehub.Config, bool, error)
 	GitHubRequestCounts   func() []githubcontract.GitHubRequestCount
 	GitHubAppInstallation func(context.Context, string) (githubcontract.GitHubAppInstallation, error)
 

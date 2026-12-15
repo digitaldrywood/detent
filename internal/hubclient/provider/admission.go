@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"errors"
 	"strings"
 
@@ -28,7 +29,7 @@ func (e *IdentityMismatchError) DiagnosticCode() string {
 	return "provider_identity_mismatch_" + strings.Join(e.fields, "_")
 }
 
-func ValidateStart(reservation *providercapacity.Reservation, identity tracker.NativeExecutionIdentity, reportsSource func() ([]providercapacity.Report, error), reject func(error) error) error {
+func ValidateStart(ctx context.Context, reservation *providercapacity.Reservation, identity tracker.NativeExecutionIdentity, reportsSource func(context.Context) ([]providercapacity.Report, error), reject func(error) error) error {
 	if reservation == nil {
 		if reportsSource != nil {
 			return reject(errors.New("provider reservation is missing"))
@@ -49,7 +50,7 @@ func ValidateStart(reservation *providercapacity.Reservation, identity tracker.N
 		}
 		return reject(&IdentityMismatchError{fields: fields})
 	}
-	reports, err := reportsSource()
+	reports, err := reportsSource(ctx)
 	var partial *providercapacity.PartialCatalogError
 	if err != nil && (!errors.As(err, &partial) || len(reports) == 0) {
 		return reject(err)

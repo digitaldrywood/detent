@@ -747,3 +747,138 @@ func TestObjectLookupValidIDs(t *testing.T) {
 		})
 	}
 }
+
+func TestPutArchiveNeverRetriesSingleCall(t *testing.T) {
+	t.Parallel()
+	for _, clientKind := range []string{"storage", "binding"} {
+		for _, tc := range []struct {
+			name              string
+			response          func(*http.Request) (*http.Response, error)
+			wantWriteRejected bool
+		}{
+			{
+				name: "service_unavailable",
+				response: func(*http.Request) (*http.Response, error) {
+					return storageResponse(http.StatusServiceUnavailable, `<Error><Code>ServiceUnavailable</Code></Error>`), nil
+				},
+			},
+			{
+				name: "request_timeout",
+				response: func(*http.Request) (*http.Response, error) {
+					return storageResponse(http.StatusRequestTimeout, `<Error><Code>RequestTimeout</Code></Error>`), nil
+				},
+			},
+			{
+				name: "precondition_failed",
+				response: func(*http.Request) (*http.Response, error) {
+					return storageResponse(http.StatusPreconditionFailed, `<Error><Code>PreconditionFailed</Code></Error>`), nil
+				},
+			},
+			{
+				name: "transport_error",
+				response: func(*http.Request) (*http.Response, error) {
+					return nil, errors.New("connection reset after write")
+				},
+			},
+			{
+				name: "access_denied",
+				response: func(*http.Request) (*http.Response, error) {
+					return storageResponse(http.StatusForbidden, `<Error><Code>AccessDenied</Code></Error>`), nil
+				},
+				wantWriteRejected: true,
+			},
+			{
+				name: "bad_request",
+				response: func(*http.Request) (*http.Response, error) {
+					return storageResponse(http.StatusBadRequest, `<Error><Code>InvalidRequest</Code></Error>`), nil
+				},
+				wantWriteRejected: true,
+			},
+			{
+				name: "too_many_requests",
+				response: func(*http.Request) (*http.Response, error) {
+					return storageResponse(http.StatusTooManyRequests, `<Error><Code>TooManyRequests</Code></Error>`), nil
+				},
+				wantWriteRejected: true,
+			},
+		} {
+			t.Run(clientKind+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				puts := 0
+				objects := map[string][]byte{}
+				transport := storageTransport(func(r *http.Request) (*http.Response, error) {
+					if r.Header.Get("Authorization") == "" {
+						return storageResponse(http.StatusForbidden, ""), nil
+					}
+					if r.Method == http.MethodHead {
+						return storageResponse(http.StatusOK, ""), nil
+					}
+					if r.Method == http.MethodGet {
+						if data, ok := objects[r.URL.Path]; ok {
+							return storageResponse(http.StatusOK, string(data)), nil
+						}
+						return storageResponse(http.StatusNotFound, `<Error><Code>NoSuchKey</Code></Error>`), nil
+					}
+					if r.Method == http.MethodPut {
+						if strings.Contains(r.URL.Path, "/blobs/") {
+							puts++
+							return tc.response(r)
+						}
+						data, readErr := io.ReadAll(r.Body)
+						if readErr != nil {
+							return nil, readErr
+						}
+						objects[r.URL.Path] = data
+						return storageResponse(http.StatusOK, ""), nil
+					}
+					if r.Method == http.MethodDelete {
+						delete(objects, r.URL.Path)
+						return storageResponse(http.StatusNoContent, ""), nil
+					}
+					return storageResponse(http.StatusMethodNotAllowed, ""), nil
+				})
+				var store ArchiveStorage
+				var err error
+				if clientKind == "storage" {
+					s, openErr := NewStorage(t.Context(), Config{Endpoint: "https://objects.example.test", Region: "nyc3", Bucket: "private", AccessKeyID: "fixture-access", SecretAccessKey: "fixture-secret"}, transport)
+					err = openErr
+					if s != nil {
+						store = s.(ArchiveStorage)
+					}
+				} else {
+					store, err = NewBindingStorage(t.Context(), StorageBinding{
+						ID:                  "bind_singleput",
+						Organization:        "org_alpha",
+						Backend:             "s3",
+						Endpoint:            "https://objects.example.test",
+						Region:              "nyc3",
+						Bucket:              "private",
+						Prefix:              "tenant/",
+						CredentialReference: "fixture-reference",
+					}, Credentials{AccessKeyID: "fixture-access", SecretAccessKey: "fixture-secret"}, transport)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				baseRef, data, err := PrepareArchive("org_alpha", 1, strings.NewReader("single put payload"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				ref, err := ScopedArchiveReference("org_alpha", baseRef, "blob_single_put")
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = StoreArchive(t.Context(), store, "org_alpha", ref, data)
+				if !errors.Is(err, artifact.ErrStorage) {
+					t.Fatalf("StoreArchive err = %v; want ErrStorage", err)
+				}
+				if got := errors.Is(err, artifact.ErrWriteRejected); got != tc.wantWriteRejected {
+					t.Fatalf("errors.Is(%v, ErrWriteRejected) = %t; want %t", err, got, tc.wantWriteRejected)
+				}
+				if puts != 1 {
+					t.Fatalf("HTTP PUT count = %d; want 1", puts)
+				}
+			})
+		}
+	}
+}

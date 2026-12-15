@@ -130,6 +130,12 @@ func (s *Service) accessAuthority(scope hubscope.NativeScope, write bool) access
 	return hubauth.Authority(s.authInput(scope), write)
 }
 func (s *Service) AuthorizeAccessScope(ctx context.Context, r accessstore.Reader, scope hubscope.NativeScope, write bool) error {
+	if scope.ProgressOrigin != nil && nativeProgressActor(scope) && scope.Credential.ID == nativeProgressHubCredentialID {
+		if err := scope.ProgressOrigin.AuthorizePlatformDefect(s, scope.Organization, scope.Project); err != nil {
+			return err
+		}
+		return nil
+	}
 	return hubapi.FromFeatureError(s.requestAuth().Authorize(ctx, r, s.authInput(scope), write))
 }
 func (s *Service) accessWebSession(ctx context.Context, hash string, now time.Time) (auth.Session, error) {
@@ -212,6 +218,10 @@ func (s *Service) abandonHostedOperationRecord(ctx context.Context, c hostedComm
 }
 func (s *Service) retainHostedOperationRecords(ctx context.Context, cutoff time.Time) error {
 	return hubapi.FromFeatureError(s.accessReceiptsService().Retain(ctx, cutoff))
+}
+func (s *Service) retainHostedOperationRecordsBudget(ctx context.Context, cutoff time.Time, limit int) (int, error) {
+	expired, err := s.accessReceiptsService().RetainBudget(ctx, cutoff, limit)
+	return expired, hubapi.FromFeatureError(err)
 }
 
 func (s *Service) accessMemberEmails(ctx context.Context) (map[string]string, error) {
