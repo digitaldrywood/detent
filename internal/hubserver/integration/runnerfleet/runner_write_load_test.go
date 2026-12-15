@@ -102,6 +102,17 @@ func newWriteLoadFixture(t *testing.T, runners, sessions int, requestTimeout fun
 	h := hosted.Hub
 	hubfixture.SeedOrganization(t, h.Repository, hubfixture.Secondary, hubfixture.AdminToken, now)
 	f := hubfixture.NewNative(t, h, h.Primary, "write-load")
+	if err := h.Repository.WriteTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		record, err := w.ProjectRecord(t.Context(), f.Project.ID)
+		if err != nil {
+			return err
+		}
+		record.Settings.DuplicateChallenge = false
+		_, err = w.UpdateProjectRecord(t.Context(), record)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	policy := hubfixture.Policy()
 	owner := hosted.User(t, "write-load-owner", "owner", "owner@example.test", "", "")
 	hosted.Grant(t, owner, f.Project.ID, true, true)
