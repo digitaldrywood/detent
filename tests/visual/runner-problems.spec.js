@@ -22,13 +22,13 @@ test("runner problems stay concise on the list, filter by count, and clear on he
   await page.goto(url);
   const card = page.getByTestId("host-card").filter({ hasText: "Settings runner" });
   await expect(card.getByRole("img", { name: "Needs attention" })).toBeVisible();
-  await expect(card).toContainText("Provider sign-in or setup needed");
+  await expect(card).toContainText("Provider sign-in needed");
   await expect(card).not.toContainText("Not logged in");
   await expect(card).not.toContainText("codex login --device-auth");
   await expect(card.getByRole("alert")).toHaveCount(0);
   await card.getByRole("button", { name: "Manage Settings runner" }).click();
   const sheet = page.getByRole("article", { name: "Settings runner" });
-  await expect(sheet.getByRole("alert")).toContainText("Provider sign-in or setup needed");
+  await expect(sheet.getByRole("alert")).toContainText("Provider sign-in needed");
   await expect(sheet).not.toContainText("Not logged in");
   await expect(sheet).not.toContainText("codex login status");
   await expect(sheet.getByRole("alert")).toContainText("codex login --device-auth");
@@ -49,9 +49,9 @@ test("runner problems stay concise on the list, filter by count, and clear on he
   await page.goto(new URL("/diagnostics", hub.fixture.url).toString());
   const attention = page.getByRole("region", { name: "Needs attention" });
   await expect(attention).toContainText("Settings runner");
-  await expect(attention).toContainText("Configured agent backend is unavailable");
+  await expect(attention).toContainText("codex: not signed in");
   await expect(attention).not.toContainText("Not logged in");
-  await expect(attention).not.toContainText("codex login --device-auth");
+  await expect(attention).toContainText("codex login --device-auth");
   const fleetResponse = await page.request.get(`${hub.fixture.url}/api/v2/organizations/org_browser_preview/fleet`);
   expect(fleetResponse.ok()).toBe(true);
   const fleet = await fleetResponse.json();
@@ -82,6 +82,6 @@ test("runner problems stay concise on the list, filter by count, and clear on he
   await expect(page.getByTestId("host-card")).toHaveCount(2);
   await page.goto(new URL("/diagnostics", hub.fixture.url).toString());
   await expect(page.getByRole("heading", { name: "Diagnostics", exact: true })).toBeVisible();
-  await expect(page.getByRole("region", { name: "Needs attention" })).not.toContainText("Configured agent backend is unavailable");
+  await expect(page.getByRole("region", { name: "Needs attention" })).not.toContainText("codex: not signed in");
   expect(errors).toEqual([]);
 });

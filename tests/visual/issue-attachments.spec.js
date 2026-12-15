@@ -61,6 +61,7 @@ async function transfer(editor, kind, name) {
 test("paste uploads a comment image, retains markdown across reload and expands it", async ({ page }) => {
   const store = await attachmentStore(page);
   await openIssue(page);
+  await page.getByRole("tab", { name: "Timeline", exact: true }).click();
   const editor = page.getByRole("textbox", { name: "Comment", exact: true });
   await transfer(editor, "paste", "pasted.png");
   await expect(editor).toContainText(/!\[pasted.png\]\(attachment:att_/);
@@ -68,6 +69,7 @@ test("paste uploads a comment image, retains markdown across reload and expands 
   const image = page.getByTestId("issue-comment-body").getByRole("button", { name: "Preview pasted.png" }).last();
   await expect(image).toBeVisible();
   await page.reload();
+  await page.getByRole("tab", { name: "Timeline", exact: true }).click();
   await expect(image).toBeVisible();
   expect(await image.evaluate((node) => node.naturalWidth)).toBe(1);
   await image.click();
@@ -78,6 +80,7 @@ test("paste uploads a comment image, retains markdown across reload and expands 
 test("another project's attachment renders unavailable without requesting bytes", async ({ page }) => {
   const store = await attachmentStore(page);
   await openIssue(page);
+  await page.getByRole("tab", { name: "Timeline", exact: true }).click();
   const id = `att_${randomBytes(16).toString("hex")}`;
   store.files.set(id, { id, project_id: "prj_other", name: "private.png", content_type: "image/png", size: png.length, width: 1, height: 1 });
   const metadataReads = [];
