@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -21,6 +22,7 @@ func TestEntryPostgresHealthPreservesReadinessAndReadScope(t *testing.T) {
 	if err := f.service.closeAllocator(); err != nil {
 		t.Fatal(err)
 	}
+	waitEntryStartupBackground(t, f.service)
 	pool := f.service.config.Storage.PostgresPool
 	for _, test := range []struct {
 		name             string
@@ -124,6 +126,7 @@ func TestEntryHealthCoalescesAndCachesConcurrentAnonymousRequests(t *testing.T) 
 	if err := f.service.closeAllocator(); err != nil {
 		t.Fatal(err)
 	}
+	waitEntryStartupBackground(t, f.service)
 	var nowUnixNano atomic.Int64
 	nowUnixNano.Store(time.Now().UTC().Add(-defaultHealthCacheTTL).UnixNano())
 	f.service.config.Now = func() time.Time {
@@ -158,6 +161,7 @@ func TestEntryHealthCoalescesAndCachesConcurrentAnonymousRequests(t *testing.T) 
 	}
 
 	const callers = 16
+	acquiresBeforeFirstWave := pool.Stat().AcquireCount()
 	start := make(chan struct{})
 	codes := make([]int, callers)
 	bodies := make([]string, callers)
@@ -192,6 +196,10 @@ func TestEntryHealthCoalescesAndCachesConcurrentAnonymousRequests(t *testing.T) 
 	}
 
 	acquiresAfterFirstWave := pool.Stat().AcquireCount()
+	firstWaveAcquires := acquiresAfterFirstWave - acquiresBeforeFirstWave
+	if firstWaveAcquires <= 0 || firstWaveAcquires >= callers {
+		t.Fatalf("concurrent /health miss DB acquisitions = %d, want between 1 and %d", firstWaveAcquires, callers-1)
+	}
 	nowUnixNano.Add(int64(defaultHealthCacheTTL - time.Millisecond))
 	for i := range callers {
 		response := httptest.NewRecorder()
@@ -265,7 +273,62 @@ func TestEntryHealthCoalescesAndCachesConcurrentAnonymousRequests(t *testing.T) 
 	if got := tenantHealthCalls.Load(); got != 4 {
 		t.Fatalf("refreshed /health tenant calls = %d, want 4", got)
 	}
-	if got := pool.Stat().AcquireCount(); got <= acquiresAfterFirstWave {
-		t.Fatalf("expected TTL expiry to refresh from database: acquires = %d, before = %d", got, acquiresAfterFirstWave)
+	refreshAcquires := pool.Stat().AcquireCount() - acquiresAfterFirstWave
+	if refreshAcquires <= 0 {
+		t.Fatalf("expected TTL expiry to refresh from database: acquires = %d", refreshAcquires)
+	}
+	if firstWaveAcquires != refreshAcquires {
+		t.Fatalf("concurrent /health miss DB acquisitions = %d, single refresh = %d (concurrent callers multiplied DB reads)", firstWaveAcquires, refreshAcquires)
+	}
+
+	for i := range healthTenantProbeLimit + 4 {
+		id := fmt.Sprintf("org_scale_%02d", i)
+		if _, err := f.service.Registry().Register(t.Context(), Organization{
+			ID: id, Slug: id, ProviderID: "p_" + id, Name: id, State: "ready", Endpoint: testSocketEndpoint(id + ".sock"), Generation: 1,
+		}); err != nil {
+			t.Fatalf("register %s: %v", id, err)
+		}
+	}
+	var boundedProbeCalls atomic.Int64
+	f.service.config.Transport = func(_ Organization) (http.RoundTripper, error) {
+		return runtimeTransport(func(request *http.Request) (*http.Response, error) {
+			if request.URL.Path == "/internal/v1/health" {
+				boundedProbeCalls.Add(1)
+			}
+			recorder := httptest.NewRecorder()
+			recorder.WriteHeader(http.StatusNoContent)
+			return recorder.Result(), nil
+		}), nil
+	}
+	nowUnixNano.Add(int64(defaultHealthCacheTTL))
+	boundedResponse := httptest.NewRecorder()
+	f.service.Handler().ServeHTTP(boundedResponse, httptest.NewRequest(http.MethodGet, "/health", nil).WithContext(t.Context()))
+	var boundedHealth struct {
+		Status              string `json:"status"`
+		HubSchemaApplicable bool   `json:"hub_schema_applicable"`
+		SchemaFactsComplete bool   `json:"schema_facts_complete"`
+	}
+	if err := json.Unmarshal(boundedResponse.Body.Bytes(), &boundedHealth); err != nil {
+		t.Fatal(err)
+	}
+	if boundedResponse.Code != http.StatusOK || boundedHealth.Status != "ok" || !boundedHealth.HubSchemaApplicable || boundedHealth.SchemaFactsComplete {
+		t.Fatalf("bounded fleet /health = %d %s", boundedResponse.Code, boundedResponse.Body.String())
+	}
+	if got := boundedProbeCalls.Load(); got != healthTenantProbeLimit {
+		t.Fatalf("large fleet /health tenant calls = %d, want bounded limit %d", got, healthTenantProbeLimit)
+	}
+}
+
+func waitEntryStartupBackground(t *testing.T, service *Service) {
+	t.Helper()
+	for _, done := range []chan struct{}{service.webhookDiscoveryDone, service.authResealDone, service.oauthBackfillDone} {
+		if done == nil {
+			continue
+		}
+		select {
+		case <-done:
+		case <-t.Context().Done():
+			t.Fatal("timed out waiting for entry startup background work")
+		}
 	}
 }

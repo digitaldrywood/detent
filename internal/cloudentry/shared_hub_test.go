@@ -22,6 +22,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
@@ -1421,6 +1423,13 @@ func TestSharedHubHealthUsesBoundedAggregates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pgtransport.Configure(platformPoolCfg)
+	platformPoolCfg.MaxConns = 4
+	platformPool, err := pgxpool.NewWithConfig(t.Context(), platformPoolCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(platformPool.Close)
 	objects := newSpacesFixture(t, false)
 	keys := sharedHubTestKeyring(t)
 	provider := newFakeProvider()
@@ -1434,9 +1443,9 @@ func TestSharedHubHealthUsesBoundedAggregates(t *testing.T) {
 		return time.Unix(0, nowUnixNano.Load()).UTC()
 	}
 	cfg.Storage = StorageConfig{
-		Backend:     "postgres",
-		PostgresDSN: platformPoolCfg.ConnString(),
-		Pool:        platformstore.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1},
+		Backend:      "postgres",
+		PostgresPool: platformPool,
+		Pool:         platformstore.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1},
 	}
 	attachments := objects.Config()
 	attachments.Endpoint = "https://storage.example.test"
@@ -1485,6 +1494,8 @@ func TestSharedHubHealthUsesBoundedAggregates(t *testing.T) {
 			t.Errorf("close: %v", err)
 		}
 	})
+
+	waitEntryStartupBackground(t, service)
 
 	var tenantHealthCalls atomic.Int64
 	baseTransport := service.config.Transport
@@ -1565,6 +1576,8 @@ func TestSharedHubHealthUsesBoundedAggregates(t *testing.T) {
 		t.Fatalf("insert pending org: %v", err)
 	}
 	nowUnixNano.Add(int64(defaultHealthCacheTTL))
+	platformBeforeSingle := platformPool.Stat().AcquireCount()
+	hubBeforeSingle := service.SharedHubPoolStats().AcquireCount()
 	code, body = probe()
 	if code != http.StatusOK || !body.HubSchemaApplicable || body.SchemaFactsComplete {
 		t.Fatalf("health with pending org = %d %+v, want 200 with schema_facts_complete=false", code, body)
@@ -1572,11 +1585,48 @@ func TestSharedHubHealthUsesBoundedAggregates(t *testing.T) {
 	if calls := tenantHealthCalls.Load(); calls != 0 {
 		t.Fatalf("per-tenant health calls with pending org = %d, want 0", calls)
 	}
+	singlePlatformAcquires := platformPool.Stat().AcquireCount() - platformBeforeSingle
+	singleHubAcquires := service.SharedHubPoolStats().AcquireCount() - hubBeforeSingle
+	if singlePlatformAcquires <= 0 || singleHubAcquires <= 0 {
+		t.Fatalf("expected single expired probe to query both pools: platform=%d hub=%d", singlePlatformAcquires, singleHubAcquires)
+	}
 
+	const concurrentCallers = 16
+	nowUnixNano.Add(int64(defaultHealthCacheTTL))
+	platformBeforeMiss := platformPool.Stat().AcquireCount()
+	hubBeforeMiss := service.SharedHubPoolStats().AcquireCount()
+	missStart := make(chan struct{})
+	var missWG sync.WaitGroup
+	for range concurrentCallers {
+		missWG.Add(1)
+		go func() {
+			defer missWG.Done()
+			<-missStart
+			c, b := probe()
+			if c != http.StatusOK || !b.HubSchemaApplicable || b.SchemaFactsComplete {
+				t.Errorf("concurrent miss shared-Hub health = %d %+v", c, b)
+			}
+		}()
+	}
+	close(missStart)
+	missWG.Wait()
+	if calls := tenantHealthCalls.Load(); calls != 0 {
+		t.Fatalf("concurrent miss per-tenant health calls = %d, want 0", calls)
+	}
+	missPlatformAcquires := platformPool.Stat().AcquireCount() - platformBeforeMiss
+	missHubAcquires := service.SharedHubPoolStats().AcquireCount() - hubBeforeMiss
+	if missPlatformAcquires != singlePlatformAcquires {
+		t.Fatalf("concurrent miss platform pool acquisitions = %d, want %d", missPlatformAcquires, singlePlatformAcquires)
+	}
+	if missHubAcquires != singleHubAcquires {
+		t.Fatalf("concurrent miss shared-Hub pool acquisitions = %d, want %d", missHubAcquires, singleHubAcquires)
+	}
+
+	platformBeforeCached := platformPool.Stat().AcquireCount()
 	acquiresBeforeCached := service.SharedHubPoolStats().AcquireCount()
 	nowUnixNano.Add(int64(defaultHealthCacheTTL - time.Millisecond))
 	var cachedWG sync.WaitGroup
-	for range 16 {
+	for range concurrentCallers {
 		cachedWG.Add(1)
 		go func() {
 			defer cachedWG.Done()
@@ -1587,6 +1637,9 @@ func TestSharedHubHealthUsesBoundedAggregates(t *testing.T) {
 		}()
 	}
 	cachedWG.Wait()
+	if got := platformPool.Stat().AcquireCount(); got != platformBeforeCached {
+		t.Fatalf("cached shared-Hub /health acquired platform pool connections: got %d, want %d", got, platformBeforeCached)
+	}
 	if got := service.SharedHubPoolStats().AcquireCount(); got != acquiresBeforeCached {
 		t.Fatalf("cached shared-Hub /health acquired pool connections: got %d, want %d", got, acquiresBeforeCached)
 	}

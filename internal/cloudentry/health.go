@@ -13,7 +13,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver"
 )
 
-const defaultHealthCacheTTL = 5 * time.Second
+const (
+	defaultHealthCacheTTL  = 5 * time.Second
+	healthTenantProbeLimit = platformTenantWorkers
+)
 
 type healthResponse struct {
 	hubserver.MigrationHealth
@@ -234,14 +237,12 @@ func (s *Service) computeHealth(ctx context.Context) healthSnapshot {
 	hubApplicable := false
 	var factsComplete bool
 	var dbHealthy bool
-	var err error
-	if s.sharedHub != nil {
-		var readyOrganizations, pendingOrganizations int
-		readyOrganizations, pendingOrganizations, err = s.registry.HealthAggregate(ctx)
-		dbHealthy = err == nil && s.auth.store.db.PingContext(ctx) == nil
-		if dbHealthy {
-			hubApplicable = readyOrganizations > 0 || pendingOrganizations > 0
-			factsComplete = pendingOrganizations == 0
+	readyOrganizations, pendingOrganizations, err := s.registry.HealthAggregate(ctx)
+	dbHealthy = err == nil && s.auth.store.db.PingContext(ctx) == nil
+	if dbHealthy {
+		hubApplicable = readyOrganizations > 0 || pendingOrganizations > 0
+		factsComplete = pendingOrganizations == 0
+		if s.sharedHub != nil {
 			sharedHealth, healthErr := s.sharedHub.runtime.Health(ctx)
 			if healthErr != nil {
 				factsComplete = false
@@ -252,56 +253,40 @@ func (s *Service) computeHealth(ctx context.Context) healthSnapshot {
 				}
 				status, code = "ok", http.StatusOK
 			}
+		} else if readyOrganizations == 0 {
+			status, code = "ok", http.StatusOK
 		} else {
-			factsComplete = false
-		}
-	} else {
-		var organizations []Organization
-		organizations, err = s.registry.List(ctx)
-		readyOrganizations := 0
-		dbHealthy = err == nil && s.auth.store.db.PingContext(ctx) == nil
-		if dbHealthy {
-			factsComplete = true
-			for _, organization := range organizations {
-				switch organization.State {
-				case "ready":
-					hubApplicable = true
-					readyOrganizations++
-				case "requested", "allocating":
-					hubApplicable = true
-					factsComplete = false
-				case "failed", "disabled", "deleting", "deleted":
-				default:
-					hubApplicable = true
-					factsComplete = false
-				}
-			}
-			rows := s.tenantHealth(ctx, organizations)
-			running := 0
-			var hubFingerprint string
-			for _, row := range rows {
-				if row.Running {
-					running++
-				}
-				migration.SchemaVersion = max(migration.SchemaVersion, row.migration.SchemaVersion)
-				migration.MigrationsRunning = migration.MigrationsRunning || row.migration.MigrationsRunning
-				factsComplete = factsComplete && row.schemaKnown
-				if row.schemaKnown {
-					if hubFingerprint == "" {
-						hubFingerprint = row.schemaSet
-					} else if hubFingerprint != row.schemaSet {
-						factsComplete = false
+			page, pageErr := s.readyOrganizationsPage(ctx, "", healthTenantProbeLimit)
+			if pageErr != nil || len(page) > healthTenantProbeLimit {
+				factsComplete = false
+			} else {
+				rows := s.tenantHealth(ctx, page)
+				running := 0
+				var hubFingerprint string
+				for _, row := range rows {
+					if row.Running {
+						running++
+					}
+					migration.SchemaVersion = max(migration.SchemaVersion, row.migration.SchemaVersion)
+					migration.MigrationsRunning = migration.MigrationsRunning || row.migration.MigrationsRunning
+					factsComplete = factsComplete && row.schemaKnown
+					if row.schemaKnown {
+						if hubFingerprint == "" {
+							hubFingerprint = row.schemaSet
+						} else if hubFingerprint != row.schemaSet {
+							factsComplete = false
+						}
 					}
 				}
+				migration.SchemaFingerprint = hubFingerprint
+				factsComplete = factsComplete && len(rows) == readyOrganizations
+				if running == len(rows) {
+					status, code = "ok", http.StatusOK
+				}
 			}
-			migration.SchemaFingerprint = hubFingerprint
-			factsComplete = factsComplete && len(rows) == readyOrganizations
-			if running == len(rows) {
-				status, code = "ok", http.StatusOK
-			}
-		} else {
-			factsComplete = false
 		}
+	} else {
+		factsComplete = false
 	}
 	if dbHealthy {
 		if registryApplicable {
