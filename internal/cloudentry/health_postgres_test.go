@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/testenv"
 )
 
@@ -359,6 +360,90 @@ func TestEntryHealthCoalescesAndCachesConcurrentAnonymousRequests(t *testing.T) 
 	}
 }
 
+func TestTenantHealthSweepBoundedUnhealthyAggregationAndReconciliation(t *testing.T) {
+	t.Parallel()
+	const fleetSize = 10000
+	var sweep tenantHealthSweep
+	now := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+
+	orgs := make([]Organization, fleetSize)
+	rows := make([]platformTenantHealth, fleetSize)
+	for i := range fleetSize {
+		id := fmt.Sprintf("org_scale_%05d", i)
+		orgs[i] = Organization{ID: id, State: "ready"}
+		version := int64(40)
+		migrating := false
+		switch i {
+		case 0:
+			version = 45
+			migrating = true
+		case 1:
+			version = 42
+		}
+		rows[i] = platformTenantHealth{
+			ID:      id,
+			Running: false,
+			migration: hubserver.MigrationHealth{
+				SchemaVersion:     version,
+				MigrationsRunning: migrating,
+			},
+		}
+	}
+
+	for start := 0; start < fleetSize; start += healthTenantProbeLimit {
+		end := min(start+healthTenantProbeLimit, fleetSize)
+		hasMore := end < fleetSize
+		healthy, migration, complete := sweep.recordPage(now, orgs[start:end], rows[start:end], hasMore, false)
+		if healthy || complete || !migration.MigrationsRunning || migration.SchemaVersion != 45 {
+			t.Fatalf("page %d = healthy=%v complete=%v migration=%+v, want unhealthy migrating schema_version=45", start/healthTenantProbeLimit, healthy, complete, migration)
+		}
+	}
+	if len(sweep.unhealthy) != fleetSize {
+		t.Fatalf("tracked unhealthy tenants = %d, want %d", len(sweep.unhealthy), fleetSize)
+	}
+
+	recoveredFirst := []platformTenantHealth{{
+		ID:          orgs[0].ID,
+		Running:     true,
+		schemaKnown: true,
+		schemaSet:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		migration:   hubserver.MigrationHealth{SchemaVersion: 40, SchemaFingerprint: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SchemaFactsComplete: true},
+	}}
+	healthy, migration, complete := sweep.recordPage(now.Add(defaultHealthCacheTTL), orgs[:1], recoveredFirst, true, false)
+	if healthy || complete || migration.MigrationsRunning || migration.SchemaVersion != 42 {
+		t.Fatalf("after migrating tenant recovery = healthy=%v complete=%v migration=%+v, want unhealthy non-migrating schema_version=42", healthy, complete, migration)
+	}
+	if len(sweep.unhealthy) != fleetSize-1 {
+		t.Fatalf("tracked unhealthy after recovery = %d, want %d", len(sweep.unhealthy), fleetSize-1)
+	}
+
+	sweep.resetSweep()
+	survivor := []Organization{{ID: "org_survivor", State: "ready"}}
+	survivorRows := []platformTenantHealth{{
+		ID:          "org_survivor",
+		Running:     true,
+		schemaKnown: true,
+		schemaSet:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		migration:   hubserver.MigrationHealth{SchemaVersion: 42, SchemaFingerprint: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SchemaFactsComplete: true},
+	}}
+	beforePrune := len(sweep.unhealthy)
+	healthy, _, complete = sweep.recordPage(now.Add(2*defaultHealthCacheTTL), survivor, survivorRows, false, false)
+	if healthy || complete {
+		t.Fatalf("first bounded prune round = healthy=%v complete=%v, want unhealthy while stale entries remain", healthy, complete)
+	}
+	if pruned := beforePrune - len(sweep.unhealthy); pruned != healthTenantProbeLimit {
+		t.Fatalf("pruned stale entries = %d, want bounded %d", pruned, healthTenantProbeLimit)
+	}
+
+	for len(sweep.unhealthy) > healthTenantProbeLimit {
+		sweep.pruneStaleUnhealthy(healthTenantProbeLimit)
+	}
+	healthy, migration, complete = sweep.recordPage(now.Add(3*defaultHealthCacheTTL), survivor, survivorRows, false, false)
+	if !healthy || !complete || migration.MigrationsRunning || migration.SchemaVersion != 42 || len(sweep.unhealthy) != 0 {
+		t.Fatalf("final recovery after bounded prune = healthy=%v complete=%v migration=%+v remaining=%d, want healthy complete", healthy, complete, migration, len(sweep.unhealthy))
+	}
+}
+
 func TestEntryHealthLargeFleetSweepBoundaryAndPersistentFailure(t *testing.T) {
 	t.Parallel()
 	admin := entryPostgresDatabase(t)
@@ -367,6 +452,7 @@ func TestEntryHealthLargeFleetSweepBoundaryAndPersistentFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitEntryStartupBackground(t, f.service)
+	f.provider.Users["user_staff"] = "staff@example.test"
 
 	const totalReady = 97
 	const extraTenants = totalReady - 2
@@ -380,7 +466,7 @@ func TestEntryHealthLargeFleetSweepBoundaryAndPersistentFailure(t *testing.T) {
 	}
 
 	var nowUnixNano atomic.Int64
-	nowUnixNano.Store(time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC).UnixNano())
+	nowUnixNano.Store(time.Now().UTC().UnixNano())
 	f.service.config.Now = func() time.Time {
 		return time.Unix(0, nowUnixNano.Load()).UTC()
 	}
@@ -445,33 +531,51 @@ func TestEntryHealthLargeFleetSweepBoundaryAndPersistentFailure(t *testing.T) {
 		}
 	}
 	code, body := probe(defaultHealthCacheTTL)
-	if code != http.StatusOK || body.Status != "ok" || !body.HubSchemaApplicable || !body.SchemaFactsComplete || body.SchemaVersion != 42 || body.SchemaFingerprint == "" {
-		t.Fatalf("sweep 1 final page at 60s boundary = %d %+v, want 200 with schema_facts_complete=true", code, body)
+	if code != http.StatusOK || body.Status != "ok" || !body.HubSchemaApplicable || body.SchemaFactsComplete {
+		t.Fatalf("sweep 1 final page past startedAt max age = %d %+v, want 200 with schema_facts_complete=false", code, body)
 	}
 	if got := probeCalls.Load(); got != totalReady {
 		t.Fatalf("sweep 1 total tenant calls = %d, want %d", got, totalReady)
 	}
 
-	for page := range pages - 1 {
-		code, body = probe(defaultHealthCacheTTL)
-		wantComplete := time.Duration(page+1)*defaultHealthCacheTTL < defaultHealthSweepMaxAge
-		if code != http.StatusOK || body.Status != "ok" || !body.HubSchemaApplicable || body.SchemaFactsComplete != wantComplete {
-			t.Fatalf("sweep 2 page %d = %d %+v, want 200 with schema_facts_complete=%v", page+1, code, body, wantComplete)
-		}
-	}
-	code, body = probe(defaultHealthCacheTTL)
-	if code != http.StatusOK || body.Status != "ok" || !body.HubSchemaApplicable || !body.SchemaFactsComplete || body.SchemaVersion != 42 {
-		t.Fatalf("sweep 2 final page = %d %+v, want 200 with schema_facts_complete=true", code, body)
+	anonPlatform := httptest.NewRecorder()
+	f.service.Handler().ServeHTTP(anonPlatform, httptest.NewRequest(http.MethodGet, "/api/cloud/platform/health", nil).WithContext(t.Context()))
+	if anonPlatform.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous /api/cloud/platform/health = %d, want 401", anonPlatform.Code)
 	}
 
-	code, body = probe(defaultHealthSweepMaxAge)
-	if code != http.StatusOK || body.Status != "ok" || !body.HubSchemaApplicable || body.SchemaFactsComplete {
-		t.Fatalf("idle gap past sweep max age = %d %+v, want 200 with schema_facts_complete=false", code, body)
+	staff := newBrowser(t, f.service.Handler())
+	staff.Login("/auth/oidc/start", "user_staff:")
+	readOperatorHealth := func() healthBody {
+		t.Helper()
+		_, raw := staff.Get("/api/cloud/platform/health")
+		var payload struct {
+			ReleaseHealth healthBody `json:"release_health"`
+		}
+		decodeJSON(t, raw, &payload)
+		return payload.ReleaseHealth
+	}
+
+	opHealth := readOperatorHealth()
+	if opHealth.Status != "ok" || !opHealth.HubSchemaApplicable || !opHealth.SchemaFactsComplete || opHealth.SchemaVersion != 42 || opHealth.SchemaFingerprint == "" || opHealth.MigrationsRunning {
+		t.Fatalf("operator release health = %+v, want ok complete schema_version=42", opHealth)
 	}
 
 	f.service.healthSweep.reset()
 	f.service.healthSnapshot.Store(nil)
+	code, body = probe(defaultHealthCacheTTL)
+	if code != http.StatusOK || body.Status != "ok" || body.SchemaFactsComplete {
+		t.Fatalf("page 1 before state change = %d %+v, want 200 incomplete", code, body)
+	}
+
 	alphaMigrating.Store(true)
+	opHealth = readOperatorHealth()
+	if opHealth.Status != "unavailable" || !opHealth.MigrationsRunning || opHealth.SchemaVersion != 43 || opHealth.SchemaFactsComplete {
+		t.Fatalf("operator release health after sampled tenant starts migrating = %+v, want unavailable migrating schema_version=43", opHealth)
+	}
+
+	f.service.healthSweep.reset()
+	f.service.healthSnapshot.Store(nil)
 	for page := range pages - 2 {
 		code, body = probe(defaultHealthCacheTTL)
 		if code != http.StatusServiceUnavailable || body.Status != "unavailable" || !body.MigrationsRunning || body.SchemaVersion != 43 || body.SchemaFactsComplete {
@@ -495,15 +599,9 @@ func TestEntryHealthLargeFleetSweepBoundaryAndPersistentFailure(t *testing.T) {
 	if code != http.StatusOK || body.Status != "ok" || body.MigrationsRunning || body.SchemaFactsComplete {
 		t.Fatalf("recovered tenant first page = %d %+v, want 200 ok with schema_facts_complete=false", code, body)
 	}
-	for page := 1; page < pages-1; page++ {
-		code, body = probe(defaultHealthCacheTTL)
-		if code != http.StatusOK || body.Status != "ok" || body.MigrationsRunning || body.SchemaFactsComplete {
-			t.Fatalf("recovered tenant page %d = %d %+v, want 200 ok with schema_facts_complete=false", page+1, code, body)
-		}
-	}
-	code, body = probe(defaultHealthCacheTTL)
-	if code != http.StatusOK || body.Status != "ok" || body.MigrationsRunning || !body.SchemaFactsComplete || body.SchemaVersion != 43 || body.SchemaFingerprint == "" {
-		t.Fatalf("recovered tenant completed sweep = %d %+v, want 200 ok with schema_facts_complete=true and schema_version=43", code, body)
+	opHealth = readOperatorHealth()
+	if opHealth.Status != "ok" || !opHealth.HubSchemaApplicable || !opHealth.SchemaFactsComplete || opHealth.SchemaVersion != 43 || opHealth.SchemaFingerprint == "" || opHealth.MigrationsRunning {
+		t.Fatalf("operator release health after recovery = %+v, want ok complete schema_version=43", opHealth)
 	}
 }
 

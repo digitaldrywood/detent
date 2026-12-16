@@ -1,6 +1,7 @@
 package cloudentry
 
 import (
+	"container/heap"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -44,13 +45,36 @@ type healthSnapshot struct {
 	observedAt time.Time
 }
 
-type unhealthyTenantObservation struct {
+type unhealthyTenantNode struct {
+	id            string
 	migration     hubserver.MigrationHealth
 	lastSeenRound uint64
+	prev          *unhealthyTenantNode
+	next          *unhealthyTenantNode
+}
+
+type schemaVersionMaxHeap []int64
+
+func (h schemaVersionMaxHeap) Len() int           { return len(h) }
+func (h schemaVersionMaxHeap) Less(i, j int) bool { return h[i] > h[j] }
+func (h schemaVersionMaxHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+
+func (h *schemaVersionMaxHeap) Push(x any) {
+	if v, ok := x.(int64); ok {
+		*h = append(*h, v)
+	}
+}
+
+func (h *schemaVersionMaxHeap) Pop() any {
+	old := *h
+	n := len(old)
+	v := old[n-1]
+	*h = old[:n-1]
+	return v
 }
 
 type tenantHealthRound struct {
-	lastPageAt    time.Time
+	startedAt     time.Time
 	completedAt   time.Time
 	partial       bool
 	healthy       bool
@@ -61,14 +85,20 @@ type tenantHealthRound struct {
 }
 
 type tenantHealthSweep struct {
-	mu            sync.Mutex
-	cursor        string
-	roundSeq      uint64
-	inProgress    tenantHealthRound
-	hasInProgress bool
-	completed     tenantHealthRound
-	hasCompleted  bool
-	unhealthy     map[string]unhealthyTenantObservation
+	mu                   sync.Mutex
+	cursor               string
+	roundSeq             uint64
+	lastFullRoundSeq     uint64
+	inProgress           tenantHealthRound
+	hasInProgress        bool
+	completed            tenantHealthRound
+	hasCompleted         bool
+	unhealthy            map[string]*unhealthyTenantNode
+	unhealthyHead        *unhealthyTenantNode
+	unhealthyTail        *unhealthyTenantNode
+	unhealthyMigrating   int
+	unhealthyVersions    map[int64]int
+	unhealthyVersionHeap schemaVersionMaxHeap
 }
 
 func (w *tenantHealthSweep) nextCursor() string {
@@ -81,11 +111,17 @@ func (w *tenantHealthSweep) reset() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.cursor = ""
+	w.lastFullRoundSeq = 0
 	w.inProgress = tenantHealthRound{}
 	w.hasInProgress = false
 	w.completed = tenantHealthRound{}
 	w.hasCompleted = false
 	w.unhealthy = nil
+	w.unhealthyHead = nil
+	w.unhealthyTail = nil
+	w.unhealthyMigrating = 0
+	w.unhealthyVersions = nil
+	w.unhealthyVersionHeap = nil
 }
 
 func (w *tenantHealthSweep) resetSweep() {
@@ -98,10 +134,132 @@ func (w *tenantHealthSweep) resetSweep() {
 	w.hasCompleted = false
 }
 
+func (w *tenantHealthSweep) unlinkUnhealthy(node *unhealthyTenantNode) {
+	if node.prev != nil {
+		node.prev.next = node.next
+	} else {
+		w.unhealthyHead = node.next
+	}
+	if node.next != nil {
+		node.next.prev = node.prev
+	} else {
+		w.unhealthyTail = node.prev
+	}
+	node.prev = nil
+	node.next = nil
+}
+
+func (w *tenantHealthSweep) appendUnhealthy(node *unhealthyTenantNode) {
+	node.prev = w.unhealthyTail
+	node.next = nil
+	if w.unhealthyTail != nil {
+		w.unhealthyTail.next = node
+	} else {
+		w.unhealthyHead = node
+	}
+	w.unhealthyTail = node
+}
+
+func (w *tenantHealthSweep) addUnhealthyVersion(version int64) {
+	if version <= 0 {
+		return
+	}
+	if w.unhealthyVersions == nil {
+		w.unhealthyVersions = make(map[int64]int)
+	}
+	w.unhealthyVersions[version]++
+	if w.unhealthyVersions[version] == 1 {
+		heap.Push(&w.unhealthyVersionHeap, version)
+	}
+}
+
+func (w *tenantHealthSweep) removeUnhealthyVersion(version int64) {
+	if version <= 0 || w.unhealthyVersions == nil {
+		return
+	}
+	count := w.unhealthyVersions[version]
+	if count <= 1 {
+		delete(w.unhealthyVersions, version)
+	} else {
+		w.unhealthyVersions[version] = count - 1
+	}
+}
+
+func (w *tenantHealthSweep) recordUnhealthy(id string, migration hubserver.MigrationHealth, roundSeq uint64) {
+	if node, ok := w.unhealthy[id]; ok {
+		if node.migration.MigrationsRunning != migration.MigrationsRunning {
+			if migration.MigrationsRunning {
+				w.unhealthyMigrating++
+			} else {
+				w.unhealthyMigrating--
+			}
+		}
+		if node.migration.SchemaVersion != migration.SchemaVersion {
+			w.removeUnhealthyVersion(node.migration.SchemaVersion)
+			w.addUnhealthyVersion(migration.SchemaVersion)
+		}
+		node.migration = migration
+		node.lastSeenRound = roundSeq
+		if node != w.unhealthyTail {
+			w.unlinkUnhealthy(node)
+			w.appendUnhealthy(node)
+		}
+		return
+	}
+	if w.unhealthy == nil {
+		w.unhealthy = make(map[string]*unhealthyTenantNode)
+	}
+	node := &unhealthyTenantNode{
+		id:            id,
+		migration:     migration,
+		lastSeenRound: roundSeq,
+	}
+	w.unhealthy[id] = node
+	w.appendUnhealthy(node)
+	if migration.MigrationsRunning {
+		w.unhealthyMigrating++
+	}
+	w.addUnhealthyVersion(migration.SchemaVersion)
+}
+
+func (w *tenantHealthSweep) clearUnhealthy(id string) {
+	node, ok := w.unhealthy[id]
+	if !ok {
+		return
+	}
+	w.unlinkUnhealthy(node)
+	delete(w.unhealthy, id)
+	if node.migration.MigrationsRunning {
+		w.unhealthyMigrating--
+	}
+	w.removeUnhealthyVersion(node.migration.SchemaVersion)
+}
+
+func (w *tenantHealthSweep) pruneStaleUnhealthy(limit int) int {
+	if w.lastFullRoundSeq == 0 || limit <= 0 {
+		return 0
+	}
+	pruned := 0
+	for pruned < limit && w.unhealthyHead != nil {
+		if w.unhealthyHead.lastSeenRound >= w.lastFullRoundSeq {
+			break
+		}
+		w.clearUnhealthy(w.unhealthyHead.id)
+		pruned++
+	}
+	return pruned
+}
+
 func (w *tenantHealthSweep) mergeUnhealthy(base hubserver.MigrationHealth) hubserver.MigrationHealth {
-	for _, obs := range w.unhealthy {
-		base.SchemaVersion = max(base.SchemaVersion, obs.migration.SchemaVersion)
-		base.MigrationsRunning = base.MigrationsRunning || obs.migration.MigrationsRunning
+	if len(w.unhealthy) == 0 {
+		return base
+	}
+	base.MigrationsRunning = base.MigrationsRunning || w.unhealthyMigrating > 0
+	for len(w.unhealthyVersionHeap) > 0 && w.unhealthyVersions[w.unhealthyVersionHeap[0]] == 0 {
+		heap.Pop(&w.unhealthyVersionHeap)
+	}
+	if len(w.unhealthyVersionHeap) > 0 {
+		base.SchemaVersion = max(base.SchemaVersion, w.unhealthyVersionHeap[0])
 	}
 	return base
 }
@@ -121,24 +279,21 @@ func (w *tenantHealthSweep) recordPage(now time.Time, page []Organization, rows 
 	if !w.hasInProgress {
 		w.roundSeq++
 		w.inProgress = tenantHealthRound{
-			lastPageAt:    now,
+			startedAt:     now,
 			healthy:       true,
 			factsComplete: !hasPending,
 		}
 		w.hasInProgress = true
-	} else if !isHealthSweepFresh(now, w.inProgress.lastPageAt) {
+	} else if !isHealthSweepFresh(now, w.inProgress.startedAt) {
 		w.roundSeq++
 		w.inProgress = tenantHealthRound{
-			lastPageAt:    now,
+			startedAt:     now,
 			partial:       true,
 			healthy:       true,
 			factsComplete: false,
 		}
-	} else {
-		w.inProgress.lastPageAt = now
-		if hasPending {
-			w.inProgress.factsComplete = false
-		}
+	} else if hasPending {
+		w.inProgress.factsComplete = false
 	}
 
 	round := &w.inProgress
@@ -148,15 +303,9 @@ func (w *tenantHealthSweep) recordPage(now time.Time, page []Organization, rows 
 	for _, row := range rows {
 		if !row.Running || row.migration.MigrationsRunning {
 			round.healthy = false
-			if w.unhealthy == nil {
-				w.unhealthy = make(map[string]unhealthyTenantObservation)
-			}
-			w.unhealthy[row.ID] = unhealthyTenantObservation{
-				migration:     row.migration,
-				lastSeenRound: w.roundSeq,
-			}
+			w.recordUnhealthy(row.ID, row.migration, w.roundSeq)
 		} else {
-			delete(w.unhealthy, row.ID)
+			w.clearUnhealthy(row.ID)
 		}
 		round.migration.SchemaVersion = max(round.migration.SchemaVersion, row.migration.SchemaVersion)
 		round.migration.MigrationsRunning = round.migration.MigrationsRunning || row.migration.MigrationsRunning
@@ -172,6 +321,7 @@ func (w *tenantHealthSweep) recordPage(now time.Time, page []Organization, rows 
 	round.migration.SchemaFingerprint = round.fingerprint
 
 	if hasMore && len(page) > 0 {
+		w.pruneStaleUnhealthy(healthTenantProbeLimit)
 		w.cursor = page[len(page)-1].ID
 		if !round.healthy || round.migration.MigrationsRunning || len(w.unhealthy) > 0 {
 			w.completed = tenantHealthRound{}
@@ -194,12 +344,9 @@ func (w *tenantHealthSweep) recordPage(now time.Time, page []Organization, rows 
 	w.inProgress = tenantHealthRound{}
 	w.hasInProgress = false
 	if !completed.partial {
-		for id, obs := range w.unhealthy {
-			if obs.lastSeenRound != w.roundSeq {
-				delete(w.unhealthy, id)
-			}
-		}
+		w.lastFullRoundSeq = w.roundSeq
 	}
+	w.pruneStaleUnhealthy(healthTenantProbeLimit)
 	if !completed.sawReady {
 		w.completed = tenantHealthRound{}
 		w.hasCompleted = false
@@ -408,41 +555,130 @@ func (s *Service) health(c echo.Context) error {
 	}
 }
 
-func (s *Service) computeHealth(ctx context.Context) healthSnapshot {
-	status, code := "unavailable", http.StatusServiceUnavailable
-	var migration hubserver.MigrationHealth
-	var registrySchema, authSchema, platformSchema int64
-	var registryFingerprint, authFingerprint, platformFingerprint string
-	registryApplicable, authApplicable := s.config.Storage.Backend != "postgres", s.config.Storage.Backend != "postgres"
-	platformApplicable := s.config.Storage.Backend == "postgres"
-	hubApplicable := false
-	var factsComplete bool
-	var dbHealthy bool
+func (s *Service) populateHealthSchemas(ctx context.Context, body *healthResponse) error {
+	var err error
+	if body.RegistrySchemaApplicable {
+		body.RegistrySchemaVersion, err = s.registry.store.schemaVersion(ctx)
+		if err == nil {
+			body.RegistrySchemaFingerprint, err = s.registry.store.schemaFingerprint(ctx)
+		}
+		if err == nil {
+			body.AuthSchemaVersion, err = s.auth.store.schemaVersion(ctx)
+		}
+		if err == nil {
+			body.AuthSchemaFingerprint, err = s.auth.store.schemaFingerprint(ctx)
+		}
+		return err
+	}
+	body.PlatformSchemaVersion, err = s.registry.store.schemaVersion(ctx)
+	if err == nil {
+		body.PlatformSchemaFingerprint, err = s.registry.store.schemaFingerprint(ctx)
+	}
+	return err
+}
+
+func (s *Service) operatorReleaseHealth(ctx context.Context, sharedHealth hubserver.MigrationHealth, sharedErr error, hubs []platformTenantHealth) healthResponse {
+	registryApplicable := s.config.Storage.Backend != "postgres"
+	body := healthResponse{
+		RegistrySchemaApplicable: registryApplicable,
+		AuthSchemaApplicable:     registryApplicable,
+		PlatformSchemaApplicable: !registryApplicable,
+		Status:                   "unavailable",
+		Version:                  s.config.Build.Version,
+		Commit:                   s.config.Build.Commit,
+	}
 	hasReady, hasPending, err := s.registry.HealthPresence(ctx)
-	dbHealthy = err == nil && s.auth.store.db.PingContext(ctx) == nil
+	if err != nil || s.auth.store.db.PingContext(ctx) != nil {
+		return body
+	}
+	body.HubSchemaApplicable = hasReady || hasPending
+	factsComplete := !hasPending
+	healthy := false
+	if s.sharedHub != nil {
+		if sharedErr == nil {
+			if body.HubSchemaApplicable {
+				body.MigrationHealth = sharedHealth
+				factsComplete = factsComplete && sharedHealth.SchemaFactsComplete && sharedHealth.SchemaVersion > 0 && sharedHealth.SchemaFingerprint != "" && !sharedHealth.MigrationsRunning
+			}
+			healthy = true
+		} else {
+			factsComplete = false
+		}
+	} else if !hasReady {
+		healthy = true
+	} else if len(hubs) > 0 {
+		healthy = true
+		var fingerprint string
+		for _, row := range hubs {
+			if !row.Running || row.migration.MigrationsRunning {
+				healthy = false
+			}
+			body.SchemaVersion = max(body.SchemaVersion, row.migration.SchemaVersion)
+			body.MigrationsRunning = body.MigrationsRunning || row.migration.MigrationsRunning
+			factsComplete = factsComplete && row.schemaKnown
+			if row.schemaKnown {
+				if fingerprint == "" {
+					fingerprint = row.schemaSet
+				} else if fingerprint != row.schemaSet {
+					factsComplete = false
+				}
+			}
+		}
+		body.SchemaFingerprint = fingerprint
+		if !healthy || body.MigrationsRunning {
+			factsComplete = false
+		}
+	} else {
+		factsComplete = false
+	}
+	if err := s.populateHealthSchemas(ctx, &body); err != nil {
+		body.Status = "unavailable"
+		body.SchemaFactsComplete = false
+		return body
+	}
+	body.SchemaFactsComplete = factsComplete
+	if healthy {
+		body.Status = "ok"
+	}
+	return body
+}
+
+func (s *Service) computeHealth(ctx context.Context) healthSnapshot {
+	registryApplicable := s.config.Storage.Backend != "postgres"
+	body := healthResponse{
+		RegistrySchemaApplicable: registryApplicable,
+		AuthSchemaApplicable:     registryApplicable,
+		PlatformSchemaApplicable: !registryApplicable,
+		Status:                   "unavailable",
+		Version:                  s.config.Build.Version,
+		Commit:                   s.config.Build.Commit,
+	}
+	code := http.StatusServiceUnavailable
+	hasReady, hasPending, err := s.registry.HealthPresence(ctx)
+	dbHealthy := err == nil && s.auth.store.db.PingContext(ctx) == nil
 	if dbHealthy {
-		hubApplicable = hasReady || hasPending
-		factsComplete = !hasPending
+		body.HubSchemaApplicable = hasReady || hasPending
+		body.SchemaFactsComplete = !hasPending
 		if s.sharedHub != nil {
 			sharedHealth, healthErr := s.sharedHub.runtime.Health(ctx)
 			if healthErr != nil {
-				factsComplete = false
+				body.SchemaFactsComplete = false
 			} else {
-				if hubApplicable {
-					migration = sharedHealth
-					factsComplete = factsComplete && sharedHealth.SchemaFactsComplete && sharedHealth.SchemaVersion > 0 && sharedHealth.SchemaFingerprint != "" && !sharedHealth.MigrationsRunning
+				if body.HubSchemaApplicable {
+					body.MigrationHealth = sharedHealth
+					body.SchemaFactsComplete = body.SchemaFactsComplete && sharedHealth.SchemaFactsComplete && sharedHealth.SchemaVersion > 0 && sharedHealth.SchemaFingerprint != "" && !sharedHealth.MigrationsRunning
 				}
-				status, code = "ok", http.StatusOK
+				body.Status, code = "ok", http.StatusOK
 			}
 		} else if !hasReady {
 			s.healthSweep.reset()
-			status, code = "ok", http.StatusOK
+			body.Status, code = "ok", http.StatusOK
 		} else {
 			cursor := s.healthSweep.nextCursor()
 			page, pageErr := s.readyOrganizationsPage(ctx, cursor, healthTenantProbeLimit+1)
 			if pageErr != nil {
 				s.healthSweep.resetSweep()
-				factsComplete = false
+				body.SchemaFactsComplete = false
 			} else {
 				hasMore := len(page) > healthTenantProbeLimit
 				if hasMore {
@@ -450,59 +686,26 @@ func (s *Service) computeHealth(ctx context.Context) healthSnapshot {
 				}
 				rows := s.tenantHealth(ctx, page)
 				healthy, sweepMigration, sweepComplete := s.healthSweep.recordPage(s.config.Now(), page, rows, hasMore, hasPending)
-				migration = sweepMigration
-				factsComplete = sweepComplete
+				body.MigrationHealth = sweepMigration
+				body.SchemaFactsComplete = sweepComplete
 				if healthy {
-					status, code = "ok", http.StatusOK
+					body.Status, code = "ok", http.StatusOK
 				}
 			}
 		}
 	} else {
 		s.healthSweep.resetSweep()
-		factsComplete = false
+		body.SchemaFactsComplete = false
 	}
 	if dbHealthy {
-		if registryApplicable {
-			registrySchema, err = s.registry.store.schemaVersion(ctx)
-			if err == nil {
-				registryFingerprint, err = s.registry.store.schemaFingerprint(ctx)
-			}
-			if err == nil {
-				authSchema, err = s.auth.store.schemaVersion(ctx)
-			}
-			if err == nil {
-				authFingerprint, err = s.auth.store.schemaFingerprint(ctx)
-			}
-		} else {
-			platformSchema, err = s.registry.store.schemaVersion(ctx)
-			if err == nil {
-				platformFingerprint, err = s.registry.store.schemaFingerprint(ctx)
-			}
-		}
-		if err != nil {
-			status, code = "unavailable", http.StatusServiceUnavailable
-			factsComplete = false
+		if err := s.populateHealthSchemas(ctx, &body); err != nil {
+			body.Status, code = "unavailable", http.StatusServiceUnavailable
+			body.SchemaFactsComplete = false
 		}
 	}
 	return healthSnapshot{
-		code: code,
-		body: healthResponse{
-			MigrationHealth:           migration,
-			HubSchemaApplicable:       hubApplicable,
-			RegistrySchemaVersion:     registrySchema,
-			RegistrySchemaFingerprint: registryFingerprint,
-			RegistrySchemaApplicable:  registryApplicable,
-			AuthSchemaVersion:         authSchema,
-			AuthSchemaFingerprint:     authFingerprint,
-			AuthSchemaApplicable:      authApplicable,
-			PlatformSchemaVersion:     platformSchema,
-			PlatformSchemaFingerprint: platformFingerprint,
-			PlatformSchemaApplicable:  platformApplicable,
-			SchemaFactsComplete:       factsComplete,
-			Status:                    status,
-			Version:                   s.config.Build.Version,
-			Commit:                    s.config.Build.Commit,
-		},
+		code:       code,
+		body:       body,
 		observedAt: s.config.Now(),
 	}
 }

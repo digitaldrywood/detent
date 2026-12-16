@@ -11,6 +11,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/cloudentry/tenant"
+	"github.com/digitaldrywood/detent/internal/hubserver"
 )
 
 const (
@@ -237,12 +238,14 @@ func (s *Service) platformHealthJSON(c echo.Context) error {
 	}
 	ctx := c.Request().Context()
 	var hubs []platformTenantHealth
+	var sharedHealth hubserver.MigrationHealth
+	var sharedErr error
 	var err error
 	if host := s.sharedHub; host != nil {
 		err = s.registry.store.db.PingContext(ctx)
 		if err == nil {
-			_, healthErr := host.runtime.Health(ctx)
-			hubs = []platformTenantHealth{{ID: "shared", Name: "Shared Hub", Running: healthErr == nil}}
+			sharedHealth, sharedErr = host.runtime.Health(ctx)
+			hubs = []platformTenantHealth{{ID: "shared", Name: "Shared Hub", Running: sharedErr == nil}}
 		}
 	} else {
 		var organizations []Organization
@@ -254,8 +257,10 @@ func (s *Service) platformHealthJSON(c echo.Context) error {
 	registry := map[string]any{"ok": err == nil}
 	result := map[string]any{"registry": registry}
 	if err != nil {
+		result["release_health"] = s.unavailableHealthSnapshot().body
 		return c.JSON(http.StatusOK, result)
 	}
+	result["release_health"] = s.operatorReleaseHealth(ctx, sharedHealth, sharedErr, hubs)
 	running := 0
 	for _, hub := range hubs {
 		if hub.Running {
