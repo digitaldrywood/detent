@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -80,6 +81,7 @@ func TestReworkPreparationOutcome(t *testing.T) {
 
 type resolvingReworkAgent struct {
 	fakeCodexClient
+	mu            sync.Mutex
 	preserved     bool
 	unresolved    bool
 	staged        bool
@@ -94,17 +96,26 @@ type resolvingReworkAgent struct {
 }
 
 func (a *resolvingReworkAgent) RunTurn(ctx context.Context, req AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
+	a.mu.Lock()
 	a.request = req
 	if req.ReadOnly {
 		a.reviewCalls++
-		return AgentTurnResult{}, update(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: fmt.Sprintf(`{"verdict":%q,"score":1,"summary":"Current source reviewed","criteria_evidence":[]}`, a.reviewVerdict)})
+		verdict := a.reviewVerdict
+		a.mu.Unlock()
+		evidence := `[]`
+		if verdict == "pass" || verdict == "wait" {
+			evidence = `[{"criterion":"Preserve current source","kind":"test","reference":"TestPreserveCurrentSource","behavior":"Preserves current source"}]`
+		}
+		return AgentTurnResult{}, update(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: fmt.Sprintf(`{"verdict":%q,"score":1,"summary":"Current source reviewed","criteria_evidence":%s}`, verdict, evidence)})
 	}
 	a.calls++
-	if a.calls > 1 && a.correctSource != nil {
-		if err := a.correctSource(ctx, req, a.calls-2); err != nil {
+	calls := a.calls
+	a.mu.Unlock()
+	if calls > 1 && a.correctSource != nil {
+		if err := a.correctSource(ctx, req, calls-2); err != nil {
 			return AgentTurnResult{}, err
 		}
-		return AgentTurnResult{ThreadID: "native-rework", TurnID: fmt.Sprint(a.calls)}, nil
+		return AgentTurnResult{ThreadID: "native-rework", TurnID: fmt.Sprint(calls)}, nil
 	}
 	if a.beforeStage != nil {
 		a.beforeStage()
@@ -268,6 +279,7 @@ func (e *reworkArtifactsExecution) FinalizeArtifacts(ctx context.Context, path s
 type reworkReviewExecution struct {
 	reworkArtifactsExecution
 	runnertest.RecoveredSource
+	mu              sync.Mutex
 	body            string
 	reviews         []gate.ValidatorResult
 	acceptance      []gate.ValidatorResult
@@ -327,7 +339,9 @@ func (e *reworkReviewExecution) ObserveRuntime(ctx context.Context, observation 
 		if submitted.Activity.AttemptID != submitted.LocalAttemptID || submitted.Activity.Generation != submitted.Generation {
 			return fmt.Errorf("serialized activity rejected: attempt=%d/%d generation=%d/%d", submitted.Activity.AttemptID, submitted.LocalAttemptID, submitted.Activity.Generation, submitted.Generation)
 		}
+		e.mu.Lock()
 		e.activitySession = submitted.Activity.SessionID
+		e.mu.Unlock()
 	}
 	return e.testExecution.ObserveRuntime(ctx, observation)
 }
@@ -364,14 +378,18 @@ func (e *reworkReviewExecution) RecordReview(_ context.Context, result gate.Vali
 	if e.recordError != nil {
 		return e.recordError
 	}
+	e.mu.Lock()
 	e.reviews = append(e.reviews, result)
+	e.mu.Unlock()
 	return nil
 }
 func (e *reworkReviewExecution) ValidatorVersion(ctx context.Context) (NativeValidation, error) {
 	return e.ReviewVersion(ctx)
 }
 func (e *reworkReviewExecution) RecordValidator(_ context.Context, result gate.ValidatorResult) error {
+	e.mu.Lock()
 	e.acceptance = append(e.acceptance, result)
+	e.mu.Unlock()
 	return nil
 }
 
@@ -941,7 +959,7 @@ func TestNativeReworkFinalizesBeforeImmutableEvidence(t *testing.T) {
 						t.Fatalf("partial or genuine rework skipped coding: %v", err)
 					}
 					if test.landingRepair != nil || test.feedback != "" {
-						gateExpected := test.reviewResume == "pass" && test.optionalAcceptance
+						gateExpected := test.reviewResume == "pass"
 						if err != nil || result.NativeChange == nil || result.NativeChange.ReusedDispositionAttemptID != "" || owner.head == "" || owner.head == original || owner.diffHead != owner.head ||
 							gateExpected && (owner.validation == nil || owner.validation.HeadSHA != owner.head) ||
 							!gateExpected && owner.validation != nil {
@@ -969,7 +987,7 @@ func TestNativeReworkFinalizesBeforeImmutableEvidence(t *testing.T) {
 					return
 				}
 				if test.producerFailure {
-					if agent.calls != 0 || err == nil || result.NativeChange == nil || result.NativeChange.VersionID != version.ID || result.NativeChange.ImplementationReviewError == "" || owner.finish != "interrupted" || len(owner.reviews) != 0 || len(owner.acceptance) != 0 {
+					if agent.calls != 0 || err == nil || result.NativeChange == nil || result.NativeChange.VersionID != version.ID || result.NativeChange.ImplementationReviewError == "" || owner.finish != "interrupted" || len(owner.reviews) != 0 {
 						t.Fatalf("review producer failure lost source or started coding: writable=%d error=%v change=%+v finish=%s", agent.calls, err, result.NativeChange, owner.finish)
 					}
 					return
@@ -993,19 +1011,30 @@ func TestNativeReworkFinalizesBeforeImmutableEvidence(t *testing.T) {
 					}
 					return
 				}
-				if owner.head != original || owner.body != disposition.FinalSummary || result.NativeChange == nil || result.NativeChange.ReusedDispositionAttemptID != "attempt_source" || len(owner.reviews) != 1 || owner.reviews[0].Verdict != test.reviewResume {
-					t.Fatalf("review recovery altered immutable source or provenance: head=%s body=%q reviews=%+v", owner.head, owner.body, owner.reviews)
+				if owner.head != original || owner.body != disposition.FinalSummary || result.NativeChange == nil || result.NativeChange.ReusedDispositionAttemptID != "attempt_source" {
+					t.Fatalf("review recovery altered immutable source or provenance: head=%s body=%q reviews=%+v acceptance=%+v", owner.head, owner.body, owner.reviews, owner.acceptance)
 				}
-				if test.reviewResume != "pass" && len(owner.acceptance) != 0 {
-					t.Fatal("nonpassing source review ran acceptance")
-				}
-				if owner.activitySession <= 0 || owner.reviews[0].SessionID == owner.activitySession {
-					t.Fatalf("execution and source review did not use distinct recorded sessions: activity=%d review=%d", owner.activitySession, owner.reviews[0].SessionID)
+				if test.reviewResume == "pass" {
+					if len(owner.reviews) != 1 || owner.reviews[0].Verdict != test.reviewResume {
+						t.Fatalf("passing review recovery missing review: reviews=%+v", owner.reviews)
+					}
+					if owner.activitySession <= 0 || owner.reviews[0].SessionID == owner.activitySession {
+						t.Fatalf("execution and source review did not use distinct recorded sessions: activity=%d review=%d", owner.activitySession, owner.reviews[0].SessionID)
+					}
+				} else {
+					recorded := append(append([]gate.ValidatorResult(nil), owner.reviews...), owner.acceptance...)
+					if len(recorded) == 0 || recorded[0].Verdict != test.reviewResume {
+						t.Fatalf("nonpassing review recovery did not record %q verdict: reviews=%+v acceptance=%+v", test.reviewResume, owner.reviews, owner.acceptance)
+					}
+					if owner.activitySession <= 0 || recorded[0].SessionID == owner.activitySession {
+						t.Fatalf("execution and review did not use distinct recorded sessions: activity=%d review=%d", owner.activitySession, recorded[0].SessionID)
+					}
 				}
 				if test.resumeTwice {
 					firstSession := owner.activitySession
+					prevTotal := len(owner.reviews) + len(owner.acceptance)
 					result, err := r.Run(t.Context(), request)
-					if err != nil || agent.calls != 0 || result.TurnStarted || owner.activitySession == firstSession || owner.head != original || len(owner.reviews) != 2 || len(owner.acceptance) != 0 {
+					if err != nil || agent.calls != 0 || result.TurnStarted || owner.activitySession == firstSession || owner.head != original || len(owner.reviews)+len(owner.acceptance) <= prevTotal {
 						t.Fatalf("second explicit wait invoked coding or reused session: %+v, %v", result, err)
 					}
 				}

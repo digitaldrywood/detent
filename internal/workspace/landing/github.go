@@ -895,7 +895,7 @@ func (h *Host) prepareGitHubLanding(ctx context.Context, info model.Info, issue 
 	if err := h.ExecuteHook(ctx, "before_run", h.BeforeRunHook, validationInfo); err != nil {
 		return "", gate.CommandResult{}, err
 	}
-	validation, err := h.validateLanding(ctx, validationInfo, issue, opts.ValidationCommand, head, base)
+	validation, err := h.validateLanding(ctx, validationInfo, issue, opts.ValidationCommand, head, base, opts.AttributeGateFailure)
 	return head, validation, err
 }
 

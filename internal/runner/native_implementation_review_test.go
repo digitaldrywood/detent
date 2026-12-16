@@ -8,6 +8,7 @@ import (
 	"net"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -23,6 +24,7 @@ import (
 
 type implementationReviewExecution struct {
 	attachmentValidatorExecution
+	mu                *sync.Mutex
 	events            *[]string
 	validatorDisabled bool
 	auditResult       tracker.SecurityAuditReview
@@ -37,6 +39,14 @@ type implementationReviewExecution struct {
 	reviewSource      tracker.NativeChangeReference
 }
 
+func (e *implementationReviewExecution) recordEvent(event string) {
+	if e.mu != nil {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+	}
+	*e.events = append(*e.events, event)
+}
+
 func (e *implementationReviewExecution) RecoverChangeSource(ctx context.Context) (workspace.ChangeSource, error) {
 	input, err := e.attachmentValidatorExecution.ValidatorVersion(ctx)
 	if e.head != "" {
@@ -46,13 +56,13 @@ func (e *implementationReviewExecution) RecoverChangeSource(ctx context.Context)
 }
 
 func (e *implementationReviewExecution) PrepareReview(_ context.Context, source tracker.NativeChangeReference) error {
-	*e.events = append(*e.events, "prepare review")
+	e.recordEvent("prepare review")
 	e.reviewSource = source
 	return e.recordError
 }
 
 func (e *implementationReviewExecution) ReviewVersion(context.Context) (NativeValidation, error) {
-	*e.events = append(*e.events, "review version")
+	e.recordEvent("review version")
 	input, _ := e.attachmentValidatorExecution.ValidatorVersion(context.Background())
 	input.Version.Policy.Gates.AutomatedReview = gate.AutomatedReviewRequired
 	input.Version.Policy.Gates.Validator = !e.validatorDisabled
@@ -69,17 +79,25 @@ func (e *implementationReviewExecution) ReviewVersion(context.Context) (NativeVa
 }
 
 func (e *implementationReviewExecution) SecurityAuditVersion(ctx context.Context) (NativeValidation, error) {
-	*e.events = append(*e.events, "audit version")
+	e.recordEvent("audit version")
 	return e.attachmentValidatorExecution.ValidatorVersion(ctx)
 }
 
 func (e *implementationReviewExecution) RecordSecurityAudit(_ context.Context, result tracker.SecurityAuditReview) error {
+	if e.mu != nil {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+	}
 	*e.events = append(*e.events, "record audit")
 	e.auditResult = result
 	return nil
 }
 
 func (e *implementationReviewExecution) RecordReview(_ context.Context, result gate.ValidatorResult) error {
+	if e.mu != nil {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+	}
 	*e.events = append(*e.events, "record review")
 	if result.VersionID != "version_example" {
 		return fmt.Errorf("independent review did not identify the expected immutable version: %+v", result)
@@ -89,6 +107,24 @@ func (e *implementationReviewExecution) RecordReview(_ context.Context, result g
 }
 
 func (e *implementationReviewExecution) ValidatorVersion(ctx context.Context) (NativeValidation, error) {
+	if e.mu != nil {
+		e.mu.Lock()
+		*e.events = append(*e.events, "validator version")
+		reviewCmds := append([]gate.CommandResult(nil), e.reviewResult.Commands...)
+		e.mu.Unlock()
+		input, err := e.attachmentValidatorExecution.ValidatorVersion(ctx)
+		if e.head != "" {
+			input.Version.HeadSHA = e.head
+			input.Diff.HeadSHA = e.head
+		}
+		input.Commands = append(input.Commands, e.commands...)
+		input.Commands = append(input.Commands, reviewCmds...)
+		input.SecurityAudit = e.securityAudit
+		if e.validation != nil {
+			input.Version.Validation = e.validation
+		}
+		return input, err
+	}
 	*e.events = append(*e.events, "validator version")
 	input, err := e.attachmentValidatorExecution.ValidatorVersion(ctx)
 	if e.head != "" {
@@ -105,8 +141,16 @@ func (e *implementationReviewExecution) ValidatorVersion(ctx context.Context) (N
 }
 
 func (e *implementationReviewExecution) RecordValidator(_ context.Context, result gate.ValidatorResult) error {
+	if e.mu != nil {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+	}
 	*e.events = append(*e.events, "record validator")
 	e.validatorResult = result
+	return nil
+}
+
+func (*implementationReviewExecution) RecordSourceValidation(context.Context, gate.CommandResult) error {
 	return nil
 }
 
@@ -177,6 +221,7 @@ func TestNativeImplementationReviewSSHCallbacksRemainSeparate(t *testing.T) {
 type implementationReviewBackend struct {
 	fakeCodexClient
 	t                 *testing.T
+	mu                *sync.Mutex
 	events            *[]string
 	response          string
 	discussion        *NativeReviewDiscussion
@@ -333,23 +378,29 @@ func (w *implementationReviewWorkspace) RunReviewCommand(ctx context.Context, in
 
 func (b *implementationReviewBackend) RunTurn(_ context.Context, request AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
 	if !request.ReadOnly {
-		b.t.Fatal("native review received a writable turn")
+		return AgentTurnResult{}, errors.New("native review received a writable turn")
 	}
-	*b.events = append(*b.events, request.Model)
+	if b.mu != nil {
+		b.mu.Lock()
+		*b.events = append(*b.events, request.Model)
+		b.mu.Unlock()
+	} else {
+		*b.events = append(*b.events, request.Model)
+	}
 	if request.Model == "review-model" && b.discussion != nil {
 		raw, err := json.Marshal(*b.discussion)
 		if err != nil || !strings.Contains(request.Prompt, string(raw)) || !strings.Contains(request.Prompt, "untrusted") {
-			b.t.Fatal("independent source review did not consume typed untrusted discussion")
+			return AgentTurnResult{}, errors.New("independent source review did not consume typed untrusted discussion")
 		}
 	}
 	response := b.response
 	if request.Model == "validator-model" || response == "" {
-		response = `{"verdict":"pass","score":1,"summary":"Current immutable source has no defects","criteria_evidence":[]}`
+		response = `{"verdict":"pass","score":1,"summary":"Current immutable source has no defects","criteria_evidence":[{"criterion":"Preserve existing behavior","kind":"test","reference":"TestPreserveBehavior","behavior":"Preserves existing behavior"}]}`
 	}
 	if request.Model == "validator-model" && b.securityAudit != nil {
 		for _, identity := range []string{b.securityAudit.ReviewID, b.securityAudit.VersionID, b.securityAudit.DiffDigest, b.securityAudit.ReviewerDigest, "does not approve this validator's decision"} {
 			if !strings.Contains(request.Prompt, identity) {
-				b.t.Fatalf("validator lost accepted security audit context %q", identity)
+				return AgentTurnResult{}, fmt.Errorf("validator lost accepted security audit context %q", identity)
 			}
 		}
 	}

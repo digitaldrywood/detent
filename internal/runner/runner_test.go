@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -2740,6 +2741,7 @@ type fakeWorkspaceBackend struct {
 
 type reviewMutationWorkspace struct {
 	*fakeWorkspaceBackend
+	mu          sync.Mutex
 	heads       []string
 	headCalls   int
 	verifyCalls int
@@ -2747,17 +2749,24 @@ type reviewMutationWorkspace struct {
 }
 
 func (w *reviewMutationWorkspace) Head(context.Context, workspace.Info, workspace.Issue) (string, error) {
+	w.mu.Lock()
 	index := w.headCalls
 	w.headCalls++
 	if index >= len(w.heads) {
 		index = len(w.heads) - 1
 	}
-	return w.heads[index], nil
+	head := w.heads[index]
+	w.mu.Unlock()
+	return head, nil
 }
 
 func (w *reviewMutationWorkspace) VerifyReviewTree(context.Context, workspace.Info, workspace.Issue) error {
+	w.mu.Lock()
 	w.verifyCalls++
-	if w.verifyCalls == w.verifyErrAt {
+	calls := w.verifyCalls
+	errAt := w.verifyErrAt
+	w.mu.Unlock()
+	if calls == errAt {
 		return errors.New(`review workspace has local changes: ["changed.txt"]`)
 	}
 	return nil
@@ -3110,6 +3119,7 @@ func (c *cancelingCodexClient) RunTurn(context.Context, AgentTurnRequest, AgentU
 }
 
 type fakeSessionStore struct {
+	mu              sync.Mutex
 	startErr        error
 	sessionID       int64
 	started         store.SessionStart
@@ -3131,6 +3141,8 @@ type fakeSessionStore struct {
 }
 
 func (s *fakeSessionStore) StartSession(_ context.Context, attrs store.SessionStart) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.startCalls++
 	s.started = attrs
 	return s.sessionID, s.startErr
@@ -3138,7 +3150,10 @@ func (s *fakeSessionStore) StartSession(_ context.Context, attrs store.SessionSt
 
 func (s *fakeSessionStore) ReconcileSessionFinalization(ctx context.Context, id int64, value *sessionmodel.Finalization) error {
 	if value == nil {
-		if s.finishCalls == 0 || s.usageCalls == 0 || s.phase.PhaseName != "agent_active" {
+		s.mu.Lock()
+		ok := s.finishCalls != 0 && s.usageCalls != 0 && s.phase.PhaseName == "agent_active"
+		s.mu.Unlock()
+		if !ok {
 			return errors.New("session finalization evidence unavailable")
 		}
 		return nil
@@ -3157,38 +3172,52 @@ func (s *fakeSessionStore) ReconcileSessionFinalization(ctx context.Context, id 
 }
 
 func (s *fakeSessionStore) FinishSession(_ context.Context, _ int64, attrs store.SessionFinish) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.finishCalls++
 	s.finished = attrs
 	return nil
 }
 
 func (s *fakeSessionStore) UpdateSessionIdentity(_ context.Context, _ int64, identity agentidentity.Identity) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.identityUpdates = append(s.identityUpdates, identity)
 	return nil
 }
 
 func (s *fakeSessionStore) UpdateSessionProviderIdentity(_ context.Context, _ int64, identity store.SessionProviderIdentity) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.providerUpdates = append(s.providerUpdates, identity)
 	return nil
 }
 
 func (s *fakeSessionStore) UpdateSessionWorkerProcess(_ context.Context, _ int64, registration store.WorkerProcessRegistration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.workerProcesses = append(s.workerProcesses, registration)
 	return nil
 }
 
 func (s *fakeSessionStore) UpdateSessionResumeState(_ context.Context, _ int64, state store.SessionResumeState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.resumeUpdates = append(s.resumeUpdates, state)
 	return nil
 }
 
 func (s *fakeSessionStore) RecordUsageEvent(_ context.Context, attrs store.UsageEvent) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.usageCalls++
 	s.usage = attrs
 	return 1, nil
 }
 
 func (s *fakeSessionStore) RecordWorkflowPhaseEvent(_ context.Context, attrs store.WorkflowPhaseEvent) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.phase = attrs
 	return 1, nil
 }
