@@ -444,6 +444,119 @@ func TestTenantHealthSweepBoundedUnhealthyAggregationAndReconciliation(t *testin
 	}
 }
 
+func TestTenantHealthSweepVersionHeapBoundedAcrossRepeatedFlaps(t *testing.T) {
+	t.Parallel()
+	var sweep tenantHealthSweep
+	now := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+
+	orgs := []Organization{
+		{ID: "org_pin_high", State: "ready"},
+		{ID: "org_flap", State: "ready"},
+		{ID: "org_pin_low", State: "ready"},
+	}
+	unhealthyRow := func(id string, version int64) platformTenantHealth {
+		return platformTenantHealth{
+			ID:      id,
+			Running: false,
+			migration: hubserver.MigrationHealth{
+				SchemaVersion: version,
+			},
+		}
+	}
+	healthyRow := func(id string, version int64) platformTenantHealth {
+		return platformTenantHealth{
+			ID:          id,
+			Running:     true,
+			schemaKnown: true,
+			schemaSet:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			migration: hubserver.MigrationHealth{
+				SchemaVersion:       version,
+				SchemaFingerprint:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				SchemaFactsComplete: true,
+			},
+		}
+	}
+
+	step := 0
+	for range 200 {
+		step++
+		healthy, migration, complete := sweep.recordPage(
+			now.Add(time.Duration(step)*defaultHealthCacheTTL),
+			orgs,
+			[]platformTenantHealth{
+				unhealthyRow("org_pin_high", 45),
+				unhealthyRow("org_flap", 42),
+				unhealthyRow("org_pin_low", 40),
+			},
+			false,
+			false,
+		)
+		if healthy || complete || migration.SchemaVersion != 45 {
+			t.Fatalf("flap down step %d = healthy=%v complete=%v migration=%+v, want unhealthy schema_version=45", step, healthy, complete, migration)
+		}
+		if len(sweep.unhealthyVersionHeap) != len(sweep.unhealthyVersions) || len(sweep.unhealthyVersionHeap) != 3 {
+			t.Fatalf("flap down step %d heap=%d versions=%d, want 3 active entries", step, len(sweep.unhealthyVersionHeap), len(sweep.unhealthyVersions))
+		}
+
+		step++
+		healthy, migration, complete = sweep.recordPage(
+			now.Add(time.Duration(step)*defaultHealthCacheTTL),
+			orgs,
+			[]platformTenantHealth{
+				unhealthyRow("org_pin_high", 45),
+				healthyRow("org_flap", 42),
+				unhealthyRow("org_pin_low", 40),
+			},
+			false,
+			false,
+		)
+		if healthy || complete || migration.SchemaVersion != 45 {
+			t.Fatalf("flap up step %d = healthy=%v complete=%v migration=%+v, want unhealthy schema_version=45", step, healthy, complete, migration)
+		}
+		if len(sweep.unhealthyVersionHeap) != len(sweep.unhealthyVersions) || len(sweep.unhealthyVersionHeap) != 2 {
+			t.Fatalf("flap up step %d heap=%d versions=%d, want 2 active entries", step, len(sweep.unhealthyVersionHeap), len(sweep.unhealthyVersions))
+		}
+	}
+
+	step++
+	healthy, migration, complete := sweep.recordPage(
+		now.Add(time.Duration(step)*defaultHealthCacheTTL),
+		orgs,
+		[]platformTenantHealth{
+			healthyRow("org_pin_high", 40),
+			healthyRow("org_flap", 40),
+			unhealthyRow("org_pin_low", 40),
+		},
+		false,
+		false,
+	)
+	if healthy || complete || migration.SchemaVersion != 40 {
+		t.Fatalf("after high-version recovery = healthy=%v complete=%v migration=%+v, want unhealthy schema_version=40", healthy, complete, migration)
+	}
+	if len(sweep.unhealthyVersionHeap) != 1 || len(sweep.unhealthyVersions) != 1 {
+		t.Fatalf("after high-version recovery heap=%d versions=%d, want 1 active entry", len(sweep.unhealthyVersionHeap), len(sweep.unhealthyVersions))
+	}
+
+	step++
+	healthy, migration, complete = sweep.recordPage(
+		now.Add(time.Duration(step)*defaultHealthCacheTTL),
+		orgs,
+		[]platformTenantHealth{
+			healthyRow("org_pin_high", 40),
+			healthyRow("org_flap", 40),
+			healthyRow("org_pin_low", 40),
+		},
+		false,
+		false,
+	)
+	if !healthy || !complete || migration.SchemaVersion != 40 {
+		t.Fatalf("after full recovery = healthy=%v complete=%v migration=%+v, want healthy complete schema_version=40", healthy, complete, migration)
+	}
+	if len(sweep.unhealthyVersionHeap) != 0 || len(sweep.unhealthyVersions) != 0 {
+		t.Fatalf("after full recovery heap=%d versions=%d, want 0 entries", len(sweep.unhealthyVersionHeap), len(sweep.unhealthyVersions))
+	}
+}
+
 func TestEntryHealthLargeFleetSweepBoundaryAndPersistentFailure(t *testing.T) {
 	t.Parallel()
 	admin := entryPostgresDatabase(t)
@@ -473,6 +586,8 @@ func TestEntryHealthLargeFleetSweepBoundaryAndPersistentFailure(t *testing.T) {
 
 	var probeCalls atomic.Int64
 	var alphaMigrating atomic.Bool
+	var removedOneMigrating atomic.Bool
+	var removedTwoMigrating atomic.Bool
 	var schemaVersion atomic.Int64
 	schemaVersion.Store(42)
 	f.service.config.Transport = func(org Organization) (http.RoundTripper, error) {
@@ -483,6 +598,16 @@ func TestEntryHealthLargeFleetSweepBoundaryAndPersistentFailure(t *testing.T) {
 			recorder := httptest.NewRecorder()
 			recorder.Header().Set("Content-Type", "application/json")
 			if alphaMigrating.Load() && org.ID == "org_alpha" {
+				recorder.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = recorder.WriteString(`{"schema_version":43,"migrations_running":true,"schema_facts_complete":false}`)
+				return recorder.Result(), nil
+			}
+			if removedOneMigrating.Load() && org.ID == "org_a_removed_1" {
+				recorder.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = recorder.WriteString(`{"schema_version":44,"migrations_running":true,"schema_facts_complete":false}`)
+				return recorder.Result(), nil
+			}
+			if removedTwoMigrating.Load() && org.ID == "org_a_removed_2" {
 				recorder.WriteHeader(http.StatusServiceUnavailable)
 				_, _ = recorder.WriteString(`{"schema_version":43,"migrations_running":true,"schema_facts_complete":false}`)
 				return recorder.Result(), nil
@@ -602,6 +727,44 @@ func TestEntryHealthLargeFleetSweepBoundaryAndPersistentFailure(t *testing.T) {
 	opHealth = readOperatorHealth()
 	if opHealth.Status != "ok" || !opHealth.HubSchemaApplicable || !opHealth.SchemaFactsComplete || opHealth.SchemaVersion != 43 || opHealth.SchemaFingerprint == "" || opHealth.MigrationsRunning {
 		t.Fatalf("operator release health after recovery = %+v, want ok complete schema_version=43", opHealth)
+	}
+
+	for _, id := range []string{"org_a_removed_1", "org_a_removed_2"} {
+		if _, err := f.service.Registry().Register(t.Context(), Organization{
+			ID: id, Slug: id, ProviderID: "p_" + id, Name: id, State: "ready", Endpoint: testSocketEndpoint(id + ".sock"), Generation: 1,
+		}); err != nil {
+			t.Fatalf("register %s: %v", id, err)
+		}
+	}
+	schemaVersion.Store(42)
+	removedOneMigrating.Store(true)
+	removedTwoMigrating.Store(true)
+	f.service.healthSweep.reset()
+	f.service.healthSnapshot.Store(nil)
+
+	code, body = probe(defaultHealthCacheTTL)
+	if code != http.StatusServiceUnavailable || body.Status != "unavailable" || !body.MigrationsRunning || body.SchemaVersion != 44 {
+		t.Fatalf("page 1 with two migrating tenants = %d %+v, want 503 migrating schema_version=44", code, body)
+	}
+
+	if _, err := f.service.registry.store.db.ExecContext(t.Context(), `UPDATE platform.organizations SET state = 'disabled' WHERE id = 'org_a_removed_1'`); err != nil {
+		t.Fatalf("disable org_a_removed_1: %v", err)
+	}
+	for range (pages - 1) + pages {
+		code, body = probe(defaultHealthCacheTTL)
+	}
+	if code != http.StatusServiceUnavailable || body.Status != "unavailable" || !body.MigrationsRunning || body.SchemaVersion != 43 {
+		t.Fatalf("after removing org_a_removed_1 while org_a_removed_2 remains migrating (98 ready) = %d %+v, want 503 migrating schema_version=43", code, body)
+	}
+
+	if _, err := f.service.registry.store.db.ExecContext(t.Context(), `UPDATE platform.organizations SET state = 'disabled' WHERE id = 'org_a_removed_2'`); err != nil {
+		t.Fatalf("disable org_a_removed_2: %v", err)
+	}
+	for range pages {
+		code, body = probe(defaultHealthCacheTTL)
+	}
+	if code != http.StatusOK || body.Status != "ok" || body.MigrationsRunning || body.SchemaFactsComplete {
+		t.Fatalf("after removing org_a_removed_2 with 97 healthy ready tenants remaining = %d %+v, want 200 ok with schema_facts_complete=false", code, body)
 	}
 }
 

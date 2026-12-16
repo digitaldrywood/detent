@@ -46,31 +46,44 @@ type healthSnapshot struct {
 }
 
 type unhealthyTenantNode struct {
-	id            string
-	migration     hubserver.MigrationHealth
-	lastSeenRound uint64
-	prev          *unhealthyTenantNode
-	next          *unhealthyTenantNode
+	id                string
+	migration         hubserver.MigrationHealth
+	lastSeenTraversal uint64
+	prev              *unhealthyTenantNode
+	next              *unhealthyTenantNode
 }
 
-type schemaVersionMaxHeap []int64
+type schemaVersionHeapEntry struct {
+	version int64
+	count   int
+	index   int
+}
+
+type schemaVersionMaxHeap []*schemaVersionHeapEntry
 
 func (h schemaVersionMaxHeap) Len() int           { return len(h) }
-func (h schemaVersionMaxHeap) Less(i, j int) bool { return h[i] > h[j] }
-func (h schemaVersionMaxHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h schemaVersionMaxHeap) Less(i, j int) bool { return h[i].version > h[j].version }
+func (h schemaVersionMaxHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index = i
+	h[j].index = j
+}
 
 func (h *schemaVersionMaxHeap) Push(x any) {
-	if v, ok := x.(int64); ok {
-		*h = append(*h, v)
+	if entry, ok := x.(*schemaVersionHeapEntry); ok {
+		entry.index = len(*h)
+		*h = append(*h, entry)
 	}
 }
 
 func (h *schemaVersionMaxHeap) Pop() any {
 	old := *h
 	n := len(old)
-	v := old[n-1]
+	entry := old[n-1]
+	old[n-1] = nil
+	entry.index = -1
 	*h = old[:n-1]
-	return v
+	return entry
 }
 
 type tenantHealthRound struct {
@@ -87,8 +100,9 @@ type tenantHealthRound struct {
 type tenantHealthSweep struct {
 	mu                   sync.Mutex
 	cursor               string
-	roundSeq             uint64
-	lastFullRoundSeq     uint64
+	traversalSeq         uint64
+	inTraversal          bool
+	lastFullTraversalSeq uint64
 	inProgress           tenantHealthRound
 	hasInProgress        bool
 	completed            tenantHealthRound
@@ -97,7 +111,7 @@ type tenantHealthSweep struct {
 	unhealthyHead        *unhealthyTenantNode
 	unhealthyTail        *unhealthyTenantNode
 	unhealthyMigrating   int
-	unhealthyVersions    map[int64]int
+	unhealthyVersions    map[int64]*schemaVersionHeapEntry
 	unhealthyVersionHeap schemaVersionMaxHeap
 }
 
@@ -111,7 +125,9 @@ func (w *tenantHealthSweep) reset() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.cursor = ""
-	w.lastFullRoundSeq = 0
+	w.traversalSeq = 0
+	w.inTraversal = false
+	w.lastFullTraversalSeq = 0
 	w.inProgress = tenantHealthRound{}
 	w.hasInProgress = false
 	w.completed = tenantHealthRound{}
@@ -128,6 +144,7 @@ func (w *tenantHealthSweep) resetSweep() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.cursor = ""
+	w.inTraversal = false
 	w.inProgress = tenantHealthRound{}
 	w.hasInProgress = false
 	w.completed = tenantHealthRound{}
@@ -165,27 +182,36 @@ func (w *tenantHealthSweep) addUnhealthyVersion(version int64) {
 		return
 	}
 	if w.unhealthyVersions == nil {
-		w.unhealthyVersions = make(map[int64]int)
+		w.unhealthyVersions = make(map[int64]*schemaVersionHeapEntry)
 	}
-	w.unhealthyVersions[version]++
-	if w.unhealthyVersions[version] == 1 {
-		heap.Push(&w.unhealthyVersionHeap, version)
+	if entry, ok := w.unhealthyVersions[version]; ok {
+		entry.count++
+		return
 	}
+	entry := &schemaVersionHeapEntry{version: version, count: 1}
+	w.unhealthyVersions[version] = entry
+	heap.Push(&w.unhealthyVersionHeap, entry)
 }
 
 func (w *tenantHealthSweep) removeUnhealthyVersion(version int64) {
 	if version <= 0 || w.unhealthyVersions == nil {
 		return
 	}
-	count := w.unhealthyVersions[version]
-	if count <= 1 {
-		delete(w.unhealthyVersions, version)
-	} else {
-		w.unhealthyVersions[version] = count - 1
+	entry, ok := w.unhealthyVersions[version]
+	if !ok {
+		return
+	}
+	if entry.count > 1 {
+		entry.count--
+		return
+	}
+	delete(w.unhealthyVersions, version)
+	if entry.index >= 0 && entry.index < len(w.unhealthyVersionHeap) {
+		heap.Remove(&w.unhealthyVersionHeap, entry.index)
 	}
 }
 
-func (w *tenantHealthSweep) recordUnhealthy(id string, migration hubserver.MigrationHealth, roundSeq uint64) {
+func (w *tenantHealthSweep) recordUnhealthy(id string, migration hubserver.MigrationHealth, traversalSeq uint64) {
 	if node, ok := w.unhealthy[id]; ok {
 		if node.migration.MigrationsRunning != migration.MigrationsRunning {
 			if migration.MigrationsRunning {
@@ -199,7 +225,7 @@ func (w *tenantHealthSweep) recordUnhealthy(id string, migration hubserver.Migra
 			w.addUnhealthyVersion(migration.SchemaVersion)
 		}
 		node.migration = migration
-		node.lastSeenRound = roundSeq
+		node.lastSeenTraversal = traversalSeq
 		if node != w.unhealthyTail {
 			w.unlinkUnhealthy(node)
 			w.appendUnhealthy(node)
@@ -210,9 +236,9 @@ func (w *tenantHealthSweep) recordUnhealthy(id string, migration hubserver.Migra
 		w.unhealthy = make(map[string]*unhealthyTenantNode)
 	}
 	node := &unhealthyTenantNode{
-		id:            id,
-		migration:     migration,
-		lastSeenRound: roundSeq,
+		id:                id,
+		migration:         migration,
+		lastSeenTraversal: traversalSeq,
 	}
 	w.unhealthy[id] = node
 	w.appendUnhealthy(node)
@@ -236,12 +262,12 @@ func (w *tenantHealthSweep) clearUnhealthy(id string) {
 }
 
 func (w *tenantHealthSweep) pruneStaleUnhealthy(limit int) int {
-	if w.lastFullRoundSeq == 0 || limit <= 0 {
+	if w.lastFullTraversalSeq == 0 || limit <= 0 {
 		return 0
 	}
 	pruned := 0
 	for pruned < limit && w.unhealthyHead != nil {
-		if w.unhealthyHead.lastSeenRound >= w.lastFullRoundSeq {
+		if w.unhealthyHead.lastSeenTraversal >= w.lastFullTraversalSeq {
 			break
 		}
 		w.clearUnhealthy(w.unhealthyHead.id)
@@ -255,11 +281,8 @@ func (w *tenantHealthSweep) mergeUnhealthy(base hubserver.MigrationHealth) hubse
 		return base
 	}
 	base.MigrationsRunning = base.MigrationsRunning || w.unhealthyMigrating > 0
-	for len(w.unhealthyVersionHeap) > 0 && w.unhealthyVersions[w.unhealthyVersionHeap[0]] == 0 {
-		heap.Pop(&w.unhealthyVersionHeap)
-	}
 	if len(w.unhealthyVersionHeap) > 0 {
-		base.SchemaVersion = max(base.SchemaVersion, w.unhealthyVersionHeap[0])
+		base.SchemaVersion = max(base.SchemaVersion, w.unhealthyVersionHeap[0].version)
 	}
 	return base
 }
@@ -272,12 +295,15 @@ func isHealthSweepFresh(now, observedAt time.Time) bool {
 func (w *tenantHealthSweep) recordPage(now time.Time, page []Organization, rows []platformTenantHealth, hasMore, hasPending bool) (bool, hubserver.MigrationHealth, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if !w.inTraversal {
+		w.traversalSeq++
+		w.inTraversal = true
+	}
 	if w.hasCompleted && !isHealthSweepFresh(now, w.completed.completedAt) {
 		w.completed = tenantHealthRound{}
 		w.hasCompleted = false
 	}
 	if !w.hasInProgress {
-		w.roundSeq++
 		w.inProgress = tenantHealthRound{
 			startedAt:     now,
 			healthy:       true,
@@ -285,7 +311,6 @@ func (w *tenantHealthSweep) recordPage(now time.Time, page []Organization, rows 
 		}
 		w.hasInProgress = true
 	} else if !isHealthSweepFresh(now, w.inProgress.startedAt) {
-		w.roundSeq++
 		w.inProgress = tenantHealthRound{
 			startedAt:     now,
 			partial:       true,
@@ -303,7 +328,7 @@ func (w *tenantHealthSweep) recordPage(now time.Time, page []Organization, rows 
 	for _, row := range rows {
 		if !row.Running || row.migration.MigrationsRunning {
 			round.healthy = false
-			w.recordUnhealthy(row.ID, row.migration, w.roundSeq)
+			w.recordUnhealthy(row.ID, row.migration, w.traversalSeq)
 		} else {
 			w.clearUnhealthy(row.ID)
 		}
@@ -343,9 +368,10 @@ func (w *tenantHealthSweep) recordPage(now time.Time, page []Organization, rows 
 	w.cursor = ""
 	w.inProgress = tenantHealthRound{}
 	w.hasInProgress = false
-	if !completed.partial {
-		w.lastFullRoundSeq = w.roundSeq
+	if !hasMore && w.inTraversal {
+		w.lastFullTraversalSeq = w.traversalSeq
 	}
+	w.inTraversal = false
 	w.pruneStaleUnhealthy(healthTenantProbeLimit)
 	if !completed.sawReady {
 		w.completed = tenantHealthRound{}
