@@ -127,6 +127,7 @@ func (s *Service) startAllocator(parent context.Context) {
 				return
 			case <-ticker.C:
 				s.cleanupExpiredOAuthDevices(ctx)
+				s.cleanupExpiredLoginTransactions(ctx)
 			case <-s.wake:
 			}
 		}

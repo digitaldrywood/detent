@@ -20,6 +20,20 @@ import (
 	"github.com/digitaldrywood/detent/internal/web/templates"
 )
 
+const (
+	loginTransactionLifetime     = 10 * time.Minute
+	loginTransactionCleanupLimit = 128
+)
+
+func (s *Service) cleanupExpiredLoginTransactions(ctx context.Context) {
+	cutoff := s.config.Now().Add(-loginTransactionLifetime)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if _, err := s.auth.store.db.postgres.DeleteExpiredLogins(ctx, cutoff, loginTransactionCleanupLimit); err != nil {
+		s.config.Logger.WarnContext(ctx, "clean up expired login transactions", "error", err)
+	}
+}
+
 func validReturnPath(path, organization string) bool {
 	if path == "" {
 		return true
@@ -93,7 +107,7 @@ func (s *Service) beginLogin(c echo.Context, transaction loginTransaction, provi
 		return err
 	}
 	s.expireLegacyLoginCookies(c)
-	s.setCookie(c, "login", token, s.config.Now().Add(10*time.Minute))
+	s.setCookie(c, "login", token, s.config.Now().Add(loginTransactionLifetime))
 	if transaction.InvitationToken != "" {
 		invitation, err := s.config.Provider.Invitation(c.Request().Context(), transaction.InvitationToken)
 		if err != nil {

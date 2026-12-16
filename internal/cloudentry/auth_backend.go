@@ -115,7 +115,7 @@ func (a *authStore) postgresSession(ctx context.Context, hash string) (accountSe
 }
 
 func (a *authStore) postgresLogin(ctx context.Context, hash string, item loginTransaction) error {
-	return a.store.db.postgres.CreateLogin(ctx, platformstore.LoginTransaction{Hash: hash, ID: item.ID, State: item.State, Verifier: item.Verifier, OrganizationID: item.Organization, ReturnPath: item.ReturnPath, InvitationToken: item.InvitationToken, InvitationOrganization: item.InvitationOrganization, SupportActor: item.SupportActor, SupportSession: item.SupportSession, SupportReason: item.SupportReason, ExpiresAt: a.now().Add(10 * time.Minute)})
+	return a.store.db.postgres.CreateLogin(ctx, platformstore.LoginTransaction{Hash: hash, ID: item.ID, State: item.State, Verifier: item.Verifier, OrganizationID: item.Organization, ReturnPath: item.ReturnPath, InvitationToken: item.InvitationToken, InvitationOrganization: item.InvitationOrganization, SupportActor: item.SupportActor, SupportSession: item.SupportSession, SupportReason: item.SupportReason, ExpiresAt: a.now().Add(loginTransactionLifetime)})
 }
 
 func (a *authStore) postgresConsumeLogin(ctx context.Context, hash, id string) (loginTransaction, error) {
