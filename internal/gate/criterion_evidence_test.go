@@ -13,7 +13,8 @@ func TestCriterionEvidencePolicyAndParaphraseTolerance(t *testing.T) {
 	failedCommand := CommandResult{ReceiptID: "rcpt-fail", Command: "go test ./...", HeadSHA: head, TreeSHA: tree, ExitCode: 1}
 	staleHeadCommand := CommandResult{ReceiptID: "rcpt-stale-head", Command: "go test ./...", HeadSHA: "older-head", TreeSHA: tree, ExitCode: 0}
 	staleTreeCommand := CommandResult{ReceiptID: "rcpt-stale-tree", Command: "go test ./...", HeadSHA: head, TreeSHA: "older-tree", ExitCode: 0}
-	attachmentRead := AttachmentRead{ReceiptID: "att-1", AttachmentID: "asset-1", SHA256: "abc", HeadSHA: head, TreeSHA: tree}
+	attachmentRead := AttachmentRead{ReceiptID: "att-1", AttachmentID: "asset-1", SHA256: "abc", ContentType: "image/png", HeadSHA: head, TreeSHA: tree}
+	textAttachmentRead := AttachmentRead{ReceiptID: "att-text-1", AttachmentID: "asset-text-1", SHA256: "def", ContentType: "text/plain", HeadSHA: head, TreeSHA: tree}
 
 	for _, tc := range []struct {
 		name            string
@@ -129,6 +130,34 @@ func TestCriterionEvidencePolicyAndParaphraseTolerance(t *testing.T) {
 			criteria:    []string{"Inspect attachment and passing test"},
 			entries:     []CriterionEvidence{{Criterion: "Inspect attachment and passing test", Kind: EvidenceAttachment, ReceiptIDs: []string{"att-1", "rcpt-1"}}},
 			wantVerdict: ValidatorVerdictPass,
+		},
+		{
+			name:            "text attachment read receipt alone cannot satisfy attachment evidence",
+			policy:          UnverifiedCriteriaRework,
+			criteria:        []string{"Focused PostgreSQL test passes"},
+			entries:         []CriterionEvidence{{Criterion: "Focused PostgreSQL test passes", Kind: EvidenceAttachment, Reference: "pg.log", ReceiptIDs: []string{"att-text-1"}, Behavior: "Read worker-attached log without host execution"}},
+			wantVerdict:     ValidatorVerdictRework,
+			wantNotVerified: []string{"Focused PostgreSQL test passes"},
+			wantDecision:    true,
+			wantAction:      ActionRework,
+		},
+		{
+			name:        "text attachment with passing command receipt is accepted for attachment evidence",
+			policy:      UnverifiedCriteriaRework,
+			criteria:    []string{"Focused PostgreSQL test passes"},
+			entries:     []CriterionEvidence{{Criterion: "Focused PostgreSQL test passes", Kind: EvidenceAttachment, Reference: "pg.log + go test", ReceiptIDs: []string{"att-text-1", "rcpt-1"}}},
+			wantVerdict: ValidatorVerdictPass,
+		},
+		{
+			name:            "legacy attachment read without content type cannot satisfy standalone attachment evidence",
+			policy:          UnverifiedCriteriaRework,
+			criteria:        []string{"Focused PostgreSQL test passes"},
+			entries:         []CriterionEvidence{{Criterion: "Focused PostgreSQL test passes", Kind: EvidenceAttachment, Reference: "pg.log", ReceiptIDs: []string{"att-legacy"}}},
+			extraReads:      []AttachmentRead{{ReceiptID: "att-legacy", AttachmentID: "asset-legacy", SHA256: "ghi", HeadSHA: head, TreeSHA: tree}},
+			wantVerdict:     ValidatorVerdictRework,
+			wantNotVerified: []string{"Focused PostgreSQL test passes"},
+			wantDecision:    true,
+			wantAction:      ActionRework,
 		},
 		{
 			name:            "failed command receipt cannot verify criterion and triggers rework",
@@ -283,7 +312,7 @@ func TestCriterionEvidencePolicyAndParaphraseTolerance(t *testing.T) {
 			if score == 0 {
 				score = 0.95
 			}
-			reads := append([]AttachmentRead{attachmentRead}, tc.extraReads...)
+			reads := append([]AttachmentRead{attachmentRead, textAttachmentRead}, tc.extraReads...)
 			result := ValidatorResult{
 				Submitted:        true,
 				Verdict:          ValidatorVerdictPass,

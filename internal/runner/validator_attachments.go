@@ -170,7 +170,7 @@ func (v *validatorAttachments) call(ctx context.Context, call AgentToolCall) (Ag
 	} else {
 		read = &gate.AttachmentRead{
 			ReceiptID:    "attachment:" + first.Metadata.ID + ":" + first.Metadata.SHA256,
-			AttachmentID: first.Metadata.ID, SHA256: first.Metadata.SHA256,
+			AttachmentID: first.Metadata.ID, SHA256: first.Metadata.SHA256, ContentType: first.Metadata.ContentType,
 			ProjectID: first.Metadata.ProjectID, WorkItemID: first.Metadata.WorkItemID, CommentID: first.Metadata.CommentID,
 			HeadSHA: v.head, TreeSHA: v.tree,
 		}

@@ -23,6 +23,7 @@ type AttachmentRead struct {
 	ReceiptID    string `json:"receipt_id"`
 	AttachmentID string `json:"attachment_id"`
 	SHA256       string `json:"sha256"`
+	ContentType  string `json:"content_type,omitempty"`
 	ProjectID    string `json:"project_id"`
 	WorkItemID   string `json:"work_item_id,omitempty"`
 	CommentID    string `json:"comment_id,omitempty"`
@@ -156,29 +157,39 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 		case EvidenceAttachment:
 			bound := len(entry.ReceiptIDs) > 0 && result.HeadSHA != ""
 			observedAttachment := false
+			observedVisual := false
+			observedCommand := false
 			expectedTree := tree
 			if bound {
 				for _, id := range entry.ReceiptIDs {
 					if read, ok := validAttachment(id, expectedTree); ok {
 						expectedTree = read.TreeSHA
 						observedAttachment = true
+						if read.ContentType == "image/png" || read.ContentType == "image/jpeg" {
+							observedVisual = true
+						}
 						continue
 					}
 					if cmd, ok := validCommand(id, expectedTree); ok {
 						expectedTree = cmd.TreeSHA
+						observedCommand = true
 						continue
 					}
 					bound = false
 					break
 				}
 			}
-			if bound && observedAttachment {
+			if bound && observedAttachment && (observedVisual || observedCommand) {
 				entry.HeadSHA = result.HeadSHA
 				entry.TreeSHA = expectedTree
 			} else {
 				entry.Kind = EvidenceNotVerified
 				if entry.Behavior == "" {
-					entry.Behavior = "Observed attachment and matching host read receipt required"
+					if bound && observedAttachment && !observedVisual && !observedCommand {
+						entry.Behavior = "Text attachment read receipt alone does not prove candidate execution; matching host command receipt required"
+					} else {
+						entry.Behavior = "Observed attachment and matching host read receipt required"
+					}
 				}
 			}
 		case EvidenceReceipt:
