@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
@@ -12,6 +13,7 @@ import (
 )
 
 type nativeSessionOwner struct {
+	mu        sync.Mutex
 	policy    policy.Descriptor
 	snapshots map[int64]*runnersession.Snapshot
 	attempts  map[string]int64
@@ -32,6 +34,8 @@ func (o *nativeSessionOwner) client(attempt string) *nativeSessionClient {
 }
 
 func (o *nativeSessionOwner) seed(attempt string, start store.SessionStart, resume AgentResume, finish store.SessionFinish) int64 {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	id := int64(len(o.snapshots) + 1)
 	o.snapshots[id] = &runnersession.Snapshot{ID: id, Start: start, Identity: start.RuntimeIdentity, Provider: store.SessionProviderIdentity{ThreadID: resume.ThreadID, SessionID: resume.SessionID}, Finish: &finish, Policy: o.policy}
 	o.attempts[attempt] = id
@@ -40,6 +44,8 @@ func (o *nativeSessionOwner) seed(attempt string, start store.SessionStart, resu
 
 func (o *nativeSessionOwner) latest(t *testing.T, attempt string) runnersession.Snapshot {
 	t.Helper()
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	snapshot := o.snapshots[o.attempts[attempt]]
 	if snapshot == nil {
 		t.Fatalf("Hub attempt %q has no session", attempt)
@@ -48,8 +54,12 @@ func (o *nativeSessionOwner) latest(t *testing.T, attempt string) runnersession.
 }
 
 func (s *nativeSessionClient) StartSession(ctx context.Context, start store.SessionStart) (int64, error) {
+	s.owner.mu.Lock()
+	defer s.owner.mu.Unlock()
 	id := int64(len(s.owner.snapshots) + 1)
+	s.mu.Lock()
 	s.sessionID = id
+	s.mu.Unlock()
 	_, err := s.fakeSessionStore.StartSession(ctx, start)
 	if err != nil {
 		return 0, err
@@ -62,7 +72,9 @@ func (s *nativeSessionClient) StartSession(ctx context.Context, start store.Sess
 }
 
 func (s *nativeSessionClient) FinishSession(ctx context.Context, id int64, finish store.SessionFinish) error {
+	s.owner.mu.Lock()
 	s.owner.snapshots[id].Finish = &finish
+	s.owner.mu.Unlock()
 	return s.fakeSessionStore.FinishSession(ctx, id, finish)
 }
 
@@ -71,17 +83,22 @@ func (s *nativeSessionClient) ReconcileSessionFinalization(ctx context.Context, 
 		return err
 	}
 	if finalization != nil {
+		s.owner.mu.Lock()
 		s.owner.snapshots[id].Finish = &finalization.Finish
+		s.owner.mu.Unlock()
 	}
 	return nil
 }
 
 func (s *nativeSessionClient) UpdateSessionIdentity(ctx context.Context, id int64, identity agentidentity.Identity) error {
+	s.owner.mu.Lock()
 	s.owner.snapshots[id].Identity = identity
+	s.owner.mu.Unlock()
 	return s.fakeSessionStore.UpdateSessionIdentity(ctx, id, identity)
 }
 
 func (s *nativeSessionClient) UpdateSessionProviderIdentity(ctx context.Context, id int64, identity store.SessionProviderIdentity) error {
+	s.owner.mu.Lock()
 	snapshot := s.owner.snapshots[id]
 	if identity.ThreadID != "" {
 		snapshot.Provider.ThreadID = identity.ThreadID
@@ -89,10 +106,13 @@ func (s *nativeSessionClient) UpdateSessionProviderIdentity(ctx context.Context,
 	if identity.SessionID != "" {
 		snapshot.Provider.SessionID = identity.SessionID
 	}
+	s.owner.mu.Unlock()
 	return s.fakeSessionStore.UpdateSessionProviderIdentity(ctx, id, identity)
 }
 
 func (s *nativeSessionClient) LatestAgentResumeState(ctx context.Context, lookup store.AgentResumeLookup) (store.AgentResumeState, error) {
+	s.owner.mu.Lock()
+	defer s.owner.mu.Unlock()
 	s.resumeLookup = lookup
 	s.resumeLookups++
 	snapshot := s.owner.snapshots[s.owner.attempts[lookup.NativeAttemptID]]
@@ -108,6 +128,8 @@ func (s *nativeSessionClient) LatestAgentResumeState(ctx context.Context, lookup
 }
 
 func (s *nativeSessionClient) SessionPolicy(_ context.Context, _ string, id int64) (policy.Descriptor, error) {
+	s.owner.mu.Lock()
+	defer s.owner.mu.Unlock()
 	snapshot := s.owner.snapshots[id]
 	if snapshot == nil {
 		return policy.Descriptor{}, store.ErrNotFound
@@ -116,11 +138,15 @@ func (s *nativeSessionClient) SessionPolicy(_ context.Context, _ string, id int6
 }
 
 func (s *nativeSessionClient) SaveSessionProgress(_ context.Context, id int64, progress store.SessionProgress) error {
+	s.owner.mu.Lock()
 	s.owner.snapshots[id].Progress = &progress
+	s.owner.mu.Unlock()
 	return nil
 }
 
 func (s *nativeSessionClient) SessionProgress(_ context.Context, id int64) (store.SessionProgress, error) {
+	s.owner.mu.Lock()
+	defer s.owner.mu.Unlock()
 	snapshot := s.owner.snapshots[id]
 	if snapshot == nil || snapshot.Progress == nil {
 		return store.SessionProgress{}, store.ErrNotFound

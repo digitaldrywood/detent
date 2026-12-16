@@ -2183,6 +2183,7 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 			go func() {
 				_, runErr := r.Run(ctx, runner.RunRequest{
 					Execution: exec,
+					Attempt:   2,
 					Mode:      runner.RunModeImplement,
 					Issue: connector.Issue{
 						ID:          "wi_example",
@@ -3163,6 +3164,7 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 			go func() {
 				_, runErr := r.Run(ctx, runner.RunRequest{
 					Execution: exec,
+					Attempt:   2,
 					Mode:      runner.RunModeImplement,
 					Issue: connector.Issue{
 						ID:          "wi_example",
@@ -3303,7 +3305,8 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 						},
 					}
 
-					var lastProviderStage string
+					var pushMu sync.Mutex
+					pushCount := 0
 					var prePushHeartbeat time.Time
 					var verdictHandoffAt time.Time
 					paused := make(chan struct{})
@@ -3314,7 +3317,22 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 						},
 						treeSHA: treeSHA,
 						onPushItemPhase: func(pushCtx context.Context) (string, string, string, error) {
-							if lastProviderStage == tc.pauseAfterStage {
+							pushMu.Lock()
+							pushCount++
+							call := pushCount
+							pushMu.Unlock()
+							pushStage := ""
+							switch call {
+							case 1:
+								pushStage = "implement"
+							case 2:
+								pushStage = "security_audit"
+							case 3:
+								pushStage = "review"
+							case 4:
+								pushStage = "validation"
+							}
+							if pushStage == tc.pauseAfterStage {
 								if tc.pauseInReceipt {
 									e.mu.Lock()
 									prePushHeartbeat = e.data.Runtime.HeartbeatAt
@@ -3330,42 +3348,40 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 						},
 					}
 					agent := &reviewedPhasePublicationAgent{
-						onTurn: func(turn int, onUpdate runner.AgentUpdateHandler) error {
+						onTurn: func(turnReq runner.AgentTurnRequest, onUpdate runner.AgentUpdateHandler) error {
 							time.Sleep(1 * time.Minute)
-							switch turn {
-							case 1:
-								lastProviderStage = "implement"
-								if onUpdate != nil {
-									_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"})
-									_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateTurnCompleted, Status: "completed"})
-								}
-							case 2:
-								lastProviderStage = "security_audit"
+							stage := "implement"
+							switch {
+							case strings.Contains(turnReq.Prompt, "independent security auditor"):
+								stage = "security_audit"
 								if onUpdate != nil {
 									_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 4242, GroupID: 4242, StartedAt: time.Now().UTC()}})
 									_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: `{"verdict":"pass","summary":"No findings","findings":[]}`})
 									_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateTurnCompleted, Status: "completed"})
 								}
-							case 3:
-								lastProviderStage = "review"
+							case strings.Contains(turnReq.Prompt, "independent Detent implementation reviewer"):
+								stage = "review"
 								if onUpdate != nil {
 									_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: `{"verdict":"pass","score":1.0,"summary":"Review passed","criteria_evidence":[]}`})
 									_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateTurnCompleted, Status: "completed"})
 								}
-							case 4:
-								lastProviderStage = "validation"
+							case strings.Contains(turnReq.Prompt, "Detent validator-agent"):
+								stage = "validation"
 								if onUpdate != nil {
 									_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: `{"verdict":"pass","score":1.0,"summary":"Acceptance passed","criteria_evidence":[]}`})
 									_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateTurnCompleted, Status: "completed"})
 								}
 							default:
-								return errors.New("unexpected turn")
+								if onUpdate != nil {
+									_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"})
+									_ = onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateTurnCompleted, Status: "completed"})
+								}
 							}
 							stepPauseStage := tc.pauseInStep
 							if stepPauseStage == "validator" {
 								stepPauseStage = "validation"
 							}
-							if (tc.pauseInVerdict != "" && lastProviderStage == tc.pauseInVerdict) || (stepPauseStage != "" && lastProviderStage == stepPauseStage) {
+							if (tc.pauseInVerdict != "" && stage == tc.pauseInVerdict) || (stepPauseStage != "" && stage == stepPauseStage) {
 								time.Sleep(2 * time.Minute)
 							}
 							return nil
@@ -3671,25 +3687,22 @@ func (e *phasePublishingExecution) RecordValidator(ctx context.Context, _ gate.V
 }
 
 type reviewedPhasePublicationAgent struct {
-	turns  int
-	onTurn func(turn int, onUpdate runner.AgentUpdateHandler) error
+	onTurn func(req runner.AgentTurnRequest, onUpdate runner.AgentUpdateHandler) error
 }
 
-func (a *reviewedPhasePublicationAgent) RunTurn(_ context.Context, _ runner.AgentTurnRequest, onUpdate runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
-	a.turns++
-	if err := a.onTurn(a.turns, onUpdate); err != nil {
+func (a *reviewedPhasePublicationAgent) RunTurn(_ context.Context, req runner.AgentTurnRequest, onUpdate runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
+	if err := a.onTurn(req, onUpdate); err != nil {
 		return runner.AgentTurnResult{}, err
 	}
 	return runner.AgentTurnResult{ThreadID: "thread", SessionID: "session", TurnID: "turn"}, nil
 }
 
 type phasePublishingSessionStore struct {
-	nextID int64
+	nextID atomic.Int64
 }
 
 func (s *phasePublishingSessionStore) StartSession(context.Context, store.SessionStart) (int64, error) {
-	s.nextID++
-	return s.nextID, nil
+	return s.nextID.Add(1), nil
 }
 
 func (*phasePublishingSessionStore) FinishSession(context.Context, int64, store.SessionFinish) error {

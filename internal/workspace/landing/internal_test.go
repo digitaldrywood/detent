@@ -20,9 +20,11 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/forgeavailability"
+	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 	"github.com/digitaldrywood/detent/internal/workspace/hookproc"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
 )
 
 func TestClassifyLandingPush(t *testing.T) {
@@ -437,6 +439,70 @@ func testLandingRemovalFailure(t *testing.T, modes []string) {
 			}
 			if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "landing worktree not removed by git") {
 				t.Fatalf("removal failure warning missing: %s", &logs)
+			}
+		})
+	}
+}
+
+func TestValidateLandingLazyBaseAttribution(t *testing.T) {
+	t.Parallel()
+	const headSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	const baseSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	for _, tc := range []struct {
+		name             string
+		attributeFailure bool
+		wantBaseCalls    int
+	}{
+		{name: "first occurrence landing failure skips RunBaseCommand", attributeFailure: false, wantBaseCalls: 0},
+		{name: "repeated landing failure invokes RunBaseCommand", attributeFailure: true, wantBaseCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			baseCalls := 0
+			attributed := false
+			host := &Host{
+				ValidationStageLanding: "landing",
+				RunReviewCommand: func(context.Context, model.Info, string, string) (gate.CommandResult, error) {
+					return gate.CommandResult{
+						Command:  "make pr-gate",
+						HeadSHA:  headSHA,
+						ExitCode: 1,
+						Output:   "FAIL TestLanding: broken",
+					}, nil
+				},
+				RunBaseCommand: func(context.Context, model.Info, string, string, string) (gate.CommandResult, error) {
+					baseCalls++
+					return gate.CommandResult{
+						Command:  "make pr-gate",
+						HeadSHA:  baseSHA,
+						ExitCode: 0,
+					}, nil
+				},
+				AttributeCommandFailure: func(result *gate.CommandResult, base string, reproduction gate.CommandResult, err error) {
+					attributed = true
+					obs := gate.CommandObservation(reproduction)
+					obs.Complete = obs.Complete && err == nil
+					result.BaseReproduction = &obs
+					gate.NormalizeCommandAttribution(base, result.HeadSHA, result)
+				},
+				NewValidationError: func(_ string, _ gate.CommandResult, err error) error {
+					return err
+				},
+			}
+
+			got, err := host.validateLanding(t.Context(), model.Info{Path: t.TempDir()}, Issue{}, "make pr-gate", headSHA, baseSHA, tc.attributeFailure)
+			if err == nil {
+				t.Fatal("validateLanding() error = nil, want non-nil")
+			}
+			if baseCalls != tc.wantBaseCalls {
+				t.Fatalf("RunBaseCommand calls = %d, want %d", baseCalls, tc.wantBaseCalls)
+			}
+			if attributed != tc.attributeFailure {
+				t.Fatalf("AttributeCommandFailure called = %t, want %t", attributed, tc.attributeFailure)
+			}
+			if got.Output != "FAIL TestLanding: broken" {
+				t.Fatalf("result output = %q, want failure output", got.Output)
 			}
 		})
 	}

@@ -123,7 +123,7 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 		}
 		if delivered.MergeSHA != "" {
 			if opts.ValidationCommand != "" && !validatedHead {
-				delivered.Gate, err = h.validateLanding(ctx, info, issue, opts.ValidationCommand, opts.HeadSHA, base)
+				delivered.Gate, err = h.validateLanding(ctx, info, issue, opts.ValidationCommand, opts.HeadSHA, base, opts.AttributeGateFailure)
 				if err != nil {
 					delivered.MergeSHA = ""
 					return delivered, err
@@ -236,7 +236,7 @@ func (h *Host) integrateNativeChange(ctx context.Context, info model.Info, issue
 		}
 		if needsValidation {
 			info.Path = staging
-			result.Gate, err = h.validateLanding(ctx, info, issue, opts.ValidationCommand, merged, base)
+			result.Gate, err = h.validateLanding(ctx, info, issue, opts.ValidationCommand, merged, base, opts.AttributeGateFailure)
 			if !result.Gate.StartedAt.IsZero() {
 				result.Gate.TimingStage = "landing_validation"
 				result.Pipeline = append(result.Pipeline, result.Gate.PipelineTiming("landing_validation"))

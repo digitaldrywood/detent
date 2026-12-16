@@ -97,6 +97,7 @@ type LandOptions struct {
 	Authorize             func(context.Context) error                                    `json:"-"`
 	PublicationEffect     func(context.Context, string, string, GitHubPublication) error `json:"-"`
 	ValidationCommand     string
+	AttributeGateFailure  bool
 	RequiredStatusChecks  []string
 	CITriggerLabel        string
 	CITriggerLabelStagger time.Duration
@@ -430,7 +431,7 @@ func (h *Host) LandChange(ctx context.Context, info model.Info, issue Issue, opt
 	var validation gate.CommandResult
 	validationInfo := normalized
 	validationInfo.Path = staging
-	validation, err = h.validateLanding(ctx, validationInfo, issue, opts.ValidationCommand, mergeSHA, targetHead)
+	validation, err = h.validateLanding(ctx, validationInfo, issue, opts.ValidationCommand, mergeSHA, targetHead, opts.AttributeGateFailure)
 	if err != nil {
 		return LandResult{Rebased: rebased, Gate: validation, BaseBefore: targetHead}, err
 	}
@@ -989,7 +990,7 @@ func forgetStale(path string) bool {
 	return false
 }
 
-func (h *Host) validateLanding(ctx context.Context, info model.Info, _ Issue, command, head, base string) (gate.CommandResult, error) {
+func (h *Host) validateLanding(ctx context.Context, info model.Info, _ Issue, command, head, base string, attributeFailure bool) (gate.CommandResult, error) {
 	if strings.TrimSpace(command) == "" {
 		return gate.CommandResult{}, nil
 	}
@@ -1010,8 +1011,12 @@ func (h *Host) validateLanding(ctx context.Context, info model.Info, _ Issue, co
 		return result, err
 	}
 	if result.ExitCode != 0 {
-		reproduction, baseErr := h.RunBaseCommand(ctx, info, head, base, command)
-		h.AttributeCommandFailure(&result, base, reproduction, baseErr)
+		if attributeFailure {
+			reproduction, baseErr := h.RunBaseCommand(ctx, info, head, base, command)
+			h.AttributeCommandFailure(&result, base, reproduction, baseErr)
+		} else {
+			gate.NormalizeCommandAttribution(base, result.HeadSHA, &result)
+		}
 		return result, h.NewValidationError(h.ValidationStageLanding, result, fmt.Errorf("exit status %d", result.ExitCode))
 	}
 	return result, nil
