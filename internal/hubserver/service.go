@@ -508,7 +508,9 @@ func Run(ctx context.Context, cfg Config) (resultErr error) {
 		}
 		resultErr = errors.Join(resultErr, shutdownErr, err)
 		if service != nil {
-			resultErr = errors.Join(resultErr, service.CloseContext(cleanup))
+			closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.ShutdownTimeout)
+			defer closeCancel()
+			resultErr = errors.Join(resultErr, service.CloseContext(closeCtx))
 		}
 	}()
 	service, err = openService(ctx, cfg, progress)
@@ -578,6 +580,13 @@ func prepareUnixListener(ctx context.Context, path string) error {
 
 func (s *Service) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.ready.Load() && r.URL.Path != "/health" && r.URL.Path != "/internal/v1/health" {
+			w.Header().Set("Retry-After", "1")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"code":"unavailable","message":"Service is shutting down"}`))
+			return
+		}
 		s.signalSecretRewrap()
 		s.echo.ServeHTTP(w, r)
 	})
@@ -617,11 +626,17 @@ func (s *Service) ServeTLS(listener net.Listener, certificateFile string, keyFil
 	return nil
 }
 
-func (s *Service) Shutdown(ctx context.Context) error {
+func (s *Service) DrainStreams(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	s.ready.Store(false)
+	if s.workerCancel != nil {
+		s.workerCancel()
+	}
 	s.notifications.closeAll()
 	if s.dashboard != nil {
 		s.dashboard.stop()
@@ -629,10 +644,17 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	if s.conversations != nil {
 		s.conversations.Stop()
 	}
-	var mcpErr error
 	if s.mcpHTTP != nil {
-		mcpErr = s.mcpHTTP.Shutdown(ctx)
+		return s.mcpHTTP.Shutdown(ctx)
 	}
+	return nil
+}
+
+func (s *Service) Shutdown(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	mcpErr := s.DrainStreams(ctx)
 	httpErr := s.echo.Shutdown(ctx)
 	if errors.Is(httpErr, http.ErrServerClosed) {
 		httpErr = nil
@@ -1116,6 +1138,9 @@ func (s *Service) stopGitHubWebhookMaintenance() error {
 
 func (s *Service) health(c echo.Context) error {
 	response, status := s.readInstanceHealth(c.Request().Context())
+	if status == http.StatusServiceUnavailable {
+		c.Response().Header().Set("Retry-After", "1")
+	}
 	return c.JSON(status, response)
 }
 

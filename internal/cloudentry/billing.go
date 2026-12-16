@@ -86,7 +86,7 @@ func (s *Service) stripeWebhook(c echo.Context) error {
 		return c.NoContent(http.StatusServiceUnavailable)
 	}
 	if rows, err := inserted.RowsAffected(); err == nil && rows == 1 && status == "pending" {
-		s.deliverBillingEvent(c.Request().Context(), event.ID)
+		s.deliverBillingEvent(context.WithoutCancel(c.Request().Context()), event.ID)
 	}
 	return c.NoContent(http.StatusOK)
 }
@@ -125,7 +125,7 @@ func (s *Service) billingOrganization(ctx context.Context, customer string) (Org
 var errQuarantine = errors.New("billing event cannot be routed to a verified organization")
 
 func (s *Service) deliverBillingEvent(parent context.Context, id string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 30*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	var eventType, customer, charge string
 	var attempts int
@@ -177,6 +177,9 @@ func (s *Service) retryBillingEvents(ctx context.Context) {
 		return
 	}
 	for _, id := range ids {
+		if ctx.Err() != nil {
+			return
+		}
 		s.deliverBillingEvent(ctx, id)
 	}
 }

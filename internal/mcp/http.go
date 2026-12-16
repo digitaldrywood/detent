@@ -1010,6 +1010,9 @@ func responseHasError(frame []byte) bool {
 }
 
 func writeHTTPTransportError(writer http.ResponseWriter, status int, message string) {
+	if status == http.StatusServiceUnavailable {
+		writer.Header().Set("Retry-After", "1")
+	}
 	writeHTTPResponse(writer, status, marshalHTTPResponse(response{
 		JSONRPC: "2.0",
 		ID:      json.RawMessage(`null`),

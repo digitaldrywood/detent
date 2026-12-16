@@ -116,10 +116,13 @@ func (d WaitDeps) WaitNativeCandidates(c echo.Context) error {
 	defer cancelRunner()
 	select {
 	case <-orgSub.Closed():
+		c.Response().Header().Set("Retry-After", "1")
 		return c.NoContent(http.StatusServiceUnavailable)
 	case <-projectSub.Closed():
+		c.Response().Header().Set("Retry-After", "1")
 		return c.NoContent(http.StatusServiceUnavailable)
 	case <-runnerSub.Closed():
+		c.Response().Header().Set("Retry-After", "1")
 		return c.NoContent(http.StatusServiceUnavailable)
 	default:
 	}
@@ -135,10 +138,13 @@ func (d WaitDeps) WaitNativeCandidates(c echo.Context) error {
 		case <-c.Request().Context().Done():
 			return c.Request().Context().Err()
 		case <-orgSub.Closed():
+			c.Response().Header().Set("Retry-After", "1")
 			return c.NoContent(http.StatusServiceUnavailable)
 		case <-projectSub.Closed():
+			c.Response().Header().Set("Retry-After", "1")
 			return c.NoContent(http.StatusServiceUnavailable)
 		case <-runnerSub.Closed():
+			c.Response().Header().Set("Retry-After", "1")
 			return c.NoContent(http.StatusServiceUnavailable)
 		case <-timer.C:
 		case <-orgSub.Wake():

@@ -93,6 +93,7 @@ type Config struct {
 
 	tenantStartTimeout           time.Duration
 	tenantRequestBudget          time.Duration
+	shutdownTimeout              time.Duration
 	platformDeadline             time.Duration
 	bodyReadTimeout              time.Duration
 	reloadSignals                <-chan os.Signal
@@ -151,6 +152,7 @@ type Service struct {
 	administration                 *operatoradmin.Executor
 	config                         Config
 	sharedHub                      *sharedHub
+	draining                       atomic.Bool
 	registry                       *Registry
 	auth                           *authStore
 	echo                           *echo.Echo
@@ -463,10 +465,63 @@ func (s *Service) serve(ctx context.Context, listener net.Listener) error {
 		case err := <-result:
 			return err
 		case <-ctx.Done():
-			shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			return errors.Join(s.echo.Shutdown(shutdown), <-result)
+			return s.shutdownHTTP(ctx, result, cancelReplay)
 		}
+	}
+}
+
+func (s *Service) shutdownTimeout() time.Duration {
+	if s.config.shutdownTimeout > 0 {
+		return s.config.shutdownTimeout
+	}
+	return 5 * time.Second
+}
+
+func (s *Service) shutdownHTTP(ctx context.Context, result <-chan error, cancelReplay context.CancelFunc) error {
+	s.draining.Store(true)
+	cancelReplay()
+	shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.shutdownTimeout())
+	defer cancel()
+
+	var streamWG sync.WaitGroup
+	var keyErr, sharedErr error
+	if s.keyMCP != nil {
+		streamWG.Go(func() {
+			keyErr = s.keyMCP.Shutdown(shutdown)
+		})
+	}
+	if s.sharedHub != nil {
+		streamWG.Go(func() {
+			sharedErr = s.sharedHub.DrainStreams(shutdown)
+		})
+	}
+
+	httpErr := s.echo.Shutdown(shutdown)
+	if errors.Is(httpErr, http.ErrServerClosed) {
+		httpErr = nil
+	}
+	if httpErr != nil {
+		httpErr = errors.Join(httpErr, s.echo.Close())
+	}
+	streamWG.Wait()
+	serveErr := <-result
+	return errors.Join(keyErr, sharedErr, httpErr, serveErr)
+}
+
+func (s *Service) rejectDraining(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		if !s.draining.Load() {
+			return next(c)
+		}
+		c.Response().Header().Set("Retry-After", "1")
+		c.Response().Header().Set("Cache-Control", "no-store")
+		if c.Request().URL.Path == "/health" {
+			return c.JSON(http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+		}
+		if wantsHTMLNavigation(c) {
+			return s.browserUnavailable(c, http.StatusServiceUnavailable)
+		}
+		return c.JSON(http.StatusServiceUnavailable, map[string]string{"code": "unavailable", "message": "Service is shutting down"})
 	}
 }
 
@@ -477,7 +532,7 @@ func (s *Service) routes() {
 	s.registerOAuth()
 	s.registerGitHubConnection()
 	e := s.echo
-	e.Pre(s.boundary)
+	e.Pre(s.rejectDraining, s.boundary)
 	e.GET("/static/*", echo.WrapHandler(http.StripPrefix("/static/", staticasset.New(detent.StaticFS()))))
 	e.GET("/health", s.health)
 	e.GET("/", s.home)

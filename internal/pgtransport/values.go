@@ -18,8 +18,10 @@ const (
 	Unique        State = "23505"
 	ForeignKey    State = "23503"
 	Check         State = "23514"
-	LockTimeout   State = "55P03"
-	Cancel        State = "57014"
+	LockTimeout              State = "55P03"
+	Cancel                   State = "57014"
+	IdleInTransactionTimeout State = "25P03"
+	TransactionTimeout       State = "25P04"
 )
 
 func SQLState(err error) State {

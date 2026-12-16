@@ -139,10 +139,18 @@ func TestServeShutsDownGracefully(t *testing.T) {
 	}
 	afterShutdown := performHubAPIRequest(t, service, http.MethodGet, "/health", testHubAdminToken, nil)
 	requireNativeStatus(t, afterShutdown, http.StatusServiceUnavailable)
+	if afterShutdown.Header().Get("Retry-After") == "" {
+		t.Fatal("GET /health after shutdown missing Retry-After header")
+	}
 	var health healthResponse
 	decodeHubResponse(t, afterShutdown, &health)
 	if health.Status != "unavailable" {
 		t.Fatalf("health after shutdown = %q, want unavailable", health.Status)
+	}
+	apiAfterShutdown := performHubAPIRequest(t, service, http.MethodGet, "/api/v2/projects", testHubAdminToken, nil)
+	requireNativeStatus(t, apiAfterShutdown, http.StatusServiceUnavailable)
+	if apiAfterShutdown.Header().Get("Retry-After") == "" {
+		t.Fatal("GET /api/v2/projects after shutdown missing Retry-After header")
 	}
 }
 

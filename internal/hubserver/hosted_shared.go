@@ -387,6 +387,7 @@ func (s *Service) hostedSharedBillingEvent(c echo.Context) error {
 func (s *Service) hostedSharedHealth(c echo.Context) error {
 	response := MigrationHealth{SchemaVersion: s.database.schemaVersion, SchemaFingerprint: s.database.schemaFingerprint}
 	if !s.ready.Load() || s.database.health(c.Request().Context()) != nil {
+		c.Response().Header().Set("Retry-After", "1")
 		return c.JSON(http.StatusServiceUnavailable, response)
 	}
 	response.SchemaFactsComplete = true

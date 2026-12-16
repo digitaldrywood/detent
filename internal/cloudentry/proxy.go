@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -455,6 +456,13 @@ func (s *Service) proxy(c echo.Context) error {
 	transport, err := s.config.Transport(organization)
 	if err != nil {
 		s.config.Logger.WarnContext(ctx, "shared entry tenant transport unavailable", "organization", organization.ID, "error", err)
+		if s.draining.Load() || errors.Is(err, net.ErrClosed) {
+			c.Response().Header().Set("Retry-After", "1")
+			if wantsHTMLNavigation(c) {
+				return s.browserUnavailable(c, http.StatusServiceUnavailable)
+			}
+			return c.JSON(http.StatusServiceUnavailable, map[string]string{"code": "unavailable", "message": "Service is temporarily unavailable"})
+		}
 		if wantsHTMLNavigation(c) {
 			return s.browserUnavailable(c, http.StatusBadGateway)
 		}
@@ -543,6 +551,19 @@ func (s *Service) proxy(c echo.Context) error {
 			}
 			w.Header().Set("Cache-Control", "no-store")
 			s.config.Logger.Warn("shared entry tenant proxy failed", "organization", organization.ID, "error", err)
+			if s.draining.Load() || errors.Is(err, net.ErrClosed) {
+				w.Header().Set("Retry-After", "1")
+				if wantsHTMLNavigation(c) {
+					if err := s.browserUnavailable(c, http.StatusServiceUnavailable); err != nil {
+						c.Error(err)
+					}
+					return
+				}
+				w.Header().Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"code":"unavailable","message":"Service is temporarily unavailable"}`))
+				return
+			}
 			if wantsHTMLNavigation(c) {
 				if err := s.browserUnavailable(c, http.StatusBadGateway); err != nil {
 					c.Error(err)
