@@ -3,10 +3,12 @@ package health_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -152,5 +154,95 @@ func TestEntryHealthLifecycleApplicability(t *testing.T) {
 				t.Fatalf("state %s has non-applicable Hub schema version %d", test.state, health.SchemaVersion)
 			}
 		})
+	}
+}
+
+func TestEntryHealthLargeFleetReadinessAndSchema(t *testing.T) {
+	t.Parallel()
+	f := entryfixture.New(t)
+	const extraTenants = 10
+	for i := range extraTenants {
+		id := fmt.Sprintf("org_fleet_%02d", i)
+		if _, err := f.Service.Registry().Register(t.Context(), cloudentry.Organization{
+			ID:         id,
+			Slug:       id,
+			ProviderID: "provider_" + id,
+			Name:       id,
+			State:      "ready",
+			Endpoint:   fmt.Sprintf("unix:/unused/%s.sock", id),
+			Generation: 1,
+		}); err != nil {
+			t.Fatalf("register %s: %v", id, err)
+		}
+	}
+
+	var nowUnixNano atomic.Int64
+	nowUnixNano.Store(time.Now().UTC().UnixNano())
+	f.Seams.SetNow(func() time.Time {
+		return time.Unix(0, nowUnixNano.Load()).UTC()
+	})
+
+	var calls atomic.Int64
+	var tailUnavailable atomic.Bool
+	tailUnavailable.Store(true)
+	f.Seams.SetTransport(func(organization cloudentry.Organization) (http.RoundTripper, error) {
+		return entrytest.HandlerTransport{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if tailUnavailable.Load() && organization.ID == fmt.Sprintf("org_fleet_%02d", extraTenants-1) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"schema_version":200,"migrations_running":true,"schema_facts_complete":false}`)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"schema_version":200,"schema_fingerprint":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","migrations_running":false,"schema_facts_complete":true}`)
+		})}, nil
+	})
+
+	type healthPayload struct {
+		Status              string `json:"status"`
+		SchemaVersion       int64  `json:"schema_version"`
+		SchemaFingerprint   string `json:"schema_fingerprint"`
+		MigrationsRunning   bool   `json:"migrations_running"`
+		HubSchemaApplicable bool   `json:"hub_schema_applicable"`
+		SchemaFactsComplete bool   `json:"schema_facts_complete"`
+	}
+	probe := func() (int, healthPayload) {
+		t.Helper()
+		nowUnixNano.Add(int64(10 * time.Second))
+		rec := httptest.NewRecorder()
+		f.Service.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+		var body healthPayload
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return rec.Code, body
+	}
+
+	code, body := probe()
+	if code != http.StatusServiceUnavailable || body.Status != "unavailable" || body.SchemaFactsComplete {
+		t.Fatalf("first page before full sweep = %d %+v, want 503 incomplete", code, body)
+	}
+	if got := calls.Load(); got != 8 {
+		t.Fatalf("first page tenant calls = %d, want 8", got)
+	}
+
+	code, body = probe()
+	if code != http.StatusServiceUnavailable || body.Status != "unavailable" || !body.MigrationsRunning || body.SchemaFactsComplete {
+		t.Fatalf("second page with migrating tail tenant = %d %+v, want 503 migrating", code, body)
+	}
+	if got := calls.Load(); got != 12 {
+		t.Fatalf("full round tenant calls = %d, want 12", got)
+	}
+
+	tailUnavailable.Store(false)
+	code, body = probe()
+	if code != http.StatusServiceUnavailable || body.Status != "unavailable" || body.SchemaFactsComplete {
+		t.Fatalf("recovery round first page = %d %+v, want 503 until tail verified", code, body)
+	}
+
+	code, body = probe()
+	if code != http.StatusOK || body.Status != "ok" || !body.HubSchemaApplicable || !body.SchemaFactsComplete || body.SchemaVersion != 200 || body.SchemaFingerprint == "" || body.MigrationsRunning {
+		t.Fatalf("completed recovery round = %d %+v, want 200 with complete schema facts", code, body)
 	}
 }

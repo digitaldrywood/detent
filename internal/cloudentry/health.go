@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/labstack/echo/v4"
@@ -40,6 +41,102 @@ type healthSnapshot struct {
 	code       int
 	body       healthResponse
 	observedAt time.Time
+}
+
+type tenantHealthRound struct {
+	healthy       bool
+	migration     hubserver.MigrationHealth
+	factsComplete bool
+	fingerprint   string
+	sawReady      bool
+}
+
+type tenantHealthSweep struct {
+	mu            sync.Mutex
+	cursor        string
+	inProgress    tenantHealthRound
+	hasInProgress bool
+	completed     tenantHealthRound
+	hasCompleted  bool
+}
+
+func (w *tenantHealthSweep) nextCursor() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.cursor
+}
+
+func (w *tenantHealthSweep) reset() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.cursor = ""
+	w.inProgress = tenantHealthRound{}
+	w.hasInProgress = false
+	w.completed = tenantHealthRound{}
+	w.hasCompleted = false
+}
+
+func (w *tenantHealthSweep) recordPage(page []Organization, rows []platformTenantHealth, hasMore, hasPending bool) (bool, hubserver.MigrationHealth, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.hasInProgress {
+		w.inProgress = tenantHealthRound{
+			healthy:       true,
+			factsComplete: !hasPending,
+		}
+		w.hasInProgress = true
+	} else if hasPending {
+		w.inProgress.factsComplete = false
+	}
+
+	round := &w.inProgress
+	if len(rows) > 0 {
+		round.sawReady = true
+	}
+	for _, row := range rows {
+		if !row.Running {
+			round.healthy = false
+		}
+		round.migration.SchemaVersion = max(round.migration.SchemaVersion, row.migration.SchemaVersion)
+		round.migration.MigrationsRunning = round.migration.MigrationsRunning || row.migration.MigrationsRunning
+		round.factsComplete = round.factsComplete && row.schemaKnown
+		if row.schemaKnown {
+			if round.fingerprint == "" {
+				round.fingerprint = row.schemaSet
+			} else if round.fingerprint != row.schemaSet {
+				round.factsComplete = false
+			}
+		}
+	}
+	round.migration.SchemaFingerprint = round.fingerprint
+
+	if hasMore && len(page) > 0 {
+		w.cursor = page[len(page)-1].ID
+		if !round.healthy || round.migration.MigrationsRunning {
+			return false, round.migration, false
+		}
+		if !w.hasCompleted {
+			return false, round.migration, false
+		}
+		facts := w.completed.factsComplete && !hasPending && round.factsComplete
+		if w.completed.fingerprint != "" && round.fingerprint != "" && w.completed.fingerprint != round.fingerprint {
+			facts = false
+		}
+		return w.completed.healthy, w.completed.migration, facts
+	}
+
+	completed := *round
+	w.cursor = ""
+	w.inProgress = tenantHealthRound{}
+	w.hasInProgress = false
+	if !completed.sawReady {
+		w.completed = tenantHealthRound{}
+		w.hasCompleted = false
+		return false, hubserver.MigrationHealth{}, false
+	}
+	w.completed = completed
+	w.hasCompleted = true
+	return completed.healthy, completed.migration, completed.factsComplete && !hasPending
 }
 
 var errTenantMigrating = tenant.ErrMigrating
@@ -237,11 +334,11 @@ func (s *Service) computeHealth(ctx context.Context) healthSnapshot {
 	hubApplicable := false
 	var factsComplete bool
 	var dbHealthy bool
-	readyOrganizations, pendingOrganizations, err := s.registry.HealthAggregate(ctx)
+	hasReady, hasPending, err := s.registry.HealthPresence(ctx)
 	dbHealthy = err == nil && s.auth.store.db.PingContext(ctx) == nil
 	if dbHealthy {
-		hubApplicable = readyOrganizations > 0 || pendingOrganizations > 0
-		factsComplete = pendingOrganizations == 0
+		hubApplicable = hasReady || hasPending
+		factsComplete = !hasPending
 		if s.sharedHub != nil {
 			sharedHealth, healthErr := s.sharedHub.runtime.Health(ctx)
 			if healthErr != nil {
@@ -253,39 +350,31 @@ func (s *Service) computeHealth(ctx context.Context) healthSnapshot {
 				}
 				status, code = "ok", http.StatusOK
 			}
-		} else if readyOrganizations == 0 {
+		} else if !hasReady {
+			s.healthSweep.reset()
 			status, code = "ok", http.StatusOK
 		} else {
-			page, pageErr := s.readyOrganizationsPage(ctx, "", healthTenantProbeLimit)
-			if pageErr != nil || len(page) > healthTenantProbeLimit {
+			cursor := s.healthSweep.nextCursor()
+			page, pageErr := s.readyOrganizationsPage(ctx, cursor, healthTenantProbeLimit+1)
+			if pageErr != nil {
+				s.healthSweep.reset()
 				factsComplete = false
 			} else {
-				rows := s.tenantHealth(ctx, page)
-				running := 0
-				var hubFingerprint string
-				for _, row := range rows {
-					if row.Running {
-						running++
-					}
-					migration.SchemaVersion = max(migration.SchemaVersion, row.migration.SchemaVersion)
-					migration.MigrationsRunning = migration.MigrationsRunning || row.migration.MigrationsRunning
-					factsComplete = factsComplete && row.schemaKnown
-					if row.schemaKnown {
-						if hubFingerprint == "" {
-							hubFingerprint = row.schemaSet
-						} else if hubFingerprint != row.schemaSet {
-							factsComplete = false
-						}
-					}
+				hasMore := len(page) > healthTenantProbeLimit
+				if hasMore {
+					page = page[:healthTenantProbeLimit]
 				}
-				migration.SchemaFingerprint = hubFingerprint
-				factsComplete = factsComplete && len(rows) == readyOrganizations
-				if running == len(rows) {
+				rows := s.tenantHealth(ctx, page)
+				healthy, sweepMigration, sweepComplete := s.healthSweep.recordPage(page, rows, hasMore, hasPending)
+				migration = sweepMigration
+				factsComplete = sweepComplete
+				if healthy {
 					status, code = "ok", http.StatusOK
 				}
 			}
 		}
 	} else {
+		s.healthSweep.reset()
 		factsComplete = false
 	}
 	if dbHealthy {

@@ -289,33 +289,68 @@ func TestEntryHealthCoalescesAndCachesConcurrentAnonymousRequests(t *testing.T) 
 			t.Fatalf("register %s: %v", id, err)
 		}
 	}
+	f.service.healthSweep.reset()
+	f.service.healthSnapshot.Store(nil)
 	var boundedProbeCalls atomic.Int64
-	f.service.config.Transport = func(_ Organization) (http.RoundTripper, error) {
+	var tailMigrating atomic.Bool
+	f.service.config.Transport = func(org Organization) (http.RoundTripper, error) {
 		return runtimeTransport(func(request *http.Request) (*http.Response, error) {
 			if request.URL.Path == "/internal/v1/health" {
 				boundedProbeCalls.Add(1)
 			}
 			recorder := httptest.NewRecorder()
-			recorder.WriteHeader(http.StatusNoContent)
+			recorder.Header().Set("Content-Type", "application/json")
+			if tailMigrating.Load() && org.ID == fmt.Sprintf("org_scale_%02d", healthTenantProbeLimit+3) {
+				recorder.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = recorder.WriteString(`{"schema_version":43,"migrations_running":true,"schema_facts_complete":false}`)
+				return recorder.Result(), nil
+			}
+			recorder.WriteHeader(http.StatusOK)
+			_, _ = recorder.WriteString(`{"schema_version":42,"schema_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","migrations_running":false,"schema_facts_complete":true}`)
 			return recorder.Result(), nil
 		}), nil
 	}
-	nowUnixNano.Add(int64(defaultHealthCacheTTL))
-	boundedResponse := httptest.NewRecorder()
-	f.service.Handler().ServeHTTP(boundedResponse, httptest.NewRequest(http.MethodGet, "/health", nil).WithContext(t.Context()))
-	var boundedHealth struct {
+	type boundedHealthBody struct {
 		Status              string `json:"status"`
+		SchemaVersion       int64  `json:"schema_version"`
+		SchemaFingerprint   string `json:"schema_fingerprint"`
+		MigrationsRunning   bool   `json:"migrations_running"`
 		HubSchemaApplicable bool   `json:"hub_schema_applicable"`
 		SchemaFactsComplete bool   `json:"schema_facts_complete"`
 	}
-	if err := json.Unmarshal(boundedResponse.Body.Bytes(), &boundedHealth); err != nil {
-		t.Fatal(err)
+	probeBounded := func() (int, boundedHealthBody) {
+		t.Helper()
+		nowUnixNano.Add(int64(defaultHealthCacheTTL))
+		rec := httptest.NewRecorder()
+		f.service.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil).WithContext(t.Context()))
+		var body boundedHealthBody
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return rec.Code, body
 	}
-	if boundedResponse.Code != http.StatusOK || boundedHealth.Status != "ok" || !boundedHealth.HubSchemaApplicable || boundedHealth.SchemaFactsComplete {
-		t.Fatalf("bounded fleet /health = %d %s", boundedResponse.Code, boundedResponse.Body.String())
+
+	code, body := probeBounded()
+	if code != http.StatusServiceUnavailable || body.Status != "unavailable" || !body.HubSchemaApplicable || body.SchemaFactsComplete {
+		t.Fatalf("incomplete first page of large fleet /health = %d %+v, want 503 with schema_facts_complete=false", code, body)
 	}
 	if got := boundedProbeCalls.Load(); got != healthTenantProbeLimit {
-		t.Fatalf("large fleet /health tenant calls = %d, want bounded limit %d", got, healthTenantProbeLimit)
+		t.Fatalf("first page /health tenant calls = %d, want bounded limit %d", got, healthTenantProbeLimit)
+	}
+
+	code, body = probeBounded()
+	if code != http.StatusOK || body.Status != "ok" || !body.HubSchemaApplicable || !body.SchemaFactsComplete || body.SchemaVersion != 42 || body.SchemaFingerprint == "" {
+		t.Fatalf("completed large fleet /health = %d %+v, want 200 with schema_facts_complete=true", code, body)
+	}
+	if got := boundedProbeCalls.Load(); got != int64(healthTenantProbeLimit+6) {
+		t.Fatalf("completed large fleet /health total tenant calls = %d, want %d", got, healthTenantProbeLimit+6)
+	}
+
+	tailMigrating.Store(true)
+	_, _ = probeBounded()
+	code, body = probeBounded()
+	if code != http.StatusServiceUnavailable || body.Status != "unavailable" || !body.MigrationsRunning || body.SchemaFactsComplete {
+		t.Fatalf("large fleet with migrating tail tenant /health = %d %+v, want 503 migrating", code, body)
 	}
 }
 

@@ -176,6 +176,7 @@ type Service struct {
 	loginStartClientIP             echo.IPExtractor
 	healthSnapshot                 atomic.Pointer[healthSnapshot]
 	healthGroup                    singleflight.Group
+	healthSweep                    tenantHealthSweep
 	healthCloseMu                  sync.Mutex
 	healthClosed                   bool
 	healthProbeCancel              context.CancelFunc
