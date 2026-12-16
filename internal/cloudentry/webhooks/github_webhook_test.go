@@ -416,29 +416,89 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 		if err := service.Refresh(t.Context(), alpha); err != nil {
 			t.Fatal(err)
 		}
-		if response := webhook("example-org/alpha"); response.Code != http.StatusAccepted || alphaDeliveries.Load() != 1 {
+		if alphaDeliveries.Load() != 1 || betaDeliveries.Load() != 2 {
+			t.Fatalf("deferred shared delivery not reconciled to alpha on recovery: alphaDeliveries=%d betaDeliveries=%d", alphaDeliveries.Load(), betaDeliveries.Load())
+		}
+		service.githubRoutes.mu.Lock()
+		remainingUnresolved := len(service.githubRoutes.unresolved)
+		remainingDeferred := len(service.githubRoutes.deferred)
+		service.githubRoutes.mu.Unlock()
+		if remainingUnresolved != 0 || remainingDeferred != 0 {
+			t.Fatalf("unresolved/deferred state not cleared after recovery: unresolved=%d deferred=%d", remainingUnresolved, remainingDeferred)
+		}
+		if response := webhook("example-org/alpha"); response.Code != http.StatusAccepted || alphaDeliveries.Load() != 2 {
 			t.Fatalf("alpha repo after recovery status=%d alphaDeliveries=%d body=%s", response.Code, alphaDeliveries.Load(), response.Body.String())
 		}
-		if response := webhook("example-org/shared"); response.Code != http.StatusAccepted || alphaDeliveries.Load() != 2 || betaDeliveries.Load() != 3 {
+		if response := webhook("example-org/shared"); response.Code != http.StatusAccepted || alphaDeliveries.Load() != 3 || betaDeliveries.Load() != 3 {
 			t.Fatalf("shared repo after alpha recovery status=%d alphaDeliveries=%d betaDeliveries=%d body=%s", response.Code, alphaDeliveries.Load(), betaDeliveries.Load(), response.Body.String())
 		}
 	})
 
-	t.Run("pending repositories are bounded per organization with oldest eviction", func(t *testing.T) {
+	t.Run("pending repositories are bounded per organization with oldest eviction and deferred reconciliation", func(t *testing.T) {
 		secret := []byte("example-webhook-secret")
 		var failRefresh atomic.Bool
-		failRefresh.Store(true)
+		var alphaDeliveries, betaDeliveries atomic.Int64
+		var alphaRecovered atomic.Bool
 		transport := func(organization tenant.Organization) (http.RoundTripper, error) {
 			return roundTripper(func(request *http.Request) (*http.Response, error) {
-				if failRefresh.Load() {
-					return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), Request: request}, nil
+				switch request.URL.Path {
+				case "/internal/v1/github/repositories":
+					if organization.ID == "org_beta" {
+						return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`["example-org/beta","example-org/repo-000"]`)), Request: request}, nil
+					}
+					if failRefresh.Load() {
+						return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), Request: request}, nil
+					}
+					if alphaRecovered.Load() {
+						return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`["example-org/alpha","example-org/repo-000"]`)), Request: request}, nil
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`["example-org/alpha"]`)), Request: request}, nil
+				case "/internal/v1/github/webhook":
+					switch organization.ID {
+					case "org_alpha":
+						alphaDeliveries.Add(1)
+					case "org_beta":
+						betaDeliveries.Add(1)
+					default:
+						t.Errorf("unexpected webhook target=%s", organization.ID)
+					}
+					return &http.Response{StatusCode: http.StatusAccepted, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"duplicate":false}`)), Request: request}, nil
+				default:
+					return nil, errors.New("unexpected tenant request")
 				}
-				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`[]`)), Request: request}, nil
 			}), nil
 		}
 		caller := tenantcall.New(tenantcall.Deps{Issuer: "entry", SigningKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), Now: time.Now, Transport: transport})
-		service := New(Deps{Secret: secret, Logger: slog.New(slog.DiscardHandler), OrganizationNotFound: errors.New("organization is not registered"), ServiceCall: caller.ServiceCall, Claims: caller.Claims, SignedCall: caller.SignedCall})
+		service := New(Deps{Secret: secret, Logger: slog.New(slog.DiscardHandler), OrganizationNotFound: errors.New("organization is not registered"), ServiceCall: caller.ServiceCall, Claims: caller.Claims, SignedCall: caller.SignedCall,
+			ReadyOrganization: func(_ context.Context, id string) (tenant.Organization, error) {
+				return tenant.Organization{ID: id, State: "ready", Generation: 1}, nil
+			},
+		})
+		entry := echo.New()
+		entry.POST("/api/v1/webhooks/github", service.Webhook)
 		alpha := tenant.Organization{ID: "org_alpha", State: "ready", Generation: 1}
+		beta := tenant.Organization{ID: "org_beta", State: "ready", Generation: 1}
+		webhook := func(repo string) *httptest.ResponseRecorder {
+			t.Helper()
+			payload := `{"repository":{"full_name":"` + repo + `"}}`
+			mac := hmac.New(sha256.New, secret)
+			_, _ = mac.Write([]byte(payload))
+			request := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/github", strings.NewReader(payload)).WithContext(t.Context())
+			request.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+			request.Header.Set("X-GitHub-Delivery", "example-delivery")
+			request.Header.Set("X-GitHub-Event", "issues")
+			response := httptest.NewRecorder()
+			entry.ServeHTTP(response, request)
+			return response
+		}
+
+		if err := service.Refresh(t.Context(), beta); err != nil {
+			t.Fatal(err)
+		}
+		if err := service.Refresh(t.Context(), alpha); err != nil {
+			t.Fatal(err)
+		}
+		failRefresh.Store(true)
 
 		total := maxPendingRepositoriesPerOrg + 10
 		for i := range total {
@@ -452,6 +512,7 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 		pendingRepoCount := len(service.githubRoutes.pendingByRepository)
 		_, oldestPresent := service.githubRoutes.pendingByRepository["example-org/repo-000"]
 		_, newestPresent := service.githubRoutes.pendingByRepository[fmt.Sprintf("example-org/repo-%03d", total-1)]
+		_, alphaUnresolved := service.githubRoutes.unresolved[alpha.ID]
 		service.githubRoutes.mu.Unlock()
 
 		if orgPendingCount != maxPendingRepositoriesPerOrg || pendingRepoCount != maxPendingRepositoriesPerOrg {
@@ -463,17 +524,39 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 		if !newestPresent {
 			t.Fatal("newest pending repository missing")
 		}
+		if !alphaUnresolved {
+			t.Fatal("pending repository eviction did not mark organization unresolved")
+		}
 
+		if response := webhook("example-org/beta"); response.Code != http.StatusAccepted || betaDeliveries.Load() != 1 || alphaDeliveries.Load() != 0 {
+			t.Fatalf("healthy exclusive repo after pending eviction status=%d betaDeliveries=%d alphaDeliveries=%d body=%s", response.Code, betaDeliveries.Load(), alphaDeliveries.Load(), response.Body.String())
+		}
+		if response := webhook("example-org/repo-000"); response.Code != http.StatusAccepted || betaDeliveries.Load() != 2 || alphaDeliveries.Load() != 0 {
+			t.Fatalf("evicted shared repo before recovery status=%d betaDeliveries=%d alphaDeliveries=%d body=%s", response.Code, betaDeliveries.Load(), alphaDeliveries.Load(), response.Body.String())
+		}
+		if response := webhook(fmt.Sprintf("example-org/repo-%03d", total-1)); response.Code != http.StatusServiceUnavailable || betaDeliveries.Load() != 2 || alphaDeliveries.Load() != 0 {
+			t.Fatalf("non-evicted pending repo status=%d betaDeliveries=%d alphaDeliveries=%d body=%s", response.Code, betaDeliveries.Load(), alphaDeliveries.Load(), response.Body.String())
+		}
+
+		alphaRecovered.Store(true)
 		failRefresh.Store(false)
 		if err := service.Refresh(t.Context(), alpha); err != nil {
 			t.Fatal(err)
 		}
+		if alphaDeliveries.Load() != 1 || betaDeliveries.Load() != 2 {
+			t.Fatalf("evicted shared repo not reconciled to alpha on recovery: alphaDeliveries=%d betaDeliveries=%d", alphaDeliveries.Load(), betaDeliveries.Load())
+		}
 		service.githubRoutes.mu.Lock()
 		remainingOrg := len(service.githubRoutes.pendingByOrganization)
 		remainingRepo := len(service.githubRoutes.pendingByRepository)
+		remainingUnresolved := len(service.githubRoutes.unresolved)
+		remainingDeferred := len(service.githubRoutes.deferred)
 		service.githubRoutes.mu.Unlock()
-		if remainingOrg != 0 || remainingRepo != 0 {
-			t.Fatalf("pending maps not cleared after recovery: org=%d repo=%d", remainingOrg, remainingRepo)
+		if remainingOrg != 0 || remainingRepo != 0 || remainingUnresolved != 0 || remainingDeferred != 0 {
+			t.Fatalf("pending/unresolved/deferred maps not cleared after recovery: org=%d repo=%d unresolved=%d deferred=%d", remainingOrg, remainingRepo, remainingUnresolved, remainingDeferred)
+		}
+		if response := webhook("example-org/repo-000"); response.Code != http.StatusAccepted || alphaDeliveries.Load() != 2 || betaDeliveries.Load() != 3 {
+			t.Fatalf("evicted shared repo after recovery status=%d alphaDeliveries=%d betaDeliveries=%d body=%s", response.Code, alphaDeliveries.Load(), betaDeliveries.Load(), response.Body.String())
 		}
 	})
 

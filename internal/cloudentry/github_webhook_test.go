@@ -552,7 +552,7 @@ func TestSharedEntryProxyGitHubPreHeaderErrorReconcilesRoutes(t *testing.T) {
 		t.Fatalf("beta exclusive webhook after alpha pre-header failure and failed refresh = %d betaDeliveries=%d body=%s", rec.Code, betaDeliveries.Load(), rec.Body.String())
 	}
 	if rec := sendWebhook("example-org/shared-mcp"); rec.Code != http.StatusAccepted || alphaDeliveries.Load() != 1 || betaDeliveries.Load() != 4 {
-		t.Fatalf("shared-mcp webhook for healthy beta after alpha unvalidated pre-header failure = %d alphaDeliveries=%d betaDeliveries=%d body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
+		t.Fatalf("shared-mcp webhook for healthy beta after alpha pre-header failure = %d alphaDeliveries=%d betaDeliveries=%d body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
 	}
 	if rec := sendWebhook("example-org/alpha-unmapped"); rec.Code != http.StatusServiceUnavailable || alphaDeliveries.Load() != 1 || betaDeliveries.Load() != 4 {
 		t.Fatalf("unmapped webhook after alpha pre-header failure and failed refresh = %d alphaDeliveries=%d betaDeliveries=%d body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
@@ -566,7 +566,10 @@ func TestSharedEntryProxyGitHubPreHeaderErrorReconcilesRoutes(t *testing.T) {
 	if err := f.service.refreshGitHubRoutes(t.Context(), alphaOrg); err != nil {
 		t.Fatal(err)
 	}
-	if rec := sendWebhook("example-org/shared-mcp"); rec.Code != http.StatusAccepted || alphaDeliveries.Load() != 2 || betaDeliveries.Load() != 5 {
+	if alphaDeliveries.Load() != 2 || betaDeliveries.Load() != 4 {
+		t.Fatalf("deferred shared-mcp delivery not reconciled to alpha on recovery: alphaDeliveries=%d betaDeliveries=%d", alphaDeliveries.Load(), betaDeliveries.Load())
+	}
+	if rec := sendWebhook("example-org/shared-mcp"); rec.Code != http.StatusAccepted || alphaDeliveries.Load() != 3 || betaDeliveries.Load() != 5 {
 		t.Fatalf("shared-mcp webhook after alpha recovery = %d alphaDeliveries=%d betaDeliveries=%d body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
 	}
 }

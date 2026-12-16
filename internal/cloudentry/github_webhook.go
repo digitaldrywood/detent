@@ -97,6 +97,13 @@ func (s *Service) refreshGitHubRoutes(ctx context.Context, organization Organiza
 	return s.githubWebhooks.Refresh(ctx, organization, pendingRepositories...)
 }
 
+func (s *Service) refreshGitHubRoutesUncertain(ctx context.Context, organization Organization) error {
+	if len(s.config.GitHubWebhookSecret) == 0 {
+		return nil
+	}
+	return s.githubWebhooks.RefreshUncertain(ctx, organization)
+}
+
 func requestedGitHubRepositories(request *http.Request, requestBody []byte) ([]string, bool) {
 	if request.Method != http.MethodPost {
 		return nil, false
