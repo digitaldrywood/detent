@@ -12,6 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/artifact/cataloghub"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
@@ -64,6 +65,18 @@ func (s ArtifactCatalogHTTP) ArtifactCatalog(c echo.Context) error {
 			Code string `json:"code"`
 		}{Code: artifact.ErrDenied.Error()})
 	}
+	hostedEntitlement := func(ctx context.Context, r postgres.ArtifactCatalogReader) (hostedplans.HostedEntitlement, *hostedplans.HostedPlansConfig, error) {
+		plans := s.deps.Plans().Plans()
+		billing, ok := r.(billingstore.Reader)
+		if !ok || plans == nil || plans.WindowSeconds <= 0 {
+			return hostedplans.HostedEntitlement{}, nil, artifact.ErrQuota
+		}
+		entitlement, err := hubapi.FeatureResult(s.deps.Plans().EntitlementRecord(ctx, billing, s.deps.Now()))
+		if err != nil {
+			return hostedplans.HostedEntitlement{}, nil, err
+		}
+		return entitlement, plans, nil
+	}
 	policy := func(ctx context.Context, r postgres.ArtifactCatalogReader, requested artifact.CatalogScope) (artifact.Config, error) {
 		command := artifact.CatalogCommand{CatalogScope: requested}
 		scope, binding, err := s.catalogPublisherScope(ctx, r, command, credential, false)
@@ -77,24 +90,18 @@ func (s ArtifactCatalogHTTP) ArtifactCatalog(c echo.Context) error {
 		p := artifact.Policy{ID: row.CatalogPolicyID, Limits: artifact.Limits{RetainedBytes: row.CatalogRetainedLimit, ReservedBytes: row.CatalogReservedLimit, ArtifactBytes: row.CatalogArtifactLimit, UploadBytes: row.CatalogUploadLimit, RetentionSeconds: row.CatalogRetentionSeconds}, AbandonedUploadSeconds: row.CatalogAbandonedSeconds, DeletionRecordSeconds: row.CatalogDeletionSeconds, BackupSeconds: row.CatalogBackupSeconds}
 		orgRetained, orgReserved := int64(1<<60), int64(1<<60)
 		if binding.Mode == "hosted" {
-			plans := s.deps.Plans().Plans()
-			billing, ok := r.(billingstore.Reader)
-			if !ok || plans == nil || plans.WindowSeconds <= 0 {
-				return artifact.Config{}, artifact.ErrQuota
-			}
-			entitlement, err := hubapi.FeatureResult(s.deps.Plans().EntitlementRecord(ctx, billing, s.deps.Now()))
+			entitlement, plans, err := hostedEntitlement(ctx, r)
 			if err != nil {
 				return artifact.Config{}, err
 			}
-			if !slices.Contains(entitlement.Features, "hosted_artifacts") {
-				return artifact.Config{}, artifact.ErrQuota
+			if slices.Contains(entitlement.Features, "hosted_artifacts") {
+				orgRetained, orgReserved = entitlement.Allowances["artifact_retained_bytes"], entitlement.Allowances["artifact_reserved_bytes"]
+				p.Limits.RetainedBytes = min(p.Limits.RetainedBytes, entitlement.Allowances["artifact_retained_bytes"])
+				p.Limits.ReservedBytes = min(p.Limits.ReservedBytes, entitlement.Allowances["artifact_reserved_bytes"])
+				p.Limits.ArtifactBytes = min(p.Limits.ArtifactBytes, entitlement.Allowances["artifact_bytes"])
+				p.Limits.UploadBytes = min(p.Limits.UploadBytes, entitlement.Allowances["artifact_upload_bytes"])
+				p.Limits.RetentionSeconds = min(p.Limits.RetentionSeconds, entitlement.Allowances["artifact_retention_seconds"])
 			}
-			orgRetained, orgReserved = entitlement.Allowances["artifact_retained_bytes"], entitlement.Allowances["artifact_reserved_bytes"]
-			p.Limits.RetainedBytes = min(p.Limits.RetainedBytes, entitlement.Allowances["artifact_retained_bytes"])
-			p.Limits.ReservedBytes = min(p.Limits.ReservedBytes, entitlement.Allowances["artifact_reserved_bytes"])
-			p.Limits.ArtifactBytes = min(p.Limits.ArtifactBytes, entitlement.Allowances["artifact_bytes"])
-			p.Limits.UploadBytes = min(p.Limits.UploadBytes, entitlement.Allowances["artifact_upload_bytes"])
-			p.Limits.RetentionSeconds = min(p.Limits.RetentionSeconds, entitlement.Allowances["artifact_retention_seconds"])
 			p.Limits.RelayBytes = entitlement.Allowances["relay_bytes"]
 			p.Limits.WindowSeconds = plans.WindowSeconds
 			p.Limits.TelemetrySeconds = plans.WindowSeconds * plans.RetentionWindows
@@ -162,6 +169,15 @@ func (s ArtifactCatalogHTTP) ArtifactCatalog(c echo.Context) error {
 		err = writer.CatalogExecutionAuthority(ctx, postgres.CatalogExecutionAuthorityInput{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: tracker.NativeWorkItemID(reservation.WorkItemID), AttemptID: reservation.AttemptID, RunID: reservation.RunID, LeaseID: reservation.LeaseID, FencingToken: reservation.FencingToken, ServiceID: command.ServiceID, IdempotencyKey: reservation.Key, Kind: reservation.Kind, Bytes: reservation.Bytes, Now: s.deps.Now()})
 		if err != nil {
 			return artifact.ErrDenied
+		}
+		if binding.Mode == "hosted" {
+			entitlement, _, err := hostedEntitlement(ctx, r)
+			if err != nil {
+				return err
+			}
+			if !slices.Contains(entitlement.Features, "hosted_artifacts") {
+				return artifact.ErrQuota
+			}
 		}
 		return nil
 	}
