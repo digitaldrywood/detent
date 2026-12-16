@@ -22,12 +22,15 @@ import (
 )
 
 type githubRoutes struct {
-	mu               sync.Mutex
-	refreshes        keylock.Mutex
-	byRepository     map[string]map[string]struct{}
-	byOrganization   map[string][]string
-	unavailable      map[string]bool
-	discoveryPending bool
+	mu                    sync.Mutex
+	refreshes             keylock.Mutex
+	byRepository          map[string]map[string]struct{}
+	byOrganization        map[string][]string
+	pendingByRepository   map[string]map[string]struct{}
+	pendingByOrganization map[string]map[string]uint64
+	pendingSeq            uint64
+	unavailable           map[string]bool
+	discoveryPending      bool
 }
 
 func (s *Service) BeginDiscovery() {
@@ -83,11 +86,37 @@ func (s *Service) Initialize(ctx context.Context) error {
 	return nil
 }
 
-func (s *Service) Refresh(ctx context.Context, organization tenant.Organization) error {
+func (s *Service) Refresh(ctx context.Context, organization tenant.Organization, pendingRepositories ...string) error {
 	if len(s.deps.Secret) == 0 {
 		return nil
 	}
 	routes := &s.githubRoutes
+	pending := make([]string, 0, len(pendingRepositories))
+	for _, repository := range pendingRepositories {
+		if normalized := strings.ToLower(strings.TrimSpace(repository)); normalized != "" {
+			pending = append(pending, normalized)
+		}
+	}
+	if len(pending) != 0 {
+		routes.mu.Lock()
+		if routes.pendingByRepository == nil {
+			routes.pendingByRepository = make(map[string]map[string]struct{})
+			routes.pendingByOrganization = make(map[string]map[string]uint64)
+		}
+		if routes.pendingByOrganization[organization.ID] == nil {
+			routes.pendingByOrganization[organization.ID] = make(map[string]uint64)
+		}
+		routes.pendingSeq++
+		seq := routes.pendingSeq
+		for _, repository := range pending {
+			if routes.pendingByRepository[repository] == nil {
+				routes.pendingByRepository[repository] = make(map[string]struct{})
+			}
+			routes.pendingByRepository[repository][organization.ID] = struct{}{}
+			routes.pendingByOrganization[organization.ID][repository] = seq
+		}
+		routes.mu.Unlock()
+	}
 	unlock := routes.refreshes.Lock(organization.ID)
 	defer unlock()
 	routes.mu.Lock()
@@ -101,6 +130,7 @@ func (s *Service) Refresh(ctx context.Context, organization tenant.Organization)
 	if _, loaded := routes.byOrganization[organization.ID]; !loaded {
 		routes.unavailable[organization.ID] = true
 	}
+	refreshSeq := routes.pendingSeq
 	routes.mu.Unlock()
 	status, raw, err := s.deps.ServiceCall(ctx, organization, "/internal/v1/github/repositories", struct{}{}, nil)
 	if err == nil && status != http.StatusOK {
@@ -130,6 +160,21 @@ func (s *Service) Refresh(ctx context.Context, organization tenant.Organization)
 	}
 	routes.byOrganization[organization.ID] = repositories
 	delete(routes.unavailable, organization.ID)
+	if orgPending := routes.pendingByOrganization[organization.ID]; len(orgPending) != 0 {
+		for repository, seq := range orgPending {
+			if seq > refreshSeq {
+				continue
+			}
+			delete(orgPending, repository)
+			delete(routes.pendingByRepository[repository], organization.ID)
+			if len(routes.pendingByRepository[repository]) == 0 {
+				delete(routes.pendingByRepository, repository)
+			}
+		}
+		if len(orgPending) == 0 {
+			delete(routes.pendingByOrganization, organization.ID)
+		}
+	}
 	return nil
 }
 
@@ -169,7 +214,7 @@ func (s *Service) Webhook(c echo.Context) error {
 	repository := strings.ToLower(metadata.Repository.FullName)
 	s.githubRoutes.mu.Lock()
 	ids := make([]string, 0, len(s.githubRoutes.byRepository[repository]))
-	targetUnavailable := false
+	targetUnavailable := len(s.githubRoutes.pendingByRepository[repository]) != 0
 	for id := range s.githubRoutes.byRepository[repository] {
 		ids = append(ids, id)
 		if s.githubRoutes.unavailable[id] {

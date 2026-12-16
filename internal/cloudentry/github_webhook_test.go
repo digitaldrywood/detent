@@ -42,7 +42,7 @@ func TestSharedEntryProxyGitHubRouteRefreshIsolation(t *testing.T) {
 				case "/internal/v1/github/repositories":
 					w.Header().Set("Content-Type", "application/json")
 					if organization.ID == "org_beta" {
-						_, _ = w.Write([]byte(`["example-org/beta"]`))
+						_, _ = w.Write([]byte(`["example-org/beta","example-org/shared"]`))
 						return
 					}
 					if failAlphaRefresh.Load() {
@@ -52,7 +52,7 @@ func TestSharedEntryProxyGitHubRouteRefreshIsolation(t *testing.T) {
 					switch alphaRefreshCalls.Add(1) {
 					case 1:
 						_, _ = w.Write([]byte(`["example-org/alpha"]`))
-					default:
+					case 2:
 						close(refreshStarted)
 						select {
 						case <-releaseRefresh:
@@ -61,6 +61,8 @@ func TestSharedEntryProxyGitHubRouteRefreshIsolation(t *testing.T) {
 							refreshCanceled.Store(true)
 							w.WriteHeader(http.StatusServiceUnavailable)
 						}
+					default:
+						_, _ = w.Write([]byte(`["example-org/alpha-updated","example-org/shared"]`))
 					}
 				case "/internal/v1/github/webhook":
 					switch organization.ID {
@@ -72,7 +74,8 @@ func TestSharedEntryProxyGitHubRouteRefreshIsolation(t *testing.T) {
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusAccepted)
 					_, _ = w.Write([]byte(`{"duplicate":false}`))
-				case "/api/v2/organizations/org_alpha/test-mutation":
+				case "/api/v2/organizations/org_alpha/test-mutation",
+					"/api/v2/organizations/org_alpha/projects/prj_alpha/integration/repository":
 					w.WriteHeader(http.StatusOK)
 				default:
 					response, err := next.RoundTrip(r)
@@ -178,7 +181,7 @@ func TestSharedEntryProxyGitHubRouteRefreshIsolation(t *testing.T) {
 	}
 
 	failAlphaRefresh.Store(true)
-	req := httptest.NewRequest(http.MethodPost, testPublicURL+"/api/v2/organizations/org_alpha/test-mutation", strings.NewReader(`{}`)).WithContext(t.Context())
+	req := httptest.NewRequest(http.MethodPost, testPublicURL+"/api/v2/organizations/org_alpha/projects/prj_alpha/integration/repository", strings.NewReader(`{"repository":"example-org/shared"}`)).WithContext(t.Context())
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", testPublicURL)
 	req.Header.Set("X-CSRF-Token", bootstrap.CSRF)
@@ -194,9 +197,107 @@ func TestSharedEntryProxyGitHubRouteRefreshIsolation(t *testing.T) {
 	if rec := sendWebhook("example-org/beta"); rec.Code != http.StatusAccepted || betaDeliveries.Load() != 2 {
 		t.Fatalf("beta webhook after alpha refresh failure = %d deliveries=%d body=%s", rec.Code, betaDeliveries.Load(), rec.Body.String())
 	}
-	for _, repo := range []string{"example-org/alpha-updated", "example-org/unmapped"} {
-		if rec := sendWebhook(repo); rec.Code != http.StatusServiceUnavailable || alphaDeliveries.Load() != 1 {
-			t.Fatalf("%s webhook after alpha refresh failure = %d deliveries=%d body=%s", repo, rec.Code, alphaDeliveries.Load(), rec.Body.String())
+	for _, repo := range []string{"example-org/alpha-updated", "example-org/shared", "example-org/unmapped"} {
+		if rec := sendWebhook(repo); rec.Code != http.StatusServiceUnavailable || alphaDeliveries.Load() != 1 || betaDeliveries.Load() != 2 {
+			t.Fatalf("%s webhook after alpha refresh failure = %d alphaDeliveries=%d betaDeliveries=%d body=%s", repo, rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
 		}
+	}
+
+	failAlphaRefresh.Store(false)
+	alphaOrg, err := f.service.readyOrganization(t.Context(), "org_alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.refreshGitHubRoutes(t.Context(), alphaOrg); err != nil {
+		t.Fatal(err)
+	}
+	if rec := sendWebhook("example-org/shared"); rec.Code != http.StatusAccepted || alphaDeliveries.Load() != 2 || betaDeliveries.Load() != 3 {
+		t.Fatalf("shared webhook after alpha recovery = %d alphaDeliveries=%d betaDeliveries=%d body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
+	}
+}
+
+func TestPendingGitHubRepositories(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name     string
+		method   string
+		path     string
+		reqBody  string
+		status   int
+		respBody string
+		want     []string
+	}{
+		{
+			name:    "integration repository bind",
+			method:  http.MethodPost,
+			path:    "/api/v2/organizations/org_alpha/projects/prj_1/integration/repository",
+			reqBody: `{"repository":"Example-Org/Shared"}`,
+			status:  http.StatusOK,
+			want:    []string{"example-org/shared"},
+		},
+		{
+			name:    "onboarding repository bind",
+			method:  http.MethodPost,
+			path:    "/api/v2/organizations/org_alpha/projects/prj_1/onboarding/repository",
+			reqBody: `{"repository":"example-org/shared"}`,
+			status:  http.StatusOK,
+			want:    []string{"example-org/shared"},
+		},
+		{
+			name:     "mcp bind_native_repository success",
+			method:   http.MethodPost,
+			path:     "/organizations/org_alpha/mcp",
+			reqBody:  `{"method":"tools/call","params":{"name":"bind_native_repository","arguments":{"input":{"repository":"Example-Org/Shared"}}}}`,
+			status:   http.StatusOK,
+			respBody: `{"jsonrpc":"2.0","id":1,"result":{"isError":false}}`,
+			want:     []string{"example-org/shared"},
+		},
+		{
+			name:     "mcp bind_native_repository tool error ignored",
+			method:   http.MethodPost,
+			path:     "/organizations/org_alpha/mcp",
+			reqBody:  `{"method":"tools/call","params":{"name":"bind_native_repository","arguments":{"input":{"repository":"example-org/beta"}}}}`,
+			status:   http.StatusOK,
+			respBody: `{"jsonrpc":"2.0","id":1,"result":{"isError":true}}`,
+		},
+		{
+			name:     "mcp bind_native_repository rpc error ignored",
+			method:   http.MethodPost,
+			path:     "/organizations/org_alpha/mcp",
+			reqBody:  `{"method":"tools/call","params":{"name":"bind_native_repository","arguments":{"input":{"repository":"example-org/beta"}}}}`,
+			status:   http.StatusOK,
+			respBody: `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid"}}`,
+		},
+		{
+			name:    "unrelated mutation ignored",
+			method:  http.MethodPost,
+			path:    "/api/v2/organizations/org_alpha/test-mutation",
+			reqBody: `{"repository":"example-org/beta"}`,
+			status:  http.StatusOK,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			req := httptest.NewRequest(test.method, testPublicURL+test.path, strings.NewReader(test.reqBody))
+			resp := &http.Response{StatusCode: test.status, Body: io.NopCloser(strings.NewReader(test.respBody))}
+			got, err := pendingGitHubRepositories(req, []byte(test.reqBody), resp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != len(test.want) {
+				t.Fatalf("got %v, want %v", got, test.want)
+			}
+			for i := range got {
+				if got[i] != test.want[i] {
+					t.Fatalf("got %v, want %v", got, test.want)
+				}
+			}
+			preserved, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(preserved) != test.respBody {
+				t.Fatalf("response body = %q, want %q", preserved, test.respBody)
+			}
+		})
 	}
 }

@@ -247,6 +247,99 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("failed refresh preserves retryability for newly added shared binding while keeping healthy exclusive delivery", func(t *testing.T) {
+		secret := []byte("example-webhook-secret")
+		var alphaCalls, alphaDeliveries, betaDeliveries atomic.Int64
+		transport := func(organization tenant.Organization) (http.RoundTripper, error) {
+			return roundTripper(func(request *http.Request) (*http.Response, error) {
+				status, raw := http.StatusOK, `["example-org/beta","example-org/shared"]`
+				switch request.URL.Path {
+				case "/internal/v1/github/repositories":
+					if organization.ID == "org_alpha" {
+						switch alphaCalls.Add(1) {
+						case 1:
+							raw = `["example-org/alpha-old"]`
+						case 2, 3:
+							status = http.StatusServiceUnavailable
+						default:
+							raw = `["example-org/alpha-old","example-org/shared"]`
+						}
+					}
+				case "/internal/v1/github/webhook":
+					switch organization.ID {
+					case "org_alpha":
+						alphaDeliveries.Add(1)
+					case "org_beta":
+						betaDeliveries.Add(1)
+					default:
+						t.Errorf("unexpected webhook target=%s", organization.ID)
+					}
+					status, raw = http.StatusAccepted, `{"duplicate":false}`
+				default:
+					return nil, errors.New("unexpected tenant request")
+				}
+				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(raw)), Request: request}, nil
+			}), nil
+		}
+		caller := tenantcall.New(tenantcall.Deps{Issuer: "entry", SigningKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), Now: time.Now, Transport: transport})
+		service := New(Deps{Secret: secret, Logger: slog.New(slog.DiscardHandler), OrganizationNotFound: errors.New("organization is not registered"), ServiceCall: caller.ServiceCall, Claims: caller.Claims, SignedCall: caller.SignedCall,
+			ReadyOrganization: func(_ context.Context, id string) (tenant.Organization, error) {
+				return tenant.Organization{ID: id, Generation: 1}, nil
+			},
+		})
+		entry := echo.New()
+		entry.POST("/api/v1/webhooks/github", service.Webhook)
+
+		alpha, err := service.deps.ReadyOrganization(t.Context(), "org_alpha")
+		if err != nil {
+			t.Fatal(err)
+		}
+		beta, err := service.deps.ReadyOrganization(t.Context(), "org_beta")
+		if err != nil {
+			t.Fatal(err)
+		}
+		webhook := func(repo string) *httptest.ResponseRecorder {
+			t.Helper()
+			payload := `{"repository":{"full_name":"` + repo + `"}}`
+			mac := hmac.New(sha256.New, secret)
+			_, _ = mac.Write([]byte(payload))
+			request := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/github", strings.NewReader(payload)).WithContext(t.Context())
+			request.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+			request.Header.Set("X-GitHub-Delivery", "example-delivery")
+			request.Header.Set("X-GitHub-Event", "issues")
+			response := httptest.NewRecorder()
+			entry.ServeHTTP(response, request)
+			return response
+		}
+		if err := service.Refresh(t.Context(), beta); err != nil {
+			t.Fatal(err)
+		}
+		if err := service.Refresh(t.Context(), alpha); err != nil {
+			t.Fatal(err)
+		}
+		if err := service.Refresh(t.Context(), alpha, "Example-Org/Shared"); err == nil {
+			t.Fatal("expected alpha refresh failure after adding shared binding")
+		}
+		if response := webhook("example-org/beta"); response.Code != http.StatusAccepted || betaDeliveries.Load() != 1 {
+			t.Fatalf("healthy exclusive repo status=%d betaDeliveries=%d body=%s", response.Code, betaDeliveries.Load(), response.Body.String())
+		}
+		if response := webhook("example-org/shared"); response.Code != http.StatusServiceUnavailable || alphaDeliveries.Load() != 0 || betaDeliveries.Load() != 1 {
+			t.Fatalf("newly added shared repo status=%d alphaDeliveries=%d betaDeliveries=%d body=%s", response.Code, alphaDeliveries.Load(), betaDeliveries.Load(), response.Body.String())
+		}
+		if err := service.Refresh(t.Context(), alpha); err == nil {
+			t.Fatal("expected second alpha refresh failure")
+		}
+		if response := webhook("example-org/shared"); response.Code != http.StatusServiceUnavailable || alphaDeliveries.Load() != 0 || betaDeliveries.Load() != 1 {
+			t.Fatalf("newly added shared repo after follow-up failure status=%d alphaDeliveries=%d betaDeliveries=%d body=%s", response.Code, alphaDeliveries.Load(), betaDeliveries.Load(), response.Body.String())
+		}
+		if err := service.Refresh(t.Context(), alpha); err != nil {
+			t.Fatal(err)
+		}
+		if response := webhook("example-org/shared"); response.Code != http.StatusAccepted || alphaDeliveries.Load() != 1 || betaDeliveries.Load() != 2 {
+			t.Fatalf("recovered shared repo status=%d alphaDeliveries=%d betaDeliveries=%d body=%s", response.Code, alphaDeliveries.Load(), betaDeliveries.Load(), response.Body.String())
+		}
+	})
 }
 
 type roundTripper func(*http.Request) (*http.Response, error)

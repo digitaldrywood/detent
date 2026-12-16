@@ -1,7 +1,12 @@
 package cloudentry
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
 	"time"
 )
 
@@ -85,9 +90,70 @@ func (s *Service) startGitHubRouteDiscovery(parent context.Context) error {
 	return nil
 }
 
-func (s *Service) refreshGitHubRoutes(ctx context.Context, organization Organization) error {
+func (s *Service) refreshGitHubRoutes(ctx context.Context, organization Organization, pendingRepositories ...string) error {
 	if len(s.config.GitHubWebhookSecret) == 0 {
 		return nil
 	}
-	return s.githubWebhooks.Refresh(ctx, organization)
+	return s.githubWebhooks.Refresh(ctx, organization, pendingRepositories...)
+}
+
+func pendingGitHubRepositories(request *http.Request, requestBody []byte, response *http.Response) ([]string, error) {
+	if request.Method != http.MethodPost || response.StatusCode >= http.StatusBadRequest {
+		return nil, nil
+	}
+	path := request.URL.Path
+	if strings.HasSuffix(path, "/integration/repository") || strings.HasSuffix(path, "/onboarding/repository") {
+		var input struct {
+			Repository string `json:"repository"`
+		}
+		if json.Unmarshal(requestBody, &input) == nil {
+			if repository := strings.ToLower(strings.TrimSpace(input.Repository)); repository != "" {
+				return []string{repository}, nil
+			}
+		}
+		return nil, nil
+	}
+	if !strings.HasSuffix(path, "/mcp") || response.StatusCode != http.StatusOK {
+		return nil, nil
+	}
+	var call struct {
+		Method string `json:"method"`
+		Params struct {
+			Name      string `json:"name"`
+			Arguments struct {
+				Input struct {
+					Repository string `json:"repository"`
+				} `json:"input"`
+			} `json:"arguments"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(requestBody, &call) != nil || call.Method != "tools/call" || call.Params.Name != "bind_native_repository" {
+		return nil, nil
+	}
+	repository := strings.ToLower(strings.TrimSpace(call.Params.Arguments.Input.Repository))
+	if repository == "" {
+		return nil, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	if err := response.Body.Close(); err != nil {
+		return nil, err
+	}
+	response.Body = io.NopCloser(bytes.NewReader(raw))
+	var frame struct {
+		Error  json.RawMessage `json:"error"`
+		Result struct {
+			IsError bool `json:"isError"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(raw, &frame) != nil {
+		return nil, nil
+	}
+	trimmedError := bytes.TrimSpace(frame.Error)
+	if (len(trimmedError) != 0 && string(trimmedError) != "null") || frame.Result.IsError {
+		return nil, nil
+	}
+	return []string{repository}, nil
 }
