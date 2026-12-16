@@ -925,9 +925,10 @@ func EvaluateValidator(cfg ValidatorConfig, result ValidatorResult) (Decision, b
 	}
 	unsatisfiable := result.UnsatisfiableCriteria()
 	capabilityUnavailable := result.CapabilityUnavailableCriteria()
-	onlyCapabilityUnavailable := len(capabilityUnavailable) > 0 && len(capabilityUnavailable) == len(result.NotVerified)
-	if len(unsatisfiable) > 0 || onlyCapabilityUnavailable || cfg.UnverifiedCriteria != UnverifiedCriteriaDisclose && len(result.NotVerified) > 0 {
-		if onlyCapabilityUnavailable && len(unsatisfiable) == 0 && normalizeValidatorVerdict(result.Verdict) != ValidatorVerdictRework {
+	hasCapabilityUnavailable := len(capabilityUnavailable) > 0
+	reworkUnverified := cfg.UnverifiedCriteria != UnverifiedCriteriaDisclose && hasOtherUnverifiedCriteria(result.NotVerified, capabilityUnavailable)
+	if len(unsatisfiable) > 0 || hasCapabilityUnavailable || cfg.UnverifiedCriteria != UnverifiedCriteriaDisclose && len(result.NotVerified) > 0 {
+		if hasCapabilityUnavailable && len(unsatisfiable) == 0 && !reworkUnverified && normalizeValidatorVerdict(result.Verdict) != ValidatorVerdictRework {
 			return decision(ActionWait, ReasonValidatorWait), true
 		}
 		out := decision(ActionRework, ReasonValidatorRework)

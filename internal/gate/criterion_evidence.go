@@ -405,16 +405,23 @@ func (result ValidatorResult) CapabilityUnavailableCriteria() []string {
 	return criteria
 }
 
+func hasOtherUnverifiedCriteria(notVerified, excluded []string) bool {
+	return slices.ContainsFunc(notVerified, func(criterion string) bool {
+		return !slices.Contains(excluded, criterion)
+	})
+}
+
 func ApplyCriterionPolicy(cfg ValidatorConfig, result *ValidatorResult) {
 	unsatisfiable := len(result.UnsatisfiableCriteria()) > 0
 	capabilityUnavailable := result.CapabilityUnavailableCriteria()
-	onlyCapabilityUnavailable := len(capabilityUnavailable) > 0 && len(capabilityUnavailable) == len(result.NotVerified)
-	if unsatisfiable || onlyCapabilityUnavailable || cfg.UnverifiedCriteria != UnverifiedCriteriaDisclose && len(result.NotVerified) > 0 {
+	hasCapabilityUnavailable := len(capabilityUnavailable) > 0
+	reworkUnverified := cfg.UnverifiedCriteria != UnverifiedCriteriaDisclose && hasOtherUnverifiedCriteria(result.NotVerified, capabilityUnavailable)
+	if unsatisfiable || hasCapabilityUnavailable || cfg.UnverifiedCriteria != UnverifiedCriteriaDisclose && len(result.NotVerified) > 0 {
 		if normalizeValidatorVerdict(result.Verdict) != ValidatorVerdictError {
 			verdict := normalizeValidatorVerdict(result.Verdict)
 			result.Verdict = ValidatorVerdictRework
 			effective := effectiveValidatorConfig(cfg)
-			if onlyCapabilityUnavailable && !unsatisfiable && verdict != ValidatorVerdictRework && !validatorHasBlockedSeverity(effective, result.Findings) {
+			if hasCapabilityUnavailable && !unsatisfiable && !reworkUnverified && verdict != ValidatorVerdictRework && !validatorHasBlockedSeverity(effective, result.Findings) {
 				result.Verdict = ValidatorVerdictWait
 			} else if unsatisfiable && verdict != ValidatorVerdictRework && !validatorHasBlockedSeverity(effective, result.Findings) && result.Score >= effective.MinScore {
 				result.Verdict = ValidatorVerdictWait

@@ -244,6 +244,16 @@ func TestCriterionEvidencePolicyAndParaphraseTolerance(t *testing.T) {
 			wantAction:      ActionRework,
 		},
 		{
+			name:            "capability_unavailable with rework_fixable under disclose waits without accepting",
+			policy:          UnverifiedCriteriaDisclose,
+			criteria:        []string{"Focused PostgreSQL test passes", "Reject invalid input"},
+			entries:         []CriterionEvidence{{Criterion: "Focused PostgreSQL test passes", Kind: EvidenceNotVerified, UnverifiedClass: CriterionCapabilityUnavailable, Reference: "Missing read_attachment"}, {Criterion: "Reject invalid input", Kind: EvidenceNotVerified, UnverifiedClass: CriterionReworkFixable, Reference: "Missing test"}},
+			wantVerdict:     ValidatorVerdictWait,
+			wantNotVerified: []string{"Focused PostgreSQL test passes", "Reject invalid input"},
+			wantDecision:    true,
+			wantAction:      ActionWait,
+		},
+		{
 			name:            "capability_unavailable with blocking finding forces rework",
 			policy:          UnverifiedCriteriaRework,
 			criteria:        []string{"Focused PostgreSQL test passes"},
@@ -325,6 +335,7 @@ func TestCriterionEvidencePolicyAndParaphraseTolerance(t *testing.T) {
 				Findings:         tc.findings,
 			}
 			NormalizeCriterionEvidence(&result, tc.criteria, tree)
+			prePolicy := result
 			cfg := ValidatorConfig{Enabled: true, MinScore: 0.8, BlockOn: []string{"p1"}, UnverifiedCriteria: tc.policy}
 			ApplyCriterionPolicy(cfg, &result)
 			if result.Verdict != tc.wantVerdict {
@@ -336,12 +347,20 @@ func TestCriterionEvidencePolicyAndParaphraseTolerance(t *testing.T) {
 			if len(tc.wantNotVerified) > 0 && tc.policy != UnverifiedCriteriaDisclose && !strings.Contains(result.Summary, "Acceptance criteria not verified:") {
 				t.Fatalf("summary missing disclosure: %q", result.Summary)
 			}
-			decision, stopped := EvaluateValidator(cfg, result)
-			if stopped != tc.wantDecision {
-				t.Fatalf("EvaluateValidator stopped = %v (%+v), want %v", stopped, decision, tc.wantDecision)
-			}
-			if tc.wantAction != "" && decision.Action != tc.wantAction {
-				t.Fatalf("EvaluateValidator action = %q, want %q", decision.Action, tc.wantAction)
+			for _, candidate := range []struct {
+				label  string
+				result ValidatorResult
+			}{
+				{label: "post-policy", result: result},
+				{label: "pre-policy", result: prePolicy},
+			} {
+				decision, stopped := EvaluateValidator(cfg, candidate.result)
+				if stopped != tc.wantDecision {
+					t.Fatalf("EvaluateValidator(%s) stopped = %v (%+v), want %v", candidate.label, stopped, decision, tc.wantDecision)
+				}
+				if tc.wantAction != "" && decision.Action != tc.wantAction {
+					t.Fatalf("EvaluateValidator(%s) action = %q, want %q", candidate.label, decision.Action, tc.wantAction)
+				}
 			}
 			if tc.name == "attachment evidence binds head and tree" {
 				if result.CriteriaEvidence[0].Kind != EvidenceAttachment || result.CriteriaEvidence[0].HeadSHA != head || result.CriteriaEvidence[0].TreeSHA != tree {
