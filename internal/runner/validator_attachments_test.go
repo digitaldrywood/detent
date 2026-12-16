@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -213,11 +214,20 @@ func TestValidatorReadsPublishedAttachments(t *testing.T) {
 				t.Fatal("image payload duplicated into text context")
 			}
 			criterion, behavior := "Page is visible", "The independently viewed capture shows the required page"
+			var commands []gate.CommandResult
+			receiptIDs := []string{reads[0].ReceiptID}
 			if test.text {
 				criterion = "Exercise bootstrap including reruns after partial installation"
 				behavior = "The inspected log records installation, partial recovery and a full rerun. Its source digest matches the reviewed script; this is retained execution evidence, not independent execution."
+				textOnly := gate.ValidatorResult{Submitted: true, Verdict: gate.ValidatorVerdictPass, Score: 1, HeadSHA: "review-head", AttachmentReads: reads, CriteriaEvidence: []gate.CriterionEvidence{{Criterion: criterion, Kind: gate.EvidenceAttachment, Reference: metadata.Name + " sha256=" + metadata.SHA256, ReceiptIDs: []string{reads[0].ReceiptID}, HeadSHA: "review-head", TreeSHA: "review-tree", Behavior: behavior}}}
+				gate.NormalizeCriterionEvidence(&textOnly, []string{criterion}, "review-tree")
+				if len(textOnly.NotVerified) != 1 {
+					t.Fatalf("text attachment without host command receipt was accepted: %+v", textOnly)
+				}
+				commands = []gate.CommandResult{{ReceiptID: "timing_host_source", Command: "git show review-head:bootstrap.sh", HeadSHA: "review-head", TreeSHA: "review-tree", ExitCode: 0}}
+				receiptIDs = append(receiptIDs, "timing_host_source")
 			}
-			validation := gate.ValidatorResult{Submitted: true, Verdict: gate.ValidatorVerdictPass, Score: 1, HeadSHA: "review-head", AttachmentReads: reads, CriteriaEvidence: []gate.CriterionEvidence{{Criterion: criterion, Kind: gate.EvidenceAttachment, Reference: metadata.Name + " sha256=" + metadata.SHA256, ReceiptIDs: []string{reads[0].ReceiptID}, HeadSHA: "review-head", TreeSHA: "review-tree", Behavior: behavior}}}
+			validation := gate.ValidatorResult{Submitted: true, Verdict: gate.ValidatorVerdictPass, Score: 1, HeadSHA: "review-head", Commands: commands, AttachmentReads: reads, CriteriaEvidence: []gate.CriterionEvidence{{Criterion: criterion, Kind: gate.EvidenceAttachment, Reference: metadata.Name + " sha256=" + metadata.SHA256, ReceiptIDs: receiptIDs, HeadSHA: "review-head", TreeSHA: "review-tree", Behavior: behavior}}}
 			gate.NormalizeCriterionEvidence(&validation, []string{criterion}, "review-tree")
 			if (len(validation.NotVerified) != 0) != test.wrongReview {
 				t.Fatalf("attachment source applicability not preserved: %+v", validation)
@@ -279,10 +289,22 @@ func (b *attachmentValidatorBackend) RunTurnWithTools(ctx context.Context, req A
 			}
 		}
 		verdict := gate.ValidatorResult{Verdict: gate.ValidatorVerdictPass, Score: 1, Summary: "Inspected historical reproduction"}
+		receiptIDs := []string{read.ReceiptID}
 		if read.ReceiptID == "" {
 			read = gate.AttachmentRead{ReceiptID: "attachment:invented", HeadSHA: "head", TreeSHA: "tree"}
+			receiptIDs = []string{read.ReceiptID}
+		} else {
+			srcOut, srcErr := handle(ctx, AgentToolCall{Name: "detent_run_validation", Arguments: json.RawMessage(`{"command":"go test -run TestBatchClaim ./..."}`)})
+			if srcErr != nil || !srcOut.Success {
+				b.t.Fatalf("detent_run_validation failed: %v %+v", srcErr, srcOut)
+			}
+			var cmdReceipt gate.CommandResult
+			if err := json.Unmarshal([]byte(srcOut.Content), &cmdReceipt); err != nil || cmdReceipt.ReceiptID == "" {
+				b.t.Fatalf("decode detent_run_validation receipt: err=%v receipt=%+v", err, cmdReceipt)
+			}
+			receiptIDs = append(receiptIDs, cmdReceipt.ReceiptID)
 		}
-		verdict.CriteriaEvidence = []gate.CriterionEvidence{{Criterion: "Historical failure is reproduced", Kind: gate.EvidenceAttachment, Reference: "baseline.log sha256=" + read.SHA256, ReceiptIDs: []string{read.ReceiptID}, HeadSHA: read.HeadSHA, TreeSHA: read.TreeSHA, Behavior: "The log records the baseline command failing with host_capacity at source baseline-head. The reviewed fix changes the implicated accounting; historical diagnosis remains applicable, without claiming execution at this review head."}}
+		verdict.CriteriaEvidence = []gate.CriterionEvidence{{Criterion: "Historical failure is reproduced", Kind: gate.EvidenceAttachment, Reference: "baseline.log sha256=" + read.SHA256, ReceiptIDs: receiptIDs, HeadSHA: read.HeadSHA, TreeSHA: read.TreeSHA, Behavior: "The log records the baseline command failing with host_capacity at source baseline-head. The reviewed fix changes the implicated accounting; historical diagnosis remains applicable, without claiming execution at this review head."}}
 		data, err := json.Marshal(verdict)
 		if err != nil {
 			return AgentTurnResult{}, err
@@ -296,7 +318,7 @@ func (b *attachmentValidatorBackend) RunTurnWithTools(ctx context.Context, req A
 type attachmentValidatorWorkspace struct{ reviewMutationWorkspace }
 
 func (*attachmentValidatorWorkspace) RunReviewCommand(_ context.Context, _ workspace.Info, issue workspace.Issue, command string) (gate.CommandResult, error) {
-	return gate.CommandResult{Command: command, HeadSHA: issue.PullRequestHeadSHA, TreeSHA: "tree"}, nil
+	return gate.CommandResult{ReceiptID: "timing_source", Command: command, HeadSHA: issue.PullRequestHeadSHA, TreeSHA: "tree"}, nil
 }
 
 const validatorHistoricalLog = "source=baseline-head\ngo test -run TestBatchClaim\nphysical host slots=1\nclaim failed: 409 host_capacity\n"
@@ -692,4 +714,402 @@ func TestAntigravityValidatorReadsLargePNGAttachment(t *testing.T) {
 			})
 		}
 	}
+}
+
+type pinnedTreeAttachmentWorkspace struct {
+	attachmentValidatorWorkspace
+	head string
+	tree string
+}
+
+func (w *pinnedTreeAttachmentWorkspace) DiffStat(_ context.Context, _ workspace.Info, _ workspace.Issue) (workspace.DiffStat, error) {
+	return workspace.DiffStat{HeadSHA: w.head, TreeSHA: w.tree}, nil
+}
+
+func (w *pinnedTreeAttachmentWorkspace) RunReviewCommand(_ context.Context, _ workspace.Info, issue workspace.Issue, command string) (gate.CommandResult, error) {
+	return gate.CommandResult{
+		ReceiptID: "timing_pg_focused",
+		Command:   command,
+		HeadSHA:   issue.PullRequestHeadSHA,
+		TreeSHA:   w.tree,
+		ExitCode:  0,
+		Output:    "=== RUN TestPostgresIntegrationSkippedByShort\n--- PASS: TestPostgresIntegrationSkippedByShort (0.12s)\nPASS\n",
+	}, nil
+}
+
+func TestNativeValidatorShortGateLogAttachmentAndMissingCapabilities(t *testing.T) {
+	t.Parallel()
+	const (
+		headSHA   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		staleHead = "cccccccccccccccccccccccccccccccccccccccc"
+		treeSHA   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		staleTree = "dddddddddddddddddddddddddddddddddddddddd"
+		criterion = "Focused PostgreSQL integration test passes"
+	)
+	pgLog := []byte("worker attached focused run notes: TestPostgresIntegrationSkippedByShort\n")
+	digest := sha256.Sum256(pgLog)
+	metadata := attachment.Metadata{
+		ID:          "att_0123456789abcdef0123456789abcdef",
+		ProjectID:   "prj_example",
+		WorkItemID:  "wi_example",
+		CommentID:   "cmt_example",
+		Name:        "pg-integration.log",
+		ContentType: "text/plain",
+		Size:        int64(len(pgLog)),
+		SHA256:      hex.EncodeToString(digest[:]),
+	}
+	evidenceHandler := func(_ context.Context, call AgentToolCall) (AgentToolResult, error) {
+		if call.Name != operatortool.ReadAttachment {
+			return AgentToolResult{}, errors.New("unexpected tool")
+		}
+		data, err := json.Marshal(operatortool.AttachmentContentResult{
+			Metadata:        metadata,
+			ContentBase64:   base64.StdEncoding.EncodeToString(pgLog),
+			ReturnedBytes:   len(pgLog),
+			EOF:             true,
+			MaxContentBytes: operatortool.AttachmentContentBytes,
+		})
+		return AgentToolResult{Success: err == nil, Content: string(data)}, err
+	}
+	fullTools := []AgentTool{
+		{Name: operatortool.ReadAttachment, InputSchema: json.RawMessage(`{"type":"object"}`)},
+		{Name: operatortool.WorkComments, InputSchema: json.RawMessage(`{"type":"object"}`)},
+	}
+
+	for _, tc := range []struct {
+		name            string
+		tree            string
+		mode            string
+		noCommandRunner bool
+		priorCommands   []gate.CommandResult
+		tools           []AgentTool
+		handler         AgentToolHandler
+		wantErrIs       error
+		wantVerdict     string
+		wantReads       int
+		wantCommands    int
+		wantNotVerified []string
+		wantUnavailable bool
+	}{
+		{
+			name:         "focused PostgreSQL test verified with host detent_run_validation and tree-bound attachment read",
+			tree:         treeSHA,
+			mode:         "host_run",
+			tools:        fullTools,
+			handler:      evidenceHandler,
+			wantVerdict:  gate.ValidatorVerdictPass,
+			wantReads:    1,
+			wantCommands: 1,
+		},
+		{
+			name:            "worker-only attachment read receipt without host execution receipt is rejected",
+			tree:            treeSHA,
+			mode:            "worker_only",
+			tools:           fullTools,
+			handler:         evidenceHandler,
+			wantVerdict:     gate.ValidatorVerdictRework,
+			wantReads:       1,
+			wantCommands:    0,
+			wantNotVerified: []string{criterion},
+		},
+		{
+			name:            "worker-only attachment-kind read receipt without host execution receipt is rejected",
+			tree:            treeSHA,
+			mode:            "worker_only_attachment",
+			tools:           fullTools,
+			handler:         evidenceHandler,
+			wantVerdict:     gate.ValidatorVerdictRework,
+			wantReads:       1,
+			wantCommands:    0,
+			wantNotVerified: []string{criterion},
+		},
+		{
+			name:            "attachment-kind read receipt with stale host command receipt is rejected",
+			tree:            treeSHA,
+			mode:            "attachment_kind_with_stale_receipt",
+			priorCommands:   []gate.CommandResult{{ReceiptID: "timing_stale_pg", Command: "go test -run TestPostgresIntegrationSkippedByShort ./...", HeadSHA: staleHead, TreeSHA: treeSHA, ExitCode: 0}},
+			tools:           fullTools,
+			handler:         evidenceHandler,
+			wantVerdict:     gate.ValidatorVerdictRework,
+			wantReads:       1,
+			wantCommands:    0,
+			wantNotVerified: []string{criterion},
+		},
+		{
+			name:            "attachment read receipt with stale host command receipt is rejected",
+			tree:            treeSHA,
+			mode:            "attachment_with_stale_receipt",
+			priorCommands:   []gate.CommandResult{{ReceiptID: "timing_stale_pg", Command: "go test -run TestPostgresIntegrationSkippedByShort ./...", HeadSHA: staleHead, TreeSHA: treeSHA, ExitCode: 0}},
+			tools:           fullTools,
+			handler:         evidenceHandler,
+			wantVerdict:     gate.ValidatorVerdictRework,
+			wantReads:       1,
+			wantCommands:    0,
+			wantNotVerified: []string{criterion},
+		},
+		{
+			name:            "stale host command receipt from older head is rejected",
+			tree:            treeSHA,
+			mode:            "stale_receipt",
+			priorCommands:   []gate.CommandResult{{ReceiptID: "timing_stale_pg", Command: "go test -run TestPostgresIntegrationSkippedByShort ./...", HeadSHA: staleHead, TreeSHA: treeSHA, ExitCode: 0}},
+			tools:           fullTools,
+			handler:         evidenceHandler,
+			wantVerdict:     gate.ValidatorVerdictRework,
+			wantReads:       1,
+			wantCommands:    0,
+			wantNotVerified: []string{criterion},
+		},
+		{
+			name:            "stale host command receipt from older tree is rejected",
+			tree:            treeSHA,
+			mode:            "stale_receipt",
+			priorCommands:   []gate.CommandResult{{ReceiptID: "timing_stale_pg", Command: "go test -run TestPostgresIntegrationSkippedByShort ./...", HeadSHA: headSHA, TreeSHA: staleTree, ExitCode: 0}},
+			tools:           fullTools,
+			handler:         evidenceHandler,
+			wantVerdict:     gate.ValidatorVerdictRework,
+			wantReads:       1,
+			wantCommands:    0,
+			wantNotVerified: []string{criterion},
+		},
+		{
+			name:            "unbound tree refuses read_receipt and stays wait on capability_unavailable",
+			tree:            "",
+			mode:            "host_run",
+			tools:           []AgentTool{{Name: operatortool.ReadAttachment, InputSchema: json.RawMessage(`{"type":"object"}`)}},
+			handler:         evidenceHandler,
+			wantVerdict:     gate.ValidatorVerdictWait,
+			wantReads:       0,
+			wantCommands:    0,
+			wantNotVerified: []string{criterion},
+			wantUnavailable: true,
+		},
+		{
+			name:            "missing host detent_run_validation capability returns ErrValidatorCapabilityUnavailable",
+			tree:            treeSHA,
+			noCommandRunner: true,
+			tools:           fullTools,
+			handler:         evidenceHandler,
+			wantErrIs:       ErrValidatorCapabilityUnavailable,
+		},
+		{
+			name:      "missing read_attachment in tool catalog returns ErrValidatorCapabilityUnavailable",
+			tree:      treeSHA,
+			tools:     []AgentTool{{Name: operatortool.WorkComments, InputSchema: json.RawMessage(`{"type":"object"}`)}},
+			handler:   evidenceHandler,
+			wantErrIs: ErrValidatorCapabilityUnavailable,
+		},
+		{
+			name:      "missing evidence handler returns ErrValidatorCapabilityUnavailable",
+			tree:      treeSHA,
+			wantErrIs: ErrValidatorCapabilityUnavailable,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			backend := &shortGateAttachmentBackend{t: t, criterion: criterion, mode: tc.mode}
+			info := workspace.Info{Path: t.TempDir()}
+			var runWorkspace workspace.Backend
+			if tc.noCommandRunner {
+				runWorkspace = &reviewMutationWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: info}, heads: []string{headSHA}}
+			} else {
+				runWorkspace = &pinnedTreeAttachmentWorkspace{
+					attachmentValidatorWorkspace: attachmentValidatorWorkspace{reviewMutationWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: info}, heads: []string{headSHA}}},
+					head:                         headSHA,
+					tree:                         tc.tree,
+				}
+			}
+			r, err := NewRunner(Dependencies{
+				ProcessSource: emptyProcessSource,
+				Store:         &fakeSessionStore{sessionID: 81},
+				Workflow: config.Workflow{Config: config.Config{
+					Gate: gate.Config{Kind: gate.KindCommand, Run: "go test -short ./...", Validator: gate.ValidatorConfig{Enabled: true, UnverifiedCriteria: gate.UnverifiedCriteriaRework}},
+					Agents: config.Agents{
+						Backends: []config.AgentBackend{{ID: "codex", Kind: "codex", Protocol: "app-server", Command: "codex app-server"}},
+						Routes:   []config.AgentRoute{{Name: "validator", Role: RoleValidator, Backend: "codex", Model: "example-model"}},
+					},
+				}, Prompt: "Review"},
+				Workspace:    runWorkspace,
+				AgentBackend: backend,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := r.validate(t.Context(), ValidatorRequest{
+				retainedReview:  &retainedReviewWorkspace{backend: runWorkspace, info: info},
+				Issue:           connector.Issue{ID: "wi_example", Identifier: "prj_example#2407", Metadata: map[string]string{"hub_project_id": "prj_example"}, Description: "## Acceptance criteria\n- " + criterion},
+				NativeVersion:   &tracker.ChangeVersion{ID: "version_example", ChangeVersionInput: tracker.ChangeVersionInput{Repository: "example-org/example-project", HeadSHA: headSHA, BaseSHA: headSHA}, Policy: policy.Descriptor{Gates: policy.Gates{Validator: true}}},
+				Diff:            &connector.ValidationDiff{Repository: "example-org/example-project", HeadSHA: headSHA, BaseSHA: headSHA, Digest: "digest", Patch: "diff --git a/pg_test.go b/pg_test.go\n"},
+				Commands:        tc.priorCommands,
+				EvidenceTools:   tc.tools,
+				EvidenceHandler: tc.handler,
+			})
+			if tc.wantErrIs != nil {
+				if !errors.Is(err, tc.wantErrIs) || !errors.Is(err, ErrValidatorInfrastructure) {
+					t.Fatalf("validate() error = %v, want %v", err, tc.wantErrIs)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("validate() error = %v", err)
+			}
+			if res.Verdict != tc.wantVerdict {
+				t.Fatalf("Verdict = %q, want %q (not_verified=%+v)", res.Verdict, tc.wantVerdict, res.NotVerified)
+			}
+			if !slices.Equal(res.NotVerified, tc.wantNotVerified) {
+				t.Fatalf("NotVerified = %v, want %v", res.NotVerified, tc.wantNotVerified)
+			}
+			if len(res.AttachmentReads) != tc.wantReads {
+				t.Fatalf("AttachmentReads = %+v, want %d", res.AttachmentReads, tc.wantReads)
+			}
+			if tc.wantReads == 1 && (res.AttachmentReads[0].HeadSHA != headSHA || res.AttachmentReads[0].TreeSHA != treeSHA) {
+				t.Fatalf("AttachmentReads[0] = %+v, want head=%s tree=%s", res.AttachmentReads[0], headSHA, treeSHA)
+			}
+			if len(res.Commands) != tc.wantCommands {
+				t.Fatalf("Commands = %+v, want %d", res.Commands, tc.wantCommands)
+			}
+			if tc.wantCommands == 1 && (res.Commands[0].ReceiptID != "timing_pg_focused" || res.Commands[0].HeadSHA != headSHA || res.Commands[0].TreeSHA != treeSHA) {
+				t.Fatalf("Commands[0] = %+v, want receipt=timing_pg_focused head=%s tree=%s", res.Commands[0], headSHA, treeSHA)
+			}
+			if tc.wantUnavailable && !slices.Equal(res.CapabilityUnavailableCriteria(), []string{criterion}) {
+				t.Fatalf("CapabilityUnavailableCriteria = %v, want [%s]", res.CapabilityUnavailableCriteria(), criterion)
+			}
+		})
+	}
+}
+
+type shortGateAttachmentBackend struct {
+	fakeCodexClient
+	t         *testing.T
+	criterion string
+	mode      string
+}
+
+func (b *shortGateAttachmentBackend) RunTurnWithTools(ctx context.Context, _ AgentTurnRequest, tools []AgentTool, handle AgentToolHandler, update AgentUpdateHandler) (AgentTurnResult, error) {
+	if !slices.ContainsFunc(tools, func(tool AgentTool) bool { return tool.Name == operatortool.ReadAttachment }) {
+		b.t.Fatal("missing read_attachment in validator tool catalog")
+	}
+	if !slices.ContainsFunc(tools, func(tool AgentTool) bool { return tool.Name == "detent_run_validation" }) {
+		b.t.Fatal("missing detent_run_validation in validator tool catalog")
+	}
+	result, err := handle(ctx, AgentToolCall{Name: operatortool.ReadAttachment, Arguments: json.RawMessage(`{"project_id":"prj_example","attachment_id":"att_0123456789abcdef0123456789abcdef","offset":0,"length":32768}`)})
+	if err != nil || !result.Success {
+		b.t.Fatalf("read_attachment failed: err=%v result=%+v", err, result)
+	}
+	var payload validatorAttachmentResult
+	if err := json.Unmarshal([]byte(result.Content), &payload); err != nil {
+		b.t.Fatalf("decode read_attachment result: %v", err)
+	}
+	var verdict string
+	switch b.mode {
+	case "worker_only":
+		if payload.ReadReceipt == nil || payload.ReadReceipt.ReceiptID == "" {
+			b.t.Fatal("worker_only case expected a genuine host attachment read_receipt")
+		}
+		evidence, err := json.Marshal(gate.CriterionEvidence{
+			Criterion:  b.criterion,
+			Kind:       gate.EvidenceReceipt,
+			Reference:  "pg-integration.log",
+			ReceiptIDs: []string{payload.ReadReceipt.ReceiptID},
+			Behavior:   "Relied on worker-only log read receipt without host execution",
+		})
+		if err != nil {
+			return AgentTurnResult{}, err
+		}
+		verdict = fmt.Sprintf(`{"verdict":"pass","score":1,"summary":"Attempted worker-only proof","criteria_evidence":[%s]}`, evidence)
+	case "worker_only_attachment":
+		if payload.ReadReceipt == nil || payload.ReadReceipt.ReceiptID == "" {
+			b.t.Fatal("worker_only_attachment case expected a genuine host attachment read_receipt")
+		}
+		evidence, err := json.Marshal(gate.CriterionEvidence{
+			Criterion:  b.criterion,
+			Kind:       gate.EvidenceAttachment,
+			Reference:  "pg-integration.log",
+			ReceiptIDs: []string{payload.ReadReceipt.ReceiptID},
+			Behavior:   "Claimed candidate execution via worker-only text attachment without host execution",
+		})
+		if err != nil {
+			return AgentTurnResult{}, err
+		}
+		verdict = fmt.Sprintf(`{"verdict":"pass","score":1,"summary":"Attempted worker-only attachment proof","criteria_evidence":[%s]}`, evidence)
+	case "attachment_kind_with_stale_receipt":
+		if payload.ReadReceipt == nil || payload.ReadReceipt.ReceiptID == "" {
+			b.t.Fatal("attachment_kind_with_stale_receipt case expected a genuine host attachment read_receipt")
+		}
+		evidence, err := json.Marshal(gate.CriterionEvidence{
+			Criterion:  b.criterion,
+			Kind:       gate.EvidenceAttachment,
+			Reference:  "pg-integration.log + go test -run TestPostgresIntegrationSkippedByShort ./...",
+			ReceiptIDs: []string{payload.ReadReceipt.ReceiptID, "timing_stale_pg"},
+			Behavior:   "Combined genuine text attachment read receipt with stale host command receipt",
+		})
+		if err != nil {
+			return AgentTurnResult{}, err
+		}
+		verdict = fmt.Sprintf(`{"verdict":"pass","score":1,"summary":"Attempted attachment-kind plus stale command receipt proof","criteria_evidence":[%s]}`, evidence)
+	case "attachment_with_stale_receipt":
+		if payload.ReadReceipt == nil || payload.ReadReceipt.ReceiptID == "" {
+			b.t.Fatal("attachment_with_stale_receipt case expected a genuine host attachment read_receipt")
+		}
+		evidence, err := json.Marshal(gate.CriterionEvidence{
+			Criterion:  b.criterion,
+			Kind:       gate.EvidenceReceipt,
+			Reference:  "pg-integration.log + go test -run TestPostgresIntegrationSkippedByShort ./...",
+			ReceiptIDs: []string{payload.ReadReceipt.ReceiptID, "timing_stale_pg"},
+			Behavior:   "Combined genuine attachment read receipt with stale host command receipt",
+		})
+		if err != nil {
+			return AgentTurnResult{}, err
+		}
+		verdict = fmt.Sprintf(`{"verdict":"pass","score":1,"summary":"Attempted attachment plus stale command receipt proof","criteria_evidence":[%s]}`, evidence)
+	case "stale_receipt":
+		evidence, err := json.Marshal(gate.CriterionEvidence{
+			Criterion:  b.criterion,
+			Kind:       gate.EvidenceReceipt,
+			Reference:  "go test -run TestPostgresIntegrationSkippedByShort ./...",
+			ReceiptIDs: []string{"timing_stale_pg"},
+			Behavior:   "Cited stale receipt from an earlier head or tree",
+		})
+		if err != nil {
+			return AgentTurnResult{}, err
+		}
+		verdict = fmt.Sprintf(`{"verdict":"pass","score":1,"summary":"Attempted stale receipt proof","criteria_evidence":[%s]}`, evidence)
+	default:
+		if payload.ReadReceipt != nil && payload.ReadReceipt.ReceiptID != "" {
+			cmdOut, err := handle(ctx, AgentToolCall{Name: "detent_run_validation", Arguments: json.RawMessage(`{"command":"go test -run TestPostgresIntegrationSkippedByShort ./..."}`)})
+			if err != nil || !cmdOut.Success {
+				b.t.Fatalf("detent_run_validation failed: err=%v result=%+v", err, cmdOut)
+			}
+			var cmdReceipt gate.CommandResult
+			if err := json.Unmarshal([]byte(cmdOut.Content), &cmdReceipt); err != nil {
+				b.t.Fatalf("decode detent_run_validation result: %v", err)
+			}
+			evidence, err := json.Marshal(gate.CriterionEvidence{
+				Criterion:  b.criterion,
+				Kind:       gate.EvidenceReceipt,
+				Reference:  cmdReceipt.Command,
+				ReceiptIDs: []string{cmdReceipt.ReceiptID},
+				Behavior:   "Inspected attached log and executed focused PostgreSQL test on the host via detent_run_validation",
+			})
+			if err != nil {
+				return AgentTurnResult{}, err
+			}
+			verdict = fmt.Sprintf(`{"verdict":"pass","score":1,"summary":"Verified focused PostgreSQL test via host detent_run_validation receipt","criteria_evidence":[%s]}`, evidence)
+		} else {
+			evidence, err := json.Marshal(gate.CriterionEvidence{
+				Criterion:       b.criterion,
+				Kind:            gate.EvidenceNotVerified,
+				UnverifiedClass: gate.CriterionCapabilityUnavailable,
+				Reference:       payload.InspectionError,
+				Behavior:        "Host did not issue a tree-bound read_receipt",
+			})
+			if err != nil {
+				return AgentTurnResult{}, err
+			}
+			verdict = fmt.Sprintf(`{"verdict":"wait","score":0.2,"summary":"Host could not bind attachment read receipt to pinned tree","criteria_evidence":[%s]}`, evidence)
+		}
+	}
+	if err := update(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: verdict}); err != nil {
+		return AgentTurnResult{}, err
+	}
+	return AgentTurnResult{ThreadID: "thread-pg", TurnID: "turn-pg"}, nil
 }

@@ -66,9 +66,10 @@ const (
 )
 
 var (
-	ErrMissingWorkspace        = errors.New("runner workspace backend is required")
-	ErrMissingAgentBackend     = agentselect.ErrMissingAgentBackend
-	ErrValidatorInfrastructure = errors.New("validator infrastructure failure")
+	ErrMissingWorkspace               = errors.New("runner workspace backend is required")
+	ErrMissingAgentBackend            = agentselect.ErrMissingAgentBackend
+	ErrValidatorInfrastructure        = errors.New("validator infrastructure failure")
+	ErrValidatorCapabilityUnavailable = fmt.Errorf("%w: validator capability unavailable", ErrValidatorInfrastructure)
 	// ErrReviewConversationsUnavailable reports that the host could not read
 	// whether the review conversations that refused a landing are resolved.
 	ErrReviewConversationsUnavailable = errors.New("review conversation state unavailable")
@@ -5038,22 +5039,44 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		return gate.ValidatorResult{}, err
 	}
 
+	var reviewTree string
 	var commands *validatorCommands
 	var validationTools []AgentTool
 	var validationHandler AgentToolHandler
 	if req.NativeVersion != nil {
 		commandRunner, ok := runWorkspace.(workspace.ReviewCommandRunner)
 		if !ok {
-			return gate.ValidatorResult{}, fmt.Errorf("%w: native validation requires host command execution", ErrValidatorInfrastructure)
+			return gate.ValidatorResult{}, fmt.Errorf("%w: native validation requires host command execution", ErrValidatorCapabilityUnavailable)
 		}
 		commands = &validatorCommands{run: commandRunner, info: info, issue: workspaceIssue, base: req.Diff.BaseSHA, shell: workflow.Config.Hooks.Shell}
 		validation := req.NativeVersion.Validation
 		if req.retainedReview != nil && req.retainedReview.validation != nil {
 			validation = req.retainedReview.validation
 		}
-		if validation != nil {
-			receipts := append([]gate.CommandResult{*validation}, req.Commands...)
-			commands.reuse(validation.TreeSHA, receipts)
+		if validation != nil && (validation.HeadSHA == "" || validation.HeadSHA == req.NativeVersion.HeadSHA) {
+			reviewTree = strings.TrimSpace(validation.TreeSHA)
+		}
+		if reviewTree == "" {
+			if statProvider, ok := runWorkspace.(interface {
+				DiffStat(context.Context, workspace.Info, workspace.Issue) (workspace.DiffStat, error)
+			}); ok {
+				stat, statErr := statProvider.DiffStat(ctx, info, workspaceIssue)
+				if statErr != nil {
+					return gate.ValidatorResult{}, fmt.Errorf("%w: read validation workspace tree: %w", ErrValidatorInfrastructure, statErr)
+				}
+				if stat.HeadSHA != "" && stat.HeadSHA != req.NativeVersion.HeadSHA {
+					return gate.ValidatorResult{}, fmt.Errorf("%w: validation head mismatch: workspace %s, PR evidence %s", ErrValidatorInfrastructure, stat.HeadSHA, req.NativeVersion.HeadSHA)
+				}
+				reviewTree = strings.TrimSpace(stat.TreeSHA)
+			}
+		}
+		if reviewTree != "" {
+			var receipts []gate.CommandResult
+			if validation != nil {
+				receipts = append(receipts, *validation)
+			}
+			receipts = append(receipts, req.Commands...)
+			commands.reuse(reviewTree, receipts)
 		}
 		validationTools, validationHandler = commands.tools()
 	}
@@ -5080,14 +5103,16 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	if err != nil {
 		return gate.ValidatorResult{}, err
 	}
+	nativeAcceptanceEvidence := req.NativeVersion != nil && !req.implementationReview && (req.Issue.Metadata["hub_project_id"] != "" || len(req.Evidence) > 0 || req.EvidenceContinuation != nil)
 	var attachments *validatorAttachments
 	if req.NativeVersion != nil && req.EvidenceHandler != nil {
-		tree := ""
-		if req.NativeVersion.Validation != nil {
-			tree = req.NativeVersion.Validation.TreeSHA
-		}
-		attachments = &validatorAttachments{continuation: req.EvidenceContinuation, item: req.Issue.ID, head: req.NativeVersion.HeadSHA, tree: tree, handle: req.EvidenceHandler}
+		attachments = &validatorAttachments{continuation: req.EvidenceContinuation, item: req.Issue.ID, head: req.NativeVersion.HeadSHA, tree: reviewTree, handle: req.EvidenceHandler}
 		reads := validatorEvidenceTools(req.EvidenceTools, req.EvidenceContinuation != nil)
+		if nativeAcceptanceEvidence {
+			if missing := missingValidatorEvidenceTools(reads, req.EvidenceContinuation != nil); len(missing) > 0 {
+				return gate.ValidatorResult{}, fmt.Errorf("%w: missing required scoped evidence tools: %s", ErrValidatorCapabilityUnavailable, strings.Join(missing, ", "))
+			}
+		}
 		validationTools = append(validationTools, reads...)
 		commandHandler := validationHandler
 		validationHandler = func(ctx context.Context, call AgentToolCall) (AgentToolResult, error) {
@@ -5096,6 +5121,9 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 			}
 			return commandHandler(ctx, call)
 		}
+	} else if nativeAcceptanceEvidence {
+		missing := missingValidatorEvidenceTools(nil, req.EvidenceContinuation != nil)
+		return gate.ValidatorResult{}, fmt.Errorf("%w: missing required scoped evidence tools: %s", ErrValidatorCapabilityUnavailable, strings.Join(missing, ", "))
 	}
 
 	selectedModel := selection.Model
@@ -5453,12 +5481,8 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	if attachments != nil {
 		validation.AttachmentReads = attachments.evidence()
 	}
-	tree := ""
-	if req.NativeVersion != nil && req.NativeVersion.Validation != nil {
-		tree = req.NativeVersion.Validation.TreeSHA
-	}
 	if !req.implementationReview {
-		gate.NormalizeCriterionEvidence(&validation, contract.AcceptanceCriteria(req.Issue.Description), tree)
+		gate.NormalizeCriterionEvidence(&validation, contract.AcceptanceCriteria(req.Issue.Description), reviewTree)
 		gate.ApplyCriterionPolicy(validator, &validation)
 	}
 	if req.complete != nil {

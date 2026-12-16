@@ -8,20 +8,22 @@ import (
 )
 
 const (
-	UnverifiedCriteriaRework   = "rework"
-	UnverifiedCriteriaDisclose = "pass-with-disclosure"
-	EvidenceReceipt            = "receipt"
-	EvidenceTest               = "test"
-	EvidenceAttachment         = "attachment"
-	EvidenceNotVerified        = "not_verified"
-	CriterionReworkFixable     = "rework_fixable"
-	CriterionUnsatisfiable     = "unsatisfiable"
+	UnverifiedCriteriaRework       = "rework"
+	UnverifiedCriteriaDisclose     = "pass-with-disclosure"
+	EvidenceReceipt                = "receipt"
+	EvidenceTest                   = "test"
+	EvidenceAttachment             = "attachment"
+	EvidenceNotVerified            = "not_verified"
+	CriterionReworkFixable         = "rework_fixable"
+	CriterionUnsatisfiable         = "unsatisfiable"
+	CriterionCapabilityUnavailable = "capability_unavailable"
 )
 
 type AttachmentRead struct {
 	ReceiptID    string `json:"receipt_id"`
 	AttachmentID string `json:"attachment_id"`
 	SHA256       string `json:"sha256"`
+	ContentType  string `json:"content_type,omitempty"`
 	ProjectID    string `json:"project_id"`
 	WorkItemID   string `json:"work_item_id,omitempty"`
 	CommentID    string `json:"comment_id,omitempty"`
@@ -118,6 +120,25 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 		}
 	}
 
+	validAttachment := func(id, expectedTree string) (AttachmentRead, bool) {
+		read, ok := attachments[id]
+		if !ok || read.AttachmentID == "" || read.SHA256 == "" ||
+			read.HeadSHA != result.HeadSHA || read.TreeSHA == "" ||
+			(expectedTree != "" && read.TreeSHA != expectedTree) {
+			return AttachmentRead{}, false
+		}
+		return read, true
+	}
+	validCommand := func(id, expectedTree string) (CommandResult, bool) {
+		cmd, ok := commands[id]
+		if !ok || cmd.Command == "" || cmd.ExitCode != 0 || cmd.InstanceFailure() ||
+			cmd.HeadSHA != result.HeadSHA || cmd.TreeSHA == "" ||
+			(expectedTree != "" && cmd.TreeSHA != expectedTree) {
+			return CommandResult{}, false
+		}
+		return cmd, true
+	}
+
 	resolveEntry := func(raw CriterionEvidence) CriterionEvidence {
 		entry := raw
 		entry.Criterion = strings.TrimSpace(entry.Criterion)
@@ -132,50 +153,68 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 			}
 		}
 
-		if entry.Kind == EvidenceReceipt {
-			for _, id := range entry.ReceiptIDs {
-				if _, isAttachment := attachments[id]; isAttachment {
-					entry.Kind = EvidenceAttachment
+		switch entry.Kind {
+		case EvidenceAttachment:
+			bound := len(entry.ReceiptIDs) > 0 && result.HeadSHA != ""
+			observedAttachment := false
+			observedVisual := false
+			observedCommand := false
+			expectedTree := tree
+			if bound {
+				for _, id := range entry.ReceiptIDs {
+					if read, ok := validAttachment(id, expectedTree); ok {
+						expectedTree = read.TreeSHA
+						observedAttachment = true
+						if read.ContentType == "image/png" || read.ContentType == "image/jpeg" {
+							observedVisual = true
+						}
+						continue
+					}
+					if cmd, ok := validCommand(id, expectedTree); ok {
+						expectedTree = cmd.TreeSHA
+						observedCommand = true
+						continue
+					}
+					bound = false
 					break
 				}
 			}
-		}
-
-		switch entry.Kind {
-		case EvidenceAttachment:
-			bound := false
-			if len(entry.ReceiptIDs) > 0 && result.HeadSHA != "" {
-				for _, id := range entry.ReceiptIDs {
-					if read, ok := attachments[id]; ok && read.AttachmentID != "" && read.SHA256 != "" &&
-						read.HeadSHA == result.HeadSHA && read.TreeSHA != "" && (tree == "" || read.TreeSHA == tree) {
-						entry.HeadSHA = result.HeadSHA
-						entry.TreeSHA = read.TreeSHA
-						bound = true
-						break
-					}
-				}
-			}
-			if !bound {
+			if bound && observedAttachment && (observedVisual || observedCommand) {
+				entry.HeadSHA = result.HeadSHA
+				entry.TreeSHA = expectedTree
+			} else {
 				entry.Kind = EvidenceNotVerified
 				if entry.Behavior == "" {
-					entry.Behavior = "Observed attachment and matching host read receipt required"
+					if bound && observedAttachment && !observedVisual && !observedCommand {
+						entry.Behavior = "Text attachment read receipt alone does not prove candidate execution; matching host command receipt required"
+					} else {
+						entry.Behavior = "Observed attachment and matching host read receipt required"
+					}
 				}
 			}
 		case EvidenceReceipt:
 			bound := len(entry.ReceiptIDs) > 0 && result.HeadSHA != ""
+			observedCommand := false
+			expectedTree := tree
 			if bound {
 				for _, id := range entry.ReceiptIDs {
-					cmd, ok := commands[id]
-					if !ok || cmd.Command == "" || cmd.ExitCode != 0 || cmd.InstanceFailure() ||
-						cmd.HeadSHA != result.HeadSHA || cmd.TreeSHA == "" || (tree != "" && cmd.TreeSHA != tree) {
-						bound = false
-						break
+					if cmd, ok := validCommand(id, expectedTree); ok {
+						expectedTree = cmd.TreeSHA
+						observedCommand = true
+						continue
 					}
-					entry.HeadSHA = cmd.HeadSHA
-					entry.TreeSHA = cmd.TreeSHA
+					if read, ok := validAttachment(id, expectedTree); ok {
+						expectedTree = read.TreeSHA
+						continue
+					}
+					bound = false
+					break
 				}
 			}
-			if !bound {
+			if bound && observedCommand {
+				entry.HeadSHA = result.HeadSHA
+				entry.TreeSHA = expectedTree
+			} else {
 				entry.Kind = EvidenceNotVerified
 				if entry.Behavior == "" {
 					entry.Behavior = "Missing, failed, or mismatched host command receipt"
@@ -190,9 +229,20 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 		}
 
 		if entry.Kind == EvidenceNotVerified {
-			if result.VersionID != "" && strings.ToLower(strings.TrimSpace(entry.UnverifiedClass)) == CriterionUnsatisfiable {
-				entry.UnverifiedClass = CriterionUnsatisfiable
-			} else {
+			switch strings.ToLower(strings.TrimSpace(entry.UnverifiedClass)) {
+			case CriterionUnsatisfiable:
+				if result.VersionID != "" {
+					entry.UnverifiedClass = CriterionUnsatisfiable
+				} else {
+					entry.UnverifiedClass = CriterionReworkFixable
+				}
+			case CriterionCapabilityUnavailable:
+				if result.VersionID != "" {
+					entry.UnverifiedClass = CriterionCapabilityUnavailable
+				} else {
+					entry.UnverifiedClass = CriterionReworkFixable
+				}
+			default:
 				entry.UnverifiedClass = CriterionReworkFixable
 			}
 			if entry.Reference == "" {
@@ -332,13 +382,48 @@ func (result ValidatorResult) UnsatisfiableCriteria() []string {
 	return criteria
 }
 
+func (result ValidatorResult) CapabilityUnavailableCriteria() []string {
+	if len(result.NotVerified) == 0 {
+		return nil
+	}
+	notVerified := make(map[string]struct{}, len(result.NotVerified))
+	for _, criterion := range result.NotVerified {
+		notVerified[criterion] = struct{}{}
+	}
+	seen := make(map[string]struct{})
+	var criteria []string
+	for _, entry := range result.CriteriaEvidence {
+		if entry.Kind == EvidenceNotVerified && entry.UnverifiedClass == CriterionCapabilityUnavailable {
+			if _, ok := notVerified[entry.Criterion]; ok {
+				if _, dup := seen[entry.Criterion]; !dup {
+					seen[entry.Criterion] = struct{}{}
+					criteria = append(criteria, entry.Criterion)
+				}
+			}
+		}
+	}
+	return criteria
+}
+
+func hasOtherUnverifiedCriteria(notVerified, excluded []string) bool {
+	return slices.ContainsFunc(notVerified, func(criterion string) bool {
+		return !slices.Contains(excluded, criterion)
+	})
+}
+
 func ApplyCriterionPolicy(cfg ValidatorConfig, result *ValidatorResult) {
 	unsatisfiable := len(result.UnsatisfiableCriteria()) > 0
-	if unsatisfiable || cfg.UnverifiedCriteria != UnverifiedCriteriaDisclose && len(result.NotVerified) > 0 {
+	capabilityUnavailable := result.CapabilityUnavailableCriteria()
+	hasCapabilityUnavailable := len(capabilityUnavailable) > 0
+	reworkUnverified := cfg.UnverifiedCriteria != UnverifiedCriteriaDisclose && hasOtherUnverifiedCriteria(result.NotVerified, capabilityUnavailable)
+	if unsatisfiable || hasCapabilityUnavailable || cfg.UnverifiedCriteria != UnverifiedCriteriaDisclose && len(result.NotVerified) > 0 {
 		if normalizeValidatorVerdict(result.Verdict) != ValidatorVerdictError {
 			verdict := normalizeValidatorVerdict(result.Verdict)
 			result.Verdict = ValidatorVerdictRework
-			if effective := effectiveValidatorConfig(cfg); unsatisfiable && verdict != ValidatorVerdictRework && !validatorHasBlockedSeverity(effective, result.Findings) && result.Score >= effective.MinScore {
+			effective := effectiveValidatorConfig(cfg)
+			if hasCapabilityUnavailable && !unsatisfiable && !reworkUnverified && verdict != ValidatorVerdictRework && !validatorHasBlockedSeverity(effective, result.Findings) {
+				result.Verdict = ValidatorVerdictWait
+			} else if unsatisfiable && verdict != ValidatorVerdictRework && !validatorHasBlockedSeverity(effective, result.Findings) && result.Score >= effective.MinScore {
 				result.Verdict = ValidatorVerdictWait
 			}
 		}

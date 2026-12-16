@@ -497,6 +497,8 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 		{name: "published passing version hands off to review", lifecycle: "review_wait", change: waiting, states: unfinishedWorkflow, humanReview: &no, reviewed: &no, finalMessage: strings.Replace(unfinishedReport, "in_progress", "complete", 1)},
 		{name: "published version retains audit infrastructure failure", lifecycle: "review_audit", runErr: fmt.Errorf("%w: landing security audit: unavailable", runpkg.ErrValidatorInfrastructure), finalState: runpkg.FinalStateFailed, change: waiting, states: unfinishedWorkflow, humanReview: &no, reviewed: &no, finalMessage: strings.Replace(unfinishedReport, "in_progress", "complete", 1)},
 		{name: "published version retains unparseable validator output", lifecycle: "review_validator", runErr: fmt.Errorf("%w: parse validator result: invalid character", runpkg.ErrValidatorInfrastructure), finalState: runpkg.FinalStateFailed, change: waiting, states: unfinishedWorkflow, sourceState: "Rework", humanReview: &no, reviewed: &no, finalMessage: strings.Replace(unfinishedReport, "in_progress", "complete", 1)},
+		{name: "missing validator capability hands off unchanged source without Rework", runErr: fmt.Errorf("%w: missing required scoped evidence tools: read_attachment", runpkg.ErrValidatorCapabilityUnavailable), finalState: runpkg.FinalStateFailed, change: waiting, states: unfinishedWorkflow, sourceState: "In Progress", humanReview: &no, reviewed: &no, finalMessage: strings.Replace(unfinishedReport, "in_progress", "complete", 1), wantState: "In Progress", wantSameState: true, wantContinue: true, retryDetails: []string{"missing required scoped evidence tools: read_attachment"}},
+		{name: "capability_unavailable validator wait hands off unchanged source without Rework", change: criterionChange(gate.CriterionEvidence{Criterion: "Focused PostgreSQL test passes", Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionCapabilityUnavailable, Reference: "Missing read_attachment"}), states: unfinishedWorkflow, sourceState: "In Progress", humanReview: &no, reviewed: &no, finalMessage: strings.Replace(unfinishedReport, "in_progress", "complete", 1), wantState: "In Progress", wantSameState: true, wantContinue: true, retryDetails: []string{"Acceptance criteria not verified"}},
 		{name: "unretired validator cannot resume review under the same lease", runErr: errors.Join(runpkg.ErrValidatorInfrastructure, runpkg.ErrProviderSessionUnretired), finalState: runpkg.FinalStateFailed, change: waiting, states: unfinishedWorkflow, sourceState: "Rework", humanReview: &no, reviewed: &no, finalMessage: strings.Replace(unfinishedReport, "in_progress", "complete", 1), wantAbandoned: true},
 		{name: "published version retries unparseable validator without completion report", runErr: fmt.Errorf("%w: parse validator result: invalid character", runpkg.ErrValidatorInfrastructure), finalState: runpkg.FinalStateFailed, change: waiting, states: unfinishedWorkflow, sourceState: "Rework", humanReview: &no, wantState: "Rework", wantSameState: true, wantContinue: true},
 		{name: "verified empty Rework hands off retained source to review", lifecycle: "review_wait", change: &runpkg.NativeChange{Changed: true, ChangeID: "change_1", VersionID: "version_1", BaseSHA: strings.Repeat("b", 40), HeadSHA: head, Files: 0}, states: unfinishedWorkflow, sourceState: "Rework", humanReview: &no, reviewed: &no, finalMessage: strings.Replace(unfinishedReport, "in_progress", "complete", 1)},
@@ -1486,6 +1488,15 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 			if test.wantDeferred && test.runErr != nil {
 				if scheduling.releases != 0 || len(attempts.completions) != 0 || len(state.Completed) != 0 {
 					t.Fatal("failed native completion refusal released authority or fabricated completion")
+				}
+				return
+			}
+			if errors.Is(test.runErr, runpkg.ErrValidatorCapabilityUnavailable) {
+				if len(attempts.completions) != 1 || attempts.completions[0].TerminalState != store.WorkAttemptTerminalSuccess || !strings.Contains(attempts.completions[0].StatusMessage, test.runErr.Error()) {
+					t.Fatalf("capability handoff outcome = %#v", attempts.completions)
+				}
+				if len(tick.updates) != 0 || scheduling.releases != 1 {
+					t.Fatalf("capability handoff mutated lane or held claim: updates=%+v releases=%d", tick.updates, scheduling.releases)
 				}
 				return
 			}

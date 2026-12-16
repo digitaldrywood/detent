@@ -554,6 +554,17 @@ func TestReviewState(t *testing.T) {
 		{name: "acceptance wait needs implementation", edit: func(d *tracker.ChangeDetail) {
 			d.Reviews = append(d.Reviews, tracker.ChangeReview{VersionID: "v1", Decision: "commented", Validator: &gate.ValidatorResult{Verdict: "wait"}})
 		}, want: connector.ChangeReview{Current: true, ChangesRequested: true}},
+		{name: "capability unavailable acceptance wait keeps review pending without changes requested", edit: func(d *tracker.ChangeDetail) {
+			d.Reviews = append(d.Reviews, tracker.ChangeReview{VersionID: "v1", Decision: "commented", Validator: &gate.ValidatorResult{
+				Verdict:     gate.ValidatorVerdictWait,
+				NotVerified: []string{"Focused PostgreSQL test passes"},
+				CriteriaEvidence: []gate.CriterionEvidence{{
+					Criterion:       "Focused PostgreSQL test passes",
+					Kind:            gate.EvidenceNotVerified,
+					UnverifiedClass: gate.CriterionCapabilityUnavailable,
+				}},
+			}})
+		}, want: connector.ChangeReview{Current: true}},
 		{name: "unsatisfiable acceptance wait records criteria wait without changes requested", edit: func(d *tracker.ChangeDetail) {
 			d.Reviews = append(d.Reviews, tracker.ChangeReview{VersionID: "v1", Decision: "commented", Validator: &gate.ValidatorResult{
 				Verdict:     gate.ValidatorVerdictWait,
