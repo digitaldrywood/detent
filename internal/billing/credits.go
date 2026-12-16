@@ -282,43 +282,60 @@ func (s *stripeProvider) creditRefundEvent(ctx context.Context, binding Binding,
 	if charge.AmountRefunded == 0 {
 		return CreditPayment{}, nil
 	}
-	var refunds stripeList[struct {
-		ID            string
-		Charge        string
-		PaymentIntent string `json:"payment_intent"`
-		Currency      string
-		Amount        int64
-		Status        string
-	}]
-	if err := s.request(ctx, http.MethodGet, "refunds", "", url.Values{"charge": {chargeID}, "limit": {"100"}}, &refunds); err != nil {
-		return CreditPayment{}, err
-	}
-	if refunds.HasMore {
-		return CreditPayment{}, errors.New("AI credit refund history exceeded its supported count")
-	}
-	seen := make(map[string]struct{}, len(refunds.Data))
+	const maxCreditRefundPages = 20
+	seen := make(map[string]struct{})
 	var succeededTotal, pendingTotal int64
-	for _, refund := range refunds.Data {
-		if !validID(refund.ID, "re_") || refund.Charge != chargeID || (refund.PaymentIntent != "" && refund.PaymentIntent != payment.ID) || refund.Currency != "usd" || refund.Amount <= 0 {
-			return CreditPayment{}, errors.New("AI credit refund binding mismatch")
+	var startingAfter string
+	hasMore := false
+	for range maxCreditRefundPages {
+		params := url.Values{"charge": {chargeID}, "limit": {"100"}}
+		if startingAfter != "" {
+			params.Set("starting_after", startingAfter)
 		}
-		if _, duplicate := seen[refund.ID]; duplicate {
-			return CreditPayment{}, errors.New("AI credit refund duplicate id")
+		var refunds stripeList[struct {
+			ID            string
+			Charge        string
+			PaymentIntent string `json:"payment_intent"`
+			Currency      string
+			Amount        int64
+			Status        string
+		}]
+		if err := s.request(ctx, http.MethodGet, "refunds", "", params, &refunds); err != nil {
+			return CreditPayment{}, err
 		}
-		seen[refund.ID] = struct{}{}
-		switch refund.Status {
-		case "succeeded":
-			if succeededTotal > payment.USDCents-refund.Amount {
-				return CreditPayment{}, errors.New("AI credit refund amount exceeds purchase")
+		for _, refund := range refunds.Data {
+			if !validID(refund.ID, "re_") || refund.Charge != chargeID || (refund.PaymentIntent != "" && refund.PaymentIntent != payment.ID) || refund.Currency != "usd" || refund.Amount <= 0 {
+				return CreditPayment{}, errors.New("AI credit refund binding mismatch")
 			}
-			succeededTotal += refund.Amount
-			payment.Refunds = append(payment.Refunds, CreditRefund{ID: refund.ID, USDCents: refund.Amount})
-		case "pending", "requires_action":
-			if pendingTotal > payment.USDCents-refund.Amount {
-				return CreditPayment{}, errors.New("AI credit refund amount exceeds purchase")
+			if _, duplicate := seen[refund.ID]; duplicate {
+				return CreditPayment{}, errors.New("AI credit refund duplicate id")
 			}
-			pendingTotal += refund.Amount
+			seen[refund.ID] = struct{}{}
+			switch refund.Status {
+			case "succeeded":
+				if succeededTotal > payment.USDCents-refund.Amount {
+					return CreditPayment{}, errors.New("AI credit refund amount exceeds purchase")
+				}
+				succeededTotal += refund.Amount
+				payment.Refunds = append(payment.Refunds, CreditRefund{ID: refund.ID, USDCents: refund.Amount})
+			case "pending", "requires_action":
+				if pendingTotal > payment.USDCents-refund.Amount {
+					return CreditPayment{}, errors.New("AI credit refund amount exceeds purchase")
+				}
+				pendingTotal += refund.Amount
+			}
 		}
+		hasMore = refunds.HasMore
+		if !hasMore {
+			break
+		}
+		if len(refunds.Data) == 0 {
+			return CreditPayment{}, errors.New("AI credit refund evidence is incomplete")
+		}
+		startingAfter = refunds.Data[len(refunds.Data)-1].ID
+	}
+	if hasMore {
+		return CreditPayment{}, errors.New("AI credit refund history exceeded its supported count")
 	}
 	if succeededTotal > payment.USDCents-pendingTotal || succeededTotal+pendingTotal != charge.AmountRefunded {
 		return CreditPayment{}, errors.New("AI credit refund evidence is incomplete")

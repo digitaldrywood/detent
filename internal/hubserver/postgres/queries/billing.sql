@@ -5,8 +5,8 @@ SELECT * FROM ai_credit_accounts WHERE organization_id=$1 AND mode=$2;
 SELECT * FROM ai_credit_accounts WHERE organization_id=$1 AND mode=$2 FOR UPDATE;
 
 -- name: CreateBillingCreditAccount :exec
-INSERT INTO ai_credit_accounts(organization_id,mode,balance_micros,auto_enabled,threshold_cents,price_id,payment_method,failure,debited_micros)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9);
+INSERT INTO ai_credit_accounts(organization_id,mode,balance_micros,auto_enabled,threshold_cents,price_id,payment_method,failure,debited_micros,reversed_micros)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10);
 
 -- name: SetBillingCreditFunding :execrows
 UPDATE ai_credit_accounts SET auto_enabled=$3,threshold_cents=$4,price_id=$5,payment_method=$6,failure=$7 WHERE organization_id=$1 AND mode=$2;
@@ -26,7 +26,7 @@ INSERT INTO ai_credit_reason_references(organization_id,mode,source,binding_id,c
 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13);
 
 -- name: AddBillingCreditBalance :execrows
-UPDATE ai_credit_accounts SET balance_micros=balance_micros+$3,debited_micros=debited_micros+$4 WHERE organization_id=$1 AND mode=$2;
+UPDATE ai_credit_accounts SET balance_micros=balance_micros+$3,debited_micros=debited_micros+$4,reversed_micros=reversed_micros+$5 WHERE organization_id=$1 AND mode=$2;
 
 -- name: BillingCreditTransactions :many
 SELECT t.organization_id,t.id,t.mode,t.source,t.amount_micros,t.included_amount_micros,t.kind,t.actor,t.recorded_at,
@@ -68,14 +68,21 @@ WHERE organization_id=$1 AND purchase_key=$2 AND (session_id='' OR session_id=$3
 UPDATE ai_credit_purchases
 SET state='paid',
     payment_id=$3,
-    balance_after_micros=CASE WHEN state<>'paid' THEN $4 ELSE balance_after_micros END,
-    debited_at_credit_micros=CASE WHEN state<>'paid' THEN $5 ELSE debited_at_credit_micros END
+    credit_transaction_id=CASE WHEN state<>'paid' THEN $4 ELSE credit_transaction_id END,
+    balance_after_micros=CASE WHEN state<>'paid' THEN $5 ELSE balance_after_micros END,
+    debited_at_credit_micros=CASE WHEN state<>'paid' THEN $6 ELSE debited_at_credit_micros END,
+    reversed_at_credit_micros=CASE WHEN state<>'paid' THEN $7 ELSE reversed_at_credit_micros END
 WHERE organization_id=$1 AND purchase_key=$2 AND (state IN ('pending','failed') OR state='paid' AND payment_id=$3);
 
 -- name: AddBillingCreditPurchaseReversed :execrows
 UPDATE ai_credit_purchases
 SET reversed_micros=reversed_micros+$3
 WHERE organization_id=$1 AND purchase_key=$2 AND state='paid' AND reversed_micros+$3<=usd_cents*10000;
+
+-- name: BillingCreditEarlierReversedMicros :one
+SELECT COALESCE(SUM(reversed_micros),0)::bigint
+FROM ai_credit_purchases
+WHERE organization_id=$1 AND mode=$2 AND reversed_micros>0 AND credit_transaction_id IS NOT NULL AND credit_transaction_id<$3;
 
 -- name: MarkBillingCreditPurchaseFailed :execrows
 UPDATE ai_credit_purchases SET state='failed'

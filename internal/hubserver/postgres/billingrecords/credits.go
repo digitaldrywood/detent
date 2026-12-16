@@ -83,14 +83,18 @@ func PostBillingCredit(ctx context.Context, tx pgcore.Transaction, row billingst
 		}
 		balanceDelta += row.IncludedAmountMicros
 	}
-	var debitDelta int64
-	if balanceDelta < 0 && !strings.HasPrefix(row.Source, "refund:") {
+	var debitDelta, reversedDelta int64
+	if balanceDelta < 0 {
 		if balanceDelta == math.MinInt64 {
 			return false, billingstore.ErrInvalidAmount
 		}
-		debitDelta = -balanceDelta
+		if strings.HasPrefix(row.Source, "refund:") {
+			reversedDelta = -balanceDelta
+		} else {
+			debitDelta = -balanceDelta
+		}
 	}
-	n, err := tx.Queries.AddBillingCreditBalance(ctx, pgquery.AddBillingCreditBalanceParams{OrganizationID: tx.Organization, Mode: row.Mode, BalanceMicros: balanceDelta, DebitedMicros: debitDelta})
+	n, err := tx.Queries.AddBillingCreditBalance(ctx, pgquery.AddBillingCreditBalanceParams{OrganizationID: tx.Organization, Mode: row.Mode, BalanceMicros: balanceDelta, DebitedMicros: debitDelta, ReversedMicros: reversedDelta})
 	if err := pgcore.Affected(ctx, n, err); err != nil {
 		return false, err
 	}

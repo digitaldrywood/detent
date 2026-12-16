@@ -20,6 +20,10 @@ func BillingCreditPurchase(ctx context.Context, tx pgcore.Transaction, key strin
 	if row.SessionExpiresAt != nil {
 		result.Session.ExpiresAt = *row.SessionExpiresAt
 	}
+	if row.CreditTransactionID.Valid {
+		v := row.CreditTransactionID.Int64
+		result.CreditTransactionID = &v
+	}
 	if row.BalanceAfterMicros.Valid {
 		v := row.BalanceAfterMicros.Int64
 		result.BalanceAfterMicros = &v
@@ -28,7 +32,20 @@ func BillingCreditPurchase(ctx context.Context, tx pgcore.Transaction, key strin
 		v := row.DebitedAtCreditMicros.Int64
 		result.DebitedAtCreditMicros = &v
 	}
+	if row.ReversedAtCreditMicros.Valid {
+		v := row.ReversedAtCreditMicros.Int64
+		result.ReversedAtCreditMicros = &v
+	}
 	return result, pgcore.MapError(ctx, err)
+}
+
+func BillingCreditEarlierReversedMicros(ctx context.Context, tx pgcore.Transaction, mode string, creditTransactionID int64) (int64, error) {
+	total, err := tx.Queries.BillingCreditEarlierReversedMicros(ctx, pgquery.BillingCreditEarlierReversedMicrosParams{
+		OrganizationID:      tx.Organization,
+		Mode:                mode,
+		CreditTransactionID: pgtype.Int8{Int64: creditTransactionID, Valid: true},
+	})
+	return total, pgcore.MapError(ctx, err)
 }
 
 func BillingPendingCreditPurchase(ctx context.Context, tx pgcore.Transaction, mode string, automatic bool) (billingstore.CreditPurchase, error) {
@@ -81,16 +98,18 @@ func SetBillingCreditPurchaseSession(ctx context.Context, tx pgcore.Transaction,
 	return billing.Session{}, corestore.ErrRevisionConflict
 }
 
-func MarkBillingCreditPurchasePaid(ctx context.Context, tx pgcore.Transaction, key, paymentID string, balanceAfterMicros, debitedAtCreditMicros int64) error {
-	if debitedAtCreditMicros < 0 {
+func MarkBillingCreditPurchasePaid(ctx context.Context, tx pgcore.Transaction, key, paymentID string, creditTransactionID, balanceAfterMicros, debitedAtCreditMicros, reversedAtCreditMicros int64) error {
+	if debitedAtCreditMicros < 0 || reversedAtCreditMicros < 0 {
 		return billingstore.ErrInvalidAmount
 	}
 	n, err := tx.Queries.MarkBillingCreditPurchasePaid(ctx, pgquery.MarkBillingCreditPurchasePaidParams{
-		OrganizationID:        tx.Organization,
-		PurchaseKey:           key,
-		PaymentID:             paymentID,
-		BalanceAfterMicros:    pgtype.Int8{Int64: balanceAfterMicros, Valid: true},
-		DebitedAtCreditMicros: pgtype.Int8{Int64: debitedAtCreditMicros, Valid: true},
+		OrganizationID:         tx.Organization,
+		PurchaseKey:            key,
+		PaymentID:              paymentID,
+		CreditTransactionID:    pgtype.Int8{Int64: creditTransactionID, Valid: true},
+		BalanceAfterMicros:     pgtype.Int8{Int64: balanceAfterMicros, Valid: true},
+		DebitedAtCreditMicros:  pgtype.Int8{Int64: debitedAtCreditMicros, Valid: true},
+		ReversedAtCreditMicros: pgtype.Int8{Int64: reversedAtCreditMicros, Valid: true},
 	})
 	if err != nil {
 		return pgcore.MapError(ctx, err)

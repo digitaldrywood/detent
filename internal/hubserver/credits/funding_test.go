@@ -3,6 +3,7 @@ package credits
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -58,10 +59,11 @@ func TestAICreditAutoFundFailureDoesNotRegressWebhookPayment(t *testing.T) {
 func TestAICreditRefundReversal(t *testing.T) {
 	t.Parallel()
 	type refundStep struct {
-		eventID          string
-		eventKind        string
-		payment          billing.CreditPayment
-		seedExtraPackKey string
+		eventID           string
+		eventKind         string
+		payment           billing.CreditPayment
+		spendBeforeMicros int64
+		seedExtraPackKey  string
 	}
 	for _, test := range []struct {
 		name            string
@@ -349,6 +351,70 @@ func TestAICreditRefundReversal(t *testing.T) {
 			wantRowCount:    4,
 			wantLedgerDelta: -10000000,
 		},
+		{
+			name:          "earlier pack reversal then spend then replenish leaves later pack zero unspent and preserves newest pack",
+			seedPaidFirst: true,
+			steps: []refundStep{
+				{
+					seedExtraPackKey: "pack_key_2",
+					eventID:          "evt_refund_pack_a",
+					eventKind:        "charge.refunded",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_pack_a_full", USDCents: 500}},
+					},
+				},
+				{
+					spendBeforeMicros: 5000000,
+					seedExtraPackKey:  "pack_key_3",
+					eventID:           "evt_refund_pack_b",
+					eventKind:         "charge.refunded",
+					payment: billing.CreditPayment{
+						Key: "pack_key_2", ID: "pi_pack_key_2", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_pack_b_full", USDCents: 500}},
+					},
+				},
+			},
+			wantBalance:     5000000,
+			wantRowCount:    6,
+			wantLedgerDelta: -5000000,
+		},
+		{
+			name:          "partial earlier reversal before and after second pack preserves third pack after partial spend",
+			seedPaidFirst: true,
+			steps: []refundStep{
+				{
+					eventID:   "evt_pack_a_part1",
+					eventKind: "refund.updated",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_a_p1", USDCents: 200}},
+					},
+				},
+				{
+					seedExtraPackKey: "pack_key_2",
+					eventID:          "evt_pack_a_part2",
+					eventKind:        "charge.refunded",
+					payment: billing.CreditPayment{
+						Key: "pack_key", ID: "pi_pack", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_a_p1", USDCents: 200}, {ID: "re_a_p2", USDCents: 300}},
+					},
+				},
+				{
+					spendBeforeMicros: 2000000,
+					seedExtraPackKey:  "pack_key_3",
+					eventID:           "evt_pack_b_after_partial",
+					eventKind:         "charge.refunded",
+					payment: billing.CreditPayment{
+						Key: "pack_key_2", ID: "pi_pack_key_2", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						Refunds: []billing.CreditRefund{{ID: "re_b_after_partial", USDCents: 500}},
+					},
+				},
+			},
+			wantBalance:     5000000,
+			wantRowCount:    7,
+			wantLedgerDelta: -8000000,
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -405,7 +471,22 @@ func TestAICreditRefundReversal(t *testing.T) {
 				}
 			}
 
-			for _, step := range test.steps {
+			for i, step := range test.steps {
+				if step.spendBeforeMicros > 0 {
+					if err := orgA.write(t.Context(), func(w tenantstore.Writer) error {
+						_, err := w.PostBillingCredit(t.Context(), billingstore.CreditTransaction{
+							OrganizationID: orgA.deps.Organization,
+							Mode:           billing.ModeTest,
+							Source:         fmt.Sprintf("usage:step_%d", i),
+							AmountMicros:   -step.spendBeforeMicros,
+							Kind:           "usage",
+							RecordedAt:     orgA.deps.Now().UTC(),
+						})
+						return err
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if step.seedExtraPackKey != "" {
 					seedPurchase(orgA, pA, step.seedExtraPackKey, "pi_"+step.seedExtraPackKey, "evt_paid_"+step.seedExtraPackKey, true)
 				}
