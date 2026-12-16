@@ -2728,6 +2728,7 @@ type fakeWorkspaceBackend struct {
 	beforeRun      bool
 	afterRun       bool
 	afterRunErr    error
+	diffMu         sync.Mutex
 	diffed         bool
 	diffCalls      int
 	createIssue    workspace.Issue
@@ -2830,6 +2831,8 @@ func (b *fakeWorkspaceBackend) AfterRun(ctx context.Context, _ workspace.Info, _
 }
 
 func (b *fakeWorkspaceBackend) DiffStat(context.Context, workspace.Info, workspace.Issue) (workspace.DiffStat, error) {
+	b.diffMu.Lock()
+	defer b.diffMu.Unlock()
 	b.diffed = true
 	if b.diffErr != nil {
 		return workspace.DiffStat{}, b.diffErr

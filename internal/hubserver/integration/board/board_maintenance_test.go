@@ -40,10 +40,15 @@ func TestBoardMaintenanceFeatureDrainsDirtyItemsInBoundedBatches(t *testing.T) {
 	h := hubfixture.OpenDeps(t, hubfixture.Config{
 		RunDetails: hubmaintenance.LimitDetails(details),
 		Clock:      func() time.Time { return now },
-	}, hubdeps.Deps{RunMaintenance: func(ctx context.Context, _ *hubmaintenance.Scheduler, _ func(error)) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}})
+	}, hubdeps.Deps{
+		RunMaintenance: func(ctx context.Context, _ *hubmaintenance.Scheduler, _ func(error)) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+		NewMaintenanceTimer: func(time.Duration) hubdeps.Timer {
+			return hubdeps.Timer{Stop: func() {}}
+		},
+	})
 	repository := h.Repository
 	counts := map[tracker.OrganizationID]int{hubfixture.Primary: batch + 8, hubfixture.Secondary: 3}
 	features := map[tracker.OrganizationID]hubmaintenance.Feature{}

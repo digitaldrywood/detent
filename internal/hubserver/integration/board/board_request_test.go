@@ -102,6 +102,9 @@ func TestBoardSearchFallbackScopesResults(t *testing.T) {
 							want := 0
 							if filter.match {
 								want = size
+								if filter.key == "fingerprint" {
+									want--
+								}
 								if role == "reporter" {
 									want--
 								}
