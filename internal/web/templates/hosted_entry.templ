@@ -2,7 +2,6 @@ package templates
 
 import (
 	"net/url"
-	"slices"
 	"strconv"
 )
 
@@ -181,7 +180,7 @@ templ hostedOAuthConsent(data HostedPageData) {
 							</label>
 							<div class="entry-projects">
 								for _, project := range data.Projects {
-									<label><input type="checkbox" name="project" value={ project.ID } checked?={ slices.Contains(data.OAuthRunnerProjects, project.ID) }/> { project.Name }</label>
+									<label><input type="checkbox" name="project" value={ project.ID } checked?={ data.OAuthRunnerProjects[project.ID] }/> { project.Name }</label>
 								}
 							</div>
 						</div>

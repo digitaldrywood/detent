@@ -450,6 +450,8 @@ func (s *Service) renderOAuthConsent(c echo.Context, r oauthRequest, session acc
 	if retry == nil && c.QueryParam("error") == "projects" {
 		retry = &oauthConsentRetry{organization: selected, projectError: true}
 	}
+	var retryProjects []string
+	var projectError bool
 	if retry != nil {
 		status = http.StatusBadRequest
 		selected = retry.organization
@@ -457,11 +459,16 @@ func (s *Service) renderOAuthConsent(c echo.Context, r oauthRequest, session acc
 			data.OAuthRunnerName = *retry.name
 		}
 		data.OAuthRunnerScope = retry.scope
-		data.OAuthRunnerProjects = retry.projects
+		projectError = retry.projectError
+		if len(retry.projects) > oauthRunnerProjectLimit {
+			projectError = true
+		} else {
+			retryProjects = retry.projects
+		}
 		if validOAuthRunnerIsolationTier(retry.isolationTier) {
 			data.OAuthRunnerIsolationTier = retry.isolationTier
 		}
-		if !retry.projectError {
+		if !projectError {
 			data.OAuthRunnerNameError = "Enter a name of 1 to 200 bytes without control characters."
 		}
 	}
@@ -481,9 +488,26 @@ func (s *Service) renderOAuthConsent(c echo.Context, r oauthRequest, session acc
 		}
 	}
 	if retry != nil {
-		data.OAuthScopeRetry = retry.projectError || slices.ContainsFunc(retry.projects, func(id string) bool {
-			return !slices.ContainsFunc(data.Projects, func(project templates.HostedProjectChoice) bool { return project.ID == id })
-		})
+		if len(retryProjects) > 0 {
+			selectedProjects := make(map[string]bool, len(retryProjects))
+			for _, id := range retryProjects {
+				selectedProjects[id] = true
+			}
+			data.OAuthRunnerProjects = selectedProjects
+			if !projectError {
+				visible := make(map[string]struct{}, len(data.Projects))
+				for _, project := range data.Projects {
+					visible[project.ID] = struct{}{}
+				}
+				for id := range selectedProjects {
+					if _, ok := visible[id]; !ok {
+						projectError = true
+						break
+					}
+				}
+			}
+		}
+		data.OAuthScopeRetry = projectError
 		if data.OAuthScopeRetry {
 			data.Error = "Choose project access again. Select all projects with none checked, or select and check 1 to 100 projects."
 		}
@@ -633,7 +657,11 @@ func (s *Service) approveOAuthConsent(c echo.Context, r oauthRequest, session ac
 		} else if r.RunnerIsolationTier != "" {
 			return s.oauthConsentError(c, http.StatusBadRequest)
 		}
-		retry := oauthConsentRetry{organization: org.ID, scope: scope, projects: form["project"], isolationTier: runnerIsolationTier}
+		retryProjects := form["project"]
+		if len(retryProjects) > oauthRunnerProjectLimit {
+			retryProjects = nil
+		}
+		retry := oauthConsentRetry{organization: org.ID, scope: scope, projects: retryProjects, isolationTier: runnerIsolationTier}
 		if r.RunnerNameEdit && form.Has("runner_name") {
 			raw := form.Get("runner_name")
 			name, valid := runnerauth.NormalizeDisplayName(raw)
