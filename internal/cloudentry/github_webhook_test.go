@@ -1371,7 +1371,7 @@ func (stubDeferredWebhookStore) MarkDeferredDelivered(context.Context, int64, st
 func (stubDeferredWebhookStore) CompleteUnresolved(context.Context, string, int64, int64) (bool, error) {
 	return true, nil
 }
-func (stubDeferredWebhookStore) PruneDeferred(context.Context, time.Time, int) (int64, error) {
+func (stubDeferredWebhookStore) PruneDeferred(context.Context, int) (int64, error) {
 	return 0, nil
 }
 

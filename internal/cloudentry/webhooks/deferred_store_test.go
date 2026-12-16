@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 )
 
 type memoryDeferredStore struct {
@@ -18,6 +17,7 @@ type memoryDeferredStore struct {
 	recordErr        error
 	markErr          error
 	onMarkUnresolved func(ctx context.Context, orgID string) error
+	onMaxDeferredSeq func(ctx context.Context) error
 	onRecordDeferred func(ctx context.Context, delivery DeferredDelivery) error
 }
 
@@ -100,7 +100,15 @@ func (s *memoryDeferredStore) DeleteUnresolved(_ context.Context, orgID string) 
 	return nil
 }
 
-func (s *memoryDeferredStore) MaxDeferredSeq(context.Context) (int64, error) {
+func (s *memoryDeferredStore) MaxDeferredSeq(ctx context.Context) (int64, error) {
+	s.mu.Lock()
+	hook := s.onMaxDeferredSeq
+	s.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return 0, err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.deliveries) == 0 {
@@ -192,23 +200,22 @@ func (s *memoryDeferredStore) CompleteUnresolved(_ context.Context, orgID string
 	return false, nil
 }
 
-func (s *memoryDeferredStore) PruneDeferred(_ context.Context, cutoff time.Time, limit int) (int64, error) {
+func (s *memoryDeferredStore) PruneDeferred(_ context.Context, limit int) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var deleted int64
 	kept := s.deliveries[:0]
 	for _, delivery := range s.deliveries {
-		expired := !cutoff.IsZero() && delivery.ReceivedAt.Before(cutoff)
 		needed := false
-		if !expired {
-			for _, item := range s.unresolved {
-				if item.SinceSeq < delivery.Seq {
+		for _, item := range s.unresolved {
+			if item.SinceSeq < delivery.Seq {
+				if _, already := s.delivered[delivery.Seq][item.OrganizationID]; !already {
 					needed = true
 					break
 				}
 			}
 		}
-		if (!needed || expired) && deleted < int64(limit) {
+		if !needed && deleted < int64(limit) {
 			delete(s.delivered, delivery.Seq)
 			deleted++
 			continue

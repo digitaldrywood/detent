@@ -255,7 +255,7 @@ WHERE organization_id = $1`, orgID, advanceSinceSeq, r.now().UTC()); err != nil 
 	return resolved, err
 }
 
-func (r *Repository) PruneGitHubWebhookDeferredDeliveries(ctx context.Context, cutoff time.Time, limit int) ([]string, error) {
+func (r *Repository) PruneGitHubWebhookDeferredDeliveries(ctx context.Context, limit int) ([]string, error) {
 	if limit <= 0 {
 		return nil, ErrInvalid
 	}
@@ -271,22 +271,26 @@ WHERE NOT EXISTS (
 )`); err != nil {
 			return err
 		}
-		useCutoff := !cutoff.IsZero()
 		rows, err := tx.Query(ctx, `
 DELETE FROM platform.github_webhook_deferred_deliveries
 WHERE seq IN (
 	SELECT d.seq
 	FROM platform.github_webhook_deferred_deliveries d
-	WHERE ($1 AND d.received_at < $2)
-	   OR NOT EXISTS (
+	WHERE NOT EXISTS (
 		SELECT 1
 		FROM platform.github_webhook_unresolved_orgs u
 		WHERE u.since_seq < d.seq
+		  AND NOT EXISTS (
+			SELECT 1
+			FROM platform.github_webhook_deferred_delivered dd
+			WHERE dd.delivery_seq = d.seq
+			  AND dd.organization_id = u.organization_id
+		  )
 	)
 	ORDER BY d.seq
-	LIMIT $3
+	LIMIT $1
 )
-RETURNING payload_object_key`, useCutoff, cutoff.UTC(), limit)
+RETURNING payload_object_key`, limit)
 		if err != nil {
 			return err
 		}

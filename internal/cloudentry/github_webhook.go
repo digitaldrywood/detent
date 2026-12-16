@@ -163,8 +163,8 @@ func (s platformDeferredWebhookStore) CompleteUnresolved(ctx context.Context, or
 	return s.repo.CompleteGitHubWebhookUnresolvedOrg(ctx, orgID, expectedEventSeq, advanceSinceSeq)
 }
 
-func (s platformDeferredWebhookStore) PruneDeferred(ctx context.Context, cutoff time.Time, limit int) (int64, error) {
-	keys, err := s.repo.PruneGitHubWebhookDeferredDeliveries(ctx, cutoff, limit)
+func (s platformDeferredWebhookStore) PruneDeferred(ctx context.Context, limit int) (int64, error) {
+	keys, err := s.repo.PruneGitHubWebhookDeferredDeliveries(ctx, limit)
 	if err != nil {
 		return 0, err
 	}

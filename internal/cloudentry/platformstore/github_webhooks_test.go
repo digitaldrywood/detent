@@ -134,7 +134,7 @@ func TestGitHubWebhookDeferredDeliveriesLifecycle(t *testing.T) {
 		t.Fatalf("alphaAfterAdvance = %+v found=%v err=%v, want since_seq=%d", alphaAfterAdvance, found, err, seq1)
 	}
 
-	prunedKeys, err := r.PruneGitHubWebhookDeferredDeliveries(ctx, time.Time{}, 10)
+	prunedKeys, err := r.PruneGitHubWebhookDeferredDeliveries(ctx, 10)
 	if err != nil || len(prunedKeys) != 1 || prunedKeys[0] != "platform/github-webhooks/deferred/del-1.json" {
 		t.Fatalf("PruneGitHubWebhookDeferredDeliveries() = %v, %v; want del-1 key", prunedKeys, err)
 	}
@@ -142,9 +142,9 @@ func TestGitHubWebhookDeferredDeliveriesLifecycle(t *testing.T) {
 		t.Fatalf("GetGitHubWebhookUnresolvedOrg(disabled) = found=%v err=%v, want deleted by prune", foundDisabled, err)
 	}
 
-	prunedByTTL, err := r.PruneGitHubWebhookDeferredDeliveries(ctx, t0.Add(2*time.Minute), 10)
-	if err != nil || len(prunedByTTL) != 1 || prunedByTTL[0] != "platform/github-webhooks/deferred/del-2.json" {
-		t.Fatalf("PruneGitHubWebhookDeferredDeliveries(ttl) = %v, %v; want del-2 key", prunedByTTL, err)
+	prunedWhileNeeded, err := r.PruneGitHubWebhookDeferredDeliveries(ctx, 10)
+	if err != nil || len(prunedWhileNeeded) != 0 {
+		t.Fatalf("PruneGitHubWebhookDeferredDeliveries(needed) = %v, %v; want empty while alpha and gamma remain unresolved", prunedWhileNeeded, err)
 	}
 
 	if err := r.DeleteGitHubWebhookUnresolvedOrg(ctx, "org_gamma"); err != nil {
@@ -157,5 +157,10 @@ func TestGitHubWebhookDeferredDeliveriesLifecycle(t *testing.T) {
 	resolved, err = r.CompleteGitHubWebhookUnresolvedOrg(ctx, "org_alpha", alphaBumped.EventSeq, seq2)
 	if err != nil || !resolved {
 		t.Fatalf("CompleteGitHubWebhookUnresolvedOrg(alpha final) = %v, %v; want true", resolved, err)
+	}
+
+	prunedAfterResolve, err := r.PruneGitHubWebhookDeferredDeliveries(ctx, 10)
+	if err != nil || len(prunedAfterResolve) != 1 || prunedAfterResolve[0] != "platform/github-webhooks/deferred/del-2.json" {
+		t.Fatalf("PruneGitHubWebhookDeferredDeliveries(after resolve) = %v, %v; want del-2 key", prunedAfterResolve, err)
 	}
 }
