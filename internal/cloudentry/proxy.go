@@ -496,7 +496,10 @@ func (s *Service) proxy(c echo.Context) error {
 				}
 			}
 			if request.Method != http.MethodGet && request.Method != http.MethodHead && response.StatusCode < http.StatusBadRequest {
-				if err := s.refreshGitHubRoutes(c.Request().Context(), organization); err != nil {
+				refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request().Context()), githubRouteRefreshTimeout)
+				err := s.refreshGitHubRoutes(refreshCtx, organization)
+				cancel()
+				if err != nil {
 					return err
 				}
 			}

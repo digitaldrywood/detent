@@ -169,10 +169,14 @@ func (s *Service) Webhook(c echo.Context) error {
 	repository := strings.ToLower(metadata.Repository.FullName)
 	s.githubRoutes.mu.Lock()
 	ids := make([]string, 0, len(s.githubRoutes.byRepository[repository]))
+	targetUnavailable := false
 	for id := range s.githubRoutes.byRepository[repository] {
 		ids = append(ids, id)
+		if s.githubRoutes.unavailable[id] {
+			targetUnavailable = true
+		}
 	}
-	unavailable := s.githubRoutes.discoveryPending || len(s.githubRoutes.unavailable) != 0
+	unavailable := s.githubRoutes.discoveryPending || targetUnavailable || (len(ids) == 0 && len(s.githubRoutes.unavailable) != 0)
 	s.githubRoutes.mu.Unlock()
 	if unavailable {
 		return fail(http.StatusServiceUnavailable, "tenant_unavailable", "GitHub repository routing is temporarily unavailable")

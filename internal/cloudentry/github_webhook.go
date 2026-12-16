@@ -9,6 +9,7 @@ const (
 	githubRouteDiscoveryPageSize        = 16
 	githubRouteDiscoveryRetryInitial    = time.Second
 	githubRouteDiscoveryRetryMaxBackoff = 30 * time.Second
+	githubRouteRefreshTimeout           = 15 * time.Second
 )
 
 func (s *Service) waitGitHubRouteDiscoveryRetry(ctx context.Context, delay time.Duration) error {

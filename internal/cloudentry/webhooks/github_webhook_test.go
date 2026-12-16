@@ -49,20 +49,18 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 	}
 
 	for _, test := range []struct {
-		name          string
-		loaded        bool
-		pendingStatus int
+		name             string
+		loaded           bool
+		pendingAlphaCode int
 	}{
-		{name: "blocked first load refuses webhook", pendingStatus: http.StatusServiceUnavailable},
-		{name: "blocked refresh serves previous routes", loaded: true, pendingStatus: http.StatusAccepted},
+		{name: "blocked first load isolates healthy tenant and refuses unmapped repo", pendingAlphaCode: http.StatusServiceUnavailable},
+		{name: "blocked refresh serves previous routes for both tenants", loaded: true, pendingAlphaCode: http.StatusAccepted},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			secret := []byte("example-webhook-secret")
 			blockedCall := int64(1)
-			pendingDeliveries := int64(0)
 			if test.loaded {
 				blockedCall++
-				pendingDeliveries++
 			}
 			blocked := make(chan struct{})
 			release := make(chan struct{})
@@ -72,14 +70,14 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 				releaseOnce.Do(func() { close(release) })
 				workers.Wait()
 			}()
-			var alphaCalls, betaCalls, deliveries atomic.Int64
+			var alphaCalls, betaCalls, alphaDeliveries, betaDeliveries atomic.Int64
 			transport := func(organization tenant.Organization) (http.RoundTripper, error) {
 				return roundTripper(func(request *http.Request) (*http.Response, error) {
-					status, raw := http.StatusOK, `["example-org/beta"]`
+					status, raw := http.StatusOK, `["example-org/beta","example-org/shared"]`
 					switch request.URL.Path {
 					case "/internal/v1/github/repositories":
 						if organization.ID == "org_alpha" {
-							raw = `["example-org/alpha-new"]`
+							raw = `["example-org/alpha-new","example-org/shared"]`
 							count := alphaCalls.Add(1)
 							switch count {
 							case blockedCall:
@@ -89,9 +87,9 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 								case <-request.Context().Done():
 									return nil, request.Context().Err()
 								}
-								raw = `["example-org/alpha-old"]`
+								raw = `["example-org/alpha-old","example-org/shared"]`
 							case 1:
-								raw = `["example-org/alpha-old"]`
+								raw = `["example-org/alpha-old","example-org/shared"]`
 							case blockedCall + 2:
 								status = http.StatusServiceUnavailable
 							case blockedCall + 3:
@@ -103,10 +101,17 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 							betaCalls.Add(1)
 						}
 					case "/internal/v1/github/webhook":
-						if organization.ID != "org_beta" || request.URL.Query().Get("delivery_id") != "example-delivery" {
+						if request.URL.Query().Get("delivery_id") != "example-delivery" {
 							t.Errorf("webhook target=%s query=%s", organization.ID, request.URL.RawQuery)
 						}
-						deliveries.Add(1)
+						switch organization.ID {
+						case "org_alpha":
+							alphaDeliveries.Add(1)
+						case "org_beta":
+							betaDeliveries.Add(1)
+						default:
+							t.Errorf("unexpected webhook target=%s", organization.ID)
+						}
 						status, raw = http.StatusAccepted, `{"duplicate":false}`
 					default:
 						return nil, errors.New("unexpected tenant request")
@@ -131,9 +136,9 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			webhook := func() *httptest.ResponseRecorder {
+			webhook := func(repo string) *httptest.ResponseRecorder {
 				t.Helper()
-				payload := `{"repository":{"full_name":"example-org/beta"}}`
+				payload := `{"repository":{"full_name":"` + repo + `"}}`
 				mac := hmac.New(sha256.New, secret)
 				_, _ = mac.Write([]byte(payload))
 				request := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/github", strings.NewReader(payload)).WithContext(t.Context())
@@ -173,12 +178,19 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 			if betaCalls.Load() != 2 {
 				t.Fatalf("other tenant refresh calls=%d", betaCalls.Load())
 			}
-			if response := webhook(); response.Code != test.pendingStatus || deliveries.Load() != pendingDeliveries || !test.loaded && !strings.Contains(response.Body.String(), `"code":"tenant_unavailable"`) {
-				t.Fatalf("pending routing status=%d deliveries=%d body=%s", response.Code, deliveries.Load(), response.Body.String())
+			if response := webhook("example-org/beta"); response.Code != http.StatusAccepted || betaDeliveries.Load() != 1 {
+				t.Fatalf("healthy tenant pending routing status=%d betaDeliveries=%d body=%s", response.Code, betaDeliveries.Load(), response.Body.String())
+			}
+			expectedAlphaDeliveries := int64(0)
+			if test.loaded {
+				expectedAlphaDeliveries = 1
+			}
+			if response := webhook("example-org/alpha-old"); response.Code != test.pendingAlphaCode || alphaDeliveries.Load() != expectedAlphaDeliveries || !test.loaded && !strings.Contains(response.Body.String(), `"code":"tenant_unavailable"`) {
+				t.Fatalf("alpha pending routing status=%d alphaDeliveries=%d body=%s", response.Code, alphaDeliveries.Load(), response.Body.String())
 			}
 			if test.loaded {
 				service.githubRoutes.mu.Lock()
-				priorAvailable := slices.Equal(service.githubRoutes.byOrganization[alpha.ID], []string{"example-org/alpha-old"}) && !service.githubRoutes.unavailable[alpha.ID]
+				priorAvailable := slices.Equal(service.githubRoutes.byOrganization[alpha.ID], []string{"example-org/alpha-old", "example-org/shared"}) && !service.githubRoutes.unavailable[alpha.ID]
 				service.githubRoutes.mu.Unlock()
 				if !priorAvailable {
 					t.Fatal("in-flight refresh changed previously available routing")
@@ -197,29 +209,41 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 				routes := &service.githubRoutes
 				routes.mu.Lock()
 				defer routes.mu.Unlock()
-				if !slices.Equal(routes.byOrganization[alpha.ID], []string{"example-org/alpha-new"}) || !slices.Equal(routes.byOrganization[beta.ID], []string{"example-org/beta"}) || len(routes.byRepository["example-org/alpha-old"]) != 0 || routes.unavailable[alpha.ID] != unavailable || routes.unavailable[beta.ID] {
+				if !slices.Equal(routes.byOrganization[alpha.ID], []string{"example-org/alpha-new", "example-org/shared"}) || !slices.Equal(routes.byOrganization[beta.ID], []string{"example-org/beta", "example-org/shared"}) || len(routes.byRepository["example-org/alpha-old"]) != 0 || routes.unavailable[alpha.ID] != unavailable || routes.unavailable[beta.ID] {
 					t.Fatalf("routes=%v repositories=%v unavailable=%v", routes.byOrganization, routes.byRepository, routes.unavailable)
 				}
 			}
 			assertRoutes(false)
-			if response := webhook(); response.Code != http.StatusAccepted || deliveries.Load() != pendingDeliveries+1 {
-				t.Fatalf("available routing status=%d deliveries=%d body=%s", response.Code, deliveries.Load(), response.Body.String())
+			if response := webhook("example-org/beta"); response.Code != http.StatusAccepted || betaDeliveries.Load() != 2 {
+				t.Fatalf("available routing status=%d betaDeliveries=%d body=%s", response.Code, betaDeliveries.Load(), response.Body.String())
 			}
+			expectedBetaDeliveries := int64(2)
 			for _, failure := range []string{"HTTP refusal", "malformed repositories", "transport failure"} {
 				if err := service.Refresh(t.Context(), alpha); err == nil {
 					t.Fatalf("%s refresh succeeded", failure)
 				}
 				assertRoutes(true)
-				if response := webhook(); response.Code != http.StatusServiceUnavailable || deliveries.Load() != pendingDeliveries+1 {
-					t.Fatalf("%s routing status=%d deliveries=%d", failure, response.Code, deliveries.Load())
+				expectedBetaDeliveries++
+				if response := webhook("example-org/beta"); response.Code != http.StatusAccepted || betaDeliveries.Load() != expectedBetaDeliveries {
+					t.Fatalf("%s healthy tenant status=%d betaDeliveries=%d body=%s", failure, response.Code, betaDeliveries.Load(), response.Body.String())
+				}
+				for _, unavailableRepo := range []string{"example-org/alpha-new", "example-org/alpha-unmapped", "example-org/shared"} {
+					if response := webhook(unavailableRepo); response.Code != http.StatusServiceUnavailable || alphaDeliveries.Load() != expectedAlphaDeliveries || betaDeliveries.Load() != expectedBetaDeliveries {
+						t.Fatalf("%s %s status=%d alphaDeliveries=%d betaDeliveries=%d", failure, unavailableRepo, response.Code, alphaDeliveries.Load(), betaDeliveries.Load())
+					}
 				}
 			}
 			if err := service.Refresh(t.Context(), alpha); err != nil {
 				t.Fatal(err)
 			}
 			assertRoutes(false)
-			if response := webhook(); response.Code != http.StatusAccepted || deliveries.Load() != pendingDeliveries+2 || alphaCalls.Load() != blockedCall+5 {
-				t.Fatalf("recovered routing status=%d deliveries=%d refreshes=%d", response.Code, deliveries.Load(), alphaCalls.Load())
+			expectedBetaDeliveries++
+			expectedAlphaDeliveries++
+			if response := webhook("example-org/beta"); response.Code != http.StatusAccepted || betaDeliveries.Load() != expectedBetaDeliveries {
+				t.Fatalf("recovered beta routing status=%d betaDeliveries=%d", response.Code, betaDeliveries.Load())
+			}
+			if response := webhook("example-org/alpha-new"); response.Code != http.StatusAccepted || alphaDeliveries.Load() != expectedAlphaDeliveries || alphaCalls.Load() != blockedCall+5 {
+				t.Fatalf("recovered alpha routing status=%d alphaDeliveries=%d refreshes=%d", response.Code, alphaDeliveries.Load(), alphaCalls.Load())
 			}
 		})
 	}

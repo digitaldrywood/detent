@@ -1,0 +1,202 @@
+package cloudentry
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+)
+
+func TestSharedEntryProxyGitHubRouteRefreshIsolation(t *testing.T) {
+	t.Parallel()
+	secret := []byte("example-webhook-secret")
+	refreshStarted := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(releaseRefresh) }) })
+
+	var alphaRefreshCalls atomic.Int64
+	var refreshCanceled atomic.Bool
+	var failAlphaRefresh atomic.Bool
+	var alphaDeliveries, betaDeliveries atomic.Int64
+
+	f := newEntryFixture(t, func(cfg *Config) {
+		cfg.GitHubWebhookSecret = secret
+		baseTransport := cfg.Transport
+		cfg.Transport = func(organization Organization) (http.RoundTripper, error) {
+			next, err := baseTransport(organization)
+			if err != nil {
+				return nil, err
+			}
+			return handlerTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/internal/v1/github/repositories":
+					w.Header().Set("Content-Type", "application/json")
+					if organization.ID == "org_beta" {
+						_, _ = w.Write([]byte(`["example-org/beta"]`))
+						return
+					}
+					if failAlphaRefresh.Load() {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					switch alphaRefreshCalls.Add(1) {
+					case 1:
+						_, _ = w.Write([]byte(`["example-org/alpha"]`))
+					default:
+						close(refreshStarted)
+						select {
+						case <-releaseRefresh:
+							_, _ = w.Write([]byte(`["example-org/alpha-updated"]`))
+						case <-r.Context().Done():
+							refreshCanceled.Store(true)
+							w.WriteHeader(http.StatusServiceUnavailable)
+						}
+					}
+				case "/internal/v1/github/webhook":
+					switch organization.ID {
+					case "org_alpha":
+						alphaDeliveries.Add(1)
+					case "org_beta":
+						betaDeliveries.Add(1)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusAccepted)
+					_, _ = w.Write([]byte(`{"duplicate":false}`))
+				case "/api/v2/organizations/org_alpha/test-mutation":
+					w.WriteHeader(http.StatusOK)
+				default:
+					response, err := next.RoundTrip(r)
+					if err != nil {
+						w.WriteHeader(http.StatusBadGateway)
+						return
+					}
+					defer func() { _ = response.Body.Close() }()
+					for key, values := range response.Header {
+						for _, value := range values {
+							w.Header().Add(key, value)
+						}
+					}
+					w.WriteHeader(response.StatusCode)
+					_, _ = io.Copy(w, response.Body)
+				}
+			})}, nil
+		}
+	})
+
+	for _, id := range []string{"org_alpha", "org_beta"} {
+		organization, err := f.service.readyOrganization(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.service.refreshGitHubRoutes(t.Context(), organization); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	alice := newBrowser(t, f.service.Handler())
+	if location := alice.Login("/organizations/org_alpha/organization", "user_alice:porg_alpha"); location != "/organizations/org_alpha/organization" {
+		t.Fatalf("post-login location = %q", location)
+	}
+	var bootstrap struct {
+		CSRF string `json:"csrf_token"`
+	}
+	bootstrapResp := alice.Do(http.MethodGet, "/organizations/org_alpha/app/bootstrap", nil, map[string]string{"Accept": "application/json"})
+	if bootstrapResp.StatusCode != http.StatusOK {
+		t.Fatalf("bootstrap status = %d", bootstrapResp.StatusCode)
+	}
+	if err := json.Unmarshal([]byte(bootstrapResp.Body), &bootstrap); err != nil {
+		t.Fatal(err)
+	}
+	base, err := url.Parse(testPublicURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookies := alice.Jar.Cookies(base)
+
+	sendWebhook := func(repo string) *httptest.ResponseRecorder {
+		t.Helper()
+		payload := `{"repository":{"full_name":"` + repo + `"}}`
+		mac := hmac.New(sha256.New, secret)
+		_, _ = mac.Write([]byte(payload))
+		req := httptest.NewRequest(http.MethodPost, testPublicURL+"/api/v1/webhooks/github", strings.NewReader(payload)).WithContext(t.Context())
+		req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		req.Header.Set("X-GitHub-Delivery", "example-delivery")
+		req.Header.Set("X-GitHub-Event", "issues")
+		rec := httptest.NewRecorder()
+		f.service.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	defer cancelReq()
+	mutationDone := make(chan struct{})
+	mutationRec := httptest.NewRecorder()
+	go func() {
+		defer close(mutationDone)
+		req := httptest.NewRequest(http.MethodPost, testPublicURL+"/api/v2/organizations/org_alpha/test-mutation", strings.NewReader(`{}`)).WithContext(reqCtx)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", testPublicURL)
+		req.Header.Set("X-CSRF-Token", bootstrap.CSRF)
+		for _, cookie := range cookies {
+			req.AddCookie(cookie)
+		}
+		f.service.Handler().ServeHTTP(mutationRec, req)
+	}()
+
+	select {
+	case <-refreshStarted:
+	case <-mutationDone:
+		t.Fatalf("mutation finished without triggering GitHub route refresh: status=%d body=%s", mutationRec.Code, mutationRec.Body.String())
+	case <-t.Context().Done():
+		t.Fatal("mutation did not trigger GitHub route refresh")
+	}
+
+	cancelReq()
+
+	if rec := sendWebhook("example-org/beta"); rec.Code != http.StatusAccepted || betaDeliveries.Load() != 1 {
+		t.Fatalf("beta webhook during canceled alpha mutation = %d deliveries=%d body=%s", rec.Code, betaDeliveries.Load(), rec.Body.String())
+	}
+
+	releaseOnce.Do(func() { close(releaseRefresh) })
+	<-mutationDone
+
+	if refreshCanceled.Load() {
+		t.Fatal("caller context cancellation canceled GitHub route refresh")
+	}
+	if rec := sendWebhook("example-org/alpha-updated"); rec.Code != http.StatusAccepted || alphaDeliveries.Load() != 1 {
+		t.Fatalf("alpha webhook after caller-canceled mutation = %d deliveries=%d body=%s", rec.Code, alphaDeliveries.Load(), rec.Body.String())
+	}
+
+	failAlphaRefresh.Store(true)
+	req := httptest.NewRequest(http.MethodPost, testPublicURL+"/api/v2/organizations/org_alpha/test-mutation", strings.NewReader(`{}`)).WithContext(t.Context())
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", testPublicURL)
+	req.Header.Set("X-CSRF-Token", bootstrap.CSRF)
+	for _, cookie := range cookies {
+		req.AddCookie(cookie)
+	}
+	failRec := httptest.NewRecorder()
+	f.service.Handler().ServeHTTP(failRec, req)
+	if failRec.Code != http.StatusBadGateway {
+		t.Fatalf("failed refresh mutation status = %d, want 502", failRec.Code)
+	}
+
+	if rec := sendWebhook("example-org/beta"); rec.Code != http.StatusAccepted || betaDeliveries.Load() != 2 {
+		t.Fatalf("beta webhook after alpha refresh failure = %d deliveries=%d body=%s", rec.Code, betaDeliveries.Load(), rec.Body.String())
+	}
+	for _, repo := range []string{"example-org/alpha-updated", "example-org/unmapped"} {
+		if rec := sendWebhook(repo); rec.Code != http.StatusServiceUnavailable || alphaDeliveries.Load() != 1 {
+			t.Fatalf("%s webhook after alpha refresh failure = %d deliveries=%d body=%s", repo, rec.Code, alphaDeliveries.Load(), rec.Body.String())
+		}
+	}
+}
