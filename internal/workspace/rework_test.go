@@ -2058,6 +2058,62 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 	}
 }
 
+func TestFinalizeNativeWorkFirstAttemptMergeConflictCheck(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		removeRemote bool
+		advanceFile  string
+		advanceBody  string
+		wantConflict bool
+	}{
+		{
+			name:        "clean first attempt ahead of base succeeds",
+			advanceFile: "disjoint.txt",
+			advanceBody: "remote disjoint change\n",
+		},
+		{
+			name:         "conflicting first attempt returns conflict incomplete",
+			advanceFile:  "feature.txt",
+			advanceBody:  "remote conflicting change\n",
+			wantConflict: true,
+		},
+		{
+			name:         "first attempt without remote degrades cleanly",
+			removeRemote: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newLandingFixture(t)
+			if tc.removeRemote {
+				runGit(t, f.info.Path, "remote", "remove", "origin")
+			}
+			if tc.advanceFile != "" {
+				writeCheckpointFile(t, f.source, tc.advanceFile, tc.advanceBody)
+				runGit(t, f.source, "add", tc.advanceFile)
+				runGit(t, f.source, "commit", "-m", "advance base")
+				runGit(t, f.source, "push", "origin", "main")
+			}
+			issue := f.issue
+			issue.NativeRework = false
+			issue.NoChangeNeeded = false
+
+			base, err := f.backend.FinalizeNativeWork(t.Context(), f.info, issue, func(context.Context) error { return nil })
+			if tc.wantConflict {
+				var incomplete *SourceFinalizationIncomplete
+				if !errors.As(err, &incomplete) || incomplete.Status != MergePrepareStatusConflict {
+					t.Fatalf("FinalizeNativeWork() = (%q, %v), want conflict SourceFinalizationIncomplete", base, err)
+				}
+				return
+			}
+			if err != nil || base != "" {
+				t.Fatalf("FinalizeNativeWork() = (%q, %v), want (\"\", nil)", base, err)
+			}
+		})
+	}
+}
+
 func encodeUTF16LE(s string) []byte {
 	out := make([]byte, len(s)*2)
 	for i := range len(s) {

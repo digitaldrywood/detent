@@ -105,8 +105,8 @@ func TestRunnerRunRefusesDispatchWhenBudgetExceeded(t *testing.T) {
 	if sessionStore.startCalls != 0 || sessionStore.finishCalls != 0 || sessionStore.usageCalls != 0 {
 		t.Fatalf("session store calls = start %d finish %d usage %d, want none", sessionStore.startCalls, sessionStore.finishCalls, sessionStore.usageCalls)
 	}
-	if !workspaceBackend.afterRun {
-		t.Fatal("workspace AfterRun = false, want cleanup after refusal")
+	if workspaceBackend.created || workspaceBackend.beforeRun || workspaceBackend.afterRun {
+		t.Fatalf("workspace calls = created:%t beforeRun:%t afterRun:%t, want none on pre-workspace budget refusal", workspaceBackend.created, workspaceBackend.beforeRun, workspaceBackend.afterRun)
 	}
 	if spendStore.dailyCalls != 1 {
 		t.Fatalf("DailyTokenSpend calls = %d, want 1", spendStore.dailyCalls)
@@ -189,6 +189,147 @@ func TestRunnerRunLogsBudgetRefusalWithDerivedRole(t *testing.T) {
 	}
 	if strings.Contains(logText, "worker_budget_refused") && strings.Contains(logText, "role=code") {
 		t.Fatalf("budget refusal log = %q, want no code role for rework refusal", logText)
+	}
+}
+
+func TestRunnerImplementPreWorkspaceAdmissionSkipsWorkspaceAndHooks(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 16, 1, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name               string
+		routes             []config.AgentRoute
+		budgetRefusal      *budget.Refusal
+		permitErr          error
+		wantErr            error
+		wantAnyErr         bool
+		wantBudgetRefusal  bool
+		wantBudgetCalls    int
+		wantPermitCalls    int
+		wantWorkspaceUsed  bool
+		wantAgentTurnCalls int
+	}{
+		{
+			name: "backend selection failure skips workspace and hooks",
+			routes: []config.AgentRoute{
+				{Name: "only-plan", Role: RolePlan, Backend: "codex"},
+			},
+			wantAnyErr: true,
+		},
+		{
+			name: "budget refusal skips workspace hooks and model permit",
+			budgetRefusal: &budget.Refusal{
+				Code:      budget.ReasonPerDayMaxUSD,
+				Message:   "daily budget exceeded",
+				RefusedAt: now,
+			},
+			wantBudgetRefusal: true,
+			wantBudgetCalls:   1,
+		},
+		{
+			name:            "unavailable model permit skips workspace and hooks",
+			permitErr:       ErrModelPermitUnavailable,
+			wantErr:         ErrModelPermitUnavailable,
+			wantBudgetCalls: 1,
+			wantPermitCalls: 1,
+		},
+		{
+			name:               "admitted implement run creates workspace without duplicating checks",
+			wantBudgetCalls:    1,
+			wantPermitCalls:    1,
+			wantWorkspaceUsed:  true,
+			wantAgentTurnCalls: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			workspaceBackend := &fakeWorkspaceBackend{
+				info: workspace.Info{
+					Path:   t.TempDir(),
+					Key:    "example_org_repo_6",
+					Branch: "detent/example_org_repo_6",
+				},
+			}
+			agentBackend := &fakeCodexClient{}
+			checker := &fakeBudgetChecker{}
+			if tt.budgetRefusal != nil {
+				checker.refusal = *tt.budgetRefusal
+			}
+			cfg := config.Config{
+				Budget: config.Budget{BillingMode: config.BillingModeMetered},
+			}
+			if len(tt.routes) > 0 {
+				cfg.Agents = config.Agents{
+					Backends: []config.AgentBackend{{ID: "codex", Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "codex app-server"}},
+					Routes:   tt.routes,
+				}
+			}
+			deps := Dependencies{
+				ProcessSource: emptyProcessSource,
+				Workflow:      config.Workflow{Config: cfg, Prompt: "Work on {{ issue.identifier }}"},
+				Workspace:     workspaceBackend,
+				BudgetChecker: checker,
+				Now:           newFakeClock(now).Now,
+			}
+			if len(tt.routes) > 0 {
+				deps.AgentBackends = map[string]AgentBackend{"codex": agentBackend}
+			} else {
+				deps.AgentBackend = agentBackend
+			}
+			r, err := NewRunner(deps)
+			if err != nil {
+				t.Fatalf("NewRunner() error = %v", err)
+			}
+
+			permitCalls := 0
+			result, runErr := r.Run(t.Context(), RunRequest{
+				Issue: connector.Issue{
+					ID:         "issue-6",
+					Identifier: "example-org/example-project#6",
+					State:      "In Progress",
+					BranchName: "detent/example_org_repo_6",
+				},
+				Mode:      RunModeImplement,
+				StartedAt: now,
+				AcquireModelPermit: func(context.Context) error {
+					permitCalls++
+					return tt.permitErr
+				},
+			})
+
+			switch {
+			case tt.wantErr != nil:
+				if !errors.Is(runErr, tt.wantErr) {
+					t.Fatalf("Run() error = %v, want %v", runErr, tt.wantErr)
+				}
+			case tt.wantAnyErr:
+				if runErr == nil {
+					t.Fatal("Run() error = nil, want non-nil error")
+				}
+			default:
+				if runErr != nil {
+					t.Fatalf("Run() error = %v", runErr)
+				}
+			}
+			if got := result.BudgetRefusal != nil; got != tt.wantBudgetRefusal {
+				t.Fatalf("BudgetRefusal present = %t, want %t", got, tt.wantBudgetRefusal)
+			}
+			if checker.calls != tt.wantBudgetCalls {
+				t.Fatalf("CheckDispatch calls = %d, want %d", checker.calls, tt.wantBudgetCalls)
+			}
+			if permitCalls != tt.wantPermitCalls {
+				t.Fatalf("AcquireModelPermit calls = %d, want %d", permitCalls, tt.wantPermitCalls)
+			}
+			if workspaceBackend.created != tt.wantWorkspaceUsed || workspaceBackend.beforeRun != tt.wantWorkspaceUsed || workspaceBackend.afterRun != tt.wantWorkspaceUsed {
+				t.Fatalf("workspace calls = created:%t beforeRun:%t afterRun:%t, want all %t", workspaceBackend.created, workspaceBackend.beforeRun, workspaceBackend.afterRun, tt.wantWorkspaceUsed)
+			}
+			if agentBackend.calls != tt.wantAgentTurnCalls {
+				t.Fatalf("RunTurn calls = %d, want %d", agentBackend.calls, tt.wantAgentTurnCalls)
+			}
+		})
 	}
 }
 

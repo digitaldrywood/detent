@@ -246,11 +246,12 @@ func TestNativeSourceGateStopsWhenSSHOwnerDisconnects(t *testing.T) {
 
 type cancelObservingReviewExecution struct {
 	testExecution
-	entered chan struct{}
+	enteredOnce sync.Once
+	entered     chan struct{}
 }
 
 func (e *cancelObservingReviewExecution) ReviewVersion(ctx context.Context) (NativeValidation, error) {
-	close(e.entered)
+	e.enteredOnce.Do(func() { close(e.entered) })
 	<-ctx.Done()
 	return NativeValidation{}, ctx.Err()
 }
@@ -260,7 +261,7 @@ func (e *cancelObservingReviewExecution) RecordReview(context.Context, gate.Vali
 }
 
 func (e *cancelObservingReviewExecution) ValidatorVersion(ctx context.Context) (NativeValidation, error) {
-	close(e.entered)
+	e.enteredOnce.Do(func() { close(e.entered) })
 	<-ctx.Done()
 	return NativeValidation{}, ctx.Err()
 }

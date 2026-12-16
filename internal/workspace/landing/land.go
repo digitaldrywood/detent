@@ -89,6 +89,7 @@ type LandOptions struct {
 	ExpectedBaseSHA       string
 	SourceBaseSHA         string
 	SecurityAuditRequired bool
+	ApprovedSecurityAudit *tracker.SecurityAuditReview
 	SecurityAudit         func(context.Context, gitdiff.FileDiffs) (*tracker.SecurityAuditReview, error) `json:"-"`
 	Native                bool
 	Validation            *gate.CommandResult
@@ -96,6 +97,7 @@ type LandOptions struct {
 	Authorize             func(context.Context) error                                    `json:"-"`
 	PublicationEffect     func(context.Context, string, string, GitHubPublication) error `json:"-"`
 	ValidationCommand     string
+	AttributeGateFailure  bool
 	RequiredStatusChecks  []string
 	CITriggerLabel        string
 	CITriggerLabelStagger time.Duration
@@ -131,6 +133,7 @@ type LandOptions struct {
 type LandResult struct {
 	Incorporation       *tracker.LandingIncorporation   `json:"incorporation,omitempty"`
 	SecurityAudit       *tracker.SecurityAuditReview    `json:"security_audit,omitempty"`
+	DiffDigest          string                          `json:"diff_digest,omitempty"`
 	Pipeline            []gate.PipelineTiming           `json:"pipeline,omitempty"`
 	PipelineDropped     int                             `json:"pipeline_dropped,omitempty"`
 	Path                string                          `json:"path,omitempty"`
@@ -428,7 +431,7 @@ func (h *Host) LandChange(ctx context.Context, info model.Info, issue Issue, opt
 	var validation gate.CommandResult
 	validationInfo := normalized
 	validationInfo.Path = staging
-	validation, err = h.validateLanding(ctx, validationInfo, issue, opts.ValidationCommand, mergeSHA, targetHead)
+	validation, err = h.validateLanding(ctx, validationInfo, issue, opts.ValidationCommand, mergeSHA, targetHead, opts.AttributeGateFailure)
 	if err != nil {
 		return LandResult{Rebased: rebased, Gate: validation, BaseBefore: targetHead}, err
 	}
@@ -987,7 +990,7 @@ func forgetStale(path string) bool {
 	return false
 }
 
-func (h *Host) validateLanding(ctx context.Context, info model.Info, _ Issue, command, head, base string) (gate.CommandResult, error) {
+func (h *Host) validateLanding(ctx context.Context, info model.Info, _ Issue, command, head, base string, attributeFailure bool) (gate.CommandResult, error) {
 	if strings.TrimSpace(command) == "" {
 		return gate.CommandResult{}, nil
 	}
@@ -1008,8 +1011,12 @@ func (h *Host) validateLanding(ctx context.Context, info model.Info, _ Issue, co
 		return result, err
 	}
 	if result.ExitCode != 0 {
-		reproduction, baseErr := h.RunBaseCommand(ctx, info, head, base, command)
-		h.AttributeCommandFailure(&result, base, reproduction, baseErr)
+		if attributeFailure {
+			reproduction, baseErr := h.RunBaseCommand(ctx, info, head, base, command)
+			h.AttributeCommandFailure(&result, base, reproduction, baseErr)
+		} else {
+			gate.NormalizeCommandAttribution(base, result.HeadSHA, &result)
+		}
 		return result, h.NewValidationError(h.ValidationStageLanding, result, fmt.Errorf("exit status %d", result.ExitCode))
 	}
 	return result, nil

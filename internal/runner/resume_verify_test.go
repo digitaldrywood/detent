@@ -15,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
+	"github.com/digitaldrywood/detent/internal/workspace/checkpoint"
 )
 
 type stubResumeVerifyBackend struct {
@@ -187,8 +188,7 @@ func TestResumeVerifyFatalErrorsAbortCorrectionAndOrphanPaths(t *testing.T) {
 							recoveryStates: []workspace.RecoveryState{{HeadSHA: "head"}},
 						},
 					},
-					validationExit:   1,
-					validationOutput: "source.go:4:2: project gate failure",
+					finalizationErr: fmt.Errorf("%w: source.go:4:2: finalization failure", checkpoint.ErrUnsafe),
 				}
 				cfg := config.Config{}
 				cfg.Gate.Run = "make check"
@@ -439,8 +439,7 @@ func TestCorrectionResumeUnavailableRecordsBoundedReasonBeforeFreshTurn(t *testi
 					recoveryStates: []workspace.RecoveryState{{HeadSHA: "head"}},
 				},
 			},
-			validationExit:   1,
-			validationOutput: "source.go:4:2: project gate failure",
+			finalizationErr: fmt.Errorf("%w: source.go:4:2: finalization failure", checkpoint.ErrUnsafe),
 		}
 		cfg := config.Config{}
 		cfg.Gate.Run = "make check"

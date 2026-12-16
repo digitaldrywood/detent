@@ -75,7 +75,7 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 	}
 	workflow, _, _, _ := r.runtimeSnapshot()
 	effectiveGate := gate.Effective(workflow.Config.Gate)
-	options := workspace.LandOptions{ReviewDispositions: target.ReviewDispositions, TargetBranch: target.BaseRef, LandingMode: effectiveGate.LandingMode, Native: !target.GitHubPullRequest, Validation: target.Validation, RequiredStatusChecks: effectiveGate.RequiredStatusChecks, CITriggerLabel: effectiveGate.CITriggerLabel, PreviousCI: target.CI, ValidationCommand: effectiveGate.Run, HeadSHA: target.HeadSHA, Method: target.Method, Message: message, PushAttemptBranch: true, Repository: target.Repository, External: target.External, SourceIssues: target.SourceIssues}
+	options := workspace.LandOptions{ReviewDispositions: target.ReviewDispositions, TargetBranch: target.BaseRef, LandingMode: effectiveGate.LandingMode, Native: !target.GitHubPullRequest, Validation: target.Validation, RequiredStatusChecks: effectiveGate.RequiredStatusChecks, CITriggerLabel: effectiveGate.CITriggerLabel, PreviousCI: target.CI, ValidationCommand: effectiveGate.Run, AttributeGateFailure: shouldAttributeLandingGateFailure(req, effectiveGate.Run), HeadSHA: target.HeadSHA, Method: target.Method, Message: message, PushAttemptBranch: true, Repository: target.Repository, External: target.External, SourceIssues: target.SourceIssues}
 	options.ChangeID = target.ChangeID
 	options.PublicationRepository = target.PublicationRepository
 	options.SourceBaseSHA = target.BaseSHA
@@ -101,6 +101,7 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 	options.Authorize = authorizeLanding
 	if target.SecurityAudit && !target.GitHubPullRequest {
 		options.SecurityAuditRequired = true
+		options.ApprovedSecurityAudit = target.ApprovedSecurityAudit
 		options.SecurityAudit = func(ctx context.Context, diff workspace.FileDiffs) (*tracker.SecurityAuditReview, error) {
 			return r.auditNativeLanding(ctx, req, target, diff)
 		}
@@ -112,9 +113,6 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 			if runErr == nil && result.MergeSHA == "" && errors.As(err, &command) && command.Command == "git" && isGitPush(command.Args) {
 				runResult.terminalFailure = nativeTerminalFailure(err, r.now(), false)
 			}
-			if result.Gate.Command == "" && options.Validation != nil && options.Validation != target.Validation {
-				result.Gate = *options.Validation
-			}
 			runResult.NativeLanding.Pipeline, runResult.NativeLanding.PipelineDropped = result.Pipeline, result.PipelineDropped
 			if runResult.NativeLanding.Path == "" {
 				runResult.NativeLanding.Path = result.Path
@@ -122,8 +120,9 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 			runResult.NativeLanding.Packages = result.Packages
 			runResult.NativeLanding.CI = result.CI
 			runResult.NativeLanding.SecurityAudit = result.SecurityAudit
+			runResult.NativeLanding.DiffDigest = result.DiffDigest
 			runResult.NativeLanding.Rebased = result.Rebased
-			if result.Gate.Command != "" {
+			if result.Gate.Command != "" && runResult.NativeLanding.Gate == nil {
 				runResult.NativeLanding.Gate = &result.Gate
 			}
 		}
@@ -158,9 +157,7 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 		}
 		result, err = githubLander.LandChangeViaGitHub(ctx, info, issue, options)
 	} else {
-		if options.Validation, err = validateLandingHead(gate.WithPipelineRecorder(ctx, "landing_validation", func(timing gate.PipelineTiming) { r.recordPipeline(req, timing) }), backend, info, issue, options); err == nil {
-			result, err = lander.LandChange(ctx, info, issue, options)
-		}
+		result, err = lander.LandChange(ctx, info, issue, options)
 	}
 	if err == nil && result.CI != nil && result.CI.State == "pending" {
 		waiting := r.refusedLanding(req, target, "", "waiting for required CI on "+result.CI.HeadSHA)
@@ -248,7 +245,7 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 		r.logWorkerEventLevel(slog.LevelWarn, req.Issue, "worker_native_landing_warning",
 			telemetry.WorkAttemptIDKey, req.WorkAttemptID, "change", target.ChangeID, "version", target.VersionID, "merge_sha", result.MergeSHA, "error", err.Error())
 	}
-	landed := NativeLanding{Incorporation: result.Incorporation, SecurityAudit: result.SecurityAudit, Pipeline: result.Pipeline, PipelineDropped: result.PipelineDropped, Path: result.Path, Packages: result.Packages, CI: result.CI, ChangeID: target.ChangeID, VersionID: target.VersionID, HeadSHA: target.HeadSHA, BaseSHA: result.BaseBefore, Landed: true, MergeSHA: result.MergeSHA, BaseRef: result.BaseRef, Method: result.Method, Rebased: result.Rebased}
+	landed := NativeLanding{Incorporation: result.Incorporation, SecurityAudit: result.SecurityAudit, DiffDigest: result.DiffDigest, Pipeline: result.Pipeline, PipelineDropped: result.PipelineDropped, Path: result.Path, Packages: result.Packages, CI: result.CI, ChangeID: target.ChangeID, VersionID: target.VersionID, HeadSHA: target.HeadSHA, BaseSHA: result.BaseBefore, Landed: true, MergeSHA: result.MergeSHA, BaseRef: result.BaseRef, Method: result.Method, Rebased: result.Rebased}
 	if result.Gate.Command != "" {
 		landed.Gate = &result.Gate
 	}
@@ -267,29 +264,6 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 	r.logWorkerEvent(req.Issue, "worker_native_landed",
 		telemetry.WorkAttemptIDKey, req.WorkAttemptID, "change", target.ChangeID, "version", target.VersionID, "merge_sha", result.MergeSHA, "base_ref", result.BaseRef, "method", result.Method)
 	return RunResult{FinalState: FinalStateCompleted, Output: RunOutputNativeLanded, NativeLanding: &landed, ForgeWriteCompleted: target.GitHubPullRequest}, nil
-}
-
-func validateLandingHead(ctx context.Context, backend workspace.Backend, info workspace.Info, issue workspace.Issue, options workspace.LandOptions) (*gate.CommandResult, error) {
-	commands, canRun := backend.(workspace.ReviewCommandRunner)
-	heads, canRead := backend.(workspace.HeadProvider)
-	if !canRun || !canRead || options.ValidationCommand == "" || workspace.ValidationCoversHead(options.Validation, options.ValidationCommand, options.HeadSHA) {
-		return options.Validation, nil
-	}
-	if head, err := heads.Head(ctx, info, issue); err != nil || strings.TrimSpace(head) != options.HeadSHA {
-		return options.Validation, nil
-	}
-	issue.PullRequestHeadSHA = options.HeadSHA
-	receipt, err := commands.RunReviewCommand(ctx, info, issue, options.ValidationCommand)
-	if err != nil {
-		return options.Validation, err
-	}
-	if receipt.ExitCode != 0 {
-		attributeCommandFailure(ctx, commands, info, issue, options.ExpectedBaseSHA, &receipt)
-		receipt.Stage = gate.StageLanding
-		receipt = tracker.PublicGateResult(receipt)
-		return &receipt, &workspace.ValidationError{Stage: workspace.ValidationStageLanding, Result: receipt, Output: receipt.Output, Err: fmt.Errorf("exit status %d", receipt.ExitCode)}
-	}
-	return &receipt, nil
 }
 
 const (

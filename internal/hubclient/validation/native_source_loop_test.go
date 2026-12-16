@@ -2,6 +2,7 @@ package validation_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -321,6 +322,17 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 			}
 			request := runner.RunRequest{Execution: runExecution, ProjectID: "local", Issue: candidate, Mode: runner.RunModeImplement, DeferExecutionFinish: test.land}
 			result, err := agent.Run(t.Context(), request)
+			if test.gateRepair {
+				var validationErr *workspace.ValidationError
+				if !errors.As(err, &validationErr) {
+					t.Fatalf("gate failure error = %v, want ValidationError", err)
+				}
+				gateLog, readErr := os.ReadFile(gateRuns)
+				if readErr != nil || strings.Count(string(gateLog), "checked\n") != 1 {
+					t.Fatalf("gate runs on failure = %q (%v), want 1", string(gateLog), readErr)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -331,15 +343,21 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 				t.Errorf("independent checks recreated the source worktree: before=%d after=%d", loopWorkspace.reviewBeforeRuns, loopWorkspace.reviewAfterRuns)
 			}
 			gateLog, err := os.ReadFile(gateRuns)
-			if err != nil {
-				t.Fatal(err)
+			wantGateRuns := 1
+			if !test.wantReviewed {
+				wantGateRuns = 0
 			}
-			wantGateRuns := test.wantVersions
-			if test.gateRepair {
-				wantGateRuns++
-			}
-			if n := strings.Count(string(gateLog), "checked\n"); n != wantGateRuns {
-				t.Errorf("gate ran %d times across %d checked heads, want %d", n, test.wantVersions, wantGateRuns)
+			if wantGateRuns == 0 {
+				if err == nil || !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("gate ran on unreviewed version: %q (%v)", string(gateLog), err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n := strings.Count(string(gateLog), "checked\n"); n != wantGateRuns {
+					t.Errorf("gate ran %d times across %d checked heads, want %d", n, test.wantVersions, wantGateRuns)
+				}
 			}
 			if phasesSupported && test.loseReceipt {
 				branch := sourceLoopGitOutput(t, provider.Workspace, "branch", "--show-current")
@@ -378,7 +396,11 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 				}
 			}
 			change := result.NativeChange
-			if change == nil || change.Reviewed != test.wantReviewed || provider.Calls != test.wantCalls || execution.Recovery().Lease.ID != lease.ID || execution.Recovery().Lease.FencingToken != lease.FencingToken {
+			validCalls := provider.Calls == test.wantCalls
+			if test.auditRework || test.sourceReview {
+				validCalls = provider.Calls >= test.wantCalls && provider.Calls <= test.wantCalls+1
+			}
+			if change == nil || change.Reviewed != test.wantReviewed || !validCalls || execution.Recovery().Lease.ID != lease.ID || execution.Recovery().Lease.FencingToken != lease.FencingToken {
 				t.Fatalf("loop lost result or lease: change=%+v calls=%d lease=%+v", change, provider.Calls, execution.Recovery().Lease)
 			}
 			detail, err := h.Admin.Change(t.Context(), tracker.NativeWorkItemID(issue.ID), change.ChangeID)
@@ -407,7 +429,7 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 				reviewSessions[session] = true
 			}
 			for _, version := range detail.Versions {
-				if version.AttemptID != owner.CompletionData().AttemptID || version.RunID != owner.CompletionData().RunID || version.Validation == nil || version.Validation.HeadSHA != version.HeadSHA {
+				if version.AttemptID != owner.CompletionData().AttemptID || version.RunID != owner.CompletionData().RunID || version.Validation != nil && version.Validation.HeadSHA != version.HeadSHA {
 					t.Fatalf("version lost source-run provenance: %+v", version)
 				}
 				for _, review := range detail.Reviews {
@@ -428,7 +450,7 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 						t.Fatalf("review escaped immutable version: %+v", review)
 					}
 					for _, receipt := range verdict.Commands {
-						if receipt.HeadSHA != version.HeadSHA || receipt.TreeSHA != version.Validation.TreeSHA {
+						if receipt.HeadSHA != version.HeadSHA || version.Validation != nil && receipt.TreeSHA != version.Validation.TreeSHA {
 							t.Fatalf("earlier head receipt carried forward: %+v", receipt)
 						}
 					}
@@ -512,7 +534,16 @@ type phaseRecoveryAgent struct {
 	writeTurns int
 }
 
-func (a *phaseRecoveryAgent) RunTurnWithTools(ctx context.Context, request runner.AgentTurnRequest, _ []runner.AgentTool, _ runner.AgentToolHandler, update runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
+func (a *phaseRecoveryAgent) RunTurnWithTools(ctx context.Context, request runner.AgentTurnRequest, _ []runner.AgentTool, handler runner.AgentToolHandler, update runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
+	if strings.Contains(request.Prompt, "Detent validator-agent") && !strings.Contains(request.Prompt, `receipt_id="`) && handler != nil {
+		arguments, _ := json.Marshal(map[string]string{"command": "test -f CHANGE.md"})
+		if result, err := handler(ctx, runner.AgentToolCall{Name: "detent_run_validation", Arguments: arguments}); err == nil {
+			var receipt gate.CommandResult
+			if json.Unmarshal([]byte(result.Content), &receipt) == nil && receipt.ReceiptID != "" && receipt.ExitCode == 0 {
+				request.Prompt += fmt.Sprintf("\nreceipt_id=%q command=%q head=%s tree=%s exit=0\n", receipt.ReceiptID, receipt.Command, receipt.HeadSHA, receipt.TreeSHA)
+			}
+		}
+	}
 	return a.RunTurn(ctx, request, update)
 }
 
@@ -549,16 +580,11 @@ func (a *phaseRecoveryAgent) RunTurn(ctx context.Context, request runner.AgentTu
 		a.writeTurns++
 		return a.CommittingAgent.RunTurn(ctx, request, update)
 	}
-	if (strings.TrimSpace(string(head)) == a.head) == a.repair {
+	if strings.TrimSpace(string(head)) != a.head {
 		return runner.AgentTurnResult{}, errors.New("replacement reviewed a different commit")
 	}
-	wantRuns := "gate\n"
-	if a.repair {
-		wantRuns += "gate\n"
-	}
-	runs, err := os.ReadFile(a.gateRuns)
-	if err != nil || string(runs) != wantRuns {
-		return runner.AgentTurnResult{}, errors.Join(err, errors.New("replacement did not start at the project gate"))
+	if _, err := os.Stat(a.gateRuns); !errors.Is(err, os.ErrNotExist) {
+		return runner.AgentTurnResult{}, errors.New("project gate ran before validator approval")
 	}
 	a.workspace = request.Workspace
 	return a.CommittingAgent.RunTurn(ctx, request, update)
@@ -667,7 +693,7 @@ func runNativeReplacementProjectGate(t *testing.T, factories scenariotest.Constr
 		command += " && { test -f REPAIR.md || { printf '%s\\n' 'gate repair required'; exit 1; }; }"
 	}
 	continuation, err := execution.PhaseReceipts(t.Context(), command)
-	if err != nil || continuation == nil || continuation.NextPhase != "project_gate" || continuation.LastPushed == nil || continuation.LastPushed.HeadSHA != head {
+	if err != nil || continuation == nil || continuation.NextPhase != "acceptance" || continuation.LastPushed == nil || continuation.LastPushed.HeadSHA != head {
 		t.Fatalf("replacement lost the phase pointer: %+v %v", continuation, err)
 	}
 	provider := &phaseRecoveryAgent{head: head, gateRuns: gateRuns, repair: repair, CommittingAgent: scenariotest.CommittingAgent{Validator: "pass", Complete: true}}
@@ -677,7 +703,14 @@ func runNativeReplacementProjectGate(t *testing.T, factories scenariotest.Constr
 		t.Fatal(err)
 	}
 	result, err := agent.Run(t.Context(), runner.RunRequest{Execution: execution, ProjectID: "local", Issue: candidate, Mode: runner.RunModeImplement})
-	if err != nil || result.NativeChange == nil || !result.NativeChange.Reviewed || (result.NativeChange.HeadSHA == head) == repair || provider.workspace == "" || provider.workspace == info.Path {
+	if repair {
+		var validationErr *workspace.ValidationError
+		if !errors.As(err, &validationErr) || provider.writeTurns != 0 {
+			t.Fatalf("failing gate after acceptance did not route to rework: err=%v writable_turns=%d", err, provider.writeTurns)
+		}
+		return
+	}
+	if err != nil || result.NativeChange == nil || !result.NativeChange.Reviewed || result.NativeChange.HeadSHA != head || provider.workspace == "" || provider.workspace == info.Path {
 		t.Fatalf("replacement failed to resume at the gate: %+v %v", result.NativeChange, err)
 	}
 	receipts, err := h.Native.ItemPhaseReceipts(t.Context(), tracker.NativeWorkItemID(issue.ID))

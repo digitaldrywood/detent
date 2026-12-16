@@ -175,8 +175,16 @@ func ReviewAttempt(recovery tracker.NativeRecovery, command string, landingNeeds
 	if current == nil || current.HeadSHA != recovery.Change.HeadSHA || current.Policy.ID != current.PolicyID || current.Policy.Gates.AutomatedReview != gate.AutomatedReviewRequired && !repairResume || current.Source == nil || current.RunID == "" || current.AttemptID == "" {
 		return nil
 	}
-	if command != "" && (current.Validation == nil || current.Validation.Command != command || current.Validation.ExitCode != 0 || current.Validation.HeadSHA != current.HeadSHA || current.Validation.TreeSHA == "") {
+	if command != "" && current.Validation != nil && (current.Validation.Command != command || current.Validation.ExitCode != 0 || current.Validation.HeadSHA != current.HeadSHA || current.Validation.TreeSHA == "") {
 		return nil
+	}
+	if !repairResume {
+		for i := len(recovery.Attempts) - 1; i >= 0; i-- {
+			attempt := recovery.Attempts[i]
+			if attempt.Runtime != nil && attempt.Runtime.Validation != nil && attempt.Runtime.Validation.HeadSHA == current.HeadSHA && attempt.Runtime.Validation.ExitCode != 0 {
+				return nil
+			}
+		}
 	}
 	var sourceReview, acceptanceReview *gate.ValidatorResult
 	newerHumanFeedback := prompt.NativeReviewDiscussionForVersion(recovery.Discussion, detail.Discussion, current.ID).HumanFeedbackSince(current.CreatedAt)

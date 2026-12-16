@@ -1279,92 +1279,6 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 			finalizationErr = r.publishItemPhase(ctx, req, backend, info, issue, "implement", "")
 		}
 	}
-	if req.finalizeNativeWork && finalizationErr == nil && ctx.Err() == nil && !req.retainCheckpoint {
-		if recorder, ok := req.Execution.(SourceValidationExecution); ok {
-			workflow, _, _, _ := r.runtimeSnapshot()
-			effectiveGate := gate.Effective(workflow.Config.Gate)
-			command := effectiveGate.Run
-			if command != "" {
-				commands, canRun := backend.(workspace.ReviewCommandRunner)
-				heads, canRead := backend.(workspace.HeadProvider)
-				tree, canVerify := backend.(workspace.ReviewTreeVerifier)
-				if !canRun || !canRead {
-					finalizationErr = errors.New("workspace cannot validate the finalized native head")
-				} else if !canVerify || tree.VerifyReviewTree(ctx, info, issue) == nil {
-					head, err := heads.Head(ctx, info, issue)
-					if err == nil {
-						validationIssue := issue
-						validationIssue.PullRequestHeadSHA = strings.TrimSpace(head)
-						validationIssue.IsolateReviewCommands = req.retainedReview != nil
-						binding, bindingErr := r.sourceStep(ctx, req, backend, info, issue, "validation")
-						var previous tracker.NativeStepReceipt
-						if bindingErr == nil {
-							previous, bindingErr = r.loadStep(ctx, req.Execution, binding)
-						}
-						var receipt gate.CommandResult
-						runErr := bindingErr
-						reusedReceipt := false
-						if runErr == nil {
-							if previous.Step != "" && previous.Validation != nil && previous.Validation.Command == command && previous.Validation.ExitCode == 0 && previous.Validation.HeadSHA == head {
-								receipt = *previous.Validation
-								reusedReceipt = true
-							} else if r.remoteCheckClient != nil && strings.TrimSpace(info.Path) != "" {
-								receipt, runErr = r.runRemoteValidationCommand(ctx, &req, info, validationIssue, command)
-							} else {
-								observePhase(finalizationPhase)
-								cmdCtx, cmdCancel := context.WithCancel(ctx)
-								cmdCtx = r.withCommandOutputActivity(cmdCtx, req, cmdCancel)
-								receipt, runErr = commands.RunReviewCommand(cmdCtx, info, validationIssue, command)
-								cmdCancel()
-							}
-						}
-						if !receipt.StartedAt.IsZero() {
-							receipt.TimingStage = "finalization"
-						}
-						r.recordPipeline(req, receipt.PipelineTiming("finalization"))
-						if runErr != nil {
-							err = runErr
-						} else if receipt.ExitCode != 0 {
-							if err = r.observeFinalizingPhaseAt(ctx, req, receipt.FinishedAt); err == nil {
-								baseCtx, baseCancel := context.WithCancel(ctx)
-								baseCtx = r.withCommandOutputActivity(baseCtx, req, baseCancel)
-								attributeCommandFailure(baseCtx, commands, info, validationIssue, issue.BaseRef, &receipt)
-								baseCancel()
-								receipt.Stage = gate.StageSourceFinalization
-								receipt = tracker.PublicGateResult(receipt)
-								err = &workspace.ValidationError{Stage: workspace.ValidationStageSourceFinalization, Result: receipt, Output: receipt.Output, Err: fmt.Errorf("exit status %d", receipt.ExitCode)}
-								if recordErr := recorder.RecordSourceValidation(ctx, receipt); recordErr != nil {
-									err = errors.Join(err, recordErr)
-								} else if req.reviewSource != nil && (!agentResumeEmpty(resume) || issue.PhaseSource != nil && req.retainedReview != nil) {
-									return false, &sourceRepair{err: failedStep("validation", err), output: receipt.Output}
-								}
-							}
-						} else {
-							if !reusedReceipt {
-								if _, ok := stepExecution(req.Execution); ok {
-									err = r.observeFinalizingPhaseAt(ctx, req, receipt.FinishedAt)
-								}
-							}
-							binding.Validation = &receipt
-							if err == nil {
-								err = r.recordStep(ctx, req.Execution, binding)
-							}
-							if err == nil {
-								err = recorder.RecordSourceValidation(ctx, receipt)
-							}
-							if err == nil && phaseCompleted {
-								err = r.publishItemPhase(ctx, req, backend, info, issue, "project_gate", command)
-							}
-							if err == nil && req.retainedReview != nil {
-								req.retainedReview.validation = &receipt
-							}
-						}
-					}
-					finalizationErr = failedStep("validation", err)
-				}
-			}
-		}
-	}
 	finalizationErr = errors.Join(finalizationErr, executionCancellation(req))
 	recoveryCtx, cancel := r.completionContext(ctx)
 	state := r.workspaceRecoveryState(backend, recoveryCtx, info, issue, "native_checkpoint")
@@ -1479,7 +1393,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 	}
 	if finalizationErr != nil && cancellation == nil && ctx.Err() == nil &&
 		isSourceFixableFinalizationError(finalizationErr) &&
-		req.reviewSource != nil && !agentResumeEmpty(resume) {
+		req.reviewSource != nil && (!agentResumeEmpty(resume) || issue.PhaseSource != nil && req.retainedReview != nil) {
 		return false, &sourceRepair{err: finalizationErr, output: finalizationErr.Error()}
 	}
 	if completionErr != nil || checkpoint.WorktreeState != "clean" || req.retainCheckpoint || ctx.Err() != nil {
@@ -1960,64 +1874,181 @@ func (r *Runner) startRuntimeHeartbeat(ctx context.Context, req RunRequest) func
 			case <-beatCtx.Done():
 				return
 			case <-ticker.C:
-				if err := r.emitRuntimeHeartbeat(beatCtx, req, "", observedAt); errors.Is(err, ErrExecutionAuthorityUnavailable) {
+				if err := r.emitRuntimeHeartbeat(beatCtx, req, req.runtimePhase, observedAt); errors.Is(err, ErrExecutionAuthorityUnavailable) {
 					return
 				}
 			}
 		}
 	}()
+	var stopOnce sync.Once
 	return func() {
-		cancel()
-		<-done
+		stopOnce.Do(func() {
+			cancel()
+			<-done
+		})
 	}
+}
+
+type nativeEvaluationOutcome struct {
+	enabled      bool
+	approved     bool
+	err          error
+	phase        string
+	version      *tracker.ChangeVersion
+	publishPhase bool
+	publish      func(context.Context) error
 }
 
 func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err error) {
 	defer func() { err = failedStep("validator", err) }()
-	if approved, err := r.auditNativeChange(ctx, req); err != nil || !approved {
-		return err
+	workflow, _, _, _ := r.runtimeSnapshot()
+	effectiveGate := gate.Effective(workflow.Config.Gate)
+
+	evalCtx, evalCancel := context.WithCancel(ctx)
+	defer evalCancel()
+
+	var (
+		outcomes     [3]nativeEvaluationOutcome
+		wg           sync.WaitGroup
+		cancelOnce   sync.Once
+		triggerIndex = -1
+	)
+	recordStop := func(idx int) {
+		cancelOnce.Do(func() {
+			triggerIndex = idx
+			evalCancel()
+		})
 	}
-	workflow, runtime, _, _ := r.runtimeSnapshot()
-	if gate.Effective(workflow.Config.Gate).SecurityAudit.Enabled {
-		if err := r.publishReviewedPhase(ctx, req, "security_audit", nil); err != nil {
-			return err
+
+	if effectiveGate.SecurityAudit.Enabled {
+		outcomes[0].enabled = true
+		outcomes[0].phase = "security_audit"
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			approved, evalErr := r.auditNativeChange(evalCtx, req)
+			outcomes[0].approved = approved
+			outcomes[0].err = evalErr
+			outcomes[0].publishPhase = approved && evalErr == nil
+			if evalErr != nil || !approved {
+				recordStop(0)
+			}
+		}()
+	}
+
+	if gate.AutomatedReviewMode(workflow.Config.Gate) == gate.AutomatedReviewRequired {
+		outcomes[1].enabled = true
+		outcomes[1].phase = "implementation_review"
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			approved, version, publish, evalErr := r.evaluateNativeReview(evalCtx, req)
+			if evalErr != nil {
+				evalErr = &NativeImplementationReviewError{Err: evalErr}
+			}
+			outcomes[1].approved = approved
+			outcomes[1].err = evalErr
+			outcomes[1].version = version
+			outcomes[1].publish = publish
+			outcomes[1].publishPhase = approved && evalErr == nil && version != nil
+			if evalErr != nil || !approved {
+				recordStop(1)
+			}
+		}()
+	}
+
+	if _, ok := req.Execution.(NativeValidatorExecution); ok && effectiveGate.Validator.Enabled {
+		outcomes[2].enabled = true
+		outcomes[2].phase = "acceptance"
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			approved, version, publish, evalErr := r.evaluateNativeValidator(evalCtx, req)
+			outcomes[2].approved = approved
+			outcomes[2].err = evalErr
+			outcomes[2].version = version
+			outcomes[2].publish = publish
+			outcomes[2].publishPhase = approved && evalErr == nil && version != nil
+		}()
+	}
+
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, ctx.Err()) {
+			return errors.Join(cause, ctx.Err())
+		}
+		return ctx.Err()
+	}
+
+	for i := range outcomes {
+		if !outcomes[i].enabled {
+			continue
+		}
+		if outcomes[i].err != nil {
+			if triggerIndex >= 0 && i != triggerIndex && errors.Is(outcomes[i].err, context.Canceled) {
+				continue
+			}
+			return outcomes[i].err
+		}
+		if outcomes[i].publish != nil {
+			if pErr := outcomes[i].publish(ctx); pErr != nil {
+				if i == 1 {
+					return &NativeImplementationReviewError{Err: pErr}
+				}
+				return pErr
+			}
+		}
+		if !outcomes[i].approved {
+			return nil
+		}
+		if outcomes[i].publishPhase {
+			if pErr := r.publishReviewedPhase(ctx, req, outcomes[i].phase, outcomes[i].version); pErr != nil {
+				if i == 1 {
+					return &NativeImplementationReviewError{Err: pErr}
+				}
+				return pErr
+			}
 		}
 	}
-	if approved, err := r.reviewNativeChange(ctx, req); err != nil || !approved {
-		if err != nil {
-			return &NativeImplementationReviewError{Err: err}
-		}
-		return nil
-	}
+
+	return r.runNativeProjectGate(ctx, req)
+}
+
+func (r *Runner) evaluateNativeValidator(ctx context.Context, req RunRequest) (approved bool, version *tracker.ChangeVersion, publish func(context.Context) error, err error) {
 	execution, ok := req.Execution.(NativeValidatorExecution)
 	if !ok {
-		return nil
+		return true, nil, nil, nil
 	}
+	workflow, runtime, _, _ := r.runtimeSnapshot()
 	cfg := gate.Effective(workflow.Config.Gate).Validator
 	if !cfg.Enabled {
-		return nil
+		return true, nil, nil, nil
 	}
 	selection, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleValidator)
-	cancel := func() {}
+	validatorCtx, cancel := ctx, func() {}
 	if timeout := r.nativeWorkTimeout(workflow.Config, backend, durationFromMillis(cfg.TurnTimeoutMS)); timeout > 0 {
-		ctx, cancel = r.finalizationContext(ctx, timeout, NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
+		validatorCtx, cancel = r.finalizationContext(ctx, timeout, NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
 	}
 	defer cancel()
-	if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "validation", r.now()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
-		return err
+	if err := r.observeRuntimePhase(validatorCtx, req.Execution, req.WorkAttemptID, req.Generation, "validation", r.now()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
+		return false, nil, nil, err
 	} else if err != nil && r.logger != nil {
 		r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
 	}
-	defer r.startRuntimeHeartbeat(ctx, req)()
-	input, err := execution.ValidatorVersion(ctx)
-	if err != nil || input.Version == nil {
-		if err != nil {
-			return fmt.Errorf("%w: acceptance input: %w", ErrValidatorInfrastructure, err)
-		}
-		return nil
+	validatorReq := req
+	validatorReq.runtimePhase = "validation"
+	stopHeartbeat := r.startRuntimeHeartbeat(validatorCtx, validatorReq)
+	defer stopHeartbeat()
+	input, err := execution.ValidatorVersion(validatorCtx)
+	if err != nil {
+		return false, nil, nil, fmt.Errorf("%w: acceptance input: %w", ErrValidatorInfrastructure, err)
+	}
+	if input.Version == nil {
+		return true, nil, nil, nil
 	}
 	if routeErr != nil {
-		return routeErr
+		return false, nil, nil, routeErr
 	}
 	selectedModel := selection.Model
 	if override := strings.TrimSpace(cfg.Model); override != "" {
@@ -2027,9 +2058,9 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 	if configured := agentselect.ConfiguredSelection(agentselect.ConfiguredRequest{Issue: req.Issue, BaseModel: expectedModel, Role: RoleValidator, Config: workflow.Config, BackendConfig: backend}); configured.Err == nil && configured.Model != "" {
 		expectedModel = configured.Model
 	}
-	reviewWorkspace, cleanupReview, err := prepareNoChangeReviewWorkspace(ctx, req, input)
+	reviewWorkspace, cleanupReview, err := prepareNoChangeReviewWorkspace(validatorCtx, req, input)
 	if err != nil {
-		return fmt.Errorf("%w: acceptance workspace: %w", ErrValidatorInfrastructure, err)
+		return false, nil, nil, fmt.Errorf("%w: acceptance workspace: %w", ErrValidatorInfrastructure, err)
 	}
 	defer func() { err = errors.Join(err, cleanupReview()) }()
 	request := ValidatorRequest{usageExecution: req.Execution, workAttemptID: req.WorkAttemptID, generation: req.Generation, observationPeer: req.observationPeer, retainedReview: reviewWorkspace, SecurityAudit: input.SecurityAudit, Issue: noChangeReviewIssue(req.Issue, input.NoChange), NativeVersion: input.Version, Diff: input.Diff, EvidenceContinuation: input.EvidenceContinuation, Evidence: input.Evidence, Commands: input.Commands, StartedAt: r.now(), SelectorContext: req.SelectorContext, OnUsageUpdate: req.OnUsageUpdate}
@@ -2040,13 +2071,14 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 	}
 	binding, err := validationStepBinding(req.Execution, input, "validator")
 	if err != nil {
-		return err
+		return false, nil, nil, err
 	}
-	previous, err := r.loadStep(ctx, req.Execution, binding)
+	previous, err := r.loadStep(validatorCtx, req.Execution, binding)
 	if err != nil {
-		return failedStep("validator", err)
+		return false, nil, nil, failedStep("validator", err)
 	}
 	request.complete = func(ctx context.Context, result gate.ValidatorResult, finalization *sessionmodel.Finalization) (gate.ValidatorResult, error) {
+		stopHeartbeat()
 		if decision, stopped := gate.EvaluateValidator(cfg, result); stopped {
 			result.Verdict = string(decision.Action)
 			result.Summary = strings.TrimSpace(result.Summary + "\n\nValidator gate: " + string(decision.Reason))
@@ -2066,41 +2098,233 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 	}
 	if previous.Step != "" && previous.Validator != nil && previous.Validator.Verdict == gate.ValidatorVerdictPass &&
 		agentselect.VerifyStageExecutionIdentity(RoleValidator, selection.BackendID, backend.Kind, expectedModel, previousIdentity, agentselect.HasExplicitStageSelection(workflow.Config.EffectiveModelSelection(), RoleValidator)) == nil {
+		stopHeartbeat()
 		result = *previous.Validator
-		err = r.observeFinalizingPhase(ctx, req)
+		err = r.observeFinalizingPhase(validatorCtx, req)
 		if err == nil {
-			err = r.reconcileSessionFinalization(ctx, req.Execution, result.SessionID, previous.SessionFinalization)
+			err = r.reconcileSessionFinalization(validatorCtx, req.Execution, result.SessionID, previous.SessionFinalization)
 		}
 		if err == nil {
-			result, err = request.complete(ctx, result, previous.SessionFinalization)
+			result, err = request.complete(validatorCtx, result, previous.SessionFinalization)
 		}
 	} else {
-		result, err = r.Validate(ctx, request)
+		result, err = r.Validate(validatorCtx, request)
 	}
+	stopHeartbeat()
 	if err != nil {
-		return fmt.Errorf("%w: acceptance review: %w", ErrValidatorInfrastructure, err)
+		return false, nil, nil, fmt.Errorf("%w: acceptance review: %w", ErrValidatorInfrastructure, err)
 	}
-	if err := r.observeFinalizingPhase(ctx, req); err != nil {
-		return failedStep("validator_publication", fmt.Errorf("%w: acceptance publication: %w", ErrValidatorInfrastructure, err))
+	recordedResult := result
+	publish = func(pubCtx context.Context) error {
+		if err := r.observeFinalizingPhase(pubCtx, req); err != nil {
+			return failedStep("validator_publication", fmt.Errorf("%w: acceptance publication: %w", ErrValidatorInfrastructure, err))
+		}
+		if err := execution.RecordValidator(pubCtx, recordedResult); err != nil {
+			return failedStep("validator_publication", fmt.Errorf("%w: acceptance publication: %w", ErrValidatorInfrastructure, err))
+		}
+		return nil
 	}
-	if err := execution.RecordValidator(ctx, result); err != nil {
-		return failedStep("validator_publication", fmt.Errorf("%w: acceptance publication: %w", ErrValidatorInfrastructure, err))
+	if result.Verdict != gate.ValidatorVerdictPass {
+		return false, nil, publish, nil
 	}
-	if result.Verdict == gate.ValidatorVerdictPass {
-		return r.publishReviewedPhase(ctx, req, "acceptance", input.Version)
+	return true, input.Version, publish, nil
+}
+
+func (r *Runner) runNativeProjectGate(ctx context.Context, req RunRequest) (resultErr error) {
+	recorder, ok := req.Execution.(SourceValidationExecution)
+	if !ok {
+		return nil
 	}
+	workflow, runtime, _, _ := r.runtimeSnapshot()
+	effectiveGate := gate.Effective(workflow.Config.Gate)
+	command := effectiveGate.Run
+	if command == "" {
+		return nil
+	}
+	retained := req.retainedReview
+	if retained == nil || retained.backend == nil {
+		return nil
+	}
+	backend, info, issue := retained.backend, retained.info, retained.issue
+	var backendCfg config.AgentBackend
+	if _, _, selected, routeErr := agentselect.SelectRequestBackend(runtime.backendSet(), req.selectionRequest(), runworkspace.SelectorContext(req.SelectorContext, workflow), req.executionRole()); routeErr == nil {
+		backendCfg = selected
+	}
+	gateCtx, gateCancel := r.sourceFinalizationContext(ctx, req, r.sourceFinalizationTimeout(workflow.Config, backendCfg))
+	defer gateCancel()
+	ctx = gateCtx
+	req.activityProfile.SetRuntimePhase("")
+	if diagnostics, ok := req.Execution.(HostDiagnosticsExecution); ok {
+		diagnostics.HostOperation("workspace.finalize_native_work", r.currentTime(), nil, true)
+		defer func() {
+			diagnostics.HostOperation("workspace.finalize_native_work", r.currentTime(), resultErr, false)
+		}()
+	}
+	finalizationReq := req
+	finalizationReq.runtimePhase = "finalizing"
+	ctx = r.withCacheWaitObserver(ctx, finalizationReq)
+	if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "finalizing", r.now()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
+		return failedStep("validation", err)
+	} else if err != nil && r.logger != nil {
+		r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+	}
+	defer r.startRuntimeHeartbeat(ctx, finalizationReq)()
+	commands, canRun := backend.(workspace.ReviewCommandRunner)
+	heads, canRead := backend.(workspace.HeadProvider)
+	tree, canVerify := backend.(workspace.ReviewTreeVerifier)
+	if !canRun || !canRead {
+		return failedStep("validation", errors.New("workspace cannot validate the finalized native head"))
+	}
+	if canVerify {
+		if err := tree.VerifyReviewTree(ctx, info, issue); err != nil {
+			return failedStep("validation", err)
+		}
+	}
+	head, err := heads.Head(ctx, info, issue)
+	if err != nil {
+		return failedStep("validation", err)
+	}
+	validationIssue := issue
+	validationIssue.PullRequestHeadSHA = strings.TrimSpace(head)
+	validationIssue.IsolateReviewCommands = true
+	binding, bindingErr := r.sourceStep(ctx, req, backend, info, issue, "validation")
+	var previous tracker.NativeStepReceipt
+	if bindingErr == nil {
+		previous, bindingErr = r.loadStep(ctx, req.Execution, binding)
+	}
+	var receipt gate.CommandResult
+	runErr := bindingErr
+	reusedReceipt := false
+	if runErr == nil {
+		if previous.Step != "" && previous.Validation != nil && previous.Validation.Command == command && previous.Validation.ExitCode == 0 && previous.Validation.HeadSHA == head {
+			receipt = *previous.Validation
+			reusedReceipt = true
+		} else if r.remoteCheckClient != nil && strings.TrimSpace(info.Path) != "" {
+			receipt, runErr = r.runRemoteValidationCommand(ctx, &req, info, validationIssue, command)
+		} else {
+			cmdCtx, cmdCancel := context.WithCancel(ctx)
+			cmdCtx = r.withCommandOutputActivity(cmdCtx, req, cmdCancel)
+			receipt, runErr = commands.RunReviewCommand(cmdCtx, info, validationIssue, command)
+			cmdCancel()
+		}
+	}
+	if !receipt.StartedAt.IsZero() {
+		receipt.TimingStage = "finalization"
+	}
+	r.recordPipeline(req, receipt.PipelineTiming("finalization"))
+	if runErr != nil {
+		return failedStep("validation", runErr)
+	}
+	if receipt.ExitCode != 0 {
+		if err := r.observeFinalizingPhaseAt(ctx, req, receipt.FinishedAt); err != nil {
+			return failedStep("validation", err)
+		}
+		if shouldAttributeGateFailure(req, issue, receipt) {
+			baseCtx, baseCancel := context.WithCancel(ctx)
+			baseCtx = r.withCommandOutputActivity(baseCtx, req, baseCancel)
+			attributeCommandFailure(baseCtx, commands, info, validationIssue, issue.BaseRef, &receipt)
+			baseCancel()
+		} else {
+			gate.NormalizeCommandAttribution(issue.BaseRef, receipt.HeadSHA, &receipt)
+		}
+		receipt.Stage = gate.StageSourceFinalization
+		receipt = tracker.PublicGateResult(receipt)
+		err = &workspace.ValidationError{Stage: workspace.ValidationStageSourceFinalization, Result: receipt, Output: receipt.Output, Err: fmt.Errorf("exit status %d", receipt.ExitCode)}
+		if recordErr := recorder.RecordSourceValidation(ctx, receipt); recordErr != nil {
+			err = errors.Join(err, recordErr)
+		}
+		return failedStep("validation", err)
+	}
+	if !reusedReceipt {
+		if _, ok := stepExecution(req.Execution); ok {
+			if err := r.observeFinalizingPhaseAt(ctx, req, receipt.FinishedAt); err != nil {
+				return failedStep("validation", err)
+			}
+		}
+	}
+	binding.Validation = &receipt
+	if err := r.recordStep(ctx, req.Execution, binding); err != nil {
+		return failedStep("validation", err)
+	}
+	if err := recorder.RecordSourceValidation(ctx, receipt); err != nil {
+		return failedStep("validation", err)
+	}
+	phaseCompleted := req.phaseReceipts && completedSourceDisposition(retained.message) && (!canVerify || tree.VerifyReviewTree(ctx, info, issue) == nil)
+	if phaseCompleted {
+		if err := r.publishItemPhase(ctx, req, backend, info, issue, "project_gate", command); err != nil {
+			return failedStep("validation", err)
+		}
+	}
+	retained.validation = &receipt
 	return nil
 }
 
+func shouldAttributeGateFailure(req RunRequest, issue workspace.Issue, receipt gate.CommandResult) bool {
+	if req.Attempt > 1 {
+		return true
+	}
+	return issue.NativeRework && hasPriorGateFailure(req, receipt.Command)
+}
+
+func shouldAttributeLandingGateFailure(req RunRequest, command string) bool {
+	if req.Attempt > 1 {
+		return true
+	}
+	return hasPriorGateFailure(req, command)
+}
+
+func hasPriorGateFailure(req RunRequest, command string) bool {
+	for _, cmd := range req.PriorAttempt.Validator.Commands {
+		if cmd.ExitCode != 0 && (command == "" || cmd.Command == command) {
+			return true
+		}
+	}
+	if req.Execution == nil {
+		return false
+	}
+	for _, attempt := range req.Execution.Recovery().Attempts {
+		if attempt.Current || attempt.Runtime == nil {
+			continue
+		}
+		if v := attempt.Runtime.Validation; v != nil && v.ExitCode != 0 && (command == "" || v.Command == command) {
+			return true
+		}
+		if l := attempt.Runtime.Landing; l != nil && l.GateFailed && (l.Gate == nil || command == "" || l.Gate.Command == command) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approved bool, err error) {
+	approved, version, publish, err := r.evaluateNativeReview(ctx, req)
+	if err != nil {
+		return false, err
+	}
+	if publish != nil {
+		if err := publish(ctx); err != nil {
+			return false, err
+		}
+	}
+	if !approved {
+		return false, nil
+	}
+	if version == nil {
+		return true, nil
+	}
+	err = failedStep("review", r.publishReviewedPhase(ctx, req, "implementation_review", version))
+	return err == nil, err
+}
+
+func (r *Runner) evaluateNativeReview(ctx context.Context, req RunRequest) (approved bool, version *tracker.ChangeVersion, publish func(context.Context) error, err error) {
 	defer func() { err = failedStep("review", err) }()
 	workflow, runtime, _, _ := r.runtimeSnapshot()
 	if gate.AutomatedReviewMode(workflow.Config.Gate) != gate.AutomatedReviewRequired {
-		return true, nil
+		return true, nil, nil, nil
 	}
 	execution, ok := req.Execution.(NativeReviewExecution)
 	if !ok {
-		return false, errors.New("required native implementation review producer is unavailable")
+		return false, nil, nil, errors.New("required native implementation review producer is unavailable")
 	}
 	selection, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleReview)
 	cancel := func() {}
@@ -2109,17 +2333,20 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 	}
 	defer cancel()
 	if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "review", r.now()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
-		return false, err
+		return false, nil, nil, err
 	} else if err != nil && r.logger != nil {
 		r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
 	}
-	defer r.startRuntimeHeartbeat(ctx, req)()
+	reviewReq := req
+	reviewReq.runtimePhase = "review"
+	stopHeartbeat := r.startRuntimeHeartbeat(ctx, reviewReq)
+	defer stopHeartbeat()
 	input, err := execution.ReviewVersion(ctx)
 	if err != nil || input.Version == nil {
-		return err == nil, err
+		return err == nil, nil, nil, err
 	}
 	if routeErr != nil {
-		return false, routeErr
+		return false, nil, nil, routeErr
 	}
 	expectedModel := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, RoleReview, selection))
 	if configured := agentselect.ConfiguredSelection(agentselect.ConfiguredRequest{Issue: req.Issue, BaseModel: expectedModel, Role: RoleReview, Config: workflow.Config, BackendConfig: backend}); configured.Err == nil && configured.Model != "" {
@@ -2127,7 +2354,7 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 	}
 	reviewWorkspace, cleanupReview, err := prepareNoChangeReviewWorkspace(ctx, req, input)
 	if err != nil {
-		return false, err
+		return false, nil, nil, err
 	}
 	defer func() { err = errors.Join(err, cleanupReview()) }()
 	request := ValidatorRequest{usageExecution: req.Execution, workAttemptID: req.WorkAttemptID, generation: req.Generation, observationPeer: req.observationPeer, retainedReview: reviewWorkspace, implementationReview: true, Discussion: input.Discussion, Issue: noChangeReviewIssue(req.Issue, input.NoChange), NativeVersion: input.Version, Diff: input.Diff, EvidenceContinuation: input.EvidenceContinuation, Evidence: input.Evidence, Commands: input.Commands, StartedAt: r.now(), SelectorContext: req.SelectorContext, OnUsageUpdate: req.OnUsageUpdate}
@@ -2136,13 +2363,14 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 	}
 	binding, err := validationStepBinding(req.Execution, input, "review")
 	if err != nil {
-		return false, err
+		return false, nil, nil, err
 	}
 	previous, err := r.loadStep(ctx, req.Execution, binding)
 	if err != nil {
-		return false, failedStep("review", err)
+		return false, nil, nil, failedStep("review", err)
 	}
 	request.complete = func(ctx context.Context, result gate.ValidatorResult, finalization *sessionmodel.Finalization) (gate.ValidatorResult, error) {
+		stopHeartbeat()
 		cfg := gate.Effective(workflow.Config.Gate).Validator
 		cfg.Enabled = true
 		if decision, stopped := gate.EvaluateValidator(cfg, result); stopped {
@@ -2163,6 +2391,7 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 	}
 	if previous.Step != "" && previous.Validator != nil && previous.Validator.Verdict == gate.ValidatorVerdictPass &&
 		agentselect.VerifyStageExecutionIdentity(RoleReview, selection.BackendID, backend.Kind, expectedModel, previousIdentity, agentselect.HasExplicitStageSelection(workflow.Config.EffectiveModelSelection(), RoleReview)) == nil {
+		stopHeartbeat()
 		result = *previous.Validator
 		err = r.observeFinalizingPhase(ctx, req)
 		if err == nil {
@@ -2174,20 +2403,24 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 	} else {
 		result, err = r.Validate(ctx, request)
 	}
+	stopHeartbeat()
 	if err != nil {
-		return false, err
+		return false, nil, nil, err
 	}
-	if err := r.observeFinalizingPhase(ctx, req); err != nil {
-		return false, failedStep("review_publication", err)
-	}
-	if err := execution.RecordReview(ctx, result); err != nil {
-		return false, failedStep("review_publication", err)
+	recordedResult := result
+	publish = func(pubCtx context.Context) error {
+		if err := r.observeFinalizingPhase(pubCtx, req); err != nil {
+			return failedStep("review", failedStep("review_publication", err))
+		}
+		if err := execution.RecordReview(pubCtx, recordedResult); err != nil {
+			return failedStep("review", failedStep("review_publication", err))
+		}
+		return nil
 	}
 	if result.Verdict != gate.ValidatorVerdictPass {
-		return false, nil
+		return false, nil, publish, nil
 	}
-	err = r.publishReviewedPhase(ctx, req, "implementation_review", input.Version)
-	return err == nil, err
+	return true, input.Version, publish, nil
 }
 
 func (r *Runner) recordPipeline(req RunRequest, timing gate.PipelineTiming) {

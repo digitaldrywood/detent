@@ -314,16 +314,29 @@ func testNativeStopDuringHostFinalization(t *testing.T, mode string) {
 		stopRunning()
 	})
 	var info workspace.Info
-	select {
-	case info = <-backend.started:
-	case <-testenv.WaitContext(t, t.Context()).Done():
-		state, err := orch.State(t.Context())
-		t.Logf("running=%+v blocked=%+v error=%v", state.Running, state.Blocked, err)
-		t.Fatal("host check did not start")
-	}
-	identity, err := os.ReadFile(filepath.Join(info.Path, ".git"))
-	if err != nil {
-		t.Fatal(err)
+	var identity []byte
+	if strings.HasPrefix(mode, "drain during publication") {
+		close(backend.resume)
+		select {
+		case <-publicationStarted:
+		case <-testenv.WaitContext(t, t.Context()).Done():
+			state, err := orch.State(t.Context())
+			t.Logf("running=%+v blocked=%+v error=%v", state.Running, state.Blocked, err)
+			t.Fatal("publication did not start")
+		}
+	} else {
+		select {
+		case info = <-backend.started:
+		case <-testenv.WaitContext(t, t.Context()).Done():
+			state, err := orch.State(t.Context())
+			t.Logf("running=%+v blocked=%+v error=%v", state.Running, state.Blocked, err)
+			t.Fatal("host check did not start")
+		}
+		var err error
+		identity, err = os.ReadFile(filepath.Join(info.Path, ".git"))
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	state, err := orch.State(t.Context())
 	if err != nil {
@@ -335,14 +348,6 @@ func testNativeStopDuringHostFinalization(t *testing.T, mode string) {
 		h.scheduler.mu.Unlock()
 		if originalClaim.lease.ID == "" || originalClaim.lease.FencingToken == 0 {
 			t.Fatal("finalization has no fenced native claim")
-		}
-		if strings.HasPrefix(mode, "drain during publication") {
-			close(backend.resume)
-			select {
-			case <-publicationStarted:
-			case <-testenv.WaitContext(t, t.Context()).Done():
-				t.Fatal("publication did not start")
-			}
 		}
 		h.native.SlotFreed()
 		if statusDiscovery {
@@ -379,8 +384,12 @@ func testNativeStopDuringHostFinalization(t *testing.T, mode string) {
 			t.Fatal("discovery drain changed finalization claim custody")
 		}
 		detail, err := h.admin.Change(t.Context(), current.WorkItemID, change.ID)
-		if err != nil || detail.Change.CurrentVersion != published.ID || len(detail.Versions) != 1 {
-			t.Fatalf("drain changed publication before finalization settled: %+v, %v", detail, err)
+		if strings.HasPrefix(mode, "drain during publication") {
+			if err != nil || detail.Change.CurrentVersion != published.ID || len(detail.Versions) != 1 {
+				t.Fatalf("drain changed publication before finalization settled: %+v, %v", detail, err)
+			}
+		} else if err != nil || len(detail.Versions) != 2 || detail.Change.CurrentVersion == published.ID {
+			t.Fatalf("drain during validation lost published version: %+v, %v", detail, err)
 		}
 		if strings.HasPrefix(mode, "drain during validation") {
 			close(backend.resume)
@@ -488,8 +497,8 @@ func testNativeStopDuringHostFinalization(t *testing.T, mode string) {
 		t.Fatalf("stopped host check published source or lost its destination: lane=%s changes=%+v", lane, changes)
 	}
 	detail, err := h.admin.Change(t.Context(), current.WorkItemID, change.ID)
-	if err != nil || detail.Change.CurrentVersion != published.ID || len(detail.Versions) != 1 || detail.Versions[0].HeadSHA != published.HeadSHA {
-		t.Fatalf("stop replaced the published head with the recovered checkpoint: %+v, %v", detail, err)
+	if err != nil || len(detail.Versions) != 2 || detail.Versions[0].HeadSHA != published.HeadSHA {
+		t.Fatalf("stop corrupted published versions: %+v, %v", detail, err)
 	}
 	if _, err := os.Stat(filepath.Join(info.Path, "CHANGE.md")); err != nil {
 		t.Fatalf("stopped worktree was removed: %v", err)

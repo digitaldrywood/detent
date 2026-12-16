@@ -65,7 +65,7 @@ func TestIndependentFailureReviewResume(t *testing.T) {
 			source := tracker.NativeAttempt{NativeRunData: tracker.NativeRunData{AttemptID: version.AttemptID, RunID: version.RunID, PolicyID: version.PolicyID, CompletionBody: message, Disposition: &tracker.NativeDisposition{Status: "complete"}}, Status: "succeeded"}
 			ref := &tracker.NativeChangeReference{ChangeID: version.ChangeID, VersionID: version.ID, HeadSHA: head}
 			recovery := tracker.NativeRecovery{Change: ref, Lease: tracker.NativeLease{PolicyID: version.PolicyID}, Attempts: []tracker.NativeAttempt{source}, Issue: tracker.NativeIssue{DependencyReady: !test.pending, Blockers: []tracker.NativeDependency{{ID: "wi_repair", Terminal: !test.pending, State: "Done"}}}, ChangeDetail: &tracker.ChangeDetail{Change: tracker.ChangeRequest{ID: version.ChangeID, CurrentVersion: version.ID}, Versions: []tracker.ChangeVersion{version}}}
-			prior := tracker.ChangeReview{ID: "source-review", VersionID: version.ID, Decision: "approved", CreatedAt: now.Add(-time.Hour), ImplementationReview: &gate.ValidatorResult{Verdict: "pass", VersionID: version.ID, BaseSHA: base, HeadSHA: head, Summary: "Retained source review", SessionID: 17}}
+			prior := tracker.ChangeReview{ID: "source-review", VersionID: version.ID, Decision: "approved", CreatedAt: now.Add(-time.Hour), ImplementationReview: &gate.ValidatorResult{Submitted: true, Verdict: "pass", Score: 1, VersionID: version.ID, BaseSHA: base, HeadSHA: head, Summary: "Retained source review", SessionID: 17}}
 			recovery.ChangeDetail.Reviews = []tracker.ChangeReview{prior}
 			originalState := tracker.NativeStepReviewState(recovery)
 			diagnostic := "source.go:4:2: independent input failure"

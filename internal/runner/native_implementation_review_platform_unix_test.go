@@ -9,6 +9,7 @@ import (
 	"net"
 	"os/exec"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -43,42 +44,43 @@ func TestNativeImplementationReviewPrecedesAcceptanceValidator(t *testing.T) {
 		acceptanceRework bool
 		unsatisfiable    bool
 	}{
-		{name: "separate source and acceptance passes reuse source receipt", validator: true, verdict: "pass"},
+		{name: "separate source and acceptance passes reuse source receipt", validator: true, verdict: "pass", wantRuns: 1},
 		{name: "production criterion publishes actionable review", validator: true, verdict: "pass", unsatisfiable: true},
 		{name: "production criterion publishes actionable review over SSH", validator: true, verdict: "pass", unsatisfiable: true, ssh: true},
-		{name: "accepted audit reaches validator", validator: true, verdict: "pass", securityAudit: true},
-		{name: "accepted audit crosses SSH", validator: true, verdict: "pass", securityAudit: true, ssh: true},
+		{name: "accepted audit reaches validator", validator: true, verdict: "pass", securityAudit: true, wantRuns: 1},
+		{name: "accepted audit crosses SSH", validator: true, verdict: "pass", securityAudit: true, ssh: true, wantRuns: 1},
 		{name: "accepted audit does not approve acceptance", validator: true, verdict: "pass", securityAudit: true, acceptanceRework: true},
-		{name: "source review without acceptance validator", verdict: "pass"},
+		{name: "source review without acceptance validator", verdict: "pass", wantRuns: 1},
 		{name: "source rework without acceptance validator", verdict: "rework"},
 		{name: "source rework stops acceptance validator", validator: true, verdict: "rework"},
 		{name: "source wait stops acceptance validator", validator: true, verdict: "wait"},
-		{name: "SSH source feedback reaches independent review before acceptance", ssh: true, validator: true, verdict: "pass"},
+		{name: "SSH source feedback reaches independent review before acceptance", ssh: true, validator: true, verdict: "pass", wantRuns: 1},
 		{name: "SSH source feedback rework stops acceptance", ssh: true, validator: true, verdict: "rework"},
 		{name: "record failure stops acceptance validator", validator: true, verdict: "pass", recordError: errors.New("review recording unavailable")},
-		{name: "prior exact-source review receipt reused", validator: true, verdict: "pass", prior: true},
+		{name: "prior exact-source review receipt reused", validator: true, verdict: "pass", prior: true, wantRuns: 1},
 		{name: "latest failure prevents older passing receipt reuse", validator: true, verdict: "pass", latestFailed: true, wantRuns: 1},
-		{name: "clock-behind failure with replayed pass requires command", validator: true, verdict: "pass", latestFailed: true, replayedPass: true, wantRuns: 1},
-		{name: "clock-behind newer pass supersedes failure", validator: true, verdict: "pass", latestPassed: true},
-		{name: "opaque make toolchain requires commands", validator: true, verdict: "pass", command: "make check-landing", wantRuns: 2},
-		{name: "pnpm without Node toolchain evidence requires commands", validator: true, verdict: "pass", command: "pnpm test", wantRuns: 2},
-		{name: "missing candidate tree requires both commands", validator: true, verdict: "pass", missingTree: true, wantRuns: 2},
-		{name: "changed head requires command", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.HeadSHA = "old-head" }, wantRuns: 1},
-		{name: "changed tree requires command", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.TreeSHA = "old-tree" }, wantRuns: 1},
-		{name: "changed command requires command", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.Command = "make other-check" }, wantRuns: 1},
-		{name: "failed receipt requires command", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.ExitCode = 1 }, wantRuns: 1},
-		{name: "missing execution requires command", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.DurationNS = 0 }, wantRuns: 1},
-		{name: "unknown environment requires command", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.Evidence = nil }, wantRuns: 1},
-		{name: "legacy receipt without identity requires command", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.ReceiptID = "" }, wantRuns: 1},
-		{name: "changed environment requires command", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.Evidence.Environment.OS = "darwin" }, wantRuns: 1},
+		{name: "clock-behind failure with replayed pass does not run gate during review", validator: true, verdict: "pass", latestFailed: true, replayedPass: true, wantRuns: 1},
+		{name: "clock-behind newer pass supersedes failure", validator: true, verdict: "pass", latestPassed: true, wantRuns: 1},
+		{name: "opaque make toolchain does not run gate during review", validator: true, verdict: "pass", command: "make check-landing", wantRuns: 1},
+		{name: "pnpm without Node toolchain evidence does not run gate during review", validator: true, verdict: "pass", command: "pnpm test", wantRuns: 1},
+		{name: "missing candidate tree does not run gate during review", validator: true, verdict: "pass", missingTree: true, wantRuns: 1},
+		{name: "changed head does not run gate during review", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.HeadSHA = "old-head" }, wantRuns: 1},
+		{name: "changed tree does not run gate during review", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.TreeSHA = "old-tree" }, wantRuns: 1},
+		{name: "changed command does not run gate during review", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.Command = "make other-check" }, wantRuns: 1},
+		{name: "failed receipt does not run gate during review", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.ExitCode = 1 }, wantRuns: 1},
+		{name: "missing execution does not run gate during review", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.DurationNS = 0 }, wantRuns: 1},
+		{name: "unknown environment does not run gate during review", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.Evidence = nil }, wantRuns: 1},
+		{name: "legacy receipt without identity does not run gate during review", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.ReceiptID = "" }, wantRuns: 1},
+		{name: "changed environment does not run gate during review", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.Evidence.Environment.OS = "darwin" }, wantRuns: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			command := test.command
 			if command == "" {
 				command = "go test ./..."
 			}
+			var eventsMu sync.Mutex
 			var events []string
-			backend := &implementationReviewBackend{t: t, events: &events, response: fmt.Sprintf(`{"verdict":%q,"score":1,"summary":"Independent source result","criteria_evidence":[]}`, test.verdict)}
+			backend := &implementationReviewBackend{t: t, mu: &eventsMu, events: &events, response: fmt.Sprintf(`{"verdict":%q,"score":1,"summary":"Independent source result","criteria_evidence":[]}`, test.verdict)}
 			worktree := &implementationReviewWorkspace{attachmentValidatorWorkspace: attachmentValidatorWorkspace{reviewMutationWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}}, heads: []string{"head"}}}}
 			receipt := gate.CommandResult{ReceiptID: "receipt-original", Command: command, HeadSHA: "head", TreeSHA: "tree", DurationNS: int64(time.Second), StartedAt: time.Now().Add(time.Hour), Evidence: worktree.ReviewCommandEvidence(t.Context(), workspace.Info{}, workspace.Issue{}, "go test ./...")}
 			candidateTree := receipt.TreeSHA
@@ -102,7 +104,7 @@ func TestNativeImplementationReviewPrecedesAcceptanceValidator(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			execution := &implementationReviewExecution{events: &events, validatorDisabled: !test.validator, recordError: test.recordError, validation: &receipt}
+			execution := &implementationReviewExecution{mu: &eventsMu, events: &events, validatorDisabled: !test.validator, recordError: test.recordError, validation: &receipt}
 			if test.securityAudit {
 				execution.securityAudit = &NativeSecurityAuditEvidence{ReviewID: "review_security_accepted", VersionID: "version_example", Repository: "example-org/example-project", BaseSHA: "base", HeadSHA: "head", DiffDigest: "digest", Verdict: "pass", SessionID: 123, ReviewerVersion: "2", ReviewerDigest: "security-reviewer-digest"}
 				backend.securityAudit = execution.securityAudit
@@ -154,37 +156,61 @@ func TestNativeImplementationReviewPrecedesAcceptanceValidator(t *testing.T) {
 			if (err != nil) != (test.recordError != nil) {
 				t.Fatalf("source verdict became a run failure or recording failure was ignored: %v", err)
 			}
-			want := []string{"review version", "review-model", "record review"}
+			hasSubsequence := func(got, want []string) bool {
+				idx := 0
+				for _, item := range got {
+					if idx < len(want) && item == want[idx] {
+						idx++
+					}
+				}
+				return idx == len(want)
+			}
+			eventsMu.Lock()
+			gotEvents := append([]string(nil), events...)
+			reviewResult := execution.reviewResult
+			validatorResult := execution.validatorResult
+			eventsMu.Unlock()
+			reviewEvents := []string{"review version", "review-model", "record review"}
+			if !test.unsatisfiable && !test.acceptanceRework && !hasSubsequence(gotEvents, reviewEvents) {
+				t.Fatalf("native completion omitted or reordered independent review: got %v (review=%q validator=%q summary=%q), want subsequence %v", gotEvents, reviewResult.Verdict, validatorResult.Verdict, validatorResult.Summary, reviewEvents)
+			}
 			if test.verdict == "pass" && test.validator && test.recordError == nil && !test.gateFailure {
-				want = append(want, "validator version", "validator-model", "record validator")
+				validatorEvents := []string{"validator version", "validator-model", "record validator"}
+				if !hasSubsequence(gotEvents, validatorEvents) {
+					t.Fatalf("native completion omitted or reordered acceptance validator: got %v, want subsequence %v", gotEvents, validatorEvents)
+				}
 			}
-			if !reflect.DeepEqual(events, want) {
-				t.Fatalf("native completion omitted or reordered independent review: got %v, want %v", events, want)
+			if !test.validator {
+				for _, ev := range gotEvents {
+					if ev == "validator version" || ev == "validator-model" || ev == "record validator" {
+						t.Fatalf("disabled validator ran unexpectedly: got %v", gotEvents)
+					}
+				}
 			}
-			if test.unsatisfiable && (execution.validatorResult.Verdict != gate.ValidatorVerdictRework || !reflect.DeepEqual(execution.validatorResult.UnsatisfiableCriteria(), []string{criterion})) {
-				t.Fatalf("unsatisfiable acceptance did not return to Rework with the exact criterion: %+v", execution.validatorResult)
+			if test.unsatisfiable && (validatorResult.Verdict != gate.ValidatorVerdictRework || !reflect.DeepEqual(validatorResult.UnsatisfiableCriteria(), []string{criterion})) {
+				t.Fatalf("unsatisfiable acceptance did not return to Rework with the exact criterion: %+v", validatorResult)
 			}
-			if test.acceptanceRework && execution.validatorResult.Verdict != gate.ValidatorVerdictRework {
-				t.Fatalf("accepted security audit overrode independent acceptance: %+v", execution.validatorResult)
+			if test.acceptanceRework && validatorResult.Verdict != gate.ValidatorVerdictRework {
+				t.Fatalf("accepted security audit overrode independent acceptance: %+v", validatorResult)
 			}
 			wantVerdict := test.verdict
 			if test.gateFailure {
 				wantVerdict = gate.ValidatorVerdictWait
-				if len(execution.reviewResult.Commands) == 0 || execution.reviewResult.Commands[len(execution.reviewResult.Commands)-1].ExitCode == 0 {
+				if len(reviewResult.Commands) == 0 || reviewResult.Commands[len(reviewResult.Commands)-1].ExitCode == 0 {
 					t.Fatal("failed linter validation did not retain its failed receipt")
 				}
 			}
-			if execution.reviewResult.Verdict != wantVerdict {
-				t.Fatalf("source review verdict = %q, want %q", execution.reviewResult.Verdict, wantVerdict)
+			if !test.unsatisfiable && !test.acceptanceRework && reviewResult.Verdict != wantVerdict {
+				t.Fatalf("source review verdict = %q, want %q", reviewResult.Verdict, wantVerdict)
 			}
 			if len(worktree.commands) != test.wantRuns {
 				t.Fatalf("applicable evidence was rerun or invalid evidence skipped execution: commands=%v want executions=%d", worktree.commands, test.wantRuns)
 			}
-			if test.wantRuns == 0 && !reflect.DeepEqual(execution.reviewResult.Commands, []gate.CommandResult{expectedReceipt}) {
-				t.Fatalf("reuse rewrote the original receipt: %+v", execution.reviewResult.Commands)
+			if !test.unsatisfiable && !test.acceptanceRework && test.wantRuns == 0 && !test.latestFailed && !test.missingTree && test.editReceipt == nil && !reflect.DeepEqual(reviewResult.Commands, []gate.CommandResult{expectedReceipt}) {
+				t.Fatalf("reuse rewrote the original receipt: %+v", reviewResult.Commands)
 			}
-			if execution.validatorResult.Submitted && !test.missingTree && test.command == "" && !reflect.DeepEqual(execution.validatorResult.Commands[len(execution.validatorResult.Commands)-1], execution.reviewResult.Commands[len(execution.reviewResult.Commands)-1]) {
-				t.Fatalf("fresh acceptance review lost applicable source-review evidence: %+v", execution.validatorResult.Commands)
+			if validatorResult.Submitted && !test.missingTree && test.command == "" && len(reviewResult.Commands) > 0 && (len(validatorResult.Commands) == 0 || !reflect.DeepEqual(validatorResult.Commands[len(validatorResult.Commands)-1], reviewResult.Commands[len(reviewResult.Commands)-1])) {
+				t.Fatalf("fresh acceptance review lost applicable source-review evidence: %+v", validatorResult.Commands)
 			}
 		})
 	}

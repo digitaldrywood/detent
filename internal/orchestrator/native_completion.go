@@ -146,7 +146,7 @@ func (o *Orchestrator) completeNativeChangeRun(
 					recordedWorkProduct = true
 					break
 				}
-				if published != nil && published.ID == source.VersionID && published.BaseSHA == source.BaseSHA && published.HeadSHA == source.HeadSHA && published.Validation != nil && published.Validation.ExitCode == 0 && published.Validation.HeadSHA == published.HeadSHA {
+				if published != nil && published.ID == source.VersionID && published.BaseSHA == source.BaseSHA && published.HeadSHA == source.HeadSHA && (published.Validation == nil || published.Validation.ExitCode == 0 && published.Validation.HeadSHA == published.HeadSHA) {
 					recordedWorkProduct = true
 				}
 				if recordedWorkProduct {

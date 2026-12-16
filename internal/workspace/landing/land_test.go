@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1383,6 +1384,73 @@ func TestNoChangeBaseVerification(t *testing.T) {
 				if check.err != nil || check.res.BaseBefore != reviewedBase || check.res.BaseRef != "main" {
 					t.Fatalf("%s() = (%+v, %v), want BaseBefore=%s BaseRef=main", check.label, check.res, check.err, reviewedBase)
 				}
+			}
+		})
+	}
+}
+
+func TestLocalGitNativeLandingUnreceiptedHeadValidatesOnce(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		method      string
+		advanceBase bool
+		failGate    bool
+	}{
+		{name: "moved base with rebase validates once on rebased SHA", method: "rebase", advanceBase: true},
+		{name: "moved base with squash validates once on integrated SHA", method: "squash", advanceBase: true},
+		{name: "clean base with squash validates once", method: "squash"},
+		{name: "failing gate on moved base refuses without pushing", method: "rebase", advanceBase: true, failGate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newLandingFixture(t)
+			if tc.advanceBase {
+				f.advanceMain(t, "moved.txt", "base moved\n")
+			}
+			before := f.remoteMain(t)
+			trace := filepath.Join(t.TempDir(), "gate-runs.log")
+			cmd := fmt.Sprintf("git rev-parse HEAD >> %q && test -f feature.txt", trace)
+			if tc.advanceBase {
+				cmd += " && test -f moved.txt"
+			}
+			if tc.failGate {
+				cmd = fmt.Sprintf("git rev-parse HEAD >> %q && printf 'lint-error-sentinel\\n' && exit 1", trace)
+			}
+			result, err := f.backend.LandChange(t.Context(), f.info, f.issue, workspace.LandOptions{
+				Native:            true,
+				HeadSHA:           f.head,
+				Method:            tc.method,
+				TargetBranch:      "main",
+				Message:           "Land unreceipted head",
+				ValidationCommand: cmd,
+			})
+			data, readErr := os.ReadFile(trace)
+			if readErr != nil {
+				t.Fatalf("read gate trace: %v", readErr)
+			}
+			heads := strings.Fields(string(data))
+			if tc.failGate {
+				var valErr *workspace.ValidationError
+				if !errors.As(err, &valErr) || !strings.Contains(valErr.Output, "lint-error-sentinel") || f.remoteMain(t) != before {
+					t.Fatalf("failing unreceipted landing = (%+v, %v), want ValidationError without push", result, err)
+				}
+				if slices.Contains(heads, f.head) {
+					t.Fatalf("gate command ran on stale un-rebased head %s: %v", f.head, heads)
+				}
+				return
+			}
+			if len(heads) != 1 {
+				t.Fatalf("gate command ran %d times (%v), want 1", len(heads), heads)
+			}
+			if err != nil {
+				t.Fatalf("LandChange() error = %v", err)
+			}
+			if result.MergeSHA == "" || f.remoteMain(t) != result.MergeSHA {
+				t.Fatalf("remote main = %s, want %s", f.remoteMain(t), result.MergeSHA)
+			}
+			if heads[0] != result.MergeSHA || result.Gate.HeadSHA != result.MergeSHA || result.Gate.ExitCode != 0 {
+				t.Fatalf("gate ran on %v, result.Gate = %+v, want MergeSHA=%s ExitCode=0", heads, result.Gate, result.MergeSHA)
 			}
 		})
 	}
