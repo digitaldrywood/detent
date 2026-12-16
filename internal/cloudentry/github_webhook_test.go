@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -216,6 +217,165 @@ func TestSharedEntryProxyGitHubRouteRefreshIsolation(t *testing.T) {
 	}
 }
 
+func TestSharedEntryProxyGitHubMCPBindReadFailureReconcilesRoutes(t *testing.T) {
+	t.Parallel()
+	secret := []byte("example-webhook-secret")
+	var failAlphaRefresh atomic.Bool
+	var alphaBound atomic.Bool
+	var alphaDeliveries, betaDeliveries atomic.Int64
+
+	f := newEntryFixture(t, func(cfg *Config) {
+		cfg.GitHubWebhookSecret = secret
+		baseTransport := cfg.Transport
+		cfg.Transport = func(organization Organization) (http.RoundTripper, error) {
+			next, err := baseTransport(organization)
+			if err != nil {
+				return nil, err
+			}
+			return roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/internal/v1/github/repositories":
+					if organization.ID == "org_beta" {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`["example-org/beta","example-org/shared"]`)),
+							Request:    r,
+						}, nil
+					}
+					if failAlphaRefresh.Load() {
+						return &http.Response{
+							StatusCode: http.StatusServiceUnavailable,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader("")),
+							Request:    r,
+						}, nil
+					}
+					body := `["example-org/alpha"]`
+					if alphaBound.Load() {
+						body = `["example-org/alpha","example-org/shared"]`
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(body)),
+						Request:    r,
+					}, nil
+				case "/internal/v1/github/webhook":
+					switch organization.ID {
+					case "org_alpha":
+						alphaDeliveries.Add(1)
+					case "org_beta":
+						betaDeliveries.Add(1)
+					}
+					return &http.Response{
+						StatusCode: http.StatusAccepted,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"duplicate":false}`)),
+						Request:    r,
+					}, nil
+				case "/organizations/org_alpha/mcp":
+					alphaBound.Store(true)
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       errReadCloser{err: io.ErrUnexpectedEOF},
+						Request:    r,
+					}, nil
+				default:
+					return next.RoundTrip(r)
+				}
+			}), nil
+		}
+	})
+
+	for _, id := range []string{"org_alpha", "org_beta"} {
+		organization, err := f.service.readyOrganization(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.service.refreshGitHubRoutes(t.Context(), organization); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	alice := newBrowser(t, f.service.Handler())
+	if location := alice.Login("/organizations/org_alpha/organization", "user_alice:porg_alpha"); location != "/organizations/org_alpha/organization" {
+		t.Fatalf("post-login location = %q", location)
+	}
+	var bootstrap struct {
+		CSRF string `json:"csrf_token"`
+	}
+	bootstrapResp := alice.Do(http.MethodGet, "/organizations/org_alpha/app/bootstrap", nil, map[string]string{"Accept": "application/json"})
+	if bootstrapResp.StatusCode != http.StatusOK {
+		t.Fatalf("bootstrap status = %d", bootstrapResp.StatusCode)
+	}
+	if err := json.Unmarshal([]byte(bootstrapResp.Body), &bootstrap); err != nil {
+		t.Fatal(err)
+	}
+	base, err := url.Parse(testPublicURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookies := alice.Jar.Cookies(base)
+
+	sendWebhook := func(repo string) *httptest.ResponseRecorder {
+		t.Helper()
+		payload := `{"repository":{"full_name":"` + repo + `"}}`
+		mac := hmac.New(sha256.New, secret)
+		_, _ = mac.Write([]byte(payload))
+		req := httptest.NewRequest(http.MethodPost, testPublicURL+"/api/v1/webhooks/github", strings.NewReader(payload)).WithContext(t.Context())
+		req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		req.Header.Set("X-GitHub-Delivery", "example-delivery")
+		req.Header.Set("X-GitHub-Event", "issues")
+		rec := httptest.NewRecorder()
+		f.service.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	bindMCP := func() *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, testPublicURL+"/organizations/org_alpha/mcp", strings.NewReader(`{"method":"tools/call","params":{"name":"bind_native_repository","arguments":{"input":{"repository":"example-org/shared"}}}}`)).WithContext(t.Context())
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", testPublicURL)
+		req.Header.Set("X-CSRF-Token", bootstrap.CSRF)
+		for _, cookie := range cookies {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		f.service.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	failAlphaRefresh.Store(true)
+	if rec := bindMCP(); rec.Code != http.StatusBadGateway {
+		t.Fatalf("mcp bind with failing body read and refresh status = %d, want 502", rec.Code)
+	}
+	if rec := sendWebhook("example-org/beta"); rec.Code != http.StatusAccepted || betaDeliveries.Load() != 1 {
+		t.Fatalf("beta exclusive webhook after mcp read+refresh failure = %d betaDeliveries=%d body=%s", rec.Code, betaDeliveries.Load(), rec.Body.String())
+	}
+	if rec := sendWebhook("example-org/shared"); rec.Code != http.StatusServiceUnavailable || alphaDeliveries.Load() != 0 || betaDeliveries.Load() != 1 {
+		t.Fatalf("shared webhook after mcp read+refresh failure = %d alphaDeliveries=%d betaDeliveries=%d body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
+	}
+
+	failAlphaRefresh.Store(false)
+	if rec := bindMCP(); rec.Code != http.StatusBadGateway {
+		t.Fatalf("mcp bind with failing body read and healthy refresh status = %d, want 502", rec.Code)
+	}
+	if rec := sendWebhook("example-org/shared"); rec.Code != http.StatusAccepted || alphaDeliveries.Load() != 1 || betaDeliveries.Load() != 2 {
+		t.Fatalf("shared webhook after mcp read failure with detached reconciliation = %d alphaDeliveries=%d betaDeliveries=%d body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type errReadCloser struct{ err error }
+
+func (e errReadCloser) Read([]byte) (int, error) { return 0, e.err }
+func (e errReadCloser) Close() error             { return nil }
+
 func TestPendingGitHubRepositories(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -269,6 +429,15 @@ func TestPendingGitHubRepositories(t *testing.T) {
 			respBody: `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid"}}`,
 		},
 		{
+			name:     "mcp bind_native_repository non-json response stays conservative",
+			method:   http.MethodPost,
+			path:     "/organizations/org_alpha/mcp",
+			reqBody:  `{"method":"tools/call","params":{"name":"bind_native_repository","arguments":{"input":{"repository":"Example-Org/Shared"}}}}`,
+			status:   http.StatusOK,
+			respBody: `event: message`,
+			want:     []string{"example-org/shared"},
+		},
+		{
 			name:    "unrelated mutation ignored",
 			method:  http.MethodPost,
 			path:    "/api/v2/organizations/org_alpha/test-mutation",
@@ -300,4 +469,17 @@ func TestPendingGitHubRepositories(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("mcp bind_native_repository body read error returns pending repo and error", func(t *testing.T) {
+		body := `{"method":"tools/call","params":{"name":"bind_native_repository","arguments":{"input":{"repository":"Example-Org/Shared"}}}}`
+		req := httptest.NewRequest(http.MethodPost, testPublicURL+"/organizations/org_alpha/mcp", strings.NewReader(body))
+		resp := &http.Response{StatusCode: http.StatusOK, Body: errReadCloser{err: io.ErrUnexpectedEOF}}
+		got, err := pendingGitHubRepositories(req, []byte(body), resp)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("err = %v, want io.ErrUnexpectedEOF", err)
+		}
+		if len(got) != 1 || got[0] != "example-org/shared" {
+			t.Fatalf("got %v, want [example-org/shared]", got)
+		}
+	})
 }

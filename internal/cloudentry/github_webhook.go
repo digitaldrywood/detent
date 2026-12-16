@@ -136,10 +136,11 @@ func pendingGitHubRepositories(request *http.Request, requestBody []byte, respon
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	if err != nil {
-		return nil, err
+		_ = response.Body.Close()
+		return []string{repository}, err
 	}
 	if err := response.Body.Close(); err != nil {
-		return nil, err
+		return []string{repository}, err
 	}
 	response.Body = io.NopCloser(bytes.NewReader(raw))
 	var frame struct {
@@ -149,7 +150,7 @@ func pendingGitHubRepositories(request *http.Request, requestBody []byte, respon
 		} `json:"result"`
 	}
 	if json.Unmarshal(raw, &frame) != nil {
-		return nil, nil
+		return []string{repository}, nil
 	}
 	trimmedError := bytes.TrimSpace(frame.Error)
 	if (len(trimmedError) != 0 && string(trimmedError) != "null") || frame.Result.IsError {

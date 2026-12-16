@@ -30,6 +30,7 @@ type githubRoutes struct {
 	pendingByOrganization map[string]map[string]uint64
 	pendingSeq            uint64
 	unavailable           map[string]bool
+	unloaded              map[string]struct{}
 	discoveryPending      bool
 }
 
@@ -63,6 +64,12 @@ func (s *Service) DiscoverOrganizations(ctx context.Context, organizations []ten
 				s.githubRoutes.unavailable = make(map[string]bool)
 			}
 			s.githubRoutes.unavailable[organization.ID] = true
+			if _, loaded := s.githubRoutes.byOrganization[organization.ID]; !loaded {
+				if s.githubRoutes.unloaded == nil {
+					s.githubRoutes.unloaded = make(map[string]struct{})
+				}
+				s.githubRoutes.unloaded[organization.ID] = struct{}{}
+			}
 			s.githubRoutes.mu.Unlock()
 			err = s.deps.StartTenant(ctx, &organization)
 		} else {
@@ -129,6 +136,10 @@ func (s *Service) Refresh(ctx context.Context, organization tenant.Organization,
 	}
 	if _, loaded := routes.byOrganization[organization.ID]; !loaded {
 		routes.unavailable[organization.ID] = true
+		if routes.unloaded == nil {
+			routes.unloaded = make(map[string]struct{})
+		}
+		routes.unloaded[organization.ID] = struct{}{}
 	}
 	refreshSeq := routes.pendingSeq
 	routes.mu.Unlock()
@@ -144,6 +155,12 @@ func (s *Service) Refresh(ctx context.Context, organization tenant.Organization,
 	defer routes.mu.Unlock()
 	if err != nil {
 		routes.unavailable[organization.ID] = true
+		if _, loaded := routes.byOrganization[organization.ID]; !loaded {
+			if routes.unloaded == nil {
+				routes.unloaded = make(map[string]struct{})
+			}
+			routes.unloaded[organization.ID] = struct{}{}
+		}
 		return err
 	}
 	for _, repository := range routes.byOrganization[organization.ID] {
@@ -160,6 +177,7 @@ func (s *Service) Refresh(ctx context.Context, organization tenant.Organization,
 	}
 	routes.byOrganization[organization.ID] = repositories
 	delete(routes.unavailable, organization.ID)
+	delete(routes.unloaded, organization.ID)
 	if orgPending := routes.pendingByOrganization[organization.ID]; len(orgPending) != 0 {
 		for repository, seq := range orgPending {
 			if seq > refreshSeq {
@@ -221,7 +239,7 @@ func (s *Service) Webhook(c echo.Context) error {
 			targetUnavailable = true
 		}
 	}
-	unavailable := s.githubRoutes.discoveryPending || targetUnavailable || (len(ids) == 0 && len(s.githubRoutes.unavailable) != 0)
+	unavailable := s.githubRoutes.discoveryPending || len(s.githubRoutes.unloaded) != 0 || targetUnavailable || (len(ids) == 0 && len(s.githubRoutes.unavailable) != 0)
 	s.githubRoutes.mu.Unlock()
 	if unavailable {
 		return fail(http.StatusServiceUnavailable, "tenant_unavailable", "GitHub repository routing is temporarily unavailable")

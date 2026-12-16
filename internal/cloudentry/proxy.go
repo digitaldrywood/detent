@@ -497,17 +497,18 @@ func (s *Service) proxy(c echo.Context) error {
 			}
 			if request.Method != http.MethodGet && request.Method != http.MethodHead && response.StatusCode < http.StatusBadRequest {
 				var pending []string
+				var pendingErr error
 				if len(s.config.GitHubWebhookSecret) != 0 {
-					pending, err = pendingGitHubRepositories(request, body, response)
-					if err != nil {
-						return err
-					}
+					pending, pendingErr = pendingGitHubRepositories(request, body, response)
 				}
 				refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request().Context()), githubRouteRefreshTimeout)
-				err := s.refreshGitHubRoutes(refreshCtx, organization, pending...)
+				refreshErr := s.refreshGitHubRoutes(refreshCtx, organization, pending...)
 				cancel()
-				if err != nil {
-					return err
+				if pendingErr != nil {
+					return pendingErr
+				}
+				if refreshErr != nil {
+					return refreshErr
 				}
 			}
 			if err := s.attemptDiffResponse(c, organization, body, response); err != nil {
