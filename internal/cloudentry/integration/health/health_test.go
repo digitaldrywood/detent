@@ -186,8 +186,10 @@ func TestEntryHealthLargeFleetReadinessAndSchema(t *testing.T) {
 	var tailUnavailable atomic.Bool
 	tailUnavailable.Store(true)
 	f.Seams.SetTransport(func(organization cloudentry.Organization) (http.RoundTripper, error) {
-		return entrytest.HandlerTransport{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			calls.Add(1)
+		return entrytest.HandlerTransport{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/internal/v1/health" {
+				calls.Add(1)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			if tailUnavailable.Load() && organization.ID == fmt.Sprintf("org_fleet_%02d", extraTenants-1) {
 				w.WriteHeader(http.StatusServiceUnavailable)
@@ -207,9 +209,9 @@ func TestEntryHealthLargeFleetReadinessAndSchema(t *testing.T) {
 		HubSchemaApplicable bool   `json:"hub_schema_applicable"`
 		SchemaFactsComplete bool   `json:"schema_facts_complete"`
 	}
-	probe := func() (int, healthPayload) {
+	probe := func(advance time.Duration) (int, healthPayload) {
 		t.Helper()
-		nowUnixNano.Add(int64(10 * time.Second))
+		nowUnixNano.Add(int64(advance))
 		rec := httptest.NewRecorder()
 		f.Service.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
 		var body healthPayload
@@ -219,15 +221,15 @@ func TestEntryHealthLargeFleetReadinessAndSchema(t *testing.T) {
 		return rec.Code, body
 	}
 
-	code, body := probe()
-	if code != http.StatusServiceUnavailable || body.Status != "unavailable" || body.SchemaFactsComplete {
-		t.Fatalf("first page before full sweep = %d %+v, want 503 incomplete", code, body)
+	code, body := probe(10 * time.Second)
+	if code != http.StatusOK || body.Status != "ok" || !body.HubSchemaApplicable || body.SchemaFactsComplete {
+		t.Fatalf("first page before full sweep = %d %+v, want 200 incomplete", code, body)
 	}
 	if got := calls.Load(); got != 8 {
 		t.Fatalf("first page tenant calls = %d, want 8", got)
 	}
 
-	code, body = probe()
+	code, body = probe(10 * time.Second)
 	if code != http.StatusServiceUnavailable || body.Status != "unavailable" || !body.MigrationsRunning || body.SchemaFactsComplete {
 		t.Fatalf("second page with migrating tail tenant = %d %+v, want 503 migrating", code, body)
 	}
@@ -236,13 +238,23 @@ func TestEntryHealthLargeFleetReadinessAndSchema(t *testing.T) {
 	}
 
 	tailUnavailable.Store(false)
-	code, body = probe()
+	code, body = probe(10 * time.Second)
 	if code != http.StatusServiceUnavailable || body.Status != "unavailable" || body.SchemaFactsComplete {
 		t.Fatalf("recovery round first page = %d %+v, want 503 until tail verified", code, body)
 	}
 
-	code, body = probe()
+	code, body = probe(10 * time.Second)
 	if code != http.StatusOK || body.Status != "ok" || !body.HubSchemaApplicable || !body.SchemaFactsComplete || body.SchemaVersion != 200 || body.SchemaFingerprint == "" || body.MigrationsRunning {
 		t.Fatalf("completed recovery round = %d %+v, want 200 with complete schema facts", code, body)
+	}
+
+	code, body = probe(10 * time.Second)
+	if code != http.StatusOK || body.Status != "ok" || !body.HubSchemaApplicable || !body.SchemaFactsComplete {
+		t.Fatalf("fresh partial sweep = %d %+v, want 200 reusing fresh completed round", code, body)
+	}
+
+	code, body = probe(70 * time.Second)
+	if code != http.StatusOK || body.Status != "ok" || !body.HubSchemaApplicable || body.SchemaFactsComplete {
+		t.Fatalf("expired sweep tail = %d %+v, want 200 with schema_facts_complete=false", code, body)
 	}
 }

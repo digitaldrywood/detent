@@ -331,8 +331,8 @@ func TestEntryHealthCoalescesAndCachesConcurrentAnonymousRequests(t *testing.T) 
 	}
 
 	code, body := probeBounded()
-	if code != http.StatusServiceUnavailable || body.Status != "unavailable" || !body.HubSchemaApplicable || body.SchemaFactsComplete {
-		t.Fatalf("incomplete first page of large fleet /health = %d %+v, want 503 with schema_facts_complete=false", code, body)
+	if code != http.StatusOK || body.Status != "ok" || !body.HubSchemaApplicable || body.SchemaFactsComplete {
+		t.Fatalf("incomplete first page of healthy large fleet /health = %d %+v, want 200 with schema_facts_complete=false", code, body)
 	}
 	if got := boundedProbeCalls.Load(); got != healthTenantProbeLimit {
 		t.Fatalf("first page /health tenant calls = %d, want bounded limit %d", got, healthTenantProbeLimit)
@@ -346,8 +346,13 @@ func TestEntryHealthCoalescesAndCachesConcurrentAnonymousRequests(t *testing.T) 
 		t.Fatalf("completed large fleet /health total tenant calls = %d, want %d", got, healthTenantProbeLimit+6)
 	}
 
+	nowUnixNano.Add(int64(defaultHealthSweepMaxAge))
+	code, body = probeBounded()
+	if code != http.StatusOK || body.Status != "ok" || !body.HubSchemaApplicable || body.SchemaFactsComplete {
+		t.Fatalf("stale completed sweep partial /health = %d %+v, want 200 with schema_facts_complete=false", code, body)
+	}
+
 	tailMigrating.Store(true)
-	_, _ = probeBounded()
 	code, body = probeBounded()
 	if code != http.StatusServiceUnavailable || body.Status != "unavailable" || !body.MigrationsRunning || body.SchemaFactsComplete {
 		t.Fatalf("large fleet with migrating tail tenant /health = %d %+v, want 503 migrating", code, body)

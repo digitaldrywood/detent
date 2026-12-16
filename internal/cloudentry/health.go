@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	defaultHealthCacheTTL  = 5 * time.Second
-	healthTenantProbeLimit = platformTenantWorkers
+	defaultHealthCacheTTL    = 5 * time.Second
+	defaultHealthSweepMaxAge = time.Minute
+	healthTenantProbeLimit   = platformTenantWorkers
 )
 
 type healthResponse struct {
@@ -44,6 +45,8 @@ type healthSnapshot struct {
 }
 
 type tenantHealthRound struct {
+	startedAt     time.Time
+	partial       bool
 	healthy       bool
 	migration     hubserver.MigrationHealth
 	factsComplete bool
@@ -76,15 +79,32 @@ func (w *tenantHealthSweep) reset() {
 	w.hasCompleted = false
 }
 
-func (w *tenantHealthSweep) recordPage(page []Organization, rows []platformTenantHealth, hasMore, hasPending bool) (bool, hubserver.MigrationHealth, bool) {
+func isHealthSweepFresh(now, startedAt time.Time) bool {
+	age := now.Sub(startedAt)
+	return age >= 0 && age < defaultHealthSweepMaxAge
+}
+
+func (w *tenantHealthSweep) recordPage(now time.Time, page []Organization, rows []platformTenantHealth, hasMore, hasPending bool) (bool, hubserver.MigrationHealth, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.hasCompleted && !isHealthSweepFresh(now, w.completed.startedAt) {
+		w.completed = tenantHealthRound{}
+		w.hasCompleted = false
+	}
 	if !w.hasInProgress {
 		w.inProgress = tenantHealthRound{
+			startedAt:     now,
 			healthy:       true,
 			factsComplete: !hasPending,
 		}
 		w.hasInProgress = true
+	} else if !isHealthSweepFresh(now, w.inProgress.startedAt) {
+		w.inProgress = tenantHealthRound{
+			startedAt:     now,
+			partial:       true,
+			healthy:       true,
+			factsComplete: false,
+		}
 	} else if hasPending {
 		w.inProgress.factsComplete = false
 	}
@@ -116,13 +136,13 @@ func (w *tenantHealthSweep) recordPage(page []Organization, rows []platformTenan
 			return false, round.migration, false
 		}
 		if !w.hasCompleted {
-			return false, round.migration, false
+			return true, round.migration, false
 		}
 		facts := w.completed.factsComplete && !hasPending && round.factsComplete
 		if w.completed.fingerprint != "" && round.fingerprint != "" && w.completed.fingerprint != round.fingerprint {
 			facts = false
 		}
-		return w.completed.healthy, w.completed.migration, facts
+		return w.completed.healthy && !w.completed.migration.MigrationsRunning, w.completed.migration, facts
 	}
 
 	completed := *round
@@ -134,9 +154,14 @@ func (w *tenantHealthSweep) recordPage(page []Organization, rows []platformTenan
 		w.hasCompleted = false
 		return false, hubserver.MigrationHealth{}, false
 	}
+	if completed.partial || !isHealthSweepFresh(now, completed.startedAt) {
+		w.completed = tenantHealthRound{}
+		w.hasCompleted = false
+		return completed.healthy && !completed.migration.MigrationsRunning, completed.migration, false
+	}
 	w.completed = completed
 	w.hasCompleted = true
-	return completed.healthy, completed.migration, completed.factsComplete && !hasPending
+	return completed.healthy && !completed.migration.MigrationsRunning, completed.migration, completed.factsComplete && !hasPending
 }
 
 var errTenantMigrating = tenant.ErrMigrating
@@ -365,7 +390,7 @@ func (s *Service) computeHealth(ctx context.Context) healthSnapshot {
 					page = page[:healthTenantProbeLimit]
 				}
 				rows := s.tenantHealth(ctx, page)
-				healthy, sweepMigration, sweepComplete := s.healthSweep.recordPage(page, rows, hasMore, hasPending)
+				healthy, sweepMigration, sweepComplete := s.healthSweep.recordPage(s.config.Now(), page, rows, hasMore, hasPending)
 				migration = sweepMigration
 				factsComplete = sweepComplete
 				if healthy {
