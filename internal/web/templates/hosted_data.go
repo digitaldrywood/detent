@@ -19,7 +19,7 @@ type HostedPageData struct {
 	OAuthRunnerNameEdit      bool
 	OAuthRunnerScope         string
 	OAuthScopeRetry          bool
-	OAuthRunnerProjects      []string
+	OAuthRunnerProjects      map[string]bool
 	OAuthRunnerIsolationTier string
 	OAuthRunnerIsolationNote string
 	FreeSlotUsed             bool

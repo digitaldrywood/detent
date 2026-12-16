@@ -31,19 +31,25 @@ import (
 
 func (s *Service) registerOAuth() {
 	limiter := httpratelimit.New(120, 30)
+	deviceAuthorizeIPLimiter := httpratelimit.New(deviceAuthorizeIPRatePerMinute, deviceAuthorizeIPBurst)
+	s.deviceAuthorizeLimiter = httpratelimit.New(deviceAuthorizeRatePerMinute, deviceAuthorizeBurst)
 	clientIP := echo.ExtractIPFromXFFHeader(echo.TrustLoopback(true), echo.TrustPrivateNet(false), echo.TrustLinkLocal(false))
-	throttle := func(next echo.HandlerFunc) echo.HandlerFunc {
-		return func(c echo.Context) error {
-			allowed, remaining := limiter.Allow(clientIP(c.Request()), s.config.Now())
-			c.Response().Header().Set("X-RateLimit-Limit", strconv.Itoa(limiter.Limit()))
-			c.Response().Header().Set("X-RateLimit-Remaining", strconv.Itoa(remaining))
-			if !allowed {
-				c.Response().Header().Set("Retry-After", "60")
-				return oauthError(c, http.StatusTooManyRequests, "rate_limited")
+	throttleWith := func(limit *httpratelimit.Limiter) echo.MiddlewareFunc {
+		return func(next echo.HandlerFunc) echo.HandlerFunc {
+			return func(c echo.Context) error {
+				allowed, remaining := limit.Allow(clientIP(c.Request()), s.config.Now())
+				c.Response().Header().Set("X-RateLimit-Limit", strconv.Itoa(limit.Limit()))
+				c.Response().Header().Set("X-RateLimit-Remaining", strconv.Itoa(remaining))
+				if !allowed {
+					c.Response().Header().Set("Retry-After", "60")
+					return oauthError(c, http.StatusTooManyRequests, "rate_limited")
+				}
+				return next(c)
 			}
-			return next(c)
 		}
 	}
+	throttle := throttleWith(limiter)
+	deviceIPThrottle := throttleWith(deviceAuthorizeIPLimiter)
 	s.echo.GET("/.well-known/oauth-protected-resource", s.oauthResourceMetadata)
 	s.echo.GET("/.well-known/oauth-protected-resource/mcp", s.oauthResourceMetadata)
 	s.echo.GET("/.well-known/oauth-authorization-server", s.oauthServerMetadata)
@@ -52,7 +58,7 @@ func (s *Service) registerOAuth() {
 	s.echo.GET("/oauth/consent/:request", s.oauthConsent)
 	s.echo.POST("/oauth/consent/:request", s.oauthApprove)
 	s.echo.POST("/oauth/token", s.oauthToken)
-	s.echo.POST("/oauth/device_authorization", s.oauthDeviceAuthorize, throttle)
+	s.echo.POST("/oauth/device_authorization", s.oauthDeviceAuthorize, deviceIPThrottle)
 	s.echo.GET(devicePath, s.oauthDevicePage)
 	s.deviceCodeLimiter = httpratelimit.New(2, 5)
 	s.echo.POST(devicePath, s.oauthDeviceCodeEntry)
@@ -154,15 +160,25 @@ func validOAuthRedirect(raw string) bool {
 }
 
 func (s *Service) oauthRegister(c echo.Context) error {
+	clearDeadline := s.setBodyReadDeadline(c)
 	var client oauth.Client
 	decoder := json.NewDecoder(http.MaxBytesReader(c.Response(), c.Request().Body, 64<<10))
 	if err := decoder.Decode(&client); err != nil {
+		if isBodyReadTimeout(err) {
+			c.Response().Header().Set("Connection", "close")
+			return oauthError(c, http.StatusRequestTimeout, "request_timeout")
+		}
 		return oauthError(c, http.StatusBadRequest, "invalid_client_metadata")
 	}
 	var trailing any
 	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if isBodyReadTimeout(err) {
+			c.Response().Header().Set("Connection", "close")
+			return oauthError(c, http.StatusRequestTimeout, "request_timeout")
+		}
 		return oauthError(c, http.StatusBadRequest, "invalid_client_metadata")
 	}
+	clearDeadline()
 	if client.Name == "" {
 		client.Name = "MCP assistant"
 	}
@@ -450,6 +466,8 @@ func (s *Service) renderOAuthConsent(c echo.Context, r oauthRequest, session acc
 	if retry == nil && c.QueryParam("error") == "projects" {
 		retry = &oauthConsentRetry{organization: selected, projectError: true}
 	}
+	var retryProjects []string
+	var projectError bool
 	if retry != nil {
 		status = http.StatusBadRequest
 		selected = retry.organization
@@ -457,11 +475,16 @@ func (s *Service) renderOAuthConsent(c echo.Context, r oauthRequest, session acc
 			data.OAuthRunnerName = *retry.name
 		}
 		data.OAuthRunnerScope = retry.scope
-		data.OAuthRunnerProjects = retry.projects
+		projectError = retry.projectError
+		if len(retry.projects) > oauthRunnerProjectLimit {
+			projectError = true
+		} else {
+			retryProjects = retry.projects
+		}
 		if validOAuthRunnerIsolationTier(retry.isolationTier) {
 			data.OAuthRunnerIsolationTier = retry.isolationTier
 		}
-		if !retry.projectError {
+		if !projectError {
 			data.OAuthRunnerNameError = "Enter a name of 1 to 200 bytes without control characters."
 		}
 	}
@@ -481,9 +504,26 @@ func (s *Service) renderOAuthConsent(c echo.Context, r oauthRequest, session acc
 		}
 	}
 	if retry != nil {
-		data.OAuthScopeRetry = retry.projectError || slices.ContainsFunc(retry.projects, func(id string) bool {
-			return !slices.ContainsFunc(data.Projects, func(project templates.HostedProjectChoice) bool { return project.ID == id })
-		})
+		if len(retryProjects) > 0 {
+			selectedProjects := make(map[string]bool, len(retryProjects))
+			for _, id := range retryProjects {
+				selectedProjects[id] = true
+			}
+			data.OAuthRunnerProjects = selectedProjects
+			if !projectError {
+				visible := make(map[string]struct{}, len(data.Projects))
+				for _, project := range data.Projects {
+					visible[project.ID] = struct{}{}
+				}
+				for id := range selectedProjects {
+					if _, ok := visible[id]; !ok {
+						projectError = true
+						break
+					}
+				}
+			}
+		}
+		data.OAuthScopeRetry = projectError
 		if data.OAuthScopeRetry {
 			data.Error = "Choose project access again. Select all projects with none checked, or select and check 1 to 100 projects."
 		}
@@ -550,6 +590,12 @@ func (s *Service) oauthApprove(c echo.Context) error {
 	}
 	if !s.csrfValid(c, session, "") {
 		return s.oauthConsentError(c, http.StatusForbidden)
+	}
+	if err := parseForm(c); err != nil {
+		if isRequestBodyTooLarge(err) {
+			return s.oauthConsentError(c, http.StatusRequestEntityTooLarge)
+		}
+		return s.oauthConsentError(c, http.StatusBadRequest)
 	}
 	r, err := s.oauthBrowserRequest(c)
 	if err != nil {
@@ -627,7 +673,11 @@ func (s *Service) approveOAuthConsent(c echo.Context, r oauthRequest, session ac
 		} else if r.RunnerIsolationTier != "" {
 			return s.oauthConsentError(c, http.StatusBadRequest)
 		}
-		retry := oauthConsentRetry{organization: org.ID, scope: scope, projects: form["project"], isolationTier: runnerIsolationTier}
+		retryProjects := form["project"]
+		if len(retryProjects) > oauthRunnerProjectLimit {
+			retryProjects = nil
+		}
+		retry := oauthConsentRetry{organization: org.ID, scope: scope, projects: retryProjects, isolationTier: runnerIsolationTier}
 		if r.RunnerNameEdit && form.Has("runner_name") {
 			raw := form.Get("runner_name")
 			name, valid := runnerauth.NormalizeDisplayName(raw)
@@ -767,29 +817,39 @@ func (s *Service) oauthClientAuthentication(c echo.Context, form url.Values) (st
 	return id, nil
 }
 
-func oauthEndpointForm(c echo.Context) (url.Values, bool) {
+func (s *Service) oauthEndpointForm(c echo.Context) (url.Values, int) {
 	media, _, err := mime.ParseMediaType(c.Request().Header.Get("Content-Type"))
 	if err != nil || media != "application/x-www-form-urlencoded" {
-		return nil, false
+		return nil, http.StatusBadRequest
 	}
+	clearDeadline := s.setBodyReadDeadline(c)
 	c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, 16*1024)
 	if err := c.Request().ParseForm(); err != nil {
-		return nil, false
+		if isBodyReadTimeout(err) {
+			c.Response().Header().Set("Connection", "close")
+			return nil, http.StatusRequestTimeout
+		}
+		return nil, http.StatusBadRequest
 	}
+	clearDeadline()
 	form := c.Request().PostForm
 	for _, values := range form {
 		if len(values) != 1 {
-			return nil, false
+			return nil, http.StatusBadRequest
 		}
 	}
-	return form, true
+	return form, 0
 }
 
 func (s *Service) oauthToken(c echo.Context) error {
 	oauthNoStore(c)
-	form, ok := oauthEndpointForm(c)
-	if !ok {
-		return oauthError(c, 400, "invalid_request")
+	form, status := s.oauthEndpointForm(c)
+	if status != 0 {
+		code := "invalid_request"
+		if status == http.StatusRequestTimeout {
+			code = "request_timeout"
+		}
+		return oauthError(c, status, code)
 	}
 	if form.Get("grant_type") == oauth.DeviceGrantType {
 		return s.oauthDeviceToken(c, form)

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -49,6 +50,7 @@ const (
 	assertionLifetime = tenantcall.AssertionLifetime
 	sessionLifetime   = 30 * 24 * time.Hour
 	contentSecurity   = origin.ContentSecurity
+	maxFormBodyBytes  = 64 << 10
 )
 
 type Config struct {
@@ -91,6 +93,7 @@ type Config struct {
 	tenantStartTimeout           time.Duration
 	tenantRequestBudget          time.Duration
 	platformDeadline             time.Duration
+	bodyReadTimeout              time.Duration
 	reloadSignals                <-chan os.Signal
 	attachmentSweepMaxOrgs       int
 	attachmentSweepWorkBudget    int
@@ -165,7 +168,11 @@ type Service struct {
 	provisioningCursor             string
 	deletionCursor                 string
 	githubWebhooks                 *webhooks.Service
+	deviceAuthorizeLimiter         *httpratelimit.Limiter
 	deviceCodeLimiter              *httpratelimit.Limiter
+	loginStartLimiter              *httpratelimit.Limiter
+	loginStartAggregateLimiter     *httpratelimit.Limiter
+	loginStartClientIP             echo.IPExtractor
 
 	stopWebhookDiscovery context.CancelFunc
 	webhookDiscoveryDone chan struct{}
@@ -263,7 +270,8 @@ func Open(ctx context.Context, cfg Config) (result *Service, resultErr error) {
 	}
 	service.githubWebhooks = webhooks.New(webhooks.Deps{
 		Secret: service.config.GitHubWebhookSecret, Logger: service.config.Logger,
-		List: service.registry.List, ReadyOrganization: service.readyOrganization,
+		BodyReadTimeout: service.bodyReadTimeout(),
+		List:            service.registry.List, ReadyOrganization: service.readyOrganization,
 		StartManaged: service.config.Allocation != nil,
 		StartTenant: func(ctx context.Context, organization *Organization) error {
 			return service.runStep(ctx, organization, "tenant_start")
@@ -444,7 +452,10 @@ func (s *Service) routes() {
 		}
 		return c.Redirect(http.StatusSeeOther, target)
 	})
-	e.GET("/auth/oidc/start", s.startLogin)
+	s.loginStartLimiter = httpratelimit.New(loginStartRatePerMinute, loginStartRateBurst)
+	s.loginStartAggregateLimiter = httpratelimit.New(loginStartAggregateRatePerMinute, loginStartAggregateRateBurst)
+	s.loginStartClientIP = echo.ExtractIPFromXFFHeader(echo.TrustLoopback(true), echo.TrustPrivateNet(false), echo.TrustLinkLocal(false))
+	e.GET("/auth/oidc/start", s.startLogin, s.loginStartThrottle)
 	e.GET("/auth/oidc/callback", s.completeLogin)
 	e.GET("/organizations", s.chooser)
 	e.GET("/organizations/new", s.newOrganizationPage)
@@ -477,7 +488,7 @@ func (s *Service) routes() {
 	e.POST("/support/start", s.startSupport)
 	e.POST("/webhooks/stripe/:mode", s.stripeWebhook)
 	e.POST("/api/v1/webhooks/github", s.githubWebhooks.Webhook)
-	e.GET("/invite", s.startInvitation)
+	e.GET("/invite", s.startInvitation, s.loginStartThrottle)
 	s.registerAttachmentRoutes(e)
 	e.GET("/api/cloud/organizations/:organization/archive-storage", s.archiveStorageBinding)
 	e.PUT("/api/cloud/organizations/:organization/archive-storage", s.archiveStorageBinding)
@@ -627,14 +638,39 @@ func (s *Service) home(c echo.Context) error {
 	return s.render(c, http.StatusOK, templates.HostedPageData{Mode: "login", Title: "Sign in"})
 }
 
+func boundFormBody(c echo.Context) {
+	c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, maxFormBodyBytes)
+}
+
+func parseForm(c echo.Context) error {
+	r := c.Request()
+	if r.ContentLength > maxFormBodyBytes {
+		return &http.MaxBytesError{Limit: maxFormBodyBytes}
+	}
+	boundFormBody(c)
+	media, _, err := mime.ParseMediaType(r.Header.Get(echo.HeaderContentType))
+	if err == nil && media == echo.MIMEMultipartForm {
+		return r.ParseMultipartForm(maxFormBodyBytes)
+	}
+	return r.ParseForm()
+}
+
+func isRequestBodyTooLarge(err error) bool {
+	var maxBytesErr *http.MaxBytesError
+	return errors.As(err, &maxBytesErr)
+}
+
 func (s *Service) csrfValid(c echo.Context, session accountSession, organization string) bool {
 	if !s.sameOrigin(c) {
 		return false
 	}
+	boundFormBody(c)
 	value := c.Request().Header.Get("X-CSRF-Token")
 	if value == "" {
-		c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, 64<<10)
-		value = c.FormValue("csrf")
+		if err := parseForm(c); err != nil {
+			return false
+		}
+		value = c.Request().FormValue("csrf")
 	}
 	return subtle.ConstantTimeCompare([]byte(value), []byte(cloudassert.CSRFToken(session.CSRFSecret, organization))) == 1
 }
