@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -425,6 +426,223 @@ func TestHTTPTransportImageContentBlocks(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHTTPMCPSessionCapsAndIsolation(t *testing.T) {
+	t.Parallel()
+
+	newIsolatedHandler := func(t *testing.T, cfg HTTPConfig) (*HTTPHandler, *atomic.Int64) {
+		t.Helper()
+		var seq atomic.Int64
+		cfg.Principal = func(req *http.Request) operatortool.Identity {
+			return operatortool.Identity{
+				PrincipalID:    req.Header.Get("X-Test-Principal"),
+				OrganizationID: req.Header.Get("X-Test-Organization"),
+				CredentialID:   req.Header.Get("X-Test-Credential"),
+				SessionID:      req.Header.Get("X-Test-Session"),
+			}
+		}
+		cfg.GenerateSessionID = func() (string, error) {
+			return fmt.Sprintf("session-%d", seq.Add(1)), nil
+		}
+		handler := NewHTTPHandler(&staticExecutor{result: operatortool.Result{Content: json.RawMessage(`{"ok":true}`)}}, "test-version", cfg)
+		t.Cleanup(func() {
+			if err := handler.Shutdown(context.Background()); err != nil {
+				t.Errorf("Shutdown() error = %v", err)
+			}
+		})
+		return handler, &seq
+	}
+
+	initSession := func(t *testing.T, handler http.Handler, principal, org, cred string) *httptest.ResponseRecorder {
+		t.Helper()
+		return performMCPRequest(t, handler, http.MethodPost, initializeRequest, "", principal, map[string]string{
+			"X-Test-Organization": org,
+			"X-Test-Credential":   cred,
+		})
+	}
+
+	verifySessionUsable := func(t *testing.T, handler http.Handler, sessionID, principal, org, cred string) {
+		t.Helper()
+		headers := map[string]string{
+			"X-Test-Organization": org,
+			"X-Test-Credential":   cred,
+		}
+		notice := performMCPRequest(t, handler, http.MethodPost, initializedNotice, sessionID, principal, headers)
+		if notice.Code != http.StatusAccepted {
+			t.Fatalf("initialized status = %d, want %d; body = %s", notice.Code, http.StatusAccepted, notice.Body.String())
+		}
+		list := performMCPRequest(t, handler, http.MethodPost, `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`, sessionID, principal, headers)
+		if list.Code != http.StatusOK {
+			t.Fatalf("tools/list status = %d, want %d; body = %s", list.Code, http.StatusOK, list.Body.String())
+		}
+	}
+
+	t.Run("per-principal and per-org caps isolate tenants and reclaim on delete or idle", func(t *testing.T) {
+		t.Parallel()
+		currentTime := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+		handler, _ := newIsolatedHandler(t, HTTPConfig{
+			MaxSessions:             6,
+			MaxSessionsPerPrincipal: 2,
+			MaxSessionsPerOrg:       3,
+			SessionIdleTimeout:      30 * time.Minute,
+			Now:                     func() time.Time { return currentTime },
+		})
+
+		alice1 := initSession(t, handler, "alice", "org-a", "cred-a1")
+		if alice1.Code != http.StatusOK {
+			t.Fatalf("alice1 status = %d, want 200", alice1.Code)
+		}
+		alice1ID := alice1.Header().Get(httpSessionHeader)
+		verifySessionUsable(t, handler, alice1ID, "alice", "org-a", "cred-a1")
+
+		alice2 := initSession(t, handler, "alice", "org-a", "cred-a2")
+		if alice2.Code != http.StatusOK {
+			t.Fatalf("alice2 status = %d, want 200", alice2.Code)
+		}
+		verifySessionUsable(t, handler, alice2.Header().Get(httpSessionHeader), "alice", "org-a", "cred-a2")
+
+		alice3 := initSession(t, handler, "alice", "org-a", "cred-a3")
+		if alice3.Code != http.StatusTooManyRequests {
+			t.Fatalf("alice3 status = %d, want %d; body = %s", alice3.Code, http.StatusTooManyRequests, alice3.Body.String())
+		}
+
+		bob1 := initSession(t, handler, "bob", "org-a", "cred-b1")
+		if bob1.Code != http.StatusOK {
+			t.Fatalf("bob1 status = %d, want 200; body = %s", bob1.Code, bob1.Body.String())
+		}
+		verifySessionUsable(t, handler, bob1.Header().Get(httpSessionHeader), "bob", "org-a", "cred-b1")
+
+		bob2 := initSession(t, handler, "bob", "org-a", "cred-b2")
+		if bob2.Code != http.StatusTooManyRequests {
+			t.Fatalf("bob2 status = %d, want %d (org cap); body = %s", bob2.Code, http.StatusTooManyRequests, bob2.Body.String())
+		}
+
+		carol1 := initSession(t, handler, "carol", "org-b", "cred-c1")
+		if carol1.Code != http.StatusOK {
+			t.Fatalf("carol1 status = %d, want 200; body = %s", carol1.Code, carol1.Body.String())
+		}
+		verifySessionUsable(t, handler, carol1.Header().Get(httpSessionHeader), "carol", "org-b", "cred-c1")
+
+		deleted := performMCPRequest(t, handler, http.MethodDelete, "", alice1ID, "alice", map[string]string{
+			"X-Test-Organization": "org-a",
+			"X-Test-Credential":   "cred-a1",
+		})
+		if deleted.Code != http.StatusNoContent {
+			t.Fatalf("DELETE alice1 status = %d, want 204", deleted.Code)
+		}
+
+		aliceReplacement := initSession(t, handler, "alice", "org-a", "cred-a4")
+		if aliceReplacement.Code != http.StatusOK {
+			t.Fatalf("alice replacement after DELETE status = %d, want 200; body = %s", aliceReplacement.Code, aliceReplacement.Body.String())
+		}
+
+		currentTime = currentTime.Add(31 * time.Minute)
+		bobAfterIdle := initSession(t, handler, "bob", "org-a", "cred-b3")
+		if bobAfterIdle.Code != http.StatusOK {
+			t.Fatalf("bob after idle expiration status = %d, want 200; body = %s", bobAfterIdle.Code, bobAfterIdle.Body.String())
+		}
+	})
+
+	t.Run("stateless modern requests are not blocked when stateful session pool is full", func(t *testing.T) {
+		t.Parallel()
+		handler, _ := newIsolatedHandler(t, HTTPConfig{
+			MaxSessions:             2,
+			MaxSessionsPerPrincipal: 2,
+			MaxSessionsPerOrg:       2,
+		})
+
+		for i := range 2 {
+			resp := initSession(t, handler, "alice", "org-a", fmt.Sprintf("cred-a%d", i))
+			if resp.Code != http.StatusOK {
+				t.Fatalf("stateful init %d status = %d, want 200", i, resp.Code)
+			}
+		}
+
+		overCapAtFullPool := initSession(t, handler, "alice", "org-a", "cred-a-over")
+		if overCapAtFullPool.Code != http.StatusTooManyRequests {
+			t.Fatalf("over-cap principal at full global pool status = %d, want %d", overCapAtFullPool.Code, http.StatusTooManyRequests)
+		}
+
+		blockedStateful := initSession(t, handler, "carol", "org-b", "cred-c1")
+		if blockedStateful.Code != http.StatusServiceUnavailable {
+			t.Fatalf("global pool full stateful init status = %d, want %d", blockedStateful.Code, http.StatusServiceUnavailable)
+		}
+
+		modernBody := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"%s":"%s","%s":{}},"name":"fleet_health","arguments":{}}}`, protocolMetaKey, ProtocolVersion, capabilitiesMetaKey)
+		modern := performMCPRequest(t, handler, http.MethodPost, modernBody, "", "carol", map[string]string{
+			"X-Test-Organization": "org-b",
+			"X-Test-Credential":   "cred-c1",
+			httpProtocolHeader:    ProtocolVersion,
+			"Mcp-Method":          "tools/call",
+			"Mcp-Name":            "fleet_health",
+		})
+		if modern.Code != http.StatusOK {
+			t.Fatalf("modern request while stateful pool full status = %d, want 200; body = %s", modern.Code, modern.Body.String())
+		}
+	})
+
+	t.Run("default config caps one principal before global pool exhaustion", func(t *testing.T) {
+		t.Parallel()
+		handler, _ := newIsolatedHandler(t, HTTPConfig{})
+
+		for i := range defaultMaxHTTPSessionsPerPrincipal {
+			resp := initSession(t, handler, "alice", "org-a", fmt.Sprintf("cred-a%d", i))
+			if resp.Code != http.StatusOK {
+				t.Fatalf("alice default init %d status = %d, want 200", i, resp.Code)
+			}
+		}
+		overCap := initSession(t, handler, "alice", "org-a", "cred-over")
+		if overCap.Code != http.StatusTooManyRequests {
+			t.Fatalf("alice over default cap status = %d, want %d", overCap.Code, http.StatusTooManyRequests)
+		}
+		otherTenant := initSession(t, handler, "carol", "org-b", "cred-c1")
+		if otherTenant.Code != http.StatusOK {
+			t.Fatalf("other tenant status = %d, want 200; body = %s", otherTenant.Code, otherTenant.Body.String())
+		}
+	})
+
+	t.Run("empty principal or organization identity cannot bypass caps", func(t *testing.T) {
+		t.Parallel()
+		handler, _ := newIsolatedHandler(t, HTTPConfig{
+			MaxSessions:             8,
+			MaxSessionsPerPrincipal: 2,
+			MaxSessionsPerOrg:       3,
+		})
+
+		for i := range 2 {
+			resp := initSession(t, handler, "", "org-a", fmt.Sprintf("cred-empty-p%d", i))
+			if resp.Code != http.StatusOK {
+				t.Fatalf("empty principal init %d status = %d, want 200; body = %s", i, resp.Code, resp.Body.String())
+			}
+		}
+		if resp := initSession(t, handler, "", "org-a", "cred-empty-p-over"); resp.Code != http.StatusTooManyRequests {
+			t.Fatalf("empty principal over cap status = %d, want %d; body = %s", resp.Code, http.StatusTooManyRequests, resp.Body.String())
+		}
+
+		if resp := initSession(t, handler, "alice", "org-a", "cred-a1"); resp.Code != http.StatusOK {
+			t.Fatalf("alice in org-a status = %d, want 200; body = %s", resp.Code, resp.Body.String())
+		}
+
+		for i := range 2 {
+			resp := initSession(t, handler, "bob", "", fmt.Sprintf("cred-empty-org-b%d", i))
+			if resp.Code != http.StatusOK {
+				t.Fatalf("bob empty org init %d status = %d, want 200; body = %s", i, resp.Code, resp.Body.String())
+			}
+		}
+		if resp := initSession(t, handler, "carol", "", "cred-empty-org-c1"); resp.Code != http.StatusOK {
+			t.Fatalf("carol empty org init status = %d, want 200; body = %s", resp.Code, resp.Body.String())
+		}
+		if resp := initSession(t, handler, "carol", "", "cred-empty-org-c2"); resp.Code != http.StatusTooManyRequests {
+			t.Fatalf("empty org over cap status = %d, want %d; body = %s", resp.Code, http.StatusTooManyRequests, resp.Body.String())
+		}
+
+		otherTenant := initSession(t, handler, "dave", "org-b", "cred-d1")
+		if otherTenant.Code != http.StatusOK {
+			t.Fatalf("other tenant status = %d, want 200; body = %s", otherTenant.Code, otherTenant.Body.String())
+		}
+		verifySessionUsable(t, handler, otherTenant.Header().Get(httpSessionHeader), "dave", "org-b", "cred-d1")
+	})
 }
 
 func newTestHTTPHandler(executor Executor) *HTTPHandler {
