@@ -49,6 +49,7 @@ type TriageSession struct {
 	DecidedItems         int                    `json:"decided_items"`
 	EditedItems          int                    `json:"edited_items"`
 	FailedItems          int                    `json:"failed_items"`
+	MovedItems           int                    `json:"moved_items"`
 }
 
 type TriageSessionItem struct {

@@ -511,12 +511,12 @@ The building blocks of Detent's app sidebar: provider, rail, groups and SidebarM
 
 ### Tabs
 
-Sections of one page that share a header, such as Reports and per-project settings. Per-project settings use line-variant Tabs, one tab per URL. The list scrolls horizontally on narrow screens; when each tab has its own URL, select the tab from the route and navigate in `onValueChange`.
+Sections of one page that share a header, such as Reports and per-project settings. Per-project settings use line-variant Tabs, one tab per URL. The list scrolls horizontally on narrow screens; when each tab has its own URL, select the tab from the route and navigate in `onValueChange`. `variant="rail"` stacks multi-line rows in a left pane beside the panel, such as the Backlog Triage buckets.
 
 - Kind: Primitive; status: available; id: `tabs`.
 - Import: `import { Tabs, TabsList, TabsTab, TabsPanel } from "~/components/ui/tabs";`
 - Source: [src/components/ui/tabs.tsx](../../web/conversation/src/components/ui/tabs.tsx).
-- Variants: `variant`: `line`, `segmented`.
+- Variants: `variant`: `line`, `segmented`, `rail`.
 - States: selected, hover, focus-visible, disabled.
 - Keyboard: Base UI tabs: Tab enters the list, arrow keys move between tabs and select them, Home and End jump to the ends; the panel follows the list in reading order.
 - Avoid: A small set of view options inside a section (use ToggleGroup), right-panel surfaces (use Right panel tabs) and organization settings sections (use SettingsSidebarNav).
@@ -670,12 +670,12 @@ Report charts over shared categories: grouped or stacked bars, a dashed comparis
 
 ### Keyboard key
 
-Showing a keyboard shortcut in tooltips, menus and the command palette.
+Showing a keyboard shortcut in tooltips, menus and the command palette. Use `tone="inherit"` inside a filled button so the key keeps the button label's contrast.
 
 - Kind: Primitive; status: available; id: `kbd`.
 - Import: `import { Kbd, KbdGroup } from "~/components/ui/kbd";`
 - Source: [src/components/ui/kbd.tsx](../../web/conversation/src/components/ui/kbd.tsx).
-- Variants: none.
+- Variants: `tone`: `default`, `inherit`.
 - States: none of its own.
 - Keyboard: Not focusable.
 - Avoid: Inline code or values (use the markdown code style).

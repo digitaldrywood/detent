@@ -1582,6 +1582,31 @@ func TestOAuthCLIRunnerScope(t *testing.T) {
 			t.Errorf("%s: consent error lost the selected project", name)
 		}
 	}
+	t.Run("oversized project selection discarded", func(t *testing.T) {
+		oversized := make([]string, 101)
+		oversized[0] = alphaProject
+		for i := 1; i < len(oversized); i++ {
+			oversized[i] = fmt.Sprintf("prj_extra_%03d", i)
+		}
+		for _, scope := range []string{"projects", "organization"} {
+			choice := url.Values{
+				"csrf":                  {harness.CSRF(t, alpha.Body)},
+				"organization":          {"org_alpha"},
+				"decision":              {"allow"},
+				"runner_scope":          {scope},
+				"runner_isolation_tier": {"native-trusted"},
+				"project":               oversized,
+			}
+			refused := b.Do(http.MethodPost, consentPath, choice, nil)
+			assertRunnerScopeRechoice(t, refused)
+			if !strings.Contains(refused.Body, `name="runner_isolation_tier" value="native-trusted" checked`) {
+				t.Errorf("%s: consent error lost the selected isolation tier", scope)
+			}
+			if strings.Contains(refused.Body, `value="`+alphaProject+`" checked`) {
+				t.Errorf("%s: oversized project selection was preserved instead of discarded", scope)
+			}
+		}
+	})
 	for name, badTier := range map[string][]string{
 		"missing":   nil,
 		"invalid":   {"root"},

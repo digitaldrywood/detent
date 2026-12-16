@@ -13,6 +13,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/readableurl"
 )
 
+const maxOrganizationSlugBodyBytes = 4 << 10
+
 func (s *Service) readableProxy(c echo.Context) error {
 	parts := strings.Split(strings.Trim(c.Request().URL.Path, "/"), "/")
 	if readableurl.Validate(parts[0]) != nil {
@@ -135,11 +137,16 @@ func (s *Service) organizationSlug(c echo.Context) (resultErr error) {
 	if c.Request().Header.Get("X-CSRF-Token") != claims.CSRF {
 		return c.JSON(http.StatusForbidden, map[string]string{"code": "invalid_csrf", "message": "Reload the form and try again"})
 	}
+	c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, maxOrganizationSlugBodyBytes)
 	var input struct {
 		Slug         string `json:"slug"`
 		ExpectedSlug string `json:"expected_slug"`
 	}
 	if err := c.Bind(&input); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return c.JSON(http.StatusRequestEntityTooLarge, map[string]string{"code": "payload_too_large", "message": "Request body is too large"})
+		}
 		return c.JSON(http.StatusBadRequest, map[string]string{"code": "invalid_request", "message": "Invalid request"})
 	}
 	if err := readableurl.Validate(input.Slug); err != nil {

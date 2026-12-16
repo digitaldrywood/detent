@@ -4,7 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"hash"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -12,6 +15,8 @@ import (
 	"sync"
 	"time"
 )
+
+const defaultMaxLockfileBytes int64 = 16 << 20
 
 var defaultLockfiles = []string{
 	"go.sum",
@@ -26,6 +31,7 @@ type WarmCheckout struct {
 	Remote              string
 	RemoteURL           string
 	Lockfiles           []string
+	MaxLockfileBytes    int64
 	CacheBaseDir        string
 	WorkspaceRoot       string
 	SharedCacheDir      string
@@ -140,7 +146,7 @@ func (w *WarmCheckout) Prepare(ctx context.Context, headSHA, gitRef string) (Pre
 	if actualHead != headSHA {
 		return PrepareResult{}, fmt.Errorf("warm checkout HEAD %s does not match requested %s", actualHead, headSHA)
 	}
-	digest, err := w.computeLockfileDigest()
+	digest, err := w.computeLockfileDigest(ctx)
 	if err != nil {
 		return PrepareResult{}, err
 	}
@@ -201,51 +207,115 @@ func existingAncestor(path string) string {
 	return ""
 }
 
-func dirSizeBytes(root string, limit uint64) (uint64, bool) {
-	if _, err := os.Stat(root); err != nil {
-		return 0, false
+func (w *WarmCheckout) maxLockfileBytes() int64 {
+	if w.MaxLockfileBytes > 0 {
+		return w.MaxLockfileBytes
 	}
-	var total uint64
-	if err := filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		info, infoErr := d.Info()
-		if infoErr != nil || info.Size() <= 0 {
-			return nil
-		}
-		total += uint64(info.Size())
-		if limit > 0 && total > limit {
-			return fs.SkipAll
-		}
-		return nil
-	}); err != nil {
-		return total, true
-	}
-	return total, true
+	return defaultMaxLockfileBytes
 }
 
-func (w *WarmCheckout) computeLockfileDigest() (string, error) {
+func (w *WarmCheckout) computeLockfileDigest(ctx context.Context) (digest string, retErr error) {
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("hash lockfiles: %w", err)
+	}
 	files := w.Lockfiles
 	if len(files) == 0 {
 		files = defaultLockfiles
 	}
-	h := sha256.New()
-	for _, rel := range files {
-		full := filepath.Join(w.Dir, rel)
-		data, err := os.ReadFile(full)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return "", fmt.Errorf("hash lockfile %s: %w", rel, err)
+	root, err := os.OpenRoot(w.Dir)
+	if err != nil {
+		return "", fmt.Errorf("open checkout root for lockfiles: %w", err)
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close checkout root: %w", closeErr)
 		}
-		_, _ = h.Write([]byte(rel))
-		_, _ = h.Write([]byte{0})
-		_, _ = h.Write(data)
-		_, _ = h.Write([]byte{0})
+	}()
+
+	maxBytes := w.maxLockfileBytes()
+	h := sha256.New()
+	buf := make([]byte, 32*1024)
+	for _, rel := range files {
+		if err := hashLockfile(ctx, root, rel, maxBytes, h, buf); err != nil {
+			return "", err
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func hashLockfile(ctx context.Context, root *os.Root, rel string, maxBytes int64, h hash.Hash, buf []byte) (retErr error) {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("hash lockfile %s: %w", rel, err)
+	}
+	if rel == "" || filepath.IsAbs(rel) || !filepath.IsLocal(rel) {
+		return fmt.Errorf("hash lockfile %s: path must be relative to checkout", rel)
+	}
+	lstatInfo, err := root.Lstat(rel)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("hash lockfile %s: %w", rel, err)
+	}
+	if !lstatInfo.Mode().IsRegular() {
+		return fmt.Errorf("hash lockfile %s: non-regular file (%s)", rel, lstatInfo.Mode().Type())
+	}
+	if lstatInfo.Size() > maxBytes {
+		return fmt.Errorf("hash lockfile %s: size %d exceeds max %d bytes", rel, lstatInfo.Size(), maxBytes)
+	}
+
+	f, err := root.Open(rel)
+	if err != nil {
+		return fmt.Errorf("hash lockfile %s: %w", rel, err)
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close lockfile %s: %w", rel, closeErr)
+		}
+	}()
+
+	fstatInfo, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("hash lockfile %s: %w", rel, err)
+	}
+	if !fstatInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fstatInfo) {
+		return fmt.Errorf("hash lockfile %s: non-regular or replaced file", rel)
+	}
+	if fstatInfo.Size() > maxBytes {
+		return fmt.Errorf("hash lockfile %s: size %d exceeds max %d bytes", rel, fstatInfo.Size(), maxBytes)
+	}
+
+	_, _ = h.Write([]byte(rel))
+	_, _ = h.Write([]byte{0})
+
+	var written int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("hash lockfile %s: %w", rel, err)
+		}
+		remaining := maxBytes - written + 1
+		chunk := buf
+		if remaining < int64(len(chunk)) {
+			chunk = buf[:remaining]
+		}
+		n, readErr := f.Read(chunk)
+		if n > 0 {
+			written += int64(n)
+			if written > maxBytes {
+				return fmt.Errorf("hash lockfile %s: exceeds max %d bytes", rel, maxBytes)
+			}
+			_, _ = h.Write(chunk[:n])
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return fmt.Errorf("hash lockfile %s: %w", rel, readErr)
+		}
+	}
+
+	_, _ = h.Write([]byte{0})
+	return nil
 }
 
 func (w *WarmCheckout) buildEnv() ([]string, error) {

@@ -354,13 +354,22 @@ func (s *Service) proxy(c echo.Context) error {
 		}
 		defer release()
 	}
+	clearDeadline := func() {}
+	if !largeBody {
+		clearDeadline = s.setBodyReadDeadline(c)
+	}
 	body, err := io.ReadAll(io.LimitReader(request.Body, limit+1))
 	if err != nil {
+		if isBodyReadTimeout(err) {
+			c.Response().Header().Set("Connection", "close")
+			return c.JSON(http.StatusRequestTimeout, map[string]string{"code": "request_timeout", "message": "Request body read timed out"})
+		}
 		return c.JSON(http.StatusBadRequest, map[string]string{"code": "invalid_request", "message": "Request body could not be read"})
 	}
 	if int64(len(body)) > limit {
 		return c.JSON(http.StatusRequestEntityTooLarge, map[string]string{"code": "payload_too_large", "message": "Request body is too large"})
 	}
+	clearDeadline()
 	claims, err := s.claims(organization, cloudassert.KindMachine, request.Method, request.URL.RequestURI(), body)
 	if err != nil {
 		return c.JSON(http.StatusServiceUnavailable, map[string]string{"code": "unavailable", "message": "Service is temporarily unavailable"})
@@ -452,6 +461,8 @@ func (s *Service) proxy(c echo.Context) error {
 		return c.JSON(http.StatusBadGateway, map[string]string{"code": "tenant_unavailable", "message": "The organization is temporarily unavailable"})
 	}
 	static := strings.HasPrefix(request.URL.Path, "/organizations/"+organization.ID+"/static/")
+	entryAuthenticated := claims.Kind != cloudassert.KindMachine || largeBody
+	var responseReceived bool
 	proxy := &httputil.ReverseProxy{
 		Transport: transport,
 		Rewrite: func(r *httputil.ProxyRequest) {
@@ -468,6 +479,7 @@ func (s *Service) proxy(c echo.Context) error {
 			r.Out.ContentLength = int64(len(body))
 		},
 		ModifyResponse: func(response *http.Response) error {
+			responseReceived = true
 			if response.StatusCode >= http.StatusBadRequest {
 				responseError = http.StatusText(response.StatusCode)
 			}
@@ -496,8 +508,19 @@ func (s *Service) proxy(c echo.Context) error {
 				}
 			}
 			if request.Method != http.MethodGet && request.Method != http.MethodHead && response.StatusCode < http.StatusBadRequest {
-				if err := s.refreshGitHubRoutes(c.Request().Context(), organization); err != nil {
-					return err
+				var pending []string
+				var pendingErr error
+				if len(s.config.GitHubWebhookSecret) != 0 {
+					pending, pendingErr = pendingGitHubRepositories(request, body, response)
+				}
+				refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request().Context()), githubRouteRefreshTimeout)
+				refreshErr := s.refreshGitHubRoutes(refreshCtx, organization, pending...)
+				cancel()
+				if pendingErr != nil {
+					return pendingErr
+				}
+				if refreshErr != nil {
+					return refreshErr
 				}
 			}
 			if err := s.attemptDiffResponse(c, organization, body, response); err != nil {
@@ -515,6 +538,9 @@ func (s *Service) proxy(c echo.Context) error {
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			if !responseReceived && entryAuthenticated && len(s.config.GitHubWebhookSecret) != 0 && mayMutateGitHubRepositories(request, body) {
+				s.enqueueGitHubRouteRefresh(organization)
+			}
 			w.Header().Set("Cache-Control", "no-store")
 			s.config.Logger.Warn("shared entry tenant proxy failed", "organization", organization.ID, "error", err)
 			if wantsHTMLNavigation(c) {

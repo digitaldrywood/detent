@@ -172,11 +172,12 @@ func TestNativeIssueMutationConcurrencyAndHistory(t *testing.T) {
 			t.Fatal(err)
 		}
 		path := f.Base + "/work-items"
-		body := issue.Body
+		repeatedBody := "## Acceptance criteria\n- Idempotent replay preserves the original sequence number.\n\n## Must not break\n- Concurrent retries never allocate duplicate identifiers.\n\n## How we know it worked\n- Both identical requests return byte-equal receipt payloads."
+		separateBody := "## Acceptance criteria\n- Distinct mutation keys allocate consecutive monotonic numbers.\n\n## Must not break\n- Parallel writers serialize counter increments safely.\n\n## How we know it worked\n- Separate key receives the next integer after the replayed item."
 		requests := []tracker.CreateIssue{
-			{Mutation: tracker.Mutation{IdempotencyKey: "allocate-same"}, Title: "Repeated allocation", Body: body},
-			{Mutation: tracker.Mutation{IdempotencyKey: "allocate-same"}, Title: "Repeated allocation", Body: body},
-			{Mutation: tracker.Mutation{IdempotencyKey: "allocate-next"}, Title: "Separate allocation", Body: body},
+			{Mutation: tracker.Mutation{IdempotencyKey: "allocate-same"}, Title: "Repeated allocation", Body: repeatedBody},
+			{Mutation: tracker.Mutation{IdempotencyKey: "allocate-same"}, Title: "Repeated allocation", Body: repeatedBody},
+			{Mutation: tracker.Mutation{IdempotencyKey: "allocate-next"}, Title: "Separate allocation", Body: separateBody},
 		}
 		replies := make([]*httptest.ResponseRecorder, len(requests))
 		var workers sync.WaitGroup

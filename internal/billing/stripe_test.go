@@ -87,7 +87,10 @@ func newStripeFixture(t *testing.T) (*stripeFixture, Provider) {
 			fmt.Fprint(w, body)
 			return
 		}
-		body, ok := f.responses[r.URL.Path]
+		body, ok := f.responses[r.URL.RequestURI()]
+		if !ok {
+			body, ok = f.responses[r.URL.Path]
+		}
 		if !ok {
 			t.Errorf("unexpected Stripe path %q", r.URL.Path)
 			http.NotFound(w, r)

@@ -73,6 +73,14 @@ func (s *Service) startSupport(c echo.Context) error {
 		denial.Reason = "csrf_invalid"
 		return s.loginDenied(c, http.StatusForbidden, "Reload the page and try again", denial)
 	}
+	if err := parseForm(c); err != nil {
+		if isRequestBodyTooLarge(err) {
+			denial.Reason = "payload_too_large"
+			return s.loginDenied(c, http.StatusRequestEntityTooLarge, "Request body is too large", denial)
+		}
+		denial.Reason = "invalid_request"
+		return s.loginDenied(c, http.StatusBadRequest, "The form submission could not be read", denial)
+	}
 	organization, err := s.readyOrganization(c.Request().Context(), c.FormValue("organization"))
 	if err != nil {
 		denial.Reason, denial.Err = "organization_unavailable", err
@@ -106,7 +114,7 @@ func (s *Service) startSupport(c echo.Context) error {
 	if err := s.postgresSupportRequest(c.Request().Context(), session, organization.ID, reason, requested); err != nil {
 		return s.loginDenied(c, http.StatusServiceUnavailable, "Support access is temporarily unavailable", denial)
 	}
-	s.setCookie(c, supportCookie, token, s.config.Now().Add(10*time.Minute))
+	s.setCookie(c, supportCookie, token, s.config.Now().Add(loginTransactionLifetime))
 	return s.render(c, http.StatusOK, templates.HostedPageData{Mode: "support", Title: "Start temporary support access", Email: session.Email, CSRF: cloudassert.CSRFToken(session.CSRFSecret, ""),
 		Notice: "Open " + organization.Name + " in the WorkOS dashboard and impersonate the customer using reason " + reason + ". Return in this browser within ten minutes."})
 }

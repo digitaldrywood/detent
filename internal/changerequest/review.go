@@ -436,10 +436,12 @@ func ReviewState(detail tracker.ChangeDetail, versionID, headSHA string) connect
 			sourceRework = review.ImplementationReview.Verdict != gate.ValidatorVerdictPass
 		case review.Validator != nil:
 			unsatisfiableCriteria = nil
+			capabilityUnavailable := false
 			if review.Validator.Verdict == gate.ValidatorVerdictWait {
 				unsatisfiableCriteria = review.Validator.UnsatisfiableCriteria()
+				capabilityUnavailable = len(review.Validator.CapabilityUnavailableCriteria()) > 0
 			}
-			validatorRework = review.Validator.Verdict != gate.ValidatorVerdictPass && len(unsatisfiableCriteria) == 0
+			validatorRework = review.Validator.Verdict != gate.ValidatorVerdictPass && len(unsatisfiableCriteria) == 0 && !capabilityUnavailable
 		case review.SecurityAudit != nil:
 			auditRework = auditRework || review.Decision == "changes_requested" && detail.Summary.SecurityAudit != "passed" && detail.Summary.Status != "landed"
 		}

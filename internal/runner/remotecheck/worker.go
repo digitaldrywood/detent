@@ -338,32 +338,66 @@ func (t *liveOutputTracker) markReported(observedBytes int64) {
 }
 
 type boundedBuffer struct {
-	limit   int
-	data    []byte
-	onWrite func([]byte)
+	mu        sync.Mutex
+	limit     int
+	data      []byte
+	truncated bool
+	onWrite   func([]byte)
 }
 
 func (b *boundedBuffer) Write(p []byte) (int, error) {
 	if b.onWrite != nil && len(p) > 0 {
 		b.onWrite(p)
 	}
-	b.append(p)
+	b.mu.Lock()
+	b.appendLocked(p)
+	b.mu.Unlock()
 	return len(p), nil
 }
 
-func (b *boundedBuffer) append(p []byte) {
+func (b *boundedBuffer) appendLocked(p []byte) {
 	if b.limit <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
 		return
 	}
 	if len(p) >= b.limit {
-		b.data = append(b.data[:0], p[len(p)-b.limit:]...)
+		if len(p) > b.limit || len(b.data) > 0 {
+			b.truncated = true
+		}
+		if cap(b.data) < b.limit {
+			b.data = make([]byte, b.limit)
+		} else {
+			b.data = b.data[:b.limit]
+		}
+		copy(b.data, p[len(p)-b.limit:])
 		return
 	}
 	if overflow := len(b.data) + len(p) - b.limit; overflow > 0 {
+		b.truncated = true
 		copy(b.data, b.data[overflow:])
 		b.data = b.data[:len(b.data)-overflow]
 	}
+	if needed := len(b.data) + len(p); needed > cap(b.data) {
+		nextCap := min(b.limit, max(needed, cap(b.data)*2))
+		grown := make([]byte, len(b.data), nextCap)
+		copy(grown, b.data)
+		b.data = grown
+	}
 	b.data = append(b.data, p...)
+}
+
+func (b *boundedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.data)
+}
+
+func (b *boundedBuffer) Truncated() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.truncated
 }
 
 func (w *Worker) commandAllowed(command string) bool {
@@ -402,7 +436,7 @@ func defaultShellCommandRunner(ctx context.Context, dir string, env []string, co
 	cmd.Stdout = buf
 	cmd.Stderr = buf
 	runErr, cleanupErr := procgroup.RunOwned(ctx, cmd)
-	output := string(buf.data)
+	output := buf.String()
 	if runErr == nil {
 		return 0, output, cleanupErr
 	}

@@ -2,6 +2,7 @@ package cloudentry
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -191,5 +192,87 @@ func TestSharedEntryReadableIssueURLs(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type countingReader struct {
+	reader    io.Reader
+	bytesRead int64
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	r.bytesRead += int64(n)
+	return n, err
+}
+
+func TestOrganizationSlugUpdateBodyLimit(t *testing.T) {
+	t.Parallel()
+	f := newEntryFixture(t)
+	alice := newBrowser(t, f.service.Handler())
+	alice.Login("/organizations/org_alpha/organization", "user_alice:porg_alpha")
+	_, raw := alice.Get("/organizations/org_alpha/app/bootstrap")
+	var bootstrap struct {
+		CSRF string `json:"csrf_token"`
+	}
+	if err := json.Unmarshal([]byte(raw), &bootstrap); err != nil || bootstrap.CSRF == "" {
+		t.Fatalf("bootstrap=%s err=%v", raw, err)
+	}
+	origin, err := url.Parse(testPublicURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const slugPath = "/api/cloud/organizations/org_alpha/slug"
+	sendRaw := func(method string, body io.Reader, csrf string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, testPublicURL+slugPath, body)
+		for _, cookie := range alice.Jar.Cookies(origin) {
+			request.AddCookie(cookie)
+		}
+		request.Header.Set("Origin", testPublicURL)
+		request.Header.Set("Content-Type", "application/json")
+		if csrf != "" {
+			request.Header.Set("X-CSRF-Token", csrf)
+		}
+		response := httptest.NewRecorder()
+		f.service.Handler().ServeHTTP(response, request)
+		return response
+	}
+
+	oversizedPayload := `{"slug":"` + strings.Repeat("a", maxOrganizationSlugBodyBytes*16) + `","expected_slug":"alpha"}`
+	reader := &countingReader{reader: strings.NewReader(oversizedPayload)}
+	response := sendRaw(http.MethodPut, reader, bootstrap.CSRF)
+	if response.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized status=%d want=%d body=%s", response.Code, http.StatusRequestEntityTooLarge, response.Body.String())
+	}
+	var errResp struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("unmarshal error response: %v body=%s", err, response.Body.String())
+	}
+	if errResp.Code != "payload_too_large" {
+		t.Fatalf("error code=%q want=%q", errResp.Code, "payload_too_large")
+	}
+	if reader.bytesRead > maxOrganizationSlugBodyBytes+1 {
+		t.Fatalf("bytesRead=%d exceeded limit+1=%d (total payload=%d)", reader.bytesRead, maxOrganizationSlugBodyBytes+1, len(oversizedPayload))
+	}
+
+	getResp := sendRaw(http.MethodGet, nil, "")
+	if getResp.Code != http.StatusOK {
+		t.Fatalf("get slug status=%d body=%s", getResp.Code, getResp.Body.String())
+	}
+	var slugResp struct {
+		Slug string `json:"slug"`
+	}
+	if err := json.Unmarshal(getResp.Body.Bytes(), &slugResp); err != nil || slugResp.Slug != "alpha" {
+		t.Fatalf("get slug=%q err=%v body=%s", slugResp.Slug, err, getResp.Body.String())
+	}
+
+	updateResp := sendRaw(http.MethodPut, strings.NewReader(`{"slug":"renamed-alpha","expected_slug":"alpha"}`), bootstrap.CSRF)
+	if updateResp.Code != http.StatusOK {
+		t.Fatalf("valid update status=%d body=%s", updateResp.Code, updateResp.Body.String())
+	}
+	if err := json.Unmarshal(updateResp.Body.Bytes(), &slugResp); err != nil || slugResp.Slug != "renamed-alpha" {
+		t.Fatalf("updated slug=%q err=%v body=%s", slugResp.Slug, err, updateResp.Body.String())
 	}
 }

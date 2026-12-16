@@ -1,6 +1,6 @@
 import type { WorkHttp } from "./workHttp.ts";
 
-type EventHttp = Pick<WorkHttp, "eventsUrl">;
+export type EventHttp = Pick<WorkHttp, "eventsUrl">;
 const topics = ["work_item", "board", "lane", "activity", "human_action", "health.findings", "checkpoint", "reset",
   ...["requested", "starting", "ready", "idle", "unreachable", "closing", "closed", "failed"].map((state) => `workspace.${state}`),
   ...["queued", "running", "succeeded", "failed"].map((state) => `action_run.${state}`)];

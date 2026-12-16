@@ -1,6 +1,7 @@
 package issueorigin
 
 import (
+	"cmp"
 	"path"
 	"regexp"
 	"slices"
@@ -30,7 +31,8 @@ func DefectKeys(body string) []string {
 }
 
 func HasDefect(body, fingerprint string) bool {
-	return slices.Contains(defectFingerprints(body), fingerprint)
+	_, ok := slices.BinarySearch(defectFingerprints(body), fingerprint)
+	return ok
 }
 
 func SameDefect(previous, incoming string) bool {
@@ -45,12 +47,25 @@ func SameDefect(previous, incoming string) bool {
 	if before.Kind != "worker" && after.Kind != "worker" {
 		return false
 	}
-	for _, key := range defectFingerprints(incoming) {
-		if before.Fingerprint == key || HasDefect(previous, key) {
+	incomingKeys := defectFingerprints(incoming)
+	if _, ok := slices.BinarySearch(incomingKeys, before.Fingerprint); ok {
+		return true
+	}
+	previousKeys := defectFingerprints(previous)
+	if _, ok := slices.BinarySearch(previousKeys, after.Fingerprint); ok {
+		return true
+	}
+	for i, j := 0, 0; i < len(incomingKeys) && j < len(previousKeys); {
+		switch cmp.Compare(incomingKeys[i], previousKeys[j]) {
+		case 0:
 			return true
+		case -1:
+			i++
+		default:
+			j++
 		}
 	}
-	return HasDefect(previous, after.Fingerprint)
+	return false
 }
 
 func defectFingerprints(body string) []string {
@@ -62,7 +77,6 @@ func defectFingerprints(body string) []string {
 	for _, match := range scheduledTest.FindAllStringSubmatch(body, -1) {
 		keys = append(keys, Fingerprint("go-test:"+match[1]))
 	}
-	tests := failedTest.FindAllStringSubmatch(body, -1)
 	var packages []string
 	for _, match := range failedPackage.FindAllStringSubmatch(body, -1) {
 		packages = append(packages, match[1])
@@ -70,13 +84,23 @@ func defectFingerprints(body string) []string {
 	slices.Sort(packages)
 	packages = slices.Compact(packages)
 	if len(packages) == 1 {
-		for _, test := range tests {
-			parent := false
-			for _, other := range tests {
-				parent = parent || strings.HasPrefix(other[1], test[1]+"/")
-			}
-			if !parent {
-				keys = append(keys, Fingerprint("go-test:"+packages[0]+":"+test[1]))
+		matches := failedTest.FindAllStringSubmatch(body, -1)
+		tests := make([]string, 0, len(matches))
+		for _, match := range matches {
+			tests = append(tests, match[1])
+		}
+		slices.Sort(tests)
+		tests = slices.Compact(tests)
+		if len(tests) > 0 {
+			hasher := newPrefixHasher("go-test:" + packages[0] + ":")
+			for i, test := range tests {
+				prefix := test + "/"
+				tail := tests[i+1:]
+				idx, _ := slices.BinarySearch(tail, prefix)
+				if idx < len(tail) && strings.HasPrefix(tail[idx], prefix) {
+					continue
+				}
+				keys = append(keys, hasher.sum(test))
 			}
 		}
 	}

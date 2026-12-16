@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -22,9 +23,17 @@ import (
 	"github.com/digitaldrywood/detent/internal/web/templates"
 )
 
-const devicePath = "/oauth/device"
-const deviceUserCodeAlphabet = "BCDFGHJKLMNPQRSTVWXZ"
-const invalidDeviceCode = "This code is no longer valid. Check the code in your terminal or run detent connect --remote for a new one."
+const (
+	devicePath                     = "/oauth/device"
+	deviceUserCodeAlphabet         = "BCDFGHJKLMNPQRSTVWXZ"
+	invalidDeviceCode              = "This code is no longer valid. Check the code in your terminal or run detent connect --remote for a new one."
+	deviceAuthorizeIPRatePerMinute = 15
+	deviceAuthorizeIPBurst         = 15
+	deviceAuthorizeRatePerMinute   = 600
+	deviceAuthorizeBurst           = 200
+	oauthDeviceCleanupBatchSize    = 32
+	oauthDeviceCleanupMaxBatches   = 16
+)
 
 func generateDeviceUserCode() (string, error) {
 	var code [8]byte
@@ -77,9 +86,13 @@ func oauthNoStore(c echo.Context) {
 
 func (s *Service) oauthDeviceAuthorize(c echo.Context) error {
 	oauthNoStore(c)
-	form, ok := oauthEndpointForm(c)
-	if !ok {
-		return oauthError(c, http.StatusBadRequest, "invalid_request")
+	form, status := s.oauthEndpointForm(c)
+	if status != 0 {
+		code := "invalid_request"
+		if status == http.StatusRequestTimeout {
+			code = "request_timeout"
+		}
+		return oauthError(c, status, code)
 	}
 	client, err := s.oauthDeviceClient(c, form)
 	if err != nil {
@@ -105,6 +118,11 @@ func (s *Service) oauthDeviceAuthorize(c echo.Context) error {
 	}
 	ctx := c.Request().Context()
 	now := s.config.Now()
+	if allowed, remaining := s.deviceAuthorizeLimiter.Allow("device-authorize", now); !allowed {
+		c.Response().Header().Set("X-RateLimit-Remaining", strconv.Itoa(remaining))
+		c.Response().Header().Set("Retry-After", "60")
+		return oauthError(c, http.StatusTooManyRequests, "rate_limited")
+	}
 	db := s.auth.store.db
 
 	for range 4 {
@@ -141,14 +159,25 @@ func (s *Service) cleanupExpiredOAuthDevices(ctx context.Context) {
 	cutoff := s.config.Now().Add(-oauth.DeviceLifetime)
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if _, err := s.auth.store.db.ExecContext(ctx, `WITH candidates AS MATERIALIZED (
-		SELECT device_hash FROM platform.oauth_device_requests WHERE expires_at<=$1 ORDER BY expires_at,device_hash LIMIT 32
-	), locked AS (
-		SELECT request.device_hash FROM candidates JOIN platform.oauth_device_requests AS request USING (device_hash)
-		FOR UPDATE OF request SKIP LOCKED
-	)
-	DELETE FROM platform.oauth_device_requests USING locked WHERE oauth_device_requests.device_hash=locked.device_hash`, cutoff); err != nil {
-		s.config.Logger.WarnContext(ctx, "clean up expired OAuth device requests", "error", err)
+	for range oauthDeviceCleanupMaxBatches {
+		if ctx.Err() != nil {
+			return
+		}
+		result, err := s.auth.store.db.ExecContext(ctx, `WITH candidates AS MATERIALIZED (
+			SELECT device_hash FROM platform.oauth_device_requests WHERE expires_at<=$1 ORDER BY expires_at,device_hash LIMIT $2
+		), locked AS (
+			SELECT request.device_hash FROM candidates JOIN platform.oauth_device_requests AS request USING (device_hash)
+			FOR UPDATE OF request SKIP LOCKED
+		)
+		DELETE FROM platform.oauth_device_requests USING locked WHERE oauth_device_requests.device_hash=locked.device_hash`, cutoff, oauthDeviceCleanupBatchSize)
+		if err != nil {
+			s.config.Logger.WarnContext(ctx, "clean up expired OAuth device requests", "error", err)
+			return
+		}
+		deleted, err := result.RowsAffected()
+		if err != nil || deleted < oauthDeviceCleanupBatchSize {
+			return
+		}
 	}
 }
 
@@ -203,6 +232,12 @@ func (s *Service) oauthDeviceCodeEntry(c echo.Context) error {
 	session, err := s.oauthDevicePostSession(c)
 	if err != nil {
 		return s.oauthConsentError(c, entryAuthStatus(oauthCredentialError(err), http.StatusForbidden))
+	}
+	if err := parseForm(c); err != nil {
+		if isRequestBodyTooLarge(err) {
+			return s.oauthConsentError(c, http.StatusRequestEntityTooLarge)
+		}
+		return s.oauthConsentError(c, http.StatusBadRequest)
 	}
 	now := s.config.Now()
 	if allowed, _ := s.deviceCodeLimiter.Allow("device-account:"+session.Subject, now); !allowed {
@@ -278,7 +313,6 @@ func (s *Service) oauthDevicePostSession(c echo.Context) (accountSession, error)
 	if err != nil {
 		return session, err
 	}
-	c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, 64<<10)
 	if !s.csrfValid(c, session, "") {
 		return session, ErrNoSession
 	}
@@ -290,6 +324,12 @@ func (s *Service) oauthDeviceConfirm(c echo.Context) error {
 	session, err := s.oauthDevicePostSession(c)
 	if err != nil {
 		return s.oauthConsentError(c, entryAuthStatus(oauthCredentialError(err), http.StatusForbidden))
+	}
+	if err := parseForm(c); err != nil {
+		if isRequestBodyTooLarge(err) {
+			return s.oauthConsentError(c, http.StatusRequestEntityTooLarge)
+		}
+		return s.oauthConsentError(c, http.StatusBadRequest)
 	}
 	request, ticket, err := s.oauthDeviceBrowserRequest(c, session, false)
 	if err != nil {
@@ -327,6 +367,12 @@ func (s *Service) oauthDeviceApprove(c echo.Context) error {
 	session, err := s.oauthDevicePostSession(c)
 	if err != nil {
 		return s.oauthConsentError(c, entryAuthStatus(oauthCredentialError(err), http.StatusForbidden))
+	}
+	if err := parseForm(c); err != nil {
+		if isRequestBodyTooLarge(err) {
+			return s.oauthConsentError(c, http.StatusRequestEntityTooLarge)
+		}
+		return s.oauthConsentError(c, http.StatusBadRequest)
 	}
 	request, _, err := s.oauthDeviceBrowserRequest(c, session, true)
 	if err != nil {

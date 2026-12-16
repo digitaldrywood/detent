@@ -899,7 +899,7 @@ func TestBuildValidatorPromptSeedsDiffContext(t *testing.T) {
 		{
 			name: "unverified criterion classes",
 			opts: ValidatorPromptOptions{VersionID: "version"},
-			want: []string{`"unverified_class"`, "rework_fixable", "unsatisfiable", "outside system", "production or deployed environment", "a deployment", "human action", "missing tests", "failing checks", "missing screenshots", "unimplemented behavior", "WORKFLOW.md Issue Contract defines how it is corrected", "Do not request repeated source rework"},
+			want: []string{`"unverified_class"`, "rework_fixable", "unsatisfiable", "capability_unavailable", "outside system", "production or deployed environment", "a deployment", "human action", "missing tests", "failing checks", "missing screenshots", "unimplemented behavior", "WORKFLOW.md Issue Contract defines how it is corrected", "Do not request repeated source rework"},
 		},
 		{
 			name:      "non-native criteria retain configured policy",

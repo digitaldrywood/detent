@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash"
+	"io"
 	"os"
 	"regexp"
 	"strings"
@@ -51,8 +53,45 @@ func Instance() string {
 	return fmt.Sprintf("%s/%d", host, os.Getpid())
 }
 
+func normalizeFingerprint(problem string) string {
+	return strings.Join(strings.Fields(strings.ToLower(problem)), " ")
+}
+
 func Fingerprint(problem string) string {
-	digest := sha256.Sum256([]byte(strings.Join(strings.Fields(strings.ToLower(problem)), " ")))
+	digest := sha256.Sum256([]byte(normalizeFingerprint(problem)))
+	return hex.EncodeToString(digest[:])
+}
+
+type prefixHasher struct {
+	prefix string
+	base   hash.Cloner
+}
+
+func newPrefixHasher(prefix string) prefixHasher {
+	normalized := normalizeFingerprint(prefix)
+	h := sha256.New()
+	cloner, ok := h.(hash.Cloner)
+	if !ok {
+		return prefixHasher{prefix: normalized}
+	}
+	if _, err := io.WriteString(cloner, normalized); err != nil {
+		return prefixHasher{prefix: normalized}
+	}
+	return prefixHasher{prefix: normalized, base: cloner}
+}
+
+func (p prefixHasher) sum(suffix string) string {
+	normalizedSuffix := normalizeFingerprint(suffix)
+	if p.base != nil {
+		if cloned, err := p.base.Clone(); err == nil {
+			if _, err := io.WriteString(cloned, normalizedSuffix); err == nil {
+				var digest [sha256.Size]byte
+				cloned.Sum(digest[:0])
+				return hex.EncodeToString(digest[:])
+			}
+		}
+	}
+	digest := sha256.Sum256([]byte(p.prefix + normalizedSuffix))
 	return hex.EncodeToString(digest[:])
 }
 

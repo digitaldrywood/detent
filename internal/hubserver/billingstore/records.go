@@ -169,6 +169,9 @@ type CreditAccount struct {
 	PriceID        string
 	PaymentMethod  string
 	Failure        string
+	DebitedMicros  int64
+	ReversedMicros int64
+	PurchaseSeq    int64
 }
 
 type CreditPeriod struct {
@@ -181,17 +184,22 @@ type CreditPeriod struct {
 }
 
 type CreditPurchase struct {
-	OrganizationID tracker.OrganizationID
-	Key            string
-	Mode           string
-	PriceID        string
-	USDCents       int64
-	Automatic      bool
-	PaymentMethod  string
-	State          string
-	PaymentID      string
-	Session        billing.Session
-	CreatedAt      time.Time
+	OrganizationID         tracker.OrganizationID
+	Key                    string
+	Mode                   string
+	PriceID                string
+	USDCents               int64
+	Automatic              bool
+	PaymentMethod          string
+	State                  string
+	PaymentID              string
+	Session                billing.Session
+	CreatedAt              time.Time
+	PurchaseSeq            *int64
+	BalanceAfterMicros     *int64
+	DebitedAtCreditMicros  *int64
+	ReversedAtCreditMicros *int64
+	ReversedMicros         int64
 }
 
 type CreditTransaction struct {
@@ -324,6 +332,7 @@ type Reader interface {
 	BillingCreditAccount(context.Context, string) (CreditAccount, error)
 	BillingCreditPeriod(context.Context, string, time.Time, time.Time) (CreditPeriod, error)
 	BillingCreditPurchase(context.Context, string) (CreditPurchase, error)
+	BillingCreditEarlierReversedMicros(context.Context, string, int64) (int64, error)
 	BillingPendingCreditPurchase(context.Context, string, bool) (CreditPurchase, error)
 	BillingCreditTransactions(context.Context, string, int64, int) ([]CreditTransaction, error)
 	BillingRecentCreditTransactions(context.Context, string, int) ([]CreditTransaction, error)
@@ -371,10 +380,12 @@ type Writer interface {
 	CreateBillingAudit(context.Context, Audit) error
 	CreateRetiredBillingAccount(context.Context, RetiredAccount) error
 	CreateBillingCreditAccount(context.Context, CreditAccount) error
+	NextBillingCreditPurchaseSeq(context.Context, string) (CreditAccount, error)
 	SetBillingCreditFunding(context.Context, CreditAccount) error
 	CreateBillingCreditPurchase(context.Context, CreditPurchase) error
 	SetBillingCreditPurchaseSession(context.Context, string, billing.Session) (billing.Session, error)
-	MarkBillingCreditPurchasePaid(context.Context, string, string) error
+	MarkBillingCreditPurchasePaid(context.Context, string, string, int64, int64, int64, int64) error
+	AddBillingCreditPurchaseReversed(context.Context, string, int64) error
 	MarkBillingCreditPurchaseFailed(context.Context, string) (bool, error)
 	PostBillingCredit(context.Context, CreditTransaction) (bool, error)
 	PostBillingUsageCredit(context.Context, CreditPeriod, CreditTransaction, int64) (bool, error)

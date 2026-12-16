@@ -3,6 +3,7 @@ package platformstore
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -53,4 +54,57 @@ func (r *Repository) ConsumeLogin(ctx context.Context, hash, id string) (LoginTr
 		return LoginTransaction{}, err
 	}
 	return item, nil
+}
+
+func (r *Repository) DeleteExpiredLogins(ctx context.Context, cutoff time.Time, limit int) (int64, error) {
+	if limit <= 0 {
+		return 0, ErrInvalid
+	}
+	now := r.now()
+	if cutoff.IsZero() || cutoff.After(now) {
+		cutoff = now
+	}
+	var deleted int64
+	err := r.transaction(ctx, corestore.Background, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `WITH expired AS (
+			SELECT token_hash, expires_at AS eligible_at
+			FROM platform.transactions
+			WHERE expires_at <= $1
+			ORDER BY expires_at, token_hash
+			LIMIT $2
+		), consumed AS (
+			SELECT token_hash, consumed_at AS eligible_at
+			FROM platform.transactions
+			WHERE consumed_at IS NOT NULL AND consumed_at <= $1
+			ORDER BY consumed_at, token_hash
+			LIMIT $2
+		), candidates AS MATERIALIZED (
+			SELECT token_hash FROM (
+				SELECT token_hash, MIN(eligible_at) AS eligible_at
+				FROM (
+					SELECT token_hash, eligible_at FROM expired
+					UNION ALL
+					SELECT token_hash, eligible_at FROM consumed
+				) AS combined
+				GROUP BY token_hash
+			) AS deduped
+			ORDER BY eligible_at, token_hash
+			LIMIT $2
+		), locked AS (
+			SELECT txn.token_hash
+			FROM candidates
+			JOIN platform.transactions AS txn USING (token_hash)
+			WHERE txn.expires_at <= $1 OR txn.consumed_at <= $1
+			FOR UPDATE OF txn SKIP LOCKED
+		)
+		DELETE FROM platform.transactions
+		USING locked
+		WHERE platform.transactions.token_hash = locked.token_hash`, cutoff, limit)
+		if err != nil {
+			return err
+		}
+		deleted = tag.RowsAffected()
+		return nil
+	})
+	return deleted, err
 }
