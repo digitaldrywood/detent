@@ -3732,12 +3732,14 @@ type PlatformGithubWebhookDeferredDelivered struct {
 }
 
 type PlatformGithubWebhookDeferredDelivery struct {
-	Seq        int64
-	DeliveryID string
-	Repository string
-	Path       string
-	Payload    []byte
-	ReceivedAt time.Time
+	Seq              int64
+	DeliveryID       string
+	Repository       string
+	Path             string
+	PayloadObjectKey string
+	PayloadSHA256    string
+	PayloadBytes     int64
+	ReceivedAt       time.Time
 }
 
 type PlatformGithubWebhookUnresolvedOrg struct {

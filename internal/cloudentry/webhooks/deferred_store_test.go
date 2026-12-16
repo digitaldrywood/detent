@@ -5,16 +5,20 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 )
 
 type memoryDeferredStore struct {
-	mu         sync.Mutex
-	nextSeq    int64
-	eventSeq   int64
-	unresolved map[string]UnresolvedOrg
-	deliveries []DeferredDelivery
-	delivered  map[int64]map[string]struct{}
-	recordErr  error
+	mu               sync.Mutex
+	nextSeq          int64
+	eventSeq         int64
+	unresolved       map[string]UnresolvedOrg
+	deliveries       []DeferredDelivery
+	delivered        map[int64]map[string]struct{}
+	recordErr        error
+	markErr          error
+	onMarkUnresolved func(ctx context.Context, orgID string) error
+	onRecordDeferred func(ctx context.Context, delivery DeferredDelivery) error
 }
 
 func newMemoryDeferredStore() *memoryDeferredStore {
@@ -27,6 +31,12 @@ func newMemoryDeferredStore() *memoryDeferredStore {
 func (s *memoryDeferredStore) setRecordErr(err error) {
 	s.mu.Lock()
 	s.recordErr = err
+	s.mu.Unlock()
+}
+
+func (s *memoryDeferredStore) setMarkErr(err error) {
+	s.mu.Lock()
+	s.markErr = err
 	s.mu.Unlock()
 }
 
@@ -53,9 +63,20 @@ func (s *memoryDeferredStore) GetUnresolved(_ context.Context, orgID string) (Un
 	return item, ok, nil
 }
 
-func (s *memoryDeferredStore) MarkUnresolved(_ context.Context, orgID string) (UnresolvedOrg, error) {
+func (s *memoryDeferredStore) MarkUnresolved(ctx context.Context, orgID string) (UnresolvedOrg, error) {
+	s.mu.Lock()
+	hook := s.onMarkUnresolved
+	s.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, orgID); err != nil {
+			return UnresolvedOrg{}, err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.markErr != nil {
+		return UnresolvedOrg{}, s.markErr
+	}
 	s.eventSeq++
 	if existing, ok := s.unresolved[orgID]; ok {
 		existing.EventSeq = s.eventSeq
@@ -75,6 +96,13 @@ func (s *memoryDeferredStore) MarkUnresolved(_ context.Context, orgID string) (U
 	return item, nil
 }
 
+func (s *memoryDeferredStore) DeleteUnresolved(_ context.Context, orgID string) error {
+	s.mu.Lock()
+	delete(s.unresolved, orgID)
+	s.mu.Unlock()
+	return nil
+}
+
 func (s *memoryDeferredStore) MaxDeferredSeq(context.Context) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -84,7 +112,15 @@ func (s *memoryDeferredStore) MaxDeferredSeq(context.Context) (int64, error) {
 	return s.deliveries[len(s.deliveries)-1].Seq, nil
 }
 
-func (s *memoryDeferredStore) RecordDeferred(_ context.Context, delivery DeferredDelivery, deliveredOrgIDs []string) (int64, error) {
+func (s *memoryDeferredStore) RecordDeferred(ctx context.Context, delivery DeferredDelivery, deliveredOrgIDs []string) (int64, error) {
+	s.mu.Lock()
+	hook := s.onRecordDeferred
+	s.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, delivery); err != nil {
+			return 0, err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.recordErr != nil {
@@ -159,20 +195,23 @@ func (s *memoryDeferredStore) CompleteUnresolved(_ context.Context, orgID string
 	return false, nil
 }
 
-func (s *memoryDeferredStore) PruneDeferred(_ context.Context, limit int) (int64, error) {
+func (s *memoryDeferredStore) PruneDeferred(_ context.Context, cutoff time.Time, limit int) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var deleted int64
 	kept := s.deliveries[:0]
 	for _, delivery := range s.deliveries {
+		expired := !cutoff.IsZero() && delivery.ReceivedAt.Before(cutoff)
 		needed := false
-		for _, item := range s.unresolved {
-			if item.SinceSeq < delivery.Seq {
-				needed = true
-				break
+		if !expired {
+			for _, item := range s.unresolved {
+				if item.SinceSeq < delivery.Seq {
+					needed = true
+					break
+				}
 			}
 		}
-		if !needed && deleted < int64(limit) {
+		if (!needed || expired) && deleted < int64(limit) {
 			delete(s.delivered, delivery.Seq)
 			deleted++
 			continue

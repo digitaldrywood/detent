@@ -16,12 +16,17 @@ CREATE TABLE platform.github_webhook_deferred_deliveries (
     delivery_id TEXT NOT NULL,
     repository TEXT NOT NULL,
     path TEXT NOT NULL,
-    payload BYTEA NOT NULL,
+    payload_object_key TEXT NOT NULL,
+    payload_sha256 TEXT NOT NULL,
+    payload_bytes BIGINT NOT NULL CHECK (payload_bytes >= 0),
     received_at TIMESTAMPTZ NOT NULL
 );
 
 CREATE INDEX github_webhook_deferred_deliveries_repo_seq
     ON platform.github_webhook_deferred_deliveries (repository, seq);
+
+CREATE INDEX github_webhook_deferred_deliveries_received_at
+    ON platform.github_webhook_deferred_deliveries (received_at, seq);
 
 CREATE TABLE platform.github_webhook_deferred_delivered (
     delivery_seq BIGINT NOT NULL REFERENCES platform.github_webhook_deferred_deliveries(seq) ON DELETE CASCADE,

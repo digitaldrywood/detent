@@ -3,18 +3,32 @@ package cloudentry
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/attachment"
+	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/cloudentry/platformstore"
 	"github.com/digitaldrywood/detent/internal/cloudentry/webhooks"
 )
 
+const (
+	deferredWebhookObjectPrefix  = "platform/github-webhooks/deferred/"
+	deferredObjectCleanupTimeout = 5 * time.Second
+)
+
 type platformDeferredWebhookStore struct {
-	repo *platformstore.Repository
+	repo   *platformstore.Repository
+	blobs  attachment.Storage
+	logger *slog.Logger
 }
 
 func (s platformDeferredWebhookStore) ListUnresolved(ctx context.Context) ([]webhooks.UnresolvedOrg, error) {
@@ -57,18 +71,50 @@ func (s platformDeferredWebhookStore) MarkUnresolved(ctx context.Context, orgID 
 	}, nil
 }
 
+func (s platformDeferredWebhookStore) DeleteUnresolved(ctx context.Context, orgID string) error {
+	return s.repo.DeleteGitHubWebhookUnresolvedOrg(ctx, orgID)
+}
+
 func (s platformDeferredWebhookStore) MaxDeferredSeq(ctx context.Context) (int64, error) {
 	return s.repo.MaxGitHubWebhookDeferredSeq(ctx)
 }
 
+func newDeferredWebhookObjectKey() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("generate deferred webhook object key: %w", err)
+	}
+	return deferredWebhookObjectPrefix + hex.EncodeToString(raw[:]) + ".json", nil
+}
+
 func (s platformDeferredWebhookStore) RecordDeferred(ctx context.Context, delivery webhooks.DeferredDelivery, deliveredOrgIDs []string) (int64, error) {
-	return s.repo.RecordGitHubWebhookDeferredDelivery(ctx, platformstore.GitHubWebhookDeferredDelivery{
-		DeliveryID: delivery.DeliveryID,
-		Repository: delivery.Repository,
-		Path:       delivery.Path,
-		Payload:    delivery.Payload,
-		ReceivedAt: delivery.ReceivedAt,
+	objectKey, err := newDeferredWebhookObjectKey()
+	if err != nil {
+		return 0, err
+	}
+	sum := sha256.Sum256(delivery.Payload)
+	digest := hex.EncodeToString(sum[:])
+	if err := s.blobs.Put(ctx, objectKey, bytes.NewReader(delivery.Payload), int64(len(delivery.Payload)), "application/json", digest); err != nil {
+		return 0, fmt.Errorf("store deferred webhook payload: %w", err)
+	}
+	seq, err := s.repo.RecordGitHubWebhookDeferredDelivery(ctx, platformstore.GitHubWebhookDeferredDelivery{
+		DeliveryID:       delivery.DeliveryID,
+		Repository:       delivery.Repository,
+		Path:             delivery.Path,
+		PayloadObjectKey: objectKey,
+		PayloadSHA256:    digest,
+		PayloadBytes:     int64(len(delivery.Payload)),
+		ReceivedAt:       delivery.ReceivedAt,
 	}, deliveredOrgIDs)
+	if err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deferredObjectCleanupTimeout)
+		if delErr := s.blobs.Delete(cleanupCtx, objectKey); delErr != nil && s.logger != nil {
+			s.logger.Warn("clean up orphaned deferred webhook payload", "object_key", objectKey, "error", delErr)
+		}
+		cancel()
+		return 0, err
+	}
+	return seq, nil
 }
 
 func (s platformDeferredWebhookStore) ListDeferredForOrg(ctx context.Context, orgID string, afterSeq, throughSeq int64, repositories []string, limit int) ([]webhooks.DeferredDelivery, error) {
@@ -76,16 +122,35 @@ func (s platformDeferredWebhookStore) ListDeferredForOrg(ctx context.Context, or
 	if err != nil {
 		return nil, err
 	}
-	out := make([]webhooks.DeferredDelivery, len(items))
-	for i, item := range items {
-		out[i] = webhooks.DeferredDelivery{
+	out := make([]webhooks.DeferredDelivery, 0, len(items))
+	for _, item := range items {
+		rc, err := s.blobs.Open(ctx, item.PayloadObjectKey)
+		if err != nil {
+			return nil, fmt.Errorf("open deferred webhook payload %d: %w", item.Seq, err)
+		}
+		payload, readErr := io.ReadAll(io.LimitReader(rc, cloudassert.MaxBodyBytes+1))
+		closeErr := rc.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("read deferred webhook payload %d: %w", item.Seq, readErr)
+		}
+		if closeErr != nil {
+			return nil, fmt.Errorf("close deferred webhook payload %d: %w", item.Seq, closeErr)
+		}
+		if int64(len(payload)) != item.PayloadBytes {
+			return nil, fmt.Errorf("deferred webhook payload %d size mismatch", item.Seq)
+		}
+		sum := sha256.Sum256(payload)
+		if hex.EncodeToString(sum[:]) != item.PayloadSHA256 {
+			return nil, fmt.Errorf("deferred webhook payload %d digest mismatch", item.Seq)
+		}
+		out = append(out, webhooks.DeferredDelivery{
 			Seq:        item.Seq,
 			DeliveryID: item.DeliveryID,
 			Repository: item.Repository,
 			Path:       item.Path,
-			Payload:    item.Payload,
+			Payload:    payload,
 			ReceivedAt: item.ReceivedAt,
-		}
+		})
 	}
 	return out, nil
 }
@@ -98,8 +163,17 @@ func (s platformDeferredWebhookStore) CompleteUnresolved(ctx context.Context, or
 	return s.repo.CompleteGitHubWebhookUnresolvedOrg(ctx, orgID, expectedEventSeq, advanceSinceSeq)
 }
 
-func (s platformDeferredWebhookStore) PruneDeferred(ctx context.Context, limit int) (int64, error) {
-	return s.repo.PruneGitHubWebhookDeferredDeliveries(ctx, limit)
+func (s platformDeferredWebhookStore) PruneDeferred(ctx context.Context, cutoff time.Time, limit int) (int64, error) {
+	keys, err := s.repo.PruneGitHubWebhookDeferredDeliveries(ctx, cutoff, limit)
+	if err != nil {
+		return 0, err
+	}
+	for _, key := range keys {
+		if delErr := s.blobs.Delete(ctx, key); delErr != nil && s.logger != nil {
+			s.logger.Warn("delete pruned deferred webhook payload", "object_key", key, "error", delErr)
+		}
+	}
+	return int64(len(keys)), nil
 }
 
 const (
@@ -192,6 +266,55 @@ func (s *Service) refreshGitHubRoutes(ctx context.Context, organization Organiza
 		return nil
 	}
 	return s.githubWebhooks.Refresh(ctx, organization, pendingRepositories...)
+}
+
+func (s *Service) forgetGitHubRoutes(ctx context.Context, organizationID string) {
+	if len(s.config.GitHubWebhookSecret) == 0 || s.githubWebhooks == nil {
+		return
+	}
+	s.githubWebhooks.ForgetOrganization(ctx, organizationID)
+}
+
+func (s *Service) scheduleDeferredWebhookPrune() {
+	if len(s.config.GitHubWebhookSecret) == 0 || s.githubWebhooks == nil {
+		return
+	}
+	s.routeRefreshMu.Lock()
+	if s.routeRefreshClosed || s.deferredPruneRunning {
+		s.routeRefreshMu.Unlock()
+		return
+	}
+	if s.routeRefreshStop == nil {
+		s.routeRefreshStop = make(chan struct{})
+	}
+	stop := s.routeRefreshStop
+	s.deferredPruneRunning = true
+	s.routeRefreshWG.Add(1)
+	s.routeRefreshMu.Unlock()
+
+	go func() {
+		defer s.routeRefreshWG.Done()
+		defer func() {
+			s.routeRefreshMu.Lock()
+			s.deferredPruneRunning = false
+			s.routeRefreshMu.Unlock()
+		}()
+		ctx, cancel := context.WithCancel(entryBackground(context.Background()))
+		done := make(chan struct{})
+		watcherDone := make(chan struct{})
+		go func() {
+			defer close(watcherDone)
+			select {
+			case <-stop:
+				cancel()
+			case <-done:
+			}
+		}()
+		s.githubWebhooks.PruneDeferred(ctx)
+		close(done)
+		<-watcherDone
+		cancel()
+	}()
 }
 
 func (s *Service) enqueueGitHubRouteRefresh(organization Organization) {

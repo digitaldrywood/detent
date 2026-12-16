@@ -20,18 +20,25 @@ type GitHubWebhookUnresolvedOrg struct {
 }
 
 type GitHubWebhookDeferredDelivery struct {
-	Seq        int64
-	DeliveryID string
-	Repository string
-	Path       string
-	Payload    []byte
-	ReceivedAt time.Time
+	Seq              int64
+	DeliveryID       string
+	Repository       string
+	Path             string
+	PayloadObjectKey string
+	PayloadSHA256    string
+	PayloadBytes     int64
+	ReceivedAt       time.Time
 }
 
 func (r *Repository) ListGitHubWebhookUnresolvedOrgs(ctx context.Context) ([]GitHubWebhookUnresolvedOrg, error) {
 	var items []GitHubWebhookUnresolvedOrg
 	err := r.read(ctx, corestore.Background, func(tx pgquery.DBTX) error {
-		rows, err := tx.Query(ctx, `SELECT organization_id, since_seq, event_seq FROM platform.github_webhook_unresolved_orgs ORDER BY since_seq, organization_id`)
+		rows, err := tx.Query(ctx, `
+SELECT u.organization_id, u.since_seq, u.event_seq
+FROM platform.github_webhook_unresolved_orgs u
+JOIN platform.organizations o ON o.id = u.organization_id
+WHERE o.state = 'ready'
+ORDER BY u.since_seq, u.organization_id`)
 		if err != nil {
 			return err
 		}
@@ -90,6 +97,16 @@ RETURNING organization_id, since_seq, event_seq`, orgID, r.now().UTC()).Scan(&it
 	return item, err
 }
 
+func (r *Repository) DeleteGitHubWebhookUnresolvedOrg(ctx context.Context, orgID string) error {
+	if strings.TrimSpace(orgID) == "" {
+		return ErrInvalid
+	}
+	return r.transaction(ctx, corestore.Background, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `DELETE FROM platform.github_webhook_unresolved_orgs WHERE organization_id = $1`, orgID)
+		return err
+	})
+}
+
 func (r *Repository) MaxGitHubWebhookDeferredSeq(ctx context.Context) (int64, error) {
 	var maxSeq int64
 	err := r.read(ctx, corestore.Background, func(tx pgquery.DBTX) error {
@@ -99,23 +116,31 @@ func (r *Repository) MaxGitHubWebhookDeferredSeq(ctx context.Context) (int64, er
 }
 
 func (r *Repository) RecordGitHubWebhookDeferredDelivery(ctx context.Context, delivery GitHubWebhookDeferredDelivery, deliveredOrgIDs []string) (int64, error) {
-	if strings.TrimSpace(delivery.DeliveryID) == "" || strings.TrimSpace(delivery.Path) == "" {
+	if strings.TrimSpace(delivery.DeliveryID) == "" ||
+		strings.TrimSpace(delivery.Path) == "" ||
+		strings.TrimSpace(delivery.PayloadObjectKey) == "" ||
+		strings.TrimSpace(delivery.PayloadSHA256) == "" ||
+		delivery.PayloadBytes < 0 {
 		return 0, ErrInvalid
 	}
 	receivedAt := delivery.ReceivedAt
 	if receivedAt.IsZero() {
 		receivedAt = r.now()
 	}
-	payload := delivery.Payload
-	if payload == nil {
-		payload = []byte{}
-	}
 	var seq int64
 	err := r.transaction(ctx, corestore.Serving, func(tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, `
-INSERT INTO platform.github_webhook_deferred_deliveries(delivery_id, repository, path, payload, received_at)
-VALUES($1, $2, $3, $4, $5)
-RETURNING seq`, delivery.DeliveryID, strings.ToLower(strings.TrimSpace(delivery.Repository)), delivery.Path, payload, receivedAt.UTC()).Scan(&seq); err != nil {
+INSERT INTO platform.github_webhook_deferred_deliveries(delivery_id, repository, path, payload_object_key, payload_sha256, payload_bytes, received_at)
+VALUES($1, $2, $3, $4, $5, $6, $7)
+RETURNING seq`,
+			delivery.DeliveryID,
+			strings.ToLower(strings.TrimSpace(delivery.Repository)),
+			delivery.Path,
+			delivery.PayloadObjectKey,
+			delivery.PayloadSHA256,
+			delivery.PayloadBytes,
+			receivedAt.UTC(),
+		).Scan(&seq); err != nil {
 			return err
 		}
 		seen := make(map[string]struct{}, len(deliveredOrgIDs))
@@ -155,7 +180,7 @@ func (r *Repository) ListGitHubWebhookDeferredDeliveriesForOrg(ctx context.Conte
 	var items []GitHubWebhookDeferredDelivery
 	err := r.read(ctx, corestore.Background, func(tx pgquery.DBTX) error {
 		rows, err := tx.Query(ctx, `
-SELECT d.seq, d.delivery_id, d.repository, d.path, d.payload, d.received_at
+SELECT d.seq, d.delivery_id, d.repository, d.path, d.payload_object_key, d.payload_sha256, d.payload_bytes, d.received_at
 FROM platform.github_webhook_deferred_deliveries d
 WHERE d.seq > $1
   AND d.seq <= $2
@@ -174,7 +199,7 @@ LIMIT $5`, afterSeq, throughSeq, normalized, orgID, limit)
 		defer rows.Close()
 		for rows.Next() {
 			var item GitHubWebhookDeferredDelivery
-			if err := rows.Scan(&item.Seq, &item.DeliveryID, &item.Repository, &item.Path, &item.Payload, &item.ReceivedAt); err != nil {
+			if err := rows.Scan(&item.Seq, &item.DeliveryID, &item.Repository, &item.Path, &item.PayloadObjectKey, &item.PayloadSHA256, &item.PayloadBytes, &item.ReceivedAt); err != nil {
 				return err
 			}
 			items = append(items, item)
@@ -229,30 +254,50 @@ WHERE organization_id = $1`, orgID, advanceSinceSeq, r.now().UTC()); err != nil 
 	return resolved, err
 }
 
-func (r *Repository) PruneGitHubWebhookDeferredDeliveries(ctx context.Context, limit int) (int64, error) {
+func (r *Repository) PruneGitHubWebhookDeferredDeliveries(ctx context.Context, cutoff time.Time, limit int) ([]string, error) {
 	if limit <= 0 {
-		return 0, ErrInvalid
+		return nil, ErrInvalid
 	}
-	var deleted int64
+	var objectKeys []string
 	err := r.transaction(ctx, corestore.Background, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `
+		if _, err := tx.Exec(ctx, `
+DELETE FROM platform.github_webhook_unresolved_orgs u
+WHERE NOT EXISTS (
+	SELECT 1
+	FROM platform.organizations o
+	WHERE o.id = u.organization_id
+	  AND o.state = 'ready'
+)`); err != nil {
+			return err
+		}
+		useCutoff := !cutoff.IsZero()
+		rows, err := tx.Query(ctx, `
 DELETE FROM platform.github_webhook_deferred_deliveries
 WHERE seq IN (
 	SELECT d.seq
 	FROM platform.github_webhook_deferred_deliveries d
-	WHERE NOT EXISTS (
+	WHERE ($1 AND d.received_at < $2)
+	   OR NOT EXISTS (
 		SELECT 1
 		FROM platform.github_webhook_unresolved_orgs u
 		WHERE u.since_seq < d.seq
 	)
 	ORDER BY d.seq
-	LIMIT $1
-)`, limit)
+	LIMIT $3
+)
+RETURNING payload_object_key`, useCutoff, cutoff.UTC(), limit)
 		if err != nil {
 			return err
 		}
-		deleted = tag.RowsAffected()
-		return nil
+		defer rows.Close()
+		for rows.Next() {
+			var key string
+			if err := rows.Scan(&key); err != nil {
+				return err
+			}
+			objectKeys = append(objectKeys, key)
+		}
+		return rows.Err()
 	})
-	return deleted, err
+	return objectKeys, err
 }

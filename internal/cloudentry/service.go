@@ -184,6 +184,7 @@ type Service struct {
 	routeRefreshOrder    []string
 	routeRefreshWorkers  int
 	routeRefreshClosed   bool
+	deferredPruneRunning bool
 	routeRefreshWG       sync.WaitGroup
 	stopAuthReseal       context.CancelFunc
 	authResealDone       chan struct{}
@@ -278,8 +279,12 @@ func Open(ctx context.Context, cfg Config) (result *Service, resultErr error) {
 		return nil, errors.Join(errors.New("shared Hub runtime is required"), authStorage.Close(), registry.Close())
 	}
 	var deferredStore webhooks.DeferredStore
-	if service.registry != nil && service.registry.store != nil && service.registry.store.db != nil && service.registry.store.db.postgres != nil {
-		deferredStore = platformDeferredWebhookStore{repo: service.registry.store.db.postgres}
+	if service.registry != nil && service.registry.store != nil && service.registry.store.db != nil && service.registry.store.db.postgres != nil && service.attachments != nil {
+		deferredStore = platformDeferredWebhookStore{
+			repo:   service.registry.store.db.postgres,
+			blobs:  service.attachments,
+			logger: service.config.Logger,
+		}
 	}
 	service.githubWebhooks = webhooks.New(webhooks.Deps{
 		Secret: service.config.GitHubWebhookSecret, Logger: service.config.Logger,
@@ -292,6 +297,7 @@ func Open(ctx context.Context, cfg Config) (result *Service, resultErr error) {
 		},
 		ServiceCall: service.serviceCall, Claims: service.claims, SignedCall: service.signedCall,
 		DeferredStore:        deferredStore,
+		OnDeferredRecorded:   service.scheduleDeferredWebhookPrune,
 		OrganizationNotFound: ErrOrganizationNotFound,
 	})
 	service.echo = echo.New()

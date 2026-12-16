@@ -1357,7 +1357,8 @@ func (stubDeferredWebhookStore) GetUnresolved(context.Context, string) (webhooks
 func (stubDeferredWebhookStore) MarkUnresolved(_ context.Context, orgID string) (webhooks.UnresolvedOrg, error) {
 	return webhooks.UnresolvedOrg{OrganizationID: orgID}, nil
 }
-func (stubDeferredWebhookStore) MaxDeferredSeq(context.Context) (int64, error) { return 0, nil }
+func (stubDeferredWebhookStore) DeleteUnresolved(context.Context, string) error { return nil }
+func (stubDeferredWebhookStore) MaxDeferredSeq(context.Context) (int64, error)  { return 0, nil }
 func (stubDeferredWebhookStore) RecordDeferred(context.Context, webhooks.DeferredDelivery, []string) (int64, error) {
 	return 0, nil
 }
@@ -1370,7 +1371,9 @@ func (stubDeferredWebhookStore) MarkDeferredDelivered(context.Context, int64, st
 func (stubDeferredWebhookStore) CompleteUnresolved(context.Context, string, int64, int64) (bool, error) {
 	return true, nil
 }
-func (stubDeferredWebhookStore) PruneDeferred(context.Context, int) (int64, error) { return 0, nil }
+func (stubDeferredWebhookStore) PruneDeferred(context.Context, time.Time, int) (int64, error) {
+	return 0, nil
+}
 
 type trackingBody struct {
 	*strings.Reader
@@ -1487,11 +1490,16 @@ func TestSharedEntryGitHubWebhookDeferredDeliverySurvivesRestart(t *testing.T) {
 		t.Fatalf("close bootstrap service: %v", err)
 	}
 
+	sharedAttachmentsCfg := Config{}
+	entryPostgresConfig(t, f.database)(&sharedAttachmentsCfg)
+
 	openService := func() *Service {
 		t.Helper()
 		cfg := capturedCfg
 		cfg.Storage = StorageConfig{}
 		entryPostgresConfig(t, f.database)(&cfg)
+		cfg.Attachments = sharedAttachmentsCfg.Attachments
+		cfg.AttachmentTransport = sharedAttachmentsCfg.AttachmentTransport
 		svc, err := Open(t.Context(), cfg)
 		if err != nil {
 			t.Fatalf("open entry service: %v", err)

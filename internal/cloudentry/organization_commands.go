@@ -92,6 +92,7 @@ func (s *Service) deleteOrganizationFor(ctx context.Context, session accountSess
 	}
 	detached, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
+	s.forgetGitHubRoutes(detached, organization.ID)
 	if err := s.finishDeletion(detached, organization.ID); err != nil {
 		return err
 	}
