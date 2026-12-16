@@ -345,15 +345,17 @@ func (h *HTTPHandler) addSession(session *httpProtocolSession) sessionAdmission 
 		stopHTTPSessions(expired)
 		return sessionUnavailable
 	}
-	if session.principal.PrincipalID != "" && h.principalCounts[session.principal.PrincipalID] >= h.maxSessionsPerPrincipal {
-		h.mu.Unlock()
-		stopHTTPSessions(expired)
-		return sessionLimitExceeded
-	}
-	if session.principal.OrganizationID != "" && h.orgCounts[session.principal.OrganizationID] >= h.maxSessionsPerOrg {
-		h.mu.Unlock()
-		stopHTTPSessions(expired)
-		return sessionLimitExceeded
+	if h.principal != nil {
+		if h.principalCounts[session.principal.PrincipalID] >= h.maxSessionsPerPrincipal {
+			h.mu.Unlock()
+			stopHTTPSessions(expired)
+			return sessionLimitExceeded
+		}
+		if h.orgCounts[session.principal.OrganizationID] >= h.maxSessionsPerOrg {
+			h.mu.Unlock()
+			stopHTTPSessions(expired)
+			return sessionLimitExceeded
+		}
 	}
 	if len(h.sessions) >= h.maxSessions {
 		h.mu.Unlock()
@@ -361,10 +363,8 @@ func (h *HTTPHandler) addSession(session *httpProtocolSession) sessionAdmission 
 		return sessionUnavailable
 	}
 	h.sessions[session.id] = session
-	if session.principal.PrincipalID != "" {
+	if h.principal != nil {
 		h.principalCounts[session.principal.PrincipalID]++
-	}
-	if session.principal.OrganizationID != "" {
 		h.orgCounts[session.principal.OrganizationID]++
 	}
 	h.mu.Unlock()
@@ -433,19 +433,20 @@ func (h *HTTPHandler) removeSession(id string, session *httpProtocolSession) {
 
 func (h *HTTPHandler) deleteSessionLocked(id string, session *httpProtocolSession) {
 	delete(h.sessions, id)
-	if principalID := session.principal.PrincipalID; principalID != "" {
-		if count := h.principalCounts[principalID] - 1; count > 0 {
-			h.principalCounts[principalID] = count
-		} else {
-			delete(h.principalCounts, principalID)
-		}
+	if h.principal == nil {
+		return
 	}
-	if orgID := session.principal.OrganizationID; orgID != "" {
-		if count := h.orgCounts[orgID] - 1; count > 0 {
-			h.orgCounts[orgID] = count
-		} else {
-			delete(h.orgCounts, orgID)
-		}
+	principalID := session.principal.PrincipalID
+	if count := h.principalCounts[principalID] - 1; count > 0 {
+		h.principalCounts[principalID] = count
+	} else {
+		delete(h.principalCounts, principalID)
+	}
+	orgID := session.principal.OrganizationID
+	if count := h.orgCounts[orgID] - 1; count > 0 {
+		h.orgCounts[orgID] = count
+	} else {
+		delete(h.orgCounts, orgID)
 	}
 }
 

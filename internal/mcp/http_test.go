@@ -601,6 +601,48 @@ func TestHTTPMCPSessionCapsAndIsolation(t *testing.T) {
 			t.Fatalf("other tenant status = %d, want 200; body = %s", otherTenant.Code, otherTenant.Body.String())
 		}
 	})
+
+	t.Run("empty principal or organization identity cannot bypass caps", func(t *testing.T) {
+		t.Parallel()
+		handler, _ := newIsolatedHandler(t, HTTPConfig{
+			MaxSessions:             8,
+			MaxSessionsPerPrincipal: 2,
+			MaxSessionsPerOrg:       3,
+		})
+
+		for i := range 2 {
+			resp := initSession(t, handler, "", "org-a", fmt.Sprintf("cred-empty-p%d", i))
+			if resp.Code != http.StatusOK {
+				t.Fatalf("empty principal init %d status = %d, want 200; body = %s", i, resp.Code, resp.Body.String())
+			}
+		}
+		if resp := initSession(t, handler, "", "org-a", "cred-empty-p-over"); resp.Code != http.StatusTooManyRequests {
+			t.Fatalf("empty principal over cap status = %d, want %d; body = %s", resp.Code, http.StatusTooManyRequests, resp.Body.String())
+		}
+
+		if resp := initSession(t, handler, "alice", "org-a", "cred-a1"); resp.Code != http.StatusOK {
+			t.Fatalf("alice in org-a status = %d, want 200; body = %s", resp.Code, resp.Body.String())
+		}
+
+		for i := range 2 {
+			resp := initSession(t, handler, "bob", "", fmt.Sprintf("cred-empty-org-b%d", i))
+			if resp.Code != http.StatusOK {
+				t.Fatalf("bob empty org init %d status = %d, want 200; body = %s", i, resp.Code, resp.Body.String())
+			}
+		}
+		if resp := initSession(t, handler, "carol", "", "cred-empty-org-c1"); resp.Code != http.StatusOK {
+			t.Fatalf("carol empty org init status = %d, want 200; body = %s", resp.Code, resp.Body.String())
+		}
+		if resp := initSession(t, handler, "carol", "", "cred-empty-org-c2"); resp.Code != http.StatusTooManyRequests {
+			t.Fatalf("empty org over cap status = %d, want %d; body = %s", resp.Code, http.StatusTooManyRequests, resp.Body.String())
+		}
+
+		otherTenant := initSession(t, handler, "dave", "org-b", "cred-d1")
+		if otherTenant.Code != http.StatusOK {
+			t.Fatalf("other tenant status = %d, want 200; body = %s", otherTenant.Code, otherTenant.Body.String())
+		}
+		verifySessionUsable(t, handler, otherTenant.Header().Get(httpSessionHeader), "dave", "org-b", "cred-d1")
+	})
 }
 
 func newTestHTTPHandler(executor Executor) *HTTPHandler {
