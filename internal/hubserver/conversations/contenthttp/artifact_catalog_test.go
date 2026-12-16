@@ -346,6 +346,44 @@ func TestArtifactCatalogDowngradeAllowsReadsDeletionAndRetention(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reserve in-flight: %v", err)
 	}
+	rawInFlight, err := svc.Reserve(t.Context(), authorizeUpload(baseReservation("raw-in-flight-before-downgrade", "log")))
+	if err != nil {
+		t.Fatalf("reserve raw in-flight: %v", err)
+	}
+	inFlightScope := artifact.CatalogScope{OrganizationID: string(org), ProjectID: string(project.ID), ServiceID: serviceID}
+	inFlightObj := artifact.CatalogObject{
+		Object: artifact.Object{
+			ID:        artifact.NewID("object"),
+			Sequence:  0,
+			MediaType: "text/plain; charset=utf-8",
+			Size:      int64(len("pre-downgrade object")),
+			SHA256:    artifact.Digest([]byte("pre-downgrade object")),
+		},
+	}
+	if _, err := remoteCatalog.Execute(t.Context(), artifact.CatalogCommand{
+		CatalogScope: inFlightScope,
+		Operation:    "put_object",
+		UploadID:     rawInFlight.ArtifactID,
+		Object:       inFlightObj,
+	}); err != nil {
+		t.Fatalf("put_object before downgrade: %v", err)
+	}
+	inFlightIntent := artifact.CatalogIntent{
+		ID:            artifact.NewID("intent"),
+		Revision:      1,
+		ManifestState: "complete",
+		SHA256:        artifact.Digest([]byte("pre-downgrade manifest")),
+		Bytes:         int64(len("pre-downgrade manifest")),
+	}
+	preparedIntent, err := remoteCatalog.Execute(t.Context(), artifact.CatalogCommand{
+		CatalogScope: inFlightScope,
+		Operation:    "prepare_manifest",
+		UploadID:     rawInFlight.ArtifactID,
+		Intent:       inFlightIntent,
+	})
+	if err != nil {
+		t.Fatalf("prepare_manifest before downgrade: %v", err)
+	}
 	abandonedLog, err := svc.Reserve(t.Context(), authorizeUpload(baseReservation("abandoned-log-before-downgrade", "log")))
 	if err != nil {
 		t.Fatalf("reserve abandoned log: %v", err)
@@ -398,6 +436,100 @@ func TestArtifactCatalogDowngradeAllowsReadsDeletionAndRetention(t *testing.T) {
 		}
 		if _, err := svc.Finalize(t.Context(), inFlight.ArtifactID, "complete", nil); !errors.Is(err, artifact.ErrQuota) {
 			t.Fatalf("svc.Finalize after downgrade = %v, want %v", err, artifact.ErrQuota)
+		}
+		blockedCommands := []struct {
+			name    string
+			command artifact.CatalogCommand
+		}{
+			{
+				name: "put_object",
+				command: artifact.CatalogCommand{
+					CatalogScope: inFlightScope,
+					Operation:    "put_object",
+					UploadID:     rawInFlight.ArtifactID,
+					Object: artifact.CatalogObject{
+						Object: artifact.Object{
+							ID:        artifact.NewID("object"),
+							Sequence:  1,
+							MediaType: "text/plain; charset=utf-8",
+							Size:      int64(len("blocked object")),
+							SHA256:    artifact.Digest([]byte("blocked object")),
+						},
+					},
+				},
+			},
+			{
+				name: "begin_object_write",
+				command: artifact.CatalogCommand{
+					CatalogScope: inFlightScope,
+					Operation:    "begin_object_write",
+					UploadID:     rawInFlight.ArtifactID,
+					Object: artifact.CatalogObject{
+						Object:  inFlightObj.Object,
+						WriteID: artifact.NewID("write"),
+					},
+				},
+			},
+			{
+				name: "prepare_manifest",
+				command: artifact.CatalogCommand{
+					CatalogScope: inFlightScope,
+					Operation:    "prepare_manifest",
+					UploadID:     rawInFlight.ArtifactID,
+					Intent: artifact.CatalogIntent{
+						ID:            artifact.NewID("intent"),
+						Revision:      1,
+						ManifestState: "complete",
+						SHA256:        artifact.Digest([]byte("blocked manifest")),
+						Bytes:         int64(len("blocked manifest")),
+					},
+				},
+			},
+			{
+				name: "begin_manifest_write",
+				command: artifact.CatalogCommand{
+					CatalogScope: inFlightScope,
+					Operation:    "begin_manifest_write",
+					UploadID:     rawInFlight.ArtifactID,
+					Intent: artifact.CatalogIntent{
+						ID:      preparedIntent.Intent.ID,
+						WriteID: artifact.NewID("write"),
+					},
+				},
+			},
+			{
+				name: "commit",
+				command: artifact.CatalogCommand{
+					CatalogScope: inFlightScope,
+					Operation:    "commit",
+					UploadID:     rawInFlight.ArtifactID,
+					Manifest: artifact.CatalogManifest{
+						Reference: artifact.Reference{
+							SchemaVersion: 1,
+							Scope:         rawInFlight.Scope,
+							ServiceID:     serviceID,
+							ArtifactID:    rawInFlight.ArtifactID,
+							ManifestID:    artifact.NewID("manifest"),
+							Revision:      1,
+							SHA256:        preparedIntent.Intent.SHA256,
+							Kind:          "log",
+							State:         "complete",
+							Bytes:         inFlightObj.Size,
+							Objects:       1,
+							ExpiresAt:     rawInFlight.ExpiresAt,
+						},
+						BodyKey:           preparedIntent.Intent.BodyKey,
+						BodyBytes:         preparedIntent.Intent.Bytes,
+						CreatedAt:         rawInFlight.CreatedAt,
+						RetentionPolicyID: artPolicy.ID,
+					},
+				},
+			},
+		}
+		for _, tc := range blockedCommands {
+			if _, err := remoteCatalog.Execute(t.Context(), tc.command); !errors.Is(err, artifact.ErrQuota) {
+				t.Fatalf("catalog %s after downgrade = %v, want %v", tc.name, err, artifact.ErrQuota)
+			}
 		}
 	})
 
