@@ -66,8 +66,8 @@ const (
 )
 
 var (
-	ErrMissingWorkspace        = errors.New("runner workspace backend is required")
-	ErrMissingAgentBackend     = agentselect.ErrMissingAgentBackend
+	ErrMissingWorkspace               = errors.New("runner workspace backend is required")
+	ErrMissingAgentBackend            = agentselect.ErrMissingAgentBackend
 	ErrValidatorInfrastructure        = errors.New("validator infrastructure failure")
 	ErrValidatorCapabilityUnavailable = fmt.Errorf("%w: validator capability unavailable", ErrValidatorInfrastructure)
 	// ErrReviewConversationsUnavailable reports that the host could not read

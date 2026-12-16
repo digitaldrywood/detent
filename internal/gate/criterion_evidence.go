@@ -8,12 +8,12 @@ import (
 )
 
 const (
-	UnverifiedCriteriaRework   = "rework"
-	UnverifiedCriteriaDisclose = "pass-with-disclosure"
-	EvidenceReceipt            = "receipt"
-	EvidenceTest               = "test"
-	EvidenceAttachment         = "attachment"
-	EvidenceNotVerified        = "not_verified"
+	UnverifiedCriteriaRework       = "rework"
+	UnverifiedCriteriaDisclose     = "pass-with-disclosure"
+	EvidenceReceipt                = "receipt"
+	EvidenceTest                   = "test"
+	EvidenceAttachment             = "attachment"
+	EvidenceNotVerified            = "not_verified"
 	CriterionReworkFixable         = "rework_fixable"
 	CriterionUnsatisfiable         = "unsatisfiable"
 	CriterionCapabilityUnavailable = "capability_unavailable"
