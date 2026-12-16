@@ -70,10 +70,64 @@ func TestCriterionEvidencePolicyAndParaphraseTolerance(t *testing.T) {
 			wantVerdict: ValidatorVerdictPass,
 		},
 		{
-			name:        "attachment receipt promotes kind and binds head/tree",
+			name:        "attachment evidence binds head and tree",
 			policy:      UnverifiedCriteriaRework,
 			criteria:    []string{"Inspect attachment"},
-			entries:     []CriterionEvidence{{Criterion: "Inspect attachment", Kind: EvidenceReceipt, ReceiptIDs: []string{"att-1"}}},
+			entries:     []CriterionEvidence{{Criterion: "Inspect attachment", Kind: EvidenceAttachment, ReceiptIDs: []string{"att-1"}}},
+			wantVerdict: ValidatorVerdictPass,
+		},
+		{
+			name:            "attachment read receipt alone cannot satisfy execution receipt evidence",
+			policy:          UnverifiedCriteriaRework,
+			criteria:        []string{"Focused PostgreSQL test passes"},
+			entries:         []CriterionEvidence{{Criterion: "Focused PostgreSQL test passes", Kind: EvidenceReceipt, Reference: "pg.log", ReceiptIDs: []string{"att-1"}, Behavior: "Read worker-attached log without host execution"}},
+			wantVerdict:     ValidatorVerdictRework,
+			wantNotVerified: []string{"Focused PostgreSQL test passes"},
+			wantDecision:    true,
+			wantAction:      ActionRework,
+		},
+		{
+			name:            "attachment read receipt with failed command receipt is rejected for receipt evidence",
+			policy:          UnverifiedCriteriaRework,
+			criteria:        []string{"Focused PostgreSQL test passes"},
+			entries:         []CriterionEvidence{{Criterion: "Focused PostgreSQL test passes", Kind: EvidenceReceipt, Reference: "pg.log + go test", ReceiptIDs: []string{"att-1", "rcpt-fail"}}},
+			wantVerdict:     ValidatorVerdictRework,
+			wantNotVerified: []string{"Focused PostgreSQL test passes"},
+			wantDecision:    true,
+			wantAction:      ActionRework,
+		},
+		{
+			name:            "attachment read receipt with stale command receipt is rejected for attachment evidence",
+			policy:          UnverifiedCriteriaRework,
+			criteria:        []string{"Inspect attachment and passing test"},
+			entries:         []CriterionEvidence{{Criterion: "Inspect attachment and passing test", Kind: EvidenceAttachment, Reference: "screen.png + go test", ReceiptIDs: []string{"att-1", "rcpt-stale-head"}}},
+			wantVerdict:     ValidatorVerdictRework,
+			wantNotVerified: []string{"Inspect attachment and passing test"},
+			wantDecision:    true,
+			wantAction:      ActionRework,
+		},
+		{
+			name:            "command receipt alone cannot satisfy attachment evidence",
+			policy:          UnverifiedCriteriaRework,
+			criteria:        []string{"Inspect attachment"},
+			entries:         []CriterionEvidence{{Criterion: "Inspect attachment", Kind: EvidenceAttachment, ReceiptIDs: []string{"rcpt-1"}}},
+			wantVerdict:     ValidatorVerdictRework,
+			wantNotVerified: []string{"Inspect attachment"},
+			wantDecision:    true,
+			wantAction:      ActionRework,
+		},
+		{
+			name:        "combined attachment and passing command receipts are accepted for receipt evidence",
+			policy:      UnverifiedCriteriaRework,
+			criteria:    []string{"Focused PostgreSQL test passes"},
+			entries:     []CriterionEvidence{{Criterion: "Focused PostgreSQL test passes", Kind: EvidenceReceipt, ReceiptIDs: []string{"att-1", "rcpt-1"}}},
+			wantVerdict: ValidatorVerdictPass,
+		},
+		{
+			name:        "combined attachment and passing command receipts are accepted for attachment evidence",
+			policy:      UnverifiedCriteriaRework,
+			criteria:    []string{"Inspect attachment and passing test"},
+			entries:     []CriterionEvidence{{Criterion: "Inspect attachment and passing test", Kind: EvidenceAttachment, ReceiptIDs: []string{"att-1", "rcpt-1"}}},
 			wantVerdict: ValidatorVerdictPass,
 		},
 		{
@@ -260,7 +314,7 @@ func TestCriterionEvidencePolicyAndParaphraseTolerance(t *testing.T) {
 			if tc.wantAction != "" && decision.Action != tc.wantAction {
 				t.Fatalf("EvaluateValidator action = %q, want %q", decision.Action, tc.wantAction)
 			}
-			if tc.name == "attachment receipt promotes kind and binds head/tree" {
+			if tc.name == "attachment evidence binds head and tree" {
 				if result.CriteriaEvidence[0].Kind != EvidenceAttachment || result.CriteriaEvidence[0].HeadSHA != head || result.CriteriaEvidence[0].TreeSHA != tree {
 					t.Fatalf("attachment normalization = %+v", result.CriteriaEvidence[0])
 				}

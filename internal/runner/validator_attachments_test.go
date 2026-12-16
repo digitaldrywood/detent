@@ -781,9 +781,21 @@ func TestNativeValidatorShortGateLogAttachmentAndMissingCapabilities(t *testing.
 			wantCommands: 1,
 		},
 		{
-			name:            "worker-only proof without host execution receipt is rejected",
+			name:            "worker-only attachment read receipt without host execution receipt is rejected",
 			tree:            treeSHA,
 			mode:            "worker_only",
+			tools:           fullTools,
+			handler:         evidenceHandler,
+			wantVerdict:     gate.ValidatorVerdictRework,
+			wantReads:       1,
+			wantCommands:    0,
+			wantNotVerified: []string{criterion},
+		},
+		{
+			name:            "attachment read receipt with stale host command receipt is rejected",
+			tree:            treeSHA,
+			mode:            "attachment_with_stale_receipt",
+			priorCommands:   []gate.CommandResult{{ReceiptID: "timing_stale_pg", Command: "go test -run TestPostgresIntegrationSkippedByShort ./...", HeadSHA: staleHead, TreeSHA: treeSHA, ExitCode: 0}},
 			tools:           fullTools,
 			handler:         evidenceHandler,
 			wantVerdict:     gate.ValidatorVerdictRework,
@@ -946,17 +958,35 @@ func (b *shortGateAttachmentBackend) RunTurnWithTools(ctx context.Context, _ Age
 	var verdict string
 	switch b.mode {
 	case "worker_only":
+		if payload.ReadReceipt == nil || payload.ReadReceipt.ReceiptID == "" {
+			b.t.Fatal("worker_only case expected a genuine host attachment read_receipt")
+		}
 		evidence, err := json.Marshal(gate.CriterionEvidence{
 			Criterion:  b.criterion,
 			Kind:       gate.EvidenceReceipt,
 			Reference:  "pg-integration.log",
-			ReceiptIDs: []string{"worker:pg-integration.log"},
-			Behavior:   "Relied on worker-only log without host execution",
+			ReceiptIDs: []string{payload.ReadReceipt.ReceiptID},
+			Behavior:   "Relied on worker-only log read receipt without host execution",
 		})
 		if err != nil {
 			return AgentTurnResult{}, err
 		}
 		verdict = fmt.Sprintf(`{"verdict":"pass","score":1,"summary":"Attempted worker-only proof","criteria_evidence":[%s]}`, evidence)
+	case "attachment_with_stale_receipt":
+		if payload.ReadReceipt == nil || payload.ReadReceipt.ReceiptID == "" {
+			b.t.Fatal("attachment_with_stale_receipt case expected a genuine host attachment read_receipt")
+		}
+		evidence, err := json.Marshal(gate.CriterionEvidence{
+			Criterion:  b.criterion,
+			Kind:       gate.EvidenceReceipt,
+			Reference:  "pg-integration.log + go test -run TestPostgresIntegrationSkippedByShort ./...",
+			ReceiptIDs: []string{payload.ReadReceipt.ReceiptID, "timing_stale_pg"},
+			Behavior:   "Combined genuine attachment read receipt with stale host command receipt",
+		})
+		if err != nil {
+			return AgentTurnResult{}, err
+		}
+		verdict = fmt.Sprintf(`{"verdict":"pass","score":1,"summary":"Attempted attachment plus stale command receipt proof","criteria_evidence":[%s]}`, evidence)
 	case "stale_receipt":
 		evidence, err := json.Marshal(gate.CriterionEvidence{
 			Criterion:  b.criterion,

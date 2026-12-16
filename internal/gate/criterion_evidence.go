@@ -119,6 +119,25 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 		}
 	}
 
+	validAttachment := func(id, expectedTree string) (AttachmentRead, bool) {
+		read, ok := attachments[id]
+		if !ok || read.AttachmentID == "" || read.SHA256 == "" ||
+			read.HeadSHA != result.HeadSHA || read.TreeSHA == "" ||
+			(expectedTree != "" && read.TreeSHA != expectedTree) {
+			return AttachmentRead{}, false
+		}
+		return read, true
+	}
+	validCommand := func(id, expectedTree string) (CommandResult, bool) {
+		cmd, ok := commands[id]
+		if !ok || cmd.Command == "" || cmd.ExitCode != 0 || cmd.InstanceFailure() ||
+			cmd.HeadSHA != result.HeadSHA || cmd.TreeSHA == "" ||
+			(expectedTree != "" && cmd.TreeSHA != expectedTree) {
+			return CommandResult{}, false
+		}
+		return cmd, true
+	}
+
 	resolveEntry := func(raw CriterionEvidence) CriterionEvidence {
 		entry := raw
 		entry.Criterion = strings.TrimSpace(entry.Criterion)
@@ -133,30 +152,30 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 			}
 		}
 
-		if entry.Kind == EvidenceReceipt {
-			for _, id := range entry.ReceiptIDs {
-				if _, isAttachment := attachments[id]; isAttachment {
-					entry.Kind = EvidenceAttachment
+		switch entry.Kind {
+		case EvidenceAttachment:
+			bound := len(entry.ReceiptIDs) > 0 && result.HeadSHA != ""
+			observedAttachment := false
+			expectedTree := tree
+			if bound {
+				for _, id := range entry.ReceiptIDs {
+					if read, ok := validAttachment(id, expectedTree); ok {
+						expectedTree = read.TreeSHA
+						observedAttachment = true
+						continue
+					}
+					if cmd, ok := validCommand(id, expectedTree); ok {
+						expectedTree = cmd.TreeSHA
+						continue
+					}
+					bound = false
 					break
 				}
 			}
-		}
-
-		switch entry.Kind {
-		case EvidenceAttachment:
-			bound := false
-			if len(entry.ReceiptIDs) > 0 && result.HeadSHA != "" {
-				for _, id := range entry.ReceiptIDs {
-					if read, ok := attachments[id]; ok && read.AttachmentID != "" && read.SHA256 != "" &&
-						read.HeadSHA == result.HeadSHA && read.TreeSHA != "" && (tree == "" || read.TreeSHA == tree) {
-						entry.HeadSHA = result.HeadSHA
-						entry.TreeSHA = read.TreeSHA
-						bound = true
-						break
-					}
-				}
-			}
-			if !bound {
+			if bound && observedAttachment {
+				entry.HeadSHA = result.HeadSHA
+				entry.TreeSHA = expectedTree
+			} else {
 				entry.Kind = EvidenceNotVerified
 				if entry.Behavior == "" {
 					entry.Behavior = "Observed attachment and matching host read receipt required"
@@ -164,19 +183,27 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 			}
 		case EvidenceReceipt:
 			bound := len(entry.ReceiptIDs) > 0 && result.HeadSHA != ""
+			observedCommand := false
+			expectedTree := tree
 			if bound {
 				for _, id := range entry.ReceiptIDs {
-					cmd, ok := commands[id]
-					if !ok || cmd.Command == "" || cmd.ExitCode != 0 || cmd.InstanceFailure() ||
-						cmd.HeadSHA != result.HeadSHA || cmd.TreeSHA == "" || (tree != "" && cmd.TreeSHA != tree) {
-						bound = false
-						break
+					if cmd, ok := validCommand(id, expectedTree); ok {
+						expectedTree = cmd.TreeSHA
+						observedCommand = true
+						continue
 					}
-					entry.HeadSHA = cmd.HeadSHA
-					entry.TreeSHA = cmd.TreeSHA
+					if read, ok := validAttachment(id, expectedTree); ok {
+						expectedTree = read.TreeSHA
+						continue
+					}
+					bound = false
+					break
 				}
 			}
-			if !bound {
+			if bound && observedCommand {
+				entry.HeadSHA = result.HeadSHA
+				entry.TreeSHA = expectedTree
+			} else {
 				entry.Kind = EvidenceNotVerified
 				if entry.Behavior == "" {
 					entry.Behavior = "Missing, failed, or mismatched host command receipt"
