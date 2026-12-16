@@ -273,17 +273,31 @@ func isTimeoutError(err error) bool {
 	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
+func cloneDefaultTransport() (*http.Transport, bool) {
+	dt, ok := http.DefaultTransport.(*http.Transport)
+	if !ok || dt == nil {
+		return nil, false
+	}
+	return dt.Clone(), true
+}
+
 func configureTransportHTTP2(base *http.Client) *http.Client {
 	if base == nil {
-		cloned := http.DefaultTransport.(*http.Transport).Clone()
+		cloned, ok := cloneDefaultTransport()
+		if !ok {
+			return &http.Client{}
+		}
 		applyHTTP2Keepalive(cloned)
 		return &http.Client{Transport: cloned}
 	}
 	transport, ok := base.Transport.(*http.Transport)
 	if !ok {
 		if base.Transport == nil {
+			cloned, ok := cloneDefaultTransport()
+			if !ok {
+				return base
+			}
 			copied := *base
-			cloned := http.DefaultTransport.(*http.Transport).Clone()
 			applyHTTP2Keepalive(cloned)
 			copied.Transport = cloned
 			return &copied
@@ -370,6 +384,8 @@ func newConnectivityTracker(now func() time.Time, baseURL *url.URL, probe Connec
 			if _, ok := baseHTTP.Transport.(*http.Transport); !ok {
 				probe.DisableHubProbe = true
 			}
+		} else if _, ok := http.DefaultTransport.(*http.Transport); !ok {
+			probe.DisableHubProbe = true
 		}
 		probe.HubProbeClient = freshProbeHTTPClient(baseHTTP, probe.Timeout)
 	}
@@ -384,18 +400,24 @@ func newConnectivityTracker(now func() time.Time, baseURL *url.URL, probe Connec
 }
 
 func freshProbeHTTPClient(base *http.Client, timeout time.Duration) *http.Client {
-	var transport *http.Transport
+	var rt http.RoundTripper
 	if base != nil {
 		if t, ok := base.Transport.(*http.Transport); ok && t != nil {
-			transport = t.Clone()
+			cloned := t.Clone()
+			cloned.DisableKeepAlives = true
+			rt = cloned
 		}
 	}
-	if transport == nil {
-		transport = http.DefaultTransport.(*http.Transport).Clone()
+	if rt == nil {
+		if cloned, ok := cloneDefaultTransport(); ok {
+			cloned.DisableKeepAlives = true
+			rt = cloned
+		} else {
+			rt = http.DefaultTransport
+		}
 	}
-	transport.DisableKeepAlives = true
 	return &http.Client{
-		Transport: transport,
+		Transport: rt,
 		Timeout:   timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse

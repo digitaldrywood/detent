@@ -43,7 +43,8 @@ func (l *Layout) add(t reflect.Type, name string) *field {
 	if t == reflect.TypeFor[*policy.Configuration]() || t == reflect.TypeFor[*policy.ExecutionConfiguration]() ||
 		t == reflect.TypeFor[[]policy.WorkflowApply]() ||
 		t == reflect.TypeFor[[]runnerauth.RunnerLease]() ||
-		t == reflect.TypeFor[[]providercapacity.View]() {
+		t == reflect.TypeFor[[]providercapacity.View]() ||
+		t == reflect.TypeFor[*runnerauth.ConnectivitySummary]() {
 		return nil
 	}
 	f := &field{typeOf: t, column: -1, legacyEmpty: name == "page_runners_item_runner_check_only" || name == "page_runners_item_runner_antigravity_home" || name == "page_runners_item_local_checks_value_backend_sign_in_item_home"}
