@@ -461,6 +461,7 @@ func (s *Service) proxy(c echo.Context) error {
 		return c.JSON(http.StatusBadGateway, map[string]string{"code": "tenant_unavailable", "message": "The organization is temporarily unavailable"})
 	}
 	static := strings.HasPrefix(request.URL.Path, "/organizations/"+organization.ID+"/static/")
+	entryAuthenticated := claims.Kind != cloudassert.KindMachine || largeBody
 	var responseReceived bool
 	proxy := &httputil.ReverseProxy{
 		Transport: transport,
@@ -537,19 +538,9 @@ func (s *Service) proxy(c echo.Context) error {
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			if !responseReceived && request.Method != http.MethodGet && request.Method != http.MethodHead && len(s.config.GitHubWebhookSecret) != 0 {
+			if !responseReceived && entryAuthenticated && request.Method != http.MethodGet && request.Method != http.MethodHead && len(s.config.GitHubWebhookSecret) != 0 {
 				requested, _ := requestedGitHubRepositories(request, body)
-				refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request().Context()), githubRouteRefreshTimeout)
-				var refreshErr error
-				if len(requested) != 0 {
-					refreshErr = s.refreshGitHubRoutesUncertain(refreshCtx, organization)
-				} else {
-					refreshErr = s.refreshGitHubRoutes(refreshCtx, organization)
-				}
-				cancel()
-				if refreshErr != nil {
-					s.config.Logger.Warn("shared entry GitHub route refresh failed after proxy error", "organization", organization.ID, "error", refreshErr)
-				}
+				s.enqueueGitHubRouteRefresh(organization, len(requested) != 0)
 			}
 			w.Header().Set("Cache-Control", "no-store")
 			s.config.Logger.Warn("shared entry tenant proxy failed", "organization", organization.ID, "error", err)

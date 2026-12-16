@@ -176,6 +176,13 @@ type Service struct {
 
 	stopWebhookDiscovery context.CancelFunc
 	webhookDiscoveryDone chan struct{}
+	routeRefreshMu       sync.Mutex
+	routeRefreshStop     chan struct{}
+	routeRefreshQueued   map[string]Organization
+	routeRefreshOrder    []string
+	routeRefreshWorkers  int
+	routeRefreshClosed   bool
+	routeRefreshWG       sync.WaitGroup
 	stopAuthReseal       context.CancelFunc
 	authResealDone       chan struct{}
 	stopOAuthBackfill    context.CancelFunc
@@ -334,6 +341,7 @@ func (s *Service) CloseContext(ctx context.Context) error {
 		s.stopWebhookDiscovery()
 		<-s.webhookDiscoveryDone
 	}
+	s.closeGitHubRouteRefreshes()
 	if s.stopAuthReseal != nil {
 		s.stopAuthReseal()
 		<-s.authResealDone

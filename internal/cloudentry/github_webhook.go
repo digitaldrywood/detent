@@ -15,6 +15,8 @@ const (
 	githubRouteDiscoveryRetryInitial    = time.Second
 	githubRouteDiscoveryRetryMaxBackoff = 30 * time.Second
 	githubRouteRefreshTimeout           = 15 * time.Second
+	maxAsyncGitHubRouteRefreshes        = 8
+	maxQueuedGitHubRouteRefreshes       = 1024
 )
 
 func (s *Service) waitGitHubRouteDiscoveryRetry(ctx context.Context, delay time.Duration) error {
@@ -97,11 +99,105 @@ func (s *Service) refreshGitHubRoutes(ctx context.Context, organization Organiza
 	return s.githubWebhooks.Refresh(ctx, organization, pendingRepositories...)
 }
 
-func (s *Service) refreshGitHubRoutesUncertain(ctx context.Context, organization Organization) error {
+func (s *Service) enqueueGitHubRouteRefresh(organization Organization, uncertain bool) {
 	if len(s.config.GitHubWebhookSecret) == 0 {
-		return nil
+		return
 	}
-	return s.githubWebhooks.RefreshUncertain(ctx, organization)
+	s.routeRefreshMu.Lock()
+	if s.routeRefreshClosed {
+		s.routeRefreshMu.Unlock()
+		return
+	}
+	if s.routeRefreshQueued == nil {
+		s.routeRefreshQueued = make(map[string]Organization)
+	}
+	if _, alreadyQueued := s.routeRefreshQueued[organization.ID]; alreadyQueued {
+		if uncertain {
+			s.githubWebhooks.MarkUnresolved(organization.ID)
+		}
+		s.routeRefreshQueued[organization.ID] = organization
+		s.routeRefreshMu.Unlock()
+		return
+	}
+	if len(s.routeRefreshOrder) >= maxQueuedGitHubRouteRefreshes {
+		s.githubWebhooks.MarkUnavailable(organization.ID)
+		s.routeRefreshMu.Unlock()
+		s.config.Logger.Warn("shared entry GitHub route refresh queue full; marking organization unavailable", "organization", organization.ID)
+		return
+	}
+	if uncertain {
+		s.githubWebhooks.MarkUnresolved(organization.ID)
+	}
+	if s.routeRefreshStop == nil {
+		s.routeRefreshStop = make(chan struct{})
+	}
+	stop := s.routeRefreshStop
+	s.routeRefreshQueued[organization.ID] = organization
+	s.routeRefreshOrder = append(s.routeRefreshOrder, organization.ID)
+	if s.routeRefreshWorkers < maxAsyncGitHubRouteRefreshes {
+		s.routeRefreshWorkers++
+		s.routeRefreshWG.Add(1)
+		go s.runAsyncGitHubRouteRefreshWorker(stop)
+	}
+	s.routeRefreshMu.Unlock()
+}
+
+func (s *Service) runAsyncGitHubRouteRefreshWorker(stop <-chan struct{}) {
+	defer s.routeRefreshWG.Done()
+	baseCtx, stopBase := context.WithCancel(entryBackground(context.Background()))
+	workerDone := make(chan struct{})
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		select {
+		case <-stop:
+			stopBase()
+		case <-workerDone:
+		}
+	}()
+	defer func() {
+		close(workerDone)
+		<-watcherDone
+		stopBase()
+	}()
+	for {
+		s.routeRefreshMu.Lock()
+		if s.routeRefreshClosed || len(s.routeRefreshOrder) == 0 {
+			s.routeRefreshWorkers--
+			s.routeRefreshMu.Unlock()
+			return
+		}
+		orgID := s.routeRefreshOrder[0]
+		s.routeRefreshOrder[0] = ""
+		s.routeRefreshOrder = s.routeRefreshOrder[1:]
+		if len(s.routeRefreshOrder) == 0 {
+			s.routeRefreshOrder = nil
+		}
+		organization := s.routeRefreshQueued[orgID]
+		delete(s.routeRefreshQueued, orgID)
+		s.routeRefreshMu.Unlock()
+
+		refreshCtx, cancel := context.WithTimeout(baseCtx, githubRouteRefreshTimeout)
+		err := s.refreshGitHubRoutes(refreshCtx, organization)
+		cancel()
+		if err != nil && baseCtx.Err() == nil {
+			s.config.Logger.Warn("shared entry GitHub route refresh failed after proxy error", "organization", organization.ID, "error", err)
+		}
+	}
+}
+
+func (s *Service) closeGitHubRouteRefreshes() {
+	s.routeRefreshMu.Lock()
+	if !s.routeRefreshClosed {
+		s.routeRefreshClosed = true
+		if s.routeRefreshStop != nil {
+			close(s.routeRefreshStop)
+		}
+		s.routeRefreshQueued = nil
+		s.routeRefreshOrder = nil
+	}
+	s.routeRefreshMu.Unlock()
+	s.routeRefreshWG.Wait()
 }
 
 func requestedGitHubRepositories(request *http.Request, requestBody []byte) ([]string, bool) {

@@ -354,6 +354,27 @@ func (s *Service) Initialize(ctx context.Context) error {
 	return nil
 }
 
+func (s *Service) MarkUnresolved(orgID string) {
+	if len(s.deps.Secret) == 0 || orgID == "" {
+		return
+	}
+	s.githubRoutes.mu.Lock()
+	s.githubRoutes.markUnresolvedLocked(orgID)
+	s.githubRoutes.mu.Unlock()
+}
+
+func (s *Service) MarkUnavailable(orgID string) {
+	if len(s.deps.Secret) == 0 || orgID == "" {
+		return
+	}
+	s.githubRoutes.mu.Lock()
+	if s.githubRoutes.unavailable == nil {
+		s.githubRoutes.unavailable = make(map[string]bool)
+	}
+	s.githubRoutes.unavailable[orgID] = true
+	s.githubRoutes.mu.Unlock()
+}
+
 func (s *Service) Refresh(ctx context.Context, organization tenant.Organization, pendingRepositories ...string) error {
 	return s.refresh(ctx, organization, false, pendingRepositories)
 }

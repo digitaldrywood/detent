@@ -15,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/digitaldrywood/detent/internal/testenv"
 )
 
 func TestSharedEntryProxyGitHubRouteRefreshIsolation(t *testing.T) {
@@ -371,6 +373,16 @@ func TestSharedEntryProxyGitHubPreHeaderErrorReconcilesRoutes(t *testing.T) {
 	t.Parallel()
 	secret := []byte("example-webhook-secret")
 	mutationEntered := make(chan struct{})
+	blockFirstAsyncRefresh := make(chan struct{})
+	firstAsyncRefreshStarted := make(chan struct{})
+	var releaseFirstAsyncRefreshOnce sync.Once
+	releaseFirstAsyncRefresh := func() {
+		releaseFirstAsyncRefreshOnce.Do(func() { close(blockFirstAsyncRefresh) })
+	}
+	t.Cleanup(releaseFirstAsyncRefresh)
+
+	var alphaRefreshCalls atomic.Int64
+	var gateFirstAsyncRefresh atomic.Bool
 	var failAlphaRefresh atomic.Bool
 	var alphaSharedBound atomic.Bool
 	var alphaMCPSlotBound atomic.Bool
@@ -396,6 +408,16 @@ func TestSharedEntryProxyGitHubPreHeaderErrorReconcilesRoutes(t *testing.T) {
 							Request:    r,
 						}, nil
 					}
+					if gateFirstAsyncRefresh.CompareAndSwap(true, false) {
+						close(firstAsyncRefreshStarted)
+						select {
+						case <-blockFirstAsyncRefresh:
+						case <-r.Context().Done():
+							refreshCanceled.Store(true)
+							return nil, r.Context().Err()
+						}
+					}
+					alphaRefreshCalls.Add(1)
 					if r.Context().Err() != nil {
 						refreshCanceled.Store(true)
 						return nil, r.Context().Err()
@@ -521,8 +543,26 @@ func TestSharedEntryProxyGitHubPreHeaderErrorReconcilesRoutes(t *testing.T) {
 		t.Fatal("mutation did not enter transport")
 	}
 
+	gateFirstAsyncRefresh.Store(true)
 	cancelReq()
 	<-mutationDone
+
+	select {
+	case <-firstAsyncRefreshStarted:
+	case <-t.Context().Done():
+		t.Fatal("async route refresh did not start after caller-canceled pre-header error")
+	}
+	releaseFirstAsyncRefresh()
+	testenv.WaitUntil(t, t.Context(), func() error {
+		f.service.routeRefreshMu.Lock()
+		workers := f.service.routeRefreshWorkers
+		queued := len(f.service.routeRefreshOrder)
+		f.service.routeRefreshMu.Unlock()
+		if workers != 0 || queued != 0 {
+			return errors.New("waiting for async route refresh worker to finish")
+		}
+		return nil
+	})
 
 	if refreshCanceled.Load() {
 		t.Fatal("caller context cancellation canceled GitHub route reconciliation after pre-header transport error")
@@ -535,6 +575,7 @@ func TestSharedEntryProxyGitHubPreHeaderErrorReconcilesRoutes(t *testing.T) {
 	}
 
 	failAlphaRefresh.Store(true)
+	beforeMCPRefreshCalls := alphaRefreshCalls.Load()
 	mcpReq := httptest.NewRequest(http.MethodPost, testPublicURL+"/organizations/org_alpha/mcp", strings.NewReader(`{"method":"tools/call","params":{"name":"bind_native_repository","arguments":{"input":{"repository":"example-org/shared-mcp"}}}}`)).WithContext(t.Context())
 	mcpReq.Header.Set("Content-Type", "application/json")
 	mcpReq.Header.Set("Origin", testPublicURL)
@@ -547,6 +588,19 @@ func TestSharedEntryProxyGitHubPreHeaderErrorReconcilesRoutes(t *testing.T) {
 	if mcpRec.Code != http.StatusBadGateway {
 		t.Fatalf("mcp bind pre-header transport failure status = %d, want 502", mcpRec.Code)
 	}
+	testenv.WaitUntil(t, t.Context(), func() error {
+		if alphaRefreshCalls.Load() <= beforeMCPRefreshCalls {
+			return errors.New("waiting for failed async refresh attempt")
+		}
+		f.service.routeRefreshMu.Lock()
+		workers := f.service.routeRefreshWorkers
+		queued := len(f.service.routeRefreshOrder)
+		f.service.routeRefreshMu.Unlock()
+		if workers != 0 || queued != 0 {
+			return errors.New("waiting for failed async refresh worker to exit")
+		}
+		return nil
+	})
 
 	if rec := sendWebhook("example-org/beta"); rec.Code != http.StatusAccepted || betaDeliveries.Load() != 3 {
 		t.Fatalf("beta exclusive webhook after alpha pre-header failure and failed refresh = %d betaDeliveries=%d body=%s", rec.Code, betaDeliveries.Load(), rec.Body.String())
@@ -571,6 +625,130 @@ func TestSharedEntryProxyGitHubPreHeaderErrorReconcilesRoutes(t *testing.T) {
 	}
 	if rec := sendWebhook("example-org/shared-mcp"); rec.Code != http.StatusAccepted || alphaDeliveries.Load() != 3 || betaDeliveries.Load() != 5 {
 		t.Fatalf("shared-mcp webhook after alpha recovery = %d alphaDeliveries=%d betaDeliveries=%d body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
+	}
+}
+
+func TestSharedEntryProxyGitHubPreHeaderErrorIgnoresUnauthenticatedMachineDisconnect(t *testing.T) {
+	t.Parallel()
+	secret := []byte("example-webhook-secret")
+	mutationEntered := make(chan struct{})
+	var alphaRefreshCalls atomic.Int64
+	var betaDeliveries atomic.Int64
+
+	f := newEntryFixture(t, func(cfg *Config) {
+		cfg.GitHubWebhookSecret = secret
+		baseTransport := cfg.Transport
+		cfg.Transport = func(organization Organization) (http.RoundTripper, error) {
+			next, err := baseTransport(organization)
+			if err != nil {
+				return nil, err
+			}
+			return roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/internal/v1/github/repositories":
+					if organization.ID == "org_beta" {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`["example-org/beta"]`)),
+							Request:    r,
+						}, nil
+					}
+					alphaRefreshCalls.Add(1)
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`["example-org/alpha"]`)),
+						Request:    r,
+					}, nil
+				case "/internal/v1/github/webhook":
+					if organization.ID == "org_beta" {
+						betaDeliveries.Add(1)
+					}
+					return &http.Response{
+						StatusCode: http.StatusAccepted,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"duplicate":false}`)),
+						Request:    r,
+					}, nil
+				case "/api/v2/organizations/org_alpha/projects/prj_alpha/integration/repository":
+					close(mutationEntered)
+					<-r.Context().Done()
+					return nil, r.Context().Err()
+				case "/organizations/org_alpha/mcp":
+					return nil, io.ErrUnexpectedEOF
+				default:
+					return next.RoundTrip(r)
+				}
+			}), nil
+		}
+	})
+
+	for _, id := range []string{"org_alpha", "org_beta"} {
+		organization, err := f.service.readyOrganization(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.service.refreshGitHubRoutes(t.Context(), organization); err != nil {
+			t.Fatal(err)
+		}
+	}
+	initialAlphaRefreshCalls := alphaRefreshCalls.Load()
+
+	sendWebhook := func(repo string) *httptest.ResponseRecorder {
+		t.Helper()
+		payload := `{"repository":{"full_name":"` + repo + `"}}`
+		mac := hmac.New(sha256.New, secret)
+		_, _ = mac.Write([]byte(payload))
+		req := httptest.NewRequest(http.MethodPost, testPublicURL+"/api/v1/webhooks/github", strings.NewReader(payload)).WithContext(t.Context())
+		req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		req.Header.Set("X-GitHub-Delivery", "example-delivery")
+		req.Header.Set("X-GitHub-Event", "issues")
+		rec := httptest.NewRecorder()
+		f.service.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	defer cancelReq()
+	mutationDone := make(chan struct{})
+	mutationRec := httptest.NewRecorder()
+	go func() {
+		defer close(mutationDone)
+		req := httptest.NewRequest(http.MethodPost, testPublicURL+"/api/v2/organizations/org_alpha/projects/prj_alpha/integration/repository", strings.NewReader(`{"repository":"example-org/shared"}`)).WithContext(reqCtx)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer unknown-unauthenticated-machine-token")
+		f.service.Handler().ServeHTTP(mutationRec, req)
+	}()
+
+	select {
+	case <-mutationEntered:
+	case <-mutationDone:
+		t.Fatalf("unauthenticated request finished before entering transport: status=%d body=%s", mutationRec.Code, mutationRec.Body.String())
+	case <-t.Context().Done():
+		t.Fatal("unauthenticated request did not enter transport")
+	}
+
+	cancelReq()
+	<-mutationDone
+
+	mcpReq := httptest.NewRequest(http.MethodPost, testPublicURL+"/organizations/org_alpha/mcp", strings.NewReader(`{"method":"tools/call","params":{"name":"bind_native_repository","arguments":{"input":{"repository":"example-org/shared-mcp"}}}}`)).WithContext(t.Context())
+	mcpReq.Header.Set("Content-Type", "application/json")
+	mcpReq.Header.Set("Authorization", "Bearer unknown-unauthenticated-machine-token")
+	mcpRec := httptest.NewRecorder()
+	f.service.Handler().ServeHTTP(mcpRec, mcpReq)
+	if mcpRec.Code != http.StatusBadGateway {
+		t.Fatalf("unauthenticated mcp pre-header transport failure status = %d, want 502", mcpRec.Code)
+	}
+
+	if alphaRefreshCalls.Load() != initialAlphaRefreshCalls {
+		t.Fatalf("unauthenticated machine-token pre-header failures triggered %d GitHub route refreshes, want 0", alphaRefreshCalls.Load()-initialAlphaRefreshCalls)
+	}
+	if rec := sendWebhook("example-org/unmapped"); rec.Code != http.StatusAccepted {
+		t.Fatalf("unmapped webhook status after unauthenticated machine-token disconnect = %d, want 202 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if rec := sendWebhook("example-org/beta"); rec.Code != http.StatusAccepted || betaDeliveries.Load() != 1 {
+		t.Fatalf("healthy beta webhook status = %d betaDeliveries=%d, want 202 and 1", rec.Code, betaDeliveries.Load())
 	}
 }
 
