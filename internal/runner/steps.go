@@ -205,9 +205,8 @@ func validationStepBinding(execution Execution, input NativeValidation, step str
 	}
 	inputs := struct {
 		AuditReviewer string
-		Audit         *NativeSecurityAuditEvidence
 		Discussion    NativeReviewDiscussion
-	}{Audit: input.SecurityAudit, Discussion: input.Discussion}
+	}{Discussion: input.Discussion}
 	if step == "security_audit" {
 		inputs.AuditReviewer = securityaudit.ReviewerVersion + ":" + securityaudit.ReviewerDigest()
 	}

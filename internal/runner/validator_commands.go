@@ -68,20 +68,6 @@ func (v *validatorCommands) reuse(tree string, receipts []gate.CommandResult) {
 	}
 }
 
-func (v *validatorCommands) canReuse(ctx context.Context, receipt gate.CommandResult) bool {
-	if receipt.ReceiptID == "" || receipt.Evidence == nil || !receipt.Evidence.Valid() {
-		return false
-	}
-	provider, ok := v.run.(interface {
-		ReviewCommandEvidence(context.Context, workspace.Info, workspace.Issue, string) *gate.CommandEvidence
-	})
-	if !ok {
-		return false
-	}
-	evidence := provider.ReviewCommandEvidence(ctx, v.info, v.issue, receipt.Command)
-	return evidence != nil && evidence.Environment.Known() && evidence.Environment == receipt.Evidence.Environment && evidence.InputsSHA != "" && evidence.InputsSHA == receipt.Evidence.InputsSHA
-}
-
 func (v *validatorCommands) execute(ctx context.Context, command string, validation bool) (receipt gate.CommandResult, resultErr error) {
 	return v.executeWith(ctx, command, validation, func(ctx context.Context) (gate.CommandResult, error) {
 		return v.run.RunReviewCommand(ctx, v.info, v.issue, command)

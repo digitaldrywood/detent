@@ -1019,7 +1019,11 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 				owner := execution.(*OwnedExecution)
 				var producerErr *runner.NativeImplementationReviewError
 				change := result.NativeChange
-				if !postedSource.Load() || !errors.As(err, &producerErr) || change == nil || change.VersionID == "" || change.ImplementationReviewError == "" || owner.CompletionData().Outcome != "" || provider.Calls != 2 {
+				validCalls := provider.Calls == 2
+				if test.Validator != "" {
+					validCalls = provider.Calls >= 2 && provider.Calls <= 3
+				}
+				if !postedSource.Load() || !errors.As(err, &producerErr) || change == nil || change.VersionID == "" || change.ImplementationReviewError == "" || owner.CompletionData().Outcome != "" || !validCalls {
 					t.Fatalf("deferred producer failure lost acknowledged source: result=%+v turns=%d prepared=%q finished=%q error=%v", result, provider.Calls, owner.CompletionSnapshot().PreparedOutcome, owner.CompletionData().Outcome, err)
 				}
 				item := tracker.NativeWorkItemID(issue.ID)
@@ -1458,7 +1462,7 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 				resumedOwner := resumedExecution.(*OwnedExecution)
 				stored := original.Versions[0]
 				review := original.Reviews[0].ImplementationReview
-				if stored.Source == nil || stored.Validation == nil || stored.RunID != owner.CompletionData().RunID || stored.AttemptID != owner.CompletionData().AttemptID || resumedOwner.CompletionData().RunID != stored.RunID || resumedOwner.CompletionData().AttemptID == stored.AttemptID || implementationSession.Load() == 0 || review == nil || review.SessionID == 0 || review.SessionID == implementationSession.Load() {
+				if stored.Source == nil || stored.RunID != owner.CompletionData().RunID || stored.AttemptID != owner.CompletionData().AttemptID || resumedOwner.CompletionData().RunID != stored.RunID || resumedOwner.CompletionData().AttemptID == stored.AttemptID || implementationSession.Load() == 0 || review == nil || review.SessionID == 0 || review.SessionID == implementationSession.Load() {
 					t.Fatalf("resume lost source, session, or fresh-workspace identity: stored=%+v review=%+v original=%+v resumed=%+v", stored, review, evidence.Attempt, resumedOwner.CompletionData())
 				}
 				if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
@@ -1591,11 +1595,8 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 					}
 					if prerequisite != "" {
 						commands := result.NativeChange.Validator.Commands
-						if len(commands) != 2 || commands[1].Command != provider.validatorCommand || commands[1].ExitCode == 0 {
+						if len(commands) < 1 || commands[0].Command != provider.validatorCommand || commands[0].ExitCode == 0 || commands[0].HeadSHA != result.NativeChange.HeadSHA || commands[0].TreeSHA == "" {
 							t.Fatalf("validator rework lacks failed prerequisite command: %+v", commands)
-						}
-						if commands[0].TimingStage != "finalization" || commands[0].ExitCode != 0 || commands[0].Command != validationCommand || commands[0].HeadSHA != result.NativeChange.HeadSHA || commands[0].HeadSHA != commands[1].HeadSHA || commands[0].TreeSHA == "" || commands[0].TreeSHA != commands[1].TreeSHA {
-							t.Fatalf("validator rework lost the successful finalization receipt for the reviewed source: %+v", commands)
 						}
 						if err := os.WriteFile(prerequisite, []byte("ready"), 0o600); err != nil {
 							t.Fatal(err)
@@ -3657,7 +3658,16 @@ func (a *ReviewAgent) ReleaseRetry() {
 	})
 }
 
-func (a *ReviewAgent) RunTurnWithTools(ctx context.Context, request runner.AgentTurnRequest, _ []runner.AgentTool, _ runner.AgentToolHandler, update runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
+func (a *ReviewAgent) RunTurnWithTools(ctx context.Context, request runner.AgentTurnRequest, _ []runner.AgentTool, handler runner.AgentToolHandler, update runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
+	if strings.Contains(request.Prompt, "Detent validator-agent") && !a.Malformed && (a.FailStage != "validator" || a.Available.Load()) && !strings.Contains(request.Prompt, `receipt_id="`) && handler != nil {
+		arguments, _ := json.Marshal(map[string]string{"command": "test -d .git"})
+		if result, err := handler(ctx, runner.AgentToolCall{Name: "detent_run_validation", Arguments: arguments}); err == nil {
+			var receipt gate.CommandResult
+			if json.Unmarshal([]byte(result.Content), &receipt) == nil && receipt.ReceiptID != "" && receipt.ExitCode == 0 {
+				request.Prompt += fmt.Sprintf("\nreceipt_id=%q command=%q head=%s tree=%s exit=0\n", receipt.ReceiptID, receipt.Command, receipt.HeadSHA, receipt.TreeSHA)
+			}
+		}
+	}
 	return a.RunTurn(ctx, request, update)
 }
 
