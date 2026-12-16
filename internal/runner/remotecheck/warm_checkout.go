@@ -207,30 +207,6 @@ func existingAncestor(path string) string {
 	return ""
 }
 
-func dirSizeBytes(root string, limit uint64) (uint64, bool) {
-	if _, err := os.Stat(root); err != nil {
-		return 0, false
-	}
-	var total uint64
-	if err := filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		info, infoErr := d.Info()
-		if infoErr != nil || info.Size() <= 0 {
-			return nil
-		}
-		total += uint64(info.Size())
-		if limit > 0 && total > limit {
-			return fs.SkipAll
-		}
-		return nil
-	}); err != nil {
-		return total, true
-	}
-	return total, true
-}
-
 func (w *WarmCheckout) maxLockfileBytes() int64 {
 	if w.MaxLockfileBytes > 0 {
 		return w.MaxLockfileBytes

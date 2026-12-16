@@ -314,6 +314,262 @@ func TestWarmCheckoutPruneDiskScenarios(t *testing.T) {
 			t.Fatalf("expected shared cache subdir to remain after clearing, err=%v", err)
 		}
 	})
+
+	t.Run("symlinks under workspace remote-check paths never delete outside checkout", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		workRoot := filepath.Join(root, "work")
+
+		ownProject := filepath.Join(workRoot, "prj_own")
+		ownCheckout := filepath.Join(ownProject, ".detent", "remote-check", "checkout", "prj_own")
+		ownCache := filepath.Join(ownProject, ".detent", "remote-check", "cache", "prj_own")
+		for _, dir := range []string{ownCheckout, ownCache} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		cases := []struct {
+			name        string
+			projectDir  string
+			linkRel     string
+			outsideFile string
+		}{
+			{
+				name:        "cache symlink",
+				projectDir:  filepath.Join(workRoot, "prj_link_cache"),
+				linkRel:     filepath.Join(".detent", "remote-check", "cache"),
+				outsideFile: filepath.Join("stale_entry", "victim.txt"),
+			},
+			{
+				name:        "checkout symlink",
+				projectDir:  filepath.Join(workRoot, "prj_link_checkout"),
+				linkRel:     filepath.Join(".detent", "remote-check", "checkout"),
+				outsideFile: filepath.Join("stale_entry", "victim.txt"),
+			},
+			{
+				name:        "remote-check symlink",
+				projectDir:  filepath.Join(workRoot, "prj_link_remotecheck"),
+				linkRel:     filepath.Join(".detent", "remote-check"),
+				outsideFile: filepath.Join(".tmp-victim", "victim.txt"),
+			},
+			{
+				name:        "dot-detent symlink",
+				projectDir:  filepath.Join(workRoot, "prj_link_dotdetent"),
+				linkRel:     ".detent",
+				outsideFile: filepath.Join("remote-check", "cache", "stale_entry", "victim.txt"),
+			},
+		}
+
+		outsideVictims := make([]string, 0, len(cases))
+		cacheSymlinkPath := ""
+		remoteCheckSymlinkPath := ""
+		for _, tc := range cases {
+			outsideDir := filepath.Join(root, "outside-"+tc.name)
+			victimPath := filepath.Join(outsideDir, tc.outsideFile)
+			writeSized(t, victimPath, 32, staleTime)
+			_ = os.Chtimes(filepath.Dir(victimPath), staleTime, staleTime)
+
+			linkPath := filepath.Join(tc.projectDir, tc.linkRel)
+			if err := os.MkdirAll(filepath.Dir(linkPath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outsideDir, linkPath); err != nil {
+				t.Fatal(err)
+			}
+			outsideVictims = append(outsideVictims, victimPath)
+			if tc.name == "cache symlink" {
+				cacheSymlinkPath = linkPath
+			}
+			if tc.name == "remote-check symlink" {
+				remoteCheckSymlinkPath = linkPath
+			}
+		}
+
+		realStaleCache := filepath.Join(workRoot, "prj_real", ".detent", "remote-check", "cache", "stale_real")
+		writeSized(t, filepath.Join(realStaleCache, "old.bin"), 16, staleTime)
+		_ = os.Chtimes(realStaleCache, staleTime, staleTime)
+
+		wc := &WarmCheckout{
+			Dir:           ownCheckout,
+			CacheBaseDir:  ownCache,
+			WorkspaceRoot: workRoot,
+			StaleAge:      30 * time.Minute,
+			MinFreeBytes:  1024,
+			Now:           func() time.Time { return now },
+			FreeBytes:     func(string) (uint64, error) { return 8192, nil },
+		}
+
+		wc.pruneDisk(t.Context())
+		wc.pruneUnprotectedChildren(cacheSymlinkPath, true, time.Time{})
+		wc.pruneUnprotectedChildren(filepath.Join(workRoot, "prj_link_dotdetent", ".detent", "remote-check", "cache"), true, time.Time{})
+		wc.pruneUnprotectedChildren(filepath.Join(workRoot, "prj_link_remotecheck", ".detent", "remote-check", "cache"), true, time.Time{})
+		wc.pruneTempEntriesInDir(remoteCheckSymlinkPath, true, time.Time{})
+		wc.pruneTempEntriesInDir(filepath.Join(workRoot, "prj_link_dotdetent", ".detent", "remote-check"), true, time.Time{})
+
+		standalone := &WarmCheckout{}
+		standalone.pruneUnprotectedChildren(filepath.Join(workRoot, "prj_link_dotdetent", ".detent", "remote-check", "cache"), true, time.Time{})
+		standalone.pruneTempEntriesInDir(filepath.Join(workRoot, "prj_link_dotdetent", ".detent", "remote-check"), true, time.Time{})
+
+		for _, victim := range outsideVictims {
+			if _, err := os.Stat(victim); err != nil {
+				t.Fatalf("expected outside target file %s to remain untouched, err=%v", victim, err)
+			}
+		}
+		if _, err := os.Stat(realStaleCache); !os.IsNotExist(err) {
+			t.Fatalf("expected real stale cache dir %s to be pruned, stat err=%v", realStaleCache, err)
+		}
+	})
+
+	t.Run("intermediate symlinks on current checkout and cache paths never delete outside", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			link func(t *testing.T, projectDir, outsideDir string) []string
+		}{
+			{
+				name: "dot-detent symlink",
+				link: func(t *testing.T, projectDir, outsideDir string) []string {
+					t.Helper()
+					victims := []string{
+						filepath.Join(outsideDir, "remote-check", ".tmp-rc", "victim.txt"),
+						filepath.Join(outsideDir, "remote-check", "cache", "prj_own", "gotmp", "victim.txt"),
+						filepath.Join(outsideDir, "remote-check", "cache", "prj_own", ".tmp-cache", "victim.txt"),
+						filepath.Join(outsideDir, "remote-check", "cache", "prj_own", "gocache", "victim.txt"),
+						filepath.Join(outsideDir, "remote-check", "cache", "prj_own", "home", ".cache", "victim.txt"),
+						filepath.Join(outsideDir, "remote-check", "checkout", "prj_own", ".cache", "victim.txt"),
+						filepath.Join(outsideDir, "remote-check", "checkout", "prj_own", ".git", "objects", "tmp_obj_victim"),
+						filepath.Join(outsideDir, "remote-check", "checkout", "prj_own", ".git", "objects", "pack", "tmp_pack_victim"),
+					}
+					for _, v := range victims {
+						writeSized(t, v, 64, staleTime)
+					}
+					if err := os.MkdirAll(projectDir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(outsideDir, filepath.Join(projectDir, ".detent")); err != nil {
+						t.Fatal(err)
+					}
+					return victims
+				},
+			},
+			{
+				name: "remote-check symlink",
+				link: func(t *testing.T, projectDir, outsideDir string) []string {
+					t.Helper()
+					victims := []string{
+						filepath.Join(outsideDir, ".tmp-rc", "victim.txt"),
+						filepath.Join(outsideDir, "cache", "prj_own", "gotmp", "victim.txt"),
+						filepath.Join(outsideDir, "cache", "prj_own", "gocache", "victim.txt"),
+						filepath.Join(outsideDir, "cache", "prj_own", "home", ".cache", "victim.txt"),
+						filepath.Join(outsideDir, "checkout", "prj_own", ".cache", "victim.txt"),
+						filepath.Join(outsideDir, "checkout", "prj_own", ".git", "objects", "tmp_obj_victim"),
+					}
+					for _, v := range victims {
+						writeSized(t, v, 64, staleTime)
+					}
+					if err := os.MkdirAll(filepath.Join(projectDir, ".detent"), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(outsideDir, filepath.Join(projectDir, ".detent", "remote-check")); err != nil {
+						t.Fatal(err)
+					}
+					return victims
+				},
+			},
+			{
+				name: "cache and checkout symlinks",
+				link: func(t *testing.T, projectDir, outsideDir string) []string {
+					t.Helper()
+					outsideCache := filepath.Join(outsideDir, "ext-cache")
+					outsideCheckout := filepath.Join(outsideDir, "ext-checkout")
+					victims := []string{
+						filepath.Join(outsideCache, "prj_own", "gotmp", "victim.txt"),
+						filepath.Join(outsideCache, "prj_own", "gocache", "victim.txt"),
+						filepath.Join(outsideCache, "prj_own", "home", "go", "pkg", "mod", "victim.txt"),
+						filepath.Join(outsideCheckout, "prj_own", ".cache", "victim.txt"),
+						filepath.Join(outsideCheckout, "prj_own", ".git", "objects", "pack", "tmp_pack_victim"),
+					}
+					for _, v := range victims {
+						writeSized(t, v, 64, staleTime)
+					}
+					rcDir := filepath.Join(projectDir, ".detent", "remote-check")
+					if err := os.MkdirAll(rcDir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(outsideCache, filepath.Join(rcDir, "cache")); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(outsideCheckout, filepath.Join(rcDir, "checkout")); err != nil {
+						t.Fatal(err)
+					}
+					return victims
+				},
+			},
+			{
+				name: "nested home and dot-git symlinks",
+				link: func(t *testing.T, projectDir, outsideDir string) []string {
+					t.Helper()
+					outsideHome := filepath.Join(outsideDir, "ext-home")
+					outsideGit := filepath.Join(outsideDir, "ext-git")
+					victims := []string{
+						filepath.Join(outsideHome, ".cache", "victim.txt"),
+						filepath.Join(outsideHome, ".local", "share", "victim.txt"),
+						filepath.Join(outsideHome, "go", "pkg", "mod", "victim.txt"),
+						filepath.Join(outsideGit, "objects", "tmp_obj_victim"),
+						filepath.Join(outsideGit, "objects", "pack", "tmp_pack_victim"),
+					}
+					for _, v := range victims {
+						writeSized(t, v, 64, staleTime)
+					}
+					ownCache := filepath.Join(projectDir, ".detent", "remote-check", "cache", "prj_own")
+					ownCheckout := filepath.Join(projectDir, ".detent", "remote-check", "checkout", "prj_own")
+					for _, dir := range []string{ownCache, ownCheckout} {
+						if err := os.MkdirAll(dir, 0o700); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := os.Symlink(outsideHome, filepath.Join(ownCache, "home")); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(outsideGit, filepath.Join(ownCheckout, ".git")); err != nil {
+						t.Fatal(err)
+					}
+					return victims
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				root := t.TempDir()
+				workRoot := filepath.Join(root, "work")
+				projectDir := filepath.Join(workRoot, "prj_own")
+				outsideDir := filepath.Join(root, "outside")
+				victims := tc.link(t, projectDir, outsideDir)
+
+				wc := &WarmCheckout{
+					Dir:             filepath.Join(projectDir, ".detent", "remote-check", "checkout", "prj_own"),
+					CacheBaseDir:    filepath.Join(projectDir, ".detent", "remote-check", "cache", "prj_own"),
+					WorkspaceRoot:   workRoot,
+					MaxGoCacheBytes: 1,
+					MaxCacheBytes:   1,
+					MinFreeBytes:    4096,
+					StaleAge:        30 * time.Minute,
+					Now:             func() time.Time { return now },
+					FreeBytes:       func(string) (uint64, error) { return 512, nil },
+				}
+				wc.CleanScratch(t.Context())
+
+				for _, victim := range victims {
+					if _, err := os.Stat(victim); err != nil {
+						t.Fatalf("expected outside target file %s to remain untouched, err=%v", victim, err)
+					}
+				}
+			})
+		}
+	})
 }
 
 func TestWarmCheckoutRunGitGCBoundary(t *testing.T) {
