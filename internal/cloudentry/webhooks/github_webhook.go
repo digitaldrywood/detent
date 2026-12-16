@@ -365,25 +365,6 @@ func (s *Service) MarkUnresolved(orgID string) {
 	s.githubRoutes.mu.Unlock()
 }
 
-func (s *Service) MarkPending(orgID string, pendingRepositories ...string) {
-	if len(s.deps.Secret) == 0 || orgID == "" || len(pendingRepositories) == 0 {
-		return
-	}
-	pending := make([]string, 0, len(pendingRepositories))
-	for _, repository := range pendingRepositories {
-		if normalized := strings.ToLower(strings.TrimSpace(repository)); normalized != "" {
-			pending = append(pending, normalized)
-		}
-	}
-	if len(pending) == 0 {
-		return
-	}
-	now := s.now()
-	s.githubRoutes.mu.Lock()
-	s.githubRoutes.recordPendingLocked(orgID, pending, now)
-	s.githubRoutes.mu.Unlock()
-}
-
 func (s *Service) MarkUnavailable(orgID string) {
 	if len(s.deps.Secret) == 0 || orgID == "" {
 		return

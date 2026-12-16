@@ -606,10 +606,10 @@ func TestSharedEntryProxyGitHubPreHeaderErrorReconcilesRoutes(t *testing.T) {
 	if rec := sendWebhook("example-org/beta"); rec.Code != http.StatusAccepted || betaDeliveries.Load() != 3 {
 		t.Fatalf("beta exclusive webhook after alpha pre-header failure and failed refresh = %d betaDeliveries=%d body=%s", rec.Code, betaDeliveries.Load(), rec.Body.String())
 	}
-	if rec := sendWebhook("example-org/shared-mcp"); rec.Code != http.StatusServiceUnavailable || alphaDeliveries.Load() != 1 || betaDeliveries.Load() != 3 {
+	if rec := sendWebhook("example-org/shared-mcp"); rec.Code != http.StatusAccepted || alphaDeliveries.Load() != 1 || betaDeliveries.Load() != 4 {
 		t.Fatalf("shared-mcp webhook after alpha pre-header failure and failed refresh = %d alphaDeliveries=%d betaDeliveries=%d body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
 	}
-	if rec := sendWebhook("example-org/alpha-unmapped"); rec.Code != http.StatusServiceUnavailable || alphaDeliveries.Load() != 1 || betaDeliveries.Load() != 3 {
+	if rec := sendWebhook("example-org/alpha-unmapped"); rec.Code != http.StatusServiceUnavailable || alphaDeliveries.Load() != 1 || betaDeliveries.Load() != 4 {
 		t.Fatalf("unmapped webhook after alpha pre-header failure and failed refresh = %d alphaDeliveries=%d betaDeliveries=%d body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
 	}
 
@@ -621,7 +621,10 @@ func TestSharedEntryProxyGitHubPreHeaderErrorReconcilesRoutes(t *testing.T) {
 	if err := f.service.refreshGitHubRoutes(t.Context(), alphaOrg); err != nil {
 		t.Fatal(err)
 	}
-	if rec := sendWebhook("example-org/shared-mcp"); rec.Code != http.StatusAccepted || alphaDeliveries.Load() != 2 || betaDeliveries.Load() != 4 {
+	if alphaDeliveries.Load() != 2 || betaDeliveries.Load() != 4 {
+		t.Fatalf("deferred shared-mcp replay after alpha recovery: alphaDeliveries=%d betaDeliveries=%d, want 2 and 4", alphaDeliveries.Load(), betaDeliveries.Load())
+	}
+	if rec := sendWebhook("example-org/shared-mcp"); rec.Code != http.StatusAccepted || alphaDeliveries.Load() != 3 || betaDeliveries.Load() != 5 {
 		t.Fatalf("shared-mcp webhook after alpha recovery = %d alphaDeliveries=%d betaDeliveries=%d body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
 	}
 }
@@ -760,8 +763,8 @@ func TestSharedEntryProxyGitHubSaturatedQueuePreservesPendingSharedBinding(t *te
 	if rec := sendWebhook("example-org/beta"); rec.Code != http.StatusAccepted || betaDeliveries.Load() != 1 {
 		t.Fatalf("healthy beta exclusive webhook under saturated queue = %d betaDeliveries=%d, want 202 and 1 body=%s", rec.Code, betaDeliveries.Load(), rec.Body.String())
 	}
-	if rec := sendWebhook("example-org/shared"); rec.Code != http.StatusServiceUnavailable || alphaDeliveries.Load() != 0 || betaDeliveries.Load() != 1 {
-		t.Fatalf("newly shared repo webhook under saturated queue = %d alphaDeliveries=%d betaDeliveries=%d, want 503 body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
+	if rec := sendWebhook("example-org/shared"); rec.Code != http.StatusAccepted || alphaDeliveries.Load() != 0 || betaDeliveries.Load() != 2 {
+		t.Fatalf("newly shared repo webhook under saturated queue = %d alphaDeliveries=%d betaDeliveries=%d, want 202 and 0/2 body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
 	}
 	if rec := sendWebhook("example-org/alpha"); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("unavailable alpha repo webhook under saturated queue = %d, want 503 body=%s", rec.Code, rec.Body.String())
@@ -774,8 +777,205 @@ func TestSharedEntryProxyGitHubSaturatedQueuePreservesPendingSharedBinding(t *te
 	if err := f.service.refreshGitHubRoutes(t.Context(), alphaOrg); err != nil {
 		t.Fatal(err)
 	}
-	if rec := sendWebhook("example-org/shared"); rec.Code != http.StatusAccepted || alphaDeliveries.Load() != 1 || betaDeliveries.Load() != 2 {
-		t.Fatalf("shared webhook after alpha recovery = %d alphaDeliveries=%d betaDeliveries=%d, want 202 and 1/2 body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
+	if alphaDeliveries.Load() != 1 || betaDeliveries.Load() != 2 {
+		t.Fatalf("deferred shared replay after alpha recovery under saturated queue: alphaDeliveries=%d betaDeliveries=%d, want 1 and 2", alphaDeliveries.Load(), betaDeliveries.Load())
+	}
+	if rec := sendWebhook("example-org/shared"); rec.Code != http.StatusAccepted || alphaDeliveries.Load() != 2 || betaDeliveries.Load() != 3 {
+		t.Fatalf("shared webhook after alpha recovery = %d alphaDeliveries=%d betaDeliveries=%d, want 202 and 2/3 body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
+	}
+}
+
+func TestSharedEntryProxyGitHubPreHeaderErrorIsolatesUnownedRepositoryFromCrossTenantDoS(t *testing.T) {
+	t.Parallel()
+	secret := []byte("example-webhook-secret")
+	var failAlphaRefresh atomic.Bool
+	var alphaRefreshCalls atomic.Int64
+	var alphaDeliveries, betaDeliveries atomic.Int64
+
+	f := newEntryFixture(t, func(cfg *Config) {
+		cfg.GitHubWebhookSecret = secret
+		baseTransport := cfg.Transport
+		cfg.Transport = func(organization Organization) (http.RoundTripper, error) {
+			next, err := baseTransport(organization)
+			if err != nil {
+				return nil, err
+			}
+			return roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/internal/v1/github/repositories":
+					if organization.ID == "org_beta" {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`["example-org/beta"]`)),
+							Request:    r,
+						}, nil
+					}
+					alphaRefreshCalls.Add(1)
+					if failAlphaRefresh.Load() {
+						return &http.Response{
+							StatusCode: http.StatusServiceUnavailable,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader("")),
+							Request:    r,
+						}, nil
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`["example-org/alpha"]`)),
+						Request:    r,
+					}, nil
+				case "/internal/v1/github/webhook":
+					switch organization.ID {
+					case "org_alpha":
+						alphaDeliveries.Add(1)
+					case "org_beta":
+						betaDeliveries.Add(1)
+					}
+					return &http.Response{
+						StatusCode: http.StatusAccepted,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"duplicate":false}`)),
+						Request:    r,
+					}, nil
+				case "/api/v2/organizations/org_alpha/projects/prj_alpha/integration/repository",
+					"/api/v2/organizations/org_alpha/projects/prj_alpha/onboarding/repository",
+					"/organizations/org_alpha/mcp":
+					return nil, io.ErrUnexpectedEOF
+				default:
+					return next.RoundTrip(r)
+				}
+			}), nil
+		}
+	})
+
+	for _, id := range []string{"org_alpha", "org_beta"} {
+		organization, err := f.service.readyOrganization(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.service.refreshGitHubRoutes(t.Context(), organization); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	alice := newBrowser(t, f.service.Handler())
+	if location := alice.Login("/organizations/org_alpha/organization", "user_alice:porg_alpha"); location != "/organizations/org_alpha/organization" {
+		t.Fatalf("post-login location = %q", location)
+	}
+	var bootstrap struct {
+		CSRF string `json:"csrf_token"`
+	}
+	bootstrapResp := alice.Do(http.MethodGet, "/organizations/org_alpha/app/bootstrap", nil, map[string]string{"Accept": "application/json"})
+	if bootstrapResp.StatusCode != http.StatusOK {
+		t.Fatalf("bootstrap status = %d", bootstrapResp.StatusCode)
+	}
+	if err := json.Unmarshal([]byte(bootstrapResp.Body), &bootstrap); err != nil {
+		t.Fatal(err)
+	}
+	base, err := url.Parse(testPublicURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookies := alice.Jar.Cookies(base)
+
+	sendWebhook := func(repo, deliveryID string) *httptest.ResponseRecorder {
+		t.Helper()
+		payload := `{"repository":{"full_name":"` + repo + `"}}`
+		mac := hmac.New(sha256.New, secret)
+		_, _ = mac.Write([]byte(payload))
+		req := httptest.NewRequest(http.MethodPost, testPublicURL+"/api/v1/webhooks/github", strings.NewReader(payload)).WithContext(t.Context())
+		req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		req.Header.Set("X-GitHub-Delivery", deliveryID)
+		req.Header.Set("X-GitHub-Event", "issues")
+		rec := httptest.NewRecorder()
+		f.service.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	failAlphaRefresh.Store(true)
+	for _, attack := range []struct {
+		name string
+		path string
+		body string
+	}{
+		{
+			name: "integration repository",
+			path: "/api/v2/organizations/org_alpha/projects/prj_alpha/integration/repository",
+			body: `{"repository":"example-org/beta"}`,
+		},
+		{
+			name: "onboarding repository",
+			path: "/api/v2/organizations/org_alpha/projects/prj_alpha/onboarding/repository",
+			body: `{"repository":"example-org/beta"}`,
+		},
+		{
+			name: "mcp bind_native_repository",
+			path: "/organizations/org_alpha/mcp",
+			body: `{"method":"tools/call","params":{"name":"bind_native_repository","arguments":{"input":{"repository":"example-org/beta"}}}}`,
+		},
+	} {
+		req := httptest.NewRequest(http.MethodPost, testPublicURL+attack.path, strings.NewReader(attack.body)).WithContext(t.Context())
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", testPublicURL)
+		req.Header.Set("X-CSRF-Token", bootstrap.CSRF)
+		for _, cookie := range cookies {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		f.service.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("%s pre-header error status = %d, want 502", attack.name, rec.Code)
+		}
+		before := betaDeliveries.Load()
+		if wh := sendWebhook("example-org/beta", "delivery-"+attack.name); wh.Code != http.StatusAccepted || betaDeliveries.Load() != before+1 {
+			t.Fatalf("beta webhook after %s pre-header error = %d betaDeliveries=%d (want 202 and %d) body=%s", attack.name, wh.Code, betaDeliveries.Load(), before+1, wh.Body.String())
+		}
+	}
+
+	for i := range 70 {
+		body := fmt.Sprintf(`{"repository":"example-org/arbitrary-%03d"}`, i)
+		req := httptest.NewRequest(http.MethodPost, testPublicURL+"/api/v2/organizations/org_alpha/projects/prj_alpha/integration/repository", strings.NewReader(body)).WithContext(t.Context())
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", testPublicURL)
+		req.Header.Set("X-CSRF-Token", bootstrap.CSRF)
+		for _, cookie := range cookies {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		f.service.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("arbitrary repo %d status = %d, want 502", i, rec.Code)
+		}
+	}
+
+	testenv.WaitUntil(t, t.Context(), func() error {
+		f.service.routeRefreshMu.Lock()
+		workers := f.service.routeRefreshWorkers
+		queued := len(f.service.routeRefreshOrder)
+		f.service.routeRefreshMu.Unlock()
+		if workers != 0 || queued != 0 {
+			return errors.New("waiting for async route refresh workers to drain")
+		}
+		return nil
+	})
+
+	beforeBurstCheck := betaDeliveries.Load()
+	if wh := sendWebhook("example-org/beta", "delivery-after-burst"); wh.Code != http.StatusAccepted || betaDeliveries.Load() != beforeBurstCheck+1 {
+		t.Fatalf("beta webhook after arbitrary repo burst = %d betaDeliveries=%d (want 202 and %d) body=%s", wh.Code, betaDeliveries.Load(), beforeBurstCheck+1, wh.Body.String())
+	}
+
+	failAlphaRefresh.Store(false)
+	alphaOrg, err := f.service.readyOrganization(t.Context(), "org_alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.refreshGitHubRoutes(t.Context(), alphaOrg); err != nil {
+		t.Fatal(err)
+	}
+	if alphaDeliveries.Load() != 0 {
+		t.Fatalf("alpha received %d deliveries for unowned beta repository, want 0", alphaDeliveries.Load())
 	}
 }
 

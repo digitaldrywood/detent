@@ -539,8 +539,7 @@ func (s *Service) proxy(c echo.Context) error {
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			if !responseReceived && entryAuthenticated && request.Method != http.MethodGet && request.Method != http.MethodHead && len(s.config.GitHubWebhookSecret) != 0 {
-				requested, _ := requestedGitHubRepositories(request, body)
-				s.enqueueGitHubRouteRefresh(organization, requested...)
+				s.enqueueGitHubRouteRefresh(organization)
 			}
 			w.Header().Set("Cache-Control", "no-store")
 			s.config.Logger.Warn("shared entry tenant proxy failed", "organization", organization.ID, "error", err)

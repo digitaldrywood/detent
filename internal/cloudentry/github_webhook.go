@@ -99,7 +99,7 @@ func (s *Service) refreshGitHubRoutes(ctx context.Context, organization Organiza
 	return s.githubWebhooks.Refresh(ctx, organization, pendingRepositories...)
 }
 
-func (s *Service) enqueueGitHubRouteRefresh(organization Organization, pendingRepositories ...string) {
+func (s *Service) enqueueGitHubRouteRefresh(organization Organization) {
 	if len(s.config.GitHubWebhookSecret) == 0 {
 		return
 	}
@@ -108,9 +108,7 @@ func (s *Service) enqueueGitHubRouteRefresh(organization Organization, pendingRe
 		s.routeRefreshMu.Unlock()
 		return
 	}
-	if len(pendingRepositories) != 0 {
-		s.githubWebhooks.MarkPending(organization.ID, pendingRepositories...)
-	}
+	s.githubWebhooks.MarkUnresolved(organization.ID)
 	if s.routeRefreshQueued == nil {
 		s.routeRefreshQueued = make(map[string]Organization)
 	}
