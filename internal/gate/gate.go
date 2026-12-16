@@ -924,7 +924,12 @@ func EvaluateValidator(cfg ValidatorConfig, result ValidatorResult) (Decision, b
 		return out, true
 	}
 	unsatisfiable := result.UnsatisfiableCriteria()
-	if len(unsatisfiable) > 0 || cfg.UnverifiedCriteria != UnverifiedCriteriaDisclose && len(result.NotVerified) > 0 {
+	capabilityUnavailable := result.CapabilityUnavailableCriteria()
+	onlyCapabilityUnavailable := len(capabilityUnavailable) > 0 && len(capabilityUnavailable) == len(result.NotVerified)
+	if len(unsatisfiable) > 0 || onlyCapabilityUnavailable || cfg.UnverifiedCriteria != UnverifiedCriteriaDisclose && len(result.NotVerified) > 0 {
+		if onlyCapabilityUnavailable && len(unsatisfiable) == 0 && normalizeValidatorVerdict(result.Verdict) != ValidatorVerdictRework {
+			return decision(ActionWait, ReasonValidatorWait), true
+		}
 		out := decision(ActionRework, ReasonValidatorRework)
 		out.Findings = append(findings, Finding{Attribution: "unknown", Severity: "p2", Body: "Acceptance criteria not verified: " + strings.Join(slices.Compact(append(slices.Clone(result.NotVerified), unsatisfiable...)), "; ")})
 		return out, true

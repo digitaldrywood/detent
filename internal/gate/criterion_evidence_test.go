@@ -18,9 +18,13 @@ func TestCriterionEvidencePolicyAndParaphraseTolerance(t *testing.T) {
 		policy          string
 		entries         []CriterionEvidence
 		criteria        []string
+		score           float64
+		findings        []Finding
+		extraReads      []AttachmentRead
 		wantVerdict     string
 		wantNotVerified []string
 		wantDecision    bool
+		wantAction      Action
 	}{
 		{
 			name:        "paraphrased criteria do not override passing verdict",
@@ -131,18 +135,68 @@ func TestCriterionEvidencePolicyAndParaphraseTolerance(t *testing.T) {
 			wantVerdict:     ValidatorVerdictWait,
 			wantNotVerified: []string{"Production client signs in"},
 			wantDecision:    true,
+			wantAction:      ActionRework,
+		},
+		{
+			name:            "capability_unavailable stays wait without rework",
+			policy:          UnverifiedCriteriaRework,
+			criteria:        []string{"Focused PostgreSQL test passes"},
+			entries:         []CriterionEvidence{{Criterion: "Focused PostgreSQL test passes", Kind: EvidenceNotVerified, UnverifiedClass: CriterionCapabilityUnavailable, Reference: "Missing read_attachment and detent_run_validation"}},
+			score:           0.2,
+			wantVerdict:     ValidatorVerdictWait,
+			wantNotVerified: []string{"Focused PostgreSQL test passes"},
+			wantDecision:    true,
+			wantAction:      ActionWait,
+		},
+		{
+			name:            "capability_unavailable with rework_fixable forces rework",
+			policy:          UnverifiedCriteriaRework,
+			criteria:        []string{"Focused PostgreSQL test passes", "Reject invalid input"},
+			entries:         []CriterionEvidence{{Criterion: "Focused PostgreSQL test passes", Kind: EvidenceNotVerified, UnverifiedClass: CriterionCapabilityUnavailable, Reference: "Missing read_attachment"}, {Criterion: "Reject invalid input", Kind: EvidenceNotVerified, UnverifiedClass: CriterionReworkFixable, Reference: "Missing test"}},
+			wantVerdict:     ValidatorVerdictRework,
+			wantNotVerified: []string{"Focused PostgreSQL test passes", "Reject invalid input"},
+			wantDecision:    true,
+			wantAction:      ActionRework,
+		},
+		{
+			name:            "capability_unavailable with blocking finding forces rework",
+			policy:          UnverifiedCriteriaRework,
+			criteria:        []string{"Focused PostgreSQL test passes"},
+			entries:         []CriterionEvidence{{Criterion: "Focused PostgreSQL test passes", Kind: EvidenceNotVerified, UnverifiedClass: CriterionCapabilityUnavailable, Reference: "Missing read_attachment"}},
+			findings:        []Finding{{Severity: "p1", Body: "Broken query"}},
+			wantVerdict:     ValidatorVerdictRework,
+			wantNotVerified: []string{"Focused PostgreSQL test passes"},
+			wantDecision:    true,
+			wantAction:      ActionRework,
+		},
+		{
+			name:            "unbound attachment read without tree is rejected",
+			policy:          UnverifiedCriteriaRework,
+			criteria:        []string{"Focused PostgreSQL test passes"},
+			entries:         []CriterionEvidence{{Criterion: "Focused PostgreSQL test passes", Kind: EvidenceAttachment, Reference: "pg.log", ReceiptIDs: []string{"attachment:att_unbound:sha"}, Behavior: "Log inspected"}},
+			extraReads:      []AttachmentRead{{ReceiptID: "attachment:att_unbound:sha", AttachmentID: "att_unbound", SHA256: "sha", ProjectID: "prj_example", HeadSHA: head, TreeSHA: ""}},
+			wantVerdict:     ValidatorVerdictRework,
+			wantNotVerified: []string{"Focused PostgreSQL test passes"},
+			wantDecision:    true,
+			wantAction:      ActionRework,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			score := tc.score
+			if score == 0 {
+				score = 0.95
+			}
+			reads := append([]AttachmentRead{attachmentRead}, tc.extraReads...)
 			result := ValidatorResult{
 				Submitted:        true,
 				Verdict:          ValidatorVerdictPass,
-				Score:            0.95,
+				Score:            score,
 				HeadSHA:          head,
 				VersionID:        "ver-1",
 				Commands:         []CommandResult{passedCommand, failedCommand},
-				AttachmentReads:  []AttachmentRead{attachmentRead},
+				AttachmentReads:  reads,
 				CriteriaEvidence: tc.entries,
+				Findings:         tc.findings,
 			}
 			NormalizeCriterionEvidence(&result, tc.criteria, tree)
 			cfg := ValidatorConfig{Enabled: true, MinScore: 0.8, BlockOn: []string{"p1"}, UnverifiedCriteria: tc.policy}
@@ -159,6 +213,9 @@ func TestCriterionEvidencePolicyAndParaphraseTolerance(t *testing.T) {
 			decision, stopped := EvaluateValidator(cfg, result)
 			if stopped != tc.wantDecision {
 				t.Fatalf("EvaluateValidator stopped = %v (%+v), want %v", stopped, decision, tc.wantDecision)
+			}
+			if tc.wantAction != "" && decision.Action != tc.wantAction {
+				t.Fatalf("EvaluateValidator action = %q, want %q", decision.Action, tc.wantAction)
 			}
 			if tc.name == "attachment receipt promotes kind and binds head/tree" {
 				if result.CriteriaEvidence[0].Kind != EvidenceAttachment || result.CriteriaEvidence[0].HeadSHA != head || result.CriteriaEvidence[0].TreeSHA != tree {

@@ -121,7 +121,8 @@ func TestNativeImplementationReviewPrecedesAcceptanceValidator(t *testing.T) {
 				central := NewSSHPeer(t.Context(), left, left, NewSSHCallbackHandler(RunRequest{Execution: execution}, nil, nil, nil))
 				remote := NewSSHPeer(t.Context(), right, right, nil)
 				t.Cleanup(func() { central.Close(); remote.Close(); left.Close(); right.Close() })
-				reviewExecution = &sshNativeExecution{sshExecution: &sshExecution{peer: remote}}
+				tools, _ := execution.AgentTools()
+				reviewExecution = &sshNativeExecution{sshExecution: &sshExecution{peer: remote}, tools: tools}
 			}
 			if test.prior || test.editReceipt != nil {
 				execution.validation = &gate.CommandResult{TreeSHA: candidateTree}

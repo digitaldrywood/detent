@@ -421,18 +421,24 @@ func (o *Orchestrator) completeNativeChangeRun(
 	}
 	if !humanReview && !blocked && !unfinished && !staleRework && changed && change.VersionID != "" && change.VersionError == "" && !change.Reviewed && (!reported || accepted) {
 		event.Result.NativeChange = change
-		if execution := o.nativeCompletionExecution(event); o.supervisor != nil && execution != nil {
-			if _, available := execution.(runpkg.NativeReviewContinuationExecution); available {
-				if err := o.continueNativeRun(ctx, state, event, running, true); err == nil {
-					return true
-				} else {
-					o.warnNativeCompletion(issue, err)
+		validatorCapabilityWait := errors.Is(reviewInfrastructureErr, runpkg.ErrValidatorCapabilityUnavailable) ||
+			change.Validator != nil && change.Validator.VersionID == change.VersionID && change.Validator.HeadSHA == change.HeadSHA && change.Validator.Verdict == gate.ValidatorVerdictWait
+		if !validatorCapabilityWait {
+			if execution := o.nativeCompletionExecution(event); o.supervisor != nil && execution != nil {
+				if _, available := execution.(runpkg.NativeReviewContinuationExecution); available {
+					if err := o.continueNativeRun(ctx, state, event, running, true); err == nil {
+						return true
+					} else {
+						o.warnNativeCompletion(issue, err)
+					}
 				}
 			}
 		}
 		message := "Review the published Change version using its retained source and check receipts."
 		if reviewInfrastructureErr != nil {
 			message += "\n\n" + reviewInfrastructureErr.Error()
+		} else if change.Validator != nil && change.Validator.Verdict == gate.ValidatorVerdictWait && strings.TrimSpace(change.Validator.Summary) != "" {
+			message += "\n\n" + strings.TrimSpace(change.Validator.Summary)
 		}
 		if target, allowed := nativeMachineRetryLane(states, issue.State, issue.State, cfg.ReworkState, "Todo"); allowed && normalizeState(target) != normalizeState(issue.State) {
 			if err := o.updateIssueStateByIDStrictWithMetadata(ctx, state, issueID, issue, target, event.CompletedAt, "state_transition", workflowLaneMetadata{}); err != nil {
@@ -981,7 +987,10 @@ func nativeSourceReviewWait(event runpkg.Completion) bool {
 	if review := change.ImplementationReview; review != nil && review.VersionID == change.VersionID && review.HeadSHA == change.HeadSHA && review.Verdict == gate.ValidatorVerdictRework {
 		return false
 	}
-	return errors.Is(event.Err, runpkg.ErrValidatorInfrastructure) || change.ImplementationReviewError != "" || change.ImplementationReview != nil && change.ImplementationReview.VersionID == change.VersionID && change.ImplementationReview.HeadSHA == change.HeadSHA && change.ImplementationReview.Verdict == gate.ValidatorVerdictWait
+	return errors.Is(event.Err, runpkg.ErrValidatorInfrastructure) ||
+		change.ImplementationReviewError != "" ||
+		change.ImplementationReview != nil && change.ImplementationReview.VersionID == change.VersionID && change.ImplementationReview.HeadSHA == change.HeadSHA && change.ImplementationReview.Verdict == gate.ValidatorVerdictWait ||
+		change.Validator != nil && change.Validator.VersionID == change.VersionID && change.Validator.HeadSHA == change.HeadSHA && change.Validator.Verdict == gate.ValidatorVerdictWait
 }
 
 func nativeDependencyWaitOwned(issue connector.Issue, evidence recordedBlockerEvaluation, resolved map[string]connector.Issue) bool {

@@ -14,8 +14,9 @@ const (
 	EvidenceTest               = "test"
 	EvidenceAttachment         = "attachment"
 	EvidenceNotVerified        = "not_verified"
-	CriterionReworkFixable     = "rework_fixable"
-	CriterionUnsatisfiable     = "unsatisfiable"
+	CriterionReworkFixable         = "rework_fixable"
+	CriterionUnsatisfiable         = "unsatisfiable"
+	CriterionCapabilityUnavailable = "capability_unavailable"
 )
 
 type AttachmentRead struct {
@@ -190,9 +191,20 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 		}
 
 		if entry.Kind == EvidenceNotVerified {
-			if result.VersionID != "" && strings.ToLower(strings.TrimSpace(entry.UnverifiedClass)) == CriterionUnsatisfiable {
-				entry.UnverifiedClass = CriterionUnsatisfiable
-			} else {
+			switch strings.ToLower(strings.TrimSpace(entry.UnverifiedClass)) {
+			case CriterionUnsatisfiable:
+				if result.VersionID != "" {
+					entry.UnverifiedClass = CriterionUnsatisfiable
+				} else {
+					entry.UnverifiedClass = CriterionReworkFixable
+				}
+			case CriterionCapabilityUnavailable:
+				if result.VersionID != "" {
+					entry.UnverifiedClass = CriterionCapabilityUnavailable
+				} else {
+					entry.UnverifiedClass = CriterionReworkFixable
+				}
+			default:
 				entry.UnverifiedClass = CriterionReworkFixable
 			}
 			if entry.Reference == "" {
@@ -332,13 +344,41 @@ func (result ValidatorResult) UnsatisfiableCriteria() []string {
 	return criteria
 }
 
+func (result ValidatorResult) CapabilityUnavailableCriteria() []string {
+	if len(result.NotVerified) == 0 {
+		return nil
+	}
+	notVerified := make(map[string]struct{}, len(result.NotVerified))
+	for _, criterion := range result.NotVerified {
+		notVerified[criterion] = struct{}{}
+	}
+	seen := make(map[string]struct{})
+	var criteria []string
+	for _, entry := range result.CriteriaEvidence {
+		if entry.Kind == EvidenceNotVerified && entry.UnverifiedClass == CriterionCapabilityUnavailable {
+			if _, ok := notVerified[entry.Criterion]; ok {
+				if _, dup := seen[entry.Criterion]; !dup {
+					seen[entry.Criterion] = struct{}{}
+					criteria = append(criteria, entry.Criterion)
+				}
+			}
+		}
+	}
+	return criteria
+}
+
 func ApplyCriterionPolicy(cfg ValidatorConfig, result *ValidatorResult) {
 	unsatisfiable := len(result.UnsatisfiableCriteria()) > 0
-	if unsatisfiable || cfg.UnverifiedCriteria != UnverifiedCriteriaDisclose && len(result.NotVerified) > 0 {
+	capabilityUnavailable := result.CapabilityUnavailableCriteria()
+	onlyCapabilityUnavailable := len(capabilityUnavailable) > 0 && len(capabilityUnavailable) == len(result.NotVerified)
+	if unsatisfiable || onlyCapabilityUnavailable || cfg.UnverifiedCriteria != UnverifiedCriteriaDisclose && len(result.NotVerified) > 0 {
 		if normalizeValidatorVerdict(result.Verdict) != ValidatorVerdictError {
 			verdict := normalizeValidatorVerdict(result.Verdict)
 			result.Verdict = ValidatorVerdictRework
-			if effective := effectiveValidatorConfig(cfg); unsatisfiable && verdict != ValidatorVerdictRework && !validatorHasBlockedSeverity(effective, result.Findings) && result.Score >= effective.MinScore {
+			effective := effectiveValidatorConfig(cfg)
+			if onlyCapabilityUnavailable && !unsatisfiable && verdict != ValidatorVerdictRework && !validatorHasBlockedSeverity(effective, result.Findings) {
+				result.Verdict = ValidatorVerdictWait
+			} else if unsatisfiable && verdict != ValidatorVerdictRework && !validatorHasBlockedSeverity(effective, result.Findings) && result.Score >= effective.MinScore {
 				result.Verdict = ValidatorVerdictWait
 			}
 		}

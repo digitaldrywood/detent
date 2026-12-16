@@ -36,6 +36,20 @@ type validatorAttachmentResult struct {
 	InspectionError string               `json:"inspection_error,omitempty"`
 }
 
+func missingValidatorEvidenceTools(tools []AgentTool, paged bool) []string {
+	required := []string{operatortool.ReadAttachment}
+	if paged {
+		required = append(required, operatortool.WorkAttemptReceipt)
+	}
+	var missing []string
+	for _, name := range required {
+		if !slices.ContainsFunc(tools, func(tool AgentTool) bool { return tool.Name == name }) {
+			missing = append(missing, name)
+		}
+	}
+	return missing
+}
+
 func validatorEvidenceTools(tools []AgentTool, paged bool) []AgentTool {
 	var result []AgentTool
 	for _, tool := range tools {
@@ -147,16 +161,19 @@ func (v *validatorAttachments) call(ctx context.Context, call AgentToolCall) (Ag
 	} else {
 		imageURL = "data:" + first.Metadata.ContentType + ";base64," + base64.StdEncoding.EncodeToString(content)
 	}
-	read := &gate.AttachmentRead{
-		ReceiptID:    "attachment:" + first.Metadata.ID + ":" + first.Metadata.SHA256,
-		AttachmentID: first.Metadata.ID, SHA256: first.Metadata.SHA256,
-		ProjectID: first.Metadata.ProjectID, WorkItemID: first.Metadata.WorkItemID, CommentID: first.Metadata.CommentID,
-		HeadSHA: v.head, TreeSHA: v.tree,
-	}
+	var read *gate.AttachmentRead
 	var inspectionError string
 	if truncated {
-		read = nil
 		inspectionError = "Text exceeds the 32768-byte inspection bound; the complete digest was verified but only a preview was displayed, so no read_receipt was issued. " + operatortool.AttachmentEvidencePublication
+	} else if v.head == "" || v.tree == "" {
+		inspectionError = "Host could not bind the attachment read receipt to the pinned review head and tree; no read_receipt was issued."
+	} else {
+		read = &gate.AttachmentRead{
+			ReceiptID:    "attachment:" + first.Metadata.ID + ":" + first.Metadata.SHA256,
+			AttachmentID: first.Metadata.ID, SHA256: first.Metadata.SHA256,
+			ProjectID: first.Metadata.ProjectID, WorkItemID: first.Metadata.WorkItemID, CommentID: first.Metadata.CommentID,
+			HeadSHA: v.head, TreeSHA: v.tree,
+		}
 	}
 	data, err := json.Marshal(validatorAttachmentResult{Metadata: first.Metadata, ReadReceipt: read, Content: text, Truncated: truncated, InspectionError: inspectionError})
 	if err != nil {
