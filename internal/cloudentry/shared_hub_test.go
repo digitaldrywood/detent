@@ -29,6 +29,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/cloudentry/internal/harness"
 	"github.com/digitaldrywood/detent/internal/cloudentry/platformstore"
+	"github.com/digitaldrywood/detent/internal/httpratelimit"
 	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 	"github.com/digitaldrywood/detent/internal/hubsecrets"
 	"github.com/digitaldrywood/detent/internal/hubserver"
@@ -205,6 +206,8 @@ func TestSharedHubServesMultipleOrganizationsOnOnePool(t *testing.T) {
 			t.Errorf("close shared Hub entry: %v", err)
 		}
 	})
+
+	service.loginStartLimiter = httpratelimit.New(loginStartRatePerMinute, 64)
 
 	alphaClient := seedSharedOrganization(t, service, provider, service.sharedHub.runtime, keys, "org_alpha", "alpha", "Alpha", "user_alpha", "alpha@example.test", "alpha-project")
 	betaClient := seedSharedOrganization(t, service, provider, service.sharedHub.runtime, keys, "org_beta", "beta", "Beta", "user_beta", "beta@example.test", "beta-project")

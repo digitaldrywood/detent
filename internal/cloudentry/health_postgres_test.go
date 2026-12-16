@@ -677,7 +677,9 @@ func TestEntryHealthLargeFleetSweepBoundaryAndPersistentFailure(t *testing.T) {
 		var payload struct {
 			ReleaseHealth healthBody `json:"release_health"`
 		}
-		decodeJSON(t, raw, &payload)
+		if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+			t.Fatalf("decode operator health: %v (%s)", err, raw)
+		}
 		return payload.ReleaseHealth
 	}
 
