@@ -54,6 +54,17 @@ type UnresolvedEnsure struct {
 	SinceSeq       int64
 }
 
+type PruneCursor struct {
+	AfterDeliverySeq int64
+	AfterOrgID       string
+}
+
+type PruneResult struct {
+	Deleted    int64
+	NextCursor PruneCursor
+	HasMore    bool
+}
+
 type DeferredStore interface {
 	ListUnresolved(ctx context.Context) ([]UnresolvedOrg, error)
 	GetUnresolved(ctx context.Context, orgID string) (UnresolvedOrg, bool, error)
@@ -64,7 +75,7 @@ type DeferredStore interface {
 	ListDeferredForOrg(ctx context.Context, orgID string, afterSeq, throughSeq int64, repositories []string, limit int) ([]DeferredDelivery, error)
 	MarkDeferredDelivered(ctx context.Context, deliverySeq int64, orgID string) error
 	CompleteUnresolved(ctx context.Context, orgID string, expectedEventSeq, advanceSinceSeq int64) (bool, error)
-	PruneDeferred(ctx context.Context, limit int) (int64, error)
+	PruneDeferred(ctx context.Context, cursor PruneCursor, limit int) (PruneResult, error)
 }
 
 type unresolvedMark struct {
@@ -101,6 +112,7 @@ type githubRoutes struct {
 	unresolvedGen         map[string]uint64
 	activeDeferred        map[chan struct{}]struct{}
 	lastPruneAt           time.Time
+	pruneCursor           PruneCursor
 	discoveryPending      bool
 }
 
@@ -550,6 +562,7 @@ func (s *Service) PruneDeferred(ctx context.Context) {
 	routes := &s.githubRoutes
 	routes.mu.Lock()
 	skipPrune := len(routes.unresolvedPending) != 0 || len(routes.unresolvedFailed) != 0
+	cursor := routes.pruneCursor
 	routes.mu.Unlock()
 	if skipPrune {
 		return
@@ -557,17 +570,21 @@ func (s *Service) PruneDeferred(ctx context.Context) {
 	pruneCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deferredStoreTimeout)
 	defer cancel()
 	for range maxDeferredPruneBatches {
-		deleted, err := s.deps.DeferredStore.PruneDeferred(pruneCtx, deferredPruneBatchSize)
+		result, err := s.deps.DeferredStore.PruneDeferred(pruneCtx, cursor, deferredPruneBatchSize)
 		if err != nil {
 			if s.deps.Logger != nil {
 				s.deps.Logger.Warn("prune deferred GitHub webhook deliveries", "error", err)
 			}
-			return
+			break
 		}
-		if deleted < deferredPruneBatchSize {
-			return
+		cursor = result.NextCursor
+		if !result.HasMore {
+			break
 		}
 	}
+	routes.mu.Lock()
+	routes.pruneCursor = cursor
+	routes.mu.Unlock()
 }
 
 func (s *Service) runRefresh(ctx context.Context, organization tenant.Organization) error {

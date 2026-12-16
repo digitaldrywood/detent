@@ -28,6 +28,9 @@ CREATE INDEX github_webhook_deferred_deliveries_repo_seq
 CREATE INDEX github_webhook_deferred_deliveries_received_at
     ON platform.github_webhook_deferred_deliveries (received_at, seq);
 
+CREATE UNIQUE INDEX github_webhook_deferred_deliveries_object_key
+    ON platform.github_webhook_deferred_deliveries (payload_object_key);
+
 CREATE TABLE platform.github_webhook_deferred_delivered (
     delivery_seq BIGINT NOT NULL REFERENCES platform.github_webhook_deferred_deliveries(seq) ON DELETE CASCADE,
     organization_id TEXT NOT NULL,

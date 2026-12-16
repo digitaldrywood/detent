@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -25,8 +26,22 @@ const (
 	deferredObjectCleanupTimeout = 5 * time.Second
 )
 
+type deferredWebhookRepository interface {
+	ListGitHubWebhookUnresolvedOrgs(ctx context.Context) ([]platformstore.GitHubWebhookUnresolvedOrg, error)
+	GetGitHubWebhookUnresolvedOrg(ctx context.Context, orgID string) (platformstore.GitHubWebhookUnresolvedOrg, bool, error)
+	MarkGitHubWebhookOrgUnresolved(ctx context.Context, orgID string, sinceSeq int64) (platformstore.GitHubWebhookUnresolvedOrg, error)
+	DeleteGitHubWebhookUnresolvedOrg(ctx context.Context, orgID string) error
+	MaxGitHubWebhookDeferredSeq(ctx context.Context) (int64, error)
+	RecordGitHubWebhookDeferredDelivery(ctx context.Context, delivery platformstore.GitHubWebhookDeferredDelivery, deliveredOrgIDs []string, ensureUnresolved []platformstore.GitHubWebhookUnresolvedEnsure) (int64, error)
+	GetGitHubWebhookDeferredDeliverySeqByObjectKey(ctx context.Context, objectKey string) (int64, bool, error)
+	ListGitHubWebhookDeferredDeliveriesForOrg(ctx context.Context, orgID string, afterSeq, throughSeq int64, repositories []string, limit int) ([]platformstore.GitHubWebhookDeferredDelivery, error)
+	MarkGitHubWebhookDeferredDelivered(ctx context.Context, deliverySeq int64, orgID string) error
+	CompleteGitHubWebhookUnresolvedOrg(ctx context.Context, orgID string, expectedEventSeq, advanceSinceSeq int64) (bool, error)
+	PruneGitHubWebhookDeferredDeliveries(ctx context.Context, cursor platformstore.GitHubWebhookPruneCursor, limit int) (platformstore.GitHubWebhookPruneResult, error)
+}
+
 type platformDeferredWebhookStore struct {
-	repo   *platformstore.Repository
+	repo   deferredWebhookRepository
 	blobs  attachment.Storage
 	logger *slog.Logger
 }
@@ -115,6 +130,18 @@ func (s platformDeferredWebhookStore) RecordDeferred(ctx context.Context, delive
 		ReceivedAt:       delivery.ReceivedAt,
 	}, deliveredOrgIDs, ensured)
 	if err != nil {
+		if errors.Is(err, platformstore.ErrCommitOutcomeUncertain) {
+			reconcileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deferredObjectCleanupTimeout)
+			committedSeq, found, lookupErr := s.repo.GetGitHubWebhookDeferredDeliverySeqByObjectKey(reconcileCtx, objectKey)
+			cancel()
+			if lookupErr == nil && found {
+				return committedSeq, nil
+			}
+			if lookupErr != nil && s.logger != nil {
+				s.logger.Warn("reconcile uncertain deferred webhook commit", "object_key", objectKey, "error", lookupErr)
+			}
+			return 0, err
+		}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deferredObjectCleanupTimeout)
 		if delErr := s.blobs.Delete(cleanupCtx, objectKey); delErr != nil && s.logger != nil {
 			s.logger.Warn("clean up orphaned deferred webhook payload", "object_key", objectKey, "error", delErr)
@@ -171,17 +198,27 @@ func (s platformDeferredWebhookStore) CompleteUnresolved(ctx context.Context, or
 	return s.repo.CompleteGitHubWebhookUnresolvedOrg(ctx, orgID, expectedEventSeq, advanceSinceSeq)
 }
 
-func (s platformDeferredWebhookStore) PruneDeferred(ctx context.Context, limit int) (int64, error) {
-	keys, err := s.repo.PruneGitHubWebhookDeferredDeliveries(ctx, limit)
+func (s platformDeferredWebhookStore) PruneDeferred(ctx context.Context, cursor webhooks.PruneCursor, limit int) (webhooks.PruneResult, error) {
+	result, err := s.repo.PruneGitHubWebhookDeferredDeliveries(ctx, platformstore.GitHubWebhookPruneCursor{
+		AfterDeliverySeq: cursor.AfterDeliverySeq,
+		AfterOrgID:       cursor.AfterOrgID,
+	}, limit)
 	if err != nil {
-		return 0, err
+		return webhooks.PruneResult{}, err
 	}
-	for _, key := range keys {
+	for _, key := range result.DeletedObjectKeys {
 		if delErr := s.blobs.Delete(ctx, key); delErr != nil && s.logger != nil {
 			s.logger.Warn("delete pruned deferred webhook payload", "object_key", key, "error", delErr)
 		}
 	}
-	return int64(len(keys)), nil
+	return webhooks.PruneResult{
+		Deleted: int64(len(result.DeletedObjectKeys)),
+		NextCursor: webhooks.PruneCursor{
+			AfterDeliverySeq: result.NextCursor.AfterDeliverySeq,
+			AfterOrgID:       result.NextCursor.AfterOrgID,
+		},
+		HasMore: result.HasMore,
+	}, nil
 }
 
 const (

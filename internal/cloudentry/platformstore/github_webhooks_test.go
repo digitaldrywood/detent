@@ -1,8 +1,14 @@
 package platformstore
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestGitHubWebhookDeferredDeliveriesLifecycle(t *testing.T) {
@@ -138,17 +144,17 @@ func TestGitHubWebhookDeferredDeliveriesLifecycle(t *testing.T) {
 		t.Fatalf("alphaAfterAdvance = %+v found=%v err=%v, want since_seq=%d", alphaAfterAdvance, found, err, seq1)
 	}
 
-	prunedKeys, err := r.PruneGitHubWebhookDeferredDeliveries(ctx, 10)
-	if err != nil || len(prunedKeys) != 1 || prunedKeys[0] != "platform/github-webhooks/deferred/del-1.json" {
-		t.Fatalf("PruneGitHubWebhookDeferredDeliveries() = %v, %v; want del-1 key", prunedKeys, err)
+	prunedKeys, err := r.PruneGitHubWebhookDeferredDeliveries(ctx, GitHubWebhookPruneCursor{}, 10)
+	if err != nil || len(prunedKeys.DeletedObjectKeys) != 1 || prunedKeys.DeletedObjectKeys[0] != "platform/github-webhooks/deferred/del-1.json" {
+		t.Fatalf("PruneGitHubWebhookDeferredDeliveries() = %+v, %v; want del-1 key", prunedKeys, err)
 	}
 	if _, foundDisabled, err := r.GetGitHubWebhookUnresolvedOrg(ctx, "org_disabled"); err != nil || foundDisabled {
 		t.Fatalf("GetGitHubWebhookUnresolvedOrg(disabled) = found=%v err=%v, want deleted by prune", foundDisabled, err)
 	}
 
-	prunedWhileNeeded, err := r.PruneGitHubWebhookDeferredDeliveries(ctx, 10)
-	if err != nil || len(prunedWhileNeeded) != 0 {
-		t.Fatalf("PruneGitHubWebhookDeferredDeliveries(needed) = %v, %v; want empty while alpha and gamma remain unresolved", prunedWhileNeeded, err)
+	prunedWhileNeeded, err := r.PruneGitHubWebhookDeferredDeliveries(ctx, GitHubWebhookPruneCursor{}, 10)
+	if err != nil || len(prunedWhileNeeded.DeletedObjectKeys) != 0 {
+		t.Fatalf("PruneGitHubWebhookDeferredDeliveries(needed) = %+v, %v; want empty while alpha and gamma remain unresolved", prunedWhileNeeded, err)
 	}
 
 	if err := r.DeleteGitHubWebhookUnresolvedOrg(ctx, "org_gamma"); err != nil {
@@ -163,8 +169,150 @@ func TestGitHubWebhookDeferredDeliveriesLifecycle(t *testing.T) {
 		t.Fatalf("CompleteGitHubWebhookUnresolvedOrg(alpha final) = %v, %v; want true", resolved, err)
 	}
 
-	prunedAfterResolve, err := r.PruneGitHubWebhookDeferredDeliveries(ctx, 10)
-	if err != nil || len(prunedAfterResolve) != 1 || prunedAfterResolve[0] != "platform/github-webhooks/deferred/del-2.json" {
-		t.Fatalf("PruneGitHubWebhookDeferredDeliveries(after resolve) = %v, %v; want del-2 key", prunedAfterResolve, err)
+	prunedAfterResolve, err := r.PruneGitHubWebhookDeferredDeliveries(ctx, GitHubWebhookPruneCursor{}, 10)
+	if err != nil || len(prunedAfterResolve.DeletedObjectKeys) != 1 || prunedAfterResolve.DeletedObjectKeys[0] != "platform/github-webhooks/deferred/del-2.json" {
+		t.Fatalf("PruneGitHubWebhookDeferredDeliveries(after resolve) = %+v, %v; want del-2 key", prunedAfterResolve, err)
+	}
+}
+
+func TestMapCommitErrorClassification(t *testing.T) {
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	for _, tc := range []struct {
+		name      string
+		ctx       context.Context
+		err       error
+		uncertain bool
+	}{
+		{name: "eof", ctx: t.Context(), err: io.ErrUnexpectedEOF, uncertain: true},
+		{name: "context canceled", ctx: canceledCtx, err: context.Canceled, uncertain: true},
+		{name: "pg connection failure", ctx: t.Context(), err: &pgconn.PgError{Code: "08006"}, uncertain: true},
+		{name: "pg admin shutdown", ctx: t.Context(), err: &pgconn.PgError{Code: "57P01"}, uncertain: true},
+		{name: "pg serialization failure", ctx: t.Context(), err: &pgconn.PgError{Code: "40001"}, uncertain: false},
+		{name: "pg unique violation", ctx: t.Context(), err: &pgconn.PgError{Code: "23505"}, uncertain: false},
+		{name: "pg query canceled", ctx: t.Context(), err: &pgconn.PgError{Code: "57014"}, uncertain: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mapped := mapCommitError(tc.ctx, tc.err)
+			if got := errors.Is(mapped, ErrCommitOutcomeUncertain); got != tc.uncertain {
+				t.Fatalf("errors.Is(mapCommitError(%v), ErrCommitOutcomeUncertain) = %v, want %v", tc.err, got, tc.uncertain)
+			}
+		})
+	}
+}
+
+func TestGitHubWebhookDeferredDeliveriesBoundedPruneProgress(t *testing.T) {
+	r := repository(t, template.Database(t), testConfig(t))
+	ctx := t.Context()
+
+	for _, org := range []Organization{
+		{ID: "org_alpha", ProviderID: "prov_alpha", Name: "Alpha", State: "ready", Endpoint: "unix:/tmp/alpha.sock", Generation: 1},
+		{ID: "org_beta", ProviderID: "prov_beta", Name: "Beta", State: "ready", Endpoint: "unix:/tmp/beta.sock", Generation: 1},
+		{ID: "org_stale_1", ProviderID: "prov_s1", Name: "Stale 1", State: "disabled", Endpoint: "unix:/tmp/s1.sock", Generation: 1},
+		{ID: "org_stale_2", ProviderID: "prov_s2", Name: "Stale 2", State: "disabled", Endpoint: "unix:/tmp/s2.sock", Generation: 1},
+		{ID: "org_stale_3", ProviderID: "prov_s3", Name: "Stale 3", State: "disabled", Endpoint: "unix:/tmp/s3.sock", Generation: 1},
+	} {
+		if _, err := r.Register(ctx, org); err != nil {
+			t.Fatalf("Register(%s) error = %v", org.ID, err)
+		}
+	}
+
+	if _, err := r.MarkGitHubWebhookOrgUnresolved(ctx, "org_alpha", 0); err != nil {
+		t.Fatalf("MarkGitHubWebhookOrgUnresolved(alpha) error = %v", err)
+	}
+	for _, stale := range []string{"org_stale_1", "org_stale_2", "org_stale_3"} {
+		if _, err := r.MarkGitHubWebhookOrgUnresolved(ctx, stale, 0); err != nil {
+			t.Fatalf("MarkGitHubWebhookOrgUnresolved(%s) error = %v", stale, err)
+		}
+	}
+
+	t0 := time.Date(2026, 12, 16, 11, 0, 0, 0, time.UTC)
+	var retainedSeqs []int64
+	for i := 1; i <= 4; i++ {
+		key := fmt.Sprintf("platform/github-webhooks/deferred/retained-%d.json", i)
+		seq, err := r.RecordGitHubWebhookDeferredDelivery(ctx, GitHubWebhookDeferredDelivery{
+			DeliveryID:       fmt.Sprintf("retained-%d", i),
+			Repository:       "owner/shared",
+			Path:             fmt.Sprintf("/internal/v1/github/webhook?delivery_id=retained-%d", i),
+			PayloadObjectKey: key,
+			PayloadSHA256:    "1111111111111111111111111111111111111111111111111111111111111111",
+			PayloadBytes:     40,
+			ReceivedAt:       t0.Add(time.Duration(i) * time.Second),
+		}, []string{"org_beta"}, nil)
+		if err != nil {
+			t.Fatalf("RecordGitHubWebhookDeferredDelivery(retained-%d) error = %v", i, err)
+		}
+		retainedSeqs = append(retainedSeqs, seq)
+	}
+
+	var eligibleKeys []string
+	for i := 1; i <= 2; i++ {
+		key := fmt.Sprintf("platform/github-webhooks/deferred/eligible-%d.json", i)
+		eligibleKeys = append(eligibleKeys, key)
+		seq, err := r.RecordGitHubWebhookDeferredDelivery(ctx, GitHubWebhookDeferredDelivery{
+			DeliveryID:       fmt.Sprintf("eligible-%d", i),
+			Repository:       "owner/shared",
+			Path:             fmt.Sprintf("/internal/v1/github/webhook?delivery_id=eligible-%d", i),
+			PayloadObjectKey: key,
+			PayloadSHA256:    "2222222222222222222222222222222222222222222222222222222222222222",
+			PayloadBytes:     40,
+			ReceivedAt:       t0.Add(time.Duration(10+i) * time.Second),
+		}, []string{"org_beta", "org_alpha"}, nil)
+		if err != nil {
+			t.Fatalf("RecordGitHubWebhookDeferredDelivery(eligible-%d) error = %v", i, err)
+		}
+		lookedUpSeq, found, err := r.GetGitHubWebhookDeferredDeliverySeqByObjectKey(ctx, key)
+		if err != nil || !found || lookedUpSeq != seq {
+			t.Fatalf("GetGitHubWebhookDeferredDeliverySeqByObjectKey(%s) = %d, %v, %v; want %d, true, nil", key, lookedUpSeq, found, err, seq)
+		}
+	}
+	if _, found, err := r.GetGitHubWebhookDeferredDeliverySeqByObjectKey(ctx, "platform/github-webhooks/deferred/missing.json"); err != nil || found {
+		t.Fatalf("GetGitHubWebhookDeferredDeliverySeqByObjectKey(missing) = found=%v err=%v, want false, nil", found, err)
+	}
+
+	// First bounded batch (limit=2) examines only org_alpha + org_stale_1 and retained-1 + retained-2.
+	first, err := r.PruneGitHubWebhookDeferredDeliveries(ctx, GitHubWebhookPruneCursor{}, 2)
+	if err != nil {
+		t.Fatalf("PruneGitHubWebhookDeferredDeliveries(1) error = %v", err)
+	}
+	if len(first.DeletedObjectKeys) != 0 || !first.HasMore || first.NextCursor.AfterDeliverySeq != retainedSeqs[1] || first.NextCursor.AfterOrgID != "org_stale_1" {
+		t.Fatalf("first prune result = %+v, want 0 deleted, HasMore=true, afterDeliverySeq=%d, afterOrgID=org_stale_1", first, retainedSeqs[1])
+	}
+	if _, foundStale2, err := r.GetGitHubWebhookUnresolvedOrg(ctx, "org_stale_2"); err != nil || !foundStale2 {
+		t.Fatalf("org_stale_2 should remain untouched after first bounded batch (found=%v err=%v)", foundStale2, err)
+	}
+
+	// Advance through remaining bounded batches until the full table scan wraps.
+	cursor := first.NextCursor
+	var deleted []string
+	for steps := range 10 {
+		res, err := r.PruneGitHubWebhookDeferredDeliveries(ctx, cursor, 2)
+		if err != nil {
+			t.Fatalf("PruneGitHubWebhookDeferredDeliveries(step %d) error = %v", steps+2, err)
+		}
+		deleted = append(deleted, res.DeletedObjectKeys...)
+		cursor = res.NextCursor
+		if !res.HasMore {
+			break
+		}
+	}
+	if cursor != (GitHubWebhookPruneCursor{}) {
+		t.Fatalf("final wrapped cursor = %+v, want zero cursor", cursor)
+	}
+	if len(deleted) != len(eligibleKeys) || deleted[0] != eligibleKeys[0] || deleted[1] != eligibleKeys[1] {
+		t.Fatalf("deleted keys = %v, want %v", deleted, eligibleKeys)
+	}
+	for _, stale := range []string{"org_stale_1", "org_stale_2", "org_stale_3"} {
+		if _, found, err := r.GetGitHubWebhookUnresolvedOrg(ctx, stale); err != nil || found {
+			t.Fatalf("stale org %s still present after bounded sweep (found=%v err=%v)", stale, found, err)
+		}
+	}
+	remaining, err := r.ListGitHubWebhookDeferredDeliveriesForOrg(ctx, "org_alpha", 0, 100, []string{"owner/shared"}, 10)
+	if err != nil {
+		t.Fatalf("ListGitHubWebhookDeferredDeliveriesForOrg(alpha) error = %v", err)
+	}
+	if len(remaining) != 4 {
+		t.Fatalf("alpha remaining retained deliveries = %d, want 4", len(remaining))
 	}
 }

@@ -221,12 +221,20 @@ func (s *memoryDeferredStore) CompleteUnresolved(_ context.Context, orgID string
 	return false, nil
 }
 
-func (s *memoryDeferredStore) PruneDeferred(_ context.Context, limit int) (int64, error) {
+func (s *memoryDeferredStore) PruneDeferred(_ context.Context, cursor PruneCursor, limit int) (PruneResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var deleted int64
-	kept := s.deliveries[:0]
+	var result PruneResult
+	examined := 0
+	var lastSeq int64
+	kept := make([]DeferredDelivery, 0, len(s.deliveries))
 	for _, delivery := range s.deliveries {
+		if delivery.Seq <= cursor.AfterDeliverySeq || examined >= limit {
+			kept = append(kept, delivery)
+			continue
+		}
+		examined++
+		lastSeq = delivery.Seq
 		needed := false
 		for _, item := range s.unresolved {
 			if item.SinceSeq < delivery.Seq {
@@ -236,13 +244,17 @@ func (s *memoryDeferredStore) PruneDeferred(_ context.Context, limit int) (int64
 				}
 			}
 		}
-		if !needed && deleted < int64(limit) {
+		if !needed {
 			delete(s.delivered, delivery.Seq)
-			deleted++
+			result.Deleted++
 			continue
 		}
 		kept = append(kept, delivery)
 	}
 	s.deliveries = kept
-	return deleted, nil
+	if examined == limit {
+		result.NextCursor.AfterDeliverySeq = lastSeq
+		result.HasMore = true
+	}
+	return result, nil
 }

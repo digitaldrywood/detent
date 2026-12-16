@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
@@ -22,10 +23,11 @@ import (
 )
 
 var (
-	ErrPlatformRole         = errors.New("PostgreSQL platform role requires separate platform authority")
-	ErrInvalid              = errors.New("invalid platform storage record")
-	ErrNoSession            = errors.New("shared session is missing, expired or revoked")
-	ErrOrganizationConflict = errors.New("organization conflicts with an existing registry record")
+	ErrPlatformRole           = errors.New("PostgreSQL platform role requires separate platform authority")
+	ErrInvalid                = errors.New("invalid platform storage record")
+	ErrNoSession              = errors.New("shared session is missing, expired or revoked")
+	ErrOrganizationConflict   = errors.New("organization conflicts with an existing registry record")
+	ErrCommitOutcomeUncertain = errors.New("platform transaction commit outcome is uncertain")
 )
 
 type Config struct {
@@ -152,8 +154,32 @@ func (r *Repository) transaction(ctx context.Context, workload corestore.Workloa
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return mapError(ctx, tx.Commit(ctx))
+	return mapCommitError(ctx, tx.Commit(ctx))
 }
+
+func mapCommitError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	mapped := mapError(ctx, err)
+	var storageErr *storageError
+	if errors.As(mapped, &storageErr) && storageErr.state != "" && !isUncertainCommitSQLState(storageErr.state) {
+		return mapped
+	}
+	return &uncertainCommitError{cause: mapped}
+}
+
+func isUncertainCommitSQLState(state string) bool {
+	return strings.HasPrefix(state, "08") || strings.HasPrefix(state, "57P")
+}
+
+type uncertainCommitError struct {
+	cause error
+}
+
+func (e *uncertainCommitError) Error() string        { return e.cause.Error() }
+func (e *uncertainCommitError) Unwrap() error        { return e.cause }
+func (e *uncertainCommitError) Is(target error) bool { return target == ErrCommitOutcomeUncertain }
 
 func mapError(ctx context.Context, err error) error {
 	if err == nil {

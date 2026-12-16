@@ -36,6 +36,17 @@ type GitHubWebhookDeferredDelivery struct {
 	ReceivedAt       time.Time
 }
 
+type GitHubWebhookPruneCursor struct {
+	AfterDeliverySeq int64
+	AfterOrgID       string
+}
+
+type GitHubWebhookPruneResult struct {
+	DeletedObjectKeys []string
+	NextCursor        GitHubWebhookPruneCursor
+	HasMore           bool
+}
+
 func (r *Repository) ListGitHubWebhookUnresolvedOrgs(ctx context.Context) ([]GitHubWebhookUnresolvedOrg, error) {
 	var items []GitHubWebhookUnresolvedOrg
 	err := r.read(ctx, corestore.Background, func(tx pgquery.DBTX) error {
@@ -224,6 +235,26 @@ SET since_seq = LEAST(platform.github_webhook_unresolved_orgs.since_seq, exclude
 	return seq, err
 }
 
+func (r *Repository) GetGitHubWebhookDeferredDeliverySeqByObjectKey(ctx context.Context, objectKey string) (int64, bool, error) {
+	if strings.TrimSpace(objectKey) == "" {
+		return 0, false, ErrInvalid
+	}
+	var seq int64
+	var found bool
+	err := r.read(ctx, corestore.Background, func(tx pgquery.DBTX) error {
+		err := tx.QueryRow(ctx, `SELECT seq FROM platform.github_webhook_deferred_deliveries WHERE payload_object_key = $1`, objectKey).Scan(&seq)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		found = true
+		return nil
+	})
+	return seq, found, err
+}
+
 func (r *Repository) ListGitHubWebhookDeferredDeliveriesForOrg(ctx context.Context, orgID string, afterSeq, throughSeq int64, repositories []string, limit int) ([]GitHubWebhookDeferredDelivery, error) {
 	if strings.TrimSpace(orgID) == "" || limit <= 0 {
 		return nil, ErrInvalid
@@ -316,42 +347,95 @@ WHERE organization_id = $1`, orgID, advanceSinceSeq, r.now().UTC()); err != nil 
 	return resolved, err
 }
 
-func (r *Repository) PruneGitHubWebhookDeferredDeliveries(ctx context.Context, limit int) ([]string, error) {
-	if limit <= 0 {
-		return nil, ErrInvalid
+func (r *Repository) PruneGitHubWebhookDeferredDeliveries(ctx context.Context, cursor GitHubWebhookPruneCursor, limit int) (GitHubWebhookPruneResult, error) {
+	if limit <= 0 || cursor.AfterDeliverySeq < 0 {
+		return GitHubWebhookPruneResult{}, ErrInvalid
 	}
-	var objectKeys []string
+	var result GitHubWebhookPruneResult
 	err := r.transaction(ctx, corestore.Background, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `
-DELETE FROM platform.github_webhook_unresolved_orgs u
-WHERE NOT EXISTS (
-	SELECT 1
-	FROM platform.organizations o
-	WHERE o.id = u.organization_id
-	  AND o.state = 'ready'
-)`); err != nil {
+		var orgExamined int
+		var lastOrgID string
+		if err := tx.QueryRow(ctx, `
+WITH candidates AS (
+	SELECT u.organization_id
+	FROM platform.github_webhook_unresolved_orgs u
+	WHERE u.organization_id > $1
+	ORDER BY u.organization_id
+	LIMIT $2
+),
+deleted AS (
+	DELETE FROM platform.github_webhook_unresolved_orgs u
+	WHERE u.organization_id IN (
+		SELECT c.organization_id
+		FROM candidates c
+		WHERE NOT EXISTS (
+			SELECT 1
+			FROM platform.organizations o
+			WHERE o.id = c.organization_id
+			  AND o.state = 'ready'
+		)
+	)
+	RETURNING u.organization_id
+)
+SELECT
+	(SELECT COUNT(*) FROM candidates),
+	COALESCE((SELECT MAX(organization_id) FROM candidates), ''),
+	(SELECT COUNT(*) FROM deleted)`, cursor.AfterOrgID, limit).Scan(&orgExamined, &lastOrgID, new(int)); err != nil {
 			return err
 		}
+		orgHasMore := orgExamined == limit
+		if orgHasMore {
+			result.NextCursor.AfterOrgID = lastOrgID
+		}
+
+		candidateRows, err := tx.Query(ctx, `
+SELECT d.seq
+FROM platform.github_webhook_deferred_deliveries d
+WHERE d.seq > $1
+ORDER BY d.seq
+LIMIT $2`, cursor.AfterDeliverySeq, limit)
+		if err != nil {
+			return err
+		}
+		candidateSeqs := make([]int64, 0, limit)
+		for candidateRows.Next() {
+			var seq int64
+			if err := candidateRows.Scan(&seq); err != nil {
+				candidateRows.Close()
+				return err
+			}
+			candidateSeqs = append(candidateSeqs, seq)
+		}
+		if err := candidateRows.Err(); err != nil {
+			candidateRows.Close()
+			return err
+		}
+		candidateRows.Close()
+
+		deliveryHasMore := len(candidateSeqs) == limit
+		if deliveryHasMore {
+			result.NextCursor.AfterDeliverySeq = candidateSeqs[len(candidateSeqs)-1]
+		}
+		result.HasMore = orgHasMore || deliveryHasMore
+		if len(candidateSeqs) == 0 {
+			return nil
+		}
+
 		rows, err := tx.Query(ctx, `
-DELETE FROM platform.github_webhook_deferred_deliveries
-WHERE seq IN (
-	SELECT d.seq
-	FROM platform.github_webhook_deferred_deliveries d
-	WHERE NOT EXISTS (
+DELETE FROM platform.github_webhook_deferred_deliveries d
+WHERE d.seq = ANY($1::bigint[])
+  AND NOT EXISTS (
+	SELECT 1
+	FROM platform.github_webhook_unresolved_orgs u
+	WHERE u.since_seq < d.seq
+	  AND NOT EXISTS (
 		SELECT 1
-		FROM platform.github_webhook_unresolved_orgs u
-		WHERE u.since_seq < d.seq
-		  AND NOT EXISTS (
-			SELECT 1
-			FROM platform.github_webhook_deferred_delivered dd
-			WHERE dd.delivery_seq = d.seq
-			  AND dd.organization_id = u.organization_id
-		  )
-	)
-	ORDER BY d.seq
-	LIMIT $1
-)
-RETURNING payload_object_key`, limit)
+		FROM platform.github_webhook_deferred_delivered dd
+		WHERE dd.delivery_seq = d.seq
+		  AND dd.organization_id = u.organization_id
+	  )
+  )
+RETURNING d.payload_object_key`, candidateSeqs)
 		if err != nil {
 			return err
 		}
@@ -361,9 +445,9 @@ RETURNING payload_object_key`, limit)
 			if err := rows.Scan(&key); err != nil {
 				return err
 			}
-			objectKeys = append(objectKeys, key)
+			result.DeletedObjectKeys = append(result.DeletedObjectKeys, key)
 		}
 		return rows.Err()
 	})
-	return objectKeys, err
+	return result, err
 }

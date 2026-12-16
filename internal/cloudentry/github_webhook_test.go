@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/cloudentry/platformstore"
 	"github.com/digitaldrywood/detent/internal/cloudentry/webhooks"
 	"github.com/digitaldrywood/detent/internal/testenv"
 )
@@ -1371,8 +1372,8 @@ func (stubDeferredWebhookStore) MarkDeferredDelivered(context.Context, int64, st
 func (stubDeferredWebhookStore) CompleteUnresolved(context.Context, string, int64, int64) (bool, error) {
 	return true, nil
 }
-func (stubDeferredWebhookStore) PruneDeferred(context.Context, int) (int64, error) {
-	return 0, nil
+func (stubDeferredWebhookStore) PruneDeferred(context.Context, webhooks.PruneCursor, int) (webhooks.PruneResult, error) {
+	return webhooks.PruneResult{}, nil
 }
 
 type trackingBody struct {
@@ -1736,4 +1737,148 @@ func TestSharedEntryProxyAbortedMutationsIsolateHealthyTenantWebhooks(t *testing
 	if got := betaDeliveries.Load(); got != 5 {
 		t.Fatalf("beta deliveries during tenant A abort burst = %d, want 5", got)
 	}
+}
+
+type uncertainCommitRepoWrapper struct {
+	*platformstore.Repository
+	recordErr        error
+	commitBeforeFail bool
+	lookupErr        error
+	lastObjectKey    string
+}
+
+func (w *uncertainCommitRepoWrapper) RecordGitHubWebhookDeferredDelivery(ctx context.Context, delivery platformstore.GitHubWebhookDeferredDelivery, deliveredOrgIDs []string, ensureUnresolved []platformstore.GitHubWebhookUnresolvedEnsure) (int64, error) {
+	w.lastObjectKey = delivery.PayloadObjectKey
+	if w.commitBeforeFail {
+		if _, err := w.Repository.RecordGitHubWebhookDeferredDelivery(ctx, delivery, deliveredOrgIDs, ensureUnresolved); err != nil {
+			return 0, err
+		}
+	}
+	if w.recordErr != nil {
+		return 0, w.recordErr
+	}
+	return w.Repository.RecordGitHubWebhookDeferredDelivery(ctx, delivery, deliveredOrgIDs, ensureUnresolved)
+}
+
+func (w *uncertainCommitRepoWrapper) GetGitHubWebhookDeferredDeliverySeqByObjectKey(ctx context.Context, objectKey string) (int64, bool, error) {
+	if w.lookupErr != nil {
+		return 0, false, w.lookupErr
+	}
+	return w.Repository.GetGitHubWebhookDeferredDeliverySeqByObjectKey(ctx, objectKey)
+}
+
+func TestPlatformDeferredWebhookStoreCommitOutcomeUncertainty(t *testing.T) {
+	f := newEntryFixture(t)
+	ctx := t.Context()
+	repo := f.service.registry.store.db.postgres
+	blobs := f.service.attachments
+
+	if _, err := repo.MarkGitHubWebhookOrgUnresolved(ctx, "org_alpha", 0); err != nil {
+		t.Fatalf("MarkGitHubWebhookOrgUnresolved(alpha) error = %v", err)
+	}
+
+	t.Run("committed insert with lost commit acknowledgement reconciles and replays", func(t *testing.T) {
+		wrapper := &uncertainCommitRepoWrapper{
+			Repository:       repo,
+			commitBeforeFail: true,
+			recordErr:        fmt.Errorf("connection lost during commit: %w", platformstore.ErrCommitOutcomeUncertain),
+		}
+		store := platformDeferredWebhookStore{
+			repo:   wrapper,
+			blobs:  blobs,
+			logger: f.service.config.Logger,
+		}
+		payload := []byte(`{"repository":{"full_name":"example-org/shared"},"delivery":"lost-ack-reconciled"}`)
+		seq, err := store.RecordDeferred(ctx, webhooks.DeferredDelivery{
+			DeliveryID: "lost-ack-reconciled",
+			Repository: "example-org/shared",
+			Path:       "/internal/v1/github/webhook?delivery_id=lost-ack-reconciled",
+			Payload:    payload,
+			ReceivedAt: time.Now().UTC(),
+		}, []string{"org_beta"}, nil)
+		if err != nil {
+			t.Fatalf("RecordDeferred() error = %v, want reconciled nil error", err)
+		}
+		if seq <= 0 {
+			t.Fatalf("RecordDeferred() seq = %d, want > 0", seq)
+		}
+		items, err := store.ListDeferredForOrg(ctx, "org_alpha", 0, seq, []string{"example-org/shared"}, 10)
+		if err != nil {
+			t.Fatalf("ListDeferredForOrg() error = %v", err)
+		}
+		if len(items) != 1 || string(items[0].Payload) != string(payload) {
+			t.Fatalf("replayed items = %+v, want 1 item with original payload", items)
+		}
+		if err := store.MarkDeferredDelivered(ctx, seq, "org_alpha"); err != nil {
+			t.Fatalf("MarkDeferredDelivered() error = %v", err)
+		}
+	})
+
+	t.Run("committed insert with lost acknowledgement and failed reconciliation preserves object for replay", func(t *testing.T) {
+		wrapper := &uncertainCommitRepoWrapper{
+			Repository:       repo,
+			commitBeforeFail: true,
+			recordErr:        fmt.Errorf("connection lost during commit: %w", platformstore.ErrCommitOutcomeUncertain),
+			lookupErr:        errors.New("temporary lookup outage"),
+		}
+		store := platformDeferredWebhookStore{
+			repo:   wrapper,
+			blobs:  blobs,
+			logger: f.service.config.Logger,
+		}
+		payload := []byte(`{"repository":{"full_name":"example-org/shared"},"delivery":"lost-ack-preserved"}`)
+		if _, err := store.RecordDeferred(ctx, webhooks.DeferredDelivery{
+			DeliveryID: "lost-ack-preserved",
+			Repository: "example-org/shared",
+			Path:       "/internal/v1/github/webhook?delivery_id=lost-ack-preserved",
+			Payload:    payload,
+			ReceivedAt: time.Now().UTC(),
+		}, []string{"org_beta"}, nil); !errors.Is(err, platformstore.ErrCommitOutcomeUncertain) {
+			t.Fatalf("RecordDeferred() error = %v, want ErrCommitOutcomeUncertain", err)
+		}
+
+		// Recovery replay via healthy store must still find and open the preserved payload object.
+		healthyStore := platformDeferredWebhookStore{
+			repo:   repo,
+			blobs:  blobs,
+			logger: f.service.config.Logger,
+		}
+		maxSeq, err := healthyStore.MaxDeferredSeq(ctx)
+		if err != nil {
+			t.Fatalf("MaxDeferredSeq() error = %v", err)
+		}
+		items, err := healthyStore.ListDeferredForOrg(ctx, "org_alpha", 0, maxSeq, []string{"example-org/shared"}, 10)
+		if err != nil {
+			t.Fatalf("ListDeferredForOrg() after lost commit ack error = %v", err)
+		}
+		if len(items) != 1 || items[0].DeliveryID != "lost-ack-preserved" || string(items[0].Payload) != string(payload) {
+			t.Fatalf("replayed items = %+v, want preserved delivery payload", items)
+		}
+	})
+
+	t.Run("definite rejection deletes orphaned payload object", func(t *testing.T) {
+		wrapper := &uncertainCommitRepoWrapper{
+			Repository:       repo,
+			commitBeforeFail: false,
+			recordErr:        platformstore.ErrInvalid,
+		}
+		store := platformDeferredWebhookStore{
+			repo:   wrapper,
+			blobs:  blobs,
+			logger: f.service.config.Logger,
+		}
+		if _, err := store.RecordDeferred(ctx, webhooks.DeferredDelivery{
+			DeliveryID: "definite-reject",
+			Repository: "example-org/shared",
+			Path:       "/internal/v1/github/webhook?delivery_id=definite-reject",
+			Payload:    []byte(`{"repository":{"full_name":"example-org/shared"}}`),
+			ReceivedAt: time.Now().UTC(),
+		}, []string{"org_beta"}, nil); !errors.Is(err, platformstore.ErrInvalid) {
+			t.Fatalf("RecordDeferred() error = %v, want ErrInvalid", err)
+		}
+		if rc, err := blobs.Open(ctx, wrapper.lastObjectKey); err == nil {
+			_ = rc.Close()
+			t.Fatalf("expected orphaned blob %s to be deleted after definite rejection", wrapper.lastObjectKey)
+		}
+	})
 }
