@@ -52,6 +52,41 @@ func (e *nativeExecution) LandingTarget(ctx context.Context) (runner.NativeLandi
 	if err != nil {
 		return target, err
 	}
+	if target.Validation == nil {
+		e.mu.Lock()
+		validation := e.validation
+		e.mu.Unlock()
+		if validation != nil && validation.ExitCode == 0 && validation.HeadSHA == target.HeadSHA {
+			copied := *validation
+			target.Validation = &copied
+		} else {
+			reviewState := tracker.NativeStepReviewState(e.claim.recovery)
+			reviewEpoch := tracker.NativeStepReviewEpoch(e.claim.recovery)
+			policyID := e.claim.lease.PolicyID
+			failedOnHead := false
+			for i := len(e.claim.recovery.Attempts) - 1; i >= 0 && target.Validation == nil && !failedOnHead; i-- {
+				attempt := e.claim.recovery.Attempts[i]
+				if attempt.Runtime != nil && attempt.Runtime.Validation != nil && attempt.Runtime.Validation.HeadSHA == target.HeadSHA && attempt.Runtime.Validation.ExitCode != 0 {
+					break
+				}
+				for j := len(attempt.Steps) - 1; j >= 0; j-- {
+					step := attempt.Steps[j]
+					if step.Step != "validation" || step.Validation == nil || step.Source.HeadSHA != target.HeadSHA {
+						continue
+					}
+					if step.Validation.ExitCode != 0 {
+						failedOnHead = true
+						break
+					}
+					if step.PolicyID == policyID && step.Source.BaseSHA == target.BaseSHA && step.ReviewState == reviewState && step.ReviewEpoch == reviewEpoch {
+						copied := *step.Validation
+						target.Validation = &copied
+						break
+					}
+				}
+			}
+		}
+	}
 	project, err := client.Project(ctx)
 	if err != nil {
 		return target, err

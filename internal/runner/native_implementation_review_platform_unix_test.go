@@ -57,20 +57,20 @@ func TestNativeImplementationReviewPrecedesAcceptanceValidator(t *testing.T) {
 		{name: "SSH source feedback rework stops acceptance", ssh: true, validator: true, verdict: "rework"},
 		{name: "record failure stops acceptance validator", validator: true, verdict: "pass", recordError: errors.New("review recording unavailable")},
 		{name: "prior exact-source review receipt reused", validator: true, verdict: "pass", prior: true},
-		{name: "latest failure prevents older passing receipt reuse", validator: true, verdict: "pass", latestFailed: true, wantRuns: 1},
-		{name: "clock-behind failure with replayed pass requires command", validator: true, verdict: "pass", latestFailed: true, replayedPass: true, wantRuns: 1},
+		{name: "latest failure prevents older passing receipt reuse", validator: true, verdict: "pass", latestFailed: true},
+		{name: "clock-behind failure with replayed pass does not run gate during review", validator: true, verdict: "pass", latestFailed: true, replayedPass: true},
 		{name: "clock-behind newer pass supersedes failure", validator: true, verdict: "pass", latestPassed: true},
-		{name: "opaque make toolchain requires commands", validator: true, verdict: "pass", command: "make check-landing", wantRuns: 2},
-		{name: "pnpm without Node toolchain evidence requires commands", validator: true, verdict: "pass", command: "pnpm test", wantRuns: 2},
-		{name: "missing candidate tree requires both commands", validator: true, verdict: "pass", missingTree: true, wantRuns: 2},
-		{name: "changed head requires command", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.HeadSHA = "old-head" }, wantRuns: 1},
-		{name: "changed tree requires command", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.TreeSHA = "old-tree" }, wantRuns: 1},
-		{name: "changed command requires command", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.Command = "make other-check" }, wantRuns: 1},
-		{name: "failed receipt requires command", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.ExitCode = 1 }, wantRuns: 1},
-		{name: "missing execution requires command", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.DurationNS = 0 }, wantRuns: 1},
-		{name: "unknown environment requires command", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.Evidence = nil }, wantRuns: 1},
-		{name: "legacy receipt without identity requires command", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.ReceiptID = "" }, wantRuns: 1},
-		{name: "changed environment requires command", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.Evidence.Environment.OS = "darwin" }, wantRuns: 1},
+		{name: "opaque make toolchain does not run gate during review", validator: true, verdict: "pass", command: "make check-landing"},
+		{name: "pnpm without Node toolchain evidence does not run gate during review", validator: true, verdict: "pass", command: "pnpm test"},
+		{name: "missing candidate tree does not run gate during review", validator: true, verdict: "pass", missingTree: true},
+		{name: "changed head does not run gate during review", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.HeadSHA = "old-head" }},
+		{name: "changed tree does not run gate during review", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.TreeSHA = "old-tree" }},
+		{name: "changed command does not run gate during review", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.Command = "make other-check" }},
+		{name: "failed receipt does not run gate during review", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.ExitCode = 1 }},
+		{name: "missing execution does not run gate during review", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.DurationNS = 0 }},
+		{name: "unknown environment does not run gate during review", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.Evidence = nil }},
+		{name: "legacy receipt without identity does not run gate during review", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.ReceiptID = "" }},
+		{name: "changed environment does not run gate during review", validator: true, verdict: "pass", editReceipt: func(r *gate.CommandResult) { r.Evidence.Environment.OS = "darwin" }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			command := test.command
@@ -180,10 +180,10 @@ func TestNativeImplementationReviewPrecedesAcceptanceValidator(t *testing.T) {
 			if len(worktree.commands) != test.wantRuns {
 				t.Fatalf("applicable evidence was rerun or invalid evidence skipped execution: commands=%v want executions=%d", worktree.commands, test.wantRuns)
 			}
-			if test.wantRuns == 0 && !reflect.DeepEqual(execution.reviewResult.Commands, []gate.CommandResult{expectedReceipt}) {
+			if test.wantRuns == 0 && !test.latestFailed && !test.missingTree && test.editReceipt == nil && !reflect.DeepEqual(execution.reviewResult.Commands, []gate.CommandResult{expectedReceipt}) {
 				t.Fatalf("reuse rewrote the original receipt: %+v", execution.reviewResult.Commands)
 			}
-			if execution.validatorResult.Submitted && !test.missingTree && test.command == "" && !reflect.DeepEqual(execution.validatorResult.Commands[len(execution.validatorResult.Commands)-1], execution.reviewResult.Commands[len(execution.reviewResult.Commands)-1]) {
+			if execution.validatorResult.Submitted && !test.missingTree && test.command == "" && len(execution.reviewResult.Commands) > 0 && (len(execution.validatorResult.Commands) == 0 || !reflect.DeepEqual(execution.validatorResult.Commands[len(execution.validatorResult.Commands)-1], execution.reviewResult.Commands[len(execution.reviewResult.Commands)-1])) {
 				t.Fatalf("fresh acceptance review lost applicable source-review evidence: %+v", execution.validatorResult.Commands)
 			}
 		})

@@ -400,7 +400,7 @@ func TestNativeCompletedTurnRetry(t *testing.T) {
 		{name: "changed policy", stage: "publication", changedPolicy: true, turns: 2, commits: 2},
 		{name: "changed review state", stage: "publication", changedReview: true, turns: 2, commits: 2},
 		{name: "rejected gate", stage: "publication", rejectedGate: true, turns: 2, commits: 2},
-		{name: "independent gate resumes finalization", stage: "publication", independentGate: true, turns: 1, commits: 2, validations: 2},
+		{name: "independent gate resumes finalization", stage: "publication", independentGate: true, turns: 1, commits: 2, validations: 1},
 		{name: "rejected review", stage: "publication", rejectedReview: true, turns: 2, commits: 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -940,7 +940,8 @@ func TestCompletedNativeTurnFinalization(t *testing.T) {
 				}
 				publicationFailed := test.publicationTimeout || test.publicationRevoked
 				failed := test.expired || test.cancelled || test.revoked || test.validationTimeout || test.gateFailure && !test.blocked || test.operatorStop
-				if (completion.Err != nil) != (failed || publicationFailed) || execution.published != (!failed && !publicationFailed && !test.blocked) || backend.retained != failed || agent.calls != 1 {
+				wantPublished := !test.expired && !test.cancelled && !test.revoked && !publicationFailed && !test.blocked
+				if (completion.Err != nil) != (failed || publicationFailed) || execution.published != wantPublished || backend.retained != failed || agent.calls != 1 {
 					t.Fatalf("error=%v published=%t retained=%t turns=%d", completion.Err, execution.published, backend.retained, agent.calls)
 				}
 				if test.auditWait {
@@ -1149,12 +1150,11 @@ func TestRestoredSourceGateRepairSurvivesCompletion(t *testing.T) {
 	defer cancel()
 	request := RunRequest{
 		Execution: execution, artifactSpool: &sourceArtifactSpool{}, finalizeNativeWork: true,
-		reviewSource:   func(context.Context, *RunResult, *retainedReviewWorkspace) (string, error) { return "", nil },
-		retainedReview: &retainedReviewWorkspace{},
+		retainedReview: &retainedReviewWorkspace{backend: source, info: info, issue: workspace.Issue{PhaseSource: &tracker.NativePhaseReceipt{}}},
 	}
-	err = r.afterExecution(ctx, request, source, info, workspace.Issue{PhaseSource: &tracker.NativePhaseReceipt{}}, AgentResume{}, false)
-	repair, ok := err.(*sourceRepair)
-	if !ok || repair.incomplete != nil || repair.output != source.validationOutput || execution.finalizations != 0 {
+	err = r.runNativeProjectGate(ctx, request)
+	var validationErr *workspace.ValidationError
+	if !errors.As(err, &validationErr) || validationErr.Output != source.validationOutput || execution.finalizations != 0 {
 		t.Fatalf("restored gate result=%T %v, artifact finalizations=%d", err, err, execution.finalizations)
 	}
 }

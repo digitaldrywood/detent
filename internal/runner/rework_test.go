@@ -333,7 +333,7 @@ func (e *reworkReviewExecution) ObserveRuntime(ctx context.Context, observation 
 }
 func (e *reworkReviewExecution) RecordSourceValidation(_ context.Context, receipt gate.CommandResult) error {
 	if e.repairTree != "" {
-		if receipt.HeadSHA == "" || receipt.HeadSHA == e.Source.Version.HeadSHA || receipt.TreeSHA != e.repairTree {
+		if receipt.HeadSHA == "" || receipt.HeadSHA != e.Source.Version.HeadSHA || receipt.TreeSHA != e.repairTree {
 			return errors.New("source validation lost the staged repair")
 		}
 	} else if receipt.HeadSHA != e.Source.Version.HeadSHA || receipt.TreeSHA != e.Source.Version.Validation.TreeSHA {
@@ -941,7 +941,10 @@ func TestNativeReworkFinalizesBeforeImmutableEvidence(t *testing.T) {
 						t.Fatalf("partial or genuine rework skipped coding: %v", err)
 					}
 					if test.landingRepair != nil || test.feedback != "" {
-						if err != nil || result.NativeChange == nil || result.NativeChange.ReusedDispositionAttemptID != "" || owner.head == "" || owner.head == original || owner.validation == nil || owner.validation.HeadSHA != owner.head || owner.diffHead != owner.head {
+						gateExpected := test.reviewResume == "pass" && test.optionalAcceptance
+						if err != nil || result.NativeChange == nil || result.NativeChange.ReusedDispositionAttemptID != "" || owner.head == "" || owner.head == original || owner.diffHead != owner.head ||
+							gateExpected && (owner.validation == nil || owner.validation.HeadSHA != owner.head) ||
+							!gateExpected && owner.validation != nil {
 							t.Fatalf("amended work lost finalized source: head=%s original=%s validation=%+v result=%+v error=%v", owner.head, original, owner.validation, result, err)
 						}
 						if test.feedback != "" && (len(owner.reviews) == 0 || owner.reviews[0].HeadSHA != owner.head) {

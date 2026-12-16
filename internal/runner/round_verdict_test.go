@@ -782,10 +782,22 @@ func (e *restoredGateTestExecution) RecordSourceValidation(_ context.Context, re
 }
 
 type restoredGateTestWorkspace struct {
-	*fakeWorkspaceBackend
-	head    string
-	tree    string
-	receipt gate.CommandResult
+	retainedExecutionWorkspace
+	head            string
+	tree            string
+	receipt         gate.CommandResult
+	finalizationErr error
+}
+
+func (w restoredGateTestWorkspace) FinalizeNativeWork(context.Context, workspace.Info, workspace.Issue, func(context.Context) error) (string, error) {
+	if w.finalizationErr != nil {
+		return "", w.finalizationErr
+	}
+	return "", nil
+}
+
+func (restoredGateTestWorkspace) PreserveIssue(context.Context, workspace.Issue) (workspace.Preservation, error) {
+	return workspace.Preservation{Preserved: true}, nil
 }
 
 func (w restoredGateTestWorkspace) ItemPhaseHead(context.Context, workspace.Info, workspace.Issue) (string, string, error) {
@@ -810,7 +822,7 @@ func testTryRestoredSourceFinalizationProjectGate(t *testing.T) {
 	newRun := func(authorityErr error) (*runnerRun, *restoredGateTestExecution, *roundVerdictTestAgent) {
 		agent := &roundVerdictTestAgent{response: `{"action":"blocked","reason":"repeated gofmt failure"}`}
 		ws := restoredGateTestWorkspace{
-			fakeWorkspaceBackend: &fakeWorkspaceBackend{},
+			retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{}},
 			head:                 headSHA,
 			tree:                 treeSHA,
 			receipt: gate.CommandResult{
@@ -1041,17 +1053,10 @@ func TestSourceRepairProceedsWhenRoundJudgeUnavailable(t *testing.T) {
 		judgeErr:              errors.New("judge provider temporarily unavailable"),
 	}
 	ws := restoredGateTestWorkspace{
-		fakeWorkspaceBackend: &fakeWorkspaceBackend{},
-		head:                 head,
-		tree:                 tree,
-		receipt: gate.CommandResult{
-			Stage:    gate.StageSourceFinalization,
-			Command:  "go test ./...",
-			ExitCode: 2,
-			HeadSHA:  head,
-			TreeSHA:  tree,
-			Output:   gateOut,
-		},
+		retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{}},
+		head:                       head,
+		tree:                       tree,
+		finalizationErr:            fmt.Errorf("%w: %s", checkpoint.ErrUnsafe, gateOut),
 	}
 	cfg := config.Default()
 	cfg.Gate.Run = "go test ./..."
@@ -2052,9 +2057,10 @@ func TestSourceRepairFailsOnGitSourceErrorEvenWithJudgeFallback(t *testing.T) {
 	headErr := errors.New("git rev-parse failed")
 	ws := failingHeadWorkspace{
 		restoredGateTestWorkspace: restoredGateTestWorkspace{
-			fakeWorkspaceBackend: &fakeWorkspaceBackend{},
-			head:                 head,
-			tree:                 tree,
+			retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{}},
+			head:                       head,
+			tree:                       tree,
+			finalizationErr:            fmt.Errorf("%w: %s", checkpoint.ErrUnsafe, gateOut),
 			receipt: gate.CommandResult{
 				Stage:    gate.StageSourceFinalization,
 				Command:  "go test ./...",

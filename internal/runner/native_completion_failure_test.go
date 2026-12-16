@@ -1078,7 +1078,7 @@ func TestNativePostImplementationStagesReportActivePhasesAndActivity(t *testing.
 			onValidation: func() {
 				if phaseDuringFinalizeGate.Phase == "" {
 					phaseDuringFinalizeGate = execution.waitForObservation(t, func(obs tracker.NativeRuntimeObservation) bool {
-						return obs.Phase == "finalizing" && obs.HeartbeatAt.Equal(t0.Add(3*time.Minute))
+						return obs.Phase == "finalizing" && obs.HeartbeatAt.Equal(t0.Add(9*time.Minute))
 					})
 					now = now.Add(2 * time.Minute)
 				}
@@ -1164,20 +1164,20 @@ func TestNativePostImplementationStagesReportActivePhasesAndActivity(t *testing.
 	if phaseDuringFinalizeCommit.Phase != "finalizing" || !phaseDuringFinalizeCommit.HeartbeatAt.Equal(t0.Add(1*time.Minute)) {
 		t.Fatalf("during FinalizeNativeWork: runtime = %+v, want phase=finalizing heartbeat=%v", phaseDuringFinalizeCommit, t0.Add(1*time.Minute))
 	}
-	if phaseDuringFinalizeGate.Phase != "finalizing" || !phaseDuringFinalizeGate.HeartbeatAt.Equal(t0.Add(3*time.Minute)) {
-		t.Fatalf("during RunReviewCommand: runtime = %+v, want phase=finalizing heartbeat=%v", phaseDuringFinalizeGate, t0.Add(3*time.Minute))
+	if len(prepareFinishObservations) == 0 || prepareFinishObservations[0].Phase != "finalizing" || !prepareFinishObservations[0].HeartbeatAt.Equal(t0.Add(3*time.Minute)) {
+		t.Fatalf("during initial PrepareFinish: observations = %+v, want first phase=finalizing heartbeat=%v", prepareFinishObservations, t0.Add(3*time.Minute))
 	}
-	if len(prepareFinishObservations) == 0 || prepareFinishObservations[0].Phase != "finalizing" || !prepareFinishObservations[0].HeartbeatAt.Equal(t0.Add(5*time.Minute)) {
-		t.Fatalf("during initial PrepareFinish: observations = %+v, want first phase=finalizing heartbeat=%v", prepareFinishObservations, t0.Add(5*time.Minute))
+	if phaseDuringAudit.Phase != "security_audit" || !phaseDuringAudit.HeartbeatAt.Equal(t0.Add(5*time.Minute)) {
+		t.Fatalf("during audit session: runtime = %+v, want phase=security_audit heartbeat=%v", phaseDuringAudit, t0.Add(5*time.Minute))
 	}
-	if phaseDuringAudit.Phase != "security_audit" || !phaseDuringAudit.HeartbeatAt.Equal(t0.Add(7*time.Minute)) {
-		t.Fatalf("during audit session: runtime = %+v, want phase=security_audit heartbeat=%v", phaseDuringAudit, t0.Add(7*time.Minute))
+	if phaseDuringReview.Phase != "review" || !phaseDuringReview.HeartbeatAt.Equal(t0.Add(7*time.Minute)) {
+		t.Fatalf("during review session: runtime = %+v, want phase=review heartbeat=%v", phaseDuringReview, t0.Add(7*time.Minute))
 	}
-	if phaseDuringReview.Phase != "review" || !phaseDuringReview.HeartbeatAt.Equal(t0.Add(9*time.Minute)) {
-		t.Fatalf("during review session: runtime = %+v, want phase=review heartbeat=%v", phaseDuringReview, t0.Add(9*time.Minute))
+	if phaseDuringValidation.Phase != "validation" || !phaseDuringValidation.HeartbeatAt.Equal(t0.Add(9*time.Minute)) {
+		t.Fatalf("during validator session: runtime = %+v, want phase=validation heartbeat=%v", phaseDuringValidation, t0.Add(9*time.Minute))
 	}
-	if phaseDuringValidation.Phase != "validation" || !phaseDuringValidation.HeartbeatAt.Equal(t0.Add(11*time.Minute)) {
-		t.Fatalf("during validator session: runtime = %+v, want phase=validation heartbeat=%v", phaseDuringValidation, t0.Add(11*time.Minute))
+	if phaseDuringFinalizeGate.Phase != "finalizing" || !phaseDuringFinalizeGate.HeartbeatAt.Equal(t0.Add(9*time.Minute)) {
+		t.Fatalf("during RunReviewCommand: runtime = %+v, want phase=finalizing heartbeat=%v", phaseDuringFinalizeGate, t0.Add(9*time.Minute))
 	}
 
 	var stages []string
@@ -1561,7 +1561,6 @@ func TestNativePostImplementationStagesReportActivePhasesAndActivity(t *testing.
 			mu              sync.Mutex
 			reapPhases      []string
 			turn2EntryPhase string
-			gateRuns        int
 		)
 		baseExec := &postImplActivityExecution{headSHA: headSHA}
 		ws := &postImplActivityWorkspace{
@@ -1576,22 +1575,11 @@ func TestNativePostImplementationStagesReportActivePhasesAndActivity(t *testing.
 				},
 			},
 		}
-		ws.onValidation = func() {
-			mu.Lock()
-			gateRuns++
-			run := gateRuns
-			mu.Unlock()
-			if run == 1 {
-				ws.validationExit = 1
-				ws.validationOutput = "unit test failed"
-			} else {
-				ws.validationExit = 0
-				ws.validationOutput = "ok"
-			}
-		}
+		ws.finalizationErr = &workspace.SourceFinalizationIncomplete{Status: workspace.MergePrepareStatusDirty}
 		backend := &postImplActivityBackend{
 			onTurn: func(turn int, emit func(AgentUpdate) error) error {
 				if turn == 2 {
+					ws.finalizationErr = nil
 					mu.Lock()
 					turn2EntryPhase = baseExec.lastObservation().Phase
 					mu.Unlock()
@@ -1857,7 +1845,7 @@ func TestRestoredSourceFinalizationReportsFinalizingDuringCommitAndGate(t *testi
 			onValidation: func() {
 				if phaseDuringFinalizeGate.Phase == "" {
 					phaseDuringFinalizeGate = execution.waitForObservation(t, func(obs tracker.NativeRuntimeObservation) bool {
-						return obs.Phase == "finalizing" && obs.HeartbeatAt.Equal(t0.Add(2*time.Minute))
+						return obs.Phase == "finalizing" && obs.HeartbeatAt.Equal(t0.Add(6*time.Minute))
 					})
 					now = now.Add(2 * time.Minute)
 				}
@@ -1915,8 +1903,8 @@ func TestRestoredSourceFinalizationReportsFinalizingDuringCommitAndGate(t *testi
 	if phaseDuringFinalizeCommit.Phase != "finalizing" || !phaseDuringFinalizeCommit.HeartbeatAt.Equal(t0) {
 		t.Fatalf("during FinalizeNativeWork: runtime = %+v, want phase=finalizing heartbeat=%v", phaseDuringFinalizeCommit, t0)
 	}
-	if phaseDuringFinalizeGate.Phase != "finalizing" || !phaseDuringFinalizeGate.HeartbeatAt.Equal(t0.Add(2*time.Minute)) {
-		t.Fatalf("during RunReviewCommand: runtime = %+v, want phase=finalizing heartbeat=%v", phaseDuringFinalizeGate, t0.Add(2*time.Minute))
+	if phaseDuringFinalizeGate.Phase != "finalizing" || !phaseDuringFinalizeGate.HeartbeatAt.Equal(t0.Add(6*time.Minute)) {
+		t.Fatalf("during RunReviewCommand: runtime = %+v, want phase=finalizing heartbeat=%v", phaseDuringFinalizeGate, t0.Add(6*time.Minute))
 	}
 
 	t.Run("restored_review_without_reusable_validation_step", func(t *testing.T) {

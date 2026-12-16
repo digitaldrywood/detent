@@ -535,9 +535,6 @@ func nativeVersionNextStep(recovery tracker.NativeRecovery, version tracker.Chan
 	if version.Validation != nil && version.Validation.HeadSHA == version.HeadSHA && version.Validation.ExitCode != 0 {
 		return "implement"
 	}
-	if !currentSourceGate(recovery, version) {
-		return "project_gate"
-	}
 	if detail.Summary.SecurityAudit != "passed" && version.Policy.Gates.SecurityAudit {
 		return "security_audit"
 	}
@@ -546,6 +543,9 @@ func nativeVersionNextStep(recovery tracker.NativeRecovery, version tracker.Chan
 	}
 	if detail.Summary.Status != "reviewed" {
 		return "acceptance"
+	}
+	if !currentSourceGate(recovery, version) {
+		return "project_gate"
 	}
 	if recovery.Issue.ListChange != nil && recovery.Issue.ListChange.LandingPending {
 		return "publication"

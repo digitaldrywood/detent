@@ -30,7 +30,14 @@ func (e *nativeExecution) RecordSourceValidation(ctx context.Context, result gat
 		return err
 	}
 	e.RecordPipelineTiming(result.PipelineTiming("finalization"))
-	e.validation = &result
+	copied := result
+	e.mu.Lock()
+	e.validation = &copied
+	if e.change != nil && e.change.NoChange != nil {
+		noChangeValidation := result
+		e.change.NoChange.Validation = &noChangeValidation
+	}
+	e.mu.Unlock()
 	if err := e.ObserveRuntime(ctx, tracker.NativeRuntimeObservation{Validation: &result}); err != nil {
 		return err
 	}

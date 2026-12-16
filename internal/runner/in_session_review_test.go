@@ -667,6 +667,11 @@ func TestSourceFinalizationGatePhaseMatchesLocalAndRemote(t *testing.T) {
 		if client != nil {
 			r.remoteCheckClient = client
 		}
+		issue := workspace.Issue{
+			ID:                 "native",
+			Identifier:         "native#1",
+			PullRequestHeadSHA: headSHA,
+		}
 		req := RunRequest{
 			Execution:          execution,
 			Issue:              connector.Issue{ID: "native", Identifier: "native#1"},
@@ -674,16 +679,12 @@ func TestSourceFinalizationGatePhaseMatchesLocalAndRemote(t *testing.T) {
 			WorkAttemptID:      42,
 			Generation:         3,
 			finalizeNativeWork: true,
-		}
-		issue := workspace.Issue{
-			ID:                 "native",
-			Identifier:         "native#1",
-			PullRequestHeadSHA: headSHA,
+			retainedReview:     &retainedReviewWorkspace{backend: ws, info: ws.info, issue: issue},
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
-		if _, err := r.prepareExecutionCompletion(ctx, req, ws, ws.info, issue, AgentResume{}, true); err != nil {
-			t.Fatalf("prepareExecutionCompletion(remote=%v) error = %v", remote, err)
+		if err := r.runNativeProjectGate(ctx, req); err != nil {
+			t.Fatalf("runNativeProjectGate(remote=%v) error = %v", remote, err)
 		}
 		if remote {
 			for _, obs := range execution.snapshotObservations() {

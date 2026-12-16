@@ -2242,8 +2242,9 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 
 			close(finishBase)
 			synctest.Wait()
-			if runErr := <-runDone; runErr != nil {
-				t.Fatalf("r.Run() error after base reproduction = %v", runErr)
+			var validationErr *workspace.ValidationError
+			if runErr := <-runDone; !errors.As(runErr, &validationErr) {
+				t.Fatalf("r.Run() error after base reproduction = %v, want ValidationError", runErr)
 			}
 		})
 	})
