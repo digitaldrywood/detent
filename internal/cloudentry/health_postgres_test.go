@@ -359,6 +359,154 @@ func TestEntryHealthCoalescesAndCachesConcurrentAnonymousRequests(t *testing.T) 
 	}
 }
 
+func TestEntryHealthLargeFleetSweepBoundaryAndPersistentFailure(t *testing.T) {
+	t.Parallel()
+	admin := entryPostgresDatabase(t)
+	f := newPostgresTenantEntryFixture(t, entryPostgresConfig(t, admin))
+	if err := f.service.closeAllocator(); err != nil {
+		t.Fatal(err)
+	}
+	waitEntryStartupBackground(t, f.service)
+
+	const totalReady = 97
+	const extraTenants = totalReady - 2
+	for i := range extraTenants {
+		id := fmt.Sprintf("org_fleet_%03d", i)
+		if _, err := f.service.Registry().Register(t.Context(), Organization{
+			ID: id, Slug: id, ProviderID: "p_" + id, Name: id, State: "ready", Endpoint: testSocketEndpoint(id + ".sock"), Generation: 1,
+		}); err != nil {
+			t.Fatalf("register %s: %v", id, err)
+		}
+	}
+
+	var nowUnixNano atomic.Int64
+	nowUnixNano.Store(time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC).UnixNano())
+	f.service.config.Now = func() time.Time {
+		return time.Unix(0, nowUnixNano.Load()).UTC()
+	}
+
+	var probeCalls atomic.Int64
+	var alphaMigrating atomic.Bool
+	var schemaVersion atomic.Int64
+	schemaVersion.Store(42)
+	f.service.config.Transport = func(org Organization) (http.RoundTripper, error) {
+		return runtimeTransport(func(request *http.Request) (*http.Response, error) {
+			if request.URL.Path == "/internal/v1/health" {
+				probeCalls.Add(1)
+			}
+			recorder := httptest.NewRecorder()
+			recorder.Header().Set("Content-Type", "application/json")
+			if alphaMigrating.Load() && org.ID == "org_alpha" {
+				recorder.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = recorder.WriteString(`{"schema_version":43,"migrations_running":true,"schema_facts_complete":false}`)
+				return recorder.Result(), nil
+			}
+			recorder.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(recorder, `{"schema_version":%d,"schema_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","migrations_running":false,"schema_facts_complete":true}`, schemaVersion.Load())
+			return recorder.Result(), nil
+		}), nil
+	}
+
+	type healthBody struct {
+		Status              string `json:"status"`
+		SchemaVersion       int64  `json:"schema_version"`
+		SchemaFingerprint   string `json:"schema_fingerprint"`
+		MigrationsRunning   bool   `json:"migrations_running"`
+		HubSchemaApplicable bool   `json:"hub_schema_applicable"`
+		SchemaFactsComplete bool   `json:"schema_facts_complete"`
+	}
+	probe := func(advance time.Duration) (int, healthBody) {
+		t.Helper()
+		nowUnixNano.Add(int64(advance))
+		rec := httptest.NewRecorder()
+		f.service.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil).WithContext(t.Context()))
+		var body healthBody
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return rec.Code, body
+	}
+
+	f.service.healthSweep.reset()
+	f.service.healthSnapshot.Store(nil)
+	pages := (totalReady + healthTenantProbeLimit - 1) / healthTenantProbeLimit
+	if pages != 13 {
+		t.Fatalf("expected 13 pages for %d tenants, got %d", totalReady, pages)
+	}
+
+	for page := range pages - 1 {
+		before := probeCalls.Load()
+		code, body := probe(defaultHealthCacheTTL)
+		if code != http.StatusOK || body.Status != "ok" || !body.HubSchemaApplicable || body.SchemaFactsComplete {
+			t.Fatalf("sweep 1 page %d = %d %+v, want 200 with schema_facts_complete=false", page+1, code, body)
+		}
+		if got := probeCalls.Load() - before; got != healthTenantProbeLimit {
+			t.Fatalf("sweep 1 page %d tenant calls = %d, want %d", page+1, got, healthTenantProbeLimit)
+		}
+	}
+	code, body := probe(defaultHealthCacheTTL)
+	if code != http.StatusOK || body.Status != "ok" || !body.HubSchemaApplicable || !body.SchemaFactsComplete || body.SchemaVersion != 42 || body.SchemaFingerprint == "" {
+		t.Fatalf("sweep 1 final page at 60s boundary = %d %+v, want 200 with schema_facts_complete=true", code, body)
+	}
+	if got := probeCalls.Load(); got != totalReady {
+		t.Fatalf("sweep 1 total tenant calls = %d, want %d", got, totalReady)
+	}
+
+	for page := range pages - 1 {
+		code, body = probe(defaultHealthCacheTTL)
+		wantComplete := time.Duration(page+1)*defaultHealthCacheTTL < defaultHealthSweepMaxAge
+		if code != http.StatusOK || body.Status != "ok" || !body.HubSchemaApplicable || body.SchemaFactsComplete != wantComplete {
+			t.Fatalf("sweep 2 page %d = %d %+v, want 200 with schema_facts_complete=%v", page+1, code, body, wantComplete)
+		}
+	}
+	code, body = probe(defaultHealthCacheTTL)
+	if code != http.StatusOK || body.Status != "ok" || !body.HubSchemaApplicable || !body.SchemaFactsComplete || body.SchemaVersion != 42 {
+		t.Fatalf("sweep 2 final page = %d %+v, want 200 with schema_facts_complete=true", code, body)
+	}
+
+	code, body = probe(defaultHealthSweepMaxAge)
+	if code != http.StatusOK || body.Status != "ok" || !body.HubSchemaApplicable || body.SchemaFactsComplete {
+		t.Fatalf("idle gap past sweep max age = %d %+v, want 200 with schema_facts_complete=false", code, body)
+	}
+
+	f.service.healthSweep.reset()
+	f.service.healthSnapshot.Store(nil)
+	alphaMigrating.Store(true)
+	for page := range pages - 2 {
+		code, body = probe(defaultHealthCacheTTL)
+		if code != http.StatusServiceUnavailable || body.Status != "unavailable" || !body.MigrationsRunning || body.SchemaVersion != 43 || body.SchemaFactsComplete {
+			t.Fatalf("persistent migrating tenant page %d = %d %+v, want 503 migrating schema_version=43", page+1, code, body)
+		}
+	}
+
+	code, body = probe(defaultHealthSweepMaxAge)
+	if code != http.StatusServiceUnavailable || body.Status != "unavailable" || !body.MigrationsRunning || body.SchemaVersion != 43 || body.SchemaFactsComplete {
+		t.Fatalf("persistent migrating tenant across sweep expiry = %d %+v, want 503 migrating schema_version=43", code, body)
+	}
+
+	code, body = probe(defaultHealthCacheTTL)
+	if code != http.StatusServiceUnavailable || body.Status != "unavailable" || !body.MigrationsRunning || body.SchemaVersion != 43 || body.SchemaFactsComplete {
+		t.Fatalf("persistent migrating tenant final page of expired sweep = %d %+v, want 503 migrating schema_version=43", code, body)
+	}
+
+	alphaMigrating.Store(false)
+	schemaVersion.Store(43)
+	code, body = probe(defaultHealthCacheTTL)
+	if code != http.StatusOK || body.Status != "ok" || body.MigrationsRunning || body.SchemaFactsComplete {
+		t.Fatalf("recovered tenant first page = %d %+v, want 200 ok with schema_facts_complete=false", code, body)
+	}
+	for page := 1; page < pages-1; page++ {
+		code, body = probe(defaultHealthCacheTTL)
+		if code != http.StatusOK || body.Status != "ok" || body.MigrationsRunning || body.SchemaFactsComplete {
+			t.Fatalf("recovered tenant page %d = %d %+v, want 200 ok with schema_facts_complete=false", page+1, code, body)
+		}
+	}
+	code, body = probe(defaultHealthCacheTTL)
+	if code != http.StatusOK || body.Status != "ok" || body.MigrationsRunning || !body.SchemaFactsComplete || body.SchemaVersion != 43 || body.SchemaFingerprint == "" {
+		t.Fatalf("recovered tenant completed sweep = %d %+v, want 200 ok with schema_facts_complete=true and schema_version=43", code, body)
+	}
+}
+
 func waitEntryStartupBackground(t *testing.T, service *Service) {
 	t.Helper()
 	for _, done := range []chan struct{}{service.webhookDiscoveryDone, service.authResealDone, service.oauthBackfillDone} {

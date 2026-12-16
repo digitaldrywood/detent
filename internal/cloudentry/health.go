@@ -44,8 +44,14 @@ type healthSnapshot struct {
 	observedAt time.Time
 }
 
+type unhealthyTenantObservation struct {
+	migration     hubserver.MigrationHealth
+	lastSeenRound uint64
+}
+
 type tenantHealthRound struct {
-	startedAt     time.Time
+	lastPageAt    time.Time
+	completedAt   time.Time
 	partial       bool
 	healthy       bool
 	migration     hubserver.MigrationHealth
@@ -57,10 +63,12 @@ type tenantHealthRound struct {
 type tenantHealthSweep struct {
 	mu            sync.Mutex
 	cursor        string
+	roundSeq      uint64
 	inProgress    tenantHealthRound
 	hasInProgress bool
 	completed     tenantHealthRound
 	hasCompleted  bool
+	unhealthy     map[string]unhealthyTenantObservation
 }
 
 func (w *tenantHealthSweep) nextCursor() string {
@@ -77,36 +85,60 @@ func (w *tenantHealthSweep) reset() {
 	w.hasInProgress = false
 	w.completed = tenantHealthRound{}
 	w.hasCompleted = false
+	w.unhealthy = nil
 }
 
-func isHealthSweepFresh(now, startedAt time.Time) bool {
-	age := now.Sub(startedAt)
+func (w *tenantHealthSweep) resetSweep() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.cursor = ""
+	w.inProgress = tenantHealthRound{}
+	w.hasInProgress = false
+	w.completed = tenantHealthRound{}
+	w.hasCompleted = false
+}
+
+func (w *tenantHealthSweep) mergeUnhealthy(base hubserver.MigrationHealth) hubserver.MigrationHealth {
+	for _, obs := range w.unhealthy {
+		base.SchemaVersion = max(base.SchemaVersion, obs.migration.SchemaVersion)
+		base.MigrationsRunning = base.MigrationsRunning || obs.migration.MigrationsRunning
+	}
+	return base
+}
+
+func isHealthSweepFresh(now, observedAt time.Time) bool {
+	age := now.Sub(observedAt)
 	return age >= 0 && age < defaultHealthSweepMaxAge
 }
 
 func (w *tenantHealthSweep) recordPage(now time.Time, page []Organization, rows []platformTenantHealth, hasMore, hasPending bool) (bool, hubserver.MigrationHealth, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.hasCompleted && !isHealthSweepFresh(now, w.completed.startedAt) {
+	if w.hasCompleted && !isHealthSweepFresh(now, w.completed.completedAt) {
 		w.completed = tenantHealthRound{}
 		w.hasCompleted = false
 	}
 	if !w.hasInProgress {
+		w.roundSeq++
 		w.inProgress = tenantHealthRound{
-			startedAt:     now,
+			lastPageAt:    now,
 			healthy:       true,
 			factsComplete: !hasPending,
 		}
 		w.hasInProgress = true
-	} else if !isHealthSweepFresh(now, w.inProgress.startedAt) {
+	} else if !isHealthSweepFresh(now, w.inProgress.lastPageAt) {
+		w.roundSeq++
 		w.inProgress = tenantHealthRound{
-			startedAt:     now,
+			lastPageAt:    now,
 			partial:       true,
 			healthy:       true,
 			factsComplete: false,
 		}
-	} else if hasPending {
-		w.inProgress.factsComplete = false
+	} else {
+		w.inProgress.lastPageAt = now
+		if hasPending {
+			w.inProgress.factsComplete = false
+		}
 	}
 
 	round := &w.inProgress
@@ -114,8 +146,17 @@ func (w *tenantHealthSweep) recordPage(now time.Time, page []Organization, rows 
 		round.sawReady = true
 	}
 	for _, row := range rows {
-		if !row.Running {
+		if !row.Running || row.migration.MigrationsRunning {
 			round.healthy = false
+			if w.unhealthy == nil {
+				w.unhealthy = make(map[string]unhealthyTenantObservation)
+			}
+			w.unhealthy[row.ID] = unhealthyTenantObservation{
+				migration:     row.migration,
+				lastSeenRound: w.roundSeq,
+			}
+		} else {
+			delete(w.unhealthy, row.ID)
 		}
 		round.migration.SchemaVersion = max(round.migration.SchemaVersion, row.migration.SchemaVersion)
 		round.migration.MigrationsRunning = round.migration.MigrationsRunning || row.migration.MigrationsRunning
@@ -132,8 +173,10 @@ func (w *tenantHealthSweep) recordPage(now time.Time, page []Organization, rows 
 
 	if hasMore && len(page) > 0 {
 		w.cursor = page[len(page)-1].ID
-		if !round.healthy || round.migration.MigrationsRunning {
-			return false, round.migration, false
+		if !round.healthy || round.migration.MigrationsRunning || len(w.unhealthy) > 0 {
+			w.completed = tenantHealthRound{}
+			w.hasCompleted = false
+			return false, w.mergeUnhealthy(round.migration), false
 		}
 		if !w.hasCompleted {
 			return true, round.migration, false
@@ -146,22 +189,38 @@ func (w *tenantHealthSweep) recordPage(now time.Time, page []Organization, rows 
 	}
 
 	completed := *round
+	completed.completedAt = now
 	w.cursor = ""
 	w.inProgress = tenantHealthRound{}
 	w.hasInProgress = false
+	if !completed.partial {
+		for id, obs := range w.unhealthy {
+			if obs.lastSeenRound != w.roundSeq {
+				delete(w.unhealthy, id)
+			}
+		}
+	}
 	if !completed.sawReady {
 		w.completed = tenantHealthRound{}
 		w.hasCompleted = false
+		if len(w.unhealthy) > 0 {
+			return false, w.mergeUnhealthy(hubserver.MigrationHealth{}), false
+		}
 		return false, hubserver.MigrationHealth{}, false
 	}
-	if completed.partial || !isHealthSweepFresh(now, completed.startedAt) {
+	if !completed.healthy || completed.migration.MigrationsRunning || len(w.unhealthy) > 0 {
 		w.completed = tenantHealthRound{}
 		w.hasCompleted = false
-		return completed.healthy && !completed.migration.MigrationsRunning, completed.migration, false
+		return false, w.mergeUnhealthy(completed.migration), false
+	}
+	if completed.partial {
+		w.completed = tenantHealthRound{}
+		w.hasCompleted = false
+		return true, completed.migration, false
 	}
 	w.completed = completed
 	w.hasCompleted = true
-	return completed.healthy && !completed.migration.MigrationsRunning, completed.migration, completed.factsComplete && !hasPending
+	return true, completed.migration, completed.factsComplete && !hasPending
 }
 
 var errTenantMigrating = tenant.ErrMigrating
@@ -382,7 +441,7 @@ func (s *Service) computeHealth(ctx context.Context) healthSnapshot {
 			cursor := s.healthSweep.nextCursor()
 			page, pageErr := s.readyOrganizationsPage(ctx, cursor, healthTenantProbeLimit+1)
 			if pageErr != nil {
-				s.healthSweep.reset()
+				s.healthSweep.resetSweep()
 				factsComplete = false
 			} else {
 				hasMore := len(page) > healthTenantProbeLimit
@@ -399,7 +458,7 @@ func (s *Service) computeHealth(ctx context.Context) healthSnapshot {
 			}
 		}
 	} else {
-		s.healthSweep.reset()
+		s.healthSweep.resetSweep()
 		factsComplete = false
 	}
 	if dbHealthy {
