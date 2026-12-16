@@ -22,16 +22,30 @@ import (
 )
 
 const (
-	loginTransactionLifetime     = 10 * time.Minute
-	loginTransactionCleanupLimit = 128
-	loginStartRatePerMinute      = 120
-	loginStartRateBurst          = 30
+	loginTransactionLifetime         = 10 * time.Minute
+	loginTransactionCleanupLimit     = 128
+	loginStartRatePerMinute          = 120
+	loginStartRateBurst              = 30
+	loginStartAggregateRatePerMinute = 1200
+	loginStartAggregateRateBurst     = 120
 )
 
 func (s *Service) loginStartThrottle(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		allowed, remaining := s.loginStartLimiter.Allow(s.loginStartClientIP(c.Request()), s.config.Now())
-		c.Response().Header().Set("X-RateLimit-Limit", strconv.Itoa(s.loginStartLimiter.Limit()))
+		now := s.config.Now()
+		allowed, remaining := s.loginStartLimiter.Allow(s.loginStartClientIP(c.Request()), now)
+		limit := s.loginStartLimiter.Limit()
+		if allowed {
+			var aggregateRemaining int
+			allowed, aggregateRemaining = s.loginStartAggregateLimiter.Allow("aggregate", now)
+			if !allowed {
+				limit = s.loginStartAggregateLimiter.Limit()
+				remaining = 0
+			} else if aggregateRemaining < remaining {
+				remaining = aggregateRemaining
+			}
+		}
+		c.Response().Header().Set("X-RateLimit-Limit", strconv.Itoa(limit))
 		c.Response().Header().Set("X-RateLimit-Remaining", strconv.Itoa(remaining))
 		if !allowed {
 			c.Response().Header().Set("Retry-After", "60")

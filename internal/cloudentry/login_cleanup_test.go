@@ -167,12 +167,62 @@ func TestLoginStartRateLimit(t *testing.T) {
 		t.Fatalf("transactions after throttled requests=%d want=%d", got, loginStartRateBurst)
 	}
 
+	if cleanupPerMinute := loginTransactionCleanupLimit * int(time.Minute/allocatorTickInterval); loginStartAggregateRatePerMinute >= cleanupPerMinute {
+		t.Fatalf("aggregate admission rate %d/min must stay below cleanup capacity %d/min", loginStartAggregateRatePerMinute, cleanupPerMinute)
+	}
+
 	if w := send("/auth/oidc/start", "192.0.2.2:1234", ""); w.Code != http.StatusSeeOther {
 		t.Fatalf("other peer status=%d want=%d", w.Code, http.StatusSeeOther)
+	}
+
+	admitted := loginStartRateBurst + 1
+	for peerIndex := 3; admitted < loginStartAggregateRateBurst; peerIndex++ {
+		peer := "192.0.2." + strconv.Itoa(peerIndex) + ":1234"
+		for i := 0; i < loginStartRateBurst && admitted < loginStartAggregateRateBurst; i++ {
+			w := send("/auth/oidc/start", peer, "")
+			if w.Code != http.StatusSeeOther {
+				t.Fatalf("aggregate fill peer=%s request=%d status=%d want=%d", peer, i, w.Code, http.StatusSeeOther)
+			}
+			admitted++
+		}
+	}
+	if got := countTransactions(); got != loginStartAggregateRateBurst {
+		t.Fatalf("transactions at aggregate burst=%d want=%d", got, loginStartAggregateRateBurst)
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+		peer string
+	}{
+		{name: "new peer login start blocked by aggregate cap", path: "/auth/oidc/start", peer: "192.0.2.200:1234"},
+		{name: "new peer invite blocked by aggregate cap", path: "/invite?token=abc", peer: "192.0.2.201:1234"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := send(tc.path, tc.peer, "")
+			if w.Code != http.StatusTooManyRequests {
+				t.Fatalf("status=%d want=%d", w.Code, http.StatusTooManyRequests)
+			}
+			if w.Header().Get("Retry-After") != "60" || w.Header().Get("X-RateLimit-Limit") != strconv.Itoa(loginStartAggregateRatePerMinute) || w.Header().Get("X-RateLimit-Remaining") != "0" {
+				t.Fatalf("unexpected aggregate rate limit headers: %v", w.Header())
+			}
+		})
+	}
+	if got := countTransactions(); got != loginStartAggregateRateBurst {
+		t.Fatalf("transactions after aggregate throttle=%d want=%d", got, loginStartAggregateRateBurst)
 	}
 
 	now = now.Add(time.Minute)
 	if w := send("/auth/oidc/start", "192.0.2.1:1234", ""); w.Code != http.StatusSeeOther {
 		t.Fatalf("recovered peer status=%d want=%d", w.Code, http.StatusSeeOther)
+	}
+	if w := send("/auth/oidc/start", "192.0.2.200:1234", ""); w.Code != http.StatusSeeOther {
+		t.Fatalf("recovered aggregate peer status=%d want=%d", w.Code, http.StatusSeeOther)
+	}
+
+	now = now.Add(2*loginTransactionLifetime + time.Second)
+	f.service.cleanupExpiredLoginTransactions(entryBackground(ctx))
+	if got := countTransactions(); got != 0 {
+		t.Fatalf("transactions after bounded cleanup tick=%d want=0", got)
 	}
 }

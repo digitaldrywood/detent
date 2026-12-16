@@ -167,6 +167,7 @@ type Service struct {
 	githubWebhooks                 *webhooks.Service
 	deviceCodeLimiter              *httpratelimit.Limiter
 	loginStartLimiter              *httpratelimit.Limiter
+	loginStartAggregateLimiter     *httpratelimit.Limiter
 	loginStartClientIP             echo.IPExtractor
 
 	stopWebhookDiscovery context.CancelFunc
@@ -447,6 +448,7 @@ func (s *Service) routes() {
 		return c.Redirect(http.StatusSeeOther, target)
 	})
 	s.loginStartLimiter = httpratelimit.New(loginStartRatePerMinute, loginStartRateBurst)
+	s.loginStartAggregateLimiter = httpratelimit.New(loginStartAggregateRatePerMinute, loginStartAggregateRateBurst)
 	s.loginStartClientIP = echo.ExtractIPFromXFFHeader(echo.TrustLoopback(true), echo.TrustPrivateNet(false), echo.TrustLinkLocal(false))
 	e.GET("/auth/oidc/start", s.startLogin, s.loginStartThrottle)
 	e.GET("/auth/oidc/callback", s.completeLogin)

@@ -91,6 +91,8 @@ func nextStep(completed string) string {
 	return provisioningSteps[0]
 }
 
+const allocatorTickInterval = 5 * time.Second
+
 func (s *Service) startAllocator(parent context.Context) {
 	allocation := s.config.Allocation
 	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
@@ -112,7 +114,7 @@ func (s *Service) startAllocator(parent context.Context) {
 	}
 	go func() {
 		defer close(s.allocatorDone)
-		ticker := time.NewTicker(5 * time.Second)
+		ticker := time.NewTicker(allocatorTickInterval)
 		defer ticker.Stop()
 		for {
 			if allocation != nil {
