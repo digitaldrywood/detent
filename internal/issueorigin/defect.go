@@ -91,14 +91,17 @@ func defectFingerprints(body string) []string {
 		}
 		slices.Sort(tests)
 		tests = slices.Compact(tests)
-		for i, test := range tests {
-			prefix := test + "/"
-			tail := tests[i+1:]
-			idx, _ := slices.BinarySearch(tail, prefix)
-			if idx < len(tail) && strings.HasPrefix(tail[idx], prefix) {
-				continue
+		if len(tests) > 0 {
+			hasher := newPrefixHasher("go-test:" + packages[0] + ":")
+			for i, test := range tests {
+				prefix := test + "/"
+				tail := tests[i+1:]
+				idx, _ := slices.BinarySearch(tail, prefix)
+				if idx < len(tail) && strings.HasPrefix(tail[idx], prefix) {
+					continue
+				}
+				keys = append(keys, hasher.sum(test))
 			}
-			keys = append(keys, Fingerprint("go-test:"+packages[0]+":"+test))
 		}
 	}
 	for _, match := range scheduledDiagnostic.FindAllStringSubmatch(body, -1) {

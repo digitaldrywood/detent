@@ -2,6 +2,7 @@ package issueorigin
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -100,6 +101,14 @@ func TestDefectKeysSubtestFiltering(t *testing.T) {
 				"FAIL example/hub 0.02s",
 			}, "\n"),
 			want: []string{"go-test:example/hub:TestJourney/floor"},
+		},
+		{
+			name: "uppercase and unicode whitespace in package and test match Fingerprint",
+			body: strings.Join([]string{
+				"--- FAIL: TestMixedCase\u00a0Part (0.01s)",
+				"FAIL Example/\u00a0Hub\u00a0 0.02s",
+			}, "\n"),
+			want: []string{"go-test:Example/\u00a0Hub\u00a0:TestMixedCase\u00a0Part"},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -233,4 +242,39 @@ func TestDefectLargeInput(t *testing.T) {
 			t.Fatalf("SameDefect(matching) = false, want true")
 		}
 	})
+}
+
+func TestDefectLargePackageAllocation(t *testing.T) {
+	largePkg := "example/" + strings.Repeat("A", 128<<10)
+	const testCount = 6200
+	var body strings.Builder
+	body.Grow(256 << 10)
+	body.WriteString("FAIL ")
+	body.WriteString(largePkg)
+	body.WriteString(" 1.00s\n")
+	for i := range testCount {
+		fmt.Fprintf(&body, "--- FAIL: TestCase%04d (0.01s)\n", i)
+	}
+	input := body.String()
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	keys := DefectKeys(input)
+	runtime.ReadMemStats(&after)
+
+	if len(keys) != testCount {
+		t.Fatalf("len(DefectKeys) = %d, want %d", len(keys), testCount)
+	}
+	firstKey := Fingerprint("go-test:" + largePkg + ":TestCase0000")
+	lastKey := Fingerprint("go-test:" + largePkg + fmt.Sprintf(":TestCase%04d", testCount-1))
+	if !slices.Contains(keys, firstKey) {
+		t.Fatalf("first test key missing")
+	}
+	if !slices.Contains(keys, lastKey) {
+		t.Fatalf("last test key missing")
+	}
+	const maxAllocBytes = 32 << 20
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > maxAllocBytes {
+		t.Fatalf("DefectKeys allocated %d bytes for 128 KiB package across %d tests, want <= %d", allocated, testCount, maxAllocBytes)
+	}
 }
