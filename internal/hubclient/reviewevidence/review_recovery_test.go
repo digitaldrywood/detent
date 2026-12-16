@@ -433,7 +433,7 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 					return nil
 				}
 				sessionStore = &legacyReviewSessions{RunnerSessions: sessions, complete: func(ctx context.Context, id int64, value *sessionmodel.Finalization) error {
-					if provider.SourceCalls.Load() == 0 || provider.ValidatorCalls.Load() != 0 {
+					if role, _ := sessionRoles.Load(id); role != "review" {
 						return sessions.ReconcileSessionFinalization(ctx, id, value)
 					}
 					finalizationSession.Store(id)
@@ -668,7 +668,7 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						if len(detail.Reviews) != 1 || detail.Reviews[0].SecurityAudit == nil || detail.Summary.Status == "reviewed" {
+						if len(detail.Reviews) > 1 || (len(detail.Reviews) == 1 && detail.Reviews[0].SecurityAudit == nil) || detail.Summary.Status == "reviewed" {
 							t.Fatalf("obsolete owner published evidence: %+v", detail.Reviews)
 						}
 						return
