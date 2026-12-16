@@ -101,6 +101,8 @@ func (s ArtifactCatalogHTTP) ArtifactCatalog(c echo.Context) error {
 				p.Limits.ArtifactBytes = min(p.Limits.ArtifactBytes, entitlement.Allowances["artifact_bytes"])
 				p.Limits.UploadBytes = min(p.Limits.UploadBytes, entitlement.Allowances["artifact_upload_bytes"])
 				p.Limits.RetentionSeconds = min(p.Limits.RetentionSeconds, entitlement.Allowances["artifact_retention_seconds"])
+			} else {
+				orgRetained, orgReserved = p.Limits.RetainedBytes, p.Limits.ReservedBytes
 			}
 			p.Limits.RelayBytes = entitlement.Allowances["relay_bytes"]
 			p.Limits.WindowSeconds = plans.WindowSeconds
