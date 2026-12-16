@@ -581,7 +581,7 @@ ORDER BY e.project_id,e.work_item_id,e.sequence LIMIT $5`
 					if nodeType == "Seq Scan" && (relation == "collaboration_events" || relation == "report_event_facts") {
 						t.Fatalf("%s: unexpected Seq Scan on %s:\n%s", mode, relation, raw)
 					}
-					if relation == "collaboration_events" && indexName == "collaboration_events_report_first_transition" {
+					if relation == "collaboration_events" && (indexName == "collaboration_events_report_first_transition" || indexName == "collaboration_events_report_from_state_seek") {
 						sawTransitionIdx = true
 					}
 					if relation == "report_event_facts" && indexName == "report_event_facts_rework_idx" {

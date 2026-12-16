@@ -842,6 +842,9 @@ func TestRankedCandidateShortlistPlanGuard(t *testing.T) {
 		if _, err := admin.ExecContext(ctx, `UPDATE queue_entries SET state = 'Ready' WHERE organization_id = $1 AND project_id = 'prj_plan_01' AND work_item_id IN ('wi_prj_plan_01_1','wi_prj_plan_01_200')`, org); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := admin.ExecContext(ctx, `ANALYZE queue_entries`); err != nil {
+			t.Fatal(err)
+		}
 		defer func() {
 			_, _ = admin.ExecContext(ctx, `UPDATE issues SET workflow_state_name = 'Todo' WHERE organization_id = $1 AND project_id = 'prj_plan_01' AND native_id IN ('wi_prj_plan_01_1','wi_prj_plan_01_200')`, org)
 			_, _ = admin.ExecContext(ctx, `UPDATE queue_entries SET state = 'Todo' WHERE organization_id = $1 AND project_id = 'prj_plan_01' AND work_item_id IN ('wi_prj_plan_01_1','wi_prj_plan_01_200')`, org)

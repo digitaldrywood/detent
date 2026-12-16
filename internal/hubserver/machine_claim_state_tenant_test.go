@@ -416,7 +416,6 @@ func releasedCleanupAttempt(t *testing.T, f runnerPGFixture, id string) leasesto
 }
 
 func TestReleasedCleanupAcknowledgesPreUpgradeAttempts(t *testing.T) {
-	t.Parallel()
 	fixtures := newRunnerPGTenantFixtures(t)
 	for _, f := range fixtures {
 		for index, tc := range []struct {
