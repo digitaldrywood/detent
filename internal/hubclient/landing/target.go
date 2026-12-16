@@ -39,6 +39,15 @@ func Target(ctx context.Context, client Reader, item tracker.NativeWorkItemID, d
 			}
 		}
 	}
+	for index := len(detail.Reviews) - 1; index >= 0; index-- {
+		review := detail.Reviews[index]
+		if review.VersionID != target.VersionID || review.Decision != "approved" || review.SecurityAudit == nil || review.SecurityAudit.Landing || review.SecurityAudit.Verdict != "pass" {
+			continue
+		}
+		audit := *review.SecurityAudit
+		target.ApprovedSecurityAudit = &audit
+		break
+	}
 	if d := delivery; d != nil {
 		if d.ChangeID != target.ChangeID || d.VersionID != target.VersionID || d.HeadSHA != target.HeadSHA || d.BaseSHA != target.BaseSHA || d.Repository != target.Repository {
 			return target, fmt.Errorf("%w: release association differs from current version", runner.ErrLandingNotReviewed)

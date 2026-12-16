@@ -453,14 +453,43 @@ func validateChangeLandingSecurityAudit(ctx context.Context, detail tracker.Chan
 	}
 	audit := *request.Receipt.SecurityAudit
 	securityaudit.NormalizeAttribution(&audit.Run)
-	evaluation := securityaudit.Evaluate(audit.Run, nil, securityaudit.Key{ProjectID: string(scope.Project), Repository: version.Repository, PRNumber: audit.Run.PRNumber, BaseSHA: request.Receipt.BaseSHA, HeadSHA: auditHead}, "", []string{"none"})
 	auditRaw, err := hubapi.MarshalNative(audit)
 	if err != nil {
 		return err
 	}
+	if audit.Landing {
+		evaluation := securityaudit.Evaluate(audit.Run, nil, securityaudit.Key{ProjectID: string(scope.Project), Repository: version.Repository, PRNumber: audit.Run.PRNumber, BaseSHA: request.Receipt.BaseSHA, HeadSHA: auditHead}, "", []string{"none"})
+		recorded := false
+		for _, review := range detail.Reviews {
+			if review.VersionID != version.ID || review.SecurityAudit == nil || !review.SecurityAudit.Landing || review.Decision != "approved" {
+				continue
+			}
+			reviewRaw, err := hubapi.MarshalNative(review.SecurityAudit)
+			if err != nil {
+				return err
+			}
+			if auditRaw == reviewRaw {
+				recorded = true
+			}
+		}
+		if !evaluation.Allowed || audit.Verdict != "pass" || !recorded {
+			return hubapi.NativePublicInvalid("landing security audit does not match recorded approval for the integrated change")
+		}
+		return nil
+	}
+	if (request.Rebased || request.Receipt.Rebased) && request.Receipt.Path != "rebase_push" {
+		return hubapi.NativePublicInvalid("landing security audit does not match recorded approval for the integrated change")
+	}
+	exactClean := request.Receipt.BaseSHA == version.BaseSHA && auditHead == version.HeadSHA
+	cleanPath := request.Receipt.Path == "clean_push" || request.Receipt.Path == "rebase_push"
+	digestMatched := cleanPath && audit.DiffDigest != "" && request.Receipt.DiffDigest == audit.DiffDigest && (version.Source == nil || version.Source.DiffSHA256 == "" || audit.DiffDigest == version.Source.DiffSHA256)
+	if !exactClean && !digestMatched {
+		return hubapi.NativePublicInvalid("landing security audit does not match recorded approval for the integrated change")
+	}
+	evaluation := securityaudit.Evaluate(audit.Run, nil, securityaudit.Key{ProjectID: string(scope.Project), Repository: version.Repository, PRNumber: audit.Run.PRNumber, BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA}, "", []string{"none"})
 	recorded := false
 	for _, review := range detail.Reviews {
-		if review.VersionID != version.ID || review.SecurityAudit == nil || !review.SecurityAudit.Landing || review.Decision != "approved" {
+		if review.VersionID != version.ID || review.SecurityAudit == nil || review.SecurityAudit.Landing || review.Decision != "approved" {
 			continue
 		}
 		reviewRaw, err := hubapi.MarshalNative(review.SecurityAudit)
@@ -471,7 +500,7 @@ func validateChangeLandingSecurityAudit(ctx context.Context, detail tracker.Chan
 			recorded = true
 		}
 	}
-	if !evaluation.Allowed || audit.Verdict != "pass" || !audit.Landing || !recorded {
+	if !evaluation.Allowed || audit.Verdict != "pass" || !recorded {
 		return hubapi.NativePublicInvalid("landing security audit does not match recorded approval for the integrated change")
 	}
 	return nil

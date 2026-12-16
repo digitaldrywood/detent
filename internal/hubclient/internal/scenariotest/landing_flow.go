@@ -406,18 +406,26 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 	}
 	audit := landed.SecurityAudit
 	auditHead := landed.MergeSHA
+	auditBase := landed.BaseSHA
+	wantLandingAudit := incorporated
 	if incorporated {
+		auditHead = change.HeadSHA
+	} else {
+		auditBase = change.BaseSHA
 		auditHead = change.HeadSHA
 	}
 	if prompt := provider.SecurityPrompt(); incorporated && (prompt == nil || !strings.Contains(*prompt, "change.go") || strings.Contains(*prompt, "independent.go")) {
 		t.Fatal("incorporated landing audit must contain only the reviewed delta files")
 	}
-	wantAuditCalls := int32(2)
+	wantAuditCalls := int32(1)
+	if incorporated {
+		wantAuditCalls = 2
+	}
 	if publishingAttempt != "" {
 		wantAuditCalls++
 	}
-	if audit == nil || !audit.Landing || audit.Verdict != "pass" || audit.VersionID != change.VersionID || audit.Run.BaseSHA != landed.BaseSHA || audit.Run.HeadSHA != auditHead || landed.HeadSHA != change.HeadSHA || provider.SecurityCalls() != wantAuditCalls {
-		t.Fatalf("landing lost generated exact-source audit evidence: %+v, audit calls=%d", landed, provider.SecurityCalls())
+	if audit == nil || audit.Landing != wantLandingAudit || audit.Verdict != "pass" || audit.VersionID != change.VersionID || audit.Run.BaseSHA != auditBase || audit.Run.HeadSHA != auditHead || landed.HeadSHA != change.HeadSHA || provider.SecurityCalls() != wantAuditCalls || (!wantLandingAudit && landed.DiffDigest != audit.DiffDigest) {
+		t.Fatalf("landing lost generated exact-source audit evidence: %+v, audit calls=%d (want %d)", landed, provider.SecurityCalls(), wantAuditCalls)
 	}
 	if incorporated && (landed.BaseSHA != change.BaseSHA || landed.MergeSHA != base || landed.HeadSHA == base) {
 		t.Fatalf("incorporated source changed target identity: %+v, target=%s", landed, base)
@@ -457,7 +465,7 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 		t.Fatal("normal landing received an incorporation proof")
 	}
 	retained := detail.Versions[0].Landing.SecurityAudit
-	if retained == nil || !retained.Landing || retained.SessionID != audit.SessionID || retained.DiffDigest != audit.DiffDigest || retained.Verdict != "pass" {
+	if retained == nil || retained.Landing != wantLandingAudit || retained.SessionID != audit.SessionID || retained.DiffDigest != audit.DiffDigest || retained.Verdict != "pass" {
 		t.Fatalf("Hub landing lost audit identity: %+v", retained)
 	}
 	if publishingAttempt != "" {
@@ -497,7 +505,7 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 	}
 	recorded := false
 	for _, review := range detail.Reviews {
-		recorded = recorded || review.Decision == "approved" && review.SecurityAudit != nil && review.SecurityAudit.Landing && review.SecurityAudit.SessionID == audit.SessionID && review.SecurityAudit.DiffDigest == audit.DiffDigest && review.SecurityAudit.Run.BaseSHA == landed.BaseSHA && review.SecurityAudit.Run.HeadSHA == auditHead
+		recorded = recorded || review.Decision == "approved" && review.SecurityAudit != nil && review.SecurityAudit.Landing == wantLandingAudit && review.SecurityAudit.SessionID == audit.SessionID && review.SecurityAudit.DiffDigest == audit.DiffDigest && review.SecurityAudit.Run.BaseSHA == auditBase && review.SecurityAudit.Run.HeadSHA == auditHead
 	}
 	if !recorded {
 		t.Fatal("Hub accepted landing without its generated audit approval")

@@ -101,6 +101,7 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 	options.Authorize = authorizeLanding
 	if target.SecurityAudit && !target.GitHubPullRequest {
 		options.SecurityAuditRequired = true
+		options.ApprovedSecurityAudit = target.ApprovedSecurityAudit
 		options.SecurityAudit = func(ctx context.Context, diff workspace.FileDiffs) (*tracker.SecurityAuditReview, error) {
 			return r.auditNativeLanding(ctx, req, target, diff)
 		}
@@ -122,6 +123,7 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 			runResult.NativeLanding.Packages = result.Packages
 			runResult.NativeLanding.CI = result.CI
 			runResult.NativeLanding.SecurityAudit = result.SecurityAudit
+			runResult.NativeLanding.DiffDigest = result.DiffDigest
 			runResult.NativeLanding.Rebased = result.Rebased
 			if result.Gate.Command != "" {
 				runResult.NativeLanding.Gate = &result.Gate
@@ -248,7 +250,7 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 		r.logWorkerEventLevel(slog.LevelWarn, req.Issue, "worker_native_landing_warning",
 			telemetry.WorkAttemptIDKey, req.WorkAttemptID, "change", target.ChangeID, "version", target.VersionID, "merge_sha", result.MergeSHA, "error", err.Error())
 	}
-	landed := NativeLanding{Incorporation: result.Incorporation, SecurityAudit: result.SecurityAudit, Pipeline: result.Pipeline, PipelineDropped: result.PipelineDropped, Path: result.Path, Packages: result.Packages, CI: result.CI, ChangeID: target.ChangeID, VersionID: target.VersionID, HeadSHA: target.HeadSHA, BaseSHA: result.BaseBefore, Landed: true, MergeSHA: result.MergeSHA, BaseRef: result.BaseRef, Method: result.Method, Rebased: result.Rebased}
+	landed := NativeLanding{Incorporation: result.Incorporation, SecurityAudit: result.SecurityAudit, DiffDigest: result.DiffDigest, Pipeline: result.Pipeline, PipelineDropped: result.PipelineDropped, Path: result.Path, Packages: result.Packages, CI: result.CI, ChangeID: target.ChangeID, VersionID: target.VersionID, HeadSHA: target.HeadSHA, BaseSHA: result.BaseBefore, Landed: true, MergeSHA: result.MergeSHA, BaseRef: result.BaseRef, Method: result.Method, Rebased: result.Rebased}
 	if result.Gate.Command != "" {
 		landed.Gate = &result.Gate
 	}

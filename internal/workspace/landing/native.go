@@ -16,12 +16,17 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
 )
 
-func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issue, opts LandOptions) (LandResult, error) {
+func (h *Host) withSourceOperation(ctx context.Context, fn func() error) error {
 	release, err := h.AcquireSourceOperation(ctx)
 	if err != nil {
-		return LandResult{}, err
+		return err
 	}
 	defer release()
+	return fn()
+}
+
+func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issue, opts LandOptions) (LandResult, error) {
+	var err error
 	info, err = h.NormalizeInfo(info)
 	if err != nil {
 		return LandResult{}, err
@@ -58,11 +63,17 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 	baseRef := "refs/remotes/" + remote + "/" + target
 	staging := filepath.Join(h.Root, "landing-"+info.Key)
 	defer func() {
-		if err := h.RemoveLandingWorktree(context.WithoutCancel(ctx), h.SourceRoot, staging); err != nil {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err := h.withSourceOperation(cleanup, func() error {
+			return h.RemoveLandingWorktree(cleanup, h.SourceRoot, staging)
+		}); err != nil {
 			h.Logger.Warn("landing worktree left behind", "path", staging, "error", err)
 		}
 	}()
-	if err := h.RemoveLandingWorktree(ctx, h.SourceRoot, staging); err != nil {
+	if err := h.withSourceOperation(ctx, func() error {
+		return h.RemoveLandingWorktree(ctx, h.SourceRoot, staging)
+	}); err != nil {
 		return LandResult{}, err
 	}
 	var rejectedBase string
@@ -70,14 +81,20 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 	const maxPushRaceRetries = 4
 	pushRaceRetries := 0
 	for {
-		if _, err := runGitAt(ctx, info.Path, "fetch", remote, "+refs/heads/"+target+":"+baseRef); err != nil {
+		var base string
+		if err := h.withSourceOperation(ctx, func() error {
+			if _, err := runGitAt(ctx, info.Path, "fetch", remote, "+refs/heads/"+target+":"+baseRef); err != nil {
+				return err
+			}
+			resolved, err := runGitAt(ctx, info.Path, "rev-parse", baseRef)
+			if err != nil {
+				return err
+			}
+			base = strings.TrimSpace(resolved)
+			return nil
+		}); err != nil {
 			return LandResult{}, err
 		}
-		base, err := runGitAt(ctx, info.Path, "rev-parse", baseRef)
-		if err != nil {
-			return LandResult{}, err
-		}
-		base = strings.TrimSpace(base)
 		if rejectedPush != nil && base == rejectedBase {
 			return LandResult{}, rejectedPush
 		}
@@ -89,7 +106,7 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 		if err := h.VerifyLandingWorktree(ctx, info, issue, opts); err != nil {
 			return LandResult{}, err
 		}
-		if kept, ok := keptLanding(ctx, info.Path, opts.HeadSHA, baseRef); ok && (!opts.SecurityAuditRequired || kept.SecurityAudit != nil) {
+		if kept, ok := keptLanding(ctx, info.Path, opts.HeadSHA, base); ok && (!opts.SecurityAuditRequired || kept.SecurityAudit != nil) {
 			return kept, nil
 		}
 		head, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
@@ -119,7 +136,10 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 			return delivered, RecordLanding(ctx, info, opts.HeadSHA, delivered)
 		}
 		if rejectedPush == nil {
-			_, err = runGitAt(ctx, info.Path, "worktree", "add", "--detach", staging, base)
+			err = h.withSourceOperation(ctx, func() error {
+				_, err := runGitAt(ctx, info.Path, "worktree", "add", "--detach", staging, base)
+				return err
+			})
 		} else {
 			_, err = runGitAt(ctx, staging, "reset", "--hard", base)
 		}
@@ -206,7 +226,12 @@ func (h *Host) integrateNativeChange(ctx context.Context, info model.Info, issue
 		}
 	}
 	if err == nil && opts.SecurityAuditRequired {
-		result.SecurityAudit, err = h.auditIntegratedLanding(ctx, staging, base, merged, opts)
+		if reused, digest, ok := h.reusableSecurityAudit(ctx, staging, base, merged, result, opts); ok {
+			result.SecurityAudit = reused
+			result.DiffDigest = digest
+		} else {
+			result.SecurityAudit, err = h.auditIntegratedLanding(ctx, staging, base, merged, opts)
+		}
 	}
 	if err == nil {
 		result.MergeSHA = merged
@@ -286,20 +311,62 @@ func (h *Host) auditDeliveredLanding(ctx context.Context, info model.Info, base,
 		return nil, errors.New("landing security audit requires the reviewed source base")
 	}
 	path := filepath.Join(h.Root, "landing-audit-"+info.Key)
-	if err := h.RemoveLandingWorktree(ctx, h.SourceRoot, path); err != nil {
-		return nil, err
-	}
-	if _, err := runGitAt(ctx, info.Path, "worktree", "add", "--detach", path, head); err != nil {
+	if err := h.withSourceOperation(ctx, func() error {
+		if err := h.RemoveLandingWorktree(ctx, h.SourceRoot, path); err != nil {
+			return err
+		}
+		_, err := runGitAt(ctx, info.Path, "worktree", "add", "--detach", path, head)
+		return err
+	}); err != nil {
 		return nil, err
 	}
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		if err := h.RemoveLandingWorktree(cleanup, h.SourceRoot, path); err != nil {
+		if err := h.withSourceOperation(cleanup, func() error {
+			return h.RemoveLandingWorktree(cleanup, h.SourceRoot, path)
+		}); err != nil {
 			h.Logger.Warn("landing audit worktree left behind", "path", path, "error", err)
 		}
 	}()
 	return h.auditIntegratedLanding(ctx, path, base, head, opts)
+}
+
+func (h *Host) reusableSecurityAudit(ctx context.Context, path, base, merged string, result LandResult, opts LandOptions) (*tracker.SecurityAuditReview, string, bool) {
+	if opts.ApprovedSecurityAudit == nil || (result.Rebased && result.Path != "rebase_push") {
+		return nil, "", false
+	}
+	approved := *opts.ApprovedSecurityAudit
+	if approved.Landing || approved.Verdict != "pass" || approved.DiffDigest == "" {
+		return nil, "", false
+	}
+	if opts.SourceBaseSHA == "" || approved.Run.BaseSHA != opts.SourceBaseSHA || approved.Run.HeadSHA != opts.HeadSHA {
+		return nil, "", false
+	}
+	if _, err := runGitAt(ctx, path, "diff", "--quiet", merged, "--"); err != nil {
+		return nil, "", false
+	}
+	raw, err := runGitAt(ctx, path, "diff", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", base, merged, "--")
+	if err != nil {
+		return nil, "", false
+	}
+	digest := tracker.ChangeSourceDigest([]byte(raw))
+	if digest != approved.DiffDigest {
+		return nil, "", false
+	}
+	run := approved.Run
+	securityaudit.NormalizeAttribution(&run)
+	evaluation := securityaudit.Evaluate(run, nil, securityaudit.Key{
+		ProjectID:  run.ProjectID,
+		Repository: opts.Repository,
+		PRNumber:   run.PRNumber,
+		BaseSHA:    opts.SourceBaseSHA,
+		HeadSHA:    opts.HeadSHA,
+	}, "", []string{"none"})
+	if !evaluation.Allowed {
+		return nil, "", false
+	}
+	return &approved, digest, true
 }
 
 func (h *Host) auditIntegratedLanding(ctx context.Context, path, base, head string, opts LandOptions) (*tracker.SecurityAuditReview, error) {
