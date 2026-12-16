@@ -87,13 +87,14 @@ func testHealthMaintainerWithSlack(h *hubfixture.Hub, processSlack func(context.
 type countingDetails struct {
 	mu       sync.Mutex
 	data     map[string][]byte
+	corrupt  map[string]bool
 	uploads  int
 	keyReads map[string]int
 	fail     bool
 }
 
 func newCountingDetails() *countingDetails {
-	return &countingDetails{data: map[string][]byte{}, keyReads: map[string]int{}}
+	return &countingDetails{data: map[string][]byte{}, corrupt: map[string]bool{}, keyReads: map[string]int{}}
 }
 
 func (d *countingDetails) StoreDetail(_ context.Context, organization string, data []byte) (attachment.ArchiveReference, error) {
@@ -121,6 +122,9 @@ func (d *countingDetails) ReadDetail(_ context.Context, organization string, ref
 		return nil, errors.New("detail store unavailable")
 	}
 	d.keyReads[ref.Key]++
+	if d.corrupt[ref.Key] {
+		return nil, artifact.ErrIntegrity
+	}
 	data, ok := d.data[ref.Key]
 	if !ok {
 		return nil, artifact.ErrMissing

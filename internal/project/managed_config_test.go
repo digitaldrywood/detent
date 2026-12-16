@@ -492,6 +492,15 @@ func TestHubConfigurationOwnsRuntimePolicy(t *testing.T) {
 			if !result.Applied || result.Constraint != "" || !p.Running() {
 				t.Fatalf("Hub application=%+v running=%v", result, p.Running())
 			}
+			if result.Diagnostics == nil || result.Diagnostics.Source != "runner_runtime_and_durable_attempt_owners" || result.Diagnostics.ObservedAt.IsZero() {
+				t.Fatalf("Hub application omitted fresh project diagnostics: %+v", result.Diagnostics)
+			}
+			if reason := result.Diagnostics.Unavailable["runtime"]; reason != "" {
+				t.Fatalf("running project reported runtime unavailable %q", reason)
+			}
+			if err := result.Diagnostics.Validate(); err != nil {
+				t.Fatalf("Hub application diagnostics failed validation: %v", err)
+			}
 			orch := p.Orchestrator()
 			checked := len(scheduling.checkedSince(0))
 			reload := func() {

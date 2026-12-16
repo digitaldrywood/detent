@@ -221,7 +221,7 @@ func PublishEvaluationScope(ctx context.Context, deps EvaluationDeps, organizati
 		return hubapi.NativeWorkItemStorageUnavailable()
 	}
 	if scope.Fingerprints != nil {
-		if err := hubmaintenance.RequireAllowance(ctx, string(organization), hubmaintenance.ByteLimit); err != nil {
+		if err := hubmaintenance.RequireAllowance(ctx, string(organization), MaintenanceBytes); err != nil {
 			return err
 		}
 		details = hubmaintenance.LimitDetails(details)

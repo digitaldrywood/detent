@@ -466,6 +466,14 @@ func (m *Manager) ApplyHubConfiguration(ctx context.Context, id string, desired 
 	view.Saved = false
 	view.ObservedAt = time.Now().UTC()
 	var p *Project
+	attachDiagnostics := func(state orchestrator.State, running bool) {
+		view.Diagnostics = state.ProjectDiagnostics(nil, view.ObservedAt)
+		delete(view.Diagnostics.Counts, "durable_active")
+		view.Diagnostics.Unavailable["durable_active"] = "not_reported_by_local_owner"
+		if !running {
+			view.Diagnostics.Unavailable["runtime"] = "stopped"
+		}
+	}
 	fail := func(message string) runnerauth.ProjectConfiguration {
 		view.Constraint = message
 		if p != nil {
@@ -480,7 +488,10 @@ func (m *Manager) ApplyHubConfiguration(ctx context.Context, id string, desired 
 				if state, err := orch.State(ctx); err == nil {
 					view.Draining = state.Draining
 					view.UnsettledAttempts = state.UnsettledWork()
+					attachDiagnostics(state, true)
 				}
+			} else {
+				attachDiagnostics(orchestrator.State{}, false)
 			}
 		}
 		return view
@@ -590,14 +601,19 @@ func (m *Manager) ApplyHubConfiguration(ctx context.Context, id string, desired 
 	view.AllowLocalBinding = p.Workflow().Config.Worker.EffectiveAllowLocalBinding()
 	view.Pending = false
 	view.ObservedAt = time.Now().UTC()
+	var diagnosticState orchestrator.State
+	running := false
 	if orch := p.Orchestrator(); orch != nil && p.Running() {
 		current, err := orch.State(ctx)
 		if err != nil {
 			return fail("The applied runtime state could not be observed.")
 		}
+		diagnosticState = current
+		running = true
 		view.Draining = current.Draining
 		view.UnsettledAttempts = current.UnsettledWork()
 	}
+	attachDiagnostics(diagnosticState, running)
 	view.Applied = view.Paused == desired.Paused && view.Draining == desired.Draining && view.AllowLocalBinding == desired.AllowLocalBinding
 	view.Saved = view.Applied
 	if !view.Applied {

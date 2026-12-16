@@ -1471,3 +1471,129 @@ func TestHealthDetectorRecordsTickAndResolvesTerminalWorkItemFindings(t *testing
 		t.Fatalf("last_tick_at = %v, want %v", page.LastTickAt, clock.Now())
 	}
 }
+
+func TestHealthDetectorResilienceMultiTenantAndStaleAlert(t *testing.T) {
+	t.Parallel()
+	clock := hubtest.NewClock(time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC))
+	details := newCountingDetails()
+	h := hubfixture.Open(t, hubfixture.Config{RunDetails: details, Clock: clock.Now})
+	primary := hubfixture.NewNative(t, h, hubfixture.Primary, "Example Primary")
+	secondary := hubfixture.NewNative(t, h, hubfixture.Secondary, "Example Secondary")
+
+	// Seed a corrupt immutable attempt event on primary to verify checksum_mismatch does not wedge LastTickAt.
+	issue := primary.Create(t, "Example corrupt object attempt")
+	var item corestore.WorkItem
+	var lease leasestore.Lease
+	if err := h.Repository.WriteTenant(t.Context(), hubfixture.Primary, corestore.Serving, func(writer tenantstore.Writer) error {
+		var err error
+		item, err = writer.WorkItem(t.Context(), primary.Project.ID, issue.WorkItemID)
+		if err != nil {
+			return err
+		}
+		if err := writer.RegisterMachine(t.Context(), leasestore.Machine{OrganizationID: hubfixture.Primary, ID: "corrupt_machine", Hostname: "example", Capacity: 1, Version: "example"}); err != nil {
+			return err
+		}
+		lease, err = writer.Claim(t.Context(), leasestore.Claim{IssueID: item.ID, ExpectedRevision: item.Revision, MachineID: "corrupt_machine", SessionID: "corrupt_session", LeaseID: "corrupt_lease", TTL: time.Hour})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(tracker.CollaborationEvent{
+		ID:                "corrupt_run_started",
+		OrganizationID:    hubfixture.Primary,
+		ProjectID:         primary.Project.ID,
+		AggregateID:       issue.WorkItemID,
+		AggregateSequence: item.EventSequence + 1,
+		Type:              "run.started",
+		SchemaVersion:     1,
+		Actor:             tracker.Actor{Kind: "runner", PrincipalID: "corrupt_machine"},
+		RecordedAt:        clock.Now(),
+		Data: tracker.CollaborationData{
+			Revision: issue.Revision,
+			Run: &tracker.NativeRunData{
+				AttemptID:    "corrupt_attempt",
+				RunID:        "corrupt_run",
+				LeaseID:      tracker.LeaseID(lease.LeaseID),
+				FencingToken: tracker.FencingToken(lease.FencingToken),
+				MachineID:    "corrupt_machine",
+				SessionID:    lease.SessionID,
+				PolicyID:     hubfixture.Policy().ID,
+				Sequence:     1,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	event, err := eventstore.NewContent(details).PrepareEvent(t.Context(), hubfixture.Primary, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reference := eventstore.Reference(event.PayloadObjectKey, event.PayloadSHA256, event.PayloadBytes, event.PayloadContentBytes)
+	if err := h.Repository.WriteTenant(t.Context(), hubfixture.Primary, corestore.Serving, func(writer tenantstore.Writer) error {
+		if _, err := writer.RecordAttempt(t.Context(), leasestore.AttemptEvent{ID: "corrupt_attempt", Fence: leasestore.Fence{LeaseID: lease.LeaseID, FencingToken: lease.FencingToken}, RunID: "corrupt_run", Sequence: 1, Status: "running", StartedAt: clock.Now(), PayloadObjectKey: reference.Key, PayloadReference: reference}); err != nil {
+			return err
+		}
+		_, err := writer.AppendEvent(t.Context(), event)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	details.mu.Lock()
+	details.corrupt[event.PayloadObjectKey] = true
+	details.mu.Unlock()
+
+	feature := h.Service.HealthPageMaintenanceFeature()
+	if feature.Bytes >= hubmaintenance.ByteLimit {
+		t.Fatalf("health-pages byte budget %d monopolizes entire tick envelope (%d)", feature.Bytes, hubmaintenance.ByteLimit)
+	}
+	registry := maintenanceTenantRegistry{
+		{Organization: string(hubfixture.Primary), Generation: 1},
+		{Organization: string(hubfixture.Secondary), Generation: 1},
+	}
+	scheduler, err := hubmaintenance.New(registry, []hubmaintenance.Feature{feature})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 6 {
+		if err := scheduler.Tick(t.Context()); err != nil {
+			t.Fatalf("health scheduler tick failed on corrupt object: %v", err)
+		}
+	}
+	for _, fixture := range []hubfixture.Native{primary, secondary} {
+		page := readHealthFindingsHTTP(t, h.Handler(), fixture.Base, "open")
+		if page.LastTickAt == nil || !page.LastTickAt.Equal(clock.Now()) {
+			t.Fatalf("org %s last_tick_at = %v, want %v", fixture.Organization(), page.LastTickAt, clock.Now())
+		}
+		if slices.ContainsFunc(page.Items, func(f healthsignals.Finding) bool { return f.Signal == "health_detector_stale" }) {
+			t.Fatalf("fresh detector reported stale finding: %+v", page.Items)
+		}
+	}
+
+	// Advance past stale threshold without ticking and verify health_detector_stale is surfaced.
+	clock.Advance(healthsignals.DetectorStaleWindow + time.Minute)
+	for _, fixture := range []hubfixture.Native{primary, secondary} {
+		stalePage := readHealthFindingsHTTP(t, h.Handler(), fixture.Base, "open")
+		if !slices.ContainsFunc(stalePage.Items, func(f healthsignals.Finding) bool {
+			return f.Signal == "health_detector_stale" && f.Subject.Kind == "project" && f.Subject.ID == string(fixture.Project.ID)
+		}) {
+			t.Fatalf("stale detector did not surface health_detector_stale for %s: %+v", fixture.Organization(), stalePage.Items)
+		}
+	}
+
+	// Tick again and verify health_detector_stale clears.
+	for range 6 {
+		if err := scheduler.Tick(t.Context()); err != nil {
+			t.Fatalf("recovery health scheduler tick failed: %v", err)
+		}
+	}
+	for _, fixture := range []hubfixture.Native{primary, secondary} {
+		recoveredPage := readHealthFindingsHTTP(t, h.Handler(), fixture.Base, "open")
+		if recoveredPage.LastTickAt == nil || !recoveredPage.LastTickAt.Equal(clock.Now()) {
+			t.Fatalf("recovered org %s last_tick_at = %v, want %v", fixture.Organization(), recoveredPage.LastTickAt, clock.Now())
+		}
+		if slices.ContainsFunc(recoveredPage.Items, func(f healthsignals.Finding) bool { return f.Signal == "health_detector_stale" }) {
+			t.Fatalf("recovered detector still reported stale finding: %+v", recoveredPage.Items)
+		}
+	}
+}

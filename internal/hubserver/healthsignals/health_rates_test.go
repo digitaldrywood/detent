@@ -413,6 +413,112 @@ func TestHealthRateBoundaries(t *testing.T) {
 			t.Fatalf("nineteen samples not silent: %+v", gaps)
 		}
 	})
+	t.Run("repeated failures without success raise finding when baseline unavailable", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name     string
+			attempts []RateAttempt
+			want     bool
+		}{
+			{
+				name: "mixed failed and cancelled in 6h with zero successes",
+				attempts: []RateAttempt{
+					{ID: "a1", Item: "item-1", Status: "failed", Signature: "err-a", At: now.Add(-5 * time.Hour), Cost: 1},
+					{ID: "a2", Item: "item-2", Status: "cancelled", At: now.Add(-4 * time.Hour)},
+					{ID: "a3", Item: "item-3", Status: "failed", Signature: "err-b", At: now.Add(-3 * time.Hour), Cost: 2},
+					{ID: "a4", Item: "item-4", Status: "cancelled", At: now.Add(-2 * time.Hour)},
+					{ID: "a5", Item: "item-5", Status: "failed", Signature: "err-c", At: now.Add(-1 * time.Hour), Cost: 1},
+				},
+				want: true,
+			},
+			{
+				name: "twelve failures across 14h with zero successes",
+				attempts: func() []RateAttempt {
+					out := make([]RateAttempt, 0, 13)
+					ages := []time.Duration{
+						2 * time.Hour, 4 * time.Hour, 5 * time.Hour,
+						7 * time.Hour, 8 * time.Hour, 9 * time.Hour, 10 * time.Hour, 11 * time.Hour,
+						12 * time.Hour, 13 * time.Hour, 14 * time.Hour, 15 * time.Hour, 16 * time.Hour,
+					}
+					for i, age := range ages {
+						status := "failed"
+						if i%3 == 0 {
+							status = "cancelled"
+						}
+						out = append(out, RateAttempt{
+							ID:        fmt.Sprintf("burn-%d", i),
+							Item:      fmt.Sprintf("item-%d", i%4),
+							Status:    status,
+							Signature: fmt.Sprintf("sig-%d", i),
+							At:        now.Add(-age),
+						})
+					}
+					return out
+				}(),
+				want: true,
+			},
+			{
+				name: "single success clears zero-success project retry storm",
+				attempts: []RateAttempt{
+					{ID: "a1", Item: "item-1", Status: "failed", Signature: "err-a", At: now.Add(-5 * time.Hour)},
+					{ID: "a2", Item: "item-2", Status: "cancelled", At: now.Add(-4 * time.Hour)},
+					{ID: "a3", Item: "item-3", Status: "failed", Signature: "err-b", At: now.Add(-3 * time.Hour)},
+					{ID: "a4", Item: "item-4", Status: "cancelled", At: now.Add(-2 * time.Hour)},
+					{ID: "a5", Item: "item-5", Status: "failed", Signature: "err-c", At: now.Add(-1 * time.Hour)},
+					{ID: "ok", Item: "item-6", Status: "succeeded", At: now.Add(-30 * time.Minute)},
+				},
+				want: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				p := RateProject{ID: "project", Attempts: tc.attempts}
+				if gaps := BaselineGaps(p, BuildRateBaseline(now, p)); len(gaps) == 0 {
+					t.Fatal("expected baseline_unavailable gaps")
+				}
+				findings := EvaluateRates(now, []RateProject{p})
+				var matched *Finding
+				for i := range findings {
+					if findings[i].Signal == "retry_storm" && findings[i].Subject.Kind == "project" && findings[i].Subject.ID == "project" {
+						matched = &findings[i]
+						break
+					}
+				}
+				if (matched != nil) != tc.want {
+					t.Fatalf("project retry_storm active=%v want %v (findings=%+v)", matched != nil, tc.want, findings)
+				}
+				if matched != nil && matched.Evidence.Reason != healthAbsoluteFloor {
+					t.Fatalf("expected reason %q, got %+v", healthAbsoluteFloor, matched.Evidence)
+				}
+				if tc.name == "twelve failures across 14h with zero successes" && (matched == nil || matched.Evidence.Counts["failures_24h"] != 13) {
+					t.Fatalf("expected 24h failure count 13, got %+v", matched)
+				}
+			})
+		}
+	})
+	t.Run("detector stale finding boundaries", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name string
+			age  time.Duration
+			want bool
+		}{
+			{"fresh tick", 5 * time.Minute, false},
+			{"exact threshold", DetectorStaleWindow, false},
+			{"past threshold", DetectorStaleWindow + time.Second, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				finding, active := DetectorStaleFinding(now, "project", now.Add(-tc.age))
+				if active != tc.want {
+					t.Fatalf("active=%v want %v", active, tc.want)
+				}
+				if active && (finding.Signal != "health_detector_stale" || finding.Subject.ID != "project" || finding.ID == "") {
+					t.Fatalf("unexpected stale finding: %+v", finding)
+				}
+			})
+		}
+	})
 	t.Run("shared runner preserves every project queue", func(t *testing.T) {
 		projects := []RateProject{}
 		for _, id := range []string{"first", "second"} {

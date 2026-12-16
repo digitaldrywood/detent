@@ -29,6 +29,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/boardops"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/healthsignals"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
@@ -1014,7 +1015,7 @@ func HostedMaintenanceSchedule(step func(context.Context, hubmaintenance.Tenant,
 		{name: "work-item-pages", bytes: hubmaintenance.ByteLimit},
 		{name: "integration-pages", bytes: integrationPageMaintenanceBytes},
 		{name: "onboarding-pages", bytes: integrationPageMaintenanceBytes},
-		{name: "health-pages", bytes: hubmaintenance.ByteLimit},
+		{name: "health-pages", bytes: healthsignals.MaintenanceBytes},
 		{name: "runner-lifecycle", bytes: 1 << 20},
 		{name: "project-pages", bytes: hubmaintenance.ByteLimit},
 		{name: "usage", bytes: hubmaintenance.ByteLimit},
