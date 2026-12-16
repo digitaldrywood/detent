@@ -87,7 +87,7 @@ func newDeferredWebhookObjectKey() (string, error) {
 	return deferredWebhookObjectPrefix + hex.EncodeToString(raw[:]) + ".json", nil
 }
 
-func (s platformDeferredWebhookStore) RecordDeferred(ctx context.Context, delivery webhooks.DeferredDelivery, deliveredOrgIDs []string) (int64, error) {
+func (s platformDeferredWebhookStore) RecordDeferred(ctx context.Context, delivery webhooks.DeferredDelivery, deliveredOrgIDs []string, ensureUnresolved []webhooks.UnresolvedEnsure) (int64, error) {
 	objectKey, err := newDeferredWebhookObjectKey()
 	if err != nil {
 		return 0, err
@@ -97,6 +97,14 @@ func (s platformDeferredWebhookStore) RecordDeferred(ctx context.Context, delive
 	if err := s.blobs.Put(ctx, objectKey, bytes.NewReader(delivery.Payload), int64(len(delivery.Payload)), "application/json", digest); err != nil {
 		return 0, fmt.Errorf("store deferred webhook payload: %w", err)
 	}
+	ensured := make([]platformstore.GitHubWebhookUnresolvedEnsure, 0, len(ensureUnresolved))
+	for _, item := range ensureUnresolved {
+		ensured = append(ensured, platformstore.GitHubWebhookUnresolvedEnsure{
+			OrganizationID: item.OrganizationID,
+			HasSinceSeq:    item.HasSinceSeq,
+			SinceSeq:       item.SinceSeq,
+		})
+	}
 	seq, err := s.repo.RecordGitHubWebhookDeferredDelivery(ctx, platformstore.GitHubWebhookDeferredDelivery{
 		DeliveryID:       delivery.DeliveryID,
 		Repository:       delivery.Repository,
@@ -105,7 +113,7 @@ func (s platformDeferredWebhookStore) RecordDeferred(ctx context.Context, delive
 		PayloadSHA256:    digest,
 		PayloadBytes:     int64(len(delivery.Payload)),
 		ReceivedAt:       delivery.ReceivedAt,
-	}, deliveredOrgIDs)
+	}, deliveredOrgIDs, ensured)
 	if err != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deferredObjectCleanupTimeout)
 		if delErr := s.blobs.Delete(cleanupCtx, objectKey); delErr != nil && s.logger != nil {

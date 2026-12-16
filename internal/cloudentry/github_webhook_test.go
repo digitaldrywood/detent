@@ -1359,7 +1359,7 @@ func (stubDeferredWebhookStore) MarkUnresolved(_ context.Context, orgID string, 
 }
 func (stubDeferredWebhookStore) DeleteUnresolved(context.Context, string) error { return nil }
 func (stubDeferredWebhookStore) MaxDeferredSeq(context.Context) (int64, error)  { return 0, nil }
-func (stubDeferredWebhookStore) RecordDeferred(context.Context, webhooks.DeferredDelivery, []string) (int64, error) {
+func (stubDeferredWebhookStore) RecordDeferred(context.Context, webhooks.DeferredDelivery, []string, []webhooks.UnresolvedEnsure) (int64, error) {
 	return 0, nil
 }
 func (stubDeferredWebhookStore) ListDeferredForOrg(context.Context, string, int64, int64, []string, int) ([]webhooks.DeferredDelivery, error) {

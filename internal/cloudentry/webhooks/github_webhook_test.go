@@ -1169,6 +1169,20 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 		}
 		svc.PruneDeferred(t.Context())
 
+		testenv.WaitUntil(t, t.Context(), func() error {
+			svc.githubRoutes.mu.Lock()
+			pending := svc.githubRoutes.unresolvedPending["org_alpha"]
+			waiters := 0
+			if pending != nil {
+				waiters = pending.waiters
+			}
+			svc.githubRoutes.mu.Unlock()
+			if waiters < 8 {
+				return fmt.Errorf("waiting for 8 coalesced MarkUnresolved callers, have %d", waiters)
+			}
+			return nil
+		})
+
 		releaseOnce.Do(func() { close(releaseMark) })
 		<-markDone
 		extraMarks.Wait()
@@ -1207,8 +1221,8 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 		if resp := send("example-org/unknown", "unknown-after-mark-failure"); resp.Code != http.StatusServiceUnavailable {
 			t.Fatalf("unknown webhook after failed MarkUnresolved status=%d, want 503", resp.Code)
 		}
-		if resp := send("example-org/beta", "beta-during-mark-failure"); resp.Code != http.StatusAccepted {
-			t.Fatalf("healthy beta exclusive webhook after failed MarkUnresolved status=%d body=%s, want 202", resp.Code, resp.Body.String())
+		if resp := send("example-org/beta", "beta-during-mark-failure"); resp.Code != http.StatusServiceUnavailable {
+			t.Fatalf("webhook while marker persistence fails status=%d body=%s, want 503", resp.Code, resp.Body.String())
 		}
 
 		// Once DB recovers, healthy beta deliveries persist alpha's unresolved marker without waiting for alpha to refresh.
@@ -1229,6 +1243,128 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 		alphaFail.Store(false)
 		if err := svc.Refresh(t.Context(), alpha); err != nil {
 			t.Fatalf("Refresh(alpha recovery) error = %v", err)
+		}
+	})
+
+	t.Run("restart before paused MarkUnresolved commits still replays accepted shared delivery", func(t *testing.T) {
+		secret := []byte("example-webhook-secret")
+		store := newMemoryDeferredStore()
+		var deliveredMu sync.Mutex
+		deliveredByOrg := map[string][]string{}
+
+		transport := func(organization tenant.Organization) (http.RoundTripper, error) {
+			return roundTripper(func(request *http.Request) (*http.Response, error) {
+				status, raw := http.StatusOK, `["example-org/beta","example-org/shared"]`
+				switch request.URL.Path {
+				case "/internal/v1/github/repositories":
+					if organization.ID == "org_alpha" {
+						raw = `["example-org/alpha","example-org/shared"]`
+					}
+				case "/internal/v1/github/webhook":
+					deliveryID := request.URL.Query().Get("delivery_id")
+					deliveredMu.Lock()
+					deliveredByOrg[organization.ID] = append(deliveredByOrg[organization.ID], deliveryID)
+					deliveredMu.Unlock()
+					status, raw = http.StatusAccepted, `{"duplicate":false}`
+				default:
+					return nil, errors.New("unexpected tenant request")
+				}
+				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(raw)), Request: request}, nil
+			}), nil
+		}
+
+		caller := tenantcall.New(tenantcall.Deps{Issuer: "entry", SigningKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), Now: time.Now, Transport: transport})
+		newSvc := func() *Service {
+			return New(Deps{
+				Secret:               secret,
+				Logger:               slog.New(slog.DiscardHandler),
+				DeferredStore:        store,
+				OrganizationNotFound: errors.New("organization is not registered"),
+				ServiceCall:          caller.ServiceCall,
+				Claims:               caller.Claims,
+				SignedCall:           caller.SignedCall,
+				ReadyOrganization: func(_ context.Context, id string) (tenant.Organization, error) {
+					return tenant.Organization{ID: id, State: "ready", Generation: 1}, nil
+				},
+			})
+		}
+
+		svc := newSvc()
+		entry := echo.New()
+		entry.POST("/api/v1/webhooks/github", svc.Webhook)
+
+		alpha := tenant.Organization{ID: "org_alpha", State: "ready", Generation: 1}
+		beta := tenant.Organization{ID: "org_beta", State: "ready", Generation: 1}
+		if err := svc.Refresh(t.Context(), beta); err != nil {
+			t.Fatalf("Refresh(beta) error = %v", err)
+		}
+
+		markEntered := make(chan struct{})
+		abortMark := make(chan struct{})
+		var enteredOnce sync.Once
+		var abortOnce sync.Once
+		t.Cleanup(func() { abortOnce.Do(func() { close(abortMark) }) })
+
+		store.mu.Lock()
+		store.onMarkUnresolved = func(ctx context.Context, orgID string) error {
+			if orgID == "org_alpha" {
+				enteredOnce.Do(func() { close(markEntered) })
+				select {
+				case <-abortMark:
+					return errors.New("process exited before MarkUnresolved committed")
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		}
+		store.mu.Unlock()
+
+		markDone := make(chan struct{})
+		go func() {
+			defer close(markDone)
+			svc.MarkUnresolved(t.Context(), "org_alpha")
+		}()
+
+		<-markEntered
+
+		payload := `{"repository":{"full_name":"example-org/shared"}}`
+		mac := hmac.New(sha256.New, secret)
+		_, _ = mac.Write([]byte(payload))
+		request := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/github", strings.NewReader(payload)).WithContext(t.Context())
+		request.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		request.Header.Set("X-GitHub-Delivery", "shared-before-mark-commit-restart")
+		request.Header.Set("X-GitHub-Event", "issues")
+		response := httptest.NewRecorder()
+		entry.ServeHTTP(response, request)
+		if response.Code != http.StatusAccepted {
+			t.Fatalf("shared webhook while MarkUnresolved paused status=%d body=%s, want 202", response.Code, response.Body.String())
+		}
+
+		abortOnce.Do(func() { close(abortMark) })
+		<-markDone
+		store.mu.Lock()
+		store.onMarkUnresolved = nil
+		store.mu.Unlock()
+
+		restarted := newSvc()
+		if err := restarted.LoadUnresolved(t.Context()); err != nil {
+			t.Fatalf("restarted.LoadUnresolved() error = %v", err)
+		}
+		restarted.PruneDeferred(t.Context())
+		if err := restarted.Refresh(t.Context(), alpha); err != nil {
+			t.Fatalf("restarted.Refresh(alpha) error = %v", err)
+		}
+
+		deliveredMu.Lock()
+		gotAlpha := slices.Clone(deliveredByOrg["org_alpha"])
+		gotBeta := slices.Clone(deliveredByOrg["org_beta"])
+		deliveredMu.Unlock()
+		if !slices.Equal(gotAlpha, []string{"shared-before-mark-commit-restart"}) {
+			t.Fatalf("alpha deliveries after restart = %v, want [shared-before-mark-commit-restart]", gotAlpha)
+		}
+		if !slices.Equal(gotBeta, []string{"shared-before-mark-commit-restart"}) {
+			t.Fatalf("beta deliveries = %v, want [shared-before-mark-commit-restart]", gotBeta)
 		}
 	})
 

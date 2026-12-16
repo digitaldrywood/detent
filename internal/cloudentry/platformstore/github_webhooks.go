@@ -19,6 +19,12 @@ type GitHubWebhookUnresolvedOrg struct {
 	EventSeq       int64
 }
 
+type GitHubWebhookUnresolvedEnsure struct {
+	OrganizationID string
+	HasSinceSeq    bool
+	SinceSeq       int64
+}
+
 type GitHubWebhookDeferredDelivery struct {
 	Seq              int64
 	DeliveryID       string
@@ -116,7 +122,7 @@ func (r *Repository) MaxGitHubWebhookDeferredSeq(ctx context.Context) (int64, er
 	return maxSeq, err
 }
 
-func (r *Repository) RecordGitHubWebhookDeferredDelivery(ctx context.Context, delivery GitHubWebhookDeferredDelivery, deliveredOrgIDs []string) (int64, error) {
+func (r *Repository) RecordGitHubWebhookDeferredDelivery(ctx context.Context, delivery GitHubWebhookDeferredDelivery, deliveredOrgIDs []string, ensureUnresolved []GitHubWebhookUnresolvedEnsure) (int64, error) {
 	if strings.TrimSpace(delivery.DeliveryID) == "" ||
 		strings.TrimSpace(delivery.Path) == "" ||
 		strings.TrimSpace(delivery.PayloadObjectKey) == "" ||
@@ -128,6 +134,35 @@ func (r *Repository) RecordGitHubWebhookDeferredDelivery(ctx context.Context, de
 	if receivedAt.IsZero() {
 		receivedAt = r.now()
 	}
+	ensured := make([]GitHubWebhookUnresolvedEnsure, 0, len(ensureUnresolved))
+	for _, item := range ensureUnresolved {
+		item.OrganizationID = strings.TrimSpace(item.OrganizationID)
+		if item.OrganizationID == "" {
+			continue
+		}
+		if item.HasSinceSeq && item.SinceSeq < 0 {
+			return 0, ErrInvalid
+		}
+		ensured = append(ensured, item)
+	}
+	slices.SortFunc(ensured, func(a, b GitHubWebhookUnresolvedEnsure) int {
+		if a.OrganizationID != b.OrganizationID {
+			return strings.Compare(a.OrganizationID, b.OrganizationID)
+		}
+		if a.HasSinceSeq != b.HasSinceSeq {
+			if a.HasSinceSeq {
+				return -1
+			}
+			return 1
+		}
+		if a.SinceSeq < b.SinceSeq {
+			return -1
+		}
+		if a.SinceSeq > b.SinceSeq {
+			return 1
+		}
+		return 0
+	})
 	var seq int64
 	err := r.transaction(ctx, corestore.Serving, func(tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, `
@@ -155,6 +190,32 @@ RETURNING seq`,
 			}
 			seen[orgID] = struct{}{}
 			if _, err := tx.Exec(ctx, `INSERT INTO platform.github_webhook_deferred_delivered(delivery_seq, organization_id) VALUES($1, $2) ON CONFLICT DO NOTHING`, seq, orgID); err != nil {
+				return err
+			}
+		}
+		seenEnsured := make(map[string]struct{}, len(ensured))
+		updatedAt := r.now().UTC()
+		for _, item := range ensured {
+			if _, ok := seenEnsured[item.OrganizationID]; ok {
+				continue
+			}
+			seenEnsured[item.OrganizationID] = struct{}{}
+			sinceSeq := seq - 1
+			if item.HasSinceSeq && item.SinceSeq < sinceSeq {
+				sinceSeq = item.SinceSeq
+			}
+			if _, err := tx.Exec(ctx, `
+INSERT INTO platform.github_webhook_unresolved_orgs(organization_id, since_seq, event_seq, updated_at)
+VALUES(
+	$1,
+	$2,
+	nextval('platform.github_webhook_event_seq'),
+	$3
+)
+ON CONFLICT(organization_id) DO UPDATE
+SET since_seq = LEAST(platform.github_webhook_unresolved_orgs.since_seq, excluded.since_seq),
+	event_seq = nextval('platform.github_webhook_event_seq'),
+	updated_at = excluded.updated_at`, item.OrganizationID, sinceSeq, updatedAt); err != nil {
 				return err
 			}
 		}

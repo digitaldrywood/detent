@@ -117,7 +117,7 @@ func (s *memoryDeferredStore) MaxDeferredSeq(ctx context.Context) (int64, error)
 	return s.deliveries[len(s.deliveries)-1].Seq, nil
 }
 
-func (s *memoryDeferredStore) RecordDeferred(ctx context.Context, delivery DeferredDelivery, deliveredOrgIDs []string) (int64, error) {
+func (s *memoryDeferredStore) RecordDeferred(ctx context.Context, delivery DeferredDelivery, deliveredOrgIDs []string, ensureUnresolved []UnresolvedEnsure) (int64, error) {
 	s.mu.Lock()
 	hook := s.onRecordDeferred
 	s.mu.Unlock()
@@ -131,6 +131,9 @@ func (s *memoryDeferredStore) RecordDeferred(ctx context.Context, delivery Defer
 	if s.recordErr != nil {
 		return 0, s.recordErr
 	}
+	if len(ensureUnresolved) > 0 && s.markErr != nil {
+		return 0, s.markErr
+	}
 	s.nextSeq++
 	delivery.Seq = s.nextSeq
 	delivery.Repository = strings.ToLower(strings.TrimSpace(delivery.Repository))
@@ -141,6 +144,24 @@ func (s *memoryDeferredStore) RecordDeferred(ctx context.Context, delivery Defer
 		done[id] = struct{}{}
 	}
 	s.delivered[delivery.Seq] = done
+	for _, ensure := range ensureUnresolved {
+		sinceSeq := delivery.Seq - 1
+		if ensure.HasSinceSeq && ensure.SinceSeq < sinceSeq {
+			sinceSeq = ensure.SinceSeq
+		}
+		s.eventSeq++
+		if existing, ok := s.unresolved[ensure.OrganizationID]; ok {
+			existing.SinceSeq = min(existing.SinceSeq, sinceSeq)
+			existing.EventSeq = s.eventSeq
+			s.unresolved[ensure.OrganizationID] = existing
+			continue
+		}
+		s.unresolved[ensure.OrganizationID] = UnresolvedOrg{
+			OrganizationID: ensure.OrganizationID,
+			SinceSeq:       sinceSeq,
+			EventSeq:       s.eventSeq,
+		}
+	}
 	return delivery.Seq, nil
 }
 

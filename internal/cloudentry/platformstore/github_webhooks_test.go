@@ -40,7 +40,7 @@ func TestGitHubWebhookDeferredDeliveriesLifecycle(t *testing.T) {
 		PayloadSHA256:    "1111111111111111111111111111111111111111111111111111111111111111",
 		PayloadBytes:     61,
 		ReceivedAt:       t0,
-	}, []string{"org_beta"})
+	}, []string{"org_beta"}, nil)
 	if err != nil {
 		t.Fatalf("RecordGitHubWebhookDeferredDelivery(1) error = %v", err)
 	}
@@ -61,9 +61,13 @@ func TestGitHubWebhookDeferredDeliveriesLifecycle(t *testing.T) {
 		PayloadSHA256:    "2222222222222222222222222222222222222222222222222222222222222222",
 		PayloadBytes:     61,
 		ReceivedAt:       t0.Add(time.Minute),
-	}, []string{"org_beta"})
+	}, []string{"org_beta"}, []GitHubWebhookUnresolvedEnsure{{OrganizationID: "org_gamma"}})
 	if err != nil {
 		t.Fatalf("RecordGitHubWebhookDeferredDelivery(2) error = %v", err)
+	}
+	gammaEnsured, foundGammaEnsured, err := r.GetGitHubWebhookUnresolvedOrg(ctx, "org_gamma")
+	if err != nil || !foundGammaEnsured || gammaEnsured.SinceSeq != seq1 {
+		t.Fatalf("GetGitHubWebhookUnresolvedOrg(gamma ensured) = %+v found=%v err=%v, want since_seq=%d", gammaEnsured, foundGammaEnsured, err, seq1)
 	}
 
 	unresolved, err := r.ListGitHubWebhookUnresolvedOrgs(ctx)

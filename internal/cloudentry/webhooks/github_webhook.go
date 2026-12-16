@@ -28,7 +28,7 @@ const (
 	deferredReplayPageSize       = 64
 	deferredPruneBatchSize       = 256
 	maxDeferredPruneBatches      = 16
-	maxInlineUnresolvedRetry     = 8
+	maxInlineUnresolvedEnsure    = 64
 	deferredStoreTimeout         = 5 * time.Second
 	deferredPruneInterval        = time.Minute
 )
@@ -48,13 +48,19 @@ type DeferredDelivery struct {
 	ReceivedAt time.Time
 }
 
+type UnresolvedEnsure struct {
+	OrganizationID string
+	HasSinceSeq    bool
+	SinceSeq       int64
+}
+
 type DeferredStore interface {
 	ListUnresolved(ctx context.Context) ([]UnresolvedOrg, error)
 	GetUnresolved(ctx context.Context, orgID string) (UnresolvedOrg, bool, error)
 	MarkUnresolved(ctx context.Context, orgID string, sinceSeq int64) (UnresolvedOrg, error)
 	DeleteUnresolved(ctx context.Context, orgID string) error
 	MaxDeferredSeq(ctx context.Context) (int64, error)
-	RecordDeferred(ctx context.Context, delivery DeferredDelivery, deliveredOrgIDs []string) (int64, error)
+	RecordDeferred(ctx context.Context, delivery DeferredDelivery, deliveredOrgIDs []string, ensureUnresolved []UnresolvedEnsure) (int64, error)
 	ListDeferredForOrg(ctx context.Context, orgID string, afterSeq, throughSeq int64, repositories []string, limit int) ([]DeferredDelivery, error)
 	MarkDeferredDelivered(ctx context.Context, deliverySeq int64, orgID string) error
 	CompleteUnresolved(ctx context.Context, orgID string, expectedEventSeq, advanceSinceSeq int64) (bool, error)
@@ -62,8 +68,9 @@ type DeferredStore interface {
 }
 
 type unresolvedMark struct {
-	done   chan struct{}
-	minSeq int64
+	done    chan struct{}
+	minSeq  int64
+	waiters int
 }
 
 type refreshBatch struct {
@@ -292,6 +299,7 @@ func (s *Service) MarkUnresolved(ctx context.Context, orgID string) {
 			routes.unresolvedDirty = make(map[string]bool)
 		}
 		routes.unresolvedDirty[orgID] = true
+		pending.waiters++
 		done := pending.done
 		routes.mu.Unlock()
 		select {
@@ -868,70 +876,66 @@ func (s *Service) Webhook(c echo.Context) error {
 		targetUnavailable ||
 		(len(ids) == 0 && (len(routes.unavailable) != 0 || len(routes.unresolved) != 0))
 	var deferredDone chan struct{}
-	type failedUnresolvedRetry struct {
-		orgID    string
-		sinceSeq int64
-	}
-	var failedRetries []failedUnresolvedRetry
+	var ensureUnresolved []UnresolvedEnsure
 	if !unavailable && len(ids) != 0 && len(routes.unresolved) != 0 {
 		if s.deps.DeferredStore == nil {
 			unavailable = true
 		} else {
-			if routes.activeDeferred == nil {
-				routes.activeDeferred = make(map[chan struct{}]struct{})
+			ensured := make(map[string]UnresolvedEnsure, len(routes.unresolvedPending)+len(routes.unresolvedFailed))
+			for orgID := range routes.unresolvedPending {
+				ensured[orgID] = UnresolvedEnsure{OrganizationID: orgID}
 			}
-			deferredDone = make(chan struct{})
-			routes.activeDeferred[deferredDone] = struct{}{}
 			for orgID, sinceSeq := range routes.unresolvedFailed {
-				if routes.unresolvedPending[orgID] != nil {
-					continue
+				ensured[orgID] = UnresolvedEnsure{
+					OrganizationID: orgID,
+					HasSinceSeq:    true,
+					SinceSeq:       sinceSeq,
 				}
-				failedRetries = append(failedRetries, failedUnresolvedRetry{orgID: orgID, sinceSeq: sinceSeq})
-				if len(failedRetries) >= maxInlineUnresolvedRetry {
-					break
+			}
+			if len(ensured) > maxInlineUnresolvedEnsure {
+				unavailable = true
+			} else {
+				ensureUnresolved = make([]UnresolvedEnsure, 0, len(ensured))
+				for _, item := range ensured {
+					ensureUnresolved = append(ensureUnresolved, item)
 				}
+				if routes.activeDeferred == nil {
+					routes.activeDeferred = make(map[chan struct{}]struct{})
+				}
+				deferredDone = make(chan struct{})
+				routes.activeDeferred[deferredDone] = struct{}{}
 			}
 		}
 	}
 	routes.mu.Unlock()
 
 	if deferredDone != nil {
-		for _, retry := range failedRetries {
-			markCtx, cancelMark := context.WithTimeout(context.WithoutCancel(request.Context()), deferredStoreTimeout)
-			_, markErr := s.deps.DeferredStore.MarkUnresolved(markCtx, retry.orgID, retry.sinceSeq)
-			cancelMark()
-			if markErr != nil {
-				if s.deps.Logger != nil {
-					s.deps.Logger.Warn("retry unresolved GitHub webhook organization", "organization", retry.orgID, "error", markErr)
-				}
-				continue
-			}
-			routes.mu.Lock()
-			if existing, ok := routes.unresolvedFailed[retry.orgID]; ok && existing >= retry.sinceSeq && routes.unresolvedPending[retry.orgID] == nil {
-				delete(routes.unresolvedFailed, retry.orgID)
-			}
-			stillUnresolved := routes.unresolved[retry.orgID]
-			routes.mu.Unlock()
-			if !stillUnresolved {
-				delCtx, cancelDel := context.WithTimeout(context.WithoutCancel(request.Context()), deferredStoreTimeout)
-				if delErr := s.deps.DeferredStore.DeleteUnresolved(delCtx, retry.orgID); delErr != nil && s.deps.Logger != nil {
-					s.deps.Logger.Warn("delete stale unresolved GitHub webhook organization", "organization", retry.orgID, "error", delErr)
-				}
-				cancelDel()
-			}
-		}
 		seq, recordErr := s.deps.DeferredStore.RecordDeferred(request.Context(), DeferredDelivery{
 			DeliveryID: deliveryID,
 			Repository: repository,
 			Path:       path,
 			Payload:    payload,
 			ReceivedAt: s.now(),
-		}, ids)
+		}, ids, ensureUnresolved)
 		routes.mu.Lock()
-		if recordErr == nil && seq > 0 {
-			for _, pending := range routes.unresolvedPending {
-				if pending.minSeq == 0 || seq < pending.minSeq {
-					pending.minSeq = seq
+		var staleUnresolved []string
+		if recordErr == nil {
+			if seq > 0 {
+				for _, pending := range routes.unresolvedPending {
+					if pending.minSeq == 0 || seq < pending.minSeq {
+						pending.minSeq = seq
+					}
+				}
+			}
+			for _, item := range ensureUnresolved {
+				if !routes.unresolved[item.OrganizationID] {
+					staleUnresolved = append(staleUnresolved, item.OrganizationID)
+					continue
+				}
+				if item.HasSinceSeq && routes.unresolvedPending[item.OrganizationID] == nil {
+					if existing, ok := routes.unresolvedFailed[item.OrganizationID]; ok && existing >= item.SinceSeq {
+						delete(routes.unresolvedFailed, item.OrganizationID)
+					}
 				}
 			}
 		}
@@ -946,6 +950,13 @@ func (s *Service) Webhook(c echo.Context) error {
 			}
 		}
 		routes.mu.Unlock()
+		for _, orgID := range staleUnresolved {
+			delCtx, cancelDel := context.WithTimeout(context.WithoutCancel(request.Context()), deferredStoreTimeout)
+			if delErr := s.deps.DeferredStore.DeleteUnresolved(delCtx, orgID); delErr != nil && s.deps.Logger != nil {
+				s.deps.Logger.Warn("delete stale unresolved GitHub webhook organization", "organization", orgID, "error", delErr)
+			}
+			cancelDel()
+		}
 		if schedulePrune {
 			s.deps.OnDeferredRecorded()
 		}
