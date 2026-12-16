@@ -71,6 +71,7 @@ type DiagnosticPage struct {
 	Status            string                `json:"status"`
 	Source            string                `json:"source"`
 	RunningBuild      *BuildEvidence        `json:"running_build,omitempty"`
+	Connectivity      *ConnectivitySummary  `json:"connectivity,omitempty"`
 	Records           []DiagnosticAttempt   `json:"records"`
 	Admissions        []DiagnosticAdmission `json:"admissions"`
 	Counts            map[string]int        `json:"counts,omitempty"`

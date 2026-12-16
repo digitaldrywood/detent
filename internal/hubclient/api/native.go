@@ -426,7 +426,7 @@ func (c *NativeClient) SetLeaseProviderPhase(ctx context.Context, lease tracker.
 func (c *NativeClient) RenewHeartbeat(ctx context.Context, lease tracker.NativeLease, ttl int64) (tracker.NativeLease, error) {
 	var result tracker.NativeLease
 	path := c.base() + "/leases/" + url.PathEscape(string(lease.ID)) + "/renew"
-	client := c.client.leaseHTTPClient
+	client := c.client.currentLeaseHTTPClient()
 	if deadline, ok := ctx.Deadline(); ok {
 		client = clientWithTimeout(client, time.Until(deadline))
 	}

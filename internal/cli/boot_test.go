@@ -492,6 +492,7 @@ func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 var fixtureBuildCache string
 
 func TestMain(m *testing.M) {
+	_ = os.Setenv(connectivityControlURLEnv, "off")
 	if os.Getenv("DETENT_TEST_WORKSPACE_SESSION_ID") == "1" {
 		id, err := workspaceSessionIDs("machine_1")()
 		if err != nil {

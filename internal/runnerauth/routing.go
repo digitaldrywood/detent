@@ -193,6 +193,7 @@ type Runner struct {
 	CapacityConfig      *CapacityConfig           `json:"capacity_configuration,omitempty"`
 	ProjectUsed         map[tracker.ProjectID]int `json:"project_used,omitempty"`
 	Problems            []Problem                 `json:"problems"`
+	Connectivity        *ConnectivitySummary      `json:"connectivity,omitempty"`
 	ProviderCapacity    []providercapacity.View   `json:"provider_capacity,omitempty"`
 	Binding
 	Routing

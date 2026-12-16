@@ -43,6 +43,7 @@ func FromRecordWithCheckOnly(record runnerstore.FleetRecord, now time.Time, urge
 		UpdateTargetHeld:    record.Update.TargetHeld,
 		Lifecycle:           record.Lifecycle,
 		Problems:            slices.Clone(record.Problems),
+		Connectivity:        record.Connectivity,
 		Operations:          slices.Clone(identity.Operations),
 		Routing: runnerauth.Routing{
 			ProjectRankOverrides:  maps.Clone(identity.ProjectRanks),

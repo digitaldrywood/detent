@@ -29,8 +29,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	ghconnector "github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/healthnotify"
+	hubclientapi "github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/toolcache"
 )
@@ -76,6 +78,7 @@ type doctorCheck struct {
 	OwnershipAttention         []doctorOwnershipAttentionDiagnostic       `json:"ownership_attention,omitempty"`
 	ProjectDefinition          *doctorProjectDefinitionDiagnostic         `json:"project_definition,omitempty"`
 	Capabilities               *doctorCapabilityReport                    `json:"capabilities,omitempty"`
+	HubConnectivity            *doctorHubConnectivityDiagnostic           `json:"hub_connectivity,omitempty"`
 	WorkflowOptimization       doctorWorkflowOptimizationReport           `json:"-"`
 }
 
@@ -240,6 +243,7 @@ type doctorDeps struct {
 	codexInitialize      func(context.Context, string, []string) error
 	codexAccount         func(context.Context, workflowconfig.AgentBackend, []string) (codex.Account, error)
 	httpDo               func(*http.Request) (*http.Response, error)
+	hubConnectivityProbe func(context.Context, globalconfig.Config) (hubclientapi.ConnectivityProbeResult, *runnerauth.ConnectivitySummary)
 	githubScopes         func(context.Context, string) ([]string, error)
 	githubReadiness      doctorGitHubReadinessFunc
 	githubBranchPolicy   func(context.Context, workflowconfig.Config, string) (ghconnector.BranchMergePolicy, error)
@@ -384,6 +388,12 @@ func runDoctor(ctx context.Context, cfg doctorConfig, opts options, deps doctorD
 		writeDoctorProgressStart(progressOut, check.Name)
 		writeDoctorProgressDone(progressOut, check)
 		report.Add(check)
+		if global.Client.Configured() {
+			writeDoctorProgressStart(progressOut, "Hub connectivity")
+			connCheck := checkDoctorHubConnectivity(ctx, *global, deps)
+			writeDoctorProgressDone(progressOut, connCheck)
+			report.Add(connCheck)
+		}
 	}
 
 	if projectScopeCheck != nil {

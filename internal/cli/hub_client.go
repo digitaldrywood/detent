@@ -99,6 +99,7 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 		IdentityFile:      clientConfig.IdentityFile,
 		TokenSource:       func() string { return os.Getenv(clientConfig.TokenEnvironment) },
 		HTTPClient:        &http.Client{Timeout: clientConfig.RequestTimeout()},
+		ConnectivityProbe: runnerConnectivityProbeConfig(os.Getenv),
 	})
 	if err != nil {
 		return nil, err

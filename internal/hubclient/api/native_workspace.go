@@ -202,7 +202,7 @@ func (c *NativeClient) DialWorkspaceRelay(ctx context.Context, workspaceID strin
 		"X-Detent-Lease":         {string(identity.LeaseID)},
 		"X-Detent-Fencing-Token": {strconv.FormatInt(int64(identity.FencingToken), 10)},
 	}
-	socket, response, err := websocket.Dial(ctx, target, &websocket.DialOptions{HTTPHeader: header, HTTPClient: c.client.httpClient})
+	socket, response, err := websocket.Dial(ctx, target, &websocket.DialOptions{HTTPHeader: header, HTTPClient: c.client.currentHTTPClient()})
 	defer closeDialResponse(response)
 	if err != nil {
 		if response != nil && response.StatusCode == http.StatusConflict {

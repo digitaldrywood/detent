@@ -346,6 +346,7 @@ type NativeMachineHeartbeatRequest struct {
 	Skills                *[]skills.ProviderSkill             `json:"skills,omitempty"`
 	CheckoutRepository    *string                             `json:"checkout_repository,omitempty"`
 	SigningKey            *runnerauth.SigningKeyOwnership     `json:"signing_key,omitempty"`
+	Connectivity          *runnerauth.ConnectivitySummary     `json:"connectivity,omitempty"`
 }
 
 func (d IdentityDeps) HeartbeatNativeMachine(c echo.Context) error {

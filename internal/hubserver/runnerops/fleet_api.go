@@ -42,7 +42,7 @@ func hostedFleetRunnerView(runner runnerauth.Runner, version string, visible map
 		HostUsed: runner.HostUsed, CapacityLimit: runner.CapacityLimit, ReportedCapacity: runner.ReportedCapacity,
 		ProviderCapacity: runner.ProviderCapacity, LastHeartbeatAt: runner.LastHeartbeatAt, Leases: []HostedFleetLease{},
 		IsolationTier: runner.IsolationTier, BackendIsolation: make(map[string][]string, len(runner.BackendIsolation)), Availability: runner.Availability,
-		Problems: runner.Problems, ConnectionHealth: runner.ConnectionHealth, CheckOnly: runner.IsCheckWorker(),
+		Problems: runner.Problems, Connectivity: runner.Connectivity, ConnectionHealth: runner.ConnectionHealth, CheckOnly: runner.IsCheckWorker(),
 	}
 	for backend, tiers := range runner.BackendIsolation {
 		view.BackendIsolation[backend] = append([]string{}, tiers...)

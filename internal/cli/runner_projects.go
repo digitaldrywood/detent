@@ -268,7 +268,11 @@ func (p *runnerProjects) recordSetupProblem(name string, checks runnerauth.Local
 	if err == nil {
 		return
 	}
-	problem := runnerauth.NewProblem("settings_invalid")
+	code := "settings_invalid"
+	if runnerauth.IsHubConnectivityError(err) {
+		code = "hub_connectivity_degraded"
+	}
+	problem := runnerauth.NewProblem(code)
 	problem.ProjectID = p.cfg.Client.NativeProjects[name]
 	problem.Subject = "checkout"
 	problem.ErrorOutput = err.Error()

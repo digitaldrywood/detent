@@ -689,6 +689,28 @@ export type RunnerCapacityConfiguration = typeof RunnerCapacityConfiguration.Typ
  * numbers and `capacity_limit`/`reported_capacity` the runner's own, which is
  * why the host card draws two meters rather than one.
  */
+export const RunnerConnectivityPhaseCounts = Schema.Struct({
+  dns: Schema.Number,
+  connect: Schema.Number,
+  tls: Schema.Number,
+  write_request: Schema.Number,
+  wait_first_byte: Schema.Number,
+  read_body: Schema.Number,
+  unknown: Schema.Number,
+});
+export type RunnerConnectivityPhaseCounts = typeof RunnerConnectivityPhaseCounts.Type;
+
+export const RunnerConnectivitySummary = Schema.Struct({
+  recent_failure_count: Schema.Number,
+  longest_stall_ms: Schema.Number,
+  last_classification: Schema.optional(Schema.String),
+  last_failure_phase: Schema.optional(Schema.String),
+  last_failure_at: Schema.optional(Schema.String),
+  last_request_id: Schema.optional(Schema.String),
+  phase_counts: RunnerConnectivityPhaseCounts,
+});
+export type RunnerConnectivitySummary = typeof RunnerConnectivitySummary.Type;
+
 export const FleetRunner = Schema.Struct({
   capacity_configuration: Schema.optional(RunnerCapacityConfiguration),
   project_checkouts: Schema.optional(Schema.Record(Schema.String, Schema.Struct({ status: Schema.String, message: Schema.optional(Schema.String), fix_command: Schema.optional(Schema.String) }))),
@@ -721,6 +743,7 @@ export const FleetRunner = Schema.Struct({
     fix_hint: Schema.String,
     first_seen: Schema.String,
   }))),
+  connectivity: Schema.optional(RunnerConnectivitySummary),
   state: Schema.String,
   os: Schema.String,
   architecture: Schema.String,

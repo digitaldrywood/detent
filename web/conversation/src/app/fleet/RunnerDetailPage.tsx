@@ -42,6 +42,33 @@ function Section({ title, children }: { readonly title: string; readonly childre
   return <section aria-label={title} className="min-w-0 space-y-3"><h3 className="text-sm font-medium">{title}</h3>{children}</section>;
 }
 
+function connectivityClassificationLabel(classification?: string): string {
+  switch (classification) {
+    case "hub": return "Hub";
+    case "route_to_hub": return "Route to Hub";
+    case "local_network": return "Local network";
+    default: return "Unknown";
+  }
+}
+
+function formatStallDuration(ms: number): string {
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${ms}ms`;
+}
+
+function formatPhaseBreakdown(counts: NonNullable<FleetRunner["connectivity"]>["phase_counts"]): readonly string[] {
+  const entries: readonly (readonly [string, number])[] = [
+    ["DNS", counts.dns],
+    ["Connect", counts.connect],
+    ["TLS", counts.tls],
+    ["Write", counts.write_request],
+    ["First byte", counts.wait_first_byte],
+    ["Read body", counts.read_body],
+    ["Other", counts.unknown],
+  ];
+  return entries.filter(([, count]) => count > 0).map(([label, count]) => `${label}: ${count}`);
+}
+
 function runnerRouting(runner: FleetRunner): RunnerRouting {
   return runner.routing ?? {
     display_name: runner.display_name, state: runner.state, capacity_limit: runner.capacity_limit,
@@ -217,6 +244,26 @@ export function RunnerDetailPage({ runner, spriteMember, projects, editable, now
             {runner.problems?.some((problem) => problem.code === "tier_unavailable") && canEdit ? runnerAccessOptions.filter(({ tier }) => tier !== savedRouting.isolation_tier && Object.keys(runner.backend_isolation ?? {}).length > 0 && Object.values(runner.backend_isolation ?? {}).every((tiers) => tiers.includes(tier))).map(({ tier, label }) => (
               <Button key={tier} type="button" variant="outline" size="sm" disabled={saving} onClick={() => void submit(tier)}>Switch to {label}</Button>
             )) : null}
+            </Section> : null}
+            {runner.connectivity && runner.connectivity.recent_failure_count > 0 ? <Section title="Hub connectivity">
+              <div className="space-y-2 rounded-lg border border-border/60 p-3 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge variant="warning" size="sm">{connectivityClassificationLabel(runner.connectivity.last_classification)}</Badge>
+                  <span>{runner.connectivity.recent_failure_count} recent {runner.connectivity.recent_failure_count === 1 ? "failure" : "failures"}</span>
+                  <span className="text-muted-foreground">·</span>
+                  <span>Longest stall {formatStallDuration(runner.connectivity.longest_stall_ms)}</span>
+                  {runner.connectivity.last_failure_at ? <>
+                    <span className="text-muted-foreground">·</span>
+                    <span className="text-muted-foreground">Last failure <time dateTime={runner.connectivity.last_failure_at} title={runner.connectivity.last_failure_at}>{formatRelativeTime(runner.connectivity.last_failure_at, now)}</time></span>
+                  </> : null}
+                </div>
+                {formatPhaseBreakdown(runner.connectivity.phase_counts).length > 0 ? (
+                  <p className="text-muted-foreground">Phases: {formatPhaseBreakdown(runner.connectivity.phase_counts).join(" · ")}</p>
+                ) : null}
+                {runner.connectivity.last_request_id ? (
+                  <p className="font-mono text-muted-foreground">Last request ID: {runner.connectivity.last_request_id}</p>
+                ) : null}
+              </div>
             </Section> : null}
             {!canEdit ? <p role="status" className="text-sm text-muted-foreground">{runner.edit_refusal_reason || "Runner changes need manage_runner on every allowed project and every project with running work; ask an owner or admin."}</p> : null}
             <fieldset disabled={saving} className="min-w-0 space-y-7">

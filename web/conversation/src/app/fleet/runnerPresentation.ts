@@ -118,6 +118,7 @@ export function runnerProblemLabel(problem: NonNullable<FleetRunner["problems"]>
     settings_rejected: "Runner settings rejected",
     version_unsupported: "Runner update needed",
     backend_probe_timeout: "Backend probe timed out",
+    hub_connectivity_degraded: "Hub connectivity degraded",
     tier_unavailable: "Agent access unavailable",
     policy_mismatch: "Project policy needs approval",
     settings_invalid: "Runner configuration needs attention",

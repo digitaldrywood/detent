@@ -239,6 +239,13 @@ func (d DiagnosticDeps) readRunnerProjectDiagnosticsTenant(ctx context.Context, 
 		if err := isolation.ValidateTier(identity.IsolationTier, identity.OS); err != nil {
 			page.Unavailable["isolation_tier"] = err.Error()
 		}
+		if reader, ok := r.(runnerstore.ConnectivityReader); ok {
+			connectivity, err := reader.RunnerConnectivitySummary(ctx, identity.RunnerID)
+			if err != nil {
+				return err
+			}
+			page.Connectivity = connectivity
+		}
 		return nil
 	}
 
