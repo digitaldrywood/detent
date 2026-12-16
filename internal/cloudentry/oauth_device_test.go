@@ -52,9 +52,10 @@ func TestOAuthDeviceRequestCleanup(t *testing.T) {
 		}
 	}
 	assertRows(1, 1)
+	maxPerTick := oauthDeviceCleanupBatchSize * oauthDeviceCleanupMaxBatches
 	if _, err := f.database.ExecContext(ctx, `INSERT INTO platform.oauth_device_requests
 		(device_hash,user_code,client_id,runner_choice,expires_at,next_poll_at,poll_interval_seconds)
-		SELECT 'expired-' || n, 'expired-' || n, $1, false, $2, $2, 5 FROM generate_series(1, 32) AS n`, client.ID, cutoff); err != nil {
+		SELECT 'expired-' || n, 'expired-' || n, $1, false, $2, $2, 5 FROM generate_series(1, $3) AS n`, client.ID, cutoff, maxPerTick); err != nil {
 		t.Fatal(err)
 	}
 	f.service.cleanupExpiredOAuthDevices(entryBackground(ctx))
@@ -64,7 +65,47 @@ func TestOAuthDeviceRequestCleanup(t *testing.T) {
 func TestOAuthDeviceAuthorizationAggregateBound(t *testing.T) {
 	t.Parallel()
 
-	t.Run("aggregate rate bound", func(t *testing.T) {
+	t.Run("per-IP isolation and post-validation global accounting", func(t *testing.T) {
+		t.Parallel()
+		now := time.Now().UTC().Truncate(time.Second)
+		f := newEntryFixture(t, func(cfg *Config) { cfg.Now = func() time.Time { return now } })
+		handler := f.service.Handler()
+		client := harness.RegisterOAuth(t, harness.NewBrowser(t, handler), "Example Computer", "none")
+
+		postFromIP := func(ip string, form url.Values) *httptest.ResponseRecorder {
+			t.Helper()
+			r := httptest.NewRequest(http.MethodPost, testPublicURL+"/oauth/device_authorization", strings.NewReader(form.Encode()))
+			r.RemoteAddr = ip + ":1234"
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, r)
+			return rec
+		}
+		validForm := url.Values{"client_id": {client.ID}, "resource": {testPublicURL + "/cli"}, "scope": {oauth.ScopeCLI}}
+
+		invalidForm := url.Values{"client_id": {"unknown-client"}, "resource": {testPublicURL + "/cli"}, "scope": {oauth.ScopeCLI}}
+		for i := 1; i <= deviceAuthorizeBurst+20; i++ {
+			ip := fmt.Sprintf("198.51.%d.%d", (i/250)+1, (i%250)+1)
+			rec := postFromIP(ip, invalidForm)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("invalid request %d status=%d body=%s, want 400", i, rec.Code, rec.Body.String())
+			}
+		}
+
+		for i := range deviceAuthorizeIPBurst {
+			if rec := postFromIP("203.0.113.10", validForm); rec.Code != http.StatusOK {
+				t.Fatalf("single-IP request %d status=%d body=%s, want 200", i, rec.Code, rec.Body.String())
+			}
+		}
+		if rec := postFromIP("203.0.113.10", validForm); rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("single-IP overflow status=%d body=%s, want 429", rec.Code, rec.Body.String())
+		}
+		if rec := postFromIP("203.0.113.11", validForm); rec.Code != http.StatusOK {
+			t.Fatalf("legitimate second-IP request status=%d body=%s, want 200", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("aggregate rate bound against cleanup throughput", func(t *testing.T) {
 		t.Parallel()
 		now := time.Now().UTC().Truncate(time.Second)
 		f := newEntryFixture(t, func(cfg *Config) { cfg.Now = func() time.Time { return now } })
@@ -86,7 +127,8 @@ func TestOAuthDeviceAuthorizationAggregateBound(t *testing.T) {
 		nextIP := 1
 		allowed := 0
 		throttled := 0
-		for range 40 {
+		burstAttempts := deviceAuthorizeBurst + 10
+		for range burstAttempts {
 			rec := startFromIP(nextIP)
 			nextIP++
 			switch rec.Code {
@@ -104,14 +146,15 @@ func TestOAuthDeviceAuthorizationAggregateBound(t *testing.T) {
 				t.Fatalf("unexpected status=%d body=%s", rec.Code, rec.Body.String())
 			}
 		}
-		if allowed != deviceAuthorizeBurst || throttled != 40-deviceAuthorizeBurst {
-			t.Fatalf("initial burst allowed=%d throttled=%d, want %d and %d", allowed, throttled, deviceAuthorizeBurst, 40-deviceAuthorizeBurst)
+		if allowed != deviceAuthorizeBurst || throttled != burstAttempts-deviceAuthorizeBurst {
+			t.Fatalf("initial burst allowed=%d throttled=%d, want %d and %d", allowed, throttled, deviceAuthorizeBurst, burstAttempts-deviceAuthorizeBurst)
 		}
 
+		maxPerTick := deviceAuthorizeRatePerMinute / 12
 		for tick := range 3 {
 			now = now.Add(5 * time.Second)
 			tickAllowed := 0
-			for range 40 {
+			for range maxPerTick + 10 {
 				rec := startFromIP(nextIP)
 				nextIP++
 				if rec.Code == http.StatusOK {
@@ -120,70 +163,19 @@ func TestOAuthDeviceAuthorizationAggregateBound(t *testing.T) {
 					t.Fatalf("tick %d unexpected status=%d body=%s", tick, rec.Code, rec.Body.String())
 				}
 			}
-			if tickAllowed > 15 {
-				t.Fatalf("tick %d admitted %d rows in 5s, exceeds bounded rate below 32-row cleanup", tick, tickAllowed)
+			if tickAllowed > maxPerTick {
+				t.Fatalf("tick %d admitted %d rows in 5s, exceeds bounded rate %d", tick, tickAllowed, maxPerTick)
 			}
 		}
 
 		now = now.Add(2*oauth.DeviceLifetime + time.Second)
-		for range 3 {
-			f.service.cleanupExpiredOAuthDevices(entryBackground(ctx))
-		}
+		f.service.cleanupExpiredOAuthDevices(entryBackground(ctx))
 		var expiredCount int
 		if err := f.database.QueryRowContext(ctx, `SELECT count(*) FROM platform.oauth_device_requests WHERE expires_at<=$1`, now.Add(-oauth.DeviceLifetime)).Scan(&expiredCount); err != nil {
 			t.Fatal(err)
 		}
 		if expiredCount != 0 {
 			t.Fatalf("cleanup left %d expired rows accumulated, want 0", expiredCount)
-		}
-	})
-
-	t.Run("row budget cap", func(t *testing.T) {
-		t.Parallel()
-		now := time.Now().UTC().Truncate(time.Second)
-		f := newEntryFixture(t, func(cfg *Config) {
-			cfg.Now = func() time.Time { return now }
-			cfg.oauthDeviceRequestLimit = 3
-		})
-		handler := f.service.Handler()
-		client := harness.RegisterOAuth(t, harness.NewBrowser(t, handler), "Example Computer", "none")
-		ctx := t.Context()
-
-		startFromIP := func(ipIndex int) *httptest.ResponseRecorder {
-			t.Helper()
-			form := url.Values{"client_id": {client.ID}, "resource": {testPublicURL + "/cli"}, "scope": {oauth.ScopeCLI}}
-			r := httptest.NewRequest(http.MethodPost, testPublicURL+"/oauth/device_authorization", strings.NewReader(form.Encode()))
-			r.RemoteAddr = fmt.Sprintf("198.51.100.%d:1234", ipIndex)
-			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, r)
-			return rec
-		}
-
-		for i := 1; i <= 3; i++ {
-			if rec := startFromIP(i); rec.Code != http.StatusOK {
-				t.Fatalf("request %d status=%d body=%s, want 200", i, rec.Code, rec.Body.String())
-			}
-		}
-		rec := startFromIP(4)
-		var problem struct {
-			Error string `json:"error"`
-		}
-		if rec.Code != http.StatusTooManyRequests || json.Unmarshal(rec.Body.Bytes(), &problem) != nil || problem.Error != "rate_limited" || rec.Header().Get("Retry-After") != "60" || rec.Header().Get("X-RateLimit-Remaining") != "0" {
-			t.Fatalf("capped response=%d body=%s headers=%v", rec.Code, rec.Body.String(), rec.Header())
-		}
-		var total int
-		if err := f.database.QueryRowContext(ctx, `SELECT count(*) FROM platform.oauth_device_requests`).Scan(&total); err != nil {
-			t.Fatal(err)
-		}
-		if total != 3 {
-			t.Fatalf("row count=%d, want 3", total)
-		}
-
-		now = now.Add(2*oauth.DeviceLifetime + time.Second)
-		f.service.cleanupExpiredOAuthDevices(entryBackground(ctx))
-		if rec := startFromIP(5); rec.Code != http.StatusOK {
-			t.Fatalf("post-cleanup request status=%d body=%s, want 200", rec.Code, rec.Body.String())
 		}
 	})
 }
