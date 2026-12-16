@@ -165,8 +165,10 @@ func (s ArtifactCatalogHTTP) ArtifactCatalog(c echo.Context) error {
 				}
 			}
 			reservation = artifact.Reservation{Scope: artifact.Scope{OrganizationID: string(row.OrganizationID), ProjectID: string(row.ProjectID), WorkItemID: row.WorkItemID, RunID: row.RunID, AttemptID: row.AttemptID, VersionID: row.VersionID}, ServiceID: row.ServiceID, Key: row.IdempotencyKey, Kind: row.Kind, Bytes: row.RequestedBytes, LeaseID: row.LeaseID, FencingToken: row.FencingToken}
-		default:
+		case "finish_object_write", "verify_object", "discard_object", "finish_manifest_write", "verify_manifest", "begin_manifest_discard", "finish_manifest_discard", "prune_intent", "publication", "begin_delete", "finish_delete", "prune", "prune_traffic", "traffic", "set_traffic_settings":
 			return nil
+		default:
+			return artifact.ErrInvalid
 		}
 		err = writer.CatalogExecutionAuthority(ctx, postgres.CatalogExecutionAuthorityInput{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: tracker.NativeWorkItemID(reservation.WorkItemID), AttemptID: reservation.AttemptID, RunID: reservation.RunID, LeaseID: reservation.LeaseID, FencingToken: reservation.FencingToken, ServiceID: command.ServiceID, IdempotencyKey: reservation.Key, Kind: reservation.Kind, Bytes: reservation.Bytes, Now: s.deps.Now()})
 		if err != nil {

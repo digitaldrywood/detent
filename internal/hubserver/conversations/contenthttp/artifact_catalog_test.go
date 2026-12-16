@@ -531,6 +531,12 @@ func TestArtifactCatalogDowngradeAllowsReadsDeletionAndRetention(t *testing.T) {
 				t.Fatalf("catalog %s after downgrade = %v, want %v", tc.name, err, artifact.ErrQuota)
 			}
 		}
+		if _, err := remoteCatalog.Execute(t.Context(), artifact.CatalogCommand{
+			CatalogScope: inFlightScope,
+			Operation:    "unknown_write",
+		}); !errors.Is(err, artifact.ErrInvalid) {
+			t.Fatalf("catalog unknown_write after downgrade = %v, want %v", err, artifact.ErrInvalid)
+		}
 	})
 
 	t.Run("preserves_authorization_and_tenant_isolation", func(t *testing.T) {
