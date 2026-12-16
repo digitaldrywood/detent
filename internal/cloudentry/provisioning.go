@@ -487,6 +487,12 @@ func (s *Service) createOrganization(c echo.Context) error {
 	if !s.csrfValid(c, session, "") {
 		return s.refuse(c, http.StatusForbidden, "invalid_csrf", "Reload the page and try again")
 	}
+	if err := parseForm(c); err != nil {
+		if isRequestBodyTooLarge(err) {
+			return s.refuse(c, http.StatusRequestEntityTooLarge, "payload_too_large", "Request body is too large")
+		}
+		return s.refuse(c, http.StatusBadRequest, "invalid_request", "The form submission could not be read")
+	}
 	name, key := strings.TrimSpace(c.FormValue("name")), c.FormValue("creation_key")
 	price := c.FormValue("price")
 	id, err := s.createOrganizationFor(c.Request().Context(), session, name, key, price)
@@ -779,10 +785,20 @@ func (s *Service) deleteOrganization(c echo.Context) error {
 		}
 		return s.denied(c, http.StatusForbidden, "Only a current owner can delete this organization")
 	}
-	if !s.csrfValid(c, session, organization.ID) || c.FormValue("confirm") != organization.Name {
+	if !s.csrfValid(c, session, organization.ID) {
 		return s.denied(c, http.StatusUnprocessableEntity, "Type the organization name exactly to confirm deletion")
 	}
-	if err := s.deleteOrganizationFor(ctx, session, organization, c.FormValue("confirm")); err != nil {
+	if err := parseForm(c); err != nil {
+		if isRequestBodyTooLarge(err) {
+			return s.denied(c, http.StatusRequestEntityTooLarge, "Request body is too large")
+		}
+		return s.denied(c, http.StatusBadRequest, "The form submission could not be read")
+	}
+	confirm := c.FormValue("confirm")
+	if confirm != organization.Name {
+		return s.denied(c, http.StatusUnprocessableEntity, "Type the organization name exactly to confirm deletion")
+	}
+	if err := s.deleteOrganizationFor(ctx, session, organization, confirm); err != nil {
 		return s.denied(c, http.StatusServiceUnavailable, "Deletion could not be completed")
 	}
 

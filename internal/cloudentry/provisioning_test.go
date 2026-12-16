@@ -3,6 +3,7 @@
 package cloudentry
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"database/sql"
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -952,4 +954,133 @@ func TestAllocatorShutdownMissingLauncher(t *testing.T) {
 	if ctx.Err() == nil {
 		t.Fatal("shutdown did not cancel allocator work")
 	}
+}
+
+func TestProvisioningCSRFHeaderBoundsMultipartBody(t *testing.T) {
+	t.Parallel()
+	f := newProvisioningFixture(t, 3, nil)
+	member := newBrowser(t, f.service.Handler())
+	member.Login("/auth/oidc/start", "user_member:")
+	_, page := member.Get("/organizations/new")
+	csrf := csrfFrom(t, page)
+	_, rest, _ := strings.Cut(page, `name="creation_key" value="`)
+	creationKey, _, _ := strings.Cut(rest, `"`)
+	baseURL, err := url.Parse(member.Origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	buildMultipart := func(t *testing.T, fields map[string]string, fileBytes int) ([]byte, string) {
+		t.Helper()
+		var buf bytes.Buffer
+		writer := multipart.NewWriter(&buf)
+		for k, v := range fields {
+			if err := writer.WriteField(k, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if fileBytes > 0 {
+			part, err := writer.CreateFormFile("upload", "payload.bin")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := part.Write(bytes.Repeat([]byte("x"), fileBytes)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes(), writer.FormDataContentType()
+	}
+
+	const oversizedBytes = 128 << 10
+	for _, tc := range []struct {
+		name             string
+		unknownLength    bool
+		acceptJSON       bool
+		wantMaxBytesRead int64
+	}{
+		{name: "known content-length", unknownLength: false, acceptJSON: false, wantMaxBytesRead: 0},
+		{name: "chunked unknown content-length", unknownLength: true, acceptJSON: true, wantMaxBytesRead: (64 << 10) + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, contentType := buildMultipart(t, map[string]string{"name": "Delta", "creation_key": creationKey}, oversizedBytes)
+			counter := &countingReader{reader: bytes.NewReader(raw)}
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, member.Origin+"/organizations", counter)
+			if tc.unknownLength {
+				req.ContentLength = -1
+			} else {
+				req.ContentLength = int64(len(raw))
+			}
+			req.Header.Set("Content-Type", contentType)
+			req.Header.Set("Origin", member.Origin)
+			req.Header.Set("X-CSRF-Token", csrf)
+			if tc.acceptJSON {
+				req.Header.Set("Accept", "application/json")
+			}
+			for _, cookie := range member.Jar.Cookies(baseURL) {
+				req.AddCookie(cookie)
+			}
+			rec := httptest.NewRecorder()
+			f.service.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("oversized multipart status = %d, want %d; body = %s", rec.Code, http.StatusRequestEntityTooLarge, rec.Body.String())
+			}
+			if counter.bytesRead > tc.wantMaxBytesRead {
+				t.Fatalf("read %d bytes from oversized body, want <= %d", counter.bytesRead, tc.wantMaxBytesRead)
+			}
+			if req.MultipartForm != nil {
+				t.Fatalf("oversized multipart request was parsed into MultipartForm")
+			}
+			if tc.acceptJSON {
+				var errResp struct {
+					Code string `json:"code"`
+				}
+				decodeJSON(t, rec.Body.String(), &errResp)
+				if errResp.Code != "payload_too_large" {
+					t.Fatalf("error code = %q, want %q", errResp.Code, "payload_too_large")
+				}
+			}
+		})
+	}
+
+	t.Run("normal submission with X-CSRF-Token header", func(t *testing.T) {
+		raw, contentType := buildMultipart(t, map[string]string{"name": "HeaderOrg", "creation_key": creationKey}, 0)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, member.Origin+"/organizations", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", contentType)
+		req.Header.Set("Origin", member.Origin)
+		req.Header.Set("X-CSRF-Token", csrf)
+		for _, cookie := range member.Jar.Cookies(baseURL) {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		f.service.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("header csrf multipart status = %d, want %d; body = %s", rec.Code, http.StatusSeeOther, rec.Body.String())
+		}
+		f.waitState(t, organizationFromLocation(t, rec.Header().Get("Location")), "ready")
+	})
+
+	t.Run("normal submission with csrf form field", func(t *testing.T) {
+		eve := newBrowser(t, f.service.Handler())
+		eve.Login("/auth/oidc/start", "user_eve:")
+		_, evePage := eve.Get("/organizations/new")
+		eveCSRF := csrfFrom(t, evePage)
+		_, eveRest, _ := strings.Cut(evePage, `name="creation_key" value="`)
+		eveKey, _, _ := strings.Cut(eveRest, `"`)
+		raw, contentType := buildMultipart(t, map[string]string{"name": "FormOrg", "creation_key": eveKey, "csrf": eveCSRF}, 0)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, eve.Origin+"/organizations", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", contentType)
+		req.Header.Set("Origin", eve.Origin)
+		for _, cookie := range eve.Jar.Cookies(baseURL) {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		f.service.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("form csrf multipart status = %d, want %d; body = %s", rec.Code, http.StatusSeeOther, rec.Body.String())
+		}
+		f.waitState(t, organizationFromLocation(t, rec.Header().Get("Location")), "ready")
+	})
 }
