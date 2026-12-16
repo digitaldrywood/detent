@@ -97,9 +97,9 @@ func (s *Service) refreshGitHubRoutes(ctx context.Context, organization Organiza
 	return s.githubWebhooks.Refresh(ctx, organization, pendingRepositories...)
 }
 
-func pendingGitHubRepositories(request *http.Request, requestBody []byte, response *http.Response) ([]string, error) {
-	if request.Method != http.MethodPost || response.StatusCode >= http.StatusBadRequest {
-		return nil, nil
+func requestedGitHubRepositories(request *http.Request, requestBody []byte) ([]string, bool) {
+	if request.Method != http.MethodPost {
+		return nil, false
 	}
 	path := request.URL.Path
 	if strings.HasSuffix(path, "/integration/repository") || strings.HasSuffix(path, "/onboarding/repository") {
@@ -108,13 +108,13 @@ func pendingGitHubRepositories(request *http.Request, requestBody []byte, respon
 		}
 		if json.Unmarshal(requestBody, &input) == nil {
 			if repository := strings.ToLower(strings.TrimSpace(input.Repository)); repository != "" {
-				return []string{repository}, nil
+				return []string{repository}, false
 			}
 		}
-		return nil, nil
+		return nil, false
 	}
-	if !strings.HasSuffix(path, "/mcp") || response.StatusCode != http.StatusOK {
-		return nil, nil
+	if !strings.HasSuffix(path, "/mcp") {
+		return nil, false
 	}
 	var call struct {
 		Method string `json:"method"`
@@ -128,19 +128,33 @@ func pendingGitHubRepositories(request *http.Request, requestBody []byte, respon
 		} `json:"params"`
 	}
 	if json.Unmarshal(requestBody, &call) != nil || call.Method != "tools/call" || call.Params.Name != "bind_native_repository" {
-		return nil, nil
+		return nil, false
 	}
 	repository := strings.ToLower(strings.TrimSpace(call.Params.Arguments.Input.Repository))
 	if repository == "" {
+		return nil, false
+	}
+	return []string{repository}, true
+}
+
+func pendingGitHubRepositories(request *http.Request, requestBody []byte, response *http.Response) ([]string, error) {
+	if response != nil && response.StatusCode >= http.StatusBadRequest {
+		return nil, nil
+	}
+	repositories, mcpBind := requestedGitHubRepositories(request, requestBody)
+	if len(repositories) == 0 || !mcpBind || response == nil {
+		return repositories, nil
+	}
+	if response.StatusCode != http.StatusOK {
 		return nil, nil
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	if err != nil {
 		_ = response.Body.Close()
-		return []string{repository}, err
+		return repositories, err
 	}
 	if err := response.Body.Close(); err != nil {
-		return []string{repository}, err
+		return repositories, err
 	}
 	response.Body = io.NopCloser(bytes.NewReader(raw))
 	var frame struct {
@@ -150,11 +164,11 @@ func pendingGitHubRepositories(request *http.Request, requestBody []byte, respon
 		} `json:"result"`
 	}
 	if json.Unmarshal(raw, &frame) != nil {
-		return []string{repository}, nil
+		return repositories, nil
 	}
 	trimmedError := bytes.TrimSpace(frame.Error)
 	if (len(trimmedError) != 0 && string(trimmedError) != "null") || frame.Result.IsError {
 		return nil, nil
 	}
-	return []string{repository}, nil
+	return repositories, nil
 }

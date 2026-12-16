@@ -452,6 +452,7 @@ func (s *Service) proxy(c echo.Context) error {
 		return c.JSON(http.StatusBadGateway, map[string]string{"code": "tenant_unavailable", "message": "The organization is temporarily unavailable"})
 	}
 	static := strings.HasPrefix(request.URL.Path, "/organizations/"+organization.ID+"/static/")
+	var responseReceived bool
 	proxy := &httputil.ReverseProxy{
 		Transport: transport,
 		Rewrite: func(r *httputil.ProxyRequest) {
@@ -468,6 +469,7 @@ func (s *Service) proxy(c echo.Context) error {
 			r.Out.ContentLength = int64(len(body))
 		},
 		ModifyResponse: func(response *http.Response) error {
+			responseReceived = true
 			if response.StatusCode >= http.StatusBadRequest {
 				responseError = http.StatusText(response.StatusCode)
 			}
@@ -526,6 +528,15 @@ func (s *Service) proxy(c echo.Context) error {
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			if !responseReceived && request.Method != http.MethodGet && request.Method != http.MethodHead && len(s.config.GitHubWebhookSecret) != 0 {
+				pending, _ := requestedGitHubRepositories(request, body)
+				refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request().Context()), githubRouteRefreshTimeout)
+				refreshErr := s.refreshGitHubRoutes(refreshCtx, organization, pending...)
+				cancel()
+				if refreshErr != nil {
+					s.config.Logger.Warn("shared entry GitHub route refresh failed after proxy error", "organization", organization.ID, "error", refreshErr)
+				}
+			}
 			w.Header().Set("Cache-Control", "no-store")
 			s.config.Logger.Warn("shared entry tenant proxy failed", "organization", organization.ID, "error", err)
 			if wantsHTMLNavigation(c) {

@@ -367,6 +367,207 @@ func TestSharedEntryProxyGitHubMCPBindReadFailureReconcilesRoutes(t *testing.T) 
 	}
 }
 
+func TestSharedEntryProxyGitHubPreHeaderErrorReconcilesRoutes(t *testing.T) {
+	t.Parallel()
+	secret := []byte("example-webhook-secret")
+	mutationEntered := make(chan struct{})
+	var failAlphaRefresh atomic.Bool
+	var alphaSharedBound atomic.Bool
+	var alphaMCPSlotBound atomic.Bool
+	var refreshCanceled atomic.Bool
+	var alphaDeliveries, betaDeliveries atomic.Int64
+
+	f := newEntryFixture(t, func(cfg *Config) {
+		cfg.GitHubWebhookSecret = secret
+		baseTransport := cfg.Transport
+		cfg.Transport = func(organization Organization) (http.RoundTripper, error) {
+			next, err := baseTransport(organization)
+			if err != nil {
+				return nil, err
+			}
+			return roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/internal/v1/github/repositories":
+					if organization.ID == "org_beta" {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`["example-org/beta","example-org/shared","example-org/shared-mcp"]`)),
+							Request:    r,
+						}, nil
+					}
+					if r.Context().Err() != nil {
+						refreshCanceled.Store(true)
+						return nil, r.Context().Err()
+					}
+					if failAlphaRefresh.Load() {
+						return &http.Response{
+							StatusCode: http.StatusServiceUnavailable,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader("")),
+							Request:    r,
+						}, nil
+					}
+					repos := []string{"example-org/alpha"}
+					if alphaSharedBound.Load() {
+						repos = append(repos, "example-org/shared")
+					}
+					if alphaMCPSlotBound.Load() {
+						repos = append(repos, "example-org/shared-mcp")
+					}
+					raw, err := json.Marshal(repos)
+					if err != nil {
+						return nil, err
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(string(raw))),
+						Request:    r,
+					}, nil
+				case "/internal/v1/github/webhook":
+					switch organization.ID {
+					case "org_alpha":
+						alphaDeliveries.Add(1)
+					case "org_beta":
+						betaDeliveries.Add(1)
+					}
+					return &http.Response{
+						StatusCode: http.StatusAccepted,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"duplicate":false}`)),
+						Request:    r,
+					}, nil
+				case "/api/v2/organizations/org_alpha/projects/prj_alpha/integration/repository":
+					alphaSharedBound.Store(true)
+					close(mutationEntered)
+					<-r.Context().Done()
+					return nil, r.Context().Err()
+				case "/organizations/org_alpha/mcp":
+					alphaMCPSlotBound.Store(true)
+					return nil, io.ErrUnexpectedEOF
+				default:
+					return next.RoundTrip(r)
+				}
+			}), nil
+		}
+	})
+
+	for _, id := range []string{"org_alpha", "org_beta"} {
+		organization, err := f.service.readyOrganization(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.service.refreshGitHubRoutes(t.Context(), organization); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	alice := newBrowser(t, f.service.Handler())
+	if location := alice.Login("/organizations/org_alpha/organization", "user_alice:porg_alpha"); location != "/organizations/org_alpha/organization" {
+		t.Fatalf("post-login location = %q", location)
+	}
+	var bootstrap struct {
+		CSRF string `json:"csrf_token"`
+	}
+	bootstrapResp := alice.Do(http.MethodGet, "/organizations/org_alpha/app/bootstrap", nil, map[string]string{"Accept": "application/json"})
+	if bootstrapResp.StatusCode != http.StatusOK {
+		t.Fatalf("bootstrap status = %d", bootstrapResp.StatusCode)
+	}
+	if err := json.Unmarshal([]byte(bootstrapResp.Body), &bootstrap); err != nil {
+		t.Fatal(err)
+	}
+	base, err := url.Parse(testPublicURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookies := alice.Jar.Cookies(base)
+
+	sendWebhook := func(repo string) *httptest.ResponseRecorder {
+		t.Helper()
+		payload := `{"repository":{"full_name":"` + repo + `"}}`
+		mac := hmac.New(sha256.New, secret)
+		_, _ = mac.Write([]byte(payload))
+		req := httptest.NewRequest(http.MethodPost, testPublicURL+"/api/v1/webhooks/github", strings.NewReader(payload)).WithContext(t.Context())
+		req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		req.Header.Set("X-GitHub-Delivery", "example-delivery")
+		req.Header.Set("X-GitHub-Event", "issues")
+		rec := httptest.NewRecorder()
+		f.service.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	defer cancelReq()
+	mutationDone := make(chan struct{})
+	mutationRec := httptest.NewRecorder()
+	go func() {
+		defer close(mutationDone)
+		req := httptest.NewRequest(http.MethodPost, testPublicURL+"/api/v2/organizations/org_alpha/projects/prj_alpha/integration/repository", strings.NewReader(`{"repository":"example-org/shared"}`)).WithContext(reqCtx)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", testPublicURL)
+		req.Header.Set("X-CSRF-Token", bootstrap.CSRF)
+		for _, cookie := range cookies {
+			req.AddCookie(cookie)
+		}
+		f.service.Handler().ServeHTTP(mutationRec, req)
+	}()
+
+	select {
+	case <-mutationEntered:
+	case <-mutationDone:
+		t.Fatalf("mutation finished before entering transport: status=%d body=%s", mutationRec.Code, mutationRec.Body.String())
+	case <-t.Context().Done():
+		t.Fatal("mutation did not enter transport")
+	}
+
+	cancelReq()
+	<-mutationDone
+
+	if refreshCanceled.Load() {
+		t.Fatal("caller context cancellation canceled GitHub route reconciliation after pre-header transport error")
+	}
+	if rec := sendWebhook("example-org/shared"); rec.Code != http.StatusAccepted || alphaDeliveries.Load() != 1 || betaDeliveries.Load() != 1 {
+		t.Fatalf("shared webhook after caller-canceled committed mutation = %d alphaDeliveries=%d betaDeliveries=%d body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
+	}
+	if rec := sendWebhook("example-org/beta"); rec.Code != http.StatusAccepted || betaDeliveries.Load() != 2 {
+		t.Fatalf("beta exclusive webhook after caller-canceled committed mutation = %d betaDeliveries=%d body=%s", rec.Code, betaDeliveries.Load(), rec.Body.String())
+	}
+
+	failAlphaRefresh.Store(true)
+	mcpReq := httptest.NewRequest(http.MethodPost, testPublicURL+"/organizations/org_alpha/mcp", strings.NewReader(`{"method":"tools/call","params":{"name":"bind_native_repository","arguments":{"input":{"repository":"example-org/shared-mcp"}}}}`)).WithContext(t.Context())
+	mcpReq.Header.Set("Content-Type", "application/json")
+	mcpReq.Header.Set("Origin", testPublicURL)
+	mcpReq.Header.Set("X-CSRF-Token", bootstrap.CSRF)
+	for _, cookie := range cookies {
+		mcpReq.AddCookie(cookie)
+	}
+	mcpRec := httptest.NewRecorder()
+	f.service.Handler().ServeHTTP(mcpRec, mcpReq)
+	if mcpRec.Code != http.StatusBadGateway {
+		t.Fatalf("mcp bind pre-header transport failure status = %d, want 502", mcpRec.Code)
+	}
+
+	if rec := sendWebhook("example-org/beta"); rec.Code != http.StatusAccepted || betaDeliveries.Load() != 3 {
+		t.Fatalf("beta exclusive webhook after alpha pre-header failure and failed refresh = %d betaDeliveries=%d body=%s", rec.Code, betaDeliveries.Load(), rec.Body.String())
+	}
+	if rec := sendWebhook("example-org/shared-mcp"); rec.Code != http.StatusServiceUnavailable || alphaDeliveries.Load() != 1 || betaDeliveries.Load() != 3 {
+		t.Fatalf("shared-mcp webhook after alpha pre-header failure and failed refresh = %d alphaDeliveries=%d betaDeliveries=%d body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
+	}
+
+	failAlphaRefresh.Store(false)
+	alphaOrg, err := f.service.readyOrganization(t.Context(), "org_alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.refreshGitHubRoutes(t.Context(), alphaOrg); err != nil {
+		t.Fatal(err)
+	}
+	if rec := sendWebhook("example-org/shared-mcp"); rec.Code != http.StatusAccepted || alphaDeliveries.Load() != 2 || betaDeliveries.Load() != 4 {
+		t.Fatalf("shared-mcp webhook after alpha recovery = %d alphaDeliveries=%d betaDeliveries=%d body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
+	}
+}
+
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
@@ -438,6 +639,20 @@ func TestPendingGitHubRepositories(t *testing.T) {
 			want:     []string{"example-org/shared"},
 		},
 		{
+			name:    "integration repository bind without response headers",
+			method:  http.MethodPost,
+			path:    "/api/v2/organizations/org_alpha/projects/prj_1/integration/repository",
+			reqBody: `{"repository":"Example-Org/Shared"}`,
+			want:    []string{"example-org/shared"},
+		},
+		{
+			name:    "mcp bind_native_repository without response headers",
+			method:  http.MethodPost,
+			path:    "/organizations/org_alpha/mcp",
+			reqBody: `{"method":"tools/call","params":{"name":"bind_native_repository","arguments":{"input":{"repository":"Example-Org/Shared"}}}}`,
+			want:    []string{"example-org/shared"},
+		},
+		{
 			name:    "unrelated mutation ignored",
 			method:  http.MethodPost,
 			path:    "/api/v2/organizations/org_alpha/test-mutation",
@@ -447,7 +662,10 @@ func TestPendingGitHubRepositories(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			req := httptest.NewRequest(test.method, testPublicURL+test.path, strings.NewReader(test.reqBody))
-			resp := &http.Response{StatusCode: test.status, Body: io.NopCloser(strings.NewReader(test.respBody))}
+			var resp *http.Response
+			if test.status != 0 {
+				resp = &http.Response{StatusCode: test.status, Body: io.NopCloser(strings.NewReader(test.respBody))}
+			}
 			got, err := pendingGitHubRepositories(req, []byte(test.reqBody), resp)
 			if err != nil {
 				t.Fatal(err)
@@ -460,12 +678,14 @@ func TestPendingGitHubRepositories(t *testing.T) {
 					t.Fatalf("got %v, want %v", got, test.want)
 				}
 			}
-			preserved, err := io.ReadAll(resp.Body)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if string(preserved) != test.respBody {
-				t.Fatalf("response body = %q, want %q", preserved, test.respBody)
+			if resp != nil {
+				preserved, err := io.ReadAll(resp.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(preserved) != test.respBody {
+					t.Fatalf("response body = %q, want %q", preserved, test.respBody)
+				}
 			}
 		})
 	}
