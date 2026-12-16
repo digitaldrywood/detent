@@ -5,8 +5,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -171,4 +173,106 @@ func TestPostgresNativeCursorKeyLazyCreation(t *testing.T) {
 	if _, err := service.ReadKey(t.Context(), "org_missing"); !errors.Is(err, corestore.ErrNotFound) {
 		t.Fatalf("missing organization cursor key: %v", err)
 	}
+}
+
+func TestReporterIssueCursorSealing(t *testing.T) {
+	t.Parallel()
+	key := bytes.Repeat([]byte{0x42}, 32)
+	otherKey := bytes.Repeat([]byte{0x24}, 32)
+	seq := int64(7)
+	position := &IssuePosition{
+		Sequence:               &seq,
+		SearchWindow:           2501,
+		SearchFingerprintAfter: "wi_unowned_2500",
+	}
+
+	t.Run("reporter cursor seals issue position and round-trips", func(t *testing.T) {
+		cursor := Cursor{
+			Version:    2,
+			Scope:      "key_reporter /items?q=needle reporter reporter_a",
+			Expires:    time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC).Unix(),
+			Issues:     position,
+			SealIssues: true,
+		}
+		token, err := Encode(cursor, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, err := base64.RawURLEncoding.DecodeString(strings.Split(token, ".")[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, secret := range []string{"2501", "wi_unowned_2500", "search_window", "search_fingerprint_after"} {
+			if bytes.Contains(payload, []byte(secret)) || strings.Contains(token, secret) {
+				t.Fatalf("sealed reporter cursor disclosed %q in %s", secret, string(payload))
+			}
+		}
+		var outer Cursor
+		if err := json.Unmarshal(payload, &outer); err != nil {
+			t.Fatal(err)
+		}
+		if outer.Issues != nil || outer.SealedIssues == "" {
+			t.Fatalf("outer cursor=%+v, want nil Issues and non-empty SealedIssues", outer)
+		}
+
+		decoded, err := verifySignedCursor(token, key)
+		if err != nil {
+			t.Fatalf("verifySignedCursor: %v", err)
+		}
+		if !decoded.SealIssues || decoded.SealedIssues != "" || decoded.Issues == nil {
+			t.Fatalf("decoded cursor=%+v", decoded)
+		}
+		if decoded.Issues.SearchWindow != position.SearchWindow || decoded.Issues.SearchFingerprintAfter != position.SearchFingerprintAfter || decoded.Issues.Sequence == nil || *decoded.Issues.Sequence != seq {
+			t.Fatalf("decoded issues=%+v, want %+v", decoded.Issues, position)
+		}
+		if _, err := verifySignedCursor(token, otherKey); err == nil {
+			t.Fatal("accepted sealed cursor signed with different tenant key")
+		}
+	})
+
+	t.Run("rejects malformed or ambiguous sealed cursors", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			cursor Cursor
+		}{
+			{
+				name: "ambiguous plaintext and sealed",
+				cursor: Cursor{
+					Version:      2,
+					Scope:        "key_reporter /items?q=needle reporter reporter_a",
+					Expires:      time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC).Unix(),
+					Issues:       position,
+					SealedIssues: "ZmFrZQ",
+				},
+			},
+			{
+				name: "corrupt sealed ciphertext",
+				cursor: Cursor{
+					Version:      2,
+					Scope:        "key_reporter /items?q=needle reporter reporter_a",
+					Expires:      time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC).Unix(),
+					SealedIssues: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0xff}, 40)),
+				},
+			},
+			{
+				name: "truncated sealed ciphertext",
+				cursor: Cursor{
+					Version:      2,
+					Scope:        "key_reporter /items?q=needle reporter reporter_a",
+					Expires:      time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC).Unix(),
+					SealedIssues: base64.RawURLEncoding.EncodeToString([]byte{1, 2, 3}),
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				token, err := Encode(tc.cursor, key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := verifySignedCursor(token, key); err == nil {
+					t.Fatalf("accepted %s cursor", tc.name)
+				}
+			})
+		}
+	})
 }

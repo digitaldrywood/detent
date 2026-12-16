@@ -277,6 +277,7 @@ func (s *Service) readBoardRecordSnapshot(ctx context.Context, scope hubscope.Na
 	if err != nil {
 		return page, nil, err
 	}
+	cursor.SealIssues = cursor.SealIssues || selection.Reporter
 	if !legacy {
 		limit = min(limit, 200)
 	}

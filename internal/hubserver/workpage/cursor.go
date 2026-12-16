@@ -2,6 +2,8 @@ package workpage
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -40,14 +42,16 @@ type Caller struct {
 	SessionID    string
 }
 type Cursor struct {
-	Version    int                   `json:"v"`
-	Scope      string                `json:"scope"`
-	After      string                `json:"after"`
-	Expires    int64                 `json:"expires"`
-	WorkItemID string                `json:"work_item_id,omitempty"`
-	Issues     *IssuePosition        `json:"issues,omitempty"`
-	Scan       *corestore.ScanCursor `json:"scan,omitempty"`
-	Compaction int64                 `json:"compaction,omitempty"`
+	Version      int                   `json:"v"`
+	Scope        string                `json:"scope"`
+	After        string                `json:"after"`
+	Expires      int64                 `json:"expires"`
+	WorkItemID   string                `json:"work_item_id,omitempty"`
+	Issues       *IssuePosition        `json:"issues,omitempty"`
+	SealedIssues string                `json:"sealed_issues,omitempty"`
+	SealIssues   bool                  `json:"-"`
+	Scan         *corestore.ScanCursor `json:"scan,omitempty"`
+	Compaction   int64                 `json:"compaction,omitempty"`
 }
 
 type IssuePosition struct {
@@ -119,6 +123,18 @@ func verifySignedCursor(value string, key []byte) (Cursor, error) {
 	if err := json.Unmarshal(payload, &cursor); err != nil {
 		return Cursor{}, hubapi.PublicInvalid("Cursor scope changed or expired; restart the query")
 	}
+	if cursor.SealedIssues != "" {
+		if cursor.Issues != nil {
+			return Cursor{}, hubapi.PublicInvalid("Cursor is invalid")
+		}
+		opened, err := openIssuePosition(cursor.SealedIssues, cursor.Scope, key)
+		if err != nil {
+			return Cursor{}, hubapi.PublicInvalid("Cursor is invalid")
+		}
+		cursor.Issues = opened
+		cursor.SealedIssues = ""
+		cursor.SealIssues = true
+	}
 	return cursor, nil
 }
 
@@ -129,7 +145,7 @@ func (s *Service) ReadLimit(ctx context.Context, scope Caller, path string, para
 	}
 	requestedCursor := params.Get("cursor")
 	fingerprint := cursorScopeFingerprint(scope, path, params)
-	cursor := Cursor{Version: 2, Scope: fingerprint, Expires: s.deps.Now().Add(time.Hour).Unix()}
+	cursor := Cursor{Version: 2, Scope: fingerprint, Expires: s.deps.Now().Add(time.Hour).Unix(), SealIssues: scope.HostedRole == "reporter"}
 	key, err := s.ReadKey(ctx, scope.Organization)
 	if err != nil {
 		return 0, cursor, nil, err
@@ -144,6 +160,7 @@ func (s *Service) ReadLimit(ctx context.Context, scope Caller, path string, para
 	if decoded.Version != 2 || decoded.Scope != fingerprint || decoded.Expires <= s.deps.Now().Unix() {
 		return 0, cursor, nil, hubapi.PublicInvalid("Cursor scope changed or expired; restart the query")
 	}
+	decoded.SealIssues = decoded.SealIssues || scope.HostedRole == "reporter"
 	return limit, decoded, key, nil
 }
 
@@ -228,7 +245,76 @@ func NewSecret(keys *hubsecrets.Keyring, nowFunc func() time.Time, organization 
 		accessstore.SecretAudit{OrganizationID: organization, Kind: accessstore.NativeCursorKeyKind, Actor: "system:native-cursor-key", Event: "create", KeyVersion: envelope.Version, RecordedAt: now}, nil
 }
 
+func deriveIssueSealKey(key []byte) []byte {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte("detent-workpage-issue-seal-v1"))
+	return mac.Sum(nil)
+}
+
+func sealIssuePosition(position *IssuePosition, scope string, key []byte) (string, error) {
+	raw, err := json.Marshal(position)
+	if err != nil {
+		return "", err
+	}
+	defer clear(raw)
+	encKey := deriveIssueSealKey(key)
+	defer clear(encKey)
+	block, err := aes.NewCipher(encKey)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	sealed := gcm.Seal(nonce, nonce, raw, []byte(scope))
+	return base64.RawURLEncoding.EncodeToString(sealed), nil
+}
+
+func openIssuePosition(encoded, scope string, key []byte) (*IssuePosition, error) {
+	sealed, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, err
+	}
+	encKey := deriveIssueSealKey(key)
+	defer clear(encKey)
+	block, err := aes.NewCipher(encKey)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonceSize := gcm.NonceSize()
+	if len(sealed) < nonceSize {
+		return nil, errors.New("sealed cursor is truncated")
+	}
+	raw, err := gcm.Open(nil, sealed[:nonceSize], sealed[nonceSize:], []byte(scope))
+	if err != nil {
+		return nil, err
+	}
+	defer clear(raw)
+	var position IssuePosition
+	if err := json.Unmarshal(raw, &position); err != nil {
+		return nil, err
+	}
+	return &position, nil
+}
+
 func Encode(cursor Cursor, key []byte) (string, error) {
+	if cursor.SealIssues && cursor.Issues != nil {
+		sealed, err := sealIssuePosition(cursor.Issues, cursor.Scope, key)
+		if err != nil {
+			return "", err
+		}
+		cursor.SealedIssues = sealed
+		cursor.Issues = nil
+	}
 	payload, err := json.Marshal(cursor)
 	if err != nil {
 		return "", err
