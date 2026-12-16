@@ -122,6 +122,10 @@ func (h *conversationHub) expireLease() {
 }
 
 func (h *conversationHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && r.URL.Path == "/health" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	if r.Header.Get("Authorization") != "Bearer test" {
 		h.t.Errorf("missing bearer token on %s", r.URL.Path)
 	}

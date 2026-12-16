@@ -353,7 +353,8 @@ func TestHydrateRelationshipFactsClearsBasisForHiddenCrossProjectDependency(t *t
 		if _, err := w.CreateProject(t.Context(), corestore.Project{OrganizationID: org, ID: hiddenProject, Name: "Hidden project", Slug: "hidden-project", Profile: "native"}); err != nil {
 			return err
 		}
-		if _, err := w.CreateProject(t.Context(), corestore.Project{OrganizationID: org, ID: deletedProject, Name: "Deleted project", Slug: "deleted-project", Profile: "native", DeletedAt: &now}); err != nil {
+		deletedRecord, err := w.CreateProject(t.Context(), corestore.Project{OrganizationID: org, ID: deletedProject, Name: "Deleted project", Slug: "deleted-project", Profile: "native"})
+		if err != nil {
 			return err
 		}
 		if err := w.CreateAccessCredential(t.Context(), accessstore.Credential{
@@ -382,12 +383,21 @@ func TestHydrateRelationshipFactsClearsBasisForHiddenCrossProjectDependency(t *t
 				return err
 			}
 		}
+		deletedRecord.DeletedAt = &now
+		if _, err := w.UpdateProject(t.Context(), deletedRecord); err != nil {
+			return err
+		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	scoped := hubscope.NativeScope{
+	scopedWorker := hubscope.NativeScope{
+		Organization: org,
+		Project:      primary,
+		Credential:   hubapi.APICredential{ID: scopedCredentialID, Hash: "scoped-hash", Scope: hubapi.APIScopeWorker},
+	}
+	scopedOperator := hubscope.NativeScope{
 		Organization: org,
 		Project:      primary,
 		Credential:   hubapi.APICredential{ID: scopedCredentialID, Hash: "scoped-hash", Scope: hubapi.APIScopeOperator},
@@ -400,9 +410,10 @@ func TestHydrateRelationshipFactsClearsBasisForHiddenCrossProjectDependency(t *t
 		item      tracker.NativeWorkItemID
 		wantBasis string
 	}{
-		{name: "unauthorized cross-project blocker clears basis", scope: scoped, item: hiddenDependent.WorkItemID, wantBasis: ""},
+		{name: "unauthorized cross-project blocker clears basis for worker", scope: scopedWorker, item: hiddenDependent.WorkItemID, wantBasis: ""},
+		{name: "unauthorized cross-project blocker leaves no trace for operator", scope: scopedOperator, item: hiddenDependent.WorkItemID, wantBasis: workitemread.DependencyBasis(nil)},
 		{name: "deleted cross-project blocker clears basis", scope: admin, item: deletedDependent.WorkItemID, wantBasis: ""},
-		{name: "same-project blocker keeps basis", scope: scoped, item: sameDependent.WorkItemID, wantBasis: workitemread.DependencyBasis([]string{string(sameBlocker.WorkItemID)})},
+		{name: "same-project blocker keeps basis", scope: scopedWorker, item: sameDependent.WorkItemID, wantBasis: workitemread.DependencyBasis([]string{string(sameBlocker.WorkItemID)})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			single := &tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: org, ProjectID: primary, WorkItemID: tc.item}}
