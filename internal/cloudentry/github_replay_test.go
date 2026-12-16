@@ -326,3 +326,70 @@ func TestSharedEntryGitHubStartupReplay(t *testing.T) {
 		})
 	}
 }
+
+func TestReplayGitHubOverflowDeliveriesScopesToTargetGUIDs(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateKey := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	since := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	before := since.Add(5 * time.Minute)
+
+	var mu sync.Mutex
+	var requestedIDs []string
+	var listCalls int
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == http.MethodPost {
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/app/hook/deliveries/"), "/attempts")
+			requestedIDs = append(requestedIDs, id)
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		listCalls++
+		deliveries := []githubDelivery{
+			{ID: 301, GUID: "beta-accepted-01", DeliveredAt: since.Add(3 * time.Minute), StatusCode: 202, Event: "issues"},
+			{ID: 302, GUID: "beta-push-01", DeliveredAt: since.Add(2 * time.Minute), StatusCode: 202, Event: "push"},
+			{ID: 303, GUID: "shared-missed-01", DeliveredAt: since.Add(time.Minute), StatusCode: 202, Event: "issues"},
+			{ID: 304, GUID: "gamma-failed-01", DeliveredAt: since.Add(30 * time.Second), StatusCode: 503, Event: "issues"},
+		}
+		if err := json.NewEncoder(w).Encode(deliveries); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(api.Close)
+
+	service := &Service{
+		config: Config{
+			GitHubWebhookSecret: []byte("example-webhook-secret"),
+			GitHubApp: &github.InstallationTokenConfig{
+				AppID:      "123",
+				PrivateKey: string(privateKey),
+				Endpoint:   api.URL + "/graphql",
+				HTTPClient: api.Client(),
+			},
+			Logger: slog.New(slog.DiscardHandler),
+		},
+	}
+
+	if err := service.replayGitHubOverflowDeliveries(t.Context(), Organization{ID: "org_alpha"}, since, before, nil); err != nil {
+		t.Fatalf("empty GUID replay failed: %v", err)
+	}
+	mu.Lock()
+	if listCalls != 0 || len(requestedIDs) != 0 {
+		mu.Unlock()
+		t.Fatalf("empty GUID replay called GitHub API: listCalls=%d requested=%v", listCalls, requestedIDs)
+	}
+	mu.Unlock()
+
+	if err := service.replayGitHubOverflowDeliveries(t.Context(), Organization{ID: "org_alpha"}, since, before, []string{"shared-missed-01"}); err != nil {
+		t.Fatalf("targeted GUID replay failed: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(requestedIDs, []string{"303"}) {
+		t.Fatalf("requested redeliveries = %v, want [303] (must exclude unrelated tenants)", requestedIDs)
+	}
+}

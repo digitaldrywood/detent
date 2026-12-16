@@ -29,6 +29,7 @@ const (
 	maxPendingRepositoriesPerOrg = 64
 	maxDeferredDeliveries        = 64
 	maxDeferredBytes             = 4 << 20
+	maxEvictedDeliveries         = 1024
 )
 
 type refreshBatch struct {
@@ -46,7 +47,6 @@ type orgRefresh struct {
 type unresolvedState struct {
 	orgID            string
 	sinceDeliverySeq uint64
-	sinceTime        time.Time
 	eventSeq         uint64
 	heapIndex        int
 }
@@ -82,9 +82,18 @@ func (h *unresolvedHeap) Pop() any {
 
 type deferredDelivery struct {
 	seq        uint64
+	deliveryID string
 	repository string
 	path       string
 	payload    []byte
+	delivered  []string
+	receivedAt time.Time
+}
+
+type evictedDelivery struct {
+	seq        uint64
+	deliveryID string
+	repository string
 	delivered  []string
 	receivedAt time.Time
 }
@@ -102,13 +111,13 @@ type githubRoutes struct {
 	unresolvedHeap        unresolvedHeap
 	deferred              []deferredDelivery
 	deferredBytes         int
+	evicted               []evictedDelivery
 	deliverySeq           uint64
 	evictedThroughSeq     uint64
-	evictedBefore         time.Time
 	discoveryPending      bool
 }
 
-func (r *githubRoutes) markUnresolvedLocked(orgID string, now time.Time) {
+func (r *githubRoutes) markUnresolvedLocked(orgID string) {
 	r.pendingSeq++
 	if r.unresolved == nil {
 		r.unresolved = make(map[string]*unresolvedState)
@@ -120,7 +129,6 @@ func (r *githubRoutes) markUnresolvedLocked(orgID string, now time.Time) {
 	state := &unresolvedState{
 		orgID:            orgID,
 		sinceDeliverySeq: r.deliverySeq,
-		sinceTime:        now,
 		eventSeq:         r.pendingSeq,
 	}
 	r.unresolved[orgID] = state
@@ -166,26 +174,64 @@ func (r *githubRoutes) markDeferredDeliveredLocked(orgID string, replayed []defe
 	}
 }
 
-func (r *githubRoutes) recordDeferredLocked(repository, path string, payload []byte, delivered []string, receivedAt time.Time) (evictedCount int) {
+func (r *githubRoutes) markEvictedDeliveredLocked(orgID string, replayed []evictedDelivery, throughSeq uint64) {
+	if throughSeq == 0 || len(replayed) == 0 || len(r.evicted) == 0 {
+		return
+	}
+	j := 0
+	for i := range r.evicted {
+		seq := r.evicted[i].seq
+		if seq > throughSeq {
+			break
+		}
+		for j < len(replayed) && replayed[j].seq < seq {
+			j++
+		}
+		if j < len(replayed) && replayed[j].seq == seq && !slices.Contains(r.evicted[i].delivered, orgID) {
+			r.evicted[i].delivered = append(r.evicted[i].delivered, orgID)
+		}
+	}
+}
+
+func (r *githubRoutes) recordEvictedLocked(entry evictedDelivery) {
+	if entry.seq > r.evictedThroughSeq {
+		r.evictedThroughSeq = entry.seq
+	}
+	if entry.deliveryID == "" {
+		return
+	}
+	if len(r.evicted) >= maxEvictedDeliveries {
+		copy(r.evicted, r.evicted[1:])
+		r.evicted[len(r.evicted)-1] = entry
+		return
+	}
+	r.evicted = append(r.evicted, entry)
+}
+
+func (r *githubRoutes) recordDeferredLocked(deliveryID, repository, path string, payload []byte, delivered []string, receivedAt time.Time) (evictedCount int) {
 	r.deliverySeq++
 	seq := r.deliverySeq
 	if len(payload) > maxDeferredBytes {
-		r.evictedThroughSeq = seq
-		if receivedAt.After(r.evictedBefore) {
-			r.evictedBefore = receivedAt
-		}
+		r.recordEvictedLocked(evictedDelivery{
+			seq:        seq,
+			deliveryID: deliveryID,
+			repository: repository,
+			delivered:  slices.Clone(delivered),
+			receivedAt: receivedAt,
+		})
 		return 1
 	}
 	drop := 0
 	for drop < len(r.deferred) && (len(r.deferred)-drop >= maxDeferredDeliveries || len(payload) > maxDeferredBytes-r.deferredBytes) {
 		evicted := r.deferred[drop]
 		r.deferredBytes -= len(evicted.payload)
-		if evicted.seq > r.evictedThroughSeq {
-			r.evictedThroughSeq = evicted.seq
-		}
-		if evicted.receivedAt.After(r.evictedBefore) {
-			r.evictedBefore = evicted.receivedAt
-		}
+		r.recordEvictedLocked(evictedDelivery{
+			seq:        evicted.seq,
+			deliveryID: evicted.deliveryID,
+			repository: evicted.repository,
+			delivered:  evicted.delivered,
+			receivedAt: evicted.receivedAt,
+		})
 		drop++
 	}
 	if drop > 0 {
@@ -196,6 +242,7 @@ func (r *githubRoutes) recordDeferredLocked(repository, path string, payload []b
 	}
 	r.deferred = append(r.deferred, deferredDelivery{
 		seq:        seq,
+		deliveryID: deliveryID,
 		repository: repository,
 		path:       path,
 		payload:    payload,
@@ -207,34 +254,44 @@ func (r *githubRoutes) recordDeferredLocked(repository, path string, payload []b
 }
 
 func (r *githubRoutes) pruneDeferredLocked() {
-	if len(r.deferred) == 0 {
-		return
-	}
 	if len(r.unresolvedHeap) == 0 {
 		r.deferred = nil
 		r.deferredBytes = 0
+		r.evicted = nil
 		return
 	}
 	minSeq := r.unresolvedHeap[0].sinceDeliverySeq
-	drop := 0
-	for drop < len(r.deferred) && r.deferred[drop].seq <= minSeq {
-		r.deferredBytes -= len(r.deferred[drop].payload)
-		drop++
+	if len(r.deferred) != 0 {
+		drop := 0
+		for drop < len(r.deferred) && r.deferred[drop].seq <= minSeq {
+			r.deferredBytes -= len(r.deferred[drop].payload)
+			drop++
+		}
+		if drop == len(r.deferred) {
+			r.deferred = nil
+			r.deferredBytes = 0
+		} else if drop > 0 {
+			remaining := make([]deferredDelivery, len(r.deferred)-drop)
+			copy(remaining, r.deferred[drop:])
+			r.deferred = remaining
+		}
 	}
-	if drop == 0 {
-		return
+	if len(r.evicted) != 0 {
+		drop := 0
+		for drop < len(r.evicted) && r.evicted[drop].seq <= minSeq {
+			drop++
+		}
+		if drop == len(r.evicted) {
+			r.evicted = nil
+		} else if drop > 0 {
+			remaining := make([]evictedDelivery, len(r.evicted)-drop)
+			copy(remaining, r.evicted[drop:])
+			r.evicted = remaining
+		}
 	}
-	if drop == len(r.deferred) {
-		r.deferred = nil
-		r.deferredBytes = 0
-		return
-	}
-	remaining := make([]deferredDelivery, len(r.deferred)-drop)
-	copy(remaining, r.deferred[drop:])
-	r.deferred = remaining
 }
 
-func (r *githubRoutes) recordPendingLocked(orgID string, pending []string, now time.Time) {
+func (r *githubRoutes) recordPendingLocked(orgID string, pending []string) {
 	if r.pendingByRepository == nil {
 		r.pendingByRepository = make(map[string]map[string]struct{})
 		r.pendingByOrganization = make(map[string]map[string]uint64)
@@ -266,7 +323,7 @@ func (r *githubRoutes) recordPendingLocked(orgID string, pending []string, now t
 			if len(r.pendingByRepository[oldestRepo]) == 0 {
 				delete(r.pendingByRepository, oldestRepo)
 			}
-			r.markUnresolvedLocked(orgID, now)
+			r.markUnresolvedLocked(orgID)
 		}
 	}
 }
@@ -323,14 +380,13 @@ func (s *Service) DiscoverOrganizations(ctx context.Context, organizations []ten
 		}
 		var err error
 		if organization.Managed && s.deps.StartManaged {
-			now := s.now()
 			s.githubRoutes.mu.Lock()
 			if s.githubRoutes.unavailable == nil {
 				s.githubRoutes.unavailable = make(map[string]bool)
 			}
 			s.githubRoutes.unavailable[organization.ID] = true
 			if _, loaded := s.githubRoutes.byOrganization[organization.ID]; !loaded {
-				s.githubRoutes.markUnresolvedLocked(organization.ID, now)
+				s.githubRoutes.markUnresolvedLocked(organization.ID)
 			}
 			s.githubRoutes.mu.Unlock()
 			err = s.deps.StartTenant(ctx, &organization)
@@ -359,9 +415,8 @@ func (s *Service) MarkUnresolved(orgID string) {
 	if len(s.deps.Secret) == 0 || orgID == "" {
 		return
 	}
-	now := s.now()
 	s.githubRoutes.mu.Lock()
-	s.githubRoutes.markUnresolvedLocked(orgID, now)
+	s.githubRoutes.markUnresolvedLocked(orgID)
 	s.githubRoutes.mu.Unlock()
 }
 
@@ -396,13 +451,12 @@ func (s *Service) refresh(ctx context.Context, organization tenant.Organization,
 			pending = append(pending, normalized)
 		}
 	}
-	now := s.now()
 	routes.mu.Lock()
 	if len(pending) != 0 {
-		routes.recordPendingLocked(organization.ID, pending, now)
+		routes.recordPendingLocked(organization.ID, pending)
 	}
 	if uncertain {
-		routes.markUnresolvedLocked(organization.ID, now)
+		routes.markUnresolvedLocked(organization.ID)
 	}
 	if routes.orgRefreshes == nil {
 		routes.orgRefreshes = make(map[string]*orgRefresh)
@@ -467,7 +521,6 @@ func (s *Service) executeRefreshBatch(ctx context.Context, organization tenant.O
 
 func (s *Service) runRefresh(ctx context.Context, organization tenant.Organization) error {
 	routes := &s.githubRoutes
-	now := s.now()
 	routes.mu.Lock()
 	if routes.byRepository == nil {
 		routes.byRepository = make(map[string]map[string]struct{})
@@ -478,7 +531,7 @@ func (s *Service) runRefresh(ctx context.Context, organization tenant.Organizati
 	}
 	if _, loaded := routes.byOrganization[organization.ID]; !loaded {
 		routes.unavailable[organization.ID] = true
-		routes.markUnresolvedLocked(organization.ID, now)
+		routes.markUnresolvedLocked(organization.ID)
 	}
 	refreshSeq := routes.pendingSeq
 	routes.mu.Unlock()
@@ -494,7 +547,7 @@ func (s *Service) runRefresh(ctx context.Context, organization tenant.Organizati
 	if err != nil {
 		routes.unavailable[organization.ID] = true
 		if _, loaded := routes.byOrganization[organization.ID]; !loaded {
-			routes.markUnresolvedLocked(organization.ID, s.now())
+			routes.markUnresolvedLocked(organization.ID)
 		}
 		routes.mu.Unlock()
 		return err
@@ -530,7 +583,8 @@ func (s *Service) runRefresh(ctx context.Context, organization tenant.Organizati
 		}
 	}
 	var toReplay []deferredDelivery
-	var overflowed bool
+	var overflowEvicted []evictedDelivery
+	var overflowGUIDs []string
 	var overflowSince, overflowBefore time.Time
 	var evictedSeqSnapshot uint64
 	if unresolved := routes.unresolved[organization.ID]; unresolved != nil {
@@ -542,23 +596,46 @@ func (s *Service) runRefresh(ctx context.Context, organization tenant.Organizati
 				toReplay = append(toReplay, delivery)
 			}
 		}
-		if unresolved.sinceDeliverySeq < routes.evictedThroughSeq && len(repoSet) != 0 {
-			overflowed = true
-			evictedSeqSnapshot = routes.evictedThroughSeq
-			overflowSince = unresolved.sinceTime
-			overflowBefore = routes.evictedBefore
-			if overflowBefore.Before(overflowSince) {
-				overflowBefore = overflowSince
+		if len(repoSet) != 0 && len(routes.evicted) != 0 {
+			var seenGUIDs map[string]struct{}
+			for _, evicted := range routes.evicted {
+				if evicted.seq <= unresolved.sinceDeliverySeq || slices.Contains(evicted.delivered, organization.ID) {
+					continue
+				}
+				if _, ok := repoSet[evicted.repository]; !ok {
+					continue
+				}
+				overflowEvicted = append(overflowEvicted, evicted)
+				if evicted.seq > evictedSeqSnapshot {
+					evictedSeqSnapshot = evicted.seq
+				}
+				if overflowSince.IsZero() || evicted.receivedAt.Before(overflowSince) {
+					overflowSince = evicted.receivedAt
+				}
+				if evicted.receivedAt.After(overflowBefore) {
+					overflowBefore = evicted.receivedAt
+				}
+				if evicted.deliveryID != "" {
+					if seenGUIDs == nil {
+						seenGUIDs = make(map[string]struct{})
+					}
+					if _, exists := seenGUIDs[evicted.deliveryID]; !exists {
+						seenGUIDs[evicted.deliveryID] = struct{}{}
+						overflowGUIDs = append(overflowGUIDs, evicted.deliveryID)
+					}
+				}
 			}
-			overflowBefore = overflowBefore.Add(time.Nanosecond)
+			if !overflowBefore.IsZero() {
+				overflowBefore = overflowBefore.Add(time.Nanosecond)
+			}
 		}
-		if len(toReplay) == 0 && !overflowed && unresolved.eventSeq <= refreshSeq {
+		if len(toReplay) == 0 && len(overflowGUIDs) == 0 && unresolved.eventSeq <= refreshSeq {
 			routes.deleteUnresolvedLocked(organization.ID)
 			routes.pruneDeferredLocked()
 		}
 	}
 	delete(routes.unavailable, organization.ID)
-	if len(toReplay) == 0 && !overflowed {
+	if len(toReplay) == 0 && len(overflowGUIDs) == 0 {
 		routes.mu.Unlock()
 		return nil
 	}
@@ -566,16 +643,16 @@ func (s *Service) runRefresh(ctx context.Context, organization tenant.Organizati
 
 	var replayErr error
 	overflowReplayed := false
-	if overflowed {
+	if len(overflowGUIDs) != 0 {
 		if s.deps.ReplayOverflow != nil {
-			replayErr = s.deps.ReplayOverflow(ctx, organization, overflowSince, overflowBefore)
+			replayErr = s.deps.ReplayOverflow(ctx, organization, overflowSince, overflowBefore, overflowGUIDs)
 			if replayErr == nil {
 				overflowReplayed = true
 			}
 		} else {
 			overflowReplayed = true
 			if s.deps.Logger != nil {
-				s.deps.Logger.Warn("deferred GitHub webhook replay buffer overflowed while organization was unresolved", "organization", organization.ID, "since", overflowSince, "before", overflowBefore)
+				s.deps.Logger.Warn("deferred GitHub webhook replay buffer overflowed while organization was unresolved", "organization", organization.ID, "since", overflowSince, "before", overflowBefore, "deliveries", len(overflowGUIDs))
 			}
 		}
 	}
@@ -595,6 +672,10 @@ func (s *Service) runRefresh(ctx context.Context, organization tenant.Organizati
 	if replayErr != nil {
 		routes.unavailable[organization.ID] = true
 		if cur := routes.unresolved[organization.ID]; cur != nil {
+			if overflowReplayed {
+				routes.markEvictedDeliveredLocked(organization.ID, overflowEvicted, evictedSeqSnapshot)
+			}
+			routes.markDeferredDeliveredLocked(organization.ID, toReplay, lastDeliveredSeq)
 			if cur.eventSeq <= refreshSeq {
 				advanceSeq := lastDeliveredSeq
 				if overflowReplayed && evictedSeqSnapshot > advanceSeq {
@@ -602,18 +683,18 @@ func (s *Service) runRefresh(ctx context.Context, organization tenant.Organizati
 				}
 				routes.advanceUnresolvedLocked(cur, advanceSeq)
 				routes.pruneDeferredLocked()
-			} else {
-				routes.markDeferredDeliveredLocked(organization.ID, toReplay, lastDeliveredSeq)
 			}
 		}
 		return replayErr
 	}
 	if cur := routes.unresolved[organization.ID]; cur != nil {
+		if overflowReplayed {
+			routes.markEvictedDeliveredLocked(organization.ID, overflowEvicted, evictedSeqSnapshot)
+		}
+		routes.markDeferredDeliveredLocked(organization.ID, toReplay, lastDeliveredSeq)
 		if cur.eventSeq <= refreshSeq {
 			routes.deleteUnresolvedLocked(organization.ID)
 			routes.pruneDeferredLocked()
-		} else {
-			routes.markDeferredDeliveredLocked(organization.ID, toReplay, lastDeliveredSeq)
 		}
 	}
 	delete(routes.unavailable, organization.ID)
@@ -697,7 +778,7 @@ func (s *Service) Webhook(c echo.Context) error {
 	unavailable := s.githubRoutes.discoveryPending || targetUnavailable || (len(ids) == 0 && (len(s.githubRoutes.unavailable) != 0 || len(s.githubRoutes.unresolved) != 0))
 	var evictedCount int
 	if !unavailable && len(ids) != 0 && len(s.githubRoutes.unresolved) != 0 {
-		evictedCount = s.githubRoutes.recordDeferredLocked(repository, path, payload, ids, s.now())
+		evictedCount = s.githubRoutes.recordDeferredLocked(deliveryID, repository, path, payload, ids, s.now())
 	}
 	s.githubRoutes.mu.Unlock()
 	if evictedCount > 0 && s.deps.Logger != nil {
@@ -748,7 +829,7 @@ type Deps struct {
 	ServiceCall          func(context.Context, tenant.Organization, string, any, func(*cloudassert.Claims)) (int, []byte, error)
 	Claims               func(tenant.Organization, string, string, string, []byte) (cloudassert.Claims, error)
 	SignedCall           func(context.Context, tenant.Organization, cloudassert.Claims, []byte, string) (int, []byte, error)
-	ReplayOverflow       func(context.Context, tenant.Organization, time.Time, time.Time) error
+	ReplayOverflow       func(context.Context, tenant.Organization, time.Time, time.Time, []string) error
 	OrganizationNotFound error
 }
 

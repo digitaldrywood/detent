@@ -2,6 +2,7 @@ package cloudentry
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -16,7 +18,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/digitaldrywood/detent/internal/cloudentry/webhooks"
 	"github.com/digitaldrywood/detent/internal/testenv"
 )
 
@@ -1230,5 +1234,112 @@ func TestPendingGitHubRepositories(t *testing.T) {
 		if len(got) != 1 || got[0] != "example-org/shared" {
 			t.Fatalf("got %v, want [example-org/shared]", got)
 		}
+	})
+}
+
+func TestAsyncGitHubRouteRefreshIsolatesSlowTenantWorkers(t *testing.T) {
+	alphaBlocked := make(chan struct{})
+	releaseAlpha := make(chan struct{})
+	var releaseAlphaOnce sync.Once
+	var alphaRefreshCalls atomic.Int64
+	var betaRefreshCalls atomic.Int64
+
+	transport := func(organization Organization) (http.RoundTripper, error) {
+		return roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+			if request.URL.Path != "/internal/v1/github/repositories" {
+				return nil, fmt.Errorf("unexpected tenant path %s", request.URL.Path)
+			}
+			switch organization.ID {
+			case "org_alpha":
+				if alphaRefreshCalls.Add(1) == 1 {
+					close(alphaBlocked)
+					select {
+					case <-releaseAlpha:
+					case <-request.Context().Done():
+						return nil, request.Context().Err()
+					}
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`["example-org/alpha"]`)), Request: request}, nil
+			case "org_beta":
+				betaRefreshCalls.Add(1)
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`["example-org/beta"]`)), Request: request}, nil
+			default:
+				return nil, fmt.Errorf("unexpected organization %s", organization.ID)
+			}
+		}), nil
+	}
+
+	key := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
+	service := &Service{
+		config: Config{
+			Issuer:              "entry",
+			SigningKey:          key,
+			GitHubWebhookSecret: []byte("example-webhook-secret"),
+			Logger:              slog.New(slog.DiscardHandler),
+			Now:                 time.Now,
+			Transport:           transport,
+		},
+	}
+	service.githubWebhooks = webhooks.New(webhooks.Deps{
+		Secret:               service.config.GitHubWebhookSecret,
+		Logger:               service.config.Logger,
+		ServiceCall:          service.serviceCall,
+		Claims:               service.claims,
+		SignedCall:           service.signedCall,
+		OrganizationNotFound: ErrOrganizationNotFound,
+	})
+	t.Cleanup(func() {
+		releaseAlphaOnce.Do(func() { close(releaseAlpha) })
+		service.closeGitHubRouteRefreshes()
+	})
+
+	alpha := Organization{ID: "org_alpha", State: "ready", Generation: 1}
+	beta := Organization{ID: "org_beta", State: "ready", Generation: 1}
+
+	service.enqueueGitHubRouteRefresh(alpha)
+	select {
+	case <-alphaBlocked:
+	case <-t.Context().Done():
+		t.Fatal("alpha async refresh did not start")
+	}
+
+	for range maxAsyncGitHubRouteRefreshes + 4 {
+		service.enqueueGitHubRouteRefresh(alpha)
+	}
+
+	service.routeRefreshMu.Lock()
+	workers := service.routeRefreshWorkers
+	queuedLen := len(service.routeRefreshOrder)
+	_, alphaDirty := service.routeRefreshDirty[alpha.ID]
+	service.routeRefreshMu.Unlock()
+	if workers != 1 {
+		t.Fatalf("routeRefreshWorkers = %d after repeated enqueue for in-flight org, want 1", workers)
+	}
+	if queuedLen != 0 {
+		t.Fatalf("routeRefreshOrder len = %d while org is in-flight, want 0", queuedLen)
+	}
+	if !alphaDirty {
+		t.Fatal("expected in-flight org to be marked dirty for follow-up refresh")
+	}
+
+	service.enqueueGitHubRouteRefresh(beta)
+	testenv.WaitUntil(t, t.Context(), func() error {
+		if betaRefreshCalls.Load() != 1 {
+			return errors.New("waiting for healthy beta async refresh while alpha is blocked")
+		}
+		return nil
+	})
+
+	releaseAlphaOnce.Do(func() { close(releaseAlpha) })
+	testenv.WaitUntil(t, t.Context(), func() error {
+		if alphaRefreshCalls.Load() != 2 {
+			return errors.New("waiting for dirty alpha follow-up refresh")
+		}
+		service.routeRefreshMu.Lock()
+		defer service.routeRefreshMu.Unlock()
+		if service.routeRefreshWorkers != 0 || len(service.routeRefreshInFlight) != 0 || len(service.routeRefreshDirty) != 0 {
+			return errors.New("waiting for async refresh workers to drain")
+		}
+		return nil
 	})
 }

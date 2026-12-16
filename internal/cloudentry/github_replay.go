@@ -87,11 +87,11 @@ func (s *Service) replayGitHubDeliveries(ctx context.Context, since, before time
 	s.config.Logger.Info("replay GitHub App deliveries", "requested", count, "since", since, "before", before)
 }
 
-func (s *Service) replayGitHubOverflowDeliveries(ctx context.Context, organization Organization, since, before time.Time) error {
+func (s *Service) replayGitHubOverflowDeliveries(ctx context.Context, organization Organization, since, before time.Time, deliveryGUIDs []string) error {
 	if s.config.GitHubApp == nil || len(s.config.GitHubWebhookSecret) == 0 {
 		return nil
 	}
-	if since.IsZero() {
+	if since.IsZero() || len(deliveryGUIDs) == 0 {
 		return nil
 	}
 	start := since.UTC().Truncate(time.Second)
@@ -99,7 +99,16 @@ func (s *Service) replayGitHubOverflowDeliveries(ctx context.Context, organizati
 	if !start.Before(end) {
 		return nil
 	}
-	count, err := s.requestGitHubRedeliveriesFiltered(ctx, start, end, true)
+	targetGUIDs := make(map[string]struct{}, len(deliveryGUIDs))
+	for _, guid := range deliveryGUIDs {
+		if guid != "" {
+			targetGUIDs[guid] = struct{}{}
+		}
+	}
+	if len(targetGUIDs) == 0 {
+		return nil
+	}
+	count, err := s.requestGitHubRedeliveriesFiltered(ctx, start, end, targetGUIDs)
 	if err != nil {
 		return err
 	}
@@ -108,10 +117,10 @@ func (s *Service) replayGitHubOverflowDeliveries(ctx context.Context, organizati
 }
 
 func (s *Service) requestGitHubRedeliveries(ctx context.Context, since, before time.Time) (int, error) {
-	return s.requestGitHubRedeliveriesFiltered(ctx, since, before, false)
+	return s.requestGitHubRedeliveriesFiltered(ctx, since, before, nil)
 }
 
-func (s *Service) requestGitHubRedeliveriesFiltered(ctx context.Context, since, before time.Time, includeAccepted bool) (int, error) {
+func (s *Service) requestGitHubRedeliveriesFiltered(ctx context.Context, since, before time.Time, targetGUIDs map[string]struct{}) (int, error) {
 	token, err := github.NewAppTokenSource(*s.config.GitHubApp)
 	if err != nil {
 		return 0, err
@@ -136,6 +145,11 @@ func (s *Service) requestGitHubRedeliveriesFiltered(ctx context.Context, since, 
 			if !delivery.DeliveredAt.Before(before) || delivery.GUID == "" || delivery.ID <= 0 {
 				continue
 			}
+			if targetGUIDs != nil {
+				if _, ok := targetGUIDs[delivery.GUID]; !ok {
+					continue
+				}
+			}
 			previous, ok := latest[delivery.GUID]
 			if !ok || delivery.DeliveredAt.After(previous.DeliveredAt) || delivery.DeliveredAt.Equal(previous.DeliveredAt) && delivery.ID > previous.ID {
 				latest[delivery.GUID] = delivery
@@ -147,7 +161,7 @@ func (s *Service) requestGitHubRedeliveriesFiltered(ctx context.Context, since, 
 	}
 	deliveries := make([]int64, 0, len(latest))
 	for _, delivery := range latest {
-		if includeAccepted {
+		if targetGUIDs != nil {
 			deliveries = append(deliveries, delivery.ID)
 			continue
 		}

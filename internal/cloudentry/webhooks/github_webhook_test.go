@@ -606,15 +606,25 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 					ReadyOrganization: func(_ context.Context, id string) (tenant.Organization, error) {
 						return tenant.Organization{ID: id, State: "ready", Generation: 1}, nil
 					},
-					ReplayOverflow: func(_ context.Context, _ tenant.Organization, since, before time.Time) error {
+					ReplayOverflow: func(_ context.Context, _ tenant.Organization, since, before time.Time, deliveryGUIDs []string) error {
 						overflowCalls.Add(1)
 						if failOverflowReplay.Load() {
 							return errors.New("simulated GitHub redelivery outage")
+						}
+						guidSet := make(map[string]struct{}, len(deliveryGUIDs))
+						for _, guid := range deliveryGUIDs {
+							if !strings.HasPrefix(guid, "shared-") {
+								return fmt.Errorf("unexpected non-shared overflow GUID %q", guid)
+							}
+							guidSet[guid] = struct{}{}
 						}
 						logMu.Lock()
 						snapshot := slices.Clone(deliveryLog)
 						logMu.Unlock()
 						for _, item := range snapshot {
+							if _, ok := guidSet[item.deliveryID]; !ok {
+								continue
+							}
 							if item.receivedAt.Before(since) || !item.receivedAt.Before(before) {
 								continue
 							}
@@ -712,9 +722,9 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 						t.Fatalf("alpha missed shared delivery %s after overflow recovery (got %v)", id, alphaDelivered)
 					}
 				}
-				if betaDelivered["beta-beyond-00"] == 0 || betaDelivered["beta-beyond-01"] == 0 || betaDelivered["beta-beyond-02"] == 0 {
+				if betaDelivered["beta-beyond-00"] != 1 || betaDelivered["beta-beyond-01"] != 1 || betaDelivered["beta-beyond-02"] != 1 || betaDelivered["beta-fill-00"] != 1 {
 					deliveredMu.Unlock()
-					t.Fatalf("beta missed healthy deliveries beyond buffer limit: %v", betaDelivered)
+					t.Fatalf("beta exclusive deliveries should be delivered once without overflow redelivery: %v", betaDelivered)
 				}
 				deliveredMu.Unlock()
 
@@ -738,10 +748,10 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 			base := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 			const unresolvedCount = 1000
 			for i := range unresolvedCount {
-				routes.markUnresolvedLocked(fmt.Sprintf("org_%04d", i), base)
+				routes.markUnresolvedLocked(fmt.Sprintf("org_%04d", i))
 			}
 			for i := range maxDeferredDeliveries + 5 {
-				routes.recordDeferredLocked("example-org/beta", "/p", []byte("payload"), []string{"org_beta"}, base.Add(time.Duration(i+1)*time.Second))
+				routes.recordDeferredLocked(fmt.Sprintf("beta-%03d", i), "example-org/beta", "/p", []byte("payload"), []string{"org_beta"}, base.Add(time.Duration(i+1)*time.Second))
 			}
 			if len(routes.unresolved) != unresolvedCount || len(routes.unresolvedHeap) != unresolvedCount {
 				t.Fatalf("overflow evicted unresolved tenants: unresolved=%d heap=%d want=%d", len(routes.unresolved), len(routes.unresolvedHeap), unresolvedCount)
@@ -752,9 +762,129 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 			if routes.evictedThroughSeq != 5 {
 				t.Fatalf("evictedThroughSeq = %d, want 5", routes.evictedThroughSeq)
 			}
-			routes.markUnresolvedLocked("org_newer", base.Add(2*time.Minute))
+			routes.markUnresolvedLocked("org_newer")
 			if routes.unresolved["org_newer"].sinceDeliverySeq < routes.evictedThroughSeq {
 				t.Fatalf("newer unresolved org should not be marked overflowed by prior evictions: since=%d evicted=%d", routes.unresolved["org_newer"].sinceDeliverySeq, routes.evictedThroughSeq)
+			}
+		})
+
+		t.Run("overflow replay scopes to missed tenant repos and does not repeat across concurrent MarkUnresolved", func(t *testing.T) {
+			secret := []byte("example-webhook-secret")
+			var clockMu sync.Mutex
+			currentTime := time.Date(2026, 12, 16, 11, 0, 0, 0, time.UTC)
+			nextTime := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				currentTime = currentTime.Add(time.Second)
+				return currentTime
+			}
+
+			var alphaRepos atomic.Value
+			alphaRepos.Store(`["example-org/alpha"]`)
+			transport := func(organization tenant.Organization) (http.RoundTripper, error) {
+				return roundTripper(func(request *http.Request) (*http.Response, error) {
+					status, raw := http.StatusOK, `["example-org/beta","example-org/shared"]`
+					switch request.URL.Path {
+					case "/internal/v1/github/repositories":
+						if organization.ID == "org_alpha" {
+							raw = alphaRepos.Load().(string)
+						}
+					case "/internal/v1/github/webhook":
+						status, raw = http.StatusAccepted, `{"duplicate":false}`
+					default:
+						return nil, errors.New("unexpected tenant request")
+					}
+					return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(raw)), Request: request}, nil
+				}), nil
+			}
+
+			var overflowMu sync.Mutex
+			var overflowBatches [][]string
+			var markDuringReplay atomic.Bool
+			var service *Service
+			caller := tenantcall.New(tenantcall.Deps{Issuer: "entry", SigningKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), Now: time.Now, Transport: transport})
+			service = New(Deps{
+				Secret:               secret,
+				Logger:               slog.New(slog.DiscardHandler),
+				Now:                  nextTime,
+				OrganizationNotFound: errors.New("organization is not registered"),
+				ServiceCall:          caller.ServiceCall,
+				Claims:               caller.Claims,
+				SignedCall:           caller.SignedCall,
+				ReadyOrganization: func(_ context.Context, id string) (tenant.Organization, error) {
+					return tenant.Organization{ID: id, State: "ready", Generation: 1}, nil
+				},
+				ReplayOverflow: func(_ context.Context, _ tenant.Organization, _, _ time.Time, deliveryGUIDs []string) error {
+					overflowMu.Lock()
+					overflowBatches = append(overflowBatches, slices.Clone(deliveryGUIDs))
+					overflowMu.Unlock()
+					if markDuringReplay.Swap(false) {
+						service.MarkUnresolved("org_alpha")
+					}
+					return nil
+				},
+			})
+			entry := echo.New()
+			entry.POST("/api/v1/webhooks/github", service.Webhook)
+
+			alpha := tenant.Organization{ID: "org_alpha", State: "ready", Generation: 1}
+			beta := tenant.Organization{ID: "org_beta", State: "ready", Generation: 1}
+			if err := service.Refresh(t.Context(), alpha); err != nil {
+				t.Fatal(err)
+			}
+			if err := service.Refresh(t.Context(), beta); err != nil {
+				t.Fatal(err)
+			}
+
+			webhook := func(repo, deliveryID string) {
+				t.Helper()
+				payload := `{"repository":{"full_name":"` + repo + `"}}`
+				mac := hmac.New(sha256.New, secret)
+				_, _ = mac.Write([]byte(payload))
+				request := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/github", strings.NewReader(payload)).WithContext(t.Context())
+				request.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+				request.Header.Set("X-GitHub-Delivery", deliveryID)
+				request.Header.Set("X-GitHub-Event", "issues")
+				response := httptest.NewRecorder()
+				entry.ServeHTTP(response, request)
+				if response.Code != http.StatusAccepted {
+					t.Fatalf("webhook %s (%s) status=%d body=%s", deliveryID, repo, response.Code, response.Body.String())
+				}
+			}
+
+			service.MarkUnresolved(alpha.ID)
+			webhook("example-org/alpha", "alpha-already-delivered")
+			for i := range maxDeferredDeliveries + 4 {
+				webhook("example-org/beta", fmt.Sprintf("beta-only-%02d", i))
+			}
+			if err := service.Refresh(t.Context(), alpha); err != nil {
+				t.Fatalf("refresh with no missed shared deliveries failed: %v", err)
+			}
+			overflowMu.Lock()
+			gotZero := len(overflowBatches)
+			overflowMu.Unlock()
+			if gotZero != 0 {
+				t.Fatalf("ReplayOverflow called %d times when only other-tenant or already-delivered webhooks were evicted, want 0", gotZero)
+			}
+
+			service.MarkUnresolved(alpha.ID)
+			webhook("example-org/shared", "shared-missed-01")
+			for i := range maxDeferredDeliveries + 4 {
+				webhook("example-org/beta", fmt.Sprintf("beta-evict-%02d", i))
+			}
+			alphaRepos.Store(`["example-org/alpha","example-org/shared"]`)
+			markDuringReplay.Store(true)
+			if err := service.Refresh(t.Context(), alpha); err != nil {
+				t.Fatalf("first refresh failed: %v", err)
+			}
+			if err := service.Refresh(t.Context(), alpha); err != nil {
+				t.Fatalf("second refresh failed: %v", err)
+			}
+			overflowMu.Lock()
+			batches := slices.Clone(overflowBatches)
+			overflowMu.Unlock()
+			if len(batches) != 1 || !slices.Equal(batches[0], []string{"shared-missed-01"}) {
+				t.Fatalf("ReplayOverflow batches = %v, want [[shared-missed-01]]", batches)
 			}
 		})
 	})
@@ -1190,16 +1320,16 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 	t.Run("unresolved heap tracks minimum cursor across out-of-order recovery and partial advancement", func(t *testing.T) {
 		var routes githubRoutes
 		base := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
-		routes.markUnresolvedLocked("org_a", base)
-		if evicted := routes.recordDeferredLocked("example-org/r1", "/p1", []byte("111"), []string{"org_healthy"}, base.Add(time.Second)); evicted != 0 {
+		routes.markUnresolvedLocked("org_a")
+		if evicted := routes.recordDeferredLocked("d1", "example-org/r1", "/p1", []byte("111"), []string{"org_healthy"}, base.Add(time.Second)); evicted != 0 {
 			t.Fatalf("unexpected eviction recording d1: %d", evicted)
 		}
-		routes.markUnresolvedLocked("org_b", base.Add(2*time.Second))
-		if evicted := routes.recordDeferredLocked("example-org/r2", "/p2", []byte("2222"), []string{"org_healthy"}, base.Add(3*time.Second)); evicted != 0 {
+		routes.markUnresolvedLocked("org_b")
+		if evicted := routes.recordDeferredLocked("d2", "example-org/r2", "/p2", []byte("2222"), []string{"org_healthy"}, base.Add(3*time.Second)); evicted != 0 {
 			t.Fatalf("unexpected eviction recording d2: %d", evicted)
 		}
-		routes.markUnresolvedLocked("org_c", base.Add(4*time.Second))
-		if evicted := routes.recordDeferredLocked("example-org/r3", "/p3", []byte("33333"), []string{"org_healthy"}, base.Add(5*time.Second)); evicted != 0 {
+		routes.markUnresolvedLocked("org_c")
+		if evicted := routes.recordDeferredLocked("d3", "example-org/r3", "/p3", []byte("33333"), []string{"org_healthy"}, base.Add(5*time.Second)); evicted != 0 {
 			t.Fatalf("unexpected eviction recording d3: %d", evicted)
 		}
 

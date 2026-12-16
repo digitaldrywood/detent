@@ -109,6 +109,14 @@ func (s *Service) enqueueGitHubRouteRefresh(organization Organization) {
 		return
 	}
 	s.githubWebhooks.MarkUnresolved(organization.ID)
+	if _, inFlight := s.routeRefreshInFlight[organization.ID]; inFlight {
+		if s.routeRefreshDirty == nil {
+			s.routeRefreshDirty = make(map[string]Organization)
+		}
+		s.routeRefreshDirty[organization.ID] = organization
+		s.routeRefreshMu.Unlock()
+		return
+	}
 	if s.routeRefreshQueued == nil {
 		s.routeRefreshQueued = make(map[string]Organization)
 	}
@@ -170,6 +178,10 @@ func (s *Service) runAsyncGitHubRouteRefreshWorker(stop <-chan struct{}) {
 		}
 		organization := s.routeRefreshQueued[orgID]
 		delete(s.routeRefreshQueued, orgID)
+		if s.routeRefreshInFlight == nil {
+			s.routeRefreshInFlight = make(map[string]struct{})
+		}
+		s.routeRefreshInFlight[orgID] = struct{}{}
 		s.routeRefreshMu.Unlock()
 
 		refreshCtx, cancel := context.WithTimeout(baseCtx, githubRouteRefreshTimeout)
@@ -178,6 +190,30 @@ func (s *Service) runAsyncGitHubRouteRefreshWorker(stop <-chan struct{}) {
 		if err != nil && baseCtx.Err() == nil {
 			s.config.Logger.Warn("shared entry GitHub route refresh failed after proxy error", "organization", organization.ID, "error", err)
 		}
+
+		s.routeRefreshMu.Lock()
+		delete(s.routeRefreshInFlight, orgID)
+		if dirtyOrg, dirty := s.routeRefreshDirty[orgID]; dirty {
+			delete(s.routeRefreshDirty, orgID)
+			if !s.routeRefreshClosed {
+				if _, alreadyQueued := s.routeRefreshQueued[orgID]; !alreadyQueued {
+					if len(s.routeRefreshOrder) >= maxQueuedGitHubRouteRefreshes {
+						s.githubWebhooks.MarkUnavailable(orgID)
+						s.routeRefreshMu.Unlock()
+						s.config.Logger.Warn("shared entry GitHub route refresh queue full; marking organization unavailable", "organization", orgID)
+						continue
+					}
+					if s.routeRefreshQueued == nil {
+						s.routeRefreshQueued = make(map[string]Organization)
+					}
+					s.routeRefreshQueued[orgID] = dirtyOrg
+					s.routeRefreshOrder = append(s.routeRefreshOrder, orgID)
+				} else {
+					s.routeRefreshQueued[orgID] = dirtyOrg
+				}
+			}
+		}
+		s.routeRefreshMu.Unlock()
 	}
 }
 
@@ -189,6 +225,7 @@ func (s *Service) closeGitHubRouteRefreshes() {
 			close(s.routeRefreshStop)
 		}
 		s.routeRefreshQueued = nil
+		s.routeRefreshDirty = nil
 		s.routeRefreshOrder = nil
 	}
 	s.routeRefreshMu.Unlock()
