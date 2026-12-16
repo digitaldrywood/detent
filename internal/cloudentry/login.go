@@ -16,7 +16,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
-	"github.com/digitaldrywood/detent/internal/httpratelimit"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/readableurl"
 	"github.com/digitaldrywood/detent/internal/web/templates"
@@ -29,24 +28,20 @@ const (
 	loginStartRateBurst          = 30
 )
 
-func (s *Service) loginStartThrottle() echo.MiddlewareFunc {
-	limiter := httpratelimit.New(loginStartRatePerMinute, loginStartRateBurst)
-	clientIP := echo.ExtractIPFromXFFHeader(echo.TrustLoopback(true), echo.TrustPrivateNet(false), echo.TrustLinkLocal(false))
-	return func(next echo.HandlerFunc) echo.HandlerFunc {
-		return func(c echo.Context) error {
-			allowed, remaining := limiter.Allow(clientIP(c.Request()), s.config.Now())
-			c.Response().Header().Set("X-RateLimit-Limit", strconv.Itoa(limiter.Limit()))
-			c.Response().Header().Set("X-RateLimit-Remaining", strconv.Itoa(remaining))
-			if !allowed {
-				c.Response().Header().Set("Retry-After", "60")
-				flow := "login_start"
-				if c.Path() == "/invite" {
-					flow = "invitation_start"
-				}
-				return s.loginDenied(c, http.StatusTooManyRequests, "Too many sign-in attempts. Try again in a minute.", auth.HostedDenial{Flow: flow, Reason: "rate_limited"})
+func (s *Service) loginStartThrottle(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		allowed, remaining := s.loginStartLimiter.Allow(s.loginStartClientIP(c.Request()), s.config.Now())
+		c.Response().Header().Set("X-RateLimit-Limit", strconv.Itoa(s.loginStartLimiter.Limit()))
+		c.Response().Header().Set("X-RateLimit-Remaining", strconv.Itoa(remaining))
+		if !allowed {
+			c.Response().Header().Set("Retry-After", "60")
+			flow := "login_start"
+			if c.Path() == "/invite" {
+				flow = "invitation_start"
 			}
-			return next(c)
+			return s.loginDenied(c, http.StatusTooManyRequests, "Too many sign-in attempts. Try again in a minute.", auth.HostedDenial{Flow: flow, Reason: "rate_limited"})
 		}
+		return next(c)
 	}
 }
 
