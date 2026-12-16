@@ -11,6 +11,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/cloudentry/tenant"
+	"github.com/digitaldrywood/detent/internal/hubserver"
 )
 
 const (
@@ -116,24 +117,29 @@ func (s *Service) platformOrganizations(ctx context.Context) (_ []platformOrgani
 	return result, rows.Err()
 }
 
+type readyTenantTarget struct {
+	index        int
+	organization Organization
+}
+
 func (s *Service) eachReadyTenant(parent context.Context, ids []string, visit func(context.Context, int, Organization)) {
-	type target struct {
-		index        int
-		organization Organization
-	}
-	var targets []target
+	var targets []readyTenantTarget
 	for index, id := range ids {
 		if organization, err := s.readyOrganization(parent, id); err == nil {
-			targets = append(targets, target{index, organization})
+			targets = append(targets, readyTenantTarget{index: index, organization: organization})
 		}
 	}
+	s.eachReadyTenantTargets(parent, targets, visit)
+}
+
+func (s *Service) eachReadyTenantTargets(parent context.Context, targets []readyTenantTarget, visit func(context.Context, int, Organization)) {
 	deadline := s.config.platformDeadline
 	if deadline == 0 {
 		deadline = platformRequestDeadline
 	}
 	ctx, cancel := context.WithTimeout(parent, deadline)
 	defer cancel()
-	work := make(chan target)
+	work := make(chan readyTenantTarget)
 	var wait sync.WaitGroup
 	for range min(platformTenantWorkers, len(targets)) {
 		wait.Go(func() {
@@ -232,12 +238,14 @@ func (s *Service) platformHealthJSON(c echo.Context) error {
 	}
 	ctx := c.Request().Context()
 	var hubs []platformTenantHealth
+	var sharedHealth hubserver.MigrationHealth
+	var sharedErr error
 	var err error
 	if host := s.sharedHub; host != nil {
 		err = s.registry.store.db.PingContext(ctx)
 		if err == nil {
-			_, healthErr := host.runtime.Health(ctx)
-			hubs = []platformTenantHealth{{ID: "shared", Name: "Shared Hub", Running: healthErr == nil}}
+			sharedHealth, sharedErr = host.runtime.Health(ctx)
+			hubs = []platformTenantHealth{{ID: "shared", Name: "Shared Hub", Running: sharedErr == nil}}
 		}
 	} else {
 		var organizations []Organization
@@ -249,8 +257,10 @@ func (s *Service) platformHealthJSON(c echo.Context) error {
 	registry := map[string]any{"ok": err == nil}
 	result := map[string]any{"registry": registry}
 	if err != nil {
+		result["release_health"] = s.unavailableHealthSnapshot().body
 		return c.JSON(http.StatusOK, result)
 	}
+	result["release_health"] = s.operatorReleaseHealth(ctx, sharedHealth, sharedErr, hubs)
 	running := 0
 	for _, hub := range hubs {
 		if hub.Running {

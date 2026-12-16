@@ -192,10 +192,9 @@ func (r *Registry) ReadyOrganizationsPage(ctx context.Context, after string, lim
 	return result, rows.Err()
 }
 
-func (r *Registry) HealthAggregate(ctx context.Context) (readyCount, pendingCount int, err error) {
+func (r *Registry) HealthPresence(ctx context.Context) (hasReady, hasPending bool, err error) {
 	err = r.store.db.QueryRowContext(ctx, `SELECT
-  count(*) FILTER (WHERE state = 'ready'),
-  count(*) FILTER (WHERE state NOT IN ('ready', 'failed', 'disabled', 'deleting', 'deleted'))
-FROM platform.organizations`).Scan(&readyCount, &pendingCount)
-	return readyCount, pendingCount, err
+  EXISTS(SELECT 1 FROM platform.organizations WHERE state = 'ready'),
+  EXISTS(SELECT 1 FROM platform.organizations WHERE state NOT IN ('ready', 'failed', 'disabled', 'deleting', 'deleted'))`).Scan(&hasReady, &hasPending)
+	return hasReady, hasPending, err
 }

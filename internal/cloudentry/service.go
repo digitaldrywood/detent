@@ -21,6 +21,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/labstack/echo/v4"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/digitaldrywood/detent"
 	"github.com/digitaldrywood/detent/internal/activation"
@@ -173,6 +174,13 @@ type Service struct {
 	loginStartLimiter              *httpratelimit.Limiter
 	loginStartAggregateLimiter     *httpratelimit.Limiter
 	loginStartClientIP             echo.IPExtractor
+	healthSnapshot                 atomic.Pointer[healthSnapshot]
+	healthGroup                    singleflight.Group
+	healthSweep                    tenantHealthSweep
+	healthCloseMu                  sync.Mutex
+	healthClosed                   bool
+	healthProbeCancel              context.CancelFunc
+	healthWG                       sync.WaitGroup
 
 	stopWebhookDiscovery context.CancelFunc
 	webhookDiscoveryDone chan struct{}
@@ -330,6 +338,13 @@ func (s *Service) CloseContext(ctx context.Context) error {
 		keyErr = s.keyMCP.Shutdown(ctx)
 		cancel()
 	}
+	s.healthCloseMu.Lock()
+	s.healthClosed = true
+	if s.healthProbeCancel != nil {
+		s.healthProbeCancel()
+	}
+	s.healthCloseMu.Unlock()
+	s.healthWG.Wait()
 	if s.stopWebhookDiscovery != nil {
 		s.stopWebhookDiscovery()
 		<-s.webhookDiscoveryDone
