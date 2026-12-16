@@ -529,9 +529,8 @@ func (s *Service) proxy(c echo.Context) error {
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			if !responseReceived && request.Method != http.MethodGet && request.Method != http.MethodHead && len(s.config.GitHubWebhookSecret) != 0 {
-				pending, _ := requestedGitHubRepositories(request, body)
 				refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request().Context()), githubRouteRefreshTimeout)
-				refreshErr := s.refreshGitHubRoutes(refreshCtx, organization, pending...)
+				refreshErr := s.refreshGitHubRoutes(refreshCtx, organization)
 				cancel()
 				if refreshErr != nil {
 					s.config.Logger.Warn("shared entry GitHub route refresh failed after proxy error", "organization", organization.ID, "error", refreshErr)

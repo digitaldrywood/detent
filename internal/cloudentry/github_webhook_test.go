@@ -551,8 +551,11 @@ func TestSharedEntryProxyGitHubPreHeaderErrorReconcilesRoutes(t *testing.T) {
 	if rec := sendWebhook("example-org/beta"); rec.Code != http.StatusAccepted || betaDeliveries.Load() != 3 {
 		t.Fatalf("beta exclusive webhook after alpha pre-header failure and failed refresh = %d betaDeliveries=%d body=%s", rec.Code, betaDeliveries.Load(), rec.Body.String())
 	}
-	if rec := sendWebhook("example-org/shared-mcp"); rec.Code != http.StatusServiceUnavailable || alphaDeliveries.Load() != 1 || betaDeliveries.Load() != 3 {
-		t.Fatalf("shared-mcp webhook after alpha pre-header failure and failed refresh = %d alphaDeliveries=%d betaDeliveries=%d body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
+	if rec := sendWebhook("example-org/shared-mcp"); rec.Code != http.StatusAccepted || alphaDeliveries.Load() != 1 || betaDeliveries.Load() != 4 {
+		t.Fatalf("shared-mcp webhook for healthy beta after alpha unvalidated pre-header failure = %d alphaDeliveries=%d betaDeliveries=%d body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
+	}
+	if rec := sendWebhook("example-org/alpha-unmapped"); rec.Code != http.StatusServiceUnavailable || alphaDeliveries.Load() != 1 || betaDeliveries.Load() != 4 {
+		t.Fatalf("unmapped webhook after alpha pre-header failure and failed refresh = %d alphaDeliveries=%d betaDeliveries=%d body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
 	}
 
 	failAlphaRefresh.Store(false)
@@ -563,7 +566,7 @@ func TestSharedEntryProxyGitHubPreHeaderErrorReconcilesRoutes(t *testing.T) {
 	if err := f.service.refreshGitHubRoutes(t.Context(), alphaOrg); err != nil {
 		t.Fatal(err)
 	}
-	if rec := sendWebhook("example-org/shared-mcp"); rec.Code != http.StatusAccepted || alphaDeliveries.Load() != 2 || betaDeliveries.Load() != 4 {
+	if rec := sendWebhook("example-org/shared-mcp"); rec.Code != http.StatusAccepted || alphaDeliveries.Load() != 2 || betaDeliveries.Load() != 5 {
 		t.Fatalf("shared-mcp webhook after alpha recovery = %d alphaDeliveries=%d betaDeliveries=%d body=%s", rec.Code, alphaDeliveries.Load(), betaDeliveries.Load(), rec.Body.String())
 	}
 }
@@ -639,18 +642,16 @@ func TestPendingGitHubRepositories(t *testing.T) {
 			want:     []string{"example-org/shared"},
 		},
 		{
-			name:    "integration repository bind without response headers",
+			name:    "integration repository bind without response headers ignored",
 			method:  http.MethodPost,
 			path:    "/api/v2/organizations/org_alpha/projects/prj_1/integration/repository",
 			reqBody: `{"repository":"Example-Org/Shared"}`,
-			want:    []string{"example-org/shared"},
 		},
 		{
-			name:    "mcp bind_native_repository without response headers",
+			name:    "mcp bind_native_repository without response headers ignored",
 			method:  http.MethodPost,
 			path:    "/organizations/org_alpha/mcp",
 			reqBody: `{"method":"tools/call","params":{"name":"bind_native_repository","arguments":{"input":{"repository":"Example-Org/Shared"}}}}`,
-			want:    []string{"example-org/shared"},
 		},
 		{
 			name:    "unrelated mutation ignored",

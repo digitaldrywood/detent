@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/cloudentry/tenant"
 	"github.com/digitaldrywood/detent/internal/cloudentry/tenantcall"
+	"github.com/digitaldrywood/detent/internal/testenv"
 )
 
 func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
@@ -53,7 +55,7 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 		loaded        bool
 		pendingStatus int
 	}{
-		{name: "blocked first load refuses webhook until ownership is known", pendingStatus: http.StatusServiceUnavailable},
+		{name: "blocked first load serves healthy mapped tenant while refusing unmapped webhook", pendingStatus: http.StatusServiceUnavailable},
 		{name: "blocked refresh serves previous routes for both tenants", loaded: true, pendingStatus: http.StatusAccepted},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -178,13 +180,12 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 			if betaCalls.Load() != 2 {
 				t.Fatalf("other tenant refresh calls=%d", betaCalls.Load())
 			}
-			expectedBetaDeliveries := int64(0)
+			expectedBetaDeliveries := int64(1)
 			expectedAlphaDeliveries := int64(0)
 			if test.loaded {
-				expectedBetaDeliveries = 1
 				expectedAlphaDeliveries = 1
 			}
-			if response := webhook("example-org/beta"); response.Code != test.pendingStatus || betaDeliveries.Load() != expectedBetaDeliveries || !test.loaded && !strings.Contains(response.Body.String(), `"code":"tenant_unavailable"`) {
+			if response := webhook("example-org/beta"); response.Code != http.StatusAccepted || betaDeliveries.Load() != expectedBetaDeliveries {
 				t.Fatalf("healthy tenant pending routing status=%d betaDeliveries=%d body=%s", response.Code, betaDeliveries.Load(), response.Body.String())
 			}
 			if response := webhook("example-org/alpha-old"); response.Code != test.pendingStatus || alphaDeliveries.Load() != expectedAlphaDeliveries || !test.loaded && !strings.Contains(response.Body.String(), `"code":"tenant_unavailable"`) {
@@ -343,7 +344,7 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 		}
 	})
 
-	t.Run("failed initial discovery preserves retryability for existing shared binding until recovery", func(t *testing.T) {
+	t.Run("failed initial discovery isolates healthy tenant while keeping unmapped repo retryable", func(t *testing.T) {
 		secret := []byte("example-webhook-secret")
 		var alphaCalls, alphaDeliveries, betaDeliveries atomic.Int64
 		transport := func(organization tenant.Organization) (http.RoundTripper, error) {
@@ -403,14 +404,172 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 		service.DiscoverOrganizations(t.Context(), []tenant.Organization{alpha, beta})
 		service.FinishDiscovery()
 
-		if response := webhook("example-org/shared"); response.Code != http.StatusServiceUnavailable || alphaDeliveries.Load() != 0 || betaDeliveries.Load() != 0 {
-			t.Fatalf("shared repo after failed initial alpha discovery status=%d alphaDeliveries=%d betaDeliveries=%d body=%s", response.Code, alphaDeliveries.Load(), betaDeliveries.Load(), response.Body.String())
+		if response := webhook("example-org/beta"); response.Code != http.StatusAccepted || betaDeliveries.Load() != 1 {
+			t.Fatalf("healthy exclusive repo after failed initial alpha discovery status=%d betaDeliveries=%d body=%s", response.Code, betaDeliveries.Load(), response.Body.String())
+		}
+		if response := webhook("example-org/shared"); response.Code != http.StatusAccepted || alphaDeliveries.Load() != 0 || betaDeliveries.Load() != 2 {
+			t.Fatalf("mapped healthy repo after failed initial alpha discovery status=%d alphaDeliveries=%d betaDeliveries=%d body=%s", response.Code, alphaDeliveries.Load(), betaDeliveries.Load(), response.Body.String())
+		}
+		if response := webhook("example-org/alpha"); response.Code != http.StatusServiceUnavailable || alphaDeliveries.Load() != 0 || betaDeliveries.Load() != 2 {
+			t.Fatalf("unmapped alpha repo after failed initial alpha discovery status=%d alphaDeliveries=%d betaDeliveries=%d body=%s", response.Code, alphaDeliveries.Load(), betaDeliveries.Load(), response.Body.String())
 		}
 		if err := service.Refresh(t.Context(), alpha); err != nil {
 			t.Fatal(err)
 		}
-		if response := webhook("example-org/shared"); response.Code != http.StatusAccepted || alphaDeliveries.Load() != 1 || betaDeliveries.Load() != 1 {
+		if response := webhook("example-org/alpha"); response.Code != http.StatusAccepted || alphaDeliveries.Load() != 1 {
+			t.Fatalf("alpha repo after recovery status=%d alphaDeliveries=%d body=%s", response.Code, alphaDeliveries.Load(), response.Body.String())
+		}
+		if response := webhook("example-org/shared"); response.Code != http.StatusAccepted || alphaDeliveries.Load() != 2 || betaDeliveries.Load() != 3 {
 			t.Fatalf("shared repo after alpha recovery status=%d alphaDeliveries=%d betaDeliveries=%d body=%s", response.Code, alphaDeliveries.Load(), betaDeliveries.Load(), response.Body.String())
+		}
+	})
+
+	t.Run("pending repositories are bounded per organization with oldest eviction", func(t *testing.T) {
+		secret := []byte("example-webhook-secret")
+		var failRefresh atomic.Bool
+		failRefresh.Store(true)
+		transport := func(organization tenant.Organization) (http.RoundTripper, error) {
+			return roundTripper(func(request *http.Request) (*http.Response, error) {
+				if failRefresh.Load() {
+					return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), Request: request}, nil
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`[]`)), Request: request}, nil
+			}), nil
+		}
+		caller := tenantcall.New(tenantcall.Deps{Issuer: "entry", SigningKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), Now: time.Now, Transport: transport})
+		service := New(Deps{Secret: secret, Logger: slog.New(slog.DiscardHandler), OrganizationNotFound: errors.New("organization is not registered"), ServiceCall: caller.ServiceCall, Claims: caller.Claims, SignedCall: caller.SignedCall})
+		alpha := tenant.Organization{ID: "org_alpha", State: "ready", Generation: 1}
+
+		total := maxPendingRepositoriesPerOrg + 10
+		for i := range total {
+			if err := service.Refresh(t.Context(), alpha, fmt.Sprintf("example-org/repo-%03d", i)); err == nil {
+				t.Fatalf("refresh %d unexpectedly succeeded", i)
+			}
+		}
+
+		service.githubRoutes.mu.Lock()
+		orgPendingCount := len(service.githubRoutes.pendingByOrganization[alpha.ID])
+		pendingRepoCount := len(service.githubRoutes.pendingByRepository)
+		_, oldestPresent := service.githubRoutes.pendingByRepository["example-org/repo-000"]
+		_, newestPresent := service.githubRoutes.pendingByRepository[fmt.Sprintf("example-org/repo-%03d", total-1)]
+		service.githubRoutes.mu.Unlock()
+
+		if orgPendingCount != maxPendingRepositoriesPerOrg || pendingRepoCount != maxPendingRepositoriesPerOrg {
+			t.Fatalf("pending counts org=%d repo=%d, want %d", orgPendingCount, pendingRepoCount, maxPendingRepositoriesPerOrg)
+		}
+		if oldestPresent {
+			t.Fatal("oldest pending repository was not evicted")
+		}
+		if !newestPresent {
+			t.Fatal("newest pending repository missing")
+		}
+
+		failRefresh.Store(false)
+		if err := service.Refresh(t.Context(), alpha); err != nil {
+			t.Fatal(err)
+		}
+		service.githubRoutes.mu.Lock()
+		remainingOrg := len(service.githubRoutes.pendingByOrganization)
+		remainingRepo := len(service.githubRoutes.pendingByRepository)
+		service.githubRoutes.mu.Unlock()
+		if remainingOrg != 0 || remainingRepo != 0 {
+			t.Fatalf("pending maps not cleared after recovery: org=%d repo=%d", remainingOrg, remainingRepo)
+		}
+	})
+
+	t.Run("concurrent refreshes coalesce into one follow-up call and respect waiter cancellation", func(t *testing.T) {
+		secret := []byte("example-webhook-secret")
+		blocked := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		var workers sync.WaitGroup
+		defer func() {
+			releaseOnce.Do(func() { close(release) })
+			workers.Wait()
+		}()
+		var alphaCalls atomic.Int64
+		transport := func(organization tenant.Organization) (http.RoundTripper, error) {
+			return roundTripper(func(request *http.Request) (*http.Response, error) {
+				call := alphaCalls.Add(1)
+				if call == 1 {
+					close(blocked)
+					select {
+					case <-release:
+					case <-request.Context().Done():
+						return nil, request.Context().Err()
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`["example-org/alpha-v1"]`)), Request: request}, nil
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`["example-org/alpha-v2"]`)), Request: request}, nil
+			}), nil
+		}
+		caller := tenantcall.New(tenantcall.Deps{Issuer: "entry", SigningKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), Now: time.Now, Transport: transport})
+		service := New(Deps{Secret: secret, Logger: slog.New(slog.DiscardHandler), OrganizationNotFound: errors.New("organization is not registered"), ServiceCall: caller.ServiceCall, Claims: caller.Claims, SignedCall: caller.SignedCall})
+		alpha := tenant.Organization{ID: "org_alpha", State: "ready", Generation: 1}
+
+		firstErr := make(chan error, 1)
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			firstErr <- service.Refresh(t.Context(), alpha)
+		}()
+		<-blocked
+
+		const coalescedCount = 10
+		waiterErrs := make(chan error, coalescedCount)
+		for range coalescedCount {
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				waiterErrs <- service.Refresh(t.Context(), alpha)
+			}()
+		}
+
+		cancelCtx, cancelWaiter := context.WithCancel(t.Context())
+		canceledErr := make(chan error, 1)
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			canceledErr <- service.Refresh(cancelCtx, alpha)
+		}()
+
+		testenv.WaitUntil(t, t.Context(), func() error {
+			service.githubRoutes.mu.Lock()
+			defer service.githubRoutes.mu.Unlock()
+			state := service.githubRoutes.orgRefreshes[alpha.ID]
+			if state == nil || state.next == nil || state.next.waiters != coalescedCount+1 {
+				return errors.New("waiting for coalesced callers to join")
+			}
+			return nil
+		})
+
+		cancelWaiter()
+		if err := <-canceledErr; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled waiter err = %v, want context.Canceled", err)
+		}
+
+		releaseOnce.Do(func() { close(release) })
+		if err := <-firstErr; err != nil {
+			t.Fatalf("first refresh err = %v", err)
+		}
+		for range coalescedCount {
+			if err := <-waiterErrs; err != nil {
+				t.Fatalf("coalesced refresh err = %v", err)
+			}
+		}
+
+		if got := alphaCalls.Load(); got != 2 {
+			t.Fatalf("alpha refresh calls = %d, want 2 (1 active + 1 coalesced follow-up)", got)
+		}
+		service.githubRoutes.mu.Lock()
+		activeStates := len(service.githubRoutes.orgRefreshes)
+		repos := slices.Clone(service.githubRoutes.byOrganization[alpha.ID])
+		service.githubRoutes.mu.Unlock()
+		if activeStates != 0 {
+			t.Fatalf("orgRefreshes len = %d, want 0", activeStates)
+		}
+		if !slices.Equal(repos, []string{"example-org/alpha-v2"}) {
+			t.Fatalf("alpha routes = %v, want [example-org/alpha-v2]", repos)
 		}
 	})
 }

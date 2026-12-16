@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/digitaldrywood/detent/internal/cloudentry/internal/keylock"
 	"github.com/digitaldrywood/detent/internal/cloudentry/tenant"
 
 	"github.com/labstack/echo/v4"
@@ -21,17 +20,93 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector/github"
 )
 
+const maxPendingRepositoriesPerOrg = 64
+
+type refreshBatch struct {
+	done    chan struct{}
+	started bool
+	waiters int
+	err     error
+}
+
+type orgRefresh struct {
+	current *refreshBatch
+	next    *refreshBatch
+}
+
 type githubRoutes struct {
 	mu                    sync.Mutex
-	refreshes             keylock.Mutex
+	orgRefreshes          map[string]*orgRefresh
 	byRepository          map[string]map[string]struct{}
 	byOrganization        map[string][]string
 	pendingByRepository   map[string]map[string]struct{}
 	pendingByOrganization map[string]map[string]uint64
 	pendingSeq            uint64
 	unavailable           map[string]bool
-	unloaded              map[string]struct{}
 	discoveryPending      bool
+}
+
+func (r *githubRoutes) recordPendingLocked(orgID string, pending []string) {
+	if r.pendingByRepository == nil {
+		r.pendingByRepository = make(map[string]map[string]struct{})
+		r.pendingByOrganization = make(map[string]map[string]uint64)
+	}
+	orgPending := r.pendingByOrganization[orgID]
+	if orgPending == nil {
+		orgPending = make(map[string]uint64)
+		r.pendingByOrganization[orgID] = orgPending
+	}
+	for _, repository := range pending {
+		r.pendingSeq++
+		seq := r.pendingSeq
+		if r.pendingByRepository[repository] == nil {
+			r.pendingByRepository[repository] = make(map[string]struct{})
+		}
+		r.pendingByRepository[repository][orgID] = struct{}{}
+		orgPending[repository] = seq
+		for len(orgPending) > maxPendingRepositoriesPerOrg {
+			var oldestRepo string
+			var oldestSeq uint64
+			for repo, repoSeq := range orgPending {
+				if oldestRepo == "" || repoSeq < oldestSeq {
+					oldestRepo = repo
+					oldestSeq = repoSeq
+				}
+			}
+			delete(orgPending, oldestRepo)
+			delete(r.pendingByRepository[oldestRepo], orgID)
+			if len(r.pendingByRepository[oldestRepo]) == 0 {
+				delete(r.pendingByRepository, oldestRepo)
+			}
+		}
+	}
+}
+
+func (r *githubRoutes) finishBatchLocked(orgID string, state *orgRefresh, batch *refreshBatch, err error) {
+	batch.err = err
+	close(batch.done)
+	if state.current == batch {
+		if state.next == nil {
+			delete(r.orgRefreshes, orgID)
+		} else {
+			state.current = state.next
+			state.next = nil
+		}
+	}
+}
+
+func (r *githubRoutes) abandonBatchLocked(orgID string, state *orgRefresh, batch *refreshBatch) {
+	batch.waiters--
+	if batch.waiters != 0 || batch.started {
+		return
+	}
+	if state.next == batch {
+		state.next = nil
+		return
+	}
+	if state.current == batch {
+		r.finishBatchLocked(orgID, state, batch, context.Canceled)
+	}
 }
 
 func (s *Service) BeginDiscovery() {
@@ -64,12 +139,6 @@ func (s *Service) DiscoverOrganizations(ctx context.Context, organizations []ten
 				s.githubRoutes.unavailable = make(map[string]bool)
 			}
 			s.githubRoutes.unavailable[organization.ID] = true
-			if _, loaded := s.githubRoutes.byOrganization[organization.ID]; !loaded {
-				if s.githubRoutes.unloaded == nil {
-					s.githubRoutes.unloaded = make(map[string]struct{})
-				}
-				s.githubRoutes.unloaded[organization.ID] = struct{}{}
-			}
 			s.githubRoutes.mu.Unlock()
 			err = s.deps.StartTenant(ctx, &organization)
 		} else {
@@ -104,28 +173,73 @@ func (s *Service) Refresh(ctx context.Context, organization tenant.Organization,
 			pending = append(pending, normalized)
 		}
 	}
+	routes.mu.Lock()
 	if len(pending) != 0 {
-		routes.mu.Lock()
-		if routes.pendingByRepository == nil {
-			routes.pendingByRepository = make(map[string]map[string]struct{})
-			routes.pendingByOrganization = make(map[string]map[string]uint64)
-		}
-		if routes.pendingByOrganization[organization.ID] == nil {
-			routes.pendingByOrganization[organization.ID] = make(map[string]uint64)
-		}
-		routes.pendingSeq++
-		seq := routes.pendingSeq
-		for _, repository := range pending {
-			if routes.pendingByRepository[repository] == nil {
-				routes.pendingByRepository[repository] = make(map[string]struct{})
-			}
-			routes.pendingByRepository[repository][organization.ID] = struct{}{}
-			routes.pendingByOrganization[organization.ID][repository] = seq
-		}
-		routes.mu.Unlock()
+		routes.recordPendingLocked(organization.ID, pending)
 	}
-	unlock := routes.refreshes.Lock(organization.ID)
-	defer unlock()
+	if routes.orgRefreshes == nil {
+		routes.orgRefreshes = make(map[string]*orgRefresh)
+	}
+	state := routes.orgRefreshes[organization.ID]
+	if state == nil {
+		batch := &refreshBatch{done: make(chan struct{}), started: true}
+		state = &orgRefresh{current: batch}
+		routes.orgRefreshes[organization.ID] = state
+		routes.mu.Unlock()
+		return s.executeRefreshBatch(ctx, organization, state, batch)
+	}
+	prev := state.current
+	batch := state.next
+	if batch == nil {
+		batch = &refreshBatch{done: make(chan struct{})}
+		state.next = batch
+	}
+	batch.waiters++
+	routes.mu.Unlock()
+
+	select {
+	case <-prev.done:
+	case <-ctx.Done():
+		routes.mu.Lock()
+		routes.abandonBatchLocked(organization.ID, state, batch)
+		routes.mu.Unlock()
+		return ctx.Err()
+	}
+
+	routes.mu.Lock()
+	if !batch.started {
+		if ctx.Err() != nil {
+			routes.abandonBatchLocked(organization.ID, state, batch)
+			routes.mu.Unlock()
+			return ctx.Err()
+		}
+		batch.started = true
+		routes.mu.Unlock()
+		return s.executeRefreshBatch(ctx, organization, state, batch)
+	}
+	routes.mu.Unlock()
+
+	select {
+	case <-batch.done:
+		return batch.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Service) executeRefreshBatch(ctx context.Context, organization tenant.Organization, state *orgRefresh, batch *refreshBatch) error {
+	var err error
+	defer func() {
+		s.githubRoutes.mu.Lock()
+		s.githubRoutes.finishBatchLocked(organization.ID, state, batch, err)
+		s.githubRoutes.mu.Unlock()
+	}()
+	err = s.runRefresh(ctx, organization)
+	return err
+}
+
+func (s *Service) runRefresh(ctx context.Context, organization tenant.Organization) error {
+	routes := &s.githubRoutes
 	routes.mu.Lock()
 	if routes.byRepository == nil {
 		routes.byRepository = make(map[string]map[string]struct{})
@@ -136,10 +250,6 @@ func (s *Service) Refresh(ctx context.Context, organization tenant.Organization,
 	}
 	if _, loaded := routes.byOrganization[organization.ID]; !loaded {
 		routes.unavailable[organization.ID] = true
-		if routes.unloaded == nil {
-			routes.unloaded = make(map[string]struct{})
-		}
-		routes.unloaded[organization.ID] = struct{}{}
 	}
 	refreshSeq := routes.pendingSeq
 	routes.mu.Unlock()
@@ -155,12 +265,6 @@ func (s *Service) Refresh(ctx context.Context, organization tenant.Organization,
 	defer routes.mu.Unlock()
 	if err != nil {
 		routes.unavailable[organization.ID] = true
-		if _, loaded := routes.byOrganization[organization.ID]; !loaded {
-			if routes.unloaded == nil {
-				routes.unloaded = make(map[string]struct{})
-			}
-			routes.unloaded[organization.ID] = struct{}{}
-		}
 		return err
 	}
 	for _, repository := range routes.byOrganization[organization.ID] {
@@ -177,7 +281,6 @@ func (s *Service) Refresh(ctx context.Context, organization tenant.Organization,
 	}
 	routes.byOrganization[organization.ID] = repositories
 	delete(routes.unavailable, organization.ID)
-	delete(routes.unloaded, organization.ID)
 	if orgPending := routes.pendingByOrganization[organization.ID]; len(orgPending) != 0 {
 		for repository, seq := range orgPending {
 			if seq > refreshSeq {
@@ -239,7 +342,7 @@ func (s *Service) Webhook(c echo.Context) error {
 			targetUnavailable = true
 		}
 	}
-	unavailable := s.githubRoutes.discoveryPending || len(s.githubRoutes.unloaded) != 0 || targetUnavailable || (len(ids) == 0 && len(s.githubRoutes.unavailable) != 0)
+	unavailable := s.githubRoutes.discoveryPending || targetUnavailable || (len(ids) == 0 && len(s.githubRoutes.unavailable) != 0)
 	s.githubRoutes.mu.Unlock()
 	if unavailable {
 		return fail(http.StatusServiceUnavailable, "tenant_unavailable", "GitHub repository routing is temporarily unavailable")

@@ -138,11 +138,11 @@ func requestedGitHubRepositories(request *http.Request, requestBody []byte) ([]s
 }
 
 func pendingGitHubRepositories(request *http.Request, requestBody []byte, response *http.Response) ([]string, error) {
-	if response != nil && response.StatusCode >= http.StatusBadRequest {
+	if response == nil || response.StatusCode >= http.StatusBadRequest {
 		return nil, nil
 	}
 	repositories, mcpBind := requestedGitHubRepositories(request, requestBody)
-	if len(repositories) == 0 || !mcpBind || response == nil {
+	if len(repositories) == 0 || !mcpBind {
 		return repositories, nil
 	}
 	if response.StatusCode != http.StatusOK {
