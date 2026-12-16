@@ -89,6 +89,7 @@ type LandOptions struct {
 	ExpectedBaseSHA       string
 	SourceBaseSHA         string
 	SecurityAuditRequired bool
+	ApprovedSecurityAudit *tracker.SecurityAuditReview
 	SecurityAudit         func(context.Context, gitdiff.FileDiffs) (*tracker.SecurityAuditReview, error) `json:"-"`
 	Native                bool
 	Validation            *gate.CommandResult
@@ -131,6 +132,7 @@ type LandOptions struct {
 type LandResult struct {
 	Incorporation       *tracker.LandingIncorporation   `json:"incorporation,omitempty"`
 	SecurityAudit       *tracker.SecurityAuditReview    `json:"security_audit,omitempty"`
+	DiffDigest          string                          `json:"diff_digest,omitempty"`
 	Pipeline            []gate.PipelineTiming           `json:"pipeline,omitempty"`
 	PipelineDropped     int                             `json:"pipeline_dropped,omitempty"`
 	Path                string                          `json:"path,omitempty"`

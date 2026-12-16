@@ -806,6 +806,7 @@ type NativeLandingTarget struct {
 	BaseRef               string
 	BaseSHA               string
 	SecurityAudit         bool
+	ApprovedSecurityAudit *tracker.SecurityAuditReview
 	Validation            *gate.CommandResult
 	RebaseRequired        bool
 	MergeResolution       bool
@@ -829,6 +830,7 @@ type NativeLanding struct {
 	Incorporation   *tracker.LandingIncorporation
 	ConflictFiles   []string
 	SecurityAudit   *tracker.SecurityAuditReview
+	DiffDigest      string
 	Pipeline        []gate.PipelineTiming `json:"pipeline,omitempty"`
 	PipelineDropped int                   `json:"pipeline_dropped,omitempty"`
 	Path            string

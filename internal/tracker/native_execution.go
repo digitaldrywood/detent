@@ -254,6 +254,7 @@ type NativeLandingReceipt struct {
 	Incorporation   *LandingIncorporation   `json:"incorporation,omitempty"`
 	ConflictFiles   []string                `json:"conflict_files,omitempty"`
 	SecurityAudit   *SecurityAuditReview    `json:"security_audit,omitempty"`
+	DiffDigest      string                  `json:"diff_digest,omitempty"`
 	Pipeline        []gate.PipelineTiming   `json:"pipeline,omitempty"`
 	PipelineDropped int                     `json:"pipeline_dropped,omitempty"`
 	Path            string                  `json:"path,omitempty"`
