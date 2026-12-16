@@ -21,6 +21,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventbroker"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
@@ -272,6 +273,17 @@ func (h *HTTP) StreamEvents(c echo.Context) error {
 	if err != nil {
 		return h.deps.Error(c, err)
 	}
+	if after > record.EventSeq {
+		return NewConversationStream(c).Closed(ConversationClosedCursorExpired)
+	}
+	subscription, cancel, err := service.Broker.SubscribeBounded(record.ID, streamSubscriptionScope(scope, record), h.streamLimits())
+	if err != nil {
+		if errors.Is(err, eventbroker.ErrSubscriptionLimit) {
+			return h.deps.Error(c, conversationStreamLimitError())
+		}
+		return h.deps.Error(c, err)
+	}
+	defer cancel()
 	ctx = hubapi.ConnectionContext(ctx)
 	stream := NewConversationStream(c)
 	var replayAuthority *replayEntryKeyAuthority
@@ -283,11 +295,6 @@ func (h *HTTP) StreamEvents(c echo.Context) error {
 			return ScopeInput(scope), nil
 		}}
 	}
-	if after > record.EventSeq {
-		return stream.Closed(ConversationClosedCursorExpired)
-	}
-	subscription, cancel := service.Broker.Subscribe(record.ID)
-	defer cancel()
 	heartbeat := time.NewTicker(h.deps.StreamHeartbeat())
 	defer heartbeat.Stop()
 	authorize := time.NewTicker(h.deps.StreamAuthorize())
@@ -651,7 +658,52 @@ type HTTPDeps struct {
 	RefreshStream   func(context.Context, echo.Context, *hubscope.NativeScope) error
 	StreamHeartbeat func() time.Duration
 	StreamAuthorize func() time.Duration
+	StreamLimits    eventbroker.Limits
 	RequestBudget   time.Duration
+}
+
+const (
+	DefaultMaxStreamsPerPrincipal    = 16
+	DefaultMaxStreamsPerConversation = 32
+	DefaultMaxStreamsPerOrganization = 128
+)
+
+func (h *HTTP) streamLimits() eventbroker.Limits {
+	limits := h.deps.StreamLimits
+	if limits.MaxPerPrincipal <= 0 {
+		limits.MaxPerPrincipal = DefaultMaxStreamsPerPrincipal
+	}
+	if limits.MaxPerKey <= 0 {
+		limits.MaxPerKey = DefaultMaxStreamsPerConversation
+	}
+	if limits.MaxPerOrganization <= 0 {
+		limits.MaxPerOrganization = DefaultMaxStreamsPerOrganization
+	}
+	return limits
+}
+
+func streamSubscriptionScope(scope hubscope.NativeScope, record ConversationRecord) eventbroker.Scope {
+	organization := string(scope.Organization)
+	if organization == "" {
+		organization = string(record.OrganizationID)
+	}
+	principal := scope.Actor().PrincipalID
+	if principal == "" {
+		principal = scope.Credential.ID
+	}
+	return eventbroker.Scope{
+		Organization: organization,
+		Principal:    principal,
+	}
+}
+
+func conversationStreamLimitError() error {
+	return &hubapi.NativeError{
+		Code:          "too_many_requests",
+		Message:       "Too many concurrent conversation event streams",
+		Status:        http.StatusTooManyRequests,
+		PublicMessage: true,
+	}
 }
 
 type HTTP struct{ deps HTTPDeps }
