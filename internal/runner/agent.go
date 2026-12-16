@@ -1817,10 +1817,13 @@ type runnerRun struct {
 	runtimeIdentity agentidentity.Identity
 	turnRequest     AgentTurnRequest
 
-	budgetProjection  *dispatchBudgetProjection
-	resumeState       store.AgentResumeState
-	preStartBinding   bool
-	executionIdentity tracker.NativeExecutionIdentity
+	budgetProjection      *dispatchBudgetProjection
+	preCheckedBudget      bool
+	preCheckedBudgetModel string
+	modelPermitAcquired   bool
+	resumeState           store.AgentResumeState
+	preStartBinding       bool
+	executionIdentity     tracker.NativeExecutionIdentity
 
 	restoredSourceCorrection string
 	reworkPrecheck           workspace.MergePrepareResult
@@ -1917,6 +1920,11 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 	}
 	if err := run.prepareWorkspaceIssue(ctx); err != nil {
 		return RunResult{}, err
+	}
+	if run.mode == RunModeImplement {
+		if result, handled, err := run.preflightImplementAdmission(ctx); handled || err != nil {
+			return result, err
+		}
 	}
 	if run.nativeLanding {
 		landingCtx, result, refused, err := run.prepareNativeLanding(ctx)
@@ -2615,6 +2623,7 @@ func (s *runnerRun) createWorkspace(ctx context.Context) (RunResult, bool, error
 			s.workspaceIssue.PinStartHead = true
 			s.reviewRecovery, s.turnRecovery, s.repairResume = nil, nil, false
 			s.req.ResumeState, s.req.RetryMode = store.AgentResumeState{}, RetryModeFresh
+			s.backend, s.preCheckedBudget, s.preCheckedBudgetModel = nil, false, ""
 			s.req.PriorAttempt.Reason = strings.TrimSpace(s.req.PriorAttempt.Reason + "\n\nThe previous Change head is unavailable in the authorized repository. Rebuild from verified repository source using the prior Change diff and review findings, then publish the replacement for fresh review.")
 			if evidence, ok := s.req.Execution.(interface {
 				PriorChangeDiff(context.Context, tracker.ChangeVersion) string
@@ -2888,7 +2897,12 @@ func (r *Runner) providerPreflightContext(ctx context.Context, cfg config.Config
 	return context.WithTimeout(ctx, budget)
 }
 
-func (s *runnerRun) selectBackendAndIdentity(ctx context.Context) error {
+func (s *runnerRun) isPlanPhase() bool {
+	_, hasPlanPhase := s.req.Execution.(planphase.Execution)
+	return hasPlanPhase && s.mode == RunModeImplement && s.req.Admission == nil && !s.publicationRecovery && s.reviewRecovery == nil && s.turnRecovery == nil && s.req.phaseContinuation != nil && s.req.phaseContinuation.Plan != nil
+}
+
+func (s *runnerRun) selectBackend() error {
 	s.role = s.req.executionRole()
 	selection, backend, backendConfig, err := agentselect.SelectRequestBackend(s.agentRuntime.backendSet(), s.req.selectionRequest(), runworkspace.SelectorContext(s.req.SelectorContext, s.workflow), s.role)
 	if err != nil {
@@ -2901,6 +2915,71 @@ func (s *runnerRun) selectBackendAndIdentity(ctx context.Context) error {
 		s.startedAt = s.r.now().UTC()
 	}
 	s.runStartedAt = s.r.now()
+	s.sessionModel = agentselect.EffectiveModel("", s.selection.Model, agentselect.DefaultModelForSelection(s.agentRuntime.router, s.role, s.selection))
+	if agentselect.HasResumeIdentity(s.req.RetryMode == RetryModeResume, s.req.ResumeState) {
+		identity := s.req.ResumeState.RuntimeIdentity
+		s.sessionModel = agentselect.EffectiveModel("", identity.RequestedModel.Value, identity.ResolvedModel.Value)
+	} else if policy := s.workflow.Config.EffectiveModelSelection(); agentselect.ModelSelectionAppliesToBackend(policy, s.role, s.backendConfig.Kind) {
+		configured := agentselect.ConfiguredSelection(agentselect.ConfiguredRequest{
+			Issue:         s.req.Issue,
+			BaseModel:     s.sessionModel,
+			Role:          s.role,
+			Config:        s.workflow.Config,
+			BackendConfig: s.backendConfig,
+		})
+		if strings.TrimSpace(configured.Model) != "" {
+			s.sessionModel = agentselect.EffectiveModel("", configured.Model, s.sessionModel)
+		}
+	}
+	return nil
+}
+
+func (s *runnerRun) hasUnresolvedIssueModelOverride() bool {
+	override, _, err := agentselect.SelectionIssueOverride(s.req.Issue, s.role)
+	if err != nil {
+		return false
+	}
+	model, _ := override.ModelForRole(s.role)
+	return strings.TrimSpace(model) != ""
+}
+
+func (s *runnerRun) preflightImplementAdmission(ctx context.Context) (RunResult, bool, error) {
+	if err := s.selectBackend(); err != nil {
+		return RunResult{}, false, err
+	}
+	planPhase := s.isPlanPhase()
+	if !planPhase && !s.hasUnresolvedIssueModelOverride() && s.budgetChecker != nil && s.workflow.Config.Budget.EffectiveBillingMode() != config.BillingModeSubscription {
+		budgetCtx, err := withNativePricing(ctx, s.workflow, s.runWorkspace, "")
+		if err != nil {
+			var inputErr *approvedinputs.Error
+			if !errors.As(err, &inputErr) || inputErr.Kind != "workspace" {
+				return RunResult{}, false, err
+			}
+		} else {
+			admission, refused, err := s.admitImplementation(budgetCtx, s.startedAt)
+			if refused || err != nil {
+				return admission, refused, err
+			}
+			s.preCheckedBudget = true
+			s.preCheckedBudgetModel = s.sessionModel
+		}
+	}
+	needsPermit := (!s.publicationRecovery || s.reviewRecovery != nil || s.turnRecovery != nil) &&
+		(!planPhase || s.req.phaseContinuation.Plan.NeedsProvider())
+	if needsPermit {
+		if result, err := s.acquireModelPermit(ctx); err != nil {
+			return result, true, err
+		}
+	}
+	return RunResult{}, false, nil
+}
+
+func (s *runnerRun) selectBackendAndIdentity(ctx context.Context) error {
+	if s.backend == nil {
+		if err := s.selectBackend(); err != nil {
+			return err
+		}
+	}
 	modelProvider, serviceTier, configuredEffort := agentselect.AgentTurnIdentityOptions(s.backendConfig)
 	baseModel := agentselect.EffectiveModel("", s.selection.Model, agentselect.DefaultModelForSelection(s.agentRuntime.router, s.role, s.selection))
 	s.baseEnvironment = s.r.withGoBudget(ctx, s.info.Path, workerServiceEnvironment(s.mode, s.r.serviceConnection, s.info, s.workspaceIssue))
@@ -3015,10 +3094,11 @@ func (s *runnerRun) prepareResumeAndAdmission(ctx context.Context) (RunResult, b
 			return RunResult{}, false, fmt.Errorf("%w: review source changed before finalization", ErrNativeRecoveryRequired)
 		}
 	}
-	_, hasPlanPhase := s.req.Execution.(planphase.Execution)
-	s.planPhase = hasPlanPhase && s.mode == RunModeImplement && s.req.Admission == nil && !s.publicationRecovery && s.reviewRecovery == nil && s.turnRecovery == nil && s.req.phaseContinuation != nil && s.req.phaseContinuation.Plan != nil
+	s.planPhase = s.isPlanPhase()
 	if !s.planPhase {
-		return s.admitImplementation(ctx, s.startedAt)
+		if !s.preCheckedBudget || s.sessionModel != s.preCheckedBudgetModel {
+			return s.admitImplementation(ctx, s.startedAt)
+		}
 	}
 	return RunResult{}, false, nil
 }
@@ -3258,10 +3338,11 @@ func (s *runnerRun) tryRestoredSourceFinalization(ctx context.Context) (RunResul
 	var sessionStarted bool
 	var err error
 	if s.reviewRecovery != nil || s.turnRecovery != nil {
-		if s.req.AcquireModelPermit != nil {
+		if s.req.AcquireModelPermit != nil && !s.modelPermitAcquired {
 			if err := s.req.AcquireModelPermit(ctx); err != nil {
 				return RunResult{}, false, err
 			}
+			s.modelPermitAcquired = true
 		}
 		sessionID, sessionStarted, err = s.r.startSession(ctx, s.req, s.startedAt, s.runtimeIdentity, store.AgentResumeState{}, "", "")
 		if err != nil {
@@ -3562,7 +3643,7 @@ func (s *runnerRun) buildPromptAndVerifyOrphan(ctx context.Context) error {
 }
 
 func (s *runnerRun) acquireModelPermit(ctx context.Context) (RunResult, error) {
-	if s.req.AcquireModelPermit == nil {
+	if s.modelPermitAcquired || s.req.AcquireModelPermit == nil {
 		return RunResult{}, nil
 	}
 	if err := s.req.AcquireModelPermit(ctx); err != nil {
@@ -3581,6 +3662,7 @@ func (s *runnerRun) acquireModelPermit(ctx context.Context) (RunResult, error) {
 		}
 		return result, fmt.Errorf("acquire model permit: %w", err)
 	}
+	s.modelPermitAcquired = true
 	return RunResult{}, nil
 }
 
