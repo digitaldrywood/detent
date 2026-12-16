@@ -8,7 +8,99 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/digitaldrywood/detent/internal/cloudentry/platformstore"
+	"github.com/digitaldrywood/detent/internal/cloudentry/webhooks"
 )
+
+type platformDeferredWebhookStore struct {
+	repo *platformstore.Repository
+}
+
+func (s platformDeferredWebhookStore) ListUnresolved(ctx context.Context) ([]webhooks.UnresolvedOrg, error) {
+	items, err := s.repo.ListGitHubWebhookUnresolvedOrgs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]webhooks.UnresolvedOrg, len(items))
+	for i, item := range items {
+		out[i] = webhooks.UnresolvedOrg{
+			OrganizationID: item.OrganizationID,
+			SinceSeq:       item.SinceSeq,
+			EventSeq:       item.EventSeq,
+		}
+	}
+	return out, nil
+}
+
+func (s platformDeferredWebhookStore) GetUnresolved(ctx context.Context, orgID string) (webhooks.UnresolvedOrg, bool, error) {
+	item, found, err := s.repo.GetGitHubWebhookUnresolvedOrg(ctx, orgID)
+	if err != nil || !found {
+		return webhooks.UnresolvedOrg{}, found, err
+	}
+	return webhooks.UnresolvedOrg{
+		OrganizationID: item.OrganizationID,
+		SinceSeq:       item.SinceSeq,
+		EventSeq:       item.EventSeq,
+	}, true, nil
+}
+
+func (s platformDeferredWebhookStore) MarkUnresolved(ctx context.Context, orgID string) (webhooks.UnresolvedOrg, error) {
+	item, err := s.repo.MarkGitHubWebhookOrgUnresolved(ctx, orgID)
+	if err != nil {
+		return webhooks.UnresolvedOrg{}, err
+	}
+	return webhooks.UnresolvedOrg{
+		OrganizationID: item.OrganizationID,
+		SinceSeq:       item.SinceSeq,
+		EventSeq:       item.EventSeq,
+	}, nil
+}
+
+func (s platformDeferredWebhookStore) MaxDeferredSeq(ctx context.Context) (int64, error) {
+	return s.repo.MaxGitHubWebhookDeferredSeq(ctx)
+}
+
+func (s platformDeferredWebhookStore) RecordDeferred(ctx context.Context, delivery webhooks.DeferredDelivery, deliveredOrgIDs []string) (int64, error) {
+	return s.repo.RecordGitHubWebhookDeferredDelivery(ctx, platformstore.GitHubWebhookDeferredDelivery{
+		DeliveryID: delivery.DeliveryID,
+		Repository: delivery.Repository,
+		Path:       delivery.Path,
+		Payload:    delivery.Payload,
+		ReceivedAt: delivery.ReceivedAt,
+	}, deliveredOrgIDs)
+}
+
+func (s platformDeferredWebhookStore) ListDeferredForOrg(ctx context.Context, orgID string, afterSeq, throughSeq int64, repositories []string, limit int) ([]webhooks.DeferredDelivery, error) {
+	items, err := s.repo.ListGitHubWebhookDeferredDeliveriesForOrg(ctx, orgID, afterSeq, throughSeq, repositories, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]webhooks.DeferredDelivery, len(items))
+	for i, item := range items {
+		out[i] = webhooks.DeferredDelivery{
+			Seq:        item.Seq,
+			DeliveryID: item.DeliveryID,
+			Repository: item.Repository,
+			Path:       item.Path,
+			Payload:    item.Payload,
+			ReceivedAt: item.ReceivedAt,
+		}
+	}
+	return out, nil
+}
+
+func (s platformDeferredWebhookStore) MarkDeferredDelivered(ctx context.Context, deliverySeq int64, orgID string) error {
+	return s.repo.MarkGitHubWebhookDeferredDelivered(ctx, deliverySeq, orgID)
+}
+
+func (s platformDeferredWebhookStore) CompleteUnresolved(ctx context.Context, orgID string, expectedEventSeq, advanceSinceSeq int64) (bool, error) {
+	return s.repo.CompleteGitHubWebhookUnresolvedOrg(ctx, orgID, expectedEventSeq, advanceSinceSeq)
+}
+
+func (s platformDeferredWebhookStore) PruneDeferred(ctx context.Context, limit int) (int64, error) {
+	return s.repo.PruneGitHubWebhookDeferredDeliveries(ctx, limit)
+}
 
 const (
 	githubRouteDiscoveryPageSize        = 16
@@ -36,6 +128,9 @@ func (s *Service) waitGitHubRouteDiscoveryRetry(ctx context.Context, delay time.
 func (s *Service) startGitHubRouteDiscovery(parent context.Context) error {
 	if len(s.config.GitHubWebhookSecret) == 0 {
 		return nil
+	}
+	if err := s.githubWebhooks.LoadUnresolved(parent); err != nil {
+		return err
 	}
 	pageSize := s.config.githubRouteDiscoveryPageSize
 	if pageSize <= 0 {
@@ -104,11 +199,17 @@ func (s *Service) enqueueGitHubRouteRefresh(organization Organization) {
 		return
 	}
 	s.routeRefreshMu.Lock()
+	closed := s.routeRefreshClosed
+	s.routeRefreshMu.Unlock()
+	if closed {
+		return
+	}
+	s.githubWebhooks.MarkUnresolved(entryBackground(context.Background()), organization.ID)
+	s.routeRefreshMu.Lock()
 	if s.routeRefreshClosed {
 		s.routeRefreshMu.Unlock()
 		return
 	}
-	s.githubWebhooks.MarkUnresolved(organization.ID)
 	if _, inFlight := s.routeRefreshInFlight[organization.ID]; inFlight {
 		if s.routeRefreshDirty == nil {
 			s.routeRefreshDirty = make(map[string]Organization)

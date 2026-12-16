@@ -3,14 +3,12 @@ package cloudentry
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/cloudentry/webhooks"
 	"github.com/digitaldrywood/detent/internal/connector/github"
 )
 
@@ -89,46 +87,7 @@ func (s *Service) replayGitHubDeliveries(ctx context.Context, since, before time
 	s.config.Logger.Info("replay GitHub App deliveries", "requested", count, "since", since, "before", before)
 }
 
-func (s *Service) replayGitHubOverflowDeliveries(ctx context.Context, organization Organization, req webhooks.OverflowReplayRequest) error {
-	if !req.FullWindow && len(req.DeliveryGUIDs) == 0 {
-		return nil
-	}
-	if s.config.GitHubApp == nil || len(s.config.GitHubWebhookSecret) == 0 {
-		return errors.New("GitHub App overflow replay is not configured")
-	}
-	if req.Since.IsZero() {
-		return errors.New("GitHub overflow replay window is missing start time")
-	}
-	start := req.Since.UTC().Truncate(time.Second)
-	end := req.Before.UTC().Truncate(time.Second).Add(time.Second)
-	if !start.Before(end) {
-		return errors.New("GitHub overflow replay window is empty")
-	}
-	var targetGUIDs map[string]struct{}
-	if !req.FullWindow {
-		targetGUIDs = make(map[string]struct{}, len(req.DeliveryGUIDs))
-		for _, guid := range req.DeliveryGUIDs {
-			if guid != "" {
-				targetGUIDs[guid] = struct{}{}
-			}
-		}
-		if len(targetGUIDs) == 0 {
-			return nil
-		}
-	}
-	count, err := s.requestGitHubRedeliveriesFiltered(ctx, start, end, targetGUIDs, req.FullWindow)
-	if err != nil {
-		return err
-	}
-	s.config.Logger.Info("replay overflow GitHub App deliveries", "organization", organization.ID, "requested", count, "full_window", req.FullWindow, "since", start, "before", end)
-	return nil
-}
-
 func (s *Service) requestGitHubRedeliveries(ctx context.Context, since, before time.Time) (int, error) {
-	return s.requestGitHubRedeliveriesFiltered(ctx, since, before, nil, false)
-}
-
-func (s *Service) requestGitHubRedeliveriesFiltered(ctx context.Context, since, before time.Time, targetGUIDs map[string]struct{}, includeAll bool) (int, error) {
 	token, err := github.NewAppTokenSource(*s.config.GitHubApp)
 	if err != nil {
 		return 0, err
@@ -153,11 +112,6 @@ func (s *Service) requestGitHubRedeliveriesFiltered(ctx context.Context, since, 
 			if !delivery.DeliveredAt.Before(before) || delivery.GUID == "" || delivery.ID <= 0 {
 				continue
 			}
-			if targetGUIDs != nil {
-				if _, ok := targetGUIDs[delivery.GUID]; !ok {
-					continue
-				}
-			}
 			previous, ok := latest[delivery.GUID]
 			if !ok || delivery.DeliveredAt.After(previous.DeliveredAt) || delivery.DeliveredAt.Equal(previous.DeliveredAt) && delivery.ID > previous.ID {
 				latest[delivery.GUID] = delivery
@@ -169,10 +123,6 @@ func (s *Service) requestGitHubRedeliveriesFiltered(ctx context.Context, since, 
 	}
 	deliveries := make([]int64, 0, len(latest))
 	for _, delivery := range latest {
-		if targetGUIDs != nil || includeAll {
-			deliveries = append(deliveries, delivery.ID)
-			continue
-		}
 		if (delivery.Event == "issues" || delivery.Event == "issue_comment") && (delivery.StatusCode < 200 || delivery.StatusCode >= 300) {
 			deliveries = append(deliveries, delivery.ID)
 		}
@@ -184,12 +134,6 @@ func (s *Service) requestGitHubRedeliveriesFiltered(ctx context.Context, since, 
 			return count, err
 		}
 		count++
-	}
-	if targetGUIDs != nil && len(latest) < len(targetGUIDs) {
-		return count, fmt.Errorf("replay overflow GitHub deliveries: found %d of %d requested deliveries", len(latest), len(targetGUIDs))
-	}
-	if includeAll && len(deliveries) == 0 {
-		return count, errors.New("replay overflow GitHub deliveries: no deliveries found in overflow window")
 	}
 	return count, nil
 }

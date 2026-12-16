@@ -3726,6 +3726,27 @@ type PlatformGithubUserConnection struct {
 	RevokedAt    *time.Time
 }
 
+type PlatformGithubWebhookDeferredDelivered struct {
+	DeliverySeq    int64
+	OrganizationID string
+}
+
+type PlatformGithubWebhookDeferredDelivery struct {
+	Seq        int64
+	DeliveryID string
+	Repository string
+	Path       string
+	Payload    []byte
+	ReceivedAt time.Time
+}
+
+type PlatformGithubWebhookUnresolvedOrg struct {
+	OrganizationID string
+	SinceSeq       int64
+	EventSeq       int64
+	UpdatedAt      time.Time
+}
+
 type PlatformImportCheckpoint struct {
 	Singleton     bool
 	SnapshotID    string

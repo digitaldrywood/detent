@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1286,6 +1287,7 @@ func TestAsyncGitHubRouteRefreshIsolatesSlowTenantWorkers(t *testing.T) {
 		ServiceCall:          service.serviceCall,
 		Claims:               service.claims,
 		SignedCall:           service.signedCall,
+		DeferredStore:        stubDeferredWebhookStore{},
 		OrganizationNotFound: ErrOrganizationNotFound,
 	})
 	t.Cleanup(func() {
@@ -1344,6 +1346,32 @@ func TestAsyncGitHubRouteRefreshIsolatesSlowTenantWorkers(t *testing.T) {
 	})
 }
 
+type stubDeferredWebhookStore struct{}
+
+func (stubDeferredWebhookStore) ListUnresolved(context.Context) ([]webhooks.UnresolvedOrg, error) {
+	return nil, nil
+}
+func (stubDeferredWebhookStore) GetUnresolved(context.Context, string) (webhooks.UnresolvedOrg, bool, error) {
+	return webhooks.UnresolvedOrg{}, false, nil
+}
+func (stubDeferredWebhookStore) MarkUnresolved(_ context.Context, orgID string) (webhooks.UnresolvedOrg, error) {
+	return webhooks.UnresolvedOrg{OrganizationID: orgID}, nil
+}
+func (stubDeferredWebhookStore) MaxDeferredSeq(context.Context) (int64, error) { return 0, nil }
+func (stubDeferredWebhookStore) RecordDeferred(context.Context, webhooks.DeferredDelivery, []string) (int64, error) {
+	return 0, nil
+}
+func (stubDeferredWebhookStore) ListDeferredForOrg(context.Context, string, int64, int64, []string, int) ([]webhooks.DeferredDelivery, error) {
+	return nil, nil
+}
+func (stubDeferredWebhookStore) MarkDeferredDelivered(context.Context, int64, string) error {
+	return nil
+}
+func (stubDeferredWebhookStore) CompleteUnresolved(context.Context, string, int64, int64) (bool, error) {
+	return true, nil
+}
+func (stubDeferredWebhookStore) PruneDeferred(context.Context, int) (int64, error) { return 0, nil }
+
 type trackingBody struct {
 	*strings.Reader
 	closed bool
@@ -1387,5 +1415,168 @@ func TestPendingGitHubRepositoriesPreservesOversizedMCPResponse(t *testing.T) {
 	}
 	if string(got) != oversized {
 		t.Fatalf("restored response length = %d, want %d (truncated)", len(got), len(oversized))
+	}
+}
+
+func TestSharedEntryGitHubWebhookDeferredDeliverySurvivesRestart(t *testing.T) {
+	t.Parallel()
+	secret := []byte("example-webhook-secret")
+	var alphaHealthy atomic.Bool
+	var deliveredMu sync.Mutex
+	alphaDelivered := make([]string, 0)
+	betaDelivered := make([]string, 0)
+
+	var capturedCfg Config
+	f := newEntryFixture(t, func(cfg *Config) {
+		cfg.GitHubWebhookSecret = secret
+		baseTransport := cfg.Transport
+		cfg.Transport = func(organization Organization) (http.RoundTripper, error) {
+			next, err := baseTransport(organization)
+			if err != nil {
+				return nil, err
+			}
+			return handlerTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/internal/v1/github/repositories":
+					w.Header().Set("Content-Type", "application/json")
+					if organization.ID == "org_beta" {
+						_, _ = w.Write([]byte(`["example-org/beta","example-org/shared"]`))
+						return
+					}
+					if !alphaHealthy.Load() {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					_, _ = w.Write([]byte(`["example-org/alpha","example-org/shared"]`))
+				case "/internal/v1/github/webhook":
+					deliveryID := r.URL.Query().Get("delivery_id")
+					deliveredMu.Lock()
+					switch organization.ID {
+					case "org_alpha":
+						alphaDelivered = append(alphaDelivered, deliveryID)
+					case "org_beta":
+						betaDelivered = append(betaDelivered, deliveryID)
+					}
+					deliveredMu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusAccepted)
+					_, _ = w.Write([]byte(`{"duplicate":false}`))
+				default:
+					response, err := next.RoundTrip(r)
+					if err != nil {
+						w.WriteHeader(http.StatusBadGateway)
+						return
+					}
+					defer func() { _ = response.Body.Close() }()
+					for key, values := range response.Header {
+						for _, value := range values {
+							w.Header().Add(key, value)
+						}
+					}
+					w.WriteHeader(response.StatusCode)
+					_, _ = io.Copy(w, response.Body)
+				}
+			})}, nil
+		}
+		capturedCfg = *cfg
+	})
+
+	// Close the bootstrap service (which started before organizations were registered)
+	// and start fresh services against the same PostgreSQL database.
+	if err := f.service.Close(); err != nil {
+		t.Fatalf("close bootstrap service: %v", err)
+	}
+
+	openService := func() *Service {
+		t.Helper()
+		cfg := capturedCfg
+		cfg.Storage = StorageConfig{}
+		entryPostgresConfig(t, f.database)(&cfg)
+		svc, err := Open(t.Context(), cfg)
+		if err != nil {
+			t.Fatalf("open entry service: %v", err)
+		}
+		t.Cleanup(func() { _ = svc.Close() })
+		if svc.authResealDone != nil {
+			<-svc.authResealDone
+		}
+		if err := svc.closeAllocator(); err != nil {
+			t.Fatalf("close allocator: %v", err)
+		}
+		if svc.webhookDiscoveryDone != nil {
+			<-svc.webhookDiscoveryDone
+		}
+		return svc
+	}
+
+	sendWebhook := func(handler http.Handler, repo, deliveryID string) *httptest.ResponseRecorder {
+		t.Helper()
+		payload := `{"repository":{"full_name":"` + repo + `"}}`
+		mac := hmac.New(sha256.New, secret)
+		_, _ = mac.Write([]byte(payload))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/github", strings.NewReader(payload)).WithContext(t.Context())
+		req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		req.Header.Set("X-GitHub-Delivery", deliveryID)
+		req.Header.Set("X-GitHub-Event", "issues")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Instance 1: Alpha's initial discovery fails; Beta is healthy.
+	svc1 := openService()
+	if resp := sendWebhook(svc1.Handler(), "example-org/shared", "shared-before-restart"); resp.Code != http.StatusAccepted {
+		t.Fatalf("shared webhook before restart status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	if resp := sendWebhook(svc1.Handler(), "example-org/beta", "beta-before-restart"); resp.Code != http.StatusAccepted {
+		t.Fatalf("beta exclusive webhook before restart status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	if resp := sendWebhook(svc1.Handler(), "example-org/alpha", "alpha-unmapped-before-restart"); resp.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unmapped alpha webhook before restart status=%d, want 503", resp.Code)
+	}
+
+	deliveredMu.Lock()
+	preAlpha := slices.Clone(alphaDelivered)
+	preBeta := slices.Clone(betaDelivered)
+	deliveredMu.Unlock()
+	if len(preAlpha) != 0 {
+		t.Fatalf("alpha received deliveries before recovery: %v", preAlpha)
+	}
+	if !slices.Equal(preBeta, []string{"shared-before-restart", "beta-before-restart"}) {
+		t.Fatalf("beta deliveries before restart = %v", preBeta)
+	}
+
+	// Simulate full service restart between acceptance and Alpha's recovery.
+	if err := svc1.Close(); err != nil {
+		t.Fatalf("close svc1: %v", err)
+	}
+	alphaHealthy.Store(true)
+
+	// Instance 2: Loads unresolved orgs from PostgreSQL and replays missed delivery to Alpha.
+	svc2 := openService()
+
+	deliveredMu.Lock()
+	postAlpha := slices.Clone(alphaDelivered)
+	postBeta := slices.Clone(betaDelivered)
+	deliveredMu.Unlock()
+	if !slices.Equal(postAlpha, []string{"shared-before-restart"}) {
+		t.Fatalf("alpha deliveries after restart recovery = %v, want [shared-before-restart]", postAlpha)
+	}
+	if !slices.Equal(postBeta, []string{"shared-before-restart", "beta-before-restart"}) {
+		t.Fatalf("beta deliveries changed during restart recovery = %v", postBeta)
+	}
+
+	if resp := sendWebhook(svc2.Handler(), "example-org/shared", "shared-after-restart"); resp.Code != http.StatusAccepted {
+		t.Fatalf("shared webhook after restart recovery status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	deliveredMu.Lock()
+	finalAlpha := slices.Clone(alphaDelivered)
+	finalBeta := slices.Clone(betaDelivered)
+	deliveredMu.Unlock()
+	if !slices.Equal(finalAlpha, []string{"shared-before-restart", "shared-after-restart"}) {
+		t.Fatalf("final alpha deliveries = %v", finalAlpha)
+	}
+	if !slices.Equal(finalBeta, []string{"shared-before-restart", "beta-before-restart", "shared-after-restart"}) {
+		t.Fatalf("final beta deliveries = %v", finalBeta)
 	}
 }
