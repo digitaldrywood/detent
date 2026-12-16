@@ -31,19 +31,25 @@ import (
 
 func (s *Service) registerOAuth() {
 	limiter := httpratelimit.New(120, 30)
+	deviceAuthorizeIPLimiter := httpratelimit.New(deviceAuthorizeIPRatePerMinute, deviceAuthorizeIPBurst)
+	s.deviceAuthorizeLimiter = httpratelimit.New(deviceAuthorizeRatePerMinute, deviceAuthorizeBurst)
 	clientIP := echo.ExtractIPFromXFFHeader(echo.TrustLoopback(true), echo.TrustPrivateNet(false), echo.TrustLinkLocal(false))
-	throttle := func(next echo.HandlerFunc) echo.HandlerFunc {
-		return func(c echo.Context) error {
-			allowed, remaining := limiter.Allow(clientIP(c.Request()), s.config.Now())
-			c.Response().Header().Set("X-RateLimit-Limit", strconv.Itoa(limiter.Limit()))
-			c.Response().Header().Set("X-RateLimit-Remaining", strconv.Itoa(remaining))
-			if !allowed {
-				c.Response().Header().Set("Retry-After", "60")
-				return oauthError(c, http.StatusTooManyRequests, "rate_limited")
+	throttleWith := func(limit *httpratelimit.Limiter) echo.MiddlewareFunc {
+		return func(next echo.HandlerFunc) echo.HandlerFunc {
+			return func(c echo.Context) error {
+				allowed, remaining := limit.Allow(clientIP(c.Request()), s.config.Now())
+				c.Response().Header().Set("X-RateLimit-Limit", strconv.Itoa(limit.Limit()))
+				c.Response().Header().Set("X-RateLimit-Remaining", strconv.Itoa(remaining))
+				if !allowed {
+					c.Response().Header().Set("Retry-After", "60")
+					return oauthError(c, http.StatusTooManyRequests, "rate_limited")
+				}
+				return next(c)
 			}
-			return next(c)
 		}
 	}
+	throttle := throttleWith(limiter)
+	deviceIPThrottle := throttleWith(deviceAuthorizeIPLimiter)
 	s.echo.GET("/.well-known/oauth-protected-resource", s.oauthResourceMetadata)
 	s.echo.GET("/.well-known/oauth-protected-resource/mcp", s.oauthResourceMetadata)
 	s.echo.GET("/.well-known/oauth-authorization-server", s.oauthServerMetadata)
@@ -52,7 +58,7 @@ func (s *Service) registerOAuth() {
 	s.echo.GET("/oauth/consent/:request", s.oauthConsent)
 	s.echo.POST("/oauth/consent/:request", s.oauthApprove)
 	s.echo.POST("/oauth/token", s.oauthToken)
-	s.echo.POST("/oauth/device_authorization", s.oauthDeviceAuthorize, throttle)
+	s.echo.POST("/oauth/device_authorization", s.oauthDeviceAuthorize, deviceIPThrottle)
 	s.echo.GET(devicePath, s.oauthDevicePage)
 	s.deviceCodeLimiter = httpratelimit.New(2, 5)
 	s.echo.POST(devicePath, s.oauthDeviceCodeEntry)

@@ -168,6 +168,7 @@ type Service struct {
 	provisioningCursor             string
 	deletionCursor                 string
 	githubWebhooks                 *webhooks.Service
+	deviceAuthorizeLimiter         *httpratelimit.Limiter
 	deviceCodeLimiter              *httpratelimit.Limiter
 	loginStartLimiter              *httpratelimit.Limiter
 	loginStartAggregateLimiter     *httpratelimit.Limiter
