@@ -13,11 +13,11 @@ import (
 type State string
 
 const (
-	Serialization State = "40001"
-	Deadlock      State = "40P01"
-	Unique        State = "23505"
-	ForeignKey    State = "23503"
-	Check         State = "23514"
+	Serialization            State = "40001"
+	Deadlock                 State = "40P01"
+	Unique                   State = "23505"
+	ForeignKey               State = "23503"
+	Check                    State = "23514"
 	LockTimeout              State = "55P03"
 	Cancel                   State = "57014"
 	IdleInTransactionTimeout State = "25P03"
