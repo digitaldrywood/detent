@@ -212,7 +212,7 @@ func TestHostedEventsHealthFinding(t *testing.T) {
 	t.Parallel()
 	f := newHostedSecurityFixture(t)
 	user := f.user(t, "member", "member", "member@example.test", "read", "")
-	now := time.Date(2026, 10, 6, 18, 0, 0, 0, time.UTC)
+	now := f.service.config.Clock().UTC().Truncate(time.Second)
 	finding := newHealthFinding("dead_man", "flow", "project", string(f.project), "No landings", "Check admission", []string{string(f.project)}, healthEvidence{})
 	scope := hubscope.NativeScope{Organization: "org_security", Project: f.project}
 	write := func(at time.Time, findings []healthFinding) int64 {
