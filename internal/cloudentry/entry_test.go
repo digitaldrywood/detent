@@ -639,7 +639,8 @@ func TestSharedEntryLoginCookieReplacement(t *testing.T) {
 	for _, origin := range []string{testPublicURL, "https://entry.example.test"} {
 		t.Run(origin, func(t *testing.T) {
 			t.Parallel()
-			f := newEntryFixture(t)
+			now := time.Now().UTC().Add(-100 * time.Second)
+			f := newEntryFixture(t, func(cfg *Config) { cfg.Now = func() time.Time { return now } })
 			f.service.config.PublicURL = origin
 			f.service.secure = strings.HasPrefix(origin, "https:")
 			base, err := url.Parse(origin)
@@ -652,10 +653,10 @@ func TestSharedEntryLoginCookieReplacement(t *testing.T) {
 				supersededFirst bool
 				legacyOnStart   bool
 			}{
+				{name: "retry loop", starts: 100, supersededFirst: true},
 				{name: "single start", starts: 1},
 				{name: "newest callback first", starts: 2},
 				{name: "superseded callback first", starts: 2, supersededFirst: true},
-				{name: "retry loop", starts: 100, supersededFirst: true},
 				{name: "legacy cookies on start", starts: 2, legacyOnStart: true},
 			} {
 				t.Run(test.name, func(t *testing.T) {
@@ -695,6 +696,9 @@ func TestSharedEntryLoginCookieReplacement(t *testing.T) {
 					}
 					var firstState, newestState string
 					for range test.starts {
+						if test.starts > loginStartRateBurst {
+							now = now.Add(time.Second)
+						}
 						start, _ := b.Get("/auth/oidc/start?organization=org_beta&return=/organizations/org_beta/app/bootstrap")
 						newestState = stateOf(t, start)
 						if firstState == "" {

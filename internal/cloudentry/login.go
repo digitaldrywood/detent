@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +20,53 @@ import (
 	"github.com/digitaldrywood/detent/internal/readableurl"
 	"github.com/digitaldrywood/detent/internal/web/templates"
 )
+
+const (
+	loginTransactionLifetime         = 10 * time.Minute
+	loginTransactionCleanupLimit     = 128
+	loginStartRatePerMinute          = 120
+	loginStartRateBurst              = 30
+	loginStartAggregateRatePerMinute = 1200
+	loginStartAggregateRateBurst     = 120
+)
+
+func (s *Service) loginStartThrottle(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		now := s.config.Now()
+		allowed, remaining := s.loginStartLimiter.Allow(s.loginStartClientIP(c.Request()), now)
+		limit := s.loginStartLimiter.Limit()
+		if allowed {
+			var aggregateRemaining int
+			allowed, aggregateRemaining = s.loginStartAggregateLimiter.Allow("aggregate", now)
+			if !allowed {
+				limit = s.loginStartAggregateLimiter.Limit()
+				remaining = 0
+			} else if aggregateRemaining < remaining {
+				remaining = aggregateRemaining
+			}
+		}
+		c.Response().Header().Set("X-RateLimit-Limit", strconv.Itoa(limit))
+		c.Response().Header().Set("X-RateLimit-Remaining", strconv.Itoa(remaining))
+		if !allowed {
+			c.Response().Header().Set("Retry-After", "60")
+			flow := "login_start"
+			if c.Path() == "/invite" {
+				flow = "invitation_start"
+			}
+			return s.loginDenied(c, http.StatusTooManyRequests, "Too many sign-in attempts. Try again in a minute.", auth.HostedDenial{Flow: flow, Reason: "rate_limited"})
+		}
+		return next(c)
+	}
+}
+
+func (s *Service) cleanupExpiredLoginTransactions(ctx context.Context) {
+	cutoff := s.config.Now().Add(-loginTransactionLifetime)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if _, err := s.auth.store.db.postgres.DeleteExpiredLogins(ctx, cutoff, loginTransactionCleanupLimit); err != nil {
+		s.config.Logger.WarnContext(ctx, "clean up expired login transactions", "error", err)
+	}
+}
 
 func validReturnPath(path, organization string) bool {
 	if path == "" {
@@ -93,7 +141,7 @@ func (s *Service) beginLogin(c echo.Context, transaction loginTransaction, provi
 		return err
 	}
 	s.expireLegacyLoginCookies(c)
-	s.setCookie(c, "login", token, s.config.Now().Add(10*time.Minute))
+	s.setCookie(c, "login", token, s.config.Now().Add(loginTransactionLifetime))
 	if transaction.InvitationToken != "" {
 		invitation, err := s.config.Provider.Invitation(c.Request().Context(), transaction.InvitationToken)
 		if err != nil {

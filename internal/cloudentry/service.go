@@ -168,6 +168,9 @@ type Service struct {
 	deletionCursor                 string
 	githubWebhooks                 *webhooks.Service
 	deviceCodeLimiter              *httpratelimit.Limiter
+	loginStartLimiter              *httpratelimit.Limiter
+	loginStartAggregateLimiter     *httpratelimit.Limiter
+	loginStartClientIP             echo.IPExtractor
 
 	stopWebhookDiscovery context.CancelFunc
 	webhookDiscoveryDone chan struct{}
@@ -446,7 +449,10 @@ func (s *Service) routes() {
 		}
 		return c.Redirect(http.StatusSeeOther, target)
 	})
-	e.GET("/auth/oidc/start", s.startLogin)
+	s.loginStartLimiter = httpratelimit.New(loginStartRatePerMinute, loginStartRateBurst)
+	s.loginStartAggregateLimiter = httpratelimit.New(loginStartAggregateRatePerMinute, loginStartAggregateRateBurst)
+	s.loginStartClientIP = echo.ExtractIPFromXFFHeader(echo.TrustLoopback(true), echo.TrustPrivateNet(false), echo.TrustLinkLocal(false))
+	e.GET("/auth/oidc/start", s.startLogin, s.loginStartThrottle)
 	e.GET("/auth/oidc/callback", s.completeLogin)
 	e.GET("/organizations", s.chooser)
 	e.GET("/organizations/new", s.newOrganizationPage)
@@ -479,7 +485,7 @@ func (s *Service) routes() {
 	e.POST("/support/start", s.startSupport)
 	e.POST("/webhooks/stripe/:mode", s.stripeWebhook)
 	e.POST("/api/v1/webhooks/github", s.githubWebhooks.Webhook)
-	e.GET("/invite", s.startInvitation)
+	e.GET("/invite", s.startInvitation, s.loginStartThrottle)
 	s.registerAttachmentRoutes(e)
 	e.GET("/api/cloud/organizations/:organization/archive-storage", s.archiveStorageBinding)
 	e.PUT("/api/cloud/organizations/:organization/archive-storage", s.archiveStorageBinding)
