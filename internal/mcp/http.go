@@ -25,35 +25,44 @@ const (
 	MaxHTTPRequestBytes  = maxFrameBytes
 	MaxHTTPResponseBytes = 3*operatortool.MaxResultBytes + 64*1024
 
-	defaultMaxHTTPSessions = 1024
-	defaultHTTPSessionIdle = 30 * time.Minute
-	httpSessionHeader      = "Mcp-Session-Id"
-	httpProtocolHeader     = "Mcp-Protocol-Version"
-	codeInternalError      = -32603
+	defaultMaxHTTPSessions             = 1024
+	defaultMaxHTTPSessionsPerPrincipal = 16
+	defaultMaxHTTPSessionsPerOrg       = 64
+	defaultHTTPSessionIdle             = 30 * time.Minute
+	httpSessionHeader                  = "Mcp-Session-Id"
+	httpProtocolHeader                 = "Mcp-Protocol-Version"
+	codeInternalError                  = -32603
 )
 
 type HTTPConfig struct {
-	Logger             *slog.Logger
-	Principal          func(*http.Request) operatortool.Identity
-	MaxSessions        int
-	SessionIdleTimeout time.Duration
-	Now                func() time.Time
-	GenerateSessionID  func() (string, error)
+	Logger                  *slog.Logger
+	Principal               func(*http.Request) operatortool.Identity
+	MaxSessions             int
+	MaxSessionsPerPrincipal int
+	MaxSessionsPerOrg       int
+	SessionIdleTimeout      time.Duration
+	Now                     func() time.Time
+	GenerateSessionID       func() (string, error)
 }
 
 type HTTPHandler struct {
-	logger             *slog.Logger
-	executor           Executor
-	version            string
-	principal          func(*http.Request) operatortool.Identity
-	maxSessions        int
-	sessionIdleTimeout time.Duration
-	now                func() time.Time
-	generateSessionID  func() (string, error)
+	logger                  *slog.Logger
+	executor                Executor
+	version                 string
+	principal               func(*http.Request) operatortool.Identity
+	maxSessions             int
+	maxSessionsPerPrincipal int
+	maxSessionsPerOrg       int
+	sessionIdleTimeout      time.Duration
+	now                     func() time.Time
+	generateSessionID       func() (string, error)
 
-	mu       sync.Mutex
-	sessions map[string]*httpProtocolSession
-	stopped  bool
+	mu              sync.Mutex
+	sessions        map[string]*httpProtocolSession
+	principalCounts map[string]int
+	orgCounts       map[string]int
+	modernSessions  map[*httpProtocolSession]struct{}
+	stopped         bool
 }
 
 func NewHTTPHandler(executor Executor, version string, cfg HTTPConfig) *HTTPHandler {
@@ -64,6 +73,14 @@ func NewHTTPHandler(executor Executor, version string, cfg HTTPConfig) *HTTPHand
 	maxSessions := cfg.MaxSessions
 	if maxSessions <= 0 {
 		maxSessions = defaultMaxHTTPSessions
+	}
+	maxSessionsPerPrincipal := cfg.MaxSessionsPerPrincipal
+	if maxSessionsPerPrincipal <= 0 {
+		maxSessionsPerPrincipal = min(defaultMaxHTTPSessionsPerPrincipal, maxSessions)
+	}
+	maxSessionsPerOrg := cfg.MaxSessionsPerOrg
+	if maxSessionsPerOrg <= 0 {
+		maxSessionsPerOrg = min(defaultMaxHTTPSessionsPerOrg, maxSessions)
 	}
 	sessionIdleTimeout := cfg.SessionIdleTimeout
 	if sessionIdleTimeout <= 0 {
@@ -78,15 +95,20 @@ func NewHTTPHandler(executor Executor, version string, cfg HTTPConfig) *HTTPHand
 		generateSessionID = newHTTPSessionID
 	}
 	return &HTTPHandler{
-		logger:             logger,
-		executor:           executor,
-		version:            version,
-		principal:          cfg.Principal,
-		maxSessions:        maxSessions,
-		sessionIdleTimeout: sessionIdleTimeout,
-		now:                now,
-		generateSessionID:  generateSessionID,
-		sessions:           make(map[string]*httpProtocolSession),
+		logger:                  logger,
+		executor:                executor,
+		version:                 version,
+		principal:               cfg.Principal,
+		maxSessions:             maxSessions,
+		maxSessionsPerPrincipal: maxSessionsPerPrincipal,
+		maxSessionsPerOrg:       maxSessionsPerOrg,
+		sessionIdleTimeout:      sessionIdleTimeout,
+		now:                     now,
+		generateSessionID:       generateSessionID,
+		sessions:                make(map[string]*httpProtocolSession),
+		principalCounts:         make(map[string]int),
+		orgCounts:               make(map[string]int),
+		modernSessions:          make(map[*httpProtocolSession]struct{}),
 	}
 }
 
@@ -195,7 +217,14 @@ func (h *HTTPHandler) initializeSession(writer http.ResponseWriter, req *http.Re
 		writeHTTPResponse(writer, http.StatusOK, frame)
 		return
 	}
-	if !h.addSession(session) {
+	switch h.addSession(session) {
+	case sessionAdmitted:
+	case sessionLimitExceeded:
+		session.stop()
+		session.wait()
+		writeHTTPTransportError(writer, http.StatusTooManyRequests, "MCP session limit exceeded")
+		return
+	default:
 		session.stop()
 		session.wait()
 		writeHTTPTransportError(writer, http.StatusServiceUnavailable, "MCP session capacity is unavailable")
@@ -258,11 +287,17 @@ func (h *HTTPHandler) Shutdown(ctx context.Context) error {
 		return nil
 	}
 	h.stopped = true
-	sessions := make([]*httpProtocolSession, 0, len(h.sessions))
+	sessions := make([]*httpProtocolSession, 0, len(h.sessions)+len(h.modernSessions))
 	for _, session := range h.sessions {
 		sessions = append(sessions, session)
 	}
+	for session := range h.modernSessions {
+		sessions = append(sessions, session)
+	}
 	clear(h.sessions)
+	clear(h.principalCounts)
+	clear(h.orgCounts)
+	clear(h.modernSessions)
 	h.mu.Unlock()
 
 	for _, session := range sessions {
@@ -283,29 +318,69 @@ func (h *HTTPHandler) Shutdown(ctx context.Context) error {
 	}
 }
 
-func (h *HTTPHandler) addSession(session *httpProtocolSession) bool {
+type sessionAdmission uint8
+
+const (
+	sessionAdmitted sessionAdmission = iota
+	sessionUnavailable
+	sessionLimitExceeded
+)
+
+func (h *HTTPHandler) addSession(session *httpProtocolSession) sessionAdmission {
 	now := h.now()
 	var expired []*httpProtocolSession
 	h.mu.Lock()
 	if h.stopped {
 		h.mu.Unlock()
-		return false
+		return sessionUnavailable
 	}
 	for id, candidate := range h.sessions {
 		if now.Sub(candidate.lastSeen()) >= h.sessionIdleTimeout {
-			delete(h.sessions, id)
+			h.deleteSessionLocked(id, candidate)
 			expired = append(expired, candidate)
 		}
 	}
-	if len(h.sessions) >= h.maxSessions || h.sessions[session.id] != nil {
+	if h.sessions[session.id] != nil || len(h.sessions) >= h.maxSessions {
 		h.mu.Unlock()
 		stopHTTPSessions(expired)
-		return false
+		return sessionUnavailable
+	}
+	if session.principal.PrincipalID != "" && h.principalCounts[session.principal.PrincipalID] >= h.maxSessionsPerPrincipal {
+		h.mu.Unlock()
+		stopHTTPSessions(expired)
+		return sessionLimitExceeded
+	}
+	if session.principal.OrganizationID != "" && h.orgCounts[session.principal.OrganizationID] >= h.maxSessionsPerOrg {
+		h.mu.Unlock()
+		stopHTTPSessions(expired)
+		return sessionLimitExceeded
 	}
 	h.sessions[session.id] = session
+	if session.principal.PrincipalID != "" {
+		h.principalCounts[session.principal.PrincipalID]++
+	}
+	if session.principal.OrganizationID != "" {
+		h.orgCounts[session.principal.OrganizationID]++
+	}
 	h.mu.Unlock()
 	stopHTTPSessions(expired)
+	return sessionAdmitted
+}
+
+func (h *HTTPHandler) addModernSession(session *httpProtocolSession) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.stopped {
+		return false
+	}
+	h.modernSessions[session] = struct{}{}
 	return true
+}
+
+func (h *HTTPHandler) removeModernSession(session *httpProtocolSession) {
+	h.mu.Lock()
+	delete(h.modernSessions, session)
+	h.mu.Unlock()
 }
 
 func (h *HTTPHandler) session(id string, principal operatortool.Identity) *httpProtocolSession {
@@ -321,7 +396,7 @@ func (h *HTTPHandler) session(id string, principal operatortool.Identity) *httpP
 		return nil
 	}
 	if now.Sub(session.lastSeen()) >= h.sessionIdleTimeout {
-		delete(h.sessions, id)
+		h.deleteSessionLocked(id, session)
 		h.mu.Unlock()
 		session.stop()
 		go session.wait()
@@ -339,7 +414,7 @@ func (h *HTTPHandler) takeSession(id string, principal operatortool.Identity) *h
 	if session == nil || session.principal != principal {
 		return nil
 	}
-	delete(h.sessions, id)
+	h.deleteSessionLocked(id, session)
 	return session
 }
 
@@ -347,7 +422,25 @@ func (h *HTTPHandler) removeSession(id string, session *httpProtocolSession) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.sessions[id] == session {
-		delete(h.sessions, id)
+		h.deleteSessionLocked(id, session)
+	}
+}
+
+func (h *HTTPHandler) deleteSessionLocked(id string, session *httpProtocolSession) {
+	delete(h.sessions, id)
+	if principalID := session.principal.PrincipalID; principalID != "" {
+		if count := h.principalCounts[principalID] - 1; count > 0 {
+			h.principalCounts[principalID] = count
+		} else {
+			delete(h.principalCounts, principalID)
+		}
+	}
+	if orgID := session.principal.OrganizationID; orgID != "" {
+		if count := h.orgCounts[orgID] - 1; count > 0 {
+			h.orgCounts[orgID] = count
+		} else {
+			delete(h.orgCounts, orgID)
+		}
 	}
 }
 
@@ -763,13 +856,13 @@ func (h *HTTPHandler) serveModern(writer http.ResponseWriter, req *http.Request,
 	requestSession := newHTTPProtocolSession(id, principal, h.executor, h.version, h.now(), h.logger)
 	requestSession.modern = true
 	requestSession.connectionID = applicationID
-	if !h.addSession(requestSession) {
+	if !h.addModernSession(requestSession) {
 		requestSession.stop()
 		requestSession.wait()
 		writeHTTPTransportError(writer, http.StatusServiceUnavailable, "MCP request capacity is unavailable")
 		return
 	}
-	defer func() { h.removeSession(id, requestSession); requestSession.stop(); requestSession.wait() }()
+	defer func() { h.removeModernSession(requestSession); requestSession.stop(); requestSession.wait() }()
 	dispatchContext, cancel := context.WithCancel(req.Context())
 	stop := context.AfterFunc(requestSession.lifetime, cancel)
 	defer func() { stop(); cancel() }()
