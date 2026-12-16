@@ -202,17 +202,35 @@ func TestReporterIssueCursorSealing(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, secret := range []string{"2501", "wi_unowned_2500", "search_window", "search_fingerprint_after"} {
-			if bytes.Contains(payload, []byte(secret)) || strings.Contains(token, secret) {
-				t.Fatalf("sealed reporter cursor disclosed %q in %s", secret, string(payload))
-			}
-		}
 		var outer Cursor
 		if err := json.Unmarshal(payload, &outer); err != nil {
 			t.Fatal(err)
 		}
 		if outer.Issues != nil || outer.SealedIssues == "" {
 			t.Fatalf("outer cursor=%+v, want nil Issues and non-empty SealedIssues", outer)
+		}
+		if outer.WorkItemID != "" || outer.After != "" || outer.Scan != nil {
+			t.Fatalf("outer cursor exposed unexpected plaintext fields: %+v", outer)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(payload, &fields); err != nil {
+			t.Fatal(err)
+		}
+		if _, hasIssues := fields["issues"]; hasIssues {
+			t.Fatalf("sealed reporter cursor outer JSON contains plaintext issues key: %s", string(payload))
+		}
+		if _, hasSealed := fields["sealed_issues"]; !hasSealed {
+			t.Fatalf("sealed reporter cursor outer JSON missing sealed_issues key: %s", string(payload))
+		}
+		delete(fields, "sealed_issues")
+		unsealed, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, secret := range []string{"2501", "wi_unowned_2500", "search_window", "search_fingerprint_after"} {
+			if bytes.Contains(unsealed, []byte(secret)) {
+				t.Fatalf("sealed reporter cursor unsealed fields disclosed %q in %s", secret, string(unsealed))
+			}
 		}
 
 		decoded, err := verifySignedCursor(token, key)

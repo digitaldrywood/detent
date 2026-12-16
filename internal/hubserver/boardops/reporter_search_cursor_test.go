@@ -60,6 +60,44 @@ func decodeCursorPayload(t *testing.T, token string) []byte {
 	return payload
 }
 
+func assertSealedReporterCursor(t *testing.T, token string, forbidden ...string) {
+	t.Helper()
+	payload := decodeCursorPayload(t, token)
+	var outer workpage.Cursor
+	if err := json.Unmarshal(payload, &outer); err != nil {
+		t.Fatalf("unmarshal outer cursor: %v", err)
+	}
+	if outer.Issues != nil {
+		t.Fatalf("reporter cursor exposed plaintext issues position: %+v", outer.Issues)
+	}
+	if outer.SealedIssues == "" {
+		t.Fatal("reporter cursor missing sealed_issues ciphertext")
+	}
+	if outer.WorkItemID != "" || outer.After != "" || outer.Scan != nil {
+		t.Fatalf("reporter cursor exposed unexpected plaintext fields: work_item_id=%q after=%q scan=%+v", outer.WorkItemID, outer.After, outer.Scan)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &fields); err != nil {
+		t.Fatalf("unmarshal cursor fields: %v", err)
+	}
+	if _, hasIssues := fields["issues"]; hasIssues {
+		t.Fatalf("reporter cursor outer JSON contains plaintext issues key: %s", string(payload))
+	}
+	if _, hasSealed := fields["sealed_issues"]; !hasSealed {
+		t.Fatalf("reporter cursor outer JSON missing sealed_issues key: %s", string(payload))
+	}
+	delete(fields, "sealed_issues")
+	unsealed, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatalf("marshal unsealed cursor fields: %v", err)
+	}
+	for _, secret := range forbidden {
+		if bytes.Contains(unsealed, []byte(secret)) {
+			t.Fatalf("reporter cursor unsealed fields disclosed %q: %s", secret, string(unsealed))
+		}
+	}
+}
+
 func seedSearchCursorFixture(t *testing.T, repository tenantstore.Repository, admin *sql.DB, org tracker.OrganizationID, project tracker.ProjectID, now time.Time) {
 	t.Helper()
 	ctx := t.Context()
@@ -294,17 +332,7 @@ func TestReporterSearchCursorDoesNotDiscloseUnownedWorkItems(t *testing.T) {
 		if page1.NextCursor == "" {
 			t.Fatal("reporter text page 1 next_cursor is empty, want continuation to second window")
 		}
-		payload1 := decodeCursorPayload(t, page1.NextCursor)
-		if bytes.Contains(payload1, []byte("101")) || bytes.Contains(payload1, []byte("search_window")) || bytes.Contains(payload1, []byte("wi_other_")) {
-			t.Fatalf("reporter text page 1 cursor disclosed unowned window boundary: %s", string(payload1))
-		}
-		var outer1 workpage.Cursor
-		if err := json.Unmarshal(payload1, &outer1); err != nil {
-			t.Fatalf("unmarshal outer cursor: %v", err)
-		}
-		if outer1.Issues != nil {
-			t.Fatalf("reporter text page 1 exposed plaintext issues cursor: %+v", outer1.Issues)
-		}
+		assertSealedReporterCursor(t, page1.NextCursor, "101", "search_window", "wi_other_")
 
 		page2, err := svc.ReadBoardProjection(ctx, reporterScope, url.Values{"q": {"needle"}, "limit": {"1"}, "cursor": {page1.NextCursor}}, false, false, false)
 		if err != nil {
@@ -316,10 +344,7 @@ func TestReporterSearchCursorDoesNotDiscloseUnownedWorkItems(t *testing.T) {
 		if page2.NextCursor == "" {
 			t.Fatal("reporter text page 2 next_cursor is empty, want continuation to second reporter issue")
 		}
-		payload2 := decodeCursorPayload(t, page2.NextCursor)
-		if bytes.Contains(payload2, []byte("101")) || bytes.Contains(payload2, []byte("search_window")) || bytes.Contains(payload2, []byte("wi_other_")) {
-			t.Fatalf("reporter text page 2 cursor disclosed unowned window boundary: %s", string(payload2))
-		}
+		assertSealedReporterCursor(t, page2.NextCursor, "101", "search_window", "wi_other_")
 
 		page3, err := svc.ReadBoardProjection(ctx, reporterScope, url.Values{"q": {"needle"}, "limit": {"1"}, "cursor": {page2.NextCursor}}, false, false, false)
 		if err != nil {
@@ -345,17 +370,7 @@ func TestReporterSearchCursorDoesNotDiscloseUnownedWorkItems(t *testing.T) {
 		if page1.NextCursor == "" {
 			t.Fatal("reporter fingerprint page 1 next_cursor is empty, want continuation to second scan window")
 		}
-		payload1 := decodeCursorPayload(t, page1.NextCursor)
-		if bytes.Contains(payload1, []byte("wi_other_")) || bytes.Contains(payload1, []byte("search_fingerprint_after")) {
-			t.Fatalf("reporter fingerprint page 1 cursor disclosed unowned work item ID: %s", string(payload1))
-		}
-		var outer1 workpage.Cursor
-		if err := json.Unmarshal(payload1, &outer1); err != nil {
-			t.Fatalf("unmarshal outer cursor: %v", err)
-		}
-		if outer1.Issues != nil {
-			t.Fatalf("reporter fingerprint page 1 exposed plaintext issues cursor: %+v", outer1.Issues)
-		}
+		assertSealedReporterCursor(t, page1.NextCursor, "wi_other_", "search_fingerprint_after")
 
 		page2, err := svc.ReadBoardProjection(ctx, reporterScope, url.Values{"fingerprint": {"example-shared-fp"}, "limit": {"10"}, "cursor": {page1.NextCursor}}, false, false, false)
 		if err != nil {
