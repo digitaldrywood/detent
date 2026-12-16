@@ -1,6 +1,7 @@
 package webhooks
 
 import (
+	"container/heap"
 	"context"
 	"encoding/json"
 	"errors"
@@ -40,8 +41,39 @@ type orgRefresh struct {
 }
 
 type unresolvedState struct {
+	orgID            string
 	sinceDeliverySeq uint64
 	eventSeq         uint64
+	heapIndex        int
+}
+
+type unresolvedHeap []*unresolvedState
+
+func (h unresolvedHeap) Len() int           { return len(h) }
+func (h unresolvedHeap) Less(i, j int) bool { return h[i].sinceDeliverySeq < h[j].sinceDeliverySeq }
+func (h unresolvedHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].heapIndex = i
+	h[j].heapIndex = j
+}
+
+func (h *unresolvedHeap) Push(x any) {
+	state, ok := x.(*unresolvedState)
+	if !ok {
+		return
+	}
+	state.heapIndex = len(*h)
+	*h = append(*h, state)
+}
+
+func (h *unresolvedHeap) Pop() any {
+	old := *h
+	n := len(old)
+	state := old[n-1]
+	old[n-1] = nil
+	state.heapIndex = -1
+	*h = old[:n-1]
+	return state
 }
 
 type deferredDelivery struct {
@@ -62,6 +94,7 @@ type githubRoutes struct {
 	pendingSeq            uint64
 	unavailable           map[string]bool
 	unresolved            map[string]*unresolvedState
+	unresolvedHeap        unresolvedHeap
 	deferred              []deferredDelivery
 	deferredBytes         int
 	deliverySeq           uint64
@@ -77,15 +110,57 @@ func (r *githubRoutes) markUnresolvedLocked(orgID string) {
 		state.eventSeq = r.pendingSeq
 		return
 	}
-	r.unresolved[orgID] = &unresolvedState{
+	state := &unresolvedState{
+		orgID:            orgID,
 		sinceDeliverySeq: r.deliverySeq,
 		eventSeq:         r.pendingSeq,
 	}
+	r.unresolved[orgID] = state
+	heap.Push(&r.unresolvedHeap, state)
 }
 
-func (r *githubRoutes) recordDeferredLocked(repository, path string, payload []byte, delivered []string) {
-	if len(payload) > maxDeferredBytes {
+func (r *githubRoutes) deleteUnresolvedLocked(orgID string) {
+	state, ok := r.unresolved[orgID]
+	if !ok {
 		return
+	}
+	delete(r.unresolved, orgID)
+	heap.Remove(&r.unresolvedHeap, state.heapIndex)
+	if len(r.unresolvedHeap) == 0 {
+		r.unresolvedHeap = nil
+	}
+}
+
+func (r *githubRoutes) advanceUnresolvedLocked(state *unresolvedState, seq uint64) {
+	if state == nil || seq <= state.sinceDeliverySeq {
+		return
+	}
+	state.sinceDeliverySeq = seq
+	heap.Fix(&r.unresolvedHeap, state.heapIndex)
+}
+
+func (r *githubRoutes) markDeferredDeliveredLocked(orgID string, replayed []deferredDelivery, throughSeq uint64) {
+	if throughSeq == 0 || len(replayed) == 0 || len(r.deferred) == 0 {
+		return
+	}
+	j := 0
+	for i := range r.deferred {
+		seq := r.deferred[i].seq
+		if seq > throughSeq {
+			break
+		}
+		for j < len(replayed) && replayed[j].seq < seq {
+			j++
+		}
+		if j < len(replayed) && replayed[j].seq == seq && !slices.Contains(r.deferred[i].delivered, orgID) {
+			r.deferred[i].delivered = append(r.deferred[i].delivered, orgID)
+		}
+	}
+}
+
+func (r *githubRoutes) recordDeferredLocked(repository, path string, payload []byte, delivered []string) bool {
+	if len(r.deferred) >= maxDeferredDeliveries || len(payload) > maxDeferredBytes-r.deferredBytes {
+		return false
 	}
 	r.deliverySeq++
 	r.deferred = append(r.deferred, deferredDelivery{
@@ -96,35 +171,19 @@ func (r *githubRoutes) recordDeferredLocked(repository, path string, payload []b
 		delivered:  slices.Clone(delivered),
 	})
 	r.deferredBytes += len(payload)
-	drop := 0
-	for len(r.deferred)-drop > maxDeferredDeliveries || r.deferredBytes > maxDeferredBytes {
-		r.deferredBytes -= len(r.deferred[drop].payload)
-		drop++
-	}
-	if drop > 0 {
-		remaining := make([]deferredDelivery, len(r.deferred)-drop)
-		copy(remaining, r.deferred[drop:])
-		r.deferred = remaining
-	}
+	return true
 }
 
 func (r *githubRoutes) pruneDeferredLocked() {
 	if len(r.deferred) == 0 {
 		return
 	}
-	if len(r.unresolved) == 0 {
+	if len(r.unresolvedHeap) == 0 {
 		r.deferred = nil
 		r.deferredBytes = 0
 		return
 	}
-	var minSeq uint64
-	first := true
-	for _, state := range r.unresolved {
-		if first || state.sinceDeliverySeq < minSeq {
-			minSeq = state.sinceDeliverySeq
-			first = false
-		}
-	}
+	minSeq := r.unresolvedHeap[0].sinceDeliverySeq
 	drop := 0
 	for drop < len(r.deferred) && r.deferred[drop].seq <= minSeq {
 		r.deferredBytes -= len(r.deferred[drop].payload)
@@ -414,9 +473,7 @@ func (s *Service) runRefresh(ctx context.Context, organization tenant.Organizati
 		}
 	}
 	var toReplay []deferredDelivery
-	var replayedThroughSeq uint64
 	if unresolved := routes.unresolved[organization.ID]; unresolved != nil {
-		replayedThroughSeq = routes.deliverySeq
 		for _, delivery := range routes.deferred {
 			if delivery.seq <= unresolved.sinceDeliverySeq || slices.Contains(delivery.delivered, organization.ID) {
 				continue
@@ -425,12 +482,8 @@ func (s *Service) runRefresh(ctx context.Context, organization tenant.Organizati
 				toReplay = append(toReplay, delivery)
 			}
 		}
-		if len(toReplay) == 0 {
-			if unresolved.eventSeq <= refreshSeq {
-				delete(routes.unresolved, organization.ID)
-			} else if unresolved.sinceDeliverySeq < replayedThroughSeq {
-				unresolved.sinceDeliverySeq = replayedThroughSeq
-			}
+		if len(toReplay) == 0 && unresolved.eventSeq <= refreshSeq {
+			routes.deleteUnresolvedLocked(organization.ID)
 			routes.pruneDeferredLocked()
 		}
 	}
@@ -455,19 +508,23 @@ func (s *Service) runRefresh(ctx context.Context, organization tenant.Organizati
 	defer routes.mu.Unlock()
 	if replayErr != nil {
 		routes.unavailable[organization.ID] = true
-		if cur := routes.unresolved[organization.ID]; cur != nil && lastDeliveredSeq > cur.sinceDeliverySeq {
-			cur.sinceDeliverySeq = lastDeliveredSeq
-			routes.pruneDeferredLocked()
+		if cur := routes.unresolved[organization.ID]; cur != nil {
+			if cur.eventSeq <= refreshSeq {
+				routes.advanceUnresolvedLocked(cur, lastDeliveredSeq)
+				routes.pruneDeferredLocked()
+			} else {
+				routes.markDeferredDeliveredLocked(organization.ID, toReplay, lastDeliveredSeq)
+			}
 		}
 		return replayErr
 	}
 	if cur := routes.unresolved[organization.ID]; cur != nil {
 		if cur.eventSeq <= refreshSeq {
-			delete(routes.unresolved, organization.ID)
-		} else if cur.sinceDeliverySeq < replayedThroughSeq {
-			cur.sinceDeliverySeq = replayedThroughSeq
+			routes.deleteUnresolvedLocked(organization.ID)
+			routes.pruneDeferredLocked()
+		} else {
+			routes.markDeferredDeliveredLocked(organization.ID, toReplay, lastDeliveredSeq)
 		}
-		routes.pruneDeferredLocked()
 	}
 	delete(routes.unavailable, organization.ID)
 	return nil
@@ -541,9 +598,11 @@ func (s *Service) Webhook(c echo.Context) error {
 			targetUnavailable = true
 		}
 	}
-	unavailable := s.githubRoutes.discoveryPending || targetUnavailable || (len(ids) == 0 && len(s.githubRoutes.unavailable) != 0)
+	unavailable := s.githubRoutes.discoveryPending || targetUnavailable || (len(ids) == 0 && (len(s.githubRoutes.unavailable) != 0 || len(s.githubRoutes.unresolved) != 0))
 	if !unavailable && len(ids) != 0 && len(s.githubRoutes.unresolved) != 0 {
-		s.githubRoutes.recordDeferredLocked(repository, path, payload, ids)
+		if !s.githubRoutes.recordDeferredLocked(repository, path, payload, ids) {
+			unavailable = true
+		}
 	}
 	s.githubRoutes.mu.Unlock()
 	if unavailable {
