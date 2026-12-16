@@ -178,6 +178,89 @@ func isGitTempObjectName(name string) bool {
 	return strings.HasPrefix(name, "tmp_pack_") || strings.HasPrefix(name, "tmp_obj_")
 }
 
+func closeRootBestEffort(root *os.Root) {
+	if root == nil {
+		return
+	}
+	if err := root.Close(); err != nil {
+		return
+	}
+}
+
+func openRealRoot(dir string) (*os.Root, bool) {
+	cleaned := filepath.Clean(strings.TrimSpace(dir))
+	if cleaned == "" || cleaned == "." {
+		return nil, false
+	}
+	info, err := os.Lstat(cleaned)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, false
+	}
+	root, err := os.OpenRoot(cleaned)
+	if err != nil {
+		return nil, false
+	}
+	return root, true
+}
+
+func openRealSubroot(parent *os.Root, parts ...string) (*os.Root, bool) {
+	if parent == nil || len(parts) == 0 {
+		return nil, false
+	}
+	current := parent
+	owned := false
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." || filepath.Base(part) != part {
+			if owned {
+				closeRootBestEffort(current)
+			}
+			return nil, false
+		}
+		info, err := current.Lstat(part)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			if owned {
+				closeRootBestEffort(current)
+			}
+			return nil, false
+		}
+		next, err := current.OpenRoot(part)
+		if err != nil {
+			if owned {
+				closeRootBestEffort(current)
+			}
+			return nil, false
+		}
+		if owned {
+			closeRootBestEffort(current)
+		}
+		current = next
+		owned = true
+	}
+	return current, true
+}
+
+func makeDirWritableInRoot(root *os.Root) {
+	if root == nil {
+		return
+	}
+	if walkErr := fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink == 0 && d.IsDir() {
+			info, infoErr := d.Info()
+			if infoErr == nil {
+				if chmodErr := root.Chmod(rel, info.Mode().Perm()|0o700); chmodErr != nil {
+					return nil
+				}
+			}
+		}
+		return nil
+	}); walkErr != nil {
+		return
+	}
+}
+
 func removePathBestEffort(path string) {
 	cleaned := filepath.Clean(strings.TrimSpace(path))
 	if cleaned == "" || cleaned == "." || cleaned == string(filepath.Separator) {
@@ -186,26 +269,35 @@ func removePathBestEffort(path string) {
 	if err := os.RemoveAll(cleaned); err == nil || os.IsNotExist(err) {
 		return
 	}
-	if root, openErr := os.OpenRoot(cleaned); openErr == nil {
-		walkErr := fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-			if d.IsDir() {
-				info, infoErr := d.Info()
-				if infoErr == nil {
-					if chmodErr := root.Chmod(rel, info.Mode().Perm()|0o700); chmodErr != nil {
-						return nil
-					}
-				}
-			}
-			return nil
-		})
-		if closeErr := root.Close(); closeErr != nil && walkErr == nil {
-			return
+	if info, lstatErr := os.Lstat(cleaned); lstatErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+		if root, openErr := os.OpenRoot(cleaned); openErr == nil {
+			makeDirWritableInRoot(root)
+			closeRootBestEffort(root)
 		}
 	}
 	if err := os.RemoveAll(cleaned); err != nil {
+		return
+	}
+}
+
+func removePathInRootBestEffort(parent *os.Root, name string) {
+	if parent == nil {
+		return
+	}
+	cleaned := strings.TrimSpace(name)
+	if cleaned == "" || cleaned == "." || cleaned == ".." || filepath.Base(cleaned) != cleaned {
+		return
+	}
+	if err := parent.RemoveAll(cleaned); err == nil || os.IsNotExist(err) {
+		return
+	}
+	if info, lstatErr := parent.Lstat(cleaned); lstatErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+		if root, openErr := parent.OpenRoot(cleaned); openErr == nil {
+			makeDirWritableInRoot(root)
+			closeRootBestEffort(root)
+		}
+	}
+	if err := parent.RemoveAll(cleaned); err != nil {
 		return
 	}
 }
@@ -219,6 +311,24 @@ func clearDirContentsBestEffort(dir string) {
 
 func readDirBounded(dir string, limit int) []os.DirEntry {
 	f, err := os.Open(dir)
+	if err != nil {
+		return nil
+	}
+	entries, err := f.ReadDir(limit)
+	if closeErr := f.Close(); closeErr != nil && len(entries) == 0 {
+		return nil
+	}
+	if err != nil && len(entries) == 0 {
+		return nil
+	}
+	return entries
+}
+
+func readDirBoundedInRoot(root *os.Root, limit int) []os.DirEntry {
+	if root == nil {
+		return nil
+	}
+	f, err := root.Open(".")
 	if err != nil {
 		return nil
 	}
@@ -469,18 +579,28 @@ func (w *WarmCheckout) pruneSharedCacheAll() {
 }
 
 func (w *WarmCheckout) pruneTempEntriesInDir(dir string, ignoreAge bool, cutoff time.Time) {
-	for _, entry := range readDirBounded(dir, maxPruneScanEntries) {
-		if !isTempArtifactName(entry.Name()) {
+	dirRoot, ok := openRealRoot(dir)
+	if !ok {
+		return
+	}
+	defer closeRootBestEffort(dirRoot)
+	w.pruneTempEntriesInRoot(dirRoot, dir, ignoreAge, cutoff)
+}
+
+func (w *WarmCheckout) pruneTempEntriesInRoot(dirRoot *os.Root, dirPath string, ignoreAge bool, cutoff time.Time) {
+	for _, entry := range readDirBoundedInRoot(dirRoot, maxPruneScanEntries) {
+		name := entry.Name()
+		if !isTempArtifactName(name) {
 			continue
 		}
-		full := filepath.Join(dir, entry.Name())
+		full := filepath.Join(dirPath, name)
 		if w.Active != nil && w.Active.IsActive(full) {
 			continue
 		}
 		if !ignoreAge && !entryStale(entry, cutoff) {
 			continue
 		}
-		removePathBestEffort(full)
+		removePathInRootBestEffort(dirRoot, name)
 	}
 }
 
@@ -506,35 +626,64 @@ func (w *WarmCheckout) pruneWorkspaceArtifacts(ignoreAge bool, cutoff time.Time)
 	if root == "" {
 		return
 	}
-	for _, entry := range readDirBounded(root, maxPruneScanEntries) {
-		full := filepath.Join(root, entry.Name())
-		if isTempArtifactName(entry.Name()) {
+	workspaceRoot, ok := openRealRoot(root)
+	if !ok {
+		return
+	}
+	defer closeRootBestEffort(workspaceRoot)
+
+	for _, entry := range readDirBoundedInRoot(workspaceRoot, maxPruneScanEntries) {
+		name := entry.Name()
+		full := filepath.Join(root, name)
+		if isTempArtifactName(name) {
 			if !w.isProtectedPath(full) && (ignoreAge || entryStale(entry, cutoff)) {
-				removePathBestEffort(full)
+				removePathInRootBestEffort(workspaceRoot, name)
 			}
 			continue
 		}
-		if !entry.IsDir() {
+		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
 			continue
 		}
-		w.pruneTempEntriesInDir(full, ignoreAge, cutoff)
-		remoteCheckDir := filepath.Join(full, ".detent", "remote-check")
-		w.pruneTempEntriesInDir(remoteCheckDir, ignoreAge, cutoff)
-		w.pruneUnprotectedChildren(filepath.Join(remoteCheckDir, "cache"), ignoreAge, cutoff)
-		w.pruneUnprotectedChildren(filepath.Join(remoteCheckDir, "checkout"), ignoreAge, cutoff)
+		projectRoot, ok := openRealSubroot(workspaceRoot, name)
+		if !ok {
+			continue
+		}
+		w.pruneTempEntriesInRoot(projectRoot, full, ignoreAge, cutoff)
+		if remoteCheckRoot, ok := openRealSubroot(projectRoot, ".detent", "remote-check"); ok {
+			remoteCheckDir := filepath.Join(full, ".detent", "remote-check")
+			w.pruneTempEntriesInRoot(remoteCheckRoot, remoteCheckDir, ignoreAge, cutoff)
+			for _, sub := range []string{"cache", "checkout"} {
+				if subRoot, ok := openRealSubroot(remoteCheckRoot, sub); ok {
+					w.pruneUnprotectedChildrenInRoot(subRoot, filepath.Join(remoteCheckDir, sub), ignoreAge, cutoff)
+					closeRootBestEffort(subRoot)
+				}
+			}
+			closeRootBestEffort(remoteCheckRoot)
+		}
+		closeRootBestEffort(projectRoot)
 	}
 }
 
 func (w *WarmCheckout) pruneUnprotectedChildren(dir string, ignoreAge bool, cutoff time.Time) {
-	for _, entry := range readDirBounded(dir, maxPruneScanEntries) {
-		full := filepath.Join(dir, entry.Name())
+	dirRoot, ok := openRealRoot(dir)
+	if !ok {
+		return
+	}
+	defer closeRootBestEffort(dirRoot)
+	w.pruneUnprotectedChildrenInRoot(dirRoot, dir, ignoreAge, cutoff)
+}
+
+func (w *WarmCheckout) pruneUnprotectedChildrenInRoot(dirRoot *os.Root, dirPath string, ignoreAge bool, cutoff time.Time) {
+	for _, entry := range readDirBoundedInRoot(dirRoot, maxPruneScanEntries) {
+		name := entry.Name()
+		full := filepath.Join(dirPath, name)
 		if w.isProtectedPath(full) {
 			continue
 		}
 		if !ignoreAge && !entryStale(entry, cutoff) {
 			continue
 		}
-		removePathBestEffort(full)
+		removePathInRootBestEffort(dirRoot, name)
 	}
 }
 
