@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -49,6 +50,7 @@ const (
 	assertionLifetime = tenantcall.AssertionLifetime
 	sessionLifetime   = 30 * 24 * time.Hour
 	contentSecurity   = origin.ContentSecurity
+	maxFormBodyBytes  = 64 << 10
 )
 
 type Config struct {
@@ -627,14 +629,39 @@ func (s *Service) home(c echo.Context) error {
 	return s.render(c, http.StatusOK, templates.HostedPageData{Mode: "login", Title: "Sign in"})
 }
 
+func boundFormBody(c echo.Context) {
+	c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, maxFormBodyBytes)
+}
+
+func parseForm(c echo.Context) error {
+	r := c.Request()
+	if r.ContentLength > maxFormBodyBytes {
+		return &http.MaxBytesError{Limit: maxFormBodyBytes}
+	}
+	boundFormBody(c)
+	media, _, err := mime.ParseMediaType(r.Header.Get(echo.HeaderContentType))
+	if err == nil && media == echo.MIMEMultipartForm {
+		return r.ParseMultipartForm(maxFormBodyBytes)
+	}
+	return r.ParseForm()
+}
+
+func isRequestBodyTooLarge(err error) bool {
+	var maxBytesErr *http.MaxBytesError
+	return errors.As(err, &maxBytesErr)
+}
+
 func (s *Service) csrfValid(c echo.Context, session accountSession, organization string) bool {
 	if !s.sameOrigin(c) {
 		return false
 	}
+	boundFormBody(c)
 	value := c.Request().Header.Get("X-CSRF-Token")
 	if value == "" {
-		c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, 64<<10)
-		value = c.FormValue("csrf")
+		if err := parseForm(c); err != nil {
+			return false
+		}
+		value = c.Request().FormValue("csrf")
 	}
 	return subtle.ConstantTimeCompare([]byte(value), []byte(cloudassert.CSRFToken(session.CSRFSecret, organization))) == 1
 }

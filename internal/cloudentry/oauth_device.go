@@ -204,6 +204,12 @@ func (s *Service) oauthDeviceCodeEntry(c echo.Context) error {
 	if err != nil {
 		return s.oauthConsentError(c, entryAuthStatus(oauthCredentialError(err), http.StatusForbidden))
 	}
+	if err := parseForm(c); err != nil {
+		if isRequestBodyTooLarge(err) {
+			return s.oauthConsentError(c, http.StatusRequestEntityTooLarge)
+		}
+		return s.oauthConsentError(c, http.StatusBadRequest)
+	}
 	now := s.config.Now()
 	if allowed, _ := s.deviceCodeLimiter.Allow("device-account:"+session.Subject, now); !allowed {
 		c.Response().Header().Set("Retry-After", "60")
@@ -278,7 +284,6 @@ func (s *Service) oauthDevicePostSession(c echo.Context) (accountSession, error)
 	if err != nil {
 		return session, err
 	}
-	c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, 64<<10)
 	if !s.csrfValid(c, session, "") {
 		return session, ErrNoSession
 	}
@@ -290,6 +295,12 @@ func (s *Service) oauthDeviceConfirm(c echo.Context) error {
 	session, err := s.oauthDevicePostSession(c)
 	if err != nil {
 		return s.oauthConsentError(c, entryAuthStatus(oauthCredentialError(err), http.StatusForbidden))
+	}
+	if err := parseForm(c); err != nil {
+		if isRequestBodyTooLarge(err) {
+			return s.oauthConsentError(c, http.StatusRequestEntityTooLarge)
+		}
+		return s.oauthConsentError(c, http.StatusBadRequest)
 	}
 	request, ticket, err := s.oauthDeviceBrowserRequest(c, session, false)
 	if err != nil {
@@ -327,6 +338,12 @@ func (s *Service) oauthDeviceApprove(c echo.Context) error {
 	session, err := s.oauthDevicePostSession(c)
 	if err != nil {
 		return s.oauthConsentError(c, entryAuthStatus(oauthCredentialError(err), http.StatusForbidden))
+	}
+	if err := parseForm(c); err != nil {
+		if isRequestBodyTooLarge(err) {
+			return s.oauthConsentError(c, http.StatusRequestEntityTooLarge)
+		}
+		return s.oauthConsentError(c, http.StatusBadRequest)
 	}
 	request, _, err := s.oauthDeviceBrowserRequest(c, session, true)
 	if err != nil {

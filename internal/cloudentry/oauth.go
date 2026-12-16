@@ -551,6 +551,12 @@ func (s *Service) oauthApprove(c echo.Context) error {
 	if !s.csrfValid(c, session, "") {
 		return s.oauthConsentError(c, http.StatusForbidden)
 	}
+	if err := parseForm(c); err != nil {
+		if isRequestBodyTooLarge(err) {
+			return s.oauthConsentError(c, http.StatusRequestEntityTooLarge)
+		}
+		return s.oauthConsentError(c, http.StatusBadRequest)
+	}
 	r, err := s.oauthBrowserRequest(c)
 	if err != nil {
 		return s.oauthInvalidConsent(c, r.Resource, err)
