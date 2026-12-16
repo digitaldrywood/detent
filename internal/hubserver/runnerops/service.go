@@ -59,6 +59,7 @@ type HostedFleetRunner struct {
 	Update             runnerauth.UpdateView                      `json:"update"`
 	Capacity           *runnerauth.CapacityView                   `json:"capacity_configuration,omitempty"`
 	Problems           []runnerauth.Problem                       `json:"problems"`
+	Connectivity       *runnerauth.ConnectivitySummary            `json:"connectivity,omitempty"`
 	ID                 string                                     `json:"id"`
 	MachineID          string                                     `json:"machine_id"`
 	DisplayName        string                                     `json:"display_name"`

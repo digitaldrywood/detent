@@ -49,6 +49,7 @@ type sharedHub struct {
 	lifecycle     keylock.Mutex
 	mu            sync.Mutex
 	tenants       map[string]*servedTenant
+	draining      bool
 	closed        bool
 	starting      sync.WaitGroup
 	cancel        context.CancelFunc
@@ -155,7 +156,7 @@ func (h *sharedHub) acquireTenant(ctx context.Context, org Organization) (*serve
 	id := org.ID
 	h.mu.Lock()
 	t := h.tenants[id]
-	if !h.closed && t != nil && t.generation == org.Generation && t.provider == org.ProviderID {
+	if !h.closed && !h.draining && t != nil && t.generation == org.Generation && t.provider == org.ProviderID {
 		h.pin(t)
 		h.mu.Unlock()
 		return t, nil
@@ -186,7 +187,7 @@ func (h *sharedHub) acquireTenant(ctx context.Context, org Organization) (*serve
 			}
 			h.mu.Lock()
 		}
-		if h.closed {
+		if h.closed || h.draining {
 			h.mu.Unlock()
 			return nil, net.ErrClosed
 		}
@@ -260,6 +261,13 @@ func (h *sharedHub) acquireTenant(ctx context.Context, org Organization) (*serve
 		tenant.features[feature.Name] = feature
 	}
 	h.mu.Lock()
+	if h.closed || h.draining {
+		h.mu.Unlock()
+		cleanup, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		closeErr := closeServedTenantContext(cleanup, tenant)
+		cancelCleanup()
+		return nil, errors.Join(net.ErrClosed, closeErr)
+	}
 	h.pin(tenant)
 	h.tenants[id] = tenant
 	h.mu.Unlock()
@@ -511,7 +519,48 @@ func closeServedTenantContext(ctx context.Context, t *servedTenant) error {
 	t.cancel()
 	err := t.service.Shutdown(ctx)
 	t.work.Wait()
-	return errors.Join(err, t.service.CloseContext(ctx))
+	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return errors.Join(err, t.service.CloseContext(closeCtx))
+}
+
+func (h *sharedHub) DrainStreams(ctx context.Context) error {
+	if h == nil {
+		return nil
+	}
+	if h.cancel != nil {
+		h.cancel()
+	}
+	h.mu.Lock()
+	h.draining = true
+	services := make([]*hubserver.Service, 0, len(h.tenants))
+	for _, t := range h.tenants {
+		services = append(services, t.service)
+	}
+	h.mu.Unlock()
+	if len(services) == 0 {
+		return nil
+	}
+	const maxConcurrent = 16
+	sem := make(chan struct{}, min(len(services), maxConcurrent))
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		errs []error
+	)
+	for _, svc := range services {
+		sem <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			if err := svc.DrainStreams(ctx); err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 func (h *sharedHub) Close() error {
@@ -536,11 +585,30 @@ func (h *sharedHub) CloseContext(ctx context.Context) error {
 		ids = append(ids, id)
 	}
 	h.mu.Unlock()
-	for _, id := range ids {
-		unlock := h.lifecycle.Lock(id)
-		stopErr := h.stopTenantContext(ctx, id)
-		unlock()
-		err = errors.Join(err, stopErr)
+	const maxConcurrent = 16
+	if len(ids) > 0 {
+		sem := make(chan struct{}, min(len(ids), maxConcurrent))
+		var (
+			wg   sync.WaitGroup
+			mu   sync.Mutex
+			errs []error
+		)
+		for _, id := range ids {
+			sem <- struct{}{}
+			wg.Go(func() {
+				defer func() { <-sem }()
+				unlock := h.lifecycle.Lock(id)
+				stopErr := h.stopTenantContext(ctx, id)
+				unlock()
+				if stopErr != nil {
+					mu.Lock()
+					errs = append(errs, stopErr)
+					mu.Unlock()
+				}
+			})
+		}
+		wg.Wait()
+		err = errors.Join(append([]error{err}, errs...)...)
 	}
 	return errors.Join(err, h.runtime.Close())
 }
@@ -607,6 +675,7 @@ func (h *sharedHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	t := h.tenants[id]
 	if !ok || h.closed || t == nil || generation != strconv.FormatInt(t.generation, 10) {
 		h.mu.Unlock()
+		tracked.Header().Set("Retry-After", "1")
 		http.Error(tracked, "tenant unavailable", http.StatusServiceUnavailable)
 		return
 	}

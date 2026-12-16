@@ -30,6 +30,8 @@ func TestMapError(t *testing.T) {
 		{"40001", corestore.ErrSerializationFailure, true},
 		{"40P01", corestore.ErrSerializationFailure, true},
 		{"57014", context.Canceled, false},
+		{"25P03", context.DeadlineExceeded, false},
+		{"25P04", context.DeadlineExceeded, false},
 	} {
 		t.Run(tc.state, func(t *testing.T) {
 			raw := &pgconn.PgError{Code: tc.state, Message: "private-query-content"}

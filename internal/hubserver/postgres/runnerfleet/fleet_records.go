@@ -151,6 +151,9 @@ AND ($3='' OR (r.scope='organization' OR EXISTS(SELECT 1 FROM token_grants g WHE
 	if err := fleetUpdateRecords(ctx, tx, records, indices, ids); err != nil {
 		return nil, err
 	}
+	if err := fleetConnectivityRecords(ctx, tx, records, indices, ids); err != nil {
+		return nil, err
+	}
 	return records, nil
 }
 

@@ -319,6 +319,77 @@ func healthRetryFindings(now time.Time, p RateProject, b RateBaseline) []Finding
 		evidence.Counts = map[string]int{"failures_1h": failures[0], "failures_6h": failures[1]}
 		out = append(out, NewFinding("retry_storm", "instance", "work_item", item, "Repeated failed attempts are wasting work on this item.", "The runner operator inspects the repeated failure signatures and attempts.", []string{p.ID}, evidence))
 	}
+	if len(out) == 0 {
+		var failures6h, failures24h, failed6h, cancelled6h, failed24h, cancelled24h, successes6h, successes24h int
+		evidence6h := Evidence{Reason: healthAbsoluteFloor, Values: map[string]float64{}}
+		evidence24h := Evidence{Reason: healthAbsoluteFloor, Values: map[string]float64{}}
+		for _, a := range p.Attempts {
+			if a.Status == "running" {
+				continue
+			}
+			in24h := healthInWindow(a.At, now.Add(-HistoryWindow), now) || a.Landed && healthInWindow(a.LandingAt, now.Add(-HistoryWindow), now)
+			if !in24h {
+				continue
+			}
+			in6h := healthInWindow(a.At, now.Add(-LongWindow), now) || a.Landed && healthInWindow(a.LandingAt, now.Add(-LongWindow), now)
+			if a.Status == "succeeded" || a.Landed {
+				successes24h++
+				if in6h {
+					successes6h++
+				}
+				continue
+			}
+			isFailed := a.Status == "failed" || (a.Status != "cancelled" && a.Signature != "")
+			isCancelled := a.Status == "cancelled"
+			if !isFailed && !isCancelled {
+				continue
+			}
+			failures24h++
+			if isFailed {
+				failed24h++
+			} else {
+				cancelled24h++
+			}
+			if len(evidence24h.AttemptIDs) < EvidenceLimit && a.ID != "" {
+				evidence24h.AttemptIDs = append(evidence24h.AttemptIDs, a.ID)
+			}
+			evidence24h.Values["wasted_cost_usd"] += a.Cost
+			if a.Signature != "" {
+				evidence24h.Signatures = append(evidence24h.Signatures, a.Signature)
+			}
+			if in6h {
+				failures6h++
+				if isFailed {
+					failed6h++
+				} else {
+					cancelled6h++
+				}
+				if len(evidence6h.AttemptIDs) < EvidenceLimit && a.ID != "" {
+					evidence6h.AttemptIDs = append(evidence6h.AttemptIDs, a.ID)
+				}
+				evidence6h.Values["wasted_cost_usd"] += a.Cost
+				if a.Signature != "" {
+					evidence6h.Signatures = append(evidence6h.Signatures, a.Signature)
+				}
+			}
+		}
+		minFailures6h := healthRetryCount
+		if baseline {
+			minFailures6h = healthRetryCeiling
+		}
+		switch {
+		case successes6h == 0 && failures6h >= minFailures6h:
+			slices.Sort(evidence6h.Signatures)
+			evidence6h.Signatures = slices.Compact(evidence6h.Signatures)
+			evidence6h.Counts = map[string]int{"failures_6h": failures6h, "failed_6h": failed6h, "cancelled_6h": cancelled6h, "successes_6h": 0}
+			out = append(out, NewFinding("retry_storm", "instance", "project", p.ID, fmt.Sprintf("%d attempts failed or were cancelled over six hours with no successful attempts.", failures6h), "The runner operator inspects recent failed and cancelled attempts to restore delivery.", []string{p.ID}, evidence6h))
+		case successes24h == 0 && failures24h >= healthRetryCeiling:
+			slices.Sort(evidence24h.Signatures)
+			evidence24h.Signatures = slices.Compact(evidence24h.Signatures)
+			evidence24h.Counts = map[string]int{"failures_24h": failures24h, "failed_24h": failed24h, "cancelled_24h": cancelled24h, "successes_24h": 0}
+			out = append(out, NewFinding("retry_storm", "instance", "project", p.ID, fmt.Sprintf("%d attempts failed or were cancelled over twenty-four hours with no successful attempts.", failures24h), "The runner operator inspects recent failed and cancelled attempts to restore delivery.", []string{p.ID}, evidence24h))
+		}
+	}
 	return out
 }
 

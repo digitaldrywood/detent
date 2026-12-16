@@ -20,6 +20,7 @@ import (
 type FindingsDeps struct {
 	ReadSnapshot func(context.Context, tracker.OrganizationID, func(tenantstore.Reader) error) error
 	ReadEvidence func(context.Context, string, attachment.ArchiveReference) ([]byte, error)
+	Clock        func() time.Time
 }
 
 type FindingsPage struct {
@@ -128,5 +129,23 @@ func ReadFindings(ctx context.Context, deps FindingsDeps, scope hubscope.NativeS
 		page.BaselineUnavailable = append(page.BaselineUnavailable, BaselineUnavailable{Project: string(gap.ProjectID), Signal: gap.Signal, Lane: gap.Lane})
 	}
 	page.LastTickAt = records.LastTickAt
+	if state != "resolved" && after == 0 && reporter == "" && scope.Project != "" && records.LastTickAt != nil {
+		now := time.Now().UTC()
+		if deps.Clock != nil {
+			now = deps.Clock().UTC()
+		}
+		if stale, active := DetectorStaleFinding(now, string(scope.Project), *records.LastTickAt); active && (sinceAt == nil || !stale.LastSeenAt.Before(*sinceAt)) {
+			page.Items = append([]Finding{stale}, page.Items...)
+			if len(page.Items) > limit {
+				page.Items = page.Items[:limit]
+				switch {
+				case limit > 1 && len(records.Findings) >= limit-1:
+					page.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(records.Findings[limit-2].Sequence, 10)))
+				case limit == 1 && len(records.Findings) > 0 && records.Findings[0].Sequence > 1:
+					page.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(records.Findings[0].Sequence-1, 10)))
+				}
+			}
+		}
+	}
 	return page, nil
 }

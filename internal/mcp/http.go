@@ -25,10 +25,12 @@ const (
 	MaxHTTPRequestBytes  = maxFrameBytes
 	MaxHTTPResponseBytes = 3*operatortool.MaxResultBytes + 64*1024
 
-	defaultMaxHTTPSessions             = 1024
-	defaultMaxHTTPSessionsPerPrincipal = 16
-	defaultMaxHTTPSessionsPerOrg       = 64
+	defaultMaxHTTPSessions             = 4096
+	defaultMaxHTTPSessionsPerPrincipal = 64
+	defaultMaxHTTPSessionsPerOrg       = 256
 	defaultHTTPSessionIdle             = 30 * time.Minute
+	defaultSessionLimitRetryAfter      = "5"
+	maxGlobalIdleReapScan              = 64
 	httpSessionHeader                  = "Mcp-Session-Id"
 	httpProtocolHeader                 = "Mcp-Protocol-Version"
 	codeInternalError                  = -32603
@@ -45,6 +47,11 @@ type HTTPConfig struct {
 	GenerateSessionID       func() (string, error)
 }
 
+type principalSessionKey struct {
+	orgID       string
+	principalID string
+}
+
 type HTTPHandler struct {
 	logger                  *slog.Logger
 	executor                Executor
@@ -57,12 +64,15 @@ type HTTPHandler struct {
 	now                     func() time.Time
 	generateSessionID       func() (string, error)
 
-	mu              sync.Mutex
-	sessions        map[string]*httpProtocolSession
-	principalCounts map[string]int
-	orgCounts       map[string]int
-	modernSessions  map[*httpProtocolSession]struct{}
-	stopped         bool
+	mu                sync.Mutex
+	sessions          map[string]*httpProtocolSession
+	principalSessions map[principalSessionKey]map[string]*httpProtocolSession
+	orgSessions       map[string]map[string]*httpProtocolSession
+	modernSessions    map[*httpProtocolSession]struct{}
+	lruHead           *httpProtocolSession
+	lruTail           *httpProtocolSession
+	nextSeq           uint64
+	stopped           bool
 }
 
 func NewHTTPHandler(executor Executor, version string, cfg HTTPConfig) *HTTPHandler {
@@ -106,8 +116,8 @@ func NewHTTPHandler(executor Executor, version string, cfg HTTPConfig) *HTTPHand
 		now:                     now,
 		generateSessionID:       generateSessionID,
 		sessions:                make(map[string]*httpProtocolSession),
-		principalCounts:         make(map[string]int),
-		orgCounts:               make(map[string]int),
+		principalSessions:       make(map[principalSessionKey]map[string]*httpProtocolSession),
+		orgSessions:             make(map[string]map[string]*httpProtocolSession),
 		modernSessions:          make(map[*httpProtocolSession]struct{}),
 	}
 }
@@ -184,16 +194,17 @@ func (h *HTTPHandler) servePost(writer http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	session := h.session(sessionID, principal)
+	session := h.acquireSession(sessionID, principal)
 	if session == nil {
 		writeHTTPTransportError(writer, http.StatusNotFound, "MCP session not found")
 		return
 	}
+	defer session.end()
 	if version := strings.TrimSpace(req.Header.Get(httpProtocolHeader)); version != "" && version != session.protocolVersion() {
 		writeHTTPTransportError(writer, http.StatusBadRequest, "MCP protocol version does not match the session")
 		return
 	}
-	h.dispatch(writer, req, session, message, body)
+	h.dispatchAcquired(writer, req, session, message, body)
 }
 
 func (h *HTTPHandler) initializeSession(writer http.ResponseWriter, req *http.Request, principal operatortool.Identity, message request, body []byte) {
@@ -204,27 +215,51 @@ func (h *HTTPHandler) initializeSession(writer http.ResponseWriter, req *http.Re
 	}
 	session := newHTTPProtocolSession(sessionID, principal, h.executor, h.version, h.now(), h.logger)
 	session.now, session.idle = h.now, h.sessionIdleTimeout
-	frame, notification, err := session.dispatch(req.Context(), message, body)
+	if !session.begin() {
+		session.stop()
+		session.wait()
+		writeHTTPTransportError(writer, http.StatusServiceUnavailable, "MCP session could not be initialized")
+		return
+	}
+	frame, notification, err := session.dispatchAcquired(req.Context(), message, body)
 	if err != nil {
+		session.end()
 		session.stop()
 		session.wait()
 		writeHTTPTransportError(writer, http.StatusServiceUnavailable, "MCP session could not be initialized")
 		return
 	}
 	if notification || responseHasError(frame) {
+		session.end()
 		session.stop()
 		session.wait()
 		writeHTTPResponse(writer, http.StatusOK, frame)
 		return
 	}
-	switch h.addSession(session) {
+	admission := h.addSession(session)
+	switch admission.status {
 	case sessionAdmitted:
+		defer session.end()
 	case sessionLimitExceeded:
+		session.end()
 		session.stop()
 		session.wait()
+		h.logger.Warn(
+			"mcp http session limit exceeded",
+			"scope", admission.limitScope,
+			"principal_id", session.principal.PrincipalID,
+			"organization_id", session.principal.OrganizationID,
+			"principal_sessions", admission.principalCount,
+			"principal_limit", h.maxSessionsPerPrincipal,
+			"org_sessions", admission.orgCount,
+			"org_limit", h.maxSessionsPerOrg,
+			"total_sessions", admission.totalCount,
+		)
+		writer.Header().Set("Retry-After", defaultSessionLimitRetryAfter)
 		writeHTTPTransportError(writer, http.StatusTooManyRequests, "MCP session limit exceeded")
 		return
 	default:
+		session.end()
 		session.stop()
 		session.wait()
 		writeHTTPTransportError(writer, http.StatusServiceUnavailable, "MCP session capacity is unavailable")
@@ -234,8 +269,8 @@ func (h *HTTPHandler) initializeSession(writer http.ResponseWriter, req *http.Re
 	writeHTTPResponse(writer, http.StatusOK, frame)
 }
 
-func (h *HTTPHandler) dispatch(writer http.ResponseWriter, req *http.Request, session *httpProtocolSession, message request, body []byte) {
-	frame, notification, err := session.dispatch(req.Context(), message, body)
+func (h *HTTPHandler) dispatchAcquired(writer http.ResponseWriter, req *http.Request, session *httpProtocolSession, message request, body []byte) {
+	frame, notification, err := session.dispatchAcquired(req.Context(), message, body)
 	if err != nil {
 		if errors.Is(err, errHTTPSessionClosed) {
 			h.removeSession(session.id, session)
@@ -295,9 +330,11 @@ func (h *HTTPHandler) Shutdown(ctx context.Context) error {
 		sessions = append(sessions, session)
 	}
 	clear(h.sessions)
-	clear(h.principalCounts)
-	clear(h.orgCounts)
+	clear(h.principalSessions)
+	clear(h.orgSessions)
 	clear(h.modernSessions)
+	h.lruHead = nil
+	h.lruTail = nil
 	h.mu.Unlock()
 
 	for _, session := range sessions {
@@ -326,50 +363,85 @@ const (
 	sessionLimitExceeded
 )
 
-func (h *HTTPHandler) addSession(session *httpProtocolSession) sessionAdmission {
+type sessionAdmissionResult struct {
+	status         sessionAdmission
+	limitScope     string
+	principalCount int
+	orgCount       int
+	totalCount     int
+}
+
+func (h *HTTPHandler) addSession(session *httpProtocolSession) sessionAdmissionResult {
 	now := h.now()
-	var expired []*httpProtocolSession
+	var closed []*httpProtocolSession
 	h.mu.Lock()
 	if h.stopped {
 		h.mu.Unlock()
-		return sessionUnavailable
+		return sessionAdmissionResult{status: sessionUnavailable}
 	}
-	for id, candidate := range h.sessions {
-		if now.Sub(candidate.lastSeen()) >= h.sessionIdleTimeout {
-			h.deleteSessionLocked(id, candidate)
-			expired = append(expired, candidate)
+	if existing := h.sessions[session.id]; existing != nil {
+		if existing.tryCloseIfExpired(now, h.sessionIdleTimeout) {
+			h.deleteSessionLocked(session.id, existing)
+			closed = append(closed, existing)
+		} else {
+			h.mu.Unlock()
+			return sessionAdmissionResult{status: sessionUnavailable}
 		}
-	}
-	if h.sessions[session.id] != nil {
-		h.mu.Unlock()
-		stopHTTPSessions(expired)
-		return sessionUnavailable
 	}
 	if h.principal != nil {
-		if h.principalCounts[session.principal.PrincipalID] >= h.maxSessionsPerPrincipal {
-			h.mu.Unlock()
-			stopHTTPSessions(expired)
-			return sessionLimitExceeded
+		principalKey := principalSessionKey{orgID: session.principal.OrganizationID, principalID: session.principal.PrincipalID}
+		orgID := session.principal.OrganizationID
+		if len(h.principalSessions[principalKey]) >= h.maxSessionsPerPrincipal {
+			closed = append(closed, h.reapExpiredLocked(h.principalSessions[principalKey], now)...)
 		}
-		if h.orgCounts[session.principal.OrganizationID] >= h.maxSessionsPerOrg {
-			h.mu.Unlock()
-			stopHTTPSessions(expired)
-			return sessionLimitExceeded
+		for len(h.principalSessions[principalKey]) >= h.maxSessionsPerPrincipal {
+			evicted := h.evictOldestIdleLocked(h.principalSessions[principalKey])
+			if evicted == nil {
+				result := sessionAdmissionResult{
+					status:         sessionLimitExceeded,
+					limitScope:     "principal",
+					principalCount: len(h.principalSessions[principalKey]),
+					orgCount:       len(h.orgSessions[orgID]),
+					totalCount:     len(h.sessions),
+				}
+				h.mu.Unlock()
+				finishClosedHTTPSessions(closed)
+				return result
+			}
+			closed = append(closed, evicted)
+		}
+		if len(h.orgSessions[orgID]) >= h.maxSessionsPerOrg {
+			closed = append(closed, h.reapExpiredLocked(h.orgSessions[orgID], now)...)
+		}
+		for len(h.orgSessions[orgID]) >= h.maxSessionsPerOrg {
+			evicted := h.evictOldestIdleLocked(h.orgSessions[orgID])
+			if evicted == nil {
+				result := sessionAdmissionResult{
+					status:         sessionLimitExceeded,
+					limitScope:     "organization",
+					principalCount: len(h.principalSessions[principalKey]),
+					orgCount:       len(h.orgSessions[orgID]),
+					totalCount:     len(h.sessions),
+				}
+				h.mu.Unlock()
+				finishClosedHTTPSessions(closed)
+				return result
+			}
+			closed = append(closed, evicted)
 		}
 	}
 	if len(h.sessions) >= h.maxSessions {
+		closed = append(closed, h.reapGlobalExpiredLocked(now)...)
+	}
+	if len(h.sessions) >= h.maxSessions {
 		h.mu.Unlock()
-		stopHTTPSessions(expired)
-		return sessionUnavailable
+		finishClosedHTTPSessions(closed)
+		return sessionAdmissionResult{status: sessionUnavailable}
 	}
-	h.sessions[session.id] = session
-	if h.principal != nil {
-		h.principalCounts[session.principal.PrincipalID]++
-		h.orgCounts[session.principal.OrganizationID]++
-	}
+	h.addSessionLocked(session)
 	h.mu.Unlock()
-	stopHTTPSessions(expired)
-	return sessionAdmitted
+	finishClosedHTTPSessions(closed)
+	return sessionAdmissionResult{status: sessionAdmitted}
 }
 
 func (h *HTTPHandler) addModernSession(session *httpProtocolSession) bool {
@@ -388,7 +460,7 @@ func (h *HTTPHandler) removeModernSession(session *httpProtocolSession) {
 	h.mu.Unlock()
 }
 
-func (h *HTTPHandler) session(id string, principal operatortool.Identity) *httpProtocolSession {
+func (h *HTTPHandler) acquireSession(id string, principal operatortool.Identity) *httpProtocolSession {
 	now := h.now()
 	h.mu.Lock()
 	if h.stopped {
@@ -400,14 +472,18 @@ func (h *HTTPHandler) session(id string, principal operatortool.Identity) *httpP
 		h.mu.Unlock()
 		return nil
 	}
-	if now.Sub(session.lastSeen()) >= h.sessionIdleTimeout {
+	if session.tryCloseIfExpired(now, h.sessionIdleTimeout) {
 		h.deleteSessionLocked(id, session)
 		h.mu.Unlock()
-		session.stop()
-		go session.wait()
+		session.wait()
+		return nil
+	}
+	if !session.begin() {
+		h.mu.Unlock()
 		return nil
 	}
 	session.touch(now)
+	h.moveToLRUTailLocked(session)
 	h.mu.Unlock()
 	return session
 }
@@ -431,23 +507,126 @@ func (h *HTTPHandler) removeSession(id string, session *httpProtocolSession) {
 	}
 }
 
-func (h *HTTPHandler) deleteSessionLocked(id string, session *httpProtocolSession) {
-	delete(h.sessions, id)
+func (h *HTTPHandler) addSessionLocked(session *httpProtocolSession) {
+	h.nextSeq++
+	session.seq = h.nextSeq
+	h.sessions[session.id] = session
+	h.appendLRULocked(session)
 	if h.principal == nil {
 		return
 	}
-	principalID := session.principal.PrincipalID
-	if count := h.principalCounts[principalID] - 1; count > 0 {
-		h.principalCounts[principalID] = count
-	} else {
-		delete(h.principalCounts, principalID)
+	principalKey := principalSessionKey{orgID: session.principal.OrganizationID, principalID: session.principal.PrincipalID}
+	if h.principalSessions[principalKey] == nil {
+		h.principalSessions[principalKey] = make(map[string]*httpProtocolSession)
+	}
+	h.principalSessions[principalKey][session.id] = session
+	orgID := session.principal.OrganizationID
+	if h.orgSessions[orgID] == nil {
+		h.orgSessions[orgID] = make(map[string]*httpProtocolSession)
+	}
+	h.orgSessions[orgID][session.id] = session
+}
+
+func (h *HTTPHandler) deleteSessionLocked(id string, session *httpProtocolSession) {
+	delete(h.sessions, id)
+	h.removeLRULocked(session)
+	if h.principal == nil {
+		return
+	}
+	principalKey := principalSessionKey{orgID: session.principal.OrganizationID, principalID: session.principal.PrincipalID}
+	if bucket := h.principalSessions[principalKey]; bucket != nil {
+		delete(bucket, id)
+		if len(bucket) == 0 {
+			delete(h.principalSessions, principalKey)
+		}
 	}
 	orgID := session.principal.OrganizationID
-	if count := h.orgCounts[orgID] - 1; count > 0 {
-		h.orgCounts[orgID] = count
-	} else {
-		delete(h.orgCounts, orgID)
+	if bucket := h.orgSessions[orgID]; bucket != nil {
+		delete(bucket, id)
+		if len(bucket) == 0 {
+			delete(h.orgSessions, orgID)
+		}
 	}
+}
+
+func (h *HTTPHandler) appendLRULocked(session *httpProtocolSession) {
+	session.lruPrev = h.lruTail
+	session.lruNext = nil
+	if h.lruTail != nil {
+		h.lruTail.lruNext = session
+	} else {
+		h.lruHead = session
+	}
+	h.lruTail = session
+}
+
+func (h *HTTPHandler) removeLRULocked(session *httpProtocolSession) {
+	if session.lruPrev != nil {
+		session.lruPrev.lruNext = session.lruNext
+	} else if h.lruHead == session {
+		h.lruHead = session.lruNext
+	}
+	if session.lruNext != nil {
+		session.lruNext.lruPrev = session.lruPrev
+	} else if h.lruTail == session {
+		h.lruTail = session.lruPrev
+	}
+	session.lruPrev = nil
+	session.lruNext = nil
+}
+
+func (h *HTTPHandler) moveToLRUTailLocked(session *httpProtocolSession) {
+	if h.lruTail == session {
+		return
+	}
+	h.removeLRULocked(session)
+	h.appendLRULocked(session)
+}
+
+func (h *HTTPHandler) reapExpiredLocked(bucket map[string]*httpProtocolSession, now time.Time) []*httpProtocolSession {
+	var closed []*httpProtocolSession
+	for id, candidate := range bucket {
+		if candidate.tryCloseIfExpired(now, h.sessionIdleTimeout) {
+			h.deleteSessionLocked(id, candidate)
+			closed = append(closed, candidate)
+		}
+	}
+	return closed
+}
+
+func (h *HTTPHandler) reapGlobalExpiredLocked(now time.Time) []*httpProtocolSession {
+	var closed []*httpProtocolSession
+	limit := min(len(h.sessions), maxGlobalIdleReapScan)
+	for scanned := 0; scanned < limit && h.lruHead != nil; scanned++ {
+		candidate := h.lruHead
+		if candidate.tryCloseIfExpired(now, h.sessionIdleTimeout) {
+			h.deleteSessionLocked(candidate.id, candidate)
+			closed = append(closed, candidate)
+			continue
+		}
+		h.moveToLRUTailLocked(candidate)
+	}
+	return closed
+}
+
+func (h *HTTPHandler) evictOldestIdleLocked(bucket map[string]*httpProtocolSession) *httpProtocolSession {
+	var oldest *httpProtocolSession
+	var oldestSeen int64
+	for _, candidate := range bucket {
+		if !candidate.isIdle() {
+			continue
+		}
+		seen := candidate.seenAt.Load()
+		if oldest == nil || seen < oldestSeen || (seen == oldestSeen && candidate.seq < oldest.seq) {
+			oldest = candidate
+			oldestSeen = seen
+		}
+	}
+	if oldest == nil || !oldest.tryCloseIfIdle() {
+		return nil
+	}
+	h.deleteSessionLocked(oldest.id, oldest)
+	return oldest
 }
 
 func (h *HTTPHandler) requestPrincipal(req *http.Request) operatortool.Identity {
@@ -457,10 +636,9 @@ func (h *HTTPHandler) requestPrincipal(req *http.Request) operatortool.Identity 
 	return h.principal(req)
 }
 
-func stopHTTPSessions(sessions []*httpProtocolSession) {
+func finishClosedHTTPSessions(sessions []*httpProtocolSession) {
 	for _, session := range sessions {
-		session.stop()
-		go session.wait()
+		session.wait()
 	}
 }
 
@@ -479,7 +657,11 @@ type httpProtocolSession struct {
 
 	mu       sync.Mutex
 	closing  bool
+	active   int
 	inflight sync.WaitGroup
+	seq      uint64
+	lruPrev  *httpProtocolSession
+	lruNext  *httpProtocolSession
 	seenAt   atomic.Int64
 	now      func() time.Time
 	idle     time.Duration
@@ -510,7 +692,11 @@ func (s *httpProtocolSession) dispatch(ctx context.Context, message request, fra
 	if !s.begin() {
 		return nil, false, errHTTPSessionClosed
 	}
-	defer s.inflight.Done()
+	defer s.end()
+	return s.dispatchAcquired(ctx, message, frame)
+}
+
+func (s *httpProtocolSession) dispatchAcquired(ctx context.Context, message request, frame []byte) ([]byte, bool, error) {
 	if len(message.ID) == 0 {
 		if err := s.protocol.handle(s.sessionContext(ctx), frame); err != nil {
 			return nil, true, err
@@ -597,7 +783,48 @@ func (s *httpProtocolSession) begin() bool {
 	if s.closing {
 		return false
 	}
+	s.active++
 	s.inflight.Add(1)
+	return true
+}
+
+func (s *httpProtocolSession) end() {
+	s.inflight.Done()
+	s.mu.Lock()
+	if s.now != nil {
+		s.touch(s.now())
+	}
+	s.active--
+	s.mu.Unlock()
+}
+
+func (s *httpProtocolSession) isIdle() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.closing && s.active == 0 && s.protocol.activeCalls.Load() == 0
+}
+
+func (s *httpProtocolSession) tryCloseIfIdle() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing || s.active > 0 || s.protocol.activeCalls.Load() > 0 {
+		return false
+	}
+	s.closing = true
+	s.cancel()
+	s.protocol.cancelActive()
+	return true
+}
+
+func (s *httpProtocolSession) tryCloseIfExpired(now time.Time, idleTimeout time.Duration) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing || s.active > 0 || s.protocol.activeCalls.Load() > 0 || now.Sub(s.lastSeen()) < idleTimeout {
+		return false
+	}
+	s.closing = true
+	s.cancel()
+	s.protocol.cancelActive()
 	return true
 }
 
@@ -783,6 +1010,9 @@ func responseHasError(frame []byte) bool {
 }
 
 func writeHTTPTransportError(writer http.ResponseWriter, status int, message string) {
+	if status == http.StatusServiceUnavailable {
+		writer.Header().Set("Retry-After", "1")
+	}
 	writeHTTPResponse(writer, status, marshalHTTPResponse(response{
 		JSONRPC: "2.0",
 		ID:      json.RawMessage(`null`),

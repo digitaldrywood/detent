@@ -119,6 +119,15 @@ func (s *Service) hydrateWorkItemRelationshipFactsPage(ctx context.Context, scop
 				visible := relation.RelatedProjectID == scope.Project || fact.RelatedProjectVisible && authorizedProjects[relation.RelatedProjectID]
 				visible = visible && scope.ReporterOwns(tracker.Actor{PrincipalID: hubapi.StringValue(relation.ActorPrincipalID)})
 				if !visible {
+					if relation.Type == "dependency" && scope.ReporterRestriction() == nil && relation.RelatedProjectID != scope.Project &&
+						(scope.Credential.Scope == hubapi.APIScopeWorker || scope.Credential.Scope == hubapi.APIScopeAdmin || !fact.RelatedProjectVisible) {
+						switch relation.Direction {
+						case "blocked_by":
+							edges.privateBlocked = true
+						case "blocks":
+							edges.privateUnblocks = true
+						}
+					}
 					continue
 				}
 				if relation.Type == "dependency" {

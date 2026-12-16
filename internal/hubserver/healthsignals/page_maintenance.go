@@ -38,9 +38,14 @@ import (
 )
 
 const (
+	MaintenanceBytes = 64 << 20
 	healthFixedUnits = 4
 	healthRowScans   = 3
 )
+
+func isUnavailableImmutableObject(err error) bool {
+	return errors.Is(err, artifact.ErrMissing) || errors.Is(err, artifact.ErrIntegrity) || errors.Is(err, fs.ErrNotExist)
+}
 
 type ResidenceEventInput struct {
 	At   time.Time
@@ -90,7 +95,7 @@ func (m *Maintainer) PublishEvaluationScope(ctx context.Context, organization tr
 
 func (m *Maintainer) Feature() hubmaintenance.Feature {
 	var tenants sync.Map
-	return hubmaintenance.Feature{Name: "health-pages", Bytes: hubmaintenance.ByteLimit, Step: func(ctx context.Context, tenant hubmaintenance.Tenant, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+	return hubmaintenance.Feature{Name: "health-pages", Bytes: MaintenanceBytes, Step: func(ctx context.Context, tenant hubmaintenance.Tenant, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
 		if err := hubmaintenance.RequireTenant(ctx, tenant); err != nil {
 			return hubmaintenance.Outcome{}, err
 		}
@@ -121,7 +126,7 @@ func (m *Maintainer) Feature() hubmaintenance.Feature {
 }
 
 func (m *Maintainer) MaintainPage(ctx context.Context, organization tracker.OrganizationID) (bool, error) {
-	if err := hubmaintenance.RequireAllowance(ctx, string(organization), hubmaintenance.ByteLimit); err != nil {
+	if err := hubmaintenance.RequireAllowance(ctx, string(organization), MaintenanceBytes); err != nil {
 		return false, err
 	}
 	var candidate healthstore.Finding
@@ -246,7 +251,7 @@ func (m *Maintainer) MaintainSources(ctx context.Context, organization tracker.O
 	if cursor.completed == ([5]bool{true, true, true, true, true}) && cursor.projectWait.finding.ID == "" {
 		if !cursor.cycleFailed {
 			combined = m.deps.Health.WriteHealth(ctx, organization, corestore.Background, func(writer postgres.HealthWriter) error {
-				return writer.PutHealthTick(ctx, postgres.PutHealthTickInput{OrganizationID: organization, LastTickAt: cursor.startedAt})
+				return writer.PutHealthTick(ctx, postgres.PutHealthTickInput{OrganizationID: organization, LastTickAt: now})
 			})
 		}
 		next := MaintenanceCursor{project: cursor.project, runner: cursor.runner}
@@ -591,7 +596,7 @@ func (m *Maintainer) ReadProjectSource(ctx context.Context, organization tracker
 	content := eventstore.NewContent(hubmaintenance.LimitDetails(m.deps.Details()))
 	for _, row := range decisions {
 		value, err := content.Event(ctx, row)
-		if errors.Is(err, artifact.ErrMissing) || errors.Is(err, fs.ErrNotExist) {
+		if isUnavailableImmutableObject(err) {
 			refusalKnown = false
 			continue
 		}
@@ -599,7 +604,8 @@ func (m *Maintainer) ReadProjectSource(ctx context.Context, organization tracker
 			return ProjectSource{}, err
 		}
 		if value.ProjectID != project.Core.ID || !p.CandidateIDs[string(value.AggregateID)] || value.Data.Decision == nil {
-			return ProjectSource{}, artifact.ErrIntegrity
+			refusalKnown = false
+			continue
 		}
 		decision := value.Data.Decision
 		candidateIndex := slices.IndexFunc(candidates.Items, func(candidate claimstore.Candidate) bool { return candidate.WorkItemID == value.AggregateID })
@@ -692,7 +698,8 @@ func (m *Maintainer) ReadProjectSource(ctx context.Context, organization tracker
 				return err
 			}
 			if row.OrganizationID != organization || row.ProjectID != project.Core.ID || row.WorkItemID != attempt.WorkItemID || row.HeadSHA != landing.HeadSHA || row.MergeSHA != landing.MergeSHA {
-				return artifact.ErrIntegrity
+				landingsKnown = false
+				continue
 			}
 			canonical[attempt.ID] = row
 		}
@@ -710,7 +717,7 @@ func (m *Maintainer) ReadProjectSource(ctx context.Context, organization tracker
 			}
 			continue
 		}
-		if err := attemptErrors[index]; errors.Is(err, artifact.ErrMissing) || errors.Is(err, fs.ErrNotExist) {
+		if err := attemptErrors[index]; isUnavailableImmutableObject(err) {
 			attemptsKnown = false
 			if !row.UpdatedAt.Before(setupWindowStart) {
 				setupAttemptsKnown = false
@@ -775,7 +782,7 @@ func (m *Maintainer) ReadProjectSource(ctx context.Context, organization tracker
 			return ProjectSource{}, artifact.ErrIntegrity
 		}
 		value, err := content.Event(ctx, row)
-		if errors.Is(err, artifact.ErrMissing) || errors.Is(err, fs.ErrNotExist) {
+		if isUnavailableImmutableObject(err) {
 			rate.ResidencePartial = true
 			continue
 		}
@@ -783,7 +790,8 @@ func (m *Maintainer) ReadProjectSource(ctx context.Context, organization tracker
 			return ProjectSource{}, err
 		}
 		if value.AggregateID != row.WorkItemID || value.ProjectID != project.Core.ID {
-			return ProjectSource{}, artifact.ErrIntegrity
+			rate.ResidencePartial = true
+			continue
 		}
 		if value.Type == "scheduler.decision" && (value.Data.Decision == nil || value.Data.Decision.Source != "native_claim" || value.Data.Decision.Outcome != "claimed") {
 			continue
@@ -918,6 +926,7 @@ func (m *Maintainer) maintainHealthProject(ctx context.Context, organization tra
 			scope.Fingerprints[finding.Fingerprint] = true
 		}
 		scope.Fingerprints[healthFingerprint("runner_setup_failures", "project", p.ID)] = true
+		scope.Fingerprints[healthFingerprint("retry_storm", "project", p.ID)] = true
 		for _, issue := range residence.Issues {
 			for _, signal := range []string{"retry_storm", "recovery_loop", "unproductive_attempts"} {
 				scope.Fingerprints[healthFingerprint(signal, "work_item", string(issue.WorkItemID))] = true
@@ -1058,6 +1067,7 @@ func (m *Maintainer) publishHealthSourceBaselines(ctx context.Context, organizat
 
 func (m *Maintainer) maintainHealthWaitItems(ctx context.Context, organization tracker.OrganizationID, cursor *healthWaitItemCursor, limit int) error {
 	var items []healthstore.ItemSource
+	var states []string
 	repository, ok := m.deps.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
 		return hubapi.NativeWorkItemStorageUnavailable()
@@ -1096,7 +1106,7 @@ func (m *Maintainer) maintainHealthWaitItems(ctx context.Context, organization t
 			cursor.id = 0
 			return nil
 		}
-		var states []string
+		states = states[:0]
 		for _, state := range project.States {
 			if !state.Terminal {
 				states = append(states, state.Name)
@@ -1120,18 +1130,21 @@ func (m *Maintainer) maintainHealthWaitItems(ctx context.Context, organization t
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		items, err = owner.HealthSourceItems(ctx, cursor.project, cursor.state, cursor.id, limit)
-		if err != nil {
-			return err
-		}
-		if len(items) == 0 {
+		for {
+			items, err = owner.HealthSourceItems(ctx, cursor.project, cursor.state, cursor.id, limit)
+			if err != nil {
+				return err
+			}
+			if len(items) > 0 {
+				break
+			}
 			next := slices.IndexFunc(states, func(state string) bool { return state > cursor.state })
 			cursor.id = 0
 			if next < 0 {
 				cursor.project, cursor.state = "", ""
-			} else {
-				cursor.state = states[next]
+				break
 			}
+			cursor.state = states[next]
 		}
 		return nil
 	})
@@ -1139,13 +1152,24 @@ func (m *Maintainer) maintainHealthWaitItems(ctx context.Context, organization t
 		return err
 	}
 	var failures []error
+	processedAll := true
 	for _, item := range items {
 		cursor.id = item.ID
 		if err := m.MaintainWaitItem(ctx, organization, item.WorkItemReference); err != nil {
 			failures = append(failures, err)
 		}
 		if ctx.Err() != nil {
+			processedAll = false
 			break
+		}
+	}
+	if processedAll && len(items) > 0 && len(items) < limit {
+		cursor.id = 0
+		next := slices.IndexFunc(states, func(state string) bool { return state > cursor.state })
+		if next < 0 {
+			cursor.project, cursor.state = "", ""
+		} else {
+			cursor.state = states[next]
 		}
 	}
 	return errors.Join(failures...)
@@ -1277,12 +1301,12 @@ func (m *Maintainer) MaintainWaitItem(ctx context.Context, organization tracker.
 	var data tracker.NativeRunData
 	if run.ID != "" {
 		value, err := content.Event(ctx, run)
-		if errors.Is(err, artifact.ErrMissing) || errors.Is(err, fs.ErrNotExist) {
+		if isUnavailableImmutableObject(err) {
 			complete = false
 		} else if err != nil {
 			return err
 		} else if value.Data.Run == nil || value.Data.Run.AttemptID != attempt.ID || value.AggregateID != item.NativeID || value.ProjectID != reference.ProjectID {
-			return artifact.ErrIntegrity
+			complete = false
 		} else {
 			data = *value.Data.Run
 		}
@@ -1295,13 +1319,13 @@ func (m *Maintainer) MaintainWaitItem(ctx context.Context, organization tracker.
 	}
 	if !item.Archived && !terminal && transition.ID != "" {
 		value, err := content.Event(ctx, transition)
-		if errors.Is(err, artifact.ErrMissing) || errors.Is(err, fs.ErrNotExist) {
+		if isUnavailableImmutableObject(err) {
 			complete = false
 		} else if err != nil {
 			return err
 		} else {
 			if value.AggregateID != item.NativeID || value.ProjectID != reference.ProjectID {
-				return artifact.ErrIntegrity
+				complete = false
 			}
 			detail := strings.ReplaceAll(strings.TrimSpace(value.Data.ReasonDetail), " ", "_")
 			if value.Actor.Kind == "runner" && (detail == "permission_wait" || detail == "human_action") && int64(value.Data.Revision) == item.Revision {

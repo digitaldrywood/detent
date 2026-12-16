@@ -64,6 +64,7 @@ type Config struct {
 	TokenSource       func() string
 	HTTPClient        *http.Client
 	LeaseHTTPClient   *http.Client
+	ConnectivityProbe ConnectivityProbeConfig
 }
 
 type Client struct {
@@ -88,8 +89,10 @@ type Client struct {
 	runner                *RunnerState
 	baseURL               *url.URL
 	tokenSource           func() string
+	httpClientMu          sync.RWMutex
 	httpClient            *http.Client
 	leaseHTTPClient       *http.Client
+	connectivity          *connectivityTracker
 }
 
 type Machine struct {
@@ -207,10 +210,7 @@ func New(config Config) (*Client, error) {
 	if config.TokenSource == nil && config.IdentityFile == "" {
 		return nil, errors.New("hub token source is required")
 	}
-	httpClient := config.HTTPClient
-	if httpClient == nil {
-		httpClient = http.DefaultClient
-	}
+	httpClient := configureTransportHTTP2(config.HTTPClient)
 	baseURL.Path = strings.TrimRight(baseURL.Path, "/")
 	leaseHTTPClient := *httpClient
 	transport := httpClient.Transport
@@ -221,12 +221,12 @@ func New(config Config) (*Client, error) {
 		leaseHTTPClient.Transport = transport.Clone()
 	}
 	if config.LeaseHTTPClient != nil {
-		leaseHTTPClient = *config.LeaseHTTPClient
+		leaseHTTPClient = *configureTransportHTTP2(config.LeaseHTTPClient)
 	}
 	if config.Now == nil {
 		config.Now = time.Now
 	}
-	client := &Client{runner: config.Enrollment, artifactSettings: config.ArtifactSettings, now: config.Now, sessionTimings: config.SessionTimings, reads: newNativeReadCache(), baseURL: baseURL, tokenSource: config.TokenSource, httpClient: httpClient, leaseHTTPClient: &leaseHTTPClient, artifactServiceID: config.ArtifactServiceID, artifactBytes: config.ArtifactBytes}
+	client := &Client{runner: config.Enrollment, artifactSettings: config.ArtifactSettings, now: config.Now, sessionTimings: config.SessionTimings, reads: newNativeReadCache(), baseURL: baseURL, tokenSource: config.TokenSource, httpClient: httpClient, leaseHTTPClient: &leaseHTTPClient, artifactServiceID: config.ArtifactServiceID, artifactBytes: config.ArtifactBytes, connectivity: newConnectivityTracker(config.Now, baseURL, config.ConnectivityProbe, httpClient)}
 	if config.IdentityFile != "" {
 		file, err := runnerauth.Load(config.IdentityFile)
 		if err != nil {
@@ -359,8 +359,52 @@ func (c *Client) requestWithDeadline(ctx context.Context, timeout time.Duration,
 	return send()
 }
 
+func (c *Client) currentHTTPClient() *http.Client {
+	c.httpClientMu.RLock()
+	client := c.httpClient
+	c.httpClientMu.RUnlock()
+	return client
+}
+
+func (c *Client) currentLeaseHTTPClient() *http.Client {
+	c.httpClientMu.RLock()
+	client := c.leaseHTTPClient
+	c.httpClientMu.RUnlock()
+	return client
+}
+
+func (c *Client) resetTransportAfterReusedTimeout(failed *http.Client) {
+	if c == nil || failed == nil {
+		return
+	}
+	closeIdleConnections(failed)
+	failedTransport, ok := failed.Transport.(*http.Transport)
+	if !ok || failedTransport == nil {
+		return
+	}
+	c.httpClientMu.Lock()
+	defer c.httpClientMu.Unlock()
+	replace := func(target **http.Client) {
+		if target == nil || *target == nil {
+			return
+		}
+		transport, ok := (*target).Transport.(*http.Transport)
+		if !ok || transport == nil || transport != failedTransport {
+			return
+		}
+		copied := **target
+		cloned := transport.Clone()
+		applyHTTP2Keepalive(cloned)
+		copied.Transport = cloned
+		*target = &copied
+		transport.CloseIdleConnections()
+	}
+	replace(&c.httpClient)
+	replace(&c.leaseHTTPClient)
+}
+
 func (c *Client) requestOnce(ctx context.Context, timeout time.Duration, method string, path string, headers http.Header, input any, output any) error {
-	return c.requestOnceWithClient(ctx, c.httpClient, timeout, method, path, headers, input, output)
+	return c.requestOnceWithClient(ctx, c.currentHTTPClient(), timeout, method, path, headers, input, output)
 }
 
 func (c *Client) requestOnceWithClient(ctx context.Context, httpClient *http.Client, timeout time.Duration, method string, path string, headers http.Header, input any, output any) error {
@@ -429,14 +473,49 @@ func (c *Client) requestWithToken(ctx context.Context, httpClient *http.Client, 
 	if err := requestFence(ctx).err(); err != nil {
 		return err
 	}
+	requestID := ensureRequestID(request)
+	trace := newRequestTrace(c.now, requestID)
+	request = request.WithContext(trace.withContext(request.Context()))
 	response, err := httpClient.Do(request)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrUnavailable, err)
+		timings := trace.snapshot()
+		timedOut := isTimeoutError(err)
+		if timedOut && timings.Reused {
+			c.resetTransportAfterReusedTimeout(httpClient)
+		}
+		skipProbe := strings.HasSuffix(requestPath, "/renew")
+		classification := c.connectivity.recordFailure(ctx, timings, timedOut, skipProbe, err)
+		return &ConnectivityError{
+			RequestID:      requestID,
+			Phase:          timings.Phase,
+			Duration:       timings.Total,
+			Reused:         timings.Reused,
+			TimedOut:       timedOut,
+			Classification: classification,
+			Timings:        timings,
+			Err:            err,
+		}
 	}
 	defer response.Body.Close()
 	payload, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
 	if err != nil {
-		err = fmt.Errorf("%w: read response: %w", ErrUnavailable, err)
+		timings := trace.snapshot()
+		timedOut := isTimeoutError(err)
+		if timedOut && timings.Reused {
+			c.resetTransportAfterReusedTimeout(httpClient)
+		}
+		skipProbe := strings.HasSuffix(requestPath, "/renew")
+		classification := c.connectivity.recordFailure(ctx, timings, timedOut, skipProbe, err)
+		err = &ConnectivityError{
+			RequestID:      requestID,
+			Phase:          runnerauth.ConnectivityPhaseReadBody,
+			Duration:       timings.Total,
+			Reused:         timings.Reused,
+			TimedOut:       timedOut,
+			Classification: classification,
+			Timings:        timings,
+			Err:            fmt.Errorf("read response: %w", err),
+		}
 	} else if len(payload) > maxResponseBytes {
 		err = &responseSizeError{status: response.StatusCode}
 	}
@@ -569,14 +648,50 @@ func (c *Client) downloadOnce(ctx context.Context, target string, limit int64) (
 	if err := requestFence(ctx).err(); err != nil {
 		return nil, "", err
 	}
-	response, err := c.httpClient.Do(request)
+	requestID := ensureRequestID(request)
+	trace := newRequestTrace(c.now, requestID)
+	request = request.WithContext(trace.withContext(request.Context()))
+	httpClient := c.currentHTTPClient()
+	response, err := httpClient.Do(request)
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: %w", ErrUnavailable, err)
+		timings := trace.snapshot()
+		timedOut := isTimeoutError(err)
+		if timedOut && timings.Reused {
+			c.resetTransportAfterReusedTimeout(httpClient)
+		}
+		skipProbe := strings.HasSuffix(requestPath, "/renew")
+		classification := c.connectivity.recordFailure(ctx, timings, timedOut, skipProbe, err)
+		return nil, "", &ConnectivityError{
+			RequestID:      requestID,
+			Phase:          timings.Phase,
+			Duration:       timings.Total,
+			Reused:         timings.Reused,
+			TimedOut:       timedOut,
+			Classification: classification,
+			Timings:        timings,
+			Err:            err,
+		}
 	}
 	defer response.Body.Close()
 	payload, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
 	if err != nil {
-		err = fmt.Errorf("%w: read download: %w", ErrUnavailable, err)
+		timings := trace.snapshot()
+		timedOut := isTimeoutError(err)
+		if timedOut && timings.Reused {
+			c.resetTransportAfterReusedTimeout(httpClient)
+		}
+		skipProbe := strings.HasSuffix(requestPath, "/renew")
+		classification := c.connectivity.recordFailure(ctx, timings, timedOut, skipProbe, err)
+		err = &ConnectivityError{
+			RequestID:      requestID,
+			Phase:          runnerauth.ConnectivityPhaseReadBody,
+			Duration:       timings.Total,
+			Reused:         timings.Reused,
+			TimedOut:       timedOut,
+			Classification: classification,
+			Timings:        timings,
+			Err:            fmt.Errorf("read download: %w", err),
+		}
 	} else if int64(len(payload)) > limit {
 		err = fmt.Errorf("%w: download exceeds %d bytes", ErrUnavailable, limit)
 	}

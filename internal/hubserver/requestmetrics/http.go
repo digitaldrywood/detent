@@ -113,7 +113,30 @@ func (s *HTTP) AdmitRunnerRequest(c echo.Context, credential hubauth.Credential)
 func (s *HTTP) Measure(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		start := time.Now()
+		requestID := auth.HostedRequestID(c.Response(), c.Request())
 		err := next(c)
+		duration := time.Since(start)
+		status := c.Response().Status
+		if err != nil {
+			status = 500
+			var failure *echo.HTTPError
+			if errors.As(err, &failure) {
+				status = failure.Code
+			}
+		}
+		if s.deps.Logger != nil && (status >= http.StatusInternalServerError || duration >= 5*time.Second || c.Request().Header.Get(auth.RequestIDHeader) != "") {
+			level := slog.LevelDebug
+			if status >= http.StatusInternalServerError || duration >= 5*time.Second {
+				level = slog.LevelWarn
+			}
+			s.deps.Logger.Log(c.Request().Context(), level, "hub http request",
+				"request_id", requestID,
+				"method", c.Request().Method,
+				"path", c.Path(),
+				"status", status,
+				"duration_ms", duration.Milliseconds(),
+			)
+		}
 		if s.deps.Collector == nil {
 			return err
 		}
@@ -124,15 +147,7 @@ func (s *HTTP) Measure(next echo.HandlerFunc) echo.HandlerFunc {
 				kind, caller = "browser", session.Identity.Subject
 			}
 		}
-		status := c.Response().Status
-		if err != nil {
-			status = 500
-			var failure *echo.HTTPError
-			if errors.As(err, &failure) {
-				status = failure.Code
-			}
-		}
-		s.deps.Collector.Record(s.deps.Now(), Route(s.deps.Collector.KnownRoutes(s.deps.Echo), c.Request().Method, c.Path()), kind, caller, status, time.Since(start))
+		s.deps.Collector.Record(s.deps.Now(), Route(s.deps.Collector.KnownRoutes(s.deps.Echo), c.Request().Method, c.Path()), kind, caller, status, duration)
 		return err
 	}
 }

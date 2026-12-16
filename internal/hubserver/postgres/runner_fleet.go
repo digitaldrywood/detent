@@ -311,6 +311,17 @@ func (s *session) ReplaceRunnerProblems(ctx context.Context, runnerID string, pr
 	})
 }
 
+func (s *session) RunnerConnectivitySummary(ctx context.Context, runnerID string) (runnerauth.ConnectivitySummary, bool, error) {
+	return runnerfleet.RunnerConnectivitySummary(ctx, s.transactionHandle(), runnerID)
+}
+
+func (s *session) UpsertRunnerConnectivitySummary(ctx context.Context, runnerID string, summary runnerauth.ConnectivitySummary, reportedAt time.Time) error {
+	return runnerfleet.UpsertRunnerConnectivitySummary(ctx, s.transactionHandle(), runnerID, summary, reportedAt, func() error {
+		_, err := s.RunnerIdentity(ctx, runnerID)
+		return err
+	})
+}
+
 func (s *session) RunnerWorkspaceReport(ctx context.Context, runnerID string) (workspacesession.Capabilities, string, error) {
 	return runnerfleet.RunnerWorkspaceReport(ctx, s.transactionHandle(), runnerID)
 }

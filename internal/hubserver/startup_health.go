@@ -52,6 +52,7 @@ func (s *startupHealth) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.config.Hosted == nil || s.config.Hosted.SharedEntry == nil || r.Method != http.MethodPost || r.URL.RequestURI() != "/internal/v1/health" {
+		w.Header().Set("Retry-After", "1")
 		http.Error(w, "Hub is starting", http.StatusServiceUnavailable)
 		return
 	}
@@ -71,6 +72,7 @@ func (s *startupHealth) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *startupHealth) serveStandaloneHealth(w http.ResponseWriter, r *http.Request) {
 	service := s.auth.Load()
 	if service == nil {
+		w.Header().Set("Retry-After", "1")
 		http.Error(w, "Hub is starting", http.StatusServiceUnavailable)
 		return
 	}
@@ -97,6 +99,7 @@ func (s *startupHealth) writeUnavailable(w http.ResponseWriter) {
 	}
 	response := startupHealthResponse{MigrationHealth: schema, HubSchemaApplicable: true, Status: "unavailable", Version: s.config.Version, Commit: s.config.Commit}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Retry-After", "1")
 	w.WriteHeader(http.StatusServiceUnavailable)
 	_ = json.NewEncoder(w).Encode(response)
 }

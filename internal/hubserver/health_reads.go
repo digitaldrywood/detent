@@ -39,7 +39,7 @@ func (s *Service) readHealthFindings(ctx context.Context, scope hubscope.NativeS
 }
 
 func (s *Service) ReadHealthFindings(ctx context.Context, scope hubscope.NativeScope, state, since, cursor string, limit int) (healthsignals.FindingsPage, error) {
-	deps := healthsignals.FindingsDeps{ReadEvidence: s.readHealthEvidence}
+	deps := healthsignals.FindingsDeps{ReadEvidence: s.readHealthEvidence, Clock: s.config.Clock}
 	if s.config.TenantRepository != nil {
 		deps.ReadSnapshot = s.readHealthSnapshot
 	}

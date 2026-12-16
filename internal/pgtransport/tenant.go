@@ -85,6 +85,9 @@ func (p *Pools) BeginBatch(ctx context.Context, scope Scope, options Options, wo
 		pool = p.reader
 		mode = " READ ONLY"
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	acquireCtx := ctx
 	var cancelAcquire context.CancelFunc
 	if p.transactionLimit > 0 {
@@ -114,13 +117,20 @@ func (p *Pools) BeginBatch(ctx context.Context, scope Scope, options Options, wo
 }
 
 func (tx *Transaction) bind(ctx context.Context, work *pgx.Batch) (pgx.BatchResults, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	batch := new(pgx.Batch)
 	batch.Queue(tx.beginSQL)
 	const baseBind = `SELECT set_config('search_path', 'public, pg_catalog', true), set_config('detent.organization_id', $1, true), set_config('jit', 'off', true)`
 	if tx.transactionLimit > 0 {
 		limit := tx.transactionLimit
 		if deadline, ok := ctx.Deadline(); ok {
-			if remaining := time.Until(deadline); remaining < limit {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return nil, context.DeadlineExceeded
+			}
+			if remaining < limit {
 				limit = remaining
 			}
 		}

@@ -1491,4 +1491,7 @@ func TestPlanOnlyPromptOmitsCIImplementationHandoff(t *testing.T) {
 	if strings.Contains(prompt, "automated plan review should be posted") || !strings.Contains(prompt, "The runner sends the plan for independent review") {
 		t.Fatal("native plan prompt did not preserve independent review")
 	}
+	if !strings.Contains(prompt, "24 KiB") {
+		t.Fatal("plan-only prompt did not state the 24 KiB plan size limit up front")
+	}
 }

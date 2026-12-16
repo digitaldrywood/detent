@@ -14,7 +14,7 @@ export function RunnerProblems({ runner, projects = [], alert = false }: {
         <div className="min-w-0 space-y-1">
           <p className="font-medium">{runnerProblemLabel(problem)}</p>
           {problem.subject || problem.project_id ? <p className="break-words text-muted-foreground">{[problem.subject, problem.project_id ? projects.find((project) => project.id === problem.project_id)?.name ?? "Unavailable project" : undefined].filter(Boolean).join(" · ")}</p> : null}
-          {problem.message && (problem.code === "tool_missing" || problem.code === "platform_incompatible") ? <p className="break-words text-muted-foreground">{problem.message}</p> : null}
+          {problem.message && (problem.code === "tool_missing" || problem.code === "platform_incompatible" || problem.code === "hub_connectivity_degraded") ? <p className="break-words text-muted-foreground">{problem.message}</p> : null}
         </div>
         {problem.fix_command ? (
           <PathValue

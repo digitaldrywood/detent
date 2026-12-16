@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -534,5 +535,38 @@ func TestGuardExpiresLocalBindings(t *testing.T) {
 	}
 	if violations != 3 {
 		t.Errorf("batch semicolon commit: violations=%d", violations)
+	}
+}
+
+func TestBeginRejectsCanceledOrExpiredContextWithoutTransactionTimeout(t *testing.T) {
+	_, config := fixture(t)
+	pools := openPools(t, config, config)
+	scoped, err := pools.ForOrganization("org-alpha", 1, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := pgtransport.Scope{Organization: "org-alpha"}
+	opts := pgtransport.Options{ReadOnly: true}
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if tx, err := scoped.Begin(canceledCtx, scope, opts); !errors.Is(err, context.Canceled) {
+		if tx != nil {
+			_ = tx.Rollback(t.Context())
+		}
+		t.Fatalf("Begin(canceled) err = %v, want context.Canceled", err)
+	} else if state := pgtransport.SQLState(err); state != "" {
+		t.Fatalf("Begin(canceled) returned SQLSTATE %q, want fast context error", state)
+	}
+
+	expiredCtx, expire := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer expire()
+	if tx, err := scoped.Begin(expiredCtx, scope, opts); !errors.Is(err, context.DeadlineExceeded) {
+		if tx != nil {
+			_ = tx.Rollback(t.Context())
+		}
+		t.Fatalf("Begin(expired) err = %v, want context.DeadlineExceeded", err)
+	} else if state := pgtransport.SQLState(err); state != "" {
+		t.Fatalf("Begin(expired) returned SQLSTATE %q, want fast context error", state)
 	}
 }

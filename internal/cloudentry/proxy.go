@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -248,7 +249,8 @@ func (s *Service) dropAuthorization(ctx context.Context, item authorization) {
 // tokens, cookies or email addresses.
 func (s *Service) logProxied(c echo.Context, organization, verification string, started time.Time, extra ...any) {
 	request := c.Request()
-	fields := append([]any{"organization", organization, "method", request.Method, "path", request.URL.Path, "status", c.Response().Status, "duration_ms", time.Since(started).Milliseconds(), "verification", verification}, extra...)
+	requestID := auth.HostedRequestID(c.Response(), request)
+	fields := append([]any{"request_id", requestID, "organization", organization, "method", request.Method, "path", request.URL.Path, "status", c.Response().Status, "duration_ms", time.Since(started).Milliseconds(), "verification", verification}, extra...)
 	s.config.Logger.InfoContext(request.Context(), "shared entry proxied request", fields...)
 }
 
@@ -452,9 +454,17 @@ func (s *Service) proxy(c echo.Context) error {
 	if err != nil {
 		return c.JSON(http.StatusServiceUnavailable, map[string]string{"code": "unavailable", "message": "Service is temporarily unavailable"})
 	}
+	requestID := auth.HostedRequestID(c.Response(), request)
 	transport, err := s.config.Transport(organization)
 	if err != nil {
-		s.config.Logger.WarnContext(ctx, "shared entry tenant transport unavailable", "organization", organization.ID, "error", err)
+		s.config.Logger.WarnContext(ctx, "shared entry tenant transport unavailable", "request_id", requestID, "organization", organization.ID, "error", err)
+		if s.draining.Load() || errors.Is(err, net.ErrClosed) {
+			c.Response().Header().Set("Retry-After", "1")
+			if wantsHTMLNavigation(c) {
+				return s.browserUnavailable(c, http.StatusServiceUnavailable)
+			}
+			return c.JSON(http.StatusServiceUnavailable, map[string]string{"code": "unavailable", "message": "Service is temporarily unavailable"})
+		}
 		if wantsHTMLNavigation(c) {
 			return s.browserUnavailable(c, http.StatusBadGateway)
 		}
@@ -472,6 +482,7 @@ func (s *Service) proxy(c echo.Context) error {
 				r.Out.Header.Del(header)
 			}
 			r.Out.Header.Set(cloudassert.Header, assertion)
+			r.Out.Header.Set(auth.RequestIDHeader, requestID)
 			if claims.Kind == cloudassert.KindKey {
 				r.Out.Header.Del(echo.HeaderAuthorization)
 			}
@@ -542,7 +553,20 @@ func (s *Service) proxy(c echo.Context) error {
 				s.enqueueGitHubRouteRefresh(organization)
 			}
 			w.Header().Set("Cache-Control", "no-store")
-			s.config.Logger.Warn("shared entry tenant proxy failed", "organization", organization.ID, "error", err)
+			s.config.Logger.Warn("shared entry tenant proxy failed", "request_id", requestID, "organization", organization.ID, "error", err)
+			if s.draining.Load() || errors.Is(err, net.ErrClosed) {
+				w.Header().Set("Retry-After", "1")
+				if wantsHTMLNavigation(c) {
+					if err := s.browserUnavailable(c, http.StatusServiceUnavailable); err != nil {
+						c.Error(err)
+					}
+					return
+				}
+				w.Header().Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"code":"unavailable","message":"Service is temporarily unavailable"}`))
+				return
+			}
 			if wantsHTMLNavigation(c) {
 				if err := s.browserUnavailable(c, http.StatusBadGateway); err != nil {
 					c.Error(err)

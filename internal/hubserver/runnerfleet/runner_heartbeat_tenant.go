@@ -127,6 +127,11 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 			return d.HTTPError(c, hubapi.NativeInvalid(err.Error()))
 		}
 	}
+	if request.Connectivity != nil {
+		if err := request.Connectivity.Validate(); err != nil {
+			return d.HTTPError(c, hubapi.NativeInvalid(err.Error()))
+		}
+	}
 	if request.Skills != nil {
 		if projectID == "" {
 			return d.HTTPError(c, hubapi.NativeNotFound())
@@ -382,6 +387,13 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 		if request.SigningKey != nil {
 			if err := applyRunnerSigningKeyOwnership(ctx, w, identity.EnrollmentID, *request.SigningKey, receivedAt, false); err != nil {
 				return err
+			}
+		}
+		if request.Connectivity != nil && !request.Connectivity.Empty() {
+			if cw, ok := w.(runnerstore.ConnectivityWriter); ok {
+				if err := cw.UpsertRunnerConnectivitySummary(ctx, identity.RunnerID, *request.Connectivity, receivedAt); err != nil {
+					return err
+				}
 			}
 		}
 		problems, err := w.RunnerProblems(ctx, identity.RunnerID)

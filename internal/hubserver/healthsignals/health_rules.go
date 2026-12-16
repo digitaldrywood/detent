@@ -16,6 +16,7 @@ var ErrReadLimit = errors.New("health observation exceeds bounded read")
 
 const (
 	Interval               = time.Minute
+	DetectorStaleWindow    = 10 * Interval
 	InstanceWindow         = 5 * time.Minute
 	RemoteCheckQueueWindow = 2 * time.Minute
 	FlowWindow             = 30 * time.Minute
@@ -62,6 +63,36 @@ func (s *ScanInterval) Step(now time.Time, underway bool, visit func() error) (b
 		s.next = now.Add(Interval)
 	}
 	return true, err
+}
+
+func DetectorStaleFinding(now time.Time, projectID string, lastTickAt time.Time) (Finding, bool) {
+	if projectID == "" || lastTickAt.IsZero() {
+		return Finding{}, false
+	}
+	age := now.Sub(lastTickAt)
+	if age <= DetectorStaleWindow {
+		return Finding{}, false
+	}
+	finding := NewFinding(
+		"health_detector_stale",
+		"instance",
+		"project",
+		projectID,
+		fmt.Sprintf("Health detector has not completed a tick for %s (last tick %s).", age.Truncate(time.Second), lastTickAt.UTC().Format(time.RFC3339)),
+		"The Hub operator checks health-pages maintenance logs and storage health.",
+		[]string{projectID},
+		Evidence{
+			Reason: "health_detector_stale",
+			Counts: map[string]int{
+				"stale_seconds":            int(age / time.Second),
+				"expected_cadence_seconds": int(Interval / time.Second),
+			},
+		},
+	)
+	finding.ID = "hf_detector_stale_" + projectID
+	finding.OpenedAt = lastTickAt.Add(DetectorStaleWindow)
+	finding.LastSeenAt = now
+	return finding, true
 }
 
 func ScheduledHistory(history healthstore.ScheduledHistory) ScheduledValidation {

@@ -59,6 +59,8 @@ func runnerStartupProblems(registry *project.Registry) []runnerauth.Problem {
 		code := "settings_invalid"
 		if project.IsProviderStartupFailure(health.LastError) {
 			code = "backend_probe_failed"
+		} else if runnerauth.IsHubConnectivityFailureMessage(health.LastError) {
+			code = "hub_connectivity_degraded"
 		}
 		problem := runnerauth.NewProblem(code)
 		if prerequisite, ok := backendPrerequisiteProblem(runtime.GOOS, health.LastError); ok && project.IsProviderStartupFailure(health.LastError) {

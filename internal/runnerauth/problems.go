@@ -67,10 +67,17 @@ func (p Problem) IsLLMProviderProblem() bool {
 }
 
 func WorkflowLoadProblems(projectID string, err error) []Problem {
-	if err == nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	if err == nil || errors.Is(err, context.Canceled) {
 		return nil
 	}
-	p := NewProblem("settings_invalid")
+	if errors.Is(err, context.DeadlineExceeded) && !IsHubConnectivityError(err) {
+		return nil
+	}
+	code := "settings_invalid"
+	if IsHubConnectivityError(err) {
+		code = "hub_connectivity_degraded"
+	}
+	p := NewProblem(code)
 	p.ProjectID = projectID
 	p.Subject = projectID + "/workflow"
 	p.Check = "load workflow"
@@ -114,6 +121,9 @@ func NewProblem(code string) Problem {
 	case "tool_missing":
 		p.Message = "A required host tool is missing or below the required version."
 		p.FixHint = "Install or upgrade the required tool on this runner host."
+	case "hub_connectivity_degraded":
+		p.Message = "Hub connectivity is degraded or timing out."
+		p.FixHint = "Check network reachability to the Hub, run `detent doctor` for phase timings, and inspect Hub logs with the reported request_id."
 	}
 	return p
 }
@@ -123,7 +133,7 @@ func ValidateReportedProblems(problems []Problem) error {
 		return errors.New("too many runner problems")
 	}
 	for i, problem := range problems {
-		if !slices.Contains([]string{"tier_unavailable", "backend_missing", "backend_probe_failed", "host_service_unreachable", "settings_invalid", "keep_awake_failed", "platform_incompatible", "tool_missing"}, problem.Code) || slices.ContainsFunc(problems[:i], func(p Problem) bool { return sameProblem(p, problem) }) {
+		if !slices.Contains([]string{"tier_unavailable", "backend_missing", "backend_probe_failed", "host_service_unreachable", "settings_invalid", "keep_awake_failed", "platform_incompatible", "tool_missing", "hub_connectivity_degraded"}, problem.Code) || slices.ContainsFunc(problems[:i], func(p Problem) bool { return sameProblem(p, problem) }) {
 			return errors.New("invalid or duplicate runner problem code")
 		}
 		for _, detail := range []string{problem.Subject, problem.Check, problem.ErrorOutput, problem.FixCommand} {

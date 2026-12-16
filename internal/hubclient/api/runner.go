@@ -102,9 +102,9 @@ func (c *Client) runnerRequest(ctx context.Context, token, method, path string, 
 	if err := runnerauth.ValidateHubURL(c.baseURL.String()); err != nil {
 		return err
 	}
-	transport := *c.httpClient
+	transport := *c.currentHTTPClient()
 	transport.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	raw := &Client{baseURL: c.baseURL, tokenSource: func() string { return token }, httpClient: &transport}
+	raw := &Client{baseURL: c.baseURL, tokenSource: func() string { return token }, httpClient: &transport, connectivity: c.connectivity}
 	return raw.request(ctx, method, path, input, output)
 }
 
@@ -581,6 +581,9 @@ func (c *NativeClient) heartbeatMachine(ctx context.Context, machine Machine, ca
 	}
 	request := HeartbeatPayload(machine, problems, rejected)
 	request.ChangeCursor = changeCursor
+	if summary := c.client.ConnectivitySummary(); summary != nil && !summary.Empty() {
+		request.Connectivity = summary
+	}
 	if c.client.runner == nil {
 		return c.client.request(ctx, http.MethodPost, c.base()+"/machines/"+url.PathEscape(string(machine.ID))+"/heartbeat", request, nil)
 	}
@@ -829,11 +832,36 @@ type MachineHeartbeatReport struct {
 	CheckoutRepository    *string                         `json:"checkout_repository,omitempty"`
 	ChangeCursor          *string                         `json:"change_cursor,omitempty"`
 	SigningKey            *runnerauth.SigningKeyOwnership `json:"signing_key,omitempty"`
+	Connectivity          *runnerauth.ConnectivitySummary `json:"connectivity,omitempty"`
 }
 
 func HeartbeatPayload(machine Machine, problems []runnerauth.Problem, rejected bool) MachineHeartbeatReport {
 	capabilities, isolation := machine.workspaceReport()
-	return MachineHeartbeatReport{machine.HostMetrics, machine.Admission, runnerSpriteName(machine.Hostname), machine.Update, machine.CapacityConfig, machine.ProjectConfiguration, machine.LocalChecks, problems, 2, rejected, machine.BackendIsolation, machine.ProviderReports, machine.DisplayName, machine.Capacity, machine.Version, runtime.GOOS, runtime.GOARCH, machine.antigravityHome(), capabilities, isolation, machine.Skills, machine.CheckoutRepository, nil, machine.SigningKey}
+	return MachineHeartbeatReport{
+		HostMetrics:           machine.HostMetrics,
+		Admission:             machine.Admission,
+		SpriteName:            runnerSpriteName(machine.Hostname),
+		Update:                machine.Update,
+		CapacityConfig:        machine.CapacityConfig,
+		ProjectConfiguration:  machine.ProjectConfiguration,
+		LocalChecks:           machine.LocalChecks,
+		Problems:              problems,
+		ProtocolMajor:         2,
+		SettingsRejected:      rejected,
+		BackendIsolation:      machine.BackendIsolation,
+		ProviderReports:       machine.ProviderReports,
+		DisplayName:           machine.DisplayName,
+		Capacity:              machine.Capacity,
+		Version:               machine.Version,
+		OS:                    runtime.GOOS,
+		Architecture:          runtime.GOARCH,
+		AntigravityHome:       machine.antigravityHome(),
+		WorkspaceCapabilities: capabilities,
+		WorkspaceIsolation:    isolation,
+		Skills:                machine.Skills,
+		CheckoutRepository:    machine.CheckoutRepository,
+		SigningKey:            machine.SigningKey,
+	}
 }
 
 func (c *NativeClient) hostMetricsSupported() bool {

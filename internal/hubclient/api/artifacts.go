@@ -61,5 +61,5 @@ func (c *NativeConnector) FetchArtifacts(ctx context.Context, item tracker.Nativ
 }
 
 func (c *NativeClient) ArtifactReader(token string) *NativeClient {
-	return &NativeClient{organization: c.organization, project: c.project, client: &Client{baseURL: c.client.baseURL, httpClient: c.client.httpClient, tokenSource: func() string { return token }}}
+	return &NativeClient{organization: c.organization, project: c.project, client: &Client{baseURL: c.client.baseURL, httpClient: c.client.currentHTTPClient(), tokenSource: func() string { return token }}}
 }

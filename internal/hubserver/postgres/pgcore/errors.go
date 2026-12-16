@@ -54,6 +54,11 @@ func MapError(ctx context.Context, err error) error {
 			if domain == nil {
 				domain = context.Canceled
 			}
+		case state == pgtransport.TransactionTimeout || state == pgtransport.IdleInTransactionTimeout:
+			domain = ctx.Err()
+			if domain == nil {
+				domain = context.DeadlineExceeded
+			}
 		}
 		return &storageError{cause: err, domain: domain, state: string(state)}
 	}

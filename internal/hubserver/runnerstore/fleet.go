@@ -50,6 +50,7 @@ type FleetRecord struct {
 	Machine             leasestore.Machine
 	Reports             []providercapacity.Report
 	Problems            []runnerauth.Problem
+	Connectivity        *runnerauth.ConnectivitySummary
 	Checks              map[tracker.ProjectID]runnerauth.LocalChecks
 	Isolation           isolation.Report
 	Update              UpdateState

@@ -29,6 +29,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/boardops"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/healthsignals"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
@@ -76,6 +77,7 @@ type Service struct {
 	config                     Config
 	outbox                     *outboxWorker
 	ready                      atomic.Bool
+	draining                   atomic.Bool
 	wakeSpriteRunnersAfter     func(context.Context, hubscope.NativeScope, json.RawMessage)
 	startSpriteLifecycle       func(context.Context, hubscope.NativeScope, string)
 	startSpritePoolForQueue    func(context.Context, hubscope.NativeScope)
@@ -508,7 +510,9 @@ func Run(ctx context.Context, cfg Config) (resultErr error) {
 		}
 		resultErr = errors.Join(resultErr, shutdownErr, err)
 		if service != nil {
-			resultErr = errors.Join(resultErr, service.CloseContext(cleanup))
+			closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.ShutdownTimeout)
+			defer closeCancel()
+			resultErr = errors.Join(resultErr, service.CloseContext(closeCtx))
 		}
 	}()
 	service, err = openService(ctx, cfg, progress)
@@ -578,6 +582,13 @@ func prepareUnixListener(ctx context.Context, path string) error {
 
 func (s *Service) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.draining.Load() && r.URL.Path != "/health" && r.URL.Path != "/internal/v1/health" {
+			w.Header().Set("Retry-After", "1")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"code":"unavailable","message":"Service is shutting down"}`))
+			return
+		}
 		s.signalSecretRewrap()
 		s.echo.ServeHTTP(w, r)
 	})
@@ -617,11 +628,18 @@ func (s *Service) ServeTLS(listener net.Listener, certificateFile string, keyFil
 	return nil
 }
 
-func (s *Service) Shutdown(ctx context.Context) error {
+func (s *Service) DrainStreams(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	s.draining.Store(true)
 	s.ready.Store(false)
+	if s.workerCancel != nil {
+		s.workerCancel()
+	}
 	s.notifications.closeAll()
 	if s.dashboard != nil {
 		s.dashboard.stop()
@@ -629,10 +647,17 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	if s.conversations != nil {
 		s.conversations.Stop()
 	}
-	var mcpErr error
 	if s.mcpHTTP != nil {
-		mcpErr = s.mcpHTTP.Shutdown(ctx)
+		return s.mcpHTTP.Shutdown(ctx)
 	}
+	return nil
+}
+
+func (s *Service) Shutdown(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	mcpErr := s.DrainStreams(ctx)
 	httpErr := s.echo.Shutdown(ctx)
 	if errors.Is(httpErr, http.ErrServerClosed) {
 		httpErr = nil
@@ -654,6 +679,7 @@ func (s *Service) CloseContext(ctx context.Context) error {
 		return nil
 	}
 	s.closeOnce.Do(func() {
+		s.draining.Store(true)
 		s.ready.Store(false)
 		s.notifications.closeAll()
 		if s.dashboard != nil {
@@ -992,7 +1018,7 @@ func HostedMaintenanceSchedule(step func(context.Context, hubmaintenance.Tenant,
 		{name: "work-item-pages", bytes: hubmaintenance.ByteLimit},
 		{name: "integration-pages", bytes: integrationPageMaintenanceBytes},
 		{name: "onboarding-pages", bytes: integrationPageMaintenanceBytes},
-		{name: "health-pages", bytes: hubmaintenance.ByteLimit},
+		{name: "health-pages", bytes: healthsignals.MaintenanceBytes},
 		{name: "runner-lifecycle", bytes: 1 << 20},
 		{name: "project-pages", bytes: hubmaintenance.ByteLimit},
 		{name: "usage", bytes: hubmaintenance.ByteLimit},
@@ -1116,6 +1142,9 @@ func (s *Service) stopGitHubWebhookMaintenance() error {
 
 func (s *Service) health(c echo.Context) error {
 	response, status := s.readInstanceHealth(c.Request().Context())
+	if status == http.StatusServiceUnavailable {
+		c.Response().Header().Set("Retry-After", "1")
+	}
 	return c.JSON(status, response)
 }
 

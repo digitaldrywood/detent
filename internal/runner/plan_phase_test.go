@@ -277,3 +277,194 @@ func TestPlanPhaseAgentReportsApprovedPricing(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanPhasePriorAttemptEvidence(t *testing.T) {
+	head, tree := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	for _, tc := range []struct {
+		name           string
+		attempts       []tracker.NativeAttempt
+		discussion     []tracker.NativeComment
+		wantSubstrings []string
+		forbidSub      string
+	}{
+		{
+			name: "prior planning session timeout feeds deadline evidence and scoping guidance",
+			attempts: []tracker.NativeAttempt{{
+				Status: "failed",
+				NativeRunData: tracker.NativeRunData{
+					AttemptID: "att-timeout-1",
+					Outcome:   "failed",
+					Identity:  &tracker.NativeExecutionIdentity{Role: RolePlan},
+					TerminalFailure: &tracker.NativeTerminalFailure{
+						Stage:      "provider_session",
+						ErrorClass: FinalStateSessionDurationExceeded,
+						Error:      "worker cancellation: deadline_exceeded (source: runner.agent_backend)",
+					},
+				},
+			}},
+			wantSubstrings: []string{
+				"att-timeout-1",
+				"deadline_exceeded",
+				"previous planning attempt timed out",
+				"Bound repository inspection",
+			},
+		},
+		{
+			name: "prior implementation timeout does not add planning-timeout guidance",
+			attempts: []tracker.NativeAttempt{{
+				Status: "failed",
+				NativeRunData: tracker.NativeRunData{
+					AttemptID: "att-impl-timeout-1",
+					Outcome:   "failed",
+					Identity:  &tracker.NativeExecutionIdentity{Role: RoleCode},
+					TerminalFailure: &tracker.NativeTerminalFailure{
+						Stage:      "provider_session",
+						ErrorClass: FinalStateSessionDurationExceeded,
+						Error:      "worker cancellation: deadline_exceeded (source: runner.agent_backend)",
+					},
+				},
+			}},
+			wantSubstrings: []string{"att-impl-timeout-1", "deadline_exceeded"},
+			forbidSub:      "previous planning attempt timed out",
+		},
+		{
+			name: "prior non-timeout failure surfaces history without timeout guidance",
+			attempts: []tracker.NativeAttempt{{
+				Status: "failed",
+				NativeRunData: tracker.NativeRunData{
+					AttemptID: "att-err-1",
+					Outcome:   "failed",
+					TerminalFailure: &tracker.NativeTerminalFailure{
+						Stage:      "plan",
+						ErrorClass: "plan",
+						Error:      "planner did not produce an implementation plan",
+					},
+				},
+			}},
+			discussion:     []tracker.NativeComment{{Actor: tracker.Actor{Kind: "human", PrincipalID: "user_1"}, Body: "Focus only on internal/runner."}},
+			wantSubstrings: []string{"att-err-1", "planner did not produce an implementation plan", "Focus only on internal/runner."},
+			forbidSub:      "previous planning attempt timed out",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := &runnerRun{
+				req: RunRequest{
+					Execution: &testExecution{recovery: tracker.NativeRecovery{
+						Attempts:   tc.attempts,
+						Discussion: tc.discussion,
+					}},
+				},
+				runWorkspace: &publishedChangePlanWorkspace{
+					fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}},
+					head:                 head,
+					tree:                 tree,
+				},
+			}
+			prior := run.planPriorAttempt(t.Context())
+			for _, want := range tc.wantSubstrings {
+				if !strings.Contains(prior.Reason, want) {
+					t.Fatalf("planPriorAttempt().Reason missing %q:\n%s", want, prior.Reason)
+				}
+			}
+			if tc.forbidSub != "" && strings.Contains(prior.Reason, tc.forbidSub) {
+				t.Fatalf("planPriorAttempt().Reason unexpectedly contained %q:\n%s", tc.forbidSub, prior.Reason)
+			}
+		})
+	}
+}
+
+func TestPlanPhaseAgentRepairsOversizedOutput(t *testing.T) {
+	oversized := strings.Repeat("a", (24<<10)+128)
+	concise := "## Plan\n- Update internal/runner/plan_phase.go\n"
+
+	for _, tc := range []struct {
+		name           string
+		emitThreadID   string
+		succeedOnCall  int
+		wantCalls      int
+		wantResumeID   string
+		wantOutput     string
+		wantErr        error
+		wantPromptText string
+	}{
+		{
+			name:           "resumes active session and succeeds with concise plan",
+			emitThreadID:   "thread-plan-1",
+			succeedOnCall:  2,
+			wantCalls:      2,
+			wantResumeID:   "thread-plan-1",
+			wantOutput:     strings.TrimSpace(concise),
+			wantPromptText: "24 KiB",
+		},
+		{
+			name:           "retries without resume handle and succeeds with concise plan",
+			succeedOnCall:  2,
+			wantCalls:      2,
+			wantOutput:     strings.TrimSpace(concise),
+			wantPromptText: "Draft the plan.",
+		},
+		{
+			name:          "fails closed after bounded retries when output stays oversized",
+			emitThreadID:  "thread-plan-2",
+			succeedOnCall: 0,
+			wantCalls:     3,
+			wantResumeID:  "thread-plan-2",
+			wantErr:       ErrGeneratedTextLimitExceeded,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			var requests []AgentTurnRequest
+			backend := &sessionLimitsBackend{duringTurn: func(req AgentTurnRequest, emit AgentUpdateHandler) error {
+				requests = append(requests, req)
+				if tc.emitThreadID != "" {
+					if err := emit(AgentUpdate{Type: AgentUpdateTurnStarted, ThreadID: tc.emitThreadID}); err != nil {
+						return err
+					}
+				}
+				if tc.succeedOnCall > 0 && len(requests) >= tc.succeedOnCall {
+					return emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: concise})
+				}
+				return emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: oversized})
+			}}
+			workflow := config.Workflow{Config: config.Config{Agent: config.Agent{MaxTurns: 10}}}
+			r, err := NewRunner(Dependencies{
+				ProcessSource: emptyProcessSource,
+				Workflow:      workflow,
+				Workspace:     &fakeWorkspaceBackend{info: workspace.Info{Path: dir}},
+				AgentBackend:  backend,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			execution := &planLimitsExecution{}
+			_, runtime, _, _ := r.runtimeSnapshot()
+			generate, _, err := r.planPhaseAgent(t.Context(), RunRequest{Execution: execution}, workflow, runtime, workspace.Info{Path: dir}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := generate(t.Context(), "Draft the plan.")
+			if len(requests) != tc.wantCalls {
+				t.Fatalf("turn calls = %d, want %d", len(requests), tc.wantCalls)
+			}
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("generate() error = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("generate() error = %v", err)
+			}
+			if got != tc.wantOutput {
+				t.Fatalf("generate() = %q, want %q", got, tc.wantOutput)
+			}
+			if requests[1].Resume.ThreadID != tc.wantResumeID {
+				t.Fatalf("repair turn Resume.ThreadID = %q, want %q", requests[1].Resume.ThreadID, tc.wantResumeID)
+			}
+			if !strings.Contains(requests[1].Prompt, tc.wantPromptText) {
+				t.Fatalf("repair turn Prompt missing %q:\n%s", tc.wantPromptText, requests[1].Prompt)
+			}
+		})
+	}
+}

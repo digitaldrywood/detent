@@ -5292,6 +5292,25 @@ type RunnerConfigurationSnapshot struct {
 	UpdatedAt            time.Time
 }
 
+type RunnerConnectivitySummary struct {
+	OrganizationID          tracker.OrganizationID
+	RunnerID                string
+	RecentFailureCount      int32
+	LongestStallMs          int64
+	LastClassification      string
+	LastFailurePhase        string
+	LastFailureAt           *time.Time
+	LastRequestID           string
+	PhaseDnsCount           int32
+	PhaseConnectCount       int32
+	PhaseTlsCount           int32
+	PhaseWriteRequestCount  int32
+	PhaseWaitFirstByteCount int32
+	PhaseReadBodyCount      int32
+	PhaseUnknownCount       int32
+	ReportedAt              time.Time
+}
+
 type RunnerEnrollment struct {
 	OrganizationID tracker.OrganizationID
 	ID             string
