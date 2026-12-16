@@ -823,8 +823,9 @@ func testTryRestoredSourceFinalizationProjectGate(t *testing.T) {
 		agent := &roundVerdictTestAgent{response: `{"action":"blocked","reason":"repeated gofmt failure"}`}
 		ws := restoredGateTestWorkspace{
 			retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{}},
-			head:                 headSHA,
-			tree:                 treeSHA,
+			head:                       headSHA,
+			tree:                       treeSHA,
+			finalizationErr:            fmt.Errorf("%w: %s", checkpoint.ErrUnsafe, gateOut),
 			receipt: gate.CommandResult{
 				Command:  "make check-landing",
 				ExitCode: 2,
@@ -946,8 +947,7 @@ func testProjectGateUnchangedTreeContinuesRepair(t *testing.T) {
 					recoveryStates: []workspace.RecoveryState{{HeadSHA: headSHA}},
 				},
 			},
-			validationExit:   2,
-			validationOutput: gateOut,
+			finalizationErr: fmt.Errorf("%w: %s", checkpoint.ErrUnsafe, gateOut),
 		},
 		head: headSHA,
 		tree: treeSHA,

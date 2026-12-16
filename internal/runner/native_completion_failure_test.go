@@ -1810,7 +1810,18 @@ func (e *reusedStepActivityExecution) RecordStep(context.Context, tracker.Native
 func TestRestoredSourceFinalizationReportsFinalizingDuringCommitAndGate(t *testing.T) {
 	t.Parallel()
 	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
 	now := t0
+	readNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advanceNow := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
 	headSHA := strings.Repeat("c", 40)
 
 	recovery := tracker.NativeRecovery{
@@ -1871,14 +1882,14 @@ func TestRestoredSourceFinalizationReportsFinalizingDuringCommitAndGate(t *testi
 				phaseDuringFinalizeCommit = execution.waitForObservation(t, func(obs tracker.NativeRuntimeObservation) bool {
 					return obs.Phase == "finalizing"
 				})
-				now = now.Add(2 * time.Minute)
+				advanceNow(2 * time.Minute)
 			},
 			onValidation: func() {
 				if phaseDuringFinalizeGate.Phase == "" {
 					phaseDuringFinalizeGate = execution.waitForObservation(t, func(obs tracker.NativeRuntimeObservation) bool {
 						return obs.Phase == "finalizing" && obs.HeartbeatAt.Equal(t0.Add(6*time.Minute))
 					})
-					now = now.Add(2 * time.Minute)
+					advanceNow(2 * time.Minute)
 				}
 			},
 		},
@@ -1887,10 +1898,12 @@ func TestRestoredSourceFinalizationReportsFinalizingDuringCommitAndGate(t *testi
 	backend := &postImplActivityBackend{
 		onTurn: func(turn int, emit func(AgentUpdate) error) error {
 			if execution.lastObservation().Phase == "implementation" {
+				nowMu.Lock()
 				unexpectedImplTurn = true
+				nowMu.Unlock()
 				return errors.New("unexpected implementation turn when restoring recorded source")
 			}
-			now = now.Add(2 * time.Minute)
+			advanceNow(2 * time.Minute)
 			if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: `{"verdict":"pass","score":1.0,"summary":"Passed","criteria_evidence":[]}`}); err != nil {
 				return err
 			}
@@ -1900,7 +1913,7 @@ func TestRestoredSourceFinalizationReportsFinalizingDuringCommitAndGate(t *testi
 
 	r, err := NewRunner(Dependencies{
 		ProcessSource: emptyProcessSource,
-		Now:           func() time.Time { return now },
+		Now:           readNow,
 		Store:         &fakeSessionStore{sessionID: 1},
 		Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{
 			Run:             "true",
@@ -1940,7 +1953,18 @@ func TestRestoredSourceFinalizationReportsFinalizingDuringCommitAndGate(t *testi
 
 	t.Run("restored_review_without_reusable_validation_step", func(t *testing.T) {
 		t.Parallel()
+		var reviewNowMu sync.Mutex
 		reviewNow := t0
+		readReviewNow := func() time.Time {
+			reviewNowMu.Lock()
+			defer reviewNowMu.Unlock()
+			return reviewNow
+		}
+		advanceReviewNow := func(d time.Duration) {
+			reviewNowMu.Lock()
+			reviewNow = reviewNow.Add(d)
+			reviewNowMu.Unlock()
+		}
 		version := tracker.ChangeVersion{
 			ID:       "version_1",
 			ChangeID: "chg_1",
@@ -2035,7 +2059,7 @@ func TestRestoredSourceFinalizationReportsFinalizingDuringCommitAndGate(t *testi
 						reviewGateObs = reviewExec.waitForObservation(t, func(obs tracker.NativeRuntimeObservation) bool {
 							return obs.Phase == "finalizing"
 						})
-						reviewNow = reviewNow.Add(2 * time.Minute)
+						advanceReviewNow(2 * time.Minute)
 					}
 				},
 			},
@@ -2044,10 +2068,12 @@ func TestRestoredSourceFinalizationReportsFinalizingDuringCommitAndGate(t *testi
 		reviewBackend := &postImplActivityBackend{
 			onTurn: func(_ int, emit func(AgentUpdate) error) error {
 				if reviewExec.lastObservation().Phase == "implementation" {
+					reviewNowMu.Lock()
 					unexpectedImpl = true
+					reviewNowMu.Unlock()
 					return errors.New("unexpected implementation turn during restored review")
 				}
-				reviewNow = reviewNow.Add(2 * time.Minute)
+				advanceReviewNow(2 * time.Minute)
 				if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: `{"verdict":"pass","score":1.0,"summary":"Passed","criteria_evidence":[]}`}); err != nil {
 					return err
 				}
@@ -2057,7 +2083,7 @@ func TestRestoredSourceFinalizationReportsFinalizingDuringCommitAndGate(t *testi
 
 		reviewRunner, err := NewRunner(Dependencies{
 			ProcessSource: emptyProcessSource,
-			Now:           func() time.Time { return reviewNow },
+			Now:           readReviewNow,
 			Store:         &fakeSessionStore{sessionID: 1},
 			Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{
 				Run:             "true",

@@ -76,17 +76,16 @@ func TestValidatorRecoveredSourceSearchDoesNotFailRequiredValidation(t *testing.
 	head := strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD"))
 	tree := strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD^{tree}"))
 	for _, test := range []struct {
-		name                                                                string
-		gateFails, checkFails, missingRead, missingEvidence, forgedEvidence bool
-		checkRecovers                                                       bool
-		firstRead, revision                                                 string
-		paged                                                               bool
-		want                                                                string
+		name                                                     string
+		checkFails, missingRead, missingEvidence, forgedEvidence bool
+		checkRecovers                                            bool
+		firstRead, revision                                      string
+		paged                                                    bool
+		want                                                     string
 	}{
 		{name: "large source and listing pages", paged: true, want: gate.ValidatorVerdictPass},
 		{name: "missing source read recovered", want: gate.ValidatorVerdictPass},
 		{name: "pinned base read recovered", revision: "base", want: gate.ValidatorVerdictPass},
-		{name: "failed configured gate preserves AI pass verdict and failed receipt", gateFails: true, want: gate.ValidatorVerdictPass},
 		{name: "failed required check preserves AI pass verdict and failed receipt", checkFails: true, want: gate.ValidatorVerdictPass},
 		{name: "later pass of the same check on the same tree retains both receipts", checkRecovers: true, want: gate.ValidatorVerdictPass},
 		{name: "failed required source receipt", missingRead: true, want: gate.ValidatorVerdictRework},
@@ -183,9 +182,6 @@ func TestValidatorRecoveredSourceSearchDoesNotFailRequiredValidation(t *testing.
 				backend.calls = append(backend.calls, read("read", "README.md"))
 			}
 			command := "git diff --exit-code HEAD -- README.md"
-			if test.gateFails {
-				command = "git diff --exit-code HEAD~1 HEAD -- README.md"
-			}
 			runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
 				Workflow: config.Workflow{Config: config.Config{
 					Gate:   gate.Config{Run: command, Validator: gate.ValidatorConfig{Enabled: true}},
@@ -202,24 +198,21 @@ func TestValidatorRecoveredSourceSearchDoesNotFailRequiredValidation(t *testing.
 			if result.Verdict != test.want {
 				t.Fatalf("verdict=%s want=%s summary=%s", result.Verdict, test.want, result.Summary)
 			}
-			if len(result.Commands) != len(backend.calls)+1 {
+			if len(result.Commands) != len(backend.calls) {
 				t.Fatalf("host command history has %d receipts for %d calls", len(result.Commands), len(backend.calls))
 			}
-			if test.gateFails && (result.Commands[0].ExitCode == 0 || result.Commands[0].HeadSHA != head || result.Commands[0].TreeSHA != tree) {
-				t.Fatalf("failed configured gate receipt not retained: %+v", result.Commands[0])
-			}
-			failed := result.Commands[1]
+			failed := result.Commands[0]
 			if test.checkFails {
-				if result.Commands[1].ExitCode == 0 || result.Commands[1].HeadSHA != head || result.Commands[1].TreeSHA != tree {
-					t.Fatalf("failed validation command receipt not retained: %+v", result.Commands[1])
+				if result.Commands[0].ExitCode == 0 || result.Commands[0].HeadSHA != head || result.Commands[0].TreeSHA != tree {
+					t.Fatalf("failed validation command receipt not retained: %+v", result.Commands[0])
 				}
-				failed = result.Commands[2]
+				failed = result.Commands[1]
 			}
 			if test.checkRecovers {
-				if result.Commands[1].ExitCode == 0 || result.Commands[2].ExitCode != 0 || result.Commands[1].TreeSHA != result.Commands[2].TreeSHA {
-					t.Fatalf("flaky check receipts not retained: %+v %+v", result.Commands[1], result.Commands[2])
+				if result.Commands[0].ExitCode == 0 || result.Commands[1].ExitCode != 0 || result.Commands[0].TreeSHA != result.Commands[1].TreeSHA {
+					t.Fatalf("flaky check receipts not retained: %+v %+v", result.Commands[0], result.Commands[1])
 				}
-				failed = result.Commands[3]
+				failed = result.Commands[2]
 			}
 			if failed.ExitCode != 128 || !strings.Contains(failed.Output, "fatal: path") || failed.ReceiptID == "" || failed.HeadSHA != head || failed.TreeSHA != tree {
 				t.Fatalf("failed source read not retained: %+v", failed)

@@ -1393,7 +1393,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 	}
 	if finalizationErr != nil && cancellation == nil && ctx.Err() == nil &&
 		isSourceFixableFinalizationError(finalizationErr) &&
-		req.reviewSource != nil && !agentResumeEmpty(resume) {
+		req.reviewSource != nil && (!agentResumeEmpty(resume) || issue.PhaseSource != nil && req.retainedReview != nil) {
 		return false, &sourceRepair{err: finalizationErr, output: finalizationErr.Error()}
 	}
 	if completionErr != nil || checkpoint.WorktreeState != "clean" || req.retainCheckpoint || ctx.Err() != nil {
