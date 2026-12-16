@@ -37,6 +37,11 @@ func CreateBillingCreditAccount(ctx context.Context, tx pgcore.Transaction, row 
 	return pgcore.MapError(ctx, tx.Queries.CreateBillingCreditAccount(ctx, pgquery.CreateBillingCreditAccountParams(row)))
 }
 
+func NextBillingCreditPurchaseSeq(ctx context.Context, tx pgcore.Transaction, mode string) (billingstore.CreditAccount, error) {
+	row, err := tx.Queries.NextBillingCreditPurchaseSeq(ctx, pgquery.NextBillingCreditPurchaseSeqParams{OrganizationID: tx.Organization, Mode: mode})
+	return billingstore.CreditAccount(row), pgcore.MapError(ctx, err)
+}
+
 func SetBillingCreditFunding(ctx context.Context, tx pgcore.Transaction, row billingstore.CreditAccount) error {
 	if err := tx.CheckOrganization(row.OrganizationID); err != nil {
 		return err

@@ -171,6 +171,7 @@ type CreditAccount struct {
 	Failure        string
 	DebitedMicros  int64
 	ReversedMicros int64
+	PurchaseSeq    int64
 }
 
 type CreditPeriod struct {
@@ -194,7 +195,7 @@ type CreditPurchase struct {
 	PaymentID              string
 	Session                billing.Session
 	CreatedAt              time.Time
-	CreditTransactionID    *int64
+	PurchaseSeq            *int64
 	BalanceAfterMicros     *int64
 	DebitedAtCreditMicros  *int64
 	ReversedAtCreditMicros *int64
@@ -379,6 +380,7 @@ type Writer interface {
 	CreateBillingAudit(context.Context, Audit) error
 	CreateRetiredBillingAccount(context.Context, RetiredAccount) error
 	CreateBillingCreditAccount(context.Context, CreditAccount) error
+	NextBillingCreditPurchaseSeq(context.Context, string) (CreditAccount, error)
 	SetBillingCreditFunding(context.Context, CreditAccount) error
 	CreateBillingCreditPurchase(context.Context, CreditPurchase) error
 	SetBillingCreditPurchaseSession(context.Context, string, billing.Session) (billing.Session, error)

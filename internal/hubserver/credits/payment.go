@@ -49,15 +49,11 @@ func (s *Service) ApplyPayment(ctx context.Context, writer billingstore.Writer, 
 			if _, err := writer.PostBillingCredit(ctx, billingstore.CreditTransaction{OrganizationID: s.deps.Organization, Mode: purchase.Mode, Source: "purchase:" + purchase.Key, AmountMicros: purchase.USDCents * 10000, Kind: kind, RecordedAt: s.deps.PaymentNow().UTC()}); err != nil {
 				return err
 			}
-			creditTx, err := writer.BillingCreditTransactionBySource(ctx, purchase.Mode, "purchase:"+purchase.Key)
+			account, err = writer.NextBillingCreditPurchaseSeq(ctx, purchase.Mode)
 			if err != nil {
 				return err
 			}
-			account, err = writer.BillingCreditAccount(ctx, purchase.Mode)
-			if err != nil {
-				return err
-			}
-			if err := writer.MarkBillingCreditPurchasePaid(ctx, purchase.Key, payment.ID, creditTx.ID, account.BalanceMicros, account.DebitedMicros, account.ReversedMicros); err != nil {
+			if err := writer.MarkBillingCreditPurchasePaid(ctx, purchase.Key, payment.ID, account.PurchaseSeq, account.BalanceMicros, account.DebitedMicros, account.ReversedMicros); err != nil {
 				return err
 			}
 			if payment.PaymentMethod != "" {
@@ -68,11 +64,11 @@ func (s *Service) ApplyPayment(ctx context.Context, writer billingstore.Writer, 
 			}
 			purchase.State = "paid"
 			purchase.PaymentID = payment.ID
-			creditTxID := creditTx.ID
+			purchaseSeq := account.PurchaseSeq
 			balanceAfter := account.BalanceMicros
 			debitedAtCredit := account.DebitedMicros
 			reversedAtCredit := account.ReversedMicros
-			purchase.CreditTransactionID = &creditTxID
+			purchase.PurchaseSeq = &purchaseSeq
 			purchase.BalanceAfterMicros = &balanceAfter
 			purchase.DebitedAtCreditMicros = &debitedAtCredit
 			purchase.ReversedAtCreditMicros = &reversedAtCredit
@@ -109,23 +105,7 @@ func (s *Service) ApplyPayment(ctx context.Context, writer billingstore.Writer, 
 	balance := account.BalanceMicros
 	purchaseMicros := purchase.USDCents * 10000
 	var packUnspent int64
-	if purchase.CreditTransactionID != nil &&
-		purchase.BalanceAfterMicros != nil &&
-		purchase.DebitedAtCreditMicros != nil &&
-		purchase.ReversedAtCreditMicros != nil &&
-		*purchase.BalanceAfterMicros > 0 {
-		earlierReversed, err := writer.BillingCreditEarlierReversedMicros(ctx, purchase.Mode, *purchase.CreditTransactionID)
-		if err != nil {
-			return err
-		}
-		spentSincePurchase := max(int64(0), account.DebitedMicros-*purchase.DebitedAtCreditMicros)
-		earlierReversedSincePurchase := max(int64(0), earlierReversed-*purchase.ReversedAtCreditMicros)
-		remainingUpToPurchase := max(int64(0), *purchase.BalanceAfterMicros-spentSincePurchase)
-		remainingUpToPurchase = max(int64(0), remainingUpToPurchase-earlierReversedSincePurchase)
-		remainingUpToPurchase = max(int64(0), remainingUpToPurchase-purchase.ReversedMicros)
-		initialUnspent := min(purchaseMicros, *purchase.BalanceAfterMicros)
-		packUnspent = min(max(int64(0), initialUnspent-purchase.ReversedMicros), remainingUpToPurchase)
-	}
+	packUnspentComputed := false
 	for _, refund := range payment.Refunds {
 		source := "refund:" + purchase.Key + ":" + refund.ID
 		refundMicros := refund.USDCents * 10000
@@ -138,6 +118,26 @@ func (s *Service) ApplyPayment(ctx context.Context, writer billingstore.Writer, 
 		}
 		if !errors.Is(err, corestore.ErrNotFound) {
 			return err
+		}
+		if !packUnspentComputed {
+			packUnspentComputed = true
+			if purchase.PurchaseSeq != nil &&
+				purchase.BalanceAfterMicros != nil &&
+				purchase.DebitedAtCreditMicros != nil &&
+				purchase.ReversedAtCreditMicros != nil &&
+				*purchase.BalanceAfterMicros > 0 {
+				earlierReversed, err := writer.BillingCreditEarlierReversedMicros(ctx, purchase.Mode, *purchase.PurchaseSeq)
+				if err != nil {
+					return err
+				}
+				spentSincePurchase := max(int64(0), account.DebitedMicros-*purchase.DebitedAtCreditMicros)
+				earlierReversedSincePurchase := max(int64(0), earlierReversed-*purchase.ReversedAtCreditMicros)
+				remainingUpToPurchase := max(int64(0), *purchase.BalanceAfterMicros-spentSincePurchase)
+				remainingUpToPurchase = max(int64(0), remainingUpToPurchase-earlierReversedSincePurchase)
+				remainingUpToPurchase = max(int64(0), remainingUpToPurchase-purchase.ReversedMicros)
+				initialUnspent := min(purchaseMicros, *purchase.BalanceAfterMicros)
+				packUnspent = min(max(int64(0), initialUnspent-purchase.ReversedMicros), remainingUpToPurchase)
+			}
 		}
 		reversal := min(refundMicros, min(packUnspent, max(int64(0), balance)))
 		posted, err := writer.PostBillingCredit(ctx, billingstore.CreditTransaction{

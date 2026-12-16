@@ -38,6 +38,7 @@ type AiCreditAccount struct {
 	Failure        string
 	DebitedMicros  int64
 	ReversedMicros int64
+	PurchaseSeq    int64
 }
 
 type AiCreditPack struct {
@@ -70,7 +71,7 @@ type AiCreditPurchase struct {
 	SessionUrl             string
 	SessionExpiresAt       *time.Time
 	CreatedAt              time.Time
-	CreditTransactionID    pgtype.Int8
+	PurchaseSeq            pgtype.Int8
 	BalanceAfterMicros     pgtype.Int8
 	DebitedAtCreditMicros  pgtype.Int8
 	ReversedAtCreditMicros pgtype.Int8
@@ -91,6 +92,13 @@ type AiCreditReasonReference struct {
 	FormatVersion   int32
 	Kind            string
 	Retention       string
+}
+
+type AiCreditReversalNode struct {
+	OrganizationID tracker.OrganizationID
+	Mode           string
+	NodeIndex      int64
+	ReversedMicros int64
 }
 
 type AiCreditTransaction struct {

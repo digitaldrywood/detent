@@ -841,6 +841,142 @@ func TestAICreditRefundConcurrentSerialization(t *testing.T) {
 			t.Fatalf("AddBillingCreditPurchaseReversed called %d times, want 0 when PostBillingCredit returns posted=false", wrapped.reversedCalls)
 		}
 	})
+
+	t.Run("replay skips earlier reversed lookup", func(t *testing.T) {
+		svc, _ := fundingTenantFixture(t, repository)
+		if err := svc.write(t.Context(), func(w tenantstore.Writer) error {
+			for i := 1; i <= 2; i++ {
+				key := fmt.Sprintf("pack_replay_%d", i)
+				if err := w.CreateBillingCreditPurchase(t.Context(), billingstore.CreditPurchase{
+					OrganizationID: svc.deps.Organization, Key: key, Mode: billing.ModeTest,
+					PriceID: "price_credit", USDCents: 500, State: "pending", CreatedAt: svc.deps.Now().UTC(),
+				}); err != nil {
+					return err
+				}
+				if err := svc.ApplyPayment(t.Context(), w, billing.CreditPayment{
+					Key: key, ID: fmt.Sprintf("pi_replay_%d", i), PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+				}); err != nil {
+					return err
+				}
+			}
+			return svc.ApplyPayment(t.Context(), w, billing.CreditPayment{
+				Key: "pack_replay_2", ID: "pi_replay_2", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+				Refunds: []billing.CreditRefund{{ID: "re_replay_2", USDCents: 200}},
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var wrapped *countingEarlierReversedWriter
+		if err := svc.write(t.Context(), func(w tenantstore.Writer) error {
+			wrapped = &countingEarlierReversedWriter{Writer: w}
+			return svc.ApplyPayment(t.Context(), wrapped, billing.CreditPayment{
+				Key: "pack_replay_2", ID: "pi_replay_2", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+				Refunds: []billing.CreditRefund{{ID: "re_replay_2", USDCents: 200}},
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if wrapped.earlierCalls != 0 {
+			t.Fatalf("BillingCreditEarlierReversedMicros called %d times on duplicate replay, want 0", wrapped.earlierCalls)
+		}
+	})
+
+	t.Run("bounded reversal tree across multiple non-contiguous packs", func(t *testing.T) {
+		orgA, _ := fundingTenantFixture(t, repository)
+		orgB, _ := fundingTenantFixture(t, repository)
+		seedPaid := func(svc *Service, idx int) {
+			t.Helper()
+			key := fmt.Sprintf("pack_tree_%d", idx)
+			if err := svc.write(t.Context(), func(w tenantstore.Writer) error {
+				if err := w.CreateBillingCreditPurchase(t.Context(), billingstore.CreditPurchase{
+					OrganizationID: svc.deps.Organization, Key: key, Mode: billing.ModeTest,
+					PriceID: "price_credit", USDCents: 500, State: "pending", CreatedAt: svc.deps.Now().UTC(),
+				}); err != nil {
+					return err
+				}
+				return svc.ApplyPayment(t.Context(), w, billing.CreditPayment{
+					Key: key, ID: fmt.Sprintf("pi_tree_%d", idx), PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+				})
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := 1; i <= 8; i++ {
+			seedPaid(orgA, i)
+		}
+		for i := 1; i <= 2; i++ {
+			seedPaid(orgB, i)
+		}
+		applyRefund := func(svc *Service, idx int, refundID string, cents int64) {
+			t.Helper()
+			if err := svc.write(t.Context(), func(w tenantstore.Writer) error {
+				return svc.ApplyPayment(t.Context(), w, billing.CreditPayment{
+					Key: fmt.Sprintf("pack_tree_%d", idx), ID: fmt.Sprintf("pi_tree_%d", idx), PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+					Refunds: []billing.CreditRefund{{ID: refundID, USDCents: cents}},
+				})
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		applyRefund(orgA, 1, "re_tree_1", 200)
+		applyRefund(orgA, 3, "re_tree_3", 500)
+		applyRefund(orgA, 4, "re_tree_4", 100)
+		applyRefund(orgA, 7, "re_tree_7", 500)
+		if err := orgA.write(t.Context(), func(w tenantstore.Writer) error {
+			_, err := w.PostBillingCredit(t.Context(), billingstore.CreditTransaction{
+				OrganizationID: orgA.deps.Organization, Mode: billing.ModeTest,
+				Source: "usage:tree_spend", AmountMicros: -19000000, Kind: "usage", RecordedAt: orgA.deps.Now().UTC(),
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		seedPaid(orgA, 9)
+		applyRefund(orgA, 6, "re_tree_6", 500)
+
+		if err := repository.ReadTenant(t.Context(), orgA.deps.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+			account, err := r.BillingCreditAccount(t.Context(), billing.ModeTest)
+			if err != nil {
+				return err
+			}
+			if account.BalanceMicros != 10000000 || account.PurchaseSeq != 9 {
+				t.Fatalf("orgA account=%+v want balance=10000000 purchase_seq=9", account)
+			}
+			purchase6, err := r.BillingCreditPurchase(t.Context(), "pack_tree_6")
+			if err != nil {
+				return err
+			}
+			if purchase6.ReversedMicros != 3000000 {
+				t.Fatalf("orgA pack_tree_6 reversed_micros=%d want 3000000", purchase6.ReversedMicros)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := repository.ReadTenant(t.Context(), orgB.deps.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+			account, err := r.BillingCreditAccount(t.Context(), billing.ModeTest)
+			if err != nil {
+				return err
+			}
+			if account.BalanceMicros != 10000000 || account.PurchaseSeq != 2 {
+				t.Fatalf("orgB account=%+v want balance=10000000 purchase_seq=2", account)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+type countingEarlierReversedWriter struct {
+	billingstore.Writer
+	earlierCalls int
+}
+
+func (w *countingEarlierReversedWriter) BillingCreditEarlierReversedMicros(ctx context.Context, mode string, purchaseSeq int64) (int64, error) {
+	w.earlierCalls++
+	return w.Writer.BillingCreditEarlierReversedMicros(ctx, mode, purchaseSeq)
 }
 
 type creditProvider struct {

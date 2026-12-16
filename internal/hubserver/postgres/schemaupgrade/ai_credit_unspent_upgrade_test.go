@@ -130,14 +130,14 @@ func TestAICreditPackUnspentUpgradeBackfillPreservesReplenishedBalances(t *testi
 		if err != nil {
 			return err
 		}
-		if acct.BalanceMicros != 5000000 || acct.DebitedMicros != 5000000 || acct.ReversedMicros != 0 {
-			t.Fatalf("org_first account=%+v want balance=5000000 debited=5000000 reversed=0", acct)
+		if acct.BalanceMicros != 5000000 || acct.DebitedMicros != 5000000 || acct.ReversedMicros != 0 || acct.PurchaseSeq != 2 {
+			t.Fatalf("org_first account=%+v want balance=5000000 debited=5000000 reversed=0 purchase_seq=2", acct)
 		}
 		purchaseA, err := r.BillingCreditPurchase(t.Context(), "pack_a")
 		if err != nil {
 			return err
 		}
-		if purchaseA.CreditTransactionID == nil || purchaseA.BalanceAfterMicros == nil || *purchaseA.BalanceAfterMicros != 5000000 || purchaseA.DebitedAtCreditMicros == nil || *purchaseA.DebitedAtCreditMicros != 0 {
+		if purchaseA.PurchaseSeq == nil || *purchaseA.PurchaseSeq != 1 || purchaseA.BalanceAfterMicros == nil || *purchaseA.BalanceAfterMicros != 5000000 || purchaseA.DebitedAtCreditMicros == nil || *purchaseA.DebitedAtCreditMicros != 0 {
 			t.Fatalf("org_first pack_a watermarks=%+v", purchaseA)
 		}
 		return nil
@@ -175,8 +175,8 @@ func TestAICreditPackUnspentUpgradeBackfillPreservesReplenishedBalances(t *testi
 		if err != nil {
 			return err
 		}
-		if acct.BalanceMicros != 5000000 || acct.DebitedMicros != 2000000 || acct.ReversedMicros != 3000000 {
-			t.Fatalf("org_second account=%+v want balance=5000000 debited=2000000 reversed=3000000", acct)
+		if acct.BalanceMicros != 5000000 || acct.DebitedMicros != 2000000 || acct.ReversedMicros != 3000000 || acct.PurchaseSeq != 2 {
+			t.Fatalf("org_second account=%+v want balance=5000000 debited=2000000 reversed=3000000 purchase_seq=2", acct)
 		}
 		return nil
 	}); err != nil {
