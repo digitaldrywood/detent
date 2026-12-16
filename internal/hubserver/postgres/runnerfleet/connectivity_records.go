@@ -13,7 +13,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 )
 
-func RunnerConnectivitySummary(ctx context.Context, tx pgcore.Transaction, runnerID string) (*runnerauth.ConnectivitySummary, error) {
+func RunnerConnectivitySummary(ctx context.Context, tx pgcore.Transaction, runnerID string) (runnerauth.ConnectivitySummary, bool, error) {
 	var summary runnerauth.ConnectivitySummary
 	var lastFailureAt pgtype.Timestamptz
 	err := tx.DB.QueryRow(ctx, `SELECT recent_failure_count,longest_stall_ms,last_classification,last_failure_phase,last_failure_at,last_request_id,phase_dns_count,phase_connect_count,phase_tls_count,phase_write_request_count,phase_wait_first_byte_count,phase_read_body_count,phase_unknown_count
@@ -33,15 +33,15 @@ func RunnerConnectivitySummary(ctx context.Context, tx pgcore.Transaction, runne
 		&summary.PhaseCounts.Unknown,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
+		return runnerauth.ConnectivitySummary{}, false, nil
 	}
 	if err != nil {
-		return nil, pgcore.MapError(ctx, err)
+		return runnerauth.ConnectivitySummary{}, false, pgcore.MapError(ctx, err)
 	}
 	if lastFailureAt.Valid {
 		summary.LastFailureAt = lastFailureAt.Time.UTC()
 	}
-	return &summary, nil
+	return summary, true, nil
 }
 
 func UpsertRunnerConnectivitySummary(ctx context.Context, tx pgcore.Transaction, runnerID string, summary runnerauth.ConnectivitySummary, reportedAt time.Time, ensureRunner func() error) error {

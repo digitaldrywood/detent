@@ -42,7 +42,7 @@ func (c *NativeClient) RefreshDependencyReasons(ctx context.Context, source trac
 	for _, id := range slices.Sorted(maps.Keys(targets)) {
 		for _, kind := range []string{"blocked", "unblocks"} {
 			backoff := dependencyReasonBaseBackoff
-			for attempt := 0; attempt < dependencyReasonMaxAttempts; attempt++ {
+			for attempt := range dependencyReasonMaxAttempts {
 				if attempt > 0 {
 					if !sleepContext(ctx, jitteredBackoff(backoff)) {
 						errs = append(errs, ctx.Err())

@@ -8,7 +8,7 @@ import (
 )
 
 type ConnectivityReader interface {
-	RunnerConnectivitySummary(context.Context, string) (*runnerauth.ConnectivitySummary, error)
+	RunnerConnectivitySummary(context.Context, string) (runnerauth.ConnectivitySummary, bool, error)
 }
 
 type ConnectivityWriter interface {

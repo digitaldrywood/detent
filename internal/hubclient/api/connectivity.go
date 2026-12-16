@@ -366,7 +366,6 @@ type connectivityTracker struct {
 	probing        bool
 	records        []connectivityRecord
 	lastClass      string
-	lastProbeError string
 }
 
 func newConnectivityTracker(now func() time.Time, baseURL *url.URL, probe ConnectivityProbeConfig, baseHTTP *http.Client) *connectivityTracker {

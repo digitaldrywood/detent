@@ -77,6 +77,7 @@ type Service struct {
 	config                     Config
 	outbox                     *outboxWorker
 	ready                      atomic.Bool
+	draining                   atomic.Bool
 	wakeSpriteRunnersAfter     func(context.Context, hubscope.NativeScope, json.RawMessage)
 	startSpriteLifecycle       func(context.Context, hubscope.NativeScope, string)
 	startSpritePoolForQueue    func(context.Context, hubscope.NativeScope)
@@ -581,7 +582,7 @@ func prepareUnixListener(ctx context.Context, path string) error {
 
 func (s *Service) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.ready.Load() && r.URL.Path != "/health" && r.URL.Path != "/internal/v1/health" {
+		if s.draining.Load() && r.URL.Path != "/health" && r.URL.Path != "/internal/v1/health" {
 			w.Header().Set("Retry-After", "1")
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -634,6 +635,7 @@ func (s *Service) DrainStreams(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	s.draining.Store(true)
 	s.ready.Store(false)
 	if s.workerCancel != nil {
 		s.workerCancel()
@@ -677,6 +679,7 @@ func (s *Service) CloseContext(ctx context.Context) error {
 		return nil
 	}
 	s.closeOnce.Do(func() {
+		s.draining.Store(true)
 		s.ready.Store(false)
 		s.notifications.closeAll()
 		if s.dashboard != nil {
