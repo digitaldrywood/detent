@@ -43,21 +43,6 @@ type landingBackend struct {
 	githubCalled       bool
 	githubRequest      bool
 	preparationRequest bool
-	headReceipt        *gate.CommandResult
-}
-
-func (b *landingBackend) Head(context.Context, workspace.Info, workspace.Issue) (string, error) {
-	if b.headReceipt == nil {
-		return "", nil
-	}
-	return b.headReceipt.HeadSHA, nil
-}
-
-func (b *landingBackend) RunReviewCommand(_ context.Context, _ workspace.Info, issue workspace.Issue, command string) (gate.CommandResult, error) {
-	if issue.PullRequestHeadSHA != b.headReceipt.HeadSHA || command != b.headReceipt.Command {
-		return gate.CommandResult{}, errors.New("validated a different head or command")
-	}
-	return *b.headReceipt, nil
 }
 
 func (b *landingBackend) Create(ctx context.Context, issue workspace.Issue) (workspace.Info, error) {
@@ -409,9 +394,6 @@ func TestLandNativeChange(t *testing.T) {
 	gateResult := gate.CommandResult{Command: "make check-land", HeadSHA: merge, TreeSHA: strings.Repeat("a", 40), DurationNS: 123456}
 	failedGate := gateResult
 	failedGate.ExitCode, failedGate.Output = 1, "lint-error-sentinel"
-	headGate := gate.CommandResult{Command: "make check", HeadSHA: head, TreeSHA: strings.Repeat("a", 40), DurationNS: 123456}
-	failedHeadGate := headGate
-	failedHeadGate.ExitCode, failedHeadGate.Output = 1, "lint-error-sentinel"
 	target := NativeLandingTarget{ChangeID: "change_1", VersionID: "version_1", HeadSHA: head, Method: "merge", Title: "Add a sign-in link", Number: 2}
 	target.ReviewDispositions = []tracker.ReviewDisposition{{HeadSHA: head, ThreadID: "T1", Disposition: "fixed", Evidence: "source.go:17 and regression passes"}}
 	githubTarget := target
@@ -439,7 +421,6 @@ func TestLandNativeChange(t *testing.T) {
 		wantMessage         string
 		gateFailure         bool
 		wantRefusalContains string
-		wantHeadStage       string
 	}{
 		{name: "lands and records", stub: landingStub{target: target}, backend: landingBackend{result: workspace.LandResult{Gate: gateResult, MergeSHA: merge, BaseRef: "main", Method: "merge", Rebased: true}},
 			wantOutput: RunOutputNativeLanded, wantRecorded: 1, wantMessage: wantMessage},
@@ -449,9 +430,6 @@ func TestLandNativeChange(t *testing.T) {
 			wantOutput: RunOutputNativeLanded, wantRecorded: 1, wantGitHub: true, wantMessage: "Land " + head + "\n\nChange Request change_1, round 0, head " + head + "."},
 		{name: "release PR retains its recorded base", stub: landingStub{target: NativeLandingTarget{ChangeID: target.ChangeID, VersionID: target.VersionID, HeadSHA: head, Method: "merge", Repository: "https://github.com/example-org/example-project", GitHubPullRequest: true, BaseRef: "release/v1.2", BaseSHA: strings.Repeat("e", 40), SourceMergeSHA: strings.Repeat("a", 40)}}, backend: landingBackend{result: workspace.LandResult{MergeSHA: merge, BaseRef: "main", Method: "merge", Rebased: true}}, wantOutput: RunOutputNativeLanded, wantRecorded: 1, wantGitHub: true},
 		{name: "quota retains reviewed identity and actual metrics", stub: landingStub{target: NativeLandingTarget{ChangeID: target.ChangeID, VersionID: target.VersionID, HeadSHA: head, Method: "merge", Repository: "https://github.com/example/repo", GitHubPullRequest: true}}, backend: landingBackend{githubRequest: true}, wantErr: "github rate limited", quota: true},
-		{name: "an unreceipted reviewed head is validated before it lands", stub: landingStub{target: target}, backend: landingBackend{headReceipt: &headGate, result: workspace.LandResult{MergeSHA: merge, BaseRef: "main", Method: "merge", Path: "clean_push"}},
-			wantOutput: RunOutputNativeLanded, wantRecorded: 1},
-		{name: "a failing unreceipted reviewed head returns its output without landing", stub: landingStub{target: target}, backend: landingBackend{headReceipt: &failedHeadGate}, wantOutput: RunOutputNativeLandingRefused, gateFailure: true, wantRefusalContains: "lint-error-sentinel", wantHeadStage: gate.StageLanding},
 		{name: "gate command failure retains output and reviewed identity", stub: landingStub{target: target}, backend: landingBackend{result: workspace.LandResult{Gate: failedGate}, err: &workspace.ValidationError{Stage: workspace.ValidationStageLanding, Result: failedGate, Output: "lint-error-sentinel", Err: errors.New("exit status 1")}}, wantOutput: RunOutputNativeLandingRefused, gateFailure: true, wantRefusalContains: "lint-error-sentinel"},
 		{name: "CI waiting retains reviewed identity without recording a merge", stub: landingStub{target: githubTarget}, backend: landingBackend{result: workspace.LandResult{CI: &tracker.NativeLandingCIReceipt{HeadSHA: head, PullRequest: 7, State: "pending", TriggerLabel: "run-full-ci", Triggered: true}}}, wantOutput: RunOutputNativeLandingRefused, wantGitHub: true},
 		{name: "a refusal is reported, not recorded", stub: landingStub{target: target}, backend: landingBackend{err: &workspace.LandRefusal{Kind: workspace.LandRefusalProtected, Reason: "the base branch main refused the push"}},
@@ -532,24 +510,18 @@ func TestLandNativeChange(t *testing.T) {
 				t.Fatalf("result = %#v", result)
 			}
 			if backend.result.Gate.Command != "" {
-				if result.NativeLanding.Gate == nil || !reflect.DeepEqual(*result.NativeLanding.Gate, backend.result.Gate) {
-					t.Fatalf("landing lost gate command evidence: %#v", result.NativeLanding)
+				wantGate := backend.result.Gate
+				if test.gateFailure {
+					wantGate.Stage = gate.StageLanding
+					wantGate = tracker.PublicGateResult(wantGate)
+				}
+				if result.NativeLanding.Gate == nil || !reflect.DeepEqual(*result.NativeLanding.Gate, wantGate) {
+					t.Fatalf("landing lost gate command evidence: got %#v, want %#v", result.NativeLanding.Gate, wantGate)
 				}
 				for _, recorded := range stub.recorded {
-					if recorded.Gate == nil || !reflect.DeepEqual(*recorded.Gate, backend.result.Gate) {
+					if recorded.Gate == nil || !reflect.DeepEqual(*recorded.Gate, wantGate) {
 						t.Fatalf("published landing lost gate: %#v", recorded)
 					}
-				}
-			}
-			if receipt := backend.headReceipt; receipt != nil {
-				wantReceipt := *receipt
-				wantReceipt.Stage = test.wantHeadStage
-				if receipt.ExitCode != 0 {
-					wantReceipt.Attribution = "unknown"
-					wantReceipt.Findings = []gate.Finding{{Attribution: "unknown", Body: "Command failed", CheckCommand: receipt.Command}}
-				}
-				if result.NativeLanding.Gate == nil || !reflect.DeepEqual(*result.NativeLanding.Gate, wantReceipt) || receipt.ExitCode == 0 && (backend.received.Validation == nil || !reflect.DeepEqual(*backend.received.Validation, *receipt)) || receipt.ExitCode != 0 && backend.received.HeadSHA != "" {
-					t.Fatalf("unreceipted head validation = landing %#v, options %#v", result.NativeLanding, backend.received)
 				}
 			}
 			if result.NativeLanding.Rebased != backend.result.Rebased {
@@ -1332,5 +1304,107 @@ func TestRetainedLandingSetupRetriesTheReviewedHead(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestLandNativeChangeValidatesRebasedHeadOnce(t *testing.T) {
+	t.Parallel()
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	runRunnerGit(t, t.TempDir(), "init", "--bare", remote)
+	source := filepath.Join(t.TempDir(), "source")
+	runRunnerGit(t, t.TempDir(), "init", "-b", "main", source)
+	runRunnerGit(t, source, "config", "user.name", "Test")
+	runRunnerGit(t, source, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(source, "base.txt"), []byte("base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runRunnerGit(t, source, "add", "base.txt")
+	runRunnerGit(t, source, "commit", "-m", "initial")
+	repository := "https://github.com/example/repo"
+	runRunnerGit(t, source, "remote", "add", "origin", remote)
+	testenv.UseGitHubFixtureRemote(t, source, remote, repository)
+	runRunnerGit(t, source, "push", "-u", "origin", "main")
+	runRunnerGit(t, remote, "symbolic-ref", "HEAD", "refs/heads/main")
+
+	backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{
+		ProcessSource: emptyProcessSource,
+		Root:          filepath.Join(t.TempDir(), "workspaces"),
+		SourceRoot:    source,
+		AutoBranch:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue := connector.Issue{ID: "PRJ-5", Identifier: "PRJ-5", State: "Merging"}
+	info, err := backend.Create(t.Context(), runworkspace.Issue("local", issue))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(info.Path, "feature.txt"), []byte("feature\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runRunnerGit(t, info.Path, "add", "feature.txt")
+	runRunnerGit(t, info.Path, "commit", "-m", "add feature")
+	head := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "HEAD"))
+
+	if err := os.WriteFile(filepath.Join(source, "moved.txt"), []byte("moved\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runRunnerGit(t, source, "add", "moved.txt")
+	runRunnerGit(t, source, "commit", "-m", "advance base")
+	runRunnerGit(t, source, "push", "origin", "main")
+
+	trace := filepath.Join(t.TempDir(), "gate-runs.log")
+	gateCmd := fmt.Sprintf("printf 'run\\n' >> %q && test -f feature.txt && test -f moved.txt", trace)
+	stub := &landingStub{
+		target: NativeLandingTarget{
+			ChangeID:              "change_5",
+			VersionID:             "version_5",
+			HeadSHA:               head,
+			BaseRef:               "main",
+			Repository:            repository,
+			PublicationRepository: remote,
+			Method:                "rebase",
+			Title:                 "Rebased unreceipted head",
+			Number:                1,
+		},
+	}
+	r, err := NewRunner(Dependencies{
+		ProjectID:     "local",
+		ProcessSource: emptyProcessSource,
+		Workspace:     backend,
+		AgentBackend:  &fakeCodexClient{},
+		Workflow: config.Workflow{
+			Config: config.Config{
+				Gate: gate.Config{Run: gateCmd},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.sleepInhibitor = nil
+
+	result, err := r.Run(t.Context(), RunRequest{
+		ProjectID: "local",
+		Issue:     issue,
+		Mode:      RunModeMerge,
+		Execution: &landingRunExecution{landingStub: *stub},
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if result.Output != RunOutputNativeLanded || result.NativeLanding == nil || !result.NativeLanding.Landed || result.NativeLanding.Gate == nil {
+		t.Fatalf("result = %+v, landing = %+v, want landed with gate receipt", result, result.NativeLanding)
+	}
+	if result.NativeLanding.Gate.HeadSHA != result.NativeLanding.MergeSHA {
+		t.Fatalf("gate HeadSHA = %s, want rebased MergeSHA %s", result.NativeLanding.Gate.HeadSHA, result.NativeLanding.MergeSHA)
+	}
+	data, err := os.ReadFile(trace)
+	if err != nil {
+		t.Fatalf("read gate trace: %v", err)
+	}
+	if runs := strings.Count(string(data), "run\n"); runs != 1 {
+		t.Fatalf("gate.run executed %d times, want 1", runs)
 	}
 }

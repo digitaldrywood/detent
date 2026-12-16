@@ -113,7 +113,8 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 		if err != nil || strings.TrimSpace(head) != opts.HeadSHA {
 			return LandResult{}, errors.Join(err, Refuse(LandRefusalHeadMoved, "the worktree no longer identifies the reviewed head"))
 		}
-		if err := verifyLandingValidation(ctx, info.Path, opts); err != nil {
+		validatedHead, err := verifyLandingValidation(ctx, info.Path, opts)
+		if err != nil {
 			return LandResult{}, err
 		}
 		delivered, err := deliveredLanding(ctx, info.Path, opts, base, target, method)
@@ -121,6 +122,17 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 			return LandResult{}, err
 		}
 		if delivered.MergeSHA != "" {
+			if opts.ValidationCommand != "" && !validatedHead {
+				delivered.Gate, err = h.validateLanding(ctx, info, issue, opts.ValidationCommand, opts.HeadSHA, base)
+				if err != nil {
+					delivered.MergeSHA = ""
+					return delivered, err
+				}
+				if !delivered.Gate.StartedAt.IsZero() {
+					delivered.Gate.TimingStage = "landing_validation"
+					delivered.Pipeline = append(delivered.Pipeline, delivered.Gate.PipelineTiming("landing_validation"))
+				}
+			}
 			if opts.SecurityAuditRequired {
 				delivered.BaseBefore = opts.SourceBaseSHA
 				auditHead := delivered.MergeSHA
@@ -146,7 +158,7 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 		if err != nil {
 			return LandResult{}, err
 		}
-		result, err := h.integrateNativeChange(ctx, info, issue, opts, staging, base, target, method)
+		result, err := h.integrateNativeChange(ctx, info, issue, opts, staging, base, target, method, validatedHead)
 		if err != nil {
 			return result, err
 		}
@@ -181,12 +193,12 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 	}
 }
 
-func (h *Host) integrateNativeChange(ctx context.Context, info model.Info, issue Issue, opts LandOptions, staging, base, target, method string) (LandResult, error) {
+func (h *Host) integrateNativeChange(ctx context.Context, info model.Info, issue Issue, opts LandOptions, staging, base, target, method string, validatedHead bool) (LandResult, error) {
 	integrationStarted := time.Now()
 	merged, err := h.combine(ctx, staging, method, opts.HeadSHA, base, opts.Message)
 	result := LandResult{BaseBefore: base, BaseRef: target, Method: method, Path: "clean_push"}
-	if receipt := opts.Validation; receipt != nil && opts.ValidationCommand != "" {
-		result.Pipeline = append(result.Pipeline, receipt.Reused("landing_validation", time.Now().UTC()).PipelineTiming("landing_validation"))
+	if validatedHead && opts.Validation != nil && opts.ValidationCommand != "" {
+		result.Pipeline = append(result.Pipeline, opts.Validation.Reused("landing_validation", time.Now().UTC()).PipelineTiming("landing_validation"))
 	}
 	if method == "rebase" {
 		outcome := "clean"
@@ -212,11 +224,17 @@ func (h *Host) integrateNativeChange(ctx context.Context, info model.Info, issue
 	if method == "rebase" && err == nil {
 		result.Rebased, result.Path = true, "rebase_short_validation"
 	}
-	if result.Rebased && err == nil {
-		trivial, trivialErr := isTrivialLandingRebase(ctx, staging, opts.HeadSHA, merged)
-		if trivialErr == nil && trivial {
-			result.Path = "rebase_push"
-		} else {
+	if err == nil {
+		needsValidation := opts.ValidationCommand != "" && !validatedHead
+		if result.Rebased {
+			trivial, trivialErr := isTrivialLandingRebase(ctx, staging, opts.HeadSHA, merged)
+			if trivialErr == nil && trivial && !needsValidation {
+				result.Path = "rebase_push"
+			} else if trivialErr != nil || !trivial {
+				needsValidation = opts.ValidationCommand != ""
+			}
+		}
+		if needsValidation {
 			info.Path = staging
 			result.Gate, err = h.validateLanding(ctx, info, issue, opts.ValidationCommand, merged, base)
 			if !result.Gate.StartedAt.IsZero() {
@@ -239,22 +257,25 @@ func (h *Host) integrateNativeChange(ctx context.Context, info model.Info, issue
 	return result, err
 }
 
-func verifyLandingValidation(ctx context.Context, path string, options LandOptions) error {
+func verifyLandingValidation(ctx context.Context, path string, options LandOptions) (bool, error) {
 	if options.ValidationCommand == "" {
-		return nil
+		return true, nil
 	}
 	receipt := options.Validation
+	if receipt == nil {
+		return false, nil
+	}
 	if !ValidationCoversHead(receipt, options.ValidationCommand, options.HeadSHA) {
-		return Refuse(LandRefusalHeadMoved, "the reviewed head has no successful validation receipt for the approved command")
+		return false, Refuse(LandRefusalHeadMoved, "the reviewed head has no successful validation receipt for the approved command")
 	}
 	tree, err := runGitAt(ctx, path, "rev-parse", options.HeadSHA+"^{tree}")
 	if err != nil {
-		return err
+		return false, err
 	}
 	if receipt.TreeSHA != strings.TrimSpace(tree) {
-		return Refuse(LandRefusalHeadMoved, "the validation receipt does not cover the reviewed tree")
+		return false, Refuse(LandRefusalHeadMoved, "the validation receipt does not cover the reviewed tree")
 	}
-	return nil
+	return true, nil
 }
 
 func ValidationCoversHead(receipt *gate.CommandResult, command, head string) bool {

@@ -1157,7 +1157,10 @@ func (l *LocalGit) FinalizeNativeWork(ctx context.Context, info Info, issue Issu
 		}
 	}
 	if !issue.NativeRework && !issue.NoChangeNeeded {
-		return "", verifyFinalizedWorktree(ctx, info.Path)
+		if err := verifyFinalizedWorktree(ctx, info.Path); err != nil {
+			return "", err
+		}
+		return "", l.checkFirstAttemptMergeConflict(ctx, info.Path, issue)
 	}
 	if err := validate(ctx); err != nil {
 		return "", err
@@ -1240,6 +1243,45 @@ func (l *LocalGit) FinalizeNativeWork(ctx context.Context, info Info, issue Issu
 		return "", err
 	}
 	return base, nil
+}
+
+func (l *LocalGit) checkFirstAttemptMergeConflict(ctx context.Context, path string, issue Issue) error {
+	base, _, err := l.resolveReworkTargetBase(ctx, path, issue, MergePrepareOptions{TargetBranch: issue.ProgressBaseRef})
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return nil
+	}
+	if !gitexec.ValidHead(base) {
+		return nil
+	}
+	headNow, err := readGitAt(ctx, path, "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		return err
+	}
+	headSHA := strings.TrimSpace(headNow)
+	if headSHA == base {
+		return nil
+	}
+	if _, err := runGitAt(ctx, path, "merge-base", "--is-ancestor", headSHA, base); err == nil {
+		return nil
+	}
+	if _, ancErr := runGitAt(ctx, path, "merge-base", "--is-ancestor", base, headSHA); ancErr != nil {
+		var commandErr *CommandError
+		if errors.As(ancErr, &commandErr) && commandErr.ExitCode == 1 {
+			if _, mtErr := runGitAt(ctx, path, "merge-tree", "--write-tree", base, headSHA); mtErr != nil {
+				var mtCommandErr *CommandError
+				if errors.As(mtErr, &mtCommandErr) && mtCommandErr.ExitCode == 1 {
+					return &SourceFinalizationIncomplete{Status: MergePrepareStatusConflict}
+				}
+				return fmt.Errorf("check finalized merge conflict: %w", mtErr)
+			}
+			return nil
+		}
+		return fmt.Errorf("verify finalized base ancestry: %w", ancErr)
+	}
+	return nil
 }
 
 func (l *LocalGit) verifyReworkBranch(ctx context.Context, info Info, issue Issue) (bool, error) {
