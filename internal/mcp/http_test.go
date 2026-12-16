@@ -559,6 +559,11 @@ func TestHTTPMCPSessionCapsAndIsolation(t *testing.T) {
 			}
 		}
 
+		overCapAtFullPool := initSession(t, handler, "alice", "org-a", "cred-a-over")
+		if overCapAtFullPool.Code != http.StatusTooManyRequests {
+			t.Fatalf("over-cap principal at full global pool status = %d, want %d", overCapAtFullPool.Code, http.StatusTooManyRequests)
+		}
+
 		blockedStateful := initSession(t, handler, "carol", "org-b", "cred-c1")
 		if blockedStateful.Code != http.StatusServiceUnavailable {
 			t.Fatalf("global pool full stateful init status = %d, want %d", blockedStateful.Code, http.StatusServiceUnavailable)

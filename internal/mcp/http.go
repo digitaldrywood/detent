@@ -340,7 +340,7 @@ func (h *HTTPHandler) addSession(session *httpProtocolSession) sessionAdmission 
 			expired = append(expired, candidate)
 		}
 	}
-	if h.sessions[session.id] != nil || len(h.sessions) >= h.maxSessions {
+	if h.sessions[session.id] != nil {
 		h.mu.Unlock()
 		stopHTTPSessions(expired)
 		return sessionUnavailable
@@ -354,6 +354,11 @@ func (h *HTTPHandler) addSession(session *httpProtocolSession) sessionAdmission 
 		h.mu.Unlock()
 		stopHTTPSessions(expired)
 		return sessionLimitExceeded
+	}
+	if len(h.sessions) >= h.maxSessions {
+		h.mu.Unlock()
+		stopHTTPSessions(expired)
+		return sessionUnavailable
 	}
 	h.sessions[session.id] = session
 	if session.principal.PrincipalID != "" {
