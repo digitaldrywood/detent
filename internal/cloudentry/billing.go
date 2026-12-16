@@ -61,10 +61,16 @@ func (s *Service) stripeWebhook(c echo.Context) error {
 	if config == nil || c.Param("mode") != config.Mode {
 		return c.NoContent(http.StatusNotFound)
 	}
+	clearDeadline := s.setBodyReadDeadline(c)
 	body, err := io.ReadAll(http.MaxBytesReader(c.Response(), c.Request().Body, 1024*1024))
 	if err != nil {
+		if isBodyReadTimeout(err) {
+			c.Response().Header().Set("Connection", "close")
+			return c.NoContent(http.StatusRequestTimeout)
+		}
 		return c.NoContent(http.StatusBadRequest)
 	}
+	clearDeadline()
 	event, err := billing.VerifyModeEvent(body, c.Request().Header.Get("Stripe-Signature"), config.WebhookSecret, s.config.Now(), config.Mode == billing.ModeLive)
 	if err != nil {
 		return c.NoContent(http.StatusBadRequest)

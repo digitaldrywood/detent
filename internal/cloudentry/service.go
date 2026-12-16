@@ -93,6 +93,7 @@ type Config struct {
 	tenantStartTimeout           time.Duration
 	tenantRequestBudget          time.Duration
 	platformDeadline             time.Duration
+	bodyReadTimeout              time.Duration
 	reloadSignals                <-chan os.Signal
 	attachmentSweepMaxOrgs       int
 	attachmentSweepWorkBudget    int
@@ -268,7 +269,8 @@ func Open(ctx context.Context, cfg Config) (result *Service, resultErr error) {
 	}
 	service.githubWebhooks = webhooks.New(webhooks.Deps{
 		Secret: service.config.GitHubWebhookSecret, Logger: service.config.Logger,
-		List: service.registry.List, ReadyOrganization: service.readyOrganization,
+		BodyReadTimeout: service.bodyReadTimeout(),
+		List:            service.registry.List, ReadyOrganization: service.readyOrganization,
 		StartManaged: service.config.Allocation != nil,
 		StartTenant: func(ctx context.Context, organization *Organization) error {
 			return service.runStep(ctx, organization, "tenant_start")

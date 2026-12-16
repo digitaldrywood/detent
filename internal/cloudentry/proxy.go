@@ -354,13 +354,22 @@ func (s *Service) proxy(c echo.Context) error {
 		}
 		defer release()
 	}
+	clearDeadline := func() {}
+	if !largeBody {
+		clearDeadline = s.setBodyReadDeadline(c)
+	}
 	body, err := io.ReadAll(io.LimitReader(request.Body, limit+1))
 	if err != nil {
+		if isBodyReadTimeout(err) {
+			c.Response().Header().Set("Connection", "close")
+			return c.JSON(http.StatusRequestTimeout, map[string]string{"code": "request_timeout", "message": "Request body read timed out"})
+		}
 		return c.JSON(http.StatusBadRequest, map[string]string{"code": "invalid_request", "message": "Request body could not be read"})
 	}
 	if int64(len(body)) > limit {
 		return c.JSON(http.StatusRequestEntityTooLarge, map[string]string{"code": "payload_too_large", "message": "Request body is too large"})
 	}
+	clearDeadline()
 	claims, err := s.claims(organization, cloudassert.KindMachine, request.Method, request.URL.RequestURI(), body)
 	if err != nil {
 		return c.JSON(http.StatusServiceUnavailable, map[string]string{"code": "unavailable", "message": "Service is temporarily unavailable"})

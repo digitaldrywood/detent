@@ -77,9 +77,13 @@ func oauthNoStore(c echo.Context) {
 
 func (s *Service) oauthDeviceAuthorize(c echo.Context) error {
 	oauthNoStore(c)
-	form, ok := oauthEndpointForm(c)
-	if !ok {
-		return oauthError(c, http.StatusBadRequest, "invalid_request")
+	form, status := s.oauthEndpointForm(c)
+	if status != 0 {
+		code := "invalid_request"
+		if status == http.StatusRequestTimeout {
+			code = "request_timeout"
+		}
+		return oauthError(c, status, code)
 	}
 	client, err := s.oauthDeviceClient(c, form)
 	if err != nil {
