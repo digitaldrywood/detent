@@ -1948,3 +1948,333 @@ func TestPlatformDeferredWebhookStoreCommitOutcomeUncertainty(t *testing.T) {
 		}
 	})
 }
+
+func TestSharedEntryProxyGitHubCoalescedUncertainMutationPreservesUnresolved(t *testing.T) {
+	t.Parallel()
+	secret := []byte("example-webhook-secret")
+
+	newAuthenticatedAlice := func(t *testing.T, handler http.Handler) (string, []*http.Cookie) {
+		t.Helper()
+		alice := newBrowser(t, handler)
+		if location := alice.Login("/organizations/org_alpha/organization", "user_alice:porg_alpha"); location != "/organizations/org_alpha/organization" {
+			t.Fatalf("post-login location = %q", location)
+		}
+		var bootstrap struct {
+			CSRF string `json:"csrf_token"`
+		}
+		bootstrapResp := alice.Do(http.MethodGet, "/organizations/org_alpha/app/bootstrap", nil, map[string]string{"Accept": "application/json"})
+		if bootstrapResp.StatusCode != http.StatusOK {
+			t.Fatalf("bootstrap status = %d", bootstrapResp.StatusCode)
+		}
+		if err := json.Unmarshal([]byte(bootstrapResp.Body), &bootstrap); err != nil {
+			t.Fatal(err)
+		}
+		base, err := url.Parse(testPublicURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bootstrap.CSRF, alice.Jar.Cookies(base)
+	}
+
+	postUncertainBind := func(t *testing.T, handler http.Handler, csrf string, cookies []*http.Cookie, repo string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, testPublicURL+"/api/v2/organizations/org_alpha/projects/prj_alpha/integration/repository", strings.NewReader(`{"repository":"`+repo+`"}`)).WithContext(t.Context())
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", testPublicURL)
+		req.Header.Set("X-CSRF-Token", csrf)
+		for _, cookie := range cookies {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("uncertain bind %s status = %d, want 502 body=%s", repo, rec.Code, rec.Body.String())
+		}
+	}
+
+	sendWebhook := func(t *testing.T, handler http.Handler, deliveryID, repo string) *httptest.ResponseRecorder {
+		t.Helper()
+		payload := `{"repository":{"full_name":"` + repo + `"}}`
+		mac := hmac.New(sha256.New, secret)
+		_, _ = mac.Write([]byte(payload))
+		req := httptest.NewRequest(http.MethodPost, testPublicURL+"/api/v1/webhooks/github", strings.NewReader(payload)).WithContext(t.Context())
+		req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		req.Header.Set("X-GitHub-Delivery", deliveryID)
+		req.Header.Set("X-GitHub-Event", "issues")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("already_queued", func(t *testing.T) {
+		t.Parallel()
+		var alphaDeliveries, betaDeliveries atomic.Int64
+		var alphaBoundShared atomic.Bool
+		var alphaFailNextRefresh atomic.Bool
+		var alphaFailedRefresh atomic.Bool
+		var bindCalls atomic.Int64
+
+		workerStarted := make(chan struct{}, maxAsyncGitHubRouteRefreshes)
+		releaseWorkers := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseWorkers) }) }
+		t.Cleanup(release)
+
+		f := newEntryFixture(t, func(cfg *Config) {
+			cfg.GitHubWebhookSecret = secret
+			baseTransport := cfg.Transport
+			cfg.Transport = func(organization Organization) (http.RoundTripper, error) {
+				next, err := baseTransport(organization)
+				if err != nil {
+					return nil, err
+				}
+				return roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					switch r.URL.Path {
+					case "/internal/v1/github/repositories":
+						if strings.HasPrefix(organization.ID, "org_busy_") {
+							workerStarted <- struct{}{}
+							select {
+							case <-releaseWorkers:
+							case <-r.Context().Done():
+								return nil, r.Context().Err()
+							}
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Header:     http.Header{"Content-Type": {"application/json"}},
+								Body:       io.NopCloser(strings.NewReader(`[]`)),
+								Request:    r,
+							}, nil
+						}
+						if organization.ID == "org_beta" {
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Header:     http.Header{"Content-Type": {"application/json"}},
+								Body:       io.NopCloser(strings.NewReader(`["example-org/beta","example-org/shared"]`)),
+								Request:    r,
+							}, nil
+						}
+						if alphaFailNextRefresh.Swap(false) {
+							alphaFailedRefresh.Store(true)
+							return nil, errors.New("tenant alpha refresh failed")
+						}
+						repos := `["example-org/alpha"]`
+						if alphaBoundShared.Load() {
+							repos = `["example-org/alpha","example-org/shared"]`
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(repos)),
+							Request:    r,
+						}, nil
+					case "/internal/v1/github/webhook":
+						switch organization.ID {
+						case "org_alpha":
+							alphaDeliveries.Add(1)
+						case "org_beta":
+							betaDeliveries.Add(1)
+						}
+						return &http.Response{
+							StatusCode: http.StatusAccepted,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"duplicate":false}`)),
+							Request:    r,
+						}, nil
+					case "/api/v2/organizations/org_alpha/projects/prj_alpha/integration/repository":
+						if bindCalls.Add(1) == 2 {
+							alphaBoundShared.Store(true)
+						}
+						return nil, io.ErrUnexpectedEOF
+					default:
+						return next.RoundTrip(r)
+					}
+				}), nil
+			}
+		})
+
+		alphaOrg, err := f.service.readyOrganization(t.Context(), "org_alpha")
+		if err != nil {
+			t.Fatal(err)
+		}
+		betaOrg, err := f.service.readyOrganization(t.Context(), "org_beta")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.service.refreshGitHubRoutes(t.Context(), alphaOrg); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.service.refreshGitHubRoutes(t.Context(), betaOrg); err != nil {
+			t.Fatal(err)
+		}
+
+		csrf, cookies := newAuthenticatedAlice(t, f.service.Handler())
+
+		for i := range maxAsyncGitHubRouteRefreshes {
+			f.service.enqueueGitHubRouteRefresh(Organization{
+				ID:         fmt.Sprintf("org_busy_%d", i),
+				State:      "ready",
+				Generation: 1,
+			})
+		}
+		for range maxAsyncGitHubRouteRefreshes {
+			select {
+			case <-workerStarted:
+			case <-t.Context().Done():
+				t.Fatal("timed out waiting for async refresh workers to occupy all slots")
+			}
+		}
+
+		postUncertainBind(t, f.service.Handler(), csrf, cookies, "example-org/alpha-first")
+		if err := f.service.refreshGitHubRoutes(t.Context(), alphaOrg); err != nil {
+			t.Fatal(err)
+		}
+		if _, found, err := f.service.registry.store.db.postgres.GetGitHubWebhookUnresolvedOrg(t.Context(), "org_alpha"); err != nil || found {
+			t.Fatalf("after synchronous refresh: found=%v err=%v, want false, nil", found, err)
+		}
+
+		postUncertainBind(t, f.service.Handler(), csrf, cookies, "example-org/shared")
+
+		if rec := sendWebhook(t, f.service.Handler(), "queued-beta-1", "example-org/beta"); rec.Code != http.StatusAccepted || betaDeliveries.Load() != 1 || alphaDeliveries.Load() != 0 {
+			t.Fatalf("beta exclusive webhook = %d beta=%d alpha=%d, want 202 1/0 body=%s", rec.Code, betaDeliveries.Load(), alphaDeliveries.Load(), rec.Body.String())
+		}
+		if rec := sendWebhook(t, f.service.Handler(), "queued-shared-1", "example-org/shared"); rec.Code != http.StatusAccepted || betaDeliveries.Load() != 2 || alphaDeliveries.Load() != 0 {
+			t.Fatalf("shared webhook = %d beta=%d alpha=%d, want 202 2/0 body=%s", rec.Code, betaDeliveries.Load(), alphaDeliveries.Load(), rec.Body.String())
+		}
+
+		alphaFailNextRefresh.Store(true)
+		release()
+		testenv.WaitUntil(t, t.Context(), func() error {
+			if !alphaFailedRefresh.Load() {
+				return errors.New("waiting for queued alpha refresh failure")
+			}
+			f.service.routeRefreshMu.Lock()
+			defer f.service.routeRefreshMu.Unlock()
+			if f.service.routeRefreshWorkers != 0 || len(f.service.routeRefreshOrder) != 0 || len(f.service.routeRefreshInFlight) != 0 {
+				return errors.New("waiting for async refresh workers to drain")
+			}
+			return nil
+		})
+
+		if rec := sendWebhook(t, f.service.Handler(), "queued-beta-2", "example-org/beta"); rec.Code != http.StatusAccepted || betaDeliveries.Load() != 3 {
+			t.Fatalf("beta exclusive webhook after alpha queued failure = %d beta=%d, want 202 3 body=%s", rec.Code, betaDeliveries.Load(), rec.Body.String())
+		}
+
+		if err := f.service.refreshGitHubRoutes(t.Context(), alphaOrg); err != nil {
+			t.Fatal(err)
+		}
+		if alphaDeliveries.Load() != 1 || betaDeliveries.Load() != 3 {
+			t.Fatalf("after alpha recovery: alphaDeliveries=%d betaDeliveries=%d, want 1 and 3", alphaDeliveries.Load(), betaDeliveries.Load())
+		}
+	})
+
+	t.Run("repeated_dirty_while_in_flight", func(t *testing.T) {
+		t.Parallel()
+		var alphaDeliveries, betaDeliveries atomic.Int64
+		var alphaBoundShared atomic.Bool
+
+		f := newEntryFixture(t, func(cfg *Config) {
+			cfg.GitHubWebhookSecret = secret
+			baseTransport := cfg.Transport
+			cfg.Transport = func(organization Organization) (http.RoundTripper, error) {
+				next, err := baseTransport(organization)
+				if err != nil {
+					return nil, err
+				}
+				return roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					switch r.URL.Path {
+					case "/internal/v1/github/repositories":
+						if organization.ID == "org_beta" {
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Header:     http.Header{"Content-Type": {"application/json"}},
+								Body:       io.NopCloser(strings.NewReader(`["example-org/beta","example-org/shared"]`)),
+								Request:    r,
+							}, nil
+						}
+						repos := `["example-org/alpha"]`
+						if alphaBoundShared.Load() {
+							repos = `["example-org/alpha","example-org/shared"]`
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(repos)),
+							Request:    r,
+						}, nil
+					case "/internal/v1/github/webhook":
+						switch organization.ID {
+						case "org_alpha":
+							alphaDeliveries.Add(1)
+						case "org_beta":
+							betaDeliveries.Add(1)
+						}
+						return &http.Response{
+							StatusCode: http.StatusAccepted,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"duplicate":false}`)),
+							Request:    r,
+						}, nil
+					case "/api/v2/organizations/org_alpha/projects/prj_alpha/integration/repository":
+						alphaBoundShared.Store(true)
+						return nil, io.ErrUnexpectedEOF
+					default:
+						return next.RoundTrip(r)
+					}
+				}), nil
+			}
+		})
+
+		alphaOrg, err := f.service.readyOrganization(t.Context(), "org_alpha")
+		if err != nil {
+			t.Fatal(err)
+		}
+		betaOrg, err := f.service.readyOrganization(t.Context(), "org_beta")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.service.refreshGitHubRoutes(t.Context(), alphaOrg); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.service.refreshGitHubRoutes(t.Context(), betaOrg); err != nil {
+			t.Fatal(err)
+		}
+
+		csrf, cookies := newAuthenticatedAlice(t, f.service.Handler())
+
+		f.service.routeRefreshMu.Lock()
+		f.service.routeRefreshInFlight = map[string]struct{}{alphaOrg.ID: {}}
+		f.service.routeRefreshDirty = map[string]Organization{alphaOrg.ID: alphaOrg}
+		f.service.routeRefreshMu.Unlock()
+		t.Cleanup(func() {
+			f.service.routeRefreshMu.Lock()
+			delete(f.service.routeRefreshInFlight, alphaOrg.ID)
+			delete(f.service.routeRefreshDirty, alphaOrg.ID)
+			f.service.routeRefreshMu.Unlock()
+		})
+
+		postUncertainBind(t, f.service.Handler(), csrf, cookies, "example-org/shared")
+
+		if _, found, err := f.service.registry.store.db.postgres.GetGitHubWebhookUnresolvedOrg(t.Context(), "org_alpha"); err != nil || !found {
+			t.Fatalf("after repeated dirty uncertain bind: found=%v err=%v, want true, nil", found, err)
+		}
+
+		if rec := sendWebhook(t, f.service.Handler(), "dirty-beta-1", "example-org/beta"); rec.Code != http.StatusAccepted || betaDeliveries.Load() != 1 || alphaDeliveries.Load() != 0 {
+			t.Fatalf("beta exclusive webhook = %d beta=%d alpha=%d, want 202 1/0 body=%s", rec.Code, betaDeliveries.Load(), alphaDeliveries.Load(), rec.Body.String())
+		}
+		if rec := sendWebhook(t, f.service.Handler(), "dirty-shared-1", "example-org/shared"); rec.Code != http.StatusAccepted || betaDeliveries.Load() != 2 || alphaDeliveries.Load() != 0 {
+			t.Fatalf("shared webhook = %d beta=%d alpha=%d, want 202 2/0 body=%s", rec.Code, betaDeliveries.Load(), alphaDeliveries.Load(), rec.Body.String())
+		}
+
+		f.service.routeRefreshMu.Lock()
+		delete(f.service.routeRefreshInFlight, alphaOrg.ID)
+		delete(f.service.routeRefreshDirty, alphaOrg.ID)
+		f.service.routeRefreshMu.Unlock()
+
+		if err := f.service.refreshGitHubRoutes(t.Context(), alphaOrg); err != nil {
+			t.Fatal(err)
+		}
+		if alphaDeliveries.Load() != 1 || betaDeliveries.Load() != 2 {
+			t.Fatalf("after dirty follow-up refresh: alphaDeliveries=%d betaDeliveries=%d, want 1 and 2", alphaDeliveries.Load(), betaDeliveries.Load())
+		}
+	})
+}

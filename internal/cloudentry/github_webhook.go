@@ -380,16 +380,21 @@ func (s *Service) enqueueGitHubRouteRefresh(organization Organization) {
 		s.routeRefreshMu.Unlock()
 		return
 	}
+	s.routeRefreshMu.Unlock()
+
+	s.githubWebhooks.MarkUnresolved(entryBackground(context.Background()), organization.ID)
+
+	s.routeRefreshMu.Lock()
+	if s.routeRefreshClosed {
+		s.routeRefreshMu.Unlock()
+		return
+	}
 	if _, inFlight := s.routeRefreshInFlight[organization.ID]; inFlight {
 		if s.routeRefreshDirty == nil {
 			s.routeRefreshDirty = make(map[string]Organization)
 		}
-		_, alreadyDirty := s.routeRefreshDirty[organization.ID]
 		s.routeRefreshDirty[organization.ID] = organization
 		s.routeRefreshMu.Unlock()
-		if !alreadyDirty {
-			s.githubWebhooks.MarkUnresolved(entryBackground(context.Background()), organization.ID)
-		}
 		return
 	}
 	if s.routeRefreshQueued == nil {
@@ -403,7 +408,6 @@ func (s *Service) enqueueGitHubRouteRefresh(organization Organization) {
 	if len(s.routeRefreshQueued) >= maxQueuedGitHubRouteRefreshes {
 		s.githubWebhooks.MarkUnavailable(organization.ID)
 		s.routeRefreshMu.Unlock()
-		s.githubWebhooks.MarkUnresolved(entryBackground(context.Background()), organization.ID)
 		s.config.Logger.Warn("shared entry GitHub route refresh queue full; marking organization unavailable", "organization", organization.ID)
 		return
 	}
@@ -412,15 +416,6 @@ func (s *Service) enqueueGitHubRouteRefresh(organization Organization) {
 	}
 	stop := s.routeRefreshStop
 	s.routeRefreshQueued[organization.ID] = organization
-	s.routeRefreshMu.Unlock()
-
-	s.githubWebhooks.MarkUnresolved(entryBackground(context.Background()), organization.ID)
-
-	s.routeRefreshMu.Lock()
-	if s.routeRefreshClosed {
-		s.routeRefreshMu.Unlock()
-		return
-	}
 	s.routeRefreshOrder = append(s.routeRefreshOrder, organization.ID)
 	if s.routeRefreshWorkers < maxAsyncGitHubRouteRefreshes {
 		s.routeRefreshWorkers++
