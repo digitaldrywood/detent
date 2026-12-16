@@ -1050,10 +1050,15 @@ func gitIndexChecksum(ctx context.Context, path string) (checksum string, err er
 }
 
 type SourceFinalizationIncomplete struct {
-	Status MergePrepareStatus
+	Status        MergePrepareStatus
+	NoChangeAhead bool
+	BaseRef       string
 }
 
 func (e *SourceFinalizationIncomplete) Error() string {
+	if e.NoChangeAhead {
+		return "no-change completion has commits ahead of base"
+	}
 	if e.Status == MergePrepareStatusConflict {
 		return "source finalization has unresolved rebase conflicts"
 	}
@@ -1185,7 +1190,15 @@ func (l *LocalGit) FinalizeNativeWork(ctx context.Context, info Info, issue Issu
 						return "", fmt.Errorf("fast-forward finalized branch to current base: %w", withCommandOutput(ffErr))
 					}
 				} else {
-					return "", fmt.Errorf("%w: no-change completion has commits ahead of base", ErrMergeResolutionInvalid)
+					var commandErr *CommandError
+					if errors.As(ffAncErr, &commandErr) && commandErr.ExitCode == 1 {
+						baseRef := strings.TrimSpace(targetBranch)
+						if baseRef == "" {
+							baseRef = base
+						}
+						return "", &SourceFinalizationIncomplete{NoChangeAhead: true, BaseRef: baseRef}
+					}
+					return "", fmt.Errorf("verify finalized base ancestry: %w", ffAncErr)
 				}
 			}
 			if err := recordWorktreeReworkBase(ctx, info.Path, issue.ProgressBaseRef, targetBranch, base); err != nil {

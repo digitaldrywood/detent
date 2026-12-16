@@ -2,6 +2,9 @@ package runner
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -9,6 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/runner/internal/gitfixture"
 	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -373,4 +377,118 @@ func TestLandingDoesNotFailValidatorWithMissingRetainedReview(t *testing.T) {
 			t.Fatalf("landing wait result = %+v", result)
 		}
 	})
+}
+
+func TestNoChangeAheadOfBaseTriggersInSessionRepair(t *testing.T) {
+	t.Parallel()
+	noChangeMsg := "```detent-status\nschema: 1\nstatus: no_change_needed\nfields:\n  completion_verified_sha: abc\n  completion_evidence: Already implemented\n```"
+	completeMsg := "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
+
+	for _, tc := range []struct {
+		name           string
+		secondTurnMsg  string
+		wantErr        bool
+		wantFinalState string
+	}{
+		{
+			name:           "repair turn completes normally and publishes unmerged commits",
+			secondTurnMsg:  completeMsg,
+			wantFinalState: FinalStateCompleted,
+		},
+		{
+			name:          "repeated no_change_needed on repair turn fails cleanly",
+			secondTurnMsg: noChangeMsg,
+			wantErr:       true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			source := initRunnerSourceRepo(t)
+			gitfixture.AddOrigin(t, source, runRunnerGit)
+			backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{
+				ProcessSource: emptyProcessSource,
+				Root:          filepath.Join(t.TempDir(), "workspaces"),
+				SourceRoot:    source,
+				AutoBranch:    true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			execution := &retryStepExecution{finalizingTestExecution: &finalizingTestExecution{}}
+			var repairPrompt string
+			var repairResume AgentResume
+			var committedSHA string
+			agent := &completedTurnBackend{
+				fakeCodexClient: fakeCodexClient{
+					updates: []AgentUpdate{
+						{Type: AgentUpdateMessageDelta, Delta: noChangeMsg},
+						{Type: AgentUpdateTurnCompleted, Status: "completed"},
+					},
+					result: AgentTurnResult{ThreadID: "impl-thread", SessionID: "impl-session", TurnID: "turn-1"},
+				},
+			}
+			agent.beforeTurn = func(request AgentTurnRequest) {
+				if agent.calls == 0 {
+					if writeErr := os.WriteFile(filepath.Join(request.Workspace, "feature.txt"), []byte("unmerged work\n"), 0o600); writeErr != nil {
+						t.Fatal(writeErr)
+					}
+					runRunnerGit(t, request.Workspace, "add", "feature.txt")
+					runRunnerGit(t, request.Workspace, "commit", "-m", "feat: unmerged change")
+					committedSHA = strings.TrimSpace(runRunnerGit(t, request.Workspace, "rev-parse", "HEAD"))
+					return
+				}
+				repairPrompt = request.Prompt
+				repairResume = request.Resume
+				agent.updates = []AgentUpdate{
+					{Type: AgentUpdateMessageDelta, Delta: tc.secondTurnMsg},
+					{Type: AgentUpdateTurnCompleted, Status: "completed"},
+				}
+				agent.result = AgentTurnResult{ThreadID: "impl-thread", SessionID: "impl-session", TurnID: "turn-2"}
+			}
+			agent.afterTurn = func() {}
+
+			r, err := NewRunner(Dependencies{
+				ProcessSource: emptyProcessSource,
+				Workflow:      config.Workflow{Config: config.Config{Gate: gate.Config{Run: "true"}}, Prompt: "Complete the native issue"},
+				Workspace:     backend,
+				AgentBackend:  agent,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			result, runErr := r.Run(t.Context(), RunRequest{
+				Execution: execution,
+				Issue:     connector.Issue{ID: "wi_nochange_ahead", Identifier: "example-project#9", State: "Rework"},
+				Mode:      RunModeImplement,
+			})
+			if agent.calls != 2 {
+				t.Fatalf("agent turns = %d, want 2 (runErr=%v)", agent.calls, runErr)
+			}
+			if repairResume.ThreadID != "impl-thread" || repairResume.SessionID != "impl-session" {
+				t.Fatalf("repair turn did not resume active session: %+v", repairResume)
+			}
+			for _, want := range []string{
+				"no_change_needed",
+				"unmerged commits ahead of main",
+			} {
+				if !strings.Contains(repairPrompt, want) {
+					t.Fatalf("repair prompt missing %q: %q", want, repairPrompt)
+				}
+			}
+			if tc.wantErr {
+				if !errors.Is(runErr, workspace.ErrMergeResolutionInvalid) || !errors.Is(runErr, ErrNativeRecoveryRequired) || execution.published {
+					t.Fatalf("repeated no_change_needed err = %v, published = %t; want ErrMergeResolutionInvalid + ErrNativeRecoveryRequired and unpublished", runErr, execution.published)
+				}
+				return
+			}
+			if runErr != nil {
+				t.Fatalf("Run() error = %v, want nil", runErr)
+			}
+			if result.FinalState != tc.wantFinalState || result.FinalMessage != completeMsg || !execution.published || execution.checkpoint.HeadSHA != committedSHA {
+				t.Fatalf("Run() finalState=%q published=%t head=%q want state=%q published=true head=%q", result.FinalState, execution.published, execution.checkpoint.HeadSHA, tc.wantFinalState, committedSHA)
+			}
+		})
+	}
 }

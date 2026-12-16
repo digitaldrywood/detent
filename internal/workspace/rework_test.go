@@ -2114,6 +2114,44 @@ func TestFinalizeNativeWorkFirstAttemptMergeConflictCheck(t *testing.T) {
 	}
 }
 
+func TestFinalizeNativeWorkNoChangeAheadOfBase(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		noChangeNeeded bool
+		wantIncomplete bool
+	}{
+		{name: "no-change with commits ahead returns SourceFinalizationIncomplete", noChangeNeeded: true, wantIncomplete: true},
+		{name: "normal completion with commits ahead succeeds", noChangeNeeded: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newLandingFixture(t)
+			issue := f.issue
+			issue.NativeRework = true
+			issue.NoChangeNeeded = tc.noChangeNeeded
+
+			base, err := f.backend.FinalizeNativeWork(t.Context(), f.info, issue, func(context.Context) error { return nil })
+			if tc.wantIncomplete {
+				var incomplete *SourceFinalizationIncomplete
+				if !errors.As(err, &incomplete) || !incomplete.NoChangeAhead || incomplete.BaseRef != "main" {
+					t.Fatalf("FinalizeNativeWork() = (%q, %v), want NoChangeAhead SourceFinalizationIncomplete for main", base, err)
+				}
+				if !errors.Is(err, ErrMergeResolutionInvalid) {
+					t.Fatalf("FinalizeNativeWork() err = %v, want ErrMergeResolutionInvalid", err)
+				}
+				if err.Error() != "no-change completion has commits ahead of base" {
+					t.Fatalf("FinalizeNativeWork() err.Error() = %q", err.Error())
+				}
+				return
+			}
+			if err != nil || base == "" {
+				t.Fatalf("FinalizeNativeWork() = (%q, %v), want non-empty base and nil error", base, err)
+			}
+		})
+	}
+}
+
 func encodeUTF16LE(s string) []byte {
 	out := make([]byte, len(s)*2)
 	for i := range len(s) {

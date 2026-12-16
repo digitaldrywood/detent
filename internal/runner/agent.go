@@ -3391,6 +3391,8 @@ func (s *runnerRun) tryRestoredSourceFinalization(ctx context.Context) (RunResul
 	result := RunResult{FinalState: FinalStateCompleted, RuntimeIdentity: s.runtimeIdentity}
 	if s.turnRecovery != nil {
 		result.FinalMessage = s.turnRecovery.CompletionBody
+		signal, _ := phaserecovery.CompletionSignalFromMessage(result.FinalMessage)
+		_, _, s.workspaceIssue.NoChangeNeeded = workpad.NoChangeCompletion(signal)
 		if s.phaseSource != nil {
 			s.req.retainedReview = &retainedReviewWorkspace{backend: s.runWorkspace, info: s.info, issue: s.workspaceIssue, message: result.FinalMessage}
 			s.req.reviewSource = reviewSource
@@ -3478,7 +3480,7 @@ func (s *runnerRun) tryRestoredSourceFinalization(ctx context.Context) (RunResul
 				return result, true, errors.Join(repair, err)
 			}
 		}
-		s.restoredSourceCorrection = sourceFinalizationPrompt(repair.incomplete.Status)
+		s.restoredSourceCorrection = sourceFinalizationPrompt(repair.incomplete)
 		if repair.incomplete.Status == workspace.MergePrepareStatusConflict {
 			s.reworkPrecheck.Status = workspace.MergePrepareStatusConflict
 		}
@@ -4206,6 +4208,9 @@ func (s *runnerRun) prepareAndHandleSourceRepair(ctx context.Context, sessionCtx
 		var fallbackErr error
 		if err == nil && repair.incomplete != nil {
 			incompleteKey := string(repair.incomplete.Status)
+			if repair.incomplete.NoChangeAhead {
+				incompleteKey = "no_change_ahead"
+			}
 			if state := s.r.workspaceRecoveryState(s.runWorkspace, afterRunCtx, s.info, s.workspaceIssue, "incomplete_source_progress"); state != nil {
 				incompleteKey += ":" + state.HeadSHA + ":" + state.WorkspaceFingerprint
 			}
@@ -4231,7 +4236,7 @@ func (s *runnerRun) prepareAndHandleSourceRepair(ctx context.Context, sessionCtx
 			if s.req.phaseReceipts {
 				err = s.req.verifyPhaseAuthority(ctx)
 			}
-			correctionPrompt = sourceFinalizationPrompt(repair.incomplete.Status)
+			correctionPrompt = sourceFinalizationPrompt(repair.incomplete)
 		}
 		if err == nil && !incompleteStale && fallbackErr != nil {
 			err = s.observeResumeFallback(ctx, fallbackErr)
