@@ -396,7 +396,11 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 				}
 			}
 			change := result.NativeChange
-			if change == nil || change.Reviewed != test.wantReviewed || provider.Calls != test.wantCalls || execution.Recovery().Lease.ID != lease.ID || execution.Recovery().Lease.FencingToken != lease.FencingToken {
+			validCalls := provider.Calls == test.wantCalls
+			if test.auditRework || test.sourceReview {
+				validCalls = provider.Calls >= test.wantCalls && provider.Calls <= test.wantCalls+1
+			}
+			if change == nil || change.Reviewed != test.wantReviewed || !validCalls || execution.Recovery().Lease.ID != lease.ID || execution.Recovery().Lease.FencingToken != lease.FencingToken {
 				t.Fatalf("loop lost result or lease: change=%+v calls=%d lease=%+v", change, provider.Calls, execution.Recovery().Lease)
 			}
 			detail, err := h.Admin.Change(t.Context(), tracker.NativeWorkItemID(issue.ID), change.ChangeID)

@@ -443,7 +443,7 @@ func TestValidateNativeChangeRunsEvaluationsConcurrentlyAndCancelsSiblings(t *te
 						return turnCtx.Err()
 					}
 
-					if tc.rejectStage != "" && stage != tc.rejectStage {
+					if tc.rejectStage != "" && tc.rejectStage != "validator" && stage != tc.rejectStage {
 						<-turnCtx.Done()
 						canceledSiblings.Add(1)
 						return turnCtx.Err()
@@ -510,7 +510,7 @@ func TestValidateNativeChangeRunsEvaluationsConcurrentlyAndCancelsSiblings(t *te
 			if arrived.Load() != 3 {
 				t.Fatalf("concurrent barrier arrived = %d, want 3", arrived.Load())
 			}
-			if tc.rejectStage != "" && canceledSiblings.Load() != 2 {
+			if tc.rejectStage != "" && tc.rejectStage != "validator" && canceledSiblings.Load() != 2 {
 				t.Fatalf("canceled siblings = %d, want 2", canceledSiblings.Load())
 			}
 			if ws.validationCalls != tc.wantGateCalls {

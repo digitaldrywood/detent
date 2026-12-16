@@ -405,14 +405,11 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 		}
 	}
 	audit := landed.SecurityAudit
-	auditHead := landed.MergeSHA
+	auditHead := change.HeadSHA
 	auditBase := landed.BaseSHA
 	wantLandingAudit := incorporated
-	if incorporated {
-		auditHead = change.HeadSHA
-	} else {
+	if !incorporated {
 		auditBase = change.BaseSHA
-		auditHead = change.HeadSHA
 	}
 	if prompt := provider.SecurityPrompt(); incorporated && (prompt == nil || !strings.Contains(*prompt, "change.go") || strings.Contains(*prompt, "independent.go")) {
 		t.Fatal("incorporated landing audit must contain only the reviewed delta files")
@@ -436,7 +433,10 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 		}
 		validated := false
 		for _, timing := range landed.Pipeline {
-			validated = validated || timing.Stage == "landing_validation" && timing.HeadSHA == change.HeadSHA && timing.Execution == "reused" && timing.ReusedReceiptID != "" && timing.ExitCode != nil && *timing.ExitCode == 0
+			validated = validated || timing.Stage == "landing_validation" &&
+				((timing.HeadSHA == change.HeadSHA && timing.Execution == "reused" && timing.ReusedReceiptID != "") ||
+					(timing.HeadSHA == landed.MergeSHA && timing.Execution == "executed")) &&
+				timing.ExitCode != nil && *timing.ExitCode == 0
 		}
 		if !validated {
 			t.Fatalf("clean integration lost the reviewed source validation: %+v", landed.Pipeline)
