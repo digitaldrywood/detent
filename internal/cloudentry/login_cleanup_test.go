@@ -2,7 +2,9 @@ package cloudentry
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"testing"
 	"time"
 
@@ -103,5 +105,74 @@ func TestLoginTransactionCleanup(t *testing.T) {
 	}
 	if supportTx.ID != "support-live-tx" || supportTx.SupportActor != "support@example.test" {
 		t.Fatalf("unexpected support transaction: %+v", supportTx)
+	}
+}
+
+func TestLoginStartRateLimit(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Second)
+	f := newEntryFixture(t, func(cfg *Config) { cfg.Now = func() time.Time { return now } })
+	ctx := t.Context()
+
+	send := func(path, peer, forwarded string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, f.service.config.PublicURL+path, nil)
+		r.RemoteAddr = peer
+		if forwarded != "" {
+			r.Header.Set("X-Forwarded-For", forwarded)
+		}
+		w := httptest.NewRecorder()
+		f.service.Handler().ServeHTTP(w, r)
+		return w
+	}
+
+	countTransactions := func() int {
+		t.Helper()
+		var count int
+		if err := f.database.QueryRowContext(ctx, `SELECT count(*) FROM platform.transactions`).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+
+	for i := range loginStartRateBurst {
+		w := send("/auth/oidc/start", "192.0.2.1:1234", "")
+		if w.Code != http.StatusSeeOther {
+			t.Fatalf("burst request %d status=%d want=%d", i, w.Code, http.StatusSeeOther)
+		}
+	}
+	if got := countTransactions(); got != loginStartRateBurst {
+		t.Fatalf("transactions after burst=%d want=%d", got, loginStartRateBurst)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		path      string
+		forwarded string
+	}{
+		{name: "same peer", path: "/auth/oidc/start"},
+		{name: "spoofed xff from untrusted peer", path: "/auth/oidc/start", forwarded: "203.0.113.9"},
+		{name: "invite route shares limiter", path: "/invite?token=abc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := send(tc.path, "192.0.2.1:1234", tc.forwarded)
+			if w.Code != http.StatusTooManyRequests {
+				t.Fatalf("status=%d want=%d", w.Code, http.StatusTooManyRequests)
+			}
+			if w.Header().Get("Retry-After") != "60" || w.Header().Get("X-RateLimit-Limit") != strconv.Itoa(loginStartRatePerMinute) || w.Header().Get("X-RateLimit-Remaining") != "0" {
+				t.Fatalf("unexpected rate limit headers: %v", w.Header())
+			}
+		})
+	}
+	if got := countTransactions(); got != loginStartRateBurst {
+		t.Fatalf("transactions after throttled requests=%d want=%d", got, loginStartRateBurst)
+	}
+
+	if w := send("/auth/oidc/start", "192.0.2.2:1234", ""); w.Code != http.StatusSeeOther {
+		t.Fatalf("other peer status=%d want=%d", w.Code, http.StatusSeeOther)
+	}
+
+	now = now.Add(time.Minute)
+	if w := send("/auth/oidc/start", "192.0.2.1:1234", ""); w.Code != http.StatusSeeOther {
+		t.Fatalf("recovered peer status=%d want=%d", w.Code, http.StatusSeeOther)
 	}
 }

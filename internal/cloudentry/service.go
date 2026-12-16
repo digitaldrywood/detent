@@ -444,7 +444,8 @@ func (s *Service) routes() {
 		}
 		return c.Redirect(http.StatusSeeOther, target)
 	})
-	e.GET("/auth/oidc/start", s.startLogin)
+	loginThrottle := s.loginStartThrottle()
+	e.GET("/auth/oidc/start", s.startLogin, loginThrottle)
 	e.GET("/auth/oidc/callback", s.completeLogin)
 	e.GET("/organizations", s.chooser)
 	e.GET("/organizations/new", s.newOrganizationPage)
@@ -477,7 +478,7 @@ func (s *Service) routes() {
 	e.POST("/support/start", s.startSupport)
 	e.POST("/webhooks/stripe/:mode", s.stripeWebhook)
 	e.POST("/api/v1/webhooks/github", s.githubWebhooks.Webhook)
-	e.GET("/invite", s.startInvitation)
+	e.GET("/invite", s.startInvitation, loginThrottle)
 	s.registerAttachmentRoutes(e)
 	e.GET("/api/cloud/organizations/:organization/archive-storage", s.archiveStorageBinding)
 	e.PUT("/api/cloud/organizations/:organization/archive-storage", s.archiveStorageBinding)
