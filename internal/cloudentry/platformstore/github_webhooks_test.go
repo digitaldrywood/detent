@@ -37,7 +37,7 @@ func TestGitHubWebhookDeferredDeliveriesLifecycle(t *testing.T) {
 		t.Fatalf("MarkGitHubWebhookOrgUnresolved(disabled) error = %v", err)
 	}
 
-	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	t0 := r.now().UTC()
 	seq1, err := r.RecordGitHubWebhookDeferredDelivery(ctx, GitHubWebhookDeferredDelivery{
 		DeliveryID:       "del-1",
 		Repository:       "Owner/Shared",
@@ -227,7 +227,7 @@ func TestGitHubWebhookDeferredDeliveriesBoundedPruneProgress(t *testing.T) {
 		}
 	}
 
-	t0 := time.Date(2026, 12, 16, 11, 0, 0, 0, time.UTC)
+	t0 := r.now().UTC()
 	var retainedSeqs []int64
 	for i := 1; i <= 4; i++ {
 		key := fmt.Sprintf("platform/github-webhooks/deferred/retained-%d.json", i)
@@ -314,5 +314,32 @@ func TestGitHubWebhookDeferredDeliveriesBoundedPruneProgress(t *testing.T) {
 	}
 	if len(remaining) != 4 {
 		t.Fatalf("alpha remaining retained deliveries = %d, want 4", len(remaining))
+	}
+
+	expiredKey := "platform/github-webhooks/deferred/expired-1.json"
+	if _, err := r.RecordGitHubWebhookDeferredDelivery(ctx, GitHubWebhookDeferredDelivery{
+		DeliveryID:       "expired-1",
+		Repository:       "owner/shared",
+		Path:             "/internal/v1/github/webhook?delivery_id=expired-1",
+		PayloadObjectKey: expiredKey,
+		PayloadSHA256:    "3333333333333333333333333333333333333333333333333333333333333333",
+		PayloadBytes:     40,
+		ReceivedAt:       t0.Add(-DefaultGitHubWebhookDeferredRetention - time.Minute),
+	}, []string{"org_beta"}, nil); err != nil {
+		t.Fatalf("RecordGitHubWebhookDeferredDelivery(expired-1) error = %v", err)
+	}
+	ttlRes, err := r.PruneGitHubWebhookDeferredDeliveries(ctx, GitHubWebhookPruneCursor{}, 16)
+	if err != nil {
+		t.Fatalf("PruneGitHubWebhookDeferredDeliveries(ttl) error = %v", err)
+	}
+	if len(ttlRes.DeletedObjectKeys) != 1 || ttlRes.DeletedObjectKeys[0] != expiredKey {
+		t.Fatalf("ttl prune deleted keys = %v, want [%s]", ttlRes.DeletedObjectKeys, expiredKey)
+	}
+	remainingAfterTTL, err := r.ListGitHubWebhookDeferredDeliveriesForOrg(ctx, "org_alpha", 0, 100, []string{"owner/shared"}, 10)
+	if err != nil {
+		t.Fatalf("ListGitHubWebhookDeferredDeliveriesForOrg(alpha after ttl) error = %v", err)
+	}
+	if len(remainingAfterTTL) != 4 {
+		t.Fatalf("alpha remaining retained deliveries after ttl prune = %d, want 4", len(remainingAfterTTL))
 	}
 }

@@ -1030,8 +1030,9 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 			t.Fatalf("LoadUnresolved() error = %v", err)
 		}
 		svc2.BeginDiscovery()
-		svc2.DiscoverOrganizations(t.Context(), []tenant.Organization{alpha, beta})
+		pendingReplay := svc2.DiscoverOrganizations(t.Context(), []tenant.Organization{alpha, beta})
 		svc2.FinishDiscovery()
+		svc2.RecoverDeferred(t.Context(), pendingReplay)
 
 		deliveredMu.Lock()
 		gotAlpha := slices.Clone(alphaDelivered)
@@ -1699,6 +1700,164 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 		svc.ForgetOrganization(t.Context(), "org_deleted")
 		if unresolvedCount, deferredCount := store.counts(); unresolvedCount != 0 || deferredCount != 0 {
 			t.Fatalf("after recovery and ForgetOrganization: unresolved=%d deferred=%d, want 0, 0", unresolvedCount, deferredCount)
+		}
+	})
+
+	t.Run("startup discovery unblocks healthy tenant while unresolved replay is paused", func(t *testing.T) {
+		secret := []byte("example-webhook-secret")
+		store := newMemoryDeferredStore()
+		var deliveredMu sync.Mutex
+		alphaDelivered := make([]string, 0)
+		betaDelivered := make([]string, 0)
+		var alphaHealthy atomic.Bool
+		var pauseAlphaReplay atomic.Bool
+		alphaReplayStarted := make(chan struct{}, 1)
+		releaseAlphaReplay := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseAlphaReplay) }) }
+		t.Cleanup(release)
+
+		transport := func(organization tenant.Organization) (http.RoundTripper, error) {
+			return roundTripper(func(request *http.Request) (*http.Response, error) {
+				status, raw := http.StatusOK, `["example-org/beta","example-org/shared"]`
+				switch request.URL.Path {
+				case "/internal/v1/github/repositories":
+					if organization.ID == "org_alpha" {
+						if !alphaHealthy.Load() {
+							status = http.StatusServiceUnavailable
+						} else {
+							raw = `["example-org/alpha","example-org/shared"]`
+						}
+					}
+				case "/internal/v1/github/webhook":
+					deliveryID := request.URL.Query().Get("delivery_id")
+					if organization.ID == "org_alpha" && pauseAlphaReplay.Load() {
+						select {
+						case alphaReplayStarted <- struct{}{}:
+						default:
+						}
+						select {
+						case <-releaseAlphaReplay:
+						case <-request.Context().Done():
+							return nil, request.Context().Err()
+						}
+					}
+					status, raw = http.StatusAccepted, `{"duplicate":false}`
+					deliveredMu.Lock()
+					if organization.ID == "org_alpha" {
+						alphaDelivered = append(alphaDelivered, deliveryID)
+					} else {
+						betaDelivered = append(betaDelivered, deliveryID)
+					}
+					deliveredMu.Unlock()
+				}
+				return &http.Response{
+					StatusCode: status,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(raw)),
+				}, nil
+			}), nil
+		}
+
+		newService := func() (*Service, *echo.Echo) {
+			caller := tenantcall.New(tenantcall.Deps{Issuer: "entry", SigningKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), Now: time.Now, Transport: transport})
+			svc := New(Deps{
+				Secret:               secret,
+				Logger:               slog.New(slog.DiscardHandler),
+				DeferredStore:        store,
+				OrganizationNotFound: errors.New("organization is not registered"),
+				ServiceCall:          caller.ServiceCall,
+				Claims:               caller.Claims,
+				SignedCall:           caller.SignedCall,
+				ReadyOrganization: func(_ context.Context, id string) (tenant.Organization, error) {
+					return tenant.Organization{ID: id, State: "ready", Generation: 1}, nil
+				},
+			})
+			e := echo.New()
+			e.POST("/api/v1/webhooks/github", svc.Webhook)
+			return svc, e
+		}
+
+		send := func(e *echo.Echo, repo, deliveryID string) *httptest.ResponseRecorder {
+			t.Helper()
+			payload := `{"repository":{"full_name":"` + repo + `"}}`
+			mac := hmac.New(sha256.New, secret)
+			_, _ = mac.Write([]byte(payload))
+			request := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/github", strings.NewReader(payload)).WithContext(t.Context())
+			request.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+			request.Header.Set("X-GitHub-Delivery", deliveryID)
+			request.Header.Set("X-GitHub-Event", "issues")
+			response := httptest.NewRecorder()
+			e.ServeHTTP(response, request)
+			return response
+		}
+
+		alpha := tenant.Organization{ID: "org_alpha", State: "ready", Generation: 1}
+		beta := tenant.Organization{ID: "org_beta", State: "ready", Generation: 1}
+
+		svc1, entry1 := newService()
+		svc1.BeginDiscovery()
+		_ = svc1.DiscoverOrganizations(t.Context(), []tenant.Organization{alpha, beta})
+		svc1.FinishDiscovery()
+		if resp := send(entry1, "example-org/shared", "shared-backlog-1"); resp.Code != http.StatusAccepted {
+			t.Fatalf("shared webhook before restart status=%d body=%s", resp.Code, resp.Body.String())
+		}
+
+		alphaHealthy.Store(true)
+		pauseAlphaReplay.Store(true)
+		svc2, entry2 := newService()
+		if err := svc2.LoadUnresolved(t.Context()); err != nil {
+			t.Fatalf("LoadUnresolved() error = %v", err)
+		}
+		svc2.BeginDiscovery()
+		pendingReplay := svc2.DiscoverOrganizations(t.Context(), []tenant.Organization{alpha, beta})
+		svc2.FinishDiscovery()
+		if len(pendingReplay) != 1 || pendingReplay[0].ID != alpha.ID {
+			t.Fatalf("pendingReplay = %v, want [%s]", pendingReplay, alpha.ID)
+		}
+
+		recoverDone := make(chan struct{})
+		go func() {
+			defer close(recoverDone)
+			svc2.RecoverDeferred(t.Context(), pendingReplay)
+		}()
+		<-alphaReplayStarted
+
+		// While Alpha's replay is paused, Beta's exclusive webhook must be accepted and delivered.
+		if resp := send(entry2, "example-org/beta", "beta-during-alpha-replay"); resp.Code != http.StatusAccepted {
+			t.Fatalf("beta exclusive webhook during alpha replay status=%d, want 202 body=%s", resp.Code, resp.Body.String())
+		}
+		deliveredMu.Lock()
+		gotBetaDuring := slices.Clone(betaDelivered)
+		gotAlphaDuring := slices.Clone(alphaDelivered)
+		deliveredMu.Unlock()
+		if !slices.Equal(gotBetaDuring, []string{"shared-backlog-1", "beta-during-alpha-replay"}) {
+			t.Fatalf("beta deliveries while alpha replay paused = %v, want [shared-backlog-1 beta-during-alpha-replay]", gotBetaDuring)
+		}
+		if len(gotAlphaDuring) != 0 {
+			t.Fatalf("alpha deliveries while replay paused = %v, want none", gotAlphaDuring)
+		}
+
+		// Alpha's affected and shared repositories must remain retryable (503) while Alpha's replay is incomplete.
+		if resp := send(entry2, "example-org/alpha", "alpha-during-replay"); resp.Code != http.StatusServiceUnavailable {
+			t.Fatalf("alpha webhook during replay status=%d, want 503", resp.Code)
+		}
+		if resp := send(entry2, "example-org/shared", "shared-during-replay"); resp.Code != http.StatusServiceUnavailable {
+			t.Fatalf("shared webhook during replay status=%d, want 503", resp.Code)
+		}
+
+		pauseAlphaReplay.Store(false)
+		release()
+		<-recoverDone
+
+		deliveredMu.Lock()
+		gotAlphaAfter := slices.Clone(alphaDelivered)
+		deliveredMu.Unlock()
+		if !slices.Equal(gotAlphaAfter, []string{"shared-backlog-1"}) {
+			t.Fatalf("alpha deliveries after replay = %v, want [shared-backlog-1]", gotAlphaAfter)
+		}
+		if resp := send(entry2, "example-org/alpha", "alpha-after-replay"); resp.Code != http.StatusAccepted {
+			t.Fatalf("alpha webhook after replay status=%d, want 202 body=%s", resp.Code, resp.Body.String())
 		}
 	})
 

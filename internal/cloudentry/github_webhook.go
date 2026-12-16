@@ -271,23 +271,26 @@ func (s *Service) startGitHubRouteDiscovery(parent context.Context) error {
 		defer close(s.webhookDiscoveryDone)
 		page := firstPage
 		retryDelay := githubRouteDiscoveryRetryInitial
+		var pendingReplay []Organization
 		for {
-			s.githubWebhooks.DiscoverOrganizations(ctx, page)
+			pendingReplay = append(pendingReplay, s.githubWebhooks.DiscoverOrganizations(ctx, page)...)
 			if ctx.Err() != nil {
 				return
 			}
 			if len(page) < pageSize {
 				s.githubWebhooks.FinishDiscovery()
-				return
+				break
 			}
 			cursor := page[len(page)-1].ID
+			doneDiscovery := false
 			for {
 				nextPage, err := s.readyOrganizationsPage(ctx, cursor, pageSize)
 				if err == nil {
 					retryDelay = githubRouteDiscoveryRetryInitial
 					if len(nextPage) == 0 {
 						s.githubWebhooks.FinishDiscovery()
-						return
+						doneDiscovery = true
+						break
 					}
 					page = nextPage
 					break
@@ -301,6 +304,12 @@ func (s *Service) startGitHubRouteDiscovery(parent context.Context) error {
 				}
 				retryDelay = min(retryDelay*2, githubRouteDiscoveryRetryMaxBackoff)
 			}
+			if doneDiscovery {
+				break
+			}
+		}
+		if len(pendingReplay) != 0 {
+			s.githubWebhooks.RecoverDeferred(ctx, pendingReplay)
 		}
 	}()
 	return nil

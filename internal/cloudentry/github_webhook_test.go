@@ -1426,6 +1426,12 @@ func TestSharedEntryGitHubWebhookDeferredDeliverySurvivesRestart(t *testing.T) {
 	t.Parallel()
 	secret := []byte("example-webhook-secret")
 	var alphaHealthy atomic.Bool
+	var pauseAlphaReplay atomic.Bool
+	alphaReplayStarted := make(chan struct{}, 1)
+	releaseAlphaReplay := make(chan struct{})
+	var releaseReplayOnce sync.Once
+	releaseReplay := func() { releaseReplayOnce.Do(func() { close(releaseAlphaReplay) }) }
+	t.Cleanup(releaseReplay)
 	var deliveredMu sync.Mutex
 	alphaDelivered := make([]string, 0)
 	betaDelivered := make([]string, 0)
@@ -1454,6 +1460,18 @@ func TestSharedEntryGitHubWebhookDeferredDeliverySurvivesRestart(t *testing.T) {
 					_, _ = w.Write([]byte(`["example-org/alpha","example-org/shared"]`))
 				case "/internal/v1/github/webhook":
 					deliveryID := r.URL.Query().Get("delivery_id")
+					if organization.ID == "org_alpha" && pauseAlphaReplay.Load() {
+						select {
+						case alphaReplayStarted <- struct{}{}:
+						default:
+						}
+						select {
+						case <-releaseAlphaReplay:
+						case <-r.Context().Done():
+							w.WriteHeader(http.StatusRequestTimeout)
+							return
+						}
+					}
 					deliveredMu.Lock()
 					switch organization.ID {
 					case "org_alpha":
@@ -1494,7 +1512,7 @@ func TestSharedEntryGitHubWebhookDeferredDeliverySurvivesRestart(t *testing.T) {
 	sharedAttachmentsCfg := Config{}
 	entryPostgresConfig(t, f.database)(&sharedAttachmentsCfg)
 
-	openService := func() *Service {
+	openService := func(waitDiscovery bool) *Service {
 		t.Helper()
 		cfg := capturedCfg
 		cfg.Storage = StorageConfig{}
@@ -1512,7 +1530,7 @@ func TestSharedEntryGitHubWebhookDeferredDeliverySurvivesRestart(t *testing.T) {
 		if err := svc.closeAllocator(); err != nil {
 			t.Fatalf("close allocator: %v", err)
 		}
-		if svc.webhookDiscoveryDone != nil {
+		if waitDiscovery && svc.webhookDiscoveryDone != nil {
 			<-svc.webhookDiscoveryDone
 		}
 		return svc
@@ -1533,7 +1551,7 @@ func TestSharedEntryGitHubWebhookDeferredDeliverySurvivesRestart(t *testing.T) {
 	}
 
 	// Instance 1: Alpha's initial discovery fails; Beta is healthy.
-	svc1 := openService()
+	svc1 := openService(true)
 	if resp := sendWebhook(svc1.Handler(), "example-org/shared", "shared-before-restart"); resp.Code != http.StatusAccepted {
 		t.Fatalf("shared webhook before restart status=%d body=%s", resp.Code, resp.Body.String())
 	}
@@ -1560,9 +1578,38 @@ func TestSharedEntryGitHubWebhookDeferredDeliverySurvivesRestart(t *testing.T) {
 		t.Fatalf("close svc1: %v", err)
 	}
 	alphaHealthy.Store(true)
+	pauseAlphaReplay.Store(true)
 
-	// Instance 2: Loads unresolved orgs from PostgreSQL and replays missed delivery to Alpha.
-	svc2 := openService()
+	// Instance 2: Loads unresolved orgs from PostgreSQL, clears discoveryPending before replaying Alpha.
+	svc2 := openService(false)
+	<-alphaReplayStarted
+
+	// While Alpha's startup replay is paused, Beta's exclusive webhook must be accepted and delivered.
+	if resp := sendWebhook(svc2.Handler(), "example-org/beta", "beta-during-alpha-replay"); resp.Code != http.StatusAccepted {
+		t.Fatalf("beta exclusive webhook during alpha startup replay status=%d, want 202 body=%s", resp.Code, resp.Body.String())
+	}
+	deliveredMu.Lock()
+	duringAlpha := slices.Clone(alphaDelivered)
+	duringBeta := slices.Clone(betaDelivered)
+	deliveredMu.Unlock()
+	if len(duringAlpha) != 0 {
+		t.Fatalf("alpha received deliveries while startup replay paused: %v", duringAlpha)
+	}
+	if !slices.Equal(duringBeta, []string{"shared-before-restart", "beta-before-restart", "beta-during-alpha-replay"}) {
+		t.Fatalf("beta deliveries while alpha startup replay paused = %v", duringBeta)
+	}
+	if resp := sendWebhook(svc2.Handler(), "example-org/alpha", "alpha-during-startup-replay"); resp.Code != http.StatusServiceUnavailable {
+		t.Fatalf("alpha webhook during startup replay status=%d, want 503", resp.Code)
+	}
+	if resp := sendWebhook(svc2.Handler(), "example-org/shared", "shared-during-startup-replay"); resp.Code != http.StatusServiceUnavailable {
+		t.Fatalf("shared webhook during startup replay status=%d, want 503", resp.Code)
+	}
+
+	pauseAlphaReplay.Store(false)
+	releaseReplay()
+	if svc2.webhookDiscoveryDone != nil {
+		<-svc2.webhookDiscoveryDone
+	}
 
 	deliveredMu.Lock()
 	postAlpha := slices.Clone(alphaDelivered)
@@ -1571,7 +1618,7 @@ func TestSharedEntryGitHubWebhookDeferredDeliverySurvivesRestart(t *testing.T) {
 	if !slices.Equal(postAlpha, []string{"shared-before-restart"}) {
 		t.Fatalf("alpha deliveries after restart recovery = %v, want [shared-before-restart]", postAlpha)
 	}
-	if !slices.Equal(postBeta, []string{"shared-before-restart", "beta-before-restart"}) {
+	if !slices.Equal(postBeta, []string{"shared-before-restart", "beta-before-restart", "beta-during-alpha-replay"}) {
 		t.Fatalf("beta deliveries changed during restart recovery = %v", postBeta)
 	}
 
@@ -1585,7 +1632,7 @@ func TestSharedEntryGitHubWebhookDeferredDeliverySurvivesRestart(t *testing.T) {
 	if !slices.Equal(finalAlpha, []string{"shared-before-restart", "shared-after-restart"}) {
 		t.Fatalf("final alpha deliveries = %v", finalAlpha)
 	}
-	if !slices.Equal(finalBeta, []string{"shared-before-restart", "beta-before-restart", "shared-after-restart"}) {
+	if !slices.Equal(finalBeta, []string{"shared-before-restart", "beta-before-restart", "beta-during-alpha-replay", "shared-after-restart"}) {
 		t.Fatalf("final beta deliveries = %v", finalBeta)
 	}
 }
