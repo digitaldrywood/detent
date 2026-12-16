@@ -154,15 +154,25 @@ func validOAuthRedirect(raw string) bool {
 }
 
 func (s *Service) oauthRegister(c echo.Context) error {
+	clearDeadline := s.setBodyReadDeadline(c)
 	var client oauth.Client
 	decoder := json.NewDecoder(http.MaxBytesReader(c.Response(), c.Request().Body, 64<<10))
 	if err := decoder.Decode(&client); err != nil {
+		if isBodyReadTimeout(err) {
+			c.Response().Header().Set("Connection", "close")
+			return oauthError(c, http.StatusRequestTimeout, "request_timeout")
+		}
 		return oauthError(c, http.StatusBadRequest, "invalid_client_metadata")
 	}
 	var trailing any
 	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if isBodyReadTimeout(err) {
+			c.Response().Header().Set("Connection", "close")
+			return oauthError(c, http.StatusRequestTimeout, "request_timeout")
+		}
 		return oauthError(c, http.StatusBadRequest, "invalid_client_metadata")
 	}
+	clearDeadline()
 	if client.Name == "" {
 		client.Name = "MCP assistant"
 	}
@@ -801,29 +811,39 @@ func (s *Service) oauthClientAuthentication(c echo.Context, form url.Values) (st
 	return id, nil
 }
 
-func oauthEndpointForm(c echo.Context) (url.Values, bool) {
+func (s *Service) oauthEndpointForm(c echo.Context) (url.Values, int) {
 	media, _, err := mime.ParseMediaType(c.Request().Header.Get("Content-Type"))
 	if err != nil || media != "application/x-www-form-urlencoded" {
-		return nil, false
+		return nil, http.StatusBadRequest
 	}
+	clearDeadline := s.setBodyReadDeadline(c)
 	c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, 16*1024)
 	if err := c.Request().ParseForm(); err != nil {
-		return nil, false
+		if isBodyReadTimeout(err) {
+			c.Response().Header().Set("Connection", "close")
+			return nil, http.StatusRequestTimeout
+		}
+		return nil, http.StatusBadRequest
 	}
+	clearDeadline()
 	form := c.Request().PostForm
 	for _, values := range form {
 		if len(values) != 1 {
-			return nil, false
+			return nil, http.StatusBadRequest
 		}
 	}
-	return form, true
+	return form, 0
 }
 
 func (s *Service) oauthToken(c echo.Context) error {
 	oauthNoStore(c)
-	form, ok := oauthEndpointForm(c)
-	if !ok {
-		return oauthError(c, 400, "invalid_request")
+	form, status := s.oauthEndpointForm(c)
+	if status != 0 {
+		code := "invalid_request"
+		if status == http.StatusRequestTimeout {
+			code = "request_timeout"
+		}
+		return oauthError(c, status, code)
 	}
 	if form.Get("grant_type") == oauth.DeviceGrantType {
 		return s.oauthDeviceToken(c, form)

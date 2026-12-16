@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/cloudentry/internal/keylock"
 	"github.com/digitaldrywood/detent/internal/cloudentry/tenant"
@@ -141,6 +144,7 @@ func (s *Service) Webhook(c echo.Context) error {
 		return fail(http.StatusServiceUnavailable, "webhook_unavailable", "GitHub webhook verification is not configured")
 	}
 	request := c.Request()
+	clearDeadline := s.setBodyReadDeadline(c)
 	request.Body = http.MaxBytesReader(c.Response(), request.Body, cloudassert.MaxBodyBytes)
 	payload, err := io.ReadAll(request.Body)
 	if err != nil {
@@ -148,8 +152,13 @@ func (s *Service) Webhook(c echo.Context) error {
 		if errors.As(err, &limit) {
 			return fail(http.StatusRequestEntityTooLarge, "payload_too_large", "GitHub webhook payload is too large")
 		}
+		if isBodyReadTimeout(err) {
+			c.Response().Header().Set("Connection", "close")
+			return fail(http.StatusRequestTimeout, "request_timeout", "GitHub webhook payload read timed out")
+		}
 		return fail(http.StatusBadRequest, "invalid_payload", "GitHub webhook payload is invalid")
 	}
+	clearDeadline()
 	if !github.ValidWebhookSignature(s.deps.Secret, payload, request.Header.Get("X-Hub-Signature-256")) {
 		return fail(http.StatusUnauthorized, "invalid_signature", "GitHub webhook signature is invalid")
 	}
@@ -224,9 +233,12 @@ func (s *Service) Webhook(c echo.Context) error {
 	}{deliveryID, duplicate})
 }
 
+const defaultBodyReadTimeout = 10 * time.Second
+
 type Deps struct {
 	Secret               []byte
 	Logger               *slog.Logger
+	BodyReadTimeout      time.Duration
 	List                 func(context.Context) ([]tenant.Organization, error)
 	ReadyOrganization    func(context.Context, string) (tenant.Organization, error)
 	StartManaged         bool
@@ -243,3 +255,34 @@ type Service struct {
 }
 
 func New(deps Deps) *Service { return &Service{deps: deps} }
+
+func (s *Service) bodyReadTimeout() time.Duration {
+	if s.deps.BodyReadTimeout > 0 {
+		return s.deps.BodyReadTimeout
+	}
+	return defaultBodyReadTimeout
+}
+
+func (s *Service) setBodyReadDeadline(c echo.Context) func() {
+	timeout := s.bodyReadTimeout()
+	if timeout <= 0 {
+		return func() {}
+	}
+	controller := http.NewResponseController(c.Response().Writer)
+	if err := controller.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return func() {}
+	}
+	return func() {
+		if err := controller.SetReadDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) && s.deps.Logger != nil {
+			s.deps.Logger.WarnContext(c.Request().Context(), "clear GitHub webhook body read deadline", "error", err)
+		}
+	}
+}
+
+func isBodyReadTimeout(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}

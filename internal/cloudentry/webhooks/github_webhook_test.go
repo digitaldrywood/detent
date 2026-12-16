@@ -1,6 +1,7 @@
 package webhooks
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
 	"crypto/hmac"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -228,3 +230,103 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 type roundTripper func(*http.Request) (*http.Response, error)
 
 func (f roundTripper) RoundTrip(request *http.Request) (*http.Response, error) { return f(request) }
+
+func TestGitHubWebhookBodyReadDeadline(t *testing.T) {
+	t.Parallel()
+	secret := []byte("example-webhook-secret")
+	service := New(Deps{
+		Secret:          secret,
+		Logger:          slog.New(slog.DiscardHandler),
+		BodyReadTimeout: 50 * time.Millisecond,
+	})
+	entry := echo.New()
+	entry.POST("/api/v1/webhooks/github", service.Webhook)
+	server := httptest.NewServer(entry)
+	defer server.Close()
+
+	for _, test := range []struct {
+		name       string
+		rawRequest string
+	}{
+		{
+			name: "stalled content-length body",
+			rawRequest: "POST /api/v1/webhooks/github HTTP/1.1\r\n" +
+				"Host: example.test\r\n" +
+				"Content-Type: application/json\r\n" +
+				"Content-Length: 1024\r\n" +
+				"\r\n" +
+				`{"partial":`,
+		},
+		{
+			name: "stalled chunked body",
+			rawRequest: "POST /api/v1/webhooks/github HTTP/1.1\r\n" +
+				"Host: example.test\r\n" +
+				"Content-Type: application/json\r\n" +
+				"Transfer-Encoding: chunked\r\n" +
+				"\r\n" +
+				"2\r\n{\"\r\n",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			conn, err := net.DialTimeout("tcp", server.Listener.Addr().String(), 2*time.Second)
+			if err != nil {
+				t.Fatalf("dial test server: %v", err)
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatalf("set client deadline: %v", err)
+			}
+			if _, err := io.WriteString(conn, test.rawRequest); err != nil {
+				t.Fatalf("write partial request: %v", err)
+			}
+			response, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPost})
+			if err != nil {
+				t.Fatalf("read timeout response: %v", err)
+			}
+			defer response.Body.Close()
+			body, err := io.ReadAll(response.Body)
+			if err != nil {
+				t.Fatalf("read response body: %v", err)
+			}
+			if response.StatusCode != http.StatusRequestTimeout {
+				t.Fatalf("status = %d, want %d: %s", response.StatusCode, http.StatusRequestTimeout, body)
+			}
+			if !strings.Contains(string(body), `"code":"request_timeout"`) {
+				t.Fatalf("body = %s, want request_timeout code", body)
+			}
+		})
+	}
+
+	t.Run("normal signed webhook delivery succeeds", func(t *testing.T) {
+		payload := `{"repository":{"full_name":"example-org/example-project"}}`
+		mac := hmac.New(sha256.New, secret)
+		_, _ = mac.Write([]byte(payload))
+		signature := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+
+		client := &http.Client{Transport: &http.Transport{}}
+		defer client.CloseIdleConnections()
+
+		for range 2 {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+"/api/v1/webhooks/github", strings.NewReader(payload))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Hub-Signature-256", signature)
+			req.Header.Set("X-GitHub-Delivery", "del-normal-1")
+			req.Header.Set("X-GitHub-Event", "issues")
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("send normal webhook: %v", err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				t.Fatalf("read webhook response: %v", err)
+			}
+			if resp.StatusCode != http.StatusAccepted {
+				t.Fatalf("status = %d, want %d: %s", resp.StatusCode, http.StatusAccepted, body)
+			}
+		}
+	})
+}
