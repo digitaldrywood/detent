@@ -264,9 +264,9 @@ func (h *sharedHub) acquireTenant(ctx context.Context, org Organization) (*serve
 	if h.closed || h.draining {
 		h.mu.Unlock()
 		cleanup, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		_ = closeServedTenantContext(cleanup, tenant)
+		closeErr := closeServedTenantContext(cleanup, tenant)
 		cancelCleanup()
-		return nil, net.ErrClosed
+		return nil, errors.Join(net.ErrClosed, closeErr)
 	}
 	h.pin(tenant)
 	h.tenants[id] = tenant

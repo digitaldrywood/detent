@@ -311,7 +311,7 @@ func (s *session) ReplaceRunnerProblems(ctx context.Context, runnerID string, pr
 	})
 }
 
-func (s *session) RunnerConnectivitySummary(ctx context.Context, runnerID string) (*runnerauth.ConnectivitySummary, error) {
+func (s *session) RunnerConnectivitySummary(ctx context.Context, runnerID string) (runnerauth.ConnectivitySummary, bool, error) {
 	return runnerfleet.RunnerConnectivitySummary(ctx, s.transactionHandle(), runnerID)
 }
 
