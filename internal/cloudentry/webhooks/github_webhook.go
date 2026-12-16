@@ -161,9 +161,38 @@ func (r *githubRoutes) markDeferredDeliveredLocked(orgID string, replayed []defe
 	}
 }
 
-func (r *githubRoutes) recordDeferredLocked(repository, path string, payload []byte, delivered []string) bool {
-	if len(r.deferred) >= maxDeferredDeliveries || len(payload) > maxDeferredBytes-r.deferredBytes {
-		return false
+func (r *githubRoutes) shedOldestUnresolvedLocked() string {
+	oldest := r.unresolvedHeap[0]
+	r.deleteUnresolvedLocked(oldest.orgID)
+	if r.unavailable == nil {
+		r.unavailable = make(map[string]bool)
+	}
+	r.unavailable[oldest.orgID] = true
+	return oldest.orgID
+}
+
+func (r *githubRoutes) recordDeferredLocked(repository, path string, payload []byte, delivered []string) (shedCount int, firstShedOrg string) {
+	if len(payload) > maxDeferredBytes {
+		for len(r.unresolvedHeap) > 0 {
+			orgID := r.shedOldestUnresolvedLocked()
+			if shedCount == 0 {
+				firstShedOrg = orgID
+			}
+			shedCount++
+		}
+		r.pruneDeferredLocked()
+		return shedCount, firstShedOrg
+	}
+	for len(r.unresolvedHeap) > 0 && (len(r.deferred) >= maxDeferredDeliveries || len(payload) > maxDeferredBytes-r.deferredBytes) {
+		orgID := r.shedOldestUnresolvedLocked()
+		if shedCount == 0 {
+			firstShedOrg = orgID
+		}
+		shedCount++
+		r.pruneDeferredLocked()
+	}
+	if len(r.unresolvedHeap) == 0 {
+		return shedCount, firstShedOrg
 	}
 	r.deliverySeq++
 	r.deferred = append(r.deferred, deferredDelivery{
@@ -174,7 +203,7 @@ func (r *githubRoutes) recordDeferredLocked(repository, path string, payload []b
 		delivered:  slices.Clone(delivered),
 	})
 	r.deferredBytes += len(payload)
-	return true
+	return shedCount, firstShedOrg
 }
 
 func (r *githubRoutes) pruneDeferredLocked() {
@@ -608,12 +637,15 @@ func (s *Service) Webhook(c echo.Context) error {
 		}
 	}
 	unavailable := s.githubRoutes.discoveryPending || targetUnavailable || (len(ids) == 0 && (len(s.githubRoutes.unavailable) != 0 || len(s.githubRoutes.unresolved) != 0))
+	var shedCount int
+	var firstShedOrg string
 	if !unavailable && len(ids) != 0 && len(s.githubRoutes.unresolved) != 0 {
-		if !s.githubRoutes.recordDeferredLocked(repository, path, payload, ids) {
-			unavailable = true
-		}
+		shedCount, firstShedOrg = s.githubRoutes.recordDeferredLocked(repository, path, payload, ids)
 	}
 	s.githubRoutes.mu.Unlock()
+	if shedCount > 0 && s.deps.Logger != nil {
+		s.deps.Logger.Warn("shed stale unresolved tenant from GitHub webhook deferred replay buffer", "shed_count", shedCount, "organization", firstShedOrg)
+	}
 	if unavailable {
 		return fail(http.StatusServiceUnavailable, "tenant_unavailable", "GitHub repository routing is temporarily unavailable")
 	}

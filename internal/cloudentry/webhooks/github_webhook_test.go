@@ -441,12 +441,6 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 					}
 				}
 
-				if response := webhook("example-org/beta", "beta-overflow"); response.Code != http.StatusServiceUnavailable {
-					t.Fatalf("unrelated overflow delivery status=%d, want 503 body=%s", response.Code, response.Body.String())
-				}
-				if response := webhook("example-org/shared", "shared-overflow"); response.Code != http.StatusServiceUnavailable {
-					t.Fatalf("shared overflow delivery status=%d, want 503 body=%s", response.Code, response.Body.String())
-				}
 				if response := webhook("example-org/alpha", "alpha-unmapped"); response.Code != http.StatusServiceUnavailable {
 					t.Fatalf("unmapped alpha repo status=%d, want 503 body=%s", response.Code, response.Body.String())
 				}
@@ -490,15 +484,15 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 				if response := webhook("example-org/alpha", "alpha-unmapped"); response.Code != http.StatusAccepted {
 					t.Fatalf("retried alpha repo after recovery status=%d body=%s", response.Code, response.Body.String())
 				}
-				if response := webhook("example-org/beta", "beta-overflow"); response.Code != http.StatusAccepted {
-					t.Fatalf("retried beta overflow after recovery status=%d body=%s", response.Code, response.Body.String())
+				if response := webhook("example-org/beta", "beta-after"); response.Code != http.StatusAccepted {
+					t.Fatalf("beta after recovery status=%d body=%s", response.Code, response.Body.String())
 				}
-				if response := webhook("example-org/shared", "shared-overflow"); response.Code != http.StatusAccepted {
-					t.Fatalf("retried shared overflow after recovery status=%d body=%s", response.Code, response.Body.String())
+				if response := webhook("example-org/shared", "shared-after"); response.Code != http.StatusAccepted {
+					t.Fatalf("shared after recovery status=%d body=%s", response.Code, response.Body.String())
 				}
 
-				wantAlpha = append(wantAlpha, "alpha-unmapped", "shared-overflow")
-				wantBeta = append(wantBeta, "beta-overflow", "shared-overflow")
+				wantAlpha = append(wantAlpha, "alpha-unmapped", "shared-after")
+				wantBeta = append(wantBeta, "beta-after", "shared-after")
 				deliveredMu.Lock()
 				finalAlpha := slices.Clone(alphaDelivered)
 				finalBeta := slices.Clone(betaDelivered)
@@ -511,6 +505,236 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 				}
 			})
 		}
+	})
+
+	t.Run("stale unresolved tenant shedding prevents cross-tenant 503 beyond deferred buffer limits", func(t *testing.T) {
+		for _, limitCase := range []struct {
+			name      string
+			padBytes  int
+			fillCount int
+		}{
+			{name: "count limit", fillCount: maxDeferredDeliveries},
+			{name: "byte limit", padBytes: 1500 << 10, fillCount: 2},
+		} {
+			t.Run(limitCase.name, func(t *testing.T) {
+				secret := []byte("example-webhook-secret")
+				var alphaRecover atomic.Bool
+				var alphaDeliveries, betaDeliveries atomic.Int64
+				transport := func(organization tenant.Organization) (http.RoundTripper, error) {
+					return roundTripper(func(request *http.Request) (*http.Response, error) {
+						status, raw := http.StatusOK, `["example-org/beta"]`
+						switch request.URL.Path {
+						case "/internal/v1/github/repositories":
+							if organization.ID == "org_alpha" {
+								if !alphaRecover.Load() {
+									status, raw = http.StatusServiceUnavailable, ""
+								} else {
+									raw = `["example-org/alpha"]`
+								}
+							}
+						case "/internal/v1/github/webhook":
+							switch organization.ID {
+							case "org_alpha":
+								alphaDeliveries.Add(1)
+							case "org_beta":
+								betaDeliveries.Add(1)
+							default:
+								t.Errorf("unexpected webhook target=%s", organization.ID)
+							}
+							status, raw = http.StatusAccepted, `{"duplicate":false}`
+						default:
+							return nil, errors.New("unexpected tenant request")
+						}
+						return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(raw)), Request: request}, nil
+					}), nil
+				}
+				caller := tenantcall.New(tenantcall.Deps{Issuer: "entry", SigningKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), Now: time.Now, Transport: transport})
+				service := New(Deps{Secret: secret, Logger: slog.New(slog.DiscardHandler), OrganizationNotFound: errors.New("organization is not registered"), ServiceCall: caller.ServiceCall, Claims: caller.Claims, SignedCall: caller.SignedCall,
+					ReadyOrganization: func(_ context.Context, id string) (tenant.Organization, error) {
+						return tenant.Organization{ID: id, State: "ready", Generation: 1}, nil
+					},
+				})
+				entry := echo.New()
+				entry.POST("/api/v1/webhooks/github", service.Webhook)
+
+				alpha := tenant.Organization{ID: "org_alpha", State: "ready", Generation: 1}
+				beta := tenant.Organization{ID: "org_beta", State: "ready", Generation: 1}
+				pad := strings.Repeat("x", limitCase.padBytes)
+				webhook := func(repo, deliveryID string) *httptest.ResponseRecorder {
+					t.Helper()
+					payload := `{"repository":{"full_name":"` + repo + `"},"pad":"` + pad + `"}`
+					mac := hmac.New(sha256.New, secret)
+					_, _ = mac.Write([]byte(payload))
+					request := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/github", strings.NewReader(payload)).WithContext(t.Context())
+					request.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+					request.Header.Set("X-GitHub-Delivery", deliveryID)
+					request.Header.Set("X-GitHub-Event", "issues")
+					response := httptest.NewRecorder()
+					entry.ServeHTTP(response, request)
+					return response
+				}
+
+				service.BeginDiscovery()
+				service.DiscoverOrganizations(t.Context(), []tenant.Organization{alpha, beta})
+				service.FinishDiscovery()
+
+				for i := range limitCase.fillCount {
+					if response := webhook("example-org/beta", fmt.Sprintf("beta-%02d", i)); response.Code != http.StatusAccepted {
+						t.Fatalf("fill beta delivery %d status=%d body=%s", i, response.Code, response.Body.String())
+					}
+				}
+				for i := range 3 {
+					if response := webhook("example-org/beta", fmt.Sprintf("beta-beyond-%02d", i)); response.Code != http.StatusAccepted {
+						t.Fatalf("healthy beta delivery beyond buffer limit %d status=%d, want 202 body=%s", i, response.Code, response.Body.String())
+					}
+				}
+				if got, want := betaDeliveries.Load(), int64(limitCase.fillCount+3); got != want {
+					t.Fatalf("beta deliveries = %d, want %d", got, want)
+				}
+
+				service.githubRoutes.mu.Lock()
+				_, alphaStillUnresolved := service.githubRoutes.unresolved[alpha.ID]
+				alphaStillUnavailable := service.githubRoutes.unavailable[alpha.ID]
+				deferredLen := len(service.githubRoutes.deferred)
+				deferredBytes := service.githubRoutes.deferredBytes
+				service.githubRoutes.mu.Unlock()
+				if alphaStillUnresolved || !alphaStillUnavailable || deferredLen != 0 || deferredBytes != 0 {
+					t.Fatalf("expected stale alpha shed from unresolved while remaining unavailable: unresolved=%t unavailable=%t deferred=%d bytes=%d", alphaStillUnresolved, alphaStillUnavailable, deferredLen, deferredBytes)
+				}
+
+				if response := webhook("example-org/alpha", "alpha-unmapped"); response.Code != http.StatusServiceUnavailable {
+					t.Fatalf("unmapped alpha repo after shed status=%d, want 503 body=%s", response.Code, response.Body.String())
+				}
+
+				alphaRecover.Store(true)
+				if err := service.Refresh(t.Context(), alpha); err != nil {
+					t.Fatal(err)
+				}
+				if response := webhook("example-org/alpha", "alpha-recovered"); response.Code != http.StatusAccepted || alphaDeliveries.Load() != 1 {
+					t.Fatalf("alpha delivery after recovery status=%d alphaDeliveries=%d body=%s", response.Code, alphaDeliveries.Load(), response.Body.String())
+				}
+			})
+		}
+
+		t.Run("sheds only oldest stale unresolved tenant while preserving newer unresolved tenant replay", func(t *testing.T) {
+			secret := []byte("example-webhook-secret")
+			var gammaRecover atomic.Bool
+			var deliveredMu sync.Mutex
+			gammaDelivered := make([]string, 0)
+			betaDelivered := make([]string, 0)
+			transport := func(organization tenant.Organization) (http.RoundTripper, error) {
+				return roundTripper(func(request *http.Request) (*http.Response, error) {
+					status, raw := http.StatusOK, `["example-org/beta","example-org/shared-gamma"]`
+					switch request.URL.Path {
+					case "/internal/v1/github/repositories":
+						switch organization.ID {
+						case "org_alpha":
+							status, raw = http.StatusServiceUnavailable, ""
+						case "org_gamma":
+							if !gammaRecover.Load() {
+								status, raw = http.StatusServiceUnavailable, ""
+							} else {
+								raw = `["example-org/gamma","example-org/shared-gamma"]`
+							}
+						}
+					case "/internal/v1/github/webhook":
+						deliveryID := request.URL.Query().Get("delivery_id")
+						deliveredMu.Lock()
+						switch organization.ID {
+						case "org_beta":
+							betaDelivered = append(betaDelivered, deliveryID)
+						case "org_gamma":
+							gammaDelivered = append(gammaDelivered, deliveryID)
+						default:
+							t.Errorf("unexpected webhook target=%s", organization.ID)
+						}
+						deliveredMu.Unlock()
+						status, raw = http.StatusAccepted, `{"duplicate":false}`
+					default:
+						return nil, errors.New("unexpected tenant request")
+					}
+					return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(raw)), Request: request}, nil
+				}), nil
+			}
+			caller := tenantcall.New(tenantcall.Deps{Issuer: "entry", SigningKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), Now: time.Now, Transport: transport})
+			service := New(Deps{Secret: secret, Logger: slog.New(slog.DiscardHandler), OrganizationNotFound: errors.New("organization is not registered"), ServiceCall: caller.ServiceCall, Claims: caller.Claims, SignedCall: caller.SignedCall,
+				ReadyOrganization: func(_ context.Context, id string) (tenant.Organization, error) {
+					return tenant.Organization{ID: id, State: "ready", Generation: 1}, nil
+				},
+			})
+			entry := echo.New()
+			entry.POST("/api/v1/webhooks/github", service.Webhook)
+
+			alpha := tenant.Organization{ID: "org_alpha", State: "ready", Generation: 1}
+			beta := tenant.Organization{ID: "org_beta", State: "ready", Generation: 1}
+			gamma := tenant.Organization{ID: "org_gamma", State: "ready", Generation: 1}
+			webhook := func(repo, deliveryID string) *httptest.ResponseRecorder {
+				t.Helper()
+				payload := `{"repository":{"full_name":"` + repo + `"}}`
+				mac := hmac.New(sha256.New, secret)
+				_, _ = mac.Write([]byte(payload))
+				request := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/github", strings.NewReader(payload)).WithContext(t.Context())
+				request.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+				request.Header.Set("X-GitHub-Delivery", deliveryID)
+				request.Header.Set("X-GitHub-Event", "issues")
+				response := httptest.NewRecorder()
+				entry.ServeHTTP(response, request)
+				return response
+			}
+
+			service.BeginDiscovery()
+			service.DiscoverOrganizations(t.Context(), []tenant.Organization{alpha, beta})
+			service.FinishDiscovery()
+
+			const beforeGamma = 40
+			for i := range beforeGamma {
+				if response := webhook("example-org/beta", fmt.Sprintf("beta-early-%02d", i)); response.Code != http.StatusAccepted {
+					t.Fatalf("early beta delivery %d status=%d body=%s", i, response.Code, response.Body.String())
+				}
+			}
+
+			if err := service.Refresh(t.Context(), gamma); err == nil {
+				t.Fatal("expected initial gamma refresh failure")
+			}
+
+			wantGamma := make([]string, 0, maxDeferredDeliveries-beforeGamma+1)
+			for i := range maxDeferredDeliveries - beforeGamma {
+				id := fmt.Sprintf("shared-gamma-%02d", i)
+				wantGamma = append(wantGamma, id)
+				if response := webhook("example-org/shared-gamma", id); response.Code != http.StatusAccepted {
+					t.Fatalf("shared-gamma delivery %s status=%d body=%s", id, response.Code, response.Body.String())
+				}
+			}
+			wantGamma = append(wantGamma, "shared-gamma-trigger")
+			if response := webhook("example-org/shared-gamma", "shared-gamma-trigger"); response.Code != http.StatusAccepted {
+				t.Fatalf("shared-gamma trigger delivery status=%d, want 202 body=%s", response.Code, response.Body.String())
+			}
+
+			service.githubRoutes.mu.Lock()
+			_, alphaUnresolved := service.githubRoutes.unresolved[alpha.ID]
+			_, gammaUnresolved := service.githubRoutes.unresolved[gamma.ID]
+			alphaUnavailable := service.githubRoutes.unavailable[alpha.ID]
+			deferredLen := len(service.githubRoutes.deferred)
+			service.githubRoutes.mu.Unlock()
+			if alphaUnresolved || !alphaUnavailable || !gammaUnresolved || deferredLen != len(wantGamma) {
+				t.Fatalf("expected only alpha shed and gamma preserved: alphaUnresolved=%t alphaUnavailable=%t gammaUnresolved=%t deferred=%d want=%d", alphaUnresolved, alphaUnavailable, gammaUnresolved, deferredLen, len(wantGamma))
+			}
+
+			gammaRecover.Store(true)
+			if err := service.Refresh(t.Context(), gamma); err != nil {
+				t.Fatal(err)
+			}
+			deliveredMu.Lock()
+			gotGamma := slices.Clone(gammaDelivered)
+			gotBetaCount := len(betaDelivered)
+			deliveredMu.Unlock()
+			if !slices.Equal(gotGamma, wantGamma) {
+				t.Fatalf("gamma reconciled deliveries = %v, want %v", gotGamma, wantGamma)
+			}
+			if wantBetaCount := beforeGamma + len(wantGamma); gotBetaCount != wantBetaCount {
+				t.Fatalf("beta delivery count = %d, want %d", gotBetaCount, wantBetaCount)
+			}
+		})
 	})
 
 	t.Run("pending repositories are bounded per organization with oldest eviction and deferred reconciliation", func(t *testing.T) {
@@ -944,16 +1168,16 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 	t.Run("unresolved heap tracks minimum cursor across out-of-order recovery and partial advancement", func(t *testing.T) {
 		var routes githubRoutes
 		routes.markUnresolvedLocked("org_a")
-		if !routes.recordDeferredLocked("example-org/r1", "/p1", []byte("111"), []string{"org_healthy"}) {
-			t.Fatal("failed to record d1")
+		if shed, _ := routes.recordDeferredLocked("example-org/r1", "/p1", []byte("111"), []string{"org_healthy"}); shed != 0 {
+			t.Fatalf("unexpected shed recording d1: %d", shed)
 		}
 		routes.markUnresolvedLocked("org_b")
-		if !routes.recordDeferredLocked("example-org/r2", "/p2", []byte("2222"), []string{"org_healthy"}) {
-			t.Fatal("failed to record d2")
+		if shed, _ := routes.recordDeferredLocked("example-org/r2", "/p2", []byte("2222"), []string{"org_healthy"}); shed != 0 {
+			t.Fatalf("unexpected shed recording d2: %d", shed)
 		}
 		routes.markUnresolvedLocked("org_c")
-		if !routes.recordDeferredLocked("example-org/r3", "/p3", []byte("33333"), []string{"org_healthy"}) {
-			t.Fatal("failed to record d3")
+		if shed, _ := routes.recordDeferredLocked("example-org/r3", "/p3", []byte("33333"), []string{"org_healthy"}); shed != 0 {
+			t.Fatalf("unexpected shed recording d3: %d", shed)
 		}
 
 		routes.deleteUnresolvedLocked("org_c")
