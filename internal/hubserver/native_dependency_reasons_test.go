@@ -12,9 +12,13 @@ import (
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/hubmaintenance"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/workitemread"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -322,6 +326,98 @@ func TestNativeDependencyBatchHydratesRelationshipFacts(t *testing.T) {
 				if len(issue.Blockers) != 1 || issue.Blockers[0].ID != blocker.WorkItemID || issue.Blockers[0].Title != "Shared foundation" || issue.DependencyReady || len(issue.Related) != 1 || issue.Related[0].ID != blocker.WorkItemID {
 					t.Fatalf("dependent hydration: %+v", issue)
 				}
+			}
+		})
+	}
+}
+
+func TestHydrateRelationshipFactsClearsBasisForHiddenCrossProjectDependency(t *testing.T) {
+	t.Parallel()
+	f := newDefaultNativeFixture(t, Config{})
+	if err := f.service.stopGitHubWebhookMaintenance(); err != nil {
+		t.Fatal(err)
+	}
+	org := f.project.OrganizationID
+	primary := f.project.ID
+	hiddenProject := tracker.ProjectID("prj_hidden_cross")
+	deletedProject := tracker.ProjectID("prj_deleted_cross")
+	now := f.service.config.Clock().UTC()
+	const scopedCredentialID = "credential_scoped_worker"
+
+	sameDependent := f.create(t, "Same-project dependent")
+	sameBlocker := f.create(t, "Same-project blocker")
+	hiddenDependent := f.create(t, "Hidden cross-project dependent")
+	deletedDependent := f.create(t, "Deleted cross-project dependent")
+
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+		if _, err := w.CreateProject(t.Context(), corestore.Project{OrganizationID: org, ID: hiddenProject, Name: "Hidden project", Slug: "hidden-project", Profile: "native"}); err != nil {
+			return err
+		}
+		if _, err := w.CreateProject(t.Context(), corestore.Project{OrganizationID: org, ID: deletedProject, Name: "Deleted project", Slug: "deleted-project", Profile: "native", DeletedAt: &now}); err != nil {
+			return err
+		}
+		if err := w.CreateAccessCredential(t.Context(), accessstore.Credential{
+			OrganizationID: org, ID: scopedCredentialID, Name: "Scoped operator", Hash: "scoped-hash",
+			Scope: "operator", NativeOnly: true, CreatedAt: now, UpdatedAt: now, KeyScope: "read", ProjectAccess: "selected", Kind: "service",
+		}); err != nil {
+			return err
+		}
+		if err := w.SetAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: org, TokenID: scopedCredentialID, ProjectID: primary}); err != nil {
+			return err
+		}
+		for _, item := range []corestore.WorkItem{
+			{OrganizationID: org, ProjectID: hiddenProject, NativeID: "wi_hidden_blocker", Number: 1, Title: "Hidden blocker", ActorKind: new("human"), ActorPrincipalID: new("principal_other")},
+			{OrganizationID: org, ProjectID: deletedProject, NativeID: "wi_deleted_blocker", Number: 1, Title: "Deleted blocker", ActorKind: new("human"), ActorPrincipalID: new("principal_other")},
+		} {
+			if _, err := w.CreateWorkItem(t.Context(), item); err != nil {
+				return err
+			}
+		}
+		for _, edge := range []corestore.Relationship{
+			{OrganizationID: org, ProjectID: primary, WorkItemID: sameDependent.WorkItemID, RelatedProjectID: primary, RelatedWorkItemID: sameBlocker.WorkItemID, Type: "dependency"},
+			{OrganizationID: org, ProjectID: primary, WorkItemID: hiddenDependent.WorkItemID, RelatedProjectID: hiddenProject, RelatedWorkItemID: "wi_hidden_blocker", Type: "dependency"},
+			{OrganizationID: org, ProjectID: primary, WorkItemID: deletedDependent.WorkItemID, RelatedProjectID: deletedProject, RelatedWorkItemID: "wi_deleted_blocker", Type: "dependency"},
+		} {
+			if err := w.SetRelationship(t.Context(), edge, "add", now); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	scoped := hubscope.NativeScope{
+		Organization: org,
+		Project:      primary,
+		Credential:   hubapi.APICredential{ID: scopedCredentialID, Hash: "scoped-hash", Scope: hubapi.APIScopeOperator},
+	}
+	admin := analyticsTestScope(t, f)
+
+	for _, tc := range []struct {
+		name      string
+		scope     hubscope.NativeScope
+		item      tracker.NativeWorkItemID
+		wantBasis string
+	}{
+		{name: "unauthorized cross-project blocker clears basis", scope: scoped, item: hiddenDependent.WorkItemID, wantBasis: ""},
+		{name: "deleted cross-project blocker clears basis", scope: admin, item: deletedDependent.WorkItemID, wantBasis: ""},
+		{name: "same-project blocker keeps basis", scope: scoped, item: sameDependent.WorkItemID, wantBasis: workitemread.DependencyBasis([]string{string(sameBlocker.WorkItemID)})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			single := &tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: org, ProjectID: primary, WorkItemID: tc.item}}
+			if err := f.service.hydrateWorkItemRelationshipFacts(t.Context(), tc.scope, single); err != nil {
+				t.Fatal(err)
+			}
+			if single.BlockedReason.CurrentBasis != tc.wantBasis {
+				t.Fatalf("single hydration CurrentBasis=%q, want %q", single.BlockedReason.CurrentBasis, tc.wantBasis)
+			}
+			batch := &tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: org, ProjectID: primary, WorkItemID: tc.item}}
+			if err := f.service.hydrateWorkItemRelationshipFactsPage(t.Context(), tc.scope, []*tracker.NativeIssue{batch}); err != nil {
+				t.Fatal(err)
+			}
+			if batch.BlockedReason.CurrentBasis != tc.wantBasis {
+				t.Fatalf("batch hydration CurrentBasis=%q, want %q", batch.BlockedReason.CurrentBasis, tc.wantBasis)
 			}
 		})
 	}

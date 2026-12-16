@@ -70,6 +70,14 @@ func (rd Reader) HydrateRelationshipFacts(ctx context.Context, scope hubscope.Na
 		visible := authorizedProjects[relation.RelatedProjectID]
 		visible = visible && scope.ReporterOwns(tracker.Actor{PrincipalID: hubapi.StringValue(relation.ActorPrincipalID)})
 		if !visible {
+			if relation.Type == "dependency" && scope.ReporterRestriction() == nil && relation.RelatedProjectID != scope.Project {
+				switch relation.Direction {
+				case "blocked_by":
+					edges.privateBlocked = true
+				case "blocks":
+					edges.privateUnblocks = true
+				}
+			}
 			continue
 		}
 		if relation.Type == "dependency" {
