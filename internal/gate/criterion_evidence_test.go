@@ -11,6 +11,8 @@ func TestCriterionEvidencePolicyAndParaphraseTolerance(t *testing.T) {
 	head, tree := "head123", "tree123"
 	passedCommand := CommandResult{ReceiptID: "rcpt-1", Command: "go test ./...", HeadSHA: head, TreeSHA: tree, ExitCode: 0}
 	failedCommand := CommandResult{ReceiptID: "rcpt-fail", Command: "go test ./...", HeadSHA: head, TreeSHA: tree, ExitCode: 1}
+	staleHeadCommand := CommandResult{ReceiptID: "rcpt-stale-head", Command: "go test ./...", HeadSHA: "older-head", TreeSHA: tree, ExitCode: 0}
+	staleTreeCommand := CommandResult{ReceiptID: "rcpt-stale-tree", Command: "go test ./...", HeadSHA: head, TreeSHA: "older-tree", ExitCode: 0}
 	attachmentRead := AttachmentRead{ReceiptID: "att-1", AttachmentID: "asset-1", SHA256: "abc", HeadSHA: head, TreeSHA: tree}
 
 	for _, tc := range []struct {
@@ -180,6 +182,47 @@ func TestCriterionEvidencePolicyAndParaphraseTolerance(t *testing.T) {
 			wantDecision:    true,
 			wantAction:      ActionRework,
 		},
+		{
+			name:            "stale head command receipt is rejected",
+			policy:          UnverifiedCriteriaRework,
+			criteria:        []string{"Focused PostgreSQL test passes"},
+			entries:         []CriterionEvidence{{Criterion: "Focused PostgreSQL test passes", Kind: EvidenceReceipt, Reference: "go test ./...", ReceiptIDs: []string{"rcpt-stale-head"}, Behavior: "Ran on older head"}},
+			wantVerdict:     ValidatorVerdictRework,
+			wantNotVerified: []string{"Focused PostgreSQL test passes"},
+			wantDecision:    true,
+			wantAction:      ActionRework,
+		},
+		{
+			name:            "stale tree command receipt is rejected",
+			policy:          UnverifiedCriteriaRework,
+			criteria:        []string{"Focused PostgreSQL test passes"},
+			entries:         []CriterionEvidence{{Criterion: "Focused PostgreSQL test passes", Kind: EvidenceReceipt, Reference: "go test ./...", ReceiptIDs: []string{"rcpt-stale-tree"}, Behavior: "Ran on older tree"}},
+			wantVerdict:     ValidatorVerdictRework,
+			wantNotVerified: []string{"Focused PostgreSQL test passes"},
+			wantDecision:    true,
+			wantAction:      ActionRework,
+		},
+		{
+			name:            "worker-only fabricated receipt ID is rejected",
+			policy:          UnverifiedCriteriaRework,
+			criteria:        []string{"Focused PostgreSQL test passes"},
+			entries:         []CriterionEvidence{{Criterion: "Focused PostgreSQL test passes", Kind: EvidenceReceipt, Reference: "pg.log", ReceiptIDs: []string{"worker:pg-integration.log"}, Behavior: "Worker claimed pass"}},
+			wantVerdict:     ValidatorVerdictRework,
+			wantNotVerified: []string{"Focused PostgreSQL test passes"},
+			wantDecision:    true,
+			wantAction:      ActionRework,
+		},
+		{
+			name:            "stale head attachment read is rejected",
+			policy:          UnverifiedCriteriaRework,
+			criteria:        []string{"Focused PostgreSQL test passes"},
+			entries:         []CriterionEvidence{{Criterion: "Focused PostgreSQL test passes", Kind: EvidenceAttachment, Reference: "pg.log", ReceiptIDs: []string{"attachment:att_stale:sha"}, Behavior: "Inspected on older head"}},
+			extraReads:      []AttachmentRead{{ReceiptID: "attachment:att_stale:sha", AttachmentID: "att_stale", SHA256: "sha", ProjectID: "prj_example", HeadSHA: "older-head", TreeSHA: tree}},
+			wantVerdict:     ValidatorVerdictRework,
+			wantNotVerified: []string{"Focused PostgreSQL test passes"},
+			wantDecision:    true,
+			wantAction:      ActionRework,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			score := tc.score
@@ -193,7 +236,7 @@ func TestCriterionEvidencePolicyAndParaphraseTolerance(t *testing.T) {
 				Score:            score,
 				HeadSHA:          head,
 				VersionID:        "ver-1",
-				Commands:         []CommandResult{passedCommand, failedCommand},
+				Commands:         []CommandResult{passedCommand, failedCommand, staleHeadCommand, staleTreeCommand},
 				AttachmentReads:  reads,
 				CriteriaEvidence: tc.entries,
 				Findings:         tc.findings,
