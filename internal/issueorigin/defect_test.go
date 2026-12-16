@@ -1,6 +1,11 @@
 package issueorigin
 
-import "testing"
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+)
 
 func TestDefectFingerprint(t *testing.T) {
 	t.Parallel()
@@ -39,4 +44,193 @@ func TestDefectFingerprint(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDefectKeysSubtestFiltering(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name string
+		body string
+		want []string
+	}{
+		{
+			name: "nested subtest suppresses all ancestors",
+			body: strings.Join([]string{
+				"--- FAIL: TestJourney (0.01s)",
+				"    --- FAIL: TestJourney/sub (0.01s)",
+				"        --- FAIL: TestJourney/sub/leaf (0.01s)",
+				"FAIL example/hub 0.02s",
+			}, "\n"),
+			want: []string{"go-test:example/hub:TestJourney/sub/leaf"},
+		},
+		{
+			name: "punctuation sibling between parent and subtest still suppresses parent",
+			body: strings.Join([]string{
+				"--- FAIL: TestJourney (0.01s)",
+				"--- FAIL: TestJourney-1 (0.01s)",
+				"--- FAIL: TestJourney.2 (0.01s)",
+				"    --- FAIL: TestJourney/floor (0.01s)",
+				"FAIL example/hub 0.02s",
+			}, "\n"),
+			want: []string{
+				"go-test:example/hub:TestJourney-1",
+				"go-test:example/hub:TestJourney.2",
+				"go-test:example/hub:TestJourney/floor",
+			},
+		},
+		{
+			name: "non-slash prefix is not treated as parent",
+			body: strings.Join([]string{
+				"--- FAIL: TestJourney (0.01s)",
+				"--- FAIL: TestJourneyExtra (0.01s)",
+				"FAIL example/hub 0.02s",
+			}, "\n"),
+			want: []string{
+				"go-test:example/hub:TestJourney",
+				"go-test:example/hub:TestJourneyExtra",
+			},
+		},
+		{
+			name: "duplicate lines deduplicated before filtering",
+			body: strings.Join([]string{
+				"--- FAIL: TestJourney (0.01s)",
+				"--- FAIL: TestJourney (0.02s)",
+				"    --- FAIL: TestJourney/floor (0.01s)",
+				"    --- FAIL: TestJourney/floor (0.02s)",
+				"FAIL example/hub 0.02s",
+			}, "\n"),
+			want: []string{"go-test:example/hub:TestJourney/floor"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			want := make([]string, len(test.want))
+			for i, key := range test.want {
+				want[i] = Fingerprint(key)
+			}
+			slices.Sort(want)
+			if got := DefectKeys(test.body); !slices.Equal(got, want) {
+				t.Fatalf("DefectKeys = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestSameDefect(t *testing.T) {
+	t.Parallel()
+	subtestBody := "--- FAIL: TestJourney (0.01s)\n    --- FAIL: TestJourney/floor (0.01s)\nFAIL example/hub 0.02s"
+	subtestKey := Fingerprint("go-test:example/hub:TestJourney/floor")
+	diagBody := "internal/hub/pool.go:23:4: undefined: capacity"
+	otherDiagBody := "internal/hub/other.go:10:2: undefined: missing"
+
+	for _, test := range []struct {
+		name     string
+		previous string
+		incoming string
+		want     bool
+	}{
+		{
+			name:     "unstamped previous",
+			previous: subtestBody,
+			incoming: Stamp(subtestBody, Origin{Kind: "worker", Fingerprint: "fp-a"}),
+			want:     false,
+		},
+		{
+			name:     "matching origin fingerprint",
+			previous: Stamp("body one", Origin{Kind: "routine", Fingerprint: "fp-same"}),
+			incoming: Stamp("body two", Origin{Kind: "audit", Fingerprint: "fp-same"}),
+			want:     true,
+		},
+		{
+			name:     "non-worker kinds do not match by body defect alone",
+			previous: Stamp(subtestBody, Origin{Kind: "routine", Fingerprint: "fp-a"}),
+			incoming: Stamp(subtestBody, Origin{Kind: "audit", Fingerprint: "fp-b"}),
+			want:     false,
+		},
+		{
+			name:     "worker incoming matches previous origin via defect key",
+			previous: Stamp("scheduled report", Origin{Kind: "routine", Fingerprint: subtestKey}),
+			incoming: Stamp(subtestBody, Origin{Kind: "worker", Fingerprint: "fp-worker"}),
+			want:     true,
+		},
+		{
+			name:     "worker previous matches incoming origin via defect key",
+			previous: Stamp(subtestBody, Origin{Kind: "worker", Fingerprint: "fp-worker"}),
+			incoming: Stamp("scheduled report", Origin{Kind: "routine", Fingerprint: subtestKey}),
+			want:     true,
+		},
+		{
+			name:     "worker matches via shared body defect key",
+			previous: Stamp(diagBody+"\n"+subtestBody, Origin{Kind: "routine", Fingerprint: "fp-a"}),
+			incoming: Stamp(otherDiagBody+"\n"+subtestBody, Origin{Kind: "worker", Fingerprint: "fp-b"}),
+			want:     true,
+		},
+		{
+			name:     "worker disjoint defects do not match",
+			previous: Stamp(diagBody, Origin{Kind: "worker", Fingerprint: "fp-a"}),
+			incoming: Stamp(otherDiagBody, Origin{Kind: "worker", Fingerprint: "fp-b"}),
+			want:     false,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := SameDefect(test.previous, test.incoming); got != test.want {
+				t.Fatalf("SameDefect = %t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
+func TestDefectLargeInput(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ten thousand failed test lines", func(t *testing.T) {
+		var body strings.Builder
+		const groups = 2500
+		for i := range groups {
+			fmt.Fprintf(&body, "--- FAIL: TestCase%04d (0.01s)\n", i)
+			fmt.Fprintf(&body, "--- FAIL: TestCase%04d-1 (0.01s)\n", i)
+			fmt.Fprintf(&body, "    --- FAIL: TestCase%04d/sub (0.01s)\n", i)
+			fmt.Fprintf(&body, "        --- FAIL: TestCase%04d/sub/leaf (0.01s)\n", i)
+		}
+		body.WriteString("FAIL example/hub 1.00s\n")
+
+		keys := DefectKeys(body.String())
+		wantCount := groups * 2
+		if len(keys) != wantCount {
+			t.Fatalf("len(DefectKeys) = %d, want %d", len(keys), wantCount)
+		}
+		if slices.Contains(keys, Fingerprint("go-test:example/hub:TestCase0000")) {
+			t.Fatalf("parent test key should be suppressed")
+		}
+		if slices.Contains(keys, Fingerprint("go-test:example/hub:TestCase0000/sub")) {
+			t.Fatalf("intermediate subtest key should be suppressed")
+		}
+		if !slices.Contains(keys, Fingerprint("go-test:example/hub:TestCase0000-1")) {
+			t.Fatalf("hyphenated sibling key missing")
+		}
+		if !slices.Contains(keys, Fingerprint("go-test:example/hub:TestCase0000/sub/leaf")) {
+			t.Fatalf("leaf subtest key missing")
+		}
+	})
+
+	t.Run("thousands of diagnostics in SameDefect", func(t *testing.T) {
+		const entries = 3000
+		var previous, disjoint, matching strings.Builder
+		for i := range entries {
+			fmt.Fprintf(&previous, "internal/pkg/prev_%04d.go:10:2: undefined: prev%d\n", i, i)
+			fmt.Fprintf(&disjoint, "internal/pkg/next_%04d.go:10:2: undefined: next%d\n", i, i)
+			fmt.Fprintf(&matching, "internal/pkg/next_%04d.go:10:2: undefined: next%d\n", i, i)
+		}
+		fmt.Fprintf(&matching, "internal/pkg/prev_%04d.go:99:1: undefined: prev%d\n", entries-1, entries-1)
+
+		prevStamped := Stamp(previous.String(), Origin{Kind: "worker", Fingerprint: "fp-prev"})
+		disjointStamped := Stamp(disjoint.String(), Origin{Kind: "worker", Fingerprint: "fp-disjoint"})
+		matchStamped := Stamp(matching.String(), Origin{Kind: "worker", Fingerprint: "fp-match"})
+
+		if SameDefect(prevStamped, disjointStamped) {
+			t.Fatalf("SameDefect(disjoint) = true, want false")
+		}
+		if !SameDefect(prevStamped, matchStamped) {
+			t.Fatalf("SameDefect(matching) = false, want true")
+		}
+	})
 }
