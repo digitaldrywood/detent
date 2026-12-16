@@ -662,11 +662,150 @@ func TestWorkerRefusesUnapprovedCommand(t *testing.T) {
 
 func TestBoundedBufferKeepsTail(t *testing.T) {
 	t.Parallel()
-	buf := &boundedBuffer{limit: 10}
-	_, _ = buf.Write([]byte("12345678"))
-	_, _ = buf.Write([]byte("abcdefFAIL"))
-	if got := string(buf.data); got != "abcdefFAIL" {
-		t.Fatalf("boundedBuffer kept %q, want tail %q", got, "abcdefFAIL")
+	tests := []struct {
+		name          string
+		limit         int
+		writes        []string
+		want          string
+		wantTruncated bool
+	}{
+		{
+			name:          "exact fit is not truncated",
+			limit:         10,
+			writes:        []string{"12345", "67890"},
+			want:          "1234567890",
+			wantTruncated: false,
+		},
+		{
+			name:          "overflow across writes keeps tail",
+			limit:         10,
+			writes:        []string{"12345678", "abcdefFAIL"},
+			want:          "abcdefFAIL",
+			wantTruncated: true,
+		},
+		{
+			name:          "single oversized write keeps tail within cap",
+			limit:         10,
+			writes:        []string{strings.Repeat("x", 1024) + "END-MARKER"},
+			want:          "END-MARKER",
+			wantTruncated: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := &boundedBuffer{limit: tc.limit}
+			for _, chunk := range tc.writes {
+				n, err := buf.Write([]byte(chunk))
+				if err != nil || n != len(chunk) {
+					t.Fatalf("Write() = (%d, %v), want (%d, nil)", n, err, len(chunk))
+				}
+			}
+			if got := buf.String(); got != tc.want {
+				t.Fatalf("boundedBuffer kept %q, want %q", got, tc.want)
+			}
+			if got := buf.Truncated(); got != tc.wantTruncated {
+				t.Fatalf("Truncated() = %v, want %v", got, tc.wantTruncated)
+			}
+			if len(buf.data) > tc.limit || cap(buf.data) > tc.limit {
+				t.Fatalf("retained slice len=%d cap=%d exceeds limit=%d", len(buf.data), cap(buf.data), tc.limit)
+			}
+		})
+	}
+}
+
+func TestRunGitBoundsCapturedOutput(t *testing.T) {
+	t.Parallel()
+	_, workDir := initTestRepo(t)
+
+	const expectedCap = defaultGitOutputLimit
+	const headMarker = "HEAD-EVICTED-MARKER"
+	const tailMarker = "TAIL-DIAGNOSTIC-MARKER"
+
+	payload := headMarker + "\n" + strings.Repeat("0123456789abcdef\n", (expectedCap*4)/17) + tailMarker + "\n"
+	largeFile := filepath.Join(workDir, "large.txt")
+	if err := os.WriteFile(largeFile, []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oid, err := runGit(t.Context(), workDir, nil, "hash-object", "-w", largeFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "main.go"), []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name         string
+		args         []string
+		wantErr      bool
+		wantBounded  bool
+		wantContains string
+		wantAbsent   string
+	}{
+		{
+			name:         "large stdout stays within cap and keeps tail",
+			args:         []string{"cat-file", "blob", oid},
+			wantErr:      false,
+			wantBounded:  true,
+			wantContains: tailMarker,
+			wantAbsent:   headMarker,
+		},
+		{
+			name:         "large error output stays within cap and keeps diagnostic tail",
+			args:         []string{"diff", "--exit-code", "--", "main.go"},
+			wantErr:      true,
+			wantBounded:  true,
+			wantContains: tailMarker,
+			wantAbsent:   headMarker,
+		},
+		{
+			name:         "small error preserves diagnostic without truncation",
+			args:         []string{"rev-parse", "--verify", "refs/heads/does-not-exist"},
+			wantErr:      true,
+			wantBounded:  false,
+			wantContains: "does-not-exist",
+			wantAbsent:   "output truncated",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runGit(t.Context(), workDir, nil, tc.args...)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("runGit(%v) succeeded, want error", tc.args)
+				}
+				msg := err.Error()
+				if tc.wantBounded {
+					if len(msg) > expectedCap+256 {
+						t.Fatalf("error length = %d, want <= %d", len(msg), expectedCap+256)
+					}
+					if !strings.Contains(msg, "output truncated") {
+						t.Fatalf("error missing truncation indicator: %q", msg[:min(len(msg), 200)])
+					}
+				}
+				if !strings.Contains(msg, tc.wantContains) {
+					t.Fatalf("error missing %q", tc.wantContains)
+				}
+				if tc.wantAbsent != "" && strings.Contains(msg, tc.wantAbsent) {
+					t.Fatalf("error unexpectedly retained %q", tc.wantAbsent)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("runGit(%v) error = %v", tc.args, err)
+			}
+			if len(out) > expectedCap {
+				t.Fatalf("output length = %d, want <= %d", len(out), expectedCap)
+			}
+			if !strings.Contains(out, tc.wantContains) {
+				t.Fatalf("output missing %q", tc.wantContains)
+			}
+			if tc.wantAbsent != "" && strings.Contains(out, tc.wantAbsent) {
+				t.Fatalf("output unexpectedly retained %q", tc.wantAbsent)
+			}
+		})
 	}
 }
 

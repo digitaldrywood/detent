@@ -100,6 +100,8 @@ func PushScratchRef(ctx context.Context, workspacePath, remote, sha, ref string)
 	return nil
 }
 
+const defaultGitOutputLimit = 64 << 10
+
 func runGit(ctx context.Context, dir string, env []string, args ...string) (string, error) {
 	// #nosec G204 -- fixed git binary with validated arguments
 	cmd := exec.CommandContext(ctx, "git", args...)
@@ -107,9 +109,18 @@ func runGit(ctx context.Context, dir string, env []string, args ...string) (stri
 	if env != nil {
 		cmd.Env = env
 	}
-	out, err := cmd.CombinedOutput()
-	trimmed := strings.TrimSpace(string(out))
+	buf := &boundedBuffer{limit: defaultGitOutputLimit}
+	cmd.Stdout = buf
+	cmd.Stderr = buf
+	err := cmd.Run()
+	trimmed := strings.TrimSpace(buf.String())
 	if err != nil {
+		if buf.Truncated() {
+			if trimmed != "" {
+				return "", fmt.Errorf("git %s: %w (output truncated to last %d bytes: %s)", strings.Join(args, " "), err, buf.limit, trimmed)
+			}
+			return "", fmt.Errorf("git %s: %w (output truncated to last %d bytes)", strings.Join(args, " "), err, buf.limit)
+		}
 		if trimmed != "" {
 			return "", fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, trimmed)
 		}
