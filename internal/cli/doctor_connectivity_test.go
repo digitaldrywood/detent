@@ -51,22 +51,22 @@ func TestCheckDoctorHubConnectivity(t *testing.T) {
 		check := checkDoctorHubConnectivity(context.Background(), cfg, doctorDeps{
 			hubConnectivityProbe: func(context.Context, globalconfig.Config) (hubclientapi.ConnectivityProbeResult, *runnerauth.ConnectivitySummary) {
 				return hubclientapi.ConnectivityProbeResult{
-						Reachable:  true,
-						StatusCode: 200,
-						Timings: hubclientapi.RequestTimings{
-							RequestID: "req_recovered",
-							Total:     25 * time.Millisecond,
-						},
-					}, &runnerauth.ConnectivitySummary{
-						RecentFailureCount: 4,
-						LongestStallMS:     30000,
-						LastClassification: runnerauth.ConnectivityClassificationRouteToHub,
-						LastFailurePhase:   runnerauth.ConnectivityPhaseWaitFirstByte,
-						PhaseCounts: runnerauth.ConnectivityPhaseCounts{
-							WaitFirstByte: 3,
-							Connect:       1,
-						},
-					}
+					Reachable:  true,
+					StatusCode: 200,
+					Timings: hubclientapi.RequestTimings{
+						RequestID: "req_recovered",
+						Total:     25 * time.Millisecond,
+					},
+				}, &runnerauth.ConnectivitySummary{
+					RecentFailureCount: 4,
+					LongestStallMS:     30000,
+					LastClassification: runnerauth.ConnectivityClassificationRouteToHub,
+					LastFailurePhase:   runnerauth.ConnectivityPhaseWaitFirstByte,
+					PhaseCounts: runnerauth.ConnectivityPhaseCounts{
+						WaitFirstByte: 3,
+						Connect:       1,
+					},
+				}
 			},
 		})
 		if check.Status != doctorWarn {
