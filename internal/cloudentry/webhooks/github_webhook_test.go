@@ -1676,7 +1676,7 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 			t.Fatalf("send(beta-old) status=%d, want 202", code)
 		}
 		clockMu.Lock()
-		now = now.Add(2 * time.Hour)
+		now = now.Add(25 * time.Hour)
 		clockMu.Unlock()
 		if code := send("beta-recent"); code != http.StatusAccepted {
 			t.Fatalf("send(beta-recent) status=%d, want 202", code)

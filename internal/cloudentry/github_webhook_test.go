@@ -1432,6 +1432,13 @@ func TestSharedEntryGitHubWebhookDeferredDeliverySurvivesRestart(t *testing.T) {
 	var releaseReplayOnce sync.Once
 	releaseReplay := func() { releaseReplayOnce.Do(func() { close(releaseAlphaReplay) }) }
 	t.Cleanup(releaseReplay)
+	var clockMu sync.Mutex
+	now := time.Now().UTC()
+	currentTime := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
 	var deliveredMu sync.Mutex
 	alphaDelivered := make([]string, 0)
 	betaDelivered := make([]string, 0)
@@ -1439,6 +1446,7 @@ func TestSharedEntryGitHubWebhookDeferredDeliverySurvivesRestart(t *testing.T) {
 	var capturedCfg Config
 	f := newEntryFixture(t, func(cfg *Config) {
 		cfg.GitHubWebhookSecret = secret
+		cfg.Now = currentTime
 		baseTransport := cfg.Transport
 		cfg.Transport = func(organization Organization) (http.RoundTripper, error) {
 			next, err := baseTransport(organization)
@@ -1573,6 +1581,13 @@ func TestSharedEntryGitHubWebhookDeferredDeliverySurvivesRestart(t *testing.T) {
 		t.Fatalf("beta deliveries before restart = %v", preBeta)
 	}
 
+	// Advance past 24 hours and prune while Alpha is still unresolved; the
+	// acknowledged shared delivery must remain intact for Alpha's recovery.
+	clockMu.Lock()
+	now = now.Add(25 * time.Hour)
+	clockMu.Unlock()
+	svc1.githubWebhooks.PruneDeferred(t.Context())
+
 	// Simulate full service restart between acceptance and Alpha's recovery.
 	if err := svc1.Close(); err != nil {
 		t.Fatalf("close svc1: %v", err)
@@ -1582,7 +1597,11 @@ func TestSharedEntryGitHubWebhookDeferredDeliverySurvivesRestart(t *testing.T) {
 
 	// Instance 2: Loads unresolved orgs from PostgreSQL, clears discoveryPending before replaying Alpha.
 	svc2 := openService(false)
-	<-alphaReplayStarted
+	select {
+	case <-alphaReplayStarted:
+	case <-svc2.webhookDiscoveryDone:
+		t.Fatal("alpha startup discovery completed without replaying deferred delivery")
+	}
 
 	// While Alpha's startup replay is paused, Beta's exclusive webhook must be accepted and delivered.
 	if resp := sendWebhook(svc2.Handler(), "example-org/beta", "beta-during-alpha-replay"); resp.Code != http.StatusAccepted {

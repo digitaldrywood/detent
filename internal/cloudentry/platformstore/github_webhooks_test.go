@@ -316,30 +316,41 @@ func TestGitHubWebhookDeferredDeliveriesBoundedPruneProgress(t *testing.T) {
 		t.Fatalf("alpha remaining retained deliveries = %d, want 4", len(remaining))
 	}
 
-	expiredKey := "platform/github-webhooks/deferred/expired-1.json"
-	if _, err := r.RecordGitHubWebhookDeferredDelivery(ctx, GitHubWebhookDeferredDelivery{
-		DeliveryID:       "expired-1",
+	agedKey := "platform/github-webhooks/deferred/aged-needed-1.json"
+	agedSeq, err := r.RecordGitHubWebhookDeferredDelivery(ctx, GitHubWebhookDeferredDelivery{
+		DeliveryID:       "aged-needed-1",
 		Repository:       "owner/shared",
-		Path:             "/internal/v1/github/webhook?delivery_id=expired-1",
-		PayloadObjectKey: expiredKey,
+		Path:             "/internal/v1/github/webhook?delivery_id=aged-needed-1",
+		PayloadObjectKey: agedKey,
 		PayloadSHA256:    "3333333333333333333333333333333333333333333333333333333333333333",
 		PayloadBytes:     40,
-		ReceivedAt:       t0.Add(-DefaultGitHubWebhookDeferredRetention - time.Minute),
-	}, []string{"org_beta"}, nil); err != nil {
-		t.Fatalf("RecordGitHubWebhookDeferredDelivery(expired-1) error = %v", err)
-	}
-	ttlRes, err := r.PruneGitHubWebhookDeferredDeliveries(ctx, GitHubWebhookPruneCursor{}, 16)
+		ReceivedAt:       t0.Add(-25 * time.Hour),
+	}, []string{"org_beta"}, nil)
 	if err != nil {
-		t.Fatalf("PruneGitHubWebhookDeferredDeliveries(ttl) error = %v", err)
+		t.Fatalf("RecordGitHubWebhookDeferredDelivery(aged-needed-1) error = %v", err)
 	}
-	if len(ttlRes.DeletedObjectKeys) != 1 || ttlRes.DeletedObjectKeys[0] != expiredKey {
-		t.Fatalf("ttl prune deleted keys = %v, want [%s]", ttlRes.DeletedObjectKeys, expiredKey)
-	}
-	remainingAfterTTL, err := r.ListGitHubWebhookDeferredDeliveriesForOrg(ctx, "org_alpha", 0, 100, []string{"owner/shared"}, 10)
+	agedPruneRes, err := r.PruneGitHubWebhookDeferredDeliveries(ctx, GitHubWebhookPruneCursor{}, 16)
 	if err != nil {
-		t.Fatalf("ListGitHubWebhookDeferredDeliveriesForOrg(alpha after ttl) error = %v", err)
+		t.Fatalf("PruneGitHubWebhookDeferredDeliveries(aged needed) error = %v", err)
 	}
-	if len(remainingAfterTTL) != 4 {
-		t.Fatalf("alpha remaining retained deliveries after ttl prune = %d, want 4", len(remainingAfterTTL))
+	if len(agedPruneRes.DeletedObjectKeys) != 0 {
+		t.Fatalf("aged prune while alpha unresolved deleted keys = %v, want none", agedPruneRes.DeletedObjectKeys)
+	}
+	remainingAfterAgedPrune, err := r.ListGitHubWebhookDeferredDeliveriesForOrg(ctx, "org_alpha", 0, agedSeq, []string{"owner/shared"}, 10)
+	if err != nil {
+		t.Fatalf("ListGitHubWebhookDeferredDeliveriesForOrg(alpha after aged prune) error = %v", err)
+	}
+	if len(remainingAfterAgedPrune) != 5 || remainingAfterAgedPrune[4].Seq != agedSeq {
+		t.Fatalf("alpha remaining retained deliveries after aged prune = %+v, want 5 ending at seq %d", remainingAfterAgedPrune, agedSeq)
+	}
+	if err := r.MarkGitHubWebhookDeferredDelivered(ctx, agedSeq, "org_alpha"); err != nil {
+		t.Fatalf("MarkGitHubWebhookDeferredDelivered(aged) error = %v", err)
+	}
+	postDeliveryPruneRes, err := r.PruneGitHubWebhookDeferredDeliveries(ctx, GitHubWebhookPruneCursor{}, 16)
+	if err != nil {
+		t.Fatalf("PruneGitHubWebhookDeferredDeliveries(post delivery) error = %v", err)
+	}
+	if len(postDeliveryPruneRes.DeletedObjectKeys) != 1 || postDeliveryPruneRes.DeletedObjectKeys[0] != agedKey {
+		t.Fatalf("post-delivery prune deleted keys = %v, want [%s]", postDeliveryPruneRes.DeletedObjectKeys, agedKey)
 	}
 }

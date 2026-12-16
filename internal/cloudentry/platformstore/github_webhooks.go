@@ -13,8 +13,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
 )
 
-const DefaultGitHubWebhookDeferredRetention = 24 * time.Hour
-
 type GitHubWebhookUnresolvedOrg struct {
 	OrganizationID string
 	SinceSeq       int64
@@ -423,25 +421,21 @@ LIMIT $2`, cursor.AfterDeliverySeq, limit)
 			return nil
 		}
 
-		expiredBefore := r.now().UTC().Add(-DefaultGitHubWebhookDeferredRetention)
 		rows, err := tx.Query(ctx, `
 DELETE FROM platform.github_webhook_deferred_deliveries d
 WHERE d.seq = ANY($1::bigint[])
-  AND (
-    d.received_at < $2
-    OR NOT EXISTS (
-      SELECT 1
-      FROM platform.github_webhook_unresolved_orgs u
-      WHERE u.since_seq < d.seq
-        AND NOT EXISTS (
-          SELECT 1
-          FROM platform.github_webhook_deferred_delivered dd
-          WHERE dd.delivery_seq = d.seq
-            AND dd.organization_id = u.organization_id
-        )
-    )
+  AND NOT EXISTS (
+    SELECT 1
+    FROM platform.github_webhook_unresolved_orgs u
+    WHERE u.since_seq < d.seq
+      AND NOT EXISTS (
+        SELECT 1
+        FROM platform.github_webhook_deferred_delivered dd
+        WHERE dd.delivery_seq = d.seq
+          AND dd.organization_id = u.organization_id
+      )
   )
-RETURNING d.payload_object_key`, candidateSeqs, expiredBefore)
+RETURNING d.payload_object_key`, candidateSeqs)
 		if err != nil {
 			return err
 		}
