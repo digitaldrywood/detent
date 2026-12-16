@@ -3,6 +3,7 @@ package credits
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/billing"
@@ -28,9 +29,19 @@ func (s *Service) CreditPack(id string) (Pack, bool) {
 	return Pack{}, false
 }
 
+func isCreditEventKind(kind string) bool {
+	return kind == "checkout.session.completed" ||
+		kind == "checkout.session.async_payment_succeeded" ||
+		kind == "payment_intent.succeeded" ||
+		kind == "payment_intent.payment_failed" ||
+		kind == "payment_intent.canceled" ||
+		kind == "charge.refunded" ||
+		strings.HasPrefix(kind, "refund.")
+}
+
 func (s *Service) Event(ctx context.Context, id, kind string) error {
 	cfg := s.deps.Funding
-	if cfg == nil || s.deps.Mode == "" || (kind != "checkout.session.completed" && kind != "checkout.session.async_payment_succeeded" && kind != "payment_intent.succeeded" && kind != "payment_intent.payment_failed" && kind != "payment_intent.canceled") {
+	if cfg == nil || s.deps.Mode == "" || !isCreditEventKind(kind) {
 		return nil
 	}
 	binding, err := s.deps.Binding(ctx)

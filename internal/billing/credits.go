@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -16,6 +17,11 @@ type CreditRequest struct {
 	USDCents int64
 }
 
+type CreditRefund struct {
+	ID       string
+	USDCents int64
+}
+
 type CreditPayment struct {
 	Key           string
 	ID            string
@@ -23,6 +29,7 @@ type CreditPayment struct {
 	USDCents      int64
 	Status        string
 	PaymentMethod string
+	Refunds       []CreditRefund
 }
 
 type CreditProvider interface {
@@ -112,6 +119,7 @@ type stripeCreditIntent struct {
 	Amount                         int64
 	AmountReceived                 int64  `json:"amount_received"`
 	PaymentMethod                  string `json:"payment_method"`
+	LatestCharge                   string `json:"latest_charge"`
 	Metadata                       map[string]string
 }
 
@@ -165,6 +173,7 @@ func (s *stripeProvider) CreditEvent(ctx context.Context, binding Binding, id st
 				Mode          string
 				PaymentStatus string `json:"payment_status"`
 				PaymentIntent string `json:"payment_intent"`
+				Charge        string
 			}
 		}
 	}
@@ -175,6 +184,9 @@ func (s *stripeProvider) CreditEvent(ctx context.Context, binding Binding, id st
 		return CreditPayment{}, errors.New("AI credit event mode mismatch")
 	}
 	object := event.Data.Object
+	if event.Type == "charge.refunded" || strings.HasPrefix(event.Type, "refund.") {
+		return s.creditRefundEvent(ctx, binding, event.Type, object.ID, object.Charge, object.PaymentIntent)
+	}
 	if object.Metadata["detent_credit_key"] == "" {
 		return CreditPayment{}, nil
 	}
@@ -198,4 +210,138 @@ func (s *stripeProvider) CreditEvent(ctx context.Context, binding Binding, id st
 		return s.creditPayment(binding, object.stripeCreditIntent)
 	}
 	return CreditPayment{}, nil
+}
+
+type stripeCreditCharge struct {
+	ID             string
+	Customer       string
+	Livemode       *bool
+	Currency       string
+	Amount         int64
+	AmountRefunded int64  `json:"amount_refunded"`
+	PaymentIntent  string `json:"payment_intent"`
+}
+
+func (s *stripeProvider) creditRefundEvent(ctx context.Context, binding Binding, kind, objectID, chargeID, paymentIntentID string) (CreditPayment, error) {
+	if kind == "charge.refunded" {
+		if !validID(objectID, "ch_") {
+			return CreditPayment{}, errors.New("invalid AI credit refund charge")
+		}
+		chargeID = objectID
+	} else {
+		if !validID(objectID, "re_") {
+			return CreditPayment{}, errors.New("invalid AI credit refund")
+		}
+		if chargeID != "" && !validID(chargeID, "ch_") {
+			return CreditPayment{}, errors.New("invalid AI credit refund charge")
+		}
+	}
+	if paymentIntentID != "" && !validID(paymentIntentID, "pi_") {
+		return CreditPayment{}, errors.New("invalid AI credit payment intent")
+	}
+	var charge stripeCreditCharge
+	hasCharge := false
+	if chargeID != "" {
+		if err := s.request(ctx, http.MethodGet, "charges/"+chargeID, "", nil, &charge); err != nil {
+			return CreditPayment{}, err
+		}
+		hasCharge = true
+		if paymentIntentID == "" && charge.PaymentIntent != "" {
+			if !validID(charge.PaymentIntent, "pi_") {
+				return CreditPayment{}, errors.New("invalid AI credit payment intent")
+			}
+			paymentIntentID = charge.PaymentIntent
+		}
+	}
+	if paymentIntentID == "" {
+		return CreditPayment{}, nil
+	}
+	var intent stripeCreditIntent
+	if err := s.request(ctx, http.MethodGet, "payment_intents/"+paymentIntentID, "", nil, &intent); err != nil {
+		return CreditPayment{}, err
+	}
+	if intent.Metadata["detent_credit_key"] == "" {
+		return CreditPayment{}, nil
+	}
+	payment, err := s.creditPayment(binding, intent)
+	if err != nil {
+		return CreditPayment{}, err
+	}
+	if !hasCharge {
+		if !validID(intent.LatestCharge, "ch_") {
+			return CreditPayment{}, errors.New("invalid AI credit refund charge")
+		}
+		chargeID = intent.LatestCharge
+		if err := s.request(ctx, http.MethodGet, "charges/"+chargeID, "", nil, &charge); err != nil {
+			return CreditPayment{}, err
+		}
+	}
+	if charge.ID != chargeID || charge.Customer != binding.CustomerID || !s.mode(charge.Livemode) || charge.PaymentIntent != payment.ID || charge.Currency != "usd" || charge.Amount != payment.USDCents || charge.AmountRefunded < 0 || charge.AmountRefunded > charge.Amount {
+		return CreditPayment{}, errors.New("AI credit refund charge mismatch")
+	}
+	if charge.AmountRefunded == 0 {
+		return CreditPayment{}, nil
+	}
+	const maxCreditRefundPages = 20
+	seen := make(map[string]struct{})
+	var succeededTotal, pendingTotal int64
+	var startingAfter string
+	hasMore := false
+	for range maxCreditRefundPages {
+		params := url.Values{"charge": {chargeID}, "limit": {"100"}}
+		if startingAfter != "" {
+			params.Set("starting_after", startingAfter)
+		}
+		var refunds stripeList[struct {
+			ID            string
+			Charge        string
+			PaymentIntent string `json:"payment_intent"`
+			Currency      string
+			Amount        int64
+			Status        string
+		}]
+		if err := s.request(ctx, http.MethodGet, "refunds", "", params, &refunds); err != nil {
+			return CreditPayment{}, err
+		}
+		for _, refund := range refunds.Data {
+			if !validID(refund.ID, "re_") || refund.Charge != chargeID || (refund.PaymentIntent != "" && refund.PaymentIntent != payment.ID) || refund.Currency != "usd" || refund.Amount <= 0 {
+				return CreditPayment{}, errors.New("AI credit refund binding mismatch")
+			}
+			if _, duplicate := seen[refund.ID]; duplicate {
+				return CreditPayment{}, errors.New("AI credit refund duplicate id")
+			}
+			seen[refund.ID] = struct{}{}
+			switch refund.Status {
+			case "succeeded":
+				if succeededTotal > payment.USDCents-refund.Amount {
+					return CreditPayment{}, errors.New("AI credit refund amount exceeds purchase")
+				}
+				succeededTotal += refund.Amount
+				payment.Refunds = append(payment.Refunds, CreditRefund{ID: refund.ID, USDCents: refund.Amount})
+			case "pending", "requires_action":
+				if pendingTotal > payment.USDCents-refund.Amount {
+					return CreditPayment{}, errors.New("AI credit refund amount exceeds purchase")
+				}
+				pendingTotal += refund.Amount
+			}
+		}
+		hasMore = refunds.HasMore
+		if !hasMore {
+			break
+		}
+		if len(refunds.Data) == 0 {
+			return CreditPayment{}, errors.New("AI credit refund evidence is incomplete")
+		}
+		startingAfter = refunds.Data[len(refunds.Data)-1].ID
+	}
+	if hasMore {
+		return CreditPayment{}, errors.New("AI credit refund history exceeded its supported count")
+	}
+	if succeededTotal > payment.USDCents-pendingTotal || succeededTotal+pendingTotal != charge.AmountRefunded {
+		return CreditPayment{}, errors.New("AI credit refund evidence is incomplete")
+	}
+	if len(payment.Refunds) == 0 {
+		return CreditPayment{}, nil
+	}
+	return payment, nil
 }

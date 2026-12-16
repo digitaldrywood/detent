@@ -201,6 +201,10 @@ func (s *session) CreateBillingCreditAccount(ctx context.Context, row billingsto
 	return billingrecords.CreateBillingCreditAccount(ctx, s.transactionHandle(), row)
 }
 
+func (s *session) NextBillingCreditPurchaseSeq(ctx context.Context, mode string) (billingstore.CreditAccount, error) {
+	return billingrecords.NextBillingCreditPurchaseSeq(ctx, s.transactionHandle(), mode)
+}
+
 func (s *session) SetBillingCreditFunding(ctx context.Context, row billingstore.CreditAccount) error {
 	return billingrecords.SetBillingCreditFunding(ctx, s.transactionHandle(), row)
 }
@@ -317,6 +321,10 @@ func (s *session) BillingCreditPurchase(ctx context.Context, key string) (billin
 	return billingrecords.BillingCreditPurchase(ctx, s.transactionHandle(), key)
 }
 
+func (s *session) BillingCreditEarlierReversedMicros(ctx context.Context, mode string, purchaseSeq int64) (int64, error) {
+	return billingrecords.BillingCreditEarlierReversedMicros(ctx, s.transactionHandle(), mode, purchaseSeq)
+}
+
 func (s *session) BillingPendingCreditPurchase(ctx context.Context, mode string, automatic bool) (billingstore.CreditPurchase, error) {
 	return billingrecords.BillingPendingCreditPurchase(ctx, s.transactionHandle(), mode, automatic)
 }
@@ -329,8 +337,12 @@ func (s *session) SetBillingCreditPurchaseSession(ctx context.Context, key strin
 	return billingrecords.SetBillingCreditPurchaseSession(ctx, s.transactionHandle(), key, session)
 }
 
-func (s *session) MarkBillingCreditPurchasePaid(ctx context.Context, key, paymentID string) error {
-	return billingrecords.MarkBillingCreditPurchasePaid(ctx, s.transactionHandle(), key, paymentID)
+func (s *session) MarkBillingCreditPurchasePaid(ctx context.Context, key, paymentID string, purchaseSeq, balanceAfterMicros, debitedAtCreditMicros, reversedAtCreditMicros int64) error {
+	return billingrecords.MarkBillingCreditPurchasePaid(ctx, s.transactionHandle(), key, paymentID, purchaseSeq, balanceAfterMicros, debitedAtCreditMicros, reversedAtCreditMicros)
+}
+
+func (s *session) AddBillingCreditPurchaseReversed(ctx context.Context, key string, reversedMicros int64) error {
+	return billingrecords.AddBillingCreditPurchaseReversed(ctx, s.transactionHandle(), key, reversedMicros)
 }
 
 func (s *session) MarkBillingCreditPurchaseFailed(ctx context.Context, key string) (bool, error) {

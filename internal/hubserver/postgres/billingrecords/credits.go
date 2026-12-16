@@ -3,6 +3,8 @@ package billingrecords
 import (
 	"context"
 	"errors"
+	"math"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -33,6 +35,11 @@ func CreateBillingCreditAccount(ctx context.Context, tx pgcore.Transaction, row 
 		return err
 	}
 	return pgcore.MapError(ctx, tx.Queries.CreateBillingCreditAccount(ctx, pgquery.CreateBillingCreditAccountParams(row)))
+}
+
+func NextBillingCreditPurchaseSeq(ctx context.Context, tx pgcore.Transaction, mode string) (billingstore.CreditAccount, error) {
+	row, err := tx.Queries.NextBillingCreditPurchaseSeq(ctx, pgquery.NextBillingCreditPurchaseSeqParams{OrganizationID: tx.Organization, Mode: mode})
+	return billingstore.CreditAccount(row), pgcore.MapError(ctx, err)
 }
 
 func SetBillingCreditFunding(ctx context.Context, tx pgcore.Transaction, row billingstore.CreditAccount) error {
@@ -81,7 +88,18 @@ func PostBillingCredit(ctx context.Context, tx pgcore.Transaction, row billingst
 		}
 		balanceDelta += row.IncludedAmountMicros
 	}
-	n, err := tx.Queries.AddBillingCreditBalance(ctx, pgquery.AddBillingCreditBalanceParams{OrganizationID: tx.Organization, Mode: row.Mode, BalanceMicros: balanceDelta})
+	var debitDelta, reversedDelta int64
+	if balanceDelta < 0 {
+		if balanceDelta == math.MinInt64 {
+			return false, billingstore.ErrInvalidAmount
+		}
+		if strings.HasPrefix(row.Source, "refund:") {
+			reversedDelta = -balanceDelta
+		} else {
+			debitDelta = -balanceDelta
+		}
+	}
+	n, err := tx.Queries.AddBillingCreditBalance(ctx, pgquery.AddBillingCreditBalanceParams{OrganizationID: tx.Organization, Mode: row.Mode, BalanceMicros: balanceDelta, DebitedMicros: debitDelta, ReversedMicros: reversedDelta})
 	if err := pgcore.Affected(ctx, n, err); err != nil {
 		return false, err
 	}
