@@ -358,14 +358,14 @@ type connectivityRecord struct {
 }
 
 type connectivityTracker struct {
-	mu             sync.Mutex
-	now            func() time.Time
-	baseURL        *url.URL
-	probeConfig    ConnectivityProbeConfig
-	lastProbeAt    time.Time
-	probing        bool
-	records        []connectivityRecord
-	lastClass      string
+	mu          sync.Mutex
+	now         func() time.Time
+	baseURL     *url.URL
+	probeConfig ConnectivityProbeConfig
+	lastProbeAt time.Time
+	probing     bool
+	records     []connectivityRecord
+	lastClass   string
 }
 
 func newConnectivityTracker(now func() time.Time, baseURL *url.URL, probe ConnectivityProbeConfig, baseHTTP *http.Client) *connectivityTracker {
