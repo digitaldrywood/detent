@@ -316,6 +316,14 @@ func (s *Service) Initialize(ctx context.Context) error {
 	return nil
 }
 
+func markUnresolvedContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline := time.Now().Add(deferredStoreTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctx.Err() == nil && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	return context.WithDeadline(context.WithoutCancel(ctx), deadline)
+}
+
 func (s *Service) MarkUnresolved(ctx context.Context, orgID string) {
 	if len(s.deps.Secret) == 0 || orgID == "" {
 		return
@@ -373,8 +381,20 @@ func (s *Service) MarkUnresolved(ctx context.Context, orgID string) {
 	routes.unresolvedPending[orgID] = pending
 	routes.mu.Unlock()
 
-	maxCtx, cancelMax := context.WithTimeout(context.WithoutCancel(ctx), deferredStoreTimeout)
-	baseSeq, maxErr := s.deps.DeferredStore.MaxDeferredSeq(maxCtx)
+	opCtx, cancelOp := markUnresolvedContext(ctx)
+	defer cancelOp()
+	opDeadline, _ := opCtx.Deadline()
+	opExpired := func() error {
+		if err := opCtx.Err(); err != nil {
+			return err
+		}
+		if !time.Now().Before(opDeadline) {
+			return context.DeadlineExceeded
+		}
+		return nil
+	}
+
+	baseSeq, maxErr := s.deps.DeferredStore.MaxDeferredSeq(opCtx)
 	if maxErr != nil {
 		baseSeq = 0
 		if s.deps.Logger != nil {
@@ -394,7 +414,7 @@ func (s *Service) MarkUnresolved(ctx context.Context, orgID string) {
 		for _, done := range waitDeferred {
 			select {
 			case <-done:
-			case <-maxCtx.Done():
+			case <-opCtx.Done():
 				timedOut = true
 			}
 			if timedOut {
@@ -414,22 +434,28 @@ func (s *Service) MarkUnresolved(ctx context.Context, orgID string) {
 			routes.mu.Unlock()
 		}
 	}
-	cancelMax()
 
 	for {
-		storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deferredStoreTimeout)
-		_, err := s.deps.DeferredStore.MarkUnresolved(storeCtx, orgID, baseSeq)
-		cancel()
+		err := opExpired()
+		if err == nil {
+			_, err = s.deps.DeferredStore.MarkUnresolved(opCtx, orgID, baseSeq)
+		}
 		if err != nil && s.deps.Logger != nil {
 			s.deps.Logger.Warn("persist unresolved GitHub webhook organization", "organization", orgID, "error", err)
 		}
 
 		routes.mu.Lock()
 		stillUnresolved := routes.unresolved[orgID]
+		var budgetErr error
 		if routes.unresolvedDirty[orgID] && stillUnresolved {
-			delete(routes.unresolvedDirty, orgID)
-			routes.mu.Unlock()
-			continue
+			if expiredErr := opExpired(); expiredErr == nil {
+				delete(routes.unresolvedDirty, orgID)
+				routes.mu.Unlock()
+				continue
+			} else if err == nil {
+				err = expiredErr
+				budgetErr = expiredErr
+			}
 		}
 		delete(routes.unresolvedDirty, orgID)
 		delete(routes.unresolvedPending, orgID)
@@ -455,12 +481,13 @@ func (s *Service) MarkUnresolved(ctx context.Context, orgID string) {
 		close(pending.done)
 		routes.mu.Unlock()
 
+		if budgetErr != nil && s.deps.Logger != nil {
+			s.deps.Logger.Warn("persist unresolved GitHub webhook organization", "organization", orgID, "error", budgetErr)
+		}
 		if !stillUnresolved && err == nil {
-			delCtx, cancelDel := context.WithTimeout(context.WithoutCancel(ctx), deferredStoreTimeout)
-			if delErr := s.deps.DeferredStore.DeleteUnresolved(delCtx, orgID); delErr != nil && s.deps.Logger != nil {
+			if delErr := s.deps.DeferredStore.DeleteUnresolved(opCtx, orgID); delErr != nil && s.deps.Logger != nil {
 				s.deps.Logger.Warn("delete stale unresolved GitHub webhook organization", "organization", orgID, "error", delErr)
 			}
-			cancelDel()
 		}
 		return
 	}
@@ -542,6 +569,21 @@ func (s *Service) refresh(ctx context.Context, organization tenant.Organization,
 	routes.mu.Unlock()
 	if needPersistUnresolved {
 		s.MarkUnresolved(ctx, organization.ID)
+		refreshErr := ctx.Err()
+		if refreshErr == nil {
+			if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+				refreshErr = context.DeadlineExceeded
+			}
+		}
+		if refreshErr != nil {
+			routes.mu.Lock()
+			if routes.unavailable == nil {
+				routes.unavailable = make(map[string]bool)
+			}
+			routes.unavailable[organization.ID] = true
+			routes.mu.Unlock()
+			return false, refreshErr
+		}
 	}
 
 	routes.mu.Lock()
