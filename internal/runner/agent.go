@@ -3926,6 +3926,17 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 				afterRunCancel()
 				continue
 			}
+			if turnErr != nil {
+				var stepErr *stepError
+				if errors.As(turnErr, &stepErr) && stepErr.step == "validation" {
+					cleanupWorkspace = false
+					preserveCtx, preserveCancel := s.r.completionContext(ctx)
+					if _, preserveErr := preserveWorkspace(preserveCtx, s.runWorkspace, s.workspaceIssue); preserveErr != nil && !errors.Is(preserveErr, ErrWorkspacePreservationUnavailable) && (s.workspaceIssue.AttemptWorkspace.Key() != "" || !errors.Is(preserveErr, workspace.ErrMissingWorkspace)) {
+						s.r.logger.Warn("preserve native workspace after project gate failure", "issue_id", s.req.Issue.ID, "error", preserveErr)
+					}
+					preserveCancel()
+				}
+			}
 		}
 		if s.nativeImplement && errors.Is(context.Cause(sessionCtx), ErrSessionDurationExceeded) &&
 			!errors.Is(execution.err, ErrSessionDurationExceeded) && ctx.Err() == nil && turnErr != nil && !resumeVerifyFatalError(turnErr) && !isClassifiedStartupFailure(turnErr) {
@@ -5043,22 +5054,6 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		if validation != nil {
 			receipts := append([]gate.CommandResult{*validation}, req.Commands...)
 			commands.reuse(validation.TreeSHA, receipts)
-		}
-		configured := gate.Effective(workflow.Config.Gate)
-		if configured.Kind == gate.KindCommand {
-			if !slices.ContainsFunc(commands.results, func(receipt gate.CommandResult) bool {
-				return receipt.Command == configured.Run && (req.retainedReview != nil && req.retainedReview.validation != nil &&
-					req.retainedReview.validation.ReceiptID != "" && receipt.ReceiptID == req.retainedReview.validation.ReceiptID || commands.canReuse(ctx, receipt))
-			}) {
-				if err := r.observeRuntimePhase(ctx, req.usageExecution, req.workAttemptID, req.generation, runtimePhase, r.now()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
-					return gate.ValidatorResult{}, err
-				} else if err != nil && r.logger != nil {
-					r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
-				}
-				if _, err := commands.execute(ctx, configured.Run, true); err != nil {
-					return gate.ValidatorResult{}, err
-				}
-			}
 		}
 		validationTools, validationHandler = commands.tools()
 	}

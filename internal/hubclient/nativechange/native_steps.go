@@ -176,9 +176,6 @@ func (e *nativeExecution) PhaseReceipts(ctx context.Context, command string) (*t
 		})
 	}
 	requirePhase("implement", "")
-	if command != "" {
-		requirePhase("project_gate", command)
-	}
 	version := ""
 	if current := e.claim.recovery.Change; current != nil && current.HeadSHA == pinned.HeadSHA {
 		version = current.VersionID
@@ -191,6 +188,9 @@ func (e *nativeExecution) PhaseReceipts(ctx context.Context, command string) (*t
 	}
 	if gates.Validator {
 		requirePhase("acceptance", version)
+	}
+	if command != "" {
+		requirePhase("project_gate", command)
 	}
 	requirePhase("merge", version)
 	source, err := client.ItemPhaseContinuation(ctx, lease.WorkItemID, lease.PolicyID, phases)

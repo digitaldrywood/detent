@@ -219,7 +219,7 @@ func TestResumeReviewWorkspaceRetainsExactSource(t *testing.T) {
 		agent := &deadlineRoundBackend{run: func(_ context.Context, _ AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
 			return AgentTurnResult{}, update(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: `{"action":"continue","next_phase":"implement","reason":"continue the existing work"}`})
 		}}
-		runner, err := NewRunner(Dependencies{ProjectID: r.projectID, ProcessSource: emptyProcessSource, Workspace: source, AgentBackend: agent, Store: r.store})
+		runner, err := NewRunner(Dependencies{ProjectID: r.projectID, ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{Kind: gate.KindHumanReview}}}, Workspace: source, AgentBackend: agent, Store: r.store})
 		if err != nil {
 			t.Fatal(err)
 		}
