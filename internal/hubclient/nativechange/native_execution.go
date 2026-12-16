@@ -863,13 +863,9 @@ func (e *nativeExecution) prepareFinish(ctx context.Context, outcome string) err
 			}
 		}
 		if e.publication != nil {
-			diff := e.lastDiff
-			if e.diffSource != nil {
-				captured, ok := e.diffSource(ctx)
-				if !ok {
-					return errors.New("the final publication source is unavailable")
-				}
-				diff = &captured
+			diff, err := e.finalPublicationDiff(ctx)
+			if err != nil {
+				return err
 			}
 			if err := publication.ValidateReceipt(e.change, e.publication, diff, e.data.Handoff); err != nil {
 				return err
@@ -1243,6 +1239,37 @@ func (e *nativeExecution) invalidateCommitDiff() {
 	}
 }
 
+func (e *nativeExecution) canReuseFinalDiff() bool {
+	finalized := e.worktreeState == "clean" || e.worktreeState == "unpushed"
+	if !finalized || e.worktreeHead == "" || e.lastDiff == nil || e.lastDiff.BaseSHA == "" || e.lastDiff.HeadSHA != e.worktreeHead {
+		return false
+	}
+	checkpoint := e.data.Handoff
+	return checkpoint != nil && checkpoint.HeadSHA == e.worktreeHead && checkpoint.WorktreeState == e.worktreeState
+}
+
+func (e *nativeExecution) finalPublicationDiff(ctx context.Context) (*tracker.AttemptDiffRequest, error) {
+	if e.diffSource == nil {
+		return e.lastDiff, nil
+	}
+	captured, ok := e.diffSource(ctx)
+	if !ok && captured.HeadSHA == "" && ctx.Err() == nil {
+		captured, ok = e.diffSource(ctx)
+	}
+	switch {
+	case ok:
+		return &captured, nil
+	case captured.HeadSHA != "":
+		return nil, errors.New("worktree HEAD moved after the attempt diff was captured")
+	case ctx.Err() != nil:
+		return nil, ctx.Err()
+	case e.canReuseFinalDiff() && e.lastDiff.CommitBound:
+		return e.lastDiff, nil
+	default:
+		return nil, errors.New("the final publication source is unavailable")
+	}
+}
+
 func (e *nativeExecution) captureDiff(ctx context.Context) error {
 	finalized := e.worktreeState == "clean" || e.worktreeState == "unpushed"
 	var request tracker.AttemptDiffRequest
@@ -1264,11 +1291,8 @@ func (e *nativeExecution) captureDiff(ctx context.Context) error {
 		return errors.New("the run's final attempt diff is unavailable")
 	case e.lastDiff.HeadSHA != e.worktreeHead:
 		return errors.New("the attempt diff does not match the final checkpoint head")
-	default:
-		checkpoint := e.data.Handoff
-		if checkpoint == nil || checkpoint.HeadSHA != e.worktreeHead || checkpoint.WorktreeState != e.worktreeState {
-			return errors.New("the run's final attempt diff is unavailable")
-		}
+	case !e.canReuseFinalDiff():
+		return errors.New("the run's final attempt diff is unavailable")
 	}
 	if finalized {
 		return e.retainChangeSource(ctx, *e.lastDiff)

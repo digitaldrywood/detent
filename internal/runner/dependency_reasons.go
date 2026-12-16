@@ -83,7 +83,14 @@ func (r *Runner) textGenerator(backend AgentBackend, template AgentTurnRequest, 
 	}
 }
 
+var ErrGeneratedTextLimitExceeded = errors.New("generated text exceeds limit")
+
 func (r *Runner) generateTextTurn(ctx context.Context, backend AgentBackend, request AgentTurnRequest, execution Execution, backendKind string, maxBytes int, onUpdate AgentUpdateHandler) (string, error) {
+	text, _, err := r.generateTextTurnResult(ctx, backend, request, execution, backendKind, maxBytes, onUpdate)
+	return text, err
+}
+
+func (r *Runner) generateTextTurnResult(ctx context.Context, backend AgentBackend, request AgentTurnRequest, execution Execution, backendKind string, maxBytes int, onUpdate AgentUpdateHandler) (string, AgentTurnResult, error) {
 	ctx, finish := (AgentProcessRequest{Workspace: request.Workspace, TempDir: request.TempDir}).OwnProviderLaunch(ctx)
 	var text strings.Builder
 	lastItem := ""
@@ -91,7 +98,7 @@ func (r *Runner) generateTextTurn(ctx context.Context, backend AgentBackend, req
 	if usage.Model == "" {
 		usage.Model = "provider_default"
 	}
-	normalizeUsage := NewTokenUsageNormalizer(false)
+	normalizeUsage := NewTokenUsageNormalizer(!agentResumeEmpty(request.Resume))
 	result, err, cleanupErr := runAgentBackendTurnWithTools(ctx, textGenerationBackend{AgentBackend: backend}, request, nil, nil, func(_ context.Context, update AgentUpdate) error {
 		if update.Type == AgentUpdateTokenUsage {
 			update.Tokens = normalizeUsage(update.Tokens)
@@ -110,7 +117,7 @@ func (r *Runner) generateTextTurn(ctx context.Context, backend AgentBackend, req
 				lastItem = key
 			}
 			if text.Len()+len(update.Delta) > maxBytes {
-				return errors.New("generated text exceeds limit")
+				return ErrGeneratedTextLimitExceeded
 			}
 			text.WriteString(update.Delta)
 		}
@@ -131,12 +138,12 @@ func (r *Runner) generateTextTurn(ctx context.Context, backend AgentBackend, req
 	finishErr := finish(turnOutcome)
 	var ownership *providerLaunchOwnershipError
 	if isolatedTextGen && cleanupErr == nil && usageErr == nil && !errors.As(finishErr, &ownership) {
-		return "", &textGenerationError{err: finishErr}
+		return "", result, &textGenerationError{err: finishErr}
 	}
 	if combined := errors.Join(finishErr, usageErr); combined != nil {
-		return "", combined
+		return "", result, combined
 	}
-	return strings.TrimSpace(text.String()), nil
+	return strings.TrimSpace(text.String()), result, nil
 }
 
 type textGenerationBackend struct {
@@ -161,6 +168,14 @@ type textGenerationError struct {
 
 func (e *textGenerationError) Error() string { return e.err.Error() }
 func (e *textGenerationError) Unwrap() error { return e.err }
+
+func isIsolatedGeneratedTextLimitError(err error) bool {
+	if reflect.TypeOf(err) != reflect.TypeFor[*textGenerationError]() {
+		return false
+	}
+	var textErr *textGenerationError
+	return errors.As(err, &textErr) && errors.Is(textErr.err, ErrGeneratedTextLimitExceeded)
+}
 
 func (r *Runner) installDependencyReasonGenerator(ctx context.Context, req RunRequest) context.Context {
 	source, ok := req.Execution.(DependencyReasonExecution)

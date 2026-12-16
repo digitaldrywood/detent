@@ -2700,3 +2700,150 @@ func TestNativeCompletionDuplicateKeepsOtherObservationFields(t *testing.T) {
 		})
 	}
 }
+
+func TestFinalPublicationDiffRecovery(t *testing.T) {
+	t.Parallel()
+	base := strings.Repeat("a", 40)
+	head := strings.Repeat("b", 40)
+	moved := strings.Repeat("c", 40)
+	const finishSeq int64 = 5
+
+	for _, tc := range []struct {
+		name        string
+		commitBound bool
+		settled     bool
+		storedSeq   int64
+		noLastDiff  bool
+		canceled    bool
+		source      func(*int) runner.AttemptDiffSource
+		wantHead    string
+		wantCalls   int
+		wantErrSub  string
+	}{
+		{
+			name:        "transient source miss recovers on retry",
+			commitBound: true,
+			storedSeq:   finishSeq,
+			source: func(calls *int) runner.AttemptDiffSource {
+				return func(context.Context) (tracker.AttemptDiffRequest, bool) {
+					*calls++
+					if *calls == 1 {
+						return tracker.AttemptDiffRequest{}, false
+					}
+					return tracker.AttemptDiffRequest{BaseSHA: base, HeadSHA: head, CommitBound: true}, true
+				}
+			},
+			wantHead:  head,
+			wantCalls: 2,
+		},
+		{
+			name:        "persistent miss falls back to verified commit-bound diff",
+			commitBound: true,
+			storedSeq:   finishSeq - 1,
+			source: func(calls *int) runner.AttemptDiffSource {
+				return func(context.Context) (tracker.AttemptDiffRequest, bool) {
+					*calls++
+					return tracker.AttemptDiffRequest{}, false
+				}
+			},
+			wantHead:  head,
+			wantCalls: 2,
+		},
+		{
+			name:      "non-commit-bound diff fails closed even when settled",
+			settled:   true,
+			storedSeq: finishSeq,
+			source: func(calls *int) runner.AttemptDiffSource {
+				return func(context.Context) (tracker.AttemptDiffRequest, bool) {
+					*calls++
+					return tracker.AttemptDiffRequest{}, false
+				}
+			},
+			wantCalls:  2,
+			wantErrSub: "the final publication source is unavailable",
+		},
+		{
+			name:        "moved head fails closed without fallback",
+			commitBound: true,
+			settled:     true,
+			storedSeq:   finishSeq,
+			source: func(calls *int) runner.AttemptDiffSource {
+				return func(context.Context) (tracker.AttemptDiffRequest, bool) {
+					*calls++
+					return tracker.AttemptDiffRequest{HeadSHA: moved}, false
+				}
+			},
+			wantCalls:  1,
+			wantErrSub: "worktree HEAD moved",
+		},
+		{
+			name:        "canceled context fails closed without retry",
+			commitBound: true,
+			settled:     true,
+			storedSeq:   finishSeq,
+			canceled:    true,
+			source: func(calls *int) runner.AttemptDiffSource {
+				return func(context.Context) (tracker.AttemptDiffRequest, bool) {
+					*calls++
+					return tracker.AttemptDiffRequest{}, false
+				}
+			},
+			wantCalls:  1,
+			wantErrSub: context.Canceled.Error(),
+		},
+		{
+			name:       "missing last diff fails closed",
+			noLastDiff: true,
+			settled:    true,
+			storedSeq:  finishSeq,
+			source: func(calls *int) runner.AttemptDiffSource {
+				return func(context.Context) (tracker.AttemptDiffRequest, bool) {
+					*calls++
+					return tracker.AttemptDiffRequest{}, false
+				}
+			},
+			wantCalls:  2,
+			wantErrSub: "the final publication source is unavailable",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			if tc.canceled {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			var calls int
+			e := &nativeExecution{
+				worktreeState: "clean",
+				worktreeHead:  head,
+				settled:       tc.settled,
+				storedSeq:     tc.storedSeq,
+				diffSource:    tc.source(&calls),
+				data: tracker.NativeRunData{
+					Handoff: &tracker.NativeCheckpoint{WorktreeState: "clean", HeadSHA: head},
+				},
+			}
+			if !tc.noLastDiff {
+				e.lastDiff = &tracker.AttemptDiffRequest{BaseSHA: base, HeadSHA: head, CommitBound: tc.commitBound}
+			}
+			got, err := e.finalPublicationDiff(ctx)
+			if calls != tc.wantCalls {
+				t.Fatalf("diffSource calls = %d, want %d", calls, tc.wantCalls)
+			}
+			if tc.wantErrSub != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
+					t.Fatalf("finalPublicationDiff() error = %v, want substring %q", err, tc.wantErrSub)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("finalPublicationDiff() error = %v", err)
+			}
+			if got == nil || got.HeadSHA != tc.wantHead {
+				t.Fatalf("finalPublicationDiff() = %+v, want HeadSHA %q", got, tc.wantHead)
+			}
+		})
+	}
+}

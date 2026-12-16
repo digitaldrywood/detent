@@ -115,25 +115,54 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 	turn := AgentTurnRequest{Workspace: info.Path, ReadOnly: true, MaxTurns: agentConfig.MaxTurns, MaxDuration: timeout,
 		Model: model, ModelProvider: modelProvider, ServiceTier: tier, ReasoningEffort: effort, Environment: environment,
 		MaxRSSBytes: r.maxAgentRSSBytes, RSSPollInterval: r.rssPollInterval, processRSS: r.processRSS}
+	const (
+		maxPlanBytes               = 24 << 10
+		maxPlanSizeRepairs         = 2
+		planSizeRepairResumePrompt = "Your previous response exceeded the 24 KiB (24,576 byte) output limit. Return a shorter, more concise version of the same response that fits strictly under 24 KiB of Markdown without omitting key files, changes, or verification steps."
+		planSizeRepairPrompt       = "Your previous attempt exceeded the 24 KiB (24,576 byte) output limit. Produce a shorter, more concise response that fits strictly under 24 KiB of Markdown without omitting key files, changes, or verification steps."
+	)
 	var totalTokens int64
 	generate := func(ctx context.Context, prompt string) (string, error) {
-		if err := req.Execution.Validate(ctx); err != nil {
-			return "", err
-		}
 		request := turn
 		request.Prompt = prompt
-		var turnTokens AgentTokenUsage
-		text, err := r.generateTextTurn(ctx, backend, request, req.Execution, provider.Kind, 24<<10, func(update AgentUpdate) error {
-			if update.Type != AgentUpdateTokenUsage {
-				return nil
+		for repair := 0; ; repair++ {
+			if err := req.Execution.Validate(ctx); err != nil {
+				return "", err
 			}
-			turnTokens = update.Tokens
-			update.Tokens.TotalTokens += totalTokens
-			return r.enforceSessionTokenCeiling(agentConfig, req.Issue, update)
-		})
-		totalTokens += turnTokens.TotalTokens
-
-		return text, err
+			var turnTokens AgentTokenUsage
+			var resume AgentResume
+			text, result, err := r.generateTextTurnResult(ctx, backend, request, req.Execution, provider.Kind, maxPlanBytes, func(update AgentUpdate) error {
+				if update.ThreadID != "" {
+					resume.ThreadID = update.ThreadID
+				}
+				if update.ProviderSessionID != "" {
+					resume.SessionID = update.ProviderSessionID
+				}
+				if update.Type != AgentUpdateTokenUsage {
+					return nil
+				}
+				turnTokens = update.Tokens
+				update.Tokens.TotalTokens += totalTokens
+				return r.enforceSessionTokenCeiling(agentConfig, req.Issue, update)
+			})
+			totalTokens += turnTokens.TotalTokens
+			if err == nil || !isIsolatedGeneratedTextLimitError(err) || repair >= maxPlanSizeRepairs || ctx.Err() != nil {
+				return text, err
+			}
+			if result.ThreadID != "" {
+				resume.ThreadID = result.ThreadID
+			}
+			if result.SessionID != "" {
+				resume.SessionID = result.SessionID
+			}
+			request = turn
+			if provider.Kind != config.AgentBackendAntigravity && !agentResumeEmpty(resume) {
+				request.Resume = resume
+				request.Prompt = planSizeRepairResumePrompt
+			} else {
+				request.Prompt = prompt + "\n\n" + planSizeRepairPrompt
+			}
+		}
 	}
 	return generate, RunResult{}, nil
 }
