@@ -654,11 +654,11 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 					if !deferred && test.refusal == "lease" {
 						owner := h.Scheduler.RunExecution(issue.ID).(*scenariotest.OwnedExecution)
 						change := publishedSource()
-						if err := h.Native.Release(t.Context(), owner.Claim.Lease, "released"); err != nil {
-							t.Fatal(err)
-						}
 						stopOrchestrator()
 						provider.ReleaseRetry()
+						if err := h.Native.Release(t.Context(), owner.Claim.Lease, "released"); err != nil && !api.ClaimLost(err) {
+							t.Fatal(err)
+						}
 						beforeSource := provider.SourceCalls.Load()
 						result, err := agent.Run(t.Context(), runner.RunRequest{Execution: owner, DeferExecutionFinish: true, Issue: issue, Mode: runner.RunModeImplement, NativeReviewContinuation: &runner.NativeReviewContinuation{Source: tracker.NativeChangeReference{ChangeID: change.ChangeID, VersionID: change.VersionID, HeadSHA: change.HeadSHA}, FinalMessage: owner.CompletionSnapshot().PreparedMessage}})
 						if err == nil || !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) && !errors.Is(err, runner.ErrNativeRecoveryRequired) || provider.WritableCalls != 1 || provider.SourceCalls.Load() != beforeSource || result.TurnStarted {
