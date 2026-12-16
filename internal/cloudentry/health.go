@@ -13,6 +13,32 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver"
 )
 
+const defaultHealthCacheTTL = 5 * time.Second
+
+type healthResponse struct {
+	hubserver.MigrationHealth
+	HubSchemaApplicable       bool   `json:"hub_schema_applicable"`
+	RegistrySchemaVersion     int64  `json:"registry_schema_version"`
+	RegistrySchemaFingerprint string `json:"registry_schema_fingerprint"`
+	RegistrySchemaApplicable  bool   `json:"registry_schema_applicable"`
+	AuthSchemaVersion         int64  `json:"auth_schema_version"`
+	AuthSchemaFingerprint     string `json:"auth_schema_fingerprint"`
+	AuthSchemaApplicable      bool   `json:"auth_schema_applicable"`
+	PlatformSchemaVersion     int64  `json:"platform_schema_version"`
+	PlatformSchemaFingerprint string `json:"platform_schema_fingerprint"`
+	PlatformSchemaApplicable  bool   `json:"platform_schema_applicable"`
+	SchemaFactsComplete       bool   `json:"schema_facts_complete"`
+	Status                    string `json:"status"`
+	Version                   string `json:"version"`
+	Commit                    string `json:"commit"`
+}
+
+type healthSnapshot struct {
+	code       int
+	body       healthResponse
+	observedAt time.Time
+}
+
 var errTenantMigrating = tenant.ErrMigrating
 
 func (s *Service) tenantMigrationHealth(ctx context.Context, organization Organization) (hubserver.MigrationHealth, error) {
@@ -79,15 +105,15 @@ type platformTenantHealth struct {
 }
 
 func (s *Service) tenantHealth(ctx context.Context, organizations []Organization) []platformTenantHealth {
-	var ids []string
+	var targets []readyTenantTarget
 	rows := []platformTenantHealth{}
 	for _, organization := range organizations {
 		if organization.State == "ready" {
-			ids = append(ids, organization.ID)
+			targets = append(targets, readyTenantTarget{index: len(rows), organization: organization})
 			rows = append(rows, platformTenantHealth{ID: organization.ID, Name: organization.Name})
 		}
 	}
-	s.eachReadyTenant(ctx, ids, func(call context.Context, index int, organization Organization) {
+	s.eachReadyTenantTargets(ctx, targets, func(call context.Context, index int, organization Organization) {
 		row := &rows[index]
 		var err error
 		row.migration, err = s.tenantMigrationHealth(call, organization)
@@ -108,8 +134,97 @@ func (s *Service) tenantHealth(ctx context.Context, organizations []Organization
 	return rows
 }
 
+func (s *Service) healthProbeTimeout() time.Duration {
+	if s.config.platformDeadline > 0 {
+		return s.config.platformDeadline
+	}
+	return platformRequestDeadline
+}
+
+func (s *Service) unavailableHealthSnapshot() healthSnapshot {
+	registryApplicable := s.config.Storage.Backend != "postgres"
+	return healthSnapshot{
+		code: http.StatusServiceUnavailable,
+		body: healthResponse{
+			RegistrySchemaApplicable: registryApplicable,
+			AuthSchemaApplicable:     registryApplicable,
+			PlatformSchemaApplicable: !registryApplicable,
+			Status:                   "unavailable",
+			Version:                  s.config.Build.Version,
+			Commit:                   s.config.Build.Commit,
+		},
+	}
+}
+
+func (s *Service) freshHealthSnapshot() (healthSnapshot, bool) {
+	snapshot := s.healthSnapshot.Load()
+	if snapshot == nil {
+		return healthSnapshot{}, false
+	}
+	age := s.config.Now().Sub(snapshot.observedAt)
+	if age < 0 || age >= defaultHealthCacheTTL {
+		return healthSnapshot{}, false
+	}
+	return *snapshot, true
+}
+
+func (s *Service) beginHealthProbe() (context.Context, func(), bool) {
+	s.healthCloseMu.Lock()
+	defer s.healthCloseMu.Unlock()
+	if s.healthClosed {
+		return nil, nil, false
+	}
+	probeCtx, cancel := context.WithTimeout(context.WithValue(context.Background(), entryHealthReadKey{}, true), s.healthProbeTimeout())
+	s.healthProbeCancel = cancel
+	s.healthWG.Add(1)
+	return probeCtx, func() {
+		cancel()
+		s.healthCloseMu.Lock()
+		s.healthProbeCancel = nil
+		s.healthCloseMu.Unlock()
+		s.healthWG.Done()
+	}, true
+}
+
+func (s *Service) isHealthClosed() bool {
+	s.healthCloseMu.Lock()
+	defer s.healthCloseMu.Unlock()
+	return s.healthClosed
+}
+
 func (s *Service) health(c echo.Context) error {
-	ctx := context.WithValue(c.Request().Context(), entryHealthReadKey{}, true)
+	if snapshot, ok := s.freshHealthSnapshot(); ok {
+		return c.JSON(snapshot.code, snapshot.body)
+	}
+	resultCh := s.healthGroup.DoChan("health", func() (any, error) {
+		if snapshot, ok := s.freshHealthSnapshot(); ok {
+			return snapshot, nil
+		}
+		probeCtx, done, ok := s.beginHealthProbe()
+		if !ok {
+			return s.unavailableHealthSnapshot(), nil
+		}
+		defer done()
+		snapshot := s.computeHealth(probeCtx)
+		if !s.isHealthClosed() {
+			s.healthSnapshot.Store(&snapshot)
+		}
+		return snapshot, nil
+	})
+	select {
+	case res := <-resultCh:
+		snapshot, ok := res.Val.(healthSnapshot)
+		if !ok || res.Err != nil {
+			snapshot = s.unavailableHealthSnapshot()
+		}
+		return c.JSON(snapshot.code, snapshot.body)
+	case <-c.Request().Context().Done():
+		snapshot := s.unavailableHealthSnapshot()
+		return c.JSON(snapshot.code, snapshot.body)
+	}
+}
+
+func (s *Service) computeHealth(ctx context.Context) healthSnapshot {
 	status, code := "unavailable", http.StatusServiceUnavailable
 	var migration hubserver.MigrationHealth
 	var registrySchema, authSchema, platformSchema int64
@@ -211,21 +326,25 @@ func (s *Service) health(c echo.Context) error {
 			factsComplete = false
 		}
 	}
-	return c.JSON(code, struct {
-		hubserver.MigrationHealth
-		HubSchemaApplicable       bool   `json:"hub_schema_applicable"`
-		RegistrySchemaVersion     int64  `json:"registry_schema_version"`
-		RegistrySchemaFingerprint string `json:"registry_schema_fingerprint"`
-		RegistrySchemaApplicable  bool   `json:"registry_schema_applicable"`
-		AuthSchemaVersion         int64  `json:"auth_schema_version"`
-		AuthSchemaFingerprint     string `json:"auth_schema_fingerprint"`
-		AuthSchemaApplicable      bool   `json:"auth_schema_applicable"`
-		PlatformSchemaVersion     int64  `json:"platform_schema_version"`
-		PlatformSchemaFingerprint string `json:"platform_schema_fingerprint"`
-		PlatformSchemaApplicable  bool   `json:"platform_schema_applicable"`
-		SchemaFactsComplete       bool   `json:"schema_facts_complete"`
-		Status                    string `json:"status"`
-		Version                   string `json:"version"`
-		Commit                    string `json:"commit"`
-	}{migration, hubApplicable, registrySchema, registryFingerprint, registryApplicable, authSchema, authFingerprint, authApplicable, platformSchema, platformFingerprint, platformApplicable, factsComplete, status, s.config.Build.Version, s.config.Build.Commit})
+	return healthSnapshot{
+		code: code,
+		body: healthResponse{
+			MigrationHealth:           migration,
+			HubSchemaApplicable:       hubApplicable,
+			RegistrySchemaVersion:     registrySchema,
+			RegistrySchemaFingerprint: registryFingerprint,
+			RegistrySchemaApplicable:  registryApplicable,
+			AuthSchemaVersion:         authSchema,
+			AuthSchemaFingerprint:     authFingerprint,
+			AuthSchemaApplicable:      authApplicable,
+			PlatformSchemaVersion:     platformSchema,
+			PlatformSchemaFingerprint: platformFingerprint,
+			PlatformSchemaApplicable:  platformApplicable,
+			SchemaFactsComplete:       factsComplete,
+			Status:                    status,
+			Version:                   s.config.Build.Version,
+			Commit:                    s.config.Build.Commit,
+		},
+		observedAt: s.config.Now(),
+	}
 }

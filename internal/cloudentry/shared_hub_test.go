@@ -1426,9 +1426,13 @@ func TestSharedHubHealthUsesBoundedAggregates(t *testing.T) {
 	provider := newFakeProvider()
 	var logs lockedBuffer
 	cfg := secretEntryConfig(t, &logs)
+	var nowUnixNano atomic.Int64
+	nowUnixNano.Store(time.Now().UTC().UnixNano())
 	cfg.Transport = nil
 	cfg.Provider = provider
-	cfg.Now = time.Now
+	cfg.Now = func() time.Time {
+		return time.Unix(0, nowUnixNano.Load()).UTC()
+	}
 	cfg.Storage = StorageConfig{
 		Backend:     "postgres",
 		PostgresDSN: platformPoolCfg.ConnString(),
@@ -1545,6 +1549,7 @@ func TestSharedHubHealthUsesBoundedAggregates(t *testing.T) {
 			t.Fatalf("register %s: %v", id, err)
 		}
 	}
+	nowUnixNano.Add(int64(defaultHealthCacheTTL))
 	code, body = probe()
 	if code != http.StatusOK || body.Status != "ok" || !body.HubSchemaApplicable || !body.SchemaFactsComplete {
 		t.Fatalf("health with 22 orgs = %d %+v", code, body)
@@ -1559,12 +1564,31 @@ func TestSharedHubHealthUsesBoundedAggregates(t *testing.T) {
 	); err != nil {
 		t.Fatalf("insert pending org: %v", err)
 	}
+	nowUnixNano.Add(int64(defaultHealthCacheTTL))
 	code, body = probe()
 	if code != http.StatusOK || !body.HubSchemaApplicable || body.SchemaFactsComplete {
 		t.Fatalf("health with pending org = %d %+v, want 200 with schema_facts_complete=false", code, body)
 	}
 	if calls := tenantHealthCalls.Load(); calls != 0 {
 		t.Fatalf("per-tenant health calls with pending org = %d, want 0", calls)
+	}
+
+	acquiresBeforeCached := service.SharedHubPoolStats().AcquireCount()
+	nowUnixNano.Add(int64(defaultHealthCacheTTL - time.Millisecond))
+	var cachedWG sync.WaitGroup
+	for range 16 {
+		cachedWG.Add(1)
+		go func() {
+			defer cachedWG.Done()
+			c, b := probe()
+			if c != http.StatusOK || !b.HubSchemaApplicable || b.SchemaFactsComplete {
+				t.Errorf("cached shared-Hub health = %d %+v", c, b)
+			}
+		}()
+	}
+	cachedWG.Wait()
+	if got := service.SharedHubPoolStats().AcquireCount(); got != acquiresBeforeCached {
+		t.Fatalf("cached shared-Hub /health acquired pool connections: got %d, want %d", got, acquiresBeforeCached)
 	}
 }
 

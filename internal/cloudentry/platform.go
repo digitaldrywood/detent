@@ -116,24 +116,29 @@ func (s *Service) platformOrganizations(ctx context.Context) (_ []platformOrgani
 	return result, rows.Err()
 }
 
+type readyTenantTarget struct {
+	index        int
+	organization Organization
+}
+
 func (s *Service) eachReadyTenant(parent context.Context, ids []string, visit func(context.Context, int, Organization)) {
-	type target struct {
-		index        int
-		organization Organization
-	}
-	var targets []target
+	var targets []readyTenantTarget
 	for index, id := range ids {
 		if organization, err := s.readyOrganization(parent, id); err == nil {
-			targets = append(targets, target{index, organization})
+			targets = append(targets, readyTenantTarget{index: index, organization: organization})
 		}
 	}
+	s.eachReadyTenantTargets(parent, targets, visit)
+}
+
+func (s *Service) eachReadyTenantTargets(parent context.Context, targets []readyTenantTarget, visit func(context.Context, int, Organization)) {
 	deadline := s.config.platformDeadline
 	if deadline == 0 {
 		deadline = platformRequestDeadline
 	}
 	ctx, cancel := context.WithTimeout(parent, deadline)
 	defer cancel()
-	work := make(chan target)
+	work := make(chan readyTenantTarget)
 	var wait sync.WaitGroup
 	for range min(platformTenantWorkers, len(targets)) {
 		wait.Go(func() {

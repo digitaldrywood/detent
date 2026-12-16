@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/testenv"
 )
@@ -39,6 +41,7 @@ func TestEntryPostgresHealthPreservesReadinessAndReadScope(t *testing.T) {
 		{name: "database unavailable", closeDatabase: true, want: http.StatusServiceUnavailable},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			f.service.healthSnapshot.Store(nil)
 			if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE platform.organizations SET state=$1 WHERE id=$2", "ready", "org_beta"); err != nil {
 				t.Fatal(err)
 			}
@@ -111,5 +114,158 @@ func TestEntryPostgresHealthPreservesReadinessAndReadScope(t *testing.T) {
 				t.Fatalf("missing authoritative schema facts: %s", response.Body.String())
 			}
 		})
+	}
+}
+
+func TestEntryHealthCoalescesAndCachesConcurrentAnonymousRequests(t *testing.T) {
+	t.Parallel()
+	admin := entryPostgresDatabase(t)
+	f := newPostgresTenantEntryFixture(t, entryPostgresConfig(t, admin))
+	if err := f.service.closeAllocator(); err != nil {
+		t.Fatal(err)
+	}
+	var nowUnixNano atomic.Int64
+	nowUnixNano.Store(time.Now().UTC().Add(-defaultHealthCacheTTL).UnixNano())
+	f.service.config.Now = func() time.Time {
+		return time.Unix(0, nowUnixNano.Load()).UTC()
+	}
+	pool := f.service.config.Storage.PostgresPool
+
+	var tenantHealthCalls atomic.Int64
+	probeEntered := make(chan struct{})
+	var markEntered sync.Once
+	releaseProbe := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseProbe) })
+	}
+	t.Cleanup(release)
+
+	f.service.config.Transport = func(o Organization) (http.RoundTripper, error) {
+		transport := handlerTransport{f.tenants[o.Endpoint]}
+		return runtimeTransport(func(request *http.Request) (*http.Response, error) {
+			if request.URL.Path == "/internal/v1/health" {
+				tenantHealthCalls.Add(1)
+				markEntered.Do(func() { close(probeEntered) })
+				select {
+				case <-releaseProbe:
+				case <-request.Context().Done():
+					return nil, request.Context().Err()
+				}
+			}
+			return transport.RoundTrip(request)
+		}), nil
+	}
+
+	const callers = 16
+	start := make(chan struct{})
+	codes := make([]int, callers)
+	bodies := make([]string, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			response := httptest.NewRecorder()
+			f.service.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/health", nil).WithContext(t.Context()))
+			codes[idx] = response.Code
+			bodies[idx] = response.Body.String()
+		}(i)
+	}
+	close(start)
+	select {
+	case <-probeEntered:
+	case <-t.Context().Done():
+		t.Fatal("timed out waiting for health probe to start")
+	}
+	release()
+	wg.Wait()
+
+	for i := range callers {
+		if codes[i] != http.StatusOK {
+			t.Fatalf("caller %d status = %d, want 200 (%s)", i, codes[i], bodies[i])
+		}
+	}
+	if got := tenantHealthCalls.Load(); got != 2 {
+		t.Fatalf("concurrent /health tenant calls = %d, want 2 (1 per ready organization)", got)
+	}
+
+	acquiresAfterFirstWave := pool.Stat().AcquireCount()
+	nowUnixNano.Add(int64(defaultHealthCacheTTL - time.Millisecond))
+	for i := range callers {
+		response := httptest.NewRecorder()
+		f.service.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/health", nil).WithContext(t.Context()))
+		if response.Code != http.StatusOK {
+			t.Fatalf("cached caller %d status = %d, want 200 (%s)", i, response.Code, response.Body.String())
+		}
+	}
+	if got := tenantHealthCalls.Load(); got != 2 {
+		t.Fatalf("cached /health triggered extra tenant calls: got %d, want 2", got)
+	}
+	if got := pool.Stat().AcquireCount(); got != acquiresAfterFirstWave {
+		t.Fatalf("cached /health acquired database connections: got %d, want %d", got, acquiresAfterFirstWave)
+	}
+
+	nowUnixNano.Add(int64(time.Millisecond))
+	cancelEntered := make(chan struct{})
+	var markCancelEntered sync.Once
+	releaseSecond := make(chan struct{})
+	var releaseSecondOnce sync.Once
+	releaseSecondFn := func() {
+		releaseSecondOnce.Do(func() { close(releaseSecond) })
+	}
+	t.Cleanup(releaseSecondFn)
+
+	f.service.config.Transport = func(o Organization) (http.RoundTripper, error) {
+		transport := handlerTransport{f.tenants[o.Endpoint]}
+		return runtimeTransport(func(request *http.Request) (*http.Response, error) {
+			if request.URL.Path == "/internal/v1/health" {
+				tenantHealthCalls.Add(1)
+				markCancelEntered.Do(func() { close(cancelEntered) })
+				select {
+				case <-releaseSecond:
+				case <-request.Context().Done():
+					return nil, request.Context().Err()
+				}
+			}
+			return transport.RoundTrip(request)
+		}), nil
+	}
+
+	canceledCtx, cancelFirst := context.WithCancel(t.Context())
+	defer cancelFirst()
+	firstDone := make(chan int, 1)
+	go func() {
+		response := httptest.NewRecorder()
+		f.service.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/health", nil).WithContext(canceledCtx))
+		firstDone <- response.Code
+	}()
+	select {
+	case <-cancelEntered:
+	case <-t.Context().Done():
+		t.Fatal("timed out waiting for second health probe to start")
+	}
+
+	secondDone := make(chan int, 1)
+	go func() {
+		response := httptest.NewRecorder()
+		f.service.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/health", nil).WithContext(t.Context()))
+		secondDone <- response.Code
+	}()
+
+	cancelFirst()
+	if code := <-firstDone; code != http.StatusServiceUnavailable {
+		t.Fatalf("canceled caller status = %d, want 503", code)
+	}
+	releaseSecondFn()
+	if code := <-secondDone; code != http.StatusOK {
+		t.Fatalf("coalesced caller after peer cancellation status = %d, want 200", code)
+	}
+	if got := tenantHealthCalls.Load(); got != 4 {
+		t.Fatalf("refreshed /health tenant calls = %d, want 4", got)
+	}
+	if got := pool.Stat().AcquireCount(); got <= acquiresAfterFirstWave {
+		t.Fatalf("expected TTL expiry to refresh from database: acquires = %d, before = %d", got, acquiresAfterFirstWave)
 	}
 }

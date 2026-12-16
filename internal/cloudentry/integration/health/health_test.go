@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/cloudentry"
 	"github.com/digitaldrywood/detent/internal/cloudentry/internal/entryfixture"
@@ -18,7 +19,7 @@ import (
 func TestEntryHealthRequiresServingTenants(t *testing.T) {
 	t.Parallel()
 	f := entryfixture.New(t)
-	for _, test := range []struct {
+	for index, test := range []struct {
 		name          string
 		body          string
 		migrating     bool
@@ -38,6 +39,13 @@ func TestEntryHealthRequiresServingTenants(t *testing.T) {
 		{name: "recovered", tenantStatus: http.StatusNoContent, want: http.StatusOK},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			offset := time.Duration(0)
+			if index%2 == 0 {
+				offset = -10 * time.Second
+			}
+			f.Seams.SetNow(func() time.Time {
+				return time.Now().UTC().Add(offset)
+			})
 			f.Seams.SetTransport(func(organization cloudentry.Organization) (http.RoundTripper, error) {
 				if test.factsComplete {
 					return entrytest.HandlerTransport{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
