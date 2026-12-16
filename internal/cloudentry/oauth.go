@@ -31,6 +31,7 @@ import (
 
 func (s *Service) registerOAuth() {
 	limiter := httpratelimit.New(120, 30)
+	deviceAuthorizeLimiter := httpratelimit.New(deviceAuthorizeRatePerMinute, deviceAuthorizeBurst)
 	clientIP := echo.ExtractIPFromXFFHeader(echo.TrustLoopback(true), echo.TrustPrivateNet(false), echo.TrustLinkLocal(false))
 	throttle := func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
@@ -38,6 +39,17 @@ func (s *Service) registerOAuth() {
 			c.Response().Header().Set("X-RateLimit-Limit", strconv.Itoa(limiter.Limit()))
 			c.Response().Header().Set("X-RateLimit-Remaining", strconv.Itoa(remaining))
 			if !allowed {
+				c.Response().Header().Set("Retry-After", "60")
+				return oauthError(c, http.StatusTooManyRequests, "rate_limited")
+			}
+			return next(c)
+		}
+	}
+	deviceThrottle := func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c echo.Context) error {
+			allowed, remaining := deviceAuthorizeLimiter.Allow("device-authorize", s.config.Now())
+			if !allowed {
+				c.Response().Header().Set("X-RateLimit-Remaining", strconv.Itoa(remaining))
 				c.Response().Header().Set("Retry-After", "60")
 				return oauthError(c, http.StatusTooManyRequests, "rate_limited")
 			}
@@ -52,7 +64,7 @@ func (s *Service) registerOAuth() {
 	s.echo.GET("/oauth/consent/:request", s.oauthConsent)
 	s.echo.POST("/oauth/consent/:request", s.oauthApprove)
 	s.echo.POST("/oauth/token", s.oauthToken)
-	s.echo.POST("/oauth/device_authorization", s.oauthDeviceAuthorize, throttle)
+	s.echo.POST("/oauth/device_authorization", s.oauthDeviceAuthorize, throttle, deviceThrottle)
 	s.echo.GET(devicePath, s.oauthDevicePage)
 	s.deviceCodeLimiter = httpratelimit.New(2, 5)
 	s.echo.POST(devicePath, s.oauthDeviceCodeEntry)

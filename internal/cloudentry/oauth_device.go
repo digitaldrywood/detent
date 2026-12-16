@@ -22,9 +22,21 @@ import (
 	"github.com/digitaldrywood/detent/internal/web/templates"
 )
 
-const devicePath = "/oauth/device"
-const deviceUserCodeAlphabet = "BCDFGHJKLMNPQRSTVWXZ"
-const invalidDeviceCode = "This code is no longer valid. Check the code in your terminal or run detent connect --remote for a new one."
+const (
+	devicePath                   = "/oauth/device"
+	deviceUserCodeAlphabet       = "BCDFGHJKLMNPQRSTVWXZ"
+	invalidDeviceCode            = "This code is no longer valid. Check the code in your terminal or run detent connect --remote for a new one."
+	deviceAuthorizeRatePerMinute = 180
+	deviceAuthorizeBurst         = 30
+	defaultMaxOAuthDeviceRows    = 4096
+)
+
+func (s *Service) oauthDeviceRequestLimit() int {
+	if s.config.oauthDeviceRequestLimit > 0 {
+		return s.config.oauthDeviceRequestLimit
+	}
+	return defaultMaxOAuthDeviceRows
+}
 
 func generateDeviceUserCode() (string, error) {
 	var code [8]byte
@@ -105,6 +117,18 @@ func (s *Service) oauthDeviceAuthorize(c echo.Context) error {
 	}
 	ctx := c.Request().Context()
 	now := s.config.Now()
+	limit := s.oauthDeviceRequestLimit()
+	var existing int
+	if err := s.auth.store.reader.QueryRowContext(ctx,
+		`SELECT count(*) FROM (SELECT 1 FROM platform.oauth_device_requests LIMIT $1) AS pending`,
+		limit).Scan(&existing); err != nil {
+		return oauthError(c, http.StatusServiceUnavailable, "server_error")
+	}
+	if existing >= limit {
+		c.Response().Header().Set("X-RateLimit-Remaining", "0")
+		c.Response().Header().Set("Retry-After", "60")
+		return oauthError(c, http.StatusTooManyRequests, "rate_limited")
+	}
 	db := s.auth.store.db
 
 	for range 4 {

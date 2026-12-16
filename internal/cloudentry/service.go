@@ -97,6 +97,7 @@ type Config struct {
 	attachmentSweepMaxOrgs       int
 	attachmentSweepWorkBudget    int
 	allocatorPageSize            int
+	oauthDeviceRequestLimit      int
 	githubRouteDiscoveryPageSize int
 	githubRouteDiscoveryRetry    func(context.Context, time.Duration) error
 	readyOrganizationsPage       func(ctx context.Context, afterID string, limit int, next func(context.Context, string, int) ([]Organization, error)) ([]Organization, error)
