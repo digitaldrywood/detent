@@ -23,6 +23,17 @@ func (s *Service) ApplyPayment(ctx context.Context, writer billingstore.Writer, 
 	if purchase.OrganizationID != s.deps.Organization || purchase.Mode != s.deps.Mode || purchase.PriceID != payment.PriceID || purchase.USDCents != payment.USDCents {
 		return errors.New("AI credit purchase mismatch")
 	}
+	account, err := writer.BillingCreditAccount(ctx, purchase.Mode)
+	if err != nil {
+		return err
+	}
+	purchase, err = writer.BillingCreditPurchase(ctx, payment.Key)
+	if err != nil {
+		return err
+	}
+	if purchase.OrganizationID != s.deps.Organization || purchase.Mode != s.deps.Mode || purchase.PriceID != payment.PriceID || purchase.USDCents != payment.USDCents {
+		return errors.New("AI credit purchase mismatch")
+	}
 	if purchase.State == "paid" && purchase.PaymentID != "" && payment.ID != "" && purchase.PaymentID != payment.ID {
 		return errors.New("AI credit purchase mismatch")
 	}
@@ -42,7 +53,7 @@ func (s *Service) ApplyPayment(ctx context.Context, writer billingstore.Writer, 
 			if err != nil {
 				return err
 			}
-			account, err := writer.BillingCreditAccount(ctx, purchase.Mode)
+			account, err = writer.BillingCreditAccount(ctx, purchase.Mode)
 			if err != nil {
 				return err
 			}
@@ -66,10 +77,6 @@ func (s *Service) ApplyPayment(ctx context.Context, writer billingstore.Writer, 
 			purchase.DebitedAtCreditMicros = &debitedAtCredit
 			purchase.ReversedAtCreditMicros = &reversedAtCredit
 		} else if purchase.Automatic && (payment.Status == "requires_payment_method" || payment.Status == "requires_action" || payment.Status == "canceled") {
-			account, err := writer.BillingCreditAccount(ctx, purchase.Mode)
-			if err != nil {
-				return err
-			}
 			transitioned, err := writer.MarkBillingCreditPurchaseFailed(ctx, purchase.Key)
 			if err != nil {
 				return err
@@ -98,10 +105,6 @@ func (s *Service) ApplyPayment(ctx context.Context, writer billingstore.Writer, 
 			return errors.New("AI credit refund mismatch")
 		}
 		totalRefunded += refund.USDCents
-	}
-	account, err := writer.BillingCreditAccount(ctx, purchase.Mode)
-	if err != nil {
-		return err
 	}
 	balance := account.BalanceMicros
 	purchaseMicros := purchase.USDCents * 10000
@@ -137,17 +140,18 @@ func (s *Service) ApplyPayment(ctx context.Context, writer billingstore.Writer, 
 			return err
 		}
 		reversal := min(refundMicros, min(packUnspent, max(int64(0), balance)))
-		if _, err := writer.PostBillingCredit(ctx, billingstore.CreditTransaction{
+		posted, err := writer.PostBillingCredit(ctx, billingstore.CreditTransaction{
 			OrganizationID: s.deps.Organization,
 			Mode:           purchase.Mode,
 			Source:         source,
 			AmountMicros:   -reversal,
 			Kind:           kind,
 			RecordedAt:     s.deps.PaymentNow().UTC(),
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
-		if reversal > 0 {
+		if posted && reversal > 0 {
 			if err := writer.AddBillingCreditPurchaseReversed(ctx, purchase.Key, reversal); err != nil {
 				return err
 			}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -580,6 +581,266 @@ func TestAICreditRefundReversal(t *testing.T) {
 			}
 		})
 	}
+}
+
+type refundBarrierWriter struct {
+	billingstore.Writer
+	onPost     func(context.Context)
+	onPurchase func()
+	postOnce   sync.Once
+	purchOnce  sync.Once
+}
+
+func (w *refundBarrierWriter) PostBillingCredit(ctx context.Context, row billingstore.CreditTransaction) (bool, error) {
+	if w.onPost != nil {
+		w.postOnce.Do(func() { w.onPost(ctx) })
+	}
+	return w.Writer.PostBillingCredit(ctx, row)
+}
+
+func (w *refundBarrierWriter) BillingCreditPurchase(ctx context.Context, key string) (billingstore.CreditPurchase, error) {
+	purchase, err := w.Writer.BillingCreditPurchase(ctx, key)
+	if err == nil && w.onPurchase != nil {
+		w.purchOnce.Do(w.onPurchase)
+	}
+	return purchase, err
+}
+
+type duplicatePostWriter struct {
+	billingstore.Writer
+	reversedCalls int
+}
+
+func (w *duplicatePostWriter) PostBillingCredit(context.Context, billingstore.CreditTransaction) (bool, error) {
+	return false, nil
+}
+
+func (w *duplicatePostWriter) AddBillingCreditPurchaseReversed(ctx context.Context, key string, reversedMicros int64) error {
+	w.reversedCalls++
+	return w.Writer.AddBillingCreditPurchaseReversed(ctx, key, reversedMicros)
+}
+
+func TestAICreditRefundConcurrentSerialization(t *testing.T) {
+	t.Parallel()
+	repository := hubtest.Repository(t, hubtest.WithMaxConnections(4))
+
+	t.Run("concurrent duplicate and sibling refunds preserve purchase reversed accounting", func(t *testing.T) {
+		cases := []struct {
+			name             string
+			spendBefore      int64
+			buySecondPack    bool
+			tx1Refund        billing.CreditRefund
+			tx2Refund        billing.CreditRefund
+			followupRefund   *billing.CreditRefund
+			wantBalance      int64
+			wantReversed     int64
+			wantAfterFollow  int64
+			wantReversedPost int64
+		}{
+			{
+				name:             "concurrent duplicate partial refund then remainder",
+				tx1Refund:        billing.CreditRefund{ID: "re_dup_1", USDCents: 200},
+				tx2Refund:        billing.CreditRefund{ID: "re_dup_1", USDCents: 200},
+				followupRefund:   &billing.CreditRefund{ID: "re_dup_2", USDCents: 300},
+				wantBalance:      3000000,
+				wantReversed:     2000000,
+				wantAfterFollow:  0,
+				wantReversedPost: 5000000,
+			},
+			{
+				name:          "concurrent sibling partial refunds after partial spend and second pack",
+				spendBefore:   2000000,
+				buySecondPack: true,
+				tx1Refund:     billing.CreditRefund{ID: "re_sib_1", USDCents: 200},
+				tx2Refund:     billing.CreditRefund{ID: "re_sib_2", USDCents: 200},
+				wantBalance:   5000000,
+				wantReversed:  3000000,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				svc, _ := fundingTenantFixture(t, repository)
+				if err := svc.write(t.Context(), func(w tenantstore.Writer) error {
+					if err := w.CreateBillingCreditPurchase(t.Context(), billingstore.CreditPurchase{
+						OrganizationID: svc.deps.Organization, Key: "pack_a", Mode: billing.ModeTest,
+						PriceID: "price_credit", USDCents: 500, State: "pending", CreatedAt: svc.deps.Now().UTC(),
+					}); err != nil {
+						return err
+					}
+					if err := svc.ApplyPayment(t.Context(), w, billing.CreditPayment{
+						Key: "pack_a", ID: "pi_pack_a", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+					}); err != nil {
+						return err
+					}
+					if tc.spendBefore > 0 {
+						if _, err := w.PostBillingCredit(t.Context(), billingstore.CreditTransaction{
+							OrganizationID: svc.deps.Organization, Mode: billing.ModeTest,
+							Source: "usage:before", AmountMicros: -tc.spendBefore, Kind: "usage", RecordedAt: svc.deps.Now().UTC(),
+						}); err != nil {
+							return err
+						}
+					}
+					if tc.buySecondPack {
+						if err := w.CreateBillingCreditPurchase(t.Context(), billingstore.CreditPurchase{
+							OrganizationID: svc.deps.Organization, Key: "pack_b", Mode: billing.ModeTest,
+							PriceID: "price_credit", USDCents: 500, State: "pending", CreatedAt: svc.deps.Now().UTC(),
+						}); err != nil {
+							return err
+						}
+						if err := svc.ApplyPayment(t.Context(), w, billing.CreditPayment{
+							Key: "pack_b", ID: "pi_pack_b", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+						}); err != nil {
+							return err
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				tx1Locked := make(chan struct{})
+				tx2ReadPurchase := make(chan struct{})
+				var closeLocked, closeRead sync.Once
+				t.Cleanup(func() {
+					closeLocked.Do(func() { close(tx1Locked) })
+					closeRead.Do(func() { close(tx2ReadPurchase) })
+				})
+
+				errs := make(chan error, 2)
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					errs <- svc.write(t.Context(), func(w tenantstore.Writer) error {
+						wrapped := &refundBarrierWriter{
+							Writer: w,
+							onPost: func(ctx context.Context) {
+								closeLocked.Do(func() { close(tx1Locked) })
+								select {
+								case <-tx2ReadPurchase:
+								case <-ctx.Done():
+								}
+							},
+						}
+						return svc.ApplyPayment(t.Context(), wrapped, billing.CreditPayment{
+							Key: "pack_a", ID: "pi_pack_a", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+							Refunds: []billing.CreditRefund{tc.tx1Refund},
+						})
+					})
+				}()
+				go func() {
+					defer wg.Done()
+					select {
+					case <-tx1Locked:
+					case <-t.Context().Done():
+						errs <- t.Context().Err()
+						return
+					}
+					errs <- svc.write(t.Context(), func(w tenantstore.Writer) error {
+						wrapped := &refundBarrierWriter{
+							Writer: w,
+							onPurchase: func() {
+								closeRead.Do(func() { close(tx2ReadPurchase) })
+							},
+						}
+						return svc.ApplyPayment(t.Context(), wrapped, billing.CreditPayment{
+							Key: "pack_a", ID: "pi_pack_a", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+							Refunds: []billing.CreditRefund{tc.tx2Refund},
+						})
+					})
+				}()
+				wg.Wait()
+				close(errs)
+				for err := range errs {
+					if err != nil {
+						t.Fatalf("concurrent ApplyPayment failed: %v", err)
+					}
+				}
+
+				if err := repository.ReadTenant(t.Context(), svc.deps.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+					account, err := r.BillingCreditAccount(t.Context(), billing.ModeTest)
+					if err != nil {
+						return err
+					}
+					if account.BalanceMicros != tc.wantBalance {
+						t.Fatalf("balance=%d want=%d", account.BalanceMicros, tc.wantBalance)
+					}
+					purchase, err := r.BillingCreditPurchase(t.Context(), "pack_a")
+					if err != nil {
+						return err
+					}
+					if purchase.ReversedMicros != tc.wantReversed {
+						t.Fatalf("reversed_micros=%d want=%d", purchase.ReversedMicros, tc.wantReversed)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				if tc.followupRefund != nil {
+					if err := svc.write(t.Context(), func(w tenantstore.Writer) error {
+						return svc.ApplyPayment(t.Context(), w, billing.CreditPayment{
+							Key: "pack_a", ID: "pi_pack_a", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+							Refunds: []billing.CreditRefund{tc.tx1Refund, *tc.followupRefund},
+						})
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if err := repository.ReadTenant(t.Context(), svc.deps.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+						account, err := r.BillingCreditAccount(t.Context(), billing.ModeTest)
+						if err != nil {
+							return err
+						}
+						if account.BalanceMicros != tc.wantAfterFollow {
+							t.Fatalf("balance after followup=%d want=%d", account.BalanceMicros, tc.wantAfterFollow)
+						}
+						purchase, err := r.BillingCreditPurchase(t.Context(), "pack_a")
+						if err != nil {
+							return err
+						}
+						if purchase.ReversedMicros != tc.wantReversedPost {
+							t.Fatalf("reversed_micros after followup=%d want=%d", purchase.ReversedMicros, tc.wantReversedPost)
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("unposted credit reversal does not increment purchase reversed_micros", func(t *testing.T) {
+		svc, _ := fundingTenantFixture(t, repository)
+		if err := svc.write(t.Context(), func(w tenantstore.Writer) error {
+			if err := w.CreateBillingCreditPurchase(t.Context(), billingstore.CreditPurchase{
+				OrganizationID: svc.deps.Organization, Key: "pack_unposted", Mode: billing.ModeTest,
+				PriceID: "price_credit", USDCents: 500, State: "pending", CreatedAt: svc.deps.Now().UTC(),
+			}); err != nil {
+				return err
+			}
+			return svc.ApplyPayment(t.Context(), w, billing.CreditPayment{
+				Key: "pack_unposted", ID: "pi_unposted", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var wrapped *duplicatePostWriter
+		if err := svc.write(t.Context(), func(w tenantstore.Writer) error {
+			wrapped = &duplicatePostWriter{Writer: w}
+			return svc.ApplyPayment(t.Context(), wrapped, billing.CreditPayment{
+				Key: "pack_unposted", ID: "pi_unposted", PriceID: "price_credit", USDCents: 500, Status: "succeeded",
+				Refunds: []billing.CreditRefund{{ID: "re_unposted", USDCents: 200}},
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if wrapped.reversedCalls != 0 {
+			t.Fatalf("AddBillingCreditPurchaseReversed called %d times, want 0 when PostBillingCredit returns posted=false", wrapped.reversedCalls)
+		}
+	})
 }
 
 type creditProvider struct {
