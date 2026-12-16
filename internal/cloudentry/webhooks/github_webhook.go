@@ -252,6 +252,14 @@ func (s *Service) DiscoverOrganizations(ctx context.Context, organizations []ten
 				s.MarkUnresolved(ctx, organization.ID)
 			}
 			err = s.deps.StartTenant(ctx, &organization)
+			if err == nil {
+				s.githubRoutes.mu.Lock()
+				needReplay := s.githubRoutes.unresolved[organization.ID] || s.githubRoutes.unavailable[organization.ID]
+				s.githubRoutes.mu.Unlock()
+				if needReplay {
+					pendingReplay = append(pendingReplay, organization)
+				}
+			}
 		} else {
 			var needReplay bool
 			needReplay, err = s.refresh(ctx, organization, false, nil, false, 0)
@@ -689,6 +697,7 @@ func (s *Service) runRefresh(ctx context.Context, organization tenant.Organizati
 	failedSinceSeq, wasUnresolvedFailed := routes.unresolvedFailed[organization.ID]
 	startGen := routes.unresolvedGen[organization.ID]
 	refreshSeq := routes.pendingSeq
+	discoveryPending := routes.discoveryPending
 	routes.mu.Unlock()
 
 	var unresolved UnresolvedOrg
@@ -713,7 +722,7 @@ func (s *Service) runRefresh(ctx context.Context, organization tenant.Organizati
 			if wasUnresolvedFailed && failedSinceSeq < unresolved.SinceSeq {
 				unresolved.SinceSeq = failedSinceSeq
 			}
-			if replayDeferred {
+			if replayDeferred && !discoveryPending {
 				startSeq, err = s.deps.DeferredStore.MaxDeferredSeq(ctx)
 				if err != nil {
 					routes.mu.Lock()
@@ -787,7 +796,7 @@ func (s *Service) runRefresh(ctx context.Context, organization tenant.Organizati
 		routes.mu.Unlock()
 		return false, nil
 	}
-	if !replayDeferred {
+	if !replayDeferred || routes.discoveryPending {
 		routes.unavailable[organization.ID] = true
 		routes.mu.Unlock()
 		return true, nil
