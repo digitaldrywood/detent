@@ -275,6 +275,10 @@ func Open(ctx context.Context, cfg Config) (result *Service, resultErr error) {
 	if cfg.Transport == nil && service.config.Transport == nil {
 		return nil, errors.Join(errors.New("shared Hub runtime is required"), authStorage.Close(), registry.Close())
 	}
+	var replayOverflow func(context.Context, Organization, time.Time, time.Time) error
+	if service.config.GitHubApp != nil {
+		replayOverflow = service.replayGitHubOverflowDeliveries
+	}
 	service.githubWebhooks = webhooks.New(webhooks.Deps{
 		Secret: service.config.GitHubWebhookSecret, Logger: service.config.Logger,
 		BodyReadTimeout: service.bodyReadTimeout(),
@@ -284,6 +288,7 @@ func Open(ctx context.Context, cfg Config) (result *Service, resultErr error) {
 			return service.runStep(ctx, organization, "tenant_start")
 		},
 		ServiceCall: service.serviceCall, Claims: service.claims, SignedCall: service.signedCall,
+		ReplayOverflow:       replayOverflow,
 		OrganizationNotFound: ErrOrganizationNotFound,
 	})
 	service.echo = echo.New()

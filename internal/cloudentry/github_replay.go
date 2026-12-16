@@ -87,7 +87,31 @@ func (s *Service) replayGitHubDeliveries(ctx context.Context, since, before time
 	s.config.Logger.Info("replay GitHub App deliveries", "requested", count, "since", since, "before", before)
 }
 
+func (s *Service) replayGitHubOverflowDeliveries(ctx context.Context, organization Organization, since, before time.Time) error {
+	if s.config.GitHubApp == nil || len(s.config.GitHubWebhookSecret) == 0 {
+		return nil
+	}
+	if since.IsZero() {
+		return nil
+	}
+	start := since.UTC().Truncate(time.Second)
+	end := before.UTC().Truncate(time.Second).Add(time.Second)
+	if !start.Before(end) {
+		return nil
+	}
+	count, err := s.requestGitHubRedeliveriesFiltered(ctx, start, end, true)
+	if err != nil {
+		return err
+	}
+	s.config.Logger.Info("replay overflow GitHub App deliveries", "organization", organization.ID, "requested", count, "since", start, "before", end)
+	return nil
+}
+
 func (s *Service) requestGitHubRedeliveries(ctx context.Context, since, before time.Time) (int, error) {
+	return s.requestGitHubRedeliveriesFiltered(ctx, since, before, false)
+}
+
+func (s *Service) requestGitHubRedeliveriesFiltered(ctx context.Context, since, before time.Time, includeAccepted bool) (int, error) {
 	token, err := github.NewAppTokenSource(*s.config.GitHubApp)
 	if err != nil {
 		return 0, err
@@ -123,6 +147,10 @@ func (s *Service) requestGitHubRedeliveries(ctx context.Context, since, before t
 	}
 	deliveries := make([]int64, 0, len(latest))
 	for _, delivery := range latest {
+		if includeAccepted {
+			deliveries = append(deliveries, delivery.ID)
+			continue
+		}
 		if (delivery.Event == "issues" || delivery.Event == "issue_comment") && (delivery.StatusCode < 200 || delivery.StatusCode >= 300) {
 			deliveries = append(deliveries, delivery.ID)
 		}

@@ -99,7 +99,7 @@ func (s *Service) refreshGitHubRoutes(ctx context.Context, organization Organiza
 	return s.githubWebhooks.Refresh(ctx, organization, pendingRepositories...)
 }
 
-func (s *Service) enqueueGitHubRouteRefresh(organization Organization, uncertain bool) {
+func (s *Service) enqueueGitHubRouteRefresh(organization Organization, pendingRepositories ...string) {
 	if len(s.config.GitHubWebhookSecret) == 0 {
 		return
 	}
@@ -108,13 +108,13 @@ func (s *Service) enqueueGitHubRouteRefresh(organization Organization, uncertain
 		s.routeRefreshMu.Unlock()
 		return
 	}
+	if len(pendingRepositories) != 0 {
+		s.githubWebhooks.MarkPending(organization.ID, pendingRepositories...)
+	}
 	if s.routeRefreshQueued == nil {
 		s.routeRefreshQueued = make(map[string]Organization)
 	}
 	if _, alreadyQueued := s.routeRefreshQueued[organization.ID]; alreadyQueued {
-		if uncertain {
-			s.githubWebhooks.MarkUnresolved(organization.ID)
-		}
 		s.routeRefreshQueued[organization.ID] = organization
 		s.routeRefreshMu.Unlock()
 		return
@@ -124,9 +124,6 @@ func (s *Service) enqueueGitHubRouteRefresh(organization Organization, uncertain
 		s.routeRefreshMu.Unlock()
 		s.config.Logger.Warn("shared entry GitHub route refresh queue full; marking organization unavailable", "organization", organization.ID)
 		return
-	}
-	if uncertain {
-		s.githubWebhooks.MarkUnresolved(organization.ID)
 	}
 	if s.routeRefreshStop == nil {
 		s.routeRefreshStop = make(chan struct{})
