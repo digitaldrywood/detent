@@ -63,7 +63,7 @@ func (s *memoryDeferredStore) GetUnresolved(_ context.Context, orgID string) (Un
 	return item, ok, nil
 }
 
-func (s *memoryDeferredStore) MarkUnresolved(ctx context.Context, orgID string) (UnresolvedOrg, error) {
+func (s *memoryDeferredStore) MarkUnresolved(ctx context.Context, orgID string, sinceSeq int64) (UnresolvedOrg, error) {
 	s.mu.Lock()
 	hook := s.onMarkUnresolved
 	s.mu.Unlock()
@@ -79,17 +79,14 @@ func (s *memoryDeferredStore) MarkUnresolved(ctx context.Context, orgID string) 
 	}
 	s.eventSeq++
 	if existing, ok := s.unresolved[orgID]; ok {
+		existing.SinceSeq = min(existing.SinceSeq, sinceSeq)
 		existing.EventSeq = s.eventSeq
 		s.unresolved[orgID] = existing
 		return existing, nil
 	}
-	var maxSeq int64
-	if len(s.deliveries) > 0 {
-		maxSeq = s.deliveries[len(s.deliveries)-1].Seq
-	}
 	item := UnresolvedOrg{
 		OrganizationID: orgID,
-		SinceSeq:       maxSeq,
+		SinceSeq:       sinceSeq,
 		EventSeq:       s.eventSeq,
 	}
 	s.unresolved[orgID] = item

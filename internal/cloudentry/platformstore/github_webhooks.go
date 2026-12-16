@@ -75,24 +75,25 @@ func (r *Repository) GetGitHubWebhookUnresolvedOrg(ctx context.Context, orgID st
 	return item, found, err
 }
 
-func (r *Repository) MarkGitHubWebhookOrgUnresolved(ctx context.Context, orgID string) (GitHubWebhookUnresolvedOrg, error) {
-	if strings.TrimSpace(orgID) == "" {
+func (r *Repository) MarkGitHubWebhookOrgUnresolved(ctx context.Context, orgID string, sinceSeq int64) (GitHubWebhookUnresolvedOrg, error) {
+	if strings.TrimSpace(orgID) == "" || sinceSeq < 0 {
 		return GitHubWebhookUnresolvedOrg{}, ErrInvalid
 	}
 	var item GitHubWebhookUnresolvedOrg
-	err := r.transaction(ctx, corestore.Serving, func(tx pgx.Tx) error {
+	err := r.transaction(ctx, corestore.Background, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
 INSERT INTO platform.github_webhook_unresolved_orgs(organization_id, since_seq, event_seq, updated_at)
 VALUES(
 	$1,
-	COALESCE((SELECT MAX(seq) FROM platform.github_webhook_deferred_deliveries), 0),
+	$2,
 	nextval('platform.github_webhook_event_seq'),
-	$2
+	$3
 )
 ON CONFLICT(organization_id) DO UPDATE
-SET event_seq = nextval('platform.github_webhook_event_seq'),
+SET since_seq = LEAST(platform.github_webhook_unresolved_orgs.since_seq, excluded.since_seq),
+	event_seq = nextval('platform.github_webhook_event_seq'),
 	updated_at = excluded.updated_at
-RETURNING organization_id, since_seq, event_seq`, orgID, r.now().UTC()).Scan(&item.OrganizationID, &item.SinceSeq, &item.EventSeq)
+RETURNING organization_id, since_seq, event_seq`, orgID, sinceSeq, r.now().UTC()).Scan(&item.OrganizationID, &item.SinceSeq, &item.EventSeq)
 	})
 	return item, err
 }

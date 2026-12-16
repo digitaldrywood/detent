@@ -20,14 +20,14 @@ func TestGitHubWebhookDeferredDeliveriesLifecycle(t *testing.T) {
 		}
 	}
 
-	alpha, err := r.MarkGitHubWebhookOrgUnresolved(ctx, "org_alpha")
+	alpha, err := r.MarkGitHubWebhookOrgUnresolved(ctx, "org_alpha", 0)
 	if err != nil {
 		t.Fatalf("MarkGitHubWebhookOrgUnresolved(alpha) error = %v", err)
 	}
 	if alpha.OrganizationID != "org_alpha" || alpha.SinceSeq != 0 || alpha.EventSeq <= 0 {
 		t.Fatalf("alpha unresolved = %+v", alpha)
 	}
-	if _, err := r.MarkGitHubWebhookOrgUnresolved(ctx, "org_disabled"); err != nil {
+	if _, err := r.MarkGitHubWebhookOrgUnresolved(ctx, "org_disabled", 0); err != nil {
 		t.Fatalf("MarkGitHubWebhookOrgUnresolved(disabled) error = %v", err)
 	}
 
@@ -45,7 +45,7 @@ func TestGitHubWebhookDeferredDeliveriesLifecycle(t *testing.T) {
 		t.Fatalf("RecordGitHubWebhookDeferredDelivery(1) error = %v", err)
 	}
 
-	gamma, err := r.MarkGitHubWebhookOrgUnresolved(ctx, "org_gamma")
+	gamma, err := r.MarkGitHubWebhookOrgUnresolved(ctx, "org_gamma", seq1)
 	if err != nil {
 		t.Fatalf("MarkGitHubWebhookOrgUnresolved(gamma) error = %v", err)
 	}
@@ -114,7 +114,7 @@ func TestGitHubWebhookDeferredDeliveriesLifecycle(t *testing.T) {
 		t.Fatalf("alpha remaining = %+v, want only seq %d", alphaRemaining, seq2)
 	}
 
-	alphaBumped, err := r.MarkGitHubWebhookOrgUnresolved(ctx, "org_alpha")
+	alphaBumped, err := r.MarkGitHubWebhookOrgUnresolved(ctx, "org_alpha", seq2)
 	if err != nil {
 		t.Fatalf("MarkGitHubWebhookOrgUnresolved(alpha bump) error = %v", err)
 	}

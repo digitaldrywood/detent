@@ -1126,12 +1126,15 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 		markEntered := make(chan struct{})
 		releaseMark := make(chan struct{})
 		var releaseOnce sync.Once
+		var markEnteredOnce sync.Once
+		var markCalls atomic.Int32
 		t.Cleanup(func() { releaseOnce.Do(func() { close(releaseMark) }) })
 
 		store.mu.Lock()
 		store.onMarkUnresolved = func(ctx context.Context, orgID string) error {
 			if orgID == "org_alpha" {
-				close(markEntered)
+				markCalls.Add(1)
+				markEnteredOnce.Do(func() { close(markEntered) })
 				select {
 				case <-releaseMark:
 				case <-ctx.Done():
@@ -1149,12 +1152,29 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 		}()
 
 		<-markEntered
-		if resp := send("example-org/shared", "shared-during-mark"); resp.Code != http.StatusServiceUnavailable {
-			t.Fatalf("shared webhook while MarkUnresolved paused status=%d, want 503", resp.Code)
+		var extraMarks sync.WaitGroup
+		for range 8 {
+			extraMarks.Add(1)
+			go func() {
+				defer extraMarks.Done()
+				svc.MarkUnresolved(t.Context(), "org_alpha")
+			}()
 		}
+
+		if resp := send("example-org/beta", "beta-during-mark"); resp.Code != http.StatusAccepted {
+			t.Fatalf("healthy beta exclusive webhook while alpha MarkUnresolved paused status=%d body=%s, want 202", resp.Code, resp.Body.String())
+		}
+		if resp := send("example-org/shared", "shared-during-mark"); resp.Code != http.StatusAccepted {
+			t.Fatalf("shared webhook while alpha MarkUnresolved paused status=%d body=%s, want 202", resp.Code, resp.Body.String())
+		}
+		svc.PruneDeferred(t.Context())
 
 		releaseOnce.Do(func() { close(releaseMark) })
 		<-markDone
+		extraMarks.Wait()
+		if calls := markCalls.Load(); calls > 2 {
+			t.Fatalf("concurrent MarkUnresolved calls = %d, want coalesced <= 2", calls)
+		}
 
 		store.mu.Lock()
 		store.onMarkUnresolved = nil
@@ -1170,11 +1190,11 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 		gotAlpha := slices.Clone(alphaDelivered)
 		gotBeta := slices.Clone(betaDelivered)
 		deliveredMu.Unlock()
-		if !slices.Equal(gotAlpha, []string{"shared-after-mark"}) {
-			t.Fatalf("alpha deliveries = %v, want [shared-after-mark]", gotAlpha)
+		if !slices.Equal(gotAlpha, []string{"shared-during-mark", "shared-after-mark"}) {
+			t.Fatalf("alpha deliveries = %v, want [shared-during-mark shared-after-mark]", gotAlpha)
 		}
-		if !slices.Equal(gotBeta, []string{"shared-after-mark"}) {
-			t.Fatalf("beta deliveries = %v, want [shared-after-mark]", gotBeta)
+		if !slices.Equal(gotBeta, []string{"beta-during-mark", "shared-during-mark", "shared-after-mark"}) {
+			t.Fatalf("beta deliveries = %v, want [beta-during-mark shared-during-mark shared-after-mark]", gotBeta)
 		}
 
 		// Marker persistence failure must keep deliveries retryable (503) and not clear on missing row.

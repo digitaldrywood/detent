@@ -538,7 +538,7 @@ func (s *Service) proxy(c echo.Context) error {
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			if !responseReceived && entryAuthenticated && request.Method != http.MethodGet && request.Method != http.MethodHead && len(s.config.GitHubWebhookSecret) != 0 {
+			if !responseReceived && entryAuthenticated && len(s.config.GitHubWebhookSecret) != 0 && mayMutateGitHubRepositories(request, body) {
 				s.enqueueGitHubRouteRefresh(organization)
 			}
 			w.Header().Set("Cache-Control", "no-store")

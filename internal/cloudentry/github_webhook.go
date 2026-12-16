@@ -59,8 +59,8 @@ func (s platformDeferredWebhookStore) GetUnresolved(ctx context.Context, orgID s
 	}, true, nil
 }
 
-func (s platformDeferredWebhookStore) MarkUnresolved(ctx context.Context, orgID string) (webhooks.UnresolvedOrg, error) {
-	item, err := s.repo.MarkGitHubWebhookOrgUnresolved(ctx, orgID)
+func (s platformDeferredWebhookStore) MarkUnresolved(ctx context.Context, orgID string, sinceSeq int64) (webhooks.UnresolvedOrg, error) {
+	item, err := s.repo.MarkGitHubWebhookOrgUnresolved(ctx, orgID, sinceSeq)
 	if err != nil {
 		return webhooks.UnresolvedOrg{}, err
 	}
@@ -322,13 +322,6 @@ func (s *Service) enqueueGitHubRouteRefresh(organization Organization) {
 		return
 	}
 	s.routeRefreshMu.Lock()
-	closed := s.routeRefreshClosed
-	s.routeRefreshMu.Unlock()
-	if closed {
-		return
-	}
-	s.githubWebhooks.MarkUnresolved(entryBackground(context.Background()), organization.ID)
-	s.routeRefreshMu.Lock()
 	if s.routeRefreshClosed {
 		s.routeRefreshMu.Unlock()
 		return
@@ -337,8 +330,12 @@ func (s *Service) enqueueGitHubRouteRefresh(organization Organization) {
 		if s.routeRefreshDirty == nil {
 			s.routeRefreshDirty = make(map[string]Organization)
 		}
+		_, alreadyDirty := s.routeRefreshDirty[organization.ID]
 		s.routeRefreshDirty[organization.ID] = organization
 		s.routeRefreshMu.Unlock()
+		if !alreadyDirty {
+			s.githubWebhooks.MarkUnresolved(entryBackground(context.Background()), organization.ID)
+		}
 		return
 	}
 	if s.routeRefreshQueued == nil {
@@ -349,9 +346,10 @@ func (s *Service) enqueueGitHubRouteRefresh(organization Organization) {
 		s.routeRefreshMu.Unlock()
 		return
 	}
-	if len(s.routeRefreshOrder) >= maxQueuedGitHubRouteRefreshes {
+	if len(s.routeRefreshQueued) >= maxQueuedGitHubRouteRefreshes {
 		s.githubWebhooks.MarkUnavailable(organization.ID)
 		s.routeRefreshMu.Unlock()
+		s.githubWebhooks.MarkUnresolved(entryBackground(context.Background()), organization.ID)
 		s.config.Logger.Warn("shared entry GitHub route refresh queue full; marking organization unavailable", "organization", organization.ID)
 		return
 	}
@@ -360,6 +358,15 @@ func (s *Service) enqueueGitHubRouteRefresh(organization Organization) {
 	}
 	stop := s.routeRefreshStop
 	s.routeRefreshQueued[organization.ID] = organization
+	s.routeRefreshMu.Unlock()
+
+	s.githubWebhooks.MarkUnresolved(entryBackground(context.Background()), organization.ID)
+
+	s.routeRefreshMu.Lock()
+	if s.routeRefreshClosed {
+		s.routeRefreshMu.Unlock()
+		return
+	}
 	s.routeRefreshOrder = append(s.routeRefreshOrder, organization.ID)
 	if s.routeRefreshWorkers < maxAsyncGitHubRouteRefreshes {
 		s.routeRefreshWorkers++
@@ -421,7 +428,7 @@ func (s *Service) runAsyncGitHubRouteRefreshWorker(stop <-chan struct{}) {
 			delete(s.routeRefreshDirty, orgID)
 			if !s.routeRefreshClosed {
 				if _, alreadyQueued := s.routeRefreshQueued[orgID]; !alreadyQueued {
-					if len(s.routeRefreshOrder) >= maxQueuedGitHubRouteRefreshes {
+					if len(s.routeRefreshQueued) >= maxQueuedGitHubRouteRefreshes {
 						s.githubWebhooks.MarkUnavailable(orgID)
 						s.routeRefreshMu.Unlock()
 						s.config.Logger.Warn("shared entry GitHub route refresh queue full; marking organization unavailable", "organization", orgID)
@@ -454,6 +461,52 @@ func (s *Service) closeGitHubRouteRefreshes() {
 	}
 	s.routeRefreshMu.Unlock()
 	s.routeRefreshWG.Wait()
+}
+
+func mayMutateGitHubRepositories(request *http.Request, requestBody []byte) bool {
+	if request.Method == http.MethodGet || request.Method == http.MethodHead {
+		return false
+	}
+	path := request.URL.Path
+	if strings.HasSuffix(path, "/integration/repository") ||
+		strings.HasSuffix(path, "/onboarding/repository") ||
+		strings.HasSuffix(path, "/integration") ||
+		strings.HasSuffix(path, "/onboarding") ||
+		strings.HasSuffix(path, "/onboarding/integration") {
+		return true
+	}
+	if _, rest, ok := strings.Cut(path, "/projects"); ok {
+		if rest == "" || rest == "/" {
+			return true
+		}
+		if trimmed, hasSlash := strings.CutPrefix(rest, "/"); hasSlash && trimmed != "" && !strings.Contains(trimmed, "/") {
+			return true
+		}
+	}
+	if !strings.HasSuffix(path, "/mcp") {
+		return false
+	}
+	var call struct {
+		Method string `json:"method"`
+		Params struct {
+			Name string `json:"name"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(requestBody, &call) != nil || call.Method != "tools/call" {
+		return false
+	}
+	switch call.Params.Name {
+	case "bind_native_repository",
+		"create_native_project",
+		"create_hosted_project",
+		"update_project_integration",
+		"save_onboarding",
+		"delete_project",
+		"archive_project":
+		return true
+	default:
+		return false
+	}
 }
 
 func requestedGitHubRepositories(request *http.Request, requestBody []byte) ([]string, bool) {
