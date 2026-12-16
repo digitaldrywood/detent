@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 
@@ -155,6 +156,7 @@ type session struct {
 	bridgeOpened    bool
 	active          map[string]*activeRequest
 	calls           sync.WaitGroup
+	activeCalls     atomic.Int64
 	writeMu         sync.Mutex
 	writeErr        error
 }
@@ -438,10 +440,12 @@ func (s *session) startToolCall(parent context.Context, key string, message requ
 	}
 	s.active[key] = active
 	s.calls.Add(1)
+	s.activeCalls.Add(1)
 	s.mu.Unlock()
 
 	call := operatortool.Call{Name: params.Name, Arguments: params.Arguments}
 	go func() {
+		defer s.activeCalls.Add(-1)
 		defer s.calls.Done()
 		defer cancel()
 		result, err := s.execute(callContext, call)

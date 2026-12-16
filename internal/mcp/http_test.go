@@ -10,9 +10,11 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -428,10 +430,46 @@ func TestHTTPTransportImageContentBlocks(t *testing.T) {
 	}
 }
 
+type blockingToolExecutor struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (e *blockingToolExecutor) Catalog(context.Context) []operatortool.Definition {
+	return []operatortool.Definition{{Name: "fleet_health", InputSchema: json.RawMessage(`{"type":"object"}`)}}
+}
+
+func (e *blockingToolExecutor) Execute(ctx context.Context, _ operatortool.Call) (operatortool.Result, error) {
+	e.started <- struct{}{}
+	select {
+	case <-e.release:
+		return operatortool.Result{Content: json.RawMessage(`{"ok":true}`)}, nil
+	case <-ctx.Done():
+		return operatortool.Result{}, ctx.Err()
+	}
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func TestHTTPMCPSessionCapsAndIsolation(t *testing.T) {
 	t.Parallel()
 
-	newIsolatedHandler := func(t *testing.T, cfg HTTPConfig) (*HTTPHandler, *atomic.Int64) {
+	newIsolatedHandlerWithExecutor := func(t *testing.T, executor Executor, cfg HTTPConfig) (*HTTPHandler, *atomic.Int64) {
 		t.Helper()
 		var seq atomic.Int64
 		cfg.Principal = func(req *http.Request) operatortool.Identity {
@@ -445,13 +483,18 @@ func TestHTTPMCPSessionCapsAndIsolation(t *testing.T) {
 		cfg.GenerateSessionID = func() (string, error) {
 			return fmt.Sprintf("session-%d", seq.Add(1)), nil
 		}
-		handler := NewHTTPHandler(&staticExecutor{result: operatortool.Result{Content: json.RawMessage(`{"ok":true}`)}}, "test-version", cfg)
+		handler := NewHTTPHandler(executor, "test-version", cfg)
 		t.Cleanup(func() {
 			if err := handler.Shutdown(context.Background()); err != nil {
 				t.Errorf("Shutdown() error = %v", err)
 			}
 		})
 		return handler, &seq
+	}
+
+	newIsolatedHandler := func(t *testing.T, cfg HTTPConfig) (*HTTPHandler, *atomic.Int64) {
+		t.Helper()
+		return newIsolatedHandlerWithExecutor(t, &staticExecutor{result: operatortool.Result{Content: json.RawMessage(`{"ok":true}`)}}, cfg)
 	}
 
 	initSession := func(t *testing.T, handler http.Handler, principal, org, cred string) *httptest.ResponseRecorder {
@@ -478,15 +521,62 @@ func TestHTTPMCPSessionCapsAndIsolation(t *testing.T) {
 		}
 	}
 
-	t.Run("per-principal and per-org caps isolate tenants and reclaim on delete or idle", func(t *testing.T) {
+	startInflightCall := func(t *testing.T, handler http.Handler, exec *blockingToolExecutor, wg *sync.WaitGroup, sessionID, principal, org, cred string) <-chan *httptest.ResponseRecorder {
+		t.Helper()
+		headers := map[string]string{
+			"X-Test-Organization": org,
+			"X-Test-Credential":   cred,
+		}
+		notice := performMCPRequest(t, handler, http.MethodPost, initializedNotice, sessionID, principal, headers)
+		if notice.Code != http.StatusAccepted {
+			t.Fatalf("initialized status = %d, want %d; body = %s", notice.Code, http.StatusAccepted, notice.Body.String())
+		}
+		done := make(chan *httptest.ResponseRecorder, 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			done <- performMCPRequest(t, handler, http.MethodPost, `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"fleet_health","arguments":{}}}`, sessionID, principal, headers)
+		}()
+		select {
+		case <-exec.started:
+			return done
+		case resp := <-done:
+			t.Fatalf("in-flight call finished before reaching Execute: status = %d; body = %s", resp.Code, resp.Body.String())
+			return nil
+		}
+	}
+
+	t.Run("abandoned idle sessions are evicted oldest-first while active in-flight sessions survive", func(t *testing.T) {
 		t.Parallel()
+		var clockMu sync.Mutex
 		currentTime := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
-		handler, _ := newIsolatedHandler(t, HTTPConfig{
+		now := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return currentTime
+		}
+		advance := func(d time.Duration) {
+			clockMu.Lock()
+			currentTime = currentTime.Add(d)
+			clockMu.Unlock()
+		}
+
+		exec := &blockingToolExecutor{
+			started: make(chan struct{}, 8),
+			release: make(chan struct{}),
+		}
+		handler, _ := newIsolatedHandlerWithExecutor(t, exec, HTTPConfig{
 			MaxSessions:             6,
 			MaxSessionsPerPrincipal: 2,
 			MaxSessionsPerOrg:       3,
 			SessionIdleTimeout:      30 * time.Minute,
-			Now:                     func() time.Time { return currentTime },
+			Now:                     now,
+		})
+		var wg sync.WaitGroup
+		releaseOnce := sync.OnceFunc(func() { close(exec.release) })
+		t.Cleanup(func() {
+			releaseOnce()
+			wg.Wait()
 		})
 
 		alice1 := initSession(t, handler, "alice", "org-a", "cred-a1")
@@ -494,53 +584,214 @@ func TestHTTPMCPSessionCapsAndIsolation(t *testing.T) {
 			t.Fatalf("alice1 status = %d, want 200", alice1.Code)
 		}
 		alice1ID := alice1.Header().Get(httpSessionHeader)
-		verifySessionUsable(t, handler, alice1ID, "alice", "org-a", "cred-a1")
 
+		advance(time.Minute)
 		alice2 := initSession(t, handler, "alice", "org-a", "cred-a2")
 		if alice2.Code != http.StatusOK {
 			t.Fatalf("alice2 status = %d, want 200", alice2.Code)
 		}
-		verifySessionUsable(t, handler, alice2.Header().Get(httpSessionHeader), "alice", "org-a", "cred-a2")
+		alice2ID := alice2.Header().Get(httpSessionHeader)
+		verifySessionUsable(t, handler, alice2ID, "alice", "org-a", "cred-a2")
 
+		// Put the older session (alice1) in flight so eviction must skip it and evict alice2.
+		alice1Done := startInflightCall(t, handler, exec, &wg, alice1ID, "alice", "org-a", "cred-a1")
+
+		advance(time.Minute)
 		alice3 := initSession(t, handler, "alice", "org-a", "cred-a3")
-		if alice3.Code != http.StatusTooManyRequests {
-			t.Fatalf("alice3 status = %d, want %d; body = %s", alice3.Code, http.StatusTooManyRequests, alice3.Body.String())
+		if alice3.Code != http.StatusOK {
+			t.Fatalf("alice3 status = %d, want 200 (evict oldest idle); body = %s", alice3.Code, alice3.Body.String())
+		}
+		alice3ID := alice3.Header().Get(httpSessionHeader)
+		verifySessionUsable(t, handler, alice3ID, "alice", "org-a", "cred-a3")
+
+		evictedCheck := performMCPRequest(t, handler, http.MethodPost, `{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}`, alice2ID, "alice", map[string]string{
+			"X-Test-Organization": "org-a",
+			"X-Test-Credential":   "cred-a2",
+		})
+		if evictedCheck.Code != http.StatusNotFound {
+			t.Fatalf("evicted alice2 status = %d, want %d", evictedCheck.Code, http.StatusNotFound)
 		}
 
+		// Open and abandon several more sessions while alice1 remains in flight.
+		var latestAliceID string
+		for i := range 4 {
+			advance(time.Minute)
+			resp := initSession(t, handler, "alice", "org-a", fmt.Sprintf("cred-abandoned-%d", i))
+			if resp.Code != http.StatusOK {
+				t.Fatalf("abandoned init %d status = %d, want 200; body = %s", i, resp.Code, resp.Body.String())
+			}
+			latestAliceID = resp.Header().Get(httpSessionHeader)
+		}
+
+		releaseOnce()
+		alice1Resp := <-alice1Done
+		if alice1Resp.Code != http.StatusOK {
+			t.Fatalf("in-flight alice1 response status = %d, want 200; body = %s", alice1Resp.Code, alice1Resp.Body.String())
+		}
+		if !strings.Contains(alice1Resp.Body.String(), `"ok":true`) {
+			t.Fatalf("in-flight alice1 response body = %s, want ok:true", alice1Resp.Body.String())
+		}
+		verifySessionUsable(t, handler, latestAliceID, "alice", "org-a", "cred-abandoned-3")
+
+		// Org cap (3): alice holds 2 idle sessions (alice1 and latestAliceID), bob opens 2; bob2 evicts org-a's oldest idle session (alice1).
+		advance(time.Minute)
 		bob1 := initSession(t, handler, "bob", "org-a", "cred-b1")
 		if bob1.Code != http.StatusOK {
 			t.Fatalf("bob1 status = %d, want 200; body = %s", bob1.Code, bob1.Body.String())
 		}
-		verifySessionUsable(t, handler, bob1.Header().Get(httpSessionHeader), "bob", "org-a", "cred-b1")
-
+		advance(time.Minute)
 		bob2 := initSession(t, handler, "bob", "org-a", "cred-b2")
-		if bob2.Code != http.StatusTooManyRequests {
-			t.Fatalf("bob2 status = %d, want %d (org cap); body = %s", bob2.Code, http.StatusTooManyRequests, bob2.Body.String())
+		if bob2.Code != http.StatusOK {
+			t.Fatalf("bob2 status = %d, want 200 (org oldest-idle eviction); body = %s", bob2.Code, bob2.Body.String())
+		}
+		verifySessionUsable(t, handler, bob2.Header().Get(httpSessionHeader), "bob", "org-a", "cred-b2")
+		evictedOrgOldest := performMCPRequest(t, handler, http.MethodPost, `{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{}}`, alice1ID, "alice", map[string]string{
+			"X-Test-Organization": "org-a",
+			"X-Test-Credential":   "cred-a1",
+		})
+		if evictedOrgOldest.Code != http.StatusNotFound {
+			t.Fatalf("org oldest idle alice1 status = %d, want %d", evictedOrgOldest.Code, http.StatusNotFound)
 		}
 
+		// Other tenant remains completely isolated.
 		carol1 := initSession(t, handler, "carol", "org-b", "cred-c1")
 		if carol1.Code != http.StatusOK {
 			t.Fatalf("carol1 status = %d, want 200; body = %s", carol1.Code, carol1.Body.String())
 		}
 		verifySessionUsable(t, handler, carol1.Header().Get(httpSessionHeader), "carol", "org-b", "cred-c1")
 
-		deleted := performMCPRequest(t, handler, http.MethodDelete, "", alice1ID, "alice", map[string]string{
+		// Explicit DELETE still frees a slot cleanly.
+		deleted := performMCPRequest(t, handler, http.MethodDelete, "", bob1.Header().Get(httpSessionHeader), "bob", map[string]string{
 			"X-Test-Organization": "org-a",
-			"X-Test-Credential":   "cred-a1",
+			"X-Test-Credential":   "cred-b1",
 		})
 		if deleted.Code != http.StatusNoContent {
-			t.Fatalf("DELETE alice1 status = %d, want 204", deleted.Code)
+			t.Fatalf("DELETE bob1 status = %d, want 204", deleted.Code)
 		}
 
-		aliceReplacement := initSession(t, handler, "alice", "org-a", "cred-a4")
-		if aliceReplacement.Code != http.StatusOK {
-			t.Fatalf("alice replacement after DELETE status = %d, want 200; body = %s", aliceReplacement.Code, aliceReplacement.Body.String())
+		// Idle timeout still reaps expired sessions.
+		advance(31 * time.Minute)
+		expiredCheck := performMCPRequest(t, handler, http.MethodPost, `{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{}}`, bob2.Header().Get(httpSessionHeader), "bob", map[string]string{
+			"X-Test-Organization": "org-a",
+			"X-Test-Credential":   "cred-b2",
+		})
+		if expiredCheck.Code != http.StatusNotFound {
+			t.Fatalf("idle-expired bob2 status = %d, want %d", expiredCheck.Code, http.StatusNotFound)
 		}
-
-		currentTime = currentTime.Add(31 * time.Minute)
 		bobAfterIdle := initSession(t, handler, "bob", "org-a", "cred-b3")
 		if bobAfterIdle.Code != http.StatusOK {
 			t.Fatalf("bob after idle expiration status = %d, want 200; body = %s", bobAfterIdle.Code, bobAfterIdle.Body.String())
+		}
+	})
+
+	t.Run("in-flight sessions at cap return 429 with Retry-After and structured logs without evicting", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name            string
+			maxPerPrincipal int
+			maxPerOrg       int
+			inflight        []struct{ principal, org, cred string }
+			trigger         struct{ principal, org, cred string }
+			wantScope       string
+			wantPrincipalCt int
+			wantOrgCt       int
+		}{
+			{
+				name:            "principal cap saturated by in-flight requests",
+				maxPerPrincipal: 2,
+				maxPerOrg:       4,
+				inflight: []struct{ principal, org, cred string }{
+					{"alice", "org-a", "cred-a1"},
+					{"alice", "org-a", "cred-a2"},
+				},
+				trigger:         struct{ principal, org, cred string }{"alice", "org-a", "cred-a3"},
+				wantScope:       "principal",
+				wantPrincipalCt: 2,
+				wantOrgCt:       2,
+			},
+			{
+				name:            "organization cap saturated by in-flight requests",
+				maxPerPrincipal: 2,
+				maxPerOrg:       3,
+				inflight: []struct{ principal, org, cred string }{
+					{"alice", "org-a", "cred-a1"},
+					{"alice", "org-a", "cred-a2"},
+					{"bob", "org-a", "cred-b1"},
+				},
+				trigger:         struct{ principal, org, cred string }{"bob", "org-a", "cred-b2"},
+				wantScope:       "organization",
+				wantPrincipalCt: 1,
+				wantOrgCt:       3,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var logs lockedBuffer
+				exec := &blockingToolExecutor{
+					started: make(chan struct{}, len(tc.inflight)+1),
+					release: make(chan struct{}),
+				}
+				handler, _ := newIsolatedHandlerWithExecutor(t, exec, HTTPConfig{
+					Logger:                  slog.New(slog.NewJSONHandler(&logs, nil)),
+					MaxSessions:             8,
+					MaxSessionsPerPrincipal: tc.maxPerPrincipal,
+					MaxSessionsPerOrg:       tc.maxPerOrg,
+				})
+				var wg sync.WaitGroup
+				releaseOnce := sync.OnceFunc(func() { close(exec.release) })
+				t.Cleanup(func() {
+					releaseOnce()
+					wg.Wait()
+				})
+
+				inflightChs := make([]<-chan *httptest.ResponseRecorder, 0, len(tc.inflight))
+				for i, entry := range tc.inflight {
+					resp := initSession(t, handler, entry.principal, entry.org, entry.cred)
+					if resp.Code != http.StatusOK {
+						t.Fatalf("inflight init %d status = %d, want 200", i, resp.Code)
+					}
+					sessionID := resp.Header().Get(httpSessionHeader)
+					inflightChs = append(inflightChs, startInflightCall(t, handler, exec, &wg, sessionID, entry.principal, entry.org, entry.cred))
+				}
+
+				overCap := initSession(t, handler, tc.trigger.principal, tc.trigger.org, tc.trigger.cred)
+				if overCap.Code != http.StatusTooManyRequests {
+					t.Fatalf("over-cap status = %d, want %d; body = %s", overCap.Code, http.StatusTooManyRequests, overCap.Body.String())
+				}
+				if got := overCap.Header().Get("Retry-After"); got != defaultSessionLimitRetryAfter {
+					t.Fatalf("Retry-After = %q, want %q", got, defaultSessionLimitRetryAfter)
+				}
+
+				var logEntry map[string]any
+				if err := json.Unmarshal([]byte(strings.TrimSpace(logs.String())), &logEntry); err != nil {
+					t.Fatalf("unmarshal structured log %q: %v", logs.String(), err)
+				}
+				if logEntry["scope"] != tc.wantScope {
+					t.Fatalf("log scope = %v, want %q", logEntry["scope"], tc.wantScope)
+				}
+				if logEntry["principal_id"] != tc.trigger.principal {
+					t.Fatalf("log principal_id = %v, want %q", logEntry["principal_id"], tc.trigger.principal)
+				}
+				if logEntry["organization_id"] != tc.trigger.org {
+					t.Fatalf("log organization_id = %v, want %q", logEntry["organization_id"], tc.trigger.org)
+				}
+				if int(logEntry["principal_sessions"].(float64)) != tc.wantPrincipalCt {
+					t.Fatalf("log principal_sessions = %v, want %d", logEntry["principal_sessions"], tc.wantPrincipalCt)
+				}
+				if int(logEntry["org_sessions"].(float64)) != tc.wantOrgCt {
+					t.Fatalf("log org_sessions = %v, want %d", logEntry["org_sessions"], tc.wantOrgCt)
+				}
+
+				releaseOnce()
+				for i, ch := range inflightChs {
+					resp := <-ch
+					if resp.Code != http.StatusOK {
+						t.Fatalf("in-flight session %d interrupted: status = %d, want 200; body = %s", i, resp.Code, resp.Body.String())
+					}
+				}
+			})
 		}
 	})
 
@@ -559,11 +810,13 @@ func TestHTTPMCPSessionCapsAndIsolation(t *testing.T) {
 			}
 		}
 
-		overCapAtFullPool := initSession(t, handler, "alice", "org-a", "cred-a-over")
-		if overCapAtFullPool.Code != http.StatusTooManyRequests {
-			t.Fatalf("over-cap principal at full global pool status = %d, want %d", overCapAtFullPool.Code, http.StatusTooManyRequests)
+		// Alice's abandoned idle session is evicted rather than returning 429, keeping total pool at 2.
+		overCapIdle := initSession(t, handler, "alice", "org-a", "cred-a-over")
+		if overCapIdle.Code != http.StatusOK {
+			t.Fatalf("over-cap principal with idle sessions status = %d, want 200; body = %s", overCapIdle.Code, overCapIdle.Body.String())
 		}
 
+		// Another org cannot evict org-a's non-expired sessions when the global pool is full.
 		blockedStateful := initSession(t, handler, "carol", "org-b", "cred-c1")
 		if blockedStateful.Code != http.StatusServiceUnavailable {
 			t.Fatalf("global pool full stateful init status = %d, want %d", blockedStateful.Code, http.StatusServiceUnavailable)
@@ -586,15 +839,18 @@ func TestHTTPMCPSessionCapsAndIsolation(t *testing.T) {
 		t.Parallel()
 		handler, _ := newIsolatedHandler(t, HTTPConfig{})
 
-		for i := range defaultMaxHTTPSessionsPerPrincipal {
+		for i := range defaultMaxHTTPSessionsPerPrincipal + 5 {
 			resp := initSession(t, handler, "alice", "org-a", fmt.Sprintf("cred-a%d", i))
 			if resp.Code != http.StatusOK {
 				t.Fatalf("alice default init %d status = %d, want 200", i, resp.Code)
 			}
 		}
-		overCap := initSession(t, handler, "alice", "org-a", "cred-over")
-		if overCap.Code != http.StatusTooManyRequests {
-			t.Fatalf("alice over default cap status = %d, want %d", overCap.Code, http.StatusTooManyRequests)
+		handler.mu.Lock()
+		aliceCount := len(handler.principalSessions[principalSessionKey{orgID: "org-a", principalID: "alice"}])
+		totalCount := len(handler.sessions)
+		handler.mu.Unlock()
+		if aliceCount != defaultMaxHTTPSessionsPerPrincipal || totalCount != defaultMaxHTTPSessionsPerPrincipal {
+			t.Fatalf("counts = (alice=%d, total=%d), want (%d, %d)", aliceCount, totalCount, defaultMaxHTTPSessionsPerPrincipal, defaultMaxHTTPSessionsPerPrincipal)
 		}
 		otherTenant := initSession(t, handler, "carol", "org-b", "cred-c1")
 		if otherTenant.Code != http.StatusOK {
@@ -604,20 +860,32 @@ func TestHTTPMCPSessionCapsAndIsolation(t *testing.T) {
 
 	t.Run("empty principal or organization identity cannot bypass caps", func(t *testing.T) {
 		t.Parallel()
-		handler, _ := newIsolatedHandler(t, HTTPConfig{
+		exec := &blockingToolExecutor{
+			started: make(chan struct{}, 8),
+			release: make(chan struct{}),
+		}
+		handler, _ := newIsolatedHandlerWithExecutor(t, exec, HTTPConfig{
 			MaxSessions:             8,
 			MaxSessionsPerPrincipal: 2,
 			MaxSessionsPerOrg:       3,
 		})
+		var wg sync.WaitGroup
+		releaseOnce := sync.OnceFunc(func() { close(exec.release) })
+		t.Cleanup(func() {
+			releaseOnce()
+			wg.Wait()
+		})
 
+		inflightChs := make([]<-chan *httptest.ResponseRecorder, 0, 5)
 		for i := range 2 {
 			resp := initSession(t, handler, "", "org-a", fmt.Sprintf("cred-empty-p%d", i))
 			if resp.Code != http.StatusOK {
 				t.Fatalf("empty principal init %d status = %d, want 200; body = %s", i, resp.Code, resp.Body.String())
 			}
+			inflightChs = append(inflightChs, startInflightCall(t, handler, exec, &wg, resp.Header().Get(httpSessionHeader), "", "org-a", fmt.Sprintf("cred-empty-p%d", i)))
 		}
-		if resp := initSession(t, handler, "", "org-a", "cred-empty-p-over"); resp.Code != http.StatusTooManyRequests {
-			t.Fatalf("empty principal over cap status = %d, want %d; body = %s", resp.Code, http.StatusTooManyRequests, resp.Body.String())
+		if resp := initSession(t, handler, "", "org-a", "cred-empty-p-over"); resp.Code != http.StatusTooManyRequests || resp.Header().Get("Retry-After") != defaultSessionLimitRetryAfter {
+			t.Fatalf("empty principal over cap status = %d retry-after = %q, want %d %q; body = %s", resp.Code, resp.Header().Get("Retry-After"), http.StatusTooManyRequests, defaultSessionLimitRetryAfter, resp.Body.String())
 		}
 
 		if resp := initSession(t, handler, "alice", "org-a", "cred-a1"); resp.Code != http.StatusOK {
@@ -629,12 +897,15 @@ func TestHTTPMCPSessionCapsAndIsolation(t *testing.T) {
 			if resp.Code != http.StatusOK {
 				t.Fatalf("bob empty org init %d status = %d, want 200; body = %s", i, resp.Code, resp.Body.String())
 			}
+			inflightChs = append(inflightChs, startInflightCall(t, handler, exec, &wg, resp.Header().Get(httpSessionHeader), "bob", "", fmt.Sprintf("cred-empty-org-b%d", i)))
 		}
-		if resp := initSession(t, handler, "carol", "", "cred-empty-org-c1"); resp.Code != http.StatusOK {
-			t.Fatalf("carol empty org init status = %d, want 200; body = %s", resp.Code, resp.Body.String())
+		carol1 := initSession(t, handler, "carol", "", "cred-empty-org-c1")
+		if carol1.Code != http.StatusOK {
+			t.Fatalf("carol empty org init status = %d, want 200; body = %s", carol1.Code, carol1.Body.String())
 		}
-		if resp := initSession(t, handler, "carol", "", "cred-empty-org-c2"); resp.Code != http.StatusTooManyRequests {
-			t.Fatalf("empty org over cap status = %d, want %d; body = %s", resp.Code, http.StatusTooManyRequests, resp.Body.String())
+		inflightChs = append(inflightChs, startInflightCall(t, handler, exec, &wg, carol1.Header().Get(httpSessionHeader), "carol", "", "cred-empty-org-c1"))
+		if resp := initSession(t, handler, "carol", "", "cred-empty-org-c2"); resp.Code != http.StatusTooManyRequests || resp.Header().Get("Retry-After") != defaultSessionLimitRetryAfter {
+			t.Fatalf("empty org over cap status = %d retry-after = %q, want %d %q; body = %s", resp.Code, resp.Header().Get("Retry-After"), http.StatusTooManyRequests, defaultSessionLimitRetryAfter, resp.Body.String())
 		}
 
 		otherTenant := initSession(t, handler, "dave", "org-b", "cred-d1")
@@ -642,6 +913,13 @@ func TestHTTPMCPSessionCapsAndIsolation(t *testing.T) {
 			t.Fatalf("other tenant status = %d, want 200; body = %s", otherTenant.Code, otherTenant.Body.String())
 		}
 		verifySessionUsable(t, handler, otherTenant.Header().Get(httpSessionHeader), "dave", "org-b", "cred-d1")
+
+		releaseOnce()
+		for i, ch := range inflightChs {
+			if resp := <-ch; resp.Code != http.StatusOK {
+				t.Fatalf("in-flight session %d status = %d, want 200", i, resp.Code)
+			}
+		}
 	})
 }
 
