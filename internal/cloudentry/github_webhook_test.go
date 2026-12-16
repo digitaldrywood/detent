@@ -1343,3 +1343,49 @@ func TestAsyncGitHubRouteRefreshIsolatesSlowTenantWorkers(t *testing.T) {
 		return nil
 	})
 }
+
+type trackingBody struct {
+	*strings.Reader
+	closed bool
+}
+
+func (b *trackingBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+func TestPendingGitHubRepositoriesPreservesOversizedMCPResponse(t *testing.T) {
+	reqBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bind_native_repository","arguments":{"input":{"repository":"Example-Org/Oversized"}}}}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/mcp", strings.NewReader(string(reqBody)))
+	oversized := `{"jsonrpc":"2.0","id":1,"result":{"data":"` + strings.Repeat("a", (1<<20)+4096) + `"}}`
+	orig := &trackingBody{Reader: strings.NewReader(oversized)}
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       orig,
+	}
+
+	pending, err := pendingGitHubRepositories(req, reqBody, resp)
+	if err != nil {
+		t.Fatalf("pendingGitHubRepositories error = %v", err)
+	}
+	if len(pending) != 1 || pending[0] != "example-org/oversized" {
+		t.Fatalf("pending = %v, want [example-org/oversized]", pending)
+	}
+	if orig.closed {
+		t.Fatal("oversized response body was closed prematurely before caller read it")
+	}
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read restored response body: %v", err)
+	}
+	if err := resp.Body.Close(); err != nil {
+		t.Fatalf("close restored response body: %v", err)
+	}
+	if !orig.closed {
+		t.Fatal("closing restored response body did not close original body")
+	}
+	if string(got) != oversized {
+		t.Fatalf("restored response length = %d, want %d (truncated)", len(got), len(oversized))
+	}
+}

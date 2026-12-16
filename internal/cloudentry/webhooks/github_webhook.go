@@ -114,6 +114,9 @@ type githubRoutes struct {
 	evicted               []evictedDelivery
 	deliverySeq           uint64
 	evictedThroughSeq     uint64
+	droppedThroughSeq     uint64
+	droppedSince          time.Time
+	droppedBefore         time.Time
 	discoveryPending      bool
 }
 
@@ -193,14 +196,30 @@ func (r *githubRoutes) markEvictedDeliveredLocked(orgID string, replayed []evict
 	}
 }
 
+func (r *githubRoutes) recordDroppedLocked(seq uint64, receivedAt time.Time) {
+	if seq > r.droppedThroughSeq {
+		r.droppedThroughSeq = seq
+	}
+	if !receivedAt.IsZero() {
+		if r.droppedSince.IsZero() || receivedAt.Before(r.droppedSince) {
+			r.droppedSince = receivedAt
+		}
+		if receivedAt.After(r.droppedBefore) {
+			r.droppedBefore = receivedAt
+		}
+	}
+}
+
 func (r *githubRoutes) recordEvictedLocked(entry evictedDelivery) {
 	if entry.seq > r.evictedThroughSeq {
 		r.evictedThroughSeq = entry.seq
 	}
 	if entry.deliveryID == "" {
+		r.recordDroppedLocked(entry.seq, entry.receivedAt)
 		return
 	}
 	if len(r.evicted) >= maxEvictedDeliveries {
+		r.recordDroppedLocked(r.evicted[0].seq, r.evicted[0].receivedAt)
 		copy(r.evicted, r.evicted[1:])
 		r.evicted[len(r.evicted)-1] = entry
 		return
@@ -258,9 +277,17 @@ func (r *githubRoutes) pruneDeferredLocked() {
 		r.deferred = nil
 		r.deferredBytes = 0
 		r.evicted = nil
+		r.droppedThroughSeq = 0
+		r.droppedSince = time.Time{}
+		r.droppedBefore = time.Time{}
 		return
 	}
 	minSeq := r.unresolvedHeap[0].sinceDeliverySeq
+	if r.droppedThroughSeq != 0 && minSeq >= r.droppedThroughSeq {
+		r.droppedThroughSeq = 0
+		r.droppedSince = time.Time{}
+		r.droppedBefore = time.Time{}
+	}
 	if len(r.deferred) != 0 {
 		drop := 0
 		for drop < len(r.deferred) && r.deferred[drop].seq <= minSeq {
@@ -587,6 +614,9 @@ func (s *Service) runRefresh(ctx context.Context, organization tenant.Organizati
 	var overflowGUIDs []string
 	var overflowSince, overflowBefore time.Time
 	var evictedSeqSnapshot uint64
+	var hasDroppedGap bool
+	var droppedSeqSnapshot uint64
+	var droppedSince, droppedBefore time.Time
 	if unresolved := routes.unresolved[organization.ID]; unresolved != nil {
 		for _, delivery := range routes.deferred {
 			if delivery.seq <= unresolved.sinceDeliverySeq || slices.Contains(delivery.delivered, organization.ID) {
@@ -596,63 +626,90 @@ func (s *Service) runRefresh(ctx context.Context, organization tenant.Organizati
 				toReplay = append(toReplay, delivery)
 			}
 		}
-		if len(repoSet) != 0 && len(routes.evicted) != 0 {
-			var seenGUIDs map[string]struct{}
-			for _, evicted := range routes.evicted {
-				if evicted.seq <= unresolved.sinceDeliverySeq || slices.Contains(evicted.delivered, organization.ID) {
-					continue
-				}
-				if _, ok := repoSet[evicted.repository]; !ok {
-					continue
-				}
-				overflowEvicted = append(overflowEvicted, evicted)
-				if evicted.seq > evictedSeqSnapshot {
-					evictedSeqSnapshot = evicted.seq
-				}
-				if overflowSince.IsZero() || evicted.receivedAt.Before(overflowSince) {
-					overflowSince = evicted.receivedAt
-				}
-				if evicted.receivedAt.After(overflowBefore) {
-					overflowBefore = evicted.receivedAt
-				}
-				if evicted.deliveryID != "" {
-					if seenGUIDs == nil {
-						seenGUIDs = make(map[string]struct{})
-					}
-					if _, exists := seenGUIDs[evicted.deliveryID]; !exists {
-						seenGUIDs[evicted.deliveryID] = struct{}{}
-						overflowGUIDs = append(overflowGUIDs, evicted.deliveryID)
-					}
+		if len(repoSet) != 0 {
+			if routes.droppedThroughSeq > unresolved.sinceDeliverySeq {
+				hasDroppedGap = true
+				droppedSeqSnapshot = routes.droppedThroughSeq
+				droppedSince = routes.droppedSince
+				droppedBefore = routes.droppedBefore
+				if !droppedBefore.IsZero() {
+					droppedBefore = droppedBefore.Add(time.Nanosecond)
 				}
 			}
-			if !overflowBefore.IsZero() {
-				overflowBefore = overflowBefore.Add(time.Nanosecond)
+			if len(routes.evicted) != 0 {
+				var seenGUIDs map[string]struct{}
+				for _, evicted := range routes.evicted {
+					if evicted.seq <= unresolved.sinceDeliverySeq || slices.Contains(evicted.delivered, organization.ID) {
+						continue
+					}
+					if _, ok := repoSet[evicted.repository]; !ok {
+						continue
+					}
+					overflowEvicted = append(overflowEvicted, evicted)
+					if evicted.seq > evictedSeqSnapshot {
+						evictedSeqSnapshot = evicted.seq
+					}
+					if overflowSince.IsZero() || evicted.receivedAt.Before(overflowSince) {
+						overflowSince = evicted.receivedAt
+					}
+					if evicted.receivedAt.After(overflowBefore) {
+						overflowBefore = evicted.receivedAt
+					}
+					if evicted.deliveryID != "" {
+						if seenGUIDs == nil {
+							seenGUIDs = make(map[string]struct{})
+						}
+						if _, exists := seenGUIDs[evicted.deliveryID]; !exists {
+							seenGUIDs[evicted.deliveryID] = struct{}{}
+							overflowGUIDs = append(overflowGUIDs, evicted.deliveryID)
+						}
+					}
+				}
+				if !overflowBefore.IsZero() {
+					overflowBefore = overflowBefore.Add(time.Nanosecond)
+				}
 			}
 		}
-		if len(toReplay) == 0 && len(overflowGUIDs) == 0 && unresolved.eventSeq <= refreshSeq {
+		if !hasDroppedGap && len(toReplay) == 0 && len(overflowGUIDs) == 0 && unresolved.eventSeq <= refreshSeq {
 			routes.deleteUnresolvedLocked(organization.ID)
 			routes.pruneDeferredLocked()
 		}
 	}
 	delete(routes.unavailable, organization.ID)
-	if len(toReplay) == 0 && len(overflowGUIDs) == 0 {
+	if !hasDroppedGap && len(toReplay) == 0 && len(overflowGUIDs) == 0 {
 		routes.mu.Unlock()
 		return nil
 	}
 	routes.mu.Unlock()
 
 	var replayErr error
+	droppedReplayed := false
 	overflowReplayed := false
-	if len(overflowGUIDs) != 0 {
-		if s.deps.ReplayOverflow != nil {
-			replayErr = s.deps.ReplayOverflow(ctx, organization, overflowSince, overflowBefore, overflowGUIDs)
+	if hasDroppedGap {
+		if s.deps.ReplayOverflow == nil {
+			replayErr = errors.New("GitHub webhook overflow replay is not configured")
+		} else {
+			replayErr = s.deps.ReplayOverflow(ctx, organization, OverflowReplayRequest{
+				Since:      droppedSince,
+				Before:     droppedBefore,
+				FullWindow: true,
+			})
+			if replayErr == nil {
+				droppedReplayed = true
+			}
+		}
+	}
+	if replayErr == nil && len(overflowGUIDs) != 0 {
+		if s.deps.ReplayOverflow == nil {
+			replayErr = errors.New("GitHub webhook overflow replay is not configured")
+		} else {
+			replayErr = s.deps.ReplayOverflow(ctx, organization, OverflowReplayRequest{
+				Since:         overflowSince,
+				Before:        overflowBefore,
+				DeliveryGUIDs: overflowGUIDs,
+			})
 			if replayErr == nil {
 				overflowReplayed = true
-			}
-		} else {
-			overflowReplayed = true
-			if s.deps.Logger != nil {
-				s.deps.Logger.Warn("deferred GitHub webhook replay buffer overflowed while organization was unresolved", "organization", organization.ID, "since", overflowSince, "before", overflowBefore, "deliveries", len(overflowGUIDs))
 			}
 		}
 	}
@@ -678,6 +735,9 @@ func (s *Service) runRefresh(ctx context.Context, organization tenant.Organizati
 			routes.markDeferredDeliveredLocked(organization.ID, toReplay, lastDeliveredSeq)
 			if cur.eventSeq <= refreshSeq {
 				advanceSeq := lastDeliveredSeq
+				if droppedReplayed && droppedSeqSnapshot > advanceSeq {
+					advanceSeq = droppedSeqSnapshot
+				}
 				if overflowReplayed && evictedSeqSnapshot > advanceSeq {
 					advanceSeq = evictedSeqSnapshot
 				}
@@ -817,6 +877,13 @@ func (s *Service) Webhook(c echo.Context) error {
 
 const defaultBodyReadTimeout = 10 * time.Second
 
+type OverflowReplayRequest struct {
+	Since         time.Time
+	Before        time.Time
+	DeliveryGUIDs []string
+	FullWindow    bool
+}
+
 type Deps struct {
 	Secret               []byte
 	Logger               *slog.Logger
@@ -829,7 +896,7 @@ type Deps struct {
 	ServiceCall          func(context.Context, tenant.Organization, string, any, func(*cloudassert.Claims)) (int, []byte, error)
 	Claims               func(tenant.Organization, string, string, string, []byte) (cloudassert.Claims, error)
 	SignedCall           func(context.Context, tenant.Organization, cloudassert.Claims, []byte, string) (int, []byte, error)
-	ReplayOverflow       func(context.Context, tenant.Organization, time.Time, time.Time, []string) error
+	ReplayOverflow       func(context.Context, tenant.Organization, OverflowReplayRequest) error
 	OrganizationNotFound error
 }
 

@@ -283,12 +283,24 @@ func pendingGitHubRepositories(request *http.Request, requestBody []byte, respon
 	if response.StatusCode != http.StatusOK {
 		return nil, nil
 	}
-	raw, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	const maxMCPBindInspectBytes = 1 << 20
+	origBody := response.Body
+	raw, err := io.ReadAll(io.LimitReader(origBody, maxMCPBindInspectBytes+1))
 	if err != nil {
-		_ = response.Body.Close()
+		_ = origBody.Close()
 		return repositories, err
 	}
-	if err := response.Body.Close(); err != nil {
+	if len(raw) > maxMCPBindInspectBytes {
+		response.Body = struct {
+			io.Reader
+			io.Closer
+		}{
+			Reader: io.MultiReader(bytes.NewReader(raw), origBody),
+			Closer: origBody,
+		}
+		return repositories, nil
+	}
+	if err := origBody.Close(); err != nil {
 		return repositories, err
 	}
 	response.Body = io.NopCloser(bytes.NewReader(raw))

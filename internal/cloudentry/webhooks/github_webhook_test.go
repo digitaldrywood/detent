@@ -606,13 +606,13 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 					ReadyOrganization: func(_ context.Context, id string) (tenant.Organization, error) {
 						return tenant.Organization{ID: id, State: "ready", Generation: 1}, nil
 					},
-					ReplayOverflow: func(_ context.Context, _ tenant.Organization, since, before time.Time, deliveryGUIDs []string) error {
+					ReplayOverflow: func(_ context.Context, _ tenant.Organization, req OverflowReplayRequest) error {
 						overflowCalls.Add(1)
 						if failOverflowReplay.Load() {
 							return errors.New("simulated GitHub redelivery outage")
 						}
-						guidSet := make(map[string]struct{}, len(deliveryGUIDs))
-						for _, guid := range deliveryGUIDs {
+						guidSet := make(map[string]struct{}, len(req.DeliveryGUIDs))
+						for _, guid := range req.DeliveryGUIDs {
 							if !strings.HasPrefix(guid, "shared-") {
 								return fmt.Errorf("unexpected non-shared overflow GUID %q", guid)
 							}
@@ -622,10 +622,12 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 						snapshot := slices.Clone(deliveryLog)
 						logMu.Unlock()
 						for _, item := range snapshot {
-							if _, ok := guidSet[item.deliveryID]; !ok {
-								continue
+							if !req.FullWindow {
+								if _, ok := guidSet[item.deliveryID]; !ok {
+									continue
+								}
 							}
-							if item.receivedAt.Before(since) || !item.receivedAt.Before(before) {
+							if item.receivedAt.Before(req.Since) || !item.receivedAt.Before(req.Before) {
 								continue
 							}
 							if response := sendRaw(item.deliveryID, item.payload); response.Code != http.StatusAccepted {
@@ -814,9 +816,9 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 				ReadyOrganization: func(_ context.Context, id string) (tenant.Organization, error) {
 					return tenant.Organization{ID: id, State: "ready", Generation: 1}, nil
 				},
-				ReplayOverflow: func(_ context.Context, _ tenant.Organization, _, _ time.Time, deliveryGUIDs []string) error {
+				ReplayOverflow: func(_ context.Context, _ tenant.Organization, req OverflowReplayRequest) error {
 					overflowMu.Lock()
-					overflowBatches = append(overflowBatches, slices.Clone(deliveryGUIDs))
+					overflowBatches = append(overflowBatches, slices.Clone(req.DeliveryGUIDs))
 					overflowMu.Unlock()
 					if markDuringReplay.Swap(false) {
 						service.MarkUnresolved("org_alpha")
@@ -885,6 +887,293 @@ func TestSharedEntryGitHubWebhookUnavailable(t *testing.T) {
 			overflowMu.Unlock()
 			if len(batches) != 1 || !slices.Equal(batches[0], []string{"shared-missed-01"}) {
 				t.Fatalf("ReplayOverflow batches = %v, want [[shared-missed-01]]", batches)
+			}
+		})
+
+		t.Run("exceeding deferred and evicted buffers recovers dropped window while preserving healthy exclusive delivery", func(t *testing.T) {
+			secret := []byte("example-webhook-secret")
+			var alphaRecover atomic.Bool
+			var clockMu sync.Mutex
+			currentTime := time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC)
+			nextTime := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				currentTime = currentTime.Add(time.Second)
+				return currentTime
+			}
+			var deliveredMu sync.Mutex
+			alphaDelivered := make(map[string]int)
+			betaDelivered := make(map[string]int)
+			type recordedDelivery struct {
+				deliveryID string
+				payload    string
+				receivedAt time.Time
+			}
+			var logMu sync.Mutex
+			var deliveryLog []recordedDelivery
+
+			transport := func(organization tenant.Organization) (http.RoundTripper, error) {
+				return roundTripper(func(request *http.Request) (*http.Response, error) {
+					status, raw := http.StatusOK, `["example-org/beta","example-org/shared"]`
+					switch request.URL.Path {
+					case "/internal/v1/github/repositories":
+						if organization.ID == "org_alpha" {
+							if !alphaRecover.Load() {
+								status, raw = http.StatusBadGateway, `{"code":"unavailable"}`
+							} else {
+								raw = `["example-org/alpha","example-org/shared"]`
+							}
+						}
+					case "/internal/v1/github/webhook":
+						deliveryID := request.URL.Query().Get("delivery_id")
+						deliveredMu.Lock()
+						switch organization.ID {
+						case "org_alpha":
+							alphaDelivered[deliveryID]++
+						case "org_beta":
+							betaDelivered[deliveryID]++
+						}
+						deliveredMu.Unlock()
+						status, raw = http.StatusAccepted, `{"duplicate":false}`
+					default:
+						return nil, errors.New("unexpected tenant request")
+					}
+					return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(raw)), Request: request}, nil
+				}), nil
+			}
+
+			var entry *echo.Echo
+			sendRaw := func(deliveryID, payload string) *httptest.ResponseRecorder {
+				mac := hmac.New(sha256.New, secret)
+				_, _ = mac.Write([]byte(payload))
+				request := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/github", strings.NewReader(payload)).WithContext(t.Context())
+				request.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+				request.Header.Set("X-GitHub-Delivery", deliveryID)
+				request.Header.Set("X-GitHub-Event", "issues")
+				response := httptest.NewRecorder()
+				entry.ServeHTTP(response, request)
+				return response
+			}
+
+			var replayMu sync.Mutex
+			var replayRequests []OverflowReplayRequest
+			caller := tenantcall.New(tenantcall.Deps{Issuer: "entry", SigningKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), Now: time.Now, Transport: transport})
+			service := New(Deps{
+				Secret:               secret,
+				Logger:               slog.New(slog.DiscardHandler),
+				Now:                  nextTime,
+				OrganizationNotFound: errors.New("organization is not registered"),
+				ServiceCall:          caller.ServiceCall,
+				Claims:               caller.Claims,
+				SignedCall:           caller.SignedCall,
+				ReadyOrganization: func(_ context.Context, id string) (tenant.Organization, error) {
+					return tenant.Organization{ID: id, State: "ready", Generation: 1}, nil
+				},
+				ReplayOverflow: func(_ context.Context, _ tenant.Organization, req OverflowReplayRequest) error {
+					replayMu.Lock()
+					replayRequests = append(replayRequests, OverflowReplayRequest{
+						Since:         req.Since,
+						Before:        req.Before,
+						DeliveryGUIDs: slices.Clone(req.DeliveryGUIDs),
+						FullWindow:    req.FullWindow,
+					})
+					replayMu.Unlock()
+					guidSet := make(map[string]struct{}, len(req.DeliveryGUIDs))
+					for _, guid := range req.DeliveryGUIDs {
+						guidSet[guid] = struct{}{}
+					}
+					logMu.Lock()
+					snapshot := slices.Clone(deliveryLog)
+					logMu.Unlock()
+					for _, item := range snapshot {
+						if !req.FullWindow {
+							if _, ok := guidSet[item.deliveryID]; !ok {
+								continue
+							}
+						}
+						if item.receivedAt.Before(req.Since) || !item.receivedAt.Before(req.Before) {
+							continue
+						}
+						if response := sendRaw(item.deliveryID, item.payload); response.Code != http.StatusAccepted {
+							return fmt.Errorf("redelivery %s returned %d", item.deliveryID, response.Code)
+						}
+					}
+					return nil
+				},
+			})
+			entry = echo.New()
+			entry.POST("/api/v1/webhooks/github", service.Webhook)
+
+			alpha := tenant.Organization{ID: "org_alpha", State: "ready", Generation: 1}
+			beta := tenant.Organization{ID: "org_beta", State: "ready", Generation: 1}
+			service.BeginDiscovery()
+			service.DiscoverOrganizations(t.Context(), []tenant.Organization{alpha, beta})
+			service.FinishDiscovery()
+
+			webhook := func(repo, deliveryID string) *httptest.ResponseRecorder {
+				t.Helper()
+				payload := `{"repository":{"full_name":"` + repo + `"}}`
+				clockMu.Lock()
+				ts := currentTime.Add(time.Second)
+				clockMu.Unlock()
+				response := sendRaw(deliveryID, payload)
+				if response.Code == http.StatusAccepted {
+					logMu.Lock()
+					deliveryLog = append(deliveryLog, recordedDelivery{deliveryID: deliveryID, payload: payload, receivedAt: ts})
+					logMu.Unlock()
+				}
+				return response
+			}
+
+			const totalShared = maxDeferredDeliveries + maxEvictedDeliveries + 1
+			for i := range totalShared {
+				id := fmt.Sprintf("shared-%04d", i)
+				if response := webhook("example-org/shared", id); response.Code != http.StatusAccepted {
+					t.Fatalf("shared delivery %d status=%d, want 202 body=%s", i, response.Code, response.Body.String())
+				}
+			}
+			if response := webhook("example-org/beta", "beta-exclusive-after-overflow"); response.Code != http.StatusAccepted {
+				t.Fatalf("healthy beta exclusive delivery status=%d, want 202 body=%s", response.Code, response.Body.String())
+			}
+
+			service.githubRoutes.mu.Lock()
+			droppedThrough := service.githubRoutes.droppedThroughSeq
+			evictedLen := len(service.githubRoutes.evicted)
+			deferredLen := len(service.githubRoutes.deferred)
+			service.githubRoutes.mu.Unlock()
+			if droppedThrough == 0 || evictedLen != maxEvictedDeliveries || deferredLen != maxDeferredDeliveries {
+				t.Fatalf("unexpected overflow bounds: droppedThrough=%d evicted=%d deferred=%d", droppedThrough, evictedLen, deferredLen)
+			}
+
+			alphaRecover.Store(true)
+			if err := service.Refresh(t.Context(), alpha); err != nil {
+				t.Fatalf("alpha recovery refresh failed: %v", err)
+			}
+
+			replayMu.Lock()
+			reqs := slices.Clone(replayRequests)
+			replayMu.Unlock()
+			if len(reqs) != 2 || !reqs[0].FullWindow || reqs[1].FullWindow || len(reqs[1].DeliveryGUIDs) == 0 {
+				t.Fatalf("expected full-window replay followed by targeted GUID replay, got %+v", reqs)
+			}
+
+			deliveredMu.Lock()
+			for i := range totalShared {
+				id := fmt.Sprintf("shared-%04d", i)
+				if alphaDelivered[id] == 0 {
+					deliveredMu.Unlock()
+					t.Fatalf("alpha missed shared delivery %s after combined-buffer overflow recovery", id)
+				}
+			}
+			if betaDelivered["beta-exclusive-after-overflow"] == 0 {
+				deliveredMu.Unlock()
+				t.Fatal("beta missed exclusive delivery during combined-buffer overflow")
+			}
+			deliveredMu.Unlock()
+
+			service.githubRoutes.mu.Lock()
+			remainingUnresolved := len(service.githubRoutes.unresolved)
+			remainingDropped := service.githubRoutes.droppedThroughSeq
+			remainingEvicted := len(service.githubRoutes.evicted)
+			remainingDeferred := len(service.githubRoutes.deferred)
+			service.githubRoutes.mu.Unlock()
+			if remainingUnresolved != 0 || remainingDropped != 0 || remainingEvicted != 0 || remainingDeferred != 0 {
+				t.Fatalf("expected all overflow state cleared after recovery: unresolved=%d dropped=%d evicted=%d deferred=%d", remainingUnresolved, remainingDropped, remainingEvicted, remainingDeferred)
+			}
+		})
+
+		t.Run("missing ReplayOverflow callback keeps overflowed organization retryable while healthy tenant delivers", func(t *testing.T) {
+			secret := []byte("example-webhook-secret")
+			var alphaRecover atomic.Bool
+			var betaExclusiveDelivered atomic.Int64
+			transport := func(organization tenant.Organization) (http.RoundTripper, error) {
+				return roundTripper(func(request *http.Request) (*http.Response, error) {
+					status, raw := http.StatusOK, `["example-org/beta","example-org/shared"]`
+					switch request.URL.Path {
+					case "/internal/v1/github/repositories":
+						if organization.ID == "org_alpha" {
+							if !alphaRecover.Load() {
+								status, raw = http.StatusBadGateway, `{"code":"unavailable"}`
+							} else {
+								raw = `["example-org/alpha","example-org/shared"]`
+							}
+						}
+					case "/internal/v1/github/webhook":
+						if organization.ID == "org_beta" && strings.HasPrefix(request.URL.Query().Get("delivery_id"), "beta-excl-") {
+							betaExclusiveDelivered.Add(1)
+						}
+						status, raw = http.StatusAccepted, `{"duplicate":false}`
+					default:
+						return nil, errors.New("unexpected tenant request")
+					}
+					return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(raw)), Request: request}, nil
+				}), nil
+			}
+			caller := tenantcall.New(tenantcall.Deps{Issuer: "entry", SigningKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), Now: time.Now, Transport: transport})
+			service := New(Deps{
+				Secret:               secret,
+				Logger:               slog.New(slog.DiscardHandler),
+				OrganizationNotFound: errors.New("organization is not registered"),
+				ServiceCall:          caller.ServiceCall,
+				Claims:               caller.Claims,
+				SignedCall:           caller.SignedCall,
+				ReadyOrganization: func(_ context.Context, id string) (tenant.Organization, error) {
+					return tenant.Organization{ID: id, State: "ready", Generation: 1}, nil
+				},
+			})
+			entry := echo.New()
+			entry.POST("/api/v1/webhooks/github", service.Webhook)
+
+			alpha := tenant.Organization{ID: "org_alpha", State: "ready", Generation: 1}
+			beta := tenant.Organization{ID: "org_beta", State: "ready", Generation: 1}
+			service.BeginDiscovery()
+			service.DiscoverOrganizations(t.Context(), []tenant.Organization{alpha, beta})
+			service.FinishDiscovery()
+
+			send := func(repo, deliveryID string) *httptest.ResponseRecorder {
+				t.Helper()
+				payload := `{"repository":{"full_name":"` + repo + `"}}`
+				mac := hmac.New(sha256.New, secret)
+				_, _ = mac.Write([]byte(payload))
+				request := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/github", strings.NewReader(payload)).WithContext(t.Context())
+				request.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+				request.Header.Set("X-GitHub-Delivery", deliveryID)
+				request.Header.Set("X-GitHub-Event", "issues")
+				response := httptest.NewRecorder()
+				entry.ServeHTTP(response, request)
+				return response
+			}
+
+			if response := send("example-org/shared", "shared-evicted-00"); response.Code != http.StatusAccepted {
+				t.Fatalf("shared delivery status=%d, want 202", response.Code)
+			}
+			for i := range maxDeferredDeliveries + 2 {
+				if response := send("example-org/beta", fmt.Sprintf("beta-fill-%02d", i)); response.Code != http.StatusAccepted {
+					t.Fatalf("beta fill %d status=%d, want 202", i, response.Code)
+				}
+			}
+
+			alphaRecover.Store(true)
+			if err := service.Refresh(t.Context(), alpha); err == nil {
+				t.Fatal("expected Refresh to fail when ReplayOverflow callback is unavailable")
+			}
+
+			service.githubRoutes.mu.Lock()
+			_, stillUnresolved := service.githubRoutes.unresolved[alpha.ID]
+			stillUnavailable := service.githubRoutes.unavailable[alpha.ID]
+			service.githubRoutes.mu.Unlock()
+			if !stillUnresolved || !stillUnavailable {
+				t.Fatalf("alpha must stay unresolved and unavailable without ReplayOverflow: unresolved=%t unavailable=%t", stillUnresolved, stillUnavailable)
+			}
+
+			if response := send("example-org/shared", "shared-after-failed-replay"); response.Code != http.StatusServiceUnavailable {
+				t.Fatalf("shared repo targeting unavailable alpha status=%d, want 503", response.Code)
+			}
+			if response := send("example-org/beta", "beta-excl-01"); response.Code != http.StatusAccepted {
+				t.Fatalf("healthy beta exclusive repo status=%d, want 202", response.Code)
+			}
+			if betaExclusiveDelivered.Load() != 1 {
+				t.Fatalf("beta exclusive deliveries = %d, want 1", betaExclusiveDelivered.Load())
 			}
 		})
 	})

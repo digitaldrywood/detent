@@ -277,7 +277,7 @@ func Open(ctx context.Context, cfg Config) (result *Service, resultErr error) {
 	if cfg.Transport == nil && service.config.Transport == nil {
 		return nil, errors.Join(errors.New("shared Hub runtime is required"), authStorage.Close(), registry.Close())
 	}
-	var replayOverflow func(context.Context, Organization, time.Time, time.Time, []string) error
+	var replayOverflow func(context.Context, Organization, webhooks.OverflowReplayRequest) error
 	if service.config.GitHubApp != nil {
 		replayOverflow = service.replayGitHubOverflowDeliveries
 	}

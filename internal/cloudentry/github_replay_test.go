@@ -20,6 +20,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/cloudentry/webhooks"
 	"github.com/digitaldrywood/detent/internal/connector/github"
 )
 
@@ -339,6 +340,7 @@ func TestReplayGitHubOverflowDeliveriesScopesToTargetGUIDs(t *testing.T) {
 	var mu sync.Mutex
 	var requestedIDs []string
 	var listCalls int
+	var listedDeliveries []githubDelivery
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -349,13 +351,7 @@ func TestReplayGitHubOverflowDeliveriesScopesToTargetGUIDs(t *testing.T) {
 			return
 		}
 		listCalls++
-		deliveries := []githubDelivery{
-			{ID: 301, GUID: "beta-accepted-01", DeliveredAt: since.Add(3 * time.Minute), StatusCode: 202, Event: "issues"},
-			{ID: 302, GUID: "beta-push-01", DeliveredAt: since.Add(2 * time.Minute), StatusCode: 202, Event: "push"},
-			{ID: 303, GUID: "shared-missed-01", DeliveredAt: since.Add(time.Minute), StatusCode: 202, Event: "issues"},
-			{ID: 304, GUID: "gamma-failed-01", DeliveredAt: since.Add(30 * time.Second), StatusCode: 503, Event: "issues"},
-		}
-		if err := json.NewEncoder(w).Encode(deliveries); err != nil {
+		if err := json.NewEncoder(w).Encode(listedDeliveries); err != nil {
 			t.Error(err)
 		}
 	}))
@@ -374,7 +370,7 @@ func TestReplayGitHubOverflowDeliveriesScopesToTargetGUIDs(t *testing.T) {
 		},
 	}
 
-	if err := service.replayGitHubOverflowDeliveries(t.Context(), Organization{ID: "org_alpha"}, since, before, nil); err != nil {
+	if err := service.replayGitHubOverflowDeliveries(t.Context(), Organization{ID: "org_alpha"}, webhooks.OverflowReplayRequest{Since: since, Before: before}); err != nil {
 		t.Fatalf("empty GUID replay failed: %v", err)
 	}
 	mu.Lock()
@@ -382,14 +378,73 @@ func TestReplayGitHubOverflowDeliveriesScopesToTargetGUIDs(t *testing.T) {
 		mu.Unlock()
 		t.Fatalf("empty GUID replay called GitHub API: listCalls=%d requested=%v", listCalls, requestedIDs)
 	}
+	listedDeliveries = []githubDelivery{}
 	mu.Unlock()
 
-	if err := service.replayGitHubOverflowDeliveries(t.Context(), Organization{ID: "org_alpha"}, since, before, []string{"shared-missed-01"}); err != nil {
+	if err := service.replayGitHubOverflowDeliveries(t.Context(), Organization{ID: "org_alpha"}, webhooks.OverflowReplayRequest{Since: since, Before: before, DeliveryGUIDs: []string{"shared-missed-01"}}); err == nil {
+		t.Fatal("expected error when GitHub delivery listing is empty for requested GUID")
+	}
+	mu.Lock()
+	if len(requestedIDs) != 0 {
+		mu.Unlock()
+		t.Fatalf("empty listing requested redeliveries = %v, want none", requestedIDs)
+	}
+	listedDeliveries = []githubDelivery{
+		{ID: 301, GUID: "beta-accepted-01", DeliveredAt: since.Add(3 * time.Minute), StatusCode: 202, Event: "issues"},
+		{ID: 302, GUID: "beta-push-01", DeliveredAt: since.Add(2 * time.Minute), StatusCode: 202, Event: "push"},
+		{ID: 303, GUID: "shared-missed-01", DeliveredAt: since.Add(time.Minute), StatusCode: 202, Event: "issues"},
+		{ID: 304, GUID: "gamma-failed-01", DeliveredAt: since.Add(30 * time.Second), StatusCode: 503, Event: "issues"},
+	}
+	mu.Unlock()
+
+	if err := service.replayGitHubOverflowDeliveries(t.Context(), Organization{ID: "org_alpha"}, webhooks.OverflowReplayRequest{Since: since, Before: before, DeliveryGUIDs: []string{"shared-missed-01", "shared-missing-02"}}); err == nil {
+		t.Fatal("expected error when GitHub delivery listing returns only a subset of requested GUIDs")
+	}
+	mu.Lock()
+	if !slices.Equal(requestedIDs, []string{"303"}) {
+		mu.Unlock()
+		t.Fatalf("partial listing requested redeliveries = %v, want [303]", requestedIDs)
+	}
+	requestedIDs = nil
+	mu.Unlock()
+
+	if err := service.replayGitHubOverflowDeliveries(t.Context(), Organization{ID: "org_alpha"}, webhooks.OverflowReplayRequest{Since: since, Before: before, DeliveryGUIDs: []string{"shared-missed-01"}}); err != nil {
 		t.Fatalf("targeted GUID replay failed: %v", err)
 	}
 	mu.Lock()
-	defer mu.Unlock()
 	if !slices.Equal(requestedIDs, []string{"303"}) {
+		mu.Unlock()
 		t.Fatalf("requested redeliveries = %v, want [303] (must exclude unrelated tenants)", requestedIDs)
+	}
+	requestedIDs = nil
+	listedDeliveries = []githubDelivery{}
+	mu.Unlock()
+
+	if err := service.replayGitHubOverflowDeliveries(t.Context(), Organization{ID: "org_alpha"}, webhooks.OverflowReplayRequest{Since: since, Before: before, FullWindow: true}); err == nil {
+		t.Fatal("expected error when full-window overflow replay finds zero deliveries")
+	}
+
+	mu.Lock()
+	listedDeliveries = []githubDelivery{
+		{ID: 401, GUID: "dropped-shared-01", DeliveredAt: since.Add(time.Minute), StatusCode: 202, Event: "issues"},
+		{ID: 402, GUID: "dropped-other-02", DeliveredAt: since.Add(2 * time.Minute), StatusCode: 202, Event: "push"},
+	}
+	mu.Unlock()
+	if err := service.replayGitHubOverflowDeliveries(t.Context(), Organization{ID: "org_alpha"}, webhooks.OverflowReplayRequest{Since: since, Before: before, FullWindow: true}); err != nil {
+		t.Fatalf("full-window overflow replay failed: %v", err)
+	}
+	mu.Lock()
+	if !slices.Equal(requestedIDs, []string{"401", "402"}) {
+		mu.Unlock()
+		t.Fatalf("full-window requested redeliveries = %v, want [401 402]", requestedIDs)
+	}
+	mu.Unlock()
+
+	unconfigured := &Service{config: Config{GitHubWebhookSecret: []byte("example-webhook-secret"), Logger: slog.New(slog.DiscardHandler)}}
+	if err := unconfigured.replayGitHubOverflowDeliveries(t.Context(), Organization{ID: "org_alpha"}, webhooks.OverflowReplayRequest{Since: since, Before: before, DeliveryGUIDs: []string{"shared-missed-01"}}); err == nil {
+		t.Fatal("expected error when GitHubApp is not configured for targeted overflow replay")
+	}
+	if err := unconfigured.replayGitHubOverflowDeliveries(t.Context(), Organization{ID: "org_alpha"}, webhooks.OverflowReplayRequest{Since: since, Before: before, FullWindow: true}); err == nil {
+		t.Fatal("expected error when GitHubApp is not configured for full-window overflow replay")
 	}
 }
