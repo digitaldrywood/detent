@@ -252,7 +252,11 @@ func (b *AgentBackend) runTurn(ctx context.Context, lifetime *sessiontimeout.Ses
 		req.TextOnly = true
 		req.MaxTurns = 1
 		lifetime.Activity()
-		return b.runTurn(ctx, lifetime, req, onUpdate, true)
+		finalBackend := *b
+		finalBackend.toolConfig = ""
+		finalBackend.toolAddress = ""
+		finalBackend.toolNames = nil
+		return finalBackend.runTurn(ctx, lifetime, req, onUpdate, true)
 	}
 	status := runner.FinalStateCompleted
 	if finalErr != nil {
@@ -398,7 +402,11 @@ func (b *AgentBackend) commandWithStreamInput(ctx context.Context, req runner.Ag
 	if b.toolConfig != "" {
 		var filtered []string
 		var allowed []string
+		hasSettingSources := false
 		for i := 0; i < len(argv); i++ {
+			if argv[i] == "--setting-sources" || strings.HasPrefix(argv[i], "--setting-sources=") {
+				hasSettingSources = true
+			}
 			if argv[i] == "--mcp-config" {
 				i++
 				continue
@@ -414,6 +422,9 @@ func (b *AgentBackend) commandWithStreamInput(ctx context.Context, req runner.Ag
 				continue
 			}
 			filtered = append(filtered, argv[i])
+		}
+		if req.ReadOnly && !hasSettingSources {
+			filtered = append(filtered, "--setting-sources", "")
 		}
 		argv = append(filtered, "--strict-mcp-config", "--mcp-config", b.toolConfig, "--allowedTools")
 		argv = append(argv, allowed...)
@@ -505,8 +516,10 @@ func (b *AgentBackend) argv(req runner.AgentTurnRequest) []string {
 			args = append(args, "--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`)
 		}
 	} else {
+		if b.toolConfig == "" {
+			args = append(args, "--safe-mode")
+		}
 		args = append(args,
-			"--safe-mode",
 			"--strict-mcp-config",
 			"--disable-slash-commands",
 			"--no-chrome",
