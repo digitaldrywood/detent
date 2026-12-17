@@ -37,7 +37,7 @@ const (
 	SchedulingFairShare                           = "fair_share"
 	DefaultAgentPoolName                          = "default"
 	DashboardAccessModePrivateToken               = "private_token"
-	DefaultMaxAgentRSSBytes                 int64 = 8 * 1024 * 1024 * 1024
+	DefaultMaxAgentRSSBytes                 int64 = 16 * 1024 * 1024 * 1024
 	DefaultMemoryPressureSomeAvg60Threshold       = 10.0
 	DefaultMemoryPollIntervalMS                   = 1000
 	DefaultIOPressureFullAvg10Threshold           = 5.0
