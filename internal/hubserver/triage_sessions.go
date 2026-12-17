@@ -23,6 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/receiptstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -142,6 +143,8 @@ type TriageApplyResponse struct {
 	Session        corestore.TriageSession `json:"session"`
 	SucceededCount int                     `json:"succeeded_count"`
 	FailedCount    int                     `json:"failed_count"`
+	RemainingCount int                     `json:"remaining_count,omitempty"`
+	HasMore        bool                    `json:"has_more,omitempty"`
 	Results        []TriageApplyItemResult `json:"results"`
 }
 
@@ -229,6 +232,105 @@ func (s *Service) storeTriageReceipt(ctx context.Context, scope hubscope.NativeS
 		_, err := w.PutReceipt(ctx, prepared)
 		return err
 	})
+}
+
+func (s *Service) claimTriageReceipt(ctx context.Context, scope hubscope.NativeScope, operation, key, hash string) (eventstore.Receipt, bool, error) {
+	now := s.config.Clock().UTC()
+	var stored eventstore.Receipt
+	var claimed bool
+	err := s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := s.authorizeTriageScope(ctx, w, scope); err != nil {
+			return err
+		}
+		receipts, ok := w.(receiptstore.Writer)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
+		}
+		var claimErr error
+		stored, claimed, claimErr = receipts.ClaimReceipt(ctx, receiptstore.Record{
+			OrganizationID:  scope.Organization,
+			ActorID:         scope.Credential.ID,
+			Operation:       operation,
+			CommandKey:      key,
+			RequestHash:     hash,
+			CreatedAt:       now,
+			ResponseClaimed: true,
+			ResponsePending: true,
+		})
+		return claimErr
+	})
+	if errors.Is(err, corestore.ErrRevisionConflict) {
+		return eventstore.Receipt{}, false, hubapi.NativeConflict(0)
+	}
+	if err != nil {
+		return eventstore.Receipt{}, false, err
+	}
+	return stored, claimed, nil
+}
+
+func (s *Service) completeTriageReceipt(ctx context.Context, scope hubscope.NativeScope, operation, key, hash string, value any) error {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return errors.Join(mutation.ErrUncertain, err)
+	}
+	completeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
+	defer cancel()
+	now := s.config.Clock().UTC()
+	prepared, err := eventstore.NewContent(s.RunDetailStore()).PrepareReceipt(completeCtx, eventstore.Receipt{
+		OrganizationID:        scope.Organization,
+		ActorID:               scope.Credential.ID,
+		Operation:             operation,
+		CommandKey:            key,
+		RequestHash:           hash,
+		CreatedAt:             now,
+		ResponseReplayUntilNs: now.Add(receiptstore.ReplayRetention).UnixNano(),
+	}, raw)
+	if err != nil {
+		return errors.Join(mutation.ErrUncertain, err)
+	}
+	if err := s.config.TenantRepository.WriteTenant(completeCtx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		receipts, ok := w.(receiptstore.Writer)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
+		}
+		if err := w.LockArchiveAccounting(completeCtx); err != nil {
+			return err
+		}
+		_, err := receipts.CompleteReceipt(completeCtx, prepared)
+		return err
+	}); err != nil {
+		return errors.Join(mutation.ErrUncertain, err)
+	}
+	return nil
+}
+
+func (s *Service) abandonTriageReceipt(ctx context.Context, scope hubscope.NativeScope, operation, key, hash string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
+	defer cancel()
+	if err := s.config.TenantRepository.WriteTenant(cleanupCtx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		receipts, ok := w.(receiptstore.Writer)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
+		}
+		return receipts.AbandonReceipt(cleanupCtx, scope.Credential.ID, operation, key, hash)
+	}); err != nil {
+		slog.WarnContext(cleanupCtx, "abandon triage apply receipt failed", "organization_id", string(scope.Organization), "command_key", key, "error", err)
+	}
+}
+
+func (s *Service) decodeTriageApplyReceipt(ctx context.Context, receipt eventstore.Receipt, hash string) (TriageApplyResponse, error) {
+	if receipt.RequestHash != hash {
+		return TriageApplyResponse{}, hubapi.NativeConflict(0)
+	}
+	raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, receipt)
+	if err != nil {
+		return TriageApplyResponse{}, err
+	}
+	var replayed TriageApplyResponse
+	if err := json.Unmarshal(raw, &replayed); err != nil {
+		return TriageApplyResponse{}, operatortool.ErrServiceUnavailable
+	}
+	return replayed, nil
 }
 
 func (s *Service) createTriageSessionCommand(ctx context.Context, scope hubscope.NativeScope, req TriageCreateRequest) (TriageSessionResponse, error) {
@@ -956,46 +1058,120 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 	if s.config.TenantRepository == nil {
 		return TriageApplyResponse{}, hubapi.NativeWorkItemStorageUnavailable()
 	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return TriageApplyResponse{}, hubapi.NativePublicInvalid("session_id is required")
+	}
 	req.RequestID = strings.TrimSpace(req.RequestID)
 	req.BucketKey = strings.TrimSpace(req.BucketKey)
-	if req.RequestID == "" {
+	if len(req.WorkItemIDs) > corestore.TriageApplyBatchMax {
+		return TriageApplyResponse{}, &hubapi.NativeError{
+			Code:          "invalid_request",
+			Message:       fmt.Sprintf("work_item_ids must contain at most %d entries per request", corestore.TriageApplyBatchMax),
+			Status:        http.StatusBadRequest,
+			PublicMessage: true,
+		}
+	}
+
+	clientRequestID := req.RequestID
+	op := nativeOperation(scope, http.MethodPost, "/triage-sessions/"+sessionID+"/apply")
+	var hash string
+	if clientRequestID != "" {
+		var err error
+		hash, err = hubapi.CommandHash(req)
+		if err != nil {
+			return TriageApplyResponse{}, operatortool.ErrInvalidArguments
+		}
+	} else {
 		req.RequestID = hubapi.NewID("triage_apply")
 	}
 
-	view, err := s.getTriageSessionCommand(ctx, scope, sessionID)
-	if err != nil {
-		return TriageApplyResponse{}, err
-	}
-	if view.Session.Status == corestore.TriageStatusArchived {
-		return TriageApplyResponse{}, hubapi.NativePublicInvalid("Cannot apply an archived triage session")
-	}
-
-	filterIDs := make(map[string]struct{}, len(req.WorkItemIDs))
+	filterIDs := make([]string, 0, len(req.WorkItemIDs))
 	for _, id := range req.WorkItemIDs {
-		filterIDs[strings.TrimSpace(id)] = struct{}{}
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			filterIDs = append(filterIDs, trimmed)
+		}
 	}
 
-	candidates := make([]TriageSessionItemView, 0, len(view.Items))
-	for _, item := range view.Items {
-		if item.AppliedAt != nil || item.LeftBacklog {
-			continue
+	var session corestore.TriageSession
+	var rawCandidates []corestore.TriageApplyCandidate
+	var totalMatching int
+	var existingReceipt eventstore.Receipt
+	var foundReceipt bool
+	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if err := s.authorizeTriageScope(ctx, r, scope); err != nil {
+			return err
 		}
-		if item.StagedAction == corestore.TriageActionNone {
-			continue
-		}
-		if req.BucketKey != "" && item.BucketKey != req.BucketKey {
-			continue
-		}
-		if len(filterIDs) > 0 {
-			if _, ok := filterIDs[string(item.WorkItemID)]; !ok {
-				continue
+		if clientRequestID != "" {
+			receipt, readErr := r.ReplayReceipt(ctx, scope.Credential.ID, op, clientRequestID)
+			if readErr == nil {
+				existingReceipt = receipt
+				foundReceipt = true
+				return nil
+			}
+			if !errors.Is(readErr, corestore.ErrNotFound) {
+				return readErr
 			}
 		}
-		if req.RetryFailedOnly && item.LastErrorCode == "" {
-			continue
+		tr, ok := r.(corestore.TriageSessionReader)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		candidates = append(candidates, item)
+		var err error
+		session, err = tr.GetTriageSession(ctx, scope.Project, sessionID)
+		if err != nil {
+			return err
+		}
+		if session.Status == corestore.TriageStatusArchived {
+			return hubapi.NativePublicInvalid("Cannot apply an archived triage session")
+		}
+		if len(req.WorkItemIDs) > 0 && len(filterIDs) == 0 {
+			return nil
+		}
+		rawCandidates, totalMatching, err = tr.ListTriageApplyCandidates(ctx, scope.Project, sessionID, corestore.TriageApplyCandidateFilter{
+			BucketKey:       req.BucketKey,
+			WorkItemIDs:     filterIDs,
+			RetryFailedOnly: req.RetryFailedOnly,
+			Limit:           corestore.TriageApplyBatchMax,
+		})
+		return err
+	}); err != nil {
+		if errors.Is(err, corestore.ErrNotFound) {
+			return TriageApplyResponse{}, hubapi.NativeNotFound()
+		}
+		return TriageApplyResponse{}, err
 	}
+	if foundReceipt {
+		return s.decodeTriageApplyReceipt(ctx, existingReceipt, hash)
+	}
+
+	if clientRequestID != "" {
+		stored, claimed, claimErr := s.claimTriageReceipt(ctx, scope, op, clientRequestID, hash)
+		if claimErr != nil {
+			return TriageApplyResponse{}, claimErr
+		}
+		if !claimed {
+			return s.decodeTriageApplyReceipt(ctx, stored, hash)
+		}
+	}
+
+	candidates := make([]TriageSessionItemView, 0, len(rawCandidates))
+	for _, raw := range rawCandidates {
+		view := TriageSessionItemView{
+			TriageSessionItem: raw.Item,
+		}
+		if raw.HasIssue {
+			view.Issue = &TriageIssueSummary{
+				WorkItemID: raw.Item.WorkItemID,
+				Number:     raw.IssueNumber,
+				State:      raw.IssueState,
+				Revision:   raw.IssueRevision,
+			}
+		}
+		candidates = append(candidates, view)
+	}
+
+	remaining := max(0, totalMatching-len(candidates))
 
 	results := make([]TriageApplyItemResult, 0, len(candidates))
 	succeeded := 0
@@ -1004,6 +1180,9 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 
 	for i, item := range candidates {
 		if err := ctx.Err(); err != nil {
+			if i == 0 && clientRequestID != "" {
+				s.abandonTriageReceipt(ctx, scope, op, clientRequestID, hash)
+			}
 			return TriageApplyResponse{}, err
 		}
 		if req.ExpectedActions != nil {
@@ -1083,23 +1262,51 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 		succeeded++
 	}
 
-	updatedView, err := s.getTriageSessionCommand(ctx, scope, sessionID)
-	if err != nil {
+	var updatedSession corestore.TriageSession
+	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		tr, ok := r.(corestore.TriageSessionReader)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
+		}
+		var err error
+		updatedSession, err = tr.GetTriageSessionSummary(ctx, scope.Project, sessionID)
+		return err
+	}); err != nil {
+		if len(candidates) == 0 && clientRequestID != "" {
+			s.abandonTriageReceipt(ctx, scope, op, clientRequestID, hash)
+		}
+		if errors.Is(err, corestore.ErrNotFound) {
+			return TriageApplyResponse{}, hubapi.NativeNotFound()
+		}
 		return TriageApplyResponse{}, err
 	}
-	if updatedView.Session.TotalItems > 0 && updatedView.Session.PendingItems == 0 && updatedView.Session.Status != corestore.TriageStatusCompleted {
+	if updatedSession.TotalItems > 0 && updatedSession.PendingItems == 0 && updatedSession.Status != corestore.TriageStatusCompleted {
 		if completed, compErr := s.updateTriageSessionCommand(ctx, scope, sessionID, TriageUpdateRequest{Status: corestore.TriageStatusCompleted}); compErr == nil {
-			updatedView.Session.Status = completed.Status
-			updatedView.Session.UpdatedAt = completed.UpdatedAt
+			updatedSession.Status = completed.Status
+			updatedSession.UpdatedAt = completed.UpdatedAt
 		}
 	}
 
-	return TriageApplyResponse{
-		Session:        updatedView.Session,
+	resp := TriageApplyResponse{
+		Session:        updatedSession,
 		SucceededCount: succeeded,
 		FailedCount:    failed,
+		RemainingCount: remaining,
+		HasMore:        remaining > 0,
 		Results:        results,
-	}, nil
+	}
+	if clientRequestID != "" {
+		if err := ctx.Err(); err != nil {
+			if len(candidates) == 0 {
+				s.abandonTriageReceipt(ctx, scope, op, clientRequestID, hash)
+			}
+			return TriageApplyResponse{}, err
+		}
+		if err := s.completeTriageReceipt(ctx, scope, op, clientRequestID, hash, resp); err != nil {
+			return TriageApplyResponse{}, err
+		}
+	}
+	return resp, nil
 }
 
 func (s *Service) applySingleTriageItem(ctx context.Context, scope hubscope.NativeScope, item TriageSessionItemView, expectedRev tracker.Revision, itemKey string) (tracker.Revision, string, error) {
