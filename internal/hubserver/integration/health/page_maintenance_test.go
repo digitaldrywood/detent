@@ -9,9 +9,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubmaintenance"
@@ -1595,5 +1597,52 @@ func TestHealthDetectorResilienceMultiTenantAndStaleAlert(t *testing.T) {
 		if slices.ContainsFunc(recoveredPage.Items, func(f healthsignals.Finding) bool { return f.Signal == "health_detector_stale" }) {
 			t.Fatalf("recovered detector still reported stale finding: %+v", recoveredPage.Items)
 		}
+	}
+}
+
+type byteBudgetOnceDetails struct {
+	attachment.DetailStore
+	remaining atomic.Int32
+}
+
+func (d *byteBudgetOnceDetails) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
+	if d.remaining.Add(-1) >= 0 {
+		return nil, hubmaintenance.ErrByteBudget
+	}
+	return d.DetailStore.ReadDetail(ctx, organization, ref)
+}
+
+func TestHealthPageMaintenanceDefersWaitItemsOnByteBudgetExhaustion(t *testing.T) {
+	t.Parallel()
+	clock := hubtest.NewClock(time.Date(2026, 12, 16, 19, 0, 0, 0, time.UTC))
+	base := newCountingDetails()
+	details := &byteBudgetOnceDetails{DetailStore: base}
+	h := hubfixture.Open(t, hubfixture.Config{RunDetails: details, Clock: clock.Now})
+	primary := hubfixture.NewNative(t, h, hubfixture.Primary, "Example Primary")
+	primary.Create(t, "Example budgeted wait item")
+
+	details.remaining.Store(1)
+	feature := h.Service.HealthPageMaintenanceFeature()
+	registry := maintenanceTenantRegistry{
+		{Organization: string(hubfixture.Primary), Generation: 1},
+	}
+	scheduler, err := hubmaintenance.New(registry, []hubmaintenance.Feature{feature})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		if err := scheduler.Tick(t.Context()); err != nil {
+			t.Fatalf("health scheduler tick failed on byte budget exhaustion: %v", err)
+		}
+	}
+	if got := details.remaining.Load(); got >= 0 {
+		t.Fatalf("expected byte budget exhaustion to trigger at least once, remaining=%d", got)
+	}
+	page := readHealthFindingsHTTP(t, h.Handler(), primary.Base, "open")
+	if page.LastTickAt == nil || !page.LastTickAt.Equal(clock.Now()) {
+		t.Fatalf("last_tick_at = %v, want %v", page.LastTickAt, clock.Now())
+	}
+	if slices.ContainsFunc(page.Items, func(f healthsignals.Finding) bool { return f.Signal == "health_detector_stale" }) {
+		t.Fatalf("deferred tick surfaced stale finding: %+v", page.Items)
 	}
 }
