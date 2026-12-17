@@ -62,6 +62,9 @@ func testAgentBackendToolConnection(t *testing.T, test toolConnectionCase) {
 		if configs != 1 || !slices.Contains(args, "--strict-mcp-config") || !slices.Contains(args, "mcp__detent__attach_evidence") {
 			t.Fatal("worker MCP configuration was omitted or overridden")
 		}
+		if slices.Contains(args, "--safe-mode") {
+			t.Fatalf("--safe-mode disables worker MCP servers: %v", args)
+		}
 		if !test.readOnly && !slices.Contains(args, "Read") {
 			t.Fatal("worker MCP configuration replaced allowed built-in tools")
 		}
@@ -307,6 +310,131 @@ func TestAgentBackendTurnImageAttachments(t *testing.T) {
 				wantData := base64.StdEncoding.EncodeToString(img.Content)
 				if block.Type != "image" || block.Source.Type != "base64" || block.Source.MediaType != img.MIME || block.Source.Data != wantData {
 					t.Fatalf("block[%d] = %+v", i+1, block)
+				}
+			}
+		})
+	}
+}
+
+func TestAgentBackendReadOnlyToolIsolationFlags(t *testing.T) {
+	t.Parallel()
+
+	tools := []runner.AgentTool{{Name: "detent_read_source", InputSchema: json.RawMessage(`{"type":"object"}`)}}
+	nativePolicy := func() (isolation.Policy, error) { return isolation.Policy{Tier: isolation.NativeTrusted}, nil }
+	sandboxPolicy := func() (isolation.Policy, error) { return isolation.Policy{Tier: isolation.Sandbox}, nil }
+
+	for _, tt := range []struct {
+		name               string
+		policy             func() (isolation.Policy, error)
+		req                runner.AgentTurnRequest
+		withTools          bool
+		wantSafeMode       bool
+		wantSettingSources int
+	}{
+		{
+			name:               "read-only turn with tools and native-trusted isolation policy omits safe-mode without duplicating setting-sources",
+			policy:             nativePolicy,
+			req:                runner.AgentTurnRequest{ReadOnly: true},
+			withTools:          true,
+			wantSafeMode:       false,
+			wantSettingSources: 1,
+		},
+		{
+			name:               "read-only turn with tools and sandbox isolation policy omits safe-mode without duplicating setting-sources",
+			policy:             sandboxPolicy,
+			req:                runner.AgentTurnRequest{ReadOnly: true},
+			withTools:          true,
+			wantSafeMode:       false,
+			wantSettingSources: 1,
+		},
+		{
+			name:               "read-only turn with tools without isolation policy replaces safe-mode with empty setting-sources",
+			req:                runner.AgentTurnRequest{ReadOnly: true},
+			withTools:          true,
+			wantSafeMode:       false,
+			wantSettingSources: 1,
+		},
+		{
+			name:               "text-only turn with tools without isolation policy replaces safe-mode with empty setting-sources",
+			req:                runner.AgentTurnRequest{ReadOnly: true, TextOnly: true},
+			withTools:          true,
+			wantSafeMode:       false,
+			wantSettingSources: 1,
+		},
+		{
+			name:               "plain read-only turn without tools keeps safe-mode and isolation policy setting-sources",
+			policy:             nativePolicy,
+			req:                runner.AgentTurnRequest{ReadOnly: true},
+			withTools:          false,
+			wantSafeMode:       true,
+			wantSettingSources: 1,
+		},
+		{
+			name:               "plain read-only turn without tools or isolation policy keeps safe-mode",
+			req:                runner.AgentTurnRequest{ReadOnly: true},
+			withTools:          false,
+			wantSafeMode:       true,
+			wantSettingSources: 0,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var gotArgs []string
+			backend := newTestBackend(t, Options{
+				IsolationPolicy: tt.policy,
+				CommandFactoryWithArgs: func(_ context.Context, args []string) *exec.Cmd {
+					gotArgs = slices.Clone(args)
+					return nil
+				},
+			})
+
+			req := tt.req
+			req.Workspace = t.TempDir()
+			req.TempDir = t.TempDir()
+
+			var err error
+			if tt.withTools {
+				_, err = backend.RunTurnWithTools(t.Context(), req, tools, func(context.Context, runner.AgentToolCall) (runner.AgentToolResult, error) {
+					return runner.AgentToolResult{}, nil
+				}, nil)
+			} else {
+				_, err = backend.RunTurn(t.Context(), req, nil)
+			}
+			if !errors.Is(err, ErrNilCommand) {
+				t.Fatalf("err = %v, want %v", err, ErrNilCommand)
+			}
+
+			if got := slices.Contains(gotArgs, "--safe-mode"); got != tt.wantSafeMode {
+				t.Fatalf("--safe-mode present=%v, want %v (args=%v)", got, tt.wantSafeMode, gotArgs)
+			}
+			for _, flag := range []string{"--strict-mcp-config", "--disable-slash-commands", "--no-chrome"} {
+				if !slices.Contains(gotArgs, flag) {
+					t.Fatalf("missing %s in args=%v", flag, gotArgs)
+				}
+			}
+
+			settingSourcesCount := 0
+			for i := 0; i < len(gotArgs); i++ {
+				if gotArgs[i] == "--setting-sources" {
+					settingSourcesCount++
+					if i+1 >= len(gotArgs) || gotArgs[i+1] != "" {
+						t.Fatalf("--setting-sources must be empty, args=%v", gotArgs)
+					}
+				}
+			}
+			if settingSourcesCount != tt.wantSettingSources {
+				t.Fatalf("--setting-sources count=%d, want %d (args=%v)", settingSourcesCount, tt.wantSettingSources, gotArgs)
+			}
+
+			if tt.withTools {
+				mcpIdx := slices.Index(gotArgs, "--mcp-config")
+				if mcpIdx < 0 || mcpIdx+1 >= len(gotArgs) || gotArgs[mcpIdx+1] == "" {
+					t.Fatalf("missing --mcp-config path in args=%v", gotArgs)
+				}
+				allowedIdx := slices.Index(gotArgs, "--allowedTools")
+				if allowedIdx < 0 || !slices.Contains(gotArgs[allowedIdx+1:], "mcp__detent__detent_read_source") {
+					t.Fatalf("missing mcp__detent__detent_read_source in --allowedTools, args=%v", gotArgs)
 				}
 			}
 		})
