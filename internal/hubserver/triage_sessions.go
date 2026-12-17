@@ -2,6 +2,7 @@ package hubserver
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,8 +27,18 @@ import (
 )
 
 type TriageSessionResponse struct {
-	Session corestore.TriageSession `json:"session"`
-	Items   []TriageSessionItemView `json:"items"`
+	Session    corestore.TriageSession `json:"session"`
+	Items      []TriageSessionItemView `json:"items"`
+	HasMore    bool                    `json:"has_more,omitempty"`
+	NextCursor string                  `json:"next_cursor,omitempty"`
+}
+
+type TriageSessionReadOptions struct {
+	BucketKey        string
+	Cursor           string
+	Limit            int
+	CompactIssues    bool
+	MaxResponseBytes int
 }
 
 type TriageSessionListResponse struct {
@@ -90,9 +101,9 @@ type TriageUpsertItemsRequest struct {
 }
 
 type TriageUpsertItemsResponse struct {
-	Session       corestore.TriageSession `json:"session"`
-	UpsertedCount int                     `json:"upserted_count"`
-	Items         []TriageSessionItemView `json:"items"`
+	Session        corestore.TriageSession `json:"session"`
+	UpsertedCount  int                     `json:"upserted_count"`
+	SkippedItemIDs []string                `json:"skipped_item_ids,omitempty"`
 }
 
 type TriageStageEditRequest struct {
@@ -386,12 +397,29 @@ func (s *Service) listTriageSessionsCommand(ctx context.Context, scope hubscope.
 }
 
 func (s *Service) getTriageSessionCommand(ctx context.Context, scope hubscope.NativeScope, sessionID string) (TriageSessionResponse, error) {
+	return s.getTriageSessionPageCommand(ctx, scope, sessionID, TriageSessionReadOptions{})
+}
+
+func (s *Service) getTriageSessionPageCommand(ctx context.Context, scope hubscope.NativeScope, sessionID string, opts TriageSessionReadOptions) (TriageSessionResponse, error) {
 	if s.config.TenantRepository == nil {
 		return TriageSessionResponse{}, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
 		return TriageSessionResponse{}, hubapi.NativePublicInvalid("session_id is required")
+	}
+	bucketKey := strings.TrimSpace(opts.BucketKey)
+	var after *corestore.TriageSessionItemCursor
+	if strings.TrimSpace(opts.Cursor) != "" {
+		decoded, err := decodeTriageItemCursor(opts.Cursor)
+		if err != nil {
+			return TriageSessionResponse{}, err
+		}
+		after = &decoded
+	}
+	pageLimit := opts.Limit
+	if pageLimit > corestore.TriageSessionMaxItems {
+		pageLimit = corestore.TriageSessionMaxItems
 	}
 	type itemRecordPair struct {
 		row     corestore.WorkItem
@@ -400,6 +428,7 @@ func (s *Service) getTriageSessionCommand(ctx context.Context, scope hubscope.Na
 	var session corestore.TriageSession
 	var rawItems []corestore.TriageSessionItem
 	var pairs []itemRecordPair
+	var hasMore bool
 	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		if err := s.authorizeTriageScope(ctx, r, scope); err != nil {
 			return err
@@ -413,9 +442,25 @@ func (s *Service) getTriageSessionCommand(ctx context.Context, scope hubscope.Na
 		if err != nil {
 			return err
 		}
-		rawItems, err = tr.ListTriageSessionItems(ctx, scope.Project, sessionID, corestore.TriageSessionMaxItems)
+		if pageLimit > 0 || bucketKey != "" || after != nil {
+			queryLimit := corestore.TriageSessionMaxItems
+			if pageLimit > 0 {
+				queryLimit = pageLimit + 1
+			}
+			rawItems, err = tr.ListTriageSessionItemsPage(ctx, scope.Project, sessionID, corestore.TriageSessionItemPageFilter{
+				BucketKey: bucketKey,
+				After:     after,
+				Limit:     queryLimit,
+			})
+		} else {
+			rawItems, err = tr.ListTriageSessionItems(ctx, scope.Project, sessionID, corestore.TriageSessionMaxItems)
+		}
 		if err != nil {
 			return err
+		}
+		if pageLimit > 0 && len(rawItems) > pageLimit {
+			hasMore = true
+			rawItems = rawItems[:pageLimit]
 		}
 		if len(rawItems) == 0 {
 			return nil
@@ -449,28 +494,15 @@ func (s *Service) getTriageSessionCommand(ctx context.Context, scope hubscope.Na
 		if hydErr != nil {
 			continue
 		}
-		issueMap[pair.row.NativeID] = triageIssueSummaryFromNative(issue)
+		summary := triageIssueSummaryFromNative(issue)
+		if opts.CompactIssues {
+			summary.Body = ""
+		}
+		issueMap[pair.row.NativeID] = summary
 	}
 
 	items := make([]TriageSessionItemView, 0, len(rawItems))
 	for _, item := range rawItems {
-		session.TotalItems++
-		if item.AppliedAt != nil {
-			session.AppliedItems++
-		} else if leftBacklog[item.WorkItemID] {
-			session.MovedItems++
-		} else {
-			session.PendingItems++
-			if item.StagedAction != corestore.TriageActionNone {
-				session.DecidedItems++
-			}
-			if item.DecisionOrigin == corestore.TriageOriginUserEdited {
-				session.EditedItems++
-			}
-			if item.LastErrorCode != "" {
-				session.FailedItems++
-			}
-		}
 		view := TriageSessionItemView{TriageSessionItem: item, LeftBacklog: item.AppliedAt == nil && leftBacklog[item.WorkItemID]}
 		if summary, ok := issueMap[item.WorkItemID]; ok {
 			copySummary := summary
@@ -478,7 +510,80 @@ func (s *Service) getTriageSessionCommand(ctx context.Context, scope hubscope.Na
 		}
 		items = append(items, view)
 	}
-	return TriageSessionResponse{Session: session, Items: items}, nil
+
+	if opts.MaxResponseBytes > 0 && len(items) > 0 {
+		items, hasMore = fitTriageSessionItemsToBudget(session, items, hasMore, opts.MaxResponseBytes)
+	}
+
+	var nextCursor string
+	if hasMore && len(items) > 0 {
+		var err error
+		nextCursor, err = encodeTriageItemCursor(items[len(items)-1].TriageSessionItem)
+		if err != nil {
+			return TriageSessionResponse{}, err
+		}
+	}
+	return TriageSessionResponse{
+		Session:    session,
+		Items:      items,
+		HasMore:    hasMore,
+		NextCursor: nextCursor,
+	}, nil
+}
+
+func fitTriageSessionItemsToBudget(session corestore.TriageSession, items []TriageSessionItemView, hasMore bool, maxBytes int) ([]TriageSessionItemView, bool) {
+	envelopeRaw, err := json.Marshal(TriageSessionResponse{
+		Session:    session,
+		Items:      []TriageSessionItemView{},
+		HasMore:    true,
+		NextCursor: strings.Repeat("x", 256),
+	})
+	if err != nil {
+		return items, hasMore
+	}
+	used := len(envelopeRaw)
+	bounded := make([]TriageSessionItemView, 0, len(items))
+	for _, item := range items {
+		raw, marshalErr := json.Marshal(item)
+		if marshalErr != nil {
+			continue
+		}
+		if len(bounded) > 0 && used+len(raw)+1 > maxBytes {
+			return bounded, true
+		}
+		used += len(raw) + 1
+		bounded = append(bounded, item)
+	}
+	return bounded, hasMore
+}
+
+func encodeTriageItemCursor(item corestore.TriageSessionItem) (string, error) {
+	raw, err := json.Marshal(corestore.TriageSessionItemCursor{
+		BucketOrder: item.BucketOrder,
+		BucketKey:   item.BucketKey,
+		ItemOrder:   item.ItemOrder,
+		WorkItemID:  item.WorkItemID,
+	})
+	if err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+func decodeTriageItemCursor(cursor string) (corestore.TriageSessionItemCursor, error) {
+	cursor = strings.TrimSpace(cursor)
+	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return corestore.TriageSessionItemCursor{}, hubapi.NativePublicInvalid("cursor is invalid")
+	}
+	var decoded corestore.TriageSessionItemCursor
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return corestore.TriageSessionItemCursor{}, hubapi.NativePublicInvalid("cursor is invalid")
+	}
+	if strings.TrimSpace(decoded.BucketKey) == "" || strings.TrimSpace(string(decoded.WorkItemID)) == "" {
+		return corestore.TriageSessionItemCursor{}, hubapi.NativePublicInvalid("cursor is invalid")
+	}
+	return decoded, nil
 }
 
 func triageIssueSummaryFromNative(issue tracker.NativeIssue) TriageIssueSummary {
@@ -630,14 +735,24 @@ func (s *Service) upsertTriageItemsCommand(ctx context.Context, scope hubscope.N
 		return TriageUpsertItemsResponse{}, err
 	}
 
-	sessionView, err := s.getTriageSessionCommand(ctx, scope, sessionID)
-	if err != nil {
+	var session corestore.TriageSession
+	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		tr, ok := r.(corestore.TriageSessionReader)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
+		}
+		var readErr error
+		session, readErr = tr.GetTriageSession(ctx, scope.Project, sessionID)
+		return readErr
+	}); err != nil {
+		if errors.Is(err, corestore.ErrNotFound) {
+			return TriageUpsertItemsResponse{}, hubapi.NativeNotFound()
+		}
 		return TriageUpsertItemsResponse{}, err
 	}
 	resp := TriageUpsertItemsResponse{
-		Session:       sessionView.Session,
+		Session:       session,
 		UpsertedCount: len(resolvedItems),
-		Items:         sessionView.Items,
 	}
 	if err := s.storeTriageReceipt(ctx, scope, op, req.RequestID, hash, resp); err != nil {
 		return TriageUpsertItemsResponse{}, err
