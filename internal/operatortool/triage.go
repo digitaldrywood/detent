@@ -13,8 +13,9 @@ const (
 	GetTriageSession    = "get_triage_session"
 	ListTriageSessions  = "list_triage_sessions"
 
-	MaxTriageUpsertItems = 50
-	MaxTriageListLimit   = 50
+	MaxTriageUpsertItems    = 50
+	MaxTriageListLimit      = 50
+	MaxTriageItemsPageLimit = 50
 )
 
 type CreateTriageSessionArguments struct {
@@ -48,6 +49,9 @@ type UpsertTriageItemTarget struct {
 type GetTriageSessionArguments struct {
 	ProjectID string `json:"project_id"`
 	SessionID string `json:"session_id"`
+	BucketKey string `json:"bucket_key,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
+	Cursor    string `json:"cursor,omitempty"`
 }
 
 type ListTriageSessionsArguments struct {
@@ -101,7 +105,7 @@ func upsertTriageItemsDefinition() Definition {
 	properties := `"session_id":{"type":"string","minLength":1,"maxLength":128},"items":{"type":"array","minItems":1,"maxItems":` + strconv.Itoa(MaxTriageUpsertItems) + `,"items":{"type":"object","required":["work_item_id","bucket_key","bucket_label"],"properties":{` + itemProperties + `},"additionalProperties":false}}`
 	return commandDefinition(
 		UpsertTriageItems,
-		"Upsert a bounded batch of up to 50 items into a Backlog Triage Session. Pre-stages staged_action to ai_recommendation with decision_origin=ai_proposed unless the user has already edited the item. Transitions a waiting session to active. Idempotent by request_id. Hidden from Reporters.",
+		"Upsert a bounded batch of up to 50 items into a Backlog Triage Session. Pre-stages staged_action to ai_recommendation with decision_origin=ai_proposed unless the user has already edited the item. Transitions a waiting session to active. Returns a compact summary (session status/counts, upserted_count, and any skipped_item_ids) rather than the full item list; use get_triage_session to paginate stored items. Idempotent by request_id. Hidden from Reporters.",
 		properties,
 		`"session_id","items"`,
 		true,
@@ -111,8 +115,8 @@ func upsertTriageItemsDefinition() Definition {
 func getTriageSessionDefinition() Definition {
 	return Definition{
 		Name:        GetTriageSession,
-		Description: "Read a Backlog Triage Session and its ordered items for a project. Hidden from Reporters.",
-		InputSchema: json.RawMessage(`{"type":"object","required":["project_id","session_id"],"properties":{"project_id":{"type":"string","minLength":1,"maxLength":256},"session_id":{"type":"string","minLength":1,"maxLength":128}},"additionalProperties":false}`),
+		Description: "Read a Backlog Triage Session and a bounded page of its ordered items for a project. Returns session counts, compact item metadata (omitting full issue bodies; use work_item for full body text), and next_cursor/has_more when more items remain. Filter with bucket_key and paginate with cursor and limit (default and max " + strconv.Itoa(MaxTriageItemsPageLimit) + "). Hidden from Reporters.",
+		InputSchema: json.RawMessage(`{"type":"object","required":["project_id","session_id"],"properties":{"project_id":{"type":"string","minLength":1,"maxLength":256},"session_id":{"type":"string","minLength":1,"maxLength":128},"bucket_key":{"type":"string","minLength":1,"maxLength":128},"limit":{"type":"integer","minimum":1,"maximum":` + strconv.Itoa(MaxTriageItemsPageLimit) + `},"cursor":{"type":"string","minLength":1,"maxLength":1024}},"additionalProperties":false}`),
 		Annotations: Annotations{ReadOnly: true, Idempotent: true},
 		Meta:        toolset(GetTriageSession),
 	}
@@ -215,13 +219,26 @@ func DecodeGetTriageSession(raw json.RawMessage) (GetTriageSessionArguments, err
 	if err := DecodeArguments(raw, &request); err != nil {
 		return request, err
 	}
+	rawBucketKey := request.BucketKey
+	rawCursor := request.Cursor
 	request.ProjectID = strings.TrimSpace(request.ProjectID)
 	request.SessionID = strings.TrimSpace(request.SessionID)
+	request.BucketKey = strings.TrimSpace(request.BucketKey)
+	request.Cursor = strings.TrimSpace(request.Cursor)
 	if request.ProjectID == "" {
 		return request, invalidArgument("project_id", "must not be blank")
 	}
 	if request.SessionID == "" {
 		return request, invalidArgument("session_id", "must not be blank")
+	}
+	if rawBucketKey != "" && request.BucketKey == "" {
+		return request, invalidArgument("bucket_key", "must not be blank")
+	}
+	if rawCursor != "" && request.Cursor == "" {
+		return request, invalidArgument("cursor", "must not be blank")
+	}
+	if request.Limit == 0 {
+		request.Limit = MaxTriageItemsPageLimit
 	}
 	return request, nil
 }

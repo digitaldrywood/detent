@@ -76,10 +76,24 @@ type TriageSessionItem struct {
 	UpdatedAt             time.Time                `json:"updated_at"`
 }
 
+type TriageSessionItemCursor struct {
+	BucketOrder int                      `json:"bucket_order"`
+	BucketKey   string                   `json:"bucket_key"`
+	ItemOrder   int                      `json:"item_order"`
+	WorkItemID  tracker.NativeWorkItemID `json:"work_item_id"`
+}
+
+type TriageSessionItemPageFilter struct {
+	BucketKey string
+	After     *TriageSessionItemCursor
+	Limit     int
+}
+
 type TriageSessionReader interface {
 	GetTriageSession(ctx context.Context, project tracker.ProjectID, sessionID string) (TriageSession, error)
 	ListTriageSessions(ctx context.Context, project tracker.ProjectID, status string, limit int) ([]TriageSession, error)
 	ListTriageSessionItems(ctx context.Context, project tracker.ProjectID, sessionID string, limit int) ([]TriageSessionItem, error)
+	ListTriageSessionItemsPage(ctx context.Context, project tracker.ProjectID, sessionID string, filter TriageSessionItemPageFilter) ([]TriageSessionItem, error)
 	CountTriageSessionItems(ctx context.Context, project tracker.ProjectID, sessionID string) (int, error)
 	ListBacklogWorkItemIDsForTriage(ctx context.Context, project tracker.ProjectID, onlyHighPriority bool, sortMode string, limit int) ([]tracker.NativeWorkItemID, error)
 }

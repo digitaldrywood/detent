@@ -135,19 +135,44 @@ func (q *Queries) CreateTriageSession(ctx context.Context, arg CreateTriageSessi
 
 const getTriageSession = `-- name: GetTriageSession :one
 SELECT
-    organization_id,
-    project_id,
-    id,
-    title,
-    source_kind,
-    status,
-    created_by_principal_id,
-    created_at,
-    updated_at
-FROM triage_sessions
-WHERE organization_id = $1
-  AND project_id = $2
-  AND id = $3
+    s.organization_id,
+    s.project_id,
+    s.id,
+    s.title,
+    s.source_kind,
+    s.status,
+    s.created_by_principal_id,
+    s.created_at,
+    s.updated_at,
+    COUNT(i.work_item_id)::int AS total_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog')::int AS pending_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NOT NULL)::int AS applied_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog' AND i.staged_action <> 'none')::int AS decided_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog' AND i.decision_origin = 'user_edited')::int AS edited_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog' AND i.last_error_code <> '')::int AS failed_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND issue.workflow_state_name <> 'Backlog')::int AS moved_items
+FROM triage_sessions s
+LEFT JOIN triage_session_items i
+    ON i.organization_id = s.organization_id
+   AND i.project_id = s.project_id
+   AND i.session_id = s.id
+LEFT JOIN issues issue
+    ON issue.organization_id = i.organization_id
+   AND issue.project_id = i.project_id
+   AND issue.native_id = i.work_item_id
+WHERE s.organization_id = $1
+  AND s.project_id = $2
+  AND s.id = $3
+GROUP BY
+    s.organization_id,
+    s.project_id,
+    s.id,
+    s.title,
+    s.source_kind,
+    s.status,
+    s.created_by_principal_id,
+    s.created_at,
+    s.updated_at
 `
 
 type GetTriageSessionParams struct {
@@ -156,9 +181,28 @@ type GetTriageSessionParams struct {
 	ID             string
 }
 
-func (q *Queries) GetTriageSession(ctx context.Context, arg GetTriageSessionParams) (TriageSession, error) {
+type GetTriageSessionRow struct {
+	OrganizationID       tracker.OrganizationID
+	ProjectID            tracker.ProjectID
+	ID                   string
+	Title                string
+	SourceKind           string
+	Status               string
+	CreatedByPrincipalID string
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
+	TotalItems           int32
+	PendingItems         int32
+	AppliedItems         int32
+	DecidedItems         int32
+	EditedItems          int32
+	FailedItems          int32
+	MovedItems           int32
+}
+
+func (q *Queries) GetTriageSession(ctx context.Context, arg GetTriageSessionParams) (GetTriageSessionRow, error) {
 	row := q.db.QueryRow(ctx, getTriageSession, arg.OrganizationID, arg.ProjectID, arg.ID)
-	var i TriageSession
+	var i GetTriageSessionRow
 	err := row.Scan(
 		&i.OrganizationID,
 		&i.ProjectID,
@@ -169,6 +213,13 @@ func (q *Queries) GetTriageSession(ctx context.Context, arg GetTriageSessionPara
 		&i.CreatedByPrincipalID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.TotalItems,
+		&i.PendingItems,
+		&i.AppliedItems,
+		&i.DecidedItems,
+		&i.EditedItems,
+		&i.FailedItems,
+		&i.MovedItems,
 	)
 	return i, err
 }
@@ -268,6 +319,113 @@ func (q *Queries) ListTriageSessionItems(ctx context.Context, arg ListTriageSess
 		arg.ProjectID,
 		arg.SessionID,
 		arg.Limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []TriageSessionItem{}
+	for rows.Next() {
+		var i TriageSessionItem
+		if err := rows.Scan(
+			&i.OrganizationID,
+			&i.ProjectID,
+			&i.SessionID,
+			&i.WorkItemID,
+			&i.BucketKey,
+			&i.BucketLabel,
+			&i.BucketOrder,
+			&i.ItemOrder,
+			&i.AiSummary,
+			&i.AiRecommendation,
+			&i.AiRationale,
+			&i.AiTargetProjectID,
+			&i.StagedAction,
+			&i.StagedTargetProjectID,
+			&i.StagedPriority,
+			&i.StagedNote,
+			&i.DecisionOrigin,
+			&i.AppliedAt,
+			&i.LastErrorCode,
+			&i.LastErrorMessage,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTriageSessionItemsPage = `-- name: ListTriageSessionItemsPage :many
+SELECT
+    organization_id,
+    project_id,
+    session_id,
+    work_item_id,
+    bucket_key,
+    bucket_label,
+    bucket_order,
+    item_order,
+    ai_summary,
+    ai_recommendation,
+    ai_rationale,
+    ai_target_project_id,
+    staged_action,
+    staged_target_project_id,
+    staged_priority,
+    staged_note,
+    decision_origin,
+    applied_at,
+    last_error_code,
+    last_error_message,
+    updated_at
+FROM triage_session_items
+WHERE organization_id = $1
+  AND project_id = $2
+  AND session_id = $3
+  AND ($5::text IS NULL OR bucket_key = $5::text)
+  AND (
+      NOT $6::boolean
+      OR (bucket_order, bucket_key, item_order, work_item_id) > (
+          $7::integer,
+          $8::text,
+          $9::integer,
+          $10::text
+      )
+  )
+ORDER BY bucket_order ASC, bucket_key ASC, item_order ASC, work_item_id ASC
+LIMIT $4
+`
+
+type ListTriageSessionItemsPageParams struct {
+	OrganizationID    tracker.OrganizationID
+	ProjectID         tracker.ProjectID
+	SessionID         string
+	Limit             int32
+	BucketKey         *string
+	HasCursor         bool
+	CursorBucketOrder int32
+	CursorBucketKey   string
+	CursorItemOrder   int32
+	CursorWorkItemID  string
+}
+
+func (q *Queries) ListTriageSessionItemsPage(ctx context.Context, arg ListTriageSessionItemsPageParams) ([]TriageSessionItem, error) {
+	rows, err := q.db.Query(ctx, listTriageSessionItemsPage,
+		arg.OrganizationID,
+		arg.ProjectID,
+		arg.SessionID,
+		arg.Limit,
+		arg.BucketKey,
+		arg.HasCursor,
+		arg.CursorBucketOrder,
+		arg.CursorBucketKey,
+		arg.CursorItemOrder,
+		arg.CursorWorkItemID,
 	)
 	if err != nil {
 		return nil, err
