@@ -181,6 +181,7 @@ describe("TriageLauncherDialog", () => {
     expect(prompt).toContain("ts_9");
     expect(prompt).toContain("work_bulk_export");
     expect(prompt).toContain("upsert_triage_items");
+    expect(prompt).toContain("omit `organization_id` on an org-scoped `/organizations/.../mcp` connection");
   });
 
   it("hides Backlog Triage entry completely from Reporters", () => {
