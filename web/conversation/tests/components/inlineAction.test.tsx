@@ -334,7 +334,7 @@ it.each([
       if (trigger === "button") {
         fireEvent.click(within(card1).getByRole("button", { name: "Check status" }));
       } else {
-        window.dispatchEvent(new Event("online"));
+        fireEvent(window, new Event("online"));
       }
       await within(card1).findByText("Change completed.");
       expect(within(card1).queryByRole("alert")).toBeNull();
@@ -712,7 +712,7 @@ it.each([
   if (trigger === "button") {
     fireEvent.click(within(card1).getByRole("button", { name: "Check status" }));
   } else {
-    window.dispatchEvent(new Event("online"));
+    fireEvent(window, new Event("online"));
   }
 
   if (hubCommitted) {
