@@ -12,6 +12,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/failureattribution"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -641,5 +642,308 @@ func TestLazyBaseAttributionSkipsFirstOccurrenceGateFailure(t *testing.T) {
 				t.Fatalf("RunBaseCommand calls = %d, want %d", got, tc.wantBaseCalls)
 			}
 		})
+	}
+}
+
+type projectGateRetryExecution struct {
+	*gateOrderExecution
+	prepareIterations int
+	prepareErr        error
+	onPrepare         func(int)
+}
+
+func (e *projectGateRetryExecution) SourceReview(context.Context) (NativeChange, error) {
+	change := e.NativeChange()
+	if change == nil {
+		return NativeChange{}, nil
+	}
+	return *change, nil
+}
+
+func (e *projectGateRetryExecution) PrepareSourceIteration(_ context.Context, _ tracker.NativeChangeReference) error {
+	e.prepareIterations++
+	if e.onPrepare != nil {
+		e.onPrepare(e.prepareIterations)
+	}
+	if e.prepareErr != nil {
+		return e.prepareErr
+	}
+	e.eventsMu.Lock()
+	e.auditResult = nil
+	e.reviewResult = nil
+	e.validatorResult = nil
+	e.validation = nil
+	e.eventsMu.Unlock()
+	return nil
+}
+
+type projectGateSequenceWorkspace struct {
+	postImplActivityWorkspace
+	results []gate.CommandResult
+	onCall  func(int)
+}
+
+func (w *projectGateSequenceWorkspace) RunReviewCommand(ctx context.Context, _ workspace.Info, issue workspace.Issue, command string) (gate.CommandResult, error) {
+	w.validationCalls++
+	call := w.validationCalls
+	if w.onValidation != nil {
+		w.onValidation()
+	}
+	if w.onCall != nil {
+		w.onCall(call)
+	}
+	idx := call - 1
+	if idx >= len(w.results) {
+		idx = len(w.results) - 1
+	}
+	res := w.results[idx]
+	if res.Command == "" {
+		res.Command = command
+	}
+	if res.HeadSHA == "" {
+		res.HeadSHA = issue.PullRequestHeadSHA
+	}
+	if res.TreeSHA == "" {
+		res.TreeSHA = strings.Repeat("a", 40)
+	}
+	return res, ctx.Err()
+}
+
+func TestPostApprovalProjectGateInSessionRetry(t *testing.T) {
+	t.Parallel()
+	const headSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	tests := []struct {
+		name              string
+		results           []gate.CommandResult
+		prepareErr        error
+		cancelOnGateCall  int
+		wantErr           bool
+		wantErrIs         error
+		wantValidationErr bool
+		wantImplTurns     int
+		wantGateCalls     int
+		wantPreparations  int
+		wantPromptSubstrs []string
+	}{
+		{
+			name: "round 1 gate fails with exit 2 and round 2 passes in session",
+			results: []gate.CommandResult{
+				{ExitCode: 2, Output: "internal/foo/bar.go:42: unused variable x\nFAIL\tinternal/foo"},
+				{ExitCode: 0, Output: "ok"},
+			},
+			wantImplTurns:    2,
+			wantGateCalls:    2,
+			wantPreparations: 1,
+			wantPromptSubstrs: []string{
+				"Command: make pr-gate",
+				"Exit code: 2",
+				"unused variable x",
+			},
+		},
+		{
+			name: "instance failure attribution does not retry in session",
+			results: []gate.CommandResult{
+				{ExitCode: gate.TemporaryFailureExitCode, Output: "temporary infrastructure failure"},
+			},
+			wantErr:           true,
+			wantValidationErr: true,
+			wantImplTurns:     1,
+			wantGateCalls:     1,
+			wantPreparations:  0,
+		},
+		{
+			name: "lease loss during PrepareSourceIteration terminates cleanly",
+			results: []gate.CommandResult{
+				{ExitCode: 2, Output: "FAIL TestLeaseLoss"},
+			},
+			prepareErr:        ErrExecutionAuthorityUnavailable,
+			wantErr:           true,
+			wantErrIs:         ErrExecutionAuthorityUnavailable,
+			wantValidationErr: true,
+			wantImplTurns:     1,
+			wantGateCalls:     1,
+			wantPreparations:  1,
+		},
+		{
+			name: "repeated gate failure terminates cleanly on context cancellation",
+			results: []gate.CommandResult{
+				{ExitCode: 2, Output: "FAIL TestPersistentRound1"},
+				{ExitCode: 2, Output: "FAIL TestPersistentRound2"},
+			},
+			cancelOnGateCall:  2,
+			wantErr:           true,
+			wantErrIs:         context.Canceled,
+			wantValidationErr: false,
+			wantImplTurns:     2,
+			wantGateCalls:     2,
+			wantPreparations:  1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			var events []string
+			exec := &projectGateRetryExecution{
+				gateOrderExecution: &gateOrderExecution{
+					postImplActivityExecution: &postImplActivityExecution{headSHA: headSHA},
+					events:                    &events,
+				},
+				prepareErr: tc.prepareErr,
+			}
+			ws := &projectGateSequenceWorkspace{
+				postImplActivityWorkspace: postImplActivityWorkspace{
+					completedExecutionWorkspace: completedExecutionWorkspace{
+						retainedExecutionWorkspace: retainedExecutionWorkspace{
+							fakeWorkspaceBackend: &fakeWorkspaceBackend{
+								info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+								recoveryStates: []workspace.RecoveryState{
+									{HeadSHA: headSHA, WorkspaceFingerprint: "finalized-digest"},
+								},
+							},
+						},
+						onValidation: func() {
+							exec.recordEvent("gate_run")
+						},
+					},
+				},
+				results: tc.results,
+				onCall: func(call int) {
+					if tc.cancelOnGateCall > 0 && call == tc.cancelOnGateCall {
+						cancel()
+					}
+					if call > 5 {
+						t.Errorf("unexpected unbounded gate retry loop (call %d)", call)
+						cancel()
+					}
+				},
+			}
+
+			t0 := time.Date(2026, 12, 17, 1, 0, 0, 0, time.UTC)
+			var implReqs []AgentTurnRequest
+			var implMu sync.Mutex
+			backend := &postImplActivityBackend{
+				onTurnCtx: func(_ context.Context, req AgentTurnRequest, turn int, emit func(AgentUpdate) error) error {
+					if err := emit(AgentUpdate{Type: AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 5000 + turn, GroupID: 5000 + turn, StartedAt: t0}}); err != nil {
+						return err
+					}
+					implMu.Lock()
+					implReqs = append(implReqs, req)
+					implMu.Unlock()
+					if err := emit(AgentUpdate{Type: AgentUpdateTurnStarted, ThreadID: "thread-gate", TurnID: "turn-gate", ProviderSessionID: "sess-gate"}); err != nil {
+						return err
+					}
+					if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: "Implementation complete.\n```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"}); err != nil {
+						return err
+					}
+					return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, ThreadID: "thread-gate", TurnID: "turn-gate", ProviderSessionID: "sess-gate", Status: "completed"})
+				},
+			}
+
+			r, err := NewRunner(Dependencies{
+				ProcessSource:     emptyProcessSource,
+				Now:               func() time.Time { return t0 },
+				SecurityAuditRoot: t.TempDir(),
+				Store:             &fakeSessionStore{sessionID: 1},
+				Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{
+					Kind:            gate.KindCommand,
+					Run:             "make pr-gate",
+					AutomatedReview: gate.AutomatedReviewOff,
+					Validator:       gate.ValidatorConfig{Enabled: false},
+				}}},
+				Workspace:    ws,
+				AgentBackend: backend,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_, runErr := r.Run(ctx, RunRequest{
+				Execution:            exec,
+				Issue:                connector.Issue{ID: "native", Identifier: "native#1"},
+				Mode:                 RunModeImplement,
+				WorkAttemptID:        1,
+				Generation:           1,
+				DeferExecutionFinish: true,
+			})
+			if (runErr != nil) != tc.wantErr {
+				t.Fatalf("Run() error = %v, wantErr = %t", runErr, tc.wantErr)
+			}
+			if tc.wantErrIs != nil && !errors.Is(runErr, tc.wantErrIs) {
+				t.Fatalf("Run() error = %v, want errors.Is(_, %v)", runErr, tc.wantErrIs)
+			}
+			if tc.wantValidationErr {
+				var valErr *workspace.ValidationError
+				if !errors.As(runErr, &valErr) {
+					t.Fatalf("Run() error = %v, want ValidationError", runErr)
+				}
+			}
+			if got := len(implReqs); got != tc.wantImplTurns {
+				t.Fatalf("implementation turns = %d, want %d", got, tc.wantImplTurns)
+			}
+			if ws.validationCalls != tc.wantGateCalls {
+				t.Fatalf("gate calls = %d, want %d", ws.validationCalls, tc.wantGateCalls)
+			}
+			if exec.prepareIterations != tc.wantPreparations {
+				t.Fatalf("PrepareSourceIteration calls = %d, want %d", exec.prepareIterations, tc.wantPreparations)
+			}
+			if len(tc.wantPromptSubstrs) > 0 {
+				if len(implReqs) < 2 {
+					t.Fatalf("expected at least 2 implementation turns, got %d", len(implReqs))
+				}
+				retryReq := implReqs[1]
+				for _, want := range tc.wantPromptSubstrs {
+					if !strings.Contains(retryReq.Prompt, want) {
+						t.Errorf("retry prompt missing %q:\n%s", want, retryReq.Prompt)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestProjectGateReworkPromptBoundsAndRedactsOutput(t *testing.T) {
+	t.Parallel()
+	oversized := strings.Repeat("x", tracker.NativeFinalizationTextLimit*2) + "\nAuthorization: Bearer secret-token-value\nFAIL TestTail"
+	prompt := projectGateReworkPrompt(&workspace.ValidationError{
+		Stage: workspace.ValidationStageSourceFinalization,
+		Result: gate.CommandResult{
+			Command:  "make pr-gate",
+			ExitCode: 2,
+			Output:   oversized,
+		},
+		Output: oversized,
+		Err:    errors.New("exit status 2"),
+	})
+	if strings.Contains(prompt, "secret-token-value") {
+		t.Fatalf("prompt leaked secret token:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "Command: make pr-gate") || !strings.Contains(prompt, "Exit code: 2") {
+		t.Fatalf("prompt missing command or exit code:\n%s", prompt)
+	}
+	if len(prompt) > tracker.NativeFinalizationTextLimit+1024 {
+		t.Fatalf("prompt length = %d, expected bounded output", len(prompt))
+	}
+}
+
+func TestRetryableProjectGateFailureRejectsIndependentBaseFailure(t *testing.T) {
+	t.Parallel()
+	valErr := &workspace.ValidationError{
+		Stage: workspace.ValidationStageSourceFinalization,
+		Result: gate.CommandResult{
+			Command:     "make pr-gate",
+			ExitCode:    2,
+			Attribution: failureattribution.Independent,
+			Output:      "FAIL TestPreexistingOnBase",
+		},
+		Output: "FAIL TestPreexistingOnBase",
+		Err:    errors.New("exit status 2"),
+	}
+	if _, ok := retryableProjectGateFailure(failedStep("validation", valErr)); ok {
+		t.Fatal("retryableProjectGateFailure() = true for confirmed independent base failure, want false")
 	}
 }
