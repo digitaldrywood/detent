@@ -4296,13 +4296,8 @@ func retryableProjectGateFailure(err error) (*workspace.ValidationError, bool) {
 		errors.Is(err, context.DeadlineExceeded) {
 		return nil, false
 	}
-	inner := err
-	var stepErr *stepError
-	if errors.As(inner, &stepErr) && stepErr == inner {
-		inner = stepErr.err
-	}
-	validationErr, ok := inner.(*workspace.ValidationError)
-	if !ok || validationErr == nil {
+	var validationErr *workspace.ValidationError
+	if !errors.As(err, &validationErr) || validationErr == nil {
 		return nil, false
 	}
 	if validationErr.Stage != workspace.ValidationStageSourceFinalization || validationErr.Result.ExitCode == 0 {
