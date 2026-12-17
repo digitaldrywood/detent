@@ -1209,6 +1209,32 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 			t.Fatalf("session after first chunk = %+v, want active with 25 applied and 55 pending", firstChunk.Session)
 		}
 
+		// Replaying chunk-apply-1 with the same payload returns the stored receipt without applying items 26..50.
+		replayedFirstChunk := decodeApply(t, postApplyHTTP(t, TriageApplyRequest{
+			RequestID: "chunk-apply-1",
+			BucketKey: "bulk",
+		}))
+		if replayedFirstChunk.SucceededCount != corestore.TriageApplyBatchMax || replayedFirstChunk.FailedCount != 0 || replayedFirstChunk.RemainingCount != totalItems-corestore.TriageApplyBatchMax || !replayedFirstChunk.HasMore {
+			t.Fatalf("replayed first chunk = (succeeded=%d, failed=%d, remaining=%d, has_more=%v), want (%d, 0, %d, true)", replayedFirstChunk.SucceededCount, replayedFirstChunk.FailedCount, replayedFirstChunk.RemainingCount, replayedFirstChunk.HasMore, corestore.TriageApplyBatchMax, totalItems-corestore.TriageApplyBatchMax)
+		}
+		if replayedFirstChunk.Session.Status != corestore.TriageStatusActive || replayedFirstChunk.Session.AppliedItems != 25 || replayedFirstChunk.Session.PendingItems != 55 {
+			t.Fatalf("session from replayed first chunk = %+v, want active with 25 applied and 55 pending", replayedFirstChunk.Session)
+		}
+		afterReplay, err := service.getTriageSessionCommand(t.Context(), ownerScope, sessionResp.Session.ID)
+		if err != nil {
+			t.Fatalf("get session after replay: %v", err)
+		}
+		if afterReplay.Session.AppliedItems != 25 || afterReplay.Session.PendingItems != 55 {
+			t.Fatalf("persisted session after replay = (applied=%d, pending=%d), want (25, 55)", afterReplay.Session.AppliedItems, afterReplay.Session.PendingItems)
+		}
+		conflictRec := postApplyHTTP(t, TriageApplyRequest{
+			RequestID: "chunk-apply-1",
+			BucketKey: "different-bucket",
+		})
+		if conflictRec.Code != http.StatusConflict {
+			t.Fatalf("reused request_id with different payload status = %d, want 409 (%s)", conflictRec.Code, conflictRec.Body.String())
+		}
+
 		// Second chunk (25..50) via explicit work_item_ids succeeds cleanly within the 30s HTTP deadline.
 		secondChunk := decodeApply(t, postApplyHTTP(t, TriageApplyRequest{
 			RequestID:   "chunk-apply-2",

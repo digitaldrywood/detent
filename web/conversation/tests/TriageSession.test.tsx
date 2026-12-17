@@ -16,7 +16,12 @@ import {
 import { TriageLauncherDialog } from "../src/app/work/components/TriageLauncherDialog.tsx";
 import { TriageSessionView } from "../src/app/work/components/TriageSessionView.tsx";
 
+const releaseBarriers: Array<() => void> = [];
+
 afterEach(() => {
+  while (releaseBarriers.length > 0) {
+    releaseBarriers.pop()?.();
+  }
   cleanup();
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -564,15 +569,28 @@ describe("TriageSessionView chunked apply", () => {
       items: bulkItems.map((item) => ({ ...item, applied_at: "2026-12-15T01:00:00Z" })),
     };
 
+    let tornDown = false;
     const resolvers: Array<(res: TriageApplyResponse) => void> = [];
+    const rejectors: Array<(err: Error) => void> = [];
     const receivedInputs: ApplyTriageInput[] = [];
     const applySession = vi.fn().mockImplementation(
-      (_prj: string, _sid: string, input: ApplyTriageInput) =>
-        new Promise<TriageApplyResponse>((resolve) => {
+      (_prj: string, _sid: string, input: ApplyTriageInput) => {
+        if (tornDown) {
+          return Promise.reject(new Error("test teardown"));
+        }
+        return new Promise<TriageApplyResponse>((resolve, reject) => {
           receivedInputs.push(input);
           resolvers.push(resolve);
-        }),
+          rejectors.push(reject);
+        });
+      },
     );
+    releaseBarriers.push(() => {
+      tornDown = true;
+      for (const reject of rejectors) {
+        reject(new Error("test teardown"));
+      }
+    });
     const getSession = vi.fn().mockResolvedValue(completed);
     const onApplied = vi.fn();
     const api = makeMockApi({ applySession, getSession });
