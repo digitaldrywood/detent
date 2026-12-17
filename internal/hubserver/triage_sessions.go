@@ -954,91 +954,13 @@ func (s *Service) clearTriageBucketCommand(ctx context.Context, scope hubscope.N
 	})
 }
 
-func (s *Service) loadTriageSessionForApply(ctx context.Context, scope hubscope.NativeScope, sessionID string) (TriageSessionResponse, error) {
-	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" {
-		return TriageSessionResponse{}, hubapi.NativePublicInvalid("session_id is required")
-	}
-	var session corestore.TriageSession
-	var rawItems []corestore.TriageSessionItem
-	workItems := make(map[tracker.NativeWorkItemID]corestore.WorkItem)
-	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeTriageScope(ctx, r, scope); err != nil {
-			return err
-		}
-		tr, ok := r.(corestore.TriageSessionReader)
-		if !ok {
-			return hubapi.NativeWorkItemStorageUnavailable()
-		}
-		var err error
-		session, err = tr.GetTriageSession(ctx, scope.Project, sessionID)
-		if err != nil {
-			return err
-		}
-		rawItems, err = tr.ListTriageSessionItems(ctx, scope.Project, sessionID, corestore.TriageSessionMaxItems)
-		if err != nil {
-			return err
-		}
-		for _, item := range rawItems {
-			row, rowErr := r.WorkItem(ctx, scope.Project, item.WorkItemID)
-			if rowErr != nil {
-				continue
-			}
-			workItems[item.WorkItemID] = row
-		}
-		return nil
-	}); err != nil {
-		if errors.Is(err, corestore.ErrNotFound) {
-			return TriageSessionResponse{}, hubapi.NativeNotFound()
-		}
-		return TriageSessionResponse{}, err
-	}
-
-	items := make([]TriageSessionItemView, 0, len(rawItems))
-	for _, item := range rawItems {
-		row, hasRow := workItems[item.WorkItemID]
-		isLeftBacklog := hasRow && row.WorkflowStateName != nil && *row.WorkflowStateName != "Backlog"
-		session.TotalItems++
-		if item.AppliedAt != nil {
-			session.AppliedItems++
-		} else if isLeftBacklog {
-			session.MovedItems++
-		} else {
-			session.PendingItems++
-			if item.StagedAction != corestore.TriageActionNone {
-				session.DecidedItems++
-			}
-			if item.DecisionOrigin == corestore.TriageOriginUserEdited {
-				session.EditedItems++
-			}
-			if item.LastErrorCode != "" {
-				session.FailedItems++
-			}
-		}
-		view := TriageSessionItemView{
-			TriageSessionItem: item,
-			LeftBacklog:       item.AppliedAt == nil && isLeftBacklog,
-		}
-		if hasRow {
-			state := ""
-			if row.WorkflowStateName != nil {
-				state = *row.WorkflowStateName
-			}
-			view.Issue = &TriageIssueSummary{
-				WorkItemID: row.NativeID,
-				Number:     int(row.Number),
-				State:      state,
-				Revision:   tracker.Revision(row.Revision),
-			}
-		}
-		items = append(items, view)
-	}
-	return TriageSessionResponse{Session: session, Items: items}, nil
-}
-
 func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.NativeScope, sessionID string, req TriageApplyRequest) (TriageApplyResponse, error) {
 	if s.config.TenantRepository == nil {
 		return TriageApplyResponse{}, hubapi.NativeWorkItemStorageUnavailable()
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return TriageApplyResponse{}, hubapi.NativePublicInvalid("session_id is required")
 	}
 	req.RequestID = strings.TrimSpace(req.RequestID)
 	req.BucketKey = strings.TrimSpace(req.BucketKey)
@@ -1054,46 +976,66 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 		}
 	}
 
-	view, err := s.loadTriageSessionForApply(ctx, scope, sessionID)
-	if err != nil {
+	filterIDs := make([]string, 0, len(req.WorkItemIDs))
+	for _, id := range req.WorkItemIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			filterIDs = append(filterIDs, trimmed)
+		}
+	}
+
+	var session corestore.TriageSession
+	var rawCandidates []corestore.TriageApplyCandidate
+	var totalMatching int
+	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if err := s.authorizeTriageScope(ctx, r, scope); err != nil {
+			return err
+		}
+		tr, ok := r.(corestore.TriageSessionReader)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
+		}
+		var err error
+		session, err = tr.GetTriageSession(ctx, scope.Project, sessionID)
+		if err != nil {
+			return err
+		}
+		if session.Status == corestore.TriageStatusArchived {
+			return hubapi.NativePublicInvalid("Cannot apply an archived triage session")
+		}
+		if len(req.WorkItemIDs) > 0 && len(filterIDs) == 0 {
+			return nil
+		}
+		rawCandidates, totalMatching, err = tr.ListTriageApplyCandidates(ctx, scope.Project, sessionID, corestore.TriageApplyCandidateFilter{
+			BucketKey:       req.BucketKey,
+			WorkItemIDs:     filterIDs,
+			RetryFailedOnly: req.RetryFailedOnly,
+			Limit:           corestore.TriageApplyBatchMax,
+		})
+		return err
+	}); err != nil {
+		if errors.Is(err, corestore.ErrNotFound) {
+			return TriageApplyResponse{}, hubapi.NativeNotFound()
+		}
 		return TriageApplyResponse{}, err
 	}
-	if view.Session.Status == corestore.TriageStatusArchived {
-		return TriageApplyResponse{}, hubapi.NativePublicInvalid("Cannot apply an archived triage session")
-	}
 
-	filterIDs := make(map[string]struct{}, len(req.WorkItemIDs))
-	for _, id := range req.WorkItemIDs {
-		filterIDs[strings.TrimSpace(id)] = struct{}{}
-	}
-
-	candidates := make([]TriageSessionItemView, 0, len(view.Items))
-	for _, item := range view.Items {
-		if item.AppliedAt != nil || item.LeftBacklog {
-			continue
+	candidates := make([]TriageSessionItemView, 0, len(rawCandidates))
+	for _, raw := range rawCandidates {
+		view := TriageSessionItemView{
+			TriageSessionItem: raw.Item,
 		}
-		if item.StagedAction == corestore.TriageActionNone {
-			continue
-		}
-		if req.BucketKey != "" && item.BucketKey != req.BucketKey {
-			continue
-		}
-		if len(filterIDs) > 0 {
-			if _, ok := filterIDs[string(item.WorkItemID)]; !ok {
-				continue
+		if raw.HasIssue {
+			view.Issue = &TriageIssueSummary{
+				WorkItemID: raw.Item.WorkItemID,
+				Number:     raw.IssueNumber,
+				State:      raw.IssueState,
+				Revision:   raw.IssueRevision,
 			}
 		}
-		if req.RetryFailedOnly && item.LastErrorCode == "" {
-			continue
-		}
-		candidates = append(candidates, item)
+		candidates = append(candidates, view)
 	}
 
-	remaining := 0
-	if len(candidates) > corestore.TriageApplyBatchMax {
-		remaining = len(candidates) - corestore.TriageApplyBatchMax
-		candidates = candidates[:corestore.TriageApplyBatchMax]
-	}
+	remaining := max(0, totalMatching-len(candidates))
 
 	results := make([]TriageApplyItemResult, 0, len(candidates))
 	succeeded := 0
@@ -1181,19 +1123,30 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 		succeeded++
 	}
 
-	updatedView, err := s.loadTriageSessionForApply(ctx, scope, sessionID)
-	if err != nil {
+	var updatedSession corestore.TriageSession
+	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		tr, ok := r.(corestore.TriageSessionReader)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
+		}
+		var err error
+		updatedSession, err = tr.GetTriageSessionSummary(ctx, scope.Project, sessionID)
+		return err
+	}); err != nil {
+		if errors.Is(err, corestore.ErrNotFound) {
+			return TriageApplyResponse{}, hubapi.NativeNotFound()
+		}
 		return TriageApplyResponse{}, err
 	}
-	if updatedView.Session.TotalItems > 0 && updatedView.Session.PendingItems == 0 && updatedView.Session.Status != corestore.TriageStatusCompleted {
+	if updatedSession.TotalItems > 0 && updatedSession.PendingItems == 0 && updatedSession.Status != corestore.TriageStatusCompleted {
 		if completed, compErr := s.updateTriageSessionCommand(ctx, scope, sessionID, TriageUpdateRequest{Status: corestore.TriageStatusCompleted}); compErr == nil {
-			updatedView.Session.Status = completed.Status
-			updatedView.Session.UpdatedAt = completed.UpdatedAt
+			updatedSession.Status = completed.Status
+			updatedSession.UpdatedAt = completed.UpdatedAt
 		}
 	}
 
 	return TriageApplyResponse{
-		Session:        updatedView.Session,
+		Session:        updatedSession,
 		SucceededCount: succeeded,
 		FailedCount:    failed,
 		RemainingCount: remaining,

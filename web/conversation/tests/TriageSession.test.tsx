@@ -600,24 +600,39 @@ describe("TriageSessionView chunked apply", () => {
     expect(screen.getByTestId("triage-applying-banner").textContent).toContain("0 of 78");
     expect(screen.getByTestId("triage-applying-banner").textContent).toContain("batch 1 of 4");
 
-    const expectedSizes = [TRIAGE_APPLY_BATCH_SIZE, TRIAGE_APPLY_BATCH_SIZE, TRIAGE_APPLY_BATCH_SIZE, 3];
-    for (let i = 0; i < expectedSizes.length; i++) {
+    const expectedChunks = [
+      { size: TRIAGE_APPLY_BATCH_SIZE, succeeded: 23, failed: 2, wantBanner: "25 of 78 · batch 2 of 4 · 23 applied, 2 failed" },
+      { size: TRIAGE_APPLY_BATCH_SIZE, succeeded: 24, failed: 1, wantBanner: "50 of 78 · batch 3 of 4 · 47 applied, 3 failed" },
+      { size: TRIAGE_APPLY_BATCH_SIZE, succeeded: 25, failed: 0, wantBanner: "75 of 78 · batch 4 of 4 · 72 applied, 3 failed" },
+      { size: 3, succeeded: 2, failed: 1, wantBanner: "" },
+    ];
+    for (let i = 0; i < expectedChunks.length; i++) {
       await waitFor(() => expect(resolvers.length).toBe(i + 1));
-      const chunkCount = expectedSizes[i]!;
+      const { size: chunkCount, succeeded, failed, wantBanner } = expectedChunks[i]!;
       expect(receivedInputs[i]!.work_item_ids).toHaveLength(chunkCount);
       expect(Object.keys(receivedInputs[i]!.revisions ?? {})).toHaveLength(chunkCount);
       expect(Object.keys(receivedInputs[i]!.expected_actions ?? {})).toHaveLength(chunkCount);
+      const chunkIds = receivedInputs[i]!.work_item_ids ?? [];
       await act(async () => {
         resolvers[i]!({
           session: makeSession({ total_items: 78, pending_items: 78 - (i + 1) * 25 }),
-          succeeded_count: chunkCount,
-          failed_count: 0,
-          results: [],
+          succeeded_count: succeeded,
+          failed_count: failed,
+          results: chunkIds.map((id, idx) =>
+            idx < succeeded
+              ? { work_item_id: id, action: "todo", status: "ok" }
+              : {
+                  work_item_id: id,
+                  action: "todo",
+                  status: "error",
+                  error: { code: "stale_revision", message: "Issue changed since review" },
+                },
+          ),
         });
       });
-      if (i + 1 < expectedSizes.length) {
+      if (wantBanner) {
         await waitFor(() =>
-          expect(screen.getByTestId("triage-applying-banner").textContent).toContain(`batch ${i + 2} of 4`),
+          expect(screen.getByTestId("triage-applying-banner").textContent).toContain(wantBanner),
         );
       }
     }
@@ -691,5 +706,90 @@ describe("TriageSessionView chunked apply", () => {
     expect([...retryChunk1, ...retryChunk2]).toEqual(
       bulkItems.slice(50).map((item) => item.work_item_id),
     );
+  });
+
+  it("reconciles acknowledged chunk outcomes locally when recovery refresh also fails after earlier item-level failures", async () => {
+    const bulkItems = makeBulkItems(78);
+    const initial: TriageSessionResponse = {
+      session: makeSession({ total_items: 78, pending_items: 78, decided_items: 78 }),
+      items: bulkItems,
+    };
+    const completed: TriageSessionResponse = {
+      session: makeSession({ status: "completed", total_items: 78, pending_items: 0, applied_items: 78, decided_items: 0 }),
+      items: bulkItems.map((item) => ({ ...item, applied_at: "2026-12-15T01:05:00Z" })),
+    };
+
+    const chunk1FailedIds = [bulkItems[23]!.work_item_id, bulkItems[24]!.work_item_id];
+    const chunk2FailedIds = [bulkItems[49]!.work_item_id];
+    const earlierFailedSet = new Set([...chunk1FailedIds, ...chunk2FailedIds]);
+
+    let callIndex = 0;
+    const applySession = vi.fn().mockImplementation(async (_prj: string, _sid: string, input: ApplyTriageInput) => {
+      callIndex++;
+      const ids = input.work_item_ids ?? [];
+      if (callIndex === 1) {
+        return {
+          session: makeSession({ total_items: 78, pending_items: 55, applied_items: 23, decided_items: 55, failed_items: 2 }),
+          succeeded_count: 23,
+          failed_count: 2,
+          results: ids.map((id) =>
+            earlierFailedSet.has(id)
+              ? { work_item_id: id, action: "todo", status: "error", error: { code: "stale_revision", message: "Stale revision" } }
+              : { work_item_id: id, action: "todo", status: "ok" },
+          ),
+        };
+      }
+      if (callIndex === 2) {
+        return {
+          session: makeSession({ total_items: 78, pending_items: 31, applied_items: 47, decided_items: 31, failed_items: 3 }),
+          succeeded_count: 24,
+          failed_count: 1,
+          results: ids.map((id) =>
+            earlierFailedSet.has(id)
+              ? { work_item_id: id, action: "todo", status: "error", error: { code: "stale_revision", message: "Stale revision" } }
+              : { work_item_id: id, action: "todo", status: "ok" },
+          ),
+        };
+      }
+      if (callIndex === 3) {
+        throw new Error("Hub database temporarily unavailable");
+      }
+      return {
+        session: makeSession(),
+        succeeded_count: ids.length,
+        failed_count: 0,
+        results: ids.map((id) => ({ work_item_id: id, action: "todo", status: "ok" })),
+      };
+    });
+    const getSession = vi.fn()
+      .mockRejectedValueOnce(new Error("Session refresh failed"))
+      .mockResolvedValueOnce(completed);
+    const api = makeMockApi({ applySession, getSession });
+
+    renderSession(initial, api);
+    fireEvent.click(screen.getByTestId("triage-apply-all"));
+
+    const alerts = await screen.findAllByRole("alert");
+    const errorAlert = alerts.find((el) => el.textContent?.includes("Hub database temporarily unavailable"));
+    expect(errorAlert).toBeTruthy();
+    expect(errorAlert?.textContent).toContain("Applied 47 of 78 items");
+    expect(errorAlert?.textContent).toContain("31 remaining");
+    expect(errorAlert?.textContent).toContain("Hub database temporarily unavailable");
+    expect(screen.getByTestId("triage-apply-all").textContent).toContain("Apply All Decided (31)");
+
+    // Retry sends only the 3 earlier failed items + 28 unattempted items (31 total), excluding all 47 acknowledged successes.
+    fireEvent.click(screen.getByTestId("triage-apply-all"));
+    await waitFor(() => expect(screen.getByTestId("triage-session-complete")).toBeTruthy());
+    expect(applySession).toHaveBeenCalledTimes(5);
+    const retryChunk1 = (applySession.mock.calls[3]![2] as ApplyTriageInput).work_item_ids ?? [];
+    const retryChunk2 = (applySession.mock.calls[4]![2] as ApplyTriageInput).work_item_ids ?? [];
+    expect(retryChunk1).toHaveLength(25);
+    expect(retryChunk2).toHaveLength(6);
+    const expectedRemaining = [
+      ...chunk1FailedIds,
+      ...chunk2FailedIds,
+      ...bulkItems.slice(50).map((item) => item.work_item_id),
+    ];
+    expect([...retryChunk1, ...retryChunk2]).toEqual(expectedRemaining);
   });
 });

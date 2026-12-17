@@ -489,6 +489,9 @@ export function TriageSessionView({
     let processedCount = 0;
     let totalItems = 0;
     let reviewedIdSet = new Set<string>();
+    const appliedIds = new Set<string>();
+    const failedById = new Map<string, { code: string; message: string }>();
+    let lastSession: TriageSessionResponse["session"] | null = null;
     try {
       // Wait for any in-flight stage edits before committing, and abort if any save failed.
       if (pendingStagesRef.current.size > 0) {
@@ -581,6 +584,25 @@ export function TriageSessionView({
           revisions: chunkRevisions,
           expected_actions: chunkExpectedActions,
         });
+        lastSession = res.session;
+        if (res.results.length > 0) {
+          for (const itemRes of res.results) {
+            if (itemRes.status === "ok") {
+              appliedIds.add(itemRes.work_item_id);
+              failedById.delete(itemRes.work_item_id);
+            } else {
+              failedById.set(itemRes.work_item_id, {
+                code: itemRes.error?.code ?? "apply_failed",
+                message: itemRes.error?.message ?? "Apply failed",
+              });
+            }
+          }
+        } else if (res.failed_count === 0 && res.succeeded_count === chunk.length) {
+          for (const id of chunk) {
+            appliedIds.add(id);
+            failedById.delete(id);
+          }
+        }
         totalSucceeded += res.succeeded_count;
         totalFailed += res.failed_count;
         processedCount += chunk.length;
@@ -599,7 +621,7 @@ export function TriageSessionView({
     } catch (err) {
       const message = err instanceof Error ? err.message : "Batch apply failed";
       let appliedCount = totalSucceeded;
-      let remaining = Math.max(0, totalItems - processedCount);
+      let remaining = Math.max(0, totalItems - totalSucceeded);
       if (totalItems > 0) {
         try {
           const fresh = await load();
@@ -612,7 +634,32 @@ export function TriageSessionView({
             remaining = matched.filter((item) => !item.applied_at && !item.left_backlog).length;
           }
         } catch {
-          // Preserve primary apply error if session refresh fails.
+          // Preserve primary apply error if session refresh fails, and reconcile acknowledged chunk outcomes locally.
+          if (appliedIds.size > 0 || failedById.size > 0 || lastSession !== null) {
+            const appliedAt = new Date().toISOString();
+            setData((prev) => ({
+              session: lastSession ?? prev.session,
+              items: prev.items.map((item) => {
+                if (appliedIds.has(item.work_item_id)) {
+                  return {
+                    ...item,
+                    applied_at: item.applied_at ?? appliedAt,
+                    last_error_code: undefined,
+                    last_error_message: undefined,
+                  };
+                }
+                const failure = failedById.get(item.work_item_id);
+                if (failure) {
+                  return {
+                    ...item,
+                    last_error_code: failure.code,
+                    last_error_message: failure.message,
+                  };
+                }
+                return item;
+              }),
+            }));
+          }
         }
         if (appliedCount > 0) {
           onApplied?.();
