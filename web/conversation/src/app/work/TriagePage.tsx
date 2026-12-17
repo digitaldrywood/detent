@@ -24,7 +24,10 @@ export function TriagePage(): React.ReactElement | null {
   const { openSession, openBoard } = useTriageNavigation(projectId);
   const [launcherOpen, setLauncherOpen] = React.useState(false);
 
-  const leftProject = focusedProjectId !== projectId;
+  const initialFocusedRef = React.useRef(focusedProjectId);
+  const leftProject =
+    (focusedProjectId !== null && focusedProjectId !== projectId) ||
+    (initialFocusedRef.current !== null && focusedProjectId === null);
   React.useEffect(() => {
     if (leftProject) void navigate({ to: "/work", replace: true });
   }, [leftProject, navigate]);
