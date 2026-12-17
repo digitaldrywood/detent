@@ -1,7 +1,7 @@
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import React from "react";
 
-import type { AccountProject } from "../../account/types.ts";
+import type { AccountProject } from "../../../contracts/account.ts";
 import { routerBasePath, withoutBasePath } from "../../../runtime/basePath.ts";
 import { useAccountBootstrap } from "../../account/context.ts";
 import { useClient } from "../../client.ts";
