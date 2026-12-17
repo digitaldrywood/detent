@@ -116,10 +116,10 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 		Model: model, ModelProvider: modelProvider, ServiceTier: tier, ReasoningEffort: effort, Environment: environment,
 		MaxRSSBytes: r.maxAgentRSSBytes, RSSPollInterval: r.rssPollInterval, processRSS: r.processRSS}
 	const (
-		maxPlanBytes               = 24 << 10
+		maxPlanBytes               = 64 << 10
 		maxPlanSizeRepairs         = 2
-		planSizeRepairResumePrompt = "Your previous response exceeded the 24 KiB (24,576 byte) output limit. Return a shorter, more concise version of the same response that fits strictly under 24 KiB of Markdown without omitting key files, changes, or verification steps."
-		planSizeRepairPrompt       = "Your previous attempt exceeded the 24 KiB (24,576 byte) output limit. Produce a shorter, more concise response that fits strictly under 24 KiB of Markdown without omitting key files, changes, or verification steps."
+		planSizeRepairResumePrompt = "Your previous response exceeded the 64 KiB (65,536 byte) output limit. Return a shorter, more concise version of the same response that fits strictly under 64 KiB of Markdown without omitting key files, changes, or verification steps."
+		planSizeRepairPrompt       = "Your previous attempt exceeded the 64 KiB (65,536 byte) output limit. Produce a shorter, more concise response that fits strictly under 64 KiB of Markdown without omitting key files, changes, or verification steps."
 	)
 	var totalTokens int64
 	generate := func(ctx context.Context, prompt string) (string, error) {
