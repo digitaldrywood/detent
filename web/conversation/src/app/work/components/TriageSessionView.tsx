@@ -36,6 +36,7 @@ import { cn } from "../../../lib/utils.ts";
 import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "../../../workspaceTitlebar.ts";
 import {
   buildLocalAITriagePrompt,
+  TRIAGE_APPLY_BATCH_SIZE,
   type StageEditInput,
   type TriageAction,
   type TriageHttpClient,
@@ -171,6 +172,14 @@ export function TriageSessionView({
   const [transferPopoverItemId, setTransferPopoverItemId] = React.useState<string | null>(null);
   const [noteDrafts, setNoteDrafts] = React.useState<Readonly<Record<string, string>>>({});
   const [applying, setApplying] = React.useState(false);
+  const [applyProgress, setApplyProgress] = React.useState<{
+    readonly completed: number;
+    readonly total: number;
+    readonly chunkIndex: number;
+    readonly totalChunks: number;
+    readonly succeeded: number;
+    readonly failed: number;
+  } | null>(null);
   const [clearing, setClearing] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
   const [bannerError, setBannerError] = React.useState<string | null>(null);
@@ -471,9 +480,18 @@ export function TriageSessionView({
 
   const runApply = async (opts: { bucketKey?: string; retryFailedOnly?: boolean }) => {
     setApplying(true);
+    setApplyProgress(null);
     setBannerError(null);
     batchRunningRef.current = true;
     batchSeqRef.current += 1;
+    let totalSucceeded = 0;
+    let totalFailed = 0;
+    let processedCount = 0;
+    let totalItems = 0;
+    let reviewedIdSet = new Set<string>();
+    const appliedIds = new Set<string>();
+    const failedById = new Map<string, { code: string; message: string }>();
+    let lastSession: TriageSessionResponse["session"] | null = null;
     try {
       // Wait for any in-flight stage edits before committing, and abort if any save failed.
       if (pendingStagesRef.current.size > 0) {
@@ -500,6 +518,8 @@ export function TriageSessionView({
         setApplying(false);
         return;
       }
+      totalItems = reviewedIds.length;
+      reviewedIdSet = new Set(reviewedIds);
       const expectedActions: Record<string, TriageAction> = {};
       for (const item of reviewedItems) {
         expectedActions[item.work_item_id] = item.staged_action;
@@ -518,20 +538,143 @@ export function TriageSessionView({
           }
         }
       }
-      await api.applySession(projectId, data.session.id, {
-        request_id: `apply_${Date.now()}`,
-        bucket_key: opts.bucketKey,
-        work_item_ids: reviewedIds,
-        retry_failed_only: opts.retryFailedOnly,
-        revisions,
-        expected_actions: expectedActions,
+
+      const chunks: string[][] = [];
+      for (let i = 0; i < reviewedIds.length; i += TRIAGE_APPLY_BATCH_SIZE) {
+        chunks.push(reviewedIds.slice(i, i + TRIAGE_APPLY_BATCH_SIZE));
+      }
+      const batchRequestId = `apply_${Date.now()}`;
+      setApplyProgress({
+        completed: 0,
+        total: totalItems,
+        chunkIndex: 1,
+        totalChunks: chunks.length,
+        succeeded: 0,
+        failed: 0,
       });
+
+      for (let idx = 0; idx < chunks.length; idx++) {
+        const chunk = chunks[idx]!;
+        const chunkRevisions: Record<string, number> = {};
+        const chunkExpectedActions: Record<string, TriageAction> = {};
+        for (const id of chunk) {
+          const rev = revisions[id];
+          if (rev !== undefined) {
+            chunkRevisions[id] = rev;
+          }
+          const action = expectedActions[id];
+          if (action !== undefined) {
+            chunkExpectedActions[id] = action;
+          }
+        }
+        setApplyProgress({
+          completed: processedCount,
+          total: totalItems,
+          chunkIndex: idx + 1,
+          totalChunks: chunks.length,
+          succeeded: totalSucceeded,
+          failed: totalFailed,
+        });
+        const chunkRequestId = chunks.length === 1 ? batchRequestId : `${batchRequestId}_c${idx + 1}`;
+        const res = await api.applySession(projectId, data.session.id, {
+          request_id: chunkRequestId,
+          bucket_key: opts.bucketKey,
+          work_item_ids: chunk,
+          retry_failed_only: opts.retryFailedOnly,
+          revisions: chunkRevisions,
+          expected_actions: chunkExpectedActions,
+        });
+        lastSession = res.session;
+        if (res.results.length > 0) {
+          for (const itemRes of res.results) {
+            if (itemRes.status === "ok") {
+              appliedIds.add(itemRes.work_item_id);
+              failedById.delete(itemRes.work_item_id);
+            } else {
+              failedById.set(itemRes.work_item_id, {
+                code: itemRes.error?.code ?? "apply_failed",
+                message: itemRes.error?.message ?? "Apply failed",
+              });
+            }
+          }
+        } else if (res.failed_count === 0 && res.succeeded_count === chunk.length) {
+          for (const id of chunk) {
+            appliedIds.add(id);
+            failedById.delete(id);
+          }
+        }
+        totalSucceeded += res.succeeded_count;
+        totalFailed += res.failed_count;
+        processedCount += chunk.length;
+        setApplyProgress({
+          completed: processedCount,
+          total: totalItems,
+          chunkIndex: Math.min(idx + 2, chunks.length),
+          totalChunks: chunks.length,
+          succeeded: totalSucceeded,
+          failed: totalFailed,
+        });
+      }
+
       await load();
       onApplied?.();
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : "Batch apply failed");
+      const message = err instanceof Error ? err.message : "Batch apply failed";
+      let appliedCount = totalSucceeded;
+      let remaining = Math.max(0, totalItems - totalSucceeded);
+      if (totalItems > 0) {
+        try {
+          const fresh = await load();
+          const matched = fresh.items.filter((item) => reviewedIdSet.has(item.work_item_id));
+          if (matched.length > 0) {
+            appliedCount = Math.max(
+              totalSucceeded,
+              matched.filter((item) => Boolean(item.applied_at)).length,
+            );
+            remaining = matched.filter((item) => !item.applied_at && !item.left_backlog).length;
+          }
+        } catch {
+          // Preserve primary apply error if session refresh fails, and reconcile acknowledged chunk outcomes locally.
+          if (appliedIds.size > 0 || failedById.size > 0 || lastSession !== null) {
+            const appliedAt = new Date().toISOString();
+            setData((prev) => ({
+              session: lastSession ?? prev.session,
+              items: prev.items.map((item) => {
+                if (appliedIds.has(item.work_item_id)) {
+                  return {
+                    ...item,
+                    applied_at: item.applied_at ?? appliedAt,
+                    last_error_code: undefined,
+                    last_error_message: undefined,
+                  };
+                }
+                const failure = failedById.get(item.work_item_id);
+                if (failure) {
+                  return {
+                    ...item,
+                    last_error_code: failure.code,
+                    last_error_message: failure.message,
+                  };
+                }
+                return item;
+              }),
+            }));
+          }
+        }
+        if (appliedCount > 0) {
+          onApplied?.();
+        }
+      }
+      if (appliedCount > 0 && remaining > 0) {
+        setBannerError(`Applied ${appliedCount} of ${totalItems} items (${remaining} remaining): ${message}`);
+      } else if (remaining > 0 && totalItems > TRIAGE_APPLY_BATCH_SIZE) {
+        setBannerError(`${message} (${remaining} remaining)`);
+      } else {
+        setBannerError(message);
+      }
     } finally {
       batchRunningRef.current = false;
+      setApplyProgress(null);
       setApplying(false);
     }
   };
@@ -818,7 +961,13 @@ export function TriageSessionView({
           className="flex shrink-0 items-center gap-2 border-b border-border bg-muted/40 px-3 py-2 text-foreground text-xs sm:px-5"
         >
           <LoaderCircleIcon className="size-3.5 animate-spin" aria-hidden="true" />
-          <span>Applying staged decisions item by item…</span>
+          <span>
+            {applyProgress && applyProgress.totalChunks > 1
+              ? applyProgress.failed > 0
+                ? `Applying staged decisions (${applyProgress.completed} of ${applyProgress.total} · batch ${applyProgress.chunkIndex} of ${applyProgress.totalChunks} · ${applyProgress.succeeded} applied, ${applyProgress.failed} failed)…`
+                : `Applying staged decisions (${applyProgress.completed} of ${applyProgress.total} · batch ${applyProgress.chunkIndex} of ${applyProgress.totalChunks})…`
+              : "Applying staged decisions item by item…"}
+          </span>
         </div>
       ) : null}
 

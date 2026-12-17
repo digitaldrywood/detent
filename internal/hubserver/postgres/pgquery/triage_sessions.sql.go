@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const clearTriageBucketMarks = `-- name: ClearTriageBucketMarks :exec
@@ -224,6 +225,97 @@ func (q *Queries) GetTriageSession(ctx context.Context, arg GetTriageSessionPara
 	return i, err
 }
 
+const getTriageSessionSummary = `-- name: GetTriageSessionSummary :one
+SELECT
+    s.organization_id,
+    s.project_id,
+    s.id,
+    s.title,
+    s.source_kind,
+    s.status,
+    s.created_by_principal_id,
+    s.created_at,
+    s.updated_at,
+    COUNT(i.work_item_id)::int AS total_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog')::int AS pending_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NOT NULL)::int AS applied_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog' AND i.staged_action <> 'none')::int AS decided_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog' AND i.decision_origin = 'user_edited')::int AS edited_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog' AND i.last_error_code <> '')::int AS failed_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND issue.workflow_state_name <> 'Backlog')::int AS moved_items
+FROM triage_sessions s
+LEFT JOIN triage_session_items i
+    ON i.organization_id = s.organization_id
+   AND i.project_id = s.project_id
+   AND i.session_id = s.id
+LEFT JOIN issues issue
+    ON issue.organization_id = i.organization_id
+   AND issue.project_id = i.project_id
+   AND issue.native_id = i.work_item_id
+WHERE s.organization_id = $1
+  AND s.project_id = $2
+  AND s.id = $3
+GROUP BY
+    s.organization_id,
+    s.project_id,
+    s.id,
+    s.title,
+    s.source_kind,
+    s.status,
+    s.created_by_principal_id,
+    s.created_at,
+    s.updated_at
+`
+
+type GetTriageSessionSummaryParams struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	ID             string
+}
+
+type GetTriageSessionSummaryRow struct {
+	OrganizationID       tracker.OrganizationID
+	ProjectID            tracker.ProjectID
+	ID                   string
+	Title                string
+	SourceKind           string
+	Status               string
+	CreatedByPrincipalID string
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
+	TotalItems           int32
+	PendingItems         int32
+	AppliedItems         int32
+	DecidedItems         int32
+	EditedItems          int32
+	FailedItems          int32
+	MovedItems           int32
+}
+
+func (q *Queries) GetTriageSessionSummary(ctx context.Context, arg GetTriageSessionSummaryParams) (GetTriageSessionSummaryRow, error) {
+	row := q.db.QueryRow(ctx, getTriageSessionSummary, arg.OrganizationID, arg.ProjectID, arg.ID)
+	var i GetTriageSessionSummaryRow
+	err := row.Scan(
+		&i.OrganizationID,
+		&i.ProjectID,
+		&i.ID,
+		&i.Title,
+		&i.SourceKind,
+		&i.Status,
+		&i.CreatedByPrincipalID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.TotalItems,
+		&i.PendingItems,
+		&i.AppliedItems,
+		&i.DecidedItems,
+		&i.EditedItems,
+		&i.FailedItems,
+		&i.MovedItems,
+	)
+	return i, err
+}
+
 const listBacklogWorkItemIDsForTriage = `-- name: ListBacklogWorkItemIDsForTriage :many
 SELECT native_id
 FROM issues
@@ -268,6 +360,146 @@ func (q *Queries) ListBacklogWorkItemIDsForTriage(ctx context.Context, arg ListB
 			return nil, err
 		}
 		items = append(items, native_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTriageApplyCandidates = `-- name: ListTriageApplyCandidates :many
+SELECT
+    i.organization_id,
+    i.project_id,
+    i.session_id,
+    i.work_item_id,
+    i.bucket_key,
+    i.bucket_label,
+    i.bucket_order,
+    i.item_order,
+    i.ai_summary,
+    i.ai_recommendation,
+    i.ai_rationale,
+    i.ai_target_project_id,
+    i.staged_action,
+    i.staged_target_project_id,
+    i.staged_priority,
+    i.staged_note,
+    i.decision_origin,
+    i.applied_at,
+    i.last_error_code,
+    i.last_error_message,
+    i.updated_at,
+    COALESCE(issue.native_id, '')::text AS issue_native_id,
+    issue.number AS issue_number,
+    issue.workflow_state_name AS issue_workflow_state_name,
+    issue.revision AS issue_revision,
+    COUNT(*) OVER()::int AS total_matching
+FROM triage_session_items i
+LEFT JOIN issues issue
+    ON issue.organization_id = i.organization_id
+   AND issue.project_id = i.project_id
+   AND issue.native_id = i.work_item_id
+WHERE i.organization_id = $1
+  AND i.project_id = $2
+  AND i.session_id = $3
+  AND i.applied_at IS NULL
+  AND i.staged_action <> 'none'
+  AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog'
+  AND ($5::text = '' OR i.bucket_key = $5::text)
+  AND (NOT $6::boolean OR i.last_error_code <> '')
+  AND (cardinality($7::text[]) = 0 OR i.work_item_id = ANY($7::text[]))
+ORDER BY i.bucket_order ASC, i.bucket_key ASC, i.item_order ASC, i.work_item_id ASC
+LIMIT $4
+`
+
+type ListTriageApplyCandidatesParams struct {
+	OrganizationID  tracker.OrganizationID
+	ProjectID       tracker.ProjectID
+	SessionID       string
+	Limit           int32
+	BucketKey       string
+	RetryFailedOnly bool
+	WorkItemIds     []string
+}
+
+type ListTriageApplyCandidatesRow struct {
+	OrganizationID         tracker.OrganizationID
+	ProjectID              tracker.ProjectID
+	SessionID              string
+	WorkItemID             tracker.NativeWorkItemID
+	BucketKey              string
+	BucketLabel            string
+	BucketOrder            int32
+	ItemOrder              int32
+	AiSummary              string
+	AiRecommendation       string
+	AiRationale            string
+	AiTargetProjectID      string
+	StagedAction           string
+	StagedTargetProjectID  string
+	StagedPriority         *int
+	StagedNote             string
+	DecisionOrigin         string
+	AppliedAt              *time.Time
+	LastErrorCode          string
+	LastErrorMessage       string
+	UpdatedAt              time.Time
+	IssueNativeID          string
+	IssueNumber            pgtype.Int8
+	IssueWorkflowStateName *string
+	IssueRevision          pgtype.Int8
+	TotalMatching          int32
+}
+
+func (q *Queries) ListTriageApplyCandidates(ctx context.Context, arg ListTriageApplyCandidatesParams) ([]ListTriageApplyCandidatesRow, error) {
+	rows, err := q.db.Query(ctx, listTriageApplyCandidates,
+		arg.OrganizationID,
+		arg.ProjectID,
+		arg.SessionID,
+		arg.Limit,
+		arg.BucketKey,
+		arg.RetryFailedOnly,
+		arg.WorkItemIds,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListTriageApplyCandidatesRow{}
+	for rows.Next() {
+		var i ListTriageApplyCandidatesRow
+		if err := rows.Scan(
+			&i.OrganizationID,
+			&i.ProjectID,
+			&i.SessionID,
+			&i.WorkItemID,
+			&i.BucketKey,
+			&i.BucketLabel,
+			&i.BucketOrder,
+			&i.ItemOrder,
+			&i.AiSummary,
+			&i.AiRecommendation,
+			&i.AiRationale,
+			&i.AiTargetProjectID,
+			&i.StagedAction,
+			&i.StagedTargetProjectID,
+			&i.StagedPriority,
+			&i.StagedNote,
+			&i.DecisionOrigin,
+			&i.AppliedAt,
+			&i.LastErrorCode,
+			&i.LastErrorMessage,
+			&i.UpdatedAt,
+			&i.IssueNativeID,
+			&i.IssueNumber,
+			&i.IssueWorkflowStateName,
+			&i.IssueRevision,
+			&i.TotalMatching,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

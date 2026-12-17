@@ -87,10 +87,14 @@ export interface TriageApplyItemResult {
   };
 }
 
+export const TRIAGE_APPLY_BATCH_SIZE = 25;
+
 export interface TriageApplyResponse {
   readonly session: TriageSession;
   readonly succeeded_count: number;
   readonly failed_count: number;
+  readonly remaining_count?: number;
+  readonly has_more?: boolean;
   readonly results: readonly TriageApplyItemResult[];
 }
 
