@@ -74,7 +74,24 @@ func (s *session) GetTriageSession(ctx context.Context, project tracker.ProjectI
 	if err != nil {
 		return corestore.TriageSession{}, mapError(ctx, err)
 	}
-	return triageSessionFromRow(row), nil
+	return corestore.TriageSession{
+		OrganizationID:       row.OrganizationID,
+		ProjectID:            row.ProjectID,
+		ID:                   row.ID,
+		Title:                row.Title,
+		SourceKind:           row.SourceKind,
+		Status:               row.Status,
+		CreatedByPrincipalID: row.CreatedByPrincipalID,
+		CreatedAt:            row.CreatedAt.UTC(),
+		UpdatedAt:            row.UpdatedAt.UTC(),
+		TotalItems:           int(row.TotalItems),
+		PendingItems:         int(row.PendingItems),
+		AppliedItems:         int(row.AppliedItems),
+		DecidedItems:         int(row.DecidedItems),
+		EditedItems:          int(row.EditedItems),
+		FailedItems:          int(row.FailedItems),
+		MovedItems:           int(row.MovedItems),
+	}, nil
 }
 
 func (s *session) ListTriageSessions(ctx context.Context, project tracker.ProjectID, status string, limit int) ([]corestore.TriageSession, error) {
@@ -260,6 +277,39 @@ func (s *session) ListTriageSessionItems(ctx context.Context, project tracker.Pr
 		SessionID:      sessionID,
 		Limit:          int32(limit),
 	})
+	if err != nil {
+		return nil, mapError(ctx, err)
+	}
+	result := make([]corestore.TriageSessionItem, 0, len(rows))
+	for _, row := range rows {
+		result = append(result, triageSessionItemFromRow(row))
+	}
+	return result, nil
+}
+
+func (s *session) ListTriageSessionItemsPage(ctx context.Context, project tracker.ProjectID, sessionID string, filter corestore.TriageSessionItemPageFilter) ([]corestore.TriageSessionItem, error) {
+	limit := filter.Limit
+	if limit <= 0 || limit > corestore.TriageSessionMaxItems+1 {
+		limit = corestore.TriageSessionMaxItems
+	}
+	params := pgquery.ListTriageSessionItemsPageParams{
+		OrganizationID: s.organization,
+		ProjectID:      project,
+		SessionID:      sessionID,
+		Limit:          int32(limit),
+	}
+	if filter.BucketKey != "" {
+		bk := filter.BucketKey
+		params.BucketKey = &bk
+	}
+	if filter.After != nil {
+		params.HasCursor = true
+		params.CursorBucketOrder = int32(filter.After.BucketOrder)
+		params.CursorBucketKey = filter.After.BucketKey
+		params.CursorItemOrder = int32(filter.After.ItemOrder)
+		params.CursorWorkItemID = string(filter.After.WorkItemID)
+	}
+	rows, err := s.queries.ListTriageSessionItemsPage(ctx, params)
 	if err != nil {
 		return nil, mapError(ctx, err)
 	}
