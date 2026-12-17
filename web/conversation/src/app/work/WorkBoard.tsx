@@ -26,7 +26,7 @@ import { effectiveSort, laneVisible, tabMatches, toggleCollapsed, WORK_TABS, typ
 import { BoardLane } from "./components/BoardLane.tsx";
 import { ImportIssuesDialog } from "./ImportIssues.tsx";
 import { TriageLauncherDialog } from "./components/TriageLauncherDialog.tsx";
-import { useOpenTriageSessions, useTriageAccess, useTriageNavigation } from "./lib/triageRoute.ts";
+import { isOpenTriageSession, useOpenTriageSessions, useTriageAccess, useTriageNavigation, useTriageProjectOptions } from "./lib/triageRoute.ts";
 import { FirstRunPanel } from "./components/FirstRun.tsx";
 import {
   ISSUE_CREATION_NEEDS_WRITE,
@@ -316,15 +316,48 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
     (total, [lane, count]) => total + (lane.toLowerCase() === "backlog" ? count : 0), 0,
   );
   const triage = useTriageAccess(projectId);
+  const triageAll = useTriageProjectOptions();
   const [triageSessions, reloadTriageSessions] = useOpenTriageSessions(triage, backlog);
   const { openSession: openTriageSession } = useTriageNavigation(projectId);
   const [triageLauncherOpen, setTriageLauncherOpen] = React.useState(false);
-  React.useEffect(() => setTriageLauncherOpen(false), [projectId]);
+  const [pickedTriageProject, setPickedTriageProject] = React.useState<{ readonly id: string; readonly name: string } | null>(null);
+  const [checkingTriageProjectId, setCheckingTriageProjectId] = React.useState<string | null>(null);
+  const triagePickRequest = React.useRef(0);
+  React.useEffect(() => {
+    triagePickRequest.current++;
+    setTriageLauncherOpen(false);
+    setPickedTriageProject(null);
+    setCheckingTriageProjectId(null);
+  }, [projectId]);
 
   const primaryActiveTriage = triageSessions[0] ?? null;
   const openTriageEntry = () => {
     if (primaryActiveTriage) openTriageSession(primaryActiveTriage.id);
     else setTriageLauncherOpen(true);
+  };
+  const selectTriageProject = (project: { readonly id: string; readonly name: string }) => {
+    if (triageAll === null) return;
+    const current = ++triagePickRequest.current;
+    setCheckingTriageProjectId(project.id);
+    triageAll.api.listSessions(project.id).then(
+      (response) => {
+        if (current !== triagePickRequest.current) return;
+        setCheckingTriageProjectId(null);
+        const existing = response.sessions.find(isOpenTriageSession);
+        if (existing) {
+          openTriageSession(existing.id, project.id);
+          return;
+        }
+        setPickedTriageProject({ id: project.id, name: project.name });
+        setTriageLauncherOpen(true);
+      },
+      () => {
+        if (current !== triagePickRequest.current) return;
+        setCheckingTriageProjectId(null);
+        setPickedTriageProject({ id: project.id, name: project.name });
+        setTriageLauncherOpen(true);
+      },
+    );
   };
 
   const importTarget = projectId !== null && canCreateHere ? projectId : null;
@@ -377,6 +410,35 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
                 ? `Resume Triage (${primaryActiveTriage.pending_items} left)`
                 : "Triage Backlog"}
             </Button>
+          ) : projectId === null && triageAll !== null ? (
+            <Menu>
+              <MenuTrigger
+                render={
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="hidden md:inline-flex"
+                    data-testid="board-triage-backlog"
+                    disabled={checkingTriageProjectId !== null}
+                  />
+                }
+              >
+                <ListChecksIcon />
+                Triage Backlog
+                <ChevronDownIcon />
+              </MenuTrigger>
+              <MenuPopup align="end" data-testid="board-triage-project-menu">
+                {triageAll.projects.map((project) => (
+                  <MenuItem
+                    key={project.id}
+                    data-testid={`board-triage-project-${project.id}`}
+                    onClick={() => selectTriageProject(project)}
+                  >
+                    {project.name}
+                  </MenuItem>
+                ))}
+              </MenuPopup>
+            </Menu>
           ) : null}
           {projectId === null ? null : (
             <Button
@@ -444,6 +506,21 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
                     ? `Resume Triage (${primaryActiveTriage.pending_items} left)`
                     : "Triage Backlog"}
                 </MenuItem>
+              ) : projectId === null && triageAll !== null ? (
+                <>
+                  <MenuSeparator />
+                  {triageAll.projects.map((project) => (
+                    <MenuItem
+                      key={project.id}
+                      className="min-h-11 sm:min-h-11"
+                      data-testid={`mobile-triage-project-${project.id}`}
+                      onClick={() => selectTriageProject(project)}
+                    >
+                      <ListChecksIcon />
+                      {`Triage ${project.name}`}
+                    </MenuItem>
+                  ))}
+                </>
               ) : null}
               {projectId === null ? null : (
                 <MenuItem
@@ -613,6 +690,24 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
             setTriageLauncherOpen(false);
             reloadTriageSessions();
             openTriageSession(session.session.id);
+          }}
+        />
+      ) : triageAll !== null && pickedTriageProject !== null ? (
+        <TriageLauncherDialog
+          open={triageLauncherOpen}
+          organizationId={triageAll.organizationId}
+          projectId={pickedTriageProject.id}
+          projectName={pickedTriageProject.name}
+          api={triageAll.api}
+          onClose={() => {
+            setTriageLauncherOpen(false);
+            setPickedTriageProject(null);
+          }}
+          onSessionReady={(session) => {
+            const targetId = pickedTriageProject.id;
+            setTriageLauncherOpen(false);
+            setPickedTriageProject(null);
+            openTriageSession(session.session.id, targetId);
           }}
         />
       ) : null}

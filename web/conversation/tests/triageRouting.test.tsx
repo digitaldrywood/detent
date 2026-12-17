@@ -16,7 +16,7 @@ import { resetHubPaths } from "../src/runtime/basePath.ts";
 import { loadBootstrap, type ConversationClient } from "../src/runtime/bootstrap.ts";
 import { workPaginationFixture } from "./workPaginationFixture.ts";
 
-const shell = vi.hoisted(() => ({ projectId: "proj_alpha", wrap: null as null | ((children: React.ReactNode) => React.ReactNode) }));
+const shell = vi.hoisted(() => ({ projectId: "proj_alpha" as string | null, wrap: null as null | ((children: React.ReactNode) => React.ReactNode) }));
 vi.mock("../src/app/App.tsx", () => ({
   Shell: () => shell.wrap!(<Outlet />),
   useShell: () => ({ projectId: shell.projectId, conversations: [], connection: { tone: "dc-ok", label: "Connected", detail: null, tooltip: "Fixture" } }),
@@ -66,14 +66,18 @@ async function open(path: string, readable = true) {
     const path = new URL(input, "http://fixture.test").pathname;
     const slug = /\/readable\/([^/]+)$/.exec(path)?.[1];
     if (slug !== undefined) return Response.json({ project_id: `proj_${slug}`, work_item_id: "" });
-    const match = /\/triage-sessions(?:\/([^/]+))?$/.exec(path);
+    const match = /\/projects\/([^/]+)\/triage-sessions(?:\/([^/]+))?$/.exec(path);
     if (match === null) return fixture.fetch(input, init);
-    if (match[1] === undefined) return Response.json({ sessions: [session("ts_1"), session("ts_2")] });
-    if (!["ts_1", "ts_2"].includes(match[1])) return Response.json({ code: "not_found", message: "Triage session not found" }, { status: 404 });
+    const reqProjectId = match[1]!;
+    if (match[2] === undefined) {
+      if (reqProjectId === "proj_beta") return Response.json({ sessions: [] });
+      return Response.json({ sessions: [session("ts_1"), session("ts_2")] });
+    }
+    if (!["ts_1", "ts_2"].includes(match[2])) return Response.json({ code: "not_found", message: "Triage session not found" }, { status: 404 });
     return Response.json({
-      session: session(match[1]),
+      session: session(match[2]),
       items: [{
-        work_item_id: `wi_${match[1]}`, session_id: match[1], bucket_key: "ready", bucket_label: "Ready", bucket_order: 0, item_order: 0,
+        work_item_id: `wi_${match[2]}`, session_id: match[2], bucket_key: "ready", bucket_label: "Ready", bucket_order: 0, item_order: 0,
         ai_recommendation: "none", staged_action: "none", decision_origin: "none", applied_at: null, updated_at: "2026-12-15T00:00:00Z",
       }],
     });
@@ -146,4 +150,27 @@ it("offers a new session once every issue in the open ones has moved on", async 
   expect(await screen.findByRole("button", { name: "Triage Backlog" }, { timeout: 5000 })).toBeTruthy();
   await act(async () => {});
   expect(screen.queryByRole("button", { name: /Resume Triage/ })).toBeNull();
+});
+
+it("shows a project dropdown for Triage Backlog when All is selected and opens existing or new triage", async () => {
+  shell.projectId = null;
+  const history = await open("/example-org/work");
+  const trigger = await board();
+  fireEvent.click(trigger);
+  expect(await screen.findByTestId("board-triage-project-proj_alpha")).toBeTruthy();
+  expect(screen.getByTestId("board-triage-project-proj_beta")).toBeTruthy();
+
+  // Picking a project with an active session jumps straight into it and Back returns to All.
+  fireEvent.click(screen.getByTestId("board-triage-project-proj_alpha"));
+  await heading("ts_1");
+  expect(history.location.href).toBe("/example-org/alpha/triage/ts_1");
+  fireEvent.click(screen.getByRole("button", { name: "Back to Board" }));
+  await board();
+  expect(history.location.href).toBe("/example-org/work");
+
+  // Picking a project with no open sessions opens the launcher dialog for that project.
+  fireEvent.click(await board());
+  fireEvent.click(await screen.findByTestId("board-triage-project-proj_beta"));
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog.textContent).toContain("Review and batch-apply decisions for beta.");
 });
