@@ -155,3 +155,135 @@ func TestLostLeaseAttemptReadersFollowTheLease(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigurationUnsettledCheckpointCleanup(t *testing.T) {
+	admin := pgstoretest.Template.Database(t)
+	pool := pgstoretest.RolePool(t, admin, "detent_runtime_v2", "")
+	connection := pool.Config().ConnConfig
+	pool.Close()
+	start := time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)
+	var clock atomic.Pointer[time.Time]
+	clock.Store(&start)
+	repository, err := postgres.Open(t.Context(), postgres.Config{
+		Connection: pgstoretest.Template.Connection(t, admin, connection.User, connection.Password), Pool: pgstoretest.SmallPool(),
+		LeaseClock: func() time.Time { return *clock.Load() },
+	}, os.DirFS("../migrations"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := repository.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	worker := &tracker.NativeAttemptWorker{PID: 4242, PGID: 4242, StartedAt: start, StartKey: "start-key-1"}
+	for index, tc := range []struct {
+		name            string
+		status          string
+		cleanupRequired *bool
+		withWorker      bool
+		retireWorker    bool
+		release         bool
+		expire          bool
+		expireLease     bool
+		supersede       bool
+		terminalIssue   bool
+		wantUnsettled   bool
+	}{
+		{name: "released interrupted checkpoint with cleanup not required is settled", status: "interrupted", cleanupRequired: new(false), release: true, wantUnsettled: false},
+		{name: "released interrupted checkpoint with cleanup required remains unsettled", status: "interrupted", cleanupRequired: new(true), release: true, wantUnsettled: true},
+		{name: "released interrupted checkpoint with worker pid is settled", status: "interrupted", cleanupRequired: new(true), withWorker: true, release: true, wantUnsettled: false},
+		{name: "released interrupted checkpoint with retired worker is settled", status: "interrupted", cleanupRequired: new(true), withWorker: true, retireWorker: true, release: true, wantUnsettled: false},
+		{name: "expired interrupted checkpoint with unretired worker remains unsettled", status: "interrupted", cleanupRequired: new(true), withWorker: true, expire: true, wantUnsettled: true},
+		{name: "explicitly expired lease with unretired worker remains unsettled", status: "interrupted", cleanupRequired: new(true), withWorker: true, expire: true, expireLease: true, wantUnsettled: true},
+		{name: "expired interrupted checkpoint with retired worker is settled", status: "interrupted", cleanupRequired: new(true), withWorker: true, retireWorker: true, expire: true, wantUnsettled: false},
+		{name: "expired interrupted checkpoint superseded by newer lease is settled", status: "interrupted", cleanupRequired: new(true), withWorker: true, expire: true, supersede: true, wantUnsettled: false},
+		{name: "expired interrupted checkpoint on terminal issue is settled", status: "interrupted", cleanupRequired: new(true), withWorker: true, expire: true, terminalIssue: true, wantUnsettled: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock.Store(&start)
+			org := tracker.OrganizationID(fmt.Sprintf("org_cfg_unsettled_%d", index))
+			pgstoretest.SeedLeaseFamily(t, repository, org)
+			pgstoretest.SeedRunnerIdentity(t, repository, org, "runner_1", "machine_1", start, false)
+			claim := pgstoretest.LeaseClaim(1)
+			claim.RunnerID, claim.TTL = "runner_1", 90*time.Second
+			lease := pgstoretest.ClaimLease(t, repository, org, claim)
+			event := pgstoretest.AttemptEvent(lease)
+			event.WorkerCleanupRequired = tc.cleanupRequired
+			if tc.withWorker {
+				event.Worker = worker
+			}
+			pgstoretest.RecordLeaseAttempt(t, repository, org, event)
+			event.Sequence, event.Status, event.CheckpointObjectKey, event.CheckpointPreservesSource = 2, tc.status, new("example/checkpoint"), new(true)
+			event.PayloadObjectKey = "example/checkpoint-event"
+			event.WorkerCleanupRequired = tc.cleanupRequired
+			if err := repository.WriteLeases(t.Context(), org, corestore.Serving, func(w leasestore.Writer) error {
+				_, _, err := w.RecordAttemptEvent(t.Context(), event)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.retireWorker {
+				if err := repository.WriteLeases(t.Context(), org, corestore.Serving, func(w leasestore.Writer) error {
+					return w.(leasestore.AttemptWorkerCleanupWriter).AcknowledgeAttemptWorker(t.Context(), leasestore.AttemptWorkerCleanup{
+						ProjectID: "prj_1", WorkItemID: "wi_1", AttemptID: event.ID, RunnerID: "runner_1", MachineID: "machine_1", Fence: pgstoretest.LeaseFence(lease), Worker: *worker,
+					})
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.release {
+				if err := repository.WriteLeases(t.Context(), org, corestore.Serving, func(w leasestore.Writer) error {
+					_, err := w.Release(t.Context(), pgstoretest.LeaseFence(lease), "interrupted")
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			now := start.Add(time.Second)
+			if tc.expire {
+				now = lease.ExpiresAt.Add(time.Second)
+			}
+			clock.Store(&now)
+			if tc.expireLease {
+				if err := repository.WriteLeases(t.Context(), org, corestore.Serving, func(w leasestore.Writer) error {
+					_, err := w.Expire(t.Context(), pgstoretest.LeaseFence(lease))
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.supersede {
+				nextClaim := pgstoretest.LeaseClaim(1)
+				nextClaim.LeaseID, nextClaim.SessionID, nextClaim.RunnerID, nextClaim.TTL = "lease_1_next", "session_1_next", "runner_1", 90*time.Second
+				nextLease := pgstoretest.ClaimLease(t, repository, org, nextClaim)
+				if err := repository.WriteLeases(t.Context(), org, corestore.Serving, func(w leasestore.Writer) error {
+					_, err := w.Release(t.Context(), pgstoretest.LeaseFence(nextLease), "completed")
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.terminalIssue {
+				if _, err := admin.ExecContext(t.Context(), `INSERT INTO project_workflow_states (organization_id,project_id,name,terminal,dispatchable,board_rank) VALUES ($1,'prj_1','Done',true,false,1)`, org); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := admin.ExecContext(t.Context(), `UPDATE issues SET workflow_state_name='Done' WHERE organization_id=$1 AND id=1`, org); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := repository.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
+				unsettled, err := r.(postgres.ConfigurationReader).ConfigurationUnsettled(t.Context(), "runner_1", "prj_1", now)
+				if err != nil {
+					return err
+				}
+				if unsettled != tc.wantUnsettled {
+					t.Errorf("ConfigurationUnsettled() = %t, want %t", unsettled, tc.wantUnsettled)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
