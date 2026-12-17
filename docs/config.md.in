@@ -360,7 +360,7 @@ that are already running.
 ```yaml
 global:
   memory:
-    max_agent_rss_bytes: 8589934592
+    max_agent_rss_bytes: 17179869184
     pressure_some_avg60_threshold: 10
     poll_interval_ms: 1000
   io:

@@ -148,7 +148,7 @@ func TestRunnerCapacityOwner(t *testing.T) {
 				cfg.APIToken = "private-updated-api-credential"
 				cfg.GitHubToken = "private-updated-github-credential"
 				cfg.WorkspaceRoot = filepath.Join(root, "updated-workspaces")
-				cfg.Global.Memory.MaxAgentRSSBytes = 16 << 30
+				cfg.Global.Memory.MaxAgentRSSBytes = 24 << 30
 				switch scenario {
 				case "concurrent replay":
 					cfg.Global.MaxConcurrentAgents, cfg.Client.Capacity = 6, 6
