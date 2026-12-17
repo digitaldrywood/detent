@@ -23,6 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/receiptstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -231,6 +232,105 @@ func (s *Service) storeTriageReceipt(ctx context.Context, scope hubscope.NativeS
 		_, err := w.PutReceipt(ctx, prepared)
 		return err
 	})
+}
+
+func (s *Service) claimTriageReceipt(ctx context.Context, scope hubscope.NativeScope, operation, key, hash string) (eventstore.Receipt, bool, error) {
+	now := s.config.Clock().UTC()
+	var stored eventstore.Receipt
+	var claimed bool
+	err := s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := s.authorizeTriageScope(ctx, w, scope); err != nil {
+			return err
+		}
+		receipts, ok := w.(receiptstore.Writer)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
+		}
+		var claimErr error
+		stored, claimed, claimErr = receipts.ClaimReceipt(ctx, receiptstore.Record{
+			OrganizationID:  scope.Organization,
+			ActorID:         scope.Credential.ID,
+			Operation:       operation,
+			CommandKey:      key,
+			RequestHash:     hash,
+			CreatedAt:       now,
+			ResponseClaimed: true,
+			ResponsePending: true,
+		})
+		return claimErr
+	})
+	if errors.Is(err, corestore.ErrRevisionConflict) {
+		return eventstore.Receipt{}, false, hubapi.NativeConflict(0)
+	}
+	if err != nil {
+		return eventstore.Receipt{}, false, err
+	}
+	return stored, claimed, nil
+}
+
+func (s *Service) completeTriageReceipt(ctx context.Context, scope hubscope.NativeScope, operation, key, hash string, value any) error {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return errors.Join(mutation.ErrUncertain, err)
+	}
+	completeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
+	defer cancel()
+	now := s.config.Clock().UTC()
+	prepared, err := eventstore.NewContent(s.RunDetailStore()).PrepareReceipt(completeCtx, eventstore.Receipt{
+		OrganizationID:        scope.Organization,
+		ActorID:               scope.Credential.ID,
+		Operation:             operation,
+		CommandKey:            key,
+		RequestHash:           hash,
+		CreatedAt:             now,
+		ResponseReplayUntilNs: now.Add(receiptstore.ReplayRetention).UnixNano(),
+	}, raw)
+	if err != nil {
+		return errors.Join(mutation.ErrUncertain, err)
+	}
+	if err := s.config.TenantRepository.WriteTenant(completeCtx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		receipts, ok := w.(receiptstore.Writer)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
+		}
+		if err := w.LockArchiveAccounting(completeCtx); err != nil {
+			return err
+		}
+		_, err := receipts.CompleteReceipt(completeCtx, prepared)
+		return err
+	}); err != nil {
+		return errors.Join(mutation.ErrUncertain, err)
+	}
+	return nil
+}
+
+func (s *Service) abandonTriageReceipt(ctx context.Context, scope hubscope.NativeScope, operation, key, hash string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
+	defer cancel()
+	if err := s.config.TenantRepository.WriteTenant(cleanupCtx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		receipts, ok := w.(receiptstore.Writer)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
+		}
+		return receipts.AbandonReceipt(cleanupCtx, scope.Credential.ID, operation, key, hash)
+	}); err != nil {
+		slog.WarnContext(cleanupCtx, "abandon triage apply receipt failed", "organization_id", string(scope.Organization), "command_key", key, "error", err)
+	}
+}
+
+func (s *Service) decodeTriageApplyReceipt(ctx context.Context, receipt eventstore.Receipt, hash string) (TriageApplyResponse, error) {
+	if receipt.RequestHash != hash {
+		return TriageApplyResponse{}, hubapi.NativeConflict(0)
+	}
+	raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, receipt)
+	if err != nil {
+		return TriageApplyResponse{}, err
+	}
+	var replayed TriageApplyResponse
+	if err := json.Unmarshal(raw, &replayed); err != nil {
+		return TriageApplyResponse{}, operatortool.ErrServiceUnavailable
+	}
+	return replayed, nil
 }
 
 func (s *Service) createTriageSessionCommand(ctx context.Context, scope hubscope.NativeScope, req TriageCreateRequest) (TriageSessionResponse, error) {
@@ -1042,18 +1142,17 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 		return TriageApplyResponse{}, err
 	}
 	if foundReceipt {
-		if existingReceipt.RequestHash != hash {
-			return TriageApplyResponse{}, hubapi.NativeConflict(0)
+		return s.decodeTriageApplyReceipt(ctx, existingReceipt, hash)
+	}
+
+	if clientRequestID != "" {
+		stored, claimed, claimErr := s.claimTriageReceipt(ctx, scope, op, clientRequestID, hash)
+		if claimErr != nil {
+			return TriageApplyResponse{}, claimErr
 		}
-		raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, existingReceipt)
-		if err != nil {
-			return TriageApplyResponse{}, err
+		if !claimed {
+			return s.decodeTriageApplyReceipt(ctx, stored, hash)
 		}
-		var replayed TriageApplyResponse
-		if err := json.Unmarshal(raw, &replayed); err != nil {
-			return TriageApplyResponse{}, operatortool.ErrServiceUnavailable
-		}
-		return replayed, nil
 	}
 
 	candidates := make([]TriageSessionItemView, 0, len(rawCandidates))
@@ -1081,6 +1180,9 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 
 	for i, item := range candidates {
 		if err := ctx.Err(); err != nil {
+			if i == 0 && clientRequestID != "" {
+				s.abandonTriageReceipt(ctx, scope, op, clientRequestID, hash)
+			}
 			return TriageApplyResponse{}, err
 		}
 		if req.ExpectedActions != nil {
@@ -1170,6 +1272,9 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 		updatedSession, err = tr.GetTriageSessionSummary(ctx, scope.Project, sessionID)
 		return err
 	}); err != nil {
+		if len(candidates) == 0 && clientRequestID != "" {
+			s.abandonTriageReceipt(ctx, scope, op, clientRequestID, hash)
+		}
 		if errors.Is(err, corestore.ErrNotFound) {
 			return TriageApplyResponse{}, hubapi.NativeNotFound()
 		}
@@ -1191,7 +1296,13 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 		Results:        results,
 	}
 	if clientRequestID != "" {
-		if err := s.storeTriageReceipt(ctx, scope, op, clientRequestID, hash, resp); err != nil {
+		if err := ctx.Err(); err != nil {
+			if len(candidates) == 0 {
+				s.abandonTriageReceipt(ctx, scope, op, clientRequestID, hash)
+			}
+			return TriageApplyResponse{}, err
+		}
+		if err := s.completeTriageReceipt(ctx, scope, op, clientRequestID, hash, resp); err != nil {
 			return TriageApplyResponse{}, err
 		}
 	}
