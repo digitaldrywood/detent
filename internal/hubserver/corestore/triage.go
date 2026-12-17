@@ -31,6 +31,7 @@ const (
 	TriageSessionMaxItems  = 500
 	TriageUpsertBatchMax   = 50
 	TriageLunaSliceMax     = 50
+	TriageApplyBatchMax    = 25
 )
 
 type TriageSession struct {

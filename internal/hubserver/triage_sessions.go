@@ -142,6 +142,8 @@ type TriageApplyResponse struct {
 	Session        corestore.TriageSession `json:"session"`
 	SucceededCount int                     `json:"succeeded_count"`
 	FailedCount    int                     `json:"failed_count"`
+	RemainingCount int                     `json:"remaining_count,omitempty"`
+	HasMore        bool                    `json:"has_more,omitempty"`
 	Results        []TriageApplyItemResult `json:"results"`
 }
 
@@ -952,6 +954,88 @@ func (s *Service) clearTriageBucketCommand(ctx context.Context, scope hubscope.N
 	})
 }
 
+func (s *Service) loadTriageSessionForApply(ctx context.Context, scope hubscope.NativeScope, sessionID string) (TriageSessionResponse, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return TriageSessionResponse{}, hubapi.NativePublicInvalid("session_id is required")
+	}
+	var session corestore.TriageSession
+	var rawItems []corestore.TriageSessionItem
+	workItems := make(map[tracker.NativeWorkItemID]corestore.WorkItem)
+	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if err := s.authorizeTriageScope(ctx, r, scope); err != nil {
+			return err
+		}
+		tr, ok := r.(corestore.TriageSessionReader)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
+		}
+		var err error
+		session, err = tr.GetTriageSession(ctx, scope.Project, sessionID)
+		if err != nil {
+			return err
+		}
+		rawItems, err = tr.ListTriageSessionItems(ctx, scope.Project, sessionID, corestore.TriageSessionMaxItems)
+		if err != nil {
+			return err
+		}
+		for _, item := range rawItems {
+			row, rowErr := r.WorkItem(ctx, scope.Project, item.WorkItemID)
+			if rowErr != nil {
+				continue
+			}
+			workItems[item.WorkItemID] = row
+		}
+		return nil
+	}); err != nil {
+		if errors.Is(err, corestore.ErrNotFound) {
+			return TriageSessionResponse{}, hubapi.NativeNotFound()
+		}
+		return TriageSessionResponse{}, err
+	}
+
+	items := make([]TriageSessionItemView, 0, len(rawItems))
+	for _, item := range rawItems {
+		row, hasRow := workItems[item.WorkItemID]
+		isLeftBacklog := hasRow && row.WorkflowStateName != nil && *row.WorkflowStateName != "Backlog"
+		session.TotalItems++
+		if item.AppliedAt != nil {
+			session.AppliedItems++
+		} else if isLeftBacklog {
+			session.MovedItems++
+		} else {
+			session.PendingItems++
+			if item.StagedAction != corestore.TriageActionNone {
+				session.DecidedItems++
+			}
+			if item.DecisionOrigin == corestore.TriageOriginUserEdited {
+				session.EditedItems++
+			}
+			if item.LastErrorCode != "" {
+				session.FailedItems++
+			}
+		}
+		view := TriageSessionItemView{
+			TriageSessionItem: item,
+			LeftBacklog:       item.AppliedAt == nil && isLeftBacklog,
+		}
+		if hasRow {
+			state := ""
+			if row.WorkflowStateName != nil {
+				state = *row.WorkflowStateName
+			}
+			view.Issue = &TriageIssueSummary{
+				WorkItemID: row.NativeID,
+				Number:     int(row.Number),
+				State:      state,
+				Revision:   tracker.Revision(row.Revision),
+			}
+		}
+		items = append(items, view)
+	}
+	return TriageSessionResponse{Session: session, Items: items}, nil
+}
+
 func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.NativeScope, sessionID string, req TriageApplyRequest) (TriageApplyResponse, error) {
 	if s.config.TenantRepository == nil {
 		return TriageApplyResponse{}, hubapi.NativeWorkItemStorageUnavailable()
@@ -961,8 +1045,16 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 	if req.RequestID == "" {
 		req.RequestID = hubapi.NewID("triage_apply")
 	}
+	if len(req.WorkItemIDs) > corestore.TriageApplyBatchMax {
+		return TriageApplyResponse{}, &hubapi.NativeError{
+			Code:          "invalid_request",
+			Message:       fmt.Sprintf("work_item_ids must contain at most %d entries per request", corestore.TriageApplyBatchMax),
+			Status:        http.StatusBadRequest,
+			PublicMessage: true,
+		}
+	}
 
-	view, err := s.getTriageSessionCommand(ctx, scope, sessionID)
+	view, err := s.loadTriageSessionForApply(ctx, scope, sessionID)
 	if err != nil {
 		return TriageApplyResponse{}, err
 	}
@@ -995,6 +1087,12 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 			continue
 		}
 		candidates = append(candidates, item)
+	}
+
+	remaining := 0
+	if len(candidates) > corestore.TriageApplyBatchMax {
+		remaining = len(candidates) - corestore.TriageApplyBatchMax
+		candidates = candidates[:corestore.TriageApplyBatchMax]
 	}
 
 	results := make([]TriageApplyItemResult, 0, len(candidates))
@@ -1083,7 +1181,7 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 		succeeded++
 	}
 
-	updatedView, err := s.getTriageSessionCommand(ctx, scope, sessionID)
+	updatedView, err := s.loadTriageSessionForApply(ctx, scope, sessionID)
 	if err != nil {
 		return TriageApplyResponse{}, err
 	}
@@ -1098,6 +1196,8 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 		Session:        updatedView.Session,
 		SucceededCount: succeeded,
 		FailedCount:    failed,
+		RemainingCount: remaining,
+		HasMore:        remaining > 0,
 		Results:        results,
 	}, nil
 }

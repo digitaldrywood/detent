@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1075,6 +1076,117 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 		}
 		if fullView.Items[0].Issue == nil || fullView.Items[0].Issue.Body == "" {
 			t.Fatalf("HTTP/UI full view should retain issue body: %+v", fullView.Items[0].Issue)
+		}
+	})
+
+	t.Run("Batch Apply bounds per-request items, supports partial progress, and completes on final chunk", func(t *testing.T) {
+		const totalItems = corestore.TriageApplyBatchMax + 3
+		createdIssues := make([]tracker.NativeIssue, 0, totalItems)
+		for i := range totalItems {
+			createdIssues = append(createdIssues, createIssue(
+				service,
+				"project_example",
+				fmt.Sprintf("file-chunk-%d", i),
+				fmt.Sprintf("Chunked backlog item %d", i+1),
+				2,
+			))
+		}
+
+		sessionResp, err := service.createTriageSessionCommand(t.Context(), ownerScope, TriageCreateRequest{
+			RequestID:  "chunk-session-create",
+			Title:      "Chunked Apply Session",
+			SourceKind: corestore.TriageSourceLocalAI,
+		})
+		if err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+
+		upsertInputs := make([]TriageUpsertItemInput, 0, totalItems)
+		allIDs := make([]string, 0, totalItems)
+		for i, iss := range createdIssues {
+			allIDs = append(allIDs, string(iss.WorkItemID))
+			upsertInputs = append(upsertInputs, TriageUpsertItemInput{
+				WorkItemID:       string(iss.WorkItemID),
+				BucketKey:        "bulk",
+				BucketLabel:      "Bulk Cleanup",
+				BucketOrder:      0,
+				ItemOrder:        i,
+				AIRecommendation: corestore.TriageActionTodo,
+			})
+		}
+		if _, err := service.upsertTriageItemsCommand(t.Context(), ownerScope, sessionResp.Session.ID, TriageUpsertItemsRequest{
+			RequestID: "chunk-session-upsert",
+			Items:     upsertInputs,
+		}); err != nil {
+			t.Fatalf("upsert items: %v", err)
+		}
+
+		// Explicit work_item_ids above TriageApplyBatchMax is rejected with 400 invalid_request.
+		_, err = service.applyTriageSessionCommand(t.Context(), ownerScope, sessionResp.Session.ID, TriageApplyRequest{
+			RequestID:   "chunk-too-large",
+			WorkItemIDs: allIDs,
+		})
+		var nativeErr *hubapi.NativeError
+		if !errors.As(err, &nativeErr) || nativeErr.Status != http.StatusBadRequest || nativeErr.Code != "invalid_request" {
+			t.Fatalf("oversized work_item_ids err = %v, want 400 invalid_request NativeError", err)
+		}
+
+		// Unfiltered apply caps at TriageApplyBatchMax and reports remaining_count + has_more.
+		firstChunk, err := service.applyTriageSessionCommand(t.Context(), ownerScope, sessionResp.Session.ID, TriageApplyRequest{
+			RequestID: "chunk-apply-1",
+			BucketKey: "bulk",
+		})
+		if err != nil {
+			t.Fatalf("first chunk apply: %v", err)
+		}
+		if firstChunk.SucceededCount != corestore.TriageApplyBatchMax || firstChunk.FailedCount != 0 {
+			t.Fatalf("first chunk counts = (%d succeeded, %d failed), want (%d, 0)", firstChunk.SucceededCount, firstChunk.FailedCount, corestore.TriageApplyBatchMax)
+		}
+		if firstChunk.RemainingCount != 3 || !firstChunk.HasMore {
+			t.Fatalf("first chunk partial progress = (remaining=%d, has_more=%v), want (3, true)", firstChunk.RemainingCount, firstChunk.HasMore)
+		}
+		if firstChunk.Session.Status != corestore.TriageStatusActive || firstChunk.Session.AppliedItems != corestore.TriageApplyBatchMax || firstChunk.Session.PendingItems != 3 {
+			t.Fatalf("session after first chunk = %+v, want active with 25 applied and 3 pending", firstChunk.Session)
+		}
+
+		// Apply remaining 3 items with a stale revision on the last item -> 2 succeed, 1 fails.
+		remainingIDs := allIDs[corestore.TriageApplyBatchMax:]
+		lastIssue := createdIssues[totalItems-1]
+		secondChunk, err := service.applyTriageSessionCommand(t.Context(), ownerScope, sessionResp.Session.ID, TriageApplyRequest{
+			RequestID:   "chunk-apply-2",
+			BucketKey:   "bulk",
+			WorkItemIDs: remainingIDs,
+			Revisions: map[string]int64{
+				string(lastIssue.WorkItemID): 999999,
+			},
+		})
+		if err != nil {
+			t.Fatalf("second chunk apply: %v", err)
+		}
+		if secondChunk.SucceededCount != 2 || secondChunk.FailedCount != 1 || secondChunk.RemainingCount != 0 || secondChunk.HasMore {
+			t.Fatalf("second chunk = (succeeded=%d, failed=%d, remaining=%d, has_more=%v), want (2, 1, 0, false)", secondChunk.SucceededCount, secondChunk.FailedCount, secondChunk.RemainingCount, secondChunk.HasMore)
+		}
+		if secondChunk.Session.Status != corestore.TriageStatusActive || secondChunk.Session.AppliedItems != totalItems-1 || secondChunk.Session.PendingItems != 1 || secondChunk.Session.FailedItems != 1 {
+			t.Fatalf("session after second chunk = %+v", secondChunk.Session)
+		}
+
+		// Retry only the remaining failed item -> session transitions to completed.
+		finalChunk, err := service.applyTriageSessionCommand(t.Context(), ownerScope, sessionResp.Session.ID, TriageApplyRequest{
+			RequestID:       "chunk-apply-3",
+			WorkItemIDs:     []string{string(lastIssue.WorkItemID)},
+			RetryFailedOnly: true,
+			Revisions: map[string]int64{
+				string(lastIssue.WorkItemID): int64(lastIssue.Revision),
+			},
+		})
+		if err != nil {
+			t.Fatalf("final chunk retry: %v", err)
+		}
+		if finalChunk.SucceededCount != 1 || finalChunk.FailedCount != 0 {
+			t.Fatalf("final chunk counts = (%d, %d), want (1, 0)", finalChunk.SucceededCount, finalChunk.FailedCount)
+		}
+		if finalChunk.Session.Status != corestore.TriageStatusCompleted || finalChunk.Session.PendingItems != 0 || finalChunk.Session.AppliedItems != totalItems {
+			t.Fatalf("session after final chunk = %+v, want completed with %d applied", finalChunk.Session, totalItems)
 		}
 	})
 }
