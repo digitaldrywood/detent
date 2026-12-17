@@ -117,6 +117,9 @@ func (m *Maintainer) Feature() hubmaintenance.Feature {
 		}
 		observed := m.MaintainSources(ctx, organization, &state.cursor, hubmaintenance.Budget{Items: rows, Bytes: budget.Bytes})
 		_, projectErr := m.MaintainPage(ctx, organization)
+		if errors.Is(projectErr, hubmaintenance.ErrByteBudget) {
+			projectErr = nil
+		}
 		var deliveryErr error
 		if m.deps.ProcessSlackDelivery != nil {
 			_, deliveryErr = m.deps.ProcessSlackDelivery(ctx, organization)
@@ -238,14 +241,27 @@ func (m *Maintainer) MaintainSources(ctx context.Context, organization tracker.O
 	runnerRead, runnerErr := cursor.runnerScan.Step(now, cursor.runner.RunnerID != "", func() error {
 		return m.maintainHealthRunner(ctx, organization, &cursor.runner)
 	})
-	itemErr := m.maintainHealthWaitItems(ctx, organization, &cursor.item, min(budget.Items, corestore.MaxPageSize))
+	freshWaitBudget := !projectRead && !runnerRead
+	itemErr := m.maintainHealthWaitItems(ctx, organization, &cursor.item, min(budget.Items, corestore.MaxPageSize), freshWaitBudget)
+	itemDeferred := errors.Is(itemErr, hubmaintenance.ErrByteBudget)
+	if itemDeferred {
+		itemErr = nil
+	}
 	questionErr := m.MaintainQuestions(ctx, organization, &cursor.conversation, &cursor.question, min(budget.Items, corestore.MaxPageSize))
+	questionDeferred := errors.Is(questionErr, hubmaintenance.ErrByteBudget)
+	if questionDeferred {
+		questionErr = nil
+	}
 	findingErr := m.MaintainRetiredSubjects(ctx, organization, &cursor.finding, &cursor.projectWait, min(budget.Items, corestore.MaxPageSize))
+	findingDeferred := errors.Is(findingErr, hubmaintenance.ErrByteBudget)
+	if findingDeferred {
+		findingErr = nil
+	}
 	cursor.completed[0] = cursor.completed[0] || projectRead && cursor.project == ""
 	cursor.completed[1] = cursor.completed[1] || runnerRead && cursor.runner.RunnerID == ""
-	cursor.completed[2] = cursor.completed[2] || cursor.item == (healthWaitItemCursor{})
-	cursor.completed[3] = cursor.completed[3] || cursor.conversation == ""
-	cursor.completed[4] = cursor.completed[4] || cursor.finding == "" && cursor.projectWait.finding.ID == ""
+	cursor.completed[2] = cursor.completed[2] || !itemDeferred && cursor.item == (healthWaitItemCursor{})
+	cursor.completed[3] = cursor.completed[3] || !questionDeferred && cursor.conversation == ""
+	cursor.completed[4] = cursor.completed[4] || !findingDeferred && cursor.finding == "" && cursor.projectWait.finding.ID == ""
 	combined := errors.Join(projectErr, runnerErr, itemErr, questionErr, findingErr)
 	cursor.cycleFailed = cursor.cycleFailed || combined != nil
 	if cursor.completed == ([5]bool{true, true, true, true, true}) && cursor.projectWait.finding.ID == "" {
@@ -1065,7 +1081,7 @@ func (m *Maintainer) publishHealthSourceBaselines(ctx context.Context, organizat
 	})
 }
 
-func (m *Maintainer) maintainHealthWaitItems(ctx context.Context, organization tracker.OrganizationID, cursor *healthWaitItemCursor, limit int) error {
+func (m *Maintainer) maintainHealthWaitItems(ctx context.Context, organization tracker.OrganizationID, cursor *healthWaitItemCursor, limit int, freshBudget bool) error {
 	var items []healthstore.ItemSource
 	var states []string
 	repository, ok := m.deps.TenantRepository.(tenantstore.SnapshotRepository)
@@ -1153,9 +1169,20 @@ func (m *Maintainer) maintainHealthWaitItems(ctx context.Context, organization t
 	}
 	var failures []error
 	processedAll := true
-	for _, item := range items {
+	budgetExhausted := false
+	for index, item := range items {
+		previousID := cursor.id
 		cursor.id = item.ID
 		if err := m.MaintainWaitItem(ctx, organization, item.WorkItemReference); err != nil {
+			if errors.Is(err, hubmaintenance.ErrByteBudget) {
+				if index == 0 && freshBudget {
+					continue
+				}
+				cursor.id = previousID
+				processedAll = false
+				budgetExhausted = true
+				break
+			}
 			failures = append(failures, err)
 		}
 		if ctx.Err() != nil {
@@ -1171,6 +1198,9 @@ func (m *Maintainer) maintainHealthWaitItems(ctx context.Context, organization t
 		} else {
 			cursor.state = states[next]
 		}
+	}
+	if len(failures) == 0 && budgetExhausted {
+		return hubmaintenance.ErrByteBudget
 	}
 	return errors.Join(failures...)
 }
@@ -1301,6 +1331,9 @@ func (m *Maintainer) MaintainWaitItem(ctx context.Context, organization tracker.
 	var data tracker.NativeRunData
 	if run.ID != "" {
 		value, err := content.Event(ctx, run)
+		if errors.Is(err, hubmaintenance.ErrByteBudget) {
+			return err
+		}
 		if isUnavailableImmutableObject(err) {
 			complete = false
 		} else if err != nil {
@@ -1319,6 +1352,9 @@ func (m *Maintainer) MaintainWaitItem(ctx context.Context, organization tracker.
 	}
 	if !item.Archived && !terminal && transition.ID != "" {
 		value, err := content.Event(ctx, transition)
+		if errors.Is(err, hubmaintenance.ErrByteBudget) {
+			return err
+		}
 		if isUnavailableImmutableObject(err) {
 			complete = false
 		} else if err != nil {
@@ -1389,6 +1425,7 @@ func (m *Maintainer) MaintainQuestions(ctx context.Context, organization tracker
 		*afterConversation, *afterQuestion = "", ""
 		return nil
 	}
+	previousConversation, previousQuestion := *afterConversation, *afterQuestion
 	byFingerprint := map[string]Finding{}
 	projects := map[tracker.ProjectID]bool{}
 	for _, row := range rows {
@@ -1429,7 +1466,14 @@ func (m *Maintainer) MaintainQuestions(ctx context.Context, organization tracker
 		fingerprints[fingerprint] = true
 	}
 	slices.SortFunc(findings, func(a, b Finding) int { return strings.Compare(a.Fingerprint, b.Fingerprint) })
-	return m.PublishEvaluationScope(ctx, organization, now, findings, EvaluationScope{Projects: projects, Fingerprints: fingerprints})
+	if err := m.PublishEvaluationScope(ctx, organization, now, findings, EvaluationScope{Projects: projects, Fingerprints: fingerprints}); err != nil {
+		if errors.Is(err, hubmaintenance.ErrByteBudget) {
+			*afterConversation, *afterQuestion = previousConversation, previousQuestion
+			return hubmaintenance.ErrByteBudget
+		}
+		return err
+	}
+	return nil
 }
 
 func readHealthDependencySource(ctx context.Context, reader tenantstore.Reader, project projectstore.Record) (Project, bool, error) {
@@ -1536,7 +1580,9 @@ func (m *Maintainer) MaintainRetiredSubjects(ctx context.Context, organization t
 		return nil
 	}
 	var failures []error
+	budgetExhausted := false
 	for _, row := range rows {
+		previousAfter := *after
 		*after = row.ID
 		if row.LastSeenAt.After(now) || !slices.Contains([]string{"runner", "project", "work_item"}, row.SubjectKind) {
 			continue
@@ -1557,6 +1603,11 @@ func (m *Maintainer) MaintainRetiredSubjects(ctx context.Context, organization t
 			})
 			if err == nil {
 				if err := m.MaintainWaitItem(ctx, organization, corestore.WorkItemReference{ProjectID: item.ProjectID, WorkItemID: item.NativeID}); err != nil {
+					if errors.Is(err, hubmaintenance.ErrByteBudget) {
+						*after = previousAfter
+						budgetExhausted = true
+						break
+					}
 					failures = append(failures, err)
 				}
 				continue
@@ -1581,6 +1632,9 @@ func (m *Maintainer) MaintainRetiredSubjects(ctx context.Context, organization t
 				failures = append(failures, err)
 			}
 		}
+	}
+	if len(failures) == 0 && budgetExhausted {
+		return hubmaintenance.ErrByteBudget
 	}
 	return errors.Join(failures...)
 }
