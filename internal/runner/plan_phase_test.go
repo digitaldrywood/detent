@@ -374,11 +374,13 @@ func TestPlanPhasePriorAttemptEvidence(t *testing.T) {
 }
 
 func TestPlanPhaseAgentRepairsOversizedOutput(t *testing.T) {
-	oversized := strings.Repeat("a", (24<<10)+128)
+	withinLimit := strings.Repeat("p", 40<<10)
+	oversized := strings.Repeat("a", (64<<10)+128)
 	concise := "## Plan\n- Update internal/runner/plan_phase.go\n"
 
 	for _, tc := range []struct {
 		name           string
+		initialOutput  string
 		emitThreadID   string
 		succeedOnCall  int
 		wantCalls      int
@@ -388,16 +390,24 @@ func TestPlanPhaseAgentRepairsOversizedOutput(t *testing.T) {
 		wantPromptText string
 	}{
 		{
+			name:          "accepts thorough plan up to 64 KiB without repair",
+			initialOutput: withinLimit,
+			wantCalls:     1,
+			wantOutput:    withinLimit,
+		},
+		{
 			name:           "resumes active session and succeeds with concise plan",
+			initialOutput:  oversized,
 			emitThreadID:   "thread-plan-1",
 			succeedOnCall:  2,
 			wantCalls:      2,
 			wantResumeID:   "thread-plan-1",
 			wantOutput:     strings.TrimSpace(concise),
-			wantPromptText: "24 KiB",
+			wantPromptText: "64 KiB",
 		},
 		{
 			name:           "retries without resume handle and succeeds with concise plan",
+			initialOutput:  oversized,
 			succeedOnCall:  2,
 			wantCalls:      2,
 			wantOutput:     strings.TrimSpace(concise),
@@ -405,6 +415,7 @@ func TestPlanPhaseAgentRepairsOversizedOutput(t *testing.T) {
 		},
 		{
 			name:          "fails closed after bounded retries when output stays oversized",
+			initialOutput: oversized,
 			emitThreadID:  "thread-plan-2",
 			succeedOnCall: 0,
 			wantCalls:     3,
@@ -425,7 +436,7 @@ func TestPlanPhaseAgentRepairsOversizedOutput(t *testing.T) {
 				if tc.succeedOnCall > 0 && len(requests) >= tc.succeedOnCall {
 					return emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: concise})
 				}
-				return emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: oversized})
+				return emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: tc.initialOutput})
 			}}
 			workflow := config.Workflow{Config: config.Config{Agent: config.Agent{MaxTurns: 10}}}
 			r, err := NewRunner(Dependencies{
@@ -458,6 +469,9 @@ func TestPlanPhaseAgentRepairsOversizedOutput(t *testing.T) {
 			}
 			if got != tc.wantOutput {
 				t.Fatalf("generate() = %q, want %q", got, tc.wantOutput)
+			}
+			if tc.wantCalls < 2 {
+				return
 			}
 			if requests[1].Resume.ThreadID != tc.wantResumeID {
 				t.Fatalf("repair turn Resume.ThreadID = %q, want %q", requests[1].Resume.ThreadID, tc.wantResumeID)

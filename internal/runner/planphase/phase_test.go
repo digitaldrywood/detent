@@ -212,3 +212,158 @@ func TestPlanReviewFailureKeepsPinnedSource(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanReviewParsesFormattedDecisions(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name             string
+		responses        []string
+		wantTurns        int
+		wantRevisionText string
+	}{
+		{name: "bold approved", responses: []string{"Draft v1", "**APPROVED**"}, wantTurns: 2},
+		{name: "heading approved", responses: []string{"Draft v1", "## APPROVED\nCovers the issue."}, wantTurns: 2},
+		{name: "heading bold approved", responses: []string{"Draft v1", "### **APPROVED** — ready"}, wantTurns: 2},
+		{name: "leading blank lines", responses: []string{"Draft v1", "\n\n  `APPROVED`\nNo blocking findings."}, wantTurns: 2},
+		{
+			name:             "bold changes requested with inline findings",
+			responses:        []string{"Draft v1", "**CHANGES REQUESTED:** Missing error handling", "Draft v2", "APPROVED"},
+			wantTurns:        4,
+			wantRevisionText: "Missing error handling",
+		},
+		{
+			name:             "heading changes requested with multiline findings",
+			responses:        []string{"Draft v1", "## CHANGES REQUESTED — First point\nSecond point", "Draft v2", "**APPROVED**: looks good"},
+			wantTurns:        4,
+			wantRevisionText: "First point\nSecond point",
+		},
+		{
+			name:      "prose starting with approved is not treated as approval",
+			responses: []string{"Draft v1", "APPROVED BY ME", "APPROVED"},
+			wantTurns: 3,
+		},
+		{
+			name:      "quoted approved is not treated as approval",
+			responses: []string{"Draft v1", `"APPROVED" cannot be returned yet`, "APPROVED"},
+			wantTurns: 3,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			publication := &planPublication{}
+			turns := 0
+			var prompts []string
+			plan, wait, err := Run(t.Context(), Request{
+				Execution:       publication,
+				Backend:         revisionSource{},
+				Now:             time.Now,
+				AutomatedReview: true,
+				Continuation:    &tracker.NativePhaseContinuation{Plan: &tracker.NativePlanState{}},
+				Prompt:          func() (string, error) { return "Draft the plan.", nil },
+				OpenAgent: func() (func(context.Context, string) (string, error), error) {
+					return func(_ context.Context, prompt string) (string, error) {
+						prompts = append(prompts, prompt)
+						resp := tc.responses[turns]
+						turns++
+						return resp, nil
+					}, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("Run() error = %v", err)
+			}
+			if wait != "" || publication.phase != "plan" || plan == "" {
+				t.Fatalf("Run() = (%q, %q), phase=%q", plan, wait, publication.phase)
+			}
+			if turns != tc.wantTurns {
+				t.Fatalf("turns = %d, want %d", turns, tc.wantTurns)
+			}
+			if tc.wantRevisionText != "" && !strings.Contains(prompts[2], tc.wantRevisionText) {
+				t.Fatalf("revision prompt missing %q:\n%s", tc.wantRevisionText, prompts[2])
+			}
+		})
+	}
+}
+
+func TestPlanReviewBoundsLoops(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		reviewResponse func(reviewCall int) string
+		wantCalls      int
+		wantErrSubstr  string
+		wantDraft      string
+		wantFindings   string
+	}{
+		{
+			name: "repeated changes requested stops at revision cap and preserves latest draft and findings",
+			reviewResponse: func(reviewCall int) string {
+				return "CHANGES REQUESTED\nFinding " + strings.Repeat("x", reviewCall)
+			},
+			wantCalls:     2 * (maxReviewRevisions + 1),
+			wantErrSubstr: "did not approve the plan after 3 revisions",
+			wantDraft:     "Draft 4",
+			wantFindings:  "Finding xxxx",
+		},
+		{
+			name: "repeated unparseable reviews stop at parse retry cap and preserve draft",
+			reviewResponse: func(int) string {
+				return "Looks mostly okay to me."
+			},
+			wantCalls:     1 + maxReviewParseRetries + 1,
+			wantErrSubstr: "did not return a valid decision after 2 retries",
+			wantDraft:     "Draft 1",
+			wantFindings:  "",
+		},
+		{
+			name: "repeated disallowed human review decisions stop at parse retry cap",
+			reviewResponse: func(int) string {
+				return "HUMAN REVIEW\nPlease check."
+			},
+			wantCalls:     1 + maxReviewParseRetries + 1,
+			wantErrSubstr: "did not return a valid decision after 2 retries",
+			wantDraft:     "Draft 1",
+			wantFindings:  "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			publication := &planPublication{}
+			calls, drafts, reviews := 0, 0, 0
+			_, _, err := Run(t.Context(), Request{
+				Execution:       publication,
+				Backend:         revisionSource{},
+				Now:             time.Now,
+				AutomatedReview: true,
+				Continuation:    &tracker.NativePhaseContinuation{Plan: &tracker.NativePlanState{}},
+				Prompt:          func() (string, error) { return "Draft the plan.", nil },
+				OpenAgent: func() (func(context.Context, string) (string, error), error) {
+					return func(_ context.Context, prompt string) (string, error) {
+						calls++
+						if strings.HasPrefix(prompt, "Independently review") {
+							reviews++
+							return tc.reviewResponse(reviews), nil
+						}
+						drafts++
+						return "Draft " + string(rune('0'+drafts)), nil
+					}, nil
+				},
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Fatalf("Run() error = %v, want substring %q", err, tc.wantErrSubstr)
+			}
+			if calls != tc.wantCalls {
+				t.Fatalf("calls = %d, want %d", calls, tc.wantCalls)
+			}
+			if publication.phase != "plan_review" {
+				t.Fatalf("publication.phase = %q, want plan_review", publication.phase)
+			}
+			if publication.plan.CompletionBody != tc.wantDraft {
+				t.Fatalf("preserved draft = %q, want %q", publication.plan.CompletionBody, tc.wantDraft)
+			}
+			if publication.plan.PlanApproval != tc.wantFindings {
+				t.Fatalf("preserved findings = %q, want %q", publication.plan.PlanApproval, tc.wantFindings)
+			}
+		})
+	}
+}
