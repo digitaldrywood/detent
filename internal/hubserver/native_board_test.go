@@ -46,14 +46,19 @@ func TestNativeBoardResumedExecution(t *testing.T) {
 		{"stale runtime", "", false},
 		{"wrong fence", "", false},
 		{"wrong project", "", false},
-		{"finalizing", "Finalizing", false},
+		{"finalizing", "Finalizing", true},
 		{"claim only", "", false},
+		{"claim only finalizing", "", false},
 		{"truncated diagnostics", "", false},
 		{"native running", "Implementing", true},
-		{"diagnostic completion", "Finalizing", false},
+		{"diagnostic completion", "Finalizing", true},
+		{"native finalizing", "Finalizing", true},
+		{"post-provider finalizing", "Finalizing", true},
+		{"post-provider validating", "Validating", true},
 		{"stale completion runtime", "", false},
 		{"stale completion snapshot", "", false},
 		{"provider completed", "", false},
+		{"terminal finalizing diagnostics", "", false},
 		{"native completed", "", false},
 		{"released", "", false},
 	} {
@@ -95,7 +100,7 @@ func TestNativeBoardResumedExecution(t *testing.T) {
 				decodeHubResponse(t, renewed, &lease)
 				w := currentWork{fixture: f, runner: r, issue: issue, worker: worker, lease: lease}
 				switch test.name {
-				case "native running", "diagnostic completion", "stale completion runtime", "stale completion snapshot", "provider completed", "native completed", "released":
+				case "native running", "diagnostic completion", "native finalizing", "post-provider finalizing", "post-provider validating", "stale completion runtime", "stale completion snapshot", "provider completed", "terminal finalizing diagnostics", "native completed", "released":
 					w.event = nativeStartedEvent(lease)
 					w.event.IdempotencyKey = "current-start"
 					requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path, worker, w.event), http.StatusOK)
@@ -121,8 +126,12 @@ func TestNativeBoardResumedExecution(t *testing.T) {
 					claim.NativeAttemptID = w.event.Data.AttemptID
 				}
 				switch test.name {
-				case "diagnostic completion", "stale completion runtime", "stale completion snapshot":
+				case "diagnostic completion", "native finalizing", "claim only finalizing", "terminal finalizing diagnostics", "stale completion runtime", "stale completion snapshot":
 					claim.ProviderCompletedAt, claim.HostOperation, claim.OperationPending = completedAt, "workspace.finalize_native_work", true
+				case "post-provider finalizing":
+					claim.ProviderCompletedAt, claim.HostOperation, claim.OperationPending = completedAt, "review.session", true
+				case "post-provider validating":
+					claim.ProviderCompletedAt = completedAt
 				}
 				if test.name == "unknown stage" {
 					local.Stage = "unreported"
@@ -134,7 +143,7 @@ func TestNativeBoardResumedExecution(t *testing.T) {
 					claim.ProviderCompletedAt, claim.HostOperation, claim.OperationPending = now, "workspace.finalize_native_work", true
 				}
 				records := []runnerauth.DiagnosticAttempt{local, claim}
-				if test.name == "claim only" {
+				if test.name == "claim only" || test.name == "claim only finalizing" {
 					records = records[1:]
 				}
 				view := runnerauth.ProjectConfiguration{ProjectID: string(f.project.ID), Authority: "local_global_configuration", Source: "cloud_workflow", ObservedAt: now, Diagnostics: &runnerauth.ProjectDiagnostics{ObservedAt: now, RuntimeObservedAt: now, Source: "runner_runtime_and_durable_attempt_owners", Records: records}}
@@ -202,13 +211,24 @@ func TestNativeBoardResumedExecution(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if test.name == "provider completed" || test.name == "native completed" || test.name == "released" {
+				if test.name == "native finalizing" || test.name == "post-provider finalizing" || test.name == "post-provider validating" {
+					event := w.event
+					event.Type, event.IdempotencyKey, event.Data.Sequence = "run.observed", "post-provider-phase", 2
+					phase := "finalizing"
+					if test.name == "post-provider validating" {
+						phase = "validation"
+					}
+					event.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: phase, HeartbeatAt: now}
+					path := f.base + "/work-items/" + string(issue.WorkItemID) + "/events"
+					requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path, w.worker, event), http.StatusOK)
+				}
+				if test.name == "provider completed" || test.name == "terminal finalizing diagnostics" || test.name == "native completed" || test.name == "released" {
 					event := w.event
 					event.Type, event.IdempotencyKey, event.Data.Sequence = "run.observed", "provider-completed", 2
 					event.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "completed", HeartbeatAt: now}
 					path := f.base + "/work-items/" + string(issue.WorkItemID) + "/events"
 					requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path, w.worker, event), http.StatusOK)
-					if test.name != "provider completed" {
+					if test.name != "provider completed" && test.name != "terminal finalizing diagnostics" {
 						event.Type, event.IdempotencyKey, event.Data.Sequence, event.Data.Outcome = "run.finished", "current-finish", 3, "succeeded"
 						requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path, w.worker, event), http.StatusOK)
 					}
