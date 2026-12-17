@@ -1008,6 +1008,63 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 			t.Fatalf("heavy bucket pagination = %d items across %d pages, want %d items across >=2 pages", len(heavySeen), heavyPages, batchSize)
 		}
 
+		// 128-byte bucket_key with JSON-escaped characters must still produce a cursor accepted by get_triage_session.
+		escapedBucketKey := strings.Repeat("&", 128)
+		escapedUpsertRec := callTool(service, "member", operatortool.UpsertTriageItems, map[string]any{
+			"project_id": "project_example",
+			"request_id": "escaped-bucket-upsert-1",
+			"session_id": created.Session.ID,
+			"items": []map[string]any{
+				{
+					"work_item_id":      string(issueIDs[0]),
+					"bucket_key":        escapedBucketKey,
+					"bucket_label":      "Escaped Bucket",
+					"bucket_order":      9,
+					"item_order":        0,
+					"ai_recommendation": "todo",
+				},
+				{
+					"work_item_id":      string(issueIDs[1]),
+					"bucket_key":        escapedBucketKey,
+					"bucket_label":      "Escaped Bucket",
+					"bucket_order":      9,
+					"item_order":        1,
+					"ai_recommendation": "todo",
+				},
+			},
+		})
+		requireNativeStatus(t, escapedUpsertRec, http.StatusOK)
+
+		escapedSeen := make(map[tracker.NativeWorkItemID]struct{}, 2)
+		cursor = ""
+		for range 3 {
+			args := map[string]any{
+				"project_id": "project_example",
+				"session_id": created.Session.ID,
+				"bucket_key": escapedBucketKey,
+				"limit":      1,
+			}
+			if cursor != "" {
+				args["cursor"] = cursor
+			}
+			rec := callTool(service, "member", operatortool.GetTriageSession, args)
+			var page TriageSessionResponse
+			decodeToolResult(t, rec, &page)
+			for _, item := range page.Items {
+				escapedSeen[item.WorkItemID] = struct{}{}
+			}
+			if !page.HasMore {
+				break
+			}
+			if len(page.NextCursor) > 1024 {
+				t.Fatalf("escaped bucket next_cursor length = %d, want <= 1024", len(page.NextCursor))
+			}
+			cursor = page.NextCursor
+		}
+		if len(escapedSeen) != 2 {
+			t.Fatalf("escaped bucket paginated items = %d, want 2", len(escapedSeen))
+		}
+
 		// HTTP/UI full session read still returns all items with full issue bodies.
 		fullView, err := service.getTriageSessionCommand(t.Context(), ownerScope, created.Session.ID)
 		if err != nil {
@@ -1020,4 +1077,86 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 			t.Fatalf("HTTP/UI full view should retain issue body: %+v", fullView.Items[0].Issue)
 		}
 	})
+}
+
+func TestTriageItemCursorRoundTripAndBound(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		item corestore.TriageSessionItem
+	}{
+		{
+			name: "ordinary key",
+			item: corestore.TriageSessionItem{
+				BucketOrder: 2,
+				BucketKey:   "ready",
+				ItemOrder:   42,
+				WorkItemID:  "wi_0123456789abcdef0123456789abcdef",
+			},
+		},
+		{
+			name: "128-byte ampersand bucket key",
+			item: corestore.TriageSessionItem{
+				BucketOrder: 1000,
+				BucketKey:   strings.Repeat("&", 128),
+				ItemOrder:   10000,
+				WorkItemID:  "wi_0123456789abcdef0123456789abcdef",
+			},
+		},
+		{
+			name: "max-length control-char bucket key and work item id",
+			item: corestore.TriageSessionItem{
+				BucketOrder: 1000,
+				BucketKey:   strings.Repeat("\x01", 128),
+				ItemOrder:   10000,
+				WorkItemID:  tracker.NativeWorkItemID(strings.Repeat("w", 256)),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			encoded, err := encodeTriageItemCursor(tc.item)
+			if err != nil {
+				t.Fatalf("encodeTriageItemCursor: %v", err)
+			}
+			if len(encoded) > 1024 {
+				t.Fatalf("encoded cursor length = %d, want <= 1024", len(encoded))
+			}
+			rawArgs, err := json.Marshal(map[string]any{
+				"project_id": "project_example",
+				"session_id": "ts_1",
+				"cursor":     encoded,
+			})
+			if err != nil {
+				t.Fatalf("marshal args: %v", err)
+			}
+			decodedArgs, err := operatortool.DecodeGetTriageSession(rawArgs)
+			if err != nil {
+				t.Fatalf("DecodeGetTriageSession rejected encoded cursor (len=%d): %v", len(encoded), err)
+			}
+			decoded, err := decodeTriageItemCursor(decodedArgs.Cursor)
+			if err != nil {
+				t.Fatalf("decodeTriageItemCursor: %v", err)
+			}
+			want := corestore.TriageSessionItemCursor{
+				BucketOrder: tc.item.BucketOrder,
+				BucketKey:   tc.item.BucketKey,
+				ItemOrder:   tc.item.ItemOrder,
+				WorkItemID:  tc.item.WorkItemID,
+			}
+			if decoded != want {
+				t.Fatalf("decoded cursor = %+v, want %+v", decoded, want)
+			}
+		})
+	}
+
+	for _, bad := range []string{"", "not-base64!!!", "AA", "AQ"} {
+		if _, err := decodeTriageItemCursor(bad); err == nil {
+			t.Fatalf("decodeTriageItemCursor(%q) succeeded, want error", bad)
+		}
+	}
 }

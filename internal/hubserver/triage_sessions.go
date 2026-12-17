@@ -3,10 +3,12 @@ package hubserver
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -536,7 +538,7 @@ func fitTriageSessionItemsToBudget(session corestore.TriageSession, items []Tria
 		Session:    session,
 		Items:      []TriageSessionItemView{},
 		HasMore:    true,
-		NextCursor: strings.Repeat("x", 256),
+		NextCursor: strings.Repeat("x", 1024),
 	})
 	if err != nil {
 		return items, hasMore
@@ -557,33 +559,65 @@ func fitTriageSessionItemsToBudget(session corestore.TriageSession, items []Tria
 	return bounded, hasMore
 }
 
+const triageItemCursorVersion = 1
+
 func encodeTriageItemCursor(item corestore.TriageSessionItem) (string, error) {
-	raw, err := json.Marshal(corestore.TriageSessionItemCursor{
-		BucketOrder: item.BucketOrder,
-		BucketKey:   item.BucketKey,
-		ItemOrder:   item.ItemOrder,
-		WorkItemID:  item.WorkItemID,
-	})
-	if err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(raw), nil
+	bucketKey := item.BucketKey
+	workItemID := string(item.WorkItemID)
+	buf := make([]byte, 0, 1+4*binary.MaxVarintLen64+len(bucketKey)+len(workItemID))
+	buf = append(buf, triageItemCursorVersion)
+	buf = binary.AppendVarint(buf, int64(item.BucketOrder))
+	buf = binary.AppendVarint(buf, int64(item.ItemOrder))
+	buf = binary.AppendUvarint(buf, uint64(len(bucketKey)))
+	buf = append(buf, bucketKey...)
+	buf = binary.AppendUvarint(buf, uint64(len(workItemID)))
+	buf = append(buf, workItemID...)
+	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
 func decodeTriageItemCursor(cursor string) (corestore.TriageSessionItemCursor, error) {
 	cursor = strings.TrimSpace(cursor)
 	raw, err := base64.RawURLEncoding.DecodeString(cursor)
-	if err != nil {
+	if err != nil || len(raw) == 0 || raw[0] != triageItemCursorVersion {
 		return corestore.TriageSessionItemCursor{}, hubapi.NativePublicInvalid("cursor is invalid")
 	}
-	var decoded corestore.TriageSessionItemCursor
-	if err := json.Unmarshal(raw, &decoded); err != nil {
+	rest := raw[1:]
+	bucketOrder, n := binary.Varint(rest)
+	if n <= 0 || bucketOrder < math.MinInt || bucketOrder > math.MaxInt {
 		return corestore.TriageSessionItemCursor{}, hubapi.NativePublicInvalid("cursor is invalid")
 	}
-	if strings.TrimSpace(decoded.BucketKey) == "" || strings.TrimSpace(string(decoded.WorkItemID)) == "" {
+	rest = rest[n:]
+	itemOrder, n := binary.Varint(rest)
+	if n <= 0 || itemOrder < math.MinInt || itemOrder > math.MaxInt {
 		return corestore.TriageSessionItemCursor{}, hubapi.NativePublicInvalid("cursor is invalid")
 	}
-	return decoded, nil
+	rest = rest[n:]
+	bucketKeyLen, n := binary.Uvarint(rest)
+	if n <= 0 || bucketKeyLen > uint64(len(rest)-n) {
+		return corestore.TriageSessionItemCursor{}, hubapi.NativePublicInvalid("cursor is invalid")
+	}
+	rest = rest[n:]
+	bucketKey := string(rest[:bucketKeyLen])
+	rest = rest[bucketKeyLen:]
+	workItemIDLen, n := binary.Uvarint(rest)
+	if n <= 0 || workItemIDLen > uint64(len(rest)-n) {
+		return corestore.TriageSessionItemCursor{}, hubapi.NativePublicInvalid("cursor is invalid")
+	}
+	rest = rest[n:]
+	workItemID := string(rest[:workItemIDLen])
+	rest = rest[workItemIDLen:]
+	if len(rest) != 0 || !utf8.ValidString(bucketKey) || !utf8.ValidString(workItemID) {
+		return corestore.TriageSessionItemCursor{}, hubapi.NativePublicInvalid("cursor is invalid")
+	}
+	if strings.TrimSpace(bucketKey) == "" || strings.TrimSpace(workItemID) == "" {
+		return corestore.TriageSessionItemCursor{}, hubapi.NativePublicInvalid("cursor is invalid")
+	}
+	return corestore.TriageSessionItemCursor{
+		BucketOrder: int(bucketOrder),
+		BucketKey:   bucketKey,
+		ItemOrder:   int(itemOrder),
+		WorkItemID:  tracker.NativeWorkItemID(workItemID),
+	}, nil
 }
 
 func triageIssueSummaryFromNative(issue tracker.NativeIssue) TriageIssueSummary {
