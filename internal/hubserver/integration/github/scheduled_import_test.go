@@ -25,11 +25,20 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubgithub"
 	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 	"github.com/digitaldrywood/detent/internal/hubserver"
+	"github.com/digitaldrywood/detent/internal/hubserver/internal/hubdeps"
 	"github.com/digitaldrywood/detent/internal/issueorigin"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+func openScheduledImportService(t *testing.T, cfg hubserver.Config) (*hubserver.Service, error) {
+	t.Helper()
+	return openGitHubService(t, hubserver.WithDeps(cfg, hubdeps.Deps{
+		RunMaintenance: func(context.Context, *hubmaintenance.Scheduler, func(error)) error { return nil },
+		Jitter:         func() float64 { return 1 },
+	}))
+}
 
 type staticReconcileBackend struct {
 	owner string
@@ -153,7 +162,7 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 			} else if test.state != "Todo" && !test.unauthenticated && test.preOpenedAction == "" && test.author == "" && !test.noDispatch && !strings.Contains(strings.Join(test.labels, ","), "requires-human-review") {
 				client.steps = append(client.steps, restStep{method: http.MethodGet, path: path, err: errors.New("actions verifier unavailable")})
 			}
-			service, err := openGitHubService(t, hubserver.Config{InitialAdminToken: []byte(token), GitHubWebhookSecret: []byte(secret), ImportBackend: hubgithub.NewImporter(client), ReconcileBackend: staticReconcileBackend{owner: owner, name: name}, WebhookMaintenanceInterval: time.Hour, Content: newContentStore(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+			service, err := openScheduledImportService(t, hubserver.Config{InitialAdminToken: []byte(token), GitHubWebhookSecret: []byte(secret), ImportBackend: hubgithub.NewImporter(client), ReconcileBackend: staticReconcileBackend{owner: owner, name: name}, WebhookMaintenanceInterval: time.Hour, Content: newContentStore(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -696,7 +705,7 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 				if tc.extraSteps != nil {
 					client.steps = append(client.steps, tc.extraSteps(repository, body)...)
 				}
-				service, err := openGitHubService(t, hubserver.Config{InitialAdminToken: []byte(token), GitHubWebhookSecret: []byte(secret), ImportBackend: hubgithub.NewImporter(client), ReconcileBackend: staticReconcileBackend{owner: owner, name: name}, WebhookMaintenanceInterval: time.Hour, Content: newContentStore(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+				service, err := openScheduledImportService(t, hubserver.Config{InitialAdminToken: []byte(token), GitHubWebhookSecret: []byte(secret), ImportBackend: hubgithub.NewImporter(client), ReconcileBackend: staticReconcileBackend{owner: owner, name: name}, WebhookMaintenanceInterval: time.Hour, Content: newContentStore(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1033,7 +1042,7 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 				client := &scriptedRESTClient{t: t}
-				service, err := openGitHubService(t, hubserver.Config{InitialAdminToken: []byte(token), GitHubWebhookSecret: []byte(secret), ImportBackend: hubgithub.NewImporter(client), ReconcileBackend: staticReconcileBackend{owner: owner, name: name}, WebhookMaintenanceInterval: time.Hour, Content: newContentStore(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+				service, err := openScheduledImportService(t, hubserver.Config{InitialAdminToken: []byte(token), GitHubWebhookSecret: []byte(secret), ImportBackend: hubgithub.NewImporter(client), ReconcileBackend: staticReconcileBackend{owner: owner, name: name}, WebhookMaintenanceInterval: time.Hour, Content: newContentStore(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1245,7 +1254,7 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 				client := &scriptedRESTClient{t: t, steps: []restStep{
 					{method: http.MethodGet, path: "/repos/" + repository + "/actions/runs/124/attempts/1", err: errors.New("actions verifier unavailable")},
 				}}
-				service, err := openGitHubService(t, hubserver.Config{InitialAdminToken: []byte(token), GitHubWebhookSecret: []byte(secret), ImportBackend: hubgithub.NewImporter(client), ReconcileBackend: staticReconcileBackend{owner: owner, name: name}, WebhookMaintenanceInterval: time.Hour, Content: newContentStore(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+				service, err := openScheduledImportService(t, hubserver.Config{InitialAdminToken: []byte(token), GitHubWebhookSecret: []byte(secret), ImportBackend: hubgithub.NewImporter(client), ReconcileBackend: staticReconcileBackend{owner: owner, name: name}, WebhookMaintenanceInterval: time.Hour, Content: newContentStore(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1475,7 +1484,7 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 				{method: http.MethodGet, path: "/repos/" + repository + "/actions/runs/125/attempts/1", err: errors.New("actions verifier unavailable")},
 				{method: http.MethodGet, path: "/repos/" + repository + "/actions/runs/126/attempts/1", err: errors.New("actions verifier unavailable")},
 			}}
-			service, err := openGitHubService(t, hubserver.Config{InitialAdminToken: []byte(token), GitHubWebhookSecret: []byte(secret), ImportBackend: hubgithub.NewImporter(client), ReconcileBackend: staticReconcileBackend{owner: owner, name: name}, WebhookMaintenanceInterval: time.Hour, Content: newContentStore(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+			service, err := openScheduledImportService(t, hubserver.Config{InitialAdminToken: []byte(token), GitHubWebhookSecret: []byte(secret), ImportBackend: hubgithub.NewImporter(client), ReconcileBackend: staticReconcileBackend{owner: owner, name: name}, WebhookMaintenanceInterval: time.Hour, Content: newContentStore(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 			if err != nil {
 				t.Fatal(err)
 			}

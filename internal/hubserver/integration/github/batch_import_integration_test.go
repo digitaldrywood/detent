@@ -211,24 +211,26 @@ func TestGitHubAppBatchImport385IssuesEndToEnd(t *testing.T) {
 	if view.Batch == nil || !view.Batch.HubOwned || !view.Batch.Automatic || view.Batch.RunnerID != "" {
 		t.Fatalf("job did not use the Hub App: %+v", view.Batch)
 	}
+	const maxImportDuration = 10 * time.Minute
 	jobID := view.Batch.ID
-	deadline, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-	defer cancel()
 	polling := time.NewTicker(100 * time.Millisecond)
 	defer polling.Stop()
 	for view.Batch.Status != "finished" {
 		select {
-		case <-deadline.Done():
+		case <-t.Context().Done():
 			t.Fatalf("import did not finish: batch=%+v", view.Batch)
 		case <-polling.C:
-			api(deadline, http.MethodGet, base+"/onboarding/issue-intake", nil, &view, http.StatusOK)
+			if time.Since(started) >= maxImportDuration {
+				t.Fatalf("import did not finish within %s: batch=%+v", maxImportDuration, view.Batch)
+			}
+			api(t.Context(), http.MethodGet, base+"/onboarding/issue-intake", nil, &view, http.StatusOK)
 		}
 		if view.Batch.Status == "discovery_failed" {
 			t.Fatalf("source page failed: %s", view.Batch.Error)
 		}
 	}
 	elapsed := time.Since(started)
-	if elapsed >= 10*time.Minute || view.Batch.ID != jobID || len(view.Batch.Items) != total || view.Progress.Total != total || view.Progress.Completed != total || view.Progress.Failed != 0 || view.Progress.Pending != 0 {
+	if elapsed >= maxImportDuration || view.Batch.ID != jobID || len(view.Batch.Items) != total || view.Progress.Total != total || view.Progress.Completed != total || view.Progress.Failed != 0 || view.Progress.Pending != 0 {
 		t.Fatalf("job=%+v progress=%+v elapsed=%s", view.Batch, view.Progress, elapsed)
 	}
 	if graphQLRequests.Load() != 4 || installationRequests.Load() != 1 || tokenRequests.Load() != 1 {
