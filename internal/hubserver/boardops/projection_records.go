@@ -644,6 +644,8 @@ func applyBoardExecutionDiagnostics(execution *tracker.NativeBoardExecution, lea
 	if d == nil || d.ObservedAt.Before(started) || d.ObservedAt.After(now) {
 		return
 	}
+	nativeRunning := execution.Running
+	nativeStage := execution.Stage
 	asOf := d.RuntimeObservedAt
 	if asOf.IsZero() {
 		asOf = d.ObservedAt
@@ -672,7 +674,10 @@ func applyBoardExecutionDiagnostics(execution *tracker.NativeBoardExecution, lea
 		} else if claim != nil && claim.NativeAttemptID != "" {
 			execution.ID = claim.NativeAttemptID
 		}
-		execution.Running, execution.Stage = true, local.Stage
+		execution.Running = true
+		if execution.Stage == "" {
+			execution.Stage = local.Stage
+		}
 		execution.ExpiresAt = hubapi.MinTime(execution.ExpiresAt, asOf.Add(runnerauth.HeartbeatTimeout))
 	}
 	if count != 1 {
@@ -680,9 +685,15 @@ func applyBoardExecutionDiagnostics(execution *tracker.NativeBoardExecution, lea
 	}
 	completed := local != nil && !local.ProviderCompletedAt.Before(started) && !local.ProviderCompletedAt.After(now) || claim != nil && !claim.ProviderCompletedAt.Before(started) && !claim.ProviderCompletedAt.After(now)
 	if completed {
-		execution.Running, execution.Stage = false, ""
-		if fresh && (claim != nil && claim.OperationPending && claim.HostOperation == "workspace.finalize_native_work" || local != nil && local.OperationPending && local.HostOperation == "workspace.finalize_native_work") {
+		finalizing := fresh && (claim != nil && claim.OperationPending && claim.HostOperation == "workspace.finalize_native_work" || local != nil && local.OperationPending && local.HostOperation == "workspace.finalize_native_work")
+		switch {
+		case !terminal && finalizing && execution.Running:
 			execution.Stage = "finalizing"
+		case !terminal && fresh && nativeRunning:
+			execution.Running = true
+			execution.Stage = nativeStage
+		default:
+			execution.Running, execution.Stage = false, ""
 		}
 	}
 }
