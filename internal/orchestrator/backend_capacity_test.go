@@ -1901,16 +1901,16 @@ func TestSubscriptionObservedUsageLimitRecordsRunnerScopedOutage(t *testing.T) {
 	resetAt := now.Add(28*time.Hour + 27*time.Minute + 25*time.Second)
 
 	tests := []struct {
-		name          string
-		scope         backendcapacity.Scope
-		otherScope    backendcapacity.Scope
-		resetAt       *time.Time
-		withHub       bool
-		seedHubOutage bool
-		viaRunResult  bool
-		viaValidator  bool
-		wantResumeAt  time.Time
-		wantNextProbe time.Time
+		name              string
+		scope             backendcapacity.Scope
+		otherScope        backendcapacity.Scope
+		resetAt           *time.Time
+		withHub           bool
+		seedHubOutageKind string
+		viaRunResult      bool
+		viaValidator      bool
+		wantResumeAt      time.Time
+		wantNextProbe     time.Time
 	}{
 		{
 			name:          "observed 429 with reset pauses same runner account until reset without blocking other backends or runners",
@@ -1941,15 +1941,26 @@ func TestSubscriptionObservedUsageLimitRecordsRunnerScopedOutage(t *testing.T) {
 			wantNextProbe: resetAt.Add(backendCapacityResetJitter),
 		},
 		{
-			name:          "runner-scoped 429 does not inherit probe metadata from existing org-wide hub outage",
-			scope:         backendcapacity.Scope{BackendID: "antigravity", BackendKind: workflowconfig.AgentBackendAntigravity, Provider: "antigravity", Account: "acct-a@example.com"},
-			otherScope:    backendcapacity.Scope{BackendID: "codex", BackendKind: workflowconfig.AgentBackendCodex, Provider: "openai", Account: "acct-a@example.com"},
-			resetAt:       &resetAt,
-			withHub:       true,
-			seedHubOutage: true,
-			viaRunResult:  true,
-			wantResumeAt:  resetAt.Add(backendCapacityResetJitter),
-			wantNextProbe: resetAt.Add(backendCapacityResetJitter),
+			name:              "runner-scoped 429 does not inherit probe metadata from existing org-wide hub outage",
+			scope:             backendcapacity.Scope{BackendID: "antigravity", BackendKind: workflowconfig.AgentBackendAntigravity, Provider: "antigravity", Account: "acct-a@example.com"},
+			otherScope:        backendcapacity.Scope{BackendID: "codex", BackendKind: workflowconfig.AgentBackendCodex, Provider: "openai", Account: "acct-a@example.com"},
+			resetAt:           &resetAt,
+			withHub:           true,
+			seedHubOutageKind: "http_503",
+			viaRunResult:      true,
+			wantResumeAt:      resetAt.Add(backendCapacityResetJitter),
+			wantNextProbe:     resetAt.Add(backendCapacityResetJitter),
+		},
+		{
+			name:              "runner-scoped 429 takes precedence over coexisting org-wide legacy subscription quota outage",
+			scope:             backendcapacity.Scope{BackendID: "antigravity", BackendKind: workflowconfig.AgentBackendAntigravity, Provider: "antigravity", Account: "acct-a@example.com"},
+			otherScope:        backendcapacity.Scope{BackendID: "codex", BackendKind: workflowconfig.AgentBackendCodex, Provider: "openai", Account: "acct-a@example.com"},
+			resetAt:           &resetAt,
+			withHub:           true,
+			seedHubOutageKind: "usage_limit",
+			viaRunResult:      true,
+			wantResumeAt:      resetAt.Add(backendCapacityResetJitter),
+			wantNextProbe:     resetAt.Add(backendCapacityResetJitter),
 		},
 	}
 
@@ -1982,13 +1993,13 @@ func TestSubscriptionObservedUsageLimitRecordsRunnerScopedOutage(t *testing.T) {
 			}
 			stateA := newState(cfg)
 			stateA.providerOutagesSynced = true
-			if tt.seedHubOutage {
+			if tt.seedHubOutageKind != "" {
 				hubScope := tt.scope
 				hubScope.Account = ""
 				stateA.BackendOutages[hubScope.Key()] = BackendOutage{
 					Scope:         hubScope,
 					RunnerScoped:  false,
-					Kind:          "http_503",
+					Kind:          tt.seedHubOutageKind,
 					DetectedAt:    current.Add(-time.Minute),
 					ResumeAt:      current.Add(5 * time.Minute),
 					NextProbeAt:   current.Add(5 * time.Minute),
@@ -2045,6 +2056,16 @@ func TestSubscriptionObservedUsageLimitRecordsRunnerScopedOutage(t *testing.T) {
 				t.Fatalf("outage timings = (resume=%s, nextProbe=%s), want (%s, %s)", outage.ResumeAt, outage.NextProbeAt, tt.wantResumeAt, tt.wantNextProbe)
 			}
 
+			beforeReset := tt.wantResumeAt.Add(-time.Second)
+			if tt.seedHubOutageKind == "usage_limit" {
+				if _, _, paused := orchA.backendCapacityDispatch(&stateA, runpkg.RunRequest{Issue: connector.Issue{ID: "wi_before_sync"}}, beforeReset); !paused {
+					t.Fatalf("backendCapacityDispatch with coexisting hub legacy quota outage = paused:false, want true")
+				}
+				if _, _, paused := orchA.validatorCapacityDispatch(&stateA, connector.Issue{ID: "wi_before_sync"}, beforeReset); !paused {
+					t.Fatalf("validatorCapacityDispatch with coexisting hub legacy quota outage = paused:false, want true")
+				}
+			}
+
 			// Hub sync preserves the local runner-scoped outage and never writes it to the org-wide Hub table.
 			if hub != nil {
 				if len(hub.outages) != 0 {
@@ -2057,7 +2078,6 @@ func TestSubscriptionObservedUsageLimitRecordsRunnerScopedOutage(t *testing.T) {
 			}
 
 			// Same runner, same (backend, account): paused before ResumeAt.
-			beforeReset := tt.wantResumeAt.Add(-time.Second)
 			if _, _, paused := orchA.backendCapacityDispatch(&stateA, runpkg.RunRequest{Issue: connector.Issue{ID: "wi_next"}}, beforeReset); !paused {
 				t.Fatalf("backendCapacityDispatch before reset = paused:false, want true")
 			}

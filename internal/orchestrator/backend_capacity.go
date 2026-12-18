@@ -865,7 +865,7 @@ func matchingBackendOutageForReport(outages map[string]BackendOutage, scope back
 			bestKey, bestScope, bestOutage, matched = key, match, outage, true
 			continue
 		}
-		if diff := providercapacity.CompareOutageScopeForReport(match, bestScope, report); diff < 0 || (diff == 0 && key < bestKey) {
+		if diff := providercapacity.CompareOutageScopeForReport(match, bestScope, report); diff < 0 || (diff == 0 && backendOutageMoreSpecific(outage, key, bestOutage, bestKey)) {
 			bestKey, bestScope, bestOutage = key, match, outage
 		}
 	}
@@ -1028,6 +1028,18 @@ func (o *Orchestrator) releaseBackendCapacityProbe(ctx context.Context, state *S
 	state.BackendOutages[key] = outage
 }
 
+func backendOutageMoreSpecific(candidate BackendOutage, candidateKey string, current BackendOutage, currentKey string) bool {
+	candidateAccount := candidate.Scope.Normalize().Account != ""
+	currentAccount := current.Scope.Normalize().Account != ""
+	if candidateAccount != currentAccount {
+		return candidateAccount
+	}
+	if candidate.RunnerScoped != current.RunnerScoped {
+		return candidate.RunnerScoped
+	}
+	return candidateKey < currentKey
+}
+
 func matchingBackendOutage(outages map[string]BackendOutage, scope backendcapacity.Scope) (string, BackendOutage, bool) {
 	var (
 		bestKey      string
@@ -1040,7 +1052,7 @@ func matchingBackendOutage(outages map[string]BackendOutage, scope backendcapaci
 			continue
 		}
 		provider := strings.ToLower(strings.TrimSpace(outage.Scope.Provider))
-		if !matched || provider > bestProvider || (provider == bestProvider && key < bestKey) {
+		if !matched || provider > bestProvider || (provider == bestProvider && backendOutageMoreSpecific(outage, key, bestOutage, bestKey)) {
 			bestKey = key
 			bestOutage = outage
 			bestProvider = provider
