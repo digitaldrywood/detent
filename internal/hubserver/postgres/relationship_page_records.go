@@ -3,6 +3,8 @@ package postgres
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -72,6 +74,52 @@ func (s *session) PublishRelationshipPage(ctx context.Context, candidate viewsto
 	if candidate.Kind != "relationships" || candidate.Generation <= 0 || len(records) > corestore.MaxPageSize {
 		return corestore.ErrInvalidPage
 	}
+	for _, record := range records {
+		r := record.Relationship
+		if r.OrganizationID != s.organization || r.ProjectID != candidate.ProjectID || r.WorkItemID != candidate.WorkItemID {
+			return corestore.ErrTenantMismatch
+		}
+	}
+	var beforeProjects, beforeItems, afterProjects, afterItems []string
+	if candidate.Propagate && !candidate.Cleaning && len(records) > 0 {
+		type dirtyTarget struct {
+			project tracker.ProjectID
+			item    tracker.NativeWorkItemID
+		}
+		targets := make([]dirtyTarget, 0, len(records))
+		for _, record := range records {
+			r := record.Relationship
+			if r.RelatedProjectID == candidate.ProjectID && r.RelatedWorkItemID == candidate.WorkItemID {
+				continue
+			}
+			targets = append(targets, dirtyTarget{project: r.RelatedProjectID, item: r.RelatedWorkItemID})
+		}
+		slices.SortFunc(targets, func(a, b dirtyTarget) int {
+			if c := strings.Compare(string(a.project), string(b.project)); c != 0 {
+				return c
+			}
+			return strings.Compare(string(a.item), string(b.item))
+		})
+		targets = slices.Compact(targets)
+		for _, target := range targets {
+			cmp := strings.Compare(string(target.project), string(candidate.ProjectID))
+			if cmp == 0 {
+				cmp = strings.Compare(string(target.item), string(candidate.WorkItemID))
+			}
+			if cmp < 0 {
+				beforeProjects = append(beforeProjects, string(target.project))
+				beforeItems = append(beforeItems, string(target.item))
+			} else {
+				afterProjects = append(afterProjects, string(target.project))
+				afterItems = append(afterItems, string(target.item))
+			}
+		}
+	}
+	if len(beforeItems) > 0 {
+		if err := s.propagateRelationshipDirty(ctx, beforeProjects, beforeItems); err != nil {
+			return err
+		}
+	}
 	var generation int64
 	err := s.db.QueryRow(ctx, `SELECT generation FROM native_work_item_page_dirty WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND record_id=$3 AND kind='relationships' FOR UPDATE`, s.organization, candidate.ProjectID, candidate.WorkItemID).Scan(&generation)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -95,9 +143,6 @@ func (s *session) PublishRelationshipPage(ctx context.Context, candidate viewsto
 	closed, started := []*time.Time{}, []*time.Time{}
 	for _, record := range records {
 		r := record.Relationship
-		if r.OrganizationID != s.organization || r.ProjectID != candidate.ProjectID || r.WorkItemID != candidate.WorkItemID {
-			return corestore.ErrTenantMismatch
-		}
 		types = append(types, r.Type)
 		directions = append(directions, r.Direction)
 		projects = append(projects, string(r.RelatedProjectID))
@@ -123,12 +168,9 @@ func (s *session) PublishRelationshipPage(ctx context.Context, candidate viewsto
 	if err != nil {
 		return mapError(ctx, err)
 	}
-	if candidate.Propagate && len(items) > 0 {
-		_, err = s.db.Exec(ctx, `INSERT INTO native_work_item_page_dirty(organization_id,project_id,work_item_id,record_id,kind)
- SELECT DISTINCT $1,p.project,p.item,p.item,'relationships' FROM unnest($2::text[],$3::text[]) p(project,item) WHERE true
- ON CONFLICT(organization_id,project_id,work_item_id,record_id,kind) DO UPDATE SET generation=DEFAULT,source_at=clock_timestamp(),after_type='',after_direction='',after_project='',after_item='',cleaning=false`, s.organization, projects, items)
-		if err != nil {
-			return mapError(ctx, err)
+	if len(afterItems) > 0 {
+		if err := s.propagateRelationshipDirty(ctx, afterProjects, afterItems); err != nil {
+			return err
 		}
 	}
 	if next.RelatedWorkItemID == "" {
@@ -145,6 +187,13 @@ func (s *session) PublishRelationshipPage(ctx context.Context, candidate viewsto
 		return s.cleanRelationshipPage(ctx, candidate)
 	}
 	_, err = s.db.Exec(ctx, `UPDATE native_work_item_page_dirty SET after_type=$4,after_direction=$5,after_project=$6,after_item=$7,cleaning=$8 WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND record_id=$3 AND kind='relationships'`, s.organization, candidate.ProjectID, candidate.WorkItemID, next.Type, next.Direction, next.RelatedProjectID, next.RelatedWorkItemID, next.RelatedWorkItemID == "")
+	return mapError(ctx, err)
+}
+
+func (s *session) propagateRelationshipDirty(ctx context.Context, projects, items []string) error {
+	_, err := s.db.Exec(ctx, `INSERT INTO native_work_item_page_dirty(organization_id,project_id,work_item_id,record_id,kind)
+ SELECT $1,p.project,p.item,p.item,'relationships' FROM unnest($2::text[],$3::text[]) WITH ORDINALITY AS p(project,item,ord) ORDER BY p.ord
+ ON CONFLICT(organization_id,project_id,work_item_id,record_id,kind) DO UPDATE SET generation=DEFAULT,source_at=clock_timestamp(),after_type='',after_direction='',after_project='',after_item='',cleaning=false`, s.organization, projects, items)
 	return mapError(ctx, err)
 }
 
