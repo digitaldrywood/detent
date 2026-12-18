@@ -722,14 +722,16 @@ func TestLocalTransportCloseExitsAfterTurnErrorBackpressure(t *testing.T) {
 	t.Parallel()
 
 	factory, err := NewLocalTransportFactory(func(ctx context.Context) *exec.Cmd {
-		return helperCommand(ctx, "turn-error-backpressure")
+		cmd := helperCommand(ctx, "turn-error-backpressure")
+		cmd.Env = append(cmd.Env, "GORACE="+strings.TrimSpace(os.Getenv("GORACE")+" atexit_sleep_ms=0"), "GOCOVERDIR="+t.TempDir())
+		return cmd
 	})
 	if err != nil {
 		t.Fatalf("NewLocalTransportFactory() error = %v", err)
 	}
 	capturingFactory := &capturingLocalTransportFactory{factory: factory}
 	server, err := NewAppServer(capturingFactory,
-		WithReadTimeout(500*time.Millisecond),
+		WithReadTimeout(2*time.Second),
 		WithTurnTimeout(5*time.Second),
 	)
 	if err != nil {

@@ -878,6 +878,74 @@ func TestResolveSSHWorkflowPreservesHookShell(t *testing.T) {
 	}
 }
 
+func TestResolveSSHWorkflowPreservesBackendOptions(t *testing.T) {
+	t.Parallel()
+	workflow, err := config.ParseWorkflow([]byte(`---
+tracker:
+  kind: hub_native
+agents:
+  backends:
+    - id: agy
+      kind: antigravity
+      provider: google
+      options:
+        home: /var/tmp/detent-agy-home
+        effort: high
+        turn_timeout_ms: 1200000
+    - id: claude
+      kind: claude_code
+      provider: anthropic
+      options:
+        permission_mode: bypassPermissions
+    - id: codex
+      kind: codex
+      provider: openai
+      options:
+        approval_policy:
+          reject:
+            sandbox_approval: true
+  routes:
+    - name: default-agy
+      role: code
+      backend: agy
+      model: gemini-pro
+      default: true
+---
+Prompt
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	forwarded, err := ResolveSSHWorkflow(t.Context(), workflow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(forwarded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var received config.Workflow
+	if err := json.Unmarshal(data, &received); err != nil {
+		t.Fatal(err)
+	}
+	byID := make(map[string]config.AgentBackend, len(received.Config.Agents.Backends))
+	for _, b := range received.Config.Agents.Backends {
+		byID[b.ID] = b
+	}
+	gotAgy := byID["agy"].AntigravityOptions()
+	if gotAgy.Home != "/var/tmp/detent-agy-home" || gotAgy.Effort != "high" || gotAgy.TurnTimeoutMS != 1200000 {
+		t.Fatalf("antigravity options changed during SSH forwarding: %+v", gotAgy)
+	}
+	gotClaude := byID["claude"].ClaudeCodeOptions()
+	if gotClaude.PermissionMode != "bypassPermissions" {
+		t.Fatalf("claude options changed during SSH forwarding: %+v", gotClaude)
+	}
+	gotCodex := byID["codex"].CodexOptions()
+	if !gotCodex.ApprovalPolicy.IsMap {
+		t.Fatalf("codex approval_policy changed during SSH forwarding: %+v", gotCodex.ApprovalPolicy)
+	}
+}
+
 func TestSSHArtifactSpoolingFollowsExecution(t *testing.T) {
 	for _, test := range []struct {
 		name  string

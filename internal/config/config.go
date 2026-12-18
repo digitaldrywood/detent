@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -1742,6 +1743,43 @@ func (o BackendOptions) MarshalYAML() (any, error) {
 		return yamlNullNode(), nil
 	}
 	return o.node, nil
+}
+
+func (o BackendOptions) MarshalJSON() ([]byte, error) {
+	if o.node == nil || o.node.Kind == 0 || o.node.Kind == yaml.ScalarNode && o.node.Tag == "!!null" {
+		return []byte("null"), nil
+	}
+	var value any
+	if err := o.node.Decode(&value); err != nil {
+		return nil, err
+	}
+	return json.Marshal(value)
+}
+
+func (o *BackendOptions) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if !json.Valid(trimmed) {
+		return errors.New("invalid backend options JSON")
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		*o = BackendOptions{}
+		return nil
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(trimmed, &doc); err != nil {
+		return err
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
+		*o = BackendOptions{}
+		return nil
+	}
+	root := doc.Content[0]
+	if root.Kind == yaml.ScalarNode && root.Tag == "!!null" {
+		*o = BackendOptions{}
+		return nil
+	}
+	o.node = root
+	return nil
 }
 
 func (o BackendOptions) Decode(out any) error {
