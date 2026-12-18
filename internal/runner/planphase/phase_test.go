@@ -289,9 +289,11 @@ func TestPlanReviewBoundsLoops(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name           string
+		humanReview    bool
 		reviewResponse func(reviewCall int) string
 		wantCalls      int
 		wantErrSubstr  string
+		wantPhase      string
 		wantDraft      string
 		wantFindings   string
 	}{
@@ -302,8 +304,19 @@ func TestPlanReviewBoundsLoops(t *testing.T) {
 			},
 			wantCalls:     2 * (maxReviewRevisions + 1),
 			wantErrSubstr: "did not approve the plan after 3 revisions",
+			wantPhase:     "plan_review",
 			wantDraft:     "Draft 4",
 			wantFindings:  "Finding xxxx",
+		},
+		{
+			name:        "human review routes to plan_draft when revision cap is exhausted",
+			humanReview: true,
+			reviewResponse: func(reviewCall int) string {
+				return "CHANGES REQUESTED\nFinding " + strings.Repeat("x", reviewCall)
+			},
+			wantCalls: 2 * (maxReviewRevisions + 1),
+			wantPhase: "plan_draft",
+			wantDraft: "Draft 4",
 		},
 		{
 			name: "repeated unparseable reviews stop at parse retry cap and preserve draft",
@@ -312,6 +325,7 @@ func TestPlanReviewBoundsLoops(t *testing.T) {
 			},
 			wantCalls:     1 + maxReviewParseRetries + 1,
 			wantErrSubstr: "did not return a valid decision after 2 retries",
+			wantPhase:     "plan_review",
 			wantDraft:     "Draft 1",
 			wantFindings:  "",
 		},
@@ -322,6 +336,7 @@ func TestPlanReviewBoundsLoops(t *testing.T) {
 			},
 			wantCalls:     1 + maxReviewParseRetries + 1,
 			wantErrSubstr: "did not return a valid decision after 2 retries",
+			wantPhase:     "plan_review",
 			wantDraft:     "Draft 1",
 			wantFindings:  "",
 		},
@@ -330,10 +345,11 @@ func TestPlanReviewBoundsLoops(t *testing.T) {
 			t.Parallel()
 			publication := &planPublication{}
 			calls, drafts, reviews := 0, 0, 0
-			_, _, err := Run(t.Context(), Request{
+			plan, question, err := Run(t.Context(), Request{
 				Execution:       publication,
 				Backend:         revisionSource{},
 				Now:             time.Now,
+				HumanReview:     tc.humanReview,
 				AutomatedReview: true,
 				Continuation:    &tracker.NativePhaseContinuation{Plan: &tracker.NativePlanState{}},
 				Prompt:          func() (string, error) { return "Draft the plan.", nil },
@@ -349,20 +365,143 @@ func TestPlanReviewBoundsLoops(t *testing.T) {
 					}, nil
 				},
 			})
-			if err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr) {
-				t.Fatalf("Run() error = %v, want substring %q", err, tc.wantErrSubstr)
+			if tc.wantErrSubstr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr) {
+					t.Fatalf("Run() error = %v, want substring %q", err, tc.wantErrSubstr)
+				}
+			} else {
+				signal, ok := workpad.SignalFromComment(question, "", "")
+				if err != nil || plan != "" || !ok || signal.Invalid != nil || signal.HumanAction != tracker.PlanApprovalQuestion {
+					t.Fatalf("Run() = (%q, %q, %v), want plan approval question", plan, question, err)
+				}
 			}
 			if calls != tc.wantCalls {
 				t.Fatalf("calls = %d, want %d", calls, tc.wantCalls)
 			}
-			if publication.phase != "plan_review" {
-				t.Fatalf("publication.phase = %q, want plan_review", publication.phase)
+			if publication.phase != tc.wantPhase {
+				t.Fatalf("publication.phase = %q, want %q", publication.phase, tc.wantPhase)
 			}
 			if publication.plan.CompletionBody != tc.wantDraft {
 				t.Fatalf("preserved draft = %q, want %q", publication.plan.CompletionBody, tc.wantDraft)
 			}
 			if publication.plan.PlanApproval != tc.wantFindings {
 				t.Fatalf("preserved findings = %q, want %q", publication.plan.PlanApproval, tc.wantFindings)
+			}
+		})
+	}
+}
+
+func TestPlanReviewCarriesForwardPriorFindings(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		state        *tracker.NativePlanState
+		responses    []string
+		wantContains [][]string
+		wantAbsent   [][]string
+	}{
+		{
+			name:  "within-attempt revisions carry forward prior findings and round context",
+			state: &tracker.NativePlanState{},
+			responses: []string{
+				"Draft 1",
+				"CHANGES REQUESTED\nAC-1 missing rollback step",
+				"Draft 2",
+				"CHANGES REQUESTED\nAC-2 missing nil guard",
+				"Draft 3",
+				"APPROVED",
+			},
+			wantContains: [][]string{
+				{
+					"concrete blocking defects",
+					"Do not request changes for stylistic preferences, optional refactors, or speculative edge cases.",
+				},
+				{
+					"Revision 1 of 3.",
+					"Prior blocking findings\nAC-1 missing rollback step",
+					"Do not invent new non-blocking concerns or move the goalposts",
+				},
+				{
+					"Revision 2 of 3.",
+					"Prior blocking findings\nAC-2 missing nil guard",
+				},
+			},
+			wantAbsent: [][]string{
+				{"Prior blocking findings"},
+				{"AC-2 missing nil guard"},
+				{"AC-1 missing rollback step"},
+			},
+		},
+		{
+			name: "resumed attempt carries forward persisted state findings",
+			state: &tracker.NativePlanState{
+				Draft:         "Draft 1",
+				ReviewPending: true,
+				Findings:      "AC-3 missing migration rollback",
+			},
+			responses: []string{
+				"Draft 2",
+				"CHANGES REQUESTED\nAC-3 rollback drops index",
+				"Draft 3",
+				"APPROVED",
+			},
+			wantContains: [][]string{
+				{
+					"Resumed revision addressing prior automated review findings.",
+					"Prior blocking findings\nAC-3 missing migration rollback",
+					"Do not invent new non-blocking concerns or move the goalposts",
+				},
+				{
+					"Revision 1 of 3.",
+					"Prior blocking findings\nAC-3 rollback drops index",
+				},
+			},
+			wantAbsent: [][]string{
+				{"Revision 1 of 3."},
+				{"AC-3 missing migration rollback"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			publication := &planPublication{}
+			turns := 0
+			var reviewPrompts []string
+			plan, wait, err := Run(t.Context(), Request{
+				Execution:       publication,
+				Backend:         revisionSource{},
+				Now:             time.Now,
+				AutomatedReview: true,
+				Continuation:    &tracker.NativePhaseContinuation{Plan: tc.state},
+				Prompt:          func() (string, error) { return "Draft the plan.", nil },
+				OpenAgent: func() (func(context.Context, string) (string, error), error) {
+					return func(_ context.Context, prompt string) (string, error) {
+						if strings.HasPrefix(prompt, "Independently review") {
+							reviewPrompts = append(reviewPrompts, prompt)
+						}
+						resp := tc.responses[turns]
+						turns++
+						return resp, nil
+					}, nil
+				},
+			})
+			if err != nil || wait != "" || publication.phase != "plan" || plan == "" {
+				t.Fatalf("Run() = (%q, %q, %v), phase=%q", plan, wait, err, publication.phase)
+			}
+			if len(reviewPrompts) != len(tc.wantContains) {
+				t.Fatalf("reviewPrompts = %d, want %d", len(reviewPrompts), len(tc.wantContains))
+			}
+			for i, prompt := range reviewPrompts {
+				for _, want := range tc.wantContains[i] {
+					if !strings.Contains(prompt, want) {
+						t.Fatalf("review prompt %d missing %q:\n%s", i, want, prompt)
+					}
+				}
+				for _, absent := range tc.wantAbsent[i] {
+					if strings.Contains(prompt, absent) {
+						t.Fatalf("review prompt %d unexpectedly contained %q:\n%s", i, absent, prompt)
+					}
+				}
 			}
 		})
 	}
