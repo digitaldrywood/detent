@@ -30,9 +30,15 @@ func (b *AgentBackend) RunTurnWithTools(ctx context.Context, req runner.AgentTur
 	defer lifetime.Close()
 	defer func() { turnErr = lifetime.Result(turnErr) }()
 	bounded := *b
+	readOnly := req.ReadOnly || req.TextOnly
 	var definitions []operatortool.Definition
 	for _, tool := range tools {
-		definitions = append(definitions, operatortool.Definition{Name: tool.Name, Description: tool.Description, InputSchema: tool.InputSchema})
+		definitions = append(definitions, operatortool.Definition{
+			Name:        tool.Name,
+			Description: tool.Description,
+			InputSchema: tool.InputSchema,
+			Annotations: operatortool.Annotations{ReadOnly: readOnly},
+		})
 		bounded.toolNames = append(bounded.toolNames, "mcp__detent__"+tool.Name)
 	}
 	executor, err := mcp.NewConnectionExecutor(definitions, func(callCtx context.Context, call operatortool.Call) (operatortool.Result, error) {
