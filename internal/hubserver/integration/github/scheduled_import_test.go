@@ -1254,7 +1254,11 @@ func TestScheduledWebhookImportEndToEnd(t *testing.T) {
 				client := &scriptedRESTClient{t: t, steps: []restStep{
 					{method: http.MethodGet, path: "/repos/" + repository + "/actions/runs/124/attempts/1", err: errors.New("actions verifier unavailable")},
 				}}
-				service, err := openScheduledImportService(t, hubserver.Config{InitialAdminToken: []byte(token), GitHubWebhookSecret: []byte(secret), ImportBackend: hubgithub.NewImporter(client), ReconcileBackend: staticReconcileBackend{owner: owner, name: name}, WebhookMaintenanceInterval: time.Hour, Content: newContentStore(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+				openService := openScheduledImportService
+				if tc.skipMaintainAfterOwnerEdit {
+					openService = openGitHubService
+				}
+				service, err := openService(t, hubserver.Config{InitialAdminToken: []byte(token), GitHubWebhookSecret: []byte(secret), ImportBackend: hubgithub.NewImporter(client), ReconcileBackend: staticReconcileBackend{owner: owner, name: name}, WebhookMaintenanceInterval: time.Hour, Content: newContentStore(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 				if err != nil {
 					t.Fatal(err)
 				}
