@@ -220,10 +220,32 @@ func (s *Delivery) recheckReleaseDelivery(ctx context.Context, w tenantstore.Wri
 	if err != nil {
 		return err
 	}
-	if !reflect.DeepEqual(current, plan.releaseDeliveryRows) {
+	if !reflect.DeepEqual(comparableReleaseDeliveryRows(current), comparableReleaseDeliveryRows(plan.releaseDeliveryRows)) {
 		return hubapi.NativeConflict(tracker.Revision(current.current.Revision))
 	}
 	return nil
+}
+
+func comparableReleaseDeliveryRows(rows releaseDeliveryRows) releaseDeliveryRows {
+	clearWorkItemDerived := func(item *corestore.WorkItem) {
+		item.DoctorIdentityRevision = nil
+		item.TerminalEnteredAt = nil
+		item.ArchiveRestoredAt = nil
+		item.ArchiveRestoreKnown = false
+		item.SourceRevision = 0
+		item.SourceScheduled = false
+		item.SourceObservedAt = nil
+	}
+	clearWorkItemDerived(&rows.current)
+	clearWorkItemDerived(&rows.source)
+	rows.version.SourceKnown = false
+	rows.version.SourceScheduled = false
+	rows.version.SourceObservedAt = time.Time{}
+	rows.change.ReviewSummarySequence = 0
+	rows.change.ReviewEvidenceRevision = 0
+	rows.prior.ReviewSummarySequence = 0
+	rows.prior.ReviewEvidenceRevision = 0
+	return rows
 }
 
 func (s *Delivery) authorizeReleaseScope(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope) error {
