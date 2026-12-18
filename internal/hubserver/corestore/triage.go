@@ -31,6 +31,7 @@ const (
 	TriageSessionMaxItems  = 500
 	TriageUpsertBatchMax   = 50
 	TriageLunaSliceMax     = 50
+	TriageApplyBatchMax    = 25
 )
 
 type TriageSession struct {
@@ -76,10 +77,41 @@ type TriageSessionItem struct {
 	UpdatedAt             time.Time                `json:"updated_at"`
 }
 
+type TriageSessionItemCursor struct {
+	BucketOrder int                      `json:"bucket_order"`
+	BucketKey   string                   `json:"bucket_key"`
+	ItemOrder   int                      `json:"item_order"`
+	WorkItemID  tracker.NativeWorkItemID `json:"work_item_id"`
+}
+
+type TriageSessionItemPageFilter struct {
+	BucketKey string
+	After     *TriageSessionItemCursor
+	Limit     int
+}
+
+type TriageApplyCandidateFilter struct {
+	BucketKey       string
+	WorkItemIDs     []string
+	RetryFailedOnly bool
+	Limit           int
+}
+
+type TriageApplyCandidate struct {
+	Item          TriageSessionItem
+	HasIssue      bool
+	IssueNumber   int
+	IssueState    string
+	IssueRevision tracker.Revision
+}
+
 type TriageSessionReader interface {
 	GetTriageSession(ctx context.Context, project tracker.ProjectID, sessionID string) (TriageSession, error)
+	GetTriageSessionSummary(ctx context.Context, project tracker.ProjectID, sessionID string) (TriageSession, error)
 	ListTriageSessions(ctx context.Context, project tracker.ProjectID, status string, limit int) ([]TriageSession, error)
 	ListTriageSessionItems(ctx context.Context, project tracker.ProjectID, sessionID string, limit int) ([]TriageSessionItem, error)
+	ListTriageSessionItemsPage(ctx context.Context, project tracker.ProjectID, sessionID string, filter TriageSessionItemPageFilter) ([]TriageSessionItem, error)
+	ListTriageApplyCandidates(ctx context.Context, project tracker.ProjectID, sessionID string, filter TriageApplyCandidateFilter) ([]TriageApplyCandidate, int, error)
 	CountTriageSessionItems(ctx context.Context, project tracker.ProjectID, sessionID string) (int, error)
 	ListBacklogWorkItemIDsForTriage(ctx context.Context, project tracker.ProjectID, onlyHighPriority bool, sortMode string, limit int) ([]tracker.NativeWorkItemID, error)
 }

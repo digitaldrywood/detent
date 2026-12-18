@@ -5,6 +5,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildLocalAITriagePrompt,
   canAccessBacklogTriage,
+  TRIAGE_APPLY_BATCH_SIZE,
+  type ApplyTriageInput,
+  type TriageApplyResponse,
   type TriageHttpClient,
   type TriageSession,
   type TriageSessionItemView,
@@ -13,7 +16,12 @@ import {
 import { TriageLauncherDialog } from "../src/app/work/components/TriageLauncherDialog.tsx";
 import { TriageSessionView } from "../src/app/work/components/TriageSessionView.tsx";
 
+const releaseBarriers: Array<() => void> = [];
+
 afterEach(() => {
+  while (releaseBarriers.length > 0) {
+    releaseBarriers.pop()?.();
+  }
   cleanup();
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -173,6 +181,7 @@ describe("TriageLauncherDialog", () => {
     expect(prompt).toContain("ts_9");
     expect(prompt).toContain("work_bulk_export");
     expect(prompt).toContain("upsert_triage_items");
+    expect(prompt).toContain("omit `organization_id` on an org-scoped `/organizations/.../mcp` connection");
   });
 
   it("hides Backlog Triage entry completely from Reporters", () => {
@@ -536,5 +545,270 @@ describe("TriageSessionView issues moved elsewhere", () => {
   it("finishes the session when every issue was moved elsewhere", () => {
     renderSession({ session: makeSession(), items: [left(decided), left(open)] }, makeMockApi());
     expect(screen.getByTestId("triage-session-complete").textContent).toContain("2 issues left Backlog outside this session");
+  });
+});
+
+describe("TriageSessionView chunked apply", () => {
+  function makeBulkItems(count: number): TriageSessionItemView[] {
+    return Array.from({ length: count }, (_, idx) =>
+      named(`wi_${idx + 1}`, idx + 1, `Backlog item ${idx + 1}`, {
+        item_order: idx,
+        staged_action: "todo",
+        decision_origin: "ai_proposed",
+      }),
+    );
+  }
+
+  it("chunks 78 items into sequential batches of at most 25 with unique request IDs and incremental progress", async () => {
+    const bulkItems = makeBulkItems(78);
+    const initial: TriageSessionResponse = {
+      session: makeSession({ total_items: 78, pending_items: 78, decided_items: 78 }),
+      items: bulkItems,
+    };
+    const completed: TriageSessionResponse = {
+      session: makeSession({ status: "completed", total_items: 78, pending_items: 0, applied_items: 78, decided_items: 0 }),
+      items: bulkItems.map((item) => ({ ...item, applied_at: "2026-12-15T01:00:00Z" })),
+    };
+
+    let tornDown = false;
+    const resolvers: Array<(res: TriageApplyResponse) => void> = [];
+    const rejectors: Array<(err: Error) => void> = [];
+    const receivedInputs: ApplyTriageInput[] = [];
+    const applySession = vi.fn().mockImplementation(
+      (_prj: string, _sid: string, input: ApplyTriageInput) => {
+        if (tornDown) {
+          return Promise.reject(new Error("test teardown"));
+        }
+        return new Promise<TriageApplyResponse>((resolve, reject) => {
+          receivedInputs.push(input);
+          resolvers.push(resolve);
+          rejectors.push(reject);
+        });
+      },
+    );
+    releaseBarriers.push(() => {
+      tornDown = true;
+      for (const reject of rejectors) {
+        reject(new Error("test teardown"));
+      }
+    });
+    const getSession = vi.fn().mockResolvedValue(completed);
+    const onApplied = vi.fn();
+    const api = makeMockApi({ applySession, getSession });
+
+    render(
+      <TriageSessionView
+        organizationId="org_example"
+        projectId="prj_alpha"
+        projectName="Alpha"
+        projects={[{ id: "prj_alpha", name: "Alpha" }]}
+        sessions={[initial.session]}
+        initialData={initial}
+        api={api}
+        onBack={vi.fn()}
+        onSwitchSession={vi.fn()}
+        onNewSession={vi.fn()}
+        onApplied={onApplied}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("triage-apply-bucket"));
+
+    // Chunks execute sequentially: only chunk 1 is in flight initially.
+    await waitFor(() => expect(applySession).toHaveBeenCalledTimes(1));
+    expect(screen.getByTestId("triage-applying-banner").textContent).toContain("0 of 78");
+    expect(screen.getByTestId("triage-applying-banner").textContent).toContain("batch 1 of 4");
+
+    const expectedChunks = [
+      { size: TRIAGE_APPLY_BATCH_SIZE, succeeded: 23, failed: 2, wantBanner: "25 of 78 · batch 2 of 4 · 23 applied, 2 failed" },
+      { size: TRIAGE_APPLY_BATCH_SIZE, succeeded: 24, failed: 1, wantBanner: "50 of 78 · batch 3 of 4 · 47 applied, 3 failed" },
+      { size: TRIAGE_APPLY_BATCH_SIZE, succeeded: 25, failed: 0, wantBanner: "75 of 78 · batch 4 of 4 · 72 applied, 3 failed" },
+      { size: 3, succeeded: 2, failed: 1, wantBanner: "" },
+    ];
+    for (let i = 0; i < expectedChunks.length; i++) {
+      await waitFor(() => expect(resolvers.length).toBe(i + 1));
+      const { size: chunkCount, succeeded, failed, wantBanner } = expectedChunks[i]!;
+      expect(receivedInputs[i]!.work_item_ids).toHaveLength(chunkCount);
+      expect(Object.keys(receivedInputs[i]!.revisions ?? {})).toHaveLength(chunkCount);
+      expect(Object.keys(receivedInputs[i]!.expected_actions ?? {})).toHaveLength(chunkCount);
+      const chunkIds = receivedInputs[i]!.work_item_ids ?? [];
+      await act(async () => {
+        resolvers[i]!({
+          session: makeSession({ total_items: 78, pending_items: 78 - (i + 1) * 25 }),
+          succeeded_count: succeeded,
+          failed_count: failed,
+          results: chunkIds.map((id, idx) =>
+            idx < succeeded
+              ? { work_item_id: id, action: "todo", status: "ok" }
+              : {
+                  work_item_id: id,
+                  action: "todo",
+                  status: "error",
+                  error: { code: "stale_revision", message: "Issue changed since review" },
+                },
+          ),
+        });
+      });
+      if (wantBanner) {
+        await waitFor(() =>
+          expect(screen.getByTestId("triage-applying-banner").textContent).toContain(wantBanner),
+        );
+      }
+    }
+
+    await waitFor(() => expect(screen.getByTestId("triage-session-complete")).toBeTruthy());
+    expect(applySession).toHaveBeenCalledTimes(4);
+    expect(getSession).toHaveBeenCalledTimes(1);
+    expect(onApplied).toHaveBeenCalledTimes(1);
+
+    const requestIds = new Set(receivedInputs.map((input) => input.request_id));
+    expect(requestIds.size).toBe(4);
+    expect(receivedInputs.flatMap((input) => input.work_item_ids ?? [])).toEqual(
+      bulkItems.map((item) => item.work_item_id),
+    );
+  });
+
+  it("handles a mid-batch failure by refreshing applied items, reporting remaining count, and retrying only remaining items", async () => {
+    const bulkItems = makeBulkItems(78);
+    const initial: TriageSessionResponse = {
+      session: makeSession({ total_items: 78, pending_items: 78, decided_items: 78 }),
+      items: bulkItems,
+    };
+    const afterPartial: TriageSessionResponse = {
+      session: makeSession({ total_items: 78, pending_items: 28, applied_items: 50, decided_items: 28 }),
+      items: bulkItems.map((item, idx) =>
+        idx < 50 ? { ...item, applied_at: "2026-12-15T01:00:00Z" } : item,
+      ),
+    };
+    const completed: TriageSessionResponse = {
+      session: makeSession({ status: "completed", total_items: 78, pending_items: 0, applied_items: 78, decided_items: 0 }),
+      items: bulkItems.map((item) => ({ ...item, applied_at: "2026-12-15T01:05:00Z" })),
+    };
+
+    let callIndex = 0;
+    const applySession = vi.fn().mockImplementation(async (_prj: string, _sid: string, input: ApplyTriageInput) => {
+      callIndex++;
+      if (callIndex === 3) {
+        throw new Error("Hub database temporarily unavailable");
+      }
+      const count = input.work_item_ids?.length ?? 0;
+      return {
+        session: makeSession(),
+        succeeded_count: count,
+        failed_count: 0,
+        results: [],
+      };
+    });
+    const getSession = vi.fn()
+      .mockResolvedValueOnce(afterPartial)
+      .mockResolvedValueOnce(completed);
+    const api = makeMockApi({ applySession, getSession });
+
+    renderSession(initial, api);
+    fireEvent.click(screen.getByTestId("triage-apply-all"));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Applied 50 of 78 items");
+    expect(alert.textContent).toContain("28 remaining");
+    expect(alert.textContent).toContain("Hub database temporarily unavailable");
+    expect(applySession).toHaveBeenCalledTimes(3);
+    expect(screen.getByTestId("triage-apply-all").textContent).toContain("Apply All Decided (28)");
+
+    // Retry applies only the remaining 28 items in 2 chunks (25 + 3).
+    fireEvent.click(screen.getByTestId("triage-apply-all"));
+    await waitFor(() => expect(screen.getByTestId("triage-session-complete")).toBeTruthy());
+    expect(applySession).toHaveBeenCalledTimes(5);
+    const retryChunk1 = (applySession.mock.calls[3]![2] as ApplyTriageInput).work_item_ids ?? [];
+    const retryChunk2 = (applySession.mock.calls[4]![2] as ApplyTriageInput).work_item_ids ?? [];
+    expect(retryChunk1).toHaveLength(25);
+    expect(retryChunk2).toHaveLength(3);
+    expect([...retryChunk1, ...retryChunk2]).toEqual(
+      bulkItems.slice(50).map((item) => item.work_item_id),
+    );
+  });
+
+  it("reconciles acknowledged chunk outcomes locally when recovery refresh also fails after earlier item-level failures", async () => {
+    const bulkItems = makeBulkItems(78);
+    const initial: TriageSessionResponse = {
+      session: makeSession({ total_items: 78, pending_items: 78, decided_items: 78 }),
+      items: bulkItems,
+    };
+    const completed: TriageSessionResponse = {
+      session: makeSession({ status: "completed", total_items: 78, pending_items: 0, applied_items: 78, decided_items: 0 }),
+      items: bulkItems.map((item) => ({ ...item, applied_at: "2026-12-15T01:05:00Z" })),
+    };
+
+    const chunk1FailedIds = [bulkItems[23]!.work_item_id, bulkItems[24]!.work_item_id];
+    const chunk2FailedIds = [bulkItems[49]!.work_item_id];
+    const earlierFailedSet = new Set([...chunk1FailedIds, ...chunk2FailedIds]);
+
+    let callIndex = 0;
+    const applySession = vi.fn().mockImplementation(async (_prj: string, _sid: string, input: ApplyTriageInput) => {
+      callIndex++;
+      const ids = input.work_item_ids ?? [];
+      if (callIndex === 1) {
+        return {
+          session: makeSession({ total_items: 78, pending_items: 55, applied_items: 23, decided_items: 55, failed_items: 2 }),
+          succeeded_count: 23,
+          failed_count: 2,
+          results: ids.map((id) =>
+            earlierFailedSet.has(id)
+              ? { work_item_id: id, action: "todo", status: "error", error: { code: "stale_revision", message: "Stale revision" } }
+              : { work_item_id: id, action: "todo", status: "ok" },
+          ),
+        };
+      }
+      if (callIndex === 2) {
+        return {
+          session: makeSession({ total_items: 78, pending_items: 31, applied_items: 47, decided_items: 31, failed_items: 3 }),
+          succeeded_count: 24,
+          failed_count: 1,
+          results: ids.map((id) =>
+            earlierFailedSet.has(id)
+              ? { work_item_id: id, action: "todo", status: "error", error: { code: "stale_revision", message: "Stale revision" } }
+              : { work_item_id: id, action: "todo", status: "ok" },
+          ),
+        };
+      }
+      if (callIndex === 3) {
+        throw new Error("Hub database temporarily unavailable");
+      }
+      return {
+        session: makeSession(),
+        succeeded_count: ids.length,
+        failed_count: 0,
+        results: ids.map((id) => ({ work_item_id: id, action: "todo", status: "ok" })),
+      };
+    });
+    const getSession = vi.fn()
+      .mockRejectedValueOnce(new Error("Session refresh failed"))
+      .mockResolvedValueOnce(completed);
+    const api = makeMockApi({ applySession, getSession });
+
+    renderSession(initial, api);
+    fireEvent.click(screen.getByTestId("triage-apply-all"));
+
+    const alerts = await screen.findAllByRole("alert");
+    const errorAlert = alerts.find((el) => el.textContent?.includes("Hub database temporarily unavailable"));
+    expect(errorAlert).toBeTruthy();
+    expect(errorAlert?.textContent).toContain("Applied 47 of 78 items");
+    expect(errorAlert?.textContent).toContain("31 remaining");
+    expect(errorAlert?.textContent).toContain("Hub database temporarily unavailable");
+    expect(screen.getByTestId("triage-apply-all").textContent).toContain("Apply All Decided (31)");
+
+    // Retry sends only the 3 earlier failed items + 28 unattempted items (31 total), excluding all 47 acknowledged successes.
+    fireEvent.click(screen.getByTestId("triage-apply-all"));
+    await waitFor(() => expect(screen.getByTestId("triage-session-complete")).toBeTruthy());
+    expect(applySession).toHaveBeenCalledTimes(5);
+    const retryChunk1 = (applySession.mock.calls[3]![2] as ApplyTriageInput).work_item_ids ?? [];
+    const retryChunk2 = (applySession.mock.calls[4]![2] as ApplyTriageInput).work_item_ids ?? [];
+    expect(retryChunk1).toHaveLength(25);
+    expect(retryChunk2).toHaveLength(6);
+    const expectedRemaining = [
+      ...chunk1FailedIds,
+      ...chunk2FailedIds,
+      ...bulkItems.slice(50).map((item) => item.work_item_id),
+    ];
+    expect([...retryChunk1, ...retryChunk2]).toEqual(expectedRemaining);
   });
 });

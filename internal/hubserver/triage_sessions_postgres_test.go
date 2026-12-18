@@ -5,9 +5,12 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,7 +28,9 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/receiptstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/policy"
@@ -439,11 +444,23 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 		if upserted.Session.Status != corestore.TriageStatusActive {
 			t.Fatalf("status after upsert = %q, want active", upserted.Session.Status)
 		}
-		if upserted.UpsertedCount != 2 || len(upserted.Items) != 2 {
-			t.Fatalf("upserted = %d items = %d, want 2", upserted.UpsertedCount, len(upserted.Items))
+		if upserted.UpsertedCount != 2 || upserted.Session.TotalItems != 2 {
+			t.Fatalf("upserted = %d total = %d, want 2", upserted.UpsertedCount, upserted.Session.TotalItems)
 		}
-		if upserted.Items[0].StagedAction != corestore.TriageActionTodo || upserted.Items[0].DecisionOrigin != corestore.TriageOriginAIProposed {
-			t.Fatalf("item[0] staged = (%q, %q), want (todo, ai_proposed)", upserted.Items[0].StagedAction, upserted.Items[0].DecisionOrigin)
+
+		var fetched TriageSessionResponse
+		decodeToolResult(t, callTool(service, "member", operatortool.GetTriageSession, map[string]any{
+			"project_id": "project_example",
+			"session_id": created.Session.ID,
+		}), &fetched)
+		if len(fetched.Items) != 2 {
+			t.Fatalf("fetched items = %d, want 2", len(fetched.Items))
+		}
+		if fetched.Items[0].StagedAction != corestore.TriageActionTodo || fetched.Items[0].DecisionOrigin != corestore.TriageOriginAIProposed {
+			t.Fatalf("item[0] staged = (%q, %q), want (todo, ai_proposed)", fetched.Items[0].StagedAction, fetched.Items[0].DecisionOrigin)
+		}
+		if fetched.Items[0].Issue == nil || fetched.Items[0].Issue.Title == "" || fetched.Items[0].Issue.Body != "" {
+			t.Fatalf("MCP get_triage_session should return compact issue without body: %+v", fetched.Items[0].Issue)
 		}
 
 		// User edits item 1 -> decision_origin = user_edited.
@@ -475,11 +492,19 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 				},
 			},
 		}), &reupserted)
-		if reupserted.Items[0].StagedAction != corestore.TriageActionBacklog || reupserted.Items[0].DecisionOrigin != corestore.TriageOriginUserEdited || reupserted.Items[0].StagedNote != "Wait for next sprint" {
-			t.Fatalf("user_edited override was clobbered: %+v", reupserted.Items[0])
+		if reupserted.UpsertedCount != 1 || reupserted.Session.TotalItems != 2 || reupserted.Session.EditedItems != 1 {
+			t.Fatalf("reupserted summary = %+v", reupserted)
 		}
-		if reupserted.Items[0].AISummary != "Updated summary" {
-			t.Fatalf("ai_summary was not refreshed: %q", reupserted.Items[0].AISummary)
+		var refetched TriageSessionResponse
+		decodeToolResult(t, callTool(service, "member", operatortool.GetTriageSession, map[string]any{
+			"project_id": "project_example",
+			"session_id": created.Session.ID,
+		}), &refetched)
+		if refetched.Items[0].StagedAction != corestore.TriageActionBacklog || refetched.Items[0].DecisionOrigin != corestore.TriageOriginUserEdited || refetched.Items[0].StagedNote != "Wait for next sprint" {
+			t.Fatalf("user_edited override was clobbered: %+v", refetched.Items[0])
+		}
+		if refetched.Items[0].AISummary != "Updated summary" {
+			t.Fatalf("ai_summary was not refreshed: %q", refetched.Items[0].AISummary)
 		}
 
 		// Multi-project isolation: member without grant on project_other cannot read/mutate project_other,
@@ -721,4 +746,878 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 			t.Fatalf("moved issue state = %q, want Todo", live.State)
 		}
 	})
+
+	t.Run("MCP upsert_triage_items and get_triage_session stay under 256 KiB with 260 items", func(t *testing.T) {
+		const totalItems = 260
+		const batchSize = 50
+		issueBody := "## Problem\n" + strings.Repeat("Detailed backlog context for issue body. ", 40) + "\n\n## Acceptance criteria\n- Verified\n"
+		issueIDs := make([]tracker.NativeWorkItemID, 0, totalItems)
+		for i := range totalItems {
+			prio := i % 4
+			raw, err := service.CreateNativeIssueCommand(t.Context(), ownerScope, tracker.CreateIssue{
+				Mutation: tracker.Mutation{IdempotencyKey: fmt.Sprintf("bulk-triage-seed-%d", i)},
+				Title:    fmt.Sprintf("Large backlog triage item %03d", i),
+				Body:     issueBody,
+				State:    "Backlog",
+				Priority: &prio,
+			})
+			if err != nil {
+				t.Fatalf("seed issue %d: %v", i, err)
+			}
+			var seeded tracker.NativeIssue
+			if err := json.Unmarshal(raw, &seeded); err != nil {
+				t.Fatalf("decode seeded issue %d: %v", i, err)
+			}
+			issueIDs = append(issueIDs, seeded.WorkItemID)
+		}
+
+		var created TriageSessionResponse
+		decodeToolResult(t, callTool(service, "member", operatortool.CreateTriageSession, map[string]any{
+			"project_id":  "project_example",
+			"request_id":  "large-create-1",
+			"title":       "260-Item Backlog Triage",
+			"source_kind": "local_ai",
+		}), &created)
+
+		buckets := []struct {
+			key   string
+			label string
+			order int
+		}{
+			{key: "ready", label: "Ready to Ship", order: 0},
+			{key: "needs_info", label: "Needs Info", order: 1},
+			{key: "stale", label: "Stale / Obsolete", order: 2},
+			{key: "cleanup", label: "Cleanup", order: 3},
+		}
+
+		expectedBucketCounts := make(map[string]int, len(buckets))
+		for start := 0; start < totalItems; start += batchSize {
+			end := min(start+batchSize, totalItems)
+			batch := make([]map[string]any, 0, end-start)
+			for i := start; i < end; i++ {
+				b := buckets[i%len(buckets)]
+				expectedBucketCounts[b.key]++
+				batch = append(batch, map[string]any{
+					"work_item_id":      string(issueIDs[i]),
+					"bucket_key":        b.key,
+					"bucket_label":      b.label,
+					"bucket_order":      b.order,
+					"item_order":        i,
+					"ai_summary":        fmt.Sprintf("Summary for item %03d: %s", i, strings.Repeat("concise triage summary ", 10)),
+					"ai_recommendation": "todo",
+					"ai_rationale":      fmt.Sprintf("Rationale for item %03d: %s", i, strings.Repeat("clear scope and criteria ", 10)),
+					"staged_priority":   i % 4,
+				})
+			}
+			reqID := fmt.Sprintf("large-upsert-batch-%d", start/batchSize)
+			rec := callTool(service, "member", operatortool.UpsertTriageItems, map[string]any{
+				"project_id": "project_example",
+				"request_id": reqID,
+				"session_id": created.Session.ID,
+				"items":      batch,
+			})
+			if rec.Body.Len() >= operatortool.MaxResultBytes {
+				t.Fatalf("upsert batch %d response size = %d, want < %d", start/batchSize, rec.Body.Len(), operatortool.MaxResultBytes)
+			}
+			var upserted TriageUpsertItemsResponse
+			decodeToolResult(t, rec, &upserted)
+			if upserted.UpsertedCount != len(batch) {
+				t.Fatalf("batch %d upserted_count = %d, want %d", start/batchSize, upserted.UpsertedCount, len(batch))
+			}
+			if upserted.Session.TotalItems != end {
+				t.Fatalf("batch %d session total_items = %d, want %d", start/batchSize, upserted.Session.TotalItems, end)
+			}
+			if upserted.Session.Status != corestore.TriageStatusActive {
+				t.Fatalf("batch %d session status = %q, want active", start/batchSize, upserted.Session.Status)
+			}
+		}
+
+		// Idempotent replay of the last batch stays compact and returns the same counts.
+		lastBatchStart := 250
+		lastBatch := make([]map[string]any, 0, totalItems-lastBatchStart)
+		for i := lastBatchStart; i < totalItems; i++ {
+			b := buckets[i%len(buckets)]
+			lastBatch = append(lastBatch, map[string]any{
+				"work_item_id":      string(issueIDs[i]),
+				"bucket_key":        b.key,
+				"bucket_label":      b.label,
+				"bucket_order":      b.order,
+				"item_order":        i,
+				"ai_summary":        fmt.Sprintf("Summary for item %03d: %s", i, strings.Repeat("concise triage summary ", 10)),
+				"ai_recommendation": "todo",
+				"ai_rationale":      fmt.Sprintf("Rationale for item %03d: %s", i, strings.Repeat("clear scope and criteria ", 10)),
+				"staged_priority":   i % 4,
+			})
+		}
+		replayRec := callTool(service, "member", operatortool.UpsertTriageItems, map[string]any{
+			"project_id": "project_example",
+			"request_id": "large-upsert-batch-5",
+			"session_id": created.Session.ID,
+			"items":      lastBatch,
+		})
+		if replayRec.Body.Len() >= operatortool.MaxResultBytes {
+			t.Fatalf("replayed upsert size = %d, want < %d", replayRec.Body.Len(), operatortool.MaxResultBytes)
+		}
+		var replayedUpsert TriageUpsertItemsResponse
+		decodeToolResult(t, replayRec, &replayedUpsert)
+		if replayedUpsert.UpsertedCount != 10 || replayedUpsert.Session.TotalItems != totalItems {
+			t.Fatalf("replayed upsert = %+v", replayedUpsert)
+		}
+
+		// Paginate all 260 items over MCP get_triage_session.
+		seen := make(map[tracker.NativeWorkItemID]struct{}, totalItems)
+		var cursor string
+		pages := 0
+		for {
+			args := map[string]any{
+				"project_id": "project_example",
+				"session_id": created.Session.ID,
+			}
+			if cursor != "" {
+				args["cursor"] = cursor
+			}
+			rec := callTool(service, "member", operatortool.GetTriageSession, args)
+			if rec.Body.Len() >= operatortool.MaxResultBytes {
+				t.Fatalf("get_triage_session page %d size = %d, want < %d", pages, rec.Body.Len(), operatortool.MaxResultBytes)
+			}
+			var page TriageSessionResponse
+			decodeToolResult(t, rec, &page)
+			pages++
+			if page.Session.TotalItems != totalItems {
+				t.Fatalf("page %d total_items = %d, want %d", pages, page.Session.TotalItems, totalItems)
+			}
+			for _, item := range page.Items {
+				if _, dup := seen[item.WorkItemID]; dup {
+					t.Fatalf("duplicate work_item_id %s on page %d", item.WorkItemID, pages)
+				}
+				seen[item.WorkItemID] = struct{}{}
+				if item.Issue == nil || item.Issue.Title == "" {
+					t.Fatalf("page %d item %s missing compact issue summary", pages, item.WorkItemID)
+				}
+				if item.Issue.Body != "" {
+					t.Fatalf("page %d item %s unexpectedly included full issue body over MCP", pages, item.WorkItemID)
+				}
+			}
+			if !page.HasMore {
+				if page.NextCursor != "" {
+					t.Fatalf("final page unexpectedly returned next_cursor %q", page.NextCursor)
+				}
+				break
+			}
+			if page.NextCursor == "" {
+				t.Fatalf("page %d had has_more=true without next_cursor", pages)
+			}
+			cursor = page.NextCursor
+			if pages > 20 {
+				t.Fatalf("pagination did not terminate after %d pages", pages)
+			}
+		}
+		if len(seen) != totalItems {
+			t.Fatalf("paginated unique items = %d, want %d across %d pages", len(seen), totalItems, pages)
+		}
+
+		// Filter by bucket_key with smaller page limit and cursor.
+		bucketSeen := make(map[tracker.NativeWorkItemID]struct{})
+		cursor = ""
+		for {
+			args := map[string]any{
+				"project_id": "project_example",
+				"session_id": created.Session.ID,
+				"bucket_key": "ready",
+				"limit":      25,
+			}
+			if cursor != "" {
+				args["cursor"] = cursor
+			}
+			rec := callTool(service, "member", operatortool.GetTriageSession, args)
+			if rec.Body.Len() >= operatortool.MaxResultBytes {
+				t.Fatalf("filtered get_triage_session size = %d, want < %d", rec.Body.Len(), operatortool.MaxResultBytes)
+			}
+			var page TriageSessionResponse
+			decodeToolResult(t, rec, &page)
+			for _, item := range page.Items {
+				if item.BucketKey != "ready" {
+					t.Fatalf("filtered item bucket_key = %q, want ready", item.BucketKey)
+				}
+				bucketSeen[item.WorkItemID] = struct{}{}
+			}
+			if !page.HasMore {
+				break
+			}
+			cursor = page.NextCursor
+		}
+		if len(bucketSeen) != expectedBucketCounts["ready"] {
+			t.Fatalf("bucket ready count = %d, want %d", len(bucketSeen), expectedBucketCounts["ready"])
+		}
+
+		// Byte-budget truncation: 50 items with near-max AI text fields still stay under 256 KiB.
+		heavyText := strings.Repeat("x", 1900)
+		for batchIdx := range 5 {
+			start := batchIdx * 10
+			heavyBatch := make([]map[string]any, 0, 10)
+			for i := start; i < start+10; i++ {
+				heavyBatch = append(heavyBatch, map[string]any{
+					"work_item_id":      string(issueIDs[i]),
+					"bucket_key":        "heavy",
+					"bucket_label":      "Heavy Text",
+					"bucket_order":      0,
+					"item_order":        i,
+					"ai_summary":        heavyText,
+					"ai_recommendation": "todo",
+					"ai_rationale":      heavyText,
+					"staged_note":       heavyText,
+				})
+			}
+			heavyUpsertRec := callTool(service, "member", operatortool.UpsertTriageItems, map[string]any{
+				"project_id": "project_example",
+				"request_id": fmt.Sprintf("heavy-upsert-%d", batchIdx),
+				"session_id": created.Session.ID,
+				"items":      heavyBatch,
+			})
+			if heavyUpsertRec.Body.Len() >= operatortool.MaxResultBytes {
+				t.Fatalf("heavy upsert %d size = %d, want < %d", batchIdx, heavyUpsertRec.Body.Len(), operatortool.MaxResultBytes)
+			}
+			requireNativeStatus(t, heavyUpsertRec, http.StatusOK)
+		}
+
+		heavySeen := make(map[tracker.NativeWorkItemID]struct{}, batchSize)
+		cursor = ""
+		heavyPages := 0
+		for {
+			args := map[string]any{
+				"project_id": "project_example",
+				"session_id": created.Session.ID,
+				"bucket_key": "heavy",
+				"limit":      50,
+			}
+			if cursor != "" {
+				args["cursor"] = cursor
+			}
+			rec := callTool(service, "member", operatortool.GetTriageSession, args)
+			if rec.Body.Len() >= operatortool.MaxResultBytes {
+				t.Fatalf("heavy get page %d size = %d, want < %d", heavyPages, rec.Body.Len(), operatortool.MaxResultBytes)
+			}
+			var page TriageSessionResponse
+			decodeToolResult(t, rec, &page)
+			heavyPages++
+			for _, item := range page.Items {
+				heavySeen[item.WorkItemID] = struct{}{}
+			}
+			if !page.HasMore {
+				break
+			}
+			cursor = page.NextCursor
+		}
+		if heavyPages < 2 || len(heavySeen) != batchSize {
+			t.Fatalf("heavy bucket pagination = %d items across %d pages, want %d items across >=2 pages", len(heavySeen), heavyPages, batchSize)
+		}
+
+		// 128-byte bucket_key with JSON-escaped characters must still produce a cursor accepted by get_triage_session.
+		escapedBucketKey := strings.Repeat("&", 128)
+		escapedUpsertRec := callTool(service, "member", operatortool.UpsertTriageItems, map[string]any{
+			"project_id": "project_example",
+			"request_id": "escaped-bucket-upsert-1",
+			"session_id": created.Session.ID,
+			"items": []map[string]any{
+				{
+					"work_item_id":      string(issueIDs[0]),
+					"bucket_key":        escapedBucketKey,
+					"bucket_label":      "Escaped Bucket",
+					"bucket_order":      9,
+					"item_order":        0,
+					"ai_recommendation": "todo",
+				},
+				{
+					"work_item_id":      string(issueIDs[1]),
+					"bucket_key":        escapedBucketKey,
+					"bucket_label":      "Escaped Bucket",
+					"bucket_order":      9,
+					"item_order":        1,
+					"ai_recommendation": "todo",
+				},
+			},
+		})
+		requireNativeStatus(t, escapedUpsertRec, http.StatusOK)
+
+		escapedSeen := make(map[tracker.NativeWorkItemID]struct{}, 2)
+		cursor = ""
+		for range 3 {
+			args := map[string]any{
+				"project_id": "project_example",
+				"session_id": created.Session.ID,
+				"bucket_key": escapedBucketKey,
+				"limit":      1,
+			}
+			if cursor != "" {
+				args["cursor"] = cursor
+			}
+			rec := callTool(service, "member", operatortool.GetTriageSession, args)
+			var page TriageSessionResponse
+			decodeToolResult(t, rec, &page)
+			for _, item := range page.Items {
+				escapedSeen[item.WorkItemID] = struct{}{}
+			}
+			if !page.HasMore {
+				break
+			}
+			if len(page.NextCursor) > 1024 {
+				t.Fatalf("escaped bucket next_cursor length = %d, want <= 1024", len(page.NextCursor))
+			}
+			cursor = page.NextCursor
+		}
+		if len(escapedSeen) != 2 {
+			t.Fatalf("escaped bucket paginated items = %d, want 2", len(escapedSeen))
+		}
+
+		// HTTP/UI full session read still returns all items with full issue bodies.
+		fullView, err := service.getTriageSessionCommand(t.Context(), ownerScope, created.Session.ID)
+		if err != nil {
+			t.Fatalf("full getTriageSessionCommand: %v", err)
+		}
+		if len(fullView.Items) != totalItems || fullView.HasMore || fullView.NextCursor != "" {
+			t.Fatalf("full view = (%d items, has_more=%v, next_cursor=%q), want (%d, false, \"\")", len(fullView.Items), fullView.HasMore, fullView.NextCursor, totalItems)
+		}
+		if fullView.Items[0].Issue == nil || fullView.Items[0].Issue.Body == "" {
+			t.Fatalf("HTTP/UI full view should retain issue body: %+v", fullView.Items[0].Issue)
+		}
+	})
+
+	t.Run("Batch Apply bounds per-request items over HTTP with 30s deadline across 80 items", func(t *testing.T) {
+		const totalItems = 80
+		createdIssues := make([]tracker.NativeIssue, 0, totalItems)
+		for i := range totalItems {
+			createdIssues = append(createdIssues, createIssue(
+				service,
+				"project_example",
+				fmt.Sprintf("file-chunk-%d", i),
+				fmt.Sprintf("Chunked backlog item %d", i+1),
+				2,
+			))
+		}
+
+		sessionResp, err := service.createTriageSessionCommand(t.Context(), ownerScope, TriageCreateRequest{
+			RequestID:  "chunk-session-create",
+			Title:      "Chunked Apply Session",
+			SourceKind: corestore.TriageSourceLocalAI,
+		})
+		if err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+
+		allIDs := make([]string, 0, totalItems)
+		for offset := 0; offset < totalItems; offset += corestore.TriageUpsertBatchMax {
+			end := min(offset+corestore.TriageUpsertBatchMax, totalItems)
+			upsertInputs := make([]TriageUpsertItemInput, 0, end-offset)
+			for i := offset; i < end; i++ {
+				iss := createdIssues[i]
+				allIDs = append(allIDs, string(iss.WorkItemID))
+				upsertInputs = append(upsertInputs, TriageUpsertItemInput{
+					WorkItemID:       string(iss.WorkItemID),
+					BucketKey:        "bulk",
+					BucketLabel:      "Bulk Cleanup",
+					BucketOrder:      0,
+					ItemOrder:        i,
+					AIRecommendation: corestore.TriageActionTodo,
+				})
+			}
+			if _, err := service.upsertTriageItemsCommand(t.Context(), ownerScope, sessionResp.Session.ID, TriageUpsertItemsRequest{
+				RequestID: fmt.Sprintf("chunk-session-upsert-%d", offset),
+				Items:     upsertInputs,
+			}); err != nil {
+				t.Fatalf("upsert items [%d:%d]: %v", offset, end, err)
+			}
+		}
+
+		applyPath := fmt.Sprintf("/api/v2/organizations/%s/projects/project_example/triage-sessions/%s/apply", service.config.Hosted.OrganizationID, sessionResp.Session.ID)
+		postApplyHTTP := func(t *testing.T, payload TriageApplyRequest) *httptest.ResponseRecorder {
+			t.Helper()
+			body, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			claims := cloudassert.Claims{
+				Issuer:               "entry",
+				Audience:             service.config.Hosted.OrganizationID,
+				Generation:           1,
+				Kind:                 cloudassert.KindBrowser,
+				Method:               http.MethodPost,
+				Path:                 applyPath,
+				BodyDigest:           cloudassert.BodyDigest(body),
+				IssuedAt:             clock,
+				ExpiresAt:            clock.Add(cloudassert.MaxLifetime),
+				ID:                   hubapi.NewID("assert"),
+				Subject:              "owner",
+				Email:                "owner@example.test",
+				ProviderOrganization: service.config.Hosted.WorkOSOrganizationID,
+				ProviderSession:      "session_owner",
+				SessionCreatedAt:     clock,
+				SessionExpiresAt:     clock.Add(time.Hour),
+				AccessExpiresAt:      clock.Add(time.Hour),
+				Role:                 "owner",
+				Binding:              strings.Repeat("b", 64),
+				CSRF:                 strings.Repeat("c", 64),
+			}
+			assertion, err := cloudassert.Sign(key, claims)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reqCtx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, applyPath, bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-CSRF-Token", claims.CSRF)
+			req.Header.Set(cloudassert.Header, assertion)
+			rec := httptest.NewRecorder()
+			service.Handler().ServeHTTP(rec, req)
+			return rec
+		}
+
+		// Explicit work_item_ids above TriageApplyBatchMax is rejected with 400 invalid_request.
+		oversizedRec := postApplyHTTP(t, TriageApplyRequest{
+			RequestID:   "chunk-too-large",
+			WorkItemIDs: allIDs,
+		})
+		if oversizedRec.Code != http.StatusBadRequest {
+			t.Fatalf("oversized work_item_ids status = %d, want 400 (%s)", oversizedRec.Code, oversizedRec.Body.String())
+		}
+		var errBody hubapi.APIErrorResponse
+		if err := json.Unmarshal(oversizedRec.Body.Bytes(), &errBody); err != nil {
+			t.Fatalf("decode oversized error body: %v (%s)", err, oversizedRec.Body.String())
+		}
+		if errBody.Code != "invalid_request" {
+			t.Fatalf("oversized error code = %q, want invalid_request", errBody.Code)
+		}
+
+		decodeApply := func(t *testing.T, rec *httptest.ResponseRecorder) TriageApplyResponse {
+			t.Helper()
+			requireNativeStatus(t, rec, http.StatusOK)
+			var out TriageApplyResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+				t.Fatalf("decode apply response: %v (%s)", err, rec.Body.String())
+			}
+			return out
+		}
+
+		// Unfiltered apply caps at TriageApplyBatchMax (25) and reports remaining_count=55, has_more=true.
+		firstChunk := decodeApply(t, postApplyHTTP(t, TriageApplyRequest{
+			RequestID: "chunk-apply-1",
+			BucketKey: "bulk",
+		}))
+		if firstChunk.SucceededCount != corestore.TriageApplyBatchMax || firstChunk.FailedCount != 0 {
+			t.Fatalf("first chunk counts = (%d succeeded, %d failed), want (%d, 0)", firstChunk.SucceededCount, firstChunk.FailedCount, corestore.TriageApplyBatchMax)
+		}
+		if firstChunk.RemainingCount != totalItems-corestore.TriageApplyBatchMax || !firstChunk.HasMore {
+			t.Fatalf("first chunk partial progress = (remaining=%d, has_more=%v), want (%d, true)", firstChunk.RemainingCount, firstChunk.HasMore, totalItems-corestore.TriageApplyBatchMax)
+		}
+		if firstChunk.Session.Status != corestore.TriageStatusActive || firstChunk.Session.AppliedItems != 25 || firstChunk.Session.PendingItems != 55 {
+			t.Fatalf("session after first chunk = %+v, want active with 25 applied and 55 pending", firstChunk.Session)
+		}
+
+		// Replaying chunk-apply-1 with the same payload returns the stored receipt without applying items 26..50.
+		replayedFirstChunk := decodeApply(t, postApplyHTTP(t, TriageApplyRequest{
+			RequestID: "chunk-apply-1",
+			BucketKey: "bulk",
+		}))
+		if replayedFirstChunk.SucceededCount != corestore.TriageApplyBatchMax || replayedFirstChunk.FailedCount != 0 || replayedFirstChunk.RemainingCount != totalItems-corestore.TriageApplyBatchMax || !replayedFirstChunk.HasMore {
+			t.Fatalf("replayed first chunk = (succeeded=%d, failed=%d, remaining=%d, has_more=%v), want (%d, 0, %d, true)", replayedFirstChunk.SucceededCount, replayedFirstChunk.FailedCount, replayedFirstChunk.RemainingCount, replayedFirstChunk.HasMore, corestore.TriageApplyBatchMax, totalItems-corestore.TriageApplyBatchMax)
+		}
+		if replayedFirstChunk.Session.Status != corestore.TriageStatusActive || replayedFirstChunk.Session.AppliedItems != 25 || replayedFirstChunk.Session.PendingItems != 55 {
+			t.Fatalf("session from replayed first chunk = %+v, want active with 25 applied and 55 pending", replayedFirstChunk.Session)
+		}
+		afterReplay, err := service.getTriageSessionCommand(t.Context(), ownerScope, sessionResp.Session.ID)
+		if err != nil {
+			t.Fatalf("get session after replay: %v", err)
+		}
+		if afterReplay.Session.AppliedItems != 25 || afterReplay.Session.PendingItems != 55 {
+			t.Fatalf("persisted session after replay = (applied=%d, pending=%d), want (25, 55)", afterReplay.Session.AppliedItems, afterReplay.Session.PendingItems)
+		}
+		conflictRec := postApplyHTTP(t, TriageApplyRequest{
+			RequestID: "chunk-apply-1",
+			BucketKey: "different-bucket",
+		})
+		if conflictRec.Code != http.StatusConflict {
+			t.Fatalf("reused request_id with different payload status = %d, want 409 (%s)", conflictRec.Code, conflictRec.Body.String())
+		}
+
+		// Second chunk (25..50) via explicit work_item_ids succeeds cleanly within the 30s HTTP deadline.
+		secondChunk := decodeApply(t, postApplyHTTP(t, TriageApplyRequest{
+			RequestID:   "chunk-apply-2",
+			BucketKey:   "bulk",
+			WorkItemIDs: allIDs[25:50],
+		}))
+		if secondChunk.SucceededCount != 25 || secondChunk.FailedCount != 0 || secondChunk.RemainingCount != 0 || secondChunk.HasMore {
+			t.Fatalf("second chunk = (succeeded=%d, failed=%d, remaining=%d, has_more=%v), want (25, 0, 0, false)", secondChunk.SucceededCount, secondChunk.FailedCount, secondChunk.RemainingCount, secondChunk.HasMore)
+		}
+		if secondChunk.Session.Status != corestore.TriageStatusActive || secondChunk.Session.AppliedItems != 50 || secondChunk.Session.PendingItems != 30 {
+			t.Fatalf("session after second chunk = %+v, want active with 50 applied and 30 pending", secondChunk.Session)
+		}
+
+		// Third chunk (50..75) via unfiltered bucket apply caps at 25 and reports 5 remaining.
+		thirdChunk := decodeApply(t, postApplyHTTP(t, TriageApplyRequest{
+			RequestID: "chunk-apply-3",
+			BucketKey: "bulk",
+		}))
+		if thirdChunk.SucceededCount != 25 || thirdChunk.FailedCount != 0 || thirdChunk.RemainingCount != 5 || !thirdChunk.HasMore {
+			t.Fatalf("third chunk = (succeeded=%d, failed=%d, remaining=%d, has_more=%v), want (25, 0, 5, true)", thirdChunk.SucceededCount, thirdChunk.FailedCount, thirdChunk.RemainingCount, thirdChunk.HasMore)
+		}
+		if thirdChunk.Session.Status != corestore.TriageStatusActive || thirdChunk.Session.AppliedItems != 75 || thirdChunk.Session.PendingItems != 5 {
+			t.Fatalf("session after third chunk = %+v, want active with 75 applied and 5 pending", thirdChunk.Session)
+		}
+
+		// Fourth chunk applies remaining 5 items with a stale revision on the last item -> 4 succeed, 1 fails.
+		remainingIDs := allIDs[75:]
+		lastIssue := createdIssues[totalItems-1]
+		fourthChunk := decodeApply(t, postApplyHTTP(t, TriageApplyRequest{
+			RequestID:   "chunk-apply-4",
+			BucketKey:   "bulk",
+			WorkItemIDs: remainingIDs,
+			Revisions: map[string]int64{
+				string(lastIssue.WorkItemID): 999999,
+			},
+		}))
+		if fourthChunk.SucceededCount != 4 || fourthChunk.FailedCount != 1 || fourthChunk.RemainingCount != 0 || fourthChunk.HasMore {
+			t.Fatalf("fourth chunk = (succeeded=%d, failed=%d, remaining=%d, has_more=%v), want (4, 1, 0, false)", fourthChunk.SucceededCount, fourthChunk.FailedCount, fourthChunk.RemainingCount, fourthChunk.HasMore)
+		}
+		if fourthChunk.Session.Status != corestore.TriageStatusActive || fourthChunk.Session.AppliedItems != totalItems-1 || fourthChunk.Session.PendingItems != 1 || fourthChunk.Session.FailedItems != 1 {
+			t.Fatalf("session after fourth chunk = %+v", fourthChunk.Session)
+		}
+
+		// Retry only the remaining failed item -> session transitions to completed.
+		finalChunk := decodeApply(t, postApplyHTTP(t, TriageApplyRequest{
+			RequestID:       "chunk-apply-5",
+			WorkItemIDs:     []string{string(lastIssue.WorkItemID)},
+			RetryFailedOnly: true,
+			Revisions: map[string]int64{
+				string(lastIssue.WorkItemID): int64(lastIssue.Revision),
+			},
+		}))
+		if finalChunk.SucceededCount != 1 || finalChunk.FailedCount != 0 {
+			t.Fatalf("final chunk counts = (%d, %d), want (1, 0)", finalChunk.SucceededCount, finalChunk.FailedCount)
+		}
+		if finalChunk.Session.Status != corestore.TriageStatusCompleted || finalChunk.Session.PendingItems != 0 || finalChunk.Session.AppliedItems != totalItems {
+			t.Fatalf("session after final chunk = %+v, want completed with %d applied", finalChunk.Session, totalItems)
+		}
+	})
+
+	t.Run("interrupted apply before final receipt persistence does not apply extra candidates on replay", func(t *testing.T) {
+		const totalItems = 55
+		createdIssues := make([]tracker.NativeIssue, 0, totalItems)
+		for i := range totalItems {
+			iss := createIssue(service, "project_example", fmt.Sprintf("interrupt-file-%d", i), fmt.Sprintf("Interrupted apply issue %d", i), 2)
+			createdIssues = append(createdIssues, iss)
+		}
+
+		sessionResp, err := service.createTriageSessionCommand(t.Context(), ownerScope, TriageCreateRequest{
+			RequestID:  "interrupt-session-create",
+			Title:      "Interrupted Apply Session",
+			SourceKind: corestore.TriageSourceLocalAI,
+		})
+		if err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+
+		for offset := 0; offset < totalItems; offset += corestore.TriageUpsertBatchMax {
+			end := min(offset+corestore.TriageUpsertBatchMax, totalItems)
+			upsertInputs := make([]TriageUpsertItemInput, 0, end-offset)
+			for i := offset; i < end; i++ {
+				upsertInputs = append(upsertInputs, TriageUpsertItemInput{
+					WorkItemID:       string(createdIssues[i].WorkItemID),
+					BucketKey:        "bulk",
+					BucketLabel:      "Bulk Cleanup",
+					BucketOrder:      0,
+					ItemOrder:        i,
+					AIRecommendation: corestore.TriageActionTodo,
+				})
+			}
+			if _, err := service.upsertTriageItemsCommand(t.Context(), ownerScope, sessionResp.Session.ID, TriageUpsertItemsRequest{
+				RequestID: fmt.Sprintf("interrupt-session-upsert-%d", offset),
+				Items:     upsertInputs,
+			}); err != nil {
+				t.Fatalf("upsert items [%d:%d]: %v", offset, end, err)
+			}
+		}
+
+		applyPath := fmt.Sprintf("/api/v2/organizations/%s/projects/project_example/triage-sessions/%s/apply", service.config.Hosted.OrganizationID, sessionResp.Session.ID)
+		postApplyHTTP := func(t *testing.T, payload TriageApplyRequest) *httptest.ResponseRecorder {
+			t.Helper()
+			body, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			claims := cloudassert.Claims{
+				Issuer:               "entry",
+				Audience:             service.config.Hosted.OrganizationID,
+				Generation:           1,
+				Kind:                 cloudassert.KindBrowser,
+				Method:               http.MethodPost,
+				Path:                 applyPath,
+				BodyDigest:           cloudassert.BodyDigest(body),
+				IssuedAt:             clock,
+				ExpiresAt:            clock.Add(cloudassert.MaxLifetime),
+				ID:                   hubapi.NewID("assert"),
+				Subject:              "owner",
+				Email:                "owner@example.test",
+				ProviderOrganization: service.config.Hosted.WorkOSOrganizationID,
+				ProviderSession:      "session_owner",
+				SessionCreatedAt:     clock,
+				SessionExpiresAt:     clock.Add(time.Hour),
+				AccessExpiresAt:      clock.Add(time.Hour),
+				Role:                 "owner",
+				Binding:              strings.Repeat("b", 64),
+				CSRF:                 strings.Repeat("c", 64),
+			}
+			assertion, err := cloudassert.Sign(key, claims)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reqCtx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, applyPath, bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-CSRF-Token", claims.CSRF)
+			req.Header.Set(cloudassert.Header, assertion)
+			rec := httptest.NewRecorder()
+			service.Handler().ServeHTTP(rec, req)
+			return rec
+		}
+
+		origRepo := service.config.TenantRepository
+		pgRepo, ok := origRepo.(*postgres.Repository)
+		if !ok {
+			t.Fatalf("expected *postgres.Repository, got %T", origRepo)
+		}
+		faultRepo := &triageApplyCompleteFailRepository{
+			Repository: pgRepo,
+			targetKey:  "chunk-interrupted-1",
+		}
+		faultRepo.failCompleteOnce.Store(true)
+		service.config.TenantRepository = faultRepo
+		t.Cleanup(func() {
+			service.config.TenantRepository = origRepo
+		})
+
+		// First request commits 25 items, then fails before final receipt persistence.
+		interruptedRec := postApplyHTTP(t, TriageApplyRequest{
+			RequestID: "chunk-interrupted-1",
+			BucketKey: "bulk",
+		})
+		if !faultRepo.failedComplete.Load() {
+			t.Fatal("expected injected CompleteReceipt failure to trigger")
+		}
+		if interruptedRec.Code != http.StatusConflict {
+			t.Fatalf("interrupted apply status = %d, want 409 (%s)", interruptedRec.Code, interruptedRec.Body.String())
+		}
+		var interruptedErr hubapi.APIErrorResponse
+		if err := json.Unmarshal(interruptedRec.Body.Bytes(), &interruptedErr); err != nil {
+			t.Fatalf("decode interrupted error: %v (%s)", err, interruptedRec.Body.String())
+		}
+		if interruptedErr.Code != "idempotency_in_progress" {
+			t.Fatalf("interrupted error code = %q, want idempotency_in_progress", interruptedErr.Code)
+		}
+
+		afterInterrupt, err := service.getTriageSessionCommand(t.Context(), ownerScope, sessionResp.Session.ID)
+		if err != nil {
+			t.Fatalf("get session after interrupt: %v", err)
+		}
+		if afterInterrupt.Session.AppliedItems != corestore.TriageApplyBatchMax || afterInterrupt.Session.PendingItems != totalItems-corestore.TriageApplyBatchMax {
+			var firstCode, firstMsg string
+			if len(afterInterrupt.Items) > 0 {
+				firstCode = afterInterrupt.Items[0].LastErrorCode
+				firstMsg = afterInterrupt.Items[0].LastErrorMessage
+			}
+			t.Fatalf("session after interrupt = (applied=%d, pending=%d, failed=%d, moved=%d, item0=%s:%s), want (%d, %d)", afterInterrupt.Session.AppliedItems, afterInterrupt.Session.PendingItems, afterInterrupt.Session.FailedItems, afterInterrupt.Session.MovedItems, firstCode, firstMsg, corestore.TriageApplyBatchMax, totalItems-corestore.TriageApplyBatchMax)
+		}
+
+		// Replaying the identical bucket-only request must NOT select or apply the next 25 candidates.
+		replayRec := postApplyHTTP(t, TriageApplyRequest{
+			RequestID: "chunk-interrupted-1",
+			BucketKey: "bulk",
+		})
+		if replayRec.Code != http.StatusConflict {
+			t.Fatalf("replay after interrupt status = %d, want 409 (%s)", replayRec.Code, replayRec.Body.String())
+		}
+		var replayErr hubapi.APIErrorResponse
+		if err := json.Unmarshal(replayRec.Body.Bytes(), &replayErr); err != nil {
+			t.Fatalf("decode replay error: %v (%s)", err, replayRec.Body.String())
+		}
+		if replayErr.Code != "idempotency_in_progress" {
+			t.Fatalf("replay error code = %q, want idempotency_in_progress", replayErr.Code)
+		}
+		afterReplay, err := service.getTriageSessionCommand(t.Context(), ownerScope, sessionResp.Session.ID)
+		if err != nil {
+			t.Fatalf("get session after replay: %v", err)
+		}
+		if afterReplay.Session.AppliedItems != corestore.TriageApplyBatchMax || afterReplay.Session.PendingItems != totalItems-corestore.TriageApplyBatchMax {
+			t.Fatalf("session after replay = (applied=%d, pending=%d), want (%d, %d) with no additional candidates applied", afterReplay.Session.AppliedItems, afterReplay.Session.PendingItems, corestore.TriageApplyBatchMax, totalItems-corestore.TriageApplyBatchMax)
+		}
+
+		// Reusing the same request_id with a different payload still returns 409 conflict without applying items.
+		mismatchRec := postApplyHTTP(t, TriageApplyRequest{
+			RequestID: "chunk-interrupted-1",
+			BucketKey: "other-bucket",
+		})
+		if mismatchRec.Code != http.StatusConflict {
+			t.Fatalf("mismatched replay status = %d, want 409 (%s)", mismatchRec.Code, mismatchRec.Body.String())
+		}
+
+		// A fresh request_id proceeds normally and applies the next 25 remaining items.
+		nextRec := postApplyHTTP(t, TriageApplyRequest{
+			RequestID: "chunk-after-interrupted-2",
+			BucketKey: "bulk",
+		})
+		requireNativeStatus(t, nextRec, http.StatusOK)
+		var nextResp TriageApplyResponse
+		if err := json.Unmarshal(nextRec.Body.Bytes(), &nextResp); err != nil {
+			t.Fatalf("decode next chunk: %v (%s)", err, nextRec.Body.String())
+		}
+		if nextResp.SucceededCount != corestore.TriageApplyBatchMax || nextResp.RemainingCount != totalItems-2*corestore.TriageApplyBatchMax || !nextResp.HasMore {
+			t.Fatalf("next chunk = (succeeded=%d, remaining=%d, has_more=%v), want (%d, %d, true)", nextResp.SucceededCount, nextResp.RemainingCount, nextResp.HasMore, corestore.TriageApplyBatchMax, totalItems-2*corestore.TriageApplyBatchMax)
+		}
+		if nextResp.Session.AppliedItems != 2*corestore.TriageApplyBatchMax || nextResp.Session.PendingItems != totalItems-2*corestore.TriageApplyBatchMax {
+			t.Fatalf("session after next chunk = (applied=%d, pending=%d), want (%d, %d)", nextResp.Session.AppliedItems, nextResp.Session.PendingItems, 2*corestore.TriageApplyBatchMax, totalItems-2*corestore.TriageApplyBatchMax)
+		}
+	})
+}
+
+type triageApplyCompleteFailRepository struct {
+	*postgres.Repository
+	targetKey        string
+	failCompleteOnce atomic.Bool
+	failedComplete   atomic.Bool
+}
+
+func (r *triageApplyCompleteFailRepository) WriteTenant(ctx context.Context, org tracker.OrganizationID, class corestore.Workload, fn func(tenantstore.Writer) error) error {
+	return r.Repository.WriteTenant(ctx, org, class, func(w tenantstore.Writer) error {
+		receipts, ok := w.(receiptstore.Writer)
+		if !ok {
+			return fn(w)
+		}
+		triageWriter, _ := w.(corestore.TriageSessionWriter)
+		dispatchWriter, _ := w.(tenantstore.DispatchWriter)
+		unreleasedLocker, _ := w.(leasestore.UnreleasedIssueLeaseLocker)
+		fencedLocker, _ := w.(leasestore.FencedLeaseLocker)
+		decisionWriter, _ := w.(corestore.DecisionRequestWriter)
+		githubOutbox, _ := w.(projectstore.GitHubOutboxWriter)
+		return fn(triageApplyCompleteFailWriter{
+			Writer:                     w,
+			TriageSessionWriter:        triageWriter,
+			DispatchWriter:             dispatchWriter,
+			UnreleasedIssueLeaseLocker: unreleasedLocker,
+			FencedLeaseLocker:          fencedLocker,
+			DecisionRequestWriter:      decisionWriter,
+			GitHubOutboxWriter:         githubOutbox,
+			receipts:                   receipts,
+			repo:                       r,
+		})
+	})
+}
+
+type triageApplyCompleteFailWriter struct {
+	tenantstore.Writer
+	corestore.TriageSessionWriter
+	tenantstore.DispatchWriter
+	leasestore.UnreleasedIssueLeaseLocker
+	leasestore.FencedLeaseLocker
+	corestore.DecisionRequestWriter
+	projectstore.GitHubOutboxWriter
+	receipts receiptstore.Writer
+	repo     *triageApplyCompleteFailRepository
+}
+
+func (w triageApplyCompleteFailWriter) ClaimReceipt(ctx context.Context, record receiptstore.Record) (receiptstore.Record, bool, error) {
+	return w.receipts.ClaimReceipt(ctx, record)
+}
+
+func (w triageApplyCompleteFailWriter) CompleteReceipt(ctx context.Context, record receiptstore.Record) (receiptstore.Record, error) {
+	if record.CommandKey == w.repo.targetKey && w.repo.failCompleteOnce.CompareAndSwap(true, false) {
+		w.repo.failedComplete.Store(true)
+		return receiptstore.Record{}, errors.New("injected triage apply CompleteReceipt failure")
+	}
+	return w.receipts.CompleteReceipt(ctx, record)
+}
+
+func (w triageApplyCompleteFailWriter) AbandonReceipt(ctx context.Context, actor, operation, key, hash string) error {
+	return w.receipts.AbandonReceipt(ctx, actor, operation, key, hash)
+}
+
+func TestTriageItemCursorRoundTripAndBound(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		item corestore.TriageSessionItem
+	}{
+		{
+			name: "ordinary key",
+			item: corestore.TriageSessionItem{
+				BucketOrder: 2,
+				BucketKey:   "ready",
+				ItemOrder:   42,
+				WorkItemID:  "wi_0123456789abcdef0123456789abcdef",
+			},
+		},
+		{
+			name: "128-byte ampersand bucket key",
+			item: corestore.TriageSessionItem{
+				BucketOrder: 1000,
+				BucketKey:   strings.Repeat("&", 128),
+				ItemOrder:   10000,
+				WorkItemID:  "wi_0123456789abcdef0123456789abcdef",
+			},
+		},
+		{
+			name: "max-length control-char bucket key and work item id",
+			item: corestore.TriageSessionItem{
+				BucketOrder: 1000,
+				BucketKey:   strings.Repeat("\x01", 128),
+				ItemOrder:   10000,
+				WorkItemID:  tracker.NativeWorkItemID(strings.Repeat("w", 256)),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			encoded, err := encodeTriageItemCursor(tc.item)
+			if err != nil {
+				t.Fatalf("encodeTriageItemCursor: %v", err)
+			}
+			if len(encoded) > 1024 {
+				t.Fatalf("encoded cursor length = %d, want <= 1024", len(encoded))
+			}
+			rawArgs, err := json.Marshal(map[string]any{
+				"project_id": "project_example",
+				"session_id": "ts_1",
+				"cursor":     encoded,
+			})
+			if err != nil {
+				t.Fatalf("marshal args: %v", err)
+			}
+			decodedArgs, err := operatortool.DecodeGetTriageSession(rawArgs)
+			if err != nil {
+				t.Fatalf("DecodeGetTriageSession rejected encoded cursor (len=%d): %v", len(encoded), err)
+			}
+			decoded, err := decodeTriageItemCursor(decodedArgs.Cursor)
+			if err != nil {
+				t.Fatalf("decodeTriageItemCursor: %v", err)
+			}
+			want := corestore.TriageSessionItemCursor{
+				BucketOrder: tc.item.BucketOrder,
+				BucketKey:   tc.item.BucketKey,
+				ItemOrder:   tc.item.ItemOrder,
+				WorkItemID:  tc.item.WorkItemID,
+			}
+			if decoded != want {
+				t.Fatalf("decoded cursor = %+v, want %+v", decoded, want)
+			}
+		})
+	}
+
+	for _, bad := range []string{"", "not-base64!!!", "AA", "AQ"} {
+		if _, err := decodeTriageItemCursor(bad); err == nil {
+			t.Fatalf("decodeTriageItemCursor(%q) succeeded, want error", bad)
+		}
+	}
 }

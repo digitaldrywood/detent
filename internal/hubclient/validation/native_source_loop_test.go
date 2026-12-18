@@ -242,7 +242,7 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 		{name: "audit repair before acceptance", audit: true, auditRework: true, verdict: "pass", wantVersions: 2, wantCalls: 5, wantReviewed: true},
 		{name: "old audit approval cannot approve repaired head", audit: true, verdict: "rework", wantVersions: 2, wantCalls: 6, wantReviewed: true},
 		{name: "accepted source lands and records completion", land: true, verdict: "pass", wantVersions: 1, wantCalls: 2, wantReviewed: true},
-		{name: "gate repair", gateRepair: true, verdict: "pass", wantVersions: 1, wantCalls: 3, wantReviewed: true},
+		{name: "gate repair", gateRepair: true, verdict: "pass", wantVersions: 2, wantCalls: 4, wantReviewed: true},
 		{name: "validator repair", loseReceipt: true, verdict: "rework", wantVersions: 2, wantCalls: 4, wantReviewed: true},
 		{name: "quiet session restart", deadlineRound: "idle", deadlineRounds: 2, verdict: "pass", wantVersions: 1, wantCalls: 2, wantReviewed: true},
 		{name: "busy round review", deadlineRound: "review", deadlineRounds: 1, verdict: "pass", wantVersions: 1, wantCalls: 2, wantReviewed: true},
@@ -322,17 +322,6 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 			}
 			request := runner.RunRequest{Execution: runExecution, ProjectID: "local", Issue: candidate, Mode: runner.RunModeImplement, DeferExecutionFinish: test.land}
 			result, err := agent.Run(t.Context(), request)
-			if test.gateRepair {
-				var validationErr *workspace.ValidationError
-				if !errors.As(err, &validationErr) {
-					t.Fatalf("gate failure error = %v, want ValidationError", err)
-				}
-				gateLog, readErr := os.ReadFile(gateRuns)
-				if readErr != nil || strings.Count(string(gateLog), "checked\n") != 1 {
-					t.Fatalf("gate runs on failure = %q (%v), want 1", string(gateLog), readErr)
-				}
-				return
-			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -344,6 +333,9 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 			}
 			gateLog, err := os.ReadFile(gateRuns)
 			wantGateRuns := 1
+			if test.gateRepair {
+				wantGateRuns = 2
+			}
 			if !test.wantReviewed {
 				wantGateRuns = 0
 			}
@@ -470,7 +462,7 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 				if test.sourceReview {
 					wantReviews = 3
 				}
-				if test.gateRepair || test.land || test.deadlineRound != "" {
+				if test.land || test.deadlineRound != "" {
 					wantReviews = 1
 				}
 				if len(detail.Reviews) != wantReviews {

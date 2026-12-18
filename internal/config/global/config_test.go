@@ -230,10 +230,10 @@ func TestDefaultConfig(t *testing.T) {
 	if got := cfg.Global.Startup["max_spawn_per_second"]; got != 2 {
 		t.Fatalf("Global.Startup[max_spawn_per_second] = %v, want 2", got)
 	}
-	if cfg.Global.Memory.MaxAgentRSSBytes != DefaultMaxAgentRSSBytes ||
+	if cfg.Global.Memory.MaxAgentRSSBytes != 16*1024*1024*1024 ||
 		cfg.Global.Memory.PressureSomeAvg60Threshold != DefaultMemoryPressureSomeAvg60Threshold ||
 		cfg.Global.Memory.PollIntervalMS != DefaultMemoryPollIntervalMS {
-		t.Fatalf("Global.Memory = %#v, want defaults", cfg.Global.Memory)
+		t.Fatalf("Global.Memory = %#v, want defaults (MaxAgentRSSBytes=%d)", cfg.Global.Memory, int64(16*1024*1024*1024))
 	}
 	if cfg.Global.IO.PressureFullAvg10Threshold != DefaultIOPressureFullAvg10Threshold ||
 		cfg.Global.IO.PollIntervalMS != DefaultIOPressurePollIntervalMS {

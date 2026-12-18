@@ -28,6 +28,16 @@ func (e nativeOperatorExecutor) executeTriageTool(ctx context.Context, call oper
 		if err != nil {
 			return operatortool.Result{}, safeNativeWorkError(err)
 		}
+		if len(resp.Items) > 0 {
+			resp, err = e.service.getTriageSessionPageCommand(ctx, scope, resp.Session.ID, TriageSessionReadOptions{
+				Limit:            operatortool.MaxTriageItemsPageLimit,
+				CompactIssues:    true,
+				MaxResponseBytes: operatortool.MaxResultBytes - 4096,
+			})
+			if err != nil {
+				return operatortool.Result{}, safeNativeWorkError(err)
+			}
+		}
 		return operatortool.EncodeResult(resp)
 
 	case operatortool.UpsertTriageItems:
@@ -73,7 +83,13 @@ func (e nativeOperatorExecutor) executeTriageTool(ctx context.Context, call oper
 		if err != nil {
 			return operatortool.Result{}, err
 		}
-		resp, err := e.service.getTriageSessionCommand(ctx, scope, req.SessionID)
+		resp, err := e.service.getTriageSessionPageCommand(ctx, scope, req.SessionID, TriageSessionReadOptions{
+			BucketKey:        req.BucketKey,
+			Cursor:           req.Cursor,
+			Limit:            req.Limit,
+			CompactIssues:    true,
+			MaxResponseBytes: operatortool.MaxResultBytes - 4096,
+		})
 		if err != nil {
 			return operatortool.Result{}, safeNativeWorkError(err)
 		}

@@ -87,10 +87,14 @@ export interface TriageApplyItemResult {
   };
 }
 
+export const TRIAGE_APPLY_BATCH_SIZE = 25;
+
 export interface TriageApplyResponse {
   readonly session: TriageSession;
   readonly succeeded_count: number;
   readonly failed_count: number;
+  readonly remaining_count?: number;
+  readonly has_more?: boolean;
   readonly results: readonly TriageApplyItemResult[];
 }
 
@@ -236,10 +240,12 @@ export function buildLocalAITriagePrompt(input: {
   return [
     `Audit the Backlog issues for project ${label} in organization ${input.organizationId} and populate Backlog Triage Session ${input.sessionId}.`,
     "",
-    "1. Call `work_bulk_export` with `organization_id: \"" + input.organizationId + "\"`, `project_id: \"" + input.projectId + "\"`, and `states: [\"Backlog\"]` to read all open Backlog issues.",
+    `Note: Include \`organization_id: "${input.organizationId}"\` only if your connected Detent MCP tool schema requires it (global \`/mcp\` endpoint); omit \`organization_id\` on an org-scoped \`/organizations/.../mcp\` connection.`,
+    "",
+    "1. Call `work_bulk_export` with `project_id: \"" + input.projectId + "\"` and `states: [\"Backlog\"]` (plus `organization_id: \"" + input.organizationId + "\"` if the tool schema requires it) to read all open Backlog issues.",
     "2. Inspect the codebase where helpful to verify whether issues are already fixed, obsolete, duplicates, or ready to execute.",
     "3. Group issues into 2–6 clear buckets and call `upsert_triage_items` in batches of up to 50 with:",
-    `   - organization_id: "${input.organizationId}"`,
+    `   - organization_id: "${input.organizationId}" (only if required by your MCP tool schema)`,
     `   - project_id: "${input.projectId}"`,
     `   - session_id: "${input.sessionId}"`,
     "   - a unique `request_id` per batch",

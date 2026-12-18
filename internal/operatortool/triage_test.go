@@ -137,11 +137,36 @@ func TestDecodeUpsertTriageItems(t *testing.T) {
 
 func TestDecodeGetAndListTriageSessions(t *testing.T) {
 	t.Parallel()
-	if _, err := DecodeGetTriageSession(json.RawMessage(`{"project_id":"prj_1","session_id":"ts_1"}`)); err != nil {
+	getGot, err := DecodeGetTriageSession(json.RawMessage(`{"project_id":"prj_1","session_id":"ts_1"}`))
+	if err != nil {
 		t.Fatalf("DecodeGetTriageSession valid: %v", err)
 	}
-	if _, err := DecodeGetTriageSession(json.RawMessage(`{"project_id":"prj_1","session_id":"   "}`)); err == nil || !strings.Contains(err.Error(), "invalid_request") {
-		t.Fatalf("DecodeGetTriageSession blank session_id = %v", err)
+	if getGot.Limit != MaxTriageItemsPageLimit {
+		t.Fatalf("default get limit = %d, want %d", getGot.Limit, MaxTriageItemsPageLimit)
+	}
+	paged, err := DecodeGetTriageSession(json.RawMessage(`{"project_id":"prj_1","session_id":"ts_1","bucket_key":"ready","limit":25,"cursor":"abc123"}`))
+	if err != nil {
+		t.Fatalf("DecodeGetTriageSession paged: %v", err)
+	}
+	if paged.BucketKey != "ready" || paged.Limit != 25 || paged.Cursor != "abc123" {
+		t.Fatalf("paged = %+v", paged)
+	}
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{name: "blank session_id", raw: `{"project_id":"prj_1","session_id":"   "}`},
+		{name: "blank bucket_key", raw: `{"project_id":"prj_1","session_id":"ts_1","bucket_key":"   "}`},
+		{name: "blank cursor", raw: `{"project_id":"prj_1","session_id":"ts_1","cursor":"   "}`},
+		{name: "limit zero", raw: `{"project_id":"prj_1","session_id":"ts_1","limit":0}`},
+		{name: "limit over max", raw: `{"project_id":"prj_1","session_id":"ts_1","limit":51}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := DecodeGetTriageSession(json.RawMessage(tc.raw)); err == nil || !strings.Contains(err.Error(), "invalid_request") {
+				t.Fatalf("DecodeGetTriageSession(%s) = %v, want invalid_request", tc.name, err)
+			}
+		})
 	}
 	got, err := DecodeListTriageSessions(json.RawMessage(`{"project_id":"prj_1"}`))
 	if err != nil {

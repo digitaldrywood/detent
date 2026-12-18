@@ -23,19 +23,85 @@ RETURNING
 
 -- name: GetTriageSession :one
 SELECT
-    organization_id,
-    project_id,
-    id,
-    title,
-    source_kind,
-    status,
-    created_by_principal_id,
-    created_at,
-    updated_at
-FROM triage_sessions
-WHERE organization_id = $1
-  AND project_id = $2
-  AND id = $3;
+    s.organization_id,
+    s.project_id,
+    s.id,
+    s.title,
+    s.source_kind,
+    s.status,
+    s.created_by_principal_id,
+    s.created_at,
+    s.updated_at,
+    COUNT(i.work_item_id)::int AS total_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog')::int AS pending_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NOT NULL)::int AS applied_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog' AND i.staged_action <> 'none')::int AS decided_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog' AND i.decision_origin = 'user_edited')::int AS edited_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog' AND i.last_error_code <> '')::int AS failed_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND issue.workflow_state_name <> 'Backlog')::int AS moved_items
+FROM triage_sessions s
+LEFT JOIN triage_session_items i
+    ON i.organization_id = s.organization_id
+   AND i.project_id = s.project_id
+   AND i.session_id = s.id
+LEFT JOIN issues issue
+    ON issue.organization_id = i.organization_id
+   AND issue.project_id = i.project_id
+   AND issue.native_id = i.work_item_id
+WHERE s.organization_id = $1
+  AND s.project_id = $2
+  AND s.id = $3
+GROUP BY
+    s.organization_id,
+    s.project_id,
+    s.id,
+    s.title,
+    s.source_kind,
+    s.status,
+    s.created_by_principal_id,
+    s.created_at,
+    s.updated_at;
+
+-- name: GetTriageSessionSummary :one
+SELECT
+    s.organization_id,
+    s.project_id,
+    s.id,
+    s.title,
+    s.source_kind,
+    s.status,
+    s.created_by_principal_id,
+    s.created_at,
+    s.updated_at,
+    COUNT(i.work_item_id)::int AS total_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog')::int AS pending_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NOT NULL)::int AS applied_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog' AND i.staged_action <> 'none')::int AS decided_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog' AND i.decision_origin = 'user_edited')::int AS edited_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog' AND i.last_error_code <> '')::int AS failed_items,
+    COUNT(i.work_item_id) FILTER (WHERE i.applied_at IS NULL AND issue.workflow_state_name <> 'Backlog')::int AS moved_items
+FROM triage_sessions s
+LEFT JOIN triage_session_items i
+    ON i.organization_id = s.organization_id
+   AND i.project_id = s.project_id
+   AND i.session_id = s.id
+LEFT JOIN issues issue
+    ON issue.organization_id = i.organization_id
+   AND issue.project_id = i.project_id
+   AND issue.native_id = i.work_item_id
+WHERE s.organization_id = $1
+  AND s.project_id = $2
+  AND s.id = $3
+GROUP BY
+    s.organization_id,
+    s.project_id,
+    s.id,
+    s.title,
+    s.source_kind,
+    s.status,
+    s.created_by_principal_id,
+    s.created_at,
+    s.updated_at;
 
 -- name: ListTriageSessions :many
 WITH paged AS (
@@ -341,4 +407,89 @@ WHERE organization_id = $1
   AND project_id = $2
   AND session_id = $3
 ORDER BY bucket_order ASC, bucket_key ASC, item_order ASC, work_item_id ASC
+LIMIT $4;
+
+-- name: ListTriageSessionItemsPage :many
+SELECT
+    organization_id,
+    project_id,
+    session_id,
+    work_item_id,
+    bucket_key,
+    bucket_label,
+    bucket_order,
+    item_order,
+    ai_summary,
+    ai_recommendation,
+    ai_rationale,
+    ai_target_project_id,
+    staged_action,
+    staged_target_project_id,
+    staged_priority,
+    staged_note,
+    decision_origin,
+    applied_at,
+    last_error_code,
+    last_error_message,
+    updated_at
+FROM triage_session_items
+WHERE organization_id = $1
+  AND project_id = $2
+  AND session_id = $3
+  AND (sqlc.narg(bucket_key)::text IS NULL OR bucket_key = sqlc.narg(bucket_key)::text)
+  AND (
+      NOT sqlc.arg(has_cursor)::boolean
+      OR (bucket_order, bucket_key, item_order, work_item_id) > (
+          sqlc.arg(cursor_bucket_order)::integer,
+          sqlc.arg(cursor_bucket_key)::text,
+          sqlc.arg(cursor_item_order)::integer,
+          sqlc.arg(cursor_work_item_id)::text
+      )
+  )
+ORDER BY bucket_order ASC, bucket_key ASC, item_order ASC, work_item_id ASC
+LIMIT $4;
+
+-- name: ListTriageApplyCandidates :many
+SELECT
+    i.organization_id,
+    i.project_id,
+    i.session_id,
+    i.work_item_id,
+    i.bucket_key,
+    i.bucket_label,
+    i.bucket_order,
+    i.item_order,
+    i.ai_summary,
+    i.ai_recommendation,
+    i.ai_rationale,
+    i.ai_target_project_id,
+    i.staged_action,
+    i.staged_target_project_id,
+    i.staged_priority,
+    i.staged_note,
+    i.decision_origin,
+    i.applied_at,
+    i.last_error_code,
+    i.last_error_message,
+    i.updated_at,
+    COALESCE(issue.native_id, '')::text AS issue_native_id,
+    issue.number AS issue_number,
+    issue.workflow_state_name AS issue_workflow_state_name,
+    issue.revision AS issue_revision,
+    COUNT(*) OVER()::int AS total_matching
+FROM triage_session_items i
+LEFT JOIN issues issue
+    ON issue.organization_id = i.organization_id
+   AND issue.project_id = i.project_id
+   AND issue.native_id = i.work_item_id
+WHERE i.organization_id = $1
+  AND i.project_id = $2
+  AND i.session_id = $3
+  AND i.applied_at IS NULL
+  AND i.staged_action <> 'none'
+  AND COALESCE(issue.workflow_state_name, 'Backlog') = 'Backlog'
+  AND (sqlc.arg(bucket_key)::text = '' OR i.bucket_key = sqlc.arg(bucket_key)::text)
+  AND (NOT sqlc.arg(retry_failed_only)::boolean OR i.last_error_code <> '')
+  AND (cardinality(sqlc.arg(work_item_ids)::text[]) = 0 OR i.work_item_id = ANY(sqlc.arg(work_item_ids)::text[]))
+ORDER BY i.bucket_order ASC, i.bucket_key ASC, i.item_order ASC, i.work_item_id ASC
 LIMIT $4;

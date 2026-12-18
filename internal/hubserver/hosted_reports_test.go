@@ -595,7 +595,7 @@ func (hostedReportReadPoolTrace) TraceAcquireEnd(context.Context, *pgxpool.Pool,
 
 func TestHostedReportsAndBoardMCPReads(t *testing.T) {
 	t.Parallel()
-	now := time.Now().UTC().Truncate(time.Microsecond)
+	now := time.Date(2026, 12, 18, 1, 5, 4, 0, time.UTC)
 	f := newHostedSecurityFixture(t, func(cfg *Config) {
 		cfg.Clock = func() time.Time { return now }
 		cfg.RunDetails = &memoryRunDetails{}
@@ -694,6 +694,13 @@ func TestHostedReportsAndBoardMCPReads(t *testing.T) {
 				}
 				if grant == "native" && strings.Contains(string(raw), "prj_other") || grant == "github" && strings.Contains(string(raw), string(f.project)) || strings.Contains(string(raw), "prj_ungranted") {
 					t.Fatalf("organization leaked project: %s", raw)
+				}
+				wantFiled := 1
+				if grant == "github" {
+					wantFiled = 0
+				}
+				if report.Current.Filed != wantFiled {
+					t.Fatalf("filed count=%d want=%d", report.Current.Filed, wantFiled)
 				}
 				assertProductivitySums(t, report)
 			}
