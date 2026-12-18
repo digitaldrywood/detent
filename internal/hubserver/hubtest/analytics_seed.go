@@ -14,6 +14,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -53,8 +54,10 @@ func PrepareAnalyticsWorkItem(t *testing.T, details attachment.DetailStore, orga
 			if _, err := w.CreateWorkItem(t.Context(), corestore.WorkItem{OrganizationID: organization, ProjectID: project, NativeID: issue.WorkItemID, Number: int64(number), Revision: 1, Title: title, IssueType: issue.Type, BodyObjectKey: &bodyReceipt.PayloadObjectKey, WorkflowStateName: &state, ActorKind: &issue.Actor.Kind, ActorPrincipalID: &issue.Actor.PrincipalID, CreatedAt: at, UpdatedAt: at, NativeCreatedAt: at, NativeUpdatedAt: at, LastActivityAt: at}); err != nil {
 				return err
 			}
-			_, err := w.CreateCollaborationVersion(t.Context(), version)
-			return err
+			if _, err := w.CreateCollaborationVersion(t.Context(), version); err != nil {
+				return err
+			}
+			return w.BindDoctorProposalIdentities(t.Context(), corestore.DoctorProposalIdentityBinding{OrganizationID: organization, ProjectID: project, WorkItemID: issue.WorkItemID, Revision: version.Revision, VersionSHA256: version.PayloadSHA256, Identities: postgres.DeriveDoctorProposalIdentities(body)})
 		}, func(w tenantstore.Writer) error {
 			_, err := w.AppendEvent(t.Context(), event)
 			return err
@@ -249,6 +252,9 @@ func TransitionAnalyticsWorkItem(t *testing.T, repository tenantstore.Repository
 			return err
 		}
 		if _, err := w.CreateCollaborationVersion(t.Context(), version); err != nil {
+			return err
+		}
+		if err := w.BindDoctorProposalIdentities(t.Context(), corestore.DoctorProposalIdentityBinding{OrganizationID: organization, ProjectID: project, WorkItemID: item, Revision: version.Revision, VersionSHA256: version.PayloadSHA256, Identities: postgres.DeriveDoctorProposalIdentities(issue.Body)}); err != nil {
 			return err
 		}
 		_, err := w.AppendEvent(t.Context(), event)
