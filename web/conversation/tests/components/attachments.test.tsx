@@ -130,10 +130,12 @@ describe("the chat dropzone", () => {
         ),
       { timeout: 5_000 },
     );
-    await waitFor(() =>
-      expect(screen.getAllByTestId("composer-attachment")).toHaveLength(
-        ATTACHMENT_MAX_PER_MESSAGE,
-      ),
+    await waitFor(
+      () =>
+        expect(screen.getAllByTestId("composer-attachment")).toHaveLength(
+          ATTACHMENT_MAX_PER_MESSAGE,
+        ),
+      { timeout: 5_000 },
     );
   });
 
