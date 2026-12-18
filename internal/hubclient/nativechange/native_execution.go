@@ -1140,7 +1140,7 @@ func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (er
 			if attempt.LeaseID != e.claim.lease.ID || attempt.FencingToken != e.claim.lease.FencingToken || attempt.RunID != e.data.RunID || attempt.PolicyID != e.data.PolicyID || attempt.AttemptID != e.data.AttemptID || !identityMatches {
 				return errors.Join(finishErr, runner.ErrExecutionAuthorityUnavailable)
 			}
-			if attempt.ClaimReleasedAt != nil {
+			if attempt.ClaimReleasedAt != nil || e.pending == nil && errors.Is(finishErr, runner.ErrExecutionAuthorityUnavailable) {
 				releasedAttempt = &attempt
 				return nil
 			}

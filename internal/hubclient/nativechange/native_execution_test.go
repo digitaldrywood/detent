@@ -307,20 +307,21 @@ func testNativeUnresponsiveRetirementStopsRenewal(t *testing.T, providerFailure,
 func TestNativeClaimLossReleasesStoppedWorker(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name           string
-		cleanupFailure bool
-		controller     bool
-		prepared       bool
-		prepareFinish  bool
-		retained       bool
-		terminal       bool
-		expired        bool
-		unavailable    bool
-		superseded     bool
-		releaseOutage  bool
-		conflict       bool
-		unreleased     bool
-		preProvider    bool
+		name            string
+		cleanupFailure  bool
+		controller      bool
+		prepared        bool
+		prepareFinish   bool
+		retained        bool
+		terminal        bool
+		expired         bool
+		unavailable     bool
+		superseded      bool
+		releaseOutage   bool
+		conflict        bool
+		unreleased      bool
+		preProvider     bool
+		commandDeadline bool
 	}{
 		{name: "worker stopped"},
 		{name: "cleanup failure", cleanupFailure: true},
@@ -330,6 +331,7 @@ func TestNativeClaimLossReleasesStoppedWorker(t *testing.T) {
 		{name: "prepared completion without publisher", controller: true, prepared: true},
 		{name: "prepared completion settles after claim loss", controller: true, prepared: true, retained: true},
 		{name: "prepared completion keeps ownership without controller", prepared: true, prepareFinish: true, retained: true},
+		{name: "prepared command deadline releases unreleased lease after claim loss", controller: true, prepared: true, prepareFinish: true, retained: true, unreleased: true, commandDeadline: true},
 		{name: "released completion reconciles a conflicting pending event", controller: true, prepared: true, retained: true, conflict: true},
 		{name: "released setup reconciles a conflicting pending event", controller: true, prepared: true, retained: true, conflict: true, preProvider: true},
 		{name: "conflicting pending event preserves an unreleased lease", controller: true, prepared: true, retained: true, conflict: true, unreleased: true},
@@ -377,7 +379,11 @@ func TestNativeClaimLossReleasesStoppedWorker(t *testing.T) {
 			}
 			if test.prepared {
 				if test.prepareFinish {
-					if err := e.PrepareFinish(t.Context(), "failed", "The worker failed.", nil); err != nil {
+					var failure *tracker.NativeTerminalFailure
+					if test.commandDeadline {
+						failure = &tracker.NativeTerminalFailure{ErrorClass: "command_deadline", Stage: "provider_session", Error: "command_deadline after 1h0m0s", ObservedAt: time.Now().UTC()}
+					}
+					if err := e.PrepareFinish(t.Context(), "failed", "The worker failed.", failure); err != nil {
 						t.Fatal(err)
 					}
 					if !e.preparedPublisher.Load() || e.completionOwner.Load() {

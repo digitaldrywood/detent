@@ -1310,7 +1310,7 @@ func (r *Runner) runAgentTurn(
 		}
 	}
 	if finishObservations != nil {
-		turnErr = errors.Join(turnErr, finishObservations())
+		turnErr = errors.Join(turnErr, sanitizeGuardCancellation(turnErr, finishObservations()))
 	}
 	var timeout *sessiontimeout.Error
 	if diagnostics, ok := runRequest.Execution.(HostDiagnosticsExecution); ok && errors.As(turnErr, &timeout) {
@@ -1347,6 +1347,7 @@ func (r *Runner) runAgentTurn(
 	)
 	scratchCleanupErr := cleanupWorkerScratchAfterProcessReap(cleanupScratch, workerReapErr)
 	if cause := context.Cause(ctx); cooperativeStopError(cause) || durationLimitError(cause) {
+		cause = sanitizeGuardCancellation(turnErr, cause)
 		turnErr = errors.Join(firstCancellationCause(turnErr, cause, "runner.session"), turnErr, cause)
 	}
 	result.Output = progress.OutputText()
@@ -4253,7 +4254,7 @@ func (s *runnerRun) prepareAndHandleSourceRepair(ctx context.Context, sessionCtx
 		}
 		err = errors.Join(repair, err)
 	}
-	return cleanupWorkspace, false, errors.Join(turnErr, err)
+	return cleanupWorkspace, false, errors.Join(turnErr, sanitizeGuardCancellation(turnErr, err))
 }
 
 func (s *runnerRun) verifyContinuationResume(ctx context.Context, resume AgentResume) (AgentResume, error, error) {
@@ -5471,7 +5472,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		return nil
 	}, r.turnLimit)
 	if finishObservations != nil {
-		turnErr = errors.Join(turnErr, finishObservations())
+		turnErr = errors.Join(turnErr, sanitizeGuardCancellation(turnErr, finishObservations()))
 	}
 	runResult.Compute = stopCompute()
 	runResult.ReportedCostMicros, runResult.CostSource = turnResult.ReportedCostMicros, turnResult.CostSource
@@ -5509,6 +5510,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		)
 	}
 	if cause := context.Cause(sessionCtx); cooperativeStopError(cause) || durationLimitError(cause) {
+		cause = sanitizeGuardCancellation(turnErr, cause)
 		turnErr = errors.Join(firstCancellationCause(turnErr, cause, "runner.session"), turnErr, cause)
 	}
 	if turnErr != nil && workerReapErr != nil {
