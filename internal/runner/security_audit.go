@@ -154,7 +154,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 		resolvedSelection = agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: agentselect.SelectionRequest{Issue: selectionIssue}, Process: processRequest, BaseModel: baseModel, Role: RoleSecurityAudit, Config: workflow.Config, BackendConfig: backendConfig, Backend: backend})
 	}
 	if err := r.agentPreflightError(resolvedSelection.Err, cleanupPreflight()); err != nil {
-		return execution, classifyAgentCapacityError(backend, selection, backendConfig, agentidentity.Identity{}, err, nil, startedAt)
+		return execution, r.classifyCapacityError(backend, selection, backendConfig, agentidentity.Identity{}, err, nil, startedAt)
 	}
 	selectedModel := resolvedSelection.Model
 	sessionModel := selectedModel
@@ -423,7 +423,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 
 	finishErr := r.finishSession(context.WithoutCancel(ctx), sessionID, sessionStarted, 0, req.Issue, startedAt, execution.CompletedAt, runResult, sessionModel, backendConfig.Kind, turns, turnResult, 0)
 	if err != nil {
-		err = classifyAgentCapacityError(backend, selection, backendConfig, runResult.RuntimeIdentity, err, runResult.RateLimits, startedAt)
+		err = r.classifyCapacityError(backend, selection, backendConfig, runResult.RuntimeIdentity, err, runResult.RateLimits, startedAt)
 		return execution, errors.Join(err, finishErr)
 	}
 	return execution, finishErr

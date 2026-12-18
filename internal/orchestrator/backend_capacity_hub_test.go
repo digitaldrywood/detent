@@ -1232,7 +1232,8 @@ func TestReplacementValidatorUsesHubOutageDecision(t *testing.T) {
 				outage.ProbeAttempts = 1
 				outage.ProbeExpiresAt = deadline
 			}
-			key := backendcapacity.Scope(outageScope).Key()
+			hubScope := backendcapacity.Scope{BackendID: outageScope.BackendID, BackendKind: outageScope.BackendKind, Provider: outageScope.Provider}.Normalize()
+			key := hubScope.Key()
 			hub := &memoryHubProviderOutageScheduling{now: clock, outages: map[string]providercapacity.Outage{key: outage}}
 			if tc.firstReadFail {
 				hub.onList = func() error { return errors.New("outage list unavailable") }
@@ -1288,7 +1289,7 @@ func TestReplacementValidatorUsesHubOutageDecision(t *testing.T) {
 			}
 			select {
 			case event := <-replacement.validatorCapacityEvents:
-				if event.Scope != backendcapacity.Scope(outageScope) || event.ProbeAttempt != wantAttempts {
+				if event.Scope != hubScope || event.ProbeAttempt != wantAttempts {
 					t.Fatalf("validator completion = %+v, want claimed scope and attempt %d", event, wantAttempts)
 				}
 				if tc.subscriptionDone {

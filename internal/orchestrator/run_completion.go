@@ -342,16 +342,12 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		return
 	}
 	if capacityErr, ok := backendcapacity.As(event.Err); ok && !failureUsesIssueRetry(event.Err) {
-		if o.cfg.subscriptionBilling() && capacityErr.Details.Type == backendcapacity.ErrorTypeUsageLimit {
-			o.releaseBackendCapacityProbe(ctx, state, running)
-			running.CapacityProbe = false
-		} else if capacityErr.Details.Type == backendcapacity.ErrorTypeTransientOverload {
+		if capacityErr.Details.Type == backendcapacity.ErrorTypeTransientOverload {
 			o.handleTransientOverload(ctx, state, event, running, capacityErr)
 			return
-		} else {
-			o.handleBackendCapacityError(ctx, state, event, running, capacityErr)
-			return
 		}
+		o.handleBackendCapacityError(ctx, state, event, running, capacityErr)
+		return
 	}
 	if o.handleGitHubRESTCapacityCompletion(ctx, state, event, running) {
 		return
