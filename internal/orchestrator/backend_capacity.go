@@ -367,7 +367,7 @@ func (o *Orchestrator) registerBackendOutageWithProbe(
 	if scope.Account == "" && running.CapacityScope.Account != "" && backendScopeMatchesIgnoringAccount(scope, running.CapacityScope) {
 		scope.Account = running.CapacityScope.Normalize().Account
 	}
-	_, existing, ok := matchingBackendOutage(state.BackendOutages, scope)
+	_, existing, ok := matchingBackendOutageWithOwnership(state.BackendOutages, scope, runnerScoped)
 	if !ok {
 		existing = BackendOutage{Scope: scope, DetectedAt: observedAt}
 	}
@@ -1037,6 +1037,28 @@ func matchingBackendOutage(outages map[string]BackendOutage, scope backendcapaci
 	)
 	for key, outage := range outages {
 		if !outage.Scope.Matches(scope) {
+			continue
+		}
+		provider := strings.ToLower(strings.TrimSpace(outage.Scope.Provider))
+		if !matched || provider > bestProvider || (provider == bestProvider && key < bestKey) {
+			bestKey = key
+			bestOutage = outage
+			bestProvider = provider
+			matched = true
+		}
+	}
+	return bestKey, bestOutage, matched
+}
+
+func matchingBackendOutageWithOwnership(outages map[string]BackendOutage, scope backendcapacity.Scope, runnerScoped bool) (string, BackendOutage, bool) {
+	var (
+		bestKey      string
+		bestOutage   BackendOutage
+		bestProvider string
+		matched      bool
+	)
+	for key, outage := range outages {
+		if outage.RunnerScoped != runnerScoped || !outage.Scope.Matches(scope) {
 			continue
 		}
 		provider := strings.ToLower(strings.TrimSpace(outage.Scope.Provider))

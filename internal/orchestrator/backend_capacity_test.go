@@ -1906,6 +1906,7 @@ func TestSubscriptionObservedUsageLimitRecordsRunnerScopedOutage(t *testing.T) {
 		otherScope    backendcapacity.Scope
 		resetAt       *time.Time
 		withHub       bool
+		seedHubOutage bool
 		viaRunResult  bool
 		viaValidator  bool
 		wantResumeAt  time.Time
@@ -1936,6 +1937,17 @@ func TestSubscriptionObservedUsageLimitRecordsRunnerScopedOutage(t *testing.T) {
 			resetAt:       &resetAt,
 			withHub:       true,
 			viaValidator:  true,
+			wantResumeAt:  resetAt.Add(backendCapacityResetJitter),
+			wantNextProbe: resetAt.Add(backendCapacityResetJitter),
+		},
+		{
+			name:          "runner-scoped 429 does not inherit probe metadata from existing org-wide hub outage",
+			scope:         backendcapacity.Scope{BackendID: "antigravity", BackendKind: workflowconfig.AgentBackendAntigravity, Provider: "antigravity", Account: "acct-a@example.com"},
+			otherScope:    backendcapacity.Scope{BackendID: "codex", BackendKind: workflowconfig.AgentBackendCodex, Provider: "openai", Account: "acct-a@example.com"},
+			resetAt:       &resetAt,
+			withHub:       true,
+			seedHubOutage: true,
+			viaRunResult:  true,
 			wantResumeAt:  resetAt.Add(backendCapacityResetJitter),
 			wantNextProbe: resetAt.Add(backendCapacityResetJitter),
 		},
@@ -1970,6 +1982,20 @@ func TestSubscriptionObservedUsageLimitRecordsRunnerScopedOutage(t *testing.T) {
 			}
 			stateA := newState(cfg)
 			stateA.providerOutagesSynced = true
+			if tt.seedHubOutage {
+				hubScope := tt.scope
+				hubScope.Account = ""
+				stateA.BackendOutages[hubScope.Key()] = BackendOutage{
+					Scope:         hubScope,
+					RunnerScoped:  false,
+					Kind:          "http_503",
+					DetectedAt:    current.Add(-time.Minute),
+					ResumeAt:      current.Add(5 * time.Minute),
+					NextProbeAt:   current.Add(5 * time.Minute),
+					ProbeIssueID:  "wi_hub_probe",
+					ProbeRunnerID: "runner_other",
+				}
+			}
 
 			capacityErr, _ := backendcapacity.As(backendcapacity.NewError(
 				tt.scope,
@@ -2011,6 +2037,9 @@ func TestSubscriptionObservedUsageLimitRecordsRunnerScopedOutage(t *testing.T) {
 			}
 			if !outage.RunnerScoped {
 				t.Fatalf("outage.RunnerScoped = false, want true")
+			}
+			if outage.ProbeIssueID != "" || outage.ProbeRunnerID != "" {
+				t.Fatalf("outage inherited probe metadata = (issue=%q, runner=%q), want empty", outage.ProbeIssueID, outage.ProbeRunnerID)
 			}
 			if !outage.ResumeAt.Equal(tt.wantResumeAt) || !outage.NextProbeAt.Equal(tt.wantNextProbe) {
 				t.Fatalf("outage timings = (resume=%s, nextProbe=%s), want (%s, %s)", outage.ResumeAt, outage.NextProbeAt, tt.wantResumeAt, tt.wantNextProbe)
