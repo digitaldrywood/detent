@@ -204,7 +204,7 @@ type UpdateView struct {
 
 func (r Runner) UpdateView(now time.Time) UpdateView {
 	view := UpdateView{Lifecycle: r.Lifecycle, Health: r.Health, TargetVersion: r.UpdateTargetVersion, TargetHeld: r.UpdateTargetHeld, RunnerID: r.RunnerID, Revision: r.Revision, Status: "unavailable", Desired: r.UpdateRequest, Observation: r.Update}
-	if r.Update == nil || r.Health == "revoked" || r.Health == "expired" || r.ConnectionHealth != "online" || now.Before(r.LastHeartbeatAt) || !now.Before(r.LastHeartbeatAt.Add(HeartbeatTimeout)) || now.Before(r.Update.ReceivedAt) || !now.Before(r.Update.ReceivedAt.Add(HeartbeatTimeout)) {
+	if r.Update == nil || r.Health == "revoked" || r.Health == "expired" || r.ConnectionHealth != "online" || now.Before(r.LastHeartbeatAt) || !now.Before(r.LastHeartbeatAt.Add(HeartbeatTimeout)) || now.Before(r.Update.ReceivedAt) {
 		return view
 	}
 	if !r.Update.Supported {

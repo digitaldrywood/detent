@@ -52,7 +52,11 @@ func (s *Service) StoreObservation(ctx context.Context, writer tenantstore.Write
 		if !known {
 			report.Receipt = carryValidReceipt(report, state.Observation)
 		} else if !accepted {
-			return nil
+			carried := carryValidReceipt(report, state.Observation)
+			if state.Observation != nil && state.Observation.Receipt != nil && carried == nil {
+				return nil
+			}
+			report.Receipt = carried
 		}
 		report.Receipt = canonicalReceipt(report.Receipt)
 	}
