@@ -1,6 +1,7 @@
 package runnerfleet
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -177,5 +178,136 @@ func TestProviderSignInProblems(t *testing.T) {
 		if wantCmd, ok := want[problem.Subject]; !ok || problem.FixCommand != wantCmd {
 			t.Fatalf("problem %q fix_command = %q, want %q", problem.Subject, problem.FixCommand, wantCmd)
 		}
+	}
+}
+
+func TestApplyProblemViewUpdateAppliedNotRunning(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	applied := runnerauth.BuildEvidence{
+		Version:         "0.224.0",
+		Commit:          strings.Repeat("a", 40),
+		Source:          "release",
+		SHA256:          strings.Repeat("b", 64),
+		OS:              "linux",
+		Architecture:    "amd64",
+		VerifiedRelease: true,
+		ObservedAt:      now.Add(-time.Hour),
+	}
+
+	for _, tc := range []struct {
+		name        string
+		running     runnerauth.BuildEvidence
+		wantProblem bool
+	}{
+		{
+			name: "newer running version than applied does not report problem",
+			running: runnerauth.BuildEvidence{
+				Version:         "0.224.5",
+				Commit:          strings.Repeat("c", 40),
+				Source:          "release",
+				SHA256:          strings.Repeat("d", 64),
+				OS:              "linux",
+				Architecture:    "amd64",
+				VerifiedRelease: true,
+				ObservedAt:      now,
+			},
+			wantProblem: false,
+		},
+		{
+			name: "newer v-prefixed running version than applied does not report problem",
+			running: runnerauth.BuildEvidence{
+				Version:         "v0.224.5",
+				Commit:          strings.Repeat("c", 40),
+				Source:          "release",
+				SHA256:          strings.Repeat("d", 64),
+				OS:              "linux",
+				Architecture:    "amd64",
+				VerifiedRelease: true,
+				ObservedAt:      now,
+			},
+			wantProblem: false,
+		},
+		{
+			name:        "matching running build does not report problem",
+			running:     applied,
+			wantProblem: false,
+		},
+		{
+			name: "older running version than applied reports problem",
+			running: runnerauth.BuildEvidence{
+				Version:         "0.223.9",
+				Commit:          strings.Repeat("e", 40),
+				Source:          "release",
+				SHA256:          strings.Repeat("f", 64),
+				OS:              "linux",
+				Architecture:    "amd64",
+				VerifiedRelease: true,
+				ObservedAt:      now,
+			},
+			wantProblem: true,
+		},
+		{
+			name: "same version with mismatched build digest reports problem",
+			running: runnerauth.BuildEvidence{
+				Version:         "0.224.0",
+				Commit:          strings.Repeat("c", 40),
+				Source:          "release",
+				SHA256:          strings.Repeat("d", 64),
+				OS:              "linux",
+				Architecture:    "amd64",
+				VerifiedRelease: false,
+				ObservedAt:      now,
+			},
+			wantProblem: true,
+		},
+		{
+			name: "non-semver running version reports problem",
+			running: runnerauth.BuildEvidence{
+				Version:      "dev",
+				Commit:       "none",
+				Source:       "development",
+				OS:           "linux",
+				Architecture: "amd64",
+				ObservedAt:   now,
+			},
+			wantProblem: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			appliedCopy := applied
+			r := runnerauth.Runner{
+				Health:          "online",
+				LastHeartbeatAt: now,
+				Update: &runnerauth.UpdateObservation{
+					Running:    tc.running,
+					ObservedAt: now,
+					Receipt: &runnerauth.UpdateReceipt{
+						Status:     "applied",
+						Applied:    &appliedCopy,
+						ObservedAt: now.Add(-time.Hour),
+					},
+				},
+			}
+			ApplyProblemView(&r, "", now)
+			hasProblem := false
+			for _, p := range r.Problems {
+				if p.Code == "update_applied_not_running" {
+					hasProblem = true
+					break
+				}
+			}
+			if hasProblem != tc.wantProblem {
+				t.Fatalf("has update_applied_not_running = %v, want %v (problems=%+v)", hasProblem, tc.wantProblem, r.Problems)
+			}
+			wantHealth := "online"
+			if tc.wantProblem {
+				wantHealth = "needs_attention"
+			}
+			if r.Health != wantHealth {
+				t.Fatalf("Health = %q, want %q", r.Health, wantHealth)
+			}
+		})
 	}
 }

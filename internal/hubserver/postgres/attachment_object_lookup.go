@@ -85,6 +85,9 @@ EXISTS (SELECT 1 FROM organizations WHERE organization_id=$1 AND model_selection
 EXISTS (SELECT 1 FROM projects WHERE organization_id=$1 AND model_selection_object_key=c.key) OR
 EXISTS (SELECT 1 FROM projects WHERE organization_id=$1 AND states_object_key=c.key) OR
 EXISTS (SELECT 1 FROM projects WHERE organization_id=$1 AND workflow_object_key=c.key) OR
+EXISTS (SELECT 1 FROM project_settings WHERE organization_id=$1 AND model_key<>'' AND model_key=c.key) OR
+EXISTS (SELECT 1 FROM project_settings WHERE organization_id=$1 AND workflow_key<>'' AND workflow_key=c.key) OR
+EXISTS (SELECT 1 FROM project_settings WHERE organization_id=$1 AND icon_image_key<>'' AND icon_image_key=c.key) OR
 EXISTS (SELECT 1 FROM ai_credit_reason_references WHERE organization_id=$1 AND object_key=c.key) OR
 EXISTS (SELECT 1 FROM github_import_records WHERE organization_id=$1 AND payload_object_key=c.key) OR
 EXISTS (SELECT 1 FROM hosted_billing_audit WHERE organization_id=$1 AND object_key=c.key) OR

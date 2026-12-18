@@ -1109,3 +1109,221 @@ func TestRunnerUpdateStaleExpectedRevisionReconciliation(t *testing.T) {
 		}
 	})
 }
+
+func TestRunnerUpdateStaysEligiblePastHeartbeatTimeout(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	readView := func(t *testing.T, f updateHTTPFixture) runnerauth.UpdateView {
+		t.Helper()
+		response := performHubAPIRequest(t, f.h, http.MethodGet, f.path, f.admin.Token, nil)
+		requireNativeStatus(t, response, http.StatusOK)
+		var view runnerauth.UpdateView
+		decodeHubResponse(t, response, &view)
+		return view
+	}
+
+	t.Run("online runner with older observation remains ready for update_apply", func(t *testing.T) {
+		clock := hubtest.NewClock(now)
+		f := newUpdateHTTPFixture(t, clock)
+		f.service.deps.Version = "v0.224.0"
+		build := runnerauth.BuildEvidence{
+			Version: "0.224.0", Commit: strings.Repeat("a", 40), Source: "release",
+			SHA256: strings.Repeat("b", 64), OS: "linux", Architecture: "amd64",
+			VerifiedRelease: true, ObservedAt: now,
+		}
+		initial := &runnerauth.UpdateObservation{
+			Discovery: "available", Protocol: 1, Service: "detent", Supported: true,
+			AvailableVersion: "0.224.5", AvailableObservedAt: now,
+			Running: build, ObservedAt: now,
+		}
+		initial.Revision = initial.BuildRevision()
+		f.observe(t, initial)
+
+		later := now.Add(2 * runnerauth.HeartbeatTimeout)
+		clock.Set(later)
+		if err := f.h.Repository.WriteTenant(t.Context(), f.h.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+			identity, err := w.RunnerIdentity(t.Context(), f.runner.Identity.RunnerID)
+			if err != nil {
+				return err
+			}
+			identity.LastHeartbeatAt = later
+			return w.UpdateRunnerIdentity(t.Context(), identity)
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		view := readView(t, f)
+		if view.Status != "ready" {
+			t.Fatalf("get_runner_update status = %q, want ready (view=%+v)", view.Status, view)
+		}
+		applyReq := Change{
+			ExpectedRevision:      view.Revision,
+			ExpectedBuildRevision: initial.Revision,
+			Service:               "detent",
+			Version:               "0.224.5",
+			Release:               true,
+			Confirm:               true,
+			IdempotencyKey:        "apply-after-heartbeat-timeout",
+		}
+		requireNativeStatus(t, performHubAPIRequest(t, f.h, http.MethodPost, f.path+"/apply", f.admin.Token, applyReq), http.StatusAccepted)
+		after := readView(t, f)
+		if after.Status != "requested" || after.Desired == nil || after.Desired.Version != "0.224.5" {
+			t.Fatalf("post-apply view = %+v, want requested 0.224.5", after)
+		}
+	})
+
+	t.Run("rejected older receipt refreshes observation received_at and reconciles automatic offer", func(t *testing.T) {
+		clock := hubtest.NewClock(now)
+		f := newUpdateHTTPFixture(t, clock)
+		f.service.deps.Version = "v0.224.0"
+		build := runnerauth.BuildEvidence{
+			Version: "0.224.0", Commit: strings.Repeat("a", 40), Source: "release",
+			SHA256: strings.Repeat("b", 64), OS: "linux", Architecture: "amd64",
+			VerifiedRelease: true, ObservedAt: now,
+		}
+		req := runnerauth.UpdateRequest{
+			ID: "upd_prev", RequestedAt: now, Service: "detent",
+			ExpectedBuildRevision: strings.Repeat("e", 64), Version: "0.224.0",
+			Release: true, FromRelease: true,
+		}
+		applied := build
+		newerReceipt := runnerauth.UpdateReceipt{
+			Request: req, Status: "running", Applied: &applied, Running: &applied, ObservedAt: now.Add(time.Second),
+		}
+		initial := &runnerauth.UpdateObservation{
+			Discovery: "up_to_date", Protocol: 1, Service: "detent", Supported: true,
+			Running: build, Receipt: &newerReceipt, ObservedAt: now, ReceivedAt: now,
+		}
+		initial.Revision = initial.BuildRevision()
+		if err := f.h.Repository.WriteTenant(t.Context(), f.h.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+			if err := w.CreateRunnerUpdateRequest(t.Context(), runnerstore.UpdateRequestRecord{
+				OrganizationID: f.h.Organization, RunnerID: f.runner.Identity.RunnerID, Request: req,
+			}); err != nil {
+				return err
+			}
+			return w.ReplaceRunnerUpdateObservation(t.Context(), f.runner.Identity.RunnerID, initial)
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		later := now.Add(2 * runnerauth.HeartbeatTimeout)
+		clock.Set(later)
+		f.service.deps.Version = "v0.224.5"
+		staleReceipt := runnerauth.UpdateReceipt{
+			Request: req, Status: "applied", Applied: &applied, ObservedAt: now,
+		}
+		nextBuild := build
+		nextBuild.ObservedAt = later
+		next := &runnerauth.UpdateObservation{
+			Discovery: "available", Protocol: 1, Service: "detent", Supported: true,
+			AvailableVersion: "0.224.5", AvailableObservedAt: later,
+			Running: nextBuild, Receipt: &staleReceipt, ObservedAt: later,
+		}
+		next.Revision = next.BuildRevision()
+		if err := f.h.Repository.WriteTenant(t.Context(), f.h.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+			identity, err := w.RunnerIdentity(t.Context(), f.runner.Identity.RunnerID)
+			if err != nil {
+				return err
+			}
+			identity.LastHeartbeatAt = later
+			if err := w.UpdateRunnerIdentity(t.Context(), identity); err != nil {
+				return err
+			}
+			return f.service.StoreObservation(t.Context(), w, identity, next, 2, next.Running.Version, next.Running.OS, next.Running.Architecture, later, true)
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		view := readView(t, f)
+		if view.Observation == nil || !view.Observation.ReceivedAt.Equal(later) {
+			t.Fatalf("observation ReceivedAt = %v, want %v", view.Observation, later)
+		}
+		if view.Observation.Receipt == nil || view.Observation.Receipt.Status != "running" {
+			t.Fatalf("stored receipt regressed: %+v", view.Observation.Receipt)
+		}
+		if view.Desired == nil || view.Desired.Version != "0.224.5" || !view.Desired.FollowHub {
+			t.Fatalf("automatic offer not reconciled: desired=%+v status=%q", view.Desired, view.Status)
+		}
+	})
+
+	t.Run("out-of-order old-build heartbeat with rejected receipt does not erase newer running receipt", func(t *testing.T) {
+		clock := hubtest.NewClock(now)
+		f := newUpdateHTTPFixture(t, clock)
+		f.service.deps.Version = "v0.224.5"
+		oldBuild := runnerauth.BuildEvidence{
+			Version: "0.224.0", Commit: strings.Repeat("a", 40), Source: "release",
+			SHA256: strings.Repeat("b", 64), OS: "linux", Architecture: "amd64",
+			VerifiedRelease: true, ObservedAt: now,
+		}
+		newBuild := runnerauth.BuildEvidence{
+			Version: "0.224.5", Commit: strings.Repeat("c", 40), Source: "release",
+			SHA256: strings.Repeat("d", 64), OS: "linux", Architecture: "amd64",
+			VerifiedRelease: true, ObservedAt: now.Add(time.Second),
+		}
+		oldReq := runnerauth.UpdateRequest{
+			ID: "upd_old", RequestedAt: now.Add(-time.Minute), Service: "detent",
+			ExpectedBuildRevision: strings.Repeat("1", 64), Version: "0.224.0",
+			Release: true, FromRelease: true,
+		}
+		newReq := runnerauth.UpdateRequest{
+			ID: "upd_new", RequestedAt: now, Service: "detent",
+			ExpectedBuildRevision: strings.Repeat("2", 64), Version: "0.224.5",
+			Release: true, FromRelease: true,
+		}
+		appliedNew := newBuild
+		runningNew := newBuild
+		newerReceipt := runnerauth.UpdateReceipt{
+			Request: newReq, Status: "running", Applied: &appliedNew, Running: &runningNew, ObservedAt: now.Add(time.Second),
+		}
+		stored := &runnerauth.UpdateObservation{
+			Discovery: "up_to_date", Protocol: 1, Service: "detent", Supported: true,
+			Running: newBuild, Receipt: &newerReceipt, ObservedAt: now.Add(time.Second), ReceivedAt: now.Add(time.Second),
+		}
+		stored.Revision = stored.BuildRevision()
+		if err := f.h.Repository.WriteTenant(t.Context(), f.h.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+			for _, req := range []runnerauth.UpdateRequest{oldReq, newReq} {
+				if err := w.CreateRunnerUpdateRequest(t.Context(), runnerstore.UpdateRequestRecord{
+					OrganizationID: f.h.Organization, RunnerID: f.runner.Identity.RunnerID, Request: req,
+				}); err != nil {
+					return err
+				}
+			}
+			return w.ReplaceRunnerUpdateObservation(t.Context(), f.runner.Identity.RunnerID, stored)
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		later := now.Add(2 * time.Second)
+		clock.Set(later)
+		appliedOld := oldBuild
+		staleReceipt := runnerauth.UpdateReceipt{
+			Request: oldReq, Status: "applied", Applied: &appliedOld, ObservedAt: now,
+		}
+		oldObservation := &runnerauth.UpdateObservation{
+			Discovery: "available", Protocol: 1, Service: "detent", Supported: true,
+			AvailableVersion: "0.224.5", AvailableObservedAt: now,
+			Running: oldBuild, Receipt: &staleReceipt, ObservedAt: now,
+		}
+		oldObservation.Revision = oldObservation.BuildRevision()
+		if err := f.h.Repository.WriteTenant(t.Context(), f.h.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+			identity, err := w.RunnerIdentity(t.Context(), f.runner.Identity.RunnerID)
+			if err != nil {
+				return err
+			}
+			identity.LastHeartbeatAt = later
+			if err := w.UpdateRunnerIdentity(t.Context(), identity); err != nil {
+				return err
+			}
+			return f.service.StoreObservation(t.Context(), w, identity, oldObservation, 2, oldObservation.Running.Version, oldObservation.Running.OS, oldObservation.Running.Architecture, later, true)
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		view := readView(t, f)
+		if view.Observation == nil || view.Observation.Running.Version != "0.224.5" {
+			t.Fatalf("running build regressed: %+v", view.Observation)
+		}
+		if view.Observation.Receipt == nil || view.Observation.Receipt.Status != "running" || !view.Observation.Receipt.Request.Matches(newReq) {
+			t.Fatalf("durable running receipt was erased or regressed: %+v", view.Observation.Receipt)
+		}
+	})
+}

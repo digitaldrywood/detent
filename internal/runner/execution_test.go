@@ -36,6 +36,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/runner/internal/gitfixture"
+	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/testenv"
@@ -3506,5 +3507,117 @@ func TestTokenResolutionFailureAttributedToInstance(t *testing.T) {
 	decision, ok := FailureDecision(err)
 	if !ok || decision.Outcome != "instance" {
 		t.Fatalf("FailureDecision(%v) = %+v, %t; want instance attribution", err, decision, ok)
+	}
+}
+
+type cancellingGuardExecution struct {
+	testExecution
+	guardCause error
+	cancel     context.CancelCauseFunc
+}
+
+func (e *cancellingGuardExecution) Guard(ctx context.Context) (context.Context, func(), error) {
+	guarded, cancel := context.WithCancelCause(ctx)
+	e.cancel = cancel
+	return guarded, func() { cancel(context.Canceled) }, nil
+}
+
+type guardCancellingAgent struct {
+	exec *cancellingGuardExecution
+	err  error
+}
+
+func (a *guardCancellingAgent) RunTurn(context.Context, AgentTurnRequest, AgentUpdateHandler) (AgentTurnResult, error) {
+	if a.exec.cancel != nil && a.exec.guardCause != nil {
+		a.exec.cancel(a.exec.guardCause)
+	}
+	return AgentTurnResult{}, a.err
+}
+
+func TestCommandDeadlineGuardCancellationDoesNotFenceRetiredSession(t *testing.T) {
+	t.Parallel()
+	deadlineErr := &sessiontimeout.Error{Kind: sessiontimeout.CommandDeadline, Limit: time.Hour}
+	for _, test := range []struct {
+		name             string
+		turnErr          error
+		guardCause       error
+		wantUnretired    bool
+		wantAuthUnavail  bool
+		wantOperatorStop bool
+	}{
+		{
+			name:          "cleanly reaped command deadline with finalizing guard reap cancel",
+			turnErr:       deadlineErr,
+			guardCause:    errors.Join(ErrWorkerProcessReap, errors.New("finalization deadline expired")),
+			wantUnretired: false,
+		},
+		{
+			name:            "cleanly reaped command deadline with authority loss and guard reap cancel",
+			turnErr:         deadlineErr,
+			guardCause:      errors.Join(ErrExecutionAuthorityUnavailable, ErrWorkerProcessReap, errors.New("finalization deadline expired")),
+			wantUnretired:   false,
+			wantAuthUnavail: true,
+		},
+		{
+			name:             "cleanly reaped command deadline preserves sibling operator stop sentinel",
+			turnErr:          deadlineErr,
+			guardCause:       errors.Join(ErrOperatorStopped, ErrWorkerProcessReap),
+			wantUnretired:    false,
+			wantOperatorStop: true,
+		},
+		{
+			name:          "unretired provider session in guard cause remains fenced with non-timeout turn error",
+			turnErr:       context.Canceled,
+			guardCause:    errors.Join(deadlineErr, ErrWorkerProcessReap),
+			wantUnretired: true,
+		},
+		{
+			name:          "genuinely unretired command deadline remains fenced",
+			turnErr:       errors.Join(deadlineErr, ErrWorkerProcessReap),
+			guardCause:    errors.Join(ErrWorkerProcessReap, errors.New("finalization deadline expired")),
+			wantUnretired: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			execution := &cancellingGuardExecution{guardCause: test.guardCause}
+			ws := &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"}}
+			cfg := config.Config{}
+			cfg.Tracker.Kind = config.TrackerHubNative
+			r, err := NewRunner(Dependencies{
+				ProcessSource: emptyProcessSource,
+				ProjectID:     "native",
+				Workflow:      config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+				Workspace:     ws,
+				AgentBackend:  &guardCancellingAgent{exec: execution, err: test.turnErr},
+				Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, runErr := r.Run(t.Context(), RunRequest{
+				ProjectID:            "native",
+				Execution:            execution,
+				Issue:                connector.Issue{ID: "wi_1069", Identifier: "example#1069", State: "In Progress"},
+				Mode:                 RunModeImplement,
+				DeferExecutionFinish: true,
+			})
+			if runErr == nil {
+				t.Fatal("Run() error = nil, want command_deadline failure")
+			}
+			var timeout *sessiontimeout.Error
+			if !errors.As(runErr, &timeout) || timeout.Kind != sessiontimeout.CommandDeadline {
+				t.Fatalf("Run() error = %v, want command_deadline", runErr)
+			}
+			if got := UnretiredProviderSession(runErr); got != test.wantUnretired {
+				t.Fatalf("UnretiredProviderSession(%v) = %t, want %t", runErr, got, test.wantUnretired)
+			}
+			if got := errors.Is(runErr, ErrExecutionAuthorityUnavailable); got != test.wantAuthUnavail {
+				t.Fatalf("ErrExecutionAuthorityUnavailable(%v) = %t, want %t", runErr, got, test.wantAuthUnavail)
+			}
+			if got := errors.Is(runErr, ErrOperatorStopped); got != test.wantOperatorStop {
+				t.Fatalf("ErrOperatorStopped(%v) = %t, want %t", runErr, got, test.wantOperatorStop)
+			}
+		})
 	}
 }
