@@ -12,6 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/update"
 )
 
 const cachedProbeProblemWindow = 2 * time.Minute
@@ -47,11 +48,14 @@ func ApplyProblemView(r *runnerauth.Runner, spriteName string, now time.Time) {
 			}
 		}
 	}
-	if update := r.Update; update != nil && update.Receipt != nil && update.Receipt.Applied != nil && update.Receipt.Applied.VerifiedRelease && !update.Running.Matches(*update.Receipt.Applied) {
-		problem := runnerauth.NewProblem("update_applied_not_running")
-		problem.Message = fmt.Sprintf("The runner control process is running %s while verified release %s is applied.", update.Running.Version, update.Receipt.Applied.Version)
-		problem.ReportedAt = update.ObservedAt
-		r.Problems = append(r.Problems, runnerauth.MergeProblems(nil, []runnerauth.Problem{problem}, update.Receipt.ObservedAt)...)
+	if obs := r.Update; obs != nil && obs.Receipt != nil && obs.Receipt.Applied != nil && obs.Receipt.Applied.VerifiedRelease && !obs.Running.Matches(*obs.Receipt.Applied) {
+		comparison, err := update.CompareVersions(obs.Running.Version, obs.Receipt.Applied.Version)
+		if err != nil || comparison <= 0 {
+			problem := runnerauth.NewProblem("update_applied_not_running")
+			problem.Message = fmt.Sprintf("The runner control process is running %s while verified release %s is applied.", obs.Running.Version, obs.Receipt.Applied.Version)
+			problem.ReportedAt = obs.ObservedAt
+			r.Problems = append(r.Problems, runnerauth.MergeProblems(nil, []runnerauth.Problem{problem}, obs.Receipt.ObservedAt)...)
+		}
 	}
 	r.Problems = slices.DeleteFunc(r.Problems, func(p runnerauth.Problem) bool {
 		return p.Code == "backend_probe_failed" && p.CachedCapabilities && p.Subject == "backend_isolation" && p.Check == "runner isolation probe" && !p.FirstSeen.IsZero() && now.Before(p.FirstSeen.Add(cachedProbeProblemWindow))
