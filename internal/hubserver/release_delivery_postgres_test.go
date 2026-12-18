@@ -17,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/isolation"
@@ -154,12 +155,13 @@ func newReleaseTenantFixtureFor(t *testing.T, repo tenantstore.Repository, f hos
 func TestReleaseAssociationPostgres(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name               string
-		scan, driftAtClaim bool
-		invalid, wantCode  string
+		name                                    string
+		scan, driftAtClaim, backfillAtAssociate bool
+		invalid, wantCode                       string
 	}{
 		{name: "delegated explicit claim"},
 		{name: "delegated candidate scan", scan: true},
+		{name: "background identity backfill during association", backfillAtAssociate: true},
 		{name: "changed policy", invalid: "policy", wantCode: "issue_contract_unsatisfied"},
 		{name: "changed body", invalid: "body", wantCode: "issue_contract_unsatisfied"},
 		{name: "removed dependency", invalid: "dependency", wantCode: "issue_contract_unsatisfied"},
@@ -219,7 +221,32 @@ func TestReleaseAssociationPostgres(t *testing.T) {
 			requireNativeStatus(t, f.f.request(t, f.owner, http.MethodPut, f.f.base+"/change-review-policy", tracker.ApproveChangeReviewPolicy{Mutation: tracker.Mutation{IdempotencyKey: "delegated-review"}, ExpectedID: currentRules.ID, Policy: rules}), http.StatusOK)
 			f.request.ExpectedRevision = f.delivery.Revision
 			itemPath := f.f.base + "/work-items/" + string(f.delivery.WorkItemID)
-			requireNativeStatus(t, f.f.request(t, f.owner, http.MethodPost, itemPath+"/release-pick", f.request), http.StatusOK)
+			if test.backfillAtAssociate {
+				if err := service.stopGitHubWebhookMaintenance(); err != nil {
+					t.Fatal(err)
+				}
+				originalRepo := service.config.TenantRepository
+				service.config.TenantRepository = &projectUpdateBeforeWriteRepository{Repository: originalRepo, skip: 1, before: func() error {
+					return f.repository.WriteTenant(t.Context(), "org_security", corestore.Background, func(w tenantstore.Writer) error {
+						version, err := w.CollaborationVersion(t.Context(), string(f.delivery.WorkItemID), int64(f.delivery.Revision))
+						if err != nil {
+							return err
+						}
+						return w.BindDoctorProposalIdentities(t.Context(), corestore.DoctorProposalIdentityBinding{
+							OrganizationID: "org_security",
+							ProjectID:      f.f.project,
+							WorkItemID:     f.delivery.WorkItemID,
+							Revision:       int64(f.delivery.Revision),
+							VersionSHA256:  version.PayloadSHA256,
+							Identities:     postgres.DeriveDoctorProposalIdentities(f.delivery.Body),
+						})
+					})
+				}}
+				requireNativeStatus(t, f.f.request(t, f.owner, http.MethodPost, itemPath+"/release-pick", f.request), http.StatusOK)
+				service.config.TenantRepository = originalRepo
+			} else {
+				requireNativeStatus(t, f.f.request(t, f.owner, http.MethodPost, itemPath+"/release-pick", f.request), http.StatusOK)
+			}
 			decodeHubResponse(t, f.f.request(t, f.owner, http.MethodGet, itemPath, nil), &f.delivery)
 			if f.delivery.IssueContract == nil || f.delivery.IssueContract.ReleaseDelivery == nil || f.delivery.IssueContract.ReleaseDelivery.PolicyID != descriptor.ID {
 				t.Fatalf("association omitted delegation: %+v", f.delivery.IssueContract)
@@ -321,7 +348,10 @@ func TestReleaseAssociationPostgres(t *testing.T) {
 				}
 			}
 			if test.driftAtClaim {
-				service.config.TenantRepository = &projectUpdateBeforeWriteRepository{Repository: f.repository, before: invalidate}
+				if err := service.stopGitHubWebhookMaintenance(); err != nil {
+					t.Fatal(err)
+				}
+				service.config.TenantRepository = &projectUpdateBeforeWriteRepository{Repository: service.config.TenantRepository, before: invalidate}
 			}
 			request := tracker.NativeClaim{PolicyID: descriptor.ID, WorkItemID: f.delivery.WorkItemID, MachineID: machineID, SessionID: "delegated-claim", TTLSeconds: 90, ProtocolMajor: tracker.NativeProtocolMajor, Capabilities: []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability}}
 			if test.scan {
