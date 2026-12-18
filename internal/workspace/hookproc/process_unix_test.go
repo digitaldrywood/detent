@@ -508,12 +508,36 @@ func TestWorkspaceProcessIDsScanBudget(t *testing.T) {
 	}
 }
 
+func TestWorkspaceScanInheritedPipeHelper(t *testing.T) {
+	mode := os.Getenv("DETENT_TEST_INHERITED_PIPE_HELPER")
+	if mode == "" {
+		return
+	}
+	if _, err := os.Stdout.WriteString("observed"); err != nil {
+		os.Exit(2)
+	}
+	holder := exec.Command("sleep", "60")
+	holder.Stdout = os.Stdout
+	holder.Stderr = os.Stderr
+	holder.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := holder.Start(); err != nil {
+		os.Exit(3)
+	}
+	pipe := os.NewFile(3, "pidpipe")
+	if _, err := fmt.Fprintf(pipe, "%d\n", holder.Process.Pid); err != nil {
+		_ = syscall.Kill(holder.Process.Pid, syscall.SIGKILL)
+		os.Exit(4)
+	}
+	_ = pipe.Close()
+	if mode == "wait" {
+		_ = holder.Wait()
+	}
+	os.Exit(0)
+}
+
 func TestWorkspaceScanOutputCancellationWithInheritedPipes(t *testing.T) {
-	for _, command := range []string{
-		"printf observed; sleep 60 & echo $! >&3; wait",
-		"printf observed; sleep 60 & echo $! >&3; exit 0",
-	} {
-		t.Run(command, func(t *testing.T) {
+	for _, mode := range []string{"wait", "exit"} {
+		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			reader, writer, err := os.Pipe()
@@ -525,7 +549,8 @@ func TestWorkspaceScanOutputCancellationWithInheritedPipes(t *testing.T) {
 			if err := reader.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 				t.Fatal(err)
 			}
-			cmd := exec.CommandContext(ctx, "sh", "-c", command)
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestWorkspaceScanInheritedPipeHelper$")
+			cmd.Env = append(os.Environ(), "DETENT_TEST_INHERITED_PIPE_HELPER="+mode, "GOCOVERDIR="+t.TempDir())
 			cmd.ExtraFiles = []*os.File{writer}
 			done := make(chan error, 1)
 			go func() {
@@ -544,7 +569,7 @@ func TestWorkspaceScanOutputCancellationWithInheritedPipes(t *testing.T) {
 			defer func() {
 				_ = syscall.Kill(pid, syscall.SIGKILL)
 				if !received {
-					<-done // Join before closing descriptors even on the regression failure.
+					<-done
 				}
 			}()
 			cancel()
