@@ -440,3 +440,132 @@ func TestAgentBackendReadOnlyToolIsolationFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentBackendToolReadOnlyAnnotations(t *testing.T) {
+	t.Parallel()
+
+	tools := []runner.AgentTool{
+		{Name: "detent_read_source", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		{Name: "detent_run_validation", InputSchema: json.RawMessage(`{"type":"object"}`)},
+	}
+
+	for _, tt := range []struct {
+		name             string
+		req              runner.AgentTurnRequest
+		wantReadOnlyHint bool
+	}{
+		{
+			name:             "read-only turn advertises readOnlyHint",
+			req:              runner.AgentTurnRequest{ReadOnly: true},
+			wantReadOnlyHint: true,
+		},
+		{
+			name:             "text-only turn advertises readOnlyHint",
+			req:              runner.AgentTurnRequest{TextOnly: true},
+			wantReadOnlyHint: true,
+		},
+		{
+			name:             "writable turn keeps readOnlyHint false",
+			req:              runner.AgentTurnRequest{},
+			wantReadOnlyHint: false,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			backend := newTestBackend(t, Options{CommandFactoryWithArgs: func(_ context.Context, args []string) *exec.Cmd {
+				idx := slices.Index(args, "--mcp-config")
+				if idx < 0 || idx+1 >= len(args) {
+					t.Fatalf("missing --mcp-config in %v", args)
+				}
+				raw, err := os.ReadFile(args[idx+1])
+				if err != nil {
+					t.Fatal(err)
+				}
+				var cfg struct {
+					Servers map[string]struct {
+						URL     string            `json:"url"`
+						Headers map[string]string `json:"headers"`
+					} `json:"mcpServers"`
+				}
+				if err := json.Unmarshal(raw, &cfg); err != nil {
+					t.Fatal(err)
+				}
+				srv := cfg.Servers["detent"]
+				client := &http.Client{Transport: &http.Transport{}, Timeout: 5 * time.Second}
+				defer client.CloseIdleConnections()
+				post := func(sessionID, payload string) (*http.Response, []byte) {
+					req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL, strings.NewReader(payload))
+					if err != nil {
+						t.Fatal(err)
+					}
+					req.Header.Set("Content-Type", "application/json")
+					req.Header.Set("Accept", "application/json")
+					for k, v := range srv.Headers {
+						req.Header.Set(k, v)
+					}
+					if sessionID != "" {
+						req.Header.Set("MCP-Session-Id", sessionID)
+					}
+					resp, err := client.Do(req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					body, err := io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+					if err != nil {
+						t.Fatal(err)
+					}
+					return resp, body
+				}
+				initResp, initBody := post("", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`)
+				if initResp.StatusCode != http.StatusOK {
+					t.Fatalf("initialize status=%d body=%s", initResp.StatusCode, initBody)
+				}
+				sessionID := initResp.Header.Get("MCP-Session-Id")
+				post(sessionID, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+				listResp, listBody := post(sessionID, `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)
+				if listResp.StatusCode != http.StatusOK {
+					t.Fatalf("tools/list status=%d body=%s", listResp.StatusCode, listBody)
+				}
+				var envelope struct {
+					Result struct {
+						Tools []struct {
+							Name        string `json:"name"`
+							Annotations struct {
+								ReadOnlyHint    bool `json:"readOnlyHint"`
+								DestructiveHint bool `json:"destructiveHint"`
+								OpenWorldHint   bool `json:"openWorldHint"`
+							} `json:"annotations"`
+						} `json:"tools"`
+					} `json:"result"`
+				}
+				if err := json.Unmarshal(listBody, &envelope); err != nil {
+					t.Fatalf("decode tools/list reply: %v (%s)", err, listBody)
+				}
+				if len(envelope.Result.Tools) != len(tools) {
+					t.Fatalf("tools/list count=%d, want %d (%s)", len(envelope.Result.Tools), len(tools), listBody)
+				}
+				for _, tool := range envelope.Result.Tools {
+					if tool.Annotations.ReadOnlyHint != tt.wantReadOnlyHint {
+						t.Fatalf("tool %s readOnlyHint=%v, want %v (%s)", tool.Name, tool.Annotations.ReadOnlyHint, tt.wantReadOnlyHint, listBody)
+					}
+					if tool.Annotations.DestructiveHint || tool.Annotations.OpenWorldHint {
+						t.Fatalf("tool %s unexpected destructive/openWorld annotations=%+v", tool.Name, tool.Annotations)
+					}
+				}
+				return nil
+			}})
+
+			req := tt.req
+			req.Workspace = t.TempDir()
+			req.TempDir = t.TempDir()
+			_, err := backend.RunTurnWithTools(t.Context(), req, tools, func(context.Context, runner.AgentToolCall) (runner.AgentToolResult, error) {
+				return runner.AgentToolResult{}, nil
+			}, nil)
+			if !errors.Is(err, ErrNilCommand) {
+				t.Fatalf("startup failure: %v", err)
+			}
+		})
+	}
+}
