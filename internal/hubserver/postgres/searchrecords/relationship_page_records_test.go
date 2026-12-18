@@ -1,16 +1,20 @@
 package searchrecords_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgstoretest"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -196,5 +200,84 @@ func TestRelationshipReadModelPreservesPageScope(t *testing.T) {
 			}
 
 		}
+	}
+}
+
+func TestPublishRelationshipPagePropagationDoesNotDeadlockWithSetRelationship(t *testing.T) {
+	t.Parallel()
+	admin := pgstoretest.Template.Database(t)
+	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
+	const org = tracker.OrganizationID("org_first")
+	pgstoretest.SeedTenantAccess(t, repository, org)
+	pgstoretest.SeedRepository(t, repository, org)
+	now := pgstoretest.HistoryAt()
+	if err := repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := w.SetRelationship(t.Context(), corestore.Relationship{OrganizationID: org, ProjectID: "prj_first", WorkItemID: "wi_first_1", RelatedProjectID: "prj_first", RelatedWorkItemID: "wi_first_2", Type: "dependency"}, "add", now); err != nil {
+			return err
+		}
+		return w.(viewstore.RelationshipPageWriter).QueueRelationshipPage(t.Context(), "prj_first", "wi_first_2", true)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var generation int64
+	var sourceAt time.Time
+	if err := admin.QueryRowContext(t.Context(), `SELECT generation,source_at FROM native_work_item_page_dirty WHERE organization_id=$1 AND project_id='prj_first' AND work_item_id='wi_first_2' AND record_id='wi_first_2' AND kind='relationships'`, org).Scan(&generation, &sourceAt); err != nil {
+		t.Fatal(err)
+	}
+	var source corestore.RelationshipPage
+	if err := repository.ReadTenant(t.Context(), org, corestore.Background, func(r tenantstore.Reader) error {
+		var err error
+		source, err = r.Relationships(t.Context(), "prj_first", "wi_first_2", corestore.RelationshipCursor{}, corestore.MaxPageSize)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	records := make([]viewstore.RelationshipPageRecord, 0, len(source.Items))
+	for _, relation := range source.Items {
+		records = append(records, viewstore.RelationshipPageRecord{Relationship: relation, Identifier: string(relation.RelatedProjectID) + "#" + fmt.Sprint(relation.Number), WebURL: "https://example.test/issue"})
+	}
+	candidate := viewstore.PageCandidate{OrganizationID: org, ProjectID: "prj_first", WorkItemID: "wi_first_2", RecordID: "wi_first_2", Kind: "relationships", Generation: generation, SourceAt: sourceAt, Propagate: true}
+	lockedFirst := make(chan struct{})
+	releaseRemove := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseRemove) }) }
+	t.Cleanup(release)
+
+	removeTask := pgstoretest.StartRepositoryTask(t, func(ctx context.Context) error {
+		return repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+			if err := w.(viewstore.RelationshipPageWriter).QueueRelationshipPage(ctx, "prj_first", "wi_first_1", false); err != nil {
+				return err
+			}
+			close(lockedFirst)
+			select {
+			case <-releaseRemove:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			return w.SetRelationship(ctx, corestore.Relationship{OrganizationID: org, ProjectID: "prj_first", WorkItemID: "wi_first_1", RelatedProjectID: "prj_first", RelatedWorkItemID: "wi_first_2", Type: "dependency"}, "remove", now)
+		})
+	})
+	pgstoretest.WaitRepositorySignal(t, lockedFirst)
+	publishTask := pgstoretest.StartRepositoryTask(t, func(ctx context.Context) error {
+		return repository.WriteTenant(ctx, org, corestore.Background, func(w tenantstore.Writer) error {
+			return w.(viewstore.RelationshipPageWriter).PublishRelationshipPage(ctx, candidate, records, source.Next)
+		})
+	})
+	testenv.WaitUntil(t, t.Context(), func() error {
+		var waiting bool
+		if err := admin.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND cardinality(pg_blocking_pids(pid))>0 AND query LIKE '%native_work_item_page_dirty%')`).Scan(&waiting); err != nil {
+			return err
+		}
+		if !waiting {
+			return errors.New("waiting for publish task lock")
+		}
+		return nil
+	})
+	release()
+	if err := removeTask.Wait(t); err != nil {
+		t.Fatalf("SetRelationship failed: %v", err)
+	}
+	if err := publishTask.Wait(t); err != nil {
+		t.Fatalf("PublishRelationshipPage failed: %v", err)
 	}
 }
