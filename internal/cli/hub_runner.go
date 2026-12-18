@@ -94,6 +94,7 @@ func newHubRunnerCommandWithSigningDeps(version string, lookupEnv func(string) s
 	command.AddCommand(
 		newHubRunnerSetupSigningCommand(version, resolvePath, signingDeps),
 		newHubRunnerCleanupSigningCommand(resolvePath, signingDeps),
+		newHubRunnerLoginCommand(),
 	)
 	for _, action := range []string{"renew", "rotate"} {
 		command.AddCommand(&cobra.Command{Use: action, Short: "Refresh the host credential using its current authority", Example: "detent hub runner " + action, Args: NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {

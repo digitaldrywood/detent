@@ -5,12 +5,25 @@ print-mode stream protocol. Detent launches the unmodified CLI, which keeps its
 own sign-in; Detent never reads or forwards Antigravity credentials. Use of an
 Antigravity subscription is governed by Google's Antigravity terms.
 
-Workers never use the operator's own Antigravity home. Create a dedicated
-directory for the runner and sign in once with that directory as `HOME`:
+Workers never use the operator's own Antigravity home. A plain `agy login` or
+`agy logout` may change a different account (your personal Antigravity home) and
+leave the runner on the old account. Sign in or switch the runner's configured
+Antigravity account with `detent hub runner login`, which runs `agy` with `HOME`
+set to the backend's configured `options.home` and
+`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`:
+
+```sh
+detent hub runner login antigravity
+detent hub runner login antigravity --no-browser
+detent hub runner login antigravity --switch
+detent hub runner login --status
+```
+
+To prepare the dedicated home manually before configuring the runner:
 
 ```sh
 mkdir -p /srv/detent/agy-home
-HOME=/srv/detent/agy-home agy
+AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=/srv/detent/agy-home agy login
 ```
 
 Configure the backend with that directory and select it with existing routes:
