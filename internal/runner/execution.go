@@ -635,7 +635,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		diagnostics.ProviderCompleted(r.now())
 	}
 	if cause := executionCancellation(req); cause != nil {
-		runErr = errors.Join(runErr, cause)
+		runErr = errors.Join(runErr, sanitizeGuardCancellation(runErr, cause))
 	}
 	outcome := "succeeded"
 	if runErr != nil || result.FinalState != FinalStateCompleted {
@@ -650,7 +650,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 	}
 	if guarded.Err() != nil && outcome != "succeeded" {
 		outcome = "interrupted"
-		runErr = errors.Join(runErr, context.Cause(guarded))
+		runErr = errors.Join(runErr, sanitizeGuardCancellation(runErr, context.Cause(guarded)))
 	}
 	disposition := NativeDispositionFromMessage(result.FinalMessage)
 	blocked := disposition != nil && disposition.Status == "blocked"
@@ -764,7 +764,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 	}
 	_, prepared := req.Execution.(CompletionExecution)
 	if cause := executionCancellation(req); cause != nil {
-		runErr = errors.Join(runErr, cause)
+		runErr = errors.Join(runErr, sanitizeGuardCancellation(runErr, cause))
 		outcome = "interrupted"
 	}
 	preProviderRefusal := preProviderRefusalExecution(req.Execution)

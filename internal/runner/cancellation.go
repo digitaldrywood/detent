@@ -77,7 +77,7 @@ func preserveCancellation(ctx context.Context, err error, source string) error {
 		return err
 	}
 	if cause := context.Cause(ctx); cause != nil {
-		return errors.Join(NewCancellationCause(cause, source), err)
+		return errors.Join(NewCancellationCause(sanitizeGuardCancellation(err, cause), source), err)
 	}
 	if !errors.Is(err, ErrWorkerProcessReap) && !errors.Is(err, ErrWorkspacePreparation) && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 		return errors.Join(NewCancellationCause(err, source), err)
@@ -89,6 +89,40 @@ func UnretiredProviderSession(err error) bool {
 	var timeout *sessiontimeout.Error
 	return errors.Is(err, ErrProviderSessionUnretired) ||
 		(errors.Is(err, ErrWorkerProcessReap) && errors.As(err, &timeout))
+}
+
+func sanitizeGuardCancellation(primary, cause error) error {
+	if cause == nil || UnretiredProviderSession(primary) || UnretiredProviderSession(cause) || !UnretiredProviderSession(errors.Join(primary, cause)) {
+		return cause
+	}
+	return stripWorkerProcessReap(cause)
+}
+
+func stripWorkerProcessReap(err error) error {
+	if err == nil || !errors.Is(err, ErrWorkerProcessReap) {
+		return err
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		parts := multi.Unwrap()
+		cleaned := make([]error, 0, len(parts))
+		for _, part := range parts {
+			if part != nil {
+				cleaned = append(cleaned, stripWorkerProcessReap(part))
+			}
+		}
+		return errors.Join(cleaned...)
+	}
+	if single, ok := err.(interface{ Unwrap() error }); ok {
+		if inner := single.Unwrap(); inner != nil && errors.Is(inner, ErrWorkerProcessReap) {
+			if _, ok := inner.(interface{ Unwrap() []error }); ok {
+				return stripWorkerProcessReap(inner)
+			}
+			if _, ok := inner.(interface{ Unwrap() error }); ok {
+				return stripWorkerProcessReap(inner)
+			}
+		}
+	}
+	return errors.New(err.Error())
 }
 
 func StopProviderSupervision(execution Execution, err error) bool {

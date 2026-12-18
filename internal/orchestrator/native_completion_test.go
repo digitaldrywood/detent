@@ -16,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
+	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -2217,6 +2218,67 @@ func TestNativeDependencyWaitLaneKeepsConfiguredFallback(t *testing.T) {
 			got, ok := nativeDependencyWaitLane(states, connector.Issue{State: test.current}, "Rework")
 			if got != test.want || ok != (test.want != "") {
 				t.Fatalf("lane=%s allowed=%t want=%s", got, ok, test.want)
+			}
+		})
+	}
+}
+
+func TestStaleFinalizingCommandDeadlineReleasesOwnedNativeClaim(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, time.December, 18, 12, 0, 0, 0, time.UTC)
+	deadlineErr := &sessiontimeout.Error{Kind: sessiontimeout.CommandDeadline, Limit: time.Hour}
+	for _, test := range []struct {
+		name         string
+		runErr       error
+		sameOwner    bool
+		claimed      bool
+		wantReleases int
+	}{
+		{name: "owned claim releases immediately on command deadline", runErr: deadlineErr, sameOwner: true, wantReleases: 1},
+		{name: "successor execution is not released", runErr: deadlineErr, sameOwner: false, wantReleases: 0},
+		{name: "active claimed state is not released", runErr: deadlineErr, sameOwner: true, claimed: true, wantReleases: 0},
+		{name: "unretired provider session preserves claim", runErr: errors.Join(deadlineErr, runpkg.ErrProviderSessionUnretired), sameOwner: true, wantReleases: 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			issue := connector.Issue{ID: "wi_1069", Identifier: "example#1069", State: "In Progress"}
+			ownerExec := &nativeCompletionPublisher{}
+			activeExec := runpkg.Execution(ownerExec)
+			if !test.sameOwner {
+				activeExec = &nativeCompletionPublisher{}
+			}
+			scheduling := &nativeCompletionScheduling{
+				hubSchedulingSource: &hubSchedulingSource{execution: activeExec},
+			}
+			cfg := Config{ActiveStates: []string{"Todo", "In Progress", "Rework"}}
+			orch := &Orchestrator{
+				cfg:        cfg,
+				connector:  &nativeWorkflowConnector{autoPromoteTickConnector: &autoPromoteTickConnector{}},
+				scheduling: scheduling,
+				now:        func() time.Time { return now },
+			}
+			state := newState(cfg)
+			if test.claimed {
+				state.Claimed[issue.ID] = Claimed{Issue: issue}
+			}
+			event := runpkg.Completion{
+				IssueID:     issue.ID,
+				CompletedAt: now,
+				Err:         test.runErr,
+				Request: runpkg.RunRequest{
+					Issue:         issue,
+					Mode:          runpkg.RunModeImplement,
+					Generation:    1,
+					WorkAttemptID: 1,
+					Execution:     ownerExec,
+				},
+			}
+			orch.handleRunResult(t.Context(), &state, event)
+			if scheduling.releases != test.wantReleases {
+				t.Fatalf("ReleaseClaim calls = %d, want %d", scheduling.releases, test.wantReleases)
+			}
+			if len(state.Running) != 0 || len(state.deferredCompletions) != 0 {
+				t.Fatalf("runtime state left running=%d deferred=%d", len(state.Running), len(state.deferredCompletions))
 			}
 		})
 	}
