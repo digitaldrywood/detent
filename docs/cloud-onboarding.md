@@ -302,9 +302,9 @@ checkpoint fails the script but leaves the enrollment and service in place.
 
 Remaining manual steps, which the script never performs:
 
-- Sign in to the providers the project uses: `claude auth login`, `codex login`
-  (`codex login --device-auth` without a browser), or a Sprites provider
-  connector.
+- Sign in to the providers the project uses: `detent hub runner login claude`,
+  `detent hub runner login codex` (add `--no-browser` without a browser),
+  `detent hub runner login antigravity`, or a Sprites provider connector.
 - For private clones and pushes, run
   `gh auth login --hostname github.com --git-protocol https --web` and `gh auth setup-git`,
   or set up the project's own git credentials, and set the git author.

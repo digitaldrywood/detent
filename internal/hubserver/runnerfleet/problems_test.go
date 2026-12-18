@@ -158,26 +158,64 @@ func TestProviderSignInProblems(t *testing.T) {
 			{ID: "claude", Kind: "claude_code", Status: runnerauth.BackendSignInFailed},
 			{ID: "agy-default", Kind: "antigravity", Status: runnerauth.BackendSignInFailed},
 			{ID: "agy-shared", Kind: "antigravity", Status: runnerauth.BackendSignInFailed, Home: "/var/tmp/detent-agy-home"},
+			{ID: "my 'agy' backend", Kind: "antigravity", Status: runnerauth.BackendSignInFailed, Home: "/var/tmp/my agy"},
 			{ID: "codex-ready", Kind: "codex", Status: runnerauth.BackendSignedIn},
 		},
 	}
-	got := providerSignInProblems(nil, "prj_example", checks, 10)
-	want := map[string]string{
-		"codex":       "codex login --device-auth",
-		"claude":      "claude auth login",
-		"agy-default": "agy",
-		"agy-shared":  "HOME=/var/tmp/detent-agy-home agy",
-	}
-	if len(got) != len(want) {
-		t.Fatalf("len(problems) = %d, want %d: %+v", len(got), len(want), got)
-	}
-	for _, problem := range got {
-		if problem.Code != "backend_missing" || problem.Check != runnerauth.ProviderSignInCheck {
-			t.Fatalf("unexpected problem classification: %+v", problem)
-		}
-		if wantCmd, ok := want[problem.Subject]; !ok || problem.FixCommand != wantCmd {
-			t.Fatalf("problem %q fix_command = %q, want %q", problem.Subject, problem.FixCommand, wantCmd)
-		}
+	for _, tc := range []struct {
+		name    string
+		version string
+		want    map[string]string
+	}{
+		{
+			name:    "current release uses detent hub runner login",
+			version: runnerauth.RunnerLoginMinVersion,
+			want: map[string]string{
+				"codex":            "detent hub runner login codex",
+				"claude":           "detent hub runner login claude",
+				"agy-default":      "detent hub runner login agy-default",
+				"agy-shared":       "detent hub runner login agy-shared",
+				"my 'agy' backend": `detent hub runner login 'my '\''agy'\'' backend'`,
+			},
+		},
+		{
+			name:    "dev build uses detent hub runner login",
+			version: "dev",
+			want: map[string]string{
+				"codex":            "detent hub runner login codex",
+				"claude":           "detent hub runner login claude",
+				"agy-default":      "detent hub runner login agy-default",
+				"agy-shared":       "detent hub runner login agy-shared",
+				"my 'agy' backend": `detent hub runner login 'my '\''agy'\'' backend'`,
+			},
+		},
+		{
+			name:    "older runner keeps raw provider commands",
+			version: "v0.224.5",
+			want: map[string]string{
+				"codex":            "codex login --device-auth",
+				"claude":           "claude auth login",
+				"agy-default":      "agy",
+				"agy-shared":       "HOME=/var/tmp/detent-agy-home agy",
+				"my 'agy' backend": "HOME='/var/tmp/my agy' agy",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := providerSignInProblems(nil, "prj_example", checks, tc.version, 10)
+			if len(got) != len(tc.want) {
+				t.Fatalf("len(problems) = %d, want %d: %+v", len(got), len(tc.want), got)
+			}
+			for _, problem := range got {
+				if problem.Code != "backend_missing" || problem.Check != runnerauth.ProviderSignInCheck {
+					t.Fatalf("unexpected problem classification: %+v", problem)
+				}
+				if wantCmd, ok := tc.want[problem.Subject]; !ok || problem.FixCommand != wantCmd {
+					t.Fatalf("problem %q fix_command = %q, want %q", problem.Subject, problem.FixCommand, wantCmd)
+				}
+			}
+		})
 	}
 }
 

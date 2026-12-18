@@ -21,6 +21,7 @@ import (
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/healthnotify"
 	"github.com/digitaldrywood/detent/internal/instancelock"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 )
@@ -422,7 +423,7 @@ func doctorAccountPlanDetail(plan string) string {
 }
 
 func checkDoctorClaudeCode(ctx context.Context, deps doctorDeps, environment doctorBinaryEnvironment) doctorCheck {
-	return checkDoctorBinary(ctx, deps, environment, "claude", "claude binary", "--version", "Install Claude Code and run `claude` once to log in (or set ANTHROPIC_API_KEY).")
+	return checkDoctorBinary(ctx, deps, environment, "claude", "claude binary", "--version", fmt.Sprintf("Install Claude Code and run `%s` to log in (or set ANTHROPIC_API_KEY).", runnerauth.RunnerLoginCommand("claude")))
 }
 
 func doctorAgentBinaryCheckJobs(ctx context.Context, cfg *globalconfig.Config, deps doctorDeps, environment doctorBinaryEnvironment) []doctorCheckJob {
@@ -438,7 +439,7 @@ func doctorAgentBinaryCheckJobs(ctx context.Context, cfg *globalconfig.Config, d
 			}})
 		case workflowconfig.AgentBackendAntigravity:
 			jobs = append(jobs, doctorCheckJob{Name: "agy binary", Run: func(jobCtx context.Context) []doctorCheck {
-				return []doctorCheck{checkDoctorBinary(jobCtx, deps, environment, "agy", "agy binary", "--version", "Install the Antigravity CLI and sign in once with HOME set to the backend's dedicated home (options.home). Antigravity workers require native-trusted isolation; resume and image attachments are not supported.")}
+				return []doctorCheck{checkDoctorBinary(jobCtx, deps, environment, "agy", "agy binary", "--version", fmt.Sprintf("Install the Antigravity CLI and run `%s` to sign in. Antigravity workers require native-trusted isolation; resume and image attachments are not supported.", runnerauth.RunnerLoginCommand("antigravity")))}
 			}})
 		case workflowconfig.AgentBackendPiAgent:
 			jobs = append(jobs, doctorCheckJob{Name: "pi binary", Run: func(jobCtx context.Context) []doctorCheck {
