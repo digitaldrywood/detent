@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -253,12 +254,6 @@ func (s *Service) validateWorkItemChallengeReplay(ctx context.Context, scope hub
 		if err := w.LockWorkItemProject(ctx, scope.Project); err != nil {
 			return err
 		}
-		if err := lockWorkItemDuplicateSource(ctx, w, scope.Project, challenge.SourceSequence); err != nil {
-			if errors.Is(err, searchstore.ErrIndexPending) || errors.Is(err, corestore.ErrRevisionConflict) {
-				return hubapi.NativeConflict(0)
-			}
-			return err
-		}
 		if !s.config.Clock().Before(challenge.ExpiresAt) {
 			return receiptstore.ErrExpired
 		}
@@ -299,9 +294,6 @@ func (s *Service) validateWorkItemChallengeReplay(ctx context.Context, scope hub
 			}
 			if !scope.ReporterOwns(tracker.Actor{PrincipalID: hubapi.StringValue(item.ActorPrincipalID)}) {
 				return hubapi.NativeNotFound()
-			}
-			if item.Archived || item.Number != candidate.Number || item.Revision != candidate.Revision {
-				return hubapi.NativeConflict(tracker.Revision(item.Revision))
 			}
 		}
 		return nil
@@ -380,25 +372,32 @@ func (s *Service) prepareWorkItemDuplicateConfirmation(ctx context.Context, scop
 		if err != nil {
 			return err
 		}
-		resolveCandidates := func(numbers []int, label string) ([]corestore.DuplicateCandidate, error) {
+		resolveCandidates := func(numbers []int, label string, related bool) ([]corestore.DuplicateCandidate, error) {
 			resolved := make([]corestore.DuplicateCandidate, 0, len(numbers))
 			for _, number := range numbers {
+				num := strconv.Itoa(number)
 				if slices.ContainsFunc(resolved, func(candidate corestore.DuplicateCandidate) bool { return candidate.Number == int64(number) }) {
+					if related {
+						return nil, hubapi.NativePublicInvalid("Related issue #" + num + " is listed more than once in related_to; include each issue number at most once and retry confirmation")
+					}
 					return nil, hubapi.NativePublicInvalid(label + " must contain unique issue numbers")
 				}
 				index := slices.IndexFunc(stored.Candidates, func(candidate corestore.DuplicateCandidate) bool { return candidate.Number == int64(number) })
 				if index < 0 {
+					if related {
+						return nil, hubapi.NativePublicInvalid("Related issue #" + num + " was not in the duplicate warning; remove #" + num + " from related_to and retry confirmation, or link it after filing")
+					}
 					return nil, hubapi.NativePublicInvalid(label + " must name a challenged issue number")
 				}
 				resolved = append(resolved, stored.Candidates[index])
 			}
 			return resolved, nil
 		}
-		dismissed, err := resolveCandidates(request.NotDuplicateOf, "Not duplicate of")
+		dismissed, err := resolveCandidates(request.NotDuplicateOf, "Not duplicate of", false)
 		if err != nil {
 			return err
 		}
-		related, err := resolveCandidates(request.RelatedTo, "Related to")
+		related, err := resolveCandidates(request.RelatedTo, "Related to", true)
 		if err != nil {
 			return err
 		}
@@ -417,10 +416,10 @@ func (s *Service) prepareWorkItemDuplicateConfirmation(ctx context.Context, scop
 				}
 				return hubapi.NativeNotFound()
 			}
-			if item.Archived || item.Number != candidate.Number || item.Revision != candidate.Revision {
-				return hubapi.NativeConflict(tracker.Revision(item.Revision))
-			}
 			if slices.ContainsFunc(confirmation.related, func(r corestore.DuplicateCandidate) bool { return r.WorkItemID == candidate.WorkItemID }) {
+				if item.Archived || item.Number != candidate.Number || item.Revision != candidate.Revision {
+					return workItemDuplicateRelatedConflict(candidate, item)
+				}
 				state := hubapi.StringValue(item.WorkflowStateName)
 				confirmation.issues[candidate.WorkItemID] = s.nativeIssueResponse(tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: item.NativeID, Number: int(item.Number), Revision: tracker.Revision(item.Revision)}, Title: item.Title, State: state, Terminal: hubrecords.TenantProjectStateTerminal(project, state), WebURL: hubrecords.IssueBrowserPath(organization.Slug, project.Core.Slug, int(item.Number))})
 			}
@@ -460,11 +459,33 @@ func consumeWorkItemDuplicateConfirmation(ctx context.Context, writer tenantstor
 		if !scope.ReporterOwns(tracker.Actor{PrincipalID: hubapi.StringValue(item.ActorPrincipalID)}) {
 			return hubapi.NativeNotFound()
 		}
-		if item.Archived || item.Number != candidate.Number || item.Revision != candidate.Revision {
-			return hubapi.NativeConflict(tracker.Revision(item.Revision))
+		if slices.ContainsFunc(confirmation.related, func(r corestore.DuplicateCandidate) bool { return r.WorkItemID == candidate.WorkItemID }) {
+			if item.Archived || item.Number != candidate.Number || item.Revision != candidate.Revision {
+				return workItemDuplicateRelatedConflict(candidate, item)
+			}
 		}
 	}
 	return nil
+}
+
+func workItemDuplicateRelatedConflict(candidate corestore.DuplicateCandidate, item corestore.WorkItem) error {
+	number := strconv.FormatInt(candidate.Number, 10)
+	var message string
+	switch {
+	case item.Archived:
+		message = "Related issue #" + number + " was archived after the duplicate warning; remove #" + number + " from related_to or dismiss it with not_duplicate_of and retry confirmation"
+	case item.Number != candidate.Number:
+		message = "Related issue #" + number + " no longer matches the duplicate warning; remove #" + number + " from related_to or dismiss it with not_duplicate_of and retry confirmation"
+	default:
+		message = "Related issue #" + number + " changed after the duplicate warning; review #" + number + ", then remove it from related_to or dismiss it with not_duplicate_of to confirm, or file with a new request_id"
+	}
+	return &hubapi.NativeError{
+		Code:            "revision_conflict",
+		Message:         message,
+		CurrentRevision: tracker.Revision(item.Revision),
+		Status:          http.StatusConflict,
+		PublicMessage:   true,
+	}
 }
 
 func workItemDuplicatePolicyHash(revision policystore.Revision, found bool) (string, error) {

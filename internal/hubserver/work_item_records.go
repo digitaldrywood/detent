@@ -1126,13 +1126,6 @@ func (s *Service) runWorkItemRecordMutation(ctx context.Context, scope hubscope.
 					}
 					return err
 				}
-			} else if confirmation != nil {
-				if err := lockWorkItemDuplicateSource(ctx, w, scope.Project, confirmation.challenge.SourceSequence); err != nil {
-					if errors.Is(err, searchstore.ErrIndexPending) || errors.Is(err, corestore.ErrRevisionConflict) {
-						return hubapi.NativeConflict(0)
-					}
-					return err
-				}
 			}
 			if machineSearch != nil && len(machineSearch.Matches) > 0 {
 				candidate := machineSearch.Matches[0]

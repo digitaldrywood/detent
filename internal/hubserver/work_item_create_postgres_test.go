@@ -277,33 +277,17 @@ func TestPostgresConfiguredCreateAndDuplicateChallenge(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			var workflowHook *projectUpdateBeforeWriteRepository
-			var workflowErr error
 			for _, test := range []struct {
-				name   string
-				mutate func()
-				status int
+				name       string
+				mutate     func()
+				status     int
+				wantReason string
 			}{
-				{name: "candidate revision", status: http.StatusConflict, mutate: func() {
+				{name: "candidate revision related_to", status: http.StatusConflict, wantReason: "changed", mutate: func() {
 					changeCandidate(false)
 				}},
-				{name: "archived candidate", status: http.StatusConflict, mutate: func() {
+				{name: "archived candidate related_to", status: http.StatusConflict, wantReason: "archived", mutate: func() {
 					changeCandidate(true)
-				}},
-				{name: "project workflow", status: http.StatusConflict, mutate: func() {
-					workflowHook = &projectUpdateBeforeWriteRepository{Repository: repository, before: func() error {
-						workflowErr = repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
-							record, err := w.ProjectRecord(t.Context(), project)
-							if err != nil {
-								return err
-							}
-							record.Core.RequireDependencies = !record.Core.RequireDependencies
-							_, err = w.UpdateProjectRecord(t.Context(), record)
-							return err
-						})
-						return workflowErr
-					}}
-					service.config.TenantRepository = workflowHook
 				}},
 			} {
 				t.Run(test.name, func(t *testing.T) {
@@ -314,16 +298,14 @@ func TestPostgresConfiguredCreateAndDuplicateChallenge(t *testing.T) {
 					}
 					test.mutate()
 					confirmation := request
-					confirmation.ChallengeToken, confirmation.NotDuplicateOf = challenge.ChallengeToken, []int{issue.Number}
-					call(confirmation, test.status)
-					service.config.TenantRepository = repository
-					if test.name == "project workflow" {
-						if workflowErr != nil {
-							t.Fatalf("update project workflow: %v", workflowErr)
-						}
-						if workflowHook.before != nil {
-							t.Fatal("project update did not run before the confirmation write")
-						}
+					confirmation.ChallengeToken, confirmation.RelatedTo = challenge.ChallengeToken, []int{issue.Number}
+					body := call(confirmation, test.status)
+					var failure hubapi.NativeError
+					if err := json.Unmarshal(body, &failure); err != nil {
+						t.Fatal(err)
+					}
+					if failure.Code != "revision_conflict" || !strings.Contains(failure.Message, "#1") || !strings.Contains(failure.Message, test.wantReason) || !strings.Contains(failure.Message, "related_to") {
+						t.Fatalf("invalid related_to error=%+v", failure)
 					}
 					if err := repository.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
 						if _, err := r.WorkItemByNumber(t.Context(), project, 2); !errors.Is(err, corestore.ErrNotFound) {
@@ -332,19 +314,6 @@ func TestPostgresConfiguredCreateAndDuplicateChallenge(t *testing.T) {
 						return nil
 					}); err != nil {
 						t.Fatal(err)
-					}
-					if test.name == "project workflow" {
-						if err := repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
-							record, err := w.ProjectRecord(t.Context(), project)
-							if err != nil {
-								return err
-							}
-							record.Core.RequireDependencies = !record.Core.RequireDependencies
-							_, err = w.UpdateProjectRecord(t.Context(), record)
-							return err
-						}); err != nil {
-							t.Fatal(err)
-						}
 					}
 					if issue.Archived {
 						changeCandidate(false)
@@ -368,21 +337,6 @@ func TestPostgresConfiguredCreateAndDuplicateChallenge(t *testing.T) {
 			issue.Actor.PrincipalID = originalPrincipal
 			changeCandidate(false)
 			refresh()
-			request.IdempotencyKey = "stale-source-sequence"
-			var sourceChallenge duplicateChallenge
-			if err := json.Unmarshal(call(request, http.StatusConflict), &sourceChallenge); err != nil {
-				t.Fatal(err)
-			}
-			mutateIssue(http.MethodPost, "/comments", tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: "source-comment"}, Body: "Additional attachment reference evidence"}, nil)
-			sourceConfirmation := request
-			sourceConfirmation.ChallengeToken, sourceConfirmation.NotDuplicateOf = sourceChallenge.ChallengeToken, []int{issue.Number}
-			call(sourceConfirmation, http.StatusConflict)
-			var staleSourceReplay duplicateChallenge
-			if err := json.Unmarshal(call(request, http.StatusConflict), &staleSourceReplay); err != nil || staleSourceReplay.ChallengeToken != "" {
-				t.Fatalf("stale source replay exposed challenge: %v", err)
-			}
-			refresh()
-			call(sourceConfirmation, http.StatusConflict)
 			archiveDebits := func() (debits string) {
 				if err := admin.QueryRowContext(t.Context(), `SELECT coalesce(string_agg(id||'='||collaboration_bytes,',' ORDER BY id),'') FROM archive_objects WHERE organization_id=$1 AND collaboration_bytes<>0`, org).Scan(&debits); err != nil {
 					t.Fatal(err)
@@ -674,6 +628,109 @@ func TestPostgresConfiguredCreateAndDuplicateChallenge(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
+			var workflowHook *projectUpdateBeforeWriteRepository
+			var workflowErr error
+			for _, test := range []struct {
+				name    string
+				key     string
+				mutate  func()
+				restore func()
+			}{
+				{
+					name: "stale-source-sequence",
+					key:  "stale-source-sequence",
+					mutate: func() {
+						mutateIssue(http.MethodPost, "/comments", tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: "source-comment"}, Body: "Additional attachment reference evidence"}, nil)
+					},
+				},
+				{
+					name: "candidate revision",
+					key:  "dismiss-candidate-revision",
+					mutate: func() {
+						changeCandidate(false)
+					},
+				},
+				{
+					name: "archived candidate",
+					key:  "dismiss-archived-candidate",
+					mutate: func() {
+						changeCandidate(true)
+					},
+					restore: func() {
+						changeCandidate(false)
+					},
+				},
+				{
+					name: "project workflow",
+					key:  "dismiss-project-workflow",
+					mutate: func() {
+						workflowHook = &projectUpdateBeforeWriteRepository{Repository: repository, before: func() error {
+							workflowErr = repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+								record, err := w.ProjectRecord(t.Context(), project)
+								if err != nil {
+									return err
+								}
+								record.Core.RequireDependencies = !record.Core.RequireDependencies
+								_, err = w.UpdateProjectRecord(t.Context(), record)
+								return err
+							})
+							return workflowErr
+						}}
+						service.config.TenantRepository = workflowHook
+					},
+					restore: func() {
+						service.config.TenantRepository = repository
+						if workflowErr != nil {
+							t.Fatalf("update project workflow: %v", workflowErr)
+						}
+						if workflowHook.before != nil {
+							t.Fatal("project update did not run before the confirmation write")
+						}
+						if err := repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+							record, err := w.ProjectRecord(t.Context(), project)
+							if err != nil {
+								return err
+							}
+							record.Core.RequireDependencies = !record.Core.RequireDependencies
+							_, err = w.UpdateProjectRecord(t.Context(), record)
+							return err
+						}); err != nil {
+							t.Fatal(err)
+						}
+					},
+				},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					refresh()
+					dismissRequest := tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: test.key}, Title: request.Title, Body: request.Body, State: request.State}
+					var dismissChallenge duplicateChallenge
+					if err := json.Unmarshal(call(dismissRequest, http.StatusConflict), &dismissChallenge); err != nil || dismissChallenge.ChallengeToken == "" {
+						t.Fatalf("challenge=%+v err=%v", dismissChallenge, err)
+					}
+					test.mutate()
+					var replayed duplicateChallenge
+					if err := json.Unmarshal(call(dismissRequest, http.StatusConflict), &replayed); err != nil || replayed.ChallengeToken != dismissChallenge.ChallengeToken {
+						t.Fatalf("warning replay after %s=%+v err=%v", test.name, replayed, err)
+					}
+					numbers := make([]int, 0, len(dismissChallenge.PossibleDuplicates))
+					for _, candidate := range dismissChallenge.PossibleDuplicates {
+						numbers = append(numbers, candidate.Number)
+					}
+					confirm := dismissRequest
+					confirm.ChallengeToken, confirm.NotDuplicateOf = dismissChallenge.ChallengeToken, numbers
+					var confirmed tracker.NativeIssue
+					if err := json.Unmarshal(call(confirm, http.StatusOK), &confirmed); err != nil || confirmed.WorkItemID == "" {
+						t.Fatalf("confirmation after %s=%+v err=%v", test.name, confirmed, err)
+					}
+					if detail := readDetail(confirmed.WorkItemID); len(detail.Related) != 0 {
+						t.Fatalf("dismissal created related links: %+v", detail.Related)
+					}
+					if test.restore != nil {
+						test.restore()
+					}
+				})
+			}
+			refresh()
 			entrySigner := hostedSharedKey(7)
 			service.config.Hosted.SharedEntry = &hostedplans.HostedSharedEntry{Issuer: "entry", PublicKeys: []ed25519.PublicKey{entrySigner.Public().(ed25519.PublicKey)}, Generation: 1}
 			if err := service.config.Hosted.SharedEntry.Validate(string(org)); err != nil {
