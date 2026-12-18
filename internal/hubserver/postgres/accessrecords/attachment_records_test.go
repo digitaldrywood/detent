@@ -10,6 +10,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/attachmentstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgstoretest"
@@ -120,6 +121,114 @@ func TestAttachmentObjectLookupProtectsTenantHistory(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestAttachmentObjectLookupProtectsProjectSettingsKeys(t *testing.T) {
+	t.Parallel()
+	admin := pgstoretest.Template.Database(t)
+	pgstoretest.SeedCore(t, admin)
+	r, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
+	orgs := []tracker.OrganizationID{"org_first", "org_second"}
+	for _, org := range orgs {
+		pgstoretest.SeedTenantAccess(t, r, org)
+		if _, err := admin.ExecContext(t.Context(), `INSERT INTO project_settings (organization_id,project_id) VALUES ($1,'prj_shared')`, org); err != nil {
+			t.Fatalf("seed project_settings for %s: %v", org, err)
+		}
+	}
+
+	cases := []struct {
+		name   string
+		column string
+		update string
+		clear  string
+	}{
+		{
+			name:   "model_key",
+			column: "model_key",
+			update: `UPDATE project_settings SET model_key=$2 WHERE organization_id=$1 AND project_id='prj_shared'`,
+			clear:  `UPDATE project_settings SET model_key='' WHERE organization_id=$1 AND project_id='prj_shared'`,
+		},
+		{
+			name:   "workflow_key",
+			column: "workflow_key",
+			update: `UPDATE project_settings SET workflow_key=$2 WHERE organization_id=$1 AND project_id='prj_shared'`,
+			clear:  `UPDATE project_settings SET workflow_key='' WHERE organization_id=$1 AND project_id='prj_shared'`,
+		},
+		{
+			name:   "icon_image_key",
+			column: "icon_image_key",
+			update: `UPDATE project_settings SET icon_image_key=$2 WHERE organization_id=$1 AND project_id='prj_shared'`,
+			clear:  `UPDATE project_settings SET icon_image_key='' WHERE organization_id=$1 AND project_id='prj_shared'`,
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			keys := map[tracker.OrganizationID]string{}
+			for j, org := range orgs {
+				digest := fmt.Sprintf("%02x%s", i*16+j+1, strings.Repeat("a", 62))
+				key := fmt.Sprintf("orgs/%s/blobs/sha256/%s/%s", org, digest[:2], digest)
+				keys[org] = key
+				res, err := admin.ExecContext(t.Context(), tc.update, org, key)
+				if err != nil {
+					t.Fatalf("set %s for %s: %v", tc.column, org, err)
+				}
+				if rows, err := res.RowsAffected(); err != nil || rows != 1 {
+					t.Fatalf("set %s for %s affected %d rows (err=%v), want 1", tc.column, org, rows, err)
+				}
+			}
+
+			check := func(org tracker.OrganizationID, key string, want bool) {
+				t.Helper()
+				if err := r.ReadTenant(t.Context(), org, corestore.Serving, func(reader tenantstore.Reader) error {
+					exists, err := reader.AttachmentObjectExists(t.Context(), "", key)
+					if err != nil {
+						return err
+					}
+					if exists != want {
+						t.Errorf("AttachmentObjectExists(%s, %s) = %v, want %v", org, key, exists, want)
+					}
+					batch, err := reader.ReferencedAttachmentObjects(t.Context(), []string{key, ""})
+					if err != nil {
+						return err
+					}
+					if len(batch) != 2 || batch[0] != want || batch[1] {
+						t.Errorf("ReferencedAttachmentObjects(%s) = %v, want [%v false]", org, batch, want)
+					}
+					external, err := reader.(conversationstore.AttachmentReader).ExternalAttachmentObjectReferenced(t.Context(), key)
+					if err != nil {
+						return err
+					}
+					if external != want {
+						t.Errorf("ExternalAttachmentObjectReferenced(%s, %s) = %v, want %v", org, key, external, want)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			for _, org := range orgs {
+				other := orgs[1]
+				if org == orgs[1] {
+					other = orgs[0]
+				}
+				check(org, keys[org], true)
+				check(org, keys[other], false)
+			}
+
+			if _, err := admin.ExecContext(t.Context(), tc.clear, orgs[0]); err != nil {
+				t.Fatalf("clear %s for %s: %v", tc.column, orgs[0], err)
+			}
+			check(orgs[0], keys[orgs[0]], false)
+			check(orgs[1], keys[orgs[1]], true)
+
+			if _, err := admin.ExecContext(t.Context(), tc.clear, orgs[1]); err != nil {
+				t.Fatalf("clear %s for %s: %v", tc.column, orgs[1], err)
+			}
+			check(orgs[1], keys[orgs[1]], false)
+		})
 	}
 }
 
