@@ -17,11 +17,10 @@ func (s *Service) executeBoardRead(ctx context.Context, call operatortool.Call) 
 	deps := operatorcommands.BoardDeps{
 		Now: s.config.Clock, ReadProject: s.ReadProjectRecord, ReadIssues: s.readIssues,
 		NativeProject: func(ctx context.Context, record projectstore.Record) (tracker.NativeProject, error) {
-			return s.projectRecordNative(ctx, record)
+			return s.projectRecordNativeToleratingMissingSettings(ctx, record)
 		},
-		ListProjects: func(ctx context.Context, scope hubscope.NativeScope, limit int) ([]tracker.NativeProject, bool, error) {
-			page, err := s.operatorProjectList(ctx, scope, operatortool.ProjectReadRequest{Limit: limit})
-			return page.Projects, page.NextCursor != "", err
+		ListProjects: func(ctx context.Context, scope hubscope.NativeScope, limit int) ([]projectstore.Record, bool, error) {
+			return s.operatorProjectRecords(ctx, scope, operatortool.ProjectReadRequest{Limit: limit})
 		},
 	}
 	return deps.Read(ctx, call)

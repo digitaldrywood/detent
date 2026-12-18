@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"net/http"
 	"strings"
 
 	"github.com/labstack/echo/v4"
 
+	"github.com/digitaldrywood/detent/internal/artifact"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
@@ -125,7 +127,18 @@ func projectIntegrationChanges(current projectstore.Record, request updateProjec
 	return request.States != nil || request.WorkflowMarkdown != nil || (!preserve && request.Intake != current.Settings.Intake) || request.Projection != current.Settings.Projection || request.RepositoryEnabled != current.Settings.RepositoryEnabled
 }
 
+func isMissingSettingsBlobError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return errors.Is(err, artifact.ErrMissing) || errors.Is(err, fs.ErrNotExist)
+}
+
 func (s *Service) projectRecordModel(ctx context.Context, settings projectstore.Settings, models ...policystore.OrganizationModels) (cloudModelSelection, error) {
+	return s.hydrateProjectRecordModel(ctx, settings, false, models...)
+}
+
+func (s *Service) hydrateProjectRecordModel(ctx context.Context, settings projectstore.Settings, tolerateMissingSettings bool, models ...policystore.OrganizationModels) (cloudModelSelection, error) {
 	var inherited cloudModelSelection
 	var orgRaw []byte
 	var err error
@@ -143,6 +156,13 @@ func (s *Service) projectRecordModel(ctx context.Context, settings projectstore.
 		v := settings
 		raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, eventstore.Receipt{OrganizationID: settings.OrganizationID, PayloadObjectKey: v.ModelKey, PayloadSHA256: v.ModelSHA256, PayloadBytes: v.ModelBytes, PayloadContentBytes: v.ModelContentBytes})
 		if err != nil {
+			if tolerateMissingSettings && isMissingSettingsBlobError(err) {
+				if s.config.Logger != nil {
+					s.config.Logger.WarnContext(ctx, "project model settings blob missing", "organization_id", settings.OrganizationID, "project_id", settings.ProjectID, "model_key", settings.ModelKey, "error", err)
+				}
+				result.Effective = workflowconfig.ResolveCloudModelSelection(inherited.Effective, override)
+				return result, nil
+			}
 			return result, err
 		}
 		override, err = workflowconfig.UnmarshalStoredModelSelectionWithBases(raw, orgsettings.LegacyModelDefaultsRaw(), orgRaw)

@@ -338,6 +338,13 @@ func (s *Service) operatorProjectList(ctx context.Context, scope hubscope.Native
 	return s.operatorProjectListHosted(ctx, scope, r)
 }
 
+func (s *Service) operatorProjectRecords(ctx context.Context, scope hubscope.NativeScope, r operatortool.ProjectReadRequest) ([]projectstore.Record, bool, error) {
+	if s.config.TenantRepository == nil {
+		return nil, false, operatortool.ErrServiceUnavailable
+	}
+	return s.operatorProjectRecordsHosted(ctx, scope, r)
+}
+
 func projectAccessFilter(credential hubapi.APICredential, project tracker.ProjectID, after tracker.ProjectID, limit int) accessstore.ProjectAccessFilter {
 	return hubauth.ProjectFilter(hubscope.AuthCredential(credential), project, after, limit)
 }
@@ -367,13 +374,13 @@ func hostedSubject(credential hubapi.APICredential) string {
 	return credential.Hosted.Subject
 }
 
-func (s *Service) operatorProjectListHosted(ctx context.Context, scope hubscope.NativeScope, request operatortool.ProjectReadRequest) (operatorProjectPage, error) {
+func (s *Service) operatorProjectRecordsHosted(ctx context.Context, scope hubscope.NativeScope, request operatortool.ProjectReadRequest) ([]projectstore.Record, bool, error) {
 	limit := request.Limit
 	if limit == 0 {
 		limit = 100
 	}
 	if limit < 1 || limit > 1000 {
-		return operatorProjectPage{}, corestore.ErrInvalidPage
+		return nil, false, corestore.ErrInvalidPage
 	}
 	filter := projectAccessFilter(scope.Credential, "", tracker.ProjectID(request.After), limit)
 	if request.ProjectID != "" {
@@ -406,17 +413,25 @@ func (s *Service) operatorProjectListHosted(ctx context.Context, scope hubscope.
 		return nil
 	})
 	if err != nil {
+		return nil, false, err
+	}
+	return records, len(rows) > limit, nil
+}
+
+func (s *Service) operatorProjectListHosted(ctx context.Context, scope hubscope.NativeScope, request operatortool.ProjectReadRequest) (operatorProjectPage, error) {
+	records, hasMore, err := s.operatorProjectRecordsHosted(ctx, scope, request)
+	if err != nil {
 		return operatorProjectPage{}, err
 	}
 	page := operatorProjectPage{Projects: make([]tracker.NativeProject, 0, len(records))}
 	for _, record := range records {
-		project, err := s.projectRecordNative(ctx, record)
+		project, err := s.projectRecordNativeToleratingMissingSettings(ctx, record)
 		if err != nil {
 			return operatorProjectPage{}, err
 		}
 		page.Projects = append(page.Projects, project)
 	}
-	if len(rows) > limit && len(page.Projects) > 0 {
+	if hasMore && len(page.Projects) > 0 {
 		page.NextCursor = string(page.Projects[len(page.Projects)-1].ID)
 	}
 	return page, nil

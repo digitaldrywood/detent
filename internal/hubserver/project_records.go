@@ -153,12 +153,26 @@ func (s *Service) projectWorkflowMarkdown(ctx context.Context, v projectstore.Se
 }
 
 func (s *Service) projectRecordNative(ctx context.Context, record projectstore.Record, models ...policystore.OrganizationModels) (tracker.NativeProject, error) {
+	return s.hydrateProjectRecordNative(ctx, record, false, models...)
+}
+
+func (s *Service) projectRecordNativeToleratingMissingSettings(ctx context.Context, record projectstore.Record, models ...policystore.OrganizationModels) (tracker.NativeProject, error) {
+	return s.hydrateProjectRecordNative(ctx, record, true, models...)
+}
+
+func (s *Service) hydrateProjectRecordNative(ctx context.Context, record projectstore.Record, tolerateMissingSettings bool, models ...policystore.OrganizationModels) (tracker.NativeProject, error) {
 	var markdown string
 	var err error
 	if record.Page != nil {
 		markdown = record.Page.Body
 	} else {
 		markdown, err = s.ProjectRecordWorkflow(ctx, record)
+		if err != nil && tolerateMissingSettings && isMissingSettingsBlobError(err) {
+			if s.config.Logger != nil {
+				s.config.Logger.WarnContext(ctx, "project workflow settings blob missing", "organization_id", record.Core.OrganizationID, "project_id", record.Core.ID, "workflow_key", record.Settings.WorkflowKey, "error", err)
+			}
+			markdown, err = "", nil
+		}
 	}
 	if err != nil {
 		return tracker.NativeProject{}, err
@@ -176,7 +190,7 @@ func (s *Service) projectRecordNative(ctx context.Context, record projectstore.R
 	if record.Page != nil {
 		effective = record.Page.Model
 	} else {
-		selection, readErr := s.projectRecordModel(ctx, record.Settings, models...)
+		selection, readErr := s.hydrateProjectRecordModel(ctx, record.Settings, tolerateMissingSettings, models...)
 		if readErr != nil {
 			return project, readErr
 		}
