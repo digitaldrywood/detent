@@ -390,21 +390,41 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 			b.secretTupleState = runnerSetupTupleNone
 			continue
 		}
-		if yamlBlockLoc := runnerSetupYAMLSecretBlockStart.FindSubmatchIndex(buf); yamlBlockLoc != nil {
-			b.appendRing(buf[:yamlBlockLoc[3]])
-			b.appendRing([]byte("[redacted]\n"))
-			b.secretBlockActive = true
-			b.secretBlockIndent = yamlBlockLoc[3] - yamlBlockLoc[2]
-			buf = buf[yamlBlockLoc[1]:]
-			continue
+		hasColon := bytes.IndexByte(buf, ':') >= 0
+		if hasColon && bytes.ContainsAny(buf, "|>") {
+			if yamlBlockLoc := runnerSetupYAMLSecretBlockStart.FindSubmatchIndex(buf); yamlBlockLoc != nil {
+				b.appendRing(buf[:yamlBlockLoc[3]])
+				b.appendRing([]byte("[redacted]\n"))
+				b.secretBlockActive = true
+				b.secretBlockIndent = yamlBlockLoc[3] - yamlBlockLoc[2]
+				buf = buf[yamlBlockLoc[1]:]
+				continue
+			}
 		}
-		pemLoc := runnerSetupPEMBegin.FindIndex(buf)
-		xmlLoc := runnerSetupXMLSecretTagStart.FindSubmatchIndex(buf)
-		quotedLoc := runnerSetupQuotedSecretStart.FindIndex(buf)
-		headerNameLoc := runnerSetupHeaderNameStart.FindIndex(buf)
-		pendingLoc := runnerSetupStructuredSecretPending.FindIndex(buf)
-		authPlainLoc := runnerSetupAuthPlainSecret.FindIndex(buf)
+		var pemLoc []int
+		if bytes.Contains(buf, []byte("-----BEGIN ")) {
+			pemLoc = runnerSetupPEMBegin.FindIndex(buf)
+		}
+		var xmlLoc []int
+		if bytes.IndexByte(buf, '<') >= 0 && bytes.IndexByte(buf, '>') >= 0 {
+			xmlLoc = runnerSetupXMLSecretTagStart.FindSubmatchIndex(buf)
+		}
 		tupleOpenIdx := bytes.IndexByte(buf, '[')
+		hasQuote := bytes.ContainsAny(buf, `'"`)
+		var quotedLoc []int
+		if hasQuote || (hasColon && tupleOpenIdx >= 0) {
+			quotedLoc = runnerSetupQuotedSecretStart.FindIndex(buf)
+		}
+		var headerNameLoc []int
+		if hasColon || bytes.IndexByte(buf, '=') >= 0 {
+			headerNameLoc = runnerSetupHeaderNameStart.FindIndex(buf)
+		}
+		var pendingLoc []int
+		var authPlainLoc []int
+		if hasColon {
+			pendingLoc = runnerSetupStructuredSecretPending.FindIndex(buf)
+			authPlainLoc = runnerSetupAuthPlainSecret.FindIndex(buf)
+		}
 		if pemLoc == nil && xmlLoc == nil && quotedLoc == nil && headerNameLoc == nil && pendingLoc == nil && authPlainLoc == nil && tupleOpenIdx < 0 {
 			return buf
 		}
