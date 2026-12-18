@@ -2,6 +2,7 @@ package operatorcommands
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"time"
@@ -43,7 +44,7 @@ type BoardDeps struct {
 	Now           func() time.Time
 	ReadProject   func(context.Context, hubscope.NativeScope) (projectstore.Record, error)
 	NativeProject func(context.Context, projectstore.Record) (tracker.NativeProject, error)
-	ListProjects  func(context.Context, hubscope.NativeScope, int) ([]tracker.NativeProject, bool, error)
+	ListProjects  func(context.Context, hubscope.NativeScope, int) ([]projectstore.Record, bool, error)
 	ReadIssues    func(context.Context, hubscope.NativeScope, url.Values) (tracker.NativeIssuePage, error)
 }
 
@@ -74,7 +75,7 @@ func (s BoardDeps) Read(ctx context.Context, call operatortool.Call) (operatorto
 	if err != nil {
 		return operatortool.Result{}, operatortool.ErrAccessDenied
 	}
-	projects := []tracker.NativeProject{}
+	records := []projectstore.Record{}
 	var moreProjects bool
 	if request.ProjectID != "" {
 		scope.Project = tracker.ProjectID(request.ProjectID)
@@ -82,29 +83,28 @@ func (s BoardDeps) Read(ctx context.Context, call operatortool.Call) (operatorto
 		if err != nil {
 			return operatortool.Result{}, hubapi.SafeWorkReadError(fmt.Errorf("read project record: %w", err))
 		}
-		project, err := s.NativeProject(ctx, record)
-		if err != nil {
-			return operatortool.Result{}, hubapi.SafeWorkReadError(fmt.Errorf("load project: %w", err))
-		}
-		projects = append(projects, project)
+		records = append(records, record)
 	} else {
-		projects, moreProjects, err = s.ListProjects(ctx, scope, request.Limit)
+		records, moreProjects, err = s.ListProjects(ctx, scope, request.Limit)
 		if err != nil {
 			return operatortool.Result{}, hubapi.SafeWorkReadError(fmt.Errorf("list projects: %w", err))
 		}
 	}
 	result := NativeBoardResult{GeneratedAt: s.Now(), Freshness: explain.SourceAvailable, Projects: []nativeBoardProject{}, Truncated: moreProjects, Unavailable: []string{"aggregate_dispatch_readiness"}, EligibilityTool: operatortool.ExplainItem}
 	remaining := request.Limit
-	for _, project := range projects {
-		if project.Profile != "native" {
+	for _, record := range records {
+		if record.Core.Profile != "native" {
 			continue
 		}
 		if remaining == 0 {
 			result.Truncated = true
 			break
 		}
-		projectCtx, err := operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: apikey.ScopeRead, ProjectID: string(project.ID)})
+		projectCtx, err := operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: apikey.ScopeRead, ProjectID: string(record.Core.ID)})
 		if err != nil {
+			if request.ProjectID == "" && errors.Is(err, operatortool.ErrAccessDenied) {
+				continue
+			}
 			return operatortool.Result{}, err
 		}
 		projectResolve, ok := projectCtx.Value(hubscope.NativeOperatorScopeKey{}).(func(context.Context) (hubscope.NativeScope, error))
@@ -114,6 +114,10 @@ func (s BoardDeps) Read(ctx context.Context, call operatortool.Call) (operatorto
 		projectScope, err := projectResolve(projectCtx)
 		if err != nil {
 			return operatortool.Result{}, operatortool.ErrAccessDenied
+		}
+		project, err := s.NativeProject(projectCtx, record)
+		if err != nil {
+			return operatortool.Result{}, hubapi.SafeWorkReadError(fmt.Errorf("load project: %w", err))
 		}
 		projectScope.Project = project.ID
 		params := (operatortool.WorkReadRequest{Limit: remaining, State: request.State, Include: []string{"work"}}).NativeWorkQuery()
