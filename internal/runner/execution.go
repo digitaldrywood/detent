@@ -2185,6 +2185,9 @@ func (r *Runner) evaluateNativeValidator(ctx context.Context, req RunRequest) (a
 		}
 		return false, nil, nil, fmt.Errorf("%w: acceptance review: %w", ErrValidatorInfrastructure, err)
 	}
+	if !result.Submitted {
+		return false, nil, nil, nil
+	}
 	recordedResult := result
 	publish = func(pubCtx context.Context) error {
 		if err := r.observeFinalizingPhase(pubCtx, req); err != nil {
@@ -2486,6 +2489,9 @@ func (r *Runner) evaluateNativeReview(ctx context.Context, req RunRequest) (appr
 			return false, nil, nil, errSiblingEvaluationCanceled
 		}
 		return false, nil, nil, err
+	}
+	if !result.Submitted {
+		return false, nil, nil, nil
 	}
 	recordedResult := result
 	publish = func(pubCtx context.Context) error {

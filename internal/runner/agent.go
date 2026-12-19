@@ -1843,6 +1843,7 @@ type runnerRun struct {
 	reworkSourceChanged      bool
 	preRebaseHead            string
 	preRebaseTree            string
+	formatRepairs            int
 	resolutionStarted        time.Time
 
 	prompt                       string
@@ -3948,6 +3949,9 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 			s.r.rememberPrompt(s.promptKey, s.prompt, execution)
 		}
 		s.retryAfterResumeFailure(ctx, sessionCtx, &execution)
+		if s.handleCompletionFormatRepair(ctx, sessionCtx, &execution) {
+			continue
+		}
 		if s.req.ForgeRetry != nil && forgeRetryReadOperation(s.req.ForgeRetry.Operation) {
 			execution.result.ForgeWriteCompleted = true
 		}
@@ -4135,6 +4139,77 @@ func (s *runnerRun) retryAfterResumeFailure(ctx context.Context, sessionCtx cont
 	execution.result.TurnStartRefused = resumeRefused && execution.result.TurnStartRefused
 	s.r.rememberPrompt(s.promptKey, s.prompt, *execution)
 	execution.err = s.r.classifyCapacityError(s.backend, s.selection, s.backendConfig, execution.result.RuntimeIdentity, execution.err, execution.result.RateLimits, s.runStartedAt)
+}
+
+const (
+	maxCompletionFormatRepairs = 2
+	maxValidatorFormatRepairs  = 2
+)
+
+func (s *runnerRun) handleCompletionFormatRepair(ctx context.Context, sessionCtx context.Context, execution *agentTurnExecution) bool {
+	if execution.err != nil || execution.cleanupErr != nil || s.formatRepairs >= maxCompletionFormatRepairs {
+		return false
+	}
+	if execution.result.FinalState != "" && execution.result.FinalState != FinalStateCompleted && execution.result.FinalState != FinalStateNeedsHumanAttention {
+		return false
+	}
+	formatErr := phaserecovery.ValidateCompletionMessage(execution.result.FinalMessage)
+	if formatErr == nil {
+		return false
+	}
+	if sessionCtx.Err() != nil || executionCancellation(s.req) != nil {
+		return false
+	}
+	if s.req.Execution != nil {
+		if err := s.req.Execution.Validate(ctx); err != nil {
+			execution.err = errors.Join(execution.err, err)
+			return false
+		}
+	}
+	resume := AgentResume{ThreadID: execution.turnResult.ThreadID, SessionID: execution.turnResult.SessionID}
+	if agentResumeEmpty(resume) {
+		return false
+	}
+	resume, fallbackErr, verifyErr := s.verifyContinuationResume(sessionCtx, resume)
+	if verifyErr != nil {
+		execution.err = errors.Join(execution.err, verifyErr)
+		return false
+	}
+	if fallbackErr != nil || agentResumeEmpty(resume) {
+		return false
+	}
+	s.formatRepairs++
+	s.turnRequest.Resume = resume
+	s.turnRequest.Prompt = completionFormatRepairPrompt(formatErr)
+	s.req.sessionTurnOffset = max(execution.turnCount, 1)
+	s.req.sessionTokenOffset = execution.result.Tokens.TotalTokens
+	prior := *execution
+	s.priorSource = &prior
+	s.r.logWorkerEvent(s.req.Issue, "worker_completion_format_repair",
+		telemetry.WorkAttemptIDKey, s.req.WorkAttemptID,
+		telemetry.DetentSessionIDKey, s.sessionID,
+		"repair_attempt", s.formatRepairs,
+		"reason", completionFormatRepairReason(formatErr),
+		"issue_count", 1,
+	)
+	return true
+}
+
+func completionFormatRepairReason(err error) string {
+	if err != nil && strings.Contains(err.Error(), "requires a decision_request") {
+		return "missing_decision_request"
+	}
+	return "invalid_completion_signal"
+}
+
+func completionFormatRepairPrompt(err error) string {
+	return fmt.Sprintf(
+		"Your previous detent-status completion block could not be accepted: %s.\n\n"+
+			"Correct only your final response and return a valid detent-status YAML block without redoing completed work or modifying files unless needed. "+
+			"If a human decision or permission is required, report status: blocked with a quoted human_action and a valid decision_request "+
+			"(summary, question, custom_allowed, and 2 to 4 options each with label, consequence, target_state of Todo or Rework, and exactly one recommended: true).",
+		err.Error(),
+	)
 }
 
 func (s *runnerRun) finalizeTurnExecution(ctx context.Context, cancelSession context.CancelFunc, execution agentTurnExecution, turns int64) (RunResult, *workspace.DeliverableState, error) {
@@ -5455,8 +5530,6 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	}
 	var output strings.Builder
 	usage := runobserve.NewSessionTokenUsage(false)
-	usageReport := &turnUsageReporter{startedAt: r.now(), sourceID: "session_" + strconv.FormatInt(sessionID, 10)}
-	workerProcessObserved := false
 	modelProvider, serviceTier, effort := agentselect.AgentTurnIdentityOptions(backendConfig)
 	if resolvedSelection.Effort != "" {
 		effort = resolvedSelection.Effort
@@ -5503,112 +5576,177 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		turnReadOnly = false
 		worker.cleanupRoot = snapshotDir
 	}
+	var criteria []string
+	if !req.implementationReview {
+		criteria = contract.AcceptanceCriteria(req.Issue.Description)
+	}
+	currentPrompt := prompt
+	currentResume := AgentResume{}
 	var turnIdentityErr error
-	turnResult, cleanupScratch, turnErr := runAgentBackendTurnWithToolsUsingLimitPreservingScratch(turnCtx, backend, AgentTurnRequest{
-		acknowledgeProcess:  r.acknowledgeProviderProcess(sessionCtx, worker, ""),
-		ReadOnly:            turnReadOnly,
-		DisableMCP:          true,
-		SupplementalTools:   req.NativeVersion != nil,
-		AllowLocalBinding:   workflow.Config.Worker.EffectiveAllowLocalBinding(),
-		ExtraNetworkDomains: workflow.Config.Worker.ExtraNetworkDomains,
-		Workspace:           turnWorkspace,
-		Prompt:              prompt,
-		Model:               selectedModel,
-		ModelProvider:       modelProvider,
-		ServiceTier:         serviceTier,
-		ReasoningEffort:     effort,
-		TurnTimeout:         durationFromMillis(validator.TurnTimeoutMS),
-		MaxDuration:         durationFromMillis(workflow.Config.Agent.MaxTurnDurationMS),
-		ExtraWritableRoots:  runworkspace.ExtraWritableRootsForWorkspace(sessionCtx, workflow.Config.Workspace.Kind, info.Path, false, r.logger),
-		Environment:         baseEnvironment,
-		MaxRSSBytes:         r.maxAgentRSSBytes,
-		RSSPollInterval:     r.rssPollInterval,
-		workerGitHub:        workerGitHub,
-		processRSS:          r.processRSS,
-		reserveScratch:      r.reserveSessionWorkerScratch(sessionID, turnWorkspace, ""),
-	}, validationTools, validationHandler, func(updateCtx context.Context, update AgentUpdate) error {
-		eventAt := r.now()
-		r.providerUsage.ObserveUpdateForIdentity(runtimeIdentity.BackendID, config.ProviderIdentity(backendConfig), update)
-		observeActivity(activityProfile, update, eventAt, workspaceIssue.PullRequestHeadSHA, runStartedAt)
-		if update.Type == AgentUpdateTokenUsage {
-			update.Tokens = usage.Normalize(update.Tokens)
-		}
-		if update.Type == AgentUpdateProcessStarted && update.WorkerProcess.PID > 0 {
-			workerProcessObserved = true
-		}
-		if !update.RuntimeIdentity.IsZero() {
-			update.RuntimeIdentity = update.RuntimeIdentity.ObserveAt(eventAt)
-		}
-		r.logAgentUpdate(runReq, sessionID, update)
-		if err := turnObservationError(updateCtx, r.persistSessionWorkerProcess(updateCtx, worker, update.WorkerProcess, update.workerScratchPath)); err != nil {
-			return err
-		}
-		if req.NativeVersion == nil {
-			r.persistSessionProviderIdentity(updateCtx, sessionID, update)
-		}
-		if err := turnObservationError(updateCtx, publishAgentActivity(runReq, sessionID, update, eventAt)); err != nil {
-			return err
-		}
-		if update.Type == AgentUpdateMessageDelta {
-			output.WriteString(update.Delta)
-		}
-		previousIdentity := runResult.RuntimeIdentity
-		applyAgentUpdate(&runResult, update)
-		if turnIdentityErr == nil && (runResult.RuntimeIdentity.ResolvedModel.Value != "" || runResult.RuntimeIdentity.BackendID != selection.BackendID || !strings.EqualFold(runResult.RuntimeIdentity.BackendKind, backendConfig.Kind)) {
-			turnIdentityErr = agentselect.VerifyStageExecutionIdentity(role, selection.BackendID, backendConfig.Kind, sessionModel, runResult.RuntimeIdentity, false)
-		}
-		if !update.AuxiliaryTurn && (update.Type == AgentUpdateTurnStarted || strings.TrimSpace(update.TurnID) != "") {
-			runResult.TurnStarted = true
-		}
-		if !previousIdentity.MateriallyEqual(runResult.RuntimeIdentity) {
+	var turnResult AgentTurnResult
+	var turnErr error
+	var workerReapErr error
+	var scratchCleanupErr error
+	var validation gate.ValidatorResult
+	var parseErr error
+	turnCount := 0
+	for repairAttempt := 0; ; repairAttempt++ {
+		turnCount++
+		output.Reset()
+		workerProcessObserved := false
+		previousUsage := runResult.Tokens
+		runResult.ReportedCostMicros, runResult.CostSource = nil, ""
+		usageReport := &turnUsageReporter{baseline: previousUsage, startedAt: r.now(), sourceID: sessionUsageSourceID(sessionID, turnCount)}
+		var cleanupScratch func() error
+		turnResult, cleanupScratch, turnErr = runAgentBackendTurnWithToolsUsingLimitPreservingScratch(turnCtx, backend, AgentTurnRequest{
+			acknowledgeProcess:  r.acknowledgeProviderProcess(sessionCtx, worker, ""),
+			ReadOnly:            turnReadOnly,
+			DisableMCP:          true,
+			SupplementalTools:   req.NativeVersion != nil,
+			AllowLocalBinding:   workflow.Config.Worker.EffectiveAllowLocalBinding(),
+			ExtraNetworkDomains: workflow.Config.Worker.ExtraNetworkDomains,
+			Workspace:           turnWorkspace,
+			Prompt:              currentPrompt,
+			Resume:              currentResume,
+			Model:               selectedModel,
+			ModelProvider:       modelProvider,
+			ServiceTier:         serviceTier,
+			ReasoningEffort:     effort,
+			TurnTimeout:         durationFromMillis(validator.TurnTimeoutMS),
+			MaxDuration:         durationFromMillis(workflow.Config.Agent.MaxTurnDurationMS),
+			ExtraWritableRoots:  runworkspace.ExtraWritableRootsForWorkspace(sessionCtx, workflow.Config.Workspace.Kind, info.Path, false, r.logger),
+			Environment:         baseEnvironment,
+			MaxRSSBytes:         r.maxAgentRSSBytes,
+			RSSPollInterval:     r.rssPollInterval,
+			workerGitHub:        workerGitHub,
+			processRSS:          r.processRSS,
+			reserveScratch:      r.reserveSessionWorkerScratch(sessionID, turnWorkspace, ""),
+		}, validationTools, validationHandler, func(updateCtx context.Context, update AgentUpdate) error {
+			eventAt := r.now()
+			r.providerUsage.ObserveUpdateForIdentity(runtimeIdentity.BackendID, config.ProviderIdentity(backendConfig), update)
+			observeActivity(activityProfile, update, eventAt, workspaceIssue.PullRequestHeadSHA, runStartedAt)
+			if update.Type == AgentUpdateTokenUsage {
+				update.Tokens = usage.Normalize(update.Tokens)
+			}
+			if update.Type == AgentUpdateProcessStarted && update.WorkerProcess.PID > 0 {
+				workerProcessObserved = true
+			}
+			if !update.RuntimeIdentity.IsZero() {
+				update.RuntimeIdentity = update.RuntimeIdentity.ObserveAt(eventAt)
+			}
+			r.logAgentUpdate(runReq, sessionID, update)
+			if err := turnObservationError(updateCtx, r.persistSessionWorkerProcess(updateCtx, worker, update.WorkerProcess, update.workerScratchPath)); err != nil {
+				return err
+			}
 			if req.NativeVersion == nil {
-				if err := turnObservationError(updateCtx, r.persistSessionIdentity(updateCtx, sessionID, runResult.RuntimeIdentity)); err != nil {
+				r.persistSessionProviderIdentity(updateCtx, sessionID, update)
+			}
+			if err := turnObservationError(updateCtx, publishAgentActivity(runReq, sessionID, update, eventAt)); err != nil {
+				return err
+			}
+			if update.Type == AgentUpdateMessageDelta {
+				output.WriteString(update.Delta)
+			}
+			previousIdentity := runResult.RuntimeIdentity
+			applyAgentUpdate(&runResult, update)
+			if update.Type == AgentUpdateTokenUsage && update.Tokens.ThreadTotal == nil {
+				runResult.Tokens = addAgentTokenTotals(previousUsage, runResult.Tokens)
+			}
+			if turnIdentityErr == nil && (runResult.RuntimeIdentity.ResolvedModel.Value != "" || runResult.RuntimeIdentity.BackendID != selection.BackendID || !strings.EqualFold(runResult.RuntimeIdentity.BackendKind, backendConfig.Kind)) {
+				turnIdentityErr = agentselect.VerifyStageExecutionIdentity(role, selection.BackendID, backendConfig.Kind, sessionModel, runResult.RuntimeIdentity, false)
+			}
+			if !update.AuxiliaryTurn && (update.Type == AgentUpdateTurnStarted || strings.TrimSpace(update.TurnID) != "") {
+				runResult.TurnStarted = true
+			}
+			if !previousIdentity.MateriallyEqual(runResult.RuntimeIdentity) {
+				if req.NativeVersion == nil {
+					if err := turnObservationError(updateCtx, r.persistSessionIdentity(updateCtx, sessionID, runResult.RuntimeIdentity)); err != nil {
+						return err
+					}
+				}
+				if runResult.RuntimeIdentity.HasRuntimeValues() {
+					r.logRuntimeIdentity(runReq, sessionID, update, previousIdentity, runResult.RuntimeIdentity)
+				}
+			}
+			progress.apply(update, eventAt)
+			if err := turnObservationError(updateCtx, r.publishRunUpdate(updateCtx, runReq, info, workspaceIssue, progress, runResult, eventAt, runStartedAt, sessionID, providerUpdateIsActivity(update), isCompletedAgentTurn(update))); err != nil {
+				return err
+			}
+			if providerUpdateIsActivity(update) {
+				if err := turnObservationError(updateCtx, r.observeRuntimePhase(updateCtx, req.usageExecution, req.workAttemptID, req.generation, runtimePhase, eventAt, runResult.RuntimeIdentity)); err != nil {
 					return err
 				}
 			}
-			if runResult.RuntimeIdentity.HasRuntimeValues() {
-				r.logRuntimeIdentity(runReq, sessionID, update, previousIdentity, runResult.RuntimeIdentity)
-			}
-		}
-		progress.apply(update, eventAt)
-		if err := turnObservationError(updateCtx, r.publishRunUpdate(updateCtx, runReq, info, workspaceIssue, progress, runResult, eventAt, runStartedAt, sessionID, providerUpdateIsActivity(update), isCompletedAgentTurn(update))); err != nil {
-			return err
-		}
-		if providerUpdateIsActivity(update) {
-			if err := turnObservationError(updateCtx, r.observeRuntimePhase(updateCtx, req.usageExecution, req.workAttemptID, req.generation, runtimePhase, eventAt, runResult.RuntimeIdentity)); err != nil {
+			if err := r.enforceSessionTokenCeiling(workflow.Config.Agent, req.Issue, update); err != nil {
 				return err
 			}
+			return nil
+		}, r.turnLimit)
+		runResult.ReportedCostMicros, runResult.CostSource = turnResult.ReportedCostMicros, turnResult.CostSource
+		usageCtx, usageCancel := r.completionContext(ctx)
+		turnErr = errors.Join(turnErr, usageReport.report(usageCtx, req.usageExecution, runResult, sessionModel, backendConfig.Kind, r.usagePricerForContext(ctx), true))
+		usageCancel()
+		workerReapErr = r.reapSessionWorkerProcessWithWorkspace(
+			sessionCtx,
+			sessionID,
+			req.Issue,
+			workerProcessReapReason(sessionCtx, turnErr),
+			func() error {
+				return r.reapWorkspaceProcessesAfterTurn(sessionCtx, info.Path, turnResult.workerScratchPath, sessionID, runReq.WorkAttemptID, req.Issue, turnErr, workerProcessObserved)
+			},
+		)
+		scratchCleanupErr = errors.Join(scratchCleanupErr, cleanupWorkerScratchAfterProcessReap(cleanupScratch, workerReapErr))
+		if turnErr != nil || workerReapErr != nil || turnIdentityErr != nil {
+			break
 		}
-		if err := r.enforceSessionTokenCeiling(workflow.Config.Agent, req.Issue, update); err != nil {
-			return err
+		var formatDiag validatorFormatDiagnostic
+		validation, formatDiag, parseErr = validateValidatorOutput(output.String(), criteria)
+		if parseErr == nil && formatDiag.promptDetail == "" {
+			break
 		}
-		return nil
-	}, r.turnLimit)
+		if repairAttempt >= maxValidatorFormatRepairs || turnCtx.Err() != nil {
+			break
+		}
+		resume := AgentResume{ThreadID: turnResult.ThreadID, SessionID: turnResult.SessionID}
+		if agentResumeEmpty(resume) {
+			break
+		}
+		resumeProcess, cleanupResume, prepareErr := prepareAgentProcessRequest(turnCtx, AgentProcessRequest{
+			Workspace:   turnWorkspace,
+			Environment: baseEnvironment,
+		}, workerGitHub)
+		if prepareErr != nil {
+			break
+		}
+		verifyErr := r.agentPreflightError(r.verifyAgentResume(turnCtx, workflow.Config, backend, selection, backendConfig, resumeProcess, resume), cleanupResume())
+		if verifyErr != nil {
+			if resumeVerifyFatalError(verifyErr) {
+				turnErr = errors.Join(turnErr, verifyErr)
+			}
+			break
+		}
+		currentResume = resume
+		currentPrompt = validatorFormatRepairPrompt(formatDiag.promptDetail, criteria, commands)
+		r.logWorkerEvent(req.Issue, "worker_validator_format_repair",
+			telemetry.DetentSessionIDKey, sessionID,
+			"repair_attempt", repairAttempt+1,
+			"reason", formatDiag.reason,
+			"issue_count", formatDiag.issueCount,
+		)
+	}
 	if finishObservations != nil {
 		turnErr = errors.Join(turnErr, sanitizeGuardCancellation(turnErr, finishObservations()))
 	}
 	runResult.Compute = stopCompute()
-	runResult.ReportedCostMicros, runResult.CostSource = turnResult.ReportedCostMicros, turnResult.CostSource
-	usageCtx, usageCancel := r.completionContext(ctx)
-	if err := r.observeRuntimePhase(usageCtx, req.usageExecution, req.workAttemptID, req.generation, "finalizing", r.now(), runResult.RuntimeIdentity); err != nil {
+	finalizingCtx, finalizingCancel := r.completionContext(ctx)
+	if err := r.observeRuntimePhase(finalizingCtx, req.usageExecution, req.workAttemptID, req.generation, "finalizing", r.now(), runResult.RuntimeIdentity); err != nil {
 		if errors.Is(err, ErrExecutionAuthorityUnavailable) {
 			turnErr = errors.Join(turnErr, err)
 		} else if r.logger != nil {
 			r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
 		}
 	}
-	turnErr = errors.Join(turnErr, usageReport.report(usageCtx, req.usageExecution, runResult, sessionModel, backendConfig.Kind, r.usagePricerForContext(ctx), true))
-	usageCancel()
-	workerReapErr := r.reapSessionWorkerProcessWithWorkspace(
-		sessionCtx,
-		sessionID,
-		req.Issue,
-		workerProcessReapReason(sessionCtx, turnErr),
-		func() error {
-			return r.reapWorkspaceProcessesAfterTurn(sessionCtx, info.Path, turnResult.workerScratchPath, sessionID, runReq.WorkAttemptID, req.Issue, turnErr, workerProcessObserved)
-		},
-	)
-	scratchCleanupErr := cleanupWorkerScratchAfterProcessReap(cleanupScratch, workerReapErr)
+	finalizingCancel()
 	if workerReapErr != nil {
 		afterRunPending = false
 		if preserver, ok := runWorkspace.(workspace.IssuePreserver); ok {
@@ -5665,7 +5803,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		return gate.ValidatorResult{}, errors.Join(
 			treeErr,
 			fmt.Errorf("run validator turn: %w", turnErr),
-			r.finishSession(ctx, sessionID, sessionStarted, runReq.WorkAttemptID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0),
+			r.finishSession(ctx, sessionID, sessionStarted, runReq.WorkAttemptID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, int64(turnCount), turnResult, 0),
 		)
 	}
 	if commands != nil {
@@ -5674,7 +5812,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	}
 	if treeErr != nil {
 		return gate.ValidatorResult{}, errors.Join(treeErr,
-			r.finishSession(ctx, sessionID, sessionStarted, runReq.WorkAttemptID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0))
+			r.finishSession(ctx, sessionID, sessionStarted, runReq.WorkAttemptID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, int64(turnCount), turnResult, 0))
 	}
 	requireObserved := agentselect.HasExplicitStageSelection(workflow.Config.EffectiveModelSelection(), role)
 	identityErr := turnIdentityErr
@@ -5685,24 +5823,27 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		runResult.FinalState = FinalStateFailed
 		return gate.ValidatorResult{}, errors.Join(
 			fmt.Errorf("%w: %w", ErrValidatorInfrastructure, identityErr),
-			r.finishSession(ctx, sessionID, sessionStarted, runReq.WorkAttemptID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0),
+			r.finishSession(ctx, sessionID, sessionStarted, runReq.WorkAttemptID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, int64(turnCount), turnResult, 0),
 		)
 	}
-
-	validation, err := parseValidatorResult(output.String())
-	if err != nil {
-		runResult.FinalState = FinalStateFailed
-		return gate.ValidatorResult{}, errors.Join(
-			fmt.Errorf("%w: parse validator result: %w", ErrValidatorInfrastructure, err),
-			r.finishSession(ctx, sessionID, sessionStarted, runReq.WorkAttemptID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0),
-		)
+	invalidVerdict := parseErr == nil && !gate.ValidValidatorVerdict(validation.Verdict)
+	if parseErr != nil || invalidVerdict {
+		summary := "Validator response was not valid JSON."
+		if invalidVerdict {
+			summary = "Validator response did not contain a valid verdict."
+		}
+		validation = gate.ValidatorResult{
+			Submitted: false,
+			Verdict:   gate.ValidatorVerdictError,
+			Summary:   summary,
+		}
 	}
 	var finalization *sessionmodel.Finalization
 	defer func() {
 		if finalization != nil {
 			returnErr = errors.Join(returnErr, r.reconcileSessionFinalization(ctx, req.usageExecution, sessionID, finalization))
 		} else {
-			returnErr = errors.Join(returnErr, r.finishSession(ctx, sessionID, sessionStarted, runReq.WorkAttemptID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0))
+			returnErr = errors.Join(returnErr, r.finishSession(ctx, sessionID, sessionStarted, runReq.WorkAttemptID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, int64(turnCount), turnResult, 0))
 		}
 	}()
 	if commands != nil {
@@ -5726,19 +5867,82 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	if attachments != nil {
 		validation.AttachmentReads = attachments.evidence()
 	}
-	if !req.implementationReview {
-		gate.NormalizeCriterionEvidence(&validation, contract.AcceptanceCriteria(req.Issue.Description), reviewTree)
+	if !req.implementationReview && validation.Submitted {
+		gate.NormalizeCriterionEvidence(&validation, criteria, reviewTree)
 		gate.ApplyCriterionPolicy(validator, &validation)
 	}
 	if req.complete != nil {
 		if !sessionStarted {
 			return gate.ValidatorResult{}, errors.New("native validation session is unavailable")
 		}
-		finalization = r.sessionFinalization(ctx, sessionID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0)
+		finalization = r.sessionFinalization(ctx, sessionID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, int64(turnCount), turnResult, 0)
 		activityProfile.SetRuntimePhase("")
 		return req.complete(ctx, validation, finalization)
 	}
 	return validation, nil
+}
+
+type validatorFormatDiagnostic struct {
+	promptDetail string
+	reason       string
+	issueCount   int
+}
+
+func validateValidatorOutput(output string, criteria []string) (gate.ValidatorResult, validatorFormatDiagnostic, error) {
+	validation, err := parseValidatorResult(output)
+	if err != nil {
+		return gate.ValidatorResult{}, validatorFormatDiagnostic{
+			promptDetail: fmt.Sprintf("response was not valid validator JSON (%s)", err.Error()),
+			reason:       "parse_error",
+			issueCount:   1,
+		}, err
+	}
+	verdict := strings.TrimSpace(validation.Verdict)
+	if verdict == "" {
+		return validation, validatorFormatDiagnostic{
+			promptDetail: `missing required field "verdict" (must be "pass", "wait", or "rework")`,
+			reason:       "missing_verdict",
+			issueCount:   1,
+		}, nil
+	}
+	if !gate.ValidValidatorVerdict(verdict) {
+		return validation, validatorFormatDiagnostic{
+			promptDetail: fmt.Sprintf(`invalid "verdict" value %q (must be "pass", "wait", or "rework")`, verdict),
+			reason:       "invalid_verdict",
+			issueCount:   1,
+		}, nil
+	}
+	if issues := gate.CriterionEvidenceFormatIssues(validation.CriteriaEvidence, criteria); len(issues) > 0 {
+		return validation, validatorFormatDiagnostic{
+			promptDetail: strings.Join(issues, "; "),
+			reason:       "criterion_ref_mismatch",
+			issueCount:   len(issues),
+		}, nil
+	}
+	return validation, validatorFormatDiagnostic{}, nil
+}
+
+func validatorFormatRepairPrompt(issue string, criteria []string, commands *validatorCommands) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Your previous validator response could not be accepted: %s.\n\n", issue)
+	b.WriteString("Correct only your JSON response using the existing review and already-captured commands and evidence. Do not re-run commands or repeat unrelated review. Return only the corrected JSON object.")
+	if len(criteria) > 0 {
+		b.WriteString("\n\nAcceptance criteria to map (supply each exact criterion_ref and criterion once):\n")
+		for _, ref := range gate.CriterionReferences(criteria) {
+			fmt.Fprintf(&b, "- criterion_ref: %s | criterion: %s\n", ref.Ref, ref.Criterion)
+		}
+	}
+	if commands != nil {
+		if captured, err := commands.evidence(); err == nil && len(captured) > 0 {
+			b.WriteString("\nAlready-captured host command receipts (reuse these receipt_id values without rerunning):\n")
+			for _, cmd := range captured {
+				if cmd.ReceiptID != "" {
+					fmt.Fprintf(&b, "- receipt_id: %s | command: %s | exit_code: %d\n", cmd.ReceiptID, cmd.Command, cmd.ExitCode)
+				}
+			}
+		}
+	}
+	return b.String()
 }
 
 func verifyValidatorRequest(req ValidatorRequest) error {

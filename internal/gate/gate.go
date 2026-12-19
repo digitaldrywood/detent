@@ -999,6 +999,15 @@ func isASCIIAlphaNum(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
 }
 
+func ValidValidatorVerdict(verdict string) bool {
+	switch normalizeValidatorVerdict(verdict) {
+	case ValidatorVerdictPass, ValidatorVerdictWait, ValidatorVerdictRework, ValidatorVerdictError:
+		return true
+	default:
+		return false
+	}
+}
+
 func normalizeValidatorVerdict(verdict string) string {
 	switch strings.ToLower(strings.TrimSpace(verdict)) {
 	case ValidatorVerdictPass, "passed", "approve", "approved", "ok":

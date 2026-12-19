@@ -588,6 +588,14 @@ func DispositionFromMessage(message string) *tracker.NativeDisposition {
 	return &tracker.NativeDisposition{Status: signal.Status, Blockers: len(signal.Blockers) != 0, HumanAction: signal.HumanAction != "", ReasonCode: signal.ReasonCode, FinalSummary: workpad.FinalSummary(message), BlockerEvidence: signal.Blockers}
 }
 
+func ValidateCompletionMessage(message string) error {
+	signal, reported := CompletionSignalFromMessage(message)
+	if !reported || signal == nil {
+		return nil
+	}
+	return workpad.ValidateCompletionDecision(signal)
+}
+
 func hostPublicationOnly(signal *workpad.Signal) bool {
 	if signal.Status != workpad.StatusBlocked || signal.HumanAction != "" {
 		return false

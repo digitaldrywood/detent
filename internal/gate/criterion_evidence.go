@@ -277,69 +277,7 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 		return
 	}
 
-	refs := CriterionReferences(criteria)
-	refIndex := make(map[string]int, len(criteria))
-	exactIndex := make(map[string]int, len(criteria))
-	exactCount := make(map[string]int, len(criteria))
-	normIndex := make(map[string]int, len(criteria))
-	normCount := make(map[string]int, len(criteria))
-	for i, criterion := range criteria {
-		refIndex[refs[i].Ref] = i
-		exactCount[criterion]++
-		if _, exists := exactIndex[criterion]; !exists {
-			exactIndex[criterion] = i
-		}
-		if norm := normalizeCriterionKey(criterion); norm != "" {
-			normCount[norm]++
-			if _, exists := normIndex[norm]; !exists {
-				normIndex[norm] = i
-			}
-		}
-	}
-
-	matches := make([][]int, len(criteria))
-	conflicted := make([]bool, len(criteria))
-	usedEntry := make([]bool, len(resolved))
-
-	for i, entry := range resolved {
-		if entry.CriterionRef != "" {
-			refIdx, ok := refIndex[entry.CriterionRef]
-			if !ok {
-				continue
-			}
-			if entry.Criterion != "" && entry.Criterion != criteria[refIdx] {
-				if exactCount[entry.Criterion] > 0 {
-					conflicted[refIdx] = true
-					usedEntry[i] = true
-					continue
-				}
-				entryNorm := normalizeCriterionKey(entry.Criterion)
-				targetNorm := normalizeCriterionKey(criteria[refIdx])
-				if entryNorm != "" && entryNorm != targetNorm && normCount[entryNorm] > 0 {
-					conflicted[refIdx] = true
-					usedEntry[i] = true
-					continue
-				}
-			}
-			matches[refIdx] = append(matches[refIdx], i)
-			usedEntry[i] = true
-			continue
-		}
-
-		if idx, ok := exactIndex[entry.Criterion]; ok {
-			if exactCount[entry.Criterion] == 1 {
-				matches[idx] = append(matches[idx], i)
-				usedEntry[i] = true
-			}
-			continue
-		}
-		if norm := normalizeCriterionKey(entry.Criterion); norm != "" {
-			if idx, ok := normIndex[norm]; ok && normCount[norm] == 1 {
-				matches[idx] = append(matches[idx], i)
-				usedEntry[i] = true
-			}
-		}
-	}
+	refs, matches, conflicted, usedEntry := matchCriterionEvidence(resolved, criteria)
 
 	result.CriteriaEvidence = make([]CriterionEvidence, 0, len(criteria))
 	result.NotVerified = nil
@@ -419,6 +357,103 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 			result.CriteriaEvidence = append(result.CriteriaEvidence, entry)
 		}
 	}
+}
+
+func matchCriterionEvidence(entries []CriterionEvidence, criteria []string) ([]CriterionReference, [][]int, []bool, []bool) {
+	refs := CriterionReferences(criteria)
+	refIndex := make(map[string]int, len(criteria))
+	exactIndex := make(map[string]int, len(criteria))
+	exactCount := make(map[string]int, len(criteria))
+	normIndex := make(map[string]int, len(criteria))
+	normCount := make(map[string]int, len(criteria))
+	for i, criterion := range criteria {
+		refIndex[refs[i].Ref] = i
+		exactCount[criterion]++
+		if _, exists := exactIndex[criterion]; !exists {
+			exactIndex[criterion] = i
+		}
+		if norm := normalizeCriterionKey(criterion); norm != "" {
+			normCount[norm]++
+			if _, exists := normIndex[norm]; !exists {
+				normIndex[norm] = i
+			}
+		}
+	}
+
+	matches := make([][]int, len(criteria))
+	conflicted := make([]bool, len(criteria))
+	usedEntry := make([]bool, len(entries))
+
+	for i, entry := range entries {
+		if entry.CriterionRef != "" {
+			refIdx, ok := refIndex[entry.CriterionRef]
+			if !ok {
+				continue
+			}
+			if entry.Criterion != "" && entry.Criterion != criteria[refIdx] {
+				if exactCount[entry.Criterion] > 0 {
+					conflicted[refIdx] = true
+					usedEntry[i] = true
+					continue
+				}
+				entryNorm := normalizeCriterionKey(entry.Criterion)
+				targetNorm := normalizeCriterionKey(criteria[refIdx])
+				if entryNorm != "" && entryNorm != targetNorm && normCount[entryNorm] > 0 {
+					conflicted[refIdx] = true
+					usedEntry[i] = true
+					continue
+				}
+			}
+			matches[refIdx] = append(matches[refIdx], i)
+			usedEntry[i] = true
+			continue
+		}
+
+		if idx, ok := exactIndex[entry.Criterion]; ok {
+			if exactCount[entry.Criterion] == 1 {
+				matches[idx] = append(matches[idx], i)
+				usedEntry[i] = true
+			}
+			continue
+		}
+		if norm := normalizeCriterionKey(entry.Criterion); norm != "" {
+			if idx, ok := normIndex[norm]; ok && normCount[norm] == 1 {
+				matches[idx] = append(matches[idx], i)
+				usedEntry[i] = true
+			}
+		}
+	}
+	return refs, matches, conflicted, usedEntry
+}
+
+func CriterionEvidenceFormatIssues(entries []CriterionEvidence, criteria []string) []string {
+	if len(criteria) == 0 {
+		return nil
+	}
+	normalized := make([]CriterionEvidence, len(entries))
+	for i, entry := range entries {
+		entry.CriterionRef = strings.ToLower(strings.TrimSpace(entry.CriterionRef))
+		entry.Criterion = strings.TrimSpace(entry.Criterion)
+		normalized[i] = entry
+	}
+	refs, matches, conflicted, usedEntry := matchCriterionEvidence(normalized, criteria)
+	var issues []string
+	for i, criterion := range criteria {
+		switch {
+		case len(matches[i]) > 1:
+			issues = append(issues, fmt.Sprintf("duplicate criteria_evidence entry for %s (%q); supply each criterion_ref exactly once", refs[i].Ref, criterion))
+		case conflicted[i]:
+			issues = append(issues, fmt.Sprintf("conflicting criteria_evidence entry for %s (%q); criterion_ref does not match criterion text", refs[i].Ref, criterion))
+		case len(matches[i]) == 0:
+			issues = append(issues, fmt.Sprintf("missing criteria_evidence entry for %s (%q)", refs[i].Ref, criterion))
+		}
+	}
+	for i, entry := range normalized {
+		if !usedEntry[i] && entry.CriterionRef != "" {
+			issues = append(issues, fmt.Sprintf("unknown or stale criterion_ref %q (not in current criteria revision)", entry.CriterionRef))
+		}
+	}
+	return issues
 }
 
 func (result ValidatorResult) UnsatisfiableCriteria() []string {

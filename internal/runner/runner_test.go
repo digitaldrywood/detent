@@ -1942,14 +1942,18 @@ func TestRunnerValidateRejectsReviewWorkspaceMutation(t *testing.T) {
 				if got := UnretiredProviderSession(err); got != tt.wantUnretired {
 					t.Fatalf("UnretiredProviderSession = %v, want %v (err=%v)", got, tt.wantUnretired, err)
 				}
+			} else if tt.output != "" {
+				if err != nil {
+					t.Fatalf("Validate() error = %v, want non-approving invalid review outcome without infrastructure error", err)
+				}
+				if result.Submitted || result.Verdict != gate.ValidatorVerdictError {
+					t.Fatalf("invalid output produced unexpected result: %+v", result)
+				}
 			} else if !errors.Is(err, ErrValidatorInfrastructure) {
 				t.Fatalf("Validate() error = %v, want infrastructure failure", err)
 			}
 			if tt.verifyErrAt != 0 && (err == nil || !strings.Contains(err.Error(), `review workspace has local changes: ["changed.txt"]`)) {
 				t.Fatalf("mutation diagnostics lost changed paths: %v", err)
-			}
-			if tt.output != "" && (result.Submitted || result.Verdict != "") {
-				t.Fatalf("invalid output produced a verdict: %+v", result)
 			}
 			if ws.afterRun == tt.reapFailure {
 				t.Fatalf("after_run=%t, reap failure=%t", ws.afterRun, tt.reapFailure)
