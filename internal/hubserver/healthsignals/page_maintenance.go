@@ -211,6 +211,7 @@ type MaintenanceCursor struct {
 	startedAt               time.Time
 	projectScan, runnerScan ScanInterval
 	cycleFailed             bool
+	previousFailed          bool
 	completed               [5]bool
 	projectWait             ProjectWaitCursor
 }
@@ -264,13 +265,19 @@ func (m *Maintainer) MaintainSources(ctx context.Context, organization tracker.O
 	cursor.completed[4] = cursor.completed[4] || !findingDeferred && cursor.finding == "" && cursor.projectWait.finding.ID == ""
 	combined := errors.Join(projectErr, runnerErr, itemErr, questionErr, findingErr)
 	cursor.cycleFailed = cursor.cycleFailed || combined != nil
-	if cursor.completed == ([5]bool{true, true, true, true, true}) && cursor.projectWait.finding.ID == "" {
-		if !cursor.cycleFailed {
-			combined = m.deps.Health.WriteHealth(ctx, organization, corestore.Background, func(writer postgres.HealthWriter) error {
-				return writer.PutHealthTick(ctx, postgres.PutHealthTickInput{OrganizationID: organization, LastTickAt: now})
-			})
+	cycleComplete := cursor.completed == ([5]bool{true, true, true, true, true}) && cursor.projectWait.finding.ID == ""
+	if !cursor.cycleFailed && combined == nil && (cycleComplete || (!cursor.previousFailed && now.After(cursor.startedAt))) {
+		combined = m.deps.Health.WriteHealth(ctx, organization, corestore.Background, func(writer postgres.HealthWriter) error {
+			return writer.PutHealthTick(ctx, postgres.PutHealthTickInput{OrganizationID: organization, LastTickAt: now})
+		})
+		cursor.cycleFailed = cursor.cycleFailed || combined != nil
+	}
+	if cycleComplete {
+		next := MaintenanceCursor{
+			project:        cursor.project,
+			runner:         cursor.runner,
+			previousFailed: cursor.cycleFailed,
 		}
-		next := MaintenanceCursor{project: cursor.project, runner: cursor.runner}
 		if !cursor.cycleFailed && combined == nil {
 			next.projectScan, next.runnerScan = cursor.projectScan, cursor.runnerScan
 		}
