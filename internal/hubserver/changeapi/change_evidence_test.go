@@ -8,6 +8,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/changerequest"
+	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/attachmentstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -31,6 +32,47 @@ func TestValidatorArchiveChecksFenceBeforeLookup(t *testing.T) {
 	_, err := server.readValidatorArchive(t.Context(), scope, "wi_example", changerequest.ValidatorArchiveReference{}, mutation)
 	if !errors.Is(err, tracker.ErrStaleFencingToken) || reader.archiveLookups != 0 {
 		t.Fatalf("archive lookups = %d, error = %v, want no lookup after fence rejection", reader.archiveLookups, err)
+	}
+}
+
+func TestValidatorArchiveReviewPayloads(t *testing.T) {
+	t.Parallel()
+	scope := hubscope.NativeScope{Organization: "org_example", Project: "prj_example"}
+	mutation := tracker.Mutation{IdempotencyKey: "review-1", LeaseID: "lease_example", FencingToken: 7}
+	base := func(review tracker.ReviewChange) changerequest.ValidatorArchive {
+		review.Mutation = mutation
+		return changerequest.ValidatorArchive{
+			OrganizationID: scope.Organization,
+			ProjectID:      scope.Project,
+			WorkItemID:     "wi_example",
+			ChangeID:       "change_example",
+			VersionID:      "version_example",
+			Review:         review,
+		}
+	}
+	result := &gate.ValidatorResult{VersionID: "version_example", SessionID: 41, Verdict: gate.ValidatorVerdictPass}
+	for _, tc := range []struct {
+		name    string
+		payload changerequest.ValidatorArchive
+		want    bool
+	}{
+		{name: "validator review", payload: base(tracker.ReviewChange{Validator: result}), want: true},
+		{name: "implementation review", payload: base(tracker.ReviewChange{ImplementationReview: result}), want: true},
+		{name: "neither validator nor implementation review", payload: base(tracker.ReviewChange{}), want: false},
+		{name: "both validator and implementation review", payload: base(tracker.ReviewChange{Validator: result, ImplementationReview: result}), want: false},
+		{name: "security audit mixed with implementation review", payload: base(tracker.ReviewChange{ImplementationReview: result, SecurityAudit: &tracker.SecurityAuditReview{SessionID: 41}}), want: false},
+		{name: "mismatched change identity", payload: func() changerequest.ValidatorArchive {
+			p := base(tracker.ReviewChange{ImplementationReview: result})
+			p.ChangeID = "change_other"
+			return p
+		}(), want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := validValidatorArchiveReview(scope, "wi_example", "change_example", "version_example", mutation, tc.payload); got != tc.want {
+				t.Fatalf("validValidatorArchiveReview() = %t, want %t", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -590,3 +590,160 @@ func TestCurrentChangeSelectsLatestCreated(t *testing.T) {
 		})
 	}
 }
+
+func TestValidatorPublicationImplementationReview(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name        string
+		request     func() tracker.ReviewChange
+		wantArchive bool
+		wantErr     bool
+	}{
+		{
+			name: "inline implementation review",
+			request: func() tracker.ReviewChange {
+				return tracker.ReviewChange{
+					Mutation:          tracker.Mutation{IdempotencyKey: "impl-inline"},
+					ExpectedVersionID: "version_example",
+					Decision:          "approved",
+					ImplementationReview: &gate.ValidatorResult{
+						VersionID: "version_example",
+						SessionID: 41,
+						Verdict:   "pass",
+						Findings:  []gate.Finding{{Severity: "p3", Path: "pkg/a.go", Body: "minor note"}},
+						Commands:  []gate.CommandResult{{Command: "go test ./...", Output: strings.Repeat("x", 1024)}},
+					},
+				}
+			},
+		},
+		{
+			name: "oversized implementation review uses archive",
+			request: func() tracker.ReviewChange {
+				return tracker.ReviewChange{
+					Mutation:          tracker.Mutation{IdempotencyKey: "impl-oversized"},
+					ExpectedVersionID: "version_example",
+					Decision:          "changes_requested",
+					ImplementationReview: &gate.ValidatorResult{
+						VersionID: "version_example",
+						SessionID: 42,
+						Verdict:   "rework",
+						Findings:  []gate.Finding{{Severity: "p1", Path: "pkg/a.go", Body: "fix error handling"}},
+						Commands:  []gate.CommandResult{{Command: "go test ./...", Output: strings.Repeat("x", 1300<<10)}},
+					},
+				}
+			},
+			wantArchive: true,
+		},
+		{
+			name: "rejects missing review payloads",
+			request: func() tracker.ReviewChange {
+				return tracker.ReviewChange{Mutation: tracker.Mutation{IdempotencyKey: "empty"}, ExpectedVersionID: "version_example", Decision: "approved"}
+			},
+			wantErr: true,
+		},
+		{
+			name: "rejects both validator and implementation review",
+			request: func() tracker.ReviewChange {
+				r := &gate.ValidatorResult{VersionID: "version_example", SessionID: 43, Verdict: "pass"}
+				return tracker.ReviewChange{Mutation: tracker.Mutation{IdempotencyKey: "both"}, ExpectedVersionID: "version_example", Decision: "approved", Validator: r, ImplementationReview: r}
+			},
+			wantErr: true,
+		},
+		{
+			name: "rejects security audit with implementation review",
+			request: func() tracker.ReviewChange {
+				return tracker.ReviewChange{
+					Mutation:             tracker.Mutation{IdempotencyKey: "audit-mixed"},
+					ExpectedVersionID:    "version_example",
+					Decision:             "approved",
+					ImplementationReview: &gate.ValidatorResult{VersionID: "version_example", SessionID: 44, Verdict: "pass"},
+					SecurityAudit:        &tracker.SecurityAuditReview{SessionID: 44, Verdict: "pass"},
+				}
+			},
+			wantErr: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			lease := tracker.NativeLease{ID: "lease_example", WorkItemID: "wi_example", FencingToken: 7}
+			req := test.request()
+			var uploads, posts int
+			var archived changerequest.ValidatorArchive
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if strings.HasSuffix(r.URL.Path, "/archives") {
+					uploads++
+					if err := json.Unmarshal(raw, &archived); err != nil {
+						t.Errorf("unmarshal archive: %v", err)
+						return
+					}
+					stored, _, err := attachment.PrepareArchive("org_example", 1, bytes.NewReader(raw))
+					if err != nil {
+						t.Errorf("prepare archive: %v", err)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(stored)
+					return
+				}
+				if !strings.HasSuffix(r.URL.Path, "/versions/version_example/reviews") {
+					t.Errorf("unexpected path %s", r.URL.Path)
+					return
+				}
+				posts++
+				if len(raw) > maxResponseBytes {
+					w.WriteHeader(http.StatusRequestEntityTooLarge)
+					_, _ = w.Write([]byte(`{"code":"payload_too_large","message":"Request body is too large"}`))
+					return
+				}
+				var submitted changerequest.ReviewSubmission
+				if err := json.Unmarshal(raw, &submitted); err != nil {
+					t.Errorf("unmarshal review: %v", err)
+					return
+				}
+				if test.wantArchive {
+					if submitted.ValidatorArchive == nil || submitted.ImplementationReview != nil || submitted.Validator != nil {
+						t.Errorf("oversized implementation review did not submit archive reference: %+v", submitted)
+					}
+				} else if submitted.ValidatorArchive != nil || submitted.ImplementationReview == nil {
+					t.Errorf("inline implementation review changed wire payload: %+v", submitted)
+				}
+				_, _ = w.Write([]byte(`{"review_id":"review_example","version_id":"version_example"}`))
+			})
+			client, err := New(Config{URL: "http://native-hub.test", TokenSource: func() string { return "test" }, HTTPClient: providerHandlerClient(handler)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			native, err := client.Native("org_example", "prj_example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := WithMutationAuthority(t.Context(), native.Scope(), lease, nil)
+			err = native.PublishValidator(ctx, lease.WorkItemID, "change_example", "version_example", req)
+			if test.wantErr {
+				if err == nil {
+					t.Fatal("PublishValidator() error = nil, want error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("PublishValidator() error = %v", err)
+			}
+			wantUploads := 0
+			if test.wantArchive {
+				wantUploads = 1
+			}
+			if uploads != wantUploads || posts != 1 {
+				t.Fatalf("uploads=%d posts=%d, want %d/1", uploads, posts, wantUploads)
+			}
+			if test.wantArchive {
+				if archived.Review.ImplementationReview == nil || archived.Review.ImplementationReview.Verdict != req.ImplementationReview.Verdict || !reflect.DeepEqual(archived.Review.ImplementationReview.Findings, req.ImplementationReview.Findings) {
+					t.Fatalf("archived implementation review lost verdict or findings: %+v", archived.Review.ImplementationReview)
+				}
+			}
+		})
+	}
+}
