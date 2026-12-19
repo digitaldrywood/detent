@@ -150,7 +150,7 @@ func (l *LocalGit) pruneOrphanedExecutionScratch(ctx context.Context, request Re
 		}
 	}
 	skipGroup := ""
-	if l.root != "" && request.ScratchState != nil {
+	if l.root != "" {
 		skipGroup = workerScratchGroupIn(base, l.root)
 	}
 	opts := executionScratchPruneOptions{

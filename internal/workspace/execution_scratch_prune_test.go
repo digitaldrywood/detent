@@ -383,3 +383,84 @@ func TestPruneExecutionScratchRootStreamsWithCursor(t *testing.T) {
 		}
 	}
 }
+
+func TestSweepRetentionPrunesExternalGroupAttemptsWithoutScratchState(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	if err := os.Mkdir(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+
+	execRoot, err := PrepareExecutionScratchRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 19, 18, 0, 0, 0, time.UTC)
+	stale := now.Add(-3 * time.Hour)
+	fresh := now.Add(-15 * time.Minute)
+
+	wsRoot := t.TempDir()
+	group := workerScratchGroupIn(execRoot, wsRoot)
+
+	activeOwner := AttemptWorkspace{Organization: "org-1", Project: "proj-1", Attempt: "attempt_" + strings.Repeat("a", 32)}
+	staleOwner := AttemptWorkspace{Organization: "org-1", Project: "proj-1", Attempt: "attempt_" + strings.Repeat("b", 32)}
+	freshOwner := AttemptWorkspace{Organization: "org-1", Project: "proj-1", Attempt: "attempt_" + strings.Repeat("c", 32)}
+
+	cases := []struct {
+		name       string
+		parentName string
+		attemptKey string
+		modTime    time.Time
+		wantExists bool
+	}{
+		{name: "stale orphan attempt removed", parentName: "stale-ws", attemptKey: staleOwner.Key(), modTime: stale, wantExists: false},
+		{name: "active attempt preserved", parentName: "active-ws", attemptKey: activeOwner.Key(), modTime: stale, wantExists: true},
+		{name: "fresh attempt preserved", parentName: "fresh-ws", attemptKey: freshOwner.Key(), modTime: fresh, wantExists: true},
+	}
+
+	for _, tc := range cases {
+		attemptDir := filepath.Join(group, tc.parentName, tc.attemptKey)
+		if err := os.MkdirAll(attemptDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(attemptDir, "tmp.out"), []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		setTreeTimes(t, filepath.Join(group, tc.parentName), tc.modTime)
+	}
+
+	backend := &LocalGit{
+		root:               wsRoot,
+		logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+		scanWorkspacePaths: func(context.Context, string) ([]int, error) { return nil, nil },
+	}
+
+	totals, err := backend.SweepRetention(t.Context(), RetentionRequest{
+		Now: now,
+		Active: []Issue{
+			{ID: "active-1", AttemptWorkspace: activeOwner},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if totals.Attempts.Count == 0 {
+		t.Fatalf("totals.Attempts.Count = 0, want > 0")
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			attemptDir := filepath.Join(group, tc.parentName, tc.attemptKey)
+			_, statErr := os.Lstat(attemptDir)
+			exists := statErr == nil
+			if exists != tc.wantExists {
+				t.Fatalf("attempt exists = %t, want %t (err = %v)", exists, tc.wantExists, statErr)
+			}
+			if !tc.wantExists {
+				if _, parentErr := os.Lstat(filepath.Join(group, tc.parentName)); !errors.Is(parentErr, os.ErrNotExist) {
+					t.Fatalf("empty parent dir still exists: %v", parentErr)
+				}
+			}
+		})
+	}
+}

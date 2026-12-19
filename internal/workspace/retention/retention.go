@@ -982,9 +982,6 @@ func SweepHookLogs(root *os.Root, now time.Time, total *RemovalTotal) error {
 
 func (h *Host) sweepAttempts(ctx context.Context, root *os.Root, request Request, total *RemovalTotal) error {
 	orphanErr := h.PruneOrphanedExecutionScratch(ctx, request.Now, total)
-	if request.ScratchState == nil {
-		return orphanErr
-	}
 	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		return errors.Join(orphanErr, err)
@@ -1053,6 +1050,21 @@ func (h *Host) sweepScratchBase(ctx context.Context, base string, request Reques
 }
 
 func (h *Host) SweepScratchParents(ctx context.Context, root *os.Root, base string, parents []string, request Request, total *RemovalTotal) error {
+	activeScopes := make(map[string]struct{}, len(request.Active))
+	for _, issue := range request.Active {
+		if scope := strings.TrimSpace(issue.AttemptScope); scope != "" {
+			activeScopes[scope] = struct{}{}
+		}
+	}
+	activePaths := make([]string, 0, len(request.ActivePaths))
+	for _, path := range request.ActivePaths {
+		if trimmed := strings.TrimSpace(path); trimmed != "" {
+			if h.BestEffortCanonicalPath != nil {
+				trimmed = h.BestEffortCanonicalPath(trimmed)
+			}
+			activePaths = append(activePaths, trimmed)
+		}
+	}
 	var failures []error
 	for _, parent := range parents {
 		if err := retentionDirectory(root, parent); err != nil {
@@ -1076,11 +1088,21 @@ func (h *Host) SweepScratchParents(ctx context.Context, root *os.Root, base stri
 			if !attempt.IsDir() || !strings.HasPrefix(attempt.Name(), "attempt-") {
 				continue
 			}
-			path := filepath.Join(parent, attempt.Name())
-			registered, terminal, err := request.ScratchState(ctx, filepath.Join(base, path))
-			if err != nil {
-				failures = append(failures, err)
+			if _, active := activeScopes[attempt.Name()]; active {
 				continue
+			}
+			path := filepath.Join(parent, attempt.Name())
+			fullPath := filepath.Join(base, path)
+			if h.scratchPathOverlapsActive(fullPath, activePaths) {
+				continue
+			}
+			var registered, terminal bool
+			if request.ScratchState != nil {
+				registered, terminal, err = request.ScratchState(ctx, fullPath)
+				if err != nil {
+					failures = append(failures, err)
+					continue
+				}
 			}
 			info, err := attempt.Info()
 			if err != nil {
@@ -1090,7 +1112,7 @@ func (h *Host) SweepScratchParents(ctx context.Context, root *os.Root, base stri
 			if !terminal && (registered || request.Now.Before(info.ModTime().Add(time.Hour))) {
 				continue
 			}
-			pids, err := h.ScanOwnedWorkspaceProcessIDs(ctx, filepath.Join(base, path))
+			pids, err := h.ScanOwnedWorkspaceProcessIDs(ctx, fullPath)
 			if err != nil {
 				failures = append(failures, err)
 				continue
@@ -1098,7 +1120,7 @@ func (h *Host) SweepScratchParents(ctx context.Context, root *os.Root, base stri
 			if len(pids) > 0 {
 				continue
 			}
-			if err := CleanupScratchVolumes(ctx, root, path, filepath.Join(base, path), h.CleanupScratchVolumes); err != nil {
+			if err := CleanupScratchVolumes(ctx, root, path, fullPath, h.CleanupScratchVolumes); err != nil {
 				failures = append(failures, fmt.Errorf("detach scratch volumes %s: %w", path, err))
 				continue
 			}
@@ -1108,6 +1130,19 @@ func (h *Host) SweepScratchParents(ctx context.Context, root *os.Root, base stri
 		}
 	}
 	return errors.Join(failures...)
+}
+
+func (h *Host) scratchPathOverlapsActive(path string, activePaths []string) bool {
+	if len(activePaths) == 0 || h.PathWithin == nil || h.BestEffortCanonicalPath == nil {
+		return false
+	}
+	canonical := h.BestEffortCanonicalPath(path)
+	for _, active := range activePaths {
+		if h.PathWithin(active, canonical) || h.PathWithin(canonical, active) {
+			return true
+		}
+	}
+	return false
 }
 
 // Artifact parents must be real directories: os.Root also permits symlinks
