@@ -680,3 +680,177 @@ func TestSourceReviewNoChangeRefusalReturnsRework(t *testing.T) {
 		})
 	}
 }
+
+func TestLargeImplementationReviewPublication(t *testing.T) {
+	t.Parallel()
+	const maxAPIRequestBodyBytes = 1 << 20
+	const maxReviewBodyBytes = 64 << 10
+	for _, tc := range []struct {
+		name        string
+		result      func(versionID, head, base string) gate.ValidatorResult
+		wantArchive bool
+		wantBounded bool
+	}{
+		{
+			name: "oversized command output uses archive without 413",
+			result: func(versionID, head, base string) gate.ValidatorResult {
+				return gate.ValidatorResult{
+					VersionID: versionID,
+					HeadSHA:   head,
+					BaseSHA:   base,
+					SessionID: 41,
+					Verdict:   gate.ValidatorVerdictRework,
+					Summary:   "Found issues across 45 changed files.",
+					Findings: []gate.Finding{
+						{Severity: "p1", Path: "pkg/handler.go", Body: "nil pointer dereference on empty input"},
+					},
+					Commands: []gate.CommandResult{
+						{Command: "go test ./...", HeadSHA: head, TreeSHA: "tree_example", ExitCode: 1, Output: strings.Repeat("x", 1300<<10)},
+					},
+				}
+			},
+			wantArchive: true,
+		},
+		{
+			name: "oversized summary and findings bounds review body while preserving structured findings",
+			result: func(versionID, head, base string) gate.ValidatorResult {
+				findings := make([]gate.Finding, 0, 20)
+				for i := range 20 {
+					findings = append(findings, gate.Finding{
+						Severity: "p2",
+						Path:     fmt.Sprintf("pkg/file_%02d.go", i),
+						Body:     strings.Repeat("detailed review finding ", 200),
+					})
+				}
+				return gate.ValidatorResult{
+					VersionID: versionID,
+					HeadSHA:   head,
+					BaseSHA:   base,
+					SessionID: 42,
+					Verdict:   gate.ValidatorVerdictRework,
+					Summary:   "Review of 45 files with extensive findings.",
+					Findings:  findings,
+				}
+			},
+			wantBounded: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			descriptor := clientTestPolicy()
+			lease := tracker.NativeLease{ID: "lease", WorkItemID: "wi_example", FencingToken: 1, PolicyID: descriptor.ID}
+			const changeID, versionID = "change_example", "version_example"
+			head, base := nativeChangeFixtureHead("c"), nativeChangeFixtureHead("a")
+			var uploads, posts int
+			var published tracker.ReviewChange
+			client, err := newTestClient(t, Config{URL: "https://hub.example.test", TokenSource: func() string { return "fixture" }, HTTPClient: &http.Client{Transport: executionRoundTrip(func(req *http.Request) (*http.Response, error) {
+				response := httptest.NewRecorder()
+				switch {
+				case strings.HasSuffix(req.URL.Path, "/validate"):
+					io.WriteString(response, "{}")
+				case req.URL.Query().Get("view") == "bounded":
+					sections := map[string]operatortool.ChangeReadPage{}
+					for _, name := range []string{"versions", "reviews", "checks", "discussion"} {
+						sections[name] = operatortool.ChangeReadPage{Complete: true}
+					}
+					json.NewEncoder(response).Encode(operatortool.ChangeResult{
+						OrganizationID: "org_example", ProjectID: "prj_example", WorkItemID: string(lease.WorkItemID),
+						Detail: &tracker.ChangeDetail{
+							Change:  tracker.ChangeRequest{ID: changeID, CurrentVersion: versionID, ProjectID: "prj_example", WorkItemID: lease.WorkItemID},
+							Summary: tracker.ChangeSummary{Status: "needs_evidence"},
+						},
+						Read: &operatortool.ChangeRead{VersionID: versionID, Sections: sections},
+					})
+				case strings.HasSuffix(req.URL.Path, "/archives"):
+					uploads++
+					raw, err := io.ReadAll(req.Body)
+					if err != nil {
+						return nil, err
+					}
+					var archive changerequest.ValidatorArchive
+					if err := json.Unmarshal(raw, &archive); err != nil {
+						return nil, err
+					}
+					published = archive.Review
+					archiveRef, _, err := attachment.PrepareArchive("org_example", 1, bytes.NewReader(raw))
+					if err != nil {
+						return nil, err
+					}
+					json.NewEncoder(response).Encode(archiveRef)
+				case strings.HasSuffix(req.URL.Path, "/reviews"):
+					posts++
+					raw, err := io.ReadAll(req.Body)
+					if err != nil {
+						return nil, err
+					}
+					if len(raw) > maxAPIRequestBodyBytes {
+						response.WriteHeader(http.StatusRequestEntityTooLarge)
+						io.WriteString(response, `{"code":"payload_too_large","message":"Request body is too large"}`)
+						break
+					}
+					var submission changerequest.ReviewSubmission
+					if err := json.Unmarshal(raw, &submission); err != nil {
+						return nil, err
+					}
+					if submission.ValidatorArchive == nil {
+						published = submission.ReviewChange
+					}
+					if len(published.Body) > maxReviewBodyBytes {
+						response.WriteHeader(http.StatusUnprocessableEntity)
+						io.WriteString(response, `{"code":"invalid_request","message":"An idempotency key of at most 128 bytes and a review body up to 64 KiB are required"}`)
+						break
+					}
+					io.WriteString(response, `{"review_id":"review_example","version_id":"version_example"}`)
+				default:
+					t.Fatalf("unexpected request: %s %s", req.Method, req.URL)
+				}
+				return response.Result(), nil
+			})}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			native, err := client.Native("org_example", "prj_example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			scheduler, err := newTestScheduler(client, SchedulerConfig{Now: time.Now, LeaseTTL: time.Minute, HeartbeatInterval: time.Second, Machine: Machine{ID: "machine", Hostname: "host", Version: "test", Capacity: 1}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			source := fixtureConnector(native)
+			execution := NewExecution(scheduler, executioncontract.ExecutionClaim{Source: source, Lease: lease}).(*nativeExecution)
+			fixtureInstallClaim(t, scheduler, nativeClaim{source: source, lease: lease, deadline: time.Now().Add(time.Minute), execution: execution}, descriptor, "project")
+			execution.SetDiffSource(nativeChangeDiff(head, "README.md"))
+			execution.lastDiff = &tracker.AttemptDiffRequest{BaseSHA: base, HeadSHA: head}
+			execution.change = &runner.NativeChange{ChangeID: changeID, VersionID: versionID, Changed: true, HeadSHA: head, BaseSHA: base}
+			guarded, stop, err := execution.Guard(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+
+			want := tc.result(versionID, head, base)
+			if err := execution.RecordReview(guarded, want); err != nil {
+				t.Fatalf("RecordReview() error = %v", err)
+			}
+			wantUploads := 0
+			if tc.wantArchive {
+				wantUploads = 1
+			}
+			if uploads != wantUploads || posts != 1 {
+				t.Fatalf("uploads=%d posts=%d, want %d/1", uploads, posts, wantUploads)
+			}
+			if len(published.Body) > maxReviewBodyBytes {
+				t.Fatalf("published body length = %d, want <= %d", len(published.Body), maxReviewBodyBytes)
+			}
+			if tc.wantBounded && !strings.Contains(published.Body, "structured implementation review result") {
+				t.Fatalf("bounded body = %q, want structured fallback note", published.Body)
+			}
+			if published.Decision != "changes_requested" || published.ImplementationReview == nil ||
+				published.ImplementationReview.Verdict != want.Verdict ||
+				!reflect.DeepEqual(published.ImplementationReview.Findings, want.Findings) {
+				t.Fatalf("published implementation review lost verdict or findings: %+v", published.ImplementationReview)
+			}
+		})
+	}
+}

@@ -150,13 +150,22 @@ func (e *nativeExecution) RecordReview(ctx context.Context, result gate.Validato
 	for _, command := range result.Commands {
 		fmt.Fprintf(&body, "\n\nHost command evidence: %s; head=%s tree=%s exit=%d", command.Command, command.HeadSHA, command.TreeSHA, command.ExitCode)
 	}
+	if body.Len() > 64<<10 {
+		body.Reset()
+		fmt.Fprintf(&body, "Independent automated implementation review of immutable head %s in fresh session %d. The structured implementation review result contains the complete summary, findings and command receipts.", result.HeadSHA, result.SessionID)
+	}
 	client, item := e.claim.source.NativeClient(), e.claim.lease.WorkItemID
-	_, err := client.ReviewChange(publishCtx, item, e.change.ChangeID, result.VersionID, tracker.ReviewChange{
+	err := client.PublishValidator(publishCtx, item, e.change.ChangeID, result.VersionID, tracker.ReviewChange{
 		Mutation:          tracker.Mutation{IdempotencyKey: e.data.AttemptID + ":implementation-review:" + strconv.FormatInt(result.SessionID, 10), LeaseID: e.claim.lease.ID, FencingToken: e.claim.lease.FencingToken},
 		ExpectedVersionID: result.VersionID, Decision: decision, Body: body.String(), ImplementationReview: &result,
 	})
 	if err != nil {
 		return err
+	}
+	if errors.Is(e.ExecutionAuthorityError(), runner.ErrExecutionAuthorityUnavailable) {
+		e.change.ImplementationReview = &result
+		e.change.Reviewed = false
+		return nil
 	}
 	e.change.ImplementationReview = &result
 	e.change.Reviewed = false
