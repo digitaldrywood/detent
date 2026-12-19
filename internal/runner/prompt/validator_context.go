@@ -19,7 +19,6 @@ type ValidatorTaskContext struct {
 	Title              string
 	Body               string
 	Evidence           []string
-	MinScore           float64
 	BlockOn            []string
 	UnverifiedCriteria string
 	Workflow           string `json:",omitempty"`
@@ -29,7 +28,7 @@ var validatorEvidenceURL = regexp.MustCompile(`https?://[^\s<>\x60]+`)
 
 func ValidationContext(issue connector.Issue, policy gate.Config, workflow string) ValidatorTaskContext {
 	cfg := gate.Effective(policy).Validator
-	result := ValidatorTaskContext{Title: strings.TrimSpace(issue.Title), Body: normalizeValidatorText(issue.Description), MinScore: cfg.MinScore, BlockOn: slices.Clone(cfg.BlockOn), UnverifiedCriteria: cfg.UnverifiedCriteria, Workflow: normalizeValidatorText(workflow)}
+	result := ValidatorTaskContext{Title: strings.TrimSpace(issue.Title), Body: normalizeValidatorText(issue.Description), BlockOn: slices.Clone(cfg.BlockOn), UnverifiedCriteria: cfg.UnverifiedCriteria, Workflow: normalizeValidatorText(workflow)}
 	slices.Sort(result.BlockOn)
 	references := result.Body
 	workpad := ""

@@ -33,7 +33,7 @@ func TestValidationContext(t *testing.T) {
 		}},
 		{name: "timestamp", change: func(i *connector.Issue, _ *gate.Config) { i.UpdatedAt = new(time.Now()) }},
 		{name: "line endings", change: func(i *connector.Issue, _ *gate.Config) { i.Description += "  \r\n" }},
-		{name: "review score", different: true, change: func(_ *connector.Issue, c *gate.Config) { c.Validator.MinScore = .99 }},
+		{name: "retired review score", change: func(_ *connector.Issue, c *gate.Config) { c.Validator.MinScore = .99 }},
 		{name: "review severities", different: true, change: func(_ *connector.Issue, c *gate.Config) { c.Validator.BlockOn = []string{"p1", "p2"} }},
 		{name: "criterion policy", different: true, change: func(_ *connector.Issue, c *gate.Config) {
 			c.Validator.UnverifiedCriteria = gate.UnverifiedCriteriaDisclose

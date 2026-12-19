@@ -485,7 +485,7 @@ func ApplyCriterionPolicy(cfg ValidatorConfig, result *ValidatorResult) {
 			effective := effectiveValidatorConfig(cfg)
 			if hasCapabilityUnavailable && !unsatisfiable && !reworkUnverified && verdict != ValidatorVerdictRework && !validatorHasBlockedSeverity(effective, result.Findings) {
 				result.Verdict = ValidatorVerdictWait
-			} else if unsatisfiable && verdict != ValidatorVerdictRework && !validatorHasBlockedSeverity(effective, result.Findings) && result.Score >= effective.MinScore {
+			} else if unsatisfiable && verdict != ValidatorVerdictRework && !validatorHasBlockedSeverity(effective, result.Findings) {
 				result.Verdict = ValidatorVerdictWait
 			}
 		}
