@@ -274,7 +274,7 @@ func FetchBlobs(ctx context.Context, path, remote string, oids []string, extraEn
 	}
 	return withPublicationScratch(ctx, source.format, func(scratch string) error {
 		env := append(remoteEnv, "GIT_OBJECT_DIRECTORY="+objects)
-		fetchArgs := append([]string{"--git-dir=" + scratch, "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.file.allow=always", "-c", "protocol.ssh.allow=always",
+		fetchArgs := append([]string{"--git-dir=" + scratch, "-c", "http.followRedirects=false", "-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=90", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.file.allow=always", "-c", "protocol.ssh.allow=always",
 			"-c", "core.alternateRefsCommand=true", "-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--no-recurse-submodules", "--", repository}, unique...)
 		args := RemoteArgs(fetchArgs...)
 		_, err := withCommandEnvironment(ctx, path, env, true, "", RunCommand, args...)

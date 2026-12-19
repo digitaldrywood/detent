@@ -36,7 +36,15 @@ func TestWithBlobRecoveryTimeoutScoping(t *testing.T) {
 			wantRestoreCalls: 1,
 		},
 		{
-			name:             "restore exceeding fetch timeout fails with deadline exceeded",
+			name:             "progressing blob recovery past 90s succeeds under longer bounded parent",
+			parentTimeout:    5 * time.Minute,
+			restoreWait:      blobRecoveryTimeout + 30*time.Second,
+			wantOutput:       "restored-blob",
+			wantGitCalls:     2,
+			wantRestoreCalls: 1,
+		},
+		{
+			name:             "restore exceeding fallback timeout on unbounded parent fails with deadline exceeded",
 			restoreWait:      blobRecoveryTimeout + time.Second,
 			wantErr:          context.DeadlineExceeded,
 			wantErrSubstr:    "restore required Git blob " + oid,
@@ -157,11 +165,20 @@ func TestWithBlobRecoveryTimeoutScoping(t *testing.T) {
 					if !releasedBeforeRetry {
 						t.Fatal("prepare lock was not released before retrying cat-file")
 					}
-					if retryHadDeadline {
-						t.Fatal("retry cat-file inherited restore fetch deadline")
-					}
-					if restoreRemaining != blobRecoveryTimeout {
-						t.Fatalf("restore remaining deadline = %v, want %v", restoreRemaining, blobRecoveryTimeout)
+					if tt.parentTimeout > 0 {
+						if !retryHadDeadline {
+							t.Fatal("retry cat-file lost parent deadline")
+						}
+						if restoreRemaining != tt.parentTimeout {
+							t.Fatalf("restore remaining deadline = %v, want parent timeout %v", restoreRemaining, tt.parentTimeout)
+						}
+					} else {
+						if retryHadDeadline {
+							t.Fatal("retry cat-file inherited restore fetch deadline")
+						}
+						if restoreRemaining != blobRecoveryTimeout {
+							t.Fatalf("restore remaining deadline = %v, want %v", restoreRemaining, blobRecoveryTimeout)
+						}
 					}
 				}
 				if gitCalls != tt.wantGitCalls {

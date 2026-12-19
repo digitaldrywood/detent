@@ -78,7 +78,10 @@ func recoverGitBlobsUsing(ctx context.Context, oids []string, prepare func(conte
 	}
 	restoreErr := func() error {
 		defer release()
-		fetchCtx, cancel := context.WithTimeout(ctx, blobRecoveryTimeout)
+		fetchCtx, cancel := ctx, func() {}
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			fetchCtx, cancel = context.WithTimeout(ctx, blobRecoveryTimeout)
+		}
 		defer cancel()
 		return restore(fetchCtx, oids)
 	}()
