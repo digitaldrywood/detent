@@ -31,3 +31,13 @@ func (s *Scheduler) RunExecution(issueID string) runner.Execution {
 	s.nativeClaims[issueID] = claim
 	return claim.execution
 }
+
+func (s *Scheduler) ActiveRunExecution(issueID string) runner.Execution {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	claim, ok := s.nativeClaims[issueID]
+	if !ok {
+		return nil
+	}
+	return claim.execution
+}

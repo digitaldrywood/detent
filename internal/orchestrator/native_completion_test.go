@@ -2283,3 +2283,237 @@ func TestStaleFinalizingCommandDeadlineReleasesOwnedNativeClaim(t *testing.T) {
 		})
 	}
 }
+
+type staleTestExecution struct {
+	nativeCompletionPublisher
+	staleReleases int
+	staleErr      error
+	retired       bool
+	retireChecks  int
+	retireErr     error
+}
+
+func (e *staleTestExecution) ReleaseStaleClaim(context.Context, string) error {
+	e.staleReleases++
+	return e.staleErr
+}
+
+func (e *staleTestExecution) RetireProvider(context.Context) (bool, error) {
+	e.retireChecks++
+	if e.retireErr != nil {
+		return false, e.retireErr
+	}
+	return e.retired, nil
+}
+
+func TestStaleCompletionEvictedAndUnretiredClaimRelease(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, time.December, 18, 12, 0, 0, 0, time.UTC)
+	deadlineErr := &sessiontimeout.Error{Kind: sessiontimeout.CommandDeadline, Limit: time.Hour}
+	unretiredErr := errors.Join(deadlineErr, runpkg.ErrProviderSessionUnretired)
+
+	t.Run("evicted local claim releases exact stale execution and retries transient errors", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name              string
+			activeSuccessor   bool
+			transientErr      bool
+			wantInitialStale  int
+			wantRetryStale    int
+			wantSchedReleases int
+			wantPendingAfter  int
+		}{
+			{
+				name:              "evicted nil active releases exact stale execution immediately",
+				wantInitialStale:  1,
+				wantRetryStale:    1,
+				wantSchedReleases: 0,
+				wantPendingAfter:  0,
+			},
+			{
+				name:              "evicted nil active transient error retries and settles",
+				transientErr:      true,
+				wantInitialStale:  1,
+				wantRetryStale:    2,
+				wantSchedReleases: 0,
+				wantPendingAfter:  0,
+			},
+			{
+				name:              "successor execution is never released",
+				activeSuccessor:   true,
+				wantInitialStale:  0,
+				wantRetryStale:    0,
+				wantSchedReleases: 0,
+				wantPendingAfter:  0,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				issue := connector.Issue{ID: "wi_1257", Identifier: "example#1257", State: "In Progress"}
+				ownerExec := &staleTestExecution{}
+				if tc.transientErr {
+					ownerExec.staleErr = errors.New("temporary hub unavailable")
+				}
+				var activeExec runpkg.Execution
+				if tc.activeSuccessor {
+					activeExec = &staleTestExecution{}
+				}
+				scheduling := &nativeCompletionScheduling{
+					hubSchedulingSource: &hubSchedulingSource{execution: activeExec},
+				}
+				cfg := Config{ActiveStates: []string{"Todo", "In Progress", "Rework"}}
+				orch := &Orchestrator{
+					cfg:        cfg,
+					connector:  &nativeWorkflowConnector{autoPromoteTickConnector: &autoPromoteTickConnector{}},
+					scheduling: scheduling,
+					now:        func() time.Time { return now },
+				}
+				state := newState(cfg)
+				orch.handleRunResult(t.Context(), &state, runpkg.Completion{
+					IssueID:     issue.ID,
+					CompletedAt: now,
+					Err:         deadlineErr,
+					Request: runpkg.RunRequest{
+						Issue:         issue,
+						Mode:          runpkg.RunModeImplement,
+						Generation:    1,
+						WorkAttemptID: 1,
+						Execution:     ownerExec,
+					},
+				})
+				if ownerExec.staleReleases != tc.wantInitialStale {
+					t.Fatalf("initial ReleaseStaleClaim calls = %d, want %d", ownerExec.staleReleases, tc.wantInitialStale)
+				}
+				if scheduling.releases != tc.wantSchedReleases {
+					t.Fatalf("ReleaseClaim calls = %d, want %d", scheduling.releases, tc.wantSchedReleases)
+				}
+				ownerExec.staleErr = nil
+				orch.retryPendingClaimReleases(t.Context(), &state, now.Add(time.Minute))
+				if ownerExec.staleReleases != tc.wantRetryStale {
+					t.Fatalf("post-retry ReleaseStaleClaim calls = %d, want %d", ownerExec.staleReleases, tc.wantRetryStale)
+				}
+				if len(state.pendingClaimReleases) != tc.wantPendingAfter {
+					t.Fatalf("pendingClaimReleases = %d, want %d", len(state.pendingClaimReleases), tc.wantPendingAfter)
+				}
+			})
+		}
+	})
+
+	t.Run("unretired stale completion holds lease while live and releases once retired", func(t *testing.T) {
+		t.Parallel()
+		for _, evicted := range []bool{false, true} {
+			name := "owned_in_scheduler"
+			if evicted {
+				name = "evicted_from_scheduler"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				issue := connector.Issue{ID: "wi_1311", Identifier: "example#1311", State: "In Progress"}
+				ownerExec := &staleTestExecution{retired: false}
+				var activeExec runpkg.Execution = ownerExec
+				if evicted {
+					activeExec = nil
+				}
+				scheduling := &nativeCompletionScheduling{
+					hubSchedulingSource: &hubSchedulingSource{execution: activeExec},
+				}
+				cfg := Config{ActiveStates: []string{"Todo", "In Progress", "Rework"}}
+				orch := &Orchestrator{
+					cfg:        cfg,
+					connector:  &nativeWorkflowConnector{autoPromoteTickConnector: &autoPromoteTickConnector{}},
+					scheduling: scheduling,
+					now:        func() time.Time { return now },
+				}
+				state := newState(cfg)
+				orch.handleRunResult(t.Context(), &state, runpkg.Completion{
+					IssueID:     issue.ID,
+					CompletedAt: now,
+					Err:         unretiredErr,
+					Request: runpkg.RunRequest{
+						Issue:         issue,
+						Mode:          runpkg.RunModeImplement,
+						Generation:    1,
+						WorkAttemptID: 1,
+						Execution:     ownerExec,
+					},
+				})
+				if scheduling.releases != 0 || ownerExec.staleReleases != 0 {
+					t.Fatalf("released unretired execution immediately: sched=%d stale=%d", scheduling.releases, ownerExec.staleReleases)
+				}
+				if pending, ok := state.pendingClaimReleases[issue.ID]; !ok || !pending.Unretired {
+					t.Fatalf("pendingClaimReleases[%s] = %+v (ok=%t), want Unretired=true", issue.ID, pending, ok)
+				}
+
+				orch.retryPendingClaimReleases(t.Context(), &state, now.Add(time.Minute))
+				if ownerExec.retireChecks != 1 || scheduling.releases != 0 || ownerExec.staleReleases != 0 {
+					t.Fatalf("released while process still live: checks=%d sched=%d stale=%d", ownerExec.retireChecks, scheduling.releases, ownerExec.staleReleases)
+				}
+
+				ownerExec.retired = true
+				orch.retryPendingClaimReleases(t.Context(), &state, now.Add(2*time.Minute))
+				wantSched, wantStale := 1, 0
+				if evicted {
+					wantSched, wantStale = 0, 1
+				}
+				if scheduling.releases != wantSched || ownerExec.staleReleases != wantStale {
+					t.Fatalf("post-retirement releases sched=%d stale=%d, want sched=%d stale=%d", scheduling.releases, ownerExec.staleReleases, wantSched, wantStale)
+				}
+				if len(state.pendingClaimReleases) != 0 {
+					t.Fatalf("pendingClaimReleases remaining = %d, want 0", len(state.pendingClaimReleases))
+				}
+			})
+		}
+	})
+
+	t.Run("retainPendingExecutionClaimRelease preserves Unretired for same or nil execution", func(t *testing.T) {
+		t.Parallel()
+		issue := connector.Issue{ID: "wi_1312", Identifier: "example#1312", State: "In Progress"}
+		ownerExec := &staleTestExecution{}
+		cfg := Config{ActiveStates: []string{"Todo", "In Progress", "Rework"}}
+		orch := &Orchestrator{cfg: cfg, now: func() time.Time { return now }}
+		state := newState(cfg)
+
+		orch.retainPendingExecutionClaimRelease(&state, issue, issue.ID, "orchestrator_release", ownerExec, true)
+		orch.retainPendingClaimRelease(&state, issue, issue.ID, "orchestrator_release")
+		if got := state.pendingClaimReleases[issue.ID]; !got.Unretired || got.Execution != ownerExec {
+			t.Fatalf("pending after nil-exec retain = %+v, want Unretired=true Execution=ownerExec", got)
+		}
+		orch.retainPendingExecutionClaimRelease(&state, issue, issue.ID, "orchestrator_release", ownerExec, false)
+		if got := state.pendingClaimReleases[issue.ID]; !got.Unretired {
+			t.Fatalf("pending after same-exec retain = %+v, want Unretired=true preserved", got)
+		}
+	})
+
+	t.Run("releaseShutdownClaims does not let stale unretired pending entry shadow successor claim", func(t *testing.T) {
+		t.Parallel()
+		issue := connector.Issue{ID: "wi_1313", Identifier: "example#1313", State: "In Progress"}
+		staleExec := &staleTestExecution{retired: false}
+		successorExec := &staleTestExecution{retired: true}
+		scheduling := &nativeCompletionScheduling{
+			hubSchedulingSource: &hubSchedulingSource{execution: successorExec},
+		}
+		cfg := Config{ActiveStates: []string{"Todo", "In Progress", "Rework"}}
+		orch := &Orchestrator{
+			cfg:        cfg,
+			scheduling: scheduling,
+			supervisor: &runpkg.Supervisor{},
+			now:        func() time.Time { return now },
+		}
+		state := newState(cfg)
+		state.Claimed[issue.ID] = Claimed{Issue: issue}
+		state.pendingClaimReleases[issue.ID] = pendingClaimRelease{
+			Issue:     issue,
+			Reason:    "orchestrator_release",
+			Execution: staleExec,
+			Unretired: true,
+		}
+
+		orch.releaseShutdownClaims(t.Context(), &state)
+		if scheduling.releases != 1 {
+			t.Fatalf("shutdown ReleaseClaim calls = %d, want 1 for active successor", scheduling.releases)
+		}
+		if staleExec.retireChecks != 0 || staleExec.staleReleases != 0 {
+			t.Fatalf("stale execution was touched during successor shutdown: checks=%d releases=%d", staleExec.retireChecks, staleExec.staleReleases)
+		}
+	})
+}
