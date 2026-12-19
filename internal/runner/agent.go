@@ -2197,15 +2197,28 @@ func (s *runnerRun) evaluateImplementationSchedule(ctx context.Context, continua
 	if err != nil {
 		return phaserecovery.PhaseEvaluation{}, err
 	}
-	if continuation == nil && s.publicationRecovery && recovery.Change != nil && len(recovery.Discussion) > 0 {
-		filtered := make([]tracker.NativeComment, 0, len(recovery.Discussion))
-		for _, comment := range recovery.Discussion {
-			if comment.IsChangeReviewForVersion(recovery.Change.ChangeID, recovery.Change.VersionID) {
-				continue
+	if continuation == nil && s.publicationRecovery {
+		if recovery.ChangeDetail != nil {
+			clone := *recovery.ChangeDetail
+			if clone.Summary.Status == "stale_policy" {
+				clone.Summary.Status = ""
 			}
-			filtered = append(filtered, comment)
+			if clone.Summary.NativeReview == "changes_requested" {
+				clone.Summary.NativeReview = ""
+			}
+			clone.Reviews = nil
+			recovery.ChangeDetail = &clone
 		}
-		recovery.Discussion = filtered
+		if recovery.Change != nil && len(recovery.Discussion) > 0 {
+			filtered := make([]tracker.NativeComment, 0, len(recovery.Discussion))
+			for _, comment := range recovery.Discussion {
+				if comment.IsChangeReviewForVersion(recovery.Change.ChangeID, recovery.Change.VersionID) {
+					continue
+				}
+				filtered = append(filtered, comment)
+			}
+			recovery.Discussion = filtered
+		}
 	}
 	eval := phaserecovery.EvaluatePhase(recovery, since, phaserecovery.EvaluateOptions{
 		RepairResume:     repairResume,

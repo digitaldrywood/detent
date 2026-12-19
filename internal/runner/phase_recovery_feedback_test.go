@@ -265,7 +265,7 @@ func TestPhaseRecoveryFeedbackAndPolicyDecisions(t *testing.T) {
 			wantAction: phaserecovery.PhaseActionPreserve,
 		},
 		{
-			name:                "publication recovery suppresses duplicate comment but preserves current typed changes_requested and reviews",
+			name:                "publication recovery suppresses duplicate comment and defers current typed changes_requested until publication settles",
 			issueDesc:           descA,
 			publicationRecovery: true,
 			mutateInitial: func(r *tracker.NativeRecovery) {
@@ -286,7 +286,7 @@ func TestPhaseRecoveryFeedbackAndPolicyDecisions(t *testing.T) {
 					},
 				}
 			},
-			wantAction:    phaserecovery.PhaseActionImplement,
+			wantAction:    phaserecovery.PhaseActionPreserve,
 			wantDirection: 0,
 		},
 		{
