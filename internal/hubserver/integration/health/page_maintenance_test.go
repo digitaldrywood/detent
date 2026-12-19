@@ -246,7 +246,7 @@ func TestHealthPageSchedulerAndLiveRoute(t *testing.T) {
 	t.Run("completed clipped cycle advances freshness while storage failure withholds it", func(t *testing.T) {
 		clock := hubtest.NewClock(time.Now().UTC().Truncate(time.Microsecond))
 		details := newCountingDetails()
-		current := hubfixture.Open(t, hubfixture.Config{RunDetails: details, Clock: clock.Now})
+		current := hubfixture.Open(t, hubfixture.WithoutBackgroundMaintenance(hubfixture.Config{RunDetails: details, Clock: clock.Now}))
 		maintainer := testHealthMaintainer(current)
 		organization := hubfixture.Primary
 		clipped := hubfixture.NewNative(t, current, organization, "Example clipped health source")
@@ -1644,5 +1644,117 @@ func TestHealthPageMaintenanceDefersWaitItemsOnByteBudgetExhaustion(t *testing.T
 	}
 	if slices.ContainsFunc(page.Items, func(f healthsignals.Finding) bool { return f.Signal == "health_detector_stale" }) {
 		t.Fatalf("deferred tick surfaced stale finding: %+v", page.Items)
+	}
+}
+
+func TestHealthDetectorAdvancesTickDuringMultiTickCycle(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name           string
+		stopTicking    bool
+		failDetails    bool
+		wantStale      bool
+		wantTickChange bool
+	}{
+		{
+			name:           "healthy multi-tick progress stays fresh past stale window",
+			wantStale:      false,
+			wantTickChange: true,
+		},
+		{
+			name:           "stopped ticking emits stale finding",
+			stopTicking:    true,
+			wantStale:      true,
+			wantTickChange: false,
+		},
+		{
+			name:           "storage failure withholds tick progress and emits stale finding",
+			failDetails:    true,
+			wantStale:      true,
+			wantTickChange: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			clock := hubtest.NewClock(time.Date(2026, 12, 16, 20, 0, 0, 0, time.UTC))
+			details := newCountingDetails()
+			h := hubfixture.Open(t, hubfixture.WithoutBackgroundMaintenance(hubfixture.Config{RunDetails: details, Clock: clock.Now}))
+			primary := hubfixture.NewNative(t, h, hubfixture.Primary, "Example Multi-Tick")
+			for number := 1; number <= 3; number++ {
+				primary.Create(t, fmt.Sprintf("Example non-terminal item %d", number))
+			}
+			if err := h.Repository.WriteTenant(t.Context(), hubfixture.Primary, corestore.Serving, func(writer tenantstore.Writer) error {
+				for number := int64(4); number <= 16; number++ {
+					if _, err := writer.CreateWorkItem(t.Context(), corestore.WorkItem{
+						OrganizationID:    hubfixture.Primary,
+						ProjectID:         primary.Project.ID,
+						NativeID:          tracker.NativeWorkItemID(fmt.Sprintf("wi_multitick_%03d", number)),
+						Number:            number,
+						Title:             "Example non-terminal item",
+						WorkflowStateName: new("Todo"),
+					}); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			feature := h.Service.HealthPageMaintenanceFeature()
+			tenant := hubmaintenance.Tenant{Organization: string(hubfixture.Primary), Generation: 1}
+			budget := hubmaintenance.Budget{Items: 7, Bytes: hubmaintenance.ByteLimit}
+			if _, err := feature.Step(budget.Context(t.Context(), tenant), tenant, budget); err != nil {
+				t.Fatalf("first health step failed: %v", err)
+			}
+			clock.Advance(healthsignals.Interval)
+			if _, err := feature.Step(budget.Context(t.Context(), tenant), tenant, budget); err != nil {
+				t.Fatalf("second health step failed: %v", err)
+			}
+			initialTick := clock.Now()
+			initialPage := readHealthFindingsHTTP(t, h.Handler(), primary.Base, "open")
+			if initialPage.LastTickAt == nil || !initialPage.LastTickAt.Equal(initialTick) {
+				t.Fatalf("initial last_tick_at = %v, want %v", initialPage.LastTickAt, initialTick)
+			}
+
+			if tc.failDetails {
+				details.mu.Lock()
+				details.fail = true
+				details.mu.Unlock()
+			}
+
+			failures := 0
+			for range 12 {
+				clock.Advance(healthsignals.Interval)
+				if tc.stopTicking {
+					continue
+				}
+				if _, err := feature.Step(budget.Context(t.Context(), tenant), tenant, budget); err != nil {
+					failures++
+				}
+			}
+			if tc.failDetails && failures == 0 {
+				t.Fatal("expected storage failure to return at least one step error")
+			}
+			if !tc.failDetails && failures > 0 {
+				t.Fatalf("unexpected step failures: %d", failures)
+			}
+
+			page := readHealthFindingsHTTP(t, h.Handler(), primary.Base, "open")
+			wantTick := initialTick
+			if tc.wantTickChange {
+				wantTick = clock.Now()
+			}
+			if page.LastTickAt == nil || !page.LastTickAt.Equal(wantTick) {
+				t.Fatalf("last_tick_at = %v, want %v", page.LastTickAt, wantTick)
+			}
+			gotStale := slices.ContainsFunc(page.Items, func(f healthsignals.Finding) bool {
+				return f.Signal == "health_detector_stale" && f.Subject.Kind == "project" && f.Subject.ID == string(primary.Project.ID)
+			})
+			if gotStale != tc.wantStale {
+				t.Fatalf("health_detector_stale present = %v, want %v (items=%+v)", gotStale, tc.wantStale, page.Items)
+			}
+		})
 	}
 }
