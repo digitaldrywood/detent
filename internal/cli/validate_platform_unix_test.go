@@ -20,6 +20,14 @@ func TestValidateCommandReusesGoTestReceiptsAcrossCheckouts(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping cross-checkout go test receipt subprocess test in -short mode")
 	}
+	tmpDir, err := os.MkdirTemp("", "dt-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+	t.Setenv("TMPDIR", tmpDir)
+	t.Setenv("TMP", tmpDir)
+	t.Setenv("TEMP", tmpDir)
 
 	var mu sync.Mutex
 	var receipts []gotestreceipt.Receipt
