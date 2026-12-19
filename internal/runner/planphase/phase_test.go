@@ -22,6 +22,32 @@ func (revisionSource) ItemPhaseHead(context.Context, workspace.Info, workspace.I
 	return "head", "tree", nil
 }
 
+type statelessAgent struct {
+	turn func(context.Context, string) (string, error)
+}
+
+func (a statelessAgent) NewSession() Session {
+	return statelessSession{turn: a.turn}
+}
+
+type statelessSession struct {
+	turn func(context.Context, string) (string, error)
+}
+
+func (s statelessSession) Turn(ctx context.Context, prompt string) (string, error) {
+	return s.turn(ctx, prompt)
+}
+
+func (statelessSession) Resumable() bool {
+	return false
+}
+
+func openStatelessAgent(turn func(context.Context, string) (string, error)) func() (Agent, error) {
+	return func() (Agent, error) {
+		return statelessAgent{turn: turn}, nil
+	}
+}
+
 func TestHumanRevisionIncludesStoredDraft(t *testing.T) {
 	t.Parallel()
 	stop := errors.New("stop after inspecting the revision prompt")
@@ -32,14 +58,12 @@ func TestHumanRevisionIncludesStoredDraft(t *testing.T) {
 		}},
 		HumanReview: true,
 		Prompt:      func() (string, error) { return "Draft the implementation plan.", nil },
-		OpenAgent: func() (func(context.Context, string) (string, error), error) {
-			return func(_ context.Context, prompt string) (string, error) {
-				if !strings.Contains(prompt, "Add a README example.") || !strings.Contains(prompt, "Include the empty input case.") {
-					t.Fatalf("revision is missing the bound draft or reply: %q", prompt)
-				}
-				return "", stop
-			}, nil
-		},
+		OpenAgent: openStatelessAgent(func(_ context.Context, prompt string) (string, error) {
+			if !strings.Contains(prompt, "Add a README example.") || !strings.Contains(prompt, "Include the empty input case.") {
+				t.Fatalf("revision is missing the bound draft or reply: %q", prompt)
+			}
+			return "", stop
+		}),
 	})
 	if !errors.Is(err, stop) {
 		t.Fatalf("revision did not reach the planner: %v", err)
@@ -94,32 +118,30 @@ func TestPlanQuestionOwnsTheDraft(t *testing.T) {
 				Continuation: &tracker.NativePhaseContinuation{Plan: plan},
 				HumanReview:  true, AutomatedReview: name == "review turn limit" || name == "malformed review" || name == "omitted findings" || name == "automated approval followed by human review",
 				Prompt: func() (string, error) { return "Draft the plan.", nil },
-				OpenAgent: func() (func(context.Context, string) (string, error), error) {
-					return func(_ context.Context, prompt string) (string, error) {
-						turns++
-						if name == "malformed review" || name == "omitted findings" {
-							switch turns {
-							case 2:
-								if name == "omitted findings" {
-									return "CHANGES REQUESTED", nil
-								}
-								return "The draft looks good.", nil
-							case 3:
-								if !strings.HasPrefix(prompt, "Independently review") || !strings.Contains(prompt, draft) || !strings.Contains(prompt, "Previous review response:") {
-									t.Fatalf("review retry lost draft or parse feedback: %q", prompt)
-								}
-								return "APPROVED", nil
+				OpenAgent: openStatelessAgent(func(_ context.Context, prompt string) (string, error) {
+					turns++
+					if name == "malformed review" || name == "omitted findings" {
+						switch turns {
+						case 2:
+							if name == "omitted findings" {
+								return "CHANGES REQUESTED", nil
 							}
-						}
-						if turns > 1 {
-							if name == "automated approval followed by human review" {
-								return "APPROVED", nil
+							return "The draft looks good.", nil
+						case 3:
+							if !strings.HasPrefix(prompt, "Independently review") || !strings.Contains(prompt, draft) || !strings.Contains(prompt, "Previous review response:") {
+								t.Fatalf("review retry lost draft or parse feedback: %q", prompt)
 							}
-							return "", stop
+							return "APPROVED", nil
 						}
-						return output, nil
-					}, nil
-				},
+					}
+					if turns > 1 {
+						if name == "automated approval followed by human review" {
+							return "APPROVED", nil
+						}
+						return "", stop
+					}
+					return output, nil
+				}),
 			}
 			_, question, err := Run(t.Context(), request)
 			if name == "review turn limit" {
@@ -127,14 +149,12 @@ func TestPlanQuestionOwnsTheDraft(t *testing.T) {
 					t.Fatalf("the next attempt cannot review this draft: phase=%q draft=%q err=%v", publication.phase, publication.plan.CompletionBody, err)
 				}
 				request.Continuation = &tracker.NativePhaseContinuation{Plan: &tracker.NativePlanState{Draft: publication.plan.CompletionBody, ReviewPending: true}}
-				request.OpenAgent = func() (func(context.Context, string) (string, error), error) {
-					return func(_ context.Context, prompt string) (string, error) {
-						if !strings.HasPrefix(prompt, "Independently review") || !strings.Contains(prompt, draft) {
-							t.Fatalf("replacement regenerated the draft: %q", prompt)
-						}
-						return "APPROVED", nil
-					}, nil
-				}
+				request.OpenAgent = openStatelessAgent(func(_ context.Context, prompt string) (string, error) {
+					if !strings.HasPrefix(prompt, "Independently review") || !strings.Contains(prompt, draft) {
+						t.Fatalf("replacement regenerated the draft: %q", prompt)
+					}
+					return "APPROVED", nil
+				})
 				approved, question, err := Run(t.Context(), request)
 				if err != nil || question == "" || approved != "" || publication.phase != "plan_draft" {
 					t.Fatalf("replacement did not finish review: %q, %q, %q, %v", approved, question, publication.phase, err)
@@ -187,21 +207,19 @@ func TestPlanReviewFailureKeepsPinnedSource(t *testing.T) {
 				Execution: publication, Backend: source, Now: time.Now, AutomatedReview: true,
 				Continuation: &tracker.NativePhaseContinuation{Plan: &tracker.NativePlanState{Draft: "Test empty input.", ReviewPending: true}},
 				Prompt:       func() (string, error) { return "Draft the plan.", nil },
-				OpenAgent: func() (func(context.Context, string) (string, error), error) {
-					return func(context.Context, string) (string, error) {
-						switch changed {
-						case "head during review":
-							source.head = "changed"
-						case "tree during review":
-							source.tree = "changed"
-						case "pushed head":
-							source.pushedHead = "changed"
-						case "pushed tree":
-							source.pushedTree = "changed"
-						}
-						return "", stop
-					}, nil
-				},
+				OpenAgent: openStatelessAgent(func(context.Context, string) (string, error) {
+					switch changed {
+					case "head during review":
+						source.head = "changed"
+					case "tree during review":
+						source.tree = "changed"
+					case "pushed head":
+						source.pushedHead = "changed"
+					case "pushed tree":
+						source.pushedTree = "changed"
+					}
+					return "", stop
+				}),
 			})
 			if !errors.Is(err, stop) || publication.phase != "" {
 				t.Fatalf("recorded a review of changed source: phase=%q error=%v", publication.phase, err)
@@ -260,14 +278,12 @@ func TestPlanReviewParsesFormattedDecisions(t *testing.T) {
 				AutomatedReview: true,
 				Continuation:    &tracker.NativePhaseContinuation{Plan: &tracker.NativePlanState{}},
 				Prompt:          func() (string, error) { return "Draft the plan.", nil },
-				OpenAgent: func() (func(context.Context, string) (string, error), error) {
-					return func(_ context.Context, prompt string) (string, error) {
-						prompts = append(prompts, prompt)
-						resp := tc.responses[turns]
-						turns++
-						return resp, nil
-					}, nil
-				},
+				OpenAgent: openStatelessAgent(func(_ context.Context, prompt string) (string, error) {
+					prompts = append(prompts, prompt)
+					resp := tc.responses[turns]
+					turns++
+					return resp, nil
+				}),
 			})
 			if err != nil {
 				t.Fatalf("Run() error = %v", err)
@@ -353,17 +369,15 @@ func TestPlanReviewBoundsLoops(t *testing.T) {
 				AutomatedReview: true,
 				Continuation:    &tracker.NativePhaseContinuation{Plan: &tracker.NativePlanState{}},
 				Prompt:          func() (string, error) { return "Draft the plan.", nil },
-				OpenAgent: func() (func(context.Context, string) (string, error), error) {
-					return func(_ context.Context, prompt string) (string, error) {
-						calls++
-						if strings.HasPrefix(prompt, "Independently review") {
-							reviews++
-							return tc.reviewResponse(reviews), nil
-						}
-						drafts++
-						return "Draft " + string(rune('0'+drafts)), nil
-					}, nil
-				},
+				OpenAgent: openStatelessAgent(func(_ context.Context, prompt string) (string, error) {
+					calls++
+					if strings.HasPrefix(prompt, "Independently review") {
+						reviews++
+						return tc.reviewResponse(reviews), nil
+					}
+					drafts++
+					return "Draft " + string(rune('0'+drafts)), nil
+				}),
 			})
 			if tc.wantErrSubstr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr) {
@@ -474,16 +488,14 @@ func TestPlanReviewCarriesForwardPriorFindings(t *testing.T) {
 				AutomatedReview: true,
 				Continuation:    &tracker.NativePhaseContinuation{Plan: tc.state},
 				Prompt:          func() (string, error) { return "Draft the plan.", nil },
-				OpenAgent: func() (func(context.Context, string) (string, error), error) {
-					return func(_ context.Context, prompt string) (string, error) {
-						if strings.HasPrefix(prompt, "Independently review") {
-							reviewPrompts = append(reviewPrompts, prompt)
-						}
-						resp := tc.responses[turns]
-						turns++
-						return resp, nil
-					}, nil
-				},
+				OpenAgent: openStatelessAgent(func(_ context.Context, prompt string) (string, error) {
+					if strings.HasPrefix(prompt, "Independently review") {
+						reviewPrompts = append(reviewPrompts, prompt)
+					}
+					resp := tc.responses[turns]
+					turns++
+					return resp, nil
+				}),
 			})
 			if err != nil || wait != "" || publication.phase != "plan" || plan == "" {
 				t.Fatalf("Run() = (%q, %q, %v), phase=%q", plan, wait, err, publication.phase)
@@ -502,6 +514,206 @@ func TestPlanReviewCarriesForwardPriorFindings(t *testing.T) {
 						t.Fatalf("review prompt %d unexpectedly contained %q:\n%s", i, absent, prompt)
 					}
 				}
+			}
+		})
+	}
+}
+
+type recordedSessionTurn struct {
+	sessionID int
+	resumed   bool
+	prompt    string
+}
+
+type recordingResumableAgent struct {
+	nextID int
+	turns  []recordedSessionTurn
+	reply  func(turn recordedSessionTurn) (string, error)
+}
+
+func (a *recordingResumableAgent) NewSession() Session {
+	a.nextID++
+	return &recordingResumableSession{agent: a, id: a.nextID}
+}
+
+type recordingResumableSession struct {
+	agent   *recordingResumableAgent
+	id      int
+	started bool
+}
+
+func (s *recordingResumableSession) Resumable() bool {
+	return s.started
+}
+
+func (s *recordingResumableSession) Turn(_ context.Context, prompt string) (string, error) {
+	turn := recordedSessionTurn{sessionID: s.id, resumed: s.started, prompt: prompt}
+	s.agent.turns = append(s.agent.turns, turn)
+	resp, err := s.agent.reply(turn)
+	if err == nil {
+		s.started = true
+	}
+	return resp, err
+}
+
+func TestPlanPhaseRoutesRevisionsAndFormatCorrectionsToResumableSessions(t *testing.T) {
+	t.Parallel()
+	publication := &planPublication{}
+	responses := []string{
+		"Draft v1",
+		"Looks fine to me.",
+		"CHANGES REQUESTED\nHandle empty input",
+		"Draft v2",
+		"APPROVED",
+	}
+	agent := &recordingResumableAgent{
+		reply: func(recordedSessionTurn) (string, error) {
+			resp := responses[0]
+			responses = responses[1:]
+			return resp, nil
+		},
+	}
+	plan, wait, err := Run(t.Context(), Request{
+		Execution:       publication,
+		Backend:         revisionSource{},
+		Now:             time.Now,
+		AutomatedReview: true,
+		Description:     "Handle empty input cleanly.",
+		Continuation:    &tracker.NativePhaseContinuation{Plan: &tracker.NativePlanState{}},
+		Prompt:          func() (string, error) { return "Draft the plan.", nil },
+		OpenAgent:       func() (Agent, error) { return agent, nil },
+	})
+	if err != nil || wait != "" || plan != "Draft v2" || publication.phase != "plan" {
+		t.Fatalf("Run() = (%q, %q, %v), phase=%q", plan, wait, err, publication.phase)
+	}
+	if len(agent.turns) != 5 {
+		t.Fatalf("turns = %d, want 5", len(agent.turns))
+	}
+	authorID := agent.turns[0].sessionID
+	reviewerID := agent.turns[1].sessionID
+	if authorID == reviewerID {
+		t.Fatalf("author and reviewer shared session %d", authorID)
+	}
+	if agent.turns[0].resumed || agent.turns[1].resumed {
+		t.Fatalf("initial author/reviewer turns unexpectedly resumed: %+v", agent.turns[:2])
+	}
+	if agent.turns[2].sessionID != reviewerID || !agent.turns[2].resumed {
+		t.Fatalf("format correction turn = %+v, want resumed reviewer session %d", agent.turns[2], reviewerID)
+	}
+	if strings.Contains(agent.turns[2].prompt, "Previous review response:") {
+		t.Fatalf("resumed format correction unnecessarily repeated previous response: %q", agent.turns[2].prompt)
+	}
+	if agent.turns[3].sessionID != authorID || !agent.turns[3].resumed {
+		t.Fatalf("author revision turn = %+v, want resumed author session %d", agent.turns[3], authorID)
+	}
+	if !strings.Contains(agent.turns[3].prompt, "Handle empty input") || strings.Contains(agent.turns[3].prompt, "Draft the plan.") {
+		t.Fatalf("resumed author revision prompt = %q, want focused feedback only", agent.turns[3].prompt)
+	}
+	if agent.turns[4].sessionID != reviewerID || !agent.turns[4].resumed {
+		t.Fatalf("second review turn = %+v, want resumed reviewer session %d", agent.turns[4], reviewerID)
+	}
+}
+
+func TestPlanReviewPreservesRevisedDraftAndResumesReviewWithoutRewrite(t *testing.T) {
+	t.Parallel()
+	interrupted := errors.New("reviewer connection reset")
+	for _, tc := range []struct {
+		name             string
+		secondReviewFail func() (string, error)
+		wantErr          error
+		wantErrSubstr    string
+	}{
+		{
+			name: "malformed reviewer answers until cap",
+			secondReviewFail: func() (string, error) {
+				return "Still thinking about it.", nil
+			},
+			wantErrSubstr: "did not return a valid decision after 2 retries",
+		},
+		{
+			name: "reviewer provider interruption",
+			secondReviewFail: func() (string, error) {
+				return "", interrupted
+			},
+			wantErr: interrupted,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			publication := &planPublication{}
+			authorCalls, reviewCalls := 0, 0
+			_, _, err := Run(t.Context(), Request{
+				Execution:       publication,
+				Backend:         revisionSource{},
+				Now:             time.Now,
+				AutomatedReview: true,
+				Description:     "Handle empty input cleanly.",
+				Continuation:    &tracker.NativePhaseContinuation{Plan: &tracker.NativePlanState{}},
+				Prompt:          func() (string, error) { return "Draft the plan.", nil },
+				OpenAgent: openStatelessAgent(func(_ context.Context, prompt string) (string, error) {
+					if strings.HasPrefix(prompt, "Independently review") {
+						reviewCalls++
+						if reviewCalls == 1 {
+							return "CHANGES REQUESTED\nHandle empty input", nil
+						}
+						return tc.secondReviewFail()
+					}
+					authorCalls++
+					return "Draft " + string(rune('0'+authorCalls)), nil
+				}),
+			})
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("Turn 1 Run() error = %v, want %v", err, tc.wantErr)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Fatalf("Turn 1 Run() error = %v, want substring %q", err, tc.wantErrSubstr)
+			}
+			if publication.phase != "plan_review" {
+				t.Fatalf("Turn 1 publication.phase = %q, want plan_review", publication.phase)
+			}
+			if publication.plan.CompletionBody != "Draft 2" {
+				t.Fatalf("Turn 1 preserved draft = %q, want %q", publication.plan.CompletionBody, "Draft 2")
+			}
+			if !strings.Contains(publication.plan.PlanApproval, "Handle empty input") {
+				t.Fatalf("Turn 1 preserved PlanApproval = %q, want it to contain %q", publication.plan.PlanApproval, "Handle empty input")
+			}
+			findings, priorFindings := tracker.DecodePlanReviewState(publication.plan.PlanApproval)
+			if findings != "" || priorFindings != "Handle empty input" {
+				t.Fatalf("DecodePlanReviewState(%q) = (%q, %q), want (%q, %q)", publication.plan.PlanApproval, findings, priorFindings, "", "Handle empty input")
+			}
+
+			publication2 := &planPublication{}
+			var resumedPrompts []string
+			plan, wait, err := Run(t.Context(), Request{
+				Execution:       publication2,
+				Backend:         revisionSource{},
+				Now:             time.Now,
+				AutomatedReview: true,
+				Description:     "Handle empty input cleanly.",
+				Continuation: &tracker.NativePhaseContinuation{Plan: &tracker.NativePlanState{
+					Draft:         publication.plan.CompletionBody,
+					ReviewPending: true,
+					Findings:      findings,
+					PriorFindings: priorFindings,
+				}},
+				Prompt: func() (string, error) { return "Draft the plan.", nil },
+				OpenAgent: openStatelessAgent(func(_ context.Context, prompt string) (string, error) {
+					resumedPrompts = append(resumedPrompts, prompt)
+					return "APPROVED", nil
+				}),
+			})
+			if err != nil || wait != "" || plan != "Draft 2" || publication2.phase != "plan" {
+				t.Fatalf("Turn 2 Run() = (%q, %q, %v), phase=%q, want approved Draft 2", plan, wait, err, publication2.phase)
+			}
+			if len(resumedPrompts) != 1 {
+				t.Fatalf("Turn 2 calls = %d, want 1 (direct review without author rewrite)", len(resumedPrompts))
+			}
+			if !strings.HasPrefix(resumedPrompts[0], "Independently review") {
+				t.Fatalf("Turn 2 first call was not a review:\n%s", resumedPrompts[0])
+			}
+			if !strings.Contains(resumedPrompts[0], "Draft 2") || !strings.Contains(resumedPrompts[0], "Handle empty input") {
+				t.Fatalf("Turn 2 review prompt missing Draft 2 or prior findings:\n%s", resumedPrompts[0])
 			}
 		})
 	}

@@ -386,3 +386,61 @@ func TestPlanContinuationBindsDraftOwnerAndCurrentDirection(t *testing.T) {
 		})
 	}
 }
+
+func TestResolvePlanDecodesPlanReviewState(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name              string
+		draft             string
+		planApproval      string
+		wantFindings      string
+		wantPriorFindings string
+	}{
+		{
+			name:         "unrevised draft with findings",
+			draft:        "Draft 1",
+			planApproval: tracker.EncodePlanReviewState("Handle empty input", false),
+			wantFindings: "Handle empty input",
+		},
+		{
+			name:              "revised draft awaiting review preserves prior findings",
+			draft:             "Draft 2",
+			planApproval:      tracker.EncodePlanReviewState("Handle empty input", true),
+			wantPriorFindings: "Handle empty input",
+		},
+		{
+			name:         "unrevised finding with literal prefix round-trips",
+			draft:        "Draft 1",
+			planApproval: tracker.EncodePlanReviewState("review: handle empty input", false),
+			wantFindings: "review: handle empty input",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			recovery := tracker.NativeRecovery{Issue: tracker.NativeIssue{NativeReference: tracker.NativeReference{WorkItemID: "wi_plan"}, Title: "Add coverage", Body: "Cover empty input"}}
+			receipt := tracker.NativePhaseReceipt{Mutation: tracker.Mutation{LeaseID: "lease_plan", FencingToken: 3}, AttemptID: "attempt_plan", Phase: "plan_review", PolicyID: "policy_plan", HeadSHA: "head", TreeSHA: "tree"}
+			step := tracker.NativeStepReceipt{Step: "plan", Source: tracker.NativeCheckpoint{HeadSHA: "head", WorkspaceDigest: "tree"}, PolicyID: receipt.PolicyID, ReviewState: tracker.PlanIssueDigest(recovery), CompletionBody: tc.draft, PlanApproval: tc.planApproval}
+			receipt.InputDigest = tracker.PlanPhaseDigest(receipt, step)
+			recovery.Attempts = []tracker.NativeAttempt{{NativeRunData: tracker.NativeRunData{
+				AttemptID: receipt.AttemptID, LeaseID: receipt.LeaseID, FencingToken: receipt.FencingToken, PolicyID: receipt.PolicyID, Steps: []tracker.NativeStepReceipt{step},
+			}, Status: "failed", UpdatedAt: at}}
+			client, err := New(Config{URL: "http://example.invalid", TokenSource: func() string { return "test-token" }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			scoped, err := client.Native("org_test", "prj_test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			pinned := policy.Descriptor{ID: receipt.PolicyID, Gates: policy.Gates{PlanReview: gate.PlanReviewAutomated}}
+			resolved, _, err := scoped.ResolvePlan(t.Context(), recovery, pinned, []tracker.NativePhaseReceipt{receipt})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resolved == nil || !resolved.ReviewPending || resolved.Draft != tc.draft || resolved.Findings != tc.wantFindings || resolved.PriorFindings != tc.wantPriorFindings {
+				t.Fatalf("ResolvePlan() = %+v, want draft=%q findings=%q priorFindings=%q", resolved, tc.draft, tc.wantFindings, tc.wantPriorFindings)
+			}
+		})
+	}
+}

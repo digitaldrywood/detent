@@ -30,15 +30,44 @@ type NativePhaseContinuation struct {
 	Receipts               []NativePhaseReceipt `json:"receipts"`
 }
 
+const (
+	planReviewAwaitingReviewPrefix = "review:"
+	planReviewRevisePrefix         = "revise:"
+)
+
 type NativePlanState struct {
 	InputDigest     string `json:"input_digest,omitempty"`
 	ReviewPending   bool   `json:"review_pending,omitempty"`
 	Findings        string `json:"findings,omitempty"`
+	PriorFindings   string `json:"prior_findings,omitempty"`
 	Draft           string `json:"draft,omitempty"`
 	Answer          string `json:"answer,omitempty"`
 	AnswerAttemptID string `json:"answer_attempt_id,omitempty"`
 	AnswerID        string `json:"answer_id,omitempty"`
 	Accepted        bool   `json:"accepted,omitempty"`
+}
+
+func EncodePlanReviewState(findings string, awaitingReview bool) string {
+	if findings == "" {
+		return ""
+	}
+	if awaitingReview {
+		return planReviewAwaitingReviewPrefix + findings
+	}
+	if strings.HasPrefix(findings, planReviewAwaitingReviewPrefix) || strings.HasPrefix(findings, planReviewRevisePrefix) {
+		return planReviewRevisePrefix + findings
+	}
+	return findings
+}
+
+func DecodePlanReviewState(raw string) (findings, priorFindings string) {
+	if prior, ok := strings.CutPrefix(raw, planReviewAwaitingReviewPrefix); ok {
+		return "", prior
+	}
+	if revise, ok := strings.CutPrefix(raw, planReviewRevisePrefix); ok {
+		return revise, ""
+	}
+	return raw, ""
 }
 
 func (p *NativePlanState) NeedsProvider() bool {
