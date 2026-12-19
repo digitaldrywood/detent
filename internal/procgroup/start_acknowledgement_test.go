@@ -3,6 +3,7 @@
 package procgroup
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -68,6 +69,57 @@ func TestStartAuthorizedWaitsForAcknowledgement(t *testing.T) {
 			data, err := os.ReadFile(marker)
 			if err != nil || string(data) != "provider input" {
 				t.Fatalf("acknowledged worker did not receive its input: %q %v", data, err)
+			}
+		})
+	}
+}
+
+func TestStartAuthorizedPreservesContextCanceledWithCustomCause(t *testing.T) {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+		t.Setenv("PATH", t.TempDir())
+	}
+	customCause := errors.New("sibling evaluation canceled")
+	for _, test := range []struct {
+		name         string
+		cancelBefore bool
+	}{
+		{name: "canceled before acknowledgement", cancelBefore: true},
+		{name: "canceled during acknowledgement", cancelBefore: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			marker := filepath.Join(t.TempDir(), "effect")
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			cmdCtx := ctx
+			if test.cancelBefore {
+				cancel(customCause)
+				cmdCtx = t.Context()
+			}
+			cmd := exec.CommandContext(cmdCtx, os.Args[0], "-test.run=^TestStartAuthorizedWorker$")
+			cmd.Env = append(os.Environ(), "DETENT_START_AUTHORIZED_TEST="+marker, "GOCOVERDIR="+t.TempDir())
+			cmd.Stdin = strings.NewReader("provider input")
+			Configure(cmdCtx, cmd)
+			t.Cleanup(func() {
+				if cmd.Process != nil && cmd.ProcessState == nil {
+					_ = TerminateTree(cmd, GroupID(cmd))
+					_ = Wait(cmd)
+				}
+			})
+			launchCtx := WithStartAcknowledgement(ctx, func(Identity) error {
+				if !test.cancelBefore {
+					cancel(customCause)
+				}
+				return nil
+			})
+			err := StartAuthorized(launchCtx, cmd)
+			if !errors.Is(err, customCause) {
+				t.Fatalf("StartAuthorized() error = %v, want custom cause %v", err, customCause)
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("StartAuthorized() error = %v, want context.Canceled", err)
+			}
+			if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("canceled launch created its marker: %v", statErr)
 			}
 		})
 	}

@@ -113,14 +113,29 @@ func StartAuthorized(ctx context.Context, cmd *exec.Cmd) error {
 		return Start(cmd)
 	}
 	return startAcknowledged(cmd, func(identity Identity) error {
-		if err := ctx.Err(); err != nil {
-			return context.Cause(ctx)
+		if err := contextCancellationError(ctx); err != nil {
+			return err
 		}
 		if err := acknowledge(identity); err != nil {
 			return err
 		}
-		return context.Cause(ctx)
+		return contextCancellationError(ctx)
 	})
+}
+
+func contextCancellationError(ctx context.Context) error {
+	err := ctx.Err()
+	if err == nil {
+		return nil
+	}
+	cause := context.Cause(ctx)
+	if cause == nil {
+		return err
+	}
+	if errors.Is(cause, err) {
+		return cause
+	}
+	return errors.Join(cause, err)
 }
 
 type launchRollbackError struct {

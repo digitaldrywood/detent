@@ -185,11 +185,11 @@ func (f *LocalTransportFactory) NewTransport(ctx context.Context) (Transport, er
 	if err := procgroup.StartAuthorized(ctx, cmd); err != nil {
 		return nil, errors.Join(
 			fmt.Errorf("start command: %w", err),
-			stdin.Close(),
-			stdout.Close(),
-			stdoutWriter.Close(),
-			stderr.Close(),
-			stderrWriter.Close(),
+			closeIgnoringClosed(stdin),
+			closeIgnoringClosed(stdout),
+			closeIgnoringClosed(stdoutWriter),
+			closeIgnoringClosed(stderr),
+			closeIgnoringClosed(stderrWriter),
 		)
 	}
 	processStartedAt := time.Now().UTC()
@@ -699,6 +699,17 @@ func withStderrTail(err error, stderr string) error {
 		return err
 	}
 	return fmt.Errorf("%w: stderr: %s", err, stderr)
+}
+
+func closeIgnoringClosed(closer io.Closer) error {
+	if closer == nil {
+		return nil
+	}
+	err := closer.Close()
+	if errors.Is(err, os.ErrClosed) {
+		return nil
+	}
+	return err
 }
 
 func contextOrBackground(ctx context.Context) context.Context {

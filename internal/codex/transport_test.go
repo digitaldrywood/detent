@@ -1560,3 +1560,69 @@ func TestLocalTransportPreparationFailureIsStartupFailure(t *testing.T) {
 		t.Fatalf("classification = %+v, %t; want instance startup failure", details, ok)
 	}
 }
+
+func TestLocalTransportCanceledStartNotClassifiedAsStartupFailure(t *testing.T) {
+	t.Parallel()
+	customCause := errors.New("sibling evaluation canceled")
+	for _, test := range []struct {
+		name      string
+		setup     func(t *testing.T) (context.Context, func(context.Context) *exec.Cmd)
+		wantCause error
+	}{
+		{
+			name: "plain context canceled",
+			setup: func(t *testing.T) (context.Context, func(context.Context) *exec.Cmd) {
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				return ctx, func(launchCtx context.Context) *exec.Cmd {
+					return helperCommand(launchCtx, "exit-one")
+				}
+			},
+		},
+		{
+			name:      "custom cancel cause during start acknowledgement",
+			wantCause: customCause,
+			setup: func(t *testing.T) (context.Context, func(context.Context) *exec.Cmd) {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				t.Cleanup(func() { cancel(nil) })
+				launchCtx := procgroup.WithStartAcknowledgement(ctx, func(procgroup.Identity) error {
+					cancel(customCause)
+					return nil
+				})
+				return launchCtx, func(cmdCtx context.Context) *exec.Cmd {
+					return helperCommand(cmdCtx, "exit-one")
+				}
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, commandFactory := test.setup(t)
+			factory, err := NewLocalTransportFactory(commandFactory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = factory.NewTransport(ctx)
+			if err == nil {
+				t.Fatal("NewTransport() error = nil, want cancellation error")
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("NewTransport() error = %v, want context.Canceled", err)
+			}
+			if test.wantCause != nil && !errors.Is(err, test.wantCause) {
+				t.Fatalf("NewTransport() error = %v, want %v", err, test.wantCause)
+			}
+			if errors.Is(err, os.ErrClosed) {
+				t.Fatalf("NewTransport() error = %v, must not wrap os.ErrClosed", err)
+			}
+			now := time.Now()
+			if details, ok := ClassifyCapacityError(err, nil, now); ok {
+				t.Fatalf("ClassifyCapacityError(raw) = %+v, true; want false", details)
+			}
+			wrapped := startupStageError(fmt.Errorf("start codex app-server transport: %w", err), "process/start", now, now, 0)
+			if details, ok := ClassifyCapacityError(wrapped, nil, now); ok {
+				t.Fatalf("ClassifyCapacityError(startup) = %+v, true; want false", details)
+			}
+		})
+	}
+}
