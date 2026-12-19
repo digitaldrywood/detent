@@ -21,7 +21,6 @@ const (
 	maxListedEntries    = 64 << 10
 	maxHashedBytes      = 64 << 20
 	maxSnapshotEntries  = 64 << 10
-	maxSnapshotTime     = 2 * time.Second
 	scopeRoot           = "m"
 	scopeGoRoot         = "g"
 	scopeTemporary      = "t:"
@@ -557,7 +556,6 @@ func (e Environment) preexisting(path string) bool {
 }
 
 func SnapshotTempEntries(roots []TempRoot) (map[string]bool, error) {
-	deadline := time.Now().Add(maxSnapshotTime)
 	entries := make(map[string]bool)
 	for _, root := range roots {
 		dir := filepath.Clean(root.Dir)
@@ -577,7 +575,7 @@ func SnapshotTempEntries(roots []TempRoot) (map[string]bool, error) {
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			if err == nil && (len(entries) > maxSnapshotEntries || time.Now().After(deadline)) {
+			if err == nil && len(entries) > maxSnapshotEntries {
 				err = errors.New("temporary roots exceed the snapshot bound")
 			}
 			if err != nil {
