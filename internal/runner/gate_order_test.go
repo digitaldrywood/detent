@@ -1817,3 +1817,157 @@ func TestRunNativeProjectGateReceiptReuseAndSourceInvalidation(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateNativeChangeDefersSecurityAuditPublicationUntilErrorFree(t *testing.T) {
+	t.Parallel()
+	const headSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	validatorErr := errors.New("validator unavailable")
+
+	for _, tc := range []struct {
+		name        string
+		auditRework bool
+		wantFinding string
+	}{
+		{
+			name:        "audit passes first then validator errors publishes nothing",
+			auditRework: false,
+		},
+		{
+			name:        "audit rework first then validator errors publishes nothing and carries findings",
+			auditRework: true,
+			wantFinding: "SQL injection in query builder",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var events []string
+			auditStepRecorded := make(chan struct{})
+			var auditStepOnce sync.Once
+			var arrived atomic.Int32
+			allArrived := make(chan struct{})
+			evalCanceled := make(chan struct{})
+			var evalCanceledOnce sync.Once
+			exec := &concurrentReviewTestExecution{
+				projectGateRetryExecution: &projectGateRetryExecution{
+					gateOrderExecution: &gateOrderExecution{
+						postImplActivityExecution: &postImplActivityExecution{headSHA: headSHA},
+						events:                    &events,
+					},
+				},
+				versionID: "ver_1",
+				headSHA:   headSHA,
+				onRecordStep: func(stepCtx context.Context, receipt tracker.NativeStepReceipt) {
+					if receipt.Step == "security_audit" {
+						auditStepOnce.Do(func() { close(auditStepRecorded) })
+						if tc.auditRework {
+							select {
+							case <-evalCanceled:
+							case <-stepCtx.Done():
+							}
+						}
+					}
+				},
+			}
+			t0 := time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC)
+			backend := &postImplActivityBackend{
+				onTurnCtx: func(turnCtx context.Context, req AgentTurnRequest, turn int, emit func(AgentUpdate) error) error {
+					if err := emit(AgentUpdate{Type: AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 7100 + turn, GroupID: 7100 + turn, StartedAt: t0}}); err != nil {
+						return err
+					}
+					if arrived.Add(1) == 3 {
+						close(allArrived)
+					}
+					select {
+					case <-allArrived:
+					case <-turnCtx.Done():
+						return turnCtx.Err()
+					}
+					switch {
+					case strings.Contains(req.Prompt, "independent security auditor"):
+						delta := `{"verdict":"pass","summary":"No findings","findings":[]}`
+						if tc.auditRework {
+							delta = `{"verdict":"fail","summary":"Security defect","findings":[{"id":"sec-1","severity":"p1","certainty":"confirmed","body":"SQL injection in query builder"}]}`
+						}
+						if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: delta}); err != nil {
+							return err
+						}
+						return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, Status: "completed"})
+					case strings.Contains(req.Prompt, "Detent validator-agent"):
+						select {
+						case <-auditStepRecorded:
+						case <-turnCtx.Done():
+							return validatorErr
+						}
+						return validatorErr
+					default:
+						<-turnCtx.Done()
+						evalCanceledOnce.Do(func() { close(evalCanceled) })
+						return turnCtx.Err()
+					}
+				},
+			}
+
+			ws := &postImplActivityWorkspace{
+				completedExecutionWorkspace: completedExecutionWorkspace{
+					retainedExecutionWorkspace: retainedExecutionWorkspace{
+						fakeWorkspaceBackend: &fakeWorkspaceBackend{
+							info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+							recoveryStates: []workspace.RecoveryState{
+								{HeadSHA: headSHA, WorkspaceFingerprint: "finalized-digest"},
+							},
+						},
+					},
+				},
+			}
+
+			r, err := NewRunner(Dependencies{
+				ProcessSource:     emptyProcessSource,
+				Now:               func() time.Time { return t0 },
+				SecurityAuditRoot: t.TempDir(),
+				Store:             &fakeSessionStore{sessionID: 1},
+				Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{
+					Kind:            gate.KindCommand,
+					Run:             "make pr-gate",
+					SecurityAudit:   gate.SecurityAuditConfig{Enabled: true, BlockOn: []string{"p1"}},
+					AutomatedReview: gate.AutomatedReviewRequired,
+					Validator:       gate.ValidatorConfig{Enabled: true},
+				}}},
+				Workspace:    ws,
+				AgentBackend: backend,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			runCtx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			findings, valErr := r.validateNativeChangeWithFindings(runCtx, RunRequest{
+				Execution:     exec,
+				Issue:         connector.Issue{ID: "native", Identifier: "native#1"},
+				Mode:          RunModeImplement,
+				WorkAttemptID: 1,
+				Generation:    1,
+				retainedReview: &retainedReviewWorkspace{
+					backend: ws,
+					info:    ws.info,
+				},
+			})
+			if !errors.Is(valErr, validatorErr) {
+				t.Fatalf("validateNativeChangeWithFindings() err = %v, want %v", valErr, validatorErr)
+			}
+			if got := exec.snapshotEvents(); len(got) != 0 {
+				t.Fatalf("published events = %v, want [] when sibling evaluation errored", got)
+			}
+			feedback := findings.reworkFeedback(&NativeChange{VersionID: "ver_1", HeadSHA: headSHA}, nil, "Done.\n```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```")
+			if tc.wantFinding == "" {
+				if feedback != "" {
+					t.Fatalf("reworkFeedback = %q, want empty", feedback)
+				}
+				return
+			}
+			if !strings.Contains(feedback, tc.wantFinding) {
+				t.Fatalf("reworkFeedback = %q, want %q", feedback, tc.wantFinding)
+			}
+		})
+	}
+}

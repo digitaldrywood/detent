@@ -626,6 +626,7 @@ type RunRequest struct {
 type NativeReviewContinuation struct {
 	Source       tracker.NativeChangeReference
 	FinalMessage string
+	ReviewOnly   bool
 }
 
 type ForgeRetry struct {
@@ -721,8 +722,9 @@ type SecurityAuditRequest struct {
 	usageExecution  Execution
 	workAttemptID   int64
 	generation      uint64
-	complete        func(context.Context, SecurityAuditExecution) error
-	evidence        ValidationEvidenceExecution
+	complete                 func(context.Context, SecurityAuditExecution) error
+	retainWorkspaceOnSuccess func(string)
+	evidence                 ValidationEvidenceExecution
 	OnUsageUpdate   UsageUpdateHandler
 	Issue           connector.Issue
 	Snapshot        securityaudit.Snapshot

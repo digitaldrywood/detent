@@ -113,6 +113,9 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 					removeAuditWorkspace = false
 					err = errors.Join(err, fmt.Errorf("security audit diagnostics retained at %s: %w", auditWorkspace, diagnosticErr))
 				}
+			} else if req.retainWorkspaceOnSuccess != nil {
+				removeAuditWorkspace = false
+				req.retainWorkspaceOnSuccess(auditWorkspace)
 			}
 		}
 		if !removeAuditWorkspace {

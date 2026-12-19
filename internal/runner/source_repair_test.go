@@ -341,6 +341,48 @@ func TestRestoredReviewReworkContinuesWithoutNewClaim(t *testing.T) {
 			t.Errorf("restored review rework prompt missing %q:\n%s", want, implPrompts[0])
 		}
 	}
+
+	reviewOnlyExec := &unifiedRepairExecution{
+		projectGateRetryExecution: &projectGateRetryExecution{
+			gateOrderExecution: &gateOrderExecution{
+				postImplActivityExecution: &postImplActivityExecution{headSHA: headSHA},
+				events:                    new([]string),
+				recovery: tracker.NativeRecovery{
+					Issue: tracker.NativeIssue{NativeReference: tracker.NativeReference{ProjectID: "prj_1"}},
+					ChangeDetail: &tracker.ChangeDetail{
+						Versions: []tracker.ChangeVersion{
+							{ID: "ver_order", ChangeID: "chg_order", CreatedAt: t0},
+						},
+					},
+				},
+			},
+		},
+	}
+	implMu.Lock()
+	implPrompts = nil
+	implMu.Unlock()
+	_, reviewOnlyErr := r.Run(t.Context(), RunRequest{
+		Execution:            reviewOnlyExec,
+		Issue:                connector.Issue{ID: "native", Identifier: "owner/repo#2"},
+		Mode:                 RunModeImplement,
+		WorkAttemptID:        2,
+		Generation:           1,
+		DeferExecutionFinish: true,
+		NativeReviewContinuation: &NativeReviewContinuation{
+			Source:       tracker.NativeChangeReference{ChangeID: "chg_order", VersionID: "ver_order", HeadSHA: headSHA},
+			FinalMessage: completeMsg,
+			ReviewOnly:   true,
+		},
+	})
+	if reviewOnlyErr != nil {
+		t.Fatalf("ReviewOnly Run() error = %v, want nil", reviewOnlyErr)
+	}
+	if len(implPrompts) != 0 {
+		t.Fatalf("ReviewOnly implementation turns = %d, want 0", len(implPrompts))
+	}
+	if reviewOnlyExec.prepareIterations != 0 {
+		t.Fatalf("ReviewOnly PrepareSourceIteration calls = %d, want 0", reviewOnlyExec.prepareIterations)
+	}
 }
 
 func TestInSessionReviewDoesNotSuppressNonemptyFeedbackOnConcurrentReviewError(t *testing.T) {
@@ -766,6 +808,176 @@ func TestNonRepairableFailuresDoNotRequestCodeEdits(t *testing.T) {
 					t.Fatalf("PrepareSourceIteration calls = %d, want 0", exec.prepareIterations)
 				}
 			})
+		}
+	})
+
+	t.Run("restored review carries rework findings across ordinary sibling error while halting publication", func(t *testing.T) {
+		t.Parallel()
+		t0 := time.Date(2026, 12, 18, 1, 0, 0, 0, time.UTC)
+		completeMsg := "done\n```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
+		var (
+			implMu         sync.Mutex
+			implPrompts    []string
+			auditCalls     atomic.Int64
+			validatorCalls atomic.Int64
+		)
+		auditEntered := make(chan struct{})
+		var auditOnce sync.Once
+		validatorDone := make(chan struct{})
+		var validatorOnce sync.Once
+		backend := &postImplActivityBackend{
+			onTurnCtx: func(turnCtx context.Context, req AgentTurnRequest, turn int, emit func(AgentUpdate) error) error {
+				if err := emit(AgentUpdate{Type: AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 7600 + turn, GroupID: 7600 + turn, StartedAt: t0}}); err != nil {
+					return err
+				}
+				if !req.ReadOnly {
+					implMu.Lock()
+					implPrompts = append(implPrompts, req.Prompt)
+					implMu.Unlock()
+					if err := emit(AgentUpdate{Type: AgentUpdateTurnStarted, ThreadID: "thread-fix", TurnID: "turn-fix", ProviderSessionID: "sess-fix"}); err != nil {
+						return err
+					}
+					if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: completeMsg}); err != nil {
+						return err
+					}
+					return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, ThreadID: "thread-fix", TurnID: "turn-fix", ProviderSessionID: "sess-fix", Status: "completed"})
+				}
+				if strings.Contains(req.Prompt, "independent security auditor") {
+					if auditCalls.Add(1) == 1 {
+						auditOnce.Do(func() { close(auditEntered) })
+						select {
+						case <-validatorDone:
+						case <-turnCtx.Done():
+						}
+						return errors.New("audit unavailable")
+					}
+					if err := emit(AgentUpdate{Type: AgentUpdateTurnStarted, ThreadID: "thread-aud", TurnID: "turn-aud", ProviderSessionID: "sess-aud"}); err != nil {
+						return err
+					}
+					if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: `{"verdict":"pass","summary":"No findings","findings":[]}`}); err != nil {
+						return err
+					}
+					return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, ThreadID: "thread-aud", TurnID: "turn-aud", ProviderSessionID: "sess-aud", Status: "completed"})
+				}
+				call := validatorCalls.Add(1)
+				if call == 1 {
+					select {
+					case <-auditEntered:
+					case <-turnCtx.Done():
+						return turnCtx.Err()
+					}
+					defer validatorOnce.Do(func() { close(validatorDone) })
+				}
+				if err := emit(AgentUpdate{Type: AgentUpdateTurnStarted, ThreadID: "thread-val", TurnID: "turn-val", ProviderSessionID: "sess-val"}); err != nil {
+					return err
+				}
+				delta := `{"verdict":"pass","summary":"fixed","confidence":0.95}`
+				if call == 1 {
+					delta = `{"verdict":"rework","summary":"Fix review finding","confidence":0.95}`
+				}
+				if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: delta}); err != nil {
+					return err
+				}
+				return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, ThreadID: "thread-val", TurnID: "turn-val", ProviderSessionID: "sess-val", Status: "completed"})
+			},
+		}
+		var events []string
+		var eventsBeforeEdit []string
+		var validatorBeforeEdit *gate.ValidatorResult
+		var exec *unifiedRepairExecution
+		exec = &unifiedRepairExecution{
+			projectGateRetryExecution: &projectGateRetryExecution{
+				gateOrderExecution: &gateOrderExecution{
+					postImplActivityExecution: &postImplActivityExecution{headSHA: headSHA},
+					events:                    &events,
+					recovery: tracker.NativeRecovery{
+						Issue: tracker.NativeIssue{NativeReference: tracker.NativeReference{ProjectID: "prj_1"}},
+						ChangeDetail: &tracker.ChangeDetail{
+							Versions: []tracker.ChangeVersion{
+								{ID: "ver_order", ChangeID: "chg_order", CreatedAt: t0},
+							},
+						},
+					},
+				},
+				onPrepare: func(call int) {
+					if call == 1 {
+						exec.eventsMu.Lock()
+						eventsBeforeEdit = append([]string(nil), events...)
+						validatorBeforeEdit = exec.validatorResult
+						exec.eventsMu.Unlock()
+					}
+				},
+			},
+		}
+		ws := &unifiedRepairWorkspace{
+			projectGateSequenceWorkspace: &projectGateSequenceWorkspace{
+				postImplActivityWorkspace: postImplActivityWorkspace{
+					completedExecutionWorkspace: completedExecutionWorkspace{
+						retainedExecutionWorkspace: retainedExecutionWorkspace{
+							fakeWorkspaceBackend: &fakeWorkspaceBackend{
+								info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "detent/issue-4"},
+								recoveryStates: []workspace.RecoveryState{
+									{HeadSHA: headSHA, WorkspaceFingerprint: "fp-4"},
+								},
+							},
+						},
+					},
+				},
+				results: []gate.CommandResult{{Command: "true", ExitCode: 0, HeadSHA: headSHA}},
+			},
+			headSHA: headSHA,
+		}
+		r, err := NewRunner(Dependencies{
+			ProcessSource: emptyProcessSource,
+			Now:           func() time.Time { return t0 },
+			Store:         &fakeSessionStore{sessionID: 1},
+			Workflow: config.Workflow{
+				Prompt: "Complete the issue",
+				Config: config.Config{Gate: gate.Config{
+					AutomatedReview: gate.AutomatedReviewOff,
+					Validator:       gate.ValidatorConfig{Enabled: true},
+					SecurityAudit:   gate.SecurityAuditConfig{Enabled: true},
+				}},
+			},
+			Workspace:    ws,
+			AgentBackend: backend,
+			Logger:       slog.New(slog.DiscardHandler),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, runErr := r.Run(t.Context(), RunRequest{
+			Execution:            exec,
+			Issue:                connector.Issue{ID: "native", Identifier: "owner/repo#4"},
+			Mode:                 RunModeImplement,
+			WorkAttemptID:        1,
+			Generation:           1,
+			DeferExecutionFinish: true,
+			NativeReviewContinuation: &NativeReviewContinuation{
+				Source:       tracker.NativeChangeReference{ChangeID: "chg_order", VersionID: "ver_order", HeadSHA: headSHA},
+				FinalMessage: completeMsg,
+			},
+		})
+		if runErr != nil {
+			t.Fatalf("Run() err = %v, want nil", runErr)
+		}
+		if len(eventsBeforeEdit) != 0 {
+			t.Fatalf("published events before corrective edit = %v, want none (publication must stay halted on sibling error)", eventsBeforeEdit)
+		}
+		if validatorBeforeEdit != nil {
+			t.Fatalf("validator published before corrective edit = %+v, want nil", validatorBeforeEdit)
+		}
+		implMu.Lock()
+		gotPrompts := append([]string(nil), implPrompts...)
+		implMu.Unlock()
+		if len(gotPrompts) != 1 {
+			t.Fatalf("implementation turns = %d, want 1", len(gotPrompts))
+		}
+		if exec.prepareIterations != 1 {
+			t.Fatalf("PrepareSourceIteration calls = %d, want 1", exec.prepareIterations)
+		}
+		if !strings.Contains(gotPrompts[0], "Fix review finding") {
+			t.Fatalf("corrective prompt missing %q:\n%s", "Fix review finding", gotPrompts[0])
 		}
 	})
 }

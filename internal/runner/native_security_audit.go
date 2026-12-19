@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
+	"sync"
 
 	"github.com/google/uuid"
 
@@ -61,11 +63,22 @@ func (execution SecurityAuditExecution) auditRun(snapshot securityaudit.Snapshot
 }
 
 func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approved bool, err error) {
-	approved, _, err = r.evaluateNativeSecurityAudit(ctx, ctx, req)
-	return approved, err
+	approved, _, _, publish, cleanup, err := r.evaluateNativeSecurityAudit(ctx, ctx, req, false)
+	if cleanup != nil {
+		defer cleanup()
+	}
+	if err != nil {
+		return false, err
+	}
+	if publish != nil {
+		if err := publish(ctx); err != nil {
+			return false, err
+		}
+	}
+	return approved, nil
 }
 
-func (r *Runner) evaluateNativeSecurityAudit(ctx, publishCtx context.Context, req RunRequest) (approved bool, version *tracker.ChangeVersion, err error) {
+func (r *Runner) evaluateNativeSecurityAudit(ctx, publishCtx context.Context, req RunRequest, deferPublish bool) (approved bool, version *tracker.ChangeVersion, auditReview *tracker.SecurityAuditReview, publish func(context.Context) error, cleanup func(), err error) {
 	defer func() {
 		if err != nil {
 			if isSiblingEvaluationCanceled(ctx, err) {
@@ -79,24 +92,24 @@ func (r *Runner) evaluateNativeSecurityAudit(ctx, publishCtx context.Context, re
 	workflow, runtime, _, _ := r.runtimeSnapshot()
 	cfg := gateSecurityAuditConfig(workflow.Config)
 	if !cfg.Enabled {
-		return true, nil, nil
+		return true, nil, nil, nil, nil, nil
 	}
 	execution, ok := req.Execution.(NativeSecurityAuditExecution)
 	if !ok {
-		return false, nil, errors.New("native security audit producer is unavailable")
+		return false, nil, nil, nil, nil, errors.New("native security audit producer is unavailable")
 	}
 	if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "security_audit", r.now()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
-		return false, nil, err
+		return false, nil, nil, nil, nil, err
 	} else if err != nil && r.logger != nil {
 		r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
 	}
 	input, err := execution.SecurityAuditVersion(ctx)
 	if err != nil || input.Version == nil {
-		return err == nil, nil, err
+		return err == nil, nil, nil, nil, nil, err
 	}
 	selection, _, backendConfig, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleSecurityAudit)
 	if routeErr != nil {
-		return false, nil, routeErr
+		return false, nil, nil, nil, nil, routeErr
 	}
 	expectedModel := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, RoleSecurityAudit, selection))
 	selectionIssue := req.Issue
@@ -105,44 +118,51 @@ func (r *Runner) evaluateNativeSecurityAudit(ctx, publishCtx context.Context, re
 		expectedModel = configured.Model
 	}
 	if input.Diff == nil || input.Version.BaseSHA != input.Diff.BaseSHA || input.Version.HeadSHA != input.Diff.HeadSHA || input.Version.Repository != input.Diff.Repository {
-		return false, nil, errors.New("security audit diff differs from the immutable version")
+		return false, nil, nil, nil, nil, errors.New("security audit diff differs from the immutable version")
 	}
 	binding, err := validationStepBinding(req.Execution, input, "security_audit")
 	if err != nil {
-		return false, nil, err
+		return false, nil, nil, nil, nil, err
 	}
 	previous, err := r.loadStep(ctx, req.Execution, binding)
 	if err != nil {
-		return false, nil, failedStep("security_audit", err)
+		return false, nil, nil, nil, nil, failedStep("security_audit", err)
+	}
+	publishAudit := func(review tracker.SecurityAuditReview, observeFinalizing bool) func(context.Context) error {
+		return func(pubCtx context.Context) error {
+			if observeFinalizing {
+				if err := r.observeFinalizingPhase(pubCtx, req); err != nil {
+					return fmt.Errorf("%w: security audit: %w", ErrValidatorInfrastructure, failedStep("security_audit", failedStep("security_audit_publication", err)))
+				}
+			}
+			if err := execution.RecordSecurityAudit(pubCtx, review); err != nil {
+				return fmt.Errorf("%w: security audit: %w", ErrValidatorInfrastructure, failedStep("security_audit", failedStep("security_audit_publication", err)))
+			}
+			return nil
+		}
 	}
 	requireObserved := agentselect.HasExplicitStageSelection(workflow.Config.EffectiveModelSelection(), RoleSecurityAudit)
 	if previous.Step != "" && previous.SecurityAudit != nil && agentselect.VerifyStageExecutionIdentity(RoleSecurityAudit, selection.BackendID, backendConfig.Kind, expectedModel, previous.SecurityAudit.Identity, requireObserved) == nil {
-		if err := r.observeFinalizingPhase(publishCtx, req); err != nil {
-			return false, nil, failedStep("security_audit_publication", err)
-		}
-		err := execution.RecordSecurityAudit(publishCtx, *previous.SecurityAudit)
-		return previous.SecurityAudit.Verdict == "pass", input.Version, failedStep("security_audit_publication", err)
+		copied := *previous.SecurityAudit
+		return previous.SecurityAudit.Verdict == "pass", input.Version, &copied, publishAudit(copied, true), nil, nil
 	}
 	filteredPatch := securityaudit.FilterAuditableDiff(input.Diff.Patch)
 	filteredDiff := *input.Diff
 	filteredDiff.Patch = filteredPatch
 	snapshot, err := connector.SecurityAuditSnapshot(string(req.Execution.Recovery().Issue.ProjectID), noChangeReviewIssue(req.Issue, input.NoChange), filteredDiff)
 	if err != nil {
-		return false, nil, err
+		return false, nil, nil, nil, nil, err
 	}
 	if input.Diff.Patch != "" && filteredPatch == "" {
 		review, err := r.autoPassSecurityAudit(ctx, req, snapshot, input.Version.ID, input.Diff.Digest, false)
 		if err != nil {
-			return false, nil, err
+			return false, nil, nil, nil, nil, err
 		}
 		binding.CompletedAt, binding.SecurityAudit = review.Run.CompletedAt, &review
 		if err := r.recordStep(publishCtx, req.Execution, binding); err != nil {
-			return false, nil, err
+			return false, nil, nil, nil, nil, err
 		}
-		if err := execution.RecordSecurityAudit(publishCtx, review); err != nil {
-			return false, nil, failedStep("security_audit_publication", err)
-		}
-		return true, input.Version, nil
+		return true, input.Version, &review, publishAudit(review, false), nil, nil
 	}
 
 	commands := make([]gate.CommandResult, 0, len(input.Commands)+1)
@@ -172,42 +192,100 @@ func (r *Runner) evaluateNativeSecurityAudit(ctx, publishCtx context.Context, re
 			}
 		}
 	}
-	_, err = r.Audit(ctx, SecurityAuditRequest{usageExecution: req.Execution, workAttemptID: req.WorkAttemptID, generation: req.Generation, Issue: req.Issue, Snapshot: snapshot, WorkspacePath: workspacePath, StartedAt: r.now(), SelectorContext: req.SelectorContext, OnUsageUpdate: req.OnUsageUpdate, evidence: publisher,
-		complete: func(_ context.Context, audit SecurityAuditExecution) error {
-			if err := agentselect.VerifyStageExecutionIdentity(RoleSecurityAudit, selection.BackendID, backendConfig.Kind, expectedModel, audit.RuntimeIdentity, requireObserved); err != nil {
-				return err
-			}
-			run := audit.auditRun(snapshot)
-			review := tracker.SecurityAuditReview{VersionID: input.Version.ID, Identity: audit.RuntimeIdentity, SessionID: audit.SessionID, DiffDigest: input.Diff.Digest, Run: run}
-			dispositions, err := r.nativeAuditDispositions(publishCtx, run.ID)
-			if err != nil {
-				return err
-			}
-			evaluation := securityaudit.Evaluate(run, dispositions, securityaudit.Key{ProjectID: snapshot.ProjectID, Repository: run.Repository, PRNumber: run.PRNumber, BaseSHA: input.Version.BaseSHA, HeadSHA: input.Version.HeadSHA}, securityaudit.ServiceIdentity(snapshot.ProjectID), cfg.BlockOn)
-			if !evaluation.Allowed && evaluation.Reason != securityaudit.ReasonUnresolvedFindings {
-				return fmt.Errorf("security audit evidence is incomplete: %s", evaluation.Diagnostic())
-			}
-			review.Verdict = "pass"
-			if !evaluation.Allowed {
-				review.Verdict = "rework"
-			}
-			binding.CompletedAt, binding.SecurityAudit = r.now(), &review
-			if err := r.observeFinalizingPhase(publishCtx, req); err != nil {
-				return err
-			}
-			if err := r.recordStep(publishCtx, req.Execution, binding); err != nil {
-				return err
-			}
+	var (
+		retainedWorkspace string
+		retainedExec      SecurityAuditExecution
+		removeOnce        sync.Once
+		keepForDiagnostic bool
+	)
+	auditReq := SecurityAuditRequest{
+		usageExecution:  req.Execution,
+		workAttemptID:   req.WorkAttemptID,
+		generation:      req.Generation,
+		Issue:           req.Issue,
+		Snapshot:        snapshot,
+		WorkspacePath:   workspacePath,
+		StartedAt:       r.now(),
+		SelectorContext: req.SelectorContext,
+		OnUsageUpdate:   req.OnUsageUpdate,
+		evidence:        publisher,
+	}
+	if deferPublish {
+		auditReq.retainWorkspaceOnSuccess = func(dir string) {
+			retainedWorkspace = dir
+		}
+	}
+	auditReq.complete = func(_ context.Context, audit SecurityAuditExecution) error {
+		if err := agentselect.VerifyStageExecutionIdentity(RoleSecurityAudit, selection.BackendID, backendConfig.Kind, expectedModel, audit.RuntimeIdentity, requireObserved); err != nil {
+			return err
+		}
+		run := audit.auditRun(snapshot)
+		review := tracker.SecurityAuditReview{VersionID: input.Version.ID, Identity: audit.RuntimeIdentity, SessionID: audit.SessionID, DiffDigest: input.Diff.Digest, Run: run}
+		dispositions, err := r.nativeAuditDispositions(publishCtx, run.ID)
+		if err != nil {
+			return err
+		}
+		evaluation := securityaudit.Evaluate(run, dispositions, securityaudit.Key{ProjectID: snapshot.ProjectID, Repository: run.Repository, PRNumber: run.PRNumber, BaseSHA: input.Version.BaseSHA, HeadSHA: input.Version.HeadSHA}, securityaudit.ServiceIdentity(snapshot.ProjectID), cfg.BlockOn)
+		if !evaluation.Allowed && evaluation.Reason != securityaudit.ReasonUnresolvedFindings {
+			return fmt.Errorf("security audit evidence is incomplete: %s", evaluation.Diagnostic())
+		}
+		review.Verdict = "pass"
+		if !evaluation.Allowed {
+			review.Verdict = "rework"
+		}
+		binding.CompletedAt, binding.SecurityAudit = r.now(), &review
+		if err := r.observeFinalizingPhase(publishCtx, req); err != nil {
+			return err
+		}
+		if err := r.recordStep(publishCtx, req.Execution, binding); err != nil {
+			return err
+		}
+		if !deferPublish {
 			if err := r.observeFinalizingPhase(publishCtx, req); err != nil {
 				return failedStep("security_audit_publication", err)
 			}
 			if err := execution.RecordSecurityAudit(publishCtx, review); err != nil {
 				return failedStep("security_audit_publication", err)
 			}
-			approved = evaluation.Allowed
+		}
+		approved = evaluation.Allowed
+		copied := review
+		auditReview = &copied
+		retainedExec = audit
+		return nil
+	}
+	_, err = r.Audit(ctx, auditReq)
+	if err == nil && deferPublish && auditReview != nil {
+		copied := *auditReview
+		cleanup = func() {
+			removeOnce.Do(func() {
+				if keepForDiagnostic || retainedWorkspace == "" {
+					return
+				}
+				_ = os.RemoveAll(retainedWorkspace)
+			})
+		}
+		publish = func(pubCtx context.Context) error {
+			defer cleanup()
+			var pubErr error
+			if phaseErr := r.observeFinalizingPhase(pubCtx, req); phaseErr != nil {
+				pubErr = failedStep("security_audit_publication", phaseErr)
+			} else if recErr := execution.RecordSecurityAudit(pubCtx, copied); recErr != nil {
+				pubErr = failedStep("security_audit_publication", recErr)
+			}
+			if pubErr != nil {
+				if retainedWorkspace != "" {
+					if diagErr := r.publishSecurityAuditDiagnostic(pubCtx, auditReq, retainedExec, retainedWorkspace, pubErr); diagErr != nil {
+						keepForDiagnostic = true
+						pubErr = errors.Join(pubErr, fmt.Errorf("security audit diagnostics retained at %s: %w", retainedWorkspace, diagErr))
+					}
+				}
+				return fmt.Errorf("%w: security audit: %w", ErrValidatorInfrastructure, failedStep("security_audit", pubErr))
+			}
 			return nil
-		}})
-	return approved, input.Version, err
+		}
+	}
+	return approved, input.Version, auditReview, publish, cleanup, err
 }
 
 func (r *Runner) auditNativeLanding(ctx context.Context, req RunRequest, target NativeLandingTarget, files workspace.FileDiffs) (review *tracker.SecurityAuditReview, err error) {

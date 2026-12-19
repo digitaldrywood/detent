@@ -462,7 +462,7 @@ func TestRunnerValidateRepairsMalformedResponseInSameSession(t *testing.T) {
 					},
 				}
 
-				approved, gotVersion, publish, evalErr := r.evaluateNativeValidator(t.Context(), runReq)
+				approved, gotVersion, _, publish, evalErr := r.evaluateNativeValidator(t.Context(), runReq)
 				if evalErr != nil {
 					t.Fatalf("evaluateNativeValidator() error = %v, want nil (is infra=%t)", evalErr, errors.Is(evalErr, ErrValidatorInfrastructure))
 				}
