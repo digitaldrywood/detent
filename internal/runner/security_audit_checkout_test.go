@@ -3,15 +3,18 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
@@ -194,6 +197,23 @@ func TestSecurityAuditReadOnlyCommitTreeTools(t *testing.T) {
 	if got.Workspace == repo || !got.ReadOnly || !got.IsolatedTools || got.ToolBudget == nil {
 		t.Fatalf("turn request Workspace=%q ReadOnly=%v IsolatedTools=%v ToolBudget=%v", got.Workspace, got.ReadOnly, got.IsolatedTools, got.ToolBudget)
 	}
+	if got.MaxDuration != 0 {
+		t.Fatalf("turn request MaxDuration = %v, want 0 (sole enclosing audit budget)", got.MaxDuration)
+	}
+	wrapped := got.ToolBudget.Handler(backend.tools[0], func(ctx context.Context, call AgentToolCall) (AgentToolResult, error) {
+		return AgentToolResult{Success: true, Content: strings.Repeat("a", 16*1024)}, nil
+	})
+	totalBytes := 0
+	for i := range 10 {
+		res, callErr := wrapped(t.Context(), AgentToolCall{Name: "read_repo_file"})
+		if callErr != nil || !res.Success {
+			t.Fatalf("investigation call %d failed: %+v, %v", i+1, res, callErr)
+		}
+		totalBytes += len(res.Content)
+	}
+	if totalBytes <= 64*1024 || got.ToolBudget.Exhausted() {
+		t.Fatalf("totalBytes=%d exhausted=%v, want >64KiB without exhaustion", totalBytes, got.ToolBudget.Exhausted())
+	}
 	if len(backend.tools[0]) != 2 || backend.tools[0][0].Name != "read_repo_file" || backend.tools[0][1].Name != "search_repo" {
 		t.Fatalf("tools = %+v", backend.tools[0])
 	}
@@ -209,4 +229,62 @@ func TestSecurityAuditReadOnlyCommitTreeTools(t *testing.T) {
 	if !noCheckoutReq.ReadOnly || !noCheckoutReq.IsolatedTools || noCheckoutReq.ToolBudget == nil {
 		t.Fatalf("without checkout request ReadOnly=%v IsolatedTools=%v ToolBudget=%v", noCheckoutReq.ReadOnly, noCheckoutReq.IsolatedTools, noCheckoutReq.ToolBudget)
 	}
+}
+
+func TestRunSecurityAuditGitHonorsParentBudgetAndCancellation(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.name", "Test"},
+		{"config", "user.email", "test@example.com"},
+	} {
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+
+	t.Run("parent cancellation stops active git read", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		started := filepath.Join(t.TempDir(), "started")
+		errCh := make(chan error, 1)
+		go func() {
+			_, _, _, err := runSecurityAuditGitWith(ctx, repo, 1024, func(gitCtx context.Context, _ string, _ ...string) *exec.Cmd {
+				return exec.CommandContext(gitCtx, "sh", "-c", "touch \"$1\" && exec sleep 60", "_", started)
+			}, "rev-parse", "HEAD")
+			errCh <- err
+		}()
+		testenv.WaitUntil(t, t.Context(), func() error {
+			_, err := os.Stat(started)
+			return err
+		})
+		cancel()
+		err := <-errCh
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("runSecurityAuditGitWith(active cancel) error = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("inherits enclosing audit deadline beyond ten seconds", func(t *testing.T) {
+		t.Parallel()
+		parentDeadline := time.Now().Add(20 * time.Minute)
+		ctx, cancel := context.WithDeadline(t.Context(), parentDeadline)
+		defer cancel()
+		var gotDeadline time.Time
+		var hasDeadline bool
+		out, code, truncated, err := runSecurityAuditGitWith(ctx, repo, 1024, func(gitCtx context.Context, name string, args ...string) *exec.Cmd {
+			gotDeadline, hasDeadline = gitCtx.Deadline()
+			return exec.CommandContext(gitCtx, name, args...)
+		}, "rev-parse", "--is-inside-work-tree")
+		if err != nil || code != 0 || truncated || strings.TrimSpace(string(out)) != "true" {
+			t.Fatalf("runSecurityAuditGitWith() = (%q, %d, %v, %v), want true/0/false/nil", string(out), code, truncated, err)
+		}
+		if !hasDeadline || !gotDeadline.Equal(parentDeadline) {
+			t.Fatalf("gitCtx deadline = (%v, %v), want exact parent deadline %v (no 10s cutoff)", gotDeadline, hasDeadline, parentDeadline)
+		}
+	})
 }

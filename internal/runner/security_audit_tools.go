@@ -11,18 +11,14 @@ import (
 	"os/exec"
 	"path"
 	"strings"
-	"time"
 )
 
 const (
-	securityAuditMaxToolCalls   = 8
-	securityAuditMaxToolBytes   = 64 * 1024
 	securityAuditMaxFileLines   = 400
 	securityAuditMaxFileBytes   = 32 * 1024
 	securityAuditMaxReadBuffer  = 512 * 1024
 	securityAuditMaxSearchLines = 50
 	securityAuditMaxSearchBytes = 16 * 1024
-	securityAuditGitToolTimeout = 10 * time.Second
 )
 
 func securityAuditRepoTools(repoPath, headSHA string) ([]AgentTool, AgentToolHandler) {
@@ -64,10 +60,14 @@ func cleanAuditRepoPath(raw string) (string, error) {
 }
 
 func runSecurityAuditGit(ctx context.Context, repoPath string, maxBytes int, args ...string) ([]byte, int, bool, error) {
-	gitCtx, cancel := context.WithTimeout(ctx, securityAuditGitToolTimeout)
+	return runSecurityAuditGitWith(ctx, repoPath, maxBytes, exec.CommandContext, args...)
+}
+
+func runSecurityAuditGitWith(ctx context.Context, repoPath string, maxBytes int, commandContext func(context.Context, string, ...string) *exec.Cmd, args ...string) ([]byte, int, bool, error) {
+	gitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(gitCtx, "git")
-	cmd.Args = append([]string{"git", "--no-replace-objects", "-C", repoPath}, args...)
+	fullArgs := append([]string{"--no-replace-objects", "-C", repoPath}, args...)
+	cmd := commandContext(gitCtx, "git", fullArgs...)
 	cmd.Env = append(os.Environ(), "GIT_NO_REPLACE_OBJECTS=1")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -84,6 +84,9 @@ func runSecurityAuditGit(ctx context.Context, repoPath string, maxBytes int, arg
 		cancel()
 	}
 	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		return nil, -1, false, ctx.Err()
+	}
 	if readErr != nil && !truncated {
 		return nil, -1, false, fmt.Errorf("git %s read: %w", args[0], readErr)
 	}
