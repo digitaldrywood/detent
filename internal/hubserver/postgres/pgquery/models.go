@@ -159,6 +159,12 @@ type ArchiveObjectOwner struct {
 	CreatedAt      time.Time
 }
 
+type ArchiveRetirementCandidate struct {
+	OrganizationID tracker.OrganizationID
+	ObjectKey      string
+	RecordedAt     time.Time
+}
+
 type ArchiveUsageCounter struct {
 	OrganizationID     tracker.OrganizationID
 	CompressedBytes    int64

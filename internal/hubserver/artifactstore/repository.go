@@ -19,6 +19,15 @@ type ArchiveObject struct {
 	CreatedAt      time.Time
 }
 
+const MaxArchiveBacklogPage = 1024
+
+type ArchiveRetirement struct {
+	Examined int
+	Retired  int
+	Bytes    int64
+	Complete bool
+}
+
 type ArchiveOwner struct {
 	OrganizationID tracker.OrganizationID
 	ArchiveID      string

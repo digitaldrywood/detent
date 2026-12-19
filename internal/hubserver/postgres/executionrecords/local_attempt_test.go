@@ -100,6 +100,13 @@ func TestLocalAttemptCorrelationOwnsFencedReceipt(t *testing.T) {
 					if got, _, err := write(event); err != nil || got.CheckpointPreservesSource == nil || *got.CheckpointPreservesSource || got.CheckpointObjectKey == nil || *got.CheckpointObjectKey != "example/clean-checkpoint" {
 						t.Fatalf("false checkpoint replacement: %+v err=%v", got, err)
 					}
+					var displaced string
+					if err := admin.QueryRowContext(t.Context(), `SELECT COALESCE(string_agg(object_key, ',' ORDER BY object_key),'') FROM archive_retirement_candidates WHERE organization_id=$1`, org).Scan(&displaced); err != nil {
+						t.Fatal(err)
+					}
+					if want := "example/source-checkpoint,example/start"; item == 1 && displaced != want {
+						t.Fatalf("displaced attempt objects=%q, want %q", displaced, want)
+					}
 					replayFact := event
 					replayFact.CheckpointPreservesSource = new(true)
 					if got, replay, err := write(replayFact); err != nil || !replay || got.CheckpointPreservesSource == nil || *got.CheckpointPreservesSource {

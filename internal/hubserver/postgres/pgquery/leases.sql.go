@@ -2330,6 +2330,44 @@ func (q *Queries) PageIssueCheckpointAttempts(ctx context.Context, arg PageIssue
 	return items, nil
 }
 
+const queueDisplacedAttemptObjects = `-- name: QueueDisplacedAttemptObjects :exec
+INSERT INTO archive_retirement_candidates (organization_id,object_key,recorded_at)
+SELECT DISTINCT a.organization_id,k.object_key,$1::timestamptz
+FROM native_attempts a
+CROSS JOIN LATERAL (VALUES
+ (a.payload_object_key,$2::text),
+ (a.checkpoint_object_key,$3::text),
+ (a.artifacts_object_key,$4::text)
+) AS k(object_key,replacement)
+WHERE a.organization_id=$5 AND a.id=$6 AND a.sequence=$7::bigint-1
+AND k.object_key IS NOT NULL AND k.replacement IS NOT NULL AND k.object_key<>k.replacement
+AND k.object_key NOT IN ($2::text,COALESCE($3::text,''),COALESCE($4::text,''))
+ON CONFLICT (organization_id,object_key) DO UPDATE SET recorded_at=EXCLUDED.recorded_at
+`
+
+type QueueDisplacedAttemptObjectsParams struct {
+	Now                 time.Time
+	PayloadObjectKey    string
+	CheckpointObjectKey *string
+	ArtifactsObjectKey  *string
+	OrganizationID      tracker.OrganizationID
+	ID                  string
+	NextSequence        int64
+}
+
+func (q *Queries) QueueDisplacedAttemptObjects(ctx context.Context, arg QueueDisplacedAttemptObjectsParams) error {
+	_, err := q.db.Exec(ctx, queueDisplacedAttemptObjects,
+		arg.Now,
+		arg.PayloadObjectKey,
+		arg.CheckpointObjectKey,
+		arg.ArtifactsObjectKey,
+		arg.OrganizationID,
+		arg.ID,
+		arg.NextSequence,
+	)
+	return err
+}
+
 const recordProgressVerdict = `-- name: RecordProgressVerdict :execrows
 UPDATE native_attempts SET
     verdict_evidence_revision = $1,

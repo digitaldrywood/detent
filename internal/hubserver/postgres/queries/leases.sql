@@ -150,6 +150,20 @@ CASE WHEN sqlc.arg(failure_recorded)::boolean THEN 1 END,sqlc.narg(failure_examp
 CASE WHEN sqlc.narg(identity_execution_role)::text IS NOT NULL THEN 1 END,sqlc.narg(identity_execution_role)::text,sqlc.narg(identity_execution_backend)::text,sqlc.narg(identity_execution_model)::text,sqlc.narg(identity_execution_reasoning_effort)::text,sqlc.narg(identity_selection_effort_clamped_from)::text,sqlc.narg(identity_selection_policy)::text,sqlc.narg(identity_selection_policy_source)::text,sqlc.narg(identity_selection_reason)::text,sqlc.narg(identity_selection_level)::text,sqlc.narg(identity_selection_requested_model)::text,sqlc.narg(identity_selection_model_source)::text,sqlc.narg(identity_selection_effort_source)::text,sqlc.narg(identity_selection_fallback_reason)::text,sqlc.narg(identity_selection_backend_source)::text,sqlc.narg(identity_selection_route_source)::text,sqlc.narg(identity_backend_id)::text,sqlc.narg(identity_backend_kind)::text,sqlc.narg(identity_route)::text,sqlc.narg(identity_role)::text,sqlc.narg(identity_provider)::text,sqlc.narg(identity_provider_provenance)::text,sqlc.narg(identity_requested_model)::text,sqlc.narg(identity_requested_model_provenance)::text,sqlc.narg(identity_resolved_model)::text,sqlc.narg(identity_resolved_model_provenance)::text,sqlc.narg(identity_reasoning_effort)::text,sqlc.narg(identity_reasoning_effort_provenance)::text,sqlc.narg(identity_service_tier)::text,sqlc.narg(identity_service_tier_provenance)::text,sqlc.narg(identity_observed_at)::timestamptz,sqlc.narg(worker_pid)::integer,sqlc.narg(worker_pgid)::integer,sqlc.narg(worker_started_at)::timestamptz,sqlc.narg(worker_start_key)::text,
 CASE WHEN sqlc.narg(worker_pid)::integer IS NOT NULL THEN (SELECT a.runner_id FROM runner_lease_assignments a WHERE a.organization_id=$1 AND a.lease_id=$4) END) RETURNING *;
 
+-- name: QueueDisplacedAttemptObjects :exec
+INSERT INTO archive_retirement_candidates (organization_id,object_key,recorded_at)
+SELECT DISTINCT a.organization_id,k.object_key,sqlc.arg(now)::timestamptz
+FROM native_attempts a
+CROSS JOIN LATERAL (VALUES
+ (a.payload_object_key,sqlc.arg(payload_object_key)::text),
+ (a.checkpoint_object_key,sqlc.narg(checkpoint_object_key)::text),
+ (a.artifacts_object_key,sqlc.narg(artifacts_object_key)::text)
+) AS k(object_key,replacement)
+WHERE a.organization_id=sqlc.arg(organization_id) AND a.id=sqlc.arg(id) AND a.sequence=sqlc.arg(next_sequence)::bigint-1
+AND k.object_key IS NOT NULL AND k.replacement IS NOT NULL AND k.object_key<>k.replacement
+AND k.object_key NOT IN (sqlc.arg(payload_object_key)::text,COALESCE(sqlc.narg(checkpoint_object_key)::text,''),COALESCE(sqlc.narg(artifacts_object_key)::text,''))
+ON CONFLICT (organization_id,object_key) DO UPDATE SET recorded_at=EXCLUDED.recorded_at;
+
 -- name: AdvanceLeaseAttempt :one
 UPDATE native_attempts SET sequence=sqlc.arg(next_sequence),
 local_attempt_id=CASE WHEN local_attempt_id_recorded THEN COALESCE(local_attempt_id,NULLIF(sqlc.arg(local_attempt_id)::bigint,0)) ELSE local_attempt_id END,
