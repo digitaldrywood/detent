@@ -3,6 +3,8 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"runtime"
 	"testing"
 	"time"
@@ -658,5 +660,255 @@ func TestQueuedDispatchSharedPressureRecovery(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestQueuedDispatchEqualRankFairShare(t *testing.T) {
+	type queuedProject struct {
+		project  ProjectCandidate
+		priority int
+		age      time.Duration
+		count    int
+	}
+	for _, tt := range []struct {
+		name     string
+		capacity int
+		preheld  []ProjectCandidate
+		queued   []queuedProject
+		want     map[string]int
+	}{
+		{
+			name:     "higher rank takes all slots before lower rank",
+			capacity: 3,
+			queued: []queuedProject{
+				{project: ProjectCandidate{ID: "alpha", Rank: 1}, priority: 3, count: 3},
+				{project: ProjectCandidate{ID: "beta", Rank: 2}, priority: 1, count: 2},
+				{project: ProjectCandidate{ID: "gamma", Rank: 2}, priority: 1, count: 2},
+			},
+			want: map[string]int{"alpha": 3},
+		},
+		{
+			name:     "two equal-rank projects split 2 slots evenly",
+			capacity: 2,
+			queued: []queuedProject{
+				{project: ProjectCandidate{ID: "alpha", Rank: 2}, priority: 1, age: -time.Hour, count: 2},
+				{project: ProjectCandidate{ID: "beta", Rank: 2}, priority: 3, age: time.Hour, count: 2},
+			},
+			want: map[string]int{"alpha": 1, "beta": 1},
+		},
+		{
+			name:     "two equal-rank projects split 3 slots 2 and 1",
+			capacity: 3,
+			queued: []queuedProject{
+				{project: ProjectCandidate{ID: "alpha", Rank: 2}, priority: 1, age: -time.Hour, count: 3},
+				{project: ProjectCandidate{ID: "beta", Rank: 2}, priority: 3, age: time.Hour, count: 3},
+			},
+			want: map[string]int{"alpha": 2, "beta": 1},
+		},
+		{
+			name:     "two equal-rank projects split 4 slots evenly",
+			capacity: 4,
+			queued: []queuedProject{
+				{project: ProjectCandidate{ID: "alpha", Rank: 2}, priority: 1, count: 4},
+				{project: ProjectCandidate{ID: "beta", Rank: 2}, priority: 3, count: 4},
+			},
+			want: map[string]int{"alpha": 2, "beta": 2},
+		},
+		{
+			name:     "pre-existing active slot favors idle equal-rank peer",
+			capacity: 2,
+			preheld:  []ProjectCandidate{{ID: "alpha", Rank: 2}},
+			queued: []queuedProject{
+				{project: ProjectCandidate{ID: "alpha", Rank: 2}, priority: 1, age: -time.Hour, count: 1},
+				{project: ProjectCandidate{ID: "beta", Rank: 2}, priority: 4, age: time.Hour, count: 1},
+			},
+			want: map[string]int{"beta": 1},
+		},
+		{
+			name:     "rank 1 fills first then equal rank 2 projects split remainder",
+			capacity: 4,
+			queued: []queuedProject{
+				{project: ProjectCandidate{ID: "alpha", Rank: 1}, priority: 4, count: 2},
+				{project: ProjectCandidate{ID: "beta", Rank: 2}, priority: 1, count: 2},
+				{project: ProjectCandidate{ID: "gamma", Rank: 2}, priority: 3, count: 2},
+			},
+			want: map[string]int{"alpha": 2, "beta": 1, "gamma": 1},
+		},
+		{
+			name:     "three equal-rank projects split 6 slots evenly",
+			capacity: 6,
+			queued: []queuedProject{
+				{project: ProjectCandidate{ID: "alpha", Rank: 1}, priority: 1, count: 3},
+				{project: ProjectCandidate{ID: "beta", Rank: 1}, priority: 2, count: 3},
+				{project: ProjectCandidate{ID: "gamma", Rank: 1}, priority: 3, count: 3},
+			},
+			want: map[string]int{"alpha": 2, "beta": 2, "gamma": 2},
+		},
+	} {
+		for _, useRegistry := range []bool{false, true} {
+			mode := "gate"
+			if useRegistry {
+				mode = "registry"
+			}
+			t.Run(tt.name+"/"+mode, func(t *testing.T) {
+				global := NewGlobalDispatchGate(NewStrictPriority(Config{Capacity: tt.capacity}))
+				var gate ProjectDispatchGate = global
+				pause := global.PauseDispatch
+				used := func() int { return global.PoolSnapshot().Used }
+				if useRegistry {
+					r, err := NewPoolRegistry([]PoolConfig{{Name: DefaultPoolName, Scheduler: Config{Kind: "strict", Capacity: tt.capacity}}}, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					gate = r
+					pause = r.PauseDispatch
+					used = func() int { return r.PoolSnapshotFor("").Used }
+				}
+				now := time.Unix(100000, 0)
+				held := make([]Slot, 0, len(tt.preheld))
+				for _, project := range tt.preheld {
+					slot, ok, err := gate.TryAcquire(t.Context(), project, SlotRequest{State: "Todo"}, now)
+					if err != nil || !ok {
+						t.Fatalf("preheld grant for %s = %t, %v", project.ID, ok, err)
+					}
+					held = append(held, slot)
+				}
+				resume := pause()
+				type pendingResult struct {
+					projectID string
+					result    <-chan DispatchResult
+					cancel    func()
+				}
+				var submitted []pendingResult
+				for _, item := range tt.queued {
+					for i := range item.count {
+						req := SlotRequest{
+							State:     "Todo",
+							Priority:  item.priority,
+							CreatedAt: now.Add(item.age).Add(time.Duration(i) * time.Second),
+							IssueID:   fmt.Sprintf("%s-%d", item.project.ID, i),
+						}
+						result, cancel, decision := gate.(QueuedProjectDispatchGate).Submit(t.Context(), item.project, req, now, nil)
+						if decision.Reason != DispatchGateReasonPaused {
+							t.Fatalf("paused submit decision = %+v", decision)
+						}
+						submitted = append(submitted, pendingResult{
+							projectID: item.project.ID,
+							result:    result,
+							cancel:    cancel,
+						})
+					}
+				}
+				resume()
+				got := map[string]int{}
+				var grantedSlots []Slot
+				for _, item := range submitted {
+					item.cancel()
+					select {
+					case grant := <-item.result:
+						if grant.Err != nil || grant.Slot == (Slot{}) {
+							t.Fatalf("grant for %s = %+v", item.projectID, grant)
+						}
+						got[item.projectID]++
+						grantedSlots = append(grantedSlots, grant.Slot)
+					default:
+					}
+				}
+				if !maps.Equal(got, tt.want) {
+					t.Fatalf("grants = %v, want %v", got, tt.want)
+				}
+				for _, slot := range grantedSlots {
+					if err := gate.Release(slot); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, slot := range held {
+					if err := gate.Release(slot); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if gotUsed := used(); gotUsed != 0 {
+					t.Fatalf("used after release = %d", gotUsed)
+				}
+			})
+		}
+	}
+}
+
+func TestQueuedDispatchEqualRankFairShareCountsDrainingPoolSlots(t *testing.T) {
+	r, err := NewPoolRegistry([]PoolConfig{
+		{Name: DefaultPoolName, Scheduler: Config{Kind: "strict", Capacity: 1}},
+		{Name: "old", Scheduler: Config{Kind: "strict", Capacity: 1}},
+	}, []ProjectCandidate{
+		{ID: "alpha", Rank: 1, Pool: "old"},
+		{ID: "beta", Rank: 1, Pool: DefaultPoolName},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100000, 0)
+	held, ok, err := r.TryAcquire(t.Context(), ProjectCandidate{ID: "alpha", Rank: 1, Pool: "old"}, SlotRequest{State: "Todo", PressureCapacity: 2}, now)
+	if err != nil || !ok {
+		t.Fatalf("initial alpha grant = %t, %v", ok, err)
+	}
+	if err := r.Reconfigure([]PoolConfig{
+		{Name: DefaultPoolName, Scheduler: Config{Kind: "strict", Capacity: 1}},
+	}, []ProjectCandidate{
+		{ID: "alpha", Rank: 1, Pool: DefaultPoolName},
+		{ID: "beta", Rank: 1, Pool: DefaultPoolName},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resume := r.PauseDispatch()
+	alphaRes, alphaCancel, alphaDecision := r.Submit(t.Context(), ProjectCandidate{ID: "alpha", Rank: 1, Pool: DefaultPoolName}, SlotRequest{
+		State:            "Todo",
+		Priority:         1,
+		CreatedAt:        now.Add(-time.Hour),
+		IssueID:          "alpha-2",
+		PressureCapacity: 2,
+	}, now, nil)
+	if alphaDecision.Reason != DispatchGateReasonPaused {
+		t.Fatalf("alpha paused decision = %+v", alphaDecision)
+	}
+	betaRes, betaCancel, betaDecision := r.Submit(t.Context(), ProjectCandidate{ID: "beta", Rank: 1, Pool: DefaultPoolName}, SlotRequest{
+		State:            "Todo",
+		Priority:         3,
+		CreatedAt:        now.Add(time.Hour),
+		IssueID:          "beta-1",
+		PressureCapacity: 2,
+	}, now, nil)
+	if betaDecision.Reason != DispatchGateReasonPaused {
+		t.Fatalf("beta paused decision = %+v", betaDecision)
+	}
+	resume()
+	alphaCancel()
+	betaCancel()
+
+	var betaSlot Slot
+	select {
+	case grant := <-betaRes:
+		if grant.Err != nil || grant.Slot == (Slot{}) {
+			t.Fatalf("beta grant = %+v", grant)
+		}
+		betaSlot = grant.Slot
+	default:
+		t.Fatal("expected beta to receive the default pool slot while alpha holds a draining slot")
+	}
+	select {
+	case grant := <-alphaRes:
+		t.Fatalf("alpha unexpectedly received a second slot: %+v", grant)
+	default:
+	}
+
+	if err := r.Release(betaSlot); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Release(held); err != nil {
+		t.Fatal(err)
+	}
+	for _, snap := range r.PoolSnapshots() {
+		if snap.Used != 0 {
+			t.Fatalf("pool %q still has used=%d after release", snap.Name, snap.Used)
+		}
 	}
 }
