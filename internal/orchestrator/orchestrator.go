@@ -1689,7 +1689,9 @@ func (o *Orchestrator) abandonExecutionClaimWithReason(ctx context.Context, issu
 	if hasExec && active != nil && active != execution {
 		return nil
 	}
-	if releaser, ok := execution.(interface{ ReleaseStaleClaim(context.Context, string) error }); ok {
+	if releaser, ok := execution.(interface {
+		ReleaseStaleClaim(context.Context, string) error
+	}); ok {
 		err := releaser.ReleaseStaleClaim(ctx, firstNonBlank(reason, "orchestrator_release"))
 		if claimReleaseSettled(err) {
 			o.heartbeats.remove(issueID)
@@ -1791,7 +1793,9 @@ func (o *Orchestrator) retryPendingClaimReleases(ctx context.Context, state *Sta
 				delete(state.pendingClaimReleases, issueID)
 				continue
 			}
-			reaper, ok := pending.Execution.(interface{ RetireProvider(context.Context) (bool, error) })
+			reaper, ok := pending.Execution.(interface {
+				RetireProvider(context.Context) (bool, error)
+			})
 			if !ok {
 				continue
 			}
@@ -1868,7 +1872,9 @@ func (o *Orchestrator) releaseShutdownClaims(ctx context.Context, state *State) 
 				reason = pending.Reason
 				execution = pending.Execution
 				if pending.Unretired {
-					reaper, ok := execution.(interface{ RetireProvider(context.Context) (bool, error) })
+					reaper, ok := execution.(interface {
+						RetireProvider(context.Context) (bool, error)
+					})
 					if !ok {
 						continue
 					}
