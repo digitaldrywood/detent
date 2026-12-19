@@ -1554,7 +1554,7 @@ func (r *Runner) verifyAgentResume(ctx context.Context, cfg config.Config, backe
 	if err == nil {
 		return nil
 	}
-	return classifyAgentCapacityError(backend, selection, backendConfig, agentidentity.Identity{}, err, nil, r.now())
+	return r.classifyCapacityError(backend, selection, backendConfig, agentidentity.Identity{}, err, nil, r.now())
 }
 
 func resumeVerifyFatalError(err error) bool {
@@ -3032,7 +3032,7 @@ func (s *runnerRun) selectBackendAndIdentity(ctx context.Context) error {
 		}
 	}
 	if resolvedOverride.Err != nil {
-		return classifyAgentCapacityError(s.backend, s.selection, s.backendConfig, agentidentity.Identity{}, resolvedOverride.Err, nil, s.runStartedAt)
+		return s.r.classifyCapacityError(s.backend, s.selection, s.backendConfig, agentidentity.Identity{}, resolvedOverride.Err, nil, s.runStartedAt)
 	}
 	s.planWorkflow = s.workflow
 	s.sessionModel = agentselect.EffectiveModel("", selectedModel, agentselect.DefaultModelForSelection(s.agentRuntime.router, s.role, s.selection))
@@ -3920,7 +3920,7 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 				execution = mergeAgentTurnExecutions(*s.priorSource, execution)
 			}
 		}
-		execution.err = classifyAgentCapacityError(s.backend, s.selection, s.backendConfig, execution.result.RuntimeIdentity, execution.err, execution.result.RateLimits, s.runStartedAt)
+		execution.err = s.r.classifyCapacityError(s.backend, s.selection, s.backendConfig, execution.result.RuntimeIdentity, execution.err, execution.result.RateLimits, s.runStartedAt)
 		shouldContinue, doneResult, doneErr, done := s.handleRoundDeadline(ctx, sessionCtx, &execution)
 		if done {
 			return doneResult, doneErr
@@ -4118,7 +4118,7 @@ func (s *runnerRun) retryAfterResumeFailure(ctx context.Context, sessionCtx cont
 	execution.result.Compute = compute.Add(resumeCompute, execution.result.Compute)
 	execution.result.TurnStartRefused = resumeRefused && execution.result.TurnStartRefused
 	s.r.rememberPrompt(s.promptKey, s.prompt, *execution)
-	execution.err = classifyAgentCapacityError(s.backend, s.selection, s.backendConfig, execution.result.RuntimeIdentity, execution.err, execution.result.RateLimits, s.runStartedAt)
+	execution.err = s.r.classifyCapacityError(s.backend, s.selection, s.backendConfig, execution.result.RuntimeIdentity, execution.err, execution.result.RateLimits, s.runStartedAt)
 }
 
 func (s *runnerRun) finalizeTurnExecution(ctx context.Context, cancelSession context.CancelFunc, execution agentTurnExecution, turns int64) (RunResult, *workspace.DeliverableState, error) {
@@ -5274,7 +5274,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	defer cancelPreflight()
 	resolvedSelection := agentselect.Resolve(preflightCtx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: agentselect.SelectionRequest{Issue: req.Issue}, Process: processRequest, BaseModel: baseModel, Role: role, Config: workflow.Config, BackendConfig: backendConfig, Backend: backend})
 	if err := r.agentPreflightError(resolvedSelection.Err, cleanupPreflight()); err != nil {
-		return gate.ValidatorResult{}, classifyAgentCapacityError(backend, selection, backendConfig, agentidentity.Identity{}, err, nil, r.now())
+		return gate.ValidatorResult{}, r.classifyCapacityError(backend, selection, backendConfig, agentidentity.Identity{}, err, nil, r.now())
 	}
 	selectedModel = resolvedSelection.Model
 	sessionModel := agentselect.EffectiveModel("", selectedModel, agentselect.DefaultModelForSelection(agentRuntime.router, role, selection))
@@ -5517,7 +5517,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		turnErr = errors.Join(turnErr, fmt.Errorf("%w: %w", ErrWorkerProcessReap, workerReapErr))
 	}
 	turnErr = errors.Join(turnErr, scratchCleanupErr, releaseCache())
-	turnErr = classifyAgentCapacityError(backend, selection, backendConfig, runResult.RuntimeIdentity, turnErr, runResult.RateLimits, runStartedAt)
+	turnErr = r.classifyCapacityError(backend, selection, backendConfig, runResult.RuntimeIdentity, turnErr, runResult.RateLimits, runStartedAt)
 	checkFinishedAttrs := []any{
 		"workspace_path", info.Path,
 		"detent_session_id", sessionID,

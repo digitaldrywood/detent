@@ -29,7 +29,8 @@ func TestClassifyAgentCapacityErrorSkipsLocalProviders(t *testing.T) {
 		{name: "hosted provider outage", provider: "openai", want: true, errorType: backendcapacity.ErrorTypeProviderOutage},
 		{name: "local ollama provider", provider: "local_ollama", errorType: backendcapacity.ErrorTypeProviderOutage},
 		{name: "local ollama startup timeout", provider: "local_ollama", want: true, errorType: backendcapacity.ErrorTypeTransientOverload, kind: backendcapacity.StartupTimeoutKind},
-		{name: "quota response is not a capacity constraint", provider: "openai", errorType: backendcapacity.ErrorTypeUsageLimit},
+		{name: "hosted usage limit turn failure is classified", provider: "openai", want: true, errorType: backendcapacity.ErrorTypeUsageLimit},
+		{name: "local ollama usage limit is not hosted", provider: "local_ollama", errorType: backendcapacity.ErrorTypeUsageLimit},
 	}
 
 	for _, tt := range tests {
@@ -114,6 +115,7 @@ func TestClassifyAgentCapacityErrorIgnoresProviderUsage(t *testing.T) {
 type capacityClassifierBackend struct {
 	errorType backendcapacity.ErrorType
 	kind      string
+	resetAt   *time.Time
 }
 
 func (capacityClassifierBackend) RunTurn(context.Context, AgentTurnRequest, AgentUpdateHandler) (AgentTurnResult, error) {
@@ -121,7 +123,7 @@ func (capacityClassifierBackend) RunTurn(context.Context, AgentTurnRequest, Agen
 }
 
 func (b capacityClassifierBackend) ClassifyCapacityError(error, *telemetry.RateLimits, time.Time) (backendcapacity.Details, bool) {
-	return backendcapacity.Details{Type: b.errorType, Kind: b.kind}, true
+	return backendcapacity.Details{Type: b.errorType, Kind: b.kind, ResetAt: b.resetAt}, true
 }
 
 type capacityStatusBackend struct {
@@ -302,5 +304,43 @@ func TestRunnerReadBackendCapacityReturnsInapplicableForUnrelatedScope(t *testin
 				t.Fatalf("observation.Status.Available = %t, want %t", obs.Status.Available, tt.wantAvailable)
 			}
 		})
+	}
+}
+
+func TestRunnerClassifyCapacityErrorRecordsAccountAndProviderUsage(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 18, 21, 0, 0, 0, time.UTC)
+	resetAt := now.Add(28 * time.Hour)
+	backendCfg := config.AgentBackend{ID: "antigravity", Kind: config.AgentBackendAntigravity, Provider: "antigravity"}
+	usage := &ProviderUsage{}
+	usage.ObserveAccountStateForIdentity(backendCfg.ID, config.ProviderIdentity(backendCfg), "", "acct-a@example.com", "signed_in")
+
+	r := &Runner{providerUsage: usage}
+	classified := r.classifyCapacityError(
+		capacityClassifierBackend{errorType: backendcapacity.ErrorTypeUsageLimit, kind: "individualquotareached", resetAt: &resetAt},
+		agentselect.RouteSelection{BackendID: backendCfg.ID},
+		backendCfg,
+		agentidentity.Identity{},
+		errors.New("RESOURCE_EXHAUSTED (code 429)"),
+		nil,
+		now,
+	)
+	capacityErr, ok := backendcapacity.As(classified)
+	if !ok {
+		t.Fatalf("classifyCapacityError() = %v, want *backendcapacity.Error", classified)
+	}
+	if capacityErr.Scope.Account != "acct-a@example.com" {
+		t.Fatalf("Scope.Account = %q, want acct-a@example.com", capacityErr.Scope.Account)
+	}
+	snap := usage.SnapshotForIdentity(backendCfg.ID, config.ProviderIdentity(backendCfg))
+	if snap.Availability != "exhausted" || !snap.ResetAt.Equal(resetAt) {
+		t.Fatalf("ProviderUsage snapshot = (availability=%q, resetAt=%s), want (exhausted, %s)", snap.Availability, snap.ResetAt, resetAt)
+	}
+
+	usage.ObserveAccountStateForIdentity(backendCfg.ID, config.ProviderIdentity(backendCfg), "", "acct-b@example.com", "signed_in")
+	afterSwitch := usage.SnapshotForIdentity(backendCfg.ID, config.ProviderIdentity(backendCfg))
+	if afterSwitch.Availability != "" || !afterSwitch.ResetAt.IsZero() || afterSwitch.AccountLabel != "acct-b@example.com" {
+		t.Fatalf("ProviderUsage after account switch = %#v, want cleared availability for acct-b@example.com", afterSwitch)
 	}
 }

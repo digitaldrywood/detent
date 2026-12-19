@@ -73,7 +73,7 @@ func (s *runnerRun) runTriage(ctx context.Context) (result RunResult, err error)
 	defer cancelPreflight()
 	resolved := agentselect.Resolve(preflightCtx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: req.selectionRequest(), Process: process, BaseModel: model, Role: role, Config: workflow.Config, BackendConfig: backendConfig, Backend: backend, CacheAttempt: true})
 	if err := r.agentPreflightError(resolved.Err, cleanup()); err != nil {
-		return result, classifyAgentCapacityError(backend, selection, backendConfig, agentidentity.Identity{}, err, nil, startedAt)
+		return result, r.classifyCapacityError(backend, selection, backendConfig, agentidentity.Identity{}, err, nil, startedAt)
 	}
 	model = agentselect.EffectiveModel("", resolved.Model, agentselect.DefaultModelForSelection(s.agentRuntime.router, role, selection))
 	provider, tier, effort := agentselect.AgentTurnIdentityOptions(backendConfig)
@@ -158,7 +158,7 @@ func (s *runnerRun) runTriage(ctx context.Context) (result RunResult, err error)
 	reapErr := r.reapSessionWorkerProcess(ctx, sessionID, req.Issue, workerProcessReapReason(ctx, turnErr))
 	removeWorkspace = reapErr == nil
 	turnErr = errors.Join(turnErr, reapErr, cleanupWorkerScratchAfterProcessReap(cleanupScratch, reapErr), releaseCache())
-	turnErr = classifyAgentCapacityError(backend, selection, backendConfig, result.RuntimeIdentity, turnErr, result.RateLimits, startedAt)
+	turnErr = r.classifyCapacityError(backend, selection, backendConfig, result.RuntimeIdentity, turnErr, result.RateLimits, startedAt)
 	result.TurnCount = turnCount
 	result.Output = output.String()
 	if turnErr != nil {

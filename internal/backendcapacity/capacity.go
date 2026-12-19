@@ -40,6 +40,7 @@ type Scope struct {
 	BackendID   string
 	BackendKind string
 	Provider    string
+	Account     string
 }
 
 func (s Scope) Normalize() Scope {
@@ -47,11 +48,15 @@ func (s Scope) Normalize() Scope {
 		BackendID:   strings.TrimSpace(s.BackendID),
 		BackendKind: strings.TrimSpace(s.BackendKind),
 		Provider:    strings.TrimSpace(s.Provider),
+		Account:     strings.TrimSpace(s.Account),
 	}
 }
 
 func (s Scope) Key() string {
 	s = s.Normalize()
+	if s.Account != "" {
+		return strings.ToLower(s.BackendID + "\x00" + s.BackendKind + "\x00" + s.Provider + "\x00" + s.Account)
+	}
 	return strings.ToLower(s.BackendID + "\x00" + s.BackendKind + "\x00" + s.Provider)
 }
 
@@ -61,7 +66,10 @@ func (s Scope) Matches(other Scope) bool {
 	if !strings.EqualFold(s.BackendID, other.BackendID) || !strings.EqualFold(s.BackendKind, other.BackendKind) {
 		return false
 	}
-	return s.Provider == "" || other.Provider == "" || strings.EqualFold(s.Provider, other.Provider)
+	if s.Provider != "" && other.Provider != "" && !strings.EqualFold(s.Provider, other.Provider) {
+		return false
+	}
+	return s.Account == "" || other.Account == "" || strings.EqualFold(s.Account, other.Account)
 }
 
 func (s Scope) Hosted() bool {

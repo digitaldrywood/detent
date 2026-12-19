@@ -86,7 +86,7 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 	base := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, RolePlan, selection))
 	selected := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: req.selectionRequest(), Process: process, BaseModel: base, Role: RolePlan, Config: workflow.Config, BackendConfig: provider, Backend: backend})
 	if err := r.agentPreflightError(selected.Err, cleanup()); err != nil {
-		return nil, RunResult{}, classifyAgentCapacityError(backend, selection, provider, agentidentity.Identity{}, err, nil, r.now())
+		return nil, RunResult{}, r.classifyCapacityError(backend, selection, provider, agentidentity.Identity{}, err, nil, r.now())
 	}
 	modelProvider, tier, effort := agentselect.AgentTurnIdentityOptions(provider)
 	if selected.Effort != "" {
