@@ -60,8 +60,18 @@ func failedStep(step string, err error) error {
 }
 
 func stepBinding(execution Execution, step string, source tracker.NativeCheckpoint, change tracker.NativeChangeReference) tracker.NativeStepReceipt {
-	recovery := execution.Recovery()
-	return tracker.NativeStepReceipt{Step: step, Source: source, Change: change, PolicyID: recovery.Lease.PolicyID, ReviewState: tracker.NativeStepReviewState(recovery), ReviewEpoch: tracker.NativeStepReviewEpoch(recovery)}
+	return stepBindingForRecovery(execution.Recovery(), step, source, change)
+}
+
+func stepBindingForRecovery(recovery tracker.NativeRecovery, step string, source tracker.NativeCheckpoint, change tracker.NativeChangeReference) tracker.NativeStepReceipt {
+	return tracker.NativeStepReceipt{
+		Step:        step,
+		Source:      source,
+		Change:      change,
+		PolicyID:    recovery.Lease.PolicyID,
+		ReviewState: tracker.NativeStepReviewStateFor(step, recovery),
+		ReviewEpoch: tracker.NativeStepReviewEpoch(recovery),
+	}
 }
 
 func (r *Runner) recordStep(ctx context.Context, execution Execution, receipt tracker.NativeStepReceipt) error {
@@ -149,7 +159,11 @@ func (r *Runner) sourceStep(ctx context.Context, req RunRequest, backend workspa
 	if state == nil {
 		return tracker.NativeStepReceipt{}, ErrNativeRecoveryRequired
 	}
-	receipt := stepBinding(req.Execution, step, executionCheckpoint(state), tracker.NativeChangeReference{})
+	recovery := req.Execution.Recovery()
+	if req.refreshedRecovery != nil {
+		recovery = *req.refreshedRecovery
+	}
+	receipt := stepBindingForRecovery(recovery, step, executionCheckpoint(state), tracker.NativeChangeReference{})
 	receipt.CompletedAt = r.now()
 	return receipt, nil
 }

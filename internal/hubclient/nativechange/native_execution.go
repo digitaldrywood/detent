@@ -41,6 +41,7 @@ type nativeExecution struct {
 	completionOwner       atomic.Bool
 	preparedPublisher     atomic.Bool
 	recovery              atomic.Pointer[tracker.NativeRecovery]
+	stepIssue             *tracker.NativeIssue
 	stepReviews           *tracker.ChangeDetail
 	stepDiscussion        []tracker.NativeComment
 	workerMu              sync.Mutex

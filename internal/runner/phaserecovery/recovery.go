@@ -9,6 +9,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/changerequest"
 	"github.com/digitaldrywood/detent/internal/failureattribution"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runner/prompt"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workpad"
@@ -42,6 +43,9 @@ type Selection struct {
 func Select(in SelectionInput) Selection {
 	currentBase := in.LandingRework || CurrentBaseRework(in.Recovery)
 	sel := Selection{CurrentBase: currentBase}
+	if StopReason(in.Recovery) != "" {
+		return sel
+	}
 	if in.UsePhaseReceipts && in.Continuation != nil {
 		if !in.LandingRework {
 			sel.PhaseSource = in.Continuation.LastPushed
@@ -242,23 +246,91 @@ func recoveryOmitsDirectionOrFeedback(read *tracker.NativeRecoveryRead) bool {
 	if read == nil {
 		return false
 	}
-	return slices.Contains(read.Omitted, "issue.body") || recoveryOmitsFeedback(read)
+	return slices.Contains(read.Omitted, "issue.body") || OmitsFeedback(read)
+}
+
+type PhaseAction string
+
+const (
+	PhaseActionPreserve  PhaseAction = "preserve"
+	PhaseActionImplement PhaseAction = "implement"
+	PhaseActionStop      PhaseAction = "stop"
+)
+
+type HumanDirection struct {
+	Comments []tracker.NativeComment
+	Change   []tracker.ChangeDiscussion
+}
+
+func (d HumanDirection) Empty() bool {
+	return len(d.Comments) == 0 && len(d.Change) == 0
+}
+
+type EvaluateOptions struct {
+	RepairResume     bool
+	LandingNeedsWork bool
+	CriteriaChanged  bool
+	ActivePolicy     policy.Descriptor
+}
+
+type PhaseEvaluation struct {
+	Action     PhaseAction
+	StopReason string
+	Direction  HumanDirection
+}
+
+func (e PhaseEvaluation) NeedsSession() bool {
+	return e.Action == PhaseActionImplement || !e.Direction.Empty()
+}
+
+func StopReason(recovery tracker.NativeRecovery) string {
+	switch {
+	case recovery.Issue.Terminal:
+		return "issue_terminal"
+	case recovery.Issue.Archived:
+		return "issue_archived"
+	case recovery.Issue.DecisionRequest != nil:
+		return "decision_requested"
+	case recovery.Issue.SchedulingEligible != nil && !*recovery.Issue.SchedulingEligible:
+		return "scheduling_ineligible"
+	case recovery.Issue.IssueContract != nil && strings.TrimSpace(recovery.Issue.IssueContract.HumanAction) != "":
+		return "human_action_required"
+	case strings.EqualFold(strings.TrimSpace(recovery.Issue.LatestTransitionReason), "operator_stopped"):
+		return "operator_stopped"
+	default:
+		return ""
+	}
+}
+
+func EvaluatePhase(recovery tracker.NativeRecovery, since time.Time, opts EvaluateOptions) PhaseEvaluation {
+	if reason := StopReason(recovery); reason != "" {
+		return PhaseEvaluation{Action: PhaseActionStop, StopReason: reason}
+	}
+	direction := NewHumanDirection(recovery, since)
+	if reviewRequiresImplementation(recovery, opts.RepairResume) {
+		return PhaseEvaluation{Action: PhaseActionImplement, Direction: direction}
+	}
+	if opts.LandingNeedsWork || opts.CriteriaChanged {
+		return PhaseEvaluation{Action: PhaseActionImplement, Direction: direction}
+	}
+	if currentVersion := currentChangeVersion(recovery); currentVersion != nil && PolicyChangeRequiresImplementation(currentVersion.Policy, opts.ActivePolicy) {
+		return PhaseEvaluation{Action: PhaseActionImplement, Direction: direction}
+	}
+	if OmitsFeedback(recovery.Read) {
+		return PhaseEvaluation{Action: PhaseActionImplement, Direction: direction}
+	}
+	return PhaseEvaluation{Action: PhaseActionPreserve, Direction: direction}
 }
 
 func MustImplement(recovery tracker.NativeRecovery, since time.Time, repairResume, landingNeedsWork, criteriaChanged bool) bool {
-	if landingNeedsWork || criteriaChanged {
-		return true
-	}
-	if recoveryOmitsFeedback(recovery.Read) {
-		return true
-	}
-	if hasHumanCommentAfter(recovery, since) {
-		return true
-	}
-	return reviewRequiresImplementation(recovery, repairResume)
+	return EvaluatePhase(recovery, since, EvaluateOptions{
+		RepairResume:     repairResume,
+		LandingNeedsWork: landingNeedsWork,
+		CriteriaChanged:  criteriaChanged,
+	}).Action == PhaseActionImplement
 }
 
-func recoveryOmitsFeedback(read *tracker.NativeRecoveryRead) bool {
+func OmitsFeedback(read *tracker.NativeRecoveryRead) bool {
 	if read == nil {
 		return false
 	}
@@ -270,13 +342,22 @@ func recoveryOmitsFeedback(read *tracker.NativeRecoveryRead) bool {
 	return false
 }
 
+func PolicyChangeRequiresImplementation(versionPolicy, activePolicy policy.Descriptor) bool {
+	if versionPolicy.ID == "" || activePolicy.ID == "" || versionPolicy.ID == activePolicy.ID {
+		return false
+	}
+	if versionPolicy.Configuration == nil || activePolicy.Configuration == nil {
+		return false
+	}
+	return versionPolicy.Configuration.Prompt != activePolicy.Configuration.Prompt ||
+		versionPolicy.Configuration.SharedPrompt != activePolicy.Configuration.SharedPrompt ||
+		versionPolicy.Configuration.AgentsPrompt != activePolicy.Configuration.AgentsPrompt
+}
+
 func reviewRequiresImplementation(recovery tracker.NativeRecovery, repairResume bool) bool {
 	detail := recovery.ChangeDetail
 	if detail == nil {
 		return false
-	}
-	if detail.Summary.Status == "stale_policy" {
-		return true
 	}
 	if detail.Summary.NativeReview == "changes_requested" {
 		return true
@@ -350,7 +431,8 @@ func reviewRejected(review *tracker.ChangeReview) bool {
 	}
 }
 
-func hasHumanCommentAfter(recovery tracker.NativeRecovery, since time.Time) bool {
+func NewHumanDirection(recovery tracker.NativeRecovery, since time.Time) HumanDirection {
+	var direction HumanDirection
 	for _, comment := range recovery.Discussion {
 		if comment.Deleted {
 			continue
@@ -360,7 +442,7 @@ func hasHumanCommentAfter(recovery tracker.NativeRecovery, since time.Time) bool
 			continue
 		}
 		if since.IsZero() || comment.CreatedAt.After(since) || comment.UpdatedAt.After(since) {
-			return true
+			direction.Comments = append(direction.Comments, comment)
 		}
 	}
 	if recovery.ChangeDetail != nil {
@@ -369,28 +451,35 @@ func hasHumanCommentAfter(recovery tracker.NativeRecovery, since time.Time) bool
 				continue
 			}
 			if since.IsZero() || comment.CreatedAt.After(since) {
-				return true
+				direction.Change = append(direction.Change, comment)
 			}
 		}
 	}
-	return false
+	return direction
+}
+
+func currentChangeVersion(recovery tracker.NativeRecovery) *tracker.ChangeVersion {
+	detail := recovery.ChangeDetail
+	if detail == nil || detail.Change.CurrentVersion == "" {
+		return nil
+	}
+	for i := range detail.Versions {
+		if detail.Versions[i].ID == detail.Change.CurrentVersion {
+			return &detail.Versions[i]
+		}
+	}
+	return nil
 }
 
 func currentVersionCreatedAt(recovery tracker.NativeRecovery) time.Time {
-	detail := recovery.ChangeDetail
-	if detail == nil || detail.Change.CurrentVersion == "" {
-		return time.Time{}
-	}
-	for _, v := range detail.Versions {
-		if v.ID == detail.Change.CurrentVersion {
-			return v.CreatedAt
-		}
+	if version := currentChangeVersion(recovery); version != nil {
+		return version.CreatedAt
 	}
 	return time.Time{}
 }
 
 func ReviewAttempt(recovery tracker.NativeRecovery, command string, landingNeedsWork func() bool, completed func(string) bool) *tracker.NativeAttempt {
-	if recoveryOmitsFeedback(recovery.Read) {
+	if OmitsFeedback(recovery.Read) {
 		return nil
 	}
 	detail := recovery.ChangeDetail
@@ -480,7 +569,7 @@ func ReviewAttempt(recovery tracker.NativeRecovery, command string, landingNeeds
 }
 
 func ReviewMatches(recovery tracker.NativeRecovery, local *workspace.RecoveryState, current *workspace.ChangeSource) bool {
-	if current == nil || local == nil || recovery.Change == nil || recovery.ChangeDetail == nil || recoveryOmitsFeedback(recovery.Read) || local.HeadSHA != current.Version.HeadSHA || len(local.TrackedPaths) != 0 || len(local.UntrackedPaths) != 0 {
+	if current == nil || local == nil || recovery.Change == nil || recovery.ChangeDetail == nil || OmitsFeedback(recovery.Read) || local.HeadSHA != current.Version.HeadSHA || len(local.TrackedPaths) != 0 || len(local.UntrackedPaths) != 0 {
 		return false
 	}
 	version := current.Version
@@ -502,7 +591,7 @@ func ReviewMatches(recovery tracker.NativeRecovery, local *workspace.RecoverySta
 }
 
 func TurnAttempt(recovery tracker.NativeRecovery, repairResume, landingNeedsWork bool, completed func(string) bool) *tracker.NativeAttempt {
-	if landingNeedsWork || reviewRequiresImplementation(recovery, repairResume) {
+	if StopReason(recovery) != "" || landingNeedsWork || reviewRequiresImplementation(recovery, repairResume) {
 		return nil
 	}
 	if detail := recovery.ChangeDetail; detail != nil && detail.Change.CurrentLanding() != nil {
@@ -545,7 +634,7 @@ func TurnAttempt(recovery tracker.NativeRecovery, repairResume, landingNeedsWork
 
 func PhaseTurnAttempt(recovery tracker.NativeRecovery, phase tracker.NativePhaseReceipt, completed func(string) bool) *tracker.NativeAttempt {
 	landingNeedsWork := (CurrentBaseRework(recovery) && !PhaseAfterCurrentBaseRefusal(recovery, phase)) || NativeReviewConversationRefusal(recovery) != ""
-	if landingNeedsWork || reviewRequiresImplementation(recovery, false) {
+	if StopReason(recovery) != "" || landingNeedsWork || reviewRequiresImplementation(recovery, false) {
 		return nil
 	}
 	for i := len(recovery.Attempts) - 1; i >= 0; i-- {

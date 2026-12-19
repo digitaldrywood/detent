@@ -16,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/progresscheck"
+	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 	"github.com/digitaldrywood/detent/internal/workspace/checkpoint"
@@ -1375,12 +1376,12 @@ func TestReviewRecoveryUsesImmutableVersionTimestampAndPreservesPublicationRecov
 			Issue:     connector.Issue{ID: "wi_1"},
 		},
 	}
-	mustImpl, err := run.mustScheduleImplementation(t.Context())
+	eval, err := run.evaluateImplementationSchedule(t.Context(), nil)
 	if err != nil {
-		t.Fatalf("mustScheduleImplementation() error = %v", err)
+		t.Fatalf("evaluateImplementationSchedule() error = %v", err)
 	}
-	if !mustImpl {
-		t.Fatal("mustScheduleImplementation() = false, want true when human comment arrived after immutable publish before late attempt UpdatedAt")
+	if eval.Action != phaserecovery.PhaseActionPreserve || eval.Direction.Empty() {
+		t.Fatalf("evaluateImplementationSchedule() = %+v, want preserve with human direction after immutable publish before late attempt UpdatedAt", eval)
 	}
 
 	run.publicationRecovery = true
@@ -2391,12 +2392,12 @@ func TestPrepareRecoveryAndPolicyHydratesCleanBoundedClaimAndRetainsResumablePha
 		wantTurnRecovery bool
 	}{
 		{
-			name:             "clean_bounded_claim_retains_resumable_phase",
+			name:             "hydrated_bounded_claim_retains_resumable_phase",
 			refreshedOmitted: []string{"command_output", "change_detail.checks"},
 			wantTurnRecovery: true,
 		},
 		{
-			name:             "omitted_issue_discussion_invalidates_resumable_phase",
+			name:             "still_omitted_discussion_after_refresh_requires_implementation",
 			refreshedOmitted: []string{"command_output", "change_detail.checks", "discussion"},
 			wantTurnRecovery: false,
 		},

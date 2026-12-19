@@ -567,10 +567,16 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (retResult Ru
 			mode:     mode,
 			req:      req,
 		}
-		if mustImpl, checkErr := checkRun.mustScheduleImplementationForContinuation(guarded, continuation.Source); checkErr != nil {
+		eval, checkErr := checkRun.evaluateImplementationSchedule(guarded, &continuation.Source)
+		if checkErr != nil {
 			runErr = checkErr
-		} else if mustImpl {
+		} else if eval.Action == phaserecovery.PhaseActionStop {
 			req.NativeReviewContinuation = nil
+			return RunResult{FinalState: FinalStateOperatorStopped}, ErrOperatorStopped
+		} else if eval.NeedsSession() {
+			req.NativeReviewContinuation = nil
+			req.refreshedRecovery = checkRun.refreshedRecovery
+			req.phaseEvaluation = &eval
 		}
 	}
 	if runErr == nil && req.NativeReviewContinuation != nil {
@@ -963,8 +969,17 @@ func (r *Runner) reviewContinuationInvalidated(ctx context.Context, workflow con
 			mode:     mode,
 			req:      *req,
 		}
-		if mustImpl, err := checkRun.mustScheduleImplementationForContinuation(ctx, source); err != nil || mustImpl {
-			return mustImpl, err
+		eval, err := checkRun.evaluateImplementationSchedule(ctx, &source)
+		if err != nil {
+			return false, err
+		}
+		if eval.Action == phaserecovery.PhaseActionStop {
+			return false, ErrOperatorStopped
+		}
+		if eval.NeedsSession() {
+			req.refreshedRecovery = checkRun.refreshedRecovery
+			req.phaseEvaluation = &eval
+			return true, nil
 		}
 	}
 	checkValidation := func(validation NativeValidation) bool {
@@ -985,10 +1000,17 @@ func (r *Runner) reviewContinuationInvalidated(ctx context.Context, workflow con
 				}
 			}
 		}
-		if since.IsZero() {
-			return len(validation.Discussion.Issue) > 0 || len(validation.Discussion.Change) > 0
+		if !validation.Discussion.HumanFeedbackSince(since) {
+			return false
 		}
-		return validation.Discussion.HumanFeedbackSince(since)
+		if dir := humanDirectionFromReviewDiscussion(validation.Discussion, since); !dir.Empty() {
+			eval := phaserecovery.PhaseEvaluation{
+				Action:    phaserecovery.PhaseActionPreserve,
+				Direction: dir,
+			}
+			req.phaseEvaluation = &eval
+		}
+		return true
 	}
 	if reviewExec, ok := req.Execution.(NativeReviewExecution); ok {
 		validation, err := reviewExec.ReviewVersion(ctx)
@@ -1735,10 +1757,19 @@ func resumeUnavailableRecoveryReason(err error) string {
 }
 
 func nativeRecoveryPrompt(execution Execution) (string, error) {
-	if execution == nil {
+	return nativeRecoveryPromptFor(execution, nil)
+}
+
+func nativeRecoveryPromptFor(execution Execution, refreshed *tracker.NativeRecovery) (string, error) {
+	if execution == nil && refreshed == nil {
 		return "", nil
 	}
-	recovery := execution.Recovery()
+	var recovery tracker.NativeRecovery
+	if refreshed != nil {
+		recovery = *refreshed
+	} else {
+		recovery = execution.Recovery()
+	}
 	recovery.Issue.Body = ""
 	recovery.History = nil
 	recovery.Attempts = slices.Clone(recovery.Attempts)

@@ -287,6 +287,23 @@ type NativeComment struct {
 	UpdatedAt      time.Time        `json:"updated_at"`
 }
 
+const ChangeReviewCommentProvider = "change_review"
+
+func ChangeReviewCommentExternalID(changeID, versionID, reviewID string) string {
+	if reviewID == "" {
+		return changeID + ":" + versionID
+	}
+	return changeID + ":" + versionID + ":" + reviewID
+}
+
+func (c NativeComment) IsChangeReviewForVersion(changeID, versionID string) bool {
+	if c.Provenance == nil || c.Provenance.Provider != ChangeReviewCommentProvider || changeID == "" || versionID == "" {
+		return false
+	}
+	prefix := changeID + ":" + versionID
+	return c.Provenance.ExternalID == prefix || strings.HasPrefix(c.Provenance.ExternalID, prefix+":")
+}
+
 type Mutation struct {
 	IdempotencyKey string       `json:"idempotency_key"`
 	LeaseID        LeaseID      `json:"lease_id,omitempty"`

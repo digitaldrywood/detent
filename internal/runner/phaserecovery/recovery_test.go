@@ -7,6 +7,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/failureattribution"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -58,6 +59,7 @@ func TestMustImplementAndTurnResume(t *testing.T) {
 		mutate          func(*tracker.NativeRecovery)
 		criteriaChanged bool
 		wantMustImpl    bool
+		wantDirection   int
 		wantTurnResume  bool
 		wantPhaseResume bool
 	}{
@@ -69,7 +71,7 @@ func TestMustImplementAndTurnResume(t *testing.T) {
 			wantPhaseResume: true,
 		},
 		{
-			name: "human comment after attempt schedules implementation on same SHA",
+			name: "human comment after attempt preserves valid evidence and passes direction to session",
 			mutate: func(r *tracker.NativeRecovery) {
 				r.Discussion = []tracker.NativeComment{
 					{
@@ -79,7 +81,8 @@ func TestMustImplementAndTurnResume(t *testing.T) {
 					},
 				}
 			},
-			wantMustImpl:    true,
+			wantMustImpl:    false,
+			wantDirection:   1,
 			wantTurnResume:  false,
 			wantPhaseResume: false,
 		},
@@ -128,6 +131,79 @@ func TestMustImplementAndTurnResume(t *testing.T) {
 			wantTurnResume:  true,
 			wantPhaseResume: true,
 		},
+		{
+			name: "thanks acknowledgment preserves valid evidence and reaches session",
+			mutate: func(r *tracker.NativeRecovery) {
+				r.Discussion = []tracker.NativeComment{
+					{
+						Actor:     tracker.Actor{Kind: "human", PrincipalID: "user-1"},
+						Body:      "Thanks for taking care of this!",
+						CreatedAt: baseTime.Add(time.Minute),
+					},
+				}
+			},
+			wantMustImpl:    false,
+			wantDirection:   1,
+			wantTurnResume:  false,
+			wantPhaseResume: false,
+		},
+		{
+			name: "thumbs-down emoji preserves valid evidence and reaches session",
+			mutate: func(r *tracker.NativeRecovery) {
+				r.Discussion = []tracker.NativeComment{
+					{
+						Actor:     tracker.Actor{Kind: "human", PrincipalID: "user-1"},
+						Body:      "👎",
+						CreatedAt: baseTime.Add(time.Minute),
+					},
+				}
+			},
+			wantMustImpl:    false,
+			wantDirection:   1,
+			wantTurnResume:  false,
+			wantPhaseResume: false,
+		},
+		{
+			name: "unhydrated omitted reviews conservatively require implementation",
+			mutate: func(r *tracker.NativeRecovery) {
+				r.Read = &tracker.NativeRecoveryRead{Omitted: []string{"change_detail.reviews"}}
+			},
+			wantMustImpl:    true,
+			wantTurnResume:  false,
+			wantPhaseResume: false,
+		},
+		{
+			name: "unrelated stale_policy status does not restart implementation",
+			mutate: func(r *tracker.NativeRecovery) {
+				r.ChangeDetail.Summary.Status = "stale_policy"
+			},
+			wantMustImpl:    false,
+			wantTurnResume:  true,
+			wantPhaseResume: true,
+		},
+		{
+			name: "typed rejection takes precedence over later thanks comment",
+			mutate: func(r *tracker.NativeRecovery) {
+				r.ChangeDetail.Reviews = []tracker.ChangeReview{
+					{
+						VersionID: "ver-1",
+						Decision:  "changes_requested",
+						Validator: &gate.ValidatorResult{Verdict: gate.ValidatorVerdictRework},
+					},
+				}
+				r.Discussion = []tracker.NativeComment{
+					{
+						Actor:     tracker.Actor{Kind: "human", PrincipalID: "user-1"},
+						Body:      "thanks",
+						CreatedAt: baseTime.Add(time.Minute),
+					},
+				}
+			},
+			wantMustImpl:    true,
+			wantDirection:   1,
+			wantTurnResume:  false,
+			wantPhaseResume: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -135,8 +211,12 @@ func TestMustImplementAndTurnResume(t *testing.T) {
 			t.Parallel()
 			recovery := baseRecovery()
 			tt.mutate(&recovery)
+			eval := EvaluatePhase(recovery, baseTime, EvaluateOptions{CriteriaChanged: tt.criteriaChanged})
 			if got := MustImplement(recovery, baseTime, false, false, tt.criteriaChanged); got != tt.wantMustImpl {
 				t.Fatalf("MustImplement() = %v, want %v", got, tt.wantMustImpl)
+			}
+			if len(eval.Direction.Comments) != tt.wantDirection {
+				t.Fatalf("len(EvaluatePhase().Direction.Comments) = %d, want %d", len(eval.Direction.Comments), tt.wantDirection)
 			}
 			turn := TurnAttempt(recovery, false, false, completed)
 			if (turn != nil) != tt.wantTurnResume {
@@ -313,8 +393,8 @@ func TestMustImplementPerPrincipalReviewsAndUndatedReceipt(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			if got := MustImplement(tt.recovery, tt.since, false, false, false); got != tt.want {
-				t.Fatalf("MustImplement() = %v, want %v", got, tt.want)
+			if got := EvaluatePhase(tt.recovery, tt.since, EvaluateOptions{}).NeedsSession(); got != tt.want {
+				t.Fatalf("EvaluatePhase().NeedsSession() = %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -1196,6 +1276,172 @@ func TestSelectCurrentHubContinuationFirst(t *testing.T) {
 			}
 			if (got.ReviewAttempt != nil) != tc.wantReviewResume {
 				t.Fatalf("Select().ReviewAttempt != nil is %v, want %v", got.ReviewAttempt != nil, tc.wantReviewResume)
+			}
+		})
+	}
+}
+
+func TestEvaluatePhaseStopAndPolicyChanges(t *testing.T) {
+	t.Parallel()
+	baseTime := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	head := strings.Repeat("1", 40)
+	ineligible := false
+
+	versionPolicy := policy.Descriptor{
+		ID:      "pol-1",
+		Profile: "default",
+		Gates:   policy.Gates{MergeMethod: "squash", AutoPromote: false},
+		Configuration: &policy.Configuration{
+			Prompt: "implement issue",
+		},
+	}
+	unrelatedPolicy := policy.Descriptor{
+		ID:      "pol-2",
+		Profile: "fast",
+		Gates:   policy.Gates{MergeMethod: "rebase", AutoPromote: true},
+		Configuration: &policy.Configuration{
+			Prompt: "implement issue",
+		},
+	}
+	promptChangedPolicy := policy.Descriptor{
+		ID:      "pol-3",
+		Profile: "default",
+		Gates:   policy.Gates{MergeMethod: "squash"},
+		Configuration: &policy.Configuration{
+			Prompt: "implement issue with extra validation",
+		},
+	}
+
+	baseRecovery := func() tracker.NativeRecovery {
+		r := tracker.NativeRecovery{
+			Lease: tracker.NativeLease{PolicyID: "pol-1"},
+			Attempts: []tracker.NativeAttempt{
+				{
+					NativeRunData: tracker.NativeRunData{
+						AttemptID: "att-1",
+						Steps: []tracker.NativeStepReceipt{
+							{
+								Step:           "agent_turn",
+								PolicyID:       "pol-1",
+								CompletedAt:    baseTime,
+								CompletionBody: "done",
+								Source:         tracker.NativeCheckpoint{HeadSHA: head, WorkspaceDigest: "digest-1"},
+							},
+						},
+					},
+					Status:    "interrupted",
+					UpdatedAt: baseTime,
+				},
+			},
+			ChangeDetail: &tracker.ChangeDetail{
+				Change: tracker.ChangeRequest{ID: "chg-1", CurrentVersion: "ver-1"},
+				Versions: []tracker.ChangeVersion{
+					{ID: "ver-1", Policy: versionPolicy, ChangeVersionInput: tracker.ChangeVersionInput{HeadSHA: head, PolicyID: "pol-1"}, CreatedAt: baseTime},
+				},
+			},
+		}
+		r.Attempts[0].Steps[0].ReviewState = tracker.NativeStepReviewState(r)
+		r.Attempts[0].Steps[0].ReviewEpoch = tracker.NativeStepReviewEpoch(r)
+		return r
+	}
+
+	for _, tc := range []struct {
+		name           string
+		mutate         func(*tracker.NativeRecovery)
+		opts           EvaluateOptions
+		wantAction     PhaseAction
+		wantStopReason string
+		wantDirection  int
+	}{
+		{
+			name: "typed decision request stop takes precedence immediately",
+			mutate: func(r *tracker.NativeRecovery) {
+				r.Issue.DecisionRequest = &tracker.DecisionRequest{Summary: "Stop", Question: "Proceed?"}
+				r.Discussion = []tracker.NativeComment{{Actor: tracker.Actor{Kind: "human", PrincipalID: "u1"}, Body: "thanks", CreatedAt: baseTime.Add(time.Minute)}}
+			},
+			wantAction:     PhaseActionStop,
+			wantStopReason: "decision_requested",
+		},
+		{
+			name: "terminal issue stop takes precedence over changes requested",
+			mutate: func(r *tracker.NativeRecovery) {
+				r.Issue.Terminal = true
+				r.ChangeDetail.Summary.NativeReview = "changes_requested"
+			},
+			wantAction:     PhaseActionStop,
+			wantStopReason: "issue_terminal",
+		},
+		{
+			name: "scheduling ineligible stop takes precedence",
+			mutate: func(r *tracker.NativeRecovery) {
+				r.Issue.SchedulingEligible = &ineligible
+			},
+			wantAction:     PhaseActionStop,
+			wantStopReason: "scheduling_ineligible",
+		},
+		{
+			name: "operator stopped transition takes precedence",
+			mutate: func(r *tracker.NativeRecovery) {
+				r.Issue.LatestTransitionReason = "operator_stopped"
+			},
+			wantAction:     PhaseActionStop,
+			wantStopReason: "operator_stopped",
+		},
+		{
+			name: "unrelated policy edit with stale_policy preserves work",
+			mutate: func(r *tracker.NativeRecovery) {
+				r.ChangeDetail.Summary.Status = "stale_policy"
+			},
+			opts:       EvaluateOptions{ActivePolicy: unrelatedPolicy},
+			wantAction: PhaseActionPreserve,
+		},
+		{
+			name: "prompt policy edit with stale_policy schedules implementation",
+			mutate: func(r *tracker.NativeRecovery) {
+				r.ChangeDetail.Summary.Status = "stale_policy"
+			},
+			opts:       EvaluateOptions{ActivePolicy: promptChangedPolicy},
+			wantAction: PhaseActionImplement,
+		},
+		{
+			name: "unstructured human comments preserve evidence and carry all direction to session",
+			mutate: func(r *tracker.NativeRecovery) {
+				r.Discussion = []tracker.NativeComment{
+					{Actor: tracker.Actor{Kind: "human", PrincipalID: "u1"}, Body: "Thanks for taking care of this!", CreatedAt: baseTime.Add(time.Minute)},
+					{Actor: tracker.Actor{Kind: "human", PrincipalID: "u1"}, Body: "👎", CreatedAt: baseTime.Add(2 * time.Minute)},
+					{Actor: tracker.Actor{Kind: "human", PrincipalID: "u1"}, Body: "please also handle empty input", CreatedAt: baseTime.Add(3 * time.Minute)},
+				}
+			},
+			wantAction:    PhaseActionPreserve,
+			wantDirection: 3,
+		},
+		{
+			name: "partial pagination with omitted discussion schedules implementation",
+			mutate: func(r *tracker.NativeRecovery) {
+				r.Read = &tracker.NativeRecoveryRead{Omitted: []string{"discussion"}}
+			},
+			wantAction: PhaseActionImplement,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			recovery := baseRecovery()
+			tc.mutate(&recovery)
+			got := EvaluatePhase(recovery, baseTime, tc.opts)
+			if got.Action != tc.wantAction || got.StopReason != tc.wantStopReason {
+				t.Fatalf("EvaluatePhase() = (%q, %q), want (%q, %q)", got.Action, got.StopReason, tc.wantAction, tc.wantStopReason)
+			}
+			if len(got.Direction.Comments) != tc.wantDirection {
+				t.Fatalf("len(Direction.Comments) = %d, want %d", len(got.Direction.Comments), tc.wantDirection)
+			}
+			if tc.wantAction == PhaseActionStop {
+				if turn := TurnAttempt(recovery, false, false, func(string) bool { return true }); turn != nil {
+					t.Fatalf("TurnAttempt() = %+v, want nil on typed stop", turn)
+				}
+				phase := tracker.NativePhaseReceipt{AttemptID: "att-1", HeadSHA: head, PolicyID: "pol-1"}
+				if phaseTurn := PhaseTurnAttempt(recovery, phase, func(string) bool { return true }); phaseTurn != nil {
+					t.Fatalf("PhaseTurnAttempt() = %+v, want nil on typed stop", phaseTurn)
+				}
 			}
 		})
 	}

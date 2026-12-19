@@ -20,6 +20,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/dispatchctl"
 	"github.com/digitaldrywood/detent/internal/runner/internal/runobserve"
+	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
 	"github.com/digitaldrywood/detent/internal/runner/prompt"
 	"github.com/digitaldrywood/detent/internal/runner/runprogress"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
@@ -603,6 +604,8 @@ type RunRequest struct {
 	sessionPriorTokens        TokenTotals
 	targetRefObserver         func(context.Context) *DeliverableTargetRefEvidence
 	resumedThreadBaseline     *AgentTokenCounts
+	refreshedRecovery         *tracker.NativeRecovery
+	phaseEvaluation           *phaserecovery.PhaseEvaluation
 	retainCheckpoint          bool
 	finalizeNativeWork        bool
 	reviewOnly                bool

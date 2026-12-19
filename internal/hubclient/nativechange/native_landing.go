@@ -60,7 +60,7 @@ func (e *nativeExecution) LandingTarget(ctx context.Context) (runner.NativeLandi
 			copied := *validation
 			target.Validation = &copied
 		} else {
-			reviewState := tracker.NativeStepReviewState(e.claim.recovery)
+			reviewState := tracker.NativeStepValidationState(e.claim.recovery)
 			reviewEpoch := tracker.NativeStepReviewEpoch(e.claim.recovery)
 			policyID := e.claim.lease.PolicyID
 			failedOnHead := false
