@@ -38,6 +38,26 @@ func (s *session) AttachmentEvidence(ctx context.Context, project tracker.Projec
 	return s.AttachmentEvidenceAfter(ctx, project, item, attempt, time.Time{}, "", limit)
 }
 
+func (s *session) LatestAttachmentEvidence(ctx context.Context, project tracker.ProjectID, item tracker.NativeWorkItemID, attempt string, limit int) ([]attachmentstore.Record, error) {
+	if limit < 1 || limit > 201 {
+		return nil, corestore.ErrInvalidPage
+	}
+	rows, err := s.db.Query(ctx, `SELECT `+attachmentRecordColumns+` FROM attachments WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND evidence_attempt_id=$4 ORDER BY created_at DESC,id DESC LIMIT $5`, s.organization, project, item, attempt, limit)
+	if err != nil {
+		return nil, mapError(ctx, err)
+	}
+	defer rows.Close()
+	result := []attachmentstore.Record{}
+	for rows.Next() {
+		r, err := scanAttachmentRecord(rows)
+		if err != nil {
+			return nil, mapError(ctx, err)
+		}
+		result = append(result, r)
+	}
+	return result, mapError(ctx, rows.Err())
+}
+
 func (s *session) AttachmentEvidenceAfter(ctx context.Context, project tracker.ProjectID, item tracker.NativeWorkItemID, attempt string, at time.Time, after string, limit int) ([]attachmentstore.Record, error) {
 	if limit < 1 || limit > 201 {
 		return nil, corestore.ErrInvalidPage

@@ -114,7 +114,7 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 		var callerArtifacts []tracker.ChangeArtifact
 		if err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 			if publishingImplementationRun(sourceRun) {
-				records, err := r.AttachmentEvidence(ctx, scope.Project, change.WorkItemID, request.AttemptID, changerequest.MaxArtifacts)
+				records, err := r.LatestAttachmentEvidence(ctx, scope.Project, change.WorkItemID, request.AttemptID, maxImplementationArtifacts)
 				if err != nil {
 					return err
 				}
@@ -141,10 +141,8 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 		}); err != nil {
 			return nil, hubapi.ProjectRecordError(err)
 		}
-		mergedArtifacts, evidenceCaptures, err := mergeImplementationEvidence(scope, request.Artifacts, evidence.evidence)
-		if err != nil {
-			return nil, err
-		}
+		mergedArtifacts, evidenceCaptures := mergeImplementationEvidence(scope, request.Artifacts, evidence.evidence)
+		boundEvidenceReq, boundEvidence := selectImplementationEvidenceForBinding(evidenceReq, evidence, evidenceCaptures)
 		now, err := s.deps.CurrentTime()
 		if err != nil {
 			return nil, err
@@ -279,7 +277,7 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 					return err
 				}
 				if publishingImplementationRun(sourceRun) {
-					currentRecords, err := w.AttachmentEvidence(ctx, scope.Project, change.WorkItemID, request.AttemptID, changerequest.MaxArtifacts)
+					currentRecords, err := w.LatestAttachmentEvidence(ctx, scope.Project, change.WorkItemID, request.AttemptID, maxImplementationArtifacts)
 					if err != nil {
 						return err
 					}
@@ -294,7 +292,7 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 					reused = true
 					return nil
 				}
-				if err := bindImplementationEvidence(ctx, w, scope, change.WorkItemID, evidenceReq, evidence); err != nil {
+				if err := bindImplementationEvidence(ctx, w, scope, change.WorkItemID, boundEvidenceReq, boundEvidence); err != nil {
 					return err
 				}
 				if request.Outcome != "" {
