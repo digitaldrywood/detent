@@ -2583,13 +2583,17 @@ func (e *NativeImplementationReviewError) Error() string            { return e.E
 func (e *NativeImplementationReviewError) Unwrap() error            { return e.Err }
 func (*NativeImplementationReviewError) BackendErrorStatus() string { return "interrupted" }
 
+func nativeLandingNeedsWork(recovery tracker.NativeRecovery) bool {
+	if phaserecovery.LandingNeedsRework(recovery) || NativeReviewConversationRefusal(recovery) != "" {
+		return true
+	}
+	landing := phaserecovery.Landing(recovery)
+	return landing != nil && (NativeLanding{Landed: landing.Landed, CI: landing.CI, GateFailed: landing.GateFailed, RefusalKind: landing.RefusalKind, Refusal: landing.Refusal}).RequiresRework()
+}
+
 func nativeReviewResumeAttempt(recovery tracker.NativeRecovery, command string) *tracker.NativeAttempt {
 	return phaserecovery.ReviewAttempt(recovery, command, func() bool {
-		if phaserecovery.LandingNeedsRework(recovery) || NativeReviewConversationRefusal(recovery) != "" {
-			return true
-		}
-		landing := phaserecovery.Landing(recovery)
-		return landing != nil && (NativeLanding{Landed: landing.Landed, CI: landing.CI, GateFailed: landing.GateFailed, RefusalKind: landing.RefusalKind, Refusal: landing.Refusal}).RequiresRework()
+		return nativeLandingNeedsWork(recovery)
 	}, completedSourceDisposition)
 }
 

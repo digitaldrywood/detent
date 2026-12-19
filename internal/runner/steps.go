@@ -127,10 +127,6 @@ func nativeTurnResumeAttempt(recovery tracker.NativeRecovery) *tracker.NativeAtt
 	return phaserecovery.TurnAttempt(recovery, nativeIndependentGateResume(recovery), phaserecovery.CurrentBaseRework(recovery) || NativeReviewConversationRefusal(recovery) != "", completedSourceDisposition)
 }
 
-func nativePhaseTurnResumeAttempt(recovery tracker.NativeRecovery, phase tracker.NativePhaseReceipt) *tracker.NativeAttempt {
-	return phaserecovery.PhaseTurnAttempt(recovery, phase, completedSourceDisposition)
-}
-
 func (r *Runner) recordAgentStep(ctx context.Context, req RunRequest, backend workspace.Backend, info workspace.Info, issue workspace.Issue, message string) error {
 	if _, ok := stepExecution(req.Execution); !ok {
 		return nil
