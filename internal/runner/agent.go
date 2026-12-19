@@ -1851,6 +1851,7 @@ type runnerRun struct {
 	threadTokens       map[string]runobserve.AgentTokenCounts
 	priorSource        *agentTurnExecution
 	deadlines          progresscheck.RoundDeadlines
+	deadlinesSeeded    bool
 	retryDelay         func(int) time.Duration
 	lastIncompleteKey  string
 

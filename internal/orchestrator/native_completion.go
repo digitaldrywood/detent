@@ -212,7 +212,7 @@ func (o *Orchestrator) completeNativeChangeRun(
 		message := errorString(event.Err)
 		issue.State = target
 		if dispatchableState(states, target) && running.Cancellation == nil && !errors.Is(event.Err, context.Canceled) {
-			if err := o.retryMachineFailureWithReceipt(ctx, state, issue, nextAttempt(running.Attempt), event.CompletedAt, message, running.WorkerHost, event.Request.Execution); err != nil {
+			if err := o.retryMachineFailureWithReceipt(ctx, state, issue, nextAttempt(max(running.Attempt, state.Retry[issueID].Attempt)), event.CompletedAt, message, running.WorkerHost, event.Request.Execution); err != nil {
 				return handoff(err)
 			}
 		} else {
@@ -330,7 +330,7 @@ func (o *Orchestrator) completeNativeChangeRun(
 			}
 		}
 		issue.State = target
-		if err := o.retryMachineFailure(ctx, state, issue, nextAttempt(running.Attempt), event.CompletedAt, "independent failure awaits repair dependency", running.WorkerHost); err != nil {
+		if err := o.retryMachineFailure(ctx, state, issue, nextAttempt(max(running.Attempt, state.Retry[issueID].Attempt)), event.CompletedAt, "independent failure awaits repair dependency", running.WorkerHost); err != nil {
 			return handoff(err)
 		}
 		o.completeDurableWorkAttemptWithMetadata(ctx, state, running, event.CompletedAt, store.WorkAttemptTerminalSuccess, "", "", "completed", "independent failure awaits repair dependency", nativeChangeMetadata(change))
@@ -394,7 +394,8 @@ func (o *Orchestrator) completeNativeChangeRun(
 	}
 	unfinished := publicationRefused || (reviewChangesRequested || auditRework || validatorRework || implementationRework || change != nil && reported && report != nil && report.Invalid == nil && report.Status == workpad.StatusInProgress && len(report.Blockers) == 0 && report.HumanAction == "")
 	start := running.CompletionSourceStart
-	headUnchanged := !changed || start.Captured && start.WorkspaceHeadAvailable && strings.TrimSpace(change.HeadSHA) != "" && strings.TrimSpace(start.Fingerprint.WorkspaceHead) == strings.TrimSpace(change.HeadSHA)
+	treeUnchanged := start.Captured && strings.TrimSpace(start.Fingerprint.WorkspaceTree) != "" && strings.TrimSpace(running.DiffStats.TreeSHA) != "" && strings.TrimSpace(start.Fingerprint.WorkspaceTree) == strings.TrimSpace(running.DiffStats.TreeSHA)
+	headUnchanged := !changed || treeUnchanged || start.Captured && start.WorkspaceHeadAvailable && strings.TrimSpace(change.HeadSHA) != "" && strings.TrimSpace(start.Fingerprint.WorkspaceHead) == strings.TrimSpace(change.HeadSHA)
 	staleRework := unfinished && headUnchanged && !blocked && !clearedBlockers && !humanReview && normalizeState(issue.State) == normalizeState(cfg.ReworkState) &&
 		(reviewChangesRequested || auditRework || validatorRework || implementationRework)
 	if staleRework {
@@ -468,7 +469,7 @@ func (o *Orchestrator) completeNativeChangeRun(
 				}
 			}
 			issue.State = retryState
-			if err := o.retryMachineFailure(ctx, state, issue, nextAttempt(running.Attempt), event.CompletedAt, retryMessage, running.WorkerHost); err != nil {
+			if err := o.retryMachineFailure(ctx, state, issue, nextAttempt(max(running.Attempt, state.Retry[issueID].Attempt)), event.CompletedAt, retryMessage, running.WorkerHost); err != nil {
 				return handoff(err)
 			}
 			o.completeDurableWorkAttemptWithMetadata(ctx, state, running, event.CompletedAt, store.WorkAttemptTerminalSuccess, retryErrorClass, retryMessage, "completed", "provider completed; issue acceptance is not recorded", nativeChangeMetadata(change))

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -2454,4 +2455,337 @@ func TestPrepareRecoveryAndPolicyHydratesCleanBoundedClaimAndRetainsResumablePha
 			}
 		})
 	}
+}
+
+type sourceCorrectionIterationExecution struct {
+	*restoredGateTestExecution
+	prepareCalls int
+}
+
+func (e *sourceCorrectionIterationExecution) PrepareSourceIteration(context.Context, tracker.NativeChangeReference) error {
+	e.prepareCalls++
+	return nil
+}
+
+func (e *sourceCorrectionIterationExecution) SourceReview(context.Context) (NativeChange, error) {
+	return NativeChange{}, nil
+}
+
+func TestSourceCorrectionTurnsVsMachineRetries(t *testing.T) {
+	t.Parallel()
+	const (
+		tree1   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		tree2   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		gateOut = "internal/foo/bar.go:10: undefined: baz"
+	)
+	newRun := func(t *testing.T, ws *restoredGateTestWorkspace, exec *sourceCorrectionIterationExecution, attempt int, delays *[]int) *runnerRun {
+		t.Helper()
+		agent := &roundVerdictTestAgent{}
+		cfg := config.Default()
+		cfg.Gate.Run = "go test ./..."
+		r, err := NewRunner(Dependencies{
+			Workflow:     config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+			Workspace:    ws,
+			AgentBackend: agent,
+			Logger:       slog.New(slog.DiscardHandler),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &runnerRun{
+			r:              r,
+			mode:           RunModeImplement,
+			runWorkspace:   ws,
+			info:           workspace.Info{Path: t.TempDir(), Branch: "detent/example"},
+			workspaceIssue: workspace.Issue{ID: "wi_1", Identifier: "prj_example#1", PhaseSource: &tracker.NativePhaseReceipt{}},
+			backend:        agent,
+			req: RunRequest{
+				Mode:               RunModeImplement,
+				Attempt:            attempt,
+				Issue:              connector.Issue{ID: "wi_1", Identifier: "prj_example#1", Description: "Fix gate"},
+				Execution:          exec,
+				artifactSpool:      &sourceArtifactSpool{},
+				phaseReceipts:      true,
+				finalizeNativeWork: true,
+				reviewSource: func(context.Context, *RunResult, *retainedReviewWorkspace) (string, error) {
+					return "Fix edge case in handler", nil
+				},
+			},
+			retryDelay: func(n int) time.Duration {
+				*delays = append(*delays, n)
+				return 0
+			},
+		}
+	}
+
+	t.Run("first actionable correction needs no backoff delay or redispatch", func(t *testing.T) {
+		t.Parallel()
+		ws := &restoredGateTestWorkspace{
+			retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{}},
+			head:                       "1111111111111111111111111111111111111111",
+			tree:                       tree1,
+			finalizationErr:            fmt.Errorf("%w: %s", checkpoint.ErrUnsafe, gateOut),
+		}
+		exec := &sourceCorrectionIterationExecution{restoredGateTestExecution: &restoredGateTestExecution{testExecution: &testExecution{}}}
+		var delays []int
+		run := newRun(t, ws, exec, 1, &delays)
+		result := RunResult{TurnStarted: true, FinalState: FinalStateCompleted}
+
+		_, continued, err := run.prepareAndHandleSourceRepair(t.Context(), t.Context(), t.Context(), &agentTurnExecution{
+			turnCount:  1,
+			turnResult: AgentTurnResult{ThreadID: "thread-1", SessionID: "session-1"},
+		}, &result, nil)
+		if err != nil || !continued {
+			t.Fatalf("first source repair = (continued=%v, err=%v), want (true, nil)", continued, err)
+		}
+		if len(delays) != 0 {
+			t.Fatalf("first actionable correction delayed with attempts %v, want no delay", delays)
+		}
+
+		ws.head = "2222222222222222222222222222222222222222"
+		_, continued, err = run.prepareAndHandleSourceRepair(t.Context(), t.Context(), t.Context(), &agentTurnExecution{
+			turnCount:  2,
+			turnResult: AgentTurnResult{ThreadID: "thread-2", SessionID: "session-2"},
+		}, &result, nil)
+		if err != nil || !continued {
+			t.Fatalf("unchanged-tree repeat = (continued=%v, err=%v), want (true, nil)", continued, err)
+		}
+		if !slices.Equal(delays, []int{1}) {
+			t.Fatalf("unchanged-tree repeat delays = %v, want [1]", delays)
+		}
+
+		ws.head = "3333333333333333333333333333333333333333"
+		ws.tree = tree2
+		reviewResult := RunResult{
+			TurnStarted:  true,
+			FinalState:   FinalStateCompleted,
+			NativeChange: &NativeChange{Changed: true, ChangeID: "chg_1", VersionID: "ver_2", HeadSHA: ws.head},
+		}
+		continued, err = run.handleInSessionReview(t.Context(), t.Context(), &agentTurnExecution{
+			turnCount:  3,
+			turnResult: AgentTurnResult{ThreadID: "thread-3", SessionID: "session-3"},
+		}, &reviewResult)
+		if err != nil || !continued {
+			t.Fatalf("changed-tree review turn = (continued=%v, err=%v), want (true, nil)", continued, err)
+		}
+		if !slices.Equal(delays, []int{1}) || exec.prepareCalls != 1 {
+			t.Fatalf("changed-tree review delays=%v prepareCalls=%d, want delays=[1] prepareCalls=1", delays, exec.prepareCalls)
+		}
+	})
+
+	t.Run("first correction after successful same-tree phase handoff is immediate", func(t *testing.T) {
+		t.Parallel()
+		const head = "4444444444444444444444444444444444444444"
+		priorState := workspace.RecoveryState{
+			HeadSHA:              head,
+			DiffStat:             workspace.DiffStat{HeadSHA: head, TreeSHA: tree1},
+			WorkspaceFingerprint: "fp-plan-clean",
+		}
+		planCheckpoint := executionCheckpoint(&priorState)
+		ws := &restoredGateTestWorkspace{
+			retainedExecutionWorkspace: retainedExecutionWorkspace{
+				fakeWorkspaceBackend: &fakeWorkspaceBackend{
+					recoveryStates: []workspace.RecoveryState{priorState},
+				},
+			},
+			head:            head,
+			tree:            tree1,
+			finalizationErr: fmt.Errorf("%w: %s", checkpoint.ErrUnsafe, gateOut),
+		}
+		exec := &sourceCorrectionIterationExecution{
+			restoredGateTestExecution: &restoredGateTestExecution{
+				testExecution: &testExecution{
+					recovery: tracker.NativeRecovery{
+						Attempts: []tracker.NativeAttempt{
+							{
+								NativeRunData: tracker.NativeRunData{AttemptID: "att-plan", Outcome: "succeeded"},
+								Status:        "succeeded",
+								Checkpoint:    &planCheckpoint,
+							},
+						},
+					},
+				},
+			},
+		}
+		var delays []int
+		run := newRun(t, ws, exec, 2, &delays)
+		result := RunResult{TurnStarted: true, FinalState: FinalStateCompleted}
+
+		_, continued, err := run.prepareAndHandleSourceRepair(t.Context(), t.Context(), t.Context(), &agentTurnExecution{
+			turnCount:  1,
+			turnResult: AgentTurnResult{ThreadID: "thread-after-plan", SessionID: "session-after-plan"},
+		}, &result, nil)
+		if err != nil || !continued {
+			t.Fatalf("first repair after successful plan handoff = (continued=%v, err=%v), want (true, nil)", continued, err)
+		}
+		if len(delays) != 0 {
+			t.Fatalf("first repair after successful plan handoff delayed with %v, want no delay", delays)
+		}
+	})
+
+	t.Run("older attempts on different tree do not inflate new streak", func(t *testing.T) {
+		t.Parallel()
+		ws := &restoredGateTestWorkspace{
+			retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{}},
+			head:                       "6666666666666666666666666666666666666666",
+			tree:                       tree1,
+			finalizationErr:            fmt.Errorf("%w: %s", checkpoint.ErrUnsafe, gateOut),
+		}
+		exec := &sourceCorrectionIterationExecution{
+			restoredGateTestExecution: &restoredGateTestExecution{
+				testExecution: &testExecution{
+					recovery: tracker.NativeRecovery{
+						Attempts: []tracker.NativeAttempt{
+							{
+								NativeRunData: tracker.NativeRunData{AttemptID: "att-1", Outcome: "failed"},
+								Status:        "failed",
+								Checkpoint:    &tracker.NativeCheckpoint{HeadSHA: "1111111111111111111111111111111111111111", TreeSHA: tree2},
+							},
+							{
+								NativeRunData: tracker.NativeRunData{AttemptID: "att-2", Outcome: "failed"},
+								Status:        "failed",
+								Checkpoint:    &tracker.NativeCheckpoint{HeadSHA: "2222222222222222222222222222222222222222", TreeSHA: tree2},
+							},
+						},
+					},
+				},
+			},
+		}
+		var delays []int
+		run := newRun(t, ws, exec, 5, &delays)
+		result := RunResult{TurnStarted: true, FinalState: FinalStateCompleted}
+
+		_, continued, err := run.prepareAndHandleSourceRepair(t.Context(), t.Context(), t.Context(), &agentTurnExecution{
+			turnCount:  1,
+			turnResult: AgentTurnResult{ThreadID: "thread-new-tree-1", SessionID: "session-new-tree-1"},
+		}, &result, nil)
+		if err != nil || !continued {
+			t.Fatalf("first repair on new tree = (continued=%v, err=%v), want (true, nil)", continued, err)
+		}
+		if len(delays) != 0 {
+			t.Fatalf("first repair on new tree delayed with %v, want no delay", delays)
+		}
+
+		_, continued, err = run.prepareAndHandleSourceRepair(t.Context(), t.Context(), t.Context(), &agentTurnExecution{
+			turnCount:  2,
+			turnResult: AgentTurnResult{ThreadID: "thread-new-tree-2", SessionID: "session-new-tree-2"},
+		}, &result, nil)
+		if err != nil || !continued {
+			t.Fatalf("second repair on new tree = (continued=%v, err=%v), want (true, nil)", continued, err)
+		}
+		if !slices.Equal(delays, []int{1}) {
+			t.Fatalf("second repair on new tree delays = %v, want [1]", delays)
+		}
+	})
+
+	t.Run("real executionCheckpoint with amended commit message retains backoff across handoff", func(t *testing.T) {
+		t.Parallel()
+		const (
+			originalHead = "1111111111111111111111111111111111111111"
+			amendedHead  = "4444444444444444444444444444444444444444"
+		)
+		otherState := workspace.RecoveryState{
+			HeadSHA:              "0000000000000000000000000000000000000000",
+			DiffStat:             workspace.DiffStat{HeadSHA: "0000000000000000000000000000000000000000", TreeSHA: tree2},
+			WorkspaceFingerprint: "fp-other",
+		}
+		otherCP := executionCheckpoint(&otherState)
+		failingState := workspace.RecoveryState{
+			HeadSHA:              originalHead,
+			DiffStat:             workspace.DiffStat{HeadSHA: originalHead, TreeSHA: tree1},
+			WorkspaceFingerprint: "fp-original-head",
+		}
+		failingCP := executionCheckpoint(&failingState)
+		if failingCP.Storage != "local_only" || failingCP.HeadSHA != originalHead || failingCP.TreeSHA != tree1 || failingCP.WorkspaceDigest != failingState.WorkspaceFingerprint {
+			t.Fatalf("executionCheckpoint() = %+v, want Storage=local_only HeadSHA=%s TreeSHA=%s WorkspaceDigest=%s", failingCP, originalHead, tree1, failingState.WorkspaceFingerprint)
+		}
+		amendedState := workspace.RecoveryState{
+			HeadSHA:              amendedHead,
+			DiffStat:             workspace.DiffStat{HeadSHA: amendedHead, TreeSHA: tree1},
+			WorkspaceFingerprint: "fp-amended-head",
+		}
+		ws := &restoredGateTestWorkspace{
+			retainedExecutionWorkspace: retainedExecutionWorkspace{
+				fakeWorkspaceBackend: &fakeWorkspaceBackend{
+					recoveryStates: []workspace.RecoveryState{amendedState},
+				},
+			},
+			head:            amendedHead,
+			tree:            tree1,
+			finalizationErr: fmt.Errorf("%w: %s", checkpoint.ErrUnsafe, gateOut),
+		}
+		exec := &sourceCorrectionIterationExecution{
+			restoredGateTestExecution: &restoredGateTestExecution{
+				testExecution: &testExecution{
+					recovery: tracker.NativeRecovery{
+						Attempts: []tracker.NativeAttempt{
+							{
+								NativeRunData: tracker.NativeRunData{AttemptID: "att-old-other", Outcome: "failed"},
+								Status:        "failed",
+								Checkpoint:    &otherCP,
+							},
+							{
+								NativeRunData: tracker.NativeRunData{AttemptID: "att-fail-1", Outcome: "failed"},
+								Status:        "terminal",
+								Checkpoint:    &failingCP,
+							},
+						},
+					},
+				},
+			},
+		}
+		var delays []int
+		run := newRun(t, ws, exec, 5, &delays)
+		result := RunResult{TurnStarted: true, FinalState: FinalStateCompleted}
+
+		_, continued, err := run.prepareAndHandleSourceRepair(t.Context(), t.Context(), t.Context(), &agentTurnExecution{
+			turnCount:  1,
+			turnResult: AgentTurnResult{ThreadID: "thread-amended-handoff", SessionID: "session-amended-handoff"},
+		}, &result, nil)
+		if err != nil || !continued {
+			t.Fatalf("handoff amended-commit repair = (continued=%v, err=%v), want (true, nil)", continued, err)
+		}
+		if !slices.Equal(delays, []int{2}) {
+			t.Fatalf("handoff amended-commit delays = %v, want [2]", delays)
+		}
+	})
+
+	t.Run("ownership loss stops further edits", func(t *testing.T) {
+		t.Parallel()
+		ws := &restoredGateTestWorkspace{
+			retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{}},
+			head:                       "5555555555555555555555555555555555555555",
+			tree:                       tree1,
+			finalizationErr:            fmt.Errorf("%w: %s", checkpoint.ErrUnsafe, gateOut),
+		}
+		exec := &sourceCorrectionIterationExecution{
+			restoredGateTestExecution: &restoredGateTestExecution{
+				testExecution: &testExecution{},
+				authorityErr:  ErrExecutionAuthorityUnavailable,
+			},
+		}
+		var delays []int
+		run := newRun(t, ws, exec, 1, &delays)
+		result := RunResult{
+			TurnStarted:  true,
+			FinalState:   FinalStateCompleted,
+			NativeChange: &NativeChange{Changed: true, ChangeID: "chg_1", VersionID: "ver_1", HeadSHA: ws.head},
+		}
+
+		_, continued, err := run.prepareAndHandleSourceRepair(t.Context(), t.Context(), t.Context(), &agentTurnExecution{
+			turnCount:  1,
+			turnResult: AgentTurnResult{ThreadID: "thread-1", SessionID: "session-1"},
+		}, &result, nil)
+		if continued || !errors.Is(err, ErrExecutionAuthorityUnavailable) {
+			t.Fatalf("source repair after authority loss = (continued=%v, err=%v), want (false, ErrExecutionAuthorityUnavailable)", continued, err)
+		}
+
+		continued, err = run.handleInSessionReview(t.Context(), t.Context(), &agentTurnExecution{
+			turnCount:  1,
+			turnResult: AgentTurnResult{ThreadID: "thread-1", SessionID: "session-1"},
+		}, &result)
+		if continued || !errors.Is(err, ErrExecutionAuthorityUnavailable) || exec.prepareCalls != 0 {
+			t.Fatalf("in-session review after authority loss = (continued=%v, err=%v, prepareCalls=%d), want (false, ErrExecutionAuthorityUnavailable, 0)", continued, err, exec.prepareCalls)
+		}
+	})
 }

@@ -197,8 +197,24 @@ func TestRoundBackoffTracksVerifiedSource(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if !slices.Equal(attempts, []int{1, 2, 3, 1, 2}) {
-			t.Fatalf("retry attempts = %v", attempts)
+		if !slices.Equal(attempts, []int{1, 2, 1}) {
+			t.Fatalf("retry attempts = %v, want [1 2 1]", attempts)
+		}
+
+		var handedOff RoundDeadlines
+		var handoffAttempts []int
+		handoffDelay := func(attempt int) time.Duration {
+			handoffAttempts = append(handoffAttempts, attempt)
+			return time.Second
+		}
+		handedOff.SeedSource("tree-1", 2)
+		for _, source := range []string{"tree-1", "tree-1", "tree-2", "tree-2"} {
+			if err := handedOff.WaitForSource(t.Context(), source, handoffDelay); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !slices.Equal(handoffAttempts, []int{3, 4, 1}) {
+			t.Fatalf("handoff retry attempts = %v, want [3 4 1]", handoffAttempts)
 		}
 	})
 }

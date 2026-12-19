@@ -855,6 +855,7 @@ func TestNativeCheckpointValidation(t *testing.T) {
 		{"missing handoff", func(d *tracker.NativeRunData) { d.Handoff = nil }},
 		{"unknown availability", func(d *tracker.NativeRunData) { d.Handoff.Availability = "probably" }},
 		{"raw head", func(d *tracker.NativeRunData) { d.Handoff.HeadSHA = "/local/path" }},
+		{"raw tree", func(d *tracker.NativeRunData) { d.Handoff.TreeSHA = "/local/tree" }},
 		{"unbound effect", func(d *tracker.NativeRunData) { d.Handoff.ExternalEffect = "git_push" }},
 		{"customer availability assertion", func(d *tracker.NativeRunData) {
 			d.Handoff.Storage = "customer_store"
@@ -884,6 +885,14 @@ func TestNativeCheckpointValidation(t *testing.T) {
 			}
 		})
 	}
+	t.Run("local checkpoint with committed tree", func(t *testing.T) {
+		data := tracker.NativeRunData{Sequence: 2, Identity: &tracker.NativeExecutionIdentity{Role: "implement", Backend: "codex", Model: "test"}, Handoff: nativeTestCheckpoint()}
+		data.Handoff.HeadSHA = strings.Repeat("a", 40)
+		data.Handoff.TreeSHA = strings.Repeat("b", 40)
+		if err := validateNativeExecution(data, "run.checkpointed"); err != nil {
+			t.Fatalf("local checkpoint with committed tree rejected: %v", err)
+		}
+	})
 }
 
 func TestNativeAttemptPageBounds(t *testing.T) {

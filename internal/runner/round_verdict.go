@@ -71,6 +71,55 @@ func (r *Runner) roundRetry(ctx context.Context, req RunRequest, phase string, t
 	}
 }
 
+func isFailedRecoveryAttempt(attempt tracker.NativeAttempt) bool {
+	if attempt.TerminalFailure != nil {
+		return true
+	}
+	outcome := strings.ToLower(strings.TrimSpace(attempt.Outcome))
+	if outcome == "failed" || outcome == "interrupted" {
+		return true
+	}
+	if outcome == "succeeded" {
+		return false
+	}
+	status := strings.ToLower(strings.TrimSpace(attempt.Status))
+	return status == "failed" || status == "interrupted"
+}
+
+func (s *runnerRun) seedDeadlinesFromRecovery(tree string) {
+	if s.deadlinesSeeded {
+		return
+	}
+	s.deadlinesSeeded = true
+	if s.req.Execution == nil {
+		return
+	}
+	tree = strings.TrimSpace(tree)
+	if tree == "" {
+		return
+	}
+	recovery := s.req.Execution.Recovery()
+	if len(recovery.Attempts) == 0 {
+		return
+	}
+	priorAttempts := 0
+	for _, attempt := range slices.Backward(recovery.Attempts) {
+		if attempt.Current {
+			continue
+		}
+		if !isFailedRecoveryAttempt(attempt) {
+			break
+		}
+		if attempt.Checkpoint == nil || strings.TrimSpace(attempt.Checkpoint.TreeSHA) != tree {
+			break
+		}
+		priorAttempts++
+	}
+	if priorAttempts > 0 {
+		s.deadlines.SeedSource(tree, priorAttempts)
+	}
+}
+
 func (s *runnerRun) waitForSourceCorrection(ctx context.Context) error {
 	if !s.req.phaseReceipts {
 		return nil
@@ -85,6 +134,7 @@ func (s *runnerRun) waitForSourceCorrection(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	s.seedDeadlinesFromRecovery(tree)
 	if err := s.deadlines.WaitForSource(ctx, tree, s.retryDelay); err != nil {
 		return err
 	}

@@ -861,6 +861,7 @@ func executionCheckpoint(state *workspace.RecoveryState) tracker.NativeCheckpoin
 	}
 	checkpoint.Availability = "available"
 	checkpoint.HeadSHA = state.HeadSHA
+	checkpoint.TreeSHA = state.DiffStat.TreeSHA
 	checkpoint.WorkspaceDigest = state.WorkspaceFingerprint
 	checkpoint.WorktreeState = "clean"
 	if len(state.TrackedPaths) != 0 || len(state.UntrackedPaths) != 0 || state.RebaseInProgress {

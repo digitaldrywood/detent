@@ -45,12 +45,19 @@ func (d *RoundDeadlines) Continue(ctx, sessionCtx context.Context, timeout *sess
 	return nil
 }
 
+func (d *RoundDeadlines) SeedSource(tree string, attempts int) {
+	if tree == "" || d.source != "" {
+		return
+	}
+	d.source = tree
+	d.attempts = max(attempts, 0)
+}
+
 func (d *RoundDeadlines) WaitForSource(ctx context.Context, tree string, retryDelay func(int) time.Duration) error {
-	if tree != "" {
-		if d.source != "" && d.source != tree {
-			d.attempts = 0
-		}
+	if tree != "" && d.source != tree {
+		d.attempts = 0
 		d.source = tree
+		return context.Cause(ctx)
 	}
 	return d.Wait(ctx, retryDelay)
 }

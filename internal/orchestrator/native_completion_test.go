@@ -2494,3 +2494,145 @@ func TestStaleCompletionEvictedAndUnretiredClaimRelease(t *testing.T) {
 		}
 	})
 }
+
+func TestNativeCompletionIdenticalTreeRetainsBackoffAcrossHandoff(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+
+	t.Run("different commit timestamp message and session with identical tree retains backoff across restart", func(t *testing.T) {
+		t.Parallel()
+		db := newRuntimeFixture()
+		issue := connector.Issue{ID: "wi_tree_handoff", Identifier: "example#101", Title: "Retry test", State: "Rework"}
+		tick := &autoPromoteTickConnector{stateIssues: []connector.Issue{issue}}
+		native := &nativeWorkflowConnector{
+			autoPromoteTickConnector: tick,
+			states: []connector.WorkflowState{
+				{Name: "Rework", Dispatchable: true, Transitions: []string{"Done", "Blocked"}},
+				{Name: "Done", Terminal: true},
+				{Name: "Blocked"},
+			},
+			reviewState: &connector.ChangeReview{Current: true, ChangesRequested: true},
+		}
+		cfg := normalizeConfig(Config{
+			ActiveStates:          []string{"Rework"},
+			TerminalStates:        []string{"Done"},
+			FailureRetryBaseDelay: time.Second,
+			MaxRetryBackoff:       time.Minute,
+		})
+		cfg.AutoPromote.HumanReview = new(false)
+		scheduling := &nativeCompletionScheduling{hubSchedulingSource: &hubSchedulingSource{}}
+		orch := &Orchestrator{cfg: cfg, connector: native, workflowMetrics: db, workAttempts: db, scheduling: scheduling}
+		state := newState(cfg)
+		state.Claimed[issue.ID] = Claimed{Issue: issue}
+
+		running := Running{
+			Issue:         issue,
+			Mode:          RunModeImplement,
+			Attempt:       3,
+			SessionID:     "session-new-after-handoff",
+			WorkAttemptID: 42,
+			Generation:    7,
+			TurnCount:     1,
+			CompletionSourceStart: completionSourceStartRecord{
+				Captured:               true,
+				WorkspaceHeadAvailable: true,
+				Fingerprint: completionSourceFingerprint{
+					WorkspaceHead: "1111111111111111111111111111111111111111",
+					WorkspaceTree: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				},
+			},
+		}
+		event := runpkg.Completion{
+			IssueID:     issue.ID,
+			CompletedAt: now,
+			Request:     RunRequest{Mode: RunModeImplement},
+			Result: RunResult{
+				FinalState:   FinalStateCompleted,
+				FinalMessage: "Different agent message on new session\n```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```",
+				DiffStats: DiffStats{
+					Status:  "clean",
+					HeadSHA: "2222222222222222222222222222222222222222",
+					TreeSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				},
+				NativeChange: &runpkg.NativeChange{
+					Changed:   true,
+					ChangeID:  "change_1",
+					VersionID: "version_2",
+					HeadSHA:   "2222222222222222222222222222222222222222",
+				},
+			},
+		}
+		if !orch.completeNativeChangeRun(t.Context(), &state, event, running, FinalStateCompleted) {
+			t.Fatal("completeNativeChangeRun() = false, want true")
+		}
+		got, ok := state.Retry[issue.ID]
+		if !ok || got.Attempt != 4 || !got.DueAt.After(now) {
+			t.Fatalf("identical tree retry = (%+v, ok=%v), want attempt=4 with backoff after %v", got, ok, now)
+		}
+		if len(tick.comments) != 0 {
+			t.Fatalf("stale rework posted unexpected completion comment: %v", tick.comments)
+		}
+
+		restarted := &Orchestrator{cfg: cfg, connector: native, workflowMetrics: db, workAttempts: db}
+		restartedState := newState(cfg)
+		restarted.restoreWorkAttemptRetryIntents(t.Context(), &restartedState, []connector.Issue{issue}, now)
+		restored, ok := restartedState.Retry[issue.ID]
+		if !ok || restored.Attempt != 4 || !restored.DueAt.Equal(got.DueAt) {
+			t.Fatalf("restarted retry = (%+v, ok=%v), want attempt=4 due=%v", restored, ok, got.DueAt)
+		}
+	})
+
+	t.Run("ready-for-landing handoff does not write a machine_retry record", func(t *testing.T) {
+		t.Parallel()
+		db := newRuntimeFixture()
+		issue := connector.Issue{ID: "wi_pub_handoff", Identifier: "example#102", Title: "Published handoff", State: "In Progress"}
+		tick := &autoPromoteTickConnector{stateIssues: []connector.Issue{issue}}
+		native := &nativeWorkflowConnector{
+			autoPromoteTickConnector: tick,
+			states: []connector.WorkflowState{
+				{Name: "In Progress", Dispatchable: true, Transitions: []string{"Rework", "Done"}},
+				{Name: "Rework", Dispatchable: true, Transitions: []string{"Done"}},
+				{Name: "Done", Terminal: true},
+			},
+			reviewState: &connector.ChangeReview{Current: true},
+		}
+		cfg := normalizeConfig(Config{
+			ActiveStates:          []string{"In Progress", "Rework"},
+			TerminalStates:        []string{"Done"},
+			FailureRetryBaseDelay: time.Second,
+			MaxRetryBackoff:       time.Minute,
+		})
+		cfg.AutoPromote.HumanReview = new(false)
+		scheduling := &nativeCompletionScheduling{hubSchedulingSource: &hubSchedulingSource{}}
+		orch := &Orchestrator{cfg: cfg, connector: native, workflowMetrics: db, workAttempts: db, scheduling: scheduling}
+		state := newState(cfg)
+		state.Claimed[issue.ID] = Claimed{Issue: issue}
+
+		running := Running{Issue: issue, Mode: RunModeImplement, Attempt: 2, WorkAttemptID: 43, Generation: 8}
+		event := runpkg.Completion{
+			IssueID:     issue.ID,
+			CompletedAt: now,
+			Request:     RunRequest{Mode: RunModeImplement},
+			Result: RunResult{
+				FinalState:   FinalStateCompleted,
+				FinalMessage: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```",
+				NativeChange: &runpkg.NativeChange{
+					Changed:   true,
+					ChangeID:  "change_2",
+					VersionID: "version_1",
+					HeadSHA:   "3333333333333333333333333333333333333333",
+				},
+			},
+		}
+		if !orch.completeNativeChangeRun(t.Context(), &state, event, running, FinalStateCompleted) {
+			t.Fatal("completeNativeChangeRun() = false, want true")
+		}
+
+		restarted := &Orchestrator{cfg: cfg, connector: native, workflowMetrics: db, workAttempts: db}
+		restartedState := newState(cfg)
+		restarted.restoreWorkAttemptRetryIntents(t.Context(), &restartedState, []connector.Issue{issue}, now)
+		if restored, ok := restartedState.Retry[issue.ID]; ok {
+			t.Fatalf("ready-for-landing handoff persisted unexpected machine_retry record: %+v", restored)
+		}
+	})
+}
