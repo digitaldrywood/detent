@@ -435,3 +435,61 @@ func TestDeadReusedHTTP2ConnectionRecoversOnNextRequest(t *testing.T) {
 		t.Fatalf("expected recovery on fresh HTTP/2 connection after timeout, got: %v", err)
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+func TestServerErrorOnCanceledContextPreservesCancellation(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		cancelInFlight bool
+		wantCanceled   bool
+	}{
+		{name: "500 after caller context cancels preserves context.Canceled", cancelInFlight: true, wantCanceled: true},
+		{name: "500 on active context does not report context.Canceled", cancelInFlight: false, wantCanceled: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reqCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			client, err := New(Config{
+				URL:         "https://example.invalid",
+				TokenSource: func() string { return "token" },
+				HTTPClient: &http.Client{
+					Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+						if tc.cancelInFlight {
+							cancel()
+						}
+						return &http.Response{
+							StatusCode: http.StatusInternalServerError,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"code":"native_operation_failed","message":"Native operation could not be completed"}`)),
+						}, nil
+					}),
+				},
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			var out map[string]any
+			err = client.request(reqCtx, http.MethodPost, "/api/v2/example", nil, &out)
+			if err == nil {
+				t.Fatal("request() error = nil, want 500 error")
+			}
+			if !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("request() error = %v, want ErrUnavailable", err)
+			}
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.Status != http.StatusInternalServerError {
+				t.Fatalf("request() error = %v, want *APIError status 500", err)
+			}
+			if got := errors.Is(err, context.Canceled); got != tc.wantCanceled {
+				t.Fatalf("errors.Is(err, context.Canceled) = %v, want %v (err=%v)", got, tc.wantCanceled, err)
+			}
+		})
+	}
+}
