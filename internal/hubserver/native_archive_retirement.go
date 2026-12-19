@@ -61,7 +61,7 @@ func (s *Service) retireArchiveObjectsBudget(ctx context.Context, organization t
 			if !supported {
 				return nil
 			}
-			budget.consume(page.Examined)
+			budget.consume(page.Retired)
 			if allowance >= 0 {
 				allowance -= page.Examined
 			}

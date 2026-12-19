@@ -247,8 +247,8 @@ func TestArchiveRetirementBoundedBudgetRetiresAndDiscovers(t *testing.T) {
 	if err := admin.QueryRowContext(t.Context(), `SELECT positioned,examined_rows FROM storage_conversion_cursors WHERE organization_id=$1 AND family='archive-retirement'`, organization).Scan(&positioned, &examined); err != nil {
 		t.Fatal(err)
 	}
-	if !positioned || examined != 2 || budget.used != 4 {
-		t.Fatalf("bounded pass discovery positioned=%t examined=%d budget used=%d, want an unfinished scan of 2 rows and 4 items used", positioned, examined, budget.used)
+	if !positioned || examined != 2 || budget.used != 2 {
+		t.Fatalf("bounded pass discovery positioned=%t examined=%d budget used=%d, want an unfinished scan of 2 rows and only the 2 released objects counted as work", positioned, examined, budget.used)
 	}
 	for remaining := 1; remaining <= 4; remaining++ {
 		small := newRetentionBudget(remaining)
