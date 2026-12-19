@@ -2233,11 +2233,8 @@ func (r *Runner) validateNativeChangeWithFindings(ctx context.Context, req RunRe
 				continue
 			}
 		}
-		if i == 2 && !implementationReviewApproved {
+		if i == 2 && outcomes[2].approved && !implementationReviewApproved {
 			allApproved = false
-			if !outcomes[2].approved {
-				findings.validator = outcomes[2].review
-			}
 			continue
 		}
 		if outcomes[i].publish != nil {
