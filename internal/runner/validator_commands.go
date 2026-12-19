@@ -78,9 +78,6 @@ func isPureContextCanceled(err error) bool {
 	if err == nil {
 		return false
 	}
-	if err == context.Canceled {
-		return true
-	}
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
 		errs := joined.Unwrap()
 		found := false
@@ -98,7 +95,7 @@ func isPureContextCanceled(err error) bool {
 	if wrapped := errors.Unwrap(err); wrapped != nil {
 		return isPureContextCanceled(wrapped)
 	}
-	return false
+	return errors.Is(err, context.Canceled)
 }
 
 func isBenignValidationCommandCancel(ctx context.Context, err error) bool {
