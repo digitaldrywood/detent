@@ -358,9 +358,21 @@ func (r *PoolRegistry) dispatchPendingLocked() {
 	for _, runtime := range r.active {
 		runtimes = append(runtimes, runtime)
 	}
+	allRuntimes := make([]*poolRuntime, 0, len(r.byGeneration))
+	for _, runtime := range r.byGeneration {
+		allRuntimes = append(allRuntimes, runtime)
+	}
 	r.mu.RUnlock()
 	// Stable ties must not depend on map iteration order.
 	slices.SortFunc(runtimes, func(a, b *poolRuntime) int { return strings.Compare(a.name, b.name) })
+	activeSlots := make(map[string]int)
+	for _, runtime := range allRuntimes {
+		runtime.gate.mu.Lock()
+		for _, running := range runtime.gate.running {
+			activeSlots[running.ProjectID]++
+		}
+		runtime.gate.mu.Unlock()
+	}
 	for _, runtime := range runtimes {
 		runtime.gate.mu.Lock()
 		for _, call := range runtime.gate.waiting {
@@ -390,12 +402,15 @@ func (r *PoolRegistry) dispatchPendingLocked() {
 		requests = append(requests, request)
 	}
 	for len(requests) > 0 {
-		index := selectDispatchRequest(requests)
+		index := selectDispatchRequest(requests, activeSlots)
 		call := requests[index]
 		gate := call.gate
 		gate.mu.Lock()
 		call.slot, call.granted, call.decision, call.err = gate.acquireRequestHostLocked(call)
 		gate.mu.Unlock()
+		if call.granted {
+			activeSlots[normalizeProjectID(call.project.ID)]++
+		}
 		call.slot, call.decision = call.decorate(call.slot, call.decision)
 		gate.mu.Lock()
 		gate.finishRequestLocked(call)

@@ -377,12 +377,20 @@ func (g *GlobalDispatchGate) acquireRequest(call *dispatchRequest) (Slot, bool, 
 	return call.slot, call.granted, call.decision, call.err
 }
 
-func selectDispatchRequest(pending []*dispatchRequest) int {
+func selectDispatchRequest(pending []*dispatchRequest, activeSlots map[string]int) int {
 	index := 0
 	for i := 1; i < len(pending); i++ {
 		left, right := pending[i], pending[index]
 		if left.project.Rank != right.project.Rank {
 			if left.project.Rank < right.project.Rank {
+				index = i
+			}
+			continue
+		}
+		leftUsed := activeSlots[normalizeProjectID(left.project.ID)]
+		rightUsed := activeSlots[normalizeProjectID(right.project.ID)]
+		if leftUsed != rightUsed {
+			if leftUsed < rightUsed {
 				index = i
 			}
 			continue
@@ -424,10 +432,17 @@ func (g *GlobalDispatchGate) dispatchLocked(pending []*dispatchRequest) {
 	for _, call := range pending {
 		call.gate = g
 	}
+	activeSlots := make(map[string]int, len(g.running))
+	for _, running := range g.running {
+		activeSlots[running.ProjectID]++
+	}
 	for len(pending) > 0 {
-		index := selectDispatchRequest(pending)
+		index := selectDispatchRequest(pending, activeSlots)
 		call := pending[index]
 		call.slot, call.granted, call.decision, call.err = g.acquireRequestHostLocked(call)
+		if call.granted {
+			activeSlots[normalizeProjectID(call.project.ID)]++
+		}
 		g.finishRequestLocked(call)
 		pending = append(pending[:index], pending[index+1:]...)
 	}
