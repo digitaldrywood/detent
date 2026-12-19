@@ -107,7 +107,7 @@ func NativeChangePostgresConfig(t *testing.T, cfg hubserver.Config) hubserver.Co
 	}
 	admin.SetMaxIdleConns(0)
 	cfg.DatabaseBackend = hubserver.DatabasePostgres
-	cfg.Postgres = &postgres.Config{Connection: connection, Pool: postgres.PoolConfig{MaxConnections: 3, ServingConnections: 1, BackgroundConnections: 1}}
+	cfg.Postgres = &postgres.Config{Connection: connection, Pool: postgres.PoolConfig{MaxConnections: 3, ServingConnections: 1, BackgroundConnections: 1}, LeaseClock: cfg.Clock}
 	if cfg.Hosted == nil {
 		provider, err := auth.NewHostedProvider(auth.IdentityProviderWorkOS, auth.WorkOSConfig{APIURL: "https://identity.example.test", ClientID: "client_example", APIKey: "example", RedirectURL: "https://hub.example.test/auth/callback", HTTPClient: &http.Client{Transport: RoundTrip(func(*http.Request) (*http.Response, error) { return nil, auth.ErrHostedIdentity })}})
 		if err != nil {
