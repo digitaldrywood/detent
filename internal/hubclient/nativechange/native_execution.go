@@ -53,6 +53,7 @@ type nativeExecution struct {
 	authorityLoss         error
 	unretiredProvider     bool
 	workers               []func(context.Context) error
+	retainedClosers       []func(context.Context) error
 	workerLauncher        func(context.Context, runner.RunRequest) (runner.RunResult, error)
 	reasonGenerator       runner.DependencyReasonGenerator
 	reasonRefreshWG       sync.WaitGroup
@@ -163,12 +164,14 @@ func (e *nativeExecution) WorkerLauncher() func(context.Context, runner.RunReque
 func (e *nativeExecution) hasWorkers() bool {
 	e.workerMu.Lock()
 	defer e.workerMu.Unlock()
-	return len(e.workers) > 0
+	return len(e.workers) > 0 || len(e.retainedClosers) > 0
 }
 
 func (e *nativeExecution) CloseWorkers(ctx context.Context) error {
-	defer e.scheduler.cleanupNativeClaim(context.WithoutCancel(ctx), string(e.claim.lease.WorkItemID), e.claim.lease.FencingToken)
-	err := e.closeWorkersOnly(ctx, true)
+	if e.scheduler != nil {
+		defer e.scheduler.cleanupNativeClaim(context.WithoutCancel(ctx), string(e.claim.lease.WorkItemID), e.claim.lease.FencingToken)
+	}
+	err := e.closeWorkersOnly(ctx)
 	e.mu.Lock()
 	waitReason := e.reasonGenerator != nil
 	e.mu.Unlock()
@@ -178,11 +181,15 @@ func (e *nativeExecution) CloseWorkers(ctx context.Context) error {
 	return err
 }
 
-func (e *nativeExecution) closeWorkersOnly(ctx context.Context, clearUnretired bool) error {
+func (e *nativeExecution) closeWorkersOnly(ctx context.Context) error {
 	e.workerCloseMu.Lock()
 	defer e.workerCloseMu.Unlock()
 	e.workerMu.Lock()
-	workers := append([]func(context.Context) error(nil), e.workers...)
+	retainedCount := len(e.retainedClosers)
+	activeCount := len(e.workers)
+	workers := make([]func(context.Context) error, 0, retainedCount+activeCount)
+	workers = append(workers, e.retainedClosers...)
+	workers = append(workers, e.workers...)
 	e.workerMu.Unlock()
 	if len(workers) == 0 {
 		return nil
@@ -211,13 +218,16 @@ func (e *nativeExecution) closeWorkersOnly(ctx context.Context, clearUnretired b
 		}
 	}
 	e.workerMu.Lock()
-	e.workers = append(pending, e.workers[len(workers):]...)
+	e.retainedClosers = append(pending, e.retainedClosers[retainedCount:]...)
+	if len(e.workers) > activeCount {
+		e.workers = append([]func(context.Context) error(nil), e.workers[activeCount:]...)
+	} else {
+		e.workers = nil
+	}
 	e.cancelMu.Lock()
-	if len(e.workers) == 0 {
+	if len(e.workers) == 0 && len(e.retainedClosers) == 0 {
 		e.workerLauncher = nil
-		if clearUnretired {
-			e.unretiredProvider = false
-		}
+		e.unretiredProvider = false
 	}
 	if len(failures) > 0 {
 		e.supervisionLost = true
@@ -225,6 +235,53 @@ func (e *nativeExecution) closeWorkersOnly(ctx context.Context, clearUnretired b
 	e.cancelMu.Unlock()
 	e.workerMu.Unlock()
 	return errors.Join(failures...)
+}
+
+func (e *nativeExecution) drainRetainedClosers(ctx context.Context) error {
+	if !e.workerCloseMu.TryLock() {
+		return runner.ErrProviderSessionUnretired
+	}
+	defer e.workerCloseMu.Unlock()
+	e.workerMu.Lock()
+	retained := append([]func(context.Context) error(nil), e.retainedClosers...)
+	retainedCount := len(retained)
+	activeCount := len(e.workers)
+	e.workerMu.Unlock()
+	if retainedCount > 0 {
+		closeCtx, cancel := context.WithTimeout(ctx, terminalWorkerCloseTimeout)
+		defer cancel()
+		var pending []func(context.Context) error
+		var failures []error
+		for _, closeWorker := range retained {
+			if err := closeWorker(closeCtx); err != nil {
+				pending = append(pending, closeWorker)
+				failures = append(failures, err)
+			}
+		}
+		e.workerMu.Lock()
+		e.retainedClosers = append(pending, e.retainedClosers[retainedCount:]...)
+		activeCount = len(e.workers)
+		remainingRetained := len(e.retainedClosers)
+		e.cancelMu.Lock()
+		if activeCount == 0 && remainingRetained == 0 {
+			e.workerLauncher = nil
+		}
+		if len(failures) > 0 {
+			e.supervisionLost = true
+		}
+		e.cancelMu.Unlock()
+		e.workerMu.Unlock()
+		if len(failures) > 0 {
+			return fmt.Errorf("%w: %v", runner.ErrProviderSessionUnretired, errors.Join(failures...))
+		}
+		if remainingRetained > 0 {
+			return runner.ErrProviderSessionUnretired
+		}
+	}
+	if activeCount > 0 {
+		return runner.ErrProviderSessionUnretired
+	}
+	return nil
 }
 
 func (e *nativeExecution) Recovery() tracker.NativeRecovery {

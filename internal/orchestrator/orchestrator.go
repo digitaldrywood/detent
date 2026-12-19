@@ -1633,12 +1633,31 @@ func (o *Orchestrator) forceQuit(ctx context.Context, state *State, now time.Tim
 }
 
 func (o *Orchestrator) abandonClaim(ctx context.Context, issueID string) error {
-	return o.abandonClaimWithReason(ctx, issueID, "orchestrator_release")
+	return o.abandonClaimWithReason(ctx, issueID, "orchestrator_release", nil)
 }
 
-func (o *Orchestrator) abandonClaimWithReason(ctx context.Context, issueID string, reason string) error {
+func (o *Orchestrator) abandonClaimWithReason(ctx context.Context, issueID string, reason string, execution runpkg.Execution) error {
+	reason = firstNonBlank(reason, "orchestrator_release")
+	if execution != nil {
+		active, hasExec := o.activeSchedulingExecution(issueID)
+		if hasExec && active != nil && active != execution {
+			return nil
+		}
+		if !hasExec || active == nil {
+			if finisher, ok := execution.(interface {
+				FinishPrepared(context.Context, string) error
+			}); ok {
+				err := finisher.FinishPrepared(ctx, reason)
+				if claimReleaseSettled(err) {
+					o.heartbeats.remove(issueID)
+				}
+				return err
+			}
+			return nil
+		}
+	}
 	if o.scheduling != nil {
-		err := o.scheduling.ReleaseClaim(ctx, issueID, firstNonBlank(reason, "orchestrator_release"))
+		err := o.scheduling.ReleaseClaim(ctx, issueID, reason)
 		if claimReleaseSettled(err) {
 			o.heartbeats.remove(issueID)
 		}
@@ -1678,34 +1697,7 @@ func (o *Orchestrator) activeSchedulingExecution(issueID string) (runpkg.Executi
 	return nil, false
 }
 
-func (o *Orchestrator) abandonExecutionClaimWithReason(ctx context.Context, issueID string, reason string, execution runpkg.Execution) error {
-	if execution == nil {
-		return o.abandonClaimWithReason(ctx, issueID, reason)
-	}
-	active, hasExec := o.activeSchedulingExecution(issueID)
-	if hasExec && active == execution {
-		return o.abandonClaimWithReason(ctx, issueID, reason)
-	}
-	if hasExec && active != nil && active != execution {
-		return nil
-	}
-	if releaser, ok := execution.(interface {
-		ReleaseStaleClaim(context.Context, string) error
-	}); ok {
-		err := releaser.ReleaseStaleClaim(ctx, firstNonBlank(reason, "orchestrator_release"))
-		if claimReleaseSettled(err) {
-			o.heartbeats.remove(issueID)
-		}
-		return err
-	}
-	return nil
-}
-
-func (o *Orchestrator) retainPendingClaimRelease(state *State, issue connector.Issue, issueID string, reason string) {
-	o.retainPendingExecutionClaimRelease(state, issue, issueID, reason, nil, false)
-}
-
-func (o *Orchestrator) retainPendingExecutionClaimRelease(state *State, issue connector.Issue, issueID string, reason string, execution runpkg.Execution, unretired bool) {
+func (o *Orchestrator) retainPendingClaimRelease(state *State, issue connector.Issue, issueID string, reason string, execution runpkg.Execution) {
 	o.heartbeats.remove(issueID)
 	if state == nil || strings.TrimSpace(issueID) == "" {
 		return
@@ -1720,14 +1712,10 @@ func (o *Orchestrator) retainPendingExecutionClaimRelease(state *State, issue co
 	if execution == nil {
 		execution = existing.Execution
 	}
-	if !unretired && existing.Unretired && (execution == nil || execution == existing.Execution) {
-		unretired = true
-	}
 	state.pendingClaimReleases[issueID] = pendingClaimRelease{
 		Issue:     cloneIssue(issue),
 		Reason:    firstNonBlank(reason, existing.Reason, "orchestrator_release"),
 		Execution: execution,
-		Unretired: unretired,
 	}
 }
 
@@ -1739,14 +1727,14 @@ func (o *Orchestrator) releaseExecutionClaimWithRetry(ctx context.Context, state
 	if state != nil {
 		delete(state.Claimed, issueID)
 	}
-	err := o.abandonExecutionClaimWithReason(ctx, issueID, reason, execution)
+	err := o.abandonClaimWithReason(ctx, issueID, reason, execution)
 	if claimReleaseSettled(err) {
 		if state != nil {
 			delete(state.pendingClaimReleases, issueID)
 		}
 		return err
 	}
-	o.retainPendingExecutionClaimRelease(state, issue, issueID, reason, execution, false)
+	o.retainPendingClaimRelease(state, issue, issueID, reason, execution)
 	return err
 }
 
@@ -1785,34 +1773,7 @@ func (o *Orchestrator) retryPendingClaimReleases(ctx context.Context, state *Sta
 		}
 		attempted++
 		state.pendingClaimReleaseCursor = issueID
-		if pending.Unretired {
-			if pending.Execution == nil {
-				continue
-			}
-			if active, hasExec := o.activeSchedulingExecution(issueID); hasExec && active != nil && active != pending.Execution {
-				delete(state.pendingClaimReleases, issueID)
-				continue
-			}
-			reaper, ok := pending.Execution.(interface {
-				RetireProvider(context.Context) (bool, error)
-			})
-			if !ok {
-				continue
-			}
-			retired, retireErr := reaper.RetireProvider(ctx)
-			if retireErr != nil {
-				if o.logger != nil {
-					o.logger.Warn("pending unretired provider check failed", "issue_id", issueID, "identifier", pending.Issue.Identifier, "error", retireErr)
-				}
-				continue
-			}
-			if !retired {
-				continue
-			}
-			pending.Unretired = false
-			state.pendingClaimReleases[issueID] = pending
-		}
-		err := o.abandonExecutionClaimWithReason(ctx, issueID, pending.Reason, pending.Execution)
+		err := o.abandonClaimWithReason(ctx, issueID, pending.Reason, pending.Execution)
 		if claimReleaseSettled(err) {
 			delete(state.pendingClaimReleases, issueID)
 			if o.logger != nil {
@@ -1867,25 +1828,12 @@ func (o *Orchestrator) releaseShutdownClaims(ctx context.Context, state *State) 
 		var execution runpkg.Execution
 		if pending, ok := state.pendingClaimReleases[issueID]; ok {
 			active, hasExec := o.activeSchedulingExecution(issueID)
-			stalePending := hasExec && active != nil && pending.Execution != nil && active != pending.Execution
-			if !stalePending {
+			if !hasExec || active == nil || pending.Execution == nil || active == pending.Execution {
 				reason = pending.Reason
 				execution = pending.Execution
-				if pending.Unretired {
-					reaper, ok := execution.(interface {
-						RetireProvider(context.Context) (bool, error)
-					})
-					if !ok {
-						continue
-					}
-					retired, err := reaper.RetireProvider(ctx)
-					if err != nil || !retired {
-						continue
-					}
-				}
 			}
 		}
-		if err := o.abandonExecutionClaimWithReason(ctx, issueID, reason, execution); err != nil {
+		if err := o.abandonClaimWithReason(ctx, issueID, reason, execution); err != nil {
 			o.logger.Warn("release shutdown claim failed", "issue_id", issueID, "error", err)
 		}
 	}

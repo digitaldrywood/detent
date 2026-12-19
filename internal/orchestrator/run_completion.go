@@ -112,7 +112,7 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 						active, hasExec := o.activeSchedulingExecution(event.IssueID)
 						if !hasExec || active == nil || active == event.Request.Execution {
 							if runpkg.UnretiredProviderSession(event.Err) {
-								o.retainPendingExecutionClaimRelease(state, event.Request.Issue, event.IssueID, "orchestrator_release", event.Request.Execution, true)
+								o.retainPendingClaimRelease(state, event.Request.Issue, event.IssueID, "orchestrator_release", event.Request.Execution)
 							} else {
 								releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), heartbeatOperationTimeout)
 								defer cancel()
@@ -187,7 +187,7 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 	if nativeCompletion && !operatorStopping && runpkg.UnretiredProviderSession(event.Err) {
 		o.rejectUnavailableCompletion(ctx, state, event, running, event.Err, false)
 		if event.Request.Execution != nil {
-			o.retainPendingExecutionClaimRelease(state, running.Issue, event.IssueID, "orchestrator_release", event.Request.Execution, true)
+			o.retainPendingClaimRelease(state, running.Issue, event.IssueID, "orchestrator_release", event.Request.Execution)
 		}
 		return
 	}
