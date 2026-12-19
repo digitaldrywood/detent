@@ -16,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
+	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 
@@ -715,20 +716,48 @@ func TestSourceFinalizationGatePhaseMatchesLocalAndRemote(t *testing.T) {
 }
 
 type requestReviewCallerBackend struct {
-	toolErr      error
-	toolResult   AgentToolResult
-	swallowError bool
+	toolErr         error
+	toolResult      AgentToolResult
+	followUpResult  AgentToolResult
+	followUpErr     error
+	swallowError    bool
+	followUpRan     bool
+	toolCtxCanceled bool
+	runFollowUp     bool
+	spilledContent  string
+	spilledReadErr  error
 }
 
 func (b *requestReviewCallerBackend) RunTurn(_ context.Context, _ AgentTurnRequest, _ AgentUpdateHandler) (AgentTurnResult, error) {
 	return AgentTurnResult{}, nil
 }
 
-func (b *requestReviewCallerBackend) RunTurnWithTools(ctx context.Context, _ AgentTurnRequest, _ []AgentTool, handle AgentToolHandler, _ AgentUpdateHandler) (AgentTurnResult, error) {
+func (b *requestReviewCallerBackend) RunTurnWithTools(ctx context.Context, _ AgentTurnRequest, _ []AgentTool, handle AgentToolHandler, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
 	b.toolResult, b.toolErr = handle(ctx, AgentToolCall{
 		Name:      requestReviewToolName,
 		Arguments: json.RawMessage(`{"summary":"check changes"}`),
 	})
+	b.toolCtxCanceled = ctx.Err() != nil
+	if b.toolErr == nil && b.toolResult.Success {
+		var resp requestReviewResponse
+		if json.Unmarshal([]byte(b.toolResult.Content), &resp) == nil && resp.FullReviewPath != "" {
+			data, err := os.ReadFile(resp.FullReviewPath)
+			b.spilledContent = string(data)
+			b.spilledReadErr = err
+		}
+	}
+	if !b.toolCtxCanceled && b.runFollowUp {
+		if onUpdate != nil {
+			if err := onUpdate(AgentUpdate{Type: AgentUpdateMessageDelta, ItemID: "follow_up", Delta: "continuing after failed review"}); err != nil {
+				return AgentTurnResult{}, err
+			}
+		}
+		b.followUpResult, b.followUpErr = handle(ctx, AgentToolCall{
+			Name:      requestReviewToolName,
+			Arguments: json.RawMessage(`{"summary":"follow-up review"}`),
+		})
+		b.followUpRan = true
+	}
 	if b.swallowError {
 		if ctx.Err() != nil {
 			return AgentTurnResult{}, ctx.Err()
@@ -742,21 +771,55 @@ type stalledReviewBackend struct {
 	listModelsErr error
 	runTurnErr    error
 	runTurnCalls  int
+	gotReq        AgentTurnRequest
+	gotDeadline   time.Time
+	hasDeadline   bool
+	deltas        []string
+	failOnce      bool
+	started       chan struct{}
+	waitForCancel bool
 }
 
 func (b *stalledReviewBackend) ListModels(_ context.Context, _ AgentProcessRequest) ([]AgentModel, error) {
 	if b.listModelsErr != nil {
-		return nil, b.listModelsErr
+		err := b.listModelsErr
+		if b.failOnce {
+			b.listModelsErr = nil
+		}
+		return nil, err
 	}
 	return []AgentModel{{ID: "gpt-6-astra", Model: "gpt-6-astra", Default: true, SupportedReasoningEfforts: []string{"low", "medium", "high"}}}, nil
 }
 
-func (b *stalledReviewBackend) RunTurn(_ context.Context, _ AgentTurnRequest, _ AgentUpdateHandler) (AgentTurnResult, error) {
+func (b *stalledReviewBackend) RunTurn(ctx context.Context, req AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
 	b.runTurnCalls++
-	return AgentTurnResult{}, b.runTurnErr
+	b.gotReq = req
+	b.gotDeadline, b.hasDeadline = ctx.Deadline()
+	if b.started != nil {
+		close(b.started)
+	}
+	if b.waitForCancel {
+		<-ctx.Done()
+		return AgentTurnResult{}, ctx.Err()
+	}
+	if b.runTurnErr != nil {
+		err := b.runTurnErr
+		if b.failOnce {
+			b.runTurnErr = nil
+		}
+		return AgentTurnResult{}, err
+	}
+	for _, delta := range b.deltas {
+		if onUpdate != nil {
+			if err := onUpdate(AgentUpdate{Type: AgentUpdateMessageDelta, ItemID: "msg_1", Delta: delta}); err != nil {
+				return AgentTurnResult{}, err
+			}
+		}
+	}
+	return AgentTurnResult{}, nil
 }
 
-func TestInSessionRequestReviewPreservesClassifiedStartupFailure(t *testing.T) {
+func TestInSessionRequestReviewReturnsUnsuccessfulToolResultOnStartupFailure(t *testing.T) {
 	t.Parallel()
 	startupErr := backendcapacity.NewError(
 		backendcapacity.Scope{},
@@ -768,16 +831,19 @@ func TestInSessionRequestReviewPreservesClassifiedStartupFailure(t *testing.T) {
 		listModelsErr error
 		runTurnErr    error
 		wantRunTurns  int
+		wantSubstr    string
 	}{
 		{
-			name:         "review turn initialize stall routes to instance owner",
+			name:         "review turn initialize stall returns unsuccessful tool result",
 			runTurnErr:   startupErr,
 			wantRunTurns: 1,
+			wantSubstr:   "review turn failed",
 		},
 		{
-			name:          "review model resolution initialize stall routes to instance owner",
+			name:          "review model resolution initialize stall returns unsuccessful tool result",
 			listModelsErr: startupErr,
 			wantRunTurns:  0,
+			wantSubstr:    "resolve review model",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -806,6 +872,8 @@ func TestInSessionRequestReviewPreservesClassifiedStartupFailure(t *testing.T) {
 			}
 
 			cfg := config.Default()
+			cfg.Gate.SecurityAudit.Enabled = false
+			cfg.Gate.Validator.Enabled = false
 			cfg.Agents.Backends = []config.AgentBackend{
 				{ID: "primary", Kind: config.AgentBackendAntigravity},
 				{ID: "review-codex", Kind: config.AgentBackendCodex},
@@ -821,8 +889,8 @@ func TestInSessionRequestReviewPreservesClassifiedStartupFailure(t *testing.T) {
 				},
 			}, config.ModelSelection{})
 
-			primary := &requestReviewCallerBackend{swallowError: true}
-			reviewer := &stalledReviewBackend{listModelsErr: tc.listModelsErr, runTurnErr: tc.runTurnErr}
+			primary := &requestReviewCallerBackend{swallowError: true, runFollowUp: true}
+			reviewer := &stalledReviewBackend{listModelsErr: tc.listModelsErr, runTurnErr: tc.runTurnErr, failOnce: true, deltas: []string{"Approved after retry"}}
 			ws := &fakeWorkspaceBackend{info: workspace.Info{Path: repo}}
 			r, err := NewRunner(Dependencies{
 				Workflow:  config.Workflow{Config: cfg, Prompt: "Complete the issue"},
@@ -842,17 +910,227 @@ func TestInSessionRequestReviewPreservesClassifiedStartupFailure(t *testing.T) {
 				Mode:      RunModeImplement,
 				Issue:     connector.Issue{ID: "wi_review_stall", Identifier: "example#1", Title: "Review stall", State: "Rework"},
 			})
-			if !isClassifiedStartupFailure(primary.toolErr) {
-				t.Fatalf("request_review tool error = %v (result=%+v), want classified startup failure", primary.toolErr, primary.toolResult)
+			if isClassifiedStartupFailure(runErr) {
+				t.Fatalf("Run() error = %v, must not propagate nested reviewer startup failure", runErr)
 			}
-			capacityErr, classified := backendcapacity.As(runErr)
-			decision, ok := FailureDecision(runErr)
-			terminal := nativeTerminalFailure(runErr, time.Now(), false)
-			if !classified || capacityErr.Details.Type != backendcapacity.ErrorTypeTransientOverload || capacityErr.Details.Kind != backendcapacity.StartupTimeoutKind ||
-				!ok || decision.Outcome != "instance" || terminal == nil || terminal.ErrorClass != "backend_startup" ||
-				len(execution.verdicts) != 0 || reviewer.runTurnCalls != tc.wantRunTurns {
-				t.Fatalf("runErr=%v classified=%v capacity=%+v decision=%+v terminal=%+v verdicts=%+v runTurns=%d",
-					runErr, classified, capacityErr, decision, terminal, execution.verdicts, reviewer.runTurnCalls)
+			if primary.toolErr != nil {
+				t.Fatalf("request_review toolErr = %v, want nil", primary.toolErr)
+			}
+			if primary.toolResult.Success {
+				t.Fatalf("request_review toolResult.Success = true, want false (cannot count as approval)")
+			}
+			if !strings.Contains(primary.toolResult.Content, tc.wantSubstr) || !strings.Contains(primary.toolResult.Content, "codex initialize") {
+				t.Fatalf("request_review toolResult.Content = %q, want %q and startup failure cause", primary.toolResult.Content, tc.wantSubstr)
+			}
+			if primary.toolCtxCanceled || !primary.followUpRan || primary.followUpErr != nil || !primary.followUpResult.Success {
+				t.Fatalf("toolCtxCanceled=%v followUpRan=%v followUpErr=%v followUpResult=%+v, want caller context live and follow-up action succeeded",
+					primary.toolCtxCanceled, primary.followUpRan, primary.followUpErr, primary.followUpResult)
+			}
+			if reviewer.runTurnCalls != tc.wantRunTurns+1 {
+				t.Fatalf("reviewer.runTurnCalls = %d, want %d (initial + follow-up)", reviewer.runTurnCalls, tc.wantRunTurns+1)
+			}
+		})
+	}
+	t.Run("true caller cancellation still stops the turn", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		for _, args := range [][]string{
+			{"init"},
+			{"config", "user.name", "Test"},
+			{"config", "user.email", "test@example.com"},
+		} {
+			cmd := exec.CommandContext(t.Context(), "git", args...)
+			cmd.Dir = repo
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+			}
+		}
+		if err := os.WriteFile(filepath.Join(repo, "hello.txt"), []byte("v1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"add", "hello.txt"}, {"commit", "-m", "init"}} {
+			cmd := exec.CommandContext(t.Context(), "git", args...)
+			cmd.Dir = repo
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+			}
+		}
+		cfg := config.Default()
+		cfg.Gate.SecurityAudit.Enabled = false
+		cfg.Gate.Validator.Enabled = false
+		cfg.Agents.Backends = []config.AgentBackend{
+			{ID: "primary", Kind: config.AgentBackendAntigravity},
+			{ID: "review-codex", Kind: config.AgentBackendCodex},
+		}
+		cfg.Agents.Routes = []config.AgentRoute{
+			{Name: "default", Role: RoleCode, Backend: "primary", Default: true},
+			{Name: "review", Role: RoleReview, Backend: "review-codex"},
+		}
+		cfg.Agents.ModelSelection = config.ResolveModelSelection(config.ModelSelection{
+			Enabled: new(true),
+			Stages: map[string]config.ModelSelectionStage{
+				RoleReview: {Backend: new(config.AgentBackendCodex), Model: new("gpt-6-astra"), Effort: new("medium")},
+			},
+		}, config.ModelSelection{})
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		started := make(chan struct{})
+		primary := &requestReviewCallerBackend{swallowError: true}
+		reviewer := &stalledReviewBackend{started: started, waitForCancel: true}
+		ws := &fakeWorkspaceBackend{info: workspace.Info{Path: repo}}
+		r, err := NewRunner(Dependencies{
+			Workflow:  config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+			Workspace: ws,
+			AgentBackends: map[string]AgentBackend{
+				"primary":      primary,
+				"review-codex": reviewer,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRunner() error = %v", err)
+		}
+		go func() {
+			<-started
+			cancel()
+		}()
+		_, runErr := r.Run(ctx, RunRequest{
+			Execution: &deadlineRoundExecution{},
+			Mode:      RunModeImplement,
+			Issue:     connector.Issue{ID: "wi_review_cancel", Identifier: "example#3", Title: "Review cancel", State: "Rework"},
+		})
+		if !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", runErr)
+		}
+		if reviewer.runTurnCalls != 1 {
+			t.Fatalf("reviewer.runTurnCalls = %d, want 1 (canceled during active review)", reviewer.runTurnCalls)
+		}
+	})
+}
+
+func TestInSessionRequestReviewNoImplicitTenMinuteFallbackAndBoundsLargeOutput(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.name", "Test"},
+		{"config", "user.email", "test@example.com"},
+	} {
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "hello.txt"), []byte("v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "hello.txt"}, {"commit", "-m", "init"}} {
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	parentDeadline := time.Now().Add(90 * time.Minute)
+	for _, tc := range []struct {
+		name               string
+		validatorTimeoutMS int
+		wantTurnTimeout    time.Duration
+	}{
+		{
+			name:               "unconfigured validator timeout inherits parent deadline without 10m fallback",
+			validatorTimeoutMS: 0,
+			wantTurnTimeout:    0,
+		},
+		{
+			name:               "explicit validator timeout passed once via TurnTimeout without duplicate MaxDuration",
+			validatorTimeoutMS: int((25 * time.Minute) / time.Millisecond),
+			wantTurnTimeout:    25 * time.Minute,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := config.Default()
+			cfg.Gate.SecurityAudit.Enabled = false
+			cfg.Gate.Validator.Enabled = false
+			cfg.Gate.Validator.TurnTimeoutMS = tc.validatorTimeoutMS
+			cfg.Agents.Backends = []config.AgentBackend{
+				{ID: "primary", Kind: config.AgentBackendAntigravity},
+				{ID: "review-codex", Kind: config.AgentBackendCodex},
+			}
+			cfg.Agents.Routes = []config.AgentRoute{
+				{Name: "default", Role: RoleCode, Backend: "primary", Default: true},
+				{Name: "review", Role: RoleReview, Backend: "review-codex"},
+			}
+			cfg.Agents.ModelSelection = config.ResolveModelSelection(config.ModelSelection{
+				Enabled: new(true),
+				Stages: map[string]config.ModelSelectionStage{
+					RoleReview: {Backend: new(config.AgentBackendCodex), Model: new("gpt-6-astra"), Effort: new("medium")},
+				},
+			}, config.ModelSelection{})
+
+			largeChunk := strings.Repeat("x", 600<<10)
+			middleFinding := "\nMIDDLE_BLOCKING_P1: race condition in worker\n"
+			primary := &requestReviewCallerBackend{swallowError: true}
+			reviewer := &stalledReviewBackend{
+				deltas: []string{"START_REVIEW_HEADER\n", largeChunk, middleFinding, largeChunk, "\nEND_VERDICT: P1 issue found"},
+			}
+			ws := &fakeWorkspaceBackend{info: workspace.Info{Path: repo}}
+			r, err := NewRunner(Dependencies{
+				Workflow:  config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+				Workspace: ws,
+				AgentBackends: map[string]AgentBackend{
+					"primary":      primary,
+					"review-codex": reviewer,
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewRunner() error = %v", err)
+			}
+
+			ctx, cancel := context.WithDeadline(t.Context(), parentDeadline)
+			defer cancel()
+			_, runErr := r.Run(ctx, RunRequest{
+				Execution: &deadlineRoundExecution{},
+				Mode:      RunModeImplement,
+				Issue:     connector.Issue{ID: "wi_review_large", Identifier: "example#2", Title: "Large review", State: "Rework"},
+			})
+			if isClassifiedStartupFailure(runErr) {
+				t.Fatalf("Run() error = %v, unexpected startup failure", runErr)
+			}
+			if primary.toolErr != nil || !primary.toolResult.Success {
+				t.Fatalf("request_review toolErr=%v toolResult=%+v, want success", primary.toolErr, primary.toolResult)
+			}
+			if reviewer.gotReq.TurnTimeout != tc.wantTurnTimeout || reviewer.gotReq.MaxDuration != 0 {
+				t.Fatalf("reviewer TurnTimeout=%v MaxDuration=%v, want TurnTimeout=%v MaxDuration=0",
+					reviewer.gotReq.TurnTimeout, reviewer.gotReq.MaxDuration, tc.wantTurnTimeout)
+			}
+			if !reviewer.hasDeadline || time.Until(reviewer.gotDeadline) < 30*time.Minute {
+				t.Fatalf("reviewer ctx deadline = %v (has=%v), want inherited parent deadline past 10m fallback", reviewer.gotDeadline, reviewer.hasDeadline)
+			}
+			var resp requestReviewResponse
+			if err := json.Unmarshal([]byte(primary.toolResult.Content), &resp); err != nil {
+				t.Fatalf("unmarshal response: %v", err)
+			}
+			if !resp.Truncated || resp.TotalBytes <= requestReviewMaxDiffBytes || resp.FullReviewPath == "" {
+				t.Fatalf("resp.Truncated=%v TotalBytes=%d FullReviewPath=%q, want truncated with managed scratch spill path", resp.Truncated, resp.TotalBytes, resp.FullReviewPath)
+			}
+			if primary.spilledReadErr != nil {
+				t.Fatalf("caller failed to read FullReviewPath %q during turn: %v", resp.FullReviewPath, primary.spilledReadErr)
+			}
+			if !strings.Contains(primary.spilledContent, "MIDDLE_BLOCKING_P1: race condition in worker") {
+				t.Fatalf("FullReviewPath missing middle blocking finding")
+			}
+			if _, statErr := os.Stat(resp.FullReviewPath); !os.IsNotExist(statErr) {
+				t.Fatalf("FullReviewPath %q still exists after turn exit (statErr=%v), want automatic scratch cleanup", resp.FullReviewPath, statErr)
+			}
+			if len(resp.Review) > requestReviewMaxDiffBytes {
+				t.Fatalf("len(resp.Review) = %d, want <= %d", len(resp.Review), requestReviewMaxDiffBytes)
+			}
+			if !strings.Contains(resp.Review, "START_REVIEW_HEADER") || !strings.Contains(resp.Review, runtimeoutput.Marker) || !strings.Contains(resp.Review, "END_VERDICT: P1 issue found") {
+				t.Fatalf("resp.Review missing preserved head/marker/tail")
 			}
 		})
 	}

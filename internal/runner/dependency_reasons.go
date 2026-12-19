@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 
 	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -91,15 +93,29 @@ func (r *Runner) generateTextTurn(ctx context.Context, backend AgentBackend, req
 }
 
 func (r *Runner) generateTextTurnResult(ctx context.Context, backend AgentBackend, request AgentTurnRequest, execution Execution, backendKind string, maxBytes int, onUpdate AgentUpdateHandler) (string, AgentTurnResult, error) {
+	text, _, _, _, result, err := r.generateTextTurnCore(ctx, backend, request, execution, backendKind, maxBytes, false, "", onUpdate)
+	return text, result, err
+}
+
+func (r *Runner) generateBoundedTextTurn(ctx context.Context, backend AgentBackend, request AgentTurnRequest, execution Execution, backendKind string, maxBytes int, spillDir string, onUpdate AgentUpdateHandler) (string, bool, int, string, error) {
+	text, truncated, totalBytes, spillPath, _, err := r.generateTextTurnCore(ctx, backend, request, execution, backendKind, maxBytes, true, spillDir, onUpdate)
+	return text, truncated, totalBytes, spillPath, err
+}
+
+func (r *Runner) generateTextTurnCore(ctx context.Context, backend AgentBackend, request AgentTurnRequest, execution Execution, backendKind string, maxBytes int, boundOnLimit bool, spillDir string, onUpdate AgentUpdateHandler) (string, bool, int, string, AgentTurnResult, error) {
 	if err := reconcilePendingUsage(ctx, execution); err != nil {
-		return "", AgentTurnResult{}, err
+		return "", false, 0, "", AgentTurnResult{}, err
 	}
+	request.activeScratchDir = nil
 	ctx, finish := (AgentProcessRequest{Workspace: request.Workspace, TempDir: request.TempDir}).OwnProviderLaunch(ctx)
 	startedAt := time.Now().UTC()
 	if r != nil && r.now != nil {
 		startedAt = r.now().UTC()
 	}
 	var text strings.Builder
+	bounded := runtimeoutput.NewBuffer(runtimeoutput.Policy{MaxBytes: maxBytes})
+	spill := newReviewSpill(spillDir)
+	boundedTruncated := false
 	lastItem := ""
 	usage := RunResult{Model: request.Model}
 	if usage.Model == "" {
@@ -121,12 +137,34 @@ func (r *Runner) generateTextTurnResult(ctx context.Context, backend AgentBacken
 			}
 			if key != lastItem {
 				text.Reset()
+				bounded = runtimeoutput.NewBuffer(runtimeoutput.Policy{MaxBytes: maxBytes})
+				r.cleanupReviewSpill(spill)
+				spill = newReviewSpill(spillDir)
+				boundedTruncated = false
 				lastItem = key
 			}
-			if text.Len()+len(update.Delta) > maxBytes {
-				return ErrGeneratedTextLimitExceeded
+			if boundOnLimit {
+				if boundedTruncated {
+					bounded.Append(update.Delta)
+					if writeErr := spill.Write("", update.Delta); writeErr != nil {
+						return writeErr
+					}
+				} else {
+					before := bounded.Text()
+					bounded.Append(update.Delta)
+					if bounded.Text().Truncation != nil {
+						boundedTruncated = true
+						if writeErr := spill.Write(before.Value, update.Delta); writeErr != nil {
+							return writeErr
+						}
+					}
+				}
+			} else {
+				if text.Len()+len(update.Delta) > maxBytes {
+					return ErrGeneratedTextLimitExceeded
+				}
+				text.WriteString(update.Delta)
 			}
-			text.WriteString(update.Delta)
 		}
 		if onUpdate != nil {
 			return onUpdate(update)
@@ -146,12 +184,97 @@ func (r *Runner) generateTextTurnResult(ctx context.Context, backend AgentBacken
 	finishErr := finish(turnOutcome)
 	var ownership *providerLaunchOwnershipError
 	if isolatedTextGen && cleanupErr == nil && usageErr == nil && !errors.As(finishErr, &ownership) {
-		return "", result, &textGenerationError{err: finishErr}
+		r.cleanupReviewSpill(spill)
+		return "", false, 0, "", result, &textGenerationError{err: finishErr}
 	}
 	if combined := errors.Join(finishErr, usageErr); combined != nil {
-		return "", result, combined
+		r.cleanupReviewSpill(spill)
+		return "", false, 0, "", result, combined
 	}
-	return strings.TrimSpace(text.String()), result, nil
+	if boundOnLimit {
+		spillPath, closeErr := spill.Close()
+		if closeErr != nil {
+			r.cleanupReviewSpill(spill)
+			return "", false, 0, "", result, closeErr
+		}
+		out := bounded.Text()
+		if out.Truncation != nil {
+			return strings.TrimSpace(out.Value), true, out.Truncation.OriginalBytes, spillPath, result, nil
+		}
+		r.cleanupReviewSpill(spill)
+		return strings.TrimSpace(out.Value), false, len(out.Value), "", result, nil
+	}
+	return strings.TrimSpace(text.String()), false, text.Len(), "", result, nil
+}
+
+type reviewSpill struct {
+	dir  string
+	file *os.File
+	path string
+}
+
+func newReviewSpill(dir string) *reviewSpill {
+	return &reviewSpill{dir: strings.TrimSpace(dir)}
+}
+
+func (r *Runner) cleanupReviewSpill(s *reviewSpill) {
+	if s == nil {
+		return
+	}
+	if err := s.Cleanup(); err != nil && r != nil && r.logger != nil {
+		r.logger.Warn("cleanup review spill file failed", "error", err)
+	}
+}
+
+func (s *reviewSpill) Write(prefix, delta string) error {
+	if s.dir == "" {
+		return nil
+	}
+	if s.file == nil {
+		f, err := os.CreateTemp(s.dir, "detent-review-*.txt")
+		if err != nil {
+			return fmt.Errorf("create review spill file: %w", err)
+		}
+		s.file = f
+		s.path = f.Name()
+		if prefix != "" {
+			if _, err := io.WriteString(f, prefix); err != nil {
+				return fmt.Errorf("write review spill prefix: %w", err)
+			}
+		}
+	}
+	if delta != "" {
+		if _, err := io.WriteString(s.file, delta); err != nil {
+			return fmt.Errorf("write review spill file: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *reviewSpill) Close() (string, error) {
+	if s.file != nil {
+		err := s.file.Close()
+		s.file = nil
+		if err != nil {
+			return "", fmt.Errorf("close review spill file: %w", err)
+		}
+	}
+	return s.path, nil
+}
+
+func (s *reviewSpill) Cleanup() error {
+	var closeErr, removeErr error
+	if s.file != nil {
+		closeErr = s.file.Close()
+		s.file = nil
+	}
+	if s.path != "" {
+		if err := os.Remove(s.path); err != nil && !os.IsNotExist(err) {
+			removeErr = err
+		}
+		s.path = ""
+	}
+	return errors.Join(closeErr, removeErr)
 }
 
 type textGenerationBackend struct {

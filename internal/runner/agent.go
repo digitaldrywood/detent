@@ -997,10 +997,17 @@ func runAgentBackendTurnWithToolsUsingLimitPreservingScratch(
 		return AgentTurnResult{}, nil, fmt.Errorf("prepare worker scratch: %w", err)
 	}
 	request.TempDir = tempDir
+	if request.activeScratchDir != nil {
+		dir := tempDir
+		request.activeScratchDir.Store(&dir)
+	}
 	if !request.ReadOnly {
 		request.ExtraWritableRoots = append(slices.Clone(request.ExtraWritableRoots), tempDir)
 	}
 	cleanupScratch := func() error {
+		if request.activeScratchDir != nil {
+			request.activeScratchDir.Store(nil)
+		}
 		if cleanupErr := workspace.CleanupWorkerScratch(context.WithoutCancel(ctx), workspacePath, tempDir); cleanupErr != nil {
 			return fmt.Errorf("cleanup worker scratch: %w", cleanupErr)
 		}
@@ -1142,6 +1149,7 @@ func (r *Runner) runAgentTurn(
 		turnRequest.Resume = AgentResume{}
 	}
 	turnRequest.reserveScratch = r.reserveSessionWorkerScratch(detentSessionID, info.Path, "")
+	turnRequest.activeScratchDir = runRequest.activeScratchDir
 	providerResume := turnRequest.Resume
 	usage := runobserve.NewSessionTokenUsageWithBaseline(!agentResumeEmpty(providerResume), runRequest.resumedThreadBaseline)
 	usageReport := &turnUsageReporter{startedAt: r.now(), sourceID: sessionUsageSourceID(detentSessionID, runRequest.sessionUsageTurn)}
@@ -1171,19 +1179,7 @@ func (r *Runner) runAgentTurn(
 			r.logger.Warn("turn observation deferred", "issue_id", runRequest.Issue.ID, "error", err)
 		})
 	}
-	turnCtx, cancelTurn := context.WithCancelCause(turnCtx)
-	defer cancelTurn(nil)
 	toolHandler := runRequest.AgentToolHandler
-	if toolHandler != nil {
-		baseHandler := toolHandler
-		toolHandler = func(toolCtx context.Context, call AgentToolCall) (AgentToolResult, error) {
-			res, err := baseHandler(toolCtx, call)
-			if isClassifiedStartupFailure(err) {
-				cancelTurn(err)
-			}
-			return res, err
-		}
-	}
 	var liveDiff atomic.Pointer[liveDiffSnapshot]
 	if observe != nil && runRequest.OnUsageUpdate != nil {
 		var diffProgress agentRunProgress
@@ -1301,15 +1297,6 @@ func (r *Runner) runAgentTurn(
 
 		return nil
 	}), r.turnLimit)
-	if cause := context.Cause(turnCtx); isClassifiedStartupFailure(cause) {
-		if turnErr == nil || !isClassifiedStartupFailure(turnErr) {
-			if errors.Is(turnErr, context.Canceled) {
-				turnErr = cause
-			} else {
-				turnErr = errors.Join(cause, turnErr)
-			}
-		}
-	}
 	if finishObservations != nil {
 		turnErr = errors.Join(turnErr, sanitizeGuardCancellation(turnErr, finishObservations()))
 	}

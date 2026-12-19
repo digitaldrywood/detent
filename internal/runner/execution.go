@@ -454,6 +454,9 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (retResult Ru
 	if req.activeWorkspacePath == nil {
 		req.activeWorkspacePath = &atomic.Pointer[string]{}
 	}
+	if req.activeScratchDir == nil {
+		req.activeScratchDir = &atomic.Pointer[string]{}
+	}
 	if tools, handler := r.inSessionReviewTools(&req); len(tools) != 0 {
 		previous := req.AgentToolHandler
 		req.AgentTools = append(append([]AgentTool(nil), req.AgentTools...), tools...)
