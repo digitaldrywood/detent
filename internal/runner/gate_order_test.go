@@ -1334,9 +1334,11 @@ func TestValidateNativeChangeSiblingCancellationNotInfrastructureFailure(t *test
 	const headSHA = "3333333333333333333333333333333333333333"
 
 	tests := []struct {
-		name        string
-		rejectStage string
-		cancelStage string
+		name                  string
+		rejectStage           string
+		cancelStage           string
+		validatorFinishes1st  bool
+		wantValidatorFeedback string
 	}{
 		{
 			name:        "review rejection cancels validator with plain context canceled git error",
@@ -1349,9 +1351,28 @@ func TestValidateNativeChangeSiblingCancellationNotInfrastructureFailure(t *test
 			cancelStage: "security_audit",
 		},
 		{
+			name:                 "review rejection skips validator publication when validator finished first",
+			rejectStage:          "review",
+			cancelStage:          "security_audit",
+			validatorFinishes1st: true,
+		},
+		{
 			name:        "validator rejection cancels security audit with plain context canceled git error",
 			rejectStage: "validator",
 			cancelStage: "security_audit",
+		},
+		{
+			name:                  "validator-first rework with canceled reviewer skips validator publish and carries feedback",
+			rejectStage:           "validator",
+			cancelStage:           "review",
+			wantValidatorFeedback: "Validator finding",
+		},
+		{
+			name:                  "review and validator both rejecting skips validator publish and carries validator feedback",
+			rejectStage:           "both",
+			cancelStage:           "security_audit",
+			validatorFinishes1st:  true,
+			wantValidatorFeedback: "Validator finding",
 		},
 	}
 
@@ -1370,17 +1391,39 @@ func TestValidateNativeChangeSiblingCancellationNotInfrastructureFailure(t *test
 				headSHA:   headSHA,
 			}
 			enteredCancel := make(chan struct{})
-			if tc.cancelStage == "validator" {
+			var enteredCancelOnce sync.Once
+			validatorFinished := make(chan struct{})
+			reviewFinished := make(chan struct{})
+			switch tc.cancelStage {
+			case "validator":
 				exec.onValVer = func(ctx context.Context) (NativeValidation, error) {
-					close(enteredCancel)
+					enteredCancelOnce.Do(func() { close(enteredCancel) })
 					<-ctx.Done()
 					return NativeValidation{}, errors.New("git rev-parse --verify HEAD failed: context canceled")
 				}
-			} else {
+			case "security_audit":
 				exec.onAuditVer = func(ctx context.Context) (NativeValidation, error) {
-					close(enteredCancel)
+					enteredCancelOnce.Do(func() { close(enteredCancel) })
 					<-ctx.Done()
 					return NativeValidation{}, errors.New("git rev-parse --verify HEAD failed: context canceled")
+				}
+			}
+			if tc.validatorFinishes1st {
+				exec.onRecordStep = func(stepCtx context.Context, receipt tracker.NativeStepReceipt) {
+					switch receipt.Step {
+					case "validator":
+						close(validatorFinished)
+						if tc.rejectStage == "both" {
+							select {
+							case <-reviewFinished:
+							case <-stepCtx.Done():
+							}
+						}
+					case "review":
+						if tc.rejectStage == "both" {
+							close(reviewFinished)
+						}
+					}
 				}
 			}
 
@@ -1390,23 +1433,35 @@ func TestValidateNativeChangeSiblingCancellationNotInfrastructureFailure(t *test
 					if err := emit(AgentUpdate{Type: AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 7000 + turn, GroupID: 7000 + turn, StartedAt: t0}}); err != nil {
 						return err
 					}
+					if tc.cancelStage == "review" && strings.Contains(req.Prompt, "independent Detent implementation reviewer") {
+						enteredCancelOnce.Do(func() { close(enteredCancel) })
+						<-turnCtx.Done()
+						return turnCtx.Err()
+					}
 					select {
 					case <-enteredCancel:
 					case <-turnCtx.Done():
 						return turnCtx.Err()
+					}
+					if tc.validatorFinishes1st && strings.Contains(req.Prompt, "independent Detent implementation reviewer") {
+						select {
+						case <-validatorFinished:
+						case <-turnCtx.Done():
+							return turnCtx.Err()
+						}
 					}
 					var delta string
 					switch {
 					case strings.Contains(req.Prompt, "independent security auditor"):
 						delta = `{"verdict":"pass","summary":"No findings","findings":[]}`
 					case strings.Contains(req.Prompt, "independent Detent implementation reviewer"):
-						if tc.rejectStage == "review" {
+						if tc.rejectStage == "review" || tc.rejectStage == "both" {
 							delta = `{"verdict":"rework","score":0.3,"summary":"Review defect","findings":[{"severity":"p1","body":"Review finding"}],"criteria_evidence":[]}`
 						} else {
 							delta = `{"verdict":"pass","score":1.0,"summary":"Review passed","findings":[],"criteria_evidence":[]}`
 						}
 					case strings.Contains(req.Prompt, "Detent validator-agent"):
-						if tc.rejectStage == "validator" {
+						if tc.rejectStage == "validator" || tc.rejectStage == "both" {
 							delta = `{"verdict":"rework","score":0.3,"summary":"Validation defect","findings":[{"severity":"p1","body":"Validator finding"}],"criteria_evidence":[]}`
 						} else {
 							delta = `{"verdict":"pass","score":1.0,"summary":"Validation passed","findings":[],"criteria_evidence":[]}`
@@ -1453,7 +1508,7 @@ func TestValidateNativeChangeSiblingCancellationNotInfrastructureFailure(t *test
 
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			err = r.validateNativeChange(ctx, RunRequest{
+			findings, err := r.validateNativeChangeWithFindings(ctx, RunRequest{
 				Execution: exec,
 				Issue:     connector.Issue{ID: "native", Identifier: "native#1"},
 				Mode:      RunModeImplement,
@@ -1464,22 +1519,35 @@ func TestValidateNativeChangeSiblingCancellationNotInfrastructureFailure(t *test
 				},
 			})
 			if err != nil {
-				t.Fatalf("validateNativeChange() error = %v, want nil (sibling cancellation must not become ErrValidatorInfrastructure)", err)
+				t.Fatalf("validateNativeChangeWithFindings() error = %v, want nil (sibling cancellation must not become ErrValidatorInfrastructure)", err)
 			}
 			if ws.validationCalls != 0 {
 				t.Fatalf("gate.run calls = %d, want 0", ws.validationCalls)
 			}
-			if tc.cancelStage == "validator" && exec.validatorRecorded {
-				t.Fatal("cancelled validator unexpectedly recorded approval/result")
+			if (tc.cancelStage == "validator" || tc.cancelStage == "review" || tc.rejectStage == "review" || tc.rejectStage == "both") && exec.validatorRecorded {
+				t.Fatal("validator unexpectedly recorded approval/result without passing implementation review")
+			}
+			if tc.wantValidatorFeedback != "" {
+				feedback := findings.reworkFeedback(&NativeChange{VersionID: "ver_cancel", HeadSHA: headSHA}, nil, "Done.\n```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```")
+				if !strings.Contains(feedback, tc.wantValidatorFeedback) {
+					t.Fatalf("reworkFeedback = %q, want %q", feedback, tc.wantValidatorFeedback)
+				}
 			}
 			if tc.cancelStage == "security_audit" && exec.auditRecorded {
 				t.Fatal("cancelled security_audit unexpectedly recorded approval/result")
 			}
-			if tc.rejectStage == "review" && (exec.reviewResult == nil || exec.reviewResult.Verdict != gate.ValidatorVerdictRework) {
+			if (tc.rejectStage == "review" || tc.rejectStage == "both") && (exec.reviewResult == nil || exec.reviewResult.Verdict != gate.ValidatorVerdictRework) {
 				t.Fatalf("review rejection not recorded: %+v", exec.reviewResult)
 			}
-			if tc.rejectStage == "validator" && (exec.validatorResult == nil || exec.validatorResult.Verdict != gate.ValidatorVerdictRework) {
-				t.Fatalf("validator rejection not recorded: %+v", exec.validatorResult)
+			if tc.rejectStage == "validator" {
+				recordedRework := exec.validatorResult != nil && exec.validatorResult.Verdict == gate.ValidatorVerdictRework
+				carriedRework := findings.validator != nil && findings.validator.Verdict == gate.ValidatorVerdictRework
+				if tc.cancelStage == "review" && !carriedRework {
+					t.Fatalf("validator rejection not carried as feedback: %+v", findings.validator)
+				}
+				if tc.cancelStage != "review" && !recordedRework && !carriedRework {
+					t.Fatalf("validator rejection lost: recorded=%+v carried=%+v", exec.validatorResult, findings.validator)
+				}
 			}
 		})
 	}
