@@ -144,10 +144,12 @@ func (e *nativeExecution) coalesceBufferedObservation() (bool, error) {
 	if last.Type != "run.observed" || last.Worker != nil || last.Data.Handoff != nil || last.Data.Outcome != "" {
 		return false, nil
 	}
-	if !reflect.DeepEqual(last.Data.Usage, e.data.Usage) {
+	outboundUsage := e.outboundUsageLocked(false, time.Time{}, last.Data.Sequence)
+	if !reflect.DeepEqual(last.Data.Usage, outboundUsage) {
 		return false, nil
 	}
 	data := e.data
+	data.Usage = outboundUsage
 	data.Sequence = last.Data.Sequence
 	data.Outcome = ""
 	data.Handoff = nil

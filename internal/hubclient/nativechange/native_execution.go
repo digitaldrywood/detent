@@ -62,6 +62,7 @@ type nativeExecution struct {
 	reconnecting          bool
 	validation            *gate.CommandResult
 	usageStartedAt        time.Time
+	usageSources          []tracker.NativeUsage
 	artifacts             nativeArtifacts
 	scheduler             *executionAuthority
 	claim                 nativeClaim
@@ -992,6 +993,9 @@ func (e *nativeExecution) finish(ctx context.Context, outcome string) (err error
 	if preparationErr != nil || e.change != nil && e.change.VersionError != "" {
 		outcome = "failed"
 	}
+	if e.pending != nil && e.pending.Type == "run.finished" {
+		return errors.Join(preparationErr, e.flush(ctx))
+	}
 	if e.data.Outcome != "" {
 		return preparationErr
 	}
@@ -1442,17 +1446,7 @@ func (e *nativeExecution) appendFlushedEvent(ctx context.Context, kind, outcome 
 		e.activityBoundary(at, outcome)
 	}
 	data := e.data
-	if kind == "run.finished" {
-		data.Usage = correctUnsourcedUsage(data.Usage, data.Sequence+1)
-		for i := range data.Usage {
-			if data.Usage[i].SourceID != "" {
-				continue
-			}
-			data.Usage[i].From = e.usageStartedAt
-			data.Usage[i].To, data.Usage[i].ReportedAt = at, at
-			data.Usage[i].Revision = data.Sequence + 1
-		}
-	}
+	data.Usage = e.outboundUsageLocked(kind == "run.finished", at, data.Sequence+1)
 	data.Sequence++
 	data.Outcome = outcome
 	if kind == "run.finished" {
@@ -1668,13 +1662,8 @@ func (e *nativeExecution) flushPending(ctx context.Context) (err error) {
 	}
 	checkpoint := e.data.Handoff
 	runtime := e.data.Runtime
-	observedUsage := e.data.Usage
+	e.usageSourcesLocked()
 	e.data = e.pending.Data
-	for _, entry := range observedUsage {
-		if entry.SourceID != "" {
-			e.data.Usage = mergeNativeUsage(e.data.Usage, entry)
-		}
-	}
 	if e.data.Runtime != nil {
 		e.runtimePublishedAt = e.data.Runtime.HeartbeatAt
 	}

@@ -789,6 +789,7 @@ type RunResult struct {
 	// version: landed it, or refused with a reason a person acts on. It is
 	// nil for every other run.
 	NativeLanding              *NativeLanding
+	PendingUsage               []tracker.NativeUsage
 	budgetProjection           *dispatchBudgetProjection
 	terminalFailure            *tracker.NativeTerminalFailure
 	reusedDispositionAttemptID string

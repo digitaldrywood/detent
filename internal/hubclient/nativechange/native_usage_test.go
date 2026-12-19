@@ -108,6 +108,7 @@ func TestCorrectUnsourcedUsage(t *testing.T) {
 	audit := session
 	audit.SourceID, audit.Revision, audit.From, audit.To, audit.ReportedAt = "session_202_chunk_0", 4, start.Add(5*time.Minute), start.Add(9*time.Minute), start.Add(9*time.Minute)
 	attribution := tracker.NativeUsage{Provider: "codex", Model: "gpt-6.1-sol", Input: 70, CachedInput: 30, Output: 5, CostEstimate: 0.25, Currency: "USD"}
+	nested := tracker.NativeUsage{Provider: "codex", Model: "gpt-6.1-sol", Input: 70, CachedInput: 30, Output: 5, CostEstimate: 0.25, Currency: "USD", SourceID: "text_7", UsageKind: "incremental", Revision: 1, From: start.Add(time.Minute), To: start.Add(2 * time.Minute), ReportedAt: start.Add(2 * time.Minute)}
 	progress := tracker.NativeUsage{Provider: "codex", Model: "provider_default", Input: 40, Output: 2, CostEstimate: 0.1, Currency: "USD"}
 	euro := attribution
 	euro.Currency = "EUR"
@@ -121,6 +122,8 @@ func TestCorrectUnsourcedUsage(t *testing.T) {
 		want  []tracker.NativeUsage
 	}{
 		{name: "unsourced turn folds into the session of its model", usage: []tracker.NativeUsage{session, attribution}, want: []tracker.NativeUsage{corrected}},
+		{name: "overlapping sourced text turn folds into the containing session", usage: []tracker.NativeUsage{session, nested}, want: []tracker.NativeUsage{corrected}},
+		{name: "non-overlapping sourced turns stay separate", usage: []tracker.NativeUsage{session, audit}, want: []tracker.NativeUsage{session, audit}},
 		{name: "order of reports does not matter", usage: []tracker.NativeUsage{attribution, session}, want: []tracker.NativeUsage{corrected}},
 		{name: "the latest source of the model is corrected", usage: []tracker.NativeUsage{session, audit, attribution}, want: []tracker.NativeUsage{session, latest}},
 		{name: "another model keeps its own attempt row", usage: []tracker.NativeUsage{session, progress}, want: []tracker.NativeUsage{session, progress}},
@@ -175,15 +178,15 @@ func TestNativeExecutionRecordUsage(t *testing.T) {
 	if err := execution.RecordUsage(t.Context(), entry); err != nil {
 		t.Fatalf("RecordUsage() = %v, want nil", err)
 	}
-	if len(execution.data.Usage) != 1 || execution.data.Usage[0].Input != 200 || execution.data.Usage[0].Output != 24 {
-		t.Fatalf("accumulated usage = %+v, want one entry of 200 input and 24 output", execution.data.Usage)
+	if len(execution.usageSources) != 1 || execution.usageSources[0].Input != 200 || execution.usageSources[0].Output != 24 {
+		t.Fatalf("accumulated usage = %+v, want one entry of 200 input and 24 output", execution.usageSources)
 	}
 	// A provider or model the runner could not name is not usable usage.
 	if err := execution.RecordUsage(t.Context(), tracker.NativeUsage{Input: 10}); err != nil {
 		t.Fatalf("RecordUsage(nameless) = %v, want nil", err)
 	}
-	if len(execution.data.Usage) != 1 {
-		t.Fatalf("usage after a nameless report = %+v, want it unchanged", execution.data.Usage)
+	if len(execution.usageSources) != 1 {
+		t.Fatalf("usage after a nameless report = %+v, want it unchanged", execution.usageSources)
 	}
 	first := procgroup.Usage{PeakMemoryBytes: 4096, UserCPUSeconds: 1.25, SystemCPUSeconds: 0.5, WallSeconds: 2}
 	execution.RecordProcessUsage(first)
@@ -331,5 +334,237 @@ func TestNativeUsageBudgetRefusalKeepsTurnLive(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestNativeUsageFinishThenReasonCorrectionDoesNotDoubleCount(t *testing.T) {
+	t.Parallel()
+	hub := newNativeChangeHub(t, true)
+	source := hub.createInProgress(t, "Finish then reason correction usage")
+	blocker, err := hub.admin.CreateIssue(t.Context(), tracker.CreateIssue{Mutation: nativeMutationKey(), Title: "Foundation", Body: "Foundation context", State: "Done"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dependent, err := hub.native.Issue(t.Context(), tracker.NativeWorkItemID(source.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.admin.Dependency(t.Context(), dependent.WorkItemID, tracker.DependencyMutation{Mutation: nativeMutationKey(), ExpectedRevision: dependent.Revision, RelatedWorkItemID: blocker.WorkItemID, Operation: "add"}); err != nil {
+		t.Fatal(err)
+	}
+	claimed := hub.claim(t, source.ID)
+	execution := hub.scheduler.RunExecution(claimed.ID).(*nativeExecution)
+
+	if err := execution.Start(t.Context(), tracker.NativeExecutionIdentity{Role: "implement", Backend: "codex", Model: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	startedPage, err := hub.admin.AttemptsDetailPage(t.Context(), dependent.WorkItemID, "", 100)
+	if err != nil || len(startedPage.Items) != 1 {
+		t.Fatalf("started attempts = %+v, err = %v", startedPage.Items, err)
+	}
+	t0 := startedPage.Items[0].StartedAt
+	unit := time.Now().UTC().Sub(t0) / 10
+	if unit < time.Microsecond {
+		unit = time.Microsecond
+	}
+	var clockMu sync.Mutex
+	var overrideNow time.Time
+	setNow := func(at time.Time) {
+		clockMu.Lock()
+		overrideNow = at
+		clockMu.Unlock()
+	}
+	execution.scheduler.now = func() time.Time {
+		clockMu.Lock()
+		at := overrideNow
+		clockMu.Unlock()
+		if !at.IsZero() {
+			return at
+		}
+		return time.Now().UTC()
+	}
+
+	setNow(t0.Add(4 * unit))
+	if err := execution.RecordUsage(t.Context(), tracker.NativeUsage{
+		Provider: "codex", Model: "test", SourceID: "session_1", UsageKind: "incremental", Revision: 1,
+		From: t0.Add(unit), Input: 100, Currency: "USD",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	setNow(t0.Add(3 * unit))
+	if err := execution.RecordUsage(t.Context(), tracker.NativeUsage{
+		Provider: "codex", Model: "test", SourceID: "text_1", UsageKind: "incremental", Revision: 1,
+		From: t0.Add(2 * unit), Input: 20, Currency: "USD",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var reasonCalls int
+	var reasonMu sync.Mutex
+	execution.SetDependencyReasonGenerator(func(ctx context.Context, _ string) (string, error) {
+		reasonMu.Lock()
+		reasonCalls++
+		call := reasonCalls
+		reasonMu.Unlock()
+		if call == 1 {
+			setNow(t0.Add(6 * unit))
+			if err := execution.RecordUsage(ctx, tracker.NativeUsage{
+				Provider: "codex", Model: "test", SourceID: "text_2", UsageKind: "incremental", Revision: 1,
+				From: t0.Add(5 * unit), Input: 10, Currency: "USD",
+			}); err != nil {
+				return "", err
+			}
+			setNow(time.Time{})
+		}
+		return "Updated dependency reason.", nil
+	})
+
+	setNow(time.Time{})
+	if err := execution.Finish(t.Context(), "succeeded"); err != nil {
+		t.Fatal(err)
+	}
+	if err := execution.CloseWorkers(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	attempts, err := hub.admin.AttemptsDetailPage(t.Context(), dependent.WorkItemID, "", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(attempts.Items) != 1 {
+		t.Fatalf("attempts = %d, want 1", len(attempts.Items))
+	}
+	var totalInput int64
+	bySource := make(map[string]int64, len(attempts.Items[0].Usage))
+	for _, row := range attempts.Items[0].Usage {
+		totalInput += row.Input
+		bySource[row.SourceID] = row.Input
+	}
+	if totalInput != 130 || bySource["session_1"] != 120 || bySource["text_2"] != 10 {
+		t.Fatalf("stored usage = %+v (total=%d), want total=130 with session_1=120 and text_2=10", attempts.Items[0].Usage, totalInput)
+	}
+}
+
+func TestNativeUsageFinishLostAckReconcilesSingleChargeAndCompletion(t *testing.T) {
+	t.Parallel()
+	hub := newNativeChangeHub(t, true)
+	source := hub.createInProgress(t, "Finish lost ack reconciles single charge")
+	dependent, err := hub.native.Issue(t.Context(), tracker.NativeWorkItemID(source.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed := hub.claim(t, source.ID)
+	execution := hub.scheduler.RunExecution(claimed.ID).(*nativeExecution)
+
+	if err := execution.Start(t.Context(), tracker.NativeExecutionIdentity{Role: "implement", Backend: "codex", Model: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	startedPage, err := hub.admin.AttemptsDetailPage(t.Context(), dependent.WorkItemID, "", 100)
+	if err != nil || len(startedPage.Items) != 1 {
+		t.Fatalf("started attempts = %+v, err = %v", startedPage.Items, err)
+	}
+	t0 := startedPage.Items[0].StartedAt
+	unit := time.Now().UTC().Sub(t0) / 10
+	if unit < time.Microsecond {
+		unit = time.Microsecond
+	}
+	var clockMu sync.Mutex
+	var overrideNow time.Time
+	setNow := func(at time.Time) {
+		clockMu.Lock()
+		overrideNow = at
+		clockMu.Unlock()
+	}
+	execution.scheduler.now = func() time.Time {
+		clockMu.Lock()
+		at := overrideNow
+		clockMu.Unlock()
+		if !at.IsZero() {
+			return at
+		}
+		return time.Now().UTC()
+	}
+
+	setNow(t0.Add(4 * unit))
+	if err := execution.RecordUsage(t.Context(), tracker.NativeUsage{
+		Provider: "codex", Model: "test", SourceID: "session_1", UsageKind: "incremental", Revision: 1,
+		From: t0.Add(unit), Input: 100, Currency: "USD",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	setNow(t0.Add(3 * unit))
+	if err := execution.RecordUsage(t.Context(), tracker.NativeUsage{
+		Provider: "codex", Model: "test", SourceID: "text_1", UsageKind: "incremental", Revision: 1,
+		From: t0.Add(2 * unit), Input: 20, Currency: "USD",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	setNow(time.Time{})
+
+	var finishMu sync.Mutex
+	var finishKeys []string
+	hook := func(request *http.Request, next http.RoundTripper) (*http.Response, error) {
+		if request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/events") {
+			body, readErr := io.ReadAll(request.Body)
+			if readErr != nil {
+				return nil, readErr
+			}
+			request.Body = io.NopCloser(bytes.NewReader(body))
+			var event tracker.NativeRunEvent
+			if json.Unmarshal(body, &event) == nil && event.Type == "run.finished" {
+				finishMu.Lock()
+				finishKeys = append(finishKeys, event.IdempotencyKey)
+				attempt := len(finishKeys)
+				finishMu.Unlock()
+				resp, roundErr := next.RoundTrip(request)
+				if roundErr != nil {
+					return nil, roundErr
+				}
+				if attempt == 1 {
+					if resp.StatusCode != http.StatusOK {
+						return resp, nil
+					}
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					return nil, io.ErrUnexpectedEOF
+				}
+				return resp, nil
+			}
+		}
+		return next.RoundTrip(request)
+	}
+	hub.failChanges.onRoundTrip.Store(&hook)
+	defer hub.failChanges.onRoundTrip.Store(nil)
+
+	if err := execution.Finish(t.Context(), "succeeded"); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("first Finish() error = %v, want io.ErrUnexpectedEOF", err)
+	}
+	if err := execution.Finish(t.Context(), "succeeded"); err != nil {
+		t.Fatalf("reconciling Finish() error = %v, want nil", err)
+	}
+
+	finishMu.Lock()
+	keys := slices.Clone(finishKeys)
+	finishMu.Unlock()
+	if len(keys) != 2 || keys[0] == "" || keys[0] != keys[1] {
+		t.Fatalf("finish idempotency keys = %+v, want 2 identical keys (1 lost ack + 1 idempotent replay)", keys)
+	}
+
+	attempts, err := hub.admin.AttemptsDetailPage(t.Context(), dependent.WorkItemID, "", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(attempts.Items) != 1 {
+		t.Fatalf("attempts = %d, want 1", len(attempts.Items))
+	}
+	if attempts.Items[0].Status != "succeeded" {
+		t.Fatalf("attempt status = %q, want succeeded", attempts.Items[0].Status)
+	}
+	var totalInput int64
+	for _, row := range attempts.Items[0].Usage {
+		totalInput += row.Input
+	}
+	if totalInput != 120 || len(attempts.Items[0].Usage) != 1 {
+		t.Fatalf("stored usage after lost finish ack = %+v (total=%d), want single charge of 120", attempts.Items[0].Usage, totalInput)
 	}
 }

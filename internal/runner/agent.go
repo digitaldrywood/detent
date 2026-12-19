@@ -1105,6 +1105,9 @@ func (r *Runner) runAgentTurn(
 		if err := runRequest.Execution.Validate(ctx); err != nil {
 			return agentTurnExecution{err: err}
 		}
+		if err := reconcilePendingUsage(ctx, runRequest.Execution); err != nil {
+			return agentTurnExecution{err: err}
+		}
 	}
 	ctx, release, err := toolcache.UseFromContext(ctx)
 	if err != nil {
@@ -1377,7 +1380,7 @@ func (r *Runner) runAgentTurn(
 	result.TurnStartRefused = !turnStarted && turnResult.TurnID == "" && failure != nil && failure.Provider == "codex" && failure.Operation == "turn/start" && failure.RPCCode != nil
 	result.ReportedCostMicros, result.CostSource = turnResult.ReportedCostMicros, turnResult.CostSource
 	usageCtx, usageCancel := r.completionContext(ctx)
-	turnErr = errors.Join(turnErr, usageReport.report(usageCtx, runRequest.Execution, result, sessionModel, backendKind, r.usagePricerForContext(ctx), true))
+	turnErr = errors.Join(turnErr, r.reportCompletedTurnUsage(usageCtx, runRequest.Execution, usageReport, result, sessionModel, backendKind, r.usagePricerForContext(ctx), true))
 	usageCancel()
 	return agentTurnExecution{
 		turnResult:      turnResult,
@@ -5535,6 +5538,10 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		previousUsage := runResult.Tokens
 		runResult.ReportedCostMicros, runResult.CostSource = nil, ""
 		usageReport := &turnUsageReporter{baseline: previousUsage, startedAt: r.now(), sourceID: sessionUsageSourceID(sessionID, turnCount)}
+		if err := reconcilePendingUsage(turnCtx, req.usageExecution); err != nil {
+			turnErr = err
+			break
+		}
 		var cleanupScratch func() error
 		turnResult, cleanupScratch, turnErr = runAgentBackendTurnWithToolsUsingLimitPreservingScratch(turnCtx, backend, AgentTurnRequest{
 			acknowledgeProcess:  r.acknowledgeProviderProcess(sessionCtx, worker, ""),
@@ -5622,7 +5629,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		}, r.turnLimit)
 		runResult.ReportedCostMicros, runResult.CostSource = turnResult.ReportedCostMicros, turnResult.CostSource
 		usageCtx, usageCancel := r.completionContext(ctx)
-		turnErr = errors.Join(turnErr, usageReport.report(usageCtx, req.usageExecution, runResult, sessionModel, backendConfig.Kind, r.usagePricerForContext(ctx), true))
+		turnErr = errors.Join(turnErr, r.reportCompletedTurnUsage(usageCtx, req.usageExecution, usageReport, runResult, sessionModel, backendConfig.Kind, r.usagePricerForContext(ctx), true))
 		usageCancel()
 		workerReapErr = r.reapSessionWorkerProcessWithWorkspace(
 			sessionCtx,

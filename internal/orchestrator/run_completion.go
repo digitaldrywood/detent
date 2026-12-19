@@ -270,6 +270,19 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 	running.ForgeWriteCompleted = event.Result.ForgeWriteCompleted
 	state.Running[event.IssueID] = running
 	o.publishRuntimeState(state)
+	if len(event.Result.PendingUsage) > 0 && !(errors.Is(event.Err, runpkg.ErrUsageReconciliationPending) && !runpkg.IsRetryableUsageError(event.Err)) {
+		execution := o.nativeCompletionExecution(event)
+		if err := runpkg.ReconcilePendingUsage(ctx, execution, &event.Result); err != nil {
+			if runpkg.IsRetryableUsageError(err) {
+				event.Err = runpkg.WithoutPendingUsageError(event.Err)
+				o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
+				return
+			}
+			event.Err = errors.Join(runpkg.WithoutPendingUsageError(event.Err), err)
+		} else {
+			event.Err = runpkg.WithoutPendingUsageError(event.Err)
+		}
+	}
 	event.Err = classifyWorkspaceForgeReadFailure(event.Err, o.cfg.ForgeHost)
 	event.Err = o.classifyWorkerGitHubCredentialUnavailable(event.Err, running)
 	if o.handleWorkspaceResourceExhaustion(ctx, state, event, running) {
@@ -460,6 +473,7 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		o.completeDurableWorkAttemptWithMetadata(ctx, state, running, event.CompletedAt, terminalState, errorClass, errorMessage, phase, statusMessage, mergeWorkAttemptMetadata(
 			progressMetadata,
 			deliverableCommandEvidenceMetadata(event.Result),
+			pendingUsageEvidenceMetadata(event.Result),
 		))
 		attempt := event.RetryAttempt
 		if interrupted {
@@ -710,6 +724,13 @@ func deliverableCommandEvidenceMetadata(result runpkg.RunResult) map[string]any 
 		return nil
 	}
 	return map[string]any{"deliverable_commands": result.DeliverableCommands}
+}
+
+func pendingUsageEvidenceMetadata(result runpkg.RunResult) map[string]any {
+	if len(result.PendingUsage) == 0 {
+		return nil
+	}
+	return map[string]any{"pending_usage": result.PendingUsage}
 }
 
 func (o *Orchestrator) completeRedundantGateWaitRun(

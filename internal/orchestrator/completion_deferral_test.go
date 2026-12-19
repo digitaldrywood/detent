@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -1026,4 +1027,346 @@ func (s *completionAttemptRecorder) CompleteWorkAttempt(ctx context.Context, com
 	s.attempt.WaitReason, s.attempt.NextAction = completion.WaitReason, completion.NextAction
 	s.attempt.WorkerMetadataJSON = completion.WorkerMetadataJSON
 	return nil
+}
+
+type deferredUsageExecution struct {
+	mu          sync.Mutex
+	outage      bool
+	recordErr   error
+	attempts    []tracker.NativeUsage
+	charges     map[string]tracker.NativeUsage
+	chargeCount int
+	finishCalls int
+}
+
+func (e *deferredUsageExecution) Guard(ctx context.Context) (context.Context, func(), error) {
+	return ctx, func() {}, nil
+}
+func (e *deferredUsageExecution) Validate(context.Context) error { return nil }
+func (e *deferredUsageExecution) Start(context.Context, tracker.NativeExecutionIdentity) error {
+	return nil
+}
+func (e *deferredUsageExecution) Checkpoint(context.Context, tracker.NativeCheckpoint) error {
+	return nil
+}
+func (e *deferredUsageExecution) Recovery() tracker.NativeRecovery { return tracker.NativeRecovery{} }
+func (e *deferredUsageExecution) PrepareFinish(context.Context, string, string, *tracker.NativeTerminalFailure) error {
+	return nil
+}
+func (e *deferredUsageExecution) Finish(context.Context, string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.finishCalls++
+	return nil
+}
+func (e *deferredUsageExecution) RecordUsage(_ context.Context, entry tracker.NativeUsage) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.attempts = append(e.attempts, entry)
+	if e.outage {
+		return io.ErrUnexpectedEOF
+	}
+	if e.recordErr != nil {
+		return e.recordErr
+	}
+	if e.charges == nil {
+		e.charges = make(map[string]tracker.NativeUsage)
+	}
+	key := entry.Provider + "\x00" + entry.Model + "\x00" + entry.SourceID
+	if _, exists := e.charges[key]; !exists {
+		e.chargeCount++
+	}
+	e.charges[key] = entry
+	return nil
+}
+
+type deferredUsageScheduling struct {
+	execution *deferredUsageExecution
+}
+
+func (s *deferredUsageScheduling) HeartbeatInterval() time.Duration { return time.Minute }
+func (s *deferredUsageScheduling) FetchCandidateIssues(context.Context, SchedulingRequest) ([]connector.Issue, error) {
+	return nil, nil
+}
+func (s *deferredUsageScheduling) AdoptClaim(_ context.Context, issue connector.Issue, at time.Time) (Claimed, error) {
+	return Claimed{Issue: issue, ClaimedAt: at}, nil
+}
+func (s *deferredUsageScheduling) RenewClaim(_ context.Context, _ string, at time.Time) (Claimed, error) {
+	return Claimed{ClaimedAt: at}, nil
+}
+func (s *deferredUsageScheduling) ReleaseClaim(ctx context.Context, _ string, _ string) error {
+	return s.execution.Finish(ctx, "succeeded")
+}
+func (s *deferredUsageScheduling) RunExecution(string) runpkg.Execution {
+	return s.execution
+}
+
+func TestDeferredCompletionReconcilesPendingUsage(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 8, 17, 19, 0, 0, 0, time.UTC)
+	issue := completionDeferralIssue("issue-usage-defer", "In Progress")
+	source := &completionDeferralConnector{issue: issue}
+	runtimeStore := &completionAttemptRecorder{}
+	cfg := completionDeferralConfig()
+	exec := &deferredUsageExecution{outage: true}
+	sched := &deferredUsageScheduling{execution: exec}
+	orch := Orchestrator{cfg: cfg, connector: source, scheduling: sched, workAttempts: runtimeStore, now: func() time.Time { return now }}
+	state := newState(cfg)
+	attemptID := startCompletionDeferralAttempt(t, runtimeStore, issue, now)
+	state.Running[issue.ID] = completionDeferralRunning(issue, attemptID, now)
+	state.Claimed[issue.ID] = Claimed{Issue: cloneIssue(issue), ClaimedAt: now.Add(-time.Minute)}
+
+	pendingEntry := tracker.NativeUsage{
+		Provider:  "codex",
+		Model:     "model-a",
+		SourceID:  "session_42",
+		UsageKind: "incremental",
+		Revision:  1,
+		Input:     120,
+		Output:    30,
+		Currency:  "USD",
+	}
+	event := completionDeferralEvent(issue, attemptID, now)
+	event.Request.Execution = exec
+	event.Request.DeferExecutionFinish = true
+	event.Result.FinalMessage = "implemented cleanly"
+	event.Result.PendingUsage = []tracker.NativeUsage{pendingEntry}
+	event.Err = &runpkg.PendingUsageError{Err: io.ErrUnexpectedEOF}
+
+	orch.handleQueuedRunResults(t.Context(), &state, event)
+
+	record, deferred := state.deferredCompletions[issue.ID]
+	if !deferred {
+		t.Fatal("expected completion to be deferred during sustained usage outage")
+	}
+	if record.Error != "" {
+		t.Fatalf("deferred record.Error = %q, want empty", record.Error)
+	}
+	if record.Result.FinalMessage != "implemented cleanly" || len(record.Result.PendingUsage) != 1 {
+		t.Fatalf("deferred record.Result = %+v, want preserved output and 1 pending usage", record.Result)
+	}
+	if exec.finishCalls != 0 || exec.chargeCount != 0 {
+		t.Fatalf("during outage: finishCalls=%d chargeCount=%d, want 0/0", exec.finishCalls, exec.chargeCount)
+	}
+
+	exec.mu.Lock()
+	exec.outage = false
+	exec.mu.Unlock()
+
+	orch.retryDeferredCompletions(t.Context(), &state, now.Add(time.Minute))
+
+	if len(state.deferredCompletions) != 0 {
+		t.Fatalf("deferred completions remaining = %d, want 0", len(state.deferredCompletions))
+	}
+	if exec.chargeCount != 1 || exec.finishCalls != 1 {
+		t.Fatalf("after recovery: chargeCount=%d finishCalls=%d, want 1/1", exec.chargeCount, exec.finishCalls)
+	}
+	got := exec.charges["codex\x00model-a\x00session_42"]
+	if got.Input != 120 || got.Output != 30 || got.Revision != 1 {
+		t.Fatalf("reconciled charge = %+v, want input=120 output=30 revision=1", got)
+	}
+
+	t.Run("plan mode reconciles pending usage before preserving plan disposition", func(t *testing.T) {
+		t.Parallel()
+		planIssue := completionDeferralIssue("issue-usage-plan", "In Progress")
+		planSource := &completionDeferralConnector{issue: planIssue}
+		planStore := &completionAttemptRecorder{}
+		planCfg := completionDeferralConfig()
+		planExec := &deferredUsageExecution{outage: true}
+		planSched := &deferredUsageScheduling{execution: planExec}
+		planOrch := Orchestrator{cfg: planCfg, connector: planSource, scheduling: planSched, workAttempts: planStore, now: func() time.Time { return now }}
+		planState := newState(planCfg)
+		planAttemptID := startCompletionDeferralAttempt(t, planStore, planIssue, now)
+		planRunning := completionDeferralRunning(planIssue, planAttemptID, now)
+		planRunning.Mode = runpkg.RunModePlan
+		planState.Running[planIssue.ID] = planRunning
+		planState.Claimed[planIssue.ID] = Claimed{Issue: cloneIssue(planIssue), ClaimedAt: now.Add(-time.Minute)}
+
+		planEvent := completionDeferralEvent(planIssue, planAttemptID, now)
+		planEvent.Request.Mode = runpkg.RunModePlan
+		planEvent.Request.Execution = planExec
+		planEvent.Request.DeferExecutionFinish = true
+		planEvent.Result.FinalMessage = "planned cleanly"
+		planEvent.Result.PendingUsage = []tracker.NativeUsage{pendingEntry}
+		planEvent.Err = &runpkg.PendingUsageError{Err: io.ErrUnexpectedEOF}
+
+		planOrch.handleQueuedRunResults(t.Context(), &planState, planEvent)
+
+		if _, ok := planState.deferredCompletions[planIssue.ID]; !ok {
+			t.Fatal("expected plan completion to be deferred during usage outage")
+		}
+		if planExec.chargeCount != 0 || planExec.finishCalls != 0 {
+			t.Fatalf("during outage: chargeCount=%d finishCalls=%d, want 0/0", planExec.chargeCount, planExec.finishCalls)
+		}
+
+		planExec.mu.Lock()
+		planExec.outage = false
+		planExec.mu.Unlock()
+
+		if !planOrch.retryDeferredCompletions(t.Context(), &planState, now.Add(time.Minute)) {
+			t.Fatal("expected plan deferred completion to settle after recovery")
+		}
+		if len(planState.deferredCompletions) != 0 {
+			t.Fatalf("deferred completions remaining = %d, want 0", len(planState.deferredCompletions))
+		}
+		if planExec.chargeCount != 1 || planExec.finishCalls != 1 {
+			t.Fatalf("after plan recovery: chargeCount=%d finishCalls=%d, want 1/1", planExec.chargeCount, planExec.finishCalls)
+		}
+		if len(planStore.completions) != 1 || planStore.completions[0].TerminalState != store.WorkAttemptTerminalAbandoned {
+			t.Fatalf("plan completions = %+v, want 1 abandoned completion", planStore.completions)
+		}
+	})
+
+	t.Run("plan mode permanent billing refusal preserves pending usage evidence on abandonment", func(t *testing.T) {
+		t.Parallel()
+		billingErr := errors.New("billing account rejected usage")
+		planIssue := completionDeferralIssue("issue-usage-plan-refused", "In Progress")
+		planSource := &completionDeferralConnector{issue: planIssue}
+		planStore := &completionAttemptRecorder{}
+		planCfg := completionDeferralConfig()
+		planExec := &deferredUsageExecution{outage: true}
+		planSched := &deferredUsageScheduling{execution: planExec}
+		planOrch := Orchestrator{cfg: planCfg, connector: planSource, scheduling: planSched, workAttempts: planStore, now: func() time.Time { return now }}
+		planState := newState(planCfg)
+		planAttemptID := startCompletionDeferralAttempt(t, planStore, planIssue, now)
+		planRunning := completionDeferralRunning(planIssue, planAttemptID, now)
+		planRunning.Mode = runpkg.RunModePlan
+		planState.Running[planIssue.ID] = planRunning
+		planState.Claimed[planIssue.ID] = Claimed{Issue: cloneIssue(planIssue), ClaimedAt: now.Add(-time.Minute)}
+
+		planEvent := completionDeferralEvent(planIssue, planAttemptID, now)
+		planEvent.Request.Mode = runpkg.RunModePlan
+		planEvent.Request.Execution = planExec
+		planEvent.Request.DeferExecutionFinish = true
+		planEvent.Result.FinalMessage = "planned cleanly"
+		planEvent.Result.PendingUsage = []tracker.NativeUsage{pendingEntry}
+		planEvent.Err = &runpkg.PendingUsageError{Err: io.ErrUnexpectedEOF}
+
+		planOrch.handleQueuedRunResults(t.Context(), &planState, planEvent)
+		if _, ok := planState.deferredCompletions[planIssue.ID]; !ok {
+			t.Fatal("expected plan completion to be deferred during usage outage")
+		}
+
+		planExec.mu.Lock()
+		planExec.outage = false
+		planExec.recordErr = billingErr
+		planExec.mu.Unlock()
+
+		if !planOrch.retryDeferredCompletions(t.Context(), &planState, now.Add(time.Minute)) {
+			t.Fatal("expected plan deferred completion to settle on permanent refusal")
+		}
+		if len(planState.deferredCompletions) != 0 {
+			t.Fatalf("deferred completions remaining = %d, want 0", len(planState.deferredCompletions))
+		}
+		if len(planState.Retry) != 0 {
+			t.Fatalf("retries scheduled = %d, want 0", len(planState.Retry))
+		}
+		if planExec.chargeCount != 0 || planExec.finishCalls != 1 {
+			t.Fatalf("after plan permanent refusal: chargeCount=%d finishCalls=%d, want 0/1", planExec.chargeCount, planExec.finishCalls)
+		}
+		if len(planStore.completions) != 1 || planStore.completions[0].TerminalState != store.WorkAttemptTerminalAbandoned {
+			t.Fatalf("plan completions = %+v, want 1 abandoned completion", planStore.completions)
+		}
+		if !strings.Contains(planStore.completions[0].ErrorMessage, billingErr.Error()) {
+			t.Fatalf("error message = %q, want %q", planStore.completions[0].ErrorMessage, billingErr.Error())
+		}
+		if !strings.Contains(planStore.completions[0].WorkerMetadataJSON, "session_42") {
+			t.Fatalf("worker metadata = %q, want preserved pending usage evidence", planStore.completions[0].WorkerMetadataJSON)
+		}
+	})
+
+	t.Run("permanent billing refusal fails closed without deferring indefinitely", func(t *testing.T) {
+		t.Parallel()
+		billingErr := errors.New("billing account rejected usage")
+
+		t.Run("after transient outage clears", func(t *testing.T) {
+			t.Parallel()
+			refusedIssue := completionDeferralIssue("issue-usage-refused-retry", "In Progress")
+			refusedSource := &completionDeferralConnector{issue: refusedIssue}
+			refusedStore := &completionAttemptRecorder{}
+			refusedCfg := completionDeferralConfig()
+			refusedExec := &deferredUsageExecution{outage: true}
+			refusedSched := &deferredUsageScheduling{execution: refusedExec}
+			refusedOrch := Orchestrator{cfg: refusedCfg, connector: refusedSource, scheduling: refusedSched, workAttempts: refusedStore, now: func() time.Time { return now }}
+			refusedState := newState(refusedCfg)
+			refusedAttemptID := startCompletionDeferralAttempt(t, refusedStore, refusedIssue, now)
+			refusedState.Running[refusedIssue.ID] = completionDeferralRunning(refusedIssue, refusedAttemptID, now)
+			refusedState.Claimed[refusedIssue.ID] = Claimed{Issue: cloneIssue(refusedIssue), ClaimedAt: now.Add(-time.Minute)}
+
+			refusedEvent := completionDeferralEvent(refusedIssue, refusedAttemptID, now)
+			refusedEvent.Request.Execution = refusedExec
+			refusedEvent.Request.DeferExecutionFinish = true
+			refusedEvent.Result.FinalMessage = "implemented cleanly"
+			refusedEvent.Result.PendingUsage = []tracker.NativeUsage{pendingEntry}
+			refusedEvent.Err = &runpkg.PendingUsageError{Err: io.ErrUnexpectedEOF}
+
+			refusedOrch.handleQueuedRunResults(t.Context(), &refusedState, refusedEvent)
+			if _, ok := refusedState.deferredCompletions[refusedIssue.ID]; !ok {
+				t.Fatal("expected completion to be deferred during initial transient outage")
+			}
+
+			refusedExec.mu.Lock()
+			refusedExec.outage = false
+			refusedExec.recordErr = billingErr
+			refusedExec.mu.Unlock()
+
+			if !refusedOrch.retryDeferredCompletions(t.Context(), &refusedState, now.Add(time.Minute)) {
+				t.Fatal("expected permanent billing refusal to settle without deferring indefinitely")
+			}
+			if _, stillDeferred := refusedState.deferredCompletions[refusedIssue.ID]; stillDeferred {
+				t.Fatal("permanent billing refusal was re-deferred")
+			}
+			if refusedExec.chargeCount != 0 {
+				t.Fatalf("chargeCount = %d, want 0", refusedExec.chargeCount)
+			}
+			if len(refusedStore.completions) != 1 {
+				t.Fatalf("completions = %d, want 1", len(refusedStore.completions))
+			}
+			comp := refusedStore.completions[0]
+			if comp.TerminalState != store.WorkAttemptTerminalFailure {
+				t.Fatalf("terminal state = %q, want %q", comp.TerminalState, store.WorkAttemptTerminalFailure)
+			}
+			if !strings.Contains(comp.ErrorMessage, billingErr.Error()) {
+				t.Fatalf("error message = %q, want %q", comp.ErrorMessage, billingErr.Error())
+			}
+			if !strings.Contains(comp.WorkerMetadataJSON, "session_42") {
+				t.Fatalf("worker metadata = %q, want preserved pending usage evidence", comp.WorkerMetadataJSON)
+			}
+		})
+
+		t.Run("on initial completion", func(t *testing.T) {
+			t.Parallel()
+			refusedIssue := completionDeferralIssue("issue-usage-refused-initial", "In Progress")
+			refusedSource := &completionDeferralConnector{issue: refusedIssue}
+			refusedStore := &completionAttemptRecorder{}
+			refusedCfg := completionDeferralConfig()
+			refusedExec := &deferredUsageExecution{recordErr: billingErr}
+			refusedSched := &deferredUsageScheduling{execution: refusedExec}
+			refusedOrch := Orchestrator{cfg: refusedCfg, connector: refusedSource, scheduling: refusedSched, workAttempts: refusedStore, now: func() time.Time { return now }}
+			refusedState := newState(refusedCfg)
+			refusedAttemptID := startCompletionDeferralAttempt(t, refusedStore, refusedIssue, now)
+			refusedState.Running[refusedIssue.ID] = completionDeferralRunning(refusedIssue, refusedAttemptID, now)
+			refusedState.Claimed[refusedIssue.ID] = Claimed{Issue: cloneIssue(refusedIssue), ClaimedAt: now.Add(-time.Minute)}
+
+			refusedEvent := completionDeferralEvent(refusedIssue, refusedAttemptID, now)
+			refusedEvent.Request.Execution = refusedExec
+			refusedEvent.Request.DeferExecutionFinish = true
+			refusedEvent.Result.FinalMessage = "implemented cleanly"
+			refusedEvent.Result.PendingUsage = []tracker.NativeUsage{pendingEntry}
+
+			refusedOrch.handleQueuedRunResults(t.Context(), &refusedState, refusedEvent)
+			if _, stillDeferred := refusedState.deferredCompletions[refusedIssue.ID]; stillDeferred {
+				t.Fatal("initial permanent billing refusal was deferred")
+			}
+			if len(refusedStore.completions) != 1 || refusedStore.completions[0].TerminalState != store.WorkAttemptTerminalFailure {
+				t.Fatalf("completions = %+v, want 1 terminal failure", refusedStore.completions)
+			}
+			if !strings.Contains(refusedStore.completions[0].ErrorMessage, billingErr.Error()) {
+				t.Fatalf("error message = %q, want %q", refusedStore.completions[0].ErrorMessage, billingErr.Error())
+			}
+			if !strings.Contains(refusedStore.completions[0].WorkerMetadataJSON, "session_42") {
+				t.Fatalf("worker metadata = %q, want preserved pending usage evidence", refusedStore.completions[0].WorkerMetadataJSON)
+			}
+		})
+	})
 }

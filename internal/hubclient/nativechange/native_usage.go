@@ -7,10 +7,38 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+func (e *nativeExecution) usageSourcesLocked() []tracker.NativeUsage {
+	if e.usageSources == nil && len(e.data.Usage) > 0 {
+		e.usageSources = slices.Clone(e.data.Usage)
+	}
+	return e.usageSources
+}
+
+func (e *nativeExecution) outboundUsageLocked(finished bool, at time.Time, sequence int64) []tracker.NativeUsage {
+	raw := e.usageSourcesLocked()
+	if len(raw) == 0 {
+		return nil
+	}
+	if !finished {
+		return foldOverlappingSourcedUsage(slices.Clone(raw), sequence)
+	}
+	usage := correctUnsourcedUsage(raw, sequence)
+	for i := range usage {
+		if usage[i].SourceID != "" {
+			continue
+		}
+		usage[i].From = e.usageStartedAt
+		usage[i].To, usage[i].ReportedAt = at, at
+		usage[i].Revision = sequence
+	}
+	return usage
+}
 
 func (e *nativeExecution) RecordUsage(ctx context.Context, entry tracker.NativeUsage) error {
 	e.mu.Lock()
@@ -18,23 +46,22 @@ func (e *nativeExecution) RecordUsage(ctx context.Context, entry tracker.NativeU
 	if entry.SourceID != "" && e.scheduler != nil {
 		entry.To, entry.ReportedAt = e.scheduler.now().UTC(), e.scheduler.now().UTC()
 	}
-	for _, existing := range e.data.Usage {
+	sources := e.usageSourcesLocked()
+	for _, existing := range sources {
 		if existing.Provider == strings.TrimSpace(entry.Provider) && existing.Model == strings.TrimSpace(entry.Model) && existing.Currency != "" && entry.Currency != "" && existing.Currency != entry.Currency {
 			return errors.New("attempt usage cannot combine currencies for the same provider and model")
 		}
 	}
-	e.data.Usage = mergeNativeUsage(e.data.Usage, entry)
 	if entry.SourceID != "" {
+		e.usageSources = mergeNativeUsage(sources, entry)
 		return nil
 	}
-	observed := slices.Clone(e.data.Usage)
 	if e.scheduler != nil {
 		if err := e.flush(ctx); err != nil {
 			return err
 		}
-		e.data.Usage = observed
 	}
-
+	e.usageSources = mergeNativeUsage(e.usageSourcesLocked(), entry)
 	if e.data.Identity != nil && e.data.Outcome == "" {
 		if err := e.append(ctx, "run.observed", "", nil); err != nil {
 			return err
@@ -132,12 +159,16 @@ func mergeNativeUsage(existing []tracker.NativeUsage, entry tracker.NativeUsage)
 func (e *nativeExecution) flushReasonUsage(ctx context.Context, before []tracker.NativeUsage) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if reflect.DeepEqual(before, e.data.Usage) {
+	if reflect.DeepEqual(before, e.usageSourcesLocked()) {
 		return nil
+	}
+	at := time.Now().UTC()
+	if e.scheduler != nil {
+		at = e.scheduler.now().UTC()
 	}
 	data := e.data
 	data.Sequence++
-	data.Usage = correctUnsourcedUsage(data.Usage, data.Sequence)
+	data.Usage = e.outboundUsageLocked(true, at, data.Sequence)
 	e.pending = &tracker.NativeRunEvent{Mutation: tracker.Mutation{IdempotencyKey: data.AttemptID + ":" + strconv.FormatInt(data.Sequence, 10)}, Type: "run.finished", SchemaVersion: 1, Data: data}
 	return e.flush(ctx)
 }
@@ -176,6 +207,47 @@ func correctUnsourcedUsage(usage []tracker.NativeUsage, revision int64) []tracke
 	}
 	result := corrected[:0]
 	for i, entry := range corrected {
+		if !folded[i] {
+			result = append(result, entry)
+		}
+	}
+	return foldOverlappingSourcedUsage(result, revision)
+}
+
+func foldOverlappingSourcedUsage(usage []tracker.NativeUsage, revision int64) []tracker.NativeUsage {
+	if len(usage) < 2 {
+		return usage
+	}
+	folded := make([]bool, len(usage))
+	for i := range usage {
+		if folded[i] || usage[i].SourceID == "" || usage[i].From.IsZero() || usage[i].To.IsZero() {
+			continue
+		}
+		for j := i + 1; j < len(usage); j++ {
+			if folded[j] || usage[j].SourceID == "" || usage[j].From.IsZero() || usage[j].To.IsZero() {
+				continue
+			}
+			a, b := usage[i], usage[j]
+			if a.Provider != b.Provider || a.Model != b.Model || a.Currency != "" && b.Currency != "" && a.Currency != b.Currency {
+				continue
+			}
+			if !a.From.Before(b.To) || !b.From.Before(a.To) {
+				continue
+			}
+			merged := a
+			merged.SourceID, merged.UsageKind = "", ""
+			other := b
+			other.SourceID, other.UsageKind = "", ""
+			merged = mergeNativeUsage([]tracker.NativeUsage{merged}, other)[0]
+			merged.SourceID, merged.UsageKind = a.SourceID, a.UsageKind
+			merged.Revision = max(a.Revision, b.Revision) + revision
+			merged.From, merged.To, merged.ReportedAt = a.From, a.To, a.ReportedAt
+			usage[i] = merged
+			folded[j] = true
+		}
+	}
+	result := usage[:0]
+	for i, entry := range usage {
 		if !folded[i] {
 			result = append(result, entry)
 		}

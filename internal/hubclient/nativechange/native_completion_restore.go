@@ -3,6 +3,7 @@ package nativechange
 import (
 	"context"
 	"encoding/json"
+	"slices"
 
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/hubclient/checkpoint"
@@ -29,10 +30,14 @@ func (e *nativeExecution) completionSnapshot() checkpoint.State {
 		copyPending := *e.pendingVersionPublish
 		pendingVersion = &copyPending
 	}
+	data := e.data
+	if e.pending == nil && e.data.Outcome == "" && len(e.usageSources) > 0 {
+		data.Usage = slices.Clone(e.usageSources)
+	}
 	return nativeCompletionState{
 		Settled:     e.settled,
 		Publication: e.publication, PendingVersionPublish: pendingVersion, PublicationGeneration: e.publicationGeneration, Observations: e.observations,
-		Lease: e.claim.lease, Data: e.data, Pending: e.pending, Rejected: e.rejected,
+		Lease: e.claim.lease, Data: data, Pending: e.pending, Rejected: e.rejected,
 		Diff: e.lastDiff, StoredSeq: e.storedSeq, PendingCheckpointDiff: e.pendingCheckpointDiff,
 		DiffCommitBound:    e.lastDiff != nil && e.lastDiff.CommitBound,
 		DeferredCheckpoint: e.deferredCheckpoint,

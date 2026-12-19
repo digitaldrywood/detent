@@ -233,6 +233,10 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 		turnStarted := false
 		runResult.ReportedCostMicros, runResult.CostSource = nil, ""
 		usageReport := &turnUsageReporter{baseline: previousUsage, startedAt: r.now(), sourceID: fmt.Sprintf("session_%d_chunk_%d", sessionID, index)}
+		if reconcileErr := reconcilePendingUsage(cacheCtx, req.usageExecution); reconcileErr != nil {
+			err = fmt.Errorf("run security audit turn: %w", reconcileErr)
+			break
+		}
 		chunkIdentity := runtimeIdentity
 		var chunkIdentityErr error
 		removeAuditWorkspace = false
@@ -362,7 +366,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 		usageCtx, usageCancel := r.completionContext(ctx)
 		usageResult := runResult
 		usageResult.TurnStarted = turnStarted
-		turnErr = errors.Join(turnErr, usageReport.report(usageCtx, req.usageExecution, usageResult, sessionModel, backendConfig.Kind, r.usagePricerForContext(ctx), true))
+		turnErr = errors.Join(turnErr, r.reportCompletedTurnUsage(usageCtx, req.usageExecution, usageReport, usageResult, sessionModel, backendConfig.Kind, r.usagePricerForContext(ctx), true))
 		usageCancel()
 		execution.RuntimeIdentity = runResult.RuntimeIdentity
 		execution.SessionID = sessionID

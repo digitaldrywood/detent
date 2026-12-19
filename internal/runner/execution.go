@@ -373,7 +373,7 @@ func (r *Runner) withIsolationPolicy(ctx context.Context, issuePolicy *isolation
 	return isolation.WithPolicy(ctx, policy)
 }
 
-func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, error) {
+func (r *Runner) runExecution(ctx context.Context, req RunRequest) (retResult RunResult, retErr error) {
 	workflow, _, _, _ := r.runtimeSnapshot()
 	ctx = r.withIsolationPolicy(ctx, req.Issue.IsolationPolicy, workflow)
 
@@ -410,6 +410,15 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 	if recorder, ok := req.Execution.(ProcessUsageExecution); ok {
 		guarded = procgroup.WithUsageHandler(guarded, recorder.RecordProcessUsage)
 	}
+	var pendingUsage pendingUsageBuffer
+	guarded = withPendingUsageBuffer(guarded, &pendingUsage)
+	defer func() {
+		if len(retResult.PendingUsage) == 0 {
+			if remaining := pendingUsage.snapshot(); len(remaining) > 0 {
+				retResult.PendingUsage = remaining
+			}
+		}
+	}()
 	req.executionCancellation = func() error { return context.Cause(guarded) }
 	if source, ok := req.Execution.(ToolExecution); ok {
 		tools, handler := source.AgentTools()
@@ -811,8 +820,16 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		runErr = errors.Join(runErr, sanitizeGuardCancellation(runErr, cause))
 		outcome = "interrupted"
 	}
+	reconcileCtx, reconcileCancel := r.completionContext(guarded)
+	if err := reconcilePendingUsage(reconcileCtx, req.Execution); err != nil {
+		runErr = errors.Join(runErr, err)
+	}
+	reconcileCancel()
+	if remaining := pendingUsage.snapshot(); len(remaining) > 0 {
+		result.PendingUsage = remaining
+	}
 	preProviderRefusal := preProviderRefusalExecution(req.Execution)
-	if (!req.DeferExecutionFinish || !prepared || preProviderRefusal) && (!sourceUnavailable || executionCancellation(req) != nil || context.Cause(guarded) != nil) {
+	if len(result.PendingUsage) == 0 && (!req.DeferExecutionFinish || !prepared || preProviderRefusal) && (!sourceUnavailable || executionCancellation(req) != nil || context.Cause(guarded) != nil) {
 		finalCtx, finalCancel := r.completionContext(guarded)
 		defer finalCancel()
 		finishOutcome := outcome

@@ -175,6 +175,16 @@ func (r *sshRunner) Run(ctx context.Context, request runnerpkg.RunRequest) (resu
 			if runnerpkg.UnretiredProviderSession(runErr) {
 				return
 			}
+			if len(result.PendingUsage) > 0 {
+				reconcileCtx, reconcileCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				reconcileErr := runnerpkg.ReconcilePendingUsage(reconcileCtx, request.Execution, &result)
+				reconcileCancel()
+				if reconcileErr != nil {
+					runErr = errors.Join(runnerpkg.WithoutPendingUsageError(runErr), reconcileErr)
+					return
+				}
+				runErr = runnerpkg.WithoutPendingUsageError(runErr)
+			}
 			var reviewErr *runnerpkg.NativeImplementationReviewError
 			reviewFailed := errors.As(runErr, &reviewErr)
 			outcome := "succeeded"

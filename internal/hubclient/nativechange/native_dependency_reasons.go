@@ -38,7 +38,7 @@ func (e *nativeExecution) refreshReasons(ctx context.Context, finished bool) {
 
 func (e *nativeExecution) refreshReasonsWithGenerator(ctx context.Context, generate runner.DependencyReasonGenerator, finished bool) {
 	e.mu.Lock()
-	before := slices.Clone(e.data.Usage)
+	before := slices.Clone(e.usageSourcesLocked())
 	e.mu.Unlock()
 	if err := e.claim.source.NativeClient().RefreshDependencyReasons(ctx, e.claim.lease.WorkItemID, generate); err != nil {
 		slog.Warn("Dependency reason refresh unavailable", "error", err)
