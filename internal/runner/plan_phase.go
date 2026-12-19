@@ -55,32 +55,10 @@ func (r *Runner) runPlanPhase(ctx context.Context, req RunRequest, workflow conf
 			if err != nil {
 				return nil, err
 			}
-			return phaseContextAgent{ctx: phaseCtx, agent: agent}, nil
+			return agent, nil
 		},
 	})
 	return plan, wait, admission, err
-}
-
-type phaseContextAgent struct {
-	ctx   context.Context
-	agent planphase.Agent
-}
-
-func (a phaseContextAgent) NewSession() planphase.Session {
-	return phaseContextSession{ctx: a.ctx, session: a.agent.NewSession()}
-}
-
-type phaseContextSession struct {
-	ctx     context.Context
-	session planphase.Session
-}
-
-func (s phaseContextSession) Turn(_ context.Context, prompt string) (string, error) {
-	return s.session.Turn(s.ctx, prompt)
-}
-
-func (s phaseContextSession) Resumable() bool {
-	return s.session.Resumable()
 }
 
 func (req RunRequest) setPhaseProvider(ctx context.Context, requirement providercapacity.Requirement) error {
@@ -102,6 +80,7 @@ type planPhaseTurnAgent struct {
 	validate    func(context.Context) error
 	runTurn     func(context.Context, AgentTurnRequest, AgentUpdateHandler) (string, AgentTurnResult, error)
 	enforce     func(AgentUpdate) error
+	ctxErr      func() error
 	turn        AgentTurnRequest
 	canResume   bool
 	totalTokens int64
@@ -156,7 +135,7 @@ func (s *planPhaseSession) Turn(ctx context.Context, prompt string) (string, err
 		if s.agent.canResume && !agentResumeEmpty(turnResume) {
 			s.resume = turnResume
 		}
-		if err == nil || !isIsolatedGeneratedTextLimitError(err) || repair >= maxPlanSizeRepairs || ctx.Err() != nil {
+		if err == nil || !isIsolatedGeneratedTextLimitError(err) || repair >= maxPlanSizeRepairs || (s.agent.ctxErr != nil && s.agent.ctxErr() != nil) || ctx.Err() != nil {
 			return text, err
 		}
 		request = s.agent.turn
@@ -214,13 +193,16 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 		Model: model, ModelProvider: modelProvider, ServiceTier: tier, ReasoningEffort: effort, Environment: environment,
 		MaxRSSBytes: r.maxAgentRSSBytes, RSSPollInterval: r.rssPollInterval, processRSS: r.processRSS}
 	return &planPhaseTurnAgent{
-		validate: req.Execution.Validate,
-		runTurn: func(ctx context.Context, request AgentTurnRequest, onUpdate AgentUpdateHandler) (string, AgentTurnResult, error) {
+		validate: func(context.Context) error {
+			return req.Execution.Validate(ctx)
+		},
+		runTurn: func(_ context.Context, request AgentTurnRequest, onUpdate AgentUpdateHandler) (string, AgentTurnResult, error) {
 			return r.generateTextTurnResult(ctx, backend, request, req.Execution, provider.Kind, maxPlanBytes, onUpdate)
 		},
 		enforce: func(update AgentUpdate) error {
 			return r.enforceSessionTokenCeiling(agentConfig, req.Issue, update)
 		},
+		ctxErr:    ctx.Err,
 		turn:      turn,
 		canResume: provider.Kind != config.AgentBackendAntigravity,
 	}, RunResult{}, nil

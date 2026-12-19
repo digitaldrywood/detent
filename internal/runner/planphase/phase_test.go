@@ -27,7 +27,7 @@ type statelessAgent struct {
 }
 
 func (a statelessAgent) NewSession() Session {
-	return statelessSession{turn: a.turn}
+	return statelessSession(a)
 }
 
 type statelessSession struct {

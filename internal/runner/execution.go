@@ -623,8 +623,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (retResult Ru
 		if !blocked {
 			continuation := req.NativeReviewContinuation
 			feedback, reviewErr := req.reviewSource(guarded, &result, result.retainedReview)
-			plan := classifySourceRepair(sourceRepairInput{
-				ctx:      guarded,
+			plan := classifySourceRepair(guarded, sourceRepairInput{
 				req:      req,
 				change:   result.NativeChange,
 				message:  result.FinalMessage,
@@ -1472,8 +1471,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 	}
 	cancellation := executionCancellation(req)
 	completionErr = errors.Join(completionErr, cancellation)
-	plan := classifySourceRepair(sourceRepairInput{
-		ctx:        ctx,
+	plan := classifySourceRepair(ctx, sourceRepairInput{
 		req:        req,
 		head:       checkpoint.HeadSHA,
 		err:        finalizationErr,

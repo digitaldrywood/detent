@@ -1182,10 +1182,6 @@ func autoPromoteBlockedRefFromIssue(issue connector.Issue, terminalStates []stri
 	}
 }
 
-func autoPromotePullRequestMerged(pullRequest *connector.PullRequest) bool {
-	return pullRequest != nil && normalizePullRequestState(pullRequest.State) == "merged"
-}
-
 func (o *Orchestrator) commentInvalidWorkpadStatus(ctx context.Context, issue connector.Issue, decision AutoPromoteDecision) {
 	hash := strings.TrimSpace(decision.WorkpadStatusInvalidHash)
 	message := strings.TrimSpace(decision.WorkpadStatusInvalid)

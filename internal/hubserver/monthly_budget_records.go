@@ -123,6 +123,9 @@ func (s *Service) updateMonthlyBudgetRecord(c echo.Context, scope hubscope.Nativ
 		if err := w.SetBillingMonthlyPolicy(ctx, billingstore.MonthlyPolicy{OrganizationID: scope.Organization, ProjectID: scope.Project, Revision: request.ExpectedRevision + 1, Policy: policy, Actor: scope.Credential.ID, UpdatedAt: now}, request.ExpectedRevision); err != nil {
 			return err
 		}
+		if err := w.LockArchiveAccounting(ctx); err != nil {
+			return err
+		}
 		before, err := w.ArchiveBytes(ctx)
 		if err != nil {
 			return err

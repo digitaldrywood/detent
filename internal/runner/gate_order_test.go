@@ -944,7 +944,7 @@ func TestRetryableProjectGateFailureRejectsIndependentBaseFailure(t *testing.T) 
 		Output: "FAIL TestPreexistingOnBase",
 		Err:    errors.New("exit status 2"),
 	}
-	if plan := classifySourceRepair(sourceRepairInput{err: failedStep("validation", valErr)}); plan.disposition == repairDispositionSource {
+	if plan := classifySourceRepair(t.Context(), sourceRepairInput{err: failedStep("validation", valErr)}); plan.disposition == repairDispositionSource {
 		t.Fatalf("classifySourceRepair() = %v for confirmed independent base failure, want non-source disposition", plan.disposition)
 	}
 }
@@ -1135,7 +1135,7 @@ func TestValidateNativeChangeCombinesCompletedFindingsAndInvalidatesOnSourceChan
 				exec.mu.Lock()
 				exec.postImplActivityExecution.headSHA = headV2
 				exec.mu.Unlock()
-				ws.fakeWorkspaceBackend.recoveryStates = []workspace.RecoveryState{
+				ws.recoveryStates = []workspace.RecoveryState{
 					{HeadSHA: headV2, WorkspaceFingerprint: "finalized-v2"},
 				}
 			}

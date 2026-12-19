@@ -2122,14 +2122,6 @@ func (s *runnerRun) activePhaseEvaluation() *phaserecovery.PhaseEvaluation {
 	return s.req.phaseEvaluation
 }
 
-func (s *runnerRun) mustScheduleImplementation(ctx context.Context) (bool, error) {
-	eval, err := s.evaluateImplementationSchedule(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	return eval.Action == phaserecovery.PhaseActionImplement, nil
-}
-
 func (s *runnerRun) mustScheduleImplementationForContinuation(ctx context.Context, source tracker.NativeChangeReference) (bool, error) {
 	eval, err := s.evaluateImplementationSchedule(ctx, &source)
 	if err != nil {
@@ -4567,8 +4559,7 @@ func (s *runnerRun) priorProjectGateFailure(command string) *gate.CommandResult 
 func (s *runnerRun) handleInSessionReview(sessionCtx context.Context, afterRunCtx context.Context, execution *agentTurnExecution, result *RunResult) (bool, error) {
 	s.req.activityProfile.SetRuntimePhase("")
 	feedback, reviewErr := s.req.reviewSource(afterRunCtx, result, s.req.retainedReview)
-	plan := classifySourceRepair(sourceRepairInput{
-		ctx:      sessionCtx,
+	plan := classifySourceRepair(sessionCtx, sourceRepairInput{
 		req:      s.req,
 		change:   result.NativeChange,
 		message:  result.FinalMessage,

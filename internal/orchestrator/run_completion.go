@@ -270,7 +270,7 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 	running.ForgeWriteCompleted = event.Result.ForgeWriteCompleted
 	state.Running[event.IssueID] = running
 	o.publishRuntimeState(state)
-	if len(event.Result.PendingUsage) > 0 && !(errors.Is(event.Err, runpkg.ErrUsageReconciliationPending) && !runpkg.IsRetryableUsageError(event.Err)) {
+	if len(event.Result.PendingUsage) > 0 && (!errors.Is(event.Err, runpkg.ErrUsageReconciliationPending) || runpkg.IsRetryableUsageError(event.Err)) {
 		execution := o.nativeCompletionExecution(event)
 		if err := runpkg.ReconcilePendingUsage(ctx, execution, &event.Result); err != nil {
 			if runpkg.IsRetryableUsageError(err) {

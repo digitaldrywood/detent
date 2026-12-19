@@ -60,12 +60,19 @@ func (e *PendingUsageError) Unwrap() []error {
 	return []error{ErrUsageReconciliationPending, e.Err}
 }
 
+func (e *PendingUsageError) isPendingUsageError() {}
+
 func WithoutPendingUsageError(err error) error {
+	filtered, _ := withoutPendingUsageError(err)
+	return filtered
+}
+
+func withoutPendingUsageError(err error) (error, bool) {
 	if err == nil {
-		return nil
+		return nil, false
 	}
-	if _, ok := err.(*PendingUsageError); ok || err == ErrUsageReconciliationPending {
-		return nil
+	if _, ok := err.(interface{ isPendingUsageError() }); ok {
+		return nil, true
 	}
 	if multi, ok := err.(interface{ Unwrap() []error }); ok {
 		children := multi.Unwrap()
@@ -73,8 +80,8 @@ func WithoutPendingUsageError(err error) error {
 			var kept []error
 			changed := false
 			for _, child := range children {
-				filtered := WithoutPendingUsageError(child)
-				if filtered != child {
+				filtered, childChanged := withoutPendingUsageError(child)
+				if childChanged {
 					changed = true
 				}
 				if filtered != nil {
@@ -82,11 +89,26 @@ func WithoutPendingUsageError(err error) error {
 				}
 			}
 			if changed {
-				return errors.Join(kept...)
+				return errors.Join(kept...), true
 			}
 		}
+		return err, false
 	}
-	return err
+	if single, ok := err.(interface{ Unwrap() error }); ok {
+		inner := single.Unwrap()
+		filtered, changed := withoutPendingUsageError(inner)
+		if !changed {
+			return err, false
+		}
+		if filtered == nil {
+			return nil, true
+		}
+		return filtered, true
+	}
+	if errors.Is(err, ErrUsageReconciliationPending) {
+		return nil, true
+	}
+	return err, false
 }
 
 func textTurnUsageSourceID() string {
@@ -241,7 +263,10 @@ func pendingUsageBufferFromContext(ctx context.Context) *pendingUsageBuffer {
 	if ctx == nil {
 		return nil
 	}
-	buf, _ := ctx.Value(pendingUsageBufferKey{}).(*pendingUsageBuffer)
+	buf, ok := ctx.Value(pendingUsageBufferKey{}).(*pendingUsageBuffer)
+	if !ok {
+		return nil
+	}
 	return buf
 }
 

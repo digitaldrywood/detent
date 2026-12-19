@@ -1067,3 +1067,64 @@ func TestUsageLostAckReconcilesWithoutSecondModelInvocation(t *testing.T) {
 		}
 	})
 }
+
+func TestWithoutPendingUsageErrorPreservesWrappedSiblings(t *testing.T) {
+	t.Parallel()
+	outage := &PendingUsageError{Err: errors.New("outage")}
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantNil   bool
+		wantIs    error
+		wantNotIs error
+	}{
+		{
+			name:    "pure pending usage error",
+			err:     outage,
+			wantNil: true,
+		},
+		{
+			name:    "single wrapper around pure pending usage error",
+			err:     failedStep("validator", outage),
+			wantNil: true,
+		},
+		{
+			name:      "single wrapper around joined pending usage and worker reap error",
+			err:       failedStep("validator", errors.Join(outage, ErrWorkerProcessReap)),
+			wantIs:    ErrWorkerProcessReap,
+			wantNotIs: ErrUsageReconciliationPending,
+		},
+		{
+			name:      "single wrapper around joined pending usage and execution authority error",
+			err:       failedStep("validator", errors.Join(outage, ErrExecutionAuthorityUnavailable)),
+			wantIs:    ErrExecutionAuthorityUnavailable,
+			wantNotIs: ErrUsageReconciliationPending,
+		},
+		{
+			name:      "unrelated wrapped error stays intact",
+			err:       failedStep("validator", ErrWorkerProcessReap),
+			wantIs:    ErrWorkerProcessReap,
+			wantNotIs: ErrUsageReconciliationPending,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := WithoutPendingUsageError(tc.err)
+			if tc.wantNil {
+				if got != nil {
+					t.Fatalf("WithoutPendingUsageError() = %v, want nil", got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("WithoutPendingUsageError() = nil, want %v", tc.wantIs)
+			}
+			if !errors.Is(got, tc.wantIs) {
+				t.Fatalf("WithoutPendingUsageError() = %v, want errors.Is(%v)", got, tc.wantIs)
+			}
+			if tc.wantNotIs != nil && errors.Is(got, tc.wantNotIs) {
+				t.Fatalf("WithoutPendingUsageError() = %v, still matches %v", got, tc.wantNotIs)
+			}
+		})
+	}
+}
