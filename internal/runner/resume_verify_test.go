@@ -11,6 +11,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -548,16 +549,24 @@ func TestCorrectionResumeUnavailableRecordsBoundedReasonBeforeFreshTurn(t *testi
 }
 
 type roundDeadlineVerifyBackend struct {
-	verifyErr  error
-	firstErr   error
-	turnCalls  int
-	beforeTurn func(AgentTurnRequest)
+	verifyErr              error
+	verifyErrs             []error
+	firstErr               error
+	turnErrs               []error
+	completeMessage        string
+	turnCalls              int
+	verifyCalls            int
+	verifiedResume         AgentResume
+	verifiedProcess        AgentProcessRequest
+	verifiedCtxHasDeadline bool
+	beforeTurn             func(AgentTurnRequest)
 }
 
 func (b *roundDeadlineVerifyBackend) RunTurn(_ context.Context, req AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
 	if b.beforeTurn != nil {
 		b.beforeTurn(req)
 	}
+	call := b.turnCalls
 	b.turnCalls++
 	if !agentResumeEmpty(req.Resume) && errors.Is(b.verifyErr, ErrAgentResumeUnsupported) {
 		return AgentTurnResult{}, ErrAgentResumeUnsupported
@@ -566,34 +575,101 @@ func (b *roundDeadlineVerifyBackend) RunTurn(_ context.Context, req AgentTurnReq
 		ThreadID:  "11111111-1111-4111-8111-111111111111",
 		SessionID: "11111111-1111-4111-8111-111111111111",
 	}
-	if b.turnCalls == 1 {
+	var turnErr error
+	if len(b.turnErrs) > 0 {
+		if call < len(b.turnErrs) {
+			turnErr = b.turnErrs[call]
+		}
+	} else if call == 0 {
+		turnErr = b.firstErr
+	}
+	if turnErr != nil {
 		if onUpdate != nil {
 			_ = onUpdate(AgentUpdate{
 				Type:     AgentUpdateTurnStarted,
 				ThreadID: resume.ThreadID,
-				TurnID:   "round-1",
+				TurnID:   fmt.Sprintf("round-%d", call+1),
 			})
 		}
-		return AgentTurnResult{ThreadID: resume.ThreadID, SessionID: resume.SessionID}, b.firstErr
+		return AgentTurnResult{ThreadID: resume.ThreadID, SessionID: resume.SessionID}, turnErr
 	}
 	if onUpdate != nil {
+		if b.completeMessage != "" {
+			_ = onUpdate(AgentUpdate{
+				Type:  AgentUpdateMessageDelta,
+				Delta: b.completeMessage,
+			})
+		}
 		_ = onUpdate(AgentUpdate{
 			Type:     AgentUpdateTurnCompleted,
 			ThreadID: resume.ThreadID,
-			TurnID:   "round-2",
+			TurnID:   fmt.Sprintf("round-%d", call+1),
 			Status:   FinalStateCompleted,
 		})
 	}
 	return AgentTurnResult{ThreadID: resume.ThreadID, SessionID: resume.SessionID}, nil
 }
 
-func (b *roundDeadlineVerifyBackend) VerifyResume(context.Context, AgentProcessRequest, AgentResume) error {
+func (b *roundDeadlineVerifyBackend) VerifyResume(ctx context.Context, process AgentProcessRequest, resume AgentResume) error {
+	call := b.verifyCalls
+	b.verifyCalls++
+	b.verifiedResume = resume
+	b.verifiedProcess = process
+	_, b.verifiedCtxHasDeadline = ctx.Deadline()
+	if len(b.verifyErrs) > 0 && call < len(b.verifyErrs) {
+		return b.verifyErrs[call]
+	}
 	return b.verifyErr
 }
 
 type roundDeadlineObserveExecution struct {
 	deadlineRoundExecution
-	observeErr error
+	observeErr           error
+	authorityErr         error
+	recovery             tracker.NativeRecovery
+	prepareCalls         int
+	allowInSessionReview bool
+	sourceReview         func(context.Context) (NativeChange, error)
+}
+
+func (e *roundDeadlineObserveExecution) SourceReview(ctx context.Context) (NativeChange, error) {
+	if e.sourceReview != nil {
+		return e.sourceReview(ctx)
+	}
+	return NativeChange{}, nil
+}
+
+func (e *roundDeadlineObserveExecution) PrepareSourceIteration(context.Context, tracker.NativeChangeReference) error {
+	e.prepareCalls++
+	return nil
+}
+
+func (e *roundDeadlineObserveExecution) PrepareFinish(ctx context.Context, outcome, message string, failure *tracker.NativeTerminalFailure) error {
+	if e.allowInSessionReview {
+		return e.Validate(ctx)
+	}
+	return e.deadlineRoundExecution.PrepareFinish(ctx, outcome, message, failure)
+}
+
+func (e *roundDeadlineObserveExecution) Recovery() tracker.NativeRecovery {
+	base := e.deadlineRoundExecution.Recovery()
+	if e.recovery.Change != nil {
+		base.Change = e.recovery.Change
+	}
+	if e.recovery.ChangeDetail != nil {
+		base.ChangeDetail = e.recovery.ChangeDetail
+	}
+	if len(e.recovery.Attempts) > 0 {
+		base.Attempts = e.recovery.Attempts
+	}
+	return base
+}
+
+func (e *roundDeadlineObserveExecution) VerifyPhaseAuthority(ctx context.Context) error {
+	if e.authorityErr != nil {
+		return e.authorityErr
+	}
+	return e.deadlineRoundExecution.VerifyPhaseAuthority(ctx)
 }
 
 func (e *roundDeadlineObserveExecution) ObserveRuntime(ctx context.Context, observation tracker.NativeRuntimeObservation) error {
@@ -775,4 +851,450 @@ func TestRoundDeadlineContinuationVerifiesResume(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestRecoverableProviderTimeoutSessionResumeAndHandoff(t *testing.T) {
+	t.Parallel()
+
+	const deadline = time.Minute
+	const wantHeadSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const staleHeadSHA = "cccccccccccccccccccccccccccccccccccccccc"
+	const wantBaseFP = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	const wantSessionID = "11111111-1111-4111-8111-111111111111"
+
+	makeRichRecovery := func(validationHeadSHA string) tracker.NativeRecovery {
+		return tracker.NativeRecovery{
+			ChangeDetail: &tracker.ChangeDetail{
+				Change: tracker.ChangeRequest{
+					ID:             "chg_11",
+					CurrentVersion: "ver_11",
+				},
+				Versions: []tracker.ChangeVersion{
+					{ID: "ver_11", ChangeVersionInput: tracker.ChangeVersionInput{HeadSHA: wantHeadSHA}},
+				},
+				Reviews: []tracker.ChangeReview{
+					{
+						ID:        "rev_11",
+						VersionID: "ver_11",
+						Decision:  "changes_requested",
+						Body:      "handle nil pointer on empty resume",
+						Validator: &gate.ValidatorResult{
+							Verdict: gate.ValidatorVerdictRework,
+							Summary: "validator found nil pointer edge case",
+							Findings: []gate.Finding{
+								{Body: "handle nil pointer on empty resume"},
+							},
+						},
+					},
+				},
+			},
+			Attempts: []tracker.NativeAttempt{
+				{
+					NativeRunData: tracker.NativeRunData{
+						AttemptID: "att_prev",
+						Runtime: &tracker.NativeRuntimeObservation{
+							Validation: &gate.CommandResult{
+								Command:  "go test ./internal/runner",
+								ExitCode: 1,
+								Output:   "FAIL TestResumeTimeout (0.01s)",
+								HeadSHA:  validationHeadSHA,
+							},
+						},
+					},
+					Status: "failed",
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name              string
+		firstErr          error
+		verifyErr         error
+		authorityErr      error
+		observeErr        error
+		validationHeadSHA string
+		wantErr           error
+		wantTurns         int
+		wantVerifyCalls   int
+		wantResumed       bool
+		wantFreshFallback bool
+		wantOmitStaleCmd  bool
+	}{
+		{
+			name:            "supported resume after command deadline preserves session and worktree",
+			firstErr:        &sessiontimeout.Error{Kind: sessiontimeout.CommandDeadline, Limit: deadline},
+			wantTurns:       2,
+			wantVerifyCalls: 1,
+			wantResumed:     true,
+		},
+		{
+			name:            "supported resume after idle timeout preserves session and worktree",
+			firstErr:        &sessiontimeout.Error{Kind: sessiontimeout.Idle, Limit: deadline},
+			wantTurns:       2,
+			wantVerifyCalls: 1,
+			wantResumed:     true,
+		},
+		{
+			name:              "unavailable resume after command deadline falls back with structured handoff in same worktree",
+			firstErr:          &sessiontimeout.Error{Kind: sessiontimeout.CommandDeadline, Limit: deadline},
+			verifyErr:         fmt.Errorf("%w: session rollout missing", ErrAgentResumeUnavailable),
+			validationHeadSHA: wantHeadSHA,
+			wantTurns:         2,
+			wantVerifyCalls:   1,
+			wantFreshFallback: true,
+		},
+		{
+			name:              "unsupported resume after command deadline falls back with structured handoff in same worktree",
+			firstErr:          &sessiontimeout.Error{Kind: sessiontimeout.CommandDeadline, Limit: deadline},
+			verifyErr:         ErrAgentResumeUnsupported,
+			validationHeadSHA: wantHeadSHA,
+			wantTurns:         2,
+			wantVerifyCalls:   1,
+			wantFreshFallback: true,
+		},
+		{
+			name:              "unavailable resume omits stale failed command evidence from mismatched head",
+			firstErr:          &sessiontimeout.Error{Kind: sessiontimeout.CommandDeadline, Limit: deadline},
+			verifyErr:         fmt.Errorf("%w: session rollout missing", ErrAgentResumeUnavailable),
+			validationHeadSHA: staleHeadSHA,
+			wantTurns:         2,
+			wantVerifyCalls:   1,
+			wantFreshFallback: true,
+			wantOmitStaleCmd:  true,
+		},
+		{
+			name:              "unsupported resume omits stale failed command evidence from mismatched head",
+			firstErr:          &sessiontimeout.Error{Kind: sessiontimeout.CommandDeadline, Limit: deadline},
+			verifyErr:         ErrAgentResumeUnsupported,
+			validationHeadSHA: staleHeadSHA,
+			wantTurns:         2,
+			wantVerifyCalls:   1,
+			wantFreshFallback: true,
+			wantOmitStaleCmd:  true,
+		},
+		{
+			name:            "lost lease during phase authority check stops without verifying or resuming",
+			firstErr:        &sessiontimeout.Error{Kind: sessiontimeout.CommandDeadline, Limit: deadline},
+			authorityErr:    ErrExecutionAuthorityUnavailable,
+			wantErr:         ErrExecutionAuthorityUnavailable,
+			wantTurns:       1,
+			wantVerifyCalls: 0,
+		},
+		{
+			name:            "lost lease during resume verification stops without resuming",
+			firstErr:        &sessiontimeout.Error{Kind: sessiontimeout.CommandDeadline, Limit: deadline},
+			verifyErr:       ErrExecutionAuthorityUnavailable,
+			wantErr:         ErrExecutionAuthorityUnavailable,
+			wantTurns:       1,
+			wantVerifyCalls: 1,
+		},
+		{
+			name:            "lost lease during fallback observation stops without starting fresh turn",
+			firstErr:        &sessiontimeout.Error{Kind: sessiontimeout.CommandDeadline, Limit: deadline},
+			verifyErr:       ErrAgentResumeUnsupported,
+			observeErr:      ErrExecutionAuthorityUnavailable,
+			wantErr:         ErrExecutionAuthorityUnavailable,
+			wantTurns:       1,
+			wantVerifyCalls: 1,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				info := workspace.Info{Path: t.TempDir(), Branch: "audit/11-branch"}
+				source := &deadlineRoundWorkspace{
+					completedExecutionWorkspace: completedExecutionWorkspace{
+						retainedExecutionWorkspace: retainedExecutionWorkspace{
+							fakeWorkspaceBackend: &fakeWorkspaceBackend{
+								info: info,
+								recoveryStates: []workspace.RecoveryState{
+									{
+										HeadSHA:              wantHeadSHA,
+										BaseFingerprint:      wantBaseFP,
+										WorkspaceFingerprint: "fp-current-edits",
+										UnpushedCommits:      2,
+										DiffStat:             workspace.DiffStat{Files: 2, Added: 18, Removed: 4},
+										TrackedPaths:         []string{"internal/runner/agent.go"},
+										UntrackedPaths:       []string{"internal/runner/resume_handoff.go"},
+									},
+								},
+							},
+						},
+					},
+				}
+				validationHead := test.validationHeadSHA
+				if validationHead == "" {
+					validationHead = wantHeadSHA
+				}
+				execution := &roundDeadlineObserveExecution{
+					observeErr:   test.observeErr,
+					authorityErr: test.authorityErr,
+					recovery:     makeRichRecovery(validationHead),
+				}
+				var secondTurnReq AgentTurnRequest
+				backend := &roundDeadlineVerifyBackend{
+					verifyErr: test.verifyErr,
+					firstErr:  test.firstErr,
+				}
+				backend.beforeTurn = func(req AgentTurnRequest) {
+					if backend.turnCalls == 1 {
+						secondTurnReq = req
+						source.recoveryStates = []workspace.RecoveryState{
+							{
+								HeadSHA:              wantHeadSHA,
+								BaseFingerprint:      wantBaseFP,
+								WorkspaceFingerprint: "completed-digest",
+							},
+						}
+					}
+				}
+				cfg := config.Config{
+					Agent: config.Agent{MaxTurns: 1, MaxTurnDurationMS: int(deadline / time.Millisecond)},
+				}
+				r, err := NewRunner(Dependencies{
+					ProcessSource: emptyProcessSource,
+					Store:         &fakeSessionStore{sessionID: 42},
+					Workspace:     source,
+					AgentBackend:  backend,
+					Workflow:      config.Workflow{Config: cfg, Prompt: "Complete the native issue"},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.sleepInhibitor = nil
+
+				_, err = r.Run(t.Context(), RunRequest{
+					Execution: execution,
+					Mode:      RunModeImplement,
+					Issue:     connector.Issue{ID: "native", Identifier: "example-org/example-project#11", State: "Rework", BranchName: "audit/11-branch"},
+				})
+				if test.wantErr != nil {
+					if !errors.Is(err, test.wantErr) {
+						t.Fatalf("Run() error = %v, want %v", err, test.wantErr)
+					}
+				} else if err != nil {
+					t.Fatalf("Run() unexpected error = %v", err)
+				}
+				if backend.turnCalls != test.wantTurns {
+					t.Fatalf("turnCalls = %d, want %d", backend.turnCalls, test.wantTurns)
+				}
+				if backend.verifyCalls != test.wantVerifyCalls {
+					t.Fatalf("verifyCalls = %d, want %d", backend.verifyCalls, test.wantVerifyCalls)
+				}
+				if test.wantVerifyCalls > 0 {
+					if backend.verifiedResume.ThreadID != wantSessionID || backend.verifiedResume.SessionID != wantSessionID {
+						t.Fatalf("verifiedResume = %+v, want session %q", backend.verifiedResume, wantSessionID)
+					}
+					if backend.verifiedProcess.Workspace != info.Path {
+						t.Fatalf("verifiedProcess.Workspace = %q, want %q", backend.verifiedProcess.Workspace, info.Path)
+					}
+					if !backend.verifiedCtxHasDeadline {
+						t.Fatal("VerifyResume lost outer deadline")
+					}
+				}
+				if test.wantResumed {
+					if secondTurnReq.Resume.ThreadID != wantSessionID || secondTurnReq.Resume.SessionID != wantSessionID {
+						t.Fatalf("resumed turn lost session: resume=%+v", secondTurnReq.Resume)
+					}
+					if secondTurnReq.Workspace != info.Path || source.checkouts != 1 {
+						t.Fatalf("resumed turn lost worktree: workspace=%q checkouts=%d", secondTurnReq.Workspace, source.checkouts)
+					}
+				}
+				if test.wantFreshFallback {
+					if !agentResumeEmpty(secondTurnReq.Resume) {
+						t.Fatalf("fresh fallback turn kept resume = %+v", secondTurnReq.Resume)
+					}
+					if secondTurnReq.Workspace != info.Path || source.checkouts != 1 {
+						t.Fatalf("fresh fallback lost authorized worktree: workspace=%q checkouts=%d", secondTurnReq.Workspace, source.checkouts)
+					}
+					for _, want := range []string{
+						"Fresh session handoff",
+						"Verified source:",
+						wantHeadSHA,
+						"audit/11-branch",
+						"Last task:",
+						"Edits:",
+						"internal/runner/agent.go",
+						"internal/runner/resume_handoff.go",
+						"Unresolved finding:",
+						"handle nil pointer on empty resume",
+						"Remaining step:",
+					} {
+						if !strings.Contains(secondTurnReq.Prompt, want) {
+							t.Fatalf("fresh fallback prompt missing %q:\n%s", want, secondTurnReq.Prompt)
+						}
+					}
+					_, handoffSection, hasHandoff := strings.Cut(secondTurnReq.Prompt, "Fresh session handoff")
+					if !hasHandoff {
+						t.Fatalf("fresh fallback prompt missing handoff block:\n%s", secondTurnReq.Prompt)
+					}
+					if test.wantOmitStaleCmd {
+						for _, unwanted := range []string{
+							"Failed command:",
+							"go test ./internal/runner",
+							"FAIL TestResumeTimeout",
+						} {
+							if strings.Contains(handoffSection, unwanted) {
+								t.Fatalf("fresh fallback handoff leaked stale head command evidence %q:\n%s", unwanted, handoffSection)
+							}
+						}
+					} else {
+						for _, want := range []string{
+							"Failed command:",
+							"go test ./internal/runner",
+							"FAIL TestResumeTimeout",
+						} {
+							if !strings.Contains(handoffSection, want) {
+								t.Fatalf("fresh fallback handoff missing current-head failed command %q:\n%s", want, handoffSection)
+							}
+						}
+					}
+				}
+			})
+		})
+	}
+
+	t.Run("timeout during current-turn-only correction carries pending finding into fresh fallback", func(t *testing.T) {
+		t.Parallel()
+		const currentTurnFinding = "p1: fix current-turn-only parser panic on empty input"
+		fallbackTests := []struct {
+			name      string
+			verifyErr error
+		}{
+			{
+				name:      "unavailable resume",
+				verifyErr: fmt.Errorf("%w: session rollout missing", ErrAgentResumeUnavailable),
+			},
+			{
+				name:      "unsupported resume",
+				verifyErr: ErrAgentResumeUnsupported,
+			},
+		}
+		for _, tc := range fallbackTests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					info := workspace.Info{Path: t.TempDir(), Branch: "audit/11-branch"}
+					source := &deadlineRoundWorkspace{
+						completedExecutionWorkspace: completedExecutionWorkspace{
+							retainedExecutionWorkspace: retainedExecutionWorkspace{
+								fakeWorkspaceBackend: &fakeWorkspaceBackend{
+									info: info,
+									recoveryStates: []workspace.RecoveryState{
+										{
+											HeadSHA:              wantHeadSHA,
+											BaseFingerprint:      wantBaseFP,
+											WorkspaceFingerprint: "fp-correction-edits",
+											TrackedPaths:         []string{"internal/runner/agent.go"},
+										},
+									},
+								},
+							},
+						},
+					}
+					reviewCalls := 0
+					execution := &roundDeadlineObserveExecution{
+						allowInSessionReview: true,
+						sourceReview: func(context.Context) (NativeChange, error) {
+							reviewCalls++
+							if reviewCalls == 1 {
+								return NativeChange{
+									ChangeID:  "chg_11",
+									VersionID: "ver_11",
+									HeadSHA:   wantHeadSHA,
+									Changed:   true,
+									Validator: &gate.ValidatorResult{
+										Verdict:   gate.ValidatorVerdictRework,
+										VersionID: "ver_11",
+										HeadSHA:   wantHeadSHA,
+										Summary:   currentTurnFinding,
+										Findings: []gate.Finding{
+											{Body: currentTurnFinding},
+										},
+									},
+								}, nil
+							}
+							return NativeChange{}, nil
+						},
+					}
+					var thirdTurnReq AgentTurnRequest
+					backend := &roundDeadlineVerifyBackend{
+						completeMessage: "Done.\n```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```",
+						turnErrs: []error{
+							nil,
+							&sessiontimeout.Error{Kind: sessiontimeout.CommandDeadline, Limit: deadline},
+							nil,
+						},
+						verifyErrs: []error{
+							nil,
+							tc.verifyErr,
+						},
+					}
+					backend.beforeTurn = func(req AgentTurnRequest) {
+						if backend.turnCalls == 2 {
+							thirdTurnReq = req
+						}
+					}
+					cfg := config.Config{
+						Agent: config.Agent{MaxTurns: 1, MaxTurnDurationMS: int(deadline / time.Millisecond)},
+					}
+					r, err := NewRunner(Dependencies{
+						ProcessSource: emptyProcessSource,
+						Store:         &fakeSessionStore{sessionID: 42},
+						Workspace:     source,
+						AgentBackend:  backend,
+						Workflow:      config.Workflow{Config: cfg, Prompt: "Complete the native issue"},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					r.sleepInhibitor = nil
+
+					_, err = r.Run(t.Context(), RunRequest{
+						Execution: execution,
+						Mode:      RunModeImplement,
+						Issue:     connector.Issue{ID: "native", Identifier: "example-org/example-project#11", State: "Rework", BranchName: "audit/11-branch"},
+					})
+					if err != nil {
+						t.Fatalf("Run() unexpected error = %v", err)
+					}
+					if backend.turnCalls != 3 {
+						t.Fatalf("turnCalls = %d, want 3", backend.turnCalls)
+					}
+					if backend.verifyCalls != 2 {
+						t.Fatalf("verifyCalls = %d, want 2", backend.verifyCalls)
+					}
+					if !agentResumeEmpty(thirdTurnReq.Resume) {
+						t.Fatalf("fresh fallback after correction timeout kept resume = %+v", thirdTurnReq.Resume)
+					}
+					if thirdTurnReq.Workspace != info.Path || source.checkouts != 1 {
+						t.Fatalf("fresh fallback lost retained worktree: workspace=%q checkouts=%d", thirdTurnReq.Workspace, source.checkouts)
+					}
+					for _, want := range []string{
+						"Fresh session handoff",
+						"Verified source:",
+						wantHeadSHA,
+						"Unresolved finding:",
+						currentTurnFinding,
+						"The previous round ended before completing this phase.",
+					} {
+						if !strings.Contains(thirdTurnReq.Prompt, want) {
+							t.Fatalf("fresh fallback prompt after correction timeout missing %q:\n%s", want, thirdTurnReq.Prompt)
+						}
+					}
+					for _, forbidden := range []string{
+						"rerun the failing check",
+						"re-run the failing check",
+					} {
+						if strings.Contains(strings.ToLower(thirdTurnReq.Prompt), forbidden) {
+							t.Fatalf("fresh fallback prompt must not instruct rerunning host-owned gates (%q):\n%s", forbidden, thirdTurnReq.Prompt)
+						}
+					}
+				})
+			})
+		}
+	})
 }
