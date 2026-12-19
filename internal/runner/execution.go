@@ -544,7 +544,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (retResult Ru
 				sourceReviewed = true
 				reviewRequest := req
 				reviewRequest.retainedReview = retained
-				reviewErr := r.validateNativeChange(guarded, reviewRequest)
+				findings, reviewErr := r.validateNativeChangeWithFindings(guarded, reviewRequest)
 				if source, ok := req.Execution.(NativeSourceIterationExecution); ok {
 					change, err := source.SourceReview(guarded)
 					if err != nil {
@@ -554,7 +554,13 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (retResult Ru
 						result.NativeChange = &change
 					}
 				}
-				return nativeSourceRework(result.NativeChange, result.FinalMessage), reviewErr
+				feedback := nativeSourceRework(result.NativeChange, result.FinalMessage)
+				if !findings.empty() && (result.NativeChange == nil || result.NativeChange.NoChange == nil || result.NativeChange.VersionCode != workspace.LandRefusalBaseMoved) {
+					if combined := findings.reworkFeedback(result.NativeChange, req.NativeReviewContinuation, result.FinalMessage); combined != "" {
+						feedback = combined
+					}
+				}
+				return feedback, reviewErr
 			}
 		}
 	}
@@ -579,6 +585,14 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (retResult Ru
 			req.phaseEvaluation = &eval
 		}
 	}
+	var releaseReviewWorkspace func()
+	releaseRetainedReview := func() {
+		if releaseReviewWorkspace != nil {
+			releaseReviewWorkspace()
+			releaseReviewWorkspace = nil
+		}
+	}
+	defer releaseRetainedReview()
 	if runErr == nil && req.NativeReviewContinuation != nil {
 		continuation := req.NativeReviewContinuation
 		result = RunResult{FinalState: FinalStateCompleted, FinalMessage: continuation.FinalMessage}
@@ -593,9 +607,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (retResult Ru
 				}
 			}
 			if runErr == nil && req.NativeReviewContinuation != nil {
-				var release func()
-				req.retainedReview, release = r.existingReviewWorkspace(guarded, req, phaseWorkspace)
-				defer release()
+				req.retainedReview, releaseReviewWorkspace = r.existingReviewWorkspace(guarded, req, phaseWorkspace)
 			}
 		} else {
 			runErr = fmt.Errorf("%w: native review continuation is unavailable", ErrNativeRecoveryRequired)
@@ -606,7 +618,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (retResult Ru
 				var release func()
 				result.retainedReview, release, runErr = r.resumeReviewWorkspace(guarded, req, phaseWorkspace, *continuation)
 				if runErr == nil {
-					defer release()
+					releaseReviewWorkspace = release
 				} else if mode == RunModeImplement && errors.Is(runErr, workspace.ErrChangeSourceUnavailable) && !req.publicationRecovery(mode) {
 					req.NativeReviewContinuation, req.phaseReceipts, req.retainedReview = nil, false, nil
 					result, runErr = RunResult{}, nil
@@ -632,7 +644,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (retResult Ru
 				feedback: feedback,
 				err:      reviewErr,
 			})
-			if plan.disposition == repairDispositionSource {
+			if !continuation.ReviewOnly && plan.disposition == repairDispositionSource {
 				if iteration, ok := req.Execution.(NativeSourceIterationExecution); ok {
 					expected := continuation.Source
 					if result.NativeChange != nil && result.NativeChange.ChangeID != "" {
@@ -645,6 +657,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (retResult Ru
 					if err := iteration.PrepareSourceIteration(guarded, expected); err != nil {
 						runErr = errors.Join(reviewErr, err)
 					} else {
+						releaseRetainedReview()
 						handoff := sourceReviewRepairHandoff(req, reviewErr, feedback, result.NativeChange, result.FinalMessage)
 						sourceReviewed = false
 						req.NativeReviewContinuation = nil
@@ -1982,8 +1995,63 @@ type nativeEvaluationOutcome struct {
 	err          error
 	phase        string
 	version      *tracker.ChangeVersion
+	audit        *tracker.SecurityAuditReview
+	review       *gate.ValidatorResult
 	publishPhase bool
 	publish      func(context.Context) error
+	cleanup      func()
+}
+
+type nativeEvaluationFindings struct {
+	securityAudit        *tracker.SecurityAuditReview
+	implementationReview *gate.ValidatorResult
+	validator            *gate.ValidatorResult
+}
+
+func (f nativeEvaluationFindings) empty() bool {
+	return f.securityAudit == nil && f.implementationReview == nil && f.validator == nil
+}
+
+func (f nativeEvaluationFindings) reworkFeedback(change *NativeChange, continuation *NativeReviewContinuation, message string) string {
+	if f.empty() || !completedSourceDisposition(message) {
+		return ""
+	}
+	var version, head string
+	var audit *tracker.SecurityAuditReview
+	var implReview, validator *gate.ValidatorResult
+	if change != nil {
+		if change.Landing != nil || change.VersionCode == "policy_mismatch" {
+			return ""
+		}
+		if change.NoChange != nil {
+			version = change.NoChange.VersionID()
+		} else {
+			version = change.VersionID
+		}
+		head = change.HeadSHA
+		audit = change.SecurityAudit
+		implReview = change.ImplementationReview
+		validator = change.Validator
+	}
+	if version == "" && continuation != nil {
+		version = continuation.Source.VersionID
+	}
+	if head == "" && continuation != nil {
+		head = continuation.Source.HeadSHA
+	}
+	if version == "" || head == "" {
+		return ""
+	}
+	if audit == nil {
+		audit = f.securityAudit
+	}
+	if implReview == nil {
+		implReview = f.implementationReview
+	}
+	if validator == nil {
+		validator = f.validator
+	}
+	return phaserecovery.ReworkFindings(version, head, audit, implReview, validator)
 }
 
 var errSiblingEvaluationCanceled = errors.New("sibling evaluation canceled")
@@ -2005,7 +2073,12 @@ func isSiblingEvaluationCanceled(ctx context.Context, err error) bool {
 	return errors.Is(err, context.Canceled) || strings.Contains(strings.ToLower(err.Error()), "context canceled")
 }
 
-func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err error) {
+func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) error {
+	_, err := r.validateNativeChangeWithFindings(ctx, req)
+	return err
+}
+
+func (r *Runner) validateNativeChangeWithFindings(ctx context.Context, req RunRequest) (findings nativeEvaluationFindings, err error) {
 	defer func() { err = failedStep("validator", err) }()
 	workflow, _, _, _ := r.runtimeSnapshot()
 	effectiveGate := gate.Effective(workflow.Config.Gate)
@@ -2019,6 +2092,13 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 		cancelOnce   sync.Once
 		triggerIndex = -1
 	)
+	defer func() {
+		for i := range outcomes {
+			if outcomes[i].cleanup != nil {
+				outcomes[i].cleanup()
+			}
+		}
+	}()
 	recordStop := func(idx int) {
 		cancelOnce.Do(func() {
 			triggerIndex = idx
@@ -2032,10 +2112,13 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			approved, version, evalErr := r.evaluateNativeSecurityAudit(evalCtx, ctx, req)
+			approved, version, audit, publish, cleanup, evalErr := r.evaluateNativeSecurityAudit(evalCtx, ctx, req, true)
 			outcomes[0].approved = approved
 			outcomes[0].err = evalErr
 			outcomes[0].version = version
+			outcomes[0].audit = audit
+			outcomes[0].publish = publish
+			outcomes[0].cleanup = cleanup
 			outcomes[0].publishPhase = approved && evalErr == nil
 			if evalErr != nil || !approved {
 				recordStop(0)
@@ -2049,13 +2132,14 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			approved, version, publish, evalErr := r.evaluateNativeReview(evalCtx, req)
+			approved, version, review, publish, evalErr := r.evaluateNativeReview(evalCtx, req)
 			if evalErr != nil && !isSiblingEvaluationCanceled(evalCtx, evalErr) {
 				evalErr = &NativeImplementationReviewError{Err: evalErr}
 			}
 			outcomes[1].approved = approved
 			outcomes[1].err = evalErr
 			outcomes[1].version = version
+			outcomes[1].review = review
 			outcomes[1].publish = publish
 			outcomes[1].publishPhase = approved && evalErr == nil && version != nil
 			if evalErr != nil || !approved {
@@ -2070,10 +2154,11 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			approved, version, publish, evalErr := r.evaluateNativeValidator(evalCtx, req)
+			approved, version, review, publish, evalErr := r.evaluateNativeValidator(evalCtx, req)
 			outcomes[2].approved = approved
 			outcomes[2].err = evalErr
 			outcomes[2].version = version
+			outcomes[2].review = review
 			outcomes[2].publish = publish
 			outcomes[2].publishPhase = approved && evalErr == nil && version != nil
 			if evalErr != nil || !approved {
@@ -2086,9 +2171,9 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 
 	if ctx.Err() != nil {
 		if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, ctx.Err()) {
-			return errors.Join(cause, ctx.Err())
+			return nativeEvaluationFindings{}, errors.Join(cause, ctx.Err())
 		}
-		return ctx.Err()
+		return nativeEvaluationFindings{}, ctx.Err()
 	}
 
 	allApproved := true
@@ -2105,17 +2190,37 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 			firstErr = errors.Join(firstErr, err)
 		}
 	}
-	var evaluatedVersionID, evaluatedHeadSHA string
 	for i := range outcomes {
-		if !outcomes[i].enabled {
+		if !outcomes[i].enabled || outcomes[i].err == nil {
 			continue
 		}
-		if outcomes[i].err != nil {
-			allApproved = false
-			if triggerIndex >= 0 && i != triggerIndex && isSiblingEvaluationCanceled(evalCtx, outcomes[i].err) {
-				continue
+		allApproved = false
+		if triggerIndex >= 0 && i != triggerIndex && isSiblingEvaluationCanceled(evalCtx, outcomes[i].err) {
+			continue
+		}
+		recordErr(outcomes[i].err)
+	}
+	if firstErr != nil {
+		if !isRepairBlockingError(firstErr) {
+			for i := range outcomes {
+				if !outcomes[i].enabled || outcomes[i].err != nil || outcomes[i].approved || outcomes[i].version == nil {
+					continue
+				}
+				switch i {
+				case 0:
+					findings.securityAudit = outcomes[i].audit
+				case 1:
+					findings.implementationReview = outcomes[i].review
+				case 2:
+					findings.validator = outcomes[i].review
+				}
 			}
-			recordErr(outcomes[i].err)
+		}
+		return findings, firstErr
+	}
+	var evaluatedVersionID, evaluatedHeadSHA string
+	for i := range outcomes {
+		if !outcomes[i].enabled || outcomes[i].err != nil {
 			continue
 		}
 		if outcomes[i].version != nil {
@@ -2132,9 +2237,7 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 				if i == 1 {
 					pErr = &NativeImplementationReviewError{Err: pErr}
 				}
-				recordErr(pErr)
-				allApproved = false
-				continue
+				return nativeEvaluationFindings{}, pErr
 			}
 		}
 		if !outcomes[i].approved {
@@ -2146,32 +2249,27 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 				if i == 1 {
 					pErr = &NativeImplementationReviewError{Err: pErr}
 				}
-				recordErr(pErr)
-				allApproved = false
-				continue
+				return nativeEvaluationFindings{}, pErr
 			}
 		}
 	}
 
-	if firstErr != nil {
-		return firstErr
-	}
 	if !allApproved {
-		return nil
+		return nativeEvaluationFindings{}, nil
 	}
 
-	return r.runNativeProjectGate(ctx, req)
+	return nativeEvaluationFindings{}, r.runNativeProjectGate(ctx, req)
 }
 
-func (r *Runner) evaluateNativeValidator(ctx context.Context, req RunRequest) (approved bool, version *tracker.ChangeVersion, publish func(context.Context) error, err error) {
+func (r *Runner) evaluateNativeValidator(ctx context.Context, req RunRequest) (approved bool, version *tracker.ChangeVersion, review *gate.ValidatorResult, publish func(context.Context) error, err error) {
 	execution, ok := req.Execution.(NativeValidatorExecution)
 	if !ok {
-		return true, nil, nil, nil
+		return true, nil, nil, nil, nil
 	}
 	workflow, runtime, _, _ := r.runtimeSnapshot()
 	cfg := gate.Effective(workflow.Config.Gate).Validator
 	if !cfg.Enabled {
-		return true, nil, nil, nil
+		return true, nil, nil, nil, nil
 	}
 	selection, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleValidator)
 	validatorCtx, cancel := ctx, func() {}
@@ -2180,7 +2278,7 @@ func (r *Runner) evaluateNativeValidator(ctx context.Context, req RunRequest) (a
 	}
 	defer cancel()
 	if err := r.observeRuntimePhase(validatorCtx, req.Execution, req.WorkAttemptID, req.Generation, "validation", r.now()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
-		return false, nil, nil, err
+		return false, nil, nil, nil, err
 	} else if err != nil && r.logger != nil {
 		r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
 	}
@@ -2191,15 +2289,15 @@ func (r *Runner) evaluateNativeValidator(ctx context.Context, req RunRequest) (a
 	input, err := execution.ValidatorVersion(validatorCtx)
 	if err != nil {
 		if isSiblingEvaluationCanceled(validatorCtx, err) {
-			return false, nil, nil, errSiblingEvaluationCanceled
+			return false, nil, nil, nil, errSiblingEvaluationCanceled
 		}
-		return false, nil, nil, fmt.Errorf("%w: acceptance input: %w", ErrValidatorInfrastructure, err)
+		return false, nil, nil, nil, fmt.Errorf("%w: acceptance input: %w", ErrValidatorInfrastructure, err)
 	}
 	if input.Version == nil {
-		return true, nil, nil, nil
+		return true, nil, nil, nil, nil
 	}
 	if routeErr != nil {
-		return false, nil, nil, routeErr
+		return false, nil, nil, nil, routeErr
 	}
 	selectedModel := selection.Model
 	if override := strings.TrimSpace(cfg.Model); override != "" {
@@ -2212,9 +2310,9 @@ func (r *Runner) evaluateNativeValidator(ctx context.Context, req RunRequest) (a
 	reviewWorkspace, cleanupReview, err := prepareNoChangeReviewWorkspace(validatorCtx, req, input)
 	if err != nil {
 		if isSiblingEvaluationCanceled(validatorCtx, err) {
-			return false, nil, nil, errSiblingEvaluationCanceled
+			return false, nil, nil, nil, errSiblingEvaluationCanceled
 		}
-		return false, nil, nil, fmt.Errorf("%w: acceptance workspace: %w", ErrValidatorInfrastructure, err)
+		return false, nil, nil, nil, fmt.Errorf("%w: acceptance workspace: %w", ErrValidatorInfrastructure, err)
 	}
 	defer func() { err = errors.Join(err, cleanupReview()) }()
 	request := ValidatorRequest{usageExecution: req.Execution, workAttemptID: req.WorkAttemptID, generation: req.Generation, observationPeer: req.observationPeer, retainedReview: reviewWorkspace, SecurityAudit: input.SecurityAudit, Issue: noChangeReviewIssue(req.Issue, input.NoChange), NativeVersion: input.Version, Diff: input.Diff, EvidenceContinuation: input.EvidenceContinuation, Evidence: input.Evidence, Commands: input.Commands, StartedAt: r.now(), SelectorContext: req.SelectorContext, OnUsageUpdate: req.OnUsageUpdate}
@@ -2225,11 +2323,11 @@ func (r *Runner) evaluateNativeValidator(ctx context.Context, req RunRequest) (a
 	}
 	binding, err := validationStepBinding(req.Execution, input, "validator")
 	if err != nil {
-		return false, nil, nil, err
+		return false, nil, nil, nil, err
 	}
 	previous, err := r.loadStep(validatorCtx, req.Execution, binding)
 	if err != nil {
-		return false, nil, nil, failedStep("validator", err)
+		return false, nil, nil, nil, failedStep("validator", err)
 	}
 	request.complete = func(ctx context.Context, result gate.ValidatorResult, finalization *sessionmodel.Finalization) (gate.ValidatorResult, error) {
 		stopHeartbeat()
@@ -2267,12 +2365,12 @@ func (r *Runner) evaluateNativeValidator(ctx context.Context, req RunRequest) (a
 	stopHeartbeat()
 	if err != nil {
 		if isSiblingEvaluationCanceled(validatorCtx, err) {
-			return false, nil, nil, errSiblingEvaluationCanceled
+			return false, nil, nil, nil, errSiblingEvaluationCanceled
 		}
-		return false, nil, nil, fmt.Errorf("%w: acceptance review: %w", ErrValidatorInfrastructure, err)
+		return false, nil, nil, nil, fmt.Errorf("%w: acceptance review: %w", ErrValidatorInfrastructure, err)
 	}
 	if !result.Submitted {
-		return false, nil, nil, nil
+		return false, nil, nil, nil, nil
 	}
 	recordedResult := result
 	publish = func(pubCtx context.Context) error {
@@ -2285,9 +2383,18 @@ func (r *Runner) evaluateNativeValidator(ctx context.Context, req RunRequest) (a
 		return nil
 	}
 	if result.Verdict != gate.ValidatorVerdictPass {
-		return false, input.Version, publish, nil
+		finding := recordedResult
+		if input.Version != nil {
+			if finding.VersionID == "" {
+				finding.VersionID = input.Version.ID
+			}
+			if finding.HeadSHA == "" {
+				finding.HeadSHA = input.Version.HeadSHA
+			}
+		}
+		return false, input.Version, &finding, publish, nil
 	}
-	return true, input.Version, publish, nil
+	return true, input.Version, nil, publish, nil
 }
 
 func (r *Runner) runNativeProjectGate(ctx context.Context, req RunRequest) (resultErr error) {
@@ -2457,7 +2564,7 @@ func hasPriorGateFailure(req RunRequest, command string) bool {
 }
 
 func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approved bool, err error) {
-	approved, version, publish, err := r.evaluateNativeReview(ctx, req)
+	approved, version, _, publish, err := r.evaluateNativeReview(ctx, req)
 	if err != nil {
 		return false, err
 	}
@@ -2476,7 +2583,7 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 	return err == nil, err
 }
 
-func (r *Runner) evaluateNativeReview(ctx context.Context, req RunRequest) (approved bool, version *tracker.ChangeVersion, publish func(context.Context) error, err error) {
+func (r *Runner) evaluateNativeReview(ctx context.Context, req RunRequest) (approved bool, version *tracker.ChangeVersion, review *gate.ValidatorResult, publish func(context.Context) error, err error) {
 	defer func() {
 		if isSiblingEvaluationCanceled(ctx, err) {
 			err = errSiblingEvaluationCanceled
@@ -2486,11 +2593,11 @@ func (r *Runner) evaluateNativeReview(ctx context.Context, req RunRequest) (appr
 	}()
 	workflow, runtime, _, _ := r.runtimeSnapshot()
 	if gate.AutomatedReviewMode(workflow.Config.Gate) != gate.AutomatedReviewRequired {
-		return true, nil, nil, nil
+		return true, nil, nil, nil, nil
 	}
 	execution, ok := req.Execution.(NativeReviewExecution)
 	if !ok {
-		return false, nil, nil, errors.New("required native implementation review producer is unavailable")
+		return false, nil, nil, nil, errors.New("required native implementation review producer is unavailable")
 	}
 	selection, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleReview)
 	cancel := func() {}
@@ -2499,7 +2606,7 @@ func (r *Runner) evaluateNativeReview(ctx context.Context, req RunRequest) (appr
 	}
 	defer cancel()
 	if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "review", r.now()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
-		return false, nil, nil, err
+		return false, nil, nil, nil, err
 	} else if err != nil && r.logger != nil {
 		r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
 	}
@@ -2509,10 +2616,10 @@ func (r *Runner) evaluateNativeReview(ctx context.Context, req RunRequest) (appr
 	defer stopHeartbeat()
 	input, err := execution.ReviewVersion(ctx)
 	if err != nil || input.Version == nil {
-		return err == nil, nil, nil, err
+		return err == nil, nil, nil, nil, err
 	}
 	if routeErr != nil {
-		return false, nil, nil, routeErr
+		return false, nil, nil, nil, routeErr
 	}
 	expectedModel := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, RoleReview, selection))
 	if configured := agentselect.ConfiguredSelection(agentselect.ConfiguredRequest{Issue: req.Issue, BaseModel: expectedModel, Role: RoleReview, Config: workflow.Config, BackendConfig: backend}); configured.Err == nil && configured.Model != "" {
@@ -2520,7 +2627,7 @@ func (r *Runner) evaluateNativeReview(ctx context.Context, req RunRequest) (appr
 	}
 	reviewWorkspace, cleanupReview, err := prepareNoChangeReviewWorkspace(ctx, req, input)
 	if err != nil {
-		return false, nil, nil, err
+		return false, nil, nil, nil, err
 	}
 	defer func() { err = errors.Join(err, cleanupReview()) }()
 	request := ValidatorRequest{usageExecution: req.Execution, workAttemptID: req.WorkAttemptID, generation: req.Generation, observationPeer: req.observationPeer, retainedReview: reviewWorkspace, implementationReview: true, Discussion: input.Discussion, Issue: noChangeReviewIssue(req.Issue, input.NoChange), NativeVersion: input.Version, Diff: input.Diff, EvidenceContinuation: input.EvidenceContinuation, Evidence: input.Evidence, Commands: input.Commands, StartedAt: r.now(), SelectorContext: req.SelectorContext, OnUsageUpdate: req.OnUsageUpdate}
@@ -2529,11 +2636,11 @@ func (r *Runner) evaluateNativeReview(ctx context.Context, req RunRequest) (appr
 	}
 	binding, err := validationStepBinding(req.Execution, input, "review")
 	if err != nil {
-		return false, nil, nil, err
+		return false, nil, nil, nil, err
 	}
 	previous, err := r.loadStep(ctx, req.Execution, binding)
 	if err != nil {
-		return false, nil, nil, failedStep("review", err)
+		return false, nil, nil, nil, failedStep("review", err)
 	}
 	request.complete = func(ctx context.Context, result gate.ValidatorResult, finalization *sessionmodel.Finalization) (gate.ValidatorResult, error) {
 		stopHeartbeat()
@@ -2572,12 +2679,12 @@ func (r *Runner) evaluateNativeReview(ctx context.Context, req RunRequest) (appr
 	stopHeartbeat()
 	if err != nil {
 		if isSiblingEvaluationCanceled(ctx, err) {
-			return false, nil, nil, errSiblingEvaluationCanceled
+			return false, nil, nil, nil, errSiblingEvaluationCanceled
 		}
-		return false, nil, nil, err
+		return false, nil, nil, nil, err
 	}
 	if !result.Submitted {
-		return false, nil, nil, nil
+		return false, nil, nil, nil, nil
 	}
 	recordedResult := result
 	publish = func(pubCtx context.Context) error {
@@ -2590,9 +2697,18 @@ func (r *Runner) evaluateNativeReview(ctx context.Context, req RunRequest) (appr
 		return nil
 	}
 	if result.Verdict != gate.ValidatorVerdictPass {
-		return false, input.Version, publish, nil
+		finding := recordedResult
+		if input.Version != nil {
+			if finding.VersionID == "" {
+				finding.VersionID = input.Version.ID
+			}
+			if finding.HeadSHA == "" {
+				finding.HeadSHA = input.Version.HeadSHA
+			}
+		}
+		return false, input.Version, &finding, publish, nil
 	}
-	return true, input.Version, publish, nil
+	return true, input.Version, nil, publish, nil
 }
 
 func reusableProjectGateReceipt(previous, binding tracker.NativeStepReceipt, command, head string) (gate.CommandResult, bool) {

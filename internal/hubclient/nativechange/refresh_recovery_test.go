@@ -96,3 +96,44 @@ func TestHydrateOmittedDiscussionPaginationCompleteness(t *testing.T) {
 		})
 	}
 }
+
+func TestScopeChangeDetailToCurrentVersion(t *testing.T) {
+	t.Parallel()
+
+	detail := tracker.ChangeDetail{
+		Change: tracker.ChangeRequest{ID: "chg_1", CurrentVersion: "ver_2"},
+		Versions: []tracker.ChangeVersion{
+			{ID: "ver_1", Number: 1},
+			{ID: "ver_2", Number: 2},
+		},
+		Reviews: []tracker.ChangeReview{
+			{ID: "rev_1", VersionID: "ver_1", Decision: "changes_requested"},
+		},
+		Checks: []tracker.ChangeCheck{
+			{VersionID: "ver_1"},
+			{VersionID: "ver_2"},
+		},
+		Discussion: []tracker.ChangeDiscussion{
+			{ID: "disc_1", VersionID: "ver_1", Body: "old version feedback"},
+			{ID: "disc_2", VersionID: "ver_2", Body: "current version feedback"},
+			{ID: "disc_3", VersionID: "", Body: "change-level feedback"},
+		},
+	}
+
+	scoped := scopeChangeDetailToCurrentVersion(detail)
+	if len(scoped.Versions) != 1 || scoped.Versions[0].ID != "ver_2" {
+		t.Fatalf("scoped.Versions = %+v, want only ver_2", scoped.Versions)
+	}
+	if scoped.Reviews == nil || len(scoped.Reviews) != 0 {
+		t.Fatalf("scoped.Reviews = %#v, want empty non-nil slice", scoped.Reviews)
+	}
+	if len(scoped.Checks) != 1 || scoped.Checks[0].VersionID != "ver_2" {
+		t.Fatalf("scoped.Checks = %+v, want only ver_2", scoped.Checks)
+	}
+	if len(scoped.Discussion) != 2 || scoped.Discussion[0].ID != "disc_2" || scoped.Discussion[1].ID != "disc_3" {
+		t.Fatalf("scoped.Discussion = %+v, want disc_2 and disc_3", scoped.Discussion)
+	}
+	if len(detail.Versions) != 2 {
+		t.Fatalf("scopeChangeDetailToCurrentVersion mutated input Versions: %+v", detail.Versions)
+	}
+}

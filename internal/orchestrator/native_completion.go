@@ -749,7 +749,7 @@ func (o *Orchestrator) continueNativeRun(ctx context.Context, state *State, even
 	if reviewOnly {
 		change := event.Result.NativeChange
 		request.Mode = runpkg.RunModeImplement
-		request.NativeReviewContinuation = &runpkg.NativeReviewContinuation{Source: tracker.NativeChangeReference{ChangeID: change.ChangeID, VersionID: change.VersionID, HeadSHA: change.HeadSHA}, FinalMessage: event.Result.FinalMessage}
+		request.NativeReviewContinuation = &runpkg.NativeReviewContinuation{Source: tracker.NativeChangeReference{ChangeID: change.ChangeID, VersionID: change.VersionID, HeadSHA: change.HeadSHA}, FinalMessage: event.Result.FinalMessage, ReviewOnly: true}
 	} else if repair {
 		request.Mode = runpkg.RunModeImplement
 		request.NativeLandingRework = &tracker.NativeChangeReference{ChangeID: landing.ChangeID, VersionID: landing.VersionID, HeadSHA: landing.HeadSHA}
