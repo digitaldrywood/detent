@@ -105,15 +105,20 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		if event.Request.Generation > 0 || event.Request.WorkAttemptID > 0 {
 			o.rejectWorkerCompletion(ctx, state, event, Running{}, "worker lease is no longer active", nil)
 		}
-		if event.Request.Execution != nil && !runpkg.UnretiredProviderSession(event.Err) {
+		if event.Request.Execution != nil {
 			if _, claimed := state.Claimed[event.IssueID]; !claimed {
 				if _, deferred := state.deferredCompletions[event.IssueID]; !deferred {
 					if _, pending := state.pendingClaimReleases[event.IssueID]; !pending {
-						if source, hasExec := o.scheduling.(interface{ RunExecution(string) runpkg.Execution }); hasExec && source.RunExecution(event.IssueID) == event.Request.Execution {
-							releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), heartbeatOperationTimeout)
-							defer cancel()
-							if err := o.releaseClaimWithRetry(releaseCtx, state, event.Request.Issue, event.IssueID, "orchestrator_release"); err != nil && !claimReleaseSettled(err) && o.logger != nil {
-								o.logger.Warn("stale completion claim release failed", "issue_id", event.IssueID, "error", err)
+						active, hasExec := o.activeSchedulingExecution(event.IssueID)
+						if !hasExec || active == nil || active == event.Request.Execution {
+							if runpkg.UnretiredProviderSession(event.Err) {
+								o.retainPendingExecutionClaimRelease(state, event.Request.Issue, event.IssueID, "orchestrator_release", event.Request.Execution, true)
+							} else {
+								releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), heartbeatOperationTimeout)
+								defer cancel()
+								if err := o.releaseExecutionClaimWithRetry(releaseCtx, state, event.Request.Issue, event.IssueID, "orchestrator_release", event.Request.Execution); err != nil && !claimReleaseSettled(err) && o.logger != nil {
+									o.logger.Warn("stale completion claim release failed", "issue_id", event.IssueID, "error", err)
+								}
 							}
 						}
 					}
@@ -181,6 +186,9 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 	_, operatorStopping := o.pendingStops[event.IssueID]
 	if nativeCompletion && !operatorStopping && runpkg.UnretiredProviderSession(event.Err) {
 		o.rejectUnavailableCompletion(ctx, state, event, running, event.Err, false)
+		if event.Request.Execution != nil {
+			o.retainPendingExecutionClaimRelease(state, running.Issue, event.IssueID, "orchestrator_release", event.Request.Execution, true)
+		}
 		return
 	}
 	if running.Generation > 0 {

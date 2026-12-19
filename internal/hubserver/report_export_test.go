@@ -37,6 +37,9 @@ func TestHubOperationsReportExportMCPAndAPI(t *testing.T) {
 		cfg.RunDetails = &memoryRunDetails{}
 		cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
 	})
+	if err := f.service.stopGitHubWebhookMaintenance(); err != nil {
+		t.Fatal(err)
+	}
 	orgA := tracker.OrganizationID("org_security")
 	orgB := tracker.OrganizationID("org_other_export")
 	states := []tracker.NativeState{

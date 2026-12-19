@@ -168,7 +168,7 @@ func (e *nativeExecution) hasWorkers() bool {
 
 func (e *nativeExecution) CloseWorkers(ctx context.Context) error {
 	defer e.scheduler.cleanupNativeClaim(context.WithoutCancel(ctx), string(e.claim.lease.WorkItemID), e.claim.lease.FencingToken)
-	err := e.closeWorkersOnly(ctx)
+	err := e.closeWorkersOnly(ctx, true)
 	e.mu.Lock()
 	waitReason := e.reasonGenerator != nil
 	e.mu.Unlock()
@@ -178,7 +178,7 @@ func (e *nativeExecution) CloseWorkers(ctx context.Context) error {
 	return err
 }
 
-func (e *nativeExecution) closeWorkersOnly(ctx context.Context) error {
+func (e *nativeExecution) closeWorkersOnly(ctx context.Context, clearUnretired bool) error {
 	e.workerCloseMu.Lock()
 	defer e.workerCloseMu.Unlock()
 	e.workerMu.Lock()
@@ -215,7 +215,9 @@ func (e *nativeExecution) closeWorkersOnly(ctx context.Context) error {
 	e.cancelMu.Lock()
 	if len(e.workers) == 0 {
 		e.workerLauncher = nil
-		e.unretiredProvider = false
+		if clearUnretired {
+			e.unretiredProvider = false
+		}
 	}
 	if len(failures) > 0 {
 		e.supervisionLost = true
@@ -1125,6 +1127,12 @@ func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (er
 			rejection = &nativeCompletionRejection{failure: *failure}
 		}
 		if (finishErr != nil || interrupted) && rejection == nil {
+			if e.data.AttemptID == "" {
+				if errors.Is(finishErr, runner.ErrExecutionAuthorityUnavailable) && e.pending == nil {
+					return nil
+				}
+				return finishErr
+			}
 			path, err := nativeItemPath(e.claim.lease.WorkItemID)
 			if err != nil {
 				return errors.Join(finishErr, err)
@@ -1141,7 +1149,7 @@ func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (er
 				return errors.Join(finishErr, runner.ErrExecutionAuthorityUnavailable)
 			}
 			claim, hasClaim := e.scheduler.host.ExecutionClaim(string(e.claim.lease.WorkItemID))
-			locallyLost := hasClaim && claim.Lost && claim.Lease.ID == e.claim.lease.ID && claim.Lease.FencingToken == e.claim.lease.FencingToken
+			locallyLost := !hasClaim || claim.Lost && claim.Lease.ID == e.claim.lease.ID && claim.Lease.FencingToken == e.claim.lease.FencingToken
 			if attempt.ClaimReleasedAt != nil || locallyLost && e.pending == nil && errors.Is(finishErr, runner.ErrExecutionAuthorityUnavailable) {
 				releasedAttempt = &attempt
 				return nil

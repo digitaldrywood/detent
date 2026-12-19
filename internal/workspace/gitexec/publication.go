@@ -305,33 +305,37 @@ func redactRemoteError(err error, rawRepo string) error {
 }
 
 func ReadPublicationRefs(ctx context.Context, repository string, symref bool, refs ...string) (string, error) {
+	lsCtx, cancel := context.WithTimeout(ctx, remoteLSRemoteTimeout)
+	defer cancel()
 	args := []string{"ls-remote"}
 	if symref {
 		args = append(args, "--symref")
 	}
 	var output string
-	err := withPublicationGit(ctx, "", "", func(scratch string, _ publicationSource) error {
+	err := withPublicationGit(lsCtx, "", "", func(scratch string, _ publicationSource) error {
 		var err error
-		output, err = runPublicationTransport(ctx, scratch, append(append(args, "--", repository), refs...)...)
+		output, err = runPublicationTransport(lsCtx, scratch, append(append(args, "--", repository), refs...)...)
 		return err
 	})
 	return output, err
 }
 
 func ReadRemoteRefs(ctx context.Context, path, repository string, symref bool, refs ...string) (string, error) {
+	lsCtx, cancel := context.WithTimeout(ctx, remoteLSRemoteTimeout)
+	defer cancel()
 	args := []string{"ls-remote"}
 	if symref {
 		args = append(args, "--symref")
 	}
 	var output string
-	err := withPublicationGit(ctx, "", "", func(scratch string, _ publicationSource) error {
+	err := withPublicationGit(lsCtx, "", "", func(scratch string, _ publicationSource) error {
 		options := []string{"--git-dir=" + scratch, "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.file.allow=always", "-c", "protocol.ssh.allow=always"}
 		dir := path
 		if dir == "" {
 			dir = scratch
 		}
 		var err error
-		output, err = withCommandEnvironment(ctx, dir, RemoteFetchEnvironment(), true, "", RunCommand, append(RemoteArgs(options...), append(append(args, "--", repository), refs...)...)...)
+		output, err = withCommandEnvironment(lsCtx, dir, RemoteFetchEnvironment(), true, "", RunCommand, append(RemoteArgs(options...), append(append(args, "--", repository), refs...)...)...)
 		if err != nil {
 			return redactRemoteError(err, repository)
 		}

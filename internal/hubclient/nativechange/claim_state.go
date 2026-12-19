@@ -393,6 +393,87 @@ func (e *nativeExecution) FinishPrepared(ctx context.Context, reason string) err
 	}
 	return e.finishPrepared(ctx, reason)
 }
+
+func (e *nativeExecution) ReleaseStaleClaim(ctx context.Context, reason string) error {
+	if e.claim.source == nil || e.claim.lease.ID == "" || e.claim.lease.FencingToken == 0 {
+		return nil
+	}
+	e.cancelMu.Lock()
+	unretired := e.unretiredProvider
+	e.cancelMu.Unlock()
+	if unretired {
+		return runner.ErrProviderSessionUnretired
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminalWorkerCloseTimeout)
+	defer cancel()
+	if err := e.CloseWorkers(cleanup); err != nil {
+		return err
+	}
+	if err := e.claim.source.NativeClient().ReleaseAttempt(ctx, e.claim.lease, "cancelled", true); err != nil && !claimLost(err) {
+		return err
+	}
+	if e.scheduler != nil {
+		e.scheduler.cleanupNativeClaim(context.WithoutCancel(ctx), string(e.claim.lease.WorkItemID), e.claim.lease.FencingToken)
+	}
+	return nil
+}
+
+func (e *nativeExecution) RetireProvider(ctx context.Context) (bool, error) {
+	if e.hasWorkers() {
+		if err := e.closeWorkersOnly(ctx, false); err != nil {
+			return false, err
+		}
+	}
+	verified := false
+	e.workerLaunchMu.Lock()
+	var worker *tracker.NativeAttemptWorker
+	workerExited := e.workerExited
+	if e.worker != nil {
+		copyWorker := *e.worker
+		worker = &copyWorker
+	}
+	e.workerLaunchMu.Unlock()
+	if worker != nil {
+		if !workerExited {
+			observed, err := observeAttemptWorkers([]procgroup.Identity{{
+				PID:       int(worker.PID),
+				GroupID:   int(worker.PGID),
+				StartedAt: worker.StartedAt,
+			}})
+			if err != nil || len(observed) != 1 {
+				return false, err
+			}
+			if !observed[0].GroupObserved || observed[0].Alive || observed[0].Stale {
+				return false, nil
+			}
+			e.workerLaunchMu.Lock()
+			if e.worker != nil && *e.worker == *worker {
+				e.workerExited = true
+			}
+			e.workerLaunchMu.Unlock()
+		}
+		verified = true
+	}
+	if e.claim.source != nil {
+		e.mu.Lock()
+		attemptID := e.data.AttemptID
+		e.mu.Unlock()
+		if attemptID != "" {
+			stopped, err := e.claim.source.NativeClient().ReleasedProvidersStopped(ctx, attemptID)
+			if err != nil || !stopped {
+				return false, err
+			}
+			verified = true
+		}
+	}
+	if !verified {
+		return false, nil
+	}
+	e.cancelMu.Lock()
+	e.unretiredProvider = false
+	e.cancelMu.Unlock()
+	return true, nil
+}
 func (e *nativeExecution) Cancel(cause error) {
 	if runner.UnretiredProviderSession(cause) {
 		e.cancelMu.Lock()

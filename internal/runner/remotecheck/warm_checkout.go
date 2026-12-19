@@ -85,8 +85,12 @@ func (w *WarmCheckout) ensureInitialized(ctx context.Context, remote string) err
 	return nil
 }
 
+const remoteCheckLSRemoteTimeout = 30 * time.Second
+
 func (w *WarmCheckout) resolveDefaultBranch(ctx context.Context, remote string) string {
-	out, err := runGit(ctx, w.Dir, nil, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "ls-remote", "--symref", "--", remote, "HEAD")
+	lsCtx, cancel := context.WithTimeout(ctx, remoteCheckLSRemoteTimeout)
+	defer cancel()
+	out, err := runGit(lsCtx, w.Dir, nil, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "ls-remote", "--symref", "--", remote, "HEAD")
 	if err != nil {
 		return ""
 	}

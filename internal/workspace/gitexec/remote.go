@@ -38,9 +38,13 @@ func RemoteArgs(args ...string) []string {
 	return append([]string{"-c", "credential.https://github.com.helper=!gh auth git-credential"}, args...)
 }
 
+const remoteLSRemoteTimeout = 30 * time.Second
+
 func RemoteBranchHead(ctx context.Context, workspacePath string, remote string, branch string) (string, bool, error) {
 	ref := "refs/heads/" + branch
-	output, err := Run(ctx, workspacePath, RemoteArgs("ls-remote", remote, ref)...)
+	lsCtx, cancel := context.WithTimeout(ctx, remoteLSRemoteTimeout)
+	defer cancel()
+	output, err := Run(lsCtx, workspacePath, RemoteArgs("ls-remote", remote, ref)...)
 	if err != nil {
 		return "", false, err
 	}
@@ -265,7 +269,9 @@ func VerifyPublicationRemote(ctx context.Context, path, remote, repository strin
 }
 
 func RemoteDefaultBranch(ctx context.Context, workspacePath string, remote string) (string, error) {
-	output, err := Run(ctx, workspacePath, RemoteArgs("ls-remote", "--symref", remote, "HEAD")...)
+	lsCtx, cancel := context.WithTimeout(ctx, remoteLSRemoteTimeout)
+	defer cancel()
+	output, err := Run(lsCtx, workspacePath, RemoteArgs("ls-remote", "--symref", remote, "HEAD")...)
 	return parseRemoteDefaultBranch(output, remote, err)
 }
 
