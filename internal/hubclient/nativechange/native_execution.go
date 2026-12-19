@@ -274,7 +274,7 @@ func (e *nativeExecution) drainRetainedClosers(ctx context.Context) error {
 		e.cancelMu.Unlock()
 		e.workerMu.Unlock()
 		if len(failures) > 0 {
-			return fmt.Errorf("%w: %v", runner.ErrProviderSessionUnretired, errors.Join(failures...))
+			return fmt.Errorf("%w: %w", runner.ErrProviderSessionUnretired, errors.Join(failures...))
 		}
 		if remainingRetained > 0 {
 			return runner.ErrProviderSessionUnretired

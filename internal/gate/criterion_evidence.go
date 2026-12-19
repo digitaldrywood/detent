@@ -44,7 +44,10 @@ func CriterionReferences(criteria []string) []CriterionReference {
 	if len(criteria) == 0 {
 		return nil
 	}
-	encoded, _ := json.Marshal(criteria)
+	encoded, err := json.Marshal(criteria)
+	if err != nil {
+		panic(fmt.Sprintf("marshal criteria: %v", err))
+	}
 	sum := sha256.Sum256(encoded)
 	rev := hex.EncodeToString(sum[:4])
 	refs := make([]CriterionReference, len(criteria))
@@ -291,7 +294,7 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 				Criterion:       criterion,
 				Kind:            EvidenceNotVerified,
 				UnverifiedClass: CriterionReworkFixable,
-				Reference:       fmt.Sprintf("Duplicate evidence for %s", refs[i].Ref),
+				Reference:       "Duplicate evidence for " + refs[i].Ref,
 				Behavior:        "Criterion referenced multiple times; supply each criterion reference once to disambiguate",
 			}
 		case len(matches[i]) == 1 && !conflicted[i]:
@@ -306,7 +309,7 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 				Criterion:       criterion,
 				Kind:            EvidenceNotVerified,
 				UnverifiedClass: CriterionReworkFixable,
-				Reference:       fmt.Sprintf("Ambiguous evidence for %s", refs[i].Ref),
+				Reference:       "Ambiguous evidence for " + refs[i].Ref,
 				Behavior:        "Criterion reference conflicted with another criterion's text; supply matching criterion_ref and criterion",
 			}
 		default:
@@ -346,7 +349,7 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 					Criterion:       label,
 					Kind:            EvidenceNotVerified,
 					UnverifiedClass: CriterionReworkFixable,
-					Reference:       fmt.Sprintf("Unknown or stale criterion reference %s", entry.CriterionRef),
+					Reference:       "Unknown or stale criterion reference " + entry.CriterionRef,
 					Behavior:        "Supplied criterion_ref does not belong to the reviewed criteria revision",
 				})
 			}

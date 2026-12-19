@@ -194,7 +194,7 @@ func testIsSourceFixableFinalizationError(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			plan := classifySourceRepair(sourceRepairInput{err: tc.err})
+			plan := classifySourceRepair(t.Context(), sourceRepairInput{err: tc.err})
 			if got := plan.disposition == repairDispositionSource; got != tc.want {
 				t.Fatalf("classifySourceRepair(%v).disposition = %v, want source repair=%t", tc.err, plan.disposition, tc.want)
 			}

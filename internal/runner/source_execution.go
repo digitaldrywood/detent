@@ -62,7 +62,6 @@ const (
 )
 
 type sourceRepairInput struct {
-	ctx                  context.Context
 	req                  RunRequest
 	change               *NativeChange
 	message              string
@@ -120,8 +119,8 @@ func repairableValidationError(err error) (*workspace.ValidationError, bool) {
 	return validationErr, true
 }
 
-func classifySourceRepair(in sourceRepairInput) sourceRepairPlan {
-	if isRepairBlockingError(in.err) || executionCancellation(in.req) != nil || (in.ctx != nil && in.ctx.Err() != nil) {
+func classifySourceRepair(ctx context.Context, in sourceRepairInput) sourceRepairPlan {
+	if isRepairBlockingError(in.err) || executionCancellation(in.req) != nil || (ctx != nil && ctx.Err() != nil) {
 		return sourceRepairPlan{disposition: repairDispositionHostFailure, err: in.err}
 	}
 	if in.uncertainPublication || in.checkpoint.UncertainForgeEffect() || executionHasUncertainPublication(in.req.Execution) {
