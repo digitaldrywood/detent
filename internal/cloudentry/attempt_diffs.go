@@ -285,6 +285,7 @@ func (s *Service) attemptDiffResponse(c echo.Context, organization Organization,
 		if err != nil {
 			return err
 		}
+		payload = operatortool.CarryStorageWarning(json.RawMessage(result.Content[0].Text), payload, operatortool.ResultByteLimit(call.Params.Name))
 		replacement := mcp.NewToolCallResult(c.Request().Header.Get("Mcp-Protocol-Version"), payload, false)
 		replacement.Meta = result.Meta
 		frame["result"], err = json.Marshal(replacement)

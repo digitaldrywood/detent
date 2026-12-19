@@ -55,6 +55,7 @@ import { dialogOpen, shortcutFor } from "./lib/shortcuts.ts";
 import { conversationDestination } from "./lib/conversationDestination.ts";
 import { shouldSearchServer } from "./lib/sidebarLogic.ts";
 import { routerBasePath, withoutBasePath } from "../runtime/basePath.ts";
+import { StorageWarningBanner } from "./StorageWarningBanner.tsx";
 
 export interface ConnectionChip {
   readonly tone: "dc-ok" | "dc-warn" | "dc-err" | "";
@@ -458,6 +459,7 @@ function ShellBody(): React.ReactElement {
 
                 <ShellShortcuts onNewChat={startNewChat} />
                 <SidebarInset className="dc-main min-h-0 overflow-hidden">
+                  <StorageWarningBanner />
                   <Outlet />
                 </SidebarInset>
               </AppSidebarLayout>

@@ -121,6 +121,7 @@ func TestAttemptDiffObjectStorage(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				value = operatortool.WithStorageWarning(value, json.RawMessage(`{"message":"Storage is 95% full"}`), operatortool.MaxResultBytes)
 				payload = map[string]any{"jsonrpc": "2.0", "id": 1, "result": mcp.NewToolCallResult(mcp.ProtocolVersion, value, false)}
 			} else if strings.Contains(test.path, "/work-items/") {
 				payload = tracker.WorkItemDiff{Diff: &diff}
@@ -163,6 +164,13 @@ func TestAttemptDiffObjectStorage(t *testing.T) {
 				}
 				if text.Diff.Files[0].Patch != read.Files[0].Patch {
 					t.Fatal("MCP text and structured content differ")
+				}
+				var warned map[string]json.RawMessage
+				if err := json.Unmarshal([]byte(frame.Result.Content[0].Text), &warned); err != nil {
+					t.Fatal(err)
+				}
+				if got := string(warned[operatortool.StorageWarningField]); got != `{"message":"Storage is 95% full"}` {
+					t.Fatalf("rewritten diff result storage warning=%q", got)
 				}
 			} else if strings.Contains(test.path, "/work-items/") {
 				var value tracker.WorkItemDiff

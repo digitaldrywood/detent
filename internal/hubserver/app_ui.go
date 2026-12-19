@@ -351,6 +351,8 @@ type appBootstrapPlan struct {
 	Name         string `json:"name"`
 	Source       string `json:"source"`
 	WindowEndsAt string `json:"window_ends_at"`
+
+	StorageWarning *storageWarning `json:"storage_warning,omitempty"`
 }
 
 type appBootstrapCapabilities struct {

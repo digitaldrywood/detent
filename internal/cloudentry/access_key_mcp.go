@@ -294,7 +294,7 @@ func (e accessKeyExecutor) Execute(ctx context.Context, call operatortool.Call) 
 			}
 			return operatortool.Result{}, &refusal
 		}
-		raw = response.body.Bytes()
+		raw = operatortool.CarryStorageWarning(raw, response.body.Bytes(), operatortool.MaxResultBytes)
 	}
 	return operatortool.Result{Content: raw}, nil
 }

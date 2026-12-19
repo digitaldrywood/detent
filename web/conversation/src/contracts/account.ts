@@ -149,6 +149,13 @@ export const PlanSummary = Schema.Struct({
   name: Schema.String,
   source: Schema.String,
   window_ends_at: Schema.String,
+  storage_warning: Schema.optional(
+    Schema.Struct({
+      used_bytes: Schema.Number,
+      allowance_bytes: Schema.Number,
+      message: Schema.String,
+    }),
+  ),
 });
 export type PlanSummary = typeof PlanSummary.Type;
 

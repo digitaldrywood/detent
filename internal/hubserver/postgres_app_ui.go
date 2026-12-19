@@ -99,6 +99,7 @@ func (s *Service) readPostgresAppBootstrap(ctx context.Context, credential hubap
 		payload.Actor.LastName = session.Identity.LastName
 		payload.Actor.ProfilePictureURL = session.Identity.ProfilePictureURL
 	}
+	var storageAllowance int64
 	if err := s.AccessRead(ctx, organizationID, func(r tenantstore.Reader) error {
 		organization, err := r.AccessOrganization(ctx)
 		if err != nil {
@@ -120,10 +121,21 @@ func (s *Service) readPostgresAppBootstrap(ctx context.Context, credential hubap
 				return err
 			}
 			payload.Plan = &appBootstrapPlan{ID: entitlement.EffectiveBase.ID, Name: entitlement.Name, Source: entitlement.Source, WindowEndsAt: entitlement.WindowEndsAt.UTC().Format(time.RFC3339)}
+			storageAllowance = entitlement.Allowances["collaboration_bytes"]
 		}
 		return nil
 	}); err != nil {
 		return appBootstrap{}, fmt.Errorf("read PostgreSQL organization bootstrap: %w", err)
+	}
+	if payload.Plan != nil {
+		if err := s.AccessRead(ctx, organizationID, func(r tenantstore.Reader) error {
+			warning, err := storageWarningFor(ctx, r, storageAllowance)
+			payload.Plan.StorageWarning = warning
+			return err
+		}); err != nil {
+			payload.Plan.StorageWarning = nil
+			s.config.Logger.WarnContext(ctx, "read storage warning", "error", err)
+		}
 	}
 	if payload.Organization.Slug == "" {
 		return appBootstrap{}, errors.New("PostgreSQL organization slug is unavailable")
