@@ -109,7 +109,15 @@ export function RunnerDetailPage({ runner, spriteMember, projects, editable, now
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState("");
   const antigravityHome = runner.antigravity_home?.trim() ?? "";
-  const antigravitySwitchCommand = antigravitySwitchAccountCommand(antigravityHome);
+  const antigravityBackend = runner.provider_capacity.find(
+    (capacity) =>
+      capacity.provider.trim().toLowerCase() === "antigravity" ||
+      capacity.backend.trim().toLowerCase() === "antigravity",
+  )?.backend.trim();
+  const antigravitySwitchCommand = antigravitySwitchAccountCommand(antigravityHome, {
+    ...(antigravityBackend ? { backendId: antigravityBackend } : {}),
+    ...(runner.version !== undefined ? { version: runner.version } : {}),
+  });
   const spriteSandboxBlocked = Boolean(runner.sprite) && !reportsSandbox(runner.backend_isolation);
   const reconciledRunner = runner.sprite || spriteMember ? reconcileSpriteRunner(runner, spriteMember) : runner;
   const spriteSetupPlan = spriteSetupPlanFromRunner(runner, spriteMember);
@@ -349,7 +357,7 @@ export function RunnerDetailPage({ runner, spriteMember, projects, editable, now
                       <p className="whitespace-pre-wrap break-all font-mono text-xs text-muted-foreground">{antigravityHome}</p>
                     </div>
                     <CopyButton
-                      key={`${runner.id}:${antigravityHome}`}
+                      key={`${runner.id}:${antigravitySwitchCommand}`}
                       value={antigravitySwitchCommand}
                       label="Copy switch-account command"
                       buttonText="Copy switch-account command"

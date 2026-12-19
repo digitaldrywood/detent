@@ -79,13 +79,66 @@ func (k SigningKeyOwnership) Validate() error {
 }
 
 const (
-	BackendSignedIn      = "signed_in"
-	BackendSignInFailed  = "failed"
-	BackendSignInUnknown = "unknown"
-	MaxBackendSignIns    = 64
-	MaxBackendIDBytes    = 256
-	MaxBackendHomeBytes  = 1024
+	BackendSignedIn       = "signed_in"
+	BackendSignInFailed   = "failed"
+	BackendSignInUnknown  = "unknown"
+	MaxBackendSignIns     = 64
+	MaxBackendIDBytes     = 256
+	MaxBackendHomeBytes   = 1024
+	RunnerLoginMinVersion = "0.225.0"
 )
+
+const (
+	defaultProviderSignInHint              = "Sign in on this runner, then wait for its next heartbeat."
+	legacyAntigravityDefaultHomeSignInHint = "Run agy once and sign in (with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=<options.home> agy if options.home is configured)."
+)
+
+func RunnerLoginCommand(backendID string) string {
+	backendID = strings.TrimSpace(backendID)
+	if backendID == "" {
+		return ""
+	}
+	return "detent hub runner login " + shellQuoteArg(backendID)
+}
+
+func ProviderSignInFix(backendID, kind, home string, supportsRunnerLogin bool) (string, string) {
+	if supportsRunnerLogin {
+		target := strings.TrimSpace(backendID)
+		switch kind {
+		case "codex":
+			if target == "" {
+				target = "codex"
+			}
+			return RunnerLoginCommand(target), defaultProviderSignInHint
+		case "claude_code":
+			if target == "" {
+				target = "claude"
+			}
+			return RunnerLoginCommand(target), defaultProviderSignInHint
+		case "antigravity":
+			if target == "" {
+				target = "antigravity"
+			}
+			return RunnerLoginCommand(target), defaultProviderSignInHint
+		default:
+			return "", ""
+		}
+	}
+	switch kind {
+	case "codex":
+		return "codex login --device-auth", defaultProviderSignInHint
+	case "claude_code":
+		return "claude auth login", defaultProviderSignInHint
+	case "antigravity":
+		hint := defaultProviderSignInHint
+		if strings.TrimSpace(home) == "" {
+			hint = legacyAntigravityDefaultHomeSignInHint
+		}
+		return AntigravityLoginCommand(home), hint
+	default:
+		return "", ""
+	}
+}
 
 func AntigravityLoginCommand(home string) string {
 	home = strings.TrimSpace(home)

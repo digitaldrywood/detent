@@ -594,10 +594,12 @@ that login session active. The runner uses that account's LaunchAgent in
 `gui/UID`; it is not a system LaunchDaemon and does not start before login.
 
 Sign into the dedicated account to install its toolchain and provider CLIs.
-Run `gh auth login`, `codex login` and `npx playwright install chromium` there
-as needed, along with any other provider's login. Playwright, npm and Go keep
-their normal caches in that account and share them across its runs. Provider
-authentication stays local to that account; no personal credentials are copied.
+Run `gh auth login` and `npx playwright install chromium` there as needed.
+After registering the runner, sign in to each configured provider from that
+account with `detent hub runner login <backend>` (for example
+`detent hub runner login codex`). Playwright, npm and Go keep their normal
+caches in that account and share them across its runs. Provider authentication
+stays local to that account; no personal credentials are copied.
 
 Install the Detent binary in a location both accounts can execute, such as
 `/usr/local/bin/detent`. From your administrator account, load the one-use token

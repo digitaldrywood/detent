@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerupdate"
 	"github.com/digitaldrywood/detent/internal/hubserver/sprites"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -71,33 +72,27 @@ func mergeHeartbeatProblems(previous []runnerauth.Problem, request NativeMachine
 	})
 	current = append(current, hubProblems(request.ProtocolMajor, request.SettingsRejected)...)
 	if !checkWorker {
-		signIn := providerSignInProblems(previous, project, request.LocalChecks, runnerstore.MaxStoredProblems-len(current))
+		signIn := providerSignInProblems(previous, project, request.LocalChecks, request.Version, runnerstore.MaxStoredProblems-len(current))
 		current = append(current, signIn...)
 	}
 	return runnerauth.MergeProblems(previous, current, now)
 }
 
-func providerSignInProblems(previous []runnerauth.Problem, project tracker.ProjectID, checks *runnerauth.LocalChecks, limit int) []runnerauth.Problem {
+func providerSignInProblems(previous []runnerauth.Problem, project tracker.ProjectID, checks *runnerauth.LocalChecks, runnerVersion string, limit int) []runnerauth.Problem {
 	var problems []runnerauth.Problem
 	if checks != nil {
+		supportsRunnerLogin := !runnerupdate.Behind(runnerauth.RunnerLoginMinVersion, runnerVersion)
 		for _, result := range checks.BackendSignIn {
 			if result.Status != runnerauth.BackendSignInFailed || len(problems) >= limit {
 				continue
 			}
-			problem := runnerauth.Problem{Code: "backend_missing", ProjectID: string(project), Subject: result.ID,
-				Check: runnerauth.ProviderSignInCheck, Message: "not signed in", FixHint: "Sign in on this runner, then wait for its next heartbeat.",
-				ReportedAt: checks.ProviderAt}
-			switch result.Kind {
-			case "codex":
-				problem.FixCommand = "codex login --device-auth"
-			case "claude_code":
-				problem.FixCommand = "claude auth login"
-			case "antigravity":
-				problem.FixCommand = runnerauth.AntigravityLoginCommand(result.Home)
-				if result.Home == "" {
-					problem.FixHint = "Run agy once and sign in (with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=<options.home> agy if options.home is configured)."
-				}
+			fixCommand, fixHint := runnerauth.ProviderSignInFix(result.ID, result.Kind, result.Home, supportsRunnerLogin)
+			if fixHint == "" {
+				fixHint = "Sign in on this runner, then wait for its next heartbeat."
 			}
+			problem := runnerauth.Problem{Code: "backend_missing", ProjectID: string(project), Subject: result.ID,
+				Check: runnerauth.ProviderSignInCheck, Message: "not signed in", FixHint: fixHint,
+				FixCommand: fixCommand, ReportedAt: checks.ProviderAt}
 			problems = append(problems, problem)
 		}
 	}

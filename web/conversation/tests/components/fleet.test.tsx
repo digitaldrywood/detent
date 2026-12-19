@@ -1606,26 +1606,68 @@ describe("runner slot settings", () => {
 
 describe("Antigravity isolated home configuration", () => {
   it.each([
-    ["/srv/example-agy-home", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=/srv/example-agy-home agy"],
-    ["/Users/example user/agy home", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME='/Users/example user/agy home' agy"],
-    ["/srv/it's-agy", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME='/srv/it'\\''s-agy' agy"],
-    ["", ""],
-    ["   ", ""],
-  ])("formats switch-account command for %j", (home, expected) => {
-    expect(antigravitySwitchAccountCommand(home)).toBe(expected);
+    ["/srv/example-agy-home", { version: "v0.225.0" }, "detent hub runner login antigravity --switch"],
+    ["/srv/example-agy-home", { backendId: "agy-work", version: "0.225.0" }, "detent hub runner login agy-work --switch"],
+    ["/srv/example-agy-home", { backendId: "my 'agy' backend", version: "dev" }, "detent hub runner login 'my '\\''agy'\\'' backend' --switch"],
+    ["/srv/example-agy-home", { version: "v0.224.5" }, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=/srv/example-agy-home agy"],
+    ["/Users/example user/agy home", { version: "0.224.0" }, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME='/Users/example user/agy home' agy"],
+    ["/srv/it's-agy", { version: "v0.9.0" }, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME='/srv/it'\\''s-agy' agy"],
+    ["", { version: "v0.225.0" }, ""],
+    ["   ", { version: "v0.225.0" }, ""],
+  ])("formats switch-account command for %j (%j)", (home, options, expected) => {
+    expect(antigravitySwitchAccountCommand(home, options)).toBe(expected);
   });
 
-  it("shows Antigravity isolated home path and copies switch-account command", async () => {
+  it("shows Antigravity isolated home path and copies detent hub runner login switch command for current runners", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal("navigator", { clipboard: { writeText } });
     const home = "/srv/example-agy-home";
-    const decoded = decodeFleet({ ...FLEET, runners: [{ ...RUNNER, antigravity_home: home }] });
+    const decoded = decodeFleet({
+      ...FLEET,
+      runners: [{
+        ...RUNNER,
+        version: "v0.225.0",
+        antigravity_home: home,
+        provider_capacity: [
+          ...RUNNER.provider_capacity,
+          {
+            provider: "antigravity",
+            backend: "agy-work",
+            account_alias: "work@example.com",
+            models: ["gemini-4-neon-medium"],
+            max_concurrent: 2,
+            availability: "available",
+            observed_at: "2026-09-10T12:04:31Z",
+            used: 0,
+            state: "ready",
+            reason: "",
+          },
+        ],
+      }],
+    });
     render(<RunnersSectionView fleet={decoded} projects={PROJECTS} now={NOW} />);
     fireEvent.click(screen.getByRole("button", { name: `Manage ${RUNNER.display_name}` }));
 
     const detail = within(screen.getByRole("article"));
     expect(detail.getByText("Antigravity isolated home")).toBeTruthy();
     expect(detail.getByText(home)).toBeTruthy();
+    const expectedCommand = "detent hub runner login agy-work --switch";
+    expect(detail.getByText(expectedCommand)).toBeTruthy();
+
+    fireEvent.click(detail.getByRole("button", { name: "Copy switch-account command" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(expectedCommand));
+    expect(detail.getByRole("button", { name: "Copy switch-account command" }).textContent).toBe("Copied");
+  });
+
+  it("keeps legacy Antigravity switch-account command for runners older than 0.225.0", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const home = "/srv/example-agy-home";
+    const decoded = decodeFleet({ ...FLEET, runners: [{ ...RUNNER, version: "v0.224.0", antigravity_home: home }] });
+    render(<RunnersSectionView fleet={decoded} projects={PROJECTS} now={NOW} />);
+    fireEvent.click(screen.getByRole("button", { name: `Manage ${RUNNER.display_name}` }));
+
+    const detail = within(screen.getByRole("article"));
     const expectedCommand = `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=${home} agy`;
     expect(detail.getByText(expectedCommand)).toBeTruthy();
 
