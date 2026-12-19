@@ -2356,12 +2356,7 @@ func (l *LocalGit) executeHook(ctx context.Context, name string, command string,
 	if strings.TrimSpace(command) == "" {
 		return nil
 	}
-	timeout := l.hooks.Timeout
-	if timeout == 0 {
-		timeout = defaultHookTimeout
-	}
-
-	hookCtx, cancel := hookTimeoutContext(ctx, timeout, l.hookWithTimeout)
+	hookCtx, cancel := hookTimeoutContext(ctx, l.hooks.Timeout, l.hookWithTimeout)
 	defer cancel()
 
 	l.logger.Info(

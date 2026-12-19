@@ -462,11 +462,7 @@ func (f *Filesystem) runHook(ctx context.Context, name string, command string, i
 	if strings.TrimSpace(command) == "" {
 		return nil
 	}
-	timeout := f.hooks.Timeout
-	if timeout == 0 {
-		timeout = defaultHookTimeout
-	}
-	hookCtx, cancel := hookTimeoutContext(ctx, timeout, f.hookWithTimeout)
+	hookCtx, cancel := hookTimeoutContext(ctx, f.hooks.Timeout, f.hookWithTimeout)
 	defer cancel()
 
 	f.logger.Info("running filesystem workspace hook", slog.String("hook", name), slog.String("path", info.Path), slog.String("command", command))
