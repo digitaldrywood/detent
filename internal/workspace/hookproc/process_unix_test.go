@@ -793,3 +793,63 @@ func TestReapGivesNewHookChildTerminationGrace(t *testing.T) {
 		t.Fatalf("signals %v, error %v, want %v", signals, err, want)
 	}
 }
+
+func TestReapProcessesExpiredParentContextCompletesBoundedCleanup(t *testing.T) {
+	const processID = 2081099
+	for _, tc := range []struct {
+		name     string
+		canceled bool
+		hook     bool
+	}{
+		{name: "expired deadline non-hook"},
+		{name: "canceled parent non-hook", canceled: true},
+		{name: "expired deadline hook", hook: true},
+		{name: "canceled parent hook", canceled: true, hook: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var parent context.Context
+			var cancel context.CancelFunc
+			if tc.canceled {
+				parent, cancel = context.WithCancel(t.Context())
+				cancel()
+			} else {
+				parent, cancel = context.WithDeadline(t.Context(), time.Time{})
+				defer cancel()
+			}
+			ctx := parent
+			if tc.hook {
+				ctx = (&Lifetime{}).withOwner(parent, "fixture")
+			}
+			var signals []syscall.Signal
+			scan := func(scanCtx context.Context, _ string) ([]int, error) {
+				if err := scanCtx.Err(); err != nil {
+					return nil, err
+				}
+				if _, hasDeadline := scanCtx.Deadline(); !hasDeadline {
+					return nil, errors.New("scan context missing bounded deadline")
+				}
+				return []int{processID}, nil
+			}
+			signal := func(pid int, sig syscall.Signal) error {
+				if pid != processID {
+					t.Fatalf("signal pid = %d, want %d", pid, processID)
+				}
+				signals = append(signals, sig)
+				return nil
+			}
+			wait := func(waitCtx context.Context, _ string, _ time.Duration, _ Scanner) ([]int, error) {
+				if err := waitCtx.Err(); err != nil {
+					return nil, err
+				}
+				if _, hasDeadline := waitCtx.Deadline(); !hasDeadline {
+					return nil, errors.New("wait context missing bounded deadline")
+				}
+				return nil, nil
+			}
+			reaped, err := reapProcessesWithWait(ctx, "/workspace", time.Second, scan, signal, wait)
+			if err != nil || reaped != 1 || !reflect.DeepEqual(signals, []syscall.Signal{syscall.SIGTERM}) {
+				t.Fatalf("reaped=%d signals=%v err=%v, want 1 [SIGTERM] nil", reaped, signals, err)
+			}
+		})
+	}
+}
