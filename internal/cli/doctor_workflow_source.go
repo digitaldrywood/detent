@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -553,9 +554,13 @@ func doctorWorkflowRemoteBranch(fullRef string) (string, string, bool) {
 	return remote, branch, true
 }
 
+const doctorWorkflowLSRemoteTimeout = 30 * time.Second
+
 func doctorWorkflowRemoteRevision(ctx context.Context, sourceRoot string, remote string, branch string) (string, error) {
 	ref := "refs/heads/" + branch
-	output, err := doctorWorkflowSourceGit(ctx, sourceRoot, "ls-remote", "--exit-code", remote, ref)
+	lsCtx, cancel := context.WithTimeout(ctx, doctorWorkflowLSRemoteTimeout)
+	defer cancel()
+	output, err := doctorWorkflowSourceGit(lsCtx, sourceRoot, "ls-remote", "--exit-code", remote, ref)
 	if err != nil {
 		return "", err
 	}
