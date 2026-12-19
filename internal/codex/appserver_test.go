@@ -874,7 +874,7 @@ func TestAppServerPreservesToolFailure(t *testing.T) {
 		{name: "unresolved tool at deadline", blocking: true, hang: true},
 		{name: "unresolved tool at parent deadline", blocking: true, hang: true, parent: true},
 		{name: "recovered refusal then stream stall", blocking: true, stall: true},
-		{name: "unresolved tool at its own deadline", blocking: true, stall: true, hang: true},
+		{name: "unresolved tool at turn deadline", blocking: true, stall: true, hang: true},
 		{name: "tool exceeds retirement bound", blocking: true, stall: true, hang: true, stubborn: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -937,8 +937,8 @@ func TestAppServerPreservesToolFailure(t *testing.T) {
 				_, err = server.RunTurn(callCtx, request, nil)
 				if test.hang && test.stall {
 					var deadline *sessiontimeout.Error
-					if !errors.As(err, &deadline) || deadline.Kind != sessiontimeout.CommandDeadline || deadline.Limit != dynamicToolTimeout {
-						t.Fatalf("tool deadline = %v, want command deadline after %s", err, dynamicToolTimeout)
+					if !errors.As(err, &deadline) || deadline.Kind != sessiontimeout.CommandDeadline || deadline.Limit != turnTimeout {
+						t.Fatalf("tool deadline = %v, want command deadline after %s", err, turnTimeout)
 					}
 				}
 				if test.stubborn {
@@ -1070,16 +1070,12 @@ func TestAppServerUnownedToolDoesNotAffectActiveTurn(t *testing.T) {
 		crosses   bool
 		replay    bool
 		beforeAck bool
-		deadline  bool
 	}{
 		{name: "previous turn cannot stop idle", threadID: "thread-1", turnID: "turn-1", followup: true},
 		{name: "tool still running from the previous turn cannot stop idle", threadID: "thread-1", turnID: "turn-1", followup: true, crosses: true},
 		{name: "another thread cannot stop idle", threadID: "thread-2", turnID: "turn-1"},
 		{name: "replay cannot stop idle", threadID: "thread-1", turnID: "turn-1", replay: true},
 		{name: "replay of a call answered before startup cannot stop idle", threadID: "thread-1", turnID: "turn-1", replay: true, beforeAck: true},
-		{name: "previous turn deadline cannot cancel the active turn", threadID: "thread-1", turnID: "turn-1", followup: true, deadline: true},
-		{name: "replay deadline cannot cancel the active turn", threadID: "thread-1", turnID: "turn-1", replay: true, deadline: true},
-		{name: "replay of a call answered before startup cannot cancel the active turn", threadID: "thread-1", turnID: "turn-1", replay: true, beforeAck: true, deadline: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1091,13 +1087,11 @@ func TestAppServerUnownedToolDoesNotAffectActiveTurn(t *testing.T) {
 				if !test.beforeAck {
 					messages = append(messages, ack)
 				}
-				activeTurnID := "turn-1"
 				call := serverRequestMessage(t, 99, "item/tool/call", `{"threadId":"`+test.threadID+`","turnId":"`+test.turnID+`","tool":"detent_run_validation","arguments":{}}`)
 				if test.crosses {
 					messages = append(messages, call)
 				}
 				if test.followup {
-					activeTurnID = "turn-2"
 					messages = append(messages,
 						notificationMessage(t, "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`),
 						responseMessage(t, finalTurnStartRequestID, `{"turn":{"id":"turn-2"}}`))
@@ -1113,9 +1107,6 @@ func TestAppServerUnownedToolDoesNotAffectActiveTurn(t *testing.T) {
 				if !test.crosses {
 					messages = append(messages, call)
 				}
-				if test.deadline {
-					messages = append(messages, notificationMessage(t, "turn/completed", `{"threadId":"thread-1","turn":{"id":"`+activeTurnID+`","status":"completed"}}`))
-				}
 				transport := newBlockingAppServerTransport(messages)
 				transport.allowPendingTools = test.crosses
 				server, err := NewAppServer(&terminalTransportPair{transports: []Transport{transport}}, WithTurnTimeout(time.Hour))
@@ -1123,7 +1114,6 @@ func TestAppServerUnownedToolDoesNotAffectActiveTurn(t *testing.T) {
 					t.Fatal(err)
 				}
 				handled := 0
-				toolErr := make(chan error, 1)
 				request := RunTurnRequest{Model: "example-model", StallTimeout: idle, ToolHandler: func(ctx context.Context, _ DynamicToolCall) (DynamicToolResult, error) {
 					handled++
 					if test.replay && handled == 1 {
@@ -1132,17 +1122,13 @@ func TestAppServerUnownedToolDoesNotAffectActiveTurn(t *testing.T) {
 					complete := sessiontimeout.ObserveOwnedCommand(ctx, "example-child-process")
 					defer complete()
 					<-ctx.Done()
-					toolErr <- ctx.Err()
 					return DynamicToolResult{}, ctx.Err()
 				}}
 				if test.followup {
 					request.FinalPrompt = func() string { return "Finish" }
 				}
-				if test.deadline {
-					request.StallTimeout = 0
-				}
 				started := time.Now()
-				result, err := server.RunTurn(t.Context(), request, func(update Update) error {
+				_, err = server.RunTurn(t.Context(), request, func(update Update) error {
 					if test.replay && update.Type == UpdateAgentMessageDelta {
 						synctest.Wait()
 						if test.beforeAck && !slices.ContainsFunc(transport.sentMessages(), func(msg Message) bool {
@@ -1150,7 +1136,7 @@ func TestAppServerUnownedToolDoesNotAffectActiveTurn(t *testing.T) {
 						}) {
 							return errors.New("tool response was not sent before turn/start acknowledgement")
 						}
-						if !test.deadline && !test.beforeAck {
+						if !test.beforeAck {
 							<-time.After(idle / 2)
 						}
 					}
@@ -1160,18 +1146,9 @@ func TestAppServerUnownedToolDoesNotAffectActiveTurn(t *testing.T) {
 					return nil
 				})
 				elapsed := time.Since(started)
-				if test.deadline {
-					if err != nil || result.TurnID != activeTurnID || elapsed != dynamicToolTimeout {
-						t.Fatalf("turn = %q, %v after %s, want %q to complete after tool deadline", result.TurnID, err, elapsed, activeTurnID)
-					}
-					if !errors.Is(<-toolErr, context.DeadlineExceeded) {
-						t.Fatal("tool did not receive its own deadline")
-					}
-				} else {
-					var toolFailure *ToolError
-					if !errors.Is(err, ErrStreamStalled) || errors.As(err, &toolFailure) || elapsed != idle {
-						t.Fatalf("turn ended with %v after %s, want idle after %s", err, elapsed, idle)
-					}
+				var toolFailure *ToolError
+				if !errors.Is(err, ErrStreamStalled) || errors.As(err, &toolFailure) || elapsed != idle {
+					t.Fatalf("turn ended with %v after %s, want idle after %s", err, elapsed, idle)
 				}
 			})
 		})
@@ -1208,6 +1185,110 @@ func TestAppServerToolDoesNotBlockProtocol(t *testing.T) {
 			t.Fatal("tool not joined")
 		}
 	})
+}
+
+func TestAppServerDynamicToolRunsPastThirtyMinutes(t *testing.T) {
+	const (
+		idle       = 5 * time.Minute
+		turnLimit  = time.Hour
+		runLong    = 45 * time.Minute
+		cancelLong = 35 * time.Minute
+	)
+	for _, test := range []struct {
+		name         string
+		cancelParent bool
+	}{
+		{name: "succeeds past 30 minutes under active turn context"},
+		{name: "parent context cancellation stops and retires tool", cancelParent: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				messages := []Message{
+					responseMessage(t, initializeRequestID, `{"userAgent":"codex-cli/test"}`),
+					responseMessage(t, threadStartRequestID, `{"thread":{"id":"thread-1"}}`),
+					responseMessage(t, turnStartRequestID, `{"turn":{"id":"turn-1"}}`),
+					serverRequestMessage(t, 99, "item/tool/call", `{"threadId":"thread-1","turnId":"turn-1","tool":"detent_run_validation","arguments":{}}`),
+				}
+				if !test.cancelParent {
+					messages = append(messages, notificationMessage(t, "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`))
+				}
+				transport := newBlockingAppServerTransport(messages)
+				server, err := NewAppServer(&terminalTransportPair{transports: []Transport{transport}}, WithTurnTimeout(turnLimit))
+				if err != nil {
+					t.Fatal(err)
+				}
+				runCtx, cancelParent := context.WithCancel(t.Context())
+				defer cancelParent()
+				toolStarted := make(chan struct{})
+				toolRetired := make(chan struct{})
+				var toolErr error
+				if test.cancelParent {
+					go func() {
+						select {
+						case <-runCtx.Done():
+							return
+						case <-toolStarted:
+						}
+						timer := time.NewTimer(cancelLong)
+						defer timer.Stop()
+						select {
+						case <-runCtx.Done():
+						case <-timer.C:
+							cancelParent()
+						}
+					}()
+				}
+				started := time.Now()
+				result, err := server.RunTurn(runCtx, RunTurnRequest{
+					Model:        "example-model",
+					StallTimeout: idle,
+					ToolHandler: func(ctx context.Context, _ DynamicToolCall) (DynamicToolResult, error) {
+						close(toolStarted)
+						defer close(toolRetired)
+						timer := time.NewTimer(runLong)
+						defer timer.Stop()
+						select {
+						case <-ctx.Done():
+							toolErr = ctx.Err()
+							return DynamicToolResult{}, ctx.Err()
+						case <-timer.C:
+							return DynamicToolResult{Content: "passed", Success: true}, nil
+						}
+					},
+				}, nil)
+				elapsed := time.Since(started)
+				select {
+				case <-toolRetired:
+				default:
+					t.Fatal("tool handler was not retired before RunTurn returned")
+				}
+				if test.cancelParent {
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("RunTurn() error = %v, want context.Canceled", err)
+					}
+					if errors.Is(err, runner.ErrProviderSessionUnretired) {
+						t.Fatalf("RunTurn() unexpectedly reported unretired session: %v", err)
+					}
+					if !errors.Is(toolErr, context.Canceled) {
+						t.Fatalf("tool handler error = %v, want context.Canceled", toolErr)
+					}
+					if elapsed != cancelLong {
+						t.Fatalf("elapsed = %s, want %s", elapsed, cancelLong)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("RunTurn() error = %v after %s, want nil", err, elapsed)
+				}
+				if toolErr != nil {
+					t.Fatalf("tool handler error = %v, want nil", toolErr)
+				}
+				if result.TurnID != "turn-1" || elapsed != runLong {
+					t.Fatalf("RunTurn() = %q after %s, want turn-1 after %s", result.TurnID, elapsed, runLong)
+				}
+			})
+		})
+	}
 }
 
 func TestCodexTurnCompletionSurvivesSlowRuntimeObservation(t *testing.T) {

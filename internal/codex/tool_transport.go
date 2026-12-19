@@ -17,7 +17,6 @@ import (
 )
 
 const (
-	dynamicToolTimeout        = 30 * time.Minute
 	toolRetirementTimeout     = 75 * time.Second
 	maxConcurrentDynamicTools = 8
 )
@@ -282,11 +281,9 @@ func (t *toolTransport) runConcurrent(ctx context.Context) {
 }
 
 func (t *toolTransport) handleCall(ctx context.Context, msg Message) error {
-	callCtx, cancel := context.WithTimeout(ctx, dynamicToolTimeout)
-	defer cancel()
 	call := &runningDynamicTool{
 		beginObservation: func(id string) (func(), context.CancelFunc, bool) {
-			obsCtx, obsCancel := context.WithCancel(callCtx)
+			obsCtx, obsCancel := context.WithCancel(ctx)
 			finish, owned := t.lifetime.BeginOwnedCommand(obsCtx, id)
 			if !owned {
 				obsCancel()
@@ -304,7 +301,7 @@ func (t *toolTransport) handleCall(ctx context.Context, msg Message) error {
 	t.calls[call] = struct{}{}
 	t.observeCallLocked(call)
 	t.mu.Unlock()
-	handlerCtx := sessiontimeout.WithoutCommandObservation(callCtx)
+	handlerCtx := sessiontimeout.WithoutCommandObservation(ctx)
 	_, err := handleServerRequest(ctx, t, msg, func(_ context.Context, request DynamicToolCall) (DynamicToolResult, error) {
 		return t.handler(handlerCtx, request)
 	}, nil, t.logger)
