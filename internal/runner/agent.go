@@ -5623,6 +5623,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	var validation gate.ValidatorResult
 	var parseErr error
 	turnCount := 0
+	finalizingObserved := false
 	for repairAttempt := 0; ; repairAttempt++ {
 		turnCount++
 		output.Reset()
@@ -5633,6 +5634,15 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		if err := reconcilePendingUsage(turnCtx, req.usageExecution); err != nil {
 			turnErr = err
 			break
+		}
+		if repairAttempt > 0 {
+			finalizingObserved = false
+			if err := r.observeRuntimePhase(turnCtx, req.usageExecution, req.workAttemptID, req.generation, runtimePhase, r.now(), runResult.RuntimeIdentity); errors.Is(err, ErrExecutionAuthorityUnavailable) {
+				turnErr = err
+				break
+			} else if err != nil && r.logger != nil {
+				r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+			}
 		}
 		var cleanupScratch func() error
 		turnResult, cleanupScratch, turnErr = runAgentBackendTurnWithToolsUsingLimitPreservingScratch(turnCtx, backend, AgentTurnRequest{
@@ -5721,6 +5731,14 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		}, r.turnLimit)
 		runResult.ReportedCostMicros, runResult.CostSource = turnResult.ReportedCostMicros, turnResult.CostSource
 		usageCtx, usageCancel := r.completionContext(ctx)
+		if err := r.observeRuntimePhase(usageCtx, req.usageExecution, req.workAttemptID, req.generation, "finalizing", r.now(), runResult.RuntimeIdentity); err != nil {
+			if errors.Is(err, ErrExecutionAuthorityUnavailable) {
+				turnErr = errors.Join(turnErr, err)
+			} else if r.logger != nil {
+				r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+			}
+		}
+		finalizingObserved = true
 		turnErr = errors.Join(turnErr, r.reportCompletedTurnUsage(usageCtx, req.usageExecution, usageReport, runResult, sessionModel, backendConfig.Kind, r.usagePricerForContext(ctx), true))
 		usageCancel()
 		workerReapErr = r.reapSessionWorkerProcessWithWorkspace(
@@ -5775,15 +5793,17 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		turnErr = errors.Join(turnErr, sanitizeGuardCancellation(turnErr, finishObservations()))
 	}
 	runResult.Compute = stopCompute()
-	finalizingCtx, finalizingCancel := r.completionContext(ctx)
-	if err := r.observeRuntimePhase(finalizingCtx, req.usageExecution, req.workAttemptID, req.generation, "finalizing", r.now(), runResult.RuntimeIdentity); err != nil {
-		if errors.Is(err, ErrExecutionAuthorityUnavailable) {
-			turnErr = errors.Join(turnErr, err)
-		} else if r.logger != nil {
-			r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+	if !finalizingObserved {
+		finalizingCtx, finalizingCancel := r.completionContext(ctx)
+		if err := r.observeRuntimePhase(finalizingCtx, req.usageExecution, req.workAttemptID, req.generation, "finalizing", r.now(), runResult.RuntimeIdentity); err != nil {
+			if errors.Is(err, ErrExecutionAuthorityUnavailable) {
+				turnErr = errors.Join(turnErr, err)
+			} else if r.logger != nil {
+				r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+			}
 		}
+		finalizingCancel()
 	}
-	finalizingCancel()
 	if workerReapErr != nil {
 		afterRunPending = false
 		if preserver, ok := runWorkspace.(workspace.IssuePreserver); ok {
