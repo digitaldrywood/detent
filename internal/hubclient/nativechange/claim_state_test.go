@@ -4125,3 +4125,173 @@ func (p *gateCleanupBlockingProcess) Finished(context.Context, gate.CommandResul
 	}
 	return nil
 }
+
+func TestNativeExecutionStaleEvictedAndUnretiredRelease(t *testing.T) {
+	newReplacement := func(t *testing.T, h *nativeChangeHub) *Scheduler {
+		t.Helper()
+		replacement, err := newTestScheduler(h.native.Transport(), SchedulerConfig{
+			OrganizationID:    h.organization,
+			NativeProjects:    map[string]tracker.ProjectID{"local": h.project},
+			Machine:           fixtureSchedulerMachine(h.scheduler),
+			HeartbeatInterval: time.Second,
+			LeaseTTL:          90 * time.Second,
+			LeaseHold:         h.leaseHold,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return replacement
+	}
+
+	claimWith := func(t *testing.T, s *Scheduler, h *nativeChangeHub, issueID string) {
+		t.Helper()
+		candidates, err := s.FetchCandidateIssues(t.Context(), orchestrator.SchedulingRequest{
+			Policy:         h.descriptor,
+			ProjectID:      "local",
+			WorkflowStates: []string{"Todo", "In Progress"},
+		})
+		if err != nil {
+			t.Fatalf("FetchCandidateIssues() error = %v", err)
+		}
+		if len(candidates) != 1 || candidates[0].ID != issueID {
+			t.Fatalf("candidates = %#v, want %s", candidates, issueID)
+		}
+		if _, err := s.AdoptClaim(t.Context(), candidates[0], time.Now()); err != nil {
+			t.Fatalf("AdoptClaim() error = %v", err)
+		}
+	}
+
+	t.Run("evicted local claim releases exact Hub lease and allows subsequent claim", func(t *testing.T) {
+		h := newNativeChangeHub(t)
+		issue := h.createInProgress(t, "Evicted stale lease release")
+		h.claim(t, issue.ID)
+		e1 := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+
+		evictedScheduler := newReplacement(t, h)
+		if got := evictedScheduler.ActiveRunExecution(issue.ID); got != nil {
+			t.Fatalf("ActiveRunExecution(%s) = %v, want nil on scheduler without local claim", issue.ID, got)
+		}
+		stale := &nativeExecution{
+			scheduler: authority(evictedScheduler),
+			claim:     e1.claim,
+			data:      e1.data,
+		}
+
+		if err := stale.ReleaseStaleClaim(t.Context(), "orchestrator_release"); err != nil {
+			t.Fatalf("ReleaseStaleClaim() error = %v", err)
+		}
+
+		claimWith(t, evictedScheduler, h, issue.ID)
+		e2 := evictedScheduler.RunExecution(issue.ID)
+		if e2 == nil || e2 == e1 {
+			t.Fatalf("subsequent claim did not acquire fresh execution: e2=%v", e2)
+		}
+
+		if err := stale.ReleaseStaleClaim(t.Context(), "orchestrator_release"); err != nil {
+			t.Fatalf("replayed stale ReleaseStaleClaim() error = %v", err)
+		}
+		if got := evictedScheduler.ActiveRunExecution(issue.ID); got != e2 {
+			t.Fatalf("stale release disturbed successor execution: got=%v want=%v", got, e2)
+		}
+	})
+
+	t.Run("unretired stale completion holds lease while live and releases once exited", func(t *testing.T) {
+		origObserve := observeAttemptWorkers
+		t.Cleanup(func() { observeAttemptWorkers = origObserve })
+		alive := true
+		observeAttemptWorkers = func(_ []procgroup.Identity) ([]procgroup.Observation, error) {
+			return []procgroup.Observation{{Alive: alive, GroupObserved: true}}, nil
+		}
+
+		h := newNativeChangeHub(t)
+		issue := h.createInProgress(t, "Unretired stale lease release")
+		h.claim(t, issue.ID)
+		e1 := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+		e1.workerLaunchMu.Lock()
+		e1.worker = &tracker.NativeAttemptWorker{PID: 54321, PGID: 54321, StartedAt: time.Now().UTC()}
+		e1.workerLaunchMu.Unlock()
+		e1.Cancel(runner.ErrProviderSessionUnretired)
+
+		retired, err := e1.RetireProvider(t.Context())
+		if err != nil || retired {
+			t.Fatalf("RetireProvider() while live = (%t, %v), want (false, nil)", retired, err)
+		}
+		if err := e1.ReleaseStaleClaim(t.Context(), "orchestrator_release"); !errors.Is(err, runner.ErrProviderSessionUnretired) {
+			t.Fatalf("ReleaseStaleClaim() while unretired = %v, want ErrProviderSessionUnretired", err)
+		}
+
+		alive = false
+		retired, err = e1.RetireProvider(t.Context())
+		if err != nil || !retired {
+			t.Fatalf("RetireProvider() after exit = (%t, %v), want (true, nil)", retired, err)
+		}
+		if err := e1.ReleaseStaleClaim(t.Context(), "orchestrator_release"); err != nil {
+			t.Fatalf("ReleaseStaleClaim() after retirement = %v", err)
+		}
+
+		nextScheduler := newReplacement(t, h)
+		claimWith(t, nextScheduler, h, issue.ID)
+		if got := nextScheduler.RunExecution(issue.ID); got == nil || got == e1 {
+			t.Fatalf("subsequent claim after retirement did not acquire fresh execution: %v", got)
+		}
+	})
+
+	t.Run("RetireProvider fails closed and preserves unretiredProvider flag", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			withWorker  bool
+			withCloser  bool
+			withAttempt bool
+			observation procgroup.Observation
+		}{
+			{
+				name:        "closer succeeds while worker still live",
+				withWorker:  true,
+				withCloser:  true,
+				observation: procgroup.Observation{Alive: true, GroupObserved: true},
+			},
+			{
+				name:        "stale observation fails closed",
+				withWorker:  true,
+				observation: procgroup.Observation{Alive: false, Stale: true, GroupObserved: true},
+			},
+			{
+				name:        "unobserved group fails closed",
+				withWorker:  true,
+				observation: procgroup.Observation{Alive: false, GroupObserved: false},
+			},
+			{
+				name: "no worker and no attempt fails closed",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				origObserve := observeAttemptWorkers
+				t.Cleanup(func() { observeAttemptWorkers = origObserve })
+				observeAttemptWorkers = func(_ []procgroup.Identity) ([]procgroup.Observation, error) {
+					return []procgroup.Observation{tc.observation}, nil
+				}
+
+				e := &nativeExecution{unretiredProvider: true}
+				if tc.withWorker {
+					e.worker = &tracker.NativeAttemptWorker{PID: 54322, PGID: 54322, StartedAt: time.Now().UTC()}
+				}
+				if tc.withCloser {
+					if err := e.KeepWorker(func(context.Context) error { return nil }, nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				retired, err := e.RetireProvider(t.Context())
+				if err != nil || retired {
+					t.Fatalf("RetireProvider() = (%t, %v), want (false, nil)", retired, err)
+				}
+				e.cancelMu.Lock()
+				stillUnretired := e.unretiredProvider
+				e.cancelMu.Unlock()
+				if !stillUnretired {
+					t.Fatal("RetireProvider() cleared unretiredProvider before retirement was verified")
+				}
+			})
+		}
+	})
+}
