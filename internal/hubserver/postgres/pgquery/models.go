@@ -694,6 +694,7 @@ type CollaborationEvent struct {
 	ActorViaKey          string
 	ActorDisplayName     string
 	ActorAgent           string
+	CompactedAt          *time.Time
 }
 
 type CollaborationVersion struct {
@@ -4965,12 +4966,14 @@ type ReportActivityTypicalRollup struct {
 }
 
 type ReportAttemptFact struct {
-	OrganizationID  tracker.OrganizationID
-	AttemptID       string
-	FirstEventID    string
-	LatestEventID   string
-	OutcomeEventID  *string
-	EventsCompacted bool
+	OrganizationID            tracker.OrganizationID
+	AttemptID                 string
+	FirstEventID              string
+	LatestEventID             string
+	OutcomeEventID            *string
+	EventsCompacted           bool
+	PayloadCompactionEventID  *string
+	PayloadCompactionSequence int64
 }
 
 type ReportEscapeFact struct {

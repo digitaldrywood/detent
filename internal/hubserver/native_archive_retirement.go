@@ -22,10 +22,10 @@ type archiveRetirer interface {
 	QueueArchiveRetirementBacklog(context.Context, time.Time, int) (artifactstore.ArchiveRetirement, error)
 }
 
-func (s *Service) retireArchiveObjectsBudget(ctx context.Context, organization tracker.OrganizationID, now time.Time, budget *retentionBudget) error {
+func (s *Service) retireArchiveObjectsBudget(ctx context.Context, organization tracker.OrganizationID, now time.Time, budget *retentionBudget, share int) error {
 	retirement, discovery := -1, -1
 	if budget.bounded {
-		allowance := max(budget.remaining, 0) / 2
+		allowance := max(share, 0) / 2
 		retirement = (allowance + 1) / 2
 		discovery = allowance - retirement
 	}
@@ -39,7 +39,7 @@ func (s *Service) retireArchiveObjectsBudget(ctx context.Context, organization t
 		for range pages {
 			limit := size
 			if allowance >= 0 {
-				limit = min(limit, allowance)
+				limit = min(limit, allowance, budget.remaining)
 			}
 			if limit <= 0 || ctx.Err() != nil {
 				return nil

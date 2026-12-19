@@ -95,7 +95,7 @@ func TestArchiveRetirementReleasesDisplacedAttemptObjects(t *testing.T) {
 	}
 	retire := func(organization tracker.OrganizationID) archiveRetirementState {
 		t.Helper()
-		if err := first.service.retireArchiveObjectsBudget(t.Context(), organization, first.service.config.Clock(), newRetentionBudget(0)); err != nil {
+		if err := first.service.retireArchiveObjectsBudget(t.Context(), organization, first.service.config.Clock(), newRetentionBudget(0), 0); err != nil {
 			t.Fatal(err)
 		}
 		return readArchiveRetirementState(t, admin, organization)
@@ -234,8 +234,18 @@ func TestArchiveRetirementBoundedBudgetRetiresAndDiscovers(t *testing.T) {
 		t.Fatalf("fixture has %d candidates and %d archive objects, want at least 2 and 4", len(before.candidates), len(before.objects))
 	}
 	a.advance(2 * archiveRetirementAge)
+	shared := newRetentionBudget(2)
+	shared.consume(1)
+	if err := a.service.retireArchiveObjectsBudget(t.Context(), organization, a.service.config.Clock(), shared, 2); err != nil {
+		t.Fatal(err)
+	}
+	if left := readArchiveRetirementState(t, admin, organization); len(before.objects)-len(left.objects) != 1 || shared.used != 2 {
+		t.Fatalf("pass sharing a two-item budget retired %d objects and used %d items, want 1 retired after compaction spent the other", len(before.objects)-len(left.objects), shared.used)
+	} else {
+		before = left
+	}
 	budget := newRetentionBudget(8)
-	if err := a.service.retireArchiveObjectsBudget(t.Context(), organization, a.service.config.Clock(), budget); err != nil {
+	if err := a.service.retireArchiveObjectsBudget(t.Context(), organization, a.service.config.Clock(), budget, budget.remaining); err != nil {
 		t.Fatal(err)
 	}
 	after := readArchiveRetirementState(t, admin, organization)
@@ -252,7 +262,7 @@ func TestArchiveRetirementBoundedBudgetRetiresAndDiscovers(t *testing.T) {
 	}
 	for remaining := 1; remaining <= 4; remaining++ {
 		small := newRetentionBudget(remaining)
-		if err := a.service.retireArchiveObjectsBudget(t.Context(), organization, a.service.config.Clock(), small); err != nil {
+		if err := a.service.retireArchiveObjectsBudget(t.Context(), organization, a.service.config.Clock(), small, small.remaining); err != nil {
 			t.Fatal(err)
 		}
 		var scanned int64

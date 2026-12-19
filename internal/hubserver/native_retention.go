@@ -291,6 +291,18 @@ func (s *Service) expireNativeRecordsBudget(ctx context.Context, now time.Time, 
 		}},
 		{"reclaim unreferenced detail objects", func(ctx context.Context) error {
 			var reclaimErr error
+			share := budget.remaining
+			if !budget.exhausted() {
+				compactionCtx, cancel := ctx, context.CancelFunc(func() {})
+				if deadline, ok := ctx.Deadline(); ok {
+					compactionCtx, cancel = context.WithDeadline(ctx, deadline.Add(-time.Until(deadline)/2))
+				}
+				err := s.compactEventPayloadsBudget(compactionCtx, organization, now, budget, share)
+				cancel()
+				if err != nil {
+					reclaimErr = errors.Join(reclaimErr, err)
+				}
+			}
 			if !budget.exhausted() && s.database != nil && s.database.detailObjects != nil {
 				reclaimed, err := s.database.detailObjects.ReclaimBudget(ctx, organization, now.Add(-attachment.OrphanTTL), budget.limit(0))
 				budget.consume(reclaimed)
@@ -304,7 +316,7 @@ func (s *Service) expireNativeRecordsBudget(ctx context.Context, now time.Time, 
 				}
 			}
 			if !budget.exhausted() {
-				if err := s.retireArchiveObjectsBudget(ctx, organization, now, budget); err != nil {
+				if err := s.retireArchiveObjectsBudget(ctx, organization, now, budget, share); err != nil {
 					reclaimErr = errors.Join(reclaimErr, err)
 				}
 			}

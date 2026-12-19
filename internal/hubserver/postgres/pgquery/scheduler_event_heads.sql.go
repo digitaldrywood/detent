@@ -13,10 +13,10 @@ import (
 
 const schedulerEventHeads = `-- name: SchedulerEventHeads :many
 SELECT h.head_kind,h.sequence AS head_sequence,h.scheduler_outcome AS head_outcome,
-h.actor_kind AS head_actor_kind,h.actor_principal_id AS head_actor_principal_id,e.organization_id, e.project_id, e.work_item_id, e.id, e.sequence, e.type, e.schema_version, e.actor_kind, e.actor_principal_id, e.event_revision, e.change_id, e.version_id, e.head_sha, e.run_id, e.attempt_id, e.from_state, e.to_state, e.recorded_at, e.payload_object_key, e.payload_sha256, e.payload_bytes, e.payload_content_bytes, e.payload_format_version, e.landing_waiting, e.landing_change_id, e.landing_version_id, e.landing_head_sha, e.project_sequence, e.push_known, e.push_change_id, e.push_version_id, e.push_head_sha, e.push_external_effect, e.push_effect_state, e.history_hidden, e.scheduler_outcome, e.actor_envelope_known, e.actor_via_key, e.actor_display_name, e.actor_agent
+h.actor_kind AS head_actor_kind,h.actor_principal_id AS head_actor_principal_id,e.organization_id, e.project_id, e.work_item_id, e.id, e.sequence, e.type, e.schema_version, e.actor_kind, e.actor_principal_id, e.event_revision, e.change_id, e.version_id, e.head_sha, e.run_id, e.attempt_id, e.from_state, e.to_state, e.recorded_at, e.payload_object_key, e.payload_sha256, e.payload_bytes, e.payload_content_bytes, e.payload_format_version, e.landing_waiting, e.landing_change_id, e.landing_version_id, e.landing_head_sha, e.project_sequence, e.push_known, e.push_change_id, e.push_version_id, e.push_head_sha, e.push_external_effect, e.push_effect_state, e.history_hidden, e.scheduler_outcome, e.actor_envelope_known, e.actor_via_key, e.actor_display_name, e.actor_agent, e.compacted_at
 FROM scheduler_event_heads h
 CROSS JOIN LATERAL (
- SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent FROM collaboration_events e
+ SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent, compacted_at FROM collaboration_events e
  WHERE e.organization_id=h.organization_id AND e.id>=h.id AND e.id<=h.id
  ORDER BY e.id LIMIT 1 OFFSET 0
 ) e
@@ -95,6 +95,7 @@ func (q *Queries) SchedulerEventHeads(ctx context.Context, arg SchedulerEventHea
 			&i.CollaborationEvent.ActorViaKey,
 			&i.CollaborationEvent.ActorDisplayName,
 			&i.CollaborationEvent.ActorAgent,
+			&i.CollaborationEvent.CompactedAt,
 		); err != nil {
 			return nil, err
 		}

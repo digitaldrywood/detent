@@ -411,6 +411,7 @@ type terminalAttemptFixture struct {
 	path    string
 	scope   hubscope.NativeScope
 	posted  int64
+	sent    []tracker.NativeRunEvent
 	runtime func(string) *tracker.NativeRuntimeObservation
 }
 
@@ -453,6 +454,7 @@ func (a *terminalAttemptFixture) post(t *testing.T, event tracker.NativeRunEvent
 	a.posted++
 	event.Data.Sequence = a.posted
 	event.IdempotencyKey = fmt.Sprintf("%s-%d", event.Type, a.posted)
+	a.sent = append(a.sent, event)
 	requireNativeStatus(t, performHubAPIRequest(t, a.service, http.MethodPost, a.path, a.worker, event), http.StatusOK)
 }
 
