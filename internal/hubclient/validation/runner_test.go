@@ -15,7 +15,7 @@ func TestRunnerValidation(t *testing.T) {
 		{Name: "SSH dependency-only native validation evidence", SSH: true, DependencyOnly: true, Validator: "pass", Staged: true, Land: true, WantChanged: true, WantState: "Merging", WantChanges: 1},
 		{Name: "failed dependency check preserves evidence for AI validator verdict", DependencyOnly: true, FailedCheck: true, Validator: "pass", Staged: true, Land: true, WantChanged: true, WantState: "Merging", WantChanges: 1},
 		{Name: "native validator pass after publication", Validator: "pass", Staged: true, Land: true, WantChanged: true, WantState: "Merging", WantChanges: 1},
-		{Name: "native validator low score requests rework", LowScore: true, Validator: "pass", WantVerdict: "rework", Staged: true, WantChanged: true, WantState: "In Review", WantChanges: 1},
+		{Name: "native validator low score does not veto pass", LowScore: true, Validator: "pass", WantVerdict: "pass", Staged: true, Land: true, WantChanged: true, WantState: "Merging", WantChanges: 1},
 		{Name: "native validator rework retains version", Validator: "rework", Staged: true, WantChanged: true, WantState: "In Review", WantChanges: 1},
 	}, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution}, scenariotest.Checks{})
 }

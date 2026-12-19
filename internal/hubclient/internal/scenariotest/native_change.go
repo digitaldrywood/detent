@@ -1002,7 +1002,9 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 			if test.Delivered != "" {
 				result, err = RunNativeCompletionOrchestrator(t, h, agent, request)
 			} else {
+				stopHeartbeat := h.StartLeaseHeartbeat(t, issue.ID)
 				result, err = agent.Run(runCtx, request)
+				stopHeartbeat()
 			}
 			if test.Publication == "head_read" {
 				owner := execution.(*OwnedExecution)
@@ -3355,6 +3357,35 @@ type nativePublicationFixtureExecution struct {
 	retainedHead      string
 	beforePublication func(workspace.LandOptions)
 	publicationFault  func(context.Context, *workspace.LandOptions) context.Context
+}
+
+func (h *NativeChangeHub) StartLeaseHeartbeat(t *testing.T, issueID string) func() {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	interval := max(h.Scheduler.LeaseDuration()/6, time.Second)
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_, _ = h.Scheduler.RenewClaimHeartbeat(ctx, issueID, h.Clock())
+			}
+		}
+	}()
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			cancel()
+			<-done
+		})
+	}
+	t.Cleanup(stop)
+	return stop
 }
 
 // claim fetches the only candidate and adopts it, as dispatch does.

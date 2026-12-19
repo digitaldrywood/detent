@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 )
 
 type sourceRepairAgent struct {
+	mu sync.Mutex
 	scenariotest.CommittingAgent
 	auditRework    bool
 	requests       []runner.AgentTurnRequest
@@ -46,6 +48,7 @@ type sourceRepairAgent struct {
 
 type sourceLoopWorkspace struct {
 	*workspace.LocalGit
+	mu               sync.Mutex
 	beforeRuns       int
 	afterRuns        int
 	reviewBeforeRuns int
@@ -53,20 +56,24 @@ type sourceLoopWorkspace struct {
 }
 
 func (w *sourceLoopWorkspace) BeforeRun(ctx context.Context, info workspace.Info, issue workspace.Issue) error {
+	w.mu.Lock()
 	if issue.ReviewVersionID != "" {
 		w.reviewBeforeRuns++
 	} else {
 		w.beforeRuns++
 	}
+	w.mu.Unlock()
 	return w.LocalGit.BeforeRun(ctx, info, issue)
 }
 
 func (w *sourceLoopWorkspace) AfterRun(ctx context.Context, info workspace.Info, issue workspace.Issue) {
+	w.mu.Lock()
 	if issue.ReviewVersionID != "" {
 		w.reviewAfterRuns++
 	} else {
 		w.afterRuns++
 	}
+	w.mu.Unlock()
 	w.LocalGit.AfterRun(ctx, info, issue)
 }
 
@@ -82,6 +89,8 @@ func (a *sourceRepairAgent) RunTurn(ctx context.Context, request runner.AgentTur
 }
 
 func (a *sourceRepairAgent) RunTurnWithTools(ctx context.Context, request runner.AgentTurnRequest, tools []runner.AgentTool, handler runner.AgentToolHandler, update runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if strings.HasPrefix(request.Prompt, "Judge the completed Detent round") {
 		if !request.ReadOnly || !request.TextOnly || request.Resume != (runner.AgentResume{}) {
 			return runner.AgentTurnResult{}, errors.New("round verdict was not an independent read-only turn")
@@ -103,7 +112,10 @@ func (a *sourceRepairAgent) RunTurnWithTools(ctx context.Context, request runner
 		return runner.AgentTurnResult{}, update(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: body})
 	}
 	a.requests = append(a.requests, request)
-	if a.workspaceHooks.beforeRuns != 1 || a.workspaceHooks.afterRuns != 0 {
+	a.workspaceHooks.mu.Lock()
+	beforeRuns, afterRuns := a.workspaceHooks.beforeRuns, a.workspaceHooks.afterRuns
+	a.workspaceHooks.mu.Unlock()
+	if beforeRuns != 1 || afterRuns != 0 {
 		return runner.AgentTurnResult{}, errors.New("source workspace hooks ran outside the enclosing execution lifecycle")
 	}
 	review := strings.Contains(request.Prompt, "Detent validator-agent") || strings.Contains(request.Prompt, "independent Detent implementation reviewer")
@@ -119,7 +131,7 @@ func (a *sourceRepairAgent) RunTurnWithTools(ctx context.Context, request runner
 			}
 		}
 		resume := runner.AgentResume{}
-		if a.timedOut > 0 && a.deadlineRound == "review" {
+		if a.timedOut > 0 {
 			resume = runner.AgentResume{ThreadID: "thread-native", SessionID: "session-busy"}
 		}
 		if a.timedOut > 0 {
@@ -266,6 +278,7 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 			h.Descriptor = next
 			issue := h.CreateInProgress(t, "Repair review findings")
 			candidate := h.Claim(t, issue.ID)
+			stopHeartbeat := h.StartLeaseHeartbeat(t, issue.ID)
 			execution := h.Scheduler.RunExecution(issue.ID)
 			lease := execution.Recovery().Lease
 			phasesSupported, err := h.Native.PhaseReceiptRoute(t.Context(), tracker.NativeWorkItemID(issue.ID))
@@ -495,6 +508,7 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 			if state := h.State(t, issue.ID); state != wantLane {
 				t.Fatalf("item lane = %s, want %s", state, wantLane)
 			}
+			stopHeartbeat()
 			if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
 				t.Fatal(err)
 			}
@@ -668,6 +682,8 @@ func runNativeReplacementProjectGate(t *testing.T, factories scenariotest.Constr
 		t.Fatal("original owner still holds the lease")
 	}
 	candidate = h.Claim(t, issue.ID)
+	stopHeartbeat := h.StartLeaseHeartbeat(t, issue.ID)
+	defer stopHeartbeat()
 	execution := h.Scheduler.RunExecution(issue.ID).(*scenariotest.OwnedExecution)
 	if lease := execution.Recovery().Lease; lease.ID == oldLease.ID || lease.FencingToken <= oldLease.FencingToken {
 		t.Fatalf("replacement did not obtain a new fence: %+v", lease)
