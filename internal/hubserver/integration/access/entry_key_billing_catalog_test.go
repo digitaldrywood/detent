@@ -93,7 +93,7 @@ func TestPostgresEntryKeyBillingCatalog(t *testing.T) {
 		cfg.Hosted.Plans = &plans
 		cfg.Hosted.Billing = &hostedplans.HostedBillingConfig{
 			Mode: "test", AccountID: "acct_fixture", CustomerID: "cus_" + org,
-			PortalConfigurationID: "bpc_fixture", WebhookSecret: []byte("whsec_fixture_2196_secret"), GraceSeconds: 3600, ReconcileSeconds: 60,
+			PortalConfigurationID: "bpc_fixture", WebhookSecret: []byte("whsec_fixture_2196_secret"), GraceSeconds: 3600, ReconcileSeconds: 3600,
 			Provider:    provider,
 			Prices:      []hostedplans.HostedBillingPrice{{PriceID: "price_fixture", Label: "Example", Plan: plans.Plans[1].PlanReference}},
 			CreditPacks: []hostedplans.HostedCreditPack{{PriceID: "price_credit", Label: "AI credits", USDCents: 500}},
