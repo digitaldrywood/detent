@@ -1,8 +1,6 @@
 package nativechange
 
 import (
-	"slices"
-
 	"github.com/digitaldrywood/detent/internal/workpad"
 )
 
@@ -17,7 +15,19 @@ func (e *nativeExecution) publicationOutcome() string {
 }
 
 func mergeEvidenceIDs(previous, supplied []string) []string {
-	ids := append(slices.Clone(previous), supplied...)
-	slices.Sort(ids)
-	return slices.Compact(ids)
+	if len(previous) == 0 && len(supplied) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(previous)+len(supplied))
+	ids := make([]string, 0, len(previous)+len(supplied))
+	for _, list := range [][]string{previous, supplied} {
+		for _, id := range list {
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }

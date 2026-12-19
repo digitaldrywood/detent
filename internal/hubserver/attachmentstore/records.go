@@ -42,6 +42,7 @@ type Reader interface {
 	AttachmentReferences(context.Context, tracker.ProjectID, string, int) ([]Reference, error)
 	AttachmentEvidenceAfter(context.Context, tracker.ProjectID, tracker.NativeWorkItemID, string, time.Time, string, int) ([]Record, error)
 	AttachmentEvidence(context.Context, tracker.ProjectID, tracker.NativeWorkItemID, string, int) ([]Record, error)
+	LatestAttachmentEvidence(context.Context, tracker.ProjectID, tracker.NativeWorkItemID, string, int) ([]Record, error)
 }
 type LockingReader interface {
 	LockAttachment(context.Context, tracker.ProjectID, string) (Record, error)

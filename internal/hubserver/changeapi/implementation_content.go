@@ -1,6 +1,7 @@
 package changeapi
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -30,9 +31,12 @@ func validateImplementationContent(scope hubscope.NativeScope, request tracker.P
 	return nil
 }
 
+const maxImplementationArtifacts = changerequest.MaxArtifacts - 1
+
 type implementationEvidenceRequest struct {
-	ids      []string
-	explicit map[string]bool
+	ids        []string
+	explicit   map[string]bool
+	outcomeIDs map[string]bool
 }
 
 func implementationEvidenceIDs(scope hubscope.NativeScope, request tracker.PublishChangeVersion, run *PreparedVersionRun) (implementationEvidenceRequest, error) {
@@ -55,24 +59,25 @@ func implementationEvidenceIDs(scope hubscope.NativeScope, request tracker.Publi
 		return implementationEvidenceRequest{}, err
 	}
 	explicit := make(map[string]bool, len(request.EvidenceAttachmentIDs))
-	ids := slices.Clone(request.EvidenceAttachmentIDs)
+	outcomeIDs := make(map[string]bool, len(refs))
+	ids := make([]string, 0, len(request.EvidenceAttachmentIDs)+len(refs))
 	for _, id := range request.EvidenceAttachmentIDs {
+		if _, valid := attachment.URIReference("attachment:"+id, "", ""); !valid {
+			return implementationEvidenceRequest{}, hubapi.NativePublicInvalid("Invalid implementation evidence attachment identity")
+		}
 		explicit[id] = true
+		ids = append(ids, id)
 	}
 	for _, ref := range refs {
+		if _, valid := attachment.URIReference("attachment:"+ref.ID, "", ""); !valid {
+			return implementationEvidenceRequest{}, hubapi.NativePublicInvalid("Invalid implementation evidence attachment identity")
+		}
+		outcomeIDs[ref.ID] = true
 		ids = append(ids, ref.ID)
 	}
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
-	if len(explicit)+1 > changerequest.MaxArtifacts {
-		return implementationEvidenceRequest{}, hubapi.NativePublicInvalid("At most 64 artifact references are permitted")
-	}
-	for _, id := range ids {
-		if _, valid := attachment.URIReference("attachment:"+id, "", ""); !valid {
-			return implementationEvidenceRequest{}, hubapi.NativePublicInvalid("Invalid implementation evidence attachment identity")
-		}
-	}
-	return implementationEvidenceRequest{ids: ids, explicit: explicit}, nil
+	return implementationEvidenceRequest{ids: ids, explicit: explicit, outcomeIDs: outcomeIDs}, nil
 }
 
 func publishingImplementationRun(run *PreparedVersionRun) bool {
@@ -111,35 +116,32 @@ func mergeAttemptEvidenceIDs(req implementationEvidenceRequest, records []attach
 	if len(records) == 0 {
 		return req, nil
 	}
+	ids := slices.Clone(req.ids)
 	explicit := make(map[string]bool, len(req.explicit)+len(records))
 	for id := range req.explicit {
 		explicit[id] = true
 	}
-	ids := slices.Clone(req.ids)
 	for _, record := range records {
 		id := record.Metadata.ID
 		if id == "" {
 			continue
+		}
+		if _, valid := attachment.URIReference("attachment:"+id, "", ""); !valid {
+			return implementationEvidenceRequest{}, hubapi.NativePublicInvalid("Invalid implementation evidence attachment identity")
 		}
 		explicit[id] = true
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
-	if len(explicit)+1 > changerequest.MaxArtifacts {
-		return implementationEvidenceRequest{}, hubapi.NativePublicInvalid("At most 64 artifact references are permitted")
-	}
-	for _, id := range ids {
-		if _, valid := attachment.URIReference("attachment:"+id, "", ""); !valid {
-			return implementationEvidenceRequest{}, hubapi.NativePublicInvalid("Invalid implementation evidence attachment identity")
-		}
-	}
-	return implementationEvidenceRequest{ids: ids, explicit: explicit}, nil
+	return implementationEvidenceRequest{ids: ids, explicit: explicit, outcomeIDs: req.outcomeIDs}, nil
 }
 
 type implementationEvidence struct {
-	artifact tracker.ChangeArtifact
-	capture  tracker.ChangeEvidenceCapture
+	artifact          tracker.ChangeArtifact
+	capture           tracker.ChangeEvidenceCapture
+	createdAtUnixNano int64
+	outcomeLinked     bool
 }
 
 type implementationAttachments struct {
@@ -185,8 +187,10 @@ func readImplementationEvidence(ctx context.Context, scope hubscope.NativeScope,
 			kind = "artifact"
 		}
 		result.evidence = append(result.evidence, implementationEvidence{
-			artifact: tracker.ChangeArtifact{Kind: kind, URI: "attachment:" + id, SHA256: meta.SHA256, Availability: availability},
-			capture:  tracker.ChangeEvidenceCapture{AttachmentID: id, AttemptID: row.EvidenceAttemptID, Caption: row.EvidenceCaption},
+			artifact:          tracker.ChangeArtifact{Kind: kind, URI: "attachment:" + id, SHA256: meta.SHA256, Availability: availability},
+			capture:           tracker.ChangeEvidenceCapture{AttachmentID: id, AttemptID: row.EvidenceAttemptID, Caption: row.EvidenceCaption},
+			createdAtUnixNano: meta.CreatedAt.UTC().UnixNano(),
+			outcomeLinked:     req.outcomeIDs[id],
 		})
 	}
 	return result, nil
@@ -210,40 +214,132 @@ func nonEvidenceArtifacts(scope hubscope.NativeScope, base []tracker.ChangeArtif
 	return remaining
 }
 
-func mergeImplementationEvidence(scope hubscope.NativeScope, base []tracker.ChangeArtifact, evidence []implementationEvidence) ([]tracker.ChangeArtifact, []tracker.ChangeEvidenceCapture, error) {
-	if len(evidence) == 0 {
-		return slices.Clone(base), nil, nil
+func selectMostRecentEvidence(evidence []implementationEvidence, limit int) []implementationEvidence {
+	if limit <= 0 || len(evidence) == 0 {
+		return nil
 	}
-	byID := make(map[string]tracker.ChangeArtifact, len(evidence))
+	if len(evidence) <= limit {
+		return evidence
+	}
+	ranked := slices.Clone(evidence)
+	slices.SortFunc(ranked, func(a, b implementationEvidence) int {
+		if a.outcomeLinked != b.outcomeLinked {
+			if a.outcomeLinked {
+				return -1
+			}
+			return 1
+		}
+		if c := cmp.Compare(b.createdAtUnixNano, a.createdAtUnixNano); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.capture.AttachmentID, a.capture.AttachmentID)
+	})
+	keep := make(map[string]bool, limit)
+	for _, item := range ranked[:limit] {
+		keep[item.capture.AttachmentID] = true
+	}
+	selected := make([]implementationEvidence, 0, limit)
+	for _, item := range evidence {
+		if keep[item.capture.AttachmentID] {
+			selected = append(selected, item)
+		}
+	}
+	return selected
+}
+
+func mergeImplementationEvidence(scope hubscope.NativeScope, base []tracker.ChangeArtifact, evidence []implementationEvidence) ([]tracker.ChangeArtifact, []tracker.ChangeEvidenceCapture) {
+	if len(evidence) == 0 {
+		if len(base) > maxImplementationArtifacts {
+			return slices.Clone(base[len(base)-maxImplementationArtifacts:]), nil
+		}
+		return slices.Clone(base), nil
+	}
+	allEvidence := make(map[string]bool, len(evidence))
 	for _, retained := range evidence {
+		allEvidence[retained.capture.AttachmentID] = true
+	}
+	nonEvidenceCount := 0
+	for _, artifact := range base {
+		if ref, ok := attachment.URIReference(artifact.URI, string(scope.Organization), string(scope.Project)); ok && allEvidence[ref.ID] {
+			continue
+		}
+		nonEvidenceCount++
+	}
+	if nonEvidenceCount > maxImplementationArtifacts {
+		nonEvidenceCount = maxImplementationArtifacts
+	}
+	kept := selectMostRecentEvidence(evidence, maxImplementationArtifacts-nonEvidenceCount)
+	byID := make(map[string]tracker.ChangeArtifact, len(kept))
+	for _, retained := range kept {
 		byID[retained.capture.AttachmentID] = retained.artifact
 	}
-	merged := make([]tracker.ChangeArtifact, 0, len(base)+len(evidence))
-	included := make(map[string]bool, len(evidence))
+	merged := make([]tracker.ChangeArtifact, 0, nonEvidenceCount+len(kept))
+	included := make(map[string]bool, len(kept))
+	nonEvidenceAdded := 0
 	for _, artifact := range base {
-		if ref, ok := attachment.URIReference(artifact.URI, string(scope.Organization), string(scope.Project)); ok {
-			if retained, ok := byID[ref.ID]; ok {
-				if !included[ref.ID] {
-					merged = append(merged, retained)
-					included[ref.ID] = true
-				}
-				continue
+		if ref, ok := attachment.URIReference(artifact.URI, string(scope.Organization), string(scope.Project)); ok && allEvidence[ref.ID] {
+			if retained, ok := byID[ref.ID]; ok && !included[ref.ID] {
+				merged = append(merged, retained)
+				included[ref.ID] = true
 			}
+			continue
 		}
-		merged = append(merged, artifact)
+		if nonEvidenceAdded < maxImplementationArtifacts {
+			merged = append(merged, artifact)
+			nonEvidenceAdded++
+		}
 	}
-	captures := make([]tracker.ChangeEvidenceCapture, 0, len(evidence))
-	for _, retained := range evidence {
+	captures := make([]tracker.ChangeEvidenceCapture, 0, len(kept))
+	for _, retained := range kept {
 		if !included[retained.capture.AttachmentID] {
 			merged = append(merged, retained.artifact)
 			included[retained.capture.AttachmentID] = true
 		}
 		captures = append(captures, retained.capture)
 	}
-	if len(merged)+1 > changerequest.MaxArtifacts {
-		return nil, nil, hubapi.NativePublicInvalid("At most 64 artifact references are permitted")
+	return merged, captures
+}
+
+func selectImplementationEvidenceForBinding(req implementationEvidenceRequest, evidence implementationAttachments, captures []tracker.ChangeEvidenceCapture) (implementationEvidenceRequest, implementationAttachments) {
+	if len(req.ids) == 0 || (len(captures) == 0 && len(req.outcomeIDs) == 0) {
+		return implementationEvidenceRequest{}, implementationAttachments{}
 	}
-	return merged, captures, nil
+	keep := make(map[string]bool, len(captures)+len(req.outcomeIDs))
+	for _, capture := range captures {
+		keep[capture.AttachmentID] = true
+	}
+	for id := range req.outcomeIDs {
+		keep[id] = true
+	}
+	selectedReq := implementationEvidenceRequest{
+		ids:        make([]string, 0, len(keep)),
+		explicit:   make(map[string]bool, len(keep)),
+		outcomeIDs: req.outcomeIDs,
+	}
+	for _, id := range req.ids {
+		if !keep[id] {
+			continue
+		}
+		selectedReq.ids = append(selectedReq.ids, id)
+		if req.explicit[id] {
+			selectedReq.explicit[id] = true
+		}
+	}
+	selectedEvidence := implementationAttachments{
+		evidence: make([]implementationEvidence, 0, len(captures)),
+		retained: make([]string, 0, len(keep)),
+	}
+	for _, item := range evidence.evidence {
+		if keep[item.capture.AttachmentID] {
+			selectedEvidence.evidence = append(selectedEvidence.evidence, item)
+		}
+	}
+	for _, id := range evidence.retained {
+		if keep[id] {
+			selectedEvidence.retained = append(selectedEvidence.retained, id)
+		}
+	}
+	return selectedReq, selectedEvidence
 }
 
 func bindImplementationEvidence(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, item tracker.NativeWorkItemID, req implementationEvidenceRequest, expected implementationAttachments) error {
