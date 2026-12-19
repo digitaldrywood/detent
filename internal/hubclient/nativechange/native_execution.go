@@ -41,6 +41,7 @@ type nativeExecution struct {
 	completionOwner       atomic.Bool
 	preparedPublisher     atomic.Bool
 	recovery              atomic.Pointer[tracker.NativeRecovery]
+	stepIssue             *tracker.NativeIssue
 	stepReviews           *tracker.ChangeDetail
 	stepDiscussion        []tracker.NativeComment
 	workerMu              sync.Mutex
@@ -53,6 +54,7 @@ type nativeExecution struct {
 	authorityLoss         error
 	unretiredProvider     bool
 	workers               []func(context.Context) error
+	retainedClosers       []func(context.Context) error
 	workerLauncher        func(context.Context, runner.RunRequest) (runner.RunResult, error)
 	reasonGenerator       runner.DependencyReasonGenerator
 	reasonRefreshWG       sync.WaitGroup
@@ -61,6 +63,7 @@ type nativeExecution struct {
 	reconnecting          bool
 	validation            *gate.CommandResult
 	usageStartedAt        time.Time
+	usageSources          []tracker.NativeUsage
 	artifacts             nativeArtifacts
 	scheduler             *executionAuthority
 	claim                 nativeClaim
@@ -163,12 +166,14 @@ func (e *nativeExecution) WorkerLauncher() func(context.Context, runner.RunReque
 func (e *nativeExecution) hasWorkers() bool {
 	e.workerMu.Lock()
 	defer e.workerMu.Unlock()
-	return len(e.workers) > 0
+	return len(e.workers) > 0 || len(e.retainedClosers) > 0
 }
 
 func (e *nativeExecution) CloseWorkers(ctx context.Context) error {
-	defer e.scheduler.cleanupNativeClaim(context.WithoutCancel(ctx), string(e.claim.lease.WorkItemID), e.claim.lease.FencingToken)
-	err := e.closeWorkersOnly(ctx, true)
+	if e.scheduler != nil {
+		defer e.scheduler.cleanupNativeClaim(context.WithoutCancel(ctx), string(e.claim.lease.WorkItemID), e.claim.lease.FencingToken)
+	}
+	err := e.closeWorkersOnly(ctx)
 	e.mu.Lock()
 	waitReason := e.reasonGenerator != nil
 	e.mu.Unlock()
@@ -178,11 +183,15 @@ func (e *nativeExecution) CloseWorkers(ctx context.Context) error {
 	return err
 }
 
-func (e *nativeExecution) closeWorkersOnly(ctx context.Context, clearUnretired bool) error {
+func (e *nativeExecution) closeWorkersOnly(ctx context.Context) error {
 	e.workerCloseMu.Lock()
 	defer e.workerCloseMu.Unlock()
 	e.workerMu.Lock()
-	workers := append([]func(context.Context) error(nil), e.workers...)
+	retainedCount := len(e.retainedClosers)
+	activeCount := len(e.workers)
+	workers := make([]func(context.Context) error, 0, retainedCount+activeCount)
+	workers = append(workers, e.retainedClosers...)
+	workers = append(workers, e.workers...)
 	e.workerMu.Unlock()
 	if len(workers) == 0 {
 		return nil
@@ -211,13 +220,16 @@ func (e *nativeExecution) closeWorkersOnly(ctx context.Context, clearUnretired b
 		}
 	}
 	e.workerMu.Lock()
-	e.workers = append(pending, e.workers[len(workers):]...)
+	e.retainedClosers = append(pending, e.retainedClosers[retainedCount:]...)
+	if len(e.workers) > activeCount {
+		e.workers = append([]func(context.Context) error(nil), e.workers[activeCount:]...)
+	} else {
+		e.workers = nil
+	}
 	e.cancelMu.Lock()
-	if len(e.workers) == 0 {
+	if len(e.workers) == 0 && len(e.retainedClosers) == 0 {
 		e.workerLauncher = nil
-		if clearUnretired {
-			e.unretiredProvider = false
-		}
+		e.unretiredProvider = false
 	}
 	if len(failures) > 0 {
 		e.supervisionLost = true
@@ -225,6 +237,53 @@ func (e *nativeExecution) closeWorkersOnly(ctx context.Context, clearUnretired b
 	e.cancelMu.Unlock()
 	e.workerMu.Unlock()
 	return errors.Join(failures...)
+}
+
+func (e *nativeExecution) drainRetainedClosers(ctx context.Context) error {
+	if !e.workerCloseMu.TryLock() {
+		return runner.ErrProviderSessionUnretired
+	}
+	defer e.workerCloseMu.Unlock()
+	e.workerMu.Lock()
+	retained := append([]func(context.Context) error(nil), e.retainedClosers...)
+	retainedCount := len(retained)
+	activeCount := len(e.workers)
+	e.workerMu.Unlock()
+	if retainedCount > 0 {
+		closeCtx, cancel := context.WithTimeout(ctx, terminalWorkerCloseTimeout)
+		defer cancel()
+		var pending []func(context.Context) error
+		var failures []error
+		for _, closeWorker := range retained {
+			if err := closeWorker(closeCtx); err != nil {
+				pending = append(pending, closeWorker)
+				failures = append(failures, err)
+			}
+		}
+		e.workerMu.Lock()
+		e.retainedClosers = append(pending, e.retainedClosers[retainedCount:]...)
+		activeCount = len(e.workers)
+		remainingRetained := len(e.retainedClosers)
+		e.cancelMu.Lock()
+		if activeCount == 0 && remainingRetained == 0 {
+			e.workerLauncher = nil
+		}
+		if len(failures) > 0 {
+			e.supervisionLost = true
+		}
+		e.cancelMu.Unlock()
+		e.workerMu.Unlock()
+		if len(failures) > 0 {
+			return fmt.Errorf("%w: %w", runner.ErrProviderSessionUnretired, errors.Join(failures...))
+		}
+		if remainingRetained > 0 {
+			return runner.ErrProviderSessionUnretired
+		}
+	}
+	if activeCount > 0 {
+		return runner.ErrProviderSessionUnretired
+	}
+	return nil
 }
 
 func (e *nativeExecution) Recovery() tracker.NativeRecovery {
@@ -935,6 +994,9 @@ func (e *nativeExecution) finish(ctx context.Context, outcome string) (err error
 	if preparationErr != nil || e.change != nil && e.change.VersionError != "" {
 		outcome = "failed"
 	}
+	if e.pending != nil && e.pending.Type == "run.finished" {
+		return errors.Join(preparationErr, e.flush(ctx))
+	}
 	if e.data.Outcome != "" {
 		return preparationErr
 	}
@@ -1385,17 +1447,7 @@ func (e *nativeExecution) appendFlushedEvent(ctx context.Context, kind, outcome 
 		e.activityBoundary(at, outcome)
 	}
 	data := e.data
-	if kind == "run.finished" {
-		data.Usage = correctUnsourcedUsage(data.Usage, data.Sequence+1)
-		for i := range data.Usage {
-			if data.Usage[i].SourceID != "" {
-				continue
-			}
-			data.Usage[i].From = e.usageStartedAt
-			data.Usage[i].To, data.Usage[i].ReportedAt = at, at
-			data.Usage[i].Revision = data.Sequence + 1
-		}
-	}
+	data.Usage = e.outboundUsageLocked(kind == "run.finished", at, data.Sequence+1)
 	data.Sequence++
 	data.Outcome = outcome
 	if kind == "run.finished" {
@@ -1611,13 +1663,8 @@ func (e *nativeExecution) flushPending(ctx context.Context) (err error) {
 	}
 	checkpoint := e.data.Handoff
 	runtime := e.data.Runtime
-	observedUsage := e.data.Usage
+	e.usageSourcesLocked()
 	e.data = e.pending.Data
-	for _, entry := range observedUsage {
-		if entry.SourceID != "" {
-			e.data.Usage = mergeNativeUsage(e.data.Usage, entry)
-		}
-	}
 	if e.data.Runtime != nil {
 		e.runtimePublishedAt = e.data.Runtime.HeartbeatAt
 	}

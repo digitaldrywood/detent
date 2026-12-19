@@ -101,13 +101,6 @@ func (r *BoardIdentityResolver) Identity(issue connector.Issue) (agentidentity.I
 }
 
 func (r *BoardIdentityResolver) IdentityForMode(issue connector.Issue, mode string) (agentidentity.Identity, error) {
-	if runworkspace.NormalizeRunMode(mode) == RunModeTriage {
-		role, selection, _, backend, err := agentselect.SelectReadOnlyBackend(r.backendSet, issue, r.ctx, runworkspace.RunRole(mode, issue))
-		if err != nil {
-			return agentidentity.Identity{}, err
-		}
-		return r.identityForSelection(issue, role, selection, backend)
-	}
 	return r.IdentityForRole(issue, runworkspace.RunRole(mode, issue))
 }
 

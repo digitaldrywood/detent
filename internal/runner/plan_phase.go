@@ -48,16 +48,14 @@ func (r *Runner) runPlanPhase(ctx context.Context, req RunRequest, workflow conf
 			opts.Branch = info.Branch
 			return buildRunPrompt(workflow, &req, RunModePlan, opts, workspace.MergePrepareResult{})
 		},
-		OpenAgent: func() (func(context.Context, string) (string, error), error) {
-			var generate func(context.Context, string) (string, error)
+		OpenAgent: func() (planphase.Agent, error) {
+			var agent planphase.Agent
 			var err error
-			generate, admission, err = r.planPhaseAgent(phaseCtx, req, workflow, runtime, info, checker, estimator)
+			agent, admission, err = r.planPhaseAgent(phaseCtx, req, workflow, runtime, info, checker, estimator)
 			if err != nil {
 				return nil, err
 			}
-			return func(_ context.Context, prompt string) (string, error) {
-				return generate(phaseCtx, prompt)
-			}, nil
+			return agent, nil
 		},
 	})
 	return plan, wait, admission, err
@@ -71,7 +69,86 @@ func (req RunRequest) setPhaseProvider(ctx context.Context, requirement provider
 	return execution.SetPhaseProvider(ctx, requirement)
 }
 
-func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow config.Workflow, runtime agentRuntime, info workspace.Info, checker BudgetChecker, estimator DispatchEstimator) (func(context.Context, string) (string, error), RunResult, error) {
+const (
+	maxPlanBytes               = 64 << 10
+	maxPlanSizeRepairs         = 2
+	planSizeRepairResumePrompt = "Your previous response exceeded the 64 KiB (65,536 byte) output limit. Return a shorter, more concise version of the same response that fits strictly under 64 KiB of Markdown without omitting key files, changes, or verification steps."
+	planSizeRepairPrompt       = "Your previous attempt exceeded the 64 KiB (65,536 byte) output limit. Produce a shorter, more concise response that fits strictly under 64 KiB of Markdown without omitting key files, changes, or verification steps."
+)
+
+type planPhaseTurnAgent struct {
+	validate    func(context.Context) error
+	runTurn     func(context.Context, AgentTurnRequest, AgentUpdateHandler) (string, AgentTurnResult, error)
+	enforce     func(AgentUpdate) error
+	ctxErr      func() error
+	turn        AgentTurnRequest
+	canResume   bool
+	totalTokens int64
+}
+
+func (a *planPhaseTurnAgent) NewSession() planphase.Session {
+	return &planPhaseSession{agent: a}
+}
+
+type planPhaseSession struct {
+	agent  *planPhaseTurnAgent
+	resume AgentResume
+}
+
+func (s *planPhaseSession) Resumable() bool {
+	return s.agent.canResume && !agentResumeEmpty(s.resume)
+}
+
+func (s *planPhaseSession) Turn(ctx context.Context, prompt string) (string, error) {
+	request := s.agent.turn
+	request.Prompt = prompt
+	if s.Resumable() {
+		request.Resume = s.resume
+	}
+	for repair := 0; ; repair++ {
+		if err := s.agent.validate(ctx); err != nil {
+			return "", err
+		}
+		var turnTokens AgentTokenUsage
+		turnResume := request.Resume
+		text, result, err := s.agent.runTurn(ctx, request, func(update AgentUpdate) error {
+			if update.ThreadID != "" {
+				turnResume.ThreadID = update.ThreadID
+			}
+			if update.ProviderSessionID != "" {
+				turnResume.SessionID = update.ProviderSessionID
+			}
+			if update.Type != AgentUpdateTokenUsage {
+				return nil
+			}
+			turnTokens = update.Tokens
+			update.Tokens.TotalTokens += s.agent.totalTokens
+			return s.agent.enforce(update)
+		})
+		s.agent.totalTokens += turnTokens.TotalTokens
+		if result.ThreadID != "" {
+			turnResume.ThreadID = result.ThreadID
+		}
+		if result.SessionID != "" {
+			turnResume.SessionID = result.SessionID
+		}
+		if s.agent.canResume && !agentResumeEmpty(turnResume) {
+			s.resume = turnResume
+		}
+		if err == nil || !isIsolatedGeneratedTextLimitError(err) || repair >= maxPlanSizeRepairs || (s.agent.ctxErr != nil && s.agent.ctxErr() != nil) || ctx.Err() != nil {
+			return text, err
+		}
+		request = s.agent.turn
+		if s.Resumable() {
+			request.Resume = s.resume
+			request.Prompt = planSizeRepairResumePrompt
+		} else {
+			request.Prompt = prompt + "\n\n" + planSizeRepairPrompt
+		}
+	}
+}
+
+func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow config.Workflow, runtime agentRuntime, info workspace.Info, checker BudgetChecker, estimator DispatchEstimator) (planphase.Agent, RunResult, error) {
 	req.Mode, req.ResumeState = RunModePlan, store.AgentResumeState{}
 	selection, backend, provider, err := agentselect.SelectRequestBackend(runtime.backendSet(), req.selectionRequest(), runworkspace.SelectorContext(req.SelectorContext, workflow), RolePlan)
 	if err != nil {
@@ -86,7 +163,7 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 	base := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, RolePlan, selection))
 	selected := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: req.selectionRequest(), Process: process, BaseModel: base, Role: RolePlan, Config: workflow.Config, BackendConfig: provider, Backend: backend})
 	if err := r.agentPreflightError(selected.Err, cleanup()); err != nil {
-		return nil, RunResult{}, classifyAgentCapacityError(backend, selection, provider, agentidentity.Identity{}, err, nil, r.now())
+		return nil, RunResult{}, r.classifyCapacityError(backend, selection, provider, agentidentity.Identity{}, err, nil, r.now())
 	}
 	modelProvider, tier, effort := agentselect.AgentTurnIdentityOptions(provider)
 	if selected.Effort != "" {
@@ -115,56 +192,20 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 	turn := AgentTurnRequest{Workspace: info.Path, ReadOnly: true, MaxTurns: agentConfig.MaxTurns, MaxDuration: timeout,
 		Model: model, ModelProvider: modelProvider, ServiceTier: tier, ReasoningEffort: effort, Environment: environment,
 		MaxRSSBytes: r.maxAgentRSSBytes, RSSPollInterval: r.rssPollInterval, processRSS: r.processRSS}
-	const (
-		maxPlanBytes               = 64 << 10
-		maxPlanSizeRepairs         = 2
-		planSizeRepairResumePrompt = "Your previous response exceeded the 64 KiB (65,536 byte) output limit. Return a shorter, more concise version of the same response that fits strictly under 64 KiB of Markdown without omitting key files, changes, or verification steps."
-		planSizeRepairPrompt       = "Your previous attempt exceeded the 64 KiB (65,536 byte) output limit. Produce a shorter, more concise response that fits strictly under 64 KiB of Markdown without omitting key files, changes, or verification steps."
-	)
-	var totalTokens int64
-	generate := func(ctx context.Context, prompt string) (string, error) {
-		request := turn
-		request.Prompt = prompt
-		for repair := 0; ; repair++ {
-			if err := req.Execution.Validate(ctx); err != nil {
-				return "", err
-			}
-			var turnTokens AgentTokenUsage
-			var resume AgentResume
-			text, result, err := r.generateTextTurnResult(ctx, backend, request, req.Execution, provider.Kind, maxPlanBytes, func(update AgentUpdate) error {
-				if update.ThreadID != "" {
-					resume.ThreadID = update.ThreadID
-				}
-				if update.ProviderSessionID != "" {
-					resume.SessionID = update.ProviderSessionID
-				}
-				if update.Type != AgentUpdateTokenUsage {
-					return nil
-				}
-				turnTokens = update.Tokens
-				update.Tokens.TotalTokens += totalTokens
-				return r.enforceSessionTokenCeiling(agentConfig, req.Issue, update)
-			})
-			totalTokens += turnTokens.TotalTokens
-			if err == nil || !isIsolatedGeneratedTextLimitError(err) || repair >= maxPlanSizeRepairs || ctx.Err() != nil {
-				return text, err
-			}
-			if result.ThreadID != "" {
-				resume.ThreadID = result.ThreadID
-			}
-			if result.SessionID != "" {
-				resume.SessionID = result.SessionID
-			}
-			request = turn
-			if provider.Kind != config.AgentBackendAntigravity && !agentResumeEmpty(resume) {
-				request.Resume = resume
-				request.Prompt = planSizeRepairResumePrompt
-			} else {
-				request.Prompt = prompt + "\n\n" + planSizeRepairPrompt
-			}
-		}
-	}
-	return generate, RunResult{}, nil
+	return &planPhaseTurnAgent{
+		validate: func(context.Context) error {
+			return req.Execution.Validate(ctx)
+		},
+		runTurn: func(_ context.Context, request AgentTurnRequest, onUpdate AgentUpdateHandler) (string, AgentTurnResult, error) {
+			return r.generateTextTurnResult(ctx, backend, request, req.Execution, provider.Kind, maxPlanBytes, onUpdate)
+		},
+		enforce: func(update AgentUpdate) error {
+			return r.enforceSessionTokenCeiling(agentConfig, req.Issue, update)
+		},
+		ctxErr:    ctx.Err,
+		turn:      turn,
+		canResume: provider.Kind != config.AgentBackendAntigravity,
+	}, RunResult{}, nil
 }
 
 type phasedProviderExecution interface {

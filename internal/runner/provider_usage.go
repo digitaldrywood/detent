@@ -792,6 +792,19 @@ func (u *ProviderUsage) ObserveUpdateForIdentity(backend, identity string, updat
 	u.observeBillingLocked(key, update.Billing)
 }
 
+func (u *ProviderUsage) ObserveUsageLimitForIdentity(backend, identity string, resetAt, observedAt time.Time) {
+	if u == nil || backend == "" {
+		return
+	}
+	if observedAt.IsZero() {
+		observedAt = time.Now().UTC()
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	key := u.resolveKeyLocked(backend, identity)
+	u.observeAvailabilityLocked(key, "exhausted", resetAt, observedAt)
+}
+
 func (u *ProviderUsage) observeAvailabilityLocked(key providerUsageKey, availability string, resetAt, observedAt time.Time) {
 	if key.backend == "" || availability == "" || observedAt.IsZero() {
 		return

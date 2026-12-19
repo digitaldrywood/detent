@@ -186,6 +186,11 @@ func safeBillingError(err error) error {
 }
 
 func (e hostedOperatorExecutor) Execute(ctx context.Context, call operatortool.Call) (result operatortool.Result, err error) {
+	defer func() {
+		if err == nil && len(result.Content) > 0 {
+			result = e.service.storageWarningToolResult(ctx, call.Name, result)
+		}
+	}()
 	if operatortool.IsThreadTool(call.Name) {
 		return e.service.executeThreadTool(ctx, call)
 	}

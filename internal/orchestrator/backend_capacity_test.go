@@ -15,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/claudecode"
 	"github.com/digitaldrywood/detent/internal/codex"
+	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
@@ -1883,9 +1884,367 @@ func TestSubscriptionCapacityIgnoresUsageAndLegacyOutages(t *testing.T) {
 					t.Fatalf("legacy quota retry = %#v, want immediate retry with unchanged attempt", retry)
 				}
 			}
-			if outage := orch.registerBackendOutage(t.Context(), &state, &backendcapacity.Error{Scope: scope, Details: backendcapacity.Details{Type: backendcapacity.ErrorTypeUsageLimit, ResetAt: &reset}}, now, false); outage.Scope.BackendID != "" {
-				t.Fatalf("quota registered an outage: %#v", outage)
+			if !tt.tracker {
+				outage := orch.registerBackendOutage(t.Context(), &state, &backendcapacity.Error{Scope: scope, Details: backendcapacity.Details{Type: backendcapacity.ErrorTypeUsageLimit, Kind: "http_429", ResetAt: &reset}}, now, false)
+				if !outage.RunnerScoped || outage.Scope.BackendID != scope.BackendID || !outage.ResetAt.Equal(reset) {
+					t.Fatalf("observed usage limit outage = %#v, want runner-scoped outage reset at %s", outage, reset)
+				}
 			}
 		})
 	}
+}
+
+func TestSubscriptionObservedUsageLimitRecordsRunnerScopedOutage(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 18, 21, 0, 0, 0, time.UTC)
+	resetAt := now.Add(28*time.Hour + 27*time.Minute + 25*time.Second)
+
+	tests := []struct {
+		name              string
+		scope             backendcapacity.Scope
+		otherScope        backendcapacity.Scope
+		resetAt           *time.Time
+		withHub           bool
+		seedHubOutageKind string
+		viaRunResult      bool
+		viaValidator      bool
+		wantResumeAt      time.Time
+		wantNextProbe     time.Time
+	}{
+		{
+			name:          "observed 429 with reset pauses same runner account until reset without blocking other backends or runners",
+			scope:         backendcapacity.Scope{BackendID: "antigravity", BackendKind: workflowconfig.AgentBackendAntigravity, Provider: "antigravity", Account: "acct-a@example.com"},
+			otherScope:    backendcapacity.Scope{BackendID: "codex", BackendKind: workflowconfig.AgentBackendCodex, Provider: "openai", Account: "acct-a@example.com"},
+			resetAt:       &resetAt,
+			withHub:       true,
+			viaRunResult:  true,
+			wantResumeAt:  resetAt.Add(backendCapacityResetJitter),
+			wantNextProbe: resetAt.Add(backendCapacityResetJitter),
+		},
+		{
+			name:          "observed 429 without reset uses bounded cooldown",
+			scope:         backendcapacity.Scope{BackendID: "antigravity", BackendKind: workflowconfig.AgentBackendAntigravity, Provider: "antigravity", Account: "acct-a@example.com"},
+			otherScope:    backendcapacity.Scope{BackendID: "claude", BackendKind: workflowconfig.AgentBackendClaudeCode, Provider: "anthropic", Account: "acct-a@example.com"},
+			withHub:       true,
+			wantResumeAt:  now.Add(backendCapacityProbeDelay),
+			wantNextProbe: now.Add(backendCapacityProbeDelay),
+		},
+		{
+			name:          "validator observed 429 records runner-scoped outage",
+			scope:         backendcapacity.Scope{BackendID: "antigravity", BackendKind: workflowconfig.AgentBackendAntigravity, Provider: "antigravity", Account: "acct-a@example.com"},
+			otherScope:    backendcapacity.Scope{BackendID: "codex", BackendKind: workflowconfig.AgentBackendCodex, Provider: "openai", Account: "acct-a@example.com"},
+			resetAt:       &resetAt,
+			withHub:       true,
+			viaValidator:  true,
+			wantResumeAt:  resetAt.Add(backendCapacityResetJitter),
+			wantNextProbe: resetAt.Add(backendCapacityResetJitter),
+		},
+		{
+			name:              "runner-scoped 429 does not inherit probe metadata from existing org-wide hub outage",
+			scope:             backendcapacity.Scope{BackendID: "antigravity", BackendKind: workflowconfig.AgentBackendAntigravity, Provider: "antigravity", Account: "acct-a@example.com"},
+			otherScope:        backendcapacity.Scope{BackendID: "codex", BackendKind: workflowconfig.AgentBackendCodex, Provider: "openai", Account: "acct-a@example.com"},
+			resetAt:           &resetAt,
+			withHub:           true,
+			seedHubOutageKind: "http_503",
+			viaRunResult:      true,
+			wantResumeAt:      resetAt.Add(backendCapacityResetJitter),
+			wantNextProbe:     resetAt.Add(backendCapacityResetJitter),
+		},
+		{
+			name:              "runner-scoped 429 takes precedence over coexisting org-wide legacy subscription quota outage",
+			scope:             backendcapacity.Scope{BackendID: "antigravity", BackendKind: workflowconfig.AgentBackendAntigravity, Provider: "antigravity", Account: "acct-a@example.com"},
+			otherScope:        backendcapacity.Scope{BackendID: "codex", BackendKind: workflowconfig.AgentBackendCodex, Provider: "openai", Account: "acct-a@example.com"},
+			resetAt:           &resetAt,
+			withHub:           true,
+			seedHubOutageKind: "usage_limit",
+			viaRunResult:      true,
+			wantResumeAt:      resetAt.Add(backendCapacityResetJitter),
+			wantNextProbe:     resetAt.Add(backendCapacityResetJitter),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			current := now
+			clock := func() time.Time { return current }
+			cfg := normalizeConfig(Config{
+				BillingMode:         workflowconfig.BillingModeSubscription,
+				MaxConcurrentAgents: 4,
+				ActiveStates:        []string{"Todo", "In Progress"},
+			})
+
+			var hub *memoryHubProviderOutageScheduling
+			if tt.withHub {
+				hub = &memoryHubProviderOutageScheduling{now: clock}
+			}
+
+			controllerA := backendCapacityTestController{scope: tt.scope}
+			orchA := &Orchestrator{
+				cfg:                cfg,
+				capacityController: controllerA,
+				validatorCapacity:  controllerA,
+				now:                clock,
+			}
+			if hub != nil {
+				orchA.scheduling = hub
+			}
+			stateA := newState(cfg)
+			stateA.providerOutagesSynced = true
+			if tt.seedHubOutageKind != "" {
+				hubScope := tt.scope
+				hubScope.Account = ""
+				stateA.BackendOutages[hubScope.Key()] = BackendOutage{
+					Scope:         hubScope,
+					RunnerScoped:  false,
+					Kind:          tt.seedHubOutageKind,
+					DetectedAt:    current.Add(-time.Minute),
+					ResumeAt:      current.Add(5 * time.Minute),
+					NextProbeAt:   current.Add(5 * time.Minute),
+					ProbeIssueID:  "wi_hub_probe",
+					ProbeRunnerID: "runner_other",
+				}
+			}
+
+			capacityErr, _ := backendcapacity.As(backendcapacity.NewError(
+				tt.scope,
+				backendcapacity.Details{
+					Type:    backendcapacity.ErrorTypeUsageLimit,
+					Kind:    "individualquotareached",
+					Reason:  "provider usage limit reached",
+					ResetAt: tt.resetAt,
+				},
+				errors.New("RESOURCE_EXHAUSTED (code 429): Individual quota reached"),
+			))
+
+			switch {
+			case tt.viaRunResult:
+				issue := connector.Issue{ID: "wi_1", Identifier: "#2415", State: "In Progress"}
+				stateA.Running[issue.ID] = Running{
+					Issue:         issue,
+					Attempt:       1,
+					CapacityScope: tt.scope,
+				}
+				orchA.handleRunResult(t.Context(), &stateA, runpkg.Completion{
+					IssueID:     issue.ID,
+					CompletedAt: current,
+					Err:         capacityErr,
+				})
+			case tt.viaValidator:
+				orchA.handleValidatorCapacityEvent(&stateA, validatorCapacityEvent{
+					Scope:       tt.scope,
+					CapacityErr: capacityErr,
+					CompletedAt: current,
+				})
+			default:
+				orchA.registerBackendOutage(t.Context(), &stateA, capacityErr, current, false)
+			}
+
+			outage, ok := stateA.BackendOutages[tt.scope.Key()]
+			if !ok {
+				t.Fatalf("BackendOutages = %#v, want runner-scoped outage for %q", stateA.BackendOutages, tt.scope.Key())
+			}
+			if !outage.RunnerScoped {
+				t.Fatalf("outage.RunnerScoped = false, want true")
+			}
+			if outage.ProbeIssueID != "" || outage.ProbeRunnerID != "" {
+				t.Fatalf("outage inherited probe metadata = (issue=%q, runner=%q), want empty", outage.ProbeIssueID, outage.ProbeRunnerID)
+			}
+			if !outage.ResumeAt.Equal(tt.wantResumeAt) || !outage.NextProbeAt.Equal(tt.wantNextProbe) {
+				t.Fatalf("outage timings = (resume=%s, nextProbe=%s), want (%s, %s)", outage.ResumeAt, outage.NextProbeAt, tt.wantResumeAt, tt.wantNextProbe)
+			}
+
+			beforeReset := tt.wantResumeAt.Add(-time.Second)
+			if tt.seedHubOutageKind == "usage_limit" {
+				if _, _, paused := orchA.backendCapacityDispatch(&stateA, runpkg.RunRequest{Issue: connector.Issue{ID: "wi_before_sync"}}, beforeReset); !paused {
+					t.Fatalf("backendCapacityDispatch with coexisting hub legacy quota outage = paused:false, want true")
+				}
+				if _, _, paused := orchA.validatorCapacityDispatch(&stateA, connector.Issue{ID: "wi_before_sync"}, beforeReset); !paused {
+					t.Fatalf("validatorCapacityDispatch with coexisting hub legacy quota outage = paused:false, want true")
+				}
+			}
+
+			// Hub sync preserves the local runner-scoped outage and never writes it to the org-wide Hub table.
+			if hub != nil {
+				if len(hub.outages) != 0 {
+					t.Fatalf("hub org-wide outages = %#v, want empty (runner-scoped outage must not block other runners)", hub.outages)
+				}
+				orchA.refreshBackendCapacity(t.Context(), &stateA, current)
+				if _, stillPresent := stateA.BackendOutages[tt.scope.Key()]; !stillPresent {
+					t.Fatalf("refreshBackendCapacity pruned runner-scoped outage: %#v", stateA.BackendOutages)
+				}
+			}
+
+			// Same runner, same (backend, account): paused before ResumeAt.
+			if _, _, paused := orchA.backendCapacityDispatch(&stateA, runpkg.RunRequest{Issue: connector.Issue{ID: "wi_next"}}, beforeReset); !paused {
+				t.Fatalf("backendCapacityDispatch before reset = paused:false, want true")
+			}
+			if _, _, paused := orchA.validatorCapacityDispatch(&stateA, connector.Issue{ID: "wi_next"}, beforeReset); !paused {
+				t.Fatalf("validatorCapacityDispatch before reset = paused:false, want true")
+			}
+
+			// Same runner, different backend: NOT blocked.
+			otherBackendOrch := &Orchestrator{
+				cfg:                cfg,
+				scheduling:         orchA.scheduling,
+				capacityController: backendCapacityTestController{scope: tt.otherScope},
+				validatorCapacity:  backendCapacityTestController{scope: tt.otherScope},
+				now:                clock,
+			}
+			if _, _, paused := otherBackendOrch.backendCapacityDispatch(&stateA, runpkg.RunRequest{Issue: connector.Issue{ID: "wi_other_backend"}}, beforeReset); paused {
+				t.Fatalf("other backend was paused by unrelated runner-scoped outage")
+			}
+
+			// Different runner sharing the same Hub: NOT blocked.
+			if hub != nil {
+				runnerBScope := tt.scope
+				runnerBScope.Account = "acct-b@example.com"
+				orchB := &Orchestrator{
+					cfg:                cfg,
+					scheduling:         hub,
+					capacityController: backendCapacityTestController{scope: runnerBScope},
+					validatorCapacity:  backendCapacityTestController{scope: runnerBScope},
+					now:                clock,
+				}
+				stateB := newState(cfg)
+				orchB.refreshBackendCapacity(t.Context(), &stateB, current)
+				if _, _, paused := orchB.backendCapacityDispatch(&stateB, runpkg.RunRequest{Issue: connector.Issue{ID: "wi_runner_b"}}, beforeReset); paused {
+					t.Fatalf("healthy runner B was paused by runner A's runner-scoped outage")
+				}
+			}
+
+			// Same runner at ResumeAt: canary probe is eligible and recovery clears the outage.
+			current = tt.wantResumeAt
+			_, probeKey, paused := orchA.backendCapacityDispatch(&stateA, runpkg.RunRequest{Issue: connector.Issue{ID: "wi_probe"}}, current)
+			if paused || probeKey == "" {
+				t.Fatalf("backendCapacityDispatch at reset = (probeKey=%q, paused=%t), want eligible canary", probeKey, paused)
+			}
+			if _, ok := orchA.markBackendCapacityProbeWithLease(t.Context(), &stateA, probeKey, "wi_probe", "", 0, current); !ok {
+				t.Fatal("markBackendCapacityProbeWithLease() = false, want true")
+			}
+			orchA.recoverBackendCapacity(t.Context(), &stateA, Running{
+				Issue:              connector.Issue{ID: "wi_probe"},
+				CapacityScope:      tt.scope,
+				CapacityProbe:      true,
+				CapacityProbeScope: tt.scope,
+			}, current.Add(time.Second))
+			if len(stateA.BackendOutages) != 0 {
+				t.Fatalf("BackendOutages after canary recovery = %#v, want empty", stateA.BackendOutages)
+			}
+		})
+	}
+}
+
+func TestSubscriptionRunnerScopedOutageClearsOnAccountSwitch(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 18, 21, 0, 0, 0, time.UTC)
+	resetAt := now.Add(28 * time.Hour)
+	acctA := backendcapacity.Scope{BackendID: "antigravity", BackendKind: workflowconfig.AgentBackendAntigravity, Provider: "antigravity", Account: "acct-a@example.com"}
+	acctB := backendcapacity.Scope{BackendID: "antigravity", BackendKind: workflowconfig.AgentBackendAntigravity, Provider: "antigravity", Account: "acct-b@example.com"}
+	acctUnknown := backendcapacity.Scope{BackendID: "antigravity", BackendKind: workflowconfig.AgentBackendAntigravity, Provider: "antigravity"}
+
+	cfg := normalizeConfig(Config{
+		BillingMode:         workflowconfig.BillingModeSubscription,
+		MaxConcurrentAgents: 4,
+		ActiveStates:        []string{"Todo", "In Progress"},
+	})
+	hub := &memoryHubProviderOutageScheduling{now: func() time.Time { return now }}
+
+	activeScope := acctA
+	controller := &mutableScopeCapacityController{scope: &activeScope}
+	orch := &Orchestrator{
+		cfg:                cfg,
+		scheduling:         hub,
+		capacityController: controller,
+		validatorCapacity:  controller,
+		now:                func() time.Time { return now },
+	}
+	state := newState(cfg)
+	state.providerOutagesSynced = true
+
+	capacityErr, _ := backendcapacity.As(backendcapacity.NewError(
+		acctA,
+		backendcapacity.Details{
+			Type:    backendcapacity.ErrorTypeUsageLimit,
+			Kind:    "individualquotareached",
+			Reason:  "provider usage limit reached",
+			ResetAt: &resetAt,
+		},
+		errors.New("RESOURCE_EXHAUSTED (code 429)"),
+	))
+	outage := orch.registerBackendOutage(t.Context(), &state, capacityErr, now, false)
+	if !outage.RunnerScoped {
+		t.Fatalf("registered outage = %#v, want RunnerScoped=true", outage)
+	}
+	state.Retry["wi_wait"] = Retry{
+		Issue:         connector.Issue{ID: "wi_wait", State: "Todo"},
+		Attempt:       1,
+		DueAt:         outage.ResumeAt,
+		CapacityScope: acctA,
+	}
+
+	// Still paused on acct-a.
+	if _, _, paused := orch.backendCapacityDispatch(&state, runpkg.RunRequest{Issue: connector.Issue{ID: "wi_1"}}, now.Add(time.Minute)); !paused {
+		t.Fatal("expected dispatch to be paused on exhausted acct-a")
+	}
+
+	// Temporary unknown account observation does not prematurely clear the outage.
+	activeScope = acctUnknown
+	if _, _, paused := orch.backendCapacityDispatch(&state, runpkg.RunRequest{Issue: connector.Issue{ID: "wi_1"}}, now.Add(2*time.Minute)); !paused {
+		t.Fatal("expected dispatch to stay paused when account identity is temporarily unknown")
+	}
+	if _, ok := state.BackendOutages[acctA.Key()]; !ok {
+		t.Fatal("expected outage to remain when account identity is temporarily unknown")
+	}
+
+	// Switching observed account identity to acct-b clears the outage and re-enables claims immediately.
+	switchAt := now.Add(3 * time.Minute)
+	activeScope = acctB
+	if _, _, paused := orch.backendCapacityDispatch(&state, runpkg.RunRequest{Issue: connector.Issue{ID: "wi_1"}}, switchAt); paused {
+		t.Fatal("expected dispatch to resume immediately after switching to acct-b")
+	}
+	if len(state.BackendOutages) != 0 {
+		t.Fatalf("BackendOutages after account switch = %#v, want empty", state.BackendOutages)
+	}
+	if retry := state.Retry["wi_wait"]; !retry.DueAt.Equal(switchAt) {
+		t.Fatalf("queued retry DueAt = %s, want released at %s", retry.DueAt, switchAt)
+	}
+	if !stateEventExists(state, "backend_capacity_account_changed") {
+		t.Fatalf("events = %#v, want backend_capacity_account_changed", state.RecentEvents)
+	}
+
+	// Explicit credential change also clears a runner-scoped outage immediately even without account label.
+	orch.registerBackendOutage(t.Context(), &state, &backendcapacity.Error{
+		Scope:   acctUnknown,
+		Details: backendcapacity.Details{Type: backendcapacity.ErrorTypeUsageLimit, Kind: "http_429", ResetAt: &resetAt},
+	}, switchAt, false)
+	if len(state.BackendOutages) != 1 {
+		t.Fatalf("BackendOutages = %#v, want 1", state.BackendOutages)
+	}
+	cleared, err := orch.scheduleBackendCredentialProbe(t.Context(), &state, acctUnknown, switchAt.Add(time.Minute))
+	if err != nil || !cleared {
+		t.Fatalf("scheduleBackendCredentialProbe() = (%t, %v), want (true, nil)", cleared, err)
+	}
+	if len(state.BackendOutages) != 0 {
+		t.Fatalf("BackendOutages after credential change = %#v, want empty", state.BackendOutages)
+	}
+}
+
+type mutableScopeCapacityController struct {
+	scope *backendcapacity.Scope
+}
+
+func (c *mutableScopeCapacityController) CapacityScope(runpkg.RunRequest) (backendcapacity.Scope, bool) {
+	return c.scope.Normalize(), true
+}
+
+func (c *mutableScopeCapacityController) ClassifyCapacityError(runpkg.RunRequest, error, *telemetry.RateLimits, time.Time) (*backendcapacity.Error, bool) {
+	return nil, false
+}
+
+func (c *mutableScopeCapacityController) ValidatorCapacityScope(runpkg.ValidatorRequest) (backendcapacity.Scope, bool) {
+	return c.scope.Normalize(), true
 }

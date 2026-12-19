@@ -201,6 +201,9 @@ func (s *session) recordAttemptEvent(ctx context.Context, event leasestore.Attem
 		}
 		params.WorkerPid, params.WorkerPgid, params.WorkerStartedAt, params.WorkerStartKey = attemptworkersql.Columns(event.Worker)
 		newAttemptIdentityColumns(event.Identity).advance(&params)
+		if err := s.queries.QueueDisplacedAttemptObjects(ctx, pgquery.QueueDisplacedAttemptObjectsParams{OrganizationID: s.organization, ID: event.ID, NextSequence: event.Sequence, PayloadObjectKey: event.PayloadObjectKey, CheckpointObjectKey: event.CheckpointObjectKey, ArtifactsObjectKey: event.ArtifactsObjectKey, Now: now}); err != nil {
+			return leasestore.Attempt{}, false, mapError(ctx, err)
+		}
 		row, err = s.queries.AdvanceLeaseAttempt(ctx, params)
 	}
 	if errors.Is(err, pgx.ErrNoRows) {

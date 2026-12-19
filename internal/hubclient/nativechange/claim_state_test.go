@@ -3594,6 +3594,7 @@ func (w *phasePublishingWorkspace) RecoveryState(ctx context.Context, _ workspac
 	return workspace.RecoveryState{
 		HeadSHA:              w.headSHA,
 		WorkspaceFingerprint: w.treeSHA,
+		DiffStat:             workspace.DiffStat{TreeSHA: w.treeSHA},
 	}, nil
 }
 
@@ -4177,8 +4178,8 @@ func TestNativeExecutionStaleEvictedAndUnretiredRelease(t *testing.T) {
 			data:      e1.data,
 		}
 
-		if err := stale.ReleaseStaleClaim(t.Context(), "orchestrator_release"); err != nil {
-			t.Fatalf("ReleaseStaleClaim() error = %v", err)
+		if err := stale.FinishPrepared(t.Context(), "orchestrator_release"); err != nil {
+			t.Fatalf("FinishPrepared() error = %v", err)
 		}
 
 		claimWith(t, evictedScheduler, h, issue.ID)
@@ -4187,8 +4188,8 @@ func TestNativeExecutionStaleEvictedAndUnretiredRelease(t *testing.T) {
 			t.Fatalf("subsequent claim did not acquire fresh execution: e2=%v", e2)
 		}
 
-		if err := stale.ReleaseStaleClaim(t.Context(), "orchestrator_release"); err != nil {
-			t.Fatalf("replayed stale ReleaseStaleClaim() error = %v", err)
+		if err := stale.FinishPrepared(t.Context(), "orchestrator_release"); err != nil {
+			t.Fatalf("replayed stale FinishPrepared() error = %v", err)
 		}
 		if got := evictedScheduler.ActiveRunExecution(issue.ID); got != e2 {
 			t.Fatalf("stale release disturbed successor execution: got=%v want=%v", got, e2)
@@ -4212,21 +4213,13 @@ func TestNativeExecutionStaleEvictedAndUnretiredRelease(t *testing.T) {
 		e1.workerLaunchMu.Unlock()
 		e1.Cancel(runner.ErrProviderSessionUnretired)
 
-		retired, err := e1.RetireProvider(t.Context())
-		if err != nil || retired {
-			t.Fatalf("RetireProvider() while live = (%t, %v), want (false, nil)", retired, err)
-		}
-		if err := e1.ReleaseStaleClaim(t.Context(), "orchestrator_release"); !errors.Is(err, runner.ErrProviderSessionUnretired) {
-			t.Fatalf("ReleaseStaleClaim() while unretired = %v, want ErrProviderSessionUnretired", err)
+		if err := e1.FinishPrepared(t.Context(), "orchestrator_release"); !errors.Is(err, runner.ErrProviderSessionUnretired) {
+			t.Fatalf("FinishPrepared() while unretired = %v, want ErrProviderSessionUnretired", err)
 		}
 
 		alive = false
-		retired, err = e1.RetireProvider(t.Context())
-		if err != nil || !retired {
-			t.Fatalf("RetireProvider() after exit = (%t, %v), want (true, nil)", retired, err)
-		}
-		if err := e1.ReleaseStaleClaim(t.Context(), "orchestrator_release"); err != nil {
-			t.Fatalf("ReleaseStaleClaim() after retirement = %v", err)
+		if err := e1.FinishPrepared(t.Context(), "orchestrator_release"); err != nil {
+			t.Fatalf("FinishPrepared() after retirement = %v", err)
 		}
 
 		nextScheduler := newReplacement(t, h)
@@ -4236,7 +4229,78 @@ func TestNativeExecutionStaleEvictedAndUnretiredRelease(t *testing.T) {
 		}
 	})
 
-	t.Run("RetireProvider fails closed and preserves unretiredProvider flag", func(t *testing.T) {
+	t.Run("retained failed closer retries on FinishPrepared while live then releases on verified exit", func(t *testing.T) {
+		origObserve := observeAttemptWorkers
+		t.Cleanup(func() { observeAttemptWorkers = origObserve })
+		alive := true
+		observeAttemptWorkers = func(_ []procgroup.Identity) ([]procgroup.Observation, error) {
+			return []procgroup.Observation{{Alive: alive, GroupObserved: true}}, nil
+		}
+
+		h := newNativeChangeHub(t)
+		issue := h.createInProgress(t, "Retained closer retry lease release")
+		h.claim(t, issue.ID)
+		e1 := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+		e1.workerLaunchMu.Lock()
+		e1.worker = &tracker.NativeAttemptWorker{PID: 54323, PGID: 54323, StartedAt: time.Now().UTC()}
+		e1.workerLaunchMu.Unlock()
+
+		var closeCalls atomic.Int32
+		if err := e1.KeepWorker(func(context.Context) error {
+			if closeCalls.Add(1) == 1 {
+				return errors.New("transient worker close failure")
+			}
+			return nil
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+		e1.Cancel(runner.ErrProviderSessionUnretired)
+
+		if err := e1.CloseWorkers(t.Context()); err == nil {
+			t.Fatal("initial CloseWorkers() = nil, want transient close failure")
+		}
+		if got := closeCalls.Load(); got != 1 {
+			t.Fatalf("close calls after initial failure = %d, want 1", got)
+		}
+
+		if err := e1.FinishPrepared(t.Context(), "orchestrator_release"); !errors.Is(err, runner.ErrProviderSessionUnretired) {
+			t.Fatalf("FinishPrepared() while live after closer retry = %v, want ErrProviderSessionUnretired", err)
+		}
+		if got := closeCalls.Load(); got != 2 {
+			t.Fatalf("close calls after FinishPrepared retry = %d, want 2", got)
+		}
+		e1.cancelMu.Lock()
+		stillUnretired := e1.unretiredProvider
+		e1.cancelMu.Unlock()
+		if !stillUnretired {
+			t.Fatal("FinishPrepared() cleared unretiredProvider while worker was still live")
+		}
+		if candidates, err := newReplacement(t, h).FetchCandidateIssues(t.Context(), orchestrator.SchedulingRequest{
+			Policy:         h.descriptor,
+			ProjectID:      "local",
+			WorkflowStates: []string{"Todo", "In Progress"},
+		}); err != nil {
+			t.Fatalf("FetchCandidateIssues() while live error = %v", err)
+		} else if len(candidates) != 0 {
+			t.Fatalf("lease was released while worker was still live: candidates = %#v", candidates)
+		}
+
+		alive = false
+		if err := e1.FinishPrepared(t.Context(), "orchestrator_release"); err != nil {
+			t.Fatalf("FinishPrepared() after verified exit = %v", err)
+		}
+		if got := closeCalls.Load(); got != 2 {
+			t.Fatalf("close calls after verified exit = %d, want 2", got)
+		}
+
+		nextScheduler := newReplacement(t, h)
+		claimWith(t, nextScheduler, h, issue.ID)
+		if got := nextScheduler.RunExecution(issue.ID); got == nil || got == e1 {
+			t.Fatalf("subsequent claim after verified exit did not acquire fresh execution: %v", got)
+		}
+	})
+
+	t.Run("FinishPrepared fails closed and preserves unretiredProvider flag", func(t *testing.T) {
 		for _, tc := range []struct {
 			name        string
 			withWorker  bool
@@ -4275,21 +4339,32 @@ func TestNativeExecutionStaleEvictedAndUnretiredRelease(t *testing.T) {
 				if tc.withWorker {
 					e.worker = &tracker.NativeAttemptWorker{PID: 54322, PGID: 54322, StartedAt: time.Now().UTC()}
 				}
+				var closeCalls atomic.Int32
 				if tc.withCloser {
-					if err := e.KeepWorker(func(context.Context) error { return nil }, nil); err != nil {
+					if err := e.KeepWorker(func(context.Context) error {
+						if closeCalls.Add(1) == 1 {
+							return errors.New("initial close failed")
+						}
+						return nil
+					}, nil); err != nil {
 						t.Fatal(err)
+					}
+					if err := e.CloseWorkers(t.Context()); err == nil {
+						t.Fatal("initial CloseWorkers() = nil, want error")
 					}
 				}
 
-				retired, err := e.RetireProvider(t.Context())
-				if err != nil || retired {
-					t.Fatalf("RetireProvider() = (%t, %v), want (false, nil)", retired, err)
+				if err := e.FinishPrepared(t.Context(), "orchestrator_release"); !errors.Is(err, runner.ErrProviderSessionUnretired) {
+					t.Fatalf("FinishPrepared() = %v, want ErrProviderSessionUnretired", err)
+				}
+				if tc.withCloser && closeCalls.Load() != 2 {
+					t.Fatalf("FinishPrepared() closeCalls = %d, want 2", closeCalls.Load())
 				}
 				e.cancelMu.Lock()
 				stillUnretired := e.unretiredProvider
 				e.cancelMu.Unlock()
 				if !stillUnretired {
-					t.Fatal("RetireProvider() cleared unretiredProvider before retirement was verified")
+					t.Fatal("FinishPrepared() cleared unretiredProvider before retirement was verified")
 				}
 			})
 		}

@@ -103,7 +103,7 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 	baseModel := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, RoleReview, selection))
 	agentSel := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: agentselect.SelectionRequest{Issue: req.Issue}, Process: processReq, BaseModel: baseModel, Role: RoleReview, Config: workflow.Config, BackendConfig: backendCfg, Backend: backend})
 	if agentSel.Err != nil {
-		classified := classifyAgentCapacityError(backend, selection, backendCfg, agentidentity.Identity{}, agentSel.Err, nil, r.now())
+		classified := r.classifyCapacityError(backend, selection, backendCfg, agentidentity.Identity{}, agentSel.Err, nil, r.now())
 		if isClassifiedStartupFailure(classified) {
 			return AgentToolResult{}, classified
 		}
@@ -155,7 +155,7 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 		MaxDuration:     reviewTimeout,
 	}, req.Execution, backendCfg.Kind, requestReviewMaxDiffBytes, nil)
 	if err != nil {
-		classified := classifyAgentCapacityError(backend, selection, backendCfg, agentidentity.Identity{}, err, nil, r.now())
+		classified := r.classifyCapacityError(backend, selection, backendCfg, agentidentity.Identity{}, err, nil, r.now())
 		if isClassifiedStartupFailure(classified) {
 			return AgentToolResult{}, classified
 		}

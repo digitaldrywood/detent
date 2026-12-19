@@ -20,6 +20,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/dispatchctl"
 	"github.com/digitaldrywood/detent/internal/runner/internal/runobserve"
+	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
 	"github.com/digitaldrywood/detent/internal/runner/prompt"
 	"github.com/digitaldrywood/detent/internal/runner/runprogress"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
@@ -57,7 +58,6 @@ const (
 	RunModePlan      = runworkspace.RunModePlan
 	RunModeMerge     = runworkspace.RunModeMerge
 	RunModeRoutine   = runworkspace.RunModeRoutine
-	RunModeTriage    = runworkspace.RunModeTriage
 
 	RunOutputMergeFastPathClean       = "merge_fast_path_clean"
 	RunOutputMergeFastPathCheckedHead = "merge_fast_path_checked_head"
@@ -559,7 +559,6 @@ type RunRequest struct {
 	DeferExecutionFinish     bool
 	NativeReviewContinuation *NativeReviewContinuation
 	NativeLandingRework      *tracker.NativeChangeReference
-	TriageContext            string
 
 	// ProviderReports supplies the scheduling snapshot; dispatch never starts an agent.
 	ProviderReports           []providercapacity.Report
@@ -605,6 +604,8 @@ type RunRequest struct {
 	sessionPriorTokens        TokenTotals
 	targetRefObserver         func(context.Context) *DeliverableTargetRefEvidence
 	resumedThreadBaseline     *AgentTokenCounts
+	refreshedRecovery         *tracker.NativeRecovery
+	phaseEvaluation           *phaserecovery.PhaseEvaluation
 	retainCheckpoint          bool
 	finalizeNativeWork        bool
 	reviewOnly                bool
@@ -613,6 +614,8 @@ type RunRequest struct {
 	attemptDiffBase           string
 	validationEvidenceSource  AttemptDiffSource
 	reviewSource              func(context.Context, *RunResult, *retainedReviewWorkspace) (string, error)
+	restoredReviewInstruction string
+	restoredReviewHandoff     *freshSessionHandoff
 	retainedReview            *retainedReviewWorkspace
 	phaseReceipts             bool
 	phaseContinuation         *tracker.NativePhaseContinuation
@@ -623,6 +626,7 @@ type RunRequest struct {
 type NativeReviewContinuation struct {
 	Source       tracker.NativeChangeReference
 	FinalMessage string
+	ReviewOnly   bool
 }
 
 type ForgeRetry struct {
@@ -714,18 +718,19 @@ type ValidatorRequest struct {
 }
 
 type SecurityAuditRequest struct {
-	landing         bool
-	usageExecution  Execution
-	workAttemptID   int64
-	generation      uint64
-	complete        func(context.Context, SecurityAuditExecution) error
-	evidence        ValidationEvidenceExecution
-	OnUsageUpdate   UsageUpdateHandler
-	Issue           connector.Issue
-	Snapshot        securityaudit.Snapshot
-	WorkspacePath   string
-	StartedAt       time.Time
-	SelectorContext selector.Context
+	landing                  bool
+	usageExecution           Execution
+	workAttemptID            int64
+	generation               uint64
+	complete                 func(context.Context, SecurityAuditExecution) error
+	retainWorkspaceOnSuccess func(string)
+	evidence                 ValidationEvidenceExecution
+	OnUsageUpdate            UsageUpdateHandler
+	Issue                    connector.Issue
+	Snapshot                 securityaudit.Snapshot
+	WorkspacePath            string
+	StartedAt                time.Time
+	SelectorContext          selector.Context
 }
 
 type SecurityAuditExecution struct {
@@ -789,6 +794,7 @@ type RunResult struct {
 	// version: landed it, or refused with a reason a person acts on. It is
 	// nil for every other run.
 	NativeLanding              *NativeLanding
+	PendingUsage               []tracker.NativeUsage
 	budgetProjection           *dispatchBudgetProjection
 	terminalFailure            *tracker.NativeTerminalFailure
 	reusedDispositionAttemptID string

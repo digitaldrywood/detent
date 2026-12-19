@@ -127,6 +127,7 @@ func (s *Service) attachmentMCPResponse(c echo.Context, requestBody []byte, resp
 		payload = []byte(`{"code":"attachment_unavailable","message":"Attachment result exceeds the supported MCP size limit"}`)
 		buffer.status = http.StatusRequestEntityTooLarge
 	}
+	payload = operatortool.CarryStorageWarning(json.RawMessage(result.Content[0].Text), payload, operatortool.MaxResultBytes)
 	replacement := mcp.NewToolCallResult(c.Request().Header.Get("Mcp-Protocol-Version"), payload, buffer.status != http.StatusCreated && buffer.status != http.StatusOK)
 	replacement.Meta = result.Meta
 	frame["result"], err = json.Marshal(replacement)

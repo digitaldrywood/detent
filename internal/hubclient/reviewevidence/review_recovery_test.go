@@ -49,6 +49,7 @@ func (s *legacyReviewSessions) ReconcileSessionFinalization(ctx context.Context,
 func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 	scenariotest.RepositoryRootOnce.Do(func() { scenariotest.NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
 	t.Parallel()
+	slots := make(chan struct{}, 4)
 	for _, test := range []struct {
 		name, stage, verdict                 string
 		refusal                              string
@@ -83,6 +84,8 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
+			slots <- struct{}{}
+			t.Cleanup(func() { <-slots })
 			clock, advanceToReplacement := scenariohooks.ReviewRecoveryClock(test.stopped)
 			h := scenariotest.NewNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{
 				{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress"}},
@@ -481,7 +484,7 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cfg := orchestrator.Config{Project: scheduler.ProjectCandidate{ID: "local"}, Policy: h.Descriptor, PollInterval: 20 * time.Millisecond, OverloadRetryDelay: 250 * time.Millisecond, MaxRetryBackoff: 500 * time.Millisecond, MaxConcurrentAgents: 1, ActiveStates: []string{"Todo", "In Progress"}, ObservedStates: []string{"Blocked", "In Review", "Merging", "Rework"}, TerminalStates: []string{"Done"}, AutoPromote: orchestrator.AutoPromoteConfig{HumanReview: new(false)}}
+			cfg := orchestrator.Config{Project: scheduler.ProjectCandidate{ID: "local"}, Policy: h.Descriptor, PollInterval: 50 * time.Millisecond, OverloadRetryDelay: 250 * time.Millisecond, MaxRetryBackoff: 500 * time.Millisecond, MaxConcurrentAgents: 1, ActiveStates: []string{"Todo", "In Progress"}, ObservedStates: []string{"Blocked", "In Review", "Merging", "Rework"}, TerminalStates: []string{"Done"}, AutoPromote: orchestrator.AutoPromoteConfig{HumanReview: new(false)}}
 			if test.hostHandoff || test.refusal == "source" {
 				cfg.ActiveStates = append(cfg.ActiveStates, "Rework")
 			}
@@ -530,7 +533,7 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 			}
 			deadline, stop := context.WithCancel(testenv.WaitContext(t, t.Context()))
 			defer stop()
-			ticker := time.NewTicker(20 * time.Millisecond)
+			ticker := time.NewTicker(50 * time.Millisecond)
 			defer ticker.Stop()
 			if handoff, ok := dependencies.Runner.(*scenariohooks.ReviewDispatch); ok {
 				if waitHeartbeat != nil {
@@ -771,10 +774,17 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if detail.Summary.Status == "reviewed" || len(detail.Reviews) != 2 || provider.WritableCalls != 1 {
+					if detail.Summary.Status == "reviewed" || provider.WritableCalls != 1 {
 						t.Fatalf("malformed acceptance approved: %+v", detail)
 					}
-					return
+					for _, review := range detail.Reviews {
+						if review.Validator != nil {
+							t.Fatalf("malformed acceptance recorded validator review: %+v", detail)
+						}
+					}
+					if len(detail.Reviews) == 2 {
+						return
+					}
 				}
 				if current.State == "Merging" {
 					detail, err := h.Admin.CurrentChange(deadline, current.WorkItemID)

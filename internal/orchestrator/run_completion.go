@@ -112,7 +112,7 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 						active, hasExec := o.activeSchedulingExecution(event.IssueID)
 						if !hasExec || active == nil || active == event.Request.Execution {
 							if runpkg.UnretiredProviderSession(event.Err) {
-								o.retainPendingExecutionClaimRelease(state, event.Request.Issue, event.IssueID, "orchestrator_release", event.Request.Execution, true)
+								o.retainPendingClaimRelease(state, event.Request.Issue, event.IssueID, "orchestrator_release", event.Request.Execution)
 							} else {
 								releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), heartbeatOperationTimeout)
 								defer cancel()
@@ -187,7 +187,7 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 	if nativeCompletion && !operatorStopping && runpkg.UnretiredProviderSession(event.Err) {
 		o.rejectUnavailableCompletion(ctx, state, event, running, event.Err, false)
 		if event.Request.Execution != nil {
-			o.retainPendingExecutionClaimRelease(state, running.Issue, event.IssueID, "orchestrator_release", event.Request.Execution, true)
+			o.retainPendingClaimRelease(state, running.Issue, event.IssueID, "orchestrator_release", event.Request.Execution)
 		}
 		return
 	}
@@ -270,12 +270,25 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 	running.ForgeWriteCompleted = event.Result.ForgeWriteCompleted
 	state.Running[event.IssueID] = running
 	o.publishRuntimeState(state)
+	if len(event.Result.PendingUsage) > 0 && (!errors.Is(event.Err, runpkg.ErrUsageReconciliationPending) || runpkg.IsRetryableUsageError(event.Err)) {
+		execution := o.nativeCompletionExecution(event)
+		if err := runpkg.ReconcilePendingUsage(ctx, execution, &event.Result); err != nil {
+			if runpkg.IsRetryableUsageError(err) {
+				event.Err = runpkg.WithoutPendingUsageError(event.Err)
+				o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
+				return
+			}
+			event.Err = errors.Join(runpkg.WithoutPendingUsageError(event.Err), err)
+		} else {
+			event.Err = runpkg.WithoutPendingUsageError(event.Err)
+		}
+	}
 	event.Err = classifyWorkspaceForgeReadFailure(event.Err, o.cfg.ForgeHost)
 	event.Err = o.classifyWorkerGitHubCredentialUnavailable(event.Err, running)
 	if o.handleWorkspaceResourceExhaustion(ctx, state, event, running) {
 		return
 	}
-	if running.CompletionLane != "" && running.Mode != runpkg.RunModeTriage {
+	if running.CompletionLane != "" {
 		if event.Err == nil && o.completeNativeLandingRun(ctx, state, event, running) {
 			return
 		}
@@ -350,16 +363,12 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		return
 	}
 	if capacityErr, ok := backendcapacity.As(event.Err); ok && !failureUsesIssueRetry(event.Err) {
-		if o.cfg.subscriptionBilling() && capacityErr.Details.Type == backendcapacity.ErrorTypeUsageLimit {
-			o.releaseBackendCapacityProbe(ctx, state, running)
-			running.CapacityProbe = false
-		} else if capacityErr.Details.Type == backendcapacity.ErrorTypeTransientOverload {
+		if capacityErr.Details.Type == backendcapacity.ErrorTypeTransientOverload {
 			o.handleTransientOverload(ctx, state, event, running, capacityErr)
 			return
-		} else {
-			o.handleBackendCapacityError(ctx, state, event, running, capacityErr)
-			return
 		}
+		o.handleBackendCapacityError(ctx, state, event, running, capacityErr)
+		return
 	}
 	if o.handleGitHubRESTCapacityCompletion(ctx, state, event, running) {
 		return
@@ -370,7 +379,7 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		o.deferBackendCapacityProbe(ctx, state, running, event.CompletedAt, event.Err)
 	}
 
-	if running.Mode != runpkg.RunModeTriage && workspaceIssueTerminal(running.Issue, o.cfg.TerminalStates) {
+	if workspaceIssueTerminal(running.Issue, o.cfg.TerminalStates) {
 		if mergeControl && o.completeLatestTerminalMergeWorkerResult(ctx, state, event, running) {
 			return
 		}
@@ -394,11 +403,7 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		}
 		return
 	}
-	if (!nativeCompletion || running.Mode == runpkg.RunModeTriage) && o.handlePreTurnFailure(ctx, state, event, running) {
-		return
-	}
-	if running.Mode == runpkg.RunModeTriage {
-		o.finishAttemptTriage(ctx, state, event, running)
+	if !nativeCompletion && o.handlePreTurnFailure(ctx, state, event, running) {
 		return
 	}
 	if !nativeCompletion && o.completeRecordedInstanceBlockers(ctx, state, event, running) {
@@ -468,6 +473,7 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		o.completeDurableWorkAttemptWithMetadata(ctx, state, running, event.CompletedAt, terminalState, errorClass, errorMessage, phase, statusMessage, mergeWorkAttemptMetadata(
 			progressMetadata,
 			deliverableCommandEvidenceMetadata(event.Result),
+			pendingUsageEvidenceMetadata(event.Result),
 		))
 		attempt := event.RetryAttempt
 		if interrupted {
@@ -718,6 +724,13 @@ func deliverableCommandEvidenceMetadata(result runpkg.RunResult) map[string]any 
 		return nil
 	}
 	return map[string]any{"deliverable_commands": result.DeliverableCommands}
+}
+
+func pendingUsageEvidenceMetadata(result runpkg.RunResult) map[string]any {
+	if len(result.PendingUsage) == 0 {
+		return nil
+	}
+	return map[string]any{"pending_usage": result.PendingUsage}
 }
 
 func (o *Orchestrator) completeRedundantGateWaitRun(

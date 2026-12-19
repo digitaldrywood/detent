@@ -68,7 +68,7 @@ func ValidExecutionName(value string) bool {
 		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
 			return false
 		}
-		return !strings.ContainsRune("-_.:/", r)
+		return !strings.ContainsRune("-_.:/[]@", r)
 	}) < 0
 }
 
@@ -189,13 +189,13 @@ func ValidateNativeExecution(nativeRejection func(error, string, string) error, 
 		len(p.BaseRef) > 255 || len(p.Branch) > 255 || strings.ContainsAny(p.BaseRef+p.Branch, " \t\r\n~^:?*[\\") || strings.Contains(p.BaseRef+p.Branch, "..")) {
 		return nativeRejection(hubapi.NativeInvalid("PR publication requires its exact confirmed checkpoint and bounded delivery identity"), "execution_validation", "data.handoff.publication")
 	}
-	if c.HeadSHA != "" && !hubapi.ValidCommitID(c.HeadSHA) || c.ExpectedHeadSHA != "" && !hubapi.ValidCommitID(c.ExpectedHeadSHA) || c.WorkspaceDigest != "" && !hubapi.ValidCommitID(c.WorkspaceDigest) {
+	if c.HeadSHA != "" && !hubapi.ValidCommitID(c.HeadSHA) || c.ExpectedHeadSHA != "" && !hubapi.ValidCommitID(c.ExpectedHeadSHA) || c.WorkspaceDigest != "" && !hubapi.ValidCommitID(c.WorkspaceDigest) || c.TreeSHA != "" && !hubapi.ValidCommitID(c.TreeSHA) {
 		return nativeRejection(hubapi.NativePublicInvalid("Checkpoint heads must be commit IDs"), "execution_validation", "data.handoff")
 	}
 	if c.ExternalEffect == "none" && (c.EffectState != "none" || c.EffectID != "") || c.ExternalEffect != "none" && (c.EffectState == "none" || !hubapi.ValidID(c.EffectID, "effect")) {
 		return nativeRejection(hubapi.NativePublicInvalid("External effects require a typed reconciliation identity and state"), "execution_validation", "data.handoff")
 	}
-	if (c.Storage == "git_ref") != (c.Ref != "" || c.CommitSHA != "" || c.TreeSHA != "" || c.BaseSHA != "") || c.Storage == "git_ref" &&
+	if (c.Storage == "git_ref") != (c.Ref != "" || c.CommitSHA != "" || c.BaseSHA != "") || c.Storage == "git_ref" &&
 		(!ValidCheckpointRef(c.Ref) || !hubapi.ValidCommitID(c.CommitSHA) || !hubapi.ValidCommitID(c.TreeSHA) || c.BaseSHA != "" && !hubapi.ValidCommitID(c.BaseSHA)) {
 		return nativeRejection(hubapi.NativePublicInvalid("Git checkpoints require a Detent checkpoint ref and commit, tree and base IDs"), "execution_validation", "data.handoff")
 	}

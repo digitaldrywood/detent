@@ -870,35 +870,6 @@ func TestOperatorNativeWorkReads(t *testing.T) {
 		{"landed pending CI", func(r *tracker.NativeRuntimeObservation) {
 			r.Landing = &tracker.NativeLandingReceipt{ChangeID: "change_" + strings.Repeat("a", 32), VersionID: "version_" + strings.Repeat("b", 32), HeadSHA: strings.Repeat("c", 40), Landed: true, MergeSHA: strings.Repeat("d", 40), BaseRef: "develop", Method: "squash", CI: &tracker.NativeLandingCIReceipt{HeadSHA: strings.Repeat("c", 40), PullRequest: 7, State: "pending"}, ObservedAt: at}
 		}, http.StatusUnprocessableEntity},
-		{"private credential", func(r *tracker.NativeRuntimeObservation) {
-			r.REST = &tracker.NativeRESTEvidence{Windows: []tracker.NativeRESTWindow{{CredentialIdentity: "secret-token", EndpointFamily: "other"}}}
-		}, http.StatusUnprocessableEntity},
-		{"private timing query", func(r *tracker.NativeRuntimeObservation) {
-			scope := *r.GitHub
-			scope.Timings = slices.Clone(scope.Timings)
-			scope.Timings[0].QueryPurpose = "query private token"
-			r.GitHub = &scope
-		}, http.StatusUnprocessableEntity},
-		{"empty GraphQL purpose", func(r *tracker.NativeRuntimeObservation) {
-			scope := *r.GitHub
-			scope.Timings = slices.Clone(scope.Timings)
-			scope.Timings[1].QueryPurpose = ""
-			r.GitHub = &scope
-		}, http.StatusUnprocessableEntity},
-		{"REST GraphQL purpose", func(r *tracker.NativeRuntimeObservation) {
-			scope := *r.GitHub
-			scope.Timings = slices.Clone(scope.Timings)
-			scope.Timings[0].QueryPurpose = "hydrate_pull_request"
-			r.GitHub = &scope
-		}, http.StatusUnprocessableEntity},
-		{"unbounded timing records", func(r *tracker.NativeRuntimeObservation) {
-			scope := *r.GitHub
-			scope.Timings = make([]tracker.NativeGitHubTiming, tracker.NativeGitHubAggregateLimit+1)
-			r.GitHub = &scope
-		}, http.StatusUnprocessableEntity},
-		{"unbounded windows", func(r *tracker.NativeRuntimeObservation) {
-			r.REST = &tracker.NativeRESTEvidence{Windows: make([]tracker.NativeRESTWindow, 65)}
-		}, http.StatusUnprocessableEntity},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			invalid := observed
@@ -1026,8 +997,134 @@ func TestOperatorNativeWorkReads(t *testing.T) {
 		t.Fatalf("stale runtime=%s %v", result.Content, err)
 	}
 	clock.Advance(-2 * time.Minute)
+	nextSequence := int64(3)
+	for _, test := range []struct {
+		name      string
+		change    func(*tracker.NativeRuntimeObservation)
+		forbidden string
+		checkREST func(*testing.T, *tracker.NativeRESTEvidence)
+		checkGH   func(*testing.T, tracker.NativeGitHubTimingEvidence)
+	}{
+		{
+			name: "private credential",
+			change: func(r *tracker.NativeRuntimeObservation) {
+				r.REST = &tracker.NativeRESTEvidence{Windows: []tracker.NativeRESTWindow{{CredentialIdentity: "secret-token", EndpointFamily: "other"}}}
+			},
+			forbidden: "secret-token",
+			checkREST: func(t *testing.T, got *tracker.NativeRESTEvidence) {
+				t.Helper()
+				if got == nil || len(got.Windows) != 0 || got.WindowsDropped != 1 {
+					t.Fatalf("sanitized REST = %#v, want 0 windows and 1 dropped", got)
+				}
+			},
+		},
+		{
+			name: "private timing query",
+			change: func(r *tracker.NativeRuntimeObservation) {
+				scope := *r.GitHub
+				scope.Timings = slices.Clone(scope.Timings)
+				scope.Timings[0].QueryPurpose = "query private token"
+				r.GitHub = &scope
+			},
+			forbidden: "query private token",
+			checkGH: func(t *testing.T, got tracker.NativeGitHubTimingEvidence) {
+				t.Helper()
+				if len(got.Scope.Timings) != 3 || got.Scope.TimingsDropped != 1 {
+					t.Fatalf("sanitized timings = %#v, want 3 timings and 1 dropped", got.Scope)
+				}
+			},
+		},
+		{
+			name: "empty GraphQL purpose",
+			change: func(r *tracker.NativeRuntimeObservation) {
+				scope := *r.GitHub
+				scope.Timings = slices.Clone(scope.Timings)
+				scope.Timings[1].QueryPurpose = ""
+				r.GitHub = &scope
+			},
+			checkGH: func(t *testing.T, got tracker.NativeGitHubTimingEvidence) {
+				t.Helper()
+				if len(got.Scope.Timings) != 3 || got.Scope.TimingsDropped != 1 {
+					t.Fatalf("sanitized timings = %#v, want 3 timings and 1 dropped", got.Scope)
+				}
+			},
+		},
+		{
+			name: "REST GraphQL purpose",
+			change: func(r *tracker.NativeRuntimeObservation) {
+				scope := *r.GitHub
+				scope.Timings = slices.Clone(scope.Timings)
+				scope.Timings[0].QueryPurpose = "hydrate_pull_request"
+				r.GitHub = &scope
+			},
+			forbidden: "hydrate_pull_request",
+			checkGH: func(t *testing.T, got tracker.NativeGitHubTimingEvidence) {
+				t.Helper()
+				if len(got.Scope.Timings) != 3 || got.Scope.TimingsDropped != 1 {
+					t.Fatalf("sanitized timings = %#v, want 3 timings and 1 dropped", got.Scope)
+				}
+			},
+		},
+		{
+			name: "unbounded timing records",
+			change: func(r *tracker.NativeRuntimeObservation) {
+				scope := *r.GitHub
+				scope.Timings = make([]tracker.NativeGitHubTiming, tracker.NativeGitHubAggregateLimit+1)
+				r.GitHub = &scope
+			},
+			checkGH: func(t *testing.T, got tracker.NativeGitHubTimingEvidence) {
+				t.Helper()
+				if len(got.Scope.Timings) != 0 || got.Scope.TimingsDropped != tracker.NativeGitHubAggregateLimit+1 {
+					t.Fatalf("sanitized timings = %#v, want 0 timings and %d dropped", got.Scope, tracker.NativeGitHubAggregateLimit+1)
+				}
+			},
+		},
+		{
+			name: "unbounded windows",
+			change: func(r *tracker.NativeRuntimeObservation) {
+				r.REST = &tracker.NativeRESTEvidence{Windows: make([]tracker.NativeRESTWindow, 65)}
+			},
+			checkREST: func(t *testing.T, got *tracker.NativeRESTEvidence) {
+				t.Helper()
+				if got == nil || len(got.Windows) != 0 || got.WindowsDropped != 65 {
+					t.Fatalf("sanitized REST = %#v, want 0 windows and 65 dropped", got)
+				}
+			},
+		},
+	} {
+		t.Run("sanitized "+test.name, func(t *testing.T) {
+			sanitized := observed
+			sanitized.IdempotencyKey = "sanitized-" + test.name
+			sanitized.Data.Sequence = nextSequence
+			nextSequence++
+			r := runtime
+			test.change(&r)
+			sanitized.Data.Runtime = &r
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, runtimePath+"/events", worker, sanitized), http.StatusOK)
+			if test.checkREST != nil {
+				resp := performHubAPIRequest(t, f.service, http.MethodGet, runtimePath+"/runtime?native_attempt_id="+started.Data.AttemptID, f.token, nil)
+				requireNativeStatus(t, resp, http.StatusOK)
+				if test.forbidden != "" && strings.Contains(resp.Body.String(), test.forbidden) {
+					t.Fatalf("runtime read leaked %q", test.forbidden)
+				}
+				var got tracker.NativeRuntimeEvidence
+				decodeHubResponse(t, resp, &got)
+				test.checkREST(t, got.Attempt.Runtime.REST)
+			}
+			if test.checkGH != nil {
+				resp := performHubAPIRequest(t, f.service, http.MethodGet, timingPath, f.token, nil)
+				requireNativeStatus(t, resp, http.StatusOK)
+				if test.forbidden != "" && strings.Contains(resp.Body.String(), test.forbidden) {
+					t.Fatalf("timing read leaked %q", test.forbidden)
+				}
+				var got tracker.NativeGitHubTimingEvidence
+				decodeHubResponse(t, resp, &got)
+				test.checkGH(t, got)
+			}
+		})
+	}
 	finished := observed
-	finished.Type, finished.IdempotencyKey, finished.Data.Sequence, finished.Data.Outcome = "run.finished", "runtime-finished", 3, "succeeded"
+	finished.Type, finished.IdempotencyKey, finished.Data.Sequence, finished.Data.Outcome = "run.finished", "runtime-finished", nextSequence, "succeeded"
 	finishedRuntime := runtime
 	finishedRuntime.Phase = "completed"
 	finishedRuntime.Completion = &tracker.NativeCompletionObservation{AcceptanceRecorded: false, ObservedAt: at}
@@ -1155,7 +1252,7 @@ func TestOperatorNativeWorkReads(t *testing.T) {
 				{"setup claims provider session", func(e *tracker.NativeRunEvent) {
 					if setupOnly {
 						copy := *e.Data.Runtime
-						copy.Activity = &workflowmetrics.ActivityProfile{Schema: 1, SessionID: 43}
+						copy.Activity = &workflowmetrics.ActivityProfile{Schema: 1, AttemptID: copy.LocalAttemptID, Generation: copy.Generation, SessionID: 43}
 						e.Data.Runtime = &copy
 					} else {
 						e.Data.Identity = nil

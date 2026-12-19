@@ -58,6 +58,29 @@ func (o *Orchestrator) scheduleBackendCredentialProbe(ctx context.Context, state
 		changedAt = o.clockNow()
 	}
 	scope = scope.Normalize()
+	clearedRunnerScoped := false
+	for _, k := range sortedKeys(state.BackendOutages) {
+		candidate := state.BackendOutages[k]
+		if !candidate.RunnerScoped || !backendScopeMatchesIgnoringAccount(candidate.Scope, scope) {
+			continue
+		}
+		delete(state.BackendOutages, k)
+		delete(state.DispatchRecoveries, dispatchRecoveryBackendCapacity+":"+candidate.Scope.Key())
+		releaseBackendCapacityRetries(state, candidate.Scope, changedAt)
+		clearedRunnerScoped = true
+		recordStateEvent(state, telemetry.ActivityEvent{
+			At:      changedAt,
+			Event:   "backend_capacity_credential_changed",
+			Message: "backend " + candidate.Scope.BackendID + " credentials changed; runner-scoped outage cleared",
+		})
+		if o.logger != nil {
+			telemetry.LogLifecycleMessage(o.logger, slog.LevelInfo, telemetry.LifecycleSafetyControl, "backend_capacity_credential_changed", "backend credentials changed during runner-scoped capacity outage", telemetry.LifecycleCorrelation{ProjectID: o.cfg.Project.ID},
+				"backend_id", candidate.Scope.BackendID,
+				"backend_kind", candidate.Scope.BackendKind,
+				"provider", candidate.Scope.Provider,
+			)
+		}
+	}
 	var (
 		key    string
 		outage BackendOutage
@@ -71,11 +94,11 @@ func (o *Orchestrator) scheduleBackendCredentialProbe(ctx context.Context, state
 		})
 		cancel()
 		if err != nil {
-			return false, err
+			return clearedRunnerScoped, err
 		}
 		if response.Outage == nil {
 			o.syncProviderOutagesFromHub(ctx, state)
-			return false, nil
+			return clearedRunnerScoped, nil
 		}
 		outage = backendOutageFromHub(*response.Outage, response.ServerTime, changedAt)
 		key = outage.Scope.Normalize().Key()
@@ -86,7 +109,7 @@ func (o *Orchestrator) scheduleBackendCredentialProbe(ctx context.Context, state
 	} else {
 		key, outage, ok = matchingBackendOutage(state.BackendOutages, scope)
 		if !ok || providerOutageFromBackend(outage).ProbeClaimActive(outage.evaluationTime(changedAt)) {
-			return false, nil
+			return clearedRunnerScoped, nil
 		}
 		outage.NextProbeAt = changedAt
 		outage.ProbeAttempts = 0

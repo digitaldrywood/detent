@@ -221,7 +221,10 @@ prepareReview:
 			if err != nil {
 				return nil, err
 			}
-			comment := tracker.NativeComment{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: itemRow.NativeID, ID: hubcontent.PayloadNativeID(ctx, "cmt"), Revision: 1, Sequence: itemRow.EventSequence + 2, Body: body, Actor: scope.Actor(), CreatedAt: review.CreatedAt, UpdatedAt: review.CreatedAt}
+			provider := tracker.ChangeReviewCommentProvider
+			externalID := tracker.ChangeReviewCommentExternalID(change.ID, versionID, review.ID)
+			provenance := &tracker.Provenance{Provider: provider, ExternalID: externalID, AuthorID: scope.Actor().PrincipalID, AuthorDisplayName: scope.Actor().DisplayName, CreatedAt: review.CreatedAt, UpdatedAt: review.CreatedAt, ObservedAt: review.CreatedAt}
+			comment := tracker.NativeComment{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: itemRow.NativeID, ID: hubcontent.PayloadNativeID(ctx, "cmt"), Revision: 1, Sequence: itemRow.EventSequence + 2, Body: body, Actor: scope.Actor(), Provenance: provenance, CreatedAt: review.CreatedAt, UpdatedAt: review.CreatedAt}
 			commentRaw, err := json.Marshal(comment)
 			if err != nil {
 				return nil, err
@@ -239,7 +242,7 @@ prepareReview:
 				return nil, err
 			}
 			kind, principal := scope.Actor().Kind, scope.Actor().PrincipalID
-			instructions = &preparedInstructions{item: itemRow, comment: corestore.Comment{OrganizationID: scope.Organization, ID: comment.ID, ProjectID: scope.Project, WorkItemID: itemRow.NativeID, Revision: 1, Sequence: itemRow.EventSequence + 2, BodyObjectKey: bodyRef.PayloadObjectKey, ActorKind: kind, ActorPrincipalID: principal, CreatedAt: review.CreatedAt, UpdatedAt: review.CreatedAt}, version: commentVersion, event: commentEvent}
+			instructions = &preparedInstructions{item: itemRow, comment: corestore.Comment{OrganizationID: scope.Organization, ID: comment.ID, ProjectID: scope.Project, WorkItemID: itemRow.NativeID, Revision: 1, Sequence: itemRow.EventSequence + 2, BodyObjectKey: bodyRef.PayloadObjectKey, ActorKind: kind, ActorPrincipalID: principal, ProvenanceProvider: &provider, ProvenanceExternalID: &externalID, CreatedAt: review.CreatedAt, UpdatedAt: review.CreatedAt}, version: commentVersion, event: commentEvent}
 		}
 	}
 	receipt, err := content.PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization, ActorID: scope.Credential.ID, Operation: operation, CommandKey: request.IdempotencyKey, RequestHash: hash, CreatedAt: now}, raw)

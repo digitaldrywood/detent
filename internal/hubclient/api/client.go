@@ -533,6 +533,9 @@ func (c *Client) requestWithToken(ctx context.Context, httpClient *http.Client, 
 			}
 		}
 		if response.StatusCode >= 500 {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return errors.Join(ctxErr, ErrUnavailable, apiErr)
+			}
 			return errors.Join(ErrUnavailable, apiErr)
 		}
 		return apiErr

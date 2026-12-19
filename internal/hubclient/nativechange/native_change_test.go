@@ -113,9 +113,13 @@ type changeFailingTransport struct {
 	dropVersions    atomic.Bool
 	controlFailures atomic.Int32
 	controlsFailed  chan int
+	onRoundTrip     atomic.Pointer[func(*http.Request, http.RoundTripper) (*http.Response, error)]
 }
 
 func (t *changeFailingTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	if hook := t.onRoundTrip.Load(); hook != nil && *hook != nil {
+		return (*hook)(request, t.next)
+	}
 	if request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/controls") {
 		if failure := t.controlFailures.Load(); failure != 0 {
 			if failure > 0 {

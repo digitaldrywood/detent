@@ -714,7 +714,7 @@ func ValidateCompletionDecision(signal *Signal) error {
 	if signal.Invalid != nil {
 		return errors.New(signal.Invalid.Message)
 	}
-	if signal.Status == StatusBlocked && strings.TrimSpace(signal.HumanAction) != "" && signal.DecisionRequest == nil {
+	if signal.Status == StatusBlocked && strings.TrimSpace(signal.HumanAction) != "" && signal.Fields["issue_contract_return_state"] == "" && signal.DecisionRequest == nil {
 		return errors.New("blocked completion with human_action requires a decision_request")
 	}
 	return nil

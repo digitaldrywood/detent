@@ -27,6 +27,36 @@ Settings > API & MCP.
 workflow migrations. `dev-runtime` remains available for `tests/visual` and
 Browser Visual CI fixtures.
 
+### Runner provider login
+
+Use `detent hub runner login [backend]` to sign in or switch accounts for a
+runner's configured `codex`, `claude`, or `antigravity` (`agy`) backend. Running
+a plain provider login (`codex login`, `claude auth login`, or `agy login`) may
+change a different account than the one the runner uses when the backend or
+runner service sets `options.home`, `CODEX_HOME`, or `CLAUDE_CONFIG_DIR`.
+
+`detent hub runner login` resolves the runner's configured backend and runs the
+unmodified provider CLI in the exact home and environment that runner turns use:
+
+```sh
+detent hub runner login --status
+detent hub runner login antigravity
+detent hub runner login codex --no-browser
+detent hub runner login antigravity --switch
+```
+
+- `backend` accepts a configured backend ID or a provider name (`codex`,
+  `claude`, `antigravity`, or `agy`). When a provider name matches backends with
+  different provider identities, pass the specific backend ID.
+- `--switch` signs out of the current account first and then signs in. Without
+  `--switch`, an already signed-in backend is left unchanged.
+- `--status` lists every enabled backend's ID, provider, resolved home, sign-in
+  state, and account label without running a login or logout.
+- `--no-browser` selects the provider's URL or device-code login flow for SSH
+  sessions (`agy login --no-browser` and `codex login --device-auth`).
+- `--config` selects the runner configuration file, defaulting to
+  `~/.config/detent-runner/global.yaml` (the same path as `detent connect`).
+
 ## CLI exit codes
 
 Detent uses stable process exit codes so scripts and agents can branch on the

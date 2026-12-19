@@ -29,7 +29,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
-	"github.com/digitaldrywood/detent/internal/workflowmetrics"
 )
 
 func nativeAttemptListingPayload(t *testing.T, f hubfixture.Native, id string, raw []byte) {
@@ -250,7 +249,7 @@ func TestNativeOrderedAttemptLifecycle(t *testing.T) {
 	reconnect.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", HeartbeatAt: time.Now()}
 	invalid := reconnect
 	invalid.IdempotencyKey, invalid.Data.Sequence = "invalid-observation", 2
-	invalid.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", LocalAttemptID: 4, Generation: 9, Activity: &workflowmetrics.ActivityProfile{Schema: 1, AttemptID: 99}, Identity: agentidentity.Identity{BackendID: "sentinel-private-value"}}
+	invalid.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", LocalAttemptID: 4, Generation: 9, Phases: []tracker.NativePhase{{Name: "sentinel-private-value"}}, Identity: agentidentity.Identity{BackendID: "sentinel-private-value"}}
 	invalidCheckpoint := invalid
 	invalidCheckpoint.Type, invalidCheckpoint.IdempotencyKey, invalidCheckpoint.Data.Handoff = "run.checkpointed", "invalid-checkpoint", hubfixture.Checkpoint()
 	invalidValidation := invalid
@@ -343,7 +342,7 @@ func TestNativeOrderedAttemptLifecycle(t *testing.T) {
 					}
 				}
 				hubfixture.Decode(t, response, &result)
-				field := "data.runtime.activity"
+				field := "data.runtime.phases"
 				if test.name == "invalid source validation" {
 					field = "data.runtime.validation"
 				}

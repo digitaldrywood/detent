@@ -536,13 +536,23 @@ func (r *sshRunner) runLocalWorkerLaunch(ctx context.Context, request runnerpkg.
 		return response.Result, r.hostFailure("local", fmt.Errorf("execution worker disconnected: %w", err))
 	}
 	responseErr := response.Err()
+	if len(response.Result.PendingUsage) > 0 && request.Execution != nil {
+		reconcileCtx, reconcileCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		reconcileErr := runnerpkg.ReconcilePendingUsage(reconcileCtx, request.Execution, &response.Result)
+		reconcileCancel()
+		if reconcileErr != nil {
+			responseErr = errors.Join(runnerpkg.WithoutPendingUsageError(responseErr), reconcileErr)
+		} else {
+			responseErr = runnerpkg.WithoutPendingUsageError(responseErr)
+		}
+	}
 	responseReceived = !response.Result.TurnStartRefused || !errors.Is(responseErr, runnerpkg.ErrWorkspacePreparation)
 	if runnerpkg.StopProviderSupervision(request.Execution, responseErr) {
 		return response.Result, responseErr
 	}
 	var reviewErr *runnerpkg.NativeImplementationReviewError
 	reviewFailed := errors.As(responseErr, &reviewErr)
-	if !request.DeferExecutionFinish && request.Execution != nil {
+	if len(response.Result.PendingUsage) == 0 && !request.DeferExecutionFinish && request.Execution != nil {
 		outcome := "succeeded"
 		if responseErr != nil || response.Result.FinalState != runnerpkg.FinalStateCompleted {
 			outcome = "failed"

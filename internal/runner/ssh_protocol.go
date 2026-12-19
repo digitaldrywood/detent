@@ -318,7 +318,7 @@ type sshError struct {
 }
 
 func sshErrorTypes() []error {
-	return []error{&CancellationCause{}, &sessiontimeout.Error{}, &backendcapacity.Error{}, &WorkerGitHubTokenResolutionError{}, &WorkerGitHubBudgetMonitorError{}, &DeliverableCommandError{}, &DeliverableRecoveryError{}, &WorkspaceBranchHeldError{}, &IssueConfigurationError{}, &SessionTokenCeilingError{}, &SessionBudgetProjectionError{}, &SessionMemoryCeilingError{}, &AgentTurnCleanupError{}, &NativeImplementationReviewError{}, &forgeavailability.Error{}, &connector.TrackerAvailabilityError{}, &githubconnector.StatusError{}, &githubconnector.RESTFanoutDeferralError{}, &workspace.LandRefusal{}, &workspace.ValidationError{}, &workspace.HookError{}, &shell.UnavailableError{}, &workspace.CommandError{}, &os.PathError{}, &os.LinkError{}, &os.SyscallError{}}
+	return []error{&CancellationCause{}, &PendingUsageError{}, &sessiontimeout.Error{}, &backendcapacity.Error{}, &WorkerGitHubTokenResolutionError{}, &WorkerGitHubBudgetMonitorError{}, &DeliverableCommandError{}, &DeliverableRecoveryError{}, &WorkspaceBranchHeldError{}, &IssueConfigurationError{}, &SessionTokenCeilingError{}, &SessionBudgetProjectionError{}, &SessionMemoryCeilingError{}, &AgentTurnCleanupError{}, &NativeImplementationReviewError{}, &forgeavailability.Error{}, &connector.TrackerAvailabilityError{}, &githubconnector.StatusError{}, &githubconnector.RESTFanoutDeferralError{}, &workspace.LandRefusal{}, &workspace.ValidationError{}, &workspace.HookError{}, &shell.UnavailableError{}, &workspace.CommandError{}, &os.PathError{}, &os.LinkError{}, &os.SyscallError{}}
 }
 
 func sshSentinels() []error {
@@ -332,7 +332,7 @@ func sshSentinels() []error {
 		ErrOperatorStopped, ErrMergeRevoked, ErrLaneRevoked, ErrCIUnavailable, ErrModelPermitUnavailable,
 		ErrMergeWorkerStartupTimeout, ErrMergeWorkerDurationExceeded, ErrAgentTurnCleanup, ErrWorkerProcessReap, ErrProviderSessionUnretired, ErrLandingNotReviewed, ErrValidatorInfrastructure,
 		ErrDeliverableRecoveryExhausted, ErrSubscriptionAuthRequired, ErrHubUnavailable, ErrExecutionAuthorityUnavailable, ErrNativeRecoveryRequired, ErrWorkerSessionStartUncertain,
-		ErrChangeSourceVersionSuperseded, ErrPhaseReceiptsUnsupported, progresscheck.ErrRoundVerdictRejected}
+		ErrChangeSourceVersionSuperseded, ErrPhaseReceiptsUnsupported, ErrUsageReconciliationPending, progresscheck.ErrRoundVerdictRejected}
 }
 
 func encodeSSHError(err error) *sshError {

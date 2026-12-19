@@ -563,11 +563,15 @@ Native `verify_fix` answers a Done issue whose `verification.state` is `pending`
 Native `file_issue` accepts `type: bug` or `type: change_request`. Reporters must provide one; other roles may omit it. `edit_item` changes the type for members, and `work_item` and `work_list` return it when set. `work_list type=change_request` filters by the stored classification independently of labels.
 
 Native `file_issue` may return `possible_duplicates` and a `challenge_token`
-without creating an issue. Repeating `file_issue` with the same `request_id`,
-content and the returned `challenge_token` creates the issue; optional
-`not_duplicate_of` records dismissed candidate numbers without creating any
-link, and optional `related_to` links only the specifically named candidates as
-related. The challenge grants no filing or
+without creating an issue. The warning is a snapshot that other project activity
+and pending index updates do not void: repeating `file_issue` without the token
+returns the same usable warning while it is unexpired, and repeating `file_issue`
+with the same `request_id`, content and the returned `challenge_token` creates
+the issue. Optional `not_duplicate_of` records dismissed candidate numbers
+without creating any link (even if those issues were edited, moved, or archived
+after the warning), and optional `related_to` links only the specifically named
+candidates as related (failing without creating the issue if a target cannot be
+linked). The challenge grants no filing or
 issue-contract confirmation authority. See the [native filing challenge contract](hub-api.md#native-collaboration-protocol)
 for expiry, replay and related-history behavior.
 

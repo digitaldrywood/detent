@@ -589,16 +589,22 @@ func markNativeDuplicateSearchRebuildFixture(t *testing.T, f nativeFixture) {
 func TestNativeDuplicateMCP(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name, transport string
-		failBrowserPath bool
-		rebuilding      bool
+		name, transport     string
+		failBrowserPath     bool
+		rebuilding          bool
+		interveningActivity bool
+		indexPending        bool
 	}{
-		{"stdio", "stdio", false, false},
-		{"http", "http", false, false},
-		{"stdio post-commit failure", "stdio", true, false},
-		{"http post-commit failure", "http", true, false},
-		{"stdio rebuilding", "stdio", false, true},
-		{"http rebuilding", "http", false, true},
+		{"stdio", "stdio", false, false, false, false},
+		{"http", "http", false, false, false, false},
+		{"stdio post-commit failure", "stdio", true, false, false, false},
+		{"http post-commit failure", "http", true, false, false, false},
+		{"stdio rebuilding", "stdio", false, true, false, false},
+		{"http rebuilding", "http", false, true, false, false},
+		{"stdio activity index pending", "stdio", false, false, true, true},
+		{"http activity index pending", "http", false, false, true, true},
+		{"stdio activity index up to date", "stdio", false, false, true, false},
+		{"http activity index up to date", "http", false, false, true, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newNativeFixture(t, nil, "", "duplicate-mcp")
@@ -689,6 +695,46 @@ func TestNativeDuplicateMCP(t *testing.T) {
 			if challenge.ChallengeToken == "" || len(challenge.PossibleDuplicates) != 5 || challenge.PossibleDuplicates[0].WorkItemID != first.WorkItemID || strings.Contains(string(raw), "Full issue content") || strings.Contains(string(raw), "Private submitted description") {
 				t.Fatalf("unranked, unbounded or content-leaking challenge: %s", raw)
 			}
+			expectedIssues := 8
+			if test.interveningActivity {
+				if test.indexPending {
+					if err := f.service.stopGitHubWebhookMaintenance(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for i := range 3 {
+					unrelatedRaw := call(operatortool.FileIssue, map[string]any{
+						"request_id":  "mcp-unrelated-" + strconv.Itoa(i),
+						"title":       "Unrelated billing ledger " + strconv.Itoa(i),
+						"description": "Distinct unrelated billing ledger " + strconv.Itoa(i),
+						"state":       "Done",
+					})
+					var unrelated tracker.NativeIssue
+					if err := json.Unmarshal(unrelatedRaw, &unrelated); err != nil || unrelated.WorkItemID == "" {
+						t.Fatalf("unrelated issue %d=%s err=%v", i, unrelatedRaw, err)
+					}
+				}
+				expectedIssues += 3
+				if !test.indexPending {
+					projectNativeItemPages(t, f.service, f.project.OrganizationID)
+				}
+				var state searchstore.DuplicateSourceState
+				if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+					var err error
+					state, err = r.(searchstore.DuplicateSourceReader).DuplicateSourceState(t.Context(), f.project.ID)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if state.Ready == test.indexPending {
+					t.Fatalf("duplicate source index ready=%v want ready=%v", state.Ready, !test.indexPending)
+				}
+				replayedRaw := call(operatortool.FileIssue, args)
+				var replayed duplicateChallenge
+				if err := json.Unmarshal(replayedRaw, &replayed); err != nil || replayed.ChallengeToken != challenge.ChallengeToken || len(replayed.PossibleDuplicates) != len(challenge.PossibleDuplicates) {
+					t.Fatalf("warning replay after project activity=%s err=%v", replayedRaw, err)
+				}
+			}
 			var numbers []int
 			for _, match := range challenge.PossibleDuplicates {
 				numbers = append(numbers, match.Number)
@@ -707,6 +753,13 @@ func TestNativeDuplicateMCP(t *testing.T) {
 			if created.State != "Todo" || created.Body != args["description"] || created.Title != first.Title {
 				t.Fatalf("confirmation lost committed item: %s", raw)
 			}
+			if test.interveningActivity {
+				replayedRaw := call(operatortool.FileIssue, args)
+				var replayed tracker.NativeIssue
+				if err := json.Unmarshal(replayedRaw, &replayed); err != nil || replayed.WorkItemID != created.WorkItemID || replayed.Number != created.Number {
+					t.Fatalf("confirmation replay=%s want=%s err=%v", replayedRaw, created.WorkItemID, err)
+				}
+			}
 			if fault != nil {
 				if fault.failures.Load() != 0 || slices.Contains(created.OmittedFields, "web_url") || created.WebURL != "" {
 					t.Fatalf("receipt performed a late browser path read: failures=%d response=%s", fault.failures.Load(), raw)
@@ -724,8 +777,8 @@ func TestNativeDuplicateMCP(t *testing.T) {
 				}
 			}
 			var count int
-			if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2", f.project.OrganizationID, f.project.ID).Scan(&count); err != nil || count != 8 {
-				t.Fatalf("confirmation or replay duplicated item: count=%d err=%v", count, err)
+			if err := conversationTestAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2", f.project.OrganizationID, f.project.ID).Scan(&count); err != nil || count != expectedIssues {
+				t.Fatalf("confirmation or replay duplicated item: count=%d want=%d err=%v", count, expectedIssues, err)
 			}
 			raw = call(operatortool.WorkRelationships, map[string]any{"reference": created.WorkItemID})
 			var links struct {

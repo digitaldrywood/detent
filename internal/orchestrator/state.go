@@ -257,7 +257,6 @@ type pendingClaimRelease struct {
 	Issue     connector.Issue
 	Reason    string
 	Execution runpkg.Execution
-	Unretired bool
 }
 
 func clonePendingClaimReleases(src map[string]pendingClaimRelease) map[string]pendingClaimRelease {

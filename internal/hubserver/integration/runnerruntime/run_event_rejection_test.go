@@ -200,12 +200,6 @@ func TestNativeRunEventRejectionsLogged(t *testing.T) {
 		{"runtime launch", "runtime_validation", "data.runtime.worker_launch", "", func(e *tracker.NativeRunEvent) {
 			e.Data.Runtime = &tracker.NativeRuntimeObservation{WorkerLaunch: &tracker.NativeWorkerLaunch{}}
 		}},
-		{"runtime pipeline", "runtime_validation", "data.runtime.pipeline", "", func(e *tracker.NativeRunEvent) {
-			e.Data.Runtime = &tracker.NativeRuntimeObservation{PipelineDropped: -1}
-		}},
-		{"runtime pipeline timing", "runtime_validation", "data.runtime.pipeline", "Invalid pipeline timing", func(e *tracker.NativeRunEvent) {
-			e.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "completed", Pipeline: []gate.PipelineTiming{{Command: "sentinel-private"}}}
-		}},
 		{"runtime validation", "runtime_validation", "data.runtime.validation", "", func(e *tracker.NativeRunEvent) {
 			e.Data.Runtime = &tracker.NativeRuntimeObservation{Validation: &gate.CommandResult{Command: "sentinel-private"}}
 		}},
@@ -215,23 +209,9 @@ func TestNativeRunEventRejectionsLogged(t *testing.T) {
 		{"runtime phases", "runtime_validation", "data.runtime.phases", "", func(e *tracker.NativeRunEvent) {
 			e.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "completed", Phases: []tracker.NativePhase{{Name: "sentinel-private"}}}
 		}},
-		{"runtime identity", "runtime_validation", "data.runtime.identity", "", func(e *tracker.NativeRunEvent) {
-			e.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "completed", Identity: agentidentity.Identity{BackendID: "sentinel-private\ninvalid"}}
-		}},
-		{"runtime activity", "runtime_validation", "data.runtime.activity", "", func(e *tracker.NativeRunEvent) {
-			e.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "completed", Activity: &workflowmetrics.ActivityProfile{Schema: 2}}
-		}},
 		{"runtime landing", "runtime_validation", "data.runtime.landing", "", func(e *tracker.NativeRunEvent) {
 			e.Data.Runtime = landing()
 			e.Data.Runtime.Landing.HeadSHA = "sentinel-private"
-		}},
-		{"landing timing bounds", "runtime_validation", "data.runtime.landing", "Invalid landing timing population", func(e *tracker.NativeRunEvent) {
-			e.Data.Runtime = landing()
-			e.Data.Runtime.Landing.PipelineDropped = -1
-		}},
-		{"landing timing", "runtime_validation", "data.runtime.landing", "Invalid landing timing", func(e *tracker.NativeRunEvent) {
-			e.Data.Runtime = landing()
-			e.Data.Runtime.Landing.Pipeline = []gate.PipelineTiming{{Command: "sentinel-private"}}
 		}},
 		{"landing validation scope", "runtime_validation", "data.runtime.landing", "Invalid landing validation scope", func(e *tracker.NativeRunEvent) {
 			e.Data.Runtime = landing()
@@ -257,22 +237,6 @@ func TestNativeRunEventRejectionsLogged(t *testing.T) {
 		{"landing refusal", "runtime_validation", "data.runtime.landing", "Invalid landing refusal", func(e *tracker.NativeRunEvent) {
 			e.Data.Runtime = landing()
 			e.Data.Runtime.Landing.Waiting, e.Data.Runtime.Landing.RefusalKind = false, "sentinel-private"
-		}},
-		{"runtime REST bounds", "runtime_validation", "data.runtime.rest", "", func(e *tracker.NativeRunEvent) {
-			e.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "completed", REST: &tracker.NativeRESTEvidence{Requests: -1}}
-		}},
-		{"runtime REST operation", "runtime_validation", "data.runtime.rest", "", func(e *tracker.NativeRunEvent) {
-			e.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "completed", REST: &tracker.NativeRESTEvidence{
-				Windows: []tracker.NativeRESTWindow{{EndpointFamily: "sentinel-private"}},
-			}}
-		}},
-		{"runtime REST attribution", "runtime_validation", "data.runtime.rest", "", func(e *tracker.NativeRunEvent) {
-			e.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "completed", REST: &tracker.NativeRESTEvidence{
-				Divergences: []tracker.NativeRESTDivergence{{Attribution: "sentinel-private"}},
-			}}
-		}},
-		{"runtime GitHub scope", "runtime_validation", "data.runtime.github", "", func(e *tracker.NativeRunEvent) {
-			e.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "completed", GitHub: &tracker.NativeGitHubScope{Scope: "sentinel-private"}}
 		}},
 		{"terminal failure", "execution_validation", "data.terminal_failure", "", func(e *tracker.NativeRunEvent) {
 			e.Data.TerminalFailure = &tracker.NativeTerminalFailure{Error: "sentinel-private"}
@@ -389,14 +353,67 @@ func TestNativeRunEventRejectionsLogged(t *testing.T) {
 			assertRefusal(t, response, tracker.PublicationRejection{Category: "body_decode", Field: test.field}, "", "")
 		})
 	}
-	t.Run("runtime launch policy drift accepted", func(t *testing.T) {
+	t.Run("runtime identity sanitized and accepted", func(t *testing.T) {
 		event := start
-		event.Type, event.IdempotencyKey, event.Data.Sequence, event.Data.Outcome = "run.finished", "runtime-launch-policy-drift", 2, "succeeded"
-		event.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "completed", WorkerLaunch: &tracker.NativeWorkerLaunch{
-			PID: 1, ProcessStart: now, ExecutionVersion: "test", ExecutionCommit: strings.Repeat("a", 40),
-			ExecutionSHA256: strings.Repeat("b", 64), ControlVersion: "test", PolicyID: hubapi.NewID("policy"),
-			Protocol: 1, SelectedAt: now,
-		}}
+		event.Type, event.IdempotencyKey, event.Data.Sequence, event.Data.Outcome = "run.observed", "runtime-identity-sanitized", 2, ""
+		event.Data.Runtime = &tracker.NativeRuntimeObservation{
+			Phase: "implementation",
+			Identity: agentidentity.Identity{
+				BackendID:     "sentinel-private\ninvalid",
+				BackendKind:   "claude",
+				ResolvedModel: agentidentity.NewValue("claude-opus-4-6[1m]", agentidentity.ProvenanceRuntime),
+				ServiceTier:   agentidentity.NewValue("weird tier (beta)", agentidentity.ProvenanceRuntime),
+			},
+		}
+		response := f.Hub.Request(t, http.MethodPost, path, worker, event)
+		hubfixture.RequireStatus(t, response, http.StatusOK)
+	})
+	t.Run("optional runtime observations sanitized and accepted", func(t *testing.T) {
+		event := start
+		event.Type, event.IdempotencyKey, event.Data.Sequence, event.Data.Outcome = "run.observed", "runtime-optional-sanitized", 3, ""
+		event.Data.Runtime = landing()
+		event.Data.Runtime.PipelineDropped = -1
+		event.Data.Runtime.Pipeline = []gate.PipelineTiming{{Command: "sentinel-private"}}
+		event.Data.Runtime.Activity = &workflowmetrics.ActivityProfile{Schema: 2}
+		event.Data.Runtime.Landing.PipelineDropped = -1
+		event.Data.Runtime.Landing.Pipeline = []gate.PipelineTiming{{Command: "sentinel-private"}}
+		event.Data.Runtime.REST = &tracker.NativeRESTEvidence{
+			Requests:    -1,
+			Windows:     []tracker.NativeRESTWindow{{EndpointFamily: "sentinel-private"}},
+			Divergences: []tracker.NativeRESTDivergence{{Attribution: "sentinel-private"}},
+		}
+		event.Data.Runtime.GitHub = &tracker.NativeGitHubScope{Scope: "sentinel-private"}
+		response := f.Hub.Request(t, http.MethodPost, path, worker, event)
+		hubfixture.RequireStatus(t, response, http.StatusOK)
+	})
+	t.Run("optional runtime observations with stale lease still rejected", func(t *testing.T) {
+		event := start
+		event.Type, event.IdempotencyKey, event.Data.Sequence, event.Data.Outcome = "run.observed", "runtime-optional-stale-lease", 4, ""
+		event.Data.FencingToken = lease.FencingToken + 1
+		event.Data.Runtime = &tracker.NativeRuntimeObservation{
+			Phase:    "implementation",
+			Pipeline: []gate.PipelineTiming{{Command: "sentinel-private"}},
+			Activity: &workflowmetrics.ActivityProfile{Schema: 2},
+		}
+		response := f.Hub.Request(t, http.MethodPost, path, worker, event)
+		hubfixture.RequireStatus(t, response, http.StatusConflict)
+	})
+	t.Run("runtime launch policy drift and malformed optional observations accepted on completion", func(t *testing.T) {
+		event := start
+		event.Type, event.IdempotencyKey, event.Data.Sequence, event.Data.Outcome = "run.finished", "runtime-launch-policy-drift", 4, "succeeded"
+		event.Data.Runtime = &tracker.NativeRuntimeObservation{
+			Phase:      "completed",
+			Completion: &tracker.NativeCompletionObservation{ObservedAt: now},
+			Pipeline:   []gate.PipelineTiming{{Command: "sentinel-private"}},
+			Activity:   &workflowmetrics.ActivityProfile{Schema: 2},
+			REST:       &tracker.NativeRESTEvidence{Requests: -1},
+			GitHub:     &tracker.NativeGitHubScope{Scope: "sentinel-private"},
+			WorkerLaunch: &tracker.NativeWorkerLaunch{
+				PID: 1, ProcessStart: now, ExecutionVersion: "test", ExecutionCommit: strings.Repeat("a", 40),
+				ExecutionSHA256: strings.Repeat("b", 64), ControlVersion: "test", PolicyID: hubapi.NewID("policy"),
+				Protocol: 1, SelectedAt: now,
+			},
+		}
 		response := f.Hub.Request(t, http.MethodPost, path, worker, event)
 		hubfixture.RequireStatus(t, response, http.StatusOK)
 	})

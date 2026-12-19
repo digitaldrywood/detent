@@ -168,7 +168,6 @@ gate:
     enabled: true
     unverified_criteria: rework
     model: ""
-    min_score: 0.8
     block_on:
       - p1
     max_attempts: 3

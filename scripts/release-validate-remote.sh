@@ -3,13 +3,34 @@ set -euo pipefail
 
 branch="${1:-}"
 if [ "$#" -ne 1 ] || { [ "$branch" != develop ] && [[ ! "$branch" =~ ^release/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; }; then
-  echo "Usage: scripts/release-validate-prometheus.sh develop|release/vX.Y" >&2
+  echo "Usage: scripts/release-validate-remote.sh develop|release/vX.Y" >&2
   exit 1
 fi
 
-host="${DETENT_PROMETHEUS_HOST:-prometheus}"
-remote_repo="${DETENT_PROMETHEUS_REPO:-\$HOME/projects/digitaldrywood/detent}"
-concurrency="${DETENT_PROMETHEUS_CONCURRENCY:-3}"
+env_host="${DETENT_VALIDATE_HOST:-}"
+env_repo="${DETENT_VALIDATE_REPO:-}"
+env_concurrency="${DETENT_VALIDATE_CONCURRENCY:-}"
+
+config_file="${XDG_CONFIG_HOME:-$HOME/.config}/detent/release-validate.env"
+if [ -f "$config_file" ]; then
+  # shellcheck source=/dev/null
+  . "$config_file"
+fi
+
+host="${env_host:-${DETENT_VALIDATE_HOST:-}}"
+remote_repo="${env_repo:-${DETENT_VALIDATE_REPO:-}}"
+concurrency="${env_concurrency:-${DETENT_VALIDATE_CONCURRENCY:-3}}"
+
+if [ -z "$host" ] || [ -z "$remote_repo" ]; then
+  cat >&2 <<'EOF'
+Missing remote validation configuration: DETENT_VALIDATE_HOST and DETENT_VALIDATE_REPO must be set.
+Export them in the environment or define them in ~/.config/detent/release-validate.env, for example:
+  DETENT_VALIDATE_HOST=example-host
+  DETENT_VALIDATE_REPO='$HOME/projects/owner/repository'
+  DETENT_VALIDATE_CONCURRENCY=3
+EOF
+  exit 1
+fi
 modes=(
   "app-browser"
   "full-2"
@@ -41,13 +62,13 @@ if command -v gofmt >/dev/null 2>&1; then
       fi
     done <<< "$preflight_files"
     if [ -n "$unformatted" ]; then
-      printf 'Local gofmt preflight failed on %s:\n%bRun gofmt before burning a Prometheus CI pass.\n' "$sha" "$unformatted" >&2
+      printf 'Local gofmt preflight failed on %s:\n%bRun gofmt before burning a remote CI pass.\n' "$sha" "$unformatted" >&2
       exit 1
     fi
   fi
 fi
 
-log_dir="$(mktemp -d "${TMPDIR:-/tmp}/detent-prometheus-validate.XXXXXX")"
+log_dir="$(mktemp -d "${TMPDIR:-/tmp}/detent-remote-validate.XXXXXX")"
 now="$(date -u +%s)"
 status_json="$(gh api "repos/$repository/commits/$sha/status" 2>/dev/null || true)"
 passed_lanes=""
@@ -117,7 +138,7 @@ for mode in "${modes[@]}"; do
 done
 echo "Logs: $log_dir"
 
-gh api -X POST "repos/$repository/statuses/$sha" -f context="$context" -f state=pending -f description="Prometheus Linux validation running" >/dev/null
+gh api -X POST "repos/$repository/statuses/$sha" -f context="$context" -f state=pending -f description="Remote Linux validation running" >/dev/null
 
 # Fetch once on the remote host before running lanes so git refs never race.
 ssh "$host" bash -s -- "$branch" "$remote_repo" <<'FETCH'
@@ -158,7 +179,7 @@ run_lane() {
     wt="$out/source"
     export TMPDIR="$out/tmp"
     mkdir -p -m 700 "$TMPDIR"
-    lock_file="${repo_dir}/.git/detent-prom-worktree.lock"
+    lock_file="${repo_dir}/.git/detent-remote-worktree.lock"
     cleanup() {
       flock "$lock_file" git -C "$repo_dir" worktree remove --force "$wt" >/dev/null 2>&1 || true
       rm -rf "$out"
@@ -279,12 +300,12 @@ done
 elapsed=$((SECONDS - started))
 minutes=$(((elapsed + 59) / 60))
 state=success
-description="Prometheus Linux validation in ${minutes}m (${elapsed}s)"
-platform_description="Linux Prometheus success, Windows cross-build/vet success in ${minutes}m"
+description="Remote Linux validation in ${minutes}m (${elapsed}s)"
+platform_description="Remote Linux success, Windows cross-build/vet success in ${minutes}m"
 if [ "$failed" -ne 0 ]; then
   state=failure
-  description="Prometheus Linux validation failed after ${minutes}m (${summary[*]})"
-  platform_description="Linux Prometheus failure after ${minutes}m (${summary[*]})"
+  description="Remote Linux validation failed after ${minutes}m (${summary[*]})"
+  platform_description="Remote Linux failure after ${minutes}m (${summary[*]})"
 fi
 gh api -X POST "repos/$repository/statuses/$sha" -f context="$context" -f state="$state" -f description="${description:0:140}" >/dev/null
 if [ "$state" = failure ] || [ "$platform_fresh" -eq 0 ] || [ "$skipped_count" -eq 0 ]; then

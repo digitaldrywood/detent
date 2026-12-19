@@ -485,3 +485,133 @@ func TestNativePreStartAndReviewSetupRefusals(t *testing.T) {
 		}
 	})
 }
+
+func TestNativeTerminalRouteValidationReceiptWithDiscussion(t *testing.T) {
+	t.Parallel()
+	const (
+		baseSHA  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		headSHA  = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		treeSHA  = "cccccccccccccccccccccccccccccccccccccccc"
+		policyID = "policy-1"
+	)
+	versionAt := time.Date(2026, 8, 17, 19, 0, 0, 0, time.UTC)
+
+	makeRecovery := func(body string, discussion []tracker.NativeComment) tracker.NativeRecovery {
+		base := tracker.NativeRecovery{
+			Issue: tracker.NativeIssue{
+				NativeReference: tracker.NativeReference{ProjectID: "example-project", WorkItemID: "example-issue", Revision: 1},
+				Title:           "Example issue",
+				Body:            "Original acceptance criteria",
+			},
+			Discussion: discussion,
+			ChangeDetail: &tracker.ChangeDetail{
+				Change: tracker.ChangeRequest{ID: "chg_1", CurrentVersion: "ver_1"},
+				Summary: tracker.ChangeSummary{
+					Status:       "reviewed",
+					NativeReview: "approved",
+					Checks:       "success",
+				},
+				Versions: []tracker.ChangeVersion{{
+					ID:        "ver_1",
+					CreatedAt: versionAt,
+					ChangeVersionInput: tracker.ChangeVersionInput{
+						BaseSHA:  baseSHA,
+						HeadSHA:  headSHA,
+						PolicyID: policyID,
+						Source:   &tracker.ChangeSource{DiffSHA256: "non-empty-diff"},
+					},
+				}},
+				Reviews: []tracker.ChangeReview{
+					{
+						ID:                   "rev-impl",
+						VersionID:            "ver_1",
+						Decision:             "approved",
+						ImplementationReview: &gate.ValidatorResult{Verdict: gate.ValidatorVerdictPass, Summary: "Implementation looks good"},
+					},
+					{
+						ID:        "rev-acc",
+						VersionID: "ver_1",
+						Decision:  "approved",
+						Validator: &gate.ValidatorResult{Verdict: gate.ValidatorVerdictPass, Summary: "Acceptance verified"},
+					},
+				},
+			},
+		}
+		receipt := tracker.NativeStepReceipt{
+			Step:        "validation",
+			PolicyID:    policyID,
+			ReviewState: tracker.NativeStepReviewStateFor("validation", base),
+			ReviewEpoch: tracker.NativeStepReviewEpoch(base),
+			Source:      tracker.NativeCheckpoint{BaseSHA: baseSHA, HeadSHA: headSHA, TreeSHA: treeSHA},
+			Validation: &gate.CommandResult{
+				Stage:    gate.StageSourceFinalization,
+				Command:  "make check",
+				HeadSHA:  headSHA,
+				TreeSHA:  treeSHA,
+				ExitCode: 0,
+			},
+		}
+		base.Issue.Body = body
+		base.Attempts = []tracker.NativeAttempt{{
+			Status: "succeeded",
+			NativeRunData: tracker.NativeRunData{
+				AttemptID: "att-1",
+				Outcome:   "succeeded",
+				PolicyID:  policyID,
+				Steps:     []tracker.NativeStepReceipt{receipt},
+			},
+		}}
+		return base
+	}
+
+	for _, tc := range []struct {
+		name       string
+		body       string
+		discussion []tracker.NativeComment
+		wantStep   string
+	}{
+		{
+			name:     "no discussion routes to merge",
+			body:     "Original acceptance criteria",
+			wantStep: "merge",
+		},
+		{
+			name: "human comment before reviewed version retains validation receipt and routes to merge",
+			body: "Original acceptance criteria",
+			discussion: []tracker.NativeComment{{
+				ID:        "cmt-1",
+				Actor:     tracker.Actor{Kind: "human"},
+				Body:      "Looks good so far",
+				CreatedAt: versionAt.Add(-time.Minute),
+				UpdatedAt: versionAt.Add(-time.Minute),
+			}},
+			wantStep: "merge",
+		},
+		{
+			name: "human comment after reviewed version routes to implement",
+			body: "Original acceptance criteria",
+			discussion: []tracker.NativeComment{{
+				ID:        "cmt-2",
+				Actor:     tracker.Actor{Kind: "human"},
+				Body:      "Please also handle empty input",
+				CreatedAt: versionAt.Add(time.Minute),
+				UpdatedAt: versionAt.Add(time.Minute),
+			}},
+			wantStep: "implement",
+		},
+		{
+			name:     "criteria edit after validation receipt invalidates source gate and routes to project_gate",
+			body:     "Updated acceptance criteria requiring extra edge case",
+			wantStep: "project_gate",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			recovery := makeRecovery(tc.body, tc.discussion)
+			gotStep, _ := NativeTerminalRoute(recovery, recovery.Attempts[0], policyID, false)
+			if gotStep != tc.wantStep {
+				t.Fatalf("NativeTerminalRoute() step = %q, want %q", gotStep, tc.wantStep)
+			}
+		})
+	}
+}

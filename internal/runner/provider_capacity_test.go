@@ -360,11 +360,6 @@ func TestDispatchCapacityCrossModelNonCatalogBackends(t *testing.T) {
 				}
 			})
 		}
-		triageReq := RunRequest{Issue: connector.Issue{State: "Todo"}, Mode: RunModeTriage, ProviderReports: reports}
-		triageGot, err := r.DispatchCapacity(t.Context(), triageReq)
-		if err != nil || triageGot.Role != RoleRoutine || triageGot.Backend != "claude" || triageGot.Model != "claude-fable-5-2" {
-			t.Fatalf("DispatchCapacity(triage) = %+v, %v, want routine/claude/claude-fable-5-2", triageGot, err)
-		}
 	})
 
 	t.Run("unstaged rework inherits code stage backend", func(t *testing.T) {

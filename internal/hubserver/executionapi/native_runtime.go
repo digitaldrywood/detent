@@ -64,15 +64,7 @@ func ValidateNativeRuntime(nativeRejection func(error, string, string) error, va
 			return nativeRejection(hubapi.NativePublicInvalid("Invalid execution worker launch identity"), "runtime_validation", "data.runtime.worker_launch")
 		}
 	}
-	if len(r.Pipeline) > 1024 || r.PipelineDropped < 0 {
-		return nativeRejection(hubapi.NativePublicInvalid("Invalid pipeline timing population"), "runtime_validation", "data.runtime.pipeline")
-	}
-	for _, timing := range r.Pipeline {
-		if !timing.Valid() {
-			return nativeRejection(hubapi.NativePublicInvalid("Invalid pipeline timing"), "runtime_validation", "data.runtime.pipeline")
-		}
-	}
-	r.Pipeline = gate.PublicPipeline(r.Pipeline)
+	r.Pipeline, r.PipelineDropped = sanitizeRuntimePipeline(r.Pipeline, r.PipelineDropped)
 	if g := r.Validation; g != nil {
 		commandInvalid := (strings.TrimSpace(g.Command) == "") || (len(g.Command) > 4096)
 		failedOutputTooLarge := (g.ExitCode != 0) && (len(g.Output) > tracker.NativeFinalizationTextLimit)
@@ -119,21 +111,8 @@ func ValidateNativeRuntime(nativeRejection func(error, string, string) error, va
 			return err
 		}
 	}
-	for _, v := range []string{r.Identity.BackendID, r.Identity.BackendKind, r.Identity.Role, r.Identity.Provider.Value, r.Identity.RequestedModel.Value, r.Identity.ResolvedModel.Value, r.Identity.ReasoningEffort.Value, r.Identity.ServiceTier.Value} {
-		if v != "" && !ValidExecutionName(v) {
-			return nativeRejection(hubapi.NativePublicInvalid("Invalid runtime identity"), "runtime_validation", "data.runtime.identity")
-		}
-	}
-	r.Identity = r.Identity.Normalize()
-	r.Identity.Route = ""
-	r.Identity.Selection = agentidentity.Selection{}
-	if r.Activity != nil {
-		if r.Activity.Schema != 1 || r.Activity.AttemptID != r.LocalAttemptID || r.Activity.Generation != r.Generation || len(r.Activity.Spans) > 1024 || len(r.Activity.Sources) > 64 {
-			return nativeRejection(hubapi.NativePublicInvalid("Activity profile does not match its runtime observation"), "runtime_validation", "data.runtime.activity")
-		}
-		profile := workflowmetrics.PublicActivityProfile(*r.Activity)
-		r.Activity = &profile
-	}
+	r.Identity = sanitizeRuntimeIdentity(r.Identity)
+	r.Activity = sanitizeRuntimeActivity(r.Activity, r.LocalAttemptID, r.Generation)
 	if l := r.Landing; l != nil {
 		if len(l.ConflictFiles) > 1024 {
 			return nativeRejection(hubapi.NativePublicInvalid("Too many landing conflict files"), "runtime_validation", "data.runtime.landing")
@@ -143,15 +122,7 @@ func ValidateNativeRuntime(nativeRejection func(error, string, string) error, va
 				return nativeRejection(hubapi.NativePublicInvalid("Invalid landing conflict file"), "runtime_validation", "data.runtime.landing")
 			}
 		}
-		if len(l.Pipeline) > 1024 || l.PipelineDropped < 0 {
-			return nativeRejection(hubapi.NativePublicInvalid("Invalid landing timing population"), "runtime_validation", "data.runtime.landing")
-		}
-		for _, timing := range l.Pipeline {
-			if !timing.Valid() {
-				return nativeRejection(hubapi.NativePublicInvalid("Invalid landing timing"), "runtime_validation", "data.runtime.landing")
-			}
-		}
-		l.Pipeline = gate.PublicPipeline(l.Pipeline)
+		l.Pipeline, l.PipelineDropped = sanitizeRuntimePipeline(l.Pipeline, l.PipelineDropped)
 		if l.Path != "" && !slices.Contains([]string{"clean_push", "batch_member", "rebase_short_validation", "rebase_push", "merge_resolution_pending", "merge_resolution", "merge_resolution_failed"}, l.Path) || len(l.Packages) > 1024 {
 			return nativeRejection(hubapi.NativePublicInvalid("Invalid landing validation scope"), "runtime_validation", "data.runtime.landing")
 		}
@@ -184,26 +155,13 @@ func ValidateNativeRuntime(nativeRejection func(error, string, string) error, va
 			return nativeRejection(hubapi.NativePublicInvalid("Invalid landing refusal"), "runtime_validation", "data.runtime.landing")
 		}
 	}
-	if r.REST != nil {
-		if len(r.REST.Windows) > 64 || len(r.REST.Divergences) > 64 || r.REST.Requests < 0 || r.REST.WindowsDropped < 0 || r.REST.DivergencesDropped < 0 {
-			return nativeRejection(hubapi.NativePublicInvalid("REST evidence exceeds its bound"), "runtime_validation", "data.runtime.rest")
-		}
-		r.REST.Source = "ordinary_response_headers"
-		r.REST.Coverage = "selected_client_only; subprocesses_other_clients_hosts_and_account_consumer_attribution_unavailable"
-		for i := range r.REST.Windows {
-			w := &r.REST.Windows[i]
-			if !validNativeRESTCredential(w.CredentialIdentity) || !slices.Contains([]string{"core", "search", "graphql", "integration_manifest", "unknown", ""}, w.Resource) || !slices.Contains([]string{"search", "label issues", "repository issues", "issue comments", "issue field values", "issue dependencies", "issue reads", "pull requests", "reviews", "mutations", "workflow runs", "check run annotations", "check runs", "commit statuses", "other"}, w.EndpointFamily) || w.Requests < 0 {
-				return nativeRejection(hubapi.NativePublicInvalid("Invalid REST operation evidence"), "runtime_validation", "data.runtime.rest")
-			}
-			w.BudgetScope = "native_landing"
-		}
-		for _, d := range r.REST.Divergences {
-			if !validNativeRESTCredential(d.CredentialIdentity) || !slices.Contains([]string{"core", "search", "graphql", "integration_manifest", "unknown", ""}, d.Resource) || !slices.Contains([]string{"expected_shared_credential", "unattributed"}, d.Attribution) || d.ObservedRequests < 0 || d.DetentRequests < 0 || d.AttributedRequests < 0 || d.UnattributedRequests < 0 {
-				return nativeRejection(hubapi.NativePublicInvalid("Invalid REST attribution evidence"), "runtime_validation", "data.runtime.rest")
-			}
+	r.REST = sanitizeRuntimeREST(r.REST)
+	if r.GitHub != nil && validateNativeGitHubScope != nil {
+		if err := validateNativeGitHubScope(r.GitHub); err != nil {
+			r.GitHub = nil
 		}
 	}
-	return nativeRejection(validateNativeGitHubScope(r.GitHub), "runtime_validation", "data.runtime.github")
+	return nil
 }
 
 func (d RuntimeDeps) GetNativeExplanation(c echo.Context) error {
@@ -280,6 +238,129 @@ func (d RuntimeDeps) GetNativeRuntime(c echo.Context) error {
 func (d RuntimeDeps) ReadNativeRuntime(ctx context.Context, scope hubscope.NativeScope, item, attemptID string, admission ...tracker.NativeAdmissionContext) (tracker.NativeRuntimeEvidence, error) {
 	ctx = d.RequestDetails(d.DetailContext(ctx))
 	return d.ReadNativeRuntimeTenant(ctx, scope, item, attemptID, admission...)
+}
+
+func sanitizeRuntimePipeline(timings []gate.PipelineTiming, dropped int) ([]gate.PipelineTiming, int) {
+	if dropped < 0 {
+		dropped = 0
+	}
+	if len(timings) == 0 {
+		return nil, dropped
+	}
+	out := make([]gate.PipelineTiming, 0, min(len(timings), 1024))
+	for _, timing := range timings {
+		if !timing.Valid() || len(out) >= 1024 {
+			dropped++
+			continue
+		}
+		out = append(out, timing.Public())
+	}
+	if len(out) == 0 {
+		return nil, dropped
+	}
+	return out, dropped
+}
+
+func sanitizeRuntimeActivity(activity *workflowmetrics.ActivityProfile, localAttemptID int64, generation uint64) *workflowmetrics.ActivityProfile {
+	if activity == nil {
+		return nil
+	}
+	if activity.Schema != 1 || activity.AttemptID != localAttemptID || activity.Generation != generation {
+		return nil
+	}
+	copyProfile := *activity
+	if len(copyProfile.Spans) > 1024 {
+		dropped := len(copyProfile.Spans) - 1024
+		copyProfile.ProjectionOmitted += uint64(dropped)
+		copyProfile.Spans = copyProfile.Spans[dropped:]
+	}
+	if len(copyProfile.Sources) > 64 {
+		copyProfile.Sources = copyProfile.Sources[:64]
+	}
+	profile := workflowmetrics.PublicActivityProfile(copyProfile)
+	return &profile
+}
+
+func sanitizeRuntimeREST(rest *tracker.NativeRESTEvidence) *tracker.NativeRESTEvidence {
+	if rest == nil {
+		return nil
+	}
+	copyREST := *rest
+	if copyREST.Requests < 0 {
+		copyREST.Requests = 0
+	}
+	if copyREST.WindowsDropped < 0 {
+		copyREST.WindowsDropped = 0
+	}
+	if copyREST.DivergencesDropped < 0 {
+		copyREST.DivergencesDropped = 0
+	}
+	copyREST.Source = "ordinary_response_headers"
+	copyREST.Coverage = "selected_client_only; subprocesses_other_clients_hosts_and_account_consumer_attribution_unavailable"
+	windows := make([]tracker.NativeRESTWindow, 0, min(len(rest.Windows), 64))
+	for _, w := range rest.Windows {
+		if !validNativeRESTCredential(w.CredentialIdentity) ||
+			!slices.Contains([]string{"core", "search", "graphql", "integration_manifest", "unknown", ""}, w.Resource) ||
+			!slices.Contains([]string{"search", "label issues", "repository issues", "issue comments", "issue field values", "issue dependencies", "issue reads", "pull requests", "reviews", "mutations", "workflow runs", "check run annotations", "check runs", "commit statuses", "other"}, w.EndpointFamily) ||
+			w.Requests < 0 ||
+			len(windows) >= 64 {
+			copyREST.WindowsDropped++
+			continue
+		}
+		w.BudgetScope = "native_landing"
+		windows = append(windows, w)
+	}
+	if len(windows) == 0 {
+		windows = nil
+	}
+	copyREST.Windows = windows
+	divergences := make([]tracker.NativeRESTDivergence, 0, min(len(rest.Divergences), 64))
+	for _, d := range rest.Divergences {
+		if !validNativeRESTCredential(d.CredentialIdentity) ||
+			!slices.Contains([]string{"core", "search", "graphql", "integration_manifest", "unknown", ""}, d.Resource) ||
+			!slices.Contains([]string{"expected_shared_credential", "unattributed"}, d.Attribution) ||
+			d.ObservedRequests < 0 || d.DetentRequests < 0 || d.AttributedRequests < 0 || d.UnattributedRequests < 0 ||
+			len(divergences) >= 64 {
+			copyREST.DivergencesDropped++
+			continue
+		}
+		divergences = append(divergences, d)
+	}
+	if len(divergences) == 0 {
+		divergences = nil
+	}
+	copyREST.Divergences = divergences
+	if copyREST.Requests == 0 && len(copyREST.Windows) == 0 && len(copyREST.Divergences) == 0 && copyREST.WindowsDropped == 0 && copyREST.DivergencesDropped == 0 {
+		return nil
+	}
+	return &copyREST
+}
+
+func sanitizeRuntimeIdentity(identity agentidentity.Identity) agentidentity.Identity {
+	identity = identity.Normalize()
+	identity.Route = ""
+	identity.Selection = agentidentity.Selection{}
+	for _, field := range []*string{
+		&identity.BackendID,
+		&identity.BackendKind,
+		&identity.Role,
+	} {
+		if *field != "" && !ValidExecutionName(*field) {
+			*field = ""
+		}
+	}
+	for _, field := range []*agentidentity.Value{
+		&identity.Provider,
+		&identity.RequestedModel,
+		&identity.ResolvedModel,
+		&identity.ReasoningEffort,
+		&identity.ServiceTier,
+	} {
+		if field.Value != "" && !ValidExecutionName(field.Value) {
+			*field = agentidentity.Value{}
+		}
+	}
+	return identity
 }
 
 func validNativeRuntimePhase(phase string) bool {

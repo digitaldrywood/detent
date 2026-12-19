@@ -134,7 +134,7 @@ func TestUnfinishedSessionsRetainConfiguredDispatch(t *testing.T) {
 			issue.Comments = []connector.IssueComment{{Body: "## Codex Workpad\n```detent-status\nschema: 1\nstatus: in_progress\nblockers: []\nhuman_action: null\n```\nRebased only; implementation remains outstanding."}}
 			cfg := laneMutationTestConfig()
 			db, id := openLaneMutationTestStore(t, t.Context(), cfg.Project.ID, issue, now.Add(-time.Hour))
-			tracker := &attemptTriageConnector{implementProgressConnector: implementProgressConnector{refreshed: issue, hydrated: issue}}
+			tracker := &recordingProgressConnector{implementProgressConnector: implementProgressConnector{refreshed: issue, hydrated: issue}}
 			orch := newLaneMutationTestOrchestrator(cfg, tracker, db, db, now)
 			state := newState(cfg)
 			for i := range 3 {
@@ -165,7 +165,7 @@ func TestUnfinishedSessionsRetainConfiguredDispatch(t *testing.T) {
 				}
 			}
 			orch = newLaneMutationTestOrchestrator(cfg, tracker, db, db, now.Add(time.Hour))
-			orch.supervisor = newTestSupervisor(t, attemptTriageRunner{}, cfg)
+			orch.supervisor = newTestSupervisor(t, completedStubRunner{}, cfg)
 			orch.runResults = make(chan runpkg.Completion, 1)
 			state = newState(cfg)
 			if !orch.dispatchIssue(t.Context(), &state, issue, 4, now.Add(time.Hour), "") {

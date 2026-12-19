@@ -108,9 +108,10 @@ func TestNativeSourceRework(t *testing.T) {
 			c.SecurityAudit = &tracker.SecurityAuditReview{VersionID: "v2", Verdict: "rework", Run: securityaudit.Run{HeadSHA: "head2"}}
 		}},
 		{name: "wait", change: func(c *NativeChange) { c.Validator.Verdict = "wait" }},
-		{name: "infrastructure", change: func(c *NativeChange) { c.Error = "provider unavailable" }},
-		{name: "review infrastructure", change: func(c *NativeChange) { c.ImplementationReviewError = "provider unavailable" }},
-		{name: "source custody", change: func(c *NativeChange) { c.VersionError = "source unavailable" }},
+		{name: "infrastructure without findings", change: func(c *NativeChange) { c.Validator = nil; c.Error = "provider unavailable" }},
+		{name: "review infrastructure without findings", change: func(c *NativeChange) { c.Validator = nil; c.ImplementationReviewError = "provider unavailable" }},
+		{name: "review infrastructure does not suppress confirmed findings", want: true, change: func(c *NativeChange) { c.ImplementationReviewError = "provider unavailable" }},
+		{name: "source custody unpublished", change: func(c *NativeChange) { c.VersionID = ""; c.VersionError = "source unavailable" }},
 		{name: "stale policy", change: func(c *NativeChange) { c.VersionError, c.VersionCode = "stale policy", "policy_mismatch" }},
 		{name: "landing failure", change: func(c *NativeChange) { c.Landing = &NativeLanding{GateFailed: true} }},
 		{name: "blocked", message: "```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: Supply access\n```"},
@@ -157,7 +158,9 @@ func (e *phaseCheckoutExecution) PhaseReceipts(context.Context, string) (*tracke
 
 type phaseCompletionExecution struct {
 	phaseCheckoutExecution
-	publication tracker.NativePhaseReceipt
+	publication          tracker.NativePhaseReceipt
+	reconciledCheckpoint *tracker.NativeCheckpoint
+	reconcileCalls       int
 }
 
 func (e *phaseCompletionExecution) VerifyPhaseAuthority(ctx context.Context) error {
@@ -166,6 +169,13 @@ func (e *phaseCompletionExecution) VerifyPhaseAuthority(ctx context.Context) err
 
 func (e *phaseCompletionExecution) RecordPhaseReceipt(_ context.Context, phase, branch, head, tree, _ string) error {
 	e.publication = tracker.NativePhaseReceipt{Phase: phase, Branch: branch, HeadSHA: head, TreeSHA: tree}
+	return nil
+}
+
+func (e *phaseCompletionExecution) ReconcilePublication(_ context.Context, checkpoint tracker.NativeCheckpoint) error {
+	e.reconcileCalls++
+	cp := checkpoint
+	e.reconciledCheckpoint = &cp
 	return nil
 }
 
@@ -405,6 +415,378 @@ func TestReplacementImplementationVerifiesCheckoutAfterHook(t *testing.T) {
 				if err != nil || string(got) != "unstaged work\n" {
 					t.Fatalf("retained worktree = %q, error=%v", got, err)
 				}
+			}
+		})
+	}
+}
+
+func TestColdRecoveryFromCurrentHubReceipts(t *testing.T) {
+	t.Parallel()
+	const policyID = "pol-cold-recovery"
+
+	for _, tc := range []struct {
+		name               string
+		omitReceipts       bool
+		moveBase           bool
+		humanComment       bool
+		ambiguousGitPush   bool
+		omittedRead        []string
+		wantAgentCalls     int
+		wantReconcileCalls int
+	}{
+		{
+			name:           "bound receipt with partial history resumes without local files or coding",
+			wantAgentCalls: 0,
+		},
+		{
+			name:           "moved base invalidates stale bound receipt and re-implements on new base",
+			moveBase:       true,
+			wantAgentCalls: 1,
+		},
+		{
+			name:           "partial history without bound receipt does not infer approval",
+			omitReceipts:   true,
+			wantAgentCalls: 1,
+		},
+		{
+			name:           "new human direction invalidates bound receipt",
+			humanComment:   true,
+			wantAgentCalls: 1,
+		},
+		{
+			name:           "omitted feedback does not infer approval from bound receipt",
+			omittedRead:    []string{"discussion"},
+			wantAgentCalls: 1,
+		},
+		{
+			name:               "ambiguous git push checkpoint retains publication reconciliation priority over bound receipt",
+			ambiguousGitPush:   true,
+			wantAgentCalls:     1,
+			wantReconcileCalls: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			source := initRunnerSourceRepo(t)
+			remote := gitfixture.AddOrigin(t, source, runRunnerGit)
+			originBackend, err := workspace.NewLocalGit(workspace.LocalGitOptions{
+				ProcessSource: emptyProcessSource,
+				Root:          filepath.Join(t.TempDir(), "runner-a"),
+				SourceRoot:    source,
+				AutoBranch:    true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			prior := workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}
+			replacement := workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_22222222222222222222222222222222"}
+			issue := connector.Issue{ID: "wi_cold", Identifier: "prj_example#42", State: "In Progress", Description: "## Acceptance Criteria\n- Preserve cold recovery\n"}
+			seedIssue := runworkspace.Issue(prior.Project, issue)
+			seedIssue.AttemptWorkspace = prior
+			seed, err := originBackend.Create(t.Context(), seedIssue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeLocalProgressFile(t, seed.Path, "cold-work.txt", "implemented on runner A\n")
+			runRunnerGit(t, seed.Path, "add", "cold-work.txt")
+			runRunnerGit(t, seed.Path, "commit", "-m", "implement work on runner A")
+			head := strings.TrimSpace(runRunnerGit(t, seed.Path, "rev-parse", "HEAD"))
+			tree := strings.TrimSpace(runRunnerGit(t, seed.Path, "rev-parse", "HEAD^{tree}"))
+			branch := seed.PublishBranch()
+			runRunnerGit(t, seed.Path, "push", "origin", "HEAD:refs/heads/"+branch)
+
+			var newBase string
+			if tc.moveBase {
+				writeLocalProgressFile(t, source, "base-update.txt", "moved base\n")
+				runRunnerGit(t, source, "add", "base-update.txt")
+				runRunnerGit(t, source, "commit", "-m", "advance target base")
+				runRunnerGit(t, source, "push", "origin", "main")
+				newBase = strings.TrimSpace(runRunnerGit(t, remote, "rev-parse", "refs/heads/main"))
+			}
+
+			coldBackend, err := workspace.NewLocalGit(workspace.LocalGitOptions{
+				ProcessSource: emptyProcessSource,
+				Root:          filepath.Join(t.TempDir(), "runner-b-empty"),
+				SourceRoot:    source,
+				AutoBranch:    true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			recovery := tracker.NativeRecovery{
+				Lease: tracker.NativeLease{ID: "lease_runner_b", MachineID: "runner-b", FencingToken: 2, PolicyID: policyID},
+				Issue: tracker.NativeIssue{Title: issue.Title, Body: issue.Description},
+			}
+			digest := tracker.PhaseInputDigest("implement", head, tree, policyID, tracker.NativeStepReviewState(recovery), "")
+			if tc.moveBase {
+				recovery.Change = &tracker.NativeChangeReference{ChangeID: "chg_1", VersionID: "ver_1", HeadSHA: head}
+				recovery.Attempts = []tracker.NativeAttempt{
+					{
+						Status: "succeeded",
+						NativeRunData: tracker.NativeRunData{
+							AttemptID:    "attempt_landing_refusal",
+							FencingToken: 1,
+							Runtime: &tracker.NativeRuntimeObservation{
+								Landing: &tracker.NativeLandingReceipt{
+									ChangeID:    "chg_1",
+									VersionID:   "ver_1",
+									HeadSHA:     head,
+									RefusalKind: workspace.LandRefusalBaseMoved,
+									BaseSHA:     newBase,
+								},
+							},
+						},
+					},
+				}
+			}
+			if tc.humanComment {
+				recovery.Discussion = []tracker.NativeComment{
+					{
+						ID:        "comment_human",
+						Actor:     tracker.Actor{Kind: "human", PrincipalID: "user_1"},
+						Body:      "Please also add an edge-case check.",
+						CreatedAt: time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC),
+					},
+				}
+			}
+			if tc.ambiguousGitPush {
+				recovery.Attempts = append(recovery.Attempts, tracker.NativeAttempt{
+					Status: "interrupted",
+					NativeRunData: tracker.NativeRunData{
+						AttemptID:    prior.Attempt,
+						FencingToken: 1,
+					},
+					Checkpoint: &tracker.NativeCheckpoint{
+						HeadSHA:        head,
+						ExternalEffect: "git_push",
+						EffectID:       "eff_ambiguous_push",
+						EffectState:    "ambiguous",
+					},
+				})
+			}
+			if len(tc.omittedRead) > 0 {
+				recovery.Read = &tracker.NativeRecoveryRead{Omitted: tc.omittedRead}
+			}
+
+			receipt := tracker.NativePhaseReceipt{
+				Mutation:    tracker.Mutation{LeaseID: "lease_runner_a", FencingToken: 1},
+				Phase:       "implement",
+				AttemptID:   prior.Attempt,
+				Branch:      branch,
+				HeadSHA:     head,
+				TreeSHA:     tree,
+				PolicyID:    policyID,
+				InputDigest: digest,
+			}
+			continuation := tracker.NativePhaseContinuation{
+				RepositoryURL: remote,
+				NextPhase:     "project_gate",
+				LastPushed:    &receipt,
+			}
+			if !tc.omitReceipts {
+				continuation.Receipts = []tracker.NativePhaseReceipt{receipt}
+			}
+			if tc.moveBase {
+				continuation.PublishedChangeReceipt = &receipt
+			}
+
+			execution := &phaseCompletionExecution{
+				phaseCheckoutExecution: phaseCheckoutExecution{
+					testExecution: &testExecution{recovery: recovery},
+					continuation:  continuation,
+				},
+			}
+			agent := &resolvingReworkAgent{staged: true, t: t}
+			cfg := config.Default()
+			cfg.Tracker.Kind = config.TrackerHubNative
+			cfg.Policy.ID = policyID
+			r, err := NewRunner(Dependencies{
+				Workflow:      config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+				ProjectID:     prior.Project,
+				Workspace:     coldBackend,
+				AgentBackend:  agent,
+				ProcessSource: emptyProcessSource,
+				Store:         newNativeSessionOwner(policy.Descriptor{}).client(replacement.Attempt),
+				Logger:        slog.New(slog.DiscardHandler),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := r.Run(t.Context(), RunRequest{
+				ProjectID:        prior.Project,
+				Mode:             RunModeImplement,
+				Execution:        execution,
+				Issue:            issue,
+				AttemptWorkspace: replacement,
+			})
+			if err != nil || result.FinalState != FinalStateCompleted {
+				t.Fatalf("Run() result=%+v err=%v", result, err)
+			}
+			if agent.calls != tc.wantAgentCalls {
+				t.Fatalf("agent calls = %d, want %d", agent.calls, tc.wantAgentCalls)
+			}
+			if execution.reconcileCalls != tc.wantReconcileCalls {
+				t.Fatalf("reconcile calls = %d, want %d", execution.reconcileCalls, tc.wantReconcileCalls)
+			}
+			if tc.ambiguousGitPush && (execution.reconciledCheckpoint == nil || execution.reconciledCheckpoint.ExternalEffect != "git_push" || execution.reconciledCheckpoint.EffectState != "ambiguous") {
+				t.Fatalf("reconciled checkpoint = %+v, want ambiguous git_push", execution.reconciledCheckpoint)
+			}
+			if tc.moveBase {
+				gotBase := strings.TrimSpace(runRunnerGit(t, agent.request.Workspace, "merge-base", "HEAD", newBase))
+				if gotBase != newBase {
+					t.Fatalf("rebased merge-base = %s, want %s", gotBase, newBase)
+				}
+			}
+		})
+	}
+}
+
+func TestMustScheduleImplementationForContinuationInvalidation(t *testing.T) {
+	t.Parallel()
+	const policyID = "pol-1"
+	head := strings.Repeat("1", 40)
+	tree := strings.Repeat("2", 40)
+	baseSHA := strings.Repeat("3", 40)
+	baseTime := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	completeBody := "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
+
+	tests := []struct {
+		name         string
+		mutate       func(*tracker.NativeRecovery, *tracker.NativePhaseContinuation)
+		wantMustImpl bool
+	}{
+		{
+			name:         "valid bound receipt allows review continuation without re-implementing",
+			mutate:       func(*tracker.NativeRecovery, *tracker.NativePhaseContinuation) {},
+			wantMustImpl: false,
+		},
+		{
+			name: "contradictory receipt input digest invalidates continuation despite matching step history",
+			mutate: func(_ *tracker.NativeRecovery, cont *tracker.NativePhaseContinuation) {
+				cont.Receipts[0].InputDigest = "obsolete"
+			},
+			wantMustImpl: true,
+		},
+		{
+			name: "contradictory receipt tree SHA invalidates continuation despite matching step history",
+			mutate: func(_ *tracker.NativeRecovery, cont *tracker.NativePhaseContinuation) {
+				cont.Receipts[0].TreeSHA = baseSHA
+			},
+			wantMustImpl: true,
+		},
+		{
+			name: "contradictory receipt policy ID invalidates continuation despite matching step history",
+			mutate: func(_ *tracker.NativeRecovery, cont *tracker.NativePhaseContinuation) {
+				cont.Receipts[0].PolicyID = "old"
+			},
+			wantMustImpl: true,
+		},
+		{
+			name: "ambiguous git push checkpoint invalidates continuation so publication reconciliation runs",
+			mutate: func(r *tracker.NativeRecovery, _ *tracker.NativePhaseContinuation) {
+				r.Attempts[0].Checkpoint = &tracker.NativeCheckpoint{
+					HeadSHA:        head,
+					ExternalEffect: "git_push",
+					EffectID:       "eff-1",
+					EffectState:    "ambiguous",
+				}
+			},
+			wantMustImpl: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			recovery := tracker.NativeRecovery{
+				Lease: tracker.NativeLease{ID: "lease-2", FencingToken: 2, PolicyID: policyID},
+				Issue: tracker.NativeIssue{Title: "Example issue", Body: "## Acceptance Criteria\n- A\n"},
+				ChangeDetail: &tracker.ChangeDetail{
+					Change: tracker.ChangeRequest{ID: "chg-1", CurrentVersion: "ver-1"},
+					Versions: []tracker.ChangeVersion{
+						{
+							ID:        "ver-1",
+							CreatedAt: baseTime,
+							ChangeVersionInput: tracker.ChangeVersionInput{
+								HeadSHA:   head,
+								AttemptID: "att-1",
+								PolicyID:  policyID,
+							},
+						},
+					},
+				},
+			}
+			reviewState := tracker.NativeStepReviewState(recovery)
+			recovery.Attempts = []tracker.NativeAttempt{
+				{
+					Status: "interrupted",
+					NativeRunData: tracker.NativeRunData{
+						AttemptID: "att-1",
+						Steps: []tracker.NativeStepReceipt{
+							{
+								Step:           "agent_turn",
+								PolicyID:       policyID,
+								CompletedAt:    baseTime,
+								CompletionBody: completeBody,
+								ReviewState:    reviewState,
+								Source:         tracker.NativeCheckpoint{HeadSHA: head, WorkspaceDigest: "digest-1"},
+							},
+						},
+					},
+				},
+			}
+			digest := tracker.PhaseInputDigest("implement", head, tree, policyID, reviewState, "")
+			receipt := tracker.NativePhaseReceipt{
+				Mutation:    tracker.Mutation{LeaseID: "lease-1", FencingToken: 1},
+				Phase:       "implement",
+				AttemptID:   "att-1",
+				Branch:      "detent/example",
+				HeadSHA:     head,
+				TreeSHA:     tree,
+				PolicyID:    policyID,
+				InputDigest: digest,
+			}
+			cont := &tracker.NativePhaseContinuation{
+				NextPhase:  "project_gate",
+				LastPushed: &receipt,
+				Receipts:   []tracker.NativePhaseReceipt{receipt},
+			}
+			tc.mutate(&recovery, cont)
+
+			cfg := config.Default()
+			cfg.Policy.ID = policyID
+			r, err := NewRunner(Dependencies{
+				Workflow:     config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+				Workspace:    &fakeWorkspaceBackend{},
+				AgentBackend: &releaseDeliveryAgent{},
+				Logger:       slog.New(slog.DiscardHandler),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			run := &runnerRun{
+				r:        r,
+				workflow: config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+				mode:     RunModeImplement,
+				req: RunRequest{
+					Mode:              RunModeImplement,
+					Execution:         &testExecution{recovery: recovery},
+					Issue:             connector.Issue{ID: "wi_1", Identifier: "prj_example#1", Description: recovery.Issue.Body},
+					phaseReceipts:     true,
+					phaseContinuation: cont,
+				},
+			}
+			got, err := run.mustScheduleImplementationForContinuation(t.Context(), tracker.NativeChangeReference{
+				ChangeID:  "chg-1",
+				VersionID: "ver-1",
+				HeadSHA:   head,
+			})
+			if err != nil {
+				t.Fatalf("mustScheduleImplementationForContinuation() error = %v", err)
+			}
+			if got != tc.wantMustImpl {
+				t.Fatalf("mustScheduleImplementationForContinuation() = %v, want %v", got, tc.wantMustImpl)
 			}
 		})
 	}

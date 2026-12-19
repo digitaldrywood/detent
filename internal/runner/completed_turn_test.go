@@ -405,7 +405,7 @@ func TestNativeCompletedTurnRetry(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			message := "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
-			backend := &completedExecutionWorkspace{retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Branch: "native"}, recoveryStates: []workspace.RecoveryState{{HeadSHA: "completed-head", WorkspaceFingerprint: "completed-digest"}}}}}
+			backend := &completedExecutionWorkspace{retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Branch: "native"}, recoveryStates: []workspace.RecoveryState{{HeadSHA: "completed-head", WorkspaceFingerprint: "completed-digest", DiffStat: workspace.DiffStat{TreeSHA: strings.Repeat("a", 40)}}}}}}
 			var independentBase string
 			if test.independentGate {
 				source := initRunnerSourceRepo(t)
@@ -860,7 +860,7 @@ func TestCompletedNativeTurnFinalization(t *testing.T) {
 				defer cancel()
 				ctx, stopOperator := context.WithCancelCause(ctx)
 				defer stopOperator(context.Canceled)
-				backend := &completedExecutionWorkspace{retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Branch: "native"}, recoveryStates: []workspace.RecoveryState{{HeadSHA: "completed-head", WorkspaceFingerprint: "completed-digest"}}}}}
+				backend := &completedExecutionWorkspace{retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Branch: "native"}, recoveryStates: []workspace.RecoveryState{{HeadSHA: "completed-head", WorkspaceFingerprint: "completed-digest", DiffStat: workspace.DiffStat{TreeSHA: strings.Repeat("a", 40)}}}}}}
 				execution := &finalizingTestExecution{publicationDelay: test.publicationDelay, validatorDelay: test.validatorDelay, observeLanding: test.publicationDelay > 0 || test.validatorDelay > 0}
 				if test.publicationRevoked {
 					execution.onPublication = func() { execution.validateErr = ErrExecutionAuthorityUnavailable }
@@ -1070,7 +1070,7 @@ func TestCompletedNativeTurnReapFailure(t *testing.T) {
 		{name: "failed turn keeps its failure", turnErr: turnFailure},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			backend := &completedExecutionWorkspace{retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Branch: "native"}, recoveryStates: []workspace.RecoveryState{{HeadSHA: "completed-head", WorkspaceFingerprint: "completed-digest"}}}}}
+			backend := &completedExecutionWorkspace{retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Branch: "native"}, recoveryStates: []workspace.RecoveryState{{HeadSHA: "completed-head", WorkspaceFingerprint: "completed-digest", DiffStat: workspace.DiffStat{TreeSHA: strings.Repeat("a", 40)}}}}}}
 			execution := &finalizingTestExecution{}
 			agent := &completedTurnBackend{fakeCodexClient: fakeCodexClient{err: test.turnErr, result: AgentTurnResult{ThreadID: "finished-thread", SessionID: "finished-session"}, updates: []AgentUpdate{{Type: AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 1234}}, {Type: AgentUpdateTurnCompleted, Status: "completed"}}}, afterTurn: func() {}}
 			var logs bytes.Buffer

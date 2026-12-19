@@ -14,18 +14,22 @@ import (
 
 const ForceFileTokenStorageEnv = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
 
-func (b *AgentBackend) applyHomeEnvironment(cmd *exec.Cmd) error {
-	if b.options.Home == "" {
+func ApplyHomeEnvironment(cmd *exec.Cmd, home string) error {
+	if home == "" {
 		return nil
 	}
-	if err := ensureDarwinKeychains(runtime.GOOS, b.options.Home, os.UserHomeDir); err != nil {
+	if err := ensureDarwinKeychains(runtime.GOOS, home, os.UserHomeDir); err != nil {
 		return err
 	}
 	procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: map[string]string{
-		"HOME":                   b.options.Home,
+		"HOME":                   home,
 		ForceFileTokenStorageEnv: "1",
 	}})
 	return nil
+}
+
+func (b *AgentBackend) applyHomeEnvironment(cmd *exec.Cmd) error {
+	return ApplyHomeEnvironment(cmd, b.options.Home)
 }
 
 func ensureDarwinKeychains(goos, customHome string, userHomeDir func() (string, error)) error {

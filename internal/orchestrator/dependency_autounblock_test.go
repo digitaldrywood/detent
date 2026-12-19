@@ -724,7 +724,7 @@ func TestTickAutoUnblockIgnoresPersistedReworkLimit(t *testing.T) {
 
 func TestDependencyAutoUnblockIgnoresHistoricalReason(t *testing.T) {
 	t.Parallel()
-	for _, reason := range []string{attemptAllowanceExhaustedReason, "workpad_blocker"} {
+	for _, reason := range []string{"attempt_allowance_exhausted", "workpad_blocker"} {
 		for _, native := range []bool{false, true} {
 			source := "body"
 			if native {

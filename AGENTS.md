@@ -82,6 +82,7 @@ Use the selected project's actual tracker and supplied context. A GitHub reposit
 
 Detent is a thin high-level orchestrator: the Hub owns the Kanban board, dashboard observability, fenced item leases, and publish/landing safety, while the AI does the heavy lifting by following `WORKFLOW.md`, `AGENTS.md`, and project skills. Detent's self-protection mechanisms (brakes, breakers, leases, recovery sweeps, revocations, reconcilers) interact and cause most incidents, so keep the harness thin and never grow the mechanism set.
 
+- Always prefer removing or simplifying harness/orchestrator code over adding new guards, state layers, or refusals. When fixing a stall, wedge, or rejection, delete or collapse the machinery causing it and let the AI session make situational decisions instead of adding Go-side state machines or hard rejections on non-safety/observability fields.
 - INV-3: a change that adds or expands a mechanism removes or consolidates an existing one in the same change. "Add a guard for the new case" is not a fix.
 - Never re-introduce a retired gate, approval check, or blocker to satisfy a failing legacy test. Check `git log` on the failing path first; when a mechanism was intentionally removed, update or delete the obsolete test instead of reverting production code.
 - Do not add configuration keys, CLI subcommands or dashboard surfaces to work around a mechanism. Fix or remove the mechanism.

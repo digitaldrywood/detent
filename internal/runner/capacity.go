@@ -84,6 +84,17 @@ type CapacityStatusController interface {
 	BackendCapacityStatus(backendcapacity.Scope, *telemetry.RateLimits) (CapacityStatus, bool)
 }
 
+func (r *Runner) observedAccount(backendID string, backendConfig config.AgentBackend) string {
+	if r == nil || r.providerUsage == nil {
+		return ""
+	}
+	snap := r.providerUsage.SnapshotForIdentity(backendID, config.ProviderIdentity(backendConfig))
+	if snap.AccountState == "signed_out" {
+		return ""
+	}
+	return strings.TrimSpace(snap.AccountLabel)
+}
+
 func (r *Runner) CapacityScope(req RunRequest) (backendcapacity.Scope, bool) {
 	workflow, runtime, _, _ := r.runtimeSnapshot()
 	role := req.executionRole()
@@ -91,7 +102,9 @@ func (r *Runner) CapacityScope(req RunRequest) (backendcapacity.Scope, bool) {
 	if err != nil {
 		return backendcapacity.Scope{}, false
 	}
-	return configuredCapacityScope(selection, backendConfig, agentidentity.Identity{}), true
+	scope := configuredCapacityScope(selection, backendConfig, agentidentity.Identity{})
+	scope.Account = r.observedAccount(selection.BackendID, backendConfig)
+	return scope.Normalize(), true
 }
 
 func (r *Runner) ClassifyCapacityError(
@@ -109,7 +122,7 @@ func (r *Runner) ClassifyCapacityError(
 	if selectionErr != nil {
 		return nil, false
 	}
-	classified := classifyAgentCapacityError(backend, selection, backendConfig, agentidentity.Identity{}, err, rateLimits, now)
+	classified := r.classifyCapacityError(backend, selection, backendConfig, agentidentity.Identity{}, err, rateLimits, now)
 	capacityErr, ok := backendcapacity.As(classified)
 	return capacityErr, ok
 }
@@ -125,7 +138,9 @@ func (r *Runner) ValidatorCapacityScope(req ValidatorRequest) (backendcapacity.S
 	if err != nil {
 		return backendcapacity.Scope{}, false
 	}
-	return configuredCapacityScope(selection, backendConfig, agentidentity.Identity{}), true
+	scope := configuredCapacityScope(selection, backendConfig, agentidentity.Identity{})
+	scope.Account = r.observedAccount(selection.BackendID, backendConfig)
+	return scope.Normalize(), true
 }
 
 func (r *Runner) BackendCapacityStatus(
@@ -144,6 +159,36 @@ func (r *Runner) BackendCapacityStatus(
 	return provider.CapacityStatus(rateLimits)
 }
 
+func (r *Runner) classifyCapacityError(
+	backend AgentBackend,
+	selection agentselect.RouteSelection,
+	backendConfig config.AgentBackend,
+	identity agentidentity.Identity,
+	err error,
+	rateLimits *telemetry.RateLimits,
+	now time.Time,
+) error {
+	classified := classifyAgentCapacityError(backend, selection, backendConfig, identity, err, rateLimits, now)
+	capacityErr, ok := backendcapacity.As(classified)
+	if !ok {
+		return classified
+	}
+	if capacityErr.Scope.Account == "" {
+		if account := r.observedAccount(selection.BackendID, backendConfig); account != "" {
+			capacityErr.Scope.Account = account
+			classified = backendcapacity.NewError(capacityErr.Scope, capacityErr.Details, capacityErr.Err)
+		}
+	}
+	if capacityErr.Details.Type == backendcapacity.ErrorTypeUsageLimit && r != nil && r.providerUsage != nil {
+		var resetAt time.Time
+		if capacityErr.Details.ResetAt != nil {
+			resetAt = capacityErr.Details.ResetAt.UTC()
+		}
+		r.providerUsage.ObserveUsageLimitForIdentity(selection.BackendID, config.ProviderIdentity(backendConfig), resetAt, now)
+	}
+	return classified
+}
+
 func classifyAgentCapacityError(
 	backend AgentBackend,
 	selection agentselect.RouteSelection,
@@ -155,15 +200,12 @@ func classifyAgentCapacityError(
 ) error {
 	var capacityErr *backendcapacity.Error
 	if errors.As(err, &capacityErr) {
-		if capacityErr.Details.Type == backendcapacity.ErrorTypeUsageLimit {
-			return capacityErr.Err
-		}
 		return err
 	}
 	if err != nil {
 		if classifier, ok := backend.(AgentCapacityClassifier); ok {
 			scope := configuredCapacityScope(selection, backendConfig, identity)
-			if details, classified := classifier.ClassifyCapacityError(err, nil, now); classified && details.Type != backendcapacity.ErrorTypeUsageLimit {
+			if details, classified := classifier.ClassifyCapacityError(err, nil, now); classified {
 				if scope.Hosted() || backendcapacity.IsStartupFailureKind(details.Kind) {
 					return backendcapacity.NewError(scope, details, err)
 				}

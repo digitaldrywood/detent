@@ -1523,6 +1523,13 @@ proposed action exceeds authorization; never automatically dismiss candidates.
 This decision does not grant filing permission or confirm native issue-contract
 sections on behalf of a human.
 Tokens expire after one hour; expired filings need a new request identity.
+The warning is a snapshot: other project activity (creating, editing, moving, or
+commenting on issues) and pending search index updates do not void an unexpired
+token or its replay. Dismissals in `not_duplicate_of` are honored for challenged
+candidates even if those issues have since been edited, moved, or archived,
+while `related_to` still requires each linked target to remain unarchived at its
+challenged revision and refuses with the issue number, reason, and next step
+when a link cannot be made.
 Confirmation deletes the token, while request replay retains its original
 result. Machine reports and linked GitHub intake are never challenged.
 

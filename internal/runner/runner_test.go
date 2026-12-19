@@ -1942,14 +1942,18 @@ func TestRunnerValidateRejectsReviewWorkspaceMutation(t *testing.T) {
 				if got := UnretiredProviderSession(err); got != tt.wantUnretired {
 					t.Fatalf("UnretiredProviderSession = %v, want %v (err=%v)", got, tt.wantUnretired, err)
 				}
+			} else if tt.output != "" {
+				if err != nil {
+					t.Fatalf("Validate() error = %v, want non-approving invalid review outcome without infrastructure error", err)
+				}
+				if result.Submitted || result.Verdict != gate.ValidatorVerdictError {
+					t.Fatalf("invalid output produced unexpected result: %+v", result)
+				}
 			} else if !errors.Is(err, ErrValidatorInfrastructure) {
 				t.Fatalf("Validate() error = %v, want infrastructure failure", err)
 			}
 			if tt.verifyErrAt != 0 && (err == nil || !strings.Contains(err.Error(), `review workspace has local changes: ["changed.txt"]`)) {
 				t.Fatalf("mutation diagnostics lost changed paths: %v", err)
-			}
-			if tt.output != "" && (result.Submitted || result.Verdict != "") {
-				t.Fatalf("invalid output produced a verdict: %+v", result)
 			}
 			if ws.afterRun == tt.reapFailure {
 				t.Fatalf("after_run=%t, reap failure=%t", ws.afterRun, tt.reapFailure)
@@ -2176,7 +2180,7 @@ func TestParseValidatorCriterionEvidence(t *testing.T) {
 		want    []gate.CriterionEvidence
 		invalid bool
 	}{
-		{name: "multiple receipt IDs", entry: `{"criterion":"Reject invalid input","kind":"receipt","reference":"Application and browser checks","receipt_ids":["timing_app","timing_browser"],"head_sha":"head","tree_sha":"tree","behavior":"Invalid input errors in both checks"}`, want: []gate.CriterionEvidence{{Criterion: "Reject invalid input", Kind: "receipt", Reference: "Application and browser checks", ReceiptIDs: []string{"timing_app", "timing_browser"}, HeadSHA: "head", TreeSHA: "tree", Behavior: "Invalid input errors in both checks"}}},
+		{name: "multiple receipt IDs", entry: `{"criterion_ref":"ac-12345678-1","criterion":"Reject invalid input","kind":"receipt","reference":"Application and browser checks","receipt_ids":["timing_app","timing_browser"],"head_sha":"head","tree_sha":"tree","behavior":"Invalid input errors in both checks"}`, want: []gate.CriterionEvidence{{CriterionRef: "ac-12345678-1", Criterion: "Reject invalid input", Kind: "receipt", Reference: "Application and browser checks", ReceiptIDs: []string{"timing_app", "timing_browser"}, HeadSHA: "head", TreeSHA: "tree", Behavior: "Invalid input errors in both checks"}}},
 		{name: "receipt", entry: `{"criterion":"Reject invalid input","kind":"receipt","reference":"make check","head_sha":"head","tree_sha":"tree","behavior":"Invalid input errors"}`, want: []gate.CriterionEvidence{{Criterion: "Reject invalid input", Kind: "receipt", Reference: "make check", HeadSHA: "head", TreeSHA: "tree", Behavior: "Invalid input errors"}}},
 		{name: "test", entry: `{"criterion":"Reject invalid input","kind":"test","reference":"input_test.go:TestInvalid","behavior":"Malformed input returns an error"}`, want: []gate.CriterionEvidence{{Criterion: "Reject invalid input", Kind: "test", Reference: "input_test.go:TestInvalid", Behavior: "Malformed input returns an error"}}},
 		{name: "not verified", entry: `{"criterion":"Reject invalid input","kind":"not_verified","reference":"No regression test"}`, want: []gate.CriterionEvidence{{Criterion: "Reject invalid input", Kind: "not_verified", Reference: "No regression test"}}},

@@ -111,7 +111,7 @@ func TestHubOperationsReportExportMCPAndAPI(t *testing.T) {
 	member := f.user(t, "member-export", "member", "member-export@example.test", "", "")
 	f.grant(t, member, false, false)
 
-	callMCP := func(user *hostedSecurityUser, args map[string]any) (*httptest.ResponseRecorder, json.RawMessage) {
+	callMCPWithContext := func(ctx context.Context, user *hostedSecurityUser, args map[string]any) (*httptest.ResponseRecorder, json.RawMessage) {
 		t.Helper()
 		payload := map[string]any{
 			"jsonrpc": "2.0",
@@ -127,7 +127,7 @@ func TestHubOperationsReportExportMCPAndAPI(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(string(raw)))
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", strings.NewReader(string(raw)))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Mcp-Protocol-Version", "2026-07-28")
 		req.Header.Set("Mcp-Method", "tools/call")
@@ -145,6 +145,10 @@ func TestHubOperationsReportExportMCPAndAPI(t *testing.T) {
 		}
 		_ = json.Unmarshal(rec.Body.Bytes(), &env)
 		return rec, env.Result.Data
+	}
+	callMCP := func(user *hostedSecurityUser, args map[string]any) (*httptest.ResponseRecorder, json.RawMessage) {
+		t.Helper()
+		return callMCPWithContext(t.Context(), user, args)
 	}
 
 	callAPI := func(user *hostedSecurityUser, targetOrg tracker.OrganizationID, query url.Values) *httptest.ResponseRecorder {
@@ -374,7 +378,8 @@ func TestHubOperationsReportExportMCPAndAPI(t *testing.T) {
 		measureMCP := func() (int64, int64) {
 			counter.reads.Store(0)
 			accessCounter.reads.Store(0)
-			rec, _ := callMCP(&owner, map[string]any{
+			ctx := context.WithValue(t.Context(), exportBudgetContextKey{}, true)
+			rec, _ := callMCPWithContext(ctx, &owner, map[string]any{
 				"from": from.Format(time.RFC3339),
 				"to":   to.Format(time.RFC3339),
 			})
@@ -387,6 +392,9 @@ func TestHubOperationsReportExportMCPAndAPI(t *testing.T) {
 		baseTenant, baseAccess := measureMCP()
 		if baseTenant == 0 {
 			t.Fatal("expected at least one TenantRepository ReadTenant call")
+		}
+		if baseAccess == 0 {
+			t.Fatal("expected at least one AccessRepository ReadTenant call")
 		}
 
 		for i := range 5 {
@@ -409,12 +417,16 @@ func TestHubOperationsReportExportMCPAndAPI(t *testing.T) {
 	})
 }
 
+type exportBudgetContextKey struct{}
+
 type exportBudgetTenantRepository struct {
 	tenantstore.Repository
 	reads atomic.Int64
 }
 
 func (c *exportBudgetTenantRepository) ReadTenant(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, fn func(tenantstore.Reader) error) error {
-	c.reads.Add(1)
+	if workload == corestore.Serving && ctx.Value(exportBudgetContextKey{}) != nil {
+		c.reads.Add(1)
+	}
 	return c.Repository.ReadTenant(ctx, org, workload, fn)
 }

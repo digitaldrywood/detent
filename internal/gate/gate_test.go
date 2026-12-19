@@ -437,7 +437,7 @@ func TestEvaluate(t *testing.T) {
 			},
 		},
 		{
-			name: "validator gate passes above score threshold",
+			name: "validator gate passes identical evidence at score 0.79",
 			cfg: Config{
 				Kind:      KindCommand,
 				Validator: ValidatorConfig{Enabled: true, MinScore: 0.8, BlockOn: []string{"p1"}},
@@ -450,14 +450,14 @@ func TestEvaluate(t *testing.T) {
 				Validator: ValidatorResult{
 					Submitted: true,
 					Verdict:   ValidatorVerdictPass,
-					Score:     0.91,
+					Score:     0.79,
 				},
 			},
 			opts: EvaluationOptions{QuietDuration: 10 * time.Minute},
 			want: Decision{Action: ActionPass, Reason: ReasonReady},
 		},
 		{
-			name: "score below required threshold without findings needs review evidence",
+			name: "validator gate passes identical evidence at score 0.81",
 			cfg: Config{
 				Kind:      KindCommand,
 				Validator: ValidatorConfig{Enabled: true, MinScore: 0.8, BlockOn: []string{"p1"}},
@@ -470,13 +470,14 @@ func TestEvaluate(t *testing.T) {
 				Validator: ValidatorResult{
 					Submitted: true,
 					Verdict:   ValidatorVerdictPass,
-					Score:     0.72,
+					Score:     0.81,
 				},
 			},
-			want: Decision{Action: ActionWait, Reason: ReasonValidatorScoreBelowThreshold},
+			opts: EvaluationOptions{QuietDuration: 10 * time.Minute},
+			want: Decision{Action: ActionPass, Reason: ReasonReady},
 		},
 		{
-			name: "validator gate reworks blocked severity regardless of score",
+			name: "validator gate passes low score with non-blocking findings",
 			cfg: Config{
 				Kind:      KindCommand,
 				Validator: ValidatorConfig{Enabled: true, MinScore: 0.8, BlockOn: []string{"p1"}},
@@ -489,7 +490,28 @@ func TestEvaluate(t *testing.T) {
 				Validator: ValidatorResult{
 					Submitted: true,
 					Verdict:   ValidatorVerdictPass,
-					Score:     0.98,
+					Score:     0.79,
+					Findings:  []Finding{{Severity: "p3", Body: "Minor naming suggestion."}},
+				},
+			},
+			opts: EvaluationOptions{QuietDuration: 10 * time.Minute},
+			want: Decision{Action: ActionPass, Reason: ReasonReady},
+		},
+		{
+			name: "validator gate reworks blocked severity at score 0.99",
+			cfg: Config{
+				Kind:      KindCommand,
+				Validator: ValidatorConfig{Enabled: true, MinScore: 0.8, BlockOn: []string{"p1"}},
+			},
+			input: Summary{
+				PullRequestURL: "https://github.test/pull/42",
+				CIStatus:       "green",
+				ReviewState:    "COMMENTED",
+				LastActivityAt: &oldActivity,
+				Validator: ValidatorResult{
+					Submitted: true,
+					Verdict:   ValidatorVerdictPass,
+					Score:     0.99,
 					Findings:  []Finding{{Severity: "P1", Body: "Acceptance criteria missed."}},
 				},
 			},

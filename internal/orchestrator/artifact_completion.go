@@ -262,7 +262,7 @@ func (o *Orchestrator) recentArtifactGateConvergenceAttempts(
 		IssueID:    strings.TrimSpace(issue.ID),
 		Identifier: strings.TrimSpace(issue.Identifier),
 		IssueURL:   strings.TrimSpace(issue.URL),
-		WorkerType: workAttemptWorkerType(issue, running.Mode),
+		WorkerType: workAttemptWorkerType(issue),
 		Limit:      artifactGateConvergenceLimit + 1,
 	})
 }

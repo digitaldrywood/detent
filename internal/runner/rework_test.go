@@ -965,8 +965,17 @@ func TestNativeReworkFinalizesBeforeImmutableEvidence(t *testing.T) {
 							!gateExpected && owner.validation != nil {
 							t.Fatalf("amended work lost finalized source: head=%s original=%s validation=%+v result=%+v error=%v", owner.head, original, owner.validation, result, err)
 						}
-						if test.feedback != "" && (len(owner.reviews) == 0 || owner.reviews[0].HeadSHA != owner.head) {
-							t.Fatalf("amended feedback work did not record immutable review on new head %s: reviews=%+v", owner.head, owner.reviews)
+						if test.feedback != "" {
+							if test.reviewResume == "pass" {
+								if len(owner.reviews) == 0 || owner.reviews[0].HeadSHA != owner.head {
+									t.Fatalf("amended feedback work did not record immutable review on new head %s: reviews=%+v", owner.head, owner.reviews)
+								}
+							} else {
+								recorded := append(append([]gate.ValidatorResult(nil), owner.reviews...), owner.acceptance...)
+								if len(recorded) == 0 || recorded[0].HeadSHA != owner.head || recorded[0].Verdict != test.reviewResume {
+									t.Fatalf("amended feedback work did not record immutable %q review on new head %s: reviews=%+v acceptance=%+v", test.reviewResume, owner.head, owner.reviews, owner.acceptance)
+								}
+							}
 						}
 						if test.landingRepair != nil {
 							repaired := false

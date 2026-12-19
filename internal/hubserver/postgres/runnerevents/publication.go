@@ -139,6 +139,9 @@ func (f *Session) RecordAttemptEvent(ctx context.Context, e leasestore.AttemptEv
 		params := pgquery.AdvanceLeaseAttemptParams{OrganizationID: org, ID: e.ID, LeaseID: l.LeaseID, FencingToken: l.FencingToken, RunID: e.RunID, NextSequence: e.Sequence, Status: e.Status, DispatchGeneration: e.DispatchGeneration, PayloadObjectKey: e.PayloadObjectKey, CheckpointObjectKey: e.CheckpointObjectKey, CheckpointPreservesSource: attemptCheckpointBool(e.CheckpointPreservesSource), ArtifactsObjectKey: e.ArtifactsObjectKey, RuntimeHeartbeatAt: e.RuntimeHeartbeatAt, WorkerCleanupRequired: attemptCheckpointBool(e.WorkerCleanupRequired), LocalAttemptID: e.LocalAttemptID, UsageCorrection: e.UsageCorrection, Termination: e.Termination, WorkspaceRetired: e.WorkspaceRetired, RuntimeOrdered: e.RuntimeOrdered, Now: &f.now, FailureRecorded: failure.Recorded, FailureExample: failure.Example, FailureClass: failure.Class, FailureLandingObservedAt: failure.LandingObservedAt}
 		params.WorkerPid, params.WorkerPgid, params.WorkerStartedAt, params.WorkerStartKey = attemptworkersql.Columns(e.Worker)
 		f.host.PopulateAdvanceAttemptIdentity(e.Identity, &params)
+		if err := q.QueueDisplacedAttemptObjects(ctx, pgquery.QueueDisplacedAttemptObjectsParams{OrganizationID: org, ID: e.ID, NextSequence: e.Sequence, PayloadObjectKey: e.PayloadObjectKey, CheckpointObjectKey: e.CheckpointObjectKey, ArtifactsObjectKey: e.ArtifactsObjectKey, Now: f.now}); err != nil {
+			return leasestore.Attempt{}, false, err
+		}
 		if _, err := pgquery.New(advanceQueue{Queue{f.pending}}).AdvanceLeaseAttempt(ctx, params); err != nil {
 			return leasestore.Attempt{}, false, err
 		}

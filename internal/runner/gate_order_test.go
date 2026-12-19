@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -909,7 +910,7 @@ func TestPostApprovalProjectGateInSessionRetry(t *testing.T) {
 func TestProjectGateReworkPromptBoundsAndRedactsOutput(t *testing.T) {
 	t.Parallel()
 	oversized := strings.Repeat("x", tracker.NativeFinalizationTextLimit*2) + "\nAuthorization: Bearer secret-token-value\nFAIL TestTail"
-	prompt := projectGateReworkPrompt(&workspace.ValidationError{
+	prompt := formatSourceCommandInstruction("ver_1", "head_1", &workspace.ValidationError{
 		Stage: workspace.ValidationStageSourceFinalization,
 		Result: gate.CommandResult{
 			Command:  "make pr-gate",
@@ -918,12 +919,12 @@ func TestProjectGateReworkPromptBoundsAndRedactsOutput(t *testing.T) {
 		},
 		Output: oversized,
 		Err:    errors.New("exit status 2"),
-	})
+	}, nil)
 	if strings.Contains(prompt, "secret-token-value") {
 		t.Fatalf("prompt leaked secret token:\n%s", prompt)
 	}
-	if !strings.Contains(prompt, "Command: make pr-gate") || !strings.Contains(prompt, "Exit code: 2") {
-		t.Fatalf("prompt missing command or exit code:\n%s", prompt)
+	if !strings.Contains(prompt, "Version: ver_1") || !strings.Contains(prompt, "Head: head_1") || !strings.Contains(prompt, "Command: make pr-gate") || !strings.Contains(prompt, "Exit code: 2") {
+		t.Fatalf("prompt missing version, head, command, or exit code:\n%s", prompt)
 	}
 	if len(prompt) > tracker.NativeFinalizationTextLimit+1024 {
 		t.Fatalf("prompt length = %d, expected bounded output", len(prompt))
@@ -943,7 +944,1082 @@ func TestRetryableProjectGateFailureRejectsIndependentBaseFailure(t *testing.T) 
 		Output: "FAIL TestPreexistingOnBase",
 		Err:    errors.New("exit status 2"),
 	}
-	if _, ok := retryableProjectGateFailure(failedStep("validation", valErr)); ok {
-		t.Fatal("retryableProjectGateFailure() = true for confirmed independent base failure, want false")
+	if plan := classifySourceRepair(t.Context(), sourceRepairInput{err: failedStep("validation", valErr)}); plan.disposition == repairDispositionSource {
+		t.Fatalf("classifySourceRepair() = %v for confirmed independent base failure, want non-source disposition", plan.disposition)
+	}
+}
+
+type concurrentReviewTestExecution struct {
+	*projectGateRetryExecution
+	versionMu    sync.Mutex
+	versionID    string
+	headSHA      string
+	steps        []tracker.NativeStepReceipt
+	onAuditVer   func(context.Context) (NativeValidation, error)
+	onReviewVer  func(context.Context) (NativeValidation, error)
+	onValVer     func(context.Context) (NativeValidation, error)
+	onRecordStep func(context.Context, tracker.NativeStepReceipt)
+}
+
+func (e *concurrentReviewTestExecution) currentInput() NativeValidation {
+	e.versionMu.Lock()
+	verID := e.versionID
+	head := e.headSHA
+	e.versionMu.Unlock()
+	input, _ := e.attachmentValidatorExecution.ValidatorVersion(context.Background())
+	input.Version.ID = verID
+	input.Version.HeadSHA = head
+	input.Diff.HeadSHA = head
+	input.Diff.Digest = "digest-" + verID
+	input.Version.Policy.Gates.AutomatedReview = gate.AutomatedReviewRequired
+	input.Version.Policy.Gates.Validator = true
+	return input
+}
+
+func (e *concurrentReviewTestExecution) SecurityAuditVersion(ctx context.Context) (NativeValidation, error) {
+	if e.onAuditVer != nil {
+		return e.onAuditVer(ctx)
+	}
+	return e.currentInput(), nil
+}
+
+func (e *concurrentReviewTestExecution) ReviewVersion(ctx context.Context) (NativeValidation, error) {
+	if e.onReviewVer != nil {
+		return e.onReviewVer(ctx)
+	}
+	return e.currentInput(), nil
+}
+
+func (e *concurrentReviewTestExecution) ValidatorVersion(ctx context.Context) (NativeValidation, error) {
+	if e.onValVer != nil {
+		return e.onValVer(ctx)
+	}
+	return e.currentInput(), nil
+}
+
+func (e *concurrentReviewTestExecution) NativeChange() *NativeChange {
+	e.versionMu.Lock()
+	verID := e.versionID
+	head := e.headSHA
+	e.versionMu.Unlock()
+	e.eventsMu.Lock()
+	defer e.eventsMu.Unlock()
+	reviewed := e.auditResult == nil || e.auditResult.Verdict == gate.ValidatorVerdictPass
+	if e.reviewResult != nil && e.reviewResult.Verdict != gate.ValidatorVerdictPass {
+		reviewed = false
+	}
+	if e.validatorResult != nil && e.validatorResult.Verdict != gate.ValidatorVerdictPass {
+		reviewed = false
+	}
+	return &NativeChange{
+		Changed:              true,
+		ChangeID:             "chg_concurrent",
+		VersionID:            verID,
+		HeadSHA:              head,
+		Reviewed:             reviewed,
+		SecurityAudit:        e.auditResult,
+		ImplementationReview: e.reviewResult,
+		Validator:            e.validatorResult,
+	}
+}
+
+func (e *concurrentReviewTestExecution) SourceReview(context.Context) (NativeChange, error) {
+	return *e.NativeChange(), nil
+}
+
+func (e *concurrentReviewTestExecution) Step(_ context.Context, binding tracker.NativeStepReceipt) (tracker.NativeStepReceipt, error) {
+	e.versionMu.Lock()
+	defer e.versionMu.Unlock()
+	for i := len(e.steps) - 1; i >= 0; i-- {
+		s := e.steps[i]
+		if s.Step == binding.Step && s.Source.HeadSHA == binding.Source.HeadSHA && s.Source.WorkspaceDigest == binding.Source.WorkspaceDigest && s.Change.VersionID == binding.Change.VersionID {
+			return s, nil
+		}
+	}
+	return tracker.NativeStepReceipt{}, nil
+}
+
+func (e *concurrentReviewTestExecution) RecordStep(ctx context.Context, receipt tracker.NativeStepReceipt) error {
+	e.versionMu.Lock()
+	e.steps = append(e.steps, receipt)
+	cb := e.onRecordStep
+	e.versionMu.Unlock()
+	if cb != nil {
+		cb(ctx, receipt)
+	}
+	return nil
+}
+
+func TestValidateNativeChangeCombinesCompletedFindingsAndInvalidatesOnSourceChange(t *testing.T) {
+	t.Parallel()
+	const (
+		headV1 = "1111111111111111111111111111111111111111"
+		headV2 = "2222222222222222222222222222222222222222"
+	)
+
+	tests := []struct {
+		name               string
+		round1Audit        string
+		round1Review       string
+		round1Validator    string
+		cancelStage        string
+		priorAttempts      []tracker.NativeAttempt
+		wantRound2Substrs  []string
+		wantAuditCalls     int32
+		wantReviewCalls    int32
+		wantValidatorCalls int32
+	}{
+		{
+			name:               "audit and review findings reach one correction together while validator cancels",
+			round1Audit:        "rework",
+			round1Review:       "rework",
+			round1Validator:    "cancel",
+			cancelStage:        "validator",
+			wantRound2Substrs:  []string{"SQL injection", "Nil dereference", "make pr-gate"},
+			wantAuditCalls:     2,
+			wantReviewCalls:    2,
+			wantValidatorCalls: 2,
+		},
+		{
+			name:            "review and validator findings reach one correction together with prior command failure and changed source invalidates prior audit approval",
+			round1Audit:     "pass",
+			round1Review:    "rework",
+			round1Validator: "rework",
+			priorAttempts: []tracker.NativeAttempt{
+				{
+					Status: "failed",
+					NativeRunData: tracker.NativeRunData{
+						Runtime: &tracker.NativeRuntimeObservation{
+							Validation: &gate.CommandResult{
+								Command:  "make pr-gate",
+								ExitCode: 2,
+								HeadSHA:  headV1,
+								Output:   "FAIL TestPriorGate: exit 2",
+							},
+						},
+					},
+				},
+			},
+			wantRound2Substrs:  []string{"Nil dereference", "Missing criterion", "make pr-gate", "FAIL TestPriorGate"},
+			wantAuditCalls:     2,
+			wantReviewCalls:    2,
+			wantValidatorCalls: 2,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var events []string
+			baseExec := &gateOrderExecution{
+				postImplActivityExecution: &postImplActivityExecution{headSHA: headV1},
+				events:                    &events,
+				recovery: tracker.NativeRecovery{
+					Issue:    tracker.NativeIssue{NativeReference: tracker.NativeReference{ProjectID: "prj_example"}},
+					Attempts: tc.priorAttempts,
+				},
+			}
+			var ws *postImplActivityWorkspace
+			exec := &concurrentReviewTestExecution{
+				projectGateRetryExecution: &projectGateRetryExecution{
+					gateOrderExecution: baseExec,
+				},
+				versionID: "ver_1",
+				headSHA:   headV1,
+			}
+			exec.onPrepare = func(iter int) {
+				exec.versionMu.Lock()
+				exec.versionID = "ver_2"
+				exec.headSHA = headV2
+				exec.versionMu.Unlock()
+				exec.mu.Lock()
+				exec.postImplActivityExecution.headSHA = headV2
+				exec.mu.Unlock()
+				ws.recoveryStates = []workspace.RecoveryState{
+					{HeadSHA: headV2, WorkspaceFingerprint: "finalized-v2"},
+				}
+			}
+			ws = &postImplActivityWorkspace{
+				completedExecutionWorkspace: completedExecutionWorkspace{
+					retainedExecutionWorkspace: retainedExecutionWorkspace{
+						fakeWorkspaceBackend: &fakeWorkspaceBackend{
+							info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+							recoveryStates: []workspace.RecoveryState{
+								{HeadSHA: headV1, WorkspaceFingerprint: "finalized-v1"},
+							},
+						},
+					},
+					onValidation: func() {
+						exec.recordEvent("gate_run")
+					},
+				},
+			}
+
+			var (
+				implMu          sync.Mutex
+				implReqs        []AgentTurnRequest
+				round           atomic.Int32
+				auditCalls      atomic.Int32
+				reviewCalls     atomic.Int32
+				validatorCalls  atomic.Int32
+				r1Arrived       atomic.Int32
+				r1AllArrived    = make(chan struct{})
+				r1RejectDone    atomic.Int32
+				r1AllRejectDone = make(chan struct{})
+			)
+			exec.onRecordStep = func(stepCtx context.Context, receipt tracker.NativeStepReceipt) {
+				if receipt.Change.VersionID != "ver_1" {
+					return
+				}
+				isRejecting := (receipt.Step == "security_audit" && tc.round1Audit == "rework") ||
+					(receipt.Step == "review" && tc.round1Review == "rework") ||
+					(receipt.Step == "validator" && tc.round1Validator == "rework")
+				if !isRejecting {
+					return
+				}
+				if r1RejectDone.Add(1) == 2 {
+					close(r1AllRejectDone)
+				}
+				select {
+				case <-r1AllRejectDone:
+				case <-stepCtx.Done():
+				}
+			}
+			t0 := time.Date(2026, 12, 18, 1, 0, 0, 0, time.UTC)
+			backend := &postImplActivityBackend{
+				onTurnCtx: func(turnCtx context.Context, req AgentTurnRequest, turn int, emit func(AgentUpdate) error) error {
+					if err := emit(AgentUpdate{Type: AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 6000 + turn, GroupID: 6000 + turn, StartedAt: t0}}); err != nil {
+						return err
+					}
+					stage := "implement"
+					switch {
+					case strings.Contains(req.Prompt, "independent security auditor"):
+						stage = "security_audit"
+						auditCalls.Add(1)
+					case strings.Contains(req.Prompt, "independent Detent implementation reviewer"):
+						stage = "review"
+						reviewCalls.Add(1)
+					case strings.Contains(req.Prompt, "Detent validator-agent"):
+						stage = "validator"
+						validatorCalls.Add(1)
+					}
+					if stage == "implement" {
+						rNum := round.Add(1)
+						implMu.Lock()
+						implReqs = append(implReqs, req)
+						implMu.Unlock()
+						if err := emit(AgentUpdate{Type: AgentUpdateTurnStarted, ThreadID: "thread-c", TurnID: "turn-c", ProviderSessionID: "sess-c"}); err != nil {
+							return err
+						}
+						if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: "Done.\n```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"}); err != nil {
+							return err
+						}
+						_ = rNum
+						return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, ThreadID: "thread-c", TurnID: "turn-c", ProviderSessionID: "sess-c", Status: "completed"})
+					}
+
+					if round.Load() == 1 {
+						if r1Arrived.Add(1) == 3 {
+							close(r1AllArrived)
+						}
+						select {
+						case <-r1AllArrived:
+						case <-turnCtx.Done():
+							return turnCtx.Err()
+						}
+						if stage == tc.cancelStage {
+							<-turnCtx.Done()
+							return turnCtx.Err()
+						}
+					}
+
+					var delta string
+					switch stage {
+					case "security_audit":
+						if round.Load() == 1 && tc.round1Audit == "rework" {
+							delta = `{"verdict":"fail","summary":"Security defect","findings":[{"id":"sec-1","severity":"p1","certainty":"confirmed","body":"SQL injection"}]}`
+						} else {
+							delta = `{"verdict":"pass","summary":"No findings","findings":[]}`
+						}
+					case "review":
+						if round.Load() == 1 && tc.round1Review == "rework" {
+							delta = `{"verdict":"rework","score":0.4,"summary":"Review defect","findings":[{"severity":"p1","body":"Nil dereference"}],"criteria_evidence":[]}`
+						} else {
+							delta = `{"verdict":"pass","score":1.0,"summary":"Review passed","findings":[],"criteria_evidence":[]}`
+						}
+					case "validator":
+						if round.Load() == 1 && tc.round1Validator == "rework" {
+							delta = `{"verdict":"rework","score":0.4,"summary":"Validation defect","findings":[{"severity":"p1","body":"Missing criterion"}],"criteria_evidence":[]}`
+						} else {
+							delta = `{"verdict":"pass","score":1.0,"summary":"Validation passed","findings":[],"criteria_evidence":[]}`
+						}
+					}
+					if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: delta}); err != nil {
+						return err
+					}
+					return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, Status: "completed"})
+				},
+			}
+
+			r, err := NewRunner(Dependencies{
+				ProcessSource:     emptyProcessSource,
+				Now:               func() time.Time { return t0 },
+				SecurityAuditRoot: t.TempDir(),
+				Store:             &fakeSessionStore{sessionID: 1},
+				Workflow: config.Workflow{Config: config.Config{
+					Tracker: config.Tracker{Kind: config.TrackerHubNative},
+					Gate: gate.Config{
+						Kind:            gate.KindCommand,
+						Run:             "make pr-gate",
+						SecurityAudit:   gate.SecurityAuditConfig{Enabled: true, BlockOn: []string{"p1"}},
+						AutomatedReview: gate.AutomatedReviewRequired,
+						Validator:       gate.ValidatorConfig{Enabled: true},
+					},
+				}},
+				Workspace:    ws,
+				AgentBackend: backend,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			runCtx, cancelRun := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancelRun()
+			_, runErr := r.Run(runCtx, RunRequest{
+				Execution:            exec,
+				Issue:                connector.Issue{ID: "native", Identifier: "native#1"},
+				Mode:                 RunModeImplement,
+				WorkAttemptID:        1,
+				Generation:           1,
+				DeferExecutionFinish: true,
+			})
+			if runErr != nil {
+				t.Fatalf("Run() error = %v, want nil", runErr)
+			}
+			implMu.Lock()
+			reqs := slices.Clone(implReqs)
+			implMu.Unlock()
+			if len(reqs) != 2 {
+				t.Fatalf("implementation turns = %d, want 2", len(reqs))
+			}
+			if !strings.Contains(reqs[0].Prompt, "make pr-gate") {
+				t.Errorf("round 1 prompt missing configured project command %q:\n%s", "make pr-gate", reqs[0].Prompt)
+			}
+			if strings.Contains(reqs[0].Prompt, "Verify it passes") || strings.Contains(reqs[1].Prompt, "Verify it passes") {
+				t.Errorf("worker prompt must not tell workers to run the full finalization gate command before completion:\nround 1: %s\nround 2: %s", reqs[0].Prompt, reqs[1].Prompt)
+			}
+			for _, want := range tc.wantRound2Substrs {
+				if !strings.Contains(reqs[1].Prompt, want) {
+					t.Errorf("round 2 correction prompt missing %q:\n%s", want, reqs[1].Prompt)
+				}
+			}
+			if got := auditCalls.Load(); got != tc.wantAuditCalls {
+				t.Errorf("security_audit calls = %d, want %d", got, tc.wantAuditCalls)
+			}
+			if got := reviewCalls.Load(); got != tc.wantReviewCalls {
+				t.Errorf("review calls = %d, want %d", got, tc.wantReviewCalls)
+			}
+			if got := validatorCalls.Load(); got != tc.wantValidatorCalls {
+				t.Errorf("validator calls = %d, want %d", got, tc.wantValidatorCalls)
+			}
+			if ws.validationCalls != 1 {
+				t.Errorf("gate.run calls = %d, want 1", ws.validationCalls)
+			}
+		})
+	}
+}
+
+func TestValidateNativeChangeSiblingCancellationNotInfrastructureFailure(t *testing.T) {
+	t.Parallel()
+	const headSHA = "3333333333333333333333333333333333333333"
+
+	tests := []struct {
+		name                 string
+		rejectStage          string
+		cancelStage          string
+		validatorFinishes1st bool
+	}{
+		{
+			name:        "review rejection cancels validator with plain context canceled git error",
+			rejectStage: "review",
+			cancelStage: "validator",
+		},
+		{
+			name:        "review rejection cancels security audit with plain context canceled git error",
+			rejectStage: "review",
+			cancelStage: "security_audit",
+		},
+		{
+			name:                 "review rejection skips validator publication when validator finished first",
+			rejectStage:          "review",
+			cancelStage:          "security_audit",
+			validatorFinishes1st: true,
+		},
+		{
+			name:        "validator rejection cancels security audit with plain context canceled git error",
+			rejectStage: "validator",
+			cancelStage: "security_audit",
+		},
+		{
+			name:        "validator-first rework with canceled reviewer",
+			rejectStage: "validator",
+			cancelStage: "review",
+		},
+		{
+			name:                 "review and validator both rejecting",
+			rejectStage:          "both",
+			cancelStage:          "security_audit",
+			validatorFinishes1st: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var events []string
+			exec := &concurrentReviewTestExecution{
+				projectGateRetryExecution: &projectGateRetryExecution{
+					gateOrderExecution: &gateOrderExecution{
+						postImplActivityExecution: &postImplActivityExecution{headSHA: headSHA},
+						events:                    &events,
+					},
+				},
+				versionID: "ver_cancel",
+				headSHA:   headSHA,
+			}
+			enteredCancel := make(chan struct{})
+			var enteredCancelOnce sync.Once
+			validatorFinished := make(chan struct{})
+			reviewFinished := make(chan struct{})
+			switch tc.cancelStage {
+			case "validator":
+				exec.onValVer = func(ctx context.Context) (NativeValidation, error) {
+					enteredCancelOnce.Do(func() { close(enteredCancel) })
+					<-ctx.Done()
+					return NativeValidation{}, errors.New("git rev-parse --verify HEAD failed: context canceled")
+				}
+			case "security_audit":
+				exec.onAuditVer = func(ctx context.Context) (NativeValidation, error) {
+					enteredCancelOnce.Do(func() { close(enteredCancel) })
+					<-ctx.Done()
+					return NativeValidation{}, errors.New("git rev-parse --verify HEAD failed: context canceled")
+				}
+			}
+			if tc.validatorFinishes1st {
+				exec.onRecordStep = func(stepCtx context.Context, receipt tracker.NativeStepReceipt) {
+					switch receipt.Step {
+					case "validator":
+						close(validatorFinished)
+						if tc.rejectStage == "both" {
+							select {
+							case <-reviewFinished:
+							case <-stepCtx.Done():
+							}
+						}
+					case "review":
+						if tc.rejectStage == "both" {
+							close(reviewFinished)
+						}
+					}
+				}
+			}
+
+			t0 := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+			backend := &postImplActivityBackend{
+				onTurnCtx: func(turnCtx context.Context, req AgentTurnRequest, turn int, emit func(AgentUpdate) error) error {
+					if err := emit(AgentUpdate{Type: AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 7000 + turn, GroupID: 7000 + turn, StartedAt: t0}}); err != nil {
+						return err
+					}
+					if tc.cancelStage == "review" && strings.Contains(req.Prompt, "independent Detent implementation reviewer") {
+						enteredCancelOnce.Do(func() { close(enteredCancel) })
+						<-turnCtx.Done()
+						return turnCtx.Err()
+					}
+					select {
+					case <-enteredCancel:
+					case <-turnCtx.Done():
+						return turnCtx.Err()
+					}
+					if tc.validatorFinishes1st && strings.Contains(req.Prompt, "independent Detent implementation reviewer") {
+						select {
+						case <-validatorFinished:
+						case <-turnCtx.Done():
+							return turnCtx.Err()
+						}
+					}
+					var delta string
+					switch {
+					case strings.Contains(req.Prompt, "independent security auditor"):
+						delta = `{"verdict":"pass","summary":"No findings","findings":[]}`
+					case strings.Contains(req.Prompt, "independent Detent implementation reviewer"):
+						if tc.rejectStage == "review" || tc.rejectStage == "both" {
+							delta = `{"verdict":"rework","score":0.3,"summary":"Review defect","findings":[{"severity":"p1","body":"Review finding"}],"criteria_evidence":[]}`
+						} else {
+							delta = `{"verdict":"pass","score":1.0,"summary":"Review passed","findings":[],"criteria_evidence":[]}`
+						}
+					case strings.Contains(req.Prompt, "Detent validator-agent"):
+						if tc.rejectStage == "validator" || tc.rejectStage == "both" {
+							delta = `{"verdict":"rework","score":0.3,"summary":"Validation defect","findings":[{"severity":"p1","body":"Validator finding"}],"criteria_evidence":[]}`
+						} else {
+							delta = `{"verdict":"pass","score":1.0,"summary":"Validation passed","findings":[],"criteria_evidence":[]}`
+						}
+					}
+					if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: delta}); err != nil {
+						return err
+					}
+					return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, Status: "completed"})
+				},
+			}
+
+			ws := &postImplActivityWorkspace{
+				completedExecutionWorkspace: completedExecutionWorkspace{
+					retainedExecutionWorkspace: retainedExecutionWorkspace{
+						fakeWorkspaceBackend: &fakeWorkspaceBackend{
+							info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+							recoveryStates: []workspace.RecoveryState{
+								{HeadSHA: headSHA, WorkspaceFingerprint: "finalized-cancel"},
+							},
+						},
+					},
+				},
+			}
+
+			r, err := NewRunner(Dependencies{
+				ProcessSource:     emptyProcessSource,
+				Now:               func() time.Time { return t0 },
+				SecurityAuditRoot: t.TempDir(),
+				Store:             &fakeSessionStore{sessionID: 1},
+				Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{
+					Kind:            gate.KindCommand,
+					Run:             "make pr-gate",
+					SecurityAudit:   gate.SecurityAuditConfig{Enabled: true, BlockOn: []string{"p1"}},
+					AutomatedReview: gate.AutomatedReviewRequired,
+					Validator:       gate.ValidatorConfig{Enabled: true},
+				}}},
+				Workspace:    ws,
+				AgentBackend: backend,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			_, err = r.validateNativeChangeWithFindings(ctx, RunRequest{
+				Execution: exec,
+				Issue:     connector.Issue{ID: "native", Identifier: "native#1"},
+				Mode:      RunModeImplement,
+				retainedReview: &retainedReviewWorkspace{
+					backend: ws,
+					info:    ws.info,
+					issue:   workspace.Issue{BaseRef: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+				},
+			})
+			if err != nil {
+				t.Fatalf("validateNativeChangeWithFindings() error = %v, want nil (sibling cancellation must not become ErrValidatorInfrastructure)", err)
+			}
+			if ws.validationCalls != 0 {
+				t.Fatalf("gate.run calls = %d, want 0", ws.validationCalls)
+			}
+			if (tc.cancelStage == "validator" || tc.rejectStage == "review") && exec.validatorRecorded {
+				t.Fatal("validator unexpectedly recorded approval/result without passing implementation review")
+			}
+			if tc.cancelStage == "security_audit" && exec.auditRecorded {
+				t.Fatal("cancelled security_audit unexpectedly recorded approval/result")
+			}
+			if (tc.rejectStage == "review" || tc.rejectStage == "both") && (exec.reviewResult == nil || exec.reviewResult.Verdict != gate.ValidatorVerdictRework) {
+				t.Fatalf("review rejection not recorded: %+v", exec.reviewResult)
+			}
+			if (tc.rejectStage == "validator" || tc.rejectStage == "both") && (exec.validatorResult == nil || exec.validatorResult.Verdict != gate.ValidatorVerdictRework) {
+				t.Fatalf("validator rejection not recorded: %+v", exec.validatorResult)
+			}
+		})
+	}
+}
+
+func TestValidateNativeChangePreservesFatalSiblingErrorAfterEarlierError(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+	headSHA := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	var events []string
+	valEntered := make(chan struct{})
+	exec := &concurrentReviewTestExecution{
+		projectGateRetryExecution: &projectGateRetryExecution{
+			gateOrderExecution: &gateOrderExecution{
+				postImplActivityExecution: &postImplActivityExecution{headSHA: headSHA},
+				events:                    &events,
+			},
+		},
+		versionID: "ver_fatal",
+		headSHA:   headSHA,
+		onAuditVer: func(ctx context.Context) (NativeValidation, error) {
+			select {
+			case <-valEntered:
+			case <-ctx.Done():
+				return NativeValidation{}, ctx.Err()
+			}
+			return NativeValidation{}, errors.New("audit input unavailable")
+		},
+		onValVer: func(ctx context.Context) (NativeValidation, error) {
+			close(valEntered)
+			<-ctx.Done()
+			return NativeValidation{}, errors.Join(ctx.Err(), ErrWorkerProcessReap)
+		},
+	}
+
+	ws := &postImplActivityWorkspace{
+		completedExecutionWorkspace: completedExecutionWorkspace{
+			retainedExecutionWorkspace: retainedExecutionWorkspace{
+				fakeWorkspaceBackend: &fakeWorkspaceBackend{
+					info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+					recoveryStates: []workspace.RecoveryState{
+						{HeadSHA: headSHA, WorkspaceFingerprint: "finalized-fatal"},
+					},
+				},
+			},
+		},
+	}
+
+	r, err := NewRunner(Dependencies{
+		ProcessSource:     emptyProcessSource,
+		Now:               func() time.Time { return t0 },
+		SecurityAuditRoot: t.TempDir(),
+		Store:             &fakeSessionStore{sessionID: 1},
+		Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{
+			Kind:            gate.KindCommand,
+			Run:             "make pr-gate",
+			SecurityAudit:   gate.SecurityAuditConfig{Enabled: true, BlockOn: []string{"p1"}},
+			AutomatedReview: gate.AutomatedReviewOff,
+			Validator:       gate.ValidatorConfig{Enabled: true},
+		}}},
+		Workspace:    ws,
+		AgentBackend: &postImplActivityBackend{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	err = r.validateNativeChange(ctx, RunRequest{
+		Execution: exec,
+		Issue:     connector.Issue{ID: "native", Identifier: "native#1"},
+		Mode:      RunModeImplement,
+		retainedReview: &retainedReviewWorkspace{
+			backend: ws,
+			info:    ws.info,
+			issue:   workspace.Issue{BaseRef: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		},
+	})
+	if err == nil {
+		t.Fatal("validateNativeChange() error = nil, want audit error joined with ErrWorkerProcessReap")
+	}
+	if !errors.Is(err, ErrWorkerProcessReap) {
+		t.Fatalf("validateNativeChange() error = %v, want ErrWorkerProcessReap preserved", err)
+	}
+	if !strings.Contains(err.Error(), "audit input unavailable") {
+		t.Fatalf("validateNativeChange() error = %v, want earlier audit error preserved", err)
+	}
+}
+
+func TestValidateNativeChangeSiblingEvaluationCanceledPreservesFatalErrors(t *testing.T) {
+	t.Parallel()
+
+	siblingCtx, cancelSibling := context.WithCancelCause(t.Context())
+	cancelSibling(errSiblingEvaluationCanceled)
+
+	plainCtx, cancelPlain := context.WithCancel(t.Context())
+	cancelPlain()
+
+	tests := []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want bool
+	}{
+		{
+			name: "joined reap error and context canceled is not swallowed",
+			ctx:  siblingCtx,
+			err:  errors.Join(ErrWorkerProcessReap, context.Canceled),
+			want: false,
+		},
+		{
+			name: "joined reap error and sibling sentinel is not swallowed",
+			ctx:  siblingCtx,
+			err:  errors.Join(ErrWorkerProcessReap, errSiblingEvaluationCanceled),
+			want: false,
+		},
+		{
+			name: "joined execution authority error and context canceled is not swallowed",
+			ctx:  siblingCtx,
+			err:  errors.Join(ErrExecutionAuthorityUnavailable, context.Canceled),
+			want: false,
+		},
+		{
+			name: "joined cooperative stop error and context canceled is not swallowed",
+			ctx:  siblingCtx,
+			err:  errors.Join(ErrOperatorStopped, context.Canceled),
+			want: false,
+		},
+		{
+			name: "plain git rev-parse context canceled string under sibling cancel is treated as sibling cancellation",
+			ctx:  siblingCtx,
+			err:  errors.New("git rev-parse --verify HEAD failed: context canceled"),
+			want: true,
+		},
+		{
+			name: "wrapped git rev-parse context canceled under sibling cancel is treated as sibling cancellation",
+			ctx:  siblingCtx,
+			err:  fmt.Errorf("git rev-parse --verify HEAD failed: %w", context.Canceled),
+			want: true,
+		},
+		{
+			name: "context canceled without sibling cancel cause is not sibling cancellation",
+			ctx:  plainCtx,
+			err:  errors.New("git rev-parse --verify HEAD failed: context canceled"),
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := isSiblingEvaluationCanceled(tc.ctx, tc.err); got != tc.want {
+				t.Fatalf("isSiblingEvaluationCanceled(%v) = %t, want %t", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunNativeProjectGateReceiptReuseAndSourceInvalidation(t *testing.T) {
+	t.Parallel()
+	const (
+		headA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		headB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		treeA = "1111111111111111111111111111111111111111"
+		treeB = "2222222222222222222222222222222222222222"
+	)
+
+	tests := []struct {
+		name           string
+		receiptHead    string
+		receiptTree    string
+		receiptDigest  string
+		receiptCommand string
+		currentHead    string
+		currentTree    string
+		currentDigest  string
+		wantGateCalls  int
+	}{
+		{
+			name:           "matching nonempty reviewed tree and receipt tree reuses valid receipt",
+			receiptHead:    headA,
+			receiptTree:    treeA,
+			receiptDigest:  "fp-a",
+			receiptCommand: "make pr-gate",
+			currentHead:    headA,
+			currentTree:    treeA,
+			currentDigest:  "fp-a",
+			wantGateCalls:  0,
+		},
+		{
+			name:           "missing receipt tree does not reuse even with identical head command and digest",
+			receiptHead:    headA,
+			receiptTree:    "",
+			receiptDigest:  "fp-a",
+			receiptCommand: "make pr-gate",
+			currentHead:    headA,
+			currentTree:    treeA,
+			currentDigest:  "fp-a",
+			wantGateCalls:  1,
+		},
+		{
+			name:           "wrong receipt tree does not reuse even with identical head command and digest",
+			receiptHead:    headA,
+			receiptTree:    treeB,
+			receiptDigest:  "fp-a",
+			receiptCommand: "make pr-gate",
+			currentHead:    headA,
+			currentTree:    treeA,
+			currentDigest:  "fp-a",
+			wantGateCalls:  1,
+		},
+		{
+			name:           "missing reviewed tree does not reuse even with identical head command and digest",
+			receiptHead:    headA,
+			receiptTree:    treeA,
+			receiptDigest:  "fp-a",
+			receiptCommand: "make pr-gate",
+			currentHead:    headA,
+			currentTree:    "",
+			currentDigest:  "fp-a",
+			wantGateCalls:  1,
+		},
+		{
+			name:           "changed digest invalidates receipt and reruns command",
+			receiptHead:    headA,
+			receiptTree:    treeA,
+			receiptDigest:  "fp-a",
+			receiptCommand: "make pr-gate",
+			currentHead:    headA,
+			currentTree:    treeA,
+			currentDigest:  "fp-b",
+			wantGateCalls:  1,
+		},
+		{
+			name:           "changed head invalidates receipt and reruns command",
+			receiptHead:    headA,
+			receiptTree:    treeA,
+			receiptDigest:  "fp-a",
+			receiptCommand: "make pr-gate",
+			currentHead:    headB,
+			currentTree:    treeA,
+			currentDigest:  "fp-a",
+			wantGateCalls:  1,
+		},
+		{
+			name:           "changed command invalidates receipt and reruns command",
+			receiptHead:    headA,
+			receiptTree:    treeA,
+			receiptDigest:  "fp-a",
+			receiptCommand: "make other-gate",
+			currentHead:    headA,
+			currentTree:    treeA,
+			currentDigest:  "fp-a",
+			wantGateCalls:  1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var events []string
+			exec := &concurrentReviewTestExecution{
+				projectGateRetryExecution: &projectGateRetryExecution{
+					gateOrderExecution: &gateOrderExecution{
+						postImplActivityExecution: &postImplActivityExecution{headSHA: tc.currentHead},
+						events:                    &events,
+					},
+				},
+				versionID: "ver_receipt",
+				headSHA:   tc.currentHead,
+				steps: []tracker.NativeStepReceipt{
+					{
+						Step: "validation",
+						Source: tracker.NativeCheckpoint{
+							HeadSHA:         tc.receiptHead,
+							TreeSHA:         tc.receiptTree,
+							WorkspaceDigest: tc.receiptDigest,
+						},
+						Validation: &gate.CommandResult{
+							Command:  tc.receiptCommand,
+							ExitCode: 0,
+							HeadSHA:  tc.receiptHead,
+							TreeSHA:  tc.receiptTree,
+							Output:   "cached ok",
+						},
+					},
+				},
+			}
+			ws := &postImplActivityWorkspace{
+				completedExecutionWorkspace: completedExecutionWorkspace{
+					retainedExecutionWorkspace: retainedExecutionWorkspace{
+						fakeWorkspaceBackend: &fakeWorkspaceBackend{
+							info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+							recoveryStates: []workspace.RecoveryState{
+								{
+									HeadSHA:              tc.currentHead,
+									WorkspaceFingerprint: tc.currentDigest,
+									DiffStat:             workspace.DiffStat{TreeSHA: tc.currentTree},
+								},
+							},
+						},
+					},
+				},
+			}
+			r, err := NewRunner(Dependencies{
+				ProcessSource: emptyProcessSource,
+				Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{
+					Kind: gate.KindCommand,
+					Run:  "make pr-gate",
+				}}},
+				Workspace:    ws,
+				AgentBackend: &fakeCodexClient{},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = r.runNativeProjectGate(t.Context(), RunRequest{
+				Execution: exec,
+				Issue:     connector.Issue{ID: "native", Identifier: "native#1"},
+				Mode:      RunModeImplement,
+				retainedReview: &retainedReviewWorkspace{
+					backend: ws,
+					info:    ws.info,
+					issue:   workspace.Issue{BaseRef: headA},
+				},
+			})
+			if err != nil {
+				t.Fatalf("runNativeProjectGate() error = %v", err)
+			}
+			if ws.validationCalls != tc.wantGateCalls {
+				t.Fatalf("gate.run calls = %d, want %d", ws.validationCalls, tc.wantGateCalls)
+			}
+		})
+	}
+}
+
+func TestValidateNativeChangeDefersSecurityAuditPublicationUntilErrorFree(t *testing.T) {
+	t.Parallel()
+	const headSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	validatorErr := errors.New("validator unavailable")
+
+	for _, tc := range []struct {
+		name        string
+		auditRework bool
+		wantFinding string
+	}{
+		{
+			name:        "audit passes first then validator errors publishes nothing",
+			auditRework: false,
+		},
+		{
+			name:        "audit rework first then validator errors publishes nothing and carries findings",
+			auditRework: true,
+			wantFinding: "SQL injection in query builder",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var events []string
+			auditStepRecorded := make(chan struct{})
+			var auditStepOnce sync.Once
+			var arrived atomic.Int32
+			allArrived := make(chan struct{})
+			evalCanceled := make(chan struct{})
+			var evalCanceledOnce sync.Once
+			exec := &concurrentReviewTestExecution{
+				projectGateRetryExecution: &projectGateRetryExecution{
+					gateOrderExecution: &gateOrderExecution{
+						postImplActivityExecution: &postImplActivityExecution{headSHA: headSHA},
+						events:                    &events,
+					},
+				},
+				versionID: "ver_1",
+				headSHA:   headSHA,
+				onRecordStep: func(stepCtx context.Context, receipt tracker.NativeStepReceipt) {
+					if receipt.Step == "security_audit" {
+						auditStepOnce.Do(func() { close(auditStepRecorded) })
+						if tc.auditRework {
+							select {
+							case <-evalCanceled:
+							case <-stepCtx.Done():
+							}
+						}
+					}
+				},
+			}
+			t0 := time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC)
+			backend := &postImplActivityBackend{
+				onTurnCtx: func(turnCtx context.Context, req AgentTurnRequest, turn int, emit func(AgentUpdate) error) error {
+					if err := emit(AgentUpdate{Type: AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 7100 + turn, GroupID: 7100 + turn, StartedAt: t0}}); err != nil {
+						return err
+					}
+					if arrived.Add(1) == 3 {
+						close(allArrived)
+					}
+					select {
+					case <-allArrived:
+					case <-turnCtx.Done():
+						return turnCtx.Err()
+					}
+					switch {
+					case strings.Contains(req.Prompt, "independent security auditor"):
+						delta := `{"verdict":"pass","summary":"No findings","findings":[]}`
+						if tc.auditRework {
+							delta = `{"verdict":"fail","summary":"Security defect","findings":[{"id":"sec-1","severity":"p1","certainty":"confirmed","body":"SQL injection in query builder"}]}`
+						}
+						if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: delta}); err != nil {
+							return err
+						}
+						return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, Status: "completed"})
+					case strings.Contains(req.Prompt, "Detent validator-agent"):
+						select {
+						case <-auditStepRecorded:
+						case <-turnCtx.Done():
+							return validatorErr
+						}
+						return validatorErr
+					default:
+						<-turnCtx.Done()
+						evalCanceledOnce.Do(func() { close(evalCanceled) })
+						return turnCtx.Err()
+					}
+				},
+			}
+
+			ws := &postImplActivityWorkspace{
+				completedExecutionWorkspace: completedExecutionWorkspace{
+					retainedExecutionWorkspace: retainedExecutionWorkspace{
+						fakeWorkspaceBackend: &fakeWorkspaceBackend{
+							info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+							recoveryStates: []workspace.RecoveryState{
+								{HeadSHA: headSHA, WorkspaceFingerprint: "finalized-digest"},
+							},
+						},
+					},
+				},
+			}
+
+			r, err := NewRunner(Dependencies{
+				ProcessSource:     emptyProcessSource,
+				Now:               func() time.Time { return t0 },
+				SecurityAuditRoot: t.TempDir(),
+				Store:             &fakeSessionStore{sessionID: 1},
+				Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{
+					Kind:            gate.KindCommand,
+					Run:             "make pr-gate",
+					SecurityAudit:   gate.SecurityAuditConfig{Enabled: true, BlockOn: []string{"p1"}},
+					AutomatedReview: gate.AutomatedReviewRequired,
+					Validator:       gate.ValidatorConfig{Enabled: true},
+				}}},
+				Workspace:    ws,
+				AgentBackend: backend,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			runCtx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			findings, valErr := r.validateNativeChangeWithFindings(runCtx, RunRequest{
+				Execution:     exec,
+				Issue:         connector.Issue{ID: "native", Identifier: "native#1"},
+				Mode:          RunModeImplement,
+				WorkAttemptID: 1,
+				Generation:    1,
+				retainedReview: &retainedReviewWorkspace{
+					backend: ws,
+					info:    ws.info,
+				},
+			})
+			if !errors.Is(valErr, validatorErr) {
+				t.Fatalf("validateNativeChangeWithFindings() err = %v, want %v", valErr, validatorErr)
+			}
+			if got := exec.snapshotEvents(); len(got) != 0 {
+				t.Fatalf("published events = %v, want [] when sibling evaluation errored", got)
+			}
+			feedback := findings.reworkFeedback(&NativeChange{VersionID: "ver_1", HeadSHA: headSHA}, nil, "Done.\n```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```")
+			if tc.wantFinding == "" {
+				if feedback != "" {
+					t.Fatalf("reworkFeedback = %q, want empty", feedback)
+				}
+				return
+			}
+			if !strings.Contains(feedback, tc.wantFinding) {
+				t.Fatalf("reworkFeedback = %q, want %q", feedback, tc.wantFinding)
+			}
+		})
 	}
 }

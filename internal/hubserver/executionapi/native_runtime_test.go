@@ -8,8 +8,10 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
+	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubcontent"
@@ -17,6 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workflowmetrics"
 )
 
 func TestValidateNativeRuntimePreservesLandingRefusalKinds(t *testing.T) {
@@ -233,4 +236,145 @@ func TestValidateNativeRuntimePostImplementationPhases(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateNativeRuntimeSanitizesIdentity(t *testing.T) {
+	t.Parallel()
+	obs := &tracker.NativeRuntimeObservation{
+		Phase: "implementation",
+		Identity: agentidentity.Identity{
+			BackendID:       "sentinel-private\ninvalid",
+			BackendKind:     "claude",
+			Route:           "route-private",
+			Role:            "implementer",
+			Selection:       agentidentity.Selection{Policy: "default"},
+			Provider:        agentidentity.NewValue("anthropic", agentidentity.ProvenanceRuntime),
+			RequestedModel:  agentidentity.NewValue("claude-opus-4-6@2026", agentidentity.ProvenanceConfigured),
+			ResolvedModel:   agentidentity.NewValue("claude-opus-4-6[1m]", agentidentity.ProvenanceRuntime),
+			ReasoningEffort: agentidentity.NewValue("high", agentidentity.ProvenanceRuntime),
+			ServiceTier:     agentidentity.NewValue("priority (beta)", agentidentity.ProvenanceRuntime),
+		},
+	}
+	if err := ValidateNativeRuntime(func(err error, _, _ string) error { return err }, func(*tracker.NativeGitHubScope) error { return nil }, obs); err != nil {
+		t.Fatalf("ValidateNativeRuntime error = %v", err)
+	}
+	if obs.Identity.BackendID != "" {
+		t.Errorf("BackendID = %q, want empty", obs.Identity.BackendID)
+	}
+	if obs.Identity.BackendKind != "claude" || obs.Identity.Role != "implementer" {
+		t.Errorf("BackendKind/Role = (%q, %q), want (claude, implementer)", obs.Identity.BackendKind, obs.Identity.Role)
+	}
+	if obs.Identity.Route != "" || obs.Identity.Selection != (agentidentity.Selection{}) {
+		t.Errorf("Route/Selection not cleared: %+v", obs.Identity)
+	}
+	if obs.Identity.RequestedModel.Value != "claude-opus-4-6@2026" {
+		t.Errorf("RequestedModel = %+v, want claude-opus-4-6@2026", obs.Identity.RequestedModel)
+	}
+	if obs.Identity.ResolvedModel.Value != "claude-opus-4-6[1m]" {
+		t.Errorf("ResolvedModel = %+v, want claude-opus-4-6[1m]", obs.Identity.ResolvedModel)
+	}
+	if obs.Identity.ServiceTier != (agentidentity.Value{}) {
+		t.Errorf("ServiceTier = %+v, want zero", obs.Identity.ServiceTier)
+	}
+}
+
+func TestValidateNativeRuntimeSanitizesOptionalObservations(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	validTiming := gate.Interval("finalization", now.Add(-time.Second), now, "clean")
+	validTiming.Command = "go test ./..."
+	validTiming.ReceiptID = validTiming.ID()
+	invalidTiming := gate.PipelineTiming{Command: "sentinel-private"}
+	reject := func(err error, _, _ string) error { return err }
+	rejectGitHub := func(*tracker.NativeGitHubScope) error { return errors.New("invalid github scope") }
+
+	t.Run("malformed optional observations with valid completion are sanitized and accepted", func(t *testing.T) {
+		t.Parallel()
+		obs := &tracker.NativeRuntimeObservation{
+			LocalAttemptID:  4,
+			Generation:      2,
+			Phase:           "completed",
+			HeartbeatAt:     now,
+			Completion:      &tracker.NativeCompletionObservation{ObservedAt: now},
+			PipelineDropped: -3,
+			Pipeline:        []gate.PipelineTiming{validTiming, invalidTiming},
+			Activity:        &workflowmetrics.ActivityProfile{Schema: 2, AttemptID: 99, Generation: 99},
+			Landing: &tracker.NativeLandingReceipt{
+				RefusalKind:     "checks_pending",
+				Waiting:         true,
+				PipelineDropped: -1,
+				Pipeline:        []gate.PipelineTiming{validTiming, invalidTiming},
+			},
+			REST: &tracker.NativeRESTEvidence{
+				Requests:           5,
+				WindowsDropped:     -2,
+				DivergencesDropped: -1,
+				Windows: []tracker.NativeRESTWindow{
+					{CredentialIdentity: "github-rest:0123456789ab", Resource: "core", EndpointFamily: "pull requests", Requests: 2},
+					{CredentialIdentity: "sentinel-private", EndpointFamily: "sentinel-private", Requests: -1},
+				},
+				Divergences: []tracker.NativeRESTDivergence{
+					{CredentialIdentity: "github-rest:0123456789ab", Resource: "core", Attribution: "unattributed", ObservedRequests: 2, DetentRequests: 1, UnattributedRequests: 1},
+					{CredentialIdentity: "sentinel-private", Attribution: "sentinel-private", ObservedRequests: -1},
+				},
+			},
+			GitHub: &tracker.NativeGitHubScope{Scope: "sentinel-private"},
+		}
+		if err := ValidateNativeRuntime(reject, rejectGitHub, obs); err != nil {
+			t.Fatalf("ValidateNativeRuntime error = %v", err)
+		}
+		if obs.Completion == nil || obs.Completion.Source != "host_native_completion" {
+			t.Fatalf("Completion = %+v, want preserved host completion", obs.Completion)
+		}
+		if len(obs.Pipeline) != 1 || obs.Pipeline[0].ReceiptID != validTiming.ReceiptID || obs.PipelineDropped != 1 {
+			t.Fatalf("Pipeline = %+v (dropped=%d), want 1 valid timing and dropped=1", obs.Pipeline, obs.PipelineDropped)
+		}
+		if obs.Activity != nil {
+			t.Fatalf("Activity = %+v, want nil for mismatched profile", obs.Activity)
+		}
+		if obs.Landing == nil || len(obs.Landing.Pipeline) != 1 || obs.Landing.PipelineDropped != 1 {
+			t.Fatalf("Landing.Pipeline = %+v, want 1 valid timing and dropped=1", obs.Landing)
+		}
+		if obs.REST == nil || len(obs.REST.Windows) != 1 || obs.REST.WindowsDropped != 1 || obs.REST.Windows[0].BudgetScope != "native_landing" {
+			t.Fatalf("REST.Windows = %+v, want 1 valid window and dropped=1", obs.REST)
+		}
+		if len(obs.REST.Divergences) != 1 || obs.REST.DivergencesDropped != 1 {
+			t.Fatalf("REST.Divergences = %+v, want 1 valid divergence and dropped=1", obs.REST)
+		}
+		if obs.GitHub != nil {
+			t.Fatalf("GitHub = %+v, want nil when invalid", obs.GitHub)
+		}
+	})
+
+	t.Run("oversized valid activity profile is bounded instead of rejected", func(t *testing.T) {
+		t.Parallel()
+		spans := make([]workflowmetrics.ActivitySpan, 1026)
+		for i := range spans {
+			spans[i] = workflowmetrics.ActivitySpan{
+				ID:        "span",
+				Kind:      "implementation",
+				StartedAt: now.Add(time.Duration(i) * time.Millisecond),
+			}
+		}
+		obs := &tracker.NativeRuntimeObservation{
+			LocalAttemptID: 4,
+			Generation:     2,
+			Phase:          "implementation",
+			HeartbeatAt:    now,
+			Activity: &workflowmetrics.ActivityProfile{
+				Schema:     1,
+				AttemptID:  4,
+				Generation: 2,
+				StartedAt:  now,
+				AsOf:       now.Add(2 * time.Second),
+				Spans:      spans,
+			},
+		}
+		if err := ValidateNativeRuntime(reject, func(*tracker.NativeGitHubScope) error { return nil }, obs); err != nil {
+			t.Fatalf("ValidateNativeRuntime error = %v", err)
+		}
+		if obs.Activity == nil || len(obs.Activity.Spans) > 1024 || obs.Activity.ProjectionOmitted < 2 {
+			t.Fatalf("Activity = %+v, want bounded spans with projection omitted >= 2", obs.Activity)
+		}
+	})
 }

@@ -111,7 +111,6 @@ const (
 	AutoPromoteReasonValidatorError                  AutoPromoteReason = "validator_error"
 	AutoPromoteReasonValidatorWait                   AutoPromoteReason = "validator_wait"
 	AutoPromoteReasonValidatorRework                 AutoPromoteReason = "validator_rework"
-	AutoPromoteReasonValidatorScoreBelowThreshold    AutoPromoteReason = "validator_score_below_threshold"
 	AutoPromoteReasonValidatorBlockedSeverity        AutoPromoteReason = "validator_blocked_severity"
 	AutoPromoteReasonSecurityAuditWait               AutoPromoteReason = "security_audit_wait"
 	AutoPromoteReasonSecurityAuditMissing            AutoPromoteReason = "security_audit_missing"
@@ -834,8 +833,6 @@ func autoPromoteReasonFromGate(reason gate.Reason) AutoPromoteReason {
 		return AutoPromoteReasonValidatorWait
 	case gate.ReasonValidatorRework:
 		return AutoPromoteReasonValidatorRework
-	case gate.ReasonValidatorScoreBelowThreshold:
-		return AutoPromoteReasonValidatorScoreBelowThreshold
 	case gate.ReasonValidatorBlockedSeverity:
 		return AutoPromoteReasonValidatorBlockedSeverity
 	case gate.ReasonSecurityAuditWait:

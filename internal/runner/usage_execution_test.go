@@ -2,11 +2,13 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
 	"reflect"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/config"
@@ -101,27 +103,33 @@ func TestReportTurnUsage(t *testing.T) {
 	t.Parallel()
 	execution := &recordingUsageExecution{}
 	result := RunResult{Tokens: TokenTotals{InputTokens: 10, OutputTokens: 2}}
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	reportTurnUsage(t.Context(), execution, result, "gpt-6-astra", "codex", func(string, int64, int64, int64, string) float64 { return 0.5 }, logger)
+	reporter := &turnUsageReporter{sourceID: "text_1", startedAt: time.Now().UTC()}
+	if err := reporter.report(t.Context(), execution, result, "gpt-6-astra", "codex", func(string, int64, int64, int64, string) float64 { return 0.5 }, false); err != nil {
+		t.Fatalf("report() error = %v", err)
+	}
 	if len(execution.entries) != 1 {
 		t.Fatalf("recorded %d entries, want 1", len(execution.entries))
 	}
-	if execution.entries[0].Provider != "codex" || execution.entries[0].CostEstimate != 0.5 {
+	if execution.entries[0].Provider != "codex" || execution.entries[0].CostEstimate != 0.5 || execution.entries[0].SourceID != "text_1" || execution.entries[0].UsageKind != "incremental" {
 		t.Fatalf("recorded %+v", execution.entries[0])
 	}
-	// An execution that does not record usage, and a nil one, are both fine.
-	reportTurnUsage(t.Context(), stubExecution{}, result, "gpt-6-astra", "codex", func(string, int64, int64, int64, string) float64 { return 0 }, logger)
-	reportTurnUsage(t.Context(), nil, result, "gpt-6-astra", "codex", func(string, int64, int64, int64, string) float64 { return 0 }, logger)
+	if err := (&turnUsageReporter{sourceID: "text_2", startedAt: time.Now().UTC()}).report(t.Context(), stubExecution{}, result, "gpt-6-astra", "codex", func(string, int64, int64, int64, string) float64 { return 0 }, false); err != nil {
+		t.Fatalf("non-usage execution returned %v", err)
+	}
+	if err := (&turnUsageReporter{sourceID: "text_3", startedAt: time.Now().UTC()}).report(t.Context(), nil, result, "gpt-6-astra", "codex", func(string, int64, int64, int64, string) float64 { return 0 }, false); err != nil {
+		t.Fatalf("nil execution returned %v", err)
+	}
 
 	failing := &recordingUsageExecution{err: errors.New("hub refused")}
-	if err := reportTurnUsage(t.Context(), failing, result, "gpt-6-astra", "codex", nil, logger); !errors.Is(err, failing.err) {
+	failedReporter := &turnUsageReporter{sourceID: "text_4", startedAt: time.Now().UTC()}
+	if err := failedReporter.report(t.Context(), failing, result, "gpt-6-astra", "codex", nil, false); !errors.Is(err, failing.err) {
 		t.Fatalf("refused usage report did not fail execution: %v", err)
 	}
-	if err := reportTurnUsage(t.Context(), failing, result, "gpt-6-astra", "codex", nil, nil); !errors.Is(err, failing.err) {
-		t.Fatalf("refused usage report without logger did not fail execution: %v", err)
+	if err := failedReporter.report(t.Context(), failing, result, "gpt-6-astra", "codex", nil, false); !errors.Is(err, failing.err) {
+		t.Fatalf("repeated refused usage report did not fail execution: %v", err)
 	}
-	if len(failing.entries) != 2 {
-		t.Fatalf("a refused report recorded %d entries, want 2 attempts", len(failing.entries))
+	if len(failing.entries) != 2 || failing.entries[0].Revision != failing.entries[1].Revision || failing.entries[0].SourceID != failing.entries[1].SourceID {
+		t.Fatalf("a refused report recorded %+v, want 2 attempts with identical receipt identity", failing.entries)
 	}
 }
 
@@ -491,6 +499,7 @@ type multiTurnUsageSpec struct {
 	costSource  string
 	messageBody string
 	after       func()
+	err         error
 }
 
 type multiTurnUsageBackend struct {
@@ -536,7 +545,7 @@ func (b *multiTurnUsageBackend) RunTurn(_ context.Context, _ AgentTurnRequest, o
 		TurnID:             "turn",
 		ReportedCostMicros: spec.costMicros,
 		CostSource:         spec.costSource,
-	}, nil
+	}, spec.err
 }
 
 // stubExecution satisfies Execution without doing anything, so a test can
@@ -551,3 +560,571 @@ func (stubExecution) Start(context.Context, tracker.NativeExecutionIdentity) err
 func (stubExecution) Checkpoint(context.Context, tracker.NativeCheckpoint) error   { return nil }
 func (stubExecution) Finish(context.Context, string) error                         { return nil }
 func (stubExecution) Recovery() tracker.NativeRecovery                             { return tracker.NativeRecovery{} }
+
+type lostAckUsageExecution struct {
+	stubExecution
+	dropFirst        error
+	dropCount        int
+	failBeforeCharge bool
+	attempts         []tracker.NativeUsage
+	charges          map[string]tracker.NativeUsage
+	chargeCount      int
+	completions      int
+}
+
+func (e *lostAckUsageExecution) RecordUsage(_ context.Context, entry tracker.NativeUsage) error {
+	e.attempts = append(e.attempts, entry)
+	drops := e.dropCount
+	if drops == 0 && e.dropFirst != nil {
+		drops = 1
+	}
+	if e.failBeforeCharge && len(e.attempts) <= drops && e.dropFirst != nil {
+		return e.dropFirst
+	}
+	if e.charges == nil {
+		e.charges = make(map[string]tracker.NativeUsage)
+	}
+	if entry.SourceID != "" {
+		key := entry.Provider + "\x00" + entry.Model + "\x00" + entry.SourceID
+		if prev, ok := e.charges[key]; ok {
+			entry.Input = max(entry.Input, prev.Input)
+			entry.Output = max(entry.Output, prev.Output)
+			entry.Revision = max(entry.Revision, prev.Revision)
+		} else {
+			e.chargeCount++
+		}
+		e.charges[key] = entry
+	} else {
+		e.chargeCount++
+		key := entry.Provider + "\x00" + entry.Model
+		prev := e.charges[key]
+		entry.Input += prev.Input
+		entry.Output += prev.Output
+		e.charges[key] = entry
+	}
+	if len(e.attempts) <= drops && e.dropFirst != nil {
+		return e.dropFirst
+	}
+	return nil
+}
+
+func (e *lostAckUsageExecution) Finish(_ context.Context, _ string) error {
+	e.completions++
+	return nil
+}
+
+func TestUsageLostAckReconcilesWithoutSecondModelInvocation(t *testing.T) {
+	t.Parallel()
+	t.Run("text turn keeps output and reconciles single charge on lost ack", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			backend := &multiTurnUsageBackend{
+				turns: []multiTurnUsageSpec{{
+					model:       "model-a",
+					tokens:      []AgentTokenUsage{{InputTokens: 100, OutputTokens: 20, TotalTokens: 120}},
+					messageBody: "valid answer",
+				}},
+			}
+			r, err := NewRunner(Dependencies{
+				Workflow: config.Workflow{Config: config.Config{
+					Agents: config.Agents{Routes: []config.AgentRoute{{Name: "default", Backend: "codex", Default: true}}},
+				}},
+				Workspace:    &fakeWorkspaceBackend{},
+				AgentBackend: backend,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec := &lostAckUsageExecution{dropFirst: context.DeadlineExceeded}
+			text, _, err := r.generateTextTurnResult(t.Context(), backend, AgentTurnRequest{
+				Workspace: t.TempDir(),
+				TempDir:   t.TempDir(),
+				Model:     "model-a",
+				TextOnly:  true,
+				ReadOnly:  true,
+			}, exec, config.AgentBackendCodex, 1024, nil)
+			if err != nil {
+				t.Fatalf("generateTextTurnResult() error = %v, want nil", err)
+			}
+			if text != "valid answer" {
+				t.Fatalf("generateTextTurnResult() text = %q, want %q", text, "valid answer")
+			}
+			if backend.calls != 1 {
+				t.Fatalf("backend.calls = %d, want 1", backend.calls)
+			}
+			if len(exec.attempts) != 2 {
+				t.Fatalf("usage attempts = %d, want 2 (initial lost ack + retry)", len(exec.attempts))
+			}
+			if exec.attempts[0].SourceID == "" || exec.attempts[0].SourceID != exec.attempts[1].SourceID || exec.attempts[0].Revision != exec.attempts[1].Revision || exec.attempts[0].UsageKind != "incremental" {
+				t.Fatalf("usage retry did not preserve idempotent identity: %+v", exec.attempts)
+			}
+			if exec.chargeCount != 1 {
+				t.Fatalf("recorded chargeCount = %d, want 1", exec.chargeCount)
+			}
+			got := exec.charges["codex\x00model-a\x00"+exec.attempts[0].SourceID]
+			if got.Input != 100 || got.Output != 20 {
+				t.Fatalf("recorded charge = %+v, want input=100 output=20", got)
+			}
+		})
+	})
+
+	t.Run("oversized text turn stays in isolated limit repair path after lost ack", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			backend := &multiTurnUsageBackend{
+				turns: []multiTurnUsageSpec{{
+					model:       "model-a",
+					tokens:      []AgentTokenUsage{{InputTokens: 50, OutputTokens: 10, TotalTokens: 60}},
+					messageBody: strings.Repeat("x", 100),
+				}},
+			}
+			r, err := NewRunner(Dependencies{
+				Workflow: config.Workflow{Config: config.Config{
+					Agents: config.Agents{Routes: []config.AgentRoute{{Name: "default", Backend: "codex", Default: true}}},
+				}},
+				Workspace:    &fakeWorkspaceBackend{},
+				AgentBackend: backend,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec := &lostAckUsageExecution{dropFirst: context.DeadlineExceeded}
+			_, _, err = r.generateTextTurnResult(t.Context(), backend, AgentTurnRequest{
+				Workspace: t.TempDir(),
+				TempDir:   t.TempDir(),
+				Model:     "model-a",
+				TextOnly:  true,
+				ReadOnly:  true,
+			}, exec, config.AgentBackendCodex, 16, nil)
+			if !isIsolatedGeneratedTextLimitError(err) {
+				t.Fatalf("generateTextTurnResult() error = %T (%v), want isolated generated text limit error", err, err)
+			}
+			if backend.calls != 1 || exec.chargeCount != 1 {
+				t.Fatalf("backend.calls=%d chargeCount=%d, want 1 and 1", backend.calls, exec.chargeCount)
+			}
+		})
+	})
+
+	t.Run("coding turn keeps completion and reconciles single charge on lost ack", func(t *testing.T) {
+		t.Parallel()
+		backend := &multiTurnUsageBackend{
+			turns: []multiTurnUsageSpec{{
+				model:       "model-a",
+				tokens:      []AgentTokenUsage{{InputTokens: 120, OutputTokens: 30, TotalTokens: 150}},
+				messageBody: "implemented cleanly",
+			}},
+		}
+		r, err := NewRunner(Dependencies{
+			ProcessSource: emptyProcessSource,
+			Workflow: config.Workflow{Config: config.Config{
+				Agents: config.Agents{Routes: []config.AgentRoute{{Name: "default", Backend: "codex", Default: true}}},
+			}},
+			Workspace:    &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}},
+			AgentBackend: backend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec := &lostAckUsageExecution{
+			dropFirst: io.ErrUnexpectedEOF,
+		}
+		result, err := r.Run(t.Context(), RunRequest{
+			Execution: exec,
+			Issue:     connector.Issue{ID: "native", Identifier: "owner/repository#1", State: "In Progress"},
+			Mode:      RunModeImplement,
+		})
+		if err != nil {
+			t.Fatalf("r.Run() error = %v, want nil", err)
+		}
+		if result.FinalMessage != "implemented cleanly" {
+			t.Fatalf("FinalMessage = %q, want %q", result.FinalMessage, "implemented cleanly")
+		}
+		if backend.calls != 1 {
+			t.Fatalf("backend.calls = %d, want 1", backend.calls)
+		}
+		if len(exec.attempts) != 2 {
+			t.Fatalf("usage attempts = %d, want 2", len(exec.attempts))
+		}
+		if exec.attempts[0].SourceID != exec.attempts[1].SourceID || exec.attempts[0].Revision != exec.attempts[1].Revision {
+			t.Fatalf("coding usage retry changed identity: %+v", exec.attempts)
+		}
+		if exec.chargeCount != 1 {
+			t.Fatalf("chargeCount = %d, want 1", exec.chargeCount)
+		}
+	})
+
+	t.Run("authority refusal fails immediately without retry", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			exec := &lostAckUsageExecution{dropFirst: ErrExecutionAuthorityUnavailable}
+			reporter := turnUsageReporter{sourceID: "session_99", startedAt: time.Now()}
+			err := reporter.report(t.Context(), exec, RunResult{Tokens: TokenTotals{InputTokens: 10, OutputTokens: 2}}, "model-a", "codex", nil, true)
+			if !errors.Is(err, ErrExecutionAuthorityUnavailable) {
+				t.Fatalf("report() error = %v, want ErrExecutionAuthorityUnavailable", err)
+			}
+			if len(exec.attempts) != 1 {
+				t.Fatalf("authority refusal retried %d times, want 1 attempt", len(exec.attempts))
+			}
+		})
+	})
+
+	t.Run("text turn preserves output after four transient failures without authorizing next turn or dropping charge", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			backend := &multiTurnUsageBackend{
+				turns: []multiTurnUsageSpec{
+					{
+						model:       "model-a",
+						tokens:      []AgentTokenUsage{{InputTokens: 100, OutputTokens: 20, TotalTokens: 120}},
+						messageBody: "completed text preserved",
+					},
+					{
+						model:       "model-a",
+						tokens:      []AgentTokenUsage{{InputTokens: 50, OutputTokens: 5, TotalTokens: 55}},
+						messageBody: "second turn must not run while pending",
+					},
+				},
+			}
+			r, err := NewRunner(Dependencies{
+				Workflow: config.Workflow{Config: config.Config{
+					Agents: config.Agents{Routes: []config.AgentRoute{{Name: "default", Backend: "codex", Default: true}}},
+				}},
+				Workspace:    &fakeWorkspaceBackend{},
+				AgentBackend: backend,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec := &lostAckUsageExecution{dropFirst: context.DeadlineExceeded, dropCount: 8}
+			req := AgentTurnRequest{
+				Workspace: t.TempDir(),
+				TempDir:   t.TempDir(),
+				Model:     "model-a",
+				TextOnly:  true,
+				ReadOnly:  true,
+			}
+			var pending pendingUsageBuffer
+			runCtx := withPendingUsageBuffer(t.Context(), &pending)
+			text, _, err := r.generateTextTurnResult(runCtx, backend, req, exec, config.AgentBackendCodex, 1024, nil)
+			if err != nil {
+				t.Fatalf("generateTextTurnResult() error = %v, want nil (preserve completed output)", err)
+			}
+			if text != "completed text preserved" {
+				t.Fatalf("text = %q, want %q", text, "completed text preserved")
+			}
+			if backend.calls != 1 || len(exec.attempts) != usageReportMaxAttempts {
+				t.Fatalf("backend.calls=%d attempts=%d, want 1 and %d", backend.calls, len(exec.attempts), usageReportMaxAttempts)
+			}
+			// While accounting is still failing, a second turn must not be authorized.
+			if _, _, err := r.generateTextTurnResult(runCtx, backend, req, exec, config.AgentBackendCodex, 1024, nil); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("second turn error = %v, want context.DeadlineExceeded", err)
+			}
+			if backend.calls != 1 {
+				t.Fatalf("backend.calls = %d, want 1 (unreconciled usage must block next turn)", backend.calls)
+			}
+			// Once the transient outage clears, reconciliation delivers the retained receipt with the same identity.
+			if err := reconcilePendingUsage(runCtx, exec); err != nil {
+				t.Fatalf("reconcilePendingUsage() error = %v, want nil", err)
+			}
+			if remaining := pending.snapshot(); len(remaining) != 0 {
+				t.Fatalf("remaining pending receipts = %d, want 0", len(remaining))
+			}
+			if exec.chargeCount != 1 {
+				t.Fatalf("chargeCount = %d, want 1", exec.chargeCount)
+			}
+			first := exec.attempts[0]
+			last := exec.attempts[len(exec.attempts)-1]
+			if first.SourceID == "" || first.SourceID != last.SourceID || first.Revision != last.Revision {
+				t.Fatalf("reconciled receipt identity changed: first=%+v last=%+v", first, last)
+			}
+		})
+	})
+
+	t.Run("coding turn preserves completion after four transient usage failures and reconciles before finish", func(t *testing.T) {
+		t.Parallel()
+		backend := &multiTurnUsageBackend{
+			turns: []multiTurnUsageSpec{{
+				model:       "model-a",
+				tokens:      []AgentTokenUsage{{InputTokens: 120, OutputTokens: 30, TotalTokens: 150}},
+				messageBody: "implemented cleanly",
+			}},
+		}
+		r, err := NewRunner(Dependencies{
+			ProcessSource: emptyProcessSource,
+			Workflow: config.Workflow{Config: config.Config{
+				Agents: config.Agents{Routes: []config.AgentRoute{{Name: "default", Backend: "codex", Default: true}}},
+			}},
+			Workspace:    &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}},
+			AgentBackend: backend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec := &lostAckUsageExecution{
+			dropFirst: io.ErrUnexpectedEOF,
+			dropCount: usageReportMaxAttempts,
+		}
+		result, err := r.Run(t.Context(), RunRequest{
+			Execution: exec,
+			Issue:     connector.Issue{ID: "native", Identifier: "owner/repository#1", State: "In Progress"},
+			Mode:      RunModeImplement,
+		})
+		if err != nil {
+			t.Fatalf("r.Run() error = %v, want nil", err)
+		}
+		if result.FinalMessage != "implemented cleanly" {
+			t.Fatalf("FinalMessage = %q, want %q", result.FinalMessage, "implemented cleanly")
+		}
+		if backend.calls != 1 || exec.completions != 1 || exec.chargeCount != 1 {
+			t.Fatalf("backend.calls=%d completions=%d chargeCount=%d, want 1/1/1", backend.calls, exec.completions, exec.chargeCount)
+		}
+		if len(exec.attempts) != usageReportMaxAttempts+1 {
+			t.Fatalf("usage attempts = %d, want %d (4 turn attempts + 1 finish reconcile)", len(exec.attempts), usageReportMaxAttempts+1)
+		}
+		for i := 1; i < len(exec.attempts); i++ {
+			if exec.attempts[i].SourceID != exec.attempts[0].SourceID || exec.attempts[i].Revision != exec.attempts[0].Revision {
+				t.Fatalf("usage attempt %d changed receipt identity: %+v vs %+v", i, exec.attempts[i], exec.attempts[0])
+			}
+		}
+		if len(result.PendingUsage) != 0 {
+			t.Fatalf("result.PendingUsage = %d, want 0", len(result.PendingUsage))
+		}
+	})
+
+	t.Run("coding turn sustained pre-write outage transfers pending receipt without premature finish and recovers cleanly", func(t *testing.T) {
+		t.Parallel()
+		backend := &multiTurnUsageBackend{
+			turns: []multiTurnUsageSpec{{
+				model:       "model-a",
+				tokens:      []AgentTokenUsage{{InputTokens: 120, OutputTokens: 30, TotalTokens: 150}},
+				messageBody: "implemented cleanly",
+			}},
+		}
+		r, err := NewRunner(Dependencies{
+			ProcessSource: emptyProcessSource,
+			Workflow: config.Workflow{Config: config.Config{
+				Agents: config.Agents{Routes: []config.AgentRoute{{Name: "default", Backend: "codex", Default: true}}},
+			}},
+			Workspace:    &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}},
+			AgentBackend: backend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec := &lostAckUsageExecution{
+			dropFirst:        io.ErrUnexpectedEOF,
+			dropCount:        100,
+			failBeforeCharge: true,
+		}
+		result, err := r.Run(t.Context(), RunRequest{
+			Execution: exec,
+			Issue:     connector.Issue{ID: "native", Identifier: "owner/repository#1", State: "In Progress"},
+			Mode:      RunModeImplement,
+		})
+		if !errors.Is(err, ErrUsageReconciliationPending) || !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("r.Run() error = %v, want ErrUsageReconciliationPending wrapping io.ErrUnexpectedEOF", err)
+		}
+		if result.FinalMessage != "implemented cleanly" {
+			t.Fatalf("FinalMessage = %q, want %q", result.FinalMessage, "implemented cleanly")
+		}
+		if backend.calls != 1 {
+			t.Fatalf("backend.calls = %d, want 1", backend.calls)
+		}
+		if exec.completions != 0 {
+			t.Fatalf("exec.completions = %d, want 0 before usage is recorded", exec.completions)
+		}
+		if exec.chargeCount != 0 {
+			t.Fatalf("exec.chargeCount = %d, want 0 during sustained pre-write outage", exec.chargeCount)
+		}
+		if len(result.PendingUsage) != 1 {
+			t.Fatalf("len(result.PendingUsage) = %d, want 1", len(result.PendingUsage))
+		}
+		if len(exec.attempts) != usageReportMaxAttempts*2 {
+			t.Fatalf("usage attempts = %d, want %d", len(exec.attempts), usageReportMaxAttempts*2)
+		}
+
+		// Verify SSH transport preserves both completed output and pending receipt.
+		wire, err := json.Marshal(NewSSHRunResponse(result, err))
+		if err != nil {
+			t.Fatalf("marshal SSHRunResponse: %v", err)
+		}
+		var decoded SSHRunResponse
+		if err := json.Unmarshal(wire, &decoded); err != nil {
+			t.Fatalf("unmarshal SSHRunResponse: %v", err)
+		}
+		if !errors.Is(decoded.Err(), ErrUsageReconciliationPending) {
+			t.Fatalf("decoded SSH err = %v, want ErrUsageReconciliationPending", decoded.Err())
+		}
+		if got := WithoutPendingUsageError(decoded.Err()); got != nil {
+			t.Fatalf("WithoutPendingUsageError(decoded.Err()) = %v, want nil", got)
+		}
+		if decoded.Result.FinalMessage != "implemented cleanly" || len(decoded.Result.PendingUsage) != 1 {
+			t.Fatalf("decoded SSH result = %+v, want preserved FinalMessage and 1 PendingUsage", decoded.Result)
+		}
+
+		// Hub recovers: fenced completion retry reconciles pending usage, then finishes once.
+		exec.dropFirst = nil
+		if err := ReconcilePendingUsage(t.Context(), exec, &decoded.Result); err != nil {
+			t.Fatalf("ReconcilePendingUsage() error = %v, want nil", err)
+		}
+		if err := exec.Finish(t.Context(), "succeeded"); err != nil {
+			t.Fatalf("Finish() error = %v, want nil", err)
+		}
+		if backend.calls != 1 || exec.chargeCount != 1 || exec.completions != 1 || len(decoded.Result.PendingUsage) != 0 {
+			t.Fatalf("after recovery: backend.calls=%d chargeCount=%d completions=%d pending=%d, want 1/1/1/0",
+				backend.calls, exec.chargeCount, exec.completions, len(decoded.Result.PendingUsage))
+		}
+		got := exec.charges["codex\x00model-a\x00"+exec.attempts[0].SourceID]
+		if got.Input != 120 || got.Output != 30 {
+			t.Fatalf("recorded charge = %+v, want input=120 output=30", got)
+		}
+		last := exec.attempts[len(exec.attempts)-1]
+		if last.SourceID != exec.attempts[0].SourceID || last.Revision != exec.attempts[0].Revision {
+			t.Fatalf("reconciled receipt identity changed: first=%+v last=%+v", exec.attempts[0], last)
+		}
+	})
+
+	t.Run("text turn fails closed on non-retryable billing refusal", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			backend := &multiTurnUsageBackend{
+				turns: []multiTurnUsageSpec{{
+					model:       "model-a",
+					tokens:      []AgentTokenUsage{{InputTokens: 40, OutputTokens: 5, TotalTokens: 45}},
+					messageBody: "should not succeed on billing refusal",
+				}},
+			}
+			r, err := NewRunner(Dependencies{
+				Workflow: config.Workflow{Config: config.Config{
+					Agents: config.Agents{Routes: []config.AgentRoute{{Name: "default", Backend: "codex", Default: true}}},
+				}},
+				Workspace:    &fakeWorkspaceBackend{},
+				AgentBackend: backend,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			refusal := errors.New("budget refused")
+			exec := &lostAckUsageExecution{dropFirst: refusal}
+			_, _, err = r.generateTextTurnResult(t.Context(), backend, AgentTurnRequest{
+				Workspace: t.TempDir(),
+				TempDir:   t.TempDir(),
+				Model:     "model-a",
+				TextOnly:  true,
+				ReadOnly:  true,
+			}, exec, config.AgentBackendCodex, 1024, nil)
+			if !errors.Is(err, refusal) {
+				t.Fatalf("generateTextTurnResult() error = %v, want %v", err, refusal)
+			}
+			if len(exec.attempts) != 1 {
+				t.Fatalf("non-retryable refusal retried %d times, want 1", len(exec.attempts))
+			}
+		})
+	})
+
+	t.Run("early exit on unretired provider transfers pending usage without relaxing retirement fencing", func(t *testing.T) {
+		t.Parallel()
+		backend := &multiTurnUsageBackend{
+			turns: []multiTurnUsageSpec{{
+				model:       "model-a",
+				tokens:      []AgentTokenUsage{{InputTokens: 120, OutputTokens: 30, TotalTokens: 150}},
+				messageBody: "partial output",
+				err:         ErrProviderSessionUnretired,
+			}},
+		}
+		r, err := NewRunner(Dependencies{
+			ProcessSource: emptyProcessSource,
+			Workflow: config.Workflow{Config: config.Config{
+				Agents: config.Agents{Routes: []config.AgentRoute{{Name: "default", Backend: "codex", Default: true}}},
+			}},
+			Workspace:    &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}},
+			AgentBackend: backend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec := &lostAckUsageExecution{
+			dropFirst:        io.ErrUnexpectedEOF,
+			dropCount:        100,
+			failBeforeCharge: true,
+		}
+		result, err := r.Run(t.Context(), RunRequest{
+			Execution: exec,
+			Issue:     connector.Issue{ID: "native", Identifier: "owner/repository#1", State: "In Progress"},
+			Mode:      RunModeImplement,
+		})
+		if !errors.Is(err, ErrProviderSessionUnretired) {
+			t.Fatalf("r.Run() error = %v, want ErrProviderSessionUnretired", err)
+		}
+		if exec.completions != 0 {
+			t.Fatalf("exec.completions = %d, want 0 (retirement fencing must prevent Finish)", exec.completions)
+		}
+		if len(result.PendingUsage) != 1 {
+			t.Fatalf("len(result.PendingUsage) = %d, want 1", len(result.PendingUsage))
+		}
+		if result.PendingUsage[0].Input != 120 || result.PendingUsage[0].Output != 30 {
+			t.Fatalf("result.PendingUsage[0] = %+v, want input=120 output=30", result.PendingUsage[0])
+		}
+	})
+}
+
+func TestWithoutPendingUsageErrorPreservesWrappedSiblings(t *testing.T) {
+	t.Parallel()
+	outage := &PendingUsageError{Err: errors.New("outage")}
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantNil   bool
+		wantIs    error
+		wantNotIs error
+	}{
+		{
+			name:    "pure pending usage error",
+			err:     outage,
+			wantNil: true,
+		},
+		{
+			name:    "single wrapper around pure pending usage error",
+			err:     failedStep("validator", outage),
+			wantNil: true,
+		},
+		{
+			name:      "single wrapper around joined pending usage and worker reap error",
+			err:       failedStep("validator", errors.Join(outage, ErrWorkerProcessReap)),
+			wantIs:    ErrWorkerProcessReap,
+			wantNotIs: ErrUsageReconciliationPending,
+		},
+		{
+			name:      "single wrapper around joined pending usage and execution authority error",
+			err:       failedStep("validator", errors.Join(outage, ErrExecutionAuthorityUnavailable)),
+			wantIs:    ErrExecutionAuthorityUnavailable,
+			wantNotIs: ErrUsageReconciliationPending,
+		},
+		{
+			name:      "unrelated wrapped error stays intact",
+			err:       failedStep("validator", ErrWorkerProcessReap),
+			wantIs:    ErrWorkerProcessReap,
+			wantNotIs: ErrUsageReconciliationPending,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := WithoutPendingUsageError(tc.err)
+			if tc.wantNil {
+				if got != nil {
+					t.Fatalf("WithoutPendingUsageError() = %v, want nil", got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("WithoutPendingUsageError() = nil, want %v", tc.wantIs)
+			}
+			if !errors.Is(got, tc.wantIs) {
+				t.Fatalf("WithoutPendingUsageError() = %v, want errors.Is(%v)", got, tc.wantIs)
+			}
+			if tc.wantNotIs != nil && errors.Is(got, tc.wantNotIs) {
+				t.Fatalf("WithoutPendingUsageError() = %v, still matches %v", got, tc.wantNotIs)
+			}
+		})
+	}
+}

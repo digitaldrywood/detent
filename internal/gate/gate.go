@@ -197,26 +197,25 @@ const (
 type Reason string
 
 const (
-	ReasonReady                        Reason = "ready"
-	ReasonMissingPullRequest           Reason = "missing_pull_request"
-	ReasonCINotGreen                   Reason = "ci_not_green"
-	ReasonAutomatedReviewMissing       Reason = "automated_review_missing"
-	ReasonP1Findings                   Reason = "p1_findings"
-	ReasonAutomatedReviewNotQuiet      Reason = "automated_review_not_quiet"
-	ReasonHumanApprovalMissing         Reason = "human_approval_missing"
-	ReasonValidatorMissing             Reason = "validator_missing"
-	ReasonValidatorError               Reason = "validator_error"
-	ReasonValidatorWait                Reason = "validator_wait"
-	ReasonValidatorRework              Reason = "validator_rework"
-	ReasonValidatorScoreBelowThreshold Reason = "validator_score_below_threshold"
-	ReasonValidatorBlockedSeverity     Reason = "validator_blocked_severity"
-	ReasonSecurityAuditWait            Reason = "security_audit_wait"
-	ReasonSecurityAuditMissing         Reason = "security_audit_missing"
-	ReasonSecurityAuditFailed          Reason = "security_audit_failed"
-	ReasonSecurityAuditFindings        Reason = "security_audit_findings"
-	ReasonArtifactStatusMissing        Reason = "artifact_status_missing"
-	ReasonArtifactStatusWait           Reason = "artifact_status_wait"
-	ReasonArtifactStatusRework         Reason = "artifact_status_rework"
+	ReasonReady                    Reason = "ready"
+	ReasonMissingPullRequest       Reason = "missing_pull_request"
+	ReasonCINotGreen               Reason = "ci_not_green"
+	ReasonAutomatedReviewMissing   Reason = "automated_review_missing"
+	ReasonP1Findings               Reason = "p1_findings"
+	ReasonAutomatedReviewNotQuiet  Reason = "automated_review_not_quiet"
+	ReasonHumanApprovalMissing     Reason = "human_approval_missing"
+	ReasonValidatorMissing         Reason = "validator_missing"
+	ReasonValidatorError           Reason = "validator_error"
+	ReasonValidatorWait            Reason = "validator_wait"
+	ReasonValidatorRework          Reason = "validator_rework"
+	ReasonValidatorBlockedSeverity Reason = "validator_blocked_severity"
+	ReasonSecurityAuditWait        Reason = "security_audit_wait"
+	ReasonSecurityAuditMissing     Reason = "security_audit_missing"
+	ReasonSecurityAuditFailed      Reason = "security_audit_failed"
+	ReasonSecurityAuditFindings    Reason = "security_audit_findings"
+	ReasonArtifactStatusMissing    Reason = "artifact_status_missing"
+	ReasonArtifactStatusWait       Reason = "artifact_status_wait"
+	ReasonArtifactStatusRework     Reason = "artifact_status_rework"
 )
 
 type Decision struct {
@@ -948,15 +947,6 @@ func EvaluateValidator(cfg ValidatorConfig, result ValidatorResult) (Decision, b
 		return decision(ActionWait, ReasonValidatorWait), true
 	}
 
-	if result.Score < cfg.MinScore {
-		if len(findings) == 0 {
-			return decision(ActionWait, ReasonValidatorScoreBelowThreshold), true
-		}
-		out := decision(ActionRework, ReasonValidatorScoreBelowThreshold)
-		out.Findings = findings
-		return out, true
-	}
-
 	return Decision{}, false
 }
 
@@ -1007,6 +997,15 @@ func containsToken(s, token string) bool {
 
 func isASCIIAlphaNum(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+func ValidValidatorVerdict(verdict string) bool {
+	switch normalizeValidatorVerdict(verdict) {
+	case ValidatorVerdictPass, ValidatorVerdictWait, ValidatorVerdictRework, ValidatorVerdictError:
+		return true
+	default:
+		return false
+	}
 }
 
 func normalizeValidatorVerdict(verdict string) string {

@@ -96,14 +96,14 @@ func (e *nativeExecution) Step(ctx context.Context, binding tracker.NativeStepRe
 }
 
 func (e *nativeExecution) stepReviewState() string {
-	return evidence.ReviewState(e.claim.recovery, e.stepReviews, e.stepDiscussion)
+	return evidence.StepReviewState("", e.claim.recovery, e.stepIssue, e.stepReviews, e.stepDiscussion)
 }
 
 func (e *nativeExecution) stepReviewStateFor(step string) string {
 	if step == "plan" {
 		return tracker.PlanIssueDigest(e.Recovery())
 	}
-	return e.stepReviewState()
+	return evidence.StepReviewState(step, e.claim.recovery, e.stepIssue, e.stepReviews, e.stepDiscussion)
 }
 
 func (e *nativeExecution) stepReviewEpoch() tracker.FencingToken {

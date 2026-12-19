@@ -523,7 +523,7 @@ func (o *Orchestrator) recentImplementCompletionAttempts(
 		IssueID:    strings.TrimSpace(issue.ID),
 		Identifier: strings.TrimSpace(issue.Identifier),
 		IssueURL:   strings.TrimSpace(issue.URL),
-		WorkerType: workAttemptWorkerType(issue, running.Mode),
+		WorkerType: workAttemptWorkerType(issue),
 		Limit:      limit,
 	})
 	return attempts, err

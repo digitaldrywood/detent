@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -985,4 +986,86 @@ func TestMonthlyBudgetStopsSpriteLifecycleByScope(t *testing.T) {
 	if pending != "" {
 		t.Fatal("stopped lifecycle retained a reprovision request")
 	}
+}
+
+func TestMonthlyBudgetUpdateDoesNotDeadlockArchiveAccounting(t *testing.T) {
+	t.Parallel()
+	f := newDefaultNativeFixture(t, Config{})
+	f.service.registerCostUsageRoutes(f.service.echo)
+	if err := f.service.database.billingRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		_, err := w.ArchiveBytes(t.Context())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	admin := usagePostgresAdmin(t, f.service)
+	holding := make(chan struct{})
+	proceed := make(chan struct{})
+	holderDone := make(chan struct{})
+	holderErr := make(chan error, 1)
+	releaseProceed := func() {
+		select {
+		case <-proceed:
+		default:
+			close(proceed)
+		}
+	}
+	t.Cleanup(func() {
+		releaseProceed()
+		<-holderDone
+	})
+	go func() {
+		defer close(holderDone)
+		holderErr <- f.service.database.billingRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Background, func(w tenantstore.Writer) error {
+			if _, err := w.AdjustCollaborationBytes(t.Context(), 0, math.MaxInt64); err != nil {
+				return err
+			}
+			close(holding)
+			select {
+			case <-proceed:
+			case <-t.Context().Done():
+				return t.Context().Err()
+			}
+			_, err := w.ArchiveBytes(t.Context())
+			return err
+		})
+	}()
+	select {
+	case <-holding:
+	case err := <-holderErr:
+		t.Fatalf("archive accounting holder failed before locking: %v", err)
+	}
+	request := monthlyBudgetRequest{
+		Mutation: tracker.Mutation{IdempotencyKey: "budget-lock-order"},
+		Policy:   budget.MonthlyPolicy{Enabled: true, Mode: budget.HardStop, LunaMicros: new(int64)},
+	}
+	responseCh := make(chan *httptest.ResponseRecorder, 1)
+	requestDone := make(chan struct{})
+	t.Cleanup(func() {
+		releaseProceed()
+		<-requestDone
+	})
+	go func() {
+		defer close(requestDone)
+		responseCh <- performHubAPIRequest(t, f.service, http.MethodPut, f.base+"/monthly-budget", testHubAdminToken, request)
+	}()
+	waitUntil(t, "budget update waiting on archive accounting lock", func() bool {
+		select {
+		case resp := <-responseCh:
+			t.Fatalf("budget update finished early: status=%d body=%s", resp.Code, resp.Body.String())
+		case err := <-holderErr:
+			t.Fatalf("archive accounting holder finished early: %v", err)
+		default:
+		}
+		var waiting bool
+		if err := admin.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock')`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		return waiting
+	})
+	close(proceed)
+	if err := <-holderErr; err != nil {
+		t.Fatalf("archive accounting transaction failed: %v", err)
+	}
+	requireNativeStatus(t, <-responseCh, http.StatusOK)
 }

@@ -444,7 +444,7 @@ func (o *Orchestrator) startDurableWorkAttempt(
 		IssueURL:               strings.TrimSpace(issue.URL),
 		PRNumber:               workAttemptPRNumber(issue),
 		Repo:                   workAttemptRepository(issue),
-		WorkerType:             workAttemptWorkerType(issue, runMode),
+		WorkerType:             workAttemptWorkerType(issue),
 		WorkerHost:             strings.TrimSpace(workerHost),
 		Lane:                   strings.TrimSpace(issue.State),
 		AttemptNumber:          attempt,
@@ -848,7 +848,7 @@ func (o *Orchestrator) applyWorkAttemptCompletionSnapshot(state *State, running 
 		IssueURL:               strings.TrimSpace(running.Issue.URL),
 		PRNumber:               cloneInt64Pointer(workAttemptPRNumber(running.Issue)),
 		Repo:                   workAttemptRepository(running.Issue),
-		WorkerType:             workAttemptWorkerType(running.Issue, running.Mode),
+		WorkerType:             workAttemptWorkerType(running.Issue),
 		WorkerHost:             strings.TrimSpace(running.WorkerHost),
 		Lane:                   strings.TrimSpace(running.Issue.State),
 		AttemptNumber:          positiveAttemptNumber(running.Attempt),
@@ -1082,10 +1082,7 @@ func workAttemptRepository(issue connector.Issue) string {
 	return issueRepository(issue)
 }
 
-func workAttemptWorkerType(issue connector.Issue, mode string) string {
-	if mode == runpkg.RunModeTriage {
-		return runpkg.RunModeTriage
-	}
+func workAttemptWorkerType(issue connector.Issue) string {
 	if mergeWorkerIssue(issue) {
 		return "merge"
 	}

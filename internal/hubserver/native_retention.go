@@ -303,6 +303,11 @@ func (s *Service) expireNativeRecordsBudget(ctx context.Context, now time.Time, 
 					reclaimErr = errors.Join(reclaimErr, err)
 				}
 			}
+			if !budget.exhausted() {
+				if err := s.retireArchiveObjectsBudget(ctx, organization, now, budget); err != nil {
+					reclaimErr = errors.Join(reclaimErr, err)
+				}
+			}
 			return reclaimErr
 		}},
 	})

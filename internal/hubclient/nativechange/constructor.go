@@ -2,6 +2,7 @@ package nativechange
 
 import (
 	"context"
+	"slices"
 
 	"github.com/digitaldrywood/detent/internal/hubclient/checkpoint"
 	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
@@ -19,6 +20,7 @@ func NewExecution(host executioncontract.ExecutionHost, view executioncontract.E
 	}}
 	if attempt, ok := recovery.ActiveAttempt(claim.recovery.Attempts, claim.lease); ok {
 		execution.data = attempt.NativeRunData
+		execution.usageSources = slices.Clone(execution.data.Usage)
 		if attempt.Runtime != nil {
 			execution.runtimePublishedAt = attempt.Runtime.HeartbeatAt
 		}
@@ -41,7 +43,7 @@ func NewRecoveredExecution(host executioncontract.ExecutionHost, ctx context.Con
 	claim := nativeClaim{source: view.Source, lease: view.Lease, recovery: view.Recovery, deadline: view.Deadline}
 	execution := &nativeExecution{
 		publication: state.Publication, pendingVersionPublish: state.PendingVersionPublish, publicationGeneration: state.PublicationGeneration, observations: state.Observations,
-		scheduler: s, claim: claim, data: state.Data, pending: state.Pending, rejected: state.Rejected,
+		scheduler: s, claim: claim, data: state.Data, usageSources: slices.Clone(state.Data.Usage), pending: state.Pending, rejected: state.Rejected,
 		lastDiff: state.RestoredDiff(view.Lease), storedSeq: state.StoredSeq, pendingCheckpointDiff: state.PendingCheckpointDiff,
 		deferredCheckpoint: state.DeferredCheckpoint,
 		worktreeState:      state.WorktreeState, worktreeHead: state.WorktreeHead,

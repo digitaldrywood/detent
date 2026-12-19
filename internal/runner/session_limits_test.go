@@ -26,7 +26,7 @@ func (b *sessionLimitsBackend) RunTurn(ctx context.Context, req AgentTurnRequest
 }
 
 func TestRunnerSelectedSessionLimits(t *testing.T) {
-	for _, mode := range []string{"worker", "validator", "triage"} {
+	for _, mode := range []string{"worker", "validator"} {
 		for _, stop := range []string{"duration", "tokens"} {
 			t.Run(mode+"/"+stop, func(t *testing.T) {
 				wantDuration, wantTokens := 60000, int64(100)
@@ -42,9 +42,6 @@ func TestRunnerSelectedSessionLimits(t *testing.T) {
 				}
 				backend.duringTurn = func(req AgentTurnRequest, update AgentUpdateHandler) error {
 					wantTurnDuration, wantTurns := 30*time.Second, 0
-					if mode == "triage" {
-						wantTurnDuration, wantTurns = 2*time.Minute, 1
-					}
 					if req.MaxDuration != wantTurnDuration || req.MaxTurns != wantTurns {
 						t.Fatalf("turn guards changed: %+v", req)
 					}
@@ -69,11 +66,7 @@ func TestRunnerSelectedSessionLimits(t *testing.T) {
 					return update(AgentUpdate{Type: AgentUpdateTokenUsage, Tokens: AgentTokenUsage{TotalTokens: wantTokens + 1}})
 				}
 				if mode != "validator" {
-					runMode := RunModeImplement
-					if mode == "triage" {
-						runMode = RunModeTriage
-					}
-					_, err = runner.Run(t.Context(), RunRequest{Issue: issue, Mode: runMode, Attempt: 4, WorkAttemptID: 5602})
+					_, err = runner.Run(t.Context(), RunRequest{Issue: issue, Mode: RunModeImplement, Attempt: 4, WorkAttemptID: 5602})
 					if sessions.started.WorkAttemptID != 5602 {
 						t.Fatalf("attempt changed: %+v", sessions.started)
 					}

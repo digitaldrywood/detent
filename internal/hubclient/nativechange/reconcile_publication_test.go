@@ -474,11 +474,11 @@ func TestNativeExecutionRefreshRecoveryDetectsPostPrepareHumanCommentWithReviewD
 	if !found {
 		t.Fatalf("RefreshRecovery() did not return live post-prepare human comment: %+v", refreshed.Discussion)
 	}
-	if phaserecovery.MustImplement(e.Recovery(), time.Time{}, false, false, false) {
-		t.Fatalf("stale cached recovery unexpectedly required implementation before refresh")
+	if eval := phaserecovery.EvaluatePhase(e.Recovery(), time.Time{}, phaserecovery.EvaluateOptions{}); eval.NeedsSession() {
+		t.Fatalf("stale cached recovery unexpectedly required session before refresh: %+v", eval)
 	}
-	if !phaserecovery.MustImplement(refreshed, time.Time{}, false, false, false) {
-		t.Fatalf("refreshed recovery with post-prepare human comment did not require implementation")
+	if eval := phaserecovery.EvaluatePhase(refreshed, time.Time{}, phaserecovery.EvaluateOptions{}); eval.Action != phaserecovery.PhaseActionPreserve || eval.Direction.Empty() {
+		t.Fatalf("refreshed recovery with post-prepare human comment did not preserve evidence with direction: %+v", eval)
 	}
 
 	largeBody := strings.Repeat("a", 60000)
@@ -494,10 +494,13 @@ func TestNativeExecutionRefreshRecoveryDetectsPostPrepareHumanCommentWithReviewD
 	if err != nil {
 		t.Fatalf("RefreshRecovery() with large discussion error = %v", err)
 	}
-	if omittedRefresh.Read == nil || !slices.Contains(omittedRefresh.Read.Omitted, "discussion") {
-		t.Fatalf("expected Hub to omit discussion on >1MiB thread, got read=%+v len(discussion)=%d", omittedRefresh.Read, len(omittedRefresh.Discussion))
+	if omittedRefresh.Read != nil && slices.Contains(omittedRefresh.Read.Omitted, "discussion") {
+		t.Fatalf("expected RefreshRecovery to hydrate omitted discussion on >1MiB thread, got read=%+v len(discussion)=%d", omittedRefresh.Read, len(omittedRefresh.Discussion))
 	}
-	if !phaserecovery.MustImplement(omittedRefresh, time.Time{}, false, false, false) {
-		t.Fatalf("refreshed recovery with omitted discussion did not conservatively require implementation")
+	if len(omittedRefresh.Discussion) < 20 {
+		t.Fatalf("expected RefreshRecovery to return all large thread comments, got len=%d", len(omittedRefresh.Discussion))
+	}
+	if eval := phaserecovery.EvaluatePhase(omittedRefresh, time.Time{}, phaserecovery.EvaluateOptions{}); eval.Action != phaserecovery.PhaseActionPreserve || len(eval.Direction.Comments) < 20 {
+		t.Fatalf("refreshed recovery with hydrated human comments did not preserve evidence with direction: %+v", eval)
 	}
 }

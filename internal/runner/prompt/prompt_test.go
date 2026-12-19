@@ -883,6 +883,28 @@ func TestImplementationReviewPromptLeavesAcceptanceToValidator(t *testing.T) {
 	}
 }
 
+func TestBuildValidatorPromptIncludesRevisionScopedCriterionReferences(t *testing.T) {
+	t.Parallel()
+	workflow := config.Workflow{Config: config.Config{Gate: gate.Config{Validator: gate.ValidatorConfig{Enabled: true, UnverifiedCriteria: gate.UnverifiedCriteriaRework}}}}
+	criteriaA := []string{"Reject invalid input", "Return valid input"}
+	criteriaB := []string{"Return valid input", "Reject invalid input"}
+	refsA := gate.CriterionReferences(criteriaA)
+	refsB := gate.CriterionReferences(criteriaB)
+	if refsA[0].Ref == refsB[0].Ref {
+		t.Fatalf("reordered criteria reused reference %q", refsA[0].Ref)
+	}
+	promptA := BuildValidatorPrompt(workflow, connector.Issue{Description: "## Acceptance criteria\n- Reject invalid input\n- Return valid input\n"}, ValidatorPromptOptions{})
+	for _, want := range []string{`"criterion_ref"`, "[" + refsA[0].Ref + "] " + `"Reject invalid input"`, "[" + refsA[1].Ref + "] " + `"Return valid input"`} {
+		if !strings.Contains(promptA, want) {
+			t.Errorf("validator prompt missing %q", want)
+		}
+	}
+	promptB := BuildValidatorPrompt(workflow, connector.Issue{Description: "## Acceptance criteria\n- Return valid input\n- Reject invalid input\n"}, ValidatorPromptOptions{})
+	if strings.Contains(promptB, refsA[0].Ref) || !strings.Contains(promptB, refsB[0].Ref) {
+		t.Errorf("updated validator prompt did not rotate criterion_ref: %s", promptB)
+	}
+}
+
 func TestBuildValidatorPromptSeedsDiffContext(t *testing.T) {
 	t.Parallel()
 

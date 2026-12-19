@@ -19,6 +19,9 @@ func NativeReviewDiscussionForVersion(issue []tracker.NativeComment, change []tr
 func (d NativeReviewDiscussion) HumanFeedbackSince(reviewed time.Time) bool {
 	human := func(actor tracker.Actor) bool { return actor.Kind == "human" && actor.PrincipalID != "" }
 	for _, comment := range d.Issue {
+		if comment.Deleted {
+			continue
+		}
 		if human(comment.Actor) && !comment.CreatedAt.Before(reviewed) || comment.EditedBy != nil && human(*comment.EditedBy) && !comment.UpdatedAt.Before(reviewed) {
 			return true
 		}

@@ -189,7 +189,8 @@ func (c *NativeClient) ResolvePlan(ctx context.Context, recovery tracker.NativeR
 		}
 		result.Draft = step.CompletionBody
 		if pinned.Phase == "plan_review" {
-			result.ReviewPending, result.Findings = true, step.PlanApproval
+			result.ReviewPending = true
+			result.Findings, result.PriorFindings = tracker.DecodePlanReviewState(step.PlanApproval)
 			return result, true, nil
 		}
 		if step.PlanApproval != "" || !humanReview {

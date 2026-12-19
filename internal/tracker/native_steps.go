@@ -45,6 +45,9 @@ type NativeStepReceipt struct {
 func NativeStepReviewState(recovery NativeRecovery) string {
 	state := []string{recovery.Issue.Title, recovery.Issue.Body}
 	for _, comment := range recovery.Discussion {
+		if comment.Deleted {
+			continue
+		}
 		if comment.Actor.Kind == "human" || comment.EditedBy != nil && comment.EditedBy.Kind == "human" {
 			state = append(state, comment.ID, comment.Body, comment.CreatedAt.UTC().Format(time.RFC3339Nano), comment.UpdatedAt.UTC().Format(time.RFC3339Nano))
 		}
@@ -61,6 +64,33 @@ func NativeStepReviewState(recovery NativeRecovery) string {
 			}
 		}
 	}
+	return hashStepReviewState(state)
+}
+
+func NativeStepValidationState(recovery NativeRecovery) string {
+	state := []string{recovery.Issue.Title, recovery.Issue.Body}
+	if detail := recovery.ChangeDetail; detail != nil {
+		for _, review := range detail.Reviews {
+			if review.Decision == "changes_requested" && (len(review.RepairDependencies) == 0 || len(review.IndependentFailures()) == 0) {
+				state = append(state, review.ID, review.Decision, review.CreatedAt.UTC().Format(time.RFC3339Nano))
+			}
+		}
+	}
+	return hashStepReviewState(state)
+}
+
+func NativeStepReviewStateFor(step string, recovery NativeRecovery) string {
+	switch step {
+	case "plan":
+		return PlanIssueDigest(recovery)
+	case "validation":
+		return NativeStepValidationState(recovery)
+	default:
+		return NativeStepReviewState(recovery)
+	}
+}
+
+func hashStepReviewState(state []string) string {
 	var key strings.Builder
 	for _, value := range state {
 		key.WriteString(strconv.Itoa(len(value)))

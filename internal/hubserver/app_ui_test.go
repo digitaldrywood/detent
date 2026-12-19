@@ -470,6 +470,42 @@ func TestAppBootstrapPayload(t *testing.T) {
 			}
 		})
 	}
+	t.Run("storage warning", func(t *testing.T) {
+		bootstrap := func() appBootstrap {
+			t.Helper()
+			response := f.appRequest(t, "owner", http.MethodGet, "/app/bootstrap")
+			browserHostedStatus(t, response, http.StatusOK)
+			var payload appBootstrap
+			decodeHubResponse(t, response, &payload)
+			if payload.Plan == nil {
+				t.Fatal("bootstrap has no plan")
+			}
+			return payload
+		}
+		if warning := bootstrap().Plan.StorageWarning; warning != nil {
+			t.Fatalf("organization with room received warning %+v", warning)
+		}
+		var allowance int64
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), "org_browser_preview", corestore.Serving, func(w tenantstore.Writer) error {
+			entitlement, err := hubapi.FeatureResult(f.service.database.plansService().EntitlementRecord(t.Context(), w, f.service.config.Clock()))
+			if err != nil {
+				return err
+			}
+			allowance = entitlement.Allowances["collaboration_bytes"]
+			used, err := w.CollaborationBytes(t.Context())
+			if err != nil {
+				return err
+			}
+			_, err = w.AdjustCollaborationBytes(t.Context(), allowance-allowance/20-used, allowance)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		warning := bootstrap().Plan.StorageWarning
+		if warning == nil || warning.AllowanceBytes != allowance || warning.UsedBytes != allowance-allowance/20 || !strings.HasPrefix(warning.Message, "Storage is 9") {
+			t.Fatalf("nearly full organization warning=%+v allowance=%d", warning, allowance)
+		}
+	})
 	t.Run("viewer cannot write", func(t *testing.T) {
 		response := f.appRequest(t, "viewer", http.MethodGet, "/app/bootstrap")
 		browserHostedStatus(t, response, http.StatusOK)

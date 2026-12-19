@@ -1146,9 +1146,7 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 		MergeRefreshHeadSHA: reservation.RefreshHeadSHA,
 		ForgeRetry:          cloneForgeRetry(queuedRetry.ForgeRetry),
 	}
-	if runMode != runpkg.RunModeTriage {
-		o.attachMachineIssueTool(&request)
-	}
+	o.attachMachineIssueTool(&request)
 	if source, ok := o.scheduling.(interface{ RunExecution(string) runpkg.Execution }); ok {
 		request.Execution = source.RunExecution(issue.ID)
 		_, request.DeferExecutionFinish = request.Execution.(runpkg.CompletionExecution)

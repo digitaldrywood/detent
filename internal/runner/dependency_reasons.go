@@ -91,7 +91,14 @@ func (r *Runner) generateTextTurn(ctx context.Context, backend AgentBackend, req
 }
 
 func (r *Runner) generateTextTurnResult(ctx context.Context, backend AgentBackend, request AgentTurnRequest, execution Execution, backendKind string, maxBytes int, onUpdate AgentUpdateHandler) (string, AgentTurnResult, error) {
+	if err := reconcilePendingUsage(ctx, execution); err != nil {
+		return "", AgentTurnResult{}, err
+	}
 	ctx, finish := (AgentProcessRequest{Workspace: request.Workspace, TempDir: request.TempDir}).OwnProviderLaunch(ctx)
+	startedAt := time.Now().UTC()
+	if r != nil && r.now != nil {
+		startedAt = r.now().UTC()
+	}
 	var text strings.Builder
 	lastItem := ""
 	usage := RunResult{Model: request.Model}
@@ -127,8 +134,9 @@ func (r *Runner) generateTextTurnResult(ctx context.Context, backend AgentBacken
 		return nil
 	})
 	usage.ReportedCostMicros, usage.CostSource = result.ReportedCostMicros, result.CostSource
-	usageCtx, cancelUsage := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	usageErr := reportTurnUsage(usageCtx, execution, usage, request.Model, backendKind, r.usagePricerForContext(ctx), r.logger)
+	usageReport := &turnUsageReporter{startedAt: startedAt, sourceID: textTurnUsageSourceID()}
+	usageCtx, cancelUsage := r.completionContext(ctx)
+	usageErr := r.reportCompletedTurnUsage(usageCtx, execution, usageReport, usage, request.Model, backendKind, r.usagePricerForContext(ctx), false)
 	cancelUsage()
 	isolatedTextGen := reflect.TypeOf(err) == reflect.TypeFor[*textGenerationError]()
 	turnOutcome := err

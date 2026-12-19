@@ -572,7 +572,7 @@ func humanFeedbackAfterVersion(recovery tracker.NativeRecovery, version tracker.
 }
 
 func currentSourceGate(recovery tracker.NativeRecovery, version tracker.ChangeVersion) bool {
-	reviewState := tracker.NativeStepReviewState(recovery)
+	reviewState := tracker.NativeStepValidationState(recovery)
 	reviewEpoch := tracker.NativeStepReviewEpoch(recovery)
 	for i := len(recovery.Attempts) - 1; i >= 0; i-- {
 		for _, receipt := range recovery.Attempts[i].Steps {

@@ -343,7 +343,7 @@ func (o *Orchestrator) deferTrackerUnavailableCompletion(
 
 func (o *Orchestrator) rejectUnavailableCompletion(ctx context.Context, state *State, event runpkg.Completion, running Running, cause error, release bool) {
 	o.rejectWorkerCompletion(ctx, state, event, running, "worker lease is no longer active", cause)
-	o.completeDurableWorkAttempt(ctx, state, running, event.CompletedAt, store.WorkAttemptTerminalAbandoned, workAttemptErrorInterrupted, cause.Error(), "interrupted", "native execution authority ended")
+	o.completeDurableWorkAttemptWithMetadata(ctx, state, running, event.CompletedAt, store.WorkAttemptTerminalAbandoned, workAttemptErrorInterrupted, cause.Error(), "interrupted", "native execution authority ended", pendingUsageEvidenceMetadata(event.Result))
 	o.clearLiveWorkAttemptState(state, telemetry.WorkAttempt{IssueID: event.IssueID, AttemptID: running.WorkAttemptID})
 	if release {
 		if err := o.abandonClaim(ctx, event.IssueID); err != nil && o.logger != nil {
@@ -614,14 +614,28 @@ func (o *Orchestrator) retryDeferredCompletion(ctx context.Context, state *State
 	}
 	completion := record.completion()
 	if completion.Request.Mode == runpkg.RunModePlan {
+		var reconcileErr error
+		if len(completion.Result.PendingUsage) > 0 {
+			reconcileErr = runpkg.ReconcilePendingUsage(ctx, o.nativeCompletionExecution(completion), &completion.Result)
+			record.Result.PendingUsage = completion.Result.PendingUsage
+			state.deferredCompletions[issueID] = record
+			if reconcileErr != nil && runpkg.IsRetryableUsageError(reconcileErr) {
+				o.observeTrackerReadFailure(state, "", reconcileErr, now)
+				return retryLater()
+			}
+		}
 		if err := o.abandonClaim(ctx, issueID); err != nil && !errors.Is(err, runpkg.ErrExecutionAuthorityUnavailable) && !errors.Is(err, ErrSchedulingClaimLost) {
 			return retryLater()
 		}
-		o.rejectUnavailableCompletion(ctx, state, completion, record.Running, runpkg.ErrExecutionAuthorityUnavailable, false)
+		cause := runpkg.ErrExecutionAuthorityUnavailable
+		if reconcileErr != nil && !errors.Is(reconcileErr, runpkg.ErrExecutionAuthorityUnavailable) {
+			cause = errors.Join(cause, reconcileErr)
+		}
+		o.rejectUnavailableCompletion(ctx, state, completion, record.Running, cause, false)
 		return true
 	}
 	var publisher runpkg.CompletionExecution
-	if completion.Err == nil && completion.Result.NativeChange != nil {
+	if completion.Err == nil && (completion.Result.NativeChange != nil || len(completion.Result.PendingUsage) > 0) {
 		completion.Request.Execution = o.nativeCompletionExecution(completion)
 		if execution, ok := completion.Request.Execution.(runpkg.CompletionExecution); ok {
 			publisher = execution
@@ -656,7 +670,12 @@ func (o *Orchestrator) retryDeferredCompletion(ctx context.Context, state *State
 		state.Claimed[issueID] = recoveredDeferredCompletionClaim(o, record.Running.Issue, now)
 	}
 	var err error
-	if publisher != nil {
+	var pendingUsageErr error
+	if len(completion.Result.PendingUsage) > 0 {
+		pendingUsageErr = runpkg.ReconcilePendingUsage(runCtx, o.nativeCompletionExecution(completion), &completion.Result)
+		err = pendingUsageErr
+	}
+	if err == nil && publisher != nil {
 		execution := completion.Request.Execution
 		if err = execution.Validate(runCtx); err == nil {
 			err = publisher.PrepareFinish(runCtx, "succeeded", completion.Result.FinalMessage, nil)
@@ -681,7 +700,10 @@ func (o *Orchestrator) retryDeferredCompletion(ctx context.Context, state *State
 			err = fmt.Errorf("%w: %w", errNativeReviewPending, err)
 		}
 	}
-	if err != nil {
+	if pendingUsageErr != nil && !runpkg.IsRetryableUsageError(pendingUsageErr) && !errors.Is(pendingUsageErr, runpkg.ErrExecutionAuthorityUnavailable) {
+		completion.Err = errors.Join(runpkg.WithoutPendingUsageError(completion.Err), pendingUsageErr)
+		o.handleRunResult(ctx, state, completion)
+	} else if err != nil {
 		o.deferTrackerUnavailableCompletion(ctx, state, completion, record.Running, err)
 	} else {
 		o.handleRunResult(ctx, state, completion)

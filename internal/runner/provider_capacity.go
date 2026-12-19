@@ -34,17 +34,7 @@ func isImplementationRole(role string) bool {
 func (r *Runner) DispatchCapacity(_ context.Context, req RunRequest) (providercapacity.Requirement, error) {
 	workflow, runtime, _, _ := r.runtimeSnapshot()
 	role := req.executionRole()
-	var (
-		selection     agentselect.RouteSelection
-		backend       AgentBackend
-		backendConfig config.AgentBackend
-		err           error
-	)
-	if runworkspace.NormalizeRunMode(req.Mode) == RunModeTriage {
-		role, selection, backend, backendConfig, err = agentselect.SelectReadOnlyBackend(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), role)
-	} else {
-		selection, backend, backendConfig, err = agentselect.SelectRequestBackend(runtime.backendSet(), req.selectionRequest(), runworkspace.SelectorContext(req.SelectorContext, workflow), role)
-	}
+	selection, backend, backendConfig, err := agentselect.SelectRequestBackend(runtime.backendSet(), req.selectionRequest(), runworkspace.SelectorContext(req.SelectorContext, workflow), role)
 	if err != nil {
 		return providercapacity.Requirement{}, err
 	}
