@@ -3594,6 +3594,7 @@ func (w *phasePublishingWorkspace) RecoveryState(ctx context.Context, _ workspac
 	return workspace.RecoveryState{
 		HeadSHA:              w.headSHA,
 		WorkspaceFingerprint: w.treeSHA,
+		DiffStat:             workspace.DiffStat{TreeSHA: w.treeSHA},
 	}, nil
 }
 
