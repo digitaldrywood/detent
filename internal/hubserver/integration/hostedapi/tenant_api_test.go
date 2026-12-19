@@ -416,13 +416,13 @@ func TestHostedFleetHostUsageScope(t *testing.T) {
 			ObservedAt:   f.clock(),
 		},
 	}), http.StatusOK)
-	response = f.setupRequest(t, "owner", http.MethodPost, base+"/work-items", tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "private-run"}, Title: "Private run", Body: issueContractTestSections, State: "Todo"})
+	response = f.setupRequest(t, "owner", http.MethodPost, base+"/work-items", tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "private-run"}, Title: "Private billing ledger export", Body: "Export invoice ledger rows for private tenant billing reconciliation." + issueContractTestSections, State: "Todo"})
 	requireStatus(t, response, http.StatusOK)
 	var issue tracker.NativeIssue
 	decodeJSON(t, response, &issue)
 	response = bearerRequest(t, f.service.Handler(), http.MethodPost, base+"/claims", credential, tracker.NativeClaim{PolicyID: descriptor.ID, WorkItemID: issue.WorkItemID, MachineID: binding.MachineID, SessionID: "private-run", TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability}})
 	requireStatus(t, response, http.StatusOK)
-	response = f.setupRequest(t, "owner", http.MethodPost, base+"/work-items", tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "second-run"}, Title: "Second run", Body: issueContractTestSections, State: "Todo"})
+	response = f.setupRequest(t, "owner", http.MethodPost, base+"/work-items", tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "second-run"}, Title: "Rotate webhook signing certificate", Body: "Generate fresh webhook signing keypairs and update delivery verification." + issueContractTestSections, State: "Todo"})
 	requireStatus(t, response, http.StatusOK)
 	var second tracker.NativeIssue
 	decodeJSON(t, response, &second)

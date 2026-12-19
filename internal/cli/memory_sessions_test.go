@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
+	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/workflowmetrics"
 )
@@ -44,6 +45,21 @@ func (s *memorySessions) FinishSession(_ context.Context, id int64, _ store.Sess
 		return err
 	}
 	session.finished = true
+	return nil
+}
+
+func (s *memorySessions) ReconcileSessionFinalization(_ context.Context, id int64, value *sessionmodel.Finalization) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	session, err := s.session(id)
+	if err != nil {
+		return err
+	}
+	session.finished = true
+	if value != nil && value.Finish.Reap != nil {
+		reap := *value.Finish.Reap
+		session.reap = &reap
+	}
 	return nil
 }
 

@@ -311,6 +311,8 @@ func sshTestProvider(ctx context.Context) error {
 			result = map[string]any{"config": map[string]any{"model_provider": "openai"}}
 		case "account/read":
 			result = map[string]any{"account": map[string]any{"type": "chatgpt", "planType": "plus"}, "requiresOpenaiAuth": false}
+		case "thread/read":
+			result = map[string]any{"thread": map[string]any{"id": "remote-thread", "turns": []any{map[string]any{"id": "remote-turn", "status": "completed"}}}}
 		case "thread/start", "thread/resume":
 			if expected := os.Getenv("DETENT_SSH_TEST_SANDBOX"); expected != "" {
 				if expected == "sandbox" {
@@ -641,9 +643,8 @@ func testSSHWorkerLifecycle(t *testing.T, useSSH, native bool, tier string, prod
 		if probe == nil {
 			t.Fatal("source review failure fixture requires a native publisher")
 		}
-		var status interface{ BackendErrorStatus() string }
-		if err == nil || !strings.Contains(err.Error(), "parse validator result") || !errors.As(err, &status) || status.BackendErrorStatus() != "interrupted" || probe.outcome != "interrupted" || probe.finished != 1 || result.NativeChange == nil || result.NativeChange.VersionID != "central-version" || result.NativeChange.HeadSHA != probe.lastDiff.HeadSHA || result.NativeChange.ImplementationReviewError == "" || !strings.Contains(result.FinalMessage, "status: complete") || probe.lastDiff.HeadSHA == probe.base {
-			t.Fatalf("remote producer failure lost preserved source or interrupted owner: error=%v outcome=%s finishes=%d change=%+v", err, probe.outcome, probe.finished, result.NativeChange)
+		if err != nil || probe.outcome != "succeeded" || probe.finished != 1 || result.NativeChange == nil || result.NativeChange.VersionID != "central-version" || result.NativeChange.HeadSHA != probe.lastDiff.HeadSHA || result.NativeChange.Reviewed || result.NativeChange.ImplementationReview != nil || result.NativeChange.Validator != nil || result.NativeChange.ImplementationReviewError != "" || !strings.Contains(result.FinalMessage, "status: complete") || probe.lastDiff.HeadSHA == probe.base {
+			t.Fatalf("remote malformed review lost preserved source or recorded invalid review: error=%v outcome=%s finishes=%d change=%+v", err, probe.outcome, probe.finished, result.NativeChange)
 		}
 		if receipt := probe.sourceValidation; receipt.Command != "" {
 			t.Fatalf("source validation ran before failing review settled: %+v", receipt)
