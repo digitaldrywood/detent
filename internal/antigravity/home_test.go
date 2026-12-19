@@ -639,3 +639,209 @@ func TestApplyHomeEnvironmentForceFileTokenStorage(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyHomeEnvironmentPreservesGoCaches(t *testing.T) {
+	t.Parallel()
+
+	userHome, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir() error = %v", err)
+	}
+	userCache, err := os.UserCacheDir()
+	if err != nil {
+		t.Fatalf("UserCacheDir() error = %v", err)
+	}
+	wantDefaultGoCache := filepath.Join(filepath.Clean(userCache), "go-build")
+	wantDefaultGoModCache := filepath.Join(filepath.Clean(userHome), "go", "pkg", "mod")
+	wantDefaultLintCache := filepath.Join(filepath.Clean(userCache), "golangci-lint")
+
+	envMap := func(env []string) map[string]string {
+		out := make(map[string]string, len(env))
+		for _, entry := range env {
+			if k, v, ok := strings.Cut(entry, "="); ok {
+				out[k] = v
+			}
+		}
+		return out
+	}
+
+	tests := []struct {
+		name               string
+		configureHome      bool
+		baseEnv            []string
+		wantGoCache        string
+		wantHasGoCache     bool
+		wantGoModCache     string
+		wantHasGoModCache  bool
+		wantLintCache      string
+		wantHasLintCache   bool
+	}{
+		{
+			name:              "isolated home preserves default caches when unset",
+			configureHome:     true,
+			baseEnv:           []string{"PATH=/usr/bin", "HOME=/original/home"},
+			wantGoCache:       wantDefaultGoCache,
+			wantHasGoCache:    true,
+			wantGoModCache:    wantDefaultGoModCache,
+			wantHasGoModCache: true,
+			wantLintCache:     wantDefaultLintCache,
+			wantHasLintCache:  true,
+		},
+		{
+			name:          "isolated home preserves explicit cache overrides",
+			configureHome: true,
+			baseEnv: []string{
+				"PATH=/usr/bin",
+				"HOME=/original/home",
+				"GOCACHE=/managed/go-build",
+				"GOMODCACHE=/managed/go-mod",
+				"GOLANGCI_LINT_CACHE=/managed/golangci-lint",
+			},
+			wantGoCache:       "/managed/go-build",
+			wantHasGoCache:    true,
+			wantGoModCache:    "/managed/go-mod",
+			wantHasGoModCache: true,
+			wantLintCache:     "/managed/golangci-lint",
+			wantHasLintCache:  true,
+		},
+		{
+			name:          "isolated home preserves managed go caches while defaulting lint cache",
+			configureHome: true,
+			baseEnv: []string{
+				"PATH=/usr/bin",
+				"HOME=/original/home",
+				"GOCACHE=/managed/go-build",
+				"GOMODCACHE=/managed/go-mod",
+			},
+			wantGoCache:       "/managed/go-build",
+			wantHasGoCache:    true,
+			wantGoModCache:    "/managed/go-mod",
+			wantHasGoModCache: true,
+			wantLintCache:     wantDefaultLintCache,
+			wantHasLintCache:  true,
+		},
+		{
+			name:          "isolated home derives GOMODCACHE from GOPATH when GOMODCACHE unset",
+			configureHome: true,
+			baseEnv: []string{
+				"PATH=/usr/bin",
+				"HOME=/original/home",
+				"GOPATH=/custom/gopath",
+			},
+			wantGoCache:       wantDefaultGoCache,
+			wantHasGoCache:    true,
+			wantGoModCache:    filepath.Join("/custom/gopath", "pkg", "mod"),
+			wantHasGoModCache: true,
+			wantLintCache:     wantDefaultLintCache,
+			wantHasLintCache:  true,
+		},
+		{
+			name:              "empty home leaves unset caches unchanged",
+			configureHome:     false,
+			baseEnv:           []string{"PATH=/usr/bin", "HOME=/original/home"},
+			wantHasGoCache:    false,
+			wantHasGoModCache: false,
+			wantHasLintCache:  false,
+		},
+		{
+			name:          "empty home leaves explicit caches unchanged",
+			configureHome: false,
+			baseEnv: []string{
+				"PATH=/usr/bin",
+				"HOME=/original/home",
+				"GOCACHE=/explicit/go-build",
+				"GOMODCACHE=/explicit/go-mod",
+				"GOLANGCI_LINT_CACHE=/explicit/golangci-lint",
+			},
+			wantGoCache:       "/explicit/go-build",
+			wantHasGoCache:    true,
+			wantGoModCache:    "/explicit/go-mod",
+			wantHasGoModCache: true,
+			wantLintCache:     "/explicit/golangci-lint",
+			wantHasLintCache:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			customHome := ""
+			if tt.configureHome {
+				customHome = t.TempDir()
+			}
+			backend, err := NewAgentBackend(Options{
+				Home: customHome,
+				CommandFactory: func(ctx context.Context, args []string) *exec.Cmd {
+					return exec.CommandContext(ctx, "true", args...)
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewAgentBackend() error = %v", err)
+			}
+			cmd := exec.CommandContext(t.Context(), "true")
+			cmd.Env = append([]string(nil), tt.baseEnv...)
+			if err := backend.applyHomeEnvironment(cmd); err != nil {
+				t.Fatalf("applyHomeEnvironment() error = %v", err)
+			}
+			got := envMap(cmd.Env)
+			checks := []struct {
+				key     string
+				want    string
+				wantHas bool
+			}{
+				{key: "GOCACHE", want: tt.wantGoCache, wantHas: tt.wantHasGoCache},
+				{key: "GOMODCACHE", want: tt.wantGoModCache, wantHas: tt.wantHasGoModCache},
+				{key: "GOLANGCI_LINT_CACHE", want: tt.wantLintCache, wantHas: tt.wantHasLintCache},
+			}
+			for _, check := range checks {
+				val, ok := got[check.key]
+				if ok != check.wantHas || val != check.want {
+					t.Fatalf("%s = (%q, %v), want (%q, %v)", check.key, val, ok, check.want, check.wantHas)
+				}
+				if tt.configureHome && strings.HasPrefix(val, customHome) {
+					t.Fatalf("%s = %q must not be inside custom home %q", check.key, val, customHome)
+				}
+			}
+		})
+	}
+}
+
+func TestApplyHomeEnvironmentInheritsProcessEnvGoCaches(t *testing.T) {
+	sourceHome := t.TempDir()
+	t.Setenv("HOME", sourceHome)
+	t.Setenv("GOPATH", "")
+	t.Setenv("GOCACHE", "/operator/go-build")
+	t.Setenv("GOMODCACHE", "")
+	t.Setenv("GOLANGCI_LINT_CACHE", "")
+
+	userCache, err := os.UserCacheDir()
+	if err != nil {
+		t.Fatalf("UserCacheDir() error = %v", err)
+	}
+	customHome := t.TempDir()
+	cmd := exec.CommandContext(t.Context(), "true")
+	if err := ApplyHomeEnvironment(cmd, customHome); err != nil {
+		t.Fatalf("ApplyHomeEnvironment() error = %v", err)
+	}
+
+	got := make(map[string]string, len(cmd.Env))
+	for _, entry := range cmd.Env {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			got[k] = v
+		}
+	}
+	if got["HOME"] != customHome {
+		t.Fatalf("HOME = %q, want %q", got["HOME"], customHome)
+	}
+	if got["GOCACHE"] != "/operator/go-build" {
+		t.Fatalf("GOCACHE = %q, want %q", got["GOCACHE"], "/operator/go-build")
+	}
+	wantMod := filepath.Join(filepath.Clean(sourceHome), "go", "pkg", "mod")
+	if got["GOMODCACHE"] != wantMod {
+		t.Fatalf("GOMODCACHE = %q, want %q", got["GOMODCACHE"], wantMod)
+	}
+	wantLint := filepath.Join(filepath.Clean(userCache), "golangci-lint")
+	if got["GOLANGCI_LINT_CACHE"] != wantLint {
+		t.Fatalf("GOLANGCI_LINT_CACHE = %q, want %q", got["GOLANGCI_LINT_CACHE"], wantLint)
+	}
+}
