@@ -718,19 +718,19 @@ type ValidatorRequest struct {
 }
 
 type SecurityAuditRequest struct {
-	landing         bool
-	usageExecution  Execution
-	workAttemptID   int64
-	generation      uint64
+	landing                  bool
+	usageExecution           Execution
+	workAttemptID            int64
+	generation               uint64
 	complete                 func(context.Context, SecurityAuditExecution) error
 	retainWorkspaceOnSuccess func(string)
 	evidence                 ValidationEvidenceExecution
-	OnUsageUpdate   UsageUpdateHandler
-	Issue           connector.Issue
-	Snapshot        securityaudit.Snapshot
-	WorkspacePath   string
-	StartedAt       time.Time
-	SelectorContext selector.Context
+	OnUsageUpdate            UsageUpdateHandler
+	Issue                    connector.Issue
+	Snapshot                 securityaudit.Snapshot
+	WorkspacePath            string
+	StartedAt                time.Time
+	SelectorContext          selector.Context
 }
 
 type SecurityAuditExecution struct {
