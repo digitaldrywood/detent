@@ -47,11 +47,9 @@ func (b CITextBackend) Generate(ctx context.Context, instructions, input string)
 	if b.Backend == nil {
 		return "", errors.New("CI AI backend unavailable")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
 	var text strings.Builder
 	request := runner.AgentTurnRequest{Workspace: b.Workspace, Prompt: input, ToolInstructions: instructions, Model: b.Model, ReasoningEffort: b.ReasoningEffort,
-		ReadOnly: true, TextOnly: true, MaxTurns: 1, TurnTimeout: 20 * time.Second, MaxDuration: 20 * time.Second}
+		ReadOnly: true, TextOnly: true}
 	_, err := b.Backend.RunTurn(ctx, request, func(update runner.AgentUpdate) error {
 		if update.Type == runner.AgentUpdateMessageDelta {
 			if text.Len()+len(update.Delta) > progresscheck.MaxOutputBytes {
