@@ -4105,6 +4105,46 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 	}
 }
 
+func isPureBenignCleanupNoise(err error) bool {
+	if err == nil {
+		return true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		for _, sub := range errs {
+			if !isPureBenignCleanupNoise(sub) {
+				return false
+			}
+		}
+		return true
+	}
+	if inner := errors.Unwrap(err); inner != nil {
+		return isPureBenignCleanupNoise(inner)
+	}
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrClosed)
+}
+
+func mergeValidatorCleanupError(primaryErr, workerReapErr, scratchCleanupErr, cacheReleaseErr error) (merged error, diagnostic error) {
+	merged = primaryErr
+	if workerReapErr != nil {
+		merged = errors.Join(merged, fmt.Errorf("%w: %w", ErrWorkerProcessReap, workerReapErr))
+	}
+	for _, cleanupErr := range []error{scratchCleanupErr, cacheReleaseErr} {
+		if cleanupErr == nil {
+			continue
+		}
+		if isPureBenignCleanupNoise(cleanupErr) {
+			diagnostic = errors.Join(diagnostic, cleanupErr)
+			continue
+		}
+		merged = errors.Join(merged, cleanupErr)
+	}
+	return merged, diagnostic
+}
+
 func isClassifiedStartupFailure(err error) bool {
 	capacity, ok := backendcapacity.As(err)
 	return ok && backendcapacity.IsStartupFailureKind(capacity.Details.Kind)
@@ -5511,7 +5551,12 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	if err != nil {
 		return gate.ValidatorResult{}, fmt.Errorf("%w: acquire managed Go build cache: %w", ErrValidatorInfrastructure, err)
 	}
-	defer func() { returnErr = errors.Join(returnErr, releaseCache()) }()
+	cacheReleased := false
+	defer func() {
+		if !cacheReleased {
+			returnErr = errors.Join(returnErr, releaseCache())
+		}
+	}()
 	sessionID, sessionStarted, err := r.startSession(ctx, runReq, startedAt, runtimeIdentity, store.AgentResumeState{}, "", "")
 	if err != nil {
 		return gate.ValidatorResult{}, err
@@ -5807,11 +5852,19 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		cause = sanitizeGuardCancellation(turnErr, cause)
 		turnErr = errors.Join(firstCancellationCause(turnErr, cause, "runner.session"), turnErr, cause)
 	}
-	if turnErr != nil && workerReapErr != nil {
-		turnErr = errors.Join(turnErr, fmt.Errorf("%w: %w", ErrWorkerProcessReap, workerReapErr))
+	if turnErr != nil {
+		turnErr = r.classifyCapacityError(backend, selection, backendConfig, runResult.RuntimeIdentity, turnErr, runResult.RateLimits, runStartedAt)
 	}
-	turnErr = errors.Join(turnErr, scratchCleanupErr, releaseCache())
-	turnErr = r.classifyCapacityError(backend, selection, backendConfig, runResult.RuntimeIdentity, turnErr, runResult.RateLimits, runStartedAt)
+	cacheReleased = true
+	var cleanupDiagnostic error
+	turnErr, cleanupDiagnostic = mergeValidatorCleanupError(turnErr, workerReapErr, scratchCleanupErr, releaseCache())
+	if cleanupDiagnostic != nil {
+		r.logWorkerEventLevel(slog.LevelWarn, req.Issue, "worker_check_cleanup_diagnostic",
+			telemetry.DetentSessionIDKey, sessionID,
+			"workspace_path", info.Path,
+			"error", cleanupDiagnostic,
+		)
+	}
 	checkFinishedAttrs := []any{
 		"workspace_path", info.Path,
 		"detent_session_id", sessionID,
