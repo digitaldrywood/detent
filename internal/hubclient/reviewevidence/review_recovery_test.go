@@ -774,10 +774,17 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if detail.Summary.Status == "reviewed" || len(detail.Reviews) != 2 || provider.WritableCalls != 1 {
+					if detail.Summary.Status == "reviewed" || provider.WritableCalls != 1 {
 						t.Fatalf("malformed acceptance approved: %+v", detail)
 					}
-					return
+					for _, review := range detail.Reviews {
+						if review.Validator != nil {
+							t.Fatalf("malformed acceptance recorded validator review: %+v", detail)
+						}
+					}
+					if len(detail.Reviews) == 2 {
+						return
+					}
 				}
 				if current.State == "Merging" {
 					detail, err := h.Admin.CurrentChange(deadline, current.WorkItemID)

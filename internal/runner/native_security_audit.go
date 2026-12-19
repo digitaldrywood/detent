@@ -262,7 +262,9 @@ func (r *Runner) evaluateNativeSecurityAudit(ctx, publishCtx context.Context, re
 				if keepForDiagnostic || retainedWorkspace == "" {
 					return
 				}
-				_ = os.RemoveAll(retainedWorkspace)
+				if err := os.RemoveAll(retainedWorkspace); err != nil && r.logger != nil {
+					r.logger.Warn("remove security audit workspace failed", "error", err)
+				}
 			})
 		}
 		publish = func(pubCtx context.Context) error {
