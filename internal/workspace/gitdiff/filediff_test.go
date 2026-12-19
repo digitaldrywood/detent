@@ -1,9 +1,11 @@
 package gitdiff
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -443,6 +445,163 @@ func TestAdvanceDiffBaseAfterUpstreamMergeOrRebase(t *testing.T) {
 			}
 			if err := capture.Source.Validate(diffs.BaseSHA, diffs.HeadSHA, capture.Bundle); err != nil {
 				t.Fatalf("capture.Source.Validate() error: %v", err)
+			}
+		})
+	}
+}
+
+func TestParseRawDiffBlobOIDs(t *testing.T) {
+	t.Parallel()
+	const (
+		oidA = "1111111111111111111111111111111111111111"
+		oidB = "2222222222222222222222222222222222222222"
+		zero = "0000000000000000000000000000000000000000"
+	)
+	tests := []struct {
+		name string
+		raw  string
+		want []string
+	}{
+		{
+			name: "modified regular file includes old and new blobs",
+			raw:  ":100644 100644 " + oidA + " " + oidB + " M\x00app.go\x00",
+			want: []string{oidA, oidB},
+		},
+		{
+			name: "added and deleted files skip zero modes and oids",
+			raw:  ":000000 100755 " + zero + " " + oidA + " A\x00run.sh\x00:120000 000000 " + oidB + " " + zero + " D\x00link\x00",
+			want: []string{oidA, oidB},
+		},
+		{
+			name: "worktree zero new oid and submodules are skipped and duplicates compacted",
+			raw:  ":100644 100644 " + oidA + " " + zero + " M\x00dirty.go\x00:160000 160000 " + oidB + " " + oidB + " M\x00sub\x00:100644 100644 " + oidA + " " + oidA + " M\x00copy.go\x00",
+			want: []string{oidA},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := parseRawDiffBlobOIDs(tt.raw); !slices.Equal(got, tt.want) {
+				t.Fatalf("parseRawDiffBlobOIDs() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestFileDiffsWithBlobRecovery(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name            string
+		mode            string
+		removeBaseBlob  bool
+		restoreErr      error
+		wantRestoreCall bool
+		wantErrContains string
+	}{
+		{
+			name:            "commit diff skips recovery when all blobs are local",
+			mode:            "commit",
+			removeBaseBlob:  false,
+			wantRestoreCall: false,
+		},
+		{
+			name:            "commit diff recovers missing base blob",
+			mode:            "commit",
+			removeBaseBlob:  true,
+			wantRestoreCall: true,
+		},
+		{
+			name:            "commit diff surfaces recovery failure",
+			mode:            "commit",
+			removeBaseBlob:  true,
+			restoreErr:      errors.New("remote unavailable"),
+			wantRestoreCall: true,
+			wantErrContains: "recover missing diff blobs: remote unavailable",
+		},
+		{
+			name:            "worktree diff recovers missing base blob",
+			mode:            "worktree",
+			removeBaseBlob:  true,
+			wantRestoreCall: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			dir := gitfixture.SourceRepo(t)
+			writeFileDiffFile(t, dir, "routes.go", "package routes\n\nconst Version = 1\n")
+			gitfixture.Git(t, dir, "add", "routes.go")
+			gitfixture.Git(t, dir, "commit", "-m", "base routes")
+			base := strings.TrimSpace(gitfixture.Git(t, dir, "rev-parse", "HEAD"))
+			baseBlobOID := strings.TrimSpace(gitfixture.Git(t, dir, "rev-parse", base+":routes.go"))
+
+			writeFileDiffFile(t, dir, "routes.go", "package routes\n\nconst Version = 200\n")
+			var head string
+			if tt.mode == "commit" {
+				gitfixture.Git(t, dir, "add", "routes.go")
+				gitfixture.Git(t, dir, "commit", "-m", "update routes")
+				head = strings.TrimSpace(gitfixture.Git(t, dir, "rev-parse", "HEAD"))
+			}
+
+			objectPath := filepath.Join(dir, ".git", "objects", baseBlobOID[:2], baseBlobOID[2:])
+			var backup []byte
+			if tt.removeBaseBlob {
+				var err error
+				backup, err = os.ReadFile(objectPath)
+				if err != nil {
+					t.Fatalf("read loose base blob: %v", err)
+				}
+				if err := os.Remove(objectPath); err != nil {
+					t.Fatalf("remove loose base blob: %v", err)
+				}
+				if tt.mode == "commit" && tt.restoreErr == nil {
+					if _, err := CommitFileDiffs(t.Context(), dir, base, head, 1<<20); err == nil || !strings.Contains(err.Error(), "git diff numstat") {
+						t.Fatalf("CommitFileDiffs() without recovery error = %v, want git diff numstat failure", err)
+					}
+				}
+			}
+
+			var restoredOIDs []string
+			restoreCalls := 0
+			restore := func(_ context.Context, oids []string) error {
+				restoreCalls++
+				restoredOIDs = append([]string(nil), oids...)
+				if tt.restoreErr != nil {
+					return tt.restoreErr
+				}
+				return os.WriteFile(objectPath, backup, 0o444)
+			}
+
+			var diffs FileDiffs
+			var err error
+			if tt.mode == "commit" {
+				diffs, err = CommitFileDiffsWithBlobRecovery(t.Context(), dir, base, head, 1<<20, restore)
+			} else {
+				diffs, err = FileDiffsFromWithBlobRecovery(t.Context(), dir, base, 1<<20, restore)
+			}
+
+			if tt.wantRestoreCall && restoreCalls != 1 {
+				t.Fatalf("restore calls = %d, want 1", restoreCalls)
+			}
+			if !tt.wantRestoreCall && restoreCalls != 0 {
+				t.Fatalf("restore calls = %d, want 0", restoreCalls)
+			}
+			if tt.wantRestoreCall && !slices.Equal(restoredOIDs, []string{baseBlobOID}) {
+				t.Fatalf("restored OIDs = %v, want [%s]", restoredOIDs, baseBlobOID)
+			}
+			if tt.wantErrContains != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErrContains) {
+					t.Fatalf("error = %v, want substring %q", err, tt.wantErrContains)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(diffs.Files) != 1 || diffs.Files[0].Path != "routes.go" || diffs.Files[0].Additions != 1 || diffs.Files[0].Deletions != 1 {
+				t.Fatalf("diffs.Files = %+v, want single modified routes.go (+1/-1)", diffs.Files)
 			}
 		})
 	}

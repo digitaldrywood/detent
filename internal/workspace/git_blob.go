@@ -40,6 +40,27 @@ func withBlobRecoveryUsing(git checkpointGitRunner, prepare func(context.Context
 	}
 }
 
+func prepareBlobRecovery(dir string) func(context.Context) (func(), error) {
+	return func(ctx context.Context) (func(), error) {
+		common, err := gitCommonDir(ctx, dir)
+		if err != nil {
+			return nil, fmt.Errorf("locate object store: %w", err)
+		}
+		release, err := sourceOperationLockFor(common).Acquire(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("lock object store: %w", err)
+		}
+		return release, nil
+	}
+}
+
+func blobRecoveryFor(dir string) func(context.Context, []string) error {
+	prepare := prepareBlobRecovery(dir)
+	return func(ctx context.Context, oids []string) error {
+		return recoverGitBlobs(ctx, dir, oids, nil, prepare)
+	}
+}
+
 func recoverGitBlobs(ctx context.Context, dir string, oids []string, env []string, prepare func(context.Context) (func(), error)) error {
 	return recoverGitBlobsUsing(ctx, oids, prepare, func(fetchCtx context.Context, missing []string) error {
 		return restoreGitBlobs(fetchCtx, dir, missing, env)

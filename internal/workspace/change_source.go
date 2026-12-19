@@ -285,17 +285,7 @@ func CaptureChangeSource(ctx context.Context, dir, base, head string) (tracker.C
 	git := func(ctx context.Context, args ...string) (string, error) {
 		return gitexec.Run(ctx, dir, args...)
 	}
-	prepare := func(ctx context.Context) (func(), error) {
-		common, err := gitCommonDir(ctx, dir)
-		if err != nil {
-			return nil, fmt.Errorf("locate object store: %w", err)
-		}
-		release, err := sourceOperationLockFor(common).Acquire(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("lock object store: %w", err)
-		}
-		return release, nil
-	}
+	prepare := prepareBlobRecovery(dir)
 	git = withBlobRecovery(git, dir, nil, prepare)
 	restoreBlobs := func(ctx context.Context, oids []string) error {
 		return recoverGitBlobs(ctx, dir, oids, nil, prepare)
