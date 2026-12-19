@@ -26,11 +26,25 @@ func TestPreTurnFailuresRetryWithoutPausingProject(t *testing.T) {
 	wrappedStartup := errors.Join(runpkg.NewCancellationCause(startup, "orchestrator.parent_context"), startup)
 	wrappedMergeStartup := errors.Join(runpkg.NewCancellationCause(runpkg.ErrMergeWorkerStartupTimeout, "orchestrator.parent_context"), context.Canceled)
 	inputRefusal := &codex.ResponseError{Request: "turn/start", Code: -32602, Message: "Input exceeds the maximum length of 1048576"}
-	details, ok := codex.ClassifyCapacityError(inputRefusal, nil, time.Now())
-	if !ok || details.Kind != backendcapacity.StartupFailureKind {
-		t.Fatalf("input refusal classification = %+v, classified = %v", details, ok)
-	}
-	inputFailure := backendcapacity.NewError(backendcapacity.Scope{}, details, inputRefusal)
+	t.Run("turn input_too_large is not routed as startup overload", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 9, 10, 12, 0, 0, 0, time.UTC)
+		cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress", "Rework"}, BlockedRecovery: BlockedRecoveryConfig{}})
+		tracker := &terminalRetryConnector{issues: map[string]connector.Issue{}}
+		attempts := &terminalRetryWorkAttemptStore{}
+		o := &Orchestrator{cfg: cfg, connector: tracker, workAttempts: attempts}
+		state := newState(cfg)
+		issue := terminalRetryTestIssue("input-too-large")
+		tracker.issues[issue.ID] = issue
+		state.Running[issue.ID] = Running{Issue: issue, Attempt: 1, WorkAttemptID: 99, DispatchSourceState: "Todo", DispatchTargetState: "In Progress", StartedAt: now.Add(-time.Second)}
+		o.handleRunResult(t.Context(), &state, runpkg.Completion{IssueID: issue.ID, Err: inputRefusal, CompletedAt: now})
+		if len(attempts.completions) != 1 {
+			t.Fatalf("completed attempts = %d, want 1", len(attempts.completions))
+		}
+		if got := attempts.completions[0].ErrorClass; got == backendcapacity.StartupFailureErrorClass || got == backendcapacity.StartupTimeoutErrorClass || got == backendcapacity.TransientOverloadErrorClass {
+			t.Fatalf("input_too_large errorClass = %q, must not classify as startup/transient overload", got)
+		}
+	})
 	for _, tt := range []struct {
 		name     string
 		failures []error
@@ -43,7 +57,6 @@ func TestPreTurnFailuresRetryWithoutPausingProject(t *testing.T) {
 		{"session_restart_required", []error{fmt.Errorf("%w: session_restart_required", runpkg.ErrNativeRecoveryRequired)}},
 		{"workspace", []error{workspace, workspace, workspace}},
 		{"startup", []error{startup, startup, startup}},
-		{"turn input refusal", []error{inputFailure, inputFailure, inputFailure}},
 		{"mixed", []error{protocol, startup, workspace}},
 		{"supervisor startup deadline", []error{wrappedStartup, wrappedStartup, wrappedStartup}},
 		{"supervisor merge startup timer", []error{wrappedMergeStartup, wrappedMergeStartup, wrappedMergeStartup}},

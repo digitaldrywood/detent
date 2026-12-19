@@ -87,15 +87,6 @@ func ClassifyCapacityError(err error, limits *telemetry.RateLimits, now time.Tim
 	startupText := strings.ToLower(codexCapacityErrorText(startupCause))
 	var pathErr *os.PathError
 	var responseErr *ResponseError
-	if errors.As(startupCause, &responseErr) && responseErr != nil && responseErr.Request == "turn/start" && responseErr.NativeTerminalFailure().ProviderCode == "input_too_large" {
-		return backendcapacity.Details{
-			Type:    backendcapacity.ErrorTypeTransientOverload,
-			Kind:    backendcapacity.StartupFailureKind,
-			Reason:  "backend turn input exceeds provider limit",
-			Trigger: boundedCapacityTrigger(text),
-			Startup: startupEvidencePointer(startup, hasStartupEvidence),
-		}, true
-	}
 	if hasStartupEvidence || codexStartupOperation(text) {
 		switch {
 		case errors.Is(startupCause, context.DeadlineExceeded), errors.Is(err, sessiontimeout.ErrIdle):
