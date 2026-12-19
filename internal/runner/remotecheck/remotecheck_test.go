@@ -331,22 +331,67 @@ func TestWorkerDoesNotCompleteCancelledJobAsSourceFailure(t *testing.T) {
 	}
 }
 
-func TestSubmitAndWaitCancelsOnRepeatedPollErrors(t *testing.T) {
+type flakyPollHubClient struct {
+	fakeHubClient
+	failCount int
+	polls     int
+}
+
+func (f *flakyPollHubClient) GetRemoteCheckJob(_ context.Context, jobID string) (tracker.RemoteCheckJob, error) {
+	f.polls++
+	if f.polls <= f.failCount {
+		return tracker.RemoteCheckJob{}, errors.New("hub unavailable")
+	}
+	return tracker.RemoteCheckJob{JobID: jobID, Status: tracker.RemoteCheckJobStatusCompleted}, nil
+}
+
+type statusPollError struct {
+	code int
+}
+
+func (e statusPollError) Error() string       { return "http status error" }
+func (e statusPollError) HTTPStatusCode() int { return e.code }
+
+func TestSubmitAndWaitContinuesAfterRepeatedTransientPollErrors(t *testing.T) {
 	t.Parallel()
-	hub := &fakeHubClient{getErr: errors.New("hub unavailable")}
-	_, err := SubmitAndWait(t.Context(), hub, tracker.RemoteCheckJobSubmitRequest{
+	hub := &flakyPollHubClient{failCount: 7}
+	var delays []time.Duration
+	job, err := SubmitAndWait(t.Context(), hub, tracker.RemoteCheckJobSubmitRequest{
 		IdempotencyKey: "idem-poll-err",
+		HeadSHA:        strings.Repeat("b", 40),
+		Command:        "go test ./...",
+	}, SubmitOptions{
+		PollInitial: time.Millisecond,
+		PollMax:     16 * time.Millisecond,
+		Sleep: func(_ context.Context, d time.Duration) error {
+			delays = append(delays, d)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("SubmitAndWait() error = %v, want nil after transient poll failures", err)
+	}
+	if job.Status != tracker.RemoteCheckJobStatusCompleted || job.JobID != "chk_fake" {
+		t.Fatalf("job = %+v, want completed chk_fake", job)
+	}
+	if len(hub.cancelledIDs) != 0 {
+		t.Fatalf("transient poll errors must not cancel remote job, got %v", hub.cancelledIDs)
+	}
+	if hub.polls != 8 || len(delays) != 8 || delays[len(delays)-1] < delays[0] {
+		t.Fatalf("polls=%d delays=%v, want 8 polls with continuing backoff", hub.polls, delays)
+	}
+
+	definiteHub := &fakeHubClient{getErr: statusPollError{code: 404}}
+	_, definiteErr := SubmitAndWait(t.Context(), definiteHub, tracker.RemoteCheckJobSubmitRequest{
+		IdempotencyKey: "idem-poll-404",
 		HeadSHA:        strings.Repeat("b", 40),
 		Command:        "go test ./...",
 	}, SubmitOptions{
 		PollInitial: time.Millisecond,
 		Sleep:       func(context.Context, time.Duration) error { return nil },
 	})
-	if err == nil {
-		t.Fatal("expected poll error")
-	}
-	if len(hub.cancelledIDs) != 1 || hub.cancelledIDs[0] != "chk_fake" {
-		t.Fatalf("expected remote job cancellation after poll errors, got %v", hub.cancelledIDs)
+	if definiteErr == nil || len(definiteHub.cancelledIDs) != 0 {
+		t.Fatalf("definite 404 poll error = %v cancelled=%v, want error without cancel RPC", definiteErr, definiteHub.cancelledIDs)
 	}
 }
 
@@ -455,83 +500,45 @@ func (c *timedHubClient) GetRemoteCheckJob(_ context.Context, _ string) (tracker
 	return job, nil
 }
 
-func TestSubmitAndWaitTimeouts(t *testing.T) {
+func TestSubmitAndWaitRunsPastFormerThirtyMinuteBoundaries(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name          string
-		queueTimeout  time.Duration
-		execTimeout   time.Duration
-		hasRun        bool
-		runAfter      time.Duration
-		hasFinish     bool
-		finishAt      time.Duration
-		stages        []timedJobStage
-		wantErr       error
-		wantErrSubstr string
-		wantStatus    string
-		wantCancelled bool
+		name           string
+		parentDeadline time.Duration
+		hasRun         bool
+		runAfter       time.Duration
+		hasFinish      bool
+		finishAt       time.Duration
+		stages         []timedJobStage
+		wantErr        error
+		wantStatus     string
+		wantCancelled  bool
 	}{
 		{
-			name:         "queued wait does not eat into execution budget",
-			queueTimeout: 30 * time.Minute,
-			execTimeout:  30 * time.Minute,
-			hasRun:       true,
-			runAfter:     15 * time.Minute,
-			hasFinish:    true,
-			finishAt:     40 * time.Minute,
-			wantStatus:   tracker.RemoteCheckJobStatusCompleted,
+			name:       "queued past 30m and running past 30m completes same job under live parent",
+			hasRun:     true,
+			runAfter:   45 * time.Minute,
+			hasFinish:  true,
+			finishAt:   95 * time.Minute,
+			wantStatus: tracker.RemoteCheckJobStatusCompleted,
 		},
 		{
-			name:          "execution exceeding budget times out and cancels remote job",
-			queueTimeout:  30 * time.Minute,
-			execTimeout:   30 * time.Minute,
-			hasRun:        true,
-			runAfter:      10 * time.Minute,
-			wantErr:       context.DeadlineExceeded,
-			wantErrSubstr: "remote check execution exceeded 30m0s",
-			wantCancelled: true,
-		},
-		{
-			name:          "queue wait exceeding budget times out and cancels remote job",
-			queueTimeout:  30 * time.Minute,
-			execTimeout:   30 * time.Minute,
-			wantErr:       context.DeadlineExceeded,
-			wantErrSubstr: "remote check queue wait exceeded 30m0s",
-			wantCancelled: true,
-		},
-		{
-			name:         "requeued job after instance failure resets queue and execution budgets",
-			queueTimeout: 30 * time.Minute,
-			execTimeout:  30 * time.Minute,
+			name: "requeued and reclaimed job past 30m completes without cancel RPC",
 			stages: []timedJobStage{
-				{at: 5 * time.Minute, status: tracker.RemoteCheckJobStatusRunning, attempt: 1},
-				{at: 25 * time.Minute, status: tracker.RemoteCheckJobStatusQueued, attempt: 1},
-				{at: 40 * time.Minute, status: tracker.RemoteCheckJobStatusRunning, attempt: 2},
-				{at: 60 * time.Minute, status: tracker.RemoteCheckJobStatusCompleted, attempt: 2},
+				{at: 35 * time.Minute, status: tracker.RemoteCheckJobStatusRunning, attempt: 1},
+				{at: 70 * time.Minute, status: tracker.RemoteCheckJobStatusQueued, attempt: 1},
+				{at: 105 * time.Minute, status: tracker.RemoteCheckJobStatusRunning, attempt: 2},
+				{at: 145 * time.Minute, status: tracker.RemoteCheckJobStatusCompleted, attempt: 2},
 			},
 			wantStatus: tracker.RemoteCheckJobStatusCompleted,
 		},
 		{
-			name:         "reclaimed job on higher attempt resets execution budget",
-			queueTimeout: 30 * time.Minute,
-			execTimeout:  30 * time.Minute,
-			stages: []timedJobStage{
-				{at: 5 * time.Minute, status: tracker.RemoteCheckJobStatusRunning, attempt: 1},
-				{at: 28 * time.Minute, status: tracker.RemoteCheckJobStatusRunning, attempt: 2},
-				{at: 50 * time.Minute, status: tracker.RemoteCheckJobStatusCompleted, attempt: 2},
-			},
-			wantStatus: tracker.RemoteCheckJobStatusCompleted,
-		},
-		{
-			name:         "requeued job between polls resets queue budget when attempt increases",
-			queueTimeout: 30 * time.Minute,
-			execTimeout:  30 * time.Minute,
-			stages: []timedJobStage{
-				{at: 20 * time.Minute, status: tracker.RemoteCheckJobStatusQueued, attempt: 1},
-				{at: 40 * time.Minute, status: tracker.RemoteCheckJobStatusRunning, attempt: 2},
-				{at: 55 * time.Minute, status: tracker.RemoteCheckJobStatusCompleted, attempt: 2},
-			},
-			wantStatus: tracker.RemoteCheckJobStatusCompleted,
+			name:           "parent deadline still cancels remote job",
+			parentDeadline: 20 * time.Minute,
+			hasRun:         true,
+			runAfter:       5 * time.Minute,
+			wantErr:        context.DeadlineExceeded,
+			wantCancelled:  true,
 		},
 	}
 
@@ -546,21 +553,22 @@ func TestSubmitAndWaitTimeouts(t *testing.T) {
 					finishAt:  tc.finishAt,
 					stages:    tc.stages,
 				}
-				job, err := SubmitAndWait(t.Context(), hub, tracker.RemoteCheckJobSubmitRequest{
+				ctx := t.Context()
+				if tc.parentDeadline > 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tc.parentDeadline)
+					defer cancel()
+				}
+				job, err := SubmitAndWait(ctx, hub, tracker.RemoteCheckJobSubmitRequest{
 					IdempotencyKey: "idem-timeout-" + tc.name,
 					HeadSHA:        strings.Repeat("d", 40),
 					Command:        "make check-landing",
 				}, SubmitOptions{
-					PollInitial:      5 * time.Second,
-					PollMax:          30 * time.Second,
-					QueueTimeout:     tc.queueTimeout,
-					ExecutionTimeout: tc.execTimeout,
+					PollInitial: 5 * time.Second,
+					PollMax:     30 * time.Second,
 				})
 				if !errors.Is(err, tc.wantErr) {
 					t.Fatalf("SubmitAndWait() error = %v, want %v", err, tc.wantErr)
-				}
-				if tc.wantErrSubstr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr)) {
-					t.Fatalf("SubmitAndWait() error = %v, want substring %q", err, tc.wantErrSubstr)
 				}
 				if tc.wantStatus != "" && job.Status != tc.wantStatus {
 					t.Fatalf("job.Status = %q, want %q", job.Status, tc.wantStatus)

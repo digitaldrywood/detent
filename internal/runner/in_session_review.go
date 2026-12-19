@@ -305,11 +305,8 @@ func buildInSessionReviewPrompt(identifier, title, description, summary, focus, 
 }
 
 const (
-	runRemoteCheckToolName         = "run_remote_check"
-	runRemoteCheckExecutionTimeout = 30 * time.Minute
-	runRemoteCheckQueueTimeout     = 30 * time.Minute
-	runRemoteCheckDefaultAttempts  = 2
-	remoteCheckHeartbeatInterval   = 15 * time.Second
+	runRemoteCheckToolName       = "run_remote_check"
+	remoteCheckHeartbeatInterval = 15 * time.Second
 )
 
 var (
@@ -413,9 +410,7 @@ func (r *Runner) handleRunRemoteCheck(ctx context.Context, req *RunRequest, call
 		RequiredGoVersion:  args.RequiredGoVersion,
 		AllowReceiptReuse:  !snap.Dirty && args.RequiredOS != "" && args.RequiredArch != "",
 	}, remotecheck.SubmitOptions{
-		ExecutionTimeout: runRemoteCheckExecutionTimeout,
-		QueueTimeout:     runRemoteCheckQueueTimeout,
-		OnPoll:           r.remoteCheckPollHeartbeat(checkCtx, cancel, req, nativeRuntimePhase(*req)),
+		OnPoll: r.remoteCheckPollHeartbeat(checkCtx, cancel, req, nativeRuntimePhase(*req)),
 	})
 	if err != nil {
 		return AgentToolResult{Content: fmt.Sprintf("remote check job failed: %v", err), Success: false}, nil
@@ -547,9 +542,7 @@ func (r *Runner) runRemoteValidationCommand(ctx context.Context, req *RunRequest
 		RequiredCapability: "gate",
 		AllowReceiptReuse:  true,
 	}, remotecheck.SubmitOptions{
-		ExecutionTimeout: runRemoteCheckExecutionTimeout,
-		QueueTimeout:     runRemoteCheckQueueTimeout,
-		OnPoll:           r.remoteCheckPollHeartbeat(checkCtx, cancel, req, "finalizing"),
+		OnPoll: r.remoteCheckPollHeartbeat(checkCtx, cancel, req, "finalizing"),
 	})
 	if err != nil {
 		return gate.CommandResult{}, fmt.Errorf("%w: %w", ErrRemoteValidationInfrastructure, err)

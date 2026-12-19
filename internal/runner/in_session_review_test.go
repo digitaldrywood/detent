@@ -578,10 +578,61 @@ func TestSourceFinalizationTimeoutCoversRemoteChecks(t *testing.T) {
 	if got := remoteRunner.sourceFinalizationTimeout(cfgWithoutGate, backend); got != 15*time.Minute {
 		t.Fatalf("remote without gate sourceFinalizationTimeout() = %s, want 15m", got)
 	}
-	wantRemote := runRemoteCheckDefaultAttempts*(runRemoteCheckQueueTimeout+runRemoteCheckExecutionTimeout) + time.Minute
+	wantRemote := durationFromMillis(config.DefaultMaxSessionDurationMS)
 	if got := remoteRunner.sourceFinalizationTimeout(cfgWithGate, backend); got != wantRemote {
-		t.Fatalf("remote sourceFinalizationTimeout() = %s, want %s", got, wantRemote)
+		t.Fatalf("remote turn-only sourceFinalizationTimeout() = %s, want %s (default session floor)", got, wantRemote)
 	}
+}
+
+func TestSourceFinalizationContextBounds(t *testing.T) {
+	t.Parallel()
+	r := &Runner{finalizationContext: context.WithTimeoutCause}
+
+	t.Run("bounded parent with execution inherits parent deadline without shortening", func(t *testing.T) {
+		t.Parallel()
+		parentDeadline := time.Now().Add(2 * time.Hour)
+		parent, cancel := context.WithDeadline(t.Context(), parentDeadline)
+		defer cancel()
+
+		gotCtx, stop := r.sourceFinalizationContext(parent, RunRequest{Execution: &testExecution{}}, 15*time.Minute)
+		defer stop()
+		gotDeadline, ok := gotCtx.Deadline()
+		if !ok || !gotDeadline.Equal(parentDeadline) {
+			t.Fatalf("deadline = (%v, %v), want exact parent deadline %v", gotDeadline, ok, parentDeadline)
+		}
+	})
+
+	t.Run("cancelable parent without deadline still gets fallback bound", func(t *testing.T) {
+		t.Parallel()
+		parent, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		gotCtx, stop := r.sourceFinalizationContext(parent, RunRequest{Execution: &testExecution{}}, 15*time.Minute)
+		defer stop()
+		gotDeadline, ok := gotCtx.Deadline()
+		if !ok || time.Until(gotDeadline) <= 10*time.Minute || time.Until(gotDeadline) > 16*time.Minute {
+			t.Fatalf("deadline = (%v, %v), want ~15m bound on cancelable-only parent", gotDeadline, ok)
+		}
+		cancel()
+		if !errors.Is(gotCtx.Err(), context.Canceled) {
+			t.Fatalf("gotCtx.Err() = %v, want context.Canceled after parent cancel", gotCtx.Err())
+		}
+	})
+
+	t.Run("nil execution detaches and keeps sole deadline", func(t *testing.T) {
+		t.Parallel()
+		parent, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		gotCtx, stop := r.sourceFinalizationContext(parent, RunRequest{Execution: nil}, 15*time.Minute)
+		defer stop()
+		if gotCtx.Err() != nil {
+			t.Fatalf("detached nil-Execution context should ignore parent cancel, got %v", gotCtx.Err())
+		}
+		if _, ok := gotCtx.Deadline(); !ok {
+			t.Fatal("detached nil-Execution context missing sole deadline")
+		}
+	})
 }
 
 func TestSourceFinalizationGatePhaseMatchesLocalAndRemote(t *testing.T) {
