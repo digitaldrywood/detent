@@ -2,6 +2,7 @@ package hubserver
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
@@ -14,21 +15,21 @@ const (
 	archiveRetirementPages = 32
 	archiveRetirementPage  = 32
 	archiveBacklogPages    = 16
+	archiveBacklogQueue    = 64
 	archiveRetirementAge   = time.Hour
 )
 
 type archiveRetirer interface {
 	RetireArchiveCandidates(context.Context, time.Time, time.Time, int) (artifactstore.ArchiveRetirement, error)
-	QueueArchiveRetirementBacklog(context.Context, time.Time, int) (artifactstore.ArchiveRetirement, error)
+	QueueArchiveRetirementBacklog(context.Context, time.Time, int, int) (artifactstore.ArchiveRetirement, error)
 }
 
-func (s *Service) retireArchiveObjectsBudget(ctx context.Context, organization tracker.OrganizationID, now time.Time, budget *retentionBudget, share int) error {
-	retirement, discovery := -1, -1
+func (s *Service) retireArchiveObjectsBudget(ctx context.Context, organization tracker.OrganizationID, now time.Time, budget *retentionBudget) error {
+	retirement, discovery, queue := -1, -1, artifactstore.MaxArchiveBacklogPage
 	if budget.bounded {
-		allowance := max(share, 0) / 2
-		retirement = (allowance + 1) / 2
-		discovery = allowance - retirement
+		retirement, discovery, queue = budget.remaining, artifactstore.MaxArchiveBacklogPage, archiveBacklogQueue
 	}
+	stageCtx := ctx
 	retired, bytes := 0, int64(0)
 	defer func() {
 		if retired > 0 && s.config.Logger != nil {
@@ -39,7 +40,7 @@ func (s *Service) retireArchiveObjectsBudget(ctx context.Context, organization t
 		for range pages {
 			limit := size
 			if allowance >= 0 {
-				limit = min(limit, allowance, budget.remaining)
+				limit = min(limit, allowance)
 			}
 			if limit <= 0 || ctx.Err() != nil {
 				return nil
@@ -72,12 +73,24 @@ func (s *Service) retireArchiveObjectsBudget(ctx context.Context, organization t
 		}
 		return nil
 	}
-	if err := run(retirement, archiveRetirementPages, archiveRetirementPage, func(retirer archiveRetirer, limit int) (artifactstore.ArchiveRetirement, error) {
+	cancel := context.CancelFunc(func() {})
+	if deadline, ok := stageCtx.Deadline(); ok {
+		ctx, cancel = context.WithDeadline(stageCtx, deadline.Add(-time.Until(deadline)/2))
+	}
+	err := run(retirement, archiveRetirementPages, archiveRetirementPage, func(retirer archiveRetirer, limit int) (artifactstore.ArchiveRetirement, error) {
 		return retirer.RetireArchiveCandidates(ctx, now, now.Add(-archiveRetirementAge), limit)
-	}); err != nil {
+	})
+	expired := ctx.Err() != nil
+	cancel()
+	if err != nil && (!expired || stageCtx.Err() != nil || !errors.Is(err, context.DeadlineExceeded)) {
 		return err
 	}
-	return run(discovery, archiveBacklogPages, artifactstore.MaxArchiveBacklogPage, func(retirer archiveRetirer, limit int) (artifactstore.ArchiveRetirement, error) {
-		return retirer.QueueArchiveRetirementBacklog(ctx, now, limit)
+	ctx = stageCtx
+	pages := archiveBacklogPages
+	if budget.bounded {
+		pages = 1
+	}
+	return run(discovery, pages, artifactstore.MaxArchiveBacklogPage, func(retirer archiveRetirer, limit int) (artifactstore.ArchiveRetirement, error) {
+		return retirer.QueueArchiveRetirementBacklog(ctx, now, limit, min(limit, queue))
 	})
 }

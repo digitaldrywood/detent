@@ -35,7 +35,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-const nativeRetentionStagesPerPass = 11
+const nativeRetentionStagesPerPass = 13
 
 func TestPostgresNativeRetentionRepairsProjectionsWithoutLosingHistory(t *testing.T) {
 	t.Parallel()
@@ -568,7 +568,7 @@ func TestPostgresNativeRetentionRepairsProjectionsWithoutLosingHistory(t *testin
 					if budget != backgroundStorageBudget {
 						wrongBudget.Store(true)
 					}
-					if stages.Add(1) == 7 {
+					if stages.Add(1) == 11 {
 						return context.WithDeadline(ctx, time.Now().Add(-time.Second))
 					}
 					return context.WithTimeout(ctx, budget)

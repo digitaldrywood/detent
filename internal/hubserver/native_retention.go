@@ -123,19 +123,65 @@ func (s *Service) maintainNativeRetention(ctx context.Context, now time.Time) er
 
 func (s *Service) maintainNativeRetentionBudget(ctx context.Context, now time.Time, limit int) (int, error) {
 	budget := newRetentionBudget(limit)
-	backfillErr := s.maintainNativeBackfillsBudget(ctx, budget)
-	cleanupErr := s.expireNativeRecordsBudget(ctx, now, budget)
+	share := budget.remaining
+	reclaimErr := s.reclaimNativeStorageBudget(ctx, now, budget)
 	archiveErr := s.runNativeRetentionStages(ctx, []nativeRetentionStage{
 		{"archive issue payloads", func(ctx context.Context) error {
 			if budget.exhausted() {
 				return nil
 			}
-			archived, err := s.archiveClosedNativeIssuesBudget(ctx, now, budget.limit(0))
+			limit := budget.limit(0)
+			if budget.bounded {
+				limit = min(limit, max(share/8, 1))
+			}
+			archived, err := s.archiveClosedNativeIssuesBudget(ctx, now, limit)
 			budget.consume(archived)
 			return err
 		}},
 	})
-	return budget.used, errors.Join(backfillErr, cleanupErr, archiveErr)
+	backfillErr := s.maintainNativeBackfillsBudget(ctx, budget)
+	cleanupErr := s.expireNativeRecordsBudget(ctx, now, budget)
+	return budget.used, errors.Join(reclaimErr, archiveErr, backfillErr, cleanupErr)
+}
+
+func (s *Service) reclaimNativeStorageBudget(ctx context.Context, now time.Time, budget *retentionBudget) error {
+	organization := tracker.OrganizationID(s.appOrganizationID())
+	if s.config.TenantRepository == nil || organization == "" || budget.exhausted() {
+		return nil
+	}
+	share := budget.remaining
+	stage := budget
+	if budget.bounded {
+		stage = newRetentionBudget(max(share-share/4, 1))
+		defer func() { budget.consume(stage.used) }()
+	}
+	return s.runNativeRetentionStages(ctx, []nativeRetentionStage{
+		{"summarize superseded observations", func(ctx context.Context) error {
+			return s.compactEventPayloadsBudget(ctx, organization, now, stage, share)
+		}},
+		{"reclaim unreferenced detail objects", func(ctx context.Context) error {
+			var reclaimErr error
+			if !stage.exhausted() && s.database != nil && s.database.detailObjects != nil {
+				limit := stage.limit(0)
+				if stage.bounded {
+					limit = min(limit, max(share/8, 1))
+				}
+				reclaimed, err := s.database.detailObjects.ReclaimBudget(ctx, organization, now.Add(-attachment.OrphanTTL), limit)
+				stage.consume(reclaimed)
+				reclaimErr = err
+			}
+			if !stage.exhausted() {
+				reclaimErr = errors.Join(reclaimErr, s.reconcileUncertainRunEventContent(ctx, organization))
+			}
+			return reclaimErr
+		}},
+		{"release unreferenced archive objects", func(ctx context.Context) error {
+			if stage.exhausted() {
+				return nil
+			}
+			return s.retireArchiveObjectsBudget(ctx, organization, now, stage)
+		}},
+	})
 }
 
 func (s *Service) runNativeRetentionStages(ctx context.Context, stages []nativeRetentionStage) error {
@@ -156,7 +202,9 @@ func (s *Service) runNativeRetentionStages(ctx context.Context, stages []nativeR
 }
 
 func (s *Service) expireNativeRecords(ctx context.Context, now time.Time) error {
-	return s.expireNativeRecordsBudget(ctx, now, newRetentionBudget(0))
+	budget := newRetentionBudget(0)
+	cleanupErr := s.expireNativeRecordsBudget(ctx, now, budget)
+	return errors.Join(cleanupErr, s.reclaimNativeStorageBudget(ctx, now, budget))
 }
 
 func (s *Service) expireNativeRecordsBudget(ctx context.Context, now time.Time, budget *retentionBudget) error {
@@ -288,39 +336,6 @@ func (s *Service) expireNativeRecordsBudget(ctx context.Context, now time.Time, 
 			expired, err := s.retainCommandPayloadsBudget(ctx, now, budget.limit(receiptstore.MaxRetentionBatch))
 			budget.consume(expired)
 			return err
-		}},
-		{"reclaim unreferenced detail objects", func(ctx context.Context) error {
-			var reclaimErr error
-			share := budget.remaining
-			if !budget.exhausted() {
-				compactionCtx, cancel := ctx, context.CancelFunc(func() {})
-				if deadline, ok := ctx.Deadline(); ok {
-					compactionCtx, cancel = context.WithDeadline(ctx, deadline.Add(-time.Until(deadline)/2))
-				}
-				err := s.compactEventPayloadsBudget(compactionCtx, organization, now, budget, share)
-				cancel()
-				if err != nil {
-					reclaimErr = errors.Join(reclaimErr, err)
-				}
-			}
-			if !budget.exhausted() && s.database != nil && s.database.detailObjects != nil {
-				reclaimed, err := s.database.detailObjects.ReclaimBudget(ctx, organization, now.Add(-attachment.OrphanTTL), budget.limit(0))
-				budget.consume(reclaimed)
-				if err != nil {
-					reclaimErr = errors.Join(reclaimErr, err)
-				}
-			}
-			if !budget.exhausted() {
-				if err := s.reconcileUncertainRunEventContent(ctx, organization); err != nil {
-					reclaimErr = errors.Join(reclaimErr, err)
-				}
-			}
-			if !budget.exhausted() {
-				if err := s.retireArchiveObjectsBudget(ctx, organization, now, budget, share); err != nil {
-					reclaimErr = errors.Join(reclaimErr, err)
-				}
-			}
-			return reclaimErr
 		}},
 	})
 }

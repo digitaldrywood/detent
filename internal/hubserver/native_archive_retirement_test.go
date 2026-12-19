@@ -2,9 +2,15 @@ package hubserver
 
 import (
 	"database/sql"
+	"net/http"
 	"slices"
 	"testing"
+	"time"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -95,7 +101,7 @@ func TestArchiveRetirementReleasesDisplacedAttemptObjects(t *testing.T) {
 	}
 	retire := func(organization tracker.OrganizationID) archiveRetirementState {
 		t.Helper()
-		if err := first.service.retireArchiveObjectsBudget(t.Context(), organization, first.service.config.Clock(), newRetentionBudget(0), 0); err != nil {
+		if err := first.service.retireArchiveObjectsBudget(t.Context(), organization, first.service.config.Clock(), newRetentionBudget(0)); err != nil {
 			t.Fatal(err)
 		}
 		return readArchiveRetirementState(t, admin, organization)
@@ -174,6 +180,20 @@ func TestArchiveRetirementBacklogQueuesObjectsLeakedBeforeCapture(t *testing.T) 
 	if _, err := admin.ExecContext(t.Context(), `DELETE FROM archive_retirement_candidates WHERE organization_id=$1`, organization); err != nil {
 		t.Fatal(err)
 	}
+	if len(leaked.candidates) < 2 {
+		t.Fatalf("fixture leaked %d archive objects, want at least 2", len(leaked.candidates))
+	}
+	var capped artifactstore.ArchiveRetirement
+	if err := a.service.config.TenantRepository.WriteTenant(t.Context(), organization, corestore.Background, func(w tenantstore.Writer) error {
+		var err error
+		capped, err = w.(archiveRetirer).QueueArchiveRetirementBacklog(t.Context(), a.service.config.Clock(), artifactstore.MaxArchiveBacklogPage, 1)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if first := readArchiveRetirementState(t, admin, organization); len(first.candidates) != 1 || capped.Complete || capped.Examined == 0 {
+		t.Fatalf("backlog page capped at one write queued %v after examining %d rows complete=%t, want one candidate and an unfinished scan", first.candidates, capped.Examined, capped.Complete)
+	}
 	if err := a.service.maintainNativeRetention(t.Context(), a.service.config.Clock()); err != nil {
 		t.Fatal(err)
 	}
@@ -230,13 +250,34 @@ func TestArchiveRetirementBoundedBudgetRetiresAndDiscovers(t *testing.T) {
 	admin := usagePostgresAdmin(t, a.service)
 	organization := a.project.OrganizationID
 	before := readArchiveRetirementState(t, admin, organization)
-	if len(before.candidates) < 2 || len(before.objects) < 4 {
-		t.Fatalf("fixture has %d candidates and %d archive objects, want at least 2 and 4", len(before.candidates), len(before.objects))
+	if len(before.candidates) < 3 || len(before.objects) < 4 {
+		t.Fatalf("fixture has %d candidates and %d archive objects, want at least 3 and 4", len(before.candidates), len(before.objects))
 	}
 	a.advance(2 * archiveRetirementAge)
+	expired := a.service.config.Clock().Add(-40 * 24 * time.Hour)
+	if err := a.service.config.TenantRepository.WriteTenant(t.Context(), organization, corestore.Background, func(w tenantstore.Writer) error {
+		for index := range 4 {
+			at := expired.Add(time.Duration(index) * time.Second)
+			if _, err := w.RecordAccessAudit(t.Context(), accessstore.Audit{OrganizationID: organization, ActualActor: "admin", Event: "retention_backlog", Route: "/api/v2/projects", ProjectID: a.project.ID, Status: http.StatusOK, RecordedAt: at, RecordedAtNS: at.UnixNano()}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	used, err := a.service.maintainNativeRetentionBudget(t.Context(), a.service.config.Clock(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if left := readArchiveRetirementState(t, admin, organization); len(before.objects)-len(left.objects) != 1 || used != 1 {
+		t.Fatalf("one-item retention pass behind an audit backlog retired %d objects and used %d items, want the release stage served first", len(before.objects)-len(left.objects), used)
+	} else {
+		before = left
+	}
 	shared := newRetentionBudget(2)
 	shared.consume(1)
-	if err := a.service.retireArchiveObjectsBudget(t.Context(), organization, a.service.config.Clock(), shared, 2); err != nil {
+	if err := a.service.retireArchiveObjectsBudget(t.Context(), organization, a.service.config.Clock(), shared); err != nil {
 		t.Fatal(err)
 	}
 	if left := readArchiveRetirementState(t, admin, organization); len(before.objects)-len(left.objects) != 1 || shared.used != 2 {
@@ -245,33 +286,19 @@ func TestArchiveRetirementBoundedBudgetRetiresAndDiscovers(t *testing.T) {
 		before = left
 	}
 	budget := newRetentionBudget(8)
-	if err := a.service.retireArchiveObjectsBudget(t.Context(), organization, a.service.config.Clock(), budget, budget.remaining); err != nil {
+	if err := a.service.retireArchiveObjectsBudget(t.Context(), organization, a.service.config.Clock(), budget); err != nil {
 		t.Fatal(err)
 	}
 	after := readArchiveRetirementState(t, admin, organization)
-	if retired := len(before.objects) - len(after.objects); retired != 2 || after.used >= before.used {
-		t.Fatalf("bounded pass retired %d objects and used=%d/%d, want 2 retired and a lower charge", retired, after.used, before.used)
+	if retired := len(before.objects) - len(after.objects); retired < 1 || retired > 8 || retired != budget.used || after.used >= before.used {
+		t.Fatalf("bounded pass retired %d objects, counted %d items and used=%d/%d, want every due candidate within the 8-item budget counted once and a lower charge", retired, budget.used, after.used, before.used)
 	}
 	var positioned bool
-	var examined int64
-	if err := admin.QueryRowContext(t.Context(), `SELECT positioned,examined_rows FROM storage_conversion_cursors WHERE organization_id=$1 AND family='archive-retirement'`, organization).Scan(&positioned, &examined); err != nil {
+	var finished, examined int64
+	if err := admin.QueryRowContext(t.Context(), `SELECT positioned,sequence,examined_rows FROM storage_conversion_cursors WHERE organization_id=$1 AND family='archive-retirement'`, organization).Scan(&positioned, &finished, &examined); err != nil {
 		t.Fatal(err)
 	}
-	if !positioned || examined != 2 || budget.used != 2 {
-		t.Fatalf("bounded pass discovery positioned=%t examined=%d budget used=%d, want an unfinished scan of 2 rows and only the 2 released objects counted as work", positioned, examined, budget.used)
-	}
-	for remaining := 1; remaining <= 4; remaining++ {
-		small := newRetentionBudget(remaining)
-		if err := a.service.retireArchiveObjectsBudget(t.Context(), organization, a.service.config.Clock(), small, small.remaining); err != nil {
-			t.Fatal(err)
-		}
-		var scanned int64
-		if err := admin.QueryRowContext(t.Context(), `SELECT examined_rows FROM storage_conversion_cursors WHERE organization_id=$1 AND family='archive-retirement'`, organization).Scan(&scanned); err != nil {
-			t.Fatal(err)
-		}
-		if small.used > remaining/2 || scanned-examined > int64(remaining/2) {
-			t.Fatalf("budget %d used %d items and scanned %d backlog rows, want at most %d", remaining, small.used, scanned-examined, remaining/2)
-		}
-		examined = scanned
+	if positioned || finished != 1 || examined < int64(len(after.objects)) {
+		t.Fatalf("bounded pass discovery positioned=%t finished=%d examined=%d, want one page to finish the scan of at least the %d remaining objects without counting them as work", positioned, finished, examined, len(after.objects))
 	}
 }
