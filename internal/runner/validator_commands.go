@@ -74,6 +74,49 @@ func (v *validatorCommands) execute(ctx context.Context, command string, validat
 	})
 }
 
+func isPureContextCanceled(err error) bool {
+	if err == nil {
+		return false
+	}
+	if err == context.Canceled {
+		return true
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := joined.Unwrap()
+		found := false
+		for _, child := range errs {
+			if child == nil {
+				continue
+			}
+			if !isPureContextCanceled(child) {
+				return false
+			}
+			found = true
+		}
+		return found
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil {
+		return isPureContextCanceled(wrapped)
+	}
+	return false
+}
+
+func isBenignValidationCommandCancel(ctx context.Context, err error) bool {
+	if !isPureContextCanceled(err) || isFatalSiblingEvaluationError(err) {
+		return false
+	}
+	return ctx == nil || !isFatalSiblingEvaluationError(context.Cause(ctx))
+}
+
+func wrapValidationCommandError(ctx context.Context, err error) error {
+	if ctx != nil {
+		if cause := context.Cause(ctx); cause != nil && isFatalSiblingEvaluationError(cause) && !errors.Is(err, cause) {
+			err = errors.Join(err, cause)
+		}
+	}
+	return fmt.Errorf("%w: validation command: %w", ErrValidatorInfrastructure, err)
+}
+
 func (v *validatorCommands) executeWith(ctx context.Context, command string, validation bool, run func(context.Context) (gate.CommandResult, error)) (receipt gate.CommandResult, resultErr error) {
 	if validation {
 		slot := v.validationSlot()
@@ -81,7 +124,11 @@ func (v *validatorCommands) executeWith(ctx context.Context, command string, val
 		case slot <- struct{}{}:
 			defer func() { <-slot }()
 		case <-ctx.Done():
-			err := fmt.Errorf("%w: validation command: %w", ErrValidatorInfrastructure, ctx.Err())
+			err := ctx.Err()
+			if isBenignValidationCommandCancel(ctx, err) {
+				return gate.CommandResult{}, err
+			}
+			err = wrapValidationCommandError(ctx, err)
 			v.mu.Lock()
 			v.failure = err
 			v.mu.Unlock()
@@ -89,7 +136,7 @@ func (v *validatorCommands) executeWith(ctx context.Context, command string, val
 		}
 	}
 	defer func() {
-		if resultErr != nil {
+		if resultErr != nil && !isBenignValidationCommandCancel(ctx, resultErr) {
 			v.mu.Lock()
 			v.failure = resultErr
 			v.mu.Unlock()
@@ -97,7 +144,10 @@ func (v *validatorCommands) executeWith(ctx context.Context, command string, val
 	}()
 	result, err := run(ctx)
 	if err != nil {
-		return result, fmt.Errorf("%w: validation command: %w", ErrValidatorInfrastructure, err)
+		if isBenignValidationCommandCancel(ctx, err) {
+			return result, err
+		}
+		return result, wrapValidationCommandError(ctx, err)
 	}
 	if result.Command != command || result.HeadSHA != v.issue.PullRequestHeadSHA || result.TreeSHA == "" {
 		return result, fmt.Errorf("%w: validation command evidence differs from reviewed content", ErrValidatorInfrastructure)

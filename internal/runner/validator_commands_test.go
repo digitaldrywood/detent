@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -279,6 +280,234 @@ func TestValidatorCommandsReadSourceDoesNotBlockOnValidation(t *testing.T) {
 					t.Fatalf("second validation error = %v", err)
 				}
 			})
+		})
+	}
+}
+
+func TestValidatorCommandsCancelDoesNotLatchInfrastructureFailure(t *testing.T) {
+	t.Parallel()
+
+	base := strings.Repeat("a", 40)
+	head := strings.Repeat("b", 40)
+	tree := strings.Repeat("c", 40)
+
+	cleanupErr := errors.New("cleanup failed")
+
+	tests := []struct {
+		name           string
+		waitSlotCancel bool
+		cancelCause    error
+		runErr         error
+		wantErrIs      error
+		wantCause      error
+		wantFatal      bool
+		wantInfra      bool
+		wantLatch      bool
+	}{
+		{
+			name:      "direct context canceled does not latch infrastructure failure",
+			runErr:    context.Canceled,
+			wantErrIs: context.Canceled,
+		},
+		{
+			name:      "wrapped context canceled does not latch infrastructure failure",
+			runErr:    fmt.Errorf("run command: %w", context.Canceled),
+			wantErrIs: context.Canceled,
+		},
+		{
+			name:      "single-child joined context canceled does not latch infrastructure failure",
+			runErr:    errors.Join(context.Canceled),
+			wantErrIs: context.Canceled,
+		},
+		{
+			name:           "slot wait context canceled does not latch infrastructure failure",
+			waitSlotCancel: true,
+			wantErrIs:      context.Canceled,
+		},
+		{
+			name:      "mixed cancel and deadline exceeded latches infrastructure failure",
+			runErr:    errors.Join(context.Canceled, context.DeadlineExceeded),
+			wantErrIs: ErrValidatorInfrastructure,
+			wantCause: context.DeadlineExceeded,
+			wantInfra: true,
+			wantLatch: true,
+		},
+		{
+			name:      "mixed cancel and cleanup error latches infrastructure failure",
+			runErr:    errors.Join(context.Canceled, cleanupErr),
+			wantErrIs: ErrValidatorInfrastructure,
+			wantCause: cleanupErr,
+			wantInfra: true,
+			wantLatch: true,
+		},
+		{
+			name:        "fatal authority cancel cause on run preserves sentinel",
+			cancelCause: ErrExecutionAuthorityUnavailable,
+			runErr:      context.Canceled,
+			wantErrIs:   ErrValidatorInfrastructure,
+			wantCause:   ErrExecutionAuthorityUnavailable,
+			wantFatal:   true,
+			wantInfra:   true,
+			wantLatch:   true,
+		},
+		{
+			name:        "fatal reap cancel cause on run preserves sentinel",
+			cancelCause: ErrWorkerProcessReap,
+			runErr:      context.Canceled,
+			wantErrIs:   ErrValidatorInfrastructure,
+			wantCause:   ErrWorkerProcessReap,
+			wantFatal:   true,
+			wantInfra:   true,
+			wantLatch:   true,
+		},
+		{
+			name:        "fatal operator stop cancel cause on run preserves sentinel",
+			cancelCause: ErrOperatorStopped,
+			runErr:      context.Canceled,
+			wantErrIs:   ErrValidatorInfrastructure,
+			wantCause:   ErrOperatorStopped,
+			wantFatal:   true,
+			wantInfra:   true,
+			wantLatch:   true,
+		},
+		{
+			name:           "fatal authority cancel cause on slot wait preserves sentinel",
+			cancelCause:    ErrExecutionAuthorityUnavailable,
+			waitSlotCancel: true,
+			wantErrIs:      ErrValidatorInfrastructure,
+			wantCause:      ErrExecutionAuthorityUnavailable,
+			wantFatal:      true,
+			wantInfra:      true,
+			wantLatch:      true,
+		},
+		{
+			name:           "fatal reap cancel cause on slot wait preserves sentinel",
+			cancelCause:    ErrWorkerProcessReap,
+			waitSlotCancel: true,
+			wantErrIs:      ErrValidatorInfrastructure,
+			wantCause:      ErrWorkerProcessReap,
+			wantFatal:      true,
+			wantInfra:      true,
+			wantLatch:      true,
+		},
+		{
+			name:           "fatal operator stop cancel cause on slot wait preserves sentinel",
+			cancelCause:    ErrOperatorStopped,
+			waitSlotCancel: true,
+			wantErrIs:      ErrValidatorInfrastructure,
+			wantCause:      ErrOperatorStopped,
+			wantFatal:      true,
+			wantInfra:      true,
+			wantLatch:      true,
+		},
+		{
+			name:      "fatal error joined with cancel still latches infrastructure failure",
+			runErr:    errors.Join(ErrWorkerProcessReap, context.Canceled),
+			wantErrIs: ErrValidatorInfrastructure,
+			wantCause: ErrWorkerProcessReap,
+			wantFatal: true,
+			wantInfra: true,
+			wantLatch: true,
+		},
+		{
+			name:      "deadline exceeded still latches infrastructure failure",
+			runErr:    context.DeadlineExceeded,
+			wantErrIs: ErrValidatorInfrastructure,
+			wantCause: context.DeadlineExceeded,
+			wantInfra: true,
+			wantLatch: true,
+		},
+		{
+			name:      "non-canceled launch error still latches infrastructure failure",
+			runErr:    errors.New("exec: binary not found"),
+			wantErrIs: ErrValidatorInfrastructure,
+			wantInfra: true,
+			wantLatch: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			commands := &validatorCommands{
+				base:  base,
+				issue: workspace.Issue{PullRequestHeadSHA: head},
+			}
+
+			callCtx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			if tc.cancelCause != nil {
+				cancel(tc.cancelCause)
+			}
+
+			var err error
+			if tc.waitSlotCancel {
+				slot := commands.validationSlot()
+				slot <- struct{}{}
+				if tc.cancelCause == nil {
+					cancel(nil)
+				}
+				_, err = commands.executeWith(callCtx, "go test ./...", true, func(context.Context) (gate.CommandResult, error) {
+					t.Fatal("run should not execute after canceled slot wait")
+					return gate.CommandResult{}, nil
+				})
+				<-slot
+			} else {
+				_, err = commands.executeWith(callCtx, "go test ./...", true, func(context.Context) (gate.CommandResult, error) {
+					return gate.CommandResult{}, tc.runErr
+				})
+			}
+
+			if !errors.Is(err, tc.wantErrIs) {
+				t.Fatalf("executeWith() error = %v, want %v", err, tc.wantErrIs)
+			}
+			if tc.wantCause != nil && !errors.Is(err, tc.wantCause) {
+				t.Fatalf("executeWith() error = %v, want cause %v", err, tc.wantCause)
+			}
+			if gotFatal := isFatalSiblingEvaluationError(err); gotFatal != tc.wantFatal {
+				t.Fatalf("isFatalSiblingEvaluationError(err) = %t, want %t (err=%v)", gotFatal, tc.wantFatal, err)
+			}
+			if gotInfra := errors.Is(err, ErrValidatorInfrastructure); gotInfra != tc.wantInfra {
+				t.Fatalf("errors.Is(err, ErrValidatorInfrastructure) = %t, want %t (err=%v)", gotInfra, tc.wantInfra, err)
+			}
+
+			_, evidenceErr := commands.evidence()
+			if tc.wantLatch {
+				if !errors.Is(evidenceErr, ErrValidatorInfrastructure) {
+					t.Fatalf("evidence() error = %v, want ErrValidatorInfrastructure", evidenceErr)
+				}
+				if tc.wantCause != nil && !errors.Is(evidenceErr, tc.wantCause) {
+					t.Fatalf("evidence() error = %v, want cause %v", evidenceErr, tc.wantCause)
+				}
+				if gotFatal := isFatalSiblingEvaluationError(evidenceErr); gotFatal != tc.wantFatal {
+					t.Fatalf("isFatalSiblingEvaluationError(evidenceErr) = %t, want %t (err=%v)", gotFatal, tc.wantFatal, evidenceErr)
+				}
+				return
+			}
+			if evidenceErr != nil {
+				t.Fatalf("evidence() error = %v, want nil after benign cancel", evidenceErr)
+			}
+
+			receipt, err := commands.executeWith(t.Context(), "go test ./internal/runner", true, func(context.Context) (gate.CommandResult, error) {
+				return gate.CommandResult{
+					ReceiptID: "rcpt_after_cancel",
+					Command:   "go test ./internal/runner",
+					HeadSHA:   head,
+					TreeSHA:   tree,
+					ExitCode:  0,
+				}, nil
+			})
+			if err != nil {
+				t.Fatalf("subsequent executeWith() error = %v", err)
+			}
+			var result gate.ValidatorResult
+			if err := commands.apply(&result); err != nil {
+				t.Fatalf("apply() error = %v, want nil", err)
+			}
+			if len(result.Commands) != 1 || result.Commands[0].ReceiptID != receipt.ReceiptID {
+				t.Fatalf("apply() commands = %+v, want [%s]", result.Commands, receipt.ReceiptID)
+			}
 		})
 	}
 }
