@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/firebase/genkit/go/ai"
 
@@ -102,6 +104,7 @@ func TestBackendToolRoundTrip(t *testing.T) {
 	for _, test := range []struct {
 		name        string
 		tool        runner.AgentTool
+		maxTurns    int
 		inputs      []any
 		toolError   string
 		handlerErr  error
@@ -112,10 +115,11 @@ func TestBackendToolRoundTrip(t *testing.T) {
 		resultCall  int
 	}{
 		{name: "valid call", tool: attention, inputs: []any{map[string]any{"scope": "project"}}, wantCalls: 2, wantHandled: 1},
+		{name: "unset max turns crosses former 8 and SDK 50 turn limits", tool: attention, inputs: slices.Repeat([]any{map[string]any{"scope": "project"}}, 55), wantCalls: 56, wantHandled: 55},
 		{name: "schema invalid then valid", tool: split, inputs: []any{invalid, valid}, wantCalls: 3, wantHandled: 1, wantResults: []string{"children.4: state is required", "children.5: state is required"}, resultCall: 2},
-		{name: "schema invalid exhausts limit", tool: split, inputs: []any{map[string]any{"children": []any{map[string]any{"state": "Todo"}}}, invalid}, wantCalls: 9, wantError: "children.5: state is required", wantResults: []string{"children.4: state is required", "children.5: state is required"}, resultCall: 3},
+		{name: "schema invalid exhausts explicit limit", tool: split, maxTurns: 8, inputs: []any{map[string]any{"children": []any{map[string]any{"state": "Todo"}}}, invalid}, wantCalls: 9, wantError: "children.5: state is required", wantResults: []string{"children.4: state is required", "children.5: state is required"}, resultCall: 3},
 		{name: "handler validation then valid", tool: split, inputs: []any{valid, valid}, toolError: "Each child requires a bounded title, description and target state", wantCalls: 3, wantHandled: 2},
-		{name: "handler validation exhausts limit", tool: split, inputs: []any{valid}, toolError: "Each child requires a bounded title, description and target state", wantCalls: 9, wantHandled: 8, wantError: "Each child requires a bounded title, description and target state"},
+		{name: "handler validation exhausts explicit limit", tool: split, maxTurns: 8, inputs: []any{valid}, toolError: "Each child requires a bounded title, description and target state", wantCalls: 9, wantHandled: 8, wantError: "Each child requires a bounded title, description and target state"},
 		{name: "backend error ends turn", tool: attention, inputs: []any{map[string]any{"scope": "project"}}, handlerErr: errors.New("database unavailable"), wantCalls: 1, wantHandled: 1, wantError: "database unavailable"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -159,7 +163,7 @@ func TestBackendToolRoundTrip(t *testing.T) {
 			})
 			var usage runner.AgentTokenCounts
 			var text strings.Builder
-			_, err := backend.RunTurnWithTools(t.Context(), runner.AgentTurnRequest{Prompt: "What needs attention?"}, []runner.AgentTool{test.tool},
+			_, err := backend.RunTurnWithTools(t.Context(), runner.AgentTurnRequest{Prompt: "What needs attention?", MaxTurns: test.maxTurns}, []runner.AgentTool{test.tool},
 				func(_ context.Context, call runner.AgentToolCall) (runner.AgentToolResult, error) {
 					handled++
 					if call.Name != test.tool.Name {
@@ -207,5 +211,31 @@ func TestNewOpenAIRequiresKey(t *testing.T) {
 	}
 	if _, err := NewProvider("unknown", "test-key"); err == nil {
 		t.Fatal("unknown provider accepted")
+	}
+}
+
+func TestRunTurnWithToolsHonorsRequestDurationBound(t *testing.T) {
+	var seenDeadline time.Time
+	var hasDeadline bool
+	backend := newBackend(func(ctx context.Context, _ *ai.ModelRequest, stream ai.ModelStreamCallback) (*ai.ModelResponse, error) {
+		seenDeadline, hasDeadline = ctx.Deadline()
+		if err := stream(ctx, &ai.ModelResponseChunk{Role: ai.RoleModel, Content: []*ai.Part{ai.NewTextPart("ok")}}); err != nil {
+			return nil, err
+		}
+		return &ai.ModelResponse{Message: ai.NewModelTextMessage("ok"), FinishReason: ai.FinishReasonStop}, nil
+	})
+	if _, err := backend.RunTurnWithTools(t.Context(), runner.AgentTurnRequest{
+		Prompt:      "ping",
+		MaxDuration: 15 * time.Minute,
+		TurnTimeout: 10 * time.Minute,
+	}, nil, nil, nil); err != nil {
+		t.Fatalf("RunTurnWithTools() error = %v", err)
+	}
+	if !hasDeadline {
+		t.Fatal("expected deadline derived from request TurnTimeout/MaxDuration")
+	}
+	remaining := time.Until(seenDeadline)
+	if remaining <= 9*time.Minute || remaining > 10*time.Minute+time.Second {
+		t.Fatalf("deadline remaining = %v, want ~10m", remaining)
 	}
 }

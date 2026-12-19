@@ -1493,7 +1493,7 @@ func Default() Config {
 		Agent: Agent{
 			MaxConcurrentAgents:         10,
 			RateWindowPacing:            DefaultRateWindowPacing(),
-			MaxTurns:                    20,
+			MaxTurns:                    0,
 			MaxSessionDurationMS:        DefaultMaxSessionDurationMS,
 			MergeWorkerStartupTimeoutMS: DefaultMergeWorkerStartupTimeoutMS,
 			MergeWorkerMaxDurationMS:    DefaultMergeWorkerMaxDurationMS,
@@ -2164,7 +2164,9 @@ func normalizeDeliverableKind(kind string) string {
 func (a *Agent) validate(prefix string, problems *[]string) {
 	validatePositive(prefix+".max_concurrent_agents", a.MaxConcurrentAgents, problems)
 	*problems = append(*problems, a.RateWindowPacing.Validate(prefix+".rate_window_pacing")...)
-	validatePositive(prefix+".max_turns", a.MaxTurns, problems)
+	if a.MaxTurns < 0 {
+		*problems = append(*problems, prefix+".max_turns must be greater than or equal to 0")
+	}
 	if a.MaxTurnDurationMS < 0 {
 		*problems = append(*problems, prefix+".max_turn_duration_ms must be greater than or equal to 0")
 	}

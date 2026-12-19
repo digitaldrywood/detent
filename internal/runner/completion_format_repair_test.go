@@ -88,6 +88,13 @@ func TestRunnerRunRepairsMalformedHumanActionInSameSession(t *testing.T) {
 			wantTurns:      1,
 			wantValidBlock: false,
 		},
+		{
+			name:           "more than two malformed responses repaired in same session",
+			firstMessage:   "Need a decision before proceeding.\n\n```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: \"Which storage backend should we use?\"\n```",
+			wantTurns:      4,
+			wantPromptHas:  "blocked completion with human_action requires a decision_request",
+			wantValidBlock: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -101,7 +108,7 @@ func TestRunnerRunRepairsMalformedHumanActionInSameSession(t *testing.T) {
 				threadID:  "code-thread-1",
 				verifyErr: tt.verifyErr,
 				responses: func(turn int, _ AgentTurnRequest) string {
-					if turn == 1 {
+					if !tt.wantValidBlock || turn < tt.wantTurns {
 						return tt.firstMessage
 					}
 					return validBlocked

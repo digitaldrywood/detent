@@ -4208,13 +4208,8 @@ func (s *runnerRun) retryAfterResumeFailure(ctx context.Context, sessionCtx cont
 	execution.err = s.r.classifyCapacityError(s.backend, s.selection, s.backendConfig, execution.result.RuntimeIdentity, execution.err, execution.result.RateLimits, s.runStartedAt)
 }
 
-const (
-	maxCompletionFormatRepairs = 2
-	maxValidatorFormatRepairs  = 2
-)
-
 func (s *runnerRun) handleCompletionFormatRepair(ctx context.Context, sessionCtx context.Context, execution *agentTurnExecution) bool {
-	if execution.err != nil || execution.cleanupErr != nil || s.formatRepairs >= maxCompletionFormatRepairs {
+	if execution.err != nil || execution.cleanupErr != nil {
 		return false
 	}
 	if execution.result.FinalState != "" && execution.result.FinalState != FinalStateCompleted && execution.result.FinalState != FinalStateNeedsHumanAttention {
@@ -5750,7 +5745,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		if parseErr == nil && formatDiag.promptDetail == "" {
 			break
 		}
-		if repairAttempt >= maxValidatorFormatRepairs || turnCtx.Err() != nil {
+		if turnCtx.Err() != nil {
 			break
 		}
 		resume := AgentResume{ThreadID: turnResult.ThreadID, SessionID: turnResult.SessionID}

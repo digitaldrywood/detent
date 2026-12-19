@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -79,6 +80,15 @@ func (b *Backend) RunTurnWithTools(ctx context.Context, request runner.AgentTurn
 	if len(tools) > 0 && handle == nil {
 		return runner.AgentTurnResult{}, errors.New("coordinator tools require a handler")
 	}
+	limit := request.MaxDuration
+	if request.TurnTimeout > 0 && (limit <= 0 || request.TurnTimeout < limit) {
+		limit = request.TurnTimeout
+	}
+	if limit > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, limit)
+		defer cancel()
+	}
 	registered := make([]ai.ToolRef, 0, len(tools))
 	for _, tool := range tools {
 		var schema map[string]any
@@ -119,9 +129,13 @@ func (b *Backend) RunTurnWithTools(ctx context.Context, request runner.AgentTurn
 			TotalTokens: usage.TotalTokens, Last: last, ThreadTotal: &usage,
 		}})
 	}))
+	maxTurns := math.MaxInt
+	if request.MaxTurns > 0 {
+		maxTurns = request.MaxTurns
+	}
 	options := []ai.GenerateOption{
 		ai.WithModel(b.model), ai.WithSystem(request.ToolInstructions), ai.WithPrompt(request.Prompt),
-		ai.WithMaxTurns(8), ai.WithTools(registered...),
+		ai.WithMaxTurns(maxTurns), ai.WithTools(registered...),
 		ai.WithUse(ai.MiddlewareFunc(func(context.Context) (*ai.Hooks, error) {
 			return &ai.Hooks{WrapTool: func(ctx context.Context, params *ai.ToolParams, next ai.ToolNext) (*ai.MultipartToolResponse, error) {
 				response, err := next(ctx, params)
