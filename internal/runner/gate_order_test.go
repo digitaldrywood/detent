@@ -2023,3 +2023,260 @@ func TestValidateNativeChangeDefersSecurityAuditPublicationUntilErrorFree(t *tes
 		})
 	}
 }
+
+type toolAwarePostImplBackend struct {
+	mu              sync.Mutex
+	turns           int
+	onTurnWithTools func(ctx context.Context, req AgentTurnRequest, turn int, handle AgentToolHandler, emit func(AgentUpdate) error) error
+}
+
+func (b *toolAwarePostImplBackend) RunTurn(ctx context.Context, req AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
+	return b.RunTurnWithTools(ctx, req, nil, nil, onUpdate)
+}
+
+func (b *toolAwarePostImplBackend) RunTurnWithTools(ctx context.Context, req AgentTurnRequest, _ []AgentTool, handle AgentToolHandler, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
+	b.mu.Lock()
+	b.turns++
+	turn := b.turns
+	b.mu.Unlock()
+	emit := func(u AgentUpdate) error {
+		if onUpdate == nil {
+			return nil
+		}
+		return onUpdate(u)
+	}
+	if err := b.onTurnWithTools(ctx, req, turn, handle, emit); err != nil {
+		return AgentTurnResult{}, err
+	}
+	return AgentTurnResult{
+		ThreadID:  "thread-tool-cancel",
+		SessionID: "session-tool-cancel",
+		TurnID:    "turn-tool-cancel",
+	}, nil
+}
+
+type blockingReviewCommandWorkspace struct {
+	postImplActivityWorkspace
+	onReviewCommand func(ctx context.Context, issue workspace.Issue, command string) (gate.CommandResult, error)
+}
+
+func (w *blockingReviewCommandWorkspace) RunReviewCommand(ctx context.Context, _ workspace.Info, issue workspace.Issue, command string) (gate.CommandResult, error) {
+	return w.onReviewCommand(ctx, issue, command)
+}
+
+func TestValidateNativeChangeValidatorCommandCancel(t *testing.T) {
+	t.Parallel()
+
+	headSHA := strings.Repeat("b", 40)
+	treeSHA := strings.Repeat("c", 40)
+	t0 := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name               string
+		reviewVerdict      string
+		swallowToolCancel  bool
+		perCallToolCancel  bool
+		cancelOuterParent  bool
+		wantErrIs          error
+		wantReviewRecorded bool
+		wantValidatorPass  bool
+		wantReviewVerdict  string
+	}{
+		{
+			name:               "sibling review rework cancels mid-validation command",
+			reviewVerdict:      gate.ValidatorVerdictRework,
+			wantReviewRecorded: true,
+			wantReviewVerdict:  gate.ValidatorVerdictRework,
+		},
+		{
+			name:               "sibling review rework cancels mid-validation command with clean backend return",
+			reviewVerdict:      gate.ValidatorVerdictRework,
+			swallowToolCancel:  true,
+			wantReviewRecorded: true,
+			wantReviewVerdict:  gate.ValidatorVerdictRework,
+		},
+		{
+			name:               "per-tool-call cancel does not poison completed acceptance validator",
+			reviewVerdict:      gate.ValidatorVerdictPass,
+			perCallToolCancel:  true,
+			wantReviewRecorded: true,
+			wantValidatorPass:  true,
+			wantReviewVerdict:  gate.ValidatorVerdictPass,
+		},
+		{
+			name:              "outer parent cancel mid-validation command returns canceled",
+			reviewVerdict:     gate.ValidatorVerdictPass,
+			cancelOuterParent: true,
+			wantErrIs:         context.Canceled,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cmdStarted := make(chan struct{})
+			var cmdStartedOnce sync.Once
+
+			var events []string
+			exec := &concurrentReviewTestExecution{
+				projectGateRetryExecution: &projectGateRetryExecution{
+					gateOrderExecution: &gateOrderExecution{
+						postImplActivityExecution: &postImplActivityExecution{headSHA: headSHA},
+						events:                    &events,
+					},
+				},
+				versionID: "ver_cmd_cancel",
+				headSHA:   headSHA,
+			}
+			ws := &blockingReviewCommandWorkspace{
+				postImplActivityWorkspace: postImplActivityWorkspace{
+					completedExecutionWorkspace: completedExecutionWorkspace{
+						retainedExecutionWorkspace: retainedExecutionWorkspace{
+							fakeWorkspaceBackend: &fakeWorkspaceBackend{
+								info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+								recoveryStates: []workspace.RecoveryState{
+									{HeadSHA: headSHA, WorkspaceFingerprint: "finalized-cmd-cancel"},
+								},
+							},
+						},
+					},
+				},
+				onReviewCommand: func(ctx context.Context, issue workspace.Issue, command string) (gate.CommandResult, error) {
+					if command == "go test ./canceled" {
+						cmdStartedOnce.Do(func() { close(cmdStarted) })
+						<-ctx.Done()
+						return gate.CommandResult{}, ctx.Err()
+					}
+					return gate.CommandResult{
+						ReceiptID: "rcpt_pass",
+						Command:   command,
+						HeadSHA:   issue.PullRequestHeadSHA,
+						TreeSHA:   treeSHA,
+						ExitCode:  0,
+						Output:    "ok",
+					}, nil
+				},
+			}
+
+			runCtx, cancelRun := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancelRun()
+
+			backend := &toolAwarePostImplBackend{
+				onTurnWithTools: func(turnCtx context.Context, req AgentTurnRequest, turn int, handle AgentToolHandler, emit func(AgentUpdate) error) error {
+					if err := emit(AgentUpdate{Type: AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 7500 + turn, GroupID: 7500 + turn, StartedAt: t0}}); err != nil {
+						return err
+					}
+					switch {
+					case strings.Contains(req.Prompt, "independent Detent implementation reviewer"):
+						if tc.cancelOuterParent {
+							<-cmdStarted
+							cancelRun()
+							<-turnCtx.Done()
+							return turnCtx.Err()
+						}
+						if !tc.perCallToolCancel {
+							select {
+							case <-cmdStarted:
+							case <-turnCtx.Done():
+								return turnCtx.Err()
+							}
+						}
+						delta := `{"verdict":"pass","score":1.0,"summary":"Review passed","findings":[],"criteria_evidence":[]}`
+						if tc.reviewVerdict == gate.ValidatorVerdictRework {
+							delta = `{"verdict":"rework","score":0.3,"summary":"Review defect","findings":[{"severity":"p1","body":"Review finding"}],"criteria_evidence":[]}`
+						}
+						if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: delta}); err != nil {
+							return err
+						}
+						return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, Status: "completed"})
+
+					case strings.Contains(req.Prompt, "Detent validator-agent"):
+						if handle == nil {
+							return errors.New("missing validator tool handler")
+						}
+						if tc.perCallToolCancel {
+							toolCtx, cancelTool := context.WithCancel(turnCtx)
+							cancelTool()
+							_, toolErr := handle(toolCtx, AgentToolCall{
+								Name:      "detent_run_validation",
+								Arguments: []byte(`{"command":"go test ./canceled"}`),
+							})
+							if !errors.Is(toolErr, context.Canceled) {
+								return fmt.Errorf("per-call canceled tool err = %v, want context.Canceled", toolErr)
+							}
+							if _, err := handle(turnCtx, AgentToolCall{
+								Name:      "detent_run_validation",
+								Arguments: []byte(`{"command":"go test ./ok"}`),
+							}); err != nil {
+								return err
+							}
+							if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: `{"verdict":"pass","score":1.0,"summary":"Validation passed","findings":[],"criteria_evidence":[]}`}); err != nil {
+								return err
+							}
+							return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, Status: "completed"})
+						}
+						_, toolErr := handle(turnCtx, AgentToolCall{
+							Name:      "detent_run_validation",
+							Arguments: []byte(`{"command":"go test ./canceled"}`),
+						})
+						if tc.swallowToolCancel {
+							return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, Status: "completed"})
+						}
+						return toolErr
+					}
+					return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, Status: "completed"})
+				},
+			}
+
+			r, err := NewRunner(Dependencies{
+				ProcessSource:     emptyProcessSource,
+				Now:               func() time.Time { return t0 },
+				SecurityAuditRoot: t.TempDir(),
+				Store:             &fakeSessionStore{sessionID: 1},
+				Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{
+					Kind:            gate.KindCommand,
+					Run:             "make pr-gate",
+					AutomatedReview: gate.AutomatedReviewRequired,
+					Validator:       gate.ValidatorConfig{Enabled: true},
+				}}},
+				Workspace:    ws,
+				AgentBackend: backend,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_, err = r.validateNativeChangeWithFindings(runCtx, RunRequest{
+				Execution: exec,
+				Issue:     connector.Issue{ID: "native", Identifier: "native#1"},
+				Mode:      RunModeImplement,
+				retainedReview: &retainedReviewWorkspace{
+					backend: ws,
+					info:    ws.info,
+					issue:   workspace.Issue{BaseRef: strings.Repeat("a", 40)},
+				},
+			})
+
+			if tc.wantErrIs != nil {
+				if !errors.Is(err, tc.wantErrIs) {
+					t.Fatalf("validateNativeChangeWithFindings() error = %v, want %v", err, tc.wantErrIs)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("validateNativeChangeWithFindings() error = %v, want nil", err)
+			}
+			if tc.wantReviewRecorded && (exec.reviewResult == nil || exec.reviewResult.Verdict != tc.wantReviewVerdict) {
+				t.Fatalf("review result = %+v, want verdict %q", exec.reviewResult, tc.wantReviewVerdict)
+			}
+			if tc.wantValidatorPass {
+				if !exec.validatorRecorded || exec.validatorResult == nil || exec.validatorResult.Verdict != gate.ValidatorVerdictPass {
+					t.Fatalf("validator result = %+v (recorded=%t), want pass", exec.validatorResult, exec.validatorRecorded)
+				}
+			} else if exec.validatorRecorded {
+				t.Fatalf("validator unexpectedly recorded result: %+v", exec.validatorResult)
+			}
+		})
+	}
+}

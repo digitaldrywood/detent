@@ -205,7 +205,7 @@ func (c *NativeClient) ReviewChange(ctx context.Context, item tracker.NativeWork
 
 func (c *NativeClient) PublishValidator(ctx context.Context, item tracker.NativeWorkItemID, id, version string, request tracker.ReviewChange) error {
 	path, err := ChangePath(item, id, version)
-	if err != nil || id == "" || version == "" || request.Validator == nil {
+	if err != nil || id == "" || version == "" || (request.Validator == nil) == (request.ImplementationReview == nil) || request.SecurityAudit != nil {
 		return errors.New("validator publication requires a change, version and result")
 	}
 	request.Mutation = c.FencedMutation(ctx, item, request.Mutation)

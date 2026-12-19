@@ -246,11 +246,11 @@ func GitDiffFrom(ctx context.Context, workspacePath string, baseRef string, maxB
 }
 
 func GitFileDiffs(ctx context.Context, workspacePath string, baseRef string, maxBytes int) (FileDiffs, error) {
-	return gitdiff.FileDiffsFrom(ctx, workspacePath, baseRef, maxBytes)
+	return gitdiff.FileDiffsFromWithBlobRecovery(ctx, workspacePath, baseRef, maxBytes, blobRecoveryFor(workspacePath))
 }
 
 func GitCommitFileDiffs(ctx context.Context, workspacePath, baseRef, head string, maxBytes int) (FileDiffs, error) {
-	return gitdiff.CommitFileDiffs(ctx, workspacePath, baseRef, head, maxBytes)
+	return gitdiff.CommitFileDiffsWithBlobRecovery(ctx, workspacePath, baseRef, head, maxBytes, blobRecoveryFor(workspacePath))
 }
 
 func AttemptBase(ctx context.Context, workspacePath string) string {

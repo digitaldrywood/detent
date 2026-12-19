@@ -43,7 +43,7 @@ func (s *HTTP) ReviewChange(c echo.Context) error {
 	if err != nil {
 		return s.deps.NativeAPIError(c, err)
 	}
-	if payload.OrganizationID != scope.Organization || payload.ProjectID != scope.Project || string(payload.WorkItemID) != item || payload.ChangeID != change || payload.VersionID != version || payload.Review.Mutation != request.Mutation || payload.Review.Validator == nil || payload.Review.ImplementationReview != nil || payload.Review.SecurityAudit != nil {
+	if !validValidatorArchiveReview(scope, item, change, version, request.Mutation, payload) {
 		return s.deps.NativeAPIError(c, hubapi.NativePublicInvalid("Validator archive differs from the submitted review"))
 	}
 	raw, err := s.deps.ReviewChangeRecordCommand(ctx, scope, item, change, version, c.Request().Method+" "+c.Request().URL.EscapedPath(), payload.Review)
@@ -105,6 +105,13 @@ func (s *HTTP) readValidatorArchive(ctx context.Context, scope hubscope.NativeSc
 		return payload, hubapi.NativePublicInvalid("Invalid validator archive payload")
 	}
 	return payload, nil
+}
+
+func validValidatorArchiveReview(scope hubscope.NativeScope, item, change, version string, mutation tracker.Mutation, payload changerequest.ValidatorArchive) bool {
+	if payload.OrganizationID != scope.Organization || payload.ProjectID != scope.Project || string(payload.WorkItemID) != item || payload.ChangeID != change || payload.VersionID != version || payload.Review.Mutation != mutation {
+		return false
+	}
+	return (payload.Review.Validator == nil) != (payload.Review.ImplementationReview == nil) && payload.Review.SecurityAudit == nil
 }
 
 func validValidatorArchiveJSON(raw []byte) bool {

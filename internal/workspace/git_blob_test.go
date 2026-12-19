@@ -281,3 +281,53 @@ func TestRestoreGitBlobsBatchesMissingObjects(t *testing.T) {
 		t.Fatalf("restoreGitBlobs(commit) error = %v, want non-blob rejection", err)
 	}
 }
+
+func TestGitFileDiffsRecoverMissingPromisorBlobs(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		mode string
+	}{
+		{name: "commit diff", mode: "commit"},
+		{name: "worktree diff", mode: "worktree"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			repo := initSourceRepo(t)
+			remote := initBareRemote(t)
+			runGit(t, repo, "remote", "add", "origin", remote)
+
+			writeFileDiffFile(t, repo, "routes.go", "package routes\n\nconst Version = 1\n")
+			runGit(t, repo, "add", "routes.go")
+			runGit(t, repo, "commit", "-m", "base routes")
+			base := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+			baseBlobOID := strings.TrimSpace(runGit(t, repo, "rev-parse", base+":routes.go"))
+			runGit(t, repo, "push", "origin", "HEAD:refs/heads/develop")
+
+			writeFileDiffFile(t, repo, "routes.go", "package routes\n\nconst Version = 200\n")
+			var head string
+			if tt.mode == "commit" {
+				runGit(t, repo, "add", "routes.go")
+				runGit(t, repo, "commit", "-m", "update routes")
+				head = strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+			}
+
+			removeFixtureBlob(t, repo, baseBlobOID)
+
+			var diffs FileDiffs
+			var err error
+			if tt.mode == "commit" {
+				diffs, err = GitCommitFileDiffs(t.Context(), repo, base, head, 1<<20)
+			} else {
+				diffs, err = GitFileDiffs(t.Context(), repo, base, 1<<20)
+			}
+			if err != nil {
+				t.Fatalf("%s error = %v", tt.name, err)
+			}
+			if len(diffs.Files) != 1 || diffs.Files[0].Path != "routes.go" || diffs.Files[0].Additions != 1 || diffs.Files[0].Deletions != 1 {
+				t.Fatalf("%s Files = %+v, want single modified routes.go (+1/-1)", tt.name, diffs.Files)
+			}
+		})
+	}
+}

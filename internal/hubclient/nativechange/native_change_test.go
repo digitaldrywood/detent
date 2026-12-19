@@ -358,7 +358,7 @@ func newNativeChangeHubConfigured(t *testing.T, review string, states []tracker.
 		Machine:           Machine{ID: testsupport.NativeChangeMachineID, Hostname: "host", Capacity: 1, Version: "test"},
 		HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second,
 		LeaseHold: h.leaseHold,
-		Now:       time.Now,
+		Now:       config.Clock,
 	})
 	if err != nil {
 		t.Fatal(err)

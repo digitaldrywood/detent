@@ -39,6 +39,10 @@ const (
 )
 
 func FileDiffsFrom(ctx context.Context, workspacePath string, baseRef string, maxBytes int) (FileDiffs, error) {
+	return FileDiffsFromWithBlobRecovery(ctx, workspacePath, baseRef, maxBytes, nil)
+}
+
+func FileDiffsFromWithBlobRecovery(ctx context.Context, workspacePath string, baseRef string, maxBytes int, restoreBlobs func(context.Context, []string) error) (FileDiffs, error) {
 	if strings.TrimSpace(workspacePath) == "" {
 		return FileDiffs{}, errors.New("workspace path is required")
 	}
@@ -79,7 +83,7 @@ func FileDiffsFrom(ctx context.Context, workspacePath string, baseRef string, ma
 			return fmt.Errorf("git add intent to add: %w", err)
 		}
 		var err error
-		diffs, err = gitFileDiffs(inspectionCtx, workspacePath, env, result, maxBytes, diffTarget)
+		diffs, err = gitFileDiffs(inspectionCtx, ctx, workspacePath, env, result, maxBytes, restoreBlobs, diffTarget)
 		return err
 	}); err != nil {
 		return FileDiffs{}, err
@@ -88,6 +92,10 @@ func FileDiffsFrom(ctx context.Context, workspacePath string, baseRef string, ma
 }
 
 func CommitFileDiffs(ctx context.Context, workspacePath, baseRef, head string, maxBytes int) (FileDiffs, error) {
+	return CommitFileDiffsWithBlobRecovery(ctx, workspacePath, baseRef, head, maxBytes, nil)
+}
+
+func CommitFileDiffsWithBlobRecovery(ctx context.Context, workspacePath, baseRef, head string, maxBytes int, restoreBlobs func(context.Context, []string) error) (FileDiffs, error) {
 	if strings.TrimSpace(workspacePath) == "" {
 		return FileDiffs{}, errors.New("workspace path is required")
 	}
@@ -111,7 +119,7 @@ func CommitFileDiffs(ctx context.Context, workspacePath, baseRef, head string, m
 	var diffs FileDiffs
 	if err := gitexec.WithDiffInspection(ctx, workspacePath, "", head, func(inspectionCtx context.Context) error {
 		var err error
-		diffs, err = gitFileDiffs(inspectionCtx, workspacePath, nil, FileDiffs{BaseSHA: base, HeadSHA: head}, maxBytes, base, head)
+		diffs, err = gitFileDiffs(inspectionCtx, ctx, workspacePath, nil, FileDiffs{BaseSHA: base, HeadSHA: head}, maxBytes, restoreBlobs, base, head)
 		return err
 	}); err != nil {
 		return FileDiffs{}, err
@@ -119,14 +127,23 @@ func CommitFileDiffs(ctx context.Context, workspacePath, baseRef, head string, m
 	return diffs, nil
 }
 
-func gitFileDiffs(ctx context.Context, workspacePath string, env []string, result FileDiffs, maxBytes int, revisions ...string) (FileDiffs, error) {
+func gitFileDiffs(ctx, recoverCtx context.Context, workspacePath string, env []string, result FileDiffs, maxBytes int, restoreBlobs func(context.Context, []string) error, revisions ...string) (FileDiffs, error) {
 	diffArgs := func(flags ...string) []string {
 		args := append([]string{"diff", "--no-ext-diff", "--find-renames"}, flags...)
 		return DiagnosticArgs(append(args, revisions...)...)
 	}
 	numstat, err := gitexec.WithEnvStdout(ctx, workspacePath, env, diffArgs("--numstat", "-z")...)
 	if err != nil {
-		return FileDiffs{}, fmt.Errorf("git diff numstat: %w", err)
+		recovered, recoverErr := recoverMissingDiffBlobs(ctx, recoverCtx, workspacePath, env, err, restoreBlobs, revisions...)
+		if recoverErr != nil {
+			return FileDiffs{}, fmt.Errorf("git diff numstat: %w", recoverErr)
+		}
+		if recovered {
+			numstat, err = gitexec.WithEnvStdout(ctx, workspacePath, env, diffArgs("--numstat", "-z")...)
+		}
+		if err != nil {
+			return FileDiffs{}, fmt.Errorf("git diff numstat: %w", err)
+		}
 	}
 	files, err := parseGitNumstat(numstat)
 	if err != nil {
@@ -152,6 +169,93 @@ func gitFileDiffs(ctx context.Context, workspacePath string, env []string, resul
 	}
 	attachGitPatches(result.Files, splitGitPatch(patch))
 	return result, nil
+}
+
+func recoverMissingDiffBlobs(ctx, recoverCtx context.Context, workspacePath string, env []string, diffErr error, restoreBlobs func(context.Context, []string) error, revisions ...string) (bool, error) {
+	if restoreBlobs == nil || recoverCtx.Err() != nil {
+		return false, nil
+	}
+	var failure *gitexec.CommandError
+	if !errors.As(diffErr, &failure) || failure.ExitCode != 128 {
+		return false, nil
+	}
+	var rawArgs []string
+	switch len(revisions) {
+	case 1:
+		rawArgs = DiagnosticArgs("diff-index", "--raw", "--no-abbrev", "--no-renames", "-z", revisions[0])
+	case 2:
+		rawArgs = DiagnosticArgs("diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", "-z", revisions[0], revisions[1])
+	default:
+		return false, nil
+	}
+	raw, err := gitexec.WithEnvStdout(ctx, workspacePath, env, rawArgs...)
+	if err != nil {
+		return false, nil
+	}
+	oids := parseRawDiffBlobOIDs(raw)
+	if len(oids) == 0 {
+		return false, nil
+	}
+	output, err := gitexec.WithInput(ctx, workspacePath, nil, false,
+		strings.Join(oids, "\n")+"\n", "cat-file", "--batch-check=%(objectname) %(objecttype)")
+	if err != nil {
+		return false, nil
+	}
+	lines := strings.Split(strings.TrimSuffix(output, "\n"), "\n")
+	if len(lines) != len(oids) {
+		return false, nil
+	}
+	var missing []string
+	for i, oid := range oids {
+		if lines[i] == oid+" missing" {
+			missing = append(missing, oid)
+		}
+	}
+	if len(missing) == 0 {
+		return false, nil
+	}
+	if err := restoreBlobs(recoverCtx, missing); err != nil {
+		return false, fmt.Errorf("recover missing diff blobs: %w", err)
+	}
+	return true, nil
+}
+
+func parseRawDiffBlobOIDs(raw string) []string {
+	var oids []string
+	seen := make(map[string]struct{})
+	add := func(mode, oid string) {
+		if !isBlobMode(mode) || !isNonZeroOID(oid) {
+			return
+		}
+		if _, exists := seen[oid]; exists {
+			return
+		}
+		seen[oid] = struct{}{}
+		oids = append(oids, oid)
+	}
+	for raw != "" {
+		header, rest, hasHeader := strings.Cut(raw, "\x00")
+		_, remaining, hasPath := strings.Cut(rest, "\x00")
+		if !hasHeader || !hasPath {
+			break
+		}
+		raw = remaining
+		fields := strings.Fields(header)
+		if len(fields) != 5 || !strings.HasPrefix(fields[0], ":") {
+			continue
+		}
+		add(strings.TrimPrefix(fields[0], ":"), fields[2])
+		add(fields[1], fields[3])
+	}
+	return oids
+}
+
+func isBlobMode(mode string) bool {
+	return mode == "100644" || mode == "100755" || mode == "120000"
+}
+
+func isNonZeroOID(oid string) bool {
+	return gitexec.ValidHead(oid) && strings.Trim(oid, "0") != ""
 }
 
 func gitResolve(ctx context.Context, workspacePath, revision string) string {

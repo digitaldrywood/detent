@@ -8,11 +8,13 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
@@ -24,7 +26,29 @@ import (
 
 func TestNativeExecutionRetainedRecoveryEvidence(t *testing.T) {
 	t.Parallel()
-	h := newNativeChangeHub(t, true)
+	var clockMu sync.Mutex
+	clockTime := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return clockTime
+	}
+	advanceClock := func(d time.Duration) time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		clockTime = clockTime.Add(d)
+		return clockTime
+	}
+	h := newNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{
+		{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}},
+		{Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}},
+		{Name: "In Review", Transitions: []string{"In Progress", "Done"}},
+		{Name: "Done", Terminal: true, Transitions: []string{"Todo"}},
+	}, true, false, hubserver.Config{
+		InitialAdminToken: []byte(nativeChangeAdminToken),
+		Conversation:      &hubserver.ConversationConfig{Enabled: true},
+		Clock:             clock,
+	})
 	cfg := config.Default()
 	cfg.Tracker.Kind = config.TrackerHubNative
 	descriptor, err := config.ResolvePolicy(config.Workflow{Config: cfg, Prompt: strings.Repeat("p", 320<<10)})
@@ -54,7 +78,7 @@ func TestNativeExecutionRetainedRecoveryEvidence(t *testing.T) {
 	}
 	heartbeat := func(t *testing.T) (time.Time, time.Time) {
 		t.Helper()
-		claim, err := h.scheduler.RenewClaimHeartbeat(t.Context(), issue.ID, time.Now())
+		claim, err := h.scheduler.RenewClaimHeartbeat(t.Context(), issue.ID, advanceClock(10*time.Millisecond))
 		if err != nil {
 			t.Fatalf("renew retained-read execution: %v", err)
 		}
@@ -96,7 +120,7 @@ func TestNativeExecutionRetainedRecoveryEvidence(t *testing.T) {
 			{ID: fmt.Sprintf("review_human_%d", i), VersionID: current.ID, Decision: "changes_requested", Body: strings.Repeat("human feedback <\n", 65536), Actor: tracker.Actor{Kind: "human", PrincipalID: "reviewer"}, CreatedAt: current.CreatedAt},
 			{ID: fmt.Sprintf("review_commands_%d", i), VersionID: old.ID, Decision: "approved", Actor: tracker.Actor{Kind: "runner", PrincipalID: "worker"}, CreatedAt: old.CreatedAt, ImplementationReview: &gate.ValidatorResult{Attribution: "unknown", VersionID: old.ID, Repository: old.Repository, BaseSHA: old.BaseSHA, HeadSHA: old.HeadSHA, Submitted: true, Verdict: "pass", Commands: []gate.CommandResult{{Attribution: "unknown", Command: "make check-land", Output: strings.Repeat("command output <\n", 40000)}}}},
 		}
-		now := time.Now().UTC()
+		now := clock().UTC()
 		run := securityaudit.Run{Attribution: "unknown", ID: int64(42 + i), InvocationID: fmt.Sprintf("audit-%d", i), ProjectID: string(h.project), IssueID: string(item), Repository: current.Repository, BaseSHA: current.BaseSHA, HeadSHA: current.HeadSHA, ReviewerVersion: securityaudit.ReviewerVersion, ReviewerDigest: securityaudit.ReviewerDigest(), WorkerPID: 1, WorkerPGID: 1, WorkerStartedAt: now, StartedAt: now, CompletedAt: now, ExitStatus: securityaudit.ExitStatusSuccess, OutputBytes: 1, OutputDigest: policy.Digest([]byte("audit")), Verdict: "pass", Summary: strings.Repeat("s", (1<<20)-(16<<10))}
 		audit := &tracker.SecurityAuditReview{VersionID: current.ID, SessionID: run.ID, Verdict: "pass", DiffDigest: policy.Digest([]byte("diff")), Run: run}
 		decision := "approved"
