@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/attachment"
+	"github.com/digitaldrywood/detent/internal/changerequest"
 	"github.com/digitaldrywood/detent/internal/forgeavailability"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/testsupport"
@@ -1761,6 +1763,270 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 		}
 		if len(afterEx.Versions) != 2 {
 			t.Fatalf("version count after PR retry over admin version = %d, want 2", len(afterEx.Versions))
+		}
+	})
+}
+
+func TestVersionEvidenceInputsBoundsToMaxArtifacts(t *testing.T) {
+	t.Parallel()
+	e := &nativeExecution{
+		data: tracker.NativeRunData{
+			Identity: &tracker.NativeExecutionIdentity{Role: runner.RoleRework},
+		},
+	}
+	version := tracker.ChangeVersion{}
+	for i := range 70 {
+		version.EvidenceCaptures = append(version.EvidenceCaptures, tracker.ChangeEvidenceCapture{
+			AttachmentID: fmt.Sprintf("att_%032x", 70-i),
+			AttemptID:    "att_1",
+		})
+		version.Artifacts = append(version.Artifacts, tracker.ChangeArtifact{
+			Kind:         "log",
+			URI:          fmt.Sprintf("https://example.invalid/log-%02d.txt", i+1),
+			SHA256:       strings.Repeat("a", 64),
+			Availability: "available",
+		})
+	}
+	_, evidence, artifacts := e.versionEvidenceInputs(version, "Outcome")
+	maxAllowed := changerequest.MaxArtifacts - 1
+	if len(evidence) != maxAllowed {
+		t.Fatalf("len(evidence) = %d, want %d", len(evidence), maxAllowed)
+	}
+	if len(artifacts) != maxAllowed {
+		t.Fatalf("len(artifacts) = %d, want %d", len(artifacts), maxAllowed)
+	}
+	if evidence[len(evidence)-1] != fmt.Sprintf("att_%032x", 1) {
+		t.Fatalf("latest evidence = %q, want newest chronological ID %q", evidence[len(evidence)-1], fmt.Sprintf("att_%032x", 1))
+	}
+	if evidence[0] != fmt.Sprintf("att_%032x", maxAllowed) {
+		t.Fatalf("oldest kept evidence = %q, want %q", evidence[0], fmt.Sprintf("att_%032x", maxAllowed))
+	}
+	if artifacts[len(artifacts)-1].URI != "https://example.invalid/log-70.txt" {
+		t.Fatalf("latest artifact = %q, want newest URI", artifacts[len(artifacts)-1].URI)
+	}
+}
+
+func TestPublicationRetainsAttemptEvidenceOverflow(t *testing.T) {
+	ctx := t.Context()
+	h := newNativeChangeHub(t, true)
+	issue := h.createInProgress(t, "Overflow evidence publication")
+	item := tracker.NativeWorkItemID(issue.ID)
+	otherIssue := h.createInProgress(t, "Foreign evidence issue")
+	h.claim(t, issue.ID)
+	e := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+	e.SetRepository(nativeChangeRepository)
+	e.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+		return nativeChangeSourceFixture(ctx, t, base, head), nil
+	})
+	if err := e.Start(ctx, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	head := nativeChangeFixtureHead("c")
+	diffSource := nativeChangeDiff(head, "README.md")
+	e.SetDiffSource(diffSource)
+	if err := e.Checkpoint(ctx, tracker.NativeCheckpoint{Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: head, ExternalEffect: "none", EffectState: "none"}); err != nil {
+		t.Fatal(err)
+	}
+	diff, _ := diffSource(ctx)
+	change, err := h.admin.CreateChange(ctx, item, tracker.CreateChange{Mutation: nativeMutationKey(), Title: "Overflow change", Body: "Human body"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha := strings.Repeat("f", 64)
+	baseTime := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Second)
+
+	var uploader string
+	testsupport.NativeChangeWrite(t, h.config, func(w tenantstore.Writer) error {
+		identity, err := w.RunnerForLease(ctx, string(e.claim.lease.ID))
+		if err != nil {
+			return err
+		}
+		uploader = identity.TokenID
+		return nil
+	})
+	seedBatch := func(records []attachmentstore.Record) {
+		t.Helper()
+		testsupport.NativeChangeWrite(t, h.config, func(w tenantstore.Writer) error {
+			for _, rec := range records {
+				if err := w.CreateAttachment(ctx, rec); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	makeRec := func(id, workItem, attempt string, createdAt time.Time) attachmentstore.Record {
+		return attachmentstore.Record{
+			OrganizationID:    h.organization,
+			Kind:              "attachment",
+			EvidenceAttemptID: attempt,
+			EvidenceCaption:   "Capture " + id,
+			Metadata: attachment.Metadata{
+				ID: id, ProjectID: string(h.project), WorkItemID: workItem,
+				Name: "screen.png", ContentType: "image/png", Size: 64, SHA256: sha, Width: 2, Height: 2,
+				Uploader: uploader, CreatedAt: createdAt,
+			},
+		}
+	}
+
+	foreignID := "att_99000000000000000000000000000001"
+	seedBatch([]attachmentstore.Record{makeRec(foreignID, otherIssue.ID, "", baseTime)})
+
+	t.Run("205 uploads keeps newest capture and sees 206th upload", func(t *testing.T) {
+		batch := make([]attachmentstore.Record, 0, 205)
+		for i := 1; i <= 205; i++ {
+			id := fmt.Sprintf("att_20%030x", i)
+			batch = append(batch, makeRec(id, issue.ID, e.data.AttemptID, baseTime.Add(time.Duration(i)*time.Second)))
+		}
+		seedBatch(batch)
+		req, err := e.buildPublishChangeVersionRequest(ctx, h.native, item, change.ID, "", nil, diff, "Outcome 205", nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v1, err := h.native.PublishChangeVersion(ctx, item, change.ID, req)
+		if err != nil {
+			t.Fatalf("PublishChangeVersion(205) error = %v", err)
+		}
+		if len(v1.Artifacts) != changerequest.MaxArtifacts-1 || len(v1.EvidenceCaptures) != changerequest.MaxArtifacts-1 {
+			t.Fatalf("v1 counts = artifacts:%d captures:%d, want %d", len(v1.Artifacts), len(v1.EvidenceCaptures), changerequest.MaxArtifacts-1)
+		}
+		id205 := fmt.Sprintf("att_20%030x", 205)
+		if !slices.ContainsFunc(v1.EvidenceCaptures, func(c tracker.ChangeEvidenceCapture) bool { return c.AttachmentID == id205 }) {
+			t.Fatalf("v1 missing 205th capture %q", id205)
+		}
+		id206 := fmt.Sprintf("att_20%030x", 206)
+		seedBatch([]attachmentstore.Record{makeRec(id206, issue.ID, e.data.AttemptID, baseTime.Add(206*time.Second))})
+		req2 := req
+		req2.ExpectedVersionID = v1.ID
+		req2.IdempotencyKey = nativeMutationKey().IdempotencyKey
+		v2, err := h.native.PublishChangeVersion(ctx, item, change.ID, req2)
+		if err != nil {
+			t.Fatalf("PublishChangeVersion(206) error = %v", err)
+		}
+		if v2.ID == v1.ID {
+			t.Fatal("206th upload reused stale version")
+		}
+		if !slices.ContainsFunc(v2.EvidenceCaptures, func(c tracker.ChangeEvidenceCapture) bool { return c.AttachmentID == id206 }) {
+			t.Fatalf("v2 missing 206th capture %q", id206)
+		}
+	})
+
+	t.Run("reverse-ordered 70 carried IDs selects by created_at and enforces ownership on all IDs", func(t *testing.T) {
+		if err := e.Finish(ctx, "succeeded"); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.scheduler.ReleaseClaim(ctx, issue.ID, "completed"); err != nil {
+			t.Fatal(err)
+		}
+		h.move(t, issue.ID, "In Review")
+		detail, err := h.admin.Change(ctx, item, change.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.admin.ReviewChange(ctx, item, change.ID, detail.Change.CurrentVersion, tracker.ReviewChange{
+			Mutation: nativeMutationKey(),
+			Decision: "changes_requested",
+			Body:     "Rework for overflow check",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		h.claim(t, issue.ID)
+		e = h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+		e.SetRepository(nativeChangeRepository)
+		e.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+			return nativeChangeSourceFixture(ctx, t, base, head), nil
+		})
+		if err := e.Start(ctx, tracker.NativeExecutionIdentity{Role: runner.RoleRework, Backend: "codex", Model: "test"}); err != nil {
+			t.Fatal(err)
+		}
+		e.SetDiffSource(diffSource)
+		if err := e.Checkpoint(ctx, tracker.NativeCheckpoint{Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: head, ExternalEffect: "none", EffectState: "none"}); err != nil {
+			t.Fatal(err)
+		}
+		var reworkUploader string
+		testsupport.NativeChangeWrite(t, h.config, func(w tenantstore.Writer) error {
+			identity, err := w.RunnerForLease(ctx, string(e.claim.lease.ID))
+			if err != nil {
+				return err
+			}
+			reworkUploader = identity.TokenID
+			return nil
+		})
+		uploader = reworkUploader
+
+		carriedBatch := make([]attachmentstore.Record, 0, 70)
+		carriedIDs := make([]string, 0, 70)
+		for i := range 70 {
+			id := fmt.Sprintf("att_30%030x", i+1)
+			createdAt := baseTime.Add(time.Hour + time.Duration(70-i)*time.Second)
+			carriedBatch = append(carriedBatch, makeRec(id, issue.ID, detail.Versions[0].AttemptID, createdAt))
+			carriedIDs = append(carriedIDs, id)
+		}
+		seedBatch(carriedBatch)
+
+		req, err := e.buildPublishChangeVersionRequest(ctx, h.native, item, change.ID, detail.Change.CurrentVersion, nil, diff, "Reverse carried", carriedIDs, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v3, err := h.native.PublishChangeVersion(ctx, item, change.ID, req)
+		if err != nil {
+			t.Fatalf("PublishChangeVersion(70 reverse carried) error = %v", err)
+		}
+		if len(v3.EvidenceCaptures) != changerequest.MaxArtifacts-1 {
+			t.Fatalf("len(v3.EvidenceCaptures) = %d, want %d", len(v3.EvidenceCaptures), changerequest.MaxArtifacts-1)
+		}
+		if !slices.ContainsFunc(v3.EvidenceCaptures, func(c tracker.ChangeEvidenceCapture) bool { return c.AttachmentID == carriedIDs[0] }) {
+			t.Fatalf("newest by created_at %q (smallest ID) was dropped", carriedIDs[0])
+		}
+		if slices.ContainsFunc(v3.EvidenceCaptures, func(c tracker.ChangeEvidenceCapture) bool { return c.AttachmentID == carriedIDs[69] }) {
+			t.Fatalf("oldest by created_at %q (largest ID) should have been dropped", carriedIDs[69])
+		}
+
+		foreignCarried := slices.Clone(carriedIDs)
+		foreignCarried[0] = foreignID
+		reqForeign := req
+		reqForeign.ExpectedVersionID = v3.ID
+		reqForeign.IdempotencyKey = nativeMutationKey().IdempotencyKey
+		reqForeign.EvidenceAttachmentIDs = foreignCarried
+		_, err = h.native.PublishChangeVersion(ctx, item, change.ID, reqForeign)
+		var apiErr *api.APIError
+		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnprocessableEntity {
+			t.Fatalf("foreign ID in 70 carried IDs error = %v, want HTTP 422", err)
+		}
+
+		newBatch := make([]attachmentstore.Record, 0, 30)
+		for i := range 30 {
+			id := fmt.Sprintf("att_40%030x", i+1)
+			newBatch = append(newBatch, makeRec(id, issue.ID, e.data.AttemptID, baseTime.Add(2*time.Hour+time.Duration(i)*time.Second)))
+		}
+		seedBatch(newBatch)
+		oldestFifty := carriedIDs[20:]
+		oldestCarried := carriedBatch[69].Metadata
+		ordinary := []tracker.ChangeArtifact{
+			{Kind: "log", URI: "https://example.invalid/build-0.log", SHA256: sha, Availability: "available"},
+			{Kind: "log", URI: "https://example.invalid/build-1.log", SHA256: sha, Availability: "available"},
+		}
+		reqOutcome := req
+		reqOutcome.ExpectedVersionID = v3.ID
+		reqOutcome.IdempotencyKey = nativeMutationKey().IdempotencyKey
+		reqOutcome.EvidenceAttachmentIDs = oldestFifty
+		reqOutcome.Artifacts = ordinary
+		reqOutcome.Outcome = "Verified oldest screenshot " + oldestCarried.Markdown(string(h.organization))
+		v4, err := h.native.PublishChangeVersion(ctx, item, change.ID, reqOutcome)
+		if err != nil {
+			t.Fatalf("PublishChangeVersion(50+30+2+outcome) error = %v", err)
+		}
+		if len(v4.Artifacts) != changerequest.MaxArtifacts-1 || len(v4.EvidenceCaptures) != changerequest.MaxArtifacts-3 {
+			t.Fatalf("v4 counts = artifacts:%d captures:%d, want %d/%d", len(v4.Artifacts), len(v4.EvidenceCaptures), changerequest.MaxArtifacts-1, changerequest.MaxArtifacts-3)
+		}
+		if !slices.ContainsFunc(v4.EvidenceCaptures, func(c tracker.ChangeEvidenceCapture) bool { return c.AttachmentID == oldestCarried.ID }) {
+			t.Fatalf("Outcome-linked oldest carried capture %q missing", oldestCarried.ID)
+		}
+		if !slices.ContainsFunc(v4.Artifacts, func(a tracker.ChangeArtifact) bool { return a.URI == "attachment:"+oldestCarried.ID }) {
+			t.Fatalf("Outcome-linked oldest carried artifact %q missing", oldestCarried.ID)
+		}
+		if !strings.Contains(v4.Outcome, oldestCarried.ID) {
+			t.Fatalf("Outcome link missing %q: %q", oldestCarried.ID, v4.Outcome)
 		}
 	})
 }

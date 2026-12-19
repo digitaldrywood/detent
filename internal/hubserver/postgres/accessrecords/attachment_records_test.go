@@ -521,3 +521,80 @@ func TestExpireAttachmentAfterExpiringRetentionTTL(t *testing.T) {
 		})
 	}
 }
+
+func TestLatestAttachmentEvidenceOrderAndLimit(t *testing.T) {
+	t.Parallel()
+	admin := pgstoretest.Template.Database(t)
+	pgstoretest.SeedCore(t, admin)
+	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
+	baseTime := pgstoretest.HistoryAt()
+	sha := strings.Repeat("a", 64)
+
+	for _, organization := range []tracker.OrganizationID{"org_first", "org_second"} {
+		t.Run(string(organization), func(t *testing.T) {
+			pgstoretest.SeedTenantAccess(t, repository, organization)
+			for i := 1; i <= 205; i++ {
+				createdAt := baseTime.Add(time.Duration(i) * time.Second)
+				if i == 204 {
+					createdAt = baseTime.Add(203 * time.Second)
+				}
+				id := fmt.Sprintf("att_%032x", i)
+				if _, err := admin.ExecContext(t.Context(), `INSERT INTO attachments (organization_id,project_id,id,uploader,name,content_type,size,sha256,created_at,work_item_id,evidence_attempt_id,evidence_caption) VALUES ($1,'prj_shared',$2,'first','screen.png','image/png',64,$3,$4,'wi_shared','attempt_1',$5)`, organization, id, sha, createdAt, fmt.Sprintf("capture %d", i)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if err := repository.ReadTenant(t.Context(), organization, corestore.Serving, func(r tenantstore.Reader) error {
+				if _, err := r.LatestAttachmentEvidence(t.Context(), "prj_shared", "wi_shared", "attempt_1", 0); !errors.Is(err, corestore.ErrInvalidPage) {
+					t.Fatalf("limit 0 error = %v, want %v", err, corestore.ErrInvalidPage)
+				}
+				if _, err := r.LatestAttachmentEvidence(t.Context(), "prj_shared", "wi_shared", "attempt_1", 202); !errors.Is(err, corestore.ErrInvalidPage) {
+					t.Fatalf("limit 202 error = %v, want %v", err, corestore.ErrInvalidPage)
+				}
+				latest, err := r.LatestAttachmentEvidence(t.Context(), "prj_shared", "wi_shared", "attempt_1", 63)
+				if err != nil {
+					return err
+				}
+				if len(latest) != 63 {
+					t.Fatalf("len(latest) = %d, want 63", len(latest))
+				}
+				if latest[0].Metadata.ID != fmt.Sprintf("att_%032x", 205) {
+					t.Fatalf("latest[0] = %q, want capture 205", latest[0].Metadata.ID)
+				}
+				if latest[1].Metadata.ID != fmt.Sprintf("att_%032x", 204) || latest[2].Metadata.ID != fmt.Sprintf("att_%032x", 203) {
+					t.Fatalf("tied timestamps order = [%q, %q], want [204, 203] by id DESC", latest[1].Metadata.ID, latest[2].Metadata.ID)
+				}
+				if latest[62].Metadata.ID != fmt.Sprintf("att_%032x", 143) {
+					t.Fatalf("latest[62] = %q, want capture 143", latest[62].Metadata.ID)
+				}
+				asc, err := r.AttachmentEvidence(t.Context(), "prj_shared", "wi_shared", "attempt_1", 200)
+				if err != nil {
+					return err
+				}
+				if len(asc) != 200 || asc[0].Metadata.ID != fmt.Sprintf("att_%032x", 1) || asc[199].Metadata.ID != fmt.Sprintf("att_%032x", 200) {
+					t.Fatalf("ascending AttachmentEvidence changed: len=%d first=%q last=%q", len(asc), asc[0].Metadata.ID, asc[len(asc)-1].Metadata.ID)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			concurrentID := fmt.Sprintf("att_%032x", 206)
+			if _, err := admin.ExecContext(t.Context(), `INSERT INTO attachments (organization_id,project_id,id,uploader,name,content_type,size,sha256,created_at,work_item_id,evidence_attempt_id,evidence_caption) VALUES ($1,'prj_shared',$2,'first','screen.png','image/png',64,$3,$4,'wi_shared','attempt_1','capture 206')`, organization, concurrentID, sha, baseTime.Add(206*time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if err := repository.ReadTenant(t.Context(), organization, corestore.Serving, func(r tenantstore.Reader) error {
+				latest, err := r.LatestAttachmentEvidence(t.Context(), "prj_shared", "wi_shared", "attempt_1", 63)
+				if err != nil {
+					return err
+				}
+				if len(latest) != 63 || latest[0].Metadata.ID != concurrentID {
+					t.Fatalf("latest after 206th upload = len %d first %q, want %q", len(latest), latest[0].Metadata.ID, concurrentID)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

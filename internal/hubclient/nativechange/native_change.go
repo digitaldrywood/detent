@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/changerequest"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/hubclient/changecreation"
@@ -356,8 +357,15 @@ func (e *nativeExecution) versionEvidenceInputs(version tracker.ChangeVersion, o
 			artifacts = append(artifacts, artifact)
 		}
 	}
+	maxVersionArtifacts := changerequest.MaxArtifacts - 1
+	if len(artifacts) > maxVersionArtifacts {
+		artifacts = artifacts[len(artifacts)-maxVersionArtifacts:]
+	}
 	previousEvidence = mergeEvidenceIDs(nil, previousEvidence)
 	evidence = mergeEvidenceIDs(previousEvidence, evidence)
+	if len(evidence) > maxVersionArtifacts {
+		evidence = evidence[len(evidence)-maxVersionArtifacts:]
+	}
 	return outcome, evidence, artifacts
 }
 
