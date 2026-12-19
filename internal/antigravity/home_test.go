@@ -666,15 +666,15 @@ func TestApplyHomeEnvironmentPreservesGoCaches(t *testing.T) {
 	}
 
 	tests := []struct {
-		name               string
-		configureHome      bool
-		baseEnv            []string
-		wantGoCache        string
-		wantHasGoCache     bool
-		wantGoModCache     string
-		wantHasGoModCache  bool
-		wantLintCache      string
-		wantHasLintCache   bool
+		name              string
+		configureHome     bool
+		baseEnv           []string
+		wantGoCache       string
+		wantHasGoCache    bool
+		wantGoModCache    string
+		wantHasGoModCache bool
+		wantLintCache     string
+		wantHasLintCache  bool
 	}{
 		{
 			name:              "isolated home preserves default caches when unset",
