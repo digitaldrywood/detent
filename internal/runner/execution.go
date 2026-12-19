@@ -2219,6 +2219,7 @@ func (r *Runner) validateNativeChangeWithFindings(ctx context.Context, req RunRe
 		return findings, firstErr
 	}
 	var evaluatedVersionID, evaluatedHeadSHA string
+	implementationReviewApproved := !outcomes[1].enabled
 	for i := range outcomes {
 		if !outcomes[i].enabled || outcomes[i].err != nil {
 			continue
@@ -2232,6 +2233,13 @@ func (r *Runner) validateNativeChangeWithFindings(ctx context.Context, req RunRe
 				continue
 			}
 		}
+		if i == 2 && !implementationReviewApproved {
+			allApproved = false
+			if !outcomes[2].approved {
+				findings.validator = outcomes[2].review
+			}
+			continue
+		}
 		if outcomes[i].publish != nil {
 			if pErr := outcomes[i].publish(ctx); pErr != nil {
 				if i == 1 {
@@ -2244,6 +2252,9 @@ func (r *Runner) validateNativeChangeWithFindings(ctx context.Context, req RunRe
 			allApproved = false
 			continue
 		}
+		if i == 1 {
+			implementationReviewApproved = true
+		}
 		if outcomes[i].publishPhase {
 			if pErr := r.publishReviewedPhase(ctx, req, outcomes[i].phase, outcomes[i].version); pErr != nil {
 				if i == 1 {
@@ -2255,7 +2266,7 @@ func (r *Runner) validateNativeChangeWithFindings(ctx context.Context, req RunRe
 	}
 
 	if !allApproved {
-		return nativeEvaluationFindings{}, nil
+		return findings, nil
 	}
 
 	return nativeEvaluationFindings{}, r.runNativeProjectGate(ctx, req)
