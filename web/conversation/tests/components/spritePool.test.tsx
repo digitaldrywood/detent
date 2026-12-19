@@ -323,7 +323,7 @@ describe("Sprite pool setup and attention", () => {
     fireEvent.click(within(row).getByRole("button", { name: max === 0 ? "Set up Sprites" : "Configure pool" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Organization Sprite pool" }));
     for (const item of current) {
-      expect(dialog.getByText(`${item.name} · ${item.state}`)).toBeDefined();
+      expect(await dialog.findByText(`${item.name} · ${item.state}`)).toBeDefined();
       expect(dialog.getByText(item.bootstrap_log)).toBeDefined();
     }
     for (const item of deleted) {
@@ -440,7 +440,7 @@ describe("Sprite pool setup and attention", () => {
     await waitFor(() => expect(screen.getByTestId("sprite-pool-row").textContent).toContain("1 members"));
     fireEvent.click(screen.getByRole("button", { name: "Configure pool" }));
     const dialog = await screen.findByRole("dialog", { name: "Organization Sprite pool" });
-    expect(within(dialog).getByText("sprite-provisioning · provisioning")).toBeDefined();
+    expect(await within(dialog).findByText("sprite-provisioning · provisioning")).toBeDefined();
     expect(getPoolRequests()).toBe(1);
     expect(screen.getByTestId("sprite-member-row")).toBeDefined();
   });
@@ -547,7 +547,7 @@ describe("Sprite pool setup and attention", () => {
     mountPool({ ...emptyPool, max_runners: 4, members }, true);
     fireEvent.click(await screen.findByRole("button", { name: "Configure pool" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Organization Sprite pool" }));
-    expect(dialog.getByText("sprite console -o example-org-one -s sprite-alpha")).toBeDefined();
+    expect(await dialog.findByText("sprite console -o example-org-one -s sprite-alpha")).toBeDefined();
     expect(dialog.getByText("codex login --device-auth")).toBeDefined();
     expect(dialog.getByText("gh auth login --hostname github.com --git-protocol https")).toBeDefined();
     expect(dialog.getByText("gh auth setup-git")).toBeDefined();
@@ -897,7 +897,7 @@ describe("Sprite pool setup and attention", () => {
     mountPool({ ...emptyPool, max_runners: 2, members: [freshMember] }, true);
     fireEvent.click(await screen.findByRole("button", { name: "Configure pool" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Organization Sprite pool" }));
-    const dialogActions = within(dialog.getByTestId("sprite-setup-actions"));
+    const dialogActions = within(await dialog.findByTestId("sprite-setup-actions"));
     expect(dialogActions.getByText("Run on your Mac")).toBeDefined();
     expect(dialogActions.getByText("sprite console -o example-org-two -s sprite-fresh-pool")).toBeDefined();
     expect(dialogActions.queryByText("Run inside the Sprite")).toBeNull();
