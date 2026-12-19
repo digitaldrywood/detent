@@ -4274,13 +4274,23 @@ func (s *runnerRun) observeResumeFallback(ctx context.Context, verifyErr error) 
 	reason := resumeUnavailableRecoveryReason(verifyErr)
 	s.r.logWorkerEvent(s.req.Issue, "worker_native_recovery", "action", "fresh_checkout", "reason", reason)
 	if runtime, ok := s.req.Execution.(RuntimeExecution); ok {
-		return runtime.ObserveRuntime(ctx, tracker.NativeRuntimeObservation{
+		if err := runtime.ObserveRuntime(ctx, tracker.NativeRuntimeObservation{
 			LocalAttemptID: s.req.WorkAttemptID,
 			Generation:     s.req.Generation,
 			Phase:          nativeRuntimePhase(s.req),
 			HeartbeatAt:    s.r.now(),
 			Recovery:       &tracker.NativeRecoveryDecision{Action: "fresh_checkout", Reason: reason},
-		})
+		}); err != nil {
+			if errors.Is(err, ErrExecutionAuthorityUnavailable) || cooperativeStopError(err) || errors.Is(err, context.Canceled) {
+				return err
+			}
+			if cause := context.Cause(ctx); cause != nil {
+				return errors.Join(cause, err)
+			}
+			if s.r.logger != nil {
+				s.r.logger.Warn("native runtime observation unavailable", "issue_id", s.req.Issue.ID, "error", err)
+			}
+		}
 	}
 	return nil
 }

@@ -27,7 +27,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
-	"github.com/digitaldrywood/detent/internal/workflowmetrics"
 )
 
 func TestRunnerProjectDiagnosticOwner(t *testing.T) {
@@ -42,7 +41,7 @@ func TestRunnerProjectDiagnosticOwner(t *testing.T) {
 	issue := f.create(t, "rejected observation")
 	event := nativeStartedEvent(tracker.NativeLease{ID: "lease_unknown", FencingToken: 1, PolicyID: hubTestPolicy().ID})
 	event.Type = "run.observed"
-	event.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", LocalAttemptID: 5, Generation: 9, Activity: &workflowmetrics.ActivityProfile{Schema: 1, AttemptID: 99}}
+	event.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", LocalAttemptID: 5, Generation: 9, Phases: []tracker.NativePhase{{Name: "sentinel-secret-customer"}}}
 	event.Data.CompletionBody = "sentinel-secret-customer"
 	server := httptest.NewServer(f.service.echo)
 	defer server.Close()
@@ -59,7 +58,7 @@ func TestRunnerProjectDiagnosticOwner(t *testing.T) {
 		t.Fatal("invalid observation was accepted")
 	}
 	var rejection *hubclient.APIError
-	if !errors.As(err, &rejection) || rejection.Status != http.StatusUnprocessableEntity || rejection.Rejection == nil || rejection.Rejection.Category != "runtime_validation" || rejection.Rejection.Field != "data.runtime.activity" {
+	if !errors.As(err, &rejection) || rejection.Status != http.StatusUnprocessableEntity || rejection.Rejection == nil || rejection.Rejection.Category != "runtime_validation" || rejection.Rejection.Field != "data.runtime.phases" {
 		t.Fatalf("rejection=%+v error=%v", rejection, err)
 	}
 	if strings.Contains(err.Error(), "sentinel") {
@@ -337,7 +336,7 @@ func TestRunnerProjectDiagnosticOwner(t *testing.T) {
 	requireNativeStatus(t, response, http.StatusOK)
 	var workerPage runnerauth.DiagnosticPage
 	decodeHubResponse(t, response, &workerPage)
-	if len(workerPage.Records) != 1 || workerPage.Records[0].LocalAttemptID != 5 || workerPage.Records[0].LatestError != "publication rejected: category=runtime_validation field=data.runtime.activity [private error text omitted]" || workerPage.Records[0].NativeAttemptID != event.Data.AttemptID || !workerPage.Records[0].OperationObservedAt.Equal(now) {
+	if len(workerPage.Records) != 1 || workerPage.Records[0].LocalAttemptID != 5 || workerPage.Records[0].LatestError != "publication rejected: category=runtime_validation field=data.runtime.phases [private error text omitted]" || workerPage.Records[0].NativeAttemptID != event.Data.AttemptID || !workerPage.Records[0].OperationObservedAt.Equal(now) {
 		t.Fatalf("worker diagnostic=%+v", workerPage)
 	}
 	call := func(ctx context.Context, args operatortool.LocalProjectArguments) (runnerauth.DiagnosticPage, error) {

@@ -373,7 +373,7 @@ func TestCorrectionResumeUnavailableRecordsBoundedReasonBeforeFreshTurn(t *testi
 		assertBoundedResumeTargetNotFound(t, observedBeforeFresh)
 	})
 
-	t.Run("review correction aborts when recovery observation write fails", func(t *testing.T) {
+	t.Run("review correction continues when optional recovery observation write fails", func(t *testing.T) {
 		t.Parallel()
 
 		info := workspace.Info{Path: t.TempDir()}
@@ -405,9 +405,67 @@ func TestCorrectionResumeUnavailableRecordsBoundedReasonBeforeFreshTurn(t *testi
 			t.Fatal(err)
 		}
 
+		reviewCalls := 0
 		req := RunRequest{
 			ProjectID: "prj_example",
 			Issue:     connector.Issue{ID: "wi_review_observe_err", Identifier: "example-org/example-project#2278", Title: "Review observe err"},
+			Mode:      RunModeImplement,
+			Execution: execution,
+			reviewSource: func(_ context.Context, res *RunResult, _ *retainedReviewWorkspace) (string, error) {
+				reviewCalls++
+				if reviewCalls == 1 {
+					res.NativeChange = &NativeChange{ChangeID: "chg_1", VersionID: "ver_1", HeadSHA: "head_1", Changed: true}
+					return "p1: fix the defect", nil
+				}
+				return "", nil
+			},
+		}
+
+		if _, err = r.Run(t.Context(), req); err != nil {
+			t.Fatalf("Run() error = %v, want nil", err)
+		}
+		if backend.turnCalls != 2 {
+			t.Fatalf("turnCalls = %d, want 2", backend.turnCalls)
+		}
+		if execution.prepareCalls != 1 {
+			t.Fatalf("PrepareSourceIteration calls = %d, want 1", execution.prepareCalls)
+		}
+	})
+
+	t.Run("review correction aborts when recovery observation reports stale lease", func(t *testing.T) {
+		t.Parallel()
+
+		info := workspace.Info{Path: t.TempDir()}
+		source := &completedExecutionWorkspace{
+			retainedExecutionWorkspace: retainedExecutionWorkspace{
+				fakeWorkspaceBackend: &fakeWorkspaceBackend{
+					info:           info,
+					recoveryStates: []workspace.RecoveryState{{HeadSHA: "head"}},
+				},
+			},
+		}
+		execution := &stubSourceIterationExecution{observeErr: ErrExecutionAuthorityUnavailable}
+		backend := &stubResumeVerifyBackend{verifyErr: longUnavailableErr}
+
+		cfg := config.Config{}
+		cfg.Tracker.Kind = config.TrackerHubNative
+		cfg.Agents.Backends = []config.AgentBackend{{ID: "claude", Kind: config.AgentBackendClaudeCode, Command: "claude"}}
+		cfg.Agents.Routes = []config.AgentRoute{{Name: "default", Role: RoleCode, Backend: "claude", Model: "fable", Default: true}}
+
+		r, err := NewRunner(Dependencies{
+			ProjectID:     "prj_example",
+			ProcessSource: emptyProcessSource,
+			Workflow:      config.Workflow{Config: cfg, Prompt: "Fix the issue"},
+			Workspace:     source,
+			AgentBackends: map[string]AgentBackend{"claude": backend},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		req := RunRequest{
+			ProjectID: "prj_example",
+			Issue:     connector.Issue{ID: "wi_review_stale_lease", Identifier: "example-org/example-project#2279", Title: "Review stale lease"},
 			Mode:      RunModeImplement,
 			Execution: execution,
 			reviewSource: func(_ context.Context, res *RunResult, _ *retainedReviewWorkspace) (string, error) {
@@ -417,8 +475,8 @@ func TestCorrectionResumeUnavailableRecordsBoundedReasonBeforeFreshTurn(t *testi
 		}
 
 		_, err = r.Run(t.Context(), req)
-		if !errors.Is(err, observeErr) {
-			t.Fatalf("Run() error = %v, want %v", err, observeErr)
+		if !errors.Is(err, ErrExecutionAuthorityUnavailable) {
+			t.Fatalf("Run() error = %v, want %v", err, ErrExecutionAuthorityUnavailable)
 		}
 		if backend.turnCalls != 1 {
 			t.Fatalf("turnCalls = %d, want 1", backend.turnCalls)
@@ -611,11 +669,20 @@ func TestRoundDeadlineContinuationVerifiesResume(t *testing.T) {
 			wantTurns: 1,
 		},
 		{
-			name:       "observe fallback error aborts without starting another turn",
+			name:               "observe fallback error continues to fresh turn",
+			firstErr:           &sessiontimeout.Error{Kind: sessiontimeout.TurnDeadline, Limit: deadline},
+			verifyErr:          ErrAgentResumeUnsupported,
+			observeErr:         observeErr,
+			wantTurns:          2,
+			wantFreshFallback:  true,
+			wantReasonContains: "agent backend does not support resume verification",
+		},
+		{
+			name:       "observe fallback stale lease aborts without starting another turn",
 			firstErr:   &sessiontimeout.Error{Kind: sessiontimeout.TurnDeadline, Limit: deadline},
 			verifyErr:  ErrAgentResumeUnsupported,
-			observeErr: observeErr,
-			wantErr:    observeErr,
+			observeErr: ErrExecutionAuthorityUnavailable,
+			wantErr:    ErrExecutionAuthorityUnavailable,
 			wantTurns:  1,
 		},
 	}
@@ -692,6 +759,9 @@ func TestRoundDeadlineContinuationVerifiesResume(t *testing.T) {
 				}
 				if !strings.Contains(secondTurnReq.Prompt, "Complete the native issue") {
 					t.Fatalf("fresh deadline continuation prompt lost issue context: %q", secondTurnReq.Prompt)
+				}
+				if test.observeErr != nil {
+					return
 				}
 				if observedBeforeFresh == nil || observedBeforeFresh.Action != "fresh_checkout" {
 					t.Fatalf("recovery decision before fresh turn = %+v, want action=%q", observedBeforeFresh, "fresh_checkout")
