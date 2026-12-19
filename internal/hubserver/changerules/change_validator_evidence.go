@@ -217,7 +217,7 @@ func ValidateValidatorReviewEvidence(scope hubscope.NativeScope, change tracker.
 			return "", invalid("implementation review and acceptance validation require separate sessions", "validator.session_id")
 		}
 	}
-	if !implementationReview && !audit && !implementationReviewed {
+	if !implementationReview && !audit && result.Verdict == gate.ValidatorVerdictPass && !implementationReviewed {
 		return "", invalid("acceptance validation requires a passing implementation review before acceptance", "implementation_review")
 	}
 	return current.MachineID, nil
