@@ -6125,7 +6125,10 @@ func (r *Runner) reapWorkspaceProcessesAfterTurn(
 	if reap == nil {
 		reap = workspace.ReapProcesses
 	}
-	reaped, err := reap(context.WithoutCancel(ctx), scratchPath, r.workerReapGrace)
+	reapBudget := max(2*r.workerReapGrace, workspace.MinimumProcessScanTimeout)
+	reapCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reapBudget)
+	defer cancel()
+	reaped, err := reap(reapCtx, scratchPath, r.workerReapGrace)
 	attrs := []any{
 		telemetry.WorkAttemptIDKey, workAttemptID,
 		telemetry.DetentSessionIDKey, sessionID,
