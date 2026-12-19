@@ -68,7 +68,7 @@ func ValidExecutionName(value string) bool {
 		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
 			return false
 		}
-		return !strings.ContainsRune("-_.:/", r)
+		return !strings.ContainsRune("-_.:/[]@", r)
 	}) < 0
 }
 

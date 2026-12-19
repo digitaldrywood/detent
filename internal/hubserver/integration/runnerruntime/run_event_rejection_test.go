@@ -215,9 +215,6 @@ func TestNativeRunEventRejectionsLogged(t *testing.T) {
 		{"runtime phases", "runtime_validation", "data.runtime.phases", "", func(e *tracker.NativeRunEvent) {
 			e.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "completed", Phases: []tracker.NativePhase{{Name: "sentinel-private"}}}
 		}},
-		{"runtime identity", "runtime_validation", "data.runtime.identity", "", func(e *tracker.NativeRunEvent) {
-			e.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "completed", Identity: agentidentity.Identity{BackendID: "sentinel-private\ninvalid"}}
-		}},
 		{"runtime activity", "runtime_validation", "data.runtime.activity", "", func(e *tracker.NativeRunEvent) {
 			e.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "completed", Activity: &workflowmetrics.ActivityProfile{Schema: 2}}
 		}},
@@ -389,9 +386,24 @@ func TestNativeRunEventRejectionsLogged(t *testing.T) {
 			assertRefusal(t, response, tracker.PublicationRejection{Category: "body_decode", Field: test.field}, "", "")
 		})
 	}
+	t.Run("runtime identity sanitized and accepted", func(t *testing.T) {
+		event := start
+		event.Type, event.IdempotencyKey, event.Data.Sequence, event.Data.Outcome = "run.observed", "runtime-identity-sanitized", 2, ""
+		event.Data.Runtime = &tracker.NativeRuntimeObservation{
+			Phase: "implementation",
+			Identity: agentidentity.Identity{
+				BackendID:     "sentinel-private\ninvalid",
+				BackendKind:   "claude",
+				ResolvedModel: agentidentity.NewValue("claude-opus-4-6[1m]", agentidentity.ProvenanceRuntime),
+				ServiceTier:   agentidentity.NewValue("weird tier (beta)", agentidentity.ProvenanceRuntime),
+			},
+		}
+		response := f.Hub.Request(t, http.MethodPost, path, worker, event)
+		hubfixture.RequireStatus(t, response, http.StatusOK)
+	})
 	t.Run("runtime launch policy drift accepted", func(t *testing.T) {
 		event := start
-		event.Type, event.IdempotencyKey, event.Data.Sequence, event.Data.Outcome = "run.finished", "runtime-launch-policy-drift", 2, "succeeded"
+		event.Type, event.IdempotencyKey, event.Data.Sequence, event.Data.Outcome = "run.finished", "runtime-launch-policy-drift", 3, "succeeded"
 		event.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "completed", WorkerLaunch: &tracker.NativeWorkerLaunch{
 			PID: 1, ProcessStart: now, ExecutionVersion: "test", ExecutionCommit: strings.Repeat("a", 40),
 			ExecutionSHA256: strings.Repeat("b", 64), ControlVersion: "test", PolicyID: hubapi.NewID("policy"),

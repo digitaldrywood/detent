@@ -119,14 +119,7 @@ func ValidateNativeRuntime(nativeRejection func(error, string, string) error, va
 			return err
 		}
 	}
-	for _, v := range []string{r.Identity.BackendID, r.Identity.BackendKind, r.Identity.Role, r.Identity.Provider.Value, r.Identity.RequestedModel.Value, r.Identity.ResolvedModel.Value, r.Identity.ReasoningEffort.Value, r.Identity.ServiceTier.Value} {
-		if v != "" && !ValidExecutionName(v) {
-			return nativeRejection(hubapi.NativePublicInvalid("Invalid runtime identity"), "runtime_validation", "data.runtime.identity")
-		}
-	}
-	r.Identity = r.Identity.Normalize()
-	r.Identity.Route = ""
-	r.Identity.Selection = agentidentity.Selection{}
+	r.Identity = sanitizeRuntimeIdentity(r.Identity)
 	if r.Activity != nil {
 		if r.Activity.Schema != 1 || r.Activity.AttemptID != r.LocalAttemptID || r.Activity.Generation != r.Generation || len(r.Activity.Spans) > 1024 || len(r.Activity.Sources) > 64 {
 			return nativeRejection(hubapi.NativePublicInvalid("Activity profile does not match its runtime observation"), "runtime_validation", "data.runtime.activity")
@@ -280,6 +273,33 @@ func (d RuntimeDeps) GetNativeRuntime(c echo.Context) error {
 func (d RuntimeDeps) ReadNativeRuntime(ctx context.Context, scope hubscope.NativeScope, item, attemptID string, admission ...tracker.NativeAdmissionContext) (tracker.NativeRuntimeEvidence, error) {
 	ctx = d.RequestDetails(d.DetailContext(ctx))
 	return d.ReadNativeRuntimeTenant(ctx, scope, item, attemptID, admission...)
+}
+
+func sanitizeRuntimeIdentity(identity agentidentity.Identity) agentidentity.Identity {
+	identity = identity.Normalize()
+	identity.Route = ""
+	identity.Selection = agentidentity.Selection{}
+	for _, field := range []*string{
+		&identity.BackendID,
+		&identity.BackendKind,
+		&identity.Role,
+	} {
+		if *field != "" && !ValidExecutionName(*field) {
+			*field = ""
+		}
+	}
+	for _, field := range []*agentidentity.Value{
+		&identity.Provider,
+		&identity.RequestedModel,
+		&identity.ResolvedModel,
+		&identity.ReasoningEffort,
+		&identity.ServiceTier,
+	} {
+		if field.Value != "" && !ValidExecutionName(field.Value) {
+			*field = agentidentity.Value{}
+		}
+	}
+	return identity
 }
 
 func validNativeRuntimePhase(phase string) bool {

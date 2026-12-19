@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -232,5 +233,45 @@ func TestValidateNativeRuntimePostImplementationPhases(t *testing.T) {
 				t.Fatalf("ValidateNativeRuntime(%q) error = %v, wantErr=%v", tc.phase, err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestValidateNativeRuntimeSanitizesIdentity(t *testing.T) {
+	t.Parallel()
+	obs := &tracker.NativeRuntimeObservation{
+		Phase: "implementation",
+		Identity: agentidentity.Identity{
+			BackendID:       "sentinel-private\ninvalid",
+			BackendKind:     "claude",
+			Route:           "route-private",
+			Role:            "implementer",
+			Selection:       agentidentity.Selection{Policy: "default"},
+			Provider:        agentidentity.NewValue("anthropic", agentidentity.ProvenanceRuntime),
+			RequestedModel:  agentidentity.NewValue("claude-opus-4-6@2026", agentidentity.ProvenanceConfigured),
+			ResolvedModel:   agentidentity.NewValue("claude-opus-4-6[1m]", agentidentity.ProvenanceRuntime),
+			ReasoningEffort: agentidentity.NewValue("high", agentidentity.ProvenanceRuntime),
+			ServiceTier:     agentidentity.NewValue("priority (beta)", agentidentity.ProvenanceRuntime),
+		},
+	}
+	if err := ValidateNativeRuntime(func(err error, _, _ string) error { return err }, func(*tracker.NativeGitHubScope) error { return nil }, obs); err != nil {
+		t.Fatalf("ValidateNativeRuntime error = %v", err)
+	}
+	if obs.Identity.BackendID != "" {
+		t.Errorf("BackendID = %q, want empty", obs.Identity.BackendID)
+	}
+	if obs.Identity.BackendKind != "claude" || obs.Identity.Role != "implementer" {
+		t.Errorf("BackendKind/Role = (%q, %q), want (claude, implementer)", obs.Identity.BackendKind, obs.Identity.Role)
+	}
+	if obs.Identity.Route != "" || obs.Identity.Selection != (agentidentity.Selection{}) {
+		t.Errorf("Route/Selection not cleared: %+v", obs.Identity)
+	}
+	if obs.Identity.RequestedModel.Value != "claude-opus-4-6@2026" {
+		t.Errorf("RequestedModel = %+v, want claude-opus-4-6@2026", obs.Identity.RequestedModel)
+	}
+	if obs.Identity.ResolvedModel.Value != "claude-opus-4-6[1m]" {
+		t.Errorf("ResolvedModel = %+v, want claude-opus-4-6[1m]", obs.Identity.ResolvedModel)
+	}
+	if obs.Identity.ServiceTier != (agentidentity.Value{}) {
+		t.Errorf("ServiceTier = %+v, want zero", obs.Identity.ServiceTier)
 	}
 }
