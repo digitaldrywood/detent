@@ -45,7 +45,10 @@ func (s *conversationSession) fetchAttachments(ctx context.Context, attachments 
 	}
 	fetched := make([]runner.AgentAttachment, 0, len(attachments))
 	for _, attachment := range attachments {
-		download, cancel := context.WithTimeout(ctx, conversationAttachmentTimeout)
+		download, cancel := ctx, func() {}
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			download, cancel = context.WithTimeout(ctx, conversationAttachmentTimeout)
+		}
 		content, err := s.client.DownloadConversationAttachment(download, attachment.URL)
 		cancel()
 		if err != nil {

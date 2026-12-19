@@ -18,7 +18,6 @@ const (
 	landingReviewThreadsQuery  = `query NativeLandingReviewThreads($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){number headRefOid baseRefName headRepository{nameWithOwner} repository{nameWithOwner} reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{id isResolved path line originalLine comments(first:50){pageInfo{hasNextPage} nodes{body author{__typename login}}}}}}}}`
 	landingReviewThreadReply   = `mutation NativeLandingReviewThreadReply($thread:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$thread,body:$body}){comment{id}}}`
 	landingReviewThreadResolve = `mutation NativeLandingReviewThreadResolve($thread:ID!){resolveReviewThread(input:{threadId:$thread}){thread{id isResolved}}}`
-	landingReviewThreadPages   = 10
 	landingReviewThreadLimit   = 20
 	landingReviewThreadChars   = 600
 )
@@ -116,7 +115,8 @@ func readLandingReviewThreads(ctx context.Context, client GitHubRESTClient, repo
 	owner, name, _ := strings.Cut(repository, "/")
 	var threads []ReviewConversation
 	var after any
-	for range landingReviewThreadPages {
+	seenCursors := map[string]struct{}{}
+	for {
 		var result struct {
 			Repository *struct {
 				PullRequest *struct {
@@ -199,12 +199,16 @@ func readLandingReviewThreads(ctx context.Context, client GitHubRESTClient, repo
 		if !connection.PageInfo.HasNextPage {
 			return threads, nil
 		}
-		if connection.PageInfo.EndCursor == "" || connection.PageInfo.EndCursor == after {
+		cursor := connection.PageInfo.EndCursor
+		if cursor == "" || cursor == after {
 			return nil, errors.New("the review thread connection did not advance its pagination cursor")
 		}
-		after = connection.PageInfo.EndCursor
+		if _, seen := seenCursors[cursor]; seen {
+			return nil, errors.New("the review thread connection repeated a pagination cursor")
+		}
+		seenCursors[cursor] = struct{}{}
+		after = cursor
 	}
-	return nil, errors.New("the review thread connection exceeded the pagination limit")
 }
 
 func replyLandingReviewThread(ctx context.Context, client GitHubRESTClient, thread, body string) error {

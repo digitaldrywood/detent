@@ -74,10 +74,6 @@ func TestResolveLandingReviewThreads(t *testing.T) {
 	surfacedEarlier := "Detent surfaced this conversation to Rework.\n\n<!-- detent:surfaced " + earlier + " -->"
 	surfacedNow := "<!-- detent:surfaced " + head + " -->"
 	conversation := Refuse(LandRefusalProtected, ReviewConversationsRefusalText+" GitHub refused the merge")
-	overflowPages := make([]string, landingReviewThreadPages)
-	for i := range overflowPages {
-		overflowPages[i] = reviewThreadsPage(strconv.Itoa(i))
-	}
 	boundPage := func(value string) string {
 		return strings.Replace(value, `"pullRequest":{`, `"pullRequest":{"number":7,"headRefOid":"`+head+`","baseRefName":"develop","headRepository":{"nameWithOwner":"example/repo"},"repository":{"nameWithOwner":"example/repo"},`, 1)
 	}
@@ -173,11 +169,11 @@ func TestResolveLandingReviewThreads(t *testing.T) {
 			wantRework:  true,
 		},
 		{
-			name:        "the pagination limit never approves a partial read",
+			name:        "a repeated cursor cycle never approves a partial read",
 			refusal:     conversation,
-			client:      &reviewThreadClient{pages: overflowPages},
-			wantReason:  []string{"exceeded the pagination limit"},
-			wantCursors: landingReviewThreadPages,
+			client:      &reviewThreadClient{pages: []string{reviewThreadsPage("c1"), reviewThreadsPage("c2"), reviewThreadsPage("c1")}},
+			wantReason:  []string{"repeated a pagination cursor"},
+			wantCursors: 3,
 			wantRework:  true,
 		},
 		{
@@ -338,4 +334,36 @@ type statusRESTClient struct{ err error }
 func (c *statusRESTClient) REST(context.Context, string, string, any, any) error { return c.err }
 func (c *statusRESTClient) GraphQL(context.Context, string, map[string]any, any) error {
 	return errors.New("unexpected GraphQL call")
+}
+
+func TestReadLandingReviewThreadsContinuesPastTenPages(t *testing.T) {
+	t.Parallel()
+	const head = "1111111111111111111111111111111111111111"
+	const pageCount = 12
+	pages := make([]string, pageCount)
+	for i := range pageCount {
+		hasNext := i < pageCount-1
+		cursor := "cursor-" + strconv.Itoa(i+1)
+		if !hasNext {
+			cursor = ""
+		}
+		pages[i] = `{"repository":{"pullRequest":{"number":7,"headRefOid":"` + head + `","baseRefName":"develop","headRepository":{"nameWithOwner":"example/repo"},"repository":{"nameWithOwner":"example/repo"},"reviewThreads":{"pageInfo":{"hasNextPage":` + strconv.FormatBool(hasNext) + `,"endCursor":"` + cursor + `"},"nodes":[{"id":"t-` + strconv.Itoa(i+1) + `","isResolved":false,"path":"a.go","line":1,"comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"body":"finding ` + strconv.Itoa(i+1) + `","author":{"__typename":"User","login":"reviewer"}}]}}]}}}}`
+	}
+	client := &reviewThreadClient{pages: pages}
+	threads, err := readLandingReviewThreads(t.Context(), client, "example/repo", 7, &LandOptions{HeadSHA: head, TargetBranch: "develop"})
+	if err != nil {
+		t.Fatalf("readLandingReviewThreads(12 pages) error = %v, want nil", err)
+	}
+	if len(threads) != pageCount || threads[pageCount-1].ID != "t-12" {
+		t.Fatalf("threads = %d (last=%+v), want %d with last t-12", len(threads), threads[len(threads)-1], pageCount)
+	}
+
+	cycleClient := &reviewThreadClient{pages: []string{
+		`{"repository":{"pullRequest":{"number":7,"headRefOid":"` + head + `","baseRefName":"develop","headRepository":{"nameWithOwner":"example/repo"},"repository":{"nameWithOwner":"example/repo"},"reviewThreads":{"pageInfo":{"hasNextPage":true,"endCursor":"c1"},"nodes":[]}}}}`,
+		`{"repository":{"pullRequest":{"number":7,"headRefOid":"` + head + `","baseRefName":"develop","headRepository":{"nameWithOwner":"example/repo"},"repository":{"nameWithOwner":"example/repo"},"reviewThreads":{"pageInfo":{"hasNextPage":true,"endCursor":"c2"},"nodes":[]}}}}`,
+		`{"repository":{"pullRequest":{"number":7,"headRefOid":"` + head + `","baseRefName":"develop","headRepository":{"nameWithOwner":"example/repo"},"repository":{"nameWithOwner":"example/repo"},"reviewThreads":{"pageInfo":{"hasNextPage":true,"endCursor":"c1"},"nodes":[]}}}}`,
+	}}
+	if _, err := readLandingReviewThreads(t.Context(), cycleClient, "example/repo", 7, &LandOptions{HeadSHA: head, TargetBranch: "develop"}); err == nil || !strings.Contains(err.Error(), "repeated a pagination cursor") {
+		t.Fatalf("readLandingReviewThreads(cycle) error = %v, want repeated cursor error", err)
+	}
 }

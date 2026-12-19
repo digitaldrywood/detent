@@ -98,10 +98,14 @@ func TestSecurityAuditReadOnlyCommitTreeTools(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repo, "pkg", "file.go"), []byte("package pkg\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repo, "big.txt"), []byte(strings.Repeat("0123456789abcdef\n", (securityAuditMaxReadBuffer/17)+200)), 0o644); err != nil {
+	const bigPrefixLines = (512*1024)/17 + 200
+	if err := os.WriteFile(filepath.Join(repo, "big.txt"), []byte(strings.Repeat("0123456789abcdef\n", bigPrefixLines)+"TAIL_LINE_MARKER\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	runGit("add", ".gitignore", "middleware.go", "long.txt", "pkg/file.go", "big.txt")
+	if err := os.WriteFile(filepath.Join(repo, "huge_line.txt"), []byte(strings.Repeat("a", 2<<20)+"\nTAIL_AFTER_HUGE_LINE\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".gitignore", "middleware.go", "long.txt", "pkg/file.go", "big.txt", "huge_line.txt")
 	runGit("commit", "-m", "add middleware")
 	baseSHA := runGit("rev-parse", "HEAD")
 	runGit("update-index", "--add", "--cacheinfo", "160000,"+baseSHA+",submod")
@@ -137,9 +141,18 @@ func TestSecurityAuditReadOnlyCommitTreeTools(t *testing.T) {
 					t.Fatalf("read_repo_file(%q) unexpectedly succeeded: %+v, %v", bad, res, err)
 				}
 			}
+			tailArgs, _ := json.Marshal(map[string]any{"path": "big.txt", "start_line": bigPrefixLines + 1, "end_line": bigPrefixLines + 5})
+			res, err = handler(ctx, AgentToolCall{Name: "read_repo_file", Arguments: tailArgs})
+			if err != nil || !res.Success || !strings.Contains(res.Content, "TAIL_LINE_MARKER") {
+				t.Fatalf("read_repo_file(big.txt tail past 512KiB) = %+v, %v", res, err)
+			}
+			res, err = handler(ctx, AgentToolCall{Name: "read_repo_file", Arguments: json.RawMessage(`{"path":"huge_line.txt","start_line":2,"end_line":2}`)})
+			if err != nil || !res.Success || !strings.Contains(res.Content, "2: TAIL_AFTER_HUGE_LINE") || strings.Contains(res.Content, "truncated") {
+				t.Fatalf("read_repo_file(huge_line.txt line 2) = %+v, %v", res, err)
+			}
 			res, err = handler(ctx, AgentToolCall{Name: "read_repo_file", Arguments: json.RawMessage(`{"path":"big.txt","start_line":200000}`)})
-			if err != nil || !res.Success || !strings.Contains(res.Content, "read limit") || !strings.Contains(res.Content, "total line count unknown") {
-				t.Fatalf("read_repo_file(big.txt past limit) = %+v, %v", res, err)
+			if err != nil || !res.Success || !strings.Contains(res.Content, "has ") {
+				t.Fatalf("read_repo_file(big.txt past EOF) = %+v, %v", res, err)
 			}
 			res, err = handler(ctx, AgentToolCall{Name: "search_repo", Arguments: json.RawMessage(`{"pattern":"RequireInventoryManage"}`)})
 			if err != nil || !res.Success || !strings.Contains(res.Content, "middleware.go:2:") {
