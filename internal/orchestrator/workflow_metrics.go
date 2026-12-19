@@ -807,31 +807,6 @@ func workflowLaneEntryMatchesCurrent(issue connector.Issue, event store.Workflow
 	return blockedEntryMatchesCurrent(issue, workflowLaneTransitionAt(event))
 }
 
-func BlockedIssueHasCurrentRecoveryPredicate(
-	issue connector.Issue,
-	phaseName string,
-	reason string,
-	enteredAt time.Time,
-	metadataJSON string,
-) bool {
-	if normalizeState(issue.State) != normalizeState(blockedStatusState) ||
-		normalizeState(phaseName) != normalizeState(blockedStatusState) {
-		return false
-	}
-	metadata, ok := workflowLaneMetadataFromJSON(metadataJSON)
-	if !workflowLaneEntryMatchesCurrent(issue, store.WorkflowPhaseEvent{StartedAt: enteredAt, MetadataJSON: metadataJSON}) {
-		return false
-	}
-	if reason == attemptAllowanceExhaustedReason && ok && metadata.PullRequest != nil &&
-		metadata.PullRequest.Number > 0 && strings.TrimSpace(metadata.PullRequest.HeadSHA) != "" {
-		return true
-	}
-	return ok &&
-		metadata.BlockedRecovery != nil &&
-		strings.TrimSpace(metadata.BlockedRecovery.Owner) != "" &&
-		strings.TrimSpace(metadata.BlockedRecovery.Predicate) != ""
-}
-
 func workflowLaneMetadataWithActionSignature(metadata workflowLaneMetadata, action string, signature string) workflowLaneMetadata {
 	action = strings.TrimSpace(action)
 	signature = strings.TrimSpace(signature)

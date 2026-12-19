@@ -27,7 +27,7 @@ import (
 
 func TestProviderIdentityFailureDoesNotCancelTurn(t *testing.T) {
 	t.Parallel()
-	for _, role := range []string{"implementation", "validator", "triage"} {
+	for _, role := range []string{"implementation", "validator"} {
 		for _, tc := range []struct {
 			name string
 			err  error
@@ -59,14 +59,6 @@ func TestProviderIdentityFailureDoesNotCancelTurn(t *testing.T) {
 				}
 				issue := connector.Issue{ID: "2626", Identifier: "digitaldrywood/detent#2626"}
 				switch role {
-				case "triage":
-					result, err := r.Run(t.Context(), RunRequest{Issue: issue, Mode: RunModeTriage})
-					if err != nil {
-						t.Fatalf("Run triage: %v", err)
-					}
-					if result.FinalState != FinalStateCompleted || !strings.Contains(result.Output, "continued") {
-						t.Fatalf("result = %+v", result)
-					}
 				case "validator":
 					result, err := r.Validate(t.Context(), testValidatorRequest(issue))
 					if err != nil {

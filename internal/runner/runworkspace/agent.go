@@ -17,7 +17,6 @@ const (
 	RunModePlan      = "plan"
 	RunModeMerge     = "merge"
 	RunModeRoutine   = "routine"
-	RunModeTriage    = "triage"
 
 	RoleCode    = "code"
 	RolePlan    = "plan"
@@ -43,8 +42,6 @@ func NormalizeRunMode(mode string) string {
 		return RunModeMerge
 	case RunModeRoutine:
 		return RunModeRoutine
-	case RunModeTriage:
-		return RunModeTriage
 	default:
 		return RunModeImplement
 	}

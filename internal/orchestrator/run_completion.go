@@ -275,7 +275,7 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 	if o.handleWorkspaceResourceExhaustion(ctx, state, event, running) {
 		return
 	}
-	if running.CompletionLane != "" && running.Mode != runpkg.RunModeTriage {
+	if running.CompletionLane != "" {
 		if event.Err == nil && o.completeNativeLandingRun(ctx, state, event, running) {
 			return
 		}
@@ -366,7 +366,7 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		o.deferBackendCapacityProbe(ctx, state, running, event.CompletedAt, event.Err)
 	}
 
-	if running.Mode != runpkg.RunModeTriage && workspaceIssueTerminal(running.Issue, o.cfg.TerminalStates) {
+	if workspaceIssueTerminal(running.Issue, o.cfg.TerminalStates) {
 		if mergeControl && o.completeLatestTerminalMergeWorkerResult(ctx, state, event, running) {
 			return
 		}
@@ -390,11 +390,7 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		}
 		return
 	}
-	if (!nativeCompletion || running.Mode == runpkg.RunModeTriage) && o.handlePreTurnFailure(ctx, state, event, running) {
-		return
-	}
-	if running.Mode == runpkg.RunModeTriage {
-		o.finishAttemptTriage(ctx, state, event, running)
+	if !nativeCompletion && o.handlePreTurnFailure(ctx, state, event, running) {
 		return
 	}
 	if !nativeCompletion && o.completeRecordedInstanceBlockers(ctx, state, event, running) {

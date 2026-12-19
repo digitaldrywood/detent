@@ -203,7 +203,7 @@ func TestCompletedDependencyWaitAdmitsPrerequisiteAfterRestart(t *testing.T) {
 			cfg := normalizeConfig(Config{Project: scheduler.ProjectCandidate{ID: "detent"}, MaxConcurrentAgents: 1, PrioritizeUnblockers: true, ActiveStates: []string{"Todo", "In Progress", "Rework", "Merging"}, TerminalStates: []string{"Done"}, DispatchPriorityByState: []string{"Merging", "Rework", "In Progress", "Todo"}})
 			backend := newRuntimeFixture()
 			attempts := backend
-			attemptID, err := attempts.StartWorkAttempt(ctx, store.WorkAttemptStart{ProjectID: cfg.Project.ID, IssueID: issue.ID, Identifier: issue.Identifier, WorkerType: workAttemptWorkerType(issue, runpkg.RunModeImplement), Lane: issue.State, StartedAt: now.Add(-time.Minute)})
+			attemptID, err := attempts.StartWorkAttempt(ctx, store.WorkAttemptStart{ProjectID: cfg.Project.ID, IssueID: issue.ID, Identifier: issue.Identifier, WorkerType: workAttemptWorkerType(issue), Lane: issue.State, StartedAt: now.Add(-time.Minute)})
 			if err != nil {
 				t.Fatal(err)
 			}

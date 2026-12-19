@@ -2453,10 +2453,6 @@ func (s *runnerRun) prepareRecoveryAndPolicy(ctx context.Context) (RunResult, bo
 		}
 		s.req.ResumeState, s.req.RetryMode = store.AgentResumeState{}, RetryModeFresh
 	}
-	if s.mode == RunModeTriage {
-		result, err := s.runTriage(ctx)
-		return result, true, err
-	}
 	if !s.nativeLanding && s.mode == RunModeMerge && mergeFastPathCheckedHead(s.req.Issue) && s.req.MergeRefreshHeadSHA != s.req.Issue.PullRequest.HeadSHA {
 		s.r.logWorkerEvent(s.req.Issue, "worker_merge_fast_path_checked_head",
 			telemetry.WorkAttemptIDKey, s.req.WorkAttemptID,

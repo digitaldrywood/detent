@@ -226,19 +226,6 @@ func TestBoardIdentityDispatchParity(t *testing.T) {
 				}
 			})
 		}
-
-		triageIssue := connector.Issue{State: "Todo"}
-		triageBoard, err := resolver.IdentityForMode(triageIssue, RunModeTriage)
-		if err != nil {
-			t.Fatalf("IdentityForMode(triage) error = %v", err)
-		}
-		triageCap, err := r.DispatchCapacity(t.Context(), RunRequest{Issue: triageIssue, Mode: RunModeTriage, ProviderReports: reports})
-		if err != nil {
-			t.Fatalf("DispatchCapacity(triage) error = %v", err)
-		}
-		if triageBoard.Role != triageCap.Role || triageBoard.BackendID != triageCap.Backend || triageBoard.Model() != triageCap.Model {
-			t.Fatalf("triage parity mismatch: board=%+v capacity=%+v", triageBoard, triageCap)
-		}
 	})
 
 	t.Run("unstaged rework and merge inherit stages.code.backend while read-only roles fall back", func(t *testing.T) {

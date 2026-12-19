@@ -57,7 +57,6 @@ const (
 	RunModePlan      = runworkspace.RunModePlan
 	RunModeMerge     = runworkspace.RunModeMerge
 	RunModeRoutine   = runworkspace.RunModeRoutine
-	RunModeTriage    = runworkspace.RunModeTriage
 
 	RunOutputMergeFastPathClean       = "merge_fast_path_clean"
 	RunOutputMergeFastPathCheckedHead = "merge_fast_path_checked_head"
@@ -559,7 +558,6 @@ type RunRequest struct {
 	DeferExecutionFinish     bool
 	NativeReviewContinuation *NativeReviewContinuation
 	NativeLandingRework      *tracker.NativeChangeReference
-	TriageContext            string
 
 	// ProviderReports supplies the scheduling snapshot; dispatch never starts an agent.
 	ProviderReports           []providercapacity.Report

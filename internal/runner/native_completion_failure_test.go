@@ -534,17 +534,15 @@ budget:
 			t.Fatalf("final usage cost = %f, want built-in rate cost 0.001605", cost)
 		}
 	}
-	for _, mode := range []string{RunModeImplement, RunModeTriage} {
-		t.Run(mode+"/clean", func(t *testing.T) {
-			checkPricingReload(t, workspace.KindLocalGit, mode, cleanSource, budget.DefaultPricingTable())
-		})
-		t.Run(mode+"/conflicting", func(t *testing.T) {
-			checkPricingReload(t, workspace.KindLocalGit, mode, conflictingSource, approvedPricingTable)
-		})
-		t.Run(mode+"/filesystem", func(t *testing.T) {
-			checkPricingReload(t, workspace.KindFilesystem, mode, cleanSource, budget.DefaultPricingTable())
-		})
-	}
+	t.Run(RunModeImplement+"/clean", func(t *testing.T) {
+		checkPricingReload(t, workspace.KindLocalGit, RunModeImplement, cleanSource, budget.DefaultPricingTable())
+	})
+	t.Run(RunModeImplement+"/conflicting", func(t *testing.T) {
+		checkPricingReload(t, workspace.KindLocalGit, RunModeImplement, conflictingSource, approvedPricingTable)
+	})
+	t.Run(RunModeImplement+"/filesystem", func(t *testing.T) {
+		checkPricingReload(t, workspace.KindFilesystem, RunModeImplement, cleanSource, budget.DefaultPricingTable())
+	})
 
 	for _, host := range []struct {
 		name, source string
