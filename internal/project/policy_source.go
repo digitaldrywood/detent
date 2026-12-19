@@ -61,7 +61,9 @@ func repositoryPolicySource(ctx context.Context, cfg globalconfig.Project, workf
 		return workflow, nil
 	}
 	provenance := &policy.RepositorySource{Repository: repository, Commit: revision}
-	remote, err := runWorkflowGit(ctx, cfg.Workdir, "ls-remote", "--symref", "origin", "HEAD")
+	lsCtx, cancel := context.WithTimeout(ctx, workflowGitLSRemoteTimeout)
+	defer cancel()
+	remote, err := runWorkflowGit(lsCtx, cfg.Workdir, "ls-remote", "--symref", "origin", "HEAD")
 	if err != nil {
 		return workflow, nil
 	}

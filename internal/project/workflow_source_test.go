@@ -1007,6 +1007,43 @@ func TestRunWorkflowGitCancellation(t *testing.T) {
 	}
 }
 
+func TestWorkflowGitRefSourceLSRemoteTimeout(t *testing.T) {
+	binDir := installWorkflowGitHelper(t)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv(workflowGitHelperModeEnv, "blocking")
+
+	origTimeout := workflowGitLSRemoteTimeout
+	workflowGitLSRemoteTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { workflowGitLSRemoteTimeout = origTimeout })
+
+	listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, acceptErr := listener.AcceptTCP()
+		if acceptErr == nil {
+			accepted <- conn
+		}
+	}()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		select {
+		case conn := <-accepted:
+			_ = conn.Close()
+		default:
+		}
+	})
+	t.Setenv(workflowGitHelperAddressEnv, listener.Addr().String())
+
+	source := workflowGitRefSource{sourceRoot: binDir, ref: "origin/HEAD", path: "WORKFLOW.md"}
+	_, err = source.revision(t.Context())
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("revision() error = %v, want context.DeadlineExceeded", err)
+	}
+}
+
 func runBlockingWorkflowGitHelper() int {
 	connection, err := net.Dial("tcp", os.Getenv(workflowGitHelperAddressEnv))
 	if err != nil {

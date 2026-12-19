@@ -456,9 +456,13 @@ func (s workflowGitRefSource) readLocalFile(filename string) ([]byte, error) {
 	return raw, errors.Join(readErr, root.Close())
 }
 
+var workflowGitLSRemoteTimeout = 30 * time.Second
+
 func (s workflowGitRefSource) revision(ctx context.Context) (string, error) {
 	if s.ref == "origin/HEAD" {
-		remote, err := runWorkflowGit(ctx, s.sourceRoot, "ls-remote", "--exit-code", "origin", "HEAD")
+		lsCtx, cancel := context.WithTimeout(ctx, workflowGitLSRemoteTimeout)
+		defer cancel()
+		remote, err := runWorkflowGit(lsCtx, s.sourceRoot, "ls-remote", "--exit-code", "origin", "HEAD")
 		if err != nil {
 			return "", fmt.Errorf("resolve remote default workflow: %w", err)
 		}
