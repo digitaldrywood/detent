@@ -15,21 +15,109 @@ import (
 const ForceFileTokenStorageEnv = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
 
 func ApplyHomeEnvironment(cmd *exec.Cmd, home string) error {
-	if home == "" {
-		return nil
-	}
-	if err := ensureDarwinKeychains(runtime.GOOS, home, os.UserHomeDir); err != nil {
-		return err
-	}
-	procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: map[string]string{
-		"HOME":                   home,
-		ForceFileTokenStorageEnv: "1",
-	}})
-	return nil
+	return applyHomeEnvironment(cmd, runtime.GOOS, home, os.UserHomeDir, os.UserCacheDir)
 }
 
 func (b *AgentBackend) applyHomeEnvironment(cmd *exec.Cmd) error {
 	return ApplyHomeEnvironment(cmd, b.options.Home)
+}
+
+func applyHomeEnvironment(
+	cmd *exec.Cmd,
+	goos string,
+	home string,
+	userHomeDir func() (string, error),
+	userCacheDir func() (string, error),
+) error {
+	if home == "" {
+		return nil
+	}
+	if err := ensureDarwinKeychains(goos, home, userHomeDir); err != nil {
+		return err
+	}
+	if cmd == nil {
+		return nil
+	}
+	variables := map[string]string{
+		"HOME":                   home,
+		ForceFileTokenStorageEnv: "1",
+	}
+	preserveGoCacheDefaults(variables, cmd.Environ(), goos, userHomeDir, userCacheDir)
+	procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: variables})
+	return nil
+}
+
+func preserveGoCacheDefaults(
+	variables map[string]string,
+	current []string,
+	goos string,
+	userHomeDir func() (string, error),
+	userCacheDir func() (string, error),
+) {
+	existing := environmentValues(current, goos)
+	needGoCache := !hasEnvironmentValue(existing, "GOCACHE", goos)
+	needLintCache := !hasEnvironmentValue(existing, "GOLANGCI_LINT_CACHE", goos)
+	if (needGoCache || needLintCache) && userCacheDir != nil {
+		if cacheDir, err := userCacheDir(); err == nil && strings.TrimSpace(cacheDir) != "" {
+			cleanCacheDir := filepath.Clean(cacheDir)
+			if needGoCache {
+				variables["GOCACHE"] = filepath.Join(cleanCacheDir, "go-build")
+			}
+			if needLintCache {
+				variables["GOLANGCI_LINT_CACHE"] = filepath.Join(cleanCacheDir, "golangci-lint")
+			}
+		}
+	}
+	if !hasEnvironmentValue(existing, "GOMODCACHE", goos) {
+		if modCache := defaultGoModCache(existing, goos, userHomeDir); modCache != "" {
+			variables["GOMODCACHE"] = modCache
+		}
+	}
+}
+
+func defaultGoModCache(existing map[string]string, goos string, userHomeDir func() (string, error)) string {
+	if gopath := environmentValue(existing, "GOPATH", goos); gopath != "" {
+		for _, entry := range filepath.SplitList(gopath) {
+			if trimmed := strings.TrimSpace(entry); trimmed != "" {
+				return filepath.Join(filepath.Clean(trimmed), "pkg", "mod")
+			}
+		}
+	}
+	if userHomeDir == nil {
+		return ""
+	}
+	userHome, err := userHomeDir()
+	if err != nil || strings.TrimSpace(userHome) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Clean(userHome), "go", "pkg", "mod")
+}
+
+func environmentValues(env []string, goos string) map[string]string {
+	values := make(map[string]string, len(env))
+	for _, entry := range env {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		values[environmentKey(key, goos)] = value
+	}
+	return values
+}
+
+func environmentValue(values map[string]string, key, goos string) string {
+	return strings.TrimSpace(values[environmentKey(key, goos)])
+}
+
+func hasEnvironmentValue(values map[string]string, key, goos string) bool {
+	return environmentValue(values, key, goos) != ""
+}
+
+func environmentKey(key, goos string) string {
+	if goos == "windows" {
+		return strings.ToUpper(key)
+	}
+	return key
 }
 
 func ensureDarwinKeychains(goos, customHome string, userHomeDir func() (string, error)) error {
