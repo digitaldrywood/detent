@@ -108,9 +108,10 @@ func TestNativeSourceRework(t *testing.T) {
 			c.SecurityAudit = &tracker.SecurityAuditReview{VersionID: "v2", Verdict: "rework", Run: securityaudit.Run{HeadSHA: "head2"}}
 		}},
 		{name: "wait", change: func(c *NativeChange) { c.Validator.Verdict = "wait" }},
-		{name: "infrastructure", change: func(c *NativeChange) { c.Error = "provider unavailable" }},
-		{name: "review infrastructure", change: func(c *NativeChange) { c.ImplementationReviewError = "provider unavailable" }},
-		{name: "source custody", change: func(c *NativeChange) { c.VersionError = "source unavailable" }},
+		{name: "infrastructure without findings", change: func(c *NativeChange) { c.Validator = nil; c.Error = "provider unavailable" }},
+		{name: "review infrastructure without findings", change: func(c *NativeChange) { c.Validator = nil; c.ImplementationReviewError = "provider unavailable" }},
+		{name: "review infrastructure does not suppress confirmed findings", want: true, change: func(c *NativeChange) { c.ImplementationReviewError = "provider unavailable" }},
+		{name: "source custody unpublished", change: func(c *NativeChange) { c.VersionID = ""; c.VersionError = "source unavailable" }},
 		{name: "stale policy", change: func(c *NativeChange) { c.VersionError, c.VersionCode = "stale policy", "policy_mismatch" }},
 		{name: "landing failure", change: func(c *NativeChange) { c.Landing = &NativeLanding{GateFailed: true} }},
 		{name: "blocked", message: "```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: Supply access\n```"},

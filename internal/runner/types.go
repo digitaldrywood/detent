@@ -611,6 +611,8 @@ type RunRequest struct {
 	attemptDiffBase           string
 	validationEvidenceSource  AttemptDiffSource
 	reviewSource              func(context.Context, *RunResult, *retainedReviewWorkspace) (string, error)
+	restoredReviewInstruction string
+	restoredReviewHandoff     *freshSessionHandoff
 	retainedReview            *retainedReviewWorkspace
 	phaseReceipts             bool
 	phaseContinuation         *tracker.NativePhaseContinuation

@@ -35,7 +35,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workpad"
 	"github.com/digitaldrywood/detent/internal/workspace"
-	"github.com/digitaldrywood/detent/internal/workspace/checkpoint"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
@@ -600,6 +599,51 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 			}
 			if result.retainedReview != nil {
 				result.WorkspaceBranch = result.retainedReview.info.Branch
+			}
+		}
+	}
+	if runErr == nil && req.NativeReviewContinuation != nil && req.reviewSource != nil {
+		disposition := NativeDispositionFromMessage(result.FinalMessage)
+		blocked := disposition != nil && disposition.Status == "blocked"
+		if !blocked {
+			continuation := req.NativeReviewContinuation
+			feedback, reviewErr := req.reviewSource(guarded, &result, result.retainedReview)
+			plan := classifySourceRepair(sourceRepairInput{
+				ctx:      guarded,
+				req:      req,
+				change:   result.NativeChange,
+				message:  result.FinalMessage,
+				version:  continuation.Source.VersionID,
+				head:     continuation.Source.HeadSHA,
+				feedback: feedback,
+				err:      reviewErr,
+			})
+			if plan.disposition == repairDispositionSource {
+				if iteration, ok := req.Execution.(NativeSourceIterationExecution); ok {
+					expected := continuation.Source
+					if result.NativeChange != nil && result.NativeChange.ChangeID != "" {
+						expected = tracker.NativeChangeReference{
+							ChangeID:  result.NativeChange.ChangeID,
+							VersionID: result.NativeChange.VersionID,
+							HeadSHA:   result.NativeChange.HeadSHA,
+						}
+					}
+					if err := iteration.PrepareSourceIteration(guarded, expected); err != nil {
+						runErr = errors.Join(reviewErr, err)
+					} else {
+						handoff := sourceReviewRepairHandoff(req, reviewErr, feedback, result.NativeChange, result.FinalMessage)
+						sourceReviewed = false
+						req.NativeReviewContinuation = nil
+						req.retainedReview = nil
+						req.restoredReviewInstruction = plan.instruction
+						req.restoredReviewHandoff = &handoff
+						result = RunResult{}
+					}
+				} else {
+					runErr = reviewErr
+				}
+			} else {
+				runErr = reviewErr
 			}
 		}
 	}
@@ -1389,13 +1433,20 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 	}
 	cancellation := executionCancellation(req)
 	completionErr = errors.Join(completionErr, cancellation)
-	if incomplete != nil && cancellation == nil && ctx.Err() == nil {
-		return false, &sourceRepair{err: completionErr, incomplete: incomplete}
+	plan := classifySourceRepair(sourceRepairInput{
+		ctx:        ctx,
+		req:        req,
+		head:       checkpoint.HeadSHA,
+		err:        finalizationErr,
+		incomplete: incomplete,
+		checkpoint: &checkpoint,
+	})
+	if plan.disposition == repairDispositionIncompleteEvidence {
+		return false, &sourceRepair{err: completionErr, output: plan.instruction, incomplete: plan.incomplete}
 	}
-	if finalizationErr != nil && cancellation == nil && ctx.Err() == nil &&
-		isSourceFixableFinalizationError(finalizationErr) &&
+	if plan.disposition == repairDispositionSource &&
 		req.reviewSource != nil && (!agentResumeEmpty(resume) || issue.PhaseSource != nil && req.retainedReview != nil) {
-		return false, &sourceRepair{err: finalizationErr, output: finalizationErr.Error()}
+		return false, &sourceRepair{err: finalizationErr, output: plan.instruction}
 	}
 	if completionErr != nil || checkpoint.WorktreeState != "clean" || req.retainCheckpoint || ctx.Err() != nil {
 		return false, errors.Join(completionErr, context.Cause(ctx))
@@ -1406,17 +1457,6 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 		}
 	}
 	return true, nil
-}
-
-func isSourceFixableFinalizationError(err error) bool {
-	if err == nil || errors.Is(err, ErrExecutionAuthorityUnavailable) {
-		return false
-	}
-	if errors.Is(err, checkpoint.ErrUnsafe) {
-		return true
-	}
-	var validationErr *workspace.ValidationError
-	return errors.As(err, &validationErr)
 }
 
 func NativeReviewConversationRefusal(recovery tracker.NativeRecovery) string {

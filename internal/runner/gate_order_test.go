@@ -910,7 +910,7 @@ func TestPostApprovalProjectGateInSessionRetry(t *testing.T) {
 func TestProjectGateReworkPromptBoundsAndRedactsOutput(t *testing.T) {
 	t.Parallel()
 	oversized := strings.Repeat("x", tracker.NativeFinalizationTextLimit*2) + "\nAuthorization: Bearer secret-token-value\nFAIL TestTail"
-	prompt := projectGateReworkPrompt(&workspace.ValidationError{
+	prompt := formatSourceCommandInstruction("ver_1", "head_1", &workspace.ValidationError{
 		Stage: workspace.ValidationStageSourceFinalization,
 		Result: gate.CommandResult{
 			Command:  "make pr-gate",
@@ -919,12 +919,12 @@ func TestProjectGateReworkPromptBoundsAndRedactsOutput(t *testing.T) {
 		},
 		Output: oversized,
 		Err:    errors.New("exit status 2"),
-	})
+	}, nil)
 	if strings.Contains(prompt, "secret-token-value") {
 		t.Fatalf("prompt leaked secret token:\n%s", prompt)
 	}
-	if !strings.Contains(prompt, "Command: make pr-gate") || !strings.Contains(prompt, "Exit code: 2") {
-		t.Fatalf("prompt missing command or exit code:\n%s", prompt)
+	if !strings.Contains(prompt, "Version: ver_1") || !strings.Contains(prompt, "Head: head_1") || !strings.Contains(prompt, "Command: make pr-gate") || !strings.Contains(prompt, "Exit code: 2") {
+		t.Fatalf("prompt missing version, head, command, or exit code:\n%s", prompt)
 	}
 	if len(prompt) > tracker.NativeFinalizationTextLimit+1024 {
 		t.Fatalf("prompt length = %d, expected bounded output", len(prompt))
@@ -944,8 +944,8 @@ func TestRetryableProjectGateFailureRejectsIndependentBaseFailure(t *testing.T) 
 		Output: "FAIL TestPreexistingOnBase",
 		Err:    errors.New("exit status 2"),
 	}
-	if _, ok := retryableProjectGateFailure(failedStep("validation", valErr)); ok {
-		t.Fatal("retryableProjectGateFailure() = true for confirmed independent base failure, want false")
+	if plan := classifySourceRepair(sourceRepairInput{err: failedStep("validation", valErr)}); plan.disposition == repairDispositionSource {
+		t.Fatalf("classifySourceRepair() = %v for confirmed independent base failure, want non-source disposition", plan.disposition)
 	}
 }
 
