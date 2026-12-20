@@ -27,6 +27,9 @@ func dispatchWaitStateForIssue(issueID string, state *State, dueRetries map[stri
 	_, running := state.Running[issueID]
 	_, retry := state.Retry[issueID]
 	_, claimed := state.Claimed[issueID]
+	if !claimed {
+		_, claimed = state.pendingClaimReleases[issueID]
+	}
 	blocked, parked := state.Blocked[issueID]
 	return dispatchWaitState{DueRetry: due, Running: running, RetryPending: retry, Claimed: claimed, Blocked: parked && blocked.Source == BlockedSourceOperatorStop}
 }

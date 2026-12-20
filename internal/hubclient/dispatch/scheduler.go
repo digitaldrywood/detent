@@ -288,6 +288,10 @@ func (s *Scheduler) AdoptClaim(ctx context.Context, issue connector.Issue, _ tim
 	var nativeLease tracker.NativeLease
 	var hasNativeLease bool
 	if native, exists := s.nativeClaims[strings.TrimSpace(issue.ID)]; exists {
+		if native.releasing || native.lost {
+			s.mu.Unlock()
+			return orchestrator.Claimed{}, orchestrator.ErrSchedulingClaimLost
+		}
 		issue.IsolationPolicy = native.lease.IsolationPolicy
 		localDeadline = native.deadline
 		serverTimeLocal = native.serverTimeLocal
@@ -397,8 +401,12 @@ func (s *Scheduler) ReleaseClaim(ctx context.Context, issueID string, reason str
 	s.mu.Lock()
 	native, isNative := s.nativeClaims[issueID]
 	lease, ok := s.claims[issueID]
-	if isNative && native.execution != nil {
-		native.execution.RetainCompletion()
+	if isNative {
+		native.releasing = true
+		s.nativeClaims[issueID] = native
+		if native.execution != nil {
+			native.execution.RetainCompletion()
+		}
 	}
 	s.mu.Unlock()
 	if !ok || !isNative {

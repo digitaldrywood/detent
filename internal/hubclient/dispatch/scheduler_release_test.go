@@ -7,8 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/connector"
 	hubapi "github.com/digitaldrywood/detent/internal/hubclient/api"
 	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
+	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -212,6 +214,101 @@ func TestNativeLeaseHasAttempt(t *testing.T) {
 			got := nativeLeaseHasAttempt(lease, tracker.NativeRecovery{Attempts: test.attempts})
 			if got != test.want {
 				t.Fatalf("nativeLeaseHasAttempt() = %t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
+func TestAdoptClaimRefusesReleasingOrBoundNativeClaim(t *testing.T) {
+	t.Parallel()
+	lease := tracker.NativeLease{
+		ID:           "lease_example",
+		WorkItemID:   "wi_example",
+		FencingToken: 7,
+	}
+	issue := connector.Issue{ID: "wi_example", Identifier: "owner/repository#344", State: "Rework"}
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name           string
+		setup          func(s *Scheduler)
+		wantClaimLost  bool
+		wantRetained   bool
+		releaseAfterOK bool
+	}{
+		{
+			name: "fresh native claim is not refused as lost",
+			setup: func(s *Scheduler) {
+				s.claims[issue.ID] = nativeTrackerLease(lease)
+				s.nativeClaims[issue.ID] = nativeClaim{lease: lease}
+			},
+			wantClaimLost: false,
+		},
+		{
+			name: "transient ReleaseClaim failure blocks AdoptClaim reuse",
+			setup: func(s *Scheduler) {
+				exec := &releaseDeadlineExecution{finishErr: &hubapi.APIError{Status: http.StatusServiceUnavailable, Code: "unavailable"}}
+				s.claims[issue.ID] = nativeTrackerLease(lease)
+				s.nativeClaims[issue.ID] = nativeClaim{lease: lease, execution: exec}
+				if err := s.ReleaseClaim(t.Context(), issue.ID, "orchestrator_release"); err == nil {
+					t.Fatal("initial ReleaseClaim() = nil, want transient error")
+				}
+				if !exec.retained {
+					t.Fatal("initial ReleaseClaim did not call RetainCompletion")
+				}
+				exec.finishErr = nil
+			},
+			wantClaimLost:  true,
+			wantRetained:   true,
+			releaseAfterOK: true,
+		},
+		{
+			name: "releasing native claim without execution refuses AdoptClaim",
+			setup: func(s *Scheduler) {
+				s.claims[issue.ID] = nativeTrackerLease(lease)
+				s.nativeClaims[issue.ID] = nativeClaim{lease: lease, releasing: true}
+			},
+			wantClaimLost: true,
+		},
+		{
+			name: "lost native claim refuses AdoptClaim",
+			setup: func(s *Scheduler) {
+				s.claims[issue.ID] = nativeTrackerLease(lease)
+				s.nativeClaims[issue.ID] = nativeClaim{lease: lease, lost: true}
+			},
+			wantClaimLost: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := &Scheduler{
+				claims:        map[string]tracker.Lease{},
+				nativeClaims:  map[string]nativeClaim{},
+				claimPolicies: map[string]claimPolicy{},
+			}
+			tc.setup(s)
+
+			_, err := s.AdoptClaim(t.Context(), issue, now)
+			if tc.wantClaimLost {
+				if !errors.Is(err, orchestrator.ErrSchedulingClaimLost) {
+					t.Fatalf("AdoptClaim() error = %v, want %v", err, orchestrator.ErrSchedulingClaimLost)
+				}
+			} else if errors.Is(err, orchestrator.ErrSchedulingClaimLost) {
+				t.Fatalf("AdoptClaim() error = %v, did not want ErrSchedulingClaimLost", err)
+			}
+
+			if tc.wantRetained {
+				if _, ok := s.nativeClaims[issue.ID]; !ok {
+					t.Fatal("releasing claim was evicted before retry succeeded")
+				}
+			}
+			if tc.releaseAfterOK {
+				if err := s.ReleaseClaim(t.Context(), issue.ID, "orchestrator_release"); err != nil {
+					t.Fatalf("retry ReleaseClaim() error = %v, want nil", err)
+				}
+				if _, ok := s.nativeClaims[issue.ID]; ok {
+					t.Fatal("claim remained after retry ReleaseClaim succeeded")
+				}
 			}
 		})
 	}

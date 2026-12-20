@@ -1724,6 +1724,9 @@ func (o *Orchestrator) releaseClaimWithRetry(ctx context.Context, state *State, 
 }
 
 func (o *Orchestrator) releaseExecutionClaimWithRetry(ctx context.Context, state *State, issue connector.Issue, issueID string, reason string, execution runpkg.Execution) error {
+	if execution == nil {
+		execution, _ = o.activeSchedulingExecution(issueID)
+	}
 	if state != nil {
 		delete(state.Claimed, issueID)
 	}
