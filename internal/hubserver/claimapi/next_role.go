@@ -169,7 +169,7 @@ func resolveNextProviderRequirement(
 		return req, true
 	}
 	if resumedFromReceipt {
-		if configured {
+		if configured || !requireConfigured {
 			if req, ok := resolveForRole(role); ok {
 				return req, true, true
 			}

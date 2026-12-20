@@ -23,6 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/orgsettings"
 	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgstoretest"
@@ -986,6 +987,74 @@ func TestNextUnreceiptedRoleSubscriptionTelemetryDoesNotBlock(t *testing.T) {
 	}
 	if stored.Reservation.Role != runner.RoleSecurityAudit || stored.Reservation.Backend != "claude" {
 		t.Fatalf("stored reservation = %+v, want role=%q backend=%q", stored.Reservation.Requirement, runner.RoleSecurityAudit, "claude")
+	}
+}
+
+func TestNextUnreceiptedRoleDefaultBackendRetainsRankAcrossReceipt(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	repo, _ := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), pgstoretest.SmallPool())
+	f := newNextRoleTestFixture(t, repo, "org_default_rank", now)
+	defaults := orgsettings.ModelDefaults()
+	f.deps.ProjectModel = func(_ context.Context, _ projectstore.Settings, _ ...policystore.OrganizationModels) (projectsettings.ModelSelection, error) {
+		return projectsettings.ModelSelection{Effective: defaults, Configured: false}, nil
+	}
+	highProject := tracker.ProjectID("prj_def_high")
+	lowProject := tracker.ProjectID("prj_def_low")
+	highPolicy := f.seedProject(t, highProject, 0, policy.Gates{
+		Kind:            "command",
+		SecurityAudit:   true,
+		AutomatedReview: gate.AutomatedReviewRequired,
+	}, defaults)
+	lowPolicy := f.seedProject(t, lowProject, 1, policy.Gates{
+		Kind:            "command",
+		AutomatedReview: gate.AutomatedReviewOff,
+	}, defaults)
+	highItem := f.seedWorkItem(t, highProject, "wi_def_high", 1, "In Progress")
+	_ = f.seedWorkItem(t, lowProject, "wi_def_low", 1, "In Progress")
+
+	codexReport := providercapacity.Report{
+		Provider:     "openai",
+		Backend:      "codex",
+		AccountAlias: "work",
+		AccountState: "signed_in",
+		Models:       []string{"gpt-6.1-sol"},
+		Availability: "available",
+		ObservedAt:   now,
+	}
+	runnerScope := f.seedRunner(t, "runner_def", "machine_def", []providercapacity.Report{codexReport}, nil)
+
+	if lowBefore := f.previewItemIDs(t, runnerScope, lowProject, "machine_def", lowPolicy.ID, []string{"In Progress"}); len(lowBefore) != 0 {
+		t.Fatalf("low project preview before implement = %v, want empty", lowBefore)
+	}
+
+	highScope := runnerScope
+	highScope.Project = highProject
+	implLease, err := f.deps.ClaimNativeIssueTenant(t.Context(), highScope, tracker.NativeClaim{
+		ProtocolMajor:  tracker.NativeProtocolMajor,
+		Capabilities:   []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability, tracker.NativeProviderCapacityCapability},
+		MachineID:      "machine_def",
+		PolicyID:       highPolicy.ID,
+		SessionID:      "sess_def_impl",
+		WorkItemID:     highItem.NativeID,
+		WorkflowStates: []string{"In Progress"},
+		ProviderCandidates: []tracker.NativeCapacityCandidate{{
+			WorkItemID:  highItem.NativeID,
+			Revision:    tracker.Revision(highItem.Revision),
+			Requirement: providercapacity.Requirement{Role: runner.RoleCode, Backend: "codex", Model: "gpt-6.1-sol"},
+		}},
+	}, time.Minute)
+	if err != nil {
+		t.Fatalf("implement claim failed = %v", err)
+	}
+	f.recordPhaseReceipt(t, highProject, highItem, implLease, "implement", "detent/wi_def_high", "1111111111111111111111111111111111111111", "2222222222222222222222222222222222222222", highPolicy.ID)
+	f.releaseLease(t, implLease)
+
+	if highAfter := f.previewItemIDs(t, runnerScope, highProject, "machine_def", highPolicy.ID, []string{"In Progress"}); len(highAfter) != 1 || highAfter[0] != highItem.NativeID {
+		t.Fatalf("high project preview after implement = %v, want [%s]", highAfter, highItem.NativeID)
+	}
+	if lowAfter := f.previewItemIDs(t, runnerScope, lowProject, "machine_def", lowPolicy.ID, []string{"In Progress"}); len(lowAfter) != 0 {
+		t.Fatalf("low project preview after implement = %v, want empty (outranked by default-backend high project)", lowAfter)
 	}
 }
 
