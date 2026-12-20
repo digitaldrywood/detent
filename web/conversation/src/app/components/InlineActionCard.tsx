@@ -152,7 +152,7 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
     }
   }, [actionId, canCheckStatus, conversationPath, reconcileKey]);
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     if (!canCheckStatus) return;
     const handleOnline = () => {
       void refreshStatus();
