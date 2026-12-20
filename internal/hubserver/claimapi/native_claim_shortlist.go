@@ -8,9 +8,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/config"
-	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -27,7 +25,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
-	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -44,6 +41,7 @@ type shortlistProjectContext struct {
 	checks           runnerauth.LocalChecks
 	descriptor       *policy.Descriptor
 	resolver         *runner.BoardIdentityResolver
+	configured       bool
 	spriteAllowed    bool
 	landingChecked   bool
 	landingAvailable bool
@@ -53,9 +51,10 @@ type shortlistProjectContext struct {
 }
 
 type shortlistCandidate struct {
-	project *shortlistProjectContext
-	ranked  claimstore.RankedCandidate
-	plan    hubrecords.NativeClaimPlan
+	project    *shortlistProjectContext
+	ranked     claimstore.RankedCandidate
+	plan       hubrecords.NativeClaimPlan
+	phaseInput candidatePhaseInput
 }
 
 type foreignCompetitorBound struct {
@@ -126,6 +125,7 @@ func (d Deps) nativeClaimForeignCompetitorBound(ctx context.Context, scope hubsc
 	for pageIdx := range nativeShortlistMaxPages {
 		var identity runnerstore.Identity
 		var reports []providercapacity.Report
+		var outages []providercapacity.Outage
 		var machine leasestore.Machine
 		var shortlist []shortlistCandidate
 		var pageNext claimstore.RankedShortlistCursor
@@ -169,6 +169,12 @@ func (d Deps) nativeClaimForeignCompetitorBound(ctx context.Context, scope hubsc
 			if err != nil {
 				return err
 			}
+			if len(reports) > 0 {
+				outages, err = r.ListProviderOutages(ctx)
+				if err != nil {
+					return err
+				}
+			}
 			machine, err = r.Machine(ctx, string(identity.MachineID))
 			if err != nil {
 				return err
@@ -210,6 +216,7 @@ func (d Deps) nativeClaimForeignCompetitorBound(ctx context.Context, scope hubsc
 				byProject[item.ProjectID] = append(byProject[item.ProjectID], item.Candidate)
 			}
 			loadedPlans := make(map[tracker.ProjectID]map[tracker.NativeWorkItemID]hubrecords.NativeClaimPlan, len(projectOrder))
+			loadedPhaseInputs := make(map[tracker.ProjectID]map[int64]candidatePhaseInput, len(projectOrder))
 			for _, projectID := range projectOrder {
 				pctx, ok := projectContexts[projectID]
 				if !ok {
@@ -290,7 +297,14 @@ func (d Deps) nativeClaimForeignCompetitorBound(ctx context.Context, scope hubsc
 				if err := d.ReadReleaseDeliveryFacts(ctx, r, pctx.scope, plans); err != nil {
 					return err
 				}
-				if err := ReadNativeClaimChangeFacts(ctx, r, pctx.scope, plans); err != nil {
+				var phaseInputs map[int64]candidatePhaseInput
+				if len(reports) > 0 || len(pctx.checks.BackendSignIn) > 0 {
+					phaseInputs, err = readCandidatePhaseInputs(ctx, r, projectID, plans)
+					if err != nil {
+						return err
+					}
+				}
+				if err := readNativeClaimChangeFactsForPlans(ctx, r, pctx.scope, plans, phaseInputs); err != nil {
 					return err
 				}
 				indexMap := make(map[tracker.NativeWorkItemID]hubrecords.NativeClaimPlan, len(plans))
@@ -298,6 +312,7 @@ func (d Deps) nativeClaimForeignCompetitorBound(ctx context.Context, scope hubsc
 					indexMap[p.Candidate.WorkItemID] = p
 				}
 				loadedPlans[projectID] = indexMap
+				loadedPhaseInputs[projectID] = phaseInputs
 			}
 			for _, item := range page.Items {
 				pctx := projectContexts[item.ProjectID]
@@ -305,7 +320,7 @@ func (d Deps) nativeClaimForeignCompetitorBound(ctx context.Context, scope hubsc
 					continue
 				}
 				if loaded, ok := loadedPlans[item.ProjectID][item.WorkItemID]; ok {
-					shortlist = append(shortlist, shortlistCandidate{project: pctx, ranked: item, plan: loaded})
+					shortlist = append(shortlist, shortlistCandidate{project: pctx, ranked: item, plan: loaded, phaseInput: loadedPhaseInputs[item.ProjectID][loaded.Item.ID]})
 				}
 			}
 			return nil
@@ -318,7 +333,7 @@ func (d Deps) nativeClaimForeignCompetitorBound(ctx context.Context, scope hubsc
 			return foreignCompetitorBound{checked: true, ownRank: ownRank, ownPreferred: ownPreferred}, nil
 		}
 		for _, entry := range shortlist {
-			claimable, err := d.shortlistCandidateEligible(ctx, entry.project, entry.plan, request, identity, machine, reports, providerAvailable, now)
+			claimable, err := d.shortlistCandidateEligible(ctx, entry.project, entry.plan, entry.phaseInput, request, identity, machine, reports, outages, providerAvailable, now)
 			if err != nil {
 				return foreignCompetitorBound{}, err
 			}
@@ -346,7 +361,7 @@ func (d Deps) nativeClaimForeignCompetitorBound(ctx context.Context, scope hubsc
 	return foreignCompetitorBound{checked: true, ownRank: ownRank, ownPreferred: ownPreferred}, nil
 }
 
-func (d Deps) shortlistCandidateEligible(ctx context.Context, pctx *shortlistProjectContext, rows hubrecords.NativeClaimPlan, request tracker.NativeClaim, identity runnerstore.Identity, machine leasestore.Machine, reports []providercapacity.Report, providerAvailable map[runnerstore.ProviderAccountKey]bool, now time.Time) (bool, error) {
+func (d Deps) shortlistCandidateEligible(ctx context.Context, pctx *shortlistProjectContext, rows hubrecords.NativeClaimPlan, phaseInput candidatePhaseInput, request tracker.NativeClaim, identity runnerstore.Identity, machine leasestore.Machine, reports []providercapacity.Report, outages []providercapacity.Outage, providerAvailable map[runnerstore.ProviderAccountKey]bool, now time.Time) (bool, error) {
 	if pctx.selectorRejected {
 		return false, nil
 	}
@@ -391,20 +406,30 @@ func (d Deps) shortlistCandidateEligible(ctx context.Context, pctx *shortlistPro
 		pctx.landingUnknown = unknown
 	}
 	var selectedBackend string
+	var requiredProvider *providercapacity.Requirement
 	var selectedReport *providercapacity.Report
-	if len(reports) > 0 {
+	if len(reports) > 0 || len(pctx.checks.BackendSignIn) > 0 {
 		if pctx.resolver == nil {
-			pctx.resolver, err = d.shortlistProviderResolver(ctx, pctx.scope, plan)
+			pctx.resolver, pctx.configured, err = d.providerIdentityResolver(ctx, pctx.scope, plan.Project, plan.Descriptor)
 			if err != nil {
 				return false, err
 			}
 		}
-		index := shortlistProviderIndex(pctx.resolver, plan, request, reports, landing)
-		if index < 0 {
+		reviewState, reviewStateKnown, err := d.hydratePhaseReviewState(ctx, plan, phaseInput)
+		if err != nil {
+			return false, err
+		}
+		if req, hasReq, _ := resolveNextProviderRequirement(pctx.resolver, pctx.configured, plan, request, phaseInput.receipts, reviewState, reviewStateKnown, landing, false); hasReq {
+			selectedBackend = req.Backend
+			requiredProvider = &req
+			if len(reports) > 0 {
+				if index := slices.IndexFunc(reports, func(report providercapacity.Report) bool { return report.Supports(req) }); index >= 0 {
+					selectedReport = &reports[index]
+				}
+			}
+		} else if len(reports) > 0 {
 			return false, nil
 		}
-		selectedReport = &reports[index]
-		selectedBackend = selectedReport.Backend
 	}
 	decision := EvaluateCandidateEligibility(CandidateEligibilityInput{
 		Plan:                     plan,
@@ -419,6 +444,10 @@ func (d Deps) shortlistCandidateEligible(ctx context.Context, pctx *shortlistPro
 		LandingCapacityUnknown:   pctx.landingUnknown,
 		LocalChecks:              pctx.checks,
 		SelectedBackend:          selectedBackend,
+		ProviderRequirement:      requiredProvider,
+		ProviderReports:          reports,
+		ProviderOutages:          outages,
+		Now:                      now,
 	})
 	if !decision.Eligible {
 		if decision.ReasonCode == "selector_no_match" {
@@ -472,45 +501,6 @@ func (d Deps) shortlistBudgetAllowed(ctx context.Context, scope hubscope.NativeS
 		return err
 	})
 	return allowed, err
-}
-
-func (d Deps) shortlistProviderResolver(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.NativeClaimPlan) (*runner.BoardIdentityResolver, error) {
-	workflow, err := hubrecords.ProjectPolicyWorkflow(ctx, string(scope.Organization)+"/"+string(scope.Project), plan.Descriptor)
-	if err != nil {
-		return nil, err
-	}
-	workflow.Config.Plan.Enabled = plan.Descriptor.Gates.PlanEnabled
-	selection, err := d.ProjectModel(ctx, plan.Project.Settings)
-	if err != nil {
-		return nil, err
-	}
-	workflow.Config.Agents.ModelSelection = selection.Effective
-	return runner.NewBoardIdentityResolver(workflow.Config, selector.Context{})
-}
-
-func shortlistProviderIndex(resolver *runner.BoardIdentityResolver, plan hubrecords.NativeClaimPlan, request tracker.NativeClaim, reports []providercapacity.Report, landing bool) int {
-	var requirement providercapacity.Requirement
-	if candidate := nativeClaimProviderCandidate(request, plan.Item.NativeID); candidate != nil && int64(candidate.Revision) == plan.Item.Revision {
-		requirement = candidate.Requirement
-	} else {
-		issue := plan.Issue
-		candidate := connector.Issue{Title: issue.Title, Description: issue.Body, Labels: issue.Labels, State: issue.State}
-		var identity agentidentity.Identity
-		var err error
-		if landing {
-			identity, err = resolver.IdentityForRole(candidate, runner.RoleMerge)
-		} else {
-			identity, err = resolver.Identity(candidate)
-		}
-		if err != nil {
-			return -1
-		}
-		requirement = providercapacity.Requirement{Role: identity.Role, Backend: identity.BackendID, Model: cmp.Or(identity.RequestedModel.Value, "provider_default")}
-	}
-	if requirement.Validate() != nil {
-		return -1
-	}
-	return slices.IndexFunc(reports, func(report providercapacity.Report) bool { return report.Supports(requirement) })
 }
 
 func (d Deps) shortlistProviderAvailable(ctx context.Context, org tracker.OrganizationID, runnerID string, report providercapacity.Report, now time.Time) (bool, error) {

@@ -412,7 +412,7 @@ func TestNativeClaimRankCompetitorIgnoresHistoricalSource(t *testing.T) {
 				request: tracker.NativeClaim{PolicyID: descriptor.ID},
 			}
 			identity := runnerstore.Identity{RunnerID: tc.runnerID, MachineID: tc.machineID}
-			got, err := deps.shortlistCandidateEligible(t.Context(), pctx, basePlan, tracker.NativeClaim{PolicyID: descriptor.ID}, identity, leasestore.Machine{ID: string(tc.machineID)}, nil, map[runnerstore.ProviderAccountKey]bool{}, now)
+			got, err := deps.shortlistCandidateEligible(t.Context(), pctx, basePlan, candidatePhaseInput{}, tracker.NativeClaim{PolicyID: descriptor.ID}, identity, leasestore.Machine{ID: string(tc.machineID)}, nil, nil, map[runnerstore.ProviderAccountKey]bool{}, now)
 			if tc.wantErr != nil {
 				if !errors.Is(err, tc.wantErr) {
 					t.Fatalf("shortlistCandidateEligible() error = %v, want %v", err, tc.wantErr)

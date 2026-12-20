@@ -93,7 +93,7 @@ func schedulingPreviewIssue(issue tracker.NativeIssue, includeActorKind bool) tr
 	projected := tracker.NativeIssue{
 		NativeReference: issue.NativeReference, Title: issue.Title, Body: issue.Body, State: issue.State,
 		Actor: actor, IssueContract: issue.IssueContract,
-		ReleaseDelivery: issue.ReleaseDelivery, ListChange: issue.ListChange,
+		ReleaseDelivery: issue.ReleaseDelivery, ListChange: issue.ListChange, NextProviderRequirement: issue.NextProviderRequirement,
 		CreatedAt: issue.CreatedAt, UpdatedAt: issue.UpdatedAt, ClosedAt: issue.ClosedAt, Terminal: issue.Terminal,
 		Priority: issue.Priority, Labels: issue.Labels, Assignees: issue.Assignees,
 		IgnoreDependencies: issue.IgnoreDependencies, DependencyReady: issue.DependencyReady, BlockersTruncated: issue.BlockersTruncated,
