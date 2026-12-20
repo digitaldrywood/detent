@@ -2,10 +2,12 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/attachment"
@@ -746,4 +749,268 @@ func TestValidatorPublicationImplementationReview(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestChangePublicationTimeout(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name          string
+		clientTimeout time.Duration
+		wait          time.Duration
+		cancelParent  bool
+		invoke        func(ctx context.Context, native *NativeClient) error
+		response      string
+	}{
+		{
+			name:          "publish version succeeds past default client timeout",
+			clientTimeout: 10 * time.Second,
+			wait:          15 * time.Second,
+			invoke: func(ctx context.Context, native *NativeClient) error {
+				version, err := native.PublishChangeVersion(ctx, "wi_example", "change_example", tracker.PublishChangeVersion{Mutation: tracker.Mutation{IdempotencyKey: "pub_v1"}})
+				if err != nil {
+					return err
+				}
+				if version.ID != "version_example" {
+					t.Errorf("version ID = %q, want version_example", version.ID)
+				}
+				return nil
+			},
+			response: `{"version_id":"version_example"}`,
+		},
+		{
+			name:          "create change succeeds past default client timeout",
+			clientTimeout: 10 * time.Second,
+			wait:          15 * time.Second,
+			invoke: func(ctx context.Context, native *NativeClient) error {
+				change, err := native.CreateChange(ctx, "wi_example", tracker.CreateChange{Mutation: tracker.Mutation{IdempotencyKey: "create_1"}, Title: "Large change"})
+				if err != nil {
+					return err
+				}
+				if change.ID != "change_example" {
+					t.Errorf("change ID = %q, want change_example", change.ID)
+				}
+				return nil
+			},
+			response: `{"change_id":"change_example"}`,
+		},
+		{
+			name:          "review change succeeds past default client timeout",
+			clientTimeout: 10 * time.Second,
+			wait:          15 * time.Second,
+			invoke: func(ctx context.Context, native *NativeClient) error {
+				review, err := native.ReviewChange(ctx, "wi_example", "change_example", "version_example", tracker.ReviewChange{Mutation: tracker.Mutation{IdempotencyKey: "rev_1"}, Decision: "approved"})
+				if err != nil {
+					return err
+				}
+				if review.ID != "review_example" {
+					t.Errorf("review ID = %q, want review_example", review.ID)
+				}
+				return nil
+			},
+			response: `{"review_id":"review_example"}`,
+		},
+		{
+			name:          "publish version preserves larger configured client timeout",
+			clientTimeout: 90 * time.Second,
+			wait:          75 * time.Second,
+			invoke: func(ctx context.Context, native *NativeClient) error {
+				version, err := native.PublishChangeVersion(ctx, "wi_example", "change_example", tracker.PublishChangeVersion{Mutation: tracker.Mutation{IdempotencyKey: "pub_large"}})
+				if err != nil {
+					return err
+				}
+				if version.ID != "version_example" {
+					t.Errorf("version ID = %q, want version_example", version.ID)
+				}
+				return nil
+			},
+			response: `{"version_id":"version_example"}`,
+		},
+		{
+			name:          "publish version respects parent context cancellation",
+			clientTimeout: 10 * time.Second,
+			cancelParent:  true,
+			invoke: func(ctx context.Context, native *NativeClient) error {
+				_, err := native.PublishChangeVersion(ctx, "wi_example", "change_example", tracker.PublishChangeVersion{Mutation: tracker.Mutation{IdempotencyKey: "pub_cancel"}})
+				return err
+			},
+			response: `{"version_id":"version_example"}`,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				started := make(chan struct{}, 1)
+				release := make(chan struct{})
+				client, err := New(Config{
+					URL:         "http://hub.test",
+					TokenSource: func() string { return "token" },
+					HTTPClient: &http.Client{
+						Timeout: test.clientTimeout,
+						Transport: executionRoundTrip(func(r *http.Request) (*http.Response, error) {
+							select {
+							case started <- struct{}{}:
+							default:
+							}
+							select {
+							case <-release:
+								response := httptest.NewRecorder()
+								_, _ = response.WriteString(test.response)
+								return response.Result(), nil
+							case <-r.Context().Done():
+								return nil, r.Context().Err()
+							}
+						}),
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				native, err := client.Native("org_example", "prj_example")
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() {
+					done <- test.invoke(ctx, native)
+				}()
+				<-started
+				if test.cancelParent {
+					cancel()
+					err = <-done
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("error = %v, want %v", err, context.Canceled)
+					}
+					return
+				}
+				time.Sleep(test.wait)
+				synctest.Wait()
+				close(release)
+				if err := <-done; err != nil {
+					t.Fatalf("unexpected error after %s: %v", test.wait, err)
+				}
+			})
+		})
+	}
+
+	t.Run("oversized publish validator archive and review succeed past default client timeout", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			archiveStarted := make(chan struct{}, 1)
+			archiveRelease := make(chan struct{})
+			reviewStarted := make(chan struct{}, 1)
+			reviewRelease := make(chan struct{})
+			var uploads, reviews int
+			lease := tracker.NativeLease{ID: "lease_example", WorkItemID: "wi_example", FencingToken: 7}
+			req := tracker.ReviewChange{
+				Mutation:          tracker.Mutation{IdempotencyKey: "oversized-timeout"},
+				ExpectedVersionID: "version_example",
+				Decision:          "changes_requested",
+				ImplementationReview: &gate.ValidatorResult{
+					VersionID: "version_example",
+					SessionID: 43,
+					Verdict:   "fail",
+					Summary:   strings.Repeat("x", maxResponseBytes+1024),
+				},
+			}
+			client, err := New(Config{
+				URL:         "http://hub.test",
+				TokenSource: func() string { return "token" },
+				HTTPClient: &http.Client{
+					Timeout: 10 * time.Second,
+					Transport: executionRoundTrip(func(r *http.Request) (*http.Response, error) {
+						raw, readErr := io.ReadAll(r.Body)
+						if readErr != nil {
+							return nil, readErr
+						}
+						switch {
+						case strings.HasSuffix(r.URL.Path, "/archives"):
+							uploads++
+							if got := r.Header.Get(attachment.ArchiveLeaseHeader); got != string(lease.ID) {
+								t.Errorf("archive lease header = %q, want %q", got, lease.ID)
+							}
+							if got := r.Header.Get(attachment.ArchiveFenceHeader); got != strconv.FormatInt(int64(lease.FencingToken), 10) {
+								t.Errorf("archive fence header = %q, want %d", got, lease.FencingToken)
+							}
+							select {
+							case archiveStarted <- struct{}{}:
+							default:
+							}
+							select {
+							case <-archiveRelease:
+								stored, _, prepErr := attachment.PrepareArchive("org_example", 1, bytes.NewReader(raw))
+								if prepErr != nil {
+									return nil, prepErr
+								}
+								response := httptest.NewRecorder()
+								_ = json.NewEncoder(response).Encode(stored)
+								return response.Result(), nil
+							case <-r.Context().Done():
+								return nil, r.Context().Err()
+							}
+						case strings.HasSuffix(r.URL.Path, "/versions/version_example/reviews"):
+							reviews++
+							var submitted changerequest.ReviewSubmission
+							if unmarshalErr := json.Unmarshal(raw, &submitted); unmarshalErr != nil {
+								return nil, unmarshalErr
+							}
+							if submitted.ValidatorArchive == nil {
+								t.Errorf("expected archive reference in review submission")
+							}
+							select {
+							case reviewStarted <- struct{}{}:
+							default:
+							}
+							select {
+							case <-reviewRelease:
+								response := httptest.NewRecorder()
+								_, _ = response.WriteString(`{"review_id":"review_example","version_id":"version_example"}`)
+								return response.Result(), nil
+							case <-r.Context().Done():
+								return nil, r.Context().Err()
+							}
+						default:
+							return nil, fmt.Errorf("unexpected path %s", r.URL.Path)
+						}
+					}),
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			native, err := client.Native("org_example", "prj_example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(WithMutationAuthority(t.Context(), native.Scope(), lease, nil))
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- native.PublishValidator(ctx, lease.WorkItemID, "change_example", "version_example", req)
+			}()
+			select {
+			case <-archiveStarted:
+			case err := <-done:
+				t.Fatalf("PublishValidator() exited before archive upload: %v", err)
+			}
+			time.Sleep(15 * time.Second)
+			synctest.Wait()
+			close(archiveRelease)
+			select {
+			case <-reviewStarted:
+			case err := <-done:
+				t.Fatalf("PublishValidator() exited before review submission: %v", err)
+			}
+			time.Sleep(15 * time.Second)
+			synctest.Wait()
+			close(reviewRelease)
+			if err := <-done; err != nil {
+				t.Fatalf("PublishValidator() error = %v", err)
+			}
+			if uploads != 1 || reviews != 1 {
+				t.Fatalf("uploads=%d reviews=%d, want 1/1", uploads, reviews)
+			}
+		})
+	})
 }

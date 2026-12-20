@@ -170,6 +170,15 @@ func (c *NativeClient) CurrentChange(ctx context.Context, item tracker.NativeWor
 	return detail, nil
 }
 
+const changePublicationTimeout = 60 * time.Second
+
+func (c *Client) changePublicationTimeout() time.Duration {
+	if httpClient := c.currentHTTPClient(); httpClient != nil && httpClient.Timeout > changePublicationTimeout {
+		return httpClient.Timeout
+	}
+	return changePublicationTimeout
+}
+
 func (c *NativeClient) CreateChange(ctx context.Context, item tracker.NativeWorkItemID, request tracker.CreateChange) (tracker.ChangeRequest, error) {
 	var result tracker.ChangeRequest
 	path, err := ChangePath(item, "", "")
@@ -177,7 +186,7 @@ func (c *NativeClient) CreateChange(ctx context.Context, item tracker.NativeWork
 		return result, err
 	}
 	request.Mutation = c.FencedMutation(ctx, item, request.Mutation)
-	err = c.client.request(ctx, http.MethodPost, c.base()+path, request, &result)
+	err = c.client.requestWithDeadline(ctx, c.client.changePublicationTimeout(), http.MethodPost, c.base()+path, nil, request, &result)
 	return result, err
 }
 
@@ -188,7 +197,7 @@ func (c *NativeClient) PublishChangeVersion(ctx context.Context, item tracker.Na
 		return result, errors.New("valid Change Request identity is required")
 	}
 	request.Mutation = c.FencedMutation(ctx, item, request.Mutation)
-	err = c.client.request(ctx, http.MethodPost, c.base()+path+"/versions", request, &result)
+	err = c.client.requestWithDeadline(ctx, c.client.changePublicationTimeout(), http.MethodPost, c.base()+path+"/versions", nil, request, &result)
 	return result, err
 }
 
@@ -199,7 +208,7 @@ func (c *NativeClient) ReviewChange(ctx context.Context, item tracker.NativeWork
 		return result, errors.New("valid Change Request and version identities are required")
 	}
 	request.Mutation = c.FencedMutation(ctx, item, request.Mutation)
-	err = c.client.request(ctx, http.MethodPost, c.base()+path+"/reviews", request, &result)
+	err = c.client.requestWithDeadline(ctx, c.client.changePublicationTimeout(), http.MethodPost, c.base()+path+"/reviews", nil, request, &result)
 	return result, auditPublicationFailure(err, request)
 }
 
@@ -248,7 +257,7 @@ func (c *NativeClient) PublishValidator(ctx context.Context, item tracker.Native
 	uploadPath := c.AttachmentPath("/work-items/" + url.PathEscape(string(item)) + "/archives")
 	upload := func() error {
 		stored = attachment.ArchiveReference{}
-		return c.client.requestWithHeaders(uploadCtx, http.MethodPost, uploadPath, headers, bytes.NewReader(content), &stored)
+		return c.client.requestWithDeadline(uploadCtx, c.client.changePublicationTimeout(), http.MethodPost, uploadPath, headers, bytes.NewReader(content), &stored)
 	}
 	if ownedRetry {
 		err = authority.retry(ctx, upload)
@@ -268,7 +277,7 @@ func (c *NativeClient) PublishValidator(ctx context.Context, item tracker.Native
 			ID        string `json:"review_id"`
 			VersionID string `json:"version_id"`
 		}
-		if err := c.client.request(ctx, http.MethodPost, c.base()+path+"/reviews", wire, &ack); err != nil {
+		if err := c.client.requestWithDeadline(ctx, c.client.changePublicationTimeout(), http.MethodPost, c.base()+path+"/reviews", nil, wire, &ack); err != nil {
 			return err
 		}
 		if ack.ID == "" || ack.VersionID != version {
