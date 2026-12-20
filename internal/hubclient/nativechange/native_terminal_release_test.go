@@ -22,13 +22,13 @@ import (
 func TestNativeTerminalFailedReleaseSemantics(t *testing.T) {
 	t.Parallel()
 
-	t.Run("failed_terminal_closes_worker_before_run_finished_and_releases_before_ttl", func(t *testing.T) {
+	t.Run("failed_terminal_closes_worker_after_run_finished_and_releases_before_ttl", func(t *testing.T) {
 		t.Parallel()
 		h := newNativeChangeHubTransport(t, "In Review", []tracker.NativeState{
 			{Name: "In Progress", Dispatchable: true, Transitions: []string{"Done"}},
 			{Name: "Done", Terminal: true},
 		}, true)
-		issue := h.createInProgress(t, "failed terminal closes worker before finish")
+		issue := h.createInProgress(t, "failed terminal closes worker after finish")
 		h.claim(t, issue.ID)
 		execution := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
 		if err := execution.Start(t.Context(), tracker.NativeExecutionIdentity{Role: "implement", Backend: "codex", Model: "test"}); err != nil {
@@ -58,8 +58,8 @@ func TestNativeTerminalFailedReleaseSemantics(t *testing.T) {
 		if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
 			t.Fatalf("ReleaseClaim = %v", err)
 		}
-		if len(order) != 3 || order[0] != "worker_close" || order[1] != "run_finished" || order[2] != "release" {
-			t.Fatalf("order = %v, want [worker_close run_finished release]", order)
+		if len(order) != 3 || order[0] != "run_finished" || order[1] != "worker_close" || order[2] != "release" {
+			t.Fatalf("order = %v, want [run_finished worker_close release]", order)
 		}
 		evidence, err := h.admin.RuntimeEvidence(t.Context(), tracker.NativeWorkItemID(issue.ID), "")
 		if err != nil || evidence.Attempt == nil {

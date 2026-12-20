@@ -1136,7 +1136,7 @@ func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (er
 	outcome := e.preparedOutcome
 	finished := e.data.Outcome != ""
 	pendingUsageDrain := finished && (e.pending != nil || len(e.pendingUsageChunks) > 0)
-	closeBeforeFinish := !finished && outcome != ""
+	closeBeforeFinish := e.landed && !finished && outcome == "succeeded"
 	interrupted := e.data.Outcome == "interrupted"
 	expectedState := e.Recovery().Issue.State
 	publicationUnavailable := outcome == "succeeded" && !e.settled && e.change != nil && e.change.Error != ""
