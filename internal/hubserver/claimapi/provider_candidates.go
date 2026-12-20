@@ -19,9 +19,13 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerfleet"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -73,10 +77,15 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 	var candidates []claimstore.Candidate
 	var plans []hubrecords.NativeClaimPlan
 	var openBlockers map[tracker.NativeWorkItemID]int
+	var phaseInputs map[int64]candidatePhaseInput
+	var project projectstore.Record
 	var projectPolicy policystore.Revision
 	var identity runnerstore.Identity
 	var checks runnerauth.LocalChecks
+	var reports []providercapacity.Report
+	var outages []providercapacity.Outage
 	var capacityFull bool
+	workspacePreview := slices.Contains(request.Capabilities, tracker.NativeWorkspaceCapability)
 	snapshotRepository, ok := d.Repository.(tenantstore.SnapshotRepository)
 	if !ok {
 		return nil, hubapi.NativeRunEventStorageUnavailable()
@@ -100,10 +109,24 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 		if !allowed {
 			return tracker.ErrMachineNotFound
 		}
-		if len(request.ProviderCandidates) > 0 && !slices.Contains(request.Capabilities, tracker.NativeWorkspaceCapability) {
+		if !workspacePreview {
 			checks, err = ReadRunnerLocalChecks(ctx, r, identity.RunnerID, scope.Project)
 			if err != nil {
 				return err
+			}
+			rawReports, err := r.RunnerProviderReports(ctx, identity.RunnerID)
+			if err != nil {
+				return err
+			}
+			if len(rawReports) > 0 {
+				reports, err = runnerfleet.ApplyTenantProviderDeclarations(ctx, r, rawReports)
+				if err != nil {
+					return err
+				}
+				outages, err = r.ListProviderOutages(ctx)
+				if err != nil {
+					return err
+				}
 			}
 		}
 		if request.CheckCapacity {
@@ -112,7 +135,7 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 				return err
 			}
 		}
-		project, err := r.ProjectRecord(ctx, scope.Project)
+		project, err = r.ProjectRecord(ctx, scope.Project)
 		if err != nil {
 			return err
 		}
@@ -172,7 +195,13 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 				}
 				plans = append(plans, plan)
 			}
-			if err := ReadNativeClaimChangeFacts(ctx, r, scope, plans); err != nil {
+			if !workspacePreview && (len(reports) > 0 || len(checks.BackendSignIn) > 0 || len(request.ProviderCandidates) > 0 || slices.Contains(request.Capabilities, tracker.NativeProviderCapacityCapability)) {
+				phaseInputs, err = readCandidatePhaseInputs(ctx, r, scope.Project, plans)
+				if err != nil {
+					return err
+				}
+			}
+			if err := readNativeClaimChangeFactsForPlans(ctx, r, scope, plans, phaseInputs); err != nil {
 				return err
 			}
 			if err := d.ReadReleaseDeliveryFacts(ctx, r, scope, plans); err != nil {
@@ -194,6 +223,15 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 					return err
 				}
 				plans = append(plans, plan)
+			}
+			if !workspacePreview && (len(reports) > 0 || len(checks.BackendSignIn) > 0 || len(request.ProviderCandidates) > 0 || slices.Contains(request.Capabilities, tracker.NativeProviderCapacityCapability)) {
+				phaseInputs, err = readCandidatePhaseInputs(ctx, r, scope.Project, plans)
+				if err != nil {
+					return err
+				}
+				if err := readNativeClaimChangeFactsForPlans(ctx, r, scope, plans, phaseInputs); err != nil {
+					return err
+				}
 			}
 		}
 		ids := make([]tracker.NativeWorkItemID, 0, len(plans))
@@ -279,6 +317,15 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 		}
 		plans[index] = plan
 	}
+	var resolver *runner.BoardIdentityResolver
+	var providerConfigured bool
+	if descriptor != nil && !workspacePreview && (len(reports) > 0 || len(checks.BackendSignIn) > 0 || len(request.ProviderCandidates) > 0 || slices.Contains(request.Capabilities, tracker.NativeProviderCapacityCapability)) {
+		var err error
+		resolver, providerConfigured, err = d.providerIdentityResolver(ctx, scope, project, *descriptor)
+		if err != nil {
+			return nil, err
+		}
+	}
 	landingCapacityChecked := false
 	landingCapacityAvailable := false
 	var foreignBound foreignCompetitorBound
@@ -292,11 +339,22 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 		if err != nil {
 			return nil, err
 		}
+		landing := hubapi.StringsEqualFold(plan.Candidate.State, "Merging") || plan.LandingPending
 		var selectedBackend string
-		for _, candidate := range request.ProviderCandidates {
-			if candidate.WorkItemID == plan.Candidate.WorkItemID && int64(candidate.Revision) == plan.Item.Revision {
-				selectedBackend = candidate.Requirement.Backend
-				break
+		var requiredProvider *providercapacity.Requirement
+		var nextProviderRequirement *providercapacity.Requirement
+		if !workspacePreview {
+			phaseInput := phaseInputs[plan.Item.ID]
+			reviewState, reviewStateKnown, err := d.hydratePhaseReviewState(ctx, plan, phaseInput)
+			if err != nil {
+				return nil, err
+			}
+			if req, hasReq, resumedFromReceipt := resolveNextProviderRequirement(resolver, providerConfigured, plan, request.NativeClaim, phaseInput.receipts, reviewState, reviewStateKnown, landing, true); hasReq {
+				selectedBackend = req.Backend
+				requiredProvider = &req
+				if resumedFromReceipt {
+					nextProviderRequirement = &req
+				}
 			}
 		}
 		if plan.LandingRequired || request.LandingCapacity > 0 {
@@ -311,11 +369,15 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 		eligibility := EvaluateCandidateEligibility(CandidateEligibilityInput{
 			Plan:                     plan,
 			Contract:                 contract,
-			LandingRequired:          hubapi.StringsEqualFold(plan.Candidate.State, "Merging") || plan.LandingPending,
+			LandingRequired:          landing,
 			LandingCapacityChecked:   plan.LandingRequired || request.LandingCapacity > 0,
 			LandingCapacityAvailable: landingCapacityAvailable,
 			LocalChecks:              checks,
 			SelectedBackend:          selectedBackend,
+			ProviderRequirement:      requiredProvider,
+			ProviderReports:          reports,
+			ProviderOutages:          outages,
+			Now:                      now,
 			SkipDispositionCheck:     true,
 		})
 		if !eligibility.Eligible {
@@ -333,6 +395,7 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 			}
 		}
 		issue := plan.Issue
+		issue.NextProviderRequirement = nextProviderRequirement
 		summary := hubrecords.SummarizeNativeClaimBlockers(openBlockers[issue.WorkItemID])
 		issue.Blockers = nil
 		issue.Dependencies = []tracker.NativeWorkItemID{}

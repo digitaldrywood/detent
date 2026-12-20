@@ -82,6 +82,9 @@ func ValidateTenantProviderAttempt(ctx context.Context, reader tenantstore.Reade
 		if !report.Supports(reservation.Requirement) || report.Provider != reservation.Report.Provider || report.AccountAlias != reservation.Report.AccountAlias || report.SharedAccountAlias != reservation.Report.SharedAccountAlias {
 			continue
 		}
+		if report.AccountStateValue() == "signed_out" {
+			return ProviderWait("provider_incompatible", "Runner reported that the selected backend is not signed in")
+		}
 		used, err := reader.ProviderReservationUsage(ctx, report, runnerID, "", now)
 		if err != nil {
 			return err
