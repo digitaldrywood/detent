@@ -85,7 +85,11 @@ func (o *Orchestrator) demoteTerminalAttemptRetry(
 }
 
 func (o *Orchestrator) releaseTerminalAttemptClaim(ctx context.Context, state *State, issue connector.Issue, at time.Time) {
-	if err := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, "orchestrator_release"); err != nil {
+	o.releaseTerminalAttemptClaimWithExecution(ctx, state, issue, at, nil)
+}
+
+func (o *Orchestrator) releaseTerminalAttemptClaimWithExecution(ctx context.Context, state *State, issue connector.Issue, at time.Time, execution runner.Execution) {
+	if err := o.releaseExecutionClaimWithRetry(ctx, state, issue, issue.ID, "orchestrator_release", execution); err != nil {
 		if o.logger != nil {
 			o.logger.Warn("terminal attempt claim release failed", "issue_id", issue.ID, "identifier", issue.Identifier, "error", err)
 		}
@@ -333,7 +337,7 @@ func (o *Orchestrator) retryMachineFailureWithReceipt(ctx context.Context, state
 		state.Retry = make(map[string]Retry)
 	}
 	state.Retry[issue.ID] = retry
-	o.releaseTerminalAttemptClaim(ctx, state, issue, at)
+	o.releaseTerminalAttemptClaimWithExecution(ctx, state, issue, at, execution)
 	delete(state.Blocked, issue.ID)
 	delete(state.Completed, issue.ID)
 	return nil

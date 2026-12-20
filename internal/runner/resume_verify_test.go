@@ -50,6 +50,8 @@ func (b *stubResumeVerifyBackend) VerifyResume(context.Context, AgentProcessRequ
 
 type stubSourceIterationExecution struct {
 	prepareCalls int
+	prepareErr   error
+	onPrepare    func()
 	recovery     *tracker.NativeRecoveryDecision
 	observeErr   error
 }
@@ -80,7 +82,10 @@ func (*stubSourceIterationExecution) SourceReview(context.Context) (NativeChange
 
 func (e *stubSourceIterationExecution) PrepareSourceIteration(context.Context, tracker.NativeChangeReference) error {
 	e.prepareCalls++
-	return nil
+	if e.onPrepare != nil {
+		e.onPrepare()
+	}
+	return e.prepareErr
 }
 
 func (e *stubSourceIterationExecution) ObserveRuntime(_ context.Context, observation tracker.NativeRuntimeObservation) error {
@@ -484,6 +489,104 @@ func TestCorrectionResumeUnavailableRecordsBoundedReasonBeforeFreshTurn(t *testi
 		}
 		if execution.prepareCalls != 0 {
 			t.Fatalf("PrepareSourceIteration calls = %d, want 0", execution.prepareCalls)
+		}
+	})
+
+	t.Run("session duration expiry after review settles does not rollover without PrepareSourceIteration", func(t *testing.T) {
+		t.Parallel()
+
+		reviewGateErr := failedStep("validation", errors.New("gate failed"))
+		for _, tc := range []struct {
+			name        string
+			reviewErr   error
+			prepareErr  error
+			wantErr     error
+			wantPrepare int
+		}{
+			{
+				name:        "session expires during reviewSource before PrepareSourceIteration",
+				reviewErr:   reviewGateErr,
+				wantErr:     reviewGateErr,
+				wantPrepare: 0,
+			},
+			{
+				name:        "session expires during PrepareSourceIteration",
+				prepareErr:  ErrSessionDurationExceeded,
+				wantErr:     ErrSessionDurationExceeded,
+				wantPrepare: 1,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				info := workspace.Info{Path: t.TempDir()}
+				source := &completedExecutionWorkspace{
+					retainedExecutionWorkspace: retainedExecutionWorkspace{
+						fakeWorkspaceBackend: &fakeWorkspaceBackend{
+							info:           info,
+							recoveryStates: []workspace.RecoveryState{{HeadSHA: "head"}},
+						},
+					},
+				}
+				execution := &stubSourceIterationExecution{prepareErr: tc.prepareErr}
+				backend := &stubResumeVerifyBackend{}
+
+				cfg := config.Config{}
+				cfg.Tracker.Kind = config.TrackerHubNative
+				cfg.Agents.Backends = []config.AgentBackend{{ID: "claude", Kind: config.AgentBackendClaudeCode, Command: "claude"}}
+				cfg.Agents.Routes = []config.AgentRoute{{Name: "default", Role: RoleCode, Backend: "claude", Model: "fable", Default: true}}
+
+				r, err := NewRunner(Dependencies{
+					ProjectID:     "prj_example",
+					ProcessSource: emptyProcessSource,
+					Workflow:      config.Workflow{Config: cfg, Prompt: "Fix the issue"},
+					Workspace:     source,
+					AgentBackends: map[string]AgentBackend{"claude": backend},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				var expireSession func()
+				r.sessionLimit = func(parent context.Context, _ time.Duration, cause error) (context.Context, context.CancelFunc) {
+					sctx, cancel := context.WithCancelCause(parent)
+					expireSession = func() { cancel(cause) }
+					return sctx, func() { cancel(nil) }
+				}
+
+				reviewCalls := 0
+				req := RunRequest{
+					ProjectID: "prj_example",
+					Issue:     connector.Issue{ID: "wi_review_session_expiry", Identifier: "example-org/example-project#1257", Title: "Session expiry during review"},
+					Mode:      RunModeImplement,
+					Execution: execution,
+					reviewSource: func(_ context.Context, res *RunResult, _ *retainedReviewWorkspace) (string, error) {
+						reviewCalls++
+						res.NativeChange = &NativeChange{ChangeID: "chg_1", VersionID: "ver_1", HeadSHA: "head_1", Changed: true}
+						if tc.prepareErr == nil {
+							expireSession()
+						}
+						return "p1: fix the defect", tc.reviewErr
+					},
+				}
+				if tc.prepareErr != nil {
+					execution.onPrepare = func() { expireSession() }
+				}
+
+				_, err = r.Run(t.Context(), req)
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("Run() error = %v, want %v", err, tc.wantErr)
+				}
+				if backend.turnCalls != 1 {
+					t.Fatalf("turnCalls = %d, want 1", backend.turnCalls)
+				}
+				if reviewCalls != 1 {
+					t.Fatalf("reviewCalls = %d, want 1", reviewCalls)
+				}
+				if execution.prepareCalls != tc.wantPrepare {
+					t.Fatalf("PrepareSourceIteration calls = %d, want %d", execution.prepareCalls, tc.wantPrepare)
+				}
+			})
 		}
 	})
 
