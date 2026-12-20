@@ -1136,7 +1136,7 @@ func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (er
 	outcome := e.preparedOutcome
 	finished := e.data.Outcome != ""
 	pendingUsageDrain := finished && (e.pending != nil || len(e.pendingUsageChunks) > 0)
-	closeBeforeFinish := e.landed && !finished && outcome == "succeeded"
+	closeBeforeFinish := !finished && outcome != ""
 	interrupted := e.data.Outcome == "interrupted"
 	expectedState := e.Recovery().Issue.State
 	publicationUnavailable := outcome == "succeeded" && !e.settled && e.change != nil && e.change.Error != ""
@@ -1297,6 +1297,12 @@ func (e *nativeExecution) NativeChange() *runner.NativeChange {
 	}
 	change := *e.change
 	return &change
+}
+
+func (e *nativeExecution) TerminalFinished() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.data.Outcome != ""
 }
 
 // SetDiffSource installs the source the execution calls before every run event

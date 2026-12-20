@@ -184,6 +184,10 @@ func (e *APIError) HTTPStatusCode() int {
 	return e.Status
 }
 
+func (e *APIError) StaleFencingToken() bool {
+	return e != nil && e.Status == http.StatusConflict && e.Code == "stale_fencing_token"
+}
+
 func (e *APIError) NativeTerminalFailure() tracker.NativeTerminalFailure {
 	if e.PermanentInvalidRequest() && e.Rejection.TerminalStage() != "" {
 		return tracker.NativeTerminalFailure{Rejection: e.Rejection}
