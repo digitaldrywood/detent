@@ -312,6 +312,12 @@ func sshTestProvider(ctx context.Context) error {
 		case "account/read":
 			result = map[string]any{"account": map[string]any{"type": "chatgpt", "planType": "plus"}, "requiresOpenaiAuth": false}
 		case "thread/read":
+			if os.Getenv("DETENT_SSH_TEST_REVIEW_FAILURE") == "1" {
+				if err := encoder.Encode(map[string]any{"jsonrpc": "2.0", "id": message.ID, "error": map[string]any{"code": -32602, "message": "thread not resumable"}}); err != nil {
+					return err
+				}
+				continue
+			}
 			result = map[string]any{"thread": map[string]any{"id": "remote-thread", "turns": []any{map[string]any{"id": "remote-turn", "status": "completed"}}}}
 		case "thread/start", "thread/resume":
 			if expected := os.Getenv("DETENT_SSH_TEST_SANDBOX"); expected != "" {
