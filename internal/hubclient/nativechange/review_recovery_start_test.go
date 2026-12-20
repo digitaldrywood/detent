@@ -160,7 +160,7 @@ func TestNativePostImplementReservedStartAndReworkTransfer(t *testing.T) {
 			execution := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
 
 			if tc.bootstrap {
-				observedAt := time.Now().UTC()
+				observedAt := time.Now().UTC().Truncate(time.Microsecond)
 				ok, err := execution.RegisterAttemptWorker(t.Context(), tracker.NativeAttemptWorker{PID: 4242, PGID: 4242, StartedAt: observedAt, StartKey: "wk-1"}, tracker.NativeRuntimeObservation{Phase: "implementation", HeartbeatAt: observedAt})
 				if err != nil || !ok {
 					t.Fatalf("RegisterAttemptWorker = (%t, %v), want (true, nil)", ok, err)
