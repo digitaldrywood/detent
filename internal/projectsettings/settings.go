@@ -147,9 +147,10 @@ func updateRank(ctx context.Context, tx *sql.Tx, organization tracker.Organizati
 }
 
 type ModelSelection struct {
-	Revision  tracker.Revision       `json:"revision,string"`
-	Selection *config.ModelSelection `json:"selection"`
-	Effective config.ModelSelection  `json:"effective"`
+	Revision   tracker.Revision       `json:"revision,string"`
+	Selection  *config.ModelSelection `json:"selection"`
+	Effective  config.ModelSelection  `json:"effective"`
+	Configured bool                   `json:"-"`
 }
 
 type ModelSelectionChange struct {

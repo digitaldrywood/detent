@@ -1292,7 +1292,7 @@ func (d Deps) claimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 						return ProviderWait("provider_incompatible", "Runner reported that the selected backend is not signed in")
 					}
 				}
-			} else if candidate := nativeClaimProviderCandidate(request, item.NativeID); (resumedFromReceipt && hasDueReq) || (candidate != nil && isResumedReviewRole(candidate.Requirement.Role)) {
+			} else if candidate := nativeClaimProviderCandidate(request, item.NativeID); (resumedFromReceipt && hasDueReq) || (claimResolverConfigured && candidate != nil && isResumedReviewRole(candidate.Requirement.Role)) {
 				if !resumedFromReceipt || !hasDueReq || candidate == nil || int64(candidate.Revision) != item.Revision || candidate.Requirement.Role != dueReq.Role || candidate.Requirement.Backend != dueReq.Backend {
 					return ProviderWait("provider_candidate_changed", "Work item next unreceipted role changed; refresh candidate selection")
 				}
