@@ -4075,6 +4075,7 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 				continue
 			}
 		}
+		reviewSettled := false
 		if turnErr == nil && !blocked && result.FinalState == FinalStateCompleted && s.req.reviewSource != nil {
 			var continueReview bool
 			continueReview, turnErr = s.handleInSessionReview(sessionCtx, afterRunCtx, &execution, &result)
@@ -4082,6 +4083,7 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 				afterRunCancel()
 				continue
 			}
+			reviewSettled = true
 			if turnErr != nil {
 				var stepErr *stepError
 				if errors.As(turnErr, &stepErr) && stepErr.step == "validation" {
@@ -4094,7 +4096,7 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 				}
 			}
 		}
-		if s.nativeImplement && errors.Is(context.Cause(sessionCtx), ErrSessionDurationExceeded) &&
+		if !reviewSettled && s.nativeImplement && errors.Is(context.Cause(sessionCtx), ErrSessionDurationExceeded) &&
 			!errors.Is(execution.err, ErrSessionDurationExceeded) && ctx.Err() == nil && turnErr != nil && !resumeVerifyFatalError(turnErr) && !isClassifiedStartupFailure(turnErr) {
 			execution.result = result
 			s.priorSource = &execution

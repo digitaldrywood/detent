@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -45,6 +46,11 @@ func TestNativeTerminalFailureSignatureEvidence(t *testing.T) {
 		{"protocol", &testProviderResponseError{operation: "turn/start"}, "protocol", "provider request refused", ""},
 		{"provider body omitted", signatureProviderError{}, "protocol", "codex turn_start: count 2 failed [redacted]", ""},
 		{"initialize", &testProviderResponseError{operation: "initialize"}, "backend_startup", "provider request refused", ""},
+		{"initialize context canceled", errors.Join(context.Canceled, &testProviderResponseError{operation: "initialize"}), "", "context canceled", ""},
+		{"initialize lease expired cancellation", errors.Join(NewCancellationCause(context.Canceled, "runner.lease_expired"), &testProviderResponseError{operation: "initialize"}), "", "worker cancellation: context_cancelled (source: runner.lease_expired)", ""},
+		{"initialize operator stopped", errors.Join(ErrOperatorStopped, &testProviderResponseError{operation: "initialize"}), "", ErrOperatorStopped.Error(), ""},
+		{"initialize session duration exceeded", errors.Join(ErrSessionDurationExceeded, &testProviderResponseError{operation: "initialize"}), "", ErrSessionDurationExceeded.Error(), ""},
+		{"initialize deadline exceeded", errors.Join(NewCancellationCause(context.DeadlineExceeded, "runner.agent_backend"), &testProviderResponseError{operation: "initialize"}), "backend_startup", "worker cancellation: deadline_exceeded (source: runner.agent_backend)", ""},
 		{"landing push", fmt.Errorf("git push develop: %w", &workspace.CommandError{Command: "git", Args: []string{"-C", "/private/worktree", "push", "origin", "HEAD:refs/heads/develop"}, Err: errors.New("exit status 128"), Output: "fatal: Authentication failed for https://user:private-url-token@github.com/example-org/example-project\npassword=private-password Bearer private-bearer " + token}), "git_push", "git push develop: git -C [redacted] push origin HEAD:[redacted] failed: exit status 128", "fatal: Authentication failed for [redacted] [redacted] Bearer [redacted] [redacted]"},
 		{"push without output", &workspace.CommandError{Command: "git", Args: []string{"push", "origin"}, Err: errors.New("exit status 128")}, "git_push", "git push origin failed: exit status 128", "Git push failed; no diagnostic output recorded"},
 		{"classified push", fmt.Errorf("%w: %w", &workspace.LandRefusal{Kind: workspace.LandRefusalProtected, Reason: "Permission denied " + token}, &workspace.CommandError{Command: "git", Args: []string{"push", "origin"}, Err: errors.New("exit status 128"), Output: "Permission denied " + token}), "git_push", "base_protected: Permission denied [redacted]: git push origin failed: exit status 128", "Permission denied [redacted]"},

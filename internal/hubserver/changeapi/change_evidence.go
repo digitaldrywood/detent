@@ -123,7 +123,7 @@ func validValidatorArchiveJSON(raw []byte) bool {
 		return false
 	}
 	const objectMemberCost = 32
-	shapeBudget := hubapi.MaxAPIRequestBodyBytes
+	shapeBudget := attachment.MaxArchiveBytes
 	collectionCost := int(reflect.TypeFor[gate.CommandResult]().Size())
 	var containers []byte
 	var quoted, escaped bool

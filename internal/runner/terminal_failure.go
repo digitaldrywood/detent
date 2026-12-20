@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -77,7 +78,10 @@ func nativeTerminalFailure(err error, at time.Time, turnStartRefused bool) *trac
 		}
 	case failure.Stage == "" && errors.Is(err, ErrNativeRecoveryRequired):
 		failure.ErrorClass = "source_recovery"
-	case errors.Is(err, ErrMergeWorkerStartupTimeout), failure.Operation == "initialize", failure.ErrorClass == "backend_startup":
+	case errors.Is(err, ErrMergeWorkerStartupTimeout):
+		failure.ErrorClass = "backend_startup"
+	case isTerminalCancellation(err):
+	case failure.Operation == "initialize", failure.ErrorClass == "backend_startup":
 		failure.ErrorClass = "backend_startup"
 	case failure.RPCCode != nil:
 		failure.ErrorClass = "protocol"
@@ -86,6 +90,20 @@ func nativeTerminalFailure(err error, at time.Time, turnStartRefused bool) *trac
 	failure.TurnStartRefused = turnStartRefused
 	public := failure.Public()
 	return &public
+}
+
+func isTerminalCancellation(err error) bool {
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, ErrExecutionAuthorityUnavailable) ||
+		errors.Is(err, ErrOperatorStopped) ||
+		errors.Is(err, ErrLaneRevoked) ||
+		errors.Is(err, ErrMergeRevoked) ||
+		errors.Is(err, ErrTurnDurationExceeded) ||
+		errors.Is(err, ErrMergeWorkerDurationExceeded) {
+		return true
+	}
+	var cause *CancellationCause
+	return errors.As(err, &cause) && cause.Reason != "deadline_exceeded" && cause.Reason != "merge_worker_startup_timeout"
 }
 
 func isGitPush(args []string) bool {

@@ -27,6 +27,7 @@ import (
 type nativeClaim struct {
 	lifecycle            *sync.Mutex
 	lost                 bool
+	releasing            bool
 	landingCapacity      int
 	execution            Execution
 	availabilityDeadline time.Time

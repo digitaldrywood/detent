@@ -3,6 +3,7 @@ package changeapi
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -80,6 +81,9 @@ func TestValidatorArchiveJSONBounds(t *testing.T) {
 	t.Parallel()
 	timing := "{\"receipt_id\":\"timing_example\",\"stage\":\"source_finalization\",\"command\":\"make check\",\"head_sha\":\"head\",\"tree_sha\":\"tree\",\"started_at\":\"2026-11-19T00:00:00Z\",\"finished_at\":\"2026-11-19T00:00:01Z\",\"exit_code\":0}"
 	timings := strings.Repeat(timing+",", 1023) + timing
+	largeTimings := strings.Repeat(timing+",", 3999) + timing
+	diffFiles := strings.Repeat("\"src/feature/file_example.go\",", 4999) + "\"src/feature/file_example.go\""
+	collectionLimit := attachment.MaxArchiveBytes / int(reflect.TypeFor[gate.CommandResult]().Size())
 	for _, tc := range []struct {
 		name  string
 		input string
@@ -87,8 +91,10 @@ func TestValidatorArchiveJSONBounds(t *testing.T) {
 	}{
 		{name: "long output", input: "{\"output\":\"" + strings.Repeat("{,[\\\"}", 200_000) + "\"}", valid: true},
 		{name: "full pipeline timeline", input: "{\"timings\":[" + timings + "]}", valid: true},
-		{name: "large collection", input: "{\"values\":[" + strings.Repeat("0,", 10_000) + "0]}"},
-		{name: "many scalar object members", input: "{" + strings.Repeat("\"extra\":0,", 33_000) + "\"output\":\"\"}"},
+		{name: "large validator archive", input: "{\"timings\":[" + largeTimings + "],\"diff_files\":[" + diffFiles + "]}", valid: true},
+		{name: "large collection", input: "{\"values\":[" + strings.Repeat("0,", collectionLimit+1) + "0]}"},
+		{name: "many scalar object members", input: "{" + strings.Repeat("\"a\":0,", attachment.MaxArchiveBytes/32+1) + "\"output\":\"\"}"},
+		{name: "deeply nested bomb", input: "{\"a\":" + strings.Repeat("[", 10_001) + strings.Repeat("]", 10_001) + "}"},
 		{name: "invalid UTF-8 in a string", input: "{\"output\":\"\xff\"}"},
 		{name: "malformed syntax", input: "{\"review\":"},
 		{name: "extra value", input: "{} {}"},

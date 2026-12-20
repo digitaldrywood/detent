@@ -345,6 +345,9 @@ func (o *Orchestrator) releaseDeferredSchedulingClaimsWithReasons(ctx context.Co
 		if _, running := state.Running[issue.ID]; running {
 			continue
 		}
+		if _, pending := state.pendingClaimReleases[issue.ID]; pending {
+			continue
+		}
 		reason := "dispatch_deferred"
 		if reasons != nil && strings.TrimSpace(reasons[issue.ID]) != "" {
 			reason = reasons[issue.ID]
@@ -674,6 +677,9 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 	defer o.finishDispatchStart()
 	if state.Draining {
 		return dispatchIssueOutcome{reason: dispatchIssueFailureDraining}
+	}
+	if _, pending := state.pendingClaimReleases[issue.ID]; pending {
+		return dispatchIssueOutcome{reason: dispatchSkipAlreadyClaimed}
 	}
 	queuedRetry, retryQueued := state.Retry[issue.ID]
 	if retryState != nil {

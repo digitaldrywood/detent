@@ -344,6 +344,9 @@ func (p dispatchPlanner) retryAction(
 	if retry.CompletionDeferred {
 		return dispatchAction{}, false, dispatchSkipCompletionDeferred
 	}
+	if _, pending := state.pendingClaimReleases[issue.ID]; pending {
+		return dispatchAction{}, false, dispatchSkipAlreadyClaimed
+	}
 	if p.forgeAvailabilityBlocks(state, issue, retry, now) {
 		return dispatchAction{}, false, dispatchSkipForgeUnavailable
 	}
@@ -816,6 +819,9 @@ func (p dispatchPlanner) dispatchableIssueDecisionForModelRequirement(
 		return dispatchableDecision{reason: dispatchSkipRetryPending}
 	}
 	if _, ok := state.Claimed[issue.ID]; ok && !allowClaimed {
+		return dispatchableDecision{reason: dispatchSkipAlreadyClaimed}
+	}
+	if _, ok := state.pendingClaimReleases[issue.ID]; ok {
 		return dispatchableDecision{reason: dispatchSkipAlreadyClaimed}
 	}
 	if blocked := state.Blocked[issue.ID]; blocked.Source == BlockedSourceOperatorStop && blockedEntryMatchesCurrent(issue, blocked.BlockedAt) {

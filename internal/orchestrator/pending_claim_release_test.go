@@ -256,3 +256,121 @@ func TestRetryPendingClaimReleasesBoundedPerTick(t *testing.T) {
 		t.Fatalf("third tick called = %v, want %v", scheduling.calledIDs, wantThird)
 	}
 }
+
+func TestPendingClaimReleaseBlocksRetryAndDispatch(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	issue := connector.Issue{ID: "wi_344", Identifier: "owner/repository#344", Title: "Fix settled reuse", State: "Rework", URL: "https://example.test/issues/344", AssignedToWorker: true}
+
+	for _, tc := range []struct {
+		name         string
+		dueRetry     bool
+		releaseError error
+		wantReason   string
+	}{
+		{
+			name:         "due retry waits until pending claim release settles",
+			dueRetry:     true,
+			releaseError: httpStatusError{status: http.StatusServiceUnavailable},
+			wantReason:   dispatchSkipAlreadyClaimed,
+		},
+		{
+			name:         "fresh candidate waits until pending claim release settles",
+			dueRetry:     false,
+			releaseError: context.DeadlineExceeded,
+			wantReason:   dispatchSkipAlreadyClaimed,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := normalizeConfig(Config{
+				ActiveStates:        []string{"Todo", "In Progress", "Rework"},
+				TerminalStates:      []string{"Done"},
+				MaxConcurrentAgents: 2,
+			})
+			scheduling := &releaseSequenceScheduling{
+				results: []error{tc.releaseError, nil},
+			}
+			o := &Orchestrator{
+				cfg:        cfg,
+				connector:  &autoPromoteTickConnector{},
+				scheduling: scheduling,
+				now:        func() time.Time { return now },
+			}
+			state := newState(cfg)
+			state.Claimed[issue.ID] = Claimed{Issue: issue, ClaimedAt: now}
+
+			if tc.dueRetry {
+				if err := o.retryMachineFailureWithReceipt(t.Context(), &state, issue, 1, now, "machine failure", "", nil); err != nil {
+					t.Fatalf("retryMachineFailureWithReceipt() error = %v", err)
+				}
+				retry := state.Retry[issue.ID]
+				retry.DueAt = now.Add(-time.Second)
+				state.Retry[issue.ID] = retry
+			} else {
+				o.releaseTerminalAttemptClaim(t.Context(), &state, issue, now)
+			}
+
+			if _, ok := state.pendingClaimReleases[issue.ID]; !ok {
+				t.Fatal("expected pending claim release after transient failure")
+			}
+
+			planner := o.dispatchPlanner()
+			if planner.dispatchable(issue, &state, now) {
+				t.Fatal("dispatchable() = true while claim release is pending, want false")
+			}
+
+			var dispatched []dispatchAction
+			var decisions []dispatchPlanDecision
+			planner.plan(&state, []connector.Issue{issue}, now, dispatchPlanHooks{
+				dispatch: func(action dispatchAction) bool {
+					dispatched = append(dispatched, action)
+					return true
+				},
+				decision: func(decision dispatchPlanDecision) {
+					decisions = append(decisions, decision)
+				},
+			})
+			if len(dispatched) != 0 {
+				t.Fatalf("dispatched %d actions while claim release is pending, want 0", len(dispatched))
+			}
+			if len(decisions) == 0 || decisions[0].SkipReason != tc.wantReason {
+				t.Fatalf("decisions = %+v, want SkipReason=%q", decisions, tc.wantReason)
+			}
+			if tc.dueRetry {
+				if _, kept := state.Retry[issue.ID]; !kept {
+					t.Fatal("due retry was dropped while claim release is pending")
+				}
+			}
+
+			outcome := o.dispatchIssueWithGlobalGrant(t.Context(), &state, issue, 1, now, "", false, false, nil, nil)
+			if outcome.dispatched || outcome.reason != tc.wantReason {
+				t.Fatalf("dispatchIssueWithGlobalGrant() = %+v, want dispatched=false reason=%q", outcome, tc.wantReason)
+			}
+
+			o.releaseDeferredSchedulingClaimsWithReasons(t.Context(), &state, []connector.Issue{issue}, map[string]string{issue.ID: dispatchSkipAlreadyClaimed})
+			if got := state.pendingClaimReleases[issue.ID].Reason; got != "orchestrator_release" {
+				t.Fatalf("pendingClaimReleases reason overwritten to %q, want %q", got, "orchestrator_release")
+			}
+			if len(scheduling.calls) != 1 {
+				t.Fatalf("releaseDeferredSchedulingClaimsWithReasons triggered extra ReleaseClaim calls: %d", len(scheduling.calls))
+			}
+
+			o.retryPendingClaimReleases(t.Context(), &state, now.Add(time.Minute))
+			if _, stillPending := state.pendingClaimReleases[issue.ID]; stillPending {
+				t.Fatal("pending claim release did not settle on retry")
+			}
+
+			dispatched = nil
+			planner.plan(&state, []connector.Issue{issue}, now.Add(time.Minute), dispatchPlanHooks{
+				dispatch: func(action dispatchAction) bool {
+					dispatched = append(dispatched, action)
+					return true
+				},
+			})
+			if len(dispatched) != 1 {
+				t.Fatalf("dispatched after release settled = %d, want 1", len(dispatched))
+			}
+		})
+	}
+}

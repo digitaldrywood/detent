@@ -563,3 +563,91 @@ func TestHubConfigurationOwnsRuntimePolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyHubConfigurationRefreshesStaleObservedPolicy(t *testing.T) {
+	root := t.TempDir()
+	workflowPath := filepath.Join(root, "WORKFLOW.md")
+	initialText := "---\ntracker:\n  kind: hub_native\n  repository: example-org/example-project\n  api_key: fixture-token\nworkspace:\n  root: " + filepath.Join(root, "workspaces") + "\n---\nInitial instructions.\n"
+	updatedText := strings.Replace(initialText, "Initial instructions.", "Updated approved instructions.", 1)
+	if err := os.WriteFile(workflowPath, []byte(initialText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	selected := globalconfig.Project{ID: "selected", Workflow: workflowPath, Workdir: root, Weight: 1, Paused: true}
+	selected.GlobalWorker.AllowLocalBinding = new(false)
+	scheduling := &hubPolicyScheduling{}
+	ctx, cancel := context.WithCancel(t.Context())
+	global := globalconfig.Config{Projects: []globalconfig.Project{selected}}
+	manager, err := NewManager(ManagerConfigFromGlobal(global), ManagerDependencies{ProjectFactory: func(project globalconfig.Project) (*Project, error) {
+		workflow, err := loadWorkflowForScheduling(ctx, project, scheduling)
+		if err != nil {
+			return nil, err
+		}
+		return NewContext(ctx, Config{Project: project, Workflow: workflow}, Dependencies{Runner: &managedRuntimeRunner{}, Scheduling: scheduling, Logger: slog.New(slog.DiscardHandler), WorkflowReconcileInterval: time.Hour, ConnectorFactory: func(workflowconfig.Config) (connector.Connector, error) { return fakehub.New(fakehub.Config{}), nil }, WorkflowWatcherFactory: func(string) (WorkflowWatcher, error) { return managedRuntimeWatcher{}, nil }, OrchestratorFactory: func(config orchestrator.Config, deps orchestrator.Dependencies) (*orchestrator.Orchestrator, error) {
+			sample := func(context.Context) (hostpressure.Sample, error) { return hostpressure.Sample{}, nil }
+			deps.ReadMemoryPressure = sample
+			deps.ReadIOPressure = sample
+			deps.ReadCPUPressure = sample
+			return orchestrator.New(config, deps)
+		}})
+	}})
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		manager.Wait()
+		for _, p := range manager.Registry().List() {
+			if err := p.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	p, ok := manager.Registry().Get("selected")
+	if !ok {
+		t.Fatal("selected runtime absent")
+	}
+	scheduling.serialize(p)
+	initialPolicy := p.Workflow().Config.Policy
+
+	if err := os.WriteFile(workflowPath, []byte(updatedText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	updatedWorkflow, err := loadWorkflowForScheduling(ctx, selected, scheduling)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedWorkflow.Config = WithMappedNativeTracker(updatedWorkflow.Config, scheduling, "selected")
+	approvedPolicy, err := ResolvePolicy(selected, updatedWorkflow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if approvedPolicy.ID == initialPolicy.ID {
+		t.Fatal("fixture policies must differ")
+	}
+
+	desired := runnerauth.ProjectConfiguration{
+		ProjectID:       "native-selected",
+		Authority:       "hub_configuration",
+		ConfigRevision:  strings.Repeat("b", 64),
+		Registered:      true,
+		Paused:          true,
+		Source:          "configured_local_workflow_read_only",
+		EffectivePolicy: &approvedPolicy,
+		SelectedPolicy:  &approvedPolicy,
+		ObservedAt:      time.Now().UTC(),
+	}
+	result := manager.ApplyHubConfiguration(ctx, "selected", desired)
+	if !result.Applied || result.Constraint != "" {
+		t.Fatalf("ApplyHubConfiguration() = %+v, want applied without constraint", result)
+	}
+	if result.EffectivePolicy == nil || result.EffectivePolicy.ID != approvedPolicy.ID {
+		t.Fatalf("EffectivePolicy = %v, want %s", result.EffectivePolicy, approvedPolicy.ID)
+	}
+	if result.SelectedPolicy == nil || result.SelectedPolicy.ID != approvedPolicy.ID {
+		t.Fatalf("SelectedPolicy = %v, want refreshed %s (stale %s)", result.SelectedPolicy, approvedPolicy.ID, initialPolicy.ID)
+	}
+}
