@@ -1677,7 +1677,14 @@ func TestMergeValidatorCleanupError(t *testing.T) {
 			wantErrTarget: fatalCleanup,
 		},
 		{
-			name:          "success plus worker reap failure retains ErrWorkerProcessReap",
+			name:           "success plus worker reap failure keeps primary success with diagnostic",
+			reap:           reapFailure,
+			wantMergedNil:  true,
+			wantDiagNonNil: true,
+		},
+		{
+			name:          "primary failure plus worker reap failure retains ErrWorkerProcessReap",
+			primary:       primaryFailure,
 			reap:          reapFailure,
 			wantErrTarget: ErrWorkerProcessReap,
 		},

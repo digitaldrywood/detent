@@ -797,10 +797,6 @@ func frontmatterDiff(path string, before []byte, after []byte) string {
 	return builder.String()
 }
 
-func applyWorkflowOptimizationPatches(raw []byte, patches []WorkflowOptimizationPatch) ([]byte, error) {
-	return applyWorkflowOptimizationPatchesForPath("WORKFLOW.md", raw, patches)
-}
-
 func applyWorkflowOptimizationPatchesForPath(path string, raw []byte, patches []WorkflowOptimizationPatch) ([]byte, error) {
 	if isPlainYAMLConfigPath(path) {
 		if deleted, ok, err := applyLinePreservingDeletes(raw, patches); ok || err != nil {

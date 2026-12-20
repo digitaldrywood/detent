@@ -47,7 +47,7 @@ func (b *ciDecisionBackend) RunTurn(ctx context.Context, request runner.AgentTur
 	if err := ctx.Err(); err != nil {
 		return runner.AgentTurnResult{}, err
 	}
-	if !request.TextOnly || !request.ReadOnly || request.MaxTurns != 1 || request.ToolInstructions != progresscheck.CIInstructions || request.SupplementalTools {
+	if !request.TextOnly || !request.ReadOnly || request.MaxTurns != 0 || request.ToolInstructions != progresscheck.CIInstructions || request.SupplementalTools {
 		b.t.Fatal("CI decision backend may only generate text from evidence")
 	}
 	var input progresscheck.CIFailure
