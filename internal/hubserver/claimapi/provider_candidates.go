@@ -351,7 +351,9 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 			}
 			if req, hasReq, resumedFromReceipt := resolveNextProviderRequirement(resolver, providerConfigured, plan, request.NativeClaim, phaseInput.receipts, reviewState, reviewStateKnown, landing, true); hasReq {
 				selectedBackend = req.Backend
-				requiredProvider = &req
+				if resumedFromReceipt || providerConfigured {
+					requiredProvider = &req
+				}
 				if resumedFromReceipt {
 					nextProviderRequirement = &req
 				}

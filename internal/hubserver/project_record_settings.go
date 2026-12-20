@@ -161,6 +161,7 @@ func (s *Service) hydrateProjectRecordModel(ctx context.Context, settings projec
 					s.config.Logger.WarnContext(ctx, "project model settings blob missing", "organization_id", settings.OrganizationID, "project_id", settings.ProjectID, "model_key", settings.ModelKey, "error", err)
 				}
 				result.Effective = workflowconfig.ResolveCloudModelSelection(inherited.Effective, override)
+				result.Configured = inherited.Configured
 				return result, nil
 			}
 			return result, err
@@ -172,6 +173,7 @@ func (s *Service) hydrateProjectRecordModel(ctx context.Context, settings projec
 		result.Selection = &override
 	}
 	result.Effective = workflowconfig.ResolveCloudModelSelection(inherited.Effective, override)
+	result.Configured = inherited.Configured || result.Selection != nil
 	return result, nil
 }
 

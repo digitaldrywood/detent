@@ -63,7 +63,7 @@ func (s *Service) ModelsFromRecordRaw(ctx context.Context, organization tracker.
 		}
 	}
 	effective := config.ResolveModelSelection(ModelDefaults(), selection)
-	return projectsettings.ModelSelection{Revision: tracker.Revision(row.Revision), Selection: &selection, Effective: config.ResolveCloudModelSelection(effective, config.ModelSelection{})}, raw, nil
+	return projectsettings.ModelSelection{Revision: tracker.Revision(row.Revision), Selection: &selection, Effective: config.ResolveCloudModelSelection(effective, config.ModelSelection{}), Configured: row.Revision > 0}, raw, nil
 }
 
 func LegacyModelDefaultsRaw() []byte {

@@ -38,14 +38,15 @@ func (d Deps) providerIdentityResolver(ctx context.Context, scope hubscope.Nativ
 		return nil, false, err
 	}
 	workflow.Config.Plan.Enabled = descriptor.Gates.PlanEnabled
+	configured := descriptor.Configuration != nil
 	if d.ProjectModel != nil {
 		selection, err := d.ProjectModel(ctx, project.Settings)
 		if err != nil {
 			return nil, false, err
 		}
 		workflow.Config.Agents.ModelSelection = selection.Effective
+		configured = configured || selection.Configured
 	}
-	configured := descriptor.Configuration != nil || workflow.Config.Agents.ModelSelection.Active()
 	resolver, err := runner.NewBoardIdentityResolver(workflow.Config, selector.Context{})
 	if err != nil {
 		return nil, false, err
@@ -168,8 +169,10 @@ func resolveNextProviderRequirement(
 		return req, true
 	}
 	if resumedFromReceipt {
-		if req, ok := resolveForRole(role); ok {
-			return req, true, true
+		if configured {
+			if req, ok := resolveForRole(role); ok {
+				return req, true, true
+			}
 		}
 		if candidateMatches && candidate.Requirement.Role == role {
 			return candidate.Requirement, true, true
@@ -179,7 +182,7 @@ func resolveNextProviderRequirement(
 		}
 		return providercapacity.Requirement{}, false, true
 	}
-	if candidateMatches && !isResumedReviewRole(candidate.Requirement.Role) {
+	if candidateMatches && (!configured || !isResumedReviewRole(candidate.Requirement.Role)) {
 		return candidate.Requirement, true, false
 	}
 	if requireConfigured && !configured {
@@ -295,7 +298,7 @@ func (d Deps) resolveClaimNextRequirement(
 	if err != nil {
 		return providercapacity.Requirement{}, false, false, err
 	}
-	dueReq, hasDueReq, resumedFromReceipt := resolveNextProviderRequirement(resolver, configured, claimPlan, request, input.receipts, reviewState, reviewStateKnown, landing, false)
+	dueReq, hasDueReq, resumedFromReceipt := resolveNextProviderRequirement(resolver, configured, claimPlan, request, input.receipts, reviewState, reviewStateKnown, landing, true)
 	return dueReq, hasDueReq, resumedFromReceipt, nil
 }
 

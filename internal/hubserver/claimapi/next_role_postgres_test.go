@@ -87,7 +87,8 @@ func newNextRoleTestFixture(t *testing.T, repo *postgres.Repository, org tracker
 		ValidateRunnerVersion:        func(string) error { return nil },
 		IssueResponse:                func(issue tracker.NativeIssue) tracker.NativeIssue { return issue },
 		ProjectModel: func(_ context.Context, settings projectstore.Settings, _ ...policystore.OrganizationModels) (projectsettings.ModelSelection, error) {
-			return projectsettings.ModelSelection{Effective: f.modelSelections[settings.ProjectID]}, nil
+			effective := f.modelSelections[settings.ProjectID]
+			return projectsettings.ModelSelection{Effective: effective, Configured: effective.Active()}, nil
 		},
 		PlacementAllowed: func(context.Context, tenantstore.Reader, hubscope.NativeScope, runnerstore.Identity, leasestore.Machine, hubrecords.NativeClaimPlan, []tracker.NativeCapacityCandidate, bool, time.Time, *hubrecords.PlacementSnapshot) (bool, string, error) {
 			return true, "", nil
