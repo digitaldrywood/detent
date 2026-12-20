@@ -64,6 +64,10 @@ type nativeExecution struct {
 	validation            *gate.CommandResult
 	usageStartedAt        time.Time
 	usageSources          []tracker.NativeUsage
+	acceptedUsage         []tracker.NativeUsage
+	acceptedSourceTargets map[string]string
+	pendingSourceTargets  map[string]string
+	pendingUsageChunks    [][]tracker.NativeUsage
 	artifacts             nativeArtifacts
 	scheduler             *executionAuthority
 	claim                 nativeClaim
@@ -994,7 +998,7 @@ func (e *nativeExecution) finish(ctx context.Context, outcome string) (err error
 	if preparationErr != nil || e.change != nil && e.change.VersionError != "" {
 		outcome = "failed"
 	}
-	if e.pending != nil && e.pending.Type == "run.finished" {
+	if e.pending != nil && e.pending.Type == "run.finished" || len(e.pendingUsageChunks) > 0 {
 		return errors.Join(preparationErr, e.flush(ctx))
 	}
 	if e.data.Outcome != "" {
@@ -1131,6 +1135,7 @@ func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (er
 	}
 	outcome := e.preparedOutcome
 	finished := e.data.Outcome != ""
+	pendingUsageDrain := finished && (e.pending != nil || len(e.pendingUsageChunks) > 0)
 	closeBeforeFinish := e.landed && !finished && outcome == "succeeded"
 	interrupted := e.data.Outcome == "interrupted"
 	expectedState := e.Recovery().Issue.State
@@ -1155,7 +1160,7 @@ func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (er
 	var finishErr error
 	var rejection *nativeCompletionRejection
 	var releasedAttempt *tracker.NativeAttempt
-	if outcome != "" && !finished {
+	if outcome != "" && !finished || pendingUsageDrain {
 		switch {
 		case !e.claimActive():
 			finishErr = runner.ErrExecutionAuthorityUnavailable
@@ -1447,7 +1452,18 @@ func (e *nativeExecution) appendFlushedEvent(ctx context.Context, kind, outcome 
 		e.activityBoundary(at, outcome)
 	}
 	data := e.data
-	data.Usage = e.outboundUsageLocked(kind == "run.finished", at, data.Sequence+1)
+	var stagedUsageChunks [][]tracker.NativeUsage
+	var stagedSourceTargets map[string]string
+	if kind == "run.finished" {
+		chunks, targets := e.finishedUsageChunksLocked(at, data.Sequence+1)
+		if len(chunks) > 0 {
+			data.Usage = chunks[0]
+			stagedUsageChunks = chunks[1:]
+			stagedSourceTargets = targets
+		}
+	} else {
+		data.Usage = e.outboundUsageLocked(false, at, data.Sequence+1)
+	}
 	data.Sequence++
 	data.Outcome = outcome
 	if kind == "run.finished" {
@@ -1509,15 +1525,44 @@ func (e *nativeExecution) appendFlushedEvent(ctx context.Context, kind, outcome 
 		return err
 	}
 	e.pending = &event
+	if len(stagedUsageChunks) > 0 {
+		e.pendingUsageChunks = stagedUsageChunks
+	}
+	if len(stagedSourceTargets) > 0 {
+		e.pendingSourceTargets = stagedSourceTargets
+	}
 	if pendingDiff != nil {
 		e.pendingCheckpointDiff = pendingDiff
 		return pendingDiffErr
 	}
-	return e.flushPending(ctx)
+	return e.flushPendingAndUsageChunks(ctx)
+}
+
+func (e *nativeExecution) flushPendingAndUsageChunks(ctx context.Context) error {
+	if err := e.flushPending(ctx); err != nil {
+		return err
+	}
+	for len(e.pendingUsageChunks) > 0 && e.data.Outcome != "" {
+		chunk := e.pendingUsageChunks[0]
+		data := e.data
+		data.Sequence++
+		data.Usage = slices.Clone(chunk)
+		e.pending = &tracker.NativeRunEvent{
+			Mutation:      tracker.Mutation{IdempotencyKey: data.AttemptID + ":" + strconv.FormatInt(data.Sequence, 10)},
+			Type:          "run.finished",
+			SchemaVersion: 1,
+			Data:          data,
+		}
+		e.pendingUsageChunks = e.pendingUsageChunks[1:]
+		if err := e.flushPending(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (e *nativeExecution) flush(ctx context.Context) error {
-	if err := e.flushPending(ctx); err != nil {
+	if err := e.flushPendingAndUsageChunks(ctx); err != nil {
 		return err
 	}
 	deferred := e.deferredCheckpoint
@@ -1615,9 +1660,9 @@ func (e *nativeExecution) flushPending(ctx context.Context) (err error) {
 			return &nativeCompletionRejection{failure: failure}
 		}
 		if (e.pending.Type == "run.finished" || e.pending.Type == "run.checkpointed" || e.preparedOutcome != "") && errors.As(err, &refusal) && refusal.PermanentInvalidRequest() {
-			if refusal.Rejection != nil && (refusal.Rejection.Category == "usage_validation" || refusal.Rejection.Category == "event_validation" && refusal.Rejection.Field == "") && len(e.pending.Data.Usage) > 0 {
-				e.pending.Data.Usage = usageWithoutRejection(e.pending.Data.Usage, refusal.Rejection.Overlap)
-				e.pending.IdempotencyKey = e.pending.Data.AttemptID + ":" + strconv.FormatInt(e.pending.Data.Sequence, 10) + ":usage" + strconv.Itoa(len(e.pending.Data.Usage))
+			if refusal.Rejection != nil && (refusal.Rejection.Category == "usage_validation" || refusal.Rejection.Category == "event_validation" && refusal.Rejection.Field == "") && stripRejectedBatchUsage(e.pending, refusal.Rejection) {
+				pendingUsage, priorUsage := batchUsageCount(e.pending)
+				e.pending.IdempotencyKey = e.pending.Data.AttemptID + ":" + strconv.FormatInt(e.pending.Data.Sequence, 10) + ":usage" + strconv.Itoa(pendingUsage) + ":prior" + strconv.Itoa(priorUsage)
 				return e.flushPending(ctx)
 			}
 			if e.rejected == nil {
@@ -1664,6 +1709,9 @@ func (e *nativeExecution) flushPending(ctx context.Context) (err error) {
 	checkpoint := e.data.Handoff
 	runtime := e.data.Runtime
 	e.usageSourcesLocked()
+	if e.pending.Type == "run.finished" && len(e.pending.Data.Usage) > 0 {
+		e.recordAcceptedUsageLocked(e.pending.Data.Usage)
+	}
 	e.data = e.pending.Data
 	if e.data.Runtime != nil {
 		e.runtimePublishedAt = e.data.Runtime.HeartbeatAt
