@@ -71,11 +71,7 @@ func ClassifyCapacityError(err error, limits *telemetry.RateLimits, now time.Tim
 	}
 	var refused *TurnFailedError
 	if errors.As(err, &refused) && refused.ProviderCode != "" {
-		typeOf := backendcapacity.ErrorTypeTransientOverload
-		if refused.ProviderCode == "usage_limit_exceeded" {
-			typeOf = backendcapacity.ErrorTypeUsageLimit
-		}
-		return backendcapacity.Details{Type: typeOf, Kind: refused.ProviderCode, Reason: "provider refused turn", Trigger: refused.ProviderCode}, true
+		return classifyCodexProviderCode(refused.ProviderCode, limits)
 	}
 	text := codexCapacityErrorText(err)
 	startup, hasStartupEvidence := startupEvidence(err)
@@ -146,6 +142,36 @@ func ClassifyCapacityError(err error, limits *telemetry.RateLimits, now time.Tim
 	}
 	details.Trigger = boundedCapacityTrigger(evidence)
 	return details, true
+}
+
+func classifyCodexProviderCode(code string, limits *telemetry.RateLimits) (backendcapacity.Details, bool) {
+	normalized := strings.ToLower(strings.TrimSpace(code))
+	switch normalized {
+	case "usage_limit_exceeded":
+		return backendcapacity.Details{
+			Type:    backendcapacity.ErrorTypeUsageLimit,
+			Kind:    normalized,
+			Reason:  "provider refused turn",
+			Trigger: normalized,
+			ResetAt: codexCapacityResetAt(limits),
+		}, true
+	case "server_overloaded",
+		"overloaded_error",
+		"model_at_capacity",
+		"rate_limit_exceeded",
+		"http_connection_failed",
+		"response_stream_connection_failed",
+		"response_stream_disconnected",
+		"response_stream_too_many_failed_attempts":
+		return backendcapacity.Details{
+			Type:    backendcapacity.ErrorTypeTransientOverload,
+			Kind:    normalized,
+			Reason:  "provider refused turn",
+			Trigger: normalized,
+		}, true
+	default:
+		return backendcapacity.Details{}, false
+	}
 }
 
 func codexProviderOutage(err error, evidence string) (backendcapacity.Details, bool) {

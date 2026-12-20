@@ -205,6 +205,69 @@ func TestAgentBackendClassifyCapacityError(t *testing.T) {
 			wantType: backendcapacity.ErrorTypeUsageLimit,
 			wantKind: "http_429",
 		},
+		{
+			name: "typed provider code usage_limit_exceeded",
+			err:  &TurnFailedError{Status: "failed", ProviderCode: "usage_limit_exceeded", Operation: "turn/start", Message: "usage_limit_exceeded"},
+			limits: &telemetry.RateLimits{
+				Primary: &telemetry.RateLimitBucket{ResetAt: &resetAt},
+			},
+			want:     true,
+			wantType: backendcapacity.ErrorTypeUsageLimit,
+			wantKind: "usage_limit_exceeded",
+		},
+		{
+			name:     "typed provider code server_overloaded",
+			err:      &TurnFailedError{Status: "failed", ProviderCode: "server_overloaded", Operation: "turn/start", Message: "server_overloaded"},
+			want:     true,
+			wantType: backendcapacity.ErrorTypeTransientOverload,
+			wantKind: "server_overloaded",
+		},
+		{
+			name:     "typed provider code rate_limit_exceeded",
+			err:      &TurnFailedError{Status: "failed", ProviderCode: "rate_limit_exceeded", Operation: "turn/start", Message: "rate_limit_exceeded"},
+			want:     true,
+			wantType: backendcapacity.ErrorTypeTransientOverload,
+			wantKind: "rate_limit_exceeded",
+		},
+		{
+			name:     "typed provider code http_connection_failed",
+			err:      &TurnFailedError{Status: "failed", ProviderCode: "http_connection_failed", Operation: "turn/start", Message: "http_connection_failed"},
+			want:     true,
+			wantType: backendcapacity.ErrorTypeTransientOverload,
+			wantKind: "http_connection_failed",
+		},
+		{
+			name: "typed provider code other is not a capacity outage",
+			err:  &TurnFailedError{Status: "failed", ProviderCode: "other", Operation: "turn/start", Message: "other"},
+		},
+		{
+			name: "typed provider code unauthorized is not a capacity outage",
+			err:  &TurnFailedError{Status: "failed", ProviderCode: "unauthorized", Operation: "turn/start", Message: "unauthorized"},
+		},
+		{
+			name: "typed provider code bad_request is not a capacity outage",
+			err:  &TurnFailedError{Status: "failed", ProviderCode: "bad_request", Operation: "turn/start", Message: "bad_request"},
+		},
+		{
+			name: "typed provider code context_window_exceeded is not a capacity outage",
+			err:  &TurnFailedError{Status: "failed", ProviderCode: "context_window_exceeded", Operation: "turn/start", Message: "context_window_exceeded"},
+		},
+		{
+			name: "typed provider code sandbox_error is not a capacity outage",
+			err:  &TurnFailedError{Status: "failed", ProviderCode: "sandbox_error", Operation: "turn/start", Message: "sandbox_error"},
+		},
+		{
+			name: "typed provider policy refusal is not a capacity outage",
+			err:  &TurnFailedError{Status: "failed", ProviderCode: "policy_violation", Operation: "turn/start", Message: "policy_violation"},
+		},
+		{
+			name: "typed provider safety refusal is not a capacity outage",
+			err:  &TurnFailedError{Status: "failed", ProviderCode: "safety_refusal", Operation: "turn/start", Message: "safety_refusal"},
+		},
+		{
+			name: "typed provider access refusal is not a capacity outage",
+			err:  &TurnFailedError{Status: "failed", ProviderCode: "access_denied", Operation: "turn/start", Message: "access_denied"},
+		},
 	}
 
 	backend := &AgentBackend{}

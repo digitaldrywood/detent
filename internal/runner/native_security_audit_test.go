@@ -15,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
@@ -558,6 +559,123 @@ func TestNativeSecurityAuditDiffFiltering(t *testing.T) {
 			}
 			if !strings.Contains(backend.request.Prompt, "handler.go") || strings.Contains(backend.request.Prompt, "handler_test.go") || strings.Contains(backend.request.Prompt, "README.md") || strings.Contains(backend.request.Prompt, "queries.sql.go") {
 				t.Fatalf("prompt was not filtered to security-relevant files: %s", backend.request.Prompt)
+			}
+		})
+	}
+}
+
+type typedSecurityAuditRefusalError struct {
+	providerCode string
+	operation    string
+}
+
+func (e *typedSecurityAuditRefusalError) Error() string {
+	return "provider turn failed: " + e.providerCode
+}
+
+func (e *typedSecurityAuditRefusalError) BackendErrorBody() string {
+	return "private refusal body"
+}
+
+func (e *typedSecurityAuditRefusalError) BackendErrorMessage() string {
+	return e.providerCode
+}
+
+func (e *typedSecurityAuditRefusalError) NativeTerminalFailure() tracker.NativeTerminalFailure {
+	return tracker.NativeTerminalFailure{
+		Provider:     "codex",
+		Operation:    e.operation,
+		ProviderCode: e.providerCode,
+		ErrorClass:   "provider_refusal",
+	}.Public()
+}
+
+func TestNativeSecurityAuditPreservesTypedProviderRefusal(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name         string
+		providerCode string
+		landing      bool
+	}{
+		{name: "change audit other refusal", providerCode: "other"},
+		{name: "change audit unauthorized refusal", providerCode: "unauthorized"},
+		{name: "landing audit other refusal", providerCode: "other", landing: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+			refusalErr := &typedSecurityAuditRefusalError{
+				providerCode: tt.providerCode,
+				operation:    "turn/start",
+			}
+			backend := &fakeCodexClient{err: refusalErr}
+			cfg := config.Default()
+			cfg.Tracker.Kind = config.TrackerHubNative
+			cfg.Gate.AutomatedReview = gate.AutomatedReviewOff
+			cfg.Agents.ModelSelection.Enabled = new(false)
+			cfg.Agents.Backends = []config.AgentBackend{{ID: "audit", Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "test-audit"}}
+			cfg.Agents.Routes = []config.AgentRoute{{Name: "audit", Role: RoleSecurityAudit, Backend: "audit", Model: "audit-model", Default: true}}
+			r, err := NewRunner(Dependencies{
+				ProcessSource:     emptyProcessSource,
+				ProjectID:         "prj_example",
+				Workflow:          config.Workflow{Config: cfg},
+				Workspace:         &fakeWorkspaceBackend{},
+				AgentBackends:     map[string]AgentBackend{"audit": backend},
+				SecurityAuditRoot: t.TempDir(),
+				Store:             &fakeSessionStore{sessionID: 73},
+				Now:               func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			execution := &nativeSecurityAuditTestExecution{
+				diff:      "diff --git a/internal/auth/handler.go b/internal/auth/handler.go\n@@ -1 +1 @@\n+prod\n",
+				workspace: func() string { return backend.request.Workspace },
+			}
+			execution.recovery.Issue = tracker.NativeIssue{NativeReference: tracker.NativeReference{ProjectID: "prj_example", WorkItemID: "wi_example"}}
+			req := RunRequest{Execution: execution, Issue: connector.Issue{ID: "wi_example", Identifier: "prj_example#1"}}
+
+			var (
+				approved    bool
+				auditReview *tracker.SecurityAuditReview
+				cleanup     func()
+			)
+			if tt.landing {
+				auditReview, err = r.auditNativeLanding(t.Context(), req, NativeLandingTarget{VersionID: "version", Repository: "https://github.com/example-org/example-project"}, workspace.FileDiffs{BaseSHA: "base", HeadSHA: "head", Files: []workspace.FileDiff{{Path: "internal/auth/handler.go", Patch: execution.diff}}})
+				approved = auditReview != nil && auditReview.Verdict == "pass"
+			} else {
+				approved, _, auditReview, _, cleanup, err = r.evaluateNativeSecurityAudit(t.Context(), t.Context(), req, true)
+				if cleanup != nil {
+					defer cleanup()
+				}
+			}
+			if err == nil {
+				t.Fatal("security audit succeeded on provider refusal, want error")
+			}
+			if approved || auditReview != nil || execution.audit != nil {
+				t.Fatalf("provider refusal resolved or auto-passed audit: approved=%t review=%+v recorded=%+v", approved, auditReview, execution.audit)
+			}
+			if !errors.Is(err, ErrValidatorInfrastructure) {
+				t.Fatalf("err = %v, want ErrValidatorInfrastructure", err)
+			}
+			var gotRefusal *typedSecurityAuditRefusalError
+			if !errors.As(err, &gotRefusal) || gotRefusal.providerCode != tt.providerCode {
+				t.Fatalf("typed refusal lost in error chain: %v", err)
+			}
+			if capacityErr, isCapacity := backendcapacity.As(err); isCapacity {
+				t.Fatalf("non-capacity provider refusal triggered capacity outage: %+v", capacityErr)
+			}
+			decision, ok := FailureDecision(err)
+			if !ok || decision.Outcome != "instance" || decision.Reason != "provider account refused turn" {
+				t.Fatalf("FailureDecision() = %+v, %v, want instance provider account refused turn", decision, ok)
+			}
+			failure := nativeTerminalFailure(err, now, false)
+			if failure == nil || failure.Stage != "security_audit" || failure.ErrorClass != "provider_refusal" || failure.Provider != "codex" || failure.Operation != "turn/start" || failure.ProviderCode != tt.providerCode || failure.Attribution != "instance" || failure.Error != "Codex provider refused turn: "+tt.providerCode {
+				t.Fatalf("nativeTerminalFailure() = %+v", failure)
+			}
+			if strings.Contains(failure.Error+failure.Summary, "private refusal body") {
+				t.Fatalf("private refusal body leaked into terminal failure: %+v", failure)
 			}
 		})
 	}

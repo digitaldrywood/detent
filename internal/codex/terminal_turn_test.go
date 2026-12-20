@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -110,4 +111,126 @@ func TestRunTurnPreservesCompletionConfirmedAtProviderDeadline(t *testing.T) {
 			t.Fatalf("result=%+v error=%v completions=%d unused transports=%d", result, err, completions, len(factory.transports))
 		}
 	})
+}
+
+func TestTerminalTurnSnapshotPreservesTypedProviderCode(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name          string
+		raw           string
+		wantCode      string
+		wantOperation string
+	}{
+		{
+			name:          "explicit unknown typed code preserved as other",
+			raw:           `{"thread":{"id":"thread","turns":[{"id":"turn","status":"failed","error":{"codexErrorInfo":"policy_violation","message":"private"}}]}}`,
+			wantCode:      "other",
+			wantOperation: "thread/read",
+		},
+		{
+			name:          "untyped failure leaves provider code empty",
+			raw:           `{"thread":{"id":"thread","turns":[{"id":"turn","status":"failed","error":{"message":"plain error"}}]}}`,
+			wantCode:      "",
+			wantOperation: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			update, ok := terminalTurnSnapshot([]byte(tc.raw), "thread", "turn")
+			if !ok {
+				t.Fatal("terminalTurnSnapshot() = false, want true")
+			}
+			err := finishProviderTurn(update)
+			var turnErr *TurnFailedError
+			if !errors.As(err, &turnErr) {
+				t.Fatalf("finishProviderTurn() = %v, want *TurnFailedError", err)
+			}
+			if turnErr.ProviderCode != tc.wantCode || turnErr.Operation != tc.wantOperation {
+				t.Fatalf("TurnFailedError = code:%q op:%q, want code:%q op:%q", turnErr.ProviderCode, turnErr.Operation, tc.wantCode, tc.wantOperation)
+			}
+		})
+	}
+}
+
+func TestStreamTurnTerminalDeliverySanitizesAndRejectsContradictoryErrors(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name          string
+		messages      []Message
+		wantCode      string
+		wantOperation string
+	}{
+		{
+			name: "contradictory completed status with typed unauthorized error fails",
+			messages: []Message{
+				notificationMessage(t, "turn/completed", `{"threadId":"thread","turn":{"id":"turn","status":"completed","error":{"codexErrorInfo":"unauthorized","message":"private-sentinel"}}}`),
+			},
+			wantCode:      "unauthorized",
+			wantOperation: "turn/completed",
+		},
+		{
+			name: "thread read snapshot with policy violation suppresses raw callback and error text",
+			messages: []Message{
+				notificationMessage(t, "item/completed", `{"threadId":"thread","turnId":"turn","item":{"id":"final","type":"agentMessage","phase":"final_answer","text":"Done"}}`),
+				responseMessage(t, threadReadRequestID, `{"thread":{"id":"thread","turns":[{"id":"turn","status":"failed","error":{"codexErrorInfo":"policy_violation","message":"private-sentinel"}}]}}`),
+			},
+			wantCode:      "other",
+			wantOperation: "thread/read",
+		},
+		{
+			name: "thread read snapshot with contradictory completed status and typed error fails",
+			messages: []Message{
+				notificationMessage(t, "item/completed", `{"threadId":"thread","turnId":"turn","item":{"id":"final","type":"agentMessage","phase":"final_answer","text":"Done"}}`),
+				responseMessage(t, threadReadRequestID, `{"thread":{"id":"thread","turns":[{"id":"turn","status":"completed","error":{"codexErrorInfo":"unauthorized","message":"private-sentinel"}}]}}`),
+			},
+			wantCode:      "unauthorized",
+			wantOperation: "thread/read",
+		},
+		{
+			name: "post-ack legacy task_complete untyped failure stays untyped and sanitized",
+			messages: []Message{
+				notificationMessage(t, "codex/event/task_complete", `{"id":"turn","msg":{"type":"task_complete","status":"failed","error":{"message":"private-sentinel"}}}`),
+			},
+			wantCode:      "",
+			wantOperation: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			transport := &fakeAppServerTransport{received: tc.messages}
+			server, err := NewAppServer(staticTransportFactory{transport: transport})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lifetime := sessiontimeout.Start(t.Context(), 0, time.Minute, nil)
+			defer lifetime.Close()
+			var leaked bool
+			var completions int
+			_, err = server.streamTurn(t.Context(), lifetime, transport, "thread", "turn", nil, nil, func(update Update) error {
+				if update.Type == UpdateTurnCompleted {
+					completions++
+				}
+				if strings.Contains(string(update.Payload)+update.BackendErrorBody+update.BackendErrorMessage, "private-sentinel") {
+					leaked = true
+				}
+				return nil
+			})
+			if leaked {
+				t.Fatal("callback received private-sentinel text")
+			}
+			if completions != 0 {
+				t.Fatalf("completions emitted = %d, want 0", completions)
+			}
+			var turnErr *TurnFailedError
+			if !errors.As(err, &turnErr) {
+				t.Fatalf("streamTurn() error = %v, want *TurnFailedError", err)
+			}
+			if turnErr.ProviderCode != tc.wantCode || turnErr.Operation != tc.wantOperation {
+				t.Fatalf("TurnFailedError = code:%q op:%q, want code:%q op:%q", turnErr.ProviderCode, turnErr.Operation, tc.wantCode, tc.wantOperation)
+			}
+			if strings.Contains(err.Error()+turnErr.BackendErrorBody()+turnErr.BackendErrorMessage(), "private-sentinel") {
+				t.Fatalf("error leaked private-sentinel: %q", err.Error())
+			}
+		})
+	}
 }

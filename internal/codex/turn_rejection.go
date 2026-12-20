@@ -2,6 +2,7 @@ package codex
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -51,10 +52,11 @@ func earlyTurnFailure(msg Message, threadID, turnID string) *TurnFailedError {
 	if code == "" && compactNonNullJSON(params.Error) == "" && compactNonNullJSON(params.Turn.Error) == "" && (status == "" || status == "completed") {
 		return nil
 	}
-	if code == "" {
-		code = "other"
+	operation := ""
+	if code != "" {
+		operation = "turn/start"
 	}
-	return &TurnFailedError{Status: "failed", ProviderCode: code, Operation: "turn/start", Message: code}
+	return &TurnFailedError{Status: "failed", ProviderCode: code, Operation: operation, Message: code}
 }
 
 func turnErrorCode(raw json.RawMessage) string {
@@ -77,6 +79,9 @@ func decodeTurnErrorCode(raw json.RawMessage) string {
 	}
 	var code string
 	if json.Unmarshal(raw, &code) == nil {
+		if strings.TrimSpace(code) == "" {
+			return ""
+		}
 		return tracker.CodexErrorCode(code)
 	}
 	var variant map[string]json.RawMessage
