@@ -155,28 +155,18 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 			claimRequest.ProviderCandidates = nil
 			claimRequest.WorkItemID = issue.WorkItemID
 			if providerEnabled {
-				resolve := request.ProviderRequirement
-				if request.PlanProviderRequirement != nil && candidate.NativeLandingHeadSHA == "" {
-					client := source.NativeClient()
-					receipts, err := client.ItemPhaseReceipts(discoveryCtx, issue.WorkItemID)
-					if err != nil {
-						if claim.LaterClaimRefused(discoveryCtx, err) {
-							waiting = err
-							degraded = errors.Join(degraded, err)
-							continue
-						}
-						if claim.StorageUnreachable(discoveryCtx, err) {
-							if storageOutage == nil {
-								storageOutage = claim.SchedulingError(err)
-							}
-							degraded = errors.Join(degraded, err)
-							continue
-						}
-						return claim.Result{Degraded: degraded}, err
+				var requirement providercapacity.Requirement
+				var err error
+				if issue.NextProviderRequirement != nil && issue.NextProviderRequirement.Validate() == nil {
+					requirement = *issue.NextProviderRequirement
+					if len(reports) > 0 && !slices.ContainsFunc(reports, func(report providercapacity.Report) bool { return report.Supports(requirement) }) {
+						err = providercapacity.ErrBackendAbsent
 					}
-					var recovery tracker.NativeRecovery
-					if len(receipts) == 0 || slices.ContainsFunc(receipts, func(receipt tracker.NativePhaseReceipt) bool { return tracker.IsPlanPhase(receipt.Phase) }) {
-						recovery, err = client.Recovery(discoveryCtx, issue.WorkItemID)
+				} else {
+					resolve := request.ProviderRequirement
+					if request.PlanProviderRequirement != nil && candidate.NativeLandingHeadSHA == "" {
+						client := source.NativeClient()
+						receipts, err := client.ItemPhaseReceipts(discoveryCtx, issue.WorkItemID)
 						if err != nil {
 							if claim.LaterClaimRefused(discoveryCtx, err) {
 								waiting = err
@@ -192,16 +182,35 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 							}
 							return claim.Result{Degraded: degraded}, err
 						}
+						var recovery tracker.NativeRecovery
+						if len(receipts) == 0 || slices.ContainsFunc(receipts, func(receipt tracker.NativePhaseReceipt) bool { return tracker.IsPlanPhase(receipt.Phase) }) {
+							recovery, err = client.Recovery(discoveryCtx, issue.WorkItemID)
+							if err != nil {
+								if claim.LaterClaimRefused(discoveryCtx, err) {
+									waiting = err
+									degraded = errors.Join(degraded, err)
+									continue
+								}
+								if claim.StorageUnreachable(discoveryCtx, err) {
+									if storageOutage == nil {
+										storageOutage = claim.SchedulingError(err)
+									}
+									degraded = errors.Join(degraded, err)
+									continue
+								}
+								return claim.Result{Degraded: degraded}, err
+							}
+						}
+						plan, ok, err := client.ResolvePlan(discoveryCtx, recovery, request.Policy, receipts)
+						if err != nil {
+							return claim.Result{Degraded: degraded}, err
+						}
+						if ok && plan.NeedsProvider() {
+							resolve = request.PlanProviderRequirement
+						}
 					}
-					plan, ok, err := client.ResolvePlan(discoveryCtx, recovery, request.Policy, receipts)
-					if err != nil {
-						return claim.Result{Degraded: degraded}, err
-					}
-					if ok && plan.NeedsProvider() {
-						resolve = request.PlanProviderRequirement
-					}
+					requirement, err = resolve(discoveryCtx, candidate, reports)
 				}
-				requirement, err := resolve(discoveryCtx, candidate, reports)
 				if err != nil {
 					if errors.Is(err, providercapacity.ErrBackendAbsent) {
 						if waiting == nil {

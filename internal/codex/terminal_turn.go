@@ -43,7 +43,7 @@ func terminalTurnSnapshot(raw json.RawMessage, thread, turn string) (Update, boo
 		switch item.Status {
 		case "completed", "failed", "interrupted":
 			body, message := turnCompletedBackendError(nil, item.Error, "", "", nil)
-			return Update{Type: UpdateTurnCompleted, Method: "thread/read", ThreadID: thread, TurnID: turn, Status: item.Status, BackendErrorBody: body, BackendErrorMessage: message}, true
+			return Update{Type: UpdateTurnCompleted, Method: "thread/read", ThreadID: thread, TurnID: turn, Status: item.Status, BackendErrorBody: body, BackendErrorMessage: message, ProviderCode: turnErrorCode(item.Error)}, true
 		}
 	}
 	return Update{}, false
@@ -75,6 +75,17 @@ func (s *AppServer) reconcileTerminalTurn(ctx context.Context, thread, turn stri
 }
 
 func finishProviderTurn(update Update) error {
+	if update.ProviderCode != "" {
+		status := update.Status
+		if status == "" || status == "completed" {
+			status = "failed"
+		}
+		operation := update.Method
+		if operation == "" {
+			operation = "turn/completed"
+		}
+		return &TurnFailedError{Status: status, ProviderCode: update.ProviderCode, Operation: operation, Message: update.ProviderCode}
+	}
 	switch update.Status {
 	case "completed":
 		return nil
@@ -83,9 +94,9 @@ func finishProviderTurn(update Update) error {
 }
 
 type legacyTaskCompletion struct {
-	update  Update
-	failure *TurnFailedError
-	retry   bool
+	update         Update
+	retry          bool
+	suppressUpdate bool
 }
 
 type legacyTurnEvent struct {
@@ -142,11 +153,20 @@ func legacyTurnCompletion(message Message, thread, turn string) *legacyTaskCompl
 	status := firstNonBlank(event.Msg.Turn.Status, turnCompletedTopLevelStatus(event.Msg.Status, nil, ""), event.Turn.Status, turnCompletedTopLevelStatus(event.Status, nil, ""), "completed")
 	code := firstNonBlank(turnErrorCode(json.RawMessage(body)), decodeTurnErrorCode(event.Msg.Code), decodeTurnErrorCode(event.Code))
 	if code != "" || (status != "interrupted" && (status != "completed" || body != "")) {
-		code = firstNonBlank(code, "other")
-		return &legacyTaskCompletion{failure: &TurnFailedError{Status: "failed", ProviderCode: code, Operation: "turn/start", Message: code}}
+		if status == "completed" {
+			status = "failed"
+		}
+		return &legacyTaskCompletion{
+			suppressUpdate: true,
+			update: Update{
+				Type: UpdateTurnCompleted, Method: message.Method, ThreadID: thread, TurnID: turn, Status: status,
+				ProviderCode: code,
+			},
+		}
 	}
 	return &legacyTaskCompletion{update: Update{
 		Type: UpdateTurnCompleted, Method: message.Method, ThreadID: thread, TurnID: turn, Status: status,
 		BackendErrorBody: body, BackendErrorMessage: errorMessageFromJSON(json.RawMessage(body)),
+		ProviderCode: code,
 	}}
 }

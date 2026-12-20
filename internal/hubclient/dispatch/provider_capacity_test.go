@@ -33,6 +33,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
@@ -2375,4 +2376,254 @@ func TestProviderCatalogPartialTimeoutPreservesHealthyBackendClaims(t *testing.T
 			t.Fatalf("recovered heartbeat = %+v, want 2 backends and no problems", recovered)
 		}
 	})
+}
+
+func TestAuditOnlyRunnerClaimsNextUnreceiptedSecurityAuditPhase(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	auditReq := providercapacity.Requirement{
+		Role:    runner.RoleSecurityAudit,
+		Backend: "claude",
+		Model:   "claude-model",
+	}
+	claudeReport := providercapacity.Report{
+		Provider:     "anthropic",
+		Backend:      "claude",
+		AccountAlias: "work",
+		AccountState: "signed_in",
+		Models:       []string{"claude-model"},
+		Availability: "available",
+		ObservedAt:   now,
+	}
+	codexSignedOutReport := providercapacity.Report{
+		Provider:     "openai",
+		Backend:      "codex",
+		AccountAlias: "work",
+		AccountState: "signed_out",
+		Models:       []string{"codex-model"},
+		Availability: "available",
+		ObservedAt:   now,
+	}
+
+	cases := []struct {
+		name           string
+		reports        []providercapacity.Report
+		localChecks    runnerauth.LocalChecks
+		resolveCode    func(context.Context, connector.Issue, []providercapacity.Report) (providercapacity.Requirement, error)
+		wantClaimed    bool
+		wantSchedUnavl bool
+	}{
+		{
+			name:    "code_backend_absent",
+			reports: []providercapacity.Report{claudeReport},
+			resolveCode: func(context.Context, connector.Issue, []providercapacity.Report) (providercapacity.Requirement, error) {
+				return providercapacity.Requirement{}, providercapacity.ErrBackendAbsent
+			},
+			wantClaimed: true,
+		},
+		{
+			name:    "code_backend_signed_out",
+			reports: []providercapacity.Report{codexSignedOutReport, claudeReport},
+			localChecks: runnerauth.LocalChecks{
+				BackendSignIn: []runnerauth.BackendSignIn{
+					{ID: "codex", Kind: "codex", Status: runnerauth.BackendSignInFailed},
+					{ID: "claude", Kind: "claude", Status: runnerauth.BackendSignedIn},
+				},
+			},
+			resolveCode: func(context.Context, connector.Issue, []providercapacity.Report) (providercapacity.Requirement, error) {
+				return providercapacity.Requirement{Role: runner.RoleCode, Backend: "codex", Model: "codex-model"}, nil
+			},
+			wantClaimed: true,
+		},
+		{
+			name:    "audit_backend_signed_out_skipped",
+			reports: []providercapacity.Report{claudeReport},
+			localChecks: runnerauth.LocalChecks{
+				BackendSignIn: []runnerauth.BackendSignIn{
+					{ID: "claude", Kind: "claude", Status: runnerauth.BackendSignInFailed},
+				},
+			},
+			resolveCode: func(context.Context, connector.Issue, []providercapacity.Report) (providercapacity.Requirement, error) {
+				return providercapacity.Requirement{}, providercapacity.ErrBackendAbsent
+			},
+			wantClaimed:    false,
+			wantSchedUnavl: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			const (
+				workItemID = tracker.NativeWorkItemID("wi_audit_only")
+				policyID   = "pol_audit_only"
+				headSHA    = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+				treeSHA    = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+			)
+			issue := tracker.NativeIssue{
+				NativeReference: tracker.NativeReference{
+					OrganizationID: "org_test",
+					ProjectID:      "prj_test",
+					WorkItemID:     workItemID,
+					Number:         7,
+					Revision:       2,
+					Profile:        "native",
+				},
+				Title:                   "Audit handoff item",
+				Body:                    "Implement and audit",
+				State:                   "In Progress",
+				SchedulingEligible:      new(true),
+				NextProviderRequirement: new(auditReq),
+			}
+			recovery := tracker.NativeRecovery{
+				Issue: issue,
+				Lease: tracker.NativeLease{
+					ID:           "lease_audit_1",
+					WorkItemID:   workItemID,
+					MachineID:    "machine_audit",
+					SessionID:    "sess_audit_1",
+					FencingToken: 2,
+					PolicyID:     policyID,
+					ExpiresAt:    now.Add(5 * time.Minute),
+				},
+			}
+			implementDigest := tracker.PhaseInputDigest("implement", headSHA, treeSHA, policyID, tracker.NativeStepReviewState(recovery), "")
+			implementReceipt := tracker.NativePhaseReceipt{
+				Phase:       "implement",
+				AttemptID:   "att_impl_1",
+				Branch:      "detent/wi_audit_only",
+				HeadSHA:     headSHA,
+				TreeSHA:     treeSHA,
+				PolicyID:    policyID,
+				InputDigest: implementDigest,
+			}
+
+			var mu sync.Mutex
+			var claimRequests []tracker.NativeClaim
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v2/capabilities":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"protocol_majors":       []int{tracker.NativeProtocolMajor},
+						"event_schema_versions": []int{1},
+						"features":              []string{"native_issues", "scoped_collaboration", "repository_policy", tracker.NativeDispatchWaitCapability},
+					})
+				case r.Method == http.MethodPost && r.URL.Path == "/api/v2/organizations/org_test/projects/prj_test/claims/preview":
+					_ = json.NewEncoder(w).Encode(tracker.NativeCapacityPage{Items: []tracker.NativeIssue{issue}})
+				case r.Method == http.MethodPost && r.URL.Path == "/api/v2/organizations/org_test/projects/prj_test/claims":
+					var req tracker.NativeClaim
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+						t.Errorf("decode claim request: %v", err)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					mu.Lock()
+					claimRequests = append(claimRequests, req)
+					mu.Unlock()
+					lease := recovery.Lease
+					lease.ProviderReservation = &providercapacity.Reservation{
+						Requirement: req.ProviderCandidates[0].Requirement,
+						Report:      claudeReport,
+					}
+					_ = json.NewEncoder(w).Encode(lease)
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v2/organizations/org_test/projects/prj_test/work-items/wi_audit_only":
+					_ = json.NewEncoder(w).Encode(recovery)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+
+			client, err := newTestClient(t, Config{
+				URL:         "https://hub.test",
+				TokenSource: func() string { return "test-token" },
+				HTTPClient:  providerHandlerClient(handler),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			native, err := client.Native("org_test", "prj_test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			source, err := NewNativeConnector(native)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scheduler := &Scheduler{
+				client:            client,
+				now:               func() time.Time { return now },
+				sessionID:         func() (string, error) { return "sess_audit_1", nil },
+				heartbeatInterval: time.Minute,
+				nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now},
+				claims:            map[string]tracker.Lease{},
+				nativeClaims:      map[string]nativeClaim{},
+				claimPolicies:     map[string]claimPolicy{},
+				providerReports:   func(context.Context) ([]providercapacity.Report, error) { return tc.reports, nil },
+				localChecks:       map[string]runnerauth.LocalChecks{"prj_test": tc.localChecks},
+			}
+
+			resolveCodeCalls := 0
+			request := orchestrator.SchedulingRequest{
+				ProjectID:      "prj_test",
+				Policy:         policy.Descriptor{ID: policyID, Gates: policy.Gates{SecurityAudit: true}},
+				WorkflowStates: []string{"In Progress"},
+				CandidateReady: func(context.Context, connector.Issue) bool { return true },
+				ProviderRequirement: func(ctx context.Context, candidate connector.Issue, reports []providercapacity.Report) (providercapacity.Requirement, error) {
+					resolveCodeCalls++
+					return tc.resolveCode(ctx, candidate, reports)
+				},
+			}
+
+			issues, err := scheduler.fetchNativeCandidate(t.Context(), request, source)
+			if !tc.wantClaimed {
+				if tc.wantSchedUnavl && !errors.Is(err, orchestrator.ErrSchedulingUnavailable) {
+					t.Fatalf("fetchNativeCandidate() err = %v, want ErrSchedulingUnavailable", err)
+				}
+				if len(issues) != 0 {
+					t.Fatalf("fetchNativeCandidate() issues = %+v, want none", issues)
+				}
+				mu.Lock()
+				gotClaims := len(claimRequests)
+				mu.Unlock()
+				if gotClaims != 0 {
+					t.Fatalf("claim requests = %d, want 0", gotClaims)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("fetchNativeCandidate() error = %v", err)
+			}
+			if len(issues) != 1 || issues[0].ID != string(workItemID) {
+				t.Fatalf("fetchNativeCandidate() issues = %+v, want [%s]", issues, workItemID)
+			}
+			if resolveCodeCalls != 0 {
+				t.Fatalf("implementation ProviderRequirement called %d times, want 0 when NextProviderRequirement is present", resolveCodeCalls)
+			}
+			mu.Lock()
+			if len(claimRequests) != 1 || len(claimRequests[0].ProviderCandidates) != 1 {
+				mu.Unlock()
+				t.Fatalf("claimRequests = %+v, want 1 request with 1 provider candidate", claimRequests)
+			}
+			gotReq := claimRequests[0].ProviderCandidates[0].Requirement
+			mu.Unlock()
+			if gotReq != auditReq {
+				t.Fatalf("claimed ProviderCandidates[0].Requirement = %+v, want %+v", gotReq, auditReq)
+			}
+
+			sel := phaserecovery.Select(phaserecovery.SelectionInput{
+				Recovery:         recovery,
+				UsePhaseReceipts: true,
+				ActivePolicyID:   policyID,
+				Continuation: &tracker.NativePhaseContinuation{
+					LastPushed: &implementReceipt,
+					NextPhase:  "security_audit",
+					Receipts:   []tracker.NativePhaseReceipt{implementReceipt},
+				},
+			})
+			if !sel.BoundPhase || sel.PhaseSource == nil || sel.PhaseSource.Phase != "implement" {
+				t.Fatalf("phaserecovery.Select() = %+v, want BoundPhase=true continuing past implement into security_audit", sel)
+			}
+		})
+	}
 }

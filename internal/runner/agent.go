@@ -2883,9 +2883,11 @@ func (s *runnerRun) prepareInitialEvidence(ctx context.Context) error {
 		}
 	}
 	if s.info.RecoveredPhase.HeadSHA != "" {
-		*s.req.publishedPhaseSource = s.info.RecoveredPhase
-		if s.phaseSource == nil || s.info.RecoveredPhase.TreeSHA != s.phaseSource.TreeSHA {
-			s.turnRecovery, s.publicationRecovery = nil, false
+		if s.req.publishedPhaseSource != nil {
+			*s.req.publishedPhaseSource = s.info.RecoveredPhase
+		}
+		if s.phaseSource == nil || s.info.RecoveredPhase.HeadSHA != s.phaseSource.HeadSHA || s.info.RecoveredPhase.TreeSHA != s.phaseSource.TreeSHA {
+			s.turnRecovery, s.reviewRecovery, s.publicationRecovery, s.repairResume, s.boundPhase = nil, nil, false, false, false
 		}
 	}
 	if s.workspaceIssue.RetainPhaseCheckout && !s.info.Created && s.turnRecovery != nil && !phaserecovery.TurnMatches(s.turnRecovery, s.recoveryState) {

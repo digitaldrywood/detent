@@ -1,9 +1,12 @@
 package claimapi
 
 import (
+	"time"
+
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 )
 
@@ -22,6 +25,10 @@ type CandidateEligibilityInput struct {
 	LandingCapacityUnknown   bool
 	LocalChecks              runnerauth.LocalChecks
 	SelectedBackend          string
+	ProviderRequirement      *providercapacity.Requirement
+	ProviderReports          []providercapacity.Report
+	ProviderOutages          []providercapacity.Outage
+	Now                      time.Time
 	SkipDispositionCheck     bool
 }
 
@@ -59,8 +66,19 @@ func EvaluateCandidateEligibility(input CandidateEligibilityInput) CandidateElig
 			return CandidateEligibilityDecision{ReasonCode: "no_claimable_work", Reason: "Current Change version is not ready for native landing"}
 		}
 	}
-	if input.Plan.Replay == nil && input.SelectedBackend != "" && input.LocalChecks.BackendSignedOut(input.SelectedBackend) {
-		return CandidateEligibilityDecision{ReasonCode: "provider_incompatible", Reason: "Runner reported that the selected backend is not signed in"}
+	if input.Plan.Replay == nil {
+		backend := input.SelectedBackend
+		if backend == "" && input.ProviderRequirement != nil {
+			backend = input.ProviderRequirement.Backend
+		}
+		if backend != "" && input.LocalChecks.BackendSignedOut(backend) {
+			return CandidateEligibilityDecision{ReasonCode: "provider_incompatible", Reason: "Runner reported that the selected backend is not signed in"}
+		}
+		if input.ProviderRequirement != nil && len(input.ProviderReports) > 0 {
+			if decision, ok := evaluateProviderReportEligibility(*input.ProviderRequirement, input.ProviderReports, input.ProviderOutages, input.Now); !ok {
+				return decision
+			}
+		}
 	}
 	if input.LandingCapacityChecked && !input.LandingCapacityAvailable {
 		if input.LandingCapacityUnknown {

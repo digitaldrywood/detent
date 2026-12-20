@@ -39,6 +39,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/projectsettings"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspacesession"
@@ -867,6 +868,15 @@ func (d Deps) claimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 		}
 		runnerAPI = workflow.Config.Budget.EffectiveBillingMode() == config.BillingModeMetered
 	}
+	var claimResolver *runner.BoardIdentityResolver
+	var claimResolverConfigured bool
+	if !slices.Contains(request.Capabilities, tracker.NativeWorkspaceCapability) && plan.Descriptor.ID != "" {
+		var resolverErr error
+		claimResolver, claimResolverConfigured, resolverErr = d.providerIdentityResolver(ctx, scope, plan.Project, plan.Descriptor)
+		if resolverErr != nil {
+			return leasestore.Lease{}, resolverErr
+		}
+	}
 	decision := tracker.CollaborationEvent{ID: hubapi.NewID("evt"), OrganizationID: scope.Organization, ProjectID: scope.Project, AggregateType: "issue", AggregateID: plan.Item.NativeID, Type: "scheduler.decision", SchemaVersion: 1, Actor: scope.Actor(), RecordedAt: now, Data: tracker.CollaborationData{Decision: &tracker.NativeSchedulerDecision{RunnerID: scope.Credential.Runner.RunnerID, Source: "native_claim", Outcome: "claimed", Reason: "A current fenced lease owns this item", At: now, WorkItemRevision: tracker.Revision(claimRevision)}}}
 	if landing && plan.Change.VersionID != "" {
 		decision.Data.Change = new(plan.Change)
@@ -1259,8 +1269,13 @@ func (d Deps) claimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 			}
 		}
 		var selectedReservation *providercapacity.Reservation
+		var effectiveRequirement *providercapacity.Requirement
 		var selectionRequired error
 		if !workspaceItem && replay == nil {
+			dueReq, hasDueReq, resumedFromReceipt, err := d.resolveClaimNextRequirement(ctx, w, scope, claimResolver, claimResolverConfigured, plan, request, landing)
+			if err != nil {
+				return err
+			}
 			if len(request.ProviderCandidates) == 0 {
 				reports, err := w.RunnerProviderReports(ctx, identity.RunnerID)
 				if err != nil {
@@ -1268,12 +1283,31 @@ func (d Deps) claimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 				}
 				if len(reports) > 0 {
 					selectionRequired = ProviderWait("provider_incompatible", "Work item needs local model selection before a provider reservation can be claimed")
+				} else if resumedFromReceipt && hasDueReq {
+					checks, err := ReadRunnerLocalChecks(ctx, w, identity.RunnerID, scope.Project)
+					if err != nil {
+						return err
+					}
+					if checks.BackendSignedOut(dueReq.Backend) {
+						return ProviderWait("provider_incompatible", "Runner reported that the selected backend is not signed in")
+					}
 				}
+			} else if candidate := nativeClaimProviderCandidate(request, item.NativeID); (resumedFromReceipt && hasDueReq) || (claimResolverConfigured && candidate != nil && isResumedReviewRole(candidate.Requirement.Role)) {
+				if !resumedFromReceipt || !hasDueReq || candidate == nil || int64(candidate.Revision) != item.Revision || candidate.Requirement.Role != dueReq.Role || candidate.Requirement.Backend != dueReq.Backend {
+					return ProviderWait("provider_candidate_changed", "Work item next unreceipted role changed; refresh candidate selection")
+				}
+				effectiveRequirement = &dueReq
+				reservation, err := SelectTenantProviderRequirement(ctx, w, identity.RunnerID, scope.Project, dueReq, authoritativeNow)
+				if err != nil {
+					return err
+				}
+				selectedReservation = &reservation
 			} else {
 				reservation, err := SelectTenantProviderReservation(ctx, w, identity, scope.Project, request, item.NativeID, authoritativeNow)
 				if err != nil {
 					return err
 				}
+				effectiveRequirement = &reservation.Requirement
 				selectedReservation = &reservation
 			}
 		}
@@ -1309,8 +1343,18 @@ func (d Deps) claimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 				return err
 			}
 			if !workspaceItem && (len(request.ProviderCandidates) > 0 || slices.Contains(request.Capabilities, tracker.NativeProviderCapacityCapability)) {
+				if !foundReservation {
+					return tracker.ErrLeaseConflict
+				}
+				expected := effectiveRequirement
 				candidate := nativeClaimProviderCandidate(request, item.NativeID)
-				if !foundReservation || candidate == nil || reservation.Reservation.Role != candidate.Requirement.Role || reservation.Reservation.Backend != candidate.Requirement.Backend {
+				if expected == nil && candidate != nil {
+					expected = &candidate.Requirement
+				}
+				if expected == nil {
+					return tracker.ErrLeaseConflict
+				}
+				if reservation.Reservation.Role != expected.Role || reservation.Reservation.Backend != expected.Backend {
 					return tracker.ErrLeaseConflict
 				}
 			}
@@ -1498,6 +1542,9 @@ func SelectTenantProviderRequirementForLease(
 	}
 	if selected == nil {
 		return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner does not advertise the selected backend")
+	}
+	if selected.AccountStateValue() == "signed_out" {
+		return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner reported that the selected backend is not signed in")
 	}
 	capacity, err := w.LockRunnerProviderAccount(ctx, providerAccountKey(runnerID, *selected), now)
 	if err != nil {

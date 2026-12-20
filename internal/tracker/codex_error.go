@@ -16,6 +16,12 @@ func CodexErrorCode(code string) string {
 		return "sandbox_error"
 	case "serveroverloaded":
 		return "server_overloaded"
+	case "overloadederror":
+		return "overloaded_error"
+	case "modelatcapacity":
+		return "model_at_capacity"
+	case "ratelimitexceeded":
+		return "rate_limit_exceeded"
 	case "httpconnectionfailed":
 		return "http_connection_failed"
 	case "responsestreamconnectionfailed":
