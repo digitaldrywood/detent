@@ -29,6 +29,7 @@ type State struct {
 	Data                     tracker.NativeRunData          `json:"data"`
 	Rejected                 *tracker.NativeRunEvent        `json:"rejected,omitempty"`
 	Pending                  *tracker.NativeRunEvent        `json:"pending,omitempty"`
+	PendingUsageChunks       [][]tracker.NativeUsage        `json:"pending_usage_chunks,omitempty"`
 	PendingCheckpointDiff    *tracker.AttemptDiffRequest    `json:"pending_checkpoint_diff,omitempty"`
 	DeferredCheckpoint       *DeferredRunCheckpoint         `json:"deferred_checkpoint,omitempty"`
 	Diff                     *tracker.AttemptDiffRequest    `json:"diff,omitempty"`

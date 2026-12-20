@@ -195,6 +195,24 @@ func NativeChangeExpireLease(t *testing.T, cfg hubserver.Config, lease tracker.L
 	}
 }
 
+func NativeChangeCostSourceTotals(t *testing.T, cfg hubserver.Config, attemptID string) (int, int64) {
+	t.Helper()
+	value, ok := nativeChangeDatabases.Load(cfg.Postgres.Connection.Database)
+	if !ok {
+		t.Fatal("fixture database is unavailable")
+	}
+	database, ok := value.(*sql.DB)
+	if !ok {
+		t.Fatal("fixture database has an invalid type")
+	}
+	var count int
+	var total int64
+	if err := database.QueryRowContext(t.Context(), `SELECT COUNT(*), COALESCE(SUM(amount_micros), 0) FROM cost_sources WHERE organization_id=$1 AND resource_id=$2 AND NOT voided`, cfg.Hosted.OrganizationID, attemptID).Scan(&count, &total); err != nil {
+		t.Fatal(err)
+	}
+	return count, total
+}
+
 func fixtureRuntimeConnection(t *testing.T, template *pgtest.Template, admin *sql.DB) pgtransport.Connection {
 	t.Helper()
 	connection := template.Connection(t, admin, "", "")
