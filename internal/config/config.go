@@ -322,7 +322,7 @@ type Worker struct {
 type Agent struct {
 	MaxConcurrentAgents          int                          `yaml:"max_concurrent_agents"`
 	RateWindowPacing             RateWindowPacing             `yaml:"rate_window_pacing"`
-	MaxTurns                     int                          `yaml:"max_turns"`
+	MaxTurns                     int                          `yaml:"max_turns,omitempty"`
 	MaxTurnDurationMS            int                          `yaml:"max_turn_duration_ms"`
 	MaxSessionDurationMS         int                          `yaml:"max_session_duration_ms"`
 	CheckpointIntervalMS         int                          `yaml:"checkpoint_interval_ms"`

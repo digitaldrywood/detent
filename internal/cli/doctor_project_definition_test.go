@@ -107,6 +107,10 @@ func TestDoctorProjectDefinitionLayouts(t *testing.T) {
 func doctorProjectDefinitionConfig(t *testing.T, sourceRoot string) []byte {
 	t.Helper()
 	cfg := validDoctorWorkflow(sourceRoot)
+	cfg.Agent.MaxTurns = 0
+	cfg.Gate.Validator.MinScore = 0
+	cfg.Gate.Validator.MaxAttempts = 0
+	cfg.Gate.SecurityAudit.MaxAttempts = 0
 	raw, err := yaml.Marshal(cfg)
 	if err != nil {
 		t.Fatalf("yaml.Marshal() error = %v", err)

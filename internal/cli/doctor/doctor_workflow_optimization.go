@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,6 +35,7 @@ const (
 	workflowRuleOrphansNeverRecovered          = "orphans_never_recovered"
 	workflowRuleReviewFlowBehaviorMismatch     = "review_flow_behavior_mismatch"
 	workflowRuleReviewFlowProseMismatch        = "review_flow_prose_mismatch"
+	WorkflowRuleObsoleteGateLimits             = "obsolete_gate_limits"
 )
 
 type WorkflowOptimizationReport struct {
@@ -62,8 +64,9 @@ type WorkflowOptimizationFinding struct {
 }
 
 type WorkflowOptimizationPatch struct {
-	Path  string `json:"path"`
-	Value any    `json:"value"`
+	Path   string `json:"path"`
+	Value  any    `json:"value,omitempty"`
+	Delete bool   `json:"delete,omitempty"`
 }
 
 func (r *WorkflowOptimizationReport) Merge(next WorkflowOptimizationReport) {
@@ -75,6 +78,71 @@ func (r *WorkflowOptimizationReport) Merge(next WorkflowOptimizationReport) {
 		r.Diff = strings.TrimRight(r.Diff, "\n") + "\n" + strings.TrimLeft(next.Diff, "\n")
 	}
 	r.Written = append(r.Written, next.Written...)
+}
+
+const obsoleteDefaultMaxTurns = "20"
+
+var obsoleteGateLimitPaths = []string{
+	"agent.max_turns",
+	"gate.validator.max_attempts",
+	"gate.security_audit.max_attempts",
+	"gate.validator.min_score",
+}
+
+func isPlainYAMLConfigPath(path string) bool {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(path)))
+	return ext == ".yaml" || ext == ".yml"
+}
+
+func ObsoleteGateLimitFindings(projectID string, configPath string, raw []byte) []WorkflowOptimizationFinding {
+	configPath = strings.TrimSpace(configPath)
+	if configPath == "" || len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	yamlBytes := raw
+	if !isPlainYAMLConfigPath(configPath) {
+		frontmatter, _, err := splitWorkflowFrontmatter(raw)
+		if err != nil {
+			return nil
+		}
+		yamlBytes = frontmatter
+	}
+	root, err := workflowFrontmatterRoot(yamlBytes)
+	if err != nil {
+		return nil
+	}
+	var found []string
+	var patches []WorkflowOptimizationPatch
+	hasLiveMaxTurns := false
+	for _, keyPath := range obsoleteGateLimitPaths {
+		val, ok := yamlScalarValueAtPath(root, strings.Split(keyPath, "."))
+		if !ok {
+			continue
+		}
+		if keyPath == "agent.max_turns" {
+			if val != obsoleteDefaultMaxTurns {
+				continue
+			}
+			hasLiveMaxTurns = true
+		}
+		found = append(found, keyPath)
+		patches = append(patches, WorkflowOptimizationPatch{Path: keyPath, Delete: true})
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	detail := fmt.Sprintf("configuration sets inert limit keys (%s); rely on session duration, token ceiling, and the single retry owner", strings.Join(found, ", "))
+	if hasLiveMaxTurns {
+		detail = fmt.Sprintf("configuration sets obsolete default agent.max_turns=20 (a live turn cap; removing it uncaps turns) and/or inert limit keys (%s); rely on session duration, token ceiling, and the single retry owner", strings.Join(found, ", "))
+	}
+	finding := workflowFinding(projectID, configPath, WorkflowRuleObsoleteGateLimits,
+		"Remove obsolete turn and attempt caps",
+		detail,
+		0,
+		map[string]any{"keys": found},
+	)
+	finding.Patch = patches
+	return []WorkflowOptimizationFinding{finding}
 }
 
 func ReviewFlowWorkflowFindings(projectID string, workflowPath string, cfg workflowconfig.Config, prompt string) []WorkflowOptimizationFinding {
@@ -596,11 +664,21 @@ func WriteDoctorWorkflowOptimizationPatches(report WorkflowOptimizationReport) (
 		if err != nil {
 			return nil, fmt.Errorf("read workflow %s: %w", path, err)
 		}
-		updated, err := applyWorkflowOptimizationPatches(raw, patches[path])
+		updated, err := applyWorkflowOptimizationPatchesForPath(path, raw, patches[path])
 		if err != nil {
 			return nil, fmt.Errorf("patch workflow %s: %w", path, err)
 		}
-		workflow, err := workflowconfig.ParseWorkflow(updated)
+		var workflow workflowconfig.Workflow
+		if isPlainYAMLConfigPath(path) {
+			workflow, err = workflowconfig.ParseProjectDefinition(workflowconfig.ProjectDefinitionSources{
+				Config:     updated,
+				HasConfig:  true,
+				ConfigPath: path,
+				Workflow:   []byte("Prompt.\n"),
+			})
+		} else {
+			workflow, err = workflowconfig.ParseWorkflow(updated)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("validate patched workflow %s: %w", path, err)
 		}
@@ -665,17 +743,23 @@ func WorkflowOptimizationDiff(report WorkflowOptimizationReport) string {
 		if err != nil {
 			continue
 		}
-		updated, err := applyWorkflowOptimizationPatches(raw, patches[path])
+		updated, err := applyWorkflowOptimizationPatchesForPath(path, raw, patches[path])
 		if err != nil || bytes.Equal(raw, updated) {
 			continue
 		}
-		before, _, err := splitWorkflowFrontmatter(raw)
-		if err != nil {
-			continue
-		}
-		after, _, err := splitWorkflowFrontmatter(updated)
-		if err != nil {
-			continue
+		var before, after []byte
+		if isPlainYAMLConfigPath(path) {
+			before = raw
+			after = updated
+		} else {
+			before, _, err = splitWorkflowFrontmatter(raw)
+			if err != nil {
+				continue
+			}
+			after, _, err = splitWorkflowFrontmatter(updated)
+			if err != nil {
+				continue
+			}
 		}
 		if builder.Len() > 0 {
 			builder.WriteByte('\n')
@@ -714,9 +798,39 @@ func frontmatterDiff(path string, before []byte, after []byte) string {
 }
 
 func applyWorkflowOptimizationPatches(raw []byte, patches []WorkflowOptimizationPatch) ([]byte, error) {
+	return applyWorkflowOptimizationPatchesForPath("WORKFLOW.md", raw, patches)
+}
+
+func applyWorkflowOptimizationPatchesForPath(path string, raw []byte, patches []WorkflowOptimizationPatch) ([]byte, error) {
+	if isPlainYAMLConfigPath(path) {
+		if deleted, ok, err := applyLinePreservingDeletes(raw, patches); ok || err != nil {
+			return deleted, err
+		}
+		root, err := workflowFrontmatterRoot(raw)
+		if err != nil {
+			return nil, err
+		}
+		for _, patch := range patches {
+			if err := applyWorkflowOptimizationPatch(root, patch); err != nil {
+				return nil, err
+			}
+		}
+		return marshalYAMLWithTwoSpaceIndent(root)
+	}
 	frontmatter, prompt, err := splitWorkflowFrontmatter(raw)
 	if err != nil {
 		return nil, err
+	}
+	if deleted, ok, err := applyLinePreservingDeletes(frontmatter, patches); ok || err != nil {
+		if err != nil {
+			return nil, err
+		}
+		var out bytes.Buffer
+		out.WriteString("---\n")
+		out.Write(bytes.TrimRight(deleted, "\n"))
+		out.WriteString("\n---\n")
+		out.Write(prompt)
+		return out.Bytes(), nil
 	}
 
 	root, err := workflowFrontmatterRoot(frontmatter)
@@ -739,6 +853,60 @@ func applyWorkflowOptimizationPatches(raw []byte, patches []WorkflowOptimization
 	out.WriteString("\n---\n")
 	out.Write(prompt)
 	return out.Bytes(), nil
+}
+
+func marshalYAMLWithTwoSpaceIndent(root *yaml.Node) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(root); err != nil {
+		return nil, err
+	}
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func applyLinePreservingDeletes(yamlBytes []byte, patches []WorkflowOptimizationPatch) ([]byte, bool, error) {
+	if len(patches) == 0 {
+		return yamlBytes, true, nil
+	}
+	for _, patch := range patches {
+		if !patch.Delete {
+			return nil, false, nil
+		}
+	}
+	root, err := workflowFrontmatterRoot(yamlBytes)
+	if err != nil {
+		return nil, false, err
+	}
+	dropLines := map[int]struct{}{}
+	for _, patch := range patches {
+		path := strings.TrimSpace(patch.Path)
+		switch path {
+		case "agent.max_turns", "gate.validator.max_attempts", "gate.security_audit.max_attempts", "gate.validator.min_score":
+		default:
+			return nil, false, fmt.Errorf("unsupported workflow optimization delete patch path %q", patch.Path)
+		}
+		parentNode, keyNode, valNode := yamlKeyValueNodesAtPath(root, strings.Split(path, "."))
+		if parentNode == nil || parentNode.Style == yaml.FlowStyle || keyNode == nil || valNode == nil || valNode.Kind != yaml.ScalarNode || keyNode.Line != valNode.Line {
+			return nil, false, nil
+		}
+		dropLines[keyNode.Line] = struct{}{}
+	}
+	if len(dropLines) == 0 {
+		return yamlBytes, true, nil
+	}
+	lines := strings.SplitAfter(string(yamlBytes), "\n")
+	var out strings.Builder
+	for i, line := range lines {
+		if _, drop := dropLines[i+1]; drop {
+			continue
+		}
+		out.WriteString(line)
+	}
+	return []byte(out.String()), true, nil
 }
 
 func splitWorkflowFrontmatter(raw []byte) ([]byte, []byte, error) {
@@ -783,6 +951,15 @@ func workflowFrontmatterRoot(frontmatter []byte) (*yaml.Node, error) {
 
 func applyWorkflowOptimizationPatch(root *yaml.Node, patch WorkflowOptimizationPatch) error {
 	path := strings.TrimSpace(patch.Path)
+	if patch.Delete {
+		switch path {
+		case "agent.max_turns", "gate.validator.max_attempts", "gate.security_audit.max_attempts", "gate.validator.min_score":
+			deleteYAMLPath(root, strings.Split(path, "."))
+			return nil
+		default:
+			return fmt.Errorf("unsupported workflow optimization delete patch path %q", patch.Path)
+		}
+	}
 	switch path {
 	case "agent.max_session_tokens", "agent.max_session_context_multiplier", "agent.auto_promote.rework_limit", "gate.validator.model", "polling.interval_ms", "budget.per_issue_max_usd":
 		return setSimpleYAMLPath(root, strings.Split(patch.Path, "."), patch.Value)
@@ -793,6 +970,73 @@ func applyWorkflowOptimizationPatch(root *yaml.Node, patch WorkflowOptimizationP
 			return setRouteModel(root, index, fmt.Sprint(patch.Value))
 		}
 		return fmt.Errorf("unsupported workflow optimization patch path %q", patch.Path)
+	}
+}
+
+func yamlKeyValueNodesAtPath(root *yaml.Node, path []string) (*yaml.Node, *yaml.Node, *yaml.Node) {
+	if root == nil || len(path) == 0 {
+		return nil, nil, nil
+	}
+	current := root
+	for i, key := range path {
+		if current.Kind != yaml.MappingNode {
+			return nil, nil, nil
+		}
+		var keyNode, valNode *yaml.Node
+		for j := 0; j+1 < len(current.Content); j += 2 {
+			if current.Content[j].Value == key {
+				keyNode = current.Content[j]
+				valNode = current.Content[j+1]
+				break
+			}
+		}
+		if keyNode == nil || valNode == nil {
+			return nil, nil, nil
+		}
+		if i == len(path)-1 {
+			return current, keyNode, valNode
+		}
+		current = valNode
+	}
+	return nil, nil, nil
+}
+
+func yamlScalarValueAtPath(root *yaml.Node, path []string) (string, bool) {
+	_, _, valNode := yamlKeyValueNodesAtPath(root, path)
+	if valNode == nil || valNode.Kind != yaml.ScalarNode {
+		return "", false
+	}
+	val := strings.TrimSpace(valNode.Value)
+	if val == "" || val == "0" || val == "0.0" || val == "null" || val == "~" {
+		return "", false
+	}
+	return val, true
+}
+
+func deleteYAMLPath(root *yaml.Node, path []string) {
+	if root == nil || len(path) == 0 {
+		return
+	}
+	current := root
+	for _, key := range path[:len(path)-1] {
+		if current.Kind != yaml.MappingNode {
+			return
+		}
+		next := yAMLMappingValue(current, key)
+		if next == nil {
+			return
+		}
+		current = next
+	}
+	if current.Kind != yaml.MappingNode {
+		return
+	}
+	target := path[len(path)-1]
+	for i := 0; i+1 < len(current.Content); i += 2 {
+		if current.Content[i].Value == target {
+			current.Content = append(current.Content[:i], current.Content[i+2:]...)
+			return
+		}
 	}
 }
 
