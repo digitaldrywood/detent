@@ -419,7 +419,7 @@ func (d Deps) shortlistCandidateEligible(ctx context.Context, pctx *shortlistPro
 		if err != nil {
 			return false, err
 		}
-		if req, hasReq, _ := resolveNextProviderRequirement(pctx.resolver, pctx.configured, plan, request, phaseInput.receipts, reviewState, reviewStateKnown, landing, true); hasReq {
+		if req, hasReq, _ := resolveNextProviderRequirement(pctx.resolver, pctx.configured, plan, request, phaseInput.receipts, reviewState, reviewStateKnown, landing, false); hasReq {
 			selectedBackend = req.Backend
 			requiredProvider = &req
 			if len(reports) > 0 {
@@ -427,7 +427,7 @@ func (d Deps) shortlistCandidateEligible(ctx context.Context, pctx *shortlistPro
 					selectedReport = &reports[index]
 				}
 			}
-		} else if len(reports) > 0 && pctx.configured {
+		} else if len(reports) > 0 {
 			return false, nil
 		}
 	}
