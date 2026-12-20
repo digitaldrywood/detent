@@ -84,6 +84,9 @@ func TestPostgresHostedReportUsesTypedFactsAndMarksMissingSubtabData(t *testing.
 	}
 	landingFacts := []reportstore.LandingFact{{ProjectID: project, WorkItemID: item, ChangeID: "change_current", VersionID: "version_current", At: from.Add(30 * time.Minute), Attempts: 2, Complete: true}, {ProjectID: project, WorkItemID: "wi_prior", ChangeID: "change_prior", VersionID: "version_prior", At: from.Add(-30 * time.Minute), Attempts: 1, Complete: true}}
 	ApplyPostgresReportLandings(&got, landingFacts, w, prior, true)
+	if got.Completion.Shipped != 1 || got.Previous.Shipped != 1 || got.Series[0].Shipped != 1 || got.Series[0].PriorShipped != 1 {
+		t.Fatalf("typed shipped counts current=%d prior=%d series=%+v", got.Completion.Shipped, got.Previous.Shipped, got.Series[0])
+	}
 	if got.FirstTry == nil || *got.FirstTry != 0 || got.PriorFirst == nil || *got.PriorFirst != 100 || slices.Contains(got.Unavailable, "landed_first_try") {
 		t.Fatalf("typed first try current %v prior %v", got.FirstTry, got.PriorFirst)
 	}

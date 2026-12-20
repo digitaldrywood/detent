@@ -386,6 +386,7 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
           <LiveCounter count={board.resolved ? (board.totals?.running ?? stats.running) : null} loading={board.loading} />
           <CompletedCounter
             count={board.totals?.completed ?? null}
+            done={board.totals?.done ?? null}
             cancelled={board.totals?.cancelled ?? null}
             windows={board.totals?.shippedWindows ?? null}
             completedWindow={view.completedWindow}

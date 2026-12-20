@@ -230,6 +230,7 @@ export interface BoardStats {
 
 export interface ShippedCount {
   readonly shipped: number;
+  readonly done?: number | undefined;
   readonly cancelled: number;
 }
 
@@ -241,6 +242,7 @@ export interface ScopedWorkStats {
   readonly backlog: number;
   readonly open: number;
   readonly completed: number | null;
+  readonly done?: number | null | undefined;
   readonly cancelled: number | null;
   readonly shippedWindows: Readonly<Record<string, ShippedCount>> | null;
   readonly total: number;

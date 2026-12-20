@@ -151,18 +151,18 @@ WHERE p.organization_id IN ('org_first','org_second') AND p.id IN ('prj_shared',
 		t.Fatal(err)
 	}
 
-	query := `SELECT shipped_1h,shipped_24h,shipped_7d,cancelled_1h,cancelled_24h,cancelled_7d
+	query := `SELECT shipped_1h,shipped_24h,shipped_7d,done_1h,done_24h,done_7d,cancelled_1h,cancelled_24h,cancelled_7d
 FROM (` + boardviewsql.CompletionCountsSQL("$2", "$3", "$4", "$5") + `) windows
 WHERE kind='total' AND archive_scope='all'`
 	pool := pgstoretest.RolePool(t, admin, "detent_runtime_v2", "NOSUPERUSER NOBYPASSRLS")
 	runtime := pgstoretest.RuntimeFor(t, pool, pool)
 	tx := pgstoretest.TenantTx(t, runtime, pool, "org_first")
-	var got [6]int
-	if err := tx.QueryRow(ctx, query, "org_first", "prj_shared", "", true, asOf).Scan(&got[0], &got[1], &got[2], &got[3], &got[4], &got[5]); err != nil {
+	var got [9]int
+	if err := tx.QueryRow(ctx, query, "org_first", "prj_shared", "", true, asOf).Scan(&got[0], &got[1], &got[2], &got[3], &got[4], &got[5], &got[6], &got[7], &got[8]); err != nil {
 		t.Fatal(err)
 	}
-	if want := [6]int{1, 2, 3, 1, 2, 2}; got != want {
-		t.Errorf("shipped and cancelled windows = %v, want %v", got, want)
+	if want := [9]int{0, 0, 0, 1, 2, 3, 1, 2, 2}; got != want {
+		t.Errorf("shipped, done and cancelled windows = %v, want %v", got, want)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
@@ -197,14 +197,14 @@ FROM generate_series(1,400) n`, asOf); err != nil {
 		t.Fatal(err)
 	}
 
-	boardQuery := `SELECT shipped_1h,shipped_24h,shipped_7d,cancelled_1h,cancelled_24h,cancelled_7d
+	boardQuery := `SELECT shipped_1h,shipped_24h,shipped_7d,done_1h,done_24h,done_7d,cancelled_1h,cancelled_24h,cancelled_7d
 FROM (` + boardviewsql.CompletionCountsSQL("$2", "$3", "true", "$4") + `) windows
 WHERE kind='total' AND archive_scope='all'`
 	tx2 := pgstoretest.TenantTx(t, runtime, pool, "org_first")
-	if err := tx2.QueryRow(ctx, boardQuery, "org_first", "prj_shared", "", asOf).Scan(&got[0], &got[1], &got[2], &got[3], &got[4], &got[5]); err != nil {
+	if err := tx2.QueryRow(ctx, boardQuery, "org_first", "prj_shared", "", asOf).Scan(&got[0], &got[1], &got[2], &got[3], &got[4], &got[5], &got[6], &got[7], &got[8]); err != nil {
 		t.Fatal(err)
 	}
-	if want := [6]int{2, 3, 4, 1, 2, 2}; got != want {
+	if want := [9]int{0, 0, 0, 2, 3, 4, 1, 2, 2}; got != want {
 		t.Errorf("board completion windows (excluding workspace) = %v, want %v", got, want)
 	}
 	for _, audience := range []string{"", "example"} {

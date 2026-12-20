@@ -13,6 +13,7 @@ const Lane = Schema.Struct({
 });
 const Completion = Schema.Struct({
   done: Schema.Number,
+  shipped: Schema.optional(Schema.Number),
   cancelled: Schema.Number,
   cost_usd: Schema.Number,
   cost_p50_usd: Schema.optional(Schema.Number),
@@ -77,6 +78,8 @@ const SeriesBucket = Schema.Struct({
   to: Schema.String,
   done: Schema.Number,
   prior_done: Schema.optional(Schema.Number),
+  shipped: Schema.optional(Schema.Number),
+  prior_shipped: Schema.optional(Schema.Number),
   failed: Schema.Number,
   failed_infrastructure: Schema.Number,
   failed_issue: Schema.Number,

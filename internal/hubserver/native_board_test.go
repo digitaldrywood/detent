@@ -403,7 +403,7 @@ func TestNativeBoardProjectionAndReplay(t *testing.T) {
 				}
 			}
 			actual := map[string]tracker.NativeWorkLane{}
-			var shipped int64
+			var shipped, done int64
 			for _, row := range summary.Rows {
 				switch row.Kind {
 				case "lane":
@@ -412,13 +412,14 @@ func TestNativeBoardProjectionAndReplay(t *testing.T) {
 					}
 				case "total":
 					shipped = row.Shipped24h
+					done = row.Done24h
 				}
 			}
 			if !reflect.DeepEqual(actual, recount) {
 				t.Fatalf("counts=%v recount=%v", actual, recount)
 			}
-			if shipped != completed {
-				t.Fatalf("completed=%d recount=%d", shipped, completed)
+			if done != completed || shipped != 0 {
+				t.Fatalf("done=%d shipped=%d recount=%d", done, shipped, completed)
 			}
 		})
 	}

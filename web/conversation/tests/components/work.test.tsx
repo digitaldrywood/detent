@@ -1759,17 +1759,19 @@ describe("the filter-first Work surface", () => {
     });
   });
 
-  it("offers 1 hour, 24 hours and 7 days with their counts, the cancelled line and a Reports link", async () => {
-    const windows = { "1h": { shipped: 6, cancelled: 2 }, "24h": { shipped: 87, cancelled: 41 }, "7d": { shipped: 301, cancelled: 96 } };
+  it("offers 1 hour, 24 hours and 7 days with their counts, total Done breakdown, the cancelled line and a Reports link", async () => {
+    const windows = { "1h": { shipped: 6, done: 14, cancelled: 2 }, "24h": { shipped: 87, done: 112, cancelled: 41 }, "7d": { shipped: 301, done: 350, cancelled: 96 } };
     const onChange = vi.fn();
-    const counter = () => <CompletedCounter count={6} cancelled={2} windows={windows} completedWindow="1h" onCompletedWindowChange={onChange} loading={false} />;
+    const counter = () => <CompletedCounter count={6} done={14} cancelled={2} windows={windows} completedWindow="1h" onCompletedWindowChange={onChange} loading={false} />;
     render(<RouterProvider router={createRouter({ routeTree: createRootRoute({ component: counter }), history: createMemoryHistory({ initialEntries: ["/"] }) })} />);
     const trigger = await screen.findByTestId("stat-completed");
     expect(trigger.textContent).toBe("6 shipped · 1h");
+    expect(trigger.getAttribute("title")).toContain("14 total Done");
     fireEvent.click(trigger);
     expect(await screen.findByText("Shipped in the last")).toBeTruthy();
     expect(screen.getAllByRole("menuitemradio").map((option) => option.textContent)).toEqual(["1 hour6", "24 hours87", "7 days301"]);
     expect(screen.getByRole("menuitemradio", { name: /^1 hour/ }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByTestId("shipped-done").textContent).toBe("Total Done in 1 hour: 14");
     expect(screen.getByTestId("shipped-cancelled").textContent).toBe("Plus 2 cancelled in 1 hour");
     expect(screen.getByRole("menuitem", { name: /Open in Reports/ }).getAttribute("href")).toBe("/reports?range=24h");
     fireEvent.click(screen.getByRole("menuitemradio", { name: /^7 days/ }));

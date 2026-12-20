@@ -297,6 +297,7 @@ func (s *Service) readProjectReportFromRollups(ctx context.Context, projectStrs 
 		isPrior := r.BucketStart.Before(w.From)
 		if isPrior {
 			out.Previous.Done += r.CompletedCount
+			out.Previous.Shipped += r.ChangesLanded
 			out.Previous.Cancelled += r.CancelledCount
 			prevWorked += r.WorkedCount
 			prevReworked += r.ReworkedCount
@@ -312,10 +313,12 @@ func (s *Service) readProjectReportFromRollups(ctx context.Context, projectStrs 
 			}
 			if idx := int(r.BucketStart.Sub(prior.From) / bucketDur); idx >= 0 && idx < len(out.Series) {
 				out.Series[idx].PriorDone += r.CompletedCount
+				out.Series[idx].PriorShipped += r.ChangesLanded
 			}
 			continue
 		}
 		out.Completion.Done += r.CompletedCount
+		out.Completion.Shipped += r.ChangesLanded
 		out.Completion.Cancelled += r.CancelledCount
 		out.Cancelled += r.CancelledCount
 		curWorked += r.WorkedCount
@@ -335,6 +338,7 @@ func (s *Service) readProjectReportFromRollups(ctx context.Context, projectStrs 
 		}
 		if idx := int(r.BucketStart.Sub(w.From) / bucketDur); idx >= 0 && idx < len(out.Series) {
 			out.Series[idx].Done += r.CompletedCount
+			out.Series[idx].Shipped += r.ChangesLanded
 			out.Series[idx].Failed += r.FailedAttempts
 			out.Series[idx].FailedInfrastructure += r.FailedInfra
 			out.Series[idx].FailedIssue += r.FailedIssue

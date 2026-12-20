@@ -44,6 +44,7 @@ func PublicActorName(organization, principal string) string {
 var boardViewGenericColumns = []boardViewColumn{
 	{"t1", "text"}, {"t2", "text"}, {"t3", "text"}, {"t4", "text"}, {"t5", "text"}, {"t6", "text"}, {"t7", "text"}, {"t8", "text"},
 	{"i1", "bigint"}, {"i2", "bigint"}, {"i3", "bigint"}, {"i4", "bigint"}, {"i5", "bigint"}, {"i6", "bigint"}, {"i7", "bigint"}, {"i8", "bigint"},
+	{"i9", "bigint"}, {"i10", "bigint"}, {"i11", "bigint"},
 	{"b1", "boolean"}, {"b2", "boolean"}, {"b3", "boolean"}, {"b4", "boolean"}, {"b5", "boolean"}, {"b6", "boolean"}, {"b7", "boolean"}, {"b8", "boolean"},
 	{"d1", "timestamptz"}, {"d2", "timestamptz"},
 }
@@ -146,25 +147,64 @@ func boardViewStateRows() string {
 func CompletionCountsSQL(project, audience, excludeWorkspace, at string) string {
 	clock := "coalesce(" + at + "::timestamptz,statement_timestamp())"
 	workspaceFilter := "AND (NOT " + excludeWorkspace + "::boolean OR NOT 'detent:workspace'=ANY(coalesce(b.page_labels,'{}')))"
+	landedWorkspaceFilter := "AND (NOT " + excludeWorkspace + "::boolean OR NOT 'detent:workspace'=ANY(coalesce(b.page_labels,'{}'::text[])))"
 	if excludeWorkspace == "true" {
 		workspaceFilter = "AND NOT ('detent:workspace'=ANY(coalesce(b.page_labels,'{}'::text[])))"
+		landedWorkspaceFilter = workspaceFilter
 	}
-	return `SELECT CASE WHEN GROUPING(b.state)=1 THEN 'total' ELSE 'lane' END AS kind,coalesce(b.state,'') AS state,
- CASE WHEN GROUPING(b.archived)=1 THEN 'all' ELSE b.archived::text END AS archive_scope,
- count(*) FILTER (WHERE b.state='Done' AND b.closed_at >= ` + clock + `-interval '1 hour') AS shipped_1h,
- count(*) FILTER (WHERE b.state='Done' AND b.closed_at >= ` + clock + `-interval '24 hours') AS shipped_24h,
- count(*) FILTER (WHERE b.state='Done') AS shipped_7d,
- count(*) FILTER (WHERE b.state='Cancelled' AND b.closed_at >= ` + clock + `-interval '1 hour') AS cancelled_1h,
- count(*) FILTER (WHERE b.state='Cancelled' AND b.closed_at >= ` + clock + `-interval '24 hours') AS cancelled_24h,
- count(*) FILTER (WHERE b.state='Cancelled') AS cancelled_7d
- FROM native_board_items b
- WHERE b.organization_id=$1 AND b.project_id=` + project + ` AND b.page_ready AND b.terminal AND b.state IN ('Done','Cancelled')
- AND b.closed_at>=` + clock + `-interval '168 hours'
- AND b.closed_at<=` + clock + `
- ` + workspaceFilter + `
- AND (` + audience + `::text='' OR b.actor_principal_id=` + audience + ` AND EXISTS(SELECT 1 FROM issues i
-  WHERE i.organization_id=$1 AND i.project_id=b.project_id AND i.native_id=b.work_item_id AND i.actor_principal_id=` + audience + ` OFFSET 0))
- GROUP BY GROUPING SETS ((),(b.state),(b.archived),(b.archived,b.state))`
+	return `SELECT kind,state,archive_scope,
+ sum(shipped_1h)::bigint AS shipped_1h,
+ sum(shipped_24h)::bigint AS shipped_24h,
+ sum(shipped_7d)::bigint AS shipped_7d,
+ sum(done_1h)::bigint AS done_1h,
+ sum(done_24h)::bigint AS done_24h,
+ sum(done_7d)::bigint AS done_7d,
+ sum(cancelled_1h)::bigint AS cancelled_1h,
+ sum(cancelled_24h)::bigint AS cancelled_24h,
+ sum(cancelled_7d)::bigint AS cancelled_7d
+ FROM (
+  SELECT CASE WHEN GROUPING(b.state)=1 THEN 'total' ELSE 'lane' END AS kind,coalesce(b.state,'') AS state,
+   CASE WHEN GROUPING(b.archived)=1 THEN 'all' ELSE b.archived::text END AS archive_scope,
+   0::bigint AS shipped_1h,0::bigint AS shipped_24h,0::bigint AS shipped_7d,
+   count(*) FILTER (WHERE b.state='Done' AND b.closed_at >= ` + clock + `-interval '1 hour') AS done_1h,
+   count(*) FILTER (WHERE b.state='Done' AND b.closed_at >= ` + clock + `-interval '24 hours') AS done_24h,
+   count(*) FILTER (WHERE b.state='Done') AS done_7d,
+   count(*) FILTER (WHERE b.state='Cancelled' AND b.closed_at >= ` + clock + `-interval '1 hour') AS cancelled_1h,
+   count(*) FILTER (WHERE b.state='Cancelled' AND b.closed_at >= ` + clock + `-interval '24 hours') AS cancelled_24h,
+   count(*) FILTER (WHERE b.state='Cancelled') AS cancelled_7d
+   FROM native_board_items b
+   WHERE b.organization_id=$1 AND b.project_id=` + project + ` AND b.page_ready AND b.terminal AND b.state IN ('Done','Cancelled')
+   AND b.closed_at>=` + clock + `-interval '168 hours'
+   AND b.closed_at<=` + clock + `
+   ` + workspaceFilter + `
+   AND (` + audience + `::text='' OR b.actor_principal_id=` + audience + ` AND EXISTS(SELECT 1 FROM issues i
+    WHERE i.organization_id=$1 AND i.project_id=b.project_id AND i.native_id=b.work_item_id AND i.actor_principal_id=` + audience + ` OFFSET 0))
+   GROUP BY GROUPING SETS ((),(b.state),(b.archived),(b.archived,b.state))
+  UNION ALL
+  SELECT CASE WHEN GROUPING(s.state)=1 THEN 'total' ELSE 'lane' END AS kind,coalesce(s.state,'') AS state,
+   CASE WHEN GROUPING(s.archived)=1 THEN 'all' ELSE s.archived::text END AS archive_scope,
+   count(*) FILTER (WHERE s.landed_at >= ` + clock + `-interval '1 hour') AS shipped_1h,
+   count(*) FILTER (WHERE s.landed_at >= ` + clock + `-interval '24 hours') AS shipped_24h,
+   count(*) AS shipped_7d,
+   0::bigint AS done_1h,0::bigint AS done_24h,0::bigint AS done_7d,
+   0::bigint AS cancelled_1h,0::bigint AS cancelled_24h,0::bigint AS cancelled_7d
+   FROM (
+    SELECT 'Done'::text AS state,coalesce(b.archived,false) AS archived,c.landed_at
+    FROM change_requests c
+    JOIN change_versions cv ON cv.organization_id=c.organization_id AND cv.change_id=c.id AND cv.id=c.landed_version_id
+    LEFT JOIN native_board_items b ON b.organization_id=c.organization_id AND b.project_id=c.project_id AND b.work_item_id=c.work_item_id
+    WHERE c.organization_id=$1 AND c.project_id=` + project + `
+    AND c.landed_at>=` + clock + `-interval '168 hours'
+    AND c.landed_at<=` + clock + `
+    AND c.landed_head_sha=cv.head_sha
+    AND c.landed_merge_sha ~ '^[0-9a-f]{40}([0-9a-f]{24})?$'
+    ` + landedWorkspaceFilter + `
+    AND (` + audience + `::text='' OR EXISTS(SELECT 1 FROM issues i
+     WHERE i.organization_id=$1 AND i.project_id=c.project_id AND i.native_id=c.work_item_id AND i.actor_principal_id=` + audience + ` OFFSET 0))
+   ) s
+   GROUP BY GROUPING SETS ((),(s.state),(s.archived),(s.archived,s.state))
+ ) completion_counts
+ GROUP BY kind,state,archive_scope`
 }
 
 func boardViewSQL(reporter bool) string {
@@ -225,11 +265,13 @@ evaluated AS MATERIALIZED (SELECT project_id,change_policy_id,change_review_poli
 		boardViewRow("sequence", "v.id", "NULL", map[string]string{"i1": "coalesce((SELECT s.sequence FROM native_board_sequences s WHERE s.organization_id=$1 AND s.project_id=v.id),0)", "b1": readiness,
 			"d1": "(SELECT d.queued_at FROM native_board_dirty d WHERE d.organization_id=$1 AND d.project_id=v.id ORDER BY d.queued_at LIMIT 1)"}) + ` FROM visible v` + affected,
 		boardViewRow("count", "o.project_id", "o.state", map[string]string{"t1": "o.kind", "t2": "'scope'", "i1": "o.total", "i2": RunningCount("o.project_id", "o.kind", "o.state"), "i3": "coalesce(w.shipped_1h,0)", "i4": "coalesce(w.shipped_24h,0)",
-			"i5": "coalesce(w.shipped_7d,0)", "i6": "coalesce(w.cancelled_1h,0)", "i7": "coalesce(w.cancelled_24h,0)", "i8": "coalesce(w.cancelled_7d,0)", "d1": "o.projected_at"}) +
+			"i5": "coalesce(w.shipped_7d,0)", "i6": "coalesce(w.cancelled_1h,0)", "i7": "coalesce(w.cancelled_24h,0)", "i8": "coalesce(w.cancelled_7d,0)",
+			"i9": "coalesce(w.done_1h,0)", "i10": "coalesce(w.done_24h,0)", "i11": "coalesce(w.done_7d,0)", "d1": "o.projected_at"}) +
 			` FROM visible v JOIN scoped_counts o ON o.project_id=v.id
  LEFT JOIN completion w ON w.project_id=o.project_id AND w.kind=CASE WHEN o.kind='closed' THEN 'total' ELSE o.kind END AND w.state=o.state AND w.archive_scope=$5::text` + affected,
 		boardViewRow("count", "o.project_id", "o.state", map[string]string{"t1": "o.kind", "t2": "'all'", "i1": "o.total", "i2": "0", "i3": "coalesce(w.shipped_1h,0)", "i4": "coalesce(w.shipped_24h,0)",
-			"i5": "coalesce(w.shipped_7d,0)", "i6": "coalesce(w.cancelled_1h,0)", "i7": "coalesce(w.cancelled_24h,0)", "i8": "coalesce(w.cancelled_7d,0)", "d1": "o.projected_at"}) +
+			"i5": "coalesce(w.shipped_7d,0)", "i6": "coalesce(w.cancelled_1h,0)", "i7": "coalesce(w.cancelled_24h,0)", "i8": "coalesce(w.cancelled_7d,0)",
+			"i9": "coalesce(w.done_1h,0)", "i10": "coalesce(w.done_24h,0)", "i11": "coalesce(w.done_7d,0)", "d1": "o.projected_at"}) +
 			` FROM visible v JOIN native_board_page_summaries o ON o.organization_id=$1 AND o.project_id=v.id AND o.audience=$4 AND o.archive_scope='all' AND o.exclude_workspace AND o.kind IN ('total','lane') AND $5::text<>'all'
  LEFT JOIN completion w ON w.project_id=o.project_id AND w.kind=CASE WHEN o.kind='closed' THEN 'total' ELSE o.kind END AND w.state=o.state AND w.archive_scope=o.archive_scope` + affected,
 		boardViewCardRow("card", "c") + ` FROM cards c LEFT JOIN live_items l USING (project_id,work_item_id)`,

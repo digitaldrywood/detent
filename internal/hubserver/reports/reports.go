@@ -15,6 +15,7 @@ import (
 type reportsCompletion struct {
 	Lanes     []operatortool.AnalyticsLaneDuration `json:"lanes"`
 	Done      int                                  `json:"done"`
+	Shipped   int                                  `json:"shipped"`
 	Cancelled int                                  `json:"cancelled"`
 	Cost      float64                              `json:"cost_usd"`
 	CostP50   *float64                             `json:"cost_p50_usd,omitempty"`

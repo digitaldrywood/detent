@@ -80,6 +80,9 @@ func TestBoardSummaryProjectionReplaysAndExpiresWindowsPerTenant(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
+			if state == "Done" {
+				productivitySeedLanding(t.Context(), t, repository, eventstore.NewContent(details), org, fixture.project.ID, id, now.Add(-30*time.Minute))
+			}
 			candidate := viewstore.BoardCandidate{ProjectID: fixture.project.ID, WorkItemID: id}
 			candidates[org] = append(candidates[org], candidate)
 			if err := service.refreshBoardRecord(t.Context(), org, candidate, now); err != nil {
@@ -180,10 +183,10 @@ func TestBoardSummaryProjectionReplaysAndExpiresWindowsPerTenant(t *testing.T) {
 			})
 		}
 
-		if all.Shipped1h != 1 || all.Shipped24h != 1 || all.Shipped7d != 1 || all.Cancelled1h != 1 || all.Cancelled24h != 1 || all.Cancelled7d != 1 {
+		if all.Shipped1h != 1 || all.Shipped24h != 1 || all.Shipped7d != 1 || all.Done1h != 1 || all.Done24h != 1 || all.Done7d != 1 || all.Cancelled1h != 1 || all.Cancelled24h != 1 || all.Cancelled7d != 1 {
 			t.Errorf("%s summary windows=%+v", org, all)
 		}
-		if done.Shipped1h != 1 || done.Shipped24h != 1 || cancelled.Cancelled1h != 1 || cancelled.Cancelled24h != 1 {
+		if done.Shipped1h != 1 || done.Shipped24h != 1 || done.Done1h != 1 || done.Done24h != 1 || cancelled.Cancelled1h != 1 || cancelled.Cancelled24h != 1 {
 			t.Errorf("%s lane windows done=%+v cancelled=%+v", org, done, cancelled)
 		}
 		if !all.ProjectedAt.Equal(now) || all.Sequence == 0 {
@@ -242,11 +245,11 @@ func TestBoardSummaryProjectionReplaysAndExpiresWindowsPerTenant(t *testing.T) {
 				}
 				for name, work := range map[string]*tracker.NativeWorkSummary{"legacy": legacy.Work, "board": testBoardWork(view)} {
 					want := []tracker.NativeShippedWindow{
-						{Window: "1h", Shipped: test.shipped[0], Cancelled: test.cancelled[0]},
-						{Window: "24h", Shipped: test.shipped[1], Cancelled: test.cancelled[1]},
-						{Window: "7d", Shipped: test.shipped[2], Cancelled: test.cancelled[2]},
+						{Window: "1h", Shipped: test.shipped[0], Done: test.shipped[0], Cancelled: test.cancelled[0]},
+						{Window: "24h", Shipped: test.shipped[1], Done: test.shipped[1], Cancelled: test.cancelled[1]},
+						{Window: "7d", Shipped: test.shipped[2], Done: test.shipped[2], Cancelled: test.cancelled[2]},
 					}
-					if work == nil || !reflect.DeepEqual(work.ShippedWindows, want) || work.Completed != test.shipped[0] || work.Cancelled != test.cancelled[0] || !work.AsOf.Equal(initial[org]["*"].ProjectedAt) {
+					if work == nil || !reflect.DeepEqual(work.ShippedWindows, want) || work.Completed != test.shipped[0] || work.Done != test.shipped[0] || work.Cancelled != test.cancelled[0] || !work.AsOf.Equal(initial[org]["*"].ProjectedAt) {
 						t.Errorf("%s summary=%+v, want windows=%+v", name, work, want)
 					}
 				}
@@ -319,7 +322,7 @@ func TestBoardCountsFenceOwnershipUntilProjection(t *testing.T) {
 					for _, row := range rows {
 						if row.Kind == "total" {
 							got = row.Total
-							if row.Running != 0 || row.Shipped1h != total {
+							if row.Running != 0 || row.Done1h != total || row.Shipped1h != 0 {
 								t.Errorf("summary facts=%+v", row)
 							}
 						}
@@ -399,4 +402,115 @@ func TestBoardCountsFenceOwnershipUntilProjection(t *testing.T) {
 			httpRead(http.StatusNotFound)
 		})
 	}
+}
+
+func TestBoardShippedCountsVerifiedLandingsAndTenantIsolation(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 6, 18, 0, 0, 0, time.UTC)
+	details := &memoryRunDetails{}
+	service := newPostgresNativeService(t, Config{RunDetails: details, Clock: func() time.Time { return now }})
+	repository := service.config.TenantRepository
+	content := eventstore.NewContent(details)
+
+	orgA := tracker.OrganizationID("org_first")
+	orgB := tracker.OrganizationID("org_first_second")
+	fixA1 := newNativeFixture(t, service, orgA, "Alpha one")
+	fixA2 := newNativeFixture(t, service, orgA, "Alpha two")
+	fixB1 := newNativeFixture(t, service, orgB, "Beta one")
+
+	seedDone := func(org tracker.OrganizationID, project tracker.ProjectID, id tracker.NativeWorkItemID, number int, closedAt time.Time, landed bool) {
+		t.Helper()
+		issue := tracker.NativeIssue{
+			NativeReference: tracker.NativeReference{OrganizationID: org, ProjectID: project, WorkItemID: id, Number: number, Revision: 1, Profile: "native"},
+			Title:           string(id),
+			Body:            "Example body",
+			State:           "Done",
+			Terminal:        true,
+			Actor:           tracker.Actor{Kind: "human", PrincipalID: "owner"},
+			CreatedAt:       now.Add(-96 * time.Hour),
+			UpdatedAt:       now,
+			ClosedAt:        &closedAt,
+		}
+		raw, err := json.Marshal(issue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		version, err := content.PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: org, ProjectID: project, WorkItemID: id, RecordID: string(id), Revision: 1}, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := repository.WriteTenant(t.Context(), org, corestore.Background, func(w tenantstore.Writer) error {
+			if _, err := w.CreateWorkItem(t.Context(), corestore.WorkItem{OrganizationID: org, ProjectID: project, NativeID: id, Number: int64(number), Title: issue.Title, WorkflowStateName: &issue.State, ActorKind: &issue.Actor.Kind, ActorPrincipalID: &issue.Actor.PrincipalID}); err != nil {
+				return err
+			}
+			_, err := w.CreateCollaborationVersion(t.Context(), version)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if landed {
+			productivitySeedLanding(t.Context(), t, repository, content, org, project, id, closedAt)
+		}
+		if err := service.refreshBoardRecord(t.Context(), org, viewstore.BoardCandidate{ProjectID: project, WorkItemID: id}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	seedDone(orgA, fixA1.project.ID, "wi_a1_manual_1h", 1, now.Add(-15*time.Minute), false)
+	seedDone(orgA, fixA1.project.ID, "wi_a1_manual_24h", 2, now.Add(-6*time.Hour), false)
+	seedDone(orgA, fixA1.project.ID, "wi_a1_landed_1h", 3, now.Add(-20*time.Minute), true)
+	seedDone(orgA, fixA1.project.ID, "wi_a1_landed_7d", 4, now.Add(-48*time.Hour), true)
+	seedDone(orgA, fixA2.project.ID, "wi_a2_manual_1h", 1, now.Add(-10*time.Minute), false)
+	seedDone(orgB, fixB1.project.ID, "wi_b1_manual_1h", 1, now.Add(-10*time.Minute), false)
+	seedDone(orgB, fixB1.project.ID, "wi_b1_manual_24h", 2, now.Add(-3*time.Hour), false)
+
+	check := func(org tracker.OrganizationID, project tracker.ProjectID, wantShipped, wantDone [3]int) {
+		t.Helper()
+		var summary viewstore.BoardSummaryRecord
+		if err := repository.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
+			model := r.(interface {
+				BoardSummaryModel(context.Context, viewstore.BoardSelection) ([]viewstore.BoardSummaryRecord, error)
+			})
+			rows, err := model.BoardSummaryModel(t.Context(), viewstore.BoardSelection{ProjectID: project, WindowAsOf: &now, Archived: new(false), ExcludeWorkspace: true})
+			if err != nil {
+				return err
+			}
+			for _, row := range rows {
+				if row.Kind == "total" {
+					summary = row
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		gotShipped := [3]int{int(summary.Shipped1h), int(summary.Shipped24h), int(summary.Shipped7d)}
+		gotDone := [3]int{int(summary.Done1h), int(summary.Done24h), int(summary.Done7d)}
+		if gotShipped != wantShipped || gotDone != wantDone {
+			t.Fatalf("%s/%s summary shipped=%v done=%v, want shipped=%v done=%v", org, project, gotShipped, gotDone, wantShipped, wantDone)
+		}
+		credential := hubapi.APICredential{ID: "test_hub_admin", Hash: apikey.HashToken(testHubAdminToken), Scope: hubapi.APIScopeAdmin}
+		scope := hubscope.NativeScope{Organization: org, Credential: credential}
+		request, err := parseWorkBoardRequest(boardViewParams(t, savedWorkState{View: "board", CompletedWindow: "24h"}, []tracker.ProjectID{project}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		view, err := readWorkBoardScope(t.Context(), service, scope, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		work := testBoardWork(view)
+		wantWindows := []tracker.NativeShippedWindow{
+			{Window: "1h", Shipped: wantShipped[0], Done: wantDone[0]},
+			{Window: "24h", Shipped: wantShipped[1], Done: wantDone[1]},
+			{Window: "7d", Shipped: wantShipped[2], Done: wantDone[2]},
+		}
+		if work == nil || !reflect.DeepEqual(work.ShippedWindows, wantWindows) || work.Completed != wantShipped[1] || work.Done != wantDone[1] {
+			t.Fatalf("%s/%s work_board=%+v, want windows=%+v", org, project, work, wantWindows)
+		}
+	}
+
+	check(orgA, fixA1.project.ID, [3]int{1, 1, 2}, [3]int{2, 3, 4})
+	check(orgA, fixA2.project.ID, [3]int{0, 0, 0}, [3]int{1, 1, 1})
+	check(orgB, fixB1.project.ID, [3]int{0, 0, 0}, [3]int{1, 2, 2})
 }

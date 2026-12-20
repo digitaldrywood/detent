@@ -105,11 +105,15 @@ func Assemble(scope hubscope.NativeScope, items bool, rows viewstore.BoardViewRo
 		case "count":
 			if boardViewText(row.Text[1]) == "all" {
 				completions[project] = append(completions[project], viewstore.BoardSummaryRecord{Kind: boardViewText(row.Text[0]), State: boardViewText(row.ID),
-					Shipped1h: boardViewNumber(row.Int[2]), Shipped24h: boardViewNumber(row.Int[3]), Shipped7d: boardViewNumber(row.Int[4]), Cancelled1h: boardViewNumber(row.Int[5]), Cancelled24h: boardViewNumber(row.Int[6]), Cancelled7d: boardViewNumber(row.Int[7]), ProjectedAt: boardViewStamp(row.Time[0])})
+					Shipped1h: boardViewNumber(row.Int[2]), Shipped24h: boardViewNumber(row.Int[3]), Shipped7d: boardViewNumber(row.Int[4]),
+					Done1h: boardViewNumber(row.Int[8]), Done24h: boardViewNumber(row.Int[9]), Done7d: boardViewNumber(row.Int[10]),
+					Cancelled1h: boardViewNumber(row.Int[5]), Cancelled24h: boardViewNumber(row.Int[6]), Cancelled7d: boardViewNumber(row.Int[7]), ProjectedAt: boardViewStamp(row.Time[0])})
 				continue
 			}
 			summaries[project] = append(summaries[project], viewstore.BoardSummaryRecord{Kind: boardViewText(row.Text[0]), State: boardViewText(row.ID), Total: boardViewNumber(row.Int[0]), Running: boardViewNumber(row.Int[1]),
-				Shipped1h: boardViewNumber(row.Int[2]), Shipped24h: boardViewNumber(row.Int[3]), Shipped7d: boardViewNumber(row.Int[4]), Cancelled1h: boardViewNumber(row.Int[5]), Cancelled24h: boardViewNumber(row.Int[6]), Cancelled7d: boardViewNumber(row.Int[7]), ProjectedAt: boardViewStamp(row.Time[0])})
+				Shipped1h: boardViewNumber(row.Int[2]), Shipped24h: boardViewNumber(row.Int[3]), Shipped7d: boardViewNumber(row.Int[4]),
+				Done1h: boardViewNumber(row.Int[8]), Done24h: boardViewNumber(row.Int[9]), Done7d: boardViewNumber(row.Int[10]),
+				Cancelled1h: boardViewNumber(row.Int[5]), Cancelled24h: boardViewNumber(row.Int[6]), Cancelled7d: boardViewNumber(row.Int[7]), ProjectedAt: boardViewStamp(row.Time[0])})
 		case "card":
 			cards = append(cards, row)
 		case "closed":
@@ -341,9 +345,9 @@ func work(summaries, completions []viewstore.BoardSummaryRecord, selected string
 	summary := &tracker.NativeWorkSummary{Items: []tracker.NativeIssue{}, Lanes: []tracker.NativeWorkLane{}, ShippedWindows: []tracker.NativeShippedWindow{}, AsOf: now}
 	windows := []tracker.NativeShippedWindow{{Window: "1h"}, {Window: "24h"}, {Window: "7d"}}
 	shipped := func(source viewstore.BoardSummaryRecord) {
-		windows[0].Shipped, windows[0].Cancelled = int(source.Shipped1h), int(source.Cancelled1h)
-		windows[1].Shipped, windows[1].Cancelled = int(source.Shipped24h), int(source.Cancelled24h)
-		windows[2].Shipped, windows[2].Cancelled = int(source.Shipped7d), int(source.Cancelled7d)
+		windows[0].Shipped, windows[0].Done, windows[0].Cancelled = int(source.Shipped1h), int(source.Done1h), int(source.Cancelled1h)
+		windows[1].Shipped, windows[1].Done, windows[1].Cancelled = int(source.Shipped24h), int(source.Done24h), int(source.Cancelled24h)
+		windows[2].Shipped, windows[2].Done, windows[2].Cancelled = int(source.Shipped7d), int(source.Done7d), int(source.Cancelled7d)
 	}
 	var completion *viewstore.BoardSummaryRecord
 	for i := range completions {
@@ -370,7 +374,7 @@ func work(summaries, completions []viewstore.BoardSummaryRecord, selected string
 	summary.ShippedWindows = windows
 	for _, window := range windows {
 		if window.Window == selected {
-			summary.Completed, summary.Cancelled = window.Shipped, window.Cancelled
+			summary.Completed, summary.Done, summary.Cancelled = window.Shipped, window.Done, window.Cancelled
 		}
 	}
 	return summary

@@ -555,6 +555,7 @@ type NativeIssuePage struct {
 
 type NativeWorkSummary struct {
 	Completed      int                   `json:"completed"`
+	Done           int                   `json:"done"`
 	Cancelled      int                   `json:"cancelled"`
 	ShippedWindows []NativeShippedWindow `json:"shipped_windows,omitzero"`
 	Items          []NativeIssue         `json:"items"`
@@ -566,6 +567,7 @@ type NativeWorkSummary struct {
 type NativeShippedWindow struct {
 	Window    string `json:"window"`
 	Shipped   int    `json:"shipped"`
+	Done      int    `json:"done"`
 	Cancelled int    `json:"cancelled"`
 }
 

@@ -18,6 +18,8 @@ type reportsSeriesBucket struct {
 	To                   time.Time                      `json:"to"`
 	Done                 int                            `json:"done"`
 	PriorDone            int                            `json:"prior_done"`
+	Shipped              int                            `json:"shipped"`
+	PriorShipped         int                            `json:"prior_shipped"`
 	Failed               int                            `json:"failed"`
 	FailedInfrastructure int                            `json:"failed_infrastructure"`
 	FailedIssue          int                            `json:"failed_issue"`

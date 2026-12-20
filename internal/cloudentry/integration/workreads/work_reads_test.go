@@ -112,7 +112,7 @@ func TestHostedHubWorkReads(t *testing.T) {
 		}
 		for _, row := range page.Rows {
 			if row.Kind == "total" {
-				if row.Total != 3 || row.Shipped24h != 1 {
+				if row.Total != 3 || row.Done24h != 1 || row.Shipped24h != 0 {
 					t.Fatalf("board totals lost open or completed work: %s", response.Body)
 				}
 				return

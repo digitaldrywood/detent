@@ -699,8 +699,9 @@ export class BoardRead {
       return { ...entry, backlogTotal: lanes.find((row) => row.state.toLowerCase() === "backlog")?.total ?? 0,
         work: { items: entry.work?.items ?? [], lanes, truncated: false,
           completed: total?.[`shipped_${this.view.completedWindow}`] ?? 0,
+          ...(total?.[`done_${this.view.completedWindow}`] !== undefined ? { done: total[`done_${this.view.completedWindow}`] } : {}),
           cancelled: total?.[`cancelled_${this.view.completedWindow}`] ?? 0,
-          shipped_windows: windows.map((window) => ({ window, shipped: total?.[`shipped_${window}`] ?? 0, cancelled: total?.[`cancelled_${window}`] ?? 0 })),
+          shipped_windows: windows.map((window) => ({ window, shipped: total?.[`shipped_${window}`] ?? 0, ...(total?.[`done_${window}`] !== undefined ? { done: total[`done_${window}`] } : {}), cancelled: total?.[`cancelled_${window}`] ?? 0 })),
           as_of: total?.projected_at ?? rows[0]?.projected_at ?? entry.work?.as_of ?? "0001-01-01T00:00:00Z" } };
     };
     const supportsCounts = this.view.q.length === 0 && this.view.type.length === 0 && this.view.label.length === 0 &&
@@ -859,10 +860,13 @@ export class BoardRead {
       const completed = counted.every((entry) => entry.work!.completed !== undefined)
         ? counted.reduce((count, entry) => count + entry.work!.completed!, 0)
         : null;
+      const done = counted.every((entry) => entry.work!.done !== undefined)
+        ? counted.reduce((count, entry) => count + entry.work!.done!, 0)
+        : null;
       const cancelled = counted.every((entry) => entry.work!.cancelled !== undefined)
         ? counted.reduce((count, entry) => count + entry.work!.cancelled!, 0)
         : null;
-      totals = { lanes: counts, running, waiting, needAttention, backlog, open: total - closed, completed, cancelled,
+      totals = { lanes: counts, running, waiting, needAttention, backlog, open: total - closed, completed, done, cancelled,
         shippedWindows: shippedWindows(counted.map((entry) => entry.work!.shipped_windows)), total,
         asOf: counted.map((entry) => entry.work!.as_of).toSorted()[0]!,
         truncated: counted.some((entry) => entry.work!.truncated) };
@@ -950,10 +954,17 @@ function localWork(cards: readonly NativeBoardCard[], base: NativeWorkSummary | 
 function shippedWindows(summaries: readonly (readonly NativeShippedWindow[] | undefined)[]): Readonly<Record<string, ShippedCount>> | null {
   if (summaries.some((windows) => windows === undefined)) return null;
   const totals: Record<string, ShippedCount> = {};
+  const doneKnown: Record<string, boolean> = {};
   for (const windows of summaries) {
     for (const window of windows!) {
       const current = totals[window.window];
-      totals[window.window] = { shipped: (current?.shipped ?? 0) + window.shipped, cancelled: (current?.cancelled ?? 0) + window.cancelled };
+      const hasDone = window.done !== undefined && (doneKnown[window.window] ?? true);
+      doneKnown[window.window] = hasDone;
+      totals[window.window] = {
+        shipped: (current?.shipped ?? 0) + window.shipped,
+        ...(hasDone ? { done: (current?.done ?? 0) + window.done! } : {}),
+        cancelled: (current?.cancelled ?? 0) + window.cancelled,
+      };
     }
   }
   return totals;

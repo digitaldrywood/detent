@@ -102,11 +102,14 @@ counts AS MATERIALIZED (
  WHERE c.organization_id=$1 AND c.project_id=$2 AND c.audience=$3 AND c.archive_scope='all' AND c.exclude_workspace=$5 AND c.kind IN ('total','lane') AND NOT (SELECT pending FROM metadata)
  ORDER BY c.kind,c.state LIMIT 204
 ),
-windows AS MATERIALIZED (` + boardviewsql.CompletionCountsSQL("(SELECT $2::text FROM metadata WHERE NOT pending)", "$3", "$5", "$6") + `), summary(kind,state,total,running,shipped_1h,shipped_24h,shipped_7d,cancelled_1h,cancelled_24h,cancelled_7d,projected_at,sequence) AS (
+windows AS MATERIALIZED (` + boardviewsql.CompletionCountsSQL("(SELECT $2::text FROM metadata WHERE NOT pending)", "$3", "$5", "$6") + `), summary(kind,state,total,running,shipped_1h,shipped_24h,shipped_7d,done_1h,done_24h,done_7d,cancelled_1h,cancelled_24h,cancelled_7d,projected_at,sequence) AS (
  SELECT coalesce(c.kind,a.kind,'total'),coalesce(c.state,a.state,''),coalesce(c.total,0),coalesce(c.running,0),
  coalesce(w.shipped_1h,0),
  coalesce(w.shipped_24h,0),
  coalesce(w.shipped_7d,0),
+ coalesce(w.done_1h,0),
+ coalesce(w.done_24h,0),
+ coalesce(w.done_7d,0),
  coalesce(w.cancelled_1h,0),
  coalesce(w.cancelled_24h,0),
  coalesce(w.cancelled_7d,0),
@@ -118,11 +121,11 @@ windows AS MATERIALIZED (` + boardviewsql.CompletionCountsSQL("(SELECT $2::text 
 `
 	if includeMetadata {
 		query += `SELECT m.sequence,m.pending,m.oldest,coalesce(c.kind,''),coalesce(c.state,''),coalesce(c.total,0),coalesce(c.running,0),
- coalesce(c.shipped_1h,0),coalesce(c.shipped_24h,0),coalesce(c.shipped_7d,0),coalesce(c.cancelled_1h,0),coalesce(c.cancelled_24h,0),coalesce(c.cancelled_7d,0),
+ coalesce(c.shipped_1h,0),coalesce(c.shipped_24h,0),coalesce(c.shipped_7d,0),coalesce(c.done_1h,0),coalesce(c.done_24h,0),coalesce(c.done_7d,0),coalesce(c.cancelled_1h,0),coalesce(c.cancelled_24h,0),coalesce(c.cancelled_7d,0),
  coalesce(c.projected_at,'0001-01-01'::timestamptz),coalesce(c.sequence,0) FROM metadata m LEFT JOIN summary c ON true ORDER BY c.kind,c.state`
 	} else {
 		query += `SELECT * FROM summary
-UNION ALL SELECT '','',0,0,0,0,0,0,0,0,'0001-01-01'::timestamptz,-1 WHERE (SELECT pending FROM metadata)`
+UNION ALL SELECT '','',0,0,0,0,0,0,0,0,0,0,0,'0001-01-01'::timestamptz,-1 WHERE (SELECT pending FROM metadata)`
 	}
 	return query, []any{organization, selection.ProjectID, audience, archive, selection.ExcludeWorkspace, selection.WindowAsOf}, nil
 }
@@ -189,5 +192,5 @@ func StatusModel(ctx context.Context, tx pgcore.Transaction, selection viewstore
 }
 
 func boardSummaryTargets(row *viewstore.BoardSummaryRecord) []any {
-	return []any{&row.Kind, &row.State, &row.Total, &row.Running, &row.Shipped1h, &row.Shipped24h, &row.Shipped7d, &row.Cancelled1h, &row.Cancelled24h, &row.Cancelled7d, &row.ProjectedAt, &row.Sequence}
+	return []any{&row.Kind, &row.State, &row.Total, &row.Running, &row.Shipped1h, &row.Shipped24h, &row.Shipped7d, &row.Done1h, &row.Done24h, &row.Done7d, &row.Cancelled1h, &row.Cancelled24h, &row.Cancelled7d, &row.ProjectedAt, &row.Sequence}
 }
