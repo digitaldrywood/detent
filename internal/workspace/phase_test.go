@@ -144,22 +144,23 @@ func TestItemPhasePushOverwritesStaleDivergentRemote(t *testing.T) {
 func TestReplacementItemPhaseCheckout(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name       string
-		receipted  bool
-		override   string
-		advance    bool
-		dirty      bool
-		sameTree   bool
-		diverges   bool
-		wrongTree  bool
-		published  string
-		beforePush string
-		want       string
+		name          string
+		receipted     bool
+		override      string
+		advance       bool
+		dirty         bool
+		sameTree      bool
+		diverges      bool
+		wrongTree     bool
+		published     string
+		beforePush    string
+		want          string
+		wantHeadMoved bool
 	}{
 		{name: "remote matches the receipt", receipted: true},
 		{name: "replacement runner discards work from a lease lost mid-implement", receipted: true, dirty: true},
 		{name: "lease lost after first push before receipt"},
-		{name: "unrelated divergent Git tip returns to rework", receipted: true, diverges: true, want: "diverged from its latest phase receipt"},
+		{name: "unrelated divergent Git tip returns to rework", receipted: true, diverges: true, want: "diverged from its latest phase receipt", wantHeadMoved: true},
 		{name: "rebased intended published Change recovers remote head", receipted: true, diverges: true, published: "intended"},
 		{name: "lease lost after a later push before receipt", receipted: true, advance: true},
 		{name: "overwrite a stale remote tip on replay", receipted: true, advance: true, beforePush: "diverge"},
@@ -168,7 +169,15 @@ func TestReplacementItemPhaseCheckout(t *testing.T) {
 		{name: "recovered ref deleted before publication", receipted: true, advance: true, beforePush: "delete"},
 		{name: "intended commit published after recovery", receipted: true, advance: true, beforePush: "publish"},
 		{name: "latest receipt contains the older published Change", receipted: true, advance: true, published: "ancestor"},
-		{name: "unreceipted remote commit beyond published Change returns to rework", receipted: true, advance: true, published: "stale_intended", want: "published item branch differs from the published Change"},
+		{name: "unreceipted remote commit beyond published Change recovers remote head", receipted: true, advance: true, published: "stale_intended"},
+		{name: "unreceipted empty commit beyond published Change recovers remote head", receipted: true, advance: true, sameTree: true, published: "stale_intended"},
+		{name: "unreceipted commit beyond published Change without receipt recovers remote head", advance: true, published: "stale_intended"},
+		{name: "unreceipted commit beyond published Change with mismatched receipt tree is refused", receipted: true, advance: true, published: "stale_intended", wrongTree: true, want: "tree differs from its latest phase receipt"},
+		{name: "rewound remote commit before published Change is refused", receipted: true, diverges: true, published: "stale_intended", want: "published item branch differs from the published Change", wantHeadMoved: true},
+		{name: "divergent remote commit from published Change is refused", receipted: true, published: "diverged_sibling", want: "published item branch differs from the published Change", wantHeadMoved: true},
+		{name: "remote commit descending from published Change but rewound before newer receipt is refused", receipted: true, advance: true, published: "rewound_receipt", want: "diverged from its latest phase receipt", wantHeadMoved: true},
+		{name: "unreceipted commit beyond published Change rewound before push is refused", receipted: true, advance: true, published: "stale_intended", beforePush: "rewind"},
+		{name: "unreceipted commit beyond published Change moved again before push is refused", receipted: true, advance: true, published: "stale_intended", beforePush: "advance"},
 		{name: "matching Git tip with mismatched receipt tree", receipted: true, wrongTree: true, want: "tree differs from its latest phase receipt"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -196,13 +205,25 @@ func TestReplacementItemPhaseCheckout(t *testing.T) {
 				wantHead = remoteHead
 			}
 			published := receipt.HeadSHA
-			if tc.published != "" && tc.published != "stale_intended" {
+			if tc.published != "" && tc.published != "stale_intended" && tc.published != "diverged_sibling" {
 				receipt.HeadSHA = remoteHead
 				receipt.TreeSHA = strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD^{tree}"))
 				if tc.published == "side" {
 					published = strings.TrimSpace(runGit(t, f.info.Path, "commit-tree", receipt.TreeSHA, "-p", base, "-m", "previously published Change"))
 					runGit(t, f.info.Path, "push", "origin", published+":refs/heads/published-change")
 				}
+			}
+			if tc.published == "diverged_sibling" {
+				sibling := strings.TrimSpace(runGit(t, f.info.Path, "commit-tree", receipt.TreeSHA, "-p", base, "-m", "divergent published history"))
+				runGit(t, f.info.Path, "push", "--force", "origin", sibling+":"+ref)
+				remoteHead = sibling
+				wantHead = sibling
+			}
+			if tc.published == "rewound_receipt" {
+				sibling := strings.TrimSpace(runGit(t, f.info.Path, "commit-tree", receipt.TreeSHA, "-p", published, "-m", "descends from published but drops newer receipt"))
+				runGit(t, f.info.Path, "push", "--force", "origin", sibling+":"+ref)
+				remoteHead = sibling
+				wantHead = sibling
 			}
 			if tc.dirty {
 				writeFileDiffFile(t, f.info.Path, "interrupted.txt", "staged before lease loss\n")
@@ -263,6 +284,12 @@ func TestReplacementItemPhaseCheckout(t *testing.T) {
 				if !errors.Is(err, ErrItemPhaseSource) || !strings.Contains(err.Error(), tc.want) {
 					t.Fatalf("checkout refusal = %v, want %s", err, tc.want)
 				}
+				if tc.wantHeadMoved {
+					var refusal *LandRefusal
+					if !errors.As(err, &refusal) || refusal.Kind != LandRefusalHeadMoved {
+						t.Fatalf("checkout refusal = %v, want %s", err, LandRefusalHeadMoved)
+					}
+				}
 				return
 			}
 			if err != nil {
@@ -280,9 +307,15 @@ func TestReplacementItemPhaseCheckout(t *testing.T) {
 				t.Fatalf("verify replacement checkout: %v", err)
 			}
 			runGit(t, info.Path, "commit", "--allow-empty", "-m", "complete next phase")
+			movedRemoteHead := remoteHead
 			switch tc.beforePush {
 			case "rewind":
 				runGit(t, f.remote, "update-ref", ref, receipt.HeadSHA, remoteHead)
+				movedRemoteHead = receipt.HeadSHA
+			case "advance":
+				remoteTree := strings.TrimSpace(runGit(t, f.remote, "rev-parse", remoteHead+"^{tree}"))
+				movedRemoteHead = strings.TrimSpace(runGit(t, f.remote, "commit-tree", remoteTree, "-p", remoteHead, "-m", "concurrent remote advance"))
+				runGit(t, f.remote, "update-ref", ref, movedRemoteHead, remoteHead)
 			case "delete":
 				runGit(t, f.remote, "update-ref", "-d", ref, remoteHead)
 			case "publish":
@@ -293,18 +326,14 @@ func TestReplacementItemPhaseCheckout(t *testing.T) {
 				runGit(t, info.Path, "update-ref", "HEAD", newHead)
 			}
 			_, head, _, err := replacement.PushItemPhase(t.Context(), info, issue, func(context.Context) error { return nil })
-			if tc.beforePush == "rewind" || tc.beforePush == "delete" {
+			if tc.beforePush == "rewind" || tc.beforePush == "advance" || tc.beforePush == "delete" {
 				var refusal *LandRefusal
 				if !errors.As(err, &refusal) || refusal.Kind != LandRefusalHeadMoved {
 					t.Errorf("push head = %s, error = %v, want head_moved", head, err)
 				}
 				remote, exists, readErr := gitexec.PublicationBranchHead(t.Context(), f.remote, branch)
-				wantRemote := remoteHead
-				if tc.beforePush == "rewind" {
-					wantRemote = receipt.HeadSHA
-				}
 				wantExists := tc.beforePush != "delete"
-				if readErr != nil || exists != wantExists || wantExists && remote != wantRemote {
+				if readErr != nil || exists != wantExists || wantExists && remote != movedRemoteHead {
 					t.Fatalf("remote head = %s, exists = %t, error = %v after %s", remote, exists, readErr, tc.beforePush)
 				}
 				return

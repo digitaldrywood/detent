@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -787,6 +788,374 @@ func TestMustScheduleImplementationForContinuationInvalidation(t *testing.T) {
 			}
 			if got != tc.wantMustImpl {
 				t.Fatalf("mustScheduleImplementationForContinuation() = %v, want %v", got, tc.wantMustImpl)
+			}
+		})
+	}
+}
+
+type descendantPhaseExecution struct {
+	phaseCompletionExecution
+	mu                   sync.Mutex
+	verifyAuthorityCalls int
+	recordedReceipts     []tracker.NativePhaseReceipt
+	prepareFinishCalls   int
+	succeededFinishCalls int
+	publishedVersion     tracker.ChangeVersion
+	reviewedVersions     []tracker.ChangeVersion
+	recordedReviews      []gate.ValidatorResult
+	diffSource           func(context.Context) (tracker.AttemptDiffRequest, bool)
+	baseSHA              string
+}
+
+func (e *descendantPhaseExecution) SetDiffSource(source func(context.Context) (tracker.AttemptDiffRequest, bool)) {
+	e.mu.Lock()
+	e.diffSource = source
+	e.mu.Unlock()
+}
+
+func (e *descendantPhaseExecution) VerifyPhaseAuthority(ctx context.Context) error {
+	e.mu.Lock()
+	e.verifyAuthorityCalls++
+	e.mu.Unlock()
+	return e.Validate(ctx)
+}
+
+func (e *descendantPhaseExecution) RecordPhaseReceipt(_ context.Context, phase, branch, head, tree, _ string) error {
+	receipt := tracker.NativePhaseReceipt{Phase: phase, Branch: branch, HeadSHA: head, TreeSHA: tree}
+	e.mu.Lock()
+	e.publication = receipt
+	e.recordedReceipts = append(e.recordedReceipts, receipt)
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *descendantPhaseExecution) PrepareFinish(ctx context.Context, outcome, _ string, _ *tracker.NativeTerminalFailure) error {
+	e.mu.Lock()
+	e.prepareFinishCalls++
+	head := e.publication.HeadSHA
+	base := e.baseSHA
+	diffSource := e.diffSource
+	e.mu.Unlock()
+	if diffSource != nil {
+		if diff, ok := diffSource(ctx); ok && diff.HeadSHA != "" {
+			head = diff.HeadSHA
+			if diff.BaseSHA != "" {
+				base = diff.BaseSHA
+			}
+		}
+	}
+	if outcome == "succeeded" && head != "" {
+		e.mu.Lock()
+		e.succeededFinishCalls++
+		e.publishedVersion = tracker.ChangeVersion{
+			ID:       "ver_2",
+			ChangeID: "chg_1",
+			Policy:   policy.Descriptor{Gates: policy.Gates{AutomatedReview: gate.AutomatedReviewRequired}},
+			ChangeVersionInput: tracker.ChangeVersionInput{
+				Repository: e.continuation.RepositoryURL,
+				BaseSHA:    base,
+				HeadSHA:    head,
+			},
+		}
+		e.mu.Unlock()
+	}
+	return nil
+}
+
+func (e *descendantPhaseExecution) ReviewVersion(context.Context) (NativeValidation, error) {
+	e.mu.Lock()
+	version := e.publishedVersion
+	e.reviewedVersions = append(e.reviewedVersions, version)
+	e.mu.Unlock()
+	if version.ID == "" {
+		return NativeValidation{}, errors.New("published version unavailable for review")
+	}
+	return NativeValidation{
+		Version: &version,
+		Diff: &connector.ValidationDiff{
+			Repository: version.Repository,
+			BaseSHA:    version.BaseSHA,
+			HeadSHA:    version.HeadSHA,
+			Digest:     "descendant-diff-" + version.HeadSHA,
+		},
+	}, nil
+}
+
+func (e *descendantPhaseExecution) RecordReview(_ context.Context, result gate.ValidatorResult) error {
+	e.mu.Lock()
+	e.recordedReviews = append(e.recordedReviews, result)
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *descendantPhaseExecution) SourceReview(context.Context) (NativeChange, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return NativeChange{
+		ChangeID:  e.publishedVersion.ChangeID,
+		VersionID: e.publishedVersion.ID,
+		HeadSHA:   e.publishedVersion.HeadSHA,
+		Reviewed:  len(e.recordedReviews) > 0,
+	}, nil
+}
+
+type descendantRecoveryAgent struct {
+	fakeCodexClient
+	mu             sync.Mutex
+	implementCalls int
+	reviewCalls    int
+	startHead      string
+	onImplement    func(workspacePath string)
+}
+
+func (a *descendantRecoveryAgent) RunTurn(_ context.Context, req AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
+	a.mu.Lock()
+	a.request = req
+	if req.ReadOnly {
+		a.reviewCalls++
+		a.mu.Unlock()
+		return AgentTurnResult{}, update(AgentUpdate{
+			Type:  AgentUpdateMessageDelta,
+			Delta: `{"verdict":"pass","score":1,"summary":"Reviewed recovered descendant head","criteria_evidence":[{"criterion":"Preserve cold recovery","kind":"test","reference":"TestColdRetryDescendantPublishedChange","behavior":"Verified recovered descendant head"}]}`,
+		})
+	}
+	a.implementCalls++
+	hook := a.onImplement
+	a.mu.Unlock()
+	if hook != nil {
+		hook(req.Workspace)
+	}
+	return AgentTurnResult{ThreadID: "descendant-thread", TurnID: "1"}, update(AgentUpdate{
+		Type:  AgentUpdateMessageDelta,
+		Delta: "done\n```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```",
+	})
+}
+
+func TestColdRetryDescendantPublishedChange(t *testing.T) {
+	t.Parallel()
+	const policyID = "pol-descendant-recovery"
+
+	for _, tc := range []struct {
+		name          string
+		emptyCommit   bool
+		stageNewWork  bool
+		moveBeforeCAS bool
+		wantHeadMoved bool
+	}{
+		{
+			name:         "descendant commit recovers, re-implements, records fresh fenced receipt and version, and reviews exact head",
+			stageNewWork: true,
+		},
+		{
+			name:        "empty descendant commit (same tree, new SHA) inherits zero stale turn evidence or approval",
+			emptyCommit: true,
+		},
+		{
+			name:          "descendant commit moved again before push refuses with LandRefusalHeadMoved",
+			stageNewWork:  true,
+			moveBeforeCAS: true,
+			wantHeadMoved: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			source := initRunnerSourceRepo(t)
+			remote := gitfixture.AddOrigin(t, source, runRunnerGit)
+			baseHead := strings.TrimSpace(runRunnerGit(t, remote, "rev-parse", "refs/heads/main"))
+
+			originBackend, err := workspace.NewLocalGit(workspace.LocalGitOptions{
+				ProcessSource: emptyProcessSource,
+				Root:          filepath.Join(t.TempDir(), "runner-a"),
+				SourceRoot:    source,
+				AutoBranch:    true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			prior := workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}
+			replacement := workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_22222222222222222222222222222222"}
+			issue := connector.Issue{ID: "wi_desc", Identifier: "prj_example#43", State: "In Progress", Description: "## Acceptance Criteria\n- Preserve cold recovery\n"}
+			seedIssue := runworkspace.Issue(prior.Project, issue)
+			seedIssue.AttemptWorkspace = prior
+			seed, err := originBackend.Create(t.Context(), seedIssue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeLocalProgressFile(t, seed.Path, "published.txt", "published change v1\n")
+			runRunnerGit(t, seed.Path, "add", "published.txt")
+			runRunnerGit(t, seed.Path, "commit", "-m", "publish change v1")
+			publishedHead := strings.TrimSpace(runRunnerGit(t, seed.Path, "rev-parse", "HEAD"))
+			publishedTree := strings.TrimSpace(runRunnerGit(t, seed.Path, "rev-parse", "HEAD^{tree}"))
+			branch := seed.PublishBranch()
+			ref := "refs/heads/" + branch
+			runRunnerGit(t, seed.Path, "push", "origin", "HEAD:"+ref)
+
+			if tc.emptyCommit {
+				runRunnerGit(t, seed.Path, "commit", "--allow-empty", "-m", "unreceipted empty descendant")
+			} else {
+				writeLocalProgressFile(t, seed.Path, "descendant.txt", "unreceipted descendant work\n")
+				runRunnerGit(t, seed.Path, "add", "descendant.txt")
+				runRunnerGit(t, seed.Path, "commit", "-m", "unreceipted descendant commit")
+			}
+			descendantHead := strings.TrimSpace(runRunnerGit(t, seed.Path, "rev-parse", "HEAD"))
+			descendantTree := strings.TrimSpace(runRunnerGit(t, seed.Path, "rev-parse", "HEAD^{tree}"))
+			if tc.emptyCommit && descendantTree != publishedTree {
+				t.Fatalf("empty descendant tree = %s, want %s", descendantTree, publishedTree)
+			}
+			runRunnerGit(t, seed.Path, "push", "origin", "HEAD:"+ref)
+
+			coldBackend, err := workspace.NewLocalGit(workspace.LocalGitOptions{
+				ProcessSource: emptyProcessSource,
+				Root:          filepath.Join(t.TempDir(), "runner-b-empty"),
+				SourceRoot:    source,
+				AutoBranch:    true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			recovery := tracker.NativeRecovery{
+				Lease:  tracker.NativeLease{ID: "lease_runner_b", MachineID: "runner-b", FencingToken: 2, PolicyID: policyID},
+				Issue:  tracker.NativeIssue{Title: issue.Title, Body: issue.Description},
+				Change: &tracker.NativeChangeReference{ChangeID: "chg_1", VersionID: "ver_1", HeadSHA: publishedHead},
+				ChangeDetail: &tracker.ChangeDetail{
+					Change: tracker.ChangeRequest{ID: "chg_1", CurrentVersion: "ver_1"},
+					Summary: tracker.ChangeSummary{
+						NativeReview: "approved",
+					},
+					Versions: []tracker.ChangeVersion{
+						{
+							ID:       "ver_1",
+							ChangeID: "chg_1",
+							ChangeVersionInput: tracker.ChangeVersionInput{
+								Repository: remote,
+								BaseSHA:    baseHead,
+								HeadSHA:    publishedHead,
+							},
+						},
+					},
+				},
+			}
+			digest := tracker.PhaseInputDigest("implement", publishedHead, publishedTree, policyID, tracker.NativeStepReviewState(recovery), "")
+			receipt := tracker.NativePhaseReceipt{
+				Mutation:    tracker.Mutation{LeaseID: "lease_runner_a", FencingToken: 1},
+				Phase:       "implement",
+				AttemptID:   prior.Attempt,
+				Branch:      branch,
+				HeadSHA:     publishedHead,
+				TreeSHA:     publishedTree,
+				PolicyID:    policyID,
+				InputDigest: digest,
+			}
+			continuation := tracker.NativePhaseContinuation{
+				RepositoryURL:          remote,
+				NextPhase:              "project_gate",
+				LastPushed:             &receipt,
+				PublishedChangeReceipt: &receipt,
+				Receipts:               []tracker.NativePhaseReceipt{receipt},
+			}
+			execution := &descendantPhaseExecution{
+				phaseCompletionExecution: phaseCompletionExecution{
+					phaseCheckoutExecution: phaseCheckoutExecution{
+						testExecution: &testExecution{recovery: recovery},
+						continuation:  continuation,
+					},
+				},
+				baseSHA: baseHead,
+			}
+
+			var concurrentHead string
+			agent := &descendantRecoveryAgent{}
+			agent.onImplement = func(workspacePath string) {
+				agent.mu.Lock()
+				agent.startHead = strings.TrimSpace(runRunnerGit(t, workspacePath, "rev-parse", "HEAD"))
+				agent.mu.Unlock()
+				if tc.stageNewWork {
+					writeLocalProgressFile(t, workspacePath, "rework.txt", "fresh rework on descendant\n")
+					runRunnerGit(t, workspacePath, "add", "rework.txt")
+				}
+				if tc.moveBeforeCAS {
+					remoteTree := strings.TrimSpace(runRunnerGit(t, remote, "rev-parse", descendantHead+"^{tree}"))
+					concurrentHead = strings.TrimSpace(runRunnerGit(t, remote, "commit-tree", remoteTree, "-p", descendantHead, "-m", "concurrent push before CAS"))
+					runRunnerGit(t, remote, "update-ref", ref, concurrentHead, descendantHead)
+				}
+			}
+
+			cfg := config.Default()
+			cfg.Tracker.Kind = config.TrackerHubNative
+			cfg.Policy.ID = policyID
+			cfg.Gate.AutomatedReview = gate.AutomatedReviewRequired
+			cfg.Gate.SecurityAudit.Enabled = false
+			r, err := NewRunner(Dependencies{
+				Workflow:      config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+				ProjectID:     prior.Project,
+				Workspace:     coldBackend,
+				AgentBackend:  agent,
+				ProcessSource: emptyProcessSource,
+				Store:         newNativeSessionOwner(policy.Descriptor{}).client(replacement.Attempt),
+				Logger:        slog.New(slog.DiscardHandler),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			result, err := r.Run(t.Context(), RunRequest{
+				ProjectID:        prior.Project,
+				Mode:             RunModeImplement,
+				Execution:        execution,
+				Issue:            issue,
+				AttemptWorkspace: replacement,
+			})
+			if agent.implementCalls != 1 {
+				t.Fatalf("implement calls = %d, want 1 (stale turn evidence or approval must not be inherited)", agent.implementCalls)
+			}
+			if agent.startHead != descendantHead {
+				t.Fatalf("agent start head = %s, want recovered descendant %s", agent.startHead, descendantHead)
+			}
+			if tc.wantHeadMoved {
+				var refusal *workspace.LandRefusal
+				if !errors.As(err, &refusal) || refusal.Kind != workspace.LandRefusalHeadMoved {
+					t.Fatalf("Run() error = %v, want %s", err, workspace.LandRefusalHeadMoved)
+				}
+				if len(execution.recordedReceipts) != 0 {
+					t.Fatalf("recorded receipts after head_moved = %+v, want none", execution.recordedReceipts)
+				}
+				if execution.succeededFinishCalls != 0 || execution.publishedVersion.ID != "" {
+					t.Fatalf("succeeded PrepareFinish calls = %d, publishedVersion = %+v after head_moved, want none", execution.succeededFinishCalls, execution.publishedVersion)
+				}
+				if gotRemote := strings.TrimSpace(runRunnerGit(t, remote, "rev-parse", ref)); gotRemote != concurrentHead {
+					t.Fatalf("remote head = %s, want untouched concurrent head %s", gotRemote, concurrentHead)
+				}
+				return
+			}
+			if err != nil || result.FinalState != FinalStateCompleted {
+				t.Fatalf("Run() result=%+v err=%v", result, err)
+			}
+			finalHead := strings.TrimSpace(runRunnerGit(t, remote, "rev-parse", ref))
+			if finalHead == publishedHead {
+				t.Fatalf("final remote head = %s, want head newer than published Change %s", finalHead, publishedHead)
+			}
+			runRunnerGit(t, remote, "merge-base", "--is-ancestor", descendantHead, finalHead)
+			if execution.verifyAuthorityCalls == 0 {
+				t.Fatal("VerifyPhaseAuthority was not called during phase publication")
+			}
+			var hasImplementReceipt bool
+			for _, rec := range execution.recordedReceipts {
+				if rec.Phase == "implement" && rec.HeadSHA == finalHead {
+					hasImplementReceipt = true
+				}
+			}
+			if !hasImplementReceipt {
+				t.Fatalf("recorded receipts = %+v, want fresh implement receipt for %s", execution.recordedReceipts, finalHead)
+			}
+			if execution.succeededFinishCalls == 0 {
+				t.Fatalf("succeeded PrepareFinish calls = %d, want >= 1", execution.succeededFinishCalls)
+			}
+			if execution.publishedVersion.ID != "ver_2" || execution.publishedVersion.HeadSHA != finalHead {
+				t.Fatalf("published version = %+v, want ver_2 at %s", execution.publishedVersion, finalHead)
+			}
+			if agent.reviewCalls != 1 || len(execution.reviewedVersions) != 1 || execution.reviewedVersions[0].HeadSHA != finalHead || len(execution.recordedReviews) != 1 {
+				t.Fatalf("review calls=%d reviewedVersions=%+v recordedReviews=%d, want exact-head review of %s", agent.reviewCalls, execution.reviewedVersions, len(execution.recordedReviews), finalHead)
 			}
 		})
 	}
