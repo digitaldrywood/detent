@@ -4130,7 +4130,12 @@ func isPureBenignCleanupNoise(err error) bool {
 func mergeValidatorCleanupError(primaryErr, workerReapErr, scratchCleanupErr, cacheReleaseErr error) (merged error, diagnostic error) {
 	merged = primaryErr
 	if workerReapErr != nil {
-		merged = errors.Join(merged, fmt.Errorf("%w: %w", ErrWorkerProcessReap, workerReapErr))
+		reapErr := fmt.Errorf("%w: %w", ErrWorkerProcessReap, workerReapErr)
+		if primaryErr != nil {
+			merged = errors.Join(merged, reapErr)
+		} else {
+			diagnostic = errors.Join(diagnostic, reapErr)
+		}
 	}
 	for _, cleanupErr := range []error{scratchCleanupErr, cacheReleaseErr} {
 		if cleanupErr == nil {
@@ -5782,12 +5787,12 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 			},
 		)
 		scratchCleanupErr = errors.Join(scratchCleanupErr, cleanupWorkerScratchAfterProcessReap(cleanupScratch, workerReapErr))
-		if turnErr != nil || workerReapErr != nil || turnIdentityErr != nil {
+		if turnErr != nil || turnIdentityErr != nil {
 			break
 		}
 		var formatDiag validatorFormatDiagnostic
 		validation, formatDiag, parseErr = validateValidatorOutput(output.String(), criteria)
-		if parseErr == nil && formatDiag.promptDetail == "" {
+		if (parseErr == nil && formatDiag.promptDetail == "") || workerReapErr != nil {
 			break
 		}
 		if turnCtx.Err() != nil {

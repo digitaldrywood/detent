@@ -1920,6 +1920,7 @@ func TestRunnerValidateRejectsReviewWorkspaceMutation(t *testing.T) {
 			backend := &fakeCodexClient{updates: []AgentUpdate{{Type: AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 1234}}, {Type: AgentUpdateMessageDelta, Delta: `{"verdict":"pass","score":1,"summary":"pass"}`}}, result: AgentTurnResult{ThreadID: "thread", TurnID: "turn"}, err: tt.turnErr}
 			if tt.output != "" {
 				backend.updates[1].Delta = tt.output
+				backend.verifyErr = ErrAgentResumeUnsupported
 			}
 			runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
 				Workflow:  config.Workflow{Config: config.Config{Agents: config.Agents{Backends: []config.AgentBackend{{ID: "codex", Kind: "codex", Protocol: "app-server", Command: "codex app-server"}}, Routes: []config.AgentRoute{{Name: "validator", Role: RoleValidator, Backend: "codex", Model: "test"}}}}, Prompt: "Review"},
@@ -1941,6 +1942,9 @@ func TestRunnerValidateRejectsReviewWorkspaceMutation(t *testing.T) {
 				}
 				if got := UnretiredProviderSession(err); got != tt.wantUnretired {
 					t.Fatalf("UnretiredProviderSession = %v, want %v (err=%v)", got, tt.wantUnretired, err)
+				}
+				if tt.turnErr == nil && (!result.Submitted || result.Verdict != gate.ValidatorVerdictPass) {
+					t.Fatalf("reap failure discarded valid review result: %+v", result)
 				}
 			} else if tt.output != "" {
 				if err != nil {
