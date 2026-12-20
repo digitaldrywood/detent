@@ -60,6 +60,7 @@ type CompactLane struct {
 type CompactShipped struct {
 	Window    string `json:"window"`
 	Completed int    `json:"completed"`
+	Done      int    `json:"done"`
 	Cancelled int    `json:"cancelled"`
 }
 
@@ -229,7 +230,7 @@ func Compact(organization tracker.OrganizationID, now time.Time, view View, wind
 			if work := project.Work; work != nil {
 				entry.CountsAsOf = &work.AsOf
 				for _, shipped := range work.ShippedWindows {
-					entry.Shipped = append(entry.Shipped, CompactShipped{Window: shipped.Window, Completed: shipped.Shipped, Cancelled: shipped.Cancelled})
+					entry.Shipped = append(entry.Shipped, CompactShipped{Window: shipped.Window, Completed: shipped.Shipped, Done: shipped.Done, Cancelled: shipped.Cancelled})
 				}
 			}
 			board.Projects = append(board.Projects, entry)

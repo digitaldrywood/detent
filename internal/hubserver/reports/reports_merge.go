@@ -164,6 +164,7 @@ func mergeReportsCompletion(items []reportsCompletion) reportsCompletion {
 	var system, lead, working []operatortool.AnalyticsDuration
 	for _, c := range items {
 		out.Done += c.Done
+		out.Shipped += c.Shipped
 		out.Cancelled += c.Cancelled
 		out.Cost += c.Cost
 		out.Partial = out.Partial || c.Partial
@@ -218,6 +219,8 @@ func mergeReportsSeries(reports []HostedReportsReport) []reportsSeriesBucket {
 		for _, b := range buckets {
 			merged.Done += b.Done
 			merged.PriorDone += b.PriorDone
+			merged.Shipped += b.Shipped
+			merged.PriorShipped += b.PriorShipped
 			merged.Failed += b.Failed
 			merged.FailedInfrastructure += b.FailedInfrastructure
 			merged.FailedIssue += b.FailedIssue
@@ -566,6 +569,7 @@ func WithoutPriorPeriod(report HostedReportsReport) HostedReportsReport {
 	report.PriorRecorded = false
 	for i := range report.Series {
 		report.Series[i].PriorDone = 0
+		report.Series[i].PriorShipped = 0
 	}
 	return report
 }

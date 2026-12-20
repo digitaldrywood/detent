@@ -166,7 +166,7 @@ func TestBoardViewReadsOpenCardsPerTenant(t *testing.T) {
 			for _, lane := range work.Lanes {
 				lanes[lane.State] = lane.Total
 			}
-			if lanes["Todo"] != 1 || lanes["In Progress"] != 1 || lanes["Done"] != 1 || work.Completed != 1 {
+			if lanes["Todo"] != 1 || lanes["In Progress"] != 1 || lanes["Done"] != 1 || work.Done != 1 || work.Completed != 0 {
 				t.Fatalf("counts=%+v", work)
 			}
 		})

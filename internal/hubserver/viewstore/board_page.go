@@ -26,6 +26,9 @@ type BoardSummaryRecord struct {
 	Shipped1h    int64     `json:"shipped_1h"`
 	Shipped24h   int64     `json:"shipped_24h"`
 	Shipped7d    int64     `json:"shipped_7d"`
+	Done1h       int64     `json:"done_1h"`
+	Done24h      int64     `json:"done_24h"`
+	Done7d       int64     `json:"done_7d"`
 	Cancelled1h  int64     `json:"cancelled_1h"`
 	Cancelled24h int64     `json:"cancelled_24h"`
 	Cancelled7d  int64     `json:"cancelled_7d"`

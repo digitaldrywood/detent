@@ -381,7 +381,7 @@ export class LiveBoard {
   }
 }
 
-export function liveCompleted(work: NativeWorkSummary, window: string): { completed: number | undefined; cancelled: number | undefined } {
+export function liveCompleted(work: NativeWorkSummary, window: string): { completed: number | undefined; done: number | undefined; cancelled: number | undefined } {
   const selected = work.shipped_windows?.find((entry) => entry.window === window);
-  return selected === undefined ? { completed: work.completed, cancelled: work.cancelled } : { completed: selected.shipped, cancelled: selected.cancelled };
+  return selected === undefined ? { completed: work.completed, done: work.done, cancelled: work.cancelled } : { completed: selected.shipped, done: selected.done, cancelled: selected.cancelled };
 }

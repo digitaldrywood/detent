@@ -313,6 +313,29 @@ describe("organization Reports Overview", () => {
     expect(screen.queryByRole("heading", { name: "Shipped per day" })).toBeNull();
   });
 
+  it("defaults project Overview to verified Detent landings and surfaces total Done separately", async () => {
+    activeProjectId = "prj_alpha";
+    vi.spyOn(api, "reports").mockResolvedValue(Schema.decodeUnknownSync(ReportsReport)({
+      ...projectFixture,
+      completion: { ...projectFixture.completion, shipped: 4, done: 19, cancelled: 2 },
+      previous: { ...projectFixture.previous, shipped: 2, done: 10, cancelled: 1 },
+      series: (projectFixture.series ?? []).map((bucket, idx) => ({
+        ...bucket,
+        shipped: idx === 0 ? 4 : 0,
+        prior_shipped: idx === 0 ? 2 : 0,
+        done: idx === 0 ? 19 : 0,
+      })),
+    }));
+    await openReports();
+    const metrics = screen.getByRole("region", { name: "Headline metrics" });
+    expect(within(metrics).getByText("4")).toBeTruthy();
+    expect(within(metrics).getByText("19 total Done · 2 cancelled")).toBeTruthy();
+    expect(within(metrics).getByText("of 4 shipped")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Shipped per day" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Total Done" }));
+    expect(screen.getByRole("heading", { name: "Total Done per day" })).toBeTruthy();
+  });
+
   it("renders Shipped (1h / 4h / 24h) table with active defaults, filtering, persistence, and Reset view", async () => {
     const user = userEvent.setup();
     globalThis.localStorage?.clear();

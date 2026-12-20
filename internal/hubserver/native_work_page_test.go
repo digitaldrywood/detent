@@ -724,13 +724,17 @@ func TestNativeWorkPageCompletedWindow(t *testing.T) {
 		issues, histories = append(issues, issue), append(histories, history)
 	}
 	importNativeWorkPageIssues(t, f, issues, histories)
+	content := eventstore.NewContent(f.service.RunDetailStore())
+	for _, index := range []int{0, 2, 3, 7, 11} {
+		productivitySeedLanding(t.Context(), t, f.service.config.TenantRepository, content, f.project.OrganizationID, f.project.ID, issues[index].WorkItemID, *issues[index].ClosedAt)
+	}
 	drainTestNativeBoard(t, f.service)
 	credential, status, err := f.service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(f.token), "", "")
 	if err != nil || status != http.StatusOK {
 		t.Fatalf("fixture authentication=%d %v", status, err)
 	}
 	scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential}
-	windows := []tracker.NativeShippedWindow{{Window: "1h", Shipped: 3}, {Window: "24h", Shipped: 3, Cancelled: 1}, {Window: "7d", Shipped: 5, Cancelled: 2}}
+	windows := []tracker.NativeShippedWindow{{Window: "1h", Shipped: 3, Done: 3}, {Window: "24h", Shipped: 3, Done: 3, Cancelled: 1}, {Window: "7d", Shipped: 5, Done: 5, Cancelled: 2}}
 	for _, test := range []struct {
 		window, filter     string
 		shipped, cancelled int

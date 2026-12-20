@@ -22,7 +22,7 @@ func applyShippedWindows(summary *tracker.NativeWorkSummary, windows []tracker.N
 	summary.ShippedWindows = windows
 	for _, window := range windows {
 		if window.Window == selected {
-			summary.Completed, summary.Cancelled = window.Shipped, window.Cancelled
+			summary.Completed, summary.Done, summary.Cancelled = window.Shipped, window.Done, window.Cancelled
 		}
 	}
 }

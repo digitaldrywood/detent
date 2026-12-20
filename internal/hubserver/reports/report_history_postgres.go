@@ -191,6 +191,17 @@ func ApplyPostgresReportHistory(out *HostedReportsReport, history []reportstore.
 }
 
 func ApplyPostgresReportLandings(out *HostedReportsReport, facts []reportstore.LandingFact, w, prior operatortool.AnalyticsWindow, compare bool) {
+	spans := reportsSeriesSpans(w)
+	priorSpans := make([]reportsSeriesSpan, len(spans))
+	for i, span := range spans {
+		priorSpans[i] = reportsSeriesSpan{From: span.From.Add(-w.To.Sub(w.From)), To: span.To.Add(-w.To.Sub(w.From))}
+	}
+	currentIndex := reportsSeriesIndex(spans)
+	priorIndex := reportsSeriesIndex(priorSpans)
+	out.Completion.Shipped, out.Previous.Shipped = 0, 0
+	for i := range out.Series {
+		out.Series[i].Shipped, out.Series[i].PriorShipped = 0, 0
+	}
 	for _, window := range []struct {
 		from, to time.Time
 		current  bool
@@ -199,7 +210,21 @@ func ApplyPostgresReportLandings(out *HostedReportsReport, facts []reportstore.L
 		first, total := 0, 0
 		complete := true
 		for _, fact := range facts {
-			if fact.At.Before(window.from) || !fact.At.Before(window.to) || seen[fact.WorkItemID] {
+			if fact.At.Before(window.from) || !fact.At.Before(window.to) {
+				continue
+			}
+			if window.current {
+				out.Completion.Shipped++
+				if i := currentIndex(fact.At); i >= 0 && i < len(out.Series) {
+					out.Series[i].Shipped++
+				}
+			} else if compare {
+				out.Previous.Shipped++
+				if i := priorIndex(fact.At); i >= 0 && i < len(out.Series) {
+					out.Series[i].PriorShipped++
+				}
+			}
+			if seen[fact.WorkItemID] {
 				continue
 			}
 			seen[fact.WorkItemID] = true

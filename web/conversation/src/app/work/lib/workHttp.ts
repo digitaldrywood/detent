@@ -175,6 +175,7 @@ export interface ListWorkItemsInput {
 const BoardCountSchema = Schema.Struct({
   kind: Schema.optional(Schema.String), state: Schema.String, total: Schema.Number, running: Schema.Number,
   shipped_1h: Schema.Number, shipped_24h: Schema.Number, shipped_7d: Schema.Number,
+  done_1h: Schema.optional(Schema.Number), done_24h: Schema.optional(Schema.Number), done_7d: Schema.optional(Schema.Number),
   cancelled_1h: Schema.Number, cancelled_24h: Schema.Number, cancelled_7d: Schema.Number,
   projected_at: Schema.String, sequence: Schema.Number,
 });

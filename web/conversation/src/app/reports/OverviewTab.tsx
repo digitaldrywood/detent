@@ -1,6 +1,7 @@
 import React from "react";
 
 import { Chart, ChartLegend, ChartPanel, ProportionBar } from "../../components/ui/chart.tsx";
+import { Toggle, ToggleGroup } from "../../components/ui/toggle-group.tsx";
 import { useMediaQuery } from "../../hooks/useMediaQuery.ts";
 import { MetricTile, MetricTileGroup } from "../../components/ui/metric-tile.tsx";
 import type { ReportsReport } from "../../contracts/reports.ts";
@@ -54,6 +55,7 @@ export function ageTone(item: { hours: number; lane_p90_hours?: number | undefin
 
 export function OverviewTab({ report, search }: { readonly report: ReportsReport; readonly search: ReportsSearch }): React.ReactElement {
   const phone = useMediaQuery("max-sm");
+  const [shippedView, setShippedView] = React.useState<"shipped" | "done">("shipped");
   const compare = search.compare;
   const prior = rangeOption(search.range).prior;
   const outcomesMissing = report.unavailable.includes("attempt_outcomes_unavailable");
@@ -61,6 +63,9 @@ export function OverviewTab({ report, search }: { readonly report: ReportsReport
   const residenceMissing = report.unavailable.includes("lane_residence_and_unclaimed_waits_unavailable");
   const completionMissing = report.unavailable.includes("completion_complete_population");
   const completion = report.completion;
+  const shipped = completion.shipped ?? completion.done;
+  const previousShipped = report.previous.shipped ?? report.previous.done;
+  const hasSeparateDone = completion.shipped !== undefined;
   const previous = report.previous.partial ? undefined : report.previous;
   const firstTry = report.unavailable.includes("landed_first_try") ? null : report.first_try_percent;
   const perShipped = usageMissing ? null : costPerShipped(completion.cost_usd, completion.done);
@@ -70,7 +75,7 @@ export function OverviewTab({ report, search }: { readonly report: ReportsReport
   const stuck = open.items.filter((item) => item.hours > 24);
   const buckets = reportBuckets(report);
   const categories = bucketCategories(buckets);
-  const hasPrior = buckets.some((bucket) => bucket.prior_done !== undefined);
+  const hasPrior = buckets.some((bucket) => (shippedView === "shipped" ? (bucket.prior_shipped ?? bucket.prior_done) : bucket.prior_done) !== undefined);
   const shippedSpend = report.spend.filter((item) => item.shipped === true).slice(0, 5);
   const shippedKnown = report.spend.some((item) => item.shipped !== undefined);
   const lanes = completion.lanes.filter((lane) => lane.group !== "excluded" && lane.lane !== "Backlog" && lane.lane !== "Triage");
@@ -95,9 +100,9 @@ export function OverviewTab({ report, search }: { readonly report: ReportsReport
       <MetricTileGroup aria-label="Headline metrics" className="lg:grid-cols-5">
         <MetricTile
           label="Shipped"
-          value={completionMissing ? null : formatCount(completion.done)}
-          delta={compare ? (completionMissing ? null : countDelta(completion.done, recorded ? report.previous.done : undefined, true, ` vs ${prior}`)) : undefined}
-          detail={`plus ${formatCount(completion.cancelled)} cancelled`}
+          value={completionMissing ? null : formatCount(shipped)}
+          delta={compare ? (completionMissing ? null : countDelta(shipped, recorded ? previousShipped : undefined, true, ` vs ${prior}`)) : undefined}
+          detail={hasSeparateDone ? `${formatCount(completion.done)} total Done · ${formatCount(completion.cancelled)} cancelled` : `plus ${formatCount(completion.cancelled)} cancelled`}
         />
         <MetricTile
           label="Cycle time p50"
@@ -109,7 +114,7 @@ export function OverviewTab({ report, search }: { readonly report: ReportsReport
           label="Landed first try"
           value={firstTry === null ? null : percentText(firstTry)}
           delta={compare ? pointsDelta(firstTry, report.previous_first_try_percent) : undefined}
-          detail={`of ${formatCount(completion.done)} shipped`}
+          detail={`of ${formatCount(shipped)} shipped`}
         />
         <MetricTile
           label="Cost per shipped issue"
@@ -127,27 +132,49 @@ export function OverviewTab({ report, search }: { readonly report: ReportsReport
       </MetricTileGroup>
 
       <ChartPanel
-        title="Shipped per day"
+        title={shippedView === "shipped" ? "Shipped per day" : "Total Done per day"}
         actions={
-          <ChartLegend
-            items={[
-              { label: "Shipped", color: "var(--success)" },
-              ...(phone ? [] : [{ label: "Failed attempts", color: "var(--warning)" }]),
-              ...(compare && hasPrior && !phone ? [{ label: rangeOption(search.range).prior.replace(/^p/, "P"), color: "var(--muted-foreground)", dashed: true }] : []),
-            ]}
-          />
+          <div className="flex flex-wrap items-center gap-3">
+            {hasSeparateDone ? (
+              <ToggleGroup
+                aria-label="Completion metric"
+                size="compact"
+                value={[shippedView]}
+                onValueChange={(value) => {
+                  const next = value[0];
+                  if (next === "shipped" || next === "done") setShippedView(next);
+                }}
+              >
+                <Toggle value="shipped">Detent landed</Toggle>
+                <Toggle value="done">Total Done</Toggle>
+              </ToggleGroup>
+            ) : null}
+            <ChartLegend
+              items={[
+                { label: shippedView === "shipped" ? "Shipped" : "Total Done", color: "var(--success)" },
+                ...(phone ? [] : [{ label: "Failed attempts", color: "var(--warning)" }]),
+                ...(compare && hasPrior && !phone ? [{ label: rangeOption(search.range).prior.replace(/^p/, "P"), color: "var(--muted-foreground)", dashed: true }] : []),
+              ]}
+            />
+          </div>
         }
         footnote={`Hover a day for counts. Bucket: day for 7d+, hour for 24h.${completionMissing ? " Shipped counts are not recorded." : ""}`}
       >
         <Chart
-          ariaLabel="Shipped issues and failed attempts per bucket"
+          ariaLabel={shippedView === "shipped" ? "Shipped issues and failed attempts per bucket" : "Total Done issues and failed attempts per bucket"}
           categories={categories}
           height={260}
           series={[
-            { id: "shipped", label: "Shipped", color: "var(--success)", kind: "bar", values: buckets.map((bucket) => (completionMissing ? null : bucket.done)) },
+            {
+              id: "shipped",
+              label: shippedView === "shipped" ? "Shipped" : "Total Done",
+              color: "var(--success)",
+              kind: "bar",
+              values: buckets.map((bucket) => (completionMissing ? null : (shippedView === "shipped" ? (bucket.shipped ?? bucket.done) : bucket.done))),
+            },
             ...(phone ? [] : [{ id: "failed", label: "Failed attempts", color: "var(--warning)", kind: "bar" as const, values: buckets.map((bucket) => outcomesMissing ? null : bucket.failed) }]),
             ...(compare && hasPrior && !phone
-              ? [{ id: "prior", label: "Prior period", color: "var(--muted-foreground)", kind: "line" as const, dashed: true, values: buckets.map((bucket) => bucket.prior_done ?? null) }]
+              ? [{ id: "prior", label: "Prior period", color: "var(--muted-foreground)", kind: "line" as const, dashed: true, values: buckets.map((bucket) => (shippedView === "shipped" ? (bucket.prior_shipped ?? bucket.prior_done ?? null) : (bucket.prior_done ?? null))) }]
               : []),
           ]}
         />

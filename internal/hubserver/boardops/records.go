@@ -390,10 +390,13 @@ func (s *Service) readBoardRecordSnapshot(ctx context.Context, scope hubscope.Na
 			}
 			if summary.Kind == "total" && !filterCompletionStates || summary.Kind == "lane" && filterCompletionStates && slices.Contains(selection.States, summary.State) {
 				windows[0].Shipped += int(summary.Shipped1h)
+				windows[0].Done += int(summary.Done1h)
 				windows[0].Cancelled += int(summary.Cancelled1h)
 				windows[1].Shipped += int(summary.Shipped24h)
+				windows[1].Done += int(summary.Done24h)
 				windows[1].Cancelled += int(summary.Cancelled24h)
 				windows[2].Shipped += int(summary.Shipped7d)
+				windows[2].Done += int(summary.Done7d)
 				windows[2].Cancelled += int(summary.Cancelled7d)
 			}
 			if summary.Kind == "total" {

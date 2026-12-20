@@ -16,6 +16,7 @@ const REPORTS_RANGE: Readonly<Record<CompletedWindow, ReportsRange>> = { "1h": "
 
 export function CompletedCounter({
   count,
+  done = null,
   cancelled = null,
   windows = null,
   completedWindow = DEFAULT_COMPLETED_WINDOW,
@@ -23,6 +24,7 @@ export function CompletedCounter({
   loading,
 }: {
   count: number | null;
+  done?: number | null;
   cancelled?: number | null;
   windows?: Readonly<Record<string, ShippedCount>> | null;
   completedWindow?: CompletedWindow;
@@ -31,6 +33,10 @@ export function CompletedCounter({
 }): React.ReactElement {
   const label = COMPLETED_WINDOW_LABELS[completedWindow];
   const reportsSearch: ReportsLinkSearch = { range: REPORTS_RANGE[completedWindow] };
+  const doneCount = windows?.[completedWindow]?.done ?? done;
+  const title = doneCount === null
+    ? `Verified Detent landings in the last ${label} in the current filter scope. Choose the shipped window.`
+    : `Verified Detent landings in the last ${label} (${doneCount} total Done) in the current filter scope. Choose the shipped window.`;
   return (
     <div
       aria-busy={loading}
@@ -40,7 +46,7 @@ export function CompletedCounter({
         <MenuTrigger
           render={<InlineButton tone="muted" className="min-h-6 whitespace-nowrap" />}
           data-testid="stat-completed"
-          title={`Issues closed as Done in the last ${label} in the current filter scope. Choose the shipped window.`}
+          title={title}
         >
           <span>
             <b className="font-semibold text-foreground tabular-nums">{count ?? "—"}</b>{" "}
@@ -66,6 +72,9 @@ export function CompletedCounter({
           </MenuGroup>
           <MenuSeparator />
           <MenuGroup>
+            {doneCount === null ? null : (
+              <MenuGroupLabel data-testid="shipped-done">Total Done in {label}: {doneCount}</MenuGroupLabel>
+            )}
             {cancelled === null ? null : (
               <MenuGroupLabel data-testid="shipped-cancelled">Plus {cancelled} cancelled in {label}</MenuGroupLabel>
             )}

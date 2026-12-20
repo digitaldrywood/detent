@@ -164,7 +164,7 @@ type BoardViewRow struct {
 	ID      *string
 	Card    BoardViewCard
 	Text    [8]*string
-	Int     [8]*int64
+	Int     [11]*int64
 	Bool    [8]*bool
 	Time    [2]*time.Time
 }
