@@ -98,7 +98,7 @@ func verifiedProcessTargets(ctx context.Context, path string, scan Scanner, iden
 			return false, nil
 		}
 		env, err := environment(pid)
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
 			return false, nil
 		}
 		if err != nil {

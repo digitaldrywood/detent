@@ -853,3 +853,50 @@ func TestReapProcessesExpiredParentContextCompletesBoundedCleanup(t *testing.T) 
 		})
 	}
 }
+
+func TestReapVerifiedProcessesSkipsUnreadableEnvironmentPermissionErrors(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "workspace")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		envErr  error
+		wantErr error
+	}{
+		{name: "permission denied", envErr: os.ErrPermission},
+		{name: "eacces", envErr: syscall.EACCES},
+		{name: "eperm", envErr: syscall.EPERM},
+		{name: "not exist", envErr: os.ErrNotExist},
+		{name: "esrch", envErr: syscall.ESRCH},
+		{name: "io error still fails", envErr: syscall.EIO, wantErr: syscall.EIO},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.WithValue(t.Context(), hookOwnerKey{}, "hook-owner-1")
+			scan := func(context.Context, string) ([]int, error) {
+				return []int{42424}, nil
+			}
+			identity := func(int) (string, error) {
+				return "start-1", nil
+			}
+			environment := func(int) ([]string, error) {
+				return nil, tc.envErr
+			}
+			var signaled bool
+			signal := func(int, syscall.Signal) error {
+				signaled = true
+				return nil
+			}
+			reaped, err := reapVerifiedProcesses(ctx, root, time.Second, scan, identity, environment, signal)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("error = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || reaped != 0 || signaled {
+				t.Fatalf("reaped=%d signaled=%v err=%v, want 0 false nil", reaped, signaled, err)
+			}
+		})
+	}
+}

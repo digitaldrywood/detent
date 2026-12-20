@@ -665,6 +665,32 @@ func (p *Project) applyHubPolicy(ctx context.Context, desired runnerauth.Project
 	}
 	p.mu.Lock()
 	p.hubPolicyID = desired.EffectivePolicy.ID
+	refreshObserved := p.observedPolicy != nil && p.observedPolicy.ID != desired.EffectivePolicy.ID
 	p.mu.Unlock()
+	if refreshObserved {
+		p.refreshObservedPolicy(ctx)
+	}
 	return ""
+}
+
+func (p *Project) refreshObservedPolicy(ctx context.Context) {
+	p.mu.Lock()
+	projectConfig := p.cfg
+	scheduling := p.policyScheduling
+	p.mu.Unlock()
+	loaded, err := loadWorkflowForScheduling(ctx, projectConfig, scheduling)
+	if err != nil {
+		return
+	}
+	loaded.Config = WithMappedNativeTracker(loaded.Config, scheduling, normalizeProjectID(ID(projectConfig.ID)))
+	if loaded.Config.Tracker.Kind != workflowconfig.TrackerHubNative {
+		return
+	}
+	descriptor, _, err := resolveProjectPolicy(ctx, projectConfig, &loaded, scheduling)
+	if err != nil || descriptor.ID == "" {
+		return
+	}
+	p.mu.Lock()
+	p.observedPolicy, p.observedSource = &descriptor, policySourceKind(projectConfig, loaded)
+	p.mu.Unlock()
 }
