@@ -24,28 +24,33 @@ import (
 func TestNativePostImplementReservedStartAndReworkTransfer(t *testing.T) {
 	t.Parallel()
 
-	now := time.Now().UTC()
 	auditReq := providercapacity.Requirement{Role: runner.RoleSecurityAudit, Backend: "codex", Model: "codex-audit"}
 	codeReq := providercapacity.Requirement{Role: runner.RoleCode, Backend: "antigravity", Model: "agy-code"}
-	codexReport := providercapacity.Report{
-		Provider:           "openai",
-		Backend:            "codex",
-		AccountAlias:       "acct-codex",
-		SharedAccountAlias: "team-codex",
-		Models:             []string{"codex-audit"},
-		MaxConcurrent:      2,
-		Availability:       "available",
-		ObservedAt:         now,
-	}
-	agyAvailable := providercapacity.Report{
-		Provider:           "google",
-		Backend:            "antigravity",
-		AccountAlias:       "acct-agy",
-		SharedAccountAlias: "team-agy",
-		Models:             []string{"agy-code"},
-		MaxConcurrent:      2,
-		Availability:       "available",
-		ObservedAt:         now,
+	newReports := func(agyReady bool) []providercapacity.Report {
+		observedAt := time.Now().UTC()
+		reports := []providercapacity.Report{{
+			Provider:           "openai",
+			Backend:            "codex",
+			AccountAlias:       "acct-codex",
+			SharedAccountAlias: "team-codex",
+			Models:             []string{"codex-audit"},
+			MaxConcurrent:      2,
+			Availability:       "available",
+			ObservedAt:         observedAt,
+		}}
+		if agyReady {
+			reports = append(reports, providercapacity.Report{
+				Provider:           "google",
+				Backend:            "antigravity",
+				AccountAlias:       "acct-agy",
+				SharedAccountAlias: "team-agy",
+				Models:             []string{"agy-code"},
+				MaxConcurrent:      2,
+				Availability:       "available",
+				ObservedAt:         observedAt,
+			})
+		}
+		return reports
 	}
 
 	for _, tc := range []struct {
@@ -105,7 +110,7 @@ func TestNativePostImplementReservedStartAndReworkTransfer(t *testing.T) {
 					LocalLimit:   2,
 					ClientLimit:  2,
 					RuntimeLimit: 2,
-					ObservedAt:   now,
+					ObservedAt:   time.Now().UTC(),
 				})
 			})
 			file.Identity = identity
@@ -129,10 +134,7 @@ func TestNativePostImplementReservedStartAndReworkTransfer(t *testing.T) {
 				HeartbeatInterval: time.Second,
 				LeaseTTL:          90 * time.Second,
 				ProviderReports: func(context.Context) ([]providercapacity.Report, error) {
-					if agyReady.Load() {
-						return []providercapacity.Report{codexReport, agyAvailable}, nil
-					}
-					return []providercapacity.Report{codexReport}, nil
+					return newReports(agyReady.Load()), nil
 				},
 			})
 			if err != nil {
@@ -152,13 +154,14 @@ func TestNativePostImplementReservedStartAndReworkTransfer(t *testing.T) {
 			if err != nil || len(candidates) != 1 || candidates[0].ID != issue.ID {
 				t.Fatalf("FetchCandidateIssues = (%v, %v), want [%s]", candidates, err, issue.ID)
 			}
-			if _, err := h.scheduler.AdoptClaim(t.Context(), candidates[0], now); err != nil {
+			if _, err := h.scheduler.AdoptClaim(t.Context(), candidates[0], time.Now().UTC()); err != nil {
 				t.Fatalf("AdoptClaim = %v", err)
 			}
 			execution := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
 
 			if tc.bootstrap {
-				ok, err := execution.RegisterAttemptWorker(t.Context(), tracker.NativeAttemptWorker{PID: 4242, PGID: 4242, StartedAt: now, StartKey: "wk-1"}, tracker.NativeRuntimeObservation{Phase: "implementation", HeartbeatAt: now})
+				observedAt := time.Now().UTC()
+				ok, err := execution.RegisterAttemptWorker(t.Context(), tracker.NativeAttemptWorker{PID: 4242, PGID: 4242, StartedAt: observedAt, StartKey: "wk-1"}, tracker.NativeRuntimeObservation{Phase: "implementation", HeartbeatAt: observedAt})
 				if err != nil || !ok {
 					t.Fatalf("RegisterAttemptWorker = (%t, %v), want (true, nil)", ok, err)
 				}
