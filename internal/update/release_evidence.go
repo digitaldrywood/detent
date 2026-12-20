@@ -18,11 +18,15 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	provenance "github.com/digitaldrywood/detent/internal/releaseprovenance"
 )
 
-const releaseEvidenceHeaderLimit = 1024 * 1024
+const (
+	releaseEvidenceHeaderLimit         = 1024 * 1024
+	maxRetainedPreviousReleaseEvidence = 1
+)
 
 type releaseEvidence struct {
 	Schema      int    `json:"schema"`
@@ -68,6 +72,48 @@ func writeReleaseEvidence(lockPath string, evidence releaseEvidence, archive []b
 		return "", err
 	}
 	return key, nil
+}
+
+func pruneReleaseEvidence(lockPath string, keepKey string) {
+	dir := lockPath + ".releases"
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type retainedEvidence struct {
+		name    string
+		modTime time.Time
+	}
+	var candidates []retainedEvidence
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.EqualFold(name, keepKey) {
+			continue
+		}
+		if decoded, err := hex.DecodeString(name); err != nil || len(decoded) != sha256.Size {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		candidates = append(candidates, retainedEvidence{name: name, modTime: info.ModTime()})
+	}
+	if len(candidates) <= maxRetainedPreviousReleaseEvidence {
+		return
+	}
+	slices.SortFunc(candidates, func(a, b retainedEvidence) int {
+		if a.modTime.After(b.modTime) {
+			return -1
+		}
+		if a.modTime.Before(b.modTime) {
+			return 1
+		}
+		return strings.Compare(b.name, a.name)
+	})
+	for _, stale := range candidates[maxRetainedPreviousReleaseEvidence:] {
+		removeFile(filepath.Join(dir, stale.name))
+	}
 }
 
 func verifyReleaseEvidence(ctx context.Context, lockPath string, key string, opts DetectionOptions, commit string, digest string) bool {

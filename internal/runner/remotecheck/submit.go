@@ -2,27 +2,25 @@ package remotecheck
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 const (
-	defaultPollInitial       = 500 * time.Millisecond
-	defaultPollMax           = 5 * time.Second
-	defaultCancelTimeout     = 10 * time.Second
-	maxConsecutivePollErrors = 5
+	defaultPollInitial   = 500 * time.Millisecond
+	defaultPollMax       = 5 * time.Second
+	defaultCancelTimeout = 10 * time.Second
 )
 
 type SubmitOptions struct {
-	PollInitial      time.Duration
-	PollMax          time.Duration
-	ExecutionTimeout time.Duration
-	QueueTimeout     time.Duration
-	Now              func() time.Time
-	Sleep            func(context.Context, time.Duration) error
-	OnPoll           func(context.Context, tracker.RemoteCheckJob)
+	PollInitial time.Duration
+	PollMax     time.Duration
+	Sleep       func(context.Context, time.Duration) error
+	OnPoll      func(context.Context, tracker.RemoteCheckJob)
 }
 
 func SubmitAndWait(ctx context.Context, client Client, req tracker.RemoteCheckJobSubmitRequest, opts SubmitOptions) (tracker.RemoteCheckJob, error) {
@@ -42,35 +40,9 @@ func SubmitAndWait(ctx context.Context, client Client, req tracker.RemoteCheckJo
 	if pollMax <= 0 {
 		pollMax = defaultPollMax
 	}
-	nowFn := opts.Now
-	if nowFn == nil {
-		nowFn = time.Now
-	}
 	sleepFn := opts.Sleep
 	if sleepFn == nil {
 		sleepFn = sleepWithContext
-	}
-
-	queuedAt := nowFn()
-	var runStartedAt time.Time
-	activeAttempt := job.Attempt
-	if job.Status == tracker.RemoteCheckJobStatusRunning {
-		runStartedAt = queuedAt
-	}
-	activeDeadline := func() (time.Time, string, time.Duration, bool) {
-		if !runStartedAt.IsZero() {
-			if opts.ExecutionTimeout > 0 {
-				return runStartedAt.Add(opts.ExecutionTimeout), "execution", opts.ExecutionTimeout, true
-			}
-			return time.Time{}, "", 0, false
-		}
-		if opts.QueueTimeout > 0 {
-			return queuedAt.Add(opts.QueueTimeout), "queue wait", opts.QueueTimeout, true
-		}
-		return time.Time{}, "", 0, false
-	}
-	deadlineErr := func(phase string, limit time.Duration) error {
-		return fmt.Errorf("remote check %s exceeded %s: %w", phase, limit, context.DeadlineExceeded)
 	}
 
 	cancelRemote := func() {
@@ -81,17 +53,8 @@ func SubmitAndWait(ctx context.Context, client Client, req tracker.RemoteCheckJo
 		}
 	}
 
-	consecutiveErrors := 0
 	for {
 		jittered := pollDelay + cryptoJitter(pollDelay/4+1)
-		if deadline, phase, limit, ok := activeDeadline(); ok {
-			remaining := deadline.Sub(nowFn())
-			if remaining <= 0 {
-				cancelRemote()
-				return tracker.RemoteCheckJob{}, deadlineErr(phase, limit)
-			}
-			jittered = min(jittered, remaining)
-		}
 		if err := sleepFn(ctx, jittered); err != nil {
 			cancelRemote()
 			if cause := context.Cause(ctx); cause != nil {
@@ -105,43 +68,32 @@ func SubmitAndWait(ctx context.Context, client Client, req tracker.RemoteCheckJo
 				cancelRemote()
 				return tracker.RemoteCheckJob{}, context.Cause(ctx)
 			}
-			if deadline, phase, limit, ok := activeDeadline(); ok && !nowFn().Before(deadline) {
-				cancelRemote()
-				return tracker.RemoteCheckJob{}, deadlineErr(phase, limit)
-			}
-			consecutiveErrors++
-			if consecutiveErrors >= maxConsecutivePollErrors {
-				cancelRemote()
+			if isDefinitePollRejection(err) {
 				return tracker.RemoteCheckJob{}, fmt.Errorf("poll remote check job %s: %w", job.JobID, err)
 			}
 			pollDelay = min(pollDelay*2, pollMax)
 			continue
 		}
-		consecutiveErrors = 0
 		if isTerminalStatus(current.Status) {
 			return current, nil
-		}
-		switch current.Status {
-		case tracker.RemoteCheckJobStatusQueued:
-			if !runStartedAt.IsZero() || current.Attempt > activeAttempt {
-				runStartedAt = time.Time{}
-				queuedAt = nowFn()
-				activeAttempt = current.Attempt
-			}
-		case tracker.RemoteCheckJobStatusRunning:
-			if runStartedAt.IsZero() || current.Attempt > activeAttempt {
-				runStartedAt = nowFn()
-				activeAttempt = current.Attempt
-			}
-		}
-		if deadline, phase, limit, ok := activeDeadline(); ok && !nowFn().Before(deadline) {
-			cancelRemote()
-			return tracker.RemoteCheckJob{}, deadlineErr(phase, limit)
 		}
 		if opts.OnPoll != nil {
 			opts.OnPoll(ctx, current)
 		}
 		pollDelay = min(pollDelay*2, pollMax)
+	}
+}
+
+func isDefinitePollRejection(err error) bool {
+	var statusErr interface{ HTTPStatusCode() int }
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	switch statusErr.HTTPStatusCode() {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+		return true
+	default:
+		return false
 	}
 }
 

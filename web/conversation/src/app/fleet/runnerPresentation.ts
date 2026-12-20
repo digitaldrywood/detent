@@ -144,10 +144,35 @@ export function runnerReason(runner: FleetRunner): string | undefined {
 }
 
 const SAFE_SHELL_TOKEN = /^[A-Za-z0-9_./:@%+=,-]+$/;
+const RUNNER_LOGIN_MIN_VERSION = [0, 225, 0] as const;
 
-export function antigravitySwitchAccountCommand(home?: string): string {
+function shellQuoteArg(value: string): string {
+  return SAFE_SHELL_TOKEN.test(value) ? value : `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+export function runnerSupportsLoginCommand(version?: string): boolean {
+  const trimmed = version?.trim() ?? "";
+  if (trimmed === "") return true;
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(trimmed);
+  if (!match) return true;
+  const parts = [Number(match[1]), Number(match[2]), Number(match[3])] as const;
+  for (let i = 0; i < 3; i++) {
+    if (parts[i]! !== RUNNER_LOGIN_MIN_VERSION[i]!) {
+      return parts[i]! > RUNNER_LOGIN_MIN_VERSION[i]!;
+    }
+  }
+  return true;
+}
+
+export function antigravitySwitchAccountCommand(
+  home?: string,
+  options?: { readonly backendId?: string; readonly version?: string },
+): string {
   const trimmed = home?.trim() ?? "";
   if (trimmed === "") return "";
-  const formatted = SAFE_SHELL_TOKEN.test(trimmed) ? trimmed : `'${trimmed.replace(/'/g, "'\\''")}'`;
-  return `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=${formatted} agy`;
+  if (!runnerSupportsLoginCommand(options?.version)) {
+    return `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=${shellQuoteArg(trimmed)} agy`;
+  }
+  const backendId = options?.backendId?.trim() || "antigravity";
+  return `detent hub runner login ${shellQuoteArg(backendId)} --switch`;
 }

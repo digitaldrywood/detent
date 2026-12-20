@@ -454,6 +454,9 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (retResult Ru
 	if req.activeWorkspacePath == nil {
 		req.activeWorkspacePath = &atomic.Pointer[string]{}
 	}
+	if req.activeScratchDir == nil {
+		req.activeScratchDir = &atomic.Pointer[string]{}
+	}
 	if tools, handler := r.inSessionReviewTools(&req); len(tools) != 0 {
 		previous := req.AgentToolHandler
 		req.AgentTools = append(append([]AgentTool(nil), req.AgentTools...), tools...)
@@ -1875,7 +1878,8 @@ func (r *Runner) nativeWorkTimeout(cfg config.Config, backend config.AgentBacken
 func (r *Runner) sourceFinalizationTimeout(cfg config.Config, backend config.AgentBackend) time.Duration {
 	timeout := r.nativeWorkTimeout(cfg, backend, 0)
 	if r.remoteCheckClient != nil && gate.Effective(cfg.Gate).Run != "" {
-		timeout = max(timeout, runRemoteCheckDefaultAttempts*(runRemoteCheckQueueTimeout+runRemoteCheckExecutionTimeout)+r.afterRunTimeout)
+		remoteFloor := max(durationFromMillis(cfg.Agent.MaxSessionDurationMS), durationFromMillis(config.DefaultMaxSessionDurationMS))
+		timeout = max(timeout, remoteFloor)
 	}
 	return timeout
 }
@@ -2281,8 +2285,10 @@ func (r *Runner) evaluateNativeValidator(ctx context.Context, req RunRequest) (a
 	}
 	selection, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleValidator)
 	validatorCtx, cancel := ctx, func() {}
-	if timeout := r.nativeWorkTimeout(workflow.Config, backend, durationFromMillis(cfg.TurnTimeoutMS)); timeout > 0 {
-		validatorCtx, cancel = r.finalizationContext(ctx, timeout, NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		if timeout := r.nativeWorkTimeout(workflow.Config, backend, durationFromMillis(cfg.TurnTimeoutMS)); timeout > 0 {
+			validatorCtx, cancel = r.finalizationContext(ctx, timeout, NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
+		}
 	}
 	defer cancel()
 	if err := r.observeRuntimePhase(validatorCtx, req.Execution, req.WorkAttemptID, req.Generation, "validation", r.now()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
@@ -2609,8 +2615,10 @@ func (r *Runner) evaluateNativeReview(ctx context.Context, req RunRequest) (appr
 	}
 	selection, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleReview)
 	cancel := func() {}
-	if timeout := r.nativeWorkTimeout(workflow.Config, backend, 0); timeout > 0 {
-		ctx, cancel = r.finalizationContext(ctx, timeout, NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		if timeout := r.nativeWorkTimeout(workflow.Config, backend, 0); timeout > 0 {
+			ctx, cancel = r.finalizationContext(ctx, timeout, NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
+		}
 	}
 	defer cancel()
 	if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "review", r.now()); errors.Is(err, ErrExecutionAuthorityUnavailable) {

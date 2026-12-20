@@ -1,6 +1,9 @@
 package doctor
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
@@ -237,6 +240,142 @@ Prompt
 			}
 			if got.Source != tt.wantSource {
 				t.Fatalf("doctorWorkflowDefaultRouteModelConfig() source = %q, want %q", got.Source, tt.wantSource)
+			}
+		})
+	}
+}
+
+func TestObsoleteGateLimitFindingsAndWriteFix(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name          string
+		filename      string
+		initial       string
+		wantKeys      []string
+		wantPreserved []string
+		wantRemoved   []string
+	}{
+		{
+			name:     "split detent.yaml removes obsolete turn and attempt caps",
+			filename: "detent.yaml",
+			initial: `schema: 1
+tracker:
+  kind: hub_native
+agent:
+  max_turns: 20
+  max_session_duration_ms: 5400000
+gate:
+  validator:
+    enabled: true
+    min_score: 0.8
+    max_attempts: 3
+    turn_timeout_ms: 2700000
+  security_audit:
+    enabled: true
+    max_attempts: 3
+    turn_timeout_ms: 600000
+`,
+			wantKeys:      []string{"agent.max_turns", "gate.validator.max_attempts", "gate.security_audit.max_attempts", "gate.validator.min_score"},
+			wantPreserved: []string{"max_session_duration_ms: 5400000", "turn_timeout_ms: 2700000", "turn_timeout_ms: 600000"},
+			wantRemoved:   []string{"max_turns", "max_attempts", "min_score"},
+		},
+		{
+			name:     "split detent.yaml with document marker preserves 2-space indent, comments, blank lines, and custom max_turns",
+			filename: "detent.yaml",
+			initial: `---
+# Keep this comment
+schema: 1
+
+tracker:
+  kind: hub_native
+
+agent:
+  max_turns: 10
+  max_session_duration_ms: 5400000
+
+gate:
+  validator:
+    enabled: true
+    min_score: 0.8
+    max_attempts: 3
+    turn_timeout_ms: 2700000
+`,
+			wantKeys:      []string{"gate.validator.max_attempts", "gate.validator.min_score"},
+			wantPreserved: []string{"---\n# Keep this comment\nschema: 1\n\ntracker:\n  kind: hub_native\n\nagent:\n  max_turns: 10\n  max_session_duration_ms: 5400000\n\ngate:\n  validator:\n    enabled: true\n    turn_timeout_ms: 2700000\n"},
+			wantRemoved:   []string{"max_attempts", "min_score"},
+		},
+		{
+			name:     "flow-style mapping falls back to node delete without losing sibling keys",
+			filename: "detent.yaml",
+			initial: `schema: 1
+tracker:
+  kind: hub_native
+agent: {max_turns: 20, max_session_duration_ms: 5400000}
+`,
+			wantKeys:      []string{"agent.max_turns"},
+			wantPreserved: []string{"max_session_duration_ms: 5400000"},
+			wantRemoved:   []string{"max_turns"},
+		},
+		{
+			name:     "legacy WORKFLOW.md frontmatter removes agent.max_turns and preserves prompt",
+			filename: "WORKFLOW.md",
+			initial: `---
+tracker:
+  kind: hub_native
+agent:
+  max_turns: 20
+  max_session_duration_ms: 5400000
+---
+Keep this prompt body intact.
+`,
+			wantKeys:      []string{"agent.max_turns"},
+			wantPreserved: []string{"max_session_duration_ms: 5400000", "Keep this prompt body intact."},
+			wantRemoved:   []string{"max_turns"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			target := filepath.Join(dir, tc.filename)
+			if err := os.WriteFile(target, []byte(tc.initial), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			findings := ObsoleteGateLimitFindings("prj_example", target, []byte(tc.initial))
+			if len(findings) != 1 || findings[0].RuleID != WorkflowRuleObsoleteGateLimits {
+				t.Fatalf("findings = %+v, want 1 %s finding", findings, WorkflowRuleObsoleteGateLimits)
+			}
+			if len(findings[0].Patch) != len(tc.wantKeys) {
+				t.Fatalf("patches = %+v, want %d keys %v", findings[0].Patch, len(tc.wantKeys), tc.wantKeys)
+			}
+			report := WorkflowOptimizationReport{Findings: findings}
+			diff := WorkflowOptimizationDiff(report)
+			if diff == "" {
+				t.Fatal("WorkflowOptimizationDiff() returned empty diff")
+			}
+			written, err := WriteDoctorWorkflowOptimizationPatches(report)
+			if err != nil {
+				t.Fatalf("WriteWorkflowOptimizationPatches() error = %v", err)
+			}
+			if len(written) != 1 || written[0] != target {
+				t.Fatalf("written = %v, want [%s]", written, target)
+			}
+			updated, err := os.ReadFile(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := string(updated)
+			for _, keep := range tc.wantPreserved {
+				if !strings.Contains(text, keep) {
+					t.Fatalf("updated %s missing %q:\n%s", tc.filename, keep, text)
+				}
+			}
+			for _, gone := range tc.wantRemoved {
+				if strings.Contains(text, gone) {
+					t.Fatalf("updated %s still contains %q:\n%s", tc.filename, gone, text)
+				}
+			}
+			if again := ObsoleteGateLimitFindings("prj_example", target, updated); len(again) != 0 {
+				t.Fatalf("second pass findings = %+v, want none", again)
 			}
 		})
 	}

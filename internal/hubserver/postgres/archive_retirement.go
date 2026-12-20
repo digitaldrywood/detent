@@ -132,8 +132,8 @@ SELECT $1,key,$3::timestamptz FROM unnest($2::text[]) AS d(key) ON CONFLICT (org
 	return result, nil
 }
 
-func (s *session) QueueArchiveRetirementBacklog(ctx context.Context, now time.Time, limit int) (artifactstore.ArchiveRetirement, error) {
-	if s.readOnly || limit <= 0 || limit > artifactstore.MaxArchiveBacklogPage || now.IsZero() {
+func (s *session) QueueArchiveRetirementBacklog(ctx context.Context, now time.Time, limit, queue int) (artifactstore.ArchiveRetirement, error) {
+	if s.readOnly || limit <= 0 || limit > artifactstore.MaxArchiveBacklogPage || queue <= 0 || queue > limit || now.IsZero() {
 		return artifactstore.ArchiveRetirement{}, corestore.ErrInvalidPage
 	}
 	if _, err := s.db.Exec(ctx, `INSERT INTO storage_conversion_cursors (organization_id,family) VALUES ($1,'archive-retirement') ON CONFLICT DO NOTHING`, s.organization); err != nil {
@@ -151,22 +151,26 @@ func (s *session) QueueArchiveRetirementBacklog(ctx context.Context, now time.Ti
 	if finished == 1 {
 		return artifactstore.ArchiveRetirement{Complete: true}, nil
 	}
-	var examined int
+	var examined, scanned int
 	var last string
 	if err := s.db.QueryRow(ctx, `WITH page AS MATERIALIZED (
- SELECT id,object_key,customer_owned,collaboration_bytes FROM archive_objects WHERE organization_id=$1 AND id>$2 ORDER BY id LIMIT $3
+ SELECT a.id,a.object_key,(NOT a.customer_owned AND a.collaboration_bytes>0
+ AND NOT EXISTS (SELECT 1 FROM archive_object_owners o WHERE o.organization_id=$1 AND o.archive_id=a.id)
+ AND NOT EXISTS (SELECT 1 FROM collaboration_events e WHERE e.organization_id=$1 AND e.payload_object_key=a.object_key)) AS leaked
+ FROM archive_objects a WHERE a.organization_id=$1 AND a.id>$2 ORDER BY a.id LIMIT $3
+), counted AS MATERIALIZED (
+ SELECT id,object_key,leaked,sum(leaked::int) OVER (ORDER BY id) AS writes FROM page
+), kept AS MATERIALIZED (
+ SELECT id,object_key,leaked FROM counted WHERE writes<=$5
 ), queued AS (
  INSERT INTO archive_retirement_candidates (organization_id,object_key,recorded_at)
- SELECT DISTINCT $1,p.object_key,$4::timestamptz FROM page p
- WHERE NOT p.customer_owned AND p.collaboration_bytes>0
- AND NOT EXISTS (SELECT 1 FROM archive_object_owners o WHERE o.organization_id=$1 AND o.archive_id=p.id)
- AND NOT EXISTS (SELECT 1 FROM collaboration_events e WHERE e.organization_id=$1 AND e.payload_object_key=p.object_key)
+ SELECT DISTINCT $1,k.object_key,$4::timestamptz FROM kept k WHERE k.leaked
  ON CONFLICT DO NOTHING
 )
-SELECT count(*),COALESCE(max(id),'') FROM page`, s.organization, after, limit, now.UTC()).Scan(&examined, &last); err != nil {
+SELECT (SELECT count(*) FROM kept),COALESCE((SELECT max(id) FROM kept),''),(SELECT count(*) FROM page)`, s.organization, after, limit, now.UTC(), queue).Scan(&examined, &last, &scanned); err != nil {
 		return artifactstore.ArchiveRetirement{}, mapError(ctx, err)
 	}
-	result := artifactstore.ArchiveRetirement{Examined: examined, Complete: examined < limit}
+	result := artifactstore.ArchiveRetirement{Examined: examined, Complete: examined == scanned && scanned < limit}
 	next, done := last, int64(0)
 	if result.Complete {
 		next, done = "", 1

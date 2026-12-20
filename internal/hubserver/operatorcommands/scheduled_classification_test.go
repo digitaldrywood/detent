@@ -20,6 +20,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/progresscheck"
+	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -123,4 +124,59 @@ func (r *classificationDeadlineRepository) ReadScheduledDecision(ctx context.Con
 	case <-timer.C:
 		return r.decision, false, nil
 	}
+}
+
+type slowCITestBackend struct {
+	duration time.Duration
+	gotReq   runner.AgentTurnRequest
+}
+
+func (b *slowCITestBackend) RunTurn(ctx context.Context, req runner.AgentTurnRequest, onUpdate runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
+	b.gotReq = req
+	timer := time.NewTimer(b.duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return runner.AgentTurnResult{}, ctx.Err()
+	case <-timer.C:
+	}
+	if onUpdate != nil {
+		if err := onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: `{"outcome":"source","target":"TestX","reason":"failed"}`}); err != nil {
+			return runner.AgentTurnResult{}, err
+		}
+	}
+	return runner.AgentTurnResult{}, nil
+}
+
+func TestCITextBackendInheritsEnclosingBudget(t *testing.T) {
+	t.Run("proceeds beyond 20s and first turn under enclosing operation budget", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), scheduledClassificationTimeout)
+			defer cancel()
+			backend := &slowCITestBackend{duration: 35 * time.Second}
+			got, err := (CITextBackend{Backend: backend}).Generate(ctx, "classify", "failure")
+			if err != nil {
+				t.Fatalf("Generate() error = %v, want nil past 20s under 1m budget", err)
+			}
+			if !strings.Contains(got, `"outcome":"source"`) {
+				t.Fatalf("Generate() = %q, want classification JSON", got)
+			}
+			if backend.gotReq.MaxTurns != 0 || backend.gotReq.TurnTimeout != 0 || backend.gotReq.MaxDuration != 0 {
+				t.Fatalf("gotReq MaxTurns=%d TurnTimeout=%v MaxDuration=%v, want all 0",
+					backend.gotReq.MaxTurns, backend.gotReq.TurnTimeout, backend.gotReq.MaxDuration)
+			}
+		})
+	})
+
+	t.Run("outer cancellation stops Generate", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			timer := time.AfterFunc(5*time.Second, cancel)
+			defer timer.Stop()
+			backend := &slowCITestBackend{duration: 35 * time.Second}
+			if _, err := (CITextBackend{Backend: backend}).Generate(ctx, "classify", "failure"); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Generate() error = %v, want context.Canceled", err)
+			}
+		})
+	})
 }

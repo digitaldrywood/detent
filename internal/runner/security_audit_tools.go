@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -11,18 +12,13 @@ import (
 	"os/exec"
 	"path"
 	"strings"
-	"time"
 )
 
 const (
-	securityAuditMaxToolCalls   = 8
-	securityAuditMaxToolBytes   = 64 * 1024
 	securityAuditMaxFileLines   = 400
 	securityAuditMaxFileBytes   = 32 * 1024
-	securityAuditMaxReadBuffer  = 512 * 1024
 	securityAuditMaxSearchLines = 50
 	securityAuditMaxSearchBytes = 16 * 1024
-	securityAuditGitToolTimeout = 10 * time.Second
 )
 
 func securityAuditRepoTools(repoPath, headSHA string) ([]AgentTool, AgentToolHandler) {
@@ -64,10 +60,14 @@ func cleanAuditRepoPath(raw string) (string, error) {
 }
 
 func runSecurityAuditGit(ctx context.Context, repoPath string, maxBytes int, args ...string) ([]byte, int, bool, error) {
-	gitCtx, cancel := context.WithTimeout(ctx, securityAuditGitToolTimeout)
+	return runSecurityAuditGitWith(ctx, repoPath, maxBytes, exec.CommandContext, args...)
+}
+
+func runSecurityAuditGitWith(ctx context.Context, repoPath string, maxBytes int, commandContext func(context.Context, string, ...string) *exec.Cmd, args ...string) ([]byte, int, bool, error) {
+	gitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(gitCtx, "git")
-	cmd.Args = append([]string{"git", "--no-replace-objects", "-C", repoPath}, args...)
+	fullArgs := append([]string{"--no-replace-objects", "-C", repoPath}, args...)
+	cmd := commandContext(gitCtx, "git", fullArgs...)
 	cmd.Env = append(os.Environ(), "GIT_NO_REPLACE_OBJECTS=1")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -84,6 +84,9 @@ func runSecurityAuditGit(ctx context.Context, repoPath string, maxBytes int, arg
 		cancel()
 	}
 	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		return nil, -1, false, ctx.Err()
+	}
 	if readErr != nil && !truncated {
 		return nil, -1, false, fmt.Errorf("git %s read: %w", args[0], readErr)
 	}
@@ -113,17 +116,6 @@ func handleSecurityAuditReadRepoFile(ctx context.Context, repoPath, headSHA stri
 	if err != nil {
 		return AgentToolResult{Success: false, Content: err.Error()}
 	}
-	out, code, streamTruncated, err := runSecurityAuditGit(ctx, repoPath, securityAuditMaxReadBuffer, "cat-file", "blob", headSHA+":"+cleanPath)
-	if err != nil {
-		return AgentToolResult{Success: false, Content: err.Error()}
-	}
-	if code != 0 {
-		return AgentToolResult{Success: false, Content: fmt.Sprintf("file not found in commit %s: %s", headSHA, cleanPath)}
-	}
-	if bytes.IndexByte(out, 0) >= 0 {
-		return AgentToolResult{Success: false, Content: "binary file cannot be displayed: " + cleanPath}
-	}
-	lines := strings.Split(string(out), "\n")
 	start := max(1, args.StartLine)
 	end := args.EndLine
 	if end <= 0 || end < start {
@@ -132,28 +124,121 @@ func handleSecurityAuditReadRepoFile(ctx context.Context, repoPath, headSHA stri
 	if end-start+1 > securityAuditMaxFileLines {
 		end = start + securityAuditMaxFileLines - 1
 	}
-	if start > len(lines) {
-		if streamTruncated {
-			return AgentToolResult{Success: true, Content: fmt.Sprintf("%s exceeded the %d-byte read limit before line %d (total line count unknown)", cleanPath, securityAuditMaxReadBuffer, start)}
-		}
-		return AgentToolResult{Success: true, Content: fmt.Sprintf("%s has %d lines (requested start_line %d)", cleanPath, len(lines), start)}
+
+	gitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(gitCtx, "git")
+	cmd.Args = []string{"git", "--no-replace-objects", "-C", repoPath, "cat-file", "blob", headSHA + ":" + cleanPath}
+	cmd.Env = append(os.Environ(), "GIT_NO_REPLACE_OBJECTS=1")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return AgentToolResult{Success: false, Content: fmt.Sprintf("git cat-file stdout pipe: %v", err)}
 	}
-	if end > len(lines) {
-		end = len(lines)
+	cmd.Stderr = io.Discard
+	if err := cmd.Start(); err != nil {
+		return AgentToolResult{Success: false, Content: fmt.Sprintf("git cat-file start: %v", err)}
 	}
+
+	reader := bufio.NewReaderSize(stdout, 32*1024)
 	var b strings.Builder
-	truncated := streamTruncated
-	for i := start; i <= end; i++ {
-		line := fmt.Sprintf("%d: %s\n", i, lines[i-1])
-		if b.Len()+len(line) > securityAuditMaxFileBytes {
-			truncated = true
-			if b.Len() == 0 {
-				b.WriteString(line[:securityAuditMaxFileBytes])
-				b.WriteString("\n")
+	lineNum := 1
+	lineStarted := false
+	maxLineSeen := 0
+	binary := false
+	truncated := false
+	stoppedEarly := false
+	hasAnyBytes := false
+	var readErr error
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		isContinuation := errors.Is(err, bufio.ErrBufferFull)
+		if len(chunk) > 0 {
+			hasAnyBytes = true
+			maxLineSeen = lineNum
+			if bytes.IndexByte(chunk, 0) >= 0 {
+				binary = true
+				stoppedEarly = true
+				cancel()
+				break
 			}
-			break
+			if lineNum >= start && lineNum <= end {
+				if !lineStarted {
+					prefix := fmt.Sprintf("%d: ", lineNum)
+					if b.Len()+len(prefix) > securityAuditMaxFileBytes {
+						truncated = true
+						stoppedEarly = true
+						cancel()
+						break
+					}
+					b.WriteString(prefix)
+					lineStarted = true
+				}
+				segment := chunk
+				if !isContinuation {
+					segment = bytes.TrimSuffix(segment, []byte{'\n'})
+				}
+				if b.Len()+len(segment) > securityAuditMaxFileBytes {
+					remaining := securityAuditMaxFileBytes - b.Len()
+					if remaining > 0 {
+						b.Write(segment[:remaining])
+					}
+					b.WriteByte('\n')
+					truncated = true
+					stoppedEarly = true
+					cancel()
+					break
+				}
+				b.Write(segment)
+				if !isContinuation {
+					b.WriteByte('\n')
+				}
+			}
 		}
-		b.WriteString(line)
+		if isContinuation {
+			continue
+		}
+		if err == nil {
+			if lineNum == end {
+				stoppedEarly = true
+				cancel()
+				break
+			}
+			lineNum++
+			lineStarted = false
+			continue
+		}
+		if !errors.Is(err, io.EOF) {
+			readErr = err
+		}
+		break
+	}
+	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		return AgentToolResult{Success: false, Content: ctx.Err().Error()}
+	}
+	if binary {
+		return AgentToolResult{Success: false, Content: "binary file cannot be displayed: " + cleanPath}
+	}
+	if !stoppedEarly {
+		if readErr != nil {
+			return AgentToolResult{Success: false, Content: fmt.Sprintf("git cat-file read: %v", readErr)}
+		}
+		if waitErr != nil {
+			var exitErr *exec.ExitError
+			if errors.As(waitErr, &exitErr) && exitErr.ExitCode() != 0 {
+				return AgentToolResult{Success: false, Content: fmt.Sprintf("file not found in commit %s: %s", headSHA, cleanPath)}
+			}
+			return AgentToolResult{Success: false, Content: fmt.Sprintf("git cat-file: %v", waitErr)}
+		}
+	}
+	if !hasAnyBytes {
+		maxLineSeen = 1
+		if start == 1 {
+			b.WriteString("1: \n")
+		}
+	}
+	if start > maxLineSeen {
+		return AgentToolResult{Success: true, Content: fmt.Sprintf("%s has %d lines (requested start_line %d)", cleanPath, maxLineSeen, start)}
 	}
 	if truncated {
 		b.WriteString("... (truncated)\n")

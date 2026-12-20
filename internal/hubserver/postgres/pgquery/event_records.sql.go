@@ -26,7 +26,7 @@ WITH advanced_issue AS (
  RETURNING sequence
 )
 INSERT INTO collaboration_events (organization_id, project_id, work_item_id, id, sequence, project_sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent, history_hidden)
-VALUES ($1, $2, $3, $4, (SELECT event_sequence FROM advanced_issue), (SELECT sequence FROM advanced_project), $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38) RETURNING organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent
+VALUES ($1, $2, $3, $4, (SELECT event_sequence FROM advanced_issue), (SELECT sequence FROM advanced_project), $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38) RETURNING organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent, compacted_at
 `
 
 type CommandAppendRunEventParams struct {
@@ -153,6 +153,7 @@ func (q *Queries) CommandAppendRunEvent(ctx context.Context, arg CommandAppendRu
 		&i.ActorViaKey,
 		&i.ActorDisplayName,
 		&i.ActorAgent,
+		&i.CompactedAt,
 	)
 	return i, err
 }
@@ -222,7 +223,7 @@ func (q *Queries) RecordAdvanceProjectEventSequence(ctx context.Context, arg Rec
 }
 
 const recordAttemptEvents = `-- name: RecordAttemptEvents :many
-SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent FROM collaboration_events
+SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent, compacted_at FROM collaboration_events
 WHERE organization_id=$1 AND project_id=$2
  AND work_item_id=$3 AND attempt_id=$4 AND attempt_id<>''
  AND run_id<>'' AND sequence>$5
@@ -295,6 +296,7 @@ func (q *Queries) RecordAttemptEvents(ctx context.Context, arg RecordAttemptEven
 			&i.ActorViaKey,
 			&i.ActorDisplayName,
 			&i.ActorAgent,
+			&i.CompactedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -347,17 +349,17 @@ func (q *Queries) RecordChangePriorApproval(ctx context.Context, arg RecordChang
 
 const recordChangePublicationCheckpoints = `-- name: RecordChangePublicationCheckpoints :many
 WITH matching AS (
- SELECT e.organization_id, e.project_id, e.work_item_id, e.id, e.sequence, e.type, e.schema_version, e.actor_kind, e.actor_principal_id, e.event_revision, e.change_id, e.version_id, e.head_sha, e.run_id, e.attempt_id, e.from_state, e.to_state, e.recorded_at, e.payload_object_key, e.payload_sha256, e.payload_bytes, e.payload_content_bytes, e.payload_format_version, e.landing_waiting, e.landing_change_id, e.landing_version_id, e.landing_head_sha, e.project_sequence, e.push_known, e.push_change_id, e.push_version_id, e.push_head_sha, e.push_external_effect, e.push_effect_state, e.history_hidden, e.scheduler_outcome, e.actor_envelope_known, e.actor_via_key, e.actor_display_name, e.actor_agent FROM collaboration_events e WHERE e.organization_id=$1 AND e.project_id=$2
+ SELECT e.organization_id, e.project_id, e.work_item_id, e.id, e.sequence, e.type, e.schema_version, e.actor_kind, e.actor_principal_id, e.event_revision, e.change_id, e.version_id, e.head_sha, e.run_id, e.attempt_id, e.from_state, e.to_state, e.recorded_at, e.payload_object_key, e.payload_sha256, e.payload_bytes, e.payload_content_bytes, e.payload_format_version, e.landing_waiting, e.landing_change_id, e.landing_version_id, e.landing_head_sha, e.project_sequence, e.push_known, e.push_change_id, e.push_version_id, e.push_head_sha, e.push_external_effect, e.push_effect_state, e.history_hidden, e.scheduler_outcome, e.actor_envelope_known, e.actor_via_key, e.actor_display_name, e.actor_agent, e.compacted_at FROM collaboration_events e WHERE e.organization_id=$1 AND e.project_id=$2
  AND e.work_item_id=$3 AND e.type='run.checkpointed'
  AND e.push_change_id=$4 AND e.push_version_id=$5 AND e.push_head_sha=$6
  AND e.push_external_effect='git_push' AND e.push_effect_state='confirmed'
  ORDER BY e.sequence DESC LIMIT 1
 ), unprojected AS (
- SELECT e.organization_id, e.project_id, e.work_item_id, e.id, e.sequence, e.type, e.schema_version, e.actor_kind, e.actor_principal_id, e.event_revision, e.change_id, e.version_id, e.head_sha, e.run_id, e.attempt_id, e.from_state, e.to_state, e.recorded_at, e.payload_object_key, e.payload_sha256, e.payload_bytes, e.payload_content_bytes, e.payload_format_version, e.landing_waiting, e.landing_change_id, e.landing_version_id, e.landing_head_sha, e.project_sequence, e.push_known, e.push_change_id, e.push_version_id, e.push_head_sha, e.push_external_effect, e.push_effect_state, e.history_hidden, e.scheduler_outcome, e.actor_envelope_known, e.actor_via_key, e.actor_display_name, e.actor_agent FROM collaboration_events e WHERE e.organization_id=$1 AND e.project_id=$2
+ SELECT e.organization_id, e.project_id, e.work_item_id, e.id, e.sequence, e.type, e.schema_version, e.actor_kind, e.actor_principal_id, e.event_revision, e.change_id, e.version_id, e.head_sha, e.run_id, e.attempt_id, e.from_state, e.to_state, e.recorded_at, e.payload_object_key, e.payload_sha256, e.payload_bytes, e.payload_content_bytes, e.payload_format_version, e.landing_waiting, e.landing_change_id, e.landing_version_id, e.landing_head_sha, e.project_sequence, e.push_known, e.push_change_id, e.push_version_id, e.push_head_sha, e.push_external_effect, e.push_effect_state, e.history_hidden, e.scheduler_outcome, e.actor_envelope_known, e.actor_via_key, e.actor_display_name, e.actor_agent, e.compacted_at FROM collaboration_events e WHERE e.organization_id=$1 AND e.project_id=$2
  AND e.work_item_id=$3 AND e.type='run.checkpointed' AND NOT e.push_known
  AND e.sequence>COALESCE((SELECT sequence FROM matching),0) ORDER BY e.sequence DESC LIMIT 201
 )
-SELECT e.organization_id, e.project_id, e.work_item_id, e.id, e.sequence, e.type, e.schema_version, e.actor_kind, e.actor_principal_id, e.event_revision, e.change_id, e.version_id, e.head_sha, e.run_id, e.attempt_id, e.from_state, e.to_state, e.recorded_at, e.payload_object_key, e.payload_sha256, e.payload_bytes, e.payload_content_bytes, e.payload_format_version, e.landing_waiting, e.landing_change_id, e.landing_version_id, e.landing_head_sha, e.project_sequence, e.push_known, e.push_change_id, e.push_version_id, e.push_head_sha, e.push_external_effect, e.push_effect_state, e.history_hidden, e.scheduler_outcome, e.actor_envelope_known, e.actor_via_key, e.actor_display_name, e.actor_agent FROM collaboration_events e
+SELECT e.organization_id, e.project_id, e.work_item_id, e.id, e.sequence, e.type, e.schema_version, e.actor_kind, e.actor_principal_id, e.event_revision, e.change_id, e.version_id, e.head_sha, e.run_id, e.attempt_id, e.from_state, e.to_state, e.recorded_at, e.payload_object_key, e.payload_sha256, e.payload_bytes, e.payload_content_bytes, e.payload_format_version, e.landing_waiting, e.landing_change_id, e.landing_version_id, e.landing_head_sha, e.project_sequence, e.push_known, e.push_change_id, e.push_version_id, e.push_head_sha, e.push_external_effect, e.push_effect_state, e.history_hidden, e.scheduler_outcome, e.actor_envelope_known, e.actor_via_key, e.actor_display_name, e.actor_agent, e.compacted_at FROM collaboration_events e
 JOIN (SELECT sequence FROM matching UNION ALL SELECT sequence FROM unprojected) candidates ON candidates.sequence=e.sequence
 WHERE e.organization_id=$1 AND e.project_id=$2 AND e.work_item_id=$3
 ORDER BY e.sequence DESC
@@ -429,6 +431,7 @@ func (q *Queries) RecordChangePublicationCheckpoints(ctx context.Context, arg Re
 			&i.ActorViaKey,
 			&i.ActorDisplayName,
 			&i.ActorAgent,
+			&i.CompactedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -668,7 +671,7 @@ func (q *Queries) RecordClassifyScheduledIssue(ctx context.Context, arg RecordCl
 }
 
 const recordFirstGitHubImportEvent = `-- name: RecordFirstGitHubImportEvent :one
-SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent FROM collaboration_events
+SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent, compacted_at FROM collaboration_events
 WHERE organization_id=$1
   AND project_id=$2
   AND work_item_id=$3
@@ -727,6 +730,7 @@ func (q *Queries) RecordFirstGitHubImportEvent(ctx context.Context, arg RecordFi
 		&i.ActorViaKey,
 		&i.ActorDisplayName,
 		&i.ActorAgent,
+		&i.CompactedAt,
 	)
 	return i, err
 }
@@ -844,7 +848,7 @@ func (q *Queries) RecordGetCollaborationVersions(ctx context.Context, arg Record
 }
 
 const recordGetEvent = `-- name: RecordGetEvent :one
-SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent FROM collaboration_events WHERE organization_id=$1 AND id=$2
+SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent, compacted_at FROM collaboration_events WHERE organization_id=$1 AND id=$2
 `
 
 type RecordGetEventParams struct {
@@ -896,12 +900,13 @@ func (q *Queries) RecordGetEvent(ctx context.Context, arg RecordGetEventParams) 
 		&i.ActorViaKey,
 		&i.ActorDisplayName,
 		&i.ActorAgent,
+		&i.CompactedAt,
 	)
 	return i, err
 }
 
 const recordGetEvents = `-- name: RecordGetEvents :many
-SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent FROM collaboration_events WHERE organization_id=$1 AND id=ANY($2::text[]) ORDER BY id LIMIT $3
+SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent, compacted_at FROM collaboration_events WHERE organization_id=$1 AND id=ANY($2::text[]) ORDER BY id LIMIT $3
 `
 
 type RecordGetEventsParams struct {
@@ -960,6 +965,7 @@ func (q *Queries) RecordGetEvents(ctx context.Context, arg RecordGetEventsParams
 			&i.ActorViaKey,
 			&i.ActorDisplayName,
 			&i.ActorAgent,
+			&i.CompactedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1688,7 +1694,7 @@ func (q *Queries) RecordInsertCollaborationVersion(ctx context.Context, arg Reco
 
 const recordInsertEvent = `-- name: RecordInsertEvent :one
 INSERT INTO collaboration_events (organization_id, project_id, work_item_id, id, sequence, project_sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent, history_hidden)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40) RETURNING organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40) RETURNING organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent, compacted_at
 `
 
 type RecordInsertEventParams struct {
@@ -1819,6 +1825,7 @@ func (q *Queries) RecordInsertEvent(ctx context.Context, arg RecordInsertEventPa
 		&i.ActorViaKey,
 		&i.ActorDisplayName,
 		&i.ActorAgent,
+		&i.CompactedAt,
 	)
 	return i, err
 }
@@ -2353,10 +2360,10 @@ func (q *Queries) RecordLatestChangesByWorkItems(ctx context.Context, arg Record
 }
 
 const recordLatestCheckpointEvents = `-- name: RecordLatestCheckpointEvents :many
-SELECT latest.organization_id, latest.project_id, latest.work_item_id, latest.id, latest.sequence, latest.type, latest.schema_version, latest.actor_kind, latest.actor_principal_id, latest.event_revision, latest.change_id, latest.version_id, latest.head_sha, latest.run_id, latest.attempt_id, latest.from_state, latest.to_state, latest.recorded_at, latest.payload_object_key, latest.payload_sha256, latest.payload_bytes, latest.payload_content_bytes, latest.payload_format_version, latest.landing_waiting, latest.landing_change_id, latest.landing_version_id, latest.landing_head_sha, latest.project_sequence, latest.push_known, latest.push_change_id, latest.push_version_id, latest.push_head_sha, latest.push_external_effect, latest.push_effect_state, latest.history_hidden, latest.scheduler_outcome, latest.actor_envelope_known, latest.actor_via_key, latest.actor_display_name, latest.actor_agent
+SELECT latest.organization_id, latest.project_id, latest.work_item_id, latest.id, latest.sequence, latest.type, latest.schema_version, latest.actor_kind, latest.actor_principal_id, latest.event_revision, latest.change_id, latest.version_id, latest.head_sha, latest.run_id, latest.attempt_id, latest.from_state, latest.to_state, latest.recorded_at, latest.payload_object_key, latest.payload_sha256, latest.payload_bytes, latest.payload_content_bytes, latest.payload_format_version, latest.landing_waiting, latest.landing_change_id, latest.landing_version_id, latest.landing_head_sha, latest.project_sequence, latest.push_known, latest.push_change_id, latest.push_version_id, latest.push_head_sha, latest.push_external_effect, latest.push_effect_state, latest.history_hidden, latest.scheduler_outcome, latest.actor_envelope_known, latest.actor_via_key, latest.actor_display_name, latest.actor_agent, latest.compacted_at
 FROM unnest($1::text[]) AS requested(attempt_id)
 CROSS JOIN LATERAL (
-  SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent FROM collaboration_events
+  SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent, compacted_at FROM collaboration_events
   WHERE organization_id=$2 AND project_id=$3
     AND work_item_id=$4 AND attempt_id=requested.attempt_id
     AND type='run.checkpointed'
@@ -2426,6 +2433,7 @@ func (q *Queries) RecordLatestCheckpointEvents(ctx context.Context, arg RecordLa
 			&i.ActorViaKey,
 			&i.ActorDisplayName,
 			&i.ActorAgent,
+			&i.CompactedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -2438,7 +2446,7 @@ func (q *Queries) RecordLatestCheckpointEvents(ctx context.Context, arg RecordLa
 }
 
 const recordLatestClaimedSchedulerDecision = `-- name: RecordLatestClaimedSchedulerDecision :one
-SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent FROM collaboration_events WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND type='scheduler.decision' AND scheduler_outcome='claimed' ORDER BY sequence DESC LIMIT 1
+SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent, compacted_at FROM collaboration_events WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND type='scheduler.decision' AND scheduler_outcome='claimed' ORDER BY sequence DESC LIMIT 1
 `
 
 type RecordLatestClaimedSchedulerDecisionParams struct {
@@ -2491,12 +2499,13 @@ func (q *Queries) RecordLatestClaimedSchedulerDecision(ctx context.Context, arg 
 		&i.ActorViaKey,
 		&i.ActorDisplayName,
 		&i.ActorAgent,
+		&i.CompactedAt,
 	)
 	return i, err
 }
 
 const recordLatestRunEvent = `-- name: RecordLatestRunEvent :one
-SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent FROM collaboration_events
+SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent, compacted_at FROM collaboration_events
 WHERE organization_id=$1 AND project_id=$2
 AND attempt_id=$3 AND run_id<>''
 ORDER BY sequence DESC LIMIT 1
@@ -2552,15 +2561,16 @@ func (q *Queries) RecordLatestRunEvent(ctx context.Context, arg RecordLatestRunE
 		&i.ActorViaKey,
 		&i.ActorDisplayName,
 		&i.ActorAgent,
+		&i.CompactedAt,
 	)
 	return i, err
 }
 
 const recordLatestRunEventsByAttempts = `-- name: RecordLatestRunEventsByAttempts :many
-SELECT latest.organization_id, latest.project_id, latest.work_item_id, latest.id, latest.sequence, latest.type, latest.schema_version, latest.actor_kind, latest.actor_principal_id, latest.event_revision, latest.change_id, latest.version_id, latest.head_sha, latest.run_id, latest.attempt_id, latest.from_state, latest.to_state, latest.recorded_at, latest.payload_object_key, latest.payload_sha256, latest.payload_bytes, latest.payload_content_bytes, latest.payload_format_version, latest.landing_waiting, latest.landing_change_id, latest.landing_version_id, latest.landing_head_sha, latest.project_sequence, latest.push_known, latest.push_change_id, latest.push_version_id, latest.push_head_sha, latest.push_external_effect, latest.push_effect_state, latest.history_hidden, latest.scheduler_outcome, latest.actor_envelope_known, latest.actor_via_key, latest.actor_display_name, latest.actor_agent
+SELECT latest.organization_id, latest.project_id, latest.work_item_id, latest.id, latest.sequence, latest.type, latest.schema_version, latest.actor_kind, latest.actor_principal_id, latest.event_revision, latest.change_id, latest.version_id, latest.head_sha, latest.run_id, latest.attempt_id, latest.from_state, latest.to_state, latest.recorded_at, latest.payload_object_key, latest.payload_sha256, latest.payload_bytes, latest.payload_content_bytes, latest.payload_format_version, latest.landing_waiting, latest.landing_change_id, latest.landing_version_id, latest.landing_head_sha, latest.project_sequence, latest.push_known, latest.push_change_id, latest.push_version_id, latest.push_head_sha, latest.push_external_effect, latest.push_effect_state, latest.history_hidden, latest.scheduler_outcome, latest.actor_envelope_known, latest.actor_via_key, latest.actor_display_name, latest.actor_agent, latest.compacted_at
 FROM unnest($1::text[]) AS requested(attempt_id)
 CROSS JOIN LATERAL (
-  SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent FROM collaboration_events
+  SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent, compacted_at FROM collaboration_events
   WHERE organization_id=$2
     AND attempt_id=requested.attempt_id
     AND attempt_id<>''
@@ -2627,6 +2637,7 @@ func (q *Queries) RecordLatestRunEventsByAttempts(ctx context.Context, arg Recor
 			&i.ActorViaKey,
 			&i.ActorDisplayName,
 			&i.ActorAgent,
+			&i.CompactedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -2639,7 +2650,7 @@ func (q *Queries) RecordLatestRunEventsByAttempts(ctx context.Context, arg Recor
 }
 
 const recordLatestSchedulerDecision = `-- name: RecordLatestSchedulerDecision :one
-SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent FROM collaboration_events WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND type='scheduler.decision' ORDER BY sequence DESC LIMIT 1
+SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent, compacted_at FROM collaboration_events WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND type='scheduler.decision' ORDER BY sequence DESC LIMIT 1
 `
 
 type RecordLatestSchedulerDecisionParams struct {
@@ -2692,12 +2703,13 @@ func (q *Queries) RecordLatestSchedulerDecision(ctx context.Context, arg RecordL
 		&i.ActorViaKey,
 		&i.ActorDisplayName,
 		&i.ActorAgent,
+		&i.CompactedAt,
 	)
 	return i, err
 }
 
 const recordLatestVersionLandingEvent = `-- name: RecordLatestVersionLandingEvent :one
-SELECT e.organization_id, e.project_id, e.work_item_id, e.id, e.sequence, e.type, e.schema_version, e.actor_kind, e.actor_principal_id, e.event_revision, e.change_id, e.version_id, e.head_sha, e.run_id, e.attempt_id, e.from_state, e.to_state, e.recorded_at, e.payload_object_key, e.payload_sha256, e.payload_bytes, e.payload_content_bytes, e.payload_format_version, e.landing_waiting, e.landing_change_id, e.landing_version_id, e.landing_head_sha, e.project_sequence, e.push_known, e.push_change_id, e.push_version_id, e.push_head_sha, e.push_external_effect, e.push_effect_state, e.history_hidden, e.scheduler_outcome, e.actor_envelope_known, e.actor_via_key, e.actor_display_name, e.actor_agent,COALESCE(w.from_state,e.from_state)::text AS landing_from_state,COALESCE(w.to_state,'')::text AS landing_target_state
+SELECT e.organization_id, e.project_id, e.work_item_id, e.id, e.sequence, e.type, e.schema_version, e.actor_kind, e.actor_principal_id, e.event_revision, e.change_id, e.version_id, e.head_sha, e.run_id, e.attempt_id, e.from_state, e.to_state, e.recorded_at, e.payload_object_key, e.payload_sha256, e.payload_bytes, e.payload_content_bytes, e.payload_format_version, e.landing_waiting, e.landing_change_id, e.landing_version_id, e.landing_head_sha, e.project_sequence, e.push_known, e.push_change_id, e.push_version_id, e.push_head_sha, e.push_external_effect, e.push_effect_state, e.history_hidden, e.scheduler_outcome, e.actor_envelope_known, e.actor_via_key, e.actor_display_name, e.actor_agent, e.compacted_at,COALESCE(w.from_state,e.from_state)::text AS landing_from_state,COALESCE(w.to_state,'')::text AS landing_target_state
 FROM collaboration_events e
 LEFT JOIN LATERAL (
  SELECT from_state,to_state FROM collaboration_events transition
@@ -2778,6 +2790,7 @@ func (q *Queries) RecordLatestVersionLandingEvent(ctx context.Context, arg Recor
 		&i.CollaborationEvent.ActorViaKey,
 		&i.CollaborationEvent.ActorDisplayName,
 		&i.CollaborationEvent.ActorAgent,
+		&i.CollaborationEvent.CompactedAt,
 		&i.LandingFromState,
 		&i.LandingTargetState,
 	)
@@ -2785,7 +2798,7 @@ func (q *Queries) RecordLatestVersionLandingEvent(ctx context.Context, arg Recor
 }
 
 const recordLatestWorkflowTransition = `-- name: RecordLatestWorkflowTransition :one
-SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent FROM collaboration_events
+SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent, compacted_at FROM collaboration_events
 WHERE organization_id=$1 AND project_id=$2
  AND work_item_id=$3 AND type='workflow.transitioned'
 ORDER BY sequence DESC LIMIT 1
@@ -2841,6 +2854,7 @@ func (q *Queries) RecordLatestWorkflowTransition(ctx context.Context, arg Record
 		&i.ActorViaKey,
 		&i.ActorDisplayName,
 		&i.ActorAgent,
+		&i.CompactedAt,
 	)
 	return i, err
 }
@@ -2908,7 +2922,7 @@ func (q *Queries) RecordListChange(ctx context.Context, arg RecordListChangePara
 }
 
 const recordListEvent = `-- name: RecordListEvent :many
-SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent FROM collaboration_events WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND sequence>$4 ORDER BY sequence LIMIT $5
+SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent, compacted_at FROM collaboration_events WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND sequence>$4 ORDER BY sequence LIMIT $5
 `
 
 type RecordListEventParams struct {
@@ -2975,6 +2989,7 @@ func (q *Queries) RecordListEvent(ctx context.Context, arg RecordListEventParams
 			&i.ActorViaKey,
 			&i.ActorDisplayName,
 			&i.ActorAgent,
+			&i.CompactedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -2987,7 +3002,7 @@ func (q *Queries) RecordListEvent(ctx context.Context, arg RecordListEventParams
 }
 
 const recordListEventBefore = `-- name: RecordListEventBefore :many
-SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent FROM collaboration_events WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND sequence<$4 ORDER BY sequence DESC LIMIT $5
+SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent, compacted_at FROM collaboration_events WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND sequence<$4 ORDER BY sequence DESC LIMIT $5
 `
 
 type RecordListEventBeforeParams struct {
@@ -3054,6 +3069,7 @@ func (q *Queries) RecordListEventBefore(ctx context.Context, arg RecordListEvent
 			&i.ActorViaKey,
 			&i.ActorDisplayName,
 			&i.ActorAgent,
+			&i.CompactedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -3190,7 +3206,7 @@ func (q *Queries) RecordListEvidenceOfKind(ctx context.Context, arg RecordListEv
 }
 
 const recordListHistoryEvent = `-- name: RecordListHistoryEvent :many
-SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent FROM collaboration_events WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND NOT history_hidden AND sequence>$4 ORDER BY sequence LIMIT $5
+SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent, compacted_at FROM collaboration_events WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND NOT history_hidden AND sequence>$4 ORDER BY sequence LIMIT $5
 `
 
 type RecordListHistoryEventParams struct {
@@ -3257,6 +3273,7 @@ func (q *Queries) RecordListHistoryEvent(ctx context.Context, arg RecordListHist
 			&i.ActorViaKey,
 			&i.ActorDisplayName,
 			&i.ActorAgent,
+			&i.CompactedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -3269,7 +3286,7 @@ func (q *Queries) RecordListHistoryEvent(ctx context.Context, arg RecordListHist
 }
 
 const recordListHistoryEventBefore = `-- name: RecordListHistoryEventBefore :many
-SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent FROM collaboration_events WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND NOT history_hidden AND sequence<$4 ORDER BY sequence DESC LIMIT $5
+SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent, compacted_at FROM collaboration_events WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND NOT history_hidden AND sequence<$4 ORDER BY sequence DESC LIMIT $5
 `
 
 type RecordListHistoryEventBeforeParams struct {
@@ -3336,6 +3353,7 @@ func (q *Queries) RecordListHistoryEventBefore(ctx context.Context, arg RecordLi
 			&i.ActorViaKey,
 			&i.ActorDisplayName,
 			&i.ActorAgent,
+			&i.CompactedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -3725,7 +3743,7 @@ func (q *Queries) RecordProjectEventSequence(ctx context.Context, arg RecordProj
 }
 
 const recordProjectEvents = `-- name: RecordProjectEvents :many
-SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent FROM collaboration_events
+SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent, compacted_at FROM collaboration_events
 WHERE organization_id=$1 AND project_id=$2
 AND project_sequence>$3
 ORDER BY project_sequence,work_item_id LIMIT $4
@@ -3793,6 +3811,7 @@ func (q *Queries) RecordProjectEvents(ctx context.Context, arg RecordProjectEven
 			&i.ActorViaKey,
 			&i.ActorDisplayName,
 			&i.ActorAgent,
+			&i.CompactedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -4346,7 +4365,7 @@ func (q *Queries) RecordUnclassifiedScheduledSources(ctx context.Context, arg Re
 }
 
 const recordUnprojectedChangePushes = `-- name: RecordUnprojectedChangePushes :many
-SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent FROM collaboration_events WHERE organization_id=$1 AND type='run.checkpointed' AND NOT push_known
+SELECT organization_id, project_id, work_item_id, id, sequence, type, schema_version, actor_kind, actor_principal_id, event_revision, change_id, version_id, head_sha, run_id, attempt_id, from_state, to_state, recorded_at, payload_object_key, payload_sha256, payload_bytes, payload_content_bytes, payload_format_version, landing_waiting, landing_change_id, landing_version_id, landing_head_sha, project_sequence, push_known, push_change_id, push_version_id, push_head_sha, push_external_effect, push_effect_state, history_hidden, scheduler_outcome, actor_envelope_known, actor_via_key, actor_display_name, actor_agent, compacted_at FROM collaboration_events WHERE organization_id=$1 AND type='run.checkpointed' AND NOT push_known
 ORDER BY project_id,work_item_id,sequence DESC LIMIT $2
 `
 
@@ -4405,6 +4424,7 @@ func (q *Queries) RecordUnprojectedChangePushes(ctx context.Context, arg RecordU
 			&i.ActorViaKey,
 			&i.ActorDisplayName,
 			&i.ActorAgent,
+			&i.CompactedAt,
 		); err != nil {
 			return nil, err
 		}

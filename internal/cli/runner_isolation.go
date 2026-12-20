@@ -85,12 +85,6 @@ func probeRunnerIsolation(ctx context.Context, cfg globalconfig.Config) (isolati
 				}
 				if err != nil && (policy.Tier == isolation.NativeTrusted || policy.Tier == tier) {
 					p := backendReadinessProblem(key, backend.Kind, policy.Tier, runtime.GOOS, err)
-					if backend.Kind == workflowconfig.AgentBackendAntigravity && p.Code == "backend_missing" && p.Message == "not signed in" {
-						if home := strings.TrimSpace(backend.AntigravityOptions().Home); home != "" {
-							p.FixCommand = runnerauth.AntigravityLoginCommand(home)
-							p.FixHint = "Run this command on this runner to sign in, then wait for its next heartbeat."
-						}
-					}
 					p.ProjectID = projectID
 					problems = append(problems, p)
 				}
@@ -349,21 +343,23 @@ func backendReadinessProblem(subject, kind, tier, goos string, err error) runner
 		}
 	}
 	if code != "backend_probe_failed" {
-		switch kind {
-		case workflowconfig.AgentBackendCodex:
-			p.FixCommand = "npm install -g @openai/codex"
-			if check != nil && check.SignedOut {
-				p.FixCommand = "codex login --device-auth"
+		if check != nil && check.SignedOut {
+			backendID := subject
+			if _, id, ok := strings.Cut(subject, "/"); ok && strings.TrimSpace(id) != "" {
+				backendID = id
 			}
-		case workflowconfig.AgentBackendClaudeCode:
-			p.FixCommand = "npm install -g @anthropic-ai/claude-code"
-			if check != nil && check.SignedOut {
-				p.FixCommand = "claude auth login"
+			if fixCmd, fixHint := runnerauth.ProviderSignInFix(backendID, kind, "", true); fixCmd != "" {
+				p.FixCommand = fixCmd
+				if fixHint != "" {
+					p.FixHint = fixHint
+				}
 			}
-		case workflowconfig.AgentBackendAntigravity:
-			if check != nil && check.SignedOut {
-				p.FixCommand = "agy"
-				p.FixHint = "Run agy once and sign in (with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 HOME=<options.home> agy if options.home is configured), then wait for the runner's next heartbeat."
+		} else {
+			switch kind {
+			case workflowconfig.AgentBackendCodex:
+				p.FixCommand = "npm install -g @openai/codex"
+			case workflowconfig.AgentBackendClaudeCode:
+				p.FixCommand = "npm install -g @anthropic-ai/claude-code"
 			}
 		}
 		if code == "tier_unavailable" && (check == nil || !strings.HasSuffix(check.Check, " --version")) {

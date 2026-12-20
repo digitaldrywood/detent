@@ -307,6 +307,7 @@ type AgentTurnRequest struct {
 	ConversationControl *AgentConversationControl
 	Workspace           string
 	TempDir             string
+	activeScratchDir    *atomic.Pointer[string]
 	Prompt              string
 	// Attachments are the files the user attached to the message that starts
 	// this turn. Images become provider image input;
@@ -550,6 +551,7 @@ type sourceArtifactSpool struct {
 type RunRequest struct {
 	turnProviderIdentity string
 	activeWorkspacePath  *atomic.Pointer[string]
+	activeScratchDir     *atomic.Pointer[string]
 	AttemptWorkspace     workspace.AttemptWorkspace               `json:",omitzero"`
 	PrepareRun           func(context.Context, *RunRequest) error `json:"-"`
 	workspaceBackend     workspace.Backend

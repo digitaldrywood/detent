@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -83,8 +84,10 @@ func (t *stalledCodexTransport) Close(context.Context) error {
 }
 
 type reviewToolCallerBackend struct {
-	toolResult runner.AgentToolResult
-	toolErr    error
+	toolResult      runner.AgentToolResult
+	toolErr         error
+	followUpRan     bool
+	toolCtxCanceled bool
 }
 
 func (b *reviewToolCallerBackend) RunTurn(ctx context.Context, _ runner.AgentTurnRequest, _ runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
@@ -99,6 +102,10 @@ func (b *reviewToolCallerBackend) RunTurnWithTools(ctx context.Context, _ runner
 		Name:      "request_review",
 		Arguments: json.RawMessage(`{"summary":"check"}`),
 	})
+	b.toolCtxCanceled = ctx.Err() != nil
+	if !b.toolCtxCanceled {
+		b.followUpRan = true
+	}
 	if ctx.Err() != nil {
 		return runner.AgentTurnResult{}, ctx.Err()
 	}
@@ -239,16 +246,21 @@ func TestInSessionRequestReviewClassifiesStalledCodexTransport(t *testing.T) {
 				Issue:     connector.Issue{ID: "wi_review_codex_stall", Identifier: "example#1", Title: "Review stall", State: "Rework"},
 			})
 
-			toolCap, toolClassified := backendcapacity.As(primary.toolErr)
-			if !toolClassified || toolCap.Details.Type != backendcapacity.ErrorTypeTransientOverload || toolCap.Details.Kind != backendcapacity.StartupTimeoutKind {
-				t.Fatalf("request_review tool error = %v (result=%+v), want classified StartupTimeoutKind", primary.toolErr, primary.toolResult)
+			if _, runClassified := backendcapacity.As(runErr); runClassified {
+				t.Fatalf("Run() error = %v, must not propagate nested reviewer startup failure", runErr)
 			}
-			runCap, runClassified := backendcapacity.As(runErr)
-			decision, ok := runner.FailureDecision(runErr)
-			if !runClassified || runCap.Details.Type != backendcapacity.ErrorTypeTransientOverload || runCap.Details.Kind != backendcapacity.StartupTimeoutKind ||
-				!ok || decision.Outcome != "instance" || len(execution.verdicts) != 0 || factory.calls.Load() != tc.wantTransportCalls {
-				t.Fatalf("runErr=%v classified=%v capacity=%+v decision=%+v verdicts=%+v transportCalls=%d",
-					runErr, runClassified, runCap, decision, execution.verdicts, factory.calls.Load())
+			if primary.toolErr != nil {
+				t.Fatalf("request_review tool error = %v (result=%+v), want nil", primary.toolErr, primary.toolResult)
+			}
+			if primary.toolResult.Success {
+				t.Fatalf("request_review toolResult.Success = true, want false")
+			}
+			if primary.toolCtxCanceled || !primary.followUpRan {
+				t.Fatalf("toolCtxCanceled=%v followUpRan=%v, want live caller context and follow-up action", primary.toolCtxCanceled, primary.followUpRan)
+			}
+			if !strings.Contains(primary.toolResult.Content, "initialize") || factory.calls.Load() != tc.wantTransportCalls {
+				t.Fatalf("toolResult.Content=%q transportCalls=%d want=%d",
+					primary.toolResult.Content, factory.calls.Load(), tc.wantTransportCalls)
 			}
 		})
 	}

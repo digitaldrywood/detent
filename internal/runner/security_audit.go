@@ -101,7 +101,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 	auditToolBudget := NewAgentToolBudget(0, 0)
 	if hasCheckout {
 		auditTools, auditToolHandler = securityAuditRepoTools(checkoutPath, headSHA)
-		auditToolBudget = NewAgentToolBudget(securityAuditMaxToolCalls, securityAuditMaxToolBytes)
+		auditToolBudget = NewUnlimitedAgentToolBudget()
 	}
 	removeAuditWorkspace := true
 	defer func() {
@@ -271,7 +271,6 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 			ServiceTier:        serviceTier,
 			ReasoningEffort:    effort,
 			TurnTimeout:        durationFromMillis(auditConfig.TurnTimeoutMS),
-			MaxDuration:        durationFromMillis(auditConfig.TurnTimeoutMS),
 			Environment:        baseEnvironment,
 			MaxRSSBytes:        r.maxAgentRSSBytes,
 			RSSPollInterval:    r.rssPollInterval,

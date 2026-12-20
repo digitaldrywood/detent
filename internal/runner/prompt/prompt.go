@@ -1186,10 +1186,8 @@ func gateAssigns(cfg gate.Config) map[string]any {
 		"validator": map[string]any{
 			"enabled":               effective.Validator.Enabled,
 			"model":                 effective.Validator.Model,
-			"min_score":             effective.Validator.MinScore,
 			"unverified_criteria":   effective.Validator.UnverifiedCriteria,
 			"block_on":              effective.Validator.BlockOn,
-			"max_attempts":          effective.Validator.MaxAttempts,
 			"max_inline_diff_bytes": ValidatorMaxInlineDiffBytes(effective.Validator),
 		},
 	}

@@ -19,6 +19,8 @@ import (
 func (r *Runner) sourceFinalizationContext(ctx context.Context, req RunRequest, timeout time.Duration) (context.Context, context.CancelFunc) {
 	if req.Execution == nil {
 		ctx = context.WithoutCancel(ctx)
+	} else if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
 	}
 	if timeout <= 0 {
 		return ctx, func() {}

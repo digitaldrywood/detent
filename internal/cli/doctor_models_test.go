@@ -50,7 +50,7 @@ func TestCheckDoctorClaudeCodeUsesVersionAndHint(t *testing.T) {
 	if !slices.Equal(gotArgs, []string{"--version"}) {
 		t.Fatalf("runCommand args = %#v, want --version", gotArgs)
 	}
-	if !strings.Contains(got.Hint, "Install Claude Code and run `claude` once to log in (or set ANTHROPIC_API_KEY).") {
+	if !strings.Contains(got.Hint, "Install Claude Code and run `detent hub runner login claude` to log in (or set ANTHROPIC_API_KEY).") {
 		t.Fatalf("Hint = %q, want Claude Code install/login hint", got.Hint)
 	}
 }

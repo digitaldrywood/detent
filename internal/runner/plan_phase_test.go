@@ -414,13 +414,14 @@ func TestPlanPhaseAgentRepairsOversizedOutput(t *testing.T) {
 			wantPromptText: "Draft the plan.",
 		},
 		{
-			name:          "fails closed after bounded retries when output stays oversized",
-			initialOutput: oversized,
-			emitThreadID:  "thread-plan-2",
-			succeedOnCall: 0,
-			wantCalls:     3,
-			wantResumeID:  "thread-plan-2",
-			wantErr:       ErrGeneratedTextLimitExceeded,
+			name:           "repairs more than two oversized outputs then succeeds with concise plan",
+			initialOutput:  oversized,
+			emitThreadID:   "thread-plan-2",
+			succeedOnCall:  4,
+			wantCalls:      4,
+			wantResumeID:   "thread-plan-2",
+			wantOutput:     strings.TrimSpace(concise),
+			wantPromptText: "64 KiB",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -502,7 +502,7 @@ func TestSharedRuntimeMaintenanceRunsOmittedStepsForTwoOrganizations(t *testing.
 		tenant := st.service.MaintenanceTenant()
 		budget := hubmaintenance.Budget{Items: hubmaintenance.MinItems, Bytes: 16 << 20}
 		stepCtx := budget.Context(t.Context(), tenant)
-		for _, featureName := range []string{"search-refresh", "native-housekeeping", "conversations"} {
+		for _, featureName := range []string{"search-refresh", "native-housekeeping", "native-retention", "conversations"} {
 			feature := sharedRuntimeFeature(t, st.service, featureName)
 			if _, err := st.service.RunSharedMaintenanceStep(stepCtx, tenant, budget, feature); err != nil {
 				t.Fatalf("%s step %s: %v", o.id, featureName, err)
@@ -1419,94 +1419,41 @@ func TestSharedRuntimeHousekeepingRespectsItemBudgetAndCompactionOwner(t *testin
 		t.Fatalf("after housekeeping tick 4 remaining expired audits = %d, want 12", got)
 	}
 
-	// Tick 5: 5 audits (remaining 7).
-	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
-	if err != nil {
-		t.Fatalf("housekeeping tick 5: %v", err)
+	for _, tick := range []struct {
+		name                 string
+		items, failed, relay int
+	}{
+		{"tick 5 sweeps all five due workspaces", 5, 5, 6},
+		{"tick 6 drains five of six expired relay streams", 5, 5, 1},
+		{"tick 7 drains the last relay stream", 1, 5, 0},
+		{"tick 8 is idle", 0, 5, 0},
+	} {
+		outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
+		if err != nil {
+			t.Fatalf("housekeeping %s: %v", tick.name, err)
+		}
+		if outcome.Items != tick.items || outcome.Progress != (tick.items > 0) {
+			t.Fatalf("housekeeping %s outcome = %+v, want items=%d", tick.name, outcome, tick.items)
+		}
+		if open, failed, relay := countOpenWorkspaces(), countFailedWorkspaces(), svc.workspaces.relay.DetachedCount(relayRoomID); open != 5-tick.failed || failed != tick.failed || relay != tick.relay {
+			t.Fatalf("housekeeping %s left open workspaces=%d failed=%d relay streams=%d, want %d, %d and %d", tick.name, open, failed, relay, 5-tick.failed, tick.failed, tick.relay)
+		}
+		if got := countExpiredAudits(); got != 12 {
+			t.Fatalf("housekeeping %s pruned expired audits owned by native-retention: remaining = %d, want 12", tick.name, got)
+		}
 	}
-	if outcome.Items != 5 || !outcome.Progress {
-		t.Fatalf("housekeeping tick 5 outcome = %+v, want items=5 progress=true", outcome)
-	}
-	if got := countExpiredAudits(); got != 7 {
-		t.Fatalf("after housekeeping tick 5 remaining expired audits = %d, want 7", got)
-	}
-
-	// Tick 6: 5 audits (remaining 2).
-	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
-	if err != nil {
-		t.Fatalf("housekeeping tick 6: %v", err)
-	}
-	if outcome.Items != 5 || !outcome.Progress {
-		t.Fatalf("housekeeping tick 6 outcome = %+v, want items=5 progress=true", outcome)
-	}
-	if got := countExpiredAudits(); got != 2 {
-		t.Fatalf("after housekeeping tick 6 remaining expired audits = %d, want 2", got)
-	}
-	if got := countOpenWorkspaces(); got != 5 {
-		t.Fatalf("after housekeeping tick 6 open workspaces = %d, want 5", got)
-	}
-	if got := svc.workspaces.relay.DetachedCount(relayRoomID); got != 6 {
-		t.Fatalf("after housekeeping tick 6 detached relay streams = %d, want 6", got)
-	}
-
-	// Tick 7: 2 remaining audits + 3 due workspaces = 5; all 6 expired relay streams remain pending because budget is exhausted.
-	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
-	if err != nil {
-		t.Fatalf("housekeeping tick 7: %v", err)
-	}
-	if outcome.Items != 5 || !outcome.Progress {
-		t.Fatalf("housekeeping tick 7 outcome = %+v, want items=5 progress=true (2 audits + 3 workspaces)", outcome)
-	}
-	if got := countExpiredAudits(); got != 0 {
-		t.Fatalf("after housekeeping tick 7 remaining expired audits = %d, want 0", got)
-	}
-	if got := countOpenWorkspaces(); got != 2 {
-		t.Fatalf("after housekeeping tick 7 open workspaces = %d, want 2", got)
-	}
-	if got := countFailedWorkspaces(); got != 3 {
-		t.Fatalf("after housekeeping tick 7 failed workspaces = %d, want 3", got)
-	}
-	if got := svc.workspaces.relay.DetachedCount(relayRoomID); got != 6 {
-		t.Fatalf("after housekeeping tick 7 detached relay streams = %d, want 6 (budget exhausted by workspaces)", got)
-	}
-
-	// Tick 8: 2 remaining workspaces + 3 of 6 expired relay streams = 5 (partially available tick for relay).
-	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
-	if err != nil {
-		t.Fatalf("housekeeping tick 8: %v", err)
-	}
-	if outcome.Items != 5 || !outcome.Progress {
-		t.Fatalf("housekeeping tick 8 outcome = %+v, want items=5 progress=true (2 workspaces + 3 relay streams)", outcome)
-	}
-	if got := countOpenWorkspaces(); got != 0 {
-		t.Fatalf("after housekeeping tick 8 open workspaces = %d, want 0", got)
-	}
-	if got := countFailedWorkspaces(); got != 5 {
-		t.Fatalf("after housekeeping tick 8 failed workspaces = %d, want 5", got)
-	}
-	if got := svc.workspaces.relay.DetachedCount(relayRoomID); got != 3 {
-		t.Fatalf("after housekeeping tick 8 detached relay streams = %d, want 3", got)
-	}
-
-	// Tick 9: remaining 3 expired relay streams drain.
-	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
-	if err != nil {
-		t.Fatalf("housekeeping tick 9: %v", err)
-	}
-	if outcome.Items != 3 || !outcome.Progress {
-		t.Fatalf("housekeeping tick 9 outcome = %+v, want items=3 progress=true (remaining 3 relay streams)", outcome)
-	}
-	if got := svc.workspaces.relay.DetachedCount(relayRoomID); got != 0 {
-		t.Fatalf("after housekeeping tick 9 detached relay streams = %d, want 0", got)
-	}
-
-	// Tick 10: idle.
-	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
-	if err != nil {
-		t.Fatalf("housekeeping tick 9: %v", err)
-	}
-	if outcome.Items != 0 || outcome.Progress {
-		t.Fatalf("housekeeping tick 9 outcome = %+v, want items=0 progress=false", outcome)
+	retention := sharedRuntimeFeature(t, svc, "native-retention")
+	for tick, want := range []struct{ items, audits int }{{5, 7}, {5, 2}, {2, 0}, {0, 0}} {
+		outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, retention)
+		if err != nil {
+			t.Fatalf("retention tick %d: %v", tick+1, err)
+		}
+		if outcome.Items != want.items || outcome.Progress != (want.items > 0) {
+			t.Fatalf("retention tick %d outcome = %+v, want items=%d", tick+1, outcome, want.items)
+		}
+		if got := countExpiredAudits(); got != want.audits {
+			t.Fatalf("after retention tick %d remaining expired audits = %d, want %d although housekeeping always had work", tick+1, got, want.audits)
+		}
 	}
 	if got := countEvents(); got != 6 {
 		t.Fatalf("native-housekeeping compacted conversation events across ticks: remaining = %d, want 6", got)

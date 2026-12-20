@@ -134,28 +134,29 @@ func TestBackendProbeReapsDescendantPipes(t *testing.T) {
 
 func TestBackendReadinessProblem(t *testing.T) {
 	for _, test := range []struct {
-		name, kind, tier, goos, command, output, fix string
-		signedOut                                    bool
+		name, subject, kind, tier, goos, command, output, fix string
+		signedOut                                             bool
 	}{
-		{"codex signed out", workflowconfig.AgentBackendCodex, "", "linux", "codex login status", "Not logged in", "codex login --device-auth", true},
-		{"claude signed out", workflowconfig.AgentBackendClaudeCode, "", "linux", "claude auth status --json", `{"loggedIn":false}`, "claude auth login", true},
-		{"antigravity signed out", workflowconfig.AgentBackendAntigravity, "", "linux", "agy models", "Error: Please sign in to view available models.", "agy", true},
-		{"antigravity missing", workflowconfig.AgentBackendAntigravity, isolation.NativeTrusted, "linux", "agy --version", "sh: 1: agy: not found", "", false},
-		{"codex killed", workflowconfig.AgentBackendCodex, isolation.NativeTrusted, "darwin", "codex login status", "signal: killed", "", false},
-		{"claude killed", workflowconfig.AgentBackendClaudeCode, isolation.NativeTrusted, "linux", "claude auth status --json", "signal: killed", "", false},
-		{"codex missing", workflowconfig.AgentBackendCodex, isolation.NativeTrusted, "linux", "codex --version", "codex: command not found", "npm install -g @openai/codex", false},
-		{"codex missing default shell", workflowconfig.AgentBackendCodex, isolation.NativeTrusted, "linux", "codex --version", "sh: 1: codex: not found", "npm install -g @openai/codex", false},
-		{"claude missing default shell", workflowconfig.AgentBackendClaudeCode, isolation.NativeTrusted, "linux", "claude --version", "sh: 1: claude: not found", "npm install -g @anthropic-ai/claude-code", false},
-		{"sandbox", workflowconfig.AgentBackendCodex, isolation.Sandbox, "linux", "codex sandbox", "operation not permitted", "", false},
-		{"app-server tooling missing", workflowconfig.AgentBackendCodex, isolation.NativeTrusted, "linux", "codex app-server", "Codex could not find bubblewrap on PATH", "sudo apt-get install bubblewrap socat", false},
-		{"sandbox tooling missing", workflowconfig.AgentBackendCodex, isolation.Sandbox, "linux", "codex sandbox", "bwrap: command not found", "sudo apt-get install bubblewrap socat", false},
-		{"sandbox tooling missing default shell", workflowconfig.AgentBackendCodex, isolation.Sandbox, "linux", "codex sandbox", "sh: 1: bwrap: not found", "sudo apt-get install bubblewrap socat", false},
-		{"sandbox socket tooling missing", workflowconfig.AgentBackendClaudeCode, isolation.Sandbox, "linux", "claude --print", "socat: no such file or directory", "sudo apt-get install bubblewrap socat", false},
-		{"host repair", workflowconfig.AgentBackendCodex, isolation.Sandbox, "darwin", "codex sandbox", "bwrap: command not found", "", false},
+		{"codex signed out", "codex", workflowconfig.AgentBackendCodex, "", "linux", "codex login status", "Not logged in", "detent hub runner login codex", true},
+		{"claude signed out", "prj_example/claude-work", workflowconfig.AgentBackendClaudeCode, "", "linux", "claude auth status --json", `{"loggedIn":false}`, "detent hub runner login claude-work", true},
+		{"antigravity signed out", "prj_example/agy", workflowconfig.AgentBackendAntigravity, "", "linux", "agy models", "Error: Please sign in to view available models.", "detent hub runner login agy", true},
+		{"signed out backend ID quoted", "prj_example/my 'agy' backend", workflowconfig.AgentBackendAntigravity, "", "linux", "agy models", "Error: Please sign in to view available models.", `detent hub runner login 'my '\''agy'\'' backend'`, true},
+		{"antigravity missing", "codex", workflowconfig.AgentBackendAntigravity, isolation.NativeTrusted, "linux", "agy --version", "sh: 1: agy: not found", "", false},
+		{"codex killed", "codex", workflowconfig.AgentBackendCodex, isolation.NativeTrusted, "darwin", "codex login status", "signal: killed", "", false},
+		{"claude killed", "codex", workflowconfig.AgentBackendClaudeCode, isolation.NativeTrusted, "linux", "claude auth status --json", "signal: killed", "", false},
+		{"codex missing", "codex", workflowconfig.AgentBackendCodex, isolation.NativeTrusted, "linux", "codex --version", "codex: command not found", "npm install -g @openai/codex", false},
+		{"codex missing default shell", "codex", workflowconfig.AgentBackendCodex, isolation.NativeTrusted, "linux", "codex --version", "sh: 1: codex: not found", "npm install -g @openai/codex", false},
+		{"claude missing default shell", "codex", workflowconfig.AgentBackendClaudeCode, isolation.NativeTrusted, "linux", "claude --version", "sh: 1: claude: not found", "npm install -g @anthropic-ai/claude-code", false},
+		{"sandbox", "codex", workflowconfig.AgentBackendCodex, isolation.Sandbox, "linux", "codex sandbox", "operation not permitted", "", false},
+		{"app-server tooling missing", "codex", workflowconfig.AgentBackendCodex, isolation.NativeTrusted, "linux", "codex app-server", "Codex could not find bubblewrap on PATH", "sudo apt-get install bubblewrap socat", false},
+		{"sandbox tooling missing", "codex", workflowconfig.AgentBackendCodex, isolation.Sandbox, "linux", "codex sandbox", "bwrap: command not found", "sudo apt-get install bubblewrap socat", false},
+		{"sandbox tooling missing default shell", "codex", workflowconfig.AgentBackendCodex, isolation.Sandbox, "linux", "codex sandbox", "sh: 1: bwrap: not found", "sudo apt-get install bubblewrap socat", false},
+		{"sandbox socket tooling missing", "codex", workflowconfig.AgentBackendClaudeCode, isolation.Sandbox, "linux", "claude --print", "socat: no such file or directory", "sudo apt-get install bubblewrap socat", false},
+		{"host repair", "codex", workflowconfig.AgentBackendCodex, isolation.Sandbox, "darwin", "codex sandbox", "bwrap: command not found", "", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			p := backendReadinessProblem("codex", test.kind, test.tier, test.goos, &backendCheckError{Check: test.command, Err: errors.New(test.output), SignedOut: test.signedOut})
-			if p.Check != test.command || p.ErrorOutput != test.output || p.FixCommand != test.fix || !strings.HasPrefix(p.Subject, "codex") {
+			p := backendReadinessProblem(test.subject, test.kind, test.tier, test.goos, &backendCheckError{Check: test.command, Err: errors.New(test.output), SignedOut: test.signedOut})
+			if p.Check != test.command || p.ErrorOutput != test.output || p.FixCommand != test.fix || !strings.HasPrefix(p.Subject, test.subject) {
 				t.Fatalf("problem=%+v", p)
 			}
 			if test.output == "signal: killed" && p.Code != "backend_probe_failed" {

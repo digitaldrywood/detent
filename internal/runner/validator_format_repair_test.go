@@ -212,15 +212,20 @@ func TestRunnerValidateRepairsMalformedResponseInSameSession(t *testing.T) {
 			wantUnsubmitted: true,
 		},
 		{
-			name: "malformed JSON with repair exhaustion preserves non-approving outcome",
-			responses: func(_ int, _ AgentTurnRequest, _ string) string {
-				return "Still not JSON. SECRET_MODEL_TOKEN"
+			name:           "more than two malformed JSON responses repaired in same session",
+			runCommandOnce: true,
+			responses: func(turn int, _ AgentTurnRequest, receiptID string) string {
+				if turn <= 3 {
+					return "Still not JSON. SECRET_MODEL_TOKEN"
+				}
+				return fmt.Sprintf(`{"verdict":"pass","score":0.95,"summary":"Verified","criteria_evidence":[{"criterion_ref":%q,"criterion":%q,"kind":"receipt","reference":"go test ./...","receipt_ids":[%q],"behavior":"200 verified"},{"criterion_ref":%q,"criterion":%q,"kind":"receipt","reference":"go test ./...","receipt_ids":[%q],"behavior":"400 verified"}]}`,
+					refs[0].Ref, criteria[0], receiptID, refs[1].Ref, criteria[1], receiptID)
 			},
-			wantTurns:       3,
-			wantPromptHas:   "did not contain a JSON object",
-			wantLogReason:   "parse_error",
-			wantVerdict:     gate.ValidatorVerdictError,
-			wantUnsubmitted: true,
+			wantTurns:     4,
+			wantCmdCalls:  1,
+			wantPromptHas: "did not contain a JSON object",
+			wantLogReason: "parse_error",
+			wantVerdict:   gate.ValidatorVerdictPass,
 		},
 	}
 
@@ -358,31 +363,16 @@ func TestRunnerValidateRepairsMalformedResponseInSameSession(t *testing.T) {
 				wantTurns: 1,
 			},
 			{
-				name:      "malformed JSON repair exhaustion",
-				response:  "Malformed non-JSON review response",
-				wantTurns: 3,
-			},
-			{
 				name:      "missing verdict unsupported resume",
 				response:  `{"summary":"undecided"}`,
 				verifyErr: ErrAgentResumeUnsupported,
 				wantTurns: 1,
 			},
 			{
-				name:      "missing verdict repair exhaustion",
-				response:  `{"summary":"undecided"}`,
-				wantTurns: 3,
-			},
-			{
 				name:      "invalid verdict unsupported resume",
 				response:  `{"verdict":"maybe"}`,
 				verifyErr: ErrAgentResumeUnsupported,
 				wantTurns: 1,
-			},
-			{
-				name:      "invalid verdict repair exhaustion",
-				response:  `{"verdict":"maybe"}`,
-				wantTurns: 3,
 			},
 		}
 

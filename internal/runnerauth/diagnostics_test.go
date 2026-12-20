@@ -66,6 +66,42 @@ func TestAntigravityLoginCommand(t *testing.T) {
 	}
 }
 
+func TestProviderSignInFix(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name                string
+		backendID           string
+		kind                string
+		home                string
+		supportsRunnerLogin bool
+		wantCommand         string
+		wantHintContains    string
+	}{
+		{"current codex", "codex", "codex", "", true, "detent hub runner login codex", "Sign in on this runner"},
+		{"current claude", "claude-work", "claude_code", "", true, "detent hub runner login claude-work", "Sign in on this runner"},
+		{"current antigravity", "agy-shared", "antigravity", "/var/tmp/agy", true, "detent hub runner login agy-shared", "Sign in on this runner"},
+		{"current backend ID with spaces", "my codex", "codex", "", true, "detent hub runner login 'my codex'", "Sign in on this runner"},
+		{"current backend ID with quote and metachar", "team's;agy", "antigravity", "", true, `detent hub runner login 'team'\''s;agy'`, "Sign in on this runner"},
+		{"current empty backend ID falls back to provider", "", "claude_code", "", true, "detent hub runner login claude", "Sign in on this runner"},
+		{"legacy codex", "codex", "codex", "", false, "codex login --device-auth", "Sign in on this runner"},
+		{"legacy claude", "claude", "claude_code", "", false, "claude auth login", "Sign in on this runner"},
+		{"legacy antigravity default home", "agy", "antigravity", "", false, "agy", "options.home"},
+		{"legacy antigravity custom home", "agy", "antigravity", "/var/tmp/detent-agy-home", false, "HOME=/var/tmp/detent-agy-home agy", "Sign in on this runner"},
+		{"unsupported kind", "pi", "pi_agent", "", true, "", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			gotCmd, gotHint := ProviderSignInFix(tt.backendID, tt.kind, tt.home, tt.supportsRunnerLogin)
+			if gotCmd != tt.wantCommand {
+				t.Fatalf("ProviderSignInFix(%q, %q, %q, %t) command = %q, want %q", tt.backendID, tt.kind, tt.home, tt.supportsRunnerLogin, gotCmd, tt.wantCommand)
+			}
+			if tt.wantHintContains != "" && !strings.Contains(gotHint, tt.wantHintContains) {
+				t.Fatalf("ProviderSignInFix(%q, %q, %q, %t) hint = %q, want substring %q", tt.backendID, tt.kind, tt.home, tt.supportsRunnerLogin, gotHint, tt.wantHintContains)
+			}
+		})
+	}
+}
+
 func TestLocalChecksWorkReady(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {

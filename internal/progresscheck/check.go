@@ -570,13 +570,6 @@ func validateDecisionVersion(request Request, decision Decision, legacy bool) er
 	if !legacy && strings.TrimSpace(decision.Diagnosis) == "" {
 		return errors.New("progress decision requires a diagnosis of the failure and its cause")
 	}
-	cited := false
-	for _, id := range decision.Evidence {
-		cited = cited || strings.Contains(decision.Diagnosis, id)
-	}
-	if !legacy && !cited {
-		return errors.New("progress diagnosis must cite its evidence")
-	}
 	if decision.Outcome != SystemDefect && (decision.DefectKey != "" || decision.DefectTitle != "" || decision.DefectBody != "") {
 		return errors.New("progress decision has unrelated defect fields")
 	}

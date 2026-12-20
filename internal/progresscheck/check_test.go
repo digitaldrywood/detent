@@ -91,15 +91,17 @@ func TestRetainedLegacyDecisionsRemainValid(t *testing.T) {
 func TestRecordValidatePublicationRequiresDecisionEvidence(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name    string
-		outcome Outcome
-		mutate  func(*Decision)
+		name       string
+		outcome    Outcome
+		mutate     func(*Decision)
+		wantReject bool
 	}{
-		{"cited reroute with instruction", Reroute, nil},
-		{"uncited diagnosis", Reroute, func(d *Decision) { d.Diagnosis = "The validation receipt is missing" }},
-		{"missing reroute instruction", Reroute, func(d *Decision) { d.Instruction = "" }},
-		{"progressing with convergence evidence", Progressing, nil},
-		{"missing convergence evidence", Progressing, func(d *Decision) { d.Convergence = "" }},
+		{"cited reroute with instruction", Reroute, nil, false},
+		{"diagnosis with valid structured evidence not repeated in prose", Reroute, func(d *Decision) { d.Diagnosis = "The validation receipt is missing" }, false},
+		{"unknown structured evidence reference rejected", Reroute, func(d *Decision) { d.Evidence = []string{"unknown-attempt"} }, true},
+		{"missing reroute instruction", Reroute, func(d *Decision) { d.Instruction = "" }, true},
+		{"progressing with convergence evidence", Progressing, nil, false},
+		{"missing convergence evidence", Progressing, func(d *Decision) { d.Convergence = "" }, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			request := refusalRequest()
@@ -123,8 +125,8 @@ func TestRecordValidatePublicationRequiresDecisionEvidence(t *testing.T) {
 				test.mutate(&decision)
 			}
 			record := Record{RequestID: id, ProjectID: request.ProjectID, IssueID: request.IssueID, EvidenceRevision: request.EvidenceRevision, Decision: decision, CommentID: "comment"}
-			if err := record.ValidatePublication(request); (err != nil) != (test.mutate != nil) {
-				t.Fatalf("ValidatePublication error = %v, want rejection = %t", err, test.mutate != nil)
+			if err := record.ValidatePublication(request); (err != nil) != test.wantReject {
+				t.Fatalf("ValidatePublication error = %v, want rejection = %t", err, test.wantReject)
 			}
 		})
 	}

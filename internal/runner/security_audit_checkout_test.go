@@ -3,15 +3,18 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
@@ -95,10 +98,14 @@ func TestSecurityAuditReadOnlyCommitTreeTools(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repo, "pkg", "file.go"), []byte("package pkg\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repo, "big.txt"), []byte(strings.Repeat("0123456789abcdef\n", (securityAuditMaxReadBuffer/17)+200)), 0o644); err != nil {
+	const bigPrefixLines = (512*1024)/17 + 200
+	if err := os.WriteFile(filepath.Join(repo, "big.txt"), []byte(strings.Repeat("0123456789abcdef\n", bigPrefixLines)+"TAIL_LINE_MARKER\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	runGit("add", ".gitignore", "middleware.go", "long.txt", "pkg/file.go", "big.txt")
+	if err := os.WriteFile(filepath.Join(repo, "huge_line.txt"), []byte(strings.Repeat("a", 2<<20)+"\nTAIL_AFTER_HUGE_LINE\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".gitignore", "middleware.go", "long.txt", "pkg/file.go", "big.txt", "huge_line.txt")
 	runGit("commit", "-m", "add middleware")
 	baseSHA := runGit("rev-parse", "HEAD")
 	runGit("update-index", "--add", "--cacheinfo", "160000,"+baseSHA+",submod")
@@ -134,9 +141,18 @@ func TestSecurityAuditReadOnlyCommitTreeTools(t *testing.T) {
 					t.Fatalf("read_repo_file(%q) unexpectedly succeeded: %+v, %v", bad, res, err)
 				}
 			}
+			tailArgs, _ := json.Marshal(map[string]any{"path": "big.txt", "start_line": bigPrefixLines + 1, "end_line": bigPrefixLines + 5})
+			res, err = handler(ctx, AgentToolCall{Name: "read_repo_file", Arguments: tailArgs})
+			if err != nil || !res.Success || !strings.Contains(res.Content, "TAIL_LINE_MARKER") {
+				t.Fatalf("read_repo_file(big.txt tail past 512KiB) = %+v, %v", res, err)
+			}
+			res, err = handler(ctx, AgentToolCall{Name: "read_repo_file", Arguments: json.RawMessage(`{"path":"huge_line.txt","start_line":2,"end_line":2}`)})
+			if err != nil || !res.Success || !strings.Contains(res.Content, "2: TAIL_AFTER_HUGE_LINE") || strings.Contains(res.Content, "truncated") {
+				t.Fatalf("read_repo_file(huge_line.txt line 2) = %+v, %v", res, err)
+			}
 			res, err = handler(ctx, AgentToolCall{Name: "read_repo_file", Arguments: json.RawMessage(`{"path":"big.txt","start_line":200000}`)})
-			if err != nil || !res.Success || !strings.Contains(res.Content, "read limit") || !strings.Contains(res.Content, "total line count unknown") {
-				t.Fatalf("read_repo_file(big.txt past limit) = %+v, %v", res, err)
+			if err != nil || !res.Success || !strings.Contains(res.Content, "has ") {
+				t.Fatalf("read_repo_file(big.txt past EOF) = %+v, %v", res, err)
 			}
 			res, err = handler(ctx, AgentToolCall{Name: "search_repo", Arguments: json.RawMessage(`{"pattern":"RequireInventoryManage"}`)})
 			if err != nil || !res.Success || !strings.Contains(res.Content, "middleware.go:2:") {
@@ -194,6 +210,23 @@ func TestSecurityAuditReadOnlyCommitTreeTools(t *testing.T) {
 	if got.Workspace == repo || !got.ReadOnly || !got.IsolatedTools || got.ToolBudget == nil {
 		t.Fatalf("turn request Workspace=%q ReadOnly=%v IsolatedTools=%v ToolBudget=%v", got.Workspace, got.ReadOnly, got.IsolatedTools, got.ToolBudget)
 	}
+	if got.MaxDuration != 0 {
+		t.Fatalf("turn request MaxDuration = %v, want 0 (sole enclosing audit budget)", got.MaxDuration)
+	}
+	wrapped := got.ToolBudget.Handler(backend.tools[0], func(ctx context.Context, call AgentToolCall) (AgentToolResult, error) {
+		return AgentToolResult{Success: true, Content: strings.Repeat("a", 16*1024)}, nil
+	})
+	totalBytes := 0
+	for i := range 10 {
+		res, callErr := wrapped(t.Context(), AgentToolCall{Name: "read_repo_file"})
+		if callErr != nil || !res.Success {
+			t.Fatalf("investigation call %d failed: %+v, %v", i+1, res, callErr)
+		}
+		totalBytes += len(res.Content)
+	}
+	if totalBytes <= 64*1024 || got.ToolBudget.Exhausted() {
+		t.Fatalf("totalBytes=%d exhausted=%v, want >64KiB without exhaustion", totalBytes, got.ToolBudget.Exhausted())
+	}
 	if len(backend.tools[0]) != 2 || backend.tools[0][0].Name != "read_repo_file" || backend.tools[0][1].Name != "search_repo" {
 		t.Fatalf("tools = %+v", backend.tools[0])
 	}
@@ -209,4 +242,62 @@ func TestSecurityAuditReadOnlyCommitTreeTools(t *testing.T) {
 	if !noCheckoutReq.ReadOnly || !noCheckoutReq.IsolatedTools || noCheckoutReq.ToolBudget == nil {
 		t.Fatalf("without checkout request ReadOnly=%v IsolatedTools=%v ToolBudget=%v", noCheckoutReq.ReadOnly, noCheckoutReq.IsolatedTools, noCheckoutReq.ToolBudget)
 	}
+}
+
+func TestRunSecurityAuditGitHonorsParentBudgetAndCancellation(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.name", "Test"},
+		{"config", "user.email", "test@example.com"},
+	} {
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+
+	t.Run("parent cancellation stops active git read", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		started := filepath.Join(t.TempDir(), "started")
+		errCh := make(chan error, 1)
+		go func() {
+			_, _, _, err := runSecurityAuditGitWith(ctx, repo, 1024, func(gitCtx context.Context, _ string, _ ...string) *exec.Cmd {
+				return exec.CommandContext(gitCtx, "sh", "-c", "touch \"$1\" && exec sleep 60", "_", started)
+			}, "rev-parse", "HEAD")
+			errCh <- err
+		}()
+		testenv.WaitUntil(t, t.Context(), func() error {
+			_, err := os.Stat(started)
+			return err
+		})
+		cancel()
+		err := <-errCh
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("runSecurityAuditGitWith(active cancel) error = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("inherits enclosing audit deadline beyond ten seconds", func(t *testing.T) {
+		t.Parallel()
+		parentDeadline := time.Now().Add(20 * time.Minute)
+		ctx, cancel := context.WithDeadline(t.Context(), parentDeadline)
+		defer cancel()
+		var gotDeadline time.Time
+		var hasDeadline bool
+		out, code, truncated, err := runSecurityAuditGitWith(ctx, repo, 1024, func(gitCtx context.Context, name string, args ...string) *exec.Cmd {
+			gotDeadline, hasDeadline = gitCtx.Deadline()
+			return exec.CommandContext(gitCtx, name, args...)
+		}, "rev-parse", "--is-inside-work-tree")
+		if err != nil || code != 0 || truncated || strings.TrimSpace(string(out)) != "true" {
+			t.Fatalf("runSecurityAuditGitWith() = (%q, %d, %v, %v), want true/0/false/nil", string(out), code, truncated, err)
+		}
+		if !hasDeadline || !gotDeadline.Equal(parentDeadline) {
+			t.Fatalf("gitCtx deadline = (%v, %v), want exact parent deadline %v (no 10s cutoff)", gotDeadline, hasDeadline, parentDeadline)
+		}
+	})
 }

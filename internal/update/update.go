@@ -601,7 +601,11 @@ func (s *Service) applyReleaseUpdate(ctx context.Context, status Status, release
 		if err != nil {
 			return fmt.Errorf("persist signed release evidence: %w", err)
 		}
-		return writeReleaseInstallLock(s.cfg.GOOS, opts, target, status.LatestVersion, status.LatestCommit, key)
+		if err := writeReleaseInstallLock(s.cfg.GOOS, opts, target, status.LatestVersion, status.LatestCommit, key); err != nil {
+			return err
+		}
+		pruneReleaseEvidence(lockPath, key)
+		return nil
 	}
 
 	if opts.authorizeActivation != nil {

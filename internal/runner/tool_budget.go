@@ -37,6 +37,10 @@ func NewAgentToolBudget(maxCalls, maxBytes int) *AgentToolBudget {
 	return &AgentToolBudget{maxCalls: maxCalls, maxBytes: maxBytes, tools: make(map[string]bool), items: make(map[string]investigationItem), now: time.Now}
 }
 
+func NewUnlimitedAgentToolBudget() *AgentToolBudget {
+	return NewAgentToolBudget(-1, -1)
+}
+
 func (b *AgentToolBudget) FinalPrompt(ctx context.Context) string {
 	if deadline, ok := ctx.Deadline(); ok {
 		return fmt.Sprintf("%s Remaining time: %s, including this final answer.", InvestigationBudgetMessage, max(0, deadline.Sub(b.now())))
@@ -57,7 +61,7 @@ func (b *AgentToolBudget) consumeLocked(calls, bytes int) error {
 	if !b.readDeadline.IsZero() && !b.now().Before(b.readDeadline) {
 		b.err = ErrInvestigationBudget
 	}
-	if b.err == nil && (calls > b.maxCalls-b.calls || bytes > b.maxBytes-b.bytes || (calls > 0 && b.bytes >= b.maxBytes)) {
+	if b.err == nil && ((b.maxCalls >= 0 && calls > b.maxCalls-b.calls) || (b.maxBytes >= 0 && (bytes > b.maxBytes-b.bytes || (calls > 0 && b.bytes >= b.maxBytes)))) {
 		b.err = ErrInvestigationBudget
 	}
 	if b.err != nil {
@@ -74,7 +78,7 @@ func (b *AgentToolBudget) Exhausted() bool {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.consumeLocked(0, 0) != nil || b.calls >= b.maxCalls || b.bytes >= b.maxBytes
+	return b.consumeLocked(0, 0) != nil || (b.maxCalls >= 0 && b.calls >= b.maxCalls) || (b.maxBytes >= 0 && b.bytes >= b.maxBytes)
 }
 
 func (b *AgentToolBudget) Observe(update AgentUpdate) error {

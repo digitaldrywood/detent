@@ -814,6 +814,16 @@ func (s *Service) SharedMaintenanceFeatures() []hubmaintenance.Feature {
 			},
 		},
 		hubmaintenance.Feature{
+			Name:  "native-retention",
+			Bytes: 16 << 20,
+			Step: func(ctx context.Context, selected hubmaintenance.Tenant, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+				if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
+					return hubmaintenance.Outcome{}, err
+				}
+				return s.maintainSharedRetention(ctx, budget)
+			},
+		},
+		hubmaintenance.Feature{
 			Name:  "conversations",
 			Bytes: 16 << 20,
 			Step: func(ctx context.Context, selected hubmaintenance.Tenant, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
@@ -947,20 +957,25 @@ func (s *Service) maintainSharedHousekeeping(ctx context.Context, budget hubmain
 		totalItems += rewrapped
 		remaining = max(0, remaining-rewrapped)
 	}
-	if remaining > 0 {
-		retained, err := s.maintainNativeRetentionBudget(ctx, now, remaining)
-		if err != nil && !errors.Is(err, context.Canceled) {
-			errs = append(errs, err)
-		}
-		totalItems += retained
-		remaining = max(0, remaining-retained)
-	}
 	if remaining > 0 && s.workspaces != nil {
 		swept := s.workspaces.sweepBudget(ctx, remaining)
 		totalItems += swept
 	}
 	items := min(totalItems, limit)
 	return hubmaintenance.Outcome{Progress: items > 0, Items: items}, errors.Join(errs...)
+}
+
+func (s *Service) maintainSharedRetention(ctx context.Context, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+	limit := budget.Items
+	if limit <= 0 || limit > hubmaintenance.ItemLimit {
+		limit = hubmaintenance.ItemLimit
+	}
+	retained, err := s.maintainNativeRetentionBudget(ctx, s.config.Clock(), limit)
+	if errors.Is(err, context.Canceled) {
+		err = nil
+	}
+	items := min(retained, limit)
+	return hubmaintenance.Outcome{Progress: items > 0, Items: items}, err
 }
 
 func (s *Service) maintainSharedSecretRewrap(ctx context.Context, limit int) (int, error) {
@@ -1031,6 +1046,7 @@ func HostedMaintenanceSchedule(step func(context.Context, hubmaintenance.Tenant,
 		{name: "search-refresh", bytes: 4 << 20},
 		{name: "checkpoint-backfill", bytes: 4 << 20},
 		{name: "native-housekeeping", bytes: 16 << 20},
+		{name: "native-retention", bytes: 16 << 20},
 		{name: "conversations", bytes: 16 << 20},
 		{name: "hosted-billing", bytes: 4 << 20},
 		{name: "github-outbox", bytes: 4 << 20},

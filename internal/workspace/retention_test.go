@@ -1642,8 +1642,8 @@ func TestRetentionRetireOwnedWorktreeAfterGitFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pass 3 error = %v", err)
 	}
-	if completedCalls != callsBeforePass3 || totals3.Workspaces.Count != 0 {
-		t.Fatalf("unremovable job1 consumed pass 3: calls %d->%d totals=%+v", callsBeforePass3, completedCalls, totals3)
+	if completedCalls != callsBeforePass3 || totals3.Workspaces.Count != 0 || totals3.Attempts.Count != 1 || totals3.Attempts.Bytes == 0 {
+		t.Fatalf("unremovable job1 pass 3 mismatch: calls %d->%d totals=%+v", callsBeforePass3, completedCalls, totals3)
 	}
 
 	if err := os.WriteFile(gitdirFile, originalGitdir, 0o600); err != nil {
@@ -1658,7 +1658,7 @@ func TestRetentionRetireOwnedWorktreeAfterGitFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pass 4 after restart error = %v", err)
 	}
-	if totals4.Workspaces.Count != 1 || totals4.Workspaces.Bytes == 0 || totals4.Attempts.Count != 1 || totals4.Attempts.Bytes == 0 || totals4.Ownership.Count != 1 {
+	if totals4.Workspaces.Count != 1 || totals4.Workspaces.Bytes == 0 || totals4.Attempts.Count != 1 || totals4.Ownership.Count != 1 {
 		t.Fatalf("pass 4 totals = %+v, want job1 workspace+tmp+ownership reclaimed", totals4)
 	}
 	if !strings.Contains(pass4Logs.String(), "git worktree remove failed") || !strings.Contains(pass4Logs.String(), "retired owned worktree after git removal failure") {

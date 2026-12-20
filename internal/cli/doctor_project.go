@@ -378,9 +378,29 @@ func checkDoctorProjectWithProgress(
 				workflowCheck.Hint += " "
 			}
 			workflowCheck.Hint += "Align WORKFLOW.md handoff prose with the configured review-flow choice, or adjust the frontmatter if the configured choice is not intended."
-			workflowCheck.WorkflowOptimization = doctorWorkflowOptimizationReport{
+			workflowCheck.WorkflowOptimization.Merge(doctorWorkflowOptimizationReport{
 				Findings:  findings,
 				Proposals: doctorWorkflowProposalsForFindings(id, findings, 1),
+			})
+		}
+		configTarget := strings.TrimSpace(workflow.Definition.ConfigPath)
+		if configTarget == "" {
+			configTarget = workflowPath
+		} else if _, statErr := os.Stat(configTarget); statErr != nil {
+			configTarget = workflowPath
+		}
+		if rawConfig, readErr := os.ReadFile(configTarget); readErr == nil {
+			if limitFindings := doctorObsoleteGateLimitFindings(id, configTarget, rawConfig); len(limitFindings) > 0 {
+				workflowCheck.Status = doctorWarn
+				workflowCheck.Detail += "; obsolete limit keys: " + doctorWorkflowFindingDetails(limitFindings)
+				if workflowCheck.Hint != "" {
+					workflowCheck.Hint += " "
+				}
+				workflowCheck.Hint += "Run detent doctor --diff or detent doctor --write to remove obsolete turn/attempt cap keys."
+				workflowCheck.WorkflowOptimization.Merge(doctorWorkflowOptimizationReport{
+					Findings:  limitFindings,
+					Proposals: doctorWorkflowProposalsForFindings(id, limitFindings, 1),
+				})
 			}
 		}
 	}

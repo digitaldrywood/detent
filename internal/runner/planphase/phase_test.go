@@ -306,62 +306,80 @@ func TestPlanReviewBoundsLoops(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		humanReview    bool
+		cancelAtCall   int
 		reviewResponse func(reviewCall int) string
 		wantCalls      int
-		wantErrSubstr  string
+		wantErr        error
 		wantPhase      string
 		wantDraft      string
 		wantFindings   string
 	}{
 		{
-			name: "repeated changes requested stops at revision cap and preserves latest draft and findings",
+			name: "fourth revision continues and approves with latest draft",
 			reviewResponse: func(reviewCall int) string {
-				return "CHANGES REQUESTED\nFinding " + strings.Repeat("x", reviewCall)
+				if reviewCall <= 4 {
+					return "CHANGES REQUESTED\nFinding " + strings.Repeat("x", reviewCall)
+				}
+				return "APPROVED"
 			},
-			wantCalls:     2 * (maxReviewRevisions + 1),
-			wantErrSubstr: "did not approve the plan after 3 revisions",
-			wantPhase:     "plan_review",
-			wantDraft:     "Draft 4",
-			wantFindings:  "Finding xxxx",
+			wantCalls: 10,
+			wantPhase: "plan",
+			wantDraft: "Draft 5",
 		},
 		{
-			name:        "human review routes to plan_draft when revision cap is exhausted",
+			name:        "human review continues past three revisions then approves to plan_draft",
 			humanReview: true,
 			reviewResponse: func(reviewCall int) string {
-				return "CHANGES REQUESTED\nFinding " + strings.Repeat("x", reviewCall)
+				if reviewCall <= 4 {
+					return "CHANGES REQUESTED\nFinding " + strings.Repeat("x", reviewCall)
+				}
+				return "APPROVED"
 			},
-			wantCalls: 2 * (maxReviewRevisions + 1),
+			wantCalls: 10,
 			wantPhase: "plan_draft",
-			wantDraft: "Draft 4",
+			wantDraft: "Draft 5",
 		},
 		{
-			name: "repeated unparseable reviews stop at parse retry cap and preserve draft",
+			name: "more than two unparseable reviews continue until explicit valid decision",
+			reviewResponse: func(reviewCall int) string {
+				if reviewCall <= 3 {
+					return "Looks mostly okay to me."
+				}
+				return "APPROVED"
+			},
+			wantCalls: 5,
+			wantPhase: "plan",
+			wantDraft: "Draft 1",
+		},
+		{
+			name: "more than two disallowed human review decisions continue until valid decision",
+			reviewResponse: func(reviewCall int) string {
+				if reviewCall <= 3 {
+					return "HUMAN REVIEW\nPlease check."
+				}
+				return "APPROVED"
+			},
+			wantCalls: 5,
+			wantPhase: "plan",
+			wantDraft: "Draft 1",
+		},
+		{
+			name:         "enclosing context cancellation stops review loop",
+			cancelAtCall: 3,
 			reviewResponse: func(int) string {
 				return "Looks mostly okay to me."
 			},
-			wantCalls:     1 + maxReviewParseRetries + 1,
-			wantErrSubstr: "did not return a valid decision after 2 retries",
-			wantPhase:     "plan_review",
-			wantDraft:     "Draft 1",
-			wantFindings:  "",
-		},
-		{
-			name: "repeated disallowed human review decisions stop at parse retry cap",
-			reviewResponse: func(int) string {
-				return "HUMAN REVIEW\nPlease check."
-			},
-			wantCalls:     1 + maxReviewParseRetries + 1,
-			wantErrSubstr: "did not return a valid decision after 2 retries",
-			wantPhase:     "plan_review",
-			wantDraft:     "Draft 1",
-			wantFindings:  "",
+			wantCalls: 3,
+			wantErr:   context.Canceled,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			publication := &planPublication{}
 			calls, drafts, reviews := 0, 0, 0
-			plan, question, err := Run(t.Context(), Request{
+			plan, question, err := Run(ctx, Request{
 				Execution:       publication,
 				Backend:         revisionSource{},
 				Now:             time.Now,
@@ -369,8 +387,12 @@ func TestPlanReviewBoundsLoops(t *testing.T) {
 				AutomatedReview: true,
 				Continuation:    &tracker.NativePhaseContinuation{Plan: &tracker.NativePlanState{}},
 				Prompt:          func() (string, error) { return "Draft the plan.", nil },
-				OpenAgent: openStatelessAgent(func(_ context.Context, prompt string) (string, error) {
+				OpenAgent: openStatelessAgent(func(turnCtx context.Context, prompt string) (string, error) {
 					calls++
+					if tc.cancelAtCall > 0 && calls >= tc.cancelAtCall {
+						cancel()
+						return "", turnCtx.Err()
+					}
 					if strings.HasPrefix(prompt, "Independently review") {
 						reviews++
 						return tc.reviewResponse(reviews), nil
@@ -379,15 +401,25 @@ func TestPlanReviewBoundsLoops(t *testing.T) {
 					return "Draft " + string(rune('0'+drafts)), nil
 				}),
 			})
-			if tc.wantErrSubstr != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr) {
-					t.Fatalf("Run() error = %v, want substring %q", err, tc.wantErrSubstr)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("Run() error = %v, want %v", err, tc.wantErr)
 				}
-			} else {
+				if calls != tc.wantCalls {
+					t.Fatalf("calls = %d, want %d", calls, tc.wantCalls)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Run() error = %v, want nil", err)
+			}
+			if tc.humanReview {
 				signal, ok := workpad.SignalFromComment(question, "", "")
-				if err != nil || plan != "" || !ok || signal.Invalid != nil || signal.HumanAction != tracker.PlanApprovalQuestion {
+				if plan != "" || !ok || signal.Invalid != nil || signal.HumanAction != tracker.PlanApprovalQuestion {
 					t.Fatalf("Run() = (%q, %q, %v), want plan approval question", plan, question, err)
 				}
+			} else if plan != tc.wantDraft {
+				t.Fatalf("Run() plan = %q, want %q", plan, tc.wantDraft)
 			}
 			if calls != tc.wantCalls {
 				t.Fatalf("calls = %d, want %d", calls, tc.wantCalls)
@@ -397,9 +429,6 @@ func TestPlanReviewBoundsLoops(t *testing.T) {
 			}
 			if publication.plan.CompletionBody != tc.wantDraft {
 				t.Fatalf("preserved draft = %q, want %q", publication.plan.CompletionBody, tc.wantDraft)
-			}
-			if publication.plan.PlanApproval != tc.wantFindings {
-				t.Fatalf("preserved findings = %q, want %q", publication.plan.PlanApproval, tc.wantFindings)
 			}
 		})
 	}
@@ -431,12 +460,12 @@ func TestPlanReviewCarriesForwardPriorFindings(t *testing.T) {
 					"Do not request changes for stylistic preferences, optional refactors, or speculative edge cases.",
 				},
 				{
-					"Revision 1 of 3.",
+					"Revision 1.",
 					"Prior blocking findings\nAC-1 missing rollback step",
 					"Do not invent new non-blocking concerns or move the goalposts",
 				},
 				{
-					"Revision 2 of 3.",
+					"Revision 2.",
 					"Prior blocking findings\nAC-2 missing nil guard",
 				},
 			},
@@ -466,12 +495,12 @@ func TestPlanReviewCarriesForwardPriorFindings(t *testing.T) {
 					"Do not invent new non-blocking concerns or move the goalposts",
 				},
 				{
-					"Revision 1 of 3.",
+					"Revision 1.",
 					"Prior blocking findings\nAC-3 rollback drops index",
 				},
 			},
 			wantAbsent: [][]string{
-				{"Revision 1 of 3."},
+				{"Revision 1."},
 				{"AC-3 missing migration rollback"},
 			},
 		},
@@ -624,11 +653,11 @@ func TestPlanReviewPreservesRevisedDraftAndResumesReviewWithoutRewrite(t *testin
 		wantErrSubstr    string
 	}{
 		{
-			name: "malformed reviewer answers until cap",
+			name: "malformed reviewer answers before interruption",
 			secondReviewFail: func() (string, error) {
-				return "Still thinking about it.", nil
+				return "", interrupted
 			},
-			wantErrSubstr: "did not return a valid decision after 2 retries",
+			wantErr: interrupted,
 		},
 		{
 			name: "reviewer provider interruption",

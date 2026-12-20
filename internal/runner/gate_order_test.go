@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/failureattribution"
@@ -1620,6 +1622,92 @@ func TestValidateNativeChangePreservesFatalSiblingErrorAfterEarlierError(t *test
 	}
 	if !strings.Contains(err.Error(), "audit input unavailable") {
 		t.Fatalf("validateNativeChange() error = %v, want earlier audit error preserved", err)
+	}
+}
+
+func TestMergeValidatorCleanupError(t *testing.T) {
+	t.Parallel()
+	siblingCtx, cancelSibling := context.WithCancelCause(t.Context())
+	cancelSibling(errSiblingEvaluationCanceled)
+
+	primaryFailure := backendcapacity.NewError(
+		backendcapacity.Scope{},
+		backendcapacity.Details{Type: backendcapacity.ErrorTypeTransientOverload, Kind: backendcapacity.StartupTimeoutKind},
+		context.DeadlineExceeded,
+	)
+	fatalCleanup := errors.New("permission denied removing scratch")
+	reapFailure := errors.New("live worker process survived")
+
+	for _, tc := range []struct {
+		name               string
+		primary            error
+		reap               error
+		scratch            error
+		cache              error
+		wantMergedNil      bool
+		wantDiagNonNil     bool
+		wantErrTarget      error
+		wantSiblingSwallow bool
+	}{
+		{
+			name:           "success plus benign cleanup noise stays successful with diagnostic",
+			scratch:        fmt.Errorf("cleanup worker scratch: %w", os.ErrNotExist),
+			cache:          fmt.Errorf("close cache lock: %w", os.ErrClosed),
+			wantMergedNil:  true,
+			wantDiagNonNil: true,
+		},
+		{
+			name:           "primary failure plus benign cleanup noise preserves primary classification",
+			primary:        primaryFailure,
+			scratch:        os.ErrNotExist,
+			cache:          os.ErrClosed,
+			wantDiagNonNil: true,
+			wantErrTarget:  primaryFailure,
+		},
+		{
+			name:          "cancellation plus independent fatal cleanup failure preserves fatal cause",
+			primary:       context.Canceled,
+			reap:          reapFailure,
+			scratch:       errors.Join(os.ErrClosed, fatalCleanup),
+			wantErrTarget: fatalCleanup,
+		},
+		{
+			name:          "single wrapper around joined benign and fatal error preserves fatal cause",
+			scratch:       fmt.Errorf("cleanup worker scratch: %w", errors.Join(os.ErrClosed, fatalCleanup)),
+			wantErrTarget: fatalCleanup,
+		},
+		{
+			name:           "success plus worker reap failure keeps primary success with diagnostic",
+			reap:           reapFailure,
+			wantMergedNil:  true,
+			wantDiagNonNil: true,
+		},
+		{
+			name:          "primary failure plus worker reap failure retains ErrWorkerProcessReap",
+			primary:       primaryFailure,
+			reap:          reapFailure,
+			wantErrTarget: ErrWorkerProcessReap,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			merged, diag := mergeValidatorCleanupError(tc.primary, tc.reap, tc.scratch, tc.cache)
+			if tc.wantMergedNil && merged != nil {
+				t.Fatalf("merged = %v, want nil", merged)
+			}
+			if !tc.wantMergedNil && merged == nil {
+				t.Fatal("merged = nil, want non-nil")
+			}
+			if tc.wantDiagNonNil && diag == nil {
+				t.Fatal("diagnostic = nil, want non-nil")
+			}
+			if tc.wantErrTarget != nil && !errors.Is(merged, tc.wantErrTarget) {
+				t.Fatalf("merged = %v, want %v", merged, tc.wantErrTarget)
+			}
+			if tc.primary == context.Canceled && isSiblingEvaluationCanceled(siblingCtx, merged) != tc.wantSiblingSwallow {
+				t.Fatalf("isSiblingEvaluationCanceled(%v) = %v, want %v", merged, isSiblingEvaluationCanceled(siblingCtx, merged), tc.wantSiblingSwallow)
+			}
+		})
 	}
 }
 

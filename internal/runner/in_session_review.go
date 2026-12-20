@@ -29,7 +29,6 @@ import (
 const (
 	requestReviewToolName     = "request_review"
 	requestReviewMaxDiffBytes = 64 << 10
-	requestReviewDefaultTime  = 10 * time.Minute
 )
 
 type requestReviewArgs struct {
@@ -38,10 +37,13 @@ type requestReviewArgs struct {
 }
 
 type requestReviewResponse struct {
-	BackendID   string `json:"backend_id"`
-	BackendKind string `json:"backend_kind"`
-	Model       string `json:"model"`
-	Review      string `json:"review"`
+	BackendID      string `json:"backend_id"`
+	BackendKind    string `json:"backend_kind"`
+	Model          string `json:"model"`
+	Review         string `json:"review"`
+	Truncated      bool   `json:"truncated,omitempty"`
+	TotalBytes     int    `json:"total_bytes,omitempty"`
+	FullReviewPath string `json:"full_review_path,omitempty"`
 }
 
 func (r *Runner) hasConfiguredReviewStage() bool {
@@ -104,10 +106,10 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 	agentSel := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: agentselect.SelectionRequest{Issue: req.Issue}, Process: processReq, BaseModel: baseModel, Role: RoleReview, Config: workflow.Config, BackendConfig: backendCfg, Backend: backend})
 	if agentSel.Err != nil {
 		classified := r.classifyCapacityError(backend, selection, backendCfg, agentidentity.Identity{}, agentSel.Err, nil, r.now())
-		if isClassifiedStartupFailure(classified) {
-			return AgentToolResult{}, classified
+		if isClassifiedStartupFailure(classified) && r.logger != nil {
+			r.logger.Warn("in-session review model resolution failed", "backend_id", selection.BackendID, "backend_kind", backendCfg.Kind, "error", classified)
 		}
-		return AgentToolResult{Content: fmt.Sprintf("resolve review model: %v", agentSel.Err), Success: false}, nil
+		return AgentToolResult{Content: fmt.Sprintf("resolve review model: %v", classified), Success: false}, nil
 	}
 	model := agentselect.EffectiveModel("", agentSel.Model, baseModel)
 	modelProvider, serviceTier, effort := agentselect.AgentTurnIdentityOptions(backendCfg)
@@ -131,17 +133,18 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 
 	prompt := buildInSessionReviewPrompt(req.Issue.Identifier, req.Issue.Title, req.Issue.Description, args.Summary, args.Focus, statusText, diffText, diffTruncated)
 	reviewTimeout := durationFromMillis(workflow.Config.Gate.Validator.TurnTimeoutMS)
-	if reviewTimeout <= 0 {
-		reviewTimeout = requestReviewDefaultTime
-	}
-	reviewCtx, cancel := context.WithTimeout(ctx, reviewTimeout)
-	defer cancel()
 
 	// Antigravity cannot enforce ReadOnly mode; the standalone snapshot has no .git directory
 	// and is deleted immediately after the turn, protecting the caller's workspace and Git refs.
 	readOnly := agentselect.BackendSupportsReadOnly(backendCfg)
 	agentConfig := workflow.Config.Agent
-	reviewText, err := r.generateTextTurn(reviewCtx, backend, AgentTurnRequest{
+	scratchDir := ""
+	if req.activeScratchDir != nil {
+		if ptr := req.activeScratchDir.Load(); ptr != nil {
+			scratchDir = strings.TrimSpace(*ptr)
+		}
+	}
+	reviewText, reviewTruncated, reviewTotalBytes, reviewSpillPath, err := r.generateBoundedTextTurn(ctx, backend, AgentTurnRequest{
 		Workspace:       snapshotDir,
 		TempDir:         os.TempDir(),
 		Prompt:          prompt,
@@ -152,21 +155,26 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 		ReadOnly:        readOnly,
 		MaxTurns:        agentConfig.MaxTurns,
 		TurnTimeout:     reviewTimeout,
-		MaxDuration:     reviewTimeout,
-	}, req.Execution, backendCfg.Kind, requestReviewMaxDiffBytes, nil)
+	}, req.Execution, backendCfg.Kind, requestReviewMaxDiffBytes, scratchDir, nil)
 	if err != nil {
 		classified := r.classifyCapacityError(backend, selection, backendCfg, agentidentity.Identity{}, err, nil, r.now())
-		if isClassifiedStartupFailure(classified) {
-			return AgentToolResult{}, classified
+		if isClassifiedStartupFailure(classified) && r.logger != nil {
+			r.logger.Warn("in-session review turn failed", "backend_id", selection.BackendID, "backend_kind", backendCfg.Kind, "model", model, "error", classified)
 		}
-		return AgentToolResult{Content: fmt.Sprintf("review turn failed (%s/%s): %v", backendCfg.Kind, model, err), Success: false}, nil
+		return AgentToolResult{Content: fmt.Sprintf("review turn failed (%s/%s): %v", backendCfg.Kind, model, classified), Success: false}, nil
 	}
-	encoded, err := json.Marshal(requestReviewResponse{
+	resp := requestReviewResponse{
 		BackendID:   selection.BackendID,
 		BackendKind: backendCfg.Kind,
 		Model:       model,
 		Review:      strings.TrimSpace(reviewText),
-	})
+		Truncated:   reviewTruncated,
+	}
+	if reviewTruncated {
+		resp.TotalBytes = reviewTotalBytes
+		resp.FullReviewPath = reviewSpillPath
+	}
+	encoded, err := json.Marshal(resp)
 	if err != nil {
 		return AgentToolResult{Content: fmt.Sprintf("encode review response: %v", err), Success: false}, nil
 	}
@@ -297,11 +305,8 @@ func buildInSessionReviewPrompt(identifier, title, description, summary, focus, 
 }
 
 const (
-	runRemoteCheckToolName         = "run_remote_check"
-	runRemoteCheckExecutionTimeout = 30 * time.Minute
-	runRemoteCheckQueueTimeout     = 30 * time.Minute
-	runRemoteCheckDefaultAttempts  = 2
-	remoteCheckHeartbeatInterval   = 15 * time.Second
+	runRemoteCheckToolName       = "run_remote_check"
+	remoteCheckHeartbeatInterval = 15 * time.Second
 )
 
 var (
@@ -405,9 +410,7 @@ func (r *Runner) handleRunRemoteCheck(ctx context.Context, req *RunRequest, call
 		RequiredGoVersion:  args.RequiredGoVersion,
 		AllowReceiptReuse:  !snap.Dirty && args.RequiredOS != "" && args.RequiredArch != "",
 	}, remotecheck.SubmitOptions{
-		ExecutionTimeout: runRemoteCheckExecutionTimeout,
-		QueueTimeout:     runRemoteCheckQueueTimeout,
-		OnPoll:           r.remoteCheckPollHeartbeat(checkCtx, cancel, req, nativeRuntimePhase(*req)),
+		OnPoll: r.remoteCheckPollHeartbeat(checkCtx, cancel, req, nativeRuntimePhase(*req)),
 	})
 	if err != nil {
 		return AgentToolResult{Content: fmt.Sprintf("remote check job failed: %v", err), Success: false}, nil
@@ -539,9 +542,7 @@ func (r *Runner) runRemoteValidationCommand(ctx context.Context, req *RunRequest
 		RequiredCapability: "gate",
 		AllowReceiptReuse:  true,
 	}, remotecheck.SubmitOptions{
-		ExecutionTimeout: runRemoteCheckExecutionTimeout,
-		QueueTimeout:     runRemoteCheckQueueTimeout,
-		OnPoll:           r.remoteCheckPollHeartbeat(checkCtx, cancel, req, "finalizing"),
+		OnPoll: r.remoteCheckPollHeartbeat(checkCtx, cancel, req, "finalizing"),
 	})
 	if err != nil {
 		return gate.CommandResult{}, fmt.Errorf("%w: %w", ErrRemoteValidationInfrastructure, err)

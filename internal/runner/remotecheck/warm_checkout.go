@@ -16,8 +16,6 @@ import (
 	"time"
 )
 
-const defaultMaxLockfileBytes int64 = 16 << 20
-
 var defaultLockfiles = []string{
 	"go.sum",
 	"package-lock.json",
@@ -212,10 +210,7 @@ func existingAncestor(path string) string {
 }
 
 func (w *WarmCheckout) maxLockfileBytes() int64 {
-	if w.MaxLockfileBytes > 0 {
-		return w.MaxLockfileBytes
-	}
-	return defaultMaxLockfileBytes
+	return w.MaxLockfileBytes
 }
 
 func (w *WarmCheckout) computeLockfileDigest(ctx context.Context) (digest string, retErr error) {
@@ -264,7 +259,7 @@ func hashLockfile(ctx context.Context, root *os.Root, rel string, maxBytes int64
 	if !lstatInfo.Mode().IsRegular() {
 		return fmt.Errorf("hash lockfile %s: non-regular file (%s)", rel, lstatInfo.Mode().Type())
 	}
-	if lstatInfo.Size() > maxBytes {
+	if maxBytes > 0 && lstatInfo.Size() > maxBytes {
 		return fmt.Errorf("hash lockfile %s: size %d exceeds max %d bytes", rel, lstatInfo.Size(), maxBytes)
 	}
 
@@ -285,7 +280,7 @@ func hashLockfile(ctx context.Context, root *os.Root, rel string, maxBytes int64
 	if !fstatInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fstatInfo) {
 		return fmt.Errorf("hash lockfile %s: non-regular or replaced file", rel)
 	}
-	if fstatInfo.Size() > maxBytes {
+	if maxBytes > 0 && fstatInfo.Size() > maxBytes {
 		return fmt.Errorf("hash lockfile %s: size %d exceeds max %d bytes", rel, fstatInfo.Size(), maxBytes)
 	}
 
@@ -297,15 +292,17 @@ func hashLockfile(ctx context.Context, root *os.Root, rel string, maxBytes int64
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("hash lockfile %s: %w", rel, err)
 		}
-		remaining := maxBytes - written + 1
 		chunk := buf
-		if remaining < int64(len(chunk)) {
-			chunk = buf[:remaining]
+		if maxBytes > 0 {
+			remaining := maxBytes - written + 1
+			if remaining < int64(len(chunk)) {
+				chunk = buf[:remaining]
+			}
 		}
 		n, readErr := f.Read(chunk)
 		if n > 0 {
 			written += int64(n)
-			if written > maxBytes {
+			if maxBytes > 0 && written > maxBytes {
 				return fmt.Errorf("hash lockfile %s: exceeds max %d bytes", rel, maxBytes)
 			}
 			_, _ = h.Write(chunk[:n])

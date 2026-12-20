@@ -14,7 +14,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
-	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -71,7 +70,6 @@ func (req RunRequest) setPhaseProvider(ctx context.Context, requirement provider
 
 const (
 	maxPlanBytes               = 64 << 10
-	maxPlanSizeRepairs         = 2
 	planSizeRepairResumePrompt = "Your previous response exceeded the 64 KiB (65,536 byte) output limit. Return a shorter, more concise version of the same response that fits strictly under 64 KiB of Markdown without omitting key files, changes, or verification steps."
 	planSizeRepairPrompt       = "Your previous attempt exceeded the 64 KiB (65,536 byte) output limit. Produce a shorter, more concise response that fits strictly under 64 KiB of Markdown without omitting key files, changes, or verification steps."
 )
@@ -105,7 +103,7 @@ func (s *planPhaseSession) Turn(ctx context.Context, prompt string) (string, err
 	if s.Resumable() {
 		request.Resume = s.resume
 	}
-	for repair := 0; ; repair++ {
+	for {
 		if err := s.agent.validate(ctx); err != nil {
 			return "", err
 		}
@@ -135,7 +133,7 @@ func (s *planPhaseSession) Turn(ctx context.Context, prompt string) (string, err
 		if s.agent.canResume && !agentResumeEmpty(turnResume) {
 			s.resume = turnResume
 		}
-		if err == nil || !isIsolatedGeneratedTextLimitError(err) || repair >= maxPlanSizeRepairs || (s.agent.ctxErr != nil && s.agent.ctxErr() != nil) || ctx.Err() != nil {
+		if err == nil || !isIsolatedGeneratedTextLimitError(err) || (s.agent.ctxErr != nil && s.agent.ctxErr() != nil) || ctx.Err() != nil {
 			return text, err
 		}
 		request = s.agent.turn
@@ -186,9 +184,6 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 	}
 	agentConfig := workflow.Config.Agent
 	timeout := durationFromMillis(workflow.Config.Agent.MaxTurnDurationMS)
-	if timeout <= 0 {
-		timeout = sessiontimeout.DefaultTurn
-	}
 	turn := AgentTurnRequest{Workspace: info.Path, ReadOnly: true, MaxTurns: agentConfig.MaxTurns, MaxDuration: timeout,
 		Model: model, ModelProvider: modelProvider, ServiceTier: tier, ReasoningEffort: effort, Environment: environment,
 		MaxRSSBytes: r.maxAgentRSSBytes, RSSPollInterval: r.rssPollInterval, processRSS: r.processRSS}

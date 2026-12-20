@@ -997,10 +997,17 @@ func runAgentBackendTurnWithToolsUsingLimitPreservingScratch(
 		return AgentTurnResult{}, nil, fmt.Errorf("prepare worker scratch: %w", err)
 	}
 	request.TempDir = tempDir
+	if request.activeScratchDir != nil {
+		dir := tempDir
+		request.activeScratchDir.Store(&dir)
+	}
 	if !request.ReadOnly {
 		request.ExtraWritableRoots = append(slices.Clone(request.ExtraWritableRoots), tempDir)
 	}
 	cleanupScratch := func() error {
+		if request.activeScratchDir != nil {
+			request.activeScratchDir.Store(nil)
+		}
 		if cleanupErr := workspace.CleanupWorkerScratch(context.WithoutCancel(ctx), workspacePath, tempDir); cleanupErr != nil {
 			return fmt.Errorf("cleanup worker scratch: %w", cleanupErr)
 		}
@@ -1142,6 +1149,7 @@ func (r *Runner) runAgentTurn(
 		turnRequest.Resume = AgentResume{}
 	}
 	turnRequest.reserveScratch = r.reserveSessionWorkerScratch(detentSessionID, info.Path, "")
+	turnRequest.activeScratchDir = runRequest.activeScratchDir
 	providerResume := turnRequest.Resume
 	usage := runobserve.NewSessionTokenUsageWithBaseline(!agentResumeEmpty(providerResume), runRequest.resumedThreadBaseline)
 	usageReport := &turnUsageReporter{startedAt: r.now(), sourceID: sessionUsageSourceID(detentSessionID, runRequest.sessionUsageTurn)}
@@ -1171,19 +1179,7 @@ func (r *Runner) runAgentTurn(
 			r.logger.Warn("turn observation deferred", "issue_id", runRequest.Issue.ID, "error", err)
 		})
 	}
-	turnCtx, cancelTurn := context.WithCancelCause(turnCtx)
-	defer cancelTurn(nil)
 	toolHandler := runRequest.AgentToolHandler
-	if toolHandler != nil {
-		baseHandler := toolHandler
-		toolHandler = func(toolCtx context.Context, call AgentToolCall) (AgentToolResult, error) {
-			res, err := baseHandler(toolCtx, call)
-			if isClassifiedStartupFailure(err) {
-				cancelTurn(err)
-			}
-			return res, err
-		}
-	}
 	var liveDiff atomic.Pointer[liveDiffSnapshot]
 	if observe != nil && runRequest.OnUsageUpdate != nil {
 		var diffProgress agentRunProgress
@@ -1301,15 +1297,6 @@ func (r *Runner) runAgentTurn(
 
 		return nil
 	}), r.turnLimit)
-	if cause := context.Cause(turnCtx); isClassifiedStartupFailure(cause) {
-		if turnErr == nil || !isClassifiedStartupFailure(turnErr) {
-			if errors.Is(turnErr, context.Canceled) {
-				turnErr = cause
-			} else {
-				turnErr = errors.Join(cause, turnErr)
-			}
-		}
-	}
 	if finishObservations != nil {
 		turnErr = errors.Join(turnErr, sanitizeGuardCancellation(turnErr, finishObservations()))
 	}
@@ -4118,6 +4105,51 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 	}
 }
 
+func isPureBenignCleanupNoise(err error) bool {
+	if err == nil {
+		return true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		for _, sub := range errs {
+			if !isPureBenignCleanupNoise(sub) {
+				return false
+			}
+		}
+		return true
+	}
+	if inner := errors.Unwrap(err); inner != nil {
+		return isPureBenignCleanupNoise(inner)
+	}
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrClosed)
+}
+
+func mergeValidatorCleanupError(primaryErr, workerReapErr, scratchCleanupErr, cacheReleaseErr error) (merged error, diagnostic error) {
+	merged = primaryErr
+	if workerReapErr != nil {
+		reapErr := fmt.Errorf("%w: %w", ErrWorkerProcessReap, workerReapErr)
+		if primaryErr != nil {
+			merged = errors.Join(merged, reapErr)
+		} else {
+			diagnostic = errors.Join(diagnostic, reapErr)
+		}
+	}
+	for _, cleanupErr := range []error{scratchCleanupErr, cacheReleaseErr} {
+		if cleanupErr == nil {
+			continue
+		}
+		if isPureBenignCleanupNoise(cleanupErr) {
+			diagnostic = errors.Join(diagnostic, cleanupErr)
+			continue
+		}
+		merged = errors.Join(merged, cleanupErr)
+	}
+	return merged, diagnostic
+}
+
 func isClassifiedStartupFailure(err error) bool {
 	capacity, ok := backendcapacity.As(err)
 	return ok && backendcapacity.IsStartupFailureKind(capacity.Details.Kind)
@@ -4221,13 +4253,8 @@ func (s *runnerRun) retryAfterResumeFailure(ctx context.Context, sessionCtx cont
 	execution.err = s.r.classifyCapacityError(s.backend, s.selection, s.backendConfig, execution.result.RuntimeIdentity, execution.err, execution.result.RateLimits, s.runStartedAt)
 }
 
-const (
-	maxCompletionFormatRepairs = 2
-	maxValidatorFormatRepairs  = 2
-)
-
 func (s *runnerRun) handleCompletionFormatRepair(ctx context.Context, sessionCtx context.Context, execution *agentTurnExecution) bool {
-	if execution.err != nil || execution.cleanupErr != nil || s.formatRepairs >= maxCompletionFormatRepairs {
+	if execution.err != nil || execution.cleanupErr != nil {
 		return false
 	}
 	if execution.result.FinalState != "" && execution.result.FinalState != FinalStateCompleted && execution.result.FinalState != FinalStateNeedsHumanAttention {
@@ -5529,7 +5556,12 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	if err != nil {
 		return gate.ValidatorResult{}, fmt.Errorf("%w: acquire managed Go build cache: %w", ErrValidatorInfrastructure, err)
 	}
-	defer func() { returnErr = errors.Join(returnErr, releaseCache()) }()
+	cacheReleased := false
+	defer func() {
+		if !cacheReleased {
+			returnErr = errors.Join(returnErr, releaseCache())
+		}
+	}()
 	sessionID, sessionStarted, err := r.startSession(ctx, runReq, startedAt, runtimeIdentity, store.AgentResumeState{}, "", "")
 	if err != nil {
 		return gate.ValidatorResult{}, err
@@ -5755,15 +5787,15 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 			},
 		)
 		scratchCleanupErr = errors.Join(scratchCleanupErr, cleanupWorkerScratchAfterProcessReap(cleanupScratch, workerReapErr))
-		if turnErr != nil || workerReapErr != nil || turnIdentityErr != nil {
+		if turnErr != nil || turnIdentityErr != nil {
 			break
 		}
 		var formatDiag validatorFormatDiagnostic
 		validation, formatDiag, parseErr = validateValidatorOutput(output.String(), criteria)
-		if parseErr == nil && formatDiag.promptDetail == "" {
+		if (parseErr == nil && formatDiag.promptDetail == "") || workerReapErr != nil {
 			break
 		}
-		if repairAttempt >= maxValidatorFormatRepairs || turnCtx.Err() != nil {
+		if turnCtx.Err() != nil {
 			break
 		}
 		resume := AgentResume{ThreadID: turnResult.ThreadID, SessionID: turnResult.SessionID}
@@ -5825,11 +5857,19 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		cause = sanitizeGuardCancellation(turnErr, cause)
 		turnErr = errors.Join(firstCancellationCause(turnErr, cause, "runner.session"), turnErr, cause)
 	}
-	if turnErr != nil && workerReapErr != nil {
-		turnErr = errors.Join(turnErr, fmt.Errorf("%w: %w", ErrWorkerProcessReap, workerReapErr))
+	if turnErr != nil {
+		turnErr = r.classifyCapacityError(backend, selection, backendConfig, runResult.RuntimeIdentity, turnErr, runResult.RateLimits, runStartedAt)
 	}
-	turnErr = errors.Join(turnErr, scratchCleanupErr, releaseCache())
-	turnErr = r.classifyCapacityError(backend, selection, backendConfig, runResult.RuntimeIdentity, turnErr, runResult.RateLimits, runStartedAt)
+	cacheReleased = true
+	var cleanupDiagnostic error
+	turnErr, cleanupDiagnostic = mergeValidatorCleanupError(turnErr, workerReapErr, scratchCleanupErr, releaseCache())
+	if cleanupDiagnostic != nil {
+		r.logWorkerEventLevel(slog.LevelWarn, req.Issue, "worker_check_cleanup_diagnostic",
+			telemetry.DetentSessionIDKey, sessionID,
+			"workspace_path", info.Path,
+			"error", cleanupDiagnostic,
+		)
+	}
 	checkFinishedAttrs := []any{
 		"workspace_path", info.Path,
 		"detent_session_id", sessionID,

@@ -55,7 +55,7 @@ func TestProbeRunnerProviderAuthAntigravity(t *testing.T) {
 				t.Fatalf("probeBackendSignIn = %v", err)
 			}
 			if err != nil {
-				if problem := backendReadinessProblem("example-project/agy", backend.Kind, isolation.NativeTrusted, runtime.GOOS, err); problem.Message != "not signed in" || problem.FixCommand != "agy" || !strings.Contains(problem.FixHint, "options.home") {
+				if problem := backendReadinessProblem("example-project/agy", backend.Kind, isolation.NativeTrusted, runtime.GOOS, err); problem.Message != "not signed in" || problem.FixCommand != "detent hub runner login agy" || !strings.Contains(problem.FixHint, "Sign in on this runner") {
 					t.Fatalf("problem = %+v", problem)
 				}
 			}

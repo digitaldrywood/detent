@@ -41,6 +41,10 @@ func doctorReviewFlowWorkflowFindings(projectID string, workflowPath string, cfg
 	return doctor.ReviewFlowWorkflowFindings(projectID, workflowPath, cfg, prompt)
 }
 
+func doctorObsoleteGateLimitFindings(projectID string, configPath string, raw []byte) []doctorWorkflowOptimizationFinding {
+	return doctor.ObsoleteGateLimitFindings(projectID, configPath, raw)
+}
+
 func doctorWorkflowWorkerModelChoice(cfg workflowconfig.Config) doctorWorkflowModelChoice {
 	return doctor.WorkflowWorkerModelChoice(cfg)
 }

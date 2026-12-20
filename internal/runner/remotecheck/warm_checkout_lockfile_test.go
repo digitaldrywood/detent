@@ -177,3 +177,22 @@ func TestWarmCheckoutComputeLockfileDigestHonorsContextCancel(t *testing.T) {
 		t.Fatalf("computeLockfileDigest() error = %v, want context.Canceled", err)
 	}
 }
+
+func TestWarmCheckoutComputeLockfileDigestStreamsPastSixteenMiB(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	const size = (16 << 20) + 1024
+	data := bytes.Repeat([]byte("lockfile-line\n"), size/len("lockfile-line\n")+1)[:size]
+	if err := os.WriteFile(filepath.Join(dir, "go.sum"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wc := &WarmCheckout{Dir: dir, Lockfiles: []string{"go.sum"}}
+	got, err := wc.computeLockfileDigest(t.Context())
+	if err != nil {
+		t.Fatalf("computeLockfileDigest(>16MiB) error = %v, want nil", err)
+	}
+	if len(got) != 64 {
+		t.Fatalf("digest = %q, want 64-char sha256 hex", got)
+	}
+}
