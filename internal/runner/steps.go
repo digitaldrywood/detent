@@ -44,6 +44,17 @@ func (e *stepError) NativeTerminalFailure() tracker.NativeTerminalFailure {
 	if errors.As(e.err, &carrier) {
 		inner := carrier.NativeTerminalFailure()
 		failure.Publication, failure.Rejection = inner.Publication, inner.Rejection
+		if inner.Provider != "" {
+			failure.Provider = inner.Provider
+			failure.Operation = inner.Operation
+			failure.RPCCode = inner.RPCCode
+			failure.ProviderCode = inner.ProviderCode
+			failure.MaxChars = inner.MaxChars
+			failure.ActualChars = inner.ActualChars
+		}
+		if inner.ErrorClass == "provider_refusal" {
+			failure.ErrorClass = inner.ErrorClass
+		}
 	}
 	return failure
 }

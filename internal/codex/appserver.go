@@ -355,6 +355,7 @@ type Update struct {
 	RuntimeIdentity     agentidentity.Identity
 	BackendErrorBody    string
 	BackendErrorMessage string
+	ProviderCode        string
 	Tokens              TokenUsage
 	RateLimits          *RateLimitSnapshot
 	Payload             json.RawMessage
@@ -1421,10 +1422,7 @@ func (s *AppServer) streamTurn(
 		if err != nil {
 			if authority.Err() == nil {
 				if update, confirmed := s.reconcileTerminalTurn(authority, threadID, turnID); confirmed {
-					if err := emitUpdate(update, onUpdate); err != nil {
-						return false, err
-					}
-					return update.Status != "interrupted" || ctx.Err() == nil, finishProviderTurn(update)
+					return deliverTerminalTurn(ctx, update, onUpdate, true)
 				}
 			}
 			return false, fmt.Errorf("stream turn: %w", err)
@@ -1434,13 +1432,10 @@ func (s *AppServer) streamTurn(
 			if legacy.retry {
 				continue
 			}
-			if legacy.failure != nil {
-				return true, legacy.failure
+			if legacy.suppressUpdate {
+				return true, finishProviderTurn(legacy.update)
 			}
-			if err := emitUpdate(legacy.update, onUpdate); err != nil {
-				return false, err
-			}
-			return legacy.update.Status != "interrupted" || ctx.Err() == nil, finishProviderTurn(legacy.update)
+			return deliverTerminalTurn(ctx, legacy.update, onUpdate, true)
 		}
 
 		if !snapshotRequested && finalAnswerForTurn(msg, threadID, turnID) {
@@ -1451,10 +1446,7 @@ func (s *AppServer) streamTurn(
 		}
 		if snapshotRequested && msg.Method == "" && requestIDMatches(msg.ID, threadReadRequestID) {
 			if update, confirmed := terminalTurnSnapshot(msg.Result, threadID, turnID); confirmed {
-				if err := emitUpdate(update, onUpdate); err != nil {
-					return false, err
-				}
-				return update.Status != "interrupted" || ctx.Err() == nil, finishProviderTurn(update)
+				return deliverTerminalTurn(ctx, update, onUpdate, true)
 			}
 		}
 
@@ -1483,30 +1475,32 @@ func (s *AppServer) streamTurn(
 		update.AuxiliaryTurn = !turnUpdateMatches(update, threadID, turnID)
 		if update.Type == UpdateTurnCompleted {
 			if update.ThreadID == "" || update.TurnID == "" || update.Status == "" {
-				if !update.AuxiliaryTurn && update.Status == "failed" && update.BackendErrorBody != "" {
+				if !update.AuxiliaryTurn && (update.Status == "failed" && update.BackendErrorBody != "" || update.ProviderCode != "") {
 					update.NonActivity = true
-					if err := emitUpdate(update, onUpdate); err != nil {
-						return false, err
-					}
-					return false, finishProviderTurn(update)
+					return deliverTerminalTurn(ctx, update, onUpdate, false)
 				}
 				continue
 			}
 			if !update.AuxiliaryTurn {
-				if failure := earlyTurnFailure(msg, threadID, turnID); failure != nil && failure.ProviderCode != "other" {
-					return true, failure
-				}
+				update.NonActivity = update.ThreadID != threadID || update.TurnID != turnID || !observeTurnActivity(lifetime, update)
+				return deliverTerminalTurn(ctx, update, onUpdate, true)
 			}
 		}
 		update.NonActivity = update.ThreadID != threadID || update.TurnID != turnID || !observeTurnActivity(lifetime, update)
 		if err := emitUpdate(update, onUpdate); err != nil {
 			return false, err
 		}
-		if update.Type != UpdateTurnCompleted || update.AuxiliaryTurn {
-			continue
-		}
-		return update.Status != "interrupted" || ctx.Err() == nil, finishProviderTurn(update)
 	}
+}
+
+func deliverTerminalTurn(ctx context.Context, update Update, onUpdate func(Update) error, confirmed bool) (bool, error) {
+	if update.ProviderCode != "" {
+		return confirmed, finishProviderTurn(update)
+	}
+	if err := emitUpdate(update, onUpdate); err != nil {
+		return false, err
+	}
+	return confirmed && (update.Status != "interrupted" || ctx.Err() == nil), finishProviderTurn(update)
 }
 
 func observeTurnActivity(lifetime *sessiontimeout.Session, update Update) bool {
@@ -2300,6 +2294,7 @@ func updateFromMessage(msg Message) (Update, bool, error) {
 			Type    string          `json:"type"`
 			Status  any             `json:"status"`
 			Error   json.RawMessage `json:"error"`
+			Code    json.RawMessage `json:"codex_error_info"`
 			Message string          `json:"message"`
 			Model   string          `json:"model"`
 		}
@@ -2313,6 +2308,7 @@ func updateFromMessage(msg Message) (Update, bool, error) {
 			status = turnCompletedTopLevelStatus(params.Status, params.Error, params.Type)
 		}
 		errorBody, errorMessage := turnCompletedBackendError(params.Error, params.Turn.Error, params.Message, params.Turn.Message, msg.Params)
+		providerCode := firstNonBlank(turnErrorCode(params.Error), turnErrorCode(params.Turn.Error), decodeTurnErrorCode(params.Code))
 		if status != "" && !strings.EqualFold(status, "completed") && errorBody == "" && errorMessage == "" {
 			errorBody = turnCompletedMissingErrorBody(status)
 			if strings.EqualFold(status, "interrupted") {
@@ -2330,6 +2326,7 @@ func updateFromMessage(msg Message) (Update, bool, error) {
 			Model:               firstNonBlank(params.Turn.Model, params.Model),
 			BackendErrorBody:    errorBody,
 			BackendErrorMessage: errorMessage,
+			ProviderCode:        providerCode,
 			Payload:             rawPayload(msg),
 		}, true, nil
 	default:

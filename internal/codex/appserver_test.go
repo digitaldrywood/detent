@@ -35,20 +35,22 @@ func TestAppServerEarlyTurnRejection(t *testing.T) {
 	for _, tt := range []struct {
 		name, method, params, code string
 		ignored                    bool
+		wantCapacity               bool
+		wantCapacityType           backendcapacity.ErrorType
 	}{
-		{"completed", "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"failed","error":{"codexErrorInfo":"usageLimitExceeded","message":"private-prompt"}}}`, "usage_limit_exceeded", false},
-		{"error", "error", `{"threadId":"thread-1","error":{"codexErrorInfo":"unauthorized","message":"private-prompt"},"willRetry":false}`, "unauthorized", false},
-		{"legacy", "codex/event/task_complete", `{"id":"turn-1","msg":{"type":"task_complete","codex_error_info":"usage_limit_exceeded","message":"private-prompt"}}`, "usage_limit_exceeded", false},
-		{"object code", "error", `{"error":{"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":503,"body":"private-prompt"}},"message":"private-prompt"}}`, "http_connection_failed", false},
-		{"untyped terminal", "turn/completed", `{"turn":{"status":"failed","error":{"message":"private-prompt"}}}`, "other", false},
-		{"legacy direct", "task_complete", `{"codex_error_info":"usage_limit_exceeded","message":"private-prompt"}`, "usage_limit_exceeded", false},
-		{"unknown code", "error", `{"error":{"codexErrorInfo":"private-prompt","message":"private-prompt"}}`, "other", false},
-		{"retry", "error", `{"error":{"codexErrorInfo":"usageLimitExceeded"},"willRetry":true}`, "", true},
-		{"other turn", "turn/completed", `{"threadId":"thread-1","turn":{"id":"stale-turn","status":"failed","error":{"codexErrorInfo":"usageLimitExceeded"}}}`, "", true},
-		{"other thread", "turn/completed", `{"threadId":"other","turn":{"status":"failed","error":{"codexErrorInfo":"usageLimitExceeded"}}}`, "", true},
+		{"completed", "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"failed","error":{"codexErrorInfo":"usageLimitExceeded","message":"private-prompt"}}}`, "usage_limit_exceeded", false, true, backendcapacity.ErrorTypeUsageLimit},
+		{"error", "error", `{"threadId":"thread-1","error":{"codexErrorInfo":"unauthorized","message":"private-prompt"},"willRetry":false}`, "unauthorized", false, false, ""},
+		{"legacy", "codex/event/task_complete", `{"id":"turn-1","msg":{"type":"task_complete","codex_error_info":"usage_limit_exceeded","message":"private-prompt"}}`, "usage_limit_exceeded", false, true, backendcapacity.ErrorTypeUsageLimit},
+		{"object code", "error", `{"error":{"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":503,"body":"private-prompt"}},"message":"private-prompt"}}`, "http_connection_failed", false, true, backendcapacity.ErrorTypeTransientOverload},
+		{"untyped terminal", "turn/completed", `{"turn":{"status":"failed","error":{"message":"private-prompt"}}}`, "", false, false, ""},
+		{"legacy direct", "task_complete", `{"codex_error_info":"usage_limit_exceeded","message":"private-prompt"}`, "usage_limit_exceeded", false, true, backendcapacity.ErrorTypeUsageLimit},
+		{"unknown code", "error", `{"error":{"codexErrorInfo":"private-prompt","message":"private-prompt"}}`, "other", false, false, ""},
+		{"retry", "error", `{"error":{"codexErrorInfo":"usageLimitExceeded"},"willRetry":true}`, "", true, false, ""},
+		{"other turn", "turn/completed", `{"threadId":"thread-1","turn":{"id":"stale-turn","status":"failed","error":{"codexErrorInfo":"usageLimitExceeded"}}}`, "", true, false, ""},
+		{"other thread", "turn/completed", `{"threadId":"other","turn":{"status":"failed","error":{"codexErrorInfo":"usageLimitExceeded"}}}`, "", true, false, ""},
 	} {
 		for _, streaming := range []bool{false, true} {
-			if streaming && (tt.ignored || tt.code == "other") {
+			if streaming && (tt.ignored || tt.code == "other" || tt.code == "") {
 				continue
 			}
 			t.Run(tt.name+"/stream="+strconv.FormatBool(streaming), func(t *testing.T) {
@@ -89,15 +91,19 @@ func TestAppServerEarlyTurnRejection(t *testing.T) {
 						t.Fatalf("rejection = %v after %s; want prompt typed failure", err, time.Since(started))
 					}
 					failure := failed.NativeTerminalFailure()
-					if failure.ProviderCode != tt.code || failure.ErrorClass != "provider_refusal" || failure.Attribution != "instance" {
+					if tt.code == "" {
+						if failure.ProviderCode != "" || failure.ErrorClass == "provider_refusal" {
+							t.Fatalf("untyped failure wrongly marked provider_refusal = %+v", failure)
+						}
+					} else if failure.ProviderCode != tt.code || failure.ErrorClass != "provider_refusal" || failure.Attribution != "instance" {
 						t.Fatalf("failure = %+v", failure)
 					}
 					details, ok := ClassifyCapacityError(err, nil, time.Now())
-					if !ok || details.Kind != tt.code {
-						t.Fatalf("capacity = %+v, %v", details, ok)
+					if ok != tt.wantCapacity {
+						t.Fatalf("capacity = %+v, %v; want %v", details, ok, tt.wantCapacity)
 					}
-					if tt.code == "usage_limit_exceeded" && details.Type != backendcapacity.ErrorTypeUsageLimit {
-						t.Fatalf("capacity = %+v", details)
+					if tt.wantCapacity && (details.Kind != tt.code || details.Type != tt.wantCapacityType) {
+						t.Fatalf("capacity = %+v, want kind=%q type=%q", details, tt.code, tt.wantCapacityType)
 					}
 					raw, _ := json.Marshal(failure)
 					if strings.Contains(err.Error()+details.Trigger+string(raw)+failed.BackendErrorMessage()+failed.BackendErrorBody(), "private-prompt") {
