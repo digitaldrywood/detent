@@ -498,7 +498,20 @@ func (l *LocalGit) recoverItemPhaseBranch(ctx context.Context, info *Info, issue
 	}
 	if issue.PublishedChangeHeadSHA != "" {
 		if head != issue.PublishedChangeHeadSHA {
-			return errors.Join(ErrItemPhaseSource, refuse(LandRefusalHeadMoved, "published item branch differs from the published Change"))
+			if err := gitexec.VerifyPublicationAncestry(ctx, l.sourceRoot, issue.PublishedChangeHeadSHA, head); err != nil {
+				return errors.Join(ErrItemPhaseSource, refuse(LandRefusalHeadMoved, "published item branch differs from the published Change"), err)
+			}
+			if receipt != nil {
+				if receipt.HeadSHA != issue.PublishedChangeHeadSHA {
+					if err := gitexec.VerifyPublicationAncestry(ctx, l.sourceRoot, receipt.HeadSHA, head); err != nil {
+						return errors.Join(ErrItemPhaseSource, refuse(LandRefusalHeadMoved, "published item branch diverged from its latest phase receipt"), err)
+					}
+				}
+				tree, err := l.itemPhaseTree(ctx, receipt.HeadSHA)
+				if err != nil || tree != receipt.TreeSHA {
+					return errors.Join(fmt.Errorf("%w: published item tree differs from its latest phase receipt", ErrItemPhaseSource), err)
+				}
+			}
 		}
 	} else {
 		var ancestor string
