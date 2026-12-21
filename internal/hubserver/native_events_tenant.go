@@ -164,7 +164,13 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			resultErr = &hubapi.NativeError{Code: "invalid_request", Message: "Overlapping usage must correct the original source period instead of adding another source", Status: http.StatusUnprocessableEntity, PublicMessage: true, Details: map[string]any{"rejection": rejection}}
 		}
 		if errors.Is(resultErr, leasestore.ErrAttemptConflict) {
-			resultErr = nativeExecutionConflict("Run event sequence conflicts with the persisted attempt")
+			conflictErr := nativeExecutionConflict("Run event sequence conflicts with the persisted attempt")
+			var attemptConflict *leasestore.AttemptConflictError
+			var nativeErr *hubapi.NativeError
+			if errors.As(resultErr, &attemptConflict) && attemptConflict.Check != "" && errors.As(conflictErr, &nativeErr) {
+				nativeErr.LogAttributes = append(nativeErr.LogAttributes, "conflict_check", attemptConflict.Check)
+			}
+			resultErr = conflictErr
 		}
 		if errors.Is(resultErr, mutation.ErrConflict) {
 			resultErr = &hubapi.NativeError{Code: "idempotency_conflict", Message: "Idempotency key has different content", Status: http.StatusConflict, PublicMessage: true}
@@ -356,7 +362,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			attempt, attemptErr := r.Attempt(ctx, request.Data.AttemptID)
 			if attemptErr == nil {
 				if attempt.LeaseID != lease.LeaseID || attempt.FencingToken != lease.FencingToken || attempt.IssueID != workItem.ID || attempt.RunID != request.Data.RunID {
-					return leasestore.ErrAttemptConflict
+					return &leasestore.AttemptConflictError{Check: "tenant_finish_attempt_identity"}
 				}
 				if attempt.Status != "running" {
 					previousAttempt = attempt
@@ -442,7 +448,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 	}
 	if termination {
 		if request.Worker != nil || previousAttempt.CleanupAcknowledgedAt != nil || cleanupData == nil || !nativeCleanupOwnerMatches(request.Data, *cleanupData) {
-			return nil, leasestore.ErrAttemptConflict
+			return nil, &leasestore.AttemptConflictError{Check: "tenant_termination_owner"}
 		}
 		next := request.Data.Sequence
 		request.Data = *cleanupData
@@ -465,7 +471,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			return nil, err
 		}
 		if previous.Data.Run == nil {
-			return nil, leasestore.ErrAttemptConflict
+			return nil, &leasestore.AttemptConflictError{Check: "tenant_previous_run_missing"}
 		}
 		previousData := *previous.Data.Run
 		previousRunData = &previousData
@@ -521,10 +527,10 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 	usageCorrection := false
 	if previousRunEventFound && !termination && (hasPriorEvents || request.Data.Sequence != previousAttempt.Sequence || previousRunEvent.Type == "run.finished" && previousRunEvent.HistoryHidden) {
 		if hasPriorEvents || request.Type != "run.finished" || request.Data.Outcome != previousAttempt.Status || request.Data.Sequence < previousAttempt.Sequence || request.Data.Sequence > previousAttempt.Sequence+1 {
-			return nil, leasestore.ErrAttemptConflict
+			return nil, &leasestore.AttemptConflictError{Check: "tenant_usage_correction_seq"}
 		}
 		if previousRunData == nil || previousRunEvent.Type != "run.finished" || previousRunData.AttemptID != previousAttempt.ID || previousRunData.Sequence != previousAttempt.Sequence || !nativeUsageCorrection(*previousRunData, request.Data) {
-			return nil, leasestore.ErrAttemptConflict
+			return nil, &leasestore.AttemptConflictError{Check: "tenant_usage_correction_diff"}
 		}
 		usageCorrection = true
 	}
@@ -652,7 +658,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				return nil, err
 			}
 			if !bytes.Equal(data, expected) {
-				return nil, leasestore.ErrAttemptConflict
+				return nil, &leasestore.AttemptConflictError{Check: "tenant_committed_cleanup_diff"}
 			}
 		}
 		if !knownDuplicate && allowanceLimit < math.MaxInt64 {
@@ -1056,14 +1062,14 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 					return err
 				}
 				if currentAttempt.ID != event.previousAttempt.ID || currentAttempt.LeaseID != event.previousAttempt.LeaseID || currentAttempt.FencingToken != event.previousAttempt.FencingToken || currentAttempt.RunID != event.previousAttempt.RunID || currentAttempt.Sequence != event.previousAttempt.Sequence || currentAttempt.Status != event.previousAttempt.Status || currentAttempt.UpdatedAt != event.previousAttempt.UpdatedAt {
-					return leasestore.ErrAttemptConflict
+					return &leasestore.AttemptConflictError{Check: "tenant_usage_correction_current_attempt"}
 				}
 				currentEvent, err := w.LatestRunEvent(ctx, scope.Project, event.attempt.ID)
 				if err != nil {
 					return err
 				}
 				if currentEvent.ID != event.previousEvent.ID || currentEvent.Sequence != event.previousEvent.Sequence || currentEvent.PayloadSHA256 != event.previousEvent.PayloadSHA256 {
-					return leasestore.ErrAttemptConflict
+					return &leasestore.AttemptConflictError{Check: "tenant_usage_correction_current_event"}
 				}
 			}
 			if f := authority.Event.Data.Finalization; !authority.Termination && f != nil && f.ChangeID != "" {
@@ -1090,10 +1096,10 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			}
 			if attempt.ID != attemptEvent.ID || attempt.RunID != attemptEvent.RunID || attempt.FencingToken != attemptEvent.Fence.FencingToken ||
 				duplicate && attempt.Sequence < attemptEvent.Sequence || !duplicate && attempt.Sequence != attemptEvent.Sequence {
-				return leasestore.ErrAttemptConflict
+				return &leasestore.AttemptConflictError{Check: "tenant_recorded_attempt_mismatch"}
 			}
 			if event.knownDuplicate && !duplicate {
-				return leasestore.ErrAttemptConflict
+				return &leasestore.AttemptConflictError{Check: "tenant_known_duplicate_not_duplicate"}
 			}
 			if duplicate {
 				if preparedRetry != nil && event.attempt.Sequence == request.Data.Sequence {
@@ -1346,11 +1352,11 @@ func admitNativeRunEventBatch(ctx context.Context, r tenantstore.Reader, project
 	next := stored + 1
 	for i, event := range events {
 		if i > 0 && event.Data.Sequence <= events[i-1].Data.Sequence {
-			return leasestore.ErrAttemptConflict
+			return &leasestore.AttemptConflictError{Check: "tenant_batch_seq_order"}
 		}
 		if event.Data.Sequence > stored {
 			if event.Data.Sequence != next {
-				return leasestore.ErrAttemptConflict
+				return &leasestore.AttemptConflictError{Check: "tenant_batch_seq_gap"}
 			}
 			next++
 			continue
@@ -1360,7 +1366,7 @@ func admitNativeRunEventBatch(ctx context.Context, r tenantstore.Reader, project
 			return hubapi.NativeRunEventStorageUnavailable()
 		}
 		if _, err := reader.RunEvent(ctx, project, item, nativeAttemptHistoryID(event.Type, event.Data)); errors.Is(err, corestore.ErrNotFound) {
-			return leasestore.ErrAttemptConflict
+			return &leasestore.AttemptConflictError{Check: "tenant_batch_history_missing"}
 		} else if err != nil {
 			return err
 		}
@@ -1390,7 +1396,7 @@ func admitNativeAttemptSequences(ctx context.Context, r tenantstore.Reader, atte
 		return nil, err
 	}
 	if receipts[len(receipts)-1] > persisted {
-		return nil, leasestore.ErrAttemptConflict
+		return nil, &leasestore.AttemptConflictError{Check: "tenant_receipt_ahead_of_attempt"}
 	}
 	for _, seq := range receipts {
 		recorded[seq] = struct{}{}

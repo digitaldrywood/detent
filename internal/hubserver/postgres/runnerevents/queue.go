@@ -59,7 +59,7 @@ func (r advanceRow) Scan(dest ...any) error {
 	r.query.QueryRow(func(row pgx.Row) error {
 		err := row.Scan(dest...)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return leasestore.ErrAttemptConflict
+			return &leasestore.AttemptConflictError{Check: "publication_advance_no_rows"}
 		}
 		return err
 	})

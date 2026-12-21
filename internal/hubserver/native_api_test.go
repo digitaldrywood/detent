@@ -668,14 +668,24 @@ func TestNativeRunEventErrorLogsSequenceConflictDiagnostics(t *testing.T) {
 			c.Set("native_scope", hubscope.NativeScope{Organization: "org_example", Project: "prj_example"})
 
 			err := nativeExecutionConflict("Run event sequence conflicts with the persisted attempt")
+			var nativeErr *hubapi.NativeError
+			if errors.As(err, &nativeErr) {
+				nativeErr.LogAttributes = append(nativeErr.LogAttributes, "conflict_check", "publication_runtime_heartbeat")
+			}
 			if handleErr := service.nativeRunEventError(c, tc.request, err); handleErr != nil {
 				t.Fatal(handleErr)
 			}
 			requireNativeCode(t, rec, http.StatusConflict, "run_sequence_conflict")
+			if strings.Contains(rec.Body.String(), "publication_runtime_heartbeat") {
+				t.Fatalf("HTTP response exposed conflict_check: %s", rec.Body.String())
+			}
 
 			var entry map[string]any
 			if unmarshalErr := json.Unmarshal(logs.Bytes(), &entry); unmarshalErr != nil {
 				t.Fatalf("unmarshal log entry: %v (raw=%s)", unmarshalErr, logs.String())
+			}
+			if got, _ := entry["conflict_check"].(string); got != "publication_runtime_heartbeat" {
+				t.Fatalf("conflict_check = %q, want %q", got, "publication_runtime_heartbeat")
 			}
 			if got, _ := entry["work_item"].(string); got != tc.wantWorkItem {
 				t.Fatalf("work_item = %q, want %q", got, tc.wantWorkItem)
