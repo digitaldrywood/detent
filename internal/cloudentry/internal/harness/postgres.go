@@ -170,9 +170,6 @@ func ConfigurePostgresTenant(t *testing.T, cfg *hubserver.Config, databases ...*
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := repository.Close(); err != nil {
-		t.Fatal(err)
-	}
 	connection := Postgres.Connection(t, admin, name, password)
 	if err := admin.QueryRowContext(t.Context(), "SELECT current_database()").Scan(&connection.Database); err != nil {
 		t.Fatal(err)
@@ -184,6 +181,7 @@ func ConfigurePostgresTenant(t *testing.T, cfg *hubserver.Config, databases ...*
 	cfg.DatabaseBackend = hubserver.DatabasePostgres
 
 	cfg.Postgres = &postgres.Config{Connection: connection, Pool: postgres.PoolConfig{MaxConnections: 4, ServingConnections: 3, BackgroundConnections: 1}}
+	cfg.TenantRepository = repository
 	cfg.RunDetails = TenantDetails{&ConversationArchive{}}
 	return admin
 }

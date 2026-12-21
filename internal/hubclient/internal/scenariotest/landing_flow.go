@@ -813,7 +813,7 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 		otherClient, otherHost := HubclientEnrolledRunner(t, h.Admin.Transport(), h.Organization, h.Project, FixtureClient(h.Native.Transport()).HTTPClient.Transport)
 		other, err := NewTestScheduler(otherClient, SchedulerConfig{
 			OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project},
-			Machine: otherHost, LeaseTTL: 90 * time.Second, HeartbeatInterval: time.Second,
+			Machine: otherHost, LeaseTTL: 90 * time.Second, HeartbeatInterval: 50 * time.Millisecond,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -953,7 +953,7 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 			otherHost.Hostname = machine
 			other, err := NewTestScheduler(otherClient, SchedulerConfig{
 				OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project},
-				Machine: otherHost, LeaseTTL: 90 * time.Second, HeartbeatInterval: time.Second,
+				Machine: otherHost, LeaseTTL: 90 * time.Second, HeartbeatInterval: 50 * time.Millisecond,
 			})
 			if err != nil {
 				t.Fatal(err)

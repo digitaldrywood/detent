@@ -935,7 +935,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				}
 				saved := before.CompletionState()
 				stop()
-				h.Scheduler, err = NewTestScheduler(h.Native.Transport(), SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: FixtureSchedulerMachine(h.Scheduler), HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold})
+				h.Scheduler, err = NewTestScheduler(h.Native.Transport(), SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: FixtureSchedulerMachine(h.Scheduler), HeartbeatInterval: 50 * time.Millisecond, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -959,7 +959,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				}
 				saved := before.CompletionState()
 				machine := FixtureSchedulerMachine(h.Scheduler)
-				h.Scheduler, err = NewTestScheduler(h.Native.Transport(), SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold})
+				h.Scheduler, err = NewTestScheduler(h.Native.Transport(), SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: 50 * time.Millisecond, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1324,7 +1324,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 								}
 							}
 							saved := owner.CompletionState()
-							h.Scheduler, err = NewTestScheduler(h.Native.Transport(), SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: FixtureSchedulerMachine(h.Scheduler), HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold})
+							h.Scheduler, err = NewTestScheduler(h.Native.Transport(), SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: FixtureSchedulerMachine(h.Scheduler), HeartbeatInterval: 50 * time.Millisecond, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold})
 							if err != nil {
 								t.Fatal(err)
 							}
@@ -1538,7 +1538,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 						if test.RestoreRefusal == "policy" {
 							h.Repolicy(t)
 						}
-						h.Scheduler, err = NewTestScheduler(h.Native.Transport(), SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold})
+						h.Scheduler, err = NewTestScheduler(h.Native.Transport(), SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: 50 * time.Millisecond, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold})
 						if err != nil {
 							t.Fatal(err)
 						}
