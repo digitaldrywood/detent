@@ -266,7 +266,7 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 				if h.Native, err = client.Native(h.Organization, h.Project); err != nil {
 					t.Fatal(err)
 				}
-				if h.Scheduler, err = NewTestScheduler(client, SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: 50 * time.Millisecond, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold}); err != nil {
+				if h.Scheduler, err = NewTestScheduler(client, SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold}); err != nil {
 					t.Fatal(err)
 				}
 				if !h.Scheduler.Transport().Enrolled() {
@@ -1147,7 +1147,7 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 						t.Fatalf("capture mixed prepared completion evidence into live run data: %+v finalization=%+v", decoded.Data, decoded.PreparedFinalization)
 					}
 					machine := FixtureSchedulerMachine(h.Scheduler)
-					h.Scheduler, err = NewTestScheduler(h.Native.Transport(), SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: 50 * time.Millisecond, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold})
+					h.Scheduler, err = NewTestScheduler(h.Native.Transport(), SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -1202,7 +1202,7 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 							saved = owner.CompletionState()
 						}
 						machine := FixtureSchedulerMachine(h.Scheduler)
-						h.Scheduler, err = NewTestScheduler(h.Native.Transport(), SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: 50 * time.Millisecond, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold})
+						h.Scheduler, err = NewTestScheduler(h.Native.Transport(), SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold})
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -1258,7 +1258,7 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 						t.Fatal(err)
 					}
 					machine := FixtureSchedulerMachine(h.Scheduler)
-					h.Scheduler, err = NewTestScheduler(client, SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: 50 * time.Millisecond, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold})
+					h.Scheduler, err = NewTestScheduler(client, SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -1699,7 +1699,7 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 					t.Fatal(err)
 				}
 				machineID := machine.ID
-				h.Scheduler, err = NewTestScheduler(client, SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: 50 * time.Millisecond, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold})
+				h.Scheduler, err = NewTestScheduler(client, SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -2919,7 +2919,7 @@ func NewNativeChangeHubConfigured(t *testing.T, review string, states []tracker.
 	h.Scheduler, err = NewTestScheduler(worker, SchedulerConfig{
 		OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project},
 		Machine:           machine,
-		HeartbeatInterval: 50 * time.Millisecond, LeaseTTL: 90 * time.Second,
+		HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second,
 		LeaseHold: h.LeaseHold,
 		Now:       config.Clock,
 	})
@@ -3369,7 +3369,7 @@ func (h *NativeChangeHub) StartLeaseHeartbeat(t *testing.T, issueID string) func
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
-	interval := max(h.Scheduler.LeaseDuration()/6, 50*time.Millisecond)
+	interval := max(h.Scheduler.LeaseDuration()/6, time.Second)
 	go func() {
 		defer close(done)
 		ticker := time.NewTicker(interval)

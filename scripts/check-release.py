@@ -63,10 +63,14 @@ def process_budget(step, total):
         return max(1, total // 2)
     if step == "race":
         return max(1, (total * 3) // 8)
-    if step in ("browser", "app"):
-        return max(1, total // 4)
+    if step == "browser":
+        return max(4, total - 2) if total >= 6 else max(1, total // 2)
+    if step == "app":
+        return max(2, total // 3) if total >= 6 else max(1, total // 4)
+    if step in ("vet", "windows-vet", "build", "windows-build-amd64", "windows-build-arm64"):
+        return max(2, total // 2) if total >= 4 else 1
     if step == "lint":
-        return max(1, total // 8) if total >= 16 else max(1, total // 4)
+        return max(2, total // 2) if total >= 4 else 1
     return 1
 
 
