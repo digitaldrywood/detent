@@ -149,7 +149,8 @@ func TestWorkerBootstrapBindsIdentityOnce(t *testing.T) {
 			next.Sequence, next.Identity = 2, &test.after
 			next.Runtime = &tracker.NativeRuntimeObservation{WorkerLaunch: &tracker.NativeWorkerLaunch{Bootstrap: test.continues, PID: 12, ProcessStart: start}}
 			err := preserveTenantRunCleanup(&previous, &next)
-			if test.refuses && !errors.Is(err, leasestore.ErrAttemptConflict) || !test.refuses && err != nil {
+			var conflict *leasestore.AttemptConflictError
+			if test.refuses && (!errors.Is(err, leasestore.ErrAttemptConflict) || !errors.As(err, &conflict) || conflict.Check == "") || !test.refuses && err != nil {
 				t.Fatalf("bootstrap identity update: %v", err)
 			}
 		})

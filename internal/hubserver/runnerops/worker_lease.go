@@ -517,7 +517,7 @@ func (s *Service) ReleaseNativeLeaseTenant(c echo.Context) error {
 				return nil
 			}
 			if prepared.Attempt.ID != "" {
-				return leasestore.ErrAttemptConflict
+				return &leasestore.AttemptConflictError{Check: "lease_refusal_prepared_attempt"}
 			}
 			refusalWriter, ok := w.(leasestore.StartRefusalWriter)
 			if !ok {
@@ -528,7 +528,7 @@ func (s *Service) ReleaseNativeLeaseTenant(c echo.Context) error {
 				return err
 			}
 			if hasAttempt {
-				return leasestore.ErrAttemptConflict
+				return &leasestore.AttemptConflictError{Check: "lease_refusal_has_attempt"}
 			}
 			refusedAt := request.PreStartRefusal.RefusedAt
 			if refusedAt.IsZero() {
@@ -584,7 +584,7 @@ func (s *Service) RecordPreparedLeaseCancellation(ctx context.Context, w tenants
 		return err
 	}
 	if attempt.ID != prepared.Attempt.ID || attempt.LeaseID != prepared.Attempt.LeaseID || attempt.FencingToken != prepared.Attempt.FencingToken || attempt.Sequence != prepared.Attempt.Sequence || attempt.Status != "running" {
-		return leasestore.ErrAttemptConflict
+		return &leasestore.AttemptConflictError{Check: "lease_cancel_attempt_mismatch"}
 	}
 	workItem, err := w.WorkItem(ctx, scope.Project, prepared.WorkItem.NativeID)
 	if err != nil {
@@ -604,7 +604,7 @@ func (s *Service) RecordPreparedLeaseCancellation(ctx context.Context, w tenants
 		return err
 	}
 	if duplicate || stored.ID != attempt.ID || stored.Sequence != attemptEvent.Sequence || stored.Status != "cancelled" {
-		return leasestore.ErrAttemptConflict
+		return &leasestore.AttemptConflictError{Check: "lease_cancel_recorded_mismatch"}
 	}
 	if _, err := w.AppendEvent(ctx, prepared.History); err != nil {
 		return err

@@ -1784,16 +1784,18 @@ func TestNativeRejectedReviewCheckpointReleasesClaim(t *testing.T) {
 func TestNativeDeterministicCompletionReleasesCapacity(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name               string
-		observed           bool
-		checkpointBelowSeq bool
-		status             int
-		code               string
-		versionRefused     bool
+		name                       string
+		observed                   bool
+		checkpointBelowSeq         bool
+		checkpointIdentityMismatch bool
+		status                     int
+		code                       string
+		versionRefused             bool
 	}{
 		{name: "lost identical acknowledgment", observed: true, status: 200},
 		{name: "review observation conflict", observed: true, status: 409, code: "run_sequence_conflict"},
 		{name: "checkpoint conflict below pending sequence", checkpointBelowSeq: true, status: 409, code: "run_sequence_conflict"},
+		{name: "checkpoint conflict with diverged identity", checkpointIdentityMismatch: true, status: 409, code: "run_sequence_conflict"},
 		{name: "changed idempotency payload", observed: true, status: 409, code: "idempotency_conflict"},
 		{name: "terminal issue contract rejection", status: 422, code: "invalid_request"},
 		{name: "review observation validation rejection", observed: true, status: 422, code: "invalid_request"},
@@ -1877,7 +1879,7 @@ func TestNativeDeterministicCompletionReleasesCapacity(t *testing.T) {
 						return nil, errors.New("replacement transport unavailable")
 					}
 					if test.status == 409 {
-						if test.checkpointBelowSeq {
+						if test.checkpointBelowSeq || test.checkpointIdentityMismatch {
 							return next.RoundTrip(r)
 						}
 						if !committed {
@@ -1913,6 +1915,23 @@ func TestNativeDeterministicCompletionReleasesCapacity(t *testing.T) {
 				}
 				return next.RoundTrip(r)
 			}))
+			if test.checkpointIdentityMismatch {
+				now := time.Now().UTC()
+				e.mu.Lock()
+				e.data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", LocalAttemptID: 42, Generation: 1, HeartbeatAt: now}
+				if err := e.append(t.Context(), "run.observed", "", nil, true); err != nil {
+					e.mu.Unlock()
+					t.Fatal(err)
+				}
+				original = nil
+				e.data.Identity = &tracker.NativeExecutionIdentity{Role: "rework", Backend: "codex", Model: "test"}
+				e.data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", LocalAttemptID: 42, Generation: 1, HeartbeatAt: now.Add(time.Second)}
+				err := e.append(t.Context(), "run.checkpointed", "", &source, true)
+				e.mu.Unlock()
+				if err == nil {
+					t.Fatal("diverged identity checkpoint conflict ignored")
+				}
+			}
 			if test.checkpointBelowSeq {
 				now := time.Now().UTC()
 				e.mu.Lock()
@@ -1947,7 +1966,7 @@ func TestNativeDeterministicCompletionReleasesCapacity(t *testing.T) {
 					t.Fatal("missing terminal refusal")
 				}
 			}
-			if test.status != 200 {
+			if test.status != 200 && !test.checkpointIdentityMismatch {
 				saved := e.CompletionState()
 				fixtureConfigureScheduler(t, h, func(*SchedulerConfig) {})
 				if _, err := h.scheduler.RestoreCompletion(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor}, issue, saved); err != nil {
@@ -1978,7 +1997,7 @@ func TestNativeDeterministicCompletionReleasesCapacity(t *testing.T) {
 				}
 				attempt := recovery.Attempts[0]
 				wantSeq := original.Data.Sequence
-				if test.checkpointBelowSeq {
+				if test.checkpointBelowSeq || test.checkpointIdentityMismatch {
 					wantSeq = original.Data.Sequence - 1
 				}
 				if attempt.Sequence != wantSeq || attempt.Outcome != "" || attempt.Runtime == nil || attempt.Runtime.Phase != "implementation" {

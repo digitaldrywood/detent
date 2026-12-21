@@ -38,7 +38,7 @@ func readTenantRunCleanupPredecessor(ctx context.Context, r tenantstore.Reader, 
 		return nil, false, err
 	}
 	if attempt.LeaseID != string(request.Data.LeaseID) || attempt.FencingToken != int64(request.Data.FencingToken) || attempt.RunID != request.Data.RunID {
-		return nil, false, leasestore.ErrAttemptConflict
+		return nil, false, &leasestore.AttemptConflictError{Check: "cleanup_predecessor_identity"}
 	}
 	event, err := r.LatestRunEvent(ctx, scope.Project, attempt.ID)
 	if err != nil {
@@ -59,7 +59,7 @@ func readTenantRunCleanupPredecessor(ctx context.Context, r tenantstore.Reader, 
 		}
 		row, err := reader.RunEvent(ctx, scope.Project, event.WorkItemID, nativeAttemptHistoryID(prefix.Type, prefix.Data))
 		if errors.Is(err, corestore.ErrNotFound) {
-			return nil, false, leasestore.ErrAttemptConflict
+			return nil, false, &leasestore.AttemptConflictError{Check: "cleanup_prior_event_missing"}
 		}
 		if err != nil {
 			return nil, false, err
@@ -143,27 +143,33 @@ func preserveTenantRunCleanup(previous *tracker.NativeRunData, current *tracker.
 	bootstrapping := previous.Runtime != nil && previous.Runtime.WorkerLaunch != nil && previous.Runtime.WorkerLaunch.Bootstrap
 	if current.Runtime != nil && current.Runtime.WorkerLaunch != nil {
 		if current.Runtime.WorkerLaunch.Bootstrap && !bootstrapping {
-			return leasestore.ErrAttemptConflict
+			return &leasestore.AttemptConflictError{Check: "cleanup_unexpected_bootstrap"}
 		}
 		if bootstrapping && !current.Runtime.WorkerLaunch.Bootstrap && current.Sequence == previous.Sequence+1 {
 			identityMatches = workerBootstrapIdentityMatches(previous.Identity, current.Identity)
 		}
 	}
-	if current.AttemptID != previous.AttemptID || current.RunID != previous.RunID || current.LeaseID != previous.LeaseID || current.FencingToken != previous.FencingToken || current.Sequence != previous.Sequence && current.Sequence != previous.Sequence+1 || !identityMatches {
-		return leasestore.ErrAttemptConflict
+	if current.AttemptID != previous.AttemptID || current.RunID != previous.RunID || current.LeaseID != previous.LeaseID || current.FencingToken != previous.FencingToken {
+		return &leasestore.AttemptConflictError{Check: "cleanup_attempt_identity"}
+	}
+	if current.Sequence != previous.Sequence && current.Sequence != previous.Sequence+1 {
+		return &leasestore.AttemptConflictError{Check: "cleanup_sequence_gap"}
+	}
+	if !identityMatches {
+		return &leasestore.AttemptConflictError{Check: "cleanup_execution_identity"}
 	}
 	if previous.Runtime != nil && current.Runtime != nil && previous.Runtime.LocalAttemptID > 0 && current.Runtime.LocalAttemptID > 0 && previous.Runtime.LocalAttemptID != current.Runtime.LocalAttemptID {
-		return leasestore.ErrAttemptConflict
+		return &leasestore.AttemptConflictError{Check: "cleanup_local_attempt_mismatch"}
 	}
 	if previous.Runtime == nil || previous.Runtime.WorkerLaunch == nil || previous.Runtime.WorkerLaunch.PID <= 0 || previous.Runtime.WorkerLaunch.ProcessStart.IsZero() {
 		return nil
 	}
 	if current.Runtime == nil {
-		return leasestore.ErrAttemptConflict
+		return &leasestore.AttemptConflictError{Check: "cleanup_runtime_missing"}
 	}
 	if current.Runtime.WorkerLaunch != nil {
 		if current.Runtime.WorkerLaunch.PID <= 0 || current.Runtime.WorkerLaunch.ProcessStart.IsZero() {
-			return leasestore.ErrAttemptConflict
+			return &leasestore.AttemptConflictError{Check: "cleanup_worker_launch_invalid"}
 		}
 		return nil
 	}

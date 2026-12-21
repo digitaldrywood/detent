@@ -56,7 +56,7 @@ func Read(ctx context.Context, queries *pgquery.Queries, organization tracker.Or
 
 func Acknowledge(ctx context.Context, queries *pgquery.Queries, organization tracker.OrganizationID, cleanup leasestore.AttemptWorkerCleanup, clock func(context.Context) (time.Time, error)) error {
 	if !cleanup.Worker.Valid() {
-		return leasestore.ErrAttemptConflict
+		return &leasestore.AttemptConflictError{Check: "worker_ack_invalid_worker"}
 	}
 	now, err := clock(ctx)
 	if err != nil {
@@ -69,7 +69,7 @@ func Acknowledge(ctx context.Context, queries *pgquery.Queries, organization tra
 		Pid: worker.PID, Pgid: worker.PGID, StartedAt: worker.StartedAt.UTC(), StartKey: worker.StartKey, AcknowledgedAt: now,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return leasestore.ErrAttemptConflict
+		return &leasestore.AttemptConflictError{Check: "worker_ack_no_rows"}
 	}
 	return err
 }
