@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
@@ -22,7 +23,8 @@ type heldFixture struct {
 
 func newHeldFixture(t *testing.T) heldFixture {
 	t.Helper()
-	return newHeldProject(t, hubfixture.Open(t, hubfixture.Config{}), "", hubfixture.States())
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	return newHeldProject(t, hubfixture.Open(t, hubfixture.Config{Clock: func() time.Time { return now }}), "", hubfixture.States())
 }
 
 func newHeldProject(t *testing.T, h *hubfixture.Hub, organization tracker.OrganizationID, states []tracker.NativeState) heldFixture {

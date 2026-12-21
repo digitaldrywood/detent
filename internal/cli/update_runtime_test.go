@@ -1700,14 +1700,19 @@ func TestEnrolledUpdateCoordinatorRoutineDrainHandoff(t *testing.T) {
 		}
 		applyStarted := make(chan struct{})
 		releaseApply := make(chan struct{})
+		restartRequested := make(chan struct{})
 		appliedCh := make(chan string, 2)
 		var applyCtxErr atomic.Value
+		var applyCalls atomic.Int32
+		var applyStartedOnce sync.Once
+		var restartOnce sync.Once
 
 		schedulerInst, err := detentupdate.NewScheduler(detentupdate.SchedulerConfig{
 			CheckInterval: time.Hour,
 			Updater: urgentRuntimeUpdater{
 				apply: func(ctx context.Context, opts detentupdate.ApplyOptions) (detentupdate.Status, error) {
-					close(applyStarted)
+					applyCalls.Add(1)
+					applyStartedOnce.Do(func() { close(applyStarted) })
 					<-releaseApply
 					if ctx.Err() != nil {
 						applyCtxErr.Store(ctx.Err())
@@ -1730,7 +1735,10 @@ func TestEnrolledUpdateCoordinatorRoutineDrainHandoff(t *testing.T) {
 			ReserveDrain: func(ctx context.Context) (func(), error) {
 				return gate.PauseDispatch(), nil
 			},
-			RequestRestart: func(string) bool { return true },
+			RequestRestart: func(string) bool {
+				restartOnce.Do(func() { close(restartRequested) })
+				return true
+			},
 		})
 		if err != nil {
 			t.Fatalf("NewScheduler() error = %v", err)
@@ -1776,6 +1784,16 @@ func TestEnrolledUpdateCoordinatorRoutineDrainHandoff(t *testing.T) {
 
 		if got := <-appliedCh; got != "1.2.2" {
 			t.Fatalf("applied version = %q, want 1.2.2", got)
+		}
+		<-restartRequested
+		cancelRun()
+		<-done
+		if got := schedulerInst.Status().State; got != "restart_requested" {
+			t.Fatalf("scheduler state = %q, want restart_requested", got)
+		}
+		schedulerInst.EnrolledUpdate(t.Context(), running, &urgentReq)
+		if got := applyCalls.Load(); got != 1 {
+			t.Fatalf("applyCalls = %d, want 1 after restart already requested", got)
 		}
 		if got := applyCtxErr.Load(); got != nil {
 			t.Fatalf("apply ctx canceled during binary swap: %v", got)

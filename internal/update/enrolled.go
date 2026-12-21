@@ -636,6 +636,9 @@ func (s *Scheduler) RestoreReadyIfDraining(ctx context.Context) {
 }
 
 func (s *Scheduler) applyHubRequestLocked(ctx context.Context, running runnerauth.BuildEvidence, request *runnerauth.UpdateRequest, observed *runnerauth.UpdateObservation) *runnerauth.UpdateObservation {
+	if s.Status().State == "restart_requested" {
+		return s.enrolledObservation(running)
+	}
 	wasDraining := s.Status().State == "draining"
 	if request.Validate() != nil {
 		if wasDraining {
