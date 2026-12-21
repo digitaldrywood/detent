@@ -55,7 +55,10 @@ func (e *nativeExecution) recordStep(ctx context.Context, receipt tracker.Native
 	e.data.Steps = steps
 	checkpoint := e.data.Handoff
 	if receipt.Step == "agent_turn" || receipt.Step == "commit" {
-		checkpoint = &receipt.Source
+		source := receipt.Source
+		source.Publication = nil
+		source = preservePublicationCheckpoint(e.data.Handoff, e.publication, source)
+		checkpoint = &source
 	}
 	return e.append(ctx, "run.checkpointed", "", checkpoint)
 }
