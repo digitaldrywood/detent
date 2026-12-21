@@ -83,6 +83,19 @@ func PreProviderFailureSignature(failure *NativeTerminalFailure) string {
 	return "pre_provider:error:" + hex.EncodeToString(sum[:16])
 }
 
+func isInstanceScopedFailure(failure *NativeTerminalFailure) bool {
+	if failure == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(failure.Attribution), "instance") {
+		return true
+	}
+	if failure.Decision != nil && strings.EqualFold(strings.TrimSpace(failure.Decision.Outcome), "instance") {
+		return true
+	}
+	return failure.InfrastructureDecision() != nil
+}
+
 func MachineFailureRetryTarget(failure *NativeTerminalFailure, runnerID string) (string, string) {
 	if failure == nil {
 		return "", ""
@@ -125,6 +138,13 @@ func MachineFailureRetryTarget(failure *NativeTerminalFailure, runnerID string) 
 	sig := prefix + ":" + detail
 	if len(sig) > 256 {
 		sig = sig[:256]
+	}
+	if isInstanceScopedFailure(failure) {
+		runnerID = strings.TrimSpace(runnerID)
+		if runnerID == "" {
+			return "", ""
+		}
+		return sig, runnerID
 	}
 	return sig, IssueWideRetryRunnerID
 }

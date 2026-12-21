@@ -1132,6 +1132,9 @@ func TestHubOwnedBlockedRecoveryClaimsLegacyInstanceHold(t *testing.T) {
 	f.failure = &tracker.NativeTerminalFailure{ErrorClass: tracker.WorkspaceSharedMemoryExhausted, Stage: "workspace_preparation", Source: "runner", Coverage: "complete", ObservedAt: f.now, Summary: "Example workspace setup failed"}
 	f.completionBody = "```detent-status\nschema: 1\nstatus: blocked\nblockers: []\nhuman_action: Restore the host shared-memory capacity.\n```"
 	blocked := legacyInstanceBlock(t, f)
+	f.mu.Lock()
+	f.now = f.now.Add(tracker.DefaultFailureRetryBaseDelay)
+	f.mu.Unlock()
 	claim := hubOwnedRecoveryClaim(f, "recover-instance")
 	path := f.base + "/work-items/" + string(blocked.WorkItemID)
 	var recovery tracker.NativeRecovery
