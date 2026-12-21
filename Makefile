@@ -41,7 +41,7 @@ export GOMAXPROCS
 TEST_TIMEOUT ?= 10m
 RACE_TEST_TIMEOUT ?= 30m
 TEST_PARALLEL ?= $(TEST_PROCS)
-GO_TEST := env -u DETENT_API_TOKEN go test -p $(TEST_PROCS) -parallel $(TEST_PARALLEL) -timeout=$(TEST_TIMEOUT)
+GO_TEST := env -u DETENT_API_TOKEN GIT_TERMINAL_PROMPT=0 go test -p $(TEST_PROCS) -parallel $(TEST_PARALLEL) -timeout=$(TEST_TIMEOUT)
 GOLANGCI_LINT_VERSION_FILE := .golangci-version
 GOLANGCI_LINT_VERSION := $(shell cat $(GOLANGCI_LINT_VERSION_FILE))
 GOLANGCI_LINT_TOOLCHAIN := $(shell awk '/^toolchain / { print $$2 }' go.mod)

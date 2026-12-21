@@ -12,7 +12,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubsecrets"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
-	"github.com/digitaldrywood/detent/internal/hubserver/reportdata"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/workpage"
 	"github.com/digitaldrywood/detent/internal/operatortool"
@@ -165,7 +164,7 @@ func (s *Service) SchedulerCursor(ctx context.Context, scope hubscope.NativeScop
 		}
 		params.Set("cursor", page.PopulationToken)
 	}
-	_, cursor, key, err := s.deps.ReadPageLimit(ctx, scope, "operator/analytics/"+name, params, reportdata.MaxAnalyticsPopulation, reportdata.MaxAnalyticsPopulation)
+	_, cursor, key, err := s.deps.ReadPageLimit(ctx, scope, "operator/analytics/"+name, params, s.populationLimit(), s.populationLimit())
 	if err != nil {
 		return eventstore.AnalyticsSchedulerCursor{}, cursor, key, err
 	}
@@ -229,7 +228,7 @@ func (s *Service) ResidenceSeek(ctx context.Context, scope hubscope.NativeScope,
 		}
 		params.Set("cursor", page.PopulationToken)
 	}
-	_, cursor, key, err := s.deps.ReadPageLimit(ctx, scope, "operator/analytics/residence", params, reportdata.MaxAnalyticsPopulation, reportdata.MaxAnalyticsPopulation)
+	_, cursor, key, err := s.deps.ReadPageLimit(ctx, scope, "operator/analytics/residence", params, s.populationLimit(), s.populationLimit())
 	if err != nil {
 		return after, cursor, key, err
 	}
@@ -300,7 +299,7 @@ func (s *Service) FactSeek(ctx context.Context, scope hubscope.NativeScope, w op
 		}
 		params.Set("cursor", page.PopulationToken)
 	}
-	_, cursor, key, err := s.deps.ReadPageLimit(ctx, scope, "operator/analytics/"+name, params, reportdata.MaxAnalyticsPopulation, reportdata.MaxAnalyticsPopulation)
+	_, cursor, key, err := s.deps.ReadPageLimit(ctx, scope, "operator/analytics/"+name, params, s.populationLimit(), s.populationLimit())
 	if err != nil {
 		return after, cursor, key, err
 	}

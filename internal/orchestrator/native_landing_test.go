@@ -29,6 +29,9 @@ import (
 )
 
 func TestNativeLandingRunCompletion(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git native landing integration test in -short mode")
+	}
 	t.Parallel()
 	hosted := []connector.WorkflowState{
 		{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}},
@@ -650,6 +653,9 @@ func TestDirectLandingWaitsForRequiredChecksWithoutAHumanAction(t *testing.T) {
 }
 
 func TestNativeLandingConfiguredCI(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git native landing CI integration test in -short mode")
+	}
 	t.Parallel()
 	for _, outcome := range []string{"success", "failure"} {
 		t.Run(outcome, func(t *testing.T) {

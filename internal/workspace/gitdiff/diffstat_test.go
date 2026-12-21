@@ -132,6 +132,9 @@ func TestLocalGitSeedReviewHead(t *testing.T) {
 }
 
 func TestLocalGitVerifyReviewTreeAfterSeeding(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git review tree verification integration test in -short mode")
+	}
 	gitfixture.ClearManagedGoEnvironment(t)
 	t.Setenv("CGO_ENABLED", "0")
 

@@ -29,8 +29,6 @@ if [ "$#" -gt 1 ]; then
         vet) make vet TEST_PROCS="$procs" ;;
         lint) make lint TEST_PROCS="$procs" ;;
         race)
-            trap cleanup_disposable_postgres EXIT
-            start_disposable_postgres race 1024
             race_pkgs=(./...)
             if [ -n "${DETENT_RACE_SHARD:-}" ] && ordered=$(python3 scripts/check-release.py race-packages) && [ -n "$ordered" ]; then
                 race_pkgs=()

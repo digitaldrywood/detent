@@ -41,7 +41,7 @@ func (s *Service) ReadLandingPopulation(ctx context.Context, scope hubscope.Nati
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		page, err = owner.ReadAnalyticsLandingPage(ctx, eventstore.AnalyticsLandingQuery{ProjectID: scope.Project, Principal: principal, From: w.From, To: w.To, Limit: reportdata.MaxAnalyticsPopulation, AllVersions: name == "quality_landings", After: after.Landing, ReopenedItems: reopened, EscapedVersions: escaped})
+		page, err = owner.ReadAnalyticsLandingPage(ctx, eventstore.AnalyticsLandingQuery{ProjectID: scope.Project, Principal: principal, From: w.From, To: w.To, Limit: s.populationLimit(), AllVersions: name == "quality_landings", After: after.Landing, ReopenedItems: reopened, EscapedVersions: escaped})
 		return err
 	})
 	if err != nil {
@@ -117,11 +117,11 @@ func (s *Service) ReadQualityInputs(ctx context.Context, scope hubscope.NativeSc
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		workflow, err = workflowOwner.ReadAnalyticsWorkflowPage(ctx, eventstore.AnalyticsWorkflowQuery{ProjectID: scope.Project, Principal: principal, From: w.From, To: w.To, Limit: reportdata.MaxAnalyticsPopulation, After: after.Workflow})
+		workflow, err = workflowOwner.ReadAnalyticsWorkflowPage(ctx, eventstore.AnalyticsWorkflowQuery{ProjectID: scope.Project, Principal: principal, From: w.From, To: w.To, Limit: s.populationLimit(), After: after.Workflow})
 		if err != nil {
 			return err
 		}
-		evidence, err = evidenceOwner.ReadAnalyticsEvidencePage(ctx, eventstore.AnalyticsEvidenceQuery{ProjectID: scope.Project, Principal: principal, From: w.From, To: w.To, Limit: reportdata.MaxAnalyticsPopulation, After: evidenceAfter.Evidence})
+		evidence, err = evidenceOwner.ReadAnalyticsEvidencePage(ctx, eventstore.AnalyticsEvidenceQuery{ProjectID: scope.Project, Principal: principal, From: w.From, To: w.To, Limit: s.populationLimit(), After: evidenceAfter.Evidence})
 		return err
 	})
 	if err != nil {
@@ -255,7 +255,7 @@ func (s *Service) ReadWorkedPopulation(ctx context.Context, scope hubscope.Nativ
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		page, err = owner.ReadAnalyticsAttemptPage(ctx, reportstore.AnalyticsAttemptQuery{ProjectID: scope.Project, Principal: principal, RunnerIDs: CohortRunners(ctx), From: w.From, To: w.To, Limit: reportdata.MaxAnalyticsPopulation, After: after, StartedInWindow: true, OldestFirst: true})
+		page, err = owner.ReadAnalyticsAttemptPage(ctx, reportstore.AnalyticsAttemptQuery{ProjectID: scope.Project, Principal: principal, RunnerIDs: CohortRunners(ctx), From: w.From, To: w.To, Limit: s.populationLimit(), After: after, StartedInWindow: true, OldestFirst: true})
 		if err != nil {
 			return err
 		}

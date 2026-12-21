@@ -18,6 +18,9 @@ import (
 )
 
 func TestRunnerSandboxValidationHonorsWorkflowAllowLocalBindingDarwin(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Darwin sandbox subprocess integration test in -short mode")
+	}
 	source := gitfixture.SourceRepo(t, runRunnerGit)
 	base := strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD"))
 	attemptDiffFile(t, source, "go.mod", "module example.invalid/sandboxloopback\n\ngo 1.24\n")

@@ -45,6 +45,7 @@ type Deps struct {
 	ExportOperationsReport       func(context.Context, hubapi.APICredential, operatortool.AnalyticsRequest, operatortool.AnalyticsWindow) (operatortool.Result, error)
 	AdminRequestMetrics          func(context.Context) (requestmetrics.Report, bool, error)
 	AdminRouteLatency            func(context.Context, time.Time, time.Time, time.Duration) (requestmetrics.History, bool, error)
+	PopulationLimit              int
 }
 
 type Service struct {
@@ -58,7 +59,17 @@ func New(deps Deps) *Service {
 	if deps.Logger == nil {
 		deps.Logger = slog.Default()
 	}
+	if deps.PopulationLimit <= 0 {
+		deps.PopulationLimit = reportdata.MaxAnalyticsPopulation
+	}
 	return &Service{deps: deps}
+}
+
+func (s *Service) populationLimit() int {
+	if s != nil && s.deps.PopulationLimit > 0 {
+		return s.deps.PopulationLimit
+	}
+	return reportdata.MaxAnalyticsPopulation
 }
 
 type NativeAnalyticsReport struct {

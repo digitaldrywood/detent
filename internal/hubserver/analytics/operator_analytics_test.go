@@ -674,17 +674,19 @@ func TestNativeAnalyticsCostPerOutcome(t *testing.T) {
 		{name: "complete aligned population", usageRows: 2, landings: 2, populationObserved: 2, costPerShipped: 4, tokensPerShipped: 120},
 		{name: "multiple rows from one attempt", usageRows: 2, landings: 2, sharedAttempt: true, populationObserved: 1, costPerShipped: 4, tokensPerShipped: 120},
 		{name: "partial hour attribution", usageRows: 2, landings: 2, partialHour: true, populationObserved: 2, costPerShipped: 4, tokensPerShipped: 120},
-		{name: "usage population beyond one page", usageRows: reportdata.MaxAnalyticsPopulation + 1, landings: 2, clipped: true, populationObserved: 1000, costPerShipped: 2000, tokensPerShipped: 60000},
-		{name: "partial hour population beyond one page", usageRows: reportdata.MaxAnalyticsPopulation + 1, landings: 2, partialHour: true, clipped: true, populationObserved: 1000, costPerShipped: 2000, tokensPerShipped: 60000},
-		{name: "exclusive end does not clip population", usageRows: reportdata.MaxAnalyticsPopulation + 1, landings: 2, usageAtWindowEnd: true, populationObserved: reportdata.MaxAnalyticsPopulation, costPerShipped: 2000, tokensPerShipped: 60000},
-		{name: "landing population beyond one page", usageRows: reportdata.MaxAnalyticsPopulation + 1, landings: reportdata.MaxAnalyticsPopulation + 1, clipped: true, populationObserved: 1000, costPerShipped: 4, tokensPerShipped: 120},
+		{name: "usage population beyond one page", usageRows: 11, landings: 2, clipped: true, populationObserved: 10, costPerShipped: 20, tokensPerShipped: 600},
+		{name: "partial hour population beyond one page", usageRows: 11, landings: 2, partialHour: true, clipped: true, populationObserved: 10, costPerShipped: 20, tokensPerShipped: 600},
+		{name: "exclusive end does not clip population", usageRows: 11, landings: 2, usageAtWindowEnd: true, populationObserved: 10, costPerShipped: 20, tokensPerShipped: 600},
+		{name: "landing population beyond one page", usageRows: 11, landings: 11, clipped: true, populationObserved: 10, costPerShipped: 4, tokensPerShipped: 120},
 		{name: "missing recorded usage", landings: 2},
 		{name: "no shipped outcomes", usageRows: 2, populationObserved: 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
+			const limit = 10
 			now := time.Date(2026, 10, 6, 14, 0, 0, 0, time.UTC)
 			f := newAnalyticsTestFixture(t, now, nil, nil)
+			f.service.deps.PopulationLimit = limit
 			scope := f.scope()
 			issue := hubtest.SeedAnalyticsWorkItem(t, f.repo, f.details, scope.Organization, scope.Project, "cost-item", 1, "cost item", testContractBody, "Todo", now.Add(-2*time.Hour))
 			w := operatortool.AnalyticsWindow{From: now.Add(-2 * time.Hour), To: now, Bucket: time.Hour}
@@ -727,10 +729,10 @@ func TestNativeAnalyticsCostPerOutcome(t *testing.T) {
 				t.Fatalf("projects = %#v", report.Projects)
 			}
 			project := report.Projects[0]
-			if project.PopulationLimit != 1000 || (test.clipped && !project.Partial) {
+			if project.PopulationLimit != limit || (test.clipped && !project.Partial) {
 				t.Fatalf("population contract: %+v", project)
 			}
-			if test.usageRows > 1000 && !test.usageAtWindowEnd {
+			if test.usageRows > limit && !test.usageAtWindowEnd {
 				cursor := project.PopulationCursors["usage"]
 				if cursor == "" {
 					t.Fatal("missing continuation cursor")
@@ -745,7 +747,7 @@ func TestNativeAnalyticsCostPerOutcome(t *testing.T) {
 				}
 			}
 			outcome := project.CostPerOutcome
-			if outcome.Shipped != min(test.landings, reportdata.MaxAnalyticsPopulation) || outcome.PopulationObserved != test.populationObserved || outcome.Clipped != test.clipped {
+			if outcome.Shipped != min(test.landings, limit) || outcome.PopulationObserved != test.populationObserved || outcome.Clipped != test.clipped {
 				t.Fatalf("outcome coverage = %#v", outcome)
 			}
 			if test.clipped {
@@ -941,14 +943,16 @@ func TestNativeAnalyticsRuntimePopulation(t *testing.T) {
 			}
 		})
 	}
-	for range reportdata.MaxAnalyticsPopulation + 1 {
+	const decisionLimit = 10
+	f.service.deps.PopulationLimit = decisionLimit
+	for range decisionLimit + 1 {
 		hubtest.AppendAnalyticsEvent(t, f.repo, f.details, scope.Organization, scope.Project, issue.WorkItemID, "scheduler.decision", tracker.CollaborationData{Decision: &tracker.NativeSchedulerDecision{Source: "recorded", Outcome: "skipped", Reason: "capacity", At: now}}, now)
 	}
 	report, err = f.service.ReadTenant(t.Context(), scope, operatortool.AnalyticsRequest{Limit: 1}, w)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report.DecisionsObserved != 1000 || len(report.SkipReasons) != 2 || report.SkipReasons[1].Count != 999 {
+	if report.DecisionsObserved != decisionLimit || len(report.SkipReasons) != 2 || report.SkipReasons[1].Count != decisionLimit-1 {
 		t.Fatalf("bounded history %#v", report)
 	}
 	for _, test := range []struct {

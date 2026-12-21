@@ -1,7 +1,9 @@
 package postgres
 
 import (
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"fmt"
 	"io/fs"
 	"sort"
@@ -43,6 +45,15 @@ func LatestSchemaFingerprint() (string, error) {
 		return "", err
 	}
 	return schemafingerprint.Versions(versions), nil
+}
+
+func TemplateKey() string {
+	fp, err := LatestSchemaFingerprint()
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(fp + "\n" + rolesSQL))
+	return "hub_" + hex.EncodeToString(sum[:6])
 }
 
 func schemaVersions() ([]int64, error) {

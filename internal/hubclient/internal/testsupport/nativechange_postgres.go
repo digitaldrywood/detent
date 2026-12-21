@@ -31,11 +31,11 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-var nativeChangeTemplate = pgtest.NewPooledTemplate(func(ctx context.Context, db *sql.DB) error {
+var nativeChangeTemplate = pgtest.NewSharedPooledTemplate(postgres.TemplateKey(), func(ctx context.Context, db *sql.DB) error {
+	db.SetMaxOpenConns(1)
 	if _, err := db.ExecContext(ctx, postgres.RolesSQL()); err != nil {
 		return err
 	}
-	db.SetMaxOpenConns(1)
 	if _, err := db.ExecContext(ctx, "SET ROLE detent_migration_v2"); err != nil {
 		return err
 	}
@@ -53,39 +53,16 @@ var nativeChangeTemplate = pgtest.NewPooledTemplate(func(ctx context.Context, db
 
 func CloseNativeChangePostgres(ctx context.Context) error { return nativeChangeTemplate.Close(ctx) }
 
-var scenarioPostgresTemplate = pgtest.NewPooledTemplate(func(ctx context.Context, db *sql.DB) error {
-	db.SetMaxOpenConns(1)
-	if _, err := db.ExecContext(ctx, `SET synchronous_commit = off`); err != nil {
-		return err
-	}
-	if _, err := db.ExecContext(ctx, postgres.RolesSQL()); err != nil {
-		return err
-	}
-	if _, err := db.ExecContext(ctx, `SET ROLE detent_migration_v2`); err != nil {
-		return err
-	}
-	migrations, err := postgres.MigrationFiles()
-	if err != nil {
-		return err
-	}
-	provider, err := goose.NewProvider(goose.DialectPostgres, db, postgres.RoleMigrations(migrations), goose.WithGoMigrations(postgres.ConversationMigrations(migrations)...), goose.WithDisableGlobalRegistry(true), goose.WithSlog(slog.New(slog.DiscardHandler)))
-	if err != nil {
-		return err
-	}
-	_, err = provider.Up(ctx)
-	return err
-})
-
 func ScenarioPostgresDatabase(t *testing.T) (*sql.DB, pgtransport.Connection) {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("skipping full-stack Postgres scenario in -short mode")
 	}
-	admin := scenarioPostgresTemplate.Database(t)
-	return admin, fixtureRuntimeConnection(t, scenarioPostgresTemplate, admin)
+	admin := nativeChangeTemplate.Database(t)
+	return admin, fixtureRuntimeConnection(t, nativeChangeTemplate, admin)
 }
 
-func CloseScenarioPostgres(ctx context.Context) error { return scenarioPostgresTemplate.Close(ctx) }
+func CloseScenarioPostgres(ctx context.Context) error { return nativeChangeTemplate.Close(ctx) }
 
 var nativeChangeDatabases sync.Map
 var nativeChangeRepositories sync.Map

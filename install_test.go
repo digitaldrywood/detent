@@ -661,6 +661,9 @@ chmod 755 "$5"
 }
 
 func TestFreshInstallExposesRunnerEnrollment(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping full binary install integration test in -short mode")
+	}
 	root, err := os.Getwd()
 	if err != nil {
 		t.Fatalf("Getwd() error = %v", err)

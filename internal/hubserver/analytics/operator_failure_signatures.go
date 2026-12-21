@@ -47,7 +47,7 @@ func (s *Service) ReadNativeFailures(ctx context.Context, scope hubscope.NativeS
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		page, err = owner.ReadAnalyticsFailurePage(ctx, diagnosticstore.AnalyticsFailureQuery{ProjectID: scope.Project, WorkItemID: item, Principal: principal, From: w.From, To: w.To, Limit: reportdata.MaxAnalyticsPopulation, After: after.Failure})
+		page, err = owner.ReadAnalyticsFailurePage(ctx, diagnosticstore.AnalyticsFailureQuery{ProjectID: scope.Project, WorkItemID: item, Principal: principal, From: w.From, To: w.To, Limit: s.populationLimit(), After: after.Failure})
 		if err != nil {
 			return err
 		}
@@ -57,7 +57,7 @@ func (s *Service) ReadNativeFailures(ctx context.Context, scope hubscope.NativeS
 		if len(page.Attempts) == 0 {
 			return nil
 		}
-		usage, err = usageOwner.ReadAnalyticsUsagePage(ctx, reportstore.AnalyticsUsageQuery{ProjectID: scope.Project, Principal: principal, From: time.Time{}, To: time.Date(9999, 12, 31, 23, 59, 59, 999999000, time.UTC), Limit: reportdata.MaxAnalyticsPopulation})
+		usage, err = usageOwner.ReadAnalyticsUsagePage(ctx, reportstore.AnalyticsUsageQuery{ProjectID: scope.Project, Principal: principal, From: time.Time{}, To: time.Date(9999, 12, 31, 23, 59, 59, 999999000, time.UTC), Limit: s.populationLimit()})
 		return err
 	})
 	if err != nil {

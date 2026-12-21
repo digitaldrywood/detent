@@ -19,6 +19,9 @@ import (
 )
 
 func TestCaptureChangeSourceCompressesRevisions(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git change source compression integration test in -short mode")
+	}
 	t.Parallel()
 	for _, packed := range []bool{false, true} {
 		name := "loose"

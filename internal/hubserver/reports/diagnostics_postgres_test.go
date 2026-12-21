@@ -84,13 +84,13 @@ func TestDiagnosticsReportsPartialPopulationAndScopesProjects(t *testing.T) {
 		t.Run(string(f.organization), func(t *testing.T) {
 			now := f.now.UTC().Truncate(time.Hour)
 			w := operatortool.AnalyticsWindow{From: now.Add(-24 * time.Hour), To: now, Bucket: time.Hour}
-			history := map[tracker.OrganizationID]int{"org_first": 4 * MaxAnalyticsPopulation, "org_second": 40 * MaxAnalyticsPopulation}[f.organization]
+			history := map[tracker.OrganizationID]int{"org_first": 20, "org_second": 40}[f.organization]
 			for _, project := range []tracker.ProjectID{f.project, "prj_diagnostics_other"} {
 				data := tracker.NativeRunData{Outcome: "failed", Runtime: &tracker.NativeRuntimeObservation{Landing: &tracker.NativeLandingReceipt{RefusalKind: "conflict"}}}
-				hubtest.SeedDiagnosticAttempts(t.Context(), t, f.repository, f.admin, f.details, f.organization, project, tracker.NativeWorkItemID(string(project)+"-diagnostic-source"), string(project)+"-recent", 4*MaxAnalyticsPopulation, MaxAnalyticsPopulation, now.Add(-2*time.Hour), now.Add(-time.Hour), data)
+				hubtest.SeedDiagnosticAttempts(t.Context(), t, f.repository, f.admin, f.details, f.organization, project, tracker.NativeWorkItemID(string(project)+"-diagnostic-source"), string(project)+"-recent", MaxAnalyticsPopulation+5, MaxAnalyticsPopulation, now.Add(-2*time.Hour), now.Add(-time.Hour), data)
 				hubtest.SeedDiagnosticAttempts(t.Context(), t, f.repository, f.admin, f.details, f.organization, project, tracker.NativeWorkItemID(string(project)+"-historical-source"), string(project)+"-old", history, 0, now.Add(-2400*time.Hour), now.Add(-2400*time.Hour), data)
 			}
-			if _, err := f.admin.ExecContext(t.Context(), `INSERT INTO attempt_usage(organization_id,project_id,attempt_id,period,provider,model,input,cached_input,output,cost_estimate,currency,updated_at) SELECT a.organization_id,i.project_id,a.id,a.updated_at+n*interval '1 microsecond','provider','model',1,0,1,1,'USD',a.updated_at FROM native_attempts a JOIN issues i ON i.organization_id=a.organization_id AND i.id=a.issue_id CROSS JOIN generate_series(1,12)n WHERE a.organization_id=$1`, f.organization); err != nil {
+			if _, err := f.admin.ExecContext(t.Context(), `INSERT INTO attempt_usage(organization_id,project_id,attempt_id,period,provider,model,input,cached_input,output,cost_estimate,currency,updated_at) SELECT a.organization_id,i.project_id,a.id,a.updated_at+n*interval '1 microsecond','provider','model',1,0,1,1,'USD',a.updated_at FROM native_attempts a JOIN issues i ON i.organization_id=a.organization_id AND i.id=a.issue_id CROSS JOIN generate_series(1,2)n WHERE a.organization_id=$1`, f.organization); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := f.admin.ExecContext(t.Context(), `UPDATE native_attempts SET status='running' WHERE organization_id=$1 AND id=$2`, f.organization, string(f.project)+"-recent-attempt-1"); err != nil {

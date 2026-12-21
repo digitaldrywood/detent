@@ -154,7 +154,7 @@ func (s *Service) ReadTenant(ctx context.Context, scope hubscope.NativeScope, r 
 	if s.deps.RunDetailContext != nil {
 		ctx = s.deps.RunDetailContext(ctx)
 	}
-	out := reportdata.NativeAnalyticsProject{ProjectID: string(scope.Project), Source: "native_change_landing_and_recorded_runtime", Window: w, PopulationLimit: reportdata.MaxAnalyticsPopulation, Unavailable: []string{"private_instruction_causality", "receipt_efficiency_quantiles"}, Digest: []reportdata.NativeAnalyticsBucket{}, Efficiency: []reportdata.NativeAnalyticsPhase{}, SkipReasons: []reportdata.NativeAnalyticsSkip{}, BlockedNights: []operatortool.AnalyticsBlockedNight{}}
+	out := reportdata.NativeAnalyticsProject{ProjectID: string(scope.Project), Source: "native_change_landing_and_recorded_runtime", Window: w, PopulationLimit: s.populationLimit(), Unavailable: []string{"private_instruction_causality", "receipt_efficiency_quantiles"}, Digest: []reportdata.NativeAnalyticsBucket{}, Efficiency: []reportdata.NativeAnalyticsPhase{}, SkipReasons: []reportdata.NativeAnalyticsSkip{}, BlockedNights: []operatortool.AnalyticsBlockedNight{}}
 	usageDone := requesttiming.TimeSpan(ctx, "analytics_usage")
 	usagePage, _, err := s.ReadUsagePopulation(ctx, scope, w)
 	usageDone()

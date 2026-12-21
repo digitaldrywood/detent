@@ -8,6 +8,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net"
 	"net/url"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jackc/pgx/v5/stdlib"
@@ -100,22 +102,28 @@ func readSchemaFingerprint(ctx context.Context, db *sql.DB) (schemaFingerprint, 
 }
 
 type Template struct {
-	cluster     *binaryCluster
-	once        sync.Once
-	migrate     func(context.Context, *sql.DB) error
-	reuse       bool
-	truncateSQL string
-	fingerprint schemaFingerprint
-	server      *server
-	name        string
-	err         error
-	prepareMu   sync.Mutex
-	prepared    []string
-	idle        []string
-	preparing   int
-	requests    int
-	closing     bool
-	prepares    sync.WaitGroup
+	cluster            *binaryCluster
+	once               sync.Once
+	migrate            func(context.Context, *sql.DB) error
+	reuse              bool
+	sharedKey          string
+	sharedTemplate     bool
+	inspectMu          sync.Mutex
+	inspected          atomic.Bool
+	reusable           atomic.Bool
+	onOwnerBackendWait func()
+	truncateSQL        string
+	fingerprint        schemaFingerprint
+	server             *server
+	name               string
+	err                error
+	prepareMu          sync.Mutex
+	prepared           []string
+	idle               []string
+	preparing          int
+	requests           int
+	closing            bool
+	prepares           sync.WaitGroup
 }
 
 type server struct {
@@ -141,6 +149,12 @@ func NewTemplate(migrate func(context.Context, *sql.DB) error) *Template {
 func NewPooledTemplate(migrate func(context.Context, *sql.DB) error) *Template {
 	p := NewTemplate(migrate)
 	p.reuse = true
+	return p
+}
+
+func NewSharedPooledTemplate(key string, migrate func(context.Context, *sql.DB) error) *Template {
+	p := NewPooledTemplate(migrate)
+	p.sharedKey = key
 	return p
 }
 
@@ -210,6 +224,9 @@ func (p *Template) OpenRole(t *testing.T, fixture *sql.DB, role, password string
 		if !connected {
 			break
 		}
+		if p.onOwnerBackendWait != nil {
+			p.onOwnerBackendWait()
+		}
 	}
 	config := p.server.config.Clone()
 	config.Database, config.User, config.Password = name, role, password
@@ -271,6 +288,16 @@ func (p *Template) initialize(ctx context.Context, selection string) (resultErr 
 			resultErr = errors.Join(resultErr, p.closeDatabases(cleanupCtx))
 		}
 	}()
+	if selection != "binary" && p.sharedKey != "" {
+		name, err := s.ensureSharedTemplate(ctx, p.sharedKey, p.migrate)
+		if err != nil {
+			return err
+		}
+		p.name = name
+		p.sharedTemplate = true
+		complete = true
+		return nil
+	}
 	name, err := s.create(ctx, "template0")
 	if err != nil {
 		return err
@@ -296,41 +323,129 @@ func (p *Template) initialize(ctx context.Context, selection string) (resultErr 
 	return err
 }
 
+func sharedTemplateLockID(name string) int64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("detent:pgtest:shared:" + name))
+	return int64(h.Sum64())
+}
+
+func (s *server) ensureSharedTemplate(ctx context.Context, key string, migrate func(context.Context, *sql.DB) error) (_ string, resultErr error) {
+	name := "detent_tpl_" + key
+	lockID := sharedTemplateLockID(name)
+	conn, err := s.admin.Conn(ctx)
+	if err != nil {
+		return "", fmt.Errorf("acquire shared template admin connection: %w", err)
+	}
+	defer func() {
+		resultErr = errors.Join(resultErr, conn.Close())
+	}()
+	if _, err := conn.ExecContext(ctx, "SELECT pg_advisory_lock($1)", lockID); err != nil {
+		return "", fmt.Errorf("lock shared PostgreSQL template: %w", err)
+	}
+	defer func() {
+		unlockCtx, cancel := cleanupContext(ctx)
+		defer cancel()
+		if _, err := conn.ExecContext(unlockCtx, "SELECT pg_advisory_unlock($1)", lockID); err != nil {
+			resultErr = errors.Join(resultErr, err)
+		}
+	}()
+	var exists bool
+	if err := conn.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)", name).Scan(&exists); err != nil {
+		return "", fmt.Errorf("check shared PostgreSQL template: %w", err)
+	}
+	if exists {
+		return name, nil
+	}
+	if _, err := conn.ExecContext(ctx, "CREATE DATABASE "+identifier(name)+" TEMPLATE template0"+fmt.Sprintf(" CONNECTION LIMIT %d", connectionLimit)); err != nil {
+		return "", fmt.Errorf("create shared PostgreSQL template: %w", err)
+	}
+	dropOnFailure := func(cause error) error {
+		cleanupCtx, cancel := cleanupContext(ctx)
+		defer cancel()
+		_, dropErr := conn.ExecContext(cleanupCtx, "DROP DATABASE IF EXISTS "+identifier(name)+" WITH (FORCE)")
+		return errors.Join(cause, dropErr)
+	}
+	db, err := s.database(name)
+	if err != nil {
+		return "", dropOnFailure(err)
+	}
+	err = db.PingContext(ctx)
+	if err == nil {
+		err = migrate(ctx, db)
+	}
+	if err = errors.Join(err, db.Close()); err != nil {
+		return "", dropOnFailure(fmt.Errorf("migrate shared PostgreSQL template: %w", err))
+	}
+	if _, err := conn.ExecContext(ctx, "ALTER DATABASE "+identifier(name)+" ALLOW_CONNECTIONS false"); err != nil {
+		return "", dropOnFailure(fmt.Errorf("seal shared PostgreSQL template: %w", err))
+	}
+	return name, nil
+}
+
 func (p *Template) inspectReusableTables(ctx context.Context, db *sql.DB) error {
+	if !p.reuse || p.inspected.Load() {
+		return nil
+	}
+	p.inspectMu.Lock()
+	defer p.inspectMu.Unlock()
+	if p.inspected.Load() {
+		return nil
+	}
 	if _, err := db.ExecContext(ctx, "RESET ROLE"); err != nil {
 		return err
 	}
-	rows, err := db.QueryContext(ctx, `SELECT schemaname, tablename FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND tablename <> 'goose_db_version' ORDER BY schemaname, tablename`)
+	var tableCount int
+	var hasRows bool
+	err := db.QueryRowContext(ctx, `SELECT count(*), bool_or(pg_relation_size(c.oid) > 0)
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relkind = 'r'
+		  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+		  AND c.relname <> 'goose_db_version'`).Scan(&tableCount, &hasRows)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	var tables []string
-	for rows.Next() {
-		var schema, table string
-		if err := rows.Scan(&schema, &table); err != nil {
-			return err
-		}
-		tables = append(tables, pgx.Identifier{schema, table}.Sanitize())
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if len(tables) == 0 {
-		p.reuse = false
+	if tableCount == 0 {
+		p.reusable.Store(false)
+		p.inspected.Store(true)
 		return nil
 	}
-	for _, table := range tables {
-		var nonEmpty bool
-		if err := db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM "+table+")").Scan(&nonEmpty); err != nil {
+	if hasRows {
+		rows, err := db.QueryContext(ctx, `SELECT n.nspname, c.relname
+			FROM pg_class c
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE c.relkind = 'r'
+			  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+			  AND c.relname <> 'goose_db_version'
+			  AND pg_relation_size(c.oid) > 0`)
+		if err != nil {
 			return err
 		}
-		if nonEmpty {
-			p.reuse = false
-			return nil
+		defer rows.Close()
+		var nonEmptyTables []string
+		for rows.Next() {
+			var schema, table string
+			if err := rows.Scan(&schema, &table); err != nil {
+				return err
+			}
+			nonEmptyTables = append(nonEmptyTables, pgx.Identifier{schema, table}.Sanitize())
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		for _, table := range nonEmptyTables {
+			var nonEmpty bool
+			if err := db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM "+table+")").Scan(&nonEmpty); err != nil {
+				return err
+			}
+			if nonEmpty {
+				p.reusable.Store(false)
+				p.inspected.Store(true)
+				return nil
+			}
 		}
 	}
 	fp, err := readSchemaFingerprint(ctx, db)
@@ -365,6 +480,8 @@ BEGIN
 	END LOOP;
 END
 $$`
+	p.reusable.Store(true)
+	p.inspected.Store(true)
 	return nil
 }
 
@@ -418,6 +535,9 @@ func (p *Template) cloneFor(ctx context.Context, failed func() bool, setup func(
 		}
 	}()
 	err = db.PingContext(ctx)
+	if err == nil && p.reuse {
+		err = p.inspectReusableTables(ctx, db)
+	}
 	if err == nil {
 		err = setup(ctx, db)
 	}
@@ -476,7 +596,7 @@ func (p *Template) resetAndReturn(ctx context.Context, name string) bool {
 	p.prepareMu.Lock()
 	closing := p.closing
 	p.prepareMu.Unlock()
-	if closing || p.truncateSQL == "" || p.server == nil {
+	if closing || !p.reusable.Load() || p.server == nil {
 		return false
 	}
 	if _, err := p.server.admin.ExecContext(ctx, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`, name); err != nil {
@@ -564,7 +684,9 @@ func (p *Template) closeDatabases(ctx context.Context) error {
 		err = errors.Join(errs...)
 	}
 	if p.name != "" {
-		err = errors.Join(err, p.server.drop(ctx, p.name))
+		if !p.sharedTemplate {
+			err = errors.Join(err, p.server.drop(ctx, p.name))
+		}
 		p.name = ""
 	}
 	if !p.server.shared {

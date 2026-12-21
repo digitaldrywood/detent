@@ -15,7 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/testenv/pgtest"
 )
 
-var Template = pgtest.NewPooledTemplate(func(ctx context.Context, db *sql.DB) error {
+var Template = pgtest.NewSharedPooledTemplate(postgres.TemplateKey(), func(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, postgres.RolesSQL()); err != nil {
 		return fmt.Errorf("provision PostgreSQL test roles: %w", err)
 	}

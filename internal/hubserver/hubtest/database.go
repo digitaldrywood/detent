@@ -28,7 +28,7 @@ const DefaultMaxConnections = 3
 
 const reservedConnections = 2
 
-var template = pgtest.NewPooledTemplate(migrate)
+var template = pgtest.NewSharedPooledTemplate(postgres.TemplateKey(), migrate)
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, postgres.RolesSQL()); err != nil {

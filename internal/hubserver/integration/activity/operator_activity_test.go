@@ -55,11 +55,33 @@ func TestHostedActivityReads(t *testing.T) {
 	activeWorkspace := f.links(t, main)
 	beforeHistory := f.page(t, "owner", "/api/v2/organizations/org_browser_preview/activity")
 	browserHostedStatus(t, beforeHistory, http.StatusOK)
-	for index := 0; index < 10002; index++ {
-		issue := []corestore.WorkItem{mainIssue, privateIssue, historyIssue}[index%3]
-		at := now.Add(-30 * 24 * time.Hour)
-		phases := &tracker.NativeRuntimeObservation{Phase: "implement", Identity: runtime.Identity, Phases: []tracker.NativePhase{{Name: "implement", StartedAt: at.Add(-time.Minute), FinishedAt: at}}}
-		f.storeAttempt(t, issue, fmt.Sprintf("activity_history_%05d", index), "succeeded", at.Add(-time.Minute), at, phases, false, activityAttemptOptions{fencing: int64(index + 1)})
+	at := now.Add(-30 * 24 * time.Hour)
+	phases := &tracker.NativeRuntimeObservation{Phase: "implement", Identity: runtime.Identity, Phases: []tracker.NativePhase{{Name: "implement", StartedAt: at.Add(-time.Minute), FinishedAt: at}}}
+	for idx, issue := range []corestore.WorkItem{mainIssue, privateIssue, historyIssue} {
+		f.storeAttempt(t, issue, fmt.Sprintf("activity_history_%05d", idx), "succeeded", at.Add(-time.Minute), at, phases, false, activityAttemptOptions{fencing: int64(idx + 1)})
+	}
+	for _, stmt := range []string{
+		`INSERT INTO leases (organization_id, lease_id, issue_id, project_id, runner_id, machine_id, session_id, work_item_revision, acquired_at, renewed_at, expires_at, released_at)
+		 SELECT l.organization_id, 'lease_activity_history_' || lpad(n::text, 5, '0'),
+		        l.issue_id, l.project_id, l.runner_id, l.machine_id,
+		        'session_activity_history_' || lpad(n::text, 5, '0'), l.work_item_revision, l.acquired_at, l.renewed_at, l.expires_at, l.released_at
+		 FROM generate_series(3, 10001) AS s(n)
+		 JOIN leases l ON l.organization_id = $1 AND l.lease_id = 'lease_activity_history_' || lpad((n % 3)::text, 5, '0')`,
+		`INSERT INTO runner_lease_assignments (organization_id, lease_id, runner_id, assigned_at)
+		 SELECT organization_id, 'lease_activity_history_' || lpad(n::text, 5, '0'), runner_id, assigned_at
+		 FROM runner_lease_assignments CROSS JOIN generate_series(3, 10001) AS s(n)
+		 WHERE organization_id = $1 AND lease_id = 'lease_activity_history_00000'`,
+		`INSERT INTO native_attempts (organization_id, id, issue_id, project_id, lease_id, fencing_token, run_id, sequence, status, work_item_revision, dispatch_generation, payload_object_key, started_at, updated_at)
+		 SELECT a.organization_id, 'activity_history_' || lpad(n::text, 5, '0'),
+		        l.issue_id, l.project_id, l.lease_id, l.fencing_token,
+		        a.run_id, n + 1, a.status, a.work_item_revision, a.dispatch_generation, a.payload_object_key, a.started_at, a.updated_at
+		 FROM generate_series(3, 10001) AS s(n)
+		 JOIN native_attempts a ON a.organization_id = $1 AND a.id = 'activity_history_' || lpad((n % 3)::text, 5, '0')
+		 JOIN leases l ON l.organization_id = a.organization_id AND l.lease_id = 'lease_activity_history_' || lpad(n::text, 5, '0')`,
+	} {
+		if _, err := f.admin.ExecContext(t.Context(), stmt, f.organization); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for _, runner := range []string{"", "runner_browser_preview"} {
 		query := "?runner_id=" + runner

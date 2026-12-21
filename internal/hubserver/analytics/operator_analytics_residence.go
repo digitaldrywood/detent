@@ -40,7 +40,7 @@ func (s *Service) ProjectResidence(ctx context.Context, scope hubscope.NativeSco
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		page, err = owner.ReadAnalyticsResidencePage(ctx, eventstore.AnalyticsResidenceQuery{ProjectID: scope.Project, Principal: principal, From: out.Window.From, To: out.Window.To, Limit: reportdata.MaxAnalyticsPopulation, Live: live, IssuesAfter: after.IssuesAfter, EventsAfterItem: after.EventItem, EventsAfterSequence: after.EventSequence})
+		page, err = owner.ReadAnalyticsResidencePage(ctx, eventstore.AnalyticsResidenceQuery{ProjectID: scope.Project, Principal: principal, From: out.Window.From, To: out.Window.To, Limit: s.populationLimit(), Live: live, IssuesAfter: after.IssuesAfter, EventsAfterItem: after.EventItem, EventsAfterSequence: after.EventSequence})
 		return err
 	})
 	if err != nil {

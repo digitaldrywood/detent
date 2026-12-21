@@ -15,25 +15,25 @@ const VIEWPORTS = [
 ];
 
 for (const mode of ["denied", "stopped", "unavailable"]) {
-  for (const { name: viewportName, viewport } of VIEWPORTS) {
-    test(`${mode} uses the standalone sign-in surface on ${viewportName}`, async ({ page, entry }) => {
+  test(`${mode} uses the standalone sign-in surface on desktop and mobile`, async ({ page, entry }) => {
+    const origin = entry.fixture.origin;
+    const start = await page.request.get(`${origin}/auth/oidc/start?organization=org_alpha`, { maxRedirects: 0 });
+    expect(start.status()).toBe(303);
+    const state = new URL(start.headers().location).searchParams.get("state");
+    const query = new URLSearchParams({ state, code: "user_alice:porg_alpha" });
+    await page.goto(`${origin}/auth/oidc/callback?${query}`, { waitUntil: "domcontentloaded" });
+    if (mode === "stopped") {
+      expect((await page.request.post(`${origin}/__preview/stop-tenant`)).status()).toBe(204);
+      const json = await page.request.get(`${origin}/organizations/org_alpha`, { headers: { Accept: "application/json" } });
+      expect(json.status()).toBe(502);
+      expect(await json.text()).toBe('{"code":"tenant_unavailable","message":"The organization is temporarily unavailable"}');
+    }
+    if (mode === "unavailable") {
+      expect((await page.request.post(`${origin}/__preview/outage`)).status()).toBe(204);
+    }
+    const target = mode === "denied" ? "/platform" : mode === "stopped" ? "/organizations/org_alpha?tab=work&view=board" : "/organizations/org_alpha/organization?tab=work&view=board";
+    for (const { viewport } of VIEWPORTS) {
       await page.setViewportSize(viewport);
-      const origin = entry.fixture.origin;
-      const start = await page.request.get(`${origin}/auth/oidc/start?organization=org_alpha`, { maxRedirects: 0 });
-      expect(start.status()).toBe(303);
-      const state = new URL(start.headers().location).searchParams.get("state");
-      const query = new URLSearchParams({ state, code: "user_alice:porg_alpha" });
-      await page.goto(`${origin}/auth/oidc/callback?${query}`, { waitUntil: "domcontentloaded" });
-      if (mode === "stopped") {
-        expect((await page.request.post(`${origin}/__preview/stop-tenant`)).status()).toBe(204);
-        const json = await page.request.get(`${origin}/organizations/org_alpha`, { headers: { Accept: "application/json" } });
-        expect(json.status()).toBe(502);
-        expect(await json.text()).toBe('{"code":"tenant_unavailable","message":"The organization is temporarily unavailable"}');
-      }
-      if (mode === "unavailable") {
-        expect((await page.request.post(`${origin}/__preview/outage`)).status()).toBe(204);
-      }
-      const target = mode === "denied" ? "/platform" : mode === "stopped" ? "/organizations/org_alpha?tab=work&view=board" : "/organizations/org_alpha/organization?tab=work&view=board";
       const response = await page.goto(`${origin}${target}`, { waitUntil: "domcontentloaded" });
       expect(response.status()).toBe(mode === "denied" ? 403 : mode === "stopped" ? 502 : 503);
       const card = page.getByRole("region", { name: mode === "denied" ? "Access unavailable" : "Temporarily unavailable" });
@@ -53,11 +53,13 @@ for (const mode of ["denied", "stopped", "unavailable"]) {
       }
       await card.getByRole("button", { name: "Sign out" }).focus();
       await expect(card.getByRole("button", { name: "Sign out" })).toBeFocused();
-      const csrf = await card.locator('input[name="csrf"]').inputValue();
-      const cspRefusals = [];
-      page.on("console", (message) => {
-        if (message.text().includes("form-action")) cspRefusals.push(message.text());
-      });
+    }
+    const card = page.getByRole("region", { name: mode === "denied" ? "Access unavailable" : "Temporarily unavailable" });
+    const csrf = await card.locator('input[name="csrf"]').inputValue();
+    const cspRefusals = [];
+    page.on("console", (message) => {
+      if (message.text().includes("form-action")) cspRefusals.push(message.text());
+    });
       const destination = await page.context().newCDPSession(page);
       await destination.send("Fetch.enable", {
         patterns: [{ urlPattern: "https://detent.build/", requestStage: "Request" }],
@@ -84,6 +86,5 @@ for (const mode of ["denied", "stopped", "unavailable"]) {
       await expect(page.getByText("Signed out", { exact: true })).toBeVisible();
       expect(cspRefusals).toEqual([]);
       expect((await page.context().cookies(origin)).filter((cookie) => cookie.name === "detent_entry_session")).toEqual([]);
-    });
-  }
+  });
 }

@@ -42,7 +42,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-var postgresStartupTemplate = pgtest.NewPooledTemplate(func(ctx context.Context, db *sql.DB) error {
+var postgresStartupTemplate = pgtest.NewSharedPooledTemplate(postgres.TemplateKey(), func(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, postgres.RolesSQL()); err != nil {
 		return err
 	}

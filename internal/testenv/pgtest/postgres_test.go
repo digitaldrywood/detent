@@ -804,10 +804,12 @@ func TestPostgresRoleWaitsForOwnerBackendExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { observer.Close() })
-	var adminPID int
-	if err := processTemplate.server.admin.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&adminPID); err != nil {
-		t.Fatal(err)
+	waiting := make(chan struct{})
+	var signalOnce sync.Once
+	processTemplate.onOwnerBackendWait = func() {
+		signalOnce.Do(func() { close(waiting) })
 	}
+	t.Cleanup(func() { processTemplate.onOwnerBackendWait = nil })
 	done := make(chan struct{})
 	var second *sql.DB
 	go func() {
@@ -818,21 +820,10 @@ func TestPostgresRoleWaitsForOwnerBackendExit(t *testing.T) {
 		owner.Close()
 		<-done
 	})
-	for {
-		select {
-		case <-done:
-			t.Fatal("second role connection completed before the owner backend exited")
-		default:
-		}
-		var waiting bool
-		if err := observer.QueryRowContext(ctx, `SELECT EXISTS (
-			SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND query LIKE '%pg_stat_activity%'
-		)`, adminPID).Scan(&waiting); err != nil {
-			t.Fatal(err)
-		}
-		if waiting {
-			break
-		}
+	select {
+	case <-done:
+		t.Fatal("second role connection completed before the owner backend exited")
+	case <-waiting:
 	}
 	if err := owner.Close(); err != nil {
 		t.Fatal(err)

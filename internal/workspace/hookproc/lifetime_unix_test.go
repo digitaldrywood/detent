@@ -20,6 +20,9 @@ import (
 )
 
 func TestReapDaemonizedPostgresAfterMissedWriterSnapshot(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real PostgreSQL daemon reap integration test in -short mode")
+	}
 	if _, err := exec.LookPath("initdb"); err != nil {
 		t.Skip("requires initdb on PATH")
 	}

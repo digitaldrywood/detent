@@ -11,7 +11,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
-	"github.com/digitaldrywood/detent/internal/hubserver/reportdata"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
@@ -22,12 +21,14 @@ func TestAnalyticsQualityEvidencePopulationOrder(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 10, 7, 12, 0, 0, 0, time.UTC)
 	f := newAnalyticsTestFixture(t, now, nil, nil)
+	const limit = 10
+	f.service.deps.PopulationLimit = limit
 	scope := f.scope()
 	content := eventstore.NewContent(f.details)
 	for index, name := range []string{"first", "second"} {
 		issue := hubtest.SeedAnalyticsWorkItem(t, f.repo, f.details, scope.Organization, scope.Project, "quality-"+name, index+1, name, testContractBody, "Todo", now.Add(-time.Hour))
 		change, version := hubtest.SeedAnalyticsChange(t, f.repo, f.details, scope.Organization, scope.Project, issue.WorkItemID, "change-"+name, now.Add(-time.Hour), nil)
-		for number := 1; number <= reportdata.MaxAnalyticsPopulation+2; number++ {
+		for number := 1; number <= limit+2; number++ {
 			review := tracker.ChangeReview{ID: fmt.Sprintf("%s-%d", name, number), VersionID: version.ID, Decision: "changes_requested", Actor: tracker.Actor{Kind: "human", PrincipalID: "example"}, CreatedAt: now.Add(-time.Duration(number) * time.Second)}
 			row, err := content.PrepareEvidence(t.Context(), eventstore.Evidence{OrganizationID: scope.Organization, ChangeID: change.ID, Kind: "review", Sequence: int64(number*2 - 1 + index)}, hubtest.HistoryJSON(t, review))
 			if err != nil {
@@ -45,9 +46,9 @@ func TestAnalyticsQualityEvidencePopulationOrder(t *testing.T) {
 		first, last   string
 		partial       bool
 	}{
-		{0, 1000, "first-1", "second-500", true},
-		{1000, 1000, "first-501", "second-1000", true},
-		{2000, 4, "first-1001", "second-1002", true},
+		{0, limit, "first-1", "second-5", true},
+		{limit, limit, "first-6", "second-10", true},
+		{2 * limit, 4, "first-11", "second-12", true},
 	} {
 		t.Run(fmt.Sprintf("offset-%d", test.offset), func(t *testing.T) {
 			ctx, paging, err := PagingContext(t.Context(), token)
@@ -71,7 +72,7 @@ func TestAnalyticsQualityEvidencePopulationOrder(t *testing.T) {
 				t.Fatalf("evidence page begins %s and ends %s", ids[0], ids[len(ids)-1])
 			}
 			token = paging.Next["quality_evidence"]
-			if (token != "") != (test.offset < 2000) {
+			if (token != "") != (test.offset < 2*limit) {
 				t.Fatalf("evidence continuation=%v", paging.Next)
 			}
 		})

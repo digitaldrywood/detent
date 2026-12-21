@@ -46,6 +46,9 @@ func (e *phaseExecution) RecordPhaseReceipt(_ context.Context, _, branch, head, 
 }
 
 func TestPublishPhaseUsesConfiguredRepository(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git publish phase integration test in -short mode")
+	}
 	for _, name := range []string{"normal", "isolated configuration", "lease lost after push", "missing project", "pushurl", "insteadOf", "pushInsteadOf", "multiple push urls"} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()

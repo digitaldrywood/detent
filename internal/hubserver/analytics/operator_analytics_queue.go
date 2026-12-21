@@ -40,7 +40,7 @@ func (s *Service) ReadSchedulerPopulation(ctx context.Context, scope hubscope.Na
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		page, err = owner.ReadAnalyticsSchedulerPage(ctx, eventstore.AnalyticsSchedulerQuery{ProjectID: scope.Project, Principal: principal, From: w.From, To: w.To, Outcome: outcome, After: after, Limit: reportdata.MaxAnalyticsPopulation})
+		page, err = owner.ReadAnalyticsSchedulerPage(ctx, eventstore.AnalyticsSchedulerQuery{ProjectID: scope.Project, Principal: principal, From: w.From, To: w.To, Outcome: outcome, After: after, Limit: s.populationLimit()})
 		return err
 	})
 	if err != nil {

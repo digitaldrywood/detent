@@ -201,7 +201,9 @@ func TestNativeAnalyticsResidencePopulation(t *testing.T) {
 				}
 				return
 			}
-			for i := range reportdata.MaxAnalyticsPopulation {
+			const limit = 10
+			f.service.deps.PopulationLimit = limit
+			for i := range limit {
 				if kind == "issues" {
 					seedAnalyticsResidenceIssue(t, f, "population-"+strconv.Itoa(i), "Todo", base, false)
 				} else {
@@ -213,7 +215,7 @@ func TestNativeAnalyticsResidencePopulation(t *testing.T) {
 				}
 			}
 			if kind == "events" {
-				appendAnalyticsResidenceTestEvent(t, f, issue, reportdata.AnalyticsResidenceEvent{At: base.Add(1001 * time.Second), Kind: "workflow.transitioned", Data: tracker.CollaborationData{FromState: "Todo", ToState: "In Progress"}})
+				appendAnalyticsResidenceTestEvent(t, f, issue, reportdata.AnalyticsResidenceEvent{At: base.Add(time.Duration(limit+1) * time.Second), Kind: "workflow.transitioned", Data: tracker.CollaborationData{FromState: "Todo", ToState: "In Progress"}})
 			}
 			report, err := readAnalyticsResidenceTestReport(t, t.Context(), f, scope, operatortool.AnalyticsRequest{Limit: 1}, window)
 			if err != nil {
@@ -238,10 +240,10 @@ func TestNativeAnalyticsResidencePopulation(t *testing.T) {
 			if !residence.Partial || !report.QueueTime.Partial || !slices.Contains(report.Unavailable, "lane_residence_complete_population") {
 				t.Fatalf("bounded population %#v", residence)
 			}
-			if kind == "events" && (len(residence.Aging.Items) != 0 || report.QueueTime.Seconds != 500 || residence.EventsObserved != 1000) {
+			if kind == "events" && (len(residence.Aging.Items) != 0 || report.QueueTime.Seconds != float64(limit/2) || residence.EventsObserved != limit) {
 				t.Fatalf("extrapolated clipped history %#v", residence)
 			}
-			if kind == "issues" && residence.IssuesObserved != 1000 {
+			if kind == "issues" && residence.IssuesObserved != limit {
 				t.Fatalf("issues observed %d", residence.IssuesObserved)
 			}
 		})

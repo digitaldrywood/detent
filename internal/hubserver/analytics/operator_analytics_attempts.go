@@ -45,7 +45,7 @@ func (s *Service) ReadAttemptPopulation(ctx context.Context, scope hubscope.Nati
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		page, err = owner.ReadAnalyticsAttemptPage(ctx, reportstore.AnalyticsAttemptQuery{ProjectID: scope.Project, Principal: principal, RunnerID: runner, RunnerIDs: CohortRunners(ctx), From: w.From, To: w.To, After: after, Limit: reportdata.MaxAnalyticsPopulation})
+		page, err = owner.ReadAnalyticsAttemptPage(ctx, reportstore.AnalyticsAttemptQuery{ProjectID: scope.Project, Principal: principal, RunnerID: runner, RunnerIDs: CohortRunners(ctx), From: w.From, To: w.To, After: after, Limit: s.populationLimit()})
 		if err != nil {
 			return err
 		}
@@ -92,7 +92,7 @@ func (s *Service) ReadAttemptPopulation(ctx context.Context, scope hubscope.Nati
 		if row.Period.Before(w.From) || !row.Period.Before(w.To) {
 			continue
 		}
-		if observed == reportdata.MaxAnalyticsPopulation {
+		if observed == s.populationLimit() {
 			out.Partial = true
 			out.Clipped = true
 			break
@@ -179,7 +179,7 @@ func (s *Service) ReadUsagePopulation(ctx context.Context, scope hubscope.Native
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		page, err = owner.ReadAnalyticsUsagePage(ctx, reportstore.AnalyticsUsageQuery{ProjectID: scope.Project, Principal: principal, From: w.From, To: w.To, After: after, Limit: reportdata.MaxAnalyticsPopulation})
+		page, err = owner.ReadAnalyticsUsagePage(ctx, reportstore.AnalyticsUsageQuery{ProjectID: scope.Project, Principal: principal, From: w.From, To: w.To, After: after, Limit: s.populationLimit()})
 		return err
 	})
 	if err != nil {
