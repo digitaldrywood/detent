@@ -32,6 +32,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 func TestPreparedPublicationRequiresCurrentCompletion(t *testing.T) {
@@ -2849,6 +2850,125 @@ func TestFinalPublicationDiffRecovery(t *testing.T) {
 			}
 			if got == nil || got.HeadSHA != tc.wantHead {
 				t.Fatalf("finalPublicationDiff() = %+v, want HeadSHA %q", got, tc.wantHead)
+			}
+		})
+	}
+}
+
+func TestNativeCheckpointPreservesConfirmedPRPublication(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name              string
+		checkpointHead    string
+		clearPublication  bool
+		wantPreserved     bool
+		wantValidateError string
+	}{
+		{
+			name:          "unchanged_head_preserves_confirmed_pr_and_passes_finish_validation",
+			wantPreserved: true,
+		},
+		{
+			name:              "moved_head_does_not_preserve_stale_confirmed_pr",
+			checkpointHead:    nativeChangeFixtureHead("c"),
+			wantPreserved:     false,
+			wantValidateError: "PR publication lacks its exact confirmed checkpoint",
+		},
+		{
+			name:             "cleared_publication_does_not_resurrect_confirmed_pr",
+			clearPublication: true,
+			wantPreserved:    false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newNativeChangeHub(t, true)
+			previousPolicy := h.descriptor.ID
+			h.descriptor.Gates.GitHubPullRequest = true
+			h.descriptor = h.descriptor.WithID()
+			if _, err := h.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: previousPolicy, Policy: h.descriptor}); err != nil {
+				t.Fatal(err)
+			}
+			issue := h.createInProgress(t, "Preserve confirmed PR checkpoint")
+			_ = h.claim(t, issue.ID)
+			e := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+			e.SetRepository(nativeChangeRepository)
+			e.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+				return nativeChangeSourceFixture(ctx, t, base, head), nil
+			})
+			if err := e.Start(t.Context(), tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
+				t.Fatal(err)
+			}
+			base := nativeChangeFixtureHead("a")
+			head := nativeChangeFixtureHead("b")
+			e.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) {
+				return tracker.AttemptDiffRequest{BaseSHA: base, HeadSHA: head, Files: []tracker.AttemptDiffFile{{Path: "main.go", Status: "modified", Additions: 1}}}, true
+			})
+			if err := e.Checkpoint(t.Context(), tracker.NativeCheckpoint{Resume: "fresh_checkout", Storage: "local_only", Availability: "available", WorktreeState: "clean", HeadSHA: head, ExternalEffect: "none", EffectState: "none"}); err != nil {
+				t.Fatal(err)
+			}
+			e.SetPublicationSource(func(ctx context.Context, version tracker.ChangeVersion, opts workspace.LandOptions) (workspace.GitHubPublication, error) {
+				pub := workspace.GitHubPublication{Repository: nativeChangeRepository, BaseRef: "main", HeadSHA: version.HeadSHA, Branch: "detent/pr-checkpoint", External: tracker.ChangeExternalReference{Provider: "github", ID: "7862", URL: nativeChangeRepository + "/pull/7862"}}
+				if opts.PublicationEffect != nil {
+					if err := opts.PublicationEffect(ctx, "git_push", "confirmed", pub); err != nil {
+						return workspace.GitHubPublication{}, err
+					}
+					if err := opts.PublicationEffect(ctx, "pr_create", "confirmed", pub); err != nil {
+						return workspace.GitHubPublication{}, err
+					}
+				}
+				return pub, nil
+			})
+			const completeMsg = "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
+			if err := e.PrepareFinish(t.Context(), "succeeded", completeMsg, nil); err != nil {
+				t.Fatalf("initial PrepareFinish() error = %v", err)
+			}
+			if e.publication == nil || e.data.Handoff == nil || e.data.Handoff.EffectState != "confirmed" {
+				t.Fatalf("initial PR publication not confirmed: pub=%+v handoff=%+v", e.publication, e.data.Handoff)
+			}
+			wantEffectID := e.publication.EffectID("pr_create")
+			if tc.clearPublication {
+				e.mu.Lock()
+				e.publication = nil
+				e.mu.Unlock()
+			}
+			nextHead := head
+			if tc.checkpointHead != "" {
+				nextHead = tc.checkpointHead
+			}
+			next := tracker.NativeCheckpoint{
+				Resume:          "resume_session",
+				Storage:         "local_only",
+				Availability:    "available",
+				WorktreeState:   "clean",
+				HeadSHA:         nextHead,
+				WorkspaceDigest: strings.Repeat("b", 64),
+				ExternalEffect:  "none",
+				EffectState:     "none",
+			}
+			if err := e.Checkpoint(t.Context(), next); err != nil {
+				t.Fatalf("Checkpoint() error = %v", err)
+			}
+			if tc.wantPreserved {
+				if e.data.Handoff == nil || e.data.Handoff.ExternalEffect != "pr_create" || e.data.Handoff.EffectState != "confirmed" || e.data.Handoff.EffectID != wantEffectID || e.data.Handoff.Publication == nil || e.data.Handoff.Resume != "resume_session" {
+					t.Fatalf("confirmed PR checkpoint was lost: %+v", e.data.Handoff)
+				}
+				if err := e.PrepareFinish(t.Context(), "succeeded", completeMsg, nil); err != nil {
+					t.Fatalf("PrepareFinish() after post-review Checkpoint() error = %v", err)
+				}
+				if err := e.Finish(t.Context(), "succeeded"); err != nil {
+					t.Fatalf("Finish() after post-review Checkpoint() error = %v", err)
+				}
+				return
+			}
+			if e.data.Handoff != nil && e.data.Handoff.EffectState == "confirmed" {
+				t.Fatalf("unexpected confirmed PR checkpoint preserved: %+v", e.data.Handoff)
+			}
+			if tc.wantValidateError != "" {
+				err := e.PrepareFinish(t.Context(), "succeeded", completeMsg, nil)
+				if err == nil || !strings.Contains(err.Error(), tc.wantValidateError) {
+					t.Fatalf("PrepareFinish() after moved head error = %v, want %q", err, tc.wantValidateError)
+				}
 			}
 		})
 	}
