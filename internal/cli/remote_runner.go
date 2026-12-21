@@ -200,7 +200,7 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		}
 		logger.Warn("prepare runner worker artifacts failed; continuing startup", "error", err)
 	}
-	updateCoordinator := newEnrolledUpdateCoordinator(update)
+	updateCoordinator := newEnrolledUpdateCoordinator(update, gate)
 	if owner, ok := scheduling.(interface {
 		SetUpdateOwner(func(context.Context, *runnerauth.UpdateRequest) *runnerauth.UpdateObservation, bool)
 	}); ok {
