@@ -34,10 +34,17 @@ func (e *nativeExecution) completionSnapshot() checkpoint.State {
 	if e.pending == nil && e.data.Outcome == "" && len(e.usageSources) > 0 {
 		data.Usage = slices.Clone(e.usageSources)
 	}
+	var pendingUsageChunks [][]tracker.NativeUsage
+	if len(e.pendingUsageChunks) > 0 {
+		pendingUsageChunks = make([][]tracker.NativeUsage, len(e.pendingUsageChunks))
+		for i, chunk := range e.pendingUsageChunks {
+			pendingUsageChunks[i] = slices.Clone(chunk)
+		}
+	}
 	return nativeCompletionState{
 		Settled:     e.settled,
 		Publication: e.publication, PendingVersionPublish: pendingVersion, PublicationGeneration: e.publicationGeneration, Observations: e.observations,
-		Lease: e.claim.lease, Data: data, Pending: e.pending, Rejected: e.rejected,
+		Lease: e.claim.lease, Data: data, Pending: e.pending, PendingUsageChunks: pendingUsageChunks, Rejected: e.rejected,
 		Diff: e.lastDiff, StoredSeq: e.storedSeq, PendingCheckpointDiff: e.pendingCheckpointDiff,
 		DiffCommitBound:    e.lastDiff != nil && e.lastDiff.CommitBound,
 		DeferredCheckpoint: e.deferredCheckpoint,

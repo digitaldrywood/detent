@@ -1762,6 +1762,8 @@ type runnerRun struct {
 	planPending               bool
 	planPhase                 bool
 	nativeImplement           bool
+	nonImplementStartReserved bool
+	startedNativeExecution    bool
 	reviewRecovery            *tracker.NativeAttempt
 	turnRecovery              *tracker.NativeAttempt
 	repairResume              bool
@@ -2008,6 +2010,9 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		if result, handled, err := run.tryRestoredSourceFinalization(ctx); handled || err != nil {
 			return result, err
 		}
+	}
+	if err := run.ensureImplementationPhaseProvider(ctx); err != nil {
+		return RunResult{}, err
 	}
 	if run.workspaceIssue.NativeRework && run.reworkPrecheck.Status == "" {
 		if err := run.prepareRework(ctx); err != nil {
@@ -3167,6 +3172,45 @@ func (s *runnerRun) nativeExecutionStarter() (func(context.Context, tracker.Nati
 	return s.req.Execution.Start, nil
 }
 
+func isPostImplementationReservedRole(role string) bool {
+	return role == RoleReview || role == RoleValidator || role == RoleSecurityAudit
+}
+
+func (s *runnerRun) nativeStartIdentity() (tracker.NativeExecutionIdentity, bool) {
+	if s.planPhase {
+		return s.executionIdentity, false
+	}
+	if capacity, ok := s.req.Execution.(ProviderCapacityExecution); ok {
+		if reservation := capacity.ProviderCapacity(); reservation != nil && isPostImplementationReservedRole(reservation.Role) {
+			return tracker.NativeExecutionIdentity{
+				Role:    reservation.Role,
+				Backend: reservation.Backend,
+				Model:   reservation.Model,
+			}, true
+		}
+	}
+	return s.executionIdentity, false
+}
+
+func (s *runnerRun) ensureImplementationPhaseProvider(ctx context.Context) error {
+	if !s.nonImplementStartReserved {
+		return nil
+	}
+	model := s.turnRequest.Model
+	if model == "" {
+		model = s.sessionModel
+	}
+	if err := s.req.setPhaseProvider(ctx, providercapacity.Requirement{
+		Role:    s.role,
+		Backend: s.selection.BackendID,
+		Model:   agentselect.ProviderCapacityModel(model),
+	}); err != nil {
+		return err
+	}
+	s.nonImplementStartReserved = false
+	return nil
+}
+
 func (s *runnerRun) bindNativeConversation(ctx context.Context) (context.Context, error) {
 	start, err := s.nativeExecutionStarter()
 	if err != nil {
@@ -3187,9 +3231,12 @@ func (s *runnerRun) bindNativeConversation(ctx context.Context) (context.Context
 	s.executionIdentity = tracker.NativeExecutionIdentity{Role: s.role, Backend: s.selection.BackendID, Model: s.sessionModel, ReasoningEffort: s.turnRequest.ReasoningEffort}
 	if !s.preStartBinding {
 		s.executionIdentity = agentselect.NativeAttemptIdentity(ctx, s.req.Execution, s.role, s.selection.BackendID, &s.turnRequest.Model, &s.turnRequest.ReasoningEffort)
-		if err := start(ctx, s.executionIdentity); err != nil {
+		startIdentity, nonImplementReserved := s.nativeStartIdentity()
+		if err := start(ctx, startIdentity); err != nil {
 			return ctx, err
 		}
+		s.nonImplementStartReserved = nonImplementReserved
+		s.startedNativeExecution = true
 		s.afterRunPending = true
 	}
 	resumeThreadID := ""
@@ -3226,7 +3273,18 @@ func (s *runnerRun) finishNativeExecutionSetup(ctx context.Context) error {
 	if s.preStartBinding {
 		s.executionIdentity = agentselect.NativeAttemptIdentity(ctx, s.req.Execution, s.role, s.selection.BackendID, &s.turnRequest.Model, &s.turnRequest.ReasoningEffort)
 	}
+	startIdentity, nonImplementReserved := s.nativeStartIdentity()
 	if !s.planPending && s.reviewRecovery == nil && s.turnRecovery == nil {
+		if s.preStartBinding && !s.startedNativeExecution && nonImplementReserved {
+			if err := start(ctx, startIdentity); err != nil {
+				return err
+			}
+			s.nonImplementStartReserved = true
+			s.startedNativeExecution = true
+		}
+		if err := s.ensureImplementationPhaseProvider(ctx); err != nil {
+			return err
+		}
 		s.resumeState, err = s.r.nativeResume(ctx, &s.req, s.backend, s.selection, s.backendConfig, s.processRequest, s.recoveryState, s.resumeState, s.executionIdentity, s.preStartBinding, s.runWorkspace, s.info, s.workspaceIssue)
 		if err != nil {
 			return err
@@ -3240,10 +3298,12 @@ func (s *runnerRun) finishNativeExecutionSetup(ctx context.Context) error {
 			return err
 		}
 	}
-	if s.preStartBinding {
-		if err := start(ctx, s.executionIdentity); err != nil {
+	if s.preStartBinding && !s.startedNativeExecution {
+		if err := start(ctx, startIdentity); err != nil {
 			return err
 		}
+		s.nonImplementStartReserved = nonImplementReserved
+		s.startedNativeExecution = true
 	}
 	s.afterRunPending = true
 	if artifacts, ok := s.req.Execution.(ArtifactExecution); ok {
@@ -3527,6 +3587,9 @@ func (s *runnerRun) tryRestoredSourceFinalization(ctx context.Context) (RunResul
 	}
 	if repair.incomplete != nil {
 		if s.turnRecovery != nil && s.preStartBinding {
+			if err := s.ensureImplementationPhaseProvider(ctx); err != nil {
+				return result, true, errors.Join(repair, err)
+			}
 			s.resumeState, err = s.r.resumeRestoredTurnCorrection(ctx, &s.req, s.turnRecovery.AttemptID, s.agentRuntime, s.backend, s.selection, s.backendConfig, s.processRequest, s.executionIdentity, s.recoveryState, s.runWorkspace, s.info, s.workspaceIssue)
 			if err != nil {
 				return result, true, errors.Join(repair, err)

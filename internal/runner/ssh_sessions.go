@@ -175,12 +175,28 @@ func (c *SSHCallbacks) Finish(ctx context.Context, at time.Time) error {
 			}
 		}
 		if err := c.store.FinishSession(finishCtx, id, finish); err != nil {
+			if staleTerminalSessionFinish(c.execution, err) {
+				delete(c.active, id)
+				continue
+			}
 			errs = append(errs, err)
 		} else {
 			delete(c.active, id)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func staleTerminalSessionFinish(exec Execution, err error) bool {
+	if err == nil || exec == nil {
+		return false
+	}
+	finished, ok := exec.(interface{ TerminalFinished() bool })
+	if !ok || !finished.TerminalFinished() {
+		return false
+	}
+	var stale interface{ StaleFencingToken() bool }
+	return errors.As(err, &stale) && stale.StaleFencingToken()
 }
 
 func (c *SSHCallbacks) RegisterOverlappingWorker(ctx context.Context, request RunRequest, worker store.WorkerProcessRegistration) (func(context.Context) error, error) {

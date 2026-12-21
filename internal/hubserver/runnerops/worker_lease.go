@@ -347,8 +347,9 @@ func (s *Service) setLeaseProviderPhase(ctx context.Context, w tenantstore.Write
 	if err != nil {
 		return err
 	}
-	if facts, exists := policies[pinned.PolicyID]; !exists || !facts.Gates.PlanEnabled {
-		return hubapi.PolicyMismatch("The pinned policy does not enable planning")
+	facts, exists := policies[pinned.PolicyID]
+	if !exists {
+		return hubapi.PolicyMismatch("The pinned policy is unavailable")
 	}
 	requirement := phase.Requirement
 	release := requirement == (providercapacity.Requirement{})
@@ -362,6 +363,10 @@ func (s *Service) setLeaseProviderPhase(ctx context.Context, w tenantstore.Write
 	active := current.Reservation.Requirement
 	if !found {
 		active = providercapacity.Requirement{}
+	}
+	postImplementTransfer := !release && slices.Contains([]string{"review", "validator", "security_audit"}, phase.Expected.Role) && slices.Contains([]string{"code", "rework"}, requirement.Role)
+	if !facts.Gates.PlanEnabled && !postImplementTransfer {
+		return hubapi.PolicyMismatch("The pinned policy does not enable planning")
 	}
 	if active.Role == requirement.Role && active.Backend == requirement.Backend {
 		return nil

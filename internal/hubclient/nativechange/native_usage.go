@@ -20,13 +20,31 @@ func (e *nativeExecution) usageSourcesLocked() []tracker.NativeUsage {
 	return e.usageSources
 }
 
+const maxOutboundUsageEntries = 32
+
 func (e *nativeExecution) outboundUsageLocked(finished bool, at time.Time, sequence int64) []tracker.NativeUsage {
-	raw := e.usageSourcesLocked()
-	if len(raw) == 0 {
+	if !finished {
+		raw := e.usageSourcesLocked()
+		if len(raw) == 0 {
+			return nil
+		}
+		folded := foldSameBillingModeUsage(foldOverlappingSourcedUsage(slices.Clone(raw), sequence), sequence, maxOutboundUsageEntries)
+		if len(folded) > maxOutboundUsageEntries {
+			folded = folded[:maxOutboundUsageEntries]
+		}
+		return folded
+	}
+	chunks, _ := e.finishedUsageChunksLocked(at, sequence)
+	if len(chunks) == 0 {
 		return nil
 	}
-	if !finished {
-		return foldOverlappingSourcedUsage(slices.Clone(raw), sequence)
+	return chunks[0]
+}
+
+func (e *nativeExecution) finishedUsageChunksLocked(at time.Time, sequence int64) ([][]tracker.NativeUsage, map[string]string) {
+	raw := e.usageSourcesLocked()
+	if len(raw) == 0 {
+		return nil, nil
 	}
 	usage := correctUnsourcedUsage(raw, sequence)
 	for i := range usage {
@@ -37,7 +55,59 @@ func (e *nativeExecution) outboundUsageLocked(finished bool, at time.Time, seque
 		usage[i].To, usage[i].ReportedAt = at, at
 		usage[i].Revision = sequence
 	}
-	return usage
+	folded, targets := foldSameBillingModeUsageWithMap(usage, sequence, maxOutboundUsageEntries)
+	return chunkOutboundUsage(folded, maxOutboundUsageEntries), targets
+}
+
+func (e *nativeExecution) recordAcceptedUsageLocked(committed []tracker.NativeUsage) {
+	for _, entry := range committed {
+		replaced := false
+		for i := range e.acceptedUsage {
+			existing := e.acceptedUsage[i]
+			if existing.Provider != entry.Provider || existing.Model != entry.Model || existing.SourceID != entry.SourceID {
+				continue
+			}
+			if entry.SourceID == "" && !compatibleUsageCurrency(existing.Currency, entry.Currency) {
+				continue
+			}
+			e.acceptedUsage[i] = entry
+			replaced = true
+			break
+		}
+		if !replaced {
+			e.acceptedUsage = append(e.acceptedUsage, entry)
+		}
+		if entry.SourceID != "" {
+			if e.acceptedSourceTargets == nil {
+				e.acceptedSourceTargets = make(map[string]string)
+			}
+			e.acceptedSourceTargets[usageSourceKey(entry.Provider, entry.Model, entry.SourceID)] = entry.SourceID
+		}
+	}
+	if len(e.pendingSourceTargets) > 0 {
+		if e.acceptedSourceTargets == nil {
+			e.acceptedSourceTargets = make(map[string]string, len(e.pendingSourceTargets))
+		}
+		for k, v := range e.pendingSourceTargets {
+			e.acceptedSourceTargets[k] = v
+		}
+		e.pendingSourceTargets = nil
+	}
+}
+
+func cloneUsageChunks(chunks [][]tracker.NativeUsage) [][]tracker.NativeUsage {
+	if len(chunks) == 0 {
+		return nil
+	}
+	cloned := make([][]tracker.NativeUsage, len(chunks))
+	for i, chunk := range chunks {
+		cloned[i] = slices.Clone(chunk)
+	}
+	return cloned
+}
+
+func usageSourceKey(provider, model, sourceID string) string {
+	return strings.TrimSpace(provider) + "\x00" + strings.TrimSpace(model) + "\x00" + strings.TrimSpace(sourceID)
 }
 
 func (e *nativeExecution) RecordUsage(ctx context.Context, entry tracker.NativeUsage) error {
@@ -159,17 +229,27 @@ func mergeNativeUsage(existing []tracker.NativeUsage, entry tracker.NativeUsage)
 func (e *nativeExecution) flushReasonUsage(ctx context.Context, before []tracker.NativeUsage) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if reflect.DeepEqual(before, e.usageSourcesLocked()) {
+	after := e.usageSourcesLocked()
+	if reflect.DeepEqual(before, after) {
 		return nil
 	}
 	at := time.Now().UTC()
 	if e.scheduler != nil {
 		at = e.scheduler.now().UTC()
 	}
-	data := e.data
-	data.Sequence++
-	data.Usage = e.outboundUsageLocked(true, at, data.Sequence)
-	e.pending = &tracker.NativeRunEvent{Mutation: tracker.Mutation{IdempotencyKey: data.AttemptID + ":" + strconv.FormatInt(data.Sequence, 10)}, Type: "run.finished", SchemaVersion: 1, Data: data}
+	added := addedRawUsageEntries(before, after)
+	if len(added) == 0 {
+		return nil
+	}
+	base := e.acceptedUsage
+	if len(base) == 0 {
+		base = e.data.Usage
+	}
+	chunks := buildReasonUsageCorrectionChunks(base, e.acceptedSourceTargets, added, e.usageStartedAt, at, e.data.Sequence+1)
+	if len(chunks) == 0 {
+		return nil
+	}
+	e.pendingUsageChunks = append(e.pendingUsageChunks, chunks...)
 	return e.flush(ctx)
 }
 
@@ -234,15 +314,7 @@ func foldOverlappingSourcedUsage(usage []tracker.NativeUsage, revision int64) []
 			if !a.From.Before(b.To) || !b.From.Before(a.To) {
 				continue
 			}
-			merged := a
-			merged.SourceID, merged.UsageKind = "", ""
-			other := b
-			other.SourceID, other.UsageKind = "", ""
-			merged = mergeNativeUsage([]tracker.NativeUsage{merged}, other)[0]
-			merged.SourceID, merged.UsageKind = a.SourceID, a.UsageKind
-			merged.Revision = max(a.Revision, b.Revision) + revision
-			merged.From, merged.To, merged.ReportedAt = a.From, a.To, a.ReportedAt
-			usage[i] = merged
+			usage[i] = foldUsageEntryInto(a, b, revision)
 			folded[j] = true
 		}
 	}
@@ -255,17 +327,303 @@ func foldOverlappingSourcedUsage(usage []tracker.NativeUsage, revision int64) []
 	return result
 }
 
-// usageWithoutRejection drops the usage rows the Hub refused so the rest of
-// the report, including gate and validator evidence, is still recorded.
-func usageWithoutRejection(usage []tracker.NativeUsage, overlap *tracker.UsageOverlap) []tracker.NativeUsage {
-	if overlap == nil {
+func foldUsageEntryInto(target, other tracker.NativeUsage, revision int64) tracker.NativeUsage {
+	merged := target
+	merged.SourceID, merged.UsageKind = "", ""
+	addition := other
+	addition.SourceID, addition.UsageKind = "", ""
+	merged = mergeNativeUsage([]tracker.NativeUsage{merged}, addition)[0]
+	merged.SourceID, merged.UsageKind = target.SourceID, target.UsageKind
+	merged.Revision = max(target.Revision, other.Revision) + revision
+	merged.From, merged.To, merged.ReportedAt = target.From, target.To, target.ReportedAt
+	return merged
+}
+
+func compatibleUsageCurrency(a, b string) bool {
+	return a == "" || b == "" || a == b
+}
+
+func foldSameBillingModeUsage(usage []tracker.NativeUsage, revision int64, limit int) []tracker.NativeUsage {
+	folded, _ := foldSameBillingModeUsageWithMap(usage, revision, limit)
+	return folded
+}
+
+func foldSameBillingModeUsageWithMap(usage []tracker.NativeUsage, revision int64, limit int) ([]tracker.NativeUsage, map[string]string) {
+	targets := make(map[string]string, len(usage))
+	for _, entry := range usage {
+		if entry.SourceID != "" {
+			targets[usageSourceKey(entry.Provider, entry.Model, entry.SourceID)] = entry.SourceID
+		}
+	}
+	if limit <= 0 || len(usage) <= limit {
+		return usage, targets
+	}
+	result := slices.Clone(usage)
+	for i := len(result) - 1; i >= 0 && len(result) > limit; i-- {
+		entry := result[i]
+		target := -1
+		for j := range i {
+			candidate := result[j]
+			if candidate.Provider != entry.Provider || candidate.Model != entry.Model || candidate.BillingMode != entry.BillingMode || !compatibleUsageCurrency(candidate.Currency, entry.Currency) {
+				continue
+			}
+			if (candidate.SourceID == "") != (entry.SourceID == "") {
+				continue
+			}
+			target = j
+			break
+		}
+		if target < 0 {
+			continue
+		}
+		targetSource := result[target].SourceID
+		foldedSource := entry.SourceID
+		result[target] = foldUsageEntryInto(result[target], entry, revision)
+		result = slices.Delete(result, i, i+1)
+		if foldedSource != "" && targetSource != "" {
+			targets[usageSourceKey(entry.Provider, entry.Model, foldedSource)] = targetSource
+			for k, mapped := range targets {
+				if mapped == foldedSource && strings.HasPrefix(k, usageSourceKey(entry.Provider, entry.Model, "")) {
+					targets[k] = targetSource
+				}
+			}
+		}
+	}
+	return result, targets
+}
+
+func chunkOutboundUsage(usage []tracker.NativeUsage, limit int) [][]tracker.NativeUsage {
+	if len(usage) == 0 {
 		return nil
+	}
+	if limit <= 0 || len(usage) <= limit {
+		return [][]tracker.NativeUsage{usage}
+	}
+	chunks := make([][]tracker.NativeUsage, 0, (len(usage)+limit-1)/limit)
+	for start := 0; start < len(usage); start += limit {
+		end := min(start+limit, len(usage))
+		chunks = append(chunks, usage[start:end])
+	}
+	return chunks
+}
+
+func addedRawUsageEntries(before, after []tracker.NativeUsage) []tracker.NativeUsage {
+	var added []tracker.NativeUsage
+	for _, entry := range after {
+		matched := false
+		for _, prev := range before {
+			if prev.Provider != entry.Provider || prev.Model != entry.Model || prev.SourceID != entry.SourceID {
+				continue
+			}
+			if entry.SourceID == "" && !compatibleUsageCurrency(prev.Currency, entry.Currency) {
+				continue
+			}
+			matched = true
+			delta := subtractUsageEntry(entry, prev)
+			if delta.Input > 0 || delta.CachedInput > 0 || delta.Output > 0 || delta.CostEstimate > 0 || delta.ReportedCostMicros != nil {
+				added = append(added, delta)
+			}
+			break
+		}
+		if !matched {
+			added = append(added, entry)
+		}
+	}
+	return added
+}
+
+func subtractUsageEntry(after, before tracker.NativeUsage) tracker.NativeUsage {
+	delta := after
+	delta.Input = max(0, after.Input-before.Input)
+	delta.CachedInput = max(0, after.CachedInput-before.CachedInput)
+	delta.Output = max(0, after.Output-before.Output)
+	delta.CostEstimate = max(0, after.CostEstimate-before.CostEstimate)
+	if after.ReportedCostMicros != nil {
+		prevCost := int64(0)
+		if before.ReportedCostMicros != nil {
+			prevCost = *before.ReportedCostMicros
+		}
+		if diff := *after.ReportedCostMicros - prevCost; diff > 0 {
+			delta.ReportedCostMicros = &diff
+		} else {
+			delta.ReportedCostMicros = nil
+			delta.CostCoverage, delta.CostSource = "", ""
+		}
+	}
+	return delta
+}
+
+func buildReasonUsageCorrectionChunks(accepted []tracker.NativeUsage, acceptedTargets map[string]string, added []tracker.NativeUsage, startedAt, at time.Time, sequence int64) [][]tracker.NativeUsage {
+	base := slices.Clone(accepted)
+	dirty := make([]bool, len(base))
+	var appended []tracker.NativeUsage
+
+	for _, entry := range added {
+		if entry.SourceID == "" {
+			target := -1
+			for j, candidate := range base {
+				if candidate.SourceID == "" || candidate.Provider != entry.Provider || candidate.Model != entry.Model || !compatibleUsageCurrency(candidate.Currency, entry.Currency) {
+					continue
+				}
+				if target < 0 || base[target].To.Before(candidate.To) {
+					target = j
+				}
+			}
+			if target >= 0 {
+				base[target] = foldUsageEntryInto(base[target], entry, sequence)
+				dirty[target] = true
+				continue
+			}
+			mergedIdx := -1
+			for j, candidate := range base {
+				if candidate.SourceID != "" || candidate.Provider != entry.Provider || candidate.Model != entry.Model || !compatibleUsageCurrency(candidate.Currency, entry.Currency) {
+					continue
+				}
+				mergedIdx = j
+				break
+			}
+			if mergedIdx >= 0 {
+				updated := mergeNativeUsage([]tracker.NativeUsage{base[mergedIdx]}, entry)[0]
+				updated.From = base[mergedIdx].From
+				if updated.From.IsZero() {
+					updated.From = startedAt
+				}
+				updated.To, updated.ReportedAt = base[mergedIdx].To, base[mergedIdx].ReportedAt
+				if updated.To.IsZero() {
+					updated.To, updated.ReportedAt = at, at
+				}
+				updated.Revision = max(base[mergedIdx].Revision, sequence) + sequence
+				base[mergedIdx] = updated
+				dirty[mergedIdx] = true
+				continue
+			}
+			entry.From = startedAt
+			entry.To, entry.ReportedAt = at, at
+			entry.Revision = sequence
+			if len(base) < maxOutboundUsageEntries {
+				base = append(base, entry)
+				dirty = append(dirty, true)
+			} else {
+				appended = append(appended, entry)
+			}
+			continue
+		}
+
+		targetSourceID := entry.SourceID
+		if mapped, ok := acceptedTargets[usageSourceKey(entry.Provider, entry.Model, entry.SourceID)]; ok && mapped != "" {
+			targetSourceID = mapped
+		}
+		matchedIdx := -1
+		for j, candidate := range base {
+			if candidate.Provider == entry.Provider && candidate.Model == entry.Model && candidate.SourceID == targetSourceID {
+				matchedIdx = j
+				break
+			}
+		}
+		if matchedIdx >= 0 {
+			base[matchedIdx] = foldUsageEntryInto(base[matchedIdx], entry, sequence)
+			dirty[matchedIdx] = true
+			continue
+		}
+		if len(base) < maxOutboundUsageEntries {
+			base = append(base, entry)
+			dirty = append(dirty, true)
+			continue
+		}
+		foldIdx := -1
+		for j, candidate := range base {
+			if candidate.SourceID == "" || candidate.Provider != entry.Provider || candidate.Model != entry.Model || candidate.BillingMode != entry.BillingMode || !compatibleUsageCurrency(candidate.Currency, entry.Currency) {
+				continue
+			}
+			foldIdx = j
+			break
+		}
+		if foldIdx >= 0 {
+			base[foldIdx] = foldUsageEntryInto(base[foldIdx], entry, sequence)
+			dirty[foldIdx] = true
+			continue
+		}
+		appended = append(appended, entry)
+	}
+
+	if len(base) <= maxOutboundUsageEntries && len(appended) == 0 {
+		return [][]tracker.NativeUsage{base}
+	}
+	var delta []tracker.NativeUsage
+	for i, entry := range base {
+		if dirty[i] {
+			delta = append(delta, entry)
+		}
+	}
+	delta = append(delta, appended...)
+	folded := foldSameBillingModeUsage(delta, sequence, maxOutboundUsageEntries)
+	return chunkOutboundUsage(folded, maxOutboundUsageEntries)
+}
+
+func removeOverlappingUsage(usage []tracker.NativeUsage, overlap *tracker.UsageOverlap) ([]tracker.NativeUsage, bool) {
+	if overlap == nil || len(usage) == 0 {
+		return usage, false
 	}
 	kept := slices.DeleteFunc(slices.Clone(usage), func(entry tracker.NativeUsage) bool {
 		return tracker.UsageProviderID(entry.Provider) == overlap.Provider && strings.TrimSpace(entry.Model) == overlap.Model
 	})
 	if len(kept) == len(usage) {
-		return nil
+		return usage, false
 	}
-	return kept
+	return kept, true
+}
+
+func stripRejectedBatchUsage(event *tracker.NativeRunEvent, rejection *tracker.PublicationRejection) bool {
+	if event == nil {
+		return false
+	}
+	var overlap *tracker.UsageOverlap
+	dropAll := false
+	if rejection != nil {
+		overlap = rejection.Overlap
+		dropAll = rejection.Category == "event_validation" && rejection.Field == ""
+	}
+	if overlap != nil {
+		changed := false
+		for i := range event.PriorEvents {
+			if after, removed := removeOverlappingUsage(event.PriorEvents[i].Data.Usage, overlap); removed {
+				event.PriorEvents[i].Data.Usage = after
+				event.PriorEvents[i].IdempotencyKey = event.PriorEvents[i].Data.AttemptID + ":" + strconv.FormatInt(event.PriorEvents[i].Data.Sequence, 10) + ":usage" + strconv.Itoa(len(after))
+				changed = true
+			}
+		}
+		if after, removed := removeOverlappingUsage(event.Data.Usage, overlap); removed {
+			event.Data.Usage = after
+			changed = true
+		}
+		return changed
+	}
+	changed := false
+	for i := range event.PriorEvents {
+		if len(event.PriorEvents[i].Data.Usage) == 0 {
+			continue
+		}
+		event.PriorEvents[i].Data.Usage = nil
+		event.PriorEvents[i].IdempotencyKey = event.PriorEvents[i].Data.AttemptID + ":" + strconv.FormatInt(event.PriorEvents[i].Data.Sequence, 10) + ":usage0"
+		changed = true
+	}
+	if changed && !dropAll {
+		return true
+	}
+	if len(event.Data.Usage) > 0 {
+		event.Data.Usage = nil
+		return true
+	}
+	return changed
+}
+
+func batchUsageCount(event *tracker.NativeRunEvent) (int, int) {
+	if event == nil {
+		return 0, 0
+	}
+	priorCount := 0
+	for i := range event.PriorEvents {
+		priorCount += len(event.PriorEvents[i].Data.Usage)
+	}
+	return len(event.Data.Usage), priorCount
 }
