@@ -725,6 +725,16 @@ func (e *nativeExecution) Checkpoint(ctx context.Context, checkpoint tracker.Nat
 	}
 	if previous.UncertainForgeEffect() && checkpoint.EffectState == "none" {
 		checkpoint = *previous
+	} else if (checkpoint.EffectState == "" || checkpoint.EffectState == "none") &&
+		confirmedPublicationCheckpointMatches(previous, e.publication, checkpoint.HeadSHA) {
+		checkpoint.ExternalEffect = previous.ExternalEffect
+		checkpoint.EffectState = previous.EffectState
+		checkpoint.EffectID = previous.EffectID
+		checkpoint.Change = new(*previous.Change)
+		if previous.Publication != nil {
+			pubCopy := *previous.Publication
+			checkpoint.Publication = &pubCopy
+		}
 	}
 	e.invalidateCommitDiff()
 	e.worktreeState = checkpoint.WorktreeState
@@ -765,6 +775,20 @@ func (e *nativeExecution) deferCheckpoint(ctx context.Context, handoff tracker.N
 		diff = nil
 	}
 	e.deferredCheckpoint = &checkpoint.DeferredRunCheckpoint{Handoff: handoff, Diff: diff}
+}
+
+func confirmedPublicationCheckpointMatches(previous *tracker.NativeCheckpoint, pub *tracker.NativePRPublication, headSHA string) bool {
+	if previous == nil || pub == nil || headSHA == "" {
+		return false
+	}
+	if previous.ExternalEffect != "pr_create" || previous.EffectState != "confirmed" {
+		return false
+	}
+	if previous.HeadSHA != pub.HeadSHA || headSHA != pub.HeadSHA || previous.EffectID != pub.EffectID("pr_create") {
+		return false
+	}
+	source := tracker.NativeChangeReference{ChangeID: pub.ChangeID, VersionID: pub.VersionID, HeadSHA: pub.HeadSHA}
+	return previous.Change != nil && *previous.Change == source
 }
 
 func (e *nativeExecution) PrepareFinish(ctx context.Context, outcome, finalMessage string, failure *tracker.NativeTerminalFailure) (err error) {
