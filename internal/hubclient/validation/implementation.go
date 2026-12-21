@@ -25,9 +25,9 @@ func NeedsImplementationReview(version tracker.ChangeVersion, reviews []tracker.
 	return latest == nil || latest.Decision != "approved" || discussion.HumanFeedbackSince(latest.CreatedAt)
 }
 
-func NeedsValidatorReview(version tracker.ChangeVersion, reviews []tracker.ChangeReview, discussion runner.NativeReviewDiscussion) bool {
+func approvedValidatorReviewTime(version tracker.ChangeVersion, reviews []tracker.ChangeReview) (time.Time, bool) {
 	if !version.Policy.Gates.Validator {
-		return false
+		return time.Time{}, false
 	}
 	validatorPassed := false
 	var approvedAt time.Time
@@ -52,5 +52,13 @@ func NeedsValidatorReview(version tracker.ChangeVersion, reviews []tracker.Chang
 			}
 		}
 	}
-	return !validatorPassed || discussion.HumanFeedbackSince(approvedAt)
+	return approvedAt, validatorPassed
+}
+
+func NeedsValidatorReview(version tracker.ChangeVersion, reviews []tracker.ChangeReview, discussion runner.NativeReviewDiscussion) bool {
+	if !version.Policy.Gates.Validator {
+		return false
+	}
+	approvedAt, ok := approvedValidatorReviewTime(version, reviews)
+	return !ok || discussion.HumanFeedbackSince(approvedAt)
 }
