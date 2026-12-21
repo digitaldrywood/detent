@@ -112,7 +112,7 @@ func (s *Service) settleHumanWorkflowLease(ctx context.Context, w tenantstore.Wr
 			return err
 		}
 		if attempt.ID != prepared.Attempt.ID || attempt.LeaseID != lease.LeaseID || attempt.FencingToken != lease.FencingToken || attempt.Sequence != prepared.Attempt.Sequence || attempt.Status != "running" {
-			return leasestore.ErrAttemptConflict
+			return &leasestore.AttemptConflictError{Check: "workflow_cancel_attempt_mismatch"}
 		}
 		item, err := w.WorkItem(ctx, scope.Project, prepared.WorkItem.NativeID)
 		if err != nil {
@@ -128,7 +128,7 @@ func (s *Service) settleHumanWorkflowLease(ctx context.Context, w tenantstore.Wr
 			return err
 		}
 		if duplicate || stored.Status != "cancelled" || stored.Sequence != event.Sequence {
-			return leasestore.ErrAttemptConflict
+			return &leasestore.AttemptConflictError{Check: "workflow_cancel_recorded_mismatch"}
 		}
 		if _, err := w.AppendEvent(ctx, prepared.History); err != nil {
 			return err
