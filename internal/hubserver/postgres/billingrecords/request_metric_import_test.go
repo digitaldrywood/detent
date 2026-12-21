@@ -352,7 +352,9 @@ func TestRequestMetricImportRejectsChangedSource(t *testing.T) {
 
 func TestRequestMetricImportRejectsMalformedPage(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct{ name, column, value string }{
+	db := pgstoretest.Template.Database(t)
+	r, _ := pgstoretest.RepositoryFor(t, db, pgstoretest.SmallPool())
+	for idx, tc := range []struct{ name, column, value string }{
 		{"histogram length", "histogram", "[4]"},
 		{"histogram mismatch", "count", "5"},
 		{"count overflow", "count", "9223372036854775808"},
@@ -363,15 +365,15 @@ func TestRequestMetricImportRejectsMalformedPage(t *testing.T) {
 		{"status out of range", "status_class", "10"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db := pgstoretest.Template.Database(t)
-			r, _ := pgstoretest.RepositoryFor(t, db, pgstoretest.SmallPool())
-			source := metricImportSource(t, db, "raw_metrics", "org_first")
+			schema := fmt.Sprintf("raw_metrics_%d", idx)
+			org := tracker.OrganizationID(fmt.Sprintf("org_malformed_%d", idx))
+			source := metricImportSource(t, db, schema, org)
 			insertImportMetric(t, source, metricsstore.Minute, metricSample(source.RetainAt.Truncate(time.Minute), "GET /example", "caller"))
 			var value any = tc.value
 			if tc.column == "histogram" {
 				value = []byte(tc.value)
 			}
-			if _, err := db.ExecContext(t.Context(), "UPDATE raw_metrics.request_minutes SET "+pgx.Identifier{tc.column}.Sanitize()+"=$1", value); err != nil {
+			if _, err := db.ExecContext(t.Context(), "UPDATE "+pgx.Identifier{schema, "request_minutes"}.Sanitize()+" SET "+pgx.Identifier{tc.column}.Sanitize()+"=$1", value); err != nil {
 				t.Fatal(err)
 			}
 			importer, err := r.NewMetricsImporter(t.Context(), source)
@@ -385,7 +387,7 @@ func TestRequestMetricImportRejectsMalformedPage(t *testing.T) {
 				t.Fatalf("malformed row accepted: %v", err)
 			}
 			var processed int
-			if err := db.QueryRowContext(t.Context(), "SELECT processed FROM request_metric_imports").Scan(&processed); err != nil || processed != 0 {
+			if err := db.QueryRowContext(t.Context(), "SELECT processed FROM request_metric_imports WHERE organization_id=$1", org).Scan(&processed); err != nil || processed != 0 {
 				t.Fatalf("malformed page advanced: %d %v", processed, err)
 			}
 		})
