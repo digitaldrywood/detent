@@ -1009,6 +1009,15 @@ func TestNativeFirstRunEventAfterClaimRenewAndWorkflow(t *testing.T) {
 						observation.IdempotencyKey, observation.Type, observation.Data.Sequence = "after-checkpoint", "run.observed", 3
 						observation.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", HeartbeatAt: service.config.Clock().UTC()}
 						requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path+"/events", token, observation), http.StatusOK)
+						logs.Reset()
+						staleHeartbeat := checkpoint
+						staleHeartbeat.IdempotencyKey, staleHeartbeat.Data.Sequence = "stale-heartbeat", 4
+						staleHeartbeat.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", HeartbeatAt: service.config.Clock().UTC().Add(-time.Minute)}
+						conflictResp := performHubAPIRequest(t, service, http.MethodPost, path+"/events", token, staleHeartbeat)
+						requireNativeStatus(t, conflictResp, http.StatusConflict)
+						if !strings.Contains(conflictResp.Body.String(), "run_sequence_conflict") || strings.Contains(conflictResp.Body.String(), "publication_runtime_heartbeat") || !strings.Contains(logs.String(), `"conflict_check":"publication_runtime_heartbeat"`) {
+							t.Errorf("attempt conflict check log mismatch: body=%s logs=%s", conflictResp.Body.String(), logs.String())
+						}
 					}
 					response = performHubAPIRequest(t, service, http.MethodPost, base+"/leases/"+string(lease.ID)+"/release", token, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "released"})
 					requireNativeStatus(t, response, http.StatusNoContent)

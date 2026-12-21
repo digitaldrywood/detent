@@ -1784,14 +1784,16 @@ func TestNativeRejectedReviewCheckpointReleasesClaim(t *testing.T) {
 func TestNativeDeterministicCompletionReleasesCapacity(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name           string
-		observed       bool
-		status         int
-		code           string
-		versionRefused bool
+		name               string
+		observed           bool
+		checkpointBelowSeq bool
+		status             int
+		code               string
+		versionRefused     bool
 	}{
 		{name: "lost identical acknowledgment", observed: true, status: 200},
 		{name: "review observation conflict", observed: true, status: 409, code: "run_sequence_conflict"},
+		{name: "checkpoint conflict below pending sequence", checkpointBelowSeq: true, status: 409, code: "run_sequence_conflict"},
 		{name: "changed idempotency payload", observed: true, status: 409, code: "idempotency_conflict"},
 		{name: "terminal issue contract rejection", status: 422, code: "invalid_request"},
 		{name: "review observation validation rejection", observed: true, status: 422, code: "invalid_request"},
@@ -1875,6 +1877,9 @@ func TestNativeDeterministicCompletionReleasesCapacity(t *testing.T) {
 						return nil, errors.New("replacement transport unavailable")
 					}
 					if test.status == 409 {
+						if test.checkpointBelowSeq {
+							return next.RoundTrip(r)
+						}
 						if !committed {
 							other := event
 							if test.code != "idempotency_conflict" {
@@ -1908,6 +1913,22 @@ func TestNativeDeterministicCompletionReleasesCapacity(t *testing.T) {
 				}
 				return next.RoundTrip(r)
 			}))
+			if test.checkpointBelowSeq {
+				now := time.Now().UTC()
+				e.mu.Lock()
+				e.data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", LocalAttemptID: 42, Generation: 1, HeartbeatAt: now}
+				if err := e.append(t.Context(), "run.observed", "", nil, true); err != nil {
+					e.mu.Unlock()
+					t.Fatal(err)
+				}
+				original = nil
+				e.data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", LocalAttemptID: 42, Generation: 1, HeartbeatAt: now.Add(-time.Minute)}
+				err := e.append(t.Context(), "run.checkpointed", "", &source, true)
+				e.mu.Unlock()
+				if err == nil {
+					t.Fatal("stale heartbeat checkpoint conflict ignored")
+				}
+			}
 			if test.observed {
 				e.mu.Lock()
 				e.data.Runtime = &tracker.NativeRuntimeObservation{Phase: "validation", LocalAttemptID: 42, Generation: 1, HeartbeatAt: time.Now().UTC()}
@@ -1956,7 +1977,11 @@ func TestNativeDeterministicCompletionReleasesCapacity(t *testing.T) {
 					t.Fatalf("read conflicting attempt: %v", err)
 				}
 				attempt := recovery.Attempts[0]
-				if attempt.Sequence != original.Data.Sequence || attempt.Outcome != "" || attempt.Runtime == nil || attempt.Runtime.Phase != "implementation" {
+				wantSeq := original.Data.Sequence
+				if test.checkpointBelowSeq {
+					wantSeq = original.Data.Sequence - 1
+				}
+				if attempt.Sequence != wantSeq || attempt.Outcome != "" || attempt.Runtime == nil || attempt.Runtime.Phase != "implementation" {
 					t.Fatalf("conflict overwrote another writer or fabricated success: %+v", attempt)
 				}
 			}

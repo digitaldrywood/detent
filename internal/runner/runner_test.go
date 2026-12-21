@@ -1897,17 +1897,24 @@ func TestRunnerValidateUsesValidatorRouteModelOverrideAndParsesJSON(t *testing.T
 
 func TestRunnerValidateRejectsReviewWorkspaceMutation(t *testing.T) {
 	for _, tt := range []struct {
-		name          string
-		heads         []string
-		verifyErrAt   int
-		turnErr       error
-		reapFailure   bool
-		wantUnretired bool
-		output        string
+		name             string
+		heads            []string
+		verifyErrAt      int
+		turnErr          error
+		cancelOnTurn     bool
+		cancelDuringReap bool
+		cancelReapCause  error
+		reapFailure      bool
+		wantUnretired    bool
+		output           string
 	}{
 		{name: "successful review with survivors", heads: []string{"head", "head", "head"}, reapFailure: true},
 		{name: "failed review with survivors", heads: []string{"head", "head", "head"}, reapFailure: true, turnErr: errors.New("review turn failed")},
 		{name: "timed out review with survivors fences unretired session", heads: []string{"head", "head", "head"}, reapFailure: true, turnErr: &sessiontimeout.Error{Kind: sessiontimeout.TurnDeadline, Limit: 25 * time.Minute}, wantUnretired: true},
+		{name: "canceled parent context still verifies clean tree", heads: []string{"head", "head", "head"}, turnErr: context.DeadlineExceeded, cancelOnTurn: true},
+		{name: "successful turn canceled during reap with authority loss", heads: []string{"head", "head", "head"}, cancelDuringReap: true, cancelReapCause: ErrExecutionAuthorityUnavailable},
+		{name: "successful turn canceled during reap with plain cancel", heads: []string{"head", "head", "head"}, cancelDuringReap: true},
+		{name: "successful turn canceled during reap with sibling cancel", heads: []string{"head", "head", "head"}, cancelDuringReap: true, cancelReapCause: errSiblingEvaluationCanceled},
 		{name: "changed head before cleanup", heads: []string{"head", "other", "head"}},
 		{name: "dirty tree after successful review", heads: []string{"head", "head", "head"}, verifyErrAt: 2},
 		{name: "dirty tree with turn error", heads: []string{"head", "head", "head"}, verifyErrAt: 2, turnErr: errors.New("turn failed")},
@@ -1929,14 +1936,45 @@ func TestRunnerValidateRejectsReviewWorkspaceMutation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			validateCtx, cancelValidate := context.WithCancelCause(t.Context())
+			defer cancelValidate(nil)
 			runner.reapWorkspaceProcesses = func(context.Context, string, time.Duration) (int, error) {
+				if tt.cancelDuringReap {
+					cancelValidate(tt.cancelReapCause)
+				}
 				if tt.reapFailure {
 					return 1, errors.New("workspace processes remained after SIGKILL")
 				}
 				return 0, nil
 			}
-			result, err := runner.Validate(t.Context(), testValidatorRequest(connector.Issue{ID: "issue", Identifier: "owner/repo#1", PullRequest: &connector.PullRequest{Number: 1, BaseSHA: "base", HeadSHA: "head", BranchName: "branch", State: "OPEN"}}))
-			if tt.reapFailure {
+			if tt.cancelOnTurn {
+				backend.onTurn = func() {
+					cancelValidate(nil)
+				}
+			}
+			result, err := runner.Validate(validateCtx, testValidatorRequest(connector.Issue{ID: "issue", Identifier: "owner/repo#1", PullRequest: &connector.PullRequest{Number: 1, BaseSHA: "base", HeadSHA: "head", BranchName: "branch", State: "OPEN"}}))
+			if tt.cancelDuringReap {
+				wantErr := tt.cancelReapCause
+				if wantErr == nil {
+					wantErr = context.Canceled
+				}
+				if !errors.Is(err, wantErr) {
+					t.Fatalf("Validate() error = %v, want %v", err, wantErr)
+				}
+				if errors.Is(err, ErrValidatorInfrastructure) {
+					t.Fatalf("reap cancellation converted into tree infrastructure failure: %v", err)
+				}
+				if result.Submitted {
+					t.Fatalf("canceled validate returned submitted verdict: %+v", result)
+				}
+			} else if tt.cancelOnTurn {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("Validate() error = %v, want context.Canceled", err)
+				}
+				if errors.Is(err, ErrValidatorInfrastructure) {
+					t.Fatalf("canceled parent context caused tree verification infrastructure failure: %v", err)
+				}
+			} else if tt.reapFailure {
 				if !errors.Is(err, tt.turnErr) {
 					t.Fatalf("cleanup changed validator outcome: %v, want %v", err, tt.turnErr)
 				}
@@ -2757,7 +2795,10 @@ type reviewMutationWorkspace struct {
 	verifyErrAt int
 }
 
-func (w *reviewMutationWorkspace) Head(context.Context, workspace.Info, workspace.Issue) (string, error) {
+func (w *reviewMutationWorkspace) Head(ctx context.Context, _ workspace.Info, _ workspace.Issue) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	w.mu.Lock()
 	index := w.headCalls
 	w.headCalls++
@@ -2769,7 +2810,10 @@ func (w *reviewMutationWorkspace) Head(context.Context, workspace.Info, workspac
 	return head, nil
 }
 
-func (w *reviewMutationWorkspace) VerifyReviewTree(context.Context, workspace.Info, workspace.Issue) error {
+func (w *reviewMutationWorkspace) VerifyReviewTree(ctx context.Context, _ workspace.Info, _ workspace.Issue) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	w.mu.Lock()
 	w.verifyCalls++
 	calls := w.verifyCalls
@@ -2923,6 +2967,7 @@ type fakeCodexClient struct {
 	catalogProcess AgentProcessRequest
 	verifyErr      error
 	verifiedResume AgentResume
+	onTurn         func()
 }
 
 type toolUpdateAgentBackend struct {
@@ -3014,6 +3059,9 @@ func (c *fakeCodexClient) RunTurn(_ context.Context, req AgentTurnRequest, onUpd
 	}
 	c.calls++
 	c.request = req
+	if c.onTurn != nil {
+		c.onTurn()
+	}
 	for _, update := range c.updates {
 		if err := onUpdate(update); err != nil {
 			return AgentTurnResult{}, err

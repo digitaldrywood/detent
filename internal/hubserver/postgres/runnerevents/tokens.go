@@ -62,7 +62,7 @@ func (f *Session) queueRunnerTokenUsage(attempt leasestore.Attempt, usage []trac
 				return err
 			}
 			if !valid {
-				return leasestore.ErrAttemptConflict
+				return &leasestore.AttemptConflictError{Check: "tokens_not_written"}
 			}
 			return nil
 		})
@@ -73,7 +73,7 @@ func (f *Session) queueRunnerTokenUsage(attempt leasestore.Attempt, usage []trac
 			return err
 		}
 		if overflow {
-			return leasestore.ErrAttemptConflict
+			return &leasestore.AttemptConflictError{Check: "tokens_overflow"}
 		}
 		return nil
 	})

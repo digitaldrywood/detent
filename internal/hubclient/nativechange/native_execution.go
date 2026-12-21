@@ -1689,7 +1689,7 @@ func (e *nativeExecution) flushPending(ctx context.Context) (err error) {
 			if !checkpoint.SameRun(e.data, attempt.NativeRunData) {
 				return errors.Join(runner.ErrExecutionAuthorityUnavailable, err)
 			}
-			if attempt.ClaimReleasedAt != nil || attempt.Sequence < e.pending.Data.Sequence {
+			if attempt.ClaimReleasedAt != nil {
 				return e.executionError(ctx, err)
 			}
 			failure := tracker.NativeTerminalFailure{Stage: "event_publication", ErrorClass: "event_publication", Error: "Hub rejected the run event sequence; retained event requires reconciliation", ObservedAt: e.scheduler.now().UTC()}

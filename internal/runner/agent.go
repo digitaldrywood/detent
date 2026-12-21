@@ -5953,7 +5953,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		r.logWorkerEvent(req.Issue, "worker_check_finished", checkFinishedAttrs...)
 	}
 
-	treeErr := verifyValidationWorkspaceTree(ctx, runWorkspace, info, workspaceIssue, "before cleanup")
+	treeErr := r.verifyValidationWorkspaceTree(ctx, runWorkspace, info, workspaceIssue, "before cleanup")
 	if afterRunPending {
 		r.afterRun(ctx, runWorkspace, info, workspaceIssue)
 		afterRunPending = false
@@ -5965,7 +5965,11 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 
 	finishedAt := r.now().UTC()
 	runResult.Tokens.RuntimeSeconds = runtimeSeconds(runStartedAt, finishedAt)
-	treeErr = errors.Join(treeErr, verifyValidationWorkspaceTree(ctx, runWorkspace, info, workspaceIssue, "after cleanup"))
+	treeErr = errors.Join(treeErr, r.verifyValidationWorkspaceTree(ctx, runWorkspace, info, workspaceIssue, "after cleanup"))
+	preserveSiblingRework := isSiblingEvaluationCanceled(ctx, context.Cause(ctx)) && parseErr == nil && validation.Submitted && validation.Verdict == gate.ValidatorVerdictRework
+	if turnErr == nil && ctx.Err() != nil && !preserveSiblingRework {
+		turnErr = preserveCancellation(ctx, context.Cause(ctx), "runner.validator")
+	}
 	if turnErr != nil {
 		runResult.FinalState = finalStateForTurnError(turnErr)
 		return gate.ValidatorResult{}, errors.Join(
@@ -6126,6 +6130,15 @@ func verifyValidatorRequest(req ValidatorRequest) error {
 		return fmt.Errorf("%w: validator diff differs from immutable native version", ErrValidatorInfrastructure)
 	}
 	return nil
+}
+
+func (r *Runner) verifyValidationWorkspaceTree(ctx context.Context, runWorkspace workspace.Backend, info workspace.Info, issue workspace.Issue, stage string) error {
+	if ctx == nil || ctx.Err() != nil {
+		cleanupCtx, cancel := r.boundedCleanupContext(ctx)
+		defer cancel()
+		ctx = cleanupCtx
+	}
+	return verifyValidationWorkspaceTree(ctx, runWorkspace, info, issue, stage)
 }
 
 func verifyValidationWorkspaceTree(ctx context.Context, runWorkspace workspace.Backend, info workspace.Info, issue workspace.Issue, stage string) error {

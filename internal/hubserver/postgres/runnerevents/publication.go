@@ -48,18 +48,18 @@ func sameClaimCheckpoint(left, right *string) bool {
 func (f *Session) RecordAttemptEvent(ctx context.Context, e leasestore.AttemptEvent) (leasestore.Attempt, bool, error) {
 	org := f.host.Organization()
 	if (e.CheckpointObjectKey == nil) != (e.CheckpointPreservesSource == nil) || e.Worker != nil && !e.Worker.Valid() {
-		return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+		return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "publication_checkpoint_or_worker"}
 	}
 	if e.PayloadReference != (attachment.ArchiveReference{}) && (e.PayloadReference.Validate(string(org)) != nil || e.PayloadReference.Key != e.PayloadObjectKey || e.PayloadReference.SchemaVersion != 1 || e.PayloadReference.BindingID != "" || e.PayloadReference.CustomerOwned) {
-		return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+		return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "publication_payload_reference"}
 	}
 	if e.LocalAttemptID < 0 || strings.TrimSpace(e.ID) == "" || strings.TrimSpace(e.RunID) == "" || strings.TrimSpace(e.PayloadObjectKey) == "" || e.Sequence < 1 || e.DispatchGeneration < 0 {
-		return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+		return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "publication_required_fields"}
 	}
 	switch e.Status {
 	case "running", "succeeded", "failed", "cancelled", "interrupted":
 	default:
-		return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+		return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "publication_status"}
 	}
 	l := f.lease.value
 	if f.lease.err != nil {
@@ -75,10 +75,10 @@ func (f *Session) RecordAttemptEvent(ctx context.Context, e leasestore.AttemptEv
 	previous, receiptFound := f.attemptReceipts[e.Sequence]
 	if receiptFound && (previous == digest || previous == exactDigest) {
 		if e.LocalAttemptID != 0 && f.attempt.value.LocalAttemptID.Valid && f.attempt.value.LocalAttemptID.Int64 != e.LocalAttemptID {
-			return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+			return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "publication_replay_local_attempt"}
 		}
 		if (e.CheckpointObjectKey == nil) != (e.CheckpointPreservesSource == nil) {
-			return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+			return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "publication_replay_checkpoint"}
 		}
 		if e.PayloadReference != (attachment.ArchiveReference{}) && f.attempt.value.PayloadObjectKey == e.PayloadObjectKey {
 			if _, err := f.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: org, ID: attemptArchiveObjectID(org, e.PayloadReference), Reference: e.PayloadReference, CreatedAt: f.now}); err != nil {
@@ -91,16 +91,16 @@ func (f *Session) RecordAttemptEvent(ctx context.Context, e leasestore.AttemptEv
 		return leasestore.Attempt{}, false, &leasestore.FenceError{Check: "attempt_locked_identity"}
 	}
 	if e.Termination && (l.ReleasedAt == nil && l.ExpiresAt.After(f.now) || e.Sequence <= 1 || e.Status != "cancelled" || e.UsageCorrection) {
-		return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+		return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "publication_termination"}
 	}
 	if receiptFound {
-		return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+		return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "publication_duplicate_receipt"}
 	}
 	f.queueRunFence(e.Termination)
 	old := f.attempt.value
 	if e.Sequence == 1 {
 		if f.attempt.err == nil || e.UsageCorrection {
-			return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+			return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "publication_seq1_exists"}
 		}
 		started := e.StartedAt
 		if started.IsZero() {
@@ -108,17 +108,17 @@ func (f *Session) RecordAttemptEvent(ctx context.Context, e leasestore.AttemptEv
 		}
 		old = pgquery.NativeAttempt{OrganizationID: org, ProjectID: f.item.value.ProjectID, ID: e.ID, IssueID: l.IssueID, LeaseID: l.LeaseID, FencingToken: l.FencingToken, RunID: e.RunID, WorkItemRevision: l.WorkItemRevision, DispatchGeneration: e.DispatchGeneration, StartedAt: pgtransport.Timestamp(started), StartedAtSubmicroNs: int16(started.Nanosecond() % 1000)}
 	} else if f.attempt.err != nil || old.ID != e.ID || old.LeaseID != l.LeaseID || old.FencingToken != l.FencingToken || old.RunID != e.RunID || old.DispatchGeneration != e.DispatchGeneration || old.Sequence != e.Sequence-1 || (old.Status != "running" && (old.Status != "interrupted" || e.Status != "running") && (!e.UsageCorrection || old.Status != e.Status) && (!e.Termination || old.Status != "cancelled" && old.Status != "interrupted")) {
-		return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+		return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "publication_attempt_mismatch"}
 	}
 	status := e.Status
 	if e.UsageCorrection {
 		status = old.Status
 	}
 	if e.RuntimeOrdered && old.RuntimeHeartbeatAt != nil && (status == "running" || status == "interrupted") && (e.RuntimeHeartbeatAt == nil || e.RuntimeHeartbeatAt.Truncate(time.Microsecond).Before(old.RuntimeHeartbeatAt.Truncate(time.Microsecond))) {
-		return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+		return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "publication_runtime_heartbeat"}
 	}
 	if old.LocalAttemptID.Valid && e.LocalAttemptID != 0 && old.LocalAttemptID.Int64 != e.LocalAttemptID {
-		return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+		return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "publication_local_attempt"}
 	}
 	failure, err := f.host.AttemptFailureParams(e.Failure)
 	if err != nil {
