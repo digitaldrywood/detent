@@ -179,7 +179,10 @@ func TestHostedPlanResolutionBoundaries(t *testing.T) {
 		{"model choice revoked on paid", true, true, true, 0, "subscription", 20, true, true, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f := newHostedSecurityFixture(t)
+			clock := &leaseTestClock{value: now}
+			f := newHostedSecurityFixture(t, func(cfg *Config) {
+				cfg.Clock = clock.Now
+			})
 			config := hostedTestPlans(t, f.service, map[string]int64{"projects": 2})
 			observeHostedArtifactUsage(t, f.service)
 			transition := config
@@ -204,7 +207,6 @@ func TestHostedPlanResolutionBoundaries(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.user(t, "owner", "owner", "owner@example.test", "", "")
-			f.service.database.now = func() time.Time { return now }
 			revision := int64(1)
 			apply := func(command hostedplans.PlanCommand) {
 				t.Helper()
@@ -240,7 +242,7 @@ func TestHostedPlanResolutionBoundaries(t *testing.T) {
 			if got.Usage["projects"] != 1 {
 				t.Fatal("plan change deleted existing project")
 			}
-			f.service.config.Clock = func() time.Time { return now.Add(test.at) }
+			clock.Advance(test.at)
 			fleetResp, err := f.service.readHostedFleet(t.Context(), hubapi.APICredential{HostedRole: "owner"})
 			if err != nil {
 				t.Fatal(err)
