@@ -129,6 +129,33 @@ func (s *Service) nativeRunEventError(c echo.Context, request tracker.NativeRunE
 		}
 		attributes = []any{"category", rejection.Category, "field", rejection.Field,
 			"organization", scope.Organization, "project", scope.Project, "work_item", item, "attempt", attempt}
+	} else if failure != nil && failure.Status == http.StatusConflict && failure.Code == "run_sequence_conflict" {
+		attempt := request.Data.AttemptID
+		if !hubapi.ValidID(attempt, "attempt") {
+			attempt = ""
+		}
+		scope := hubscope.NativeRequestScope(c)
+		item := c.Param("item")
+		if !hubapi.ValidID(item, "wi") {
+			item = ""
+		}
+		eventType := ""
+		switch request.Type {
+		case "run.started", "run.observed", "run.checkpointed", "run.finished":
+			eventType = request.Type
+		}
+		var firstPriorSeq int64
+		if len(request.PriorEvents) > 0 {
+			firstPriorSeq = request.PriorEvents[0].Data.Sequence
+		}
+		hasRuntime := request.Data.Runtime != nil
+		hasRuntimeHeartbeat := hasRuntime && !request.Data.Runtime.HeartbeatAt.IsZero()
+		attributes = []any{
+			"organization", scope.Organization, "project", scope.Project, "work_item", item, "attempt", attempt,
+			"event_type", eventType, "sequence", request.Data.Sequence, "prior_count", len(request.PriorEvents),
+			"first_prior_sequence", firstPriorSeq, "has_runtime", hasRuntime, "has_runtime_heartbeat", hasRuntimeHeartbeat,
+			"conflict_reason", failure.Message,
+		}
 	}
 	return s.NativeAPIError(c, err, attributes...)
 }
