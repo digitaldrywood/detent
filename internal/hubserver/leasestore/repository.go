@@ -32,6 +32,18 @@ func (e *FenceError) Unwrap() error {
 	return tracker.ErrStaleFencingToken
 }
 
+type AttemptConflictError struct {
+	Check string
+}
+
+func (e *AttemptConflictError) Error() string {
+	return ErrAttemptConflict.Error()
+}
+
+func (e *AttemptConflictError) Unwrap() error {
+	return ErrAttemptConflict
+}
+
 type Repository interface {
 	ReadLeases(context.Context, tracker.OrganizationID, corestore.Workload, func(Reader) error) error
 	WriteLeases(context.Context, tracker.OrganizationID, corestore.Workload, func(Writer) error) error

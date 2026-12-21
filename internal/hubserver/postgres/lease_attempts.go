@@ -74,18 +74,18 @@ func (s *session) settleLostAttempt(ctx context.Context, lease leasestore.Lease,
 
 func (s *session) recordAttemptEvent(ctx context.Context, event leasestore.AttemptEvent, leaseLost bool) (leasestore.Attempt, bool, error) {
 	if (event.CheckpointObjectKey == nil) != (event.CheckpointPreservesSource == nil) || event.Worker != nil && !event.Worker.Valid() {
-		return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+		return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "lease_attempt_checkpoint_or_worker"}
 	}
 	if event.PayloadReference != (attachment.ArchiveReference{}) && (event.PayloadReference.Validate(string(s.organization)) != nil || event.PayloadReference.Key != event.PayloadObjectKey || event.PayloadReference.SchemaVersion != 1 || event.PayloadReference.BindingID != "" || event.PayloadReference.CustomerOwned) {
-		return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+		return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "lease_attempt_payload_reference"}
 	}
 	if event.LocalAttemptID < 0 || strings.TrimSpace(event.ID) == "" || strings.TrimSpace(event.RunID) == "" || strings.TrimSpace(event.PayloadObjectKey) == "" || event.Sequence < 1 || event.DispatchGeneration < 0 {
-		return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+		return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "lease_attempt_required_fields"}
 	}
 	switch event.Status {
 	case "running", "succeeded", "failed", "cancelled", "interrupted":
 	default:
-		return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+		return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "lease_attempt_status"}
 	}
 	identity, err := s.queries.GetLease(ctx, pgquery.GetLeaseParams{OrganizationID: s.organization, LeaseID: event.Fence.LeaseID})
 	if err != nil {
@@ -110,7 +110,7 @@ func (s *session) recordAttemptEvent(ctx context.Context, event leasestore.Attem
 			return leasestore.Attempt{}, false, err
 		}
 		if current.LeaseID != lease.LeaseID || current.FencingToken != lease.FencingToken || current.IssueID != lease.IssueID || current.RunID != event.RunID {
-			return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+			return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "lease_attempt_lost_identity"}
 		}
 		if current.Status != "running" {
 			return current, true, nil
@@ -128,7 +128,7 @@ func (s *session) recordAttemptEvent(ctx context.Context, event leasestore.Attem
 	if receiptFound && (previous == digest || previous == exactDigest) {
 		attempt, err := s.Attempt(ctx, event.ID)
 		if err == nil && event.LocalAttemptID != 0 && attempt.LocalAttemptID != 0 && attempt.LocalAttemptID != event.LocalAttemptID {
-			return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+			return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "lease_attempt_replay_local_attempt"}
 		}
 		if err == nil && attempt.PayloadObjectKey == event.PayloadObjectKey {
 			if regErr := s.registerAttemptPayload(ctx, event); regErr != nil {
@@ -145,7 +145,7 @@ func (s *session) recordAttemptEvent(ctx context.Context, event leasestore.Attem
 		return leasestore.Attempt{}, false, mapError(ctx, err)
 	}
 	if event.Termination && (lease.ReleasedAt == nil && lease.ExpiresAt.After(now) || event.Sequence <= 1 || event.Status != "cancelled" || event.UsageCorrection) {
-		return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+		return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "lease_attempt_termination"}
 	}
 	leaseLive := lease.ReleasedAt == nil && lease.ExpiresAt.After(now)
 	if leaseLost {
@@ -153,14 +153,14 @@ func (s *session) recordAttemptEvent(ctx context.Context, event leasestore.Attem
 			return leasestore.Attempt{}, false, &leasestore.FenceError{Check: "attempt_expired_lease"}
 		}
 		if event.Sequence <= 1 || event.Status != "cancelled" || event.Termination || event.UsageCorrection {
-			return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+			return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "lease_attempt_lost_status"}
 		}
 	}
 	if !leaseLost && !event.Termination && !leaseLive {
 		return leasestore.Attempt{}, false, &leasestore.FenceError{Check: "attempt_live_lease"}
 	}
 	if receiptFound {
-		return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+		return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "lease_attempt_duplicate_receipt"}
 	}
 	failure, err := attemptFailureParams(event.Failure)
 	if err != nil {
@@ -169,7 +169,7 @@ func (s *session) recordAttemptEvent(ctx context.Context, event leasestore.Attem
 	var row pgquery.NativeAttempt
 	if event.Sequence == 1 {
 		if event.UsageCorrection {
-			return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+			return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "lease_attempt_seq1_usage_correction"}
 		}
 		if err := s.queries.BindAttemptRun(ctx, pgquery.BindAttemptRunParams{OrganizationID: s.organization, RunID: event.RunID, IssueID: lease.IssueID}); err != nil {
 			return leasestore.Attempt{}, false, mapError(ctx, err)
@@ -207,7 +207,7 @@ func (s *session) recordAttemptEvent(ctx context.Context, event leasestore.Attem
 		row, err = s.queries.AdvanceLeaseAttempt(ctx, params)
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
-		return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+		return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "lease_attempt_advance_no_rows"}
 	}
 	if err != nil {
 		return leasestore.Attempt{}, false, mapError(ctx, err)
@@ -224,7 +224,7 @@ func (s *session) recordAttemptEvent(ctx context.Context, event leasestore.Attem
 	}
 	if event.HumanActionStatus != nil {
 		if lease.ProjectID == nil {
-			return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
+			return leasestore.Attempt{}, false, &leasestore.AttemptConflictError{Check: "lease_attempt_human_action_project"}
 		}
 		item, err := s.WorkItemByID(ctx, *lease.ProjectID, lease.IssueID)
 		if err != nil {

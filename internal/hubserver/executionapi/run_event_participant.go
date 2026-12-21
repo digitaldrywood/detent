@@ -188,11 +188,11 @@ func (d RunEventDeps) ValidateRunEvent(ctx context.Context, reader tenantstore.R
 			return err
 		}
 		if attempt.ID != event.Data.AttemptID || attempt.IssueID != item.ID || attempt.LeaseID != lease.LeaseID || attempt.FencingToken != lease.FencingToken || attempt.RunID != event.Data.RunID || attempt.Sequence+1 < event.Data.Sequence {
-			return leasestore.ErrAttemptConflict
+			return &leasestore.AttemptConflictError{Check: "participant_attempt_identity"}
 		}
 		if event.Data.Sequence < attempt.Sequence {
 			if authority.Termination || authority.UsageCorrection || authority.UsageFacts != nil {
-				return leasestore.ErrAttemptConflict
+				return &leasestore.AttemptConflictError{Check: "participant_prior_seq_flag"}
 			}
 			*authority.DispatchGeneration = attempt.DispatchGeneration
 			return nil
@@ -201,13 +201,13 @@ func (d RunEventDeps) ValidateRunEvent(ctx context.Context, reader tenantstore.R
 			reconnecting := attempt.Status == "interrupted" && event.Type == "run.observed" && event.Data.Outcome == "" && event.Data.Runtime != nil && event.Data.Runtime.LocalAttemptID == 0 && event.Data.Runtime.Generation == 0
 			terminating := authority.Termination && event.Type == "run.finished" && event.Data.Outcome == "cancelled" && (attempt.Status == "interrupted" || attempt.Status == "cancelled")
 			if !terminating && !reconnecting && (!authority.UsageCorrection || event.Type != "run.finished" || attempt.Status != event.Data.Outcome) {
-				return leasestore.ErrAttemptConflict
+				return &leasestore.AttemptConflictError{Check: "participant_attempt_status"}
 			}
 		}
 		if authority.UsageFacts != nil {
 			facts := authority.UsageFacts
 			if event.Type != "run.finished" || len(event.Data.Usage) == 0 || len(authority.UsageCosts) != len(event.Data.Usage) || facts.WorkItemID != string(item.NativeID) || facts.RunnerID != authority.Scope.Credential.Runner.RunnerID || facts.MachineID != lease.MachineID || !facts.StartedAt.Equal(attempt.StartedAt) || !facts.StartedAt.Before(facts.EndedAt) {
-				return leasestore.ErrAttemptConflict
+				return &leasestore.AttemptConflictError{Check: "participant_usage_facts"}
 			}
 			machine, err := reader.Machine(ctx, lease.MachineID)
 			if err != nil {
@@ -218,7 +218,7 @@ func (d RunEventDeps) ValidateRunEvent(ctx context.Context, reader tenantstore.R
 				placement = "sprite"
 			}
 			if facts.Placement != placement {
-				return leasestore.ErrAttemptConflict
+				return &leasestore.AttemptConflictError{Check: "participant_usage_placement"}
 			}
 			for i, record := range authority.UsageCosts {
 				observation := record.Observation
@@ -234,7 +234,7 @@ func (d RunEventDeps) ValidateRunEvent(ctx context.Context, reader tenantstore.R
 					}
 				}
 				if record.OrganizationID != authority.OrganizationID || record.ProjectID != authority.ProjectID || observation.AttemptID != attempt.ID || observation.WorkItemID != facts.WorkItemID || observation.RunnerID != facts.RunnerID || observation.MachineID != facts.MachineID || observation.Placement != expectedPlacement || !observation.From.Equal(usage.From) || !observation.To.Equal(usage.To) {
-					return leasestore.ErrAttemptConflict
+					return &leasestore.AttemptConflictError{Check: "participant_usage_observation"}
 				}
 			}
 		}
@@ -331,7 +331,7 @@ func (d RunEventDeps) ValidateLeaseMutation(ctx context.Context, reader tenantst
 			return err
 		}
 		if hasAttempt {
-			return leasestore.ErrAttemptConflict
+			return &leasestore.AttemptConflictError{Check: "participant_lease_has_attempt"}
 		}
 		return nil
 	}
