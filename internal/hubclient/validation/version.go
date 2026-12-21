@@ -84,14 +84,16 @@ func PrepareVersion(ctx context.Context, reader VersionReader, host VersionAutho
 		} else if !version.Policy.Gates.Validator {
 			return runner.NativeValidation{}, nil
 		} else if detail.Summary.Status != "stale_policy" {
-			recovery, err := reader.Recovery(ctx, state.Lease.WorkItemID)
-			if err != nil {
-				return runner.NativeValidation{}, err
-			}
-			discussion = runner.NativeReviewDiscussionForVersion(recovery.Discussion, detail.Discussion, version.ID)
-			host.SetDiscussion(recovery.Discussion)
-			if !NeedsValidatorReview(version, detail.Reviews, discussion) {
-				return runner.NativeValidation{}, nil
+			if approvedAt, ok := approvedValidatorReviewTime(version, detail.Reviews); ok {
+				recovery, err := reader.Recovery(ctx, state.Lease.WorkItemID)
+				if err != nil {
+					return runner.NativeValidation{}, err
+				}
+				discussion = runner.NativeReviewDiscussionForVersion(recovery.Discussion, detail.Discussion, version.ID)
+				host.SetDiscussion(recovery.Discussion)
+				if !discussion.HumanFeedbackSince(approvedAt) {
+					return runner.NativeValidation{}, nil
+				}
 			}
 		}
 		raw, err := json.Marshal(state.Diff.Files)
