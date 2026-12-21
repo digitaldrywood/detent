@@ -27,6 +27,9 @@ import (
 const claudeRunnerResumeHelperEnv = "DETENT_CLAUDE_RUNNER_RESUME_HELPER"
 
 func TestRunnerClaudeResumeAvailabilityAndRecovery(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git Claude resume integration test in -short mode")
+	}
 	t.Parallel()
 
 	const (
@@ -386,6 +389,9 @@ func TestRunnerClaudeResumeAvailabilityAndRecovery(t *testing.T) {
 }
 
 func TestRunnerClaudeClosedStdinIncompleteSourceRecovery(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git Claude recovery integration test in -short mode")
+	}
 	t.Parallel()
 
 	ctx := t.Context()

@@ -295,6 +295,9 @@ exit 1
 `
 
 func TestHubRunnerLoginProviders(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping runner login PTY subprocess integration test in -short mode")
+	}
 	tests := []struct {
 		name                 string
 		target               string

@@ -1579,6 +1579,9 @@ func TestProviderDiscoverySnapshotRefresh(t *testing.T) {
 }
 
 func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping remote runner poller integration test in -short mode")
+	}
 	t.Setenv("DETENT_TEST_TOKEN_POLL_TOKEN", "worker-token")
 	const secret = "sentinel-token-runner-catalog-secret-778899"
 

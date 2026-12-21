@@ -1308,6 +1308,9 @@ func TestRetainedLandingSetupRetriesTheReviewedHead(t *testing.T) {
 }
 
 func TestLandNativeChangeValidatesRebasedHeadOnce(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git landing integration test in -short mode")
+	}
 	t.Parallel()
 	remote := filepath.Join(t.TempDir(), "remote.git")
 	runRunnerGit(t, t.TempDir(), "init", "--bare", remote)

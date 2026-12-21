@@ -45,6 +45,9 @@ func TestRetentionQuarantineUnremovablePath(t *testing.T) {
 }
 
 func TestRetentionWorkspaceSetupRemoval(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon subprocess retention integration test in -short mode")
+	}
 	for _, tc := range []struct {
 		name           string
 		separateRunner bool

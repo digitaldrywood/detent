@@ -94,6 +94,9 @@ func (p *countingFencedProcess) Finished(context.Context, gate.CommandResult, er
 }
 
 func TestStartAttemptCommandLocalGitWriteBudget(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git local write budget integration test in -short mode")
+	}
 	t.Parallel()
 
 	repo := gitfixture.SourceRepo(t)

@@ -159,6 +159,9 @@ func TestPublishPhaseUsesConfiguredRepository(t *testing.T) {
 }
 
 func TestPublishPhaseVerifiesReceiptedRemoteHistory(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git publish phase history integration test in -short mode")
+	}
 	for _, tc := range []struct {
 		name, remote        string
 		noCheckoutFence     bool

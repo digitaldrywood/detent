@@ -213,6 +213,9 @@ func TestRunnerProjectsWithSymlinkedWorkspaceRoot(t *testing.T) {
 }
 
 func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git runner assignment refresh integration test in -short mode")
+	}
 
 	t.Parallel()
 	for _, test := range []struct {

@@ -1,14 +1,16 @@
 const { test, expect } = require("@playwright/test");
 const { startHostedHub, STARTUP_TIMEOUT_MS } = require("./hosted-hub");
 
+test.describe.configure({ mode: "serial" });
+
 let hub;
-test.beforeEach(async () => {
+test.beforeAll(async () => {
   test.setTimeout(STARTUP_TIMEOUT_MS + 30_000);
   hub = await startHostedHub("issue-ask", {
     env: { DETENT_HOSTED_BROWSER_ISSUE_ASK: "1" },
   });
 });
-test.afterEach(async () => {
+test.afterAll(async () => {
   await hub?.stop();
 });
 

@@ -71,6 +71,9 @@ func TestRunnerProjectObservationDue(t *testing.T) {
 
 func TestRunnerCloudProjects(t *testing.T) {
 	if testing.Short() {
+		t.Skip("skipping real-git runner projects integration test in -short mode")
+	}
+	if testing.Short() {
 		t.Skip("skipping runner cloud projects integration test in -short mode")
 	}
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
@@ -332,6 +335,9 @@ func TestRunnerCloudProjects(t *testing.T) {
 }
 
 func TestRunnerProjectsKeepAssignedProjectThroughHubOutage(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git runner projects outage integration test in -short mode")
+	}
 	t.Parallel()
 	for _, test := range []struct {
 		name                   string
@@ -804,6 +810,9 @@ func TestRunnerProjectsKeepAssignedProjectThroughHubOutage(t *testing.T) {
 }
 
 func TestRunnerProjectsNewRepositoryBinding(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git runner repository binding integration test in -short mode")
+	}
 	for _, test := range []struct {
 		name, repository, origin string
 		wantCheckout             bool
@@ -1006,6 +1015,9 @@ func (s *runnerSetupFixture) SetProjectRunnerSetupHash(ctx context.Context, runn
 }
 
 func TestRunnerProjectsRefreshSkipsUnchangedApplyAndPreservesDeferredAllowLocalBinding(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git runner projects refresh integration test in -short mode")
+	}
 	t.Parallel()
 	for _, tc := range []struct {
 		name            string

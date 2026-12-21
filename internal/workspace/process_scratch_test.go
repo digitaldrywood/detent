@@ -19,6 +19,9 @@ import (
 )
 
 func TestReapScratchProcessesOutsideWorkspace(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real process-scan scratch reap integration test in -short mode")
+	}
 	t.Parallel()
 	for _, legacy := range []bool{false, true} {
 		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {

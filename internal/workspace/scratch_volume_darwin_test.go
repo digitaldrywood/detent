@@ -104,6 +104,9 @@ func assertNoScratchVolumesUnder(t testing.TB, root string) {
 }
 
 func TestReleasedScratchVolumePreservesIndependentAllocation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Darwin hdiutil scratch volume integration test in -short mode")
+	}
 	root, err := filepath.EvalSymlinks(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
@@ -160,6 +163,9 @@ func TestReleasedScratchVolumePreservesIndependentAllocation(t *testing.T) {
 }
 
 func TestScratchVolumeLifecycleCleanup(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Darwin hdiutil scratch volume integration test in -short mode")
+	}
 	t.Parallel()
 	const budget = 64 << 20
 	tests := []struct {
@@ -286,6 +292,9 @@ func TestScratchVolumeLifecycleCleanup(t *testing.T) {
 }
 
 func TestCleanupScratchVolumesOmittedMounts(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Darwin hdiutil scratch volume integration test in -short mode")
+	}
 	const budget = 64 << 20
 	tests := []struct {
 		name              string
@@ -454,6 +463,9 @@ func TestCleanupScratchVolumesOmittedMounts(t *testing.T) {
 }
 
 func TestSweepScratchParentsDetachesScratchVolumes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Darwin hdiutil scratch volume integration test in -short mode")
+	}
 	base, err := filepath.EvalSymlinks(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)

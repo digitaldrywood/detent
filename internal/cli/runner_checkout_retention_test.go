@@ -1709,6 +1709,9 @@ func TestRunnerCheckoutRetentionBoundedPasses(t *testing.T) {
 }
 
 func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git runner provision detach and restart integration test in -short mode")
+	}
 	t.Parallel()
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {

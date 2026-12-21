@@ -23,6 +23,9 @@ import (
 )
 
 func TestRunnerSetupLifecycle(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git runner setup lifecycle integration test in -short mode")
+	}
 
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
@@ -235,6 +238,9 @@ func (m *memoryRunnerSetupStore) SetProjectRunnerSetupHash(_ context.Context, ru
 }
 
 func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git runner setup checkout integration test in -short mode")
+	}
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
 		if strings.HasPrefix(key, "GIT_") {
@@ -1827,6 +1833,9 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 }
 
 func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git runner setup diagnostics integration test in -short mode")
+	}
 	githubToken := "ghp_" + strings.Repeat("1234567890abcdef", 2)
 	const boundarySecret = "short999"
 	const boundaryTailErr = "Error: MODULE_NOT_FOUND\n"
@@ -3143,6 +3152,9 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 }
 
 func TestRunnerSetupSerializesWithWorkspaceSourceOperationLock(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git runner setup lock integration test in -short mode")
+	}
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
 		if strings.HasPrefix(key, "GIT_") {
@@ -3308,6 +3320,9 @@ func TestRunnerSetupSerializesWithWorkspaceSourceOperationLock(t *testing.T) {
 }
 
 func TestRunnerSetupReleasesSourceLockDuringCheckoutFilter(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git runner setup filter integration test in -short mode")
+	}
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
 		if strings.HasPrefix(key, "GIT_") {
@@ -3452,6 +3467,9 @@ func TestRunnerSetupReleasesSourceLockDuringCheckoutFilter(t *testing.T) {
 }
 
 func TestRunnerSetupReleasesSourceLockWhenDeletingRetiredCheckout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git runner setup retirement integration test in -short mode")
+	}
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
 		if strings.HasPrefix(key, "GIT_") {

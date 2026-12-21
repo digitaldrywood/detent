@@ -649,6 +649,9 @@ func TestLocalGitHooksUseConfiguredShell(t *testing.T) {
 }
 
 func TestHookCancellationReapsDescendants(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real hook subprocess integration test in -short mode")
+	}
 
 	for _, kind := range []string{KindLocalGit, KindFilesystem} {
 		for _, timeout := range []bool{false, true} {
@@ -830,6 +833,9 @@ func (c *controlledDeadlineContext) Err() error {
 }
 
 func TestHookWithExitedShell(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real hook subprocess integration test in -short mode")
+	}
 	for _, kind := range []string{KindLocalGit, KindFilesystem} {
 		for _, mode := range []string{"success", "parent cancellation", "timeout"} {
 			t.Run(kind+"/"+mode, func(t *testing.T) {
@@ -1652,6 +1658,9 @@ func TestLocalGitHookFailureSurfaces(t *testing.T) {
 }
 
 func TestLocalGitPreserveFailedWorkspaceReleasesBranch(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git worktree integration test in -short mode")
+	}
 	t.Parallel()
 	tests := []struct {
 		name       string
@@ -2075,6 +2084,9 @@ func TestLocalGitRejectsSymlinkEscape(t *testing.T) {
 }
 
 func TestRunGitAtBoundsInheritedOutput(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git subprocess output integration test in -short mode")
+	}
 
 	for _, tt := range []struct {
 		name        string
@@ -2189,6 +2201,9 @@ exit %d
 }
 
 func TestGitQueriesCompleteWhenDescendantRetainsOutput(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git descendant output integration test in -short mode")
+	}
 
 	for _, tt := range []struct {
 		name     string
@@ -2417,6 +2432,9 @@ func registerHookDaemonScanner(t *testing.T, fixtures ...*hookDaemonFixture) {
 }
 
 func TestAbandonedAndRetainedWorktreeHookLifecycle(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git hook daemon lifecycle integration test in -short mode")
+	}
 	for _, mode := range []string{
 		"stale empty directory",
 		"stale non-directory",

@@ -524,6 +524,20 @@ func TestMain(m *testing.M) {
 	if err := os.Setenv("CODEX_HOME", codexHome); err != nil {
 		panic(err)
 	}
+	if realHome, homeErr := os.UserHomeDir(); homeErr == nil && realHome != "" {
+		if os.Getenv("GOPATH") == "" {
+			_ = os.Setenv("GOPATH", filepath.Join(realHome, "go"))
+		}
+		if os.Getenv("GOMODCACHE") == "" {
+			_ = os.Setenv("GOMODCACHE", filepath.Join(realHome, "go", "pkg", "mod"))
+		}
+	}
+	testHome := filepath.Join(codexHome, "home")
+	if err := os.MkdirAll(filepath.Join(testHome, "Library", "Caches"), 0o700); err != nil {
+		panic(err)
+	}
+	_ = os.Setenv("HOME", testHome)
+	_ = os.Setenv("XDG_CACHE_HOME", filepath.Join(testHome, ".cache"))
 	fixtureBuildCache = os.Getenv("GOCACHE")
 	if err := os.Setenv("GOCACHE", filepath.Join(codexHome, "go-build")); err != nil {
 		panic(err)

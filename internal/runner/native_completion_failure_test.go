@@ -285,6 +285,9 @@ func writeApprovedInputFile(t *testing.T, root, rel, content string) {
 }
 
 func TestRunnerRunApprovedInputsCleanVsConflictingAndMissing(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git approved inputs integration test in -short mode")
+	}
 	t.Parallel()
 
 	ctx := t.Context()

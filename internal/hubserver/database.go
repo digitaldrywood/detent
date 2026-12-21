@@ -23,6 +23,7 @@ type database struct {
 	dashboardCommitted     chan struct{}
 	linkedSourceBase       string
 	postgres               *postgres.Repository
+	borrowedPostgres       bool
 	billingRepository      tenantstore.Repository
 	billingAuditStore      attachment.DetailStore
 	detailObjects          *postgres.DetailStore
@@ -46,9 +47,23 @@ func openDatabase(ctx context.Context, cfg Config) (*database, error) {
 	if err := validateDatabaseBackend(cfg); err != nil {
 		return nil, err
 	}
-	store, err := openPostgresDatabase(ctx, *cfg.Postgres)
-	if err != nil {
-		return nil, err
+	var store *database
+	var err error
+	if repo, ok := cfg.TenantRepository.(*postgres.Repository); ok && repo != nil {
+		version, versionErr := postgres.LatestSchemaVersion()
+		if versionErr != nil {
+			return nil, versionErr
+		}
+		fingerprint, fpErr := postgres.LatestSchemaFingerprint()
+		if fpErr != nil {
+			return nil, fpErr
+		}
+		store = &database{postgres: repo, borrowedPostgres: true, schemaVersion: version, schemaFingerprint: fingerprint, dashboardCommitted: boardCommitChannel(repo)}
+	} else {
+		store, err = openPostgresDatabase(ctx, *cfg.Postgres)
+		if err != nil {
+			return nil, err
+		}
 	}
 	store.billingRepository = cfg.BillingRepository
 	if store.billingRepository == nil {
@@ -73,7 +88,7 @@ func (d *database) Close() error {
 		return nil
 	}
 	d.closeOnce.Do(func() {
-		if d.postgres != nil {
+		if d.postgres != nil && !d.borrowedPostgres {
 			d.closeErr = d.postgres.Close()
 		}
 	})

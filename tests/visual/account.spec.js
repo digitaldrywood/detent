@@ -15,17 +15,22 @@ const { test, expect } = require("@playwright/test");
 const AxeBuilder = require("@axe-core/playwright").default;
 const { startHostedHub, STARTUP_TIMEOUT_MS } = require("./hosted-hub");
 
+test.describe.configure({ mode: "serial" });
+
 let hub;
 
-test.beforeEach(async () => {
+test.beforeAll(async () => {
   test.setTimeout(STARTUP_TIMEOUT_MS + 30_000);
   hub = await startHostedHub("account", { env: { DETENT_HOSTED_BROWSER_UNSIGNED_MEMBER: "1" } });
 });
 
-test.afterEach(async ({ page }) => {
-  await page.context().close();
+test.afterAll(async () => {
   await hub?.stop();
   hub = undefined;
+});
+
+test.afterEach(async ({ page }) => {
+  await page.context().close();
 });
 
 /** Collects everything the page logs as an error, for a per-test assertion. */
