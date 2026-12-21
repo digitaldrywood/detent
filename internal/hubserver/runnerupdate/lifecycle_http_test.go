@@ -1736,3 +1736,106 @@ func TestPostgresRunnerStartDeadline(t *testing.T) {
 	report.Sequence, report.State, report.Reason, report.TargetVersion = 7, runnerauth.LifecycleShuttingDown, "update", "1.2.4"
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path0, f.tokens[0], report), http.StatusNoContent)
 }
+
+func TestPostgresRunnerSameVersionUrgentSupersedesRoutineDrain(t *testing.T) {
+	clock := time.Now().UTC().Truncate(time.Microsecond)
+	f := newReceiptFixtureWithClock(t, new(string), 2, func() time.Time { return clock })
+	buildRevision := strings.Repeat("a", 40)
+	path := "/api/v2/organizations/org_startup/runners/" + f.bindings[0].RunnerID + "/lifecycle"
+	report := runnerauth.LifecycleReport{
+		ProcessID:     "urgent-supersede-0",
+		Sequence:      1,
+		State:         runnerauth.LifecycleStarting,
+		Version:       "1.2.3",
+		BuildRevision: buildRevision,
+	}
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[0], report), http.StatusNoContent)
+	report.Sequence, report.State = 2, runnerauth.LifecycleReady
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[0], report), http.StatusNoContent)
+
+	build := runnerauth.BuildEvidence{
+		Version:         report.Version,
+		Commit:          report.BuildRevision,
+		SHA256:          strings.Repeat("b", 64),
+		Source:          "release",
+		VerifiedRelease: true,
+		OS:              "linux",
+		Architecture:    "amd64",
+		ObservedAt:      clock,
+	}
+	observation := runnerauth.UpdateObservation{
+		Protocol:   1,
+		Service:    "detent",
+		Discovery:  "unknown",
+		Running:    build,
+		ObservedAt: clock,
+		ReceivedAt: clock,
+	}
+	observation.Revision = observation.BuildRevision()
+	if err := f.service.Repository.WriteTenant(t.Context(), "org_startup", corestore.Serving, func(w tenantstore.Writer) error {
+		return w.ReplaceRunnerUpdateObservation(t.Context(), f.bindings[0].RunnerID, &observation)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	routineReq := runnerauth.UpdateRequest{
+		ID:                    "routine_124",
+		RequestedAt:           clock,
+		Service:               "detent",
+		Version:               "1.2.4",
+		Release:               true,
+		FromRelease:           true,
+		ExpectedBuildRevision: observation.Revision,
+	}
+	seedMonotonicRequest(t, f, 0, routineReq)
+
+	report.Sequence, report.State, report.TargetVersion = 3, runnerauth.LifecycleDraining, "1.2.4"
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[0], lifecycleUpdateCommand{report, routineReq.ID}), http.StatusNoContent)
+
+	urgentReq := runnerauth.UpdateRequest{
+		ID:          "urgent_124",
+		RequestedAt: clock.Add(time.Second),
+		Service:     "detent",
+		Version:     "1.2.4",
+		Release:     true,
+		FromRelease: true,
+		Urgent:      true,
+	}
+	seedMonotonicRequest(t, f, 0, urgentReq)
+
+	var routed runnerauth.Runner
+	if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
+		state, err := r.RunnerUpdateState(t.Context(), f.bindings[0].RunnerID)
+		if err != nil {
+			return err
+		}
+		urgent, err := r.RunnerUrgentUpdate(t.Context())
+		if err != nil {
+			return err
+		}
+		routed = runnerauth.Runner{Binding: f.bindings[0], Update: state.Observation}
+		return ApplyAvailableRouting(t.Context(), r, &routed, state, urgent, report.Version, "1.2.4")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if routed.UpdateRequest == nil || !routed.UpdateRequest.Matches(urgentReq) {
+		t.Fatalf("routed UpdateRequest = %+v, want %+v", routed.UpdateRequest, urgentReq)
+	}
+
+	report.Sequence, report.State, report.TargetVersion = 4, runnerauth.LifecycleDraining, "1.2.4"
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[0], lifecycleUpdateCommand{report, urgentReq.ID}), http.StatusNoContent)
+	report.Sequence, report.State, report.TargetVersion = 5, runnerauth.LifecycleUpdating, "1.2.4"
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[0], lifecycleUpdateCommand{report, urgentReq.ID}), http.StatusNoContent)
+
+	if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
+		current, err := r.(runnerstore.LifecycleReader).RunnerLifecycleRecord(t.Context(), f.bindings[0].RunnerID)
+		if err != nil {
+			return err
+		}
+		if current.State != runnerauth.LifecycleUpdating || current.RolloutRequestID != urgentReq.ID || current.TargetVersion != "1.2.4" {
+			t.Fatalf("lifecycle after same-version urgent takeover = %+v", current)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

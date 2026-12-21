@@ -92,7 +92,8 @@ func (s *Scheduler) EnrolledUpdate(ctx context.Context, running runnerauth.Build
 		if observed.Supported && observed.Receipt.Request == *request && observed.Receipt.ExecutionReady() && !observed.Running.VerifiedRelease && running.Source == "release" && strings.TrimPrefix(request.Version, "v") == strings.TrimPrefix(running.Version, "v") && s.cfg.ReserveIdle != nil {
 			releaseIdle, idle := s.cfg.ReserveIdle(ctx)
 			if idle {
-				return s.applyEnrolledRequestLocked(ctx, running, observed.Receipt, releaseIdle)
+				result, _ := s.applyEnrolledRequestLocked(ctx, running, observed.Receipt, releaseIdle)
+				return result
 			}
 			if releaseIdle != nil {
 				releaseIdle()
@@ -146,10 +147,58 @@ func (s *Scheduler) EnrolledUpdate(ctx context.Context, running runnerauth.Build
 		}
 		return s.enrolledObservation(running)
 	}
-	return s.applyEnrolledRequestLocked(ctx, running, receipt, nil)
+	result, _ := s.applyEnrolledRequestLocked(ctx, running, receipt, nil)
+	return result
 }
 
-func (s *Scheduler) applyEnrolledRequestLocked(ctx context.Context, running runnerauth.BuildEvidence, receipt *runnerauth.UpdateReceipt, releaseIdle func()) *runnerauth.UpdateObservation {
+type drainInterruptKey struct{}
+
+type routineDrainScopeKey struct{}
+
+type RoutineDrainScope func(context.Context) (context.Context, func(error) error, error)
+
+var ErrDrainSuperseded = errors.New("automatic update drain superseded")
+
+func WithDrainInterrupt(ctx context.Context, allow bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, drainInterruptKey{}, allow)
+}
+
+func DrainInterruptAllowed(ctx context.Context) bool {
+	if ctx == nil {
+		return true
+	}
+	allow, ok := ctx.Value(drainInterruptKey{}).(bool)
+	if !ok {
+		return true
+	}
+	return allow
+}
+
+func WithRoutineDrainScope(ctx context.Context, scope RoutineDrainScope) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if scope == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, routineDrainScopeKey{}, scope)
+}
+
+func routineDrainScopeFromContext(ctx context.Context) RoutineDrainScope {
+	if ctx == nil {
+		return nil
+	}
+	scope, ok := ctx.Value(routineDrainScopeKey{}).(RoutineDrainScope)
+	if !ok {
+		return nil
+	}
+	return scope
+}
+
+func (s *Scheduler) applyEnrolledRequestLocked(ctx context.Context, running runnerauth.BuildEvidence, receipt *runnerauth.UpdateReceipt, releaseIdle func()) (*runnerauth.UpdateObservation, bool) {
 	request := &receipt.Request
 	opts := s.cfg.ApplyOptions
 	opts.ExpectedVersion = request.Version
@@ -159,16 +208,48 @@ func (s *Scheduler) applyEnrolledRequestLocked(ctx context.Context, running runn
 	if report := s.cfg.ReportLifecycle; report != nil {
 		if s.cfg.ReserveDrain == nil {
 			s.cfg.Logger.Warn("enrolled runner update drain unavailable", "request_id", request.ID, "version", request.Version)
-			return s.enrolledObservation(running)
+			return s.enrolledObservation(running), false
 		}
 		s.updateStatus(func(status *AutoStatus) {
 			status.State = "draining"
 			status.LastError = ""
 		})
-		releaseDrain, drainErr := s.cfg.ReserveDrain(ctx)
+		drainCtx := WithDrainInterrupt(ctx, request.Urgent)
+		var finishDrain func(error) error
+		if !request.Urgent {
+			if scope := routineDrainScopeFromContext(ctx); scope != nil {
+				var scopeErr error
+				drainCtx, finishDrain, scopeErr = scope(drainCtx)
+				if scopeErr != nil {
+					if errors.Is(scopeErr, ErrDrainSuperseded) {
+						return s.enrolledObservation(running), true
+					}
+					s.updateStatus(func(status *AutoStatus) {
+						if s.cfg.Enabled {
+							status.State = "scheduled"
+						} else {
+							status.State = "disabled"
+						}
+						status.LastError = scopeErr.Error()
+					})
+					s.cfg.Logger.Warn("enrolled runner update drain did not complete", "request_id", request.ID, "version", request.Version, "error", scopeErr)
+					return s.enrolledObservation(running), false
+				}
+			}
+		}
+		releaseDrain, drainErr := s.cfg.ReserveDrain(drainCtx)
+		if finishDrain != nil {
+			drainErr = finishDrain(drainErr)
+		}
+		if drainErr == nil && ctx.Err() != nil {
+			drainErr = ctx.Err()
+		}
 		if drainErr != nil {
 			if releaseDrain != nil {
 				releaseDrain()
+			}
+			if errors.Is(drainErr, ErrDrainSuperseded) || errors.Is(context.Cause(drainCtx), ErrDrainSuperseded) {
+				return s.enrolledObservation(running), true
 			}
 			s.updateStatus(func(status *AutoStatus) {
 				if s.cfg.Enabled {
@@ -179,7 +260,7 @@ func (s *Scheduler) applyEnrolledRequestLocked(ctx context.Context, running runn
 				status.LastError = drainErr.Error()
 			})
 			s.cfg.Logger.Warn("enrolled runner update drain did not complete", "request_id", request.ID, "version", request.Version, "error", drainErr)
-			return s.enrolledObservation(running)
+			return s.enrolledObservation(running), false
 		}
 		releaseIdle = releaseDrain
 		opts.authorizeActivation = func(ctx context.Context) error {
@@ -193,7 +274,7 @@ func (s *Scheduler) applyEnrolledRequestLocked(ctx context.Context, running runn
 		if releaseIdle != nil {
 			releaseIdle()
 		}
-		return nil
+		return nil, false
 	}
 	var applied Status
 	var err error
@@ -222,10 +303,10 @@ func (s *Scheduler) applyEnrolledRequestLocked(ctx context.Context, running runn
 		s.cfg.Logger.Warn("enrolled runner update not applied", attrs...)
 		s.setEnrolledReceipt(receipt)
 		if s.persistCurrentState() != nil {
-			return nil
+			return nil, false
 		}
 	}
-	return s.enrolledObservation(running)
+	return s.enrolledObservation(running), false
 }
 
 func (s *Scheduler) enrolledObservation(running runnerauth.BuildEvidence) *runnerauth.UpdateObservation {
@@ -520,8 +601,47 @@ func (s *Scheduler) hasPendingTarget(targetVersion string, running runnerauth.Bu
 
 func (s *Scheduler) RunningBuild() runnerauth.BuildEvidence { return s.cfg.RunningBuild }
 
+func (s *Scheduler) restoreReadyAfterAbandonedDrain(ctx context.Context, lastErr error) {
+	s.updateStatus(func(status *AutoStatus) {
+		if status.State == "draining" {
+			if s.cfg.Enabled {
+				status.State = "scheduled"
+			} else {
+				status.State = "disabled"
+			}
+		}
+		if lastErr != nil {
+			status.LastError = lastErr.Error()
+		}
+	})
+	if s.cfg.ReportLifecycle != nil {
+		reportCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if err := s.cfg.ReportLifecycle(reportCtx, runnerauth.LifecycleReady, "", "", ""); err != nil {
+			s.cfg.Logger.Warn("report update result", "error", err)
+		}
+	}
+}
+
+func (s *Scheduler) RestoreReadyIfDraining(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	s.operationMu.Lock()
+	defer s.operationMu.Unlock()
+	if s.Status().State != "draining" {
+		return
+	}
+	s.restoreReadyAfterAbandonedDrain(ctx, nil)
+}
+
 func (s *Scheduler) applyHubRequestLocked(ctx context.Context, running runnerauth.BuildEvidence, request *runnerauth.UpdateRequest, observed *runnerauth.UpdateObservation) *runnerauth.UpdateObservation {
+	wasDraining := s.Status().State == "draining"
 	if request.Validate() != nil {
+		if wasDraining {
+			s.restoreReadyAfterAbandonedDrain(ctx, nil)
+			return s.enrolledObservation(running)
+		}
 		return observed
 	}
 	if _, pending := s.restartBehindControlLocked(ctx); pending {
@@ -530,23 +650,38 @@ func (s *Scheduler) applyHubRequestLocked(ctx context.Context, running runneraut
 	alreadyRunning := s.alreadyRunningEnrolledTarget(request, observed)
 	if receipt := observed.Receipt; receipt != nil && receipt.Request.Matches(*request) {
 		if receipt.ExecutionReady() || receipt.Status == "restart_requested" || receipt.Status == "running" {
+			if wasDraining && receipt.Status != "restart_requested" {
+				s.restoreReadyAfterAbandonedDrain(ctx, nil)
+				return s.enrolledObservation(running)
+			}
 			return observed
 		}
 		if !alreadyRunning && (receipt.Status == "refused" || receipt.Status == "uncertain") {
+			if wasDraining {
+				s.restoreReadyAfterAbandonedDrain(ctx, nil)
+				return s.enrolledObservation(running)
+			}
 			return observed
 		}
 	}
 	if alreadyRunning {
+		if wasDraining {
+			s.restoreReadyAfterAbandonedDrain(ctx, nil)
+		}
 		return s.recordAlreadyRunningEnrolledLocked(running, request, observed)
 	}
 	if err := s.cfg.ReportLifecycle(ctx, runnerauth.LifecycleDraining, "", request.Version, request.ID); err != nil {
 		s.cfg.Logger.Warn("report update drain", "error", err)
+		if wasDraining {
+			s.restoreReadyAfterAbandonedDrain(ctx, err)
+			return s.enrolledObservation(running)
+		}
 		return observed
 	}
 	receipt := &runnerauth.UpdateReceipt{Request: *request, Status: "applying", ObservedAt: s.cfg.Now().UTC()}
-	result := s.applyEnrolledRequestLocked(ctx, running, receipt, nil)
+	result, superseded := s.applyEnrolledRequestLocked(ctx, running, receipt, nil)
 	state := s.Status().State
-	if state != "restart_requested" && state != "applied_restart_deferred" {
+	if !superseded && state != "restart_requested" && state != "applied_restart_deferred" {
 		reportCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
 		if err := s.cfg.ReportLifecycle(reportCtx, runnerauth.LifecycleReady, "", "", ""); err != nil {
