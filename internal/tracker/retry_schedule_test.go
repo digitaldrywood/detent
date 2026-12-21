@@ -35,4 +35,55 @@ func TestFailureRetryScheduleAndSignature(t *testing.T) {
 	if sig := PreProviderFailureSignature(&NativeTerminalFailure{Stage: "finalization", ErrorClass: "publication"}); sig != "" {
 		t.Fatalf("non-pre_provider signature = %q, want empty", sig)
 	}
+
+	for _, tc := range []struct {
+		name      string
+		failure   *NativeTerminalFailure
+		runnerID  string
+		wantSig   string
+		wantScope string
+	}{
+		{
+			name:      "pre_provider stays runner scoped",
+			failure:   &NativeTerminalFailure{Stage: "pre_provider", ErrorClass: "checkout"},
+			runnerID:  "runner_a",
+			wantSig:   "pre_provider:checkout",
+			wantScope: "runner_a",
+		},
+		{
+			name:      "security_audit failure is issue wide",
+			failure:   &NativeTerminalFailure{Stage: "security_audit", ErrorClass: "infrastructure"},
+			runnerID:  "runner_a",
+			wantSig:   "security_audit:infrastructure",
+			wantScope: IssueWideRetryRunnerID,
+		},
+		{
+			name:      "validator timeout without class uses provider code",
+			failure:   &NativeTerminalFailure{Stage: "validator", ProviderCode: "rate_limit_exceeded"},
+			runnerID:  "runner_a",
+			wantSig:   "validator:rate_limit_exceeded",
+			wantScope: IssueWideRetryRunnerID,
+		},
+		{
+			name:      "lease_released is not backed off",
+			failure:   &NativeTerminalFailure{Stage: "validator", ErrorClass: "lease_released"},
+			runnerID:  "runner_a",
+			wantSig:   "",
+			wantScope: "",
+		},
+		{
+			name:      "cancelled is not backed off",
+			failure:   &NativeTerminalFailure{Stage: "review", ErrorClass: "cancelled"},
+			runnerID:  "runner_a",
+			wantSig:   "",
+			wantScope: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sig, scope := MachineFailureRetryTarget(tc.failure, tc.runnerID)
+			if sig != tc.wantSig || scope != tc.wantScope {
+				t.Fatalf("MachineFailureRetryTarget() = (%q, %q), want (%q, %q)", sig, scope, tc.wantSig, tc.wantScope)
+			}
+		})
+	}
 }
