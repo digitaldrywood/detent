@@ -51,6 +51,9 @@ func (drainHoldRunner) DispatchCapacity(context.Context, runner.RunRequest) (pro
 }
 
 func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping enrolled runner update boot integration test in -short mode")
+	}
 	t.Setenv("GOCACHEPROG", "fixture-native-cache")
 	t.Setenv("CODEX_HOME", t.TempDir())
 	cases := []struct {

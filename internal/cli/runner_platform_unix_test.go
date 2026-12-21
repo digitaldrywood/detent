@@ -14,6 +14,9 @@ import (
 )
 
 func TestWorkspaceHookGitHubTokenInheritance(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git workspace hook token integration test in -short mode")
+	}
 
 	source := initRunnerSourceRepo(t)
 	// Cleanup preserves unpublished commits; publish the fixture to a local remote.

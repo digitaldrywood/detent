@@ -826,6 +826,9 @@ func (s *enrolledUpdateScheduling) SetUpdateOwner(owner func(context.Context, *r
 }
 
 func TestStartRemoteRunnerReclaimsAbandonedStagingOfflineAcrossPasses(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git remote runner staging reclaim integration test in -short mode")
+	}
 	for _, tc := range []struct {
 		name       string
 		supervised bool

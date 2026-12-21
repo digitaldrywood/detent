@@ -28,6 +28,9 @@ import (
 )
 
 func TestRemoteRunnerWorkspaceLane(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping remote runner workspace lane integration test in -short mode")
+	}
 	var handler atomic.Pointer[http.HandlerFunc]
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		(*handler.Load())(w, r)

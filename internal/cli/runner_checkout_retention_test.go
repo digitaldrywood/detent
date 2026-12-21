@@ -92,6 +92,9 @@ func createInterruptedStagingWithIdentityFixture(t *testing.T, workspaceRoot, na
 }
 
 func TestRunnerCheckoutRetentionFixture(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git checkout retention integration test in -short mode")
+	}
 	t.Parallel()
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -1540,6 +1543,9 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 }
 
 func TestRunnerCheckoutRetentionViaRunnerSweepRetention(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git checkout retention sweep integration test in -short mode")
+	}
 	t.Parallel()
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -1631,6 +1637,9 @@ func TestRunnerCheckoutRetentionViaRunnerSweepRetention(t *testing.T) {
 }
 
 func TestRunnerCheckoutRetentionBoundedPasses(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git checkout retention bounded passes integration test in -short mode")
+	}
 	t.Parallel()
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
