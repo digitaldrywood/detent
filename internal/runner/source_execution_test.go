@@ -1160,3 +1160,281 @@ func TestColdRetryDescendantPublishedChange(t *testing.T) {
 		})
 	}
 }
+
+type legacyChangeSourceExecution struct {
+	*descendantPhaseExecution
+	recovered      workspace.ChangeSource
+	reworkOnce     bool
+	reworkReturned bool
+}
+
+func (e *legacyChangeSourceExecution) SetChangeSource(func(context.Context, string, string) (tracker.ChangeSourceCapture, error)) {
+}
+
+func (e *legacyChangeSourceExecution) RecoverChangeSource(context.Context) (workspace.ChangeSource, error) {
+	return e.recovered, nil
+}
+
+func (e *legacyChangeSourceExecution) PrepareSourceIteration(context.Context, tracker.NativeChangeReference) error {
+	return nil
+}
+
+func (e *legacyChangeSourceExecution) SourceReview(ctx context.Context) (NativeChange, error) {
+	change, err := e.descendantPhaseExecution.SourceReview(ctx)
+	if err != nil {
+		return change, err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.reworkOnce && !e.reworkReturned {
+		e.reworkReturned = true
+		change.Changed = true
+		change.Reviewed = false
+		change.ImplementationReview = &gate.ValidatorResult{
+			Submitted: true,
+			VersionID: change.VersionID,
+			HeadSHA:   change.HeadSHA,
+			Verdict:   gate.ValidatorVerdictRework,
+			Summary:   "address review finding on first push",
+			Findings: []gate.Finding{{
+				Severity: "high",
+				Body:     "add rework-round-2.txt",
+			}},
+		}
+	}
+	return change, nil
+}
+
+func TestLegacyPublishedChangeUsesChangeHeadForPhaseCAS(t *testing.T) {
+	t.Parallel()
+	const policyID = "pol_legacy_cas"
+
+	for _, tc := range []struct {
+		name          string
+		bundleOnly    bool
+		reworkOnce    bool
+		moveBeforeCAS bool
+		wantHeadMoved bool
+	}{
+		{
+			name: "pushes_new_work_against_published_change_head",
+		},
+		{
+			name:       "in_session_rework_pushes_second_commit_against_first_pushed_head",
+			reworkOnce: true,
+		},
+		{
+			name:       "bundle_only_republish_falls_back_to_last_pushed_receipt_cas",
+			bundleOnly: true,
+		},
+		{
+			name:          "refuses_when_remote_moved_past_published_change_head",
+			moveBeforeCAS: true,
+			wantHeadMoved: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			source := initRunnerSourceRepo(t)
+			remote := gitfixture.AddOrigin(t, source, runRunnerGit)
+			runRunnerGit(t, source, "remote", "set-url", "origin", "https://github.com/example-org/example-project")
+			runRunnerGit(t, source, "config", "url."+remote+".insteadOf", "https://github.com/example-org/example-project")
+			baseHead := strings.TrimSpace(runRunnerGit(t, remote, "rev-parse", "refs/heads/main"))
+
+			originBackend, err := workspace.NewLocalGit(workspace.LocalGitOptions{
+				ProcessSource: emptyProcessSource,
+				Root:          filepath.Join(t.TempDir(), "runner-a"),
+				SourceRoot:    source,
+				AutoBranch:    true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			prior := workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}
+			replacement := workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_22222222222222222222222222222222"}
+			issue := connector.Issue{ID: "wi_legacy_cas", Identifier: "prj_example#110", State: "In Progress", Description: "## Acceptance Criteria\n- Preserve CAS against published Change head\n"}
+			seedIssue := runworkspace.Issue(prior.Project, issue)
+			seedIssue.AttemptWorkspace = prior
+			seed, err := originBackend.Create(t.Context(), seedIssue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeLocalProgressFile(t, seed.Path, "old.txt", "older receipt commit\n")
+			runRunnerGit(t, seed.Path, "add", "old.txt")
+			runRunnerGit(t, seed.Path, "commit", "-m", "older phase receipt")
+			oldHead := strings.TrimSpace(runRunnerGit(t, seed.Path, "rev-parse", "HEAD"))
+			oldTree := strings.TrimSpace(runRunnerGit(t, seed.Path, "rev-parse", "HEAD^{tree}"))
+
+			writeLocalProgressFile(t, seed.Path, "change.txt", "published change after merge\n")
+			runRunnerGit(t, seed.Path, "add", "change.txt")
+			runRunnerGit(t, seed.Path, "commit", "-m", "published change head")
+			changeHead := strings.TrimSpace(runRunnerGit(t, seed.Path, "rev-parse", "HEAD"))
+			branch := seed.PublishBranch()
+			ref := "refs/heads/" + branch
+			if tc.bundleOnly {
+				runRunnerGit(t, seed.Path, "push", "origin", oldHead+":"+ref)
+			} else {
+				runRunnerGit(t, seed.Path, "push", "origin", "HEAD:"+ref)
+			}
+
+			coldBackend, err := workspace.NewLocalGit(workspace.LocalGitOptions{
+				ProcessSource: emptyProcessSource,
+				Root:          filepath.Join(t.TempDir(), "runner-b"),
+				SourceRoot:    source,
+				AutoBranch:    true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			repoURL := workspace.RepositoryURL(t.Context(), source)
+			recovery := tracker.NativeRecovery{
+				Lease:  tracker.NativeLease{ID: "lease_runner_b", MachineID: "runner-b", FencingToken: 2, PolicyID: policyID},
+				Issue:  tracker.NativeIssue{Title: issue.Title, Body: issue.Description},
+				Change: &tracker.NativeChangeReference{ChangeID: "chg_110", VersionID: "ver_1", HeadSHA: changeHead},
+				ChangeDetail: &tracker.ChangeDetail{
+					Change: tracker.ChangeRequest{ID: "chg_110", CurrentVersion: "ver_1"},
+					Versions: []tracker.ChangeVersion{
+						{
+							ID:       "ver_1",
+							ChangeID: "chg_110",
+							ChangeVersionInput: tracker.ChangeVersionInput{
+								Repository: repoURL,
+								BaseSHA:    baseHead,
+								HeadSHA:    changeHead,
+							},
+						},
+					},
+				},
+			}
+			receipt := tracker.NativePhaseReceipt{
+				Mutation:  tracker.Mutation{LeaseID: "lease_runner_a", FencingToken: 1},
+				Phase:     "implement",
+				AttemptID: prior.Attempt,
+				Branch:    branch,
+				HeadSHA:   oldHead,
+				TreeSHA:   oldTree,
+				PolicyID:  policyID,
+			}
+			continuation := tracker.NativePhaseContinuation{
+				RepositoryURL: remote,
+				NextPhase:     "implement",
+				LastPushed:    &receipt,
+				Receipts:      []tracker.NativePhaseReceipt{receipt},
+			}
+			capture, err := workspace.CaptureChangeSource(t.Context(), seed.Path, baseHead, changeHead)
+			if err != nil {
+				t.Fatal(err)
+			}
+			version := recovery.ChangeDetail.Versions[0]
+			version.Source = &capture.Source
+			recovery.ChangeDetail.Versions[0] = version
+			execution := &legacyChangeSourceExecution{
+				descendantPhaseExecution: &descendantPhaseExecution{
+					phaseCompletionExecution: phaseCompletionExecution{
+						phaseCheckoutExecution: phaseCheckoutExecution{
+							testExecution: &testExecution{recovery: recovery},
+							continuation:  continuation,
+						},
+					},
+					baseSHA: baseHead,
+				},
+				recovered: workspace.ChangeSource{
+					Version:     version,
+					Bundle:      capture.Bundle,
+					VerifiedGit: true,
+				},
+				reworkOnce: tc.reworkOnce,
+			}
+
+			var concurrentHead string
+			agent := &descendantRecoveryAgent{}
+			agent.onImplement = func(workspacePath string) {
+				agent.mu.Lock()
+				call := agent.implementCalls
+				if call == 1 {
+					agent.startHead = strings.TrimSpace(runRunnerGit(t, workspacePath, "rev-parse", "HEAD"))
+				}
+				agent.mu.Unlock()
+				if call == 1 {
+					writeLocalProgressFile(t, workspacePath, "rework.txt", "fresh implementation on published change\n")
+					runRunnerGit(t, workspacePath, "add", "rework.txt")
+				} else {
+					writeLocalProgressFile(t, workspacePath, "rework-round-2.txt", "follow-up rework after review\n")
+					runRunnerGit(t, workspacePath, "add", "rework-round-2.txt")
+				}
+				if tc.moveBeforeCAS {
+					remoteTree := strings.TrimSpace(runRunnerGit(t, remote, "rev-parse", changeHead+"^{tree}"))
+					concurrentHead = strings.TrimSpace(runRunnerGit(t, remote, "commit-tree", remoteTree, "-p", changeHead, "-m", "concurrent push"))
+					runRunnerGit(t, remote, "update-ref", ref, concurrentHead, changeHead)
+				}
+			}
+
+			cfg := config.Default()
+			cfg.Tracker.Kind = config.TrackerHubNative
+			cfg.Policy.ID = policyID
+			cfg.Gate.AutomatedReview = gate.AutomatedReviewRequired
+			cfg.Gate.SecurityAudit.Enabled = false
+			r, err := NewRunner(Dependencies{
+				Workflow:      config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+				ProjectID:     prior.Project,
+				Workspace:     coldBackend,
+				AgentBackend:  agent,
+				ProcessSource: emptyProcessSource,
+				Store:         newNativeSessionOwner(policy.Descriptor{}).client(replacement.Attempt),
+				Logger:        slog.New(slog.DiscardHandler),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			result, err := r.Run(t.Context(), RunRequest{
+				ProjectID:        prior.Project,
+				Mode:             RunModeImplement,
+				Execution:        execution,
+				Issue:            issue,
+				AttemptWorkspace: replacement,
+			})
+			if agent.startHead != changeHead {
+				t.Fatalf("agent start head = %s (err=%v), want published change head %s", agent.startHead, err, changeHead)
+			}
+			if tc.wantHeadMoved {
+				var refusal *workspace.LandRefusal
+				if !errors.As(err, &refusal) || refusal.Kind != workspace.LandRefusalHeadMoved {
+					t.Fatalf("Run() error = %v, want %s", err, workspace.LandRefusalHeadMoved)
+				}
+				if gotRemote := strings.TrimSpace(runRunnerGit(t, remote, "rev-parse", ref)); gotRemote != concurrentHead {
+					t.Fatalf("remote head = %s, want untouched concurrent head %s", gotRemote, concurrentHead)
+				}
+				return
+			}
+			if err != nil || result.FinalState != FinalStateCompleted {
+				t.Fatalf("Run() result=%+v err=%v", result, err)
+			}
+			finalHead := strings.TrimSpace(runRunnerGit(t, remote, "rev-parse", ref))
+			if finalHead == changeHead {
+				t.Fatalf("final remote head = %s, want head newer than published Change %s", finalHead, changeHead)
+			}
+			runRunnerGit(t, remote, "merge-base", "--is-ancestor", changeHead, finalHead)
+			var implementHeads []string
+			for _, rec := range execution.recordedReceipts {
+				if rec.Phase == "implement" {
+					implementHeads = append(implementHeads, rec.HeadSHA)
+				}
+			}
+			wantReceipts := 1
+			if tc.reworkOnce {
+				wantReceipts = 2
+			}
+			if agent.implementCalls != wantReceipts {
+				t.Fatalf("implement calls = %d, want %d", agent.implementCalls, wantReceipts)
+			}
+			if len(implementHeads) != wantReceipts || implementHeads[len(implementHeads)-1] != finalHead {
+				t.Fatalf("implement receipt heads = %v, want %d ending with %s", implementHeads, wantReceipts, finalHead)
+			}
+			if tc.reworkOnce && implementHeads[0] == implementHeads[1] {
+				t.Fatalf("in-session rework recorded duplicate implement heads %v, want two distinct commits", implementHeads)
+			}
+		})
+	}
+}
