@@ -51,6 +51,27 @@ func TestFailureRetryScheduleAndSignature(t *testing.T) {
 			wantScope: "runner_a",
 		},
 		{
+			name:      "instance attributed protocol failure stays runner scoped",
+			failure:   &NativeTerminalFailure{Stage: "implement", Attribution: "instance", ErrorClass: "protocol"},
+			runnerID:  "runner_a",
+			wantSig:   "implement:protocol",
+			wantScope: "runner_a",
+		},
+		{
+			name:      "workspace resource exhaustion stays runner scoped",
+			failure:   &NativeTerminalFailure{Stage: "workspace_preparation", ErrorClass: WorkspaceSharedMemoryExhausted},
+			runnerID:  "runner_a",
+			wantSig:   "workspace_preparation:workspace_shared_memory_exhausted",
+			wantScope: "runner_a",
+		},
+		{
+			name:      "provider refusal stays runner scoped",
+			failure:   &NativeTerminalFailure{Stage: "security_audit", ErrorClass: "provider_refusal"},
+			runnerID:  "runner_a",
+			wantSig:   "security_audit:provider_refusal",
+			wantScope: "runner_a",
+		},
+		{
 			name:      "security_audit failure is issue wide",
 			failure:   &NativeTerminalFailure{Stage: "security_audit", ErrorClass: "infrastructure"},
 			runnerID:  "runner_a",
