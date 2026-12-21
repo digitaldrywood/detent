@@ -2859,6 +2859,7 @@ func TestNativeCheckpointPreservesConfirmedPRPublication(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name              string
+		recordStep        string
 		checkpointHead    string
 		clearPublication  bool
 		wantPreserved     bool
@@ -2867,6 +2868,18 @@ func TestNativeCheckpointPreservesConfirmedPRPublication(t *testing.T) {
 		{
 			name:          "unchanged_head_preserves_confirmed_pr_and_passes_finish_validation",
 			wantPreserved: true,
+		},
+		{
+			name:          "agent_turn_record_step_preserves_confirmed_pr_and_passes_finish_validation",
+			recordStep:    "agent_turn",
+			wantPreserved: true,
+		},
+		{
+			name:              "commit_record_step_moved_head_does_not_preserve_stale_confirmed_pr",
+			recordStep:        "commit",
+			checkpointHead:    nativeChangeFixtureHead("c"),
+			wantPreserved:     false,
+			wantValidateError: "PR publication lacks its exact confirmed checkpoint",
 		},
 		{
 			name:              "moved_head_does_not_preserve_stale_confirmed_pr",
@@ -2945,6 +2958,15 @@ func TestNativeCheckpointPreservesConfirmedPRPublication(t *testing.T) {
 				WorkspaceDigest: strings.Repeat("b", 64),
 				ExternalEffect:  "none",
 				EffectState:     "none",
+			}
+			if tc.recordStep != "" {
+				if err := e.RecordStep(t.Context(), tracker.NativeStepReceipt{
+					Step:        tc.recordStep,
+					CompletedAt: time.Now().UTC(),
+					Source:      next,
+				}); err != nil {
+					t.Fatalf("RecordStep(%s) error = %v", tc.recordStep, err)
+				}
 			}
 			if err := e.Checkpoint(t.Context(), next); err != nil {
 				t.Fatalf("Checkpoint() error = %v", err)

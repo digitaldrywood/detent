@@ -723,19 +723,7 @@ func (e *nativeExecution) Checkpoint(ctx context.Context, checkpoint tracker.Nat
 	if e.deferredCheckpoint != nil {
 		previous = &e.deferredCheckpoint.Handoff
 	}
-	if previous.UncertainForgeEffect() && checkpoint.EffectState == "none" {
-		checkpoint = *previous
-	} else if (checkpoint.EffectState == "" || checkpoint.EffectState == "none") &&
-		confirmedPublicationCheckpointMatches(previous, e.publication, checkpoint.HeadSHA) {
-		checkpoint.ExternalEffect = previous.ExternalEffect
-		checkpoint.EffectState = previous.EffectState
-		checkpoint.EffectID = previous.EffectID
-		checkpoint.Change = new(*previous.Change)
-		if previous.Publication != nil {
-			pubCopy := *previous.Publication
-			checkpoint.Publication = &pubCopy
-		}
-	}
+	checkpoint = preservePublicationCheckpoint(previous, e.publication, checkpoint)
 	e.invalidateCommitDiff()
 	e.worktreeState = checkpoint.WorktreeState
 	e.worktreeHead = checkpoint.HeadSHA
@@ -775,6 +763,24 @@ func (e *nativeExecution) deferCheckpoint(ctx context.Context, handoff tracker.N
 		diff = nil
 	}
 	e.deferredCheckpoint = &checkpoint.DeferredRunCheckpoint{Handoff: handoff, Diff: diff}
+}
+
+func preservePublicationCheckpoint(previous *tracker.NativeCheckpoint, pub *tracker.NativePRPublication, checkpoint tracker.NativeCheckpoint) tracker.NativeCheckpoint {
+	if previous.UncertainForgeEffect() && (checkpoint.EffectState == "" || checkpoint.EffectState == "none") {
+		return *previous
+	}
+	if (checkpoint.EffectState == "" || checkpoint.EffectState == "none") &&
+		confirmedPublicationCheckpointMatches(previous, pub, checkpoint.HeadSHA) {
+		checkpoint.ExternalEffect = previous.ExternalEffect
+		checkpoint.EffectState = previous.EffectState
+		checkpoint.EffectID = previous.EffectID
+		checkpoint.Change = new(*previous.Change)
+		if previous.Publication != nil {
+			pubCopy := *previous.Publication
+			checkpoint.Publication = &pubCopy
+		}
+	}
+	return checkpoint
 }
 
 func confirmedPublicationCheckpointMatches(previous *tracker.NativeCheckpoint, pub *tracker.NativePRPublication, headSHA string) bool {
