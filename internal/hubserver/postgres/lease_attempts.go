@@ -49,7 +49,7 @@ func (s *session) settleLostAttempt(ctx context.Context, lease leasestore.Lease,
 	}
 	if history.OrganizationID != s.organization || history.AttemptID != attempt.ID || history.RunID != attempt.RunID ||
 		history.Type != "run.finished" || attempt.PayloadReference == (attachment.ArchiveReference{}) {
-		return leasestore.ErrAttemptConflict
+		return &leasestore.AttemptConflictError{Check: "expire_cancel_history_mismatch"}
 	}
 	item, err := s.WorkItemByID(ctx, history.ProjectID, lease.IssueID)
 	if err != nil {
@@ -66,7 +66,7 @@ func (s *session) settleLostAttempt(ctx context.Context, lease leasestore.Lease,
 		return nil
 	}
 	if stored.ID != attempt.ID || stored.Sequence != attempt.Sequence || stored.Status != "cancelled" {
-		return leasestore.ErrAttemptConflict
+		return &leasestore.AttemptConflictError{Check: "expire_cancel_recorded_mismatch"}
 	}
 	_, err = s.AppendEvent(ctx, history)
 	return err

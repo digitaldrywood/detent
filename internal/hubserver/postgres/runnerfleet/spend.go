@@ -81,7 +81,7 @@ func RecordRunnerTokenUsage(ctx context.Context, tx pgcore.Transaction, attempt 
 			return pgcore.MapError(ctx, err)
 		}
 		if overflow {
-			return leasestore.ErrAttemptConflict
+			return &leasestore.AttemptConflictError{Check: "spend_tokens_overflow"}
 		}
 	}
 	slices.SortFunc(daily, func(a, b runnerTokenDelta) int {
