@@ -599,3 +599,113 @@ func TestNativeDependencyReadPermissions(t *testing.T) {
 		t.Fatal("recorded predicate retained removed project authority")
 	}
 }
+
+func TestNativeRunEventErrorLogsSequenceConflictDiagnostics(t *testing.T) {
+	t.Parallel()
+	const attemptID = "attempt_a60d168feb31a01710f9f03d75e980bf"
+	const itemID = "wi_1c5e9d56d1f047469649de72dd915ab3"
+	now := time.Now().UTC()
+
+	for _, tc := range []struct {
+		name           string
+		itemParam      string
+		request        tracker.NativeRunEvent
+		wantWorkItem   string
+		wantEventType  string
+		wantSeq        float64
+		wantPriorCount float64
+		wantFirstPrior float64
+		wantRuntime    bool
+		wantHeartbeat  bool
+	}{
+		{
+			name:      "valid checkpoint batch logs sequence and runtime presence",
+			itemParam: itemID,
+			request: tracker.NativeRunEvent{
+				Type: "run.checkpointed",
+				Data: tracker.NativeRunData{
+					AttemptID: attemptID,
+					Sequence:  4,
+					Runtime:   &tracker.NativeRuntimeObservation{HeartbeatAt: now},
+				},
+				PriorEvents: []tracker.NativeRunEvent{
+					{Type: "run.observed", Data: tracker.NativeRunData{Sequence: 3}},
+				},
+			},
+			wantWorkItem:   itemID,
+			wantEventType:  "run.checkpointed",
+			wantSeq:        4,
+			wantPriorCount: 1,
+			wantFirstPrior: 3,
+			wantRuntime:    true,
+			wantHeartbeat:  true,
+		},
+		{
+			name:      "invalid ids and unknown event type are omitted",
+			itemParam: "private-item-secret",
+			request: tracker.NativeRunEvent{
+				Type: "private-event-secret",
+				Data: tracker.NativeRunData{
+					AttemptID: "private-attempt-secret",
+					Sequence:  2,
+					Runtime:   &tracker.NativeRuntimeObservation{},
+				},
+			},
+			wantSeq:     2,
+			wantRuntime: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var logs bytes.Buffer
+			service := &Service{config: Config{Hosted: &hostedplans.HostedConfig{}, Logger: slog.New(hostedLogHandler{output: slog.NewJSONHandler(&logs, nil)})}}
+			req := httptest.NewRequest(http.MethodPost, "/", nil)
+			rec := httptest.NewRecorder()
+			c := echo.New().NewContext(req, rec)
+			c.SetPath(hubapi.NativeBase + "/work-items/:item/events")
+			c.SetParamNames("item")
+			c.SetParamValues(tc.itemParam)
+			c.Set("native_scope", hubscope.NativeScope{Organization: "org_example", Project: "prj_example"})
+
+			err := nativeExecutionConflict("Run event sequence conflicts with the persisted attempt")
+			if handleErr := service.nativeRunEventError(c, tc.request, err); handleErr != nil {
+				t.Fatal(handleErr)
+			}
+			requireNativeCode(t, rec, http.StatusConflict, "run_sequence_conflict")
+
+			var entry map[string]any
+			if unmarshalErr := json.Unmarshal(logs.Bytes(), &entry); unmarshalErr != nil {
+				t.Fatalf("unmarshal log entry: %v (raw=%s)", unmarshalErr, logs.String())
+			}
+			if got, _ := entry["work_item"].(string); got != tc.wantWorkItem {
+				t.Fatalf("work_item = %q, want %q", got, tc.wantWorkItem)
+			}
+			if got, _ := entry["event_type"].(string); got != tc.wantEventType {
+				t.Fatalf("event_type = %q, want %q", got, tc.wantEventType)
+			}
+			if got, _ := entry["sequence"].(float64); got != tc.wantSeq {
+				t.Fatalf("sequence = %v, want %v", got, tc.wantSeq)
+			}
+			if got, _ := entry["prior_count"].(float64); got != tc.wantPriorCount {
+				t.Fatalf("prior_count = %v, want %v", got, tc.wantPriorCount)
+			}
+			if got, _ := entry["first_prior_sequence"].(float64); got != tc.wantFirstPrior {
+				t.Fatalf("first_prior_sequence = %v, want %v", got, tc.wantFirstPrior)
+			}
+			if got, _ := entry["has_runtime"].(bool); got != tc.wantRuntime {
+				t.Fatalf("has_runtime = %v, want %v", got, tc.wantRuntime)
+			}
+			if got, _ := entry["has_runtime_heartbeat"].(bool); got != tc.wantHeartbeat {
+				t.Fatalf("has_runtime_heartbeat = %v, want %v", got, tc.wantHeartbeat)
+			}
+			if got, _ := entry["conflict_reason"].(string); got != "Run event sequence conflicts with the persisted attempt" {
+				t.Fatalf("conflict_reason = %q, want persisted attempt conflict message", got)
+			}
+			for _, secret := range []string{"private-item-secret", "private-event-secret", "private-attempt-secret"} {
+				if strings.Contains(logs.String()+rec.Body.String(), secret) {
+					t.Fatalf("hosted response or log exposed %q", secret)
+				}
+			}
+		})
+	}
+}
