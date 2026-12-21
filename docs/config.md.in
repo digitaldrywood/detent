@@ -352,6 +352,13 @@ default to `info`, reject any value other than `debug`, `info`, `warn` or
 
 ### Host pressure admission
 
+On macOS, a positive `global.memory.pressure_some_avg60_threshold` enables
+the native memory pressure check. Only the critical level holds new dispatches.
+Normal and warning levels allow dispatch again at the next poll. The numeric
+threshold applies only to Linux PSI. On macOS, read `memory_pressure.level`
+(1 normal, 2 warning, 4 critical) instead of the PSI averages. CPU and I/O
+pressure remain unsupported on macOS.
+
 On Linux, Detent refreshes Pressure Stall Information (PSI) at admission time,
 subject to each signal's configured poll interval. Pressure above any
 configured threshold holds new dispatches; it does not cancel or reap agents
@@ -414,8 +421,8 @@ only on free memory can overload a build host.
 The ten-second IO and CPU windows respond faster than the sixty-second memory
 window. Keep `global.startup.jitter_seconds` and `max_spawn_per_second`
 conservative enough for those averages to react during service startup; PSI
-then constrains and restores admission as contention changes. On systems without PSI,
-or when a pressure file cannot be read, Detent fails open and reports the
+then constrains and restores admission as contention changes. When a signal is unsupported
+or cannot be read, Detent fails open and reports the
 unsupported or unavailable signal rather than inventing a zero reading.
 
 `detent state`, `/api/v1/state`, and `/health` expose the current values,

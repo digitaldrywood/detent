@@ -3,6 +3,7 @@ package hostpressure
 import "time"
 
 type MemoryPressure struct {
+	Level        MemoryLevel      `json:"level,omitempty"`
 	Supported    bool             `json:"supported"`
 	Some         PressureAverages `json:"some"`
 	Full         PressureAverages `json:"full"`
