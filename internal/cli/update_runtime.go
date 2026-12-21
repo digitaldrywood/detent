@@ -264,19 +264,38 @@ func runtimeUpdateDrainReservation(ctx context.Context, registry *project.Regist
 		return nil, errors.New("runtime dispatch pauser is unavailable")
 	}
 	release := gate.PauseDispatch()
-	err := drainRuntimeForUpdate(
-		ctx,
-		func(waitCtx context.Context) bool { return runtimeUpdateIdle(waitCtx, registry) },
-		func(interruptCtx context.Context) error {
-			return interruptProjectsForUpdateDrain(interruptCtx, registry)
-		},
-		runtimeUpdateDrainTimeout(registry),
-		runtimeUpdateInterruptGrace,
-		time.Now,
-		remoterunner.WaitForUpdateDrain,
-	)
+	var err error
+	if detentupdate.DrainInterruptAllowed(ctx) {
+		err = drainRuntimeForUpdate(
+			ctx,
+			func(waitCtx context.Context) bool { return runtimeUpdateIdle(waitCtx, registry) },
+			func(interruptCtx context.Context) error {
+				return interruptProjectsForUpdateDrain(interruptCtx, registry)
+			},
+			runtimeUpdateDrainTimeout(registry),
+			runtimeUpdateInterruptGrace,
+			time.Now,
+			remoterunner.WaitForUpdateDrain,
+		)
+	} else {
+		err = waitForRuntimeUpdateIdleNaturally(
+			ctx,
+			func(waitCtx context.Context) bool { return runtimeUpdateIdle(waitCtx, registry) },
+			runtimeUpdateDrainTimeout(registry),
+			time.Now,
+			remoterunner.WaitForUpdateDrain,
+			func(blockedErr error) {
+				if ctx == nil || ctx.Err() == nil {
+					logRuntimeUpdateDrainBlockers(ctx, registry, blockedErr)
+				}
+			},
+		)
+	}
 	if err != nil {
 		release()
+		if errors.Is(context.Cause(ctx), detentupdate.ErrDrainSuperseded) {
+			return nil, detentupdate.ErrDrainSuperseded
+		}
 		if ctx == nil || ctx.Err() == nil {
 			logRuntimeUpdateDrainBlockers(ctx, registry, err)
 		}
@@ -383,6 +402,25 @@ func interruptProjectsForUpdateDrain(ctx context.Context, registry *project.Regi
 	return err
 }
 
+func waitForRuntimeUpdateIdleNaturally(
+	ctx context.Context,
+	idle func(context.Context) bool,
+	logInterval time.Duration,
+	now func() time.Time,
+	wait func(context.Context, time.Duration) bool,
+	onBlocked func(error),
+) error {
+	for {
+		err := waitForRuntimeUpdateIdle(ctx, idle, logInterval, now, wait)
+		if err == nil || !errors.Is(err, ErrRuntimeUpdateDrainTimeout) {
+			return err
+		}
+		if onBlocked != nil {
+			onBlocked(err)
+		}
+	}
+}
+
 func waitForRuntimeUpdateIdle(
 	ctx context.Context,
 	idle func(context.Context) bool,
@@ -441,35 +479,115 @@ func runnerRunningBuild(ctx context.Context, info buildinfo.Info, version string
 }
 
 type enrolledUpdateCoordinator struct {
-	scheduler   *detentupdate.Scheduler
-	mu          sync.Mutex
-	pending     *runnerauth.UpdateRequest
-	maintenance bool
-	notify      chan struct{}
+	scheduler          *detentupdate.Scheduler
+	gate               dispatchPauser
+	mu                 sync.Mutex
+	active             *runnerauth.UpdateRequest
+	pending            *runnerauth.UpdateRequest
+	maintenance        bool
+	routineDrainCancel context.CancelCauseFunc
+	handoffRelease     func()
+	notify             chan struct{}
 }
 
-func newEnrolledUpdateCoordinator(scheduler *detentupdate.Scheduler) *enrolledUpdateCoordinator {
+func newEnrolledUpdateCoordinator(scheduler *detentupdate.Scheduler, gates ...dispatchPauser) *enrolledUpdateCoordinator {
+	var gate dispatchPauser
+	if len(gates) > 0 {
+		gate = gates[0]
+	}
 	return &enrolledUpdateCoordinator{
 		scheduler: scheduler,
+		gate:      gate,
 		notify:    make(chan struct{}, 1),
 	}
+}
+
+func (c *enrolledUpdateCoordinator) ensureHandoffPauseLocked() {
+	if c.gate != nil && c.handoffRelease == nil {
+		c.handoffRelease = c.gate.PauseDispatch()
+	}
+}
+
+func (c *enrolledUpdateCoordinator) releaseHandoff(ctx context.Context) {
+	c.mu.Lock()
+	release := c.handoffRelease
+	c.handoffRelease = nil
+	c.mu.Unlock()
+	if release != nil {
+		release()
+	}
+	if c.scheduler != nil {
+		c.scheduler.RestoreReadyIfDraining(ctx)
+	}
+}
+
+func (c *enrolledUpdateCoordinator) beginRoutineDrain(ctx context.Context) (context.Context, func(error) error, error) {
+	c.mu.Lock()
+	if c.pending != nil && (c.active == nil || !c.active.Matches(*c.pending)) {
+		c.ensureHandoffPauseLocked()
+		c.mu.Unlock()
+		return ctx, nil, detentupdate.ErrDrainSuperseded
+	}
+	drainCtx, cancel := context.WithCancelCause(ctx)
+	c.routineDrainCancel = cancel
+	c.mu.Unlock()
+	finish := func(drainErr error) error {
+		c.mu.Lock()
+		c.routineDrainCancel = nil
+		superseded := errors.Is(drainErr, detentupdate.ErrDrainSuperseded) || errors.Is(context.Cause(drainCtx), detentupdate.ErrDrainSuperseded)
+		if !superseded && drainErr == nil && ctx.Err() != nil {
+			drainErr = ctx.Err()
+		}
+		if !superseded && drainErr == nil && c.pending != nil && (c.active == nil || !c.active.Matches(*c.pending)) {
+			c.ensureHandoffPauseLocked()
+			superseded = true
+		}
+		c.mu.Unlock()
+		cancel(nil)
+		if superseded {
+			return detentupdate.ErrDrainSuperseded
+		}
+		return drainErr
+	}
+	return drainCtx, finish, nil
 }
 
 func (c *enrolledUpdateCoordinator) Handle(ctx context.Context, request *runnerauth.UpdateRequest) *runnerauth.UpdateObservation {
 	if c == nil || c.scheduler == nil {
 		return nil
 	}
+	var cancelDrain context.CancelCauseFunc
+	shouldNotify := false
 	c.mu.Lock()
 	if request != nil {
-		copyReq := *request
-		c.pending = &copyReq
+		duplicateActive := c.active != nil && c.active.Matches(*request)
+		duplicatePending := c.pending != nil && c.pending.Matches(*request)
+		staleOverUrgent := (c.pending != nil && c.pending.Urgent && !request.Urgent) || (c.active != nil && c.active.Urgent && !request.Urgent)
+		if !duplicateActive && !duplicatePending && !staleOverUrgent {
+			copyReq := *request
+			c.pending = &copyReq
+			shouldNotify = true
+			if c.routineDrainCancel != nil {
+				c.ensureHandoffPauseLocked()
+				cancelDrain = c.routineDrainCancel
+				c.routineDrainCancel = nil
+			}
+		}
 	} else {
 		c.maintenance = true
+		if c.active == nil {
+			shouldNotify = true
+		}
 	}
 	c.mu.Unlock()
-	select {
-	case c.notify <- struct{}{}:
-	default:
+	if cancelDrain != nil {
+		cancelDrain(detentupdate.ErrDrainSuperseded)
+	}
+	if shouldNotify {
+		select {
+		case c.notify <- struct{}{}:
+		default:
+		}
 	}
 	return c.scheduler.EnrolledObservation(c.scheduler.RunningBuild())
 }
@@ -478,18 +596,37 @@ func (c *enrolledUpdateCoordinator) Run(ctx context.Context) {
 	if c == nil || c.scheduler == nil {
 		return
 	}
+	defer c.releaseHandoff(ctx)
 	for {
 		c.mu.Lock()
 		req := c.pending
 		c.pending = nil
 		maint := c.maintenance
 		c.maintenance = false
+		handoff := c.handoffRelease
+		c.handoffRelease = nil
+		if req != nil {
+			activeCopy := *req
+			c.active = &activeCopy
+		} else {
+			c.active = nil
+		}
 		c.mu.Unlock()
 		if req != nil {
-			c.scheduler.EnrolledUpdate(ctx, c.scheduler.RunningBuild(), req)
+			reqCtx := detentupdate.WithRoutineDrainScope(ctx, c.beginRoutineDrain)
+			c.scheduler.EnrolledUpdate(reqCtx, c.scheduler.RunningBuild(), req)
+			c.mu.Lock()
+			c.active = nil
+			c.routineDrainCancel = nil
+			c.mu.Unlock()
+			if handoff != nil {
+				handoff()
+			}
 			if ctx.Err() != nil {
 				return
 			}
+		} else if handoff != nil {
+			handoff()
 		}
 		if maint {
 			c.scheduler.EnrolledUpdate(ctx, c.scheduler.RunningBuild(), nil)

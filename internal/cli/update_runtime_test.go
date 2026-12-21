@@ -1321,11 +1321,17 @@ func TestEnrolledUpdateCoordinatorCoalescesWithoutBlockingHeartbeats(t *testing.
 		VerifiedRelease: true,
 		ObservedAt:      now,
 	}
+	gate, err := scheduler.NewPoolRegistry([]scheduler.PoolConfig{{Name: scheduler.DefaultPoolName, Scheduler: scheduler.Config{Kind: "round_robin", Capacity: 1}}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	drainStarted := make(chan struct{})
-	releaseDrain := make(chan struct{})
 	appliedCh := make(chan struct{}, 2)
 	var appliedVersions []string
 	var appliedMu sync.Mutex
+	var lifecycleMu sync.Mutex
+	var lifecycleStates []runnerauth.LifecycleState
+	var gateOpenedDuringHandoff atomic.Bool
 	var drainCount atomic.Int32
 	var restartCalls atomic.Int32
 	firstRestartDeclined := make(chan struct{})
@@ -1347,24 +1353,28 @@ func TestEnrolledUpdateCoordinatorCoalescesWithoutBlockingHeartbeats(t *testing.
 			}, nil
 		},
 	}
-	scheduler, err := detentupdate.NewScheduler(detentupdate.SchedulerConfig{
+	schedulerInst, err := detentupdate.NewScheduler(detentupdate.SchedulerConfig{
 		CheckInterval: time.Hour,
 		Updater:       updater,
 		RunningBuild:  running,
 		StatePath:     filepath.Join(t.TempDir(), "state.json"),
 		Now:           func() time.Time { return now },
-		ReserveIdle:   func(context.Context) (func(), bool) { return func() {}, true },
+		ReserveIdle:   func(context.Context) (func(), bool) { return gate.PauseDispatch(), true },
 		ReserveDrain: func(ctx context.Context) (func(), error) {
-			if drainCount.Add(1) == 1 {
-				close(drainStarted)
-				select {
-				case <-releaseDrain:
-					return func() {}, errors.New("first drain timed out")
-				case <-ctx.Done():
-					return nil, ctx.Err()
+			release := gate.PauseDispatch()
+			if !detentupdate.DrainInterruptAllowed(ctx) {
+				if drainCount.Add(1) == 1 {
+					close(drainStarted)
 				}
+				<-ctx.Done()
+				release()
+				if r, ok := gate.ReserveDispatch(); ok {
+					r()
+					gateOpenedDuringHandoff.Store(true)
+				}
+				return nil, context.Cause(ctx)
 			}
-			return func() {}, nil
+			return release, nil
 		},
 		RequestRestart: func(string) bool {
 			if restartCalls.Add(1) == 1 {
@@ -1378,11 +1388,14 @@ func TestEnrolledUpdateCoordinatorCoalescesWithoutBlockingHeartbeats(t *testing.
 	if err != nil {
 		t.Fatalf("NewScheduler() error = %v", err)
 	}
-	scheduler.SetLifecycleReporter(func(context.Context, runnerauth.LifecycleState, string, string, string) error {
+	schedulerInst.SetLifecycleReporter(func(_ context.Context, state runnerauth.LifecycleState, _, _, _ string) error {
+		lifecycleMu.Lock()
+		lifecycleStates = append(lifecycleStates, state)
+		lifecycleMu.Unlock()
 		return nil
 	})
 
-	coordinator := newEnrolledUpdateCoordinator(scheduler)
+	coordinator := newEnrolledUpdateCoordinator(schedulerInst, gate)
 	runCtx, cancelRun := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
@@ -1428,10 +1441,12 @@ func TestEnrolledUpdateCoordinatorCoalescesWithoutBlockingHeartbeats(t *testing.
 	if got := coordinator.Handle(t.Context(), &thirdReq); got == nil {
 		t.Fatal("Handle(thirdReq) blocked or returned nil")
 	}
+	if got := coordinator.Handle(t.Context(), &firstReq); got == nil {
+		t.Fatal("Handle(stale firstReq) blocked or returned nil")
+	}
 	if got := coordinator.Handle(t.Context(), nil); got == nil {
 		t.Fatal("Handle(nil) during drain blocked or returned nil")
 	}
-	close(releaseDrain)
 
 	<-appliedCh
 	<-firstRestartDeclined
@@ -1449,6 +1464,650 @@ func TestEnrolledUpdateCoordinatorCoalescesWithoutBlockingHeartbeats(t *testing.
 	if got := restartCalls.Load(); got != 2 {
 		t.Fatalf("restartCalls = %d, want 2", got)
 	}
+	lifecycleMu.Lock()
+	gotStates := append([]runnerauth.LifecycleState(nil), lifecycleStates...)
+	lifecycleMu.Unlock()
+	if len(gotStates) < 2 || gotStates[0] != runnerauth.LifecycleDraining || gotStates[1] != runnerauth.LifecycleDraining {
+		t.Fatalf("lifecycleStates = %v, want consecutive draining handoff without ready gap", gotStates)
+	}
+	if gateOpenedDuringHandoff.Load() {
+		t.Fatal("dispatch gate opened during supersession handoff")
+	}
+}
+
+func TestRoutineUpdateDrainWaitsPastFiveMinutesWithoutInterrupt(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		startedAt := time.Now()
+		var blockedLogs atomic.Int32
+		var interruptCalls atomic.Int32
+		var pendingReleases atomic.Int32
+		pendingReleases.Store(1)
+
+		done := make(chan error, 1)
+		go func() {
+			done <- waitForRuntimeUpdateIdleNaturally(
+				ctx,
+				func(context.Context) bool {
+					return time.Since(startedAt) >= 12*time.Minute && pendingReleases.Load() == 0
+				},
+				remoterunner.DefaultUpdateDrainTimeout,
+				time.Now,
+				remoterunner.WaitForUpdateDrain,
+				func(error) { blockedLogs.Add(1) },
+			)
+		}()
+
+		time.Sleep(11 * time.Minute)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("natural drain returned early at 11m: %v", err)
+		default:
+		}
+		if got := blockedLogs.Load(); got != 2 {
+			t.Fatalf("periodic blocker logs at 11m = %d, want 2", got)
+		}
+
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("natural drain returned while pendingReleases > 0: %v", err)
+		default:
+		}
+
+		pendingReleases.Store(0)
+		time.Sleep(runtimeUpdateDrainPollInterval)
+		synctest.Wait()
+		if err := <-done; err != nil {
+			t.Fatalf("natural drain error = %v, want nil", err)
+		}
+
+		urgentDone := make(chan error, 1)
+		urgentStart := time.Now()
+		go func() {
+			urgentDone <- drainRuntimeForUpdate(
+				ctx,
+				func(context.Context) bool { return interruptCalls.Load() > 0 },
+				func(context.Context) error {
+					interruptCalls.Add(1)
+					return nil
+				},
+				remoterunner.DefaultUpdateDrainTimeout,
+				runtimeUpdateInterruptGrace,
+				time.Now,
+				remoterunner.WaitForUpdateDrain,
+			)
+		}()
+		time.Sleep(remoterunner.DefaultUpdateDrainTimeout + runtimeUpdateDrainPollInterval)
+		synctest.Wait()
+		if err := <-urgentDone; err != nil {
+			t.Fatalf("urgent drain error = %v, want nil", err)
+		}
+		if got := interruptCalls.Load(); got != 1 {
+			t.Fatalf("urgent interruptCalls = %d, want 1", got)
+		}
+		if elapsed := time.Since(urgentStart); elapsed < remoterunner.DefaultUpdateDrainTimeout {
+			t.Fatalf("urgent drain elapsed = %s, want >= %s", elapsed, remoterunner.DefaultUpdateDrainTimeout)
+		}
+	})
+}
+
+func TestEnrolledUpdateCoordinatorRoutineDrainHandoff(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 21, 13, 0, 0, 0, time.UTC)
+	running := runnerauth.BuildEvidence{
+		Version:         "1.2.1",
+		Commit:          strings.Repeat("a", 40),
+		Source:          "release",
+		SHA256:          strings.Repeat("b", 64),
+		OS:              "linux",
+		Architecture:    "amd64",
+		VerifiedRelease: true,
+		ObservedAt:      now,
+	}
+
+	t.Run("same-version urgent takeover has no ready or dispatch gap and ignores stale duplicates", func(t *testing.T) {
+		t.Parallel()
+		gate, err := scheduler.NewPoolRegistry([]scheduler.PoolConfig{{Name: scheduler.DefaultPoolName, Scheduler: scheduler.Config{Kind: "round_robin", Capacity: 1}}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		drainStarted := make(chan struct{})
+		appliedCh := make(chan detentupdate.ApplyOptions, 1)
+		var lifecycleMu sync.Mutex
+		var lifecycleStates []runnerauth.LifecycleState
+		var gateOpenedDuringHandoff atomic.Bool
+
+		schedulerInst, err := detentupdate.NewScheduler(detentupdate.SchedulerConfig{
+			CheckInterval: time.Hour,
+			Updater: urgentRuntimeUpdater{
+				apply: func(_ context.Context, opts detentupdate.ApplyOptions) (detentupdate.Status, error) {
+					appliedCh <- opts
+					return detentupdate.Status{
+						Action:          detentupdate.ActionUpdated,
+						LatestVersion:   opts.ExpectedVersion,
+						LatestCommit:    strings.Repeat("c", 40),
+						BinarySHA256:    strings.Repeat("d", 64),
+						VerifiedRelease: true,
+						Binary:          "installed-runner",
+					}, nil
+				},
+			},
+			RunningBuild: running,
+			StatePath:    filepath.Join(t.TempDir(), "state.json"),
+			Now:          func() time.Time { return now },
+			ReserveIdle:  func(context.Context) (func(), bool) { return func() {}, true },
+			ReserveDrain: func(ctx context.Context) (func(), error) {
+				release := gate.PauseDispatch()
+				if !detentupdate.DrainInterruptAllowed(ctx) {
+					close(drainStarted)
+					<-ctx.Done()
+					release()
+					if r, ok := gate.ReserveDispatch(); ok {
+						r()
+						gateOpenedDuringHandoff.Store(true)
+					}
+					return nil, context.Cause(ctx)
+				}
+				return release, nil
+			},
+			RequestRestart: func(string) bool { return true },
+		})
+		if err != nil {
+			t.Fatalf("NewScheduler() error = %v", err)
+		}
+		schedulerInst.SetLifecycleReporter(func(_ context.Context, state runnerauth.LifecycleState, _, _, _ string) error {
+			lifecycleMu.Lock()
+			lifecycleStates = append(lifecycleStates, state)
+			lifecycleMu.Unlock()
+			return nil
+		})
+
+		coordinator := newEnrolledUpdateCoordinator(schedulerInst, gate)
+		runCtx, cancelRun := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			coordinator.Run(runCtx)
+		}()
+		t.Cleanup(func() {
+			cancelRun()
+			<-done
+		})
+
+		obs := coordinator.Handle(t.Context(), nil)
+		routineReq := runnerauth.UpdateRequest{
+			ID:                    "update_routine_same",
+			Service:               "detent",
+			Version:               "1.2.2",
+			ExpectedBuildRevision: obs.Revision,
+			Release:               true,
+			RequestedAt:           now,
+		}
+		coordinator.Handle(t.Context(), &routineReq)
+		<-drainStarted
+
+		coordinator.Handle(t.Context(), &routineReq)
+		coordinator.Handle(t.Context(), nil)
+		select {
+		case got := <-appliedCh:
+			t.Fatalf("unexpected apply after duplicate/nil: %+v", got)
+		default:
+		}
+
+		urgentSameVersion := runnerauth.UpdateRequest{
+			ID:          "update_urgent_same",
+			Service:     "detent",
+			Version:     "1.2.2",
+			Release:     true,
+			Urgent:      true,
+			RequestedAt: now.Add(time.Second),
+		}
+		coordinator.Handle(t.Context(), &urgentSameVersion)
+		coordinator.Handle(t.Context(), &routineReq)
+
+		gotApply := <-appliedCh
+		if gotApply.ExpectedVersion != "1.2.2" || !gotApply.Urgent {
+			t.Fatalf("applied opts = %+v, want version 1.2.2 urgent=true", gotApply)
+		}
+		cancelRun()
+		<-done
+
+		if gateOpenedDuringHandoff.Load() {
+			t.Fatal("dispatch gate opened during routine->urgent supersession handoff")
+		}
+		if status := schedulerInst.Status(); status.LastError != "" {
+			t.Fatalf("LastError = %q, want empty", status.LastError)
+		}
+		lifecycleMu.Lock()
+		gotStates := append([]runnerauth.LifecycleState(nil), lifecycleStates...)
+		lifecycleMu.Unlock()
+		for _, state := range gotStates {
+			if state == runnerauth.LifecycleReady {
+				t.Fatalf("unexpected LifecycleReady during takeover: %v", gotStates)
+			}
+		}
+	})
+
+	t.Run("supersession does not cancel binary swap or restart", func(t *testing.T) {
+		t.Parallel()
+		gate, err := scheduler.NewPoolRegistry([]scheduler.PoolConfig{{Name: scheduler.DefaultPoolName, Scheduler: scheduler.Config{Kind: "round_robin", Capacity: 1}}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		applyStarted := make(chan struct{})
+		releaseApply := make(chan struct{})
+		restartRequested := make(chan struct{})
+		appliedCh := make(chan string, 2)
+		var applyCtxErr atomic.Value
+		var applyCalls atomic.Int32
+		var applyStartedOnce sync.Once
+		var restartOnce sync.Once
+
+		schedulerInst, err := detentupdate.NewScheduler(detentupdate.SchedulerConfig{
+			CheckInterval: time.Hour,
+			Updater: urgentRuntimeUpdater{
+				apply: func(ctx context.Context, opts detentupdate.ApplyOptions) (detentupdate.Status, error) {
+					applyCalls.Add(1)
+					applyStartedOnce.Do(func() { close(applyStarted) })
+					<-releaseApply
+					if ctx.Err() != nil {
+						applyCtxErr.Store(ctx.Err())
+					}
+					appliedCh <- opts.ExpectedVersion
+					return detentupdate.Status{
+						Action:          detentupdate.ActionUpdated,
+						LatestVersion:   opts.ExpectedVersion,
+						LatestCommit:    strings.Repeat("c", 40),
+						BinarySHA256:    strings.Repeat("d", 64),
+						VerifiedRelease: true,
+						Binary:          "installed-runner",
+					}, nil
+				},
+			},
+			RunningBuild: running,
+			StatePath:    filepath.Join(t.TempDir(), "state.json"),
+			Now:          func() time.Time { return now },
+			ReserveIdle:  func(context.Context) (func(), bool) { return func() {}, true },
+			ReserveDrain: func(ctx context.Context) (func(), error) {
+				return gate.PauseDispatch(), nil
+			},
+			RequestRestart: func(string) bool {
+				restartOnce.Do(func() { close(restartRequested) })
+				return true
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewScheduler() error = %v", err)
+		}
+		schedulerInst.SetLifecycleReporter(func(context.Context, runnerauth.LifecycleState, string, string, string) error {
+			return nil
+		})
+
+		coordinator := newEnrolledUpdateCoordinator(schedulerInst, gate)
+		runCtx, cancelRun := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			coordinator.Run(runCtx)
+		}()
+		t.Cleanup(func() {
+			cancelRun()
+			<-done
+		})
+
+		obs := coordinator.Handle(t.Context(), nil)
+		routineReq := runnerauth.UpdateRequest{
+			ID:                    "update_routine_swap",
+			Service:               "detent",
+			Version:               "1.2.2",
+			ExpectedBuildRevision: obs.Revision,
+			Release:               true,
+			RequestedAt:           now,
+		}
+		coordinator.Handle(t.Context(), &routineReq)
+		<-applyStarted
+
+		urgentReq := runnerauth.UpdateRequest{
+			ID:          "update_urgent_during_swap",
+			Service:     "detent",
+			Version:     "1.2.3",
+			Release:     true,
+			Urgent:      true,
+			RequestedAt: now.Add(time.Second),
+		}
+		coordinator.Handle(t.Context(), &urgentReq)
+		close(releaseApply)
+
+		if got := <-appliedCh; got != "1.2.2" {
+			t.Fatalf("applied version = %q, want 1.2.2", got)
+		}
+		<-restartRequested
+		cancelRun()
+		<-done
+		if got := schedulerInst.Status().State; got != "restart_requested" {
+			t.Fatalf("scheduler state = %q, want restart_requested", got)
+		}
+		schedulerInst.EnrolledUpdate(t.Context(), running, &urgentReq)
+		if got := applyCalls.Load(); got != 1 {
+			t.Fatalf("applyCalls = %d, want 1 after restart already requested", got)
+		}
+		if got := applyCtxErr.Load(); got != nil {
+			t.Fatalf("apply ctx canceled during binary swap: %v", got)
+		}
+	})
+
+	t.Run("offer withdrawal at activation releases gate and reports ready", func(t *testing.T) {
+		t.Parallel()
+		gate, err := scheduler.NewPoolRegistry([]scheduler.PoolConfig{{Name: scheduler.DefaultPoolName, Scheduler: scheduler.Config{Kind: "round_robin", Capacity: 1}}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		readyReported := make(chan struct{})
+
+		schedulerInst, err := detentupdate.NewScheduler(detentupdate.SchedulerConfig{
+			CheckInterval: time.Hour,
+			Updater: urgentRuntimeUpdater{
+				apply: func(ctx context.Context, opts detentupdate.ApplyOptions) (detentupdate.Status, error) {
+					return detentupdate.Status{Action: detentupdate.ActionRefused, FailureReason: "withdrawn"}, errors.New("withdrawn")
+				},
+			},
+			RunningBuild: running,
+			StatePath:    filepath.Join(t.TempDir(), "state.json"),
+			Now:          func() time.Time { return now },
+			ReserveIdle:  func(context.Context) (func(), bool) { return func() {}, true },
+			ReserveDrain: func(ctx context.Context) (func(), error) {
+				return gate.PauseDispatch(), nil
+			},
+			RequestRestart: func(string) bool { return true },
+		})
+		if err != nil {
+			t.Fatalf("NewScheduler() error = %v", err)
+		}
+		schedulerInst.SetLifecycleReporter(func(_ context.Context, state runnerauth.LifecycleState, _, _, _ string) error {
+			if state == runnerauth.LifecycleUpdating {
+				return errors.New("update offer withdrawn")
+			}
+			if state == runnerauth.LifecycleReady {
+				close(readyReported)
+			}
+			return nil
+		})
+
+		coordinator := newEnrolledUpdateCoordinator(schedulerInst, gate)
+		runCtx, cancelRun := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			coordinator.Run(runCtx)
+		}()
+		t.Cleanup(func() {
+			cancelRun()
+			<-done
+		})
+
+		obs := coordinator.Handle(t.Context(), nil)
+		routineReq := runnerauth.UpdateRequest{
+			ID:                    "update_withdrawn",
+			Service:               "detent",
+			Version:               "1.2.2",
+			ExpectedBuildRevision: obs.Revision,
+			Release:               true,
+			RequestedAt:           now,
+		}
+		coordinator.Handle(t.Context(), &routineReq)
+		<-readyReported
+
+		cancelRun()
+		<-done
+
+		release, ok := gate.ReserveDispatch()
+		if !ok {
+			t.Fatal("dispatch gate remained paused after offer withdrawal")
+		}
+		release()
+	})
+
+	t.Run("shutdown cancels routine drain cleanly with exact gate balance", func(t *testing.T) {
+		t.Parallel()
+		gate, err := scheduler.NewPoolRegistry([]scheduler.PoolConfig{{Name: scheduler.DefaultPoolName, Scheduler: scheduler.Config{Kind: "round_robin", Capacity: 1}}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		drainStarted := make(chan struct{})
+
+		schedulerInst, err := detentupdate.NewScheduler(detentupdate.SchedulerConfig{
+			CheckInterval: time.Hour,
+			Updater:       urgentRuntimeUpdater{},
+			RunningBuild:  running,
+			StatePath:     filepath.Join(t.TempDir(), "state.json"),
+			Now:           func() time.Time { return now },
+			ReserveIdle:   func(context.Context) (func(), bool) { return gate.PauseDispatch(), true },
+			ReserveDrain: func(ctx context.Context) (func(), error) {
+				release := gate.PauseDispatch()
+				close(drainStarted)
+				<-ctx.Done()
+				release()
+				return nil, ctx.Err()
+			},
+			RequestRestart: func(string) bool { return true },
+		})
+		if err != nil {
+			t.Fatalf("NewScheduler() error = %v", err)
+		}
+		schedulerInst.SetLifecycleReporter(func(context.Context, runnerauth.LifecycleState, string, string, string) error {
+			return nil
+		})
+
+		coordinator := newEnrolledUpdateCoordinator(schedulerInst, gate)
+		runCtx, cancelRun := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			coordinator.Run(runCtx)
+		}()
+
+		obs := coordinator.Handle(t.Context(), nil)
+		routineReq := runnerauth.UpdateRequest{
+			ID:                    "update_shutdown",
+			Service:               "detent",
+			Version:               "1.2.2",
+			ExpectedBuildRevision: obs.Revision,
+			Release:               true,
+			RequestedAt:           now,
+		}
+		coordinator.Handle(t.Context(), &routineReq)
+		<-drainStarted
+
+		cancelRun()
+		<-done
+
+		release, ok := gate.ReserveDispatch()
+		if !ok {
+			t.Fatal("dispatch gate leaked after shutdown during routine drain")
+		}
+		release()
+	})
+
+	t.Run("abandoned handoff when replacement drain report is withdrawn restores ready and scheduler state", func(t *testing.T) {
+		t.Parallel()
+		gate, err := scheduler.NewPoolRegistry([]scheduler.PoolConfig{{Name: scheduler.DefaultPoolName, Scheduler: scheduler.Config{Kind: "round_robin", Capacity: 1}}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		drainStarted := make(chan struct{})
+		readyReported := make(chan struct{})
+		var lifecycleMu sync.Mutex
+		var lifecycleStates []runnerauth.LifecycleState
+
+		schedulerInst, err := detentupdate.NewScheduler(detentupdate.SchedulerConfig{
+			CheckInterval: time.Hour,
+			Updater:       urgentRuntimeUpdater{},
+			RunningBuild:  running,
+			StatePath:     filepath.Join(t.TempDir(), "state.json"),
+			Now:           func() time.Time { return now },
+			ReserveIdle:   func(context.Context) (func(), bool) { return gate.PauseDispatch(), true },
+			ReserveDrain: func(ctx context.Context) (func(), error) {
+				release := gate.PauseDispatch()
+				if !detentupdate.DrainInterruptAllowed(ctx) {
+					close(drainStarted)
+					<-ctx.Done()
+					release()
+					return nil, context.Cause(ctx)
+				}
+				return release, nil
+			},
+			RequestRestart: func(string) bool { return true },
+		})
+		if err != nil {
+			t.Fatalf("NewScheduler() error = %v", err)
+		}
+		schedulerInst.SetLifecycleReporter(func(_ context.Context, state runnerauth.LifecycleState, _, _, requestID string) error {
+			if state == runnerauth.LifecycleDraining && requestID == "update_urgent_withdrawn" {
+				return errors.New("withdrawn")
+			}
+			lifecycleMu.Lock()
+			lifecycleStates = append(lifecycleStates, state)
+			lifecycleMu.Unlock()
+			if state == runnerauth.LifecycleReady {
+				close(readyReported)
+			}
+			return nil
+		})
+
+		coordinator := newEnrolledUpdateCoordinator(schedulerInst, gate)
+		runCtx, cancelRun := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			coordinator.Run(runCtx)
+		}()
+		t.Cleanup(func() {
+			cancelRun()
+			<-done
+		})
+
+		obs := coordinator.Handle(t.Context(), nil)
+		routineReq := runnerauth.UpdateRequest{
+			ID:                    "update_routine_abandoned",
+			Service:               "detent",
+			Version:               "1.2.2",
+			ExpectedBuildRevision: obs.Revision,
+			Release:               true,
+			RequestedAt:           now,
+		}
+		coordinator.Handle(t.Context(), &routineReq)
+		<-drainStarted
+
+		urgentWithdrawn := runnerauth.UpdateRequest{
+			ID:          "update_urgent_withdrawn",
+			Service:     "detent",
+			Version:     "1.2.3",
+			Release:     true,
+			Urgent:      true,
+			RequestedAt: now.Add(time.Second),
+		}
+		coordinator.Handle(t.Context(), &urgentWithdrawn)
+		<-readyReported
+
+		cancelRun()
+		<-done
+
+		if status := schedulerInst.Status(); status.State == "draining" {
+			t.Fatalf("scheduler state = %q after abandoned handoff, want non-draining", status.State)
+		}
+		lifecycleMu.Lock()
+		gotStates := append([]runnerauth.LifecycleState(nil), lifecycleStates...)
+		lifecycleMu.Unlock()
+		if len(gotStates) != 2 || gotStates[0] != runnerauth.LifecycleDraining || gotStates[1] != runnerauth.LifecycleReady {
+			t.Fatalf("lifecycleStates = %v, want [draining ready]", gotStates)
+		}
+		release, ok := gate.ReserveDispatch()
+		if !ok {
+			t.Fatal("dispatch gate remained paused after abandoned handoff")
+		}
+		release()
+	})
+
+	t.Run("shutdown coinciding with final idle check skips apply and receipts with exact gate balance", func(t *testing.T) {
+		t.Parallel()
+		gate, err := scheduler.NewPoolRegistry([]scheduler.PoolConfig{{Name: scheduler.DefaultPoolName, Scheduler: scheduler.Config{Kind: "round_robin", Capacity: 1}}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var applyCalls atomic.Int32
+		var releaseCalls atomic.Int32
+		var cancelRun context.CancelFunc
+
+		schedulerInst, err := detentupdate.NewScheduler(detentupdate.SchedulerConfig{
+			CheckInterval: time.Hour,
+			Updater: urgentRuntimeUpdater{
+				apply: func(context.Context, detentupdate.ApplyOptions) (detentupdate.Status, error) {
+					applyCalls.Add(1)
+					return detentupdate.Status{Action: detentupdate.ActionRefused, FailureReason: "unexpected apply"}, errors.New("unexpected apply")
+				},
+			},
+			RunningBuild: running,
+			StatePath:    filepath.Join(t.TempDir(), "state.json"),
+			Now:          func() time.Time { return now },
+			ReserveIdle:  func(context.Context) (func(), bool) { return gate.PauseDispatch(), true },
+			ReserveDrain: func(ctx context.Context) (func(), error) {
+				rawRelease := gate.PauseDispatch()
+				cancelRun()
+				return func() {
+					releaseCalls.Add(1)
+					rawRelease()
+				}, nil
+			},
+			RequestRestart: func(string) bool { return true },
+		})
+		if err != nil {
+			t.Fatalf("NewScheduler() error = %v", err)
+		}
+		schedulerInst.SetLifecycleReporter(func(context.Context, runnerauth.LifecycleState, string, string, string) error {
+			return nil
+		})
+
+		coordinator := newEnrolledUpdateCoordinator(schedulerInst, gate)
+		var runCtx context.Context
+		runCtx, cancelRun = context.WithCancel(t.Context())
+		defer cancelRun()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			coordinator.Run(runCtx)
+		}()
+
+		obs := coordinator.Handle(t.Context(), nil)
+		routineReq := runnerauth.UpdateRequest{
+			ID:                    "update_shutdown_race",
+			Service:               "detent",
+			Version:               "1.2.2",
+			ExpectedBuildRevision: obs.Revision,
+			Release:               true,
+			RequestedAt:           now,
+		}
+		coordinator.Handle(t.Context(), &routineReq)
+		<-done
+
+		if got := applyCalls.Load(); got != 0 {
+			t.Fatalf("applyCalls = %d, want 0 when shutdown coincides with final idle check", got)
+		}
+		if got := releaseCalls.Load(); got != 1 {
+			t.Fatalf("releaseCalls = %d, want 1", got)
+		}
+		if gotObs := schedulerInst.EnrolledObservation(running); gotObs != nil && gotObs.Receipt != nil {
+			t.Fatalf("unexpected receipt written on shutdown race: %+v", gotObs.Receipt)
+		}
+		release, ok := gate.ReserveDispatch()
+		if !ok {
+			t.Fatal("dispatch gate leaked when shutdown coincided with final idle check")
+		}
+		release()
+	})
 }
 
 func TestPruneStaleControllerArtifactRoots(t *testing.T) {
