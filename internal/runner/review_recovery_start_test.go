@@ -81,11 +81,11 @@ func TestPostImplementationReservedStartAndTransfer(t *testing.T) {
 		})
 	}
 
-	t.Run("plan_phase_keeps_plan_behavior_intact", func(t *testing.T) {
+	t.Run("plan_phase_with_plan_reservation_keeps_plan_behavior_intact", func(t *testing.T) {
 		t.Parallel()
 		exec := &stubPostImplementExecution{
 			reservation: &providercapacity.Reservation{
-				Requirement: providercapacity.Requirement{Role: RoleSecurityAudit, Backend: "codex", Model: "codex-model"},
+				Requirement: providercapacity.Requirement{Role: RolePlan, Backend: "codex", Model: "codex-plan-model"},
 			},
 		}
 		run := &runnerRun{
@@ -96,7 +96,27 @@ func TestPostImplementationReservedStartAndTransfer(t *testing.T) {
 		}
 		startID, nonImpl := run.nativeStartIdentity()
 		if nonImpl || startID != run.executionIdentity {
-			t.Fatalf("planPhase nativeStartIdentity = (%+v, %t), want (%+v, false)", startID, nonImpl, run.executionIdentity)
+			t.Fatalf("planPhase with plan reservation nativeStartIdentity = (%+v, %t), want (%+v, false)", startID, nonImpl, run.executionIdentity)
+		}
+	})
+
+	t.Run("plan_phase_with_post_implement_reservation_uses_pinned_reservation", func(t *testing.T) {
+		t.Parallel()
+		exec := &stubPostImplementExecution{
+			reservation: &providercapacity.Reservation{
+				Requirement: providercapacity.Requirement{Role: RoleReview, Backend: "codex", Model: "codex-review-model"},
+			},
+		}
+		run := &runnerRun{
+			req:               RunRequest{Execution: exec},
+			planPhase:         true,
+			role:              RoleCode,
+			executionIdentity: tracker.NativeExecutionIdentity{Role: RoleCode, Backend: "antigravity", Model: "agy-model"},
+		}
+		startID, nonImpl := run.nativeStartIdentity()
+		want := tracker.NativeExecutionIdentity{Role: RoleReview, Backend: "codex", Model: "codex-review-model"}
+		if !nonImpl || startID != want {
+			t.Fatalf("planPhase with review reservation nativeStartIdentity = (%+v, %t), want (%+v, true)", startID, nonImpl, want)
 		}
 	})
 

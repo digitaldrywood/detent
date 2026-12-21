@@ -3177,9 +3177,6 @@ func isPostImplementationReservedRole(role string) bool {
 }
 
 func (s *runnerRun) nativeStartIdentity() (tracker.NativeExecutionIdentity, bool) {
-	if s.planPhase {
-		return s.executionIdentity, false
-	}
 	if capacity, ok := s.req.Execution.(ProviderCapacityExecution); ok {
 		if reservation := capacity.ProviderCapacity(); reservation != nil && isPostImplementationReservedRole(reservation.Role) {
 			return tracker.NativeExecutionIdentity{
@@ -3420,6 +3417,7 @@ func (s *runnerRun) executePlanPhase(ctx context.Context) (RunResult, bool, erro
 		s.afterRunPending = false
 		return RunResult{}, false, err
 	}
+	s.nonImplementStartReserved = false
 	if err := s.req.verifyPhaseAuthority(ctx); err != nil {
 		s.afterRunPending = false
 		return RunResult{}, false, err
