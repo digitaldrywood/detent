@@ -841,6 +841,9 @@ func (l *LocalGit) Create(ctx context.Context, issue Issue) (result Info, return
 		if err := l.importWorkspaceChangeSource(ctx, issue); err != nil {
 			return Info{}, err
 		}
+		if !issue.VerifyPhaseBranch && info.PhaseRemoteHead == nil {
+			l.observeLegacyChangePhaseRemoteHead(ctx, &info, issue)
+		}
 	}
 	deliveryHead := ""
 	if issue.ReleaseDelivery != nil && issue.Landing == nil {
