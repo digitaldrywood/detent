@@ -1470,3 +1470,7 @@ func (h *nativeChangeHub) move(t *testing.T, item, state string) {
 		t.Fatal(err)
 	}
 }
+
+func (h *nativeChangeHub) candidatesIn(t *testing.T, states ...string) []connector.Issue {
+	return scenariotest.CandidatesIn(t, h.scheduler, h.descriptor, states...)
+}
