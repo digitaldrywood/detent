@@ -1961,21 +1961,42 @@ func TestRunNativeProjectGateReceiptReuseAndSourceInvalidation(t *testing.T) {
 func TestValidateNativeChangeDefersSecurityAuditPublicationUntilErrorFree(t *testing.T) {
 	t.Parallel()
 	const headSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	validatorErr := errors.New("validator unavailable")
+	transientErr := errors.New("validator unavailable")
 
 	for _, tc := range []struct {
 		name        string
-		auditRework bool
+		mode        string
+		siblingErr  error
+		wantEvents  []string
 		wantFinding string
 	}{
 		{
-			name:        "audit passes first then validator errors publishes nothing",
-			auditRework: false,
+			name:       "audit passes first then validator errors publishes approved audit",
+			mode:       "audit_pass_validator_err",
+			siblingErr: transientErr,
+			wantEvents: []string{"security_audit"},
 		},
 		{
 			name:        "audit rework first then validator errors publishes nothing and carries findings",
-			auditRework: true,
+			mode:        "audit_rework_validator_err",
+			siblingErr:  transientErr,
 			wantFinding: "SQL injection in query builder",
+		},
+		{
+			name:       "audit passes first then validator returns fatal authority error publishes nothing",
+			mode:       "audit_pass_validator_err",
+			siblingErr: ErrExecutionAuthorityUnavailable,
+		},
+		{
+			name:       "review and validator pass before security audit errors publishes both",
+			mode:       "review_validator_pass_audit_err",
+			siblingErr: transientErr,
+			wantEvents: []string{"review", "validator"},
+		},
+		{
+			name:       "validator passes while review errors skips validator without approved review",
+			mode:       "validator_pass_review_err",
+			siblingErr: transientErr,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1983,6 +2004,10 @@ func TestValidateNativeChangeDefersSecurityAuditPublicationUntilErrorFree(t *tes
 			var events []string
 			auditStepRecorded := make(chan struct{})
 			var auditStepOnce sync.Once
+			reviewStepRecorded := make(chan struct{})
+			var reviewStepOnce sync.Once
+			validatorStepRecorded := make(chan struct{})
+			var validatorStepOnce sync.Once
 			var arrived atomic.Int32
 			allArrived := make(chan struct{})
 			evalCanceled := make(chan struct{})
@@ -1997,18 +2022,24 @@ func TestValidateNativeChangeDefersSecurityAuditPublicationUntilErrorFree(t *tes
 				versionID: "ver_1",
 				headSHA:   headSHA,
 				onRecordStep: func(stepCtx context.Context, receipt tracker.NativeStepReceipt) {
-					if receipt.Step == "security_audit" {
+					switch receipt.Step {
+					case "security_audit":
 						auditStepOnce.Do(func() { close(auditStepRecorded) })
-						if tc.auditRework {
+						if tc.mode == "audit_rework_validator_err" {
 							select {
 							case <-evalCanceled:
 							case <-stepCtx.Done():
 							}
 						}
+					case "review":
+						reviewStepOnce.Do(func() { close(reviewStepRecorded) })
+					case "validator":
+						validatorStepOnce.Do(func() { close(validatorStepRecorded) })
 					}
 				},
 			}
 			t0 := time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC)
+			passValidatorDelta := `{"verdict":"pass","summary":"Approved","findings":[]}`
 			backend := &postImplActivityBackend{
 				onTurnCtx: func(turnCtx context.Context, req AgentTurnRequest, turn int, emit func(AgentUpdate) error) error {
 					if err := emit(AgentUpdate{Type: AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 7100 + turn, GroupID: 7100 + turn, StartedAt: t0}}); err != nil {
@@ -2024,25 +2055,67 @@ func TestValidateNativeChangeDefersSecurityAuditPublicationUntilErrorFree(t *tes
 					}
 					switch {
 					case strings.Contains(req.Prompt, "independent security auditor"):
-						delta := `{"verdict":"pass","summary":"No findings","findings":[]}`
-						if tc.auditRework {
-							delta = `{"verdict":"fail","summary":"Security defect","findings":[{"id":"sec-1","severity":"p1","certainty":"confirmed","body":"SQL injection in query builder"}]}`
+						switch tc.mode {
+						case "audit_pass_validator_err", "audit_rework_validator_err":
+							delta := `{"verdict":"pass","summary":"No findings","findings":[]}`
+							if tc.mode == "audit_rework_validator_err" {
+								delta = `{"verdict":"fail","summary":"Security defect","findings":[{"id":"sec-1","severity":"p1","certainty":"confirmed","body":"SQL injection in query builder"}]}`
+							}
+							if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: delta}); err != nil {
+								return err
+							}
+							return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, Status: "completed"})
+						case "review_validator_pass_audit_err":
+							for _, ready := range []chan struct{}{reviewStepRecorded, validatorStepRecorded} {
+								select {
+								case <-ready:
+								case <-turnCtx.Done():
+									return tc.siblingErr
+								}
+							}
+							return tc.siblingErr
+						default:
+							<-turnCtx.Done()
+							evalCanceledOnce.Do(func() { close(evalCanceled) })
+							return turnCtx.Err()
 						}
-						if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: delta}); err != nil {
-							return err
-						}
-						return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, Status: "completed"})
 					case strings.Contains(req.Prompt, "Detent validator-agent"):
-						select {
-						case <-auditStepRecorded:
-						case <-turnCtx.Done():
-							return validatorErr
+						switch tc.mode {
+						case "audit_pass_validator_err", "audit_rework_validator_err":
+							select {
+							case <-auditStepRecorded:
+							case <-turnCtx.Done():
+								return tc.siblingErr
+							}
+							return tc.siblingErr
+						case "review_validator_pass_audit_err", "validator_pass_review_err":
+							if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: passValidatorDelta}); err != nil {
+								return err
+							}
+							return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, Status: "completed"})
+						default:
+							<-turnCtx.Done()
+							return turnCtx.Err()
 						}
-						return validatorErr
 					default:
-						<-turnCtx.Done()
-						evalCanceledOnce.Do(func() { close(evalCanceled) })
-						return turnCtx.Err()
+						switch tc.mode {
+						case "review_validator_pass_audit_err":
+							if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: passValidatorDelta}); err != nil {
+								return err
+							}
+							return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, Status: "completed"})
+						case "validator_pass_review_err":
+							select {
+							case <-validatorStepRecorded:
+							case <-turnCtx.Done():
+								return tc.siblingErr
+							}
+							return tc.siblingErr
+						default:
+							<-turnCtx.Done()
+							evalCanceledOnce.Do(func() { close(evalCanceled) })
+							return turnCtx.Err()
+						}
 					}
 				},
 			}
@@ -2092,11 +2165,11 @@ func TestValidateNativeChangeDefersSecurityAuditPublicationUntilErrorFree(t *tes
 					info:    ws.info,
 				},
 			})
-			if !errors.Is(valErr, validatorErr) {
-				t.Fatalf("validateNativeChangeWithFindings() err = %v, want %v", valErr, validatorErr)
+			if !errors.Is(valErr, tc.siblingErr) {
+				t.Fatalf("validateNativeChangeWithFindings() err = %v, want %v", valErr, tc.siblingErr)
 			}
-			if got := exec.snapshotEvents(); len(got) != 0 {
-				t.Fatalf("published events = %v, want [] when sibling evaluation errored", got)
+			if got := exec.snapshotEvents(); !slices.Equal(got, tc.wantEvents) {
+				t.Fatalf("published events = %v, want %v", got, tc.wantEvents)
 			}
 			feedback := findings.reworkFeedback(&NativeChange{VersionID: "ver_1", HeadSHA: headSHA}, nil, "Done.\n```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```")
 			if tc.wantFinding == "" {
