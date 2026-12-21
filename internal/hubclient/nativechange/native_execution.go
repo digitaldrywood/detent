@@ -1686,7 +1686,8 @@ func (e *nativeExecution) flushPending(ctx context.Context) (err error) {
 			if lookupErr := e.claim.source.NativeClient().Transport().Request(ctx, http.MethodGet, e.claim.source.NativeClient().Scope()+path+"/attempts/"+e.data.AttemptID, nil, &attempt); lookupErr != nil {
 				return e.executionError(ctx, lookupErr)
 			}
-			if !checkpoint.SameRun(e.data, attempt.NativeRunData) {
+			sameLeaseRun := attempt.RunID == e.data.RunID && attempt.AttemptID == e.data.AttemptID && attempt.LeaseID == e.claim.lease.ID && attempt.FencingToken == e.claim.lease.FencingToken && attempt.PolicyID == e.data.PolicyID
+			if !sameLeaseRun {
 				return errors.Join(runner.ErrExecutionAuthorityUnavailable, err)
 			}
 			if attempt.ClaimReleasedAt != nil {
