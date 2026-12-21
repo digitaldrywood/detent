@@ -10,7 +10,27 @@ import (
 
 var ErrUnsupported = errors.New("host pressure is unsupported on this platform")
 
+// MemoryLevel records a native Darwin pressure category separately from Linux PSI.
+type MemoryLevel uint32
+
+const (
+	MemoryNormal   MemoryLevel = 1
+	MemoryWarning  MemoryLevel = 2
+	MemoryCritical MemoryLevel = 4
+)
+
+func (level MemoryLevel) HoldsDispatch(avg60, threshold float64) bool {
+	if threshold <= 0 {
+		return false
+	}
+	if level != 0 {
+		return level == MemoryCritical
+	}
+	return avg60 > threshold
+}
+
 type Sample struct {
+	Level      MemoryLevel
 	Some       Pressure
 	Full       Pressure
 	ObservedAt time.Time

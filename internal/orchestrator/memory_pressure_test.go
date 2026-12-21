@@ -88,3 +88,43 @@ func TestObserveMemoryPressureResumesAfterPressureFalls(t *testing.T) {
 		t.Fatal("DispatchHeld = true after pressure fell below threshold")
 	}
 }
+
+func TestDarwinMemoryPressureAdmission(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	level := hostpressure.MemoryCritical
+	var readErr error
+	orch := &Orchestrator{
+		cfg:                Config{MemoryPressureSomeAvg60Max: 10, MemoryPressurePollInterval: time.Second},
+		readMemoryPressure: func(context.Context) (hostpressure.Sample, error) { return hostpressure.Sample{Level: level}, readErr },
+		now:                func() time.Time { return now },
+	}
+	state := newState(normalizeConfig(orch.cfg))
+	orch.observeMemoryPressure(t.Context(), &state, now)
+	result := orch.dispatchIssueWithAdmission(t.Context(), &state, connector.Issue{ID: "darwin"}, 0, now, "", false, nil)
+	if result.dispatched || result.reason != dispatchIssueFailureMemoryPressure || state.MemoryPressure.Some.Avg60 != 0 {
+		t.Fatalf("critical dispatch = %#v, pressure = %#v", result, state.MemoryPressure)
+	}
+	refreshCachedMemoryPressure(&state.MemoryPressure, 10, 30)
+	if !state.MemoryPressure.DispatchHeld {
+		t.Fatal("PSI threshold change lost critical state")
+	}
+	for _, tc := range []struct {
+		level hostpressure.MemoryLevel
+		err   error
+		held  bool
+	}{
+		{hostpressure.MemoryWarning, nil, false},
+		{hostpressure.MemoryCritical, nil, true},
+		{hostpressure.MemoryNormal, nil, false},
+		{hostpressure.MemoryCritical, nil, true},
+		{0, errors.New("sysctl unavailable"), false},
+	} {
+		level, readErr = tc.level, tc.err
+		now = now.Add(time.Second)
+		orch.observeMemoryPressure(t.Context(), &state, now)
+		if state.MemoryPressure.DispatchHeld != tc.held || state.MemoryPressure.Level != level || state.MemoryPressure.Supported != (readErr == nil) {
+			t.Fatalf("level %v: %#v", level, state.MemoryPressure)
+		}
+	}
+}

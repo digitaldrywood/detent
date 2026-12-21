@@ -12,6 +12,7 @@ import (
 )
 
 type pressureObservation struct {
+	level        hostpressure.MemoryLevel
 	supported    bool
 	some         telemetry.PressureAverages
 	full         telemetry.PressureAverages
@@ -64,13 +65,14 @@ func (o *Orchestrator) observeMemoryPressure(ctx context.Context, state *State, 
 		o.cfg.MemoryPressurePollInterval,
 		state.MemoryPressure.ObservedAt,
 		func(sample hostpressure.Sample) bool {
-			return sample.Some.Avg60 > o.cfg.MemoryPressureSomeAvg60Max
+			return sample.Level.HoldsDispatch(sample.Some.Avg60, o.cfg.MemoryPressureSomeAvg60Max)
 		},
 	)
 	if !ok {
 		return
 	}
 	state.MemoryPressure = telemetry.MemoryPressure{
+		Level:        observation.level,
 		Supported:    observation.supported,
 		Some:         observation.some,
 		Full:         observation.full,
@@ -237,7 +239,7 @@ func refreshCachedMemoryPressure(pressure *telemetry.MemoryPressure, previousThr
 	if !pressure.Supported || previousThreshold == threshold {
 		return
 	}
-	pressure.DispatchHeld = pressure.Some.Avg60 > threshold
+	pressure.DispatchHeld = pressure.Level.HoldsDispatch(pressure.Some.Avg60, threshold)
 }
 
 func refreshCachedIOPressure(
@@ -407,6 +409,7 @@ func (o *Orchestrator) observePressure(
 		observation.observedAt = sample.ObservedAt.UTC()
 	}
 	observation.supported = true
+	observation.level = sample.Level
 	observation.some = pressureAverages(sample.Some)
 	observation.full = pressureAverages(sample.Full)
 	observation.dispatchHeld = holdsDispatch(sample)
