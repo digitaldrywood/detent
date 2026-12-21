@@ -173,9 +173,9 @@ func TestPreProviderIdenticalRefusalBackoffEndToEnd(t *testing.T) {
 	server := httptest.NewServer(f.service.Handler())
 	t.Cleanup(server.Close)
 
-	r1 := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+	r1 := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events, runnerauth.Collaborate)
 	r1.enroll(t)
-	r2 := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+	r2 := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events, runnerauth.Collaborate)
 	r2.enroll(t)
 
 	issue := f.create(t, "pre-provider-refusal-work")
@@ -485,4 +485,223 @@ func TestPreProviderIdenticalRefusalBackoffEndToEnd(t *testing.T) {
 		t.Fatalf("after verified progress, completion = attempt %d due %s, want attempt 1 due %s", resetCompletion.RetryAttempt, resetCompletion.RetryAt, resetAt.Add(9*time.Second))
 	}
 	release(r1, resetLease, "failed")
+}
+
+func TestCrossRunnerMachineFailureRetryBackoff(t *testing.T) {
+	t.Parallel()
+	f, pol, setNow, currentNow := newNonShortPreProviderRetryFixture(t)
+
+	r1 := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events, runnerauth.Collaborate)
+	r1.enroll(t)
+	r2 := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events, runnerauth.Collaborate)
+	r2.enroll(t)
+
+	issue := f.create(t, "cross-runner-machine-failure")
+	unrelated := f.create(t, "cross-runner-unrelated-todo")
+
+	heartbeat := func(r runnerFixture) {
+		t.Helper()
+		reportRunnerCapacity(t, f.service, f.base, r.redemption.Credential, r.binding.MachineID, r.redemption.DisplayName, r.redemption.BackendIsolation, r.redemption.Capacity)
+		at := currentNow()
+		ctx := tracker.NativeAdmissionContext{ObservedAt: at, PolicyID: pol.ID, WorkflowStates: []string{"Todo", "In Progress", "Rework"}}
+		payload := map[string]any{
+			"display_name":      r.redemption.DisplayName,
+			"capacity":          r.redemption.Capacity,
+			"version":           "test",
+			"backend_isolation": r.redemption.BackendIsolation,
+			"admission":         map[string]any{"context": ctx, "runner_revision": 1},
+		}
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(r.binding.MachineID)+"/heartbeat", r.redemption.Credential, payload), http.StatusOK)
+	}
+	claim := func(r runnerFixture, item tracker.NativeWorkItemID) (tracker.NativeLease, int) {
+		t.Helper()
+		resp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, tracker.NativeClaim{
+			PolicyID: pol.ID, WorkItemID: item, MachineID: r.binding.MachineID,
+			SessionID: hubapi.NewID("session"), TTLSeconds: 600, ProtocolMajor: 2,
+			Capabilities: []string{"native_issues", "scoped_collaboration"},
+		})
+		if resp.Code != http.StatusOK {
+			return tracker.NativeLease{}, resp.Code
+		}
+		var lease tracker.NativeLease
+		decodeHubResponse(t, resp, &lease)
+		return lease, resp.Code
+	}
+	release := func(r runnerFixture, lease tracker.NativeLease, reason string) {
+		t.Helper()
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", r.redemption.Credential, tracker.NativeLeaseMutation{
+			FencingToken: lease.FencingToken, Reason: reason,
+		}), http.StatusNoContent)
+	}
+	publishVersion := func(r runnerFixture, lease tracker.NativeLease, attemptID, runID, changeID, expectedVersionID, head string) (string, tracker.ChangeVersion) {
+		t.Helper()
+		if changeID == "" {
+			resp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/changes", f.token, tracker.CreateChange{
+				Mutation: tracker.Mutation{IdempotencyKey: hubapi.NewID("change")},
+				Title:    "Cross-runner retry source",
+				Body:     "Source change",
+			})
+			requireNativeStatus(t, resp, http.StatusOK)
+			var created tracker.ChangeRequest
+			decodeHubResponse(t, resp, &created)
+			changeID = created.ID
+		}
+		input := changeTestInput()
+		input.HeadSHA = head
+		input.PolicyID = pol.ID
+		input.AttemptID = attemptID
+		input.RunID = runID
+		diff := tracker.AttemptDiffRequest{
+			Producer:   tracker.DiffProducer{Kind: tracker.DiffSourceAttempt, ID: attemptID, LeaseID: lease.ID, FencingToken: lease.FencingToken},
+			Generation: tracker.DiffGeneration{Source: tracker.DiffSourceAttempt, Seq: 1},
+			BaseSHA:    input.BaseSHA,
+			HeadSHA:    input.HeadSHA,
+		}
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/attempts/"+attemptID+"/diff", r.redemption.Credential, diff), http.StatusAccepted)
+		vResp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/changes/"+changeID+"/versions", r.redemption.Credential, tracker.PublishChangeVersion{
+			Mutation:           tracker.Mutation{IdempotencyKey: hubapi.NewID("ver"), LeaseID: lease.ID, FencingToken: lease.FencingToken},
+			ExpectedVersionID:  expectedVersionID,
+			ChangeVersionInput: input,
+		})
+		requireNativeStatus(t, vResp, http.StatusOK)
+		var ver tracker.ChangeVersion
+		decodeHubResponse(t, vResp, &ver)
+		return changeID, ver
+	}
+	startAttempt := func(r runnerFixture, lease tracker.NativeLease) (string, string) {
+		t.Helper()
+		attemptID, runID := hubapi.NewID("attempt"), hubapi.NewID("run")
+		start := tracker.NativeRunEvent{
+			Mutation: tracker.Mutation{IdempotencyKey: hubapi.NewID("start")},
+			Type:     "run.started", SchemaVersion: 1,
+			Data: tracker.NativeRunData{
+				LeaseID: lease.ID, FencingToken: lease.FencingToken,
+				RunID: runID, AttemptID: attemptID, PolicyID: pol.ID, Sequence: 1,
+				Identity: &tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "gpt-6-astra"},
+			},
+		}
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/events", r.redemption.Credential, start), http.StatusOK)
+		return attemptID, runID
+	}
+	finishFailedAttempt := func(r runnerFixture, lease tracker.NativeLease, attemptID, runID string, failure *tracker.NativeTerminalFailure, finalization *tracker.NativeFinalization) tracker.NativeRunEventResponse {
+		t.Helper()
+		finish := tracker.NativeRunEvent{
+			Mutation: tracker.Mutation{IdempotencyKey: hubapi.NewID("finish")},
+			Type:     "run.finished", SchemaVersion: 1,
+			Data: tracker.NativeRunData{
+				LeaseID: lease.ID, FencingToken: lease.FencingToken,
+				RunID: runID, AttemptID: attemptID, PolicyID: pol.ID, Sequence: 2, Outcome: "failed",
+				TerminalFailure: failure,
+				Finalization:    finalization,
+				Identity:        &tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "gpt-6-astra"},
+			},
+		}
+		resp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/events", r.redemption.Credential, finish)
+		requireNativeStatus(t, resp, http.StatusOK)
+		var decoded tracker.NativeRunEventResponse
+		decodeHubResponse(t, resp, &decoded)
+		release(r, lease, "failed")
+		return decoded
+	}
+
+	heartbeat(r1)
+	heartbeat(r2)
+
+	lease1, status := claim(r1, issue.WorkItemID)
+	if status != http.StatusOK {
+		t.Fatalf("attempt 1 claim status = %d, want 200", status)
+	}
+	at1 := currentNow().Truncate(time.Microsecond)
+	setNow(at1)
+	attempt1, run1 := startAttempt(r1, lease1)
+	changeID, ver1 := publishVersion(r1, lease1, attempt1, run1, "", "", strings.Repeat("b", 40))
+	resp1 := finishFailedAttempt(r1, lease1, attempt1, run1, &tracker.NativeTerminalFailure{Stage: "security_audit", ErrorClass: "security_audit", ObservedAt: at1}, &tracker.NativeFinalization{
+		Changed: true, ChangeID: changeID, VersionID: ver1.ID, BaseSHA: ver1.BaseSHA, HeadSHA: ver1.HeadSHA, ObservedAt: at1,
+	})
+	wantDue1 := at1.Add(9 * time.Second)
+	if resp1.Retry == nil || resp1.Retry.Attempt != 1 || !resp1.Retry.RetryEligibleAt.Equal(wantDue1) || resp1.Retry.Signature != "security_audit:security_audit" {
+		t.Fatalf("attempt 1 retry receipt = %+v, want attempt 1 due %s", resp1.Retry, wantDue1)
+	}
+
+	setNow(wantDue1.Add(-time.Second))
+	heartbeat(r1)
+	heartbeat(r2)
+	if _, status := claim(r1, issue.WorkItemID); status != http.StatusConflict {
+		t.Fatalf("r1 claimed during issue-wide backoff: status = %d, want 409", status)
+	}
+	if _, status := claim(r2, issue.WorkItemID); status != http.StatusConflict {
+		t.Fatalf("r2 claimed during issue-wide backoff: status = %d, want 409", status)
+	}
+	uLease, uStatus := claim(r2, unrelated.WorkItemID)
+	if uStatus != http.StatusOK {
+		t.Fatalf("r2 could not claim unrelated healthy Todo while issue backed off: status = %d", uStatus)
+	}
+	release(r2, uLease, "completed")
+
+	runtimeResp := performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/work-items/"+string(issue.WorkItemID)+"/runtime", f.token, nil)
+	requireNativeStatus(t, runtimeResp, http.StatusOK)
+	var runtimeEvidence tracker.NativeRuntimeEvidence
+	decodeHubResponse(t, runtimeResp, &runtimeEvidence)
+	backedOffRunners := 0
+	for _, adm := range runtimeEvidence.Admission {
+		if adm.Outcome == "skipped" && adm.ReasonCode == "retry_backoff" && adm.AnsweredExclusion != nil && adm.AnsweredExclusion.RetryEligibleAt != nil && adm.AnsweredExclusion.RetryEligibleAt.Equal(wantDue1) {
+			backedOffRunners++
+		}
+	}
+	if backedOffRunners != 2 {
+		t.Fatalf("runtime admission retry_backoff runners = %d, want 2 (%+v)", backedOffRunners, runtimeEvidence.Admission)
+	}
+
+	setNow(wantDue1)
+	heartbeat(r2)
+	lease2, status := claim(r2, issue.WorkItemID)
+	if status != http.StatusOK {
+		t.Fatalf("attempt 2 claim on r2 status = %d, want 200", status)
+	}
+	at2 := currentNow().Truncate(time.Microsecond)
+	setNow(at2)
+	attempt2, run2 := startAttempt(r2, lease2)
+	resp2 := finishFailedAttempt(r2, lease2, attempt2, run2, &tracker.NativeTerminalFailure{Stage: "validator", ErrorClass: "validator", ObservedAt: at2}, &tracker.NativeFinalization{
+		Changed: true, ChangeID: changeID, VersionID: ver1.ID, BaseSHA: ver1.BaseSHA, HeadSHA: ver1.HeadSHA, ObservedAt: at2,
+	})
+	wantDue2 := at2.Add(18 * time.Second)
+	if resp2.Retry == nil || resp2.Retry.Attempt != 2 || !resp2.Retry.RetryEligibleAt.Equal(wantDue2) {
+		t.Fatalf("attempt 2 recovered-source retry receipt = %+v, want attempt 2 due %s", resp2.Retry, wantDue2)
+	}
+
+	setNow(wantDue2)
+	heartbeat(r1)
+	lease3, status := claim(r1, issue.WorkItemID)
+	if status != http.StatusOK {
+		t.Fatalf("attempt 3 claim on r1 status = %d, want 200", status)
+	}
+	at3 := currentNow().Truncate(time.Microsecond)
+	setNow(at3)
+	attempt3, run3 := startAttempt(r1, lease3)
+	_, verSameHead := publishVersion(r1, lease3, attempt3, run3, changeID, ver1.ID, ver1.HeadSHA)
+	resp3 := finishFailedAttempt(r1, lease3, attempt3, run3, &tracker.NativeTerminalFailure{Stage: "review", ErrorClass: "review", ObservedAt: at3}, &tracker.NativeFinalization{
+		Changed: true, ChangeID: changeID, VersionID: verSameHead.ID, BaseSHA: verSameHead.BaseSHA, HeadSHA: verSameHead.HeadSHA, ObservedAt: at3,
+	})
+	wantDue3 := at3.Add(36 * time.Second)
+	if resp3.Retry == nil || resp3.Retry.Attempt != 3 || !resp3.Retry.RetryEligibleAt.Equal(wantDue3) {
+		t.Fatalf("same-head new version retry receipt = %+v, want attempt 3 due %s", resp3.Retry, wantDue3)
+	}
+
+	setNow(wantDue3)
+	heartbeat(r2)
+	lease4, status := claim(r2, issue.WorkItemID)
+	if status != http.StatusOK {
+		t.Fatalf("attempt 4 claim on r2 status = %d, want 200", status)
+	}
+	at4 := currentNow().Truncate(time.Microsecond)
+	setNow(at4)
+	attempt4, run4 := startAttempt(r2, lease4)
+	_, verNewHead := publishVersion(r2, lease4, attempt4, run4, changeID, verSameHead.ID, strings.Repeat("c", 40))
+	resp4 := finishFailedAttempt(r2, lease4, attempt4, run4, &tracker.NativeTerminalFailure{Stage: "review", ErrorClass: "review", ObservedAt: at4}, &tracker.NativeFinalization{
+		Changed: true, ChangeID: changeID, VersionID: verNewHead.ID, BaseSHA: verNewHead.BaseSHA, HeadSHA: verNewHead.HeadSHA, ObservedAt: at4,
+	})
+	wantDue4 := at4.Add(9 * time.Second)
+	if resp4.Retry == nil || resp4.Retry.Attempt != 1 || !resp4.Retry.RetryEligibleAt.Equal(wantDue4) {
+		t.Fatalf("after newly created source head, retry receipt = %+v, want reset attempt 1 due %s", resp4.Retry, wantDue4)
+	}
 }

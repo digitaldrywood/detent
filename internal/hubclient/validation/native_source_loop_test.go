@@ -18,6 +18,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/scenariotest"
+	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner"
@@ -614,11 +615,27 @@ func runNativeReplacementResumesProjectGate(t *testing.T, factories scenariotest
 
 func runNativeReplacementProjectGate(t *testing.T, factories scenariotest.Constructors, repair bool) {
 	t.Helper()
-	h := scenariotest.NewPlannerHub(t, "In Review", []tracker.NativeState{
+	var clockMu sync.Mutex
+	now := time.Now().UTC()
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+	h := scenariotest.NewNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{
 		{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress"}},
 		{Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}},
 		{Name: "In Review", Transitions: []string{"In Progress", "Done"}},
 		{Name: "Done", Terminal: true},
+	}, true, false, hubserver.Config{
+		InitialAdminToken: []byte(scenariotest.NativeChangeAdminToken),
+		Conversation:      &hubserver.ConversationConfig{Enabled: true},
+		Clock:             clock,
 	}, factories)
 	next := h.Descriptor
 	next.Gates.Validator = true
@@ -681,6 +698,7 @@ func runNativeReplacementProjectGate(t *testing.T, factories scenariotest.Constr
 	if _, err := h.Native.ValidateLease(t.Context(), oldLease); err == nil {
 		t.Fatal("original owner still holds the lease")
 	}
+	advance(15 * time.Second)
 	candidate = h.Claim(t, issue.ID)
 	stopHeartbeat := h.StartLeaseHeartbeat(t, issue.ID)
 	defer stopHeartbeat()

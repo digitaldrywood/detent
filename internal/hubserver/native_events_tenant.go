@@ -78,6 +78,34 @@ func validateNativeLandingAuthority(ctx context.Context, reader tenantstore.Read
 	return nil
 }
 
+func attemptVerifiedChangedSource(ctx context.Context, reader tenantstore.Reader, f *tracker.NativeFinalization, attemptID string) (bool, error) {
+	if f == nil || !f.Changed || f.ChangeID == "" || f.VersionID == "" || attemptID == "" {
+		return false, nil
+	}
+	version, err := reader.Version(ctx, f.ChangeID, f.VersionID)
+	if errors.Is(err, corestore.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if version.AttemptID != attemptID {
+		return false, nil
+	}
+	if version.Number > 1 {
+		previous, err := reader.Versions(ctx, f.ChangeID, version.Number-2, 2)
+		if err != nil {
+			return false, err
+		}
+		for _, prev := range previous {
+			if prev.ID != version.ID && prev.Number < version.Number && prev.BaseSHA == version.BaseSHA && prev.HeadSHA == version.HeadSHA {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
 func validateNativeFinalizationAuthority(ctx context.Context, reader tenantstore.Reader, project tracker.ProjectID, item corestore.WorkItem, f *tracker.NativeFinalization) error {
 	change, err := reader.Change(ctx, f.ChangeID)
 	if err != nil {
@@ -246,7 +274,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 	allowanceLimit := int64(math.MaxInt64)
 	var allowanceUsed int64
 	var preProviderRetry leasestore.PreProviderRetryRecord
-	var preProviderRetryFound, preProviderRetryChecked bool
+	var preProviderRetryFound, preProviderRetryChecked, preProviderRetryChangedSource bool
 	command := eventstore.RunCommand{Project: scope.Project, WorkItem: tracker.NativeWorkItemID(item), LeaseID: string(request.Data.LeaseID), AttemptID: request.Data.AttemptID, ActorID: actorID, Operation: operation, Key: request.IdempotencyKey, Completion: request.Type == "run.finished" && request.Data.CompletionBody != ""}
 	for _, event := range events {
 		command.EventIDs = append(command.EventIDs, nativeAttemptHistoryID(event.Type, event.Data))
@@ -340,10 +368,14 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			}
 		}
 		if request.Type == "run.finished" && request.Data.Outcome == "failed" && scope.Credential.Runner.RunnerID != "" {
-			if sig := tracker.PreProviderFailureSignature(request.Data.TerminalFailure); sig != "" {
+			if sig, retryRunnerID := tracker.MachineFailureRetryTarget(request.Data.TerminalFailure, scope.Credential.Runner.RunnerID); sig != "" && retryRunnerID != "" {
 				if retryReader, ok := r.(leasestore.PreProviderRetryReader); ok {
 					var err error
-					preProviderRetry, preProviderRetryFound, err = retryReader.PreProviderRetry(ctx, scope.Project, workItem.ID, scope.Credential.Runner.RunnerID)
+					preProviderRetry, preProviderRetryFound, err = retryReader.PreProviderRetry(ctx, scope.Project, workItem.ID, retryRunnerID)
+					if err != nil {
+						return err
+					}
+					preProviderRetryChangedSource, err = attemptVerifiedChangedSource(ctx, r, request.Data.Finalization, request.Data.AttemptID)
 					if err != nil {
 						return err
 					}
@@ -905,7 +937,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 	response := json.RawMessage(`{"accepted":true}`)
 	var preparedRetry *leasestore.PreProviderRetryRecord
 	if preProviderRetryChecked && !termination && !usageCorrection && request.Type == "run.finished" && request.Data.Outcome == "failed" {
-		if sig := tracker.PreProviderFailureSignature(request.Data.TerminalFailure); sig != "" && scope.Credential.Runner.RunnerID != "" {
+		if sig, retryRunnerID := tracker.MachineFailureRetryTarget(request.Data.TerminalFailure, scope.Credential.Runner.RunnerID); sig != "" && retryRunnerID != "" {
 			var streak int
 			var eligibleAt time.Time
 			now := s.config.Clock().UTC().Truncate(time.Microsecond)
@@ -914,7 +946,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				eligibleAt = preProviderRetry.RetryEligibleAt.UTC()
 			} else {
 				streak = 1
-				if preProviderRetryFound {
+				if preProviderRetryFound && !preProviderRetryChangedSource {
 					streak = preProviderRetry.Streak + 1
 				}
 				delay := tracker.JitteredFailureRetryDelay(
@@ -927,7 +959,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				OrganizationID:   scope.Organization,
 				ProjectID:        scope.Project,
 				IssueID:          workItem.ID,
-				RunnerID:         scope.Credential.Runner.RunnerID,
+				RunnerID:         retryRunnerID,
 				FailureSignature: sig,
 				Streak:           streak,
 				RetryEligibleAt:  eligibleAt,
@@ -1183,22 +1215,29 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			}
 			if authority.Event.Type == "run.finished" && !authority.Termination && !attemptEvent.UsageCorrection {
 				if retryStore, ok := w.(leasestore.PreProviderRetryWriter); ok {
-					sig := tracker.PreProviderFailureSignature(authority.Event.Data.TerminalFailure)
-					runnerID := scope.Credential.Runner.RunnerID
+					sig, retryRunnerID := tracker.MachineFailureRetryTarget(authority.Event.Data.TerminalFailure, scope.Credential.Runner.RunnerID)
+					changedSource, err := attemptVerifiedChangedSource(ctx, w, authority.Event.Data.Finalization, authority.Event.Data.AttemptID)
+					if err != nil {
+						return err
+					}
 					switch {
-					case authority.Event.Data.Outcome == "failed" && sig != "" && runnerID != "":
-						existing, found, err := retryStore.PreProviderRetry(ctx, scope.Project, workItem.ID, runnerID)
+					case authority.Event.Data.Outcome == "failed" && sig != "" && retryRunnerID != "":
+						existing, found, err := retryStore.PreProviderRetry(ctx, scope.Project, workItem.ID, retryRunnerID)
 						if err != nil {
 							return err
 						}
-						if preparedRetry == nil || found != preProviderRetryFound || (found && existing != preProviderRetry) {
+						if preparedRetry == nil || found != preProviderRetryFound || (found && existing != preProviderRetry) || changedSource != preProviderRetryChangedSource {
 							return corestore.ErrSerializationFailure
+						}
+						if changedSource {
+							if err := retryStore.ClearPreProviderRetries(ctx, scope.Project, workItem.ID); err != nil {
+								return err
+							}
 						}
 						if err := retryStore.RecordPreProviderRetry(ctx, *preparedRetry); err != nil {
 							return err
 						}
-					case authority.Event.Data.Outcome == "succeeded",
-						authority.Event.Data.Finalization != nil && authority.Event.Data.Finalization.Changed && authority.Event.Data.Finalization.VersionID != "":
+					case authority.Event.Data.Outcome == "succeeded", changedSource:
 						if err := retryStore.ClearPreProviderRetries(ctx, scope.Project, workItem.ID); err != nil {
 							return err
 						}

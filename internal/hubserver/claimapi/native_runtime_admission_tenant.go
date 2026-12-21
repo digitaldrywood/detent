@@ -189,13 +189,21 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 			answeredPlan = NativeClaimPlanFromBatch(hubrecords.NativeClaimPlan{Project: project}, candidates.Items[0], rows[0])
 			if retryReader, ok := r.(leasestore.PreProviderRetryReader); ok && len(ids) > 0 {
 				runnerRetries = make(map[string]leasestore.PreProviderRetryRecord, len(ids))
+				issueWide, issueWideFound, err := retryReader.PreProviderRetry(ctx, scope.Project, candidates.Items[0].ID, tracker.IssueWideRetryRunnerID)
+				if err != nil {
+					return err
+				}
+				issueWideActive := issueWideFound && issueWide.RetryEligibleAt.After(now)
 				for _, id := range ids {
 					record, found, err := retryReader.PreProviderRetry(ctx, scope.Project, candidates.Items[0].ID, id)
 					if err != nil {
 						return err
 					}
-					if found && record.RetryEligibleAt.After(now) {
+					switch {
+					case found && record.RetryEligibleAt.After(now) && (!issueWideActive || !issueWide.RetryEligibleAt.After(record.RetryEligibleAt)):
 						runnerRetries[id] = record
+					case issueWideActive:
+						runnerRetries[id] = issueWide
 					}
 				}
 			}
