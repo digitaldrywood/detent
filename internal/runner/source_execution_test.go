@@ -1438,3 +1438,95 @@ func TestLegacyPublishedChangeUsesChangeHeadForPhaseCAS(t *testing.T) {
 		})
 	}
 }
+
+type recordPhaseInputExecution struct {
+	*postImplActivityExecution
+	inputs map[string]string
+}
+
+func (e *recordPhaseInputExecution) PhaseReceipts(context.Context, string) (*tracker.NativePhaseContinuation, error) {
+	return &tracker.NativePhaseContinuation{}, nil
+}
+
+func (e *recordPhaseInputExecution) VerifyPhaseAuthority(context.Context) error {
+	return nil
+}
+
+func (e *recordPhaseInputExecution) RecordPhaseReceipt(_ context.Context, phase, _, _, _, input string) error {
+	if e.inputs == nil {
+		e.inputs = make(map[string]string)
+	}
+	e.inputs[phase] = input
+	return nil
+}
+
+type recordPhaseWorkspace struct {
+	*postImplActivityWorkspace
+	head string
+}
+
+func (w *recordPhaseWorkspace) PushItemPhase(_ context.Context, _ workspace.Info, _ workspace.Issue, _ func(context.Context) error) (string, string, string, error) {
+	return "native", w.head, "tree-digest", nil
+}
+
+func (w *recordPhaseWorkspace) ItemPhaseHead(_ context.Context, _ workspace.Info, _ workspace.Issue) (string, string, error) {
+	return w.head, "tree-digest", nil
+}
+
+func TestPublishReviewedPhaseUsesPhaseSpecificInput(t *testing.T) {
+	t.Parallel()
+	const headSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	ws := &recordPhaseWorkspace{
+		postImplActivityWorkspace: &postImplActivityWorkspace{
+			completedExecutionWorkspace: completedExecutionWorkspace{
+				retainedExecutionWorkspace: retainedExecutionWorkspace{
+					fakeWorkspaceBackend: &fakeWorkspaceBackend{
+						info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+						recoveryStates: []workspace.RecoveryState{
+							{HeadSHA: headSHA, WorkspaceFingerprint: "tree-digest"},
+						},
+					},
+				},
+			},
+		},
+		head: headSHA,
+	}
+	r, err := NewRunner(Dependencies{
+		ProcessSource: emptyProcessSource,
+		Now:           func() time.Time { return time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC) },
+		Store:         &fakeSessionStore{sessionID: 1},
+		Workspace:     ws,
+		AgentBackend:  &postImplActivityBackend{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := &recordPhaseInputExecution{postImplActivityExecution: &postImplActivityExecution{headSHA: headSHA}}
+	req := RunRequest{
+		Execution:     exec,
+		Issue:         connector.Issue{ID: "native", Identifier: "native#1"},
+		phaseReceipts: true,
+		retainedReview: &retainedReviewWorkspace{
+			backend: ws,
+			info:    ws.info,
+			issue:   workspace.Issue{ID: "native", Identifier: "native#1"},
+			message: "Done.\n```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```",
+		},
+	}
+	version := &tracker.ChangeVersion{ID: "version_1", ChangeVersionInput: tracker.ChangeVersionInput{HeadSHA: headSHA}}
+	for _, tc := range []struct {
+		phase     string
+		wantInput string
+	}{
+		{phase: "security_audit", wantInput: ""},
+		{phase: "implementation_review", wantInput: "version_1"},
+		{phase: "acceptance", wantInput: "version_1"},
+	} {
+		if err := r.publishReviewedPhase(t.Context(), req, tc.phase, version); err != nil {
+			t.Fatalf("publishReviewedPhase(%s) error = %v", tc.phase, err)
+		}
+		if got := exec.inputs[tc.phase]; got != tc.wantInput {
+			t.Fatalf("publishReviewedPhase(%s) input = %q, want %q", tc.phase, got, tc.wantInput)
+		}
+	}
+}

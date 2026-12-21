@@ -2768,6 +2768,12 @@ func NewNativeChangeHubConfigured(t *testing.T, review string, states []tracker.
 	if config.Clock == nil {
 		config.Clock = time.Now
 	}
+	if config.FailureRetryBaseDelay == 0 {
+		config.FailureRetryBaseDelay = time.Microsecond
+	}
+	if config.MaxRetryBackoff == 0 {
+		config.MaxRetryBackoff = time.Microsecond
+	}
 	config, markHistoricalCheckpointSourceUnknown, checkpointSourceKnown := hubclientPostgresConfig(t, config, states, requireDependencies)
 
 	if config.Conversation != nil && config.Conversation.Enabled && config.Conversation.ArchiveContents == nil {

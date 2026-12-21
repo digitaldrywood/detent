@@ -233,6 +233,12 @@ func newNativeChangeHubConfigured(t *testing.T, review string, states []tracker.
 	if config.Clock == nil {
 		config.Clock = time.Now
 	}
+	if config.FailureRetryBaseDelay == 0 {
+		config.FailureRetryBaseDelay = time.Microsecond
+	}
+	if config.MaxRetryBackoff == 0 {
+		config.MaxRetryBackoff = time.Microsecond
+	}
 
 	if config.Conversation != nil && config.Conversation.Enabled && config.Conversation.ArchiveContents == nil {
 		conversationConfig := *config.Conversation

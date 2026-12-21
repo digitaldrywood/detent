@@ -12,6 +12,7 @@ import (
 const (
 	DefaultFailureRetryBaseDelay = 10 * time.Second
 	DefaultMaxRetryBackoff       = 5 * time.Minute
+	IssueWideRetryRunnerID       = "*"
 )
 
 func FailureRetryDelay(attempt int, base, ceiling time.Duration) time.Duration {
@@ -80,4 +81,70 @@ func PreProviderFailureSignature(failure *NativeTerminalFailure) string {
 	}
 	sum := sha256.Sum256([]byte(msg))
 	return "pre_provider:error:" + hex.EncodeToString(sum[:16])
+}
+
+func isInstanceScopedFailure(failure *NativeTerminalFailure) bool {
+	if failure == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(failure.Attribution), "instance") {
+		return true
+	}
+	if failure.Decision != nil && strings.EqualFold(strings.TrimSpace(failure.Decision.Outcome), "instance") {
+		return true
+	}
+	return failure.InfrastructureDecision() != nil
+}
+
+func MachineFailureRetryTarget(failure *NativeTerminalFailure, runnerID string) (string, string) {
+	if failure == nil {
+		return "", ""
+	}
+	stage := strings.ToLower(strings.TrimSpace(failure.Stage))
+	class := strings.ToLower(strings.TrimSpace(failure.ErrorClass))
+	if class == "lease_released" || class == "lane_revoked" || class == "cancelled" {
+		return "", ""
+	}
+	if stage == "pre_provider" {
+		runnerID = strings.TrimSpace(runnerID)
+		if runnerID == "" {
+			return "", ""
+		}
+		sig := PreProviderFailureSignature(failure)
+		if sig == "" {
+			return "", ""
+		}
+		return sig, runnerID
+	}
+	prefix := stage
+	if prefix == "" {
+		prefix = "attempt"
+	}
+	detail := class
+	if detail == "" {
+		detail = strings.ToLower(strings.TrimSpace(failure.ProviderCode))
+	}
+	if detail == "" {
+		msg := strings.TrimSpace(failure.Error)
+		if msg != "" {
+			sum := sha256.Sum256([]byte(msg))
+			detail = "error:" + hex.EncodeToString(sum[:16])
+		} else if stage != "" {
+			detail = "failed"
+		} else {
+			return "", ""
+		}
+	}
+	sig := prefix + ":" + detail
+	if len(sig) > 256 {
+		sig = sig[:256]
+	}
+	if isInstanceScopedFailure(failure) {
+		runnerID = strings.TrimSpace(runnerID)
+		if runnerID == "" {
+			return "", ""
+		}
+		return sig, runnerID
+	}
+	return sig, IssueWideRetryRunnerID
 }
