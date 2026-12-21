@@ -451,6 +451,20 @@ func validItemPhaseReceipt(info Info, receipt *tracker.NativePhaseReceipt) bool 
 	return receipt.Branch == info.PublishBranch() && gitexec.ValidHead(receipt.HeadSHA) && gitexec.ValidHead(receipt.TreeSHA)
 }
 
+func (l *LocalGit) observeLegacyChangePhaseRemoteHead(ctx context.Context, info *Info, issue Issue) {
+	if issue.Source == nil || issue.Source.Version.HeadSHA == "" || issue.PublicationRepository == "" {
+		return
+	}
+	repository := gitexec.PublicationRepository(ctx, "", issue.PublicationRepository)
+	if verifyPublicationRemote(ctx, l.sourceRoot, defaultGitRemote, repository) != nil {
+		return
+	}
+	head, exists, err := gitexec.PublicationBranchHead(ctx, repository, info.PublishBranch())
+	if err == nil && exists && head == issue.Source.Version.HeadSHA {
+		info.PhaseRemoteHead = &head
+	}
+}
+
 func (l *LocalGit) recoverItemPhaseBranch(ctx context.Context, info *Info, issue Issue) error {
 	branch := info.PublishBranch()
 	repository := gitexec.PublicationRepository(ctx, "", issue.PublicationRepository)

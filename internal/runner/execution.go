@@ -1365,9 +1365,6 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 	if !req.phaseReceipts && issue.Source != nil && req.phaseContinuation != nil {
 		if phase := req.phaseContinuation.LastPushed; phase != nil && phase.Branch == info.PublishBranch() {
 			req.phaseReceipts = true
-			if issue.ExpectedPhaseRemoteHead == "" && info.PhaseRemoteHead == nil && (req.publishedPhaseSource == nil || req.publishedPhaseSource.HeadSHA == "") && issue.Source.Version.HeadSHA != "" {
-				issue.ExpectedPhaseRemoteHead = issue.Source.Version.HeadSHA
-			}
 		}
 	}
 	phaseCompleted := finalizationErr == nil && req.phaseReceipts && req.retainedReview != nil && completedSourceDisposition(req.retainedReview.message)

@@ -1211,6 +1211,7 @@ func TestLegacyPublishedChangeUsesChangeHeadForPhaseCAS(t *testing.T) {
 
 	for _, tc := range []struct {
 		name          string
+		bundleOnly    bool
 		reworkOnce    bool
 		moveBeforeCAS bool
 		wantHeadMoved bool
@@ -1221,6 +1222,10 @@ func TestLegacyPublishedChangeUsesChangeHeadForPhaseCAS(t *testing.T) {
 		{
 			name:       "in_session_rework_pushes_second_commit_against_first_pushed_head",
 			reworkOnce: true,
+		},
+		{
+			name:       "bundle_only_republish_falls_back_to_last_pushed_receipt_cas",
+			bundleOnly: true,
 		},
 		{
 			name:          "refuses_when_remote_moved_past_published_change_head",
@@ -1266,7 +1271,11 @@ func TestLegacyPublishedChangeUsesChangeHeadForPhaseCAS(t *testing.T) {
 			changeHead := strings.TrimSpace(runRunnerGit(t, seed.Path, "rev-parse", "HEAD"))
 			branch := seed.PublishBranch()
 			ref := "refs/heads/" + branch
-			runRunnerGit(t, seed.Path, "push", "origin", "HEAD:"+ref)
+			if tc.bundleOnly {
+				runRunnerGit(t, seed.Path, "push", "origin", oldHead+":"+ref)
+			} else {
+				runRunnerGit(t, seed.Path, "push", "origin", "HEAD:"+ref)
+			}
 
 			coldBackend, err := workspace.NewLocalGit(workspace.LocalGitOptions{
 				ProcessSource: emptyProcessSource,
