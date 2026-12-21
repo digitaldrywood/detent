@@ -424,7 +424,7 @@ func (r *Runner) publishReviewedPhase(ctx context.Context, req RunRequest, phase
 		return nil
 	}
 	identity := ""
-	if version != nil {
+	if version != nil && phase != "security_audit" {
 		identity = version.ID
 	}
 	return r.publishItemPhase(ctx, req, source.backend, source.info, source.issue, phase, identity)

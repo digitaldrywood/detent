@@ -2220,6 +2220,46 @@ func (r *Runner) validateNativeChangeWithFindings(ctx context.Context, req RunRe
 				}
 			}
 		}
+		if !isFatalSiblingEvaluationError(firstErr) {
+			var evaluatedVersionID, evaluatedHeadSHA string
+			implementationReviewApproved := !outcomes[1].enabled
+			for i := range outcomes {
+				if !outcomes[i].enabled || outcomes[i].err != nil || !outcomes[i].approved {
+					continue
+				}
+				if outcomes[i].version != nil {
+					if evaluatedVersionID == "" {
+						evaluatedVersionID = outcomes[i].version.ID
+						evaluatedHeadSHA = outcomes[i].version.HeadSHA
+					} else if outcomes[i].version.ID != evaluatedVersionID || outcomes[i].version.HeadSHA != evaluatedHeadSHA {
+						continue
+					}
+				}
+				if i == 2 && !implementationReviewApproved {
+					continue
+				}
+				if outcomes[i].publish != nil {
+					if pErr := outcomes[i].publish(ctx); pErr != nil {
+						if isFatalSiblingEvaluationError(pErr) || ctx.Err() != nil {
+							firstErr = errors.Join(firstErr, pErr)
+							break
+						}
+						continue
+					}
+				}
+				if i == 1 {
+					implementationReviewApproved = true
+				}
+				if outcomes[i].publishPhase {
+					if pErr := r.publishReviewedPhase(ctx, req, outcomes[i].phase, outcomes[i].version); pErr != nil {
+						if isFatalSiblingEvaluationError(pErr) || ctx.Err() != nil {
+							firstErr = errors.Join(firstErr, pErr)
+							break
+						}
+					}
+				}
+			}
+		}
 		return findings, firstErr
 	}
 	var evaluatedVersionID, evaluatedHeadSHA string
