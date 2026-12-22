@@ -176,9 +176,16 @@ func withCommandEnvironment(ctx context.Context, dir string, env []string, fileO
 		env = IsolatedEnvironment()
 		args = append(slices.Clone(args), "--", dir)
 	}
+	if dir != "" && !filepath.IsAbs(dir) {
+		absDir, err := filepath.Abs(dir)
+		if err != nil {
+			return "", fmt.Errorf("resolve git working directory: %w", err)
+		}
+		dir = absDir
+	}
 	gitArgs := append([]string{"git", "-C", dir}, args...)
 	cmd := exec.CommandContext(ctx, "git")
-	if initializing {
+	if dir != "" {
 		cmd.Dir = dir
 	}
 	cmd.Args = gitArgs
