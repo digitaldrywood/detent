@@ -462,6 +462,7 @@ func TestHubOwnedBlockedRecoveryR2PostedProductQuestion(t *testing.T) {
 	edit := tracker.UpdateComment{Mutation: tracker.Mutation{IdempotencyKey: "record-product-answer"}, ExpectedRevision: posted.Revision,
 		Body: "```detent-status\nschema: 1\nstatus: in_progress\nblockers: []\nhuman_action: null\n```"}
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPatch, path+"/comments/"+posted.ID, f.token, edit), http.StatusOK)
+	f.now = f.now.Add(2 * tracker.DefaultFailureRetryBaseDelay)
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, claim), http.StatusOK)
 	if after := f.reload(t); after.State != "Todo" || after.Revision != blocked.Revision+1 {
 		t.Fatalf("closed question and malformed comment left item at %s revision %d", after.State, after.Revision)

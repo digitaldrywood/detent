@@ -15,6 +15,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -1184,5 +1185,125 @@ func TestInSessionRequestReviewNoImplicitTenMinuteFallbackAndBoundsLargeOutput(t
 				t.Fatalf("resp.Review missing preserved head/marker/tail")
 			}
 		})
+	}
+}
+
+type launchOwningReviewBackend struct {
+	req       AgentTurnRequest
+	launchErr error
+}
+
+func (b *launchOwningReviewBackend) RunTurn(ctx context.Context, req AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
+	b.req = req
+	cmd := exec.CommandContext(ctx, "true")
+	if err := procgroup.StartAuthorized(ctx, cmd); err != nil {
+		b.launchErr = err
+		return AgentTurnResult{}, err
+	}
+	_ = cmd.Wait()
+	if update != nil {
+		_ = update(AgentUpdate{Type: AgentUpdateMessageDelta, ItemID: "msg-1", Delta: "Approved."})
+	}
+	return AgentTurnResult{}, nil
+}
+
+func TestInSessionRequestReviewOwnsProviderLaunchUnderActiveWorkspace(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	repo := filepath.Join(root, "attempt-1")
+	if err := os.MkdirAll(repo, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	if err := os.WriteFile(filepath.Join(repo, "hello.txt"), []byte("v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "hello.txt")
+	runGit("commit", "-m", "init")
+	if err := os.WriteFile(filepath.Join(repo, "hello.txt"), []byte("v2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.Agents.Backends = []config.AgentBackend{
+		{ID: "codex-main", Kind: config.AgentBackendCodex},
+		{ID: "agy-review", Kind: config.AgentBackendAntigravity},
+	}
+	cfg.Agents.Routes = []config.AgentRoute{
+		{Name: "default", Role: RoleCode, Backend: "codex-main", Default: true},
+	}
+	cfg.Agents.ModelSelection = config.ResolveModelSelection(config.ModelSelection{
+		Enabled: new(true),
+		Stages: map[string]config.ModelSelectionStage{
+			RoleReview: {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon")},
+		},
+	}, config.ModelSelection{})
+
+	reviewer := &launchOwningReviewBackend{}
+	r, err := NewRunner(Dependencies{
+		Workflow:  config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+		Workspace: &fakeWorkspaceBackend{},
+		AgentBackends: map[string]AgentBackend{
+			"codex-main": &nonCatalogTestBackend{},
+			"agy-review": reviewer,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner() error = %v", err)
+	}
+
+	scratch := t.TempDir()
+	activePath := &atomic.Pointer[string]{}
+	activePath.Store(&repo)
+	activeScratch := &atomic.Pointer[string]{}
+	activeScratch.Store(&scratch)
+	req := RunRequest{
+		Mode:                RunModeImplement,
+		Issue:               connector.Issue{Identifier: "example#1", Title: "Update greeting", Description: "Change hello.txt to v2"},
+		activeWorkspacePath: activePath,
+		activeScratchDir:    activeScratch,
+	}
+
+	var gotOwnerRoot, gotOwnerScratch string
+	ctx := workspace.WithAttemptWorkspace(t.Context(), workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"})
+	ctx = workspace.WithValidationProcessOwner(ctx, func(_ context.Context, info workspace.Info, _ workspace.Issue, tempDir string) (workspace.ValidationProcess, error) {
+		gotOwnerRoot = info.Path
+		gotOwnerScratch = tempDir
+		if info.Path != repo {
+			return nil, &workspace.PathError{Path: info.Path, Root: root, Reason: "workspace path escapes root"}
+		}
+		return noopValidationProcess{}, nil
+	})
+
+	_, handler := r.inSessionReviewTools(&req)
+	res, err := handler(ctx, AgentToolCall{Name: requestReviewToolName, Arguments: json.RawMessage(`{"summary":"updated greeting"}`)})
+	if err != nil {
+		t.Fatalf("handler error = %v", err)
+	}
+	if !res.Success {
+		t.Fatalf("handler Success=false content=%q launchErr=%v", res.Content, reviewer.launchErr)
+	}
+	if gotOwnerRoot != repo || gotOwnerScratch != scratch {
+		t.Fatalf("owner received root=%q scratch=%q, want root=%q scratch=%q", gotOwnerRoot, gotOwnerScratch, repo, scratch)
+	}
+	if reviewer.req.Workspace == repo || reviewer.req.Workspace == "" {
+		t.Fatalf("reviewer Workspace=%q, want isolated standalone snapshot distinct from active repo %q", reviewer.req.Workspace, repo)
+	}
+	if reviewer.req.TempDir == "" || reviewer.req.TempDir == os.TempDir() {
+		t.Fatalf("reviewer TempDir=%q, want isolated per-turn scratch dir", reviewer.req.TempDir)
 	}
 }

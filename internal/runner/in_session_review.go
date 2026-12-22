@@ -144,9 +144,13 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 			scratchDir = strings.TrimSpace(*ptr)
 		}
 	}
+	tempDir := scratchDir
+	if tempDir == "" {
+		tempDir = os.TempDir()
+	}
 	reviewText, reviewTruncated, reviewTotalBytes, reviewSpillPath, err := r.generateBoundedTextTurn(ctx, backend, AgentTurnRequest{
 		Workspace:       snapshotDir,
-		TempDir:         os.TempDir(),
+		TempDir:         tempDir,
 		Prompt:          prompt,
 		Model:           model,
 		ModelProvider:   modelProvider,
@@ -155,7 +159,7 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 		ReadOnly:        readOnly,
 		MaxTurns:        agentConfig.MaxTurns,
 		TurnTimeout:     reviewTimeout,
-	}, req.Execution, backendCfg.Kind, requestReviewMaxDiffBytes, scratchDir, nil)
+	}, req.Execution, backendCfg.Kind, requestReviewMaxDiffBytes, scratchDir, workspacePath, nil)
 	if err != nil {
 		classified := r.classifyCapacityError(backend, selection, backendCfg, agentidentity.Identity{}, err, nil, r.now())
 		if isClassifiedStartupFailure(classified) && r.logger != nil {

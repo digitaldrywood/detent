@@ -26,6 +26,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/attachmentstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
@@ -769,4 +770,116 @@ func TestChangeContentWithoutLegacyDatabase(t *testing.T) {
 			t.Fatal("recovery lost full review output or exact version")
 		}
 	})
+}
+
+func TestPublishChangeVersionBindsUnattachedOutcomeAttachment(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	service := newClockedPostgresNativeService(t, Config{Clock: func() time.Time { return now }})
+	f := newChangeFixture(t, service)
+	org := f.project.OrganizationID
+	workerOne := f.worker(t, "outcome-attachment-worker-1")
+	workerTwo := f.worker(t, "outcome-attachment-worker-2")
+
+	createUnattached := func(id, name string) attachment.Metadata {
+		t.Helper()
+		var meta attachment.Metadata
+		if err := service.config.TenantRepository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+			uploader, err := w.CredentialByHash(t.Context(), apikey.HashToken(f.token))
+			if err != nil {
+				return err
+			}
+			meta = attachment.Metadata{
+				ID: id, ProjectID: string(f.project.ID), Uploader: uploader.ID,
+				Name: name, ContentType: "text/plain", Size: 128,
+				SHA256: artifact.Digest([]byte(name)), CreatedAt: now,
+			}
+			return w.CreateAttachment(t.Context(), attachmentstore.Record{
+				OrganizationID: org, Kind: "attachment", Retention: "expiring", Metadata: meta,
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return meta
+	}
+
+	attOne := createUnattached("att_a123456789abcdef0123456789abcdef", "evidence-one.txt")
+	attTwo := createUnattached("att_b123456789abcdef0123456789abcdef", "evidence-two.txt")
+
+	type publishStep struct {
+		key        string
+		outcome    string
+		wantStatus int
+	}
+	publishWithOutcome := func(worker string, itemID tracker.NativeWorkItemID, changePath, session string, steps ...publishStep) {
+		t.Helper()
+		lease := claimNativeAttempt(t, f.nativeFixture, worker, "machine-"+session, session, itemID, hubTestPolicy().ID)
+		defer func() {
+			performHubAPIRequest(t, service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", worker, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "cleanup"})
+		}()
+		start := nativeStartedEvent(lease)
+		start.Data.Identity.Role, start.Data.MachineID = "code", lease.MachineID
+		requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, f.base+"/work-items/"+string(itemID)+"/events", worker, start), http.StatusOK)
+		input := changeTestInput()
+		input.RunID, input.AttemptID = start.Data.RunID, start.Data.AttemptID
+		bundle := changeTestSource(t, &input)
+		diff := tracker.AttemptDiffRequest{
+			Producer:   tracker.DiffProducer{Kind: tracker.DiffSourceAttempt, ID: start.Data.AttemptID, LeaseID: lease.ID, FencingToken: lease.FencingToken},
+			Generation: tracker.DiffGeneration{Source: tracker.DiffSourceAttempt, Seq: 1},
+			BaseSHA:    input.BaseSHA, HeadSHA: input.HeadSHA,
+		}
+		requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, f.base+"/attempts/"+start.Data.AttemptID+"/diff", worker, diff), http.StatusAccepted)
+		for _, step := range steps {
+			stepInput := input
+			stepInput.Outcome = step.outcome
+			resp := performHubAPIRequest(t, service, http.MethodPost, changePath+"/versions", worker, tracker.PublishChangeVersion{
+				Mutation:           tracker.Mutation{IdempotencyKey: step.key, LeaseID: lease.ID, FencingToken: lease.FencingToken},
+				ChangeVersionInput: stepInput, SourceBundle: bundle,
+			})
+			requireNativeStatus(t, resp, step.wantStatus)
+		}
+	}
+
+	publishWithOutcome(workerOne, f.issue.WorkItemID, f.path, "sess-1", publishStep{
+		key: "publish-item-1", outcome: "Evidence " + attOne.Markdown(string(org)), wantStatus: http.StatusOK,
+	})
+
+	var stored attachmentstore.Record
+	if err := service.config.TenantRepository.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		stored, err = r.Attachment(t.Context(), f.project.ID, attOne.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Metadata.WorkItemID != string(f.issue.WorkItemID) || stored.Retention != "work_item" {
+		t.Fatalf("bound attachment = work_item_id:%q retention:%q, want %q / work_item", stored.Metadata.WorkItemID, stored.Retention, f.issue.WorkItemID)
+	}
+
+	secondIssue := f.create(t, "second-item")
+	secondPath := f.base + "/work-items/" + string(secondIssue.WorkItemID) + "/changes"
+	secondChangeResp := performHubAPIRequest(t, service, http.MethodPost, secondPath, f.token, tracker.CreateChange{
+		Mutation: tracker.Mutation{IdempotencyKey: "second-change"},
+		Title:    "Second change", Body: "Second change body",
+	})
+	requireNativeStatus(t, secondChangeResp, http.StatusOK)
+	var secondChange tracker.ChangeRequest
+	decodeHubResponse(t, secondChangeResp, &secondChange)
+	secondPath = secondPath + "/" + secondChange.ID
+
+	publishWithOutcome(workerTwo, secondIssue.WorkItemID, secondPath, "sess-2",
+		publishStep{key: "publish-item-2-stolen", outcome: "Stolen " + attOne.Markdown(string(org)), wantStatus: http.StatusUnprocessableEntity},
+		publishStep{key: "publish-item-2-own", outcome: "Own " + attTwo.Markdown(string(org)), wantStatus: http.StatusOK},
+	)
+
+	if err := service.config.TenantRepository.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		stored, err = r.Attachment(t.Context(), f.project.ID, attTwo.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Metadata.WorkItemID != string(secondIssue.WorkItemID) || stored.Retention != "work_item" {
+		t.Fatalf("second bound attachment = work_item_id:%q retention:%q, want %q / work_item", stored.Metadata.WorkItemID, stored.Retention, secondIssue.WorkItemID)
+	}
 }

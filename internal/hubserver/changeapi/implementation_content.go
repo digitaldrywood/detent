@@ -168,20 +168,27 @@ func readImplementationEvidence(ctx context.Context, scope hubscope.NativeScope,
 			return implementationAttachments{}, err
 		}
 		meta := row.Metadata
-		if row.OrganizationID != scope.Organization || meta.ProjectID != string(scope.Project) || meta.WorkItemID != string(item) ||
+		if row.OrganizationID != scope.Organization || meta.ProjectID != string(scope.Project) ||
 			meta.ID != id || meta.Validate() != nil || row.Kind != "attachment" ||
 			meta.AuthorizedPrincipal != "" || row.PendingContent != nil {
 			return implementationAttachments{}, hubapi.NativePublicInvalid("Implementation evidence must be a retained attachment of this work item")
 		}
 		available := meta.DeletedAt == nil && row.ObjectDeletedAt == nil
+		unattached := meta.WorkItemID == ""
+		if !unattached && meta.WorkItemID != string(item) {
+			return implementationAttachments{}, hubapi.NativePublicInvalid("Implementation evidence must be a retained attachment of this work item")
+		}
 		if row.EvidenceAttemptID == "" {
-			if req.explicit[id] {
+			if req.explicit[id] || (unattached && !available) {
 				return implementationAttachments{}, hubapi.NativePublicInvalid("Implementation evidence must be a retained attachment of this work item")
 			}
 			if available {
 				result.retained = append(result.retained, id)
 			}
 			continue
+		}
+		if unattached {
+			return implementationAttachments{}, hubapi.NativePublicInvalid("Implementation evidence must be a retained attachment of this work item")
 		}
 		availability := "available"
 		if !available {

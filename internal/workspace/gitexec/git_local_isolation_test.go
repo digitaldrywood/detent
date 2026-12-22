@@ -1,9 +1,11 @@
 package gitexec
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -106,5 +108,27 @@ func TestIsLocalGitCommandAndApplyLocalIsolation(t *testing.T) {
 		if !slices.Contains(cmd.Env, want) {
 			t.Fatalf("ApplyLocalIsolation missing %q in %v", want, cmd.Env)
 		}
+	}
+}
+
+func TestRunRelativeDirectory(t *testing.T) {
+	parent := t.TempDir()
+	repo := filepath.Join(parent, "repo")
+	if err := os.MkdirAll(repo, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Run(t.Context(), repo, "init"); err != nil {
+		t.Fatalf("git init failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "file.txt"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(parent)
+	out, err := Run(t.Context(), "repo", "status", "--short")
+	if err != nil {
+		t.Fatalf("Run with relative dir failed: %v", err)
+	}
+	if !strings.Contains(out, "file.txt") {
+		t.Fatalf("Run relative dir status = %q, want file.txt", out)
 	}
 }
