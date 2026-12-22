@@ -1005,11 +1005,12 @@ func TestPlatformUsersSearch(t *testing.T) {
 		t.Fatal("missing alpha tenant fixture")
 	}
 	db := alpha.Database
-	for i := range 900 {
-		email := fmt.Sprintf("large%03d@example.test", i)
-		if _, err := db.ExecContext(t.Context(), "INSERT INTO public.hosted_invitations(id,email,organization_id,role,accepted_user_id,created_at,expires_at) VALUES($1,$2,'org_alpha','member','',$3,$4)", email, email, formatTime(now), formatTime(now.Add(time.Hour))); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := db.ExecContext(t.Context(), `
+		INSERT INTO public.hosted_invitations(id,email,organization_id,role,accepted_user_id,created_at,expires_at)
+		SELECT 'large' || lpad(g::text, 3, '0') || '@example.test', 'large' || lpad(g::text, 3, '0') || '@example.test', 'org_alpha', 'member', '', $1, $2
+		FROM generate_series(0, 899) AS g
+	`, formatTime(now), formatTime(now.Add(time.Hour))); err != nil {
+		t.Fatal(err)
 	}
 	for _, test := range []struct {
 		query, first string

@@ -527,20 +527,23 @@ func TestMain(m *testing.M) {
 	if err := os.Setenv("CODEX_HOME", codexHome); err != nil {
 		panic(err)
 	}
-	if realHome, homeErr := os.UserHomeDir(); homeErr == nil && realHome != "" {
-		if os.Getenv("GOPATH") == "" {
-			_ = os.Setenv("GOPATH", filepath.Join(realHome, "go"))
+	if os.Getenv("DETENT_CLI_TEST_HOME") == "" && os.Getenv("DETENT_SSH_TEST_HELPER") == "" && !slices.Contains(os.Args[1:], SSHWorkerArgument) {
+		if realHome, homeErr := os.UserHomeDir(); homeErr == nil && realHome != "" {
+			if os.Getenv("GOPATH") == "" {
+				_ = os.Setenv("GOPATH", filepath.Join(realHome, "go"))
+			}
+			if os.Getenv("GOMODCACHE") == "" {
+				_ = os.Setenv("GOMODCACHE", filepath.Join(realHome, "go", "pkg", "mod"))
+			}
 		}
-		if os.Getenv("GOMODCACHE") == "" {
-			_ = os.Setenv("GOMODCACHE", filepath.Join(realHome, "go", "pkg", "mod"))
+		testHome := filepath.Join(codexHome, "home")
+		if err := os.MkdirAll(filepath.Join(testHome, "Library", "Caches"), 0o700); err != nil {
+			panic(err)
 		}
+		_ = os.Setenv("DETENT_CLI_TEST_HOME", testHome)
+		_ = os.Setenv("HOME", testHome)
+		_ = os.Setenv("XDG_CACHE_HOME", filepath.Join(testHome, ".cache"))
 	}
-	testHome := filepath.Join(codexHome, "home")
-	if err := os.MkdirAll(filepath.Join(testHome, "Library", "Caches"), 0o700); err != nil {
-		panic(err)
-	}
-	_ = os.Setenv("HOME", testHome)
-	_ = os.Setenv("XDG_CACHE_HOME", filepath.Join(testHome, ".cache"))
 	fixtureBuildCache = os.Getenv("GOCACHE")
 	if err := os.Setenv("GOCACHE", filepath.Join(codexHome, "go-build")); err != nil {
 		panic(err)

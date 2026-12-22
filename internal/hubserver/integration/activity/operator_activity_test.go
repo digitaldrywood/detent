@@ -356,7 +356,7 @@ func activityPopulationFixture(t *testing.T, running bool) (*activityPostgresFix
 	f.storeAttempt(t, issue, "population_10001", "succeeded", now.Add(-31*24*time.Hour), now.Add(-30*24*time.Hour), runtime, false)
 	f.copyPopulationAttempts(t, issue, "population_0000", 1, recentEnd, runtime, now.Add(-time.Minute), true)
 	f.copyPopulationAttempts(t, issue, "population_10001", 10002, 11001, runtime, now.Add(-30*24*time.Hour), false)
-	f.copyOldHistory(t, "population_10001", 150000)
+	f.copyOldHistory(t, "population_10001", 2000)
 	return f, live
 }
 

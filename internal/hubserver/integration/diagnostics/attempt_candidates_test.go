@@ -80,7 +80,7 @@ func readSnapshot(t *testing.T, f tenant, w operatortool.AnalyticsWindow) diagno
 
 func TestDiagnosticsAttemptCandidatesBound(t *testing.T) {
 	t.Parallel()
-	for _, population := range []int{4000, 40000} {
+	for _, population := range []int{4000, diagnosticstore.Limit + 1} {
 		for _, f := range tenants(t) {
 			now := time.Now().UTC().Truncate(time.Hour)
 			w := operatortool.AnalyticsWindow{From: now.Add(-24 * time.Hour), To: now, Bucket: time.Hour}
@@ -105,7 +105,7 @@ func TestDiagnosticsAttemptCandidatesBound(t *testing.T) {
 					}
 					if test.name == "matching" {
 						first := "candidate-attempt-999"
-						if population == 40000 {
+						if population > diagnosticstore.Limit {
 							first = "candidate-attempt-9999"
 						}
 						if len(snapshot.AttemptRecords) == 0 {

@@ -24,7 +24,7 @@ cleanup_disposable_postgres() {
 
 start_disposable_postgres() {
     local label="${1:-disposable}"
-    local max_connections="${2:-512}"
+    local max_connections="${2:-1024}"
     ensure_disposable_postgres_path
     if [ -n "${DETENT_TEST_POSTGRES:-}" ] && [ "${DETENT_TEST_POSTGRES}" != "binary" ]; then
         return 0

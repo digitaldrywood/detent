@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -98,7 +97,6 @@ func testResumeClearedAuditAcrossTenants(t *testing.T) {
 	run.Findings = run.Findings[:1]
 	blockOnAuditReview(t, f, run)
 	itemPath := f.base + "/work-items/" + string(prior.WorkItemID)
-	mutation := tracker.Mutation{LeaseID: f.lease.ID, FencingToken: f.lease.FencingToken}
 	org := prior.OrganizationID + "_second"
 	peer := newNativeFixtureWithProjectID(t, f.service, org, "Other tenant project", f.project.ID)
 	other := dispatchGuardFixture{conversationWorkerFixture: &conversationWorkerFixture{nativeFixture: peer, now: f.now, policy: f.policy}, worktreeState: "clean"}
@@ -117,13 +115,7 @@ func testResumeClearedAuditAcrossTenants(t *testing.T) {
 	if otherBlocked.State != "Blocked" || otherBlocked.Number != prior.Number {
 		t.Fatalf("other tenant item #%d started in %s, want #%d in Blocked", otherBlocked.Number, otherBlocked.State, prior.Number)
 	}
-	for i := range 401 {
-		if i > 0 && i%75 == 0 {
-			f.advance(time.Minute)
-		}
-		mutation.IdempotencyKey = fmt.Sprintf("progress-%d", i)
-		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, itemPath+"/comments", f.worker, tracker.CreateComment{Mutation: mutation, Body: "Progress recorded."}), http.StatusOK)
-	}
+	seedProgressComments(t, &f.nativeFixture, f.worker, f.lease, itemPath, "Progress recorded.", 401)
 	f.release(t)
 	blocked := f.reload(t)
 	if blocked.State != "Blocked" {
@@ -542,14 +534,7 @@ func TestHubOwnedBlockedRecoveryIgnoresDiagnosticCommentHistory(t *testing.T) {
 	configureHubOwnedBlockedRecovery(t, f)
 	f.finish(t, &tracker.NativeDisposition{Status: workpad.StatusBlocked, ReasonCode: "instance_limitation"})
 	path := f.base + "/work-items/" + string(f.issue.WorkItemID)
-	for i := range 401 {
-		if i > 0 && i%75 == 0 {
-			f.advance(time.Minute)
-		}
-		request := tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: fmt.Sprintf("progress-%d", i), LeaseID: f.lease.ID, FencingToken: f.lease.FencingToken}, Body: "Machine diagnostic."}
-		response := performHubAPIRequest(t, f.service, http.MethodPost, path+"/comments", f.worker, request)
-		requireNativeStatus(t, response, http.StatusOK)
-	}
+	seedProgressComments(t, &f.nativeFixture, f.worker, f.lease, path, "Machine diagnostic.", 401)
 	reportRunnerCapacity(t, f.service, f.base, f.worker, f.runner.binding.MachineID, f.runner.redemption.DisplayName, f.runner.redemption.BackendIsolation, f.runner.redemption.Capacity)
 	f.release(t)
 	blocked := seedHubOwnedBlockedRecovery(t, f.nativeFixture, f.reload(t), tracker.Actor{Kind: "runner", PrincipalID: f.runner.binding.RunnerID})
@@ -561,5 +546,35 @@ func TestHubOwnedBlockedRecoveryIgnoresDiagnosticCommentHistory(t *testing.T) {
 	decodeHubResponse(t, response, &lease)
 	if got := f.reload(t); lease.WorkItemID != blocked.WorkItemID || got.Revision != blocked.Revision+1 || got.State != "Todo" {
 		t.Fatalf("resumed claim returned lease %+v with item %s at revision %d", lease, got.State, got.Revision)
+	}
+}
+
+func seedProgressComments(t *testing.T, f *nativeFixture, worker string, lease tracker.NativeLease, itemPath, body string, total int) {
+	t.Helper()
+	request := tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: "progress-0", LeaseID: lease.ID, FencingToken: lease.FencingToken}, Body: body}
+	response := performHubAPIRequest(t, f.service, http.MethodPost, itemPath+"/comments", worker, request)
+	requireNativeStatus(t, response, http.StatusOK)
+	var first tracker.NativeComment
+	decodeHubResponse(t, response, &first)
+	if total <= 1 {
+		return
+	}
+	if _, err := usagePostgresAdmin(t, f.service).ExecContext(t.Context(), `
+		INSERT INTO native_comments (
+			record_id, created_at, updated_at, revision, organization_id, id, project_id, work_item_id,
+			sequence, body_object_key, actor_kind, actor_principal_id, edited_by_kind, edited_by_principal_id,
+			provenance_provider, provenance_external_id, source_key, deleted, source_revision,
+			source_scheduled, source_observed_at
+		)
+		SELECT
+			nextval('public.native_comments_record_id_seq'), created_at, updated_at, revision,
+			organization_id, 'cmt_seed_' || lpad(g::text, 24, '0'), project_id, work_item_id,
+			sequence + g, body_object_key, actor_kind, actor_principal_id, edited_by_kind,
+			edited_by_principal_id, provenance_provider, provenance_external_id, source_key,
+			deleted, source_revision, source_scheduled, source_observed_at
+		FROM native_comments, generate_series(1, $3) AS g
+		WHERE organization_id = $1 AND id = $2
+	`, f.project.OrganizationID, first.ID, total-1); err != nil {
+		t.Fatalf("seed progress comments: %v", err)
 	}
 }

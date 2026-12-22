@@ -989,9 +989,54 @@ func TestRunnerStatelessKeysetContinuationNoCursorWrites(t *testing.T) {
 	r.enroll(t)
 	r.reportCapacity(t)
 	approveHubTestPolicy(t, f.service, f.base+"/policy", hubTestPolicy())
-	for index := range 505 {
-		issue := f.create(t, fmt.Sprintf("ineligible prefix %d", index))
-		updateSelectionFixtureBody(t, f, issue, issue.Body+"\n<!-- detent:no-dispatch -->")
+	seed := f.create(t, "ineligible prefix 0")
+	updateSelectionFixtureBody(t, f, seed, seed.Body+"\n<!-- detent:no-dispatch -->")
+	if _, err := usagePostgresAdmin(t, f.service).ExecContext(t.Context(), `
+		INSERT INTO issues (
+			last_activity_at, id, created_at, updated_at, revision, native_created_at, native_updated_at,
+			event_sequence, organization_id, native_id, project_id, number, native_source_key, title,
+			issue_type, priority, body_object_key, issue_contract_object_key, report_context_object_key,
+			actor_kind, actor_principal_id, provenance_provider, provenance_external_id, archived,
+			workflow_state_name, terminal_entered_at, archive_restored_at, archive_restore_known,
+			source_revision, source_scheduled, source_observed_at
+		)
+		SELECT
+			last_activity_at, nextval('public.issues_id_seq'), created_at, updated_at, revision,
+			native_created_at, native_updated_at, event_sequence, organization_id,
+			'wi_00000000000000000000' || lpad(g::text, 12, '0'), project_id, number + g, native_source_key,
+			'ineligible prefix ' || g::text, issue_type, priority, body_object_key,
+			issue_contract_object_key, report_context_object_key, actor_kind, actor_principal_id,
+			provenance_provider, provenance_external_id, archived, workflow_state_name,
+			terminal_entered_at, archive_restored_at, archive_restore_known,
+			source_revision, source_scheduled, source_observed_at
+		FROM issues, generate_series(1, 504) AS g
+		WHERE organization_id = $1 AND native_id = $2
+	`, f.project.OrganizationID, seed.WorkItemID); err != nil {
+		t.Fatalf("seed ineligible prefix: %v", err)
+	}
+	if _, err := usagePostgresAdmin(t, f.service).ExecContext(t.Context(), `
+		INSERT INTO queue_entries (
+			organization_id, project_id, work_item_id, scope, state, rank, priority_override, created_at, updated_at
+		)
+		SELECT
+			organization_id, project_id, 'wi_00000000000000000000' || lpad(g::text, 12, '0'),
+			scope, state, rank || lpad(g::text, 6, '0'), priority_override, created_at, updated_at
+		FROM queue_entries, generate_series(1, 504) AS g
+		WHERE organization_id = $1 AND work_item_id = $2
+	`, f.project.OrganizationID, seed.WorkItemID); err != nil {
+		t.Fatalf("seed ineligible queue entries: %v", err)
+	}
+	if _, err := usagePostgresAdmin(t, f.service).ExecContext(t.Context(), `
+		INSERT INTO issue_claim_facts (
+			organization_id, project_id, work_item_id, author_login, repository, assignees, dispatch_wait_since
+		)
+		SELECT
+			organization_id, project_id, 'wi_00000000000000000000' || lpad(g::text, 12, '0'),
+			author_login, repository, assignees, dispatch_wait_since
+		FROM issue_claim_facts, generate_series(1, 504) AS g
+		WHERE organization_id = $1 AND work_item_id = $2
+	`, f.project.OrganizationID, seed.WorkItemID); err != nil {
+		t.Fatalf("seed ineligible claim facts: %v", err)
 	}
 	ready := f.create(t, "eligible after 505 ineligible prefix items")
 	if _, err := usagePostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE issues SET native_created_at = $1 WHERE native_id = $2", now.Add(time.Minute), ready.WorkItemID); err != nil {
