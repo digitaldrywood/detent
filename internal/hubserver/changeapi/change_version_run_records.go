@@ -127,7 +127,7 @@ func (s *VersionPublication) PrepareChangeVersionRun(ctx context.Context, scope 
 	}
 	prepared.sessionID = nativeImplementingSession(*payload.Data.Run)
 	prepared.machineID = string(payload.Data.Run.MachineID)
-	if payload.Data.Run.Identity == nil || payload.Data.Run.Identity.Role != "code" && payload.Data.Run.Identity.Role != "rework" && payload.Data.Run.Identity.Role != "merge" || prepared.machineID != prepared.lease.MachineID {
+	if payload.Data.Run.Identity == nil || !isImplementationAttemptRole(payload.Data.Run.Identity.Role) && payload.Data.Run.Identity.Role != "merge" || prepared.machineID != prepared.lease.MachineID {
 		return nil, s.deps.ExecutionConflict("Version source must retain its coding session and machine attribution")
 	}
 	return prepared, nil

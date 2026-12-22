@@ -47,7 +47,7 @@ func implementationEvidenceIDs(scope hubscope.NativeScope, request tracker.Publi
 		return implementationEvidenceRequest{}, hubapi.NativePublicInvalid("Implementation content must belong to the active publishing attempt")
 	}
 	role := run.authority.Event.Data.Identity.Role
-	if role != "code" && role != "rework" {
+	if !isImplementationAttemptRole(role) {
 		return implementationEvidenceRequest{}, hubapi.NativePublicInvalid("Implementation content requires a code or rework attempt")
 	}
 	refs, err := contenthttp.CloudContentAttachmentReferences(request.Outcome, scope)
@@ -80,12 +80,20 @@ func implementationEvidenceIDs(scope hubscope.NativeScope, request tracker.Publi
 	return implementationEvidenceRequest{ids: ids, explicit: explicit, outcomeIDs: outcomeIDs}, nil
 }
 
+func isImplementationAttemptRole(role string) bool {
+	switch role {
+	case "code", "rework", "security_audit", "review", "validator":
+		return true
+	default:
+		return false
+	}
+}
+
 func publishingImplementationRun(run *PreparedVersionRun) bool {
 	if run == nil || run.diff == nil || run.authority.Event.Data.Identity == nil {
 		return false
 	}
-	role := run.authority.Event.Data.Identity.Role
-	return role == "code" || role == "rework"
+	return isImplementationAttemptRole(run.authority.Event.Data.Identity.Role)
 }
 
 func attemptEvidenceIDs(records []attachmentstore.Record) []string {
