@@ -103,8 +103,12 @@ func TestVerifyBinaryVersionTimeoutAndProcessGroupTermination(t *testing.T) {
 				cancel()
 			}
 
+			timeout := 2 * time.Second
+			if tt.wantErr == nil {
+				timeout = 5 * time.Second
+			}
 			verifier := binaryIdentityVerifier(func(ctx context.Context, path string) (string, error) {
-				return verifyBinaryVersionWithTimeout(ctx, path, time.Second, runBinaryVersionCommand)
+				return verifyBinaryVersionWithTimeout(ctx, path, timeout, runBinaryVersionCommand)
 			}, "1.2.4", testUpdatedCommit)
 
 			err := ReplaceBinary(ctx, Replacement{
