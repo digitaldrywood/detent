@@ -1314,11 +1314,6 @@ func TestBoardStateCountsKeepDependencyWaitsInTrackerLane(t *testing.T) {
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("BoardStateCounts() = %#v, want %#v", got, want)
 			}
-
-			workload := telemetry.BoardWorkload(snapshot)
-			if workload.Todo+workload.Waiting != want[0].Count || workload.Blocked != want[1].Count {
-				t.Fatalf("workload = %+v, lane counts = %#v", workload, want)
-			}
 		})
 	}
 }

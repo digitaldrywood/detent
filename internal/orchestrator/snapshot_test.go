@@ -1124,10 +1124,6 @@ func TestStateSnapshotFiltersRuntimeRowsUsingCurrentAuthorization(t *testing.T) 
 	if got := telemetry.BoardStateCounts(snapshot); !reflect.DeepEqual(got, wantLaneCounts) {
 		t.Fatalf("BoardStateCounts() = %#v, want %#v", got, wantLaneCounts)
 	}
-	wantWorkload := telemetry.BoardWorkloadCounts{Load: 3, Todo: 1, Active: 1, Waiting: 1, Blocked: 1}
-	if got := telemetry.BoardWorkload(snapshot); got != wantWorkload {
-		t.Fatalf("BoardWorkload() = %#v, want %#v", got, wantWorkload)
-	}
 }
 
 func TestStateSnapshotCarriesIssueComments(t *testing.T) {

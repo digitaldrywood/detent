@@ -12,7 +12,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/failureattribution"
 	"github.com/digitaldrywood/detent/internal/operations"
 	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
-	"github.com/digitaldrywood/detent/internal/schedulehealth"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/workflowmetrics"
 )
@@ -62,7 +61,6 @@ type Store interface {
 	AgentResumeStore
 	OrphanSessionStore
 	AdmissionStore
-	schedulehealth.Store
 	efficiency.Recorder
 	efficiency.Reader
 	APIKeyStore

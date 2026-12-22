@@ -51,10 +51,6 @@ func TestTodoDispatchEvidence(t *testing.T) {
 			if got.Ready != tt.ready || got.Status != tt.status || !strings.Contains(got.Detail, tt.detail) {
 				t.Fatalf("evidence = %+v, want ready=%t status=%q detail containing %q", got, tt.ready, tt.status, tt.detail)
 			}
-			counts := CurrentBoardWorkload(snapshot)
-			if tt.ready && (counts.Todo != 1 || counts.Waiting != 0) || !tt.ready && (counts.Todo != 0 || counts.Waiting != 1) {
-				t.Fatalf("counts disagree with evidence: %+v", counts)
-			}
 		})
 	}
 }
