@@ -455,7 +455,10 @@ func TestOpenLogsSnapshotRetriesConcurrentRotationAndDeduplicates(t *testing.T) 
 		if attempt > 0 {
 			return nil
 		}
-		if err := rotateLogFiles(path, 2); err != nil {
+		if err := os.Rename(rotatedLogPath(path, 1), rotatedLogPath(path, 2)); err != nil {
+			return err
+		}
+		if err := os.Rename(path, rotatedLogPath(path, 1)); err != nil {
 			return err
 		}
 		writeLogLines(t, path, testLogRecord(base.Add(2*time.Minute), "INFO", "after rotation", "alpha", "1", "", 0, 0, ""))

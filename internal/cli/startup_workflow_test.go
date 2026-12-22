@@ -7,19 +7,16 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/project"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
-	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehub"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehubscheduling"
 	"github.com/digitaldrywood/detent/internal/testutil/projectfixture"
@@ -61,11 +58,6 @@ func TestStartupIsolatesWorkflowLoadFailure(t *testing.T) {
 			}
 			projects = append(projects, globalconfig.Project{ID: "paused", Workflow: pausedPath, Workdir: filepath.Dir(pausedPath), Weight: 1, Paused: true, PausedUntilIssue: "owner/invalid#1"})
 			const wantError = `backlog_admission: retired configuration key`
-			t.Run("attribution", func(t *testing.T) {
-				if err := backfillRuntimeSessionProjects(t.Context(), projects, &fakeSessionProjectBackfiller{}, project.LoadWorkflow); err != nil {
-					t.Fatal(err)
-				}
-			})
 			t.Run("manager", func(t *testing.T) {
 				run := &workflowStartupRunner{started: make(chan struct{}, 1)}
 				tracker := fakehub.New(fakehub.Config{Issues: []connector.Issue{{ID: "1", Identifier: "TEST-1", Title: "Healthy work", State: "Todo", AssignedToWorker: true}}})
@@ -217,47 +209,6 @@ func (r *workflowStartupRunner) Run(ctx context.Context, _ orchestrator.RunReque
 	return orchestrator.RunResult{}, ctx.Err()
 }
 
-func TestBackfillRuntimeSessionProjectsFailures(t *testing.T) {
-	t.Parallel()
-	storeErr := errors.New("database write failed")
-	for _, tt := range []struct {
-		name      string
-		invalidID string
-		storeErr  error
-		wantCalls int
-	}{
-		{name: "all readable", wantCalls: 1},
-		{name: "first unreadable", invalidID: "first"},
-		{name: "last unreadable", invalidID: "last"},
-		{name: "store error remains fatal", storeErr: storeErr, wantCalls: 1},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			backfiller := &fakeSessionProjectBackfiller{err: tt.storeErr}
-			err := backfillRuntimeSessionProjects(t.Context(), []globalconfig.Project{{ID: "first"}, {ID: "last"}}, backfiller, func(p globalconfig.Project) (workflowconfig.Workflow, error) {
-				if p.ID == tt.invalidID {
-					return workflowconfig.Workflow{}, project.ErrProjectDefinition
-				}
-				cfg := workflowconfig.Default()
-				cfg.Tracker.Repository = "owner/" + p.ID
-				return workflowconfig.Workflow{Config: cfg}, nil
-			})
-			if !errors.Is(err, tt.storeErr) {
-				t.Fatalf("error = %v, want %v", err, tt.storeErr)
-			}
-			if backfiller.calls != tt.wantCalls {
-				t.Fatalf("backfill calls = %d, want %d", backfiller.calls, tt.wantCalls)
-			}
-			if tt.wantCalls == 1 {
-				want := []store.SessionProjectAttribution{{ProjectID: "first", Repository: "owner/first"}, {ProjectID: "last", Repository: "owner/last"}}
-				if !reflect.DeepEqual(backfiller.attributions, want) {
-					t.Fatalf("attributions = %+v, want %+v", backfiller.attributions, want)
-				}
-			}
-		})
-	}
-}
-
 func TestStartupInfrastructureFailureRemainsFatal(t *testing.T) {
 	for _, invalidFirst := range []bool{false, true} {
 		t.Run(strconv.FormatBool(invalidFirst), func(t *testing.T) {
@@ -269,13 +220,6 @@ func TestStartupInfrastructureFailureRemainsFatal(t *testing.T) {
 			projects := []globalconfig.Project{unavailable, {ID: "invalid", Workflow: invalidPath}}
 			if invalidFirst {
 				projects[0], projects[1] = projects[1], projects[0]
-			}
-			backfiller := &fakeSessionProjectBackfiller{}
-			if err := backfillRuntimeSessionProjects(t.Context(), projects, backfiller, project.LoadWorkflow); err == nil || errors.Is(err, project.ErrProjectDefinition) {
-				t.Fatalf("backfill error = %v", err)
-			}
-			if backfiller.calls != 0 {
-				t.Fatal("incomplete attribution was written")
 			}
 			manager, err := projectfixture.NewManager(project.ManagerConfig{Projects: projects}, project.ManagerDependencies{ProjectFactory: withRunnerFactory(t.Context(), project.Dependencies{}, nil, nil, serviceapi.Connection{}, nil)})
 			if err != nil {

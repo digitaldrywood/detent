@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,18 +12,14 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/activehours"
-	"github.com/digitaldrywood/detent/internal/buildinfo"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/instancelock"
-	"github.com/digitaldrywood/detent/internal/logging"
 	"github.com/digitaldrywood/detent/internal/project"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/store"
@@ -225,67 +220,6 @@ func startRunningWithDependencies(ctx context.Context, cfg BootConfig, deps star
 	return startRemoteRunner(ctx, cfg, newHubScheduling)
 }
 
-type sessionProjectBackfiller interface {
-	BackfillSessionProjectIDs(context.Context, []store.SessionProjectAttribution) (int64, error)
-}
-
-func backfillRuntimeSessionProjects(
-	ctx context.Context,
-	projects []globalconfig.Project,
-	backfiller sessionProjectBackfiller,
-	loadWorkflow func(globalconfig.Project) (workflowconfig.Workflow, error),
-) error {
-	attributions := make(map[string]store.SessionProjectAttribution, len(projects))
-	ambiguous := make(map[string]struct{})
-	invalidDefinition := false
-	for _, configuredProject := range projects {
-		workflow, err := loadWorkflow(configuredProject)
-		if err != nil {
-			if !errors.Is(err, project.ErrProjectDefinition) {
-				return fmt.Errorf("load project workflow %s for session attribution: %w", configuredProject.ID, err)
-			}
-			// The project manager reports invalid workflows as unavailable. Defer
-			// this optional migration: without every repository mapping we cannot
-			// exclude ambiguous attribution of historical sessions. Continue loading
-			// to ensure a later infrastructure failure still aborts startup.
-			invalidDefinition = true
-			continue
-		}
-		repository := strings.TrimSpace(workflow.Config.Tracker.Repository)
-		projectID := strings.TrimSpace(configuredProject.ID)
-		if repository == "" || projectID == "" {
-			continue
-		}
-		key := strings.ToLower(repository)
-		if existing, ok := attributions[key]; ok && existing.ProjectID != projectID {
-			delete(attributions, key)
-			ambiguous[key] = struct{}{}
-			continue
-		}
-		if _, ok := ambiguous[key]; !ok {
-			attributions[key] = store.SessionProjectAttribution{ProjectID: projectID, Repository: repository}
-		}
-	}
-
-	if invalidDefinition {
-		return nil
-	}
-
-	keys := make([]string, 0, len(attributions))
-	for key := range attributions {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	ordered := make([]store.SessionProjectAttribution, 0, len(keys))
-	for _, key := range keys {
-		ordered = append(ordered, attributions[key])
-	}
-	if _, err := backfiller.BackfillSessionProjectIDs(ctx, ordered); err != nil {
-		return fmt.Errorf("backfill session project attribution: %w", err)
-	}
-	return nil
-}
-
 func globalProjectCandidates(projects []globalconfig.Project) []scheduler.ProjectCandidate {
 	return globalProjectCandidatesWithDefault(projects, nil)
 }
@@ -411,271 +345,9 @@ func serve(ctx context.Context, server *web.Server, listener net.Listener) error
 	}
 }
 
-type startupServeResult struct {
-	name string
-	err  error
-}
-
-type startupReadiness struct {
-	AwaitServe  func(context.Context) error
-	MarkHealthy func(context.Context) error
-}
-
-func runStartupAndServe(
-	ctx context.Context,
-	lifecycle *web.StartupLifecycle,
-	startup func(context.Context) error,
-	readiness startupReadiness,
-	serveApp func(context.Context) error,
-) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	runCtx, cancel := context.WithCancel(ctx)
-	var workers sync.WaitGroup
-	defer func() {
-		cancel()
-		workers.Wait()
-	}()
-
-	// Every worker can publish even when an error exit has stopped consuming.
-	// Join before caller-owned stores, workspaces, and listeners are cleaned up.
-	results := make(chan startupServeResult, 3)
-	workers.Go(func() {
-		results <- startupServeResult{name: "startup", err: startup(runCtx)}
-	})
-	workers.Go(func() {
-		results <- startupServeResult{name: "serve", err: serveApp(runCtx)}
-	})
-	serveReady := readiness.AwaitServe == nil
-	if readiness.AwaitServe != nil {
-		workers.Go(func() {
-			results <- startupServeResult{name: "readiness", err: readiness.AwaitServe(runCtx)}
-		})
-	}
-
-	startupDone := false
-	healthyMarked := false
-	for {
-		var result startupServeResult
-		if startupDone && serveReady && !healthyMarked {
-			select {
-			case result = <-results:
-			default:
-				if readiness.MarkHealthy != nil {
-					if err := readiness.MarkHealthy(runCtx); err != nil {
-						completeStartupLifecycle(lifecycle, err)
-						cancel()
-						return fmt.Errorf("verify healthy restarted build: %w", err)
-					}
-				}
-				completeStartupLifecycle(lifecycle, nil)
-				slog.Info("runner startup ready")
-				healthyMarked = true
-				result = <-results
-			}
-		} else {
-			result = <-results
-		}
-		switch result.name {
-		case "startup":
-			if result.err != nil {
-				completeStartupLifecycle(lifecycle, result.err)
-				cancel()
-				serveResult := awaitStartupServeResult(results, "serve")
-				if primaryShutdownError(serveResult.err) {
-					logSecondaryShutdownError("startup", serveResult.err, result.err)
-					return serveResult.err
-				}
-				if unexpected := unexpectedBootServeError(serveResult.err); unexpected != nil {
-					return errors.Join(result.err, unexpected)
-				}
-				return result.err
-			}
-			startupDone = true
-		case "readiness":
-			if result.err != nil {
-				if errors.Is(result.err, context.Canceled) && runCtx.Err() != nil {
-					continue
-				}
-				completeStartupLifecycle(lifecycle, result.err)
-				cancel()
-				return fmt.Errorf("verify restarted listener: %w", result.err)
-			}
-			serveReady = true
-		case "serve":
-			cancel()
-			if !startupDone {
-				startupResult := awaitStartupServeResult(results, "startup")
-				completeStartupLifecycle(lifecycle, startupResult.err)
-				if primaryShutdownError(result.err) {
-					logSecondaryShutdownError("startup", result.err, startupResult.err)
-					return result.err
-				}
-				if startupResult.err != nil {
-					if unexpected := unexpectedBootServeError(result.err); unexpected != nil {
-						return errors.Join(unexpected, startupResult.err)
-					}
-					return startupResult.err
-				}
-			} else if !healthyMarked {
-				completeStartupLifecycle(lifecycle, errors.New("serving stopped before startup readiness"))
-			}
-			return result.err
-		}
-	}
-}
-
-func awaitStartupServeResult(results <-chan startupServeResult, name string) startupServeResult {
-	for result := range results {
-		if result.name == name {
-			return result
-		}
-	}
-	return startupServeResult{name: name, err: context.Canceled}
-}
-
-func awaitStartupServer(ctx context.Context, baseURL string, expected buildinfo.Info) error {
-	endpoint := strings.TrimRight(baseURL, "/") + "/health"
-	client := http.Client{Timeout: time.Second}
-	for {
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-		if err != nil {
-			return err
-		}
-		response, err := client.Do(request)
-		if err == nil {
-			var identity struct {
-				Version string `json:"version"`
-				Commit  string `json:"commit"`
-			}
-			decodeErr := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&identity)
-			closeErr := response.Body.Close()
-			if decodeErr != nil {
-				return fmt.Errorf("decode startup listener identity: %w", decodeErr)
-			}
-			if closeErr != nil {
-				return fmt.Errorf("close startup listener response: %w", closeErr)
-			}
-			if strings.TrimSpace(identity.Version) != strings.TrimSpace(expected.Version) ||
-				!strings.EqualFold(strings.TrimSpace(identity.Commit), strings.TrimSpace(expected.Commit)) {
-				return fmt.Errorf("startup listener build %s/%s does not match restarted build %s/%s", identity.Version, identity.Commit, expected.Version, expected.Commit)
-			}
-			return nil
-		}
-		timer := time.NewTimer(25 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
-}
-
-func startupServerURL(addr net.Addr) string {
-	host, port, err := net.SplitHostPort(addr.String())
-	if err != nil {
-		return ""
-	}
-	ip := net.ParseIP(strings.SplitN(host, "%", 2)[0])
-	if ip != nil && ip.IsUnspecified() {
-		if ip.To4() != nil {
-			host = "127.0.0.1"
-		} else {
-			host = "::1"
-		}
-	}
-	return "http://" + net.JoinHostPort(host, port)
-}
-
-func completeStartupLifecycle(lifecycle *web.StartupLifecycle, err error) {
-	if lifecycle == nil {
-		return
-	}
-	if err != nil {
-		lifecycle.MarkFailed()
-		return
-	}
-	lifecycle.MarkReady()
-}
-
-func primaryShutdownError(err error) bool {
-	return errors.Is(err, ErrShutdownForced) || errors.Is(err, ErrShutdownTimeout)
-}
-
-func logSecondaryShutdownError(component string, primary error, secondary error) {
-	if secondary == nil || errors.Is(secondary, context.Canceled) {
-		return
-	}
-	slog.Default().Warn("shutdown cleanup error ignored in favor of primary result", "component", component, "primary", primary, "error", secondary)
-}
-
-func unexpectedBootServeError(err error) error {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, http.ErrServerClosed) {
-		return nil
-	}
-	return err
-}
-
-func redirectDefaultLogger(path string, level string) (func(), error) {
-	return redirectDefaultLoggerWithRotation(path, level, defaultRuntimeLogRotation())
-}
-
-func redirectDefaultLoggerWithRotation(path string, level string, rotation logRotation, levels ...*slog.LevelVar) (func(), error) {
-	if strings.TrimSpace(path) == "" {
-		return nil, errors.New("log path is required")
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, fmt.Errorf("create log directory: %w", err)
-	}
-
-	file, err := newRotatingLogWriter(path, rotation)
-	if err != nil {
-		return nil, fmt.Errorf("open log file: %w", err)
-	}
-
-	previous := slog.Default()
-	parsedLevel := parseSlogLevel(level)
-	logLevel := resolveRuntimeLogLevel(parsedLevel, levels)
-	slog.SetDefault(slog.New(logging.NewHandler(file, logLevel, false, logging.SourceFromEnv(os.Getenv))))
-
-	return func() {
-		slog.SetDefault(previous)
-		if err := file.Close(); err != nil {
-			previous.Warn("close log file failed", "path", path, "error", err)
-		}
-	}, nil
-}
-
-func resolveRuntimeLogLevel(initial slog.Level, levels []*slog.LevelVar) *slog.LevelVar {
-	if len(levels) > 0 && levels[0] != nil {
-		levels[0].Set(initial)
-		return levels[0]
-	}
-	level := &slog.LevelVar{}
-	level.Set(initial)
-	return level
-}
-
 type logRotation struct {
 	MaxSizeBytes int64
 	MaxBackups   int
-}
-
-type rotatingLogWriter struct {
-	mu   sync.Mutex
-	path string
-	cfg  logRotation
-	file *os.File
-	size int64
-}
-
-func defaultRuntimeLogRotation() logRotation {
-	return logRotation{
-		MaxSizeBytes: int64(defaultRuntimeLogMaxSizeBytes),
-		MaxBackups:   defaultRuntimeLogMaxBackups,
-	}
 }
 
 func runtimeLogRotation(settings RuntimeSettings) logRotation {
@@ -683,119 +355,6 @@ func runtimeLogRotation(settings RuntimeSettings) logRotation {
 		MaxSizeBytes: int64(settings.LogMaxSizeBytes.Value),
 		MaxBackups:   settings.LogMaxBackups.Value,
 	}
-}
-
-func newRotatingLogWriter(path string, cfg logRotation) (*rotatingLogWriter, error) {
-	if cfg.MaxSizeBytes < 0 {
-		cfg.MaxSizeBytes = 0
-	}
-	if cfg.MaxBackups < 0 {
-		cfg.MaxBackups = 0
-	}
-	file, size, err := openRotatingLogFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return &rotatingLogWriter{
-		path: path,
-		cfg:  cfg,
-		file: file,
-		size: size,
-	}, nil
-}
-
-func openRotatingLogFile(path string) (*os.File, int64, error) {
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return nil, 0, err
-	}
-	info, err := file.Stat()
-	if err != nil {
-		if closeErr := file.Close(); closeErr != nil {
-			return nil, 0, errors.Join(err, closeErr)
-		}
-		return nil, 0, err
-	}
-	return file, info.Size(), nil
-}
-
-func (w *rotatingLogWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	if w.file == nil {
-		return 0, os.ErrClosed
-	}
-	if w.cfg.MaxSizeBytes > 0 && w.size > 0 && w.size+int64(len(p)) > w.cfg.MaxSizeBytes {
-		if err := w.rotateLocked(); err != nil {
-			return 0, err
-		}
-	}
-	n, err := w.file.Write(p)
-	w.size += int64(n)
-	return n, err
-}
-
-func (w *rotatingLogWriter) Close() error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	if w.file == nil {
-		return nil
-	}
-	err := w.file.Close()
-	w.file = nil
-	return err
-}
-
-func (w *rotatingLogWriter) rotateLocked() error {
-	if w.file != nil {
-		if err := w.file.Close(); err != nil {
-			return err
-		}
-		w.file = nil
-	}
-	if err := rotateLogFiles(w.path, w.cfg.MaxBackups); err != nil {
-		return err
-	}
-	file, size, err := openRotatingLogFile(w.path)
-	if err != nil {
-		return err
-	}
-	w.file = file
-	w.size = size
-	return nil
-}
-
-func rotateLogFiles(path string, maxBackups int) error {
-	if maxBackups <= 0 {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		return nil
-	}
-
-	if err := rotateLogBackups(path, maxBackups); err != nil {
-		return err
-	}
-	if err := os.Rename(path, rotatedLogPath(path, 1)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
-}
-
-func rotateLogBackups(path string, maxBackups int) error {
-	if err := os.Remove(rotatedLogPath(path, maxBackups)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	for index := maxBackups - 1; index >= 1; index-- {
-		from := rotatedLogPath(path, index)
-		to := rotatedLogPath(path, index+1)
-		if err := os.Rename(from, to); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	return nil
 }
 
 func rotatedLogPath(path string, index int) string {
@@ -835,23 +394,6 @@ func globalConfigFromWorkflow(globalPath string, workflowPath string) (globalcon
 		},
 	}
 	return cfg, nil
-}
-
-func buildGlobalScheduler(settings globalconfig.Settings) (scheduler.GlobalScheduler, error) {
-	schedulerConfig, err := globalSchedulerConfig(settings)
-	if err != nil {
-		return nil, err
-	}
-
-	sched, err := scheduler.NewFromConfig(schedulerConfig)
-	if err != nil {
-		return nil, fmt.Errorf("create global scheduler: %w", err)
-	}
-	global, ok := sched.(scheduler.GlobalScheduler)
-	if !ok {
-		return nil, fmt.Errorf("create global scheduler: %w", scheduler.ErrUnsupportedBackend)
-	}
-	return global, nil
 }
 
 func buildGlobalDispatchPools(cfg globalconfig.Config) (*scheduler.PoolRegistry, error) {
@@ -1007,25 +549,6 @@ func runtimeStorePath(cfg BootConfig) string {
 		path = filepath.Join(mustGetwd(), ".detent", "detent.db")
 	}
 	return path
-}
-
-func runtimeBoardSnapshotPath(cfg BootConfig) string {
-	databasePath := runtimeStorePath(cfg)
-	if runtimeStoreIsMemory(databasePath) {
-		root := filepath.Dir(strings.TrimSpace(cfg.Global.Path))
-		if root == "." || root == "" {
-			root = filepath.Join(mustGetwd(), ".detent")
-		}
-		return filepath.Join(root, "detent-board-snapshot.json")
-	}
-	if uri, ok := runtimeStoreURI(databasePath); ok {
-		if uriPath, pathOK := runtimeStoreURIPath(uri); pathOK {
-			databasePath = uriPath
-		}
-	}
-	extension := filepath.Ext(databasePath)
-	base := strings.TrimSuffix(databasePath, extension)
-	return base + "-board-snapshot.json"
 }
 
 func runtimeUpdateStatePath(cfg BootConfig) string {

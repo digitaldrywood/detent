@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/activehours"
-	"github.com/digitaldrywood/detent/internal/buildinfo"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/gotestreceipt"
@@ -34,7 +33,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
-	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/testutil/projectfixture"
 	"github.com/digitaldrywood/detent/internal/toolcache"
@@ -586,44 +584,6 @@ func TestMain(m *testing.M) {
 	os.Exit(exitCode)
 }
 
-func TestAwaitStartupServerRequiresExpectedBuild(t *testing.T) {
-	t.Parallel()
-
-	expected := buildinfo.Info{
-		Version: "v1.2.3",
-		Commit:  "0123456789abcdef0123456789abcdef01234567",
-	}
-	tests := []struct {
-		name    string
-		body    string
-		wantErr string
-	}{
-		{name: "matching restarted listener", body: `{"status":"not_ready","version":"v1.2.3","commit":"0123456789abcdef0123456789abcdef01234567"}`},
-		{name: "wrong commit listener", body: `{"status":"ok","version":"v1.2.3","commit":"89abcdef0123456789abcdef0123456789abcdef"}`, wantErr: "does not match restarted build"},
-		{name: "unrelated listener", body: `not found`, wantErr: "decode startup listener identity"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = io.WriteString(w, tt.body)
-			}))
-			t.Cleanup(server.Close)
-
-			err := awaitStartupServer(t.Context(), server.URL, expected)
-			if tt.wantErr == "" {
-				if err != nil {
-					t.Fatalf("awaitStartupServer() error = %v", err)
-				}
-				return
-			}
-			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("awaitStartupServer() error = %v, want containing %q", err, tt.wantErr)
-			}
-		})
-	}
-}
-
 func TestDashboardServiceAddressUsesBoundListener(t *testing.T) {
 	t.Parallel()
 
@@ -648,64 +608,6 @@ func TestDashboardServiceAddressUsesBoundListener(t *testing.T) {
 				t.Fatalf("dashboardServiceAddress() = %q, want %q", got, tt.want)
 			}
 		})
-	}
-}
-
-func TestBackfillRuntimeSessionProjects(t *testing.T) {
-	t.Parallel()
-
-	projects := []globalconfig.Project{{ID: "detent"}, {ID: "gopher-ai"}, {ID: "duplicate"}}
-	backfiller := &fakeSessionProjectBackfiller{}
-	err := backfillRuntimeSessionProjects(context.Background(), projects, backfiller, func(project globalconfig.Project) (workflowconfig.Workflow, error) {
-		cfg := workflowconfig.Default()
-		switch project.ID {
-		case "detent":
-			cfg.Tracker.Repository = "digitaldrywood/detent"
-		case "gopher-ai", "duplicate":
-			cfg.Tracker.Repository = "gopherguides/gopher-ai"
-		}
-		return workflowconfig.Workflow{Config: cfg}, nil
-	})
-	if err != nil {
-		t.Fatalf("backfillRuntimeSessionProjects() error = %v", err)
-	}
-	want := []store.SessionProjectAttribution{{ProjectID: "detent", Repository: "digitaldrywood/detent"}}
-	if len(backfiller.attributions) != len(want) || backfiller.attributions[0] != want[0] {
-		t.Fatalf("attributions = %#v, want %#v", backfiller.attributions, want)
-	}
-}
-
-func TestBuildGlobalSchedulerFromSettings(t *testing.T) {
-	t.Parallel()
-
-	global, err := buildGlobalScheduler(globalconfig.Settings{
-		MaxConcurrentAgents: 2,
-		Scheduling:          globalconfig.SchedulingRoundRobin,
-		FairShare:           map[string]any{"half_life": "30m"},
-	})
-	if err != nil {
-		t.Fatalf("buildGlobalScheduler() error = %v", err)
-	}
-	if global.Mode() != scheduler.ModeStrictPriority {
-		t.Fatalf("Mode() = %q, want %q", global.Mode(), scheduler.ModeStrictPriority)
-	}
-
-	first, err := global.RequestSlot(context.Background(), scheduler.SlotRequest{State: "Todo"})
-	if err != nil {
-		t.Fatalf("RequestSlot() first error = %v", err)
-	}
-	second, err := global.RequestSlot(context.Background(), scheduler.SlotRequest{State: "Todo"})
-	if err != nil {
-		t.Fatalf("RequestSlot() second error = %v", err)
-	}
-	if _, err := global.RequestSlot(context.Background(), scheduler.SlotRequest{State: "Todo"}); !errors.Is(err, scheduler.ErrNoSlots) {
-		t.Fatalf("RequestSlot() third error = %v, want ErrNoSlots", err)
-	}
-	if err := global.ReleaseSlot(first); err != nil {
-		t.Fatalf("ReleaseSlot() first error = %v", err)
-	}
-	if err := global.ReleaseSlot(second); err != nil {
-		t.Fatalf("ReleaseSlot() second error = %v", err)
 	}
 }
 
@@ -868,100 +770,6 @@ func TestGlobalProjectCandidatesApplyHostActiveHours(t *testing.T) {
 	}
 }
 
-func TestRedirectDefaultLoggerWritesToFile(t *testing.T) {
-	previous := slog.Default()
-	t.Cleanup(func() {
-		slog.SetDefault(previous)
-	})
-
-	path := filepath.Join(t.TempDir(), "runtime", "detent.log")
-	restore, err := redirectDefaultLogger(path, "info")
-	if err != nil {
-		t.Fatalf("redirectDefaultLogger() error = %v", err)
-	}
-
-	slog.Info("dashboard log message", "mode", "tui")
-	slog.Warn("runner failure", "err", fmt.Errorf("run: %w", os.ErrPermission))
-	restore()
-
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("ReadFile() error = %v", err)
-	}
-	logs := string(raw)
-	for _, want := range []string{`"msg":"dashboard log message"`, `"mode":"tui"`, `"source":`, `"error":"run: permission denied"`, `"error_class":"*errors.errorString"`} {
-		if !strings.Contains(logs, want) {
-			t.Fatalf("log file missing %q:\n%s", want, logs)
-		}
-	}
-	if slog.Default() != previous {
-		t.Fatal("default logger was not restored")
-	}
-}
-
-func TestRedirectDefaultLoggerRotatesAndRetainsConfiguredBackups(t *testing.T) {
-	previous := slog.Default()
-	t.Cleanup(func() {
-		slog.SetDefault(previous)
-	})
-
-	path := filepath.Join(t.TempDir(), "runtime", "detent.log")
-	restore, err := redirectDefaultLoggerWithRotation(path, "info", logRotation{
-		MaxSizeBytes: 1,
-		MaxBackups:   2,
-	})
-	if err != nil {
-		t.Fatalf("redirectDefaultLoggerWithRotation() error = %v", err)
-	}
-
-	for index := 1; index <= 4; index++ {
-		slog.Info("rotate message", "index", index)
-	}
-	restore()
-
-	assertLogFileContains(t, path, `"index":4`)
-	assertLogFileContains(t, rotatedLogPath(path, 1), `"index":3`)
-	assertLogFileContains(t, rotatedLogPath(path, 2), `"index":2`)
-	if _, err := os.Stat(rotatedLogPath(path, 3)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("rotated log %s exists or stat failed: %v", rotatedLogPath(path, 3), err)
-	}
-}
-
-func assertLogFileContains(t *testing.T, path string, want string) {
-	t.Helper()
-
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("ReadFile(%s) error = %v", path, err)
-	}
-	if !strings.Contains(string(raw), want) {
-		t.Fatalf("log file %s missing %q:\n%s", path, want, string(raw))
-	}
-}
-
-func TestStartupServerURL(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name string
-		addr *net.TCPAddr
-		want string
-	}{
-		{name: "specific host", addr: &net.TCPAddr{IP: net.ParseIP("100.109.187.102"), Port: 4000}, want: "http://100.109.187.102:4000"},
-		{name: "IPv4 wildcard", addr: &net.TCPAddr{IP: net.IPv4zero, Port: 4000}, want: "http://127.0.0.1:4000"},
-		{name: "IPv6 wildcard", addr: &net.TCPAddr{IP: net.IPv6zero, Port: 4000}, want: "http://[::1]:4000"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			if got := startupServerURL(tt.addr); got != tt.want {
-				t.Fatalf("startupServerURL() = %q, want %q", got, tt.want)
-			}
-		})
-	}
-}
-
 func TestRuntimeStoreLocation(t *testing.T) {
 	t.Parallel()
 
@@ -990,33 +798,6 @@ func TestRuntimeStoreLocation(t *testing.T) {
 			}
 			if got := runtimeStoreLockPath(tt.path); got != tt.lockPath {
 				t.Fatalf("runtimeStoreLockPath(%q) = %q, want %q", tt.path, got, tt.lockPath)
-			}
-		})
-	}
-}
-
-func TestRuntimeBoardSnapshotPath(t *testing.T) {
-	t.Parallel()
-
-	home := t.TempDir()
-	tests := []struct {
-		name     string
-		database string
-		want     string
-	}{
-		{name: "memory database", database: ":memory:", want: filepath.Join(home, "detent-board-snapshot.json")},
-		{name: "file database", database: filepath.Join(home, "runtime.db"), want: filepath.Join(home, "runtime-board-snapshot.json")},
-		{name: "file URI", database: "file:" + filepath.ToSlash(filepath.Join(home, "runtime.db")) + "?mode=rwc", want: filepath.Join(home, "runtime-board-snapshot.json")},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			cfg := BootConfig{
-				Global:        globalconfig.Config{Path: filepath.Join(home, "global.yaml")},
-				RuntimeDBPath: tt.database,
-			}
-			if got := runtimeBoardSnapshotPath(cfg); got != tt.want {
-				t.Fatalf("runtimeBoardSnapshotPath() = %q, want %q", got, tt.want)
 			}
 		})
 	}
@@ -1542,16 +1323,4 @@ func mustSetProject(t *testing.T, registry *projectpkg.Registry, project *projec
 	if err := registry.Set(project); err != nil {
 		t.Fatalf("Registry.Set() error = %v", err)
 	}
-}
-
-type fakeSessionProjectBackfiller struct {
-	calls        int
-	err          error
-	attributions []store.SessionProjectAttribution
-}
-
-func (f *fakeSessionProjectBackfiller) BackfillSessionProjectIDs(_ context.Context, attributions []store.SessionProjectAttribution) (int64, error) {
-	f.calls++
-	f.attributions = append([]store.SessionProjectAttribution(nil), attributions...)
-	return int64(len(attributions)), f.err
 }
