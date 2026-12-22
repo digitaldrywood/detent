@@ -17,7 +17,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pressly/goose/v3"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/pgtransport"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/testenv/pgtest"
 )
@@ -167,24 +169,31 @@ func PostgresConfig(t *testing.T, admin *sql.DB, options ...Option) postgres.Con
 	return postgres.Config{Connection: template.Connection(t, admin, name, password), Pool: postgres.PoolConfig{MaxConnections: selected.maxConnections, ServingConnections: selected.maxConnections - 1, BackgroundConnections: 1}, LeaseClock: selected.clock}
 }
 
-const (
-	hubtestRuntimeRole     = "detent_hubtest_runtime_v2"
-	hubtestRuntimePassword = "detent_hubtest_runtime_password"
-)
-
-var hubtestRuntimeRoleOnce sync.Once
-
 func loginRole(t *testing.T, admin *sql.DB) (string, string) {
 	t.Helper()
-	var ensureErr error
-	hubtestRuntimeRoleOnce.Do(func() {
-		_, err := admin.ExecContext(t.Context(), `DO $$ BEGIN CREATE ROLE `+hubtestRuntimeRole+` LOGIN PASSWORD '`+hubtestRuntimePassword+`' IN ROLE `+postgres.RuntimeRoleName+`; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$`)
-		ensureErr = err
-	})
-	if ensureErr != nil {
-		t.Fatal(ensureErr)
+	name, password := hubapi.NewID("example"), hubapi.NewID("password")
+	quoted := pgx.Identifier{name}.Sanitize()
+	if _, err := admin.ExecContext(t.Context(), "CREATE ROLE "+quoted+" LOGIN PASSWORD "+pgtransport.QuoteLiteral(password)); err != nil {
+		t.Fatal(err)
 	}
-	return hubtestRuntimeRole, hubtestRuntimePassword
+	t.Cleanup(func() {
+		ctx := context.WithoutCancel(t.Context())
+		if deadline, ok := t.Deadline(); ok {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, deadline)
+			defer cancel()
+		}
+		if _, err := admin.ExecContext(ctx, "DROP OWNED BY "+quoted); err != nil {
+			t.Error(err)
+		}
+		if _, err := admin.ExecContext(ctx, "DROP ROLE "+quoted); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := admin.ExecContext(t.Context(), "GRANT "+postgres.RuntimeRoleName+" TO "+quoted); err != nil {
+		t.Fatal(err)
+	}
+	return name, password
 }
 
 var connectionBudgets sync.Mutex

@@ -31,26 +31,9 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-const fixtureRuntimeRole = "detent_fixture_runtime_v2"
-const fixtureRuntimePassword = "detent_fixture_runtime_password"
-
-var fixtureRuntimeRoleOnce sync.Once
-
-func ensureFixtureRuntimeRole(ctx context.Context, db *sql.DB) error {
-	var ensureErr error
-	fixtureRuntimeRoleOnce.Do(func() {
-		_, err := db.ExecContext(ctx, `DO $$ BEGIN CREATE ROLE `+fixtureRuntimeRole+` LOGIN PASSWORD '`+fixtureRuntimePassword+`' IN ROLE detent_runtime_v2; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$`)
-		ensureErr = err
-	})
-	return ensureErr
-}
-
 var nativeChangeTemplate = pgtest.NewSharedPooledTemplate(postgres.TemplateKey(), func(ctx context.Context, db *sql.DB) error {
 	db.SetMaxOpenConns(1)
 	if _, err := db.ExecContext(ctx, postgres.RolesSQL()); err != nil {
-		return err
-	}
-	if err := ensureFixtureRuntimeRole(ctx, db); err != nil {
 		return err
 	}
 	if _, err := db.ExecContext(ctx, "SET ROLE detent_migration_v2"); err != nil {
@@ -209,12 +192,20 @@ func NativeChangeCostSourceTotals(t *testing.T, cfg hubserver.Config, attemptID 
 
 func fixtureRuntimeConnection(t *testing.T, template *pgtest.Template, admin *sql.DB) pgtransport.Connection {
 	t.Helper()
-	if err := ensureFixtureRuntimeRole(t.Context(), admin); err != nil {
+	connection := template.Connection(t, admin, "", "")
+	connection.User = "example_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	connection.Password = uuid.NewString()
+	name := pgx.Identifier{connection.User}.Sanitize()
+	if _, err := admin.ExecContext(t.Context(), "CREATE ROLE "+name+" LOGIN PASSWORD "+pgtransport.QuoteLiteral(connection.Password)+" IN ROLE detent_runtime_v2"); err != nil {
 		t.Fatal(err)
 	}
-	connection := template.Connection(t, admin, "", "")
-	connection.User = fixtureRuntimeRole
-	connection.Password = fixtureRuntimePassword
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 10*time.Second)
+		defer cancel()
+		if _, err := admin.ExecContext(ctx, "DROP OWNED BY "+name+"; DROP ROLE "+name); err != nil {
+			t.Error(err)
+		}
+	})
 	return connection
 }
 

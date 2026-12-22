@@ -28,6 +28,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/pgtransport"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -129,11 +130,19 @@ func dispatchPostgresConfig(t *testing.T, cfg hubserver.Config, admin *sql.DB, o
 		provider, user, membership, principal, slug, hubID = "provider_"+organization, "user_"+organization, "membership_"+organization, "admin_"+organization, organization, "hub_"+strings.TrimPrefix(organization, "org_")
 		email = "owner+" + organization + "@example.test"
 	}
-	if err := ensureFixtureRuntimeRole(t.Context(), admin); err != nil {
+	connection.User = "example_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	connection.Password = uuid.NewString()
+	role := pgx.Identifier{connection.User}.Sanitize()
+	if _, err := admin.ExecContext(t.Context(), "CREATE ROLE "+role+" LOGIN PASSWORD "+pgtransport.QuoteLiteral(connection.Password)+" IN ROLE detent_runtime_v2"); err != nil {
 		t.Fatal(err)
 	}
-	connection.User = fixtureRuntimeRole
-	connection.Password = fixtureRuntimePassword
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 10*time.Second)
+		defer cancel()
+		if _, err := admin.ExecContext(ctx, "DROP OWNED BY "+role+"; DROP ROLE "+role); err != nil {
+			t.Error(err)
+		}
+	})
 	cfg.DatabaseBackend = hubserver.DatabasePostgres
 	cfg.Postgres = &postgres.Config{Connection: connection, Pool: postgres.PoolConfig{MaxConnections: 3, ServingConnections: 1, BackgroundConnections: 1}, LeaseClock: cfg.Clock}
 	cfg.Hosted = &hostedplans.HostedConfig{OrganizationID: organization, WorkOSOrganizationID: provider, PublicURL: "https://hub.example.test", Provider: dispatchHostedProvider{member: auth.Membership{ID: membership, UserID: user, OrganizationID: provider, Status: "active"}}, Plans: ScenarioPlans()}
