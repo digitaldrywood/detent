@@ -124,6 +124,10 @@ func openPostgresHubTestService(t *testing.T, repository *postgres.Repository, c
 	service.workerCancel()
 	<-service.workerDone
 	<-service.secretRewrapDone
+	if err := service.database.postgres.Close(); err != nil {
+		t.Fatal(err)
+	}
+	service.database.postgres = repository
 	service.requestMetrics.Repository = repository
 	service.config.AccessRepository = repository
 	service.config.TenantRepository = repository
