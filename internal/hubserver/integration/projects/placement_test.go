@@ -478,6 +478,7 @@ func TestPlacementConcurrentClaims(t *testing.T) {
 		{"desired members do not cap job slots", "blended", 4, 0, 0, 6, false, "owned"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f := placementNativeFixture(t, hubfixture.Config{})
 			hubfixture.ApprovePolicy(t, f.Hub, f.Base+"/policy", hubfixture.Policy())
 			placement := policy.Placement{Mode: test.mode, OverflowSlots: test.overflow, MaxSpriteSlots: test.limit}
@@ -630,6 +631,7 @@ func TestPlacementIgnoresExhaustedSubscriptionQuota(t *testing.T) {
 	t.Parallel()
 	for _, claimant := range []string{"local", "sprite"} {
 		t.Run(claimant, func(t *testing.T) {
+			t.Parallel()
 			f := placementNativeFixture(t, hubfixture.Config{})
 			hubfixture.ApprovePolicy(t, f.Hub, f.Base+"/policy", hubfixture.Policy())
 			sprite := placementFixtureRunner(t, f, "sprite-runner", "sprite", true, 2, "gpt-6.1-sol", "test-model")

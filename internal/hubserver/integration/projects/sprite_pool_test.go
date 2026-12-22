@@ -60,6 +60,7 @@ func TestSpritePoolPlacement(t *testing.T) {
 		{"blended subtracts local slots", "blended", 3, 0, 2, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f, scope, provider, ops := newSpritePoolFixture(t, "")
 			local := placementFixtureRunner(t, f, "local-runner", "local", false, 1, "gpt-6.1-sol", "test-model")
 			if !test.localFree {
@@ -503,6 +504,7 @@ func TestSpritePoolLifecycle(t *testing.T) {
 		{"legacy hex names survive reconciliation", "", 2, 2, false, nil, false, "", []string{"detent-0123456789abcdef0123456789abcdef", "detent-fedcba9876543210fedcba9876543210"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f, scope, provider, ops := newSpritePoolFixture(t, test.failure)
 			if test.tier != "" {
 				spriteFixtureExec(t, f, `UPDATE organization_sprite_pools SET isolation_tier=$1 WHERE organization_id=$2`, test.tier, scope.Organization)
@@ -677,6 +679,7 @@ func TestSpritePoolNameCollisions(t *testing.T) {
 		{"provider collisions are bounded", 10, http.StatusBadRequest, false, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f, scope, provider, ops := newSpritePoolFixture(t, "")
 			provider.nameConflicts, provider.conflictStatus = test.conflicts, test.status
 			if test.retired {
@@ -769,6 +772,7 @@ func TestSpritePoolCapacity(t *testing.T) {
 		{name: "waking a paused member avoids creating a replacement", runners: 1, reports: true, paused: true, wake: true, wantPending: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f, scope, _, ops := newSpritePoolFixture(t, "")
 			for i := range test.runners {
 				r := hubfixture.PrepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
@@ -820,6 +824,7 @@ func TestSpritePoolFreshAuthority(t *testing.T) {
 		{"project boundary", "project", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f, scope, provider, ops := newSpritePoolFixture(t, "")
 			switch test.change {
 			case "secret":
@@ -910,6 +915,7 @@ func TestSpritePoolDeletionBoundaries(t *testing.T) {
 		{"direct DeletePoolSprite is forbidden", "retiring", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f, scope, provider, ops := newSpritePoolFixture(t, "")
 			if test.managed {
 				setSpriteAllocationFixture(t, f, 2, 0)
@@ -970,6 +976,7 @@ func TestSpritePoolDeletionBoundaries(t *testing.T) {
 func TestSpriteNoAutomaticDeletion(t *testing.T) {
 	t.Parallel()
 	t.Run("2 to 0 count reduction preserves named Sprites enrollments and runner state", func(t *testing.T) {
+		t.Parallel()
 		f, scope, provider, ops := newSpritePoolFixture(t, "")
 		setSpriteAllocationFixture(t, f, 2, 0)
 		if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
@@ -1016,6 +1023,7 @@ func TestSpriteNoAutomaticDeletion(t *testing.T) {
 	})
 
 	t.Run("reconcile never finalizes previously queued deleting rows or deletes on 404", func(t *testing.T) {
+		t.Parallel()
 		f, scope, provider, ops := newSpritePoolFixture(t, "")
 		setSpriteAllocationFixture(t, f, 1, 0)
 		if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
@@ -1053,6 +1061,7 @@ func TestSpriteNoAutomaticDeletion(t *testing.T) {
 	})
 
 	t.Run("auth boundary denies nonhuman and implicit deletion calls", func(t *testing.T) {
+		t.Parallel()
 		f, scope, provider, ops := newSpritePoolFixture(t, "")
 		setSpriteAllocationFixture(t, f, 1, 0)
 		if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
@@ -1302,6 +1311,7 @@ func TestProjectSpriteAllocationLifecycle(t *testing.T) {
 	t.Parallel()
 	for _, order := range []string{"oldest", "project ID tie"} {
 		t.Run(order, func(t *testing.T) {
+			t.Parallel()
 			f, scope, provider, ops := newSpritePoolFixture(t, "")
 			later := hubfixture.NewNative(t, f.Hub, f.Project.OrganizationID, "later")
 			setSpriteAllocationFixture(t, f, 3, 0)
@@ -1380,6 +1390,7 @@ func TestProjectSpriteBudgetSelection(t *testing.T) {
 			name = "eligible project request"
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			f, scope, provider, ops := newSpritePoolFixture(t, "")
 			later := hubfixture.NewNative(t, f.Hub, f.Project.OrganizationID, "later")
 			setSpriteAllocationFixture(t, f, 2, 0)
@@ -1466,6 +1477,7 @@ func TestProjectSpriteAllocationLimits(t *testing.T) {
 		{"reported provider limit includes every reservation", 0, 2, 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f, scope, provider, ops := newSpritePoolFixture(t, "")
 			spriteFixtureExec(t, f, `UPDATE organization_sprite_pools SET min_runners=$1,max_runners=3 WHERE organization_id=$2`, test.organizationMembers, scope.Organization)
 			if test.organizationMembers > 0 {
@@ -1608,6 +1620,7 @@ func TestProjectSpriteLateProvisioning(t *testing.T) {
 		{"checkpoint", 1},
 	} {
 		t.Run(test.stage, func(t *testing.T) {
+			t.Parallel()
 			f, scope, provider, ops := newSpritePoolFixture(t, "")
 			setSpriteAllocationFixture(t, f, 1, 0)
 			provider.stage = func(stage string) {
@@ -1655,6 +1668,7 @@ func TestProjectSpriteDrain(t *testing.T) {
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f, scope, provider, ops := newSpritePoolFixture(t, "")
 			setSpriteAllocationFixture(t, f, 1, 0)
 			if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
@@ -1707,6 +1721,7 @@ func TestProjectSpriteProvisioningRecovery(t *testing.T) {
 		{"a rewrite during an attempt preserves current failures", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f, scope, provider, ops := newSpritePoolFixture(t, "bootstrap")
 			allocation := setSpriteAllocationFixture(t, f, 1, 0)
 			if test.rewrite {
@@ -1745,6 +1760,7 @@ func TestProjectSpriteProvisioningRecovery(t *testing.T) {
 		})
 	}
 	t.Run("Hub restart releases an interrupted reservation", func(t *testing.T) {
+		t.Parallel()
 		f, scope, provider, ops := newSpritePoolFixture(t, "")
 		setSpriteAllocationFixture(t, f, 1, 0)
 		if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
@@ -1850,6 +1866,7 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f, scope, provider, ops := newSpritePoolFixture(t, "")
 			setSpriteAllocationFixture(t, f, 1, 0)
 			if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {

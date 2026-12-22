@@ -211,6 +211,7 @@ func TestHostedProjectIcon(t *testing.T) {
 		{"stale", "owner", "999", http.StatusConflict},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			h := hubfixture.NewHostedSecurity(t)
 			owner := h.User(t, "owner", "owner", "owner@example.test", "write", "")
 			viewer := h.User(t, "viewer", "viewer", "viewer@example.test", "read", "")

@@ -94,6 +94,7 @@ func TestSpritePoolAccessSettings(t *testing.T) {
 		{"legacy switch approved", new("native-trusted"), true, http.StatusOK, "native-trusted"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f := hubfixture.NewNative(t, nil, "", "Example project")
 			path := f.Base + "/sprite-pool"
 			var before spritePoolView
@@ -199,6 +200,7 @@ func TestProjectSpriteWorkspaceClaims(t *testing.T) {
 		{name: "organization pool member retains unmanaged project eligibility", desired: -1, owned: true, sprite: true, pool: true, status: http.StatusOK},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f := newActionFixture(t)
 			mode := test.mode
 			if mode == "" {
