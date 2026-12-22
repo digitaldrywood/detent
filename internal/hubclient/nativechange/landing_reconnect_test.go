@@ -16,6 +16,7 @@ func TestReconnectPreservesLandingWithoutWorkflowWrites(t *testing.T) {
 		{name: "unannotated receipt"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHub(t, true)
 			issue := h.createInProgress(t, "Reconnect pending source")
 			item := tracker.NativeWorkItemID(issue.ID)

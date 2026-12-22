@@ -581,6 +581,7 @@ func TestNativeExecutionResumedVersionPublication(t *testing.T) {
 	t.Parallel()
 	for _, refusal := range []bool{false, true} {
 		t.Run(fmt.Sprintf("refusal=%t", refusal), func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHub(t, true)
 			var otherProject tracker.NativeProject
 			if err := h.admin.Transport().Request(t.Context(), http.MethodPost, "/api/v2/organizations/"+string(h.organization)+"/projects", map[string]any{"name": "another-project", "grant_access": true, "idempotency_key": "another-project", "states": []tracker.NativeState{{Name: "Todo", Dispatchable: true}}}, &otherProject); err != nil {
@@ -757,6 +758,7 @@ func TestNativeExecutionSettlesBeforeFinishing(t *testing.T) {
 		{name: "completion after four minute outage", outage: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHub(t, true)
 			issue := h.createInProgress(t, "Native change")
 			candidate := h.claim(t, issue.ID)

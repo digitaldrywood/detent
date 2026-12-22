@@ -24,6 +24,7 @@ func TestNativeDependencyReasonRefresh(t *testing.T) {
 			name = "target_first"
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			hub := newNativeChangeHub(t, true)
 			requests := fixtureClient(hub.admin.Transport()).requests
 			transport := requests.Load()

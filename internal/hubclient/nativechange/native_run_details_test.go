@@ -79,6 +79,7 @@ func TestNativeArchiveBackedUsagePublication(t *testing.T) {
 		{name: "lost usage acknowledgment", lostAcknowledgment: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			details := &archivedRunDetails{}
 			h := newNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{
 				{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}},
@@ -292,6 +293,7 @@ func TestNativeOversizedStepReceipt(t *testing.T) {
 	t.Parallel()
 	for _, size := range []int{100, 400000, 500000} {
 		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHub(t)
 			store, publisher := changeEvidenceArtifactService(t, h)
 			var attachmentBody []byte

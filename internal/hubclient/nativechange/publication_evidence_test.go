@@ -29,6 +29,7 @@ import (
 )
 
 func TestPublicationRetainsAttemptEvidence(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, role        string
 		existing          bool
@@ -40,6 +41,7 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 		{name: "clean same head continuation", role: runner.RoleRework, existing: true, cleanContinuation: true, requireVisual: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			h := newNativeChangeHub(t, true)
 			if tc.requireVisual {

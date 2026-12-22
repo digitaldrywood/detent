@@ -117,6 +117,7 @@ func TestReviewedMergingClaimReservesProvider(t *testing.T) {
 		{name: "pending conflict waits for capacity", conflict: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			testReviewedMergingClaimReservesProvider(t, test.conflict, test.accountChanged)
 		})
 	}

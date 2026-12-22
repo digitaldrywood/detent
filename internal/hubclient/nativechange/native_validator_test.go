@@ -217,6 +217,7 @@ func TestNativePrepareReviewAcrossAttempts(t *testing.T) {
 	t.Parallel()
 	for _, outcome := range []string{"audit publication failed", "succeeded"} {
 		t.Run(outcome, func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHub(t, true)
 			previousPolicy := h.descriptor.ID
 			h.descriptor.Gates.AutomatedReview = gate.AutomatedReviewRequired

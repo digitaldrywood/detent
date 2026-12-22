@@ -18,6 +18,7 @@ func TestSSHCheckpointRefusesCachedDiffAfterHeadMoves(t *testing.T) {
 	t.Parallel()
 	for _, staged := range []bool{false, true} {
 		t.Run(map[bool]string{false: "checkpoint diff", true: "already stored finish diff"}[staged], func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHub(t, true)
 			issue := h.createInProgress(t, "Use the live source head")
 			h.claim(t, issue.ID)
@@ -236,6 +237,7 @@ func TestNativePublicationRetainsSourceAfterRunProgress(t *testing.T) {
 	t.Parallel()
 	for _, progress := range []bool{false, true} {
 		t.Run(map[bool]string{false: "gate passed", true: "progress after final diff"}[progress], func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHub(t, true)
 			issue := h.createInProgress(t, "Publish validated source")
 			h.claim(t, issue.ID)
@@ -282,6 +284,7 @@ func TestDeferredNativePublisherDoesNotReuseIdentity(t *testing.T) {
 	t.Parallel()
 	for _, reason := range []string{"dispatch_deferred", "provider_capacity_unavailable"} {
 		t.Run(reason, func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHub(t, true)
 			issue := h.createInProgress(t, "Resume Change publication")
 			h.claim(t, issue.ID)
