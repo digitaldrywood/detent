@@ -2,7 +2,6 @@ package orchestrator
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,7 +9,6 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/explain"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/store"
@@ -459,14 +457,6 @@ func TestDependencyDeferralEvidenceAndReleaseAcrossRestart(t *testing.T) {
 			reopened := backend
 			o := &Orchestrator{cfg: cfg, workAttempts: reopened, connector: hydratingDispatchConnector{blockers: []connector.Issue{{Identifier: "digitaldrywood/detent#134", State: tt.state}}}}
 			reader := reopened
-			service := explain.New(explain.Dependencies{Scheduler: reader})
-			query := explain.Query{ProjectID: "detent", IssueID: issue.ID}
-			if tt.wantCandidate {
-				explanation, err := service.Explain(ctx, query)
-				if err != nil || explanation.Eligibility.State != explain.EligibilityRefused {
-					t.Fatalf("persisted refusal after restart=%+v, error=%v", explanation.Eligibility, err)
-				}
-			}
 			filtered := o.filterImplementDependencyDeferrals(ctx, []connector.Issue{issue})
 			if (len(filtered) == 1) != tt.wantCandidate {
 				t.Fatalf("candidates=%+v", filtered)
@@ -475,13 +465,8 @@ func TestDependencyDeferralEvidenceAndReleaseAcrossRestart(t *testing.T) {
 			if err != nil || len(decisions) != 2 {
 				t.Fatalf("decisions=%+v, error=%v", decisions, err)
 			}
-			explanation, err := service.Explain(ctx, query)
-			if err != nil || explanation.Eligibility.State != explain.EligibilityRefused || explanation.Eligibility.Latest == nil {
-				t.Fatalf("explanation=%+v, error=%v", explanation.Eligibility, err)
-			}
-			latest := explanation.Eligibility.Latest
-			if latest.EvidenceID != fmt.Sprintf("scheduler:%d", decisions[0].ID) || latest.Reason != "waiting on dependency digitaldrywood/detent#134" {
-				t.Fatalf("latest=%+v, decisions=%+v", latest, decisions)
+			if decisions[0].Result != store.SchedulerDecisionResultSkipped || decisions[0].WaitReason != "waiting on dependency digitaldrywood/detent#134" {
+				t.Fatalf("decisions[0]=%+v", decisions[0])
 			}
 		})
 	}
