@@ -146,29 +146,36 @@ func (s *Service) Maintain(ctx context.Context) error {
 
 func (s *Service) Process(ctx context.Context, row projectstore.GitHubWebhook) error {
 	organization := row.Payload.OrganizationID
-	raw, err := eventstore.NewContent(s.deps.Details).Receipt(ctx, row.Payload)
-	if err != nil {
-		return err
-	}
-	var payload Payload
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return err
-	}
 	previous, attempts := row.AfterProject, row.Attempts
-	var projects []tracker.ProjectID
-	err = s.deps.Repository.ReadTenant(ctx, organization, corestore.Background, func(r tenantstore.Reader) error {
-		var err error
-		gitHubIntakeReader, ok := r.(projectstore.GitHubIntakeReader)
-		if !ok {
-			return s.deps.Unavailable
+	retire := false
+	raw, err := eventstore.NewContent(s.deps.Details).Receipt(ctx, row.Payload)
+	var payload Payload
+	if err == nil {
+		if unmarshalErr := json.Unmarshal(raw, &payload); unmarshalErr != nil {
+			err = unmarshalErr
+			retire = true
 		}
-		projects, err = gitHubIntakeReader.GitHubWebhookProjects(ctx, row.Repository, row.AfterProject, 2)
-		return err
-	})
-	if err != nil {
-		return err
+	} else {
+		if ctx.Err() != nil {
+			return err
+		}
+		if !row.ExpiresAt.IsZero() && !s.deps.Now().Before(row.ExpiresAt) {
+			retire = true
+		}
 	}
-	if len(projects) > 0 {
+	var projects []tracker.ProjectID
+	if err == nil {
+		err = s.deps.Repository.ReadTenant(ctx, organization, corestore.Background, func(r tenantstore.Reader) error {
+			var err error
+			gitHubIntakeReader, ok := r.(projectstore.GitHubIntakeReader)
+			if !ok {
+				return s.deps.Unavailable
+			}
+			projects, err = gitHubIntakeReader.GitHubWebhookProjects(ctx, row.Repository, row.AfterProject, 2)
+			return err
+		})
+	}
+	if err == nil && len(projects) > 0 {
 		scope, scopeErr := s.deps.Integration(ctx, organization, projects[0])
 		err = scopeErr
 		if err == nil {
@@ -179,11 +186,11 @@ func (s *Service) Process(ctx context.Context, row projectstore.GitHubWebhook) e
 			row.AfterProject = projects[0]
 		}
 	}
-	if err == nil && len(projects) < 2 {
+	if retire || err == nil && len(projects) < 2 {
 		row.Status = "completed"
 	}
 	row.NextAttemptAt = s.deps.Now()
-	if err != nil {
+	if err != nil && !retire {
 		row.Attempts++
 		row.NextAttemptAt = row.NextAttemptAt.Add(githuboutbound.RetryDelay(row.Attempts, 2*time.Second, 64*time.Second, s.deps.Jitter()))
 	} else {
