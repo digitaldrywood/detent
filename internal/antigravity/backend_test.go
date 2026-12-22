@@ -122,7 +122,7 @@ func TestRunTurnStream(t *testing.T) {
 			case "turn_limit":
 				req.MaxTurns = 1
 			case "max_duration":
-				req.MaxDuration = 500 * time.Millisecond
+				req.MaxDuration = 2 * time.Second
 			case "unread_prompt":
 				req.Prompt = strings.Repeat("x", 1024*1024)
 				req.TurnTimeout = 500 * time.Millisecond
