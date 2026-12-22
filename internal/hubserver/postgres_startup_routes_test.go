@@ -352,6 +352,8 @@ SELECT count(*),count(*) FILTER (WHERE EXISTS (
 	}
 	cfg.Postgres.Pool.MaxConnections = 4
 	cfg.Postgres.Pool.ServingConnections = 2
+	cfg.FailureRetryBaseDelay = time.Microsecond
+	cfg.MaxRetryBackoff = time.Microsecond
 	cfg.SecretKeys = secretTestKeys(t, "1", "1")
 	cfg.Workspace = &WorkspaceConfig{Enabled: true}
 	cfg.PlatformDefectProject = &PlatformDefectProject{OrganizationID: "org_startup", ProjectID: "project_example"}
