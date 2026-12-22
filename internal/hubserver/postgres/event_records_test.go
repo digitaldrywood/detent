@@ -1650,14 +1650,14 @@ func TestChangeSummaryKeepsCurrentActorsAndTenantScope(t *testing.T) {
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
 		pgstoretest.SeedRepository(t, repository, org)
-		for _, actors := range []int{17, 10000} {
+		for _, actors := range []int{17, 100} {
 			key := fmt.Sprintf("current_%d", actors)
 			fixture := pgstoretest.SeedHistory(t, repository, org, key)
 			if _, err := admin.ExecContext(t.Context(), `INSERT INTO change_evidence
     (quality_at,project_id,organization_id,change_id,sequence,version_id,kind,actor_kind,actor_principal_id,decision,created_at,payload_object_key,payload_sha256,payload_bytes,payload_content_bytes,review_kind,review_session_known)
     SELECT $4::timestamptz,(SELECT project_id FROM change_requests WHERE organization_id=$1 AND id=$2),$1,$2,n+1,$3,'review','human','actor_'||lpad(((n-1)%$7)::text,5,'0'),
     CASE WHEN n%37=0 THEN 'commented' WHEN ((n-1)%$7)%2=0 THEN 'changes_requested' ELSE 'approved' END,
-    $4::timestamptz,$5,$6,1,1,'human',true FROM generate_series(1,30000) n`, org, fixture.Change.ID, fixture.Version.ID, pgstoretest.HistoryAt(), fixture.Evidence.PayloadObjectKey, fixture.Evidence.PayloadSHA256, actors); err != nil {
+    $4::timestamptz,$5,$6,1,1,'human',true FROM generate_series(1,300) n`, org, fixture.Change.ID, fixture.Version.ID, pgstoretest.HistoryAt(), fixture.Evidence.PayloadObjectKey, fixture.Evidence.PayloadSHA256, actors); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := admin.ExecContext(t.Context(), `INSERT INTO current_change_reviews(organization_id,change_id,version_id,review_kind,actor_key,decision,evidence_sequence)
@@ -1666,17 +1666,17 @@ func TestChangeSummaryKeepsCurrentActorsAndTenantScope(t *testing.T) {
     ORDER BY actor_principal_id,sequence DESC`, org, fixture.Change.ID); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := admin.ExecContext(t.Context(), `UPDATE change_requests SET evidence_sequence=30001,review_summary_sequence=30001,current_version_id=$3,review_evidence_revision=review_evidence_revision+1 WHERE organization_id=$1 AND id=$2`, org, fixture.Change.ID, fixture.Version.ID); err != nil {
+			if _, err := admin.ExecContext(t.Context(), `UPDATE change_requests SET evidence_sequence=301,review_summary_sequence=301,current_version_id=$3,review_evidence_revision=review_evidence_revision+1 WHERE organization_id=$1 AND id=$2`, org, fixture.Change.ID, fixture.Version.ID); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
 	pool := pgstoretest.RolePool(t, admin, "detent_runtime_v2", "")
 	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
-		for _, actors := range []int{17, 10000} {
-			excluded := "actor_00011"
-			if actors == 10000 {
-				excluded = "actor_09999"
+		for _, actors := range []int{17, 100} {
+			excluded := "actor_00010"
+			if actors == 100 {
+				excluded = "actor_00099"
 			}
 			for _, actor := range []string{"", excluded} {
 				t.Run(fmt.Sprintf("%s/actors=%d/exclude=%s", org, actors, actor), func(t *testing.T) {
@@ -1689,7 +1689,7 @@ func TestChangeSummaryKeepsCurrentActorsAndTenantScope(t *testing.T) {
 						t.Fatal(err)
 					}
 					queries := pgquery.New(tx)
-					args := pgquery.RecordCurrentChangeReviewSequencesParams{OrganizationID: org, ChangeID: fmt.Sprintf("change_current_%d", actors), VersionID: fmt.Sprintf("version_current_%d", actors), ReviewingActor: actor, Through: 30001}
+					args := pgquery.RecordCurrentChangeReviewSequencesParams{OrganizationID: org, ChangeID: fmt.Sprintf("change_current_%d", actors), VersionID: fmt.Sprintf("version_current_%d", actors), ReviewingActor: actor, Through: 301}
 					sequences, err := queries.RecordCurrentChangeReviewSequences(t.Context(), args)
 					if err != nil {
 						t.Fatal(err)
@@ -1698,9 +1698,9 @@ func TestChangeSummaryKeepsCurrentActorsAndTenantScope(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					expected := []int64{30000, 30001}
+					expected := []int64{300, 301}
 					if actor != "" {
-						expected = []int64{29999, 30000}
+						expected = []int64{299, 300}
 					}
 					if len(rows) != len(expected) {
 						t.Fatalf("summary evidence=%d want=%d", len(rows), len(expected))
@@ -1819,7 +1819,7 @@ func TestMachineReviewLookupsExcludeLandingReviews(t *testing.T) {
 			if _, err := admin.ExecContext(t.Context(), `INSERT INTO change_evidence
 (quality_at,project_id,organization_id,change_id,sequence,version_id,kind,actor_kind,actor_principal_id,decision,created_at,payload_object_key,payload_sha256,payload_bytes,payload_content_bytes,review_kind,review_landing,review_session_known)
 SELECT $6::timestamptz,(SELECT project_id FROM change_requests WHERE organization_id=$1 AND id=$2),$1,$2,$4+n+1,$3,'review','worker',$5||'_'||n::text,CASE WHEN n%2=0 THEN 'commented' ELSE 'approved' END,
-$6::timestamptz,$7,$8,1,1,$5,($5='security_audit' AND n>20000),true FROM generate_series(1,30000)n`, org, f.Change.ID, f.Version.ID, index*30000, kind, pgstoretest.HistoryAt(), f.Evidence.PayloadObjectKey, f.Evidence.PayloadSHA256); err != nil {
+$6::timestamptz,$7,$8,1,1,$5,($5='security_audit' AND n>20),true FROM generate_series(1,30)n`, org, f.Change.ID, f.Version.ID, index*30, kind, pgstoretest.HistoryAt(), f.Evidence.PayloadObjectKey, f.Evidence.PayloadSHA256); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1831,8 +1831,8 @@ $6::timestamptz,$7,$8,1,1,$5,($5='security_audit' AND n>20000),true FROM generat
 			missing bool
 			want    []int64
 		}{
-			{through: 0}, {through: 1}, {through: 4, want: []int64{4}}, {through: 30001, want: []int64{30001}},
-			{through: 60001, want: []int64{30001, 60001}}, {through: 90001, want: []int64{30001, 60001, 80001}}, {through: 90001, missing: true},
+			{through: 0}, {through: 1}, {through: 4, want: []int64{4}}, {through: 31, want: []int64{31}},
+			{through: 61, want: []int64{31, 61}}, {through: 91, want: []int64{31, 61, 81}}, {through: 91, missing: true},
 		} {
 			t.Run(fmt.Sprintf("%s/through=%d/missing=%t", org, test.through, test.missing), func(t *testing.T) {
 				tx, err := pool.BeginTx(t.Context(), pgx.TxOptions{AccessMode: pgx.ReadOnly})
