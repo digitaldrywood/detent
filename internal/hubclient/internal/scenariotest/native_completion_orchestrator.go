@@ -13,7 +13,6 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
-	"github.com/digitaldrywood/detent/internal/hubclient/internal/scenariohooks"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/scheduler"
@@ -56,7 +55,6 @@ type NativeCompletionScheduling struct {
 	ResumeCandidates       atomic.Bool
 	retryCandidatesChecked atomic.Bool
 	RetryCandidates        chan error
-	IdleFetchHold          *scenariohooks.Hold
 }
 
 type NativeCompletionRun struct {
@@ -266,7 +264,6 @@ func (s *NativeCompletionScheduling) FetchCandidateIssues(ctx context.Context, r
 		return []connector.Issue{s.Issue}, nil
 	}
 	if !s.ResumeCandidates.Load() {
-		s.IdleFetchHold.Wait(ctx)
 		return nil, nil
 	}
 	firstResumedFetch := !s.retryCandidatesChecked.Swap(true)

@@ -2,10 +2,6 @@ package evidence
 
 import "github.com/digitaldrywood/detent/internal/tracker"
 
-func ReviewState(recovery tracker.NativeRecovery, reviews *tracker.ChangeDetail, discussion []tracker.NativeComment) string {
-	return StepReviewState("", recovery, nil, reviews, discussion)
-}
-
 func StepReviewState(step string, recovery tracker.NativeRecovery, issue *tracker.NativeIssue, reviews *tracker.ChangeDetail, discussion []tracker.NativeComment) string {
 	if issue != nil {
 		recovery.Issue = *issue

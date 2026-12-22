@@ -34,8 +34,6 @@ type Machine = api.Machine
 type NativeClient = api.NativeClient
 type NativeConnector = api.NativeConnector
 
-func NativeItemPath(id tracker.NativeWorkItemID) (string, error) { return api.NativeItemPath(id) }
-
 func New(config Config) (*Client, error) { return api.New(config) }
 
 func NewFleetClient(client *Client, organization tracker.OrganizationID, projects map[string]tracker.ProjectID) (*FleetClient, error) {
@@ -50,7 +48,3 @@ func RefreshRunner(ctx context.Context, path string, rotate bool) (identity runn
 }
 
 type SessionTimings = api.SessionTimings
-
-func WithMutationAuthority(ctx context.Context, scope string, lease tracker.NativeLease, cancellation func() error) context.Context {
-	return api.WithMutationAuthority(ctx, scope, lease, cancellation)
-}
