@@ -212,11 +212,11 @@ run_lane() {
           DETENT_HUBSERVER_SHARD=1/2 TEST_PARALLEL=6 HUBSERVER_TEST_TIMEOUT=8m bash scripts/check-release.sh 6 hubserver-shard
           ;;
         full-2)
-          DETENT_FULL_SKIP_RACE_COVERED=true DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=4 TEST_TIMEOUT=14m bash scripts/check-release.sh "$full_procs" full
+          DETENT_FULL_SKIP_RACE_COVERED=true DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m bash scripts/check-release.sh "$full_procs" full
           env -u DETENT_API_TOKEN GIT_TERMINAL_PROMPT=0 DETENT_TEST_POSTGRES=binary go test -p 1 -parallel 4 -timeout=5m ./internal/cli
           ;;
         full-1)
-          DETENT_FULL_SKIP_RACE_COVERED=true DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=4 TEST_TIMEOUT=14m bash scripts/check-release.sh "$full_procs" full
+          DETENT_FULL_SKIP_RACE_COVERED=true DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m bash scripts/check-release.sh "$full_procs" full
           DETENT_HUBSERVER_SHARD=2/2 TEST_PARALLEL=6 HUBSERVER_TEST_TIMEOUT=8m bash scripts/check-release.sh 6 hubserver-shard
           env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary go test -p 3 -parallel 4 -timeout=5m ./internal/workspace/validationcmd ./internal/workspace/landing ./internal/workspace
           ;;
