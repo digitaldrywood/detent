@@ -179,7 +179,6 @@ type EligibilityDecision struct {
 	AttemptNumber          int                              `json:"attempt_number,omitempty"`
 	SelectionEvidenceID    string                           `json:"selection_evidence_id,omitempty"`
 	At                     time.Time                        `json:"at"`
-	sequence               int64
 }
 
 type Attempt struct {

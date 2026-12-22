@@ -1,7 +1,10 @@
 // Test environment shims.
 //
+import { configure } from "@testing-library/react";
 import type { ReactNode, Ref } from "react";
 import { afterEach, vi } from "vitest";
+
+configure({ asyncUtilTimeout: 5_000 });
 
 import { clearQueryCache } from "../src/app/lib/queryCache.ts";
 

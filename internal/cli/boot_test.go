@@ -25,7 +25,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/buildinfo"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
-	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gotestreceipt"
 	"github.com/digitaldrywood/detent/internal/instancelock"
 	"github.com/digitaldrywood/detent/internal/isolation"
@@ -1545,10 +1544,6 @@ func mustSetProject(t *testing.T, registry *projectpkg.Registry, project *projec
 	}
 }
 
-type bootProvisioningConnector struct {
-	provision func(context.Context) error
-}
-
 type fakeSessionProjectBackfiller struct {
 	calls        int
 	err          error
@@ -1559,43 +1554,4 @@ func (f *fakeSessionProjectBackfiller) BackfillSessionProjectIDs(_ context.Conte
 	f.calls++
 	f.attributions = append([]store.SessionProjectAttribution(nil), attributions...)
 	return int64(len(attributions)), f.err
-}
-
-func (bootProvisioningConnector) Name() string {
-	return "boot"
-}
-
-func (bootProvisioningConnector) FetchCandidateIssues(context.Context) ([]connector.Issue, error) {
-	return nil, nil
-}
-
-func (bootProvisioningConnector) FetchIssuesByStates(context.Context, []string) ([]connector.Issue, error) {
-	return nil, nil
-}
-
-func (bootProvisioningConnector) FetchIssueStatesByIDs(context.Context, []string) ([]connector.Issue, error) {
-	return nil, nil
-}
-
-func (bootProvisioningConnector) CreateComment(context.Context, string, string) error {
-	return nil
-}
-
-func (bootProvisioningConnector) UpdateIssueState(context.Context, string, string) error {
-	return nil
-}
-
-func (bootProvisioningConnector) SetAssignee(context.Context, string, string) error {
-	return nil
-}
-
-func (bootProvisioningConnector) SetField(context.Context, string, string, string) error {
-	return nil
-}
-
-func (c bootProvisioningConnector) Provision(ctx context.Context) error {
-	if c.provision == nil {
-		return nil
-	}
-	return c.provision(ctx)
 }

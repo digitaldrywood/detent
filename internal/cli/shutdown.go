@@ -158,17 +158,6 @@ func (c *ShutdownController) ForceRequested() bool {
 	return c != nil && c.forceRequested.Load()
 }
 
-func (c *ShutdownController) currentShutdownStatus() (telemetry.Shutdown, bool) {
-	if c == nil {
-		return telemetry.Shutdown{}, false
-	}
-	status := c.shutdownStatus.Load()
-	if status == nil {
-		return telemetry.Shutdown{}, false
-	}
-	return *status, true
-}
-
 func (c *ShutdownController) publishShutdownStatus(status telemetry.Shutdown) {
 	if c == nil {
 		return
