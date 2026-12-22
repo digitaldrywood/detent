@@ -205,21 +205,24 @@ func TestDiagnosticsReporterSeesClippingWithoutMatchingRows(t *testing.T) {
 			seedSQL(t, f, `INSERT INTO leases(organization_id,lease_id,issue_id,machine_id,session_id,work_item_revision,acquired_at,renewed_at,expires_at,released_at) SELECT $1,'clip-lease-'||n,i.id,'diagnostics-machine','clip-session-'||n,1,$3,$3,$3::timestamptz+interval '2 hours',$3::timestamptz+interval '1 hour' FROM generate_series(1,50001)n JOIN issues i ON i.organization_id=$1 AND i.native_id=$2`, f.organization, "lease-item", now.Add(-2*time.Hour))
 		}, false},
 	} {
-		for _, f := range tenants(t) {
-			t.Run(test.name+"/"+string(f.organization), func(t *testing.T) {
-				test.seed(t, f)
-				var snapshot diagnosticstore.Snapshot
-				if err := f.repository.ReadTenantSnapshot(t.Context(), f.organization, corestore.Serving, func(r tenantstore.Reader) error {
-					var err error
-					snapshot, err = r.(diagnosticstore.Reader).DiagnosticsSnapshot(t.Context(), []tracker.ProjectID{project}, w.From, w.To, w.To, "reporter_example")
-					return err
-				}); err != nil {
-					t.Fatal(err)
-				}
-				if !snapshot.Partial || snapshot.ResidencePartial != test.residence || len(snapshot.Leases) != 0 {
-					t.Fatalf("partial=%t residence=%t leases=%d issues=%d, want clipped without matching rows", snapshot.Partial, snapshot.ResidencePartial, len(snapshot.Leases), len(snapshot.Issues))
-				}
-			})
-		}
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			for _, f := range tenants(t) {
+				t.Run(string(f.organization), func(t *testing.T) {
+					test.seed(t, f)
+					var snapshot diagnosticstore.Snapshot
+					if err := f.repository.ReadTenantSnapshot(t.Context(), f.organization, corestore.Serving, func(r tenantstore.Reader) error {
+						var err error
+						snapshot, err = r.(diagnosticstore.Reader).DiagnosticsSnapshot(t.Context(), []tracker.ProjectID{project}, w.From, w.To, w.To, "reporter_example")
+						return err
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if !snapshot.Partial || snapshot.ResidencePartial != test.residence || len(snapshot.Leases) != 0 {
+						t.Fatalf("partial=%t residence=%t leases=%d issues=%d, want clipped without matching rows", snapshot.Partial, snapshot.ResidencePartial, len(snapshot.Leases), len(snapshot.Issues))
+					}
+				})
+			}
+		})
 	}
 }

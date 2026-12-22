@@ -122,17 +122,63 @@ func (f heldFixture) scan(t *testing.T, session string) tracker.NativeLease {
 	return lease
 }
 
+func (f heldFixture) seedHeldCopies(t *testing.T, seed tracker.NativeIssue, copies int) {
+	t.Helper()
+	if copies <= 0 {
+		return
+	}
+	tx, err := f.Hub.Admin.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	const nid = "'wi_00000000000000000000'||lpad(g::text,12,'0')"
+	steps := []struct {
+		query string
+		args  []any
+	}{
+		{"CREATE TEMP TABLE tmp_issues ON COMMIT DROP AS SELECT g, nextval('public.issues_id_seq') AS new_id, i.* FROM issues i, generate_series(1,$3::int) g WHERE i.organization_id=$1 AND i.native_id=$2", []any{f.Organization(), seed.WorkItemID, copies}},
+		{"UPDATE tmp_issues SET id=new_id, native_id=" + nid + ", number=number+g, title='Held '||g::text", nil},
+		{"CREATE TEMP TABLE tmp_facts ON COMMIT DROP AS SELECT g, f.* FROM issue_claim_facts f, generate_series(1,$3::int) g WHERE f.organization_id=$1 AND f.work_item_id=$2", []any{f.Organization(), seed.WorkItemID, copies}},
+		{"UPDATE tmp_facts SET work_item_id=" + nid, nil},
+		{"CREATE TEMP TABLE tmp_leases ON COMMIT DROP AS SELECT ti.g, ti.new_id, l.* FROM tmp_issues ti JOIN issues src ON src.organization_id=$1 AND src.native_id=$2 JOIN leases l ON l.organization_id=src.organization_id AND l.issue_id=src.id", []any{f.Organization(), seed.WorkItemID}},
+		{"UPDATE tmp_leases SET lease_id='lease_seed_'||lpad(g::text,12,'0'), issue_id=new_id, session_id='session_seed_'||lpad(g::text,12,'0'), fencing_token=fencing_token+g", nil},
+		{"CREATE TEMP TABLE tmp_runs ON COMMIT DROP AS SELECT ti.g, ti.new_id, r.* FROM tmp_issues ti JOIN issues src ON src.organization_id=$1 AND src.native_id=$2 JOIN native_attempt_runs r ON r.organization_id=src.organization_id AND r.issue_id=src.id", []any{f.Organization(), seed.WorkItemID}},
+		{"UPDATE tmp_runs SET run_id='run_seed_'||lpad(g::text,12,'0'), issue_id=new_id", nil},
+		{"CREATE TEMP TABLE tmp_attempts ON COMMIT DROP AS SELECT ti.g, ti.new_id, a.* FROM tmp_issues ti JOIN issues src ON src.organization_id=$1 AND src.native_id=$2 JOIN native_attempts a ON a.organization_id=src.organization_id AND a.issue_id=src.id", []any{f.Organization(), seed.WorkItemID}},
+		{"UPDATE tmp_attempts SET id='att_seed_'||lpad(g::text,12,'0'), issue_id=new_id, lease_id='lease_seed_'||lpad(g::text,12,'0'), run_id='run_seed_'||lpad(g::text,12,'0'), fencing_token=fencing_token+g", nil},
+		{"ALTER TABLE tmp_issues DROP COLUMN g, DROP COLUMN new_id", nil},
+		{"ALTER TABLE tmp_facts DROP COLUMN g", nil},
+		{"ALTER TABLE tmp_leases DROP COLUMN g, DROP COLUMN new_id", nil},
+		{"ALTER TABLE tmp_runs DROP COLUMN g, DROP COLUMN new_id", nil},
+		{"ALTER TABLE tmp_attempts DROP COLUMN g, DROP COLUMN new_id", nil},
+		{"INSERT INTO issues OVERRIDING SYSTEM VALUE SELECT * FROM tmp_issues", nil},
+		{"INSERT INTO queue_entries(organization_id,project_id,work_item_id,scope,state,rank,priority_override,created_at,updated_at) SELECT organization_id,project_id," + nid + ",scope,state,rank||lpad(g::text,6,'0'),priority_override,created_at,updated_at FROM queue_entries, generate_series(1,$3::int) g WHERE organization_id=$1 AND work_item_id=$2", []any{f.Organization(), seed.WorkItemID, copies}},
+		{"INSERT INTO issue_claim_facts SELECT * FROM tmp_facts", nil},
+		{"INSERT INTO leases OVERRIDING SYSTEM VALUE SELECT * FROM tmp_leases", nil},
+		{"SELECT setval(pg_get_serial_sequence('leases', 'fencing_token'), (SELECT coalesce(max(fencing_token), 1) FROM leases))", nil},
+		{"INSERT INTO native_attempt_runs SELECT * FROM tmp_runs", nil},
+		{"INSERT INTO native_attempts SELECT * FROM tmp_attempts", nil},
+	}
+	for _, step := range steps {
+		if _, err := tx.ExecContext(t.Context(), step.query, step.args...); err != nil {
+			t.Fatalf("seed held copies (%s): %v", step.query, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestScanClaimSkipsCurrentlyHeldItems(t *testing.T) {
 	t.Parallel()
 	for _, held := range []int{3, 110} {
 		t.Run(fmt.Sprintf("held %d", held), func(t *testing.T) {
+			t.Parallel()
 			f := newHeldFixture(t)
-			var holds []tracker.NativeIssue
-			for index := range held {
-				issue := f.create(t, fmt.Sprintf("Held %d", index), 0)
-				f.hold(t, issue)
-				holds = append(holds, issue)
-			}
+			first := f.create(t, "Held 0", 0)
+			f.hold(t, first)
+			f.seedHeldCopies(t, first, held-1)
 			tail := f.create(t, "Eligible tail", 3)
 			lease := f.scan(t, "scan-tail")
 			if lease.WorkItemID != tail.WorkItemID || lease.FencingToken <= 0 {
@@ -142,7 +188,7 @@ func TestScanClaimSkipsCurrentlyHeldItems(t *testing.T) {
 			if again := f.scan(t, "scan-held"); again.ID != "" && again.WorkItemID != tail.WorkItemID {
 				t.Fatalf("a currently held item was claimed: %+v", again)
 			}
-			edited := holds[0]
+			edited := first
 			title := "Answered held item"
 			hubfixture.RequireStatus(t, f.Request(t, http.MethodPatch, f.Base+"/work-items/"+string(edited.WorkItemID), tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "answer"}, ExpectedRevision: edited.Revision, Title: &title}), http.StatusOK)
 			f.capacity(t)
