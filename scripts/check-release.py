@@ -25,21 +25,28 @@ PRIORITY = (
     "security", "full",
 )
 FULL_PRIORITY_PACKAGES = (
+    "github.com/digitaldrywood/detent/internal/hubclient/nativechange",
     "github.com/digitaldrywood/detent/internal/hubserver",
-    "github.com/digitaldrywood/detent/internal/hubclient/publication",
+    "github.com/digitaldrywood/detent/internal/hubserver/integration/projects",
+    "github.com/digitaldrywood/detent/internal/runner",
+    "github.com/digitaldrywood/detent/internal/hubclient/dispatch",
+    "github.com/digitaldrywood/detent/internal/cloudentry",
+    "github.com/digitaldrywood/detent/internal/hubserver/integration/coordinator",
+    "github.com/digitaldrywood/detent/internal/hubserver/integration/runnerfleet",
     "github.com/digitaldrywood/detent/internal/cli",
+    "github.com/digitaldrywood/detent/internal/hubserver/integration/diagnostics",
+    "github.com/digitaldrywood/detent/internal/hubserver/integration/githubimport",
+    "github.com/digitaldrywood/detent/internal/hubclient/publication",
+    "github.com/digitaldrywood/detent/internal/hubserver/postgres/executionrecords",
     "github.com/digitaldrywood/detent/internal/workspace",
     "github.com/digitaldrywood/detent/internal/workspace/validationcmd",
-    "github.com/digitaldrywood/detent/internal/hubclient/dispatch",
     "github.com/digitaldrywood/detent/internal/hubclient/nochange",
     "github.com/digitaldrywood/detent/internal/hubclient/changesource",
-    "github.com/digitaldrywood/detent/internal/runner",
     "github.com/digitaldrywood/detent/internal/hubclient/validation",
     "github.com/digitaldrywood/detent/internal/workspace/landing",
     "github.com/digitaldrywood/detent/internal/hubclient/recovery",
     "github.com/digitaldrywood/detent/internal/hubclient/reviewevidence",
     "github.com/digitaldrywood/detent/internal/hubserver/reports",
-    "github.com/digitaldrywood/detent/internal/hubserver/postgres/executionrecords",
 )
 SMOKE_SPECS = (
     "tests/visual/hub-login.spec.js",
@@ -68,9 +75,9 @@ def process_budget(step, total):
     if step == "app":
         return max(4, total // 2) if total >= 8 else (max(2, total // 3) if total >= 6 else max(1, total // 4))
     if step in ("vet", "windows-vet", "build", "windows-build-amd64", "windows-build-arm64"):
-        return max(2, total // 2) if total >= 4 else 1
+        return max(2, total // 4) if total >= 4 else 1
     if step == "lint":
-        return max(4, (total * 3) // 4) if total >= 6 else (max(2, total // 2) if total >= 4 else 1)
+        return max(4, total // 2) if total >= 6 else (max(2, total // 2) if total >= 4 else 1)
     return 1
 
 
