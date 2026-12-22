@@ -205,7 +205,7 @@ run_lane() {
           ;;
         app-browser)
           make assets
-          DETENT_ONLY_STEPS=assets,app,browser,subprocess-lifecycle make check-release TEST_PROCS=4 ASSETS_PREPARED=true
+          DETENT_ONLY_STEPS=assets,app,browser,subprocess-lifecycle make check-release TEST_PROCS=8 ASSETS_PREPARED=true
           ;;
         race)
           TEST_PARALLEL=4 RACE_TEST_TIMEOUT=10m bash scripts/check-release.sh 6 race
