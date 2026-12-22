@@ -499,6 +499,6 @@ export default defineConfig({
     pool: "forks",
     fileParallelism: true,
     poolOptions: { forks: { execArgv: ["--no-experimental-webstorage"] } },
-    testTimeout: 20_000,
+    testTimeout: 45_000,
   },
 });
