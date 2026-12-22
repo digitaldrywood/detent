@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/artifact"
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -89,5 +91,112 @@ func TestGitHubWebhookRetryJitter(t *testing.T) {
 			t.Fatalf("attempt=%d next=%v want attempt=%d next=%v", row.Attempts, row.NextAttemptAt, attempt+1, now.Add(test.delay))
 		}
 		*now = now.Add(2 * time.Minute)
+	}
+}
+
+type failingReceiptDetails struct {
+	attachment.DetailStore
+	key string
+	err error
+}
+
+func (d failingReceiptDetails) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
+	if ref.Key == d.key {
+		return nil, d.err
+	}
+	return d.DetailStore.ReadDetail(ctx, organization, ref)
+}
+
+func TestGitHubWebhookMissingPayloadDoesNotBlockQueue(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		expired      bool
+		readErr      error
+		wantStatus   string
+		wantAttempts int64
+	}{
+		{name: "active_storage_error_backs_off_and_yields", expired: false, readErr: artifact.ErrStorage, wantStatus: "pending", wantAttempts: 1},
+		{name: "active_invalid_error_backs_off_and_yields", expired: false, readErr: attachment.ErrInvalid, wantStatus: "pending", wantAttempts: 1},
+		{name: "expired_storage_error_retires", expired: true, readErr: artifact.ErrStorage, wantStatus: "completed", wantAttempts: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			service, now := retryFixture(t)
+			service.deps.Jitter = func() float64 { return 1 }
+
+			poison, _ := retryEdit(t, service)
+			poison.DeliveryID = "delivery-poison"
+			if tc.expired {
+				poison.ExpiresAt = (*now).Add(-time.Minute)
+			}
+
+			healthyRef, err := eventstore.NewContent(service.deps.Details).PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: "org"}, json.RawMessage(`{"zen":"keep it simple"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			healthy := projectstore.GitHubWebhook{
+				DeliveryID:    "delivery-healthy",
+				Repository:    "example-org/example-project",
+				EventType:     "ping",
+				Action:        "",
+				Payload:       healthyRef,
+				ReceivedAt:    (*now).Add(time.Second),
+				NextAttemptAt: (*now).Add(time.Second),
+				ExpiresAt:     (*now).Add(time.Hour),
+				Status:        "pending",
+			}
+			service.deps.Details = failingReceiptDetails{DetailStore: service.deps.Details, key: poison.Payload.PayloadObjectKey, err: tc.readErr}
+
+			if err := service.deps.Repository.WriteTenant(t.Context(), "org", corestore.Serving, func(w tenantstore.Writer) error {
+				writer := w.(projectstore.GitHubIntakeWriter)
+				if _, err := writer.CreateGitHubWebhook(t.Context(), poison); err != nil {
+					return err
+				}
+				_, err := writer.CreateGitHubWebhook(t.Context(), healthy)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			*now = (*now).Add(2 * time.Second)
+			if err := service.Maintain(t.Context()); err == nil {
+				t.Fatal("Maintain(poison) = nil, want error")
+			}
+
+			var storedPoison projectstore.GitHubWebhook
+			if err := service.deps.Repository.ReadTenant(t.Context(), "org", corestore.Serving, func(r tenantstore.Reader) error {
+				var err error
+				storedPoison, err = r.(projectstore.GitHubIntakeReader).GitHubWebhook(t.Context(), poison.DeliveryID)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if storedPoison.Status != tc.wantStatus || storedPoison.Attempts != tc.wantAttempts {
+				t.Fatalf("poison status=%q attempts=%d, want status=%q attempts=%d", storedPoison.Status, storedPoison.Attempts, tc.wantStatus, tc.wantAttempts)
+			}
+			if tc.wantStatus == "pending" && !storedPoison.NextAttemptAt.After(*now) {
+				t.Fatalf("poison NextAttemptAt=%v, want after %v", storedPoison.NextAttemptAt, *now)
+			}
+
+			if err := service.Maintain(t.Context()); err != nil {
+				t.Fatalf("Maintain(healthy) = %v, want nil", err)
+			}
+			if err := service.Maintain(t.Context()); err != nil {
+				t.Fatalf("Maintain(healthy second project) = %v, want nil", err)
+			}
+			var storedHealthy projectstore.GitHubWebhook
+			if err := service.deps.Repository.ReadTenant(t.Context(), "org", corestore.Serving, func(r tenantstore.Reader) error {
+				var err error
+				storedHealthy, err = r.(projectstore.GitHubIntakeReader).GitHubWebhook(t.Context(), healthy.DeliveryID)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if storedHealthy.Status != "completed" {
+				t.Fatalf("healthy status=%q, want completed", storedHealthy.Status)
+			}
+		})
 	}
 }
