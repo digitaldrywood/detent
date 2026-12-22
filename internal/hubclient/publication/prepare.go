@@ -87,7 +87,7 @@ func Prepare(ctx context.Context, host Authority, executionState State, change *
 			// this execution already passed publication authorization.
 			if previous := executionState.Recovery.SourceAttempt(); previous != nil && previous.Checkpoint.UncertainForgeEffect() && executionState.Data.Handoff.UncertainForgeEffect() {
 				checkpoint := executionState.Data.Handoff
-				if executionState.Role != runner.RoleCode && executionState.Role != runner.RoleRework || !checkpoint.UncertainForgeEffect() || executionState.RecoveredSource == nil ||
+				if executionState.Role != runner.RoleCode && executionState.Role != runner.RoleRework && executionState.Role != runner.RoleSecurityAudit && executionState.Role != runner.RoleReview && executionState.Role != runner.RoleValidator || !checkpoint.UncertainForgeEffect() || executionState.RecoveredSource == nil ||
 					checkpoint.Change == nil || *checkpoint.Change != (tracker.NativeChangeReference{ChangeID: change.ChangeID, VersionID: version.ID, HeadSHA: version.HeadSHA}) ||
 					checkpoint.HeadSHA != version.HeadSHA || checkpoint.Storage != "local_only" && !checkpoint.GitRef() || checkpoint.Availability != "available" || executionState.Diff().HeadSHA != version.HeadSHA {
 					return errors.New("uncertain publication requires unchanged verified current source under its newly owned lease; preserve its checkpoint and reconcile the source, version and policy before retrying")

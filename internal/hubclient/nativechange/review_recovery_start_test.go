@@ -11,10 +11,12 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/testsupport"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
+	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -207,6 +209,129 @@ func TestNativePostImplementReservedStartAndReworkTransfer(t *testing.T) {
 			}
 			if renewed.ProviderReservation == nil || renewed.ProviderReservation.Requirement != codeReq {
 				t.Fatalf("live code reservation changed after refused empty release: %+v", renewed.ProviderReservation)
+			}
+		})
+	}
+}
+
+func TestNativePostImplementReservedResumeSettlesAndReviews(t *testing.T) {
+	t.Parallel()
+
+	const completeBody = "```detent-status\nschema: 1\nstatus: complete\nfinal_summary: Implemented change.\nblockers: []\nhuman_action: null\n```"
+
+	for _, tc := range []struct {
+		name      string
+		role      string
+		emptyDiff bool
+	}{
+		{name: "security_audit", role: runner.RoleSecurityAudit},
+		{name: "review", role: runner.RoleReview},
+		{name: "validator", role: runner.RoleValidator},
+		{name: "security_audit_same_head_empty_diff", role: runner.RoleSecurityAudit, emptyDiff: true},
+		{name: "review_same_head_empty_diff", role: runner.RoleReview, emptyDiff: true},
+		{name: "validator_same_head_empty_diff", role: runner.RoleValidator, emptyDiff: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newNativeChangeHub(t, true)
+			prevPolicyID := h.descriptor.ID
+			desc := h.descriptor
+			desc.Gates.AutomatedReview = gate.AutomatedReviewRequired
+			desc.Gates.SecurityAudit = true
+			desc.Gates.Validator = true
+			desc.ID = ""
+			desc = desc.WithID()
+			h.descriptor = desc
+			if _, err := h.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: prevPolicyID, Policy: desc}); err != nil {
+				t.Fatalf("ApproveProjectPolicy = %v", err)
+			}
+
+			issue := h.createInProgress(t, "Post-implement resume "+tc.name)
+			item := tracker.NativeWorkItemID(issue.ID)
+			head := nativeChangeFixtureHead("c")
+
+			h.claim(t, issue.ID)
+			first := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+			first.SetRepository(nativeChangeRepository)
+			sourceCapture := func(ctx context.Context, base, sha string) (tracker.ChangeSourceCapture, error) {
+				capture := nativeChangeSourceFixture(ctx, t, base, sha)
+				capture.Patch = "diff --git a/README.md b/README.md\n+change\n"
+				return capture, nil
+			}
+			first.SetChangeSource(sourceCapture)
+			if err := first.Start(t.Context(), tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
+				t.Fatalf("first.Start = %v", err)
+			}
+			cp := tracker.NativeCheckpoint{Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: head, ExternalEffect: "none", EffectState: "none"}
+			first.SetDiffSource(nativeChangeDiff(head, "README.md"))
+			if err := first.Checkpoint(t.Context(), cp); err != nil {
+				t.Fatalf("first.Checkpoint = %v", err)
+			}
+			if err := first.PrepareFinish(t.Context(), "succeeded", completeBody, nil); err != nil {
+				t.Fatalf("first.PrepareFinish = %v", err)
+			}
+			if first.change == nil || first.change.ChangeID == "" || first.change.VersionID == "" {
+				t.Fatalf("first.change = %+v, want published change and version", first.change)
+			}
+			changeID, versionID := first.change.ChangeID, first.change.VersionID
+			if err := first.Finish(t.Context(), "succeeded"); err != nil {
+				t.Fatalf("first.Finish = %v", err)
+			}
+			if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
+				t.Fatalf("ReleaseClaim = %v", err)
+			}
+
+			h.claim(t, issue.ID)
+			resumed := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+			resumed.SetRepository(nativeChangeRepository)
+			resumed.SetChangeSource(sourceCapture)
+			if err := resumed.Start(t.Context(), tracker.NativeExecutionIdentity{Role: tc.role, Backend: "codex", Model: "test"}); err != nil {
+				t.Fatalf("resumed.Start(%s) = %v", tc.role, err)
+			}
+			if tc.emptyDiff {
+				resumed.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) {
+					return tracker.AttemptDiffRequest{BaseSHA: head, HeadSHA: head, CommitBound: true}, true
+				})
+			} else {
+				resumed.SetDiffSource(nativeChangeDiff(head, "README.md"))
+			}
+			if err := resumed.Checkpoint(t.Context(), cp); err != nil {
+				t.Fatalf("resumed.Checkpoint = %v", err)
+			}
+			if err := resumed.PrepareFinish(t.Context(), "succeeded", completeBody, nil); err != nil {
+				t.Fatalf("resumed.PrepareFinish = %v", err)
+			}
+			if resumed.change == nil || resumed.change.ChangeID != changeID || resumed.change.VersionID != versionID {
+				t.Fatalf("resumed.change = %+v, want change=%s version=%s", resumed.change, changeID, versionID)
+			}
+			var got runner.NativeValidation
+			var err error
+			switch tc.role {
+			case runner.RoleSecurityAudit:
+				got, err = resumed.SecurityAuditVersion(t.Context())
+			case runner.RoleReview:
+				got, err = resumed.ReviewVersion(t.Context())
+			case runner.RoleValidator:
+				got, err = resumed.ValidatorVersion(t.Context())
+			}
+			if err != nil {
+				t.Fatalf("%s version = %v", tc.role, err)
+			}
+			if got.Version == nil || got.Version.ID != versionID {
+				t.Fatalf("%s version = %+v, want version %s", tc.role, got.Version, versionID)
+			}
+			if err := resumed.PrepareReview(t.Context(), tracker.NativeChangeReference{ChangeID: changeID, VersionID: versionID, HeadSHA: head}); err != nil {
+				t.Fatalf("resumed.PrepareReview = %v", err)
+			}
+			if err := resumed.Finish(t.Context(), "succeeded"); err != nil {
+				t.Fatalf("resumed.Finish = %v", err)
+			}
+			detail, err := h.admin.RuntimeChange(t.Context(), item, changeID)
+			if err != nil {
+				t.Fatalf("RuntimeChange = %v", err)
+			}
+			if len(detail.Versions) != 1 || detail.Change.CurrentVersion != versionID {
+				t.Fatalf("versions = %d current=%s, want 1 version (%s)", len(detail.Versions), detail.Change.CurrentVersion, versionID)
 			}
 		})
 	}
