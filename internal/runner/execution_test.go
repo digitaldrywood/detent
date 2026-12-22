@@ -1066,6 +1066,7 @@ func (a *releaseDeliveryAgent) RunTurn(ctx context.Context, req AgentTurnRequest
 }
 
 func TestNativeReleaseDeliveryWorkspace(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name                                            string
 		wrongBase, movedHead, hookFailure, advancedBase bool
@@ -1077,6 +1078,7 @@ func TestNativeReleaseDeliveryWorkspace(t *testing.T) {
 		{name: "workspace failure records instance decision", hookFailure: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			writer := initRunnerSourceRepo(t)
 			remote := filepath.Join(t.TempDir(), "delivery.git")
 			runRunnerGit(t, writer, "clone", "--bare", writer, remote)
@@ -1156,6 +1158,7 @@ func TestNativeReleaseDeliveryWorkspace(t *testing.T) {
 }
 
 func TestNativeStartupRecoveryTracksActualProviderTurn(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name          string
 		startedTurn   bool
@@ -1166,6 +1169,7 @@ func TestNativeStartupRecoveryTracksActualProviderTurn(t *testing.T) {
 		{name: "started turn without ID", startedTurn: true, missingTurnID: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			startedTurn := test.startedTurn
 			ctx := t.Context()
 			approved := runnerTestPolicy()

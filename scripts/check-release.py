@@ -301,6 +301,41 @@ def full_packages(exclude=(), shard=None):
             }
         )
     present = {pkg for pkg in listed if pkg not in excluded}
+    if os.environ.get("DETENT_FULL_SKIP_RACE_COVERED") == "true" and shard is None:
+        mod = "github.com/digitaldrywood/detent/"
+        markers = (
+            "testing.Short()",
+            "pgtest",
+            "hubtest",
+            "hubfixture",
+            "pgstoretest",
+            "NativeChangePostgres",
+            "DispatchPostgres",
+            "DETENT_TEST_POSTGRES",
+            "ScenarioPostgres",
+            "newNativeChangeHub",
+        )
+        filtered = set()
+        for pkg in present:
+            rel = pkg[len(mod):] if pkg.startswith(mod) else "."
+            if not os.path.isdir(rel):
+                filtered.add(pkg)
+                continue
+            needs_full = False
+            for fname in os.listdir(rel):
+                if not fname.endswith("_test.go"):
+                    continue
+                try:
+                    content = open(os.path.join(rel, fname), "r", encoding="utf-8", errors="ignore").read()
+                except OSError:
+                    needs_full = True
+                    break
+                if any(m in content for m in markers):
+                    needs_full = True
+                    break
+            if needs_full:
+                filtered.add(pkg)
+        present = filtered
     ordered = [pkg for pkg in FULL_PRIORITY_PACKAGES if pkg in present]
     prioritized = set(ordered)
     ordered.extend(pkg for pkg in listed if pkg in present and pkg not in prioritized)

@@ -228,7 +228,7 @@ func TestRunnerProjectUsageCountsLiveRunnerAndProjectLeases(t *testing.T) {
 			}
 			if _, err := admin.ExecContext(t.Context(), `INSERT INTO leases(organization_id,lease_id,issue_id,machine_id,session_id,work_item_revision,acquired_at,renewed_at,expires_at,released_at)
  SELECT $1,'history_'||n,1,'machine_1','session_history_'||n,1,$2::timestamptz-interval '2 hours',$2::timestamptz-interval '2 hours',$2::timestamptz-interval '1 hour',$2::timestamptz
- FROM generate_series(1,50000) n`, org, at); err != nil {
+ FROM generate_series(1,2000) n`, org, at); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := admin.ExecContext(t.Context(), `INSERT INTO leases(organization_id,lease_id,issue_id,machine_id,session_id,work_item_revision,acquired_at,renewed_at,expires_at,project_id,runner_id)

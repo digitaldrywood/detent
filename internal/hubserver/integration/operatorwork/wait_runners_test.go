@@ -2094,13 +2094,16 @@ func TestWaitForRunnerChangesExpiredLandingLeaseRenewal(t *testing.T) {
 
 	advanceRunnersOnline([]string{r4.runnerID, filler.runnerID}, 12*time.Minute)
 
-	for i := range 199 {
-		ver := fmt.Sprintf("0.210.%d", i+1)
-		if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
-			return w.ReplaceRunnerUpdateObservation(t.Context(), filler.runnerID, makeVerifiedUpdateObservation(ver, clk.Now()))
-		}); err != nil {
-			t.Fatalf("filler update %d: %v", i, err)
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		for i := range 199 {
+			ver := fmt.Sprintf("0.210.%d", i+1)
+			if err := w.ReplaceRunnerUpdateObservation(t.Context(), filler.runnerID, makeVerifiedUpdateObservation(ver, clk.Now())); err != nil {
+				return fmt.Errorf("filler update %d: %w", i, err)
+			}
 		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 
 	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
