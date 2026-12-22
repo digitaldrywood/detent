@@ -183,7 +183,7 @@ func ValidateValidatorReviewEvidence(scope hubscope.NativeScope, change tracker.
 	if current.Runtime != nil && current.Runtime.Activity != nil {
 		currentSession = current.Runtime.Activity.SessionID
 	}
-	validSession := current.Identity != nil && (current.Identity.Role == "code" || current.Identity.Role == "rework") && (audit || currentSession != result.SessionID)
+	validSession := current.Identity != nil && isReviewAuthorityRole(current.Identity.Role) && (audit || currentSession != result.SessionID)
 	if landingAudit {
 		validSession = validLandingAuditRuntime(current)
 	}
@@ -221,6 +221,15 @@ func ValidateValidatorReviewEvidence(scope hubscope.NativeScope, change tracker.
 		return "", invalid("acceptance validation requires a passing implementation review before acceptance", "implementation_review")
 	}
 	return current.MachineID, nil
+}
+
+func isReviewAuthorityRole(role string) bool {
+	switch role {
+	case "code", "rework", "security_audit", "review", "validator":
+		return true
+	default:
+		return false
+	}
 }
 
 func validLandingAuditRuntime(current tracker.NativeRunData) bool {
