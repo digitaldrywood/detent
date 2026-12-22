@@ -123,6 +123,7 @@ func TestRecordSourceValidationInitialRuntimeUsesValidationPhase(t *testing.T) {
 		{name: "scheduler fallback"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHub(t, true)
 			issue := h.createInProgress(t, "Source validation")
 			h.claim(t, issue.ID)
@@ -162,6 +163,7 @@ func TestNativeUnresponsiveRetirementStopsRenewal(t *testing.T) {
 		{name: "Hub lease expires during provider retirement", providerFailure: true, expireLease: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			testNativeUnresponsiveRetirementStopsRenewal(t, tc.providerFailure, tc.expireLease, tc.overlap)
 		})
 	}
@@ -1226,6 +1228,7 @@ func TestNativePublicationFailureReleasesMovedItem(t *testing.T) {
 		{name: "revoked in place", state: "In Progress", revoked: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHubTransport(t, "In Review", []tracker.NativeState{
 				{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}},
 				{Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo", "Blocked"}},
@@ -1306,6 +1309,7 @@ func TestNativeRejectedCompletionReleasesClaim(t *testing.T) {
 		{"accepted runtime unavailable", "event_validation", "lookup"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			category := test.category
 			h := newNativeChangeHubTransport(t, "In Review", []tracker.NativeState{
 				{Name: "In Progress", Dispatchable: true, Transitions: []string{"Done"}},
@@ -1451,6 +1455,7 @@ func TestNativeUsageRejectionKeepsCompletionEvidence(t *testing.T) {
 		{name: "untyped refusal from an older Hub drops usage", rejection: tracker.PublicationRejection{Category: "event_validation"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			testNativeUsageRejectionKeepsCompletionEvidence(t, test.rejection, test.wantUsage)
 		})
 	}
@@ -1536,6 +1541,7 @@ func TestNativeTerminalReleaseOutlivesSpentCompletionBudget(t *testing.T) {
 		{name: "worker close", worker: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHubTransport(t, "In Review", []tracker.NativeState{
 				{Name: "In Progress", Dispatchable: true, Transitions: []string{"Done"}},
 				{Name: "Done", Terminal: true},
@@ -1611,6 +1617,7 @@ func TestNativeRejectedReviewCheckpointReleasesClaim(t *testing.T) {
 		{name: "transient checkpoint publication", transient: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHubTransport(t, "In Review", []tracker.NativeState{
 				{Name: "In Progress", Dispatchable: true, Transitions: []string{"Done"}},
 				{Name: "Done", Terminal: true},
@@ -2403,6 +2410,7 @@ func TestRuntimeFlushPreservesNewerBufferedEvidence(t *testing.T) {
 		{name: "validation", observation: tracker.NativeRuntimeObservation{Validation: &gate.CommandResult{Command: "go test ./internal/example", HeadSHA: strings.Repeat("a", 40), TreeSHA: strings.Repeat("b", 40), DurationNS: 1, ExitCode: 0}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHub(t, true)
 			issue := h.createInProgress(t, "Retain buffered runtime evidence")
 			h.claim(t, issue.ID)
