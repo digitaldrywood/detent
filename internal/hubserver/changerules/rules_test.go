@@ -172,3 +172,120 @@ func TestValidateValidatorReviewEvidenceImplementationReviewOrder(t *testing.T) 
 		})
 	}
 }
+
+func TestValidateValidatorReviewEvidencePostImplementRoles(t *testing.T) {
+	t.Parallel()
+
+	const (
+		machineID = tracker.MachineID("machine_1")
+		versionID = "ver_1"
+		repo      = "example-org/example-project"
+		baseSHA   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		headSHA   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		diffSHA   = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+		fencing   = tracker.FencingToken(7)
+	)
+	scope := hubscope.NativeScope{
+		Organization: "org_1",
+		Project:      "prj_1",
+		Credential:   hubapi.APICredential{Scope: hubapi.APIScopeWorker},
+	}
+	change := tracker.ChangeRequest{ID: "chg_1", WorkItemID: "wi_1", CurrentVersion: versionID}
+	version := tracker.ChangeVersion{
+		ID: versionID,
+		ChangeVersionInput: tracker.ChangeVersionInput{
+			AttemptID:  "att_impl",
+			Repository: repo,
+			BaseSHA:    baseSHA,
+			HeadSHA:    headSHA,
+			Source:     &tracker.ChangeSource{DiffSHA256: diffSHA},
+		},
+		Policy: (policy.Descriptor{
+			SourceRevision: baseSHA,
+			SourceDigest:   policy.Digest([]byte("source")),
+			ConfigDigest:   policy.Digest([]byte("config")),
+			Gates: policy.Gates{
+				Kind:            "command",
+				PlanReview:      "human",
+				PlanStopDigest:  policy.Digest([]byte("Plan Review")),
+				AutomatedReview: gate.AutomatedReviewRequired,
+				Validator:       true,
+				MergeMethod:     "squash",
+			},
+		}).WithID(),
+	}
+
+	for _, tc := range []struct {
+		name                 string
+		attemptRole          string
+		implementationReview bool
+		currentSession       int64
+		wantErr              bool
+	}{
+		{name: "review_role_submits_implementation_review", attemptRole: "review", implementationReview: true, currentSession: 15},
+		{name: "security_audit_role_submits_implementation_review", attemptRole: "security_audit", implementationReview: true, currentSession: 15},
+		{name: "validator_role_submits_validator_review", attemptRole: "validator", implementationReview: false, currentSession: 15},
+		{name: "plan_role_rejected", attemptRole: "plan", implementationReview: true, currentSession: 15, wantErr: true},
+		{name: "merge_role_rejected", attemptRole: "merge", implementationReview: true, currentSession: 15, wantErr: true},
+		{name: "same_session_rejected", attemptRole: "review", implementationReview: true, currentSession: 30, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			evidence := changerules.ValidatorReviewEvidence{
+				Issue:         tracker.NativeIssue{Body: "Summary"},
+				SourceSession: 10,
+				SourceMachine: string(machineID),
+				Current: tracker.NativeRunData{
+					AttemptID:    "att_resumed",
+					MachineID:    machineID,
+					FencingToken: fencing,
+					Identity:     &tracker.NativeExecutionIdentity{Role: tc.attemptRole},
+					Runtime:      &tracker.NativeRuntimeObservation{Activity: &workflowmetrics.ActivityProfile{SessionID: tc.currentSession}},
+				},
+			}
+			result := &gate.ValidatorResult{
+				VersionID:  versionID,
+				SessionID:  30,
+				Submitted:  true,
+				Repository: repo,
+				BaseSHA:    baseSHA,
+				HeadSHA:    headSHA,
+				DiffDigest: diffSHA,
+				Score:      1,
+				Verdict:    gate.ValidatorVerdictPass,
+			}
+			req := tracker.ReviewChange{
+				Mutation: tracker.Mutation{FencingToken: fencing},
+				Decision: "approved",
+			}
+			if tc.implementationReview {
+				req.ImplementationReview = result
+			} else {
+				req.Validator = result
+				evidence.Reviews = []tracker.ChangeReview{{
+					Decision:         "approved",
+					SessionMachineID: machineID,
+					ImplementationReview: &gate.ValidatorResult{
+						SessionID: 20,
+						Verdict:   gate.ValidatorVerdictPass,
+					},
+				}}
+			}
+			gotMachine, err := changerules.ValidateValidatorReviewEvidence(scope, change, version, req, evidence, func(err error, _, _ string) error {
+				return err
+			})
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("ValidateValidatorReviewEvidence(role=%q) = (%q, nil), want error", tc.attemptRole, gotMachine)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ValidateValidatorReviewEvidence(role=%q) error = %v, want nil", tc.attemptRole, err)
+			}
+			if gotMachine != machineID {
+				t.Fatalf("machine = %q, want %q", gotMachine, machineID)
+			}
+		})
+	}
+}
