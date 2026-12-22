@@ -93,21 +93,25 @@ func (r *Runner) generateTextTurn(ctx context.Context, backend AgentBackend, req
 }
 
 func (r *Runner) generateTextTurnResult(ctx context.Context, backend AgentBackend, request AgentTurnRequest, execution Execution, backendKind string, maxBytes int, onUpdate AgentUpdateHandler) (string, AgentTurnResult, error) {
-	text, _, _, _, result, err := r.generateTextTurnCore(ctx, backend, request, execution, backendKind, maxBytes, false, "", onUpdate)
+	text, _, _, _, result, err := r.generateTextTurnCore(ctx, backend, request, execution, backendKind, maxBytes, false, "", "", onUpdate)
 	return text, result, err
 }
 
-func (r *Runner) generateBoundedTextTurn(ctx context.Context, backend AgentBackend, request AgentTurnRequest, execution Execution, backendKind string, maxBytes int, spillDir string, onUpdate AgentUpdateHandler) (string, bool, int, string, error) {
-	text, truncated, totalBytes, spillPath, _, err := r.generateTextTurnCore(ctx, backend, request, execution, backendKind, maxBytes, true, spillDir, onUpdate)
+func (r *Runner) generateBoundedTextTurn(ctx context.Context, backend AgentBackend, request AgentTurnRequest, execution Execution, backendKind string, maxBytes int, spillDir string, processWorkspace string, onUpdate AgentUpdateHandler) (string, bool, int, string, error) {
+	text, truncated, totalBytes, spillPath, _, err := r.generateTextTurnCore(ctx, backend, request, execution, backendKind, maxBytes, true, spillDir, processWorkspace, onUpdate)
 	return text, truncated, totalBytes, spillPath, err
 }
 
-func (r *Runner) generateTextTurnCore(ctx context.Context, backend AgentBackend, request AgentTurnRequest, execution Execution, backendKind string, maxBytes int, boundOnLimit bool, spillDir string, onUpdate AgentUpdateHandler) (string, bool, int, string, AgentTurnResult, error) {
+func (r *Runner) generateTextTurnCore(ctx context.Context, backend AgentBackend, request AgentTurnRequest, execution Execution, backendKind string, maxBytes int, boundOnLimit bool, spillDir string, processWorkspace string, onUpdate AgentUpdateHandler) (string, bool, int, string, AgentTurnResult, error) {
 	if err := reconcilePendingUsage(ctx, execution); err != nil {
 		return "", false, 0, "", AgentTurnResult{}, err
 	}
 	request.activeScratchDir = nil
-	ctx, finish := (AgentProcessRequest{Workspace: request.Workspace, TempDir: request.TempDir}).OwnProviderLaunch(ctx)
+	ownerWorkspace := strings.TrimSpace(processWorkspace)
+	if ownerWorkspace == "" {
+		ownerWorkspace = request.Workspace
+	}
+	ctx, finish := (AgentProcessRequest{Workspace: ownerWorkspace, TempDir: request.TempDir}).OwnProviderLaunch(ctx)
 	startedAt := time.Now().UTC()
 	if r != nil && r.now != nil {
 		startedAt = r.now().UTC()
