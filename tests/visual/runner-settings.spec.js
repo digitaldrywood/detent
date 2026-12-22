@@ -1,18 +1,14 @@
 const { test, expect } = require("@playwright/test");
 const { startHostedHub, STARTUP_TIMEOUT_MS } = require("./hosted-hub");
 
-test.describe.configure({ mode: "serial" });
-
 let hub;
 
-test.beforeAll(async () => {
+test.beforeEach(async ({}, testInfo) => {
   test.setTimeout(STARTUP_TIMEOUT_MS + 30_000);
-  hub = await startHostedHub("runner-settings", {
-    env: { DETENT_HOSTED_BROWSER_RUNNER: "1", DETENT_HOSTED_BROWSER_RUNNER_CAPACITY: "1" },
-  });
+  hub = await startHostedHub("runner-settings", { env: { DETENT_HOSTED_BROWSER_RUNNER: "1", ...(testInfo.title.startsWith("capacity settings") ? { DETENT_HOSTED_BROWSER_RUNNER_CAPACITY: "1" } : {}) } });
 });
 
-test.afterAll(async () => { await hub?.stop(); });
+test.afterEach(async () => { await hub?.stop(); });
 
 test("runner page saves through the fleet and persists routing after reload", async ({ page }) => {
   await page.goto(hub.fixture.accounts.owner);

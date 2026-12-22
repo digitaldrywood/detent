@@ -106,8 +106,6 @@ func fixtureClient(client *Client) *clientFixture {
 
 func emptyProcessSource(context.Context, string) ([]int, error) { return nil, nil }
 
-const maxResponseBytes = 1 << 20
-
 type nativeCapabilities struct {
 	MinimumRunnerVersion string   `json:"minimum_runner_version"`
 	Version              string   `json:"version"`

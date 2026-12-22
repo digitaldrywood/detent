@@ -175,12 +175,6 @@ func newNativeChangeHub(t *testing.T, inMemory ...bool) *nativeChangeHub {
 	}, len(inMemory) > 0 && inMemory[0])
 }
 
-// newNativeChangeHubWithStates builds the hub with a given workflow and the
-// review lane the orchestrator is configured with.
-func newNativeChangeHubWithStates(t *testing.T, review string, states []tracker.NativeState, repositoryBackend ...hubserver.ReconcileBackend) *nativeChangeHub {
-	return newNativeChangeHubTransport(t, review, states, false, repositoryBackend...)
-}
-
 func newNativeChangeHubTransport(t *testing.T, review string, states []tracker.NativeState, inMemory bool, repositoryBackend ...hubserver.ReconcileBackend) *nativeChangeHub {
 	t.Helper()
 	return newNativeChangeHubDependencies(t, review, states, inMemory, false, repositoryBackend...)
@@ -399,41 +393,6 @@ func (h *nativeChangeHub) candidates(t *testing.T) []connector.Issue {
 		t.Fatal(err)
 	}
 	return candidates
-}
-
-// complete moves the item the way the orchestrator's lane ledger does after a
-// native run reports its change: along the hub workflow, through the adapter,
-// while the claim is still held, and then releases the claim.
-func (h *nativeChangeHub) complete(t *testing.T, issueID string, change *runner.NativeChange, allowLanding ...bool) {
-	t.Helper()
-	if change == nil {
-		t.Fatal("the run reported no native change")
-	}
-	states, err := h.connector.WorkflowStates(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	current, err := h.native.Issue(t.Context(), tracker.NativeWorkItemID(issueID))
-	if err != nil {
-		t.Fatal(err)
-	}
-	target, ok := connector.CompletionLane(states, current.State, h.review, change.Changed || change.VersionError != "")
-	if landing, allowed := connector.CompletionLane(states, current.State, "Merging", true); len(allowLanding) > 0 && allowLanding[0] && change.Changed && change.Reviewed && allowed {
-		for _, state := range states {
-			if state.Name == landing && state.Dispatchable {
-				target, ok = landing, true
-			}
-		}
-	}
-	if !ok {
-		t.Fatalf("no completion lane out of %s", current.State)
-	}
-	if err := h.connector.UpdateIssueState(t.Context(), issueID, target); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.scheduler.ReleaseClaim(t.Context(), issueID, "completed"); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func (h *nativeChangeHub) state(t *testing.T, issueID string) string {

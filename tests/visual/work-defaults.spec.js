@@ -11,7 +11,7 @@ const test = base.extend({
     } finally {
       await hub.stop();
     }
-  }, { scope: "worker", timeout: STARTUP_TIMEOUT_MS }],
+  }, { timeout: STARTUP_TIMEOUT_MS }],
 });
 
 async function openWork(page, route, instance) {
