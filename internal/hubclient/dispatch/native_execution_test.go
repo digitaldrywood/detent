@@ -43,6 +43,7 @@ func TestControllerRetirementSettlesUnstartedClaim(t *testing.T) {
 		{name: "admitted execution", execution: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHub(t, true)
 			issue := h.createInProgress(t, "Return the unstarted claim")
 			h.claim(t, issue.ID)
@@ -70,6 +71,7 @@ func TestControllerRetirementSettlesUnstartedClaim(t *testing.T) {
 func TestRetiredControllerCannotClaim(t *testing.T) {
 	for _, phase := range []string{"before claim", "accepted response", "resumed"} {
 		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHub(t, true)
 			issue := h.createInProgress(t, "Claim only from the active controller")
 			if err := h.scheduler.ensureNativeMachine(t.Context(), h.connector); err != nil {
@@ -299,6 +301,7 @@ func TestNativeMissingClaimNeverRunsUnguarded(t *testing.T) {
 func TestDedicatedClaimRenewalDoesNotWaitForOtherWork(t *testing.T) {
 	for _, operation := range []string{"change read", "machine report", "request budget"} {
 		t.Run(operation, func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHubTransport(t, "In Review", []tracker.NativeState{{Name: "In Progress", Dispatchable: true}}, true)
 			issue := h.createInProgress(t, "Independent renewal")
 			h.claim(t, issue.ID)
@@ -979,6 +982,7 @@ func TestNativeGuardDeadlineAndRenewal(t *testing.T) {
 func TestDedicatedClaimRenewalPreservesFencingDuringReadmission(t *testing.T) {
 	for _, outcome := range []string{"rejected during admission", "revoked during active work", "rejected after replacement", "acknowledged after replacement", "acknowledged after newer renewal", "capacity renewal after replacement", "revoked", "expired runtime"} {
 		t.Run(outcome, func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHubTransport(t, "In Review", []tracker.NativeState{{Name: "In Progress", Dispatchable: true}}, true)
 			issue := h.createInProgress(t, "Fenced renewal")
 			h.claim(t, issue.ID)

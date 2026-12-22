@@ -96,6 +96,7 @@ func (e *finalizingDiffExecution) SetDiffSource(source AttemptDiffSource) {
 }
 
 func TestCompletedNativeFinalizationDiff(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name          string
 		commit        bool
@@ -112,6 +113,7 @@ func TestCompletedNativeFinalizationDiff(t *testing.T) {
 		{name: "merge advances the finalized phase head", mergeAdvanced: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			directory := initRunnerSourceRepo(t)
 			base := strings.TrimSpace(runRunnerGit(t, directory, "rev-parse", "HEAD"))
 			attemptDiffFile(t, directory, "implementation.go", "package example\n")
@@ -383,6 +385,7 @@ func (e *retryStepExecution) Step(ctx context.Context, binding tracker.NativeSte
 }
 
 func TestNativeCompletedTurnRetry(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name, stage                                 string
 		changedSource, changedPolicy, changedReview bool
@@ -404,6 +407,7 @@ func TestNativeCompletedTurnRetry(t *testing.T) {
 		{name: "rejected review", stage: "publication", rejectedReview: true, turns: 2, commits: 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			message := "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
 			backend := &completedExecutionWorkspace{retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Branch: "native"}, recoveryStates: []workspace.RecoveryState{{HeadSHA: "completed-head", WorkspaceFingerprint: "completed-digest", DiffStat: workspace.DiffStat{TreeSHA: strings.Repeat("a", 40)}}}}}}
 			var independentBase string
@@ -547,6 +551,7 @@ func (w *restoredRebaseWorkspace) PreserveIssue(ctx context.Context, issue works
 }
 
 func TestRecoveredIncompleteSourceReturnsToImplementation(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name       string
 		rebase     bool
@@ -559,6 +564,7 @@ func TestRecoveredIncompleteSourceReturnsToImplementation(t *testing.T) {
 		{name: "paused rebase without confirmed retention", rebase: true, inspection: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			testRecoveredIncompleteSource(t, test.rebase, test.inspection, test.retained)
 		})
 	}
@@ -664,6 +670,7 @@ func testRecoveredIncompleteSource(t *testing.T, rebase, lostInspection, retaine
 }
 
 func TestIncompleteSourceFallsBackToFreshTurnWhenResumeUnsupported(t *testing.T) {
+	t.Parallel()
 	ownershipErr := wrapProviderLaunchOwnershipError(errors.New("hub worker finish failed"))
 	for _, test := range []struct {
 		name               string
@@ -687,6 +694,7 @@ func TestIncompleteSourceFallsBackToFreshTurnWhenResumeUnsupported(t *testing.T)
 		{name: "cancelled context aborts instead of fresh fallback", status: workspace.MergePrepareStatusDirty, verifyErr: ErrAgentResumeUnavailable, cancelCtx: true, wantErr: context.Canceled},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			info := workspace.Info{Path: t.TempDir(), Branch: "native"}
 			dirty := workspace.RecoveryState{HeadSHA: "completed-head", WorkspaceFingerprint: "dirty-digest", TrackedPaths: []string{"example.go"}}
 			backend := &completedExecutionWorkspace{
@@ -797,6 +805,7 @@ func (b *completedTurnBackend) RunTurn(ctx context.Context, request AgentTurnReq
 }
 
 func TestCompletedNativeTurnFinalization(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name               string
 		auditWait          bool
@@ -852,6 +861,7 @@ func TestCompletedNativeTurnFinalization(t *testing.T) {
 		{name: "operator stop cancels long validation", operatorStop: true, validationDelay: 2 * time.Minute},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				if test.expired {
@@ -1061,6 +1071,7 @@ func TestCompletedNativeTurnFinalization(t *testing.T) {
 }
 
 func TestCompletedNativeTurnReapFailure(t *testing.T) {
+	t.Parallel()
 	turnFailure := errors.New("implementation failed")
 	for _, test := range []struct {
 		name    string
@@ -1101,6 +1112,7 @@ func TestCompletedNativeTurnReapFailure(t *testing.T) {
 }
 
 func TestNativeImplementTurnDeadlineContinuesUnderSameLease(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		runNativeDeadlineRounds(t, deadlineRoundScenario{})
 	})
@@ -1133,6 +1145,7 @@ func (e *spooledRoundExecution) FinalizeArtifactsWithSpoolCount(ctx context.Cont
 }
 
 func TestRestoredSourceGateRepairSurvivesCompletion(t *testing.T) {
+	t.Parallel()
 	info := workspace.Info{Path: t.TempDir()}
 	source := &completedExecutionWorkspace{
 		retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: info, recoveryStates: []workspace.RecoveryState{{HeadSHA: "head"}}}},
@@ -1160,6 +1173,7 @@ func TestRestoredSourceGateRepairSurvivesCompletion(t *testing.T) {
 }
 
 func TestArtifactsSealAfterCorrectiveRound(t *testing.T) {
+	t.Parallel()
 	info := workspace.Info{Path: t.TempDir()}
 	source := &completedExecutionWorkspace{retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: info, recoveryStates: []workspace.RecoveryState{{HeadSHA: "head"}}}}}
 	execution := &spooledRoundExecution{}
@@ -1193,6 +1207,7 @@ func TestArtifactsSealAfterCorrectiveRound(t *testing.T) {
 }
 
 func TestArtifactsSealAfterAvailabilityCancellation(t *testing.T) {
+	t.Parallel()
 	info := workspace.Info{Path: t.TempDir()}
 	source := &completedExecutionWorkspace{retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: info, recoveryStates: []workspace.RecoveryState{{HeadSHA: "head"}}}}}
 	execution := &spooledRoundExecution{availability: time.Now()}
@@ -1533,6 +1548,7 @@ func TestAdvanceFinalizedDiffBasePreservesUnchangedPublishedSource(t *testing.T)
 }
 
 func TestNativeImplementationSessionCeilingOutcomes(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name     string
 		scenario deadlineRoundScenario
