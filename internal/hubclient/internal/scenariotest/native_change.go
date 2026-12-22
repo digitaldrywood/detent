@@ -17,14 +17,12 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/connector/github"
@@ -41,14 +39,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/policy"
-	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
-	"github.com/digitaldrywood/detent/internal/runnersession"
-	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
-	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehub"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -3438,58 +3432,6 @@ func nativeChangeGitWithContext(ctx context.Context, t *testing.T, dir string, a
 	}
 }
 
-func PublicationFixtureKeepsLeaseUntilHandoff(t *testing.T, factories Constructors) {
-	t.Parallel()
-	h := NewScenarioHub(t, factories, true)
-	issue := h.CreateInProgress(t, "Publication handoff")
-	h.Claim(t, issue.ID)
-	owner := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
-	stopGuard := func() {}
-	fixture := &nativePublicationFixtureExecution{OwnedExecution: owner, keepGuard: func(stop func()) {
-		stopGuard = sync.OnceFunc(stop)
-		t.Cleanup(stopGuard)
-	}}
-	guarded, returned, err := fixture.Guard(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer returned()
-	if err := fixture.Start(guarded, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := fixture.Finish(guarded, "interrupted"); err != nil {
-		t.Fatal(err)
-	}
-	returned()
-	for i, now := 0, time.Now(); i < 4; i++ {
-		now = now.Add(h.Scheduler.LeaseDuration() / 5)
-		SetSchedulerNow(h.Scheduler, now)
-		_, renewErr := h.Scheduler.RenewClaim(t.Context(), issue.ID, now)
-		if err := errors.Join(renewErr, fixture.Validate(guarded)); err != nil {
-			t.Fatalf("publication guard did not retain renewable authority: %v", err)
-		}
-	}
-	if guarded.Err() != nil {
-		t.Errorf("runner return stopped the publication guard: %v", context.Cause(guarded))
-	}
-	stopGuard()
-	if !errors.Is(guarded.Err(), context.Canceled) {
-		t.Fatalf("handoff left the old guard running: %v", guarded.Err())
-	}
-	if err := h.Native.Release(t.Context(), owner.Claim.Lease, "released"); err != nil {
-		t.Fatalf("publication handoff lost its lease: %v", err)
-	}
-}
-
-func (e *nativePublicationFixtureExecution) Guard(ctx context.Context) (context.Context, func(), error) {
-	guarded, stop, err := e.OwnedExecution.Guard(ctx)
-	if err != nil || e.keepGuard == nil {
-		return guarded, stop, err
-	}
-	e.keepGuard(stop)
-	return guarded, func() {}, nil
-}
-
 func (h *NativeChangeHub) latestRuntimeEvidence(t *testing.T, item tracker.NativeWorkItemID) (tracker.NativeRuntimeEvidence, error) {
 	t.Helper()
 	recovery, err := h.Admin.Recovery(t.Context(), item)
@@ -3525,187 +3467,9 @@ func (h *NativeChangeHub) latestRuntimeEvidence(t *testing.T, item tracker.Nativ
 	return evidence, nil
 }
 
-func (h *NativeChangeHub) CompletedSession(t *testing.T, ctx context.Context, execution runner.Execution, role string) int64 {
-	t.Helper()
-	sessions := api.NewRunnerSessions(h.Native)
-	ctx = sessions.BindExecution(ctx, execution)
-	started := h.Clock()
-	identity := agentidentity.Configured("codex", "codex", "", role, "test", "openai", "", "", started)
-	id, err := sessions.StartSession(ctx, store.SessionStart{ProjectID: "local", IssueID: string(execution.Recovery().Lease.WorkItemID), StartedAt: started, RequestedModel: "test", Model: "test", AgentBackendID: "codex", AgentBackendKind: "codex", AgentRole: role, RuntimeIdentity: identity})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var snapshot runnersession.Snapshot
-	if err := h.Native.Transport().Request(ctx, http.MethodGet, h.Native.Scope()+"/runner-sessions/"+strconv.FormatInt(id, 10), nil, &snapshot); err != nil {
-		t.Fatal(err)
-	}
-	if snapshot.ID != id {
-		t.Fatalf("session snapshot identity changed: got=%d want=%d", snapshot.ID, id)
-	}
-	completed := snapshot.Start.StartedAt.Add(time.Microsecond)
-	finalization := &sessionmodel.Finalization{
-		SessionID: id,
-		Finish:    store.SessionFinish{Turns: 1, CompletedAt: completed, FinalState: "completed", RuntimeIdentity: identity},
-		Usage:     store.UsageEvent{ProjectID: snapshot.Start.ProjectID, IssueID: snapshot.Start.IssueID, SessionID: id, StartedAt: snapshot.Start.StartedAt, FinishedAt: completed, Outcome: "completed", Model: snapshot.Start.Model},
-		Phase:     &store.WorkflowPhaseEvent{ProjectID: snapshot.Start.ProjectID, IssueID: snapshot.Start.IssueID, SessionID: id, StartedAt: snapshot.Start.StartedAt, FinishedAt: completed, PhaseType: store.WorkflowPhaseTypeAgentSession, PhaseName: "agent_active", Status: "completed", Turns: 1},
-	}
-	if err := sessions.ReconcileSessionFinalization(ctx, id, finalization); err != nil {
-		t.Fatal(err)
-	}
-	return id
-}
-
 func NewScenarioHub(t *testing.T, factories Constructors, memory ...bool) *NativeChangeHub {
 	t.Helper()
 	return NewNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, len(memory) > 0 && memory[0], false, hubserver.Config{InitialAdminToken: []byte(NativeChangeAdminToken)}, factories)
-}
-
-func FixtureArtifactConfiguration(t testing.TB, scheduler *Scheduler, service string, bytes int64) {
-	t.Helper()
-	fixture := FixtureClient(scheduler.Transport())
-	fixture.mu.Lock()
-	defer fixture.mu.Unlock()
-	fixture.Config.ArtifactServiceID, fixture.Config.ArtifactBytes = service, bytes
-}
-
-// ConversationStubWorkspace is the smallest workspace backend the runner
-// accepts; the conversation turn never touches a repository.
-type ConversationStubWorkspace struct {
-	Info workspace.Info
-}
-
-func (w *ConversationStubWorkspace) Create(_ context.Context, issue workspace.Issue) (workspace.Info, error) {
-	info := w.Info
-	info.Branch = issue.BranchName
-	return info, nil
-}
-
-func (w *ConversationStubWorkspace) Cleanup(context.Context, string) error { return nil }
-
-func (w *ConversationStubWorkspace) BeforeRun(context.Context, workspace.Info, workspace.Issue) error {
-	return nil
-}
-
-func (w *ConversationStubWorkspace) AfterRun(context.Context, workspace.Info, workspace.Issue) {}
-
-func (w *ConversationStubWorkspace) DiffStat(context.Context, workspace.Info, workspace.Issue) (workspace.DiffStat, error) {
-	return workspace.DiffStat{}, nil
-}
-
-func (w *ConversationStubWorkspace) RecoveryState(context.Context, workspace.Info, workspace.Issue) (workspace.RecoveryState, error) {
-	return workspace.RecoveryState{HeadSHA: strings.Repeat("a", 40), WorkspaceFingerprint: strings.Repeat("b", 64), BaseFingerprint: strings.Repeat("c", 64)}, nil
-}
-
-type NativeCapabilities struct {
-	MinimumRunnerVersion string   `json:"minimum_runner_version"`
-	Version              string   `json:"version"`
-	ProtocolMajors       []int    `json:"protocol_majors"`
-	EventSchemas         []int    `json:"event_schema_versions"`
-	Features             []string `json:"features"`
-}
-
-const reviewFixturePID = 4242
-
-func ReapReviewFixtureProcess(_ context.Context, identity procgroup.Identity, _ time.Duration) (procgroup.TerminationOutcome, error) {
-	if identity.PID != 0 && (identity.PID != reviewFixturePID || identity.GroupID != reviewFixturePID) {
-		return "", errors.New("unexpected process registered by the review fixture")
-	}
-	return procgroup.TerminationOutcomeAlreadyExited, nil
-}
-
-type ReviewAgent struct {
-	CommittingAgent
-	FailStage          string
-	Available          atomic.Bool
-	failureCommitted   atomic.Bool
-	retryRelease       sync.Once
-	RetryReleased      chan struct{}
-	SourceCalls        atomic.Int32
-	SourceWorkspace    atomic.Pointer[string]
-	ValidatorWorkspace atomic.Pointer[string]
-	securityCalls      atomic.Int32
-	securityPrompt     atomic.Pointer[string]
-	ValidatorCalls     atomic.Int32
-	Malformed          bool
-	SecurityVerdict    string
-}
-
-func NewReviewAgent() *ReviewAgent {
-	return &ReviewAgent{CommittingAgent: CommittingAgent{Staged: true, Complete: true, Validator: "pass"}, FailStage: "unused", RetryReleased: make(chan struct{})}
-}
-
-func (a *ReviewAgent) SecurityCalls() int32    { return a.securityCalls.Load() }
-func (a *ReviewAgent) SecurityPrompt() *string { return a.securityPrompt.Load() }
-
-func (a *ReviewAgent) RunTurn(ctx context.Context, request runner.AgentTurnRequest, update runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
-	if handled, err := testsupport.ReplyToRoundVerdict(request, update); handled {
-		return runner.AgentTurnResult{}, err
-	}
-	stage := ""
-	switch {
-	case strings.Contains(request.Prompt, "independent Detent implementation reviewer"):
-		stage = "source"
-		a.SourceCalls.Add(1)
-		a.SourceWorkspace.Store(&request.Workspace)
-	case strings.Contains(request.Prompt, "Detent validator-agent"):
-		stage = "validator"
-		a.ValidatorCalls.Add(1)
-		a.ValidatorWorkspace.Store(&request.Workspace)
-	case request.ReadOnly:
-		stage = "security"
-		a.securityCalls.Add(1)
-		a.securityPrompt.Store(&request.Prompt)
-	}
-	if stage == a.FailStage && !a.Available.Load() {
-		if a.failureCommitted.CompareAndSwap(false, true) {
-			return runner.AgentTurnResult{}, errors.New("temporary provider startup failure")
-		}
-		select {
-		case <-a.RetryReleased:
-		case <-ctx.Done():
-			return runner.AgentTurnResult{}, context.Cause(ctx)
-		}
-	}
-	if stage == "validator" && a.Malformed {
-		if err := update(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: "invalid validator decision"}); err != nil {
-			return runner.AgentTurnResult{}, err
-		}
-		return runner.AgentTurnResult{ThreadID: "validator-thread", TurnID: "validator-turn"}, nil
-	}
-	if stage == "security" {
-		if err := update(runner.AgentUpdate{Type: runner.AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: reviewFixturePID, GroupID: reviewFixturePID, StartedAt: time.Now()}}); err != nil {
-			return runner.AgentTurnResult{}, err
-		}
-		output := `{"verdict":"pass","summary":"Reviewed immutable source","findings":[]}`
-		if a.SecurityVerdict == "rework" {
-			output = `{"verdict":"fail","summary":"Authorization bypass","findings":[{"id":"auth","severity":"p1","certainty":"confirmed","body":"Authorization bypass","path":"source.go"}]}`
-		}
-		if err := update(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: output}); err != nil {
-			return runner.AgentTurnResult{}, err
-		}
-		return runner.AgentTurnResult{ThreadID: "security-thread", TurnID: "security-turn", AuthenticationMode: "api_key"}, nil
-	}
-	return a.CommittingAgent.RunTurn(ctx, request, update)
-}
-
-func (a *ReviewAgent) ReleaseRetry() {
-	a.retryRelease.Do(func() {
-		a.Available.Store(true)
-		close(a.RetryReleased)
-	})
-}
-
-func (a *ReviewAgent) RunTurnWithTools(ctx context.Context, request runner.AgentTurnRequest, _ []runner.AgentTool, handler runner.AgentToolHandler, update runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
-	if strings.Contains(request.Prompt, "Detent validator-agent") && !a.Malformed && (a.FailStage != "validator" || a.Available.Load()) && !strings.Contains(request.Prompt, `receipt_id="`) && handler != nil {
-		arguments, _ := json.Marshal(map[string]string{"command": "test -d .git"})
-		if result, err := handler(ctx, runner.AgentToolCall{Name: "detent_run_validation", Arguments: arguments}); err == nil {
-			var receipt gate.CommandResult
-			if json.Unmarshal([]byte(result.Content), &receipt) == nil && receipt.ReceiptID != "" && receipt.ExitCode == 0 {
-				request.Prompt += fmt.Sprintf("\nreceipt_id=%q command=%q head=%s tree=%s exit=0\n", receipt.ReceiptID, receipt.Command, receipt.HeadSHA, receipt.TreeSHA)
-			}
-		}
-	}
-	return a.RunTurn(ctx, request, update)
 }
 
 func (h *NativeChangeHub) CandidatesIn(t *testing.T, states ...string) []connector.Issue {
