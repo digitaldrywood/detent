@@ -467,6 +467,7 @@ func TestNativeProgressRequestReplayAndFencing(t *testing.T) {
 			}
 			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", f.worker, event), http.StatusOK)
 			f.release(t)
+			f.now = f.now.Add(2 * tracker.DefaultFailureRetryBaseDelay)
 			claim := func() {
 				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, tracker.NativeClaim{PolicyID: f.policy, WorkItemID: f.issue.WorkItemID, MachineID: f.runner.binding.MachineID, SessionID: hubapi.NewID("session"), TTLSeconds: 600, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration"}})
 				requireNativeStatus(t, response, http.StatusOK)

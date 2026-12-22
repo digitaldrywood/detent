@@ -224,7 +224,7 @@ func TestNativeWorkListLegacyTerminalHistory(t *testing.T) {
 					t.Fatal(err)
 				}
 				board := testBoardWork(readTestWorkBoard(t, t.Context(), fixture.service, scope, savedWorkState{View: "board", CompletedWindow: "24h"}))
-				if board == nil || board.Completed != 2 || board.Cancelled != 0 {
+				if board == nil || board.Done != 2 || board.Completed != 0 || board.Cancelled != 0 {
 					t.Fatalf("board summary=%+v", board)
 				}
 				ctx := changeOperatorContext(t, f.service, f.token, string(fixture.project.OrganizationID))

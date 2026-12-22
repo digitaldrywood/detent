@@ -182,9 +182,15 @@ test("a terminal move removes the card and refreshes the completed count", async
     await page.getByRole("menuitem", { name: "Done", exact: true }).click();
     expect((await saved).ok()).toBe(true);
     await expect(page.getByRole("button", { name: title, exact: true })).toHaveCount(0);
-    await expect(completed).toHaveText("1 shipped · 24h");
+    await expect(completed).toHaveText("0 shipped · 24h");
+    await completed.click();
+    await expect(page.getByTestId("shipped-done")).toHaveText("Total Done in 24 hours: 1");
+    await page.keyboard.press("Escape");
     await page.reload();
-    await expect(completed).toHaveText("1 shipped · 24h");
+    await expect(completed).toHaveText("0 shipped · 24h");
+    await completed.click();
+    await expect(page.getByTestId("shipped-done")).toHaveText("Total Done in 24 hours: 1");
+    await page.keyboard.press("Escape");
     await expect(page.getByRole("button", { name: title, exact: true })).toHaveCount(0);
     await expect(page.getByRole("region", { name: "Done", exact: true })).toHaveCount(0);
     await expect(page.getByRole("region", { name: "Cancelled", exact: true })).toHaveCount(0);

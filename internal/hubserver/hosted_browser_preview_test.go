@@ -549,6 +549,11 @@ func (f *browserHostedFixture) seedBoardDefaults(t *testing.T) {
 		if count, err := coreimport.ImportCoreWorkItems(t.Context(), f.service.database.postgres, input); err != nil || count != int64(len(issues)) {
 			t.Fatalf("historical page import count=%d error=%v", count, err)
 		}
+		for _, issue := range issues {
+			if issue.State == "Done" && issue.ClosedAt != nil {
+				productivitySeedLanding(t.Context(), t, f.service.database.postgres, eventstore.NewContent(f.service.RunDetailStore()), organization, projectID, issue.WorkItemID, *issue.ClosedAt)
+			}
+		}
 		if err := f.service.config.TenantRepository.ReadTenant(t.Context(), organization, corestore.Serving, func(r tenantstore.Reader) error {
 			for _, issue := range issues {
 				row, err := r.WorkItem(t.Context(), projectID, issue.WorkItemID)
