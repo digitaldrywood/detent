@@ -350,6 +350,7 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 	}
 
 	t.Run("RetirePoolSpriteReservation executes exact-key cleanup on failed provisioning", func(t *testing.T) {
+		t.Parallel()
 		f2, scope2, provider2, baseOps2 := newSpritePoolFixture(t, "")
 		setSpriteAllocationFixture(t, f2, 1, 0)
 		if err := baseOps2.ScaleSpritePool(t.Context(), scope2, false); err != nil {
@@ -389,6 +390,7 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 	})
 
 	t.Run("serializes concurrent setup creating with retirement at fixture barrier", func(t *testing.T) {
+		t.Parallel()
 		f3, scope3, provider3, baseOps3 := newSpritePoolFixture(t, "")
 		setSpriteAllocationFixture(t, f3, 1, 0)
 		if err := baseOps3.ScaleSpritePool(t.Context(), scope3, false); err != nil {
@@ -536,6 +538,7 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 	})
 
 	t.Run("preserves existing ownership when enrolled member switches GitHub accounts", func(t *testing.T) {
+		t.Parallel()
 		fSwitch, scopeSwitch, providerSwitch, baseOpsSwitch := newSpritePoolFixture(t, "")
 		setSpriteAllocationFixture(t, fSwitch, 1, 0)
 		if err := baseOpsSwitch.ScaleSpritePool(t.Context(), scopeSwitch, false); err != nil {
@@ -634,6 +637,7 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 	})
 
 	t.Run("rejects ineligible explicit source checkpoint before issuing fork", func(t *testing.T) {
+		t.Parallel()
 		for _, badCheckpoint := range []string{"cp-unlabelled", "cp-recovery", "cp-toolchain", "cp-post-signing-template"} {
 			t.Run(badCheckpoint, func(t *testing.T) {
 				_, scope4, provider4, ops4 := newSpritePoolFixture(t, "")
@@ -738,6 +742,7 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 	})
 
 	t.Run("removing runner during outstanding create preserves uncertainty until delayed key appears", func(t *testing.T) {
+		t.Parallel()
 		fRevoke, scopeRevoke, providerRevoke, baseOpsRevoke := newSpritePoolFixture(t, "")
 		setSpriteAllocationFixture(t, fRevoke, 1, 0)
 		if err := baseOpsRevoke.ScaleSpritePool(t.Context(), scopeRevoke, false); err != nil {
@@ -839,6 +844,7 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 	})
 
 	t.Run("signing ownership updates preserve active unsigned diagnostic and backend isolation until regular heartbeat reloads", func(t *testing.T) {
+		t.Parallel()
 		fObs, scopeObs, providerObs, opsObs := newSpritePoolFixture(t, "")
 		setSpriteAllocationFixture(t, fObs, 1, 0)
 		if err := opsObs.ScaleSpritePool(t.Context(), scopeObs, false); err != nil {
@@ -955,6 +961,7 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 	})
 
 	t.Run("retirement pauses after initial read while creating reservation commits and preserves reservation", func(t *testing.T) {
+		t.Parallel()
 		fRace, scopeRace, providerRace, baseOpsRace := newSpritePoolFixture(t, "")
 		setSpriteAllocationFixture(t, fRace, 1, 0)
 		if err := baseOpsRace.ScaleSpritePool(t.Context(), scopeRace, false); err != nil {
@@ -1041,6 +1048,7 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 	})
 
 	t.Run("failed-provisioning RetirePoolSpriteReservation pauses after initial read while creating reservation commits and preserves reservation", func(t *testing.T) {
+		t.Parallel()
 		fRace, scopeRace, providerRace, baseOpsRace := newSpritePoolFixture(t, "")
 		setSpriteAllocationFixture(t, fRace, 1, 0)
 		if err := baseOpsRace.ScaleSpritePool(t.Context(), scopeRace, false); err != nil {
@@ -1137,6 +1145,7 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 	})
 
 	t.Run("dedicated signing-key endpoint rejects enrolled runner without Sprite membership and creates zero GitHub keys", func(t *testing.T) {
+		t.Parallel()
 		fNoMember, scopeNoMember, _, _ := newSpritePoolFixture(t, "")
 		nonSprite := hubfixture.PrepareRunner(t, fNoMember, runnerauth.Read, runnerauth.Heartbeat)
 		nonSprite.Enroll(t)
@@ -1631,6 +1640,7 @@ func TestProjectSpriteRetirementTruthfulCleanupFailures(t *testing.T) {
 	})
 
 	t.Run("stranded creating key visible on GitHub is deleted by retirement while runner identity still exists", func(t *testing.T) {
+		t.Parallel()
 		f, scope, provider, baseOps := newSpritePoolFixture(t, "")
 		setSpriteAllocationFixture(t, f, 1, 0)
 		if err := baseOps.ScaleSpritePool(t.Context(), scope, false); err != nil {
