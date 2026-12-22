@@ -1,7 +1,6 @@
 package tracker
 
 import (
-	"context"
 	"errors"
 	"time"
 )
@@ -299,78 +298,4 @@ type WorkEvent struct {
 	Kind         string         `json:"kind"`
 	Payload      map[string]any `json:"payload,omitempty"`
 	OccurredAt   time.Time      `json:"occurred_at"`
-}
-
-type Tracker interface {
-	ListCandidates(context.Context, CandidateQuery) ([]WorkItem, error)
-	ListDispatchQueue(context.Context, CandidateQuery, DispatchSnapshot) (DispatchQueue, error)
-	GetWorkItems(context.Context, []WorkItemID) ([]WorkItem, error)
-	Claim(context.Context, ClaimRequest) (Lease, error)
-	Renew(context.Context, RenewRequest) (Lease, error)
-	Release(context.Context, ReleaseRequest) error
-	AppendEvent(context.Context, WorkEvent) error
-}
-
-type Store interface {
-	ListCandidateRecords(context.Context, CandidateQuery) ([]Record, error)
-	GetWorkItemRecords(context.Context, []WorkItemID) ([]Record, error)
-	Claim(context.Context, ClaimRequest) (Lease, error)
-	Renew(context.Context, RenewRequest) (Lease, error)
-	Release(context.Context, ReleaseRequest) error
-	AppendEvent(context.Context, WorkEvent) error
-}
-
-func NewStore(store Store) (Tracker, error) {
-	if store == nil {
-		return nil, ErrStoreRequired
-	}
-	return &storeTracker{store: store}, nil
-}
-
-type storeTracker struct {
-	store Store
-}
-
-var _ Tracker = (*storeTracker)(nil)
-
-func (t *storeTracker) ListCandidates(ctx context.Context, query CandidateQuery) ([]WorkItem, error) {
-	records, err := t.store.ListCandidateRecords(ctx, query)
-	if err != nil {
-		return nil, err
-	}
-	items := normalizeRecords(records)
-	sortWorkItemsForDispatch(items)
-	return items, nil
-}
-
-func (t *storeTracker) ListDispatchQueue(ctx context.Context, query CandidateQuery, snapshot DispatchSnapshot) (DispatchQueue, error) {
-	items, err := t.ListCandidates(ctx, query)
-	if err != nil {
-		return DispatchQueue{}, err
-	}
-	return DeriveDispatchQueue(items, snapshot), nil
-}
-
-func (t *storeTracker) GetWorkItems(ctx context.Context, ids []WorkItemID) ([]WorkItem, error) {
-	records, err := t.store.GetWorkItemRecords(ctx, ids)
-	if err != nil {
-		return nil, err
-	}
-	return normalizeRecords(records), nil
-}
-
-func (t *storeTracker) Claim(ctx context.Context, request ClaimRequest) (Lease, error) {
-	return t.store.Claim(ctx, request)
-}
-
-func (t *storeTracker) Renew(ctx context.Context, request RenewRequest) (Lease, error) {
-	return t.store.Renew(ctx, request)
-}
-
-func (t *storeTracker) Release(ctx context.Context, request ReleaseRequest) error {
-	return t.store.Release(ctx, request)
-}
-
-func (t *storeTracker) AppendEvent(ctx context.Context, event WorkEvent) error {
-	return t.store.AppendEvent(ctx, event)
 }
