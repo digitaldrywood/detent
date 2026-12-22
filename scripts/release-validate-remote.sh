@@ -166,7 +166,7 @@ run_lane() {
     export DETENT_TOOLS_CACHE="$HOME/.cache/detent-validate/tools"
     if [ -d /mnt/ci-tmp ] && [ -w /mnt/ci-tmp ]; then
       run_root="/mnt/ci-tmp/detent-validate/run"
-      full_procs=4
+      full_procs=3
     else
       run_root="$HOME/.cache/detent-validate/run"
       full_procs=2
@@ -201,15 +201,15 @@ run_lane() {
       case "$DETENT_MODE" in
         lint-build)
           make assets
-          DETENT_ONLY_STEPS=assets,generated,migrations,build,vet,lint,windows-build-amd64,windows-build-arm64,windows-vet make check-release TEST_PROCS=8 ASSETS_PREPARED=true
+          DETENT_ONLY_STEPS=assets,generated,migrations,build,vet,lint,windows-build-amd64,windows-build-arm64,windows-vet make check-release TEST_PROCS=6 ASSETS_PREPARED=true
           ;;
         app-browser)
           make assets
-          DETENT_ONLY_STEPS=assets,app,browser,subprocess-lifecycle make check-release TEST_PROCS=8 ASSETS_PREPARED=true
+          DETENT_ONLY_STEPS=assets,app,browser,subprocess-lifecycle make check-release TEST_PROCS=4 ASSETS_PREPARED=true
           ;;
         race)
-          TEST_PARALLEL=6 RACE_TEST_TIMEOUT=10m bash scripts/check-release.sh 8 race
-          DETENT_HUBSERVER_SHARD=1/2 TEST_PARALLEL=6 HUBSERVER_TEST_TIMEOUT=8m bash scripts/check-release.sh 6 hubserver-shard
+          TEST_PARALLEL=4 RACE_TEST_TIMEOUT=10m bash scripts/check-release.sh 6 race
+          DETENT_HUBSERVER_SHARD=1/2 TEST_PARALLEL=4 HUBSERVER_TEST_TIMEOUT=8m bash scripts/check-release.sh 4 hubserver-shard
           ;;
         full-2)
           DETENT_FULL_SKIP_RACE_COVERED=true DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m bash scripts/check-release.sh "$full_procs" full
@@ -217,7 +217,7 @@ run_lane() {
           ;;
         full-1)
           DETENT_FULL_SKIP_RACE_COVERED=true DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m bash scripts/check-release.sh "$full_procs" full
-          DETENT_HUBSERVER_SHARD=2/2 TEST_PARALLEL=6 HUBSERVER_TEST_TIMEOUT=8m bash scripts/check-release.sh 6 hubserver-shard
+          DETENT_HUBSERVER_SHARD=2/2 TEST_PARALLEL=4 HUBSERVER_TEST_TIMEOUT=8m bash scripts/check-release.sh 4 hubserver-shard
           env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary go test -p 3 -parallel 4 -timeout=5m ./internal/workspace/validationcmd ./internal/workspace/landing ./internal/workspace
           ;;
       esac

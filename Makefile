@@ -167,7 +167,7 @@ board-contract-run:
 			DETENT_TEST_BOARD_CONTRACT_DIR="$$fixture_root" DETENT_TEST_POSTGRES="$${DETENT_TEST_POSTGRES:-binary}" \
 			GOTOOLCHAIN="$$(awk '$$1 == "toolchain" {print $$2}' go.mod)"; \
 		env -u DETENT_API_TOKEN go test -p $(TEST_PROCS) -parallel=$(TEST_PROCS) -timeout=120s -v ./internal/hubserver ./internal/hubserver/integration/board -run '^(TestBoardRequestPreservesPageContract|TestBoardViewCardsMatchLaneCards)$$'; \
-		(cd "$(APP_DIR)" && npm test -- --maxWorkers=$(TEST_PROCS) $(APP_TEST_ARGS))
+		(cd "$(APP_DIR)" && npm test -- --maxWorkers=$$(if [ "$(TEST_PROCS)" -gt 4 ]; then echo 4; else echo "$(TEST_PROCS)"; fi) $(APP_TEST_ARGS))
 
 css-watch:
 	@if [ -f "$(TAILWIND_INPUT)" ]; then \
