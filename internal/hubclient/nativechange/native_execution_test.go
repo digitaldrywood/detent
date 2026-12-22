@@ -1802,6 +1802,7 @@ func TestNativeDeterministicCompletionReleasesCapacity(t *testing.T) {
 		{name: "cached publication retains terminal version refusal", versionRefused: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHub(t, true)
 			issue := h.createInProgress(t, "Completion")
 			h.claim(t, issue.ID)

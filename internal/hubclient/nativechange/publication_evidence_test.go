@@ -968,6 +968,7 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 	})
 
 	t.Run("pre-dispatch crash recovery replays committed reuse and superseding admin version", func(t *testing.T) {
+		t.Parallel()
 		hCrash := newNativeChangeHub(t)
 		if _, err := hCrash.admin.ApproveChangeReviewPolicy(t.Context(), tracker.ApproveChangeReviewPolicy{
 			Mutation: nativeMutationKey(),
@@ -1167,6 +1168,7 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 	})
 
 	t.Run("first publication pre-dispatch crash recovery with late attachment", func(t *testing.T) {
+		t.Parallel()
 		hFirst := newNativeChangeHub(t)
 		issueFirst := hFirst.createInProgress(t, "First publication pre-dispatch crash")
 		itemFirst := tracker.NativeWorkItemID(issueFirst.ID)
@@ -1290,6 +1292,7 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 	})
 
 	t.Run("HTTP 429 during receipt recovery retries under original identity without creating duplicate version", func(t *testing.T) {
+		t.Parallel()
 		h429 := newNativeChangeHub(t)
 		issue429 := h429.createInProgress(t, "Receipt probe 429 throttling")
 		item429 := tracker.NativeWorkItemID(issue429.ID)
@@ -1445,6 +1448,7 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 	})
 
 	t.Run("first publication recovery runs PR publisher for current version and refuses obsolete superseded version", func(t *testing.T) {
+		t.Parallel()
 		hPR := newNativeChangeHub(t)
 		prevPolicyID := hPR.descriptor.ID
 		desc := hPR.descriptor
@@ -1621,6 +1625,7 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 	})
 
 	t.Run("PR outage after publishing over existing admin version with nil recoveredSource retries without duplicate version", func(t *testing.T) {
+		t.Parallel()
 		hEx := newNativeChangeHub(t)
 		prevPolicyID := hEx.descriptor.ID
 		desc := hEx.descriptor

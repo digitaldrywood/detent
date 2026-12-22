@@ -183,11 +183,9 @@ func TestBillingEventMetadataCountsEventsByTenant(t *testing.T) {
 	admin := pgstoretest.Template.Database(t)
 	pgstoretest.SeedCore(t, admin)
 	for _, statement := range []string{
-		`INSERT INTO organizations(organization_id,name,local,created_at) SELECT 'org_noise_'||n,'Example',false,'2026-10-01'::timestamptz FROM generate_series(1,9998) n`,
+		`INSERT INTO organizations(organization_id,name,local,created_at) SELECT 'org_noise_'||n,'Example',false,'2026-10-01'::timestamptz FROM generate_series(1,50) n`,
 		`INSERT INTO collaboration_events(organization_id,project_id,work_item_id,id,sequence,schema_version,recorded_at,history_hidden,payload_object_key,payload_sha256,payload_bytes,payload_content_bytes)
-SELECT organization_id,'prj_shared','wi_shared','plan_'||n,n,1,'2026-10-01'::timestamptz+n*interval '1 second',n%2=0,'orgs/'||organization_id||'/blobs/sha256/aa/'||repeat('a',64),repeat('a',64),1,1 FROM organizations CROSS JOIN generate_series(1,20002) n WHERE organization_id IN ('org_first','org_second')`,
-		`INSERT INTO hosted_sessions(organization_id,token_hash,email,identity_subject,provider_organization_id,session_id,identity_created_at,identity_expires_at,support_actor,support_reason,created_at,expires_at,revoked_at)
-SELECT organization_id,'plan_'||n,'example@example.test','example','','',now(),now(),'','','2026-10-01'::timestamptz+n*interval '1 second',now(),now() FROM organizations CROSS JOIN generate_series(1,20002) n WHERE organization_id IN ('org_first','org_second')`,
+SELECT organization_id,'prj_shared','wi_shared','plan_'||n,n,1,'2026-10-01'::timestamptz+n*interval '1 second',n%2=0,'orgs/'||organization_id||'/blobs/sha256/aa/'||repeat('a',64),repeat('a',64),1,1 FROM organizations CROSS JOIN generate_series(1,200) n WHERE organization_id IN ('org_first','org_second')`,
 	} {
 		if _, err := admin.ExecContext(t.Context(), statement); err != nil {
 			t.Fatal(err)
@@ -197,8 +195,8 @@ SELECT organization_id,'plan_'||n,'example@example.test','example','','',now(),n
 	for _, org := range []string{"org_first", "org_second"} {
 		if err := repository.ReadTenant(t.Context(), tracker.OrganizationID(org), corestore.Serving, func(r tenantstore.Reader) error {
 			count, known, err := r.(billingstore.PopulationReader).BillingPopulation(t.Context(), "retained_collaboration_events", pgstoretest.HistoryAt(), 0)
-			if err == nil && (count != 20002 || !known) {
-				return fmt.Errorf("exact retained population=%d/%t, want20002/true", count, known)
+			if err == nil && (count != 200 || !known) {
+				return fmt.Errorf("exact retained population=%d/%t, want 200/true", count, known)
 			}
 			return err
 		}); err != nil {

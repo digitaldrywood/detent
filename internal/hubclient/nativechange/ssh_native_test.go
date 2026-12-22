@@ -247,6 +247,7 @@ func TestSSHNativePublication(t *testing.T) {
 	t.Parallel()
 	for _, scenario := range []string{"complete", "capture disconnected", "upload acknowledgment lost", "spool reply lost", "spool write missing"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHub(t)
 			issue := h.createInProgress(t, "Remote diff")
 			h.claim(t, issue.ID)
