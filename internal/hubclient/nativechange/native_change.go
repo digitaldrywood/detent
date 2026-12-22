@@ -34,7 +34,18 @@ func (e *nativeExecution) executionRole() string {
 
 func (e *nativeExecution) ownsIssueCompletion() bool {
 	role := e.executionRole()
-	return !e.conversationContinuation && (role == runner.RoleCode || role == runner.RoleRework)
+	return !e.conversationContinuation && (role == runner.RoleCode || role == runner.RoleRework || role == runner.RoleSecurityAudit || role == runner.RoleReview || role == runner.RoleValidator)
+}
+
+func (e *nativeExecution) postImplementResumeOnly() bool {
+	role := e.executionRole()
+	if role != runner.RoleSecurityAudit && role != runner.RoleReview && role != runner.RoleValidator {
+		return false
+	}
+	if reservation := e.ProviderCapacity(); reservation != nil && (reservation.Role == runner.RoleCode || reservation.Role == runner.RoleRework) {
+		return false
+	}
+	return true
 }
 
 func (e *nativeExecution) ownsChangeCompletion() bool {
@@ -162,7 +173,18 @@ func (e *nativeExecution) settle(ctx context.Context, outcome string, finish int
 			e.finalizationAttempt = version.AttemptID
 			change.Changed, change.ChangeID, change.BaseSHA, change.HeadSHA = true, detail.Change.ID, version.BaseSHA, version.HeadSHA
 			if version.HeadSHA == diff.HeadSHA {
+				prevDiff := e.lastDiff
+				if version.BaseSHA != "" && version.BaseSHA != version.HeadSHA && diff.BaseSHA == diff.HeadSHA && len(diff.Files) == 0 {
+					reusedDiff := diff
+					reusedDiff.BaseSHA = version.BaseSHA
+					if err := e.retainChangeSource(ctx, reusedDiff); err != nil {
+						return err
+					}
+					e.lastDiff = &reusedDiff
+					diff = reusedDiff
+				}
 				if err := e.publishVersion(ctx, diff, change); err != nil {
+					e.lastDiff = prevDiff
 					return err
 				}
 				if change.VersionID != version.ID || version.AttemptID == e.data.AttemptID {
@@ -598,7 +620,7 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 			currentVersion = &v
 			break
 		}
-		if version.AttemptID != "" && e.ownsIssueCompletion() && e.preparedOutcome == "succeeded" && (detail.Summary.NativeReview != "changes_requested" || version.ReviewPolicy.RequireReview) {
+		if version.AttemptID != "" && e.ownsIssueCompletion() && !e.postImplementResumeOnly() && e.preparedOutcome == "succeeded" && (detail.Summary.NativeReview != "changes_requested" || version.ReviewPolicy.RequireReview) {
 			v := version
 			currentVersion = &v
 			break
