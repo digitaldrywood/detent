@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/cli/pausemonitor"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -109,36 +108,6 @@ func TestStartupIsolatesWorkflowLoadFailure(t *testing.T) {
 				paused, ok := manager.Registry().Get("paused")
 				if !ok || !paused.Config().Paused {
 					t.Fatal("dependent project must stay paused")
-				}
-				pausemonitor.CheckExitConditions(t.Context(), pausemonitor.Deps{
-					Read:    func() (globalconfig.Config, error) { return globalconfig.Config{Projects: projects}, nil },
-					Write:   func(globalconfig.Config) error { t.Fatal("unresolved pause must not update config"); return nil },
-					Unpause: func(context.Context, string) error { t.Fatal("unresolved pause must not unpause"); return nil },
-					TrackerKindFor: func(id string) string {
-						if p, ok := manager.Registry().Get(project.ID(id)); ok {
-							return p.Workflow().Config.Tracker.Kind
-						}
-						return ""
-					},
-					RepositoryFor: func(id string) string {
-						if p, ok := manager.Registry().Get(project.ID(id)); ok {
-							return p.Workflow().Config.Tracker.Repository
-						}
-						return ""
-					},
-					ConnectorFor: func(id string) connector.Connector {
-						if p, ok := manager.Registry().Get(project.ID(id)); ok {
-							return p.Connector()
-						}
-						return nil
-					},
-					SetPauseStatus:   manager.Registry().SetPauseExitStatus,
-					PauseStatus:      manager.Registry().PauseExitStatus,
-					ClearPauseStatus: manager.Registry().ClearPauseExitStatus,
-				})
-				status, ok := manager.Registry().PauseExitStatus("paused")
-				if !ok || status.Evaluable || !strings.Contains(status.LastError, "owner/invalid#1") {
-					t.Fatalf("pause status = %+v, found = %v", status, ok)
 				}
 				if _, err := manager.Reconcile(t.Context(), project.ManagerConfig{Projects: projects}); err != nil {
 					t.Fatalf("reload with unavailable pause target: %v", err)

@@ -44,32 +44,16 @@ type (
 	NativeFailure                 = reportdata.NativeFailure
 )
 
-func NativeAnalyticsBucketIndex(at time.Time, w operatortool.AnalyticsWindow) int {
-	return reportdata.NativeAnalyticsBucketIndex(at, w)
-}
-
 func SummarizePipelineTimings(timings []gate.PipelineTiming, w operatortool.AnalyticsWindow) PipelineReport {
 	return reportdata.SummarizePipelineTimings(timings, w)
-}
-
-func UniquePipelineTimings(timings []gate.PipelineTiming, w operatortool.AnalyticsWindow) []gate.PipelineTiming {
-	return reportdata.UniquePipelineTimings(timings, w)
 }
 
 func residencePipelineTimings(timeline AnalyticsResidenceTimeline, attempts []NativeAnalyticsAttempt) []gate.PipelineTiming {
 	return reportdata.ResidencePipelineTimings(timeline, attempts)
 }
 
-func PipelineTimingPage(timings []gate.PipelineTiming, offset, limit int) operatortool.ReadPage[gate.PipelineTiming] {
-	return reportdata.PipelineTimingPage(timings, offset, limit)
-}
-
 func SummarizeAnalyticsQuality(landings []NativeAnalyticsLanding, events []QualityHistoryEvent, discussions []QualityDiscussion, w operatortool.AnalyticsWindow) AnalyticsQuality {
 	return reportdata.SummarizeAnalyticsQuality(landings, events, discussions, w)
-}
-
-func QualityCounts(landings []NativeAnalyticsLanding, events []QualityHistoryEvent, escapes []AnalyticsQualityEscape, from, to, observedTo time.Time) AnalyticsQualityCounts {
-	return reportdata.QualityCounts(landings, events, escapes, from, to, observedTo)
 }
 
 func BuildAnalyticsResidenceTimeline(issue AnalyticsResidenceIssue, states map[string]tracker.NativeState, to time.Time) AnalyticsResidenceTimeline {
