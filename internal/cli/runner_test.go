@@ -261,6 +261,9 @@ func TestServiceConnectionForProjectUsesScopedToken(t *testing.T) {
 }
 
 func TestBuildRunnerSupportsClaudeCodeBackendRoutes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git subprocess runner test in -short mode")
+	}
 	t.Parallel()
 
 	source := initRunnerSourceRepo(t)

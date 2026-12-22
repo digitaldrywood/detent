@@ -80,6 +80,9 @@ func TestWorkspaceHookGitHubTokenInheritance(t *testing.T) {
 }
 
 func TestHostAfterRunHookRunsAlongsideProjectAfterRun(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git hook integration test in -short mode")
+	}
 	t.Parallel()
 
 	source := initRunnerSourceRepo(t)

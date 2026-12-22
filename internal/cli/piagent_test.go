@@ -22,6 +22,9 @@ import (
 // This catches a configured Pi route that constructs the wrong backend, drops
 // session/provider identity, or fails to carry final usage into Detent's store.
 func TestBuildRunnerSupportsPiAgentRoute(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git subprocess runner test in -short mode")
+	}
 	t.Parallel()
 	dir := t.TempDir()
 	script := filepath.Join(dir, "pi-fixture")

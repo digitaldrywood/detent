@@ -567,6 +567,9 @@ func TestHubRunnerRegisterServiceRuntime(t *testing.T) {
 }
 
 func TestHubRunnerRegisterWritesAWorkingRunnerConfiguration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping runner registration integration test in -short mode")
+	}
 	t.Parallel()
 	hub := newRegisterHub(t, map[tracker.ProjectID]string{"prj_site": "detent.build", "prj_ops": "Ops Tools"})
 	root := t.TempDir()

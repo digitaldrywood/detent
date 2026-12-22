@@ -336,6 +336,9 @@ func TestRunnerSetupHeartbeatOwnership(t *testing.T) {
 }
 
 func TestRunnerStartupIsolatesProjectPolicyFailure(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping multi-repo startup integration test in -short mode")
+	}
 	t.Setenv("HOME", t.TempDir())
 	for _, status := range []int{0, http.StatusConflict, http.StatusInternalServerError, http.StatusUnauthorized, http.StatusForbidden} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {

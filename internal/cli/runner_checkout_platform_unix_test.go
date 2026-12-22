@@ -16,6 +16,9 @@ import (
 )
 
 func TestCloneRunnerRepositoryFailure(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git clone failure integration test in -short mode")
+	}
 
 	for _, test := range []struct {
 		name, stderr, fix string

@@ -195,6 +195,9 @@ func TestHubRunnerRegisterStartsWithoutCheckouts(t *testing.T) {
 }
 
 func TestCloneRunnerRepositoryUsesLocalGitConfiguration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-git clone integration test in -short mode")
+	}
 	root := t.TempDir()
 	source := filepath.Join(root, "source")
 	checkout(t, source)
