@@ -85,13 +85,17 @@ func TestImplementationEvidenceAuthorizationAndProvenance(t *testing.T) {
 	attLinkedEvidence := makeRecord("att_2123456789abcdef0123456789abcdef", string(item), "attempt_0", "Prior handoff", "text/plain", nil)
 	attHumanDesign := makeRecord("att_3123456789abcdef0123456789abcdef", string(item), "", "", "image/png", nil)
 	attForeign := makeRecord("att_4123456789abcdef0123456789abcdef", "wi_other", "attempt_other", "Other item", "image/png", nil)
+	attUnattached := makeRecord("att_5123456789abcdef0123456789abcdef", "", "", "", "text/plain", nil)
+	attDeletedUnattached := makeRecord("att_6123456789abcdef0123456789abcdef", "", "", "", "text/plain", &deletedAt)
 
 	records := map[string]attachmentstore.Record{
-		attExplicit.Metadata.ID:       attExplicit,
-		attDeleted.Metadata.ID:        attDeleted,
-		attLinkedEvidence.Metadata.ID: attLinkedEvidence,
-		attHumanDesign.Metadata.ID:    attHumanDesign,
-		attForeign.Metadata.ID:        attForeign,
+		attExplicit.Metadata.ID:          attExplicit,
+		attDeleted.Metadata.ID:           attDeleted,
+		attLinkedEvidence.Metadata.ID:    attLinkedEvidence,
+		attHumanDesign.Metadata.ID:       attHumanDesign,
+		attForeign.Metadata.ID:           attForeign,
+		attUnattached.Metadata.ID:        attUnattached,
+		attDeletedUnattached.Metadata.ID: attDeletedUnattached,
 	}
 	read := func(_ context.Context, _ tracker.ProjectID, id string) (attachmentstore.Record, error) {
 		rec, ok := records[id]
@@ -138,6 +142,29 @@ func TestImplementationEvidenceAuthorizationAndProvenance(t *testing.T) {
 			t.Fatalf("readImplementationEvidence().evidence = %+v, want %+v", got.evidence, want)
 		}
 		wantRetained := []string{attExplicit.Metadata.ID, attLinkedEvidence.Metadata.ID, attHumanDesign.Metadata.ID}
+		if !slices.Equal(got.retained, wantRetained) {
+			t.Fatalf("readImplementationEvidence().retained = %+v, want %+v", got.retained, wantRetained)
+		}
+	})
+
+	t.Run("allows and retains unattached same-project attachment linked in outcome", func(t *testing.T) {
+		req := tracker.PublishChangeVersion{
+			ChangeVersionInput: tracker.ChangeVersionInput{
+				Outcome: "Uploaded evidence " + attUnattached.Metadata.Markdown(string(scope.Organization)),
+			},
+		}
+		evidenceReq, err := implementationEvidenceIDs(scope, req, run)
+		if err != nil {
+			t.Fatalf("implementationEvidenceIDs() error = %v", err)
+		}
+		got, err := readImplementationEvidence(t.Context(), scope, item, evidenceReq, read)
+		if err != nil {
+			t.Fatalf("readImplementationEvidence() error = %v", err)
+		}
+		if len(got.evidence) != 0 {
+			t.Fatalf("readImplementationEvidence().evidence = %+v, want empty", got.evidence)
+		}
+		wantRetained := []string{attUnattached.Metadata.ID}
 		if !slices.Equal(got.retained, wantRetained) {
 			t.Fatalf("readImplementationEvidence().retained = %+v, want %+v", got.retained, wantRetained)
 		}
@@ -300,6 +327,20 @@ func TestImplementationEvidenceAuthorizationAndProvenance(t *testing.T) {
 			name: "rejects explicit foreign work-item attachment",
 			req: tracker.PublishChangeVersion{
 				EvidenceAttachmentIDs: []string{attForeign.Metadata.ID},
+			},
+		},
+		{
+			name: "rejects explicit unattached project attachment",
+			req: tracker.PublishChangeVersion{
+				EvidenceAttachmentIDs: []string{attUnattached.Metadata.ID},
+			},
+		},
+		{
+			name: "rejects deleted unattached project attachment linked in outcome",
+			req: tracker.PublishChangeVersion{
+				ChangeVersionInput: tracker.ChangeVersionInput{
+					Outcome: attDeletedUnattached.Metadata.Markdown(string(scope.Organization)),
+				},
 			},
 		},
 	} {
