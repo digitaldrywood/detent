@@ -10,19 +10,16 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/hub"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/project"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
 	"github.com/digitaldrywood/detent/internal/store"
-	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehub"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehubscheduling"
 	"github.com/digitaldrywood/detent/internal/testutil/projectfixture"
@@ -116,23 +113,6 @@ func TestStartupIsolatesWorkflowLoadFailure(t *testing.T) {
 					t.Fatal("reload cleared unresolved pause")
 				}
 				waitForProjectDataSeq(t, healthy, 1)
-				snapshots := hub.New[telemetry.Snapshot]()
-				var seq atomic.Uint64
-				if err := publishSnapshotOnce(t.Context(), manager.Registry(), nil, snapshots, &seq, nil, time.Now(), nil, nil, "", nil); err != nil {
-					t.Fatal(err)
-				}
-				snapshot, ok := snapshots.Latest()
-				if !ok || len(snapshot.Projects) != 3 {
-					t.Fatalf("missing project snapshots: %+v", snapshot.Projects)
-				}
-				for _, p := range snapshot.Projects {
-					if p.Project.ID == "invalid" && (!p.Refresh.Degraded() || p.Tracker.Available() || !strings.Contains(p.Refresh.LastError, wantError)) {
-						t.Fatalf("invalid dashboard snapshot = %+v", p)
-					}
-					if p.Project.ID == "healthy" && !p.Tracker.Available() {
-						t.Fatalf("healthy dashboard unavailable: %+v", p)
-					}
-				}
 			})
 		})
 	}

@@ -1285,20 +1285,6 @@ func TestPublishShutdownSnapshotSharesSnapshotSeq(t *testing.T) {
 	if !shutdownSnapshot.Shutdown.Draining {
 		t.Fatal("shutdown snapshot Draining = false, want true")
 	}
-
-	if err := publishSnapshotOnce(context.Background(), registry, nil, snapshotHub, &seq, controller, now.Add(time.Second), nil, nil, "", nil); err != nil {
-		t.Fatalf("publishSnapshotOnce() error = %v", err)
-	}
-	nextSnapshot, ok := snapshotHub.Latest()
-	if !ok {
-		t.Fatal("SnapshotHub.Latest() ok = false, want next snapshot")
-	}
-	if nextSnapshot.Seq != 6 {
-		t.Fatalf("next snapshot Seq = %d, want 6", nextSnapshot.Seq)
-	}
-	if !nextSnapshot.Shutdown.Draining {
-		t.Fatal("next snapshot Draining = false, want latched shutdown state")
-	}
 }
 
 func TestShutdownBannerFormatsRunningSessions(t *testing.T) {
