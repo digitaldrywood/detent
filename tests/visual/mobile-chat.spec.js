@@ -74,6 +74,7 @@ test.describe("phone chat", () => {
       expect(box.y + box.height).toBeLessThanOrEqual(484);
       expect(await editor.evaluate((element) => parseFloat(getComputedStyle(element).fontSize))).toBeGreaterThanOrEqual(16);
       const send = page.getByRole("button", { name: "Send message", exact: true });
+      await expect(send).toBeVisible();
       const sendBox = await send.boundingBox();
       expect(sendBox.y + sendBox.height).toBeLessThanOrEqual(484);
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);

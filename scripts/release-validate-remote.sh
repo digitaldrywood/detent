@@ -161,7 +161,7 @@ run_lane() {
     export TZ=UTC
     export PATH="$HOME/.local/bin:/usr/local/go/bin:/usr/lib/postgresql/17/bin:/usr/local/bin:/usr/bin:/bin"
     export PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-playwright"
-    export GOCACHE="$HOME/.cache/detent-validate/go-build"
+    export GOCACHE="$HOME/.cache/detent-validate/go-build-${DETENT_MODE}"
     export GOLANGCI_LINT_CACHE="$HOME/.cache/detent-validate/golangci-lint"
     export DETENT_TOOLS_CACHE="$HOME/.cache/detent-validate/tools"
     if [ -d /mnt/ci-tmp ] && [ -w /mnt/ci-tmp ]; then
