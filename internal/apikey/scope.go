@@ -15,30 +15,6 @@ const (
 
 var ErrInvalidScope = errors.New("invalid scope")
 
-func NormalizeScopes(values []string) ([]string, error) {
-	seen := map[string]bool{}
-	scopes := make([]string, 0, len(values))
-	for _, value := range values {
-		scope := Scope(strings.ToLower(strings.TrimSpace(value)))
-		if scope == "" {
-			continue
-		}
-		if !ValidScope(scope) {
-			return nil, ErrInvalidScope
-		}
-		text := string(scope)
-		if seen[text] {
-			continue
-		}
-		seen[text] = true
-		scopes = append(scopes, text)
-	}
-	if len(scopes) == 0 {
-		scopes = append(scopes, string(ScopeWrite))
-	}
-	return scopes, nil
-}
-
 func NormalizeProjectIDs(values []string) []string {
 	seen := map[string]bool{}
 	projectIDs := make([]string, 0, len(values))
@@ -73,30 +49,6 @@ func HasScope(granted []string, required Scope) bool {
 			continue
 		}
 		if scopeRank(scope) >= requiredRank {
-			return true
-		}
-	}
-	return false
-}
-
-func HighestScope(scopes []string) Scope {
-	highest := ScopeRead
-	for _, value := range scopes {
-		scope := Scope(strings.ToLower(strings.TrimSpace(value)))
-		if ValidScope(scope) && scopeRank(scope) > scopeRank(highest) {
-			highest = scope
-		}
-	}
-	return highest
-}
-
-func AllowsProject(projectIDs []string, projectID string) bool {
-	projectID = strings.TrimSpace(projectID)
-	if projectID == "" || len(projectIDs) == 0 {
-		return true
-	}
-	for _, allowed := range projectIDs {
-		if strings.TrimSpace(allowed) == projectID {
 			return true
 		}
 	}
