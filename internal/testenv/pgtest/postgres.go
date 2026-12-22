@@ -271,6 +271,14 @@ func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
 func (p *Template) initialize(ctx context.Context, selection string) (resultErr error) {
 	var s *server
 	var err error
+	if selection == "binary" && p.sharedKey != "" {
+		if snapServer, snapName, ok, snapErr := p.tryOpenSnapshot(ctx); snapErr == nil && ok {
+			p.server = snapServer
+			p.name = snapName
+			p.sharedTemplate = true
+			return nil
+		}
+	}
 	if selection == "binary" {
 		s, err = p.cluster.open(ctx)
 	} else {
@@ -356,7 +364,7 @@ func (s *server) ensureSharedTemplate(ctx context.Context, key string, migrate f
 	if exists {
 		return name, nil
 	}
-	if _, err := conn.ExecContext(ctx, "CREATE DATABASE "+identifier(name)+" TEMPLATE template0"+fmt.Sprintf(" CONNECTION LIMIT %d", connectionLimit)); err != nil {
+	if _, err := conn.ExecContext(ctx, "CREATE DATABASE "+identifier(name)+" TEMPLATE template0 STRATEGY FILE_COPY"+fmt.Sprintf(" CONNECTION LIMIT %d", connectionLimit)); err != nil {
 		return "", fmt.Errorf("create shared PostgreSQL template: %w", err)
 	}
 	dropOnFailure := func(cause error) error {
@@ -720,7 +728,7 @@ func (s *server) create(ctx context.Context, template string) (string, error) {
 	s.mu.Lock()
 	s.owned[name] = struct{}{}
 	s.mu.Unlock()
-	_, err := s.admin.ExecContext(ctx, "CREATE DATABASE "+identifier(name)+" TEMPLATE "+identifier(template)+fmt.Sprintf(" CONNECTION LIMIT %d", connectionLimit))
+	_, err := s.admin.ExecContext(ctx, "CREATE DATABASE "+identifier(name)+" TEMPLATE "+identifier(template)+fmt.Sprintf(" STRATEGY FILE_COPY CONNECTION LIMIT %d", connectionLimit))
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) {
@@ -921,7 +929,7 @@ wait "$watchdog" 2>/dev/null
 exit "$status"
 `
 	cmd := exec.CommandContext(processCtx, "/bin/sh")
-	cmd.Args = []string{"/bin/sh", "-c", supervise, "pgtest", "postgres", "-D", "data", "-h", "", "-k", socketDir, "-c", "lc_messages=C", "-c", "logging_collector=off", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off", "-c", "autovacuum=off", "-c", "max_locks_per_transaction=256", "-c", "checkpoint_timeout=1h", "-c", "max_wal_size=4GB", "-c", "max_connections=" + strconv.Itoa(binaryConnectionLimit())}
+	cmd.Args = []string{"/bin/sh", "-c", supervise, "pgtest", "postgres", "-D", "data", "-h", "", "-k", socketDir, "-c", "lc_messages=C", "-c", "logging_collector=off", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off", "-c", "autovacuum=off", "-c", "wal_level=minimal", "-c", "max_wal_senders=0", "-c", "max_locks_per_transaction=256", "-c", "checkpoint_timeout=1h", "-c", "max_wal_size=4GB", "-c", "max_connections=" + strconv.Itoa(binaryConnectionLimit())}
 	cmd.Dir = dir
 	cmd.Env = init.Env
 	cmd.Stdin = lifetime

@@ -34,6 +34,13 @@ start_disposable_postgres() {
         return 0
     fi
     local tmp_base="${TMPDIR:-/tmp}"
+    if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+        local shm_free_mb
+        shm_free_mb=$(df -Pm /dev/shm 2>/dev/null | awk 'NR==2 {print $4}')
+        if [ "${shm_free_mb:-0}" -ge 2048 ] 2>/dev/null; then
+            tmp_base="/dev/shm"
+        fi
+    fi
     local -a pg_extra_args=()
     local pg_major
     pg_major=$(postgres --version | awk '{split($3, a, "."); print a[1]}')
@@ -139,6 +146,8 @@ postgres \
     -c synchronous_commit=off \
     -c full_page_writes=off \
     -c autovacuum=off \
+    -c wal_level=minimal \
+    -c max_wal_senders=0 \
     -c shared_buffers=512MB \
     -c max_locks_per_transaction=256 \
     -c checkpoint_timeout=1h \
