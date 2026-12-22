@@ -1501,7 +1501,6 @@ func buildClaudeCommandFromConfig(ctx context.Context, command string, shell str
 	return commandshell.CommandWithArgs(ctx, strings.TrimSpace(command), shell, args)
 }
 
-
 func durationFromMillis(ms int) time.Duration {
 	if ms <= 0 {
 		return 0
