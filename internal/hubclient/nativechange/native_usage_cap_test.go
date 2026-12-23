@@ -15,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/hubclient/checkpoint"
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/testsupport"
+	"github.com/digitaldrywood/detent/internal/hubclient/nativechange/usage"
 	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -117,8 +118,8 @@ func TestNativeUsageOutboundBounding(t *testing.T) {
 		if attempt.Status != "succeeded" || attempt.TerminalFailure != nil {
 			t.Fatalf("attempt failed: %+v", attempt)
 		}
-		if len(attempt.Usage) > maxOutboundUsageEntries {
-			t.Fatalf("usage count = %d, want <= %d", len(attempt.Usage), maxOutboundUsageEntries)
+		if len(attempt.Usage) > usage.MaxOutboundEntries {
+			t.Fatalf("usage count = %d, want <= %d", len(attempt.Usage), usage.MaxOutboundEntries)
 		}
 		var gotMeteredIn, gotSubIn, gotMeteredCost int64
 		for _, u := range attempt.Usage {
@@ -306,8 +307,8 @@ func TestNativeUsageOutboundBounding(t *testing.T) {
 				t.Fatal(err)
 			}
 			attempt := evidence.Attempt
-			if attempt.Status != "succeeded" || len(attempt.Usage) != maxOutboundUsageEntries {
-				t.Fatalf("attempt = status=%s usage_len=%d, want succeeded len=%d", attempt.Status, len(attempt.Usage), maxOutboundUsageEntries)
+			if attempt.Status != "succeeded" || len(attempt.Usage) != usage.MaxOutboundEntries {
+				t.Fatalf("attempt = status=%s usage_len=%d, want succeeded len=%d", attempt.Status, len(attempt.Usage), usage.MaxOutboundEntries)
 			}
 			var attemptCost int64
 			for _, u := range attempt.Usage {
@@ -429,8 +430,8 @@ func TestNativeUsageOutboundBounding(t *testing.T) {
 					t.Fatalf("ReleaseClaim = %v", err)
 				}
 			}
-			if maxObserved > maxOutboundUsageEntries {
-				t.Fatalf("max outbound usage entries = %d, want <= %d", maxObserved, maxOutboundUsageEntries)
+			if maxObserved > usage.MaxOutboundEntries {
+				t.Fatalf("max outbound usage entries = %d, want <= %d", maxObserved, usage.MaxOutboundEntries)
 			}
 			evidence, err := h.admin.RuntimeEvidence(t.Context(), tracker.NativeWorkItemID(issue.ID), "")
 			if err != nil {
@@ -631,8 +632,8 @@ func testSequentialUsageBounding(t *testing.T, batching bool) {
 	if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
 		t.Fatalf("ReleaseClaim = %v", err)
 	}
-	if maxObserved > maxOutboundUsageEntries {
-		t.Fatalf("max outbound usage entries = %d, want <= %d", maxObserved, maxOutboundUsageEntries)
+	if maxObserved > usage.MaxOutboundEntries {
+		t.Fatalf("max outbound usage entries = %d, want <= %d", maxObserved, usage.MaxOutboundEntries)
 	}
 	if finishedPosts != 1 {
 		t.Fatalf("run.finished posts = %d, want 1", finishedPosts)
@@ -695,7 +696,7 @@ func TestNativeUsagePriorEventRejectionPreservesFinishCharges(t *testing.T) {
 				execution.mu.Unlock()
 				t.Fatalf("observations = %d, want 1", len(execution.observations))
 			}
-			badUsage := make([]tracker.NativeUsage, maxOutboundUsageEntries+1)
+			badUsage := make([]tracker.NativeUsage, usage.MaxOutboundEntries+1)
 			for i := range badUsage {
 				badUsage[i] = tracker.NativeUsage{Provider: "codex", Model: fmt.Sprintf("bad-%02d", i), Input: 1, Currency: "USD"}
 			}
@@ -822,8 +823,8 @@ func TestNativeUsagePriorEventRejectionPreservesFinishCharges(t *testing.T) {
 			Category: "usage_validation",
 			Overlap:  &tracker.UsageOverlap{Provider: "codex", Model: "unrelated-model"},
 		}
-		if stripRejectedBatchUsage(event, rejection) {
-			t.Fatal("stripRejectedBatchUsage = true for non-matching typed overlap, want false")
+		if usage.StripRejectedBatch(event, rejection) {
+			t.Fatal("usage.StripRejectedBatch = true for non-matching typed overlap, want false")
 		}
 		if len(event.Data.Usage) != 1 || len(event.PriorEvents[0].Data.Usage) != 1 {
 			t.Fatalf("unrelated charges were dropped: finish=%+v prior=%+v", event.Data.Usage, event.PriorEvents[0].Data.Usage)

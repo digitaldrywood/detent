@@ -19,6 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/hubclient/checkpoint"
+	"github.com/digitaldrywood/detent/internal/hubclient/nativechange/usage"
 	"github.com/digitaldrywood/detent/internal/hubclient/publication"
 	"github.com/digitaldrywood/detent/internal/hubclient/runtimeevidence"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
@@ -1697,8 +1698,8 @@ func (e *nativeExecution) flushPending(ctx context.Context) (err error) {
 			return &nativeCompletionRejection{failure: failure}
 		}
 		if (e.pending.Type == "run.finished" || e.pending.Type == "run.checkpointed" || e.preparedOutcome != "") && errors.As(err, &refusal) && refusal.PermanentInvalidRequest() {
-			if refusal.Rejection != nil && (refusal.Rejection.Category == "usage_validation" || refusal.Rejection.Category == "event_validation" && refusal.Rejection.Field == "") && stripRejectedBatchUsage(e.pending, refusal.Rejection) {
-				pendingUsage, priorUsage := batchUsageCount(e.pending)
+			if refusal.Rejection != nil && (refusal.Rejection.Category == "usage_validation" || refusal.Rejection.Category == "event_validation" && refusal.Rejection.Field == "") && usage.StripRejectedBatch(e.pending, refusal.Rejection) {
+				pendingUsage, priorUsage := usage.BatchCount(e.pending)
 				e.pending.IdempotencyKey = e.pending.Data.AttemptID + ":" + strconv.FormatInt(e.pending.Data.Sequence, 10) + ":usage" + strconv.Itoa(pendingUsage) + ":prior" + strconv.Itoa(priorUsage)
 				return e.flushPending(ctx)
 			}

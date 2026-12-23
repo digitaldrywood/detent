@@ -6,6 +6,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/hubclient/checkpoint"
 	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
+	"github.com/digitaldrywood/detent/internal/hubclient/nativechange/usage"
 	"github.com/digitaldrywood/detent/internal/hubclient/recovery"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -43,7 +44,7 @@ func NewRecoveredExecution(host executioncontract.ExecutionHost, ctx context.Con
 	claim := nativeClaim{source: view.Source, lease: view.Lease, recovery: view.Recovery, deadline: view.Deadline}
 	execution := &nativeExecution{
 		publication: state.Publication, pendingVersionPublish: state.PendingVersionPublish, publicationGeneration: state.PublicationGeneration, observations: state.Observations,
-		scheduler: s, claim: claim, data: state.Data, usageSources: slices.Clone(state.Data.Usage), pending: state.Pending, pendingUsageChunks: cloneUsageChunks(state.PendingUsageChunks), rejected: state.Rejected,
+		scheduler: s, claim: claim, data: state.Data, usageSources: slices.Clone(state.Data.Usage), pending: state.Pending, pendingUsageChunks: usage.CloneChunks(state.PendingUsageChunks), rejected: state.Rejected,
 		lastDiff: state.RestoredDiff(view.Lease), storedSeq: state.StoredSeq, pendingCheckpointDiff: state.PendingCheckpointDiff,
 		deferredCheckpoint: state.DeferredCheckpoint,
 		worktreeState:      state.WorktreeState, worktreeHead: state.WorktreeHead,
