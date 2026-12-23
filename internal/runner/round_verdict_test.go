@@ -2791,3 +2791,510 @@ func TestSourceCorrectionTurnsVsMachineRetries(t *testing.T) {
 		}
 	})
 }
+
+type restoredTurnRepairTestExecution struct {
+	*restoredGateTestExecution
+	prepareCalls      int
+	prepareRefs       []tracker.NativeChangeReference
+	prepareErr        error
+	prepareFinishCall int
+	sourceReviewCalls int
+	change            NativeChange
+	omitChange        bool
+	stepReceipts      []tracker.NativeStepReceipt
+}
+
+func (e *restoredTurnRepairTestExecution) PrepareFinish(context.Context, string, string, *tracker.NativeTerminalFailure) error {
+	e.prepareFinishCall++
+	return nil
+}
+
+func (e *restoredTurnRepairTestExecution) PrepareSourceIteration(_ context.Context, ref tracker.NativeChangeReference) error {
+	e.prepareCalls++
+	e.prepareRefs = append(e.prepareRefs, ref)
+	return e.prepareErr
+}
+
+func (e *restoredTurnRepairTestExecution) SourceReview(context.Context) (NativeChange, error) {
+	e.sourceReviewCalls++
+	if e.omitChange {
+		return NativeChange{}, nil
+	}
+	return e.change, nil
+}
+
+func (e *restoredTurnRepairTestExecution) RecordStep(_ context.Context, receipt tracker.NativeStepReceipt) error {
+	e.stepReceipts = append(e.stepReceipts, receipt)
+	return nil
+}
+
+func (e *restoredTurnRepairTestExecution) LoadStep(context.Context, tracker.NativeStepReceipt) (tracker.NativeStepReceipt, error) {
+	return tracker.NativeStepReceipt{}, nil
+}
+
+func (e *restoredTurnRepairTestExecution) PhaseReceipts(context.Context, string) (*tracker.NativePhaseContinuation, error) {
+	return nil, nil
+}
+
+type restoredTurnRepairWorkspace struct {
+	retainedExecutionWorkspace
+	head            string
+	tree            string
+	finalizationErr error
+	afterRunCalls   int
+	reviewCommands  []string
+	reviewHeads     []string
+	runReviewCmd    func(head string) (gate.CommandResult, error)
+}
+
+func (w *restoredTurnRepairWorkspace) AfterRun(_ context.Context, _ workspace.Info, _ workspace.Issue) {
+	w.afterRunCalls++
+}
+
+func (w *restoredTurnRepairWorkspace) FinalizeNativeWork(context.Context, workspace.Info, workspace.Issue, func(context.Context) error) (string, error) {
+	if w.finalizationErr != nil {
+		return "", w.finalizationErr
+	}
+	return "", nil
+}
+
+func (w *restoredTurnRepairWorkspace) PreserveIssue(context.Context, workspace.Issue) (workspace.Preservation, error) {
+	return workspace.Preservation{Preserved: true}, nil
+}
+
+func (w *restoredTurnRepairWorkspace) Head(context.Context, workspace.Info, workspace.Issue) (string, error) {
+	return w.head, nil
+}
+
+func (w *restoredTurnRepairWorkspace) ItemPhaseHead(context.Context, workspace.Info, workspace.Issue) (string, string, error) {
+	return w.head, w.tree, nil
+}
+
+func (w *restoredTurnRepairWorkspace) VerifyReviewTree(context.Context, workspace.Info, workspace.Issue) error {
+	return nil
+}
+
+func (w *restoredTurnRepairWorkspace) RecoveryState(context.Context, workspace.Info, workspace.Issue) (workspace.RecoveryState, error) {
+	return workspace.RecoveryState{
+		HeadSHA:              w.head,
+		WorkspaceFingerprint: "digest-" + w.tree,
+		DiffStat:             workspace.DiffStat{TreeSHA: w.tree},
+	}, nil
+}
+
+func (w *restoredTurnRepairWorkspace) RunReviewCommand(_ context.Context, _ workspace.Info, _ workspace.Issue, command string) (gate.CommandResult, error) {
+	w.reviewCommands = append(w.reviewCommands, command)
+	w.reviewHeads = append(w.reviewHeads, w.head)
+	if w.runReviewCmd != nil {
+		return w.runReviewCmd(w.head)
+	}
+	return gate.CommandResult{Command: command, ExitCode: 0, HeadSHA: w.head, TreeSHA: w.tree}, nil
+}
+
+type restoredTurnRepairAgent struct {
+	calls   int
+	prompts []string
+	onTurn  func(req AgentTurnRequest) (string, error)
+}
+
+func (a *restoredTurnRepairAgent) RunTurn(_ context.Context, req AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
+	a.calls++
+	a.prompts = append(a.prompts, req.Prompt)
+	msg := "repaired\n```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
+	if a.onTurn != nil {
+		var err error
+		msg, err = a.onTurn(req)
+		if err != nil {
+			return AgentTurnResult{}, err
+		}
+	}
+	if update != nil {
+		_ = update(AgentUpdate{Type: AgentUpdateMessageDelta, ItemID: "msg-1", Delta: msg})
+	}
+	return AgentTurnResult{ThreadID: "thread-repair", SessionID: "session-repair"}, nil
+}
+
+func TestRestoredTurnReviewSourceRepair(t *testing.T) {
+	t.Parallel()
+	const (
+		head1   = "1111111111111111111111111111111111111111"
+		tree1   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		head2   = "2222222222222222222222222222222222222222"
+		tree2   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		gateOut = "internal/example/search_test.go:168:5: File is not properly formatted (gofmt)"
+		doneMsg = "done\n```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
+	)
+
+	newRunnerEnv := func(t *testing.T, ws *restoredTurnRepairWorkspace, exec *restoredTurnRepairTestExecution, agent *restoredTurnRepairAgent) (*Runner, *fakeSessionStore) {
+		t.Helper()
+		cfg := config.Config{
+			Gate: gate.Config{
+				Kind:            gate.KindCommand,
+				Run:             "make pr-gate",
+				SecurityAudit:   gate.SecurityAuditConfig{Enabled: false},
+				AutomatedReview: gate.AutomatedReviewOff,
+				Validator:       gate.ValidatorConfig{Enabled: false},
+			},
+		}
+		st := &fakeSessionStore{sessionID: 1}
+		r, err := NewRunner(Dependencies{
+			Workflow:     config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+			Workspace:    ws,
+			AgentBackend: agent,
+			Store:        st,
+			Logger:       slog.New(slog.DiscardHandler),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r, st
+	}
+
+	recoveryWithRestoredTurn := func() tracker.NativeRecovery {
+		const policyID = "pol_test"
+		rec := tracker.NativeRecovery{
+			Issue: tracker.NativeIssue{
+				State: "In Progress",
+			},
+			Lease: tracker.NativeLease{
+				PolicyID: policyID,
+			},
+		}
+		reviewState := tracker.NativeStepReviewState(rec)
+		completedAt := time.Now().UTC().Add(-time.Minute)
+		rec.Attempts = []tracker.NativeAttempt{
+			{
+				Status: "interrupted",
+				Checkpoint: &tracker.NativeCheckpoint{
+					Availability:    "available",
+					HeadSHA:         head1,
+					TreeSHA:         tree1,
+					WorkspaceDigest: "digest-" + tree1,
+					WorktreeState:   "clean",
+					Storage:         "local_only",
+					Resume:          "fresh_checkout",
+				},
+				NativeRunData: tracker.NativeRunData{
+					AttemptID:      "att_prior",
+					CompletionBody: doneMsg,
+					Steps: []tracker.NativeStepReceipt{
+						{
+							Step:           "agent_turn",
+							CompletedAt:    completedAt,
+							PolicyID:       policyID,
+							ReviewState:    reviewState,
+							CompletionBody: doneMsg,
+							Source: tracker.NativeCheckpoint{
+								Availability:    "available",
+								HeadSHA:         head1,
+								TreeSHA:         tree1,
+								WorkspaceDigest: "digest-" + tree1,
+								WorktreeState:   "clean",
+							},
+						},
+					},
+				},
+			},
+		}
+		return rec
+	}
+
+	t.Run("gate failure on restored turn without phase source repairs in-session and reviews once per head", func(t *testing.T) {
+		t.Parallel()
+		wsDir := t.TempDir()
+		ws := &restoredTurnRepairWorkspace{
+			retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{
+				info: workspace.Info{Path: wsDir, Branch: "detent/issue-2565"},
+			}},
+			head: head1,
+			tree: tree1,
+		}
+		exec := &restoredTurnRepairTestExecution{
+			restoredGateTestExecution: &restoredGateTestExecution{
+				testExecution: &testExecution{recovery: recoveryWithRestoredTurn()},
+			},
+			change: NativeChange{Changed: true, ChangeID: "chg_2565", VersionID: "ver_1", HeadSHA: head1},
+		}
+		afterRunBeforeRepair := -1
+		agent := &restoredTurnRepairAgent{
+			onTurn: func(AgentTurnRequest) (string, error) {
+				afterRunBeforeRepair = ws.afterRunCalls
+				ws.head = head2
+				ws.tree = tree2
+				exec.change = NativeChange{Changed: true, ChangeID: "chg_2565", VersionID: "ver_2", HeadSHA: head2}
+				return doneMsg, nil
+			},
+		}
+		ws.runReviewCmd = func(head string) (gate.CommandResult, error) {
+			if head == head1 {
+				return gate.CommandResult{Command: "make pr-gate", ExitCode: 2, Output: gateOut, HeadSHA: head1, TreeSHA: tree1}, nil
+			}
+			return gate.CommandResult{Command: "make pr-gate", ExitCode: 0, HeadSHA: head2, TreeSHA: tree2}, nil
+		}
+
+		r, st := newRunnerEnv(t, ws, exec, agent)
+		res, err := r.Run(t.Context(), RunRequest{
+			Mode:      RunModeImplement,
+			Issue:     connector.Issue{ID: "wi_2565", Identifier: "prj_example#2565", Title: "Quick search"},
+			Execution: exec,
+		})
+		if err != nil {
+			t.Fatalf("Run() error = %v, want nil", err)
+		}
+		if st.startCalls != 2 || st.finishCalls != 2 {
+			t.Fatalf("session lifecycle calls = (start=%d, finish=%d), want (2, 2)", st.startCalls, st.finishCalls)
+		}
+		if res.FinalState != FinalStateCompleted || !res.sourceReviewed {
+			t.Fatalf("Run() result = (FinalState=%q, sourceReviewed=%v), want (completed, true)", res.FinalState, res.sourceReviewed)
+		}
+		if agent.calls != 1 {
+			t.Fatalf("agent calls = %d, want 1", agent.calls)
+		}
+		if !strings.Contains(agent.prompts[0], gateOut) {
+			t.Fatalf("repair prompt missing gate output %q:\n%s", gateOut, agent.prompts[0])
+		}
+		if afterRunBeforeRepair != 0 {
+			t.Fatalf("AfterRun ran %d times before repair turn, want 0", afterRunBeforeRepair)
+		}
+		if ws.afterRunCalls != 1 {
+			t.Fatalf("AfterRun calls = %d, want 1", ws.afterRunCalls)
+		}
+		wantRef := tracker.NativeChangeReference{ChangeID: "chg_2565", VersionID: "ver_1", HeadSHA: head1}
+		if exec.prepareCalls != 1 || len(exec.prepareRefs) != 1 || exec.prepareRefs[0] != wantRef {
+			t.Fatalf("PrepareSourceIteration = (%d, %+v), want (1, [%+v])", exec.prepareCalls, exec.prepareRefs, wantRef)
+		}
+		if !slices.Equal(ws.reviewHeads, []string{head1, head2}) {
+			t.Fatalf("review gate heads = %v, want [%s %s]", ws.reviewHeads, head1, head2)
+		}
+	})
+
+	t.Run("clean restored turn without phase source reviews exactly once without calling agent", func(t *testing.T) {
+		t.Parallel()
+		wsDir := t.TempDir()
+		ws := &restoredTurnRepairWorkspace{
+			retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{
+				info: workspace.Info{Path: wsDir, Branch: "detent/issue-2565"},
+			}},
+			head: head1,
+			tree: tree1,
+		}
+		exec := &restoredTurnRepairTestExecution{
+			restoredGateTestExecution: &restoredGateTestExecution{
+				testExecution: &testExecution{recovery: recoveryWithRestoredTurn()},
+			},
+			change: NativeChange{Changed: true, ChangeID: "chg_2565", VersionID: "ver_1", HeadSHA: head1},
+		}
+		agent := &restoredTurnRepairAgent{}
+		r, st := newRunnerEnv(t, ws, exec, agent)
+		res, err := r.Run(t.Context(), RunRequest{
+			Mode:      RunModeImplement,
+			Issue:     connector.Issue{ID: "wi_2565", Identifier: "prj_example#2565", Title: "Quick search"},
+			Execution: exec,
+		})
+		if err != nil {
+			t.Fatalf("Run() error = %v, want nil", err)
+		}
+		if st.startCalls != 1 || st.finishCalls != 1 {
+			t.Fatalf("session lifecycle calls = (start=%d, finish=%d), want (1, 1)", st.startCalls, st.finishCalls)
+		}
+		if res.FinalState != FinalStateCompleted || !res.sourceReviewed {
+			t.Fatalf("Run() result = (FinalState=%q, sourceReviewed=%v), want (completed, true)", res.FinalState, res.sourceReviewed)
+		}
+		if agent.calls != 0 {
+			t.Fatalf("agent calls = %d, want 0", agent.calls)
+		}
+		if !slices.Equal(ws.reviewHeads, []string{head1}) {
+			t.Fatalf("review gate heads = %v, want [%s]", ws.reviewHeads, head1)
+		}
+		if ws.afterRunCalls != 1 {
+			t.Fatalf("AfterRun calls = %d, want 1", ws.afterRunCalls)
+		}
+	})
+
+	t.Run("pre-review finalization failure without phase source falls through without AfterRun", func(t *testing.T) {
+		t.Parallel()
+		ws := &restoredTurnRepairWorkspace{
+			retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{}},
+			head:                       head1,
+			tree:                       tree1,
+			finalizationErr:            fmt.Errorf("%w: %s", checkpoint.ErrUnsafe, gateOut),
+		}
+		exec := &restoredTurnRepairTestExecution{
+			restoredGateTestExecution: &restoredGateTestExecution{testExecution: &testExecution{}},
+		}
+		agent := &restoredTurnRepairAgent{}
+		r, st := newRunnerEnv(t, ws, exec, agent)
+		reviewSource := func(context.Context, *RunResult, *retainedReviewWorkspace) (string, error) { return "", nil }
+		run := &runnerRun{
+			r:              r,
+			workflow:       config.Workflow{Config: config.Default(), Prompt: "Complete the issue"},
+			mode:           RunModeImplement,
+			runWorkspace:   ws,
+			info:           workspace.Info{Path: t.TempDir(), Branch: "detent/issue-2565"},
+			workspaceIssue: workspace.Issue{ID: "wi_2565", Identifier: "prj_example#2565"},
+			turnRecovery:   &tracker.NativeAttempt{NativeRunData: tracker.NativeRunData{AttemptID: "att_prior", CompletionBody: doneMsg}},
+			startedAt:      time.Now().UTC(),
+			req: RunRequest{
+				Mode:         RunModeImplement,
+				Issue:        connector.Issue{ID: "wi_2565", Identifier: "prj_example#2565"},
+				Execution:    exec,
+				reviewSource: reviewSource,
+			},
+		}
+		res, handled, err := run.tryRestoredSourceFinalization(t.Context())
+		if err != nil || handled || res.FinalState != "" {
+			t.Fatalf("tryRestoredSourceFinalization() = (%+v, handled=%v, err=%v), want fallthrough (zero, false, nil)", res, handled, err)
+		}
+		if ws.afterRunCalls != 0 {
+			t.Fatalf("AfterRun calls = %d, want 0", ws.afterRunCalls)
+		}
+		if run.req.restoredTurnFinalization || !run.afterRunPending || run.req.reviewSource == nil {
+			t.Fatalf("unexpected fallthrough state: restoredTurnFinalization=%v afterRunPending=%v reviewSourceNil=%v", run.req.restoredTurnFinalization, run.afterRunPending, run.req.reviewSource == nil)
+		}
+		if !strings.Contains(run.promptOptions.PriorAttempt.Reason, gateOut) {
+			t.Fatalf("PriorAttempt.Reason = %q, want %q", run.promptOptions.PriorAttempt.Reason, gateOut)
+		}
+		if st.startCalls != 1 || st.finishCalls != 1 {
+			t.Fatalf("session lifecycle calls = (start=%d, finish=%d), want (1, 1)", st.startCalls, st.finishCalls)
+		}
+	})
+
+	t.Run("no_change_needed base-moved feedback repairs with empty IDs and exact head", func(t *testing.T) {
+		t.Parallel()
+		ws := &restoredTurnRepairWorkspace{
+			retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{}},
+			head:                       head1,
+			tree:                       tree1,
+		}
+		exec := &restoredTurnRepairTestExecution{
+			restoredGateTestExecution: &restoredGateTestExecution{testExecution: &testExecution{}},
+		}
+		agent := &restoredTurnRepairAgent{}
+		r, st := newRunnerEnv(t, ws, exec, agent)
+		reviewSource := func(_ context.Context, res *RunResult, _ *retainedReviewWorkspace) (string, error) {
+			res.NativeChange = &NativeChange{
+				HeadSHA:     head1,
+				VersionCode: workspace.LandRefusalBaseMoved,
+				NoChange:    &tracker.NativeNoChangeCompletion{VerifiedSHA: head1},
+			}
+			res.sourceReviewed = true
+			return "base branch moved before no-change verification", nil
+		}
+		run := &runnerRun{
+			r:              r,
+			workflow:       config.Workflow{Config: config.Default(), Prompt: "Complete the issue"},
+			mode:           RunModeImplement,
+			runWorkspace:   ws,
+			info:           workspace.Info{Path: t.TempDir(), Branch: "detent/issue-2565"},
+			workspaceIssue: workspace.Issue{ID: "wi_2565", Identifier: "prj_example#2565"},
+			turnRecovery:   &tracker.NativeAttempt{NativeRunData: tracker.NativeRunData{AttemptID: "att_prior", CompletionBody: doneMsg}},
+			startedAt:      time.Now().UTC(),
+			req: RunRequest{
+				Mode:         RunModeImplement,
+				Issue:        connector.Issue{ID: "wi_2565", Identifier: "prj_example#2565"},
+				Execution:    exec,
+				reviewSource: reviewSource,
+			},
+		}
+		res, handled, err := run.tryRestoredSourceFinalization(t.Context())
+		if err != nil || handled || res.FinalState != "" || res.sourceReviewed {
+			t.Fatalf("tryRestoredSourceFinalization() = (%+v, handled=%v, err=%v), want fallthrough (zero, false, nil)", res, handled, err)
+		}
+		wantRef := tracker.NativeChangeReference{HeadSHA: head1}
+		if exec.prepareCalls != 1 || len(exec.prepareRefs) != 1 || exec.prepareRefs[0] != wantRef {
+			t.Fatalf("PrepareSourceIteration = (%d, %+v), want (1, [%+v])", exec.prepareCalls, exec.prepareRefs, wantRef)
+		}
+		if ws.afterRunCalls != 0 {
+			t.Fatalf("AfterRun calls = %d, want 0", ws.afterRunCalls)
+		}
+		if st.startCalls != 1 || st.finishCalls != 1 {
+			t.Fatalf("session lifecycle calls = (start=%d, finish=%d), want (1, 1)", st.startCalls, st.finishCalls)
+		}
+	})
+
+	failCases := []struct {
+		name            string
+		prepareErr      error
+		omitChange      bool
+		cancelCtx       bool
+		authorityErr    error
+		wantPrepareCall int
+	}{
+		{name: "prepare_source_iteration_error", prepareErr: errors.New("iteration rejected"), wantPrepareCall: 1},
+		{name: "missing_change_reference", omitChange: true, wantPrepareCall: 0},
+		{name: "canceled_context", cancelCtx: true, wantPrepareCall: 0},
+		{name: "phase_authority_superseded", authorityErr: ErrExecutionAuthorityUnavailable, wantPrepareCall: 0},
+	}
+	for _, tc := range failCases {
+		t.Run("fail_closed/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			ws := &restoredTurnRepairWorkspace{
+				retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{}},
+				head:                       head1,
+				tree:                       tree1,
+			}
+			exec := &restoredTurnRepairTestExecution{
+				restoredGateTestExecution: &restoredGateTestExecution{
+					testExecution: &testExecution{},
+					authorityErr:  tc.authorityErr,
+				},
+				prepareErr: tc.prepareErr,
+				omitChange: tc.omitChange,
+				change:     NativeChange{Changed: true, ChangeID: "chg_2565", VersionID: "ver_1", HeadSHA: head1},
+			}
+			agent := &restoredTurnRepairAgent{}
+			r, st := newRunnerEnv(t, ws, exec, agent)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			gateErr := failedStep("validation", &workspace.ValidationError{
+				Stage:  workspace.ValidationStageSourceFinalization,
+				Result: gate.CommandResult{Command: "make pr-gate", ExitCode: 2, Output: gateOut, HeadSHA: head1},
+				Output: gateOut,
+				Err:    errors.New("exit status 2"),
+			})
+			reviewSource := func(_ context.Context, res *RunResult, _ *retainedReviewWorkspace) (string, error) {
+				if !tc.omitChange {
+					c := exec.change
+					res.NativeChange = &c
+				}
+				if tc.cancelCtx {
+					cancel()
+				}
+				return "", gateErr
+			}
+			run := &runnerRun{
+				r:              r,
+				workflow:       config.Workflow{Config: config.Default(), Prompt: "Complete the issue"},
+				mode:           RunModeImplement,
+				runWorkspace:   ws,
+				info:           workspace.Info{Path: t.TempDir(), Branch: "detent/issue-2565"},
+				workspaceIssue: workspace.Issue{ID: "wi_2565", Identifier: "prj_example#2565"},
+				turnRecovery:   &tracker.NativeAttempt{NativeRunData: tracker.NativeRunData{AttemptID: "att_prior", CompletionBody: doneMsg}},
+				startedAt:      time.Now().UTC(),
+				req: RunRequest{
+					Mode:          RunModeImplement,
+					Issue:         connector.Issue{ID: "wi_2565", Identifier: "prj_example#2565"},
+					Execution:     exec,
+					phaseReceipts: tc.authorityErr != nil,
+					reviewSource:  reviewSource,
+				},
+			}
+			res, handled, err := run.tryRestoredSourceFinalization(ctx)
+			if !handled || err == nil {
+				t.Fatalf("tryRestoredSourceFinalization() = (handled=%v, err=%v), want (true, non-nil)", handled, err)
+			}
+			if res.sourceReviewed {
+				t.Fatal("result.sourceReviewed = true on failed repair handoff, want false")
+			}
+			if ws.afterRunCalls != 0 {
+				t.Fatalf("AfterRun calls = %d, want 0 (workspace must be preserved on fail-closed)", ws.afterRunCalls)
+			}
+			if exec.prepareCalls != tc.wantPrepareCall {
+				t.Fatalf("PrepareSourceIteration calls = %d, want %d", exec.prepareCalls, tc.wantPrepareCall)
+			}
+			if st.startCalls != 1 || st.finishCalls != 1 {
+				t.Fatalf("session lifecycle calls = (start=%d, finish=%d), want (1, 1)", st.startCalls, st.finishCalls)
+			}
+		})
+	}
+}

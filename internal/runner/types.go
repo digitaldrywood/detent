@@ -611,6 +611,7 @@ type RunRequest struct {
 	phaseEvaluation           *phaserecovery.PhaseEvaluation
 	retainCheckpoint          bool
 	finalizeNativeWork        bool
+	restoredTurnFinalization  bool
 	reviewOnly                bool
 	repairResume              bool
 	executionCancellation     func() error
