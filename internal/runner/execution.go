@@ -534,18 +534,17 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (retResult Ru
 			FinalMessage: workpad.BlockedDetail(req.phaseContinuation.Plan.Draft, tracker.PlanApprovalQuestion),
 		}, nil
 	}
-	sourceReviewed := false
 	if runworkspace.NormalizeRunMode(req.Mode) == RunModeImplement {
 		if prepared, ok := req.Execution.(CompletionExecution); ok {
 			reviewMemory := &nativeReviewMemory{}
 			req.reviewSource = func(ctx context.Context, result *RunResult, retained *retainedReviewWorkspace) (string, error) {
+				result.sourceReviewed = false
 				if err := r.observeFinalizingPhase(ctx, req); err != nil {
 					return "", failedStep("publication", err)
 				}
 				if err := prepared.PrepareFinish(ctx, "succeeded", result.FinalMessage, nil); err != nil {
 					return "", failedStep("publication", err)
 				}
-				sourceReviewed = true
 				reviewRequest := req
 				reviewRequest.retainedReview = retained
 				reviewRequest.reviewMemory = reviewMemory
@@ -564,6 +563,9 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (retResult Ru
 					if combined := findings.reworkFeedback(result.NativeChange, req.NativeReviewContinuation, result.FinalMessage); combined != "" {
 						feedback = combined
 					}
+				}
+				if reviewErr == nil {
+					result.sourceReviewed = true
 				}
 				return feedback, reviewErr
 			}
@@ -664,7 +666,6 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (retResult Ru
 					} else {
 						releaseRetainedReview()
 						handoff := sourceReviewRepairHandoff(req, reviewErr, feedback, result.NativeChange, result.FinalMessage)
-						sourceReviewed = false
 						req.NativeReviewContinuation = nil
 						req.retainedReview = nil
 						req.restoredReviewInstruction = plan.instruction
@@ -781,7 +782,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (retResult Ru
 		if err != nil {
 			runErr = errors.Join(runErr, failedStep("publication", err))
 			outcome = "failed"
-		} else if outcome == "succeeded" && !blocked && !sourceReviewed && !result.sourceReviewed &&
+		} else if outcome == "succeeded" && !blocked && !result.sourceReviewed &&
 			result.Output != RunOutputPlanApprovalWait && result.NativeLanding == nil {
 			if err := r.validateNativeChange(guarded, req); err != nil {
 				runErr = errors.Join(runErr, err)
@@ -1500,7 +1501,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 		return false, &sourceRepair{err: completionErr, output: plan.instruction, incomplete: plan.incomplete}
 	}
 	if plan.disposition == repairDispositionSource &&
-		req.reviewSource != nil && (!agentResumeEmpty(resume) || issue.PhaseSource != nil && req.retainedReview != nil) {
+		req.reviewSource != nil && (!agentResumeEmpty(resume) || (issue.PhaseSource != nil || req.restoredTurnFinalization) && req.retainedReview != nil) {
 		return false, &sourceRepair{err: finalizationErr, output: plan.instruction}
 	}
 	if completionErr != nil || checkpoint.WorktreeState != "clean" || req.retainCheckpoint || ctx.Err() != nil {
