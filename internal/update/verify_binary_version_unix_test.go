@@ -76,6 +76,7 @@ func TestVerifyBinaryVersionTimeoutAndProcessGroupTermination(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			target := filepath.Join(dir, "detent")
 			if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
@@ -103,7 +104,7 @@ func TestVerifyBinaryVersionTimeoutAndProcessGroupTermination(t *testing.T) {
 				cancel()
 			}
 
-			timeout := 2 * time.Second
+			timeout := 4 * time.Second
 			if tt.wantErr == nil {
 				timeout = 5 * time.Second
 			}

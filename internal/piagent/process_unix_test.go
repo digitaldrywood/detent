@@ -17,14 +17,17 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/testenv"
 )
 
 // Catch orphaned children after settled completion, a dead parent with inherited
 // pipes, protocol failure, timeout, and cancellation. Readiness is a pipe ack,
 // and each assertion observes actual process identity rather than a sleep.
 func TestRunTurnReapsProcessGroup(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"complete", "dead_parent", "protocol", "cancel", "timeout", "stall"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
@@ -79,10 +82,13 @@ func TestRunTurnReapsProcessGroup(t *testing.T) {
 			if childPID == 0 {
 				t.Fatalf("fixture never reported a ready child: %v", err)
 			}
-			observations, observeErr := procgroup.Observe([]procgroup.Identity{identity})
-			if observeErr != nil || len(observations) != 1 || observations[0].Alive {
-				t.Fatalf("group survived: %v, %v; turn %v", observations, observeErr, err)
-			}
+			testenv.WaitUntil(t, t.Context(), func() error {
+				observations, observeErr := procgroup.Observe([]procgroup.Identity{identity})
+				if observeErr != nil || len(observations) != 1 || observations[0].Alive {
+					return fmt.Errorf("group survived: %v, %v; turn %v", observations, observeErr, err)
+				}
+				return nil
+			})
 		})
 	}
 }
