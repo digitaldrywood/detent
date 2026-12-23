@@ -44,6 +44,20 @@ func ValidateReceipt(change *runner.NativeChange, receipt *tracker.NativePRPubli
 	if change == nil || diff == nil || receipt.ChangeID != change.ChangeID || receipt.VersionID != change.VersionID || receipt.HeadSHA != change.HeadSHA || receipt.HeadSHA != diff.HeadSHA {
 		return errors.New("PR publication differs from the final source; reconcile publication before reporting success")
 	}
+	return validateReceiptCheckpoint(receipt, checkpoint)
+}
+
+func ValidateLandedReceipt(change *runner.NativeChange, receipt *tracker.NativePRPublication, checkpoint *tracker.NativeCheckpoint) error {
+	if receipt == nil {
+		return nil
+	}
+	if change == nil || receipt.ChangeID == "" || receipt.VersionID == "" || receipt.HeadSHA == "" || receipt.ChangeID != change.ChangeID || receipt.VersionID != change.VersionID || receipt.HeadSHA != change.HeadSHA {
+		return errors.New("PR publication differs from the final source; reconcile publication before reporting success")
+	}
+	return validateReceiptCheckpoint(receipt, checkpoint)
+}
+
+func validateReceiptCheckpoint(receipt *tracker.NativePRPublication, checkpoint *tracker.NativeCheckpoint) error {
 	source := tracker.NativeChangeReference{ChangeID: receipt.ChangeID, VersionID: receipt.VersionID, HeadSHA: receipt.HeadSHA}
 	if checkpoint == nil || checkpoint.HeadSHA != receipt.HeadSHA || checkpoint.ExternalEffect != "pr_create" || checkpoint.EffectState != "confirmed" || checkpoint.EffectID != receipt.EffectID("pr_create") || checkpoint.Change == nil || *checkpoint.Change != source {
 		return errors.New("PR publication lacks its exact confirmed checkpoint; reconcile publication before reporting success")
