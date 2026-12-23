@@ -3497,6 +3497,7 @@ func (s *runnerRun) tryRestoredSourceFinalization(ctx context.Context) (RunResul
 	reviewSource := s.req.reviewSource
 	s.req.reviewSource = nil
 	s.req.finalizeNativeWork = true
+	s.req.restoredTurnFinalization = s.turnRecovery != nil
 	s.req.reviewOnly = s.reviewRecovery != nil && !s.repairResume
 	s.req.repairResume = s.repairResume
 	result := RunResult{FinalState: FinalStateCompleted, RuntimeIdentity: s.runtimeIdentity}
@@ -3504,13 +3505,14 @@ func (s *runnerRun) tryRestoredSourceFinalization(ctx context.Context) (RunResul
 		result.FinalMessage = s.turnRecovery.CompletionBody
 		signal, _ := phaserecovery.CompletionSignalFromMessage(result.FinalMessage)
 		_, _, s.workspaceIssue.NoChangeNeeded = workpad.NoChangeCompletion(signal)
-		if s.phaseSource != nil {
-			s.req.retainedReview = &retainedReviewWorkspace{backend: s.runWorkspace, info: s.info, issue: s.workspaceIssue, message: result.FinalMessage}
-			s.req.reviewSource = reviewSource
-			result.retainedReview = s.req.retainedReview
-			result.WorkspaceBranch = s.info.Branch
-		} else if err := s.r.recordAgentStep(ctx, s.req, s.runWorkspace, s.info, s.workspaceIssue, result.FinalMessage); err != nil {
-			return result, true, err
+		s.req.retainedReview = &retainedReviewWorkspace{backend: s.runWorkspace, info: s.info, issue: s.workspaceIssue, message: result.FinalMessage}
+		s.req.reviewSource = reviewSource
+		result.retainedReview = s.req.retainedReview
+		result.WorkspaceBranch = s.info.Branch
+		if s.phaseSource == nil {
+			if err := s.r.recordAgentStep(ctx, s.req, s.runWorkspace, s.info, s.workspaceIssue, result.FinalMessage); err != nil {
+				return result, true, err
+			}
 		}
 	}
 	var sessionID int64
@@ -3544,54 +3546,156 @@ func (s *runnerRun) tryRestoredSourceFinalization(ctx context.Context) (RunResul
 	s.afterRunPending = false
 	resumeCtx, resumeCancel := s.r.sourceFinalizationContext(ctx, s.req, s.r.sourceFinalizationTimeout(s.workflow.Config, s.backendConfig))
 	s.addCleanup(resumeCancel)
-	err = s.r.afterExecution(resumeCtx, s.req, s.runWorkspace, s.info, s.workspaceIssue, AgentResume{}, false)
-	var sessionErr error
-	if s.reviewRecovery != nil || s.turnRecovery != nil {
-		sessionErr = s.r.finishSession(ctx, sessionID, sessionStarted, s.req.WorkAttemptID, s.req.Issue, s.startedAt, s.r.now(), result, s.sessionModel, s.backendConfig.Kind, 0, AgentTurnResult{}, 0)
+	cleanup, err := s.r.prepareExecutionCompletion(resumeCtx, s.req, s.runWorkspace, s.info, s.workspaceIssue, AgentResume{}, false)
+	sessionFinished := false
+	finishRestoredSession := func() error {
+		if sessionFinished || (s.reviewRecovery == nil && s.turnRecovery == nil) {
+			return nil
+		}
+		sessionFinished = true
+		return s.r.finishSession(ctx, sessionID, sessionStarted, s.req.WorkAttemptID, s.req.Issue, s.startedAt, s.r.now(), result, s.sessionModel, s.backendConfig.Kind, 0, AgentTurnResult{}, 0)
 	}
+	finishAndReturn := func(cleanupWorkspace bool, retErr error) (RunResult, bool, error) {
+		sessionErr := finishRestoredSession()
+		finishErr := s.r.finishExecution(resumeCtx, s.req, s.runWorkspace, s.info, s.workspaceIssue, cleanupWorkspace)
+		s.req.restoredTurnFinalization = false
+		return result, true, errors.Join(retErr, sessionErr, finishErr)
+	}
+	sessionErr := finishRestoredSession()
 	var repair *sourceRepair
 	if !errors.As(err, &repair) || sessionErr != nil {
 		if err == nil && sessionErr == nil && s.implementAfterPublication {
 			if validateErr := s.req.Execution.Validate(ctx); validateErr != nil {
-				return result, true, validateErr
+				return finishAndReturn(false, validateErr)
 			}
 			prev := s.req.Execution.Recovery().SourceAttempt()
 			if prev == nil || prev.Checkpoint == nil || !prev.Checkpoint.UncertainForgeEffect() {
-				return result, true, fmt.Errorf("%w: uncertain publication missing source attempt", ErrNativeRecoveryRequired)
+				return finishAndReturn(false, fmt.Errorf("%w: uncertain publication missing source attempt", ErrNativeRecoveryRequired))
 			}
 			reconciler, ok := s.req.Execution.(PublicationReconciliationExecution)
 			if !ok {
-				return result, true, fmt.Errorf("%w: uncertain publication requires fenced remote ref reconciliation", ErrNativeRecoveryRequired)
+				return finishAndReturn(false, fmt.Errorf("%w: uncertain publication requires fenced remote ref reconciliation", ErrNativeRecoveryRequired))
 			}
 			if reconcileErr := reconciler.ReconcilePublication(ctx, *prev.Checkpoint); reconcileErr != nil {
-				return result, true, reconcileErr
+				return finishAndReturn(false, reconcileErr)
+			}
+			if finishErr := s.r.finishExecution(resumeCtx, s.req, s.runWorkspace, s.info, s.workspaceIssue, false); finishErr != nil {
+				s.req.restoredTurnFinalization = false
+				return result, true, finishErr
 			}
 			s.publicationRecovery = false
 			s.implementAfterPublication = false
 			s.req.reviewSource = reviewSource
 			s.req.finalizeNativeWork = false
+			s.req.restoredTurnFinalization = false
 			s.req.retainedReview = nil
 			s.afterRunPending = true
 			return RunResult{}, false, nil
 		}
-		return result, true, errors.Join(err, sessionErr)
+		if err == nil && sessionErr == nil && s.turnRecovery != nil && !s.implementAfterPublication && reviewSource != nil {
+			disposition := NativeDispositionFromMessage(result.FinalMessage)
+			blocked := disposition != nil && disposition.Status == "blocked"
+			if !blocked {
+				feedback, reviewErr := reviewSource(resumeCtx, &result, result.retainedReview)
+				plan := classifySourceRepair(ctx, sourceRepairInput{
+					req:      s.req,
+					change:   result.NativeChange,
+					message:  result.FinalMessage,
+					feedback: feedback,
+					err:      reviewErr,
+				})
+				if plan.disposition == repairDispositionSource {
+					result.sourceReviewed = false
+					var gateErr *workspace.ValidationError
+					if errors.As(reviewErr, &gateErr) && gateErr != nil && gateErr.Result.ExitCode != 0 {
+						copied := tracker.PublicGateResult(gateErr.Result)
+						s.lastProjectGateFailure = &copied
+					}
+					if authErr := errors.Join(executionCancellation(s.req), context.Cause(ctx), context.Cause(resumeCtx), s.req.Execution.Validate(ctx)); authErr != nil {
+						return finishAndReturn(false, errors.Join(reviewErr, authErr))
+					}
+					if s.req.phaseReceipts {
+						if authErr := s.req.verifyPhaseAuthority(ctx); authErr != nil {
+							return finishAndReturn(false, errors.Join(reviewErr, authErr))
+						}
+					}
+					iteration, ok := s.req.Execution.(NativeSourceIterationExecution)
+					hasSourceRef := result.NativeChange != nil &&
+						(strings.TrimSpace(result.NativeChange.ChangeID) != "" ||
+							(result.NativeChange.NoChange != nil && strings.TrimSpace(result.NativeChange.HeadSHA) != ""))
+					if !ok || !hasSourceRef {
+						if reviewErr == nil {
+							reviewErr = fmt.Errorf("%w: restored turn cannot resume review fixes without source iteration", ErrNativeRecoveryRequired)
+						}
+						return finishAndReturn(false, reviewErr)
+					}
+					expected := tracker.NativeChangeReference{
+						ChangeID:  result.NativeChange.ChangeID,
+						VersionID: result.NativeChange.VersionID,
+						HeadSHA:   result.NativeChange.HeadSHA,
+					}
+					if iterErr := iteration.PrepareSourceIteration(ctx, expected); iterErr != nil {
+						return finishAndReturn(false, errors.Join(reviewErr, iterErr))
+					}
+					if s.preStartBinding {
+						if capErr := s.ensureImplementationPhaseProvider(ctx); capErr != nil {
+							return finishAndReturn(false, errors.Join(reviewErr, capErr))
+						}
+						var resumeErr error
+						s.resumeState, resumeErr = s.r.resumeRestoredTurnCorrection(ctx, &s.req, s.turnRecovery.AttemptID, s.agentRuntime, s.backend, s.selection, s.backendConfig, s.processRequest, s.executionIdentity, s.recoveryState, s.runWorkspace, s.info, s.workspaceIssue)
+						if resumeErr != nil {
+							return finishAndReturn(false, errors.Join(reviewErr, resumeErr))
+						}
+					}
+					if finishErr := s.r.finishExecution(resumeCtx, s.req, s.runWorkspace, s.info, s.workspaceIssue, false); finishErr != nil {
+						s.req.restoredTurnFinalization = false
+						return result, true, errors.Join(reviewErr, finishErr)
+					}
+					handoff := sourceReviewRepairHandoff(s.req, reviewErr, feedback, result.NativeChange, result.FinalMessage)
+					s.req.restoredReviewInstruction = plan.instruction
+					s.req.restoredReviewHandoff = &handoff
+					s.req.reviewSource = reviewSource
+					s.req.finalizeNativeWork = false
+					s.req.restoredTurnFinalization = false
+					s.req.retainedReview = nil
+					s.afterRunPending = true
+					return RunResult{}, false, nil
+				}
+				if reviewErr != nil {
+					err = reviewErr
+					var stepErr *stepError
+					if errors.As(reviewErr, &stepErr) && stepErr.step == "validation" {
+						cleanup = false
+						preserveCtx, preserveCancel := s.r.completionContext(ctx)
+						if _, preserveErr := preserveWorkspace(preserveCtx, s.runWorkspace, s.workspaceIssue); preserveErr != nil && !errors.Is(preserveErr, ErrWorkspacePreservationUnavailable) && (s.workspaceIssue.AttemptWorkspace.Key() != "" || !errors.Is(preserveErr, workspace.ErrMissingWorkspace)) {
+							s.r.logger.Warn("preserve native workspace after project gate failure", "issue_id", s.req.Issue.ID, "error", preserveErr)
+						}
+						preserveCancel()
+					}
+				} else if feedback == "" {
+					s.lastProjectGateFailure = nil
+				}
+			}
+		}
+		return finishAndReturn(cleanup, errors.Join(err, sessionErr))
 	}
-	if err := errors.Join(executionCancellation(s.req), context.Cause(ctx), s.req.Execution.Validate(ctx)); err != nil {
-		return result, true, errors.Join(repair, err)
+	if authErr := errors.Join(executionCancellation(s.req), context.Cause(ctx), s.req.Execution.Validate(ctx)); authErr != nil {
+		return finishAndReturn(false, errors.Join(repair, authErr))
 	}
 	if s.req.phaseReceipts {
-		if err := s.req.verifyPhaseAuthority(ctx); err != nil {
-			return result, true, errors.Join(repair, err)
+		if authErr := s.req.verifyPhaseAuthority(ctx); authErr != nil {
+			return finishAndReturn(false, errors.Join(repair, authErr))
 		}
 	}
 	if repair.incomplete != nil {
 		if s.turnRecovery != nil && s.preStartBinding {
-			if err := s.ensureImplementationPhaseProvider(ctx); err != nil {
-				return result, true, errors.Join(repair, err)
+			if capErr := s.ensureImplementationPhaseProvider(ctx); capErr != nil {
+				return finishAndReturn(false, errors.Join(repair, capErr))
 			}
-			s.resumeState, err = s.r.resumeRestoredTurnCorrection(ctx, &s.req, s.turnRecovery.AttemptID, s.agentRuntime, s.backend, s.selection, s.backendConfig, s.processRequest, s.executionIdentity, s.recoveryState, s.runWorkspace, s.info, s.workspaceIssue)
-			if err != nil {
-				return result, true, errors.Join(repair, err)
+			var resumeErr error
+			s.resumeState, resumeErr = s.r.resumeRestoredTurnCorrection(ctx, &s.req, s.turnRecovery.AttemptID, s.agentRuntime, s.backend, s.selection, s.backendConfig, s.processRequest, s.executionIdentity, s.recoveryState, s.runWorkspace, s.info, s.workspaceIssue)
+			if resumeErr != nil {
+				return finishAndReturn(false, errors.Join(repair, resumeErr))
 			}
 		}
 		s.restoredSourceCorrection = sourceFinalizationPrompt(repair.incomplete)
@@ -3603,8 +3707,13 @@ func (s *runnerRun) tryRestoredSourceFinalization(ctx context.Context) (RunResul
 		s.req.PriorAttempt.Reason = strings.TrimSpace(s.req.PriorAttempt.Reason + "\n" + gateNote)
 		s.promptOptions.PriorAttempt.Reason = strings.TrimSpace(s.promptOptions.PriorAttempt.Reason + "\n" + gateNote)
 	}
+	if finishErr := s.r.finishExecution(resumeCtx, s.req, s.runWorkspace, s.info, s.workspaceIssue, false); finishErr != nil {
+		s.req.restoredTurnFinalization = false
+		return result, true, errors.Join(repair, finishErr)
+	}
 	s.req.reviewSource = reviewSource
 	s.req.finalizeNativeWork = false
+	s.req.restoredTurnFinalization = false
 	s.req.retainedReview = nil
 	s.afterRunPending = true
 	return RunResult{}, false, nil

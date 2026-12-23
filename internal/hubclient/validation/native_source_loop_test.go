@@ -587,11 +587,21 @@ func (a *phaseRecoveryAgent) RunTurn(ctx context.Context, request runner.AgentTu
 		a.writeTurns++
 		return a.CommittingAgent.RunTurn(ctx, request, update)
 	}
-	if strings.TrimSpace(string(head)) != a.head {
-		return runner.AgentTurnResult{}, errors.New("replacement reviewed a different commit")
-	}
-	if _, err := os.Stat(a.gateRuns); !errors.Is(err, os.ErrNotExist) {
-		return runner.AgentTurnResult{}, errors.New("project gate ran before validator approval")
+	if a.writeTurns == 0 {
+		if strings.TrimSpace(string(head)) != a.head {
+			return runner.AgentTurnResult{}, errors.New("replacement reviewed a different commit")
+		}
+		if _, err := os.Stat(a.gateRuns); !errors.Is(err, os.ErrNotExist) {
+			return runner.AgentTurnResult{}, errors.New("project gate ran before validator approval")
+		}
+	} else {
+		if !a.repair || strings.TrimSpace(string(head)) == a.head {
+			return runner.AgentTurnResult{}, errors.New("replacement did not review the repaired commit")
+		}
+		data, err := os.ReadFile(a.gateRuns)
+		if err != nil || len(strings.Fields(string(data))) != 1 {
+			return runner.AgentTurnResult{}, errors.New("repaired commit gate ran before validator approval")
+		}
 	}
 	a.workspace = request.Workspace
 	return a.CommittingAgent.RunTurn(ctx, request, update)
@@ -729,14 +739,7 @@ func runNativeReplacementProjectGate(t *testing.T, factories scenariotest.Constr
 		t.Fatal(err)
 	}
 	result, err := agent.Run(t.Context(), runner.RunRequest{Execution: execution, ProjectID: "local", Issue: candidate, Mode: runner.RunModeImplement})
-	if repair {
-		var validationErr *workspace.ValidationError
-		if !errors.As(err, &validationErr) || provider.writeTurns != 0 {
-			t.Fatalf("failing gate after acceptance did not route to rework: err=%v writable_turns=%d", err, provider.writeTurns)
-		}
-		return
-	}
-	if err != nil || result.NativeChange == nil || !result.NativeChange.Reviewed || result.NativeChange.HeadSHA != head || provider.workspace == "" || provider.workspace == info.Path {
+	if err != nil || result.NativeChange == nil || !result.NativeChange.Reviewed || (result.NativeChange.HeadSHA == head) == repair || provider.workspace == "" || provider.workspace == info.Path {
 		t.Fatalf("replacement failed to resume at the gate: %+v %v", result.NativeChange, err)
 	}
 	receipts, err := h.Native.ItemPhaseReceipts(t.Context(), tracker.NativeWorkItemID(issue.ID))
