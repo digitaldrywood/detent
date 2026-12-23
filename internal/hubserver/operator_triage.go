@@ -20,7 +20,7 @@ func (e nativeOperatorExecutor) executeTriageTool(ctx context.Context, call oper
 		if err != nil {
 			return operatortool.Result{}, err
 		}
-		resp, err := e.service.createTriageSessionCommand(ctx, scope, TriageCreateRequest{
+		resp, err := e.service.triageSessions().Create(ctx, scope, TriageCreateRequest{
 			RequestID:  req.RequestID,
 			Title:      req.Title,
 			SourceKind: req.SourceKind,
@@ -29,7 +29,7 @@ func (e nativeOperatorExecutor) executeTriageTool(ctx context.Context, call oper
 			return operatortool.Result{}, safeNativeWorkError(err)
 		}
 		if len(resp.Items) > 0 {
-			resp, err = e.service.getTriageSessionPageCommand(ctx, scope, resp.Session.ID, TriageSessionReadOptions{
+			resp, err = e.service.triageSessions().GetPage(ctx, scope, resp.Session.ID, TriageSessionReadOptions{
 				Limit:            operatortool.MaxTriageItemsPageLimit,
 				CompactIssues:    true,
 				MaxResponseBytes: operatortool.MaxResultBytes - 4096,
@@ -65,7 +65,7 @@ func (e nativeOperatorExecutor) executeTriageTool(ctx context.Context, call oper
 				StagedNote:        item.StagedNote,
 			})
 		}
-		resp, err := e.service.upsertTriageItemsCommand(ctx, scope, req.SessionID, TriageUpsertItemsRequest{
+		resp, err := e.service.triageSessions().UpsertItems(ctx, scope, req.SessionID, TriageUpsertItemsRequest{
 			RequestID: req.RequestID,
 			Items:     items,
 		})
@@ -83,7 +83,7 @@ func (e nativeOperatorExecutor) executeTriageTool(ctx context.Context, call oper
 		if err != nil {
 			return operatortool.Result{}, err
 		}
-		resp, err := e.service.getTriageSessionPageCommand(ctx, scope, req.SessionID, TriageSessionReadOptions{
+		resp, err := e.service.triageSessions().GetPage(ctx, scope, req.SessionID, TriageSessionReadOptions{
 			BucketKey:        req.BucketKey,
 			Cursor:           req.Cursor,
 			Limit:            req.Limit,
@@ -104,7 +104,7 @@ func (e nativeOperatorExecutor) executeTriageTool(ctx context.Context, call oper
 		if err != nil {
 			return operatortool.Result{}, err
 		}
-		resp, err := e.service.listTriageSessionsCommand(ctx, scope, req.Status, req.Limit)
+		resp, err := e.service.triageSessions().List(ctx, scope, req.Status, req.Limit)
 		if err != nil {
 			return operatortool.Result{}, safeNativeWorkError(err)
 		}

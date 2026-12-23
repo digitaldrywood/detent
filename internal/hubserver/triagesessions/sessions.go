@@ -1,4 +1,4 @@
-package hubserver
+package triagesessions
 
 import (
 	"context"
@@ -15,7 +15,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/digitaldrywood/detent/internal/genkitbackend"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
@@ -23,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/receiptstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/workspacehub"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/runner"
@@ -136,7 +136,7 @@ type TriageApplyItemResult struct {
 	Status     string                   `json:"status"`
 	Revision   tracker.Revision         `json:"revision,omitempty,string"`
 	State      string                   `json:"state,omitempty"`
-	Error      *BulkItemError           `json:"error,omitempty"`
+	Error      *ApplyItemError          `json:"error,omitempty"`
 }
 
 type TriageApplyResponse struct {
@@ -158,11 +158,11 @@ func (s *Service) authorizeTriageScope(ctx context.Context, r accessstore.Reader
 	if scope.Credential.HostedRole == "reporter" {
 		return operatortool.ErrAccessDenied
 	}
-	if err := s.authorizeNativeWorkflowScope(ctx, r, scope); err != nil {
+	if err := s.deps.AuthorizeNativeWorkflowScope(ctx, r, scope); err != nil {
 		return err
 	}
 	if scope.Credential.Hosted != nil {
-		member, err := r.AuthorizeAccess(ctx, s.accessAuthority(scope, true), s.config.Clock())
+		member, err := r.AuthorizeAccess(ctx, s.deps.AccessAuthority(scope, true), s.deps.Clock())
 		if err != nil {
 			return err
 		}
@@ -174,12 +174,12 @@ func (s *Service) authorizeTriageScope(ctx context.Context, r accessstore.Reader
 }
 
 func (s *Service) triageReceiptReplay(ctx context.Context, scope hubscope.NativeScope, operation, key, hash string, out any) (bool, error) {
-	if s.config.TenantRepository == nil || strings.TrimSpace(key) == "" {
+	if s.deps.Repository() == nil || strings.TrimSpace(key) == "" {
 		return false, nil
 	}
 	var receipt eventstore.Receipt
 	var found bool
-	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+	err := s.deps.Repository().ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		var readErr error
 		receipt, readErr = r.ReplayReceipt(ctx, scope.Credential.ID, operation, key)
 		if errors.Is(readErr, corestore.ErrNotFound) {
@@ -197,7 +197,7 @@ func (s *Service) triageReceiptReplay(ctx context.Context, scope hubscope.Native
 	if receipt.RequestHash != hash {
 		return false, hubapi.NativeConflict(0)
 	}
-	raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, receipt)
+	raw, err := eventstore.NewContent(s.deps.RunDetailStore()).Receipt(ctx, receipt)
 	if err != nil {
 		return false, err
 	}
@@ -208,15 +208,15 @@ func (s *Service) triageReceiptReplay(ctx context.Context, scope hubscope.Native
 }
 
 func (s *Service) storeTriageReceipt(ctx context.Context, scope hubscope.NativeScope, operation, key, hash string, value any) error {
-	if s.config.TenantRepository == nil || strings.TrimSpace(key) == "" {
+	if s.deps.Repository() == nil || strings.TrimSpace(key) == "" {
 		return nil
 	}
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	now := s.config.Clock().UTC()
-	prepared, err := eventstore.NewContent(s.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{
+	now := s.deps.Clock().UTC()
+	prepared, err := eventstore.NewContent(s.deps.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{
 		OrganizationID:        scope.Organization,
 		ActorID:               scope.Credential.ID,
 		Operation:             operation,
@@ -228,17 +228,17 @@ func (s *Service) storeTriageReceipt(ctx context.Context, scope hubscope.NativeS
 	if err != nil {
 		return err
 	}
-	return s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+	return s.deps.Repository().WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 		_, err := w.PutReceipt(ctx, prepared)
 		return err
 	})
 }
 
 func (s *Service) claimTriageReceipt(ctx context.Context, scope hubscope.NativeScope, operation, key, hash string) (eventstore.Receipt, bool, error) {
-	now := s.config.Clock().UTC()
+	now := s.deps.Clock().UTC()
 	var stored eventstore.Receipt
 	var claimed bool
-	err := s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+	err := s.deps.Repository().WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 		if err := s.authorizeTriageScope(ctx, w, scope); err != nil {
 			return err
 		}
@@ -275,8 +275,8 @@ func (s *Service) completeTriageReceipt(ctx context.Context, scope hubscope.Nati
 	}
 	completeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
 	defer cancel()
-	now := s.config.Clock().UTC()
-	prepared, err := eventstore.NewContent(s.RunDetailStore()).PrepareReceipt(completeCtx, eventstore.Receipt{
+	now := s.deps.Clock().UTC()
+	prepared, err := eventstore.NewContent(s.deps.RunDetailStore()).PrepareReceipt(completeCtx, eventstore.Receipt{
 		OrganizationID:        scope.Organization,
 		ActorID:               scope.Credential.ID,
 		Operation:             operation,
@@ -288,7 +288,7 @@ func (s *Service) completeTriageReceipt(ctx context.Context, scope hubscope.Nati
 	if err != nil {
 		return errors.Join(mutation.ErrUncertain, err)
 	}
-	if err := s.config.TenantRepository.WriteTenant(completeCtx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+	if err := s.deps.Repository().WriteTenant(completeCtx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 		receipts, ok := w.(receiptstore.Writer)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
@@ -307,7 +307,7 @@ func (s *Service) completeTriageReceipt(ctx context.Context, scope hubscope.Nati
 func (s *Service) abandonTriageReceipt(ctx context.Context, scope hubscope.NativeScope, operation, key, hash string) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
 	defer cancel()
-	if err := s.config.TenantRepository.WriteTenant(cleanupCtx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+	if err := s.deps.Repository().WriteTenant(cleanupCtx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 		receipts, ok := w.(receiptstore.Writer)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
@@ -322,7 +322,7 @@ func (s *Service) decodeTriageApplyReceipt(ctx context.Context, receipt eventsto
 	if receipt.RequestHash != hash {
 		return TriageApplyResponse{}, hubapi.NativeConflict(0)
 	}
-	raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, receipt)
+	raw, err := eventstore.NewContent(s.deps.RunDetailStore()).Receipt(ctx, receipt)
 	if err != nil {
 		return TriageApplyResponse{}, err
 	}
@@ -333,8 +333,8 @@ func (s *Service) decodeTriageApplyReceipt(ctx context.Context, receipt eventsto
 	return replayed, nil
 }
 
-func (s *Service) createTriageSessionCommand(ctx context.Context, scope hubscope.NativeScope, req TriageCreateRequest) (TriageSessionResponse, error) {
-	if s.config.TenantRepository == nil {
+func (s *Service) Create(ctx context.Context, scope hubscope.NativeScope, req TriageCreateRequest) (TriageSessionResponse, error) {
+	if s.deps.Repository() == nil {
 		return TriageSessionResponse{}, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	req.RequestID = strings.TrimSpace(req.RequestID)
@@ -359,12 +359,12 @@ func (s *Service) createTriageSessionCommand(ctx context.Context, scope hubscope
 		return TriageSessionResponse{}, hubapi.NativePublicInvalid("luna_focus must be at most 1024 bytes")
 	}
 
-	op := nativeOperation(scope, http.MethodPost, "/triage-sessions")
+	op := workspacehub.NativeOperation(scope, http.MethodPost, "/triage-sessions")
 	hash, err := hubapi.CommandHash(req)
 	if err != nil {
 		return TriageSessionResponse{}, operatortool.ErrInvalidArguments
 	}
-	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+	if err := s.deps.Repository().ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		return s.authorizeTriageScope(ctx, r, scope)
 	}); err != nil {
 		return TriageSessionResponse{}, err
@@ -373,10 +373,10 @@ func (s *Service) createTriageSessionCommand(ctx context.Context, scope hubscope
 	if ok, replayErr := s.triageReceiptReplay(ctx, scope, op, req.RequestID, hash, &replayed); replayErr != nil {
 		return TriageSessionResponse{}, replayErr
 	} else if ok {
-		return s.getTriageSessionCommand(ctx, scope, replayed.Session.ID)
+		return s.Get(ctx, scope, replayed.Session.ID)
 	}
 
-	now := s.config.Clock().UTC()
+	now := s.deps.Clock().UTC()
 	initialStatus := corestore.TriageStatusWaiting
 	if req.SourceKind == corestore.TriageSourceManual {
 		initialStatus = corestore.TriageStatusActive
@@ -398,7 +398,7 @@ func (s *Service) createTriageSessionCommand(ctx context.Context, scope hubscope
 		if marshalErr != nil {
 			return TriageSessionResponse{}, marshalErr
 		}
-		preparedReceipt, err = eventstore.NewContent(s.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{
+		preparedReceipt, err = eventstore.NewContent(s.deps.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{
 			OrganizationID:        scope.Organization,
 			ActorID:               scope.Credential.ID,
 			Operation:             op,
@@ -412,7 +412,7 @@ func (s *Service) createTriageSessionCommand(ctx context.Context, scope hubscope
 		}
 	}
 	var racedReplay bool
-	if err := s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+	if err := s.deps.Repository().WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 		if err := s.authorizeTriageScope(ctx, w, scope); err != nil {
 			return err
 		}
@@ -446,7 +446,7 @@ func (s *Service) createTriageSessionCommand(ctx context.Context, scope hubscope
 		if ok, replayErr := s.triageReceiptReplay(ctx, scope, op, req.RequestID, hash, &replayed); replayErr != nil {
 			return TriageSessionResponse{}, replayErr
 		} else if ok {
-			return s.getTriageSessionCommand(ctx, scope, replayed.Session.ID)
+			return s.Get(ctx, scope, replayed.Session.ID)
 		}
 	}
 
@@ -456,7 +456,7 @@ func (s *Service) createTriageSessionCommand(ctx context.Context, scope hubscope
 			return TriageSessionResponse{}, err
 		}
 	case corestore.TriageSourceLuna:
-		if _, err := s.analyzeTriageSessionWithLuna(ctx, scope, created.ID, TriageAnalyzeRequest{
+		if _, err := s.AnalyzeWithLuna(ctx, scope, created.ID, TriageAnalyzeRequest{
 			Scope: req.LunaScope,
 			Limit: req.LunaLimit,
 			Focus: req.LunaFocus,
@@ -465,11 +465,11 @@ func (s *Service) createTriageSessionCommand(ctx context.Context, scope hubscope
 		}
 	}
 
-	return s.getTriageSessionCommand(ctx, scope, created.ID)
+	return s.Get(ctx, scope, created.ID)
 }
 
-func (s *Service) listTriageSessionsCommand(ctx context.Context, scope hubscope.NativeScope, status string, limit int) (TriageSessionListResponse, error) {
-	if s.config.TenantRepository == nil {
+func (s *Service) List(ctx context.Context, scope hubscope.NativeScope, status string, limit int) (TriageSessionListResponse, error) {
+	if s.deps.Repository() == nil {
 		return TriageSessionListResponse{}, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	status = strings.TrimSpace(status)
@@ -480,7 +480,7 @@ func (s *Service) listTriageSessionsCommand(ctx context.Context, scope hubscope.
 		limit = corestore.TriageSessionListLimit
 	}
 	var sessions []corestore.TriageSession
-	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+	if err := s.deps.Repository().ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		if err := s.authorizeTriageScope(ctx, r, scope); err != nil {
 			return err
 		}
@@ -500,12 +500,12 @@ func (s *Service) listTriageSessionsCommand(ctx context.Context, scope hubscope.
 	return TriageSessionListResponse{Sessions: sessions}, nil
 }
 
-func (s *Service) getTriageSessionCommand(ctx context.Context, scope hubscope.NativeScope, sessionID string) (TriageSessionResponse, error) {
-	return s.getTriageSessionPageCommand(ctx, scope, sessionID, TriageSessionReadOptions{})
+func (s *Service) Get(ctx context.Context, scope hubscope.NativeScope, sessionID string) (TriageSessionResponse, error) {
+	return s.GetPage(ctx, scope, sessionID, TriageSessionReadOptions{})
 }
 
-func (s *Service) getTriageSessionPageCommand(ctx context.Context, scope hubscope.NativeScope, sessionID string, opts TriageSessionReadOptions) (TriageSessionResponse, error) {
-	if s.config.TenantRepository == nil {
+func (s *Service) GetPage(ctx context.Context, scope hubscope.NativeScope, sessionID string, opts TriageSessionReadOptions) (TriageSessionResponse, error) {
+	if s.deps.Repository() == nil {
 		return TriageSessionResponse{}, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	sessionID = strings.TrimSpace(sessionID)
@@ -533,7 +533,7 @@ func (s *Service) getTriageSessionPageCommand(ctx context.Context, scope hubscop
 	var rawItems []corestore.TriageSessionItem
 	var pairs []itemRecordPair
 	var hasMore bool
-	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+	if err := s.deps.Repository().ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		if err := s.authorizeTriageScope(ctx, r, scope); err != nil {
 			return err
 		}
@@ -594,7 +594,7 @@ func (s *Service) getTriageSessionPageCommand(ctx context.Context, scope hubscop
 	leftBacklog := make(map[tracker.NativeWorkItemID]bool, len(pairs))
 	for _, pair := range pairs {
 		leftBacklog[pair.row.NativeID] = pair.row.WorkflowStateName != nil && *pair.row.WorkflowStateName != "Backlog"
-		issue, hydErr := s.HydrateCanonicalWorkItemRecord(ctx, pair.row, pair.version)
+		issue, hydErr := s.deps.HydrateCanonicalWorkItem(ctx, pair.row, pair.version)
 		if hydErr != nil {
 			continue
 		}
@@ -747,8 +747,8 @@ func triageIssueSummaryFromNative(issue tracker.NativeIssue) TriageIssueSummary 
 	}
 }
 
-func (s *Service) updateTriageSessionCommand(ctx context.Context, scope hubscope.NativeScope, sessionID string, req TriageUpdateRequest) (corestore.TriageSession, error) {
-	if s.config.TenantRepository == nil {
+func (s *Service) Update(ctx context.Context, scope hubscope.NativeScope, sessionID string, req TriageUpdateRequest) (corestore.TriageSession, error) {
+	if s.deps.Repository() == nil {
 		return corestore.TriageSession{}, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	req.Title = strings.TrimSpace(req.Title)
@@ -763,7 +763,7 @@ func (s *Service) updateTriageSessionCommand(ctx context.Context, scope hubscope
 		return corestore.TriageSession{}, hubapi.NativePublicInvalid("status must be waiting, active, completed, or archived")
 	}
 	var updated corestore.TriageSession
-	if err := s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+	if err := s.deps.Repository().WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 		if err := s.authorizeTriageScope(ctx, w, scope); err != nil {
 			return err
 		}
@@ -772,7 +772,7 @@ func (s *Service) updateTriageSessionCommand(ctx context.Context, scope hubscope
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
 		var err error
-		updated, err = tw.UpdateTriageSession(ctx, scope.Project, sessionID, req.Title, req.Status, s.config.Clock().UTC())
+		updated, err = tw.UpdateTriageSession(ctx, scope.Project, sessionID, req.Title, req.Status, s.deps.Clock().UTC())
 		return err
 	}); err != nil {
 		if errors.Is(err, corestore.ErrNotFound) {
@@ -783,8 +783,8 @@ func (s *Service) updateTriageSessionCommand(ctx context.Context, scope hubscope
 	return updated, nil
 }
 
-func (s *Service) upsertTriageItemsCommand(ctx context.Context, scope hubscope.NativeScope, sessionID string, req TriageUpsertItemsRequest) (TriageUpsertItemsResponse, error) {
-	if s.config.TenantRepository == nil {
+func (s *Service) UpsertItems(ctx context.Context, scope hubscope.NativeScope, sessionID string, req TriageUpsertItemsRequest) (TriageUpsertItemsResponse, error) {
+	if s.deps.Repository() == nil {
 		return TriageUpsertItemsResponse{}, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	sessionID = strings.TrimSpace(sessionID)
@@ -796,12 +796,12 @@ func (s *Service) upsertTriageItemsCommand(ctx context.Context, scope hubscope.N
 		return TriageUpsertItemsResponse{}, hubapi.NativePublicInvalid(fmt.Sprintf("items must contain between 1 and %d entries", corestore.TriageUpsertBatchMax))
 	}
 
-	op := nativeOperation(scope, http.MethodPost, "/triage-sessions/"+sessionID+"/items")
+	op := workspacehub.NativeOperation(scope, http.MethodPost, "/triage-sessions/"+sessionID+"/items")
 	hash, err := hubapi.CommandHash(req)
 	if err != nil {
 		return TriageUpsertItemsResponse{}, operatortool.ErrInvalidArguments
 	}
-	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+	if err := s.deps.Repository().ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		return s.authorizeTriageScope(ctx, r, scope)
 	}); err != nil {
 		return TriageUpsertItemsResponse{}, err
@@ -814,7 +814,7 @@ func (s *Service) upsertTriageItemsCommand(ctx context.Context, scope hubscope.N
 	}
 
 	resolvedItems := make([]corestore.TriageSessionItem, 0, len(req.Items))
-	now := s.config.Clock().UTC()
+	now := s.deps.Clock().UTC()
 	for i, input := range req.Items {
 		item, err := s.normalizeTriageUpsertInput(ctx, scope, sessionID, input, i, now)
 		if err != nil {
@@ -823,7 +823,7 @@ func (s *Service) upsertTriageItemsCommand(ctx context.Context, scope hubscope.N
 		resolvedItems = append(resolvedItems, item)
 	}
 
-	if err := s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+	if err := s.deps.Repository().WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 		if err := s.authorizeTriageScope(ctx, w, scope); err != nil {
 			return err
 		}
@@ -872,7 +872,7 @@ func (s *Service) upsertTriageItemsCommand(ctx context.Context, scope hubscope.N
 	}
 
 	var session corestore.TriageSession
-	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+	if err := s.deps.Repository().ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		tr, ok := r.(corestore.TriageSessionReader)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
@@ -925,7 +925,7 @@ func (s *Service) normalizeTriageUpsertInput(ctx context.Context, scope hubscope
 		return corestore.TriageSessionItem{}, hubapi.NativePublicInvalid("staged_priority must be between 0 and 3")
 	}
 
-	resolved, err := s.resolveOperatorNativeItem(ctx, nil, scope, input.WorkItemID)
+	resolved, err := s.deps.ResolveOperatorNativeItem(ctx, nil, scope, input.WorkItemID)
 	if err != nil {
 		return corestore.TriageSessionItem{}, hubapi.NativePublicInvalid("work_item_id not found in project")
 	}
@@ -960,8 +960,8 @@ func (s *Service) normalizeTriageUpsertInput(ctx context.Context, scope hubscope
 	}, nil
 }
 
-func (s *Service) updateTriageSessionItemStageCommand(ctx context.Context, scope hubscope.NativeScope, sessionID, workItemID string, req TriageStageEditRequest) (corestore.TriageSessionItem, error) {
-	if s.config.TenantRepository == nil {
+func (s *Service) UpdateItemStage(ctx context.Context, scope hubscope.NativeScope, sessionID, workItemID string, req TriageStageEditRequest) (corestore.TriageSessionItem, error) {
+	if s.deps.Repository() == nil {
 		return corestore.TriageSessionItem{}, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	req.StagedAction = strings.TrimSpace(req.StagedAction)
@@ -995,8 +995,8 @@ func (s *Service) updateTriageSessionItemStageCommand(ctx context.Context, scope
 	}
 
 	var updated corestore.TriageSessionItem
-	now := s.config.Clock().UTC()
-	if err := s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+	now := s.deps.Clock().UTC()
+	if err := s.deps.Repository().WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 		if err := s.authorizeTriageScope(ctx, w, scope); err != nil {
 			return err
 		}
@@ -1027,16 +1027,16 @@ func (s *Service) updateTriageSessionItemStageCommand(ctx context.Context, scope
 	return updated, nil
 }
 
-func (s *Service) clearTriageBucketCommand(ctx context.Context, scope hubscope.NativeScope, sessionID, bucketKey string) error {
-	if s.config.TenantRepository == nil {
+func (s *Service) ClearBucket(ctx context.Context, scope hubscope.NativeScope, sessionID, bucketKey string) error {
+	if s.deps.Repository() == nil {
 		return hubapi.NativeWorkItemStorageUnavailable()
 	}
 	bucketKey = strings.TrimSpace(bucketKey)
 	if bucketKey == "" {
 		return hubapi.NativePublicInvalid("bucket_key is required")
 	}
-	now := s.config.Clock().UTC()
-	return s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+	now := s.deps.Clock().UTC()
+	return s.deps.Repository().WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 		if err := s.authorizeTriageScope(ctx, w, scope); err != nil {
 			return err
 		}
@@ -1054,8 +1054,8 @@ func (s *Service) clearTriageBucketCommand(ctx context.Context, scope hubscope.N
 	})
 }
 
-func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.NativeScope, sessionID string, req TriageApplyRequest) (TriageApplyResponse, error) {
-	if s.config.TenantRepository == nil {
+func (s *Service) Apply(ctx context.Context, scope hubscope.NativeScope, sessionID string, req TriageApplyRequest) (TriageApplyResponse, error) {
+	if s.deps.Repository() == nil {
 		return TriageApplyResponse{}, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	sessionID = strings.TrimSpace(sessionID)
@@ -1074,7 +1074,7 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 	}
 
 	clientRequestID := req.RequestID
-	op := nativeOperation(scope, http.MethodPost, "/triage-sessions/"+sessionID+"/apply")
+	op := workspacehub.NativeOperation(scope, http.MethodPost, "/triage-sessions/"+sessionID+"/apply")
 	var hash string
 	if clientRequestID != "" {
 		var err error
@@ -1098,7 +1098,7 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 	var totalMatching int
 	var existingReceipt eventstore.Receipt
 	var foundReceipt bool
-	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+	if err := s.deps.Repository().ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		if err := s.authorizeTriageScope(ctx, r, scope); err != nil {
 			return err
 		}
@@ -1176,7 +1176,7 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 	results := make([]TriageApplyItemResult, 0, len(candidates))
 	succeeded := 0
 	failed := 0
-	now := s.config.Clock().UTC()
+	now := s.deps.Clock().UTC()
 
 	for i, item := range candidates {
 		if err := ctx.Err(); err != nil {
@@ -1187,16 +1187,16 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 		}
 		if req.ExpectedActions != nil {
 			if expectedAction, ok := req.ExpectedActions[string(item.WorkItemID)]; ok && expectedAction != item.StagedAction {
-				classified := &BulkItemError{
+				classified := &ApplyItemError{
 					Code:    "decision_conflict",
 					Message: "Staged action changed since review; refresh and retry",
 				}
-				if markErr := s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+				if markErr := s.deps.Repository().WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 					tw, ok := w.(corestore.TriageSessionWriter)
 					if !ok {
 						return nil
 					}
-					return tw.MarkTriageSessionItemError(ctx, scope.Project, sessionID, item.WorkItemID, classified.Code, classified.Message, s.config.Clock().UTC())
+					return tw.MarkTriageSessionItemError(ctx, scope.Project, sessionID, item.WorkItemID, classified.Code, classified.Message, s.deps.Clock().UTC())
 				}); markErr != nil {
 					slog.WarnContext(ctx, "mark triage item conflict failed", "session_id", sessionID, "work_item_id", item.WorkItemID, "error", markErr)
 				}
@@ -1223,13 +1223,13 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 
 		newRev, newState, applyErr := s.applySingleTriageItem(ctx, scope, item, expectedRev, itemKey)
 		if applyErr != nil {
-			classified := classifyTriageApplyError(applyErr)
-			if markErr := s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+			classified := s.classifyTriageApplyError(applyErr)
+			if markErr := s.deps.Repository().WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 				tw, ok := w.(corestore.TriageSessionWriter)
 				if !ok {
 					return nil
 				}
-				return tw.MarkTriageSessionItemError(ctx, scope.Project, sessionID, item.WorkItemID, classified.Code, classified.Message, s.config.Clock().UTC())
+				return tw.MarkTriageSessionItemError(ctx, scope.Project, sessionID, item.WorkItemID, classified.Code, classified.Message, s.deps.Clock().UTC())
 			}); markErr != nil {
 				slog.WarnContext(ctx, "mark triage item error failed", "session_id", sessionID, "work_item_id", item.WorkItemID, "error", markErr)
 			}
@@ -1243,7 +1243,7 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 			continue
 		}
 
-		if markErr := s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		if markErr := s.deps.Repository().WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 			tw, ok := w.(corestore.TriageSessionWriter)
 			if !ok {
 				return nil
@@ -1263,7 +1263,7 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 	}
 
 	var updatedSession corestore.TriageSession
-	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+	if err := s.deps.Repository().ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		tr, ok := r.(corestore.TriageSessionReader)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
@@ -1281,7 +1281,7 @@ func (s *Service) applyTriageSessionCommand(ctx context.Context, scope hubscope.
 		return TriageApplyResponse{}, err
 	}
 	if updatedSession.TotalItems > 0 && updatedSession.PendingItems == 0 && updatedSession.Status != corestore.TriageStatusCompleted {
-		if completed, compErr := s.updateTriageSessionCommand(ctx, scope, sessionID, TriageUpdateRequest{Status: corestore.TriageStatusCompleted}); compErr == nil {
+		if completed, compErr := s.Update(ctx, scope, sessionID, TriageUpdateRequest{Status: corestore.TriageStatusCompleted}); compErr == nil {
 			updatedSession.Status = completed.Status
 			updatedSession.UpdatedAt = completed.UpdatedAt
 		}
@@ -1319,7 +1319,7 @@ func (s *Service) applySingleTriageItem(ctx context.Context, scope hubscope.Nati
 
 	// Apply priority change first if staged (except on cancel).
 	if item.StagedPriority != nil && item.StagedAction != corestore.TriageActionCancel && item.StagedAction != corestore.TriageActionTransfer {
-		raw, err := s.updateNativeIssueCommand(ctx, scope, workItemID, tracker.UpdateIssue{
+		raw, err := s.deps.UpdateNativeIssue(ctx, scope, workItemID, tracker.UpdateIssue{
 			Mutation:         tracker.Mutation{IdempotencyKey: itemKey + ":prio"},
 			ExpectedRevision: currentRev,
 			Priority:         tracker.SetPriority(item.StagedPriority),
@@ -1336,7 +1336,7 @@ func (s *Service) applySingleTriageItem(ctx context.Context, scope hubscope.Nati
 
 	switch item.StagedAction {
 	case corestore.TriageActionTodo:
-		raw, err := s.transitionNativeIssueCommand(ctx, scope, workItemID, tracker.Transition{
+		raw, err := s.deps.TransitionNativeIssue(ctx, scope, workItemID, tracker.Transition{
 			Mutation:         tracker.Mutation{IdempotencyKey: itemKey + ":move"},
 			State:            "Todo",
 			Reason:           "user_requested",
@@ -1353,7 +1353,7 @@ func (s *Service) applySingleTriageItem(ctx context.Context, scope hubscope.Nati
 		return currentRev, "Todo", nil
 
 	case corestore.TriageActionCancel:
-		raw, err := s.transitionNativeIssueCommand(ctx, scope, workItemID, tracker.Transition{
+		raw, err := s.deps.TransitionNativeIssue(ctx, scope, workItemID, tracker.Transition{
 			Mutation:         tracker.Mutation{IdempotencyKey: itemKey + ":cancel"},
 			State:            "Cancelled",
 			Reason:           "user_requested",
@@ -1371,7 +1371,7 @@ func (s *Service) applySingleTriageItem(ctx context.Context, scope hubscope.Nati
 
 	case corestore.TriageActionBacklog:
 		if strings.TrimSpace(item.StagedNote) != "" {
-			if _, err := s.createNativeCommentCommand(ctx, scope, workItemID, tracker.CreateComment{
+			if _, err := s.deps.CreateNativeComment(ctx, scope, workItemID, tracker.CreateComment{
 				Mutation: tracker.Mutation{IdempotencyKey: itemKey + ":note"},
 				Body:     item.StagedNote,
 			}); err != nil {
@@ -1387,14 +1387,14 @@ func (s *Service) applySingleTriageItem(ctx context.Context, scope hubscope.Nati
 		}
 		targetScope := scope
 		targetScope.Project = targetProject
-		if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if err := s.deps.Repository().ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 			return s.authorizeTriageScope(ctx, r, targetScope)
 		}); err != nil {
 			return 0, "", err
 		}
 		// Always load and verify the live hydrated source issue before creating the destination
 		// issue so a stale revision or hydration failure never creates a partial/orphan copy.
-		liveSource, liveErr := s.readWorkItem(ctx, scope, workItemID)
+		liveSource, liveErr := s.deps.ReadWorkItem(ctx, scope, workItemID)
 		if liveErr != nil {
 			return 0, "", liveErr
 		}
@@ -1424,7 +1424,7 @@ func (s *Service) applySingleTriageItem(ctx context.Context, scope hubscope.Nati
 		}
 		// Deterministic key per session+item ensures retries reuse the same destination issue.
 		transferCreateKey := bulkItemRequestID("triage_transfer_create", string(scope.Project), item.SessionID, 0, workItemID)
-		createdRaw, err := s.CreateNativeIssueCommand(ctx, targetScope, tracker.CreateIssue{
+		createdRaw, err := s.deps.CreateNativeIssue(ctx, targetScope, tracker.CreateIssue{
 			Mutation:  tracker.Mutation{IdempotencyKey: transferCreateKey},
 			Title:     title,
 			Body:      body,
@@ -1444,7 +1444,7 @@ func (s *Service) applySingleTriageItem(ctx context.Context, scope hubscope.Nati
 		if strings.TrimSpace(item.StagedNote) != "" {
 			reason += ": " + item.StagedNote
 		}
-		movedRaw, err := s.transitionNativeIssueCommand(ctx, scope, workItemID, tracker.Transition{
+		movedRaw, err := s.deps.TransitionNativeIssue(ctx, scope, workItemID, tracker.Transition{
 			Mutation:         tracker.Mutation{IdempotencyKey: itemKey + ":transfer_cancel"},
 			State:            "Cancelled",
 			Reason:           "user_requested",
@@ -1477,7 +1477,7 @@ func (s *Service) populateManualTriageSession(ctx context.Context, scope hubscop
 	if len(issues) == 0 {
 		return nil
 	}
-	now := s.config.Clock().UTC()
+	now := s.deps.Clock().UTC()
 	items := make([]corestore.TriageSessionItem, 0, len(issues))
 	for i, issue := range issues {
 		bKey, bLabel, bOrder := manualBucketForIssue(issue, groupBy, now)
@@ -1496,7 +1496,7 @@ func (s *Service) populateManualTriageSession(ctx context.Context, scope hubscop
 			UpdatedAt:        now,
 		})
 	}
-	return s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+	return s.deps.Repository().WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 		tw, ok := w.(corestore.TriageSessionWriter)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
@@ -1565,7 +1565,7 @@ func (s *Service) loadBacklogSlice(ctx context.Context, scope hubscope.NativeSco
 		version eventstore.CollaborationVersion
 	}
 	var pairs []backlogPair
-	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+	if err := s.deps.Repository().ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		if err := s.authorizeTriageScope(ctx, r, scope); err != nil {
 			return err
 		}
@@ -1596,7 +1596,7 @@ func (s *Service) loadBacklogSlice(ctx context.Context, scope hubscope.NativeSco
 	// Hydrate object-store bodies outside the PostgreSQL transaction (INV-21).
 	all := make([]TriageIssueSummary, 0, len(pairs))
 	for _, pair := range pairs {
-		issue, hydErr := s.HydrateCanonicalWorkItemRecord(ctx, pair.row, pair.version)
+		issue, hydErr := s.deps.HydrateCanonicalWorkItem(ctx, pair.row, pair.version)
 		if hydErr != nil {
 			continue
 		}
@@ -1605,23 +1605,7 @@ func (s *Service) loadBacklogSlice(ctx context.Context, scope hubscope.NativeSco
 	return all, nil
 }
 
-func (s *Service) triageLunaBackend() (runner.AgentBackend, string, error) {
-	if s.config.Conversation != nil {
-		if s.config.Conversation.Backend != nil {
-			model := s.config.Conversation.Model
-			if model == "" {
-				model = genkitbackend.Model
-			}
-			return s.config.Conversation.Backend, model, nil
-		}
-		if s.config.Conversation.ModelBackend != nil {
-			return s.config.Conversation.ModelBackend()
-		}
-	}
-	return nil, "", &hubapi.NativeError{Code: "luna_unavailable", Message: "Luna is not configured on this Hub", Status: http.StatusServiceUnavailable, PublicMessage: true}
-}
-
-type lunaTriageProposal struct {
+type LunaTriageProposal struct {
 	WorkItemID        string `json:"work_item_id"`
 	BucketKey         string `json:"bucket_key"`
 	BucketLabel       string `json:"bucket_label"`
@@ -1632,8 +1616,8 @@ type lunaTriageProposal struct {
 	StagedPriority    *int   `json:"staged_priority,omitempty"`
 }
 
-func (s *Service) analyzeTriageSessionWithLuna(ctx context.Context, scope hubscope.NativeScope, sessionID string, req TriageAnalyzeRequest) (TriageSessionResponse, error) {
-	backend, model, err := s.triageLunaBackend()
+func (s *Service) AnalyzeWithLuna(ctx context.Context, scope hubscope.NativeScope, sessionID string, req TriageAnalyzeRequest) (TriageSessionResponse, error) {
+	backend, model, err := s.deps.LunaBackend()
 	if err != nil {
 		return TriageSessionResponse{}, err
 	}
@@ -1650,7 +1634,7 @@ func (s *Service) analyzeTriageSessionWithLuna(ctx context.Context, scope hubsco
 		return TriageSessionResponse{}, err
 	}
 	if len(issues) == 0 {
-		return s.getTriageSessionCommand(ctx, scope, sessionID)
+		return s.Get(ctx, scope, sessionID)
 	}
 
 	// Build compact prompt without holding any DB transaction or lock (INV-21).
@@ -1698,7 +1682,7 @@ func (s *Service) analyzeTriageSessionWithLuna(ctx context.Context, scope hubsco
 		return TriageSessionResponse{}, &hubapi.NativeError{Code: "luna_invalid_response", Message: "Luna returned an unreadable triage response", Status: http.StatusServiceUnavailable, PublicMessage: true}
 	}
 
-	now := s.config.Clock().UTC()
+	now := s.deps.Clock().UTC()
 	bucketOrders := make(map[string]int)
 	nextBucketOrder := 0
 	toWrite := make([]corestore.TriageSessionItem, 0, len(proposals))
@@ -1755,7 +1739,7 @@ func (s *Service) analyzeTriageSessionWithLuna(ctx context.Context, scope hubsco
 		})
 	}
 
-	if err := s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+	if err := s.deps.Repository().WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 		if err := s.authorizeTriageScope(ctx, w, scope); err != nil {
 			return err
 		}
@@ -1801,10 +1785,10 @@ func (s *Service) analyzeTriageSessionWithLuna(ctx context.Context, scope hubsco
 		return TriageSessionResponse{}, err
 	}
 
-	return s.getTriageSessionCommand(ctx, scope, sessionID)
+	return s.Get(ctx, scope, sessionID)
 }
 
-func parseLunaTriageProposals(raw string) ([]lunaTriageProposal, error) {
+func parseLunaTriageProposals(raw string) ([]LunaTriageProposal, error) {
 	cleaned := strings.TrimSpace(raw)
 	if strings.HasPrefix(cleaned, "```") {
 		if idx := strings.Index(cleaned, "\n"); idx >= 0 {
@@ -1818,7 +1802,7 @@ func parseLunaTriageProposals(raw string) ([]lunaTriageProposal, error) {
 	if start >= 0 && end > start {
 		cleaned = cleaned[start : end+1]
 	}
-	var proposals []lunaTriageProposal
+	var proposals []LunaTriageProposal
 	if err := json.Unmarshal([]byte(cleaned), &proposals); err != nil {
 		return nil, err
 	}
@@ -1836,7 +1820,7 @@ func clampString(value string, maxBytes int) string {
 	return value[:cut]
 }
 
-func classifyTriageApplyError(err error) *BulkItemError {
+func (s *Service) classifyTriageApplyError(err error) *ApplyItemError {
 	var nativeErr *hubapi.NativeError
 	if errors.As(err, &nativeErr) {
 		code := nativeErr.Code
@@ -1847,13 +1831,13 @@ func classifyTriageApplyError(err error) *BulkItemError {
 		if msg == "" {
 			msg = nativeErr.Error()
 		}
-		return &BulkItemError{
+		return &ApplyItemError{
 			Code:            code,
 			Message:         msg,
 			CurrentRevision: int64(nativeErr.CurrentRevision),
 		}
 	}
-	return classifyBulkItemError(safeNativeWorkError(err))
+	return s.deps.ClassifyFallbackError(err)
 }
 
 func validTriageSourceKind(v string) bool {

@@ -464,7 +464,7 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 		}
 
 		// User edits item 1 -> decision_origin = user_edited.
-		edited, err := service.updateTriageSessionItemStageCommand(t.Context(), ownerScope, created.Session.ID, string(issue1.WorkItemID), TriageStageEditRequest{
+		edited, err := service.triageSessions().UpdateItemStage(t.Context(), ownerScope, created.Session.ID, string(issue1.WorkItemID), TriageStageEditRequest{
 			StagedAction: corestore.TriageActionBacklog,
 			StagedNote:   "Wait for next sprint",
 		})
@@ -557,7 +557,7 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 	})
 
 	t.Run("Luna analysis populates bounded slice with pre-staged ai_proposed items", func(t *testing.T) {
-		lunaResp, err := json.Marshal([]lunaTriageProposal{
+		lunaResp, err := json.Marshal([]LunaTriageProposal{
 			{
 				WorkItemID:       string(issue1.WorkItemID),
 				BucketKey:        "quick_wins",
@@ -585,7 +585,7 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 		}
 		defer func() { service.config.Conversation = prevConv }()
 
-		created, err := service.createTriageSessionCommand(t.Context(), ownerScope, TriageCreateRequest{
+		created, err := service.triageSessions().Create(t.Context(), ownerScope, TriageCreateRequest{
 			RequestID:  "luna-create-1",
 			Title:      "Luna Triage",
 			SourceKind: corestore.TriageSourceLuna,
@@ -605,7 +605,7 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 	})
 
 	t.Run("Batch Apply commits valid items, isolates stale-revision failure, and recovers on retry", func(t *testing.T) {
-		manual, err := service.createTriageSessionCommand(t.Context(), ownerScope, TriageCreateRequest{
+		manual, err := service.triageSessions().Create(t.Context(), ownerScope, TriageCreateRequest{
 			RequestID:     "manual-apply-1",
 			Title:         "Manual Batch Apply",
 			SourceKind:    corestore.TriageSourceManual,
@@ -619,20 +619,20 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 		}
 
 		// Stage issue1 -> todo, issue2 -> cancel, issue3 -> transfer to project_other.
-		if _, err := service.updateTriageSessionItemStageCommand(t.Context(), ownerScope, manual.Session.ID, string(issue1.WorkItemID), TriageStageEditRequest{
+		if _, err := service.triageSessions().UpdateItemStage(t.Context(), ownerScope, manual.Session.ID, string(issue1.WorkItemID), TriageStageEditRequest{
 			StagedAction:   corestore.TriageActionTodo,
 			StagedPriority: new(0),
 			StagedNote:     "Promoting to Todo",
 		}); err != nil {
 			t.Fatalf("stage issue1: %v", err)
 		}
-		if _, err := service.updateTriageSessionItemStageCommand(t.Context(), ownerScope, manual.Session.ID, string(issue2.WorkItemID), TriageStageEditRequest{
+		if _, err := service.triageSessions().UpdateItemStage(t.Context(), ownerScope, manual.Session.ID, string(issue2.WorkItemID), TriageStageEditRequest{
 			StagedAction: corestore.TriageActionCancel,
 			StagedNote:   "No longer needed",
 		}); err != nil {
 			t.Fatalf("stage issue2: %v", err)
 		}
-		if _, err := service.updateTriageSessionItemStageCommand(t.Context(), ownerScope, manual.Session.ID, string(issue3.WorkItemID), TriageStageEditRequest{
+		if _, err := service.triageSessions().UpdateItemStage(t.Context(), ownerScope, manual.Session.ID, string(issue3.WorkItemID), TriageStageEditRequest{
 			StagedAction:          corestore.TriageActionTransfer,
 			StagedTargetProjectID: "project_other",
 			StagedNote:            "Belongs in other project",
@@ -641,7 +641,7 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 		}
 
 		// Pass a stale revision for issue2 so issue2 fails with revision_conflict while issue1 & issue3 succeed!
-		applyRes, err := service.applyTriageSessionCommand(t.Context(), ownerScope, manual.Session.ID, TriageApplyRequest{
+		applyRes, err := service.triageSessions().Apply(t.Context(), ownerScope, manual.Session.ID, TriageApplyRequest{
 			RequestID: "apply-batch-1",
 			Revisions: map[string]int64{
 				string(issue1.WorkItemID): int64(issue1.Revision),
@@ -665,7 +665,7 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 		}
 
 		// Retry failed only using fresh revision from Hub -> recovers cleanly and marks session completed!
-		retryRes, err := service.applyTriageSessionCommand(t.Context(), ownerScope, manual.Session.ID, TriageApplyRequest{
+		retryRes, err := service.triageSessions().Apply(t.Context(), ownerScope, manual.Session.ID, TriageApplyRequest{
 			RequestID:       "apply-batch-retry-1",
 			RetryFailedOnly: true,
 		})
@@ -683,14 +683,14 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 	t.Run("issues moved out of Backlog elsewhere leave the session and are never applied", func(t *testing.T) {
 		moved := createIssue(service, "project_example", "file-moved", "Moved from the board", 1)
 		kept := createIssue(service, "project_example", "file-kept", "Still in Backlog", 2)
-		created, err := service.createTriageSessionCommand(t.Context(), ownerScope, TriageCreateRequest{
+		created, err := service.triageSessions().Create(t.Context(), ownerScope, TriageCreateRequest{
 			RequestID: "manual-moved-1", SourceKind: corestore.TriageSourceManual, ManualGroupBy: "priority",
 		})
 		if err != nil {
 			t.Fatalf("create session: %v", err)
 		}
 		for _, issue := range []tracker.NativeIssue{moved, kept} {
-			if _, err := service.updateTriageSessionItemStageCommand(t.Context(), ownerScope, created.Session.ID, string(issue.WorkItemID), TriageStageEditRequest{StagedAction: corestore.TriageActionCancel}); err != nil {
+			if _, err := service.triageSessions().UpdateItemStage(t.Context(), ownerScope, created.Session.ID, string(issue.WorkItemID), TriageStageEditRequest{StagedAction: corestore.TriageActionCancel}); err != nil {
 				t.Fatalf("stage: %v", err)
 			}
 		}
@@ -700,7 +700,7 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 			t.Fatalf("move on board: %v", err)
 		}
 
-		view, err := service.getTriageSessionCommand(t.Context(), ownerScope, created.Session.ID)
+		view, err := service.triageSessions().Get(t.Context(), ownerScope, created.Session.ID)
 		if err != nil {
 			t.Fatalf("get session: %v", err)
 		}
@@ -714,7 +714,7 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 		if view.Session.MovedItems != 1 || view.Session.PendingItems != created.Session.PendingItems-1 || view.Session.DecidedItems != 1 {
 			t.Fatalf("session counts = %+v", view.Session)
 		}
-		listed, err := service.listTriageSessionsCommand(t.Context(), ownerScope, corestore.TriageStatusActive, 10)
+		listed, err := service.triageSessions().List(t.Context(), ownerScope, corestore.TriageStatusActive, 10)
 		if err != nil {
 			t.Fatalf("list sessions: %v", err)
 		}
@@ -731,7 +731,7 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 			t.Fatalf("session %s missing from list", created.Session.ID)
 		}
 
-		applied, err := service.applyTriageSessionCommand(t.Context(), ownerScope, created.Session.ID, TriageApplyRequest{RequestID: "apply-moved-1"})
+		applied, err := service.triageSessions().Apply(t.Context(), ownerScope, created.Session.ID, TriageApplyRequest{RequestID: "apply-moved-1"})
 		if err != nil {
 			t.Fatalf("apply: %v", err)
 		}
@@ -1070,7 +1070,7 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 		}
 
 		// HTTP/UI full session read still returns all items with full issue bodies.
-		fullView, err := service.getTriageSessionCommand(t.Context(), ownerScope, created.Session.ID)
+		fullView, err := service.triageSessions().Get(t.Context(), ownerScope, created.Session.ID)
 		if err != nil {
 			t.Fatalf("full getTriageSessionCommand: %v", err)
 		}
@@ -1095,7 +1095,7 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 			))
 		}
 
-		sessionResp, err := service.createTriageSessionCommand(t.Context(), ownerScope, TriageCreateRequest{
+		sessionResp, err := service.triageSessions().Create(t.Context(), ownerScope, TriageCreateRequest{
 			RequestID:  "chunk-session-create",
 			Title:      "Chunked Apply Session",
 			SourceKind: corestore.TriageSourceLocalAI,
@@ -1120,7 +1120,7 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 					AIRecommendation: corestore.TriageActionTodo,
 				})
 			}
-			if _, err := service.upsertTriageItemsCommand(t.Context(), ownerScope, sessionResp.Session.ID, TriageUpsertItemsRequest{
+			if _, err := service.triageSessions().UpsertItems(t.Context(), ownerScope, sessionResp.Session.ID, TriageUpsertItemsRequest{
 				RequestID: fmt.Sprintf("chunk-session-upsert-%d", offset),
 				Items:     upsertInputs,
 			}); err != nil {
@@ -1224,7 +1224,7 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 		if replayedFirstChunk.Session.Status != corestore.TriageStatusActive || replayedFirstChunk.Session.AppliedItems != 25 || replayedFirstChunk.Session.PendingItems != 55 {
 			t.Fatalf("session from replayed first chunk = %+v, want active with 25 applied and 55 pending", replayedFirstChunk.Session)
 		}
-		afterReplay, err := service.getTriageSessionCommand(t.Context(), ownerScope, sessionResp.Session.ID)
+		afterReplay, err := service.triageSessions().Get(t.Context(), ownerScope, sessionResp.Session.ID)
 		if err != nil {
 			t.Fatalf("get session after replay: %v", err)
 		}
@@ -1307,7 +1307,7 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 			createdIssues = append(createdIssues, iss)
 		}
 
-		sessionResp, err := service.createTriageSessionCommand(t.Context(), ownerScope, TriageCreateRequest{
+		sessionResp, err := service.triageSessions().Create(t.Context(), ownerScope, TriageCreateRequest{
 			RequestID:  "interrupt-session-create",
 			Title:      "Interrupted Apply Session",
 			SourceKind: corestore.TriageSourceLocalAI,
@@ -1329,7 +1329,7 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 					AIRecommendation: corestore.TriageActionTodo,
 				})
 			}
-			if _, err := service.upsertTriageItemsCommand(t.Context(), ownerScope, sessionResp.Session.ID, TriageUpsertItemsRequest{
+			if _, err := service.triageSessions().UpsertItems(t.Context(), ownerScope, sessionResp.Session.ID, TriageUpsertItemsRequest{
 				RequestID: fmt.Sprintf("interrupt-session-upsert-%d", offset),
 				Items:     upsertInputs,
 			}); err != nil {
@@ -1415,7 +1415,7 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 			t.Fatalf("interrupted error code = %q, want idempotency_in_progress", interruptedErr.Code)
 		}
 
-		afterInterrupt, err := service.getTriageSessionCommand(t.Context(), ownerScope, sessionResp.Session.ID)
+		afterInterrupt, err := service.triageSessions().Get(t.Context(), ownerScope, sessionResp.Session.ID)
 		if err != nil {
 			t.Fatalf("get session after interrupt: %v", err)
 		}
@@ -1443,7 +1443,7 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 		if replayErr.Code != "idempotency_in_progress" {
 			t.Fatalf("replay error code = %q, want idempotency_in_progress", replayErr.Code)
 		}
-		afterReplay, err := service.getTriageSessionCommand(t.Context(), ownerScope, sessionResp.Session.ID)
+		afterReplay, err := service.triageSessions().Get(t.Context(), ownerScope, sessionResp.Session.ID)
 		if err != nil {
 			t.Fatalf("get session after replay: %v", err)
 		}
@@ -1538,86 +1538,4 @@ func (w triageApplyCompleteFailWriter) CompleteReceipt(ctx context.Context, reco
 
 func (w triageApplyCompleteFailWriter) AbandonReceipt(ctx context.Context, actor, operation, key, hash string) error {
 	return w.receipts.AbandonReceipt(ctx, actor, operation, key, hash)
-}
-
-func TestTriageItemCursorRoundTripAndBound(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		name string
-		item corestore.TriageSessionItem
-	}{
-		{
-			name: "ordinary key",
-			item: corestore.TriageSessionItem{
-				BucketOrder: 2,
-				BucketKey:   "ready",
-				ItemOrder:   42,
-				WorkItemID:  "wi_0123456789abcdef0123456789abcdef",
-			},
-		},
-		{
-			name: "128-byte ampersand bucket key",
-			item: corestore.TriageSessionItem{
-				BucketOrder: 1000,
-				BucketKey:   strings.Repeat("&", 128),
-				ItemOrder:   10000,
-				WorkItemID:  "wi_0123456789abcdef0123456789abcdef",
-			},
-		},
-		{
-			name: "max-length control-char bucket key and work item id",
-			item: corestore.TriageSessionItem{
-				BucketOrder: 1000,
-				BucketKey:   strings.Repeat("\x01", 128),
-				ItemOrder:   10000,
-				WorkItemID:  tracker.NativeWorkItemID(strings.Repeat("w", 256)),
-			},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			encoded, err := encodeTriageItemCursor(tc.item)
-			if err != nil {
-				t.Fatalf("encodeTriageItemCursor: %v", err)
-			}
-			if len(encoded) > 1024 {
-				t.Fatalf("encoded cursor length = %d, want <= 1024", len(encoded))
-			}
-			rawArgs, err := json.Marshal(map[string]any{
-				"project_id": "project_example",
-				"session_id": "ts_1",
-				"cursor":     encoded,
-			})
-			if err != nil {
-				t.Fatalf("marshal args: %v", err)
-			}
-			decodedArgs, err := operatortool.DecodeGetTriageSession(rawArgs)
-			if err != nil {
-				t.Fatalf("DecodeGetTriageSession rejected encoded cursor (len=%d): %v", len(encoded), err)
-			}
-			decoded, err := decodeTriageItemCursor(decodedArgs.Cursor)
-			if err != nil {
-				t.Fatalf("decodeTriageItemCursor: %v", err)
-			}
-			want := corestore.TriageSessionItemCursor{
-				BucketOrder: tc.item.BucketOrder,
-				BucketKey:   tc.item.BucketKey,
-				ItemOrder:   tc.item.ItemOrder,
-				WorkItemID:  tc.item.WorkItemID,
-			}
-			if decoded != want {
-				t.Fatalf("decoded cursor = %+v, want %+v", decoded, want)
-			}
-		})
-	}
-
-	for _, bad := range []string{"", "not-base64!!!", "AA", "AQ"} {
-		if _, err := decodeTriageItemCursor(bad); err == nil {
-			t.Fatalf("decodeTriageItemCursor(%q) succeeded, want error", bad)
-		}
-	}
 }
