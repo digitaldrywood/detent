@@ -148,21 +148,8 @@ mkfifo "$lock_fifo"
 exec 3<>"$lock_fifo"
 rm -f "$lock_fifo"
 lock_ready="${log_dir}/lock.ready"
-ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=3 "$host" bash -s -- "$branch" "$sha" <<'LOCK' <&3 > "$lock_ready" 2>&1 &
-  set -euo pipefail
-  mkdir -p -m 700 "$HOME/.cache/detent-validate"
-  exec 9>"$HOME/.cache/detent-validate/validate-run.lock"
-  if ! flock -n 9; then
-    echo "LOCK_WAITING"
-    flock 9
-  fi
-  printf '%s %s %s\n' "$$" "$1" "$2" >&9
-  if [ -d /mnt/ci-tmp/detent-validate/run ]; then
-    rm -rf /mnt/ci-tmp/detent-validate/run/* 2>/dev/null || true
-  fi
-  echo "LOCK_ACQUIRED"
-  cat >/dev/null || true
-LOCK
+lock_cmd='set -eu; mkdir -p -m 700 "$HOME/.cache/detent-validate"; exec 9>"$HOME/.cache/detent-validate/validate-run.lock"; if ! flock -n 9; then echo LOCK_WAITING; flock 9; fi; if [ -d /mnt/ci-tmp/detent-validate/run ]; then rm -rf /mnt/ci-tmp/detent-validate/run/* 2>/dev/null || true; fi; echo LOCK_ACQUIRED; cat >/dev/null || true'
+ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=3 "$host" "$lock_cmd" <&3 > "$lock_ready" 2>&1 &
 lock_ssh_pid=$!
 release_remote_lock() {
   exec 3>&- 2>/dev/null || true
