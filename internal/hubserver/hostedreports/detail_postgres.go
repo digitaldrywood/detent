@@ -1,4 +1,4 @@
-package hubserver
+package hostedreports
 
 import (
 	"context"
@@ -14,6 +14,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportdata"
+	"github.com/digitaldrywood/detent/internal/hubserver/reports"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
@@ -25,52 +26,52 @@ func (s *Service) hostedReportsDetailPostgres(c echo.Context, credential hubapi.
 	params := c.QueryParams()
 	project := params.Get("project")
 	if params.Get("scope") != "" || project == "" {
-		return s.NativeAPIError(c, hubapi.NativePublicInvalid("Project report scope requires a project"))
+		return s.deps.NativeAPIError(c, hubapi.NativePublicInvalid("Project report scope requires a project"))
 	}
-	projects, found, err := s.reportsReadableProjects(ctx, credential, project)
+	projects, found, err := s.ReportsReadableProjects(ctx, credential, project)
 	if err != nil {
-		return s.usageCredentialError(c, err)
+		return s.deps.UsageCredentialError(c, err)
 	}
 	if !found {
-		return s.NativeAPIError(c, hubapi.NativeNotFound())
+		return s.deps.NativeAPIError(c, hubapi.NativeNotFound())
 	}
-	if project != reportsAllProjects {
+	if project != reports.ReportsAllProjects {
 		if _, err := operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: apikey.ScopeRead, ProjectID: projects[0]}); err != nil {
-			return s.NativeAPIError(c, hubapi.NativeNotFound())
+			return s.deps.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 	}
-	w, err := reportsWindow(params, s.config.Clock())
+	w, err := reportsWindow(params, s.deps.Clock())
 	if err != nil {
-		return s.NativeAPIError(c, err)
+		return s.deps.NativeAPIError(c, err)
 	}
 	filter, err := parseReportsFilter(params)
 	if err != nil {
-		return s.NativeAPIError(c, err)
+		return s.deps.NativeAPIError(c, err)
 	}
 	compare := params.Get("compare")
 	if compare != "" && compare != "prior" && compare != "off" {
-		return s.NativeAPIError(c, hubapi.NativePublicInvalid("compare must be prior or off"))
+		return s.deps.NativeAPIError(c, hubapi.NativePublicInvalid("compare must be prior or off"))
 	}
-	selectedProjects := reportsQueryValues(params, "projects")
-	if len(selectedProjects) > reportsMaxFilterValues {
-		return s.NativeAPIError(c, hubapi.NativePublicInvalid("Report project filter accepts at most 32 values"))
+	selectedProjects := reports.ReportsQueryValues(params, "projects")
+	if len(selectedProjects) > reports.ReportsMaxFilterValues {
+		return s.deps.NativeAPIError(c, hubapi.NativePublicInvalid("Report project filter accepts at most 32 values"))
 	}
-	projects = filterProductivityProjects(projects, selectedProjects)
+	projects = reports.FilterProductivityProjects(projects, selectedProjects)
 	if len(projects) == 0 {
-		return s.NativeAPIError(c, hubapi.NativeNotFound())
+		return s.deps.NativeAPIError(c, hubapi.NativeNotFound())
 	}
-	report, err := s.readPostgresHostedReport(ctx, credential, projects, w, filter, compare != "off")
+	report, err := s.ReadPostgresHostedReport(ctx, credential, projects, w, filter, compare != "off")
 	if errors.Is(err, reportstore.ErrPopulationExceeded) {
-		return s.NativeAPIError(c, &hubapi.NativeError{Code: "report_population_too_large", Message: "Report population exceeds its bounded read limit; narrow the range or project", Status: http.StatusUnprocessableEntity, PublicMessage: true})
+		return s.deps.NativeAPIError(c, &hubapi.NativeError{Code: "report_population_too_large", Message: "Report population exceeds its bounded read limit; narrow the range or project", Status: http.StatusUnprocessableEntity, PublicMessage: true})
 	}
 	if err != nil {
-		s.config.Logger.Warn("read PostgreSQL report", "error", err)
-		return s.hostedJSONError(c, http.StatusServiceUnavailable, "Reports are temporarily unavailable")
+		s.deps.Logger().Warn("read PostgreSQL report", "error", err)
+		return s.deps.HostedJSONError(c, http.StatusServiceUnavailable, "Reports are temporarily unavailable")
 	}
 	return c.JSON(http.StatusOK, report)
 }
 
-func (s *Service) readPostgresHostedReport(ctx context.Context, credential hubapi.APICredential, projects []string, w operatortool.AnalyticsWindow, filter reportsFilter, compare bool) (hostedReportsReport, error) {
+func (s *Service) ReadPostgresHostedReport(ctx context.Context, credential hubapi.APICredential, projects []string, w operatortool.AnalyticsWindow, filter reports.ReportsFilter, compare bool) (reports.HostedReportsReport, error) {
 	prior := operatortool.AnalyticsWindow{From: w.From.Add(-w.To.Sub(w.From)), To: w.From, Bucket: w.Bucket}
 	queryFrom := prior.From
 	if !compare {
@@ -79,7 +80,7 @@ func (s *Service) readPostgresHostedReport(ctx context.Context, credential hubap
 	ids := projectIDs(projects)
 	if reportPrincipal(credential) == "" && reportFilterEmpty(filter) {
 		if fast, ok, err := s.readProjectReportFromRollups(ctx, projects, ids, w, prior, queryFrom, compare); err != nil {
-			return hostedReportsReport{}, fmt.Errorf("read typed PostgreSQL report rollups: %w", err)
+			return reports.HostedReportsReport{}, fmt.Errorf("read typed PostgreSQL report rollups: %w", err)
 		} else if ok {
 			return fast, nil
 		}
@@ -99,11 +100,11 @@ func (s *Service) readPostgresHostedReport(ctx context.Context, credential hubap
 	var attemptFactsAvailable bool
 	var costs map[reportstore.CostKey]float64
 	var costAvailable bool
-	var usage postgresReportUsage
+	var usage reports.PostgresReportUsage
 	var completionCosts map[reportstore.CompletionCostItem]reportstore.CompletionCostFact
 	var blockedDays []reportstore.ProjectBlockedDays
 	var priorRecorded bool
-	err := s.config.TenantRepository.ReadTenant(ctx, tracker.OrganizationID(s.config.Hosted.OrganizationID), corestore.Serving, func(reader tenantstore.Reader) error {
+	err := s.deps.Repository().ReadTenant(ctx, tracker.OrganizationID(s.deps.HostedOrganizationID()), corestore.Serving, func(reader tenantstore.Reader) error {
 		store, ok := reader.(reportstore.Reader)
 		if !ok {
 			return errors.New("PostgreSQL report reader is unavailable")
@@ -192,16 +193,16 @@ func (s *Service) readPostgresHostedReport(ctx context.Context, credential hubap
 		return err
 	})
 	if err != nil {
-		return hostedReportsReport{}, fmt.Errorf("read typed PostgreSQL report facts: %w", err)
+		return reports.HostedReportsReport{}, fmt.Errorf("read typed PostgreSQL report facts: %w", err)
 	}
-	out := summarizePostgresHostedReport(facts, attempts, costs, costAvailable, attemptFactsAvailable, priorRecorded, projects, w, prior, compare)
-	applyPostgresReportHistory(&out, history, facts, w, prior)
-	applyPostgresReportLandings(&out, landings, w, prior, compare)
-	applyPostgresReportQuality(&out, history, landings, escapes, facts, w, prior)
-	applyPostgresReportFailures(&out, attempts, w, prior, compare)
+	out := reports.SummarizePostgresHostedReport(facts, attempts, costs, costAvailable, attemptFactsAvailable, priorRecorded, projects, w, prior, compare)
+	reports.ApplyPostgresReportHistory(&out, history, facts, w, prior)
+	reports.ApplyPostgresReportLandings(&out, landings, w, prior, compare)
+	reports.ApplyPostgresReportQuality(&out, history, landings, escapes, facts, w, prior)
+	reports.ApplyPostgresReportFailures(&out, attempts, w, prior, compare)
 	trackingPartial, err := s.populatePostgresReportTracking(ctx, credential, projects, attempts, w, &out)
 	if err != nil {
-		return hostedReportsReport{}, err
+		return reports.HostedReportsReport{}, err
 	}
 	if trackingPartial {
 		out.Unavailable = append(out.Unavailable, "failure_tracking_partial")
@@ -211,28 +212,28 @@ func (s *Service) readPostgresHostedReport(ctx context.Context, credential hubap
 
 	if usage.UsageAvailable {
 		if err := applyPostgresReportUsage(&out, facts, attempts, usage.Facts, w, prior, compare); err != nil {
-			return hostedReportsReport{}, err
+			return reports.HostedReportsReport{}, err
 		}
 	}
-	applyPostgresReportCompletionCosts(&out, facts, completionCosts, w, prior, compare)
+	reports.ApplyPostgresReportCompletionCosts(&out, facts, completionCosts, w, prior, compare)
 	applyBlockedNights(&out, blockedDays)
 	if openFactsAvailable {
-		out.OpenWork, out.Unavailable = postgresReportOpenWork(openFacts, w.To, out.Unavailable)
+		out.OpenWork, out.Unavailable = reports.PostgresReportOpenWork(openFacts, w.To, out.Unavailable)
 	}
-	markPostgresReportCoverage(&out, history, attempts)
+	reports.MarkPostgresReportCoverage(&out, history, attempts)
 	if !compare {
-		out = withoutPriorPeriod(out)
+		out = reports.WithoutPriorPeriod(out)
 	}
 	return out, nil
 }
 
-func (s *Service) readProjectReportFromRollups(ctx context.Context, projectStrs []string, ids []tracker.ProjectID, w, prior operatortool.AnalyticsWindow, queryFrom time.Time, compare bool) (hostedReportsReport, bool, error) {
-	org := tracker.OrganizationID(s.config.Hosted.OrganizationID)
+func (s *Service) readProjectReportFromRollups(ctx context.Context, projectStrs []string, ids []tracker.ProjectID, w, prior operatortool.AnalyticsWindow, queryFrom time.Time, compare bool) (reports.HostedReportsReport, bool, error) {
+	org := tracker.OrganizationID(s.deps.HostedOrganizationID())
 	now := time.Now().UTC()
-	if s.config.Clock != nil {
-		now = s.config.Clock().UTC()
+	if s.deps.Clock != nil {
+		now = s.deps.Clock().UTC()
 	}
-	out := summarizePostgresHostedReport(nil, nil, nil, true, true, false, projectStrs, w, prior, compare)
+	out := reports.SummarizePostgresHostedReport(nil, nil, nil, true, true, false, projectStrs, w, prior, compare)
 	bucketDur := time.Hour
 	if len(out.Series) > 0 {
 		bucketDur = out.Series[0].To.Sub(out.Series[0].From)
@@ -244,7 +245,7 @@ func (s *Service) readProjectReportFromRollups(ctx context.Context, projectStrs 
 	var priorRecorded bool
 	var rows []reportstore.HourlyRollup
 	var blockedDays []reportstore.ProjectBlockedDays
-	err := s.config.TenantRepository.ReadTenant(ctx, org, corestore.Serving, func(reader tenantstore.Reader) error {
+	err := s.deps.Repository().ReadTenant(ctx, org, corestore.Serving, func(reader tenantstore.Reader) error {
 		rollupReader, ok := reader.(reportstore.RollupReader)
 		if !ok {
 			return nil
@@ -283,7 +284,7 @@ func (s *Service) readProjectReportFromRollups(ctx context.Context, projectStrs 
 		return err
 	})
 	if err != nil || !covered {
-		return hostedReportsReport{}, false, err
+		return reports.HostedReportsReport{}, false, err
 	}
 	out.PriorRecorded = priorRecorded
 	var curHist, prevHist [reportstore.CycleHistogramBuckets]int
@@ -414,12 +415,12 @@ func (s *Service) readProjectReportFromRollups(ctx context.Context, projectStrs 
 	out.Spend = []reportdata.Spend{}
 	applyBlockedNights(&out, blockedDays)
 	if !compare {
-		out = withoutPriorPeriod(out)
+		out = reports.WithoutPriorPeriod(out)
 	}
 	return out, true, nil
 }
 
-func applyBlockedNights(out *hostedReportsReport, perProject []reportstore.ProjectBlockedDays) {
+func applyBlockedNights(out *reports.HostedReportsReport, perProject []reportstore.ProjectBlockedDays) {
 	nights := mergeBlockedNights(perProject)
 	out.BlockedNights = nights
 	out.Analytics.BlockedNights = nights

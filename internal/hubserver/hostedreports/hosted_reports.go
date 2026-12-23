@@ -1,4 +1,4 @@
-package hubserver
+package hostedreports
 
 import (
 	"context"
@@ -16,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/activity"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/reports"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
@@ -24,13 +25,13 @@ import (
 
 const (
 	reportRollupMaxActive    = 200
-	reportRollupHorizonDays  = 180
+	ReportRollupHorizonDays  = 180
 	reportRollupSliceHours   = 24
 	reportRollupTrailingHrs  = 2
 	reportRollupBucketMicros = 1_000_000.0
 )
 
-func reportFilterEmpty(filter reportsFilter) bool {
+func reportFilterEmpty(filter reports.ReportsFilter) bool {
 	return len(filter.Labels) == 0 &&
 		len(filter.Priorities) == 0 &&
 		len(filter.Types) == 0 &&
@@ -40,7 +41,7 @@ func reportFilterEmpty(filter reportsFilter) bool {
 		len(filter.Stages) == 0
 }
 
-type reportShippedProject struct {
+type ReportShippedProject struct {
 	ProjectID   string     `json:"project_id"`
 	Shipped1h   int        `json:"shipped_1h"`
 	Shipped4h   int        `json:"shipped_4h"`
@@ -48,25 +49,25 @@ type reportShippedProject struct {
 	RefreshedAt *time.Time `json:"refreshed_at,omitempty"`
 }
 
-type reportShippedTotals struct {
+type ReportShippedTotals struct {
 	Shipped1h  int `json:"shipped_1h"`
 	Shipped4h  int `json:"shipped_4h"`
 	Shipped24h int `json:"shipped_24h"`
 }
 
-type reportShippedResponse struct {
+type ReportShippedResponse struct {
 	OrganizationID string                 `json:"organization_id"`
-	Projects       []reportShippedProject `json:"projects"`
-	Totals         reportShippedTotals    `json:"totals"`
+	Projects       []ReportShippedProject `json:"projects"`
+	Totals         ReportShippedTotals    `json:"totals"`
 	RefreshedAt    *time.Time             `json:"refreshed_at"`
 }
 
-func (s *Service) reportsReadableProjects(ctx context.Context, credential hubapi.APICredential, project string) ([]string, bool, error) {
-	granted, err := s.usageReadableProjects(ctx, credential)
+func (s *Service) ReportsReadableProjects(ctx context.Context, credential hubapi.APICredential, project string) ([]string, bool, error) {
+	granted, err := s.deps.UsageReadableProjects(ctx, credential)
 	if err != nil {
 		return nil, false, err
 	}
-	if project != reportsAllProjects {
+	if project != reports.ReportsAllProjects {
 		return []string{project}, slices.Contains(granted, project), nil
 	}
 	readable := slices.DeleteFunc(granted, func(id string) bool {
@@ -76,67 +77,67 @@ func (s *Service) reportsReadableProjects(ctx context.Context, credential hubapi
 	return readable, len(readable) > 0, nil
 }
 
-func (s *Service) hostedReports(c echo.Context) error {
+func (s *Service) HostedReports(c echo.Context) error {
 	return s.hostedReportsPostgres(c)
 }
 
-func (s *Service) hostedReportOptions(c echo.Context) error {
+func (s *Service) HostedReportOptions(c echo.Context) error {
 	return s.hostedReportOptionsPostgres(c)
 }
 
-func (s *Service) hostedReportShipped(c echo.Context) error {
+func (s *Service) HostedReportShipped(c echo.Context) error {
 	return s.hostedReportShippedPostgres(c)
 }
 
-func (s *Service) readProjectReport(ctx context.Context, credential hubapi.APICredential, project string, w operatortool.AnalyticsWindow, filter reportsFilter) (hostedReportsReport, bool, error) {
-	if s.config.TenantRepository == nil {
-		return hostedReportsReport{}, false, errors.New("PostgreSQL report reader is unavailable")
+func (s *Service) ReadProjectReport(ctx context.Context, credential hubapi.APICredential, project string, w operatortool.AnalyticsWindow, filter reports.ReportsFilter) (reports.HostedReportsReport, bool, error) {
+	if s.deps.Repository() == nil {
+		return reports.HostedReportsReport{}, false, errors.New("PostgreSQL report reader is unavailable")
 	}
-	projects, err := s.analyticsReadableProjects(ctx, credential, operatortool.AnalyticsRequest{ProjectID: project})
+	projects, err := s.deps.AnalyticsReadableProjects(ctx, credential, operatortool.AnalyticsRequest{ProjectID: project})
 	if err != nil || len(projects) != 1 {
-		return hostedReportsReport{}, false, err
+		return reports.HostedReportsReport{}, false, err
 	}
-	report, err := s.readPostgresHostedReport(ctx, credential, projects, w, filter, true)
+	report, err := s.ReadPostgresHostedReport(ctx, credential, projects, w, filter, true)
 	return report, err == nil, err
 }
 
 func (s *Service) hostedReportShippedPostgres(c echo.Context) error {
 	ctx := c.Request().Context()
-	credential, _, err := s.hostedCredential(ctx, c)
+	credential, _, err := s.deps.HostedCredential(ctx, c)
 	if err != nil {
-		return s.usageCredentialError(c, err)
+		return s.deps.UsageCredentialError(c, err)
 	}
-	projects, found, err := s.reportsReadableProjects(ctx, credential, reportsAllProjects)
+	projects, found, err := s.ReportsReadableProjects(ctx, credential, reports.ReportsAllProjects)
 	if err != nil {
-		return s.usageCredentialError(c, err)
+		return s.deps.UsageCredentialError(c, err)
 	}
 	if !found {
-		return s.NativeAPIError(c, hubapi.NativeNotFound())
+		return s.deps.NativeAPIError(c, hubapi.NativeNotFound())
 	}
-	selected := reportsQueryValues(c.QueryParams(), "projects")
-	if len(selected) > reportsMaxFilterValues {
-		return s.NativeAPIError(c, hubapi.NativePublicInvalid("Report project filter accepts at most 32 values"))
+	selected := reports.ReportsQueryValues(c.QueryParams(), "projects")
+	if len(selected) > reports.ReportsMaxFilterValues {
+		return s.deps.NativeAPIError(c, hubapi.NativePublicInvalid("Report project filter accepts at most 32 values"))
 	}
-	projects = filterProductivityProjects(projects, selected)
-	resp, err := s.readReportShippedPostgres(ctx, tracker.OrganizationID(s.config.Hosted.OrganizationID), projects)
+	projects = reports.FilterProductivityProjects(projects, selected)
+	resp, err := s.ReadReportShippedPostgres(ctx, tracker.OrganizationID(s.deps.HostedOrganizationID()), projects)
 	if err != nil {
-		s.config.Logger.Warn("read PostgreSQL shipped report", "error", err)
-		return s.hostedJSONError(c, http.StatusServiceUnavailable, "Reports are temporarily unavailable")
+		s.deps.Logger().Warn("read PostgreSQL shipped report", "error", err)
+		return s.deps.HostedJSONError(c, http.StatusServiceUnavailable, "Reports are temporarily unavailable")
 	}
 	return c.JSON(http.StatusOK, resp)
 }
 
-func (s *Service) readReportShippedPostgres(ctx context.Context, org tracker.OrganizationID, projects []string) (reportShippedResponse, error) {
-	out := reportShippedResponse{
+func (s *Service) ReadReportShippedPostgres(ctx context.Context, org tracker.OrganizationID, projects []string) (ReportShippedResponse, error) {
+	out := ReportShippedResponse{
 		OrganizationID: string(org),
-		Projects:       make([]reportShippedProject, 0, len(projects)),
+		Projects:       make([]ReportShippedProject, 0, len(projects)),
 	}
 	if len(projects) == 0 {
 		return out, nil
 	}
 	ids := projectIDs(projects)
 	var rows []reportstore.ShippedRollup
-	err := s.config.TenantRepository.ReadTenant(ctx, org, corestore.Serving, func(reader tenantstore.Reader) error {
+	err := s.deps.Repository().ReadTenant(ctx, org, corestore.Serving, func(reader tenantstore.Reader) error {
 		rollupReader, ok := reader.(reportstore.RollupReader)
 		if !ok {
 			return errors.New("PostgreSQL report rollup reader is unavailable")
@@ -154,7 +155,7 @@ func (s *Service) readReportShippedPostgres(ctx context.Context, org tracker.Org
 	}
 	var latest *time.Time
 	for _, project := range projects {
-		item := reportShippedProject{ProjectID: project}
+		item := ReportShippedProject{ProjectID: project}
 		if row, ok := byProject[project]; ok {
 			item.Shipped1h = row.Shipped1h
 			item.Shipped4h = row.Shipped4h
@@ -176,7 +177,7 @@ func (s *Service) readReportShippedPostgres(ctx context.Context, org tracker.Org
 
 func (s *Service) RefreshReportShippedForTenant(ctx context.Context, org tracker.OrganizationID, now time.Time) (int, error) {
 	var projects []tracker.ProjectID
-	err := s.config.TenantRepository.ReadTenant(ctx, org, corestore.Background, func(reader tenantstore.Reader) error {
+	err := s.deps.Repository().ReadTenant(ctx, org, corestore.Background, func(reader tenantstore.Reader) error {
 		rollupReader, ok := reader.(reportstore.RollupReader)
 		if !ok {
 			return nil
@@ -190,7 +191,7 @@ func (s *Service) RefreshReportShippedForTenant(ctx context.Context, org tracker
 	}
 	refreshed := 0
 	for _, project := range projects {
-		if err := s.config.TenantRepository.WriteTenant(ctx, org, corestore.Background, func(w tenantstore.Writer) error {
+		if err := s.deps.Repository().WriteTenant(ctx, org, corestore.Background, func(w tenantstore.Writer) error {
 			writer, ok := w.(reportstore.RollupWriter)
 			if !ok {
 				return nil
@@ -219,7 +220,7 @@ func (s *Service) ReportRollupMaintenanceFeature() hubmaintenance.Feature {
 			if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
 				return hubmaintenance.Outcome{}, err
 			}
-			if s.config.TenantRepository == nil || s.config.Hosted == nil {
+			if s.deps.Repository() == nil || s.deps.HostedOrganizationID() == "" {
 				return hubmaintenance.Outcome{Items: 1}, nil
 			}
 			mu.Lock()
@@ -235,11 +236,11 @@ func (s *Service) ReportRollupMaintenanceFeature() hubmaintenance.Feature {
 				cur.generation, cur.step = selected.Generation, 0
 			}
 			org, now := tracker.OrganizationID(selected.Organization), time.Now().UTC()
-			if s.config.Clock != nil {
-				now = s.config.Clock().UTC()
+			if s.deps.Clock != nil {
+				now = s.deps.Clock().UTC()
 			}
 			var projects []reportstore.ReportProjectMeta
-			err := s.config.TenantRepository.ReadTenant(ctx, org, corestore.Background, func(reader tenantstore.Reader) error {
+			err := s.deps.Repository().ReadTenant(ctx, org, corestore.Background, func(reader tenantstore.Reader) error {
 				if rollupReader, ok := reader.(reportstore.RollupReader); ok {
 					var err error
 					projects, err = rollupReader.ListActiveReportProjectMeta(ctx, reportRollupMaxActive)
@@ -251,7 +252,7 @@ func (s *Service) ReportRollupMaintenanceFeature() hubmaintenance.Feature {
 				return hubmaintenance.Outcome{Items: 1}, err
 			}
 			target := projects[cur.step%len(projects)]
-			if err := s.config.TenantRepository.WriteTenant(ctx, org, corestore.Background, func(writer tenantstore.Writer) error {
+			if err := s.deps.Repository().WriteTenant(ctx, org, corestore.Background, func(writer tenantstore.Writer) error {
 				if rollupWriter, ok := writer.(reportstore.RollupWriter); ok {
 					return rollupWriter.RefreshReportShippedRollup(ctx, target.ProjectID, now)
 				}
@@ -260,10 +261,10 @@ func (s *Service) ReportRollupMaintenanceFeature() hubmaintenance.Feature {
 				return hubmaintenance.Outcome{Items: 1}, err
 			}
 			if err := s.RefreshReportHourlyRollupsSlice(ctx, org, target.ProjectID, target.CreatedAt, now); err != nil {
-				s.config.Logger.WarnContext(ctx, "refresh report hourly rollups", "project_id", target.ProjectID, "error", err)
+				s.deps.Logger().WarnContext(ctx, "refresh report hourly rollups", "project_id", target.ProjectID, "error", err)
 			}
-			if err := activity.RefreshProjectTypicalRollup(ctx, s.config.TenantRepository, org, target.ProjectID, now); err != nil {
-				s.config.Logger.WarnContext(ctx, "refresh activity typical rollups", "project_id", target.ProjectID, "error", err)
+			if err := activity.RefreshProjectTypicalRollup(ctx, s.deps.Repository(), org, target.ProjectID, now); err != nil {
+				s.deps.Logger().WarnContext(ctx, "refresh activity typical rollups", "project_id", target.ProjectID, "error", err)
 			}
 			cur.step++
 			return hubmaintenance.Outcome{Progress: true, Items: 1}, nil
@@ -274,10 +275,10 @@ func (s *Service) ReportRollupMaintenanceFeature() hubmaintenance.Feature {
 func (s *Service) RefreshReportHourlyRollupsSlice(ctx context.Context, org tracker.OrganizationID, project tracker.ProjectID, projectCreatedAt, now time.Time) error {
 	nowUTC := now.UTC()
 	horizonTo := nowUTC.Truncate(time.Hour).Add(time.Hour)
-	horizonFrom := horizonTo.Add(-reportRollupHorizonDays * 24 * time.Hour)
+	horizonFrom := horizonTo.Add(-ReportRollupHorizonDays * 24 * time.Hour)
 	projectFloor := projectCreatedAt.UTC().Truncate(time.Hour)
 	var existing *reportstore.RollupCoverage
-	if err := s.config.TenantRepository.ReadTenant(ctx, org, corestore.Background, func(reader tenantstore.Reader) error {
+	if err := s.deps.Repository().ReadTenant(ctx, org, corestore.Background, func(reader tenantstore.Reader) error {
 		rollupReader, ok := reader.(reportstore.RollupReader)
 		if !ok {
 			return nil
@@ -326,7 +327,7 @@ func (s *Service) RefreshReportHourlyRollupsSlice(ctx context.Context, org track
 			sliceFrom = effectiveFloor
 		}
 		if !sliceFrom.Before(sliceTo) {
-			return s.config.TenantRepository.WriteTenant(ctx, org, corestore.Background, func(writer tenantstore.Writer) error {
+			return s.deps.Repository().WriteTenant(ctx, org, corestore.Background, func(writer tenantstore.Writer) error {
 				rollupWriter, ok := writer.(reportstore.RollupWriter)
 				if !ok {
 					return nil
@@ -361,7 +362,7 @@ func (s *Service) computeAndStoreReportHourlyRollups(ctx context.Context, org tr
 	var usage []reportstore.UsageFact
 	var usageComplete bool
 	var completionCosts map[reportstore.CompletionCostItem]reportstore.CompletionCostFact
-	err := s.config.TenantRepository.ReadTenant(ctx, org, corestore.Background, func(reader tenantstore.Reader) error {
+	err := s.deps.Repository().ReadTenant(ctx, org, corestore.Background, func(reader tenantstore.Reader) error {
 		store, ok := reader.(reportstore.Reader)
 		if !ok {
 			return errors.New("PostgreSQL report reader is unavailable")
@@ -537,7 +538,7 @@ func (s *Service) computeAndStoreReportHourlyRollups(ctx context.Context, org tr
 	for _, a := range actorsMap {
 		actors = append(actors, *a)
 	}
-	return s.config.TenantRepository.WriteTenant(ctx, org, corestore.Background, func(writer tenantstore.Writer) error {
+	return s.deps.Repository().WriteTenant(ctx, org, corestore.Background, func(writer tenantstore.Writer) error {
 		rollupWriter, ok := writer.(reportstore.RollupWriter)
 		if !ok {
 			return nil

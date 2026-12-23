@@ -1,4 +1,4 @@
-package hubserver
+package hostedreports
 
 import (
 	"cmp"
@@ -15,27 +15,29 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/reportdata"
+	"github.com/digitaldrywood/detent/internal/hubserver/reports"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *Service) reportsTrackingIssues(ctx context.Context, scope hubscope.NativeScope, classes []reportClassTotal, failures []nativeFailure) error {
-	if len(failures) > maxAnalyticsPopulation {
+func (s *Service) ReportsTrackingIssues(ctx context.Context, scope hubscope.NativeScope, classes []reports.ReportClassTotal, failures []reports.NativeFailure) error {
+	if len(failures) > reports.MaxAnalyticsPopulation {
 		return hubapi.NativePublicInvalid("Report failure tracking population exceeds the read limit")
 	}
-	fingerprints := reportsTrackingFingerprints(failures)
+	fingerprints := reports.ReportsTrackingFingerprints(failures)
 	if len(fingerprints) == 0 {
 		return nil
 	}
-	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	repository, ok := s.deps.Repository().(tenantstore.SnapshotRepository)
 	if !ok {
 		return hubapi.NativeWorkItemStorageUnavailable()
 	}
 	tracking := map[string]corestore.DoctorProposalIdentityResult{}
 	err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.deps.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		keys := make([]string, 0, len(fingerprints))
@@ -68,7 +70,7 @@ func (s *Service) reportsTrackingIssues(ctx context.Context, scope hubscope.Nati
 	return nil
 }
 
-func (s *Service) populatePostgresReportTracking(ctx context.Context, credential hubapi.APICredential, projects []string, attempts []reportstore.AttemptFact, w operatortool.AnalyticsWindow, out *hostedReportsReport) (bool, error) {
+func (s *Service) populatePostgresReportTracking(ctx context.Context, credential hubapi.APICredential, projects []string, attempts []reportstore.AttemptFact, w operatortool.AnalyticsWindow, out *reports.HostedReportsReport) (bool, error) {
 	selected := []reportstore.AttemptFact{}
 	for _, attempt := range attempts {
 		if attempt.Failed && !attempt.OutcomeAt.Before(w.From) && attempt.OutcomeAt.Before(w.To) {
@@ -81,11 +83,11 @@ func (s *Service) populatePostgresReportTracking(ctx context.Context, credential
 	slices.SortFunc(selected, func(a, b reportstore.AttemptFact) int {
 		return cmp.Or(b.OutcomeAt.Compare(a.OutcomeAt), strings.Compare(a.AttemptID, b.AttemptID))
 	})
-	partial := len(selected) > maxAnalyticsPopulation
-	selected = selected[:min(len(selected), maxAnalyticsPopulation)]
+	partial := len(selected) > reports.MaxAnalyticsPopulation
+	selected = selected[:min(len(selected), reports.MaxAnalyticsPopulation)]
 	events := make([]eventstore.Event, len(selected))
-	organization := tracker.OrganizationID(s.config.Hosted.OrganizationID)
-	err := s.config.TenantRepository.ReadTenant(ctx, organization, corestore.Serving, func(r tenantstore.Reader) error {
+	organization := tracker.OrganizationID(s.deps.HostedOrganizationID())
+	err := s.deps.Repository().ReadTenant(ctx, organization, corestore.Serving, func(r tenantstore.Reader) error {
 		reader, ok := r.(eventstore.EventsByKeyReader)
 		if !ok {
 			return hubapi.NativeRunEventStorageUnavailable()
@@ -97,7 +99,7 @@ func (s *Service) populatePostgresReportTracking(ctx context.Context, credential
 				if !slices.Contains(projects, string(attempt.ProjectID)) {
 					return hubapi.NativeNotFound()
 				}
-				if err := s.AuthorizeAccessScope(ctx, r, hubscope.NativeScope{Organization: organization, Project: attempt.ProjectID, Credential: credential}, false); err != nil {
+				if err := s.deps.AuthorizeAccessScope(ctx, r, hubscope.NativeScope{Organization: organization, Project: attempt.ProjectID, Credential: credential}, false); err != nil {
 					return err
 				}
 				authorized[attempt.ProjectID] = true
@@ -130,14 +132,14 @@ func (s *Service) populatePostgresReportTracking(ctx context.Context, credential
 	if err != nil {
 		return false, fmt.Errorf("read tracking failure events: %w", err)
 	}
-	content := eventstore.NewContent(s.RunDetailStore())
-	values, readErrors := readDiagnosticObjects(events, func(event eventstore.Event) (tracker.CollaborationEvent, error) {
+	content := eventstore.NewContent(s.deps.RunDetailStore())
+	values, readErrors := reportdata.ReadObjects(events, func(event eventstore.Event) (tracker.CollaborationEvent, error) {
 		if event.ID == "" {
 			return tracker.CollaborationEvent{}, artifact.ErrMissing
 		}
 		return content.Event(ctx, event)
 	})
-	failures := map[tracker.ProjectID][]nativeFailure{}
+	failures := map[tracker.ProjectID][]reports.NativeFailure{}
 	for index, value := range values {
 		if err := readErrors[index]; errors.Is(err, fs.ErrNotExist) || errors.Is(err, artifact.ErrMissing) {
 			partial = true
@@ -149,20 +151,20 @@ func (s *Service) populatePostgresReportTracking(ctx context.Context, credential
 		if value.Data.Run == nil || value.Data.Run.AttemptID != attempt.AttemptID || value.AggregateID != attempt.WorkItemID || value.ProjectID != attempt.ProjectID || value.OrganizationID != organization {
 			return false, artifact.ErrIntegrity
 		}
-		example, class := failureFromAttempt(*value.Data.Run, attempt.Status)
-		if example == "" || classifyFailure(example).Name != attempt.FailureClass {
+		example, class := reports.FailureFromAttempt(*value.Data.Run, attempt.Status)
+		if example == "" || reports.ClassifyFailure(example).Name != attempt.FailureClass {
 			partial = true
 			continue
 		}
-		failures[attempt.ProjectID] = append(failures[attempt.ProjectID], nativeFailure{AttemptID: attempt.AttemptID, WorkItem: string(attempt.WorkItemID), At: attempt.OutcomeAt, Example: example, Class: class})
+		failures[attempt.ProjectID] = append(failures[attempt.ProjectID], reports.NativeFailure{AttemptID: attempt.AttemptID, WorkItem: string(attempt.WorkItemID), At: attempt.OutcomeAt, Example: example, Class: class})
 	}
 	for _, project := range projects {
 		projectFailures := failures[tracker.ProjectID(project)]
 		if len(projectFailures) == 0 {
 			continue
 		}
-		classes := reportFailureClasses(projectFailures)
-		if err := s.reportsTrackingIssues(ctx, hubscope.NativeScope{Organization: organization, Project: tracker.ProjectID(project), Credential: credential}, classes, projectFailures); errors.Is(err, postgres.ErrDoctorProposalIdentitiesPending) {
+		classes := reports.ReportFailureClasses(projectFailures)
+		if err := s.ReportsTrackingIssues(ctx, hubscope.NativeScope{Organization: organization, Project: tracker.ProjectID(project), Credential: credential}, classes, projectFailures); errors.Is(err, postgres.ErrDoctorProposalIdentitiesPending) {
 			partial = true
 			continue
 		} else if err != nil {
