@@ -846,7 +846,7 @@ func (e *nativeExecution) PrepareFinish(ctx context.Context, outcome, finalMessa
 		err = errors.Join(err, api.MutationEffectError(ctx))
 		e.observeCompletionOutage(err)
 		if outcome == "succeeded" && api.NativePublicationUnavailable(err) && api.MutationEffectError(ctx) == nil {
-			if e.ownsChangeCompletion() {
+			if e.ownsChangeCompletion() && !e.verifiedLandedChange() {
 				if e.change == nil {
 					e.change = &runner.NativeChange{}
 				}
@@ -903,7 +903,13 @@ func (e *nativeExecution) prepareFinish(ctx context.Context, outcome string) err
 		if err := e.finalizeRestoredArtifactsLocked(ctx); err != nil {
 			return err
 		}
-		if e.storedSeq == finish && e.lastDiff != nil && e.worktreeHead != "" && e.lastDiff.HeadSHA != e.worktreeHead {
+		landed := e.verifiedLandedChange()
+		if landed {
+			if err := e.ExecutionAuthorityError(); err != nil {
+				return err
+			}
+		}
+		if !landed && e.storedSeq == finish && e.lastDiff != nil && e.worktreeHead != "" && e.lastDiff.HeadSHA != e.worktreeHead {
 			if err := e.append(ctx, "run.observed", "", nil, true); err != nil {
 				return err
 			}
@@ -912,6 +918,12 @@ func (e *nativeExecution) prepareFinish(ctx context.Context, outcome string) err
 		var diffErr error
 		if e.releaseDelivery == nil {
 			switch {
+			case landed:
+				if e.storedSeq != finish {
+					if cached := e.verifiedLandedCachedDiff(); cached != nil {
+						diffErr = e.postCapturedDiff(ctx, finish, *cached)
+					}
+				}
 			case e.storedSeq != finish:
 				diffErr = e.postDiff(ctx, finish)
 			case !e.settled && e.ownsChangeCompletion() && e.diffSource != nil:
@@ -931,10 +943,13 @@ func (e *nativeExecution) prepareFinish(ctx context.Context, outcome string) err
 			if errors.Is(err, runner.ErrExecutionAuthorityUnavailable) || api.NativePublicationUnavailable(err) {
 				return err
 			}
-			if e.ownsChangeCompletion() {
+			if e.ownsChangeCompletion() && !landed {
 				e.change = &runner.NativeChange{VersionError: err.Error(), VersionCode: hubErrorCode(err)}
 				e.settled = true
 				return nil
+			}
+			if landed {
+				return err
 			}
 		}
 		if err := e.settle(ctx, outcome, finish); err != nil {
@@ -958,17 +973,69 @@ func (e *nativeExecution) prepareFinish(ctx context.Context, outcome string) err
 			}
 		}
 		if e.publication != nil {
-			diff, err := e.finalPublicationDiff(ctx)
-			if err != nil {
-				return err
-			}
-			if err := publication.ValidateReceipt(e.change, e.publication, diff, e.data.Handoff); err != nil {
-				return err
+			if landed {
+				if err := publication.ValidateLandedReceipt(e.change, e.publication, e.data.Handoff); err != nil {
+					return err
+				}
+			} else {
+				diff, err := e.finalPublicationDiff(ctx)
+				if err != nil {
+					return err
+				}
+				if err := publication.ValidateReceipt(e.change, e.publication, diff, e.data.Handoff); err != nil {
+					return err
+				}
 			}
 		}
 		return api.MutationEffectError(ctx)
 	}
 	return nil
+}
+
+func (e *nativeExecution) verifiedLandedChange() bool {
+	if !e.settled || e.change == nil || !e.change.Changed || e.change.Error != "" || e.change.VersionError != "" {
+		return false
+	}
+	if e.change.ChangeID == "" || e.change.VersionID == "" || e.change.HeadSHA == "" {
+		return false
+	}
+	if e.publication != nil && (e.publication.ChangeID != e.change.ChangeID || e.publication.VersionID != e.change.VersionID || e.publication.HeadSHA != e.change.HeadSHA) {
+		return false
+	}
+	var runtimeLanding *tracker.NativeLandingReceipt
+	if e.data.Runtime != nil {
+		runtimeLanding = e.data.Runtime.Landing
+	}
+	changeLanding := e.change.Landing
+	if changeLanding == nil && runtimeLanding == nil {
+		return false
+	}
+	if changeLanding != nil {
+		if !changeLanding.Landed || changeLanding.Waiting || changeLanding.RefusalKind != "" || changeLanding.Refusal != "" || changeLanding.GateFailed ||
+			changeLanding.ChangeID != e.change.ChangeID || changeLanding.VersionID != e.change.VersionID || changeLanding.HeadSHA != e.change.HeadSHA {
+			return false
+		}
+	}
+	if runtimeLanding != nil {
+		if !runtimeLanding.Landed || runtimeLanding.Waiting || runtimeLanding.RefusalKind != "" || runtimeLanding.Refusal != "" || runtimeLanding.GateFailed ||
+			runtimeLanding.ChangeID != e.change.ChangeID || runtimeLanding.VersionID != e.change.VersionID || runtimeLanding.HeadSHA != e.change.HeadSHA {
+			return false
+		}
+	}
+	if changeLanding != nil && runtimeLanding != nil && changeLanding.MergeSHA != "" && runtimeLanding.MergeSHA != "" && changeLanding.MergeSHA != runtimeLanding.MergeSHA {
+		return false
+	}
+	return true
+}
+
+func (e *nativeExecution) verifiedLandedCachedDiff() *tracker.AttemptDiffRequest {
+	if e.lastDiff == nil || e.change == nil || e.lastDiff.HeadSHA == "" || e.lastDiff.HeadSHA != e.change.HeadSHA {
+		return nil
+	}
+	if e.change.BaseSHA != "" && e.lastDiff.BaseSHA != e.change.BaseSHA {
+		return nil
+	}
+	return e.lastDiff
 }
 
 func (e *nativeExecution) settledPublication() *tracker.NativePRPublication {
@@ -1507,10 +1574,16 @@ func (e *nativeExecution) appendFlushedEvent(ctx context.Context, kind, outcome 
 	}
 	var pendingDiff *tracker.AttemptDiffRequest
 	var pendingDiffErr error
+	landedFinish := kind == "run.finished" && outcome == "succeeded" && e.verifiedLandedChange()
 	if (kind == "run.checkpointed" || kind == "run.finished") && data.Identity != nil && e.storedSeq != data.Sequence && e.releaseDelivery == nil {
 		var diff *tracker.AttemptDiffRequest
 		var diffErr error
-		if deferred == nil {
+		if landedFinish {
+			if cached := e.verifiedLandedCachedDiff(); cached != nil {
+				diff = cached
+				diffErr = e.postCapturedDiff(ctx, data.Sequence, *diff)
+			}
+		} else if deferred == nil {
 			diff, diffErr = e.captureAndPostDiff(ctx, data.Sequence, kind == "run.checkpointed")
 		} else if deferred.Diff != nil {
 			diff = deferred.Diff

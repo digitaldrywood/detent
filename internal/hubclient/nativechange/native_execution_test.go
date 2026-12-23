@@ -3039,3 +3039,322 @@ func TestNativeCheckpointPreservesConfirmedPRPublication(t *testing.T) {
 		})
 	}
 }
+
+func TestNativePrepareFinishVerifiedLandedChange(t *testing.T) {
+	t.Parallel()
+	const completeMsg = "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
+	base := nativeChangeFixtureHead("a")
+	head := nativeChangeFixtureHead("b")
+	mergeSHA := nativeChangeFixtureHead("d")
+	otherSHA := nativeChangeFixtureHead("e")
+
+	h := newNativeChangeHub(t, true)
+	previousPolicy := h.descriptor.ID
+	h.descriptor.Gates.GitHubPullRequest = true
+	h.descriptor = h.descriptor.WithID()
+	if _, err := h.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: previousPolicy, Policy: h.descriptor}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name              string
+		title             string
+		mutate            func(e *nativeExecution, changeID, versionID string)
+		transientDiff503  bool
+		wantErr           bool
+		wantErrIs         error
+		wantErrSub        string
+		wantZeroDiffCalls bool
+	}{
+		{
+			name:              "retired_worktree_runtime_only_landing_succeeds_without_live_diff",
+			title:             "Alpine meadow sunrise",
+			wantZeroDiffCalls: true,
+		},
+		{
+			name:              "retired_worktree_transient_503_on_cached_diff_repost_recovers_without_live_diff",
+			title:             "Lagoon beacon barometer",
+			transientDiff503:  true,
+			wantZeroDiffCalls: true,
+		},
+		{
+			name:  "mismatched_landing_change_id_fails_closed",
+			title: "Bronze compass calibration",
+			mutate: func(e *nativeExecution, _, _ string) {
+				e.mu.Lock()
+				e.data.Runtime.Landing.ChangeID = "change_other"
+				e.mu.Unlock()
+			},
+			wantErr: true,
+		},
+		{
+			name:  "mismatched_landing_version_id_fails_closed",
+			title: "Cedar harbor lighthouse",
+			mutate: func(e *nativeExecution, _, _ string) {
+				e.mu.Lock()
+				e.data.Runtime.Landing.VersionID = "version_other"
+				e.mu.Unlock()
+			},
+			wantErr: true,
+		},
+		{
+			name:  "mismatched_landing_head_sha_fails_closed",
+			title: "Delta canyon telemetry",
+			mutate: func(e *nativeExecution, _, _ string) {
+				e.mu.Lock()
+				e.data.Runtime.Landing.HeadSHA = otherSHA
+				e.mu.Unlock()
+			},
+			wantErr: true,
+		},
+		{
+			name:  "mismatched_publication_identity_fails_closed",
+			title: "Emerald glacier barometer",
+			mutate: func(e *nativeExecution, _, _ string) {
+				e.mu.Lock()
+				e.publication.HeadSHA = otherSHA
+				e.mu.Unlock()
+			},
+			wantErr: true,
+		},
+		{
+			name:  "missing_confirmed_pr_checkpoint_fails_closed",
+			title: "Falcon ridge observatory",
+			mutate: func(e *nativeExecution, _, _ string) {
+				e.mu.Lock()
+				e.data.Handoff.EffectState = "pending"
+				e.mu.Unlock()
+			},
+			wantErr:           true,
+			wantErrSub:        "PR publication lacks its exact confirmed checkpoint",
+			wantZeroDiffCalls: true,
+		},
+		{
+			name:  "waiting_landing_fails_closed",
+			title: "Granite quarry aqueduct",
+			mutate: func(e *nativeExecution, _, _ string) {
+				e.mu.Lock()
+				e.data.Runtime.Landing.Waiting = true
+				e.mu.Unlock()
+			},
+			wantErr: true,
+		},
+		{
+			name:  "refused_landing_fails_closed",
+			title: "Harbor ferry timetable",
+			mutate: func(e *nativeExecution, _, _ string) {
+				e.mu.Lock()
+				e.data.Runtime.Landing.RefusalKind = workspace.LandRefusalConflict
+				e.mu.Unlock()
+			},
+			wantErr: true,
+		},
+		{
+			name:  "gate_failed_landing_fails_closed",
+			title: "Indigo orchard irrigation",
+			mutate: func(e *nativeExecution, _, _ string) {
+				e.mu.Lock()
+				e.data.Runtime.Landing.GateFailed = true
+				e.mu.Unlock()
+			},
+			wantErr: true,
+		},
+		{
+			name:  "conflicting_change_and_runtime_landing_fails_closed",
+			title: "Jasper summit weathervane",
+			mutate: func(e *nativeExecution, changeID, versionID string) {
+				e.mu.Lock()
+				e.change.Landing = &runner.NativeLanding{
+					ChangeID: changeID, VersionID: versionID, HeadSHA: head,
+					Landed: true, MergeSHA: otherSHA, Method: "merge", BaseRef: "main",
+				}
+				e.mu.Unlock()
+			},
+			wantErr: true,
+		},
+		{
+			name:  "authority_loss_fails_closed",
+			title: "Kestrel valley seismograph",
+			mutate: func(e *nativeExecution, _, _ string) {
+				e.cancelMu.Lock()
+				e.authorityLoss = runner.ErrExecutionAuthorityUnavailable
+				e.cancelMu.Unlock()
+			},
+			wantErr:           true,
+			wantErrIs:         runner.ErrExecutionAuthorityUnavailable,
+			wantZeroDiffCalls: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			issue := h.createInProgress(t, tc.title)
+			item := tracker.NativeWorkItemID(issue.ID)
+			_ = h.claim(t, issue.ID)
+			defer func() {
+				_ = h.scheduler.ReleaseClaim(t.Context(), issue.ID, "failed")
+				if current, err := h.admin.Issue(t.Context(), item); err == nil && current.State != "Done" {
+					_, _ = h.admin.Transition(t.Context(), item, tracker.Transition{Mutation: nativeMutationKey(), ExpectedRevision: current.Revision, State: "Done", Reason: "user_requested"})
+				}
+			}()
+			e := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+			e.SetRepository(nativeChangeRepository)
+			e.SetChangeSource(func(ctx context.Context, b, hd string) (tracker.ChangeSourceCapture, error) {
+				return nativeChangeSourceFixture(ctx, t, b, hd), nil
+			})
+			if err := e.Start(t.Context(), tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
+				t.Fatal(err)
+			}
+			e.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) {
+				return tracker.AttemptDiffRequest{
+					BaseSHA: base, HeadSHA: head,
+					Files: []tracker.AttemptDiffFile{{Path: "main.go", Status: "modified", Additions: 1}},
+				}, true
+			})
+			if err := e.Checkpoint(t.Context(), tracker.NativeCheckpoint{
+				Resume: "fresh_checkout", Storage: "local_only", Availability: "available",
+				WorktreeState: "clean", HeadSHA: head, ExternalEffect: "none", EffectState: "none",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			e.SetPublicationSource(func(ctx context.Context, version tracker.ChangeVersion, opts workspace.LandOptions) (workspace.GitHubPublication, error) {
+				pub := workspace.GitHubPublication{
+					Repository: nativeChangeRepository, BaseRef: "main", HeadSHA: version.HeadSHA,
+					Branch:   "detent/landed-finish",
+					External: tracker.ChangeExternalReference{Provider: "github", ID: "8014", URL: nativeChangeRepository + "/pull/8014"},
+				}
+				if opts.PublicationEffect != nil {
+					if err := opts.PublicationEffect(ctx, "git_push", "confirmed", pub); err != nil {
+						return workspace.GitHubPublication{}, err
+					}
+					if err := opts.PublicationEffect(ctx, "pr_create", "confirmed", pub); err != nil {
+						return workspace.GitHubPublication{}, err
+					}
+				}
+				return pub, nil
+			})
+			if err := e.PrepareFinish(t.Context(), "succeeded", completeMsg, nil); err != nil {
+				t.Fatalf("initial PrepareFinish() error = %v", err)
+			}
+			if e.change == nil || !e.settled || e.publication == nil {
+				t.Fatalf("expected settled change and publication, got settled=%v change=%+v pub=%+v", e.settled, e.change, e.publication)
+			}
+			changeID, versionID := e.change.ChangeID, e.change.VersionID
+			if _, err := h.admin.ReviewChange(t.Context(), item, changeID, versionID, tracker.ReviewChange{
+				Mutation: nativeMutationKey(), Decision: "approved", Body: "Approved for landing",
+			}); err != nil {
+				t.Fatalf("ReviewChange() error = %v", err)
+			}
+			landing := runner.NativeLanding{
+				ChangeID: changeID, VersionID: versionID, HeadSHA: head,
+				Landed: true, MergeSHA: mergeSHA, Method: "merge", BaseRef: "main", WorkspaceRetired: true,
+			}
+			if err := e.RecordLanding(t.Context(), landing); err != nil {
+				t.Fatalf("RecordLanding() error = %v", err)
+			}
+			if err := e.ObserveLanding(t.Context(), landing); err != nil {
+				t.Fatalf("ObserveLanding() error = %v", err)
+			}
+			if err := e.FlushRuntime(t.Context()); err != nil {
+				t.Fatalf("FlushRuntime() error = %v", err)
+			}
+			if e.storedSeq == e.data.Sequence+1 {
+				t.Fatalf("expected sequence to advance past storedSeq=%d, got seq=%d", e.storedSeq, e.data.Sequence)
+			}
+			if tc.mutate != nil {
+				tc.mutate(e, changeID, versionID)
+			}
+			var diffCalls int
+			e.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) {
+				diffCalls++
+				return tracker.AttemptDiffRequest{}, false
+			})
+			if tc.transientDiff503 {
+				client := e.claim.source.NativeClient().Transport()
+				next := fixtureClient(client).requests.Load()
+				var failDiff503 atomic.Bool
+				failDiff503.Store(true)
+				fixtureClient(client).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+					if failDiff503.Load() && request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/diff") {
+						return &http.Response{
+							StatusCode: http.StatusServiceUnavailable,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"code":"unavailable","message":"transient diff outage"}`)),
+							Request:    request,
+						}, nil
+					}
+					return next.RoundTrip(request)
+				}))
+				defer fixtureClient(client).requests.Store(next)
+				if err := e.PrepareFinish(t.Context(), "succeeded", completeMsg, nil); err != nil {
+					t.Fatalf("PrepareFinish() during transient 503 error = %v, want nil", err)
+				}
+				if err := e.Finish(t.Context(), "succeeded"); err == nil || !errors.Is(err, ErrUnavailable) {
+					t.Fatalf("Finish() during transient 503 error = %v, want ErrUnavailable", err)
+				}
+				failDiff503.Store(false)
+				if diffCalls != 0 {
+					t.Fatalf("diffSource calls during transient 503 = %d, want 0", diffCalls)
+				}
+				if e.change == nil || e.change.Error != "" || e.change.VersionError != "" {
+					t.Fatalf("settled landing evidence mutated during transient 503: %+v", e.change)
+				}
+			}
+
+			err := e.PrepareFinish(t.Context(), "succeeded", completeMsg, nil)
+			if tc.wantZeroDiffCalls && diffCalls != 0 {
+				t.Fatalf("diffSource calls = %d, want 0", diffCalls)
+			}
+			if tc.wantErr {
+				if !tc.wantZeroDiffCalls && diffCalls == 0 {
+					t.Fatal("expected non-landed fallback to consult diffSource, got 0 calls")
+				}
+				versionErr := ""
+				if e.change != nil {
+					versionErr = e.change.VersionError
+				}
+				if err == nil && versionErr == "" {
+					t.Fatal("PrepareFinish() succeeded with empty VersionError, want fail-closed rejection")
+				}
+				if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
+					t.Fatalf("PrepareFinish() error = %v, want %v", err, tc.wantErrIs)
+				}
+				if tc.wantErrSub != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErrSub)) {
+					t.Fatalf("PrepareFinish() error = %v, want substring %q", err, tc.wantErrSub)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("PrepareFinish() after landing error = %v", err)
+			}
+			if err := e.PrepareFinish(t.Context(), "succeeded", completeMsg, nil); err != nil {
+				t.Fatalf("repeated PrepareFinish() after landing error = %v", err)
+			}
+			if err := e.Finish(t.Context(), "succeeded"); err != nil {
+				t.Fatalf("Finish() after landing error = %v", err)
+			}
+			if diffCalls != 0 {
+				t.Fatalf("diffSource calls after Finish = %d, want 0", diffCalls)
+			}
+			if e.data.Outcome != "succeeded" {
+				t.Fatalf("execution outcome = %q, want succeeded", e.data.Outcome)
+			}
+			page, err := h.admin.AttemptsDetailPage(t.Context(), tracker.NativeWorkItemID(issue.ID), "", 10)
+			if err != nil {
+				t.Fatalf("AttemptsDetailPage() error = %v", err)
+			}
+			if len(page.Items) == 0 || page.Items[0].Outcome != "succeeded" {
+				t.Fatalf("stored attempt outcome = %+v, want succeeded", page.Items)
+			}
+			diffPath, err := api.NativeAttemptDiffPath(page.Items[0].AttemptID)
+			if err != nil {
+				t.Fatalf("NativeAttemptDiffPath() error = %v", err)
+			}
+			var finalDiff tracker.AttemptDiff
+			if err := h.admin.Transport().Request(t.Context(), http.MethodGet, h.admin.Scope()+diffPath, nil, &finalDiff); err != nil {
+				t.Fatalf("GET final diff error = %v", err)
+			}
+			if finalDiff.Generation.Seq != page.Items[0].Sequence || finalDiff.HeadSHA != head {
+				t.Fatalf("final diff seq=%d head=%q, want seq=%d head=%q", finalDiff.Generation.Seq, finalDiff.HeadSHA, page.Items[0].Sequence, head)
+			}
+		})
+	}
+}
