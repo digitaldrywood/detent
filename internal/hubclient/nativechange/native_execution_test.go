@@ -3069,6 +3069,7 @@ func TestNativePrepareFinishVerifiedLandedChange(t *testing.T) {
 		name              string
 		title             string
 		mutate            func(e *nativeExecution, changeID, versionID string)
+		transientDiff503  bool
 		wantErr           bool
 		wantErrIs         error
 		wantErrSub        string
@@ -3077,6 +3078,12 @@ func TestNativePrepareFinishVerifiedLandedChange(t *testing.T) {
 		{
 			name:              "retired_worktree_runtime_only_landing_succeeds_without_live_diff",
 			title:             "Alpine meadow sunrise",
+			wantZeroDiffCalls: true,
+		},
+		{
+			name:              "retired_worktree_transient_503_on_cached_diff_repost_recovers_without_live_diff",
+			title:             "Lagoon beacon barometer",
+			transientDiff503:  true,
 			wantZeroDiffCalls: true,
 		},
 		{
@@ -3269,6 +3276,37 @@ func TestNativePrepareFinishVerifiedLandedChange(t *testing.T) {
 				diffCalls++
 				return tracker.AttemptDiffRequest{}, false
 			})
+			if tc.transientDiff503 {
+				client := e.claim.source.NativeClient().Transport()
+				next := fixtureClient(client).requests.Load()
+				var failDiff503 atomic.Bool
+				failDiff503.Store(true)
+				fixtureClient(client).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+					if failDiff503.Load() && request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/diff") {
+						return &http.Response{
+							StatusCode: http.StatusServiceUnavailable,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"code":"unavailable","message":"transient diff outage"}`)),
+							Request:    request,
+						}, nil
+					}
+					return next.RoundTrip(request)
+				}))
+				defer fixtureClient(client).requests.Store(next)
+				if err := e.PrepareFinish(t.Context(), "succeeded", completeMsg, nil); err != nil {
+					t.Fatalf("PrepareFinish() during transient 503 error = %v, want nil", err)
+				}
+				if err := e.Finish(t.Context(), "succeeded"); err == nil || !errors.Is(err, ErrUnavailable) {
+					t.Fatalf("Finish() during transient 503 error = %v, want ErrUnavailable", err)
+				}
+				failDiff503.Store(false)
+				if diffCalls != 0 {
+					t.Fatalf("diffSource calls during transient 503 = %d, want 0", diffCalls)
+				}
+				if e.change == nil || e.change.Error != "" || e.change.VersionError != "" {
+					t.Fatalf("settled landing evidence mutated during transient 503: %+v", e.change)
+				}
+			}
 
 			err := e.PrepareFinish(t.Context(), "succeeded", completeMsg, nil)
 			if tc.wantZeroDiffCalls && diffCalls != 0 {
@@ -3314,6 +3352,17 @@ func TestNativePrepareFinishVerifiedLandedChange(t *testing.T) {
 			}
 			if len(page.Items) == 0 || page.Items[0].Outcome != "succeeded" {
 				t.Fatalf("stored attempt outcome = %+v, want succeeded", page.Items)
+			}
+			diffPath, err := api.NativeAttemptDiffPath(page.Items[0].AttemptID)
+			if err != nil {
+				t.Fatalf("NativeAttemptDiffPath() error = %v", err)
+			}
+			var finalDiff tracker.AttemptDiff
+			if err := h.admin.Transport().Request(t.Context(), http.MethodGet, h.admin.Scope()+diffPath, nil, &finalDiff); err != nil {
+				t.Fatalf("GET final diff error = %v", err)
+			}
+			if finalDiff.Generation.Seq != page.Items[0].Sequence || finalDiff.HeadSHA != head {
+				t.Fatalf("final diff seq=%d head=%q, want seq=%d head=%q", finalDiff.Generation.Seq, finalDiff.HeadSHA, page.Items[0].Sequence, head)
 			}
 		})
 	}

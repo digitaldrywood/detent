@@ -847,7 +847,7 @@ func (e *nativeExecution) PrepareFinish(ctx context.Context, outcome, finalMessa
 		err = errors.Join(err, api.MutationEffectError(ctx))
 		e.observeCompletionOutage(err)
 		if outcome == "succeeded" && api.NativePublicationUnavailable(err) && api.MutationEffectError(ctx) == nil {
-			if e.ownsChangeCompletion() {
+			if e.ownsChangeCompletion() && !e.verifiedLandedChange() {
 				if e.change == nil {
 					e.change = &runner.NativeChange{}
 				}
@@ -917,8 +917,14 @@ func (e *nativeExecution) prepareFinish(ctx context.Context, outcome string) err
 			finish = e.data.Sequence + 1
 		}
 		var diffErr error
-		if e.releaseDelivery == nil && !landed {
+		if e.releaseDelivery == nil {
 			switch {
+			case landed:
+				if e.storedSeq != finish {
+					if cached := e.verifiedLandedCachedDiff(); cached != nil {
+						diffErr = e.postCapturedDiff(ctx, finish, *cached)
+					}
+				}
 			case e.storedSeq != finish:
 				diffErr = e.postDiff(ctx, finish)
 			case !e.settled && e.ownsChangeCompletion() && e.diffSource != nil:
@@ -938,10 +944,13 @@ func (e *nativeExecution) prepareFinish(ctx context.Context, outcome string) err
 			if errors.Is(err, runner.ErrExecutionAuthorityUnavailable) || api.NativePublicationUnavailable(err) {
 				return err
 			}
-			if e.ownsChangeCompletion() {
+			if e.ownsChangeCompletion() && !landed {
 				e.change = &runner.NativeChange{VersionError: err.Error(), VersionCode: hubErrorCode(err)}
 				e.settled = true
 				return nil
+			}
+			if landed {
+				return err
 			}
 		}
 		if err := e.settle(ctx, outcome, finish); err != nil {
@@ -1018,6 +1027,16 @@ func (e *nativeExecution) verifiedLandedChange() bool {
 		return false
 	}
 	return true
+}
+
+func (e *nativeExecution) verifiedLandedCachedDiff() *tracker.AttemptDiffRequest {
+	if e.lastDiff == nil || e.change == nil || e.lastDiff.HeadSHA == "" || e.lastDiff.HeadSHA != e.change.HeadSHA {
+		return nil
+	}
+	if e.change.BaseSHA != "" && e.lastDiff.BaseSHA != e.change.BaseSHA {
+		return nil
+	}
+	return e.lastDiff
 }
 
 func (e *nativeExecution) settledPublication() *tracker.NativePRPublication {
@@ -1556,11 +1575,16 @@ func (e *nativeExecution) appendFlushedEvent(ctx context.Context, kind, outcome 
 	}
 	var pendingDiff *tracker.AttemptDiffRequest
 	var pendingDiffErr error
-	skipLandedDiff := kind == "run.finished" && outcome == "succeeded" && e.verifiedLandedChange()
-	if (kind == "run.checkpointed" || kind == "run.finished") && data.Identity != nil && e.storedSeq != data.Sequence && e.releaseDelivery == nil && !skipLandedDiff {
+	landedFinish := kind == "run.finished" && outcome == "succeeded" && e.verifiedLandedChange()
+	if (kind == "run.checkpointed" || kind == "run.finished") && data.Identity != nil && e.storedSeq != data.Sequence && e.releaseDelivery == nil {
 		var diff *tracker.AttemptDiffRequest
 		var diffErr error
-		if deferred == nil {
+		if landedFinish {
+			if cached := e.verifiedLandedCachedDiff(); cached != nil {
+				diff = cached
+				diffErr = e.postCapturedDiff(ctx, data.Sequence, *diff)
+			}
+		} else if deferred == nil {
 			diff, diffErr = e.captureAndPostDiff(ctx, data.Sequence, kind == "run.checkpointed")
 		} else if deferred.Diff != nil {
 			diff = deferred.Diff
