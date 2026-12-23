@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/claudecode"
+	"github.com/digitaldrywood/detent/internal/cli/providerprobe"
 	"github.com/digitaldrywood/detent/internal/codex"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
@@ -109,8 +110,8 @@ func TestRunnerProviderReports(t *testing.T) {
 					explicit.Billing = test.billing
 				}
 			}
-			probes := providerReportProbes{
-				models: func(_ context.Context, backend workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
+			probes := providerprobe.ReportProbes{
+				Models: func(_ context.Context, backend workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
 					if test.file && !test.missing {
 						t.Fatal("explicit file invoked the default reporter")
 					}
@@ -124,12 +125,12 @@ func TestRunnerProviderReports(t *testing.T) {
 				},
 			}
 			if billing != nil {
-				probes.account = func(ctx context.Context, backend workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
+				probes.Account = func(ctx context.Context, backend workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
 					observed, err := billing(ctx, backend)
 					return runner.AgentAccountInfo{Billing: observed}, err
 				}
 			}
-			source := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, test.account, func() time.Time { return now }, probes, usage)
+			source := providerprobe.ReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, test.account, func() time.Time { return now }, probes, usage)
 			for range 6 {
 				reports, err := source(t.Context())
 				if test.malformed || test.fail {
@@ -200,7 +201,7 @@ func TestRunnerProviderProjectReports(t *testing.T) {
 			const incidentCommand = "codex --config shell_environment_policy.inherit=all --config model_reasoning_effort=low app-server"
 			otherCommand := incidentCommand
 			otherModel := "sol"
-			source := runnerProviderReports(t.Context(), projects.providerConfiguration, "runner", func() time.Time { return now }, func(_ context.Context, backend workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
+			source := providerprobe.Reports(t.Context(), projects.providerConfiguration, "runner", func() time.Time { return now }, func(_ context.Context, backend workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
 				if backend.ID == failedBackend {
 					return nil, errors.New("catalog unavailable")
 				}
@@ -418,7 +419,7 @@ func TestRunnerProviderProtocolIdentity(t *testing.T) {
 			a := workflowconfig.AgentBackend{Kind: workflowconfig.AgentBackendCodex, Command: "codex app-server", Protocol: "app-server"}
 			b := a
 			b.Protocol = protocol
-			if got := runnerProviderCompatible(a, b); got != (protocol == "app-server") {
+			if got := workflowconfig.ProviderCompatible(a, b); got != (protocol == "app-server") {
 				t.Fatalf("backend protocols %s and %s compatible=%t", a.Protocol, b.Protocol, got)
 			}
 		})
@@ -442,7 +443,7 @@ func TestAPIKeyReportSuppressesQuota(t *testing.T) {
 	t.Parallel()
 	usage := &runner.ProviderUsage{}
 	usage.ObserveBilling("codex", "api_key")
-	reports := withProviderUsage([]providercapacity.Report{{Backend: "codex", UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly"}}}}, []*runner.ProviderUsage{usage})
+	reports := providerprobe.WithUsage([]providercapacity.Report{{Backend: "codex", UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly"}}}}, []*runner.ProviderUsage{usage})
 	if reports[0].Billing != "api_key" || len(reports[0].UsageWindows) != 0 {
 		t.Fatalf("API report = %+v", reports[0])
 	}
@@ -464,7 +465,7 @@ func TestRunnerProviderCommandIdentity(t *testing.T) {
 		{"other-codex app-server", false},
 	} {
 		t.Run(test.command, func(t *testing.T) {
-			got := runnerProviderCommandIdentity(workflowconfig.AgentBackend{Kind: workflowconfig.AgentBackendCodex, Command: test.command})
+			got := workflowconfig.ProviderCommandIdentity(workflowconfig.AgentBackend{Kind: workflowconfig.AgentBackendCodex, Command: test.command})
 			if (got == "codex app-server") != test.same {
 				t.Fatalf("identity = %q, equivalent=%t", got, test.same)
 			}
@@ -491,7 +492,7 @@ func TestRunnerProviderMultiProjectAntigravity(t *testing.T) {
 	}
 	projects := &runnerProjects{cfg: cfg, runtime: func() globalconfig.Config { return cfg }}
 	now := time.Now().UTC()
-	source := runnerProviderReports(t.Context(), projects.providerConfiguration, "runner", func() time.Time { return now }, func(_ context.Context, _ workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
+	source := providerprobe.Reports(t.Context(), projects.providerConfiguration, "runner", func() time.Time { return now }, func(_ context.Context, _ workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
 		return nil, nil
 	}, nil)
 
@@ -558,11 +559,11 @@ func TestRunnerProviderReportsProactiveRefreshAndAccountLabel(t *testing.T) {
 			}
 			usage := &runner.ProviderUsage{}
 			percent := 42.0
-			source := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "runner-alias", func() time.Time { return now }, providerReportProbes{
-				models: func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
+			source := providerprobe.ReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "runner-alias", func() time.Time { return now }, providerprobe.ReportProbes{
+				Models: func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
 					return []runner.AgentModel{{ID: "sol", Model: "sol"}}, nil
 				},
-				account: func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
+				Account: func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
 					return runner.AgentAccountInfo{Billing: "subscription", AccountLabel: "operator@example.com"}, nil
 				},
 			}, usage)
@@ -605,7 +606,7 @@ func TestWithProviderUsageMergesFileAndCachedWindows(t *testing.T) {
 		Secondary: &telemetry.RateLimitBucket{WindowKind: "seven_day", PercentUsed: &cachedSevenDay, ObservedAt: &newer},
 	})
 
-	reports := withProviderUsage([]providercapacity.Report{{
+	reports := providerprobe.WithUsage([]providercapacity.Report{{
 		Backend: "codex",
 		UsageWindows: []providercapacity.UsageWindow{
 			{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: older},
@@ -636,7 +637,7 @@ func TestWithProviderUsageMergesFileAndCachedWindows(t *testing.T) {
 	usage.Observe("codex", &telemetry.RateLimits{
 		Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &newerCacheFiveHour, ObservedAt: &evenNewer},
 	})
-	reports = withProviderUsage([]providercapacity.Report{{
+	reports = providerprobe.WithUsage([]providercapacity.Report{{
 		Backend: "codex",
 		UsageWindows: []providercapacity.UsageWindow{
 			{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: older},
@@ -661,7 +662,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		usage.ObserveAccount("codex", "", "")
 		usage.ObserveBilling("codex", "unknown")
 
-		reports := withProviderUsage([]providercapacity.Report{{
+		reports := providerprobe.WithUsage([]providercapacity.Report{{
 			Backend:      "codex",
 			AccountLabel: "old@example.com",
 			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
@@ -679,7 +680,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &newFiveHour, ObservedAt: &now},
 		})
 
-		reports := withProviderUsage([]providercapacity.Report{{
+		reports := providerprobe.WithUsage([]providercapacity.Report{{
 			Backend:      "codex",
 			AccountLabel: "old@example.com",
 			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
@@ -697,7 +698,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		})
 		signedOut.ObserveAccount("codex", "", "")
 		signedOut.ObserveBilling("codex", "unknown")
-		reports := withProviderUsage([]providercapacity.Report{{
+		reports := providerprobe.WithUsage([]providercapacity.Report{{
 			Backend:      "codex",
 			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
 		}}, []*runner.ProviderUsage{signedOut})
@@ -711,7 +712,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		signedIn.Observe("codex", &telemetry.RateLimits{
 			Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &newFiveHour, ObservedAt: &now},
 		})
-		reports = withProviderUsage([]providercapacity.Report{{
+		reports = providerprobe.WithUsage([]providercapacity.Report{{
 			Backend:      "codex",
 			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
 		}}, []*runner.ProviderUsage{signedIn})
@@ -725,7 +726,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		usage.ObserveAccountState("codex", "acct-unlabeled", "", "signed_in")
 		usage.ObserveBilling("codex", "subscription")
 
-		reports := withProviderUsage([]providercapacity.Report{{
+		reports := providerprobe.WithUsage([]providercapacity.Report{{
 			Backend:      "codex",
 			AccountLabel: "old@example.com",
 			AccountState: "signed_in",
@@ -743,13 +744,13 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			AccountState: "signed_in",
 			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
 		}}
-		reports, _ = withProviderAccount(t.Context(), initial, backends, func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
+		reports, _ = providerprobe.WithAccount(t.Context(), initial, backends, func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
 			return runner.AgentAccountInfo{Billing: "subscription", AccountState: "signed_in", AccountKnown: true}, nil
 		}, []*runner.ProviderUsage{usageWithFresh})
 		usageWithFresh.Observe("codex", &telemetry.RateLimits{
 			Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &newFiveHour, ObservedAt: &now},
 		})
-		reports = withProviderUsage(reports, []*runner.ProviderUsage{usageWithFresh})
+		reports = providerprobe.WithUsage(reports, []*runner.ProviderUsage{usageWithFresh})
 		if reports[0].AccountLabel != "" || reports[0].AccountState != "signed_in" || len(reports[0].UsageWindows) != 1 || reports[0].UsageWindows[0].Kind != "five_hour" || *reports[0].UsageWindows[0].PercentUsed != 12 {
 			t.Fatalf("unlabeled signed-in report with fresh window = %+v, want signed_in with empty label and only fresh five_hour 12%%", reports[0])
 		}
@@ -775,7 +776,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		if snap := usage.Snapshot("antigravity"); snap.AccountObserved {
 			t.Fatalf("agy snapshot marked AccountObserved=true: %+v", snap)
 		}
-		reports := withProviderUsage([]providercapacity.Report{{
+		reports := providerprobe.WithUsage([]providercapacity.Report{{
 			Backend:      "antigravity",
 			AccountLabel: "agy@example.com",
 			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
@@ -807,7 +808,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		reports := withProviderUsageAt([]providercapacity.Report{{
+		reports := providerprobe.WithUsageAt([]providercapacity.Report{{
 			Provider:     "openai",
 			Backend:      "codex",
 			AccountAlias: "runner-alias",
@@ -836,7 +837,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 				ObservedAt:  &exhaustedAt,
 			},
 		})
-		expiredReports := withProviderUsageAt([]providercapacity.Report{{
+		expiredReports := providerprobe.WithUsageAt([]providercapacity.Report{{
 			Provider:     "openai",
 			Backend:      "codex",
 			AccountAlias: "runner-alias",
@@ -875,7 +876,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		reports := withProviderUsageAt([]providercapacity.Report{{
+		reports := providerprobe.WithUsageAt([]providercapacity.Report{{
 			Provider:     "openai",
 			Backend:      "codex",
 			AccountAlias: "runner-alias",
@@ -927,7 +928,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		availableReports := withProviderUsageAt([]providercapacity.Report{{
+		availableReports := providerprobe.WithUsageAt([]providercapacity.Report{{
 			Provider:     "antigravity",
 			Backend:      "antigravity",
 			AccountAlias: "runner-alias",
@@ -963,7 +964,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		exhaustedReports := withProviderUsageAt([]providercapacity.Report{{
+		exhaustedReports := providerprobe.WithUsageAt([]providercapacity.Report{{
 			Provider:     "antigravity",
 			Backend:      "antigravity",
 			AccountAlias: "runner-alias",
@@ -1020,7 +1021,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		})
 
 		heartbeatAt := activeAt.Add(time.Second)
-		reports := withProviderUsageAt([]providercapacity.Report{{
+		reports := providerprobe.WithUsageAt([]providercapacity.Report{{
 			Provider:     "openai",
 			Backend:      "codex",
 			AccountAlias: "runner-alias",
@@ -1104,7 +1105,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			Availability: "unknown",
 			ObservedAt:   currentTime,
 		}}
-		seeded := withProviderUsage(slices.Clone(baseReport), []*runner.ProviderUsage{usage})
+		seeded := providerprobe.WithUsage(slices.Clone(baseReport), []*runner.ProviderUsage{usage})
 		if seeded[0].AccountLabel != "seeded@example.com" || seeded[0].AccountState != "signed_in" {
 			t.Fatalf("seeded report = %+v, want signed_in seeded@example.com", seeded[0])
 		}
@@ -1117,7 +1118,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		if _, err := usage.RefreshCapacity(t.Context(), claudeCfg, claudeBackend, currentTime); err == nil {
 			t.Fatal("full-failure RefreshCapacity() error = nil, want error")
 		}
-		fallback := withProviderUsage(slices.Clone(seeded), []*runner.ProviderUsage{usage})
+		fallback := providerprobe.WithUsage(slices.Clone(seeded), []*runner.ProviderUsage{usage})
 		if fallback[0].AccountLabel != "seeded@example.com" || fallback[0].AccountState != "signed_in" || len(fallback[0].UsageWindows) != 2 || *fallback[0].UsageWindows[0].PercentUsed != 22 {
 			t.Fatalf("full-failure fallback report = %+v, want preserved seeded@example.com with 22%% five_hour", fallback[0])
 		}
@@ -1127,7 +1128,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		if _, err := usage.RefreshCapacity(t.Context(), claudeCfg, claudeBackend, currentTime); err != nil {
 			t.Fatalf("partial-success RefreshCapacity() error = %v", err)
 		}
-		partial := withProviderUsage(slices.Clone(seeded), []*runner.ProviderUsage{usage})
+		partial := providerprobe.WithUsage(slices.Clone(seeded), []*runner.ProviderUsage{usage})
 		if err := providercapacity.Validate(partial); err != nil {
 			t.Fatalf("Validate(partial) = %v", err)
 		}
@@ -1166,7 +1167,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		if _, err := usage.RefreshCapacity(t.Context(), claudeCfg, claudeBackend, currentTime); err == nil {
 			t.Fatal("account-b status-only RefreshCapacity() error = nil, want usage endpoint error")
 		}
-		accountBOnly := withProviderUsage(slices.Clone(partial), []*runner.ProviderUsage{usage})
+		accountBOnly := providerprobe.WithUsage(slices.Clone(partial), []*runner.ProviderUsage{usage})
 		if err := providercapacity.Validate(accountBOnly); err != nil {
 			t.Fatalf("Validate(accountBOnly) = %v", err)
 		}
@@ -1191,7 +1192,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		if _, err := usage.RefreshCapacity(t.Context(), claudeCfg, claudeBackend, currentTime); err == nil {
 			t.Fatal("account-b same-account usage-failure RefreshCapacity() error = nil, want usage endpoint error")
 		}
-		accountBFallback := withProviderUsage(slices.Clone(baseReport), []*runner.ProviderUsage{usage})
+		accountBFallback := providerprobe.WithUsage(slices.Clone(baseReport), []*runner.ProviderUsage{usage})
 		if accountBFallback[0].AccountState != "signed_in" || accountBFallback[0].AccountLabel != "account-b@example.com" || len(accountBFallback[0].UsageWindows) != 2 || *accountBFallback[0].UsageWindows[0].PercentUsed != 51 {
 			t.Fatalf("same-account fallback report = %+v, want preserved account-b@example.com with 51%% five_hour", accountBFallback[0])
 		}
@@ -1209,7 +1210,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			{Provider: "anthropic", Backend: "claude-design", AccountAlias: "runner", Models: []string{"sonnet"}, Availability: "unknown", ObservedAt: now},
 			{Provider: "antigravity", Backend: "antigravity", AccountAlias: "runner", Models: []string{"gemini"}, Availability: "unknown", ObservedAt: now},
 		}
-		reports, _ := withProviderAccount(t.Context(), initial, backends, func(_ context.Context, cfg workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
+		reports, _ := providerprobe.WithAccount(t.Context(), initial, backends, func(_ context.Context, cfg workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
 			switch cfg.ID {
 			case "claude":
 				return runner.AgentAccountInfo{Billing: "subscription", AccountLabel: "claude@example.com", AccountState: "signed_in", AccountKnown: true}, nil
@@ -1219,7 +1220,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 				return runner.AgentAccountInfo{Billing: "unknown", AccountState: "unknown"}, errors.New("probe failed")
 			}
 		}, []*runner.ProviderUsage{usage})
-		reports = withProviderUsage(reports, []*runner.ProviderUsage{usage})
+		reports = providerprobe.WithUsage(reports, []*runner.ProviderUsage{usage})
 		if err := providercapacity.Validate(reports); err != nil {
 			t.Fatalf("Validate(reports) = %v", err)
 		}
@@ -1364,7 +1365,7 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			t.Fatalf("RefreshCapacity(claude-design-space) error = %v", err)
 		}
 
-		reports := withProviderUsage([]providercapacity.Report{
+		reports := providerprobe.WithUsage([]providercapacity.Report{
 			{Provider: "anthropic", Backend: "claude", AccountAlias: "runner", Models: []string{"sonnet"}, Availability: "unknown", ObservedAt: now},
 			{Provider: "anthropic", Backend: "claude-design", AccountAlias: "runner", Models: []string{"sonnet"}, Availability: "unknown", ObservedAt: now},
 			{Provider: "anthropic", Backend: "claude-design-space", AccountAlias: "runner", Models: []string{"sonnet"}, Availability: "unknown", ObservedAt: now},
@@ -2323,8 +2324,8 @@ func TestReplacementRunnerWorkspacesProductionReporterAndProgressAdmission(t *te
 			Global: globalconfig.Settings{MaxConcurrentAgents: 2},
 			Client: globalconfig.HubClient{ProviderCapacityFile: reportPath},
 		}
-		reporter := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, name, clock, providerReportProbes{
-			models: func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
+		reporter := providerprobe.ReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, name, clock, providerprobe.ReportProbes{
+			Models: func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
 				return []runner.AgentModel{{ID: "test-model", Model: "test-model"}}, nil
 			},
 		})
@@ -2548,21 +2549,22 @@ esac
 
 	go func() {
 		defer close(pollerDone)
-		runProviderUsagePoller(reportCtx, providerUsagePoller{
-			configuration: func() globalconfig.Config { return cfg },
-			usage:         usage,
-			now:           func() time.Time { return now },
-			jitter:        func(time.Duration) time.Duration { return 0 },
+		providerprobe.RunPoller(reportCtx, providerprobe.Poller{
+			Configuration: func() globalconfig.Config { return cfg },
+			Usage:         usage,
+			BuildBackend:  buildAgentBackendContext,
+			Now:           func() time.Time { return now },
+			Jitter:        func(time.Duration) time.Duration { return 0 },
 		})
 	}()
 
-	reporter := runnerProviderReportsWithProbes(
+	reporter := providerprobe.ReportsWithProbes(
 		reportCtx,
 		func() globalconfig.Config { return cfg },
 		"example-runner",
 		func() time.Time { return now },
-		providerReportProbes{
-			models: runnerProviderModels,
+		providerprobe.ReportProbes{
+			Models: providerprobe.ModelsFunc(buildAgentBackendContext),
 		},
 		usage,
 	)
@@ -2649,8 +2651,8 @@ func TestSchedulerProviderObservationHonorsActiveRequestContext(t *testing.T) {
 
 		transport := &stalledInitializeCodexTransport{}
 		cfg := globalconfig.Config{}
-		reporter := runnerProviderReportsWithProbes(setupCtx, func() globalconfig.Config { return cfg }, "example-runner", time.Now, providerReportProbes{
-			models: func(ctx context.Context, _ workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
+		reporter := providerprobe.ReportsWithProbes(setupCtx, func() globalconfig.Config { return cfg }, "example-runner", time.Now, providerprobe.ReportProbes{
+			Models: func(ctx context.Context, _ workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
 				server, err := codex.NewAppServer(transport)
 				if err != nil {
 					return nil, err

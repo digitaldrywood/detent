@@ -19,6 +19,7 @@ import (
 
 	"go.uber.org/goleak"
 
+	"github.com/digitaldrywood/detent/internal/cli/providerprobe"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
@@ -156,7 +157,7 @@ func TestProviderDiscoveryKeepsSnapshotWhenLocalFileBecomesFIFO(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			var log bytes.Buffer
-			var snapshot atomic.Pointer[providerConfigurationSnapshot]
+			var snapshot atomic.Pointer[providerprobe.ConfigurationSnapshot]
 			cfg := globalconfig.Config{Projects: []globalconfig.Project{{ID: "example", Workflow: path}}}
 			configuration := func() globalconfig.Config { return cfg }
 			usage := &runner.ProviderUsage{}
@@ -165,14 +166,14 @@ func TestProviderDiscoveryKeepsSnapshotWhenLocalFileBecomesFIFO(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				runProviderUsagePoller(ctx, providerUsagePoller{
-					configuration: configuration, usage: usage, publishConfigs: snapshot.Store,
-					logger: slog.New(slog.NewTextHandler(&log, nil)),
-					buildBackend: func(context.Context, workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+				providerprobe.RunPoller(ctx, providerprobe.Poller{
+					Configuration: configuration, Usage: usage, PublishConfigs: snapshot.Store,
+					Logger: slog.New(slog.NewTextHandler(&log, nil)),
+					BuildBackend: func(context.Context, workflowconfig.AgentBackend) (runner.AgentBackend, error) {
 						return fakePollerNoopBackend{}, nil
 					},
-					jitter: func(interval time.Duration) time.Duration { return interval },
-					newTimer: func(time.Duration) (<-chan time.Time, func()) {
+					Jitter: func(interval time.Duration) time.Duration { return interval },
+					NewTimer: func(time.Duration) (<-chan time.Time, func()) {
 						select {
 						case roundDone <- struct{}{}:
 						case <-ctx.Done():
@@ -192,8 +193,8 @@ func TestProviderDiscoveryKeepsSnapshotWhenLocalFileBecomesFIFO(t *testing.T) {
 			}
 			refresh <- time.Time{}
 			<-roundDone
-			source := runnerProviderReportsWithProbes(ctx, configuration, "example", time.Now, providerReportProbes{
-				configs: snapshot.Load, models: cachedProviderModels(usage),
+			source := providerprobe.ReportsWithProbes(ctx, configuration, "example", time.Now, providerprobe.ReportProbes{
+				Configs: snapshot.Load, Models: providerprobe.CachedModels(usage),
 			}, usage)
 			if reports, err := source(t.Context()); err != nil || len(reports) != 1 || reports[0].Backend != "example-agent" {
 				t.Fatalf("heartbeat after failed discovery = (%+v, %v), want the prior backend", reports, err)
@@ -247,23 +248,24 @@ func TestCodexPollHandlesFIFOConfigAndCancelsProductionBuilder(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(t.Context())
 		var log bytes.Buffer
-		var snapshot atomic.Pointer[providerConfigurationSnapshot]
+		var snapshot atomic.Pointer[providerprobe.ConfigurationSnapshot]
 		usage := &runner.ProviderUsage{}
 		roundDone := make(chan struct{})
 		done := make(chan struct{})
 		at := time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC)
 		go func() {
 			defer close(done)
-			runProviderUsagePoller(ctx, providerUsagePoller{
-				configuration: func() globalconfig.Config {
+			providerprobe.RunPoller(ctx, providerprobe.Poller{
+				Configuration: func() globalconfig.Config {
 					return globalconfig.Config{Projects: []globalconfig.Project{{ID: "example", Workflow: workflowPath}}}
 				},
-				usage:          usage,
-				publishConfigs: snapshot.Store,
-				now:            func() time.Time { return at },
-				logger:         slog.New(slog.NewTextHandler(&log, nil)),
-				jitter:         func(interval time.Duration) time.Duration { return interval },
-				newTimer: func(time.Duration) (<-chan time.Time, func()) {
+				Usage:          usage,
+				PublishConfigs: snapshot.Store,
+				BuildBackend:   buildAgentBackendContext,
+				Now:            func() time.Time { return at },
+				Logger:         slog.New(slog.NewTextHandler(&log, nil)),
+				Jitter:         func(interval time.Duration) time.Duration { return interval },
+				NewTimer: func(time.Duration) (<-chan time.Time, func()) {
 					select {
 					case roundDone <- struct{}{}:
 					case <-ctx.Done():
@@ -283,7 +285,7 @@ func TestCodexPollHandlesFIFOConfigAndCancelsProductionBuilder(t *testing.T) {
 		}
 		var piCfg workflowconfig.AgentBackend
 		if published := snapshot.Load(); published != nil {
-			for _, candidate := range published.backends {
+			for _, candidate := range published.Backends {
 				if candidate.ID == "pi-next" {
 					piCfg = candidate
 					break
@@ -331,12 +333,13 @@ func TestCodexPollHandlesFIFOConfigAndCancelsProductionBuilder(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			runProviderUsagePoller(ctx, providerUsagePoller{
-				configuration: func() globalconfig.Config {
+			providerprobe.RunPoller(ctx, providerprobe.Poller{
+				Configuration: func() globalconfig.Config {
 					return globalconfig.Config{Projects: []globalconfig.Project{{ID: "example", Workflow: workflowPath}}}
 				},
-				usage:  usage,
-				logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
+				Usage:        usage,
+				BuildBackend: buildAgentBackendContext,
+				Logger:       slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
 			})
 		}()
 		defer func() {
@@ -369,15 +372,15 @@ func TestCodexPollHandlesFIFOConfigAndCancelsProductionBuilder(t *testing.T) {
 			var piPolled atomic.Int32
 			go func() {
 				defer close(done)
-				runProviderUsagePoller(ctx, providerUsagePoller{
-					configuration: func() globalconfig.Config {
+				providerprobe.RunPoller(ctx, providerprobe.Poller{
+					Configuration: func() globalconfig.Config {
 						return globalconfig.Config{Projects: []globalconfig.Project{{ID: "example", Workflow: workflowPath}}}
 					},
-					usage:   usage,
-					timeout: defaultProviderUsagePollTimeout,
-					now:     func() time.Time { return at },
-					logger:  slog.New(slog.NewTextHandler(&log, nil)),
-					buildBackend: func(buildCtx context.Context, backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+					Usage:   usage,
+					Timeout: providerprobe.DefaultPollTimeout,
+					Now:     func() time.Time { return at },
+					Logger:  slog.New(slog.NewTextHandler(&log, nil)),
+					BuildBackend: func(buildCtx context.Context, backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
 						if backend.ID == "codex-stalled" {
 							<-buildCtx.Done()
 							return nil, buildCtx.Err()
@@ -385,8 +388,8 @@ func TestCodexPollHandlesFIFOConfigAndCancelsProductionBuilder(t *testing.T) {
 						piPolled.Add(1)
 						return fakePollerNoopBackend{}, nil
 					},
-					jitter: func(interval time.Duration) time.Duration { return interval },
-					newTimer: func(time.Duration) (<-chan time.Time, func()) {
+					Jitter: func(interval time.Duration) time.Duration { return interval },
+					NewTimer: func(time.Duration) (<-chan time.Time, func()) {
 						select {
 						case roundDone <- struct{}{}:
 						case <-ctx.Done():
@@ -401,7 +404,7 @@ func TestCodexPollHandlesFIFOConfigAndCancelsProductionBuilder(t *testing.T) {
 			}()
 
 			synctest.Wait()
-			time.Sleep(defaultProviderUsagePollTimeout)
+			time.Sleep(providerprobe.DefaultPollTimeout)
 			<-roundDone
 			if piPolled.Load() != 1 {
 				t.Fatalf("subsequent backend polls = %d, want 1", piPolled.Load())
@@ -464,7 +467,7 @@ func TestProviderCapacityFileFIFOStalledOverridePreservesHeartbeatAndShutdown(t 
 
 		ctx, cancel := context.WithCancel(t.Context())
 		var log bytes.Buffer
-		var snapshot atomic.Pointer[providerConfigurationSnapshot]
+		var snapshot atomic.Pointer[providerprobe.ConfigurationSnapshot]
 		cfg := globalconfig.Config{
 			Client:   globalconfig.HubClient{ProviderCapacityFile: fifo},
 			Projects: []globalconfig.Project{{ID: "example", Workflow: workflowPath}},
@@ -475,14 +478,15 @@ func TestProviderCapacityFileFIFOStalledOverridePreservesHeartbeatAndShutdown(t 
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			runProviderUsagePoller(ctx, providerUsagePoller{
-				configuration:  configuration,
-				usage:          usage,
-				publishConfigs: snapshot.Store,
-				now:            func() time.Time { return now },
-				logger:         slog.New(slog.NewTextHandler(&log, nil)),
-				jitter:         func(interval time.Duration) time.Duration { return interval },
-				newTimer: func(time.Duration) (<-chan time.Time, func()) {
+			providerprobe.RunPoller(ctx, providerprobe.Poller{
+				Configuration:  configuration,
+				Usage:          usage,
+				PublishConfigs: snapshot.Store,
+				BuildBackend:   buildAgentBackendContext,
+				Now:            func() time.Time { return now },
+				Logger:         slog.New(slog.NewTextHandler(&log, nil)),
+				Jitter:         func(interval time.Duration) time.Duration { return interval },
+				NewTimer: func(time.Duration) (<-chan time.Time, func()) {
 					select {
 					case roundDone <- struct{}{}:
 					case <-ctx.Done():
@@ -497,8 +501,8 @@ func TestProviderCapacityFileFIFOStalledOverridePreservesHeartbeatAndShutdown(t 
 		}()
 
 		<-roundDone
-		source := runnerProviderReportsWithProbes(ctx, configuration, "example-runner", func() time.Time { return now }, providerReportProbes{
-			configs: snapshot.Load, models: cachedProviderModels(usage),
+		source := providerprobe.ReportsWithProbes(ctx, configuration, "example-runner", func() time.Time { return now }, providerprobe.ReportProbes{
+			Configs: snapshot.Load, Models: providerprobe.CachedModels(usage),
 		}, usage)
 		reports, err := source(t.Context())
 		if err != nil {
@@ -530,7 +534,7 @@ func TestProviderCapacityFileFIFOStalledOverridePreservesHeartbeatAndShutdown(t 
 
 		ctx, cancel := context.WithCancel(t.Context())
 		var log bytes.Buffer
-		var snapshot atomic.Pointer[providerConfigurationSnapshot]
+		var snapshot atomic.Pointer[providerprobe.ConfigurationSnapshot]
 		cfg := globalconfig.Config{Client: globalconfig.HubClient{ProviderCapacityFile: overridePath}}
 		configuration := func() globalconfig.Config { return cfg }
 		usage := &runner.ProviderUsage{}
@@ -539,16 +543,16 @@ func TestProviderCapacityFileFIFOStalledOverridePreservesHeartbeatAndShutdown(t 
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			runProviderUsagePoller(ctx, providerUsagePoller{
-				configuration:  configuration,
-				usage:          usage,
-				publishConfigs: snapshot.Store,
-				logger:         slog.New(slog.NewTextHandler(&log, nil)),
-				buildBackend: func(context.Context, workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+			providerprobe.RunPoller(ctx, providerprobe.Poller{
+				Configuration:  configuration,
+				Usage:          usage,
+				PublishConfigs: snapshot.Store,
+				Logger:         slog.New(slog.NewTextHandler(&log, nil)),
+				BuildBackend: func(context.Context, workflowconfig.AgentBackend) (runner.AgentBackend, error) {
 					return fakePollerNoopBackend{}, nil
 				},
-				jitter: func(interval time.Duration) time.Duration { return interval },
-				newTimer: func(time.Duration) (<-chan time.Time, func()) {
+				Jitter: func(interval time.Duration) time.Duration { return interval },
+				NewTimer: func(time.Duration) (<-chan time.Time, func()) {
 					select {
 					case roundDone <- struct{}{}:
 					case <-ctx.Done():
@@ -563,8 +567,8 @@ func TestProviderCapacityFileFIFOStalledOverridePreservesHeartbeatAndShutdown(t 
 		}()
 
 		<-roundDone
-		source := runnerProviderReportsWithProbes(ctx, configuration, "example-runner", func() time.Time { return now }, providerReportProbes{
-			configs: snapshot.Load, models: cachedProviderModels(usage),
+		source := providerprobe.ReportsWithProbes(ctx, configuration, "example-runner", func() time.Time { return now }, providerprobe.ReportProbes{
+			Configs: snapshot.Load, Models: providerprobe.CachedModels(usage),
 		}, usage)
 		if reports, err := source(t.Context()); err != nil || len(reports) != 1 || reports[0].Backend != "codex" || reports[0].Availability != "available" {
 			t.Fatalf("initial heartbeat = (%+v, %v), want valid override report", reports, err)

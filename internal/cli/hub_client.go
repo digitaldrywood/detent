@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/cli/providerprobe"
 	"github.com/digitaldrywood/detent/internal/cli/remoterunner"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
@@ -47,7 +48,7 @@ type hubSchedulingOptions struct {
 	setupStore                store.ProjectRunnerSetupStore
 	logger                    *slog.Logger
 	runtimeConfig             func() globalconfig.Config
-	providerConfigs           func() *providerConfigurationSnapshot
+	providerConfigs           func() *providerprobe.ConfigurationSnapshot
 	intakeToken               githubconnector.TokenSource
 	problems                  func() []runnerauth.Problem
 	isolationReport           func(context.Context, globalconfig.Config) (isolation.Report, []runnerauth.Problem)
@@ -145,21 +146,21 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 	if reportNow == nil {
 		reportNow = time.Now
 	}
-	if runnerPublishesProviderReports(cfg) {
-		probes := providerReportProbes{
-			models:     runnerProviderModels,
-			configs:    setupOptions.providerConfigs,
-			onBackends: updateAntigravityHome,
-			workflow: func(loadCtx context.Context, selected globalconfig.Project) (workflowconfig.Workflow, error) {
+	if providerprobe.PublishesReports(cfg) {
+		probes := providerprobe.ReportProbes{
+			Models:     providerprobe.ModelsFunc(buildAgentBackendContext),
+			Configs:    setupOptions.providerConfigs,
+			OnBackends: updateAntigravityHome,
+			Workflow: func(loadCtx context.Context, selected globalconfig.Project) (workflowconfig.Workflow, error) {
 				return project.LoadWorkflowForScheduling(loadCtx, selected, scheduler)
 			},
 		}
 		if usage != nil {
-			probes.models = cachedProviderModels(usage)
+			probes.Models = providerprobe.CachedModels(usage)
 		} else if clientConfig.ProviderCapacityFile != "" || clientConfig.IdentityFile != "" {
-			probes.account = runnerProviderAccountInfo
+			probes.Account = providerprobe.AccountInfoFunc(buildAgentBackendContext)
 		}
-		providerReports = runnerProviderReportsWithProbes(ctx, projects.providerConfiguration, account, reportNow, probes, usage)
+		providerReports = providerprobe.ReportsWithProbes(ctx, projects.providerConfiguration, account, reportNow, probes, usage)
 	}
 	prepareProject := projects.prepare
 	setupResults := make(map[string]string, len(checkouts))

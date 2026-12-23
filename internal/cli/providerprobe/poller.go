@@ -1,4 +1,4 @@
-package cli
+package providerprobe
 
 import (
 	"context"
@@ -19,11 +19,11 @@ import (
 )
 
 const (
-	defaultProviderUsagePollInterval    = time.Hour
-	defaultProviderCatalogRetryInterval = 30 * time.Second
-	defaultProviderCapacityFileInterval = 15 * time.Second
-	defaultProviderUsagePollTimeout     = 15 * time.Second
-	providerAvailabilityMaxAge          = runner.ProviderAvailabilityMaxAge
+	DefaultPollInterval         = time.Hour
+	DefaultCatalogRetryInterval = 30 * time.Second
+	DefaultCapacityFileInterval = 15 * time.Second
+	DefaultPollTimeout          = 15 * time.Second
+	providerAvailabilityMaxAge  = runner.ProviderAvailabilityMaxAge
 )
 
 type providerPollWaitAction int
@@ -45,71 +45,68 @@ type providerCapacityFileObservation struct {
 	lastError string
 }
 
-type providerUsagePoller struct {
-	publishConfigs          func(*providerConfigurationSnapshot)
+type Poller struct {
+	PublishConfigs          func(*ConfigurationSnapshot)
 	workflows               map[string]providerWorkflowObservation
 	backends                []workflowconfig.AgentBackend
-	routes                  []runnerProviderRoute
+	routes                  []Route
 	capacityFile            providerCapacityFileObservation
-	configuration           func() globalconfig.Config
-	usage                   *runner.ProviderUsage
-	loadWorkflow            func(context.Context, globalconfig.Project) (workflowconfig.Workflow, error)
-	buildBackend            func(context.Context, workflowconfig.AgentBackend) (runner.AgentBackend, error)
-	interval                time.Duration
-	catalogRetryInterval    time.Duration
+	Configuration           func() globalconfig.Config
+	Usage                   *runner.ProviderUsage
+	LoadWorkflow            func(context.Context, globalconfig.Project) (workflowconfig.Workflow, error)
+	BuildBackend            func(context.Context, workflowconfig.AgentBackend) (runner.AgentBackend, error)
+	Interval                time.Duration
+	CatalogRetryInterval    time.Duration
 	catalogRetryAttempts    int
 	workflowDiscoveryFailed bool
-	capacityFileInterval    time.Duration
-	timeout                 time.Duration
-	now                     func() time.Time
-	jitter                  func(time.Duration) time.Duration
-	newTimer                func(time.Duration) (<-chan time.Time, func())
-	logger                  *slog.Logger
+	CapacityFileInterval    time.Duration
+	Timeout                 time.Duration
+	Now                     func() time.Time
+	Jitter                  func(time.Duration) time.Duration
+	NewTimer                func(time.Duration) (<-chan time.Time, func())
+	Logger                  *slog.Logger
 }
 
-func runProviderUsagePoller(ctx context.Context, p providerUsagePoller) {
-	if p.usage == nil || p.configuration == nil {
+func RunPoller(ctx context.Context, p Poller) {
+	if p.Usage == nil || p.Configuration == nil {
 		return
 	}
-	if p.interval <= 0 {
-		p.interval = defaultProviderUsagePollInterval
+	if p.Interval <= 0 {
+		p.Interval = DefaultPollInterval
 	}
-	if p.catalogRetryInterval <= 0 {
-		p.catalogRetryInterval = defaultProviderCatalogRetryInterval
+	if p.CatalogRetryInterval <= 0 {
+		p.CatalogRetryInterval = DefaultCatalogRetryInterval
 	}
-	if p.capacityFileInterval <= 0 {
-		p.capacityFileInterval = defaultProviderCapacityFileInterval
+	if p.CapacityFileInterval <= 0 {
+		p.CapacityFileInterval = DefaultCapacityFileInterval
 	}
-	if p.timeout <= 0 {
-		p.timeout = defaultProviderUsagePollTimeout
+	if p.Timeout <= 0 {
+		p.Timeout = DefaultPollTimeout
 	}
-	if p.now == nil {
-		p.now = time.Now
+	if p.Now == nil {
+		p.Now = time.Now
 	}
-	if p.jitter == nil {
-		p.jitter = jitterProviderPollInterval
+	if p.Jitter == nil {
+		p.Jitter = jitterProviderPollInterval
 	}
-	if p.newTimer == nil {
-		p.newTimer = func(delay time.Duration) (<-chan time.Time, func()) {
+	if p.NewTimer == nil {
+		p.NewTimer = func(delay time.Duration) (<-chan time.Time, func()) {
 			timer := time.NewTimer(delay)
 			return timer.C, func() { timer.Stop() }
 		}
 	}
-	if p.buildBackend == nil {
-		p.buildBackend = buildAgentBackendContext
-	}
-	if p.logger == nil {
-		p.logger = slog.Default()
+	if p.Logger == nil {
+		p.Logger = slog.Default()
 	}
 	if ctx.Err() != nil {
 		return
 	}
-	p.pollOnce(ctx)
+	p.PollOnce(ctx)
 	nextPollAt := p.nextPollTime()
 	nextCatalogRetryAt := p.scheduleCatalogRetry()
 	for {
 		delay, action := p.nextWait(nextPollAt, nextCatalogRetryAt)
-		tick, stopTimer := p.newTimer(delay)
+		tick, stopTimer := p.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			stopTimer()
@@ -117,53 +114,53 @@ func runProviderUsagePoller(ctx context.Context, p providerUsagePoller) {
 		case <-tick:
 			stopTimer()
 		}
-		if action == pollWaitCapacityFile && p.now().Before(nextPollAt) {
+		if action == pollWaitCapacityFile && p.Now().Before(nextPollAt) {
 			p.refreshCapacityFile(ctx)
 			continue
 		}
-		if action == pollWaitCatalogRetry && p.now().Before(nextPollAt) {
+		if action == pollWaitCatalogRetry && p.Now().Before(nextPollAt) {
 			p.pollPendingCatalogs(ctx)
 			nextCatalogRetryAt = p.scheduleCatalogRetry()
 			continue
 		}
-		p.pollOnce(ctx)
+		p.PollOnce(ctx)
 		nextPollAt = p.nextPollTime()
 		nextCatalogRetryAt = p.scheduleCatalogRetry()
 	}
 }
 
-func (p providerUsagePoller) nextPollTime() time.Time {
-	delay := p.jitter(p.interval)
+func (p Poller) nextPollTime() time.Time {
+	delay := p.Jitter(p.Interval)
 	if delay <= 0 {
-		delay = p.interval
+		delay = p.Interval
 	}
-	return p.now().Add(delay)
+	return p.Now().Add(delay)
 }
 
-func (p *providerUsagePoller) scheduleCatalogRetry() time.Time {
+func (p *Poller) scheduleCatalogRetry() time.Time {
 	if !p.hasPendingCatalogRetry() {
 		p.catalogRetryAttempts = 0
 		return time.Time{}
 	}
 	p.catalogRetryAttempts++
-	delay := p.catalogRetryInterval
-	for i := 1; i < p.catalogRetryAttempts && delay < p.interval; i++ {
-		if delay > p.interval/2 {
-			delay = p.interval
+	delay := p.CatalogRetryInterval
+	for i := 1; i < p.catalogRetryAttempts && delay < p.Interval; i++ {
+		if delay > p.Interval/2 {
+			delay = p.Interval
 			break
 		}
 		delay *= 2
 	}
-	if delay > p.interval {
-		delay = p.interval
+	if delay > p.Interval {
+		delay = p.Interval
 	}
-	if jittered := p.jitter(delay); jittered > 0 {
+	if jittered := p.Jitter(delay); jittered > 0 {
 		delay = jittered
 	}
-	return p.now().Add(delay)
+	return p.Now().Add(delay)
 }
 
-func (p providerUsagePoller) hasPendingCatalogRetry() bool {
+func (p Poller) hasPendingCatalogRetry() bool {
 	if p.workflowDiscoveryFailed {
 		return true
 	}
@@ -175,20 +172,20 @@ func (p providerUsagePoller) hasPendingCatalogRetry() bool {
 	return false
 }
 
-func (p providerUsagePoller) backendNeedsCatalogRetry(backendCfg workflowconfig.AgentBackend) bool {
+func (p Poller) backendNeedsCatalogRetry(backendCfg workflowconfig.AgentBackend) bool {
 	if !backendSupportsModelCatalog(backendCfg) {
 		return false
 	}
-	_, ok, err := p.usage.ModelCatalogStatus(backendCfg.ID, workflowconfig.ProviderIdentity(backendCfg))
+	_, ok, err := p.Usage.ModelCatalogStatus(backendCfg.ID, workflowconfig.ProviderIdentity(backendCfg))
 	if ok || err == nil {
 		return false
 	}
 	return !errors.Is(err, runner.ErrSubscriptionAuthRequired)
 }
 
-func (p *providerUsagePoller) pollPendingCatalogs(ctx context.Context) {
+func (p *Poller) pollPendingCatalogs(ctx context.Context) {
 	if p.workflowDiscoveryFailed {
-		p.pollOnce(ctx)
+		p.PollOnce(ctx)
 		return
 	}
 	for _, backendCfg := range p.backends {
@@ -202,8 +199,8 @@ func (p *providerUsagePoller) pollPendingCatalogs(ctx context.Context) {
 	}
 }
 
-func (p providerUsagePoller) nextWait(nextPollAt, nextCatalogRetryAt time.Time) (time.Duration, providerPollWaitAction) {
-	now := p.now()
+func (p Poller) nextWait(nextPollAt, nextCatalogRetryAt time.Time) (time.Duration, providerPollWaitAction) {
+	now := p.Now()
 	remaining := nextPollAt.Sub(now)
 	if remaining <= 0 {
 		return 0, pollWaitFull
@@ -220,13 +217,13 @@ func (p providerUsagePoller) nextWait(nextPollAt, nextCatalogRetryAt time.Time) 
 			action = pollWaitCatalogRetry
 		}
 	}
-	if p.configuration().Client.ProviderCapacityFile != "" && p.capacityFileInterval < delay {
-		return p.capacityFileInterval, pollWaitCapacityFile
+	if p.Configuration().Client.ProviderCapacityFile != "" && p.CapacityFileInterval < delay {
+		return p.CapacityFileInterval, pollWaitCapacityFile
 	}
 	return delay, action
 }
 
-func (p *providerUsagePoller) loadCapacityFile(path string) []providercapacity.Report {
+func (p *Poller) loadCapacityFile(path string) []providercapacity.Report {
 	if path == "" {
 		p.capacityFile = providerCapacityFileObservation{}
 		return nil
@@ -243,12 +240,12 @@ func (p *providerUsagePoller) loadCapacityFile(path string) []providercapacity.R
 		errClass := safeProviderPollError(err)
 		if p.capacityFile.path != path {
 			p.capacityFile = providerCapacityFileObservation{path: path, lastError: errClass}
-			p.logger.Warn("provider capacity file load failed", "error", errClass)
+			p.Logger.Warn("provider capacity file load failed", "error", errClass)
 			return nil
 		}
 		if p.capacityFile.lastError != errClass {
 			p.capacityFile.lastError = errClass
-			p.logger.Warn("provider capacity file load failed", "error", errClass)
+			p.Logger.Warn("provider capacity file load failed", "error", errClass)
 		}
 		if len(p.capacityFile.reports) > 0 {
 			return p.capacityFile.reports
@@ -257,25 +254,25 @@ func (p *providerUsagePoller) loadCapacityFile(path string) []providercapacity.R
 	}
 }
 
-func (p *providerUsagePoller) refreshCapacityFile(ctx context.Context) {
+func (p *Poller) refreshCapacityFile(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	cfg := p.configuration()
-	snapshot := &providerConfigurationSnapshot{
-		backends:         p.backends,
-		routes:           p.routes,
-		capacityFilePath: cfg.Client.ProviderCapacityFile,
-		capacityReports:  p.loadCapacityFile(cfg.Client.ProviderCapacityFile),
+	cfg := p.Configuration()
+	snapshot := &ConfigurationSnapshot{
+		Backends:         p.backends,
+		Routes:           p.routes,
+		CapacityFilePath: cfg.Client.ProviderCapacityFile,
+		CapacityReports:  p.loadCapacityFile(cfg.Client.ProviderCapacityFile),
 	}
-	if p.publishConfigs != nil {
-		p.publishConfigs(snapshot)
+	if p.PublishConfigs != nil {
+		p.PublishConfigs(snapshot)
 	}
 }
 
-func (p *providerUsagePoller) pollOnce(ctx context.Context) {
-	cfg := p.configuration()
-	loader := p.loadWorkflow
+func (p *Poller) PollOnce(ctx context.Context) {
+	cfg := p.Configuration()
+	loader := p.LoadWorkflow
 	if loader == nil {
 		loader = project.LoadWorkflowContext
 	}
@@ -285,7 +282,7 @@ func (p *providerUsagePoller) pollOnce(ctx context.Context) {
 		if ctx.Err() != nil {
 			return workflowconfig.Config{}, false
 		}
-		loadCtx, cancel := context.WithTimeout(ctx, p.timeout)
+		loadCtx, cancel := context.WithTimeout(ctx, p.Timeout)
 		defer cancel()
 		workflow, err := loader(loadCtx, selected)
 		if err == nil {
@@ -296,7 +293,7 @@ func (p *providerUsagePoller) pollOnce(ctx context.Context) {
 			return workflow.Config, true
 		}
 		if !errors.Is(err, context.Canceled) {
-			p.logger.Warn("provider workflow discovery failed", "project", selected.ID, "error", safeProviderPollError(err))
+			p.Logger.Warn("provider workflow discovery failed", "project", selected.ID, "error", safeProviderPollError(err))
 		}
 		if cached, ok := p.workflows[selected.ID]; ok && !errors.Is(err, workflowconfig.ErrNoProjectDefinition) && reflect.DeepEqual(cached.project, selected) {
 			workflows[selected.ID] = cached
@@ -314,14 +311,14 @@ func (p *providerUsagePoller) pollOnce(ctx context.Context) {
 	p.workflowDiscoveryFailed = workflowDiscoveryFailed
 	p.backends = backends
 	p.routes = routes
-	snapshot := &providerConfigurationSnapshot{
-		backends:         backends,
-		routes:           routes,
-		capacityFilePath: cfg.Client.ProviderCapacityFile,
-		capacityReports:  p.loadCapacityFile(cfg.Client.ProviderCapacityFile),
+	snapshot := &ConfigurationSnapshot{
+		Backends:         backends,
+		Routes:           routes,
+		CapacityFilePath: cfg.Client.ProviderCapacityFile,
+		CapacityReports:  p.loadCapacityFile(cfg.Client.ProviderCapacityFile),
 	}
-	if p.publishConfigs != nil {
-		p.publishConfigs(snapshot)
+	if p.PublishConfigs != nil {
+		p.PublishConfigs(snapshot)
 	}
 	for _, backendCfg := range backends {
 		if ctx.Err() != nil {
@@ -331,28 +328,31 @@ func (p *providerUsagePoller) pollOnce(ctx context.Context) {
 	}
 }
 
-func (p providerUsagePoller) pollBackend(ctx context.Context, backendCfg workflowconfig.AgentBackend) {
-	pollCtx, cancel := context.WithTimeout(ctx, p.timeout)
+func (p Poller) pollBackend(ctx context.Context, backendCfg workflowconfig.AgentBackend) {
+	pollCtx, cancel := context.WithTimeout(ctx, p.Timeout)
 	defer cancel()
 	if pollCtx.Err() != nil {
 		return
 	}
-	backend, err := p.buildBackend(pollCtx, backendCfg)
+	if p.BuildBackend == nil {
+		return
+	}
+	backend, err := p.BuildBackend(pollCtx, backendCfg)
 	if err != nil {
 		if ctx.Err() != nil {
 			return
 		}
 		if backendSupportsModelCatalog(backendCfg) {
-			p.usage.ObserveModelCatalogError(backendCfg.ID, workflowconfig.ProviderIdentity(backendCfg), err, p.now().UTC())
+			p.Usage.ObserveModelCatalogError(backendCfg.ID, workflowconfig.ProviderIdentity(backendCfg), err, p.Now().UTC())
 		}
-		p.logger.Warn("provider status poll skipped", "backend", backendCfg.ID, "error", safeProviderPollError(err))
+		p.Logger.Warn("provider status poll skipped", "backend", backendCfg.ID, "error", safeProviderPollError(err))
 		return
 	}
-	if err := p.usage.PollProvider(pollCtx, backendCfg, backend, p.now().UTC()); err != nil {
+	if err := p.Usage.PollProvider(pollCtx, backendCfg, backend, p.Now().UTC()); err != nil {
 		if ctx.Err() != nil {
 			return
 		}
-		p.logger.Warn("provider status poll failed", "backend", backendCfg.ID, "error", safeProviderPollError(err))
+		p.Logger.Warn("provider status poll failed", "backend", backendCfg.ID, "error", safeProviderPollError(err))
 	}
 }
 

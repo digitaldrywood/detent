@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/cli/providerprobe"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/hubclient"
@@ -194,17 +195,17 @@ func TestNewHubSchedulingTokenAuthHeartbeatReportsProviderUsage(t *testing.T) {
 		},
 		Projects: []globalconfig.Project{{ID: "example", Workdir: root, Workflow: workflow}},
 	}
-	if !runnerPublishesProviderReports(cfg) {
-		t.Fatal("runnerPublishesProviderReports(token-auth cfg) = false, want true")
+	if !providerprobe.PublishesReports(cfg) {
+		t.Fatal("providerprobe.PublishesReports(token-auth cfg) = false, want true")
 	}
-	var providerConfigs atomic.Pointer[providerConfigurationSnapshot]
-	poller := providerUsagePoller{
-		configuration:  func() globalconfig.Config { return cfg },
-		usage:          usage,
-		publishConfigs: providerConfigs.Store,
-		now:            func() time.Time { return now },
-		timeout:        defaultProviderUsagePollTimeout,
-		buildBackend: func(_ context.Context, backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+	var providerConfigs atomic.Pointer[providerprobe.ConfigurationSnapshot]
+	poller := providerprobe.Poller{
+		Configuration:  func() globalconfig.Config { return cfg },
+		Usage:          usage,
+		PublishConfigs: providerConfigs.Store,
+		Now:            func() time.Time { return now },
+		Timeout:        providerprobe.DefaultPollTimeout,
+		BuildBackend: func(_ context.Context, backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
 			return fakePollerCapacityBackend{
 				account: backend.ID,
 				read: func(context.Context) (runner.CapacityObservation, error) {
@@ -229,7 +230,7 @@ func TestNewHubSchedulingTokenAuthHeartbeatReportsProviderUsage(t *testing.T) {
 			}, nil
 		},
 	}
-	poller.pollOnce(t.Context())
+	poller.PollOnce(t.Context())
 	if refreshes != 1 {
 		t.Fatalf("poller refreshes = %d, want 1", refreshes)
 	}

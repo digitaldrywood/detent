@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
+	"github.com/digitaldrywood/detent/internal/cli/providerprobe"
 	"github.com/digitaldrywood/detent/internal/codex"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
@@ -44,7 +45,7 @@ func TestRunnerProviderCatalogStartupRecovery(t *testing.T) {
 	cfg := globalconfig.Config{Projects: []globalconfig.Project{{ID: "native", Workflow: path, Workdir: filepath.Dir(path), Weight: 1}}}
 	var healthy atomic.Bool
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	source := runnerProviderReports(ctx, func() globalconfig.Config { return cfg }, "example-runner", time.Now, func(ctx context.Context, backend workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
+	source := providerprobe.Reports(ctx, func() globalconfig.Config { return cfg }, "example-runner", time.Now, func(ctx context.Context, backend workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
 		if backend.CodexOptions().ReadTimeoutMS != 60000 {
 			t.Errorf("effective read timeout = %d", backend.CodexOptions().ReadTimeoutMS)
 		}

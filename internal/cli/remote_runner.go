@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/cli/codexprofile"
+	"github.com/digitaldrywood/detent/internal/cli/providerprobe"
 	"github.com/digitaldrywood/detent/internal/cli/remoterunner"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
@@ -104,7 +105,7 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 			return workspacesession.Capabilities{}
 		}
 	}
-	var providerConfigs atomic.Pointer[providerConfigurationSnapshot]
+	var providerConfigs atomic.Pointer[providerprobe.ConfigurationSnapshot]
 	loadPollerProviderWorkflow := func(loadCtx context.Context, selected globalconfig.Project) (workflowconfig.Workflow, error) {
 		return project.LoadWorkflowForScheduling(loadCtx, selected, scheduling)
 	}
@@ -333,13 +334,17 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		if heartbeat, ok := scheduling.(remoterunner.Heartbeater); ok {
 			workers.Go(func() { remoterunner.RunHeartbeats(runCtx, heartbeat, cfg.remoteHeartbeatTicker, logger) })
 		}
-		if runnerPublishesProviderReports(cfg.Global) {
+		if providerprobe.PublishesReports(cfg.Global) {
+			buildBackend := cfg.providerPollBackend
+			if buildBackend == nil {
+				buildBackend = buildAgentBackendContext
+			}
 			workers.Go(func() {
-				runProviderUsagePoller(runCtx, providerUsagePoller{
-					configuration: selected.Current,
-					usage:         usage,
-					loadWorkflow:  loadPollerProviderWorkflow,
-					publishConfigs: func(snapshot *providerConfigurationSnapshot) {
+				providerprobe.RunPoller(runCtx, providerprobe.Poller{
+					Configuration: selected.Current,
+					Usage:         usage,
+					LoadWorkflow:  loadPollerProviderWorkflow,
+					PublishConfigs: func(snapshot *providerprobe.ConfigurationSnapshot) {
 						if providerConfigs.Swap(snapshot) == nil {
 							for _, runtimeProject := range manager.Registry().List() {
 								if orch := runtimeProject.Orchestrator(); orch != nil {
@@ -350,8 +355,8 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 							}
 						}
 					},
-					buildBackend: cfg.providerPollBackend,
-					logger:       logger,
+					BuildBackend: buildBackend,
+					Logger:       logger,
 				})
 			})
 		}

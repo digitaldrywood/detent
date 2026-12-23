@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/cli/providerprobe"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -283,7 +284,7 @@ func TestRunnerProviderTimeoutsRecoverWithBackoff(t *testing.T) {
 	path := writeWorkflowFile(t)
 	cfg := globalconfig.Config{Projects: []globalconfig.Project{{ID: "native", Workflow: path, Workdir: filepath.Dir(path), Weight: 1}}}
 	var calls atomic.Int32
-	source := runnerProviderReports(ctx, func() globalconfig.Config { return cfg }, "example-runner", time.Now, func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
+	source := providerprobe.Reports(ctx, func() globalconfig.Config { return cfg }, "example-runner", time.Now, func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
 		if calls.Add(1) <= 3 {
 			return nil, context.DeadlineExceeded
 		}
