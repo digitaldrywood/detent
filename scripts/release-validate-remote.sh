@@ -139,6 +139,54 @@ echo "Logs: $log_dir"
 
 gh api -X POST "repos/$repository/statuses/$sha" -f context="$context" -f state=pending -f description="Remote Linux validation running" >/dev/null
 
+# Acquire an exclusive host-wide validation lock over a persistent SSH session so
+# concurrent runs never oversubscribe CPU or exhaust the 16 GiB /mnt/ci-tmp tmpfs.
+# Because flock is bound to the remote SSH process lifetime, abrupt disconnects
+# release the lock automatically.
+lock_fifo="$(mktemp -u "${log_dir}/lock.fifo.XXXXXX")"
+mkfifo "$lock_fifo"
+exec 3<>"$lock_fifo"
+rm -f "$lock_fifo"
+lock_ready="${log_dir}/lock.ready"
+ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=3 "$host" bash -s -- "$branch" "$sha" <<'LOCK' <&3 > "$lock_ready" 2>&1 &
+  set -euo pipefail
+  mkdir -p -m 700 "$HOME/.cache/detent-validate"
+  exec 9>"$HOME/.cache/detent-validate/validate-run.lock"
+  if ! flock -n 9; then
+    echo "LOCK_WAITING"
+    flock 9
+  fi
+  printf '%s %s %s\n' "$$" "$1" "$2" >&9
+  if [ -d /mnt/ci-tmp/detent-validate/run ]; then
+    rm -rf /mnt/ci-tmp/detent-validate/run/* 2>/dev/null || true
+  fi
+  echo "LOCK_ACQUIRED"
+  cat >/dev/null || true
+LOCK
+lock_ssh_pid=$!
+release_remote_lock() {
+  exec 3>&- 2>/dev/null || true
+  if [ -n "${lock_ssh_pid:-}" ] && kill -0 "$lock_ssh_pid" 2>/dev/null; then
+    kill "$lock_ssh_pid" 2>/dev/null || true
+    wait "$lock_ssh_pid" 2>/dev/null || true
+  fi
+}
+trap release_remote_lock EXIT
+
+waited_msg=0
+while ! grep -Fxq "LOCK_ACQUIRED" "$lock_ready" 2>/dev/null; do
+  if ! kill -0 "$lock_ssh_pid" 2>/dev/null; then
+    echo "Failed to acquire remote validation lock on $host:" >&2
+    cat "$lock_ready" >&2
+    exit 1
+  fi
+  if [ "$waited_msg" -eq 0 ] && grep -Fxq "LOCK_WAITING" "$lock_ready" 2>/dev/null; then
+    echo "Waiting for active validation run on $host to finish..."
+    waited_msg=1
+  fi
+  sleep 1
+done
+
 # Fetch once on the remote host before running lanes so git refs never race.
 ssh "$host" bash -s -- "$branch" "$remote_repo" <<'FETCH'
   set -euo pipefail
