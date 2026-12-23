@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -22,62 +21,6 @@ func restIssueCommentsListPath(ref issueRef) string {
 	return restIssueCommentsPath(ref) + "?per_page=100"
 }
 
-func restPullRequestsCreatePath(repo pullRequestRepo) string {
-	return "/repos/" + url.PathEscape(repo.Owner) + "/" + url.PathEscape(repo.Name) + "/pulls"
-}
-
-func restPullRequestsByHeadPath(repo pullRequestRepo, branch string) string {
-	values := url.Values{}
-	values.Set("state", "all")
-	values.Set("head", repo.Owner+":"+strings.TrimSpace(branch))
-	values.Set("sort", "updated")
-	values.Set("direction", "desc")
-	values.Set("per_page", strconv.Itoa(pullRequestsPageSize))
-	return "/repos/" + url.PathEscape(repo.Owner) + "/" + url.PathEscape(repo.Name) + "/pulls?" + values.Encode()
-}
-
-func restPullRequestPath(repo pullRequestRepo, number int) string {
-	return "/repos/" + url.PathEscape(repo.Owner) + "/" + url.PathEscape(repo.Name) + "/pulls/" + strconv.Itoa(number)
-}
-
-func restPullRequestMergePath(repo pullRequestRepo, number int) string {
-	return restPullRequestPath(repo, number) + "/merge"
-}
-
-func restPullRequestReviewsPath(repo pullRequestRepo, number int) string {
-	return "/repos/" + url.PathEscape(repo.Owner) + "/" + url.PathEscape(repo.Name) + "/pulls/" + strconv.Itoa(number) + "/reviews?per_page=100"
-}
-
-func restPullRequestFilesPath(repo pullRequestRepo, number int) string {
-	values := url.Values{}
-	values.Set("per_page", "100")
-	return restPullRequestPath(repo, number) + "/files?" + values.Encode()
-}
-
-func restCommitCheckRunsPath(repo pullRequestRepo, sha string) string {
-	values := url.Values{}
-	values.Set("per_page", "100")
-	return "/repos/" + url.PathEscape(repo.Owner) + "/" + url.PathEscape(repo.Name) + "/commits/" + url.PathEscape(sha) + "/check-runs?" + values.Encode()
-}
-
-func restWorkflowRunPath(repo pullRequestRepo, runID int64) string {
-	return "/repos/" + url.PathEscape(repo.Owner) + "/" + url.PathEscape(repo.Name) + "/actions/runs/" + strconv.FormatInt(runID, 10)
-}
-
-func restWorkflowRunRerunFailedJobsPath(repo pullRequestRepo, runID int64) string {
-	return restWorkflowRunPath(repo, runID) + "/rerun-failed-jobs"
-}
-
-func restCreateCommitStatusPath(repo pullRequestRepo, sha string) string {
-	return "/repos/" + url.PathEscape(repo.Owner) + "/" + url.PathEscape(repo.Name) + "/statuses/" + url.PathEscape(sha)
-}
-
-func restCommitStatusesPath(repo pullRequestRepo, sha string) string {
-	values := url.Values{}
-	values.Set("per_page", "100")
-	return "/repos/" + url.PathEscape(repo.Owner) + "/" + url.PathEscape(repo.Name) + "/commits/" + url.PathEscape(sha) + "/statuses?" + values.Encode()
-}
-
 func fetchRESTList[T any](ctx context.Context, client *Client, path string) ([]T, error) {
 	values := []T{}
 	for path != "" {
@@ -93,56 +36,6 @@ func fetchRESTList[T any](ctx context.Context, client *Client, path string) ([]T
 		}
 	}
 	return values, nil
-}
-
-func fetchRESTCheckRuns(ctx context.Context, client *Client, path string) ([]restCheckRun, error) {
-	checkRuns := []restCheckRun{}
-	for path != "" {
-		var page restCheckRuns
-		headers, err := client.rest(ctx, http.MethodGet, path, nil, &page)
-		if err != nil {
-			return nil, err
-		}
-		checkRuns = append(checkRuns, page.CheckRuns...)
-		path, err = client.nextRESTPage(headers)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return checkRuns, nil
-}
-
-func fetchRESTWorkflowRunsForCheckRuns(ctx context.Context, client *Client, repo pullRequestRepo, checkRuns []restCheckRun) ([]restWorkflowRun, error) {
-	runIDs := checkRunWorkflowRunIDs(checkRuns)
-	runs := make([]restWorkflowRun, 0, len(runIDs))
-	for _, runID := range runIDs {
-		var run restWorkflowRun
-		_, err := client.rest(ctx, http.MethodGet, restWorkflowRunPath(repo, runID), nil, &run)
-		if err != nil {
-			return nil, err
-		}
-		runs = append(runs, run)
-	}
-	return runs, nil
-}
-
-func checkRunWorkflowRunIDs(checkRuns []restCheckRun) []int64 {
-	seen := map[int64]struct{}{}
-	for _, checkRun := range checkRuns {
-		runID := checkRunWorkflowRunID(checkRun)
-		if runID <= 0 {
-			continue
-		}
-		seen[runID] = struct{}{}
-	}
-	runIDs := make([]int64, 0, len(seen))
-	for runID := range seen {
-		runIDs = append(runIDs, runID)
-	}
-	sort.Slice(runIDs, func(i, j int) bool {
-		return runIDs[i] < runIDs[j]
-	})
-	return runIDs
 }
 
 func checkRunWorkflowRunID(checkRun restCheckRun) int64 {

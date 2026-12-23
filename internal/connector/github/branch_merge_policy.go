@@ -7,12 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 	"sync"
-	"time"
-
-	"github.com/digitaldrywood/detent/internal/connector"
 )
 
 type BranchMergePolicy struct {
@@ -22,11 +18,6 @@ type BranchMergePolicy struct {
 	MergeQueue             bool
 	Strict                 bool
 	AdmissionLimit         int
-}
-
-type branchMergePolicySnapshot struct {
-	Policy    BranchMergePolicy
-	CheckedAt time.Time
 }
 
 func (c *Connector) RepositoryBranchMergePolicy(ctx context.Context, repository, branch string) (BranchMergePolicy, error) {
@@ -106,43 +97,24 @@ func (c *Connector) RepositoryStrictMergePolicy(ctx context.Context, repository 
 	return c.RepositoryBranchMergePolicy(ctx, repository, "")
 }
 
-func (c *Connector) RefreshMergeQueuePolicy(ctx context.Context) error {
-	repository := pullRequestRepoName(c.repository)
-	if strings.Trim(repository, "/ ") == "" {
+func normalizeRequiredStatusChecks(checks []string) []string {
+	if checks == nil {
 		return nil
 	}
-	policy, err := c.RepositoryBranchMergePolicy(ctx, repository, "")
-	if err != nil {
-		return err
+	seen := make(map[string]struct{}, len(checks))
+	normalized := make([]string, 0, len(checks))
+	for _, raw := range checks {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		normalized = append(normalized, name)
 	}
-	c.cacheBranchMergePolicy(repository, policy)
-	return nil
-}
-
-func (c *Connector) branchMergePolicy(ctx context.Context, repository, branch string) (BranchMergePolicy, error) {
-	key := strings.ToLower(repository) + "@" + branch
-	c.mu.RLock()
-	cached, ok := c.branchMergePolicies[key]
-	c.mu.RUnlock()
-	if ok && c.now().Sub(cached.CheckedAt) < 5*time.Minute {
-		return cached.Policy, nil
-	}
-	policy, err := c.RepositoryBranchMergePolicy(ctx, repository, branch)
-	if err != nil {
-		return BranchMergePolicy{}, err
-	}
-	c.cacheBranchMergePolicy(repository, policy)
-	return policy, nil
-}
-
-func (c *Connector) cacheBranchMergePolicy(repository string, policy BranchMergePolicy) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.branchMergePolicies == nil {
-		c.branchMergePolicies = make(map[string]branchMergePolicySnapshot)
-	}
-	key := strings.ToLower(repository) + "@" + policy.Branch
-	c.branchMergePolicies[key] = branchMergePolicySnapshot{Policy: policy, CheckedAt: c.now()}
+	return normalized
 }
 
 // The plan response is endpoint-specific: other 403s retain their normal
@@ -183,67 +155,4 @@ func (c *Client) recordBranchRulesAvailability(ctx context.Context, repository s
 	if _, loaded := unavailableBranchRules.LoadOrStore(key, http.StatusForbidden); !loaded {
 		c.logger.InfoContext(ctx, "github branch rules not available on this plan", "repository", repository, "status", http.StatusForbidden)
 	}
-}
-
-// attachRequiredBranchChecks shares the merge-queue policy cache. It enriches
-// current-head observations rather than creating missing evidence on read errors.
-func (c *Connector) attachRequiredBranchChecks(ctx context.Context, issue *connector.Issue) error {
-	pr := issue.PullRequest
-	branchPolicyOnly := c.requiredChecks != nil && len(c.requiredChecks) == 0
-	if (!branchPolicyOnly && normalizeStateName(issue.State) != normalizeStateName("Merging")) || pr == nil || pr.BaseRef == "" || pr.HeadSHA == "" || pr.HydrationUnavailableReason != "" || !strings.EqualFold(pr.State, "open") {
-		return nil
-	}
-	repo, _, ok := hydratedPullRequestRef(*issue)
-	if !ok {
-		return nil
-	}
-	policy, err := c.branchMergePolicy(ctx, pullRequestRepoName(repo), pr.BaseRef)
-	if err != nil {
-		return fmt.Errorf("read required status policy: %w", err)
-	}
-	checks := make(map[string]connector.PullRequestCheck)
-	for _, check := range pr.Checks {
-		checks[check.Name] = check
-	}
-	enriched := *pr
-	enriched.BaseBranchStrict = policy.Strict
-	enriched.RequiredCheckFailures = append([]connector.PullRequestCheck(nil), pr.RequiredCheckFailures...)
-	ciStatus := pr.CIStatus
-	if branchPolicyOnly {
-		enriched.RequiredCheckFailures = nil
-		enriched.RunningChecks = slices.DeleteFunc(slices.Clone(pr.RunningChecks), func(name string) bool {
-			return !slices.Contains(policy.RequiredStatusChecks, name)
-		})
-		enriched.UnstartedChecks = slices.DeleteFunc(slices.Clone(pr.UnstartedChecks), func(check connector.PullRequestCheck) bool {
-			return !slices.Contains(policy.RequiredStatusChecks, check.Name)
-		})
-		if ciStatus != "fail" && ciStatus != "failure" && ciStatus != "red" && ciStatus != "error" {
-			ciStatus = "success"
-		}
-	}
-	seen := make(map[string]bool)
-	for _, check := range enriched.RequiredCheckFailures {
-		seen[check.Name] = true
-	}
-	for _, name := range policy.RequiredStatusChecks {
-		if seen[name] {
-			continue
-		}
-		if check, present := checks[name]; present {
-			if !branchPolicyOnly {
-				continue
-			}
-			if (check.Status == "completed" || check.Status == "success") &&
-				(check.Conclusion == "success" || ignoredCheckRunConclusion(check.Conclusion)) {
-				continue
-			}
-			enriched.RequiredCheckFailures = append(enriched.RequiredCheckFailures, check)
-		} else {
-			enriched.RequiredCheckFailures = append(enriched.RequiredCheckFailures, connector.PullRequestCheck{Name: name, Status: "missing", Conclusion: "missing"})
-		}
-		seen[name] = true
-	}
-	enriched.CIStatus = combinedCIState(requiredStatusCheckState(enriched.RequiredCheckFailures, c.localStatus), ciStatus)
-	issue.PullRequest = &enriched
-	return nil
 }

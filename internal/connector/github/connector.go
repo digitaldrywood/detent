@@ -18,8 +18,6 @@ query DetentGitHubRateLimitProbe {
   rateLimit { limit used remaining cost resetAt }
 }`
 
-const githubCacheTTL = 2 * time.Minute
-
 const (
 	graphQLQueryAuthenticate     = "authenticate"
 	graphQLQueryCandidateIssues  = "candidate_issues"
@@ -79,21 +77,13 @@ type Config struct {
 }
 
 type Connector struct {
-	localStatus         string
-	branchMergePolicies map[string]branchMergePolicySnapshot
-	client              *Client
-	repository          pullRequestRepo
-	requiredChecks      []string
-	unstartedThreshold  time.Duration
-	pullRequests        *pullRequestStatusCache
-	prHydration         *pullRequestHydrationCircuitBreaker
-	prHydrationCursor   map[string]string
-	prDiffFingerprints  map[pullRequestDiffFingerprintCacheKey]string
-	logger              *slog.Logger
-	now                 func() time.Time
-	mu                  sync.RWMutex
-	writeMu             sync.Mutex
-	instanceLogin       string
+	localStatus   string
+	client        *Client
+	repository    pullRequestRepo
+	logger        *slog.Logger
+	now           func() time.Time
+	mu            sync.RWMutex
+	instanceLogin string
 
 	publication             publication.Policy
 	publicationMu           sync.Mutex
@@ -149,10 +139,6 @@ func NewConnector(cfg Config) (*Connector, error) {
 	if now == nil {
 		now = time.Now
 	}
-	unstartedThreshold := cfg.UnstartedThreshold
-	if unstartedThreshold <= 0 {
-		unstartedThreshold = defaultUnstartedCheckThreshold
-	}
 
 	client, err := NewClient(ClientConfig{
 		Endpoint:                   cfg.Endpoint,
@@ -178,17 +164,11 @@ func NewConnector(cfg Config) (*Connector, error) {
 	publicationPolicy := cfg.Publication
 	publicationPolicy.DestinationRepository = strings.TrimSpace(cfg.Repository)
 	return &Connector{
-		localStatus:        strings.TrimSpace(cfg.LocalStatus),
-		client:             client,
-		repository:         repository,
-		requiredChecks:     normalizeRequiredStatusChecks(cfg.RequiredStatusChecks),
-		unstartedThreshold: unstartedThreshold,
-		pullRequests:       newPullRequestStatusCache(githubCacheTTL, cfg.Now),
-		prHydration:        newPullRequestHydrationCircuitBreaker(cfg.Now),
-		prHydrationCursor:  map[string]string{},
-		prDiffFingerprints: map[pullRequestDiffFingerprintCacheKey]string{},
-		logger:             logger,
-		now:                now,
+		localStatus: strings.TrimSpace(cfg.LocalStatus),
+		client:      client,
+		repository:  repository,
+		logger:      logger,
+		now:         now,
 
 		publication:             publicationPolicy,
 		publicationVisibilities: map[string]publication.Visibility{},
@@ -306,7 +286,3 @@ var _ connector.Authenticator = (*Connector)(nil)
 var _ connector.Closer = (*Connector)(nil)
 var _ connector.PullRequestCommenter = (*Connector)(nil)
 var _ connector.PullRequestCommentReader = (*Connector)(nil)
-var _ connector.PullRequestDiffFingerprintReader = (*Connector)(nil)
-var _ connector.PullRequestHydrator = (*Connector)(nil)
-var _ connector.PullRequestReviewThreadHydrator = (*Connector)(nil)
-var _ connector.PullRequestMergeQueue = (*Connector)(nil)

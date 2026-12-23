@@ -1,8 +1,9 @@
 package github
 
-import (
-	"strings"
-)
+type pullRequestRepo struct {
+	Owner string
+	Name  string
+}
 
 func pullRequestRepoFromName(name string) (pullRequestRepo, bool) {
 	owner, repo, ok := splitRepositoryName(name)
@@ -10,8 +11,4 @@ func pullRequestRepoFromName(name string) (pullRequestRepo, bool) {
 		return pullRequestRepo{}, false
 	}
 	return pullRequestRepo{Owner: owner, Name: repo}, true
-}
-
-func validPullRequestRepo(repo pullRequestRepo) bool {
-	return strings.TrimSpace(repo.Owner) != "" && strings.TrimSpace(repo.Name) != ""
 }
