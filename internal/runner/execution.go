@@ -537,6 +537,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (retResult Ru
 	sourceReviewed := false
 	if runworkspace.NormalizeRunMode(req.Mode) == RunModeImplement {
 		if prepared, ok := req.Execution.(CompletionExecution); ok {
+			reviewMemory := &nativeReviewMemory{}
 			req.reviewSource = func(ctx context.Context, result *RunResult, retained *retainedReviewWorkspace) (string, error) {
 				if err := r.observeFinalizingPhase(ctx, req); err != nil {
 					return "", failedStep("publication", err)
@@ -547,6 +548,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (retResult Ru
 				sourceReviewed = true
 				reviewRequest := req
 				reviewRequest.retainedReview = retained
+				reviewRequest.reviewMemory = reviewMemory
 				findings, reviewErr := r.validateNativeChangeWithFindings(guarded, reviewRequest)
 				if source, ok := req.Execution.(NativeSourceIterationExecution); ok {
 					change, err := source.SourceReview(guarded)
@@ -2414,7 +2416,18 @@ func (r *Runner) evaluateNativeValidator(ctx context.Context, req RunRequest) (a
 			result, err = request.complete(validatorCtx, result, previous.SessionFinalization)
 		}
 	} else {
+		var completed reviewRoundState
+		if req.reviewMemory != nil {
+			request.priorReview = req.reviewMemory.take(RoleValidator)
+			request.completedReview = &completed
+		}
 		result, err = r.Validate(validatorCtx, request)
+		if err == nil && req.reviewMemory != nil && result.Submitted && canCarryOverReviewVerdict(result.Verdict) && completed.HeadSHA != "" {
+			completed.Verdict = result.Verdict
+			completed.Summary = result.Summary
+			completed.Findings = append([]gate.Finding(nil), result.Findings...)
+			req.reviewMemory.save(completed)
+		}
 	}
 	stopHeartbeat()
 	if err != nil {
@@ -2730,7 +2743,18 @@ func (r *Runner) evaluateNativeReview(ctx context.Context, req RunRequest) (appr
 			result, err = request.complete(ctx, result, previous.SessionFinalization)
 		}
 	} else {
+		var completed reviewRoundState
+		if req.reviewMemory != nil {
+			request.priorReview = req.reviewMemory.take(RoleReview)
+			request.completedReview = &completed
+		}
 		result, err = r.Validate(ctx, request)
+		if err == nil && req.reviewMemory != nil && result.Submitted && canCarryOverReviewVerdict(result.Verdict) && completed.HeadSHA != "" {
+			completed.Verdict = result.Verdict
+			completed.Summary = result.Summary
+			completed.Findings = append([]gate.Finding(nil), result.Findings...)
+			req.reviewMemory.save(completed)
+		}
 	}
 	stopHeartbeat()
 	if err != nil {
