@@ -53,6 +53,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/workflowmetrics"
 	"github.com/digitaldrywood/detent/internal/workpad"
 	"github.com/digitaldrywood/detent/internal/workspace"
+	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
 const (
@@ -5546,7 +5547,6 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		promptOptions.VersionID = req.NativeVersion.ID
 		promptOptions.DiffTruncated = promptOptions.DiffTruncated || req.Diff.Patch == ""
 	}
-	prompt := BuildValidatorPrompt(workflow, req.Issue, promptOptions)
 	selection, backend, backendConfig, err := agentselect.SelectBackendForRole(agentRuntime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), role)
 	if err != nil {
 		return gate.ValidatorResult{}, err
@@ -5595,6 +5595,53 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	}
 	selectedModel = resolvedSelection.Model
 	sessionModel := agentselect.EffectiveModel("", selectedModel, agentselect.DefaultModelForSelection(agentRuntime.router, role, selection))
+	policyDigest := ValidationContextDigest(req.Issue, workflow.Config.Gate, workflow.SharedPrompt)
+	providerIdentity := config.ProviderIdentity(backendConfig)
+
+	var initialResume AgentResume
+	var priorThreadTotal *runobserve.AgentTokenCounts
+	var priorContext *PriorReviewContext
+	canResumeInWorkspace := req.NativeVersion == nil || agentselect.BackendSupportsReadOnly(backendConfig)
+	if prior := req.priorReview; prior != nil &&
+		req.NativeVersion != nil &&
+		req.Diff != nil &&
+		prior.Role == role &&
+		prior.BackendID == selection.BackendID &&
+		strings.EqualFold(prior.BackendKind, backendConfig.Kind) &&
+		prior.ProviderIdentity == providerIdentity &&
+		prior.Model == sessionModel &&
+		prior.WorkspacePath == info.Path &&
+		prior.BaseSHA != "" && prior.BaseSHA == req.Diff.BaseSHA &&
+		prior.PolicyDigest != "" && prior.PolicyDigest == policyDigest &&
+		prior.HeadSHA != "" && prior.HeadSHA != req.NativeVersion.HeadSHA &&
+		canCarryOverReviewVerdict(prior.Verdict) &&
+		verifyPriorReviewAncestor(ctx, info.Path, prior.HeadSHA, req.NativeVersion.HeadSHA) {
+		candidateContext := buildPriorReviewContext(ctx, info.Path, *prior, req.NativeVersion.HeadSHA, validatorMaxInlineDiffBytes(validator))
+		if priorReviewFits(candidateContext) {
+			priorContext = candidateContext
+			if canResumeInWorkspace && !agentResumeEmpty(prior.Resume) {
+				resumeProcess, cleanupResume, prepareErr := prepareAgentProcessRequest(ctx, AgentProcessRequest{
+					Workspace:   info.Path,
+					Environment: baseEnvironment,
+				}, workerGitHub)
+				if prepareErr != nil {
+					return gate.ValidatorResult{}, prepareErr
+				}
+				verifyErr := r.agentPreflightError(r.verifyAgentResume(ctx, workflow.Config, backend, selection, backendConfig, resumeProcess, prior.Resume), cleanupResume())
+				if verifyErr != nil {
+					if resumeVerifyFatalError(verifyErr) {
+						return gate.ValidatorResult{}, verifyErr
+					}
+				} else {
+					initialResume = prior.Resume
+					priorThreadTotal = runobserve.CloneAgentTokenCounts(prior.LastThreadTotal)
+					priorContext.Resumed = true
+				}
+			}
+		}
+	}
+	promptOptions.PriorReview = priorContext
+	prompt := BuildValidatorPrompt(workflow, req.Issue, promptOptions)
 
 	startedAt := req.StartedAt
 	if startedAt.IsZero() {
@@ -5663,7 +5710,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
 	}
 	var output strings.Builder
-	usage := runobserve.NewSessionTokenUsage(false)
+	usage := runobserve.NewSessionTokenUsageWithBaseline(!agentResumeEmpty(initialResume), priorThreadTotal)
 	modelProvider, serviceTier, effort := agentselect.AgentTurnIdentityOptions(backendConfig)
 	if resolvedSelection.Effort != "" {
 		effort = resolvedSelection.Effort
@@ -5715,7 +5762,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		criteria = contract.AcceptanceCriteria(req.Issue.Description)
 	}
 	currentPrompt := prompt
-	currentResume := AgentResume{}
+	currentResume := initialResume
 	var turnIdentityErr error
 	var turnResult AgentTurnResult
 	var turnErr error
@@ -6041,6 +6088,28 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		gate.NormalizeCriterionEvidence(&validation, criteria, reviewTree)
 		gate.ApplyCriterionPolicy(validator, &validation)
 	}
+	if req.completedReview != nil && req.NativeVersion != nil && validation.Submitted && canCarryOverReviewVerdict(validation.Verdict) && validation.HeadSHA != "" {
+		state := reviewRoundState{
+			Role:             role,
+			BackendID:        selection.BackendID,
+			BackendKind:      backendConfig.Kind,
+			ProviderIdentity: providerIdentity,
+			Model:            sessionModel,
+			WorkspacePath:    info.Path,
+			VersionID:        req.NativeVersion.ID,
+			BaseSHA:          req.Diff.BaseSHA,
+			HeadSHA:          validation.HeadSHA,
+			PolicyDigest:     policyDigest,
+			Verdict:          validation.Verdict,
+			Summary:          validation.Summary,
+			Findings:         append([]gate.Finding(nil), validation.Findings...),
+		}
+		if turnWorkspace == info.Path {
+			state.Resume = AgentResume{ThreadID: turnResult.ThreadID, SessionID: turnResult.SessionID}
+			state.LastThreadTotal = usage.LastThreadTotal()
+		}
+		*req.completedReview = state
+	}
 	if req.complete != nil {
 		if !sessionStarted {
 			return gate.ValidatorResult{}, errors.New("native validation session is unavailable")
@@ -6050,6 +6119,51 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		return req.complete(ctx, validation, finalization)
 	}
 	return validation, nil
+}
+
+func canCarryOverReviewVerdict(verdict string) bool {
+	return verdict == gate.ValidatorVerdictPass || verdict == gate.ValidatorVerdictRework
+}
+
+func verifyPriorReviewAncestor(ctx context.Context, workspacePath, priorHead, currentHead string) bool {
+	workspacePath = strings.TrimSpace(workspacePath)
+	priorHead = strings.TrimSpace(priorHead)
+	currentHead = strings.TrimSpace(currentHead)
+	if workspacePath == "" || priorHead == "" || currentHead == "" || priorHead == currentHead {
+		return false
+	}
+	_, err := gitexec.ReadPublicationSource(ctx, workspacePath, "merge-base", "--is-ancestor", priorHead+"^{commit}", currentHead+"^{commit}")
+	return err == nil
+}
+
+func buildPriorReviewContext(ctx context.Context, workspacePath string, prior reviewRoundState, currentHead string, maxInlineBytes int) *PriorReviewContext {
+	findings := make([]PriorReviewFinding, 0, len(prior.Findings))
+	for _, finding := range prior.Findings {
+		findings = append(findings, PriorReviewFinding{
+			Severity: finding.Severity,
+			Path:     finding.Path,
+			Line:     finding.Line,
+			Body:     finding.Body,
+		})
+	}
+	priorCtx := &PriorReviewContext{
+		VersionID: prior.VersionID,
+		HeadSHA:   prior.HeadSHA,
+		Verdict:   prior.Verdict,
+		Summary:   prior.Summary,
+		Findings:  findings,
+	}
+	if maxInlineBytes <= 0 {
+		priorCtx.DeltaTrunc = true
+		return priorCtx
+	}
+	deltaPatch, truncated, err := gitexec.ReadPublicationSourceWithinLimit(ctx, workspacePath, maxInlineBytes, "--no-pager", "diff", "--no-ext-diff", "--no-textconv", prior.HeadSHA, currentHead, "--")
+	if err != nil || truncated {
+		priorCtx.DeltaTrunc = true
+		return priorCtx
+	}
+	priorCtx.DeltaPatch = deltaPatch
+	return priorCtx
 }
 
 type validatorFormatDiagnostic struct {

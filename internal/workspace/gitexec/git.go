@@ -719,14 +719,35 @@ func (w *boundedLimitWriter) snapshot() (string, bool) {
 // WithinLimit streams one git invocation through a byte cap on stdout and
 // caps captured stderr so an untrusted remote cannot exhaust runner memory.
 func WithinLimit(ctx context.Context, workspacePath string, env []string, maxBytes int, args ...string) (string, bool, error) {
+	return withinLimit(ctx, workspacePath, env, false, maxBytes, args...)
+}
+
+func ReadPublicationSourceWithinLimit(ctx context.Context, workspacePath string, maxBytes int, args ...string) (string, bool, error) {
+	return withinLimit(ctx, workspacePath, IsolatedEnvironment(), true, maxBytes, args...)
+}
+
+func withinLimit(ctx context.Context, workspacePath string, env []string, replaceEnv bool, maxBytes int, args ...string) (string, bool, error) {
 	cmdCtx, cancelCmd := context.WithCancel(ctx)
 	defer cancelCmd()
 
-	gitArgs := append([]string{"git", "-C", workspacePath}, args...)
+	dir := workspacePath
+	if dir != "" && !filepath.IsAbs(dir) {
+		absDir, err := filepath.Abs(dir)
+		if err != nil {
+			return "", false, fmt.Errorf("resolve git working directory: %w", err)
+		}
+		dir = absDir
+	}
+	gitArgs := append([]string{"git", "-C", dir}, args...)
 	cmd := exec.CommandContext(cmdCtx, "git")
+	if dir != "" {
+		cmd.Dir = dir
+	}
 	cmd.Args = gitArgs
 	cmd.WaitDelay = WaitDelay
-	if len(env) > 0 {
+	if replaceEnv {
+		cmd.Env = env
+	} else if len(env) > 0 {
 		cmd.Env = append(os.Environ(), env...)
 	}
 

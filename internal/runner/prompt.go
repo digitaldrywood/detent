@@ -15,10 +15,13 @@ const admissionToolInstructions = prompt.AdmissionToolInstructions
 const repositoryHandoffContract = prompt.RepositoryHandoffContract
 
 type PromptOptions = prompt.PromptOptions
+type PriorReviewFinding = prompt.PriorReviewFinding
+type PriorReviewContext = prompt.PriorReviewContext
 
 type ValidatorPromptOptions struct {
 	SecurityAudit        *NativeSecurityAuditEvidence
 	Discussion           NativeReviewDiscussion
+	PriorReview          *PriorReviewContext
 	EvidenceContinuation *tracker.NativeAttemptEvidenceCursor
 	Evidence             []tracker.NativeEvidence
 	implementationReview bool
@@ -75,6 +78,10 @@ func githubIssueNumber(identifier string) string {
 	return prompt.GitHubIssueNumber(identifier)
 }
 
+func priorReviewFits(prior *PriorReviewContext) bool {
+	return prompt.PriorReviewFits(prior)
+}
+
 func validatorMaxInlineDiffBytes(cfg gate.ValidatorConfig) int {
 	return prompt.ValidatorMaxInlineDiffBytes(cfg)
 }
@@ -83,6 +90,7 @@ func BuildValidatorPrompt(workflow config.Workflow, issue connector.Issue, opts 
 	return prompt.BuildValidatorPrompt(workflow, issue, prompt.ValidatorPromptOptions{
 		SecurityAudit:        opts.SecurityAudit,
 		Discussion:           opts.Discussion,
+		PriorReview:          opts.PriorReview,
 		Evidence:             opts.Evidence,
 		EvidenceContinuation: opts.EvidenceContinuation,
 		ImplementationReview: opts.implementationReview,
