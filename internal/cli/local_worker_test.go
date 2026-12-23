@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/cli/runnercache"
 	"github.com/digitaldrywood/detent/internal/isolation"
 
 	"github.com/digitaldrywood/detent/internal/config"
@@ -565,7 +566,7 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 	}
 	run := built.(*sshRunner)
 	run.artifacts = artifacts
-	if managedProjectCacheSupported && scenario == "coexistence" {
+	if runnercache.ManagedSupported && scenario == "coexistence" {
 		namespace, err := toolcache.ProjectBuildCacheNamespace()
 		if err != nil {
 			t.Fatal(err)

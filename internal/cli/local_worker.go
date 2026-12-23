@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/cli/runnercache"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/procgroup"
@@ -254,13 +255,13 @@ func (r *sshRunner) runLocalWorkerLaunch(ctx context.Context, request runnerpkg.
 		return result, r.hostFailure("local", errors.New("execution worker requires a configured workspace root"))
 	}
 	var pinRoot string
-	if managedProjectCacheSupported {
+	if runnercache.ManagedSupported {
 		pinRoot, err = workspace.PrepareExecutionScratchRoot()
 	}
 	if err != nil {
 		return result, r.hostFailure("local", err)
 	}
-	if managedCache != nil || privateCache && managedProjectCacheSupported {
+	if managedCache != nil || privateCache && runnercache.ManagedSupported {
 		scratchRoot = pinRoot
 	} else {
 		if err := os.MkdirAll(scratchRoot, 0o700); err != nil {
@@ -273,7 +274,7 @@ func (r *sshRunner) runLocalWorkerLaunch(ctx context.Context, request runnerpkg.
 	}
 	if fenced {
 		request.AttemptWorkspace = workerExecution.AttemptWorkspace()
-		releaseAttempt = r.managedCache.trackAttempt(request.AttemptWorkspace.Attempt)
+		releaseAttempt = r.managedCache.TrackAttempt(request.AttemptWorkspace.Attempt)
 		scratch, releaseScratch, err = request.AttemptWorkspace.AcquireScratch(ctx, scratchRoot)
 	} else {
 		scratch, err = os.MkdirTemp(scratchRoot, "execution-")
@@ -318,7 +319,7 @@ func (r *sshRunner) runLocalWorkerLaunch(ctx context.Context, request runnerpkg.
 	}
 	variables := localWorkerCacheVariables(cacheCtx, executionScratch, privateCache)
 	variables[toolcache.PinScratchRootEnvironment] = pinRoot
-	if managedProjectCacheSupported {
+	if runnercache.ManagedSupported {
 		namespace, err := toolcache.ProjectBuildCacheNamespace()
 		if err != nil {
 			cancel()

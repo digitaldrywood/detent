@@ -1,4 +1,4 @@
-package cli
+package runnercache
 
 import (
 	"context"
@@ -16,14 +16,14 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
-type inactiveBuildCaches struct {
+type InactiveCaches struct {
 	mu              sync.Mutex
 	scan            *os.File
 	candidates      []inactiveCacheScan
 	discover        bool
 	retired         workspace.RetiredScratchReclaimer
-	retiredRoot     func() (string, error)
-	workerArtifacts *detentupdate.WorkerArtifacts
+	RetiredRoot     func() (string, error)
+	WorkerArtifacts *detentupdate.WorkerArtifacts
 }
 
 type inactiveCacheScan struct {
@@ -33,20 +33,20 @@ type inactiveCacheScan struct {
 
 const inactiveCacheScanLimit = 8
 
-func (c *inactiveBuildCaches) reclaim(ctx context.Context, current string, bytes int64) (resultErr error) {
+func (c *InactiveCaches) reclaim(ctx context.Context, current string, bytes int64) (resultErr error) {
 	if !c.mu.TryLock() {
 		return nil
 	}
 	defer c.mu.Unlock()
-	if c.workerArtifacts != nil {
+	if c.WorkerArtifacts != nil {
 		defer func() {
-			_, err := c.workerArtifacts.ReclaimStaging(ctx)
+			_, err := c.WorkerArtifacts.ReclaimStaging(ctx)
 			resultErr = errors.Join(resultErr, err)
 		}()
 	}
-	if c.retiredRoot != nil {
+	if c.RetiredRoot != nil {
 		defer func() {
-			root, err := c.retiredRoot()
+			root, err := c.RetiredRoot()
 			if err == nil {
 				err = c.retired.Reclaim(ctx, root)
 			}
@@ -65,7 +65,7 @@ func (c *inactiveBuildCaches) reclaim(ctx context.Context, current string, bytes
 	return nil
 }
 
-func (c *inactiveBuildCaches) nextCandidate(current string) (inactiveCacheScan, error) {
+func (c *InactiveCaches) nextCandidate(current string) (inactiveCacheScan, error) {
 	var index int
 	if c.discover || len(c.candidates) == 0 || filepath.Dir(c.candidates[0].root) != filepath.Dir(current) {
 		c.discover = len(c.candidates) == 0
@@ -86,7 +86,7 @@ func (c *inactiveBuildCaches) nextCandidate(current string) (inactiveCacheScan, 
 	return candidate, nil
 }
 
-func (c *inactiveBuildCaches) next(current string) (string, error) {
+func (c *InactiveCaches) next(current string) (string, error) {
 	namespace := filepath.Dir(current)
 	if c.scan != nil && c.scan.Name() != namespace {
 		if err := c.closeScan(); err != nil {
@@ -119,12 +119,12 @@ func (c *inactiveBuildCaches) next(current string) (string, error) {
 	return "", nil
 }
 
-func (c *inactiveBuildCaches) close() error {
+func (c *InactiveCaches) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	err := errors.Join(c.closeScan(), c.retired.Close())
-	if c.workerArtifacts != nil {
-		err = errors.Join(err, c.workerArtifacts.Close())
+	if c.WorkerArtifacts != nil {
+		err = errors.Join(err, c.WorkerArtifacts.Close())
 	}
 	for _, candidate := range c.candidates {
 		err = errors.Join(err, candidate.reclaimer.Close())
@@ -133,7 +133,7 @@ func (c *inactiveBuildCaches) close() error {
 	return err
 }
 
-func (c *inactiveBuildCaches) closeScan() error {
+func (c *InactiveCaches) closeScan() error {
 	if c.scan == nil {
 		return nil
 	}

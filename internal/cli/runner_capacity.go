@@ -4,15 +4,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 	"os"
-	"path/filepath"
 	"sync"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/cli/runnercache"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
-	"github.com/digitaldrywood/detent/internal/toolcache"
 )
 
 func runnerCapacityOwner(selected globalconfig.Config, runtimeConfig func() globalconfig.Config) func(context.Context, *runnerauth.CapacityRequest) *runnerauth.CapacityConfig {
@@ -120,47 +118,5 @@ func runnerCapacityConfiguration(selected, runtime, cfg globalconfig.Config, rev
 }
 
 func runnerStorageConstraint(ctx context.Context, cfg globalconfig.Config) string {
-	paths, err := toolcache.Resolve(ctx)
-	if err != nil {
-		return "Host storage is unavailable; waiting for a storage observation."
-	}
-	if managedProjectCacheSupported && cfg.Client.Configured() && cfg.Client.IdentityFile != "" && paths.Build != "off" && paths.Program == "" {
-		root, err := projectCacheNamespace(paths, cfg.WorkspaceRoot, runnerCacheTemporaryRoots(), os.Lstat)
-		if err != nil {
-			return "Host storage is unavailable; waiting for a storage observation."
-		}
-		return runnerStorageConstraintForPaths(cfg, paths, runnerStorageVolume, root)
-	}
-	return runnerStorageConstraintForPaths(cfg, paths, runnerStorageVolume)
-}
-
-func runnerStorageVolume(root string) (uint64, uint64, error) {
-	free, err := toolcache.FreeBytes(root)
-	if err != nil {
-		return 0, 0, err
-	}
-	total, err := toolcache.CapacityBytes(root)
-	return free, total, err
-}
-
-func runnerStorageConstraintForPaths(cfg globalconfig.Config, paths toolcache.Paths, volume func(string) (uint64, uint64, error), managedRoots ...string) string {
-	roots := []string{paths.Build, cfg.WorkspaceRoot}
-	if cfg.WorkspaceRoot == "" {
-		roots = append(roots, filepath.Dir(cfg.Path))
-	}
-	roots = append(roots, managedRoots...)
-	for _, root := range roots {
-		if root == "" || root == "off" {
-			continue
-		}
-		free, total, err := volume(root)
-		if err != nil {
-			return "Host storage is unavailable; waiting for a storage observation."
-		}
-		reserve := toolcache.Policy{}.NormalizedForCapacity(total).MaxBytes
-		if free < uint64(reserve) {
-			return fmt.Sprintf("Host storage has %s free below the %s reserve; waiting for disk space.", toolcache.FormatBytes(int64(min(free, 1<<63-1))), toolcache.FormatBytes(reserve))
-		}
-	}
-	return ""
+	return runnercache.StorageConstraint(ctx, cfg)
 }

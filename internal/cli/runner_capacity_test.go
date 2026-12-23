@@ -19,6 +19,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/digitaldrywood/detent/internal/cli/remoterunner"
+	"github.com/digitaldrywood/detent/internal/cli/runnercache"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/hubclient"
 	"github.com/digitaldrywood/detent/internal/project"
@@ -547,7 +548,7 @@ func TestRunnerStorageConstraint(t *testing.T) {
 				}
 				return free, 1 << 40, nil
 			}
-			got := runnerStorageConstraintForPaths(cfg, paths, probe, managedRoot)
+			got := runnercache.StorageConstraintForPaths(cfg, paths, probe, managedRoot)
 			if (tt.want == "" && got != "") || (tt.want != "" && !strings.Contains(got, tt.want)) {
 				t.Fatalf("constraint=%q want %q", got, tt.want)
 			}
@@ -562,7 +563,7 @@ func TestRunnerStorageConstraint(t *testing.T) {
 				if _, err := os.Stat(entry); !os.IsNotExist(err) {
 					t.Fatalf("old output was not safely expired: %v", err)
 				}
-				if got := runnerStorageConstraintForPaths(cfg, paths, probe); got != "" {
+				if got := runnercache.StorageConstraintForPaths(cfg, paths, probe); got != "" {
 					t.Fatalf("capacity did not recover after safe expiry: %s", got)
 				}
 			}

@@ -14,6 +14,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/cli/codexprofile"
 	"github.com/digitaldrywood/detent/internal/cli/providerprobe"
 	"github.com/digitaldrywood/detent/internal/cli/remoterunner"
+	"github.com/digitaldrywood/detent/internal/cli/runnercache"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/hub"
@@ -139,7 +140,7 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 				if err != nil {
 					return false, err
 				}
-				ctx = toolcache.WithReleasedProjectCache(ctx, projectBuildCachePath(namespace, cfg.Global.Client.URL, native.Scope()))
+				ctx = toolcache.WithReleasedProjectCache(ctx, runnercache.ProjectPath(namespace, cfg.Global.Client.URL, native.Scope()))
 			}
 			if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
 				return releasedScratch.reclaim(ctx, owner, root)
@@ -154,8 +155,8 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		admission.SetClaimAdmission(gate.ReserveDispatch)
 	}
 	var receipts detentupdate.ReceiptStore
-	var cacheStartup *cacheStartupVerifier
-	managedCache := managedBuildCacheRequested(cfg)
+	var cacheStartup *runnercache.StartupVerifier
+	managedCache := runnercache.Requested(cfg.Global)
 	if cfg.Global.Client.IdentityFile != "" {
 		transport, ok := scheduling.(interface{ Transport() *api.Client })
 		if !ok {
@@ -163,8 +164,8 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		}
 		receipts = remoterunner.NewUpdateReceipts(ctx, transport.Transport(), runnerRunningBuild(ctx, cfg.Build, cfg.Version))
 		if managedCache {
-			cacheStartup = newCacheStartupVerifier(transport.Transport(), schedulingActiveLeases(scheduling), logger)
-			cacheStartup.tryVerify(ctx, true)
+			cacheStartup = runnercache.NewStartupVerifier(transport.Transport(), schedulingActiveLeases(scheduling), logger)
+			cacheStartup.TryVerify(ctx, true)
 		}
 	}
 	update, err := newRuntimeUpdateScheduler(ctx, cfg, logger,
@@ -185,13 +186,13 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 	if lifecycle != nil {
 		update.SetLifecycleReporter(lifecycle.ReportTransition)
 	}
-	var inactiveCaches inactiveBuildCaches
-	inactiveCaches.workerArtifacts = update.WorkerArtifacts()
+	var inactiveCaches runnercache.InactiveCaches
+	inactiveCaches.WorkerArtifacts = update.WorkerArtifacts()
 	if runtime.GOOS != "windows" {
-		inactiveCaches.retiredRoot = workspace.ExistingExecutionScratchRoot
+		inactiveCaches.RetiredRoot = workspace.ExistingExecutionScratchRoot
 	}
 	defer func() {
-		if err := inactiveCaches.close(); err != nil {
+		if err := inactiveCaches.Close(); err != nil {
 			logger.Warn("close inactive Go cache scan", "error", err)
 		}
 	}()
@@ -218,21 +219,21 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		runnerIsolationPolicy(cfg.Global.Client.IdentityFile),
 		func(ctx context.Context, projectConfig globalconfig.Project, workflow workflowconfig.Config) (string, error) {
 			return resolveRunnerProjectGitHubToken(ctx, selected.Current(), projectConfig, workflow, runtimeDeps{})
-		}, func(ctx context.Context, native *api.NativeClient) (*runnerBuildCache, error) {
+		}, func(ctx context.Context, native *api.NativeClient) (*runnercache.BuildCache, error) {
 			if !managedCache {
-				return nil, errNativeBuildCache
+				return nil, runnercache.ErrNative
 			}
 			activate := func(ctx context.Context) (*toolcache.Managed, string, error) {
-				if cacheStartup != nil && !cacheStartup.tryVerify(ctx, false) {
-					return nil, "", errNativeBuildCache
+				if cacheStartup != nil && !cacheStartup.TryVerify(ctx, false) {
+					return nil, "", runnercache.ErrNative
 				}
-				cache, err := resolveRunnerBuildCache(ctx, cfg, native, runnerCacheTemporaryRoots(), toolcache.Resolve)
+				cache, err := runnercache.Resolve(ctx, cfg.Global, native, runnercache.TemporaryRoots(), toolcache.Resolve)
 				if err != nil {
 					return nil, "", err
 				}
-				return cache.current(), cache.root, nil
+				return cache.Current(), cache.Root(), nil
 			}
-			return newRemoteProjectBuildCache(ctx, cacheStartup, &inactiveCaches, activate)
+			return runnercache.NewRemoteProjectBuildCache(ctx, cacheStartup, &inactiveCaches, activate)
 		}, update.WorkerArtifacts(), usage)
 	manager, err = project.NewManager(project.ManagerConfigFromGlobal(cfg.Global), project.ManagerDependencies{
 		ProjectFactory: factory, Events: projectEvents, Logger: logger,
@@ -363,29 +364,6 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		<-runCtx.Done()
 		return context.Cause(runCtx)
 	})
-}
-
-func newRemoteProjectBuildCache(
-	ctx context.Context,
-	startup *cacheStartupVerifier,
-	inactive *inactiveBuildCaches,
-	activate func(context.Context) (*toolcache.Managed, string, error),
-) (*runnerBuildCache, error) {
-	if startup == nil || startup.verified.Load() {
-		managed, root, err := activate(ctx)
-		if err != nil {
-			return nil, err
-		}
-		cache := newRunnerBuildCache(managed, root, inactive)
-		cache.startup = startup
-		cache.lintRoot = toolcache.ResolveLintCache
-		return cache, nil
-	}
-	cache := newRunnerBuildCache(nil, "", inactive)
-	cache.startup = startup
-	cache.activate = activate
-	cache.lintRoot = toolcache.ResolveLintCache
-	return cache, nil
 }
 
 type releasedScratchReclaimers struct {

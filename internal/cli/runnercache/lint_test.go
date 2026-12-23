@@ -1,4 +1,4 @@
-package cli
+package runnercache
 
 import (
 	"context"
@@ -68,7 +68,7 @@ func TestRunnerBuildCacheMaintainTrimsHostLintCache(t *testing.T) {
 		t.Fatalf("trimForVolume() error = %v", err)
 	}
 	if !lockFreeDuringLint {
-		t.Fatal("runnerBuildCache.mu was held during host lint cache trim")
+		t.Fatal("BuildCache.mu was held during host lint cache trim")
 	}
 	if _, err := os.Stat(staleFile); !os.IsNotExist(err) {
 		t.Fatalf("stale lint cache entry still exists: %v", err)
@@ -123,21 +123,21 @@ func TestRemoteProjectBuildCachePopulatesAndTrimsHostLintCache(t *testing.T) {
 
 			buildRoot := filepath.Join(base, "go-build")
 			ownerRoot := filepath.Join(base, "owner")
-			var startup *cacheStartupVerifier
+			var startup *StartupVerifier
 			if tc.deferred {
-				startup = &cacheStartupVerifier{}
+				startup = &StartupVerifier{}
 			}
 			activate := func(ctx context.Context) (*toolcache.Managed, string, error) {
 				if tc.deferred {
-					return nil, "", errNativeBuildCache
+					return nil, "", ErrNative
 				}
 				managed, err := toolcache.NewManaged(ctx, buildRoot, ownerRoot)
 				return managed, buildRoot, err
 			}
 
-			cache, err := newRemoteProjectBuildCache(t.Context(), startup, nil, activate)
+			cache, err := NewRemoteProjectBuildCache(t.Context(), startup, nil, activate)
 			if err != nil {
-				t.Fatalf("newRemoteProjectBuildCache() error = %v", err)
+				t.Fatalf("NewRemoteProjectBuildCache() error = %v", err)
 			}
 			if tc.deferred {
 				nativeRoot := filepath.Join(base, "native-go-build")

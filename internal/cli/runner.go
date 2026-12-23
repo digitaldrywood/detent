@@ -20,6 +20,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/budget"
 	"github.com/digitaldrywood/detent/internal/claudecode"
 	"github.com/digitaldrywood/detent/internal/cli/codexprofile"
+	"github.com/digitaldrywood/detent/internal/cli/runnercache"
 	"github.com/digitaldrywood/detent/internal/codex"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
@@ -94,7 +95,7 @@ func withRunnerFactoryWithProjectTokens(
 	serviceTokenSource func(string) string,
 	isolationPolicy func() (isolation.Policy, error),
 	tokenSource func(context.Context, globalconfig.Project, workflowconfig.Config) (string, error),
-	resolveBuildCache func(context.Context, *api.NativeClient) (*runnerBuildCache, error),
+	resolveBuildCache func(context.Context, *api.NativeClient) (*runnercache.BuildCache, error),
 	artifacts *detentupdate.WorkerArtifacts,
 	usage ...*runnerpkg.ProviderUsage,
 ) project.Factory {
@@ -152,16 +153,16 @@ func withRunnerFactoryWithProjectTokens(
 		projectDeps := deps
 		run := projectDeps.Runner
 		if run == nil {
-			var buildCache *runnerBuildCache
+			var buildCache *runnercache.BuildCache
 			if resolveBuildCache != nil {
 				cache, err := resolveBuildCache(ctx, native)
-				if err != nil && !errors.Is(err, errNativeBuildCache) {
+				if err != nil && !errors.Is(err, runnercache.ErrNative) {
 					return nil, fmt.Errorf("configure project Go build cache: %w", err)
 				}
 				if cache != nil {
 					buildCache = cache
-					projectDeps.HostCacheReport = cache.observe
-					projectDeps.TrimHostCache = cache.maintain
+					projectDeps.HostCacheReport = cache.Observe
+					projectDeps.TrimHostCache = cache.Maintain
 				}
 			}
 			projectServiceConnection := serviceConnectionForProject(serviceConnection, cfg.ID, serviceTokenSource)
@@ -278,7 +279,7 @@ func buildRunnerWithIdentity(
 	logger *slog.Logger,
 	serviceConnection serviceapi.Connection,
 	commitIdentity workspace.CommitIdentity,
-	buildCache *runnerBuildCache,
+	buildCache *runnercache.BuildCache,
 	providerUsage *runnerpkg.ProviderUsage,
 	goTestReceipts gotestreceipt.Config,
 	remoteCheckClient remotecheck.Client,
@@ -291,8 +292,8 @@ func buildRunnerWithIdentity(
 	}
 	deps.GoBudget = goBudget
 	if buildCache != nil {
-		deps.BuildCache = buildCache.current()
-		deps.BuildCacheSource = buildCache.current
+		deps.BuildCache = buildCache.Current()
+		deps.BuildCacheSource = buildCache.Current
 	}
 	deps.ProviderUsage = providerUsage
 	deps.GoTestReceipts = goTestReceipts
@@ -302,7 +303,7 @@ func buildRunnerWithIdentity(
 	if err != nil {
 		return nil, fmt.Errorf("create runner: %w", err)
 	}
-	built := &sshRunner{Runner: run, commitIdentity: commitIdentity, hostHooks: hostHooks, buildCache: buildCache.current(), managedCache: buildCache, workdir: projectWorkdir, projectID: projectID, memory: memory, goBuildSlots: goBudget.Slots, connection: serviceConnection, logger: logger, command: sshCommand}
+	built := &sshRunner{Runner: run, commitIdentity: commitIdentity, hostHooks: hostHooks, buildCache: buildCache.Current(), managedCache: buildCache, workdir: projectWorkdir, projectID: projectID, memory: memory, goBuildSlots: goBudget.Slots, connection: serviceConnection, logger: logger, command: sshCommand}
 	built.goJobSlots.Store(int64(goBudget.Jobs))
 	return built, nil
 }

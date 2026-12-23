@@ -1,6 +1,6 @@
 //go:build unix
 
-package cli
+package runnercache
 
 import (
 	"errors"
@@ -12,7 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/toolcache"
 )
 
-const managedProjectCacheSupported = true
+const ManagedSupported = true
 
 type cacheDirectoryRole uint8
 

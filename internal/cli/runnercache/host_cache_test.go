@@ -1,4 +1,4 @@
-package cli
+package runnercache
 
 import (
 	"bufio"
@@ -58,7 +58,7 @@ func TestProjectCacheStartupWaitsForPreviousRunner(t *testing.T) {
 }
 
 func TestRunnerPressureReclaimsInactiveCache(t *testing.T) {
-	if !managedProjectCacheSupported {
+	if !ManagedSupported {
 		t.Skip("managed project caches require Unix ownership checks")
 	}
 	namespace := t.TempDir()
@@ -132,8 +132,8 @@ func TestRunnerPressureReclaimsInactiveCache(t *testing.T) {
 	if removed, _, err := reclaimer.Reclaim(t.Context(), liveRoot, 2048); err != nil || removed != 0 {
 		t.Fatalf("inactive reclamation entered a worker-owned cache: %d bytes, %v", removed, err)
 	}
-	var scan inactiveBuildCaches
-	t.Cleanup(func() { _ = scan.close() })
+	var scan InactiveCaches
+	t.Cleanup(func() { _ = scan.Close() })
 	cache := newRunnerBuildCache(current, root, &scan)
 	volume := func(string) (uint64, uint64, error) {
 		if _, err := os.Stat(retiredEntry); errors.Is(err, os.ErrNotExist) {
@@ -166,7 +166,7 @@ func TestRunnerPressureReclaimsInactiveCache(t *testing.T) {
 }
 
 func TestRunnerPressureReclaimsCurrentCacheAfterRelease(t *testing.T) {
-	if !managedProjectCacheSupported {
+	if !ManagedSupported {
 		t.Skip("managed project caches require Unix ownership checks")
 	}
 	namespace := t.TempDir()
@@ -179,8 +179,8 @@ func TestRunnerPressureReclaimsCurrentCacheAfterRelease(t *testing.T) {
 	if err := os.WriteFile(entry, make([]byte, 2048), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var scan inactiveBuildCaches
-	t.Cleanup(func() { _ = scan.close() })
+	var scan InactiveCaches
+	t.Cleanup(func() { _ = scan.Close() })
 	cache := newRunnerBuildCache(managed, root, &scan)
 	volume := func(string) (uint64, uint64, error) {
 		_, err := os.Stat(entry)
@@ -215,7 +215,7 @@ func TestRunnerPressureReclaimsCurrentCacheAfterRelease(t *testing.T) {
 
 func TestRunnerPressureRotatesUnfinishedCacheScans(t *testing.T) {
 	t.Parallel()
-	if !managedProjectCacheSupported {
+	if !ManagedSupported {
 		t.Skip("managed project caches require Unix ownership checks")
 	}
 	namespace := t.TempDir()
@@ -225,7 +225,7 @@ func TestRunnerPressureRotatesUnfinishedCacheScans(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var discovery inactiveBuildCaches
+	var discovery InactiveCaches
 	slow, err := discovery.next(current)
 	if err != nil || slow == "" {
 		t.Fatalf("select first cache: %q, %v", slow, err)
@@ -234,7 +234,7 @@ func TestRunnerPressureRotatesUnfinishedCacheScans(t *testing.T) {
 	if err != nil || fast == "" || fast == slow {
 		t.Fatalf("select second cache: %q, %v", fast, err)
 	}
-	if err := discovery.close(); err != nil {
+	if err := discovery.Close(); err != nil {
 		t.Fatal(err)
 	}
 	for i := range 1024 {
@@ -246,8 +246,8 @@ func TestRunnerPressureRotatesUnfinishedCacheScans(t *testing.T) {
 	if err := os.WriteFile(output, []byte("reclaimable"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var scan inactiveBuildCaches
-	t.Cleanup(func() { _ = scan.close() })
+	var scan InactiveCaches
+	t.Cleanup(func() { _ = scan.Close() })
 	if err := scan.reclaim(t.Context(), current, 1); err != nil {
 		t.Fatal(err)
 	}
@@ -369,7 +369,7 @@ func TestRunnerBuildCacheMaintenanceResumesDispatch(t *testing.T) {
 				return tt.freeAfter, 10000, nil
 			}
 			storageConstraint := func() string {
-				return runnerStorageConstraintForPaths(globalconfig.Config{WorkspaceRoot: workspace}, toolcache.Paths{Build: root}, volume)
+				return StorageConstraintForPaths(globalconfig.Config{WorkspaceRoot: workspace}, toolcache.Paths{Build: root}, volume)
 			}
 			if got := storageConstraint(); !strings.Contains(got, "reserve") {
 				t.Fatalf("low free disk did not constrain capacity: %q", got)
@@ -380,7 +380,7 @@ func TestRunnerBuildCacheMaintenanceResumesDispatch(t *testing.T) {
 					if err != nil {
 						t.Fatalf("maintenance with %d active consumers did not yield: %v", active, err)
 					}
-					if report := managed.observe(); report == nil || report.Deferred || report.SizeEvictedBytes != 0 {
+					if report := managed.Observe(); report == nil || report.Deferred || report.SizeEvictedBytes != 0 {
 						t.Fatalf("busy maintenance did not retain pinned output: %#v", report)
 					}
 					if data, err := os.ReadFile(output); err != nil || len(data) != 2000 {
@@ -409,7 +409,7 @@ func TestRunnerBuildCacheMaintenanceResumesDispatch(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if report := managed.observe(); report == nil || report.Deferred || report.SizeEvictedBytes != tt.wantEvicted || !tt.recent && report.RetainedBytes > tt.maxBytes {
+				if report := managed.Observe(); report == nil || report.Deferred || report.SizeEvictedBytes != tt.wantEvicted || !tt.recent && report.RetainedBytes > tt.maxBytes {
 					t.Fatalf("maintenance result: %+v, want evicted=%d", report, tt.wantEvicted)
 				}
 				if _, err := os.Stat(output); os.IsNotExist(err) != (tt.wantEvicted != 0) {
@@ -440,7 +440,7 @@ func TestRunnerBuildCacheMaintenanceResumesDispatch(t *testing.T) {
 }
 
 func TestProjectCacheNamespaceRespectsDirectoryIdentity(t *testing.T) {
-	if !managedProjectCacheSupported {
+	if !ManagedSupported {
 		t.Skip("managed project caches require Unix ownership checks")
 	}
 	base, err := filepath.EvalSymlinks(t.TempDir())
@@ -473,7 +473,7 @@ func TestProjectCacheNamespaceRespectsDirectoryIdentity(t *testing.T) {
 		{name: "missing module directory below an alias", paths: toolcache.Paths{Build: filepath.Join(directory, "modules", "build"), Modules: filepath.Join(alias, "modules")}, want: namespace},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := projectCacheNamespace(tt.paths, tt.workspace, nil, lstat)
+			got, err := Namespace(tt.paths, tt.workspace, nil, lstat)
 			if tt.want == "" {
 				if err == nil {
 					t.Fatalf("accepted namespace %q inside workspace", got)
@@ -563,7 +563,7 @@ func TestRunnerBuildCacheSelection(t *testing.T) {
 			t.Setenv("GOCACHEPROG", "")
 			t.Setenv("GOTOOLCHAIN", "local")
 			var temporaryRoots []string
-			if tt.temporaryBuild && managedProjectCacheSupported {
+			if tt.temporaryBuild && ManagedSupported {
 				temporaryRoot := filepath.Join(base, "shared-temp")
 				build := filepath.Join(temporaryRoot, "runner", "build")
 				if err := os.MkdirAll(build, 0o700); err != nil {
@@ -589,7 +589,7 @@ func TestRunnerBuildCacheSelection(t *testing.T) {
 				}
 				build := filepath.Join(parent, "build")
 				t.Setenv("GOCACHE", build)
-				if managedProjectCacheSupported {
+				if ManagedSupported {
 					if tt.permissiveNamespace {
 						namespace := filepath.Join(parent, "project-go-cache")
 						if err := os.Mkdir(namespace, 0o700); err != nil {
@@ -650,7 +650,7 @@ func TestRunnerBuildCacheSelection(t *testing.T) {
 				}
 			}
 			buildLinkTarget := filepath.Join(base, "configured-cache-volume")
-			if tt.linkedBuild && managedProjectCacheSupported {
+			if tt.linkedBuild && ManagedSupported {
 				link := filepath.Join(base, "configured-build-cache")
 				if tt.moduleAncestor {
 					link = filepath.Join(modules, "build")
@@ -713,8 +713,8 @@ func TestRunnerBuildCacheSelection(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			cfg := BootConfig{Global: globalconfig.Config{WorkspaceRoot: workspaceRoot, Client: globalconfig.HubClient{URL: "https://hub.example.test", IdentityFile: filepath.Join(base, "identity.json")}}}
-			hub, err := api.New(api.Config{URL: cfg.Global.Client.URL, TokenSource: func() string { return "fixture" }})
+			cfg := globalconfig.Config{WorkspaceRoot: workspaceRoot, Client: globalconfig.HubClient{URL: "https://hub.example.test", IdentityFile: filepath.Join(base, "identity.json")}}
+			hub, err := api.New(api.Config{URL: cfg.Client.URL, TokenSource: func() string { return "fixture" }})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -725,7 +725,7 @@ func TestRunnerBuildCacheSelection(t *testing.T) {
 			var cachedOutput string
 			if tt.aclTarget != "" {
 				namespace := filepath.Join(base, ".detent", "project-go-cache")
-				scope := sha256.Sum256([]byte(cfg.Global.Client.URL + "\x00" + project.Scope()))
+				scope := sha256.Sum256([]byte(cfg.Client.URL + "\x00" + project.Scope()))
 				cachePath := filepath.Join(namespace, fmt.Sprintf("%x", scope))
 				path := map[string]string{"namespace": namespace, "ancestor": filepath.Dir(namespace), "project": cachePath, "maintenance": cachePath + ".maintenance"}[tt.aclTarget]
 				if err := os.MkdirAll(path, 0o700); err != nil {
@@ -749,11 +749,11 @@ func TestRunnerBuildCacheSelection(t *testing.T) {
 					}
 				})
 			}
-			cache, err := resolveRunnerBuildCache(t.Context(), cfg, project, temporaryRoots, func(context.Context) (toolcache.Paths, error) {
+			cache, err := Resolve(t.Context(), cfg, project, temporaryRoots, func(context.Context) (toolcache.Paths, error) {
 				return toolcache.Paths{Build: root, Modules: goEnv("GOMODCACHE"), Program: goEnv("GOCACHEPROG")}, nil
 			})
-			if !managedProjectCacheSupported || tt.program || tt.persistedProgram || tt.disabled {
-				if cache != nil || !errors.Is(err, errNativeBuildCache) {
+			if !ManagedSupported || tt.program || tt.persistedProgram || tt.disabled {
+				if cache != nil || !errors.Is(err, ErrNative) {
 					t.Fatalf("operator cache bypass: cache=%+v err=%v", cache, err)
 				}
 				return
@@ -780,7 +780,7 @@ func TestRunnerBuildCacheSelection(t *testing.T) {
 			if err != nil || cache == nil || filepath.Dir(cache.root) != wantNamespace {
 				t.Fatalf("cache=%+v err=%v, want project directory under %s", cache, err, wantNamespace)
 			}
-			environment := toolcache.ManagedEnvironment(cache.current().WithContext(t.Context()))
+			environment := toolcache.ManagedEnvironment(cache.Current().WithContext(t.Context()))
 			if environment["GOCACHE"] != cache.root || !strings.Contains(environment["GOCACHEPROG"], toolcache.ProgramArgument) {
 				t.Fatalf("worker cache environment = %v", environment)
 			}
@@ -788,13 +788,13 @@ func TestRunnerBuildCacheSelection(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			secondCache, err := resolveRunnerBuildCache(t.Context(), cfg, secondProject, temporaryRoots, func(context.Context) (toolcache.Paths, error) {
+			secondCache, err := Resolve(t.Context(), cfg, secondProject, temporaryRoots, func(context.Context) (toolcache.Paths, error) {
 				return toolcache.Paths{Build: root, Modules: modulePath}, nil
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			secondEnvironment := toolcache.ManagedEnvironment(secondCache.current().WithContext(t.Context()))
+			secondEnvironment := toolcache.ManagedEnvironment(secondCache.Current().WithContext(t.Context()))
 			if secondEnvironment["GOCACHE"] == environment["GOCACHE"] {
 				t.Fatal("distinct Hub projects share a writable Go build cache")
 			}
@@ -819,14 +819,14 @@ func TestRunnerBuildCacheSelection(t *testing.T) {
 			}
 			for _, identity := range []string{"identity.json", "second.json", "replacement.json"} {
 				t.Run(identity, func(t *testing.T) {
-					cfg.Global.Client.IdentityFile = filepath.Join(base, identity)
-					participant, err := resolveRunnerBuildCache(t.Context(), cfg, project, temporaryRoots, func(context.Context) (toolcache.Paths, error) {
+					cfg.Client.IdentityFile = filepath.Join(base, identity)
+					participant, err := Resolve(t.Context(), cfg, project, temporaryRoots, func(context.Context) (toolcache.Paths, error) {
 						return toolcache.Paths{Build: root, Modules: modulePath}, nil
 					})
 					if err != nil || participant == nil || participant.root != cache.root {
 						t.Fatalf("runner identity could not share cache: cache=%+v err=%v", participant, err)
 					}
-					environment := toolcache.ManagedEnvironment(participant.current().WithContext(t.Context()))
+					environment := toolcache.ManagedEnvironment(participant.Current().WithContext(t.Context()))
 					if environment["GOCACHE"] != cache.root || !strings.Contains(environment["GOCACHEPROG"], toolcache.ProgramArgument) {
 						t.Fatalf("participant cache program missing: %v", environment)
 					}
@@ -845,7 +845,7 @@ func TestRunnerBuildCacheSelection(t *testing.T) {
 					if err := participant.trimForVolume(t.Context(), toolcache.Policy{MaxBytes: 1024}, now, func(string) (uint64, uint64, error) { return 5000, 10000, nil }); err != nil {
 						t.Fatal(err)
 					}
-					if report := participant.observe(); report == nil || report.SizeEvictedBytes != 2048 || report.RetainedBytes > 1024 {
+					if report := participant.Observe(); report == nil || report.SizeEvictedBytes != 2048 || report.RetainedBytes > 1024 {
 						t.Fatalf("participant maintenance = %+v", report)
 					}
 				})
@@ -865,7 +865,7 @@ func TestRunnerBuildCacheSelection(t *testing.T) {
 }
 
 func TestRunnerBuildCacheRecoversAfterStartupRefusal(t *testing.T) {
-	if !managedProjectCacheSupported {
+	if !ManagedSupported {
 		t.Skip("managed project caches require Unix ownership checks")
 	}
 	for _, tc := range []struct {
@@ -913,7 +913,7 @@ func TestRunnerBuildCacheRecoversAfterStartupRefusal(t *testing.T) {
 			priorStopped := false
 			verifyCalls := 0
 			var seenOwnership cacheStartupOwnership
-			verifier := &cacheStartupVerifier{
+			verifier := &StartupVerifier{
 				verify: func(_ context.Context, ownership cacheStartupOwnership, _ *cacheStartupProgress, _ int) error {
 					verifyCalls++
 					seenOwnership = ownership
@@ -940,25 +940,25 @@ func TestRunnerBuildCacheRecoversAfterStartupRefusal(t *testing.T) {
 				},
 			}
 
-			if verifier.tryVerify(t.Context(), true) {
+			if verifier.TryVerify(t.Context(), true) {
 				t.Fatal("initial startup verification unexpectedly succeeded")
 			}
 			if verifier.verified.Load() {
 				t.Fatal("verifier latched verified after initial failure")
 			}
 
-			var scan inactiveBuildCaches
-			t.Cleanup(func() { _ = scan.close() })
+			var scan InactiveCaches
+			t.Cleanup(func() { _ = scan.Close() })
 
-			makeProjectCache := func(root string) *runnerBuildCache {
-				return &runnerBuildCache{
+			makeProjectCache := func(root string) *BuildCache {
+				return &BuildCache{
 					inactive:          &scan,
 					inactiveNamespace: func() (string, error) { return namespace, nil },
 					startup:           verifier,
 					resolveNative:     func(context.Context) (toolcache.Paths, error) { return toolcache.Paths{Build: nativeRoot}, nil },
 					activate: func(ctx context.Context) (*toolcache.Managed, string, error) {
-						if !verifier.tryVerify(ctx, false) {
-							return nil, "", errNativeBuildCache
+						if !verifier.TryVerify(ctx, false) {
+							return nil, "", ErrNative
 						}
 						managed, err := toolcache.NewManaged(ctx, root, filepath.Join(base, "identity"))
 						if err != nil {
@@ -974,7 +974,7 @@ func TestRunnerBuildCacheRecoversAfterStartupRefusal(t *testing.T) {
 
 			releaseAttempt := func() {}
 			if tc.activeCurrentRun {
-				releaseAttempt = projectOne.trackAttempt("attempt_current")
+				releaseAttempt = projectOne.TrackAttempt("attempt_current")
 			}
 			defer releaseAttempt()
 
@@ -987,7 +987,7 @@ func TestRunnerBuildCacheRecoversAfterStartupRefusal(t *testing.T) {
 			if err := projectOne.trimForVolume(t.Context(), toolcache.Policy{MaxBytes: 4000}, time.Now(), volume); err != nil {
 				t.Fatalf("native fallback trim failed: %v", err)
 			}
-			if projectOne.current() != nil {
+			if projectOne.Current() != nil {
 				t.Fatal("managed cache activated before prior providers stopped")
 			}
 			if _, err := os.Stat(nativeEntry); !errors.Is(err, os.ErrNotExist) {
@@ -996,7 +996,7 @@ func TestRunnerBuildCacheRecoversAfterStartupRefusal(t *testing.T) {
 			if _, err := os.Stat(inactiveEntry); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("native fallback did not reclaim inactive managed cache under disk pressure: %v", err)
 			}
-			if report := projectOne.observe(); report == nil || report.SizeEvictedBytes != 2048 {
+			if report := projectOne.Observe(); report == nil || report.SizeEvictedBytes != 2048 {
 				t.Fatalf("native fallback report = %+v, want 2048 evicted", report)
 			}
 
@@ -1004,7 +1004,7 @@ func TestRunnerBuildCacheRecoversAfterStartupRefusal(t *testing.T) {
 			if err := projectOne.trimForVolume(t.Context(), toolcache.Policy{MaxBytes: 4000}, time.Now(), func(string) (uint64, uint64, error) { return 5000, 10000, nil }); err != nil {
 				t.Fatalf("recovery trim failed: %v", err)
 			}
-			if projectOne.current() == nil {
+			if projectOne.Current() == nil {
 				t.Fatal("project one did not activate managed cache after prior providers stopped")
 			}
 			if projectOne.root != projectOneRoot {
@@ -1028,7 +1028,7 @@ func TestRunnerBuildCacheRecoversAfterStartupRefusal(t *testing.T) {
 			if err := projectTwo.trimForVolume(t.Context(), toolcache.Policy{MaxBytes: 4000}, time.Now(), func(string) (uint64, uint64, error) { return 5000, 10000, nil }); err != nil {
 				t.Fatalf("project two recovery trim failed: %v", err)
 			}
-			if projectTwo.current() == nil {
+			if projectTwo.Current() == nil {
 				t.Fatal("project two did not activate managed cache after verifier latched")
 			}
 			if verifyCalls != callsAfterFirstRecovery {
@@ -1062,7 +1062,7 @@ func TestCacheStartupVerificationResumesAcrossBoundedTicks(t *testing.T) {
 
 	var providerChecks []string
 	var maxCallsPerTick int
-	verifier := &cacheStartupVerifier{
+	verifier := &StartupVerifier{
 		budget: 3,
 		verify: func(ctx context.Context, ownership cacheStartupOwnership, progress *cacheStartupProgress, budget int) error {
 			remaining := budget
@@ -1085,7 +1085,7 @@ func TestCacheStartupVerificationResumesAcrossBoundedTicks(t *testing.T) {
 	}
 
 	ticks := 0
-	for !verifier.tryVerify(t.Context(), ticks == 0) {
+	for !verifier.TryVerify(t.Context(), ticks == 0) {
 		ticks++
 		if ticks > 10 {
 			t.Fatalf("bounded startup verification did not converge after %d ticks", ticks)
@@ -1117,7 +1117,7 @@ func TestCacheStartupVerificationResumesAcrossBoundedTicks(t *testing.T) {
 }
 
 func TestRunnerBuildCacheActivationDoesNotHoldLocksDuringNetwork(t *testing.T) {
-	if !managedProjectCacheSupported {
+	if !ManagedSupported {
 		t.Skip("managed project caches require Unix ownership checks")
 	}
 	base := t.TempDir()
@@ -1140,7 +1140,7 @@ func TestRunnerBuildCacheActivationDoesNotHoldLocksDuringNetwork(t *testing.T) {
 		}
 	})
 
-	verifier := &cacheStartupVerifier{
+	verifier := &StartupVerifier{
 		verify: func(_ context.Context, _ cacheStartupOwnership, _ *cacheStartupProgress, _ int) error {
 			close(entered)
 			<-release
@@ -1148,12 +1148,12 @@ func TestRunnerBuildCacheActivationDoesNotHoldLocksDuringNetwork(t *testing.T) {
 		},
 	}
 
-	cache := &runnerBuildCache{
+	cache := &BuildCache{
 		startup:       verifier,
 		resolveNative: func(context.Context) (toolcache.Paths, error) { return toolcache.Paths{Build: nativeRoot}, nil },
 		activate: func(ctx context.Context) (*toolcache.Managed, string, error) {
-			if !verifier.tryVerify(ctx, false) {
-				return nil, "", errNativeBuildCache
+			if !verifier.TryVerify(ctx, false) {
+				return nil, "", ErrNative
 			}
 			managed, err := toolcache.NewManaged(ctx, managedRoot, filepath.Join(base, "identity"))
 			if err != nil {
@@ -1170,7 +1170,7 @@ func TestRunnerBuildCacheActivationDoesNotHoldLocksDuringNetwork(t *testing.T) {
 
 	<-entered
 
-	if verifier.tryVerify(t.Context(), false) {
+	if verifier.TryVerify(t.Context(), false) {
 		t.Fatal("concurrent tryVerify succeeded while another verification was in flight")
 	}
 	if !cache.mu.TryLock() {
@@ -1181,7 +1181,7 @@ func TestRunnerBuildCacheActivationDoesNotHoldLocksDuringNetwork(t *testing.T) {
 	if err := cache.trimForVolume(t.Context(), toolcache.Policy{MaxBytes: 4000}, time.Now(), func(string) (uint64, uint64, error) { return 5000, 10000, nil }); err != nil {
 		t.Fatalf("concurrent native maintenance blocked or failed while activation was in flight: %v", err)
 	}
-	if cache.observe() == nil {
+	if cache.Observe() == nil {
 		t.Fatal("concurrent native maintenance did not run while activation was in flight")
 	}
 
@@ -1189,7 +1189,7 @@ func TestRunnerBuildCacheActivationDoesNotHoldLocksDuringNetwork(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("activation trim failed: %v", err)
 	}
-	if cache.current() == nil {
+	if cache.Current() == nil {
 		t.Fatal("managed cache did not activate after verification unblocked")
 	}
 }

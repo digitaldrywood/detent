@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
+	"github.com/digitaldrywood/detent/internal/cli/runnercache"
 	"github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -65,7 +66,7 @@ type sshRunner struct {
 	commitIdentity workspace.CommitIdentity
 	hostHooks      globalconfig.Hooks
 	buildCache     *toolcache.Managed
-	managedCache   *runnerBuildCache
+	managedCache   *runnercache.BuildCache
 	workdir        string
 	projectID      string
 	memory         globalconfig.Memory
@@ -80,7 +81,7 @@ type sshRunner struct {
 
 func (r *sshRunner) currentBuildCache() *toolcache.Managed {
 	if r.managedCache != nil {
-		return r.managedCache.current()
+		return r.managedCache.Current()
 	}
 	return r.buildCache
 }

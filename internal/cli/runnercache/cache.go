@@ -1,4 +1,4 @@
-package cli
+package runnercache
 
 import (
 	"context"
@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -24,12 +25,12 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-type runnerBuildCache struct {
+type BuildCache struct {
 	cache             atomic.Pointer[toolcache.Managed]
 	root              string
-	inactive          *inactiveBuildCaches
+	inactive          *InactiveCaches
 	inactiveNamespace func() (string, error)
-	startup           *cacheStartupVerifier
+	startup           *StartupVerifier
 	activate          func(context.Context) (*toolcache.Managed, string, error)
 	resolveNative     func(context.Context) (toolcache.Paths, error)
 	lintRoot          func() string
@@ -39,20 +40,20 @@ type runnerBuildCache struct {
 	report            atomic.Pointer[toolcache.Report]
 }
 
-func newRunnerBuildCache(managed *toolcache.Managed, root string, inactive *inactiveBuildCaches) *runnerBuildCache {
-	cache := &runnerBuildCache{root: root, inactive: inactive}
+func newRunnerBuildCache(managed *toolcache.Managed, root string, inactive *InactiveCaches) *BuildCache {
+	cache := &BuildCache{root: root, inactive: inactive}
 	cache.cache.Store(managed)
 	return cache
 }
 
-func (c *runnerBuildCache) current() *toolcache.Managed {
+func (c *BuildCache) Current() *toolcache.Managed {
 	if c == nil {
 		return nil
 	}
 	return c.cache.Load()
 }
 
-func (c *runnerBuildCache) trackAttempt(attemptID string) func() {
+func (c *BuildCache) TrackAttempt(attemptID string) func() {
 	if c == nil || c.startup == nil || c.cache.Load() != nil {
 		return func() {}
 	}
@@ -92,7 +93,7 @@ type cacheStartupOwnership struct {
 	attempts map[string]struct{}
 }
 
-type cacheStartupVerifier struct {
+type StartupVerifier struct {
 	verify    func(context.Context, cacheStartupOwnership, *cacheStartupProgress, int) error
 	leases    func() map[tracker.LeaseID]struct{}
 	logger    *slog.Logger
@@ -104,8 +105,8 @@ type cacheStartupVerifier struct {
 	verified  atomic.Bool
 }
 
-func newCacheStartupVerifier(client *api.Client, leases func() map[tracker.LeaseID]struct{}, logger *slog.Logger) *cacheStartupVerifier {
-	return &cacheStartupVerifier{
+func NewStartupVerifier(client *api.Client, leases func() map[tracker.LeaseID]struct{}, logger *slog.Logger) *StartupVerifier {
+	return &StartupVerifier{
 		verify: func(ctx context.Context, ownership cacheStartupOwnership, progress *cacheStartupProgress, budget int) error {
 			return verifyCacheStartupBounded(ctx, client, ownership, progress, budget)
 		},
@@ -115,7 +116,7 @@ func newCacheStartupVerifier(client *api.Client, leases func() map[tracker.Lease
 	}
 }
 
-func (v *cacheStartupVerifier) trackAttempt(attemptID string) func() {
+func (v *StartupVerifier) trackAttempt(attemptID string) func() {
 	if v == nil || attemptID == "" {
 		return func() {}
 	}
@@ -139,7 +140,7 @@ func (v *cacheStartupVerifier) trackAttempt(attemptID string) func() {
 	}
 }
 
-func (v *cacheStartupVerifier) ownership() cacheStartupOwnership {
+func (v *StartupVerifier) ownership() cacheStartupOwnership {
 	var owned cacheStartupOwnership
 	if v.leases != nil {
 		owned.leases = v.leases()
@@ -155,7 +156,7 @@ func (v *cacheStartupVerifier) ownership() cacheStartupOwnership {
 	return owned
 }
 
-func (v *cacheStartupVerifier) tryVerify(ctx context.Context, initial bool) bool {
+func (v *StartupVerifier) TryVerify(ctx context.Context, initial bool) bool {
 	if v == nil || v.verified.Load() {
 		return true
 	}
@@ -184,10 +185,10 @@ func (v *cacheStartupVerifier) tryVerify(ctx context.Context, initial bool) bool
 	return true
 }
 
-var errNativeBuildCache = errors.New("runner uses the native Go build cache")
+var ErrNative = errors.New("runner uses the native Go build cache")
 
-func managedBuildCacheRequested(cfg BootConfig) bool {
-	return managedProjectCacheSupported && cfg.Global.Client.Configured() && cfg.Global.Client.IdentityFile != "" && os.Getenv("GOCACHEPROG") == ""
+func Requested(cfg globalconfig.Config) bool {
+	return ManagedSupported && cfg.Client.Configured() && cfg.Client.IdentityFile != "" && os.Getenv("GOCACHEPROG") == ""
 }
 
 func verifyCacheStartupBounded(ctx context.Context, client *api.Client, ownership cacheStartupOwnership, progress *cacheStartupProgress, budget int) error {
@@ -331,29 +332,29 @@ func verifyCacheWorkersBounded(ctx context.Context, inventory func(context.Conte
 	}
 }
 
-func resolveRunnerBuildCache(ctx context.Context, cfg BootConfig, native *api.NativeClient, temporaryRoots []string, resolve func(context.Context) (toolcache.Paths, error)) (*runnerBuildCache, error) {
-	if !managedBuildCacheRequested(cfg) {
-		return nil, errNativeBuildCache
+func Resolve(ctx context.Context, cfg globalconfig.Config, native *api.NativeClient, temporaryRoots []string, resolve func(context.Context) (toolcache.Paths, error)) (*BuildCache, error) {
+	if !Requested(cfg) {
+		return nil, ErrNative
 	}
 	paths, err := resolve(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if paths.Build == "off" || paths.Program != "" {
-		return nil, errNativeBuildCache
+		return nil, ErrNative
 	}
 	if native == nil || !filepath.IsAbs(paths.Build) {
 		return nil, errors.New("managed Go build cache requires a Hub project and an absolute cache path")
 	}
-	namespace, err := projectCacheNamespace(paths, cfg.Global.WorkspaceRoot, temporaryRoots, os.Lstat)
+	namespace, err := Namespace(paths, cfg.WorkspaceRoot, temporaryRoots, os.Lstat)
 	if err != nil {
 		return nil, err
 	}
-	root := projectBuildCachePath(namespace, cfg.Global.Client.URL, native.Scope())
+	root := ProjectPath(namespace, cfg.Client.URL, native.Scope())
 	if err := prepareProjectCacheDirectories(namespace, root); err != nil {
 		return nil, err
 	}
-	owner, err := filepath.Abs(cfg.Global.Client.IdentityFile)
+	owner, err := filepath.Abs(cfg.Client.IdentityFile)
 	if err != nil {
 		return nil, err
 	}
@@ -368,12 +369,12 @@ func resolveRunnerBuildCache(ctx context.Context, cfg BootConfig, native *api.Na
 	return buildCache, nil
 }
 
-func projectBuildCachePath(namespace, hub, scope string) string {
+func ProjectPath(namespace, hub, scope string) string {
 	key := sha256.Sum256([]byte(hub + "\x00" + scope))
 	return filepath.Join(namespace, hex.EncodeToString(key[:]))
 }
 
-func runnerCacheTemporaryRoots() []string {
+func TemporaryRoots() []string {
 	return []string{"/tmp", "/var/tmp", os.TempDir()}
 }
 
@@ -395,7 +396,7 @@ func (lookup cachePathLookup) memoized() cachePathLookup {
 	}
 }
 
-func projectCacheNamespace(paths toolcache.Paths, workspaceRoot string, temporaryRoots []string, lookup cachePathLookup) (string, error) {
+func Namespace(paths toolcache.Paths, workspaceRoot string, temporaryRoots []string, lookup cachePathLookup) (string, error) {
 	lookup = lookup.memoized()
 	var tempRoots []string
 	for _, root := range temporaryRoots {
@@ -561,7 +562,7 @@ func (lookup cachePathLookup) sameDirectory(root, path string) bool {
 	return true
 }
 
-func (c *runnerBuildCache) maintain(ctx context.Context, policy toolcache.Policy, now time.Time) error {
+func (c *BuildCache) Maintain(ctx context.Context, policy toolcache.Policy, now time.Time) error {
 	return c.trimForVolume(ctx, policy, now, func(path string) (uint64, uint64, error) {
 		free, freeErr := toolcache.FreeBytes(path)
 		capacity, capacityErr := toolcache.CapacityBytes(path)
@@ -569,7 +570,7 @@ func (c *runnerBuildCache) maintain(ctx context.Context, policy toolcache.Policy
 	})
 }
 
-func (c *runnerBuildCache) observe() *toolcache.Report {
+func (c *BuildCache) Observe() *toolcache.Report {
 	if c == nil {
 		return nil
 	}
@@ -581,7 +582,7 @@ func (c *runnerBuildCache) observe() *toolcache.Report {
 	return &copy
 }
 
-func (c *runnerBuildCache) trimForVolume(ctx context.Context, policy toolcache.Policy, now time.Time, volume func(string) (uint64, uint64, error)) error {
+func (c *BuildCache) trimForVolume(ctx context.Context, policy toolcache.Policy, now time.Time, volume func(string) (uint64, uint64, error)) error {
 	if c == nil {
 		return nil
 	}
@@ -596,7 +597,7 @@ func (c *runnerBuildCache) trimForVolume(ctx context.Context, policy toolcache.P
 					c.cache.Store(activated)
 				}
 				c.mu.Unlock()
-			} else if err != nil && !errors.Is(err, errNativeBuildCache) {
+			} else if err != nil && !errors.Is(err, ErrNative) {
 				slog.Warn("activate managed Go build cache", "error", err)
 			}
 		}()
@@ -661,7 +662,7 @@ func (c *runnerBuildCache) trimForVolume(ctx context.Context, policy toolcache.P
 	return err
 }
 
-func (c *runnerBuildCache) trimNativeForVolume(ctx context.Context, policy toolcache.Policy, now time.Time, volume func(string) (uint64, uint64, error)) (string, error) {
+func (c *BuildCache) trimNativeForVolume(ctx context.Context, policy toolcache.Policy, now time.Time, volume func(string) (uint64, uint64, error)) (string, error) {
 	resolve := c.resolveNative
 	if resolve == nil {
 		resolve = toolcache.Resolve
@@ -705,4 +706,80 @@ func (c *runnerBuildCache) trimNativeForVolume(ctx context.Context, policy toolc
 		"pressure_reclaim_bytes", pressureReclaim, "free_bytes_before", freeBefore,
 		"free_bytes_after", freeAfter, "disk_observation_error", errors.Join(freeBeforeErr, freeAfterErr))
 	return paths.Build, err
+}
+
+func (c *BuildCache) Root() string {
+	if c == nil {
+		return ""
+	}
+	return c.root
+}
+
+func NewRemoteProjectBuildCache(
+	ctx context.Context,
+	startup *StartupVerifier,
+	inactive *InactiveCaches,
+	activate func(context.Context) (*toolcache.Managed, string, error),
+) (*BuildCache, error) {
+	if startup == nil || startup.verified.Load() {
+		managed, root, err := activate(ctx)
+		if err != nil {
+			return nil, err
+		}
+		cache := newRunnerBuildCache(managed, root, inactive)
+		cache.startup = startup
+		cache.lintRoot = toolcache.ResolveLintCache
+		return cache, nil
+	}
+	cache := newRunnerBuildCache(nil, "", inactive)
+	cache.startup = startup
+	cache.activate = activate
+	cache.lintRoot = toolcache.ResolveLintCache
+	return cache, nil
+}
+
+func StorageConstraint(ctx context.Context, cfg globalconfig.Config) string {
+	paths, err := toolcache.Resolve(ctx)
+	if err != nil {
+		return "Host storage is unavailable; waiting for a storage observation."
+	}
+	if ManagedSupported && cfg.Client.Configured() && cfg.Client.IdentityFile != "" && paths.Build != "off" && paths.Program == "" {
+		root, err := Namespace(paths, cfg.WorkspaceRoot, TemporaryRoots(), os.Lstat)
+		if err != nil {
+			return "Host storage is unavailable; waiting for a storage observation."
+		}
+		return StorageConstraintForPaths(cfg, paths, storageVolume, root)
+	}
+	return StorageConstraintForPaths(cfg, paths, storageVolume)
+}
+
+func storageVolume(root string) (uint64, uint64, error) {
+	free, err := toolcache.FreeBytes(root)
+	if err != nil {
+		return 0, 0, err
+	}
+	total, err := toolcache.CapacityBytes(root)
+	return free, total, err
+}
+
+func StorageConstraintForPaths(cfg globalconfig.Config, paths toolcache.Paths, volume func(string) (uint64, uint64, error), managedRoots ...string) string {
+	roots := []string{paths.Build, cfg.WorkspaceRoot}
+	if cfg.WorkspaceRoot == "" {
+		roots = append(roots, filepath.Dir(cfg.Path))
+	}
+	roots = append(roots, managedRoots...)
+	for _, root := range roots {
+		if root == "" || root == "off" {
+			continue
+		}
+		free, total, err := volume(root)
+		if err != nil {
+			return "Host storage is unavailable; waiting for a storage observation."
+		}
+		reserve := toolcache.Policy{}.NormalizedForCapacity(total).MaxBytes
+		if free < uint64(reserve) {
+			return fmt.Sprintf("Host storage has %s free below the %s reserve; waiting for disk space.", toolcache.FormatBytes(int64(min(free, 1<<63-1))), toolcache.FormatBytes(reserve))
+		}
+	}
+	return ""
 }
