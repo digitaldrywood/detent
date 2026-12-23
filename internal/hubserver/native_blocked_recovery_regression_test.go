@@ -560,7 +560,15 @@ func seedProgressComments(t *testing.T, f *nativeFixture, worker string, lease t
 	if total <= 1 {
 		return
 	}
-	if _, err := usagePostgresAdmin(t, f.service).ExecContext(t.Context(), `
+	admin := usagePostgresAdmin(t, f.service)
+	extra := total - 1
+	content := eventstore.NewContent(f.service.RunDetailStore())
+	tx, err := admin.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("begin seed progress comments tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(t.Context(), `
 		INSERT INTO native_comments (
 			record_id, created_at, updated_at, revision, organization_id, id, project_id, work_item_id,
 			sequence, body_object_key, actor_kind, actor_principal_id, edited_by_kind, edited_by_principal_id,
@@ -575,7 +583,51 @@ func seedProgressComments(t *testing.T, f *nativeFixture, worker string, lease t
 			deleted, source_revision, source_scheduled, source_observed_at
 		FROM native_comments, generate_series(1, $3) AS g
 		WHERE organization_id = $1 AND id = $2
-	`, f.project.OrganizationID, first.ID, total-1); err != nil {
+	`, f.project.OrganizationID, first.ID, extra); err != nil {
 		t.Fatalf("seed progress comments: %v", err)
+	}
+	stmt, err := tx.PrepareContext(t.Context(), `
+		INSERT INTO collaboration_versions (
+			organization_id, project_id, work_item_id, record_id, revision,
+			payload_object_key, payload_sha256, payload_bytes, payload_content_bytes
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	`)
+	if err != nil {
+		t.Fatalf("prepare seed collaboration_versions: %v", err)
+	}
+	defer stmt.Close()
+	for g := 1; g <= extra; g++ {
+		cloned := first
+		cloned.ID = fmt.Sprintf("cmt_seed_%024d", g)
+		cloned.Sequence = first.Sequence + int64(g)
+		raw, err := json.Marshal(cloned)
+		if err != nil {
+			t.Fatalf("marshal seeded comment %d: %v", g, err)
+		}
+		version, err := content.PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{
+			OrganizationID: f.project.OrganizationID,
+			ProjectID:      f.project.ID,
+			WorkItemID:     first.WorkItemID,
+			RecordID:       cloned.ID,
+			Revision:       int64(cloned.Revision),
+		}, raw)
+		if err != nil {
+			t.Fatalf("prepare seeded comment version %d: %v", g, err)
+		}
+		if _, err := stmt.ExecContext(t.Context(),
+			version.OrganizationID, version.ProjectID, version.WorkItemID, version.RecordID, version.Revision,
+			version.PayloadObjectKey, version.PayloadSHA256, version.PayloadBytes, version.PayloadContentBytes,
+		); err != nil {
+			t.Fatalf("insert seeded comment version %d: %v", g, err)
+		}
+	}
+	if _, err := tx.ExecContext(t.Context(), `
+		UPDATE issues SET event_sequence = event_sequence + $4
+		WHERE organization_id = $1 AND project_id = $2 AND native_id = $3
+	`, f.project.OrganizationID, f.project.ID, first.WorkItemID, extra); err != nil {
+		t.Fatalf("advance issue event sequence: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit seed progress comments tx: %v", err)
 	}
 }

@@ -145,8 +145,8 @@ func TestReportsShippedPopulation(t *testing.T) {
 							t.Fatal(err)
 						}
 						for name, summary := range map[string]*tracker.NativeWorkSummary{"board": testBoardWork(board), "work": work.Work} {
-							if summary == nil || summary.Completed != report.Completion.Done || summary.Cancelled != report.Completion.Cancelled {
-								t.Errorf("%s summary=%+v, reports shipped=%d cancelled=%d", name, summary, report.Completion.Done, report.Completion.Cancelled)
+							if summary == nil || summary.Done != report.Completion.Done || summary.Completed != report.Completion.Shipped || summary.Cancelled != report.Completion.Cancelled {
+								t.Errorf("%s summary=%+v, reports done=%d shipped=%d cancelled=%d", name, summary, report.Completion.Done, report.Completion.Shipped, report.Completion.Cancelled)
 							}
 						}
 					})
@@ -385,7 +385,7 @@ func TestReportsShippedPopulation(t *testing.T) {
 					t.Fatal(err)
 				}
 				for name, summary := range map[string]*tracker.NativeWorkSummary{"board": testBoardWork(board), "work": work.Work} {
-					if summary == nil || summary.Completed != dayReport.Completion.Done || summary.Cancelled != dayReport.Completion.Cancelled {
+					if summary == nil || summary.Done != dayReport.Completion.Done || summary.Completed != dayReport.Completion.Shipped || summary.Cancelled != dayReport.Completion.Cancelled {
 						t.Fatalf("%s summary=%+v reports=%+v", name, summary, dayReport.Completion)
 					}
 				}
