@@ -65,15 +65,7 @@ type HostedReportsReport struct {
 	PriorFailed   *int                                 `json:"previous_failed,omitempty"`
 	Unavailable   []string                             `json:"unavailable"`
 	PriorRecorded bool                                 `json:"prior_recorded"`
-	firstTry      reportsRatio
-	priorFirst    reportsRatio
-	// firstTryMissing and priorFirstMissing mark a rate that had landings
-	// to measure but could not be computed, as opposed to having none.
-	firstTryMissing   bool
-	priorFirstMissing bool
 }
-
-type reportsRatio struct{ part, total int }
 
 func reportReworkClasses(returns []qualityReturn, attempts []NativeAnalyticsAttempt, usage map[string][]usagereport.Row) []ReportClassTotal {
 	classes := newReportClassAccumulator()

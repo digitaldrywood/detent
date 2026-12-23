@@ -28,7 +28,6 @@ type reportsPrior struct {
 	ReworkPercent         *float64           `json:"rework_percent"`
 	InfrastructureReturns *int               `json:"infrastructure_returns,omitempty"`
 	LaneSeconds           map[string]float64 `json:"lane_seconds"`
-	rework                reportsRatio
 }
 
 func reportsOpenAt(issue reportsOpenIssue, states map[string]tracker.NativeState, at time.Time) (string, bool) {
