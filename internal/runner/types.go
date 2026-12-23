@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -616,6 +617,7 @@ type RunRequest struct {
 	attemptDiffBase           string
 	validationEvidenceSource  AttemptDiffSource
 	reviewSource              func(context.Context, *RunResult, *retainedReviewWorkspace) (string, error)
+	reviewMemory              *nativeReviewMemory
 	restoredReviewInstruction string
 	restoredReviewHandoff     *freshSessionHandoff
 	retainedReview            *retainedReviewWorkspace
@@ -695,8 +697,82 @@ type retainedReviewWorkspace struct {
 	message    string
 }
 
+type reviewRoundState struct {
+	Role             string
+	Resume           AgentResume
+	LastThreadTotal  *runobserve.AgentTokenCounts
+	BackendID        string
+	BackendKind      string
+	ProviderIdentity string
+	Model            string
+	WorkspacePath    string
+	VersionID        string
+	BaseSHA          string
+	HeadSHA          string
+	PolicyDigest     string
+	Verdict          string
+	Summary          string
+	Findings         []gate.Finding
+}
+
+func (s reviewRoundState) clone() reviewRoundState {
+	cloned := s
+	cloned.LastThreadTotal = runobserve.CloneAgentTokenCounts(s.LastThreadTotal)
+	if len(s.Findings) > 0 {
+		cloned.Findings = append([]gate.Finding(nil), s.Findings...)
+	}
+	return cloned
+}
+
+type nativeReviewMemory struct {
+	mu         sync.Mutex
+	implReview *reviewRoundState
+	validator  *reviewRoundState
+}
+
+func (m *nativeReviewMemory) take(role string) *reviewRoundState {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var slot **reviewRoundState
+	switch role {
+	case RoleReview:
+		slot = &m.implReview
+	case RoleValidator:
+		slot = &m.validator
+	default:
+		return nil
+	}
+	if *slot == nil {
+		return nil
+	}
+	copied := (*slot).clone()
+	(*slot).Resume = AgentResume{}
+	(*slot).LastThreadTotal = nil
+	return &copied
+}
+
+func (m *nativeReviewMemory) save(state reviewRoundState) {
+	if m == nil || strings.TrimSpace(state.HeadSHA) == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	copied := state.clone()
+	switch state.Role {
+	case RoleReview:
+		m.implReview = &copied
+	case RoleValidator:
+		m.validator = &copied
+	}
+}
+
 type ValidatorRequest struct {
 	retainedReview       *retainedReviewWorkspace
+	priorReview          *reviewRoundState
+	completedReview      *reviewRoundState
 	usageExecution       Execution
 	workAttemptID        int64
 	generation           uint64

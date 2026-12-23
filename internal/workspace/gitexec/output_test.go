@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
@@ -198,5 +199,32 @@ func TestReadPublicationSourcePreservesFailureDiagnostics(t *testing.T) {
 	got, err := ReadPublicationSource(ctx, t.TempDir(), "cat-file", "blob", "missing")
 	if got != "" || !errors.Is(err, readErr) || ErrorOutput(err) != "missing Git object" {
 		t.Fatalf("read output = %q, error = %v, diagnostics = %q", got, err, ErrorOutput(err))
+	}
+}
+
+func TestReadPublicationSourceWithinLimitIsolatesEnvAndSetsDir(t *testing.T) {
+	t.Setenv("GIT_DIR", "/nonexistent/poisoned-git-dir")
+	dir := t.TempDir()
+	var gotDir string
+	var gotEnv []string
+	ctx := commandshell.WithCommandStarter(t.Context(), func(_ context.Context, cmd *exec.Cmd) (func() error, error) {
+		gotDir = cmd.Dir
+		gotEnv = append([]string(nil), cmd.Env...)
+		if _, err := cmd.Stdout.Write([]byte("small delta")); err != nil {
+			return nil, err
+		}
+		return func() error { return nil }, nil
+	})
+	got, truncated, err := ReadPublicationSourceWithinLimit(ctx, dir, 64, "diff", "a", "b")
+	if err != nil || truncated || got != "small delta" {
+		t.Fatalf("ReadPublicationSourceWithinLimit() = (%q, %t, %v), want (small delta, false, nil)", got, truncated, err)
+	}
+	if gotDir != dir {
+		t.Fatalf("cmd.Dir = %q, want %q", gotDir, dir)
+	}
+	for _, entry := range gotEnv {
+		if strings.HasPrefix(entry, "GIT_DIR=") {
+			t.Fatalf("cmd.Env leaked ambient GIT_DIR: %q", entry)
+		}
 	}
 }
