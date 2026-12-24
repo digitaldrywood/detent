@@ -564,6 +564,7 @@ func newChangePolicyPostgresTenantFixture(t *testing.T, repository tenantstore.R
 		BillingRepository: repository,
 		TenantRepository:  repository,
 		RunDetails:        details,
+		SecretKeys:        secretTestKeys(t, "1", "1"),
 		Hosted: &hostedplans.HostedConfig{
 			Plans:                &plans,
 			OrganizationID:       string(organization),
@@ -678,6 +679,9 @@ func TestChangeVersionRecordPublishesRunningSource(t *testing.T) {
 
 func testChangeVersionRecordPublication(t *testing.T, running bool, repository tenantstore.Repository, f hostedSecurityFixture, owner hostedSecurityUser, admin *sql.DB, details *memoryRunDetails, reviewModes ...string) {
 	service := f.service
+	if err := service.stopGitHubWebhookMaintenance(); err != nil {
+		t.Fatal(err)
+	}
 	originalPostgres, originalAccess, originalTenant := service.database.postgres, service.config.AccessRepository, service.config.TenantRepository
 	service.database.postgres = repository.(*postgres.Repository)
 	service.config.AccessRepository = repository
@@ -686,9 +690,6 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 		service.database.postgres, service.config.AccessRepository, service.config.TenantRepository = originalPostgres, originalAccess, originalTenant
 	})
 	orgID, projectID := tracker.OrganizationID(service.config.Hosted.OrganizationID), f.project
-	originalKeys := service.config.SecretKeys
-	service.config.SecretKeys = secretTestKeys(t, "1", "1")
-	t.Cleanup(func() { service.config.SecretKeys = originalKeys })
 	cursorEnvelope, err := service.config.SecretKeys.Seal(bytes.Repeat([]byte{0x35}, 32), accessstore.SecretAAD(orgID, "", accessstore.NativeCursorKeyKind))
 	if err != nil {
 		t.Fatal(err)
@@ -1509,7 +1510,7 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 	detailResponse = f.request(t, owner, http.MethodGet, changePath, nil)
 	requireNativeStatus(t, detailResponse, http.StatusOK)
 	decodeHubResponse(t, detailResponse, &detail)
-	if err := service.populateChangeColumns(t.Context()); err != nil {
+	if _, _, err := service.populateChangeReviewColumnsBudget(t.Context(), corestore.MaxPageSize); err != nil {
 		t.Fatal(err)
 	}
 	approveNext := tracker.ReviewChange{Mutation: tracker.Mutation{IdempotencyKey: "approve-next-version"}, ExpectedRevision: detail.Change.Revision, ExpectedVersionID: nextVersion.ID, Decision: "approved", Body: "Reviewed current source"}
@@ -1893,9 +1894,11 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 	details.data[canonical.PayloadObjectKey] = canonicalPayload
 	details.mu.Unlock()
 	requireUnchanged("missing canonical Change payload")
+	type movedChangePayloadContextKey struct{}
 	movedStore := &changeReadInterceptionStore{
 		DetailStore: originalRunDetails,
 		key:         canonical.PayloadObjectKey,
+		ctxKey:      movedChangePayloadContextKey{},
 		afterRead: func(ctx context.Context) error {
 			content := eventstore.NewContent(originalRunDetails)
 			current, err := content.Change(ctx, canonical)
@@ -1921,9 +1924,11 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 	}
 	service.config.RunDetails = movedStore
 	movedClaim := landingEvent("landing-moved-payload", 5, landedClaim)
-	movedResponse := performHubAPIRequest(t, service, http.MethodPost, eventsPath, workerToken, movedClaim)
+	movedRequest := newHubAPIRequest(t, http.MethodPost, eventsPath, workerToken, movedClaim).WithContext(context.WithValue(t.Context(), movedChangePayloadContextKey{}, true))
+	movedResponse := httptest.NewRecorder()
+	service.Handler().ServeHTTP(movedResponse, movedRequest)
 	service.config.RunDetails = originalRunDetails
-	if movedStore.afterRead != nil {
+	if movedStore.pending() {
 		t.Fatal("canonical Change payload did not move during the landed claim")
 	}
 	var unavailable struct{ Code string }
