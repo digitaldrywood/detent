@@ -95,6 +95,107 @@ func (e nativeOperatorExecutor) executeTriageTool(ctx context.Context, call oper
 		}
 		return operatortool.EncodeResult(resp)
 
+	case operatortool.UpdateTriageSession:
+		req, err := operatortool.DecodeUpdateTriageSession(call.Arguments)
+		if err != nil {
+			return operatortool.Result{}, err
+		}
+		scope, err := e.resolveTriageMCPScope(ctx, req.ProjectID, call.Name)
+		if err != nil {
+			return operatortool.Result{}, err
+		}
+		session, err := e.service.triageSessions().Update(ctx, scope, req.SessionID, TriageUpdateRequest{
+			Title:  req.Title,
+			Status: req.Status,
+		})
+		if err != nil {
+			return operatortool.Result{}, safeNativeWorkError(err)
+		}
+		return operatortool.EncodeResult(map[string]any{"session": session})
+
+	case operatortool.UpdateTriageItemStage:
+		req, err := operatortool.DecodeUpdateTriageItemStage(call.Arguments)
+		if err != nil {
+			return operatortool.Result{}, err
+		}
+		scope, err := e.resolveTriageMCPScope(ctx, req.ProjectID, call.Name)
+		if err != nil {
+			return operatortool.Result{}, err
+		}
+		item, err := e.service.triageSessions().UpdateItemStage(ctx, scope, req.SessionID, req.WorkItemID, TriageStageEditRequest{
+			StagedAction:          req.StagedAction,
+			StagedTargetProjectID: req.StagedTargetProjectID,
+			StagedPriority:        req.StagedPriority,
+			StagedNote:            req.StagedNote,
+			DecisionOrigin:        req.DecisionOrigin,
+		})
+		if err != nil {
+			return operatortool.Result{}, safeNativeWorkError(err)
+		}
+		return operatortool.EncodeResult(map[string]any{"item": item})
+
+	case operatortool.ClearTriageBucket:
+		req, err := operatortool.DecodeClearTriageBucket(call.Arguments)
+		if err != nil {
+			return operatortool.Result{}, err
+		}
+		scope, err := e.resolveTriageMCPScope(ctx, req.ProjectID, call.Name)
+		if err != nil {
+			return operatortool.Result{}, err
+		}
+		if err := e.service.triageSessions().ClearBucket(ctx, scope, req.SessionID, req.BucketKey); err != nil {
+			return operatortool.Result{}, safeNativeWorkError(err)
+		}
+		session, err := e.service.triageSessions().GetSummary(ctx, scope, req.SessionID)
+		if err != nil {
+			return operatortool.Result{}, safeNativeWorkError(err)
+		}
+		return operatortool.EncodeResult(map[string]any{
+			"session":    session,
+			"bucket_key": req.BucketKey,
+		})
+
+	case operatortool.ApplyTriageSession:
+		req, err := operatortool.DecodeApplyTriageSession(call.Arguments)
+		if err != nil {
+			return operatortool.Result{}, err
+		}
+		scope, err := e.resolveTriageMCPScope(ctx, req.ProjectID, call.Name)
+		if err != nil {
+			return operatortool.Result{}, err
+		}
+		resp, err := e.service.triageSessions().Apply(ctx, scope, req.SessionID, TriageApplyRequest{
+			RequestID:       req.RequestID,
+			BucketKey:       req.BucketKey,
+			WorkItemIDs:     req.WorkItemIDs,
+			RetryFailedOnly: req.RetryFailedOnly,
+			Revisions:       req.Revisions,
+			ExpectedActions: req.ExpectedActions,
+		})
+		if err != nil {
+			return operatortool.Result{}, safeNativeWorkError(err)
+		}
+		return operatortool.EncodeResult(resp)
+
+	case operatortool.AnalyzeTriageSession:
+		req, err := operatortool.DecodeAnalyzeTriageSession(call.Arguments)
+		if err != nil {
+			return operatortool.Result{}, err
+		}
+		scope, err := e.resolveTriageMCPScope(ctx, req.ProjectID, call.Name)
+		if err != nil {
+			return operatortool.Result{}, err
+		}
+		resp, err := e.service.triageSessions().AnalyzeWithLunaSummary(ctx, scope, req.SessionID, TriageAnalyzeRequest{
+			Scope: req.Scope,
+			Limit: req.Limit,
+			Focus: req.Focus,
+		})
+		if err != nil {
+			return operatortool.Result{}, safeNativeWorkError(err)
+		}
+		return operatortool.EncodeResult(resp)
+
 	case operatortool.ListTriageSessions:
 		req, err := operatortool.DecodeListTriageSessions(call.Arguments)
 		if err != nil {

@@ -154,6 +154,12 @@ type TriageAnalyzeRequest struct {
 	Focus string `json:"focus,omitempty"`
 }
 
+type TriageAnalyzeSummaryResponse struct {
+	Session       corestore.TriageSession `json:"session"`
+	AnalyzedCount int                     `json:"analyzed_count"`
+	UpsertedCount int                     `json:"upserted_count"`
+}
+
 func (s *Service) authorizeTriageScope(ctx context.Context, r accessstore.Reader, scope hubscope.NativeScope) error {
 	if scope.Credential.HostedRole == "reporter" {
 		return operatortool.ErrAccessDenied
@@ -745,6 +751,35 @@ func triageIssueSummaryFromNative(issue tracker.NativeIssue) TriageIssueSummary 
 		CreatedAt:  issue.CreatedAt.UTC(),
 		UpdatedAt:  issue.UpdatedAt.UTC(),
 	}
+}
+
+func (s *Service) GetSummary(ctx context.Context, scope hubscope.NativeScope, sessionID string) (corestore.TriageSession, error) {
+	if s.deps.Repository() == nil {
+		return corestore.TriageSession{}, hubapi.NativeWorkItemStorageUnavailable()
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return corestore.TriageSession{}, hubapi.NativePublicInvalid("session_id is required")
+	}
+	var session corestore.TriageSession
+	if err := s.deps.Repository().ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if err := s.authorizeTriageScope(ctx, r, scope); err != nil {
+			return err
+		}
+		tr, ok := r.(corestore.TriageSessionReader)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
+		}
+		var err error
+		session, err = tr.GetTriageSessionSummary(ctx, scope.Project, sessionID)
+		return err
+	}); err != nil {
+		if errors.Is(err, corestore.ErrNotFound) {
+			return corestore.TriageSession{}, hubapi.NativeNotFound()
+		}
+		return corestore.TriageSession{}, err
+	}
+	return session, nil
 }
 
 func (s *Service) Update(ctx context.Context, scope hubscope.NativeScope, sessionID string, req TriageUpdateRequest) (corestore.TriageSession, error) {
@@ -1617,9 +1652,20 @@ type LunaTriageProposal struct {
 }
 
 func (s *Service) AnalyzeWithLuna(ctx context.Context, scope hubscope.NativeScope, sessionID string, req TriageAnalyzeRequest) (TriageSessionResponse, error) {
+	if _, err := s.AnalyzeWithLunaSummary(ctx, scope, sessionID, req); err != nil {
+		return TriageSessionResponse{}, err
+	}
+	return s.Get(ctx, scope, sessionID)
+}
+
+func (s *Service) AnalyzeWithLunaSummary(ctx context.Context, scope hubscope.NativeScope, sessionID string, req TriageAnalyzeRequest) (TriageAnalyzeSummaryResponse, error) {
+	session, err := s.GetSummary(ctx, scope, sessionID)
+	if err != nil {
+		return TriageAnalyzeSummaryResponse{}, err
+	}
 	backend, model, err := s.deps.LunaBackend()
 	if err != nil {
-		return TriageSessionResponse{}, err
+		return TriageAnalyzeSummaryResponse{}, err
 	}
 	limit := req.Limit
 	if limit <= 0 || limit > corestore.TriageLunaSliceMax {
@@ -1631,10 +1677,14 @@ func (s *Service) AnalyzeWithLuna(ctx context.Context, scope hubscope.NativeScop
 	}
 	issues, err := s.loadBacklogSlice(ctx, scope, scopeFilter, limit)
 	if err != nil {
-		return TriageSessionResponse{}, err
+		return TriageAnalyzeSummaryResponse{}, err
 	}
 	if len(issues) == 0 {
-		return s.Get(ctx, scope, sessionID)
+		return TriageAnalyzeSummaryResponse{
+			Session:       session,
+			AnalyzedCount: 0,
+			UpsertedCount: 0,
+		}, nil
 	}
 
 	// Build compact prompt without holding any DB transaction or lock (INV-21).
@@ -1674,12 +1724,12 @@ func (s *Service) AnalyzeWithLuna(ctx context.Context, scope hubscope.NativeScop
 		return nil
 	})
 	if err != nil {
-		return TriageSessionResponse{}, &hubapi.NativeError{Code: "luna_failed", Message: "Luna analysis failed", Status: http.StatusServiceUnavailable, PublicMessage: true}
+		return TriageAnalyzeSummaryResponse{}, &hubapi.NativeError{Code: "luna_failed", Message: "Luna analysis failed", Status: http.StatusServiceUnavailable, PublicMessage: true}
 	}
 
 	proposals, err := parseLunaTriageProposals(output.String())
 	if err != nil {
-		return TriageSessionResponse{}, &hubapi.NativeError{Code: "luna_invalid_response", Message: "Luna returned an unreadable triage response", Status: http.StatusServiceUnavailable, PublicMessage: true}
+		return TriageAnalyzeSummaryResponse{}, &hubapi.NativeError{Code: "luna_invalid_response", Message: "Luna returned an unreadable triage response", Status: http.StatusServiceUnavailable, PublicMessage: true}
 	}
 
 	now := s.deps.Clock().UTC()
@@ -1782,10 +1832,21 @@ func (s *Service) AnalyzeWithLuna(ctx context.Context, scope hubscope.NativeScop
 		}
 		return tw.TouchTriageSessionOnUpsert(ctx, scope.Project, sessionID, now)
 	}); err != nil {
-		return TriageSessionResponse{}, err
+		if errors.Is(err, corestore.ErrNotFound) {
+			return TriageAnalyzeSummaryResponse{}, hubapi.NativeNotFound()
+		}
+		return TriageAnalyzeSummaryResponse{}, err
 	}
 
-	return s.Get(ctx, scope, sessionID)
+	updatedSession, err := s.GetSummary(ctx, scope, sessionID)
+	if err != nil {
+		return TriageAnalyzeSummaryResponse{}, err
+	}
+	return TriageAnalyzeSummaryResponse{
+		Session:       updatedSession,
+		AnalyzedCount: len(issues),
+		UpsertedCount: len(toWrite),
+	}, nil
 }
 
 func parseLunaTriageProposals(raw string) ([]LunaTriageProposal, error) {
