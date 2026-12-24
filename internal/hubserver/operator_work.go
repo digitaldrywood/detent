@@ -55,7 +55,7 @@ func (e nativeOperatorExecutor) ListTools(ctx context.Context) ([]operatortool.D
 			if _, err := e.service.authorizeCatalog(ctx, operatortool.Requirement{Scope: apikey.ScopeWrite, ResourceKind: "work_item", Action: definition.Name}); err == nil {
 				definitions = append(definitions, definition)
 			}
-		case operatortool.CreateTriageSession, operatortool.UpsertTriageItems, operatortool.GetTriageSession, operatortool.ListTriageSessions:
+		case operatortool.CreateTriageSession, operatortool.UpdateTriageSession, operatortool.UpsertTriageItems, operatortool.UpdateTriageItemStage, operatortool.ClearTriageBucket, operatortool.ApplyTriageSession, operatortool.AnalyzeTriageSession, operatortool.GetTriageSession, operatortool.ListTriageSessions:
 			if catalog.credential.HostedRole != "reporter" {
 				if _, err := e.service.authorizeCatalog(ctx, operatortool.Requirement{Scope: apikey.ScopeWrite, ResourceKind: "work_item", Action: definition.Name}); err == nil {
 					definitions = append(definitions, definition)

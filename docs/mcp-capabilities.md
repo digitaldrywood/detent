@@ -6,6 +6,32 @@ The dashboard's operator API uses the same application executors as MCP.
 `TestOperatorToolAPIUsesSharedReadOnlyExecutor` checks that every tool advertised
 by the dashboard is registered in this catalog.
 
+## Backlog Triage Sessions
+
+Backlog Triage Sessions expose 9 typed operator tools in the `actions` toolset
+through the Hub's organization connection, backed by the same
+`triagesessions.Service` commands and validation as the authenticated
+`/api/v2/organizations/:organization/projects/:project/triage-sessions` UI API:
+
+| Tool | Underlying command | Bounds & idempotency |
+| --- | --- | --- |
+| `list_triage_sessions` | `List` | Optional `status` (`waiting`, `active`, `completed`, `archived`) and `limit` (default and max 50) |
+| `create_triage_session` | `Create` | Defaults to `source_kind: "local_ai"` in `waiting` state; idempotent by `request_id`; returns bounded compact page when populated |
+| `get_triage_session` | `GetPage` | Paginated read (`bucket_key`, `cursor`, `limit` 1–50, default 50) with compact issue metadata (full issue bodies omitted; use `work_item` for full text) and `<256 KiB` byte-budget fitting |
+| `update_triage_session` | `Update` | Rename (`title`) or transition `status` (`waiting`, `active`, `completed`, `archived`); returns compact `{"session": ...}` summary |
+| `upsert_triage_items` | `UpsertItems` | Up to 50 items per call; idempotent by `request_id`; pre-stages `ai_recommendation` with `decision_origin: "ai_proposed"` without overwriting `user_edited` decisions; returns compact session summary |
+| `update_triage_item_stage` | `UpdateItemStage` | Update one item's `staged_action`, `staged_priority` (0–3), `staged_target_project_id` (required for `transfer`), `staged_note`, or `decision_origin` (defaults to `user_edited`); returns the updated item record |
+| `clear_triage_bucket` | `ClearBucket` | Clear pending staged decisions and errors in one `bucket_key`; returns compact `{"session": ..., "bucket_key": ...}` summary rather than the full item list |
+| `apply_triage_session` | `Apply` | Bounded batch of up to 25 decided items per call (`bucket_key`, `work_item_ids`, `retry_failed_only`), idempotent by `request_id`, enforcing `expected_actions` conflict checks and revision fencing (`revisions`), returning per-item outcomes and `remaining_count`/`has_more` |
+| `analyze_triage_session` | `AnalyzeWithLuna` | Runs Luna analysis on a bounded Backlog slice (`scope`: `all`, `p0_p1`, `oldest`, `newest`; `limit` 1–50, default 25; optional `focus`) when Luna is configured, preserving `user_edited` overrides and returning a compact `{session, analyzed_count, upserted_count}` summary |
+
+All 9 triage tools require current authenticated write authority (`ScopeWrite`)
+and project grants checked via `AuthorizeCurrent` on every discovery and call.
+Read-only credentials never discover or execute them. Every triage tool is
+strictly hidden from and denied to Reporters (`Hidden from Reporters`). All
+responses stay compact and bounded well below the 256 KiB MCP operator tool
+result limit, even on large (260+ item) sessions.
+
 ## Team threads
 
 The `threads` toolset exposes `list_threads`, `get_thread`, `create_thread`,

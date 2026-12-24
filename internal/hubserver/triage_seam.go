@@ -28,6 +28,7 @@ type TriageApplyRequest = triagesessions.TriageApplyRequest
 type TriageApplyItemResult = triagesessions.TriageApplyItemResult
 type TriageApplyResponse = triagesessions.TriageApplyResponse
 type TriageAnalyzeRequest = triagesessions.TriageAnalyzeRequest
+type TriageAnalyzeSummaryResponse = triagesessions.TriageAnalyzeSummaryResponse
 type LunaTriageProposal = triagesessions.LunaTriageProposal
 
 func (s *Service) triageSessions() *triagesessions.Service {

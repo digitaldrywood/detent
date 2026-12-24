@@ -356,12 +356,25 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 		},
 	}
 
-	t.Run("reporter cannot see or call triage MCP tools", func(t *testing.T) {
-		reporterTools := listTools(t, service, "reporter")
-		for _, tool := range []string{operatortool.CreateTriageSession, operatortool.UpsertTriageItems, operatortool.GetTriageSession, operatortool.ListTriageSessions} {
-			for _, listed := range reporterTools {
-				if listed == tool {
-					t.Fatalf("reporter unexpectedly saw triage tool %s", tool)
+	t.Run("reporter and read-only keys cannot see or call triage MCP tools", func(t *testing.T) {
+		allTriageTools := []string{
+			operatortool.CreateTriageSession,
+			operatortool.UpdateTriageSession,
+			operatortool.UpsertTriageItems,
+			operatortool.UpdateTriageItemStage,
+			operatortool.ClearTriageBucket,
+			operatortool.ApplyTriageSession,
+			operatortool.AnalyzeTriageSession,
+			operatortool.GetTriageSession,
+			operatortool.ListTriageSessions,
+		}
+		for _, deniedUser := range []string{"reporter", "reader"} {
+			listedTools := listTools(t, service, deniedUser)
+			for _, tool := range allTriageTools {
+				for _, listed := range listedTools {
+					if listed == tool {
+						t.Fatalf("%s unexpectedly saw triage tool %s", deniedUser, tool)
+					}
 				}
 			}
 		}
@@ -372,19 +385,48 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 				found++
 			}
 		}
-		if found != 4 {
-			t.Fatalf("member saw %d triage tools, want 4", found)
+		if found != len(allTriageTools) {
+			t.Fatalf("member saw %d triage tools, want %d", found, len(allTriageTools))
 		}
-		rec := callTool(service, "reporter", operatortool.CreateTriageSession, map[string]any{
-			"project_id": "project_example",
-			"request_id": "rep-create-1",
-			"title":      "Forbidden",
-		})
-		requireNativeStatus(t, rec, http.StatusForbidden)
-		rec = callTool(service, "reporter", operatortool.ListTriageSessions, map[string]any{
-			"project_id": "project_example",
-		})
-		requireNativeStatus(t, rec, http.StatusForbidden)
+		deniedCalls := []struct {
+			tool string
+			args map[string]any
+		}{
+			{
+				tool: operatortool.CreateTriageSession,
+				args: map[string]any{"project_id": "project_example", "request_id": "denied-create-1", "title": "Forbidden"},
+			},
+			{
+				tool: operatortool.ListTriageSessions,
+				args: map[string]any{"project_id": "project_example"},
+			},
+			{
+				tool: operatortool.UpdateTriageSession,
+				args: map[string]any{"project_id": "project_example", "session_id": "ts_missing", "title": "Nope"},
+			},
+			{
+				tool: operatortool.UpdateTriageItemStage,
+				args: map[string]any{"project_id": "project_example", "session_id": "ts_missing", "work_item_id": string(issue1.WorkItemID), "staged_action": "todo"},
+			},
+			{
+				tool: operatortool.ClearTriageBucket,
+				args: map[string]any{"project_id": "project_example", "session_id": "ts_missing", "bucket_key": "ready"},
+			},
+			{
+				tool: operatortool.ApplyTriageSession,
+				args: map[string]any{"project_id": "project_example", "request_id": "denied-apply-1", "session_id": "ts_missing"},
+			},
+			{
+				tool: operatortool.AnalyzeTriageSession,
+				args: map[string]any{"project_id": "project_example", "session_id": "ts_missing"},
+			},
+		}
+		for _, deniedUser := range []string{"reporter", "reader"} {
+			for _, tc := range deniedCalls {
+				rec := callTool(service, deniedUser, tc.tool, tc.args)
+				requireNativeStatus(t, rec, http.StatusForbidden)
+			}
+		}
 	})
 
 	t.Run("MCP create, upsert pre-staging, preserve user_edited, idempotent replay, and multi-org/multi-project isolation", func(t *testing.T) {
@@ -1079,6 +1121,259 @@ func TestPostgresTriageSessionsEndToEnd(t *testing.T) {
 		}
 		if fullView.Items[0].Issue == nil || fullView.Items[0].Issue.Body == "" {
 			t.Fatalf("HTTP/UI full view should retain issue body: %+v", fullView.Items[0].Issue)
+		}
+
+		// All 5 newly exposed management commands stay compact (<256 KiB) on this 260-item session.
+		updateRec := callTool(service, "member", operatortool.UpdateTriageSession, map[string]any{
+			"project_id": "project_example",
+			"session_id": created.Session.ID,
+			"title":      "260-Item Renamed",
+		})
+		if updateRec.Body.Len() >= operatortool.MaxResultBytes {
+			t.Fatalf("update_triage_session size = %d, want < %d", updateRec.Body.Len(), operatortool.MaxResultBytes)
+		}
+		var updatedResp struct {
+			Session corestore.TriageSession `json:"session"`
+		}
+		decodeToolResult(t, updateRec, &updatedResp)
+		if updatedResp.Session.Title != "260-Item Renamed" {
+			t.Fatalf("updated title = %q, want 260-Item Renamed", updatedResp.Session.Title)
+		}
+
+		stageRec := callTool(service, "member", operatortool.UpdateTriageItemStage, map[string]any{
+			"project_id":      "project_example",
+			"session_id":      created.Session.ID,
+			"work_item_id":    string(issueIDs[0]),
+			"staged_action":   "backlog",
+			"staged_priority": 2,
+			"staged_note":     "Keep in backlog for now",
+		})
+		if stageRec.Body.Len() >= operatortool.MaxResultBytes {
+			t.Fatalf("update_triage_item_stage size = %d, want < %d", stageRec.Body.Len(), operatortool.MaxResultBytes)
+		}
+		var stageResp struct {
+			Item corestore.TriageSessionItem `json:"item"`
+		}
+		decodeToolResult(t, stageRec, &stageResp)
+		if stageResp.Item.StagedAction != corestore.TriageActionBacklog || stageResp.Item.DecisionOrigin != corestore.TriageOriginUserEdited {
+			t.Fatalf("staged item = (%q, %q), want (backlog, user_edited)", stageResp.Item.StagedAction, stageResp.Item.DecisionOrigin)
+		}
+
+		clearRec := callTool(service, "member", operatortool.ClearTriageBucket, map[string]any{
+			"project_id": "project_example",
+			"session_id": created.Session.ID,
+			"bucket_key": "cleanup",
+		})
+		if clearRec.Body.Len() >= operatortool.MaxResultBytes {
+			t.Fatalf("clear_triage_bucket size = %d, want < %d", clearRec.Body.Len(), operatortool.MaxResultBytes)
+		}
+		var clearResp struct {
+			Session   corestore.TriageSession `json:"session"`
+			BucketKey string                  `json:"bucket_key"`
+		}
+		decodeToolResult(t, clearRec, &clearResp)
+		if clearResp.BucketKey != "cleanup" || clearResp.Session.TotalItems != totalItems {
+			t.Fatalf("clear bucket resp = %+v", clearResp)
+		}
+
+		// Bounded apply_triage_session processes at most 25 items per call and reports remaining_count/has_more.
+		applyRec := callTool(service, "member", operatortool.ApplyTriageSession, map[string]any{
+			"project_id": "project_example",
+			"request_id": "large-apply-batch-1",
+			"session_id": created.Session.ID,
+			"bucket_key": "ready",
+		})
+		if applyRec.Body.Len() >= operatortool.MaxResultBytes {
+			t.Fatalf("apply_triage_session size = %d, want < %d", applyRec.Body.Len(), operatortool.MaxResultBytes)
+		}
+		var applyResp TriageApplyResponse
+		decodeToolResult(t, applyRec, &applyResp)
+		if len(applyResp.Results) != corestore.TriageApplyBatchMax || applyResp.SucceededCount != corestore.TriageApplyBatchMax || !applyResp.HasMore || applyResp.RemainingCount <= 0 {
+			t.Fatalf("bounded apply = (results=%d, succeeded=%d, has_more=%v, remaining=%d)", len(applyResp.Results), applyResp.SucceededCount, applyResp.HasMore, applyResp.RemainingCount)
+		}
+
+		// Idempotent replay of apply_triage_session returns exact same result without re-applying.
+		applyReplayRec := callTool(service, "member", operatortool.ApplyTriageSession, map[string]any{
+			"project_id": "project_example",
+			"request_id": "large-apply-batch-1",
+			"session_id": created.Session.ID,
+			"bucket_key": "ready",
+		})
+		var applyReplay TriageApplyResponse
+		decodeToolResult(t, applyReplayRec, &applyReplay)
+		if applyReplay.SucceededCount != applyResp.SucceededCount || applyReplay.RemainingCount != applyResp.RemainingCount || len(applyReplay.Results) != len(applyResp.Results) {
+			t.Fatalf("replayed apply mismatch: got %+v, want %+v", applyReplay, applyResp)
+		}
+
+		// analyze_triage_session returns compact summary (<256 KiB) and preserves user_edited item.
+		lunaResp, err := json.Marshal([]LunaTriageProposal{
+			{
+				WorkItemID:       string(issueIDs[0]),
+				BucketKey:        "ready",
+				BucketLabel:      "Ready to Ship",
+				AISummary:        "Luna updated summary",
+				AIRecommendation: "cancel",
+				AIRationale:      "Luna recommends cancel",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		prevConv := service.config.Conversation
+		service.config.Conversation = &conversations.ConversationConfig{
+			Backend: stubLunaTriageBackend{response: string(lunaResp)},
+		}
+		defer func() { service.config.Conversation = prevConv }()
+
+		analyzeRec := callTool(service, "member", operatortool.AnalyzeTriageSession, map[string]any{
+			"project_id": "project_example",
+			"session_id": created.Session.ID,
+			"scope":      "all",
+			"limit":      10,
+			"focus":      "Prioritize urgent fixes",
+		})
+		if analyzeRec.Body.Len() >= operatortool.MaxResultBytes {
+			t.Fatalf("analyze_triage_session size = %d, want < %d", analyzeRec.Body.Len(), operatortool.MaxResultBytes)
+		}
+		var analyzeResp TriageAnalyzeSummaryResponse
+		decodeToolResult(t, analyzeRec, &analyzeResp)
+		if analyzeResp.Session.ID != created.Session.ID || analyzeResp.AnalyzedCount == 0 {
+			t.Fatalf("analyze resp = %+v", analyzeResp)
+		}
+	})
+
+	t.Run("MCP update_triage_session, update_triage_item_stage, clear_triage_bucket, apply_triage_session conflicts, and analyze_triage_session unavailable", func(t *testing.T) {
+		itemA := createIssue(service, "project_example", "mcp-mgmt-a", "MCP management item A", 1)
+		itemB := createIssue(service, "project_example", "mcp-mgmt-b", "MCP management item B", 2)
+
+		var created TriageSessionResponse
+		decodeToolResult(t, callTool(service, "member", operatortool.CreateTriageSession, map[string]any{
+			"project_id":  "project_example",
+			"request_id":  "mcp-mgmt-create-1",
+			"title":       "MCP Management Session",
+			"source_kind": "local_ai",
+		}), &created)
+
+		var upserted TriageUpsertItemsResponse
+		decodeToolResult(t, callTool(service, "member", operatortool.UpsertTriageItems, map[string]any{
+			"project_id": "project_example",
+			"request_id": "mcp-mgmt-upsert-1",
+			"session_id": created.Session.ID,
+			"items": []map[string]any{
+				{
+					"work_item_id":      string(itemA.WorkItemID),
+					"bucket_key":        "promote",
+					"bucket_label":      "Promote",
+					"ai_recommendation": "todo",
+				},
+				{
+					"work_item_id":      string(itemB.WorkItemID),
+					"bucket_key":        "drop",
+					"bucket_label":      "Drop",
+					"ai_recommendation": "cancel",
+				},
+			},
+		}), &upserted)
+
+		// update_triage_item_stage marks user_edited and survives subsequent AI upsert.
+		var stageOut struct {
+			Item corestore.TriageSessionItem `json:"item"`
+		}
+		decodeToolResult(t, callTool(service, "member", operatortool.UpdateTriageItemStage, map[string]any{
+			"project_id":      "project_example",
+			"session_id":      created.Session.ID,
+			"work_item_id":    string(itemA.WorkItemID),
+			"staged_action":   "todo",
+			"staged_priority": 0,
+			"staged_note":     "Urgent ship",
+		}), &stageOut)
+		if stageOut.Item.DecisionOrigin != corestore.TriageOriginUserEdited || stageOut.Item.StagedPriority == nil || *stageOut.Item.StagedPriority != 0 {
+			t.Fatalf("unexpected staged item: %+v", stageOut.Item)
+		}
+
+		// clear_triage_bucket clears itemB in "drop" bucket.
+		var clearOut struct {
+			Session   corestore.TriageSession `json:"session"`
+			BucketKey string                  `json:"bucket_key"`
+		}
+		decodeToolResult(t, callTool(service, "member", operatortool.ClearTriageBucket, map[string]any{
+			"project_id": "project_example",
+			"session_id": created.Session.ID,
+			"bucket_key": "drop",
+		}), &clearOut)
+		if clearOut.Session.DecidedItems != 1 {
+			t.Fatalf("decided_items after clear_triage_bucket = %d, want 1", clearOut.Session.DecidedItems)
+		}
+
+		// apply_triage_session enforces expected_actions conflict check.
+		var conflictResp TriageApplyResponse
+		decodeToolResult(t, callTool(service, "member", operatortool.ApplyTriageSession, map[string]any{
+			"project_id":       "project_example",
+			"request_id":       "mcp-mgmt-apply-conflict",
+			"session_id":       created.Session.ID,
+			"work_item_ids":    []string{string(itemA.WorkItemID)},
+			"expected_actions": map[string]string{string(itemA.WorkItemID): "cancel"},
+		}), &conflictResp)
+		if conflictResp.FailedCount != 1 || len(conflictResp.Results) != 1 || conflictResp.Results[0].Error == nil || conflictResp.Results[0].Error.Code != "decision_conflict" {
+			t.Fatalf("expected decision_conflict, got %+v", conflictResp)
+		}
+
+		// apply_triage_session succeeds with matching expected_actions and string revision.
+		var okResp TriageApplyResponse
+		decodeToolResult(t, callTool(service, "member", operatortool.ApplyTriageSession, map[string]any{
+			"project_id":       "project_example",
+			"request_id":       "mcp-mgmt-apply-ok",
+			"session_id":       created.Session.ID,
+			"work_item_ids":    []string{string(itemA.WorkItemID)},
+			"revisions":        map[string]any{string(itemA.WorkItemID): fmt.Sprintf("%d", itemA.Revision)},
+			"expected_actions": map[string]string{string(itemA.WorkItemID): "todo"},
+		}), &okResp)
+		if okResp.SucceededCount != 1 || okResp.FailedCount != 0 || okResp.Results[0].State != "Todo" {
+			t.Fatalf("expected apply ok, got %+v", okResp)
+		}
+
+		// Reusing the same request_id with different arguments returns conflict.
+		mismatchRec := callTool(service, "member", operatortool.ApplyTriageSession, map[string]any{
+			"project_id":    "project_example",
+			"request_id":    "mcp-mgmt-apply-ok",
+			"session_id":    created.Session.ID,
+			"work_item_ids": []string{string(itemB.WorkItemID)},
+		})
+		if mismatchRec.Code == http.StatusOK {
+			t.Fatalf("expected conflict on mismatched request_id replay, got 200: %s", mismatchRec.Body.String())
+		}
+
+		// analyze_triage_session without Luna configured returns safe unavailable error.
+		prevConv := service.config.Conversation
+		service.config.Conversation = nil
+		defer func() { service.config.Conversation = prevConv }()
+		unavailRec := callTool(service, "member", operatortool.AnalyzeTriageSession, map[string]any{
+			"project_id": "project_example",
+			"session_id": created.Session.ID,
+		})
+		if unavailRec.Code == http.StatusOK || !strings.Contains(unavailRec.Body.String(), "luna_unavailable") {
+			t.Fatalf("analyze without Luna = (%d, %s), want non-200 luna_unavailable", unavailRec.Code, unavailRec.Body.String())
+		}
+
+		// update_triage_session transitions session to archived and blocks further apply.
+		var archivedOut struct {
+			Session corestore.TriageSession `json:"session"`
+		}
+		decodeToolResult(t, callTool(service, "member", operatortool.UpdateTriageSession, map[string]any{
+			"project_id": "project_example",
+			"session_id": created.Session.ID,
+			"status":     "archived",
+		}), &archivedOut)
+		if archivedOut.Session.Status != corestore.TriageStatusArchived {
+			t.Fatalf("status = %q, want archived", archivedOut.Session.Status)
+		}
+		archivedApplyRec := callTool(service, "member", operatortool.ApplyTriageSession, map[string]any{
+			"project_id": "project_example",
+			"request_id": "mcp-mgmt-apply-archived",
+			"session_id": created.Session.ID,
+		})
+		if archivedApplyRec.Code == http.StatusOK {
+			t.Fatalf("expected error applying archived session, got 200: %s", archivedApplyRec.Body.String())
 		}
 	})
 
