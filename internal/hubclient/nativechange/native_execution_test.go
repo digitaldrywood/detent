@@ -3060,7 +3060,11 @@ func TestNativePrepareFinishVerifiedLandedChange(t *testing.T) {
 		name              string
 		title             string
 		mutate            func(e *nativeExecution, changeID, versionID string)
+		observedLanding   func(changeID, versionID string) runner.NativeLanding
+		skipRecordLanding bool
+		skipPublication   bool
 		transientDiff503  bool
+		wantRefusalKind   string
 		wantErr           bool
 		wantErrIs         error
 		wantErrSub        string
@@ -3076,6 +3080,127 @@ func TestNativePrepareFinishVerifiedLandedChange(t *testing.T) {
 			title:             "Lagoon beacon barometer",
 			transientDiff503:  true,
 			wantZeroDiffCalls: true,
+		},
+		{
+			name:              "retired_worktree_base_protected_refusal_succeeds_without_live_diff",
+			title:             "Marble harbor breakwater",
+			skipRecordLanding: true,
+			observedLanding: func(changeID, versionID string) runner.NativeLanding {
+				return runner.NativeLanding{
+					ChangeID: changeID, VersionID: versionID, HeadSHA: head,
+					RefusalKind: workspace.LandRefusalProtected, Refusal: "base_protected",
+				}
+			},
+			wantRefusalKind:   workspace.LandRefusalProtected,
+			wantZeroDiffCalls: true,
+		},
+		{
+			name:              "retired_worktree_base_protected_refusal_transient_503_recovers_without_live_diff",
+			title:             "Nutmeg ridge anemometer",
+			skipRecordLanding: true,
+			observedLanding: func(changeID, versionID string) runner.NativeLanding {
+				return runner.NativeLanding{
+					ChangeID: changeID, VersionID: versionID, HeadSHA: head,
+					RefusalKind: workspace.LandRefusalProtected, Refusal: "base_protected",
+				}
+			},
+			transientDiff503:  true,
+			wantRefusalKind:   workspace.LandRefusalProtected,
+			wantZeroDiffCalls: true,
+		},
+		{
+			name:              "retired_worktree_base_protected_refusal_with_nil_handoff_no_publication_succeeds",
+			title:             "Opal fjord sounder",
+			skipRecordLanding: true,
+			skipPublication:   true,
+			observedLanding: func(changeID, versionID string) runner.NativeLanding {
+				return runner.NativeLanding{
+					ChangeID: changeID, VersionID: versionID, HeadSHA: head,
+					RefusalKind: workspace.LandRefusalProtected, Refusal: "base_protected",
+				}
+			},
+			mutate: func(e *nativeExecution, _, _ string) {
+				e.mu.Lock()
+				e.data.Handoff = nil
+				e.mu.Unlock()
+			},
+			wantRefusalKind:   workspace.LandRefusalProtected,
+			wantZeroDiffCalls: true,
+		},
+		{
+			name:              "retired_worktree_base_protected_refusal_with_nil_handoff_pr_publication_fails_closed",
+			title:             "Pebble cove barometer",
+			skipRecordLanding: true,
+			observedLanding: func(changeID, versionID string) runner.NativeLanding {
+				return runner.NativeLanding{
+					ChangeID: changeID, VersionID: versionID, HeadSHA: head,
+					RefusalKind: workspace.LandRefusalProtected, Refusal: "base_protected",
+				}
+			},
+			mutate: func(e *nativeExecution, _, _ string) {
+				e.mu.Lock()
+				e.data.Handoff = nil
+				e.mu.Unlock()
+			},
+			wantErr:           true,
+			wantErrSub:        "PR publication lacks its exact confirmed checkpoint",
+			wantZeroDiffCalls: true,
+		},
+		{
+			name:              "synthetic_waiting_landing_fails_closed",
+			title:             "Quartz basin tidegauge",
+			skipRecordLanding: true,
+			observedLanding: func(changeID, versionID string) runner.NativeLanding {
+				return runner.NativeLanding{
+					ChangeID: changeID, VersionID: versionID, HeadSHA: head,
+					Waiting: true,
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name:              "head_moved_refusal_fails_closed",
+			title:             "Redwood bluff hygrometer",
+			skipRecordLanding: true,
+			observedLanding: func(changeID, versionID string) runner.NativeLanding {
+				return runner.NativeLanding{
+					ChangeID: changeID, VersionID: versionID, HeadSHA: head,
+					RefusalKind: workspace.LandRefusalHeadMoved, Refusal: "head moved",
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name:              "missing_head_refusal_fails_closed",
+			title:             "Saffron cliff thermometer",
+			skipRecordLanding: true,
+			observedLanding: func(changeID, versionID string) runner.NativeLanding {
+				return runner.NativeLanding{
+					ChangeID: changeID, VersionID: versionID, HeadSHA: head,
+					RefusalKind: workspace.LandRefusalMissingHead, Refusal: "missing head",
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name:              "conflicting_change_landed_and_runtime_refused_fails_closed",
+			title:             "Topaz strait clinometer",
+			skipRecordLanding: true,
+			observedLanding: func(changeID, versionID string) runner.NativeLanding {
+				return runner.NativeLanding{
+					ChangeID: changeID, VersionID: versionID, HeadSHA: head,
+					RefusalKind: workspace.LandRefusalProtected, Refusal: "base_protected",
+				}
+			},
+			mutate: func(e *nativeExecution, changeID, versionID string) {
+				e.mu.Lock()
+				e.change.Landing = &runner.NativeLanding{
+					ChangeID: changeID, VersionID: versionID, HeadSHA: head,
+					Landed: true, MergeSHA: mergeSHA, Method: "merge", BaseRef: "main",
+				}
+				e.mu.Unlock()
+			},
+			wantErr: true,
 		},
 		{
 			name:  "mismatched_landing_change_id_fails_closed",
@@ -3186,16 +3311,20 @@ func TestNativePrepareFinishVerifiedLandedChange(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			issue := h.createInProgress(t, tc.title)
+			hub := h
+			if tc.skipPublication {
+				hub = newNativeChangeHub(t, false)
+			}
+			issue := hub.createInProgress(t, tc.title)
 			item := tracker.NativeWorkItemID(issue.ID)
-			_ = h.claim(t, issue.ID)
+			_ = hub.claim(t, issue.ID)
 			defer func() {
-				_ = h.scheduler.ReleaseClaim(t.Context(), issue.ID, "failed")
-				if current, err := h.admin.Issue(t.Context(), item); err == nil && current.State != "Done" {
-					_, _ = h.admin.Transition(t.Context(), item, tracker.Transition{Mutation: nativeMutationKey(), ExpectedRevision: current.Revision, State: "Done", Reason: "user_requested"})
+				_ = hub.scheduler.ReleaseClaim(t.Context(), issue.ID, "failed")
+				if current, err := hub.admin.Issue(t.Context(), item); err == nil && current.State != "Done" {
+					_, _ = hub.admin.Transition(t.Context(), item, tracker.Transition{Mutation: nativeMutationKey(), ExpectedRevision: current.Revision, State: "Done", Reason: "user_requested"})
 				}
 			}()
-			e := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+			e := hub.scheduler.RunExecution(issue.ID).(*nativeExecution)
 			e.SetRepository(nativeChangeRepository)
 			e.SetChangeSource(func(ctx context.Context, b, hd string) (tracker.ChangeSourceCapture, error) {
 				return nativeChangeSourceFixture(ctx, t, b, hd), nil
@@ -3215,30 +3344,32 @@ func TestNativePrepareFinishVerifiedLandedChange(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			e.SetPublicationSource(func(ctx context.Context, version tracker.ChangeVersion, opts workspace.LandOptions) (workspace.GitHubPublication, error) {
-				pub := workspace.GitHubPublication{
-					Repository: nativeChangeRepository, BaseRef: "main", HeadSHA: version.HeadSHA,
-					Branch:   "detent/landed-finish",
-					External: tracker.ChangeExternalReference{Provider: "github", ID: "8014", URL: nativeChangeRepository + "/pull/8014"},
-				}
-				if opts.PublicationEffect != nil {
-					if err := opts.PublicationEffect(ctx, "git_push", "confirmed", pub); err != nil {
-						return workspace.GitHubPublication{}, err
+			if !tc.skipPublication {
+				e.SetPublicationSource(func(ctx context.Context, version tracker.ChangeVersion, opts workspace.LandOptions) (workspace.GitHubPublication, error) {
+					pub := workspace.GitHubPublication{
+						Repository: nativeChangeRepository, BaseRef: "main", HeadSHA: version.HeadSHA,
+						Branch:   "detent/landed-finish",
+						External: tracker.ChangeExternalReference{Provider: "github", ID: "8014", URL: nativeChangeRepository + "/pull/8014"},
 					}
-					if err := opts.PublicationEffect(ctx, "pr_create", "confirmed", pub); err != nil {
-						return workspace.GitHubPublication{}, err
+					if opts.PublicationEffect != nil {
+						if err := opts.PublicationEffect(ctx, "git_push", "confirmed", pub); err != nil {
+							return workspace.GitHubPublication{}, err
+						}
+						if err := opts.PublicationEffect(ctx, "pr_create", "confirmed", pub); err != nil {
+							return workspace.GitHubPublication{}, err
+						}
 					}
-				}
-				return pub, nil
-			})
+					return pub, nil
+				})
+			}
 			if err := e.PrepareFinish(t.Context(), "succeeded", completeMsg, nil); err != nil {
 				t.Fatalf("initial PrepareFinish() error = %v", err)
 			}
-			if e.change == nil || !e.settled || e.publication == nil {
+			if e.change == nil || !e.settled || (!tc.skipPublication && e.publication == nil) {
 				t.Fatalf("expected settled change and publication, got settled=%v change=%+v pub=%+v", e.settled, e.change, e.publication)
 			}
 			changeID, versionID := e.change.ChangeID, e.change.VersionID
-			if _, err := h.admin.ReviewChange(t.Context(), item, changeID, versionID, tracker.ReviewChange{
+			if _, err := hub.admin.ReviewChange(t.Context(), item, changeID, versionID, tracker.ReviewChange{
 				Mutation: nativeMutationKey(), Decision: "approved", Body: "Approved for landing",
 			}); err != nil {
 				t.Fatalf("ReviewChange() error = %v", err)
@@ -3247,8 +3378,13 @@ func TestNativePrepareFinishVerifiedLandedChange(t *testing.T) {
 				ChangeID: changeID, VersionID: versionID, HeadSHA: head,
 				Landed: true, MergeSHA: mergeSHA, Method: "merge", BaseRef: "main", WorkspaceRetired: true,
 			}
-			if err := e.RecordLanding(t.Context(), landing); err != nil {
-				t.Fatalf("RecordLanding() error = %v", err)
+			if tc.observedLanding != nil {
+				landing = tc.observedLanding(changeID, versionID)
+			}
+			if !tc.skipRecordLanding {
+				if err := e.RecordLanding(t.Context(), landing); err != nil {
+					t.Fatalf("RecordLanding() error = %v", err)
+				}
 			}
 			if err := e.ObserveLanding(t.Context(), landing); err != nil {
 				t.Fatalf("ObserveLanding() error = %v", err)
@@ -3337,7 +3473,7 @@ func TestNativePrepareFinishVerifiedLandedChange(t *testing.T) {
 			if e.data.Outcome != "succeeded" {
 				t.Fatalf("execution outcome = %q, want succeeded", e.data.Outcome)
 			}
-			page, err := h.admin.AttemptsDetailPage(t.Context(), tracker.NativeWorkItemID(issue.ID), "", 10)
+			page, err := hub.admin.AttemptsDetailPage(t.Context(), tracker.NativeWorkItemID(issue.ID), "", 10)
 			if err != nil {
 				t.Fatalf("AttemptsDetailPage() error = %v", err)
 			}
@@ -3349,11 +3485,16 @@ func TestNativePrepareFinishVerifiedLandedChange(t *testing.T) {
 				t.Fatalf("NativeAttemptDiffPath() error = %v", err)
 			}
 			var finalDiff tracker.AttemptDiff
-			if err := h.admin.Transport().Request(t.Context(), http.MethodGet, h.admin.Scope()+diffPath, nil, &finalDiff); err != nil {
+			if err := hub.admin.Transport().Request(t.Context(), http.MethodGet, hub.admin.Scope()+diffPath, nil, &finalDiff); err != nil {
 				t.Fatalf("GET final diff error = %v", err)
 			}
 			if finalDiff.Generation.Seq != page.Items[0].Sequence || finalDiff.HeadSHA != head {
 				t.Fatalf("final diff seq=%d head=%q, want seq=%d head=%q", finalDiff.Generation.Seq, finalDiff.HeadSHA, page.Items[0].Sequence, head)
+			}
+			if tc.wantRefusalKind != "" {
+				if page.Items[0].Runtime == nil || page.Items[0].Runtime.Landing == nil || page.Items[0].Runtime.Landing.Landed || page.Items[0].Runtime.Landing.RefusalKind != tc.wantRefusalKind {
+					t.Fatalf("persisted landing refusal = %+v, want Landed=false RefusalKind=%q", page.Items[0].Runtime, tc.wantRefusalKind)
+				}
 			}
 		})
 	}
