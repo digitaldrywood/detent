@@ -1515,20 +1515,73 @@ func (b *stubAdvanceDiffBackend) AdvanceDiffBase(context.Context, workspace.Info
 }
 
 func TestAdvanceFinalizedDiffBasePreservesUnchangedPublishedSource(t *testing.T) {
-	base := strings.Repeat("a", 40)
+	versionBase := strings.Repeat("a", 40)
 	publishedHead := strings.Repeat("b", 40)
 	newHead := strings.Repeat("c", 40)
-	upstream := strings.Repeat("d", 40)
+	movedPRBase := strings.Repeat("d", 40)
+	upstream := strings.Repeat("e", 40)
 	info := workspace.Info{Path: t.TempDir()}
 
-	backend := &stubAdvanceDiffBackend{advanced: upstream}
-	issue := workspace.Issue{Source: &workspace.ChangeSource{Version: tracker.ChangeVersion{ChangeVersionInput: tracker.ChangeVersionInput{BaseSHA: base, HeadSHA: publishedHead}}}}
-
-	if got := advanceFinalizedDiffBase(t.Context(), backend, info, issue, base, publishedHead); got != base || backend.calls != 0 {
-		t.Fatalf("unchanged published head: got=%q calls=%d, want base=%q calls=0", got, backend.calls, base)
+	sourceIssue := workspace.Issue{Source: &workspace.ChangeSource{Version: tracker.ChangeVersion{ChangeVersionInput: tracker.ChangeVersionInput{BaseSHA: versionBase, HeadSHA: publishedHead}}}}
+	phaseRecovery := tracker.NativeRecovery{
+		ChangeDetail: &tracker.ChangeDetail{
+			Change: tracker.ChangeRequest{ID: "change_1", CurrentVersion: "version_1"},
+			Versions: []tracker.ChangeVersion{
+				{ID: "version_1", ChangeVersionInput: tracker.ChangeVersionInput{BaseSHA: versionBase, HeadSHA: publishedHead}},
+			},
+		},
 	}
-	if got := advanceFinalizedDiffBase(t.Context(), backend, info, issue, base, newHead); got != upstream || backend.calls != 1 {
-		t.Fatalf("moved rework head: got=%q calls=%d, want upstream=%q calls=1", got, backend.calls, upstream)
+
+	for _, test := range []struct {
+		name      string
+		issue     workspace.Issue
+		recovery  tracker.NativeRecovery
+		base      string
+		head      string
+		wantBase  string
+		wantCalls int
+	}{
+		{
+			name:      "unchanged published head with matching base",
+			issue:     sourceIssue,
+			base:      versionBase,
+			head:      publishedHead,
+			wantBase:  versionBase,
+			wantCalls: 0,
+		},
+		{
+			name:      "unchanged published head with moved PR base",
+			issue:     sourceIssue,
+			base:      movedPRBase,
+			head:      publishedHead,
+			wantBase:  versionBase,
+			wantCalls: 0,
+		},
+		{
+			name:      "unchanged published head via recovery change detail with moved PR base",
+			issue:     workspace.Issue{},
+			recovery:  phaseRecovery,
+			base:      movedPRBase,
+			head:      publishedHead,
+			wantBase:  versionBase,
+			wantCalls: 0,
+		},
+		{
+			name:      "moved rework head advances base",
+			issue:     sourceIssue,
+			base:      versionBase,
+			head:      newHead,
+			wantBase:  upstream,
+			wantCalls: 1,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			backend := &stubAdvanceDiffBackend{advanced: upstream}
+			got := advanceFinalizedDiffBase(t.Context(), backend, info, test.issue, test.recovery, test.base, test.head)
+			if got != test.wantBase || backend.calls != test.wantCalls {
+				t.Fatalf("got=%q calls=%d, want base=%q calls=%d", got, backend.calls, test.wantBase, test.wantCalls)
+			}
+		})
 	}
 }
 
