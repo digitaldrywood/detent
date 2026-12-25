@@ -309,8 +309,36 @@ func attemptDiffBase(ctx context.Context, info workspace.Info, issue workspace.I
 	return base
 }
 
-func advanceFinalizedDiffBase(ctx context.Context, backend workspace.Backend, info workspace.Info, issue workspace.Issue, base, head string) string {
-	if issue.Source != nil && strings.TrimSpace(head) != "" && strings.TrimSpace(head) == strings.TrimSpace(issue.Source.Version.HeadSHA) {
+func publishedVersionDiffBase(issue workspace.Issue, recovery tracker.NativeRecovery, head string) (string, bool) {
+	head = strings.TrimSpace(head)
+	if head == "" {
+		return "", false
+	}
+	matched := false
+	if issue.Source != nil && head == strings.TrimSpace(issue.Source.Version.HeadSHA) {
+		if versionBase := strings.TrimSpace(issue.Source.Version.BaseSHA); versionBase != "" {
+			return versionBase, true
+		}
+		matched = true
+	}
+	if detail := recovery.ChangeDetail; detail != nil && detail.Change.CurrentVersion != "" {
+		for _, version := range detail.Versions {
+			if version.ID == detail.Change.CurrentVersion && head == strings.TrimSpace(version.HeadSHA) {
+				if versionBase := strings.TrimSpace(version.BaseSHA); versionBase != "" {
+					return versionBase, true
+				}
+				matched = true
+			}
+		}
+	}
+	return "", matched
+}
+
+func advanceFinalizedDiffBase(ctx context.Context, backend workspace.Backend, info workspace.Info, issue workspace.Issue, recovery tracker.NativeRecovery, base, head string) string {
+	if versionBase, ok := publishedVersionDiffBase(issue, recovery, head); ok {
+		if versionBase != "" {
+			return versionBase
+		}
 		return base
 	}
 	if advancer, ok := backend.(interface {
@@ -1420,7 +1448,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 		if base == "" {
 			base = attemptDiffBase(ctx, info, issue)
 		}
-		base = advanceFinalizedDiffBase(ctx, backend, info, issue, base, state.HeadSHA)
+		base = advanceFinalizedDiffBase(ctx, backend, info, issue, req.Execution.Recovery(), base, state.HeadSHA)
 		finalDiff, err := workspace.GitCommitFileDiffs(ctx, info.Path, base, state.HeadSHA, tracker.MaxDiffBytes)
 		if err != nil {
 			diffErr = failedStep("publication", fmt.Errorf("capture finalized diff: %w", err))
