@@ -22,8 +22,9 @@ var ErrOpenResults = errors.New("PostgreSQL transaction has open results")
 
 type Scope struct{ Organization tracker.OrganizationID }
 type Options struct {
-	Isolation pgx.TxIsoLevel
-	ReadOnly  bool
+	Isolation  pgx.TxIsoLevel
+	ReadOnly   bool
+	LeaseClock *time.Time
 }
 
 type Reader interface {
@@ -41,6 +42,7 @@ type Transaction struct {
 	generation       int64
 	readOnly         bool
 	transactionLimit time.Duration
+	leaseClock       *time.Time
 	initialRead      bool
 	beginSQL         string
 	scope            Scope
@@ -105,6 +107,7 @@ func (p *Pools) BeginBatch(ctx context.Context, scope Scope, options Options, wo
 		generation:       p.generation,
 		readOnly:         options.ReadOnly,
 		transactionLimit: p.transactionLimit,
+		leaseClock:       options.LeaseClock,
 		scope:            scope,
 		beginSQL:         "BEGIN ISOLATION LEVEL " + string(isolation) + mode,
 		initialRead:      options.ReadOnly && work == nil,
@@ -123,6 +126,8 @@ func (tx *Transaction) bind(ctx context.Context, work *pgx.Batch) (pgx.BatchResu
 	batch := new(pgx.Batch)
 	batch.Queue(tx.beginSQL)
 	const baseBind = `SELECT set_config('search_path', 'public, pg_catalog', true), set_config('detent.organization_id', $1, true), set_config('jit', 'off', true)`
+	bindSQL := baseBind
+	bindArgs := []any{string(tx.scope.Organization)}
 	if tx.transactionLimit > 0 {
 		limit := tx.transactionLimit
 		if deadline, ok := ctx.Deadline(); ok {
@@ -135,10 +140,14 @@ func (tx *Transaction) bind(ctx context.Context, work *pgx.Batch) (pgx.BatchResu
 			}
 		}
 		millis := max(int64(1), limit.Milliseconds())
-		batch.Queue(baseBind+`, set_config('statement_timeout', $2, true), set_config('lock_timeout', $2, true), set_config('transaction_timeout', $2, true)`, string(tx.scope.Organization), strconv.FormatInt(millis, 10))
-	} else {
-		batch.Queue(baseBind, string(tx.scope.Organization))
+		bindArgs = append(bindArgs, strconv.FormatInt(millis, 10))
+		bindSQL += `, set_config('statement_timeout', $2, true), set_config('lock_timeout', $2, true), set_config('transaction_timeout', $2, true)`
 	}
+	if tx.leaseClock != nil {
+		bindArgs = append(bindArgs, tx.leaseClock.UTC().Format(time.RFC3339Nano))
+		bindSQL += `, set_config('detent.lease_clock', $` + strconv.Itoa(len(bindArgs)) + `, true)`
+	}
+	batch.Queue(bindSQL, bindArgs...)
 	checkRead := tx.readOnly && tx.generation != 0
 	if checkRead {
 		batch.Queue("SELECT public.hosted_write_authorized($1)", tx.generation)

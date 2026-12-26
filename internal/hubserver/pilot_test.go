@@ -82,7 +82,8 @@ func TestPilotHostedWorkloads(t *testing.T) {
 		{"active_one_runner", 1, 100},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f := newBrowserHostedFixture(t, true)
+			clock := &leaseTestClock{value: time.Date(2026, 10, 2, 10, 0, 0, 0, time.UTC)}
+			f := newBrowserHostedOrganizationFixture(t, true, "org_browser_preview", func(cfg *Config) { cfg.Clock = clock.Now })
 			hostedTestPlans(t, f.service, map[string]int64{"registered_runners": 20, "connected_runners": 20})
 			base := "/api/v2/organizations/org_browser_preview/projects/" + f.project
 			descriptor := hubTestPolicy()
@@ -133,7 +134,7 @@ func TestPilotHostedWorkloads(t *testing.T) {
 			if after["heartbeats"] != int64(test.runners*10) || after["ingested_events"] != int64(test.jobs*4) {
 				t.Fatalf("usage does not match admitted workload: %v", after)
 			}
-			usage, err := hubapi.FeatureResult(f.service.database.plansService().PlanUsage(t.Context(), time.Now()))
+			usage, err := hubapi.FeatureResult(f.service.database.plansService().PlanUsage(t.Context(), clock.Now()))
 			if err != nil || usage.Usage["concurrent_work"] != 0 {
 				t.Fatalf("completed workload retained reservations: %v, %v", usage.Usage, err)
 			}

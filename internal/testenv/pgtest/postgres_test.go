@@ -1270,7 +1270,11 @@ func TestPooledTemplateReusesAndResetsDatabase(t *testing.T) {
 		t.Fatal("missing shared test server")
 	}
 	p := NewPooledTemplate(func(ctx context.Context, db *sql.DB) error {
-		_, err := db.ExecContext(ctx, `CREATE TABLE items (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL)`)
+		_, err := db.ExecContext(ctx, `
+			CREATE TABLE items (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL);
+			CREATE TABLE public.goose_db_version (id BIGSERIAL PRIMARY KEY, version_id BIGINT NOT NULL, is_applied BOOLEAN NOT NULL);
+			INSERT INTO public.goose_db_version (version_id, is_applied) VALUES (20260101000000, true);
+		`)
 		return err
 	})
 	ctx, cancel := testContext(t)
@@ -1363,16 +1367,34 @@ func TestPooledTemplateReusesAndResetsDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		if err := cleanup4(ctx); err != nil {
-			t.Error(err)
-		}
-	}()
 	var name4 string
 	if err := db4.QueryRowContext(ctx, `SELECT current_database()`).Scan(&name4); err != nil {
 		t.Fatal(err)
 	}
 	if name4 == name3 {
 		t.Fatalf("ACL-mutated database %q was reused instead of dropped", name4)
+	}
+	if _, err := db4.ExecContext(ctx, `INSERT INTO public.goose_db_version (version_id, is_applied) VALUES (99999999999999, true)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanup4(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	db5, cleanup5, err := p.clone(ctx, func(context.Context, *sql.DB) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := cleanup5(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	var name5 string
+	if err := db5.QueryRowContext(ctx, `SELECT current_database()`).Scan(&name5); err != nil {
+		t.Fatal(err)
+	}
+	if name5 == name4 {
+		t.Fatalf("goose_db_version-mutated database %q was reused instead of dropped", name5)
 	}
 }
