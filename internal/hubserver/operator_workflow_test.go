@@ -919,8 +919,12 @@ func readOperatorWorkflowPolicyHistory(t *testing.T, f hostedSecurityFixture) (p
 	if err != nil {
 		return approval, err
 	}
-	approval.History, approval.HistoryNext, err = f.service.tenantProjectWorkflowHistory(t.Context(), "org_security", f.project, 200, "")
-	return approval, err
+	view, err := f.service.tenantProjectPolicyRead(t.Context(), "org_security", f.project, approval, 200, "")
+	if err != nil {
+		return approval, err
+	}
+	approval.History, approval.HistoryNext = view.History, view.HistoryNext
+	return approval, nil
 }
 
 func revokeOperatorWorkflowCredential(t *testing.T, f hostedSecurityFixture, id string) {

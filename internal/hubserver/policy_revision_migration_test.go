@@ -6,11 +6,11 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
-	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
@@ -128,7 +128,7 @@ func TestPolicyRevisionInputsMigrationPreservesHistory(t *testing.T) {
 			t.Fatalf("migration changed audit record or lost exact policy inputs: raw=%s descriptor=%+v", encoded, resolved)
 		}
 	}
-	service := &Service{config: Config{TenantRepository: store.postgres, RunDetails: objects}}
+	service := &Service{config: Config{TenantRepository: store.postgres, RunDetails: objects, Clock: func() time.Time { return at }}}
 	for projectIndex, project := range projects {
 		scoped := revisions[projectIndex*3 : projectIndex*3+3]
 		if err := store.postgres.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
@@ -136,9 +136,21 @@ func TestPolicyRevisionInputsMigrationPreservesHistory(t *testing.T) {
 			if err != nil {
 				return err
 			}
+			repository := record.Settings.CheckoutRepository
+			if repository == "" {
+				repository = record.Settings.Repository
+			}
 			for index, revision := range scoped {
 				previous := scoped[(index+2)%3].descriptor
-				if err := service.createTenantWorkflowApply(t.Context(), w, hubscope.NativeScope{Organization: organization, Project: project}, record, previous.ID, previous, revision.descriptor, "administrator", "example-runner", at, eventstore.PolicyLanding{}, false); err != nil {
+				commit := ""
+				if revision.descriptor.Workflow != nil {
+					commit = revision.descriptor.Workflow.Revision
+				}
+				if _, err := w.CreateProjectWorkflowApply(t.Context(), policystore.WorkflowApply{
+					OrganizationID: organization, ProjectID: project, PolicyID: revision.descriptor.ID, PreviousPolicyID: previous.ID,
+					Repository: repository, SourceCommit: commit, PreviousDefinitionDigest: previous.SourceDigest,
+					DefinitionDigest: revision.descriptor.SourceDigest, RunnerID: "example-runner", AppliedBy: "administrator", AppliedAt: at,
+				}); err != nil {
 					return err
 				}
 			}
@@ -146,7 +158,8 @@ func TestPolicyRevisionInputsMigrationPreservesHistory(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		history, next, err := service.tenantProjectWorkflowHistory(t.Context(), organization, project, 10, "")
+		view, err := service.tenantProjectPolicyRead(t.Context(), organization, project, policy.Approval{}, 10, "")
+		history, next := view.History, view.HistoryNext
 		if err != nil || next != "" || len(history) != 3 {
 			t.Fatalf("typed workflow history=%+v next=%q error=%v", history, next, err)
 		}

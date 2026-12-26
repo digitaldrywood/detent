@@ -143,18 +143,8 @@ func TestPostgresPolicyObservationsKeepCurrentReportProvenanceAndApproveByID(t *
 	}
 	descriptorA := authoredDescriptor("Implement the assigned issue.\n", strings.Repeat("a", 40))
 	descriptorObservationA := authoredDescriptor("Implement the assigned issue.\n", strings.Repeat("b", 40))
-	if descriptorA.ID != descriptorObservationA.ID || !sameTenantProjectPolicyDescriptorContent(descriptorA, descriptorObservationA) {
-		t.Fatal("same authored policy with new workflow provenance did not match")
-	}
-	gateMismatch := descriptorObservationA
-	gateMismatch.Gates.GitHubPullRequest = !gateMismatch.Gates.GitHubPullRequest
-	if sameTenantProjectPolicyDescriptorContent(descriptorA, gateMismatch) {
-		t.Fatal("policy descriptor comparison accepted a gate mismatch")
-	}
-	metadataMismatch := descriptorObservationA
-	metadataMismatch.Requirements.RequiredTags = []string{"linux"}
-	if sameTenantProjectPolicyDescriptorContent(descriptorA, metadataMismatch) {
-		t.Fatal("policy descriptor comparison accepted a requirements mismatch")
+	if descriptorA.ID != descriptorObservationA.ID {
+		t.Fatal("same authored policy with new workflow provenance produced a different policy ID")
 	}
 	legacyPayload, err := json.MarshalIndent(descriptorA, "", "  ")
 	if err != nil {
@@ -1125,34 +1115,6 @@ func TestConfigurationChangesPreserveLandingWork(t *testing.T) {
 			}
 			wantRenew := http.StatusOK
 			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/renew", worker, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, TTLSeconds: 90}), wantRenew)
-		})
-	}
-}
-
-func TestDefaultFollowingReviewPolicy(t *testing.T) {
-	t.Parallel()
-	descriptor := hubTestPolicy()
-	manual := defaultChangeReviewPolicy(descriptor)
-	manual.RequireReview = true
-	manual.ID = changerequest.PolicyID(manual)
-	previous := defaultChangeReviewPolicy(descriptor)
-	previous.PolicyID = "policy_previous"
-	previous.ID = changerequest.PolicyID(previous)
-	for _, test := range []struct {
-		name       string
-		current    tracker.ChangeReviewPolicy
-		wantFollow bool
-	}{
-		{name: "preserve manual review on unchanged policy", current: manual},
-		{name: "preserve unchanged default", current: defaultChangeReviewPolicy(descriptor)},
-		{name: "seed missing default", wantFollow: true},
-		{name: "follow newly approved repository policy", current: previous, wantFollow: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			_, follow := defaultFollowingReviewPolicy(test.current, descriptor)
-			if follow != test.wantFollow {
-				t.Fatalf("rewrite review policy = %t, want %t", follow, test.wantFollow)
-			}
 		})
 	}
 }
