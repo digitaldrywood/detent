@@ -385,7 +385,7 @@ func PathAllowed(path string) bool {
 		return false
 	}
 	for _, part := range strings.Split(lower, "/") {
-		if strings.HasPrefix(part, ".env") && !strings.HasSuffix(part, ".example") {
+		if strings.HasPrefix(part, ".env") && !isAllowedEnvTemplate(part) {
 			return false
 		}
 		if part == ".git" || part == ".ssh" || part == "node_modules" || part == "tmp" || part == "secrets" || part == "credentials.json" || strings.HasPrefix(part, "id_rsa") || strings.HasSuffix(part, ".pem") || strings.HasSuffix(part, ".key") || strings.HasSuffix(part, ".p12") {
@@ -393,6 +393,13 @@ func PathAllowed(path string) bool {
 		}
 	}
 	return true
+}
+
+func isAllowedEnvTemplate(part string) bool {
+	return strings.HasSuffix(part, ".example") ||
+		strings.HasSuffix(part, ".sample") ||
+		strings.HasSuffix(part, ".template") ||
+		strings.HasSuffix(part, ".dist")
 }
 
 const CheckpointRefPrefix = tracker.CheckpointRefPrefix
