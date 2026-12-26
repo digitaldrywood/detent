@@ -116,8 +116,8 @@ type reservedAuditBackend struct {
 func (b *reservedAuditBackend) RunTurn(ctx context.Context, request runner.AgentTurnRequest, update runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
 	b.check()
 	b.calls++
-	if _, ok := ctx.Deadline(); !ok {
-		return runner.AgentTurnResult{}, errors.New("security audit lacked a stage deadline")
+	if _, ok := ctx.Deadline(); ok {
+		return runner.AgentTurnResult{}, errors.New("default security audit imposed an artificial stage deadline")
 	}
 	if request.Resume.ThreadID != "" || request.Resume.SessionID != "" {
 		return runner.AgentTurnResult{}, errors.New("security audit resumed a session")
