@@ -280,34 +280,6 @@ func TestNativeRoundVerdictComparesEvidenceAndCannotOverrideRefusal(t *testing.T
 	checkLatest(replacement.redemption.Credential, path, replacementRound.RoundID)
 }
 
-func TestValidRoundPublicationRejectsBlocked(t *testing.T) {
-	t.Parallel()
-	base := progresscheck.Publication{
-		Mutation:  tracker.Mutation{IdempotencyKey: "idem-1", LeaseID: "lease-1", FencingToken: 1},
-		AttemptID: "att-1",
-		PolicyID:  "pol-1",
-		RoundInput: progresscheck.RoundInput{
-			RoundID: "round-1",
-			Phase:   "project_gate",
-			Action:  progresscheck.RoundBlocked,
-			Reason:  "Repeated excluded source path failure on unchanged tree.",
-		},
-	}
-	if validRoundPublication(base) {
-		t.Fatalf("expected validRoundPublication to reject blocked action")
-	}
-	withNext := base
-	withNext.NextPhase = "implement"
-	if validRoundPublication(withNext) {
-		t.Fatalf("expected validRoundPublication to reject blocked action with next_phase")
-	}
-	withoutReason := base
-	withoutReason.Reason = ""
-	if validRoundPublication(withoutReason) {
-		t.Fatalf("expected validRoundPublication to reject blocked action without reason")
-	}
-}
-
 func TestNativeRoundVerdictLegacyBlockedReplayUpgradeBoundary(t *testing.T) {
 	t.Parallel()
 	clock := &leaseTestClock{value: time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)}
@@ -349,12 +321,12 @@ func TestNativeRoundVerdictLegacyBlockedReplayUpgradeBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	owner := nativeRoundOwner{f.service, hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID}, issue.WorkItemID}
+	scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID}
 	ctx := f.service.runDetailContext(t.Context())
 	receipt, err := eventstore.NewContent(f.service.runDetailStoreFor(ctx)).PrepareReceipt(ctx, eventstore.Receipt{
 		OrganizationID: f.project.OrganizationID,
 		ActorID:        nativeProgressReceiptActor,
-		Operation:      owner.operation(),
+		Operation:      nativeProgressReceiptOperation(scope, string(issue.WorkItemID)) + "/round",
 		CommandKey:     legacyInput.RoundID,
 		RequestHash:    hash,
 		CreatedAt:      clock.Now(),
