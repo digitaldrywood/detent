@@ -1,6 +1,7 @@
 package hubserver
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"io"
@@ -153,24 +154,31 @@ func TestRestoredOrganizationHTTPRoutes(t *testing.T) {
 				})
 			}
 			if mode != "local" {
+				body, err := json.Marshal(tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "unsubscribe-issue"}, Title: "Example issue", Body: nativeContractTestBody, State: "Todo"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				created := request(t, true, http.MethodPost, project+"/work-items", string(body))
+				requireNativeStatus(t, created, http.StatusOK)
+				var issue tracker.NativeIssue
+				decodeHubResponse(t, created, &issue)
+				admin := hostedPostgresAdmin(t, service)
 				for _, method := range []string{http.MethodGet, http.MethodPost} {
 					if method == http.MethodPost && mode != "shared" {
 						continue
 					}
 					t.Run(method+" issue unsubscribe", func(t *testing.T) {
-						body, err := json.Marshal(tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "unsubscribe-" + method}, Title: "Example issue", Body: nativeContractTestBody, State: "Todo"})
-						if err != nil {
-							t.Fatal(err)
-						}
-						created := request(t, true, http.MethodPost, project+"/work-items", string(body))
-						requireNativeStatus(t, created, http.StatusOK)
-						var issue tracker.NativeIssue
-						decodeHubResponse(t, created, &issue)
 						token := hubapi.NewID("unsub")
-						admin := hostedPostgresAdmin(t, service)
 						if _, err := admin.ExecContext(t.Context(), `INSERT INTO issue_subscriptions(organization_id,work_item_id,user_id,token) VALUES($1,$2,'user_owner',$3)`, service.accessOrganization(), issue.WorkItemID, token); err != nil {
 							t.Fatal(err)
 						}
+						t.Cleanup(func() {
+							ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+							defer cancel()
+							if _, err := admin.ExecContext(ctx, `DELETE FROM issue_subscriptions WHERE organization_id=$1 AND token=$2`, service.accessOrganization(), token); err != nil {
+								t.Errorf("cleanup issue_subscriptions: %v", err)
+							}
+						})
 						if method == http.MethodGet {
 							shared := mode == "shared"
 							if shared {
