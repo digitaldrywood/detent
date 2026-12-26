@@ -821,12 +821,37 @@ func TestReapProcessesExpiredParentContextCompletesBoundedCleanup(t *testing.T) 
 				ctx = (&Lifetime{}).withOwner(parent, "fixture")
 			}
 			var signals []syscall.Signal
+			var scanDeadline, waitDeadline time.Time
+			started := time.Now()
+			minNonHookBudget := 4 * max(2*time.Second, MinimumProcessScanTimeout)
+			checkBudget := func(label string, targetCtx context.Context) (time.Time, error) {
+				deadline, hasDeadline := targetCtx.Deadline()
+				if !hasDeadline {
+					return time.Time{}, fmt.Errorf("%s context missing bounded deadline", label)
+				}
+				budget := deadline.Sub(started)
+				if tc.hook {
+					if budget > hookCleanupTimeout+time.Second {
+						return time.Time{}, fmt.Errorf("%s hook budget = %v, want <= %v", label, budget, hookCleanupTimeout)
+					}
+					return deadline, nil
+				}
+				if MinimumProcessScanTimeout < 2*time.Minute {
+					return time.Time{}, fmt.Errorf("MinimumProcessScanTimeout = %v, want >= 2m", MinimumProcessScanTimeout)
+				}
+				if budget < minNonHookBudget-time.Second || budget > minNonHookBudget+time.Second {
+					return time.Time{}, fmt.Errorf("%s non-hook budget = %v, want ~%v", label, budget, minNonHookBudget)
+				}
+				return deadline, nil
+			}
 			scan := func(scanCtx context.Context, _ string) ([]int, error) {
 				if err := scanCtx.Err(); err != nil {
 					return nil, err
 				}
-				if _, hasDeadline := scanCtx.Deadline(); !hasDeadline {
-					return nil, errors.New("scan context missing bounded deadline")
+				var err error
+				scanDeadline, err = checkBudget("scan", scanCtx)
+				if err != nil {
+					return nil, err
 				}
 				return []int{processID}, nil
 			}
@@ -841,14 +866,19 @@ func TestReapProcessesExpiredParentContextCompletesBoundedCleanup(t *testing.T) 
 				if err := waitCtx.Err(); err != nil {
 					return nil, err
 				}
-				if _, hasDeadline := waitCtx.Deadline(); !hasDeadline {
-					return nil, errors.New("wait context missing bounded deadline")
+				var err error
+				waitDeadline, err = checkBudget("wait", waitCtx)
+				if err != nil {
+					return nil, err
 				}
 				return nil, nil
 			}
 			reaped, err := reapProcessesWithWait(ctx, "/workspace", time.Second, scan, signal, wait)
 			if err != nil || reaped != 1 || !reflect.DeepEqual(signals, []syscall.Signal{syscall.SIGTERM}) {
 				t.Fatalf("reaped=%d signals=%v err=%v, want 1 [SIGTERM] nil", reaped, signals, err)
+			}
+			if !tc.hook && !scanDeadline.Equal(waitDeadline) {
+				t.Fatalf("non-hook discovery deadline %v != wait deadline %v, want one shared deadline", scanDeadline, waitDeadline)
 			}
 		})
 	}
