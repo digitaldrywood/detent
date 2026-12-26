@@ -26,7 +26,6 @@ const (
 	DefaultValidatorMaxAttempts         = 3
 	DefaultValidatorMaxInlineDiffBytes  = 64 * 1024
 	DefaultSecurityAuditMaxAttempts     = 3
-	DefaultSecurityAuditTurnTimeoutMS   = 20 * 60 * 1000
 	DefaultArtifactStatusField          = "validation_status"
 	DefaultCITriggerLabelStaggerSeconds = 15
 
@@ -746,9 +745,6 @@ func effectiveSecurityAuditConfig(cfg SecurityAuditConfig) SecurityAuditConfig {
 	if cfg.MaxAttempts == 0 {
 		cfg.MaxAttempts = DefaultSecurityAuditMaxAttempts
 	}
-	if cfg.TurnTimeoutMS == 0 {
-		cfg.TurnTimeoutMS = DefaultSecurityAuditTurnTimeoutMS
-	}
 	if cfg.MaxDiffBytes == nil {
 		cfg.MaxDiffBytes = newInt(securityaudit.DefaultMaxDiffBytes)
 	}
@@ -824,7 +820,7 @@ func validateSecurityAudit(prefix string, cfg SecurityAuditConfig) []string {
 		problems = append(problems, prefix+".max_attempts must be greater than 0")
 	}
 	if cfg.TurnTimeoutMS < 0 {
-		problems = append(problems, prefix+".turn_timeout_ms must be greater than 0")
+		problems = append(problems, prefix+".turn_timeout_ms must be greater than or equal to 0")
 	}
 	if cfg.MaxDiffBytes != nil && *cfg.MaxDiffBytes <= 0 {
 		problems = append(problems, prefix+".max_diff_bytes must be greater than 0")

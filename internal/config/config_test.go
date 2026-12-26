@@ -1262,8 +1262,8 @@ func TestParseWorkflowDefaults(t *testing.T) {
 	if cfg.Agent.MergeWorkerMaxDurationMS != DefaultMergeWorkerMaxDurationMS {
 		t.Fatalf("Agent.MergeWorkerMaxDurationMS = %d, want %d", cfg.Agent.MergeWorkerMaxDurationMS, DefaultMergeWorkerMaxDurationMS)
 	}
-	if cfg.Agent.MaxSessionDurationMS != DefaultMaxSessionDurationMS {
-		t.Fatalf("Agent.MaxSessionDurationMS = %d, want %d", cfg.Agent.MaxSessionDurationMS, DefaultMaxSessionDurationMS)
+	if cfg.Agent.MaxSessionDurationMS != 0 {
+		t.Fatalf("Agent.MaxSessionDurationMS = %d, want 0", cfg.Agent.MaxSessionDurationMS)
 	}
 	if cfg.Agent.MaxSessionTokens != 0 {
 		t.Fatalf("Agent.MaxSessionTokens = %d, want disabled default", cfg.Agent.MaxSessionTokens)
@@ -3172,7 +3172,7 @@ agent:
   dispatch_priority_by_state: ["Todo", "Todo"]
   dispatch_priority_by_label: [""]
 codex:
-  turn_timeout_ms: 0
+  turn_timeout_ms: -1
 hooks:
   timeout_ms: 0
 observability:
@@ -3209,7 +3209,7 @@ Prompt
 				"agent.max_concurrent_agents_by_state limits must be positive integers",
 				"agent.dispatch_priority_by_state state names must be unique",
 				"agent.dispatch_priority_by_label labels must not be blank",
-				"codex.turn_timeout_ms must be greater than 0",
+				"codex.turn_timeout_ms must be greater than or equal to 0",
 				"hooks.timeout_ms must be greater than 0",
 				"observability.refresh_ms must be greater than 0",
 				"budget.per_day_max_usd must be greater than 0",

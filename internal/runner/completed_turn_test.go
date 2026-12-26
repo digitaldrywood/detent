@@ -1402,7 +1402,7 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 			return backendcapacity.Details{}, false
 		}
 	}
-	agentConfig := config.Agent{MaxTurns: 1, MaxTurnDurationMS: int(deadline / time.Millisecond)}
+	agentConfig := config.Agent{MaxTurns: 1, MaxTurnDurationMS: int(deadline / time.Millisecond), MaxSessionDurationMS: int((2 * time.Hour) / time.Millisecond)}
 	r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Store: sessions, Workspace: source, AgentBackend: agent, Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 		Workflow: config.Workflow{Config: config.Config{Agent: agentConfig}, Prompt: "Complete the native issue"},
 	})

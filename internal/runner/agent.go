@@ -2941,9 +2941,6 @@ func (s *runnerRun) prepareInitialEvidence(ctx context.Context) error {
 
 func (r *Runner) providerPreflightContext(ctx context.Context, cfg config.Config) (context.Context, context.CancelFunc) {
 	budget := durationFromMillis(cfg.Agent.MaxSessionDurationMS)
-	if budget <= 0 {
-		budget = durationFromMillis(config.DefaultMaxSessionDurationMS)
-	}
 	if turn := durationFromMillis(cfg.Agent.MaxTurnDurationMS); turn > 0 && (budget <= 0 || turn < budget) {
 		budget = turn
 	}
@@ -3987,9 +3984,6 @@ func (s *runnerRun) startTurnSession(ctx context.Context) error {
 	s.addCleanup(s.req.activityProfile.Finish)
 	s.nativeImplement = s.req.phaseReceipts && s.mode == RunModeImplement
 	s.sessionDuration = durationFromMillis(s.workflow.Config.Agent.MaxSessionDurationMS)
-	if s.mode == RunModeImplement && s.sessionDuration <= 0 {
-		s.sessionDuration = durationFromMillis(config.DefaultMaxSessionDurationMS)
-	}
 	return nil
 }
 

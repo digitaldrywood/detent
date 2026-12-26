@@ -40,7 +40,6 @@ const (
 	defaultClientVersion = "0.1.0"
 
 	defaultCloseTimeout = time.Minute
-	defaultTurnTimeout  = sessiontimeout.DefaultTurn
 
 	maxToolFailureDiagnosticBytes = 2048
 )
@@ -413,9 +412,8 @@ func NewAppServer(factory TransportFactory, opts ...AppServerOption) (*AppServer
 			Title:   defaultClientTitle,
 			Version: defaultClientVersion,
 		},
-		logger:      slog.Default(),
-		turnTimeout: defaultTurnTimeout,
-		now:         time.Now,
+		logger: slog.Default(),
+		now:    time.Now,
 		timeoutContext: func(ctx context.Context, timeout time.Duration, cause error) (context.Context, context.CancelFunc) {
 			if cause != nil {
 				return context.WithTimeoutCause(ctx, timeout, cause)
@@ -439,8 +437,8 @@ func NewAppServer(factory TransportFactory, opts ...AppServerOption) (*AppServer
 	if server.readTimeout < 0 {
 		server.readTimeout = 0
 	}
-	if server.turnTimeout <= 0 {
-		server.turnTimeout = defaultTurnTimeout
+	if server.turnTimeout < 0 {
+		server.turnTimeout = 0
 	}
 	if server.now == nil {
 		server.now = time.Now

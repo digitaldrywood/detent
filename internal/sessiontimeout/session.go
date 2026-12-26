@@ -71,16 +71,15 @@ type Session struct {
 }
 
 func Start(parent context.Context, idle, limit time.Duration, timeout func(context.Context, time.Duration, error) (context.Context, context.CancelFunc)) *Session {
-	if limit <= 0 {
-		limit = DefaultTurn
-	}
 	if timeout == nil {
 		timeout = context.WithTimeoutCause
 	}
 	deadline := parent
 	stop := func() {}
-	if inherited, ok := parent.Deadline(); !ok || time.Until(inherited) > limit {
-		deadline, stop = timeout(parent, limit, errTurnDeadline)
+	if limit > 0 {
+		if inherited, ok := parent.Deadline(); !ok || time.Until(inherited) > limit {
+			deadline, stop = timeout(parent, limit, errTurnDeadline)
+		}
 	}
 	ctx, cancel := context.WithCancelCause(deadline)
 	s := &Session{cancel: cancel, stop: stop, idle: idle, limit: limit}

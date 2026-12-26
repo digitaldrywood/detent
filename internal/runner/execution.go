@@ -1908,7 +1908,7 @@ func (r *Runner) nativeWorkTimeout(cfg config.Config, backend config.AgentBacken
 
 func (r *Runner) sourceFinalizationTimeout(cfg config.Config, backend config.AgentBackend) time.Duration {
 	timeout := r.nativeWorkTimeout(cfg, backend, 0)
-	if r.remoteCheckClient != nil && gate.Effective(cfg.Gate).Run != "" {
+	if timeout > 0 && r.remoteCheckClient != nil && gate.Effective(cfg.Gate).Run != "" {
 		remoteFloor := max(durationFromMillis(cfg.Agent.MaxSessionDurationMS), durationFromMillis(config.DefaultMaxSessionDurationMS))
 		timeout = max(timeout, remoteFloor)
 	}
