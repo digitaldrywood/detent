@@ -40,7 +40,7 @@ GOMAXPROCS ?= $(shell if [ -n "$${DETENT_WORKSPACE:-}" ]; then echo 4; else echo
 export GOMAXPROCS
 TEST_TIMEOUT ?= 10m
 RACE_TEST_TIMEOUT ?= 30m
-TEST_PARALLEL ?= $(TEST_PROCS)
+TEST_PARALLEL ?= $(shell if [ "$(TEST_PROCS)" -gt 4 ]; then echo 4; else echo "$(TEST_PROCS)"; fi)
 GO_TEST := env -u DETENT_API_TOKEN GIT_TERMINAL_PROMPT=0 go test -p $(TEST_PROCS) -parallel $(TEST_PARALLEL) -timeout=$(TEST_TIMEOUT)
 GOLANGCI_LINT_VERSION_FILE := .golangci-version
 GOLANGCI_LINT_VERSION := $(shell cat $(GOLANGCI_LINT_VERSION_FILE))

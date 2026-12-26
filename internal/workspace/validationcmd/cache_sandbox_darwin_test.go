@@ -922,6 +922,9 @@ srv.listen(0, "127.0.0.1", () => {
 }
 
 func TestValidationcmdCompilesForLinux(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Linux cross-compile check in -short mode")
+	}
 	goPath, err := exec.LookPath("go")
 	if err != nil {
 		t.Fatalf("go unavailable: %v", err)

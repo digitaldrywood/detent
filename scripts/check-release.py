@@ -62,7 +62,10 @@ def dependencies(step, active_steps=STEPS):
     return {"assets"}
 
 
-MULTI_PROCESS_STEPS = frozenset(("full", "race", "browser", "app", "lint"))
+MULTI_PROCESS_STEPS = frozenset((
+    "full", "race", "browser", "app", "lint",
+    "build", "vet", "windows-build-amd64", "windows-vet", "windows-build-arm64",
+))
 
 
 def process_budget(step, total):
