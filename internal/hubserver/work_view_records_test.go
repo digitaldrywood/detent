@@ -318,18 +318,18 @@ func TestWorkViewRecordsUseCurrentPostgresAuthority(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, slug := range []string{"example-org", "retained-org"} {
-		parts := []string{slug, "example-project", "issues", "42"}
-		id, err := f.service.readableRecordReference(t.Context(), streamScope, parts, true)
+		path := "/" + strings.Join([]string{slug, "example-project", "issues", "42"}, "/")
+		id, err := f.service.readableReference(t.Context(), streamScope, path)
 		if err != nil || id != "wi_readable_example" {
 			t.Fatalf("readable reference %s=%q error=%v", slug, id, err)
 		}
-		canonical, err := f.service.canonicalBrowserLink(t.Context(), "/"+strings.Join(parts, "/"))
+		canonical, err := f.service.canonicalBrowserLink(t.Context(), path)
 		expected := strings.TrimRight(f.service.config.Hosted.PublicURL, "/") + "/example-org/renamed-project/issues/42"
 		if err != nil || canonical != expected {
 			t.Fatalf("retained canonical=%q want=%q error=%v", canonical, expected, err)
 		}
 	}
-	if _, err := f.service.readableRecordReference(t.Context(), streamScope, []string{"foreign-org", "example-project", "issues", "42"}, true); !hubapi.IsNativeNotFound(err) {
+	if _, err := f.service.readableReference(t.Context(), streamScope, "/foreign-org/example-project/issues/42"); !hubapi.IsNativeNotFound(err) {
 		t.Fatalf("foreign organization reference=%v", err)
 	}
 	if err := f.service.requireBoardRecordProject(t.Context(), streamScope); err != nil {
