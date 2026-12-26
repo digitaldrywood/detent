@@ -1,4 +1,4 @@
-package cli
+package runnersigning
 
 import (
 	"bytes"
@@ -16,14 +16,29 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
+
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace/signing"
 )
+
+func TestMain(m *testing.M) {
+	if err := testenv.ClearGitEnvironment(); err != nil {
+		panic(err)
+	}
+	for key, value := range map[string]string{"GIT_CONFIG_GLOBAL": os.DevNull, "GIT_CONFIG_NOSYSTEM": "1"} {
+		if err := os.Setenv(key, value); err != nil {
+			panic(err)
+		}
+	}
+	os.Exit(m.Run())
+}
 
 type cliFakeSigningAuthority struct {
 	mu           sync.Mutex
@@ -93,16 +108,16 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 			hasScopes: false,
 		}
 		refreshed := false
-		deps := runnerSigningDeps{
-			homeDir:      func() (string, error) { return home, nil },
-			hostname:     func() (string, error) { return "sprite-example", nil },
-			authorityFor: func(string) signing.SigningKeyAuthority { return auth },
-			refreshAuth: func(context.Context, string, io.Reader, io.Writer, io.Writer) error {
+		deps := Deps{
+			HomeDir:      func() (string, error) { return home, nil },
+			Hostname:     func() (string, error) { return "sprite-example", nil },
+			AuthorityFor: func(string) signing.SigningKeyAuthority { return auth },
+			RefreshAuth: func(context.Context, string, io.Reader, io.Writer, io.Writer) error {
 				refreshed = true
 				return nil
 			},
 		}
-		cmd := newHubRunnerSetupSigningCommand("test", func() (string, error) { return "", nil }, deps)
+		cmd := NewSetupCommand(func() (string, error) { return "", nil }, deps)
 		cmd.SetArgs([]string{"--non-interactive"})
 		err := cmd.ExecuteContext(t.Context())
 		if !errors.Is(err, signing.ErrInsufficientSigningPermissions) {
@@ -127,18 +142,18 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 		}
 		var reported *runnerauth.SigningKeyOwnership
 		refreshCalls := 0
-		deps := runnerSigningDeps{
-			homeDir:      func() (string, error) { return home, nil },
-			hostname:     func() (string, error) { return "sprite-example", nil },
-			authorityFor: func(string) signing.SigningKeyAuthority { return auth },
-			refreshAuth: func(context.Context, string, io.Reader, io.Writer, io.Writer) error {
+		deps := Deps{
+			HomeDir:      func() (string, error) { return home, nil },
+			Hostname:     func() (string, error) { return "sprite-example", nil },
+			AuthorityFor: func(string) signing.SigningKeyAuthority { return auth },
+			RefreshAuth: func(context.Context, string, io.Reader, io.Writer, io.Writer) error {
 				refreshCalls++
 				auth.mu.Lock()
 				auth.hasScopes = true
 				auth.mu.Unlock()
 				return nil
 			},
-			reportToHub: func(_ context.Context, _, _, _ string, ownership runnerauth.SigningKeyOwnership) error {
+			ReportToHub: func(_ context.Context, _, _, _ string, ownership runnerauth.SigningKeyOwnership) error {
 				if err := ownership.Validate(); err != nil {
 					return err
 				}
@@ -149,7 +164,7 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 		}
 
 		var out bytes.Buffer
-		setupCmd := newHubRunnerSetupSigningCommand("test", func() (string, error) { return "", nil }, deps)
+		setupCmd := NewSetupCommand(func() (string, error) { return "", nil }, deps)
 		setupCmd.SetOut(&out)
 		if err := setupCmd.ExecuteContext(t.Context()); err != nil {
 			t.Fatalf("setup-signing error = %v", err)
@@ -162,7 +177,7 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 		}
 
 		var cleanupAuthorized bool
-		deps.lookupOwnership = func(context.Context, string, string, string) (*signing.ManagedKeyOwnership, error) {
+		deps.LookupOwnership = func(context.Context, string, string, string) (*signing.ManagedKeyOwnership, error) {
 			if reported == nil {
 				return nil, errRunnerSigningOwnershipNotRecorded
 			}
@@ -181,7 +196,7 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 		}
 
 		// Refuses cleanup while the member is still active.
-		activeCleanupCmd := newHubRunnerCleanupSigningCommand(nil, deps)
+		activeCleanupCmd := NewCleanupCommand(nil, deps)
 		activeCleanupCmd.SetOut(io.Discard)
 		activeCleanupCmd.SetErr(io.Discard)
 		activeCleanupCmd.SetArgs([]string{"--account", "example-user", "--key-id", "501"})
@@ -194,7 +209,7 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 
 		cleanupAuthorized = true
 		var cleanupOut bytes.Buffer
-		cleanupCmd := newHubRunnerCleanupSigningCommand(nil, deps)
+		cleanupCmd := NewCleanupCommand(nil, deps)
 		cleanupCmd.SetOut(&cleanupOut)
 		cleanupCmd.SetArgs([]string{"--account", "example-user", "--key-id", "501"})
 		if err := cleanupCmd.ExecuteContext(t.Context()); err != nil {
@@ -317,14 +332,14 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 					hasScopes: true,
 					nextID:    900,
 				}
-				deps := runnerSigningDeps{
-					homeDir:         func() (string, error) { return home, nil },
-					hostname:        func() (string, error) { return "sprite-enrolled", nil },
-					authorityFor:    func(string) signing.SigningKeyAuthority { return auth },
-					lookupOwnership: lookupRunnerSigningOwnershipFromHub,
-					reportToHub:     reportRunnerSigningToHub,
+				deps := Deps{
+					HomeDir:         func() (string, error) { return home, nil },
+					Hostname:        func() (string, error) { return "sprite-enrolled", nil },
+					AuthorityFor:    func(string) signing.SigningKeyAuthority { return auth },
+					LookupOwnership: lookupRunnerSigningOwnershipFromHub,
+					ReportToHub:     reportRunnerSigningToHub,
 				}
-				setupCmd := newHubRunnerSetupSigningCommand("0.174.0", func() (string, error) { return identityPath, nil }, deps)
+				setupCmd := NewSetupCommand(func() (string, error) { return identityPath, nil }, deps)
 				setupCmd.SetOut(io.Discard)
 				if err := setupCmd.ExecuteContext(t.Context()); err != nil {
 					t.Fatalf("setup-signing against fixture Hub failed: %v", err)
@@ -491,23 +506,23 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 			hasScopes: false,
 			nextID:    1200,
 		}
-		deps := runnerSigningDeps{
-			homeDir:      func() (string, error) { return home, nil },
-			hostname:     func() (string, error) { return "sprite-managed-1", nil },
-			authorityFor: func(string) signing.SigningKeyAuthority { return auth },
-			refreshAuth: func(context.Context, string, io.Reader, io.Writer, io.Writer) error {
+		deps := Deps{
+			HomeDir:      func() (string, error) { return home, nil },
+			Hostname:     func() (string, error) { return "sprite-managed-1", nil },
+			AuthorityFor: func(string) signing.SigningKeyAuthority { return auth },
+			RefreshAuth: func(context.Context, string, io.Reader, io.Writer, io.Writer) error {
 				auth.mu.Lock()
 				auth.hasScopes = true
 				auth.mu.Unlock()
 				return nil
 			},
-			lookupOwnership: lookupRunnerSigningOwnershipFromHub,
-			reportToHub:     reportRunnerSigningToHub,
+			LookupOwnership: lookupRunnerSigningOwnershipFromHub,
+			ReportToHub:     reportRunnerSigningToHub,
 		}
 
 		// 1. Explicit --identity-file pointing at a missing file must NOT fall back to ~/.config/detent-runner/identity.json.
 		auth.hasScopes = true
-		explicitMissingCmd := newHubRunnerCommandWithSigningDeps("0.174.0", func(string) string { return "" }, deps)
+		explicitMissingCmd := newTestRunnerCommand(deps)
 		explicitMissingCmd.SetOut(io.Discard)
 		explicitMissingCmd.SetErr(io.Discard)
 		explicitMissingCmd.SetArgs([]string{"--identity-file", filepath.Join(home, "nonexistent.json"), "setup-signing", "--non-interactive"})
@@ -521,7 +536,7 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 		// 2. Displayed post-login command (`detent hub runner setup-signing`) with NO --identity-file flag
 		// refreshes scopes and records ownership via ~/.config/detent-runner/identity.json.
 		auth.hasScopes = false
-		postLoginCmd := newHubRunnerCommandWithSigningDeps("0.174.0", func(string) string { return "" }, deps)
+		postLoginCmd := newTestRunnerCommand(deps)
 		postLoginCmd.SetOut(io.Discard)
 		postLoginCmd.SetErr(io.Discard)
 		postLoginCmd.SetArgs([]string{"setup-signing"})
@@ -553,7 +568,7 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 			{"cleanup-signing", "--account", lastRecorded.GitHubAccount, "--key-id", "1201", "--fingerprint", lastRecorded.Fingerprint},
 			{"cleanup-signing", "--account", lastRecorded.GitHubAccount, "--key-id", "1201", "--fingerprint", lastRecorded.Fingerprint, "--state", "cleanup_pending"},
 		} {
-			activeCleanup := newHubRunnerCommandWithSigningDeps("0.174.0", func(string) string { return "" }, deps)
+			activeCleanup := newTestRunnerCommand(deps)
 			activeCleanup.SetOut(io.Discard)
 			activeCleanup.SetErr(io.Discard)
 			activeCleanup.SetArgs(args)
@@ -580,7 +595,7 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 		recorded = append(recorded, authorized)
 		mu.Unlock()
 
-		unrelatedCleanup := newHubRunnerCommandWithSigningDeps("0.174.0", func(string) string { return "" }, deps)
+		unrelatedCleanup := newTestRunnerCommand(deps)
 		unrelatedCleanup.SetOut(io.Discard)
 		unrelatedCleanup.SetErr(io.Discard)
 		unrelatedCleanup.SetArgs([]string{"cleanup-signing", "--key-id", "9999"})
@@ -595,7 +610,7 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 		}
 
 		// 5. Authorized cleanup targeting the exact Hub-owned key deletes only key 1201 and preserves manual key 9999.
-		authorizedCleanup := newHubRunnerCommandWithSigningDeps("0.174.0", func(string) string { return "" }, deps)
+		authorizedCleanup := newTestRunnerCommand(deps)
 		authorizedCleanup.SetOut(io.Discard)
 		authorizedCleanup.SetErr(io.Discard)
 		authorizedCleanup.SetArgs([]string{"cleanup-signing", "--account", authorized.GitHubAccount, "--key-id", "1201", "--fingerprint", authorized.Fingerprint, "--state", "cleanup_pending"})
@@ -628,15 +643,15 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 			hasScopes: true,
 			nextID:    900,
 		}
-		deps := runnerSigningDeps{
-			homeDir:      func() (string, error) { return home, nil },
-			hostname:     func() (string, error) { return "sprite-delayed-cli", nil },
-			authorityFor: func(string) signing.SigningKeyAuthority { return auth },
+		deps := Deps{
+			HomeDir:      func() (string, error) { return home, nil },
+			Hostname:     func() (string, error) { return "sprite-delayed-cli", nil },
+			AuthorityFor: func(string) signing.SigningKeyAuthority { return auth },
 		}
 
 		// Generate a real local managed keypair and capture its public key and fingerprint,
 		// then clear the fake GitHub listing to simulate an uncertain create not yet visible.
-		setupCmd := newHubRunnerSetupSigningCommand("test", func() (string, error) { return "", nil }, deps)
+		setupCmd := NewSetupCommand(func() (string, error) { return "", nil }, deps)
 		setupCmd.SetOut(io.Discard)
 		if err := setupCmd.ExecuteContext(t.Context()); err != nil {
 			t.Fatalf("setup-signing error = %v", err)
@@ -653,7 +668,7 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 		}
 		fp := strings.Fields(string(fpOut))[1]
 
-		deps.lookupOwnership = func(context.Context, string, string, string) (*signing.ManagedKeyOwnership, error) {
+		deps.LookupOwnership = func(context.Context, string, string, string) (*signing.ManagedKeyOwnership, error) {
 			return &signing.ManagedKeyOwnership{
 				GitHubHost:        "github.com",
 				GitHubAccount:     "example-user",
@@ -670,7 +685,7 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 			{"--account", "example-user", "--key-id", "0", "--fingerprint", fp, "--state", "cleanup_uncertain"},
 			{"--account", "example-user", "--key-id", "0", "--fingerprint", fp},
 		} {
-			earlyCmd := newHubRunnerCleanupSigningCommand(nil, deps)
+			earlyCmd := NewCleanupCommand(nil, deps)
 			earlyCmd.SetOut(io.Discard)
 			earlyCmd.SetErr(io.Discard)
 			earlyCmd.SetArgs(extraArgs)
@@ -688,7 +703,7 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 		auth.keys = []signing.GitHubSigningKey{delayedKey}
 		auth.mu.Unlock()
 
-		finalCmd := newHubRunnerCleanupSigningCommand(nil, deps)
+		finalCmd := NewCleanupCommand(nil, deps)
 		finalCmd.SetOut(io.Discard)
 		finalCmd.SetArgs([]string{"--account", "example-user", "--key-id", "0", "--fingerprint", fp, "--state", "cleanup_uncertain"})
 		if err := finalCmd.ExecuteContext(t.Context()); err != nil {
@@ -721,11 +736,11 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 			lookupErr   error
 			reportCalls int
 		)
-		deps := runnerSigningDeps{
-			homeDir:      func() (string, error) { return home, nil },
-			hostname:     func() (string, error) { return "sprite-repeat-lookup", nil },
-			authorityFor: func(string) signing.SigningKeyAuthority { return auth },
-			lookupOwnership: func(context.Context, string, string, string) (*signing.ManagedKeyOwnership, error) {
+		deps := Deps{
+			HomeDir:      func() (string, error) { return home, nil },
+			Hostname:     func() (string, error) { return "sprite-repeat-lookup", nil },
+			AuthorityFor: func(string) signing.SigningKeyAuthority { return auth },
+			LookupOwnership: func(context.Context, string, string, string) (*signing.ManagedKeyOwnership, error) {
 				mu.Lock()
 				defer mu.Unlock()
 				if lookupErr != nil {
@@ -742,7 +757,7 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 					State:         stored.State,
 				}, nil
 			},
-			reportToHub: func(_ context.Context, _, _, _ string, ownership runnerauth.SigningKeyOwnership) error {
+			ReportToHub: func(_ context.Context, _, _, _ string, ownership runnerauth.SigningKeyOwnership) error {
 				mu.Lock()
 				defer mu.Unlock()
 				reportCalls++
@@ -753,7 +768,7 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 		}
 
 		// Initial setup creates the managed key and configures ~/.gitconfig.
-		initialCmd := newHubRunnerSetupSigningCommand("test", func() (string, error) { return "", nil }, deps)
+		initialCmd := NewSetupCommand(func() (string, error) { return "", nil }, deps)
 		initialCmd.SetOut(io.Discard)
 		initialCmd.SetArgs([]string{"--non-interactive"})
 		if err := initialCmd.ExecuteContext(t.Context()); err != nil {
@@ -772,7 +787,7 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 		mu.Unlock()
 
 		var outageOut bytes.Buffer
-		outageCmd := newHubRunnerSetupSigningCommand("test", func() (string, error) { return "", nil }, deps)
+		outageCmd := NewSetupCommand(func() (string, error) { return "", nil }, deps)
 		outageCmd.SetOut(&outageOut)
 		outageCmd.SetErr(io.Discard)
 		outageCmd.SetArgs([]string{"--non-interactive"})
@@ -789,7 +804,7 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 		lookupErr = nil
 		mu.Unlock()
 		var recoveredOut bytes.Buffer
-		recoveredCmd := newHubRunnerSetupSigningCommand("test", func() (string, error) { return "", nil }, deps)
+		recoveredCmd := NewSetupCommand(func() (string, error) { return "", nil }, deps)
 		recoveredCmd.SetOut(&recoveredOut)
 		recoveredCmd.SetErr(io.Discard)
 		recoveredCmd.SetArgs([]string{"--non-interactive"})
@@ -866,16 +881,16 @@ func TestHubRunnerCleanupSigningAfterOperatorRemoval(t *testing.T) {
 			{ID: 9999, Title: "Detent sprite-cli-removal signing", Key: "ssh-ed25519 AAAAunrelated"},
 		},
 	}
-	deps := runnerSigningDeps{
-		homeDir:         func() (string, error) { return home, nil },
-		hostname:        func() (string, error) { return "sprite-cli-removal", nil },
-		authorityFor:    func(string) signing.SigningKeyAuthority { return auth },
-		lookupOwnership: lookupRunnerSigningOwnershipFromHub,
-		reportToHub:     reportRunnerSigningToHub,
+	deps := Deps{
+		HomeDir:         func() (string, error) { return home, nil },
+		Hostname:        func() (string, error) { return "sprite-cli-removal", nil },
+		AuthorityFor:    func(string) signing.SigningKeyAuthority { return auth },
+		LookupOwnership: lookupRunnerSigningOwnershipFromHub,
+		ReportToHub:     reportRunnerSigningToHub,
 	}
 
 	// 1. Complete setup-signing through the real CLI and Hub PUT /signing-key endpoint.
-	setupCmd := newHubRunnerSetupSigningCommand("test", func() (string, error) { return identityPath, nil }, deps)
+	setupCmd := NewSetupCommand(func() (string, error) { return identityPath, nil }, deps)
 	setupCmd.SetOut(io.Discard)
 	setupCmd.SetArgs([]string{"--name", "sprite-cli-removal", "--non-interactive"})
 	if err := setupCmd.ExecuteContext(t.Context()); err != nil {
@@ -888,7 +903,7 @@ func TestHubRunnerCleanupSigningAfterOperatorRemoval(t *testing.T) {
 
 	// 3. Production cleanup-signing CLI runs using the real lookupRunnerSigningOwnershipFromHub
 	//    against the real Hub server with the runner's identity.json.
-	cleanupCmd := newHubRunnerCleanupSigningCommand(func() (string, error) { return identityPath, nil }, deps)
+	cleanupCmd := NewCleanupCommand(func() (string, error) { return identityPath, nil }, deps)
 	cleanupCmd.SetOut(io.Discard)
 	cleanupCmd.SetArgs([]string{"--account", "example-user", "--key-id", "1201", "--state", "cleanup_pending"})
 	if err := cleanupCmd.ExecuteContext(t.Context()); err != nil {
@@ -908,4 +923,22 @@ func TestHubRunnerCleanupSigningAfterOperatorRemoval(t *testing.T) {
 	if _, statErr := os.Stat(signing.DefaultManagedKeyPath(home)); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("expected local managed private key removed, stat err = %v", statErr)
 	}
+}
+
+func newTestRunnerCommand(deps Deps) *cobra.Command {
+	var path string
+	cmd := &cobra.Command{Use: "runner", Args: cobra.NoArgs}
+	cmd.PersistentFlags().StringVar(&path, "identity-file", "", "")
+	resolvePath := func() (string, error) {
+		if path != "" {
+			return path, nil
+		}
+		root, err := os.UserConfigDir()
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(root, "detent", "runner", "identity.json"), nil
+	}
+	cmd.AddCommand(NewSetupCommand(resolvePath, deps), NewCleanupCommand(resolvePath, deps))
+	return cmd
 }

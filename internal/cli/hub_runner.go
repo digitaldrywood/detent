@@ -10,16 +10,13 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/digitaldrywood/detent/internal/cli/runnersigning"
 	"github.com/digitaldrywood/detent/internal/hubclient"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 func newHubRunnerCommand(version string, lookupEnv func(string) string) *cobra.Command {
-	return newHubRunnerCommandWithSigningDeps(version, lookupEnv, defaultRunnerSigningDeps())
-}
-
-func newHubRunnerCommandWithSigningDeps(version string, lookupEnv func(string) string, signingDeps runnerSigningDeps) *cobra.Command {
 	var path, hubURL, organization, enrollmentEnv, displayName, hostIdentityPath string
 	var capacity int
 	command := &cobra.Command{Use: "runner", Short: "Manage a private customer-host runner identity", Example: "detent hub runner init --hub-url https://hub.example.com", Args: NoArgs}
@@ -91,9 +88,16 @@ func newHubRunnerCommandWithSigningDeps(version string, lookupEnv func(string) s
 	enroll.Flags().StringVar(&displayName, "display-name", "", "mutable runner display name")
 	enroll.Flags().IntVar(&capacity, "capacity", 1, "permitted local concurrency")
 	command.AddCommand(initialize, enroll)
+	signingDeps := runnersigning.DefaultDeps(NoArgs, func(cmd *cobra.Command, text func(io.Writer) error, value any) error {
+		output, err := OutputForCommand(cmd)
+		if err != nil {
+			return err
+		}
+		return output.Write(text, value)
+	})
 	command.AddCommand(
-		newHubRunnerSetupSigningCommand(version, resolvePath, signingDeps),
-		newHubRunnerCleanupSigningCommand(resolvePath, signingDeps),
+		runnersigning.NewSetupCommand(resolvePath, signingDeps),
+		runnersigning.NewCleanupCommand(resolvePath, signingDeps),
 		newHubRunnerLoginCommand(),
 	)
 	for _, action := range []string{"renew", "rotate"} {

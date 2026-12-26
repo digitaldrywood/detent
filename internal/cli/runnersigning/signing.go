@@ -1,4 +1,4 @@
-package cli
+package runnersigning
 
 import (
 	"context"
@@ -18,20 +18,22 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace/signing"
 )
 
-type runnerSigningDeps struct {
-	homeDir         func() (string, error)
-	hostname        func() (string, error)
-	authorityFor    func(host string) signing.SigningKeyAuthority
-	refreshAuth     func(ctx context.Context, host string, stdin io.Reader, stdout, stderr io.Writer) error
-	lookupOwnership func(ctx context.Context, homeDir, identityPath, configPath string) (*signing.ManagedKeyOwnership, error)
-	reportToHub     func(ctx context.Context, homeDir, identityPath, configPath string, ownership runnerauth.SigningKeyOwnership) error
+type Deps struct {
+	HomeDir         func() (string, error)
+	Hostname        func() (string, error)
+	AuthorityFor    func(host string) signing.SigningKeyAuthority
+	RefreshAuth     func(ctx context.Context, host string, stdin io.Reader, stdout, stderr io.Writer) error
+	LookupOwnership func(ctx context.Context, homeDir, identityPath, configPath string) (*signing.ManagedKeyOwnership, error)
+	ReportToHub     func(ctx context.Context, homeDir, identityPath, configPath string, ownership runnerauth.SigningKeyOwnership) error
+	Args            cobra.PositionalArgs
+	WriteOutput     func(cmd *cobra.Command, text func(io.Writer) error, value any) error
 }
 
-func defaultRunnerSigningDeps() runnerSigningDeps {
-	return runnerSigningDeps{
-		homeDir:  os.UserHomeDir,
-		hostname: os.Hostname,
-		authorityFor: func(host string) signing.SigningKeyAuthority {
+func DefaultDeps(args cobra.PositionalArgs, writeOutput func(cmd *cobra.Command, text func(io.Writer) error, value any) error) Deps {
+	return Deps{
+		HomeDir:  os.UserHomeDir,
+		Hostname: os.Hostname,
+		AuthorityFor: func(host string) signing.SigningKeyAuthority {
 			return signing.NewGitHubAuthority(signing.GitHubAuthorityOptions{
 				Host: host,
 				Token: func(ctx context.Context) (string, error) {
@@ -45,7 +47,7 @@ func defaultRunnerSigningDeps() runnerSigningDeps {
 				},
 			})
 		},
-		refreshAuth: func(ctx context.Context, host string, stdin io.Reader, stdout, stderr io.Writer) error {
+		RefreshAuth: func(ctx context.Context, host string, stdin io.Reader, stdout, stderr io.Writer) error {
 			cmd := exec.CommandContext(ctx, "gh")
 			cmd.Args = []string{"gh", "auth", "refresh", "--hostname", host, "--scopes", "admin:ssh_signing_key"}
 			cmd.Stdin = stdin
@@ -53,38 +55,51 @@ func defaultRunnerSigningDeps() runnerSigningDeps {
 			cmd.Stderr = stderr
 			return cmd.Run()
 		},
-		lookupOwnership: lookupRunnerSigningOwnershipFromHub,
-		reportToHub:     reportRunnerSigningToHub,
+		LookupOwnership: lookupRunnerSigningOwnershipFromHub,
+		ReportToHub:     reportRunnerSigningToHub,
+		Args:            args,
+		WriteOutput:     writeOutput,
 	}
 }
 
-func newHubRunnerSetupSigningCommand(version string, resolveIdentity func() (string, error), deps runnerSigningDeps) *cobra.Command {
+func writeOutput(cmd *cobra.Command, deps Deps, text func(io.Writer) error, value any) error {
+	if deps.WriteOutput != nil {
+		return deps.WriteOutput(cmd, text, value)
+	}
+	return text(cmd.OutOrStdout())
+}
+
+func NewSetupCommand(resolveIdentity func() (string, error), deps Deps) *cobra.Command {
 	var host, memberName, configPath, keyPath, gitConfigPath string
 	var nonInteractive bool
+	args := deps.Args
+	if args == nil {
+		args = cobra.NoArgs
+	}
 	cmd := &cobra.Command{
 		Use:     "setup-signing",
 		Short:   "Generate a per-runner SSH signing key, register its public key on GitHub, and verify signing",
 		Example: "detent hub runner setup-signing --name sprite-example",
-		Args:    NoArgs,
+		Args:    args,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			home, err := deps.homeDir()
+			home, err := deps.HomeDir()
 			if err != nil {
 				return fmt.Errorf("resolve home directory: %w", err)
 			}
 			if strings.TrimSpace(memberName) == "" {
-				if name, hostErr := deps.hostname(); hostErr == nil {
+				if name, hostErr := deps.Hostname(); hostErr == nil {
 					memberName = strings.TrimSpace(name)
 				}
 			}
 			if strings.TrimSpace(host) == "" {
 				host = signing.DefaultGitHubHost
 			}
-			authority := deps.authorityFor(host)
+			authority := deps.AuthorityFor(host)
 			identityPath := resolveCommandIdentityPath(cmd, resolveIdentity)
 
 			var existingOwnership *signing.ManagedKeyOwnership
-			if deps.lookupOwnership != nil {
-				lookedUp, lookupErr := deps.lookupOwnership(cmd.Context(), home, identityPath, configPath)
+			if deps.LookupOwnership != nil {
+				lookedUp, lookupErr := deps.LookupOwnership(cmd.Context(), home, identityPath, configPath)
 				if lookupErr != nil && !errors.Is(lookupErr, errRunnerSigningOwnershipNotRecorded) {
 					return fmt.Errorf("lookup existing signing key ownership from hub: %w", lookupErr)
 				}
@@ -100,14 +115,14 @@ func newHubRunnerSetupSigningCommand(version string, resolveIdentity func() (str
 					Authority:         authority,
 					ExistingOwnership: existingOwnership,
 					RecordOwnership: func(ctx context.Context, owned signing.ManagedKeyOwnership) error {
-						if deps.reportToHub == nil {
+						if deps.ReportToHub == nil {
 							return nil
 						}
 						state := owned.State
 						if state == "" {
 							state = "active"
 						}
-						return deps.reportToHub(ctx, home, identityPath, configPath, runnerauth.SigningKeyOwnership{
+						return deps.ReportToHub(ctx, home, identityPath, configPath, runnerauth.SigningKeyOwnership{
 							GitHubHost:    owned.GitHubHost,
 							GitHubAccount: owned.GitHubAccount,
 							GitHubKeyID:   owned.GitHubKeyID,
@@ -120,8 +135,8 @@ func newHubRunnerSetupSigningCommand(version string, resolveIdentity func() (str
 			}
 
 			res, err := runSetup()
-			if errors.Is(err, signing.ErrInsufficientSigningPermissions) && !nonInteractive && deps.refreshAuth != nil {
-				if refreshErr := deps.refreshAuth(cmd.Context(), host, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()); refreshErr != nil {
+			if errors.Is(err, signing.ErrInsufficientSigningPermissions) && !nonInteractive && deps.RefreshAuth != nil {
+				if refreshErr := deps.RefreshAuth(cmd.Context(), host, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()); refreshErr != nil {
 					return fmt.Errorf("authorize GitHub signing-key scopes: %w", refreshErr)
 				}
 				res, err = runSetup()
@@ -130,11 +145,7 @@ func newHubRunnerSetupSigningCommand(version string, resolveIdentity func() (str
 				return err
 			}
 
-			output, err := OutputForCommand(cmd)
-			if err != nil {
-				return err
-			}
-			return output.Write(func(w io.Writer) error {
+			return writeOutput(cmd, deps, func(w io.Writer) error {
 				if res.ReusedManual {
 					_, err := fmt.Fprintf(w, "Preserved existing manual %s commit signing (%s <%s>).\n", res.Report.Signing, res.Report.Identity.Name, res.Report.Identity.Email)
 					return err
@@ -172,24 +183,28 @@ func resolveCommandIdentityPath(cmd *cobra.Command, resolveIdentity func() (stri
 	return ""
 }
 
-func newHubRunnerCleanupSigningCommand(resolveIdentity func() (string, error), deps runnerSigningDeps) *cobra.Command {
+func NewCleanupCommand(resolveIdentity func() (string, error), deps Deps) *cobra.Command {
 	var host, account, fingerprint, state, configPath, keyPath, gitConfigPath string
 	var keyID int64
+	args := deps.Args
+	if args == nil {
+		args = cobra.NoArgs
+	}
 	cmd := &cobra.Command{
 		Use:     "cleanup-signing",
 		Short:   "Remove the exact Detent-owned GitHub SSH signing key and local managed key files",
 		Example: "detent hub runner cleanup-signing",
-		Args:    NoArgs,
+		Args:    args,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			home, err := deps.homeDir()
+			home, err := deps.HomeDir()
 			if err != nil {
 				return fmt.Errorf("resolve home directory: %w", err)
 			}
-			if deps.lookupOwnership == nil {
+			if deps.LookupOwnership == nil {
 				return errors.New("cleanup-signing requires Hub retirement ownership verification")
 			}
 			identityPath := resolveCommandIdentityPath(cmd, resolveIdentity)
-			hubOwned, err := deps.lookupOwnership(cmd.Context(), home, identityPath, configPath)
+			hubOwned, err := deps.LookupOwnership(cmd.Context(), home, identityPath, configPath)
 			if err != nil {
 				if errors.Is(err, errRunnerSigningOwnershipNotRecorded) {
 					return errors.New("cleanup-signing refused: Hub has no recorded Detent-owned signing key for this runner")
@@ -249,12 +264,12 @@ func newHubRunnerCleanupSigningCommand(resolveIdentity func() (string, error), d
 				KeyPath:       keyPath,
 				GitConfigPath: gitConfigPath,
 				Ownership:     target,
-				Authority:     deps.authorityFor(targetHost),
+				Authority:     deps.AuthorityFor(targetHost),
 				RecordOwnership: func(ctx context.Context, owned signing.ManagedKeyOwnership) error {
-					if deps.reportToHub == nil {
+					if deps.ReportToHub == nil {
 						return nil
 					}
-					return deps.reportToHub(ctx, home, identityPath, configPath, runnerauth.SigningKeyOwnership{
+					return deps.ReportToHub(ctx, home, identityPath, configPath, runnerauth.SigningKeyOwnership{
 						GitHubHost:    owned.GitHubHost,
 						GitHubAccount: owned.GitHubAccount,
 						GitHubKeyID:   owned.GitHubKeyID,
@@ -267,11 +282,7 @@ func newHubRunnerCleanupSigningCommand(resolveIdentity func() (string, error), d
 			if err != nil {
 				return err
 			}
-			output, err := OutputForCommand(cmd)
-			if err != nil {
-				return err
-			}
-			return output.Write(func(w io.Writer) error {
+			return writeOutput(cmd, deps, func(w io.Writer) error {
 				_, err := fmt.Fprintf(w, "Signing key cleanup outcome: %s (key ID %d).\n", res.Outcome, target.GitHubKeyID)
 				return err
 			}, res)
