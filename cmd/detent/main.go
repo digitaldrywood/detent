@@ -168,7 +168,6 @@ func newRootCommandWithRestart(ctx context.Context, shutdownController *cli.Shut
 	cmd.AddCommand(
 		newVersionCommand(),
 		newUpdateCommand(ctx, newDefaultUpdateRunner),
-		newSkillCommand(build),
 	)
 	cli.ConfigureExamplesFirstHelp(cmd)
 	cli.ConfigureCommandSuggestions(cmd)
