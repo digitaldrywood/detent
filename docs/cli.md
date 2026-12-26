@@ -213,7 +213,9 @@ organization selection and the current tool catalog.
 ### Operator skill installation
 
 `detent skill install` installs the embedded read-only operator introspection
-skill for explicitly selected local agent clients. `--target` is required and
+skill for explicitly selected local agent clients. The skill reads issues
+through the Hub MCP `explain_item` tool, so the client also needs a
+[Hub MCP connection](#hub-mcp). `--target` is required and
 repeatable; supported values are `claude-code`, `codex`, and `antigravity`.
 
 | Target | Discovery scope | Deterministic installed entrypoint |

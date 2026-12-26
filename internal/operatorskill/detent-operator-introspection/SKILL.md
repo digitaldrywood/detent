@@ -5,82 +5,56 @@ description: Answer read-only operator questions about one issue in a running De
 
 # Detent operator introspection
 
-Bundle version: 2
+Bundle version: 3
 
 Expected response schema: 3
 
-Select the one question class that matches the request. Make its call once. The command returns one JSON object and enforces a request timeout and response-size limit. Keep diagnostics on stderr. Do not add filtering commands before inspecting the complete object.
+Read the issue once with the Detent Hub MCP `explain_item`. Pass `organization_id`, `project_id` and `reference`, where the reference is an issue number, canonical identifier or work item ID. One response covers every question below, so reuse it instead of reading again. Add `include: ["summary"]` for a quick lane or eligibility answer; the summary omits sessions, capacity and full evidence.
+
+If the Detent Hub MCP is not connected, say so and stop. Ask the operator for the organization, project or issue reference when one is missing.
 
 ## Decision tree
 
 ### Current lane or latest transition
 
-Use for questions such as "Why is this issue in this lane?" Read `current_lane` and `latest_transition`, including `from`, `to`, `reason`, `at`, and `provenance`.
-
-Call once:
-
-```sh
-detent --format json issue '<issue-ref>' --explain --project '<project-id>'
-```
+Use for questions such as "Why is this issue in this lane?" Read `current_lane` and `latest_transition`, including `from`, `to`, `reason`, `reason_detail`, `at`, and `provenance`.
 
 Stop: Report the lane and transition with their observation times when the evidence is available or live.
 
-Escalate: Ask the operator for the project ID or an unambiguous issue reference if either is missing. Escalate with the returned source limitations when no transition evidence supports a conclusion.
+Escalate: Give the returned source limitations when no transition evidence supports a conclusion.
 
 ### Active work
 
-Use for questions such as "Is this issue actually being worked on?" Read `attempt`, `sessions`, and their status, phase, heartbeat, completion, and source fields. Do not infer active work from the lane alone.
+Use for questions such as "Is this issue actually being worked on?" Read `attempt`, `sessions`, and `native_runtime`, with their status, phase, heartbeat, completion, and source fields. Do not infer active work from the lane alone.
 
-Call once:
+Stop: Report whether the response shows a current attempt or session, and distinguish an absent record from unavailable evidence.
 
-```sh
-detent --format json issue '<issue-ref>' --explain --project '<project-id>'
-```
-
-Stop: Report whether the model shows a current attempt or session, and distinguish an absent record from unavailable evidence.
-
-Escalate: Escalate with the exact unavailable or stale source when the returned evidence cannot establish liveness.
+Escalate: Name the exact unavailable or stale source when the returned evidence cannot establish liveness.
 
 ### Eligibility or required gate
 
-Use for questions such as "Why is this issue not advancing?" Read `eligibility`, `required_gate`, and their evidence references. Prefer recorded refusal, wait, and gate reasons over inference.
+Use for questions such as "Why is this issue not advancing?" Read `eligibility`, including `current` and the per-runner `refusals`, then `dependencies`, `reasons`, and `required_gate`. Prefer recorded refusal, wait, and gate reasons over inference. A refusal applies to the runner it names, not to every runner.
 
-Call once:
+Stop: Report the recorded eligibility and gate states and their reasons when the response supplies them.
 
-```sh
-detent --format json issue '<issue-ref>' --explain --project '<project-id>'
-```
-
-Stop: Report the recorded eligibility and gate states and their reasons when the model supplies them.
-
-Escalate: Escalate with the unknown or unavailable fields when the model does not record a reason. Do not invent fleet policy to explain the gap.
+Escalate: Name the unknown or unavailable fields when no reason is recorded. Do not invent fleet policy to explain the gap.
 
 ### Evidence confidence
 
 Use for questions such as "How current or trustworthy is this answer?" Read `observed_at`, `current_lane.freshness`, `current_lane.degraded`, `latest_transition.provenance`, `sources`, and `evidence`.
 
-Call once:
-
-```sh
-detent --format json issue '<issue-ref>' --explain --project '<project-id>'
-```
-
 Stop: Treat only `live` evidence as current. Treat `available` as readable, then assess its observation, selection, heartbeat, and completion timestamps before describing it as current. Treat transition attribution as established only when `latest_transition.provenance.trustworthy` is true; otherwise report its `trustworthy_since` boundary and preserve the recorded origin as unverified history. Label `last_known`, `expired`, `unavailable`, or `corrupt` evidence explicitly.
 
 Escalate: Escalate when degraded or missing evidence prevents the requested conclusion. A successful response with degraded fields is still a success, not permission to use another data source.
 
-## Interpret command outcomes
+## Interpret read outcomes
 
-- Success: Require `schema` to equal 3. Answer from the returned fields and cite degraded or last-known sources.
-- `dashboard_unauthorized` (HTTP 401): A supplied credential is invalid or expired. Stop; do not retry anonymously. Escalate for a valid supported read credential.
-- `dashboard_forbidden` (HTTP 403): The request is understood but not allowed. If the diagnostic identifies `api_token_required`, API access requires an operator-configured credential; this is not a missing issue. Otherwise the credential lacks the required read access. Stop and escalate without attempting to recover credential plaintext.
-- `ambiguous_reference`: The reference matches more than one issue. Stop and ask for an issue ID, canonical identifier, or full issue URL in the selected project.
-- `issue_not_found`: No issue matches the reference in the selected project. Stop and ask the operator to verify both values.
-- `runtime_unavailable`: The running service cannot currently build the explanation model. Stop this investigation; retry later, or escalate if an immediate answer is required.
-- `dashboard_unreachable` or `dashboard_timeout`: The service is stopped, unreachable, or unresponsive. Stop and escalate with the diagnostic.
-- `unsupported_model_version`: The CLI and running service do not share this response model. Stop and escalate for an upgrade or restart.
-- `dashboard_request_failed`: The service returned an unclassified failure. Stop and escalate with the diagnostic.
+- Success: Require `schema` to equal 3 and `found` to be true. Answer from the returned fields and cite degraded or last-known sources. On another schema, stop and report that this skill needs an update.
+- `access_denied`: The connection cannot read that organization or project, or the project ID is wrong. Stop and ask the operator to check both. Do not attempt to recover credential plaintext.
+- Issue not found: No issue matches the reference in the selected project. Stop and ask the operator to verify both values.
+- Ambiguous identity: The reference matches more than one issue. Stop and ask for the work item ID or canonical identifier.
+- `service_unavailable`: The Hub could not complete the read. A reference that does not exist can also produce this, so check the reference before retrying once, then escalate with the correlation ID.
 
 ## Boundaries
 
-Use only the read command above. Never substitute raw database access, dashboard HTML scraping, log searches, plaintext credential recovery, mutating commands, or proposal tools. Keep installation outside repository `.detent/skills` directories; those files are worker-task metadata, not ambient operator skills. Follow any fleet-specific process only from the operator's own workflow documentation.
+Use only the read described above. Never substitute raw database access, dashboard HTML scraping, log searches, plaintext credential recovery, mutating commands, or proposal tools. Keep installation outside repository `.detent/skills` directories; those files are worker-task metadata, not ambient operator skills. Follow any fleet-specific process only from the operator's own workflow documentation.

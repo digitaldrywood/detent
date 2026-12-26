@@ -10,6 +10,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/digitaldrywood/detent/internal/explain"
+	"github.com/digitaldrywood/detent/internal/operatortool"
 )
 
 func TestContentReturnsCopy(t *testing.T) {
@@ -35,10 +36,10 @@ func TestSkillDocumentContract(t *testing.T) {
 	if len(metadata) != 2 || metadata["name"] != Name || strings.TrimSpace(stringValue(metadata["description"])) == "" {
 		t.Fatalf("frontmatter = %#v, want only name and description", metadata)
 	}
-	if !strings.Contains(body, "Bundle version: 2") {
+	if !strings.Contains(body, "Bundle version: 3") {
 		t.Fatalf("body missing bundle version %d", Version)
 	}
-	if Version != 2 {
+	if Version != 3 {
 		t.Fatalf("Version = %d, update the version stamp contract", Version)
 	}
 	if !strings.Contains(body, "Expected response schema: 3") || explain.SchemaVersion != 3 {
@@ -72,7 +73,7 @@ func assertDecisionTreeContract(t *testing.T, body string) {
 		if !found || name != wantNames[index] {
 			t.Fatalf("decision section %d = %q, want %q", index, name, wantNames[index])
 		}
-		for _, marker := range []string{"Call once:", "Stop:", "Escalate:"} {
+		for _, marker := range []string{"Stop:", "Escalate:"} {
 			if got := strings.Count(section, marker); got != 1 {
 				t.Fatalf("section %q contains %q %d times, want 1", name, marker, got)
 			}
@@ -83,7 +84,9 @@ func assertDecisionTreeContract(t *testing.T, body string) {
 func assertSafetyContract(t *testing.T, document string) {
 	t.Helper()
 	for _, required := range []string{
-		"api_token_required",
+		"`" + operatortool.ExplainItem + "`",
+		"`access_denied`",
+		"`service_unavailable`",
 		"A successful response with degraded fields is still a success",
 		"Treat only `live` evidence as current",
 		"Treat `available` as readable",
@@ -99,6 +102,7 @@ func assertSafetyContract(t *testing.T, document string) {
 		}
 	}
 	for _, prohibited := range []*regexp.Regexp{
+		regexp.MustCompile(`--explain|detent --format`),
 		regexp.MustCompile(`(?i)/api/`),
 		regexp.MustCompile(`(?i)(?:^|[[:space:]\x60(])/(?:Users|home|var|tmp|etc)/`),
 		regexp.MustCompile(`(?i)[A-Z]:\\`),
