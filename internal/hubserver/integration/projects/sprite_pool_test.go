@@ -1093,12 +1093,54 @@ func spriteFixtureExec(t *testing.T, f hubfixture.Native, query string, args ...
 
 func setSpriteIssuesArchived(t *testing.T, f hubfixture.Native, archived bool) {
 	t.Helper()
-	spriteFixtureExec(t, f, `UPDATE issues SET archived=$1 WHERE organization_id=$2 AND project_id=$3`, archived, f.Project.OrganizationID, f.Project.ID)
+	rows, err := f.Hub.Admin.QueryContext(t.Context(), `SELECT id FROM issues WHERE organization_id=$1 AND project_id=$2 ORDER BY id`, f.Project.OrganizationID, f.Project.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids {
+		spriteFixtureExec(t, f, `UPDATE issues SET archived=$1 WHERE organization_id=$2 AND project_id=$3 AND id=$4`, archived, f.Project.OrganizationID, f.Project.ID, id)
+	}
 }
 
 func setSpriteMembersIdleSince(t *testing.T, f hubfixture.Native, at time.Time) {
 	t.Helper()
-	spriteFixtureExec(t, f, `UPDATE runner_sprite_memberships SET idle_since=$1 WHERE organization_id=$2`, at, f.Project.OrganizationID)
+	rows, err := f.Hub.Admin.QueryContext(t.Context(), `SELECT name FROM runner_sprite_memberships WHERE organization_id=$1 ORDER BY name`, f.Project.OrganizationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			_ = rows.Close()
+			t.Fatal(err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
+		spriteFixtureExec(t, f, `UPDATE runner_sprite_memberships SET idle_since=$1 WHERE organization_id=$2 AND name=$3`, at, f.Project.OrganizationID, name)
+	}
 }
 
 func insertSpriteLeaseFixture(t *testing.T, f hubfixture.Native, lease, session, runner string, acquired, expires time.Time) {

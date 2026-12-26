@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-const MinimumProcessScanTimeout = 30 * time.Second
+const MinimumProcessScanTimeout = 2 * time.Minute
 
 type processScanTimeoutKey struct{}
 

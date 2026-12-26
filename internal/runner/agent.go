@@ -6839,7 +6839,7 @@ func (r *Runner) reapWorkspaceProcessesAfterTurn(
 	if reap == nil {
 		reap = workspace.ReapProcesses
 	}
-	reapBudget := max(2*r.workerReapGrace, workspace.MinimumProcessScanTimeout)
+	reapBudget := 4 * max(2*r.workerReapGrace, workspace.MinimumProcessScanTimeout)
 	reapCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reapBudget)
 	defer cancel()
 	reaped, err := reap(reapCtx, scratchPath, r.workerReapGrace)

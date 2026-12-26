@@ -306,16 +306,25 @@ func reapProcessesWithWait(
 ) (int, error) {
 	_, hook := ctx.Value(lifetimeKey{}).(*Lifetime)
 	cleanupBase := context.WithoutCancel(ctx)
-	cleanupBudget := max(2*grace, minimumWorkspaceProcessScanTimeout)
+	var (
+		discovery       context.Context
+		cancelDiscovery context.CancelFunc
+		cancel          context.CancelFunc
+	)
 	if hook {
-		cleanupBudget = hookCleanupTimeout
+		discovery, cancelDiscovery = context.WithTimeout(cleanupBase, hookCleanupTimeout)
+	} else {
+		ctx, cancel = context.WithTimeout(cleanupBase, 4*max(2*grace, minimumWorkspaceProcessScanTimeout))
+		defer cancel()
+		discovery = ctx
+		cancelDiscovery = func() {}
 	}
-	discovery, cancelDiscovery := context.WithTimeout(cleanupBase, cleanupBudget)
 	pids, err := ScanOwned(discovery, path, scan)
 	cancelDiscovery()
-	var cancel context.CancelFunc
-	ctx, cancel = context.WithTimeout(cleanupBase, cleanupBudget)
-	defer cancel()
+	if hook {
+		ctx, cancel = context.WithTimeout(cleanupBase, hookCleanupTimeout)
+		defer cancel()
+	}
 	var discoveryErr error
 	if err != nil {
 		discoveryErr = fmt.Errorf("scan workspace processes: %w", err)
