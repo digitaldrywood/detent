@@ -12,7 +12,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-const changeSourceObjectOverhead = 1024
+const (
+	changeSourceObjectOverhead      = 1024
+	maxChangeSourceDeltaResultBytes = 2 << 30
+)
 
 var ErrInvalidSource = errors.New("invalid change source")
 
@@ -27,6 +30,7 @@ func PackBudget(ctx context.Context, pack []byte) error {
 		return invalid
 	}
 	remaining := uint64(tracker.MaxChangeDiffBytes) - count*changeSourceObjectOverhead
+	remainingDeltaResult := uint64(maxChangeSourceDeltaResultBytes)
 	reader := bytes.NewReader(pack[12 : len(pack)-20])
 	buffer := make([]byte, 32<<10)
 	for range count {
@@ -99,10 +103,10 @@ func PackBudget(ctx context.Context, pack []byte) error {
 				return invalid
 			}
 			result, n := binary.Uvarint(prefix[n:prefixBytes])
-			if n <= 0 || result > remaining {
+			if n <= 0 || result > tracker.MaxChangeDiffBytes || result > remainingDeltaResult {
 				return invalid
 			}
-			remaining -= result
+			remainingDeltaResult -= result
 		}
 	}
 	if reader.Len() != 0 {
