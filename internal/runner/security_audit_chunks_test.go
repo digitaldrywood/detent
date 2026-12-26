@@ -56,10 +56,16 @@ func (b *chunkAuditBackend) RunTurn(ctx context.Context, req AgentTurnRequest, u
 		b.t.Fatalf("missing per-turn workspace: %v", err)
 	}
 	deadline, ok := ctx.Deadline()
-	if !ok || (!b.deadline.IsZero() && deadline.After(b.deadline)) {
+	if b.mode == "timeout" {
+		if !ok || (!b.deadline.IsZero() && deadline.After(b.deadline)) {
+			b.t.Fatal("chunk reset the overall audit timeout")
+		}
+		b.deadline = deadline
+	} else if ok && !b.deadline.IsZero() && deadline.After(b.deadline) {
 		b.t.Fatal("chunk reset the overall audit timeout")
+	} else if ok {
+		b.deadline = deadline
 	}
-	b.deadline = deadline
 	if !req.ReadOnly || req.SupplementalTools || len(req.ExtraWritableRoots) != 0 || !strings.Contains(req.ToolInstructions, "Use no tools") {
 		b.t.Fatal("chunk weakened auditor isolation")
 	}
@@ -155,6 +161,9 @@ func TestRunnerChunkedAudit(t *testing.T) {
 					backend.verifyErr = ErrAgentResumeUnsupported
 				}
 				cfg := config.Default()
+				if mode == "timeout" {
+					cfg.Gate.SecurityAudit.TurnTimeoutMS = 20 * 60 * 1000
+				}
 				cfg.Agents.ModelSelection.Enabled = new(false)
 				cfg.Agents.Backends = []config.AgentBackend{{ID: "audit", Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "test-audit"}}
 				cfg.Agents.Routes = []config.AgentRoute{{Name: "audit", Role: RoleSecurityAudit, Backend: "audit", Model: "audit-model", Default: true}}
