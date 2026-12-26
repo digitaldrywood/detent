@@ -55,6 +55,8 @@ func (e *nativeExecution) prepareReview(ctx context.Context, expected tracker.Na
 		return reviewRefusal("change_missing")
 	case e.change.Landing != nil:
 		return reviewRefusal("change_landed")
+	case e.change.ChangeID == "" || e.change.VersionID == "":
+		return reviewRefusal("change_missing")
 	case e.change.ChangeID != expected.ChangeID:
 		return reviewRefusal("change_id_mismatch")
 	case e.change.VersionID != expected.VersionID:
@@ -367,13 +369,38 @@ func (e *nativeExecution) RecordSecurityAudit(ctx context.Context, result tracke
 	return nil
 }
 
+func (e *nativeExecution) prepareSourceIteration(ctx context.Context, expected tracker.NativeChangeReference) error {
+	if e.change != nil && e.change.NoChange == nil && e.change.VersionID == "" && e.change.VersionError != "" {
+		switch {
+		case e.change.Landing != nil:
+			return reviewRefusal("change_landed")
+		case e.change.ChangeID != expected.ChangeID:
+			return reviewRefusal("change_id_mismatch")
+		case expected.VersionID != "":
+			return reviewRefusal("version_id_mismatch")
+		case e.change.HeadSHA != expected.HeadSHA:
+			return reviewRefusal("head_mismatch")
+		case e.preparedDisposition == nil:
+			return reviewRefusal("disposition_missing")
+		case e.preparedDisposition.Status != "complete":
+			return reviewRefusal("disposition_incomplete")
+		case e.preparedDisposition.Blockers:
+			return reviewRefusal("disposition_blockers")
+		case e.preparedDisposition.HumanAction:
+			return reviewRefusal("disposition_human_action")
+		}
+		return nil
+	}
+	return e.prepareReview(ctx, expected)
+}
+
 func (e *nativeExecution) PrepareSourceIteration(ctx context.Context, expected tracker.NativeChangeReference) error {
 	if err := e.Validate(ctx); err != nil {
 		return err
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if err := e.prepareReview(ctx, expected); err != nil {
+	if err := e.prepareSourceIteration(ctx, expected); err != nil {
 		return err
 	}
 	e.settled = false
