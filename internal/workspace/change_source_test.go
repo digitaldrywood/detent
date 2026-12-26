@@ -504,10 +504,14 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 		{name: "key", path: "keys/certificate.key"},
 		{name: "p12", path: "keys/certificate.p12"},
 		{name: "env template", path: ".env.example", content: "API_TOKEN=''\n", allowed: true},
+		{name: "env sample", path: "apps/api/.env.sample", content: "API_TOKEN=''\n", allowed: true},
+		{name: "env dot template", path: ".env.template", content: "API_TOKEN=''\n", allowed: true},
+		{name: "env dist", path: ".env.dist", content: "API_TOKEN=''\n", allowed: true},
 		{name: "envrc template", path: ".envrc.example", content: "export API_TOKEN=''\n", allowed: true},
 		{name: "source with empty commit", path: "history.txt", content: "reviewed source\n", allowed: true, emptyCommit: true},
 		{name: "nested env template", path: "config/.env.production.example", content: "API_TOKEN=''\n", allowed: true},
 		{name: "env template credential", path: ".env.example", content: "API_TOKEN=ghp_" + strings.Repeat("Z", 36), credential: true},
+		{name: "env sample credential", path: "apps/api/.env.sample", content: "API_TOKEN=ghp_" + strings.Repeat("Z", 36), credential: true},
 		{name: "envrc template credential", path: ".envrc.example", content: "export API_TOKEN=ghp_" + strings.Repeat("Z", 36), credential: true},
 	} {
 		t.Run("capture path "+test.name, func(t *testing.T) {
