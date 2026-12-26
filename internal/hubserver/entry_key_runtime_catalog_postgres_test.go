@@ -17,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
@@ -34,13 +35,22 @@ func TestPostgresEntryKeyRuntimeCatalog(t *testing.T) {
 		cfg.Hosted.Plans = &plans
 		cfg.Hosted.SharedEntry.ResolveKey = func(_ context.Context, origin entryauthority.Origin) (cloudassert.Claims, error) {
 			org := cfg.Hosted.OrganizationID
-			return cloudassert.Claims{Issuer: origin.Issuer, Generation: origin.Generation, Audience: org, ProviderOrganization: "provider_" + org, Subject: origin.Subject, Role: "owner", Kind: cloudassert.KindKey, ExpiresAt: time.Now().Add(time.Minute), Key: &apikey.KeyAuthority{ID: origin.KeyID, CredentialBinding: origin.CredentialBinding, Kind: "personal", Permission: apikey.ScopeAdmin, ProjectContext: apikey.ProjectContext{Access: "all"}}}, nil
+			var blocked []string
+			if strings.HasPrefix(origin.KeyID, "restricted_") {
+				blocked = []string{"hidden"}
+			}
+			return cloudassert.Claims{Issuer: origin.Issuer, Generation: origin.Generation, Audience: org, ProviderOrganization: "provider_" + org, Subject: origin.Subject, Role: "owner", Kind: cloudassert.KindKey, ExpiresAt: time.Now().Add(time.Minute), Key: &apikey.KeyAuthority{ID: origin.KeyID, CredentialBinding: origin.CredentialBinding, Kind: "personal", Permission: apikey.ScopeAdmin, ProjectContext: apikey.ProjectContext{Access: "all"}, BlockedProjects: blocked}}, nil
 		}
 	})
 	keyClaims := func(c *cloudassert.Claims) {
 		c.Kind = cloudassert.KindKey
 		c.ProviderOrganization = "provider_" + c.Audience
 		c.Key = &apikey.KeyAuthority{ID: "key_" + c.Subject, CredentialBinding: strings.Repeat("b", 64), Kind: "personal", Permission: apikey.ScopeAdmin, ProjectContext: apikey.ProjectContext{Access: "all"}}
+	}
+	restrictedClaims := func(c *cloudassert.Claims) {
+		keyClaims(c)
+		c.Key.ID = "restricted_" + c.Subject
+		c.Key.BlockedProjects = []string{"hidden"}
 	}
 	for org, service := range f.services {
 		organization := tracker.OrganizationID(org)
@@ -65,6 +75,12 @@ func TestPostgresEntryKeyRuntimeCatalog(t *testing.T) {
 				return err
 			}
 			if _, err := w.CreateWorkItem(t.Context(), corestore.WorkItem{OrganizationID: organization, ProjectID: "project", NativeID: "item", Number: 1, Title: org, Revision: 1, WorkflowStateName: new("Todo"), ActorKind: new("human"), ActorPrincipalID: new(org + "_owner"), NativeCreatedAt: now, NativeUpdatedAt: now}); err != nil {
+				return err
+			}
+			if _, err := w.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: organization, ID: "hidden", Name: "Hidden project", Slug: "hidden", Profile: "native"}, States: nativeFixtureStates()}); err != nil {
+				return err
+			}
+			if _, err := w.CreateWorkItem(t.Context(), corestore.WorkItem{OrganizationID: organization, ProjectID: "hidden", NativeID: "wi_hidden", Number: 1, Title: "Hidden", Revision: 1, WorkflowStateName: new("Todo"), ActorKind: new("human"), ActorPrincipalID: new(org + "_owner"), NativeCreatedAt: now, NativeUpdatedAt: now}); err != nil {
 				return err
 			}
 			_, err := w.CreateCollaborationVersion(t.Context(), version)
@@ -117,6 +133,27 @@ func TestPostgresEntryKeyRuntimeCatalog(t *testing.T) {
 					t.Fatalf("call omitted persisted evidence %s: %s", test.want, response.Body.String())
 				}
 			})
+		}
+		for _, tool := range []string{operatortool.ExplainItem, operatortool.WorkItem, operatortool.WorkRuns, operatortool.BoardSession} {
+			for _, test := range []struct {
+				name, reference, code string
+				status                int
+			}{
+				{"missing number", "99", "not_found", http.StatusNotFound},
+				{"missing native id", "wi_missing", "not_found", http.StatusNotFound},
+				{"blocked project", "wi_hidden", "key_project_denied", http.StatusForbidden},
+			} {
+				t.Run(org+"/"+tool+"/"+test.name, func(t *testing.T) {
+					body := fmt.Sprintf(`{"name":%q,"arguments":{"project_id":"project","reference":%q},"connection_id":"restricted_catalog"}`, tool, test.reference)
+					response := f.request(t, org, "/internal/v1/keys/call", body, restrictedClaims)
+					requireNativeStatus(t, response, test.status)
+					var refusal hubapi.APIErrorResponse
+					decodeHubResponse(t, response, &refusal)
+					if refusal.Code != test.code {
+						t.Fatalf("refusal=%s, want code %s", response.Body, test.code)
+					}
+				})
+			}
 		}
 	}
 }

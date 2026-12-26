@@ -50,10 +50,10 @@ Escalate: Escalate when degraded or missing evidence prevents the requested conc
 ## Interpret read outcomes
 
 - Success: Require `schema` to equal 3 and `found` to be true. Answer from the returned fields and cite degraded or last-known sources. On another schema, stop and report that this skill needs an update.
-- `access_denied`: The connection cannot read that organization or project, or the project ID is wrong. Stop and ask the operator to check both. Do not attempt to recover credential plaintext.
-- Issue not found: No issue matches the reference in the selected project. Stop and ask the operator to verify both values.
+- `access_denied` or `key_project_denied`: The connection cannot read that organization or project, or the project ID is wrong. Stop and ask the operator to check both. Do not attempt to recover credential plaintext.
+- `not_found`: No issue matches the reference in the selected project. Stop and ask the operator to verify both values.
 - Ambiguous identity: The reference matches more than one issue. Stop and ask for the work item ID or canonical identifier.
-- `service_unavailable`: The Hub could not complete the read. A reference that does not exist can also produce this, so check the reference before retrying once, then escalate with the correlation ID.
+- `service_unavailable`: The Hub could not complete the read. Retry once, then escalate with the correlation ID.
 
 ## Boundaries
 

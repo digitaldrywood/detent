@@ -12,6 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/chat"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/explain"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
@@ -423,8 +424,12 @@ func (s *Service) entryKeyCall(c echo.Context) error {
 		if errors.Is(err, operatortool.ErrInvalidArguments) {
 			return s.InvalidAPIRequest(c, err)
 		}
-		if errors.Is(err, chat.ErrActionNotFound) {
+		if errors.Is(err, chat.ErrActionNotFound) || errors.Is(err, explain.ErrNotFound) {
 			return s.NativeAPIError(c, hubapi.NativeNotFound())
+		}
+		if errors.Is(err, operatortool.ErrProjectScopeRequired) {
+			message := operatortool.ErrProjectScopeRequired.Error()
+			return s.RefusedAPIError(c, http.StatusForbidden, "key_project_denied", message, apikey.Refusal{Code: "key_project_denied", Message: message})
 		}
 		var refusal *apikey.Refusal
 		if errors.As(err, &refusal) {
