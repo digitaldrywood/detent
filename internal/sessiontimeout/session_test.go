@@ -43,3 +43,29 @@ func TestActivityContinuesAfterReplayCacheFills(t *testing.T) {
 		}
 	})
 }
+
+func TestZeroTurnLimitDoesNotImposeArtificialDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		session := Start(t.Context(), 5*time.Minute, 0, nil)
+		defer session.Close()
+		if _, hasDeadline := session.Context().Deadline(); hasDeadline {
+			t.Fatal("zero turn limit imposed a context deadline")
+		}
+		if !session.StartCommand("long-running-work") {
+			t.Fatal("StartCommand() = false, want true")
+		}
+		<-time.After(3 * time.Hour)
+		synctest.Wait()
+		if err := session.Context().Err(); err != nil {
+			t.Fatalf("active session with zero turn limit canceled after 3h: %v (cause: %v)", err, context.Cause(session.Context()))
+		}
+		if !session.EndCommand("long-running-work") {
+			t.Fatal("EndCommand() = false, want true")
+		}
+		<-time.After(6 * time.Minute)
+		synctest.Wait()
+		if err := context.Cause(session.Context()); err == nil {
+			t.Fatal("idle watchdog did not fire after command completed")
+		}
+	})
+}

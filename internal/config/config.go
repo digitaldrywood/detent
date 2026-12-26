@@ -1494,7 +1494,6 @@ func Default() Config {
 			MaxConcurrentAgents:         10,
 			RateWindowPacing:            DefaultRateWindowPacing(),
 			MaxTurns:                    0,
-			MaxSessionDurationMS:        DefaultMaxSessionDurationMS,
 			MergeWorkerStartupTimeoutMS: DefaultMergeWorkerStartupTimeoutMS,
 			MergeWorkerMaxDurationMS:    DefaultMergeWorkerMaxDurationMS,
 			MaxRetryBackoffMS:           300000,
@@ -1537,7 +1536,7 @@ func Default() Config {
 				},
 			}),
 			ThreadSandbox:  "workspace-write",
-			TurnTimeoutMS:  3600000,
+			TurnTimeoutMS:  0,
 			ReadTimeoutMS:  0,
 			StallTimeoutMS: 300000,
 		},
@@ -2772,7 +2771,9 @@ func (c *Codex) validate(problems *[]string) {
 	if strings.TrimSpace(c.Command) == "" {
 		*problems = append(*problems, "codex.command is required")
 	}
-	validatePositive("codex.turn_timeout_ms", c.TurnTimeoutMS, problems)
+	if c.TurnTimeoutMS < 0 {
+		*problems = append(*problems, "codex.turn_timeout_ms must be greater than or equal to 0")
+	}
 	if c.ReadTimeoutMS < 0 {
 		*problems = append(*problems, "codex.read_timeout_ms must be greater than or equal to 0")
 	}

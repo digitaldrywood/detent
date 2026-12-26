@@ -139,7 +139,7 @@ func TestEffectiveSecurityAuditDefaults(t *testing.T) {
 	t.Parallel()
 
 	cfg := DefaultConfig().SecurityAudit
-	if !cfg.Enabled || cfg.MaxAttempts != DefaultSecurityAuditMaxAttempts || cfg.TurnTimeoutMS != DefaultSecurityAuditTurnTimeoutMS {
+	if !cfg.Enabled || cfg.MaxAttempts != DefaultSecurityAuditMaxAttempts || cfg.TurnTimeoutMS != 0 {
 		t.Fatalf("SecurityAudit = %#v", cfg)
 	}
 	if cfg.MaxDiffBytes == nil || *cfg.MaxDiffBytes != securityaudit.DefaultMaxDiffBytes {

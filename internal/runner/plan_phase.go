@@ -31,10 +31,10 @@ func (r *Runner) runPlanPhase(ctx context.Context, req RunRequest, workflow conf
 	review := planConfig.Review
 	var admission RunResult
 	duration := durationFromMillis(workflow.Config.Agent.MaxSessionDurationMS)
-	if duration <= 0 {
-		duration = durationFromMillis(config.DefaultMaxSessionDurationMS)
+	phaseCtx, cancel := ctx, func() {}
+	if duration > 0 {
+		phaseCtx, cancel = r.sessionLimit(ctx, duration, ErrSessionDurationExceeded)
 	}
-	phaseCtx, cancel := r.sessionLimit(ctx, duration, ErrSessionDurationExceeded)
 	defer cancel()
 	plan, wait, err := planphase.Run(ctx, planphase.Request{
 		Execution: execution, Continuation: req.phaseContinuation, Backend: backend, Info: info, Issue: issue,
