@@ -854,3 +854,219 @@ func TestLargeImplementationReviewPublication(t *testing.T) {
 		})
 	}
 }
+
+func TestPrepareSourceIterationUnpublishedVersionError(t *testing.T) {
+	t.Parallel()
+	head := strings.Repeat("a", 40)
+	otherHead := strings.Repeat("b", 40)
+	changeID := "change_" + strings.Repeat("1", 32)
+	complete := &tracker.NativeDisposition{Status: "complete"}
+
+	cases := []struct {
+		name        string
+		change      *runner.NativeChange
+		disposition *tracker.NativeDisposition
+		expected    tracker.NativeChangeReference
+		wantErr     string
+	}{
+		{
+			name:        "postDiff refusal without change identity resets for repair",
+			change:      &runner.NativeChange{VersionError: `checkpoint could not be safely published: excluded source path ".env"`, VersionCode: "invalid_request"},
+			disposition: complete,
+			expected:    tracker.NativeChangeReference{},
+		},
+		{
+			name:        "publish refusal with change id and empty version resets for repair",
+			change:      &runner.NativeChange{ChangeID: changeID, HeadSHA: head, VersionError: "source version refused", VersionCode: "invalid_request"},
+			disposition: complete,
+			expected:    tracker.NativeChangeReference{ChangeID: changeID, HeadSHA: head},
+		},
+		{
+			name:        "mismatched change id is refused",
+			change:      &runner.NativeChange{ChangeID: changeID, HeadSHA: head, VersionError: "source version refused"},
+			disposition: complete,
+			expected:    tracker.NativeChangeReference{HeadSHA: head},
+			wantErr:     "change_id_mismatch",
+		},
+		{
+			name:        "unexpected version id is refused",
+			change:      &runner.NativeChange{VersionError: "excluded source path"},
+			disposition: complete,
+			expected:    tracker.NativeChangeReference{VersionID: "version_unexpected"},
+			wantErr:     "version_id_mismatch",
+		},
+		{
+			name:        "mismatched head sha is refused",
+			change:      &runner.NativeChange{HeadSHA: head, VersionError: "excluded source path"},
+			disposition: complete,
+			expected:    tracker.NativeChangeReference{HeadSHA: otherHead},
+			wantErr:     "head_mismatch",
+		},
+		{
+			name:        "incomplete disposition is refused",
+			change:      &runner.NativeChange{VersionError: "excluded source path"},
+			disposition: &tracker.NativeDisposition{Status: "in_progress"},
+			expected:    tracker.NativeChangeReference{},
+			wantErr:     "disposition_incomplete",
+		},
+		{
+			name:        "blocked disposition is refused",
+			change:      &runner.NativeChange{VersionError: "excluded source path"},
+			disposition: &tracker.NativeDisposition{Status: "complete", Blockers: true},
+			expected:    tracker.NativeChangeReference{},
+			wantErr:     "disposition_blockers",
+		},
+		{
+			name:        "human action disposition is refused",
+			change:      &runner.NativeChange{VersionError: "excluded source path"},
+			disposition: &tracker.NativeDisposition{Status: "complete", HumanAction: true},
+			expected:    tracker.NativeChangeReference{},
+			wantErr:     "disposition_human_action",
+		},
+		{
+			name:        "unpublished change without version error is refused without calling hub",
+			change:      &runner.NativeChange{},
+			disposition: complete,
+			expected:    tracker.NativeChangeReference{},
+			wantErr:     "change_missing",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			descriptor := clientTestPolicy()
+			lease := tracker.NativeLease{ID: "lease", WorkItemID: "wi_example", FencingToken: 1, PolicyID: descriptor.ID}
+			changeReads := 0
+			client, err := newTestClient(t, Config{URL: "https://hub.example.test", TokenSource: func() string { return "fixture" }, HTTPClient: &http.Client{Transport: executionRoundTrip(func(req *http.Request) (*http.Response, error) {
+				response := httptest.NewRecorder()
+				if strings.Contains(req.URL.Path, "/changes/") {
+					changeReads++
+				}
+				io.WriteString(response, "{}")
+				return response.Result(), nil
+			})}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			native, err := client.Native("org_example", "prj_example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			scheduler, err := newTestScheduler(client, SchedulerConfig{Now: time.Now, LeaseTTL: time.Minute, HeartbeatInterval: time.Second, Machine: Machine{ID: "machine", Hostname: "host", Version: "test", Capacity: 1}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			source := fixtureConnector(native)
+			execution := NewExecution(scheduler, executioncontract.ExecutionClaim{Source: source, Lease: lease}).(*nativeExecution)
+			fixtureInstallClaim(t, scheduler, nativeClaim{source: source, lease: lease, deadline: time.Now().Add(time.Minute), execution: execution}, descriptor, "project")
+			execution.settled = true
+			execution.change = tc.change
+			execution.preparedOutcome = "succeeded"
+			execution.preparedDisposition = tc.disposition
+
+			reviewErr := execution.PrepareReview(t.Context(), tc.expected)
+			if !errors.Is(reviewErr, runner.ErrNativeRecoveryRequired) || !strings.Contains(reviewErr.Error(), "change_missing") {
+				t.Fatalf("PrepareReview() error = %v, want ErrNativeRecoveryRequired(change_missing)", reviewErr)
+			}
+			if changeReads != 0 {
+				t.Fatalf("PrepareReview() performed %d Hub change reads, want 0", changeReads)
+			}
+
+			err = execution.PrepareSourceIteration(t.Context(), tc.expected)
+			if changeReads != 0 {
+				t.Fatalf("PrepareSourceIteration() performed %d Hub change reads, want 0", changeReads)
+			}
+			if tc.wantErr != "" {
+				if !errors.Is(err, runner.ErrNativeRecoveryRequired) || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("PrepareSourceIteration() error = %v, want ErrNativeRecoveryRequired(%s)", err, tc.wantErr)
+				}
+				if !execution.settled || execution.change == nil {
+					t.Fatalf("refused PrepareSourceIteration() mutated execution state: settled=%v change=%+v", execution.settled, execution.change)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("PrepareSourceIteration() error = %v, want nil", err)
+			}
+			if execution.settled || execution.change != nil || execution.preparedOutcome != "" || execution.preparedDisposition != nil {
+				t.Fatalf("PrepareSourceIteration() did not reset state: settled=%v change=%+v outcome=%q disp=%+v", execution.settled, execution.change, execution.preparedOutcome, execution.preparedDisposition)
+			}
+		})
+	}
+}
+
+func TestPrepareSourceIterationRecoversFromExcludedSourcePath(t *testing.T) {
+	t.Parallel()
+	h := newNativeChangeHub(t)
+	issue := h.createInProgress(t, "Repair unpublished diff refusal in session")
+	item := tracker.NativeWorkItemID(issue.ID)
+	_ = h.claim(t, issue.ID)
+	execution := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+	guarded, stop, err := execution.Guard(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	execution.SetRepository(nativeChangeRepository)
+	if err := execution.Start(guarded, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	firstHead := nativeChangeFixtureHead("c")
+	secondHead := nativeChangeFixtureHead("d")
+	execution.SetChangeSource(func(ctx context.Context, base, sha string) (tracker.ChangeSourceCapture, error) {
+		return tracker.ChangeSourceCapture{}, fmt.Errorf(`%w: excluded source path ".env"`, workspace.ErrCheckpointUnsafe)
+	})
+	execution.SetDiffSource(nativeChangeDiff(firstHead, ".env"))
+
+	completeMsg := "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
+	if err := execution.Checkpoint(guarded, tracker.NativeCheckpoint{HeadSHA: firstHead, Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", ExternalEffect: "none", EffectState: "none"}); err != nil {
+		t.Fatalf("Checkpoint(first) error = %v", err)
+	}
+	if err := execution.PrepareFinish(guarded, "succeeded", completeMsg, nil); err != nil {
+		t.Fatalf("PrepareFinish(first) error = %v", err)
+	}
+	firstChange, err := execution.SourceReview(guarded)
+	if err != nil {
+		t.Fatalf("SourceReview(first) error = %v", err)
+	}
+	if firstChange.ChangeID != "" || firstChange.VersionID != "" || !strings.Contains(firstChange.VersionError, `excluded source path ".env"`) {
+		t.Fatalf("SourceReview(first) = %+v, want unpublished excluded source path VersionError", firstChange)
+	}
+
+	ref := tracker.NativeChangeReference{ChangeID: firstChange.ChangeID, VersionID: firstChange.VersionID, HeadSHA: firstChange.HeadSHA}
+	if err := execution.PrepareSourceIteration(guarded, ref); err != nil {
+		t.Fatalf("PrepareSourceIteration() error = %v, want nil", err)
+	}
+
+	execution.SetChangeSource(func(ctx context.Context, base, sha string) (tracker.ChangeSourceCapture, error) {
+		capture := nativeChangeSourceFixture(ctx, t, base, sha)
+		capture.Patch = "diff --git a/README.md b/README.md\n+change\n"
+		return capture, nil
+	})
+	execution.SetDiffSource(nativeChangeDiff(secondHead, "README.md"))
+	if err := execution.Checkpoint(guarded, tracker.NativeCheckpoint{HeadSHA: secondHead, Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", ExternalEffect: "none", EffectState: "none"}); err != nil {
+		t.Fatalf("Checkpoint(second) error = %v", err)
+	}
+	if err := execution.PrepareFinish(guarded, "succeeded", completeMsg, nil); err != nil {
+		t.Fatalf("PrepareFinish(second) error = %v", err)
+	}
+	secondChange, err := execution.SourceReview(guarded)
+	if err != nil {
+		t.Fatalf("SourceReview(second) error = %v", err)
+	}
+	if secondChange.ChangeID == "" || secondChange.VersionID == "" || secondChange.HeadSHA != secondHead || secondChange.VersionError != "" {
+		t.Fatalf("SourceReview(second) = %+v, want published version for %s", secondChange, secondHead)
+	}
+	if err := execution.Finish(guarded, "succeeded"); err != nil {
+		t.Fatalf("Finish() error = %v", err)
+	}
+	detail, err := h.admin.Change(t.Context(), item, secondChange.ChangeID)
+	if err != nil {
+		t.Fatalf("Change() error = %v", err)
+	}
+	if detail.Change.CurrentVersion != secondChange.VersionID {
+		t.Fatalf("CurrentVersion = %q, want %q", detail.Change.CurrentVersion, secondChange.VersionID)
+	}
+}

@@ -3619,7 +3619,8 @@ func (s *runnerRun) tryRestoredSourceFinalization(ctx context.Context) (RunResul
 					iteration, ok := s.req.Execution.(NativeSourceIterationExecution)
 					hasSourceRef := result.NativeChange != nil &&
 						(strings.TrimSpace(result.NativeChange.ChangeID) != "" ||
-							(result.NativeChange.NoChange != nil && strings.TrimSpace(result.NativeChange.HeadSHA) != ""))
+							(result.NativeChange.NoChange != nil && strings.TrimSpace(result.NativeChange.HeadSHA) != "") ||
+							(result.NativeChange.NoChange == nil && strings.TrimSpace(result.NativeChange.VersionID) == "" && strings.TrimSpace(result.NativeChange.VersionError) != ""))
 					if !ok || !hasSourceRef {
 						if reviewErr == nil {
 							reviewErr = fmt.Errorf("%w: restored turn cannot resume review fixes without source iteration", ErrNativeRecoveryRequired)

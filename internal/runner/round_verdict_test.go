@@ -3212,6 +3212,63 @@ func TestRestoredTurnReviewSourceRepair(t *testing.T) {
 		}
 	})
 
+	t.Run("unpublished VersionError with empty ChangeID repairs in session", func(t *testing.T) {
+		t.Parallel()
+		ws := &restoredTurnRepairWorkspace{
+			retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{}},
+			head:                       head1,
+			tree:                       tree1,
+		}
+		exec := &restoredTurnRepairTestExecution{
+			restoredGateTestExecution: &restoredGateTestExecution{testExecution: &testExecution{}},
+		}
+		agent := &restoredTurnRepairAgent{}
+		r, st := newRunnerEnv(t, ws, exec, agent)
+		reviewSource := func(_ context.Context, res *RunResult, _ *retainedReviewWorkspace) (string, error) {
+			res.NativeChange = &NativeChange{
+				VersionError: `checkpoint could not be safely published: excluded source path ".env"`,
+				VersionCode:  "invalid_request",
+			}
+			res.sourceReviewed = true
+			return "", failedStep("validation", &workspace.ValidationError{
+				Stage:  gate.StageSourceFinalization,
+				Result: gate.CommandResult{Stage: gate.StageSourceFinalization, Command: "make check-fast", ExitCode: 2, HeadSHA: head1, Output: gateOut},
+				Output: gateOut,
+				Err:    errors.New("exit status 2"),
+			})
+		}
+		run := &runnerRun{
+			r:              r,
+			workflow:       config.Workflow{Config: config.Default(), Prompt: "Complete the issue"},
+			mode:           RunModeImplement,
+			runWorkspace:   ws,
+			info:           workspace.Info{Path: t.TempDir(), Branch: "detent/issue-2565"},
+			workspaceIssue: workspace.Issue{ID: "wi_2565", Identifier: "prj_example#2565"},
+			turnRecovery:   &tracker.NativeAttempt{NativeRunData: tracker.NativeRunData{AttemptID: "att_prior", CompletionBody: doneMsg}},
+			startedAt:      time.Now().UTC(),
+			req: RunRequest{
+				Mode:         RunModeImplement,
+				Issue:        connector.Issue{ID: "wi_2565", Identifier: "prj_example#2565"},
+				Execution:    exec,
+				reviewSource: reviewSource,
+			},
+		}
+		res, handled, err := run.tryRestoredSourceFinalization(t.Context())
+		if err != nil || handled || res.FinalState != "" || res.sourceReviewed {
+			t.Fatalf("tryRestoredSourceFinalization() = (%+v, handled=%v, err=%v), want fallthrough (zero, false, nil)", res, handled, err)
+		}
+		wantRef := tracker.NativeChangeReference{}
+		if exec.prepareCalls != 1 || len(exec.prepareRefs) != 1 || exec.prepareRefs[0] != wantRef {
+			t.Fatalf("PrepareSourceIteration = (%d, %+v), want (1, [%+v])", exec.prepareCalls, exec.prepareRefs, wantRef)
+		}
+		if ws.afterRunCalls != 0 {
+			t.Fatalf("AfterRun calls = %d, want 0", ws.afterRunCalls)
+		}
+		if st.startCalls != 1 || st.finishCalls != 1 {
+			t.Fatalf("session lifecycle calls = (start=%d, finish=%d), want (1, 1)", st.startCalls, st.finishCalls)
+		}
+	})
+
 	failCases := []struct {
 		name            string
 		prepareErr      error
