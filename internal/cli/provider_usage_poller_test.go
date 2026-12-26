@@ -666,26 +666,6 @@ func (b fakePollerCatalogAndCapacityBackend) ReadCapacity(ctx context.Context) (
 	return b.read(ctx)
 }
 
-type providercapacityReportView struct {
-	availability string
-	billing      string
-	label        string
-	resetAt      time.Time
-	windows      int
-	percent      float64
-}
-
-func findReportByBackend(t *testing.T, reports []providercapacity.Report, backend string) providercapacity.Report {
-	t.Helper()
-	for _, r := range reports {
-		if r.Backend == backend {
-			return r
-		}
-	}
-	t.Fatalf("backend %q not found in reports %+v", backend, reports)
-	return providercapacity.Report{}
-}
-
 func firstPercent(windows []providercapacity.UsageWindow) float64 {
 	if len(windows) == 0 || windows[0].PercentUsed == nil {
 		return -1

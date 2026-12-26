@@ -6,7 +6,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/activity"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
-	"github.com/digitaldrywood/detent/internal/hubserver/reportdata"
 
 	"github.com/labstack/echo/v4"
 
@@ -36,8 +35,4 @@ func (s *Service) activityService() *activity.Service {
 func (s *Service) readActivityReport(ctx context.Context, credential hubapi.APICredential, r operatortool.ActivityRequest, w operatortool.AnalyticsWindow) (operatortool.ActivityReport, error) {
 	out, err := s.activityService().Read(ctx, s.activityCaller(credential), r, w)
 	return out, hubapi.FromFeatureError(err)
-}
-
-func readDiagnosticObjects[T, R any](records []T, read func(T) (R, error)) ([]R, []error) {
-	return reportdata.ReadObjects(records, read)
 }
