@@ -43,6 +43,7 @@ func TestLocalGitSeedReviewHead(t *testing.T) {
 		{name: "stale pull ref with wrong branch head", advance: true, stalePullRef: true, movedBranch: true, wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			source := gitfixture.SourceRepo(t)
 			remote := filepath.Join(t.TempDir(), "origin.git")
 			gitfixture.Git(t, t.TempDir(), "clone", "--bare", source, remote)
@@ -402,6 +403,7 @@ func TestLocalGitSeedReviewHeadUsesPullRequestRepository(t *testing.T) {
 		{name: "wrong PR repository branch cannot use fork branch", stalePullRef: true, wrongBranchHead: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			source := gitfixture.SourceRepo(t)
 			fork := filepath.Join(t.TempDir(), "fork.git")
 			base := filepath.Join(t.TempDir(), "base.git")

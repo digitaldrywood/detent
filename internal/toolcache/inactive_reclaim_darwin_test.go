@@ -16,6 +16,7 @@ import (
 )
 
 func TestInactiveReclamationReclaimsFlaggedOutput(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name        string
 		flag        int
@@ -32,6 +33,7 @@ func TestInactiveReclamationReclaimsFlaggedOutput(t *testing.T) {
 		{name: "unreadable immutable", flag: unix.UF_IMMUTABLE, aliases: 1, unreadable: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			parent := filepath.Join(t.TempDir(), "projects")
 			if err := os.Mkdir(parent, 0o700); err != nil {
 				t.Fatal(err)
@@ -160,6 +162,7 @@ func TestInactiveReclamationReclaimsFlaggedOutput(t *testing.T) {
 }
 
 func TestInactiveReclamationVisitsFlaggedPairsInBoundedBatches(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "build")
 	if _, err := NewManaged(t.Context(), root, filepath.Join(filepath.Dir(root), "owner")); err != nil {
 		t.Fatal(err)
@@ -205,6 +208,7 @@ func TestInactiveReclamationVisitsFlaggedPairsInBoundedBatches(t *testing.T) {
 }
 
 func TestCachePinRetiresWhenCacheOutputIsImmutable(t *testing.T) {
+	t.Parallel()
 	parent, scratch := t.TempDir(), t.TempDir()
 	root := filepath.Join(parent, "cache")
 	cache, err := NewManaged(t.Context(), root, filepath.Join(parent, "owner"))
@@ -282,6 +286,7 @@ func TestCachePinRetiresWhenCacheOutputIsImmutable(t *testing.T) {
 }
 
 func TestInactiveReclamationRestoresDirectoryAccess(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name   string
 		nested bool
@@ -295,6 +300,7 @@ func TestInactiveReclamationRestoresDirectoryAccess(t *testing.T) {
 		{name: "unreadable append-only nested with ACL", nested: true, acl: true, flag: unix.UF_APPEND},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			parent := filepath.Join(t.TempDir(), "projects")
 			if err := os.Mkdir(parent, 0o700); err != nil {
 				t.Fatal(err)
@@ -379,6 +385,7 @@ func TestInactiveReclamationRestoresDirectoryAccess(t *testing.T) {
 }
 
 func TestInactiveReclamationRepairsExclusiveFileACL(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name, link string
 	}{
@@ -387,6 +394,7 @@ func TestInactiveReclamationRepairsExclusiveFileACL(t *testing.T) {
 		{name: "external hard link", link: "external"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			parent := t.TempDir()
 			root := filepath.Join(parent, "cache")
 			if _, err := NewManaged(t.Context(), root, filepath.Join(parent, "owner")); err != nil {
@@ -460,6 +468,7 @@ func TestInactiveReclamationRepairsExclusiveFileACL(t *testing.T) {
 }
 
 func TestReleasedScratchReclamationResumesAcrossBatches(t *testing.T) {
+	t.Parallel()
 	parent := t.TempDir()
 	root := filepath.Join(parent, "cache")
 	cache, err := NewManaged(t.Context(), root, filepath.Join(parent, "owner"))

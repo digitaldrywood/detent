@@ -10,6 +10,7 @@ import (
 )
 
 func TestInactiveReclamationBoundsDirectoryHandles(t *testing.T) {
+	t.Parallel()
 	parent := t.TempDir()
 	root := filepath.Join(parent, "cache")
 	if _, err := NewManaged(t.Context(), root, filepath.Join(parent, "owner")); err != nil {
@@ -64,6 +65,7 @@ func TestInactiveReclamationBoundsDirectoryHandles(t *testing.T) {
 }
 
 func TestInactiveReclamationResumesWithinShard(t *testing.T) {
+	t.Parallel()
 	parent := filepath.Join(t.TempDir(), "projects")
 	if err := os.Mkdir(parent, 0o700); err != nil {
 		t.Fatal(err)

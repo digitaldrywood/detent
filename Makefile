@@ -187,7 +187,7 @@ test: generate-docs
 	$(GO_TEST) $(TEST_PKGS)
 
 UNIT_TEST_PKGS ?= $(shell go list ./... | grep -v '/internal/hubserver/integration/')
-test-fast: generate-docs
+test-fast:
 	$(GO_TEST) -short -timeout=10m $(UNIT_TEST_PKGS)
 
 RACE_PKGS ?= ./...

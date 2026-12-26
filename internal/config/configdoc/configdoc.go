@@ -9,9 +9,12 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"gopkg.in/yaml.v3"
 
@@ -607,36 +610,64 @@ func describeValue(value reflect.Value) (string, string) {
 }
 
 func validationRules(fields []fieldDetails) (map[string][]string, error) {
+	base := probeBase()
+	perField := make([][]string, len(fields))
+	errs := make([]error, len(fields))
+	workers := min(max(runtime.GOMAXPROCS(0), 1), len(fields))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				index := int(next.Add(1) - 1)
+				if index >= len(fields) {
+					return
+				}
+				field := fields[index]
+				if field.node.synthetic || strings.HasPrefix(field.Path, "tracker.issues") {
+					continue
+				}
+				var fieldProblems []string
+				context := cloneConfig(base)
+				if _, ok := locate(reflect.ValueOf(&context), field.node.steps, true); ok {
+					collected, err := validateNormalized(context)
+					if err != nil {
+						errs[index] = err
+						return
+					}
+					fieldProblems = append(fieldProblems, collected...)
+				}
+				values := candidates(field.node.typ)
+				if field.Path == "hooks.runner_setup" {
+					values = append(values, reflect.ValueOf("../setup.sh"))
+				}
+				for _, candidate := range values {
+					cfg := cloneConfig(base)
+					target, ok := locate(reflect.ValueOf(&cfg), field.node.steps, true)
+					if !ok || !target.CanSet() || !candidate.Type().AssignableTo(target.Type()) {
+						continue
+					}
+					target.Set(candidate)
+					collected, err := validateNormalized(cfg)
+					if err != nil {
+						errs[index] = err
+						return
+					}
+					fieldProblems = append(fieldProblems, collected...)
+				}
+				perField[index] = fieldProblems
+			}
+		}()
+	}
+	wg.Wait()
 	problems := make([]string, 0)
-	for _, field := range fields {
-		if field.node.synthetic || strings.HasPrefix(field.Path, "tracker.issues") {
-			continue
+	for index := range fields {
+		if errs[index] != nil {
+			return nil, errs[index]
 		}
-		context := probeBase()
-		if _, ok := locate(reflect.ValueOf(&context), field.node.steps, true); ok {
-			collected, err := validateNormalized(context)
-			if err != nil {
-				return nil, err
-			}
-			problems = append(problems, collected...)
-		}
-		values := candidates(field.node.typ)
-		if field.Path == "hooks.runner_setup" {
-			values = append(values, reflect.ValueOf("../setup.sh"))
-		}
-		for _, candidate := range values {
-			cfg := probeBase()
-			target, ok := locate(reflect.ValueOf(&cfg), field.node.steps, true)
-			if !ok || !target.CanSet() || !candidate.Type().AssignableTo(target.Type()) {
-				continue
-			}
-			target.Set(candidate)
-			collected, err := validateNormalized(cfg)
-			if err != nil {
-				return nil, err
-			}
-			problems = append(problems, collected...)
-		}
+		problems = append(problems, perField[index]...)
 	}
 	optionProblems, err := backendOptionProblems()
 	if err != nil {
@@ -735,6 +766,66 @@ func probeBase() config.Config {
 		return cfg
 	}
 	return normalizedConfig
+}
+
+func cloneConfig(cfg config.Config) config.Config {
+	cloned, ok := cloneValue(reflect.ValueOf(cfg)).Interface().(config.Config)
+	if !ok {
+		return cfg
+	}
+	return cloned
+}
+
+func cloneValue(v reflect.Value) reflect.Value {
+	if !v.IsValid() {
+		return v
+	}
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() {
+			return reflect.Zero(v.Type())
+		}
+		out := reflect.New(v.Type().Elem())
+		out.Elem().Set(cloneValue(v.Elem()))
+		return out
+	case reflect.Interface:
+		if v.IsNil() {
+			return reflect.Zero(v.Type())
+		}
+		out := reflect.New(v.Type()).Elem()
+		out.Set(cloneValue(v.Elem()))
+		return out
+	case reflect.Slice:
+		if v.IsNil() {
+			return reflect.Zero(v.Type())
+		}
+		out := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		for i := range v.Len() {
+			out.Index(i).Set(cloneValue(v.Index(i)))
+		}
+		return out
+	case reflect.Map:
+		if v.IsNil() {
+			return reflect.Zero(v.Type())
+		}
+		out := reflect.MakeMapWithSize(v.Type(), v.Len())
+		iter := v.MapRange()
+		for iter.Next() {
+			out.SetMapIndex(cloneValue(iter.Key()), cloneValue(iter.Value()))
+		}
+		return out
+	case reflect.Struct:
+		out := reflect.New(v.Type()).Elem()
+		out.Set(v)
+		for i := range v.NumField() {
+			if out.Field(i).CanSet() {
+				out.Field(i).Set(cloneValue(v.Field(i)))
+			}
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func validateNormalized(cfg config.Config) ([]string, error) {
