@@ -306,6 +306,9 @@ func hostedPostgresConfig(t *testing.T, cfg Config) Config {
 
 	defaults := startupConfig(startupConnection(t, admin, "detent_runtime_v2", ""))
 	cfg.Postgres = defaults.Postgres
+	if cfg.Clock != nil {
+		cfg.Postgres.LeaseClock = cfg.Normalized().Clock
+	}
 	if len(cfg.InitialAdminToken) == 0 {
 		cfg.InitialAdminToken = []byte(testHubAdminToken)
 	}

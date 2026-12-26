@@ -278,12 +278,20 @@ func (r *Repository) leafTransaction(ctx context.Context, organization tracker.O
 	return r.begin(ctx, organization, readOnly, pgx.ReadCommitted, run)
 }
 
+func (r *Repository) transportOptions(options pgtransport.Options) pgtransport.Options {
+	if r.leaseClock != nil {
+		now := r.leaseClock().UTC()
+		options.LeaseClock = &now
+	}
+	return options
+}
+
 func (r *Repository) begin(ctx context.Context, organization tracker.OrganizationID, readOnly bool, isolation pgx.TxIsoLevel, run func(*session) error) (resultErr error) {
 	if !readOnly {
 		corestore.StopReadReplay(ctx)
 	}
 	finishBegin := transactionSpan(ctx, "pg_begin")
-	tx, err := r.runtime.Begin(ctx, organization, pgtransport.Options{Isolation: isolation, ReadOnly: readOnly})
+	tx, err := r.runtime.Begin(ctx, organization, r.transportOptions(pgtransport.Options{Isolation: isolation, ReadOnly: readOnly}))
 	finishBegin()
 	if err != nil {
 		return mapError(ctx, err)

@@ -259,7 +259,19 @@ func TestReviewTerminalLease(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if _, err := f.admin.ExecContext(t.Context(), "UPDATE issues SET workflow_state_name='Done' WHERE organization_id=$1 AND native_id=$2", "org_startup", string(lease.WorkItemID)); err != nil {
+				tx, err := f.admin.BeginTx(t.Context(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tx.ExecContext(t.Context(), "SELECT id FROM projects WHERE organization_id=$1 AND id='prj_runner' FOR NO KEY UPDATE", "org_startup"); err != nil {
+					_ = tx.Rollback()
+					t.Fatal(err)
+				}
+				if _, err := tx.ExecContext(t.Context(), "UPDATE issues SET workflow_state_name='Done' WHERE organization_id=$1 AND native_id=$2", "org_startup", string(lease.WorkItemID)); err != nil {
+					_ = tx.Rollback()
+					t.Fatal(err)
+				}
+				if err := tx.Commit(); err != nil {
 					t.Fatal(err)
 				}
 				if test.completed {

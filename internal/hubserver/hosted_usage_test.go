@@ -614,7 +614,12 @@ type usageHostedFixture struct {
 // table installed and three days of usage seeded against its shared project.
 func newUsageHostedFixture(t *testing.T, configure ...func(*Config)) usageHostedFixture {
 	t.Helper()
-	configure = append([]func(*Config){func(cfg *Config) { cfg.Content = (&changeObjectFixture{}).call }}, configure...)
+	fixedNow := time.Now().UTC().Truncate(time.Microsecond)
+	configure = append([]func(*Config){func(cfg *Config) {
+		cfg.Content = (&changeObjectFixture{}).call
+		cfg.Clock = func() time.Time { return fixedNow }
+		cfg.Deps().RunMaintenance = func(context.Context, *hubmaintenance.Scheduler, func(error)) error { return nil }
+	}}, configure...)
 	f := usageHostedFixture{newBrowserHostedOrganizationFixture(t, true, "org_browser_preview", configure...)}
 	prices := UsageConfig{Currency: "USD", Prices: map[string]UsagePrice{
 		"gpt-6-astra":   {Input: 1.25, CachedInput: 0.125, Output: 10},

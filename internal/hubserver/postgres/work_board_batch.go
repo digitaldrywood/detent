@@ -39,7 +39,7 @@ func (r *Repository) ReadBoardRequest(ctx context.Context, organization tracker.
 	batch.Queue(`SELECT organization_id,name,slug,local,created_at FROM organizations WHERE organization_id=$1`, organization).QueryRow(func(row pgx.Row) error {
 		return row.Scan(&org.OrganizationID, &org.Name, &org.Slug, &org.Local, &org.CreatedAt)
 	})
-	tx, results, err := r.runtime.pools.BeginBatch(ctx, pgtransport.Scope{Organization: organization}, pgtransport.Options{Isolation: pgx.RepeatableRead, ReadOnly: true}, batch)
+	tx, results, err := r.runtime.pools.BeginBatch(ctx, pgtransport.Scope{Organization: organization}, r.transportOptions(pgtransport.Options{Isolation: pgx.RepeatableRead, ReadOnly: true}), batch)
 	if err != nil {
 		return mapError(ctx, err)
 	}

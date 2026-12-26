@@ -1,6 +1,6 @@
 package boardviewsql
 
-const UnexpiredLease = "l.released_at IS NULL AND l.expires_at>transaction_timestamp()"
+const UnexpiredLease = "l.released_at IS NULL AND l.expires_at>coalesce(nullif(current_setting('detent.lease_clock',true),'')::timestamptz,transaction_timestamp())"
 
 const matchingLease = `EXISTS(
  SELECT 1 FROM issues i JOIN leases l ON l.organization_id=i.organization_id AND l.issue_id=i.id
