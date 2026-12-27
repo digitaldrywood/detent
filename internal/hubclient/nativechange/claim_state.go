@@ -115,6 +115,23 @@ func (e *nativeExecution) syncDeadlineSnapshotLocked() {
 	})
 }
 
+func (e *nativeExecution) markTerminalDeadlineSnapshotLocked() {
+	for {
+		cur := e.deadlineSnapshot.Load()
+		if cur != nil && cur.terminal {
+			return
+		}
+		var next finalizationDeadlineSnapshot
+		if cur != nil {
+			next = *cur
+		}
+		next.terminal = true
+		if e.deadlineSnapshot.CompareAndSwap(cur, &next) {
+			return
+		}
+	}
+}
+
 func (e *nativeExecution) recordLiveHeartbeatAt(at time.Time) {
 	nanos := at.UTC().UnixNano()
 	if nanos <= 0 {
