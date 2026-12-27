@@ -62,6 +62,7 @@ type nativeExecution struct {
 	diagnostic            runnerauth.DiagnosticAttempt
 	diagnosticMu          sync.Mutex
 	reconnecting          bool
+	activeStartIdentity   *tracker.NativeExecutionIdentity
 	validation            *gate.CommandResult
 	usageStartedAt        time.Time
 	usageSources          []tracker.NativeUsage
@@ -653,8 +654,16 @@ func (e *nativeExecution) start(ctx context.Context, identity tracker.NativeExec
 			e.mu.Lock()
 		}
 		defer e.mu.Unlock()
-		if *e.data.Identity != identity {
-			return errors.New("native execution identity changed during an attempt")
+		currentIdentity := *e.data.Identity
+		if e.activeStartIdentity != nil {
+			currentIdentity = *e.activeStartIdentity
+		}
+		if currentIdentity != identity {
+			if !e.matchesReservedPhaseTransition(currentIdentity, identity) {
+				return errors.New("native execution identity changed during an attempt")
+			}
+			accepted := identity
+			e.activeStartIdentity = &accepted
 		}
 		if e.reconnecting {
 			e.data.Outcome = ""
@@ -705,6 +714,20 @@ func (e *nativeExecution) start(ctx context.Context, identity tracker.NativeExec
 	recovery.Issue.State = issue.State
 	e.recovery.Store(&recovery)
 	return e.append(ctx, "run.started", "", nil)
+}
+
+func (e *nativeExecution) matchesReservedPhaseTransition(current, identity tracker.NativeExecutionIdentity) bool {
+	reservation := e.ProviderCapacity()
+	if reservation == nil || reservation.Role == "" || reservation.Role == current.Role {
+		return false
+	}
+	if identity.Role != reservation.Role || identity.Backend != reservation.Backend {
+		return false
+	}
+	if reservation.Model != "" && identity.Model != reservation.Model && (reservation.Model != "provider_default" || identity.Model != "") {
+		return false
+	}
+	return true
 }
 
 func (e *nativeExecution) Checkpoint(ctx context.Context, checkpoint tracker.NativeCheckpoint) error {
