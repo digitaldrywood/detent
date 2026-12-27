@@ -22,7 +22,11 @@ func (e *nativeExecution) ReconcilePublication(ctx context.Context, checkpoint t
 		return fmt.Errorf("%w: publication reconciliation source is unavailable", runner.ErrNativeRecoveryRequired)
 	}
 	if (e.lastDiff == nil || e.lastDiff.HeadSHA != checkpoint.HeadSHA) && e.diffSource != nil {
-		if diff, ok := e.diffSource(ctx); ok && diff.CommitBound && diff.HeadSHA == checkpoint.HeadSHA {
+		diff, ok, changed := e.readDiffSourceLocked(ctx)
+		if changed {
+			return fmt.Errorf("%w: attempt diff source changed during publication reconciliation", runner.ErrNativeRecoveryRequired)
+		}
+		if ok && diff.CommitBound && diff.HeadSHA == checkpoint.HeadSHA {
 			e.lastDiff = &diff
 		}
 	}
