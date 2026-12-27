@@ -172,6 +172,11 @@ func TestNativePostImplementReservedStartAndReworkTransfer(t *testing.T) {
 			if err := execution.Start(t.Context(), auditIdentity); err != nil {
 				t.Fatalf("Start(audit reservation) = %v", err)
 			}
+			driftIdentity := auditIdentity
+			driftIdentity.ReasoningEffort = "high"
+			if err := execution.Start(t.Context(), driftIdentity); err == nil || !strings.Contains(err.Error(), "native execution identity changed during an attempt") {
+				t.Fatalf("Start(same-role drift) = %v, want identity changed error", err)
+			}
 			if !tc.agyReady {
 				if err := execution.SetPhaseProvider(t.Context(), codeReq); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
 					t.Fatalf("SetPhaseProvider(unavailable code) = %v, want ErrExecutionAuthorityUnavailable", err)
@@ -183,6 +188,25 @@ func TestNativePostImplementReservedStartAndReworkTransfer(t *testing.T) {
 			}
 			if permit := execution.ProviderCapacity(); permit == nil || permit.Requirement != codeReq {
 				t.Fatalf("ProviderCapacity after transfer = %+v, want %+v", permit, codeReq)
+			}
+			codeIdentity := tracker.NativeExecutionIdentity{Role: codeReq.Role, Backend: codeReq.Backend, Model: codeReq.Model, ReasoningEffort: "high"}
+			if err := execution.Start(t.Context(), codeIdentity); err != nil {
+				t.Fatalf("Start(retry after audit->code transfer) = %v", err)
+			}
+			if err := execution.Start(t.Context(), codeIdentity); err != nil {
+				t.Fatalf("Start(identical replay after audit->code transfer) = %v", err)
+			}
+			postTransferDrift := codeIdentity
+			postTransferDrift.ReasoningEffort = "low"
+			if err := execution.Start(t.Context(), postTransferDrift); err == nil || !strings.Contains(err.Error(), "native execution identity changed during an attempt") {
+				t.Fatalf("Start(post-transfer same-role drift) = %v, want identity changed error", err)
+			}
+			if execution.data.Identity == nil || *execution.data.Identity != auditIdentity {
+				t.Fatalf("sequence-1 identity = %+v, want %+v", execution.data.Identity, auditIdentity)
+			}
+			wrongModelIdentity := tracker.NativeExecutionIdentity{Role: codeReq.Role, Backend: codeReq.Backend, Model: "wrong-code-model"}
+			if err := execution.Start(t.Context(), wrongModelIdentity); err == nil {
+				t.Fatal("Start(wrong model after audit->code transfer) = nil, want error")
 			}
 			replayed, err := execution.claim.source.NativeClient().SetLeaseProviderPhase(t.Context(), execution.claim.lease, 90, tracker.NativeProviderPhaseMutation{
 				Expected:    auditReq,
