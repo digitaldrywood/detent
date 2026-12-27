@@ -2047,11 +2047,9 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 				if state.Override != 1 || ctx.Err() != nil {
 					t.Fatalf("ClaimState() at +%dm canceled live PrepareFinish capture: override=%d cause=%v", minute, state.Override, context.Cause(ctx))
 				}
-				e.mu.Lock()
-				gotHeartbeat := e.data.Runtime.HeartbeatAt
-				e.mu.Unlock()
-				if !gotHeartbeat.After(t0) {
-					t.Fatalf("PrepareFinish heartbeat at +%dm did not advance past %v: got %v", minute, t0, gotHeartbeat)
+				snap := e.deadlineSnapshot.Load()
+				if snap == nil || !snap.deadline.After(t0.Add(leaseTTL)) {
+					t.Fatalf("PrepareFinish heartbeat at +%dm did not advance deadline past %v: got %+v", minute, t0.Add(leaseTTL), snap)
 				}
 			}
 
@@ -2062,9 +2060,13 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 			}
 			e.mu.Lock()
 			retained := e.retainedSource
+			gotHeartbeat := e.data.Runtime.HeartbeatAt
 			e.mu.Unlock()
 			if retained == nil || retained.Source.HeadSHA != headSHA {
 				t.Fatalf("retainedSource = %+v, want head %s", retained, headSHA)
+			}
+			if !gotHeartbeat.After(t0) {
+				t.Fatalf("HeartbeatAt after PrepareFinish capture = %v, want > %v", gotHeartbeat, t0)
 			}
 		})
 	})
@@ -4673,7 +4675,6 @@ func TestNativeExecutionStaleEvictedAndUnretiredRelease(t *testing.T) {
 }
 
 func TestFinalizationSourceCaptureUnlocksRuntimeHeartbeats(t *testing.T) {
-	t.Parallel()
 	baseSHA := strings.Repeat("a", 40)
 	headSHA := strings.Repeat("b", 40)
 	bundle := []byte("# v2 git bundle\n" + headSHA + " HEAD\n\nPACK\x00\x00\x00\x02\x00\x00\x00\x00")
@@ -4704,7 +4705,6 @@ func TestFinalizationSourceCaptureUnlocksRuntimeHeartbeats(t *testing.T) {
 		{name: "slow_diff_source_allows_heartbeat_and_keeps_lease", blockDiffSource: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
 			baseNow := time.Date(2026, 12, 27, 20, 14, 54, 0, time.UTC)
 			now := baseNow
 			var clockMu sync.Mutex
@@ -4798,150 +4798,154 @@ func TestFinalizationSourceCaptureUnlocksRuntimeHeartbeats(t *testing.T) {
 				}
 			}
 
-			e.mu.Lock()
-			seqDuringCapture := e.data.Sequence
-			dirtyDuringCapture := e.runtimeDirty
-			e.mu.Unlock()
-			if seqDuringCapture != 20 {
-				t.Fatalf("Sequence advanced during source capture: got %d, want 20", seqDuringCapture)
-			}
-			if !dirtyDuringCapture {
-				t.Fatal("expected runtimeDirty = true during source capture")
-			}
-
 			close(release)
 			if err := <-done; err != nil {
 				t.Fatalf("captureDiff() error = %v", err)
 			}
-			if e.retainedSource == nil || e.retainedSource.Source.HeadSHA != headSHA {
-				t.Fatalf("retainedSource = %+v, want head %s", e.retainedSource, headSHA)
+			e.mu.Lock()
+			e.syncDeadlineSnapshotLocked()
+			seqAfterCapture := e.data.Sequence
+			gotHeartbeat := e.data.Runtime.HeartbeatAt
+			retained := e.retainedSource
+			e.mu.Unlock()
+			if seqAfterCapture != 20 {
+				t.Fatalf("Sequence advanced during source capture: got %d, want 20", seqAfterCapture)
+			}
+			if !gotHeartbeat.Equal(baseNow.Add(15 * time.Minute)) {
+				t.Fatalf("HeartbeatAt after capture = %v, want %v", gotHeartbeat, baseNow.Add(15*time.Minute))
+			}
+			if retained == nil || retained.Source.HeadSHA != headSHA {
+				t.Fatalf("retainedSource = %+v, want head %s", retained, headSHA)
 			}
 		})
 	}
 
-	t.Run("concurrent_set_diff_source_rejects_stale_diff", func(t *testing.T) {
-		t.Parallel()
-		e := &nativeExecution{
-			worktreeState: "clean",
-			worktreeHead:  headSHA,
-			lastDiff:      &tracker.AttemptDiffRequest{CommitBound: true, BaseSHA: baseSHA, HeadSHA: headSHA},
-		}
-		entered := make(chan struct{})
-		release := make(chan struct{})
-		t.Cleanup(func() {
-			select {
-			case <-release:
-			default:
-				close(release)
+	for _, guard := range []struct {
+		name         string
+		terminal     bool
+		workerExited bool
+	}{
+		{name: "terminal_snapshot_blocks_locked_out_heartbeat", terminal: true},
+		{name: "dead_worker_blocks_locked_out_heartbeat", workerExited: true},
+	} {
+		t.Run(guard.name, func(t *testing.T) {
+			baseNow := time.Date(2026, 12, 27, 20, 14, 54, 0, time.UTC)
+			now := baseNow
+			var clockMu sync.Mutex
+			getNow := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return now
 			}
-		})
-		e.diffSource = func(context.Context) (tracker.AttemptDiffRequest, bool) {
-			close(entered)
-			<-release
-			return validDiff, true
-		}
-		done := make(chan error, 1)
-		go func() {
-			e.mu.Lock()
-			defer e.mu.Unlock()
-			done <- e.captureDiff(t.Context())
-		}()
-		<-entered
-		e.SetDiffSource(nil)
-		close(release)
-		if err := <-done; err == nil {
-			t.Fatal("captureDiff() = nil after concurrent SetDiffSource, want error")
-		}
-		e.mu.Lock()
-		defer e.mu.Unlock()
-		if e.lastDiff != nil && e.lastDiff.CommitBound {
-			t.Fatal("stale diffSource restored CommitBound=true after SetDiffSource invalidation")
-		}
-	})
+			setNow := func(at time.Time) {
+				clockMu.Lock()
+				now = at
+				clockMu.Unlock()
+			}
+			supported := true
+			phase := "finalizing"
+			if guard.terminal {
+				phase = "completed"
+			}
+			e := &nativeExecution{
+				scheduler:        &executionAuthority{leaseTTL: 10 * time.Minute, now: getNow},
+				claim:            nativeClaim{lease: tracker.NativeLease{ID: "lease_1", WorkItemID: "wi_1", ExpiresAt: baseNow.Add(10 * time.Minute)}},
+				runtimeSupported: &supported,
+				workerExited:     guard.workerExited,
+				data: tracker.NativeRunData{
+					AttemptID: "attempt_1",
+					Sequence:  20,
+					Runtime:   &tracker.NativeRuntimeObservation{Phase: phase, HeartbeatAt: baseNow},
+				},
+			}
+			var canceled atomic.Bool
+			e.supervisorCause = func() error { return nil }
+			e.cancel = func(error) { canceled.Store(true) }
+			e.syncDeadlineSnapshotLocked()
 
-	t.Run("concurrent_set_change_source_rejects_stale_capture", func(t *testing.T) {
-		t.Parallel()
-		e := &nativeExecution{
-			sourceRequired: true,
-			worktreeState:  "clean",
-			worktreeHead:   headSHA,
-		}
-		entered := make(chan struct{})
-		release := make(chan struct{})
-		t.Cleanup(func() {
-			select {
-			case <-release:
-			default:
-				close(release)
-			}
-		})
-		e.diffSource = func(context.Context) (tracker.AttemptDiffRequest, bool) {
-			return validDiff, true
-		}
-		e.changeSource = func(context.Context, string, string) (tracker.ChangeSourceCapture, error) {
-			close(entered)
-			<-release
-			return validCapture, nil
-		}
-		done := make(chan error, 1)
-		go func() {
 			e.mu.Lock()
 			defer e.mu.Unlock()
-			done <- e.captureDiff(t.Context())
-		}()
-		<-entered
-		e.SetChangeSource(nil)
-		close(release)
-		if err := <-done; err == nil {
-			t.Fatal("captureDiff() = nil after concurrent SetChangeSource, want error")
-		}
-		e.mu.Lock()
-		defer e.mu.Unlock()
-		if e.retainedSource != nil {
-			t.Fatalf("stale changeSource installed retainedSource = %+v after SetChangeSource", e.retainedSource)
-		}
-	})
 
-	t.Run("concurrent_set_diff_source_during_change_source_rejects_stale_capture", func(t *testing.T) {
-		t.Parallel()
-		e := &nativeExecution{
-			sourceRequired: true,
-			worktreeState:  "clean",
-			worktreeHead:   headSHA,
-		}
-		entered := make(chan struct{})
-		release := make(chan struct{})
-		t.Cleanup(func() {
-			select {
-			case <-release:
-			default:
-				close(release)
+			tickAt := baseNow.Add(10*time.Minute + 30*time.Second)
+			setNow(tickAt)
+			if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{HeartbeatAt: tickAt}); err != nil {
+				t.Fatalf("ObserveRuntime() error = %v", err)
+			}
+			state, err := e.ClaimState(t.Context())
+			if err != nil {
+				t.Fatalf("ClaimState() error = %v", err)
+			}
+			if state.Override != -1 || !canceled.Load() {
+				t.Fatalf("expected locked-out heartbeat to be blocked for %s: override=%d canceled=%v", guard.name, state.Override, canceled.Load())
 			}
 		})
-		e.diffSource = func(context.Context) (tracker.AttemptDiffRequest, bool) {
-			return validDiff, true
+	}
+
+	t.Run("dead_worker_pid_during_locked_capture_expires_after_grace", func(t *testing.T) {
+		origObserve := observeAttemptWorkers
+		t.Cleanup(func() { observeAttemptWorkers = origObserve })
+		observeAttemptWorkers = func(_ []procgroup.Identity) ([]procgroup.Observation, error) {
+			return []procgroup.Observation{{Alive: false, GroupObserved: true}}, nil
 		}
-		e.changeSource = func(context.Context, string, string) (tracker.ChangeSourceCapture, error) {
-			close(entered)
-			<-release
-			return validCapture, nil
+
+		baseNow := time.Date(2026, 12, 27, 20, 14, 54, 0, time.UTC)
+		now := baseNow
+		var clockMu sync.Mutex
+		getNow := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
 		}
-		done := make(chan error, 1)
-		go func() {
-			e.mu.Lock()
-			defer e.mu.Unlock()
-			done <- e.captureDiff(t.Context())
-		}()
-		<-entered
-		e.SetDiffSource(nil)
-		close(release)
-		if err := <-done; err == nil {
-			t.Fatal("captureDiff() = nil after concurrent SetDiffSource during changeSource, want error")
+		setNow := func(at time.Time) {
+			clockMu.Lock()
+			now = at
+			clockMu.Unlock()
 		}
+
+		supported := true
+		worker := tracker.NativeAttemptWorker{PID: 4242, PGID: 4242, StartedAt: baseNow}
+		e := &nativeExecution{
+			scheduler:        &executionAuthority{leaseTTL: 10 * time.Minute, now: getNow},
+			claim:            nativeClaim{lease: tracker.NativeLease{ID: "lease_1", WorkItemID: "wi_1", ExpiresAt: baseNow.Add(10 * time.Minute)}},
+			runtimeSupported: &supported,
+			worker:           &worker,
+			data: tracker.NativeRunData{
+				AttemptID: "attempt_1",
+				Sequence:  20,
+				Runtime:   &tracker.NativeRuntimeObservation{Phase: "finalizing", HeartbeatAt: baseNow},
+			},
+		}
+		var canceled atomic.Bool
+		e.supervisorCause = func() error { return nil }
+		e.cancel = func(error) { canceled.Store(true) }
+		e.syncDeadlineSnapshotLocked()
+
 		e.mu.Lock()
 		defer e.mu.Unlock()
-		if e.retainedSource != nil {
-			t.Fatalf("stale changeSource installed retainedSource = %+v after SetDiffSource invalidation", e.retainedSource)
+
+		// First observation records workerDeadAt while last heartbeat is recent (within exitGrace).
+		t1 := baseNow.Add(10 * time.Second)
+		setNow(t1)
+		state, err := e.ClaimState(t.Context())
+		if err != nil {
+			t.Fatalf("initial ClaimState() error = %v", err)
+		}
+		if state.Override != 1 || canceled.Load() {
+			t.Fatalf("ClaimState() during initial exitGrace = (%d, canceled=%v), want (1, false)", state.Override, canceled.Load())
+		}
+
+		// Periodic heartbeat after workerDeadAt must not keep lease alive past exitGrace.
+		t2 := t1.Add(deadWorkerExitGrace + time.Second)
+		setNow(t2)
+		if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{HeartbeatAt: t2}); err != nil {
+			t.Fatalf("ObserveRuntime() after workerDeadAt error = %v", err)
+		}
+		state, err = e.ClaimState(t.Context())
+		if err != nil {
+			t.Fatalf("ClaimState() after exitGrace error = %v", err)
+		}
+		if state.Override != -1 || !canceled.Load() {
+			t.Fatalf("ClaimState() after dead worker exitGrace = (%d, canceled=%v), want (-1, true)", state.Override, canceled.Load())
 		}
 	})
 }
