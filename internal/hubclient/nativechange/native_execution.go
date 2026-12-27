@@ -1651,7 +1651,7 @@ func (e *nativeExecution) appendFlushedEvent(ctx context.Context, kind, outcome 
 	}
 	e.pending = &event
 	if event.Type == "run.finished" || event.Data.Outcome != "" {
-		e.syncDeadlineSnapshotLocked()
+		e.markTerminalDeadlineSnapshotLocked()
 	}
 	if len(stagedUsageChunks) > 0 {
 		e.pendingUsageChunks = stagedUsageChunks
