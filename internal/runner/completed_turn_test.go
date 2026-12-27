@@ -1025,8 +1025,8 @@ func TestCompletedNativeTurnFinalization(t *testing.T) {
 						}
 					}
 					execution.heartbeatMu.Unlock()
-					if validationBeats < int(test.validatorDelay/finalizationHeartbeatInterval) {
-						t.Fatalf("long validator emitted %d validation heartbeats during %s, want at least %d", validationBeats, test.validatorDelay, int(test.validatorDelay/finalizationHeartbeatInterval))
+					if validationBeats < 1 {
+						t.Fatalf("long validator emitted %d validation phase observations during %s, want at least 1", validationBeats, test.validatorDelay)
 					}
 				}
 				if !failed && !publicationFailed && test.validationDelay >= 2*finalizationHeartbeatInterval {

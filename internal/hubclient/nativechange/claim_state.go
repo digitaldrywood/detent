@@ -155,6 +155,8 @@ func (e *nativeExecution) activeWorkerDead(now time.Time, observation *tracker.N
 	e.workerLaunchMu.Lock()
 	var worker *tracker.NativeAttemptWorker
 	workerExited := e.workerExited
+	workerExitedAt := e.workerExitedAt
+	workerDeadAt := e.workerDeadAt
 	if e.worker != nil {
 		copyWorker := *e.worker
 		worker = &copyWorker
@@ -173,8 +175,16 @@ func (e *nativeExecution) activeWorkerDead(now time.Time, observation *tracker.N
 	if observation != nil && !observation.HeartbeatAt.IsZero() {
 		lastHeartbeat = observation.HeartbeatAt
 	}
+	exitReference := func(recorded time.Time) time.Time {
+		ref := lastHeartbeat
+		if !recorded.IsZero() && (ref.IsZero() || recorded.Before(ref)) {
+			ref = recorded
+		}
+		return ref
+	}
 	if workerExited {
-		if lastHeartbeat.IsZero() || !now.Before(lastHeartbeat.Add(e.exitGrace())) {
+		ref := exitReference(workerExitedAt)
+		if ref.IsZero() || !now.Before(ref.Add(e.exitGrace())) {
 			return worker, true, errors.New("attempt worker process exited")
 		}
 		return nil, false, nil
@@ -189,7 +199,16 @@ func (e *nativeExecution) activeWorkerDead(now time.Time, observation *tracker.N
 	}
 	o := observed[0]
 	if o.Stale || !o.Alive {
-		if lastHeartbeat.IsZero() || !now.Before(lastHeartbeat.Add(e.exitGrace())) {
+		if workerDeadAt.IsZero() {
+			e.workerLaunchMu.Lock()
+			if e.worker != nil && *e.worker == *worker && e.workerDeadAt.IsZero() {
+				e.workerDeadAt = now
+			}
+			workerDeadAt = e.workerDeadAt
+			e.workerLaunchMu.Unlock()
+		}
+		ref := exitReference(workerDeadAt)
+		if ref.IsZero() || !now.Before(ref.Add(e.exitGrace())) {
 			return worker, true, errors.New("attempt worker process exited")
 		}
 		return nil, false, nil
@@ -211,7 +230,7 @@ func (e *nativeExecution) confirmActiveWorkerStillLive(worker *tracker.NativeAtt
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.pending != nil || e.data.Outcome != "" || e.preparedOutcome != "" {
+	if e.pending != nil || e.data.Outcome != "" {
 		return false
 	}
 	if e.data.Runtime != nil && e.data.Runtime.Phase == "completed" {
@@ -323,6 +342,12 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 		deadline := e.completionDeadline(observation)
 		if (controller || localWorker) && !deadline.IsZero() && now.Before(deadline) {
 			e.mu.Unlock()
+			if !pending && !outage && !opActive && controller && (observation == nil || observation.Phase != "completed") {
+				if worker, dead, reason := e.activeWorkerDead(now, observation, localWorker); dead && e.confirmActiveWorkerStillLive(worker, now) {
+					e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, reason))
+					return executioncontract.ExecutionState{Override: -1}, nil
+				}
+			}
 			return executioncontract.ExecutionState{Override: 1}, nil
 		}
 		if !controller && !localWorker && (e.completionOwner.Load() || pending || !deadline.IsZero() && now.Before(deadline)) {

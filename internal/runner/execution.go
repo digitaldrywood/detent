@@ -1365,12 +1365,12 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 	if req.finalizeNativeWork && !req.retainCheckpoint {
 		finalizationPhase = "finalizing"
 	}
+	finalizationReq := req
+	finalizationReq.runtimePhase = finalizationPhase
 	if finalizationPhase != nativeRuntimePhase(req) {
-		finalizationReq := req
-		finalizationReq.runtimePhase = finalizationPhase
 		ctx = r.withCacheWaitObserver(ctx, finalizationReq)
 	}
-	defer r.startRuntimeHeartbeat(ctx, req)()
+	defer r.startRuntimeHeartbeat(ctx, finalizationReq)()
 	finalizationErr := executionCancellation(req)
 	var incomplete *workspace.SourceFinalizationIncomplete
 	if req.finalizeNativeWork && !req.reviewOnly && finalizationErr == nil && ctx.Err() == nil && !req.retainCheckpoint {
@@ -1997,7 +1997,6 @@ func (r *Runner) startRuntimeHeartbeat(ctx context.Context, req RunRequest) func
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
-	observedAt := nowFn()
 	beatCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -2009,7 +2008,7 @@ func (r *Runner) startRuntimeHeartbeat(ctx context.Context, req RunRequest) func
 			case <-beatCtx.Done():
 				return
 			case <-ticker.C:
-				if err := r.emitRuntimeHeartbeat(beatCtx, req, req.runtimePhase, observedAt); errors.Is(err, ErrExecutionAuthorityUnavailable) {
+				if err := r.emitRuntimeHeartbeat(beatCtx, req, "", nowFn()); errors.Is(err, ErrExecutionAuthorityUnavailable) {
 					return
 				}
 			}
@@ -2367,10 +2366,6 @@ func (r *Runner) evaluateNativeValidator(ctx context.Context, req RunRequest) (a
 	} else if err != nil && r.logger != nil {
 		r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
 	}
-	validatorReq := req
-	validatorReq.runtimePhase = "validation"
-	stopHeartbeat := r.startRuntimeHeartbeat(validatorCtx, validatorReq)
-	defer stopHeartbeat()
 	input, err := execution.ValidatorVersion(validatorCtx)
 	if err != nil {
 		if isSiblingEvaluationCanceled(validatorCtx, err) {
@@ -2415,7 +2410,6 @@ func (r *Runner) evaluateNativeValidator(ctx context.Context, req RunRequest) (a
 		return false, nil, nil, nil, failedStep("validator", err)
 	}
 	request.complete = func(ctx context.Context, result gate.ValidatorResult, finalization *sessionmodel.Finalization) (gate.ValidatorResult, error) {
-		stopHeartbeat()
 		if decision, stopped := gate.EvaluateValidator(cfg, result); stopped {
 			result.Verdict = string(decision.Action)
 			result.Summary = strings.TrimSpace(result.Summary + "\n\nValidator gate: " + string(decision.Reason))
@@ -2435,7 +2429,6 @@ func (r *Runner) evaluateNativeValidator(ctx context.Context, req RunRequest) (a
 	}
 	if previous.Step != "" && previous.Validator != nil && previous.Validator.Verdict == gate.ValidatorVerdictPass &&
 		agentselect.VerifyStageExecutionIdentity(RoleValidator, selection.BackendID, backend.Kind, expectedModel, previousIdentity, agentselect.HasExplicitStageSelection(workflow.Config.EffectiveModelSelection(), RoleValidator)) == nil {
-		stopHeartbeat()
 		result = *previous.Validator
 		err = r.observeFinalizingPhase(validatorCtx, req)
 		if err == nil {
@@ -2458,7 +2451,6 @@ func (r *Runner) evaluateNativeValidator(ctx context.Context, req RunRequest) (a
 			req.reviewMemory.save(completed)
 		}
 	}
-	stopHeartbeat()
 	if err != nil {
 		if isSiblingEvaluationCanceled(validatorCtx, err) {
 			return false, nil, nil, nil, errSiblingEvaluationCanceled
@@ -2531,7 +2523,8 @@ func (r *Runner) runNativeProjectGate(ctx context.Context, req RunRequest) (resu
 	} else if err != nil && r.logger != nil {
 		r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
 	}
-	defer r.startRuntimeHeartbeat(ctx, finalizationReq)()
+	stopHeartbeat := r.startRuntimeHeartbeat(ctx, finalizationReq)
+	defer func() { stopHeartbeat() }()
 	commands, canRun := backend.(workspace.ReviewCommandRunner)
 	heads, canRead := backend.(workspace.HeadProvider)
 	tree, canVerify := backend.(workspace.ReviewTreeVerifier)
@@ -2563,7 +2556,11 @@ func (r *Runner) runNativeProjectGate(ctx context.Context, req RunRequest) (resu
 			receipt = reused
 			reusedReceipt = true
 		} else if r.remoteCheckClient != nil && strings.TrimSpace(info.Path) != "" {
+			stopHeartbeat()
 			receipt, runErr = r.runRemoteValidationCommand(ctx, &req, info, validationIssue, command)
+			if runErr == nil {
+				stopHeartbeat = r.startRuntimeHeartbeat(ctx, finalizationReq)
+			}
 		} else {
 			cmdCtx, cmdCancel := context.WithCancel(ctx)
 			cmdCtx = r.withCommandOutputActivity(cmdCtx, req, cmdCancel)
@@ -2708,10 +2705,6 @@ func (r *Runner) evaluateNativeReview(ctx context.Context, req RunRequest) (appr
 	} else if err != nil && r.logger != nil {
 		r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
 	}
-	reviewReq := req
-	reviewReq.runtimePhase = "review"
-	stopHeartbeat := r.startRuntimeHeartbeat(ctx, reviewReq)
-	defer stopHeartbeat()
 	input, err := execution.ReviewVersion(ctx)
 	if err != nil || input.Version == nil {
 		return err == nil, nil, nil, nil, err
@@ -2741,7 +2734,6 @@ func (r *Runner) evaluateNativeReview(ctx context.Context, req RunRequest) (appr
 		return false, nil, nil, nil, failedStep("review", err)
 	}
 	request.complete = func(ctx context.Context, result gate.ValidatorResult, finalization *sessionmodel.Finalization) (gate.ValidatorResult, error) {
-		stopHeartbeat()
 		cfg := gate.Effective(workflow.Config.Gate).Validator
 		cfg.Enabled = true
 		if decision, stopped := gate.EvaluateValidator(cfg, result); stopped {
@@ -2762,7 +2754,6 @@ func (r *Runner) evaluateNativeReview(ctx context.Context, req RunRequest) (appr
 	}
 	if previous.Step != "" && previous.Validator != nil && previous.Validator.Verdict == gate.ValidatorVerdictPass &&
 		agentselect.VerifyStageExecutionIdentity(RoleReview, selection.BackendID, backend.Kind, expectedModel, previousIdentity, agentselect.HasExplicitStageSelection(workflow.Config.EffectiveModelSelection(), RoleReview)) == nil {
-		stopHeartbeat()
 		result = *previous.Validator
 		err = r.observeFinalizingPhase(ctx, req)
 		if err == nil {
@@ -2785,7 +2776,6 @@ func (r *Runner) evaluateNativeReview(ctx context.Context, req RunRequest) (appr
 			req.reviewMemory.save(completed)
 		}
 	}
-	stopHeartbeat()
 	if err != nil {
 		if isSiblingEvaluationCanceled(ctx, err) {
 			return false, nil, nil, nil, errSiblingEvaluationCanceled
