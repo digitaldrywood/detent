@@ -121,9 +121,6 @@ type nativeExecution struct {
 	// version names; empty when the remote cannot be named that way.
 	repository            string
 	changeSource          func(context.Context, string, string) (tracker.ChangeSourceCapture, error)
-	sourceCaptureActive   int
-	diffSourceGen         uint64
-	changeSourceGen       uint64
 	retainedSource        *tracker.ChangeSourceCapture
 	sourceRequired        bool
 	recoveredSource       *tracker.NativeChangeReference
@@ -133,6 +130,7 @@ type nativeExecution struct {
 	mergeResolution       bool
 	releaseDelivery       *tracker.ReleaseDeliveryStatus
 	deadlineSnapshot      atomic.Pointer[finalizationDeadlineSnapshot]
+	liveHeartbeatAt       atomic.Int64
 	activeNonWaitPhase    string
 
 	workerLaunchMu      sync.Mutex
@@ -1426,13 +1424,11 @@ func (e *nativeExecution) TerminalFinished() bool {
 func (e *nativeExecution) SetDiffSource(source runner.AttemptDiffSource) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.diffSourceGen++
 	e.invalidateCommitDiff()
 	e.diffSource = source
 }
 
 func (e *nativeExecution) invalidateCommitDiff() {
-	e.diffSourceGen++
 	if e.lastDiff != nil && e.lastDiff.CommitBound {
 		diff := *e.lastDiff
 		diff.CommitBound = false
@@ -1449,37 +1445,13 @@ func (e *nativeExecution) canReuseFinalDiff() bool {
 	return checkpoint != nil && checkpoint.HeadSHA == e.worktreeHead && checkpoint.WorktreeState == e.worktreeState
 }
 
-func (e *nativeExecution) readDiffSourceLocked(ctx context.Context) (tracker.AttemptDiffRequest, bool, bool) {
-	source := e.diffSource
-	if source == nil {
-		return tracker.AttemptDiffRequest{}, false, false
-	}
-	gen := e.diffSourceGen
-	request, ok := func() (tracker.AttemptDiffRequest, bool) {
-		e.sourceCaptureActive++
-		e.mu.Unlock()
-		defer func() {
-			e.mu.Lock()
-			e.sourceCaptureActive--
-		}()
-		return source(ctx)
-	}()
-	return request, ok, e.diffSourceGen != gen
-}
-
 func (e *nativeExecution) finalPublicationDiff(ctx context.Context) (*tracker.AttemptDiffRequest, error) {
 	if e.diffSource == nil {
 		return e.lastDiff, nil
 	}
-	captured, ok, changed := e.readDiffSourceLocked(ctx)
-	if changed {
-		return nil, errors.New("the final publication source changed during capture")
-	}
+	captured, ok := e.diffSource(ctx)
 	if !ok && captured.HeadSHA == "" && ctx.Err() == nil {
-		captured, ok, changed = e.readDiffSourceLocked(ctx)
-		if changed {
-			return nil, errors.New("the final publication source changed during capture")
-		}
+		captured, ok = e.diffSource(ctx)
 	}
 	switch {
 	case ok:
@@ -1496,16 +1468,12 @@ func (e *nativeExecution) finalPublicationDiff(ctx context.Context) (*tracker.At
 }
 
 func (e *nativeExecution) captureDiff(ctx context.Context) error {
+	finalized := e.worktreeState == "clean" || e.worktreeState == "unpushed"
 	var request tracker.AttemptDiffRequest
 	var ok bool
 	if e.diffSource != nil {
-		var changed bool
-		request, ok, changed = e.readDiffSourceLocked(ctx)
-		if changed {
-			return errors.New("the attempt diff source changed during capture")
-		}
+		request, ok = e.diffSource(ctx)
 	}
-	finalized := e.worktreeState == "clean" || e.worktreeState == "unpushed"
 	switch {
 	case ok:
 		e.lastDiff = &request
@@ -1683,6 +1651,9 @@ func (e *nativeExecution) appendFlushedEvent(ctx context.Context, kind, outcome 
 		return err
 	}
 	e.pending = &event
+	if event.Type == "run.finished" || event.Data.Outcome != "" {
+		e.syncDeadlineSnapshotLocked()
+	}
 	if len(stagedUsageChunks) > 0 {
 		e.pendingUsageChunks = stagedUsageChunks
 	}
