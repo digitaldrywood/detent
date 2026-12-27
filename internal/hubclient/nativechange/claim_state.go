@@ -40,6 +40,7 @@ type finalizationDeadlineSnapshot struct {
 	outage     bool
 	liveReview bool
 	finalizing bool
+	terminal   bool
 }
 
 func isFinalizationPhaseName(phase string) bool {
@@ -87,9 +88,21 @@ func (e *nativeExecution) syncDeadlineSnapshotLocked() {
 	}
 	outage := !e.completionOutageDeadline.IsZero()
 	pending := e.pending != nil || e.data.Outcome != ""
+	pendingTerminal := e.pending != nil && (e.pending.Type == "run.finished" || e.pending.Data.Outcome != "")
 	prepared := e.preparedOutcome != ""
 	liveReview := e.settled && e.change != nil && e.change.VersionID != "" && e.data.Outcome == ""
 	completed := observation != nil && observation.Phase == "completed"
+	terminal := pendingTerminal || e.data.Outcome != "" || completed
+	if !terminal && !outage && e.data.Runtime != nil {
+		if liveNanos := e.liveHeartbeatAt.Load(); liveNanos > 0 {
+			live := time.Unix(0, liveNanos).UTC()
+			if live.After(e.data.Runtime.HeartbeatAt) {
+				e.data.Runtime.HeartbeatAt = live
+				observation.HeartbeatAt = live
+				e.runtimeDirty = true
+			}
+		}
+	}
 	finalizingPhase := isFinalizationPhase(observation, e.activeNonWaitPhase)
 	finalizing := pending || prepared || liveReview || completed || finalizingPhase || outage
 	deadline := e.completionDeadline(observation)
@@ -98,7 +111,63 @@ func (e *nativeExecution) syncDeadlineSnapshotLocked() {
 		outage:     outage,
 		liveReview: liveReview,
 		finalizing: finalizing,
+		terminal:   terminal,
 	})
+}
+
+func (e *nativeExecution) markTerminalDeadlineSnapshotLocked() {
+	for {
+		cur := e.deadlineSnapshot.Load()
+		if cur != nil && cur.terminal {
+			return
+		}
+		var next finalizationDeadlineSnapshot
+		if cur != nil {
+			next = *cur
+		}
+		next.terminal = true
+		if e.deadlineSnapshot.CompareAndSwap(cur, &next) {
+			return
+		}
+	}
+}
+
+func (e *nativeExecution) recordLiveHeartbeatAt(at time.Time) {
+	nanos := at.UTC().UnixNano()
+	if nanos <= 0 {
+		return
+	}
+	for {
+		current := e.liveHeartbeatAt.Load()
+		if nanos <= current {
+			return
+		}
+		if e.liveHeartbeatAt.CompareAndSwap(current, nanos) {
+			return
+		}
+	}
+}
+
+func (e *nativeExecution) advanceLockedOutHeartbeat(at time.Time) {
+	if e.scheduler == nil || e.scheduler.leaseTTL <= 0 || at.IsZero() {
+		return
+	}
+	for {
+		snap := e.deadlineSnapshot.Load()
+		if snap == nil || !snap.finalizing || snap.terminal || snap.outage {
+			return
+		}
+		nextDeadline := at.Add(e.scheduler.leaseTTL)
+		if !nextDeadline.After(snap.deadline) {
+			return
+		}
+		updated := *snap
+		updated.deadline = nextDeadline
+		if e.deadlineSnapshot.CompareAndSwap(snap, &updated) {
+			e.recordLiveHeartbeatAt(at)
+			return
+		}
+	}
 }
 
 func (e *nativeExecution) completionDeadline(observation *tracker.NativeRuntimeObservation) time.Time {
@@ -281,11 +350,22 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 			}
 			return executioncontract.ExecutionState{Override: -1}, nil
 		}
-		if snap := e.deadlineSnapshot.Load(); snap != nil && snap.finalizing && !snap.deadline.IsZero() && !now.Before(snap.deadline) {
+		snap := e.deadlineSnapshot.Load()
+		if snap != nil && snap.finalizing && !snap.deadline.IsZero() && !now.Before(snap.deadline) {
 			if controller {
 				e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, errors.New("finalization deadline expired")))
 			}
 			return executioncontract.ExecutionState{Override: -1}, nil
+		}
+		if controller && (snap == nil || (!snap.outage && !snap.terminal)) {
+			var lockedObs *tracker.NativeRuntimeObservation
+			if snap != nil && !snap.deadline.IsZero() && e.scheduler != nil && e.scheduler.leaseTTL > 0 {
+				lockedObs = &tracker.NativeRuntimeObservation{HeartbeatAt: snap.deadline.Add(-e.scheduler.leaseTTL)}
+			}
+			if _, dead, reason := e.activeWorkerDead(now, lockedObs, localWorker); dead {
+				e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, reason))
+				return executioncontract.ExecutionState{Override: -1}, nil
+			}
 		}
 		return executioncontract.ExecutionState{Override: 1}, nil
 	}

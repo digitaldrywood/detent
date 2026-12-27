@@ -129,6 +129,7 @@ type nativeExecution struct {
 	mergeResolution       bool
 	releaseDelivery       *tracker.ReleaseDeliveryStatus
 	deadlineSnapshot      atomic.Pointer[finalizationDeadlineSnapshot]
+	liveHeartbeatAt       atomic.Int64
 	activeNonWaitPhase    string
 
 	workerLaunchMu      sync.Mutex
@@ -1649,6 +1650,9 @@ func (e *nativeExecution) appendFlushedEvent(ctx context.Context, kind, outcome 
 		return err
 	}
 	e.pending = &event
+	if event.Type == "run.finished" || event.Data.Outcome != "" {
+		e.markTerminalDeadlineSnapshotLocked()
+	}
 	if len(stagedUsageChunks) > 0 {
 		e.pendingUsageChunks = stagedUsageChunks
 	}

@@ -53,18 +53,48 @@ func (e *nativeExecution) ObserveRuntime(ctx context.Context, observation tracke
 			}
 		}
 	}()
-	e.mu.Lock()
-	reconnecting, identity := e.reconnecting, e.data.Identity
-	e.mu.Unlock()
-	if reconnecting && identity != nil {
-		if err := e.Start(ctx, *identity); err != nil {
-			return err
-		}
-	}
 	e.workerLaunchMu.Lock()
-	workerExited := e.workerExited
+	workerExited := e.workerExited || !e.workerDeadAt.IsZero()
 	e.workerLaunchMu.Unlock()
-	e.mu.Lock()
+	if isHeartbeatOnlyRuntimeObservation(observation) {
+		if workerExited {
+			return nil
+		}
+		if !e.mu.TryLock() {
+			e.advanceLockedOutHeartbeat(observation.HeartbeatAt)
+			return nil
+		}
+		if e.reconnecting && e.data.Identity != nil {
+			identity := *e.data.Identity
+			e.mu.Unlock()
+			if err := e.Start(ctx, identity); err != nil {
+				return err
+			}
+			e.workerLaunchMu.Lock()
+			workerExited = e.workerExited || !e.workerDeadAt.IsZero()
+			e.workerLaunchMu.Unlock()
+			if workerExited {
+				return nil
+			}
+			if !e.mu.TryLock() {
+				e.advanceLockedOutHeartbeat(observation.HeartbeatAt)
+				return nil
+			}
+		}
+	} else {
+		e.mu.Lock()
+		reconnecting, identity := e.reconnecting, e.data.Identity
+		e.mu.Unlock()
+		if reconnecting && identity != nil {
+			if err := e.Start(ctx, *identity); err != nil {
+				return err
+			}
+		}
+		e.workerLaunchMu.Lock()
+		workerExited = e.workerExited || !e.workerDeadAt.IsZero()
+		e.workerLaunchMu.Unlock()
+		e.mu.Lock()
+	}
 	defer e.mu.Unlock()
 	if e.runtimeSupported == nil {
 		if e.claim.source == nil || e.claim.source.NativeClient() == nil {
