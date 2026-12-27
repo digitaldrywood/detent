@@ -135,6 +135,8 @@ type nativeExecution struct {
 	workerLaunchMu      sync.Mutex
 	worker              *tracker.NativeAttemptWorker
 	workerExited        bool
+	workerExitedAt      time.Time
+	workerDeadAt        time.Time
 	workerFromRecovery  bool
 	workerBootstrapping bool
 }

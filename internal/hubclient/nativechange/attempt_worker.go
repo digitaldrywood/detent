@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubclient/runtimeevidence"
 	"github.com/digitaldrywood/detent/internal/runner"
@@ -45,7 +46,7 @@ func (e *nativeExecution) RegisterAttemptWorker(ctx context.Context, worker trac
 		if err := e.retireAttemptWorker(ctx, *e.worker); err != nil {
 			return false, err
 		}
-		e.worker, e.workerExited = nil, false
+		e.worker, e.workerExited, e.workerExitedAt, e.workerDeadAt = nil, false, time.Time{}, time.Time{}
 	}
 
 	e.mu.Lock()
@@ -159,10 +160,17 @@ func (e *nativeExecution) reconcileAttemptWorker(ctx context.Context) error {
 }
 
 func (e *nativeExecution) AttemptWorkerExited(worker tracker.NativeAttemptWorker) {
+	now := time.Now().UTC()
+	if e.scheduler != nil && e.scheduler.now != nil {
+		now = e.scheduler.now()
+	}
 	e.workerLaunchMu.Lock()
 	exited := e.worker != nil && *e.worker == worker
 	if exited {
 		e.workerExited = true
+		if e.workerExitedAt.IsZero() {
+			e.workerExitedAt = now
+		}
 	}
 	e.workerLaunchMu.Unlock()
 	if exited {
