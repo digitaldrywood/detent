@@ -43,7 +43,6 @@ func (r *Runner) audit(ctx context.Context, req SecurityAuditRequest) (SecurityA
 		} else if err != nil && r.logger != nil {
 			r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
 		}
-		defer r.startRuntimeHeartbeat(ctx, RunRequest{Execution: req.usageExecution, WorkAttemptID: req.workAttemptID, Generation: req.generation})()
 	}
 	ctx, err := withNativePricing(ctx, workflow, backend, req.WorkspacePath)
 	if err != nil {
@@ -357,9 +356,15 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest) (ex
 			}
 		}
 		finalizeCancel()
+		stopReapHeartbeat := r.startRuntimeHeartbeat(ctx, RunRequest{
+			Execution:     req.usageExecution,
+			WorkAttemptID: req.workAttemptID,
+			Generation:    req.generation,
+		})
 		reapErr := r.reapSessionWorkerProcess(ctx, sessionID, req.Issue, workerProcessReapReason(ctx, turnErr))
 		removeAuditWorkspace = reapErr == nil
 		turnErr = errors.Join(turnErr, cleanupWorkerScratchAfterProcessReap(cleanupScratch, reapErr))
+		stopReapHeartbeat()
 		if reapErr != nil {
 			turnErr = errors.Join(turnErr, fmt.Errorf("%w: %w", ErrWorkerProcessReap, reapErr))
 		}

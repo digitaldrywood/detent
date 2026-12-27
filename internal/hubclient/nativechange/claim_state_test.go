@@ -4,7 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1069,7 +1072,14 @@ func (*silentReviewExecution) Recovery() tracker.NativeRecovery {
 		},
 	}
 }
-func (*silentReviewExecution) PrepareFinish(context.Context, string, string, *tracker.NativeTerminalFailure) error {
+func (e *silentReviewExecution) PrepareFinish(_ context.Context, outcome, _ string, _ *tracker.NativeTerminalFailure) error {
+	e.exec.mu.Lock()
+	e.exec.preparedOutcome = outcome
+	if e.exec.scheduler != nil && e.exec.scheduler.now != nil {
+		e.exec.preparedAt = e.exec.scheduler.now()
+	}
+	e.exec.syncDeadlineSnapshotLocked()
+	e.exec.mu.Unlock()
 	return nil
 }
 func (*silentReviewExecution) PrepareReview(context.Context, tracker.NativeChangeReference) error {
@@ -1336,7 +1346,7 @@ func TestClaimStateSilentReviewerExpiresAfterLastActivity(t *testing.T) {
 		<-runDone
 	})
 
-	t.Run("blocked_cleanup_reports_finalizing_and_expires_when_silent", func(t *testing.T) {
+	t.Run("blocked_cleanup_reports_finalizing_and_stays_alive_while_worker_lives", func(t *testing.T) {
 		for _, tc := range []struct {
 			name            string
 			automatedReview string
@@ -1524,7 +1534,7 @@ func TestClaimStateSilentReviewerExpiresAfterLastActivity(t *testing.T) {
 						t.Fatalf("handoff HeartbeatAt = %v, want %v", handoffAt, t0.Add(2*time.Minute))
 					}
 
-					for minute := 1; minute < int(leaseTTL/time.Minute); minute++ {
+					for minute := 1; minute <= int(leaseTTL/time.Minute)+2; minute++ {
 						time.Sleep(time.Minute)
 						synctest.Wait()
 						state, err := e.ClaimState(t.Context())
@@ -1532,7 +1542,7 @@ func TestClaimStateSilentReviewerExpiresAfterLastActivity(t *testing.T) {
 							t.Fatalf("ClaimState() at +%dm error = %v", minute, err)
 						}
 						if state.Override != 1 || ctx.Err() != nil {
-							t.Fatalf("ClaimState() at +%dm reaped early: override=%d cause=%v", minute, state.Override, context.Cause(ctx))
+							t.Fatalf("ClaimState() at +%dm canceled live blocked %s: override=%d cause=%v", minute, tc.name, state.Override, context.Cause(ctx))
 						}
 						e.mu.Lock()
 						gotPhase := e.data.Runtime.Phase
@@ -1541,22 +1551,9 @@ func TestClaimStateSilentReviewerExpiresAfterLastActivity(t *testing.T) {
 						if gotPhase != "finalizing" {
 							t.Fatalf("phase at +%dm = %q, want %q", minute, gotPhase, "finalizing")
 						}
-						if !gotHeartbeat.Equal(handoffAt) {
-							t.Fatalf("timer tick at +%dm moved HeartbeatAt to %v, want preserved %v", minute, gotHeartbeat, handoffAt)
+						if !gotHeartbeat.After(handoffAt) {
+							t.Fatalf("timer tick at +%dm did not advance HeartbeatAt past %v: got %v", minute, handoffAt, gotHeartbeat)
 						}
-					}
-
-					time.Sleep(time.Minute)
-					synctest.Wait()
-					state, err := e.ClaimState(t.Context())
-					if err != nil {
-						t.Fatalf("ClaimState() at TTL expiry error = %v", err)
-					}
-					if state.Override != -1 {
-						t.Fatalf("blocked %s override at TTL expiry = %d, want -1", tc.name, state.Override)
-					}
-					if !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
-						t.Fatalf("blocked %s cancel cause = %v, want ErrWorkerProcessReap", tc.name, context.Cause(ctx))
 					}
 
 					unblockReap()
@@ -1760,7 +1757,7 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 		})
 	})
 
-	t.Run("silent_after_output", func(t *testing.T) {
+	t.Run("silent_local_gate_survives_multiple_lease_ttls", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			t0 := time.Now().UTC()
 			const leaseTTL = 10 * time.Minute
@@ -1870,7 +1867,7 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 			synctest.Wait()
 			lastActivity := t0.Add(2 * time.Minute)
 
-			for minute := 1; minute < int(leaseTTL/time.Minute); minute++ {
+			for minute := 1; minute <= 2*int(leaseTTL/time.Minute)+2; minute++ {
 				time.Sleep(time.Minute)
 				synctest.Wait()
 				state, err := e.ClaimState(t.Context())
@@ -1878,29 +1875,21 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 					t.Fatalf("ClaimState() at +%dm error = %v", minute, err)
 				}
 				if state.Override != 1 || ctx.Err() != nil {
-					t.Fatalf("ClaimState() at +%dm reaped early: override=%d cause=%v", minute, state.Override, context.Cause(ctx))
+					t.Fatalf("ClaimState() at +%dm canceled live silent local gate: override=%d cause=%v", minute, state.Override, context.Cause(ctx))
 				}
 				e.mu.Lock()
+				gotPhase := e.data.Runtime.Phase
 				gotHeartbeat := e.data.Runtime.HeartbeatAt
 				e.mu.Unlock()
-				if !gotHeartbeat.Equal(lastActivity) {
-					t.Fatalf("timer tick at +%dm moved HeartbeatAt to %v, want preserved %v", minute, gotHeartbeat, lastActivity)
+				if gotPhase != "finalizing" {
+					t.Fatalf("phase at +%dm = %q, want %q", minute, gotPhase, "finalizing")
+				}
+				if !gotHeartbeat.After(lastActivity) {
+					t.Fatalf("timer tick at +%dm did not advance HeartbeatAt past %v: got %v", minute, lastActivity, gotHeartbeat)
 				}
 			}
 
-			time.Sleep(time.Minute)
-			synctest.Wait()
-			state, err := e.ClaimState(t.Context())
-			if err != nil {
-				t.Fatalf("ClaimState() at TTL expiry error = %v", err)
-			}
-			if state.Override != -1 {
-				t.Fatalf("silent local gate override at TTL expiry = %d, want -1", state.Override)
-			}
-			if !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
-				t.Fatalf("silent local gate cancel cause = %v, want ErrWorkerProcessReap", context.Cause(ctx))
-			}
-
+			cancel(errors.New("test complete"))
 			<-runDone
 		})
 	})
@@ -2045,19 +2034,27 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 				t.Fatalf("HeartbeatAt after gate output = %v, want %v", gotHeartbeat, lastActivity)
 			}
 
-			time.Sleep(leaseTTL)
+			time.Sleep(leaseTTL + time.Minute)
 			synctest.Wait()
 			state, err := e.ClaimState(t.Context())
 			if err != nil {
-				t.Fatalf("ClaimState() at TTL expiry error = %v", err)
+				t.Fatalf("ClaimState() past TTL error = %v", err)
 			}
-			if state.Override != -1 {
-				t.Fatalf("silent local gate override at TTL expiry = %d, want -1", state.Override)
+			if state.Override != 1 || ctx.Err() != nil {
+				t.Fatalf("silent local gate canceled while worker alive: override=%d cause=%v", state.Override, context.Cause(ctx))
 			}
-			if !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
-				t.Fatalf("silent local gate cancel cause = %v, want ErrWorkerProcessReap", context.Cause(ctx))
+			e.mu.Lock()
+			gotPhase = e.data.Runtime.Phase
+			gotHeartbeat = e.data.Runtime.HeartbeatAt
+			e.mu.Unlock()
+			if gotPhase != "finalizing" {
+				t.Fatalf("phase after silent gate = %q, want %q", gotPhase, "finalizing")
+			}
+			if !gotHeartbeat.After(lastActivity) {
+				t.Fatalf("HeartbeatAt after silent gate = %v, want after %v", gotHeartbeat, lastActivity)
 			}
 
+			cancel(errors.New("test complete"))
 			<-runDone
 		})
 	})
@@ -2411,21 +2408,19 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 				t.Fatalf("delayed RecordStep expired early at %v after exit: override=%d cause=%v", time.Now().UTC().Sub(exitAt), state.Override, context.Cause(ctx))
 			}
 
-			time.Sleep(time.Second)
+			time.Sleep(time.Minute)
 			synctest.Wait()
 			e.mu.Lock()
 			state, err = e.ClaimState(t.Context())
 			e.mu.Unlock()
 			if err != nil {
-				t.Fatalf("ClaimState() at post-exit deadline error = %v", err)
+				t.Fatalf("ClaimState() past post-exit TTL error = %v", err)
 			}
-			if state.Override != -1 {
-				t.Fatalf("silent delayed RecordStep override at exitAt+leaseTTL = %d, want -1", state.Override)
-			}
-			if !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
-				t.Fatalf("silent delayed RecordStep cancel cause = %v, want ErrWorkerProcessReap", context.Cause(ctx))
+			if state.Override != 1 || ctx.Err() != nil {
+				t.Fatalf("live delayed RecordStep canceled past exitAt+leaseTTL: override=%d cause=%v", state.Override, context.Cause(ctx))
 			}
 
+			cancel(errors.New("test complete"))
 			<-runDone
 		})
 	})
@@ -2845,23 +2840,21 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 			synctest.Wait()
 
 			snap := e.deadlineSnapshot.Load()
-			if snap == nil || !snap.deadline.Equal(t0.Add(leaseTTL)) {
-				t.Fatalf("reused validation receipt deadline = %+v, want %v", snap, t0.Add(leaseTTL))
+			if snap == nil || !snap.finalizing || !snap.deadline.After(t0.Add(leaseTTL)) {
+				t.Fatalf("reused validation receipt deadline = %+v, want finalizing after %v", snap, t0.Add(leaseTTL))
 			}
 
-			time.Sleep(leaseTTL - 6*time.Minute)
+			time.Sleep(leaseTTL)
 			synctest.Wait()
 			state, err := e.ClaimState(t.Context())
 			if err != nil {
-				t.Fatalf("ClaimState() at original deadline error = %v", err)
+				t.Fatalf("ClaimState() past original deadline error = %v", err)
 			}
-			if state.Override != -1 {
-				t.Fatalf("reused validation receipt override at original deadline = %d, want -1", state.Override)
-			}
-			if !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
-				t.Fatalf("reused validation receipt cancel cause = %v, want ErrWorkerProcessReap", context.Cause(ctx))
+			if state.Override != 1 || ctx.Err() != nil {
+				t.Fatalf("live reused validation receipt canceled: override=%d cause=%v", state.Override, context.Cause(ctx))
 			}
 
+			cancel(errors.New("test complete"))
 			<-runDone
 		})
 	})
@@ -3025,37 +3018,23 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 					if state.Override != 1 || ctx.Err() != nil {
 						t.Fatalf("commit exit before %s expired against pre-commit deadline: override=%d cause=%v", tc.name, state.Override, context.Cause(ctx))
 					}
-					if gotPhase != "finalizing" || !gotHeartbeat.Equal(commitAt) {
-						t.Fatalf("runtime during %s = (phase=%q heartbeat=%v), want (finalizing, %v)", tc.name, gotPhase, gotHeartbeat, commitAt)
+					if gotPhase != "finalizing" || gotHeartbeat.Before(commitAt) {
+						t.Fatalf("runtime during %s = (phase=%q heartbeat=%v), want (finalizing, >=%v)", tc.name, gotPhase, gotHeartbeat, commitAt)
 					}
 
-					time.Sleep(leaseTTL - 3*time.Second)
+					time.Sleep(leaseTTL + time.Minute)
 					synctest.Wait()
 					e.mu.Lock()
 					state, err = e.ClaimState(t.Context())
 					e.mu.Unlock()
 					if err != nil {
-						t.Fatalf("ClaimState() before post-commit deadline error = %v", err)
+						t.Fatalf("ClaimState() past post-commit TTL error = %v", err)
 					}
 					if state.Override != 1 || ctx.Err() != nil {
-						t.Fatalf("%s expired early at %v after commit: override=%d cause=%v", tc.name, time.Now().UTC().Sub(commitAt), state.Override, context.Cause(ctx))
+						t.Fatalf("live %s canceled past commitAt+leaseTTL: override=%d cause=%v", tc.name, state.Override, context.Cause(ctx))
 					}
 
-					time.Sleep(time.Second)
-					synctest.Wait()
-					e.mu.Lock()
-					state, err = e.ClaimState(t.Context())
-					e.mu.Unlock()
-					if err != nil {
-						t.Fatalf("ClaimState() at post-commit deadline error = %v", err)
-					}
-					if state.Override != -1 {
-						t.Fatalf("silent %s override at commitAt+leaseTTL = %d, want -1", tc.name, state.Override)
-					}
-					if !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
-						t.Fatalf("silent %s cancel cause = %v, want ErrWorkerProcessReap", tc.name, context.Cause(ctx))
-					}
-
+					cancel(errors.New("test complete"))
 					<-runDone
 				})
 			})
@@ -3211,37 +3190,23 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 			if state.Override != 1 || ctx.Err() != nil {
 				t.Fatalf("failed gate exit before silent base reproduction expired against pre-exit deadline: override=%d cause=%v", state.Override, context.Cause(ctx))
 			}
-			if gotPhase != "finalizing" || !gotHeartbeat.Equal(exitAt) {
-				t.Fatalf("runtime during silent base reproduction = (phase=%q heartbeat=%v), want (finalizing, %v)", gotPhase, gotHeartbeat, exitAt)
+			if gotPhase != "finalizing" || gotHeartbeat.Before(exitAt) {
+				t.Fatalf("runtime during silent base reproduction = (phase=%q heartbeat=%v), want (finalizing, >=%v)", gotPhase, gotHeartbeat, exitAt)
 			}
 
-			time.Sleep(leaseTTL - 3*time.Second)
+			time.Sleep(leaseTTL + time.Minute)
 			synctest.Wait()
 			e.mu.Lock()
 			state, err = e.ClaimState(t.Context())
 			e.mu.Unlock()
 			if err != nil {
-				t.Fatalf("ClaimState() before post-exit deadline error = %v", err)
+				t.Fatalf("ClaimState() past post-exit TTL error = %v", err)
 			}
 			if state.Override != 1 || ctx.Err() != nil {
-				t.Fatalf("silent base reproduction expired early at %v after gate exit: override=%d cause=%v", time.Now().UTC().Sub(exitAt), state.Override, context.Cause(ctx))
+				t.Fatalf("live silent base reproduction canceled past exitAt+leaseTTL: override=%d cause=%v", state.Override, context.Cause(ctx))
 			}
 
-			time.Sleep(time.Second)
-			synctest.Wait()
-			e.mu.Lock()
-			state, err = e.ClaimState(t.Context())
-			e.mu.Unlock()
-			if err != nil {
-				t.Fatalf("ClaimState() at post-exit deadline error = %v", err)
-			}
-			if state.Override != -1 {
-				t.Fatalf("silent base reproduction override at exitAt+leaseTTL = %d, want -1", state.Override)
-			}
-			if !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
-				t.Fatalf("silent base reproduction cancel cause = %v, want ErrWorkerProcessReap", context.Cause(ctx))
-			}
-
+			cancel(errors.New("test complete"))
 			<-runDone
 		})
 	})
@@ -3558,6 +3523,167 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 				})
 			})
 		}
+	})
+
+	t.Run("worker_exit_and_terminal_completion_expire_despite_periodic_heartbeat", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			workerExited    bool
+			deadPID         bool
+			phase           string
+			preparedOutcome string
+			outcome         string
+			pendingFinish   bool
+			advance         time.Duration
+		}{
+			{name: "worker_exited", workerExited: true, phase: "finalizing", advance: 30 * time.Second},
+			{name: "dead_worker_pid", deadPID: true, phase: "finalizing", advance: 30 * time.Second},
+			{name: "dead_worker_pid_with_prepared_outcome", deadPID: true, phase: "finalizing", preparedOutcome: "succeeded", advance: 30 * time.Second},
+			{name: "completed_outcome", phase: "completed", preparedOutcome: "succeeded", outcome: "succeeded", advance: 10 * time.Minute},
+			{name: "pending_finish_delivery", phase: "finalizing", pendingFinish: true, advance: 10 * time.Minute},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t0 := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+				now := t0
+				const leaseTTL = 10 * time.Minute
+
+				ctx, cancel := context.WithCancelCause(t.Context())
+				defer cancel(nil)
+
+				supported := true
+				worker := tracker.NativeAttemptWorker{
+					PID:       4242,
+					PGID:      4242,
+					StartedAt: t0,
+					StartKey:  "start-4242",
+				}
+				e := &nativeExecution{
+					scheduler: &executionAuthority{
+						leaseTTL: leaseTTL,
+						now:      func() time.Time { return now },
+					},
+					worker:           &worker,
+					cancel:           cancel,
+					supervisorCause:  func() error { return context.Cause(ctx) },
+					runtimeSupported: &supported,
+					preparedOutcome:  tc.preparedOutcome,
+					preparedAt:       t0,
+					data: tracker.NativeRunData{
+						Outcome: tc.outcome,
+						Runtime: &tracker.NativeRuntimeObservation{
+							Phase:       tc.phase,
+							HeartbeatAt: t0,
+						},
+					},
+				}
+				if tc.pendingFinish {
+					e.pending = &tracker.NativeRunEvent{Type: "run.finished"}
+				}
+				e.syncDeadlineSnapshotLocked()
+
+				origObserve := observeAttemptWorkers
+				t.Cleanup(func() { observeAttemptWorkers = origObserve })
+				observeAttemptWorkers = func([]procgroup.Identity) ([]procgroup.Observation, error) {
+					return []procgroup.Observation{{GroupObserved: true, Alive: !tc.deadPID, ProcessCount: 1}}, nil
+				}
+
+				if tc.workerExited {
+					e.AttemptWorkerExited(worker)
+				}
+				if tc.deadPID {
+					if _, err := e.ClaimState(t.Context()); err != nil {
+						t.Fatalf("initial ClaimState() error = %v", err)
+					}
+				}
+
+				for step := 1; step <= 3; step++ {
+					now = t0.Add(time.Duration(step) * (tc.advance / 3))
+					_ = e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{HeartbeatAt: now})
+				}
+
+				if !tc.deadPID && !e.data.Runtime.HeartbeatAt.Equal(t0) {
+					t.Fatalf("%s heartbeat advanced to %v, want preserved %v", tc.name, e.data.Runtime.HeartbeatAt, t0)
+				}
+				state, err := e.ClaimState(t.Context())
+				if err != nil {
+					t.Fatalf("ClaimState() at expiry error = %v", err)
+				}
+				if state.Override != -1 {
+					t.Fatalf("%s override at expiry = %d, want -1", tc.name, state.Override)
+				}
+				if !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
+					t.Fatalf("%s cancel cause = %v, want ErrWorkerProcessReap", tc.name, context.Cause(ctx))
+				}
+			})
+		}
+
+		t.Run("nonterminal_pending_event_does_not_suppress_heartbeat", func(t *testing.T) {
+			t0 := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+			now := t0.Add(time.Minute)
+			var requests []tracker.NativeRunEvent
+			transport := executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+				raw, err := io.ReadAll(request.Body)
+				if err != nil {
+					return nil, err
+				}
+				var event tracker.NativeRunEvent
+				if err := json.Unmarshal(raw, &event); err != nil {
+					return nil, err
+				}
+				requests = append(requests, event)
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"accepted":true}`)), Request: request}, nil
+			})
+			client, err := newTestClient(t, Config{URL: "http://hub.example.test", TokenSource: func() string { return "worker" }, HTTPClient: &http.Client{Transport: transport}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			native, err := client.Native("org_example", "prj_example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			lease := tracker.NativeLease{RunDetailBatching: true, WorkItemID: "wi_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ID: "lease", FencingToken: 1}
+			claim := nativeClaim{source: fixtureConnector(native), lease: lease, deadline: now.Add(10 * time.Minute)}
+			scheduler, err := newTestScheduler(client, SchedulerConfig{Now: func() time.Time { return now }, HeartbeatInterval: time.Second, LeaseTTL: 10 * time.Minute, Machine: Machine{ID: "machine", Hostname: "host", Version: "test", Capacity: 1}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixtureInstallClaim(t, scheduler, claim, policy.Descriptor{}, "project")
+			supported := true
+			data := tracker.NativeRunData{
+				AttemptID:    "attempt_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				RunID:        "run_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				LeaseID:      lease.ID,
+				FencingToken: lease.FencingToken,
+				Sequence:     2,
+				Identity:     &tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "test"},
+				Runtime:      &tracker.NativeRuntimeObservation{Phase: "finalizing", HeartbeatAt: t0},
+			}
+			e := &nativeExecution{
+				scheduler:          authority(scheduler),
+				claim:              claim,
+				runtimeSupported:   &supported,
+				runtimePublishedAt: t0,
+				data:               data,
+				pending: &tracker.NativeRunEvent{
+					Mutation:      tracker.Mutation{IdempotencyKey: "pending-nonterminal-obs"},
+					Type:          "run.observed",
+					SchemaVersion: 1,
+					Data:          data,
+				},
+			}
+			if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{HeartbeatAt: now}); err != nil {
+				t.Fatalf("ObserveRuntime() error = %v", err)
+			}
+			if e.pending != nil {
+				t.Fatalf("pending nonterminal event was not flushed: %+v", e.pending)
+			}
+			if len(requests) == 0 {
+				t.Fatal("expected pending nonterminal event to be delivered")
+			}
+			if !e.data.Runtime.HeartbeatAt.Equal(now) {
+				t.Fatalf("HeartbeatAt = %v, want %v", e.data.Runtime.HeartbeatAt, now)
+			}
+		})
 	})
 }
 

@@ -61,6 +61,9 @@ func (e *nativeExecution) ObserveRuntime(ctx context.Context, observation tracke
 			return err
 		}
 	}
+	e.workerLaunchMu.Lock()
+	workerExited := e.workerExited
+	e.workerLaunchMu.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.runtimeSupported == nil {
@@ -74,6 +77,11 @@ func (e *nativeExecution) ObserveRuntime(ctx context.Context, observation tracke
 		e.runtimeSupported = &supported
 	}
 	if !*e.runtimeSupported {
+		return nil
+	}
+	pendingTerminal := e.pending != nil && (e.pending.Type == "run.finished" || e.pending.Data.Outcome != "")
+	terminalCompletion := pendingTerminal || e.data.Outcome != "" || (e.data.Runtime != nil && e.data.Runtime.Phase == "completed")
+	if (workerExited || terminalCompletion) && isHeartbeatOnlyRuntimeObservation(observation) {
 		return nil
 	}
 	if err := e.flush(ctx); err != nil {
@@ -283,6 +291,19 @@ func (e *nativeExecution) RecordPipelineTiming(timing gate.PipelineTiming) {
 	}
 	e.data.Runtime = &observation
 	e.runtimeDirty = true
+}
+
+func isHeartbeatOnlyRuntimeObservation(observation tracker.NativeRuntimeObservation) bool {
+	return observation.Phase == "" &&
+		observation.Activity == nil &&
+		observation.Validation == nil &&
+		observation.WorkerLaunch == nil &&
+		observation.Identity.IsZero() &&
+		observation.Landing == nil &&
+		observation.Completion == nil &&
+		observation.Recovery == nil &&
+		len(observation.Phases) == 0 &&
+		len(observation.Pipeline) == 0
 }
 
 func nativeCompletionObservationDuplicate(observation tracker.NativeRuntimeObservation, current *tracker.NativeRuntimeObservation) bool {

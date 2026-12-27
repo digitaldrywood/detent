@@ -1325,6 +1325,7 @@ func (r *Runner) runAgentTurn(
 		handoffCancel()
 	}
 	finishConversationTurn(conversation, ctx, turnResult, turnErr)
+	stopReapHeartbeat := r.startRuntimeHeartbeat(ctx, runRequest)
 	workerReapErr := r.reapSessionWorkerProcessWithWorkspace(
 		ctx,
 		detentSessionID,
@@ -1335,6 +1336,7 @@ func (r *Runner) runAgentTurn(
 		},
 	)
 	scratchCleanupErr := cleanupWorkerScratchAfterProcessReap(cleanupScratch, workerReapErr)
+	stopReapHeartbeat()
 	if cause := context.Cause(ctx); cooperativeStopError(cause) || durationLimitError(cause) {
 		cause = sanitizeGuardCancellation(turnErr, cause)
 		turnErr = errors.Join(firstCancellationCause(turnErr, cause, "runner.session"), turnErr, cause)
@@ -5993,6 +5995,11 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		finalizingObserved = true
 		turnErr = errors.Join(turnErr, r.reportCompletedTurnUsage(usageCtx, req.usageExecution, usageReport, runResult, sessionModel, backendConfig.Kind, r.usagePricerForContext(ctx), true))
 		usageCancel()
+		stopReapHeartbeat := r.startRuntimeHeartbeat(sessionCtx, RunRequest{
+			Execution:     req.usageExecution,
+			WorkAttemptID: req.workAttemptID,
+			Generation:    req.generation,
+		})
 		workerReapErr = r.reapSessionWorkerProcessWithWorkspace(
 			sessionCtx,
 			sessionID,
@@ -6003,6 +6010,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 			},
 		)
 		scratchCleanupErr = errors.Join(scratchCleanupErr, cleanupWorkerScratchAfterProcessReap(cleanupScratch, workerReapErr))
+		stopReapHeartbeat()
 		if turnErr != nil || turnIdentityErr != nil {
 			break
 		}
