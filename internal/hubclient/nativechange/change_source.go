@@ -17,6 +17,7 @@ import (
 func (e *nativeExecution) SetChangeSource(source func(context.Context, string, string) (tracker.ChangeSourceCapture, error)) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.changeSourceGen++
 	e.changeSource = source
 	if source != nil {
 		e.sourceRequired = true
@@ -24,11 +25,39 @@ func (e *nativeExecution) SetChangeSource(source func(context.Context, string, s
 }
 
 func (e *nativeExecution) retainChangeSource(ctx context.Context, diff tracker.AttemptDiffRequest) error {
-	result, err := changesource.Retain(ctx, e.sourceRequired, e.retainedSource, diff, e.changeSource)
-	if err == nil {
+	required := e.sourceRequired
+	current := e.retainedSource
+	captureSource := e.changeSource
+	changeGen := e.changeSourceGen
+	diffGen := e.diffSourceGen
+	if !required || diff.HeadSHA == diff.BaseSHA {
+		return nil
+	}
+	if current != nil && current.Source.BaseSHA == diff.BaseSHA && current.Source.HeadSHA == diff.HeadSHA {
+		return current.Source.Validate(diff.BaseSHA, diff.HeadSHA, current.Bundle)
+	}
+	if captureSource == nil {
+		return errors.New("the finalized Change source capture is unavailable")
+	}
+	result, err := func() (changesource.Retention, error) {
+		e.sourceCaptureActive++
+		e.mu.Unlock()
+		defer func() {
+			e.mu.Lock()
+			e.sourceCaptureActive--
+		}()
+		return changesource.Retain(ctx, required, nil, diff, captureSource)
+	}()
+	if err != nil {
+		return err
+	}
+	if e.changeSourceGen != changeGen || e.diffSourceGen != diffGen {
+		return errors.New("the finalized Change source changed during capture")
+	}
+	if result.Capture != nil {
 		e.retainedSource = result.Capture
 	}
-	return err
+	return nil
 }
 
 func (e *nativeExecution) RecoverChangeSource(ctx context.Context) (workspace.ChangeSource, error) {

@@ -84,8 +84,10 @@ func (e *nativeExecution) ObserveRuntime(ctx context.Context, observation tracke
 	if (workerExited || terminalCompletion) && isHeartbeatOnlyRuntimeObservation(observation) {
 		return nil
 	}
-	if err := e.flush(ctx); err != nil {
-		return err
+	if e.sourceCaptureActive == 0 {
+		if err := e.flush(ctx); err != nil {
+			return err
+		}
 	}
 	if e.data.Outcome != "" && nativeCompletionObservationDuplicate(observation, e.data.Runtime) {
 		return nil
@@ -130,7 +132,7 @@ func (e *nativeExecution) ObserveRuntime(ctx context.Context, observation tracke
 	e.data.Runtime = &observation
 	e.syncDeadlineSnapshotLocked()
 	e.runtimeDirty = true
-	if e.data.Identity == nil || e.workerBootstrapping || !publish {
+	if e.data.Identity == nil || e.workerBootstrapping || e.sourceCaptureActive > 0 || !publish {
 		return nil
 	}
 	if coalesced, err := e.coalesceBufferedObservation(); err != nil {

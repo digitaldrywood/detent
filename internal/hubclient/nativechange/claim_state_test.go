@@ -1045,10 +1045,11 @@ func (w *silentReviewWorkspace) RunBaseCommand(ctx context.Context, _ workspace.
 }
 
 type silentReviewExecution struct {
-	exec          *nativeExecution
-	headSHA       string
-	validator     bool
-	securityAudit bool
+	exec            *nativeExecution
+	headSHA         string
+	validator       bool
+	securityAudit   bool
+	onPrepareFinish func(context.Context, string) error
 }
 
 func (e *silentReviewExecution) ObserveRuntime(ctx context.Context, observation tracker.NativeRuntimeObservation) error {
@@ -1072,7 +1073,12 @@ func (*silentReviewExecution) Recovery() tracker.NativeRecovery {
 		},
 	}
 }
-func (e *silentReviewExecution) PrepareFinish(_ context.Context, outcome, _ string, _ *tracker.NativeTerminalFailure) error {
+func (e *silentReviewExecution) PrepareFinish(ctx context.Context, outcome, _ string, _ *tracker.NativeTerminalFailure) error {
+	if e.onPrepareFinish != nil {
+		if err := e.onPrepareFinish(ctx, outcome); err != nil {
+			return err
+		}
+	}
 	e.exec.mu.Lock()
 	e.exec.preparedOutcome = outcome
 	if e.exec.scheduler != nil && e.exec.scheduler.now != nil {
@@ -1891,6 +1897,175 @@ func TestClaimStateFinalizationLocalGateOutputAndSilence(t *testing.T) {
 
 			cancel(errors.New("test complete"))
 			<-runDone
+		})
+	})
+
+	t.Run("silent_prepare_finish_source_capture_renews_past_lease_ttl", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			t0 := time.Now().UTC()
+			const leaseTTL = 10 * time.Minute
+			baseSHA := strings.Repeat("a", 40)
+			headSHA := strings.Repeat("b", 40)
+			bundle := []byte("# v2 git bundle\n" + headSHA + " HEAD\n\nPACK\x00\x00\x00\x02\x00\x00\x00\x00")
+			diffDigest := tracker.ChangeSourceDigest([]byte("diff --git a/a.go b/a.go\n"))
+			validCapture := tracker.ChangeSourceCapture{
+				Source: tracker.ChangeSource{
+					Format:       "git-bundle",
+					BaseSHA:      baseSHA,
+					HeadSHA:      headSHA,
+					Bytes:        int64(len(bundle)),
+					BundleSHA256: tracker.ChangeSourceDigest(bundle),
+					DiffSHA256:   diffDigest,
+				},
+				Bundle: bundle,
+			}
+			validDiff := tracker.AttemptDiffRequest{
+				CommitBound: true,
+				BaseSHA:     baseSHA,
+				HeadSHA:     headSHA,
+				Files:       []tracker.AttemptDiffFile{{Path: "a.go", Status: "modified"}},
+			}
+
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+
+			supported := true
+			worker := tracker.NativeAttemptWorker{
+				PID:       4242,
+				PGID:      4242,
+				StartedAt: t0,
+				StartKey:  "start-4242",
+			}
+			e := &nativeExecution{
+				scheduler: &executionAuthority{
+					leaseTTL: leaseTTL,
+					now:      func() time.Time { return time.Now().UTC() },
+				},
+				claim:              nativeClaim{lease: tracker.NativeLease{ID: "lease_1", WorkItemID: "wi_example", ExpiresAt: t0.Add(leaseTTL)}},
+				worker:             &worker,
+				cancel:             cancel,
+				supervisorCause:    func() error { return context.Cause(ctx) },
+				runtimeSupported:   &supported,
+				runtimePublishedAt: t0,
+				sourceRequired:     true,
+				worktreeState:      "clean",
+				worktreeHead:       headSHA,
+				data: tracker.NativeRunData{
+					AttemptID: "attempt_1",
+					Sequence:  20,
+					Runtime: &tracker.NativeRuntimeObservation{
+						Phase:       "implementation",
+						HeartbeatAt: t0,
+						Phases:      []tracker.NativePhase{{Name: "implementation", StartedAt: t0}},
+					},
+				},
+			}
+			captureStarted := make(chan struct{})
+			releaseCapture := make(chan struct{})
+			var releaseOnce sync.Once
+			unblockCapture := func() { releaseOnce.Do(func() { close(releaseCapture) }) }
+			t.Cleanup(unblockCapture)
+			e.diffSource = func(context.Context) (tracker.AttemptDiffRequest, bool) {
+				return validDiff, true
+			}
+			e.changeSource = func(captureCtx context.Context, _, _ string) (tracker.ChangeSourceCapture, error) {
+				close(captureStarted)
+				select {
+				case <-captureCtx.Done():
+					return tracker.ChangeSourceCapture{}, captureCtx.Err()
+				case <-releaseCapture:
+					return validCapture, nil
+				}
+			}
+
+			ws := &silentReviewWorkspace{
+				info:    workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+				headSHA: headSHA,
+			}
+			r, err := runner.NewRunner(runner.Dependencies{
+				ProcessSource: func(context.Context, string) ([]int, error) { return nil, nil },
+				Workflow: config.Workflow{
+					Config: config.Config{
+						Agent: config.Agent{
+							MaxSessionDurationMS: int((30 * time.Minute).Milliseconds()),
+						},
+						Gate: gate.Config{
+							AutomatedReview: gate.AutomatedReviewOff,
+							Validator:       gate.ValidatorConfig{Enabled: false},
+						},
+					},
+					Prompt: "Implement the change",
+				},
+				Workspace:    ws,
+				AgentBackend: &silentReviewAgent{started: make(chan struct{}), activitySent: make(chan struct{})},
+			})
+			if err != nil {
+				t.Fatalf("NewRunner() error = %v", err)
+			}
+
+			exec := &silentReviewExecution{
+				exec:    e,
+				headSHA: headSHA,
+				onPrepareFinish: func(prepareCtx context.Context, _ string) error {
+					e.mu.Lock()
+					defer e.mu.Unlock()
+					return e.captureDiff(prepareCtx)
+				},
+			}
+			runDone := make(chan error, 1)
+			go func() {
+				_, runErr := r.Run(ctx, runner.RunRequest{
+					Execution: exec,
+					Mode:      runner.RunModeImplement,
+					Issue: connector.Issue{
+						ID:          "wi_example",
+						Identifier:  "prj_example#1",
+						State:       "In Progress",
+						Description: "## Acceptance criteria\n- Verify silent PrepareFinish source capture keeps lease alive",
+					},
+				})
+				runDone <- runErr
+			}()
+			t.Cleanup(func() {
+				cancel(errors.New("test cleanup"))
+			})
+
+			select {
+			case <-captureStarted:
+			case err := <-runDone:
+				t.Fatalf("r.Run exited before PrepareFinish source capture started: %v", err)
+			}
+			synctest.Wait()
+
+			for minute := 1; minute <= int(leaseTTL/time.Minute)+1; minute++ {
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				state, err := e.ClaimState(t.Context())
+				if err != nil {
+					t.Fatalf("ClaimState() at +%dm error = %v", minute, err)
+				}
+				if state.Override != 1 || ctx.Err() != nil {
+					t.Fatalf("ClaimState() at +%dm canceled live PrepareFinish capture: override=%d cause=%v", minute, state.Override, context.Cause(ctx))
+				}
+				e.mu.Lock()
+				gotHeartbeat := e.data.Runtime.HeartbeatAt
+				e.mu.Unlock()
+				if !gotHeartbeat.After(t0) {
+					t.Fatalf("PrepareFinish heartbeat at +%dm did not advance past %v: got %v", minute, t0, gotHeartbeat)
+				}
+			}
+
+			unblockCapture()
+			synctest.Wait()
+			if err := <-runDone; err != nil {
+				t.Fatalf("r.Run() error after live PrepareFinish capture = %v", err)
+			}
+			e.mu.Lock()
+			retained := e.retainedSource
+			e.mu.Unlock()
+			if retained == nil || retained.Source.HeadSHA != headSHA {
+				t.Fatalf("retainedSource = %+v, want head %s", retained, headSHA)
+			}
 		})
 	})
 
@@ -4493,6 +4668,280 @@ func TestNativeExecutionStaleEvictedAndUnretiredRelease(t *testing.T) {
 					t.Fatal("FinishPrepared() cleared unretiredProvider before retirement was verified")
 				}
 			})
+		}
+	})
+}
+
+func TestFinalizationSourceCaptureUnlocksRuntimeHeartbeats(t *testing.T) {
+	t.Parallel()
+	baseSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("b", 40)
+	bundle := []byte("# v2 git bundle\n" + headSHA + " HEAD\n\nPACK\x00\x00\x00\x02\x00\x00\x00\x00")
+	diffDigest := tracker.ChangeSourceDigest([]byte("diff --git a/a.go b/a.go\n"))
+	validCapture := tracker.ChangeSourceCapture{
+		Source: tracker.ChangeSource{
+			Format:       "git-bundle",
+			BaseSHA:      baseSHA,
+			HeadSHA:      headSHA,
+			Bytes:        int64(len(bundle)),
+			BundleSHA256: tracker.ChangeSourceDigest(bundle),
+			DiffSHA256:   diffDigest,
+		},
+		Bundle: bundle,
+	}
+	validDiff := tracker.AttemptDiffRequest{
+		CommitBound: true,
+		BaseSHA:     baseSHA,
+		HeadSHA:     headSHA,
+		Files:       []tracker.AttemptDiffFile{{Path: "a.go", Status: "modified"}},
+	}
+
+	for _, tc := range []struct {
+		name            string
+		blockDiffSource bool
+	}{
+		{name: "slow_change_source_allows_heartbeat_and_keeps_lease"},
+		{name: "slow_diff_source_allows_heartbeat_and_keeps_lease", blockDiffSource: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			baseNow := time.Date(2026, 12, 27, 20, 14, 54, 0, time.UTC)
+			now := baseNow
+			var clockMu sync.Mutex
+			getNow := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return now
+			}
+			setNow := func(at time.Time) {
+				clockMu.Lock()
+				now = at
+				clockMu.Unlock()
+			}
+
+			supported := true
+			e := &nativeExecution{
+				scheduler:        &executionAuthority{leaseTTL: 10 * time.Minute, now: getNow},
+				claim:            nativeClaim{lease: tracker.NativeLease{ID: "lease_1", WorkItemID: "wi_1", ExpiresAt: baseNow.Add(10 * time.Minute)}},
+				runtimeSupported: &supported,
+				sourceRequired:   true,
+				worktreeState:    "clean",
+				worktreeHead:     headSHA,
+				data: tracker.NativeRunData{
+					AttemptID: "attempt_1",
+					Sequence:  20,
+					Identity:  &tracker.NativeExecutionIdentity{Role: "code", Backend: "antigravity", Model: "gemini-4-neon-medium"},
+					Runtime:   &tracker.NativeRuntimeObservation{Phase: "finalizing", HeartbeatAt: baseNow},
+				},
+			}
+			var canceled atomic.Bool
+			e.supervisorCause = func() error { return nil }
+			e.cancel = func(error) { canceled.Store(true) }
+			e.syncDeadlineSnapshotLocked()
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			t.Cleanup(func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			})
+
+			if tc.blockDiffSource {
+				e.diffSource = func(context.Context) (tracker.AttemptDiffRequest, bool) {
+					close(entered)
+					<-release
+					return validDiff, true
+				}
+				e.changeSource = func(context.Context, string, string) (tracker.ChangeSourceCapture, error) {
+					return validCapture, nil
+				}
+			} else {
+				e.diffSource = func(context.Context) (tracker.AttemptDiffRequest, bool) {
+					return validDiff, true
+				}
+				e.changeSource = func(context.Context, string, string) (tracker.ChangeSourceCapture, error) {
+					close(entered)
+					<-release
+					return validCapture, nil
+				}
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				e.mu.Lock()
+				defer e.mu.Unlock()
+				done <- e.captureDiff(t.Context())
+			}()
+
+			<-entered
+
+			// Advance past leaseTTL (10m) in steps while source capture is blocked,
+			// emitting live heartbeats from startRuntimeHeartbeat.
+			for _, offset := range []time.Duration{5 * time.Minute, 10*time.Minute + 30*time.Second, 15 * time.Minute} {
+				tickAt := baseNow.Add(offset)
+				setNow(tickAt)
+				if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{HeartbeatAt: tickAt}); err != nil {
+					t.Fatalf("ObserveRuntime(+%v) error = %v", offset, err)
+				}
+				state, err := e.ClaimState(t.Context())
+				if err != nil {
+					t.Fatalf("ClaimState(+%v) error = %v", offset, err)
+				}
+				if state.Override != 1 {
+					t.Fatalf("ClaimState(+%v) Override = %d, want 1", offset, state.Override)
+				}
+				if canceled.Load() {
+					t.Fatalf("execution canceled during live source capture at +%v", offset)
+				}
+			}
+
+			e.mu.Lock()
+			seqDuringCapture := e.data.Sequence
+			dirtyDuringCapture := e.runtimeDirty
+			e.mu.Unlock()
+			if seqDuringCapture != 20 {
+				t.Fatalf("Sequence advanced during source capture: got %d, want 20", seqDuringCapture)
+			}
+			if !dirtyDuringCapture {
+				t.Fatal("expected runtimeDirty = true during source capture")
+			}
+
+			close(release)
+			if err := <-done; err != nil {
+				t.Fatalf("captureDiff() error = %v", err)
+			}
+			if e.retainedSource == nil || e.retainedSource.Source.HeadSHA != headSHA {
+				t.Fatalf("retainedSource = %+v, want head %s", e.retainedSource, headSHA)
+			}
+		})
+	}
+
+	t.Run("concurrent_set_diff_source_rejects_stale_diff", func(t *testing.T) {
+		t.Parallel()
+		e := &nativeExecution{
+			worktreeState: "clean",
+			worktreeHead:  headSHA,
+			lastDiff:      &tracker.AttemptDiffRequest{CommitBound: true, BaseSHA: baseSHA, HeadSHA: headSHA},
+		}
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		t.Cleanup(func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		})
+		e.diffSource = func(context.Context) (tracker.AttemptDiffRequest, bool) {
+			close(entered)
+			<-release
+			return validDiff, true
+		}
+		done := make(chan error, 1)
+		go func() {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			done <- e.captureDiff(t.Context())
+		}()
+		<-entered
+		e.SetDiffSource(nil)
+		close(release)
+		if err := <-done; err == nil {
+			t.Fatal("captureDiff() = nil after concurrent SetDiffSource, want error")
+		}
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if e.lastDiff != nil && e.lastDiff.CommitBound {
+			t.Fatal("stale diffSource restored CommitBound=true after SetDiffSource invalidation")
+		}
+	})
+
+	t.Run("concurrent_set_change_source_rejects_stale_capture", func(t *testing.T) {
+		t.Parallel()
+		e := &nativeExecution{
+			sourceRequired: true,
+			worktreeState:  "clean",
+			worktreeHead:   headSHA,
+		}
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		t.Cleanup(func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		})
+		e.diffSource = func(context.Context) (tracker.AttemptDiffRequest, bool) {
+			return validDiff, true
+		}
+		e.changeSource = func(context.Context, string, string) (tracker.ChangeSourceCapture, error) {
+			close(entered)
+			<-release
+			return validCapture, nil
+		}
+		done := make(chan error, 1)
+		go func() {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			done <- e.captureDiff(t.Context())
+		}()
+		<-entered
+		e.SetChangeSource(nil)
+		close(release)
+		if err := <-done; err == nil {
+			t.Fatal("captureDiff() = nil after concurrent SetChangeSource, want error")
+		}
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if e.retainedSource != nil {
+			t.Fatalf("stale changeSource installed retainedSource = %+v after SetChangeSource", e.retainedSource)
+		}
+	})
+
+	t.Run("concurrent_set_diff_source_during_change_source_rejects_stale_capture", func(t *testing.T) {
+		t.Parallel()
+		e := &nativeExecution{
+			sourceRequired: true,
+			worktreeState:  "clean",
+			worktreeHead:   headSHA,
+		}
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		t.Cleanup(func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		})
+		e.diffSource = func(context.Context) (tracker.AttemptDiffRequest, bool) {
+			return validDiff, true
+		}
+		e.changeSource = func(context.Context, string, string) (tracker.ChangeSourceCapture, error) {
+			close(entered)
+			<-release
+			return validCapture, nil
+		}
+		done := make(chan error, 1)
+		go func() {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			done <- e.captureDiff(t.Context())
+		}()
+		<-entered
+		e.SetDiffSource(nil)
+		close(release)
+		if err := <-done; err == nil {
+			t.Fatal("captureDiff() = nil after concurrent SetDiffSource during changeSource, want error")
+		}
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if e.retainedSource != nil {
+			t.Fatalf("stale changeSource installed retainedSource = %+v after SetDiffSource invalidation", e.retainedSource)
 		}
 	})
 }

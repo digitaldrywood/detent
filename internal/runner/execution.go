@@ -570,8 +570,11 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (retResult Ru
 				if err := r.observeFinalizingPhase(ctx, req); err != nil {
 					return "", failedStep("publication", err)
 				}
-				if err := prepared.PrepareFinish(ctx, "succeeded", result.FinalMessage, nil); err != nil {
-					return "", failedStep("publication", err)
+				stopHeartbeat := r.startRuntimeHeartbeat(ctx, req)
+				prepareErr := prepared.PrepareFinish(ctx, "succeeded", result.FinalMessage, nil)
+				stopHeartbeat()
+				if prepareErr != nil {
+					return "", failedStep("publication", prepareErr)
 				}
 				reviewRequest := req
 				reviewRequest.retainedReview = retained
@@ -805,7 +808,9 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (retResult Ru
 			failure.Stage = "workspace_preparation"
 			*failure = failure.Public()
 		}
+		stopHeartbeat := r.startRuntimeHeartbeat(prepareCtx, req)
 		err := prepared.PrepareFinish(prepareCtx, outcome, result.FinalMessage, failure)
+		stopHeartbeat()
 		prepareCancel()
 		if err != nil {
 			runErr = errors.Join(runErr, failedStep("publication", err))
