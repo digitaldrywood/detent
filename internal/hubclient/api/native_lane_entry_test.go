@@ -270,13 +270,13 @@ func TestNativeLaneWriteWithoutLeaseIsUnauthorized(t *testing.T) {
 func TestPlanContinuationBindsDraftOwnerAndCurrentDirection(t *testing.T) {
 	t.Parallel()
 	at := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
-	for _, name := range []string{"omitted draft owner", "answer after 50 pages", "changed plan body", "changed draft body", "changed human direction", "changed draft direction", "unbound answer", "human approval", "legacy human approval", "human requested revision", "changed direction after implementation", "unchanged approval", "unchanged approval after implementation"} {
+	for _, name := range []string{"omitted draft owner", "answer after 50 pages", "changed plan body", "changed draft body", "changed human direction", "changed draft direction", "unbound answer", "human approval", "legacy human approval", "human requested revision", "changed direction after implementation", "unchanged approval", "unchanged approval after implementation", "automated escalated draft", "automated escalated human approval", "automated escalated unbound answer"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			recovery := tracker.NativeRecovery{Issue: tracker.NativeIssue{NativeReference: tracker.NativeReference{WorkItemID: "wi_plan"}, Title: "Add coverage", Body: "Cover empty input"}}
 			receipt := tracker.NativePhaseReceipt{Mutation: tracker.Mutation{LeaseID: "lease_plan", FencingToken: 3}, AttemptID: "attempt_plan", Phase: "plan", PolicyID: "policy_plan", HeadSHA: "head", TreeSHA: "tree"}
 			step := tracker.NativeStepReceipt{Step: "plan", Source: tracker.NativeCheckpoint{HeadSHA: "head", WorkspaceDigest: "tree"}, PolicyID: receipt.PolicyID, ReviewState: tracker.PlanIssueDigest(recovery), CompletionBody: "Test empty input.", PlanApproval: "automated:APPROVED"}
-			if name == "answer after 50 pages" || name == "omitted draft owner" || name == "changed draft body" || name == "changed draft direction" || name == "unbound answer" {
+			if name == "answer after 50 pages" || name == "omitted draft owner" || name == "changed draft body" || name == "changed draft direction" || name == "unbound answer" || name == "automated escalated draft" || name == "automated escalated unbound answer" {
 				receipt.Phase, step.PlanApproval = "plan_draft", ""
 			}
 			receipt.InputDigest = tracker.PlanPhaseDigest(receipt, step)
@@ -293,11 +293,11 @@ func TestPlanContinuationBindsDraftOwnerAndCurrentDirection(t *testing.T) {
 			}
 			answer := tracker.CollaborationEvent{ID: "answer", Type: "workflow.transitioned", Actor: tracker.Actor{Kind: "human"}, RecordedAt: at.Add(time.Second),
 				Data: tracker.CollaborationData{FromState: "Blocked", ToState: "Todo", BlockerAttemptID: owner.AttemptID, ReasonDetail: "Approve plan"}}
-			if name == "unbound answer" {
+			if name == "unbound answer" || name == "automated escalated unbound answer" {
 				answer.Data.BlockerAttemptID = ""
 			}
 			receipts := []tracker.NativePhaseReceipt{receipt}
-			humanApproval := name == "human approval" || name == "legacy human approval" || name == "human requested revision"
+			humanApproval := name == "human approval" || name == "legacy human approval" || name == "human requested revision" || name == "automated escalated human approval"
 			if humanApproval {
 				draft := receipt
 				draft.Phase = "plan_draft"
@@ -354,7 +354,7 @@ func TestPlanContinuationBindsDraftOwnerAndCurrentDirection(t *testing.T) {
 				t.Fatal(err)
 			}
 			review := gate.PlanReviewAutomated
-			if receipt.Phase == "plan_draft" || humanApproval {
+			if !strings.HasPrefix(name, "automated escalated ") && (receipt.Phase == "plan_draft" || humanApproval) {
 				review = gate.PlanReviewHuman
 			}
 			if name == "human approval" {
@@ -366,15 +366,15 @@ func TestPlanContinuationBindsDraftOwnerAndCurrentDirection(t *testing.T) {
 				t.Fatal(err)
 			}
 			switch name {
-			case "omitted draft owner", "answer after 50 pages":
+			case "omitted draft owner", "answer after 50 pages", "automated escalated draft":
 				if resolved.NeedsProvider() || resolved.Accepted || resolved.AnswerID != answer.ID || resolved.Draft != "Test empty input." {
 					t.Fatalf("resolved the wrong draft or answer: %+v", resolved)
 				}
-			case "unbound answer":
+			case "unbound answer", "automated escalated unbound answer":
 				if resolved == nil || resolved.AnswerID != "" || resolved.Draft == "" {
 					t.Fatalf("accepted an unbound answer: %+v", resolved)
 				}
-			case "unchanged approval", "unchanged approval after implementation", "human approval", "legacy human approval":
+			case "unchanged approval", "unchanged approval after implementation", "human approval", "legacy human approval", "automated escalated human approval":
 				if resolved == nil || !resolved.Accepted || resolved.NeedsProvider() {
 					t.Fatalf("discarded bound approval: %+v", resolved)
 				}
