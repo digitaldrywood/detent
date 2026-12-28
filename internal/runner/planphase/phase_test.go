@@ -352,16 +352,22 @@ func TestPlanReviewBoundsLoops(t *testing.T) {
 			wantDraft: "Draft 1",
 		},
 		{
-			name: "more than two disallowed human review decisions continue until valid decision",
-			reviewResponse: func(reviewCall int) string {
-				if reviewCall <= 3 {
-					return "HUMAN REVIEW\nPlease check."
-				}
+			name: "automated review escalates to plan_draft on human review decision",
+			reviewResponse: func(int) string {
+				return "HUMAN REVIEW\nProduct approval required."
+			},
+			wantCalls: 2,
+			wantPhase: "plan_draft",
+			wantDraft: "Draft 1",
+		},
+		{
+			name: "long automated plan is not truncated to question limit",
+			reviewResponse: func(int) string {
 				return "APPROVED"
 			},
-			wantCalls: 5,
+			wantCalls: 2,
 			wantPhase: "plan",
-			wantDraft: "Draft 1",
+			wantDraft: strings.Repeat("a", 12<<10) + "\nFINAL_STEP",
 		},
 		{
 			name:         "enclosing context cancellation stops review loop",
@@ -395,9 +401,15 @@ func TestPlanReviewBoundsLoops(t *testing.T) {
 					}
 					if strings.HasPrefix(prompt, "Independently review") {
 						reviews++
+						if strings.HasSuffix(tc.wantDraft, "\nFINAL_STEP") && !strings.Contains(prompt, "FINAL_STEP") {
+							t.Errorf("reviewer prompt truncated long automated draft: len=%d", len(prompt))
+						}
 						return tc.reviewResponse(reviews), nil
 					}
 					drafts++
+					if strings.HasSuffix(tc.wantDraft, "\nFINAL_STEP") {
+						return tc.wantDraft, nil
+					}
 					return "Draft " + string(rune('0'+drafts)), nil
 				}),
 			})
@@ -413,7 +425,7 @@ func TestPlanReviewBoundsLoops(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Run() error = %v, want nil", err)
 			}
-			if tc.humanReview {
+			if tc.wantPhase == "plan_draft" {
 				signal, ok := workpad.SignalFromComment(question, "", "")
 				if plan != "" || !ok || signal.Invalid != nil || signal.HumanAction != tracker.PlanApprovalQuestion {
 					t.Fatalf("Run() = (%q, %q, %v), want plan approval question", plan, question, err)

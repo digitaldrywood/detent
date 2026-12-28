@@ -175,7 +175,14 @@ func (c *NativeClient) ResolvePlan(ctx context.Context, recovery tracker.NativeR
 			var accepted bool
 			switch pinnedPolicy.Gates.PlanReview {
 			case gate.PlanReviewAutomated:
-				accepted = strings.HasPrefix(step.PlanApproval, "automated:")
+				if strings.HasPrefix(step.PlanApproval, "automated:") {
+					accepted = true
+				} else if strings.HasPrefix(step.PlanApproval, "human:") {
+					accepted, err = c.hasHumanPlanApproval(ctx, recovery, pinned, step, receipts[index+1:])
+					if err != nil {
+						return nil, false, err
+					}
+				}
 			case gate.PlanReviewHuman, gate.PlanReviewBoth:
 				accepted, err = c.hasHumanPlanApproval(ctx, recovery, pinned, step, receipts[index+1:])
 				if err != nil {
@@ -193,7 +200,7 @@ func (c *NativeClient) ResolvePlan(ctx context.Context, recovery tracker.NativeR
 			result.Findings, result.PriorFindings = tracker.DecodePlanReviewState(step.PlanApproval)
 			return result, true, nil
 		}
-		if step.PlanApproval != "" || !humanReview {
+		if step.PlanApproval != "" {
 			return &tracker.NativePlanState{}, true, nil
 		}
 		if owner.CompletionBody == "" {
