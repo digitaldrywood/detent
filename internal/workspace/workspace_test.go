@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1797,4 +1798,98 @@ func TestSourceOperationLockSerializesSharedCommonDir(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestRemoveReleasedScratchWithRetry(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		removeErrs  []error
+		reclaimErr  error
+		waitErr     error
+		wantErr     error
+		wantCalls   int
+		wantReclaim int
+		wantWaits   int
+	}{
+		{
+			name:       "retries ENOTEMPTY until removed",
+			removeErrs: []error{syscall.ENOTEMPTY, syscall.ENOTEMPTY, nil},
+			wantCalls:  3,
+			wantWaits:  2,
+		},
+		{
+			name:       "treats ErrNotExist after EBUSY as removed",
+			removeErrs: []error{syscall.EBUSY, os.ErrNotExist},
+			wantCalls:  2,
+			wantWaits:  1,
+		},
+		{
+			name:       "returns ENOTEMPTY when attempts exhausted",
+			removeErrs: []error{syscall.ENOTEMPTY},
+			wantErr:    syscall.ENOTEMPTY,
+			wantCalls:  releasedScratchRemoveAttempts,
+			wantWaits:  releasedScratchRemoveAttempts - 1,
+		},
+		{
+			name:       "canceled wait preserves primary ENOTEMPTY",
+			removeErrs: []error{syscall.ENOTEMPTY, nil},
+			waitErr:    context.Canceled,
+			wantErr:    syscall.ENOTEMPTY,
+			wantCalls:  1,
+			wantWaits:  1,
+		},
+		{
+			name:        "reclaims once on permission error then retries ENOTEMPTY",
+			removeErrs:  []error{os.ErrPermission, syscall.ENOTEMPTY, nil},
+			wantCalls:   3,
+			wantReclaim: 1,
+			wantWaits:   1,
+		},
+		{
+			name:       "does not retry non-transient error",
+			removeErrs: []error{syscall.EIO},
+			wantErr:    syscall.EIO,
+			wantCalls:  1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			calls := 0
+			reclaims := 0
+			waits := 0
+			err := removeReleasedScratchWithRetry(
+				t.Context(),
+				func() error {
+					idx := min(calls, len(tc.removeErrs)-1)
+					calls++
+					return tc.removeErrs[idx]
+				},
+				func(error) error {
+					reclaims++
+					return tc.reclaimErr
+				},
+				func(context.Context, time.Duration) error {
+					waits++
+					return tc.waitErr
+				},
+			)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("removeReleasedScratchWithRetry() error = %v, want %v", err, tc.wantErr)
+			}
+			if calls != tc.wantCalls {
+				t.Fatalf("remove calls = %d, want %d", calls, tc.wantCalls)
+			}
+			if reclaims != tc.wantReclaim {
+				t.Fatalf("reclaim calls = %d, want %d", reclaims, tc.wantReclaim)
+			}
+			if waits != tc.wantWaits {
+				t.Fatalf("wait calls = %d, want %d", waits, tc.wantWaits)
+			}
+		})
+	}
 }
