@@ -154,10 +154,15 @@ func ObserveOwnedCommand(ctx context.Context, id string) func() {
 }
 
 func (s *Session) BeginOwnedCommand(ctx context.Context, id string) (func(), bool) {
-	deadline, bounded := ctx.Deadline()
 	id = ownedCommandPrefix + id
-	if !bounded || ctx.Err() != nil || !s.StartCommand(id) {
+	if ctx.Err() != nil || !s.StartCommand(id) {
 		return func() {}, false
+	}
+	deadline, bounded := ctx.Deadline()
+	if !bounded {
+		return func() {
+			s.EndCommand(id)
+		}, true
 	}
 	limit := max(time.Nanosecond, time.Until(deadline))
 	onDeadline := func() {
