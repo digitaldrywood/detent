@@ -62,10 +62,20 @@ func TestZeroTurnLimitDoesNotImposeArtificialDeadline(t *testing.T) {
 		if !session.EndCommand("long-running-work") {
 			t.Fatal("EndCommand() = false, want true")
 		}
+		finishOwned, owned := session.BeginOwnedCommand(session.Context(), "long-running-dynamic-tool")
+		if !owned {
+			t.Fatal("BeginOwnedCommand() = false on unbounded session, want true")
+		}
+		<-time.After(10 * time.Minute)
+		synctest.Wait()
+		if err := session.Context().Err(); err != nil {
+			t.Fatalf("unbounded owned command canceled by idle watchdog: %v (cause: %v)", err, context.Cause(session.Context()))
+		}
+		finishOwned()
 		<-time.After(6 * time.Minute)
 		synctest.Wait()
 		if err := context.Cause(session.Context()); err == nil {
-			t.Fatal("idle watchdog did not fire after command completed")
+			t.Fatal("idle watchdog did not fire after owned command completed")
 		}
 	})
 }

@@ -997,13 +997,16 @@ func TestAppServerPreservesToolFailure(t *testing.T) {
 func TestAppServerDynamicToolIdleLifetime(t *testing.T) {
 	const idle = 5 * time.Minute
 	for _, test := range []struct {
-		name      string
-		completes bool
-		followup  bool
+		name        string
+		completes   bool
+		followup    bool
+		turnTimeout time.Duration
 	}{
-		{name: "provider completes after tool returns", completes: true},
-		{name: "idle timer resumes after tool returns"},
-		{name: "a new turn can reuse an earlier RPC ID", completes: true, followup: true},
+		{name: "provider completes after tool returns", completes: true, turnTimeout: time.Hour},
+		{name: "idle timer resumes after tool returns", turnTimeout: time.Hour},
+		{name: "a new turn can reuse an earlier RPC ID", completes: true, followup: true, turnTimeout: time.Hour},
+		{name: "unbounded turn completes after tool exceeds idle", completes: true, turnTimeout: 0},
+		{name: "unbounded turn resumes idle after tool returns", turnTimeout: 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1025,7 +1028,7 @@ func TestAppServerDynamicToolIdleLifetime(t *testing.T) {
 					messages = append(messages, notificationMessage(t, "turn/completed", `{"threadId":"thread-1","turn":{"id":"`+activeTurnID+`","status":"completed"}}`))
 				}
 				transport := newBlockingAppServerTransport(messages)
-				server, err := NewAppServer(&terminalTransportPair{transports: []Transport{transport}}, WithTurnTimeout(time.Hour))
+				server, err := NewAppServer(&terminalTransportPair{transports: []Transport{transport}}, WithTurnTimeout(test.turnTimeout))
 				if err != nil {
 					t.Fatal(err)
 				}
