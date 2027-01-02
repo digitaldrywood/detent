@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/workspace/hookproc"
@@ -2240,6 +2241,61 @@ func CleanupOwnedPath(ctx context.Context, root, path string) error {
 	return nil
 }
 
+const (
+	releasedScratchRemoveAttempts = 6
+	releasedScratchRemoveBaseWait = 50 * time.Millisecond
+	releasedScratchRemoveMaxWait  = 500 * time.Millisecond
+)
+
+func isTransientScratchRemoveError(err error) bool {
+	return errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EBUSY)
+}
+
+func waitScratchRemoveRetry(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func removeReleasedScratchWithRetry(
+	ctx context.Context,
+	remove func() error,
+	reclaim func(error) error,
+	wait func(context.Context, time.Duration) error,
+) error {
+	reclaimed := false
+	delay := releasedScratchRemoveBaseWait
+	for attempt := range releasedScratchRemoveAttempts {
+		err := remove()
+		if err == nil || errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if errors.Is(err, fs.ErrPermission) && !reclaimed && reclaim != nil {
+			reclaimed = true
+			if reclaimErr := reclaim(err); reclaimErr != nil {
+				return errors.Join(err, reclaimErr)
+			}
+			err = remove()
+			if err == nil || errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+		}
+		if !isTransientScratchRemoveError(err) || attempt == releasedScratchRemoveAttempts-1 {
+			return err
+		}
+		if waitErr := wait(ctx, delay); waitErr != nil {
+			return err
+		}
+		delay = min(delay*2, releasedScratchRemoveMaxWait)
+	}
+	return nil
+}
+
 func removeReleasedScratch(ctx context.Context, root, path string) error {
 	if runtime.GOOS == "darwin" {
 		checked, err := validateWorkspacePath(root, path)
@@ -2250,20 +2306,24 @@ func removeReleasedScratch(ctx context.Context, root, path string) error {
 			return err
 		}
 	}
-	err := removeWorkspacePath(root, path)
-	if !errors.Is(err, fs.ErrPermission) || runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
-		return err
+	var reclaim func(error) error
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+		reclaim = func(error) error {
+			validated, checkErr := validateWorkspacePath(root, path)
+			if checkErr != nil {
+				return checkErr
+			}
+			reclaimCtx, cancel := context.WithTimeout(ctx, failedWorkspacePreservationTimeout)
+			defer cancel()
+			return toolcache.ReclaimReleasedScratch(reclaimCtx, validated)
+		}
 	}
-	path, checkErr := validateWorkspacePath(root, path)
-	if checkErr != nil {
-		return errors.Join(err, checkErr)
-	}
-	ctx, cancel := context.WithTimeout(ctx, failedWorkspacePreservationTimeout)
-	defer cancel()
-	if reclaimErr := toolcache.ReclaimReleasedScratch(ctx, path); reclaimErr != nil {
-		return errors.Join(err, reclaimErr)
-	}
-	return removeWorkspacePath(root, path)
+	return removeReleasedScratchWithRetry(
+		ctx,
+		func() error { return removeWorkspacePath(root, path) },
+		reclaim,
+		waitScratchRemoveRetry,
+	)
 }
 
 func ReapWorkerArtifactPathProcesses(ctx context.Context, root string, path string, grace time.Duration) (int, error) {
